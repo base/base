@@ -1,7 +1,7 @@
 # `base-mempool-rpc`
 
 The builder RPC of the Base mempool and the types on its wire: how the transaction ingress and
-the other mempool copies (sequencers and observers) reach a copy's mempool, and the validity
+the other mempool replicas (sequencers and replicas that never lead) reach a replica's mempool, and the validity
 predicates (state conditions a transaction waits on) with the sender signature that authorizes
 them. It does not depend on reth, so the ingress can use it without a node.
 
@@ -22,20 +22,20 @@ policy (`with_validity_signature_mode`), then hands it to the mempool with the p
 signature it carries (`Validity::from(&TransactionValidity)`).
 
 `base_insertValidatedTransactionsV2(txs, gap)` answers only in `On`, with an `InsertResponse`:
-`leader`, whether this copy's sequencer leads as the leadership probe last read it
+`leader`, whether this replica's sequencer leads as the leadership probe last read it
 (`with_leader`), and one `WireVerdict` per transaction, `{"status": "held"}`, or `notNow` or
 `final` with its `reason`. What the RPC's own checks refuse is `final`. The call returns once
 the mempool answered every transaction, so its caller's requests in flight are the
 back-pressure. An empty batch answers only `leader`. In `Off` it answers `-32002`.
-`gap: true` says the caller lost transactions for this copy
-since its last delivered batch; the copy then asks for a reload of its peers' pools
+`gap: true` says the caller lost transactions for this replica
+since its last delivered batch; the replica then asks for a reload of its peers' pools
 (`Mempool::ask_reload`).
 
-`base_mempoolSnapshot(after)` serves a starting copy a page of a loaded mempool: the
+`base_mempoolPage(after)` serves a starting replica a page of a reloaded mempool: the
 transactions whose hash is above `after`, by hash, until their JSON reaches
-`MAX_MESSAGE_BYTES`, and `next`, where the next page starts. Off or not loaded yet, it answers
-`-32002`, so a starting copy never loads another starting one. It hands out the whole pool:
-this API must only be reachable by the other copies and the ingress.
+`MAX_MESSAGE_BYTES`, and `next`, where the next page starts. Off or not reloaded yet, it answers
+`-32002`, so a starting replica never reloads another starting one. It hands out the whole pool:
+this API must only be reachable by the other replicas and the ingress.
 
 ## Signed validity predicates
 

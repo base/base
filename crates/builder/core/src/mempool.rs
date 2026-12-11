@@ -6,7 +6,7 @@ use std::{collections::BTreeMap, time::Instant};
 use alloy_rpc_client::RpcClient;
 use base_mempool_actor::{Mempool, MempoolConfig, MempoolMode};
 use base_mempool_reth::{RethMempool, RethProvider};
-use base_mempool_rpc::{MempoolSnapshot, REQUEST_TIMEOUT, ValidatedTransaction};
+use base_mempool_rpc::{MempoolPage, REQUEST_TIMEOUT, ValidatedTransaction};
 use reth_chainspec::EthChainSpec;
 use reth_node_builder::BuilderContext;
 use tracing::{info, warn};
@@ -30,7 +30,7 @@ impl MempoolFlag {
     pub const DEFAULT_WORKERS: NonZeroUsize = NonZeroUsize::new(4).unwrap();
 
     /// Starts the new mempool on the node of `ctx`, with `workers` check workers, as this
-    /// flag asks, and a [`MempoolLoader`] that loads the pools of `peers` through the builder
+    /// flag asks, and a [`MempoolReloader`] that reloads the pools of `peers` through the builder
     /// RPC's `checks`. It applies the node's admission policy, as the node's own pool does: the
     /// largest transaction, the most gas one transaction may reserve, and the smallest tip. The
     /// most transactions one account may have pooled is the pool's own (`max_account_txs` in
@@ -68,19 +68,19 @@ impl MempoolFlag {
         config.check.min_priority_fee = txpool.minimum_priority_fee.unwrap_or_default();
         let mempool = RethMempool::start(ctx.provider().clone(), ctx.task_executor(), config)?;
         info!(workers = %workers, "mempool started");
-        let loader = MempoolLoader {
+        let reloader = MempoolReloader {
             mempool: mempool.clone(),
             peers,
             checks,
-            cooldown: MempoolLoader::RELOAD_COOLDOWN,
+            cooldown: MempoolReloader::RELOAD_COOLDOWN,
         };
-        ctx.task_executor().spawn_task(loader.run());
+        ctx.task_executor().spawn_task(reloader.run());
         Ok(MempoolMode::On(mempool))
     }
 }
 
-/// Loads the peers' pools into the node's starting one, then marks it loaded, so a copy that
-/// restarts holds what the other copies hold: what users were told is held, and what waits on
+/// Reloads the peers' pools into the node's starting one, then marks it reloaded, so a replica that
+/// restarts holds what the other replicas hold: what users were told is held, and what waits on
 /// the chain.
 ///
 /// It asks every peer for its pool, page by page, holds each transaction to the builder RPC's
@@ -89,22 +89,22 @@ impl MempoolFlag {
 /// pools. It admits a page only once the pool's head has reached the block the peer served it
 /// at (within [`REQUEST_TIMEOUT`], otherwise the peer is retried after the cooldown): a restarted
 /// node imports the chain after it starts, and a check against an older state refuses what the
-/// peer's state funds or allows. A peer that fails, or refuses because it is not loaded itself,
+/// peer's state funds or allows. A peer that fails, or refuses because it is not reloaded itself,
 /// is skipped. With no peer, or none that serves, the pool starts empty.
 ///
-/// Once loaded, it loads every peer again each time the pool asks for it
+/// Once reloaded, it reloads every peer each time the pool asks for it
 /// ([`Mempool::ask_reload`]): when the node sending transactions reports it lost some for this
-/// copy. A transaction the pool holds is answered at once, so a reload checks only what the
+/// replica. A transaction the pool holds is answered at once, so a reload checks only what the
 /// pool lacks. After each reload it rests for its cooldown; asks meanwhile make one more reload
-/// after it. The peers that did not serve a load are loaded again after the cooldown, asked or
+/// after it. The peers that did not serve a reload are reloaded after the cooldown, asked or
 /// not, until they serve: they may hold what the pool lacks. Only a failed request counts: a
-/// transaction the pool answered not now during a load, because its head moved or its state
+/// transaction the pool answered not now during a reload, because its head moved or its state
 /// read failed, is not asked for again.
 #[derive(Debug)]
-pub struct MempoolLoader {
+pub struct MempoolReloader {
     /// The node's pool.
     pub mempool: Mempool,
-    /// The builder RPC URLs of the other copies.
+    /// The builder RPC URLs of the other replicas.
     pub peers: Vec<Url>,
     /// The builder RPC's checks on validity predicates.
     pub checks: BuilderApiExtensionConfig,
@@ -112,23 +112,23 @@ pub struct MempoolLoader {
     pub cooldown: Duration,
 }
 
-impl MempoolLoader {
+impl MempoolReloader {
     /// The rest after a reload before the next one.
     pub const RELOAD_COOLDOWN: Duration = Duration::from_secs(60);
 
-    /// How often a load waiting for the pool's head to reach a peer's looks at it again: well
+    /// How often a reload waiting for the pool's head to reach a peer's looks at it again: well
     /// under a block.
     const HEAD_POLL: Duration = Duration::from_millis(50);
 
-    /// Loads the pool and marks it loaded, then reloads it each time the pool asks, until the
+    /// Reloads the pool and marks it reloaded, then reloads it each time the pool asks, until the
     /// node stops.
     pub async fn run(self) {
         if self.peers.is_empty() {
-            self.mempool.mark_loaded();
+            self.mempool.mark_reloaded();
             return;
         }
-        let mut failed = self.load(&self.peers).await;
-        self.mempool.mark_loaded();
+        let mut failed = self.reload(&self.peers).await;
+        self.mempool.mark_reloaded();
         loop {
             let peers = if failed.is_empty() {
                 self.mempool.reload_asked().await;
@@ -136,34 +136,31 @@ impl MempoolLoader {
                 self.peers.clone()
             } else {
                 tokio::time::sleep(self.cooldown).await;
-                info!(
-                    peers = failed.len(),
-                    "loading again the pools of the peers that did not serve"
-                );
+                info!(peers = failed.len(), "reloading the pools of the peers that did not serve");
                 failed
             };
-            failed = self.load(&peers).await;
+            failed = self.reload(&peers).await;
             if failed.is_empty() {
                 tokio::time::sleep(self.cooldown).await;
             }
         }
     }
 
-    /// Loads the pool of each of `peers` that serves it, once. Returns the peers that did not.
-    /// [`Self::run`] is the loop; this is public so a test can run one load.
-    pub async fn load(&self, peers: &[Url]) -> Vec<Url> {
+    /// Reloads the pool of each of `peers` that serves it, once. Returns the peers that did not.
+    /// [`Self::run`] is the loop; this is public so a test can run one reload.
+    pub async fn reload(&self, peers: &[Url]) -> Vec<Url> {
         let mut failed = Vec::new();
         for peer in peers {
             let start = Instant::now();
-            match self.load_from(peer).await {
+            match self.reload_from(peer).await {
                 Ok(verdicts) => {
                     let seconds = start.elapsed().as_secs_f64();
                     let held = verdicts.get("held").copied().unwrap_or_default();
                     let refused = verdicts.values().sum::<usize>() - held;
-                    info!(peer = %peer, held, refused, ?verdicts, seconds, "mempool loaded a peer's pool");
+                    info!(peer = %peer, held, refused, ?verdicts, seconds, "mempool reloaded a peer's pool");
                 }
                 Err(error) => {
-                    warn!(peer = %peer, error = %error, "mempool peer did not serve: loading again after the cooldown");
+                    warn!(peer = %peer, error = %error, "mempool peer did not serve: reloading after the cooldown");
                     failed.push(peer.clone());
                 }
             }
@@ -172,12 +169,13 @@ impl MempoolLoader {
     }
 
     /// Admits the pool of `peer`. Returns how many transactions got each kind of verdict
-    /// ([`Verdict::label`](base_mempool_actor::Verdict::label)), `rpc_checks` for those the builder RPC's checks refuse.
-    async fn load_from(&self, peer: &Url) -> eyre::Result<BTreeMap<&'static str, usize>> {
+    /// ([`Verdict::label`](base_mempool_actor::Verdict::label)), `rpc_checks` for those the builder
+    /// RPC's checks refuse.
+    async fn reload_from(&self, peer: &Url) -> eyre::Result<BTreeMap<&'static str, usize>> {
         let client = RpcClient::builder().http(peer.clone());
         let (mut after, mut verdicts) = (None, BTreeMap::new());
         loop {
-            let request = client.request::<_, MempoolSnapshot>("base_mempoolSnapshot", (after,));
+            let request = client.request::<_, MempoolPage>("base_mempoolPage", (after,));
             let page = tokio::time::timeout(REQUEST_TIMEOUT, request).await??;
             tokio::time::timeout(REQUEST_TIMEOUT, async {
                 while self.mempool.head().id().number < page.head {

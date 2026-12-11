@@ -44,7 +44,7 @@ impl SequencerLeadershipConfig {
 }
 
 /// The probe's hold on the mempool's leader bit. It clears the bit when dropped, so a probe
-/// whose task ends, whatever the reason, leaves a copy that does not lead.
+/// whose task ends, whatever the reason, leaves a replica that does not lead.
 #[derive(Debug)]
 pub struct LeaderBitWriter(pub Arc<AtomicBool>);
 

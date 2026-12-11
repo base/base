@@ -1,4 +1,4 @@
-//! Transaction events: one on receipt, one per transaction dropped for a copy.
+//! Transaction events: one on receipt, one per transaction dropped for a replica.
 
 use alloy_primitives::TxHash;
 use base_mempool_rpc::ValidityPredicate;
@@ -10,10 +10,10 @@ use crate::Method;
 
 /// The ingress's transaction events. Each is a no-op unless the process configured a journal.
 #[derive(Debug, Clone, Copy)]
-pub struct IngressEvents;
+pub struct IngressJournal;
 
-impl IngressEvents {
-    /// A submission passed the stateless check and goes to the copies.
+impl IngressJournal {
+    /// A submission passed the stateless check and goes to the replicas.
     pub fn received(hash: TxHash, method: Method, predicates: &[ValidityPredicate]) {
         let event_type = match method {
             Method::Raw => TransactionEventType::TxpoolSendRawTransaction,
@@ -30,15 +30,15 @@ impl IngressEvents {
         );
     }
 
-    /// `hash` did not reach `copy`, for `kind`: a full outbox, a transport failure, a timeout or
+    /// `hash` did not reach `replica`, for `kind`: a full outbox, a transport failure, a timeout or
     /// a refusal.
-    pub fn dropped(hash: TxHash, copy: &str, kind: &str) {
+    pub fn dropped(hash: TxHash, replica: &str, kind: &str) {
         let _ = transaction_event!(
             producer: TransactionEventProducer::BaseIngress,
             event_type: TransactionEventType::TxpoolBuilderForwardDropped,
             tx_hash: hash,
-            id: { "copy" => copy },
-            data: { "copy" => copy, "kind" => kind },
+            id: { "copy" => replica },
+            data: { "copy" => replica, "kind" => kind },
         );
     }
 }

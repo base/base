@@ -10,8 +10,8 @@ pub use ingress::{Ingress, IngressHandle};
 mod submit;
 pub use submit::{Method, Refusal};
 
-mod copy;
-pub use copy::{Copy, CopyTask, Item};
+mod replica;
+pub use replica::{Item, Replica, ReplicaTask};
 
 mod reads;
 pub use reads::{FORWARDED_READS, MAX_READS, RawParams, SYNC_REFUSAL};
@@ -21,8 +21,8 @@ pub use server::{
     ENVELOPE_BYTES, MAX_CONNECTIONS, MAX_PREDICATE_JSON_BYTES, MAX_REQUEST_BYTES, Server,
 };
 
-mod events;
-pub use events::IngressEvents;
+mod journal;
+pub use journal::IngressJournal;
 
 mod metrics;
 pub use metrics::IngressMetrics;

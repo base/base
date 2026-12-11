@@ -111,7 +111,7 @@ pub struct Blocks {
     blocks: HashMap<B256, Arc<ChainBlock>>,
     states: HashMap<B256, Arc<MemoryState>>,
     forgotten: HashSet<B256>,
-    tip: B256,
+    head: B256,
     forks: Vec<(u64, BaseUpgrade)>,
     salt: u64,
 }
@@ -133,12 +133,12 @@ impl MemoryChain {
         blocks.forks.extend_from_slice(forks);
         let chain = Self { blocks: Mutex::new(blocks) };
         let genesis = chain.insert(B256::ZERO, 0, Changes::default(), Vec::new(), state);
-        chain.set_tip(genesis);
+        chain.set_head(genesis);
         chain
     }
 
     /// Adds a child of `parent` whose state is the parent's edited by `edit`, including `txs`.
-    /// It does not become the tip.
+    /// It does not become the head.
     pub fn child(
         &self,
         parent: B256,
@@ -164,8 +164,8 @@ impl MemoryChain {
     }
 
     /// Makes `hash` the canonical head.
-    pub fn set_tip(&self, hash: B256) {
-        self.blocks.lock().tip = hash;
+    pub fn set_head(&self, hash: B256) {
+        self.blocks.lock().head = hash;
     }
 
     /// Drops `hash` from memory, as a node drops a block; its state stays readable.
@@ -174,8 +174,8 @@ impl MemoryChain {
     }
 
     /// The canonical head.
-    pub fn tip_hash(&self) -> B256 {
-        self.blocks.lock().tip
+    pub fn head_hash(&self) -> B256 {
+        self.blocks.lock().head
     }
 
     /// The block with hash `hash`, forgotten or not.
@@ -248,8 +248,8 @@ impl MemoryChain {
 }
 
 impl ChainSource for MemoryChain {
-    fn tip(&self) -> B256 {
-        self.blocks.lock().tip
+    fn head(&self) -> B256 {
+        self.blocks.lock().head
     }
 
     fn block(&self, hash: B256) -> Option<Arc<ChainBlock>> {

@@ -149,7 +149,7 @@ fn bench_build(c: &mut Criterion) {
                 + submit_all(&mempool, &waiting(waiting_txs, one_slot)).await
         });
         assert_eq!(held, (SENDERS * NONCES + waiting_txs) as usize);
-        let head = chain.tip_hash();
+        let head = chain.head_hash();
         let view = mempool.build(head, chain.attributes_after(head)).expect("the mempool runs");
         assert_eq!(view.txs.len(), (SENDERS * NONCES) as usize);
         let first = Key::Storage(StorageSlot { address: CONTRACT, slot: U256::ZERO });
@@ -176,7 +176,7 @@ fn build_group(
     chain: &MemoryChain,
     name: &str,
 ) {
-    let head = chain.tip_hash();
+    let head = chain.head_hash();
     let attributes = chain.attributes_after(head);
 
     // Two sibling blocks, each spending one nonce of 100 senders: building on each in turn
@@ -237,7 +237,7 @@ fn bench_build_large(c: &mut Criterion) {
                 + submit_all(&mempool, &holding).await
         });
         assert_eq!(held, ready as usize);
-        let head = chain.tip_hash();
+        let head = chain.head_hash();
         let attributes = chain.attributes_after(head);
         let view = mempool.build(head, attributes).expect("the mempool runs");
         assert_eq!(view.txs.len(), ready as usize);
@@ -287,7 +287,7 @@ fn bench_apply_and_build(c: &mut Criterion) {
     let mut round = 0u64;
     let mut next_block = || {
         round += 1;
-        chain.child(chain.tip_hash(), Vec::new(), |state| {
+        chain.child(chain.head_hash(), Vec::new(), |state| {
             for (n, address) in changed.iter().enumerate() {
                 state.accounts.get_mut(address).unwrap().balance -= U256::from(1);
                 state.set_storage(CONTRACT, U256::from(n), U256::from(round));
@@ -308,7 +308,7 @@ fn bench_apply_and_build(c: &mut Criterion) {
                 let view = mempool.build(parent, attributes).expect("the mempool runs");
                 total += start.elapsed();
                 assert_eq!(view.txs.len(), (SENDERS * NONCES) as usize);
-                chain.set_tip(parent);
+                chain.set_head(parent);
             }
             total
         });
@@ -340,7 +340,7 @@ fn bench_recheck(c: &mut Criterion) {
     group.bench_function(format!("rules_change/{}", txs.len()), |b| {
         b.iter_custom(|iters| {
             (0..iters)
-                .map(|_| round(&mempool, &chain, &hashes, chain.extend_empty(chain.tip_hash(), 1)))
+                .map(|_| round(&mempool, &chain, &hashes, chain.extend_empty(chain.head_hash(), 1)))
                 .sum()
         });
     });
@@ -349,7 +349,7 @@ fn bench_recheck(c: &mut Criterion) {
             (0..iters)
                 .map(|_| {
                     // The node dropped the block in between: the walk is lost.
-                    let gap = chain.extend_empty(chain.tip_hash(), 1);
+                    let gap = chain.extend_empty(chain.head_hash(), 1);
                     chain.forget(gap);
                     round(&mempool, &chain, &hashes, chain.extend_empty(gap, 1))
                 })
@@ -361,10 +361,10 @@ fn bench_recheck(c: &mut Criterion) {
     threads.join().unwrap();
 }
 
-/// Makes `next` the tip and times until the pool is there and every one of `hashes` is Ready.
+/// Makes `next` the head and times until the pool is there and every one of `hashes` is Ready.
 fn round(mempool: &Mempool, chain: &MemoryChain, hashes: &[TxHash], next: B256) -> Duration {
     let start = Instant::now();
-    chain.set_tip(next);
+    chain.set_head(next);
     mempool.chain_changed();
     while mempool.head().id().hash != next {
         thread::sleep(Duration::from_micros(50));

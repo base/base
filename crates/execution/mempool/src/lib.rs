@@ -44,7 +44,7 @@ mod wake;
 pub use wake::{Unmet, Wakeable};
 
 mod admit;
-pub use admit::{Newcomer, Room};
+pub use admit::{Newcomer, PoolRoom};
 
 mod follow;
 

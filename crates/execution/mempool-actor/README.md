@@ -63,12 +63,12 @@ the change that replaced it.
   been Ready at a head.
 - **Read table.** The node's synchronous reads (`Mempool::get`, `by_sender`, `len`) go to a
   table only the actor writes, from the pool's effects, before it answers an admission.
-  `Mempool::page` reads it for a peer that loads this pool: transactions by hash, until a
+  `Mempool::page` reads it for a peer that reloads this pool: transactions by hash, until a
   page holds a byte budget of encodings.
 
-A restart starts empty and not loaded. The node loads a peer's pool, then calls
-`Mempool::mark_loaded`; only a loaded pool serves pages to peers (`Mempool::is_loaded`).
-`Mempool::ask_reload` asks the node to load its peers' pools again, when the pool may lack
+A restart starts empty and not reloaded. The node reloads a peer's pool, then calls
+`Mempool::mark_reloaded`; only a reloaded pool serves pages to peers (`Mempool::is_reloaded`).
+`Mempool::ask_reload` asks the node to reload its peers' pools again, when the pool may lack
 transactions they hold; the node waits for it with `Mempool::reload_asked`.
 A panic in any mempool thread stops all of them, and `Threads::join`
 returns it so the node stops.
@@ -78,7 +78,7 @@ returns it so the node stops.
 Under the `mempool` scope, with the `metrics` feature (on by default): `alerts` by kind
 (`diverged`, `code_diverged`), `resyncs`, `rewinds` (blocks),
 `build_parent_unknown`, `txs` by status (`ready`, `parked`), `loaded` (1 once the pool is
-loaded), `reload_requests`, and `ready_latency`: the
+reloaded), `reload_requests`, and `ready_latency`: the
 seconds from a submission to its admission as Ready, the delay the pool adds before a build
 can take the transaction. Parked admissions and duplicates are left out: the first wait on the
 chain, the second were offered when they first came. `build_seconds` is the round trip of
@@ -86,12 +86,12 @@ each `Mempool::build`.
 
 ## Transaction events
 
-`PoolEvents` writes the pool's transitions to the process's transaction journal, when it has
+`PoolJournal` writes the pool's transitions to the process's transaction journal, when it has
 one: `TXPOOL_PENDING` or `TXPOOL_QUEUED` for a new transaction as it is filed,
 `TXPOOL_QUEUED_TO_PENDING` and `TXPOOL_PENDING_TO_QUEUED` when its status changes,
 `TXPOOL_REPLACED`, and `TXPOOL_DROPPED` with a reason when it leaves for any cause but
 inclusion, which the builder journals. A sequencer's journal is open only while it leads, so
-of the copies only the leader's pool writes them; the journal's bounded queue drops what it
+of the replicas only the leader's pool writes them; the journal's bounded queue drops what it
 cannot take, and counts it, so the pool never waits.
 
 ## API

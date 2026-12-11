@@ -20,7 +20,7 @@ pub struct Config {
     pub regular: BudgetLimits,
     /// Limits of the validity budget.
     pub validity: BudgetLimits,
-    /// Most transactions that charge one account, as sender or sponsor. It bounds the work of
+    /// Most transactions that charge one account, as sender or payer. It bounds the work of
     /// one account event: admission and every funding change walk all of an account's charges.
     /// That walk costs about 0.1 µs per charge whatever their number (`account_charges` bench), so
     /// the default, 1,024, bounds one admission on the busiest account at about 34 µs: the actor

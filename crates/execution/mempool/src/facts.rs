@@ -150,22 +150,22 @@ pub struct Charge {
     pub value: U256,
 }
 
-/// The accounts a transaction names: its sender and, if any, its sponsor. The sender pays the
-/// value it sends and the coinbase tip; the fee payer (the sponsor, or else the sender) pays gas,
-/// L1 and operator fees. An account a transaction only touches, such as an EIP-7702 authority,
+/// The accounts a transaction names: its sender and, if the transaction is sponsored, its payer.
+/// The sender pays the value it sends and the coinbase tip; the payer, or else the sender, pays
+/// gas, L1 and operator fees. An account a transaction only touches, such as an EIP-7702 authority,
 /// is not named: a block that changes it updates its own transactions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Accounts {
     /// The sender.
     pub sender: Charge,
-    /// The account paying the fees instead of the sender, if any.
-    pub sponsor: Option<Charge>,
+    /// The payer, when it is not the sender: the account paying the fees instead of it.
+    pub payer: Option<Charge>,
 }
 
 impl Accounts {
     /// A sender paying for itself.
     pub const fn sender(account: Address, value: U256) -> Self {
-        Self { sender: Charge { account, value }, sponsor: None }
+        Self { sender: Charge { account, value }, payer: None }
     }
 }
 
@@ -198,7 +198,7 @@ pub enum FactsError {
     /// The gas limit is zero.
     #[error("zero gas limit")]
     ZeroGasLimit,
-    /// The sponsor is the sender.
+    /// The named payer is the sender.
     #[error("account charged twice")]
     DuplicateAccount,
     /// More than [`MAX_CONDITIONS`] predicate conditions.
@@ -222,7 +222,7 @@ pub struct Facts {
     size: u32,
     replay_slot: ReplaySlot,
     fees: Fees,
-    /// The sender first, then the sponsor if any.
+    /// The sender first, then the payer if any.
     charges: Vec<Charge>,
     window: Window,
     conditions: Vec<Condition>,
@@ -252,11 +252,11 @@ impl Facts {
         if fees.gas_limit == 0 {
             return Err(FactsError::ZeroGasLimit);
         }
-        if accounts.sponsor.is_some_and(|sponsor| sponsor.account == accounts.sender.account) {
+        if accounts.payer.is_some_and(|payer| payer.account == accounts.sender.account) {
             return Err(FactsError::DuplicateAccount);
         }
         let charges: Vec<Charge> =
-            core::iter::once(accounts.sender).chain(accounts.sponsor).collect();
+            core::iter::once(accounts.sender).chain(accounts.payer).collect();
         if window.first_ms > window.last_ms {
             return Err(FactsError::EmptyWindow);
         }
@@ -296,7 +296,7 @@ impl Facts {
     }
 
     /// The account paying gas, L1 and operator fees.
-    pub fn fee_payer(&self) -> Address {
+    pub fn payer(&self) -> Address {
         self.charges[self.charges.len() - 1].account
     }
 
@@ -314,7 +314,7 @@ impl Facts {
         &self.fees
     }
 
-    /// One charge per named account: the sender first, then the sponsor if any.
+    /// One charge per named account: the sender first, then the payer if any.
     pub fn charges(&self) -> &[Charge] {
         &self.charges
     }

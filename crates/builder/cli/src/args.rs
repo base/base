@@ -237,9 +237,9 @@ pub struct Args {
     #[arg(long = "mempool.workers", default_value_t = MempoolFlag::DEFAULT_WORKERS)]
     pub mempool_workers: NonZeroUsize,
 
-    /// Builder RPC URLs of the other copies (sequencers and builders that only follow), separated by commas. Once
-    /// the node has caught up with the chain, a starting `base-mempool` loads the pool of the
-    /// first that serves it; unset, it starts empty.
+    /// Builder RPC URLs of the other replicas (sequencers and builders that never lead), separated
+    /// by commas. Once the node has caught up with the chain, a starting `base-mempool` reloads the
+    /// pool of the first that serves it; unset, it starts empty.
     #[arg(long = "mempool.peers", value_delimiter = ',')]
     pub mempool_peers: Vec<Url>,
 

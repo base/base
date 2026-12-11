@@ -37,8 +37,8 @@ pub struct TestTx {
     pub gas: u64,
     /// Value sent.
     pub value: U256,
-    /// Sponsor paying the fees instead of the sender.
-    pub sponsor: Option<Address>,
+    /// Payer paying the fees instead of the sender.
+    pub payer: Option<Address>,
     /// Coinbase tip, paid by the sender.
     pub coinbase_tip: U256,
     /// Encoded size.
@@ -50,7 +50,7 @@ pub struct TestTx {
 }
 
 impl TestTx {
-    /// A classic transfer from `sender` at `nonce`.
+    /// An Ethereum transfer from `sender` at `nonce`.
     pub const fn new(id: u64, sender: Address, nonce: u64) -> Self {
         Self {
             id,
@@ -62,7 +62,7 @@ impl TestTx {
             tip: 10,
             gas: 21_000,
             value: U256::ZERO,
-            sponsor: None,
+            payer: None,
             coinbase_tip: U256::ZERO,
             size: 100,
             l1_units: 0,
@@ -99,7 +99,7 @@ impl TestTx {
         let zero = |account| Charge { account, value: U256::ZERO };
         Accounts {
             sender: Charge { account: self.sender, value: self.value },
-            sponsor: self.sponsor.map(zero),
+            payer: self.payer.map(zero),
         }
     }
 

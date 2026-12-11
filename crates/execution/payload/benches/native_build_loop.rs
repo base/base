@@ -189,7 +189,7 @@ fn native_build_loop_benches(c: &mut Criterion) {
         let (mempool, threads, chain, db) = resting_mempool(resting);
         let mut ctx = payload_context(populated_rejection_cache(0));
         let parent = ctx.config.parent_header.header().clone();
-        ctx.config.parent_header = Arc::new(SealedHeader::new(parent, chain.tip_hash()));
+        ctx.config.parent_header = Arc::new(SealedHeader::new(parent, chain.head_hash()));
         group.bench_function(format!("resting={resting}/blocks={BLOCKS}"), |b| {
             b.iter(|| run_mempool_blocks(&ctx, &mempool, &db))
         });

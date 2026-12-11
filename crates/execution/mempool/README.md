@@ -37,7 +37,7 @@ hold at inclusion, its fees, and the budget it uses. The pool rules read nothing
   account, the charges of every pooled transaction (Ready or Parked, in any role) are summed in
   arrival order, nonce order within a lane; those the balance does not cover wait.
 - **Account cap.** At most `max_account_txs` pooled transactions charge one account, as sender
-  or sponsor: every admission and funding change walks all of an account's charges.
+  or payer: every admission and funding change walks all of an account's charges.
 - **Order.** One fee order per budget, read from the top by the builder and from the bottom by
   eviction, Parked first. Evicting a transaction takes the rest of its lane, in any budget and
   at an account cap too, so eviction never opens a nonce gap; every entry an eviction looks

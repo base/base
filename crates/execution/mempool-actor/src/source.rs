@@ -53,7 +53,7 @@ impl ChainBlock {
 /// The chain the pool follows, as the node exposes it. reth implements it over its in-memory
 /// chain and state providers; a node without reth implements it over its own.
 ///
-/// The pool actor calls [`Self::tip`] and [`Self::block`] on its own thread, so neither may
+/// The pool actor calls [`Self::head`] and [`Self::block`] on its own thread, so neither may
 /// wait on I/O: a block the node no longer holds in memory is `None`, and the pool resyncs.
 /// Check workers call [`Self::state`] on their threads.
 ///
@@ -63,10 +63,10 @@ impl ChainBlock {
 /// fault: the pool logs it and refuses the transactions whose check needed it.
 pub trait ChainSource: Send + Sync + 'static {
     /// The hash of the canonical head.
-    fn tip(&self) -> B256;
+    fn head(&self) -> B256;
 
     /// The block with hash `hash`, if the node holds it in memory. The node stores a block
-    /// before it notifies it or builds on it. A head [`Self::tip`] returned may be gone once a
+    /// before it notifies it or builds on it. A head [`Self::head`] returned may be gone once a
     /// reorg replaced it: the pool waits for the change that replaced it.
     fn block(&self, hash: B256) -> Option<Arc<ChainBlock>>;
 

@@ -136,7 +136,7 @@ impl ReadTable {
             .collect()
     }
 
-    /// A page of the pool for a peer that loads it: the transactions whose hash is above
+    /// A page of the pool for a peer that reloads it: the transactions whose hash is above
     /// `after`, by hash, until their encodings reach `max_bytes`. Also returns the page's last
     /// hash while transactions above it remain, the `after` of the next page. A transaction
     /// held from the first page to the last is in exactly one page.

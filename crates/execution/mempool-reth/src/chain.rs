@@ -54,7 +54,7 @@ pub enum RethStartError {
     Provider(#[from] ProviderError),
     /// The node does not have its canonical head.
     #[error("the canonical head {0} is missing")]
-    TipMissing(B256),
+    HeadMissing(B256),
     /// The canonical head does not convert.
     #[error(transparent)]
     Block(#[from] ChainBlockError),
@@ -81,17 +81,17 @@ impl<P: RethProvider> RethChain<P> {
     pub fn new(provider: P) -> Result<Self, RethStartError> {
         let memory = provider.canonical_in_memory_state();
         let spec = provider.chain_spec();
-        let tip = memory.chain_info().best_hash;
+        let head = memory.chain_info().best_hash;
         let block = provider
-            .recovered_block(tip.into(), TransactionVariant::WithHash)?
-            .ok_or(RethStartError::TipMissing(tip))?;
+            .recovered_block(head.into(), TransactionVariant::WithHash)?
+            .ok_or(RethStartError::HeadMissing(head))?;
         let start = Arc::new(RethBlock::convert(&block, &BundleState::default(), &spec)?);
         Ok(Self { provider, memory, spec, start })
     }
 }
 
 impl<P: RethProvider> ChainSource for RethChain<P> {
-    fn tip(&self) -> B256 {
+    fn head(&self) -> B256 {
         self.memory.chain_info().best_hash
     }
 

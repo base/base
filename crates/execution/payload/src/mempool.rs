@@ -366,7 +366,7 @@ where
                     trace!(target: "payload_builder", tx_hash = %tx_hash, "skipping transaction whose condition this block falsified");
                     // A woken one is not woken again until it has been Ready at a head, so no
                     // build evaluates it again on writes alone. One whose conditions held but
-                    // did not fit is woken again: a later block may have room for it.
+                    // did not fit is woken again: a later block may have block room for it.
                     if candidate.is_woken() {
                         report.false_wakes.push(tx_hash);
                     }

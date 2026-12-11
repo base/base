@@ -49,7 +49,7 @@ impl MempoolConfig {
 pub enum StartError {
     /// The node does not hold its canonical head.
     #[error("the canonical head {0} is not available")]
-    TipUnavailable(B256),
+    HeadUnavailable(B256),
     /// A thread could not be spawned.
     #[error("cannot spawn a mempool thread: {0}")]
     Spawn(#[from] std::io::Error),
@@ -69,8 +69,8 @@ pub struct Shared {
     pub(crate) chain: Arc<dyn ChainSource>,
     /// The check.
     pub(crate) check: Check,
-    /// Whether the pool is loaded: see [`Mempool::is_loaded`].
-    pub(crate) loaded: AtomicBool,
+    /// Whether the pool is reloaded: see [`Mempool::is_reloaded`].
+    pub(crate) reloaded: AtomicBool,
     /// Asks for a reload of the peers' pools: see [`Mempool::ask_reload`].
     pub(crate) reload: Notify,
 }
@@ -141,8 +141,8 @@ impl Mempool {
         config: MempoolConfig,
         chain: Arc<dyn ChainSource>,
     ) -> Result<(Self, Threads), StartError> {
-        let tip = chain.tip();
-        let head = chain.block(tip).ok_or(StartError::TipUnavailable(tip))?;
+        let hash = chain.head();
+        let head = chain.block(hash).ok_or(StartError::HeadUnavailable(hash))?;
         let shared = Arc::new(Shared {
             mailbox: Mailbox::default(),
             checks: CheckQueue::default(),
@@ -150,7 +150,7 @@ impl Mempool {
             table: ReadTable::default(),
             chain,
             check: Check::new(config.check),
-            loaded: AtomicBool::new(false),
+            reloaded: AtomicBool::new(false),
             reload: Notify::new(),
         });
         MempoolMetrics::loaded().set(0.0);
@@ -276,25 +276,25 @@ impl Mempool {
         self.shared.table.wake_index(key, parent)
     }
 
-    /// A page of the pool for a peer that loads it: see [`ReadTable::page`].
+    /// A page of the pool for a peer that reloads it: see [`ReadTable::page`].
     pub fn page(&self, after: Option<TxHash>, max_bytes: usize) -> (Vec<TxRecord>, Option<TxHash>) {
         self.shared.table.page(after, max_bytes)
     }
 
-    /// Whether the pool is loaded: it loaded a peer's pool at start, or found none to load
-    /// from. Only a loaded pool serves its own to peers, so a starting pool never loads another
+    /// Whether the pool is reloaded: it reloaded a peer's pool at start, or found none to reload
+    /// from. Only a reloaded pool serves its own to peers, so a starting pool never reloads another
     /// starting one, itself included.
-    pub fn is_loaded(&self) -> bool {
-        self.shared.loaded.load(Ordering::Acquire)
+    pub fn is_reloaded(&self) -> bool {
+        self.shared.reloaded.load(Ordering::Acquire)
     }
 
-    /// Marks the pool loaded.
-    pub fn mark_loaded(&self) {
-        self.shared.loaded.store(true, Ordering::Release);
+    /// Marks the pool reloaded.
+    pub fn mark_reloaded(&self) {
+        self.shared.reloaded.store(true, Ordering::Release);
         MempoolMetrics::loaded().set(1.0);
     }
 
-    /// Asks the node to load its peers' pools again, because the node sending transactions lost
+    /// Asks the node to reload its peers' pools again, because the node sending transactions lost
     /// some for this pool since its last delivered batch. Asks nobody waits for yet are kept as
     /// one, so a flood of them is one reload: see [`Self::reload_asked`].
     pub fn ask_reload(&self) {

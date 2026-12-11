@@ -8,7 +8,7 @@ use tracing::{error, info, warn};
 
 use crate::{
     AdmitRequest, BuildRequest, BuildView, Candidate, ChainBlock, Mempool, MempoolMetrics, Message,
-    PoolEvents, Rechecked, Report, Shared, Worker,
+    PoolJournal, Rechecked, Report, Shared, Worker,
 };
 
 /// A block the pool applied, with the pooled transactions it removed by consuming their replay
@@ -114,8 +114,8 @@ impl Actor {
     /// Moves the pool to the node's canonical head. A head the node no longer holds was
     /// replaced since, and the change that replaced it is the next message.
     fn follow(&mut self) {
-        let tip = self.shared.chain.tip();
-        if let Some(block) = self.shared.chain.block(tip) {
+        let head = self.shared.chain.head();
+        if let Some(block) = self.shared.chain.block(head) {
             self.sync(block);
         }
     }
@@ -138,7 +138,7 @@ impl Actor {
         }
         self.shared.table.apply(head, &fxs);
         for fx in fxs {
-            PoolEvents::record(&fx, false);
+            PoolJournal::record(&fx, false);
             self.react(fx);
         }
     }
@@ -166,7 +166,7 @@ impl Actor {
         }
         let _ = request.reply.send(admissions);
         for fx in fxs {
-            PoolEvents::record(&fx, true);
+            PoolJournal::record(&fx, true);
             self.react(fx);
         }
     }
@@ -182,7 +182,7 @@ impl Actor {
         if batch.at != self.pool.head() {
             if batch.stale >= Worker::MAX_RECHECKS {
                 for tx in &batch.txs {
-                    PoolEvents::dropped(tx.hash(), "head_moving");
+                    PoolJournal::dropped(tx.hash(), "head_moving");
                 }
                 warn!(
                     txs = batch.txs.len(),
@@ -208,7 +208,7 @@ impl Actor {
                                 }
                                 Admission::NotNow(_) | Admission::Final(_) => {
                                     refused += 1;
-                                    PoolEvents::dropped(tx.hash(), "refused");
+                                    PoolJournal::dropped(tx.hash(), "refused");
                                 }
                             }
                             fxs.push(fx);
@@ -216,11 +216,11 @@ impl Actor {
                         Err(CheckError::State(error)) => {
                             failed_reads += 1;
                             read_error.get_or_insert(error);
-                            PoolEvents::dropped(tx.hash(), "state_unavailable");
+                            PoolJournal::dropped(tx.hash(), "state_unavailable");
                         }
                         Err(_) => {
                             refused += 1;
-                            PoolEvents::dropped(tx.hash(), "refused");
+                            PoolJournal::dropped(tx.hash(), "refused");
                         }
                     }
                 }
@@ -229,7 +229,7 @@ impl Actor {
                 failed_reads = batch.txs.len();
                 read_error = Some(error);
                 for tx in &batch.txs {
-                    PoolEvents::dropped(tx.hash(), "state_unavailable");
+                    PoolJournal::dropped(tx.hash(), "state_unavailable");
                 }
             }
         }
@@ -241,7 +241,7 @@ impl Actor {
         }
         self.shared.table.apply(self.pool.head().hash, &fxs);
         for fx in fxs {
-            PoolEvents::record(&fx, false);
+            PoolJournal::record(&fx, false);
             self.react(fx);
         }
     }
@@ -322,7 +322,7 @@ impl Actor {
     /// Returns the pooled transactions it consumed.
     fn absorb(&mut self, fx: Effects<PooledTx>) -> Vec<Arc<PooledTx>> {
         self.shared.table.apply(self.pool.head().hash, slice::from_ref(&fx));
-        PoolEvents::record(&fx, false);
+        PoolJournal::record(&fx, false);
         self.react(fx)
     }
 

@@ -59,9 +59,9 @@ impl Newcomer {
     }
 }
 
-/// What admission decided to remove to make room for a newcomer.
+/// What admission decided to remove to make pool room for a newcomer.
 #[derive(Debug)]
-pub struct Room {
+pub struct PoolRoom {
     /// The transaction holding the newcomer's replay slot.
     pub replaced: Option<EntryId>,
     /// Transactions to evict, in the order they were picked.
@@ -70,8 +70,8 @@ pub struct Room {
     pub freed: HashSet<EntryId>,
 }
 
-impl Room {
-    /// Room that frees only `replaced`.
+impl PoolRoom {
+    /// Pool room that frees only `replaced`.
     pub fn new(replaced: Option<EntryId>) -> Self {
         Self { replaced, victims: Vec::new(), freed: replaced.into_iter().collect() }
     }
@@ -140,7 +140,7 @@ impl<T> Pool<T> {
             return Admission::Final(Final::ReplaySlotConsumed);
         }
 
-        let mut room = Room::new(lane.and_then(|lane| {
+        let mut room = PoolRoom::new(lane.and_then(|lane| {
             self.lanes[lane].txs.iter().copied().find(|id| self.entries[*id].nonce == nonce)
         }));
 
@@ -182,7 +182,7 @@ impl<T> Pool<T> {
         let standing = self.newcomer_standing(&facts, lane, next, &room, &newcomer);
 
         // At the cap of an account, a Ready newcomer evicts the lowest Parked transaction
-        // charging the account, as sender or sponsor, with its whole lane suffix in any budget.
+        // charging the account, as sender or payer, with its whole lane suffix in any budget.
         // A victim outside the newcomer's lane comes first, so the newcomer prefers not to evict
         // a transaction it would make Ready; its own lane is taken only when nothing else is
         // Parked, so filling a gap stays possible.
@@ -236,7 +236,7 @@ impl<T> Pool<T> {
         facts: &Facts,
         lane: Option<LaneIdx>,
         next: Option<u64>,
-        room: &Room,
+        room: &PoolRoom,
         newcomer: &Newcomer,
     ) -> Standing {
         let nonce = facts.replay_slot().nonce();
@@ -281,22 +281,22 @@ impl<T> Pool<T> {
         }
     }
 
-    /// Picks victims until the newcomer's budget has room, from the bottom of that budget's
-    /// order: Parked first, then Ready, each strictly below the newcomer and outside its lane.
-    /// Each pick takes the victim's whole lane suffix, whatever the budget of its members, so
-    /// it can also remove Ready transactions and transactions of the other budget, each ranked
-    /// below the victim. Every entry looked at, lane suffixes included, counts toward
-    /// [`Config::max_eviction_scan`](crate::Config::max_eviction_scan), so a refusal costs at
-    /// most that many steps.
+    /// Picks victims until the newcomer's budget has pool room, from the bottom of that budget's
+    /// order: Parked first, then Ready, each strictly below the newcomer and outside its lane. Each
+    /// pick takes the victim's whole lane suffix, whatever the budget of its members, so it can
+    /// also remove Ready transactions and transactions of the other budget, each ranked below the
+    /// victim. Every entry looked at, lane suffixes included, counts toward
+    /// [`Config::max_eviction_scan`](crate::Config::max_eviction_scan), so a refusal costs at most
+    /// that many steps.
     ///
-    /// A refusal at the first entry that does not rank below the newcomer names the least tip
-    /// that outranks that entry: no lower tip could have made room, a higher one may still not.
+    /// A refusal at the first entry that does not rank below the newcomer names the least tip that
+    /// outranks that entry: no lower tip could have made pool room, a higher one may still not.
     fn make_room(
         &self,
         facts: &Facts,
         lane: Option<LaneIdx>,
         standing: Standing,
-        room: &mut Room,
+        room: &mut PoolRoom,
     ) -> Result<(), NotNow> {
         let budget = facts.budget();
         let limits = self.config.limits(budget);
@@ -371,7 +371,7 @@ impl<T> Pool<T> {
     /// Adds `id` to the victims with every later transaction of its lane, so an eviction never
     /// opens a gap. Each of them stands below `id`: lane terms are prefix minimums and the
     /// Ready set is a prefix.
-    fn evict(&self, id: EntryId, room: &mut Room) {
+    fn evict(&self, id: EntryId, room: &mut PoolRoom) {
         for other in self.lane_suffix(id) {
             if room.freed.insert(*other) {
                 room.victims.push(*other);

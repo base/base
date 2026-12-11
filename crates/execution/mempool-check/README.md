@@ -41,8 +41,8 @@ Each transaction type reduces to the pool's five properties:
 | Window | none | `valid_after` to `valid_before`, inclusive, exclusive when nonce-free |
 | Predicates | validity predicates | validity predicates |
 
-Each account is charged what execution takes from it before running the transaction. A
-classic transaction's value is part of that (the protocol checks it up front); the calls of a
+Each account is charged what execution takes from it before running the transaction. An
+Ethereum transaction's value is part of that (the protocol checks it up front); the calls of a
 Base transaction are not, since a call the sender cannot fund reverts and the transaction is
 still included. An EIP-7702 authority is not named: the transaction only touches it, and the
 block that lands the transaction updates the authority's own transactions.

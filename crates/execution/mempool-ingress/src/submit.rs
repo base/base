@@ -1,4 +1,4 @@
-//! A submission: the stateless check, the fan-out to every copy, and the leader's verdict.
+//! A submission: the stateless check, the fan-out to every replica, and the leader's verdict.
 
 use core::fmt;
 use std::{sync::Arc, time::Instant};
@@ -15,7 +15,7 @@ use serde_json::{
 };
 use tokio::sync::mpsc;
 
-use crate::{Ingress, IngressEvents, IngressMetrics};
+use crate::{Ingress, IngressJournal, IngressMetrics};
 
 /// The method a transaction was submitted through.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,7 +39,7 @@ impl Method {
 /// Why a submission was not held, as the user is told.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
-    /// Refused for good: by the stateless check, before any copy saw it, or by the leader.
+    /// Refused for good: by the stateless check, before any replica saw it, or by the leader.
     Final(String),
     /// The leader refused it for now; the same bytes may be accepted later.
     NotNow {
@@ -49,7 +49,7 @@ pub enum Refusal {
         /// admitted it when the leader refused it, if a tip can help.
         min_priority_fee_per_gas: Option<U128>,
     },
-    /// The answer is unknown: no copy answered as the leader, since none leads at the moment
+    /// The answer is unknown: no replica answered as the leader, since none leads at the moment
     /// or none that may lead could take it.
     Unknown,
 }
@@ -114,8 +114,8 @@ impl From<Refusal> for ErrorObjectOwned {
 
 impl Ingress {
     /// Submits `raw` with `validity`: refuses what needs no state to refuse, sends the rest to
-    /// every copy, and answers with the first verdict of a copy that leads, or once every copy
-    /// that may lead has let the transaction go: it answered without leading, or its call
+    /// every replica, and answers with the first verdict of a replica that leads, or once every
+    /// replica that may lead has let the transaction go: it answered without leading, or its call
     /// failed.
     pub async fn submit(
         &self,
@@ -146,14 +146,14 @@ impl Ingress {
         let shaped =
             self.check.shape(&submission).map_err(|why| Refusal::Final(why.to_string()))?;
         let hash = *shaped.tx.hash();
-        IngressEvents::received(hash, method, &validity.validity);
+        IngressJournal::received(hash, method, &validity.validity);
 
         let tx = ValidatedTransaction { sender: shaped.sender, raw: submission.raw, validity };
         let tx: Arc<RawValue> = to_raw_value(&tx).expect("a transaction encodes to JSON").into();
-        // Room for every copy that may lead, so none waits to answer.
-        let (reply, mut verdicts) = mpsc::channel(self.copies.len().max(1));
-        for copy in &self.copies {
-            copy.send(hash, &tx, &reply);
+        // Room for every replica that may lead, so none waits to answer.
+        let (reply, mut verdicts) = mpsc::channel(self.replicas.len().max(1));
+        for replica in &self.replicas {
+            replica.send(hash, &tx, &reply);
         }
         drop(reply);
         match verdicts.recv().await {

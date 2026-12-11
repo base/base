@@ -1,4 +1,4 @@
-//! The reads that need the pool, forwarded to the copy that leads.
+//! The reads that need the pool, forwarded to the replica that leads.
 
 use std::sync::atomic::Ordering;
 
@@ -17,7 +17,7 @@ pub const FORWARDED_READS: [&str; 3] =
 
 /// Most forwarded reads one ingress has in flight to the leader; more wait for a slot. Each holds
 /// one of the leader's connections, of which a reth node accepts 500 by default
-/// (`--rpc.max-connections`), and the leader needs some for the batches and the loads: at 64,
+/// (`--rpc.max-connections`), and the leader needs some for the batches and the reloads: at 64,
 /// seven ingresses' reads leave it more than 50.
 pub const MAX_READS: usize = 64;
 
@@ -43,18 +43,18 @@ impl ToRpcParams for RawParams {
 }
 
 impl Ingress {
-    /// Forwards `method` with `params` to the copy that leads, and returns its answer, errors
-    /// included. With no copy known to lead, the user is told to retry at once.
+    /// Forwards `method` with `params` to the replica that leads, and returns its answer, errors
+    /// included. With no replica known to lead, the user is told to retry at once.
     pub async fn forward(
         &self,
         method: &str,
         params: RawParams,
     ) -> Result<Box<RawValue>, ErrorObjectOwned> {
-        let Some(copy) = self.leader.load(Ordering::Relaxed).checked_sub(1) else {
+        let Some(replica) = self.leader.load(Ordering::Relaxed).checked_sub(1) else {
             let why = "no copy leads at the moment; retry later";
             return Err(ErrorObjectOwned::owned(Refusal::UNKNOWN, why, None::<()>));
         };
-        match self.copies[copy].reads.request(method, params).await {
+        match self.replicas[replica].reads.request(method, params).await {
             Ok(answer) => Ok(answer),
             Err(ClientError::Call(error)) => Err(error),
             Err(error) => Err(ErrorObjectOwned::owned(

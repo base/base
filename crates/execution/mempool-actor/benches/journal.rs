@@ -9,7 +9,7 @@ use std::{
 
 use alloy_primitives::{B256, U256};
 use base_mempool::{Effects, Status};
-use base_mempool_actor::PoolEvents;
+use base_mempool_actor::PoolJournal;
 use base_mempool_check::PooledTx;
 use base_observability_events::{
     GlobalTransactionEventWriter, TransactionEventProducer, TransactionEventWriterConfig,
@@ -49,7 +49,7 @@ fn bench_journal(c: &mut Criterion) {
             let mut spent = Duration::ZERO;
             for _ in 0..iters {
                 let start = Instant::now();
-                PoolEvents::record(black_box(&fx), false);
+                PoolJournal::record(black_box(&fx), false);
                 spent += start.elapsed();
                 thread::sleep(DRAIN);
             }

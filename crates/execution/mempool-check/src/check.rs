@@ -72,7 +72,7 @@ impl Check {
     /// The rules of the check that need neither a head nor state: the size bound, the
     /// predicates' shape, the decoding, the fee caps, the chain id, and the signatures of
     /// the sender, the payer and the predicates. A trusted submission skips recovering a
-    /// classic sender and verifying the predicates' signature; a Base transaction is still
+    /// Ethereum sender and verifying the predicates' signature; a Base transaction is still
     /// authorized.
     ///
     /// Every refusal is [`CheckFinal`], the one [`Self::check`] gives for the same submission.
@@ -90,16 +90,16 @@ impl Check {
                 (authorized.sender, authorized.payer, authorized.delegation)
             }
             BasePooledTransaction::Legacy(signed) => {
-                self.shape_classic(signed, *tx.hash(), submission)?
+                self.shape_ethereum(signed, *tx.hash(), submission)?
             }
             BasePooledTransaction::Eip2930(signed) => {
-                self.shape_classic(signed, *tx.hash(), submission)?
+                self.shape_ethereum(signed, *tx.hash(), submission)?
             }
             BasePooledTransaction::Eip1559(signed) => {
-                self.shape_classic(signed, *tx.hash(), submission)?
+                self.shape_ethereum(signed, *tx.hash(), submission)?
             }
             BasePooledTransaction::Eip7702(signed) => {
-                self.shape_classic(signed, *tx.hash(), submission)?
+                self.shape_ethereum(signed, *tx.hash(), submission)?
             }
         };
         Ok(Shaped { tx, sender, payer, delegation, predicates })
@@ -133,16 +133,16 @@ impl Check {
                 self.reduce_base(head, &mut reader, signed, &shaped, raw)?
             }
             BasePooledTransaction::Legacy(signed) => {
-                self.reduce_classic(head, &mut reader, signed, shaped.sender, raw)?
+                self.reduce_ethereum(head, &mut reader, signed, shaped.sender, raw)?
             }
             BasePooledTransaction::Eip2930(signed) => {
-                self.reduce_classic(head, &mut reader, signed, shaped.sender, raw)?
+                self.reduce_ethereum(head, &mut reader, signed, shaped.sender, raw)?
             }
             BasePooledTransaction::Eip1559(signed) => {
-                self.reduce_classic(head, &mut reader, signed, shaped.sender, raw)?
+                self.reduce_ethereum(head, &mut reader, signed, shaped.sender, raw)?
             }
             BasePooledTransaction::Eip7702(signed) => {
-                self.reduce_classic(head, &mut reader, signed, shaped.sender, raw)?
+                self.reduce_ethereum(head, &mut reader, signed, shaped.sender, raw)?
             }
         };
         let size = raw.len();
@@ -196,7 +196,7 @@ impl Check {
     /// The stateless rules of a legacy, EIP-2930, EIP-1559 or EIP-7702 transaction, then its
     /// signature, unless a trusted caller sent its sender, and its predicates'. Returns its
     /// sender, its payer (the sender) and the delegation it installs (none of its own).
-    fn shape_classic<T: Transaction>(
+    fn shape_ethereum<T: Transaction>(
         &self,
         signed: &Signed<T>,
         tx_hash: B256,
@@ -261,7 +261,7 @@ impl Check {
     ///
     /// The sender pays gas, L1 and operator fees, and the value, which the protocol requires
     /// up front; the lane is the account nonce.
-    fn reduce_classic<T: Transaction, S: State + ?Sized>(
+    fn reduce_ethereum<T: Transaction, S: State + ?Sized>(
         &self,
         head: &Head,
         reader: &mut Reader<'_, S>,
@@ -388,7 +388,7 @@ impl Check {
                 return Err(CheckFinal::DelegationOverCode.into());
             }
         }
-        let sponsor = if shaped.payer == sender {
+        let payer = if shaped.payer == sender {
             None
         } else {
             reader.account(shaped.payer)?;
@@ -405,7 +405,7 @@ impl Check {
                 coinbase_tip,
                 l1_units: head.l1_units(raw),
             },
-            accounts: Accounts { sender: Charge { account: sender, value: U256::ZERO }, sponsor },
+            accounts: Accounts { sender: Charge { account: sender, value: U256::ZERO }, payer },
             window: Window {
                 first_ms: tx.valid_after_ms(),
                 last_ms: tx.last_valid_ms().unwrap_or(u64::MAX),

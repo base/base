@@ -556,11 +556,11 @@ where
     deserializer.deserialize_seq(BoundedPredicatesVisitor)
 }
 
-/// Why a copy refuses a validity sidecar from a trusted caller before its mempool checks the
+/// Why a replica refuses a validity sidecar from a trusted caller before its mempool checks the
 /// transaction.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum InadmissibleValidity {
-    /// The predicates break a limit of this copy.
+    /// The predicates break a limit of this replica.
     #[error(transparent)]
     Predicates(#[from] ValidityPredicateError),
     /// The signature is absent where the policy requires one, or present without predicates.
@@ -611,9 +611,9 @@ impl TransactionValidity {
         }
     }
 
-    /// Holds the sidecar a trusted caller sends to this copy's limits: at most
+    /// Holds the sidecar a trusted caller sends to this replica's limits: at most
     /// `max_predicates` predicates, and a signature present as `mode` requires. The builder RPC
-    /// and the peer loader both admit by this rule.
+    /// and the peer reloader both admit by this rule.
     pub fn admit(
         &self,
         max_predicates: usize,

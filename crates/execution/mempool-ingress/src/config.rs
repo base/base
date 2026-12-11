@@ -14,13 +14,13 @@ pub struct IngressConfig {
     pub chain_id: u64,
     /// Where the JSON-RPC server listens.
     pub listen: SocketAddr,
-    /// The builder RPCs of the copies that may lead: the sequencers. The first one to answer a
+    /// The builder RPCs of the replicas that may lead: the sequencers. The first one to answer a
     /// batch as the leader gives the user its verdict.
     pub sequencers: Vec<Url>,
-    /// The builder RPCs of the copies that only follow (builders that never lead): they get every
-    /// transaction, and their verdicts and leader bit are ignored.
+    /// The builder RPCs of the replicas that never lead (builders without a sequencer): they get
+    /// every transaction, and their verdicts and leader bit are ignored.
     pub observers: Vec<Url>,
-    /// How the signature over validity predicates is checked. The copies trust what the ingress
+    /// How the signature over validity predicates is checked. The replicas trust what the ingress
     /// sends, so this is the only place it is verified.
     pub signature_mode: ValiditySignatureMode,
     /// Timeouts and the outbox bound.
@@ -30,14 +30,14 @@ pub struct IngressConfig {
 /// Timeouts and the outbox bound. Constants in production; tests shorten them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
-    /// Longest one call to a copy may take.
+    /// Longest one call to a replica may take.
     pub request: Duration,
-    /// How long a copy may go without a call: an idle copy gets an empty batch, which keeps the
-    /// leader known. In production,
-    /// [`LEADER_POLL_INTERVAL`], the pace at which a copy learns whether its sequencer leads.
+    /// How long a replica may go without a call: an idle replica gets an empty batch, which keeps
+    /// the leader known. In production, [`LEADER_POLL_INTERVAL`], the pace at which a replica
+    /// learns whether its sequencer leads.
     pub ping: Duration,
-    /// Bytes of transactions waiting for one copy. A transaction that would go over is dropped
-    /// for that copy, which then reloads its peers' pools.
+    /// Bytes of transactions waiting for one replica. A transaction that would go over is dropped
+    /// for that replica, which then reloads its peers' pools.
     pub outbox_bytes: usize,
 }
 

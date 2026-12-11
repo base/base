@@ -1,8 +1,8 @@
-//! A starting copy loads its peers' pools. It admits the pool of every peer that serves it,
-//! page by page, skipping one that does not, and only then serves its own, so a starting copy
-//! never loads another starting one. It admits a page once its head reaches the block the peer
-//! served it at. A loaded copy loads again when a gap is reported to it, at
-//! most once per cooldown, and loads a peer that did not serve again after the cooldown.
+//! A starting replica reloads its peers' pools. It admits the pool of every peer that serves it,
+//! page by page, skipping one that does not, and only then serves its own, so a starting replica
+//! never reloads another starting one. It admits a page once its head reaches the block the peer
+//! served it at. A reloaded replica reloads when a gap is reported to it, at
+//! most once per cooldown, and reloads a peer that did not serve again after the cooldown.
 
 use core::{net::Ipv4Addr, time::Duration};
 use std::{
@@ -19,7 +19,7 @@ use alloy_provider::Provider;
 use alloy_signer_local::PrivateKeySigner;
 use base_builder_core::{
     BuilderApiExtension, BuilderApiExtensionArgs, BuilderApiExtensionConfig, BuilderConfig,
-    MempoolFlag, MempoolLoader,
+    MempoolFlag, MempoolReloader,
     test_utils::{
         ChainDriver, Ipc, LocalInstance, LocalInstanceBuilder, builder_signer, default_node_config,
         funded_signer, get_available_port, validity_expiry,
@@ -28,7 +28,7 @@ use base_builder_core::{
 use base_mempool::Status;
 use base_mempool_actor::{Mempool, MempoolMode};
 use base_mempool_rpc::{
-    InsertResponse, MempoolSnapshot, TransactionValidity, ValidatedTransaction, ValidityOperator,
+    InsertResponse, MempoolPage, TransactionValidity, ValidatedTransaction, ValidityOperator,
     ValidityPredicate, WireVerdict,
 };
 use jsonrpsee::{
@@ -38,9 +38,12 @@ use jsonrpsee::{
 };
 use url::Url;
 
-/// A node whose new mempool is on and loads from `peers`, with its builder RPC also on HTTP at
+/// A node whose new mempool is on and reloads from `peers`, with its builder RPC also on HTTP at
 /// `http_port` when given.
-async fn copy(peers: Vec<Url>, http_port: Option<u16>) -> eyre::Result<(LocalInstance, Mempool)> {
+async fn replica(
+    peers: Vec<Url>,
+    http_port: Option<u16>,
+) -> eyre::Result<(LocalInstance, Mempool)> {
     let mut node = default_node_config();
     if let Some(port) = http_port {
         node.rpc.http = true;
@@ -78,7 +81,7 @@ async fn wire(
     }
 }
 
-/// The builder RPC of the copy listening on `port`.
+/// The builder RPC of the replica listening on `port`.
 fn peer(port: u16) -> eyre::Result<Url> {
     Ok(format!("http://127.0.0.1:{port}").parse()?)
 }
@@ -88,8 +91,8 @@ fn statuses(pool: &Mempool, txs: &[ValidatedTransaction]) -> Vec<Option<Status>>
     txs.iter().map(|tx| pool.get(&keccak256(&tx.raw)).map(|record| record.status)).collect()
 }
 
-async fn snapshot(driver: &ChainDriver<Ipc>) -> eyre::Result<MempoolSnapshot> {
-    Ok(driver.provider().raw_request("base_mempoolSnapshot".into(), (None::<TxHash>,)).await?)
+async fn snapshot(driver: &ChainDriver<Ipc>) -> eyre::Result<MempoolPage> {
+    Ok(driver.provider().raw_request("base_mempoolPage".into(), (None::<TxHash>,)).await?)
 }
 
 /// Inserts `txs` as one batch, and returns whether the mempool holds each.
@@ -101,21 +104,21 @@ async fn holds(driver: &ChainDriver<Ipc>, txs: &[ValidatedTransaction]) -> eyre:
     Ok(response.verdicts.iter().all(|verdict| *verdict == WireVerdict::Held))
 }
 
-/// Waits up to 10 seconds for `pool` to be loaded.
+/// Waits up to 10 seconds for `pool` to be reloaded.
 async fn wait_loaded(pool: &Mempool) {
     for _ in 0..100 {
-        if pool.is_loaded() {
+        if pool.is_reloaded() {
             return;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    panic!("the pool did not load");
+    panic!("the pool did not reload");
 }
 
 #[tokio::test]
 async fn a_starting_copy_loads_its_peers() -> eyre::Result<()> {
     let port = get_available_port();
-    let (a, a_pool) = copy(Vec::new(), Some(port)).await?;
+    let (a, a_pool) = replica(Vec::new(), Some(port)).await?;
     let a_driver = a.driver().await?;
     a_driver.build_new_block().await?;
     // Two Ready transactions, one behind a nonce gap, one waiting on a storage condition.
@@ -139,11 +142,11 @@ async fn a_starting_copy_loads_its_peers() -> eyre::Result<()> {
     let held =
         vec![Some(Status::Ready), Some(Status::Ready), Some(Status::Parked), Some(Status::Parked)];
     assert_eq!(statuses(&a_pool, &txs), held);
-    assert!(a_pool.is_loaded(), "a copy without peers has nothing to load");
+    assert!(a_pool.is_reloaded(), "a replica without peers has nothing to reload");
 
-    let (b, b_pool) = copy(vec![peer(get_available_port())?, peer(port)?], None).await?;
+    let (b, b_pool) = replica(vec![peer(get_available_port())?, peer(port)?], None).await?;
     let b_driver = b.driver().await?;
-    // B loads once its head reaches A's, and skips the peer that does not answer.
+    // B reloads once its head reaches A's, and skips the peer that does not answer.
     b_driver.build_new_block().await?;
     wait_loaded(&b_pool).await;
     assert_eq!(statuses(&b_pool, &txs), held, "B holds what A holds, as A holds it");
@@ -153,21 +156,21 @@ async fn a_starting_copy_loads_its_peers() -> eyre::Result<()> {
 
     let block = b_driver.build_new_block().await?;
     let included: Vec<TxHash> = block.transactions.hashes().collect();
-    assert!(hashes[..2].iter().all(|hash| included.contains(hash)), "B builds what it loaded");
+    assert!(hashes[..2].iter().all(|hash| included.contains(hash)), "B builds what it reloaded");
     Ok(())
 }
 
-/// A loader asks every peer, page by page, and skips one that does not serve: the pool ends
+/// A reloader asks every peer, page by page, and skips one that does not serve: the pool ends
 /// with the union of what the serving peers hold.
 #[tokio::test]
 async fn a_loader_pages_every_peer_that_serves() -> eyre::Result<()> {
     let (a_port, d_port) = (get_available_port(), get_available_port());
-    let (a, _) = copy(Vec::new(), Some(a_port)).await?;
+    let (a, _) = replica(Vec::new(), Some(a_port)).await?;
     let a_driver = a.driver().await?;
     a_driver.build_new_block().await?;
-    let (d, _) = copy(Vec::new(), Some(d_port)).await?;
+    let (d, _) = replica(Vec::new(), Some(d_port)).await?;
     let d_driver = d.driver().await?;
-    let (target, pool) = copy(Vec::new(), None).await?;
+    let (target, pool) = replica(Vec::new(), None).await?;
     target.driver().await?.build_new_block().await?;
 
     // D holds the nonce A misses.
@@ -181,25 +184,27 @@ async fn a_loader_pages_every_peer_that_serves() -> eyre::Result<()> {
     let on_d = vec![wire(&d_driver, &alice, 2, Vec::new()).await];
     assert!(holds(&a_driver, &on_a).await?, "A holds each");
     assert!(holds(&d_driver, &on_d).await?, "D holds it");
-    let load = |peers: Vec<Url>| {
+    let reload = |peers: Vec<Url>| {
         let checks = BuilderApiExtensionConfig::default();
-        let loader = MempoolLoader {
+        let reloader = MempoolReloader {
             mempool: pool.clone(),
             peers,
             checks,
-            cooldown: MempoolLoader::RELOAD_COOLDOWN,
+            cooldown: MempoolReloader::RELOAD_COOLDOWN,
         };
-        async move { tokio::time::timeout(Duration::from_secs(30), loader.load(&loader.peers)).await }
+        async move {
+            tokio::time::timeout(Duration::from_secs(30), reloader.reload(&reloader.peers)).await
+        }
     };
 
     let silent = peer(get_available_port())?;
-    let failed = load(vec![silent.clone(), peer(a_port)?]).await?;
+    let failed = reload(vec![silent.clone(), peer(a_port)?]).await?;
     assert_eq!(failed, vec![silent], "the silent peer did not serve");
     let ready = Some(Status::Ready);
     assert_eq!(statuses(&pool, &on_a), vec![ready, ready, Some(Status::Parked), ready]);
     assert_eq!(statuses(&pool, &on_d), vec![None]);
 
-    assert!(load(vec![peer(a_port)?, peer(d_port)?]).await?.is_empty());
+    assert!(reload(vec![peer(a_port)?, peer(d_port)?]).await?.is_empty());
     assert_eq!(statuses(&pool, &on_d), vec![ready], "a peer after one that served is asked too");
     assert_eq!(statuses(&pool, &on_a), vec![ready; 4], "the union fills alice's gap");
     Ok(())
@@ -217,11 +222,11 @@ impl FakePeer {
     async fn start(txs: Vec<ValidatedTransaction>, head: u64, fails: usize) -> eyre::Result<Self> {
         let requests = Arc::new(AtomicUsize::new(0));
         let mut module = RpcModule::new((Arc::clone(&requests), txs));
-        module.register_method("base_mempoolSnapshot", move |_, peer, _| {
+        module.register_method("base_mempoolPage", move |_, peer, _| {
             if peer.0.fetch_add(1, Ordering::SeqCst) < fails {
                 return Err(ErrorObjectOwned::owned(-32000, "unavailable", None::<()>));
             }
-            Ok(MempoolSnapshot { txs: peer.1.clone(), next: None, head })
+            Ok(MempoolPage { txs: peer.1.clone(), next: None, head })
         })?;
         let server = Server::builder().build("127.0.0.1:0").await?;
         let url = format!("http://{}", server.local_addr()?).parse()?;
@@ -233,32 +238,32 @@ impl FakePeer {
     }
 }
 
-/// The peers that did not serve a load are loaded again after the cooldown, unasked, and only
+/// The peers that did not serve a reload are reloaded after the cooldown, unasked, and only
 /// they: a peer that served is not paged again until a reload is asked for.
 #[tokio::test]
 async fn a_peer_that_did_not_serve_is_loaded_again_alone() -> eyre::Result<()> {
-    let (target, pool) = copy(Vec::new(), None).await?;
+    let (target, pool) = replica(Vec::new(), None).await?;
     let driver = target.driver().await?;
     driver.build_new_block().await?;
     let missed = vec![wire(&driver, &funded_signer(), 0, Vec::new()).await];
     let (serving, flaky) =
         (FakePeer::start(Vec::new(), 0, 0).await?, FakePeer::start(missed.clone(), 0, 1).await?);
     let cooldown = Duration::from_millis(500);
-    let loader = MempoolLoader {
+    let reloader = MempoolReloader {
         mempool: pool.clone(),
         peers: vec![serving.url.clone(), flaky.url.clone()],
         checks: BuilderApiExtensionConfig::default(),
         cooldown,
     };
     let started = Instant::now();
-    let reloads = tokio::spawn(loader.run());
+    let reloads = tokio::spawn(reloader.run());
     for _ in 0..100 {
         if pool.len() == 1 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert_eq!(statuses(&pool, &missed), vec![Some(Status::Ready)], "loaded from the flaky peer");
+    assert_eq!(statuses(&pool, &missed), vec![Some(Status::Ready)], "reloaded from the flaky peer");
     assert!(started.elapsed() >= cooldown, "the second request waited for the cooldown");
     tokio::time::sleep(2 * cooldown).await;
     reloads.abort();
@@ -270,43 +275,43 @@ async fn a_peer_that_did_not_serve_is_loaded_again_alone() -> eyre::Result<()> {
     Ok(())
 }
 
-/// A copy behind the head a peer served its pool at, as a restarted one importing the chain
+/// A replica behind the head a peer served its pool at, as a restarted one importing the chain
 /// is, admits the page only once its own head reaches that block: checked against an older
 /// state, a transaction the peer's state funds or allows would be refused.
 #[tokio::test]
 async fn a_load_waits_for_the_head_the_peer_served_it_at() -> eyre::Result<()> {
-    let (target, pool) = copy(Vec::new(), None).await?;
+    let (target, pool) = replica(Vec::new(), None).await?;
     let driver = target.driver().await?;
     let txs = vec![wire(&driver, &funded_signer(), 0, Vec::new()).await];
     let peer = FakePeer::start(txs.clone(), 2, 0).await?;
-    let loader = MempoolLoader {
+    let reloader = MempoolReloader {
         mempool: pool.clone(),
         peers: vec![peer.url.clone()],
         checks: BuilderApiExtensionConfig::default(),
-        cooldown: MempoolLoader::RELOAD_COOLDOWN,
+        cooldown: MempoolReloader::RELOAD_COOLDOWN,
     };
-    let load = tokio::spawn(async move { loader.load(&loader.peers).await });
+    let reload = tokio::spawn(async move { reloader.reload(&reloader.peers).await });
 
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(peer.requests(), 1, "the page was served");
     assert_eq!(statuses(&pool, &txs), vec![None], "nothing admitted at head 0");
     driver.build_new_block().await?;
     driver.build_new_block().await?;
-    let failed = tokio::time::timeout(Duration::from_secs(10), load).await??;
+    let failed = tokio::time::timeout(Duration::from_secs(10), reload).await??;
     assert!(failed.is_empty());
     assert_eq!(statuses(&pool, &txs), vec![Some(Status::Ready)], "admitted at head 2");
     Ok(())
 }
 
-/// A v2 call that reports a gap makes the copy load its peers' pools again, so it ends up
+/// A v2 call that reports a gap makes the replica reload its peers' pools again, so it ends up
 /// holding what it missed; another gap during the reload's cooldown waits for it to end.
 #[tokio::test]
 async fn a_reported_gap_reloads_the_peers_pools_once_per_cooldown() -> eyre::Result<()> {
     let port = get_available_port();
-    let (a, _) = copy(Vec::new(), Some(port)).await?;
+    let (a, _) = replica(Vec::new(), Some(port)).await?;
     let a_driver = a.driver().await?;
     a_driver.build_new_block().await?;
-    let (b, b_pool) = copy(vec![peer(port)?], None).await?;
+    let (b, b_pool) = replica(vec![peer(port)?], None).await?;
     let b_driver = b.driver().await?;
     b_driver.build_new_block().await?;
     wait_loaded(&b_pool).await;

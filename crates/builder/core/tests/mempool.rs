@@ -35,7 +35,7 @@ use base_mempool_actor::{ChainSource, Mempool, MempoolMode};
 use base_mempool_check::{Head, ValiditySignatureMode};
 use base_mempool_reth::RethChain;
 use base_mempool_rpc::{
-    InsertResponse, MempoolSnapshot, TransactionValidity, ValidatedTransaction, ValidityOperator,
+    InsertResponse, MempoolPage, TransactionValidity, ValidatedTransaction, ValidityOperator,
     ValidityPredicate, WireVerdict,
 };
 use base_node_runner::{BaseNodeExtension, NodeHooks};
@@ -190,8 +190,8 @@ async fn insert(
     let latest = provider.get_block_number().await?;
     let caught_up = async {
         loop {
-            let snapshot: Result<MempoolSnapshot, _> =
-                provider.raw_request("base_mempoolSnapshot".into(), (None::<TxHash>,)).await;
+            let snapshot: Result<MempoolPage, _> =
+                provider.raw_request("base_mempoolPage".into(), (None::<TxHash>,)).await;
             if snapshot.is_ok_and(|snapshot| snapshot.head >= latest) {
                 return;
             }
@@ -261,9 +261,9 @@ async fn converted_blocks_agree_with_the_node_state() -> eyre::Result<()> {
         assert_eq!(included(&block, &hashes), hashes);
     }
 
-    let tip = driver.latest().await?.header.number;
+    let head = driver.latest().await?.header.number;
     let mut checked = 0;
-    for number in 1..=tip {
+    for number in 1..=head {
         let hash = driver.provider().get_block_by_number(number.into()).await?.unwrap().header.hash;
         let Some(block) = chain.block(hash) else { continue };
         let parent = chain.state(block.block().parent)?;
@@ -284,7 +284,7 @@ async fn converted_blocks_agree_with_the_node_state() -> eyre::Result<()> {
         assert_eq!(read, *head, "head of block {number}");
         checked += 1;
     }
-    assert!(chain.block(driver.latest().await?.header.hash).is_some(), "the tip is in memory");
+    assert!(chain.block(driver.latest().await?.header.hash).is_some(), "the head is in memory");
     assert!(checked >= 2, "only {checked} blocks in memory");
     assert!(mempool.audit().expect("the pool runs").is_ok());
     Ok(())
@@ -471,7 +471,7 @@ async fn once_on_what_a_full_block_leaves_out_joins_the_next() -> eyre::Result<(
     let (instance, _, _) = instance(MempoolFlag::On).await?;
     let driver = instance.driver().await?;
     let accounts = driver.fund_accounts(3, ONE_ETH).await?;
-    // Room for the L1 info deposit, two transfers and the reserve of a third, not three.
+    // Block room for the L1 info deposit, two transfers and the reserve of a third, not three.
     let system = driver.build_new_block().await?.header.gas_used;
     let driver = driver.with_gas_limit(system + TRANSFER_GAS + RESERVED + TRANSFER_GAS / 2);
     let mut txs = Vec::new();
@@ -805,7 +805,7 @@ async fn once_on_a_transaction_over_the_da_limit_waits_for_it_to_rise() -> eyre:
 }
 
 /// A transaction that reserves more gas than one payload's gas limit is left out and stays
-/// pooled: the limit comes with each payload, and the next one with room includes it.
+/// pooled: the limit comes with each payload, and the next one with block room includes it.
 #[tokio::test]
 async fn once_on_a_transaction_over_a_payload_gas_limit_waits_for_room() -> eyre::Result<()> {
     let (instance, mempool, _) = instance(MempoolFlag::On).await?;

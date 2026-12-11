@@ -13,7 +13,7 @@ use base_common_rpc_types::BaseTransactionRequest;
 use base_execution_txpool::BasePooledTransaction;
 use base_mempool_check::ValiditySignatureMode;
 use base_mempool_rpc::{
-    DEFAULT_MAX_VALIDITY_PREDICATES, InsertResponse, MempoolSnapshot, TransactionValidity,
+    DEFAULT_MAX_VALIDITY_PREDICATES, InsertResponse, MempoolPage, TransactionValidity,
     ValidatedTransaction, ValidityAuthorization, ValidityOperator, ValidityPredicate,
 };
 use base_node_runner::test_utils::TestHarness;
@@ -83,8 +83,7 @@ async fn with_the_mempool_off_the_builder_rpc_refuses() -> eyre::Result<()> {
     let insert = client
         .request::<_, InsertResponse>("base_insertValidatedTransactionsV2", (vec![tx], false))
         .await;
-    let snapshot =
-        client.request::<_, MempoolSnapshot>("base_mempoolSnapshot", (None::<TxHash>,)).await;
+    let snapshot = client.request::<_, MempoolPage>("base_mempoolPage", (None::<TxHash>,)).await;
     for error in [insert.unwrap_err(), snapshot.unwrap_err()] {
         let RpcError::ErrorResp(error) = error else { panic!("a JSON-RPC error, not {error}") };
         assert_eq!(error.code, -32002, "{error}");

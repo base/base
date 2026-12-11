@@ -67,14 +67,14 @@ impl From<SendRawTransactionValidityOptions> for TransactionValidity {
     }
 }
 
-/// A page of a copy's pool, as `base_mempoolSnapshot` answers it.
+/// A page of a replica's pool, as `base_mempoolPage` answers it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MempoolSnapshot {
+pub struct MempoolPage {
     /// The transactions, by hash.
     pub txs: Vec<ValidatedTransaction>,
     /// Where the next page starts, or `None` on the last page.
     pub next: Option<TxHash>,
-    /// The number of the copy's pool head when it served the page: its transactions were
+    /// The number of the replica's pool head when it served the page: its transactions were
     /// checked against that block's state.
     pub head: u64,
 }
@@ -82,7 +82,7 @@ pub struct MempoolSnapshot {
 /// What `base_insertValidatedTransactionsV2` answers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InsertResponse {
-    /// Whether this copy's sequencer was the active one when the batch was answered: only a
+    /// Whether this replica's sequencer was the active one when the batch was answered: only a
     /// leader's verdicts are the ones to give users.
     pub leader: bool,
     /// One verdict per transaction, in order.

@@ -21,6 +21,6 @@ pub use validity_authorization::{ValidityAuthorization, ValidityAuthorizationErr
 
 mod wire;
 pub use wire::{
-    InsertResponse, MempoolSnapshot, SendRawTransactionValidityOptions, ValidatedTransaction,
+    InsertResponse, MempoolPage, SendRawTransactionValidityOptions, ValidatedTransaction,
     WireVerdict,
 };

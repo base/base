@@ -177,7 +177,7 @@ fn cost(tx: &TestTx, account: Address, prices: &Prices) -> U256 {
         + U256::from(tx.l1_units) * prices.l1.num / U256::from(prices.l1.den.get())
         + gas * prices.operator.num / U256::from(prices.operator.den.get())
         + prices.operator_constant;
-    let payer = tx.sponsor.unwrap_or(tx.sender);
+    let payer = tx.payer.unwrap_or(tx.sender);
     let mut cost = U256::ZERO;
     if account == tx.sender {
         cost += tx.value + tx.coinbase_tip;
@@ -190,7 +190,7 @@ fn cost(tx: &TestTx, account: Address, prices: &Prices) -> U256 {
 
 fn accounts(tx: &TestTx) -> Vec<Address> {
     let mut accounts = vec![tx.sender];
-    accounts.extend(tx.sponsor);
+    accounts.extend(tx.payer);
     accounts
 }
 
@@ -636,7 +636,7 @@ fn scale(subject: Subject, value: u64) -> U256 {
 #[derive(Debug, Clone)]
 struct AdmitSpec {
     sender: usize,
-    sponsor: Option<usize>,
+    payer: Option<usize>,
     nonce: u64,
     one_time_id: Option<u8>,
     /// Start and length of the window, in blocks from the next one; no end if `None`.
@@ -730,7 +730,7 @@ fn admit_spec() -> impl Strategy<Value = AdmitSpec> {
     )
         .prop_map(
             |(
-                (sender, sponsor, nonce),
+                (sender, payer, nonce),
                 (one_time_id, window),
                 (max_fee, tip, gas, value, coinbase),
                 (size, l1),
@@ -738,7 +738,7 @@ fn admit_spec() -> impl Strategy<Value = AdmitSpec> {
                 stale,
             )| AdmitSpec {
                 sender,
-                sponsor,
+                payer,
                 nonce,
                 one_time_id,
                 window,
@@ -832,7 +832,7 @@ fn test_tx(id: u64, spec: &AdmitSpec, world: &World) -> TestTx {
     tx.gas = spec.gas;
     tx.value = U256::from(spec.value);
     tx.coinbase_tip = U256::from(spec.coinbase);
-    tx.sponsor = spec.sponsor.map(|sponsor| ADDRESSES[sponsor]).filter(|s| *s != tx.sender);
+    tx.payer = spec.payer.map(|payer| ADDRESSES[payer]).filter(|s| *s != tx.sender);
     tx.size = spec.size;
     tx.l1_units = spec.l1;
     tx.predicates = spec
@@ -1170,7 +1170,7 @@ proptest! {
 }
 
 /// A lane suffix counts toward the eviction scan. The newcomer, Ready on sender 3's empty
-/// nonce, needs room in a full regular budget. Sender 2's Parked nonce 1 is evicted with its
+/// nonce, needs pool room in a full regular budget. Sender 2's Parked nonce 1 is evicted with its
 /// validity successor, which is not enough, and the next candidate, sender 2's Ready nonce 0,
 /// would bring a suffix of three: the scan of six ends before it.
 #[test]
@@ -1178,7 +1178,7 @@ fn eviction_scan_counts_lane_suffixes() {
     let admit = |sender, nonce, max_fee, tip, coinbase, size, predicates: Vec<(usize, Op, u64)>| {
         Action::Admit(AdmitSpec {
             sender,
-            sponsor: None,
+            payer: None,
             nonce,
             one_time_id: None,
             window: None,

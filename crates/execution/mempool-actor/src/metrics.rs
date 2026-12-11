@@ -15,7 +15,7 @@ base_metrics::define_metrics! {
     #[describe("Pooled transactions, by status")]
     #[label(name = "status", default = ["ready", "parked"])]
     txs: gauge,
-    #[describe("1 once the pool loaded a peer's pool at start, or found none to load from; 0 before")]
+    #[describe("1 once the pool reloaded a peer's pool at start, or found none to reload from; 0 before")]
     loaded: gauge,
     #[describe("Reloads of the peers' pools this pool asked for, after the sending node reported a gap. Asks during a reload or its cooldown make one more reload")]
     reload_requests: counter,

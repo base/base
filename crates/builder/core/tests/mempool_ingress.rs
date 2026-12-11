@@ -1,7 +1,7 @@
-//! The ingress end to end: two copies on local nodes with the new mempool on, both sequencers of
-//! one ingress the test starts. The test sets the leader bit each copy reports, as the leadership
-//! probe would from its consensus node. Copy B loads from A, and the test can reach it through a
-//! TCP relay it cuts, as a network partition would.
+//! The ingress end to end: two replicas on local nodes with the new mempool on, both sequencers of
+//! one ingress the test starts. The test sets the leader bit each replica reports, as the
+//! leadership probe would from its consensus node. Replica B reloads from A, and the test can reach
+//! it through a TCP relay it cuts, as a network partition would.
 
 use core::{
     net::Ipv4Addr,
@@ -44,7 +44,7 @@ use tokio::{
 };
 use url::Url;
 
-/// One copy: a local node whose new mempool is on, with its builder RPC and the pending reads
+/// One replica: a local node whose new mempool is on, with its builder RPC and the pending reads
 /// on HTTP.
 struct Node {
     // Keeps the node running.
@@ -56,7 +56,7 @@ struct Node {
 }
 
 impl Node {
-    /// Starts a copy that loads from `peers`, has built a block, and so has loaded.
+    /// Starts a replica that reloads from `peers`, has built a block, and so has reloaded.
     async fn start(peers: Vec<Url>, leader: bool) -> eyre::Result<Self> {
         let port = get_available_port();
         let mut node = default_node_config();
@@ -82,7 +82,7 @@ impl Node {
         let pool = pool.clone();
         let driver = instance.driver().await?;
         driver.build_new_block().await?;
-        eventually("the pool loads", || pool.is_loaded()).await;
+        eventually("the pool reloads", || pool.is_reloaded()).await;
         Ok(Self { _instance: instance, driver, pool, leader, port })
     }
 
@@ -225,9 +225,9 @@ async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
     panic!("timed out waiting until {what}");
 }
 
-/// The leader's verdict answers the user, and both copies hold what it holds: the leader builds
+/// The leader's verdict answers the user, and both replicas hold what it holds: the leader builds
 /// it, the pending reads through the ingress count it, and what the leader refuses, or the
-/// ingress refuses on its own, no copy holds.
+/// ingress refuses on its own, no replica holds.
 #[tokio::test]
 async fn the_leaders_verdict_answers_and_both_copies_hold_what_it_holds() -> eyre::Result<()> {
     let a = Node::start(Vec::new(), true).await?;
@@ -257,7 +257,7 @@ async fn the_leaders_verdict_answers_and_both_copies_hold_what_it_holds() -> eyr
     assert_eq!(count("pending").await?, U256::from(2));
     assert_eq!(count("latest").await?, U256::ZERO);
 
-    // A predicate the chain does not meet yet parks on both copies.
+    // A predicate the chain does not meet yet parks on both replicas.
     let bob = builder_signer();
     let unmet = ValidityPredicate::Storage {
         address: Address::repeat_byte(0xc0),
@@ -272,7 +272,7 @@ async fn the_leaders_verdict_answers_and_both_copies_hold_what_it_holds() -> eyr
     assert_eq!(a.status(&hash(&parked)), Some(Status::Parked));
     eventually("B parks it", || b.status(&hash(&parked)) == Some(Status::Parked)).await;
 
-    // The ingress refuses a predicate no block can meet before any copy sees it.
+    // The ingress refuses a predicate no block can meet before any replica sees it.
     let flashblock =
         ValidityPredicate::FlashblockIndex { op: ValidityOperator::Equal, value: U256::ZERO };
     let refused = transfer(&a.driver, &bob, 1).await;
@@ -299,7 +299,7 @@ async fn the_leaders_verdict_answers_and_both_copies_hold_what_it_holds() -> eyr
     Ok(())
 }
 
-/// When the leader changes, the answer moves with it: with no copy leading the user hears
+/// When the leader changes, the answer moves with it: with no replica leading the user hears
 /// `unknown`, then the new leader answers, a resubmission of the same bytes included.
 #[tokio::test]
 async fn the_answer_follows_the_leader() -> eyre::Result<()> {
@@ -329,8 +329,8 @@ async fn the_answer_follows_the_leader() -> eyre::Result<()> {
     Ok(())
 }
 
-/// A copy cut off from the ingress misses what its outbox cannot hold. Once it is reachable
-/// again, the next call tells it of the gap, and it loads what it missed from its peer.
+/// A replica cut off from the ingress misses what its outbox cannot hold. Once it is reachable
+/// again, the next call tells it of the gap, and it reloads what it missed from its peer.
 #[tokio::test]
 async fn a_cut_copy_reloads_what_it_missed() -> eyre::Result<()> {
     let a = Node::start(Vec::new(), true).await?;
@@ -345,7 +345,7 @@ async fn a_cut_copy_reloads_what_it_missed() -> eyre::Result<()> {
         }
         txs
     };
-    // Room for 8 of them in each outbox, counted as the copies get them.
+    // Room for 8 of them in each outbox, counted as the replicas get them.
     let wire = ValidatedTransaction {
         sender: alice.address(),
         raw: txs[0].clone(),

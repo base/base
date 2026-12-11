@@ -23,8 +23,7 @@ use tracing::debug;
 
 use crate::{
     BuilderApiMetrics, DEFAULT_MAX_VALIDITY_PREDICATES, InadmissibleValidity, InsertResponse,
-    MempoolSnapshot, TransactionValidity, ValidatedTransaction, ValiditySignatureMetrics,
-    WireVerdict,
+    MempoolPage, TransactionValidity, ValidatedTransaction, ValiditySignatureMetrics, WireVerdict,
 };
 
 /// Host name of this builder, part of the validated-insert event ID.
@@ -36,31 +35,31 @@ static BUILDER_HOST: LazyLock<String> = LazyLock::new(|| {
     hostname::get().ok().and_then(|name| name.into_string().ok()).unwrap_or_default()
 });
 
-/// Most bytes of one message the copies and the ingress send each other: jsonrpsee's default
+/// Most bytes of one message the replicas and the ingress send each other: jsonrpsee's default
 /// bound on a request or response body, under the caps a reth node puts on a request (15 MB)
 /// and a response (160 MB).
 pub const MAX_MESSAGE_BYTES: usize = 10 * 1024 * 1024;
 
-/// Longest one call between the copies and the ingress may take.
+/// Longest one call between the replicas and the ingress may take.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// How often a copy learns whether its sequencer leads, and so how often the ingress needs to
-/// hear from each copy. Leadership moves rarely, and the consensus node answers the question
+/// How often a replica learns whether its sequencer leads, and so how often the ingress needs to
+/// hear from each replica. Leadership moves rarely, and the consensus node answers the question
 /// locally, so this bounds the events leaked or lost around a transfer to a few blocks.
 pub const LEADER_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 /// EIP-1474's "resource unavailable": what this node's mempool cannot serve in its state.
 const RESOURCE_UNAVAILABLE: i32 = -32002;
 
-/// RPC interface through which the ingress and the other copies reach this copy's mempool.
+/// RPC interface through which the ingress and the other replicas reach this replica's mempool.
 #[rpc(server, namespace = "base")]
 pub trait BuilderApi {
     /// Answers pre-validated transactions from the mempool: one verdict per transaction, in
-    /// order, and whether this copy's sequencer leads. An empty batch answers only whether it
+    /// order, and whether this replica's sequencer leads. An empty batch answers only whether it
     /// leads.
     ///
-    /// `gap` says the caller lost transactions for this copy since its last delivered batch.
-    /// The copy then loads its peers' pools again.
+    /// `gap` says the caller lost transactions for this replica since its last delivered batch.
+    /// The replica then reloads its peers' pools again.
     ///
     /// Only in `--mempool.mode on`. Fails as a whole otherwise, or when any entry does not
     /// deserialize as a `ValidatedTransaction`.
@@ -71,21 +70,21 @@ pub trait BuilderApi {
         gap: bool,
     ) -> RpcResult<InsertResponse>;
 
-    /// A page of the mempool, for a starting copy that loads it: the transactions whose hash
+    /// A page of the mempool, for a starting replica that reloads it: the transactions whose hash
     /// is above `after`, by hash, until their JSON reaches [`MAX_MESSAGE_BYTES`], and where the
     /// next page starts. A page holds at least one transaction, so its JSON stays under the
-    /// 160 MB a reth node answers. Refused while the mempool is off or not loaded yet.
+    /// 160 MB a reth node answers. Refused while the mempool is off or not reloaded yet.
     ///
     /// It hands out the whole pool, like the inserts it trusts: serve this API to the other
-    /// copies and the ingress only, never to the public.
-    #[method(name = "mempoolSnapshot")]
-    async fn mempool_snapshot(&self, after: Option<TxHash>) -> RpcResult<MempoolSnapshot>;
+    /// replicas and the ingress only, never to the public.
+    #[method(name = "mempoolPage")]
+    async fn mempool_page(&self, after: Option<TxHash>) -> RpcResult<MempoolPage>;
 }
 
 /// Server implementation of [`BuilderApi`] backed by the new mempool.
 ///
 /// It trusts the sender each transaction carries, which the ingress recovered, and holds the
-/// validity predicates to this copy's count limit and signature rollout policy before the
+/// validity predicates to this replica's count limit and signature rollout policy before the
 /// mempool checks the transaction. In [`MempoolMode::Off`] it refuses every call.
 #[derive(Debug)]
 pub struct BuilderApiImpl {
@@ -121,7 +120,7 @@ impl BuilderApiImpl {
         self
     }
 
-    /// Reads whether this copy's sequencer leads from `leader`, the leadership probe's bit
+    /// Reads whether this replica's sequencer leads from `leader`, the leadership probe's bit
     /// (default: never leads).
     #[must_use]
     pub fn with_leader(mut self, leader: Arc<AtomicBool>) -> Self {
@@ -159,13 +158,13 @@ impl BuilderApiServer for BuilderApiImpl {
         Ok(InsertResponse { leader: self.leader.load(Ordering::Relaxed), verdicts })
     }
 
-    async fn mempool_snapshot(&self, after: Option<TxHash>) -> RpcResult<MempoolSnapshot> {
+    async fn mempool_page(&self, after: Option<TxHash>) -> RpcResult<MempoolPage> {
         let mempool = match &self.mempool {
-            MempoolMode::On(mempool) if mempool.is_loaded() => mempool,
+            MempoolMode::On(mempool) if mempool.is_reloaded() => mempool,
             _ => {
                 return Err(ErrorObjectOwned::owned(
                     RESOURCE_UNAVAILABLE,
-                    "the mempool is off or not loaded yet",
+                    "the mempool is off or not reloaded yet",
                     None::<()>,
                 ));
             }
@@ -185,7 +184,7 @@ impl BuilderApiServer for BuilderApiImpl {
             }
             txs.push(tx);
         }
-        Ok(MempoolSnapshot { txs, next, head })
+        Ok(MempoolPage { txs, next, head })
     }
 }
 
@@ -229,7 +228,7 @@ impl BuilderApiImpl {
         results
     }
 
-    /// Holds a transaction's validity sidecar to this copy's limits
+    /// Holds a transaction's validity sidecar to this replica's limits
     /// ([`TransactionValidity::admit`]), and counts the sidecars it accepts.
     fn check_validity(&self, validity: &TransactionValidity) -> RpcResult<()> {
         validity.admit(self.max_validity_predicates, self.validity_signature_mode).map_err(

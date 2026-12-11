@@ -237,21 +237,21 @@ Forwarding:
 - `TXPOOL_VALIDATED_INSERT_REJECTED`
 
 The ingress (`base ingress`, producer `base-ingress`) sends each transaction to
-every copy of the mempool: the sequencers and the observers. It journals the
-receipt as `TXPOOL_SEND_RAW_TRANSACTION` or
+every replica of the mempool: the sequencers and the replicas that never lead. It journals
+the receipt as `TXPOOL_SEND_RAW_TRANSACTION` or
 `TXPOOL_SEND_RAW_TRANSACTION_VALIDITY` and does not journal the hand-off to each
-copy. The mempool nodes that forwarded to builders before the ingress emitted
+replica. The mempool nodes that forwarded to builders before the ingress emitted
 the four retired types, which stay in the schema so historical journals still
 parse. A send that reaches a builder is recorded by
 that builder as `TXPOOL_VALIDATED_INSERT_ACCEPTED` or
 `TXPOOL_VALIDATED_INSERT_REJECTED`, whose event ID includes the builder host and
 which only the active sequencer journals. Every builder receives every
 transaction, so a sender-side row per destination would duplicate the leader's
-verdict and add standby and observer verdicts that never decide inclusion. A
-transaction that never reaches a copy is recorded by the ingress as
-`TXPOOL_BUILDER_FORWARD_DROPPED`, with the copy in `data.copy` and the cause in
-`data.kind`: `bytes` (the copy's outbox was full), `timeout` or `refused`. The
-ingress metrics count the same drops per copy.
+verdict and add the verdicts of replicas that do not lead, which never decide
+inclusion. A transaction that never reaches a replica is recorded by the ingress as
+`TXPOOL_BUILDER_FORWARD_DROPPED`, with the replica in `data.copy` and the cause in
+`data.kind`: `bytes` (the replica's outbox was full), `timeout` or `refused`. The
+ingress metrics count the same drops per replica, under the `copy` label.
 
 One builder verdict is not journaled: a capacity discard. When a store of the
 builder's pool (validity, standard or Base transaction sidecar) is full and evicts the
@@ -323,15 +323,15 @@ Builder caveat: `BUILDER_ACCEPTED`, `BUILDER_REJECTED`, `BUILDER_DEFERRED`, and
 `payload_id` and `block_number`. The same transaction can therefore produce
 multiple decision events across build attempts. The builder does not emit
 `BUILDER_CONSIDERED`. The native builder journals only validity-gated
-candidates. A candidate whose predicates pass but which the build then leaves
-out gets `BUILDER_REJECTED` when it is refused for good (`data.permanent` is
-always `true`): the EVM refused it in the mempool's build, its nonce is already
+candidates. A candidate whose predicates pass but which the build then skips
+gets `BUILDER_REJECTED` when it is rejected for good (`data.permanent` is
+always `true`): the EVM rejected it in the mempool's build, its nonce is already
 used, or resource metering excludes it for good. It gets `BUILDER_DEFERRED`,
 with the reason in `data.defer_reason` and its detail in `data.defer_detail`,
 when a later build may still include it: block gas, DA or size limits,
 resource metering for this block, the coinbase tip, a failed state read, or an
 EVM refusal the legacy pool keeps. Such a candidate is deferred again on each
-build that reaches it and leaves it out, so the same reason repeats until it is
+build that reaches it and skips it, so the same reason repeats until it is
 included or removed. The mempool's build stops once the smallest transaction
 no longer fits the block, so the candidates behind that point get no event from
 that build. A candidate

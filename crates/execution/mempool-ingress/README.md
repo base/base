@@ -1,9 +1,9 @@
 # `base-mempool-ingress`
 
 The stateless transaction ingress of the Base mempool: the front door users send transactions
-to. It refuses what needs no chain state to refuse, sends every other transaction to every copy
-of the mempool (the sequencers and the observers), and answers the user with the verdict of the
-copy that leads. It holds no transaction past its delivery, so any number of ingresses can run
+to. It refuses what needs no chain state to refuse, sends every other transaction to every replica
+of the mempool (the sequencers and the replicas that never lead), and answers the user with the verdict of the
+replica that leads. It holds no transaction past its delivery, so any number of ingresses can run
 side by side, and `base ingress` runs one.
 
 ## What it serves
@@ -11,46 +11,46 @@ side by side, and `base ingress` runs one.
 | Method | What the ingress does |
 | --- | --- |
 | `eth_sendRawTransaction`, `base_sendRawTransactionValidity` | `Check::shape`, then the fan-out; the answer is the leader's verdict. |
-| `eth_getTransactionCount`, `eth_getTransactionByHash`, `base_transactionStatus` | Forwarded as they came to the copy that leads, over connections of their own. |
+| `eth_getTransactionCount`, `eth_getTransactionByHash`, `base_transactionStatus` | Forwarded as they came to the replica that leads, over connections of their own. |
 | `eth_sendRawTransactionSync` | Refused with `-32601`: an RPC node forwards and waits for the receipt. |
-| `GET /` | 200 while listening: readiness is listening, so one copy down never takes an ingress out. |
+| `GET /` | 200 while listening: readiness is listening, so one replica down never takes an ingress out. |
 
 Readiness equals liveness: `stop` closes the listener first, so a probe fails the moment the
 ingress stops taking traffic.
 
 Anything else is `-32601`. A refusal carries `data: { status, reason }`, with `status` one of
 `final` (`-32003`), `notNow` (`-32005`, retry later) and `unknown` (`-32002`). `unknown` means no
-copy answered as the leader: every copy that may lead answered without leading or could not take
+replica answered as the leader: every replica that may lead answered without leading or could not take
 the transaction (reason `no_leader`, as during a handover). The user waits for the leader's
-answer, or until each copy that may lead has answered or failed its call, within the 5 s call
-timeout. The transaction may be held, and resubmitting the same bytes is safe, since a copy
+answer, or until each replica that may lead has answered or failed its call, within the 5 s call
+timeout. The transaction may be held, and resubmitting the same bytes is safe, since a replica
 answers a hash it holds without a check. `base_sendRawTransactionValidity` without predicates
 is refused, as a node refuses it. A `notNow` for a full pool adds `minPriorityFeePerGas`
 (hex, wei) when a fee can help: a lower bound on the `min(maxPriorityFeePerGas, maxFeePerGas -
 base fee)`, plus any coinbase tip per gas, that could admit it at the leader then. It is not a
-quote: a transaction that needs more than one eviction's room may need more.
+quote: a transaction that needs more than one eviction's pool room may need more.
 
-A forwarded read is `-32002` while no copy is known to lead (the last leader answered without
+A forwarded read is `-32002` while no replica is known to lead (the last leader answered without
 leading, or failed). At most `MAX_READS` reads are in flight to the leader at once; more wait
 for a slot, so reads cannot take the leader's connections.
 
-The validity-signature mode should be `verify-if-present` or stronger. The copies trust what
+The validity-signature mode should be `verify-if-present` or stronger. The replicas trust what
 the ingress sends, so the ingress is the only place a predicate signature is verified, and its
 mode must be at least theirs.
 
 ## How it delivers
 
-Each transaction is encoded once, and its encoded length is what it counts for. Each copy has
+Each transaction is encoded once, and its encoded length is what it counts for. Each replica has
 an outbox bounded in bytes (64 mebibytes) and one call in flight:
 `base_insertValidatedTransactionsV2(txs, gap)`, in submission order, as many transactions as
-fit in one request of `MAX_MESSAGE_BYTES` (10 mebibytes, the client's default). An idle copy
-gets an empty batch every 500 ms, the pace at which a copy learns whether its sequencer leads,
+fit in one request of `MAX_MESSAGE_BYTES` (10 mebibytes, the client's default). An idle replica
+gets an empty batch every 500 ms, the pace at which a replica learns whether its sequencer leads,
 which keeps the leader known.
 
-- Any failure drops the batch: a copy that cannot be reached, a timeout (5 s), an error answer,
+- Any failure drops the batch: a replica that cannot be reached, a timeout (5 s), an error answer,
   an HTTP status other than success, a request over the client's limit. So does a transaction
-  that would overflow the outbox. The copy's next batch then carries `gap: true`, and the copy reloads its peers' pools.
-- `stop` drains: the server finishes the calls in flight, then each copy gets what its outbox
+  that would overflow the outbox. The replica's next batch then carries `gap: true`, and the replica reloads its peers' pools.
+- `stop` drains: the server finishes the calls in flight, then each replica gets what its outbox
   still holds, within 5 s.
 
 ## Metrics

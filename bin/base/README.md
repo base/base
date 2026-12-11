@@ -123,10 +123,10 @@ base --chain sepolia ingress --ingress.sequencers <url>,<url>,<url>
 
 - `--ingress.listen` is the server address (default `0.0.0.0:8545`); `GET /` answers 200 while
   it listens.
-- `--ingress.sequencers` lists the builder RPCs of the copies that may lead; the first one that
+- `--ingress.sequencers` lists the builder RPCs of the replicas that may lead; the first one that
   leads answers the user.
-- `--ingress.observers` lists builder RPCs that get every transaction but never answer, such as
-  builders that follow but never lead.
+- `--ingress.observers` lists the builder RPCs of the replicas that never lead: they get every
+  transaction but never answer.
 - `--validity-signature-mode` (`BASE_INGRESS_VALIDITY_SIGNATURE_MODE`) checks the signature over validity predicates (default
   `verify-if-present`). The builders trust what the ingress sends, so this is the only place the
   signature is verified: never set it weaker than the builders' own mode, and tighten it here
@@ -135,7 +135,7 @@ base --chain sepolia ingress --ingress.sequencers <url>,<url>,<url>
   deliver, whatever the leadership.
 
 The chain ID comes from the root `--chain`. On SIGINT or SIGTERM the ingress stops accepting,
-lets in-flight requests finish, and delivers what each copy's outbox still holds.
+lets in-flight requests finish, and delivers what each replica's outbox still holds.
 
 ## `base dev`
 
