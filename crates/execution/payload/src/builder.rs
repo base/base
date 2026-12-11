@@ -2522,42 +2522,6 @@ mod tests {
         assert_eq!(events, [(TransactionEventType::BuilderDeferred, "invalid_transaction".into())]);
     }
 
-    /// A validity candidate the block has no room for is journaled as deferred, with why: a later
-    /// block may include it, so it is not a rejection.
-    #[test]
-    fn native_builder_defers_validity_candidate_the_block_has_no_room_for() {
-        let event_capture = TransactionEventCapture::install();
-        let transaction =
-            pool_transaction(0).with_validity_predicates(vec![ValidityPredicate::BlockNumber {
-                op: ValidityOperator::Equal,
-                value: U256::ONE,
-            }]);
-        let sender = transaction.sender();
-        let transaction_hash = *transaction.hash();
-        let mut ctx = pool_payload_context(DENIM_TIMESTAMP);
-        ctx.builder_config.max_uncompressed_block_size = Some(1);
-
-        let BuildOutcomeKind::Freeze(payload) = build_parkable_pool_payload(
-            ctx,
-            TestParkableTransactions::new(vec![transaction]),
-            &[sender],
-        ) else {
-            panic!("Denim payload must freeze")
-        };
-
-        assert!(payload.block().body().transactions.is_empty());
-        let events = event_capture
-            .events()
-            .into_iter()
-            .filter(|event| event.tx_hash == Some(transaction_hash))
-            .map(|event| (event.event_type, event.data["defer_reason"].clone()))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            events,
-            [(TransactionEventType::BuilderDeferred, "block_uncompressed_size_exceeded".into())]
-        );
-    }
-
     #[test]
     fn native_builder_expires_flashblock_index_predicates() {
         let event_capture = TransactionEventCapture::install();

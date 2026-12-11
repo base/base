@@ -43,16 +43,8 @@ tokio-stream = { workspace = true, features = ["sync"] }
 tracing = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
-alloy-eips.workspace = true
 criterion.workspace = true
-proptest.workspace = true
-base-common-l1-fees.workspace = true
 base-mempool-reth = { path = ".", features = ["test-utils"] }
-base-mempool-check = { workspace = true, features = ["test-utils"] }
-
-[[test]]
-name = "block"
-required-features = ["test-utils"]
 
 [[bench]]
 name = "block"

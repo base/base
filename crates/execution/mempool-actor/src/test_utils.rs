@@ -59,38 +59,14 @@ pub fn signer(n: u64) -> PrivateKeySigner {
 
 /// An EIP-1559 transfer from `signer` at `nonce`, paying `max_fee` and `tip` per gas, signed.
 pub fn transfer(signer: &PrivateKeySigner, nonce: u64, max_fee: u128, tip: u128) -> Submission {
-    transfer_with_gas(signer, nonce, max_fee, tip, 21_000)
-}
-
-/// [`transfer`] reserving `gas`.
-pub fn transfer_with_gas(
-    signer: &PrivateKeySigner,
-    nonce: u64,
-    max_fee: u128,
-    tip: u128,
-    gas: u64,
-) -> Submission {
-    transfer_with_input(signer, nonce, max_fee, tip, gas, Bytes::new())
-}
-
-/// [`transfer_with_gas`] carrying `input` as calldata.
-pub fn transfer_with_input(
-    signer: &PrivateKeySigner,
-    nonce: u64,
-    max_fee: u128,
-    tip: u128,
-    gas: u64,
-    input: Bytes,
-) -> Submission {
     let tx = TxEip1559 {
         chain_id: CHAIN_ID,
         nonce,
-        gas_limit: gas,
+        gas_limit: 21_000,
         max_fee_per_gas: max_fee,
         max_priority_fee_per_gas: tip,
         to: TxKind::Call(Address::repeat_byte(0xee)),
         value: U256::from(1),
-        input,
         ..TxEip1559::default()
     };
     let signature: Signature =

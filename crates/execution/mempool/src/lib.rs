@@ -49,5 +49,5 @@ mod settle;
 mod audit;
 pub use audit::AuditError;
 
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(feature = "test-utils")]
 pub mod test_utils;

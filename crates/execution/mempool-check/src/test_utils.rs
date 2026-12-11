@@ -2,12 +2,12 @@
 //! consumes it.
 
 use alloy_eips::BlockNumHash;
-use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256, keccak256, map::HashMap};
+use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256, map::HashMap};
 use base_common_consensus::Predeploys;
 use base_common_evm::{BaseSpecId, L1BlockInfo};
 use base_common_genesis::BaseUpgrade;
 use base_common_l1_fees::L1FeeParams;
-use base_mempool::{AccountState, CodeHash, StorageSlot};
+use base_mempool::{AccountState, StorageSlot};
 use revm::{
     Database,
     state::{AccountInfo, Bytecode},
@@ -35,12 +35,6 @@ impl MemoryState {
     /// Sets the nonce of `address`.
     pub fn set_nonce(&mut self, address: Address, nonce: u64) {
         self.accounts.entry(address).or_default().nonce = nonce;
-    }
-
-    /// Sets the code of `address`, and its code hash.
-    pub fn set_code(&mut self, address: Address, code: Bytes) {
-        self.accounts.entry(address).or_default().code_hash = CodeHash::new(keccak256(&code));
-        self.code.insert(address, code);
     }
 
     /// Sets a storage value.

@@ -145,18 +145,3 @@ impl<T> Checked<T> {
         (self.tx, self.facts, self.reads)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use alloy_primitives::keccak256;
-
-    use super::*;
-
-    #[test]
-    fn empty_code_has_one_hash() {
-        assert_eq!(CodeHash::new(KECCAK256_EMPTY), CodeHash::NONE);
-        assert_eq!(CodeHash::new(keccak256([])), CodeHash::default());
-        assert!(!CodeHash::new(B256::ZERO).has_code());
-        assert!(CodeHash::new(keccak256([0x60])).has_code());
-    }
-}

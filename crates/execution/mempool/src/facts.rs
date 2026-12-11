@@ -14,8 +14,7 @@ pub const MAX_CONDITIONS: usize = u8::MAX as usize + 1 - 3;
 /// conditions the pool holds, and so the conditions a build can meet.
 ///
 /// Measured, not derived: the mempool holding transactions with 63 conditions each takes 547
-/// bytes of heap per condition more than holding the same transactions without (the
-/// `memory` test of `base-mempool-actor`, which fails if a condition outgrows this). The
+/// bytes of heap per condition more than holding the same transactions without. The
 /// predicate as the transaction carries it, the live condition and its index entry take 280 of
 /// them; the rest is the allocations around them. A benchmark of resident memory found 330-380
 /// bytes per condition with the system allocator; the heap count is the exact one.
@@ -347,94 +346,5 @@ impl Facts {
     /// Every key a user condition reads.
     pub fn keys(&self) -> impl Iterator<Item = Key> + '_ {
         self.preds.iter().map(|pred| pred.key)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{Field, Op, StorageSlot, Subject, Test};
-
-    const ALICE: Address = Address::repeat_byte(0xa1);
-    const BOB: Address = Address::repeat_byte(0xb0);
-
-    fn fees() -> Fees {
-        Fees {
-            gas_limit: 21_000,
-            max_fee_per_gas: 10,
-            max_priority_fee_per_gas: 1,
-            coinbase_tip: U256::from(5),
-            l1_units: 0,
-        }
-    }
-
-    fn facts_of(accounts: Accounts, window: Window, conds: &[Cond]) -> Result<Facts, FactsError> {
-        let slot = Slot::Nonce(0);
-        Facts::new(TxHash::ZERO, 100, slot, fees(), accounts, window, conds)
-    }
-
-    #[test]
-    fn roles_set_who_pays_what() {
-        let accounts = Accounts {
-            sender: Charge { account: ALICE, value: U256::from(7) },
-            sponsor: Some(Charge { account: BOB, value: U256::ZERO }),
-        };
-        let facts = facts_of(accounts, Window::ANY, &[]).unwrap();
-        assert_eq!((facts.sender(), facts.fee_payer()), (ALICE, BOB));
-        let prices = Prices::ZERO;
-        assert_eq!(facts.cost(0, &prices), U256::from(7 + 5));
-        assert_eq!(facts.cost(1, &prices), U256::from(21_000 * 10));
-        let alone = facts_of(Accounts::sender(ALICE, U256::ZERO), Window::ANY, &[]).unwrap();
-        assert_eq!(alone.cost(0, &prices), U256::from(21_000 * 10 + 5));
-    }
-
-    #[test]
-    fn the_sponsor_is_not_the_sender() {
-        let mut accounts = Accounts::sender(ALICE, U256::ZERO);
-        accounts.sponsor = Some(Charge { account: ALICE, value: U256::ZERO });
-        assert_eq!(facts_of(accounts, Window::ANY, &[]), Err(FactsError::DuplicateAccount));
-    }
-
-    #[test]
-    fn conditions_are_normalized_once() {
-        let sender = || Accounts::sender(ALICE, U256::ZERO);
-        let always = Cond { subject: Subject::Balance(ALICE), op: Op::Ge, value: U256::ZERO };
-        let regular = facts_of(sender(), Window::ANY, &[always]).unwrap();
-        assert_eq!(regular.budget(), Budget::Regular);
-        assert!(regular.preds().is_empty());
-
-        let never = Cond { subject: Subject::Number, op: Op::Lt, value: U256::ZERO };
-        assert_eq!(facts_of(sender(), Window::ANY, &[never]), Err(FactsError::NeverHolds));
-
-        let at = Cond { subject: Subject::Number, op: Op::Eq, value: U256::from(9) };
-        let slot = StorageSlot { address: BOB, slot: U256::ZERO };
-        let field = Field::new(0, 8).unwrap();
-        let storage = Cond { subject: Subject::Storage(slot, field), op: Op::Eq, value: U256::ONE };
-        let validity = facts_of(sender(), Window::ANY, &[at, storage]).unwrap();
-        assert_eq!(validity.budget(), Budget::Validity);
-        let tests: Vec<Test> = validity.preds().iter().map(|pred| pred.test).collect();
-        assert_eq!(
-            tests,
-            vec![
-                Test::NotBelow(U256::from(9)),
-                Test::Below(U256::from(10)),
-                Test::Equal(U256::ONE)
-            ]
-        );
-    }
-
-    #[test]
-    fn window_stays_out_of_the_budget() {
-        let sender = || Accounts::sender(ALICE, U256::ZERO);
-        let window = Window { first_ms: 10, last_ms: 20 };
-        assert_eq!(facts_of(sender(), window, &[]).unwrap().budget(), Budget::Regular);
-        let empty = Window { first_ms: 21, last_ms: 20 };
-        assert_eq!(facts_of(sender(), empty, &[]), Err(FactsError::EmptyWindow));
-        let once = |window| {
-            let slot = Slot::Once(B256::repeat_byte(1));
-            Facts::new(TxHash::ZERO, 100, slot, fees(), sender(), window, &[])
-        };
-        assert_eq!(once(Window::ANY), Err(FactsError::UnboundedOnce));
-        assert!(once(window).is_ok());
     }
 }

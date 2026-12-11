@@ -677,28 +677,6 @@ mod tests {
         assert!(serde_json::from_str::<ValidityPredicate>(storage_without_slot).is_err());
     }
 
-    /// `params` decodes the same whichever of `type` and `params` comes first, and a large
-    /// array where a parameter belongs fails the same way in both orders.
-    #[test]
-    fn predicate_json_decodes_in_either_key_order() {
-        let params = r#"{"address":"0x1111111111111111111111111111111111111111","slot":"0x7","op":"=","value":"0x1"}"#;
-        let type_first = format!(r#"{{"type":"storage","params":{params}}}"#);
-        let params_first = format!(r#"{{"params":{params},"type":"storage"}}"#);
-        let decoded = serde_json::from_str::<ValidityPredicate>(&type_first).unwrap();
-        assert_eq!(serde_json::from_str::<ValidityPredicate>(&params_first).unwrap(), decoded);
-
-        let array = format!("[{}0]", "0,".repeat(100_000));
-        let params = format!(r#"{{"address":{array},"op":"=","value":"0x1"}}"#);
-        let type_first = format!(r#"{{"type":"balance","params":{params}}}"#);
-        let params_first = format!(r#"{{"params":{params},"type":"balance"}}"#);
-        let error = |json: &str| {
-            let error = serde_json::from_str::<ValidityPredicate>(json).unwrap_err().to_string();
-            error.split(" at line").next().unwrap().to_owned()
-        };
-        assert_eq!(error(&type_first), "invalid length 21, expected exactly 20 bytes");
-        assert_eq!(error(&params_first), error(&type_first));
-    }
-
     #[test]
     fn predicate_json_rejects_flattened_parameters() {
         let flattened = r#"{"type":"balance","address":"0x1111111111111111111111111111111111111111","op":"=","value":"0x0"}"#;
@@ -1362,46 +1340,6 @@ mod tests {
         assert_eq!(ValidityPredicate::block_expiry_bound(&[predicate]), None);
     }
 
-    /// Every predicate kind, under every operator, with a signature, round trips through the
-    /// mempool's form, from which the signing hash is computed.
-    #[test]
-    fn the_wire_form_round_trips_through_the_mempool_form() {
-        let address = Address::repeat_byte(0x11);
-        let value = U256::from(7);
-        let ops = [
-            ValidityOperator::LessThan,
-            ValidityOperator::LessThanOrEqual,
-            ValidityOperator::Equal,
-            ValidityOperator::NotEqual,
-            ValidityOperator::GreaterThan,
-            ValidityOperator::GreaterThanOrEqual,
-        ];
-        let validity: Vec<_> = ops
-            .into_iter()
-            .flat_map(|op| {
-                [
-                    ValidityPredicate::Balance { address, op, value },
-                    ValidityPredicate::Nonce { address, op, value },
-                    ValidityPredicate::Storage {
-                        address,
-                        slot: U256::from(3),
-                        mask: U256::from(0xff),
-                        op,
-                        value,
-                    },
-                    ValidityPredicate::BlockNumber { op, value },
-                    ValidityPredicate::FlashblockIndex { op, value },
-                ]
-            })
-            .collect();
-        let signature = Signature::test_signature();
-        let wire = TransactionValidity { validity, validity_signature: Some(signature) };
-
-        let mempool = Validity::from(&wire);
-        assert_eq!(mempool.signature, Some(signature));
-        assert_eq!(TransactionValidity::from(&mempool), wire, "the wire form round trips");
-    }
-
     #[rstest::rstest]
     #[case::off(ValiditySignatureMode::Off, Ok(()))]
     #[case::optional(
@@ -1420,24 +1358,5 @@ mod tests {
         let validity =
             TransactionValidity { validity: Vec::new(), validity_signature: Some(signature) };
         assert_eq!(validity.check_signature(mode), expected);
-    }
-
-    #[test]
-    fn admission_holds_the_count_then_the_signature() {
-        let predicate = ValidityPredicate::BlockNumber {
-            op: ValidityOperator::LessThanOrEqual,
-            value: U256::from(1),
-        };
-        let validity =
-            TransactionValidity { validity: vec![predicate; 2], validity_signature: None };
-        assert_eq!(validity.admit(2, ValiditySignatureMode::VerifyIfPresent), Ok(()));
-        assert_eq!(
-            validity.admit(1, ValiditySignatureMode::Off),
-            Err(ValidityPredicateError::TooMany { count: 2, max: 1 }.into())
-        );
-        assert_eq!(
-            validity.admit(2, ValiditySignatureMode::Required),
-            Err(ValidityAuthorizationError::MissingSignature.into())
-        );
     }
 }

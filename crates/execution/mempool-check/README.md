@@ -64,10 +64,3 @@ bounds the block number from above, and the tightest bound is neither before the
 nor more than `Validity::MAX_EXPIRY_SECS` (60 s) of blocks after it; any other bound is final.
 How many predicates a transaction carries is the builder RPC's bound. The sender's EIP-712 signature over the predicates is
 enforced per `ValiditySignatureMode`.
-
-## Testing
-
-`cargo test -p base-mempool-check --features test-utils` runs the unit tests and
-`tests/check.rs`, which covers every transaction type and every refusal against a
-`test_utils::MemoryState`, and checks that the pool's cost of each transaction equals what
-execution charges.

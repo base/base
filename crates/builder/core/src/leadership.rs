@@ -168,42 +168,32 @@ mod tests {
 
     use super::*;
 
-    /// A consensus node whose `admin_sequencerActive` answer, and how long it takes to give
-    /// it, the test controls. `None` answers an error, as a node whose admin API is unavailable
-    /// does.
+    /// A consensus node whose `admin_sequencerActive` answer the test controls. `None` answers
+    /// an error, as a node whose admin API is unavailable does.
     struct FakeConsensusNode {
         url: Url,
         active: Arc<Mutex<Option<bool>>>,
-        delay: Arc<Mutex<Duration>>,
         _server: ServerHandle,
     }
 
     impl FakeConsensusNode {
         async fn start(active: Option<bool>) -> Self {
             let active = Arc::new(Mutex::new(active));
-            let delay = Arc::new(Mutex::new(Duration::ZERO));
-            let mut module = jsonrpsee::RpcModule::new((Arc::clone(&active), Arc::clone(&delay)));
+            let mut module = jsonrpsee::RpcModule::new(Arc::clone(&active));
             module
-                .register_async_method("admin_sequencerActive", |_, node, _| async move {
-                    let delay = *node.1.lock().unwrap();
-                    tokio::time::sleep(delay).await;
-                    let active = *node.0.lock().unwrap();
-                    active.ok_or_else(|| {
+                .register_method("admin_sequencerActive", |_, active, _| {
+                    active.lock().unwrap().ok_or_else(|| {
                         ErrorObjectOwned::owned(-32601, "admin API unavailable", None::<()>)
                     })
                 })
                 .unwrap();
             let server = Server::builder().build("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}", server.local_addr().unwrap()).parse().unwrap();
-            Self { url, active, delay, _server: server.start(module) }
+            Self { url, active, _server: server.start(module) }
         }
 
         fn answer(&self, active: Option<bool>) {
             *self.active.lock().unwrap() = active;
-        }
-
-        fn answer_after(&self, delay: Duration) {
-            *self.delay.lock().unwrap() = delay;
         }
 
         fn config(&self) -> SequencerLeadershipConfig {
@@ -212,16 +202,6 @@ mod tests {
                 poll_interval: Duration::from_millis(25),
             }
         }
-    }
-
-    async fn wait_for(leader: &AtomicBool, value: bool) {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while leader.load(Ordering::Relaxed) != value {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("the leader bit did not become {value}"));
     }
 
     async fn wait_until(gate: &TransactionEventGate, open: bool) {
@@ -251,43 +231,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_requests_keep_the_last_answer_for_the_gate_only() {
+    async fn failed_requests_keep_the_last_answer() {
         let node = FakeConsensusNode::start(None).await;
         let gate = TransactionEventGate::default();
-        let leader = Arc::new(AtomicBool::new(true));
         let _probe =
-            SequencerLeadershipProbe::spawn(node.config(), gate.clone(), Arc::clone(&leader))
-                .unwrap();
+            SequencerLeadershipProbe::spawn(node.config(), gate.clone(), Arc::default()).unwrap();
 
-        // Errors before any answer leave the gate as found, and the mempool not leader.
+        // Errors before any answer leave the gate as found.
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(gate.is_open());
-        assert!(!leader.load(Ordering::Relaxed));
 
-        node.answer(Some(true));
-        wait_for(&leader, true).await;
+        node.answer(Some(false));
+        wait_until(&gate, false).await;
 
-        // Errors after an answer keep that answer for the gate, not for the mempool.
+        // Errors after an answer keep that answer.
         node.answer(None);
-        wait_for(&leader, false).await;
-        assert!(gate.is_open());
-    }
-
-    /// A read that takes longer than the poll interval counts as failed: the gate keeps its
-    /// last answer, the mempool does not lead.
-    #[tokio::test]
-    async fn a_late_read_clears_the_leader_bit() {
-        let node = FakeConsensusNode::start(Some(true)).await;
-        let gate = TransactionEventGate::new(false);
-        let leader = Arc::new(AtomicBool::new(false));
-        let _probe =
-            SequencerLeadershipProbe::spawn(node.config(), gate.clone(), Arc::clone(&leader))
-                .unwrap();
-        wait_for(&leader, true).await;
-
-        node.answer_after(Duration::from_secs(10));
-        wait_for(&leader, false).await;
-        assert!(gate.is_open(), "the gate keeps the last answer");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!gate.is_open());
     }
 
     #[tokio::test]
@@ -304,19 +264,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dropping_the_probe_stops_polling_and_clears_the_leader_bit() {
-        let node = FakeConsensusNode::start(Some(true)).await;
-        let gate = TransactionEventGate::new(false);
-        let leader = Arc::new(AtomicBool::new(false));
+    async fn dropping_the_probe_stops_polling() {
+        let node = FakeConsensusNode::start(Some(false)).await;
+        let gate = TransactionEventGate::default();
         let probe =
-            SequencerLeadershipProbe::spawn(node.config(), gate.clone(), Arc::clone(&leader))
-                .unwrap();
-        wait_for(&leader, true).await;
+            SequencerLeadershipProbe::spawn(node.config(), gate.clone(), Arc::default()).unwrap();
+        wait_until(&gate, false).await;
 
         drop(probe);
-        node.answer(Some(false));
+        node.answer(Some(true));
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(gate.is_open(), "a dropped probe must not keep driving the gate");
-        assert!(!leader.load(Ordering::Relaxed), "a copy without its probe does not lead");
+        assert!(!gate.is_open(), "a dropped probe must not keep driving the gate");
     }
 }

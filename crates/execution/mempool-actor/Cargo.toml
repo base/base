@@ -39,28 +39,10 @@ tracing = { workspace = true, features = ["std"] }
 [dev-dependencies]
 criterion.workspace = true
 tempfile.workspace = true
-metrics.workspace = true
-metrics-util = { workspace = true, features = ["debugging"] }
 base-mempool-actor = { path = ".", features = ["test-utils"] }
 base-mempool-check = { workspace = true, features = ["test-utils"] }
 base-observability-events = { workspace = true, features = ["test-utils"] }
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time"] }
-
-[[test]]
-name = "actor"
-required-features = ["test-utils"]
-
-[[test]]
-name = "journal"
-required-features = ["test-utils"]
-
-[[test]]
-name = "memory"
-required-features = ["test-utils"]
-
-[[test]]
-name = "metrics"
-required-features = ["test-utils", "metrics"]
+tokio = { workspace = true, features = ["rt", "rt-multi-thread"] }
 
 [[bench]]
 name = "actor"

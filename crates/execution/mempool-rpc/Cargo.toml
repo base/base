@@ -40,12 +40,7 @@ serde_json = { workspace = true, features = ["std"] }
 rstest.workspace = true
 alloy-signer.workspace = true
 alloy-signer-local.workspace = true
-base-common-genesis.workspace = true
 base-common-consensus.workspace = true
-metrics-util = { workspace = true, features = ["debugging"] }
-base-mempool-check = { workspace = true, features = ["test-utils"] }
-base-mempool-actor = { workspace = true, features = ["test-utils"] }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 
 [features]
 default = [ "metrics" ]

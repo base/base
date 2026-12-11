@@ -51,8 +51,5 @@ stops the pool. A panic in the pool stops the node.
 
 ## Testing
 
-`cargo test -p base-mempool-reth --all-features` checks that the head built from a block's L1
-info equals the head read from its state for every fee formula, that hand-made bundles give
-the expected changes, and that a parent's state plus the changes of a block executed on it
-gives the child's state. `cargo bench -p base-mempool-reth --features test-utils` times the
-conversion of a block of 1,000 transactions.
+`cargo bench -p base-mempool-reth --features test-utils` times the conversion of a block of
+1,000 transactions.

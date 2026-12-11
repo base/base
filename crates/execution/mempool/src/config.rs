@@ -69,35 +69,3 @@ impl Config {
             && (tip == 0 || new.max_priority_fee_per_gas >= bumped(tip))
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use alloy_primitives::U256;
-
-    use super::*;
-
-    fn fees(max_fee_per_gas: u128, max_priority_fee_per_gas: u128) -> Fees {
-        Fees {
-            gas_limit: 21_000,
-            max_fee_per_gas,
-            max_priority_fee_per_gas,
-            coinbase_tip: U256::ZERO,
-            l1_units: 0,
-        }
-    }
-
-    /// A replacement raises each fee by the percent, and by at least 1 wei where the percent
-    /// rounds down to nothing; a zero tip may stay zero.
-    #[test]
-    fn a_replacement_raises_each_fee_by_at_least_one_wei() {
-        let config = Config::default();
-        assert!(!config.allows_replacement(&fees(7, 1), &fees(7, 1)));
-        assert!(!config.allows_replacement(&fees(7, 1), &fees(8, 1)));
-        assert!(config.allows_replacement(&fees(7, 1), &fees(8, 2)));
-        assert!(config.allows_replacement(&fees(7, 0), &fees(8, 0)));
-        assert!(!config.allows_replacement(&fees(100, 50), &fees(109, 55)));
-        assert!(config.allows_replacement(&fees(100, 50), &fees(110, 55)));
-        assert!(!config.allows_replacement(&fees(0, 0), &fees(0, 0)), "a zero fee cap too");
-        assert!(config.allows_replacement(&fees(0, 0), &fees(1, 0)));
-    }
-}

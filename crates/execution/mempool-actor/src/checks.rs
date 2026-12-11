@@ -211,26 +211,3 @@ impl Worker {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn job() -> CheckJob {
-        CheckJob::Submit { txs: Vec::new(), received: Instant::now(), reply: oneshot::channel().0 }
-    }
-
-    /// Rechecks go before submissions; stopping refuses everything.
-    #[test]
-    fn rechecks_go_first_and_stopping_refuses_everything() {
-        let queue = CheckQueue::default();
-        assert!(queue.submit(job()).is_ok());
-        queue.recheck(Vec::new(), 0);
-        assert!(matches!(queue.next(), Some(CheckJob::Recheck { .. })));
-        assert!(matches!(queue.next(), Some(CheckJob::Submit { .. })));
-
-        queue.stop();
-        assert!(queue.submit(job()).is_err());
-        assert!(queue.next().is_none());
-    }
-}

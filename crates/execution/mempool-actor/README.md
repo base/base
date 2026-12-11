@@ -104,15 +104,6 @@ the blocks), set once in a `SharedMempool` after the pool started. The other pub
 
 ## Testing
 
-`tests/actor.rs` runs the mempool on `test_utils::MemoryChain` with signed transactions:
-admission and the read table, new blocks, missed notifications, reorgs of every shape with
-re-admission, the walk bound, deep gaps, forgotten blocks, fork activation (also during a
-reorg), blocks during checks, failed state reads, builds (also on a parent the node dropped),
-build reports and the wake index. A stress test races them all and audits the read table against the
-pool after every chain move. `tests/journal.rs`, its own binary since the journal is
-process-global, checks the events while the journal is open and their absence while it is
-closed.
-
 `cargo bench -p base-mempool-actor --features test-utils` measures admission throughput through
 the workers and the actor, the latency of a build on a full pool with and without 40k
 transactions waiting on state, the latency of a build that first applies a full block (the

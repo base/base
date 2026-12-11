@@ -35,12 +35,6 @@ tracing = { workspace = true, features = ["std"] }
 serde_json = { workspace = true, features = ["std", "raw_value"] }
 tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
 
-[dev-dependencies]
-alloy-signer.workspace = true
-metrics-util = { workspace = true, features = ["debugging"] }
-base-mempool-actor = { workspace = true, features = ["test-utils"] }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util"] }
-
 [features]
 default = [ "metrics" ]
 metrics = [

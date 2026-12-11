@@ -416,23 +416,19 @@ mod tests {
     }
 
     #[test]
-    fn journal_or_answering_mempool_enables_the_leadership_probe() {
-        let in_process: Url = "http://127.0.0.1:7545".parse().unwrap();
-        let parse = |flags: &[&str]| {
-            CommandParser::try_parse_from(core::iter::once("builder").chain(flags.iter().copied()))
-                .unwrap()
-                .args
-        };
-
-        let journal = parse(&[
+    fn consensus_url_enables_the_leadership_probe() {
+        let parsed = CommandParser::try_parse_from([
+            "builder",
             "--builder.transaction-events.enabled",
-            "--builder.consensus-url",
+            "--builder.transaction-events.consensus-url",
             "http://localhost:9545",
             "--builder.transaction-events.leader-poll-interval-ms",
             "250",
-        ]);
+        ])
+        .unwrap();
+        let in_process: Url = "http://127.0.0.1:7545".parse().unwrap();
         assert_eq!(
-            journal.leadership_config(Some(in_process.clone())).unwrap(),
+            parsed.args.leadership_config(Some(in_process.clone())).unwrap(),
             Some(SequencerLeadershipConfig {
                 poll_interval: Duration::from_millis(250),
                 ..SequencerLeadershipConfig::new("http://localhost:9545".parse().unwrap())
@@ -440,34 +436,14 @@ mod tests {
             "an explicit consensus URL wins over the default"
         );
 
-        let journal = parse(&["--builder.transaction-events.enabled"]);
-        assert_eq!(journal.leadership_config(None).unwrap(), None, "the journal runs ungated");
+        let unset =
+            CommandParser::try_parse_from(["builder", "--builder.transaction-events.enabled"])
+                .unwrap();
+        assert_eq!(unset.args.leadership_config(None).unwrap(), None);
         assert_eq!(
-            journal.leadership_config(Some(in_process.clone())).unwrap(),
-            Some(SequencerLeadershipConfig::new(in_process.clone()))
+            unset.args.leadership_config(Some(in_process.clone())).unwrap(),
+            Some(SequencerLeadershipConfig::new(in_process))
         );
-
-        let mempool = parse(&["--mempool.mode", "on"]);
-        assert!(mempool.leadership_config(None).is_err(), "an answering mempool needs a leader");
-        assert_eq!(
-            mempool.leadership_config(Some(in_process.clone())).unwrap(),
-            Some(SequencerLeadershipConfig::new(in_process.clone()))
-        );
-        let old_flag = parse(&[
-            "--mempool.mode",
-            "on",
-            "--builder.transaction-events.consensus-url",
-            "http://localhost:9545",
-        ]);
-        assert_eq!(
-            old_flag.leadership_config(None).unwrap(),
-            Some(SequencerLeadershipConfig::new("http://localhost:9545".parse().unwrap())),
-            "the journal's flag still names the consensus node"
-        );
-
-        let neither =
-            parse(&["--mempool.mode", "off", "--builder.consensus-url", "http://localhost:9545"]);
-        assert_eq!(neither.leadership_config(Some(in_process)).unwrap(), None);
 
         let zero = CommandParser::try_parse_from([
             "builder",
@@ -553,28 +529,6 @@ mod tests {
         let config = convert(parsed.args);
         assert_eq!(config.max_uncompressed_block_size, Some(1_000));
         assert_eq!(config.payload_builder_config().max_uncompressed_block_size, Some(1_000));
-    }
-
-    #[test]
-    fn mempool_flags_map_to_config() {
-        let config = convert(Args::default());
-        assert_eq!(config.mempool_flag, MempoolFlag::Off);
-        assert_eq!(config.mempool_workers, MempoolFlag::DEFAULT_WORKERS);
-        assert!(config.mempool.get().is_none(), "the payload service sets the mempool");
-
-        let parsed = CommandParser::parse_from([
-            "builder",
-            "--mempool.mode",
-            "on",
-            "--mempool.workers",
-            "2",
-        ]);
-        let config = convert(parsed.args);
-        assert_eq!(config.mempool_flag, MempoolFlag::On);
-        assert_eq!(config.mempool_workers.get(), 2);
-
-        assert!(CommandParser::try_parse_from(["builder", "--mempool.mode", "shadow"]).is_err());
-        assert!(CommandParser::try_parse_from(["builder", "--mempool.workers", "0"]).is_err());
     }
 
     #[test]

@@ -1,12 +1,9 @@
-//! Blocks to convert: an L1 info transaction, transfers and Base transactions, with the
-//! senders a node recovers and signatures nobody checks.
+//! Blocks to convert: an L1 info transaction and transfers, with the senders a node recovers
+//! and signatures nobody checks.
 
 use alloy_consensus::{Block, BlockBody, Header, Sealed, Signed, TxEip1559};
 use alloy_primitives::{Address, B256, Bytes, Signature, TxKind, U256};
-use base_common_consensus::{
-    BaseBlock, BaseTxEnvelope, L1BlockInfoJovian, Predeploys, TxBase, TxBaseConstants,
-    TxBaseSigned, TxDeposit,
-};
+use base_common_consensus::{BaseBlock, BaseTxEnvelope, L1BlockInfoJovian, Predeploys, TxDeposit};
 use reth_primitives_traits::RecoveredBlock;
 use revm::{
     database::{AccountStatus, BundleAccount, BundleState, states::StorageSlot},
@@ -109,16 +106,6 @@ impl TestBlocks {
             ..TxEip1559::default()
         };
         BaseTxEnvelope::Eip1559(Signed::new_unhashed(tx, Signature::test_signature()))
-    }
-
-    /// A nonce-free Base transaction.
-    pub fn nonce_free_tx() -> BaseTxEnvelope {
-        let tx = TxBase {
-            nonce_key: TxBaseConstants::NONCE_KEY_MAX,
-            valid_before: 9,
-            ..TxBase::default()
-        };
-        BaseTxEnvelope::Base(TxBaseSigned::new(tx, Bytes::from(vec![1; 65]), Bytes::new()))
     }
 
     /// Block `number` on `parent` at `timestamp`, with `txs` and their senders.

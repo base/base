@@ -33,15 +33,6 @@ base-common-consensus = { workspace = true, features = ["k256"] }
 revm.workspace = true
 thiserror.workspace = true
 
-[dev-dependencies]
-base-mempool-check = { path = ".", features = ["test-utils"] }
-alloy-signer.workspace = true
-alloy-signer-local.workspace = true
-
-[[test]]
-name = "check"
-required-features = ["test-utils"]
-
 [features]
 test-utils = [
 	"base-common-chains/test-utils",

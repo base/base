@@ -9,5 +9,5 @@ pub use chain::{RethChain, RethProvider, RethStartError, RethState};
 mod start;
 pub use start::RethMempool;
 
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(feature = "test-utils")]
 pub mod test_utils;
