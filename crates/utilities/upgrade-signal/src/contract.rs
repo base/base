@@ -15,7 +15,7 @@ use base_retry::RetryConfig;
 use futures::future::try_join;
 use reqwest::Client;
 use tower::{ServiceExt, service_fn};
-use tracing::{debug, warn};
+use tracing::{Dispatch, debug, instrument::WithSubscriber, warn};
 use url::Url;
 
 use crate::{
@@ -46,6 +46,8 @@ pub struct AlloyUpgradeSignalReader {
     pub contract_address: Address,
     /// L1 block tag used to pin reads. Defaults to [`BlockNumberOrTag::Finalized`].
     pub block_tag: BlockNumberOrTag,
+    /// L1 endpoint origin used in diagnostics, without credentials or request paths.
+    l1_rpc_origin: String,
 }
 
 impl AlloyUpgradeSignalReader {
@@ -72,10 +74,23 @@ impl AlloyUpgradeSignalReader {
         }
 
         let client = Client::builder().timeout(request_timeout).build().map_err(|error| {
-            UpgradeSignalError::provider("build upgrade signal HTTP client failed", error)
+            UpgradeSignalError::provider(
+                "build upgrade signal HTTP client failed",
+                error.without_url(),
+            )
         })?;
 
         let is_local = guess_local_url(l1_rpc.as_str());
+        let l1_rpc_origin = l1_rpc.origin().ascii_serialization();
+        let reqwest_error = |error: reqwest::Error| {
+            // Keep only the URL-free top-level message, not the error or its source chain.
+            let diagnostic = if error.is_timeout() {
+                "HTTP request timed out".to_owned()
+            } else {
+                error.without_url().to_string()
+            };
+            TransportErrorKind::custom_str(&diagnostic)
+        };
         // Alloy's built-in reqwest transport collects the entire response before decoding it, so
         // cap the stream here and feed the resulting transport back into Alloy's typed provider.
         let transport = service_fn(move |request: RequestPacket| {
@@ -89,7 +104,7 @@ impl AlloyUpgradeSignalReader {
                     .headers(headers)
                     .send()
                     .await
-                    .map_err(TransportErrorKind::custom)?;
+                    .map_err(reqwest_error)?;
                 let status = response.status();
                 let capacity = response
                     .content_length()
@@ -98,9 +113,7 @@ impl AlloyUpgradeSignalReader {
                     .min(Self::MAX_RESPONSE_BYTES);
                 let mut body = Vec::with_capacity(capacity);
 
-                while let Some(chunk) =
-                    response.chunk().await.map_err(TransportErrorKind::custom)?
-                {
+                while let Some(chunk) = response.chunk().await.map_err(reqwest_error)? {
                     if body.len().saturating_add(chunk.len()) > Self::MAX_RESPONSE_BYTES {
                         return Err(TransportErrorKind::non_retryable_str(
                             "upgrade signal JSON-RPC response exceeds 256 KiB",
@@ -129,13 +142,41 @@ impl AlloyUpgradeSignalReader {
         .map_future(|future| Box::pin(future) as TransportFut<'static>);
         let provider = RootProvider::new(RpcClient::new(transport, is_local));
 
-        Ok(Self { provider, contract_address, block_tag: BlockNumberOrTag::Finalized })
+        Ok(Self {
+            provider,
+            contract_address,
+            block_tag: BlockNumberOrTag::Finalized,
+            l1_rpc_origin,
+        })
     }
 
     /// Sets the L1 block tag used to pin reads.
     pub const fn with_block_tag(mut self, block_tag: BlockNumberOrTag) -> Self {
         self.block_tag = block_tag;
         self
+    }
+
+    /// Reports a provider failure without including upstream response text.
+    pub fn provider_error(
+        &self,
+        context: &'static str,
+        error: TransportError,
+    ) -> UpgradeSignalError {
+        // HTTP bodies, JSON-RPC errors, and deserialization errors can echo the request URL.
+        let diagnostic = match error {
+            TransportError::Transport(ref kind) if let Some(http) = kind.as_http_error() => {
+                format!("HTTP error {}", http.status)
+            }
+            TransportError::ErrorResp(payload) => format!("JSON-RPC error {}", payload.code),
+            TransportError::DeserError { err, .. } => format!(
+                "JSON-RPC deserialization error ({:?} at line {} column {})",
+                err.classify(),
+                err.line(),
+                err.column(),
+            ),
+            error => error.to_string(),
+        };
+        UpgradeSignalError::provider(context, format!("{diagnostic} for {}", self.l1_rpc_origin))
     }
 
     /// Executes an `eth_call` against the upgrade signal contract at a specific L1 block.
@@ -152,11 +193,11 @@ impl AlloyUpgradeSignalReader {
             .to(self.contract_address)
             .input(TransactionInput::new(Bytes::from(call.abi_encode())));
 
-        self.provider
-            .call(request)
-            .block(block)
+        // Dependency traces can include unredacted URLs or RPC response data.
+        async { self.provider.call(request).block(block).await }
+            .with_subscriber(Dispatch::none())
             .await
-            .map_err(|error| UpgradeSignalError::provider(context, error))
+            .map_err(|error| self.provider_error(context, error))
     }
 
     /// Returns the L1 block number and concrete block ID for the configured block tag.
@@ -165,11 +206,10 @@ impl AlloyUpgradeSignalReader {
     /// observes the same L1 state. The block tag (finalized by default) keeps the schedule
     /// reorg-stable.
     pub async fn pinned_l1_block_id(&self) -> Result<(u64, BlockId), UpgradeSignalError> {
-        let block = self
-            .provider
-            .get_block_by_number(self.block_tag)
+        let block = async { self.provider.get_block_by_number(self.block_tag).await }
+            .with_subscriber(Dispatch::none())
             .await
-            .map_err(|error| UpgradeSignalError::provider("get L1 block failed", error))?
+            .map_err(|error| self.provider_error("get L1 block failed", error))?
             .ok_or_else(|| {
                 UpgradeSignalError::provider("get L1 block failed", "missing block for tag")
             })?;
@@ -407,12 +447,31 @@ impl AlloyUpgradeSignalReader {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        io::{self, Write},
+        sync::{Arc, Mutex},
+    };
+
     use alloy_primitives::B256;
     use alloy_rpc_types_eth::Block;
     use httpmock::prelude::*;
+    use rstest::rstest;
 
     use super::*;
     use crate::test_utils::MockL1;
+
+    #[derive(Clone)]
+    struct LogCapture(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for LogCapture {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
 
     fn signals(schedule: &UpgradeSignalSchedule) -> Vec<(BaseUpgrade, u64)> {
         schedule
@@ -427,16 +486,6 @@ mod tests {
         encoded[31] = 32;
         encoded[32..64].copy_from_slice(&declared_length.to_be_bytes::<32>());
         encoded
-    }
-
-    fn is_reqwest_timeout<T>(result: &alloy_transport::TransportResult<T>) -> bool {
-        result
-            .as_ref()
-            .err()
-            .and_then(|error| error.as_transport_err())
-            .and_then(|error| error.as_custom())
-            .and_then(|error| error.downcast_ref::<reqwest::Error>())
-            .is_some_and(reqwest::Error::is_timeout)
     }
 
     #[tokio::test]
@@ -516,8 +565,84 @@ mod tests {
         .await
         .expect("provider request must not remain pending");
 
-        assert!(is_reqwest_timeout(&result));
+        assert!(result.unwrap_err().to_string().contains("HTTP request timed out"));
         mock.assert_calls_async(1).await;
+    }
+
+    #[rstest]
+    #[case::transport(307, "", "get L1 block failed")]
+    #[case::http(401, "Unauthorized: $url", "HTTP error 401")]
+    #[case::rpc(
+        200,
+        r#"{"jsonrpc":"2.0","id":0,"error":{"code":-32000,"message":"$url","data":"$url"}}"#,
+        "-32000"
+    )]
+    #[case::invalid_result(
+        200,
+        r#"{"jsonrpc":"2.0","id":0,"result":"$url"}"#,
+        "deserialization error"
+    )]
+    #[tokio::test]
+    async fn schedule_error_reports_only_rpc_origin(
+        #[case] status: u16,
+        #[case] body: &str,
+        #[case] diagnostic: &str,
+    ) {
+        let server = MockServer::start_async().await;
+        let origin = server.base_url();
+        let url: Url = format!(
+            "http://fixture-user:fixture-pass@{}/fixture-path?key=fixture-query#fixture-fragment",
+            server.address()
+        )
+        .parse()
+        .unwrap();
+        let body = body.replace("$url", url.as_str());
+        let mock = server
+            .mock_async(|when, then| {
+                when.method(POST).path("/fixture-path").query_param("key", "fixture-query");
+                if status == 307 {
+                    then.status(status)
+                        .header("Location", "ftp://rpc.invalid/redirect-path?key=redirect-query");
+                } else {
+                    then.status(status).body(body);
+                }
+            })
+            .await;
+        let reader =
+            AlloyUpgradeSignalReader::new(url, Address::ZERO, Duration::from_secs(1)).unwrap();
+        let capture = LogCapture(Arc::new(Mutex::new(Vec::new())));
+        let writer = capture.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || writer.clone())
+            .finish();
+        let error = async {
+            let error = reader.read_schedule(&[]).await.unwrap_err();
+            assert!(reader.read_schedule_tolerant(&[]).await.is_none());
+            error
+        }
+        .with_subscriber(subscriber)
+        .await;
+        mock.assert_calls_async(2).await;
+        assert!(matches!(error, UpgradeSignalError::Provider { .. }));
+        let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert!(logs.contains("failed to read live L1 upgrade signal schedule"));
+        for formatted in [error.to_string(), format!("{error:?}"), logs] {
+            for component in [
+                "fixture-user",
+                "fixture-pass",
+                "fixture-path",
+                "fixture-query",
+                "fixture-fragment",
+                "redirect-path",
+                "redirect-query",
+            ] {
+                assert!(!formatted.contains(component), "unexpected URL component: {component}");
+            }
+            assert!(formatted.contains(diagnostic), "missing diagnostic: {formatted}");
+            assert!(formatted.contains(&origin), "missing origin: {formatted}");
+        }
     }
 
     #[tokio::test]
