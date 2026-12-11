@@ -44,4 +44,12 @@ pub enum CryptoError {
         /// Optional zero-based index of the first failing signature when identified.
         index: Option<usize>,
     },
+    /// Batch inputs had mismatched slice lengths before cryptographic verification ran.
+    #[error("batch input length mismatch: expected {expected} items, got {actual}")]
+    BatchLengthMismatch {
+        /// Reference batch length (such as `blobs.len()`).
+        expected: usize,
+        /// Conflicting slice length supplied.
+        actual: usize,
+    },
 }
