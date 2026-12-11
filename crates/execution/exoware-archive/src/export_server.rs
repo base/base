@@ -723,42 +723,58 @@ impl<B: BlockSource> ExportServer<B> {
         let max_response_bytes = state.config.max_response_bytes;
         let reserve_kib =
             u32::try_from(max_response_bytes.div_ceil(1024).max(1)).unwrap_or(u32::MAX);
-        let bytes_permit =
-            match Arc::clone(&state.in_flight_bytes).acquire_many_owned(reserve_kib).await {
-                Ok(permit) => permit,
-                Err(_) => {
-                    return ExportServerConfig::error_response(WireError::Store {
-                        reason: "export server shutting down".to_string(),
-                    });
-                }
-            };
+        let total_budget = state
+            .config
+            .request_timeout
+            .saturating_mul(9)
+            .checked_div(10)
+            .unwrap_or(Duration::ZERO)
+            .max(Duration::from_millis(1));
+        let budget_deadline = request_start + total_budget;
+        let permit_wait_remaining = budget_deadline.saturating_duration_since(Instant::now());
+        if permit_wait_remaining.is_zero() {
+            return ExportServerConfig::error_response(WireError::Store {
+                reason: "export server busy: request budget exhausted while waiting for capacity"
+                    .to_string(),
+            });
+        }
+        let bytes_permit = match tokio::time::timeout(
+            permit_wait_remaining,
+            Arc::clone(&state.in_flight_bytes).acquire_many_owned(reserve_kib),
+        )
+        .await
+        {
+            Ok(Ok(permit)) => permit,
+            Ok(Err(_)) => {
+                return ExportServerConfig::error_response(WireError::Store {
+                    reason: "export server shutting down".to_string(),
+                });
+            }
+            Err(_) => {
+                return ExportServerConfig::error_response(WireError::Store {
+                    reason: "export server busy: in-flight response byte budget exhausted"
+                        .to_string(),
+                });
+            }
+        };
+        let assembly_start = Instant::now();
+        let wait_elapsed = assembly_start.saturating_duration_since(request_start);
+        let remaining = budget_deadline.saturating_duration_since(assembly_start);
+        if remaining.is_zero() {
+            return ExportServerConfig::error_response(WireError::Store {
+                reason: "export server busy: request budget exhausted while waiting for capacity"
+                    .to_string(),
+            });
+        }
+        // Only classify a multi-block assembly timeout as `LimitExceeded` (which triggers writer
+        // bisection) when the request spent the majority of its budget assembling blocks rather
+        // than waiting for concurrency or byte-budget permits; otherwise return a retryable 503
+        // busy error so the writer fails over without multiplying load on a saturated server.
+        let capacity_contended = wait_elapsed >= remaining;
         let source = Arc::clone(&state.source);
         let cancelled = Arc::new(AtomicBool::new(false));
         let _cancel_guard = ExportCancelGuard { cancelled: Arc::clone(&cancelled) };
-        let range_deadline = (req.from < req.to).then(|| {
-            let total_budget = state
-                .config
-                .request_timeout
-                .saturating_mul(9)
-                .checked_div(10)
-                .unwrap_or(Duration::ZERO)
-                .max(Duration::from_millis(1));
-            request_start + total_budget
-        });
-        let remaining_budget = if let Some(deadline) = range_deadline {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return ExportServerConfig::error_response(WireError::LimitExceeded {
-                    reason: format!(
-                        "export range {}..={} exceeded request assembly budget while waiting for capacity",
-                        req.from, req.to
-                    ),
-                });
-            }
-            Some(remaining)
-        } else {
-            None
-        };
+        let range_deadline = (req.from < req.to && !capacity_contended).then_some(budget_deadline);
         let load_task = tokio::task::spawn_blocking(move || {
             Self::load_finalized_range(
                 source.as_ref(),
@@ -769,9 +785,16 @@ impl<B: BlockSource> ExportServer<B> {
                 &cancelled,
             )
         });
-        let joined = match remaining_budget {
-            Some(budget) => match tokio::time::timeout(budget, load_task).await {
+        let joined = if req.from < req.to {
+            match tokio::time::timeout(remaining, load_task).await {
                 Ok(joined) => joined,
+                Err(_) if capacity_contended => {
+                    return ExportServerConfig::error_response(WireError::Store {
+                        reason:
+                            "export server busy: capacity wait left insufficient assembly budget"
+                                .to_string(),
+                    });
+                }
                 Err(_) => {
                     return ExportServerConfig::error_response(WireError::LimitExceeded {
                         reason: format!(
@@ -780,8 +803,9 @@ impl<B: BlockSource> ExportServer<B> {
                         ),
                     });
                 }
-            },
-            None => load_task.await,
+            }
+        } else {
+            load_task.await
         };
         let payload = match joined {
             Ok(Ok(payload)) => payload,
@@ -804,16 +828,17 @@ impl<B: BlockSource> ExportServer<B> {
                 ),
             });
         }
-        // Release surplus permits above the actual encoded size immediately, and hold the
-        // remaining permit plus a connection in-flight guard across bounded 64 KiB chunk
-        // delivery. Each chunk is copied into its own 64 KiB `Bytes` so dropping `remaining` on
-        // stall timeout immediately frees the full payload allocation rather than keeping it
-        // pinned by a slice in the channel or h2's send queue. Per-chunk stall timeout
-        // (`request_timeout`) and whole-stream ceiling (`2 * max(idle_timeout, request_timeout)`)
-        // free the byte budget even if a peer stops reading with a zero HTTP/2 window, while
-        // keeping honest slow transfers in-flight so `idle_timeout` does not cut them off.
+        // Release surplus permits above the shrunk backing allocation capacity immediately, and
+        // hold the remaining permit plus a connection in-flight guard across bounded 64 KiB chunk
+        // delivery. Each chunk is copied into its own 64 KiB `Bytes` so dropping `payload` on
+        // stall timeout immediately frees the full allocation rather than keeping it pinned by a
+        // slice in the channel or h2's send queue. Per-chunk stall timeout (`request_timeout`)
+        // and whole-stream ceiling (`2 * max(idle_timeout, request_timeout)`) free the byte budget
+        // even if a peer stops reading with a zero HTTP/2 window, while keeping honest slow
+        // transfers in-flight so `idle_timeout` does not cut them off.
         let mut bytes_permit = bytes_permit;
-        let used_kib = payload.len().div_ceil(1024).max(1).min(reserve_kib as usize);
+        let held_bytes = payload.capacity().max(payload.len());
+        let used_kib = held_bytes.div_ceil(1024).max(1).min(reserve_kib as usize);
         let stream_permit = if let Some(held) = bytes_permit.split(used_kib) {
             drop(bytes_permit);
             held
@@ -898,7 +923,8 @@ impl<B: BlockSource> ExportServer<B> {
     /// Reads and encodes finalized blocks `from..=to` directly into a single wire buffer,
     /// enforcing finality, before/after availability checks, sender signature recovery fallback,
     /// cancellation, optional multi-block assembly deadline, and incremental response byte bounds
-    /// without double-buffering.
+    /// without double-buffering. Caps buffer growth at `max_response_bytes` and shrinks the
+    /// returned buffer to fit so resident capacity matches the held in-flight byte permit.
     pub fn load_finalized_range(
         source: &B,
         from: u64,
@@ -906,7 +932,7 @@ impl<B: BlockSource> ExportServer<B> {
         max_response_bytes: usize,
         deadline: Option<Instant>,
         cancelled: &AtomicBool,
-    ) -> Result<Bytes, ArchiveError> {
+    ) -> Result<Vec<u8>, ArchiveError> {
         let finalized_opt = source.finalized_block_number()?;
         let Some(finalized_num) = finalized_opt.filter(|&f| f >= to) else {
             return Err(ArchiveError::NotArchived { block: to, highest: finalized_opt });
@@ -951,10 +977,16 @@ impl<B: BlockSource> ExportServer<B> {
                     ),
                 });
             }
+            if writer.buf.capacity() < total_bytes
+                && writer.buf.capacity().saturating_mul(2) > max_response_bytes
+            {
+                writer.buf.reserve_exact(max_response_bytes.saturating_sub(writer.buf.len()));
+            }
             raw.write(&mut writer);
             Ok(())
         })?;
-        Ok(writer.finish())
+        writer.buf.shrink_to_fit();
+        Ok(writer.buf)
     }
 }
 
@@ -1109,7 +1141,8 @@ mod tests {
             Err(ArchiveError::LimitExceeded { .. })
         ));
 
-        // Sender table pruned -> recovers senders cleanly from signatures.
+        // Sender table pruned -> recovers senders cleanly from signatures and shrinks the wire
+        // buffer to fit so resident capacity matches held in-flight byte permits.
         node.availability.lock().unwrap().senders = 100;
         let encoded = ExportServer::load_finalized_range(
             node.as_ref(),
@@ -1120,6 +1153,20 @@ mod tests {
             &cancel,
         )
         .expect("finalized range succeeds with sender recovery");
+        assert_eq!(
+            encoded.capacity(),
+            encoded.len(),
+            "encoded export buffer must shrink to fit before streaming"
+        );
+        let tight_limit = encoded.len().saturating_add(16);
+        let tight =
+            ExportServer::load_finalized_range(node.as_ref(), 4, 6, tight_limit, None, &cancel)
+                .expect("finalized range succeeds right under max_response_bytes");
+        assert!(
+            tight.capacity() <= tight_limit,
+            "buffer capacity {} must not exceed max_response_bytes {tight_limit}",
+            tight.capacity()
+        );
         let resp = ExportBlocksResponse::decode(&encoded).expect("decode streamed wire response");
         assert_eq!(resp.finalized, BlockNumHash::new(10, fixture.blocks[10].hash()));
         assert_eq!(resp.blocks.len(), 3);
@@ -1256,6 +1303,7 @@ mod tests {
             .acquire_owned()
             .await
             .expect("acquire sole concurrency permit");
+        let queued_in_flight = Arc::clone(&queued.state.in_flight_bytes);
         let queued_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let queued_addr = queued_listener.local_addr().expect("addr");
         let (stop_tx3, stop_rx3) = oneshot::channel::<()>();
@@ -1300,6 +1348,81 @@ mod tests {
         assert!(
             matches!(wire_err, WireError::LimitExceeded { .. }),
             "expected WireError::LimitExceeded, got {wire_err:?}"
+        );
+
+        // When waiting for capacity consumes the budget (byte-budget exhaustion or majority-wait
+        // contention), the server returns retryable 503 Store instead of 400 LimitExceeded so the
+        // writer fails over without bisecting into hundreds of sub-requests.
+        let held_bytes_full = Arc::clone(&queued_in_flight)
+            .acquire_many_owned(queued_in_flight.available_permits() as u32)
+            .await
+            .expect("exhaust in-flight byte budget");
+        let mut busy_stream = TcpStream::connect(queued_addr).await.expect("connect");
+        busy_stream.write_all(queued_header.as_bytes()).await.expect("write header");
+        busy_stream.write_all(&multi_body).await.expect("write body");
+        let mut busy_buf = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), busy_stream.read_to_end(&mut busy_buf))
+            .await
+            .expect("byte-budget exhaustion returns 503 before client timeout")
+            .expect("read");
+        drop(held_bytes_full);
+        let busy_split = busy_buf
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("HTTP response header/body separator");
+        let busy_line = String::from_utf8_lossy(&busy_buf[..busy_split])
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_string();
+        assert!(
+            busy_line.starts_with("HTTP/1.1 503 "),
+            "byte-budget contention must return 503 Store (not 400 LimitExceeded), got {busy_line}"
+        );
+        let busy_err =
+            WireError::decode(&busy_buf[busy_split + 4..]).expect("decode busy wire error");
+        assert!(
+            matches!(busy_err, WireError::Store { .. }),
+            "expected retryable WireError::Store on byte-budget contention, got {busy_err:?}"
+        );
+
+        // Majority-wait contention (600ms of 900ms budget spent waiting for bytes) also returns
+        // retryable 503 Store rather than triggering bisection when the remaining 300ms expires.
+        let held_bytes_partial = Arc::clone(&queued_in_flight)
+            .acquire_many_owned(queued_in_flight.available_permits() as u32)
+            .await
+            .expect("exhaust in-flight byte budget");
+        let mut contended_stream = TcpStream::connect(queued_addr).await.expect("connect");
+        contended_stream.write_all(queued_header.as_bytes()).await.expect("write header");
+        contended_stream.write_all(&multi_body).await.expect("write body");
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        drop(held_bytes_partial);
+        let mut contended_buf = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            contended_stream.read_to_end(&mut contended_buf),
+        )
+        .await
+        .expect("majority-wait contention returns 503")
+        .expect("read");
+        let contended_split = contended_buf
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("HTTP response header/body separator");
+        let contended_line = String::from_utf8_lossy(&contended_buf[..contended_split])
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_string();
+        assert!(
+            contended_line.starts_with("HTTP/1.1 503 "),
+            "majority-wait contention must return 503 Store, got {contended_line}"
+        );
+        let contended_err = WireError::decode(&contended_buf[contended_split + 4..])
+            .expect("decode contended wire error");
+        assert!(
+            matches!(contended_err, WireError::Store { .. }),
+            "expected retryable WireError::Store on majority-wait contention, got {contended_err:?}"
         );
 
         let _ = stop_tx3.send(());
