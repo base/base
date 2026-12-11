@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use alloy_consensus::BlockHeader;
+use alloy_eips::eip2930::AccessList;
 use alloy_evm::{
     env::BlockEnvironment,
     overrides::{OverrideBlockHashes, apply_block_overrides, apply_state_overrides},
@@ -16,7 +17,9 @@ use base_execution_chainspec::BaseChainSpec;
 use base_execution_evm::{BaseNextBlockEnvAttributes, BasePendingForecast};
 use reth_chainspec::{ChainSpecProvider, EthChainSpec, EthereumHardforks};
 use reth_errors::RethError;
-use reth_evm::{ConfigureEvm, Evm, HaltReasonFor, execute::BlockBuilder};
+use reth_evm::{
+    ConfigureEvm, Evm, EvmEnvFor, HaltReasonFor, TransactionEnvMut, execute::BlockBuilder,
+};
 use reth_primitives_traits::SealedHeader;
 use reth_revm::{database::StateProviderDatabase, db::State};
 use reth_rpc_convert::RpcTxReq;
@@ -33,15 +36,39 @@ use reth_rpc_eth_types::{
     simulate::{self, EthSimulateError},
 };
 use reth_storage_api::StateProvider;
-use reth_tasks::CancelOnDrop;
+use reth_tasks::{CancelOnDrop, cancel::is_cancelled};
 use revm::{
     Database,
     context::Block,
     context_interface::{Cfg, result::ResultAndState},
 };
-use revm_inspectors::transfer::TransferInspector;
+use revm_inspectors::{access_list::AccessListInspector, transfer::TransferInspector};
 
 use crate::{BaseEthApi, BaseEthApiError, eth::RpcNodeCore};
+
+/// Maximum number of traced runs `eth_createAccessList` makes while waiting for the access list
+/// to stop changing. Each run that changes the list adds at least one storage slot or account, so
+/// the bound keeps a call whose accesses keep shifting with its gas from running unbounded.
+const MAX_ACCESS_LIST_RUNS: usize = 16;
+
+/// Returns the access list traced by `inspector` together with the entries of `listed`, the list
+/// that run had attached.
+///
+/// The inspector drops listed entries of the sender, recipient and precompiles even when the run
+/// reads their storage, so the listed slots are kept, like geth does. The list then only grows
+/// from run to run, and a run that adds nothing marks it stable.
+fn extend_access_list(inspector: AccessListInspector, listed: &AccessList) -> AccessList {
+    let kept: Vec<_> = listed
+        .iter()
+        .filter(|item| {
+            !item.storage_keys.is_empty() || !inspector.excluded().contains(&item.address)
+        })
+        .cloned()
+        .collect();
+    let mut items = inspector.into_access_list().0;
+    items.extend(kept);
+    AccessListInspector::new(AccessList(items)).into_access_list()
+}
 
 /// Rejects base fees that the execution environment cannot represent.
 fn ensure_base_fee_fits(overrides: Option<&BlockOverrides>) -> Result<(), EthApiError> {
@@ -296,6 +323,57 @@ where
             state_override
         };
         self.create_access_list_with(evm_env, at, request, state_override).await
+    }
+
+    /// Traces the call with each candidate access list attached until the traced list stops
+    /// changing, like geth, so the returned list covers every account and slot the call accesses
+    /// once that list is attached, and `gasUsed` is the gas of that run.
+    async fn create_access_list_with(
+        &self,
+        evm_env: EvmEnvFor<Self::Evm>,
+        at: BlockId,
+        request: RpcTxReq<<Self::RpcConvert as RpcConvert>::Network>,
+        state_override: Option<StateOverride>,
+    ) -> Result<AccessListResult, Self::Error> {
+        self.spawn_with_state_at_block(at, move |this, mut db| {
+            let initial = request.as_ref().access_list.clone().unwrap_or_default();
+            let (evm_env, mut tx_env) = this.prepare_call_env(
+                evm_env,
+                request,
+                &mut db,
+                EvmOverrides::state(state_override),
+            )?;
+            let mut access_list = AccessListInspector::new(initial).into_access_list();
+            let mut evm = this.evm_config().evm_with_env_and_inspector(
+                &mut db,
+                evm_env,
+                AccessListInspector::default(),
+            );
+
+            for _ in 0..MAX_ACCESS_LIST_RUNS {
+                if is_cancelled() {
+                    return Err(EthApiError::InternalEthError.into());
+                }
+                tx_env.set_access_list(access_list.clone());
+                *evm.inspector_mut() = AccessListInspector::new(access_list.clone());
+                let result = evm.transact(tx_env.clone())?;
+                let traced = extend_access_list(core::mem::take(evm.inspector_mut()), &access_list);
+                if traced == access_list {
+                    let gas_used = result.result.tx_gas_used();
+                    let error =
+                        Self::Error::ensure_success(result.result).err().map(|e| e.to_string());
+                    return Ok(AccessListResult {
+                        access_list,
+                        gas_used: U256::from(gas_used),
+                        error,
+                    });
+                }
+                access_list = traced;
+            }
+
+            Err(BaseEthApiError::AccessListUnstable(MAX_ACCESS_LIST_RUNS))
+        })
+        .await
     }
 }
 
