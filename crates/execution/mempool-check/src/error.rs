@@ -35,7 +35,7 @@ pub enum Invalid {
     NonceTooLow {
         /// The transaction's nonce.
         nonce: u64,
-        /// The sender's account nonce.
+        /// The next nonce of the sequence.
         next: u64,
     },
     /// A contract creation whose init code exceeds the limit (EIP-3860).

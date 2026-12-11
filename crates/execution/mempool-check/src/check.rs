@@ -359,18 +359,28 @@ impl Check {
         Self::check_da_footprint(head, raw)?;
 
         let account = reader.account(sender)?;
-        let channel = NonceManagerSlots::nonce_slot(sender, tx.nonce_key)
-            .filter(|_| !nonce_free)
-            .map(|slot| StorageSlot { address: NonceManagerSlots::ADDRESS, slot });
-        if !nonce_free {
-            // A channel word above `u64::MAX` saturates: execution refuses every position of
-            // such a channel, and so does this rule, since no sequence is `u64::MAX`.
-            let next = match channel {
-                Some(cell) => reader.storage(cell)?.saturating_to::<u64>(),
-                None => account.nonce,
-            };
-            Self::check_nonce(tx.nonce_sequence, next)?;
-        }
+        let slot = match tx.nonce_key {
+            TxBaseConstants::NONCE_KEY_MAX => {
+                let id = tx.replay_id(sender);
+                if reader.once_expiry_ms(id)? > head.timestamp_ms() {
+                    return Err(Invalid::Replayed.into());
+                }
+                Slot::Once(id)
+            }
+            U256::ZERO => {
+                Self::check_nonce(tx.nonce_sequence, account.nonce)?;
+                Slot::Nonce(tx.nonce_sequence)
+            }
+            key => {
+                let slot = NonceManagerSlots::nonce_slot(sender, key)
+                    .expect("a nonzero nonce key has a slot");
+                let cell = StorageSlot { address: NonceManagerSlots::ADDRESS, slot };
+                // A channel word above `u64::MAX` saturates: execution refuses every position of
+                // such a channel, and so does this rule, since no sequence is `u64::MAX`.
+                Self::check_nonce(tx.nonce_sequence, reader.storage(cell)?.saturating_to::<u64>())?;
+                Slot::Channel(cell, tx.nonce_sequence)
+            }
+        };
         if shaped.delegation.is_some() && account.code_hash.has_code() {
             let code = reader.code(sender)?;
             if !DelegationEffect::can_replace_code(&code) {
@@ -382,17 +392,6 @@ impl Check {
         } else {
             reader.account(shaped.payer)?;
             Some(Charge { account: shaped.payer, value: U256::ZERO })
-        };
-        let slot = match channel {
-            _ if nonce_free => {
-                let id = tx.replay_id(sender);
-                if reader.once_expiry_ms(id)? > head.timestamp_ms() {
-                    return Err(Invalid::Replayed.into());
-                }
-                Slot::Once(id)
-            }
-            Some(cell) => Slot::Channel(cell, tx.nonce_sequence),
-            None => Slot::Nonce(tx.nonce_sequence),
         };
 
         let coinbase_tip = CoinbaseTip::decode(tx).unwrap_or_default();

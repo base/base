@@ -81,7 +81,7 @@ pub enum CheckedError {
     #[error("charged account {0} not read")]
     MissingAccount(Address),
     /// A condition's key, or the cursor of a channel lane, was not read.
-    #[error("condition key not read")]
+    #[error("state key not read")]
     MissingKey,
 }
 

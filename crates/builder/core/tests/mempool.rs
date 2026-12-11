@@ -127,40 +127,20 @@ async fn transfer(
     tx.with_max_priority_fee_per_gas(tip * GWEI).build().await
 }
 
-/// A nonce-free Base transaction from `signer` on chain `chain_id`, valid until `valid_before`
-/// ms.
-fn nonce_free(
+/// A Base transaction from `signer` on chain `chain_id`, at position `nonce_sequence` of nonce
+/// key `nonce_key`, valid until `valid_before` ms (zero for no bound).
+fn base_tx(
     signer: &PrivateKeySigner,
     chain_id: u64,
+    nonce_key: U256,
+    nonce_sequence: u64,
     valid_before: u64,
 ) -> eyre::Result<Recovered<BaseTxEnvelope>> {
     let tx = TxBase {
         chain_id,
-        nonce_key: TxBaseConstants::NONCE_KEY_MAX,
+        nonce_key,
+        nonce_sequence,
         valid_before,
-        max_fee_per_gas: 10 * GWEI,
-        max_priority_fee_per_gas: GWEI,
-        gas_limit: 200_000,
-        calls: vec![vec![Call { to: Address::random(), value: U256::from(1), data: Bytes::new() }]],
-        ..TxBase::default()
-    };
-    let auth = signer.sign_hash_sync(&tx.sender_signature_hash())?;
-    let signed = TxBaseSigned::new(tx, auth.as_bytes().to_vec().into(), Bytes::new());
-    Ok(Recovered::new_unchecked(signed.into(), signer.address()))
-}
-
-/// A Base transaction from `signer` on chain `chain_id`, at position `sequence` of its nonce
-/// channel `nonce_key`.
-fn channel(
-    signer: &PrivateKeySigner,
-    chain_id: u64,
-    nonce_key: u64,
-    sequence: u64,
-) -> eyre::Result<Recovered<BaseTxEnvelope>> {
-    let tx = TxBase {
-        chain_id,
-        nonce_key: U256::from(nonce_key),
-        nonce_sequence: sequence,
         max_fee_per_gas: 10 * GWEI,
         max_priority_fee_per_gas: GWEI,
         gas_limit: 200_000,
@@ -897,7 +877,8 @@ async fn once_on_the_pending_reads_come_from_the_mempool() -> eyre::Result<()> {
         txs.push(driver.create_transaction().with_signer(signer).with_nonce(n).build().await);
     }
     let head_ms = driver.latest().await?.header.timestamp * 1_000;
-    txs.push(nonce_free(signer, provider.get_chain_id().await?, head_ms + 10_000)?);
+    let chain_id = provider.get_chain_id().await?;
+    txs.push(base_tx(signer, chain_id, TxBaseConstants::NONCE_KEY_MAX, 0, head_ms + 10_000)?);
     let hashes = submit(&driver, txs.iter().map(|tx| (tx, Vec::new())).collect()).await?;
 
     assert_eq!(provider.get_transaction_count(address).pending().await?, nonce + 2);
@@ -944,8 +925,11 @@ async fn once_on_nonce_channels_of_one_sender_fill_blocks_independently() -> eyr
         eyre::Ok(count)
     };
 
-    let txs = [channel(signer, chain_id, A, 0)?, channel(signer, chain_id, A, 1)?];
-    let gapped = channel(signer, chain_id, B, 1)?;
+    let txs = [
+        base_tx(signer, chain_id, U256::from(A), 0, 0)?,
+        base_tx(signer, chain_id, U256::from(A), 1, 0)?,
+    ];
+    let gapped = base_tx(signer, chain_id, U256::from(B), 1, 0)?;
     let first = submit(&driver, vec![(&txs[0], Vec::new()), (&txs[1], Vec::new())]).await?;
     let gapped = submit(&driver, vec![(&gapped, Vec::new())]).await?[0];
     assert_eq!(provider.get_transaction_count(address).pending().await?, nonce);
@@ -956,8 +940,8 @@ async fn once_on_nonce_channels_of_one_sender_fill_blocks_independently() -> eyr
     assert_eq!(channel_nonce(B).await?, U256::ZERO);
     assert_eq!(provider.get_transaction_count(address).latest().await?, nonce);
 
-    let fill = channel(signer, chain_id, B, 0)?;
-    let next = channel(signer, chain_id, A, 2)?;
+    let fill = base_tx(signer, chain_id, U256::from(B), 0, 0)?;
+    let next = base_tx(signer, chain_id, U256::from(A), 2, 0)?;
     let both = submit(&driver, vec![(&fill, Vec::new()), (&next, Vec::new())]).await?;
     let block = driver.build_new_block().await?;
     let order = included(&block, &[both[0], gapped, both[1]]);

@@ -128,8 +128,9 @@ impl<T> Pool<T> {
         let (tx, facts, reads) = checked.into_parts();
         let lane = self.lane_ids.get(&facts.lane_key()).copied();
         let nonce = facts.slot().nonce();
-        // A word above `u64::MAX` saturates: every position is then consumed, as execution
-        // refuses every transaction on such a sequence.
+        // A word above `u64::MAX` saturates: every position below `u64::MAX` is then consumed,
+        // as execution refuses every transaction on such a sequence. The check refuses the
+        // position `u64::MAX` itself.
         let next = facts
             .lane_key()
             .cursor()

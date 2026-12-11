@@ -118,15 +118,10 @@ impl<T> Pool<T> {
                 !matches!(lane.key, LaneKey::Once(_)) || lane.txs.len() == 1,
                 "one-time lane size"
             );
-            match lane.key {
-                LaneKey::Channel(slot) => {
-                    if let Some(value) = self.watches.value(Key::Storage(slot)) {
-                        ensure!(value.saturating_to::<u64>() == lane.next, "watched {slot:?}");
-                    }
-                }
-                LaneKey::Nonce(_) | LaneKey::Once(_) => {
-                    ensure!(lane.next == 0, "position of a lane without a channel");
-                }
+            if let LaneKey::Channel(slot) = lane.key
+                && let Some(value) = self.watches.value(Key::Storage(slot))
+            {
+                ensure!(value.saturating_to::<u64>() == lane.next, "watched {slot:?}");
             }
             let next = self.lane_next(lane);
             let mut prefix: Option<Terms> = None;
