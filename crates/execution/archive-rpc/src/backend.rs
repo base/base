@@ -27,6 +27,50 @@ impl Default for ExecutionBudgets {
     }
 }
 
+/// Default node-wide cap on speculative archive reads in flight.
+pub const DEFAULT_SPECULATIVE_READS: usize = 32;
+
+/// Default maximum speculative passes per execution.
+pub const DEFAULT_SPECULATIVE_PASSES: usize = 4;
+
+/// Ratio of node-wide queued speculative read tasks to concurrent store read permits.
+///
+/// Bounding the queue separately from concurrency prevents unbounded task spawning under load
+/// (`32 * 256 = 8192` node-wide tasks at default reads) without dropping hot Pass-1 reads on a
+/// dense cold block or stalling on a drain-to-zero barrier.
+pub const SPECULATIVE_QUEUE_MULTIPLIER: usize = 256;
+
+/// Default per-execution cap on distinct un-prefetched state keys claimed for speculative
+/// read-ahead (~2 MB worst case per active runner, large enough to cover dense 30M+ gas blocks).
+pub const DEFAULT_MAX_SPECULATIVE_KEYS: usize = 32_768;
+
+/// Speculative read-ahead configuration for historical EVM executions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpeculationConfig {
+    /// Maximum speculative passes per execution; `0` disables speculation.
+    pub passes: usize,
+    /// Node-wide cap on concurrent speculative reads and runners; `0` disables speculation.
+    pub reads: usize,
+}
+
+impl Default for SpeculationConfig {
+    fn default() -> Self {
+        Self { passes: DEFAULT_SPECULATIVE_PASSES, reads: DEFAULT_SPECULATIVE_READS }
+    }
+}
+
+impl SpeculationConfig {
+    /// Returns the effective pass cap (`0` if `reads == 0`).
+    pub const fn active_passes(&self) -> usize {
+        if self.reads == 0 { 0 } else { self.passes }
+    }
+
+    /// Returns the node-wide cap on queued and running speculative read tasks.
+    pub const fn queue_capacity(&self) -> usize {
+        self.reads.saturating_mul(SPECULATIVE_QUEUE_MULTIPLIER)
+    }
+}
+
 /// Local node retention requirements imposed by an external archive backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetentionRequirements {
@@ -94,6 +138,11 @@ pub trait ArchiveBackend: Send + Sync + fmt::Debug + 'static {
     /// Whole-execution budgets for historical `eth_call` / `eth_simulateV1` and tracing RPCs.
     fn execution_budgets(&self) -> ExecutionBudgets {
         ExecutionBudgets::default()
+    }
+
+    /// Speculative read-ahead configuration for historical EVM executions.
+    fn speculation(&self) -> SpeculationConfig {
+        SpeculationConfig::default()
     }
 
     /// Builds the verified [`HistoryReader`] connected to this backend.
