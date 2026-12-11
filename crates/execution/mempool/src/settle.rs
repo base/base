@@ -104,7 +104,7 @@ impl<T> Pool<T> {
                 Lane::in_order(next, *index, entry.nonce) && entry.waits().is_empty()
             })
             .count();
-        state.ready = ready as u16;
+        state.ready = ready;
         let wakeable = state
             .txs
             .get(ready)

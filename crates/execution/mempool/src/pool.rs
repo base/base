@@ -134,7 +134,7 @@ impl<T> Entry<T> {
 pub struct Lane {
     pub(crate) key: LaneKey,
     pub(crate) txs: VecDeque<EntryId>,
-    pub(crate) ready: u16,
+    pub(crate) ready: usize,
     /// Its first Parked transaction, if a block's own writes can make it Ready (in order, and
     /// waiting only on predicate conditions on state keys), with the terms and the unmet conditions
     /// its wake record carries. A change of either sends a new record: the record carries the

@@ -238,7 +238,7 @@ impl<T> Pool<T> {
                 if let Some(previous) = before.checked_sub(1).map(|index| lane.txs[index]) {
                     terms = self.entries[previous].terms.then(terms);
                 }
-                before <= usize::from(lane.ready) && Lane::in_order(next, before, nonce)
+                before <= lane.ready && Lane::in_order(next, before, nonce)
             },
         );
 

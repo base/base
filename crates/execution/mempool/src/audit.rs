@@ -147,7 +147,7 @@ impl<T> Pool<T> {
                 let place = self.order.place(entry.budget, status, terms, entry.nonce, *id);
                 ensure!(entry.place == place, "place of {id:?}");
             }
-            ensure!(usize::from(lane.ready) == ready, "ready prefix");
+            ensure!(lane.ready == ready, "ready prefix");
             let record = lane
                 .txs
                 .get(ready)
