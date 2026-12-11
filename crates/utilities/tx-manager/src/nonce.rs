@@ -15,7 +15,7 @@ use crate::TxManagerError;
 
 /// Internal state tracked by [`NonceManager`].
 #[derive(Debug, Default)]
-pub struct NonceState {
+struct NonceState {
     /// Cached next fresh nonce, or `None` when uninitialized or reset.
     nonce: Option<u64>,
     /// Monotonically increasing counter bumped on every [`NonceManager::reset`].
@@ -81,10 +81,11 @@ impl NonceState {
             .then(|| self.returned_nonces.range(self.chain_nonce..effective).next().copied())
             .flatten();
 
-        let allocated = if let Some(returned) = returned {
+        let (allocated, next) = if let Some(returned) = returned {
             self.returned_nonces.remove(&returned);
             debug!(nonce = returned, "reissuing returned nonce");
-            returned
+            // `returned < effective <= u64::MAX`, so `returned + 1` cannot overflow.
+            (returned, returned + 1)
         } else {
             if effective != cached {
                 debug!(
@@ -105,11 +106,10 @@ impl NonceState {
             }
             self.nonce = Some(next);
             debug!(nonce = candidate, "nonce reserved");
-            candidate
+            (candidate, next)
         };
 
         if reserve {
-            let next = allocated.checked_add(1).ok_or(TxManagerError::NonceOverflow)?;
             self.reserved_high_water = self.reserved_high_water.max(next);
         }
 

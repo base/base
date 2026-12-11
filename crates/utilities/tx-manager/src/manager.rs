@@ -159,7 +159,7 @@ impl BumpState {
 /// publish on [`SendState`] so the nonce is never reused and `SendTimeout` sees
 /// a post-publish state.
 #[derive(Debug)]
-pub struct PublishGuard<'a> {
+struct PublishGuard<'a> {
     send_state: &'a SendState,
     lease: Option<NonceLease>,
     armed: bool,
@@ -1086,6 +1086,8 @@ where
         let mut lease = nonce_override.or(assigned_lease);
         let (prepared, tx_hash) =
             self.publish_version(candidate, send_state, prepared, None, &mut lease).await?;
+        debug_assert!(lease.is_none(), "successful initial publish must consume the nonce lease");
+        drop(lease);
         let mut bump = BumpState::new(prepared, tx_hash);
 
         // Receipt delivery channel — mpsc because fee bumps may spawn
