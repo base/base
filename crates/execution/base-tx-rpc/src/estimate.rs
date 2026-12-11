@@ -7,7 +7,7 @@ use alloy_evm::{
     EvmFactory,
     overrides::{apply_block_overrides, apply_state_overrides},
 };
-use alloy_primitives::{Bytes, U256};
+use alloy_primitives::{Address, Bytes, U256};
 use alloy_rpc_types::state::EvmOverrides;
 use base_common_evm::{BaseTransaction as BaseRevm, TxBaseExecutionMode};
 use base_common_rpc_types::{BaseRpcTypes, BaseTransactionRequest};
@@ -219,6 +219,12 @@ impl TxBaseGasEstimator {
         }
         if let Some(parts) = sim_tx.base_tx.as_mut() {
             parts.mode = mode;
+            // A fresh random payer for an open payer that has not signed, so
+            // nobody can place state at it before the request is simulated.
+            parts.unsigned_open_payer = Some(
+                Address::try_random()
+                    .map_err(|_| Eth::Error::from_eth_err(EthApiError::InternalEthError))?,
+            );
         }
 
         let result = eth_api

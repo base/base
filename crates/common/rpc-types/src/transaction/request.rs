@@ -115,9 +115,9 @@ pub struct TxBaseRequestFields {
     /// In open payer mode this is the payer's raw 65-byte signature, from which
     /// the payer is recovered. It is optional: before any payer has signed, an
     /// absent (or unrecoverable) signature is priced as 65 bytes and the payer
-    /// is simulated as a per-transaction, per-block address with no prior
-    /// state, never as the sender. Supply the payer's signature to price calls
-    /// that depend on the payer's own state.
+    /// is simulated as a fresh random address for each request, never as the
+    /// sender. Supply the payer's signature to price calls that depend on the
+    /// payer's own state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payer_auth: Option<Bytes>,
 }

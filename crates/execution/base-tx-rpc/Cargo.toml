@@ -37,8 +37,8 @@ reth-rpc-eth-types.workspace = true
 alloy-evm.workspace = true
 alloy-eips.workspace = true
 alloy-rpc-types.workspace = true
-alloy-primitives.workspace = true
 alloy-consensus.workspace = true
+alloy-primitives = { workspace = true, features = ["getrandom"] }
 
 # revm
 revm.workspace = true
