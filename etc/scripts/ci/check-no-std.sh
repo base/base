@@ -7,6 +7,7 @@ set -eo pipefail
 no_std_packages=(
   # common crates (ported from op-alloy)
   base-common-blobs
+  base-common-crypto
   base-common-consensus
   base-common-evm
   base-common-chains
