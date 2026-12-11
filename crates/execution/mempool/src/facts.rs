@@ -2,7 +2,7 @@
 
 use alloy_primitives::{Address, B256, TxHash, U256};
 
-use crate::{Condition, Key, Predicate, Prices, StorageSlot};
+use crate::{Condition, Conditional, Field, Key, Prices, StorageSlot, Test};
 
 /// Most predicate conditions one transaction may carry, after normalization: the pool numbers a
 /// transaction's conditions with a `u8`, its three built-in ones (base fee, window start and
@@ -187,6 +187,15 @@ impl Window {
     pub const fn ends(&self) -> bool {
         self.last_ms != u64::MAX
     }
+
+    /// Its conditions on the next block's timestamp: from its first timestamp, and until its
+    /// last, each only when the window has that bound.
+    pub fn conditions(self) -> impl Iterator<Item = Condition> {
+        let condition = |test| Condition { key: Key::Timestamp, field: Field::FULL, test };
+        let first = condition(Test::NotBelow(U256::from(self.first_ms)));
+        let last = condition(Test::Below(U256::from(self.last_ms) + U256::from(1)));
+        [(self.first_ms > 0).then_some(first), self.ends().then_some(last)].into_iter().flatten()
+    }
 }
 
 /// Why a set of facts is not well formed.
@@ -215,7 +224,8 @@ pub enum FactsError {
     UnboundedOneTimeId,
 }
 
-/// The five properties check reduces a transaction to; the pool rules read nothing else.
+/// The properties check reduces a transaction to. The pool rules read nothing else, apart from
+/// the conditions it derives from the transaction itself ([`Conditional`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Facts {
     hash: TxHash,
@@ -224,27 +234,25 @@ pub struct Facts {
     fees: Fees,
     /// The sender first, then the payer if any.
     charges: Vec<Charge>,
-    window: Window,
-    conditions: Vec<Condition>,
     budget: Budget,
 }
 
 impl Facts {
-    /// Builds the facts of one transaction of `size` encoded bytes, checking that they are
-    /// consistent.
+    /// Builds the facts of `tx`, of `size` encoded bytes, checking that they are consistent.
     ///
-    /// Predicate conditions are stored in normal form (see [`Predicate::conditions`]): one that
-    /// holds for every value is dropped and one that never holds is refused. The budget follows
-    /// from the remaining conditions, so the caller cannot place a transaction in the wrong budget.
-    /// The protocol window is not a predicate: it leaves the transaction in its budget.
+    /// Predicates are read in normal form (see
+    /// [`Predicate::conditions`](crate::Predicate::conditions)):
+    /// one that holds for every value stands for no condition and one that never holds is
+    /// refused. The budget follows from the remaining conditions, so the caller cannot place a
+    /// transaction in the wrong budget. The protocol window is not a predicate: it leaves the
+    /// transaction in its budget.
     pub fn new(
         hash: TxHash,
         size: u32,
         replay_slot: ReplaySlot,
         fees: Fees,
         accounts: Accounts,
-        window: Window,
-        predicates: &[Predicate],
+        tx: &impl Conditional,
     ) -> Result<Self, FactsError> {
         if fees.max_priority_fee_per_gas > fees.max_fee_per_gas {
             return Err(FactsError::TipAboveFeeCap);
@@ -257,22 +265,23 @@ impl Facts {
         }
         let charges: Vec<Charge> =
             core::iter::once(accounts.sender).chain(accounts.payer).collect();
+        let window = tx.window();
         if window.first_ms > window.last_ms {
             return Err(FactsError::EmptyWindow);
         }
         if matches!(replay_slot, ReplaySlot::OneTimeId(_)) && !window.ends() {
             return Err(FactsError::UnboundedOneTimeId);
         }
-        let mut conditions = Vec::with_capacity(predicates.len());
-        for predicate in predicates {
-            conditions.extend(predicate.conditions().ok_or(FactsError::NeverHolds)?);
+        let mut conditions = 0;
+        for predicate in tx.predicates() {
+            conditions += predicate.conditions().ok_or(FactsError::NeverHolds)?.count();
         }
-        if conditions.len() > MAX_CONDITIONS {
+        if conditions > MAX_CONDITIONS {
             return Err(FactsError::TooManyConditions);
         }
-        let budget = if conditions.is_empty() { Budget::Regular } else { Budget::Validity };
-        let size = size.saturating_add(conditions.len() as u32 * CONDITION_BYTES);
-        Ok(Self { hash, size, replay_slot, fees, charges, window, conditions, budget })
+        let budget = if conditions == 0 { Budget::Regular } else { Budget::Validity };
+        let size = size.saturating_add(conditions as u32 * CONDITION_BYTES);
+        Ok(Self { hash, size, replay_slot, fees, charges, budget })
     }
 
     /// Transaction hash.
@@ -329,23 +338,8 @@ impl Facts {
         self.fees.cost(self.charges[index].value, self.pays_fees(index), index == 0, prices)
     }
 
-    /// The protocol window.
-    pub const fn window(&self) -> Window {
-        self.window
-    }
-
-    /// Predicate conditions, in normal form.
-    pub fn conditions(&self) -> &[Condition] {
-        &self.conditions
-    }
-
     /// The budget it uses.
     pub const fn budget(&self) -> Budget {
         self.budget
-    }
-
-    /// Every key a predicate condition reads.
-    pub fn keys(&self) -> impl Iterator<Item = Key> + '_ {
-        self.conditions.iter().map(|condition| condition.key)
     }
 }

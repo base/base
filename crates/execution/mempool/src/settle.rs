@@ -5,9 +5,11 @@ use std::sync::Arc;
 
 use alloy_primitives::U256;
 
-use crate::{AccountIdx, Effects, EntryId, Lane, LaneIdx, Pool, Status, Terms, Wakeable};
+use crate::{
+    AccountIdx, Conditional, Effects, EntryId, Lane, LaneIdx, Pool, Status, Terms, Wakeable,
+};
 
-impl<T> Pool<T> {
+impl<T: Conditional> Pool<T> {
     /// Recomputes everything derived for the lanes and accounts the input touched, in
     /// dependency order: lane terms, then funding (which orders charges by those terms), then
     /// readiness and order positions (which read funding).

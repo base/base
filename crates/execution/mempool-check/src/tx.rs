@@ -1,11 +1,12 @@
 //! A transaction as it enters the check, and as the pool holds it.
 
 use alloy_consensus::Transaction;
-use alloy_primitives::{Address, Bytes, TxHash};
+use alloy_primitives::{Address, Bytes, Signature, TxHash};
 use base_common_consensus::BasePooledTransaction;
 use base_common_flz::tx_estimated_size_fjord_bytes;
+use base_mempool::{Conditional, Predicate as PoolPredicate, Window};
 
-use crate::Validity;
+use crate::{Predicate, Validity};
 
 /// A transaction submitted for a check.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,6 +24,10 @@ pub struct Submission {
 
 /// A transaction the check accepted: decoded, with its sender, its encoding and its
 /// predicates, which is what the builder executes and a replica reloads.
+///
+/// It holds its predicates once, as the pool reads them, and the pool derives its conditions
+/// from them ([`Conditional`]). The submitted form, which the signature covers, is derived back
+/// from them ([`Self::validity`]): the conversion loses nothing.
 #[derive(Debug, Clone)]
 pub struct PooledTx {
     tx: BasePooledTransaction,
@@ -30,21 +35,26 @@ pub struct PooledTx {
     payer: Address,
     raw: Bytes,
     da_size: u64,
-    validity: Validity,
+    predicates: Box<[PoolPredicate]>,
+    signature: Option<Signature>,
 }
 
 impl PooledTx {
     /// Bundles the parts of a checked transaction; `raw` is the encoding of `tx`, `sender` its
-    /// authorized sender and `payer` the account that pays its fees.
+    /// authorized sender, `payer` the account that pays its fees, and `predicates` and
+    /// `signature` its validity predicates as the pool reads them and the sender's signature
+    /// over them.
     pub fn new(
         tx: BasePooledTransaction,
         sender: Address,
         payer: Address,
         raw: Bytes,
-        validity: Validity,
+        predicates: Vec<PoolPredicate>,
+        signature: Option<Signature>,
     ) -> Self {
         let da_size = tx_estimated_size_fjord_bytes(&raw);
-        Self { tx, sender, payer, raw, da_size, validity }
+        let predicates = predicates.into_boxed_slice();
+        Self { tx, sender, payer, raw, da_size, predicates, signature }
     }
 
     /// The transaction.
@@ -87,18 +97,38 @@ impl PooledTx {
         &self.raw
     }
 
-    /// The validity predicates submitted with it.
-    pub const fn validity(&self) -> &Validity {
-        &self.validity
+    /// The validity predicates submitted with it and their signature, derived back from what
+    /// it holds.
+    pub fn validity(&self) -> Validity {
+        Validity {
+            predicates: self.predicates.iter().map(Predicate::from_pool).collect(),
+            signature: self.signature,
+        }
     }
 
     /// It as a trusted submission, to recheck at another head: its sender and predicates
     /// were verified when it was first checked.
     pub fn resubmission(&self) -> Submission {
-        Submission {
-            raw: self.raw.clone(),
-            sender: Some(self.sender),
-            validity: self.validity.clone(),
+        Submission { raw: self.raw.clone(), sender: Some(self.sender), validity: self.validity() }
+    }
+}
+
+impl Conditional for PooledTx {
+    fn predicates(&self) -> &[PoolPredicate] {
+        &self.predicates
+    }
+
+    /// The window a Base transaction sets, or every timestamp for an Ethereum transaction.
+    fn window(&self) -> Window {
+        match &self.tx {
+            BasePooledTransaction::Base(signed) => {
+                let tx = signed.tx();
+                Window {
+                    first_ms: tx.valid_after_ms(),
+                    last_ms: tx.last_valid_ms().unwrap_or(u64::MAX),
+                }
+            }
+            _ => Window::ANY,
         }
     }
 }

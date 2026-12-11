@@ -39,7 +39,7 @@ impl From<&PooledTx> for ReplicaTx {
         Self {
             sender: tx.sender(),
             raw: tx.raw().clone(),
-            validity: TransactionValidity::from(tx.validity()),
+            validity: TransactionValidity::from(&tx.validity()),
         }
     }
 }

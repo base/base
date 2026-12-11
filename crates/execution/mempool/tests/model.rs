@@ -11,9 +11,9 @@ use std::{cmp::Reverse, collections::BTreeMap, sync::Arc};
 use alloy_eips::BlockNumHash;
 use alloy_primitives::{Address, B256, TxHash, U256};
 use base_mempool::{
-    AccountState, Admission, Block, BudgetLimits, CONDITION_BYTES, CodeHash, Condition, Config,
-    Effects, Env, Field, Final, Key, NotNow, Op, Pool, Predicate, Prices, Ratio, Removal, Status,
-    StorageSlot, Subject, Wait, Waits, Wakeable, Window,
+    AccountState, Admission, Block, BudgetLimits, CONDITION_BYTES, CodeHash, Condition,
+    Conditional, Config, Effects, Env, Field, Final, Key, NotNow, Op, Pool, Predicate, Prices,
+    Ratio, Removal, Status, StorageSlot, Subject, Wait, Waits, Wakeable, Window,
 };
 use common::{Edits, TestTx, World};
 use proptest::prelude::*;
@@ -859,23 +859,23 @@ fn sorted<T: Ord>(mut items: Vec<T>) -> Vec<T> {
     items
 }
 
-fn removed_of(fx: &Effects<()>) -> Removed {
+fn removed_of(fx: &Effects<TestTx>) -> Removed {
     sorted(fx.removed.iter().map(|removed| (removed.hash, removed.reason)).collect())
 }
 
 /// The wake index folded from every input's [`Effects::wake`], which emits a record only when
 /// it changes.
-type WakeIndex = BTreeMap<TxHash, Arc<Wakeable<()>>>;
+type WakeIndex = BTreeMap<TxHash, Arc<Wakeable<TestTx>>>;
 
-fn fold_wake(index: &mut WakeIndex, fx: &Effects<()>) -> Result<(), TestCaseError> {
+fn fold_wake(index: &mut WakeIndex, fx: &Effects<TestTx>) -> Result<(), TestCaseError> {
     for (hash, record) in &fx.wake {
         match record {
             Some(record) => {
                 let old = index.insert(*hash, Arc::clone(record));
                 prop_assert!(
                     old.is_none_or(|old| {
-                        (old.terms, old.waits_on, &old.conditions)
-                            != (record.terms, record.waits_on, &record.conditions)
+                        (old.terms, old.waits_on, old.unmet)
+                            != (record.terms, record.waits_on, record.unmet)
                     }),
                     "re-emitted an unchanged record"
                 );
@@ -894,7 +894,7 @@ fn state_keys(keys: impl Iterator<Item = Key>) -> Vec<Key> {
 }
 
 fn check(
-    pool: &Pool<()>,
+    pool: &Pool<TestTx>,
     model: &Model,
     world: &World,
     wake: &WakeIndex,
@@ -952,9 +952,12 @@ fn check(
         .iter()
         .map(|(hash, record)| {
             let standing = record.standing(world.env.base_fee);
-            let keys = state_keys(record.state_conditions().map(|(condition, _)| condition.key));
+            let keys = state_keys(
+                record.tx.state_conditions(record.unmet).map(|(condition, _)| condition.key),
+            );
             let unmet = record
-                .state_conditions()
+                .tx
+                .state_conditions(record.unmet)
                 .filter(|(_, holds)| !holds)
                 .map(|(condition, _)| condition.key);
             let standing = (standing.ready, standing.rank, standing.arrival, standing.nonce);

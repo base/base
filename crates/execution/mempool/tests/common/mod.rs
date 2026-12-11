@@ -6,8 +6,8 @@ use std::sync::Arc;
 use alloy_eips::BlockNumHash;
 use alloy_primitives::{Address, B256, TxHash, U256, map::HashMap};
 use base_mempool::{
-    AccountState, Accounts, Block, Change, Changes, Charge, Checked, Env, Facts, Fees, Key,
-    Predicate, Prices, Reads, ReplaySlot, StorageSlot, Window,
+    AccountState, Accounts, Block, Change, Changes, Charge, Checked, Conditional, Env, Facts, Fees,
+    Key, Predicate, Prices, Reads, ReplaySlot, StorageSlot, Window,
 };
 
 /// The hash of test transaction `id`.
@@ -104,16 +104,18 @@ impl TestTx {
 
     /// Its facts.
     pub(crate) fn facts(&self) -> Facts {
-        Facts::new(
-            self.hash(),
-            self.size,
-            self.replay_slot(),
-            self.fees(),
-            self.accounts(),
-            self.window,
-            &self.predicates,
-        )
-        .expect("valid test facts")
+        Facts::new(self.hash(), self.size, self.replay_slot(), self.fees(), self.accounts(), self)
+            .expect("valid test facts")
+    }
+}
+
+impl Conditional for TestTx {
+    fn predicates(&self) -> &[Predicate] {
+        &self.predicates
+    }
+
+    fn window(&self) -> Window {
+        self.window
     }
 }
 
@@ -178,17 +180,18 @@ impl World {
     }
 
     /// Checks `tx` at the head.
-    pub(crate) fn check(&self, tx: &TestTx) -> Checked<()> {
+    pub(crate) fn check(&self, tx: &TestTx) -> Checked<TestTx> {
         self.check_at(tx, self.head)
     }
 
     /// Checks `tx` with the state of the head, stamped with head `at`.
-    pub(crate) fn check_at(&self, tx: &TestTx, at: BlockNumHash) -> Checked<()> {
+    pub(crate) fn check_at(&self, tx: &TestTx, at: BlockNumHash) -> Checked<TestTx> {
         let facts = tx.facts();
         let mut accounts: Vec<Address> =
             facts.charges().iter().map(|charge| charge.account).collect();
         let mut storage = Vec::new();
-        for key in facts.keys() {
+        for (_, condition) in tx.predicate_conditions() {
+            let key = condition.key;
             match key {
                 Key::Balance(address) | Key::Nonce(address) => accounts.push(address),
                 Key::Storage(slot) => storage.push((slot, self.value(Key::Storage(slot)))),
@@ -206,7 +209,7 @@ impl World {
                 .collect(),
             storage,
         };
-        Checked::new(Arc::new(()), at, facts, reads).expect("consistent test reads")
+        Checked::new(Arc::new(tx.clone()), at, facts, reads).expect("consistent test reads")
     }
 
     /// Builds the next block from `edits`, applies it to the world and returns it. The

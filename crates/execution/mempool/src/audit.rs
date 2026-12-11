@@ -3,7 +3,9 @@
 
 use alloy_primitives::U256;
 
-use crate::{ConditionKind, ConditionRef, Env, Key, Lane, LaneKey, Pool, Status, Terms, Usage};
+use crate::{
+    ConditionRef, Conditional, Env, Key, Lane, LaneKey, Pool, Status, Terms, Unmet, Usage,
+};
 
 /// A derived value the pool maintains differs from its recomputation.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -18,7 +20,7 @@ macro_rules! ensure {
     };
 }
 
-impl<T> Pool<T> {
+impl<T: Conditional> Pool<T> {
     /// Recomputes every derived value from the entries and compares it with the pool's own.
     pub fn audit(&self) -> Result<(), AuditError> {
         ensure!(self.dirty_lanes.is_empty() && self.dirty_accounts.is_empty(), "unsettled input");
@@ -32,30 +34,21 @@ impl<T> Pool<T> {
             used.bytes += entry.size as usize;
             ensure!(!entry.false_wake || entry.status() == Status::Parked, "false wake of {id:?}");
 
-            let (mut below_base_fee, mut unmet) = (false, 0);
-            for (index, live) in entry.conditions.iter().enumerate() {
-                let key = live.condition.key;
+            let mut unmet = Unmet::default();
+            for (index, condition) in entry.tx.conditions(entry.fees.max_fee_per_gas).enumerate() {
+                let key = condition.key;
                 let value = self.condition_index.value(key).or_else(|| self.env.value(key));
                 let Some(value) = value else {
                     return Err(AuditError(format!("unindexed key of {id:?}")));
                 };
-                let holds = live.condition.holds(value);
-                ensure!(live.holds == holds, "truth of condition {index} of {id:?}");
+                if !condition.holds(value) {
+                    unmet.insert(index);
+                }
                 indexed += 1;
                 let reference = ConditionRef { entry: id, index: index as u8 };
-                ensure!(
-                    self.condition_index.contains(live.condition, reference),
-                    "index of {id:?}"
-                );
-                match live.kind {
-                    ConditionKind::BaseFee => below_base_fee |= !holds,
-                    ConditionKind::Window | ConditionKind::Predicate => unmet += u16::from(!holds),
-                }
+                ensure!(self.condition_index.contains(condition, reference), "index of {id:?}");
             }
-            ensure!(
-                entry.below_base_fee == below_base_fee && entry.unmet == unmet,
-                "waits of {id:?}"
-            );
+            ensure!(entry.unmet == unmet, "truth of the conditions of {id:?}");
 
             let mut short = 0;
             for (index, live) in entry.charges.iter().enumerate() {

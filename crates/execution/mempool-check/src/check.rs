@@ -16,8 +16,8 @@ use base_execution_base_tx::{
     TransactionAuthorizer,
 };
 use base_mempool::{
-    Accounts, Charge, Checked, Facts, FactsError, Fees, Predicate, ReplaySlot, StorageSlot,
-    Subject, Window,
+    Accounts, Charge, Checked, Conditional, Facts, FactsError, Fees, Predicate, ReplaySlot,
+    StorageSlot, Subject,
 };
 use revm::{
     context_interface::cfg::gas::calculate_initial_tx_gas,
@@ -37,8 +37,6 @@ pub struct Reduced {
     pub fees: Fees,
     /// The accounts it charges.
     pub accounts: Accounts,
-    /// Its protocol window.
-    pub window: Window,
 }
 
 /// A submission that passed the rules needing neither a head nor state ([`Check::shape`]).
@@ -148,14 +146,21 @@ impl Check {
         let size = raw.len();
         let size = u32::try_from(size)
             .map_err(|_| CheckFinal::Oversized { size, limit: self.config.max_tx_bytes })?;
+        let pooled = PooledTx::new(
+            shaped.tx,
+            shaped.sender,
+            shaped.payer,
+            submission.raw,
+            shaped.predicates,
+            submission.validity.signature,
+        );
         let facts = Facts::new(
-            *shaped.tx.hash(),
+            pooled.hash(),
             size,
             reduced.replay_slot,
             reduced.fees,
             reduced.accounts,
-            reduced.window,
-            &shaped.predicates,
+            &pooled,
         )
         .map_err(CheckFinal::from)?;
         // The pool's own rule on the same values: what an account cannot pay for alone, no
@@ -170,7 +175,7 @@ impl Check {
             }
         }
         // After the funds rule, so a transaction nobody pays for costs no predicate read.
-        for predicate in &shaped.predicates {
+        for predicate in pooled.predicates() {
             match predicate.subject {
                 Subject::Balance(address) | Subject::Nonce(address) => {
                     reader.account(address)?;
@@ -181,13 +186,6 @@ impl Check {
                 Subject::Number => {}
             }
         }
-        let pooled = PooledTx::new(
-            shaped.tx,
-            shaped.sender,
-            shaped.payer,
-            submission.raw,
-            submission.validity,
-        );
         let checked = Checked::new(Arc::new(pooled), head.id(), facts, reader.into_reads())
             .expect("the check reads every key its facts name");
         Ok(checked)
@@ -318,7 +316,6 @@ impl Check {
             replay_slot: ReplaySlot::Nonce(tx.nonce()),
             fees,
             accounts: Accounts::sender(sender, tx.value()),
-            window: Window::ANY,
         })
     }
 
@@ -409,10 +406,6 @@ impl Check {
                 l1_units: head.l1_units(raw),
             },
             accounts: Accounts { sender: Charge { account: sender, value: U256::ZERO }, payer },
-            window: Window {
-                first_ms: tx.valid_after_ms(),
-                last_ms: tx.last_valid_ms().unwrap_or(u64::MAX),
-            },
         })
     }
 

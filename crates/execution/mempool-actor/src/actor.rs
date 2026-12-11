@@ -3,7 +3,7 @@
 use std::{collections::VecDeque, slice, sync::Arc};
 
 use base_mempool::{
-    Admission, Alert, AuditError, Config, Effects, Env, Final, Pool, Removal, Status,
+    Admission, Alert, AuditError, Config, Effects, Env, Final, Pool, Removal, Status, Unmet,
 };
 use base_mempool_check::{CheckError, CheckFinal, PooledTx, ValidityError};
 use tracing::{error, info, warn};
@@ -108,7 +108,7 @@ impl Actor {
             tx: Arc::clone(ranked.tx),
             standing: ranked.standing,
             lane: ranked.lane,
-            conditions: ranked.conditions,
+            unmet: Unmet::default(),
         }));
         let view = BuildView { parent: self.pool.head(), env: *self.pool.env(), txs };
         let _ = request.reply.send(view);

@@ -54,9 +54,11 @@ predeploy the way execution does (`Head::read`, with `test-utils`) to check that
 transaction's L1 size units, so the pool prices every pooled transaction on the current
 parameters.
 
-A checked transaction is a `PooledTx`: the transaction, its raw bytes and validity data, with
-what the builder needs computed once here: its sender, the account that pays its gas (its
-payer, or else its sender), and its estimated compressed size.
+A checked transaction is a `PooledTx`: the transaction, its raw bytes, its predicates as the
+pool reads them and the signature over them, with what the builder needs computed once here:
+its sender, the account that pays its gas (its payer, or else its sender), and its estimated
+compressed size. It holds its predicates once: the pool derives its conditions from them
+(`Conditional`), and the submitted form is derived back from them (`PooledTx::validity`).
 
 Validity predicates (balance, nonce, masked storage, block number) become pool conditions. A
 storage mask must be one run of whole bytes, as compilers lay out storage. Predicates must expire (`Validity::check_expiry`): one

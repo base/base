@@ -19,7 +19,7 @@ use base_common_consensus::{BasePooledTransaction, CoinbaseTip, DepositReceiptEx
 use base_common_evm::{BaseSpecId, BaseTime, L1BlockInfo, MeteredGas};
 use base_common_flz::tx_estimated_size_fjord_bytes;
 use base_execution_base_tx::{IntrinsicGas, TxBaseGasSchedule};
-use base_mempool::{Condition, Key, LaneKey, Standing, StorageSlot, Wakeable};
+use base_mempool::{Condition, Conditional, Key, LaneKey, Standing, StorageSlot, Wakeable};
 use base_mempool_actor::{BuildAttributes, BuildView, Candidate, KeyWakeables, Mempool, Report};
 use base_mempool_check::PooledTx;
 use reth_evm::{
@@ -101,7 +101,7 @@ impl<'a> MempoolSelection<'a> {
                     tx: Arc::clone(&woken.tx),
                     standing,
                     lane: woken.lane,
-                    conditions: Some(Arc::clone(&woken.conditions)),
+                    unmet: woken.unmet,
                 }
             } else {
                 self.ready.next()?
@@ -374,7 +374,7 @@ where
             let pooled = &candidate.tx;
             let tx = pooled.tx();
             let tx_hash = pooled.hash();
-            let index = (!pooled.validity().predicates.is_empty()).then(|| {
+            let index = (!pooled.predicates().is_empty()).then(|| {
                 validity_index += 1;
                 validity_index
             });
@@ -386,9 +386,10 @@ where
                 selection.skip(lane);
                 continue;
             }
-            match selection
-                .conditions_hold(candidate.state_conditions(), builder.evm_mut().db_mut())
-            {
+            match selection.conditions_hold(
+                pooled.state_conditions(candidate.unmet),
+                builder.evm_mut().db_mut(),
+            ) {
                 Ok(true) => {}
                 Ok(false) => {
                     trace!(target: "payload_builder", tx_hash = %tx_hash, "skipping transaction whose condition this block falsified");

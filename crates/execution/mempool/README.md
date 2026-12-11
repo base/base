@@ -15,9 +15,11 @@ elsewhere. A build reads the Ready transactions best first with their standing (
 and the Parked ones its own writes can make Ready (`Wakeable`, reported in `Effects::wake`).
 
 A transaction reaches the pool reduced to `Facts`: its replay slot, what inclusion consumes
-(`ReplaySlot`), the accounts it names and what each pays (`Accounts`), its protocol window
-(`Window`), the predicates the sender signed (`Predicate`), each reduced to conditions that must
-hold at inclusion, its fees, and the budget it uses. The pool rules read nothing else.
+(`ReplaySlot`), the accounts it names and what each pays (`Accounts`), its fees, and the budget
+it uses. Its conditions, what must hold at inclusion, are not part of the facts: the pool derives
+them from the transaction itself (`Conditional`), from its fee cap, its protocol window
+(`Window`) and the predicates the sender signed (`Predicate`), each time it needs them. The pool
+rules read nothing else.
 
 - **Lanes.** The transactions of an account's nonce sequence form a lane, whose next nonce is
   the account's. A nonce channel (`ReplaySlot::Channel`) is a lane whose next nonce is the word
@@ -41,7 +43,11 @@ hold at inclusion, its fees, and the budget it uses. The pool rules read nothing
   account, outside the newcomer's lane when possible. A base-fee move re-files only the
   transactions whose rank formula changes.
 - **Conditions.** Every condition is indexed by the value it reads and the threshold where its
-  truth flips, so a block visits only the conditions its changes flip. Funding is not indexed
+  truth flips, so a block visits only the conditions its changes flip. A transaction numbers its
+  conditions in one fixed order (fee cap, window bounds, predicate conditions), and the pool
+  keeps one bit of truth per number (`Unmet`): a flip toggles a bit, and the condition itself is
+  derived again from the transaction only where the pool needs it (removal, expiry on a block
+  number or timestamp flip, the wake index). Funding is not indexed
   that way: a change of the L1 fee prices re-prices every charge and funds every account again,
   about 5 ms per L1 block with a full pool.
 - **Rechecks.** When a block changes the code of a transaction's sender, or the rules

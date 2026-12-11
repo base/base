@@ -11,7 +11,7 @@ use std::{
 };
 
 use alloy_primitives::{Address, B256, TxHash, keccak256};
-use base_mempool::{AuditError, Config, Key};
+use base_mempool::{AuditError, Conditional, Config, Key};
 use base_mempool_check::{Check, CheckConfig, Head, Submission};
 use parking_lot::Mutex;
 use tokio::sync::{Notify, oneshot};
@@ -199,9 +199,11 @@ impl Mempool {
         let mut unknown = Vec::with_capacity(txs.len());
         for tx in txs {
             let pooled = self.shared.table.get(&keccak256(&tx.raw));
-            if pooled
-                .is_some_and(|record| record.tx.validity().predicates == tx.validity.predicates)
-            {
+            if pooled.is_some_and(|record| {
+                tx.validity
+                    .pool_predicates()
+                    .is_ok_and(|predicates| *predicates == *record.tx.predicates())
+            }) {
                 verdicts.push(Some(Verdict::Held));
             } else {
                 unknown.push((verdicts.len(), tx));

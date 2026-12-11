@@ -5,23 +5,44 @@ use std::sync::Arc;
 
 use alloy_primitives::TxHash;
 
-use crate::{Condition, Entry, LaneKey, LiveCondition, Standing, Terms};
+use crate::{Condition, Conditional, Entry, LaneKey, Standing, Terms};
 
-/// The conditions of a pooled transaction that do not hold, by index: bit `i` is its condition
-/// `i`. A transaction numbers its conditions with a `u8`, so 256 bits cover them all.
+/// The conditions of a pooled transaction that do not hold, by number (see [`Conditional`]):
+/// bit `i` is its condition `i`, and bit 0 its fee cap against the base fee. A transaction numbers
+/// its conditions with a `u8`, so 256 bits cover them all. It is the only truth the pool keeps
+/// per condition: a flip toggles one bit.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Unmet([u64; 4]);
 
 impl Unmet {
-    /// The conditions of `conditions` that do not hold.
-    pub fn of(conditions: &[LiveCondition]) -> Self {
-        let mut set = [0u64; 4];
-        for (index, live) in conditions.iter().enumerate() {
-            if !live.holds {
-                set[index / 64] |= 1 << (index % 64);
-            }
-        }
-        Self(set)
+    /// Whether condition `index` does not hold.
+    pub const fn contains(&self, index: usize) -> bool {
+        self.0[index / 64] & (1 << (index % 64)) != 0
+    }
+
+    /// Marks condition `index` as not holding.
+    pub const fn insert(&mut self, index: usize) {
+        self.0[index / 64] |= 1 << (index % 64);
+    }
+
+    /// Flips the truth of condition `index`.
+    pub const fn toggle(&mut self, index: usize) {
+        self.0[index / 64] ^= 1 << (index % 64);
+    }
+
+    /// Whether every condition holds.
+    pub const fn is_empty(&self) -> bool {
+        self.0[0] == 0 && self.0[1] == 0 && self.0[2] == 0 && self.0[3] == 0
+    }
+
+    /// Whether the fee cap is below the base fee: condition 0 does not hold.
+    pub const fn below_base_fee(&self) -> bool {
+        self.contains(0)
+    }
+
+    /// Whether a condition other than the fee cap does not hold.
+    pub const fn waits_on_condition(&self) -> bool {
+        self.0[0] >> 1 != 0 || self.0[1] != 0 || self.0[2] != 0 || self.0[3] != 0
     }
 
     /// The index of the first condition that does not hold.
@@ -50,34 +71,34 @@ pub struct Wakeable<T> {
     pub lane: LaneKey,
     /// The condition it waits on.
     pub waits_on: Condition,
-    /// Its conditions, each with whether it holds at the head, shared with the pool.
-    /// [`Wakeable::state_conditions`] reads those a block's writes can change.
-    pub conditions: Arc<[LiveCondition]>,
+    /// Its conditions that do not hold at the head, all on state keys.
+    /// [`Conditional::state_conditions`] reads its conditions a block's writes can change.
+    pub unmet: Unmet,
 }
 
-impl<T> Wakeable<T> {
+impl<T: Conditional> Wakeable<T> {
     /// The wakeable view of a pooled transaction on `lane` whose conditions `unmet` do not hold,
-    /// all of them on state keys.
+    /// all of them predicate conditions on state keys.
     pub fn new(entry: &Entry<T>, lane: LaneKey, unmet: Unmet) -> Self {
         let first = unmet.first().expect("a wakeable transaction has an unmet condition");
+        let waits_on = entry
+            .tx
+            .predicate_conditions()
+            .find_map(|(index, condition)| (index == first).then_some(condition))
+            .expect("a wakeable transaction waits on a predicate condition");
         Self {
             hash: entry.hash,
             tx: Arc::clone(&entry.tx),
             terms: entry.terms,
             nonce: entry.nonce,
             lane,
-            waits_on: entry.conditions[first].condition,
-            conditions: Arc::clone(&entry.conditions),
+            waits_on,
+            unmet,
         }
     }
+}
 
-    /// Its predicate conditions on state keys, the one it waits on included, each with whether it
-    /// holds at the head. A build reads only those on keys its block wrote; the others keep
-    /// their truth at the head.
-    pub fn state_conditions(&self) -> impl Iterator<Item = (Condition, bool)> + '_ {
-        LiveCondition::on_state_of(&self.conditions)
-    }
-
+impl<T> Wakeable<T> {
     /// The standing it takes once Ready, in a block with `base_fee`.
     pub fn standing(&self, base_fee: u64) -> Standing {
         Standing {

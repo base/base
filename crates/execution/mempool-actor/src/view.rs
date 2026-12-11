@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use alloy_eips::BlockNumHash;
-use base_mempool::{Condition, Env, LaneKey, LiveCondition, Standing};
+use base_mempool::{Env, LaneKey, Standing, Unmet};
 use base_mempool_check::PooledTx;
 
 /// What the builder knows of the block it builds better than the parent does. The rest of the
@@ -38,23 +38,17 @@ pub struct Candidate {
     /// Its lane: once the build skips one of its transactions, the rest of the lane
     /// cannot follow in that block.
     pub lane: LaneKey,
-    /// Its conditions, each with whether it holds at the parent, shared with the pool; `None` for a
-    /// regular transaction. [`Candidate::state_conditions`] reads those a block's writes can
-    /// change.
-    pub conditions: Option<Arc<[LiveCondition]>>,
+    /// Its conditions that do not hold at the parent: none for a Ready transaction, and only
+    /// predicate conditions on state keys for a woken one. The builder reads its conditions on
+    /// state with [`Conditional::state_conditions`](base_mempool::Conditional::state_conditions)
+    /// and evaluates only those on the keys its block wrote before the transaction.
+    pub unmet: Unmet,
 }
 
 impl Candidate {
-    /// Its predicate conditions on state keys, each with whether it holds at the parent: all do for
-    /// a Ready transaction. The builder evaluates with [`Condition::holds`] only those on the
-    /// keys its block wrote before the transaction.
-    pub fn state_conditions(&self) -> impl Iterator<Item = (Condition, bool)> + '_ {
-        LiveCondition::on_state_of(self.conditions.as_deref().unwrap_or_default())
-    }
-
     /// Whether a write of the block woke it: it was Parked at the parent, where one of its
     /// conditions did not hold.
-    pub fn is_woken(&self) -> bool {
-        self.state_conditions().any(|(_, holds)| !holds)
+    pub const fn is_woken(&self) -> bool {
+        !self.unmet.is_empty()
     }
 }

@@ -7,11 +7,11 @@ use alloy_eips::BlockNumHash;
 use alloy_primitives::{TxHash, U256, map::HashSet};
 
 use crate::{
-    AccountIdx, Alert, Block, ConditionKind, ConditionRef, Direction, Effects, EntryId, Env, Key,
+    AccountIdx, Alert, Block, ConditionRef, Conditional, Direction, Effects, EntryId, Env, Key,
     LaneKey, Pool, Removal, Removed, Status,
 };
 
-impl<T> Pool<T> {
+impl<T: Conditional> Pool<T> {
     /// Applies `block`, a child of the head, then sets `env` as the environment of the block
     /// after it.
     ///
@@ -213,22 +213,21 @@ impl<T> Pool<T> {
         for run in flipped.chunk_by(|a: &ConditionRef, b: &ConditionRef| a.entry == b.entry) {
             let id = run[0].entry;
             let entry = &mut self.entries[id];
-            let conditions = Arc::make_mut(&mut entry.conditions);
             for reference in run {
-                let live = &mut conditions[reference.index as usize];
-                live.holds = !live.holds;
-                match live.kind {
-                    ConditionKind::BaseFee => entry.below_base_fee = !live.holds,
-                    ConditionKind::Window | ConditionKind::Predicate if live.holds => {
-                        entry.unmet -= 1
-                    }
-                    ConditionKind::Window | ConditionKind::Predicate => entry.unmet += 1,
-                }
+                entry.unmet.toggle(reference.index as usize);
             }
-            let expired = entry
-                .conditions
-                .iter()
-                .any(|live| live.condition.key == key && live.condition.expired(value));
+            // Only a value that never decreases expires a condition: the window's bounds on the
+            // timestamp, and the predicate conditions on the block number.
+            let expired = match key {
+                Key::Timestamp => {
+                    entry.tx.window().conditions().any(|condition| condition.expired(value))
+                }
+                Key::Number => entry
+                    .tx
+                    .predicate_conditions()
+                    .any(|(_, condition)| condition.key == key && condition.expired(value)),
+                _ => false,
+            };
             if expired {
                 doomed.push(id);
             }

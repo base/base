@@ -3,6 +3,8 @@
 
 use alloy_primitives::{Address, U256};
 
+use crate::{Unmet, Window};
+
 /// One storage slot of one contract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct StorageSlot {
@@ -72,6 +74,12 @@ impl Field {
     /// This field of `word`, shifted down to bit zero.
     pub fn read(self, word: U256) -> U256 {
         if self.width == 256 { word } else { (word & self.mask()) >> self.offset }
+    }
+
+    /// `value` shifted up into this field: the inverse of [`Self::read`] for a value the field
+    /// holds.
+    pub fn place(self, value: U256) -> U256 {
+        value << self.offset
     }
 }
 
@@ -272,6 +280,12 @@ pub struct Condition {
 }
 
 impl Condition {
+    /// The condition a fee cap of `max_fee_per_gas` puts on the base fee: at most the fee cap.
+    pub fn fee_cap(max_fee_per_gas: u128) -> Self {
+        let test = Test::Below(U256::from(max_fee_per_gas) + U256::from(1));
+        Self { key: Key::BaseFee, field: Field::FULL, test }
+    }
+
     /// Whether the condition holds when its key has value `value`.
     pub fn holds(&self, value: U256) -> bool {
         self.test.holds(self.field.read(value))
@@ -281,5 +295,46 @@ impl Condition {
     /// the test needs a lower value.
     pub fn expired(&self, value: U256) -> bool {
         self.key.is_monotone() && self.test.fails_from(self.field.read(value))
+    }
+}
+
+/// What the pool reads of a transaction to derive its conditions: the predicates its sender
+/// signed and its protocol window. The pool stores neither the conditions nor their kinds. It
+/// derives them from these whenever it needs them, so they cannot drift from the transaction.
+///
+/// A transaction numbers its conditions in one order: the fee cap against the base fee first
+/// (number 0), then the bounds of its window, then the conditions of its predicates in
+/// submission order. Implementors provide the first two methods only.
+pub trait Conditional {
+    /// The predicates, in submission order.
+    fn predicates(&self) -> &[Predicate];
+
+    /// The protocol window.
+    fn window(&self) -> Window;
+
+    /// Every condition, in number order, for a fee cap of `max_fee_per_gas`.
+    fn conditions(&self, max_fee_per_gas: u128) -> impl Iterator<Item = Condition> + '_ {
+        core::iter::once(Condition::fee_cap(max_fee_per_gas))
+            .chain(self.window().conditions())
+            .chain(self.predicate_conditions().map(|(_, condition)| condition))
+    }
+
+    /// The conditions of its predicates, each with its number. A predicate that can never hold
+    /// stands for none here: the pool refuses it before it numbers anything.
+    fn predicate_conditions(&self) -> impl Iterator<Item = (usize, Condition)> + '_ {
+        let first = 1 + self.window().conditions().count();
+        self.predicates()
+            .iter()
+            .flat_map(|predicate| predicate.conditions().into_iter().flatten())
+            .enumerate()
+            .map(move |(index, condition)| (first + index, condition))
+    }
+
+    /// Its predicate conditions on state keys, the ones a block's own writes can change, each
+    /// with whether it holds, `unmet` being the conditions that do not.
+    fn state_conditions(&self, unmet: Unmet) -> impl Iterator<Item = (Condition, bool)> + '_ {
+        self.predicate_conditions()
+            .filter(|(_, condition)| condition.key.is_state())
+            .map(move |(index, condition)| (condition, !unmet.contains(index)))
     }
 }

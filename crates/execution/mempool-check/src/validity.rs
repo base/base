@@ -243,6 +243,24 @@ impl Predicate {
             Self::FlashblockIndex { .. } => return Err(ValidityError::FlashblockIndex { index }),
         })
     }
+
+    /// The submitted form of a predicate the pool reads: the inverse of
+    /// [`Self::pool_predicate`].
+    pub fn from_pool(predicate: &PoolPredicate) -> Self {
+        let (op, value) = (predicate.op, predicate.value);
+        match predicate.subject {
+            Subject::Balance(address) => Self::Balance { address, op, value },
+            Subject::Nonce(address) => Self::Nonce { address, op, value },
+            Subject::Number => Self::BlockNumber { op, value },
+            Subject::Storage(slot, field) => Self::Storage {
+                address: slot.address,
+                slot: slot.slot,
+                mask: field.mask(),
+                op,
+                value: field.place(value),
+            },
+        }
+    }
 }
 
 impl Validity {

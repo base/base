@@ -234,13 +234,13 @@ impl ReadTable {
             let Some(record) = record else {
                 return fail(format!("{}: no wake record", expected.hash));
             };
-            if (record.terms, record.nonce, record.lane, record.waits_on, &record.conditions)
+            if (record.terms, record.nonce, record.lane, record.waits_on, record.unmet)
                 != (
                     expected.terms,
                     expected.nonce,
                     expected.lane,
                     expected.waits_on,
-                    &expected.conditions,
+                    expected.unmet,
                 )
             {
                 return fail(format!("{}: stale wake record", expected.hash));

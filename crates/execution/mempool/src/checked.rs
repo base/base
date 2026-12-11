@@ -5,7 +5,7 @@ use std::sync::Arc;
 use alloy_eips::BlockNumHash;
 use alloy_primitives::{Address, B256, KECCAK256_EMPTY, U256};
 
-use crate::{Facts, Key, StorageSlot};
+use crate::{Conditional, Facts, Key, StorageSlot};
 
 /// The part of an account the pool tracks. A deleted account reads as the default: balance 0,
 /// nonce 0, no code.
@@ -95,9 +95,10 @@ pub struct Checked<T> {
     reads: Reads,
 }
 
-impl<T> Checked<T> {
-    /// Builds a checked transaction, verifying that `reads` covers every key the facts name:
-    /// its charged accounts, its lane's next nonce key and its conditions' keys.
+impl<T: Conditional> Checked<T> {
+    /// Builds a checked transaction, verifying that `reads` covers every key it names: the
+    /// charged accounts and lane's next nonce key of its facts, and the keys of the conditions
+    /// of `tx`.
     pub fn new(
         tx: Arc<T>,
         at: BlockNumHash,
@@ -112,14 +113,16 @@ impl<T> Checked<T> {
         let next_nonce_key = facts.lane_key().next_nonce_key();
         if next_nonce_key
             .into_iter()
-            .chain(facts.keys())
+            .chain(tx.predicate_conditions().map(|(_, condition)| condition.key))
             .any(|key| key.is_state() && reads.value(key).is_none())
         {
             return Err(CheckedError::MissingKey);
         }
         Ok(Self { tx, at, facts, reads })
     }
+}
 
+impl<T> Checked<T> {
     /// The transaction.
     pub const fn tx(&self) -> &Arc<T> {
         &self.tx

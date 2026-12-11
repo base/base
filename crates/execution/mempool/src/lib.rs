@@ -4,7 +4,9 @@ mod arena;
 pub use arena::{AccountIdx, Arena, ArenaId, EntryId, LaneIdx};
 
 mod condition;
-pub use condition::{Condition, Field, Form, Key, Op, Predicate, StorageSlot, Subject, Test};
+pub use condition::{
+    Condition, Conditional, Field, Form, Key, Op, Predicate, StorageSlot, Subject, Test,
+};
 
 mod env;
 pub use env::{Env, Prices, Ratio};
@@ -36,9 +38,7 @@ pub use condition_index::{
 };
 
 mod pool;
-pub use pool::{
-    Account, ConditionKind, Entry, Lane, LiveCharge, LiveCondition, Pool, Ranked, TxInfo, Usage,
-};
+pub use pool::{Account, Entry, Lane, LiveCharge, Pool, Ranked, TxInfo, Usage};
 
 mod wake;
 pub use wake::{Unmet, Wakeable};

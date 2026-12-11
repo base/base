@@ -6,44 +6,19 @@ use std::sync::Arc;
 use alloy_primitives::{TxHash, U256, map::HashSet};
 
 use crate::{
-    Admission, Checked, Condition, ConditionKind, Effects, EntryId, Facts, Field, Final, Key, Lane,
-    LaneIdx, LiveCondition, NotNow, Pool, Removal, Standing, Status, Terms, Test, Usage,
+    Admission, Checked, Condition, Conditional, Effects, EntryId, Facts, Final, Key, Lane, LaneIdx,
+    NotNow, Pool, Removal, Standing, Status, Terms, Unmet, Usage,
 };
 
 /// A newcomer's conditions as admission evaluated them, kept so that inserting it evaluates
 /// nothing again.
 #[derive(Debug, Default)]
 pub struct Newcomer {
-    /// Built-in conditions, then predicate conditions, with whether each holds now.
-    pub conditions: Vec<LiveCondition>,
-    /// The current value of each condition's key.
-    pub values: Vec<U256>,
-    /// Whether its fee cap is below the base fee.
-    pub below_base_fee: bool,
-    /// Number of conditions that do not hold.
-    pub unmet: u16,
-}
-
-impl Newcomer {
-    /// The conditions the pool adds to a transaction: its fee cap against the base fee, and its
-    /// protocol window. A validity transaction's end is its
-    /// block-number bound, a predicate condition the check requires.
-    pub fn builtins(facts: &Facts) -> impl Iterator<Item = (Condition, ConditionKind)> + use<> {
-        let condition = |key, test| Condition { key, field: Field::FULL, test };
-        let one = U256::from(1);
-        let fees = facts.fees();
-        let window = facts.window();
-        let base_fee = condition(Key::BaseFee, Test::Below(U256::from(fees.max_fee_per_gas) + one));
-        let first = condition(Key::Timestamp, Test::NotBelow(U256::from(window.first_ms)));
-        let last = condition(Key::Timestamp, Test::Below(U256::from(window.last_ms) + one));
-        [
-            Some((base_fee, ConditionKind::BaseFee)),
-            (window.first_ms > 0).then_some((first, ConditionKind::Window)),
-            (window.last_ms != u64::MAX).then_some((last, ConditionKind::Window)),
-        ]
-        .into_iter()
-        .flatten()
-    }
+    /// Its conditions in number order (see [`Conditional`]), each with the current value of its
+    /// key.
+    pub conditions: Vec<(Condition, U256)>,
+    /// Its conditions that do not hold.
+    pub unmet: Unmet,
 }
 
 /// What admission decided to remove to make pool room for a newcomer.
@@ -68,7 +43,7 @@ impl PoolRoom {
     }
 }
 
-impl<T> Pool<T> {
+impl<T: Conditional> Pool<T> {
     /// Admits a checked transaction, in this order: known, stale, replay slot, expiry, funds,
     /// replacement, account limit, budget.
     pub fn admit(&mut self, checked: Checked<T>) -> (Admission, Effects<T>) {
@@ -95,13 +70,11 @@ impl<T> Pool<T> {
         if let Some(&id) = self.by_hash.get(&checked.facts().hash()) {
             // Compared as the validity signature binds them (`Validity::signing_hash`): as a
             // set, duplicates kept, whatever the order they come in.
-            let mut pooled: Vec<Condition> = self.entries[id]
-                .conditions
-                .iter()
-                .filter(|live| live.kind == ConditionKind::Predicate)
-                .map(|live| live.condition)
-                .collect();
-            let mut conditions = checked.facts().conditions().to_vec();
+            let predicate_conditions = |tx: &T| -> Vec<Condition> {
+                tx.predicate_conditions().map(|(_, condition)| condition).collect()
+            };
+            let mut pooled = predicate_conditions(&self.entries[id].tx);
+            let mut conditions = predicate_conditions(checked.tx());
             pooled.sort_unstable();
             conditions.sort_unstable();
             return if pooled == conditions {
@@ -132,22 +105,15 @@ impl<T> Pool<T> {
         }));
 
         let mut newcomer = Newcomer::default();
-        let signed =
-            facts.conditions().iter().map(|condition| (*condition, ConditionKind::Predicate));
-        for (condition, kind) in Newcomer::builtins(&facts).chain(signed) {
+        for (index, condition) in tx.conditions(facts.fees().max_fee_per_gas).enumerate() {
             let value = self.value(condition.key, &reads, fx);
             if condition.expired(value) {
                 return Admission::Final(Final::Expired);
             }
-            let holds = condition.holds(value);
-            match kind {
-                ConditionKind::BaseFee => newcomer.below_base_fee |= !holds,
-                ConditionKind::Window | ConditionKind::Predicate => {
-                    newcomer.unmet += u16::from(!holds)
-                }
+            if !condition.holds(value) {
+                newcomer.unmet.insert(index);
             }
-            newcomer.conditions.push(LiveCondition { condition, kind, holds });
-            newcomer.values.push(value);
+            newcomer.conditions.push((condition, value));
         }
 
         // An account that cannot pay for the transaction alone refuses it at this head, as
@@ -261,7 +227,7 @@ impl<T> Pool<T> {
         });
 
         Standing {
-            ready: in_order && funded && !newcomer.below_base_fee && newcomer.unmet == 0,
+            ready: in_order && funded && newcomer.unmet.is_empty(),
             rank: terms.rank(self.env.base_fee),
             arrival: Reverse(seq),
             nonce: Reverse(nonce),
