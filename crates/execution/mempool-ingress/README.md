@@ -22,8 +22,8 @@ Anything else is `-32601`. A refusal carries `data: { status, reason }`, with `s
 `final` (`-32003`), `notNow` (`-32005`, retry later) and `unknown` (`-32002`). `unknown` means no
 replica answered as the leader: every replica that may lead answered without leading or could not take
 the transaction (reason `no_leader`, as during a handover). The user waits for the leader's
-answer, or until each replica that may lead has answered or failed its call, within the 5 s call
-timeout. The transaction may be held, and resubmitting the same bytes is safe, since a replica
+answer, or until each replica that may lead has answered or failed its call, at most the 5 s call
+timeout, even when calls are queued ahead of it. The transaction may be held, and resubmitting the same bytes is safe, since a replica
 answers a hash it holds without a check. `base_sendRawTransactionValidity` without predicates
 is refused, as a node refuses it. A `notNow` for a full pool adds `minPriorityFeePerGas`
 (hex, wei) when a fee can help: a lower bound on the `min(maxPriorityFeePerGas, maxFeePerGas -

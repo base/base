@@ -120,7 +120,7 @@ impl Ingress {
     /// Submits `raw` with `validity`: refuses what needs no state to refuse, sends the rest to
     /// every replica, and answers with the first verdict of a replica that leads, or once every
     /// replica that may lead has let the transaction go: it answered without leading, or its call
-    /// failed.
+    /// failed. With no verdict within one call timeout, the answer is unknown.
     pub async fn submit(
         &self,
         raw: Bytes,
@@ -162,13 +162,14 @@ impl Ingress {
             replica.send(hash, &tx, &reply);
         }
         drop(reply);
-        match verdicts.recv().await {
-            Some(WireVerdict::Held) => Ok(hash),
-            Some(WireVerdict::NotNow { reason, min_priority_fee_per_gas }) => {
+        // A slow leader may have several calls queued ahead of this one: wait for one at most.
+        match tokio::time::timeout(self.limits.request, verdicts.recv()).await {
+            Ok(Some(WireVerdict::Held)) => Ok(hash),
+            Ok(Some(WireVerdict::NotNow { reason, min_priority_fee_per_gas })) => {
                 Err(Verdict::NotNow { reason, min_priority_fee_per_gas })
             }
-            Some(WireVerdict::Final { reason }) => Err(Verdict::Final(reason)),
-            None => Err(Verdict::Unknown),
+            Ok(Some(WireVerdict::Final { reason })) => Err(Verdict::Final(reason)),
+            Ok(None) | Err(_) => Err(Verdict::Unknown),
         }
     }
 }
