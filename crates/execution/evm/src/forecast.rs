@@ -8,7 +8,7 @@ use alloy_rpc_types_eth::{
 };
 use base_common_chains::{BaseFeature, Upgrades};
 use base_common_consensus::Predeploys;
-use base_common_evm::{BaseTime, BaseTimeTransitionError};
+use base_common_evm::{BaseTime, BaseTimeTransitionError, ensure_base_tx_system_accounts};
 use base_execution_chainspec::{BaseChainSpec, BaseChainSpecError};
 use reth_chainspec::ChainSpecProvider;
 use reth_errors::RethError;
@@ -87,12 +87,13 @@ impl BasePendingForecast {
         Ok((evm_env, state_at, Some(forecast)))
     }
 
-    /// Adds the forecasted `BaseTime` transition beneath user state overrides. Returns
-    /// `overrides` unchanged before Denim.
+    /// Adds the forecasted pre-execution transitions (`BaseTime` and the Everest system-account
+    /// code stubs) beneath user state overrides. Returns `overrides` unchanged before Denim.
     ///
     /// User block overrides applied later do not reschedule the millisecond component. Future
-    /// L1-origin data remains best effort because this forecast only synthesizes `BaseTime` state.
-    pub fn state_overrides<DB: Database>(
+    /// L1-origin data remains best effort because this forecast only synthesizes state that
+    /// depends on the chain spec and successor timestamp.
+    pub fn state_overrides<DB: Database + core::fmt::Debug>(
         &self,
         chain_spec: &BaseChainSpec,
         db: DB,
@@ -104,6 +105,7 @@ impl BasePendingForecast {
         }
         let mut state = State::builder().with_database(db).with_bundle_update().build();
         BaseTime::ensure_predeploy(chain_spec, self.timestamp, &mut state)?;
+        ensure_base_tx_system_accounts(chain_spec, self.timestamp, &mut state)?;
         let packed = state.storage(Predeploys::BASE_TIME, BaseTime::TIMESTAMP_MILLIS_PART_SLOT)?;
         let packed = (packed & !U256::from(u16::MAX)) | U256::from(self.timestamp_millis_part);
         state.merge_transitions(BundleRetention::PlainState);
@@ -165,7 +167,7 @@ impl BasePendingForecast {
 mod tests {
     use alloy_consensus::Header;
     use alloy_evm::overrides::apply_state_overrides;
-    use alloy_primitives::{Address, Bytes};
+    use alloy_primitives::{Address, Bytes, address, keccak256};
     use base_common_chains::BaseUpgrade;
     use reth_chainspec::{ForkCondition, Hardfork};
     use reth_primitives_traits::SealedHeader;
@@ -179,6 +181,8 @@ mod tests {
     const FORECAST: BasePendingForecast =
         BasePendingForecast { timestamp: 1, timestamp_millis_part: 400 };
     const SLOT: U256 = BaseTime::TIMESTAMP_MILLIS_PART_SLOT;
+    /// The code-less 2D nonce manager system account (EIP-8430 `NONCE_MANAGER_ADDRESS`).
+    const NONCE_MANAGER: Address = address!("813000000000000000000000000000000000aa01");
 
     fn denim_spec(activation: u64) -> BaseChainSpec {
         let mut spec = BaseChainSpec::devnet();
@@ -272,6 +276,46 @@ mod tests {
         let overrides =
             FORECAST.state_overrides(&denim_spec(2), &mut db, EvmOverrides::default()).unwrap();
         assert!(overrides.state.is_none());
+    }
+
+    #[test]
+    fn state_overrides_apply_the_everest_system_account_transition() {
+        let with_everest = |everest: ForkCondition| {
+            let mut spec = denim_spec(0);
+            spec.inner.hardforks.insert(BaseUpgrade::Everest.boxed(), everest);
+            spec
+        };
+
+        // The successor is the first Everest block: pending sees the nonce manager's `0xEF` stub
+        // that the block executor plants before any transaction runs.
+        let mut db = base_time_db(Some(Address::repeat_byte(0x12)), U256::ZERO);
+        let overrides = FORECAST
+            .state_overrides(
+                &with_everest(ForkCondition::Timestamp(1)),
+                &mut db,
+                Default::default(),
+            )
+            .unwrap();
+        assert!(db.basic(NONCE_MANAGER).unwrap().is_none(), "latest state must be untouched");
+        let mut state = apply(&mut db, overrides);
+        let account = state.basic(NONCE_MANAGER).unwrap().expect("stubbed nonce manager");
+        assert_eq!(account.code_hash, keccak256([0xEF]));
+        assert_eq!(
+            account.code.map(|code| code.original_bytes()),
+            Some(Bytes::from_static(&[0xEF]))
+        );
+
+        // Before Everest the nonce manager stays code-less.
+        let mut db = base_time_db(Some(Address::repeat_byte(0x12)), U256::ZERO);
+        let overrides = FORECAST
+            .state_overrides(
+                &with_everest(ForkCondition::Timestamp(2)),
+                &mut db,
+                Default::default(),
+            )
+            .unwrap();
+        let mut state = apply(&mut db, overrides);
+        assert!(state.basic(NONCE_MANAGER).unwrap().is_none());
     }
 
     #[test]
