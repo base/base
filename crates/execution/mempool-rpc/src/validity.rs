@@ -153,7 +153,7 @@ pub struct PredicateContext {
 /// predicate compares `storage(address, slot) & mask` with `value`; omitted
 /// masks default to [`U256::MAX`]. The `balance` and `nonce` predicates have the
 /// same comparison fields but do not accept `slot` or `mask`. A `nonce` predicate
-/// reads the account's protocol nonce, not a Base transaction channel nonce. The
+/// reads the account nonce, not the value of a Base transaction nonce channel. The
 /// `block_number` predicate compares the block currently being built against
 /// `value`. It and `flashblock_index` accept only `op` and `value`;
 /// `flashblock_index` is rejected at ingress and never holds.
@@ -172,9 +172,9 @@ pub enum ValidityPredicate {
         /// Right-hand comparison value.
         value: U256,
     },
-    /// Compares an account's protocol nonce with a value.
+    /// Compares an account nonce with a value.
     Nonce {
-        /// Account whose protocol nonce is read.
+        /// Account whose account nonce is read.
         address: Address,
         /// Comparison to apply to the account nonce.
         op: ValidityOperator,
@@ -613,7 +613,7 @@ impl TransactionValidity {
 
     /// Holds the sidecar a trusted caller sends to this replica's limits: at most
     /// `max_predicates` predicates, and a signature present as `mode` requires. The builder RPC
-    /// and the peer reloader both admit by this rule.
+    /// and the replica reloader both admit by this rule.
     pub fn admit(
         &self,
         max_predicates: usize,

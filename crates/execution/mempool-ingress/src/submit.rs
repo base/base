@@ -36,11 +36,14 @@ impl Method {
     }
 }
 
-/// Why a submission was not held, as the user is told.
+/// The verdict on a submission that was not held, as the user is told.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Refusal {
-    /// Refused for good: by the stateless check, before any replica saw it, or by the leader.
+pub enum Verdict {
+    /// The leader refused it for good.
     Final(String),
+    /// The ingress's stateless check refused it for good, before any replica saw it. The user
+    /// is told the same as for [`Self::Final`].
+    FinalAtIngress(String),
     /// The leader refused it for now; the same bytes may be accepted later.
     NotNow {
         /// Why.
@@ -54,7 +57,7 @@ pub enum Refusal {
     Unknown,
 }
 
-impl Refusal {
+impl Verdict {
     /// The code for a final refusal.
     pub const FINAL: i32 = -32003;
     /// The code for a refusal for now: retry later.
@@ -66,17 +69,18 @@ impl Refusal {
     pub const fn label(&self) -> &'static str {
         match self {
             Self::Final(_) => "final",
+            Self::FinalAtIngress(_) => "final_at_ingress",
             Self::NotNow { .. } => "not_now",
             Self::Unknown => "no_leader",
         }
     }
 }
 
-impl fmt::Display for Refusal {
+impl fmt::Display for Verdict {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let held = "the transaction may be held; resubmitting the same bytes is safe";
         match self {
-            Self::Final(reason) => {
+            Self::Final(reason) | Self::FinalAtIngress(reason) => {
                 write!(f, "transaction rejected: {reason}")
             }
             Self::NotNow { reason, min_priority_fee_per_gas: None } => {
@@ -85,27 +89,27 @@ impl fmt::Display for Refusal {
             Self::NotNow { reason, min_priority_fee_per_gas: Some(fee) } => {
                 write!(f, "{reason}; retry later with a priority fee per gas of at least {fee} wei")
             }
-            Self::Unknown => write!(f, "no copy answered as the leader: {held}"),
+            Self::Unknown => write!(f, "no replica answered as the leader: {held}"),
         }
     }
 }
 
-impl From<Refusal> for ErrorObjectOwned {
-    fn from(refusal: Refusal) -> Self {
-        let message = refusal.to_string();
-        let (code, data) = match refusal {
-            Refusal::Final(reason) => {
-                (Refusal::FINAL, json!({ "status": "final", "reason": reason }))
+impl From<Verdict> for ErrorObjectOwned {
+    fn from(verdict: Verdict) -> Self {
+        let message = verdict.to_string();
+        let (code, data) = match verdict {
+            Verdict::Final(reason) | Verdict::FinalAtIngress(reason) => {
+                (Verdict::FINAL, json!({ "status": "final", "reason": reason }))
             }
-            Refusal::NotNow { reason, min_priority_fee_per_gas: None } => {
-                (Refusal::NOT_NOW, json!({ "status": "notNow", "reason": reason }))
+            Verdict::NotNow { reason, min_priority_fee_per_gas: None } => {
+                (Verdict::NOT_NOW, json!({ "status": "notNow", "reason": reason }))
             }
-            Refusal::NotNow { reason, min_priority_fee_per_gas: Some(fee) } => (
-                Refusal::NOT_NOW,
+            Verdict::NotNow { reason, min_priority_fee_per_gas: Some(fee) } => (
+                Verdict::NOT_NOW,
                 json!({ "status": "notNow", "reason": reason, "minPriorityFeePerGas": fee }),
             ),
-            Refusal::Unknown => {
-                (Refusal::UNKNOWN, json!({ "status": "unknown", "reason": refusal.label() }))
+            Verdict::Unknown => {
+                (Verdict::UNKNOWN, json!({ "status": "unknown", "reason": verdict.label() }))
             }
         };
         Self::owned(code, message, Some(data))
@@ -125,7 +129,7 @@ impl Ingress {
     ) -> Result<TxHash, ErrorObjectOwned> {
         let started = Instant::now();
         let answer = self.answer(raw, validity, method).await;
-        let label = answer.as_ref().map_or_else(Refusal::label, |_| "held");
+        let label = answer.as_ref().map_or_else(Verdict::label, |_| "held");
         IngressMetrics::verdicts_total(label).increment(1);
         IngressMetrics::verdict_seconds().record(started.elapsed().as_secs_f64());
         answer.map_err(Into::into)
@@ -136,15 +140,17 @@ impl Ingress {
         raw: Bytes,
         validity: TransactionValidity,
         method: Method,
-    ) -> Result<TxHash, Refusal> {
+    ) -> Result<TxHash, Verdict> {
         if method == Method::Validity && validity.validity.is_empty() {
             // As a node refuses it: without predicates it would be a plain transaction sent
             // through the wrong method.
-            return Err(Refusal::Final(ValidityPredicateError::Empty.to_string()));
+            return Err(Verdict::FinalAtIngress(ValidityPredicateError::Empty.to_string()));
         }
         let submission = Submission { raw, sender: None, validity: (&validity).into() };
-        let shaped =
-            self.check.shape(&submission).map_err(|why| Refusal::Final(why.to_string()))?;
+        let shaped = self
+            .check
+            .shape(&submission)
+            .map_err(|why| Verdict::FinalAtIngress(why.to_string()))?;
         let hash = *shaped.tx.hash();
         IngressJournal::received(hash, method, &validity.validity);
 
@@ -159,10 +165,10 @@ impl Ingress {
         match verdicts.recv().await {
             Some(WireVerdict::Held) => Ok(hash),
             Some(WireVerdict::NotNow { reason, min_priority_fee_per_gas }) => {
-                Err(Refusal::NotNow { reason, min_priority_fee_per_gas })
+                Err(Verdict::NotNow { reason, min_priority_fee_per_gas })
             }
-            Some(WireVerdict::Final { reason }) => Err(Refusal::Final(reason)),
-            None => Err(Refusal::Unknown),
+            Some(WireVerdict::Final { reason }) => Err(Verdict::Final(reason)),
+            None => Err(Verdict::Unknown),
         }
     }
 }

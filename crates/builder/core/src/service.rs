@@ -66,7 +66,7 @@ where
         let mempool = builder_config.mempool_flag.start(
             ctx,
             builder_config.mempool_workers,
-            builder_config.mempool_peers.clone(),
+            builder_config.mempool_replicas.clone(),
             builder_config.builder_api,
         )?;
         builder_config

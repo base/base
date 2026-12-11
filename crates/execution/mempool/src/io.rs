@@ -35,7 +35,7 @@ pub enum NotNow {
         /// `maxPriorityFeePerGas` of at least this and a `maxFeePerGas` of at least the base fee
         /// plus this. Not a quote: it is enough when evicting that one transaction makes pool room;
         /// a transaction that needs more pool room may need more, and a higher fee cap that the
-        /// account cannot fund parks it. `None` when no tip of its own can make room: it would
+        /// account cannot fund parks it. `None` when no tip of its own can make pool room: it would
         /// still not be Ready while the pool room is held by Ready transactions, an earlier
         /// transaction of its lane ranks too low, its own fee cap is below the base fee (raised
         /// to the base fee, it may be Ready and admitted whatever its tip), or the scan ends

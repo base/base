@@ -41,7 +41,7 @@ pub struct Jobs {
 
 /// The queue in front of the check workers, rechecks first. It has no bound of its own: each
 /// caller waits for its verdicts before it submits more (one call in flight per ingress, one
-/// page at a time per reloading peer), a worker skips the job of a caller that stopped waiting,
+/// page at a time per reloading replica), a worker skips the job of a caller that stopped waiting,
 /// and rechecks are bounded by the pool.
 #[derive(Debug, Default)]
 pub struct CheckQueue {

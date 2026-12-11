@@ -63,8 +63,8 @@ impl PoolJournal {
 
     /// Journals a transaction that left the pool to be rechecked and does not come back,
     /// for `reason`: its check refused it, the state the check needed was unavailable, or the
-    /// head kept moving while it was checked. The pool already removed it, as a resync, which
-    /// is not journaled.
+    /// head kept moving while it was checked. The pool already removed it for a recheck or a
+    /// resync, which is not journaled.
     pub fn dropped(hash: TxHash, reason: &'static str) {
         if let Some(writer) = GlobalTransactionEventWriter::get() {
             Self::emit(writer, hash, TransactionEventType::Dropped, Some(reason));

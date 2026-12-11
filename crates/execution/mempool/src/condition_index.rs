@@ -159,7 +159,7 @@ impl<C: IndexRef> Thresholds<C> {
     }
 }
 
-/// A indexed value and the conditions on it.
+/// An indexed value and the conditions on it.
 #[derive(Debug)]
 pub struct KeyConditions {
     value: U256,

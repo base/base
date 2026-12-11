@@ -59,7 +59,7 @@ impl Verdict {
     }
 
     /// Its kind, for logs that count verdicts: the variant, and for a refusal by the pool or
-    /// the head, the reason.
+    /// the check, the reason.
     pub const fn label(&self) -> &'static str {
         match self {
             Self::Held => "held",

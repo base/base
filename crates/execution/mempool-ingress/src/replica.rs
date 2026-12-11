@@ -53,7 +53,7 @@ pub struct Replica {
     pub label: String,
     /// Its place in the ingress's list.
     pub index: usize,
-    /// Whether its verdicts may answer users: a sequencer, not a replica that never leads.
+    /// Whether its verdicts may answer users: a sequencer, not a shadow builder.
     pub may_lead: bool,
     /// Its builder RPC, for the batches.
     pub client: HttpClient,
@@ -176,8 +176,8 @@ impl ReplicaTask {
         (batch, None)
     }
 
-    /// Delivers `batch` (empty for a ping). Any failure drops it and, unless it was a ping,
-    /// marks a gap: the replica reloads its peers' pools, so a replica down for a while costs no
+    /// Delivers `batch` (empty for a ping). Any failure drops it and, unless it was a ping, marks a
+    /// gap: the replica reloads the other replicas' pools, so a replica down for a while costs no
     /// request a wait.
     async fn deliver(&self, batch: Vec<Item>) {
         let replica = &self.replica;

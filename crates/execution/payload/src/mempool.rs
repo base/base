@@ -20,7 +20,7 @@ use base_common_evm::{BaseSpecId, BaseTime, L1BlockInfo, MeteredGas};
 use base_common_flz::tx_estimated_size_fjord_bytes;
 use base_execution_base_tx::{IntrinsicGas, TxBaseGasSchedule};
 use base_mempool::{Condition, Key, LaneKey, Standing, StorageSlot, Wakeable};
-use base_mempool_actor::{BuildAttributes, BuildView, Candidate, Mempool, Report, WakeIndex};
+use base_mempool_actor::{BuildAttributes, BuildView, Candidate, KeyWakeables, Mempool, Report};
 use base_mempool_check::PooledTx;
 use reth_evm::{
     ConfigureEvm, Database,
@@ -48,7 +48,7 @@ use crate::{
 ///
 /// A lane skipped in the block stays out: its later transactions would fail on the nonce.
 ///
-/// The selection takes a copy of a key's wake index on its first write to the key and wakes each
+/// The selection takes a copy of a key's wakeables on its first write to the key and wakes each
 /// transaction at most once, so its waking work is bounded by the number of wakeable
 /// transactions, however often the block's writes move a key. A woken transaction whose
 /// condition a later write falsified before it came up is a false wake: it is skipped, and waits
@@ -66,8 +66,8 @@ pub struct MempoolSelection<'a> {
     ready: Peekable<vec::IntoIter<Candidate>>,
     woken: BinaryHeap<(Standing, usize)>,
     wakeables: Vec<Arc<Wakeable<PooledTx>>>,
-    /// Every key the block changed so far, with what is left of its wake index.
-    wake_index: HashMap<Key, WakeIndex>,
+    /// Every key the block changed so far, with what is left of its wakeables.
+    by_key: HashMap<Key, KeyWakeables>,
     skipped: HashSet<LaneKey>,
 }
 
@@ -81,7 +81,7 @@ impl<'a> MempoolSelection<'a> {
             ready: view.txs.into_iter().peekable(),
             woken: BinaryHeap::new(),
             wakeables: Vec::new(),
-            wake_index: HashMap::default(),
+            by_key: HashMap::default(),
             skipped: HashSet::new(),
         }
     }
@@ -123,9 +123,8 @@ impl<'a> MempoolSelection<'a> {
             return;
         }
         let (mempool, parent) = (self.mempool, self.parent);
-        let wake_index =
-            self.wake_index.entry(key).or_insert_with(|| mempool.wake_index(key, parent));
-        for woken in wake_index.wake(old, new) {
+        let wakeables = self.by_key.entry(key).or_insert_with(|| mempool.wakeables(key, parent));
+        for woken in wakeables.wake(old, new) {
             let standing = woken.standing(self.base_fee);
             if self.skipped.contains(&woken.lane) {
                 continue;
@@ -176,8 +175,8 @@ impl<'a> MempoolSelection<'a> {
 
     /// Whether the block wrote the balance or the nonce of `address` so far.
     pub fn wrote(&self, address: Address) -> bool {
-        self.wake_index.contains_key(&Key::Balance(address))
-            || self.wake_index.contains_key(&Key::Nonce(address))
+        self.by_key.contains_key(&Key::Balance(address))
+            || self.by_key.contains_key(&Key::Nonce(address))
     }
 
     /// Whether every condition in `conditions`, each with its truth at the parent, holds on the
@@ -189,7 +188,7 @@ impl<'a> MempoolSelection<'a> {
         db: &mut DB,
     ) -> Result<bool, DB::Error> {
         for (condition, at_parent) in conditions {
-            let holds = if self.wake_index.contains_key(&condition.key) {
+            let holds = if self.by_key.contains_key(&condition.key) {
                 let value = match condition.key {
                     Key::Balance(address) => {
                         db.basic(address)?.map_or(U256::ZERO, |info| info.balance)
@@ -540,16 +539,16 @@ where
                     ..
                 })) => {
                     // The check passed it at the parent: an earlier write of the block explains
-                    // the refusal, or the check and the EVM disagree. Either way it leaves the
+                    // the rejection, or the check and the EVM disagree. Either way it leaves the
                     // pool, so no build tries it again; its sender can send it again.
                     let block_wrote =
                         selection.wrote(pooled.sender()) || selection.wrote(pooled.payer());
                     if block_wrote {
-                        trace!(target: "payload_builder", tx_hash = %tx_hash, %error, "refusing a transaction the EVM refused after a write of its block");
+                        trace!(target: "payload_builder", tx_hash = %tx_hash, %error, "rejecting a transaction the EVM rejected after a write of its block");
                     } else {
-                        warn!(target: "payload_builder", tx_hash = %tx_hash, %error, "refusing a transaction the EVM refused although the mempool check passed it");
+                        warn!(target: "payload_builder", tx_hash = %tx_hash, %error, "rejecting a transaction the EVM rejected although the mempool check passed it");
                     }
-                    BuilderMetrics::mempool_evm_refusals_total(if block_wrote {
+                    BuilderMetrics::mempool_evm_rejections_total(if block_wrote {
                         "true"
                     } else {
                         "false"

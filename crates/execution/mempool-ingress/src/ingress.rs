@@ -21,7 +21,7 @@ use crate::{IngressConfig, Limits, Replica, ReplicaTask, Server};
 pub struct Ingress {
     /// The stateless part of the mempool's check.
     pub check: Check,
-    /// The replicas: the sequencers first, then those that never lead.
+    /// The replicas: the sequencers first, then the shadow builders.
     pub replicas: Vec<Arc<Replica>>,
     /// One plus the index of the replica reads are forwarded to: the last that answered as the
     /// leader, while it still does. 0 for none.
@@ -36,7 +36,7 @@ impl Ingress {
         let stop = CancellationToken::new();
         let leader = Arc::new(AtomicUsize::new(0));
         let urls = config.sequencers.iter().map(|url| (url, true));
-        let urls = urls.chain(config.observers.iter().map(|url| (url, false)));
+        let urls = urls.chain(config.shadow_builders.iter().map(|url| (url, false)));
         let mut tasks = Vec::new();
         for (index, (url, may_lead)) in urls.enumerate() {
             let (replica, rx) = Replica::new(url, index, may_lead, &config.limits)?;
@@ -64,7 +64,7 @@ impl Ingress {
                 return Err(error.into());
             }
         };
-        info!(address = %local_addr, sequencers = config.sequencers.len(), observers = config.observers.len(), "ingress listening");
+        info!(address = %local_addr, sequencers = config.sequencers.len(), shadow_builders = config.shadow_builders.len(), "ingress listening");
         Ok(IngressHandle { server, local_addr, tasks, stop, drain: config.limits.request })
     }
 }

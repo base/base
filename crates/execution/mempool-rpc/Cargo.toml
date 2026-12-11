@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 homepage.workspace = true
 repository.workspace = true
-description = "The mempool's builder RPC and its wire types: validated inserts, snapshots and validity predicates"
+description = "The mempool's builder RPC and its wire types: validated inserts, pages and validity predicates"
 
 [lints]
 workspace = true

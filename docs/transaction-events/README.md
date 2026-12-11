@@ -237,7 +237,7 @@ Forwarding:
 - `TXPOOL_VALIDATED_INSERT_REJECTED`
 
 The ingress (`base ingress`, producer `base-ingress`) sends each transaction to
-every replica of the mempool: the sequencers and the replicas that never lead. It journals
+every replica of the mempool: the sequencers and the shadow builders. It journals
 the receipt as `TXPOOL_SEND_RAW_TRANSACTION` or
 `TXPOOL_SEND_RAW_TRANSACTION_VALIDITY` and does not journal the hand-off to each
 replica. The mempool nodes that forwarded to builders before the ingress emitted
@@ -247,7 +247,7 @@ that builder as `TXPOOL_VALIDATED_INSERT_ACCEPTED` or
 `TXPOOL_VALIDATED_INSERT_REJECTED`, whose event ID includes the builder host and
 which only the active sequencer journals. Every builder receives every
 transaction, so a sender-side row per destination would duplicate the leader's
-verdict and add the verdicts of replicas that do not lead, which never decide
+verdict and add the verdicts of standby sequencers and shadow builders, which never decide
 inclusion. A transaction that never reaches a replica is recorded by the ingress as
 `TXPOOL_BUILDER_FORWARD_DROPPED`, with the replica in `data.copy` and the cause in
 `data.kind`: `bytes` (the replica's outbox was full), `timeout` or `refused`. The

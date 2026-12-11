@@ -28,7 +28,7 @@ use base_builder_core::{
 use base_mempool::Status;
 use base_mempool_actor::{Mempool, MempoolMode};
 use base_mempool_check::ValiditySignatureMode;
-use base_mempool_ingress::{Ingress, IngressConfig, IngressHandle, Limits, Refusal};
+use base_mempool_ingress::{Ingress, IngressConfig, IngressHandle, Limits, Verdict};
 use base_mempool_rpc::{
     TransactionValidity, ValidatedTransaction, ValidityOperator, ValidityPredicate,
 };
@@ -56,15 +56,16 @@ struct Node {
 }
 
 impl Node {
-    /// Starts a replica that reloads from `peers`, has built a block, and so has reloaded.
-    async fn start(peers: Vec<Url>, leader: bool) -> eyre::Result<Self> {
+    /// Starts a replica that reloads from `replicas`, has built a block, and so has reloaded.
+    async fn start(replicas: Vec<Url>, leader: bool) -> eyre::Result<Self> {
         let port = get_available_port();
         let mut node = default_node_config();
         node.rpc.http = true;
         node.rpc.http_addr = Ipv4Addr::LOCALHOST.into();
         node.rpc.http_port = port;
-        let config =
-            BuilderConfig::for_tests().with_mempool_flag(MempoolFlag::On).with_mempool_peers(peers);
+        let config = BuilderConfig::for_tests()
+            .with_mempool_flag(MempoolFlag::On)
+            .with_mempool_replicas(replicas);
         let leader = Arc::new(AtomicBool::new(leader));
         let api = BuilderApiExtensionArgs::from(BuilderApiExtensionConfig::default())
             .with_mempool(Arc::clone(&config.mempool))
@@ -161,7 +162,7 @@ async fn ingress(
         chain_id: driver.provider().get_chain_id().await?,
         listen: (Ipv4Addr::LOCALHOST, 0).into(),
         sequencers,
-        observers: Vec::new(),
+        shadow_builders: Vec::new(),
         signature_mode: ValiditySignatureMode::VerifyIfPresent,
         limits: Limits {
             request: Duration::from_secs(1),
@@ -278,14 +279,14 @@ async fn the_leaders_verdict_answers_and_both_copies_hold_what_it_holds() -> eyr
     let refused = transfer(&a.driver, &bob, 1).await;
     assert_eq!(
         refusal(send_validity(&client, &refused, vec![flashblock, expiry]).await),
-        (i64::from(Refusal::FINAL), "final".to_owned())
+        (i64::from(Verdict::FINAL), "final".to_owned())
     );
 
     // The leader refuses a sender that cannot pay, for now.
     let unfunded = transfer(&a.driver, &PrivateKeySigner::random(), 0).await;
     assert_eq!(
         refusal(send(&client, &unfunded).await),
-        (i64::from(Refusal::NOT_NOW), "notNow".to_owned())
+        (i64::from(Verdict::NOT_NOW), "notNow".to_owned())
     );
 
     let block = a.driver.build_new_block().await?;
@@ -314,7 +315,7 @@ async fn the_answer_follows_the_leader() -> eyre::Result<()> {
     let first = transfer(&a.driver, &alice, 0).await;
     assert_eq!(
         refusal(send(&client, &first).await),
-        (i64::from(Refusal::UNKNOWN), "unknown".to_owned())
+        (i64::from(Verdict::UNKNOWN), "unknown".to_owned())
     );
 
     b.leader.store(true, Ordering::Relaxed);
@@ -330,9 +331,9 @@ async fn the_answer_follows_the_leader() -> eyre::Result<()> {
 }
 
 /// A replica cut off from the ingress misses what its outbox cannot hold. Once it is reachable
-/// again, the next call tells it of the gap, and it reloads what it missed from its peer.
+/// again, the next call tells it of the gap, and it reloads what it missed from its replica.
 #[tokio::test]
-async fn a_cut_copy_reloads_what_it_missed() -> eyre::Result<()> {
+async fn a_cut_replica_reloads_what_it_missed() -> eyre::Result<()> {
     let a = Node::start(Vec::new(), true).await?;
     let b = Node::start(vec![a.url()], false).await?;
     let relay = Relay::start(b.port).await?;

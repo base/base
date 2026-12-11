@@ -31,9 +31,13 @@ pub(crate) struct IngressCommand {
     )]
     pub(crate) sequencers: Vec<Url>,
 
-    /// Builder RPC URLs of the replicas that never lead: builders without a sequencer.
-    #[arg(long = "ingress.observers", env = "BASE_INGRESS_OBSERVERS", value_delimiter = ',')]
-    pub(crate) observers: Vec<Url>,
+    /// Builder RPC URLs of the shadow builders: replicas that build but never lead.
+    #[arg(
+        long = "ingress.shadow-builders",
+        env = "BASE_INGRESS_SHADOW_BUILDERS",
+        value_delimiter = ','
+    )]
+    pub(crate) shadow_builders: Vec<Url>,
 
     /// How the signature over validity predicates is checked. The builders trust what the
     /// ingress sends, so this must never be weaker than their own mode.
@@ -63,7 +67,7 @@ impl IngressCommand {
             chain_id: resolved_chain.l2_chain_id,
             listen: self.listen,
             sequencers: self.sequencers,
-            observers: self.observers,
+            shadow_builders: self.shadow_builders,
             signature_mode: self.validity_signature_mode,
             limits: Limits::DEFAULT,
         };

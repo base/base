@@ -18,8 +18,8 @@ pub struct StorageSlot {
 /// that a field reads as one unsigned number, which ordered tests compare. The run starts and ends
 /// on a byte boundary because Solidity and Vyper lay storage out in whole bytes, so no compiled
 /// field needs less. This bounds a storage slot to 32 * 33 / 2 = 528 distinct fields, and a write
-/// to a indexed storage slot visits each of its fields: 528 visits cost about 31 µs where unaligned
-/// runs allowed 32,896 and 3.5 ms (measured, release build, `Thresholds::flips`).
+/// to an indexed storage slot visits each of its fields: 528 visits cost about 31 µs where
+/// unaligned runs allowed 32,896 and 3.5 ms (measured, release build, `Thresholds::flips`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Field {
     offset: u8,

@@ -17,8 +17,8 @@ use parking_lot::Mutex;
 use tokio::sync::{Notify, oneshot};
 
 use crate::{
-    Actor, BuildAttributes, BuildView, ChainSource, CheckJob, CheckQueue, Mailbox, MempoolMetrics,
-    NotNowReason, ReadTable, Report, TxRecord, Verdict, WakeIndex, Worker,
+    Actor, BuildAttributes, BuildView, ChainSource, CheckJob, CheckQueue, KeyWakeables, Mailbox,
+    MempoolMetrics, NotNowReason, ReadTable, Report, TxRecord, Verdict, Worker,
 };
 
 /// Configuration of the mempool.
@@ -71,7 +71,7 @@ pub struct Shared {
     pub(crate) check: Check,
     /// Whether the pool is reloaded: see [`Mempool::is_reloaded`].
     pub(crate) reloaded: AtomicBool,
-    /// Asks for a reload of the peers' pools: see [`Mempool::ask_reload`].
+    /// Asks for a reload of the other replicas' pools: see [`Mempool::ask_reload`].
     pub(crate) reload: Notify,
 }
 
@@ -153,7 +153,7 @@ impl Mempool {
             reloaded: AtomicBool::new(false),
             reload: Notify::new(),
         });
-        MempoolMetrics::loaded().set(0.0);
+        MempoolMetrics::reloads().set(0.0);
         let actor = Actor::new(Arc::clone(&shared), config.pool, head);
         let mut threads = Threads { handles: Vec::with_capacity(config.workers.get() + 1) };
         let spawned =
@@ -188,7 +188,7 @@ impl Mempool {
 
     /// Checks and admits `txs`; one verdict each, in order. One the pool already holds with the
     /// same predicates is answered [`Verdict::Held`] at once from the read table, so a
-    /// resubmission, a reload from a peer or a replay costs a hash lookup, not a check. With
+    /// resubmission, a reload from a replica or a replay costs a hash lookup, not a check. With
     /// other predicates it is checked, and the pool refuses it for now: the pooled copy keeps
     /// its own. Batches beyond
     /// [`Self::ADMIT_BATCH`] are split into jobs the workers take in parallel. The callers wait
@@ -271,19 +271,19 @@ impl Mempool {
     }
 
     /// The Parked transactions a write to `key` may make Ready, for a build on `parent`: see
-    /// [`ReadTable::wake_index`]. A copy, which the build consumes with [`WakeIndex::wake`].
-    pub fn wake_index(&self, key: Key, parent: B256) -> WakeIndex {
-        self.shared.table.wake_index(key, parent)
+    /// [`ReadTable::wakeables`]. A copy, which the build consumes with [`KeyWakeables::wake`].
+    pub fn wakeables(&self, key: Key, parent: B256) -> KeyWakeables {
+        self.shared.table.wakeables(key, parent)
     }
 
-    /// A page of the pool for a peer that reloads it: see [`ReadTable::page`].
+    /// A page of the pool for a replica that reloads it: see [`ReadTable::page`].
     pub fn page(&self, after: Option<TxHash>, max_bytes: usize) -> (Vec<TxRecord>, Option<TxHash>) {
         self.shared.table.page(after, max_bytes)
     }
 
-    /// Whether the pool is reloaded: it reloaded a peer's pool at start, or found none to reload
-    /// from. Only a reloaded pool serves its own to peers, so a starting pool never reloads another
-    /// starting one, itself included.
+    /// Whether the pool is reloaded: it reloaded a replica's pool at start, or found none to reload
+    /// from. Only a reloaded pool serves its own to replicas, so a starting pool never reloads
+    /// another starting one, itself included.
     pub fn is_reloaded(&self) -> bool {
         self.shared.reloaded.load(Ordering::Acquire)
     }
@@ -291,12 +291,12 @@ impl Mempool {
     /// Marks the pool reloaded.
     pub fn mark_reloaded(&self) {
         self.shared.reloaded.store(true, Ordering::Release);
-        MempoolMetrics::loaded().set(1.0);
+        MempoolMetrics::reloads().set(1.0);
     }
 
-    /// Asks the node to reload its peers' pools again, because the node sending transactions lost
-    /// some for this pool since its last delivered batch. Asks nobody waits for yet are kept as
-    /// one, so a flood of them is one reload: see [`Self::reload_asked`].
+    /// Asks the node to reload the other replicas' pools, because the node sending transactions
+    /// lost some for this pool since its last delivered batch. Asks nobody waits for yet are kept
+    /// as one, so a flood of them is one reload: see [`Self::reload_asked`].
     pub fn ask_reload(&self) {
         MempoolMetrics::reload_requests().increment(1);
         self.shared.reload.notify_one();

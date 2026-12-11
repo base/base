@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 homepage.workspace = true
 repository.workspace = true
-description = "Stateless transaction ingress: checks what needs no state and fans submissions out to every mempool copy"
+description = "Stateless transaction ingress: checks what needs no state and fans submissions out to every mempool replica"
 
 [lints]
 workspace = true

@@ -28,7 +28,7 @@ use crate::{
 
 /// Host name of this builder, part of the validated-insert event ID.
 ///
-/// The ingress sends each transaction to every copy, so without it the events from different
+/// The ingress sends each transaction to every replica, so without it the events from different
 /// builders share an ID and the archive keeps only one of them. Empty if the host name cannot be
 /// read.
 static BUILDER_HOST: LazyLock<String> = LazyLock::new(|| {
@@ -59,7 +59,7 @@ pub trait BuilderApi {
     /// leads.
     ///
     /// `gap` says the caller lost transactions for this replica since its last delivered batch.
-    /// The replica then reloads its peers' pools again.
+    /// The replica then reloads the other replicas' pools.
     ///
     /// Only in `--mempool.mode on`. Fails as a whole otherwise, or when any entry does not
     /// deserialize as a `ValidatedTransaction`.

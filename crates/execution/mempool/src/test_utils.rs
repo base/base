@@ -45,7 +45,7 @@ pub struct TestTx {
     pub size: u32,
     /// L1 fee units.
     pub l1_units: u64,
-    /// Predicate conditions.
+    /// Predicates.
     pub predicates: Vec<Predicate>,
 }
 

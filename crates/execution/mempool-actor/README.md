@@ -25,7 +25,7 @@ the change that replaced it.
   the blocks to apply. It never waits on I/O: blocks come from the node's
   memory, state is read by the workers.
 - **Check workers.** `Mempool::submit` first answers `Held` at once for a transaction the
-  read table holds with the same validity predicates, so a resubmission, a reload from a peer
+  read table holds with the same validity predicates, so a resubmission, a reload from a replica
   or a replay costs a hash lookup. The pool refuses the same bytes with other predicates for
   now: the pooled copy keeps its own. It queues the rest in batches for the workers. The queue has no bound of its own: each
   caller waits for its verdicts before it submits more, so that wait is its back-pressure. A
@@ -53,22 +53,22 @@ the change that replaced it.
   every pool input waits on, for a one-block delay in a rare event.
 - **Build.** `Mempool::build(parent, attributes)` moves the pool to `parent` and returns its
   Ready transactions, best first, each with its standing, lane and conditions on state. While
-  the block executes, the builder takes `Mempool::wake_index(key, parent)` on its first write to
-  `key`: the part of the wake index filed under `key`, the lanes' first Parked transactions that a write to `key` can make Ready, each with
+  the block executes, the builder takes `Mempool::wakeables(key, parent)` on its first write to
+  `key`: the lanes' first Parked transactions that a write to `key` can make Ready, each with
   the truth of its conditions at the pool's head, served only to a build on that head.
-  `WakeIndex::wake` returns each at most once per build. A build ends with one `Mempool::report`,
+  `KeyWakeables::wake` returns each at most once per build. A build ends with one `Mempool::report`,
   filed at its parent if the pool is still there, before any build or block queued when it
   arrives (one already in progress does not wait for it): the pool removes the transactions
   it rejected, and stops waking its false wakes, those it woke whose conditions did not hold,
   until they have been Ready at a head.
 - **Read table.** The node's synchronous reads (`Mempool::get`, `by_sender`, `len`) go to a
   table only the actor writes, from the pool's effects, before it answers an admission.
-  `Mempool::page` reads it for a peer that reloads this pool: transactions by hash, until a
+  `Mempool::page` reads it for a replica that reloads this pool: transactions by hash, until a
   page holds a byte budget of encodings.
 
-A restart starts empty and not reloaded. The node reloads a peer's pool, then calls
-`Mempool::mark_reloaded`; only a reloaded pool serves pages to peers (`Mempool::is_reloaded`).
-`Mempool::ask_reload` asks the node to reload its peers' pools again, when the pool may lack
+A restart starts empty and not reloaded. The node reloads a replica's pool, then calls
+`Mempool::mark_reloaded`; only a reloaded pool serves pages to replicas (`Mempool::is_reloaded`).
+`Mempool::ask_reload` asks the node to reload the other replicas' pools, when the pool may lack
 transactions they hold; the node waits for it with `Mempool::reload_asked`.
 A panic in any mempool thread stops all of them, and `Threads::join`
 returns it so the node stops.
@@ -77,7 +77,7 @@ returns it so the node stops.
 
 Under the `mempool` scope, with the `metrics` feature (on by default): `alerts` by kind
 (`diverged`, `code_diverged`), `resyncs`, `rewinds` (blocks),
-`build_parent_unknown`, `txs` by status (`ready`, `parked`), `loaded` (1 once the pool is
+`build_parent_unknown`, `txs` by status (`ready`, `parked`), `reloads` (1 once the pool is
 reloaded), `reload_requests`, and `ready_latency`: the
 seconds from a submission to its admission as Ready, the delay the pool adds before a build
 can take the transaction. Parked admissions and duplicates are left out: the first wait on the

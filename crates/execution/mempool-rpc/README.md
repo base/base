@@ -1,7 +1,7 @@
 # `base-mempool-rpc`
 
 The builder RPC of the Base mempool and the types on its wire: how the transaction ingress and
-the other mempool replicas (sequencers and replicas that never lead) reach a replica's mempool, and the validity
+the other mempool replicas (sequencers and shadow builders) reach a replica's mempool, and the validity
 predicates (state conditions a transaction waits on) with the sender signature that authorizes
 them. It does not depend on reth, so the ingress can use it without a node.
 
@@ -28,7 +28,7 @@ signature it carries (`Validity::from(&TransactionValidity)`).
 the mempool answered every transaction, so its caller's requests in flight are the
 back-pressure. An empty batch answers only `leader`. In `Off` it answers `-32002`.
 `gap: true` says the caller lost transactions for this replica
-since its last delivered batch; the replica then asks for a reload of its peers' pools
+since its last delivered batch; the replica then asks for a reload of the other replicas' pools
 (`Mempool::ask_reload`).
 
 `base_mempoolPage(after)` serves a starting replica a page of a reloaded mempool: the
@@ -68,7 +68,7 @@ Flashblock-index predicates still decode but are rejected at ingress: Base no lo
 builds flashblocks.
 `operator` is `<` = 0, `<=` = 1, `=` = 2, `!=` = 3, `>` = 4, `>=` = 5.
 Balance and nonce predicates use `account`; storage uses `account`, `slot`, and `mask`.
-Nonce predicates read the account's protocol nonce, not a Base transaction channel nonce.
+Nonce predicates read the account nonce, not the value of a Base transaction nonce channel.
 Unused fields are zero; omitted storage masks become `U256::MAX`.
 `ValidityPredicateKind` and `ValidityOperator` define these explicit wire IDs.
 All fields participate in each predicate's EIP-712 struct hash. Sort the typed

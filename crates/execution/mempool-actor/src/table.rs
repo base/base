@@ -19,16 +19,16 @@ pub struct TxRecord {
 /// The wakeable transactions waiting on one state key, by the threshold where the condition
 /// they wait on becomes true.
 ///
-/// A build takes a copy of each key's wake index the first time it writes the key, and
+/// A build takes a copy of each key's wakeables the first time it writes the key, and
 /// [`Self::wake`] removes what it returns, so a build wakes each transaction at most once
 /// however often its writes move the key.
 #[derive(Debug, Clone, Default)]
-pub struct WakeIndex {
+pub struct KeyWakeables {
     conditions: Thresholds<TxHash>,
     records: HashMap<TxHash, Arc<Wakeable<PooledTx>>>,
 }
 
-impl WakeIndex {
+impl KeyWakeables {
     fn insert(&mut self, record: &Arc<Wakeable<PooledTx>>) {
         self.conditions.insert(record.waits_on, record.hash);
         self.records.insert(record.hash, Arc::clone(record));
@@ -71,7 +71,7 @@ pub struct Records {
     by_hash: HashMap<TxHash, TxRecord>,
     by_sender: HashMap<Address, Vec<TxHash>>,
     wake: HashMap<TxHash, Key>,
-    by_key: HashMap<Key, WakeIndex>,
+    by_key: HashMap<Key, KeyWakeables>,
 }
 
 impl Records {
@@ -85,10 +85,10 @@ impl Records {
     /// Sets or drops a transaction's wake record, filed under the key it waits on.
     fn set_wake(&mut self, hash: TxHash, record: Option<&Arc<Wakeable<PooledTx>>>) {
         if let Some(key) = self.wake.remove(&hash)
-            && let Some(wake_index) = self.by_key.get_mut(&key)
+            && let Some(wakeables) = self.by_key.get_mut(&key)
         {
-            wake_index.remove(&hash);
-            if wake_index.is_empty() {
+            wakeables.remove(&hash);
+            if wakeables.is_empty() {
                 self.by_key.remove(&key);
             }
         }
@@ -136,7 +136,7 @@ impl ReadTable {
             .collect()
     }
 
-    /// A page of the pool for a peer that reloads it: the transactions whose hash is above
+    /// A page of the pool for a replica that reloads it: the transactions whose hash is above
     /// `after`, by hash, until their encodings reach `max_bytes`. Also returns the page's last
     /// hash while transactions above it remain, the `after` of the next page. A transaction
     /// held from the first page to the last is in exactly one page.
@@ -167,10 +167,10 @@ impl ReadTable {
 
     /// A copy of the transactions waiting on `key`, for a build on `parent`: none if the pool
     /// has left `parent`, since each record holds the truth of its conditions at the head.
-    pub fn wake_index(&self, key: Key, parent: B256) -> WakeIndex {
+    pub fn wakeables(&self, key: Key, parent: B256) -> KeyWakeables {
         let records = self.records.read();
         if records.head != parent {
-            return WakeIndex::default();
+            return KeyWakeables::default();
         }
         records.by_key.get(&key).cloned().unwrap_or_default()
     }
@@ -230,7 +230,7 @@ impl ReadTable {
                 .wake
                 .get(&expected.hash)
                 .and_then(|key| records.by_key.get(key))
-                .and_then(|wake_index| wake_index.records.get(&expected.hash));
+                .and_then(|wakeables| wakeables.records.get(&expected.hash));
             let Some(record) = record else {
                 return fail(format!("{}: no wake record", expected.hash));
             };
@@ -255,16 +255,16 @@ impl ReadTable {
         if records.wake.len() != wakeable {
             return fail(format!("{} wake records, pool {wakeable}", records.wake.len()));
         }
-        for (key, wake_index) in &records.by_key {
-            if wake_index.is_empty() || wake_index.conditions.len() != wake_index.len() {
+        for (key, wakeables) in &records.by_key {
+            if wakeables.is_empty() || wakeables.conditions.len() != wakeables.len() {
                 return fail(format!(
                     "{key:?}: {} filed, {} records",
-                    wake_index.conditions.len(),
-                    wake_index.len()
+                    wakeables.conditions.len(),
+                    wakeables.len()
                 ));
             }
         }
-        let filed = records.by_key.values().map(WakeIndex::len).sum::<usize>();
+        let filed = records.by_key.values().map(KeyWakeables::len).sum::<usize>();
         if filed != wakeable {
             return fail(format!("{filed} filed wake records, pool {wakeable}"));
         }

@@ -52,7 +52,7 @@ pub struct Shaped {
     pub payer: Address,
     /// The delegation a Base transaction's own entry installs.
     pub delegation: Option<DelegationEffect>,
-    /// The conditions of its validity predicates.
+    /// Its validity predicates, as the pool reads them.
     pub predicates: Vec<Predicate>,
 }
 
@@ -71,7 +71,7 @@ impl Check {
 
     /// The rules of the check that need neither a head nor state: the size bound, the
     /// predicates' shape, the decoding, the fee caps, the chain id, and the signatures of
-    /// the sender, the payer and the predicates. A trusted submission skips recovering a
+    /// the sender, the payer and the predicates. A trusted submission skips recovering an
     /// Ethereum sender and verifying the predicates' signature; a Base transaction is still
     /// authorized.
     ///
@@ -374,12 +374,15 @@ impl Check {
             }
             key => {
                 let slot = NonceManagerSlots::nonce_slot(sender, key)
-                    .expect("a nonzero nonce key has a slot");
-                let cell = StorageSlot { address: NonceManagerSlots::ADDRESS, slot };
-                // A channel word above `u64::MAX` saturates: execution refuses every position of
-                // such a channel, and so does this rule, since no sequence is `u64::MAX`.
-                Self::check_nonce(tx.nonce_sequence, reader.storage(cell)?.saturating_to::<u64>())?;
-                ReplaySlot::Channel(cell, tx.nonce_sequence)
+                    .expect("a nonzero nonce key has a storage slot");
+                let channel = StorageSlot { address: NonceManagerSlots::ADDRESS, slot };
+                // A nonce channel word above `u64::MAX` saturates: execution refuses every position
+                // of such a nonce channel, and so does this rule, since no sequence is `u64::MAX`.
+                Self::check_nonce(
+                    tx.nonce_sequence,
+                    reader.storage(channel)?.saturating_to::<u64>(),
+                )?;
+                ReplaySlot::Channel(channel, tx.nonce_sequence)
             }
         };
         if shaped.delegation.is_some() && account.code_hash.has_code() {

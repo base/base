@@ -111,10 +111,10 @@ base_metrics::define_metrics! {
     #[label(name = "bid", default = ["coinbase_tip", "priority_fee"])]
     tip_per_gas: histogram,
     #[describe(
-        "Mempool transactions the EVM refused in a build, which leave the pool, by whether the block wrote their sender or payer before them. One the block did not write means the mempool's check and the EVM disagree"
+        "Mempool transactions the EVM rejected in a build, which leave the pool, by whether the block wrote their sender or payer before them. One the block did not write means the mempool's check and the EVM disagree"
     )]
     #[label(name = "block_wrote", default = ["true", "false"])]
-    mempool_evm_refusals_total: counter,
+    mempool_evm_rejections_total: counter,
     #[describe(
         "Time to build one block from the transaction pool in the native payload builder in seconds"
     )]

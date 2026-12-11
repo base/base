@@ -12,7 +12,7 @@ use crate::Validity;
 pub struct Submission {
     /// The EIP-2718 encoding.
     pub raw: Bytes,
-    /// The sender, when a trusted caller (the ingress or a peer) already recovered it. The
+    /// The sender, when a trusted caller (the ingress or a replica) already recovered it. The
     /// check then skips recovering an Ethereum transaction's signature and verifying the
     /// predicates' signature; a Base transaction is still authorized, and must name this
     /// sender.
@@ -22,7 +22,7 @@ pub struct Submission {
 }
 
 /// A transaction the check accepted: decoded, with its sender, its encoding and its
-/// predicates, which is what the builder executes and a peer reloads.
+/// predicates, which is what the builder executes and a replica reloads.
 #[derive(Debug, Clone)]
 pub struct PooledTx {
     tx: BasePooledTransaction,

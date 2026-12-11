@@ -8,7 +8,7 @@ use jsonrpsee::{
 };
 use serde_json::value::RawValue;
 
-use crate::{Ingress, Refusal};
+use crate::{Ingress, Verdict};
 
 /// The reads forwarded to the leader. Every block tag goes there: only `pending` needs the pool,
 /// and routing by tag belongs to the proxy in front.
@@ -51,8 +51,8 @@ impl Ingress {
         params: RawParams,
     ) -> Result<Box<RawValue>, ErrorObjectOwned> {
         let Some(replica) = self.leader.load(Ordering::Relaxed).checked_sub(1) else {
-            let why = "no copy leads at the moment; retry later";
-            return Err(ErrorObjectOwned::owned(Refusal::UNKNOWN, why, None::<()>));
+            let why = "no replica leads at the moment; retry later";
+            return Err(ErrorObjectOwned::owned(Verdict::UNKNOWN, why, None::<()>));
         };
         match self.replicas[replica].reads.request(method, params).await {
             Ok(answer) => Ok(answer),

@@ -8,7 +8,7 @@ mod ingress;
 pub use ingress::{Ingress, IngressHandle};
 
 mod submit;
-pub use submit::{Method, Refusal};
+pub use submit::{Method, Verdict};
 
 mod replica;
 pub use replica::{Item, Replica, ReplicaTask};

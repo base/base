@@ -190,9 +190,9 @@ async fn insert(
     let latest = provider.get_block_number().await?;
     let caught_up = async {
         loop {
-            let snapshot: Result<MempoolPage, _> =
+            let page: Result<MempoolPage, _> =
                 provider.raw_request("base_mempoolPage".into(), (None::<TxHash>,)).await;
-            if snapshot.is_ok_and(|snapshot| snapshot.head >= latest) {
+            if page.is_ok_and(|page| page.head >= latest) {
                 return;
             }
             tokio::time::sleep(POLL).await;
@@ -681,8 +681,8 @@ async fn once_on_a_false_wake_is_not_filed_again() -> eyre::Result<()> {
     assert!(reaches(&mempool, id).await);
     let record = mempool.get(&hashes[0]).expect("the pool keeps it");
     assert_eq!(record.status, Status::Parked);
-    let wake_index = mempool.wake_index(Key::Balance(other), id.hash);
-    assert_eq!(wake_index.len(), 1, "only the transaction no write woke is filed");
+    let wakeables = mempool.wakeables(Key::Balance(other), id.hash);
+    assert_eq!(wakeables.len(), 1, "only the transaction no write woke is filed");
     Ok(())
 }
 
@@ -725,7 +725,7 @@ async fn once_on_a_woken_transaction_that_did_not_fit_stays_filed() -> eyre::Res
     let id = BlockNumHash::new(block.header.number, block.header.hash);
     assert!(reaches(&mempool, id).await);
     assert_eq!(mempool.get(&hashes[0]).expect("the pool keeps it").status, Status::Parked);
-    assert_eq!(mempool.wake_index(Key::Balance(receiver), id.hash).len(), 1, "still filed");
+    assert_eq!(mempool.wakeables(Key::Balance(receiver), id.hash).len(), 1, "still filed");
     Ok(())
 }
 
@@ -921,10 +921,10 @@ async fn once_on_the_pending_reads_come_from_the_mempool() -> eyre::Result<()> {
     Ok(())
 }
 
-/// Two nonce channels of one sender share its balance and fill blocks side by side: a gap on
-/// one leaves the other in, and once filled, both join the same block. The channel nonce reads
-/// from state through the three-argument `eth_getTransactionCount`, and channel transactions do
-/// not count toward the pending account nonce.
+/// Two nonce channels of one sender share its balance and fill blocks side by side: a gap on one
+/// leaves the other in, and once filled, both join the same block. The nonce channel value reads
+/// from state through the three-argument `eth_getTransactionCount`, and channel transactions do not
+/// count toward the pending account nonce.
 #[tokio::test]
 async fn once_on_nonce_channels_of_one_sender_fill_blocks_independently() -> eyre::Result<()> {
     const A: u64 = 1;
@@ -938,7 +938,7 @@ async fn once_on_nonce_channels_of_one_sender_fill_blocks_independently() -> eyr
     let signer = &driver.fund_accounts(1, ONE_ETH).await?[0];
     let address = signer.address();
     let nonce = provider.get_transaction_count(address).latest().await?;
-    let channel_nonce = |key: u64| async move {
+    let next_nonce = |key: u64| async move {
         let count: U256 = provider
             .raw_request("eth_getTransactionCount".into(), (address, "latest", U256::from(key)))
             .await?;
@@ -956,8 +956,8 @@ async fn once_on_nonce_channels_of_one_sender_fill_blocks_independently() -> eyr
 
     let block = driver.build_new_block().await?;
     assert_eq!(included(&block, &[first[0], first[1], gapped]), first, "the gap holds only B");
-    assert_eq!(channel_nonce(A).await?, U256::from(2));
-    assert_eq!(channel_nonce(B).await?, U256::ZERO);
+    assert_eq!(next_nonce(A).await?, U256::from(2));
+    assert_eq!(next_nonce(B).await?, U256::ZERO);
     assert_eq!(provider.get_transaction_count(address).latest().await?, nonce);
 
     let fill = base_tx(signer, chain_id, U256::from(B), 0, 0)?;
@@ -968,8 +968,8 @@ async fn once_on_nonce_channels_of_one_sender_fill_blocks_independently() -> eyr
     assert_eq!(order.len(), 3, "both channels join one block: {order:?}");
     let position = |hash| order.iter().position(|other| *other == hash);
     assert!(position(both[0]) < position(gapped), "a channel joins in nonce order");
-    assert_eq!(channel_nonce(A).await?, U256::from(3));
-    assert_eq!(channel_nonce(B).await?, U256::from(2));
+    assert_eq!(next_nonce(A).await?, U256::from(3));
+    assert_eq!(next_nonce(B).await?, U256::from(2));
     assert_eq!(provider.get_transaction_count(address).latest().await?, nonce);
     Ok(())
 }

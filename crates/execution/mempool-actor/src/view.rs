@@ -16,7 +16,7 @@ pub struct BuildAttributes {
 }
 
 /// The Ready transactions at a parent block. The Parked transactions the block's own writes can
-/// make Ready are read from [`crate::Mempool::wake_index`] while it executes.
+/// make Ready are read from [`crate::Mempool::wakeables`] while it executes.
 #[derive(Debug)]
 pub struct BuildView {
     /// The parent block; reports name it.

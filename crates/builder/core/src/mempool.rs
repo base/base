@@ -29,21 +29,21 @@ impl MempoolFlag {
     /// leaves its other cores to block execution.
     pub const DEFAULT_WORKERS: NonZeroUsize = NonZeroUsize::new(4).unwrap();
 
-    /// Starts the new mempool on the node of `ctx`, with `workers` check workers, as this
-    /// flag asks, and a [`MempoolReloader`] that reloads the pools of `peers` through the builder
+    /// Starts the new mempool on the node of `ctx`, with `workers` check workers, as this flag
+    /// asks, and a [`MempoolReloader`] that reloads the pools of `replicas` through the builder
     /// RPC's `checks`. It applies the node's admission policy, as the node's own pool does: the
     /// largest transaction, the most gas one transaction may reserve, and the smallest tip. The
     /// most transactions one account may have pooled is the pool's own (`max_account_txs` in
     /// [`MempoolConfig::pool`]): the node's `--txpool.max-account-slots` does not bound the
-    /// transactions sent to its RPC, which its own pool takes as local. The signature policy
-    /// over validity predicates is the builder RPC's alone, so the check leaves it off. An error
+    /// transactions sent to its RPC, which its own pool takes as local. The signature policy over
+    /// validity predicates is the builder RPC's alone, so the check leaves it off. An error
     /// starting it stops the node, as does a node that keeps no block in memory
     /// (`--engine.memory-block-buffer-target 0`).
     pub fn start<Node>(
         self,
         ctx: &BuilderContext<Node>,
         workers: NonZeroUsize,
-        peers: Vec<Url>,
+        replicas: Vec<Url>,
         checks: BuilderApiExtensionConfig,
     ) -> eyre::Result<MempoolMode>
     where
@@ -70,7 +70,7 @@ impl MempoolFlag {
         info!(workers = %workers, "mempool started");
         let reloader = MempoolReloader {
             mempool: mempool.clone(),
-            peers,
+            replicas,
             checks,
             cooldown: MempoolReloader::RELOAD_COOLDOWN,
         };
@@ -79,33 +79,33 @@ impl MempoolFlag {
     }
 }
 
-/// Reloads the peers' pools into the node's starting one, then marks it reloaded, so a replica that
-/// restarts holds what the other replicas hold: what users were told is held, and what waits on
-/// the chain.
+/// Reloads the other replicas' pools into the node's starting one, then marks it reloaded, so a
+/// replica that restarts holds what the other replicas hold: what users were told is held, and what
+/// waits on the chain.
 ///
-/// It asks every peer for its pool, page by page, holds each transaction to the builder RPC's
-/// own checks on validity predicates, as the RPC does an insert, and admits each page as it
-/// admits live traffic. Admission is idempotent, so the pool ends with the union of the peers'
-/// pools. It admits a page only once the pool's head has reached the block the peer served it
-/// at (within [`REQUEST_TIMEOUT`], otherwise the peer is retried after the cooldown): a restarted
+/// It asks every replica for its pool, page by page, holds each transaction to the builder RPC's
+/// own checks on validity predicates, as the RPC does an insert, and admits each page as it admits
+/// live traffic. Admission is idempotent, so the pool ends with the union of the replicas' pools.
+/// It admits a page only once the pool's head has reached the block the replica served it at
+/// (within [`REQUEST_TIMEOUT`], otherwise the replica is retried after the cooldown): a restarted
 /// node imports the chain after it starts, and a check against an older state refuses what the
-/// peer's state funds or allows. A peer that fails, or refuses because it is not reloaded itself,
-/// is skipped. With no peer, or none that serves, the pool starts empty.
+/// replica's state funds or allows. A replica that fails, or refuses because it is not reloaded
+/// itself, is skipped. With no replica, or none that serves, the pool starts empty.
 ///
-/// Once reloaded, it reloads every peer each time the pool asks for it
+/// Once reloaded, it reloads every replica each time the pool asks for it
 /// ([`Mempool::ask_reload`]): when the node sending transactions reports it lost some for this
-/// replica. A transaction the pool holds is answered at once, so a reload checks only what the
-/// pool lacks. After each reload it rests for its cooldown; asks meanwhile make one more reload
-/// after it. The peers that did not serve a reload are reloaded after the cooldown, asked or
-/// not, until they serve: they may hold what the pool lacks. Only a failed request counts: a
-/// transaction the pool answered not now during a reload, because its head moved or its state
-/// read failed, is not asked for again.
+/// replica. A transaction the pool holds is answered at once, so a reload checks only what the pool
+/// lacks. After each reload it rests for its cooldown; asks meanwhile make one more reload after
+/// it. The replicas that did not serve a reload are reloaded after the cooldown, asked or not,
+/// until they serve: they may hold what the pool lacks. Only a failed request counts: a transaction
+/// the pool answered not now during a reload, because its head moved or its state read failed, is
+/// not asked for again.
 #[derive(Debug)]
 pub struct MempoolReloader {
     /// The node's pool.
     pub mempool: Mempool,
     /// The builder RPC URLs of the other replicas.
-    pub peers: Vec<Url>,
+    pub replicas: Vec<Url>,
     /// The builder RPC's checks on validity predicates.
     pub checks: BuilderApiExtensionConfig,
     /// The rest after a reload before the next one: [`Self::RELOAD_COOLDOWN`] on a node.
@@ -116,63 +116,66 @@ impl MempoolReloader {
     /// The rest after a reload before the next one.
     pub const RELOAD_COOLDOWN: Duration = Duration::from_secs(60);
 
-    /// How often a reload waiting for the pool's head to reach a peer's looks at it again: well
+    /// How often a reload waiting for the pool's head to reach a replica's looks at it again: well
     /// under a block.
     const HEAD_POLL: Duration = Duration::from_millis(50);
 
     /// Reloads the pool and marks it reloaded, then reloads it each time the pool asks, until the
     /// node stops.
     pub async fn run(self) {
-        if self.peers.is_empty() {
+        if self.replicas.is_empty() {
             self.mempool.mark_reloaded();
             return;
         }
-        let mut failed = self.reload(&self.peers).await;
+        let mut failed = self.reload(&self.replicas).await;
         self.mempool.mark_reloaded();
         loop {
-            let peers = if failed.is_empty() {
+            let replicas = if failed.is_empty() {
                 self.mempool.reload_asked().await;
-                info!("reloading the mempool peers' pools");
-                self.peers.clone()
+                info!("reloading the mempool replicas' pools");
+                self.replicas.clone()
             } else {
                 tokio::time::sleep(self.cooldown).await;
-                info!(peers = failed.len(), "reloading the pools of the peers that did not serve");
+                info!(
+                    replicas = failed.len(),
+                    "reloading the pools of the replicas that did not serve"
+                );
                 failed
             };
-            failed = self.reload(&peers).await;
+            failed = self.reload(&replicas).await;
             if failed.is_empty() {
                 tokio::time::sleep(self.cooldown).await;
             }
         }
     }
 
-    /// Reloads the pool of each of `peers` that serves it, once. Returns the peers that did not.
-    /// [`Self::run`] is the loop; this is public so a test can run one reload.
-    pub async fn reload(&self, peers: &[Url]) -> Vec<Url> {
+    /// Reloads the pool of each of `replicas` that serves it, once. Returns the replicas that did
+    /// not. [`Self::run`] is the loop; this is public so a test can run one reload.
+    pub async fn reload(&self, replicas: &[Url]) -> Vec<Url> {
         let mut failed = Vec::new();
-        for peer in peers {
+        for replica in replicas {
             let start = Instant::now();
-            match self.reload_from(peer).await {
+            match self.reload_from(replica).await {
                 Ok(verdicts) => {
                     let seconds = start.elapsed().as_secs_f64();
                     let held = verdicts.get("held").copied().unwrap_or_default();
                     let refused = verdicts.values().sum::<usize>() - held;
-                    info!(peer = %peer, held, refused, ?verdicts, seconds, "mempool reloaded a peer's pool");
+                    info!(replica = %replica, held, refused, ?verdicts, seconds, "mempool reloaded a replica's pool");
                 }
                 Err(error) => {
-                    warn!(peer = %peer, error = %error, "mempool peer did not serve: reloading after the cooldown");
-                    failed.push(peer.clone());
+                    warn!(replica = %replica, error = %error, "mempool replica did not serve: reloading after the cooldown");
+                    failed.push(replica.clone());
                 }
             }
         }
         failed
     }
 
-    /// Admits the pool of `peer`. Returns how many transactions got each kind of verdict
+    /// Admits the pool of `replica`. Returns how many transactions got each kind of verdict
     /// ([`Verdict::label`](base_mempool_actor::Verdict::label)), `rpc_checks` for those the builder
     /// RPC's checks refuse.
-    async fn reload_from(&self, peer: &Url) -> eyre::Result<BTreeMap<&'static str, usize>> {
-        let client = RpcClient::builder().http(peer.clone());
+    async fn reload_from(&self, replica: &Url) -> eyre::Result<BTreeMap<&'static str, usize>> {
+        let client = RpcClient::builder().http(replica.clone());
         let (mut after, mut verdicts) = (None, BTreeMap::new());
         loop {
             let request = client.request::<_, MempoolPage>("base_mempoolPage", (after,));
@@ -185,7 +188,7 @@ impl MempoolReloader {
             .await
             .map_err(|_| {
                 eyre::eyre!(
-                    "pool head {} did not reach peer head {} within {}s",
+                    "pool head {} did not reach replica head {} within {}s",
                     self.mempool.head().id().number,
                     page.head,
                     REQUEST_TIMEOUT.as_secs(),
@@ -201,7 +204,10 @@ impl MempoolReloader {
                 *verdicts.entry(verdict.label()).or_default() += 1;
             }
             let Some(next) = page.next else { return Ok(verdicts) };
-            eyre::ensure!(after < Some(next), "the peer's next page does not start past this one");
+            eyre::ensure!(
+                after < Some(next),
+                "the replica's next page does not start past this one"
+            );
             after = Some(next);
         }
     }

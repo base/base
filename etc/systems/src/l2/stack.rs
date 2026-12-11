@@ -303,7 +303,7 @@ impl L2Stack {
                     chain_id: rollup_config.l2_chain_id.id(),
                     listen: SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0),
                     sequencers: vec![builder.rpc_url()?],
-                    observers: Vec::new(),
+                    shadow_builders: Vec::new(),
                     signature_mode: config.validity_signature_mode,
                     limits: Limits::DEFAULT,
                 })

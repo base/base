@@ -17,9 +17,9 @@ pub struct IngressConfig {
     /// The builder RPCs of the replicas that may lead: the sequencers. The first one to answer a
     /// batch as the leader gives the user its verdict.
     pub sequencers: Vec<Url>,
-    /// The builder RPCs of the replicas that never lead (builders without a sequencer): they get
+    /// The builder RPCs of the shadow builders, the replicas that never lead: they get
     /// every transaction, and their verdicts and leader bit are ignored.
-    pub observers: Vec<Url>,
+    pub shadow_builders: Vec<Url>,
     /// How the signature over validity predicates is checked. The replicas trust what the ingress
     /// sends, so this is the only place it is verified.
     pub signature_mode: ValiditySignatureMode,
@@ -37,7 +37,7 @@ pub struct Limits {
     /// learns whether its sequencer leads.
     pub ping: Duration,
     /// Bytes of transactions waiting for one replica. A transaction that would go over is dropped
-    /// for that replica, which then reloads its peers' pools.
+    /// for that replica, which then reloads the other replicas' pools.
     pub outbox_bytes: usize,
 }
 

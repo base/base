@@ -167,7 +167,7 @@ fn predicate_conditions(tx: &TestTx) -> Vec<Condition> {
     sorted(
         tx.predicates
             .iter()
-            .flat_map(|predicate| predicate.conditions().expect("a condition that can hold"))
+            .flat_map(|predicate| predicate.conditions().expect("a predicate that can hold"))
             .collect(),
     )
 }
@@ -300,8 +300,8 @@ fn derive(txs: &[ModelTx], world: &World) -> Derived {
                 .iter()
                 .filter(|check| !check.holds(world))
                 .map(|check| match check {
-                    Check::Predicate(user) if user.subject.key().is_state() => {
-                        Some(user.subject.key())
+                    Check::Predicate(predicate) if predicate.subject.key().is_state() => {
+                        Some(predicate.subject.key())
                     }
                     _ => None,
                 })
@@ -335,7 +335,7 @@ fn allows_replacement(config: &Config, old: &TestTx, new: &TestTx) -> bool {
     new.max_fee >= bump(old.max_fee) && (old.tip == 0 || new.tip >= bump(old.tip))
 }
 
-fn same_slot(a: &TestTx, b: &TestTx) -> bool {
+fn same_replay_slot(a: &TestTx, b: &TestTx) -> bool {
     match (a.one_time_id, b.one_time_id) {
         (Some(x), Some(y)) => x == y,
         (None, None) => a.sender == b.sender && a.nonce == b.nonce,
@@ -371,7 +371,7 @@ impl Model {
             return refuse(Admission::Final(Final::ReplaySlotConsumed));
         }
         let validity = is_validity(tx);
-        let replaced = self.txs.iter().position(|other| same_slot(&other.tx, tx));
+        let replaced = self.txs.iter().position(|other| same_replay_slot(&other.tx, tx));
         let seq = self.next_seq;
         if checks(tx).iter().any(|check| check.expired(world)) {
             return refuse(Admission::Final(Final::Expired));
@@ -680,16 +680,16 @@ enum Action {
     Rewind,
     Env(EnvSpec),
     /// A false wake: a build woke a transaction and its conditions failed.
-    LeftOut {
+    FalseWake {
         pick: usize,
         stale: bool,
     },
-    /// A transaction ever submitted comes again, as one the pool dropped to recheck does:
-    /// with its conditions in reverse order, or with those of the transaction `conds_of` picks.
+    /// A transaction ever submitted comes again, as one the pool dropped to recheck does: with its
+    /// predicates in reverse order, or with those of the transaction `predicates_of` picks.
     Again {
         pick: usize,
         stale: bool,
-        conds_of: Option<usize>,
+        predicates_of: Option<usize>,
     },
     /// The builder rejected a transaction ever submitted.
     Reject {
@@ -795,13 +795,13 @@ fn action() -> impl Strategy<Value = Action> {
         1 => Just(Action::Rewind),
         1 => env_spec().prop_map(Action::Env),
         1 => (any::<usize>(), prop::bool::weighted(0.2))
-            .prop_map(|(pick, stale)| Action::LeftOut { pick, stale }),
+            .prop_map(|(pick, stale)| Action::FalseWake { pick, stale }),
         2 => (
             any::<usize>(),
             prop::bool::weighted(0.1),
             prop::option::weighted(0.3, any::<usize>()),
         )
-            .prop_map(|(pick, stale, conds_of)| Action::Again { pick, stale, conds_of }),
+            .prop_map(|(pick, stale, predicates_of)| Action::Again { pick, stale, predicates_of }),
         1 => any::<usize>().prop_map(|pick| Action::Reject { pick }),
     ]
 }
@@ -1103,7 +1103,7 @@ fn run(actions: Vec<Action>) -> Result<(), TestCaseError> {
                 model.env_stage(&world, &old, &mut removed);
                 (pool.set_env(world.env), Admission::Held, removed)
             }
-            Action::LeftOut { pick, stale } => {
+            Action::FalseWake { pick, stale } => {
                 if model.txs.is_empty() {
                     continue;
                 }
@@ -1112,13 +1112,13 @@ fn run(actions: Vec<Action>) -> Result<(), TestCaseError> {
                 model.false_wake(&world, parent, hash);
                 (pool.false_wake(parent, hash), Admission::Held, Vec::new())
             }
-            Action::Again { pick, stale, conds_of } => {
+            Action::Again { pick, stale, predicates_of } => {
                 let Some(mut tx) =
                     (!history.is_empty()).then(|| history[pick % history.len()].clone())
                 else {
                     continue;
                 };
-                match conds_of {
+                match predicates_of {
                     Some(other) => {
                         tx.predicates = history[other % history.len()].predicates.clone()
                     }

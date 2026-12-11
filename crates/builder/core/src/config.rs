@@ -66,10 +66,10 @@ pub struct BuilderConfig {
     pub mempool_workers: NonZeroUsize,
 
     /// Builder RPC URLs of the other replicas, whose pool the new mempool reloads at start.
-    pub mempool_peers: Vec<Url>,
+    pub mempool_replicas: Vec<Url>,
 
     /// The builder RPC's checks on validity predicates, which the new mempool also holds what
-    /// it reloads from its peers to.
+    /// it reloads from its replicas to.
     pub builder_api: BuilderApiExtensionConfig,
 
     /// The new mempool, set once by the payload service when it starts, before the RPC
@@ -120,7 +120,7 @@ impl core::fmt::Debug for BuilderConfig {
             .field("state_provider_metrics", &self.state_provider_metrics)
             .field("mempool_flag", &self.mempool_flag)
             .field("mempool_workers", &self.mempool_workers)
-            .field("mempool_peers", &self.mempool_peers)
+            .field("mempool_replicas", &self.mempool_replicas)
             .field("builder_api", &self.builder_api)
             .field("mempool", &self.mempool)
             .finish()
@@ -146,7 +146,7 @@ impl Default for BuilderConfig {
             state_provider_metrics: false,
             mempool_flag: MempoolFlag::Off,
             mempool_workers: MempoolFlag::DEFAULT_WORKERS,
-            mempool_peers: Vec::new(),
+            mempool_replicas: Vec::new(),
             builder_api: BuilderApiExtensionConfig::default(),
             mempool: SharedMempool::default(),
         }
@@ -174,10 +174,10 @@ impl BuilderConfig {
         self
     }
 
-    /// Reloads the new mempool from `peers` at start.
+    /// Reloads the new mempool from `replicas` at start.
     #[must_use]
-    pub fn with_mempool_peers(mut self, peers: Vec<Url>) -> Self {
-        self.mempool_peers = peers;
+    pub fn with_mempool_replicas(mut self, replicas: Vec<Url>) -> Self {
+        self.mempool_replicas = replicas;
         self
     }
 

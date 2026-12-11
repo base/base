@@ -1,8 +1,8 @@
-//! Benchmarks for the pool's hot paths: admitting transactions, applying a block, and reading
-//! the Ready list.
+//! Benchmarks for the pool's hot paths: admitting transactions, applying a block, and reading the
+//! Ready list.
 //!
-//! The pool holds 10,000 regular transactions (2,000 accounts, 5 nonces each) and 1,000
-//! validity transactions that watch 64 storage slots, about the shape of a busy pool. Pools are
+//! The pool holds 10,000 regular transactions (2,000 accounts, 5 nonces each) and 1,000 validity
+//! transactions whose conditions read 64 storage slots, about the shape of a busy pool. Pools are
 //! built in setup, so only the measured operation is timed.
 
 use std::hint::black_box;
@@ -123,7 +123,7 @@ fn bench_extend(c: &mut Criterion) {
     let (mut world, txs) = world();
     let pool_world = world.clone();
     // The block includes the first nonce of 1,000 accounts, charges them, and writes every
-    // watched slot, flipping about half the validity conditions.
+    // indexed storage slot, flipping about half the validity conditions.
     let mut edits = Edits::default();
     for account in 0..INCLUDED {
         let address = address(account);

@@ -2,7 +2,7 @@
 
 The stateless transaction ingress of the Base mempool: the front door users send transactions
 to. It refuses what needs no chain state to refuse, sends every other transaction to every replica
-of the mempool (the sequencers and the replicas that never lead), and answers the user with the verdict of the
+of the mempool (the sequencers and the shadow builders), and answers the user with the verdict of the
 replica that leads. It holds no transaction past its delivery, so any number of ingresses can run
 side by side, and `base ingress` runs one.
 
@@ -49,13 +49,14 @@ which keeps the leader known.
 
 - Any failure drops the batch: a replica that cannot be reached, a timeout (5 s), an error answer,
   an HTTP status other than success, a request over the client's limit. So does a transaction
-  that would overflow the outbox. The replica's next batch then carries `gap: true`, and the replica reloads its peers' pools.
+  that would overflow the outbox. The replica's next batch then carries `gap: true`, and the replica reloads the other replicas' pools.
 - `stop` drains: the server finishes the calls in flight, then each replica gets what its outbox
   still holds, within 5 s.
 
 ## Metrics
 
-Scope `ingress`: `verdicts_total{status}`, `verdict_seconds`, `batches_total{copy}`,
+Scope `ingress`: `verdicts_total{status}` (`held`, `not_now`, `final` for the leader's refusals,
+`final_at_ingress` for the stateless check's, `no_leader`), `verdict_seconds`, `batches_total{copy}`,
 `batch_seconds{copy}`, `dropped_total{copy,kind}`, `failed_total{copy,kind}`,
 `gaps_total{copy}`, `leader{copy}` and `outbox_bytes{copy}`.
 

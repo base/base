@@ -70,7 +70,7 @@ fn signed_eip1559_tx(chain_id: u64) -> Bytes {
     transaction.into_signed(signature).encoded_2718().into()
 }
 
-/// With the mempool off, the builder RPC refuses inserts and the snapshot: there is no pool to
+/// With the mempool off, the builder RPC refuses inserts and pages: there is no pool to
 /// answer them.
 #[tokio::test]
 async fn with_the_mempool_off_the_builder_rpc_refuses() -> eyre::Result<()> {
@@ -83,8 +83,8 @@ async fn with_the_mempool_off_the_builder_rpc_refuses() -> eyre::Result<()> {
     let insert = client
         .request::<_, InsertResponse>("base_insertValidatedTransactionsV2", (vec![tx], false))
         .await;
-    let snapshot = client.request::<_, MempoolPage>("base_mempoolPage", (None::<TxHash>,)).await;
-    for error in [insert.unwrap_err(), snapshot.unwrap_err()] {
+    let page = client.request::<_, MempoolPage>("base_mempoolPage", (None::<TxHash>,)).await;
+    for error in [insert.unwrap_err(), page.unwrap_err()] {
         let RpcError::ErrorResp(error) = error else { panic!("a JSON-RPC error, not {error}") };
         assert_eq!(error.code, -32002, "{error}");
     }
