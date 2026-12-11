@@ -72,5 +72,13 @@ pub use cache::{
     ExecutionState, KeyPostings, ReadCache, ReadMemo,
 };
 
+mod reader;
+pub use reader::{
+    ArchiveHead, ArchiveReader, ArchiveRequest, ArchiveSnapshot, DEFAULT_CACHE_BYTES,
+    DEFAULT_HEAD_TTL, DEFAULT_MAX_LOG_ALTERNATIVES, DEFAULT_MAX_LOG_CANDIDATES,
+    DEFAULT_PREFETCH_BLOCKS, DEFAULT_PREFETCH_BYTES, HEADER_PAGE, LOG_BLOCKS_PER_READ,
+    LOG_CHUNKS_IN_FLIGHT, LOG_POSTINGS_IN_FLIGHT, ReaderLimits,
+};
+
 #[cfg(test)]
 pub mod test_utils;
