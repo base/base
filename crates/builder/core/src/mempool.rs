@@ -7,6 +7,7 @@ use alloy_rpc_client::RpcClient;
 use base_mempool_actor::{Mempool, MempoolConfig, MempoolMode};
 use base_mempool_reth::{RethMempool, RethProvider};
 use base_mempool_rpc::{MempoolPage, REQUEST_TIMEOUT, ValidatedTransaction};
+use futures::FutureExt;
 use reth_chainspec::EthChainSpec;
 use reth_node_builder::BuilderContext;
 use tracing::{info, warn};
@@ -97,9 +98,9 @@ impl MempoolFlag {
 /// replica. A transaction the pool holds is answered at once, so a reload checks only what the pool
 /// lacks. After each reload it rests for its cooldown; asks meanwhile make one more reload after
 /// it. The replicas that did not serve a reload are reloaded after the cooldown, asked or not,
-/// until they serve: they may hold what the pool lacks. Only a failed request counts: a transaction
-/// the pool answered not now during a reload, because its head moved or its state read failed, is
-/// not asked for again.
+/// until they serve: they may hold what the pool lacks. An ask meanwhile reloads every replica
+/// instead. Only a failed request counts: a transaction the pool answered not now during a reload,
+/// because its head moved or its state read failed, is not asked for again.
 #[derive(Debug)]
 pub struct MempoolReloader {
     /// The node's pool.
@@ -136,11 +137,17 @@ impl MempoolReloader {
                 self.replicas.clone()
             } else {
                 tokio::time::sleep(self.cooldown).await;
-                info!(
-                    replicas = failed.len(),
-                    "reloading the pools of the replicas that did not serve"
-                );
-                failed
+                // A replica that stays down must not keep an asked reload from the others.
+                if self.mempool.reload_asked().now_or_never().is_some() {
+                    info!("reloading the mempool replicas' pools");
+                    self.replicas.clone()
+                } else {
+                    info!(
+                        replicas = failed.len(),
+                        "reloading the pools of the replicas that did not serve"
+                    );
+                    failed
+                }
             };
             failed = self.reload(&replicas).await;
             if failed.is_empty() {
