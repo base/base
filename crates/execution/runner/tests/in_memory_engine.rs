@@ -80,6 +80,9 @@ async fn seal_one_block(denim: bool, no_tx_pool: bool) -> Result<()> {
     genesis.extra_data = JovianExtraData::encode(B64::ZERO, base_fee_params, 0)?;
     let chain_spec = Arc::new(BaseChainSpec::from_genesis(genesis));
     let mut rpc = RpcServerArgs::default().with_unused_ports().with_http();
+    // The public IPC server is unused; disabling it also keeps the node launchable where unix
+    // domain sockets cannot be bound (for example an OS sandbox).
+    rpc.ipcdisable = true;
     rpc.http_api = Some("eth,miner".parse().wrap_err("Failed to parse HTTP API modules")?);
     let network = NetworkArgs {
         discovery: DiscoveryArgs { disable_discovery: true, ..DiscoveryArgs::default() },
