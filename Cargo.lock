@@ -3276,6 +3276,8 @@ dependencies = [
  "reth-stages-types",
  "reth-storage-api",
  "reth-transaction-pool",
+ "reth-trie-common",
+ "revm",
  "serde",
  "serde_json",
  "tempfile",

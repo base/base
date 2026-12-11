@@ -42,5 +42,14 @@ pub use eth::{
     FeeHistoryLimits, HashLookupPolicy, LOG_FILTERS, LocalEthApi, LocalIdentity, PendingPool,
 };
 
+mod executor;
+pub use executor::ArchiveExecutor;
+
+mod state;
+pub use state::{ArchiveStateProvider, ExecutionFailure};
+
+mod history;
+pub use history::{ArchiveHistory, ExecutionCleanup};
+
 mod extension;
 pub use extension::{ArchiveExtension, RETENTION_TTL};
