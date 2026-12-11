@@ -433,9 +433,15 @@ mod tests {
         ValidatedTransaction, ValidityAuthorization, ValidityOperator, ValidityPredicate,
     };
 
-    fn signed_validity_transaction() -> ValidatedTransaction<TransactionValidity> {
-        let signer = PrivateKeySigner::random();
-        let tx = TxEip1559 { chain_id: 8453, gas_limit: 21_000, ..Default::default() };
+    /// A signed validity transaction from `signer`, authorized for `nonce`'s envelope.
+    ///
+    /// Taking the signer lets a test build two transactions from one account and try to move a
+    /// sidecar between them, which is the replay the digest's transaction-hash binding stops.
+    fn signed_validity_transaction_from(
+        signer: &PrivateKeySigner,
+        nonce: u64,
+    ) -> ValidatedTransaction<TransactionValidity> {
+        let tx = TxEip1559 { chain_id: 8453, nonce, gas_limit: 21_000, ..Default::default() };
         let signature = signer.sign_hash_sync(&tx.signature_hash()).unwrap();
         let signed =
             BaseTransactionSigned::new_unhashed(BaseTypedTransaction::Eip1559(tx), signature);
@@ -483,7 +489,7 @@ mod tests {
             DEFAULT_MAX_VALIDITY_PREDICATES,
         )
         .with_validity_signature_mode(ValiditySignatureMode::Required);
-        let tx = signed_validity_transaction();
+        let tx = signed_validity_transaction_from(&PrivateKeySigner::random(), 0);
         let error = handler.insert_validated_transaction(tx.clone()).await.unwrap_err();
         assert!(
             error.message().starts_with("pool rejected transaction:"),
@@ -523,8 +529,11 @@ mod tests {
         .with_validity_signature_mode(mode);
         // An untouched, correctly authorized sidecar still reaches the pool, so the
         // rejections below are enforcement and not a blanket refusal.
-        let error =
-            handler.insert_validated_transaction(signed_validity_transaction()).await.unwrap_err();
+        let signer = PrivateKeySigner::random();
+        let error = handler
+            .insert_validated_transaction(signed_validity_transaction_from(&signer, 0))
+            .await
+            .unwrap_err();
         assert!(
             error.message().starts_with("pool rejected transaction:"),
             "authorized predicates should reach pool insertion: {error}"
@@ -535,7 +544,7 @@ mod tests {
             ("transaction", "invalid"),
             ("signature", "invalid"),
         ] {
-            let mut tx = signed_validity_transaction();
+            let mut tx = signed_validity_transaction_from(&signer, 0);
             match altered {
                 "predicates" => tx.extensions.validity.push(ValidityPredicate::Balance {
                     address: Address::repeat_byte(0x11),
@@ -544,8 +553,9 @@ mod tests {
                 }),
                 // Claims a different sender than the key that signed the envelope.
                 "sender" => tx.sender = Address::ZERO,
-                // Points the payload at another transaction's envelope.
-                "transaction" => tx.raw = signed_validity_transaction().raw,
+                // Another transaction from the same account: the sidecar still comes from the
+                // sender's key, so only the transaction-hash binding can reject it.
+                "transaction" => tx.raw = signed_validity_transaction_from(&signer, 1).raw,
                 "signature" => {
                     tx.extensions.validity_signature =
                         Some(Signature::new(U256::ZERO, U256::ZERO, false));
@@ -573,7 +583,7 @@ mod tests {
             DEFAULT_MAX_VALIDITY_PREDICATES,
         )
         .with_validity_signature_mode(ValiditySignatureMode::Off);
-        let mut unsigned = signed_validity_transaction();
+        let mut unsigned = signed_validity_transaction_from(&PrivateKeySigner::random(), 0);
         unsigned.extensions.validity_signature = None;
         let error = handler.insert_validated_transaction(unsigned).await.unwrap_err();
         assert!(
@@ -600,7 +610,7 @@ mod tests {
             DEFAULT_MAX_VALIDITY_PREDICATES,
         )
         .with_validity_signature_mode(mode);
-        let mut tx = signed_validity_transaction();
+        let mut tx = signed_validity_transaction_from(&PrivateKeySigner::random(), 0);
         match reason {
             "missing" => tx.extensions.validity_signature = None,
             "unexpected" => tx.extensions.validity.clear(),
