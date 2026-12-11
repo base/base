@@ -34,9 +34,11 @@ async-trait.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 
 # remote transport (optional)
+http = { workspace = true, optional = true }
 hyper = { workspace = true, optional = true }
 tower = { workspace = true, features = ["util"], optional = true }
 axum = { workspace = true, features = ["tokio", "http1", "http2"], optional = true }
+reqwest = { workspace = true, features = ["http2", "rustls-no-provider"], optional = true }
 hyper-util = { workspace = true, features = ["server-auto", "service", "tokio"], optional = true }
 
 # misc
@@ -61,5 +63,10 @@ export-server = [
 	"dep:hyper-util",
 	"dep:tower",
 	"tokio/net",
+	"tokio/rt-multi-thread",
+]
+writer = [
+	"dep:http",
+	"dep:reqwest",
 	"tokio/rt-multi-thread",
 ]
