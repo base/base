@@ -1,4 +1,7 @@
 //! reth [`StateProvider`] for the end of an archived block, used by the node's own EVM.
+//!
+//! - [`mod@speculation`]: speculative read-ahead ([`Speculation`], [`SpeculativeRead`], [`Guess`],
+//!   [`ArchiveSpeculator`]) with bounded queue and per-execution key caps (T6).
 
 use std::{
     fmt,
@@ -23,6 +26,9 @@ use reth_trie_common::{
 use revm::database::BundleState;
 
 use crate::{ArchiveExecutor, ArchiveProvider};
+
+mod speculation;
+pub use speculation::{ArchiveSpeculator, Guess, Speculation, SpeculativeRead};
 
 /// First archive failure of an execution, shared between [`ArchiveStateProvider`] and the
 /// execution's `conclude` future so swallowed EVM/inspector errors still fail with EIP-4444.
@@ -59,6 +65,8 @@ pub struct ArchiveStateProvider<P> {
     pub deadline: Instant,
     /// Shared first failure record.
     pub failure: ExecutionFailure,
+    /// Present on speculative pass providers created via [`Self::speculative`].
+    pub guess: Option<Guess>,
 }
 
 impl<P> fmt::Debug for ArchiveStateProvider<P> {
@@ -114,6 +122,21 @@ impl<P: ArchiveProvider> ArchiveStateProvider<P> {
 
 impl<P: ArchiveProvider> AccountReader for ArchiveStateProvider<P> {
     fn basic_account(&self, address: &Address) -> ProviderResult<Option<Account>> {
+        if let Some(guess) = &self.guess {
+            // Abort in-flight speculative pass once the real execution concludes or times out.
+            if guess.speculation.is_stopped() || Instant::now() >= self.deadline {
+                return Err(ProviderError::StateAtBlockPruned(self.number));
+            }
+            if let Some(known) = self.session.known_account(*address) {
+                return Ok(known.map(Self::account));
+            }
+            self.read_ahead(guess, *address, None);
+            return guess
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .basic_account(address);
+        }
         let address = *address;
         self.read(move |session| async move { session.account(address).await })
             .map(|info| info.map(Self::account))
@@ -126,6 +149,21 @@ impl<P: ArchiveProvider> StateProvider for ArchiveStateProvider<P> {
         account: Address,
         storage_key: StorageKey,
     ) -> ProviderResult<Option<StorageValue>> {
+        if let Some(guess) = &self.guess {
+            // Abort in-flight speculative pass once the real execution concludes or times out.
+            if guess.speculation.is_stopped() || Instant::now() >= self.deadline {
+                return Err(ProviderError::StateAtBlockPruned(self.number));
+            }
+            if let Some(known) = self.session.known_storage(account, storage_key) {
+                return Ok(Some(known));
+            }
+            self.read_ahead(guess, account, Some(storage_key));
+            return guess
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .storage(account, storage_key);
+        }
         self.read(move |session| async move { session.storage(account, storage_key).await })
             .map(Some)
     }
@@ -133,6 +171,11 @@ impl<P: ArchiveProvider> StateProvider for ArchiveStateProvider<P> {
 
 impl<P: ArchiveProvider> BytecodeReader for ArchiveStateProvider<P> {
     fn bytecode_by_hash(&self, code_hash: &B256) -> ProviderResult<Option<Bytecode>> {
+        if let Some(guess) = &self.guess
+            && (guess.speculation.is_stopped() || Instant::now() >= self.deadline)
+        {
+            return Err(ProviderError::StateAtBlockPruned(self.number));
+        }
         if *code_hash == KECCAK_EMPTY {
             return Ok(None);
         }
@@ -152,6 +195,11 @@ impl<P: ArchiveProvider> BytecodeReader for ArchiveStateProvider<P> {
 
 impl<P: ArchiveProvider> BlockHashReader for ArchiveStateProvider<P> {
     fn block_hash(&self, number: BlockNumber) -> ProviderResult<Option<B256>> {
+        if let Some(guess) = &self.guess
+            && (guess.speculation.is_stopped() || Instant::now() >= self.deadline)
+        {
+            return Err(ProviderError::StateAtBlockPruned(self.number));
+        }
         self.provider.block_hash(number)
     }
 

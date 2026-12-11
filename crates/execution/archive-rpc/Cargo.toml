@@ -27,6 +27,8 @@ base-common-consensus = { workspace = true, features = ["std", "reth"] }
 
 # reth
 revm.workspace = true
+reth-evm.workspace = true
+reth-revm.workspace = true
 reth-tasks.workspace = true
 reth-db-api.workspace = true
 reth-provider.workspace = true
@@ -89,6 +91,10 @@ base-exoware-archive = { workspace = true, features = ["metrics"] }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread"] }
 
 [[test]]
+name = "archive_bench"
+required-features = ["exoware"]
+
+[[test]]
 name = "archive_e2e"
 required-features = ["exoware"]
 
@@ -99,4 +105,8 @@ required-features = ["exoware"]
 [features]
 default = []
 exoware = [ "dep:base-exoware-archive", "dep:humantime" ]
-metrics = [ "base-archive/metrics", "base-exoware-archive?/metrics" ]
+metrics = [
+	"base-archive/metrics",
+	"base-exoware-archive?/metrics",
+	"reth-evm/metrics",
+]

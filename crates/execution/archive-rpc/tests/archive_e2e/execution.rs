@@ -10,10 +10,13 @@ use alloy_primitives::{Address, B256, Bytes, U256};
 use alloy_rpc_client::RpcClient;
 use base_archive::BlockVerifier;
 use base_archive_rpc::{
-    ArchiveConverter, ArchiveExecutor, ArchiveHistory, ExecutionBudgets, NEGATIVE_TX_HASH_CAPACITY,
-    NEGATIVE_TX_HASH_TTL, NegativeTxCache, ProviderSource, RETENTION_TTL, RetentionCache,
+    ArchiveConverter, ArchiveExecutor, ArchiveHistory, DEFAULT_MAX_SPECULATIVE_KEYS,
+    DEFAULT_SPECULATIVE_PASSES, DEFAULT_SPECULATIVE_READS, ExecutionBudgets,
+    NEGATIVE_TX_HASH_CAPACITY, NEGATIVE_TX_HASH_TTL, NegativeTxCache, ProviderSource,
+    RETENTION_TTL, RetentionCache, SpeculationConfig,
 };
 use base_execution_chainspec::BaseChainSpec;
+use base_execution_evm::BaseEvmConfig;
 use base_execution_rpc::{ExecutionKind, PrunedHistory, PrunedState};
 use base_exoware_archive::{
     ArchiveKey, ArchiveStore, BlockCodec, ExowareArchive, ExowareHistoryReader,
@@ -887,6 +890,14 @@ async fn execution_paused_across_an_archive_prune_is_refused() {
                 NEGATIVE_TX_HASH_TTL,
             )),
             lookup_pruning: false,
+            speculative_passes: DEFAULT_SPECULATIVE_PASSES,
+            speculative_reads: Arc::new(tokio::sync::Semaphore::new(DEFAULT_SPECULATIVE_READS)),
+            speculative_queue: Arc::new(tokio::sync::Semaphore::new(
+                SpeculationConfig::default().queue_capacity(),
+            )),
+            speculative_runners: Arc::new(tokio::sync::Semaphore::new(DEFAULT_SPECULATIVE_READS)),
+            speculative_max_keys: DEFAULT_MAX_SPECULATIVE_KEYS,
+            evm_config: BaseEvmConfig::base(Arc::clone(&chain_spec)),
         };
         let bob_posting = ArchiveKey::state(&StateKey::account(Account::Bob.address()), 0);
         assert!(
