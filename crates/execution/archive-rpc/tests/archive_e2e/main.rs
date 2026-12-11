@@ -5,6 +5,9 @@
 //!   background exporter fixtures.
 //! - [`rpc`]: startup retention checks, local-vs-archive boundaries, transport filtering,
 //!   pending-pool short-circuits, and `eth_feeHistory` parity.
+//! - [`execution`]: historical `eth_call`, `eth_estimateGas`, `eth_createAccessList`,
+//!   `eth_callMany`, `eth_simulateV1`, `trace_*`, and `debug_trace*` parity plus failure semantics.
 
+mod execution;
 mod helpers;
 mod rpc;

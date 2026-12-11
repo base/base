@@ -39,6 +39,7 @@ pub(crate) const PRUNED_HISTORY: i64 = 4444;
 pub(crate) const BLOCKS_PER_SEGMENT: u64 = 8;
 pub(crate) const RETENTION: u64 = 64;
 pub(crate) const ACTIVE_BLOCKS: u64 = 6;
+pub(crate) const TIP: u64 = 96;
 pub(crate) const E2E_TIMEOUT: Duration = Duration::from_secs(300);
 pub(crate) const EXPORT_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const NAMESPACE: &str = "e2e-archive/";
@@ -47,6 +48,24 @@ pub(crate) const RETENTION_MARGIN: u64 = 32;
 /// Runtime code: `sstore(0, calldataload(0)); log1(0, 0, calldataload(0))`.
 pub(crate) const RUNTIME: [u8; 13] =
     [0x60, 0x00, 0x35, 0x80, 0x60, 0x00, 0x55, 0x60, 0x00, 0x60, 0x00, 0xa1, 0x00];
+
+/// Runtime code reading slot 0 back: `mstore(0, sload(0)); return(0, 32)`.
+pub(crate) const READER: [u8; 11] =
+    [0x60, 0x00, 0x54, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3];
+
+/// Creation init code returning `blockhash(number - 1)` and caller's balance.
+pub(crate) const PROBE: [u8; 19] = [
+    0x43, 0x60, 0x01, 0x90, 0x03, 0x40, 0x60, 0x00, 0x52, 0x33, 0x31, 0x60, 0x20, 0x52, 0x60, 0x40,
+    0x60, 0x00, 0xf3,
+];
+
+/// Creation init code returning `blockhash(number - 1)`.
+pub(crate) const HASH_PROBE: [u8; 14] =
+    [0x43, 0x60, 0x01, 0x90, 0x03, 0x40, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3];
+
+/// `eth_callMany` index inside an active block: after deposits and first user tx, before the
+/// contract call.
+pub(crate) const MIDDLE_INDEX: u64 = 3;
 
 /// Background [`ExowareExporter`] handle used to seed segments in reader e2e tests.
 pub(crate) struct TestExporter {
@@ -322,4 +341,150 @@ pub(crate) async fn wait_for_segment(store: &ExowareStore, segment: u64) {
     })
     .await
     .unwrap_or_else(|_| panic!("exporter did not publish segment {segment} in time"));
+}
+
+pub(crate) const fn tx_count(number: u64) -> u64 {
+    if number == 1 { 5 } else { 4 }
+}
+
+pub(crate) fn slot_after(number: u64) -> B256 {
+    if number == 0 { B256::ZERO } else { B256::from(U256::from(100 + number)) }
+}
+
+pub(crate) fn execution_requests(
+    number: u64,
+    hash: B256,
+    contract: Address,
+) -> Vec<(&'static str, Value)> {
+    let tag = format!("0x{number:x}");
+    let alice = Account::Alice.address();
+    let probe = json!({ "from": alice, "input": Bytes::from(PROBE) });
+    let reader = json!({ contract.to_string(): { "code": Bytes::from(READER) } });
+    let mut out = vec![
+        ("eth_call", json!([probe, tag])),
+        ("eth_call", json!([probe, { "blockHash": hash }])),
+        ("eth_call", json!([{ "to": contract }, tag, reader])),
+        ("eth_call", json!([{ "to": contract }, format!("0x{:x}", number - 1), reader])),
+        ("trace_block", json!([tag])),
+        ("debug_traceBlockByNumber", json!([tag, {}])),
+        ("debug_traceBlockByNumber", json!([tag, { "tracer": "callTracer" }])),
+    ];
+    let bundle = json!([{ "transactions": [
+        { "from": alice, "input": Bytes::from(HASH_PROBE) },
+        { "from": alice, "to": contract },
+    ] }]);
+    let at = |index: u64| json!({ "blockNumber": tag, "transactionIndex": index });
+    out.push(("eth_callMany", json!([bundle, at(MIDDLE_INDEX), reader])));
+    if number <= ACTIVE_BLOCKS {
+        out.push(("eth_callMany", json!([bundle, at(tx_count(number)), reader])));
+    }
+    out.push((
+        "eth_simulateV1",
+        json!([
+            {
+                "blockStateCalls": [{
+                    "stateOverrides": reader,
+                    "calls": [{ "from": alice, "to": contract }],
+                }],
+                "validation": false,
+            },
+            tag,
+        ]),
+    ));
+    out
+}
+
+pub(crate) fn number_requests(
+    blocks: &[(u64, B256)],
+    contract: Address,
+    with_range_logs: bool,
+) -> Vec<(&'static str, Value)> {
+    let mut out = Vec::new();
+    for (number, hash) in blocks {
+        let tag = format!("0x{number:x}");
+        out.push(("eth_getBlockByNumber", json!([tag, true])));
+        out.push(("eth_getBlockByNumber", json!([tag, false])));
+        out.push(("eth_getBlockTransactionCountByNumber", json!([tag])));
+        if *number <= ACTIVE_BLOCKS {
+            out.push(("eth_getBlockReceipts", json!([tag])));
+            out.push(("eth_getTransactionByBlockNumberAndIndex", json!([tag, "0x1"])));
+        }
+        for account in [Account::Alice.address(), Account::Bob.address(), contract] {
+            out.push(("eth_getBalance", json!([account, tag])));
+            out.push(("eth_getTransactionCount", json!([account, tag])));
+            out.push(("eth_getCode", json!([account, tag])));
+        }
+        out.push(("eth_getTransactionCount", json!([Account::Alice.address(), tag, "0x0"])));
+        out.push(("eth_getStorageAt", json!([contract, "0x0", tag])));
+        out.push(("eth_getBalance", json!([Account::Alice.address(), { "blockHash": hash }])));
+        out.push((
+            "eth_getStorageAt",
+            json!([contract, "0x0", { "blockHash": hash, "requireCanonical": true }]),
+        ));
+        out.push((
+            "eth_getTransactionCount",
+            json!([Account::Alice.address(), { "blockNumber": tag }]),
+        ));
+        out.extend(execution_requests(*number, *hash, contract));
+    }
+    let last = format!("0x{:x}", blocks.last().expect("blocks").0);
+    let fee_count = format!("0x{:x}", blocks.last().expect("blocks").0 + 1);
+    let reader = json!({ contract.to_string(): { "code": Bytes::from(READER) } });
+    let earliest_bundle =
+        json!([{ "transactions": [{ "from": Account::Alice.address(), "to": contract }] }]);
+    out.push(("eth_getBlockByNumber", json!(["earliest", false])));
+    out.push(("eth_call", json!([{ "to": contract }, "earliest", reader])));
+    out.push(("eth_callMany", json!([earliest_bundle, { "blockNumber": "earliest" }, reader])));
+    out.push(("eth_callMany", json!([earliest_bundle, { "blockNumber": "0x0" }, reader])));
+    out.push(("eth_feeHistory", json!([fee_count, last, [10.0, 50.0, 90.0]])));
+    out.push(("eth_feeHistory", json!([format!("0x{:x}", blocks.len()), last, [25.0]])));
+    if with_range_logs {
+        out.push(("eth_getLogs", json!([{ "fromBlock": "earliest", "toBlock": last }])));
+        out.push(("eth_getLogs", json!([{ "fromBlock": "0x1", "toBlock": last }])));
+        out.push((
+            "eth_getLogs",
+            json!([{ "fromBlock": "0x1", "toBlock": last, "address": contract }]),
+        ));
+    }
+    out
+}
+
+pub(crate) fn transaction_traces(hash: B256) -> Vec<(&'static str, Value)> {
+    vec![
+        ("debug_traceTransaction", json!([hash, {}])),
+        ("debug_traceTransaction", json!([hash, { "tracer": "callTracer" }])),
+        ("debug_traceTransaction", json!([hash, { "tracer": "prestateTracer" }])),
+    ]
+}
+
+pub(crate) fn hash_requests(
+    blocks: &[(u64, B256)],
+    tx_hashes: &[B256],
+) -> Vec<(&'static str, Value)> {
+    let mut out = Vec::new();
+    for (number, hash) in blocks {
+        out.push(("eth_getBlockByHash", json!([hash, true])));
+        out.push(("eth_getBlockByHash", json!([hash, false])));
+        out.push(("eth_getBlockTransactionCountByHash", json!([hash])));
+        if *number <= ACTIVE_BLOCKS {
+            out.push(("eth_getTransactionByBlockHashAndIndex", json!([hash, "0x2"])));
+            out.push(("eth_getTransactionByBlockHashAndIndex", json!([hash, "0x0"])));
+            out.push(("eth_getBlockReceipts", json!([{ "blockHash": hash }])));
+            out.push(("eth_getLogs", json!([{ "blockHash": hash }])));
+        }
+    }
+    let deposits = blocks
+        .iter()
+        .filter(|(number, _)| *number <= ACTIVE_BLOCKS)
+        .map(|(number, _)| alloy_primitives::keccak256(l1_info_deposit(*number)));
+    for hash in deposits {
+        out.push(("eth_getTransactionByHash", json!([hash])));
+        out.push(("eth_getTransactionReceipt", json!([hash])));
+    }
+    for hash in tx_hashes {
+        out.push(("eth_getTransactionByHash", json!([hash])));
+        out.push(("eth_getTransactionReceipt", json!([hash])));
+        out.extend(transaction_traces(*hash));
+    }
+    out
 }

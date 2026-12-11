@@ -18,19 +18,21 @@ base-archive.workspace = true
 base-node-runner.workspace = true
 base-common-chains.workspace = true
 base-execution-evm.workspace = true
-base-execution-rpc.workspace = true
 base-execution-chainspec.workspace = true
 base-execution-base-tx-rpc.workspace = true
 base-exoware-archive = { workspace = true, optional = true }
 base-common-rpc-types = { workspace = true, features = ["reth"] }
+base-execution-rpc = { workspace = true, features = ["pruned-history"] }
 base-common-consensus = { workspace = true, features = ["std", "reth"] }
 
 # reth
+revm.workspace = true
 reth-db-api.workspace = true
 reth-provider.workspace = true
 reth-chainspec.workspace = true
 reth-prune-types.workspace = true
 reth-rpc-convert.workspace = true
+reth-trie-common.workspace = true
 reth-rpc-eth-api.workspace = true
 reth-rpc-eth-types.workspace = true
 reth-transaction-pool.workspace = true
@@ -86,6 +88,10 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-th
 
 [[test]]
 name = "archive_e2e"
+required-features = ["exoware"]
+
+[[test]]
+name = "archive_requests"
 required-features = ["exoware"]
 
 [features]

@@ -17,8 +17,9 @@ use tracing::info;
 
 use crate::{
     ArchiveArgs, ArchiveBackend, ArchiveConverter, ArchiveEth, ArchiveEthApiServer,
-    FeeHistoryLimits, LOG_FILTERS, LocalRetention, NEGATIVE_TX_HASH_CAPACITY, NEGATIVE_TX_HASH_TTL,
-    NegativeTxCache, ProviderSource, RetentionCache,
+    ArchiveExecutor, ArchiveHistory, FeeHistoryLimits, LOG_FILTERS, LocalRetention,
+    NEGATIVE_TX_HASH_CAPACITY, NEGATIVE_TX_HASH_TTL, NegativeTxCache, ProviderSource,
+    RetentionCache,
 };
 
 /// How long a retention read is reused and a failed reader open fails fast.
@@ -69,24 +70,38 @@ impl ArchiveExtension {
             let chain_spec = provider.chain_spec();
             let node: Arc<dyn NodeState> = Arc::new(ProviderSource::new(provider.clone()));
             let archive = backend.build_reader(node, Arc::clone(&chain_spec), RETENTION_TTL)?;
+            let executor = Arc::new(ArchiveExecutor::new()?);
             let negative_tx_hashes =
                 Arc::new(NegativeTxCache::new(NEGATIVE_TX_HASH_CAPACITY, NEGATIVE_TX_HASH_TTL));
             let local_eth = ctx.registry.eth_api().clone();
+            local_eth
+                .set_pruned_history(Arc::new(ArchiveHistory {
+                    archive: Arc::clone(&archive),
+                    provider: provider.clone(),
+                    converter: ArchiveConverter::new(Arc::clone(&chain_spec)),
+                    retention: RetentionCache::new(RETENTION_TTL),
+                    executor,
+                    budgets: backend.execution_budgets(),
+                    negative_tx_hashes: Arc::clone(&negative_tx_hashes),
+                    lookup_pruning,
+                }))
+                .map_err(|_| eyre::eyre!("pruned history hook already installed"))?;
             info!(backend = backend.name(), "starting archive-backed eth RPC");
             let rpc = &ctx.config().rpc;
             let limits = QueryLimits {
                 max_blocks_per_filter: Some(rpc.rpc_max_blocks_per_filter.unwrap_or_max()),
                 max_logs_per_response: Some(rpc.rpc_max_logs_per_response.unwrap_or_max() as usize),
             };
+            let local_eth_data = local_eth.without_pruned_history();
             let oracle = LoadFee::gas_oracle(&local_eth).config();
             let fee_history_limits = FeeHistoryLimits {
                 max_block_history: oracle.max_block_history,
                 max_reward_percentile_count: oracle.max_reward_percentile_count,
             };
             let api = ArchiveEth {
-                eth: local_eth.clone(),
+                eth: local_eth_data.clone(),
                 filter: ctx.registry.eth_handlers().filter.clone(),
-                base_tx: TxBaseEthApiExt::new(local_eth),
+                base_tx: TxBaseEthApiExt::new(local_eth_data),
                 provider,
                 archive,
                 converter: ArchiveConverter::new(chain_spec),
