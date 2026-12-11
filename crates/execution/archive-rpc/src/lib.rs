@@ -41,3 +41,6 @@ pub use eth::{
     Addressed, ArchiveEth, ArchiveEthApiServer, ArchiveRpcBoundary, FEE_HISTORY_CHUNK,
     FeeHistoryLimits, HashLookupPolicy, LOG_FILTERS, LocalEthApi, LocalIdentity, PendingPool,
 };
+
+mod extension;
+pub use extension::{ArchiveExtension, RETENTION_TTL};

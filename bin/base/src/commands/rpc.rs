@@ -355,6 +355,33 @@ mod tests {
         assert_eq!(rpc.consensus.p2p_flags.network.listen_tcp_port, 8003);
     }
 
+    #[cfg(feature = "exoware-archive")]
+    #[test]
+    fn parses_exoware_archive_args() {
+        let cli = BaseCli::parse_from(rpc_args(&[
+            "base",
+            "rpc",
+            "--archive.exoware.url",
+            "http://127.0.0.1:8080",
+            "--archive.exoware.namespace",
+            "base-archive/",
+        ]));
+
+        let BaseCommand::Rpc(rpc) = cli.command else {
+            panic!("expected rpc command");
+        };
+
+        let launch_config = rpc.execution.into_launch_config(BaseChainSpec::devnet().into());
+        assert_eq!(
+            launch_config.standard.archive.exoware,
+            base_execution_cli::ExowareArchiveArgs {
+                archive_exoware_url: Some("http://127.0.0.1:8080".to_string()),
+                archive_exoware_namespace: "base-archive/".to_string(),
+                ..Default::default()
+            }
+        );
+    }
+
     #[test]
     fn parses_rpc_forwarding_endpoint_arg() {
         let cli = BaseCli::parse_from(rpc_args(&[

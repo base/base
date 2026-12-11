@@ -1,0 +1,283 @@
+//! Backend-agnostic node extension wiring archive-backed `eth_` reads.
+
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use base_archive::{ArchiveError, NodeState};
+use base_execution_base_tx_rpc::TxBaseEthApiExt;
+use base_node_runner::{BaseNodeExtension, FromExtensionConfig, NodeHooks};
+use jsonrpsee::Methods;
+use lru::LruCache;
+use reth_chainspec::ChainSpecProvider;
+use reth_rpc_eth_api::{QueryLimits, helpers::LoadFee};
+use reth_storage_api::{BlockNumReader, DatabaseProviderFactory};
+use tracing::info;
+
+use crate::{
+    ArchiveArgs, ArchiveBackend, ArchiveConverter, ArchiveEth, ArchiveEthApiServer,
+    FeeHistoryLimits, LOG_FILTERS, LocalRetention, NEGATIVE_TX_HASH_CAPACITY, NEGATIVE_TX_HASH_TTL,
+    NegativeTxCache, ProviderSource, RetentionCache,
+};
+
+/// How long a retention read is reused and a failed reader open fails fast.
+pub const RETENTION_TTL: Duration = Duration::from_secs(2);
+
+/// Replaces the node's historical block, transaction, receipt, log, fee-history, and state reads
+/// with local-first, archive-on-prune handlers backed by any [`ArchiveBackend`].
+///
+/// Must be installed after `TxBaseRpcExtension` because it re-registers `eth_getTransactionCount`
+/// and delegates local calls and non-zero `nonce_key` calls to `TxBaseEthApiExt`.
+#[derive(Debug)]
+pub struct ArchiveExtension {
+    /// Selected archive backend, or an error if multiple backends were configured simultaneously.
+    pub backend: Result<Option<Arc<dyn ArchiveBackend>>, ArchiveError>,
+}
+
+impl ArchiveExtension {
+    /// Creates an extension bound directly to `backend`.
+    pub fn with_backend(backend: Arc<dyn ArchiveBackend>) -> Self {
+        Self { backend: Ok(Some(backend)) }
+    }
+
+    /// Returns the subset of `replacement` whose method names are already present in `existing`,
+    /// so archive overrides never expose methods on transports where those methods were not
+    /// enabled.
+    pub fn present_methods(existing: &Methods, replacement: &Methods) -> Methods {
+        let mut filtered = Methods::new();
+        for name in replacement.method_names() {
+            if existing.method(name).is_some()
+                && let Some(callback) = replacement.method(name).cloned()
+            {
+                let _ = filtered.verify_and_insert(name, callback);
+            }
+        }
+        filtered
+    }
+
+    /// Installs the archive-backed `eth_` overrides on `hooks`.
+    pub fn install_rpc(backend: Arc<dyn ArchiveBackend>, hooks: NodeHooks) -> NodeHooks {
+        let retention = backend.retention();
+        hooks.add_rpc_module(move |ctx| {
+            let provider = ctx.provider().clone();
+            let prune_modes = provider.database_provider_ro()?.prune_modes_ref().clone();
+            let head = provider.best_block_number()?;
+            retention.validate(&prune_modes, head)?;
+            let lookup_pruning = prune_modes.transaction_lookup.is_some()
+                || LocalRetention::read(&provider).tx_lookup_pruned.is_some();
+            let chain_spec = provider.chain_spec();
+            let node: Arc<dyn NodeState> = Arc::new(ProviderSource::new(provider.clone()));
+            let archive = backend.build_reader(node, Arc::clone(&chain_spec), RETENTION_TTL)?;
+            let negative_tx_hashes =
+                Arc::new(NegativeTxCache::new(NEGATIVE_TX_HASH_CAPACITY, NEGATIVE_TX_HASH_TTL));
+            let local_eth = ctx.registry.eth_api().clone();
+            info!(backend = backend.name(), "starting archive-backed eth RPC");
+            let rpc = &ctx.config().rpc;
+            let limits = QueryLimits {
+                max_blocks_per_filter: Some(rpc.rpc_max_blocks_per_filter.unwrap_or_max()),
+                max_logs_per_response: Some(rpc.rpc_max_logs_per_response.unwrap_or_max() as usize),
+            };
+            let oracle = LoadFee::gas_oracle(&local_eth).config();
+            let fee_history_limits = FeeHistoryLimits {
+                max_block_history: oracle.max_block_history,
+                max_reward_percentile_count: oracle.max_reward_percentile_count,
+            };
+            let api = ArchiveEth {
+                eth: local_eth.clone(),
+                filter: ctx.registry.eth_handlers().filter.clone(),
+                base_tx: TxBaseEthApiExt::new(local_eth),
+                provider,
+                archive,
+                converter: ArchiveConverter::new(chain_spec),
+                limits,
+                fee_history_limits,
+                lookup_pruning,
+                retention: RetentionCache::new(RETENTION_TTL),
+                pool: Arc::new(ctx.pool().clone()),
+                log_filters: Mutex::new(LruCache::new(LOG_FILTERS)),
+                negative_tx_hashes,
+            };
+            let replacement: Methods = api.into_rpc().into();
+            if let Some(existing) = ctx.modules.http_methods(|_| true) {
+                ctx.modules.replace_http(Self::present_methods(&existing, &replacement))?;
+            }
+            if let Some(existing) = ctx.modules.ws_methods(|_| true) {
+                ctx.modules.replace_ws(Self::present_methods(&existing, &replacement))?;
+            }
+            if let Some(existing) = ctx.modules.ipc_methods(|_| true) {
+                ctx.modules.replace_ipc(Self::present_methods(&existing, &replacement))?;
+            }
+            Ok(())
+        })
+    }
+}
+
+impl BaseNodeExtension for ArchiveExtension {
+    fn apply(self: Box<Self>, hooks: NodeHooks) -> NodeHooks {
+        match self.backend {
+            Ok(Some(backend)) => Self::install_rpc(backend, hooks),
+            Ok(None) => hooks,
+            Err(err) => hooks.add_rpc_module(move |_| Err(eyre::eyre!(err))),
+        }
+    }
+}
+
+impl FromExtensionConfig for ArchiveExtension {
+    type Config = ArchiveArgs;
+
+    fn from_config(args: Self::Config) -> Self {
+        Self { backend: args.backend() }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use alloy_consensus::Header;
+    use alloy_primitives::{Address, B256, Bytes, U256};
+    use async_trait::async_trait;
+    use base_archive::{
+        AccountInfo, ArchiveStateSession, ArchivedBlock, ArchivedLog, BlockBody, HashLookup,
+        HistoryReader, LogFilter,
+    };
+    use base_common_consensus::BaseReceipt;
+    use base_execution_chainspec::BaseChainSpec;
+    use jsonrpsee::RpcModule;
+
+    use super::*;
+    use crate::RetentionRequirements;
+
+    #[derive(Debug)]
+    struct StubReader;
+
+    #[async_trait]
+    impl HistoryReader for StubReader {
+        async fn block(&self, number: u64) -> Result<ArchivedBlock, ArchiveError> {
+            Err(ArchiveError::NotArchived { block: number, highest: None })
+        }
+
+        async fn blocks_with_receipts(
+            &self,
+            from: u64,
+            _to: u64,
+        ) -> Result<Vec<(Header, BlockBody, Vec<BaseReceipt>)>, ArchiveError> {
+            Err(ArchiveError::NotArchived { block: from, highest: None })
+        }
+
+        async fn transaction_by_hash(&self, _hash: B256) -> HashLookup<(ArchivedBlock, usize)> {
+            HashLookup::Miss
+        }
+
+        async fn logs(
+            &self,
+            _filter: &LogFilter,
+            _max_logs: Option<usize>,
+        ) -> Result<Vec<ArchivedLog>, ArchiveError> {
+            Ok(Vec::new())
+        }
+
+        async fn account_at(
+            &self,
+            _address: Address,
+            _block: u64,
+        ) -> Result<Option<AccountInfo>, ArchiveError> {
+            Ok(None)
+        }
+
+        async fn storage_at(
+            &self,
+            _address: Address,
+            _key: B256,
+            _block: u64,
+        ) -> Result<U256, ArchiveError> {
+            Ok(U256::ZERO)
+        }
+
+        async fn code_at(&self, _address: Address, _block: u64) -> Result<Bytes, ArchiveError> {
+            Ok(Bytes::new())
+        }
+
+        async fn open_state(
+            &self,
+            number: u64,
+            _hash: B256,
+            _deadline: Instant,
+        ) -> Result<Arc<dyn ArchiveStateSession>, ArchiveError> {
+            Err(ArchiveError::NotArchived { block: number, highest: None })
+        }
+    }
+
+    #[derive(Debug)]
+    struct StubBackend;
+
+    impl ArchiveBackend for StubBackend {
+        fn name(&self) -> &'static str {
+            "stub"
+        }
+
+        fn retention(&self) -> RetentionRequirements {
+            RetentionRequirements { required_blocks: 64 }
+        }
+
+        fn build_reader(
+            &self,
+            _node: Arc<dyn NodeState>,
+            _chain_spec: Arc<BaseChainSpec>,
+            _retry_after: Duration,
+        ) -> eyre::Result<Arc<dyn HistoryReader>> {
+            Ok(Arc::new(StubReader))
+        }
+    }
+
+    #[test]
+    fn with_backend_accepts_custom_backend_without_exoware_feature() {
+        let ext = ArchiveExtension::with_backend(Arc::new(StubBackend));
+        assert!(ext.backend.expect("ok").is_some());
+    }
+
+    #[tokio::test]
+    async fn present_methods_filters_to_methods_already_on_transport() {
+        let mut http = RpcModule::new(());
+        http.register_method("net_version", |_, _, _| "1").expect("register net_version");
+        let http_methods: Methods = http.into();
+
+        let mut ws = RpcModule::new(());
+        ws.register_method("net_version", |_, _, _| "1").expect("register net_version");
+        ws.register_method("eth_getBlockByNumber", |_, _, _| "local")
+            .expect("register eth_getBlockByNumber");
+        let ws_methods: Methods = ws.into();
+
+        let mut replacement = RpcModule::new(());
+        replacement
+            .register_method("eth_getBlockByNumber", |_, _, _| "archive")
+            .expect("register replacement block");
+        replacement
+            .register_method("eth_newFilter", |_, _, _| "archive-filter")
+            .expect("register replacement filter");
+        let replacement: Methods = replacement.into();
+
+        let for_http = ArchiveExtension::present_methods(&http_methods, &replacement);
+        assert_eq!(
+            for_http.method_names().count(),
+            0,
+            "HTTP without eth must receive zero archive methods"
+        );
+
+        let for_ws = ArchiveExtension::present_methods(&ws_methods, &replacement);
+        assert!(
+            for_ws.method("eth_getBlockByNumber").is_some(),
+            "WS with eth_getBlockByNumber must receive its archive replacement"
+        );
+        assert!(
+            for_ws.method("eth_newFilter").is_none(),
+            "WS without eth_newFilter must not gain eth_newFilter"
+        );
+        let replaced = for_ws
+            .call::<_, String>("eth_getBlockByNumber", jsonrpsee::core::EmptyServerParams::new())
+            .await
+            .expect("replaced method succeeds");
+        assert_eq!(replaced, "archive");
+    }
+}
