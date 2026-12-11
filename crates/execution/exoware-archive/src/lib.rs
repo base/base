@@ -107,5 +107,14 @@ pub use export_server::{
     InFlightGuard, IpConnectionLimiter,
 };
 
+#[cfg(feature = "writer")]
+mod writer;
+#[cfg(feature = "writer")]
+pub use writer::{
+    DEFAULT_EXPORT_CONNECTIONS_PER_NODE, DEFAULT_EXPORT_REQUEST_TIMEOUT, DEFAULT_UPSTREAM_COOLDOWN,
+    ExportHttpClient, MAX_EXPORT_CONNECTIONS_PER_NODE, QuorumHeaderProbe, RemoteBlockSource,
+    RemoteBlockSourceOptions, UpstreamNode,
+};
+
 #[cfg(test)]
 pub mod test_utils;
