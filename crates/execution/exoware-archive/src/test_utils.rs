@@ -461,3 +461,51 @@ pub async fn reader_with<S: ArchiveStore>(
     .await
     .expect("reader opens")
 }
+
+/// Spawns a local [`crate::ExportServer`] backed by `node` on an ephemeral loopback port,
+/// returning `(url, block_request_counter, stop_tx, join_handle)`.
+#[cfg(feature = "export-server")]
+pub async fn spawn_export_server<B: crate::BlockSource + 'static>(
+    node: Arc<B>,
+    chain_id: u64,
+    genesis_hash: alloy_primitives::B256,
+    config: crate::ExportServerConfig,
+) -> (String, Arc<AtomicUsize>, tokio::sync::oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&hits);
+    let server = crate::ExportServer::new(node, chain_id, genesis_hash, config.clone());
+    let router = server.router().layer(axum::middleware::from_fn(
+        move |req: axum::http::Request<axum::body::Body>, next: axum::middleware::Next| {
+            let counted = Arc::clone(&counted);
+            async move {
+                if req.uri().path() == crate::ROUTE_EXPORT_BLOCKS {
+                    counted.fetch_add(1, Ordering::Relaxed);
+                }
+                next.run(req).await
+            }
+        },
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("addr"));
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let transport = config.clone();
+    let task = tokio::spawn(async move {
+        let _ = transport
+            .serve_router(router, listener, async move {
+                let _ = stop_rx.await;
+            })
+            .await;
+    });
+    (url, hits, stop_tx, task)
+}
+
+/// Spawns an arbitrary `axum::Router` on an ephemeral loopback port, returning `(url, handle)`.
+#[cfg(feature = "export-server")]
+pub async fn spawn_router(router: axum::Router) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("addr"));
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    (url, task)
+}

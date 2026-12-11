@@ -33,6 +33,12 @@ futures.workspace = true
 async-trait.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 
+# remote transport (optional)
+hyper = { workspace = true, optional = true }
+tower = { workspace = true, features = ["util"], optional = true }
+axum = { workspace = true, features = ["tokio", "http1", "http2"], optional = true }
+hyper-util = { workspace = true, features = ["server-auto", "service", "tokio"], optional = true }
+
 # misc
 lru.workspace = true
 bytes.workspace = true
@@ -49,3 +55,11 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-th
 [features]
 default = []
 metrics = [ "base-archive/metrics", "base-metrics/metrics", "dep:metrics" ]
+export-server = [
+	"dep:axum",
+	"dep:hyper",
+	"dep:hyper-util",
+	"dep:tower",
+	"tokio/net",
+	"tokio/rt-multi-thread",
+]
