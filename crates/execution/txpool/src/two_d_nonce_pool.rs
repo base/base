@@ -1218,8 +1218,17 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     /// does not date the candidate; when the run holds every component
     /// cheaper, the builder reaches the lane through its head, which dates
     /// it. The candidate dates no earlier than its own tail, whatever its
-    /// members or the run predate. `member_bid` supplies the bid each member
-    /// ranks by, so the candidate is dated at exactly the bids it is ranked at.
+    /// members or the run predate.
+    ///
+    /// The dating is taken over the whole bid, not just the component that
+    /// binds the candidate's eviction group, because that component changes
+    /// with the base fee. Dating from the latest of the three minima can only
+    /// make a candidate younger than its binding component alone, and every
+    /// member of a lane is the same sender, so the added youth is
+    /// self-inflicted: it can never outrank another sender's earlier
+    /// equal-bid transaction. `member_bid` supplies each member's bid, the
+    /// same bids the lane's minimum is taken over, so the dating reads
+    /// exactly the bids the candidate ranks by.
     fn bottleneck_since(
         lane: &NonceLane<T>,
         remaining: usize,
