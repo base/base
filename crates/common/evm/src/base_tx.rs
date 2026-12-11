@@ -193,8 +193,12 @@ impl TxBaseExecutor {
     /// The real payer is unknown, so the estimate prices a payer with no prior
     /// state: the address is derived from the payer signature hash and the
     /// simulated block number, so it differs per transaction and per block and
-    /// no account can hold state there in advance. The context cannot carry the
-    /// zero address, which would read back as `tx.origin` (the sender).
+    /// state cannot be placed at the simulated payer in advance without
+    /// knowing the request and predicting the block it will be estimated at —
+    /// which excludes the blanket attack of crediting one fixed public
+    /// address. A caller who wants calls priced against a payer's real state
+    /// supplies the payer's signature. The context cannot carry the zero
+    /// address, which would read back as `tx.origin` (the sender).
     pub fn unsigned_open_payer(
         signed: &base_common_consensus::TxBaseSigned,
         sender: Address,
