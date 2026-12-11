@@ -10,6 +10,8 @@ pub use base_time::BaseTimeCache;
 mod block;
 mod call;
 mod pending_block;
+mod precompile_overrides;
+pub use precompile_overrides::CodeOverriddenPrecompiles;
 mod pubsub;
 
 use std::{
