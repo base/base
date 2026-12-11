@@ -383,11 +383,29 @@ impl DeferredStateRootAdmission {
         }
         let persistence_threshold = config.persistence_threshold();
         if persistence_threshold == 0 {
+            info!(
+                target: "base_root_experiment",
+                lag = %self.service.lag,
+                memory_block_buffer_target = %config.memory_block_buffer_target(),
+                persistence_threshold = %persistence_threshold,
+                persistence_backpressure_threshold = %config.persistence_backpressure_threshold(),
+                num_state_masking_blocks = %config.num_state_masking_blocks(),
+                "keeping synchronous engine persistence config for deferred state root"
+            );
             return config;
         }
         let lag = self.service.lag;
         let current_buffer = config.memory_block_buffer_target();
         if current_buffer >= lag {
+            info!(
+                target: "base_root_experiment",
+                lag = %lag,
+                memory_block_buffer_target = %current_buffer,
+                persistence_threshold = %persistence_threshold,
+                persistence_backpressure_threshold = %config.persistence_backpressure_threshold(),
+                num_state_masking_blocks = %config.num_state_masking_blocks(),
+                "engine memory block buffer target already covers deferred state root lag"
+            );
             return config;
         }
         let masking = config.num_state_masking_blocks();
@@ -405,7 +423,7 @@ impl DeferredStateRootAdmission {
             .persistence_backpressure_threshold()
             .max(new_threshold.saturating_add(backpressure_headroom));
         info!(
-            target: "base-runner",
+            target: "base_root_experiment",
             lag = %lag,
             previous_buffer = %current_buffer,
             memory_block_buffer_target = %lag,

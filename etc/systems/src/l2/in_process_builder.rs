@@ -11,6 +11,7 @@ use alloy_primitives::hex::ToHexExt;
 use alloy_rpc_types_engine::JwtSecret;
 use base_builder_core::{BuilderConfig, NativePayloadServiceBuilder};
 use base_execution_chainspec::BaseChainSpec;
+use base_execution_payload_builder::PostStateRootCohort;
 use base_execution_txpool::{
     BasePooledTransaction, BuilderApiImpl, BuilderApiServer, DEFAULT_MAX_VALIDITY_PREDICATES,
     ValiditySignatureMode,
@@ -266,9 +267,13 @@ impl InProcessBuilder {
                     .with_add_ons(addons)
                     .on_component_initialized(move |_ctx| Ok(())),
             );
-        let launcher = builder
-            .engine_api_launcher()
-            .with_backfill(DeferredStateRootBackfillBuilder { admission });
+        let mut launcher = builder.engine_api_launcher();
+        if let Some(admission) = &admission {
+            launcher.engine_tree_config =
+                admission.configure_tree_config(launcher.engine_tree_config);
+        }
+        let launcher =
+            launcher.with_backfill(DeferredStateRootBackfillBuilder { admission });
         let launched = builder.launch_with(launcher).await;
 
         let NodeHandle { node: node_handle, node_exit_future } =
@@ -480,6 +485,15 @@ fn create_node_config(
     config.engine_sharing.apply(&mut node_config)?;
     if let Some(persistence_threshold) = config.persistence_threshold {
         node_config.engine.persistence_threshold = persistence_threshold;
+        if config
+            .root_experiment
+            .as_ref()
+            .is_some_and(|experiment| experiment.cohort == PostStateRootCohort::Deferred)
+        {
+            // Disable state masking so raising memory_block_buffer_target to `lag` stays valid
+            // when `persistence_threshold == lag`.
+            node_config.engine.num_state_masking_blocks = 0;
+        }
     }
     if let Some(persistence_backpressure_threshold) = config.persistence_backpressure_threshold {
         node_config.engine.persistence_backpressure_threshold =

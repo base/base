@@ -12,6 +12,7 @@ use base_common_genesis::{BaseFeature, BaseUpgrade, RollupConfig, SystemConfig};
 use base_common_network::Base;
 use base_consensus_node::StandalonePrefund;
 use base_execution_chainspec::BaseChainSpec;
+use base_execution_payload_builder::PostStateRootCohort;
 use base_execution_txpool::ValiditySignatureMode;
 use eyre::{Result, WrapErr, ensure};
 use reth_ethereum_forks::ForkCondition;
@@ -109,6 +110,17 @@ impl SnapshotL2Stack {
             None => Arc::clone(&chain_spec),
         };
 
+        let deferred_lag = config
+            .snapshot
+            .root_experiment
+            .as_ref()
+            .filter(|experiment| experiment.cohort == PostStateRootCohort::Deferred)
+            .map(|experiment| experiment.lag);
+        let builder_persistence_threshold = deferred_lag.unwrap_or(0);
+        let builder_persistence_backpressure_threshold = block_interval
+            .snapshot_persistence_backpressure_threshold()
+            .max(builder_persistence_threshold.saturating_add(1));
+
         let builder = InProcessBuilder::start(InProcessBuilderConfig {
             runtime: InProcessNodeRuntime::Host,
             engine_sharing: config.snapshot.builder_engine,
@@ -122,10 +134,8 @@ impl SnapshotL2Stack {
             metrics_port: None,
             extra_extensions: Vec::new(),
             validity_signature_mode: ValiditySignatureMode::Off,
-            persistence_threshold: Some(0),
-            persistence_backpressure_threshold: Some(
-                block_interval.snapshot_persistence_backpressure_threshold(),
-            ),
+            persistence_threshold: Some(builder_persistence_threshold),
+            persistence_backpressure_threshold: Some(builder_persistence_backpressure_threshold),
             txpool_max_transactions: Some(150_000),
             txpool_max_size_mb: Some(1_024),
             txpool_max_account_slots: Some(1_024),
