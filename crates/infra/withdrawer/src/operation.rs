@@ -793,7 +793,7 @@ impl Withdrawer {
             let tx_manager = &withdrawal_sender.manager;
             // Withdrawals are serialized, but other jobs can publish with the same account.
             // Refresh pending state after both completed and cancelled sends.
-            tx_manager.nonce_manager().reset().await;
+            tx_manager.nonce_manager().reset();
             let receipt = tx_manager
                 .send(TxCandidate {
                     to: Some(self.config.network.portal),

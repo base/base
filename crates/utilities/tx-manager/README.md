@@ -22,6 +22,8 @@ confirmation.
   that were applied.
 - **`ConfirmedTx`** — receipt confirmed to the required depth, with the timestamp of the
   block that includes it.
+- **`PublishGuard`** — internal RAII guard used around `eth_sendRawTransaction` to commit a
+  `NonceLease` and mark publication if the future is dropped in flight.
 
 ### Fee calculation
 
@@ -50,6 +52,7 @@ confirmation.
 
 - **`NonceManager`** — lazy-initialized nonce cache with synchronous lease-based allocation.
 - **`NonceLease`** — move-only RAII nonce lease; call `commit()` once published or handed off, or drop it to return the nonce for reuse without rewinding concurrent sends.
+- **`NonceState`** — internal mutex-protected nonce tracking state owned by `NonceManager`.
 
 ### Send state
 

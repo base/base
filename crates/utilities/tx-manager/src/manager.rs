@@ -158,7 +158,8 @@ impl BumpState {
 /// future is dropped mid-flight, [`Drop`] commits the lease and records a
 /// publish on [`SendState`] so the nonce is never reused and `SendTimeout` sees
 /// a post-publish state.
-struct PublishGuard<'a> {
+#[derive(Debug)]
+pub struct PublishGuard<'a> {
     send_state: &'a SendState,
     lease: Option<NonceLease>,
     armed: bool,
@@ -1036,7 +1037,7 @@ where
         if Self::should_reset_nonce_on_send_error(&result, &send_state, has_nonce_override) {
             // Post-publish `SendTimeout` on `send()`: after a full send timeout the tx
             // may have been evicted, so the next send re-syncs from chain.
-            self.nonce_manager.reset().await;
+            self.nonce_manager.reset();
         }
 
         result.map(|confirmed| confirmed.receipt)

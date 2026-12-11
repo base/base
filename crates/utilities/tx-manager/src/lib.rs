@@ -34,10 +34,10 @@ mod traits;
 pub use traits::{SendHandle, SendResponse, TxManager};
 
 mod nonce;
-pub use nonce::{NonceLease, NonceManager};
+pub use nonce::{NonceLease, NonceManager, NonceState};
 
 mod manager;
-pub use manager::{ConfirmedTx, PreparedTx, SimpleTxManager};
+pub use manager::{ConfirmedTx, PreparedTx, PublishGuard, SimpleTxManager};
 
 mod metrics;
 pub use metrics::{BaseTxMetrics, NoopTxMetrics, SendOutcome, TxManagerMetrics, TxMetrics};

@@ -619,7 +619,7 @@ async fn reset_during_signing_does_not_duplicate_live_nonce() {
         () = entered.notified() => {}
     }
 
-    manager.nonce_manager().reset().await;
+    manager.nonce_manager().reset();
 
     let concurrent = manager.nonce_manager().next_nonce().await.expect("should get nonce");
     assert_eq!(concurrent.nonce(), 1, "reset must not duplicate live signing nonce 0");
@@ -702,7 +702,7 @@ async fn send_drop_during_in_flight_publish_keeps_nonce(
     }
 
     // Resetting re-syncs from chain (1 if Anvil mined it, 0 if bytes never arrived).
-    manager.nonce_manager().reset().await;
+    manager.nonce_manager().reset();
     assert_eq!(manager.nonce_manager().next_nonce().await.unwrap().nonce(), expected_after_reset);
 }
 

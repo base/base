@@ -81,7 +81,7 @@ async fn reset_forces_fresh_chain_fetch() {
     g1.commit();
 
     // Reset clears the cache.
-    manager.reset().await;
+    manager.reset();
 
     // Next call fetches from chain — still 0 since no tx was sent.
     let guard = manager.next_nonce().await.unwrap();
@@ -179,7 +179,7 @@ async fn reset_then_rollback_interaction() {
     g1.commit();
 
     // Reset forces a fresh fetch from chain (returns 0 since no txs sent).
-    manager.reset().await;
+    manager.reset();
     let g_fresh = manager.next_nonce().await.unwrap();
     assert_eq!(g_fresh.nonce(), 0);
 
@@ -255,7 +255,7 @@ async fn concurrent_next_nonce_uniqueness_across_resets() {
         assert_eq!(nonces, expected, "round {round}: nonces should be contiguous 0..{batch_size}");
 
         // Reset clears the cache, forcing a fresh chain fetch next round.
-        manager.reset().await;
+        manager.reset();
     }
 }
 
@@ -291,7 +291,7 @@ async fn consume_reserved_sets_high_water_mark() {
 
     // Reset clears the cache; chain returns 0 since no tx was sent.
     // But the high-water mark ensures we skip past nonce 0.
-    manager.reset().await;
+    manager.reset();
     let guard = manager.next_nonce().await.expect("should get nonce after reset");
     assert_eq!(guard.nonce(), 1, "high-water mark should prevent reuse of reserved nonce 0");
 }
@@ -307,7 +307,7 @@ async fn high_water_mark_tracks_highest_reservation() {
     }
 
     // Reset and verify next nonce skips past all reserved nonces.
-    manager.reset().await;
+    manager.reset();
     let guard = manager.next_nonce().await.expect("should get nonce after reset");
     assert_eq!(guard.nonce(), 3, "next nonce after reset should skip past all reserved nonces");
 }
@@ -344,7 +344,7 @@ async fn reserve_nonce_protects_against_reset_collision() {
     assert_eq!(n1.nonce(), 1);
 
     // Simulate a concurrent send() failure triggering reset().
-    manager.reset().await;
+    manager.reset();
 
     // After reset, chain returns 0. But high-water mark (2) ensures
     // next_nonce() returns >= 2, avoiding collision with reserved 0 and 1.
@@ -394,7 +394,7 @@ async fn returned_nonces_survive_reset() {
 
     // Return it then reset — returned nonce must persist.
     drop(n);
-    manager.reset().await;
+    manager.reset();
 
     let guard = manager.next_nonce().await.unwrap();
     assert_eq!(guard.nonce(), 0, "returned nonce should survive reset");
@@ -520,7 +520,7 @@ async fn returned_nonces_below_chain_count_are_skipped_after_reset() {
 
     // Reset forces a chain fetch; allocation skips 0 and 1 (which are < chain_nonce 2)
     // and reissues 3 and 4 (which are >= 2).
-    manager.reset().await;
+    manager.reset();
 
     // The next nonce should be a returned nonce >= chain_nonce.
     // Among returned nonces >= chain_nonce ({3, 4}), the smallest (3)
