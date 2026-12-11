@@ -65,6 +65,3 @@ positions, condition truths, budget usage) from the stored transactions and repo
 mismatch. `tests/model.rs` drives the pool and a naive model through random admissions, blocks,
 rewinds, environment changes, rejections, false wakes and rechecks, and compares every answer and
 the full state after each step. Raise the number of cases with `PROPTEST_CASES`.
-
-`cargo bench -p base-mempool --features test-utils` measures admission, block application and
-reading the Ready list on a pool of 11,000 transactions.

@@ -84,10 +84,6 @@ base-observability-events = { workspace = true, features = ["test-utils"] }
 criterion.workspace = true
 tempfile.workspace = true
 iai-callgrind.workspace = true
-tokio = { workspace = true, features = ["rt"] }
-base-common-genesis.workspace = true
-base-mempool-actor = { workspace = true, features = ["test-utils"] }
-base-mempool-check = { workspace = true, features = ["test-utils"] }
 
 [[bench]]
 name = "resource_metering"

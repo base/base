@@ -41,26 +41,3 @@ futures.workspace = true
 thiserror.workspace = true
 tokio-stream = { workspace = true, features = ["sync"] }
 tracing = { workspace = true, features = ["std"] }
-
-[dev-dependencies]
-criterion.workspace = true
-base-mempool-reth = { path = ".", features = ["test-utils"] }
-
-[[bench]]
-name = "block"
-harness = false
-required-features = ["test-utils"]
-
-[features]
-test-utils = [
-	"base-common-chains/test-utils",
-	"base-common-genesis/test-utils",
-	"base-mempool-actor/test-utils",
-	"base-mempool-check/test-utils",
-	"base-mempool/test-utils",
-	"reth-chain-state/test-utils",
-	"reth-chainspec/test-utils",
-	"reth-primitives-traits/test-utils",
-	"reth-provider/test-utils",
-	"reth-tasks/test-utils",
-]

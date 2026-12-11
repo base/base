@@ -48,8 +48,3 @@ alone, and reads nothing else:
 task, and calls `chain_changed` on every canonical state notification, a lagged one too:
 the call carries nothing, so a missed notification loses nothing. On graceful shutdown it
 stops the pool. A panic in the pool stops the node.
-
-## Testing
-
-`cargo bench -p base-mempool-reth --features test-utils` times the conversion of a block of
-1,000 transactions.

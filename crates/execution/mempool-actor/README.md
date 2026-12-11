@@ -101,11 +101,3 @@ The node uses `Mempool` (`start`, `submit`, `build`, `report`, `chain_changed`, 
 builds `ChainBlock`s; it gets `Verdict`s, `TxRecord`s, and `BuildView`s of `Candidate`s for
 its `BuildAttributes`. The node keeps the pool in a `MempoolMode` (`Off`, or `On`, building
 the blocks), set once in a `SharedMempool` after the pool started. The other public types are the actor's parts.
-
-## Testing
-
-`cargo bench -p base-mempool-actor --features test-utils` measures admission throughput through
-the workers and the actor, the latency of a build on a full pool with and without 40k
-transactions waiting on state, the latency of a build that first applies a full block (the
-sequencer's usual case, since a build outranks the chain notification), and a round of checks
-again on 100k transactions after a rules change or a resync.

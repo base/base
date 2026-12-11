@@ -15,18 +15,12 @@ workspace = true
 # ethereum
 alloy-eips.workspace = true
 alloy-primitives.workspace = true
-alloy-signer = { workspace = true, optional = true }
-alloy-consensus = { workspace = true, optional = true }
-alloy-signer-local = { workspace = true, optional = true }
 
 # base
 base-metrics.workspace = true
 base-mempool.workspace = true
 base-mempool-check.workspace = true
 base-observability-events.workspace = true
-base-common-l1-fees = { workspace = true, optional = true }
-base-common-genesis = { workspace = true, optional = true }
-base-common-consensus = { workspace = true, optional = true }
 
 # misc
 metrics = { workspace = true, optional = true }
@@ -36,40 +30,10 @@ parking_lot.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 tracing = { workspace = true, features = ["std"] }
 
-[dev-dependencies]
-criterion.workspace = true
-tempfile.workspace = true
-base-mempool-actor = { path = ".", features = ["test-utils"] }
-base-mempool-check = { workspace = true, features = ["test-utils"] }
-base-observability-events = { workspace = true, features = ["test-utils"] }
-tokio = { workspace = true, features = ["rt", "rt-multi-thread"] }
-
-[[bench]]
-name = "actor"
-harness = false
-required-features = ["test-utils"]
-
-[[bench]]
-name = "journal"
-harness = false
-required-features = ["test-utils"]
-
 [features]
 default = [ "metrics" ]
 metrics = [
 	"base-metrics/metrics",
 	"base-observability-events/metrics",
 	"dep:metrics",
-]
-test-utils = [
-	"base-common-genesis?/test-utils",
-	"base-mempool-check/test-utils",
-	"base-mempool/test-utils",
-	"base-observability-events/test-utils",
-	"dep:alloy-consensus",
-	"dep:alloy-signer",
-	"dep:alloy-signer-local",
-	"dep:base-common-consensus",
-	"dep:base-common-genesis",
-	"dep:base-common-l1-fees",
 ]

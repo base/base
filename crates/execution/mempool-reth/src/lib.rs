@@ -8,6 +8,3 @@ pub use chain::{RethChain, RethProvider, RethStartError, RethState};
 
 mod start;
 pub use start::RethMempool;
-
-#[cfg(feature = "test-utils")]
-pub mod test_utils;

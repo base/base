@@ -32,6 +32,3 @@ pub use metrics::MempoolMetrics;
 
 mod journal;
 pub use journal::PoolJournal;
-
-#[cfg(feature = "test-utils")]
-pub mod test_utils;

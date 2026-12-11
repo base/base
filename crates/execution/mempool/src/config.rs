@@ -22,7 +22,7 @@ pub struct Config {
     pub validity: BudgetLimits,
     /// Most transactions that charge one account, as sender or payer. It bounds the work of
     /// one account event: admission and every funding change walk all of an account's charges.
-    /// That walk costs about 0.1 µs per charge whatever their number (`account_charges` bench), so
+    /// That walk costs about 0.1 µs per charge whatever their number, so
     /// the default, 1,024, bounds one admission on the busiest account at about 34 µs: the actor
     /// still admits more than 25,000 transactions a second on that account alone. A smaller cap
     /// refuses honest traffic: at 16, the most a sender could queue, it refused 26-32% of the
