@@ -8,9 +8,10 @@
 #![cfg_attr(not(test), warn(unused_crate_dependencies))]
 
 pub use base_archive::{
-    AccountChange, AccountInfo, ArchiveDomain, ArchiveError, ArchiveMetrics, BlockBody, BlockData,
-    BlockSource, BlockVerifier, ExportPreflight, HistoryExporter, LocalAvailability, NodeState,
-    SegmentLoader, StorageChange,
+    AccountChange, AccountInfo, ArchiveDomain, ArchiveError, ArchiveMetrics, ArchivedBlock,
+    ArchivedLog, ArchivedTransaction, BlockBody, BlockData, BlockSource, BlockVerifier,
+    ExportPreflight, HashLookup, HistoryExporter, HistoryReader, LocalAvailability, LogFilter,
+    NodeState, SegmentLoader, StorageChange,
 };
 
 mod keys;
@@ -63,6 +64,23 @@ pub use exporter::ExowareExporter;
 
 mod audit;
 pub use audit::{AuditCell, AuditFinding, AuditPass, AuditReport, SegmentAuditor};
+
+mod cache;
+pub use cache::{
+    CACHE_ENTRY_OVERHEAD, CacheEntries, CacheEntry, CacheKey, ChangeRow, ChangesetWindow,
+    ExecutionState, KeyPostings, ReadCache, ReadMemo,
+};
+
+mod reader;
+pub use reader::{
+    ArchiveHead, ArchiveReader, ArchiveRequest, ArchiveSnapshot, DEFAULT_CACHE_BYTES,
+    DEFAULT_HEAD_TTL, DEFAULT_MAX_LOG_ALTERNATIVES, DEFAULT_MAX_LOG_CANDIDATES,
+    DEFAULT_PREFETCH_BLOCKS, DEFAULT_PREFETCH_BYTES, HEADER_PAGE, LOG_BLOCKS_PER_READ,
+    LOG_CHUNKS_IN_FLIGHT, LOG_POSTINGS_IN_FLIGHT, ReaderLimits,
+};
+
+mod handle;
+pub use handle::{DynNodeState, ExowareHistoryReader, ExowareReaderOptions, OpenAttemptGuard};
 
 #[cfg(test)]
 pub mod test_utils;

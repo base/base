@@ -34,6 +34,7 @@ async-trait.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 
 # misc
+lru.workspace = true
 bytes.workspace = true
 tracing.workspace = true
 metrics = { workspace = true, optional = true }

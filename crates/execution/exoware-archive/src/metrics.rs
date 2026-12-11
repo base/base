@@ -1,4 +1,4 @@
-//! Exoware store-specific metrics (put latency, retries, and highest marker).
+//! Exoware store-specific metrics (put latency, retries, highest marker, and read cache/calls).
 
 base_metrics::define_metrics! {
     base_exoware_archive,
@@ -10,4 +10,8 @@ base_metrics::define_metrics! {
     #[describe("Highest published Exoware segment observed by this node")]
     #[no_zero]
     highest_marker: gauge,
+    #[describe("State lookups whose first change after the block was answered by cached postings, with no store call")]
+    posting_cache_hits: counter,
+    #[describe("Exoware store calls of one archive read request, recorded when it concludes")]
+    request_store_reads: histogram,
 }
