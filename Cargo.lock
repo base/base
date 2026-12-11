@@ -1283,18 +1283,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ambassador"
-version = "0.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e68de4cdc6006162265d0957edb4a860fe4e711b1dc17a5746fd95f952f08285"
-dependencies = [
- "itertools 0.10.5",
- "proc-macro2",
- "quote",
- "syn 1.0.109",
-]
-
-[[package]]
 name = "android_system_properties"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3504,7 +3492,6 @@ dependencies = [
  "alloy-serde 2.5.0",
  "alloy-signer 2.5.0",
  "alloy-signer-local 2.5.0",
- "ambassador",
  "arbitrary",
  "base-common-chains",
  "base-common-genesis",
@@ -3924,7 +3911,7 @@ dependencies = [
  "ipnet",
  "libp2p",
  "libp2p-identity",
- "lru 0.16.4",
+ "lru 0.18.5",
  "metrics",
  "metrics-exporter-prometheus",
  "multihash",
@@ -4079,7 +4066,7 @@ dependencies = [
  "c-kzg",
  "http 1.4.2",
  "httpmock",
- "lru 0.16.4",
+ "lru 0.18.5",
  "metrics",
  "reqwest 0.13.4",
  "serde",
@@ -4594,7 +4581,7 @@ dependencies = [
  "jsonrpsee",
  "jsonrpsee-core",
  "jsonrpsee-types",
- "lru 0.16.4",
+ "lru 0.18.5",
  "metrics",
  "opentelemetry 0.32.0",
  "opentelemetry-http",
@@ -5177,7 +5164,7 @@ dependencies = [
  "base-proof-preimage",
  "base-protocol",
  "c-kzg",
- "lru 0.16.4",
+ "lru 0.18.5",
  "rand 0.9.5",
  "rayon",
  "rstest",
@@ -6510,7 +6497,7 @@ dependencies = [
  "chrono",
  "derive_more 2.1.1",
  "futures",
- "lru 0.16.4",
+ "lru 0.18.5",
  "metrics",
  "metrics-exporter-prometheus",
  "reth-node-api",
