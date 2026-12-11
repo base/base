@@ -10,6 +10,11 @@
 
 extern crate alloc;
 
+#[cfg(feature = "rpc")]
+mod block_hashes;
+#[cfg(feature = "rpc")]
+pub use block_hashes::HiddenBlockHashes;
+
 mod build;
 pub use build::BaseBlockAssembler;
 
@@ -26,6 +31,11 @@ pub use error::{BaseBlockExecutionError, L1BlockInfoError};
 mod forecast;
 #[cfg(feature = "rpc")]
 pub use forecast::BasePendingForecast;
+
+#[cfg(feature = "rpc")]
+mod state_at;
+#[cfg(feature = "rpc")]
+pub use state_at::BaseStateAt;
 
 mod l1;
 pub use l1::*;

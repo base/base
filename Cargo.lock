@@ -4414,6 +4414,7 @@ dependencies = [
  "base-execution-chainspec",
  "base-execution-consensus",
  "base-protocol",
+ "either",
  "iai-callgrind",
  "reth-chainspec",
  "reth-errors",

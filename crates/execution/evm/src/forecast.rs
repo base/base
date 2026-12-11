@@ -20,11 +20,12 @@ use reth_rpc_eth_api::{
 use reth_rpc_eth_types::{PendingBlockEnv, PendingBlockEnvOrigin};
 use revm::{
     Database,
+    context::Block,
     database::{State, states::bundle_state::BundleRetention},
     database_interface::bal::EvmDatabaseError,
 };
 
-use crate::BaseNextBlockEnvAttributes;
+use crate::{BaseNextBlockEnvAttributes, BaseStateAt};
 
 /// A pending successor block's scheduled timestamp and millisecond component.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,10 +52,17 @@ impl BasePendingForecast {
 
     /// Resolves an EVM environment like [`LoadState::evm_env_at`], but builds pending state
     /// derived from latest at the scheduled successor timestamp and returns that forecast.
+    ///
+    /// Also returns the number of the block whose state `BlockId` selects. It equals the
+    /// environment's block number except for pending derived from latest, whose environment is
+    /// the successor of the state block.
+    ///
+    /// An actual pending block's state is selected by its hash rather than the `pending` tag; see
+    /// [`BaseStateAt`].
     pub async fn evm_env_at<Eth>(
         eth: &Eth,
         at: BlockId,
-    ) -> Result<(EvmEnvFor<Eth::Evm>, BlockId, Option<Self>), Eth::Error>
+    ) -> Result<(EvmEnvFor<Eth::Evm>, BaseStateAt, u64, Option<Self>), Eth::Error>
     where
         Eth: LoadState + SpawnBlocking,
         Eth::Evm: ConfigureEvm<NextBlockEnvCtx = BaseNextBlockEnvAttributes>,
@@ -62,18 +70,24 @@ impl BasePendingForecast {
     {
         if !at.is_pending() {
             let (env, at) = eth.evm_env_at(at).await?;
-            return Ok((env, at, None));
+            let state_block = env.block_env.number().saturating_to();
+            return Ok((env, BaseStateAt::Block(at), state_block, None));
         }
 
         let PendingBlockEnv { evm_env, origin } = eth.pending_block_env_and_cfg()?;
-        let state_at = origin.state_block_id();
-        let PendingBlockEnvOrigin::DerivedFromLatest(parent) = origin else {
-            return Ok((evm_env, state_at, None));
+        let parent = match origin {
+            PendingBlockEnvOrigin::ActualPending(block, _) => {
+                let state_at = BaseStateAt::ActualPending(block.hash());
+                return Ok((evm_env, state_at, block.header().number(), None));
+            }
+            PendingBlockEnvOrigin::DerivedFromLatest(parent) => parent,
         };
-        let forecast = Self::successor(eth.provider().chain_spec().as_ref(), parent.number())
+        let state_at = BaseStateAt::Block(BlockId::hash(parent.hash()));
+        let state_block = parent.number();
+        let forecast = Self::successor(eth.provider().chain_spec().as_ref(), state_block)
             .map_err(RethError::other)
             .map_err(Eth::Error::from_eth_err)?;
-        let Some(forecast) = forecast else { return Ok((evm_env, state_at, None)) };
+        let Some(forecast) = forecast else { return Ok((evm_env, state_at, state_block, None)) };
         let mut attributes = eth
             .pending_env_builder()
             .pending_env_attributes(&parent, None)
@@ -84,7 +98,7 @@ impl BasePendingForecast {
             .next_evm_env(&parent, &attributes)
             .map_err(RethError::other)
             .map_err(Eth::Error::from_eth_err)?;
-        Ok((evm_env, state_at, Some(forecast)))
+        Ok((evm_env, state_at, state_block, Some(forecast)))
     }
 
     /// Adds the forecasted `BaseTime` transition beneath user state overrides. Returns

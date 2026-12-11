@@ -13,7 +13,7 @@ use alloy_rpc_types_eth::{
 };
 use base_common_chains::{BaseFeature, Upgrades};
 use base_execution_chainspec::BaseChainSpec;
-use base_execution_evm::{BaseNextBlockEnvAttributes, BasePendingForecast};
+use base_execution_evm::{BaseNextBlockEnvAttributes, BasePendingForecast, HiddenBlockHashes};
 use reth_chainspec::{ChainSpecProvider, EthChainSpec, EthereumHardforks};
 use reth_errors::RethError;
 use reth_evm::{ConfigureEvm, Evm, HaltReasonFor, execute::BlockBuilder};
@@ -23,7 +23,7 @@ use reth_rpc_convert::RpcTxReq;
 use reth_rpc_eth_api::{
     EthApiTypes, FromEvmError, RpcBlock, RpcConvert,
     helpers::{
-        Call, EthCall, LoadBlock, LoadState, SpawnBlocking, estimate::EstimateCall,
+        Call, EthCall, LoadBlock, SpawnBlocking, estimate::EstimateCall,
         pending_block::LoadPendingBlock,
     },
 };
@@ -284,8 +284,11 @@ where
         block_number: Option<BlockId>,
         state_override: Option<StateOverride>,
     ) -> Result<AccessListResult, Self::Error> {
-        let (evm_env, at, forecast) =
+        let (evm_env, state_at, _, forecast) =
             BasePendingForecast::evm_env_at(self, block_number.unwrap_or_default()).await?;
+        // Access lists take no block overrides, so an actual pending block keeps loading the
+        // `pending` tag through Reth's helpers.
+        let at = state_at.block_id();
         let state_override = if forecast.is_some() {
             self.spawn_with_state_at_block(at, move |this, db| {
                 this.forecast_overrides(forecast, db, EvmOverrides::state(state_override))
@@ -334,14 +337,20 @@ where
         overrides: EvmOverrides,
     ) -> Result<U256, Self::Error> {
         ensure_base_fee_fits(overrides.block.as_deref())?;
-        let (evm_env, at, forecast) = BasePendingForecast::evm_env_at(self, at).await?;
+        let (evm_env, state_at, state_block, forecast) =
+            BasePendingForecast::evm_env_at(self, at).await?;
         self.spawn_blocking_io_fut(async move |this| {
-            let state = this.state_at_block_id(at).await?;
-            let overrides = this.forecast_overrides(
+            let state = state_at.state(&this).await?;
+            let mut overrides = this.forecast_overrides(
                 forecast,
                 StateProviderDatabase::new((&state).into_evm_state_provider()),
                 overrides,
             )?;
+            // Resolve `BLOCKHASH` like `transact_call_at`, so an estimate takes the same branch as
+            // the call it estimates.
+            if let Some(block) = overrides.block.as_deref_mut() {
+                HiddenBlockHashes::new(state_block).normalize(evm_env.block_env.number(), block);
+            }
             EstimateCall::estimate_gas_with(
                 &this,
                 evm_env,
@@ -375,14 +384,19 @@ where
             self.acquire_owned_blocking_io().await.map_err(|_| EthApiError::InternalEthError)?;
         let guard = CancelOnDrop::default();
         let cancel = guard.clone();
-        let (evm_env, at, forecast) = BasePendingForecast::evm_env_at(self, at).await?;
-        let result = self
-            .spawn_with_state_at_block(at, move |this, mut db| {
+        let (evm_env, state_at, state_block, forecast) =
+            BasePendingForecast::evm_env_at(self, at).await?;
+        let result = state_at
+            .spawn_with_state(self, move |this, mut db| {
                 let _permit = permit;
                 if cancel.is_cancelled() {
                     return Err(EthApiError::InternalEthError.into());
                 }
-                let overrides = this.forecast_overrides(forecast, &mut db, overrides)?;
+                let mut overrides = this.forecast_overrides(forecast, &mut db, overrides)?;
+                if let Some(block) = overrides.block.as_deref_mut() {
+                    HiddenBlockHashes::new(state_block)
+                        .normalize(evm_env.block_env.number(), block);
+                }
                 let (evm_env, tx_env) =
                     this.prepare_call_env(evm_env, request, &mut db, overrides)?;
                 this.transact(&mut db, evm_env, tx_env)
@@ -545,11 +559,13 @@ mod tests {
     use std::sync::Arc;
 
     use alloy_consensus::Header;
+    use alloy_primitives::{Address, Bytes, address, b256};
+    use alloy_rpc_types_eth::{TransactionRequest, state::AccountOverride};
     use base_common_chains::BaseUpgrade;
-    use base_common_consensus::BasePrimitives;
-    use base_common_rpc_types::BaseRpcTypes;
+    use base_common_consensus::{BaseBlock, BasePrimitives};
+    use base_common_rpc_types::{BaseRpcTypes, BaseTransactionRequest};
     use base_execution_chainspec::BaseChainSpecBuilder;
-    use base_execution_evm::BaseEvmConfig;
+    use base_execution_evm::{BaseEvmConfig, BaseStateAt};
     use base_execution_txpool::BasePooledTransaction;
     use reth_chainspec::ForkCondition;
     use reth_network_api::noop::NoopNetwork;
@@ -598,6 +614,201 @@ mod tests {
         .with_rpc_converter(converter)
         .build_inner();
         BaseEthApi::new(inner, None, U256::ZERO, base_time)
+    }
+
+    /// Returns `BLOCKHASH(number)` from `eth_call` at block 5 with the block number overridden
+    /// to 12, against a provider that knows the headers of blocks 0 through 12.
+    async fn historical_blockhash(number: u64, block_hashes: Option<BTreeMap<u64, B256>>) -> B256 {
+        const READER: Address = address!("0x000000000000000000000000000000000000c0de");
+        // PUSH1 0, CALLDATALOAD, BLOCKHASH, PUSH1 0, MSTORE, PUSH1 32, PUSH1 0, RETURN
+        const BLOCKHASH_READER: [u8; 12] =
+            [0x60, 0x00, 0x35, 0x40, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3];
+
+        let api = test_api();
+        for block in 0..=12 {
+            let header = SealedHeader::seal_slow(Header { number: block, ..Default::default() });
+            api.provider().add_block(
+                header.hash(),
+                BaseBlock { header: header.unseal(), body: Default::default() },
+            );
+        }
+        let request: BaseTransactionRequest = TransactionRequest {
+            to: Some(READER.into()),
+            input: Bytes::from(B256::from(U256::from(number)).0).into(),
+            ..Default::default()
+        }
+        .into();
+        let state = StateOverride::from_iter([(
+            READER,
+            AccountOverride {
+                code: Some(Bytes::from_static(&BLOCKHASH_READER)),
+                ..Default::default()
+            },
+        )]);
+        let block = BlockOverrides {
+            number: Some(U256::from(12)),
+            block_hash: block_hashes,
+            ..Default::default()
+        };
+        let result = api
+            .transact_call_at(
+                request,
+                BlockId::number(5),
+                EvmOverrides::new(Some(state), Some(Box::new(block))),
+            )
+            .await
+            .expect("historical eth_call must succeed");
+        let output = result.result.output().expect("call must return data");
+        B256::from_slice(output)
+    }
+
+    /// Blocks above the call state stay hidden even when the provider can see them.
+    #[tokio::test]
+    async fn historical_call_hides_blocks_above_state() {
+        assert_eq!(historical_blockhash(8, None).await, B256::ZERO);
+        assert_eq!(historical_blockhash(11, None).await, B256::ZERO);
+    }
+
+    /// Blocks up to the call state keep resolving to their canonical hash.
+    #[tokio::test]
+    async fn historical_call_keeps_state_ancestor_hashes() {
+        for number in [4, 5] {
+            let expected = SealedHeader::seal_slow(Header { number, ..Default::default() }).hash();
+            assert_eq!(historical_blockhash(number, None).await, expected);
+        }
+    }
+
+    /// Caller-supplied block hashes still apply above the call state.
+    #[tokio::test]
+    async fn historical_call_keeps_block_hash_overrides() {
+        let pinned = b256!("0x1111111111111111111111111111111111111111111111111111111111111111");
+        let block_hashes = BTreeMap::from([(8, pinned)]);
+        assert_eq!(historical_blockhash(8, Some(block_hashes)).await, pinned);
+    }
+
+    /// `BLOCKHASH(number)` reader that reverts when the hash is zero.
+    ///
+    /// PUSH1 0, CALLDATALOAD, BLOCKHASH, DUP1, PUSH1 13, JUMPI, PUSH1 0, PUSH1 0, REVERT,
+    /// JUMPDEST, PUSH1 0, MSTORE, PUSH1 32, PUSH1 0, RETURN.
+    const REVERT_IF_HIDDEN_READER: [u8; 22] = [
+        0x60, 0x00, 0x35, 0x40, 0x80, 0x60, 0x0d, 0x57, 0x60, 0x00, 0x60, 0x00, 0xfd, 0x5b, 0x60,
+        0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+    ];
+
+    /// Returns whether `eth_call` and `eth_estimateGas` agree on the `BLOCKHASH(number)` branch,
+    /// plus the call's own success, at block 5 with the block number overridden to 12.
+    async fn blockhash_branches(number: u64) -> (bool, bool) {
+        const READER: Address = address!("0x000000000000000000000000000000000000c0de");
+
+        let api = test_api();
+        for block in 0..=12 {
+            let header = SealedHeader::seal_slow(Header {
+                number: block,
+                gas_limit: 30_000_000,
+                ..Default::default()
+            });
+            api.provider().add_block(
+                header.hash(),
+                BaseBlock { header: header.unseal(), body: Default::default() },
+            );
+        }
+
+        let request = || -> BaseTransactionRequest {
+            TransactionRequest {
+                to: Some(READER.into()),
+                input: Bytes::from(B256::from(U256::from(number)).0).into(),
+                ..Default::default()
+            }
+            .into()
+        };
+        let state = || {
+            StateOverride::from_iter([(
+                READER,
+                AccountOverride {
+                    code: Some(Bytes::from_static(&REVERT_IF_HIDDEN_READER)),
+                    ..Default::default()
+                },
+            )])
+        };
+        let block =
+            || Box::new(BlockOverrides { number: Some(U256::from(12)), ..Default::default() });
+
+        let called = api
+            .transact_call_at(
+                request(),
+                BlockId::number(5),
+                EvmOverrides::new(Some(state()), Some(block())),
+            )
+            .await
+            .expect("historical eth_call must be handled");
+        let called_ok = called.result.is_success();
+
+        let estimated = EstimateCall::estimate_gas_at(
+            &api,
+            request(),
+            BlockId::number(5),
+            EvmOverrides::new(Some(state()), Some(block())),
+        )
+        .await;
+
+        (called_ok, estimated.is_ok())
+    }
+
+    /// `eth_estimateGas` resolves `BLOCKHASH` the same way `eth_call` does, so a gas estimate
+    /// takes the same branch as the call it estimates and does not flip when the blocks above the
+    /// state block are persisted.
+    #[tokio::test]
+    async fn historical_estimate_matches_call_blockhash() {
+        for number in [4_u64, 5, 8, 11] {
+            let (called_ok, estimated_ok) = blockhash_branches(number).await;
+            let expected_ok = number <= 5;
+            assert_eq!(
+                called_ok,
+                expected_ok,
+                "eth_call must see BLOCKHASH({number}) as {} at state block 5",
+                if expected_ok { "visible" } else { "hidden" }
+            );
+            assert_eq!(
+                estimated_ok, called_ok,
+                "eth_estimateGas and eth_call must agree on BLOCKHASH({number})"
+            );
+        }
+    }
+
+    /// `pending` derived from latest reads latest's state, one block below its environment, so
+    /// `BLOCKHASH` hiding starts at the successor. Historical blocks read their own state.
+    #[tokio::test]
+    async fn state_block_follows_the_resolved_state() {
+        let api = test_api();
+        let mut latest = B256::ZERO;
+        for block in 0..=12 {
+            let header = SealedHeader::seal_slow(Header {
+                number: block,
+                gas_limit: 30_000_000,
+                ..Default::default()
+            });
+            latest = header.hash();
+            api.provider().add_block(
+                header.hash(),
+                BaseBlock { header: header.unseal(), body: Default::default() },
+            );
+        }
+
+        let (evm_env, at, state_block, _) =
+            BasePendingForecast::evm_env_at(&api, BlockId::pending()).await.unwrap();
+        assert_eq!(
+            at,
+            BaseStateAt::Block(BlockId::hash(latest)),
+            "pending must read latest's state"
+        );
+        assert_eq!(state_block, 12, "pending state block must be latest");
+        assert_eq!(evm_env.block_env.number(), U256::from(13), "pending must run as successor");
+
+        let (evm_env, _, state_block, forecast) =
+            BasePendingForecast::evm_env_at(&api, BlockId::number(5)).await.unwrap();
+        assert_eq!(state_block, 5, "historical state block must be the selected block");
+        assert_eq!(evm_env.block_env.number(), U256::from(5));
+        assert!(forecast.is_none(), "historical calls must not forecast");
     }
 
     /// Checks call validation before state loading at both literal boundary values.

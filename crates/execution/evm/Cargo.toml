@@ -19,7 +19,9 @@ reth-execution-types.workspace = true
 reth-execution-errors.workspace = true
 reth-primitives-traits.workspace = true
 
+reth-revm = { workspace = true, optional = true }
 reth-errors = { workspace = true, optional = true }
+reth-storage-api = { workspace = true, optional = true }
 reth-rpc-eth-api = { workspace = true, optional = true }
 reth-rpc-eth-types = { workspace = true, optional = true }
 
@@ -42,6 +44,7 @@ revm.workspace = true
 
 # misc
 thiserror.workspace = true
+either = { workspace = true, optional = true }
 
 [dev-dependencies]
 alloy-genesis.workspace = true
@@ -84,21 +87,30 @@ std = [
 	"base-common-rpc-types-engine/std",
 	"base-execution-chainspec/std",
 	"base-execution-consensus/std",
+	"either?/std",
 	"reth-chainspec/std",
 	"reth-evm/std",
 	"reth-execution-errors/std",
 	"reth-execution-types/std",
 	"reth-primitives-traits/std",
-	"reth-revm/std",
+	"reth-revm?/std",
+	"reth-storage-api?/std",
 	"reth-storage-errors/std",
 	"revm/std",
 	"thiserror/std",
 ]
-portable = [ "base-common-evm/portable", "reth-revm/portable", "revm/portable" ]
+portable = [
+	"base-common-evm/portable",
+	"reth-revm?/portable",
+	"revm/portable",
+]
 rpc = [
 	"alloy-evm/rpc",
 	"alloy-rpc-types-eth",
+	"either",
 	"reth-errors",
+	"reth-revm",
 	"reth-rpc-eth-api",
 	"reth-rpc-eth-types",
+	"reth-storage-api",
 ]
