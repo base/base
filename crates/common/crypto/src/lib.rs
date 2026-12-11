@@ -4,3 +4,6 @@
 
 mod hash;
 pub use hash::{Committable, Digest, Digestible, FixedDigest, HashAlgorithmId, Hasher};
+
+mod transcript;
+pub use transcript::{DomainTag, LegacyDomain, Transcript};
