@@ -25,3 +25,9 @@ pub use commitment::{
 
 mod registry;
 pub use registry::{CryptoProvider, ForkScope, RolloutMode, SchemeProvider, SchemeRolloutPolicy};
+
+mod auth;
+pub use auth::{
+    AuthenticatorId, NamedAuthPayload, PeerIdentityCodec, PeerIdentityKey, PeerKeyKind,
+    SchemeTagged,
+};
