@@ -1226,9 +1226,12 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     /// make a candidate younger than its binding component alone, and every
     /// member of a lane is the same sender, so the added youth is
     /// self-inflicted: it can never outrank another sender's earlier
-    /// equal-bid transaction. `member_bid` supplies each member's bid, the
-    /// same bids the lane's minimum is taken over, so the dating reads
-    /// exactly the bids the candidate ranks by.
+    /// equal-bid transaction.
+    ///
+    /// `member_bid` supplies each member's bid; the caller passes the same
+    /// bid constructor it ranks by, so the candidate is dated at exactly the
+    /// bids it ranks at. Callers that take the run's cheaper components into
+    /// account fold them in on their side.
     fn bottleneck_since(
         lane: &NonceLane<T>,
         remaining: usize,
