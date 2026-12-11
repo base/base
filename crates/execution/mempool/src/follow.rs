@@ -94,7 +94,6 @@ impl<T: Conditional> Pool<T> {
         let mut fx = Effects::default();
         // The lanes whose next nonce moved: a sender's account nonce, or a nonce channel's word.
         let mut moved_lanes = Vec::new();
-        let mut doomed = Vec::new();
         let mut code_changed = Vec::new();
 
         for (address, change) in &block.changes.accounts {
@@ -125,9 +124,9 @@ impl<T: Conditional> Pool<T> {
                 }
             }
             let balance = (expected.balance, value.balance);
-            self.set_value(Key::Balance(*address), balance, &mut doomed, &mut fx);
+            self.set_value(Key::Balance(*address), balance, None, &mut fx);
             let nonce = (U256::from(expected.nonce), U256::from(value.nonce));
-            self.set_value(Key::Nonce(*address), nonce, &mut doomed, &mut fx);
+            self.set_value(Key::Nonce(*address), nonce, None, &mut fx);
         }
         for (slot, change) in &block.changes.storage {
             let (expected, value) = change.toward(direction);
@@ -143,7 +142,7 @@ impl<T: Conditional> Pool<T> {
                     self.touch_lane(lane);
                 }
             }
-            self.set_value(Key::Storage(*slot), (expected, value), &mut doomed, &mut fx);
+            self.set_value(Key::Storage(*slot), (expected, value), None, &mut fx);
         }
 
         let included: HashSet<TxHash> = match direction {
@@ -188,7 +187,6 @@ impl<T: Conditional> Pool<T> {
             }
         }
 
-        self.bury(doomed, &mut fx);
         self.apply_env(env, &mut fx);
         self.settle(&mut fx);
         fx
@@ -196,12 +194,13 @@ impl<T: Conditional> Pool<T> {
 
     /// Sets an indexed value and updates the conditions it flips. `values` holds the value the
     /// pool should hold before the change, where a difference raises an alert, and the new
-    /// value. Transactions the change expired are pushed to `doomed`.
+    /// value. Only a value that never decreases expires a condition: given `doomed`, the
+    /// transactions the change expired are pushed to it.
     fn set_value(
         &mut self,
         key: Key,
         (expected, value): (U256, U256),
-        doomed: &mut Vec<EntryId>,
+        mut doomed: Option<&mut Vec<EntryId>>,
         fx: &mut Effects<T>,
     ) {
         let mut flipped = Vec::new();
@@ -216,20 +215,16 @@ impl<T: Conditional> Pool<T> {
             for reference in run {
                 entry.unmet.toggle(reference.index as usize);
             }
-            // Only a value that never decreases expires a condition: the window's bounds on the
-            // timestamp, and the predicate conditions on the block number.
-            let expired = match key {
-                Key::Timestamp => {
-                    entry.tx.window().conditions().any(|condition| condition.expired(value))
-                }
-                Key::Number => entry
+            if let Some(doomed) = doomed.as_deref_mut() {
+                let on_key = entry.tx.predicates().iter().filter(|p| p.subject().key() == key);
+                let mut conditions = entry
                     .tx
-                    .predicate_conditions()
-                    .any(|(_, condition)| condition.key == key && condition.expired(value)),
-                _ => false,
-            };
-            if expired {
-                doomed.push(id);
+                    .window()
+                    .conditions()
+                    .chain(on_key.flat_map(|p| p.conditions().into_iter().flatten()));
+                if conditions.any(|condition| condition.key == key && condition.expired(value)) {
+                    doomed.push(id);
+                }
             }
             let lane = entry.lane;
             self.touch_lane(lane);
@@ -282,7 +277,7 @@ impl<T: Conditional> Pool<T> {
         let mut doomed = Vec::new();
         for key in Env::KEYS {
             if let (Some(expected), Some(value)) = (old.value(key), env.value(key)) {
-                self.set_value(key, (expected, value), &mut doomed, fx);
+                self.set_value(key, (expected, value), Some(&mut doomed), fx);
             }
         }
         self.bury(doomed, fx);

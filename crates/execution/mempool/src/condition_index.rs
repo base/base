@@ -180,7 +180,7 @@ impl<C: Copy + Ord> Thresholds<C> {
         match self {
             Self::Empty => *self = Self::One { field, test, reference },
             Self::One { field: first_field, test: first_test, reference: first } => {
-                let mut groups = Vec::new();
+                let mut groups = Vec::with_capacity(1);
                 Self::file(&mut groups, *first_field, *first_test, *first);
                 Self::file(&mut groups, field, test, reference);
                 *self = Self::Many(groups);

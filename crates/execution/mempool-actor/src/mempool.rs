@@ -200,9 +200,13 @@ impl Mempool {
         for tx in txs {
             let pooled = self.shared.table.get(&keccak256(&tx.raw));
             if pooled.is_some_and(|record| {
-                tx.validity
-                    .pool_predicates()
-                    .is_ok_and(|predicates| *predicates == *record.tx.predicates())
+                let pooled = record.tx.predicates();
+                tx.validity.predicates.len() == pooled.len()
+                    && tx.validity.predicates.iter().zip(pooled).enumerate().all(
+                        |(index, (predicate, pooled))| {
+                            predicate.pool_predicate(index).is_ok_and(|p| p == *pooled)
+                        },
+                    )
             }) {
                 verdicts.push(Some(Verdict::Held));
             } else {

@@ -23,8 +23,6 @@ macro_rules! arena_id {
         impl $name {
             /// The smallest id.
             pub const MIN: Self = Self(0);
-            /// The largest id.
-            pub const MAX: Self = Self(u32::MAX);
         }
 
         impl ArenaId for $name {

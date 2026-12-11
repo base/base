@@ -64,21 +64,12 @@ impl<T: Conditional> Pool<T> {
         let mut sum = U256::ZERO;
         let mut changed: Vec<EntryId> = Vec::new();
         for &(id, index) in &self.accounts[account].charged {
-            let entry = &mut self.entries[id];
-            let live = &mut entry.charges[index as usize];
+            let live = &mut self.entries[id].charges[index as usize];
             sum = sum.saturating_add(live.cost);
             let short = sum > balance;
             if live.short != short {
                 live.short = short;
-                let was_short = entry.short > 0;
-                if short {
-                    entry.short += 1;
-                } else {
-                    entry.short -= 1;
-                }
-                if was_short != (entry.short > 0) {
-                    changed.push(id);
-                }
+                changed.push(id);
             }
         }
         for id in changed {

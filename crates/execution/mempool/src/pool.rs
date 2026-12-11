@@ -40,7 +40,6 @@ pub struct Entry<T> {
     /// Its conditions that do not hold, the only truth kept per condition: the conditions
     /// themselves are derived from `tx` ([`Conditional`]).
     pub(crate) unmet: Unmet,
-    pub(crate) short: u8,
     /// Whether it was a false wake: a build on the head woke it and its conditions failed. It is
     /// not wakeable again until it has been Ready, so a write that toggles its key does not make
     /// every build evaluate it.
@@ -59,12 +58,12 @@ impl<T> Entry<T> {
     }
 
     /// Its own reasons to wait.
-    pub const fn waits(&self) -> Waits {
+    pub fn waits(&self) -> Waits {
         let mut waits = Waits::NONE;
         if self.unmet.below_base_fee() {
             waits.insert(Wait::BelowBaseFee);
         }
-        if self.short > 0 {
+        if self.charges.iter().any(|charge| charge.short) {
             waits.insert(Wait::Funds);
         }
         if self.unmet.waits_on_condition() {
@@ -407,7 +406,6 @@ impl<T: Conditional> Pool<T> {
             seq,
             charges,
             unmet: newcomer.unmet,
-            short: 0,
             false_wake: false,
             terms,
             place: order.place(budget, Status::Parked, terms, nonce, id),

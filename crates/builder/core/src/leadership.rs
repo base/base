@@ -8,7 +8,7 @@
 //! consensus node rather than configured, because it moves between sequencers at runtime
 //! without a redeploy.
 
-use core::time::Duration;
+use core::{fmt, time::Duration};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -120,11 +120,11 @@ impl SequencerLeadershipProbe {
             let answer = match tokio::time::timeout(config.poll_interval, request).await {
                 Ok(Ok(active)) => active,
                 Ok(Err(error)) => {
-                    Self::record_failure(&mut failures, &leader, &config, &error.to_string());
+                    Self::record_failure(&mut failures, &leader, &config, &error);
                     continue;
                 }
                 Err(_) => {
-                    Self::record_failure(&mut failures, &leader, &config, "request timed out");
+                    Self::record_failure(&mut failures, &leader, &config, &"request timed out");
                     continue;
                 }
             };
@@ -149,7 +149,7 @@ impl SequencerLeadershipProbe {
         failures: &mut u32,
         leader: &LeaderBitWriter,
         config: &SequencerLeadershipConfig,
-        error: &str,
+        error: &dyn fmt::Display,
     ) {
         BuilderMetrics::sequencer_leadership_poll_errors_total().increment(1);
         *failures = failures.saturating_add(1);

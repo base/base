@@ -50,7 +50,6 @@ impl<T: Conditional> Pool<T> {
             }
             ensure!(entry.unmet == unmet, "truth of the conditions of {id:?}");
 
-            let mut short = 0;
             for (index, live) in entry.charges.iter().enumerate() {
                 let account = self.accounts.get(live.account);
                 ensure!(account.is_some(), "account of {id:?}");
@@ -59,9 +58,7 @@ impl<T: Conditional> Pool<T> {
                     "charge list of {id:?}"
                 );
                 ensure!(live.cost == entry.cost(index, &self.env.prices), "cost of {id:?}");
-                short += u8::from(live.short);
             }
-            ensure!(entry.short == short, "short count of {id:?}");
             ensure!(
                 self.lanes.get(entry.lane).is_some_and(|lane| lane.txs.contains(&id)),
                 "lane of {id:?}"
