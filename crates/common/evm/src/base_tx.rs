@@ -49,7 +49,7 @@
 use alloc::{boxed::Box, rc::Rc};
 
 use alloy_evm::{Database as AlloyDatabase, EvmInternals};
-use alloy_primitives::{Address, B256, Bytes, U256, address};
+use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use base_common_consensus::{Predeploys, TxBaseConstants};
 use base_common_precompiles::{NonceManagerStorage, TxContextStorage};
 use base_execution_base_tx::{
@@ -188,9 +188,23 @@ pub struct TxBaseExecutor;
 impl TxBaseExecutor {
     /// Payer published to the `TxContext` precompile when simulating an open
     /// payer transaction before any payer has signed (its `payer_auth` does not
-    /// recover). The real payer is unknown, and the context cannot carry the
+    /// recover).
+    ///
+    /// The real payer is unknown, so the estimate prices a payer with no prior
+    /// state: the address is derived from the payer signature hash and the
+    /// simulated block number, so it differs per transaction and per block and
+    /// no account can hold state there in advance. The context cannot carry the
     /// zero address, which would read back as `tx.origin` (the sender).
-    pub const UNSIGNED_OPEN_PAYER: Address = address!("0x0000000000000000000000000000000000008130");
+    pub fn unsigned_open_payer(
+        signed: &base_common_consensus::TxBaseSigned,
+        sender: Address,
+        block_number: U256,
+    ) -> Address {
+        let mut preimage = [0u8; 64];
+        preimage[..32].copy_from_slice(signed.tx().payer_signature_hash(sender).as_slice());
+        preimage[32..].copy_from_slice(&block_number.to_be_bytes::<32>());
+        Address::from_word(keccak256(preimage))
+    }
 
     /// Executes the Base transaction currently set on `evm`, mutating the
     /// journal in place and returning the [`ExecutionResult`]. A success result
@@ -889,8 +903,11 @@ impl TxBaseExecutor {
         // different path and skew the estimate. A named payer's signature is not
         // verified here. An open payer is the signer its `payer_auth` recovers
         // to; before a payer has signed (a stub that does not recover) the payer
-        // is unknown and published as `UNSIGNED_OPEN_PAYER`, never the sender.
-        let payer = signed.resolved_payer(sender).unwrap_or(Self::UNSIGNED_OPEN_PAYER);
+        // is unknown and published as `unsigned_open_payer`, an account without
+        // prior state, never the sender.
+        let payer = signed
+            .resolved_payer(sender)
+            .unwrap_or_else(|_| Self::unsigned_open_payer(signed, sender, ctx.block().number()));
         TransactionAuthorizer::check(signed).map_err(BaseTransactionError::base_tx)?;
 
         let internals = EvmInternals::from_context(ctx);
@@ -3632,6 +3649,81 @@ mod tests {
 
         let result = TxBaseExecutor::simulate(&mut evm).expect("an unsigned open payer simulates");
         assert!(result.is_success(), "expected success, got {result:?}");
+    }
+
+    /// Before any payer has signed, the calls see a payer with no prior state.
+    /// The published payer is never the sender and changes with the
+    /// transaction and the block, so state placed at the payer one simulation
+    /// saw is not seen by the next block's simulation of the same transaction.
+    #[test]
+    fn simulate_publishes_an_unsigned_open_payer_without_prior_state() {
+        let key = signing_key(0x37);
+        let sender = eoa_address(&key);
+        let reader = address!("0x00000000000000000000000000000000000000e9");
+
+        // Calls `getTransactionPayer()` and returns `(payer, BALANCE(payer))`.
+        let selector = ITransactionContext::getTransactionPayerCall::SELECTOR;
+        let mut code = vec![0x63];
+        code.extend_from_slice(&selector);
+        // PUSH1 0xe0 SHL PUSH1 0 MSTORE: the selector at memory[0..4].
+        code.extend_from_slice(&[0x60, 0xe0, 0x1b, 0x60, 0x00, 0x52]);
+        // CALL(gas, TxContext, 0, 0, 4, 0, 32).
+        code.extend_from_slice(&[0x60, 0x20, 0x60, 0x00, 0x60, 0x04, 0x60, 0x00, 0x60, 0x00, 0x73]);
+        code.extend_from_slice(TxContextStorage::ADDRESS.as_slice());
+        code.extend_from_slice(&[0x5a, 0xf1]);
+        // POP PUSH1 0 MLOAD BALANCE PUSH1 0x20 MSTORE PUSH1 0x40 PUSH1 0 RETURN.
+        code.extend_from_slice(&[
+            0x50, 0x60, 0x00, 0x51, 0x31, 0x60, 0x20, 0x52, 0x60, 0x40, 0x60, 0x00, 0xf3,
+        ]);
+
+        let unsigned_open_payer = |nonce_key: u64| {
+            let tx = TxBase {
+                payer: Some(TxBaseConstants::OPEN_PAYER),
+                nonce_key: U256::from(nonce_key),
+                calls: vec![vec![Call { to: reader, value: U256::ZERO, data: Bytes::new() }]],
+                ..base_tx()
+            };
+            let sender_auth = eoa_sig(&key, tx.sender_signature_hash());
+            // `v = 0xff` is never a valid recovery byte.
+            TxBaseSigned::new(tx, sender_auth, Bytes::from(vec![0xffu8; 65]))
+        };
+        let read_payer = |evm: &mut BaseEvm<InMemoryDB, NoOpInspector, PrecompilesMap>,
+                          signed: &TxBaseSigned,
+                          block: u64| {
+            evm.ctx_mut().block.number = U256::from(block);
+            let result = metered_call(evm, signed, sender);
+            assert!(result.is_success(), "expected success, got {result:?}");
+            let output = result.output().expect("the reader returns data");
+            assert_eq!(output.len(), 64);
+            (
+                Address::from_word(B256::from_slice(&output[..32])),
+                U256::from_be_slice(&output[32..]),
+            )
+        };
+
+        let initial = U256::from(10u64).pow(U256::from(18u64));
+        let mut evm = evm_with_accounts(initial, sender, &[(reader, Bytes::from(code))]);
+        let first = unsigned_open_payer(0);
+
+        let (payer, balance) = read_payer(&mut evm, &first, 1);
+        assert_ne!(payer, sender, "an unsigned open payer is never the sender");
+        assert_ne!(payer, Address::ZERO);
+        assert_eq!(balance, U256::ZERO);
+
+        // State placed at the payer the previous block's simulation saw.
+        evm.ctx_mut()
+            .journal_mut()
+            .db_mut()
+            .insert_account_info(payer, AccountInfo { balance: U256::ONE, ..Default::default() });
+
+        let (next_payer, next_balance) = read_payer(&mut evm, &first, 2);
+        assert_ne!(next_payer, payer, "the payer changes with the block");
+        assert_ne!(next_payer, sender);
+        assert_eq!(next_balance, U256::ZERO, "the payer has no prior state");
+
+        let (other_payer, other_balance) = read_payer(&mut evm, &unsigned_open_payer(1), 2);
+        assert_ne!(other_payer, next_payer, "the payer changes with the transaction");
+        assert_eq!(other_balance, U256::ZERO);
     }
 
     #[test]
