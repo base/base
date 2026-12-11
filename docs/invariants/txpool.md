@@ -12,7 +12,7 @@ These rules cover which transactions the Base pool admits, how it accounts for a
 ## Replay safety and selection
 
 5. **One transaction per replay slot**: At most one pooled transaction may occupy a sender's sequence in a nonce channel or a given nonce-free replay ID. Changing or removing off-chain conditions creates no extra slot. Resubmitting the same signed transaction does not duplicate occupancy or charges. A different transaction may replace the incumbent only if it meets the applicable fee bump.
-6. **Sequence order within a nonce channel**: Offer a sender's sequenced transactions in order within each channel. A missing or deferred predecessor blocks its successors but creates no sequence dependency in another channel. Consuming the predecessor clears only that sequence dependency. Nonce-free transactions have no sequence predecessors.
+6. **Sequence order within a nonce channel**: Offer a sender's sequenced transactions in order within each channel. A missing or deferred predecessor blocks its successors but creates no sequence dependency in another channel. Consuming the predecessor clears only that sequence dependency. Nonce-free transactions have no sequence predecessors. Executable lane state must stay consistent with the transactions retained in the pool across replacements, failed replacements, and evictions.
 7. **Realizable bid priority**: When ranking by bid, compare eligible bids without arithmetic overflow or order inversion. A fee cap below the target base fee gives the transaction no executable bid. Give no bid credit for a producer transfer the sender cannot fund in full. A separate fee payer cannot back that transfer, and the same sender funds cannot back multiple transfers counted together. Do not value a successor's bid as independently available while it still needs a predecessor.
 
 ## Capacity and fee exposure
@@ -23,7 +23,7 @@ These rules cover which transactions the Base pool admits, how it accounts for a
 
 ## Canonical state and expiry
 
-11. **Canonical state governs eligibility**: Recheck or evict a transaction when a canonical change invalidates a balance, sender-code, sequence, or replay assumption on which its admission depends. A validation racing that change must not overwrite newer accounting or leave a consumed replay slot eligible. Mining a predecessor alone does not invalidate a still-valid successor. After a gap in canonical state updates, revalidate or drop affected transactions before relying on their earlier validation.
+11. **Canonical state governs eligibility**: Recheck or evict a transaction when a canonical change invalidates a balance, fee, sender-code, sequence, or replay assumption on which its admission depends. A validation racing that change must not overwrite newer accounting or leave a consumed replay slot eligible. Mining a predecessor alone does not invalidate a still-valid successor. After a gap in canonical state updates, revalidate or drop affected transactions before relying on their earlier validation.
 12. **Protocol expiry follows the chain**: Use protocol block time and height, not the node's clock, to determine expiry. A sequenced transaction with a signed end time remains within its time window at that instant. A nonce-free transaction must execute before its end time. Check eligibility against the block being built. Evict time-expired transactions as canonical time advances, and evict a conditional transaction once its last eligible block has committed.
 
 ## Propagation and downstream isolation
