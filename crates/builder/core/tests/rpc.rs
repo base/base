@@ -1,4 +1,4 @@
-//! Integration tests for the builder's RPC extensions: the builder RPC with the mempool off,
+//! Integration tests for the builder's RPC extensions: the replica RPC with the mempool off,
 //! and the public validity ingress.
 
 use alloy_consensus::SignableTransaction;
@@ -70,10 +70,10 @@ fn signed_eip1559_tx(chain_id: u64) -> Bytes {
     transaction.into_signed(signature).encoded_2718().into()
 }
 
-/// With the mempool off, the builder RPC refuses inserts and pages: there is no pool to
+/// With the mempool off, the replica RPC refuses inserts and pages: there is no pool to
 /// answer them.
 #[tokio::test]
-async fn with_the_mempool_off_the_builder_rpc_refuses() -> eyre::Result<()> {
+async fn with_the_mempool_off_the_replica_rpc_refuses() -> eyre::Result<()> {
     let (harness, client) = setup().await?;
     let tx = ReplicaTx {
         sender: Account::Alice.address(),

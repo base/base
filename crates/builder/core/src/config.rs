@@ -65,15 +65,15 @@ pub struct BuilderConfig {
     /// Check workers of the new mempool.
     pub mempool_workers: NonZeroUsize,
 
-    /// Builder RPC URLs of the other replicas, whose pool the new mempool reloads at start.
+    /// Replica RPC URLs of the other replicas, whose pool the new mempool reloads at start.
     pub mempool_replicas: Vec<Url>,
 
-    /// The builder RPC's checks on validity predicates, which the new mempool also holds what
+    /// The replica RPC's checks on validity predicates, which the new mempool also holds what
     /// it reloads from its replicas to.
     pub replica_api: ReplicaApiExtensionConfig,
 
     /// The new mempool, set once by the payload service when it starts, before the RPC
-    /// modules are built. Shared by reference with the builder RPC.
+    /// modules are built. Shared by reference with the replica RPC.
     pub mempool: SharedMempool,
 }
 

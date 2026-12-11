@@ -71,8 +71,8 @@ pub struct Wakeable<T> {
     pub lane: LaneKey,
     /// The condition it waits on.
     pub waits_on: Condition,
-    /// Its conditions that do not hold at the head, all on state keys.
-    /// [`Conditional::state_conditions`] reads its conditions a block's writes can change.
+    /// Its conditions that do not hold at the head, all on state keys, the ones a block's writes
+    /// can change and [`Conditional::state_conditions`] reads.
     pub unmet: Unmet,
 }
 

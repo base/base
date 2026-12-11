@@ -47,8 +47,8 @@ rules read nothing else.
   conditions in one fixed order (fee cap, window bounds, predicate conditions), and the pool
   keeps one bit of truth per number (`Unmet`): a flip toggles a bit, and the condition itself is
   derived again from the transaction only where the pool needs it (removal, expiry on a block
-  number or timestamp flip, the wake index). The index stores each threshold once however many conditions share
-  it, and a value only one condition reads holds it without allocating. Funding is not indexed
+  number or timestamp flip, the wake index). The index stores each threshold once however many
+  conditions share it, and a value only one condition reads holds it without allocating. Funding is not indexed
   that way: a change of the L1 fee prices re-prices every charge and funds every account again,
   about 5 ms per L1 block with a full pool.
 - **Rechecks.** When a block changes the code of a transaction's sender, or the rules

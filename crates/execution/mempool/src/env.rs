@@ -51,7 +51,8 @@ impl Prices {
 pub struct Env {
     /// Its number.
     pub number: u64,
-    /// Its timestamp, in milliseconds.
+    /// Its timestamp, in milliseconds. For a block the pool follows, the head's timestamp: a lower
+    /// bound until a build sets it.
     pub timestamp_ms: u64,
     /// Its base fee per gas.
     pub base_fee: u64,

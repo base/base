@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{TransactionValidity, ValidityPredicate, deserialize_bounded_predicates};
 
-/// Pre-validated transaction for the builder RPC wire format.
+/// Pre-validated transaction for the replica RPC wire format.
 ///
 /// Carries the recovered sender address so the builder can skip signer
 /// recovery, the EIP-2718 encoded transaction envelope, and its validity

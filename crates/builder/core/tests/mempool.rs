@@ -73,7 +73,7 @@ async fn instance(
     instance_with(flag, default_node_config(), ReplicaApiExtensionConfig::default()).await
 }
 
-/// [`instance`] on `node` with the builder RPC configured as `rpc`.
+/// [`instance`] on `node` with the replica RPC configured as `rpc`.
 async fn instance_with(
     flag: MempoolFlag,
     node: NodeConfig<BaseChainSpec>,

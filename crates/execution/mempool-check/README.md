@@ -16,8 +16,8 @@ run in parallel. It does not depend on reth: a node provides the three reads of 
 (account, code, storage).
 
 The work is ordered from cheap to expensive. `Check::shape` is the part that needs neither a
-head nor state: the encoded size is bounded before decoding, the predicate count before
-converting them, then the chain id and the other stateless rules of the type, and last the
+head nor state: the encoded size is bounded before decoding, the predicates are converted, then
+the chain id and the other stateless rules of the type, and last the
 signatures of the sender, the payer and the predicates. `check` runs it first, then the rules
 of the head (the predicates' expiry, forks, gas, DA footprint), then reads state. A node in front of the pool calls
 `shape` alone to refuse what every pool would refuse, without a head. A nonce below the
@@ -27,7 +27,7 @@ single writer. An account the
 transaction charges that cannot pay for it alone at the head is refused for now
 (`CheckNotNow::InsufficientFunds`), before the transaction reaches the pool and before the
 subjects of its predicates are read, so one nobody pays for costs its accounts' reads only. An
-unfunded transaction with an expired predicate is therefore refused for now, not for good. The
+expired predicate is refused for good before that, with the other rules of the head. The
 result carries
 the head it read at and every value it read, so the pool decides readiness, funding, base fee
 and expiry on its own current values; the check refuses only what no later block can include.
@@ -66,5 +66,5 @@ storage mask must be one run of whole bytes, as compilers lay out storage. Predi
 bounds the block number from above, and the tightest bound is neither before the next block
 nor more than `Validity::MAX_EXPIRY_SECS` (60 s) of blocks after it. A missing or passed bound
 is final, one too far ahead is not now.
-How many predicates a transaction carries is the builder RPC's bound. The sender's EIP-712 signature over the predicates is
+How many predicates a transaction carries is the replica RPC's bound. The sender's EIP-712 signature over the predicates is
 enforced per `ValiditySignatureMode`.

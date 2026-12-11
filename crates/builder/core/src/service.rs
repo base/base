@@ -29,7 +29,7 @@ use crate::{BuilderConfig, MempoolFlag, NodeBounds, PoolBounds};
 /// Each payload job builds one full block from the transaction pool and resolves it on
 /// `getPayload`, using reth's `--builder.interval` and `--builder.deadline` settings for job
 /// pacing. It also starts the new mempool as `--mempool.mode` asks, and sets the shared slot
-/// the builder RPC reads it from.
+/// the replica RPC reads it from.
 #[derive(Debug, Clone)]
 pub struct NativePayloadServiceBuilder {
     /// Builder configuration shared with the RPC extensions.

@@ -1,4 +1,4 @@
-//! Metrics for the builder RPC and the validity signature checks at each admission boundary.
+//! Metrics for the replica RPC and the validity signature checks at each admission boundary.
 
 base_metrics::define_metrics! {
     txpool.builder_rpc,

@@ -62,9 +62,9 @@ pub struct Replica {
     pub index: usize,
     /// Whether its verdicts may answer users: a sequencer, not a shadow builder.
     pub may_lead: bool,
-    /// Its builder RPC, for the batches.
+    /// Its replica RPC, for the batches.
     pub client: HttpClient,
-    /// Its builder RPC for forwarded reads, at most [`MAX_READS`] at once. A client of its own,
+    /// Its replica RPC for forwarded reads, at most [`MAX_READS`] at once. A client of its own,
     /// so reads never take the connections the batches use.
     pub reads: HttpClient,
     outbox: mpsc::UnboundedSender<Item>,

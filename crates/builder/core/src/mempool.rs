@@ -31,13 +31,13 @@ impl MempoolFlag {
     pub const DEFAULT_WORKERS: NonZeroUsize = NonZeroUsize::new(4).unwrap();
 
     /// Starts the new mempool on the node of `ctx`, with `workers` check workers, as this flag
-    /// asks, and a [`MempoolReloader`] that reloads the pools of `replicas` through the builder
+    /// asks, and a [`MempoolReloader`] that reloads the pools of `replicas` through the replica
     /// RPC's `checks`. It applies the node's admission policy, as the node's own pool does: the
     /// largest transaction, the most gas one transaction may reserve, and the smallest tip. The
     /// most transactions one account may have pooled is the pool's own (`max_account_txs` in
     /// [`MempoolConfig::pool`]): the node's `--txpool.max-account-slots` does not bound the
     /// transactions sent to its RPC, which its own pool takes as local. The signature policy over
-    /// validity predicates is the builder RPC's alone, so the check leaves it off. An error
+    /// validity predicates is the replica RPC's alone, so the check leaves it off. An error
     /// starting it stops the node, as does a node that keeps no block in memory
     /// (`--engine.memory-block-buffer-target 0`).
     pub fn start<Node>(
@@ -84,7 +84,7 @@ impl MempoolFlag {
 /// replica that restarts holds what the other replicas hold: what users were told is held, and what
 /// waits on the chain.
 ///
-/// It asks every replica for its pool, page by page, holds each transaction to the builder RPC's
+/// It asks every replica for its pool, page by page, holds each transaction to the replica RPC's
 /// own checks on validity predicates, as the RPC does an insert, and admits each page as it admits
 /// live traffic. Admission is idempotent, so the pool ends with the union of the replicas' pools.
 /// It admits a page only once the pool's head has reached the block the replica served it at
@@ -105,9 +105,9 @@ impl MempoolFlag {
 pub struct MempoolReloader {
     /// The node's pool.
     pub mempool: Mempool,
-    /// The builder RPC URLs of the other replicas.
+    /// The replica RPC URLs of the other replicas.
     pub replicas: Vec<Url>,
-    /// The builder RPC's checks on validity predicates.
+    /// The replica RPC's checks on validity predicates.
     pub checks: ReplicaApiExtensionConfig,
     /// The rest after a reload before the next one: [`Self::RELOAD_COOLDOWN`] on a node.
     pub cooldown: Duration,
@@ -179,7 +179,7 @@ impl MempoolReloader {
     }
 
     /// Admits the pool of `replica`. Returns how many transactions got each kind of verdict
-    /// ([`Verdict::label`](base_mempool_actor::Verdict::label)), `rpc_checks` for those the builder
+    /// ([`Verdict::label`](base_mempool_actor::Verdict::label)), `rpc_checks` for those the replica
     /// RPC's checks refuse.
     async fn reload_from(&self, replica: &Url) -> eyre::Result<BTreeMap<&'static str, usize>> {
         let client = RpcClient::builder().http(replica.clone());
@@ -219,7 +219,7 @@ impl MempoolReloader {
         }
     }
 
-    /// Whether the builder RPC would pass `tx` on to the pool.
+    /// Whether the replica RPC would pass `tx` on to the pool.
     fn admissible(&self, tx: &ReplicaTx) -> bool {
         tx.validity
             .admit(self.checks.max_validity_predicates, self.checks.validity_signature_mode)

@@ -77,8 +77,9 @@ pub struct SequencerLeadershipProbe {
 }
 
 impl SequencerLeadershipProbe {
-    /// Consecutive failed requests that clear the leader bit: about a second of silence at the
-    /// default interval. A consensus node that pauses for less keeps its replica leading, as
+    /// Consecutive failed requests that clear the leader bit: 1 to 1.5 s of silence at the
+    /// default interval, from 1 s when requests fail at once to 1.5 s when each times out after
+    /// one interval and the next tick, delayed, fires at once. A consensus node that pauses for less keeps its replica leading, as
     /// clearing the bit would make the ingress answer every submission `no_leader` meanwhile.
     /// Holding a stale `true` that long through a real handover costs little: every replica pools
     /// every transaction, and the new leader's replica answers `leader: true` as soon as its own

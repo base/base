@@ -299,7 +299,7 @@ impl Validity {
         Ok(())
     }
 
-    /// The predicates as the pool reads them, in order. The builder RPC bounds how many a
+    /// The predicates as the pool reads them, in order. The replica RPC bounds how many a
     /// transaction carries before it reaches the check.
     pub fn pool_predicates(&self) -> Result<Vec<PoolPredicate>, ValidityError> {
         self.predicates

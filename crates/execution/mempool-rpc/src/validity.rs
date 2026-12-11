@@ -481,7 +481,7 @@ impl From<Predicate> for ValidityPredicate {
 ///
 /// The count limit is otherwise enforced only after the whole vector has been
 /// deserialized (see [`ValidityPredicate::validate_batch`] and
-/// [`TransactionValidity::validate`]). That late check still allocates one
+/// [`TransactionValidity::admit`]). That late check still allocates one
 /// object per submitted item, so an unauthenticated caller can force the node to
 /// parse and allocate tens of thousands of predicates that are ultimately
 /// rejected. Aborting mid-stream at item 65 bounds the allocation to at most
@@ -590,7 +590,7 @@ impl TransactionValidity {
     }
 
     /// Holds the sidecar a trusted caller sends to this replica's limits: at most
-    /// `max_predicates` predicates, and a signature present as `mode` requires. The builder RPC
+    /// `max_predicates` predicates, and a signature present as `mode` requires. The replica RPC
     /// and the replica reloader both admit by this rule.
     pub fn admit(
         &self,

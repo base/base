@@ -112,7 +112,7 @@ Useful sequencer-specific flags include:
 ## `base ingress`
 
 `base ingress` runs the stateless transaction ingress: a JSON-RPC server that takes user
-transactions, refuses what it can refuse without chain state, and sends the rest to the builder
+transactions, refuses what it can refuse without chain state, and sends the rest to the replica
 RPC of every sequencer, answering with the leader's verdict. It holds no chain state, so any
 number of them can run side by side. The [ingress crate](../../crates/execution/mempool-ingress/README.md)
 describes what it serves and how it delivers.
@@ -123,9 +123,9 @@ base --chain sepolia ingress --ingress.sequencers <url>,<url>,<url>
 
 - `--ingress.listen` is the server address (default `0.0.0.0:8545`); `GET /` answers 200 while
   it listens.
-- `--ingress.sequencers` lists the builder RPCs of the replicas that may lead; the first one that
+- `--ingress.sequencers` lists the replica RPCs of the replicas that may lead; the first one that
   leads answers the user.
-- `--ingress.shadow-builders` lists the builder RPCs of the shadow builders, the replicas that never
+- `--ingress.shadow-builders` lists the replica RPCs of the shadow builders, the replicas that never
   lead: they get every transaction but never answer.
 - `--validity-signature-mode` (`BASE_INGRESS_VALIDITY_SIGNATURE_MODE`) checks the signature over validity predicates (default
   `verify-if-present`). The builders trust what the ingress sends, so this is the only place the

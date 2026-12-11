@@ -14,10 +14,10 @@ pub struct IngressConfig {
     pub chain_id: u64,
     /// Where the JSON-RPC server listens.
     pub listen: SocketAddr,
-    /// The builder RPCs of the replicas that may lead: the sequencers. The first one to answer a
+    /// The replica RPCs of the replicas that may lead: the sequencers. The first one to answer a
     /// batch as the leader gives the user its verdict.
     pub sequencers: Vec<Url>,
-    /// The builder RPCs of the shadow builders, the replicas that never lead: they get
+    /// The replica RPCs of the shadow builders, the replicas that never lead: they get
     /// every transaction, and their verdicts and leader bit are ignored.
     pub shadow_builders: Vec<Url>,
     /// How the signature over validity predicates is checked. The replicas trust what the ingress

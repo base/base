@@ -38,7 +38,7 @@ use jsonrpsee::{
 };
 use url::Url;
 
-/// A node whose new mempool is on and reloads from `replicas`, with its builder RPC also on HTTP at
+/// A node whose new mempool is on and reloads from `replicas`, with its replica RPC also on HTTP at
 /// `http_port` when given.
 async fn replica(
     replicas: Vec<Url>,
@@ -82,7 +82,7 @@ async fn wire(
     }
 }
 
-/// The builder RPC of the replica listening on `port`.
+/// The replica RPC of the replica listening on `port`.
 fn replica_url(port: u16) -> eyre::Result<Url> {
     Ok(format!("http://127.0.0.1:{port}").parse()?)
 }

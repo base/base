@@ -238,7 +238,7 @@ pub struct Args {
     #[arg(long = "mempool.workers", default_value_t = MempoolFlag::DEFAULT_WORKERS)]
     pub mempool_workers: NonZeroUsize,
 
-    /// Builder RPC URLs of the other replicas (sequencers and shadow builders), separated
+    /// Replica RPC URLs of the other replicas (sequencers and shadow builders), separated
     /// by commas. A starting `base-mempool` reloads the pools of those that serve it. Unset, it
     /// starts empty.
     #[arg(long = "mempool.replicas", value_delimiter = ',')]

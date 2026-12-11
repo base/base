@@ -42,7 +42,7 @@ use tokio::{
 };
 use url::Url;
 
-/// One replica: a local node whose new mempool is on, with its builder RPC and the pending reads
+/// One replica: a local node whose new mempool is on, with its replica RPC and the pending reads
 /// on HTTP.
 struct Node {
     // Keeps the node running.

@@ -22,7 +22,7 @@ pub(crate) struct IngressCommand {
     #[arg(long = "ingress.listen", env = "BASE_INGRESS_LISTEN", default_value = "0.0.0.0:8545")]
     pub(crate) listen: SocketAddr,
 
-    /// Builder RPC URLs of the sequencers: the replicas that may lead.
+    /// Replica RPC URLs of the sequencers: the replicas that may lead.
     #[arg(
         long = "ingress.sequencers",
         env = "BASE_INGRESS_SEQUENCERS",
@@ -31,7 +31,7 @@ pub(crate) struct IngressCommand {
     )]
     pub(crate) sequencers: Vec<Url>,
 
-    /// Builder RPC URLs of the shadow builders: replicas that build but never lead.
+    /// Replica RPC URLs of the shadow builders: replicas that build but never lead.
     #[arg(
         long = "ingress.shadow-builders",
         env = "BASE_INGRESS_SHADOW_BUILDERS",
