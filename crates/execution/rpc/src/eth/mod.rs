@@ -7,6 +7,9 @@ pub mod transaction;
 mod base_time;
 pub use base_time::BaseTimeCache;
 
+mod transfer;
+pub use transfer::{CommittedTransferInspector, EthTransfer};
+
 mod block;
 mod call;
 mod pending_block;
