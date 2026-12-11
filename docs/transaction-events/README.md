@@ -250,18 +250,21 @@ transaction, so a sender-side row per destination would duplicate the leader's
 verdict and add the verdicts of standby sequencers and shadow builders, which never decide
 inclusion. A transaction that never reaches a replica is recorded by the ingress as
 `TXPOOL_BUILDER_FORWARD_DROPPED`, with the replica in `data.copy` and the cause in
-`data.kind`: `bytes` (the replica's outbox was full), `timeout` or `refused`. The
+`data.kind`: `bytes` (the replica's outbox was full), `transport`, `timeout` or
+`refused`. The
 ingress metrics count the same drops per replica, under the `copy` label.
 
-One builder verdict is not journaled: a capacity discard. When a store of the
-builder's pool (validity, standard or Base transaction sidecar) is full and evicts the
-newcomer on arrival (`PoolErrorKind::DiscardedOnInsert`), the insert RPC still
-returns the error, but the builder emits no `TXPOOL_VALIDATED_INSERT_REJECTED`,
-whether or not the transaction carries validity predicates. A full pool discards
-on most inserts, and only the aggregate is needed to tell that a pool is full:
-`txpool.builder_rpc.txs_rejected{reason="discarded_on_insert"}`
-counts the discards from all three stores, and `txpool.validity.evicted` and
-`txpool.validity.pool_transactions` give the validity pool's evictions and
+One builder verdict is not journaled: a capacity discard. With the mempool off, a
+store of the builder's pool (validity, standard or Base transaction sidecar) that
+is full evicts the newcomer on arrival (`PoolErrorKind::DiscardedOnInsert`); with
+it on, the mempool refuses it for now because the pool or one of its accounts is
+full. The insert RPC still returns the error, but the builder emits no
+`TXPOOL_VALIDATED_INSERT_REJECTED`. A full pool discards on most inserts, and only
+the aggregate is needed to tell that a pool is full:
+`txpool.builder_rpc.txs_rejected` counts the discards, under
+`reason="discarded_on_insert"` with the mempool off and `reason="pool_full"` or
+`"account_full"` with it on. `txpool.validity.evicted` and
+`txpool.validity.pool_transactions` give the old validity pool's evictions and
 occupancy (in Datadog: `base.reth_txpool_builder_rpc_txs_rejected.count`,
 `base.reth_txpool_validity_evicted.count` and
 `base.reth_txpool_validity_pool_transactions`). Every other pool rejection
@@ -325,12 +328,14 @@ multiple decision events across build attempts. The builder does not emit
 `BUILDER_CONSIDERED`. The native builder journals only validity-gated
 candidates. A candidate whose predicates pass but which the build then skips
 gets `BUILDER_REJECTED` when it is rejected for good (`data.permanent` is
-always `true`): the EVM rejected it in the mempool's build, its nonce is already
-used, or resource metering excludes it for good. It gets `BUILDER_DEFERRED`,
+always `true`): the EVM failed it in the mempool's build and no earlier write of
+the block explains the failure, its nonce is already used, or resource metering excludes it
+for good. It gets `BUILDER_DEFERRED`,
 with the reason in `data.defer_reason` and its detail in `data.defer_detail`,
 when a later build may still include it: block gas, DA or size limits,
-resource metering for this block, the coinbase tip, a failed state read, or an
-EVM refusal the legacy pool keeps. Such a candidate is deferred again on each
+resource metering for this block, the coinbase tip, a failed state read, an EVM
+failure an earlier write of the block explains (a lack of funds or a nonce failure), or an
+EVM failure the legacy pool keeps. Such a candidate is deferred again on each
 build that reaches it and skips it, so the same reason repeats until it is
 included or removed. The mempool's build stops once the smallest transaction
 no longer fits the block, so the candidates behind that point get no event from

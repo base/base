@@ -5,7 +5,7 @@ use base_common_consensus::{TxBaseStaticError, TxBaseStructuralError, TxBaseTime
 use base_execution_base_tx::{NonceError, TxAuthError};
 use base_mempool::FactsError;
 
-use crate::{StateError, ValidityError};
+use crate::{StateError, Validity, ValidityError};
 
 /// Why the check refuses a transaction for good. Every variant is final: the same bytes are refused
 /// at any later head with the same rules and policy. A recorded one-time id ([`Self::Replayed`]) is
@@ -127,7 +127,17 @@ pub enum CheckNotNow {
     /// A nonce-free Base transaction whose window ends further after the head than the nonce
     /// manager records one-time ids for.
     #[error("nonce-free transaction window ends too far ahead")]
-    NonceFreeExpiryTooFar,
+    NonceFreeWindowTooFar,
+    /// The tightest block-number upper bound of the predicates is further after the block being
+    /// built than [`Validity::MAX_EXPIRY_SECS`] of blocks.
+    #[error(
+        "block-number predicate {index} expires more than {} seconds ahead",
+        Validity::MAX_EXPIRY_SECS
+    )]
+    ExpiryTooFar {
+        /// Position of the predicate.
+        index: usize,
+    },
     /// An account the transaction charges cannot pay for it alone at the head.
     #[error("insufficient funds: account {account} cannot pay {needed}, it holds {available}")]
     InsufficientFunds {

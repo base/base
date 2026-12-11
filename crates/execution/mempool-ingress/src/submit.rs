@@ -4,9 +4,10 @@ use core::fmt;
 use std::{sync::Arc, time::Instant};
 
 use alloy_primitives::{Bytes, TxHash, U128};
-use base_mempool_check::Submission;
+use base_mempool_check::{CheckFinal, Submission};
 use base_mempool_rpc::{
-    TransactionValidity, ValidatedTransaction, ValidityPredicateError, WireVerdict,
+    TransactionValidity, ValidatedTransaction, ValidityAuthorizationError, ValidityPredicateError,
+    ValiditySignatureMetrics, WireVerdict,
 };
 use jsonrpsee::types::ErrorObjectOwned;
 use serde_json::{
@@ -147,17 +148,25 @@ impl Ingress {
             return Err(Verdict::FinalAtIngress(ValidityPredicateError::Empty.to_string()));
         }
         let submission = Submission { raw, sender: None, validity: (&validity).into() };
-        let shaped = self
-            .check
-            .shape(&submission)
-            .map_err(|why| Verdict::FinalAtIngress(why.to_string()))?;
+        let shaped = self.check.shape(&submission).map_err(|why| {
+            if let CheckFinal::Validity(error) = &why
+                && let Some(error) = ValidityAuthorizationError::from_validity_error(error)
+            {
+                ValiditySignatureMetrics::rejected("ingress", error.as_label()).increment(1);
+            }
+            Verdict::FinalAtIngress(why.to_string())
+        })?;
+        if !validity.validity.is_empty() {
+            let signed = if validity.validity_signature.is_some() { "signed" } else { "unsigned" };
+            ValiditySignatureMetrics::accepted("ingress", signed).increment(1);
+        }
         let hash = *shaped.tx.hash();
         IngressJournal::received(hash, method, &validity.validity);
 
         let tx = ValidatedTransaction { sender: shaped.sender, raw: submission.raw, validity };
         let tx: Arc<RawValue> = to_raw_value(&tx).expect("a transaction encodes to JSON").into();
-        // Room for every replica that may lead, so none waits to answer.
-        let (reply, mut verdicts) = mpsc::channel(self.replicas.len().max(1));
+        // Only the first verdict is read, and a replica never waits to answer.
+        let (reply, mut verdicts) = mpsc::channel(1);
         for replica in &self.replicas {
             replica.send(hash, &tx, &reply);
         }

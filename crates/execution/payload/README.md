@@ -24,9 +24,11 @@ once, so its waking work is bounded by the number of wakeable transactions howev
 writes move a key; one whose other conditions do not hold yet when it comes up waits for the
 next block. Every candidate's conditions on state are checked against the block's state
 before it executes: one an earlier write falsified is skipped, with the rest of its lane. A
-transaction that fails execution is reported to the mempool, and one that resource metering
-excludes for good, or that the rejection cache holds, is rejected, so it leaves the mempool
-instead of staying Ready. The old loop builds the block from the node's own pool.
+transaction the EVM fails is skipped when a write of the block before it explains the failure (a
+lack of funds after a write to its sender's or payer's balance or to the L1 fee parameters, a
+nonce failure after a write to its sender's nonce), and rejected otherwise, so it leaves the
+mempool. One that resource metering excludes for good, or that the rejection cache holds,
+leaves it too, instead of staying Ready. The old loop builds the block from the node's own pool.
 
 ## Benchmarks
 

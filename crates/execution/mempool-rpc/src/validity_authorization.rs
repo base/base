@@ -5,7 +5,7 @@ use alloy_consensus::{
     transaction::{Recovered, TxHashRef},
 };
 use alloy_primitives::B256;
-use base_mempool_check::{Predicate, Validity, ValiditySignatureMode};
+use base_mempool_check::{Predicate, Validity, ValidityError, ValiditySignatureMode};
 
 use crate::{TransactionValidity, ValidityPredicate};
 
@@ -27,6 +27,17 @@ pub enum ValidityAuthorizationError {
 }
 
 impl ValidityAuthorizationError {
+    /// The signature failure `error` is, if it is one.
+    pub const fn from_validity_error(error: &ValidityError) -> Option<Self> {
+        match error {
+            ValidityError::MissingSignature => Some(Self::MissingSignature),
+            ValidityError::UnexpectedSignature => Some(Self::UnexpectedSignature),
+            ValidityError::MissingChainId => Some(Self::MissingChainId),
+            ValidityError::InvalidSignature => Some(Self::InvalidSignature),
+            _ => None,
+        }
+    }
+
     /// Returns a stable, low-cardinality metric and RPC rejection reason.
     pub const fn as_label(&self) -> &'static str {
         match self {
@@ -51,23 +62,18 @@ impl ValidityAuthorization {
         sidecar: TransactionValidity,
         mode: ValiditySignatureMode,
     ) -> Result<TransactionValidity, ValidityAuthorizationError> {
-        sidecar.check_signature(mode)?;
-        if mode != ValiditySignatureMode::Off
-            && let Some(signature) = &sidecar.validity_signature
-        {
-            let chain_id =
-                transaction.chain_id().ok_or(ValidityAuthorizationError::MissingChainId)?;
-            if signature.normalize_s().is_some() {
-                return Err(ValidityAuthorizationError::InvalidSignature);
-            }
-            let digest = Self::signing_hash(chain_id, *transaction.tx_hash(), &sidecar.validity);
-            let signer = signature
-                .recover_address_from_prehash(&digest)
-                .map_err(|_| ValidityAuthorizationError::InvalidSignature)?;
-            if signer != transaction.signer() {
-                return Err(ValidityAuthorizationError::InvalidSignature);
-            }
-        }
+        Validity::from(&sidecar)
+            .authorize(
+                mode,
+                transaction.chain_id(),
+                *transaction.tx_hash(),
+                transaction.signer(),
+                false,
+            )
+            .map_err(|error| {
+                ValidityAuthorizationError::from_validity_error(&error)
+                    .expect("authorization fails on the signature only")
+            })?;
         Ok(sidecar)
     }
 

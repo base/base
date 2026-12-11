@@ -4,8 +4,8 @@ The check of the Base mempool: transaction validation that turns a submitted tra
 the facts the pool admits (`Checked`), or refuses it, by reading state at one head. A refusal
 is final (`CheckFinal`) when no later head accepts the same bytes, and not now (`CheckNotNow`)
 when only this head refuses them: a fork not active yet, gas or a DA footprint above the head's
-block gas limit, a nonce-free window that ends too far after the head, or an account that
-cannot pay.
+block gas limit, a nonce-free window or a predicate expiry that ends too far after the head,
+or an account that cannot pay.
 
 ## Overview
 
@@ -61,6 +61,7 @@ payer, or else its sender), and its estimated compressed size.
 Validity predicates (balance, nonce, masked storage, block number) become pool conditions. A
 storage mask must be one run of whole bytes, as compilers lay out storage. Predicates must expire (`Validity::check_expiry`): one
 bounds the block number from above, and the tightest bound is neither before the next block
-nor more than `Validity::MAX_EXPIRY_SECS` (60 s) of blocks after it; any other bound is final.
+nor more than `Validity::MAX_EXPIRY_SECS` (60 s) of blocks after it. A missing or passed bound
+is final, one too far ahead is not now.
 How many predicates a transaction carries is the builder RPC's bound. The sender's EIP-712 signature over the predicates is
 enforced per `ValiditySignatureMode`.

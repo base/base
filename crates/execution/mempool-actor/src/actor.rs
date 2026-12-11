@@ -2,8 +2,10 @@
 
 use std::{collections::VecDeque, slice, sync::Arc};
 
-use base_mempool::{Admission, Alert, AuditError, Config, Effects, Env, Pool, Removal, Status};
-use base_mempool_check::{CheckError, PooledTx};
+use base_mempool::{
+    Admission, Alert, AuditError, Config, Effects, Env, Final, Pool, Removal, Status,
+};
+use base_mempool_check::{CheckError, CheckFinal, PooledTx};
 use tracing::{error, info, warn};
 
 use crate::{
@@ -115,6 +117,9 @@ impl Actor {
     /// replaced since, and the change that replaced it is the next message.
     fn follow(&mut self) {
         let head = self.shared.chain.head();
+        if head == self.pool.head().hash {
+            return;
+        }
         if let Some(block) = self.shared.chain.block(head) {
             self.sync(block);
         }
@@ -177,7 +182,8 @@ impl Actor {
     /// most [`Worker::MAX_RECHECKS`] times, like a submission: then the transaction is lost,
     /// journaled as such, and a resend checks it afresh. A failed state read loses the transactions
     /// it concerns, journaled as such: the node serves state at its head, so the failure is a node
-    /// fault. Each batch logs its refusals and failed reads in one line each.
+    /// fault. A transaction whose replay slot the chain consumed is not journaled: the chain most
+    /// likely included it. Each batch logs its refusals and failed reads in one line each.
     fn rechecked(&mut self, batch: Rechecked) {
         if batch.at != self.pool.head() {
             if batch.stale >= Worker::MAX_RECHECKS {
@@ -206,6 +212,9 @@ impl Actor {
                                 Admission::Stale => {
                                     unreachable!("the batch was checked at the pool's head")
                                 }
+                                // The chain consumed its replay slot, most likely by
+                                // including it, which the builder journals.
+                                Admission::Final(Final::ReplaySlotConsumed) => {}
                                 Admission::NotNow(_) | Admission::Final(_) => {
                                     refused += 1;
                                     PoolJournal::dropped(tx.hash(), "refused");
@@ -218,6 +227,9 @@ impl Actor {
                             read_error.get_or_insert(error);
                             PoolJournal::dropped(tx.hash(), "state_unavailable");
                         }
+                        Err(CheckError::Final(
+                            CheckFinal::NonceTooLow { .. } | CheckFinal::Replayed,
+                        )) => {}
                         Err(_) => {
                             refused += 1;
                             PoolJournal::dropped(tx.hash(), "refused");
@@ -254,11 +266,9 @@ impl Actor {
 
     /// Moves the pool to `target`: walks parent links back to a block it applied, rewinds the
     /// blocks the target abandons, and applies the missing ones. Every pooled transaction an
-    /// abandoned block removed is rechecked. Resyncs when the walk is lost.
+    /// abandoned block removed is rechecked. Resyncs when the walk is lost. The pool is not at
+    /// `target` already.
     fn sync(&mut self, target: Arc<ChainBlock>) {
-        if self.pool.head().hash == target.hash() {
-            return;
-        }
         match self.walk(Arc::clone(&target)) {
             Walk::Joins { fork, blocks } => {
                 while self.ring.len() > fork + 1 {

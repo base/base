@@ -7,7 +7,7 @@ use alloy_primitives::{Address, B256, Signature, U256};
 use alloy_sol_types::{SolStruct, eip712_domain, sol};
 use base_mempool::{Field, Op, Predicate as PoolPredicate, StorageSlot, Subject};
 
-use crate::{CheckError, CheckFinal};
+use crate::{CheckError, CheckFinal, CheckNotNow};
 
 sol! {
     /// One predicate as the sender signs it (EIP-712); unused fields are zero.
@@ -119,16 +119,6 @@ pub enum ValidityError {
     /// The tightest block-number upper bound is before the block being built.
     #[error("block-number predicate {index} has already passed")]
     Expired {
-        /// Position of the predicate.
-        index: usize,
-    },
-    /// The tightest block-number upper bound is further after the block being built than
-    /// [`Validity::MAX_EXPIRY_SECS`] of blocks.
-    #[error(
-        "block-number predicate {index} expires more than {} seconds ahead",
-        Validity::MAX_EXPIRY_SECS
-    )]
-    ExpiryTooFar {
         /// Position of the predicate.
         index: usize,
     },
@@ -264,7 +254,8 @@ impl Validity {
     /// built, nor more than [`Self::MAX_EXPIRY_SECS`] of blocks at `block_interval_ms` after it.
     /// A transaction without predicates passes.
     ///
-    /// A bound that fails any of these is [`CheckFinal`].
+    /// A missing or passed bound is [`CheckFinal`]. A bound too far ahead is [`CheckNotNow`]: a
+    /// later head accepts the same bytes.
     pub fn check_expiry(&self, next_block: u64, block_interval_ms: u64) -> Result<(), CheckError> {
         if self.predicates.is_empty() {
             return Ok(());
@@ -287,7 +278,7 @@ impl Validity {
         }
         let blocks = (Self::MAX_EXPIRY_SECS * 1_000).div_ceil(block_interval_ms);
         if last > U256::from(next_block.saturating_add(blocks)) {
-            return Err(CheckFinal::Validity(ValidityError::ExpiryTooFar { index }).into());
+            return Err(CheckNotNow::ExpiryTooFar { index }.into());
         }
         Ok(())
     }

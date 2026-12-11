@@ -346,7 +346,7 @@ impl Check {
         let nonce_free = tx.nonce_key == TxBaseConstants::NONCE_KEY_MAX;
         // The including block is never earlier than the head.
         if nonce_free && signed.validate_nonce_free_horizon(head.timestamp_ms()).is_err() {
-            return Err(CheckNotNow::NonceFreeExpiryTooFar.into());
+            return Err(CheckNotNow::NonceFreeWindowTooFar.into());
         }
         let sender = shaped.sender;
         let intrinsic = IntrinsicGas::compute(signed, sender);
@@ -417,11 +417,9 @@ impl Check {
     }
 
     /// The gas rules every type shares, on `gas`, the most gas the transaction reserves in a
-    /// block, and `tip`, its tip per gas.
+    /// block, and `tip`, its tip per gas. The final rules run first, so a transaction no head
+    /// accepts is refused for good.
     fn check_gas(&self, head: &Head, gas: u64, tip: u128) -> Result<(), CheckError> {
-        if gas > head.gas_limit() {
-            return Err(CheckNotNow::GasAboveBlockLimit { gas, limit: head.gas_limit() }.into());
-        }
         if head.has(BaseFeature::TransactionGasLimitCap) && gas > eip7825::TX_GAS_LIMIT_CAP {
             return Err(CheckFinal::GasAboveTxCap { gas, cap: eip7825::TX_GAS_LIMIT_CAP }.into());
         }
@@ -432,6 +430,9 @@ impl Check {
         }
         if tip < self.config.min_priority_fee {
             return Err(CheckFinal::PriorityFeeBelowMinimum.into());
+        }
+        if gas > head.gas_limit() {
+            return Err(CheckNotNow::GasAboveBlockLimit { gas, limit: head.gas_limit() }.into());
         }
         Ok(())
     }

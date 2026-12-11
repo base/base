@@ -19,13 +19,15 @@ pub struct PoolJournal;
 
 impl PoolJournal {
     /// Journals what one pool input did. `arrived` says the transaction it added is new rather
-    /// than back from a recheck; a new one is journaled pending or queued, as it was filed.
+    /// than back from a recheck. A new one is journaled pending or queued, as it was filed. One
+    /// back from a recheck gets no new entry event, even when a reorg revives it after a block
+    /// had dropped it.
     pub fn record(fx: &Effects<PooledTx>, arrived: bool) {
         let Some(writer) = GlobalTransactionEventWriter::get() else {
             return;
         };
-        let new = fx.added.as_ref().filter(|_| arrived).map(|tx| tx.hash());
-        if let Some(hash) = new {
+        let added = fx.added.as_ref().map(|tx| tx.hash());
+        if let Some(hash) = added.filter(|_| arrived) {
             let event = if fx.moved.contains(&(hash, Status::Ready)) {
                 TransactionEventType::Pending
             } else {
@@ -34,7 +36,9 @@ impl PoolJournal {
             Self::emit(writer, hash, event, None);
         }
         for (hash, status) in &fx.moved {
-            if Some(*hash) == new {
+            // A transaction back from a recheck is not journaled moving, even when it really
+            // went from Queued to Pending, so the journal does not show that change.
+            if Some(*hash) == added {
                 continue;
             }
             let event = match status {

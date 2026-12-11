@@ -8,7 +8,8 @@ use std::{
 };
 
 use alloy_primitives::{TxHash, keccak256};
-use base_mempool_actor::{Mempool, MempoolMode, Verdict};
+use base_mempool::NotNow;
+use base_mempool_actor::{Mempool, MempoolMode, NotNowReason, Verdict};
 use base_mempool_check::ValiditySignatureMode;
 use base_observability_events::{
     TransactionEventProducer, TransactionEventType, transaction_event,
@@ -170,9 +171,12 @@ impl BuilderApiServer for BuilderApiImpl {
             }
         };
         // A transaction's JSON is longer than its raw bytes, so this page holds every
-        // transaction the JSON bound below can take.
-        let head = mempool.head().id().number;
+        // transaction the JSON bound below can take. The JSON length depends on the predicates
+        // too, so only the encoding measures it.
         let (records, mut next) = mempool.page(after, MAX_MESSAGE_BYTES);
+        // Read after the page: the pool admits at a head only once it is there, so every
+        // transaction in the page was admitted at this head or before.
+        let head = mempool.head().id().number;
         let (mut txs, mut bytes) = (Vec::with_capacity(records.len()), 0);
         for (taken, record) in records.iter().enumerate() {
             let tx = ValidatedTransaction::from(&*record.tx);
@@ -218,6 +222,13 @@ impl BuilderApiImpl {
         for ((index, tx_hash, encoded_len), verdict) in admitted.into_iter().zip(verdicts) {
             match &verdict {
                 Verdict::Held => Self::accepted(tx_hash, encoded_len),
+                // A full pool refuses most inserts, and the count alone tells it is full: the
+                // journal skips these.
+                Verdict::NotNow(NotNowReason::Pool(
+                    NotNow::PoolFull { .. } | NotNow::AccountFull,
+                )) => {
+                    BuilderApiMetrics::txs_rejected(verdict.label()).increment(1);
+                }
                 Verdict::NotNow(why) => {
                     Self::rejected(tx_hash, encoded_len, "mempool_not_now", why);
                 }

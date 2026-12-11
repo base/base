@@ -155,7 +155,7 @@ impl Lane {
     /// Whether a transaction with `nonce` at position `index` follows `next`, the lane's next
     /// nonce in state, without a gap.
     pub fn in_order(next: Option<u64>, index: usize, nonce: u64) -> bool {
-        next.is_none_or(|next| nonce == next + index as u64)
+        next.is_none_or(|next| next.checked_add(index as u64) == Some(nonce))
     }
 }
 

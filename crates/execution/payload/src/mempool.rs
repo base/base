@@ -10,12 +10,12 @@ use std::{
 
 use alloy_consensus::{Transaction, transaction::Recovered};
 use alloy_evm::{
-    Evm as AlloyEvm,
+    Evm as AlloyEvm, InvalidTxError,
     block::{CommitChanges, TxResult},
 };
 use alloy_primitives::{Address, B256, U256, map::HashMap};
 use base_common_chains::{BaseFeature, Upgrades};
-use base_common_consensus::{BasePooledTransaction, CoinbaseTip, DepositReceiptExt};
+use base_common_consensus::{BasePooledTransaction, CoinbaseTip, DepositReceiptExt, Predeploys};
 use base_common_evm::{BaseSpecId, BaseTime, L1BlockInfo, MeteredGas};
 use base_common_flz::tx_estimated_size_fjord_bytes;
 use base_execution_base_tx::{IntrinsicGas, TxBaseGasSchedule};
@@ -30,7 +30,7 @@ use reth_payload_builder_primitives::PayloadBuilderError;
 use reth_payload_primitives::BuildNextEnv;
 use reth_primitives_traits::{HeaderTy, TxTy, WithEncoded};
 use revm::{
-    context::Block,
+    context::{Block, result::InvalidTransaction},
     database::TransitionState,
     state::{AccountInfo, EvmState},
 };
@@ -173,10 +173,38 @@ impl<'a> MempoolSelection<'a> {
         }
     }
 
-    /// Whether the block wrote the balance or the nonce of `address` so far.
-    pub fn wrote(&self, address: Address) -> bool {
-        self.by_key.contains_key(&Key::Balance(address))
-            || self.by_key.contains_key(&Key::Nonce(address))
+    /// Whether a write of the block so far explains why the EVM failed a transaction the check
+    /// passed at the parent. A lack of funds is explained by a write to the balance of its sender
+    /// or payer, or to the L1 fee parameters. A nonce too low or too high is explained by a write
+    /// to its sender's nonce. No write explains any other failure. A Base transaction's nonce
+    /// failures reach the build as text, so none of them is explained.
+    pub fn explains_evm_failure(
+        &self,
+        error: &dyn InvalidTxError,
+        sender: Address,
+        payer: Address,
+    ) -> bool {
+        let wrote = |key| self.by_key.contains_key(&key);
+        let l1_fee =
+            |slot| wrote(Key::Storage(StorageSlot { address: Predeploys::L1_BLOCK_INFO, slot }));
+        match error.as_invalid_tx_err() {
+            Some(InvalidTransaction::LackOfFundForMaxFee { .. }) => {
+                wrote(Key::Balance(sender))
+                    || wrote(Key::Balance(payer))
+                    || [
+                        L1BlockInfo::L1_BASE_FEE_SLOT,
+                        L1BlockInfo::ECOTONE_L1_BLOB_BASE_FEE_SLOT,
+                        L1BlockInfo::ECOTONE_L1_FEE_SCALARS_SLOT,
+                        L1BlockInfo::OPERATOR_FEE_SCALARS_SLOT,
+                    ]
+                    .into_iter()
+                    .any(l1_fee)
+            }
+            Some(
+                InvalidTransaction::NonceTooLow { .. } | InvalidTransaction::NonceTooHigh { .. },
+            ) => wrote(Key::Nonce(sender)),
+            _ => false,
+        }
     }
 
     /// Whether every condition in `conditions`, each with its truth at the parent, holds on the
@@ -254,9 +282,10 @@ where
     /// be in it.
     ///
     /// A skipped transaction takes the rest of its lane with it. One whose condition a write of
-    /// this block falsified is skipped silently, or reported as a false wake if it was woken; one
-    /// the EVM rejects, Ready or woken, leaves the pool. The build reports both to the pool once,
-    /// before it returns, so the pool files the report at this parent.
+    /// this block falsified is skipped silently, or reported as a false wake if it was woken. One
+    /// the EVM fails, Ready or woken, is skipped if a write of this block explains the failure,
+    /// and rejected otherwise. The build sends its false wakes and rejections to the pool in one
+    /// report, before it returns, so the pool files the report at this parent.
     ///
     /// Returns `Ok(Some(()))` if the job was cancelled.
     #[instrument(skip_all, fields(phase = "mempool_txs"))]
@@ -538,17 +567,21 @@ where
                     error,
                     ..
                 })) => {
-                    // The check passed it at the parent: an earlier write of the block explains
-                    // the rejection, or the check and the EVM disagree. Either way it leaves the
-                    // pool, so no build tries it again; its sender can send it again.
-                    let block_wrote =
-                        selection.wrote(pooled.sender()) || selection.wrote(pooled.payer());
-                    if block_wrote {
-                        trace!(target: "payload_builder", tx_hash = %tx_hash, %error, "rejecting a transaction the EVM rejected after a write of its block");
+                    // The check passed it at the parent. When a write of the block explains the
+                    // failure, it is skipped: the next head funds it again or consumes it.
+                    // Otherwise the check and the EVM disagree, and it is rejected so no build
+                    // tries it again.
+                    let explained = selection.explains_evm_failure(
+                        error.as_ref(),
+                        pooled.sender(),
+                        pooled.payer(),
+                    );
+                    if explained {
+                        trace!(target: "payload_builder", tx_hash = %tx_hash, %error, "skipping a transaction the EVM failed after a write of its block");
                     } else {
-                        warn!(target: "payload_builder", tx_hash = %tx_hash, %error, "rejecting a transaction the EVM rejected although the mempool check passed it");
+                        warn!(target: "payload_builder", tx_hash = %tx_hash, %error, "rejecting a transaction the EVM failed although the mempool check passed it");
                     }
-                    BuilderMetrics::mempool_evm_rejections_total(if block_wrote {
+                    BuilderMetrics::mempool_evm_rejections_total(if explained {
                         "true"
                     } else {
                         "false"
@@ -556,7 +589,11 @@ where
                     .increment(1);
                     skip(
                         &mut selection,
-                        Some(("invalid_transaction", "transaction failed EVM validation", true)),
+                        Some((
+                            "invalid_transaction",
+                            "transaction failed EVM validation",
+                            !explained,
+                        )),
                     );
                     continue;
                 }

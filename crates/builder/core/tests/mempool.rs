@@ -832,49 +832,43 @@ async fn once_on_a_transaction_over_a_payload_gas_limit_waits_for_room() -> eyre
     Ok(())
 }
 
-/// A transaction whose nonce a deposit of the same block used fails, with the rest of its lane
-/// skipped in that block; the next one of its lane joins the next block. The build's report
-/// removes it at the build's parent, before the node imports the block that consumed its
-/// nonce.
+/// A transaction the EVM refuses after a write of its block stays pooled: a deposit of the same
+/// block drains its sender, so the build skips it, and once the sender is funded again it joins
+/// a block.
 #[tokio::test]
-async fn once_on_a_transaction_the_evm_refuses_leaves_the_pool() -> eyre::Result<()> {
-    let (instance, mempool, _) = instance(MempoolFlag::On).await?;
+async fn once_on_a_transaction_a_write_of_its_block_makes_the_evm_refuse_stays_pooled()
+-> eyre::Result<()> {
+    let node = node_config_with_chain_spec(chain_spec_with_upgrade(BaseUpgrade::Everest));
+    let (instance, mempool, _) =
+        instance_with(MempoolFlag::On, node, BuilderApiExtensionConfig::default()).await?;
     let driver = instance.driver().await?;
+    let chain_id = driver.provider().get_chain_id().await?;
     let signer = &driver.fund_accounts(1, ONE_ETH).await?[0];
-    let nonce = driver.provider().get_transaction_count(signer.address()).await?;
-    let used = driver.create_transaction().with_signer(signer).with_nonce(nonce).build().await;
-    let next = driver.create_transaction().with_signer(signer).with_nonce(nonce + 1).build().await;
-    let hashes = submit(&driver, vec![(&used, Vec::new()), (&next, Vec::new())]).await?;
+    // A nonce channel, so the deposit's use of the account nonce leaves it valid.
+    let tx = base_tx(signer, chain_id, U256::from(1), 0, 0)?;
+    let hashes = submit(&driver, vec![(&tx, Vec::new())]).await?;
 
-    let deposit = TxDeposit {
+    let drain = TxDeposit {
         source_hash: B256::random(),
         from: signer.address(),
         to: TxKind::Call(Address::random()),
         mint: 0,
-        value: U256::ZERO,
+        value: U256::from(ONE_ETH),
         gas_limit: 100_000,
         is_system_transaction: false,
         input: Bytes::new(),
     };
-    let deposit =
-        sign_base_tx(&PrivateKeySigner::random(), BaseTypedTransaction::Deposit(deposit))?;
-    // Seen gone while the node's head is still the parent: the block is not imported yet, so
-    // only the build's report can have removed it.
-    let parent = driver.provider().get_block_number().await?;
-    let (pool, provider, refused) = (mempool.clone(), driver.provider().clone(), hashes[0]);
-    let removal = tokio::spawn(async move {
-        while pool.get(&refused).is_some() {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-        provider.get_block_number().await
-    });
-    let block = driver.build_new_block_with_txs(vec![deposit.encoded_2718().into()]).await?;
-    assert!(included(&block, &hashes).is_empty(), "the deposit used the nonce");
-    assert_eq!(removal.await??, parent, "removed by the build's report, before the import");
+    let drain = sign_base_tx(&PrivateKeySigner::random(), BaseTypedTransaction::Deposit(drain))?;
+    let block = driver.build_new_block_with_txs(vec![drain.encoded_2718().into()]).await?;
+    assert!(included(&block, &hashes).is_empty(), "the deposit drained its sender");
+    let id = BlockNumHash::new(block.header.number, block.header.hash);
+    assert!(reaches(&mempool, id).await);
+    let record = mempool.get(&hashes[0]).expect("the pool keeps it");
+    assert_eq!(record.status, Status::Parked, "its sender cannot pay");
 
+    driver.fund(signer.address(), ONE_ETH).await?;
     let block = driver.build_new_block().await?;
-    assert_eq!(included(&block, &hashes), [hashes[1]]);
-    assert!(mempool.get(&hashes[0]).is_none(), "the pool dropped the transaction");
+    assert_eq!(included(&block, &hashes), hashes);
     Ok(())
 }
 
