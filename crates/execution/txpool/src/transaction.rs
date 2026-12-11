@@ -554,6 +554,28 @@ pub trait BasePooledTx: PoolTransaction + DataAvailabilitySized {
     /// reject them for insufficient funds.
     fn set_l1_operator_fee_reservation(&mut self, fee: U256);
 
+    /// Returns the upfront fee and value obligation charged directly to the sender before
+    /// execution, subject to protocol sponsorship semantics.
+    ///
+    /// For a classified Base transaction, this is the payer's maximum fee charge when self-paid
+    /// (`class.payer == class.sender`) and zero when sponsored (`class.payer != class.sender`),
+    /// excluding any declared coinbase tip (which is accounted separately for tip backing).
+    /// For standard transaction types, this is [`PoolTransaction::cost`].
+    fn sender_fee_cost(&self) -> U256 {
+        self.limit_class().map_or_else(
+            || {
+                if self.as_base_tx().is_some_and(|signed| {
+                    signed.tx().payer.is_some_and(|payer| payer != self.sender())
+                }) {
+                    U256::ZERO
+                } else {
+                    *self.cost()
+                }
+            },
+            |class| if class.payer == class.sender { class.max_cost } else { U256::ZERO },
+        )
+    }
+
     /// Returns the compiled conditions used for pool and builder enforcement.
     ///
     /// Implementations must supply their ingested metadata, or explicitly return
