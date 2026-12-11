@@ -52,4 +52,10 @@ pub enum CryptoError {
         /// Conflicting slice length supplied.
         actual: usize,
     },
+    /// Scope (such as an unknown chain identifier) has no configured cryptographic policy.
+    #[error("unknown cryptographic policy scope")]
+    UnknownScope,
+    /// Signature scheme is not permitted under the active rollout policy for this scope.
+    #[error("signature scheme not active under rollout policy: 0x{0:02x}")]
+    SchemeNotActive(u8),
 }
