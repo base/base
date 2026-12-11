@@ -42,5 +42,16 @@ pub use rows::{RowBuilder, SegmentBuilder, SegmentRows, SegmentTail};
 mod metrics;
 pub use metrics::ExowareMetrics;
 
+mod store;
+pub use store::{
+    ArchiveStore, DEFAULT_NAMESPACE, DEFAULT_STORE_TIMEOUT, ExowareSession, ExowareStore,
+    GET_MANY_BATCH, StoreSession,
+};
+
+mod archive;
+pub use archive::{
+    DEFAULT_PRUNE_GRACE_SEGMENTS, ExowareArchive, HighestMarker, PRUNE_CAPTURE, ProvisionOutcome,
+};
+
 #[cfg(test)]
 pub mod test_utils;
