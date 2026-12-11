@@ -11,27 +11,46 @@ use crate::DocsError;
 pub struct DocPath(String);
 
 impl DocPath {
-    /// Parses a page path, a `.md` path, or a full docs URL on `base`'s host.
+    /// Parses a page path, a `.md` path, or a full docs URL on `base`'s origin.
     ///
     /// Fragments and query strings are dropped, and `/` or `/index` select the home page.
     pub fn parse(input: &str, base: &Url) -> Result<Self, DocsError> {
         let invalid = |reason| DocsError::InvalidPath { input: input.to_owned(), reason };
         let trimmed = input.trim();
         let host = base.host_str().unwrap_or_default();
-        let raw = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        if trimmed.contains('\\') || trimmed.bytes().any(|byte| byte.is_ascii_control()) {
+            return Err(invalid("backslashes and control characters are not allowed"));
+        }
+        let raw = if let Some(authority_and_path) =
+            trimmed.strip_prefix("https://").or_else(|| trimmed.strip_prefix("http://"))
+        {
             let url = Url::parse(trimmed).map_err(|_| invalid("not a valid URL"))?;
-            if url.host_str() != Some(host) {
+            if url.origin() != base.origin() {
                 return Err(invalid("URL is not on the docs site"));
             }
-            url.path().to_owned()
+            // Validate the original path, before the URL parser normalizes dot segments.
+            &authority_and_path
+                [authority_and_path.find(['/', '?', '#']).unwrap_or(authority_and_path.len())..]
         } else {
-            trimmed.strip_prefix(host).unwrap_or(trimmed).to_owned()
+            trimmed
+                .strip_prefix(host)
+                .filter(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#']))
+                .unwrap_or(trimmed)
         };
         let raw = raw.split(['#', '?']).next().unwrap_or_default();
+        if raw.starts_with("//") {
+            return Err(invalid("authority-relative paths are not allowed"));
+        }
         let raw = raw.strip_suffix(".mdx").or_else(|| raw.strip_suffix(".md")).unwrap_or(raw);
         let segments: Vec<&str> = raw.split('/').filter(|segment| !segment.is_empty()).collect();
-        if segments.iter().any(|segment| matches!(*segment, "." | "..")) {
-            return Err(invalid("relative path segments are not allowed"));
+        for segment in &segments {
+            let encoded = segment.to_ascii_lowercase();
+            if encoded.contains("%2f") || encoded.contains("%5c") {
+                return Err(invalid("encoded path separators are not allowed"));
+            }
+            if matches!(encoded.as_str(), "." | ".." | "%2e" | ".%2e" | "%2e." | "%2e%2e") {
+                return Err(invalid("relative path segments are not allowed"));
+            }
         }
         if segments.is_empty() || segments == ["index"] {
             return Ok(Self("/".to_owned()));
@@ -46,17 +65,22 @@ impl DocPath {
 
     /// Returns the page's web URL.
     pub fn page_url(&self, base: &Url) -> Url {
-        base.join(self.0.trim_start_matches('/')).unwrap_or_else(|_| base.clone())
+        Self::build_url(base, &self.0)
     }
 
     /// Returns the URL that serves the page as markdown.
     pub fn markdown_url(&self, base: &Url) -> Url {
-        let file = if self.0 == "/" {
-            "index.md".to_owned()
-        } else {
-            format!("{}.md", self.0.trim_start_matches('/'))
-        };
-        base.join(&file).unwrap_or_else(|_| base.clone())
+        let file = if self.0 == "/" { "/index.md".to_owned() } else { format!("{}.md", self.0) };
+        Self::build_url(base, &file)
+    }
+
+    fn build_url(base: &Url, path: &str) -> Url {
+        // Set only the path: never let user input participate in scheme/authority parsing.
+        let mut url = base.clone();
+        url.set_path(&format!("{}{path}", base.path().trim_end_matches('/')));
+        url.set_query(None);
+        url.set_fragment(None);
+        url
     }
 }
 
@@ -95,8 +119,40 @@ mod tests {
     #[rstest]
     #[case("https://example.com/get-started/base")]
     #[case("/get-started/../secrets")]
+    #[case("//evil.com/x")]
+    #[case(r"/a\b")]
+    #[case(r"\\evil.com\x")]
+    #[case("/a%2fb")]
+    #[case("/a%2Fb")]
+    #[case("/a%5Cb")]
+    #[case("/%2e./x")]
+    #[case("/a/%2E%2E/x")]
+    #[case("https://docs.base.org/a/../b")]
+    #[case("http://docs.base.org/x")]
+    #[case("https://docs.base.org:99/x")]
     fn rejects_non_docs_paths(#[case] input: &str) {
         assert!(matches!(DocPath::parse(input, &base()), Err(DocsError::InvalidPath { .. })));
+    }
+
+    #[rstest]
+    #[case("/http:x", "/ref/http:x")]
+    #[case("/javascript:example", "/ref/javascript:example")]
+    #[case("/a?query=https://example.com/#fragment", "/ref/a")]
+    #[case("/a#section?query", "/ref/a")]
+    #[case("/a%3Fb%23c", "/ref/a%3Fb%23c")]
+    #[case("/café/東京", "/ref/caf%C3%A9/%E6%9D%B1%E4%BA%AC")]
+    fn keeps_both_urls_on_the_configured_origin(#[case] input: &str, #[case] expected: &str) {
+        let base = Url::parse("https://docs.base.org:8443/ref/").unwrap();
+        let path = DocPath::parse(input, &base).unwrap();
+        let page = path.page_url(&base);
+        let markdown = path.markdown_url(&base);
+        for url in [&page, &markdown] {
+            assert_eq!(url.origin(), base.origin());
+            assert_eq!(url.query(), None);
+            assert_eq!(url.fragment(), None);
+        }
+        assert_eq!(page.path(), expected);
+        assert_eq!(markdown.path(), format!("{expected}.md"));
     }
 
     #[test]

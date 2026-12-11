@@ -30,9 +30,9 @@ impl SearchHit {
 
     /// Parses one MCP search result: `Title:`, `Link:`, and `Page:` lines then `Content:`.
     ///
-    /// The MCP title is the matching heading. It becomes the hit's `section` when `titles`
-    /// gives the page a different title.
-    pub fn from_mcp_text(text: &str, base: &Url, titles: &PageTitles) -> Option<Self> {
+    /// The MCP title is the matching heading. It becomes the hit's `section` when
+    /// title enrichment finds a different title for the page.
+    pub fn from_mcp_text(text: &str, base: &Url) -> Option<Self> {
         let (mut title, mut link, mut page) = (None, None, None);
         let mut content = String::new();
         let mut lines = text.lines();
@@ -56,15 +56,9 @@ impl SearchHit {
         let url = link?;
         let heading = title.filter(|title| !title.is_empty())?;
         let path = DocPath::parse(page.unwrap_or(url), base).ok()?.to_string();
-        let (title, section) = match titles.get(&path) {
-            Some(page_title) if !page_title.eq_ignore_ascii_case(heading) => {
-                (page_title.to_owned(), Some(heading.to_owned()))
-            }
-            _ => (heading.to_owned(), None),
-        };
         Some(Self {
-            title,
-            section,
+            title: heading.to_owned(),
+            section: None,
             path,
             url: url.to_owned(),
             snippet: Self::snippet(&content, heading),
@@ -173,32 +167,11 @@ pub struct SearchResults {
 }
 
 impl SearchResults {
-    /// Parses a JSON-RPC `tools/call` response, sent either as JSON or as server-sent events.
+    /// Parses a JSON-RPC `tools/call` response into hits.
     ///
-    /// Page titles come from `titles`. Hits on the same page are merged into one result
-    /// at the best rank, keeping the first hit that has a snippet.
-    pub fn from_mcp_body(
-        query: &str,
-        body: &str,
-        base: &Url,
-        titles: &PageTitles,
-    ) -> Result<Self, String> {
-        let payload = if body.trim_start().starts_with('{') {
-            body.to_owned()
-        } else {
-            let mut data = String::new();
-            for line in body.lines() {
-                if let Some(chunk) = line.strip_prefix("data:") {
-                    data.push_str(chunk.trim_start());
-                    data.push('\n');
-                } else if line.is_empty() && !data.is_empty() {
-                    break;
-                }
-            }
-            data
-        };
-        let response: Value = serde_json::from_str(&payload)
-            .map_err(|error| format!("invalid JSON-RPC body: {error}"))?;
+    /// Hits on the same page are merged into one result at the best rank, keeping the
+    /// first hit that has a snippet.
+    pub fn from_mcp_response(query: &str, response: &Value, base: &Url) -> Result<Self, String> {
         if let Some(error) = response.get("error") {
             let message = error.get("message").and_then(Value::as_str).unwrap_or("unknown error");
             return Err(format!("search failed: {message}"));
@@ -214,7 +187,7 @@ impl SearchResults {
             return Err(format!("search failed: {}", texts.collect::<Vec<_>>().join(" ")));
         }
         let mut results: Vec<SearchHit> = Vec::new();
-        for hit in texts.filter_map(|text| SearchHit::from_mcp_text(text, base, titles)) {
+        for hit in texts.filter_map(|text| SearchHit::from_mcp_text(text, base)) {
             match results.iter_mut().find(|seen| seen.path == hit.path) {
                 Some(seen) if seen.snippet.is_empty() && !hit.snippet.is_empty() => *seen = hit,
                 Some(_) => {}
@@ -222,6 +195,19 @@ impl SearchResults {
             }
         }
         Ok(Self { query: query.to_owned(), results })
+    }
+
+    /// Replaces matching headings with page titles when they differ, retaining the heading
+    /// as the section name.
+    pub fn enrich_titles(&mut self, titles: &PageTitles) {
+        for hit in &mut self.results {
+            if let Some(title) = titles.get(&hit.path)
+                && hit.section.is_none()
+                && !title.eq_ignore_ascii_case(&hit.title)
+            {
+                hit.section = Some(std::mem::replace(&mut hit.title, title.to_owned()));
+            }
+        }
     }
 
     /// Formats the results as markdown, with the command that reads each page.
@@ -263,10 +249,7 @@ impl SearchResults {
 mod tests {
     use super::*;
 
-    const SSE_BODY: &str = r#"event: message
-data: {"result":{"content":[{"type":"text","text":"Title: Migrate From Flashblocks\nLink: https://docs.base.org/upgrades/denim/migrate-from-flashblocks\nPage: upgrades/denim/migrate-from-flashblocks\nContent: ## Summary\n\nUse this guide if your application consumed **Flashblocks**. See [200ms blocks](/upgrades/denim/200ms-blocks)."},{"type":"text","text":"Title: Base Mainnet\nLink: https://docs.base.org/base-chain/network-information/configuration-changelog#base-mainnet\nPage: base-chain/network-information/configuration-changelog\nContent: ## Base Mainnet\n\n| Date | Change |\n| --- | --- |"}]},"jsonrpc":"2.0","id":1}
-
-"#;
+    const HITS_BODY: &str = r#"{"result":{"content":[{"type":"text","text":"Title: Migrate From Flashblocks\nLink: https://docs.base.org/upgrades/denim/migrate-from-flashblocks\nPage: upgrades/denim/migrate-from-flashblocks\nContent: ## Summary\n\nUse this guide if your application consumed **Flashblocks**. See [200ms blocks](/upgrades/denim/200ms-blocks)."},{"type":"text","text":"Title: Base Mainnet\nLink: https://docs.base.org/base-chain/network-information/configuration-changelog#base-mainnet\nPage: base-chain/network-information/configuration-changelog\nContent: ## Base Mainnet\n\n| Date | Change |\n| --- | --- |"}]},"jsonrpc":"2.0","id":1}"#;
 
     /// Three hits on one page (the first without prose) and one on another page whose
     /// content holds several accordions.
@@ -282,11 +265,13 @@ data: {"result":{"content":[{"type":"text","text":"Title: Migrate From Flashbloc
         PageTitles::parse(LLMS_TXT, &base())
     }
 
+    fn parse(query: &str, body: &str) -> Result<SearchResults, String> {
+        SearchResults::from_mcp_response(query, &serde_json::from_str(body).unwrap(), &base())
+    }
+
     #[test]
-    fn parses_event_stream_results() {
-        let results =
-            SearchResults::from_mcp_body("flashblocks", SSE_BODY, &base(), &PageTitles::default())
-                .unwrap();
+    fn parses_results() {
+        let results = parse("flashblocks", HITS_BODY).unwrap();
 
         assert_eq!(
             results.results,
@@ -312,8 +297,8 @@ data: {"result":{"content":[{"type":"text","text":"Title: Migrate From Flashbloc
 
     #[test]
     fn titles_hits_by_page_and_merges_hits_on_one_page() {
-        let results =
-            SearchResults::from_mcp_body("blocks", SECTION_BODY, &base(), &titles()).unwrap();
+        let mut results = parse("blocks", SECTION_BODY).unwrap();
+        results.enrich_titles(&titles());
 
         assert_eq!(
             results.results,
@@ -339,32 +324,23 @@ data: {"result":{"content":[{"type":"text","text":"Title: Migrate From Flashbloc
 
     #[test]
     fn falls_back_to_the_mcp_title_for_unlisted_pages() {
-        let results = SearchResults::from_mcp_body("q", SSE_BODY, &base(), &titles()).unwrap();
+        let mut results = parse("q", HITS_BODY).unwrap();
+        results.enrich_titles(&titles());
 
         assert_eq!(results.results[0].title, "Migrate From Flashblocks");
         assert_eq!(results.results[0].section, None);
     }
 
     #[test]
-    fn parses_plain_json_and_reports_errors() {
-        let none = PageTitles::default();
+    fn accepts_empty_results_and_reports_errors() {
         let empty = r#"{"jsonrpc":"2.0","id":1,"result":{"content":[]}}"#;
-        assert!(
-            SearchResults::from_mcp_body("q", empty, &base(), &none).unwrap().results.is_empty()
-        );
+        assert!(parse("q", empty).unwrap().results.is_empty());
 
         let failed = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"bad query"}}"#;
-        assert_eq!(
-            SearchResults::from_mcp_body("q", failed, &base(), &none).unwrap_err(),
-            "search failed: bad query"
-        );
+        assert_eq!(parse("q", failed).unwrap_err(), "search failed: bad query");
 
         let tool_error = r#"{"jsonrpc":"2.0","id":1,"result":{"isError":true,"content":[{"type":"text","text":"index offline"}]}}"#;
-        assert_eq!(
-            SearchResults::from_mcp_body("q", tool_error, &base(), &none).unwrap_err(),
-            "search failed: index offline"
-        );
-        assert!(SearchResults::from_mcp_body("q", "<html>", &base(), &none).is_err());
+        assert_eq!(parse("q", tool_error).unwrap_err(), "search failed: index offline");
     }
 
     #[test]
@@ -405,14 +381,14 @@ data: {"result":{"content":[{"type":"text","text":"Title: Migrate From Flashbloc
 
     #[test]
     fn formats_markdown_with_sections_and_read_commands() {
-        let results =
-            SearchResults::from_mcp_body("flash*blocks", SSE_BODY, &base(), &titles()).unwrap();
+        let results = parse("flash*blocks", HITS_BODY).unwrap();
         let markdown = results.to_markdown();
 
         assert!(markdown.starts_with("# Search results for \"flash\\*blocks\"\n\n1. **Migrate From Flashblocks**  \n   `base docs /upgrades/denim/migrate-from-flashblocks`  \n   Use this guide"));
         assert!(markdown.ends_with("2. **Base Mainnet**  \n   `base docs /base-chain/network-information/configuration-changelog`\n"));
 
-        let sections = SearchResults::from_mcp_body("q", SECTION_BODY, &base(), &titles()).unwrap();
+        let mut sections = parse("q", SECTION_BODY).unwrap();
+        sections.enrich_titles(&titles());
         assert!(sections.to_markdown().contains(
             "1. **Denim** › Summary  \n   `base docs /upgrades/denim/overview`  \n   Denim moves"
         ));

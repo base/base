@@ -14,7 +14,7 @@ pub enum OutputFormat {
     /// Styled for a terminal, or markdown when piped or run by a coding agent.
     #[default]
     Auto,
-    /// Styled terminal text, even when piped.
+    /// Formatted terminal text; color is only used in a terminal.
     Pretty,
     /// Markdown with no escape codes.
     Md,
@@ -51,7 +51,7 @@ pub enum DisplayMode {
 pub struct Terminal {
     /// Whether stdout is a terminal.
     pub is_tty: bool,
-    /// Whether styled output may use color; false when `NO_COLOR` is set.
+    /// Whether stdout is a terminal and `NO_COLOR` is unset.
     pub color: bool,
     /// The coding agent detected from the environment, if any.
     pub agent: Option<&'static str>,
@@ -85,12 +85,22 @@ impl Terminal {
             .filter(|_| is_tty)
             .map_or(Self::DEFAULT_SIZE, |(columns, rows)| (columns.into(), rows.into()));
         let is_set = |key: &str| env::var_os(key).is_some_and(|value| !value.is_empty());
-        Self { is_tty, color: !is_set("NO_COLOR"), agent: Self::agent_from(is_set), width, height }
+        Self {
+            is_tty,
+            color: Self::color_enabled(is_tty, env::var_os("NO_COLOR").is_some()),
+            agent: Self::agent_from(is_set),
+            width,
+            height,
+        }
     }
 
     /// Returns the first agent variable that `is_set` reports as present.
     pub fn agent_from(is_set: impl Fn(&str) -> bool) -> Option<&'static str> {
         Self::AGENT_ENV_VARS.iter().copied().find(|key| is_set(key))
+    }
+
+    const fn color_enabled(is_tty: bool, no_color: bool) -> bool {
+        is_tty && !no_color
     }
 
     /// Resolves `--format` against where output goes.
@@ -182,6 +192,19 @@ mod tests {
         #[case] expected: DisplayMode,
     ) {
         assert_eq!(terminal(is_tty, agent).display_mode(format), expected);
+    }
+
+    #[rstest]
+    #[case(true, false, true)]
+    #[case(true, true, false)]
+    #[case(false, false, false)]
+    #[case(false, true, false)]
+    fn color_requires_terminal_and_no_override(
+        #[case] is_tty: bool,
+        #[case] no_color: bool,
+        #[case] expected: bool,
+    ) {
+        assert_eq!(Terminal::color_enabled(is_tty, no_color), expected);
     }
 
     #[test]

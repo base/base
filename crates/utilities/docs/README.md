@@ -17,12 +17,13 @@ base docs search "gas fees" --format json
 - In a terminal, markdown is rendered with styled headings, lists, block quotes, code blocks,
   tables, and links, wrapped to the terminal width (at most 100 columns). Output taller than the
   screen opens `$PAGER` (default `less`, with `LESS=FRX` unless `LESS` is set). `NO_COLOR` turns
-  styling off; `--no-pager` prints straight to stdout.
+  color off; `--no-pager` prints straight to stdout.
 - When stdout is not a terminal, or a coding agent is detected from its environment variables
   (`CLAUDECODE`, `CODEX_SANDBOX`, `CURSOR_AGENT`, `GEMINI_CLI`, `AI_AGENT`, and others), it prints
   plain markdown with no escape codes and no pager.
 
-`--format pretty|md|json` forces a format. JSON fields are stable:
+`--format pretty|md|json` forces a format. Pretty keeps its layout when redirected, but never
+adds color outside a terminal. JSON fields are stable:
 
 - `base docs search`: `{ "query", "results": [{ "title", "section", "path", "url", "snippet" }] }`.
   `title` is the page title, `section` the matching heading (or `null`), and each page appears
@@ -39,7 +40,8 @@ Nothing is bundled. The command reads the live site and only touches the network
 
 - search calls the `search_base_documentation` tool on the docs MCP server
   (`https://docs.base.org/mcp`) with one stateless JSON-RPC request, and fetches `llms.txt`
-  alongside it for page titles (hits keep the search's titles if that fetch fails);
+  alongside it for page titles (hits keep the search's titles if that fetch fails or exceeds
+  two seconds);
 - pages are read as markdown from `https://docs.base.org/<path>.md`, minus the site-wide
   preamble that repeats on every page. Mintlify components (callouts, cards, tabs, accordions)
   arrive as tagged block quotes and are rewritten as plain markdown: the tags are dropped and

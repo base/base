@@ -19,15 +19,19 @@ unicode-width.workspace = true
 pulldown-cmark.workspace = true
 clap = { workspace = true, features = ["derive", "env"] }
 
-# misc
+# HTTP and async
 url.workspace = true
+futures.workspace = true
+eventsource-stream.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "signal", "time"] }
+reqwest = { workspace = true, default-features = true, features = ["stream"] }
+
+# misc
 thiserror = { workspace = true, features = ["std"] }
 serde_json = { workspace = true, features = ["std"] }
 serde = { workspace = true, features = ["derive", "std"] }
-reqwest = { workspace = true, default-features = true }
-tokio = { workspace = true, features = ["macros", "rt", "signal"] }
 
 [dev-dependencies]
 rstest.workspace = true
 httpmock.workspace = true
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt"] }

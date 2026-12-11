@@ -28,26 +28,35 @@ impl Components {
     /// Code fence options that only affect how the site displays a block.
     pub const FENCE_FLAGS: &[&str] = &["lines", "expandable", "wrap", "twoslash"];
 
+    // Bound the stack and the number of passes over each line.
+    const MAX_QUOTE_DEPTH: usize = 32;
+
     /// Rewrites component quotes in `markdown` as plain markdown.
     pub fn flatten(markdown: &str) -> String {
         let lines: Vec<&str> = markdown.lines().collect();
-        let mut flattened = Self::flatten_lines(&lines).join("\n");
+        let mut flattened = Self::flatten_lines(&lines, 0).join("\n");
         flattened.push('\n');
         flattened
     }
 
-    fn flatten_lines(lines: &[&str]) -> Vec<String> {
+    fn flatten_lines(lines: &[&str], depth: usize) -> Vec<String> {
+        if depth == Self::MAX_QUOTE_DEPTH {
+            return lines.iter().map(|line| (*line).to_owned()).collect();
+        }
         let mut out: Vec<String> = Vec::new();
-        let mut fence: Option<String> = None;
+        let mut fence: Option<(u8, usize)> = None;
         // Where the last card ended, so the next card joins its list.
         let mut card_end: Option<usize> = None;
         let mut index = 0;
         while index < lines.len() {
             let line = lines[index];
             let trimmed = line.trim_start();
-            if let Some(marker) = &fence {
-                if trimmed.starts_with(marker.as_str())
-                    && trimmed.trim_end().chars().all(|c| marker.starts_with(c))
+            let marker = trimmed.as_bytes().first().copied().unwrap_or_default();
+            let run = trimmed.bytes().take_while(|&byte| byte == marker).count();
+            if let Some((opening, min_len)) = fence {
+                if marker == opening
+                    && run >= min_len
+                    && trimmed[run..].trim_end_matches([' ', '\t']).is_empty()
                 {
                     fence = None;
                 }
@@ -55,11 +64,12 @@ impl Components {
                 index += 1;
                 continue;
             }
-            if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-                let marker: String =
-                    trimmed.chars().take_while(|c| *c == '`' || *c == '~').collect();
-                out.push(Self::fence_line(line, &marker));
-                fence = Some(marker);
+            if matches!(marker, b'`' | b'~')
+                && run >= 3
+                && (marker == b'~' || !trimmed[run..].contains('`'))
+            {
+                out.push(Self::fence_line(line, &trimmed[..run]));
+                fence = Some((marker, run));
                 index += 1;
                 continue;
             }
@@ -83,9 +93,13 @@ impl Components {
             let Some(first) = inner.iter().position(|line| !line.trim().is_empty()) else {
                 continue;
             };
-            let body = Self::flatten_lines(Self::trim_blank(&inner[first + 1..]));
-            match Self::tag(inner[first].trim()) {
-                Some(ComponentTag::Callout(label)) => {
+            let Some(tag) = Self::tag(inner[first].trim()) else {
+                out.extend(Self::quote(&Self::flatten_lines(&inner, depth + 1)));
+                continue;
+            };
+            let body = Self::flatten_lines(Self::trim_blank(&inner[first + 1..]), depth + 1);
+            match tag {
+                ComponentTag::Callout(label) => {
                     let mut content = body;
                     match content.first_mut() {
                         Some(line) if Self::is_prose(line) => {
@@ -97,7 +111,7 @@ impl Components {
                     }
                     out.extend(Self::quote(&content));
                 }
-                Some(ComponentTag::Card(title)) => {
+                ComponentTag::Card(title) => {
                     if let Some(end) =
                         card_end.filter(|end| out[*end..].iter().all(|line| line.trim().is_empty()))
                     {
@@ -114,12 +128,11 @@ impl Components {
                     }
                     card_end = Some(out.len());
                 }
-                Some(ComponentTag::Titled(title)) => {
+                ComponentTag::Titled(title) => {
                     out.push(format!("**{title}**"));
                     out.push(String::new());
                     out.extend(body);
                 }
-                None => out.extend(Self::quote(&Self::flatten_lines(&inner))),
             }
         }
         out
@@ -203,7 +216,47 @@ impl Components {
 
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
+
     use super::*;
+
+    #[rstest]
+    #[case(8, true)]
+    #[case(32, true)]
+    #[case(33, false)]
+    #[case(4096, false)]
+    fn bounds_nested_quotes_without_losing_text(#[case] depth: usize, #[case] flattens: bool) {
+        let prefix = "> ".repeat(depth);
+        let input = format!("{prefix}[!TIP]\n{prefix}Keep this text.\n{prefix}Keep this too.\n");
+        let expected = if flattens {
+            format!("{prefix}**Tip:** Keep this text.\n{prefix}Keep this too.\n")
+        } else {
+            input.clone()
+        };
+        assert_eq!(Components::flatten(&input), expected);
+    }
+
+    #[rstest]
+    #[case("```", "````", "~~")]
+    #[case("~~~~", "~~~~~", "~~~")]
+    #[case("```", "```", "``` still code")]
+    #[case("~~~~", "~~~~  ", "````")]
+    #[case("~~~", "~~~", "~~~\u{a0}")]
+    fn closes_fences_by_character_and_minimum_length(
+        #[case] open: &str,
+        #[case] close: &str,
+        #[case] not_a_closer: &str,
+    ) {
+        let input = format!(
+            "{open}sh lines\n{not_a_closer}\n> [!TIP] literal\n{close}\n\n> [!TIP]\n> Flatten this.\n"
+        );
+        assert_eq!(
+            Components::flatten(&input),
+            format!(
+                "{open}sh\n{not_a_closer}\n> [!TIP] literal\n{close}\n\n> **Tip:** Flatten this.\n"
+            )
+        );
+    }
 
     #[test]
     fn turns_cards_into_one_list() {
