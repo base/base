@@ -8,7 +8,7 @@ mod base_time;
 pub use base_time::BaseTimeCache;
 
 mod transfer;
-pub use transfer::{CommittedTransferInspector, EthTransfer};
+pub use transfer::{CommittedTransferInspector, EthTransfer, TRANSFER_LOG_MARKER};
 
 mod block;
 mod call;

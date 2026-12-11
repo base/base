@@ -138,3 +138,50 @@ async fn simulation_traces_selfdestruct_transfers() -> eyre::Result<()> {
     assert_eq!(response[0]["hash"], untraced[0]["hash"]);
     Ok(())
 }
+
+/// A Transfer-shaped log that contract code emits from the transfer-log emitter address is a
+/// normal log: it is reported, and it stays in the block header, with and without the flag.
+#[tokio::test]
+async fn simulation_keeps_contract_logs_at_the_emitter_address() -> eyre::Result<()> {
+    let harness = TestHarness::new().await?;
+    let client = harness.rpc_client()?;
+    let (caller, recipient) = (Account::Alice.address(), Account::Charlie.address());
+    let emitter = address!("0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee");
+    let topic = "ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
+    // `LOG3(0, 0, topic, caller, recipient)`, pushing the topics last-first, then `STOP`.
+    let emitter_code =
+        format!("0x7f{:x}7f{:x}7f{topic}60006000a300", recipient.into_word(), caller.into_word());
+
+    let simulate = |trace_transfers: bool| {
+        client.request::<_, Value>(
+            "eth_simulateV1",
+            json!([{
+        "traceTransfers": trace_transfers,
+        "blockStateCalls": [{
+            "stateOverrides": { (emitter.to_string()): { "code": emitter_code } },
+            "calls": [{ "from": caller, "to": emitter, "gas": "0x186a0" }]
+        }]
+    }, "latest"]),
+        )
+    };
+
+    let traced = simulate(true).await?;
+    let untraced = simulate(false).await?;
+
+    let logs = &traced[0]["calls"][0]["logs"];
+    assert_eq!(traced[0]["calls"][0]["status"], "0x1");
+    assert_eq!(logs.as_array().unwrap().len(), 1, "the call moves no ETH, so only its own log");
+    assert_eq!(
+        logs[0]["topics"],
+        json!([format!("0x{topic}"), caller.into_word(), recipient.into_word()])
+    );
+    assert_eq!(logs, &untraced[0]["calls"][0]["logs"]);
+
+    // The contract's log is part of the receipts, so the bloom is not empty, and the header is
+    // the same with and without the flag.
+    assert_ne!(traced[0]["logsBloom"], json!(format!("0x{}", "0".repeat(512))));
+    assert_eq!(traced[0]["logsBloom"], untraced[0]["logsBloom"]);
+    assert_eq!(traced[0]["receiptsRoot"], untraced[0]["receiptsRoot"]);
+    assert_eq!(traced[0]["hash"], untraced[0]["hash"]);
+    Ok(())
+}

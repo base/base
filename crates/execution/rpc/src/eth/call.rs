@@ -39,34 +39,47 @@ use reth_tasks::CancelOnDrop;
 use revm::{
     Database,
     context::Block,
-    context_interface::{Cfg, result::ResultAndState},
+    context_interface::{
+        Cfg,
+        result::{ExecutionResult, ResultAndState},
+    },
 };
 
 use crate::{
     BaseEthApi, BaseEthApiError, CommittedTransferInspector, EthTransfer, eth::RpcNodeCore,
 };
 
-/// Strips the synthetic `traceTransfers` logs from a simulated block's receipts so the block
-/// header does not depend on the flag.
+/// Splits the `traceTransfers` logs of a simulated block between the call results and the header.
 ///
-/// The `eth_simulateV1` spec keeps the transfer logs out of `logsBloom` and `receiptsRoot`; the
-/// per-call results still report them, but the header — and therefore the block hash — must be
-/// the same with and without `traceTransfers`.
-fn exclude_transfer_logs_from_header(
+/// [`CommittedTransferInspector`] journals the transfer logs in a marked form. The `eth_simulateV1`
+/// spec reports them in the per-call results but keeps them out of `logsBloom` and
+/// `receiptsRoot`, so the header — and therefore the block hash — is the same with and without
+/// `traceTransfers`. This restores the spec form in `results` and recomputes the header fields
+/// from receipts without the marked logs. Logs emitted by contract code are kept in both.
+fn split_transfer_logs<H>(
     mut result: reth_evm::execute::BlockBuilderOutcome<BasePrimitives>,
+    results: &mut [ExecutionResult<H>],
     chain_spec: &BaseChainSpec,
 ) -> reth_evm::execute::BlockBuilderOutcome<BasePrimitives> {
-    let has_transfer_logs = result.execution_result.receipts.iter().any(|receipt| {
-        receipt.as_receipt().logs.iter().any(EthTransfer::is_synthetic_transfer_log)
-    });
+    for call in results.iter_mut() {
+        if let ExecutionResult::Success { logs, .. } = call {
+            logs.iter_mut().for_each(EthTransfer::unmark_log);
+        }
+    }
+
+    let has_transfer_logs = result
+        .execution_result
+        .receipts
+        .iter()
+        .any(|receipt| receipt.as_receipt().logs.iter().any(EthTransfer::is_marked_log));
     if !has_transfer_logs {
         return result;
     }
 
-    // Receipts without the synthetic transfer logs, for the header fields below.
+    // Receipts without the transfer logs, for the header fields below.
     let mut stripped_receipts = result.execution_result.receipts.clone();
     for receipt in &mut stripped_receipts {
-        receipt.as_receipt_mut().logs.retain(|log| !EthTransfer::is_synthetic_transfer_log(log));
+        receipt.as_receipt_mut().logs.retain(|log| !EthTransfer::is_marked_log(log));
     }
 
     let timestamp = result.block.header().timestamp();
@@ -261,7 +274,7 @@ where
                         .map_err(|e| Self::Error::from_eth_err(EthApiError::other(e)))?;
                     }
 
-                    let (result, results) = simulate::execute_transactions(
+                    let (result, mut results) = simulate::execute_transactions(
                         builder,
                         &state_provider,
                         calls,
@@ -272,11 +285,7 @@ where
                     )
                     .map_err(map_err)?;
 
-                    // The synthetic transfer logs belong in the per-call results only. Per the
-                    // `eth_simulateV1` spec they are excluded from `logsBloom` and
-                    // `receiptsRoot`, so those header fields — and the block hash — are the
-                    // same with and without `traceTransfers`.
-                    (exclude_transfer_logs_from_header(result, &chain_spec), results)
+                    (split_transfer_logs(result, &mut results, &chain_spec), results)
                 } else {
                     let evm = this.evm_config().evm_with_env(&mut db, evm_env);
                     let mut builder = this.evm_config().create_block_builder(evm, &parent, ctx);

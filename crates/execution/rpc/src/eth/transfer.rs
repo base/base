@@ -12,12 +12,17 @@
 //!   frame's revert. The log is therefore journaled only after the frame's
 //!   checkpoint exists: when the frame's interpreter starts, or when the frame
 //!   ends successfully without running code.
-//! - A selfdestruct that moves ETH to another account produces a log.
+//! - A selfdestruct that moves ETH to another account produces a log. A
+//!   selfdestruct to itself burns the balance instead and leaves no log.
 //! - Unlike EIP-7708 logs, these logs are not part of the receipts: they are
 //!   filtered out before the simulated block's receipts, logsBloom and
 //!   receiptsRoot are computed, so those fields do not depend on the flag.
+//!   To tell them apart from logs contract code emits — code a state override
+//!   places at the emitter address included — the inspector journals them with
+//!   five topics, which no `LOG` opcode can produce, and the caller restores the
+//!   spec form with [`EthTransfer::unmark_log`].
 
-use alloy_primitives::{Address, Log, LogData, U256};
+use alloy_primitives::{Address, B256, Log, LogData, U256};
 use revm::{
     Inspector,
     context::JournalTr,
@@ -27,6 +32,16 @@ use revm::{
     },
 };
 use revm_inspectors::transfer::{TRANSFER_EVENT_TOPIC, TRANSFER_LOG_EMITTER};
+
+/// Padding topic that brings a journaled transfer log to five topics. `LOG` opcodes emit at
+/// most four, so a five-topic log from the emitter can only come from this module.
+pub const TRANSFER_LOG_MARKER: B256 = B256::repeat_byte(0xee);
+
+/// Topic count of a journaled (marked) transfer log.
+const MARKED_TOPICS: usize = 5;
+
+/// Topic count of a transfer log in the spec form: event signature, sender, recipient.
+const SPEC_TOPICS: usize = 3;
 
 /// A non-zero ETH transfer made by a frame or a selfdestruct.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,20 +57,41 @@ pub struct EthTransfer {
 impl EthTransfer {
     /// Returns the ERC-20 style `Transfer` log that `eth_simulateV1` reports for this transfer.
     pub fn log(&self) -> Log {
+        self.log_with_topics(SPEC_TOPICS)
+    }
+
+    /// Returns the log as journaled: the spec log padded with [`TRANSFER_LOG_MARKER`] topics.
+    pub fn marked_log(&self) -> Log {
+        self.log_with_topics(MARKED_TOPICS)
+    }
+
+    /// Builds the transfer log with `topic_count` topics, padding with [`TRANSFER_LOG_MARKER`].
+    pub fn log_with_topics(&self, topic_count: usize) -> Log {
+        let mut topics = vec![TRANSFER_EVENT_TOPIC, self.from.into_word(), self.to.into_word()];
+        topics.resize(topic_count, TRANSFER_LOG_MARKER);
         Log {
             address: TRANSFER_LOG_EMITTER,
-            data: LogData::new_unchecked(
-                vec![TRANSFER_EVENT_TOPIC, self.from.into_word(), self.to.into_word()],
-                alloy_primitives::Bytes::copy_from_slice(&self.value.to_be_bytes::<32>()),
-            ),
+            data: LogData::new_unchecked(topics, self.value.to_be_bytes::<32>().into()),
         }
     }
 
-    /// Returns `true` for the synthetic transfer logs this module produces, so callers can keep
-    /// them out of the simulated block's receipts.
-    pub fn is_synthetic_transfer_log(log: &Log) -> bool {
+    /// Returns `true` for a log journaled by [`CommittedTransferInspector`].
+    pub fn is_marked_log(log: &Log) -> bool {
+        let topics = log.data.topics();
         log.address == TRANSFER_LOG_EMITTER
-            && log.data.topics().first() == Some(&TRANSFER_EVENT_TOPIC)
+            && topics.len() == MARKED_TOPICS
+            && topics[0] == TRANSFER_EVENT_TOPIC
+            && topics[SPEC_TOPICS..].iter().all(|topic| *topic == TRANSFER_LOG_MARKER)
+    }
+
+    /// Restores a log journaled by [`CommittedTransferInspector`] to the spec form; other logs
+    /// are left unchanged.
+    pub fn unmark_log(log: &mut Log) {
+        if Self::is_marked_log(log) {
+            let (mut topics, data) = std::mem::take(&mut log.data).split();
+            topics.truncate(SPEC_TOPICS);
+            log.data = LogData::new_unchecked(topics, data);
+        }
     }
 }
 
@@ -74,7 +110,7 @@ pub struct CommittedTransferInspector {
 impl<CTX: ContextTr> Inspector<CTX> for CommittedTransferInspector {
     fn initialize_interp(&mut self, _interp: &mut Interpreter, context: &mut CTX) {
         if let Some(transfer) = self.pending.last_mut().and_then(Option::take) {
-            context.journal_mut().log(transfer.log());
+            context.journal_mut().log(transfer.marked_log());
         }
     }
 
@@ -90,7 +126,7 @@ impl<CTX: ContextTr> Inspector<CTX> for CommittedTransferInspector {
         if let Some(transfer) = self.pending.pop().flatten()
             && outcome.result.is_ok()
         {
-            context.journal_mut().log(transfer.log());
+            context.journal_mut().log(transfer.marked_log());
         }
     }
 
@@ -119,14 +155,15 @@ impl<CTX: ContextTr> Inspector<CTX> for CommittedTransferInspector {
         if let Some(transfer) = self.pending.pop().flatten()
             && outcome.result.is_ok()
         {
-            context.journal_mut().log(transfer.log());
+            context.journal_mut().log(transfer.marked_log());
         }
     }
 
     fn selfdestruct(&mut self, contract: Address, target: Address, value: U256) {
         // The hook runs inside the frame's checkpoint: a frame that reverts takes its
-        // selfdestruct log with it, and a zero balance moves no ETH and leaves no log.
-        if value.is_zero() {
+        // selfdestruct log with it. A zero balance moves no ETH, and a selfdestruct to the
+        // contract itself burns its balance rather than moving it; neither leaves a log.
+        if value.is_zero() || contract == target {
             return;
         }
         self.pending
@@ -207,7 +244,11 @@ mod tests {
             .build()
             .unwrap();
         match evm.inspect_tx(tx).unwrap().result {
-            ExecutionResult::Success { logs, .. } => logs,
+            ExecutionResult::Success { mut logs, .. } => {
+                assert!(logs.iter().all(EthTransfer::is_marked_log));
+                logs.iter_mut().for_each(EthTransfer::unmark_log);
+                logs
+            }
             other => panic!("call did not succeed: {other:?}"),
         }
     }
@@ -250,5 +291,30 @@ mod tests {
         // The top-level call carries no value, so the only transfer is the selfdestruct of
         // PROBE's whole balance to RECIPIENT.
         assert_eq!(traced_logs(selfdestruct_code(), 0), vec![transfer(PROBE, RECIPIENT, 10)]);
+    }
+
+    #[test]
+    fn skips_selfdestruct_to_itself() {
+        // `SELFDESTRUCT(ADDRESS)` burns PROBE's balance instead of moving it.
+        assert_eq!(traced_logs(vec![0x30, 0xff], 0), vec![]);
+    }
+
+    #[test]
+    fn marks_only_journaled_logs() {
+        let journaled = EthTransfer { from: CALLER, to: PROBE, value: U256::from(5) }.marked_log();
+        assert_eq!(journaled.data.topics().len(), 5);
+        assert!(EthTransfer::is_marked_log(&journaled));
+
+        // The most a LOG4 at the emitter address can produce: the spec topics plus one more.
+        let mut emitted = transfer(CALLER, PROBE, 5);
+        let (mut topics, data) = emitted.data.split();
+        topics.push(TRANSFER_LOG_MARKER);
+        emitted.data = LogData::new_unchecked(topics, data);
+        assert!(!EthTransfer::is_marked_log(&emitted));
+        assert!(!EthTransfer::is_marked_log(&transfer(CALLER, PROBE, 5)));
+
+        let mut restored = journaled;
+        EthTransfer::unmark_log(&mut restored);
+        assert_eq!(restored, transfer(CALLER, PROBE, 5));
     }
 }

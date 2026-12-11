@@ -30,7 +30,7 @@ pub use engine::{BaseEngineApi, BaseEngineApiServer, ENGINE_CAPABILITIES};
 pub use error::{BaseEthApiError, BaseInvalidTransactionError, SequencerClientError};
 pub use eth::{
     BaseEthApi, BaseEthApiBuilder, BaseReceiptBuilder, BaseTimeCache, CommittedTransferInspector,
-    EthTransfer,
+    EthTransfer, TRANSFER_LOG_MARKER,
 };
 pub use metrics::{DebugApiExtMetrics, DebugApis, EthApiExtMetrics, SequencerMetrics};
 #[cfg(feature = "client")]
