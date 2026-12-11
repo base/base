@@ -165,13 +165,21 @@ impl MarkdownRenderer {
             }
             Tag::CodeBlock(kind) => {
                 self.block_gap();
-                let language = match kind {
+                // The label is the language, then the block's title, as in `sh · Claude Code`.
+                let label = match kind {
                     CodeBlockKind::Fenced(info) => {
-                        info.split_whitespace().next().unwrap_or("").to_owned()
+                        let mut words = info.split_whitespace();
+                        let language = words.next().unwrap_or_default();
+                        let title = words.collect::<Vec<_>>().join(" ");
+                        match (language.is_empty(), title.is_empty()) {
+                            (_, true) => language.to_owned(),
+                            (true, false) => title,
+                            (false, false) => format!("{language} · {title}"),
+                        }
                     }
                     CodeBlockKind::Indented => String::new(),
                 };
-                self.code = Some((language, String::new()));
+                self.code = Some((label, String::new()));
             }
             Tag::List(start) => {
                 if self.lists.is_empty() {
@@ -242,8 +250,8 @@ impl MarkdownRenderer {
                 self.prefixes.pop();
             }
             TagEnd::CodeBlock => {
-                if let Some((language, body)) = self.code.take() {
-                    self.emit_code(&language, &body);
+                if let Some((label, body)) = self.code.take() {
+                    self.emit_code(&label, &body);
                 }
             }
             TagEnd::List(_) => {
@@ -275,7 +283,10 @@ impl MarkdownRenderer {
                 if let Some(destination) = self.links.pop()
                     && self.table.is_none()
                     && let Some(target) = self.link_target(&destination)
-                    && self.pieces.last().is_none_or(|(text, _)| *text != target)
+                    && self
+                        .pieces
+                        .last()
+                        .is_none_or(|(text, _)| *text != target && *text != destination)
                 {
                     self.push_space();
                     self.pieces.push((format!("({target})"), Theme::MUTED));
@@ -454,9 +465,9 @@ impl MarkdownRenderer {
         self.at_gap = true;
     }
 
-    fn emit_code(&mut self, language: &str, body: &str) {
-        if !language.is_empty() {
-            let label = self.theme.paint(Theme::MUTED, language);
+    fn emit_code(&mut self, label: &str, body: &str) {
+        if !label.is_empty() {
+            let label = self.theme.paint(Theme::MUTED, label);
             self.emit(&label);
         }
         let gutter = self.theme.paint(Theme::MUTED, "│ ");
@@ -524,6 +535,7 @@ impl MarkdownRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Components;
 
     fn render(markdown: &str, width: usize, color: bool) -> String {
         let site = Url::parse("https://docs.base.org/").unwrap();
@@ -532,11 +544,11 @@ mod tests {
 
     #[test]
     fn lays_out_blocks_without_color() {
-        let markdown = "# Base\n\nRead [Network Fees](https://docs.base.org/specifications/transactions/network-fees.md#minimum-base-fee) and [viem](https://viem.sh).\n\n## Install\n\n- one\n- two\n  1. nested\n\n> quoted\n\n```bash title=\"x\"\nnpm install viem\n```\n";
+        let markdown = "# Base\n\nRead [Network Fees](https://docs.base.org/specifications/transactions/network-fees.md#minimum-base-fee) and [viem](https://viem.sh) at <https://docs.base.org/llms.txt>.\n\n## Install\n\n- one\n- two\n  1. nested\n\n> quoted\n\n```bash Install viem\nnpm install viem\n```\n";
 
         assert_eq!(
             render(markdown, 80, false),
-            "  Base\n\n  Read Network Fees (/specifications/transactions/network-fees#minimum-base-fee)\n  and viem (https://viem.sh).\n\n  Install\n\n  • one\n  • two\n    1. nested\n\n  │ quoted\n\n  bash\n  │ npm install viem\n"
+            "  Base\n\n  Read Network Fees (/specifications/transactions/network-fees#minimum-base-fee)\n  and viem (https://viem.sh) at https://docs.base.org/llms.txt.\n\n  Install\n\n  • one\n  • two\n    1. nested\n\n  │ quoted\n\n  bash · Install viem\n  │ npm install viem\n"
         );
     }
 
@@ -565,6 +577,18 @@ mod tests {
     #[test]
     fn separates_loose_list_items() {
         assert_eq!(render("1. **a**  \n   b\n\n2. c\n", 80, false), "  1. a\n     b\n\n  2. c\n");
+    }
+
+    #[test]
+    fn renders_flattened_components_cleanly() {
+        let markdown = Components::flatten(
+            "> [card] [Get Funds](https://docs.base.org/get-started/get-funds.md)\n>\n> Fund an address.\n\n> [card] [Make a Transaction](https://docs.base.org/get-started/make-a-transaction.md)\n>\n> Send your first transaction.\n\n> [!TIP]\n>\n> Blocks land every 200ms.\n\n> [tab] viem\n>\n> ```ts send.ts theme={null}\n> send();\n> ```\n",
+        );
+
+        assert_eq!(
+            render(&markdown, 80, false),
+            "  • Get Funds (/get-started/get-funds)\n    Fund an address.\n  • Make a Transaction (/get-started/make-a-transaction)\n    Send your first transaction.\n\n  │ Tip: Blocks land every 200ms.\n\n  viem\n\n  ts · send.ts\n  │ send();\n"
+        );
     }
 
     #[test]

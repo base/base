@@ -9,7 +9,7 @@ use reqwest::{
 use serde_json::json;
 use url::Url;
 
-use crate::{DocPath, DocsError, DocsIndex, Page, SearchResults};
+use crate::{DocPath, DocsError, DocsIndex, Page, PageTitles, SearchResults};
 
 /// Fetches pages, the site outline, and search results from the docs site.
 ///
@@ -65,14 +65,14 @@ impl DocsClient {
 
     /// Fetches the site outline from `llms.txt`.
     pub async fn index(&self) -> Result<DocsIndex, DocsError> {
-        let url = self.endpoint("llms.txt")?;
-        let response = self.send(&url, self.http.get(url.clone())).await?;
-        Ok(DocsIndex::parse(&Self::body(&url, response).await?))
+        Ok(DocsIndex::parse(&self.llms_txt().await?))
     }
 
     /// Searches the docs with the MCP search tool.
     ///
-    /// The server is stateless, so a single `tools/call` request is enough.
+    /// The server is stateless, so a single `tools/call` request is enough. Page titles come
+    /// from `llms.txt`, fetched alongside the search; if that fails, hits keep the titles the
+    /// search returned.
     pub async fn search(&self, query: &str) -> Result<SearchResults, DocsError> {
         let url = self.endpoint("mcp")?;
         let request = json!({
@@ -87,10 +87,18 @@ impl DocsClient {
             .header(ACCEPT, "application/json, text/event-stream")
             .header(CONTENT_TYPE, "application/json")
             .body(request.to_string());
-        let response = self.send(&url, builder).await?;
-        let body = Self::body(&url, response).await?;
-        SearchResults::from_mcp_body(query, &body, &self.base)
+        let search = async { Self::body(&url, self.send(&url, builder).await?).await };
+        let (body, llms_txt) = tokio::join!(search, self.llms_txt());
+        let titles = llms_txt
+            .map_or_else(|_| PageTitles::default(), |text| PageTitles::parse(&text, &self.base));
+        SearchResults::from_mcp_body(query, &body?, &self.base, &titles)
             .map_err(|reason| DocsError::Protocol { url: url.to_string(), reason })
+    }
+
+    async fn llms_txt(&self) -> Result<String, DocsError> {
+        let url = self.endpoint("llms.txt")?;
+        let response = self.send(&url, self.http.get(url.clone())).await?;
+        Self::body(&url, response).await
     }
 
     fn endpoint(&self, path: &str) -> Result<Url, DocsError> {
@@ -180,8 +188,15 @@ mod tests {
             .mock_async(|when, then| {
                 when.method(POST).path("/mcp").body_includes("\"name\":\"search_base_documentation\"").body_includes("\"query\":\"gas\"");
                 then.status(200).header("content-type", "text/event-stream").body(
-                    "event: message\ndata: {\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Title: Fees\\nLink: https://docs.base.org/fees\\nPage: fees\\nContent: Gas costs depend on demand.\"}]},\"jsonrpc\":\"2.0\",\"id\":1}\n\n",
+                    "event: message\ndata: {\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Title: Gas\\nLink: https://docs.base.org/fees#gas\\nPage: fees\\nContent: Gas costs depend on demand.\"}]},\"jsonrpc\":\"2.0\",\"id\":1}\n\n",
                 );
+            })
+            .await;
+        server
+            .mock_async(|when, then| {
+                when.method(GET).path("/llms.txt");
+                then.status(200)
+                    .body(format!("- [Network Fees]({}/fees): Fees.\n", server.base_url()));
             })
             .await;
 
@@ -189,8 +204,34 @@ mod tests {
 
         mock.assert_async().await;
         assert_eq!(results.results.len(), 1);
+        assert_eq!(results.results[0].title, "Network Fees");
+        assert_eq!(results.results[0].section.as_deref(), Some("Gas"));
         assert_eq!(results.results[0].path, "/fees");
         assert_eq!(results.results[0].snippet, "Gas costs depend on demand.");
+    }
+
+    #[tokio::test]
+    async fn keeps_search_titles_when_llms_txt_fails() {
+        let server = MockServer::start_async().await;
+        server
+            .mock_async(|when, then| {
+                when.method(POST).path("/mcp");
+                then.status(200).body(
+                    "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Title: Gas\\nLink: https://docs.base.org/fees#gas\\nPage: fees\\nContent: Gas costs depend on demand.\"}]},\"jsonrpc\":\"2.0\",\"id\":1}",
+                );
+            })
+            .await;
+        server
+            .mock_async(|when, then| {
+                when.path("/llms.txt");
+                then.status(503);
+            })
+            .await;
+
+        let results = client(&server).search("gas").await.unwrap();
+
+        assert_eq!(results.results[0].title, "Gas");
+        assert_eq!(results.results[0].section, None);
     }
 
     #[tokio::test]

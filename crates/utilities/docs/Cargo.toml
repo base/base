@@ -25,7 +25,7 @@ thiserror = { workspace = true, features = ["std"] }
 serde_json = { workspace = true, features = ["std"] }
 serde = { workspace = true, features = ["derive", "std"] }
 reqwest = { workspace = true, default-features = true }
-tokio = { workspace = true, features = ["rt", "signal"] }
+tokio = { workspace = true, features = ["macros", "rt", "signal"] }
 
 [dev-dependencies]
 rstest.workspace = true

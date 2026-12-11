@@ -24,7 +24,9 @@ base docs search "gas fees" --format json
 
 `--format pretty|md|json` forces a format. JSON fields are stable:
 
-- `base docs search`: `{ "query", "results": [{ "title", "path", "url", "snippet" }] }`
+- `base docs search`: `{ "query", "results": [{ "title", "section", "path", "url", "snippet" }] }`.
+  `title` is the page title, `section` the matching heading (or `null`), and each page appears
+  once.
 - `base docs <path>`: `{ "title", "path", "url", "markdown" }`
 - `base docs`: `{ "sections": [{ "title", "pages", "subsections": [...] }] }`
 
@@ -36,9 +38,12 @@ copy-paste (or one tool call) away.
 Nothing is bundled. The command reads the live site and only touches the network when it runs:
 
 - search calls the `search_base_documentation` tool on the docs MCP server
-  (`https://docs.base.org/mcp`) with one stateless JSON-RPC request;
+  (`https://docs.base.org/mcp`) with one stateless JSON-RPC request, and fetches `llms.txt`
+  alongside it for page titles (hits keep the search's titles if that fetch fails);
 - pages are read as markdown from `https://docs.base.org/<path>.md`, minus the site-wide
-  preamble that repeats on every page;
+  preamble that repeats on every page. Mintlify components (callouts, cards, tabs, accordions)
+  arrive as tagged block quotes and are rewritten as plain markdown: the tags are dropped and
+  the content kept;
 - the overview counts pages per section in `https://docs.base.org/llms.txt`.
 
 Requests time out after 5 seconds to connect and 20 seconds overall. Network failures, missing

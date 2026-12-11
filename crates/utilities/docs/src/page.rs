@@ -3,7 +3,7 @@
 use serde::Serialize;
 use url::Url;
 
-use crate::DocPath;
+use crate::{Components, DocPath};
 
 /// A documentation page, as printed by `base docs <path> --format json`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -14,14 +14,15 @@ pub struct Page {
     pub path: String,
     /// The page's web URL.
     pub url: String,
-    /// The page body as markdown.
+    /// The page body as markdown, with Mintlify components flattened.
     pub markdown: String,
 }
 
 impl Page {
-    /// Builds a page from the markdown served for `path`, dropping the site preamble.
+    /// Builds a page from the markdown served for `path`, dropping the site preamble and
+    /// flattening components.
     pub fn new(path: &DocPath, url: &Url, raw: &str) -> Self {
-        let markdown = Self::strip_preamble(raw);
+        let markdown = Components::flatten(&Self::strip_preamble(raw));
         let title = markdown
             .lines()
             .find_map(|line| line.strip_prefix("# "))

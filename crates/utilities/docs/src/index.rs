@@ -1,6 +1,11 @@
 //! The docs site outline, parsed from `llms.txt`.
 
+use std::collections::HashMap;
+
 use serde::Serialize;
+use url::Url;
+
+use crate::DocPath;
 
 /// The docs site outline, as printed by `base docs --format json`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
@@ -68,6 +73,33 @@ impl DocsIndex {
     }
 }
 
+/// Page titles by path, parsed from the page links in `llms.txt`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PageTitles(HashMap<String, String>);
+
+impl PageTitles {
+    /// Parses `- [Title](url)` lines, keyed by the normalized page path. Links that are
+    /// not on `base`'s site are skipped.
+    pub fn parse(llms_txt: &str, base: &Url) -> Self {
+        let titles = llms_txt
+            .lines()
+            .filter_map(|line| {
+                let (title, rest) = line.strip_prefix("- [")?.split_once("](")?;
+                let (url, _) = rest.split_once(')')?;
+                let path = DocPath::parse(url, base).ok()?;
+                Some((path.to_string(), title.trim().to_owned()))
+            })
+            .filter(|(_, title)| !title.is_empty())
+            .collect();
+        Self(titles)
+    }
+
+    /// Returns the title of the page at `path`, such as `/get-started/base`.
+    pub fn get(&self, path: &str) -> Option<&str> {
+        self.0.get(path).map(String::as_str)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -103,6 +135,21 @@ mod tests {
         assert_eq!(
             index.to_markdown(),
             "## Sections\n\n- **Home** (1 page)\n- **Get Started** (3 pages): Quickstart, Solutions\n"
+        );
+    }
+
+    #[test]
+    fn maps_page_paths_to_titles() {
+        let base = Url::parse("https://docs.base.org/").unwrap();
+        let titles = PageTitles::parse(LLMS_TXT, &base);
+
+        assert_eq!(titles.get("/"), Some("Base"));
+        assert_eq!(titles.get("/get-started/connect-to-base"), Some("Connect"));
+        assert_eq!(titles.get("/get-started/accept-payments"), Some("Accept Payments"));
+        assert_eq!(titles.get("/missing"), None);
+        assert_eq!(
+            PageTitles::parse("- [Off site](https://example.com/x)\n", &base).get("/x"),
+            None
         );
     }
 }

@@ -9,11 +9,14 @@ pub use client::DocsClient;
 mod command;
 pub use command::{DocsAction, DocsCommand};
 
+mod components;
+pub use components::{ComponentTag, Components};
+
 mod error;
 pub use error::DocsError;
 
 mod index;
-pub use index::{DocsIndex, IndexSection};
+pub use index::{DocsIndex, IndexSection, PageTitles};
 
 mod output;
 pub use output::{DisplayMode, OutputArgs, OutputFormat, Pager, Terminal};
