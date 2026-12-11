@@ -53,9 +53,10 @@ pub enum Verdict {
         /// admitted it when the leader refused it, if a tip can help.
         min_priority_fee_per_gas: Option<U128>,
     },
-    /// The answer is unknown: no replica answered as the leader, since none leads at the moment
-    /// or none that may lead could take it.
-    Unknown,
+    /// The answer is unknown: no replica answered as the leader. The reason is `no_leader` when
+    /// every replica that may lead let the transaction go, since none leads at the moment or none
+    /// that may lead could take it, and `timeout` when no verdict came within one call timeout.
+    Unknown(&'static str),
 }
 
 impl Verdict {
@@ -72,7 +73,7 @@ impl Verdict {
             Self::Final(_) => "final",
             Self::FinalAtIngress(_) => "final_at_ingress",
             Self::NotNow { .. } => "not_now",
-            Self::Unknown => "no_leader",
+            Self::Unknown(_) => "unknown",
         }
     }
 }
@@ -90,7 +91,7 @@ impl fmt::Display for Verdict {
             Self::NotNow { reason, min_priority_fee_per_gas: Some(fee) } => {
                 write!(f, "{reason}; retry later with a priority fee per gas of at least {fee} wei")
             }
-            Self::Unknown => write!(f, "no replica answered as the leader: {held}"),
+            Self::Unknown(_) => write!(f, "no replica answered as the leader: {held}"),
         }
     }
 }
@@ -109,8 +110,8 @@ impl From<Verdict> for ErrorObjectOwned {
                 Verdict::NOT_NOW,
                 json!({ "status": "notNow", "reason": reason, "minPriorityFeePerGas": fee }),
             ),
-            Verdict::Unknown => {
-                (Verdict::UNKNOWN, json!({ "status": "unknown", "reason": verdict.label() }))
+            Verdict::Unknown(reason) => {
+                (Verdict::UNKNOWN, json!({ "status": "unknown", "reason": reason }))
             }
         };
         Self::owned(code, message, Some(data))
@@ -178,7 +179,8 @@ impl Ingress {
                 Err(Verdict::NotNow { reason, min_priority_fee_per_gas })
             }
             Ok(Some(WireVerdict::Final { reason })) => Err(Verdict::Final(reason)),
-            Ok(None) | Err(_) => Err(Verdict::Unknown),
+            Ok(None) => Err(Verdict::Unknown("no_leader")),
+            Err(_) => Err(Verdict::Unknown("timeout")),
         }
     }
 }

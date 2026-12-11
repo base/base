@@ -6,7 +6,7 @@ use crate::{Condition, Conditional, Field, Key, Prices, StorageSlot, Test};
 
 /// Most predicate conditions one transaction may carry, after normalization: the pool numbers a
 /// transaction's conditions with a `u8`, its three built-in ones (base fee, window start and
-/// end) first. The builder RPC sets the bound users meet, well below this one.
+/// end) first. The replica RPC sets the bound users meet, well below this one.
 pub const MAX_CONDITIONS: usize = u8::MAX as usize + 1 - 3;
 
 /// Bytes one predicate condition holds in the mempool beyond the transaction's encoding. A
@@ -274,15 +274,19 @@ impl Facts {
         if matches!(replay_slot, ReplaySlot::OneTimeId(_)) && !window.ends() {
             return Err(FactsError::UnboundedOneTimeId);
         }
-        let mut conditions = 0;
+        // A predicate that always holds stands for no condition but is still stored, so its size
+        // charges each predicate at least one.
+        let (mut conditions, mut charged) = (0, 0);
         for predicate in tx.predicates() {
-            conditions += predicate.conditions().ok_or(FactsError::NeverHolds)?.count();
+            let count = predicate.conditions().ok_or(FactsError::NeverHolds)?.count();
+            conditions += count;
+            charged += count.max(1) as u32;
         }
         if conditions > MAX_CONDITIONS {
             return Err(FactsError::TooManyConditions);
         }
         let budget = if conditions == 0 { Budget::Regular } else { Budget::Validity };
-        let size = size.saturating_add(conditions as u32 * CONDITION_BYTES);
+        let size = size.saturating_add(charged * CONDITION_BYTES);
         Ok(Self { hash, size, replay_slot, fees, charges, budget })
     }
 
@@ -291,7 +295,8 @@ impl Facts {
         self.hash
     }
 
-    /// Bytes it holds in the pool: its encoding and [`CONDITION_BYTES`] per predicate condition.
+    /// Bytes it holds in the pool: its encoding and [`CONDITION_BYTES`] per predicate condition,
+    /// at least one per predicate.
     pub const fn size(&self) -> u32 {
         self.size
     }

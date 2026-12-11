@@ -175,9 +175,10 @@ impl<'a> MempoolSelection<'a> {
 
     /// Whether a write of the block so far explains why the EVM failed a transaction the check
     /// passed at the parent. A lack of funds is explained by a write to the balance of its sender
-    /// or payer, or to the L1 fee parameters. A nonce too low or too high is explained by a write
-    /// to its sender's nonce. No write explains any other failure. A Base transaction's nonce
-    /// failures reach the build as text, so none of them is explained.
+    /// or payer, or to the L1 fee parameters. A nonce too low is explained by a write to its
+    /// sender's nonce, since a block's writes only raise a nonce. No write explains any other
+    /// failure. A Base transaction's nonce failures reach the build as text, so none of them is
+    /// explained.
     pub fn explains_evm_failure(
         &self,
         error: &dyn InvalidTxError,
@@ -200,9 +201,7 @@ impl<'a> MempoolSelection<'a> {
                     .into_iter()
                     .any(l1_fee)
             }
-            Some(
-                InvalidTransaction::NonceTooLow { .. } | InvalidTransaction::NonceTooHigh { .. },
-            ) => wrote(Key::Nonce(sender)),
+            Some(InvalidTransaction::NonceTooLow { .. }) => wrote(Key::Nonce(sender)),
             _ => false,
         }
     }
