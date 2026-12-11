@@ -28,6 +28,7 @@ base-common-consensus = { workspace = true, features = ["std", "reth"] }
 # reth
 revm.workspace = true
 reth-exex.workspace = true
+reth-tasks.workspace = true
 reth-db-api.workspace = true
 reth-provider.workspace = true
 reth-chainspec.workspace = true
@@ -55,10 +56,11 @@ lru.workspace = true
 eyre.workspace = true
 futures.workspace = true
 tracing.workspace = true
+thiserror.workspace = true
 async-trait.workspace = true
 humantime = { workspace = true, optional = true }
 clap = { workspace = true, features = ["derive"] }
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time", "macros"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "signal", "sync", "time", "macros"] }
 
 [dev-dependencies]
 reth-db.workspace = true
@@ -76,6 +78,7 @@ reth-evm-ethereum.workspace = true
 reth-node-metrics.workspace = true
 tokio-tungstenite.workspace = true
 exoware-simulator.workspace = true
+reth-stages-types.workspace = true
 reth-execution-types.workspace = true
 base-common-precompiles.workspace = true
 reth-ethereum-primitives.workspace = true
