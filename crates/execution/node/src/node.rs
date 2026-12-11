@@ -62,6 +62,7 @@ use reth_node_core::args::{DiscoveryArgs, NetworkArgs as RethNetworkArgs};
 use reth_primitives_traits::{SealedHeader, header::HeaderMut};
 use reth_provider::providers::ProviderFactoryBuilder;
 use reth_rpc_api::{DebugApiServer, eth::RpcTypes};
+use reth_rpc_eth_api::EthFilterApiServer;
 use reth_rpc_server_types::RethRpcModule;
 use reth_tracing::tracing::{debug, info};
 use reth_transaction_pool::{
@@ -568,6 +569,21 @@ where
             .launch_add_ons_with(ctx, move |container| {
                 let reth_node_builder::rpc::RpcModuleContainer { modules, auth_module, registry } =
                     container;
+
+                // Replace the stock poll-based filter endpoints with the Base handler that
+                // tracks reorgs: after a reorg, a poll must report the replacement blocks the
+                // filter's cursor already moved past.
+                let stock_filter = registry.eth_handlers().filter.clone();
+                let eth_api = registry.eth_api().clone();
+                let base_filter = base_execution_rpc::BaseEthFilter::new(
+                    stock_filter,
+                    eth_api,
+                    registry.tasks().clone(),
+                );
+                modules.add_or_replace_if_module_configured(
+                    RethRpcModule::Eth,
+                    base_filter.into_rpc(),
+                )?;
 
                 modules.merge_if_module_configured(RethRpcModule::Eth, eth_config.into_rpc())?;
 

@@ -9,6 +9,8 @@ pub use base_time::BaseTimeCache;
 
 mod block;
 mod call;
+mod filter;
+pub use filter::BaseEthFilter;
 mod pending_block;
 mod pubsub;
 
