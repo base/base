@@ -218,12 +218,17 @@ impl ReceiptFieldsBuilder {
                 .saturating_to(),
         );
 
-        self.l1_fee_scalar = (!chain_spec
-            .is_feature_active_at_timestamp(BaseFeature::BlobAwareL1Fees, timestamp))
-        .then_some(f64::from(l1_block_info.l1_base_fee_scalar) / L1_FEE_SCALAR_DIVISOR);
+        // Before Ecotone the deposit carries the Bedrock fee scalar, which receipts report as
+        // `l1FeeScalar`; `l1BaseFeeScalar` is an Ecotone field and stays unset before it.
+        let blob_aware_fees =
+            chain_spec.is_feature_active_at_timestamp(BaseFeature::BlobAwareL1Fees, timestamp);
+
+        self.l1_fee_scalar = (!blob_aware_fees)
+            .then_some(f64::from(l1_block_info.l1_base_fee_scalar) / L1_FEE_SCALAR_DIVISOR);
 
         self.l1_base_fee = Some(l1_block_info.l1_base_fee.saturating_to());
-        self.l1_base_fee_scalar = Some(l1_block_info.l1_base_fee_scalar.saturating_to());
+        self.l1_base_fee_scalar =
+            blob_aware_fees.then_some(l1_block_info.l1_base_fee_scalar.saturating_to());
         self.l1_blob_base_fee = l1_block_info.l1_blob_base_fee.map(|fee| fee.saturating_to());
         self.l1_blob_base_fee_scalar =
             l1_block_info.l1_blob_base_fee_scalar.map(|scalar| scalar.saturating_to());
@@ -558,6 +563,34 @@ mod tests {
 
         assert_eq!(operator_fee_scalar, None, "incorrect operator fee scalar");
         assert_eq!(operator_fee_constant, None, "incorrect operator fee constant");
+    }
+
+    #[test]
+    fn pre_ecotone_receipt_reports_only_bedrock_fee_scalar() {
+        let tx_1 =
+            BaseTransactionSigned::decode_2718(&mut TX_1_OP_MAINNET_BLOCK_124665056.as_slice())
+                .unwrap();
+
+        // Bedrock-era L1 info: the scalar field holds the Bedrock fee scalar (0.684 scaled by 1e6).
+        let mut l1_block_info = base_common_evm::L1BlockInfo {
+            l1_base_fee: U256::from(1_000_000_000u64),
+            l1_base_fee_scalar: U256::from(684_000u64),
+            l1_fee_overhead: Some(U256::from(188u64)),
+            ..Default::default()
+        };
+
+        let pre_ecotone_timestamp = ChainConfig::mainnet().ecotone_timestamp - 1;
+        let receipt_meta = ReceiptFieldsBuilder::new(pre_ecotone_timestamp)
+            .l1_block_info(&BaseChainSpec::mainnet(), &tx_1, &mut l1_block_info)
+            .expect("should compute pre-Ecotone l1 fee fields")
+            .build();
+
+        let info = receipt_meta.l1_block_info;
+        assert_eq!(info.l1_fee_scalar, Some(0.684));
+        assert_eq!(info.l1_gas_price, Some(1_000_000_000));
+        assert_eq!(info.l1_base_fee_scalar, None, "Ecotone field must be absent before Ecotone");
+        assert_eq!(info.l1_blob_base_fee, None);
+        assert_eq!(info.l1_blob_base_fee_scalar, None);
     }
 
     // <https://github.com/paradigmxyz/reth/issues/12177>
