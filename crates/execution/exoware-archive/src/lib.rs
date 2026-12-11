@@ -53,5 +53,18 @@ pub use archive::{
     DEFAULT_PRUNE_GRACE_SEGMENTS, ExowareArchive, HighestMarker, PRUNE_CAPTURE, ProvisionOutcome,
 };
 
+mod publisher;
+pub use publisher::{
+    BatchLoading, DEFAULT_EXPORT_BATCH_BLOCKS, DEFAULT_MAX_BATCH_BYTES, DEFAULT_MAX_BATCH_ROWS,
+    MarkerCheck, MarkerState, PublishOutcome, PublisherOptions, PutSize, RowAnchor, RowsState,
+    SegmentPublisher, SegmentWrite, StepOutcome,
+};
+
+mod exporter;
+pub use exporter::ExowareExporter;
+
+mod audit;
+pub use audit::{AuditCell, AuditFinding, AuditPass, AuditReport, SegmentAuditor};
+
 #[cfg(test)]
 pub mod test_utils;

@@ -22,8 +22,8 @@ use bytes::Bytes;
 use exoware_sdk::{RangeMode, StoreClient, prune_policy::PrunePolicy};
 
 use crate::{
-    ArchiveConfig, ArchiveError, ArchiveKey, ArchiveStore, ExowareArchive, ExowareStore, Family,
-    SegmentRows, StoreSession,
+    ArchiveConfig, ArchiveError, ArchiveKey, ArchiveStore, BlockSource, BlockVerifier,
+    ExowareArchive, ExowareStore, Family, PublisherOptions, SegmentPublisher, StoreSession,
 };
 
 /// Builds an [`ArchiveConfig`] matching `fixture`.
@@ -370,28 +370,62 @@ pub async fn dump<S: ArchiveStore>(store: &S) -> Vec<(Bytes, Bytes)> {
     .expect("dump")
 }
 
-/// Publishes segments `config.start_segment..=last_segment` from `fixture` by writing
-/// canonical [`SegmentRows`] and markers directly to `archive.store`.
+/// Fast retry/idle tuning for unit tests.
+pub fn fast_options() -> PublisherOptions {
+    PublisherOptions {
+        initial_backoff: Duration::from_millis(5),
+        max_backoff: Duration::from_millis(20),
+        idle_interval: Duration::from_millis(10),
+        ..PublisherOptions::default()
+    }
+}
+
+/// Opens a [`SegmentPublisher`] for tests.
+pub async fn publisher<S: ArchiveStore, B: BlockSource + ?Sized>(
+    archive: ExowareArchive<S>,
+    source: Arc<B>,
+    verifier: BlockVerifier,
+    config: ArchiveConfig,
+    options: PublisherOptions,
+) -> SegmentPublisher<S, B> {
+    SegmentPublisher::open(archive, source, verifier, config, options)
+        .await
+        .expect("publisher opens")
+}
+
+/// Publishes segments `config.start_segment..=last_segment` from `fixture`.
 pub async fn publish_through<S: ArchiveStore>(
     archive: &ExowareArchive<S>,
     fixture: &Arc<ChainFixture>,
     config: ArchiveConfig,
     last_segment: u64,
 ) {
+    let p = publisher(
+        archive.clone(),
+        Arc::new(FixtureNode::new(Arc::clone(fixture))),
+        fixture.verifier(),
+        config,
+        fast_options(),
+    )
+    .await;
     for segment in config.start_segment..=last_segment {
-        let first = (segment * config.blocks_per_segment) as usize;
-        let last = first + config.blocks_per_segment as usize;
-        let built = SegmentRows::build(&config, segment, &fixture.blocks[first..last])
-            .expect("build segment rows");
-        for chunk in built.rows.chunks(256) {
-            archive.store.put(chunk).await.expect("put segment rows");
-        }
-        let marker = (ArchiveKey::marker(segment), Bytes::from(built.marker.encode()));
-        archive.store.put(&[marker]).await.expect("put segment marker");
+        p.publish_segment(segment).await.expect("publish segment");
     }
 }
 
 /// Runs `fut` with [`TEST_TIMEOUT`], panicking on timeout.
 pub async fn bounded<F: std::future::Future>(fut: F) -> F::Output {
     tokio::time::timeout(TEST_TIMEOUT, fut).await.expect("test timed out")
+}
+
+/// Creates a standard fixture, provisions `namespace`, and publishes segments `0..=3`.
+pub async fn published(
+    sim: &TestSimulator,
+    namespace: &str,
+) -> (Arc<ChainFixture>, ExowareArchive<ExowareStore>) {
+    let fixture = Arc::new(ChainFixture::standard());
+    let config = fixture_config(&fixture, TEST_N, 0, None);
+    let archive = sim.archive(namespace, &config).await;
+    publish_through(&archive, &fixture, config, 3).await;
+    (fixture, archive)
 }
