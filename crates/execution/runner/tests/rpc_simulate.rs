@@ -515,6 +515,45 @@ async fn simulation_ignores_pre_wipe_storage_for_withdrawals_root() -> eyre::Res
         }
         // The trailing empty block carries block 2's write forward unchanged.
         assert_eq!(chained[2]["withdrawalsRoot"], chained[1]["withdrawalsRoot"]);
+
+        // A later block with its own `state` override replaces the storage again: the slot the
+        // previous override installed must not survive into it.
+        let replaced_again: Value = client
+            .request(
+                "eth_simulateV1",
+                json!([{
+                    "traceTransfers": trace_transfers,
+                    "blockStateCalls": [
+                        {
+                            "stateOverrides": {
+                                format!("{:#x}", Predeploys::L2_TO_L1_MESSAGE_PASSER): {
+                                    "state": { format!("{:#x}", B256::with_last_byte(9)): B256::with_last_byte(0xee) }
+                                }
+                            }
+                        },
+                        { "calls": [{
+                            "from": Account::Alice.address(),
+                            "to": Predeploys::L2_TO_L1_MESSAGE_PASSER,
+                            "gas": "0x30d40",
+                            "input": sstore_calldata(9, 0),
+                        }] },
+                        {
+                            "stateOverrides": {
+                                format!("{:#x}", Predeploys::L2_TO_L1_MESSAGE_PASSER): { "state": {} }
+                            }
+                        }
+                    ]
+                }, "latest"]),
+            )
+            .await?;
+        let replaced_again = replaced_again.as_array().unwrap();
+        assert_ne!(replaced_again[0]["withdrawalsRoot"], empty_root);
+        assert_eq!(replaced_again[1]["calls"][0]["status"], "0x1");
+        assert_eq!(replaced_again[1]["withdrawalsRoot"], empty_root);
+        assert_eq!(
+            replaced_again[2]["withdrawalsRoot"], empty_root,
+            "a second full state override replaces the earlier one instead of merging into it"
+        );
         // The post-wipe root matches the same write simulated from a clean wipe in one block.
         assert_eq!(
             chained[1]["withdrawalsRoot"], write_after_wipe[0]["withdrawalsRoot"],

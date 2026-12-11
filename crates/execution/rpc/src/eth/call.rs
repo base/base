@@ -5,9 +5,7 @@ use alloy_evm::{
     env::BlockEnvironment,
     overrides::{OverrideBlockHashes, apply_block_overrides, apply_state_overrides},
 };
-use alloy_primitives::{
-    Address, B256, BlockNumber, Bytes, StorageKey, StorageValue, U256, keccak256, map::B256Map,
-};
+use alloy_primitives::{Address, B256, BlockNumber, Bytes, StorageKey, StorageValue, U256};
 use alloy_rpc_types_eth::{
     AccessListResult, BlockId, BlockOverrides,
     simulate::{SimBlock, SimulatePayload, SimulatedBlock},
@@ -49,7 +47,7 @@ use revm::{
     Database,
     context::Block,
     context_interface::{Cfg, result::ResultAndState},
-    database::BundleState,
+    database::{BundleState, states::bundle_state::BundleRetention},
 };
 use revm_inspectors::transfer::TransferInspector;
 
@@ -63,65 +61,32 @@ fn ensure_base_fee_fits(overrides: Option<&BlockOverrides>) -> Result<(), EthApi
     Ok(())
 }
 
-/// Returns the `L2ToL1MessagePasser` storage slots a `stateOverrides` entry installs, in hashed
-/// form, or `None` when `overrides` does not replace that account's storage.
+/// State provider for simulated block assembly, optionally skipping the full state root.
 ///
-/// An `eth_simulateV1` `stateOverrides` entry with `state` set replaces the account's whole
-/// storage: `apply_state_overrides` destroys the account and re-inserts only the listed slots. The
-/// pre-wipe trie therefore no longer applies, and only these slots plus anything written afterwards
-/// exist. The bundle state spans the whole request, so once an entry replaces the storage every
-/// later simulated block still has the pre-wipe trie destroyed; the caller keeps this set.
-fn wiped_message_passer_slots(overrides: Option<&StateOverride>) -> Option<B256Map<U256>> {
-    Some(
-        overrides?
-            .get(&Predeploys::L2_TO_L1_MESSAGE_PASSER)?
-            .state
-            .as_ref()?
-            .iter()
-            .map(|(slot, value)| (keccak256(*slot), U256::from_be_bytes(value.0)))
-            .filter(|(_, value)| !value.is_zero())
-            .collect(),
-    )
-}
-
-/// Layers executed storage writes over `slots`, dropping entries cleared back to zero.
-fn apply_executed_slots(slots: &mut B256Map<U256>, executed: HashedStorage) {
-    for (slot, value) in executed.storage {
-        if value.is_zero() {
-            slots.remove(&slot);
-        } else {
-            slots.insert(slot, value);
-        }
-    }
-}
-
-/// State provider adapter for `eth_simulateV1` when full state root computation is disabled.
-///
-/// Leaves [`StateRootProvider`] and [`HashedPostStateProvider`] as no-ops (so `state_root` stays
-/// zero without hashing the full post-state) while delegating [`StorageRootProvider`] to the
-/// underlying provider so post-Isthmus block assembly computes the `L2ToL1MessagePasser` storage
-/// root for `withdrawals_root`.
-///
-/// When `base_withdrawals_root` is set (the base block is already post-Isthmus and state is pinned
-/// to that block's hash), unchanged `L2ToL1MessagePasser` storage reuses it instead of walking the
-/// trie. When `wiped_slots` is set, a `stateOverrides` entry replaced the whole storage, so only
-/// those slots and later writes contribute and `inner`'s pre-wipe trie must be ignored.
+/// Unchanged message-passer storage can reuse the pinned base header's root. Once a full storage
+/// override has replaced it, the bundle is the complete storage, not a delta over the base trie.
 #[derive(Debug)]
 pub struct SimulateStateProvider<P> {
     inner: P,
     base_withdrawals_root: Option<B256>,
-    replaced_passer_storage: Option<B256Map<U256>>,
+    replaced_passer_storage: bool,
+    compute_state_root: bool,
 }
 
 impl<P> SimulateStateProvider<P> {
-    /// Wraps `inner`, reusing `base_withdrawals_root` for unmodified `L2ToL1MessagePasser` storage
-    /// and building the root from `replaced_passer_storage` when a state override replaced it.
+    /// Wraps `inner`, skipping full state root work by default.
     pub const fn new(
         inner: P,
         base_withdrawals_root: Option<B256>,
-        replaced_passer_storage: Option<B256Map<U256>>,
+        replaced_passer_storage: bool,
     ) -> Self {
-        Self { inner, base_withdrawals_root, replaced_passer_storage }
+        Self { inner, base_withdrawals_root, replaced_passer_storage, compute_state_root: false }
+    }
+
+    /// Delegates full state root computation when enabled by the RPC configuration.
+    pub const fn with_state_root(mut self, enabled: bool) -> Self {
+        self.compute_state_root = enabled;
+        self
     }
 }
 
@@ -151,32 +116,47 @@ impl<P: BytecodeReader> BytecodeReader for SimulateStateProvider<P> {
     }
 }
 
-impl<P> StateRootProvider for SimulateStateProvider<P> {
-    fn state_root(&self, _hashed_state: HashedPostState) -> ProviderResult<B256> {
+impl<P: StateRootProvider> StateRootProvider for SimulateStateProvider<P> {
+    fn state_root(&self, hashed_state: HashedPostState) -> ProviderResult<B256> {
+        if self.compute_state_root {
+            return self.inner.state_root(hashed_state);
+        }
         Ok(B256::ZERO)
     }
 
-    fn state_root_from_nodes(&self, _input: TrieInput) -> ProviderResult<B256> {
+    fn state_root_from_nodes(&self, input: TrieInput) -> ProviderResult<B256> {
+        if self.compute_state_root {
+            return self.inner.state_root_from_nodes(input);
+        }
         Ok(B256::ZERO)
     }
 
     fn state_root_with_updates(
         &self,
-        _hashed_state: HashedPostState,
+        hashed_state: HashedPostState,
     ) -> ProviderResult<(B256, TrieUpdates)> {
+        if self.compute_state_root {
+            return self.inner.state_root_with_updates(hashed_state);
+        }
         Ok((B256::ZERO, TrieUpdates::default()))
     }
 
     fn state_root_from_nodes_with_updates(
         &self,
-        _input: TrieInput,
+        input: TrieInput,
     ) -> ProviderResult<(B256, TrieUpdates)> {
+        if self.compute_state_root {
+            return self.inner.state_root_from_nodes_with_updates(input);
+        }
         Ok((B256::ZERO, TrieUpdates::default()))
     }
 }
 
-impl<P> HashedPostStateProvider for SimulateStateProvider<P> {
-    fn hashed_post_state(&self, _bundle_state: &BundleState) -> ProviderResult<HashedPostState> {
+impl<P: HashedPostStateProvider> HashedPostStateProvider for SimulateStateProvider<P> {
+    fn hashed_post_state(&self, bundle_state: &BundleState) -> ProviderResult<HashedPostState> {
+        if self.compute_state_root {
+            return self.inner.hashed_post_state(bundle_state);
+        }
         Ok(HashedPostState::default())
     }
 }
@@ -188,12 +168,10 @@ impl<P: StorageRootProvider> StorageRootProvider for SimulateStateProvider<P> {
         hashed_storage: HashedStorage,
     ) -> ProviderResult<B256> {
         if address == Predeploys::L2_TO_L1_MESSAGE_PASSER {
-            if let Some(replaced) = &self.replaced_passer_storage {
-                // The override replaced the whole storage, so `inner` still holds the pre-wipe trie
-                // and only these slots plus later writes may contribute.
-                let mut slots = replaced.clone();
-                apply_executed_slots(&mut slots, hashed_storage);
-                return Ok(storage_root_unsorted(slots));
+            if self.replaced_passer_storage {
+                return Ok(storage_root_unsorted(
+                    hashed_storage.storage.into_iter().filter(|(_, value)| !value.is_zero()),
+                ));
             }
             if hashed_storage.is_empty()
                 && let Some(root) = self.base_withdrawals_root
@@ -358,7 +336,7 @@ where
                 Vec::with_capacity(block_state_calls.len());
             // The request shares one database across simulated blocks, so a `stateOverrides` entry
             // that replaces `L2ToL1MessagePasser` storage keeps applying to every later block.
-            let mut replaced_passer_storage: Option<B256Map<U256>> = None;
+            let mut replaced_passer_storage = false;
 
             let call_gas_limit = this.call_gas_limit();
             let mut remaining_call_gas_limit = (call_gas_limit > 0).then_some(call_gas_limit);
@@ -421,24 +399,20 @@ where
                     }
                     apply_block_overrides(block_overrides, &mut db, evm_env.block_env.inner_mut());
                 }
-                // A `stateOverrides` entry with `state` set replaces the account's whole storage, so
-                // only slots re-inserted after that wipe exist and the pre-wipe trie must be ignored.
-                // The state is shared across the request, so the replacement outlives the block that
-                // made it: later blocks keep the wiped storage and only add their own slots.
-                if let Some(replaced) = wiped_message_passer_slots(state_overrides.as_ref()) {
-                    let merged = replaced_passer_storage.get_or_insert_default();
-                    for (slot, value) in replaced {
-                        if value.is_zero() {
-                            merged.remove(&slot);
-                        } else {
-                            merged.insert(slot, value);
-                        }
-                    }
-                }
-
                 if let Some(ref state_overrides) = state_overrides {
+                    let passer_override = state_overrides.get(&Predeploys::L2_TO_L1_MESSAGE_PASSER);
+                    replaced_passer_storage |= passer_override.is_some_and(|o| o.state.is_some());
                     apply_state_overrides(state_overrides.clone(), &mut db)
                         .map_err(Self::Error::from_eth_err)?;
+                    if replaced_passer_storage
+                        && passer_override
+                            .is_some_and(|o| o.state.is_some() || o.state_diff.is_some())
+                    {
+                        // Materialize the override before execution. Alloy marks override values as
+                        // changed using synthetic originals; execution must not coalesce writes
+                        // against those originals and drop them from the complete storage bundle.
+                        db.merge_transitions(BundleRetention::PlainState);
+                    }
                 }
 
                 let chain_id = evm_env.cfg_env.chain_id;
@@ -450,9 +424,10 @@ where
                     .map_err(Self::Error::from_eth_err)?;
                 let simulate_state_provider = SimulateStateProvider::new(
                     &state_provider,
-                    base_withdrawals_root,
-                    replaced_passer_storage.clone(),
-                );
+                    if compute_state_root { None } else { base_withdrawals_root },
+                    replaced_passer_storage,
+                )
+                .with_state_root(compute_state_root);
                 let map_err = |e: EthApiError| -> Self::Error {
                     e.as_simulate_error().map_or_else(
                         || Self::Error::from_eth_err(e),
@@ -476,27 +451,15 @@ where
                         .map_err(|e| Self::Error::from_eth_err(EthApiError::other(e)))?;
                     }
 
-                    if compute_state_root {
-                        simulate::execute_transactions(
-                            builder,
-                            &state_provider,
-                            calls,
-                            &mut remaining_call_gas_limit,
-                            chain_id,
-                            true,
-                            this.converter(),
-                        )
-                    } else {
-                        simulate::execute_transactions(
-                            builder,
-                            &simulate_state_provider,
-                            calls,
-                            &mut remaining_call_gas_limit,
-                            chain_id,
-                            true,
-                            this.converter(),
-                        )
-                    }
+                    simulate::execute_transactions(
+                        builder,
+                        &simulate_state_provider,
+                        calls,
+                        &mut remaining_call_gas_limit,
+                        chain_id,
+                        true,
+                        this.converter(),
+                    )
                     .map_err(map_err)?
                 } else {
                     let evm = this.evm_config().evm_with_env(&mut db, evm_env);
@@ -510,27 +473,15 @@ where
                         .map_err(|e| Self::Error::from_eth_err(EthApiError::other(e)))?;
                     }
 
-                    if compute_state_root {
-                        simulate::execute_transactions(
-                            builder,
-                            &state_provider,
-                            calls,
-                            &mut remaining_call_gas_limit,
-                            chain_id,
-                            true,
-                            this.converter(),
-                        )
-                    } else {
-                        simulate::execute_transactions(
-                            builder,
-                            &simulate_state_provider,
-                            calls,
-                            &mut remaining_call_gas_limit,
-                            chain_id,
-                            true,
-                            this.converter(),
-                        )
-                    }
+                    simulate::execute_transactions(
+                        builder,
+                        &simulate_state_provider,
+                        calls,
+                        &mut remaining_call_gas_limit,
+                        chain_id,
+                        true,
+                        this.converter(),
+                    )
                     .map_err(map_err)?
                 };
 
@@ -828,7 +779,7 @@ mod tests {
     use alloy_consensus::{
         Block, BlockBody, EMPTY_ROOT_HASH, Header, constants::EMPTY_WITHDRAWALS,
     };
-    use alloy_primitives::{B256, U256, bytes, map::B256HashMap};
+    use alloy_primitives::{B256, U256, bytes};
     use alloy_rpc_types_eth::state::AccountOverride;
     use base_common_chains::BaseUpgrade;
     use base_common_consensus::BasePrimitives;
@@ -1183,7 +1134,7 @@ mod tests {
         let base_root = B256::repeat_byte(0x11);
         let computed_root = B256::repeat_byte(0x22);
         let inner = CountingRootProvider::new(computed_root);
-        let provider = SimulateStateProvider::new(&inner, Some(base_root), None);
+        let provider = SimulateStateProvider::new(&inner, Some(base_root), false);
 
         let (state_root, _) = provider.state_root_with_updates(HashedPostState::default()).unwrap();
         assert_eq!(state_root, B256::ZERO);
@@ -1216,7 +1167,7 @@ mod tests {
     fn simulate_state_provider_delegates_when_base_withdrawals_root_absent() {
         let computed_root = B256::repeat_byte(0x33);
         let inner = CountingRootProvider::new(computed_root);
-        let provider = SimulateStateProvider::new(&inner, None, None);
+        let provider = SimulateStateProvider::new(&inner, None, false);
 
         let root = provider
             .storage_root(Predeploys::L2_TO_L1_MESSAGE_PASSER, HashedStorage::default())
@@ -1225,109 +1176,10 @@ mod tests {
         assert_eq!(inner.storage_root_calls.load(Ordering::Relaxed), 1);
     }
 
-    #[test]
-    fn simulate_state_provider_answers_from_wiped_storage_root() {
-        let base_root = B256::repeat_byte(0x11);
-        let computed_root = B256::repeat_byte(0x22);
-        let inner = CountingRootProvider::new(computed_root);
-        let override_slot = keccak256(B256::with_last_byte(9));
-        let override_value = U256::from(0xee);
-        let provider = SimulateStateProvider::new(
-            &inner,
-            Some(base_root),
-            Some(B256Map::from_iter([(override_slot, override_value)])),
-        );
-        let expected = storage_root_unhashed([(B256::with_last_byte(9), override_value)]);
-
-        // A wiped account ignores every slot the underlying provider would still report.
-        let wiped = provider
-            .storage_root(Predeploys::L2_TO_L1_MESSAGE_PASSER, HashedStorage::default())
-            .unwrap();
-        assert_eq!(wiped, expected);
-        assert_ne!(wiped, base_root);
-
-        // Slots written after the wipe land on top of the override's own slots.
-        let write_slot = B256::with_last_byte(7);
-        let write_value = U256::from(0x77);
-        let after_write = provider
-            .storage_root(
-                Predeploys::L2_TO_L1_MESSAGE_PASSER,
-                HashedStorage::from_iter([(keccak256(write_slot), write_value)]),
-            )
-            .unwrap();
-        assert_eq!(
-            after_write,
-            storage_root_unhashed([
-                (B256::with_last_byte(9), override_value),
-                (write_slot, write_value)
-            ])
-        );
-        assert_ne!(after_write, expected);
-
-        // Clearing a post-wipe slot back to zero removes it from the trie.
-        let cleared = provider
-            .storage_root(
-                Predeploys::L2_TO_L1_MESSAGE_PASSER,
-                HashedStorage::from_iter([(override_slot, U256::ZERO)]),
-            )
-            .unwrap();
-        assert_eq!(cleared, EMPTY_ROOT_HASH);
-
-        // Neither branch consulted the pre-wipe trie.
-        assert_eq!(inner.storage_root_calls.load(Ordering::Relaxed), 0);
-
-        // Other addresses are untouched by the wipe.
-        let other =
-            provider.storage_root(Address::repeat_byte(0x99), HashedStorage::default()).unwrap();
-        assert_eq!(other, computed_root);
-        assert_eq!(inner.storage_root_calls.load(Ordering::Relaxed), 1);
-    }
-
-    #[test]
-    fn wiped_message_passer_slots_track_the_override() {
-        let address = Predeploys::L2_TO_L1_MESSAGE_PASSER;
-
-        // Only `state` replaces storage; `state_diff`, other accounts and no override leave the
-        // account's existing trie in place.
-        let replace_all = StateOverride::from_iter([(
-            address,
-            AccountOverride { state: Some(B256HashMap::default()), ..Default::default() },
-        )]);
-        assert_eq!(wiped_message_passer_slots(Some(&replace_all)), Some(B256Map::default()));
-
-        let unrelated = StateOverride::from_iter([(
-            Address::repeat_byte(0x01),
-            AccountOverride { state: Some(B256HashMap::default()), ..Default::default() },
-        )]);
-        assert_eq!(wiped_message_passer_slots(Some(&unrelated)), None);
-        let diff_only = StateOverride::from_iter([(
-            address,
-            AccountOverride { state_diff: Some(B256HashMap::default()), ..Default::default() },
-        )]);
-        assert_eq!(wiped_message_passer_slots(Some(&diff_only)), None);
-        assert_eq!(wiped_message_passer_slots(None), None);
-
-        // Slots re-inserted by the override are hashed, and zero values never become leaves.
-        let slots =
-            [(B256::with_last_byte(1), U256::from(0xaa)), (B256::with_last_byte(2), U256::ZERO)];
-        let described = StateOverride::from_iter([(
-            address,
-            AccountOverride {
-                state: Some(
-                    slots.iter().map(|(slot, value)| (*slot, B256::from(*value))).collect(),
-                ),
-                ..Default::default()
-            },
-        )]);
-        assert_eq!(
-            wiped_message_passer_slots(Some(&described)),
-            Some(B256Map::from_iter([(keccak256(B256::with_last_byte(1)), U256::from(0xaa))]))
-        );
-    }
-
     fn test_api_with_provider(
         provider: TestProvider,
         chain_spec: BaseChainSpec,
+        compute_state_root: bool,
     ) -> BaseEthApi<TestNode, TestRpcConvert> {
         let base_time = BaseTimeCache::default();
         let converter =
@@ -1340,6 +1192,7 @@ mod tests {
             BaseEvmConfig::base(Arc::new(chain_spec)),
         )
         .with_rpc_converter(converter)
+        .compute_state_root_for_eth_simulate(compute_state_root)
         .build_inner();
         BaseEthApi::new(inner, None, U256::ZERO, base_time)
     }
@@ -1368,7 +1221,7 @@ mod tests {
             ExtendedAccount::new(1, U256::ZERO).with_bytecode(bytes!("6001600155")),
         );
 
-        let api = test_api_with_provider(provider, chain_spec);
+        let api = test_api_with_provider(provider, chain_spec, false);
         assert!(!api.compute_state_root_for_eth_simulate());
 
         for trace_transfers in [false, true] {
@@ -1417,8 +1270,9 @@ mod tests {
 
     /// Builds an API whose parent block is post-Isthmus and whose message passer already holds
     /// storage, so a replacement is distinguishable from the parent's own root.
-    async fn api_with_occupied_message_passer(
+    fn api_with_occupied_message_passer(
         parent_root: B256,
+        compute_state_root: bool,
     ) -> (BaseEthApi<TestNode, TestRpcConvert>, B256) {
         let chain_spec = BaseChainSpecBuilder::base_mainnet().isthmus_activated().build();
         let parent_header = Header {
@@ -1436,20 +1290,25 @@ mod tests {
         // Minimal stub at L2ToL1MessagePasser: PUSH1 0x01 PUSH1 0x01 SSTORE
         provider.add_account(
             Predeploys::L2_TO_L1_MESSAGE_PASSER,
-            ExtendedAccount::new(1, U256::ZERO).with_bytecode(bytes!("6001600155")),
+            ExtendedAccount::new(1, U256::ZERO)
+                .with_bytecode(bytes!("6001600155"))
+                .extend_storage([(B256::with_last_byte(1), U256::from(1))]),
         );
-        let api = test_api_with_provider(provider, chain_spec);
+        for _ in 0..4 {
+            provider.add_state_root(B256::repeat_byte(0x55));
+        }
+        let api = test_api_with_provider(provider, chain_spec, compute_state_root);
         (api, parent_sealed.hash())
     }
 
     #[tokio::test]
     async fn simulate_v1_keeps_replaced_message_passer_storage_across_blocks() {
         let parent_root = B256::repeat_byte(0x42);
-        let (api, parent_hash) = api_with_occupied_message_passer(parent_root).await;
+        let (api, parent_hash) = api_with_occupied_message_passer(parent_root, false);
 
         let wipe = StateOverride::from_iter([(
             Predeploys::L2_TO_L1_MESSAGE_PASSER,
-            AccountOverride { state: Some(B256HashMap::default()), ..Default::default() },
+            AccountOverride { state: Some(Default::default()), ..Default::default() },
         )]);
         let write_tx = BaseTransactionRequest::default()
             .from(Address::repeat_byte(0xaa))
@@ -1478,22 +1337,67 @@ mod tests {
                 .expect("chained simulation succeeds");
 
             assert_eq!(blocks[0].inner.header.withdrawals_root, Some(EMPTY_ROOT_HASH));
-            // Later blocks' roots cover only the slots written since the wipe. The parent's own root
-            // would mean the pre-wipe storage leaked back in; the empty trie would mean the write
-            // was dropped.
-            assert!(blocks[0].calls.is_empty());
+            // The executed write restores a value equal to the original base storage value.
+            // It still belongs in the trie, and the next block's repeat write leaves it there.
+            let expected = storage_root_unhashed([(B256::with_last_byte(1), U256::from(1))]);
             for block in &blocks[1..] {
                 assert!(block.calls[0].status);
-                assert_ne!(block.inner.header.withdrawals_root, Some(parent_root));
-                assert_ne!(block.inner.header.withdrawals_root, Some(EMPTY_ROOT_HASH));
+                assert_eq!(block.inner.header.withdrawals_root, Some(expected));
                 assert_eq!(block.inner.header.state_root, B256::ZERO);
             }
-            // The third block rewrites the same slot, so its root matches the second block's.
-            assert_eq!(
-                blocks[2].inner.header.withdrawals_root,
-                blocks[1].inner.header.withdrawals_root
-            );
         }
+    }
+
+    #[rstest::rstest]
+    #[case(false, false)]
+    #[case(false, true)]
+    #[case(true, false)]
+    #[case(true, true)]
+    #[tokio::test]
+    async fn simulate_v1_replaces_earlier_override_storage(
+        #[case] compute_state_root: bool,
+        #[case] trace_transfers: bool,
+    ) {
+        let (api, parent_hash) =
+            api_with_occupied_message_passer(B256::repeat_byte(0x42), compute_state_root);
+        let override_storage = |slots| {
+            StateOverride::from_iter([(
+                Predeploys::L2_TO_L1_MESSAGE_PASSER,
+                AccountOverride { state: Some(slots), ..Default::default() },
+            )])
+        };
+        let slot = B256::with_last_byte(1);
+        let value = B256::with_last_byte(1);
+        let install_slot = override_storage([(slot, value)].into_iter().collect());
+        let empty_storage = override_storage(Default::default());
+
+        let blocks = api
+            .simulate_v1(
+                SimulatePayload {
+                    block_state_calls: vec![
+                        SimBlock { state_overrides: Some(install_slot), ..Default::default() },
+                        SimBlock { state_overrides: Some(empty_storage), ..Default::default() },
+                        SimBlock::default(),
+                    ],
+                    trace_transfers,
+                    validation: false,
+                    return_full_transactions: false,
+                },
+                Some(parent_hash.into()),
+            )
+            .await
+            .expect("chained override simulation succeeds");
+
+        assert_eq!(
+            blocks[0].inner.header.withdrawals_root,
+            Some(storage_root_unhashed([(slot, U256::from(1))]))
+        );
+        for block in &blocks[1..] {
+            assert_eq!(block.inner.header.withdrawals_root, Some(EMPTY_ROOT_HASH));
+        }
+        let expected_state_root =
+            if compute_state_root { B256::repeat_byte(0x55) } else { B256::ZERO };
+        assert!(blocks.iter().all(|block| block.inner.header.state_root == expected_state_root));
     }
 
     #[tokio::test]
@@ -1516,7 +1420,7 @@ mod tests {
         let provider = MockEthProvider::<BasePrimitives>::new().with_chain_spec(chain_spec.clone());
         provider.add_block(parent_sealed.hash(), Block::new(parent_header, BlockBody::default()));
 
-        let api = test_api_with_provider(provider, chain_spec);
+        let api = test_api_with_provider(provider, chain_spec, false);
         let blocks = api
             .simulate_v1(
                 SimulatePayload {

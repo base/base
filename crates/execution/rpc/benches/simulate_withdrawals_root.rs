@@ -1,29 +1,11 @@
 //! Cost of the `eth_simulateV1` withdrawals-root paths.
 //!
-//! Compares the branches `SimulateStateProvider::storage_root` can take for the
-//! `L2ToL1MessagePasser` predeploy, and the pre- and post-fix `isthmus::withdrawals_root` for the
-//! two account shapes it distinguishes:
-//!
-//! - `reuse/untouched`: post-Isthmus base block, predeploy storage unmodified. Answers from the
-//!   base header root without touching the provider.
-//! - `delegate/untouched`: no base root to reuse (pre-Isthmus base block, or a pending base), so
-//!   the provider computes the overlay root.
-//! - `wiped/K`: a `stateOverrides` entry replaced the predeploy's whole storage. The root is built
-//!   from the override's K slots plus any executed writes.
-//!
-//! The provider is a constant-return stub, so every number isolates the logic this change adds or
-//! routes around; the trie walk inside a real provider is identical across both
-//! `isthmus::withdrawals_root` variants and is not what differs here.
-//!
-//! `isthmus/legacy-*` replays the previous implementation (hash every present value, ignore account
-//! status) against the same inputs, so the two variants measure the same work.
-//!
-//! Run with:
-//! ```text
-//! cargo bench -p base-execution-rpc --bench simulate_withdrawals_root
-//! ```
+//! Measures header-root reuse, delegation overhead, and the cost of rooting a complete hashed
+//! replacement trie. The delegate is a constant-return stub: these are adapter timings, not RPC
+//! latency or provider trie timings. Only the untouched cases are comparable to the old adapter.
+//! Run with `cargo bench -p base-execution-rpc --bench simulate_withdrawals_root`.
 
-use alloy_primitives::{Address, B256, U256, keccak256, map::B256Map};
+use alloy_primitives::{Address, B256, U256, keccak256};
 use base_common_consensus::Predeploys;
 use base_execution_rpc::eth::SimulateStateProvider;
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
@@ -61,19 +43,6 @@ impl StorageRootProvider for ConstantRootProvider {
     }
 }
 
-/// Slot count of a busy Base block's message-passer writes, used as the "production" size.
-const PRODUCTION_SLOTS: usize = 1_000;
-
-/// Builds message-passer storage slots as both a plain map and a hashed one.
-fn slots(count: usize) -> (Vec<(U256, U256)>, HashedStorage) {
-    let plain: Vec<(U256, U256)> =
-        (0..count).map(|index| (U256::from(index + 1), U256::from(index + 0xaa))).collect();
-    let hashed = HashedStorage::from_iter(
-        plain.iter().map(|(slot, value)| (keccak256(B256::from(*slot)), *value)),
-    );
-    (plain, hashed)
-}
-
 fn bench_adapter_storage_root(c: &mut Criterion) {
     let mut group = c.benchmark_group("simulate_state_provider/storage_root");
 
@@ -81,51 +50,29 @@ fn bench_adapter_storage_root(c: &mut Criterion) {
     let untouched = HashedStorage::default();
 
     group.bench_function("reuse/untouched", |b| {
-        let provider = SimulateStateProvider::new(
-            &ConstantRootProvider,
-            Some(base_root),
-            None::<B256Map<U256>>,
-        );
+        let provider = SimulateStateProvider::new(&ConstantRootProvider, Some(base_root), false);
         b.iter(|| {
             provider.storage_root(Predeploys::L2_TO_L1_MESSAGE_PASSER, untouched.clone()).unwrap()
         })
     });
 
     group.bench_function("delegate/untouched", |b| {
-        let provider =
-            SimulateStateProvider::new(&ConstantRootProvider, None, None::<B256Map<U256>>);
+        let provider = SimulateStateProvider::new(&ConstantRootProvider, None, false);
         b.iter(|| {
             provider.storage_root(Predeploys::L2_TO_L1_MESSAGE_PASSER, untouched.clone()).unwrap()
         })
     });
 
-    for count in [1usize, PRODUCTION_SLOTS] {
-        let (_, hashed) = slots(count);
-        let wiped: B256Map<U256> = hashed.storage.clone();
-
-        group.bench_with_input(BenchmarkId::new("wiped", count), &count, |b, _| {
-            let provider = SimulateStateProvider::new(
-                &ConstantRootProvider,
-                Some(base_root),
-                Some(wiped.clone()),
-            );
+    for count in [0usize, 1, 1_000] {
+        let storage = HashedStorage::from_iter((1..=count).map(|index| {
+            let slot = U256::from(index);
+            (keccak256(B256::from(slot)), slot)
+        }));
+        group.bench_with_input(BenchmarkId::new("replacement", count), &storage, |b, storage| {
+            let provider = SimulateStateProvider::new(&ConstantRootProvider, Some(base_root), true);
             b.iter(|| {
-                provider
-                    .storage_root(Predeploys::L2_TO_L1_MESSAGE_PASSER, HashedStorage::default())
-                    .unwrap()
-            })
-        });
-
-        // The wipe has to fold in writes executed by the simulated calls.
-        group.bench_with_input(BenchmarkId::new("wiped+executed", count), &count, |b, _| {
-            let provider = SimulateStateProvider::new(
-                &ConstantRootProvider,
-                Some(base_root),
-                Some(wiped.clone()),
-            );
-            b.iter(|| {
-                provider.storage_root(Predeploys::L2_TO_L1_MESSAGE_PASSER, hashed.clone()).unwrap()
-            })
+                provider.storage_root(Predeploys::L2_TO_L1_MESSAGE_PASSER, storage.clone()).unwrap()
+            });
         });
     }
 
