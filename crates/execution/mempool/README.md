@@ -20,11 +20,11 @@ A transaction reaches the pool reduced to `Facts`: its replay slot, what inclusi
 hold at inclusion, its fees, and the budget it uses. The pool rules read nothing else.
 
 - **Lanes.** The transactions of an account's nonce sequence form a lane, whose next nonce is
-  the account's. A nonce channel (`ReplaySlot::Channel`) is a lane whose next nonce is the word at a
-  storage slot, saturated to `u64`, which the pool follows from each block's storage changes
-  like an account nonce. A one-time id is a lane of its own. Ready is a prefix of a lane.
-  One account's lanes share its balance and its cap: a channel stuck on a gap holds its share
-  of the balance, in arrival order, until it is filled, replaced or evicted.
+  the account's. A nonce channel (`ReplaySlot::Channel`) is a lane whose next nonce is the word
+  at a storage slot, saturated to `u64`, which the pool follows from each block's storage
+  changes like an account nonce. A one-time id is a lane of its own. Ready is a prefix of a
+  lane. One account's lanes share its balance and its cap: a channel stuck on a gap holds its
+  share of the balance, in arrival order, until it is filled, replaced or evicted.
 - **Funding.** A transaction an account it charges cannot pay for alone is refused for now
   (`NotNow::InsufficientFunds`), as execution would refuse it at the head. Past that, for each
   account, the charges of every pooled transaction (Ready or Parked, in any role) are summed in
@@ -33,11 +33,12 @@ hold at inclusion, its fees, and the budget it uses. The pool rules read nothing
   or payer: every admission and funding change walks all of an account's charges.
 - **Order.** One fee order per budget, read from the top by the builder and from the bottom by
   eviction, Parked first. Evicting a transaction takes the rest of its lane, in any budget and
-  at an account cap too, so eviction never opens a nonce gap; every entry an eviction looks
-  at, lane suffixes included, counts toward its scan limit. A refusal for a full budget
-  (`NotNow::PoolFull`) carries one above the rank that stopped the scan, when a tip can help: a
-  lower bound on the tip that admits it, not a quote. At the account cap, the victim is
-  a Parked transaction charging the account, outside the newcomer's lane when possible. A base-fee move re-files only the
+  at an account cap too, so eviction never opens a nonce gap. Every entry an eviction looks at,
+  lane suffixes included, counts toward its scan limit, and a victim whose suffix does not fit
+  what is left is passed over. A refusal for a full budget (`NotNow::PoolFull`) carries one
+  above the rank that stopped the scan, when a tip can help: a lower bound on the tip that
+  admits it, not a quote. At the account cap, the victim is a Parked transaction charging the
+  account, outside the newcomer's lane when possible. A base-fee move re-files only the
   transactions whose rank formula changes.
 - **Conditions.** Every condition is indexed by the value it reads and the threshold where its
   truth flips, so a block visits only the conditions its changes flip. Funding is not indexed

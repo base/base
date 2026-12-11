@@ -441,7 +441,8 @@ impl Model {
                 (0..self.txs.len()).filter(|i| in_budget(*i)).collect();
             candidates.sort_by_key(|i| current.standing[*i]);
             // Every entry looked at counts toward the scan: each candidate, and every later
-            // member of a victim's lane, freed already or not.
+            // member of a victim's lane, freed already or not. A victim whose suffix does not
+            // fit the scan left is passed over.
             let mut scan = self.config.max_eviction_scan;
             let mut made_room = false;
             // Stopped by an entry that does not rank below the newcomer, the refusal names the
@@ -465,7 +466,7 @@ impl Model {
                 let suffix = self.txs.iter().filter(|other| {
                     other.lane() == self.txs[i].lane() && other.nonce() > self.txs[i].nonce()
                 });
-                let Some(left) = scan.checked_sub(suffix.count()) else { break };
+                let Some(left) = scan.checked_sub(suffix.count()) else { continue };
                 scan = left;
                 self.evict(i, &mut victims);
                 if fits(&victims) {
@@ -1167,7 +1168,7 @@ proptest! {
 /// A lane suffix counts toward the eviction scan. The newcomer, Ready on sender 3's empty
 /// nonce, needs pool room in a full regular budget. Sender 2's Parked nonce 1 is evicted with its
 /// validity successor, which is not enough, and the next candidate, sender 2's Ready nonce 0,
-/// would bring a suffix of three: the scan of six ends before it.
+/// would bring a suffix of three, more than the scan of six has left: it is passed over.
 #[test]
 fn eviction_scan_counts_lane_suffixes() {
     let admit = |sender, nonce, max_fee, tip, coinbase, size, predicates: Vec<(usize, Op, u64)>| {

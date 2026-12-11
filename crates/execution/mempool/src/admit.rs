@@ -272,9 +272,9 @@ impl<T> Pool<T> {
     /// order: Parked first, then Ready, each strictly below the newcomer and outside its lane. Each
     /// pick takes the victim's whole lane suffix, whatever the budget of its members, so it can
     /// also remove Ready transactions and transactions of the other budget, each ranked below the
-    /// victim. Every entry looked at, lane suffixes included, counts toward
+    /// victim. Every entry looked at, and every suffix taken, counts toward
     /// [`Config::max_eviction_scan`](crate::Config::max_eviction_scan), so a refusal costs at most
-    /// that many steps.
+    /// that many steps. A victim whose suffix does not fit the scan left is passed over.
     ///
     /// A refusal at the first entry that does not rank below the newcomer names the least tip that
     /// outranks that entry: no lower tip could have made pool room, a higher one may still not.
@@ -339,9 +339,9 @@ impl<T> Pool<T> {
             if room.frees(id) || Some(entry.lane) == lane {
                 continue;
             }
-            let Some(left) = scan.checked_sub(self.lane_suffix(id).len() - 1) else {
-                return full(None);
-            };
+            // A suffix the scan left cannot take is passed over: a long lane, its other budget's
+            // members included, must not shield the cheaper victims behind it.
+            let Some(left) = scan.checked_sub(self.lane_suffix(id).len() - 1) else { continue };
             scan = left;
             let freed = room.victims.len();
             self.evict(id, room);
