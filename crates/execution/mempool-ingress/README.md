@@ -30,8 +30,9 @@ is refused, as a node refuses it. A `notNow` for a full pool adds `minPriorityFe
 base fee)`, plus any coinbase tip per gas, that could admit it at the leader then. It is not a
 quote: a transaction that needs more than one eviction's pool room may need more.
 
-A forwarded read is `-32002` while no replica is known to lead (the last leader answered without
-leading, or failed). At most `MAX_READS` reads are in flight to the leader at once; more wait
+Reads go to the last replica that answered as the leader, until another does or a call to it
+fails, so they keep working during a handover. A forwarded read is `-32002` while no replica has
+answered as the leader yet, or after the last one failed. At most `MAX_READS` reads are in flight to the leader at once; more wait
 for a slot, so reads cannot take the leader's connections.
 
 The validity-signature mode should be `verify-if-present` or stronger. The replicas trust what

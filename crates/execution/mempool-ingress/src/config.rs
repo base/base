@@ -33,8 +33,8 @@ pub struct Limits {
     /// Longest one call to a replica may take.
     pub request: Duration,
     /// How long a replica may go without a call: an idle replica gets an empty batch, which keeps
-    /// the leader known. In production, [`LEADER_POLL_INTERVAL`], the pace at which a replica
-    /// learns whether its sequencer leads.
+    /// the leader known and carries a pending gap flag to it. In production,
+    /// [`LEADER_POLL_INTERVAL`], the pace at which a replica learns whether its sequencer leads.
     pub ping: Duration,
     /// Bytes of transactions waiting for one replica. A transaction that would go over is dropped
     /// for that replica, which then reloads the other replicas' pools.

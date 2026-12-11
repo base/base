@@ -301,7 +301,8 @@ async fn the_leaders_verdict_answers_and_both_copies_hold_what_it_holds() -> eyr
 }
 
 /// When the leader changes, the answer moves with it: with no replica leading the user hears
-/// `unknown`, then the new leader answers, a resubmission of the same bytes included.
+/// `unknown` while reads still go to the last leader, then the new leader answers, a resubmission
+/// of the same bytes included.
 #[tokio::test]
 async fn the_answer_follows_the_leader() -> eyre::Result<()> {
     let a = Node::start(Vec::new(), true).await?;
@@ -309,6 +310,16 @@ async fn the_answer_follows_the_leader() -> eyre::Result<()> {
     let (ingress, client) =
         ingress(&a.driver, vec![a.url(), b.url()], Limits::DEFAULT.outbox_bytes).await?;
     let alice = funded_signer();
+    let pending =
+        || client.request::<_, U256>("eth_getTransactionCount", (alice.address(), "pending"));
+
+    // A ping makes A the leader reads go to.
+    for _ in 0..150 {
+        if pending().await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 
     // The handover: A no longer leads, B does not lead yet.
     a.leader.store(false, Ordering::Relaxed);
@@ -317,6 +328,7 @@ async fn the_answer_follows_the_leader() -> eyre::Result<()> {
         refusal(send(&client, &first).await),
         (i64::from(Verdict::UNKNOWN), "unknown".to_owned())
     );
+    assert_eq!(pending().await?, U256::from(1), "reads still go to A, which holds it");
 
     b.leader.store(true, Ordering::Relaxed);
     assert_eq!(send(&client, &first).await?, hash(&first), "B answers for what it holds");

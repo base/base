@@ -119,7 +119,7 @@ pub struct ReplicaTask {
     /// Its outbox.
     pub rx: mpsc::UnboundedReceiver<Item>,
     /// One plus the index of the replica the ingress forwards reads to; 0 for none. A replica sets
-    /// it when it answers as the leader, and clears it when it no longer does or fails.
+    /// it when it answers as the leader, and clears it when its call fails.
     pub leader: Arc<AtomicUsize>,
     /// Timeouts and the outbox bound.
     pub limits: Limits,
@@ -215,8 +215,9 @@ impl ReplicaTask {
             IngressMetrics::gaps_total(replica.label.clone()).increment(1);
         }
         IngressMetrics::leader(replica.label.clone()).set(if answer.leader { 1.0 } else { 0.0 });
+        // A replica that no longer leads keeps the reads until another answers as the leader: its
+        // pool still holds what it answered Held, and the reads would otherwise fail meanwhile.
         if !(replica.may_lead && answer.leader) {
-            self.forget_lead();
             return;
         }
         self.leader.store(replica.index + 1, Ordering::Relaxed);
@@ -228,15 +229,11 @@ impl ReplicaTask {
         }
     }
 
-    /// Counts a call that did not deliver, for `kind`. A replica that fails is not known to lead.
+    /// Counts a call that did not deliver, for `kind`. A replica that fails is not known to lead,
+    /// so reads stop going to it.
     fn failed(&self, kind: &'static str) {
         IngressMetrics::failed_total(self.replica.label.clone(), kind).increment(1);
         IngressMetrics::leader(self.replica.label.clone()).set(0.0);
-        self.forget_lead();
-    }
-
-    /// Stops forwarding reads to this replica, if they went to it.
-    fn forget_lead(&self) {
         let lead = self.replica.index + 1;
         let _ = self.leader.compare_exchange(lead, 0, Ordering::Relaxed, Ordering::Relaxed);
     }

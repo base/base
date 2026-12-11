@@ -24,7 +24,7 @@ pub struct Ingress {
     /// The replicas: the sequencers first, then the shadow builders.
     pub replicas: Vec<Arc<Replica>>,
     /// One plus the index of the replica reads are forwarded to: the last that answered as the
-    /// leader, while it still does. 0 for none.
+    /// leader, until another does or its call fails. 0 for none.
     pub leader: Arc<AtomicUsize>,
     /// Timeouts and the outbox bound.
     pub limits: Limits,
