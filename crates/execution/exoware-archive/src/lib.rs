@@ -85,5 +85,15 @@ pub use handle::{
     DynNodeState, ExowareHistoryReader, ExowareReaderOptions, ExowareStateSession, OpenAttemptGuard,
 };
 
+mod export_protocol;
+pub use export_protocol::{
+    BearerToken, BlockRangeRequest, BlockRequest, CONTENT_TYPE_BINARY,
+    DEFAULT_MAX_EXPORT_BLOCKS_PER_REQUEST, DEFAULT_MAX_RESPONSE_BYTES, EXPORT_TOKEN_ENV,
+    ExportBlocksResponse, ExportHeaderResponse, ExportStatusResponse, MAX_ERROR_BODY_BYTES,
+    MAX_ERROR_REASON_BYTES, MAX_EXPORT_BLOCKS_PER_REQUEST, MAX_REQUEST_BODY_BYTES,
+    ROUTE_EXPORT_BLOCKS, ROUTE_EXPORT_HEADER, ROUTE_EXPORT_STATUS, ROUTE_HEALTH, RawExportBlock,
+    WIRE_PROTOCOL_VERSION, WireError, WireReader, WireWriter,
+};
+
 #[cfg(test)]
 pub mod test_utils;
