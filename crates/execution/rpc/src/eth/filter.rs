@@ -212,8 +212,9 @@ where
         this
     }
 
-    /// Installs a filter whose first poll covers blocks from `install_head` on — the head
-    /// itself for both filter kinds, like the stock handler.
+    /// Installs a filter whose first poll covers blocks from `install_head` on (the head
+    /// itself for log filters, one past the head for block filters, whose first poll must not
+    /// re-report the already-existing head).
     async fn install(
         &self,
         install_head: u64,
@@ -570,10 +571,14 @@ where
     /// Handler for `eth_newBlockFilter`
     async fn new_block_filter(&self) -> RpcResult<FilterId> {
         trace!(target: "rpc::eth", "Serving eth_newBlockFilter");
-        // The head number and hash are read together: the install can never see a head
-        // whose hash a reorg already replaced between two separate reads.
+        // A block filter reports hashes of blocks created after it was installed; the first
+        // poll covers blocks after the installation head, so the head itself is not
+        // re-reported as new. The installation head is still recorded as the tip and in the
+        // history, so a reorg through it is detected and rolled back like any other reorg.
+        // The number and hash are read together, so the anchor is always the head the
+        // install saw.
         let info = self.eth_api.provider().chain_info().map_err(EthFilterError::from)?;
-        self.install(info.best_number, (info.best_number, info.best_hash), None).await
+        self.install(info.best_number + 1, (info.best_number, info.best_hash), None).await
     }
 
     /// Handler for `eth_newPendingTransactionFilter`
@@ -1094,8 +1099,8 @@ mod tests {
         let filter = build_base_filter(provider.clone(), chain_spec);
         let id = EthFilterApiServer::new_block_filter(&filter).await.unwrap();
 
-        // Block 2 arrives on top; the first poll reports the install head and the new block,
-        // as the stock handler does.
+        // Block 2 arrives on top; the first poll reports only the new block, not the
+        // installation head, which the client already knows.
         let block_two = make_executed_block(2, block_one.recovered_block().hash(), emitter, topic);
         provider
             .canonical_in_memory_state()
@@ -1109,7 +1114,8 @@ mod tests {
             FilterChanges::Hashes(hashes) => {
                 assert_eq!(
                     hashes,
-                    vec![block_one.recovered_block().hash(), block_two.recovered_block().hash()]
+                    vec![block_two.recovered_block().hash()],
+                    "the first poll must report only blocks created after the installation head"
                 );
             }
             other => panic!("expected hashes, got {other:?}"),
@@ -1225,18 +1231,12 @@ mod tests {
         let filter = build_base_filter(provider.clone(), chain_spec);
         let id = EthFilterApiServer::new_block_filter(&filter).await.unwrap();
 
-        // A poll at the unchanged genesis head reports the installation head, as the stock
-        // handler does.
+        // A poll at the unchanged genesis head reports nothing: genesis is the installation
+        // head, not a new block.
         let changes = EthFilterApiServer::filter_changes(&filter, id.clone()).await.unwrap();
-        match changes {
-            FilterChanges::Hashes(hashes) => {
-                assert_eq!(hashes, vec![genesis_hash()]);
-            }
-            other => panic!("expected hashes, got {other:?}"),
-        }
+        assert!(matches!(changes, FilterChanges::Empty));
 
-        // The first block arrives; the poll reports its hash (the install head, genesis, is
-        // covered like the stock handler covers it at install).
+        // The first block arrives; the poll reports its hash.
         let block_one = make_executed_block(1, genesis_hash(), emitter, topic);
         provider
             .canonical_in_memory_state()
@@ -1305,6 +1305,52 @@ mod tests {
                 !state.anchor_below_cursor_is_canonical(&provider).unwrap(),
                 "the anchor must report the reorg below the cursor"
             );
+        }
+    }
+
+    /// A block filter's first poll reports only blocks created after the installation head:
+    /// the head the client already knows is not re-reported as new, and a poll at an unchanged
+    /// head reports nothing.
+    #[tokio::test]
+    async fn block_filter_first_poll_skips_installation_head() {
+        let emitter = Address::repeat_byte(0x42);
+        let topic = B256::with_last_byte(0x01);
+
+        let block_one = make_executed_block(1, genesis_hash(), emitter, topic);
+        let (provider, chain_spec) = provider_with_chain(vec![block_one.clone()]);
+
+        let filter = build_base_filter(provider.clone(), chain_spec);
+        let id = EthFilterApiServer::new_block_filter(&filter).await.unwrap();
+
+        // A poll with no new blocks reports nothing: the installation head is not new.
+        let changes = EthFilterApiServer::filter_changes(&filter, id.clone()).await.unwrap();
+        assert!(
+            matches!(changes, FilterChanges::Empty),
+            "the first poll at an unchanged head must not report the head itself"
+        );
+
+        // k real blocks arrive before the next poll; it reports exactly those k blocks, not
+        // k + 1.
+        let block_two = make_executed_block(2, block_one.recovered_block().hash(), emitter, topic);
+        let block_three =
+            make_executed_block(3, block_two.recovered_block().hash(), emitter, topic);
+        provider.canonical_in_memory_state().update_chain(NewCanonicalChain::Commit {
+            new: vec![block_two.clone(), block_three.clone()],
+        });
+        provider
+            .canonical_in_memory_state()
+            .set_canonical_head(block_three.recovered_block().clone_sealed_header());
+
+        let changes = EthFilterApiServer::filter_changes(&filter, id).await.unwrap();
+        match changes {
+            FilterChanges::Hashes(hashes) => {
+                assert_eq!(
+                    hashes,
+                    vec![block_two.recovered_block().hash(), block_three.recovered_block().hash()],
+                    "the poll must report exactly the blocks created after installation"
+                );
+            }
+            other => panic!("expected hashes, got {other:?}"),
         }
     }
 
