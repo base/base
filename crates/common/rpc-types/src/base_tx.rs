@@ -78,9 +78,11 @@ impl TxBaseNonce {
         Some(U256::from_be_bytes(value.0))
     }
 
-    /// Decodes the Solidity-packed `u64` channel nonce from an EVM storage word.
+    /// Decodes the `u64` channel nonce from an EVM storage word. A word above `u64::MAX`, which
+    /// execution refuses to decode, reads as `u64::MAX`: a channel on which no transaction can
+    /// be included, as execution has it, rather than the low bits of the word.
     pub fn decode_channel_nonce(slot_value: U256) -> U256 {
-        slot_value & U256::from(u64::MAX)
+        U256::from(slot_value.saturating_to::<u64>())
     }
 }
 
@@ -457,9 +459,9 @@ mod tests {
     }
 
     #[test]
-    fn channel_nonce_decodes_low_u64() {
+    fn channel_nonce_saturates_a_wide_word() {
         let slot = (U256::ONE << 200) | U256::from(42);
-        assert_eq!(TxBaseNonce::decode_channel_nonce(slot), U256::from(42));
+        assert_eq!(TxBaseNonce::decode_channel_nonce(slot), U256::from(u64::MAX));
     }
 
     #[test]
