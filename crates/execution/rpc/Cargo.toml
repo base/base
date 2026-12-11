@@ -96,6 +96,7 @@ metrics = { workspace = true, optional = true }
 
 [dev-dependencies]
 rstest.workspace = true
+base-execution-consensus.workspace = true
 criterion.workspace = true
 tempfile.workspace = true
 reth-db-api.workspace = true
@@ -107,6 +108,10 @@ reth-provider = { workspace = true, features = ["test-utils"] }
 
 [[bench]]
 name = "insertion"
+harness = false
+
+[[bench]]
+name = "simulate_withdrawals_root"
 harness = false
 
 [features]

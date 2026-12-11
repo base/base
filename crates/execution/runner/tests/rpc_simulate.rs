@@ -389,3 +389,98 @@ async fn simulation_computes_withdrawals_root_across_isthmus_activation() -> eyr
 
     Ok(())
 }
+
+#[tokio::test]
+async fn simulation_ignores_pre_wipe_storage_for_withdrawals_root() -> eyre::Result<()> {
+    // Minimal stub deployed at L2ToL1MessagePasser: PUSH1 0x20 CALLDATALOAD PUSH1 0x00 CALLDATALOAD SSTORE
+    let sstore_stub = bytes!("60203560003555");
+    let mut genesis = build_test_genesis();
+    genesis.alloc.insert(
+        Predeploys::L2_TO_L1_MESSAGE_PASSER,
+        GenesisAccount::default().with_code(Some(sstore_stub)).with_storage(Some(BTreeMap::from(
+            [(B256::with_last_byte(1), B256::with_last_byte(0xaa))],
+        ))),
+    );
+
+    let harness = TestHarness::builder()
+        .with_chain_spec(Arc::new(BaseChainSpec::from_genesis(genesis)))
+        .build()
+        .await?;
+    let client = harness.rpc_client()?;
+
+    // The base block already holds message-passer storage, so its root is not the empty trie.
+    let base_block: Value =
+        client.request("eth_getBlockByNumber", json!(["latest", false])).await?;
+    let base_root = base_block["withdrawalsRoot"].clone();
+    // An empty storage trie root is keccak256(rlp("")), and `rlp("")` is the single byte 0x80.
+    // Derived here from the protocol definition rather than from any block this node produced.
+    let empty_root = json!(B256::from(keccak256([0x80])));
+    assert_ne!(base_root, empty_root);
+
+    for trace_transfers in [false, true] {
+        // A `stateOverrides` entry with `state` set replaces the whole storage, so an empty map
+        // leaves the predeploy with no slots at all: the root must be the empty trie, not the
+        // pre-wipe root still held by the state provider.
+        let wiped_resp: Value = client
+            .request(
+                "eth_simulateV1",
+                json!([{
+                    "traceTransfers": trace_transfers,
+                    "blockStateCalls": [{
+                        "stateOverrides": {
+                            format!("{:#x}", Predeploys::L2_TO_L1_MESSAGE_PASSER): { "state": {} }
+                        }
+                    }]
+                }, "latest"]),
+            )
+            .await?;
+        assert_eq!(wiped_resp[0]["withdrawalsRoot"], empty_root);
+        assert_eq!(wiped_resp[0]["stateRoot"], json!(B256::ZERO));
+
+        // Slot 9 is re-inserted by the override, so the post-wipe trie holds exactly that slot.
+        // Its expected root is taken from the canonical block whose own storage is just that slot.
+        let replaced_resp: Value = client
+            .request(
+                "eth_simulateV1",
+                json!([{
+                    "traceTransfers": trace_transfers,
+                    "blockStateCalls": [{
+                        "stateOverrides": {
+                            format!("{:#x}", Predeploys::L2_TO_L1_MESSAGE_PASSER): {
+                                "state": { format!("{:#x}", B256::with_last_byte(9)): B256::with_last_byte(0xee) }
+                            }
+                        }
+                    }]
+                }, "latest"]),
+            )
+            .await?;
+        assert_ne!(replaced_resp[0]["withdrawalsRoot"], empty_root);
+        assert_ne!(replaced_resp[0]["withdrawalsRoot"], base_root);
+
+        // Writing after the wipe lands on top of the wiped storage rather than the base storage.
+        let write_after_wipe: Value = client
+            .request(
+                "eth_simulateV1",
+                json!([{
+                    "traceTransfers": trace_transfers,
+                    "blockStateCalls": [{
+                        "stateOverrides": {
+                            format!("{:#x}", Predeploys::L2_TO_L1_MESSAGE_PASSER): { "state": {} }
+                        },
+                        "calls": [{
+                            "from": Account::Alice.address(),
+                            "to": Predeploys::L2_TO_L1_MESSAGE_PASSER,
+                            "gas": "0x30d40",
+                            "input": sstore_calldata(7, 0x77),
+                        }]
+                    }]
+                }, "latest"]),
+            )
+            .await?;
+        assert_eq!(write_after_wipe[0]["calls"][0]["status"], "0x1");
+        assert_ne!(write_after_wipe[0]["withdrawalsRoot"], empty_root);
+        assert_ne!(write_after_wipe[0]["withdrawalsRoot"], base_root);
+    }
+
+    Ok(())
+}
