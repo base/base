@@ -3225,6 +3225,47 @@ dependencies = [
 ]
 
 [[package]]
+name = "base-archive-rpc"
+version = "0.0.0"
+dependencies = [
+ "alloy-consensus 2.5.0",
+ "alloy-eips 2.5.0",
+ "alloy-primitives",
+ "alloy-rpc-types-eth 2.5.0",
+ "async-trait",
+ "base-archive",
+ "base-common-chains",
+ "base-common-consensus",
+ "base-common-rpc-types",
+ "base-execution-chainspec",
+ "base-execution-evm",
+ "base-execution-rpc",
+ "base-exoware-archive",
+ "base-node-runner",
+ "base-test-utils",
+ "clap",
+ "eyre",
+ "humantime",
+ "lru 0.16.4",
+ "reth-chainspec",
+ "reth-db",
+ "reth-db-api",
+ "reth-db-common",
+ "reth-execution-types",
+ "reth-node-api",
+ "reth-primitives-traits",
+ "reth-provider",
+ "reth-prune-types",
+ "reth-rpc-convert",
+ "reth-stages-types",
+ "reth-storage-api",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "base-balance-monitor"
 version = "0.0.0"
 dependencies = [
