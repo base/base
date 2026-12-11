@@ -15,6 +15,7 @@ workspace = true
 [dependencies]
 # workspace
 base-archive.workspace = true
+base-node-runner.workspace = true
 base-common-chains.workspace = true
 base-execution-evm.workspace = true
 base-execution-rpc.workspace = true
@@ -27,12 +28,12 @@ base-common-consensus = { workspace = true, features = ["std", "reth"] }
 # reth
 reth-db-api.workspace = true
 reth-provider.workspace = true
+reth-chainspec.workspace = true
 reth-prune-types.workspace = true
 reth-rpc-convert.workspace = true
 reth-rpc-eth-api.workspace = true
 reth-rpc-eth-types.workspace = true
 reth-transaction-pool.workspace = true
-reth-chainspec = { workspace = true, optional = true }
 reth-storage-api = { workspace = true, features = ["db-api"] }
 reth-primitives-traits = { workspace = true, features = ["rpc-compat"] }
 
@@ -57,20 +58,37 @@ clap = { workspace = true, features = ["derive"] }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time", "macros"] }
 
 [dev-dependencies]
+serde.workspace = true
 reth-db.workspace = true
 reth-rpc.workspace = true
 tempfile.workspace = true
+exoware-sdk.workspace = true
+alloy-genesis.workspace = true
+base-protocol.workspace = true
 reth-node-api.workspace = true
 reth-db-common.workspace = true
+reth-node-core.workspace = true
 base-test-utils.workspace = true
-base-node-runner.workspace = true
+alloy-rpc-client.workspace = true
+reth-node-metrics.workspace = true
+tokio-tungstenite.workspace = true
+exoware-simulator.workspace = true
 reth-stages-types.workspace = true
 reth-execution-types.workspace = true
+base-common-precompiles.workspace = true
+base-execution-base-tx-rpc-node.workspace = true
 serde_json = { workspace = true, features = ["std"] }
+base-archive = { workspace = true, features = ["metrics"] }
 reth-provider = { workspace = true, features = ["test-utils"] }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+base-node-runner = { workspace = true, features = ["test-utils"] }
+base-exoware-archive = { workspace = true, features = ["metrics"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread"] }
+
+[[test]]
+name = "archive_e2e"
+required-features = ["exoware"]
 
 [features]
 default = []
-exoware = [ "dep:base-exoware-archive", "dep:humantime", "dep:reth-chainspec" ]
+exoware = [ "dep:base-exoware-archive", "dep:humantime" ]
 metrics = [ "base-archive/metrics", "base-exoware-archive?/metrics" ]

@@ -2,6 +2,8 @@
 
 use std::{env, path::PathBuf, sync::Arc, time::Duration};
 
+#[cfg(feature = "archive")]
+use base_archive_rpc::{ArchiveArgs, ArchiveExtension};
 use base_builder_metering::{
     DEFAULT_METERING_STORE_MAX_CAPACITY, DEFAULT_METERING_STORE_TTL_SECS, MeteringStore,
     MeteringStoreExtension,
@@ -267,6 +269,11 @@ pub struct StandardNodeArgs {
     /// Shadow indexer `ExEx` arguments.
     #[command(flatten)]
     pub shadow_indexer: ShadowIndexerArgs,
+
+    /// External archive arguments.
+    #[cfg(feature = "archive")]
+    #[command(flatten)]
+    pub archive: ArchiveArgs,
 }
 
 /// CLI arguments for a Base execution node embedded by the unified RPC command.
@@ -451,6 +458,8 @@ impl From<RpcStandardNodeArgs> for StandardNodeArgs {
             rpc: args,
             metering: MeteringArgs::default(),
             shadow_indexer: ShadowIndexerArgs::default(),
+            #[cfg(feature = "archive")]
+            archive: ArchiveArgs::default(),
         }
     }
 }
@@ -705,6 +714,12 @@ impl StandardBaseRethNode {
         // RPC methods, so each overridden method must have exactly one owner:
         //   - TxBaseRpcExtension: owns eth_getTransactionCount, eth_estimateGas
         //     and eth_call.
+        //   - ArchiveExtension (under `archive` + a backend feature such as
+        //     `exoware-archive`, when a backend URL is set): overrides historical
+        //     eth_block/tx/receipt/log/filter/feeHistory/state read methods and
+        //     re-registers eth_getTransactionCount, delegating local and non-zero
+        //     nonce_key calls to TxBaseEthApiExt; MUST be installed after
+        //     TxBaseRpcExtension.
         //   - ProofsHistoryExtension: registers eth_getProof variants (disjoint from
         //     the above, so it can sit anywhere in the chain).
         // New extensions touching the same RPC methods MUST coordinate ownership
@@ -783,6 +798,10 @@ impl StandardBaseRethNode {
         runner.install_ext::<ProofsHistoryExtension>(rollup_args.clone());
         Self::install_upgrade_signal_runtime_extension(&mut runner, &rollup_args)?;
         runner.install_ext::<TxBaseRpcExtension>(());
+        // After `TxBaseRpcExtension`: the archive re-registers `eth_getTransactionCount` and
+        // delegates local calls and non-zero nonce keys to the Base transaction override.
+        #[cfg(feature = "archive")]
+        runner.install_ext::<ArchiveExtension>(args.archive);
         Ok(runner)
     }
 
@@ -1577,5 +1596,44 @@ mod tests {
 
         StandardBaseRethNode::runner(args)
             .expect("STATE_ and unknown schedule names must not fail opcode parse");
+    }
+
+    #[cfg(feature = "exoware-archive")]
+    #[test]
+    fn test_standard_node_args_parses_exoware_archive_flags() {
+        let off = CommandParser::<StandardNodeArgs>::parse_from(["reth"]).args;
+        assert!(!off.archive.enabled());
+
+        let args = CommandParser::<StandardNodeArgs>::parse_from([
+            "reth",
+            "--archive.exoware.url",
+            "http://127.0.0.1:9000",
+            "--archive.exoware.provision",
+            "--archive.exoware.segment-blocks",
+            "16",
+        ])
+        .args;
+        assert_eq!(
+            args.archive.exoware,
+            base_archive_rpc::ExowareArchiveArgs {
+                archive_exoware_url: Some("http://127.0.0.1:9000".to_string()),
+                archive_exoware_provision: true,
+                archive_exoware_segment_blocks: 16,
+                ..base_archive_rpc::ExowareArchiveArgs::default()
+            }
+        );
+        StandardBaseRethNode::runner(args).expect("runner builds with archive flags");
+    }
+
+    #[cfg(not(feature = "exoware-archive"))]
+    #[test]
+    fn test_standard_node_args_omits_exoware_flags_when_feature_disabled() {
+        let err = CommandParser::<StandardNodeArgs>::try_parse_from([
+            "reth",
+            "--archive.exoware.url",
+            "http://127.0.0.1:9000",
+        ])
+        .expect_err("exoware flags must be absent when feature is off");
+        assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
     }
 }
