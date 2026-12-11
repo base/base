@@ -22,9 +22,13 @@ pub(crate) struct TestTx {
     pub(crate) id: u64,
     /// Sender.
     pub(crate) sender: Address,
-    /// Nonce, unless `one_time_id` is set.
+    /// Nonce, unless `one_time_id` is set: in the account nonce sequence, or in `channel`.
     pub(crate) nonce: u64,
-    /// One-time id, instead of a nonce. Needs a window that ends.
+    /// Storage slot of a nonce channel, whose word is the next nonce, instead of the account
+    /// nonce.
+    pub(crate) channel: Option<StorageSlot>,
+    /// One-time id, instead of a nonce. Needs a window that ends. Takes precedence over
+    /// `channel`.
     pub(crate) one_time_id: Option<B256>,
     /// Protocol time window.
     pub(crate) window: Window,
@@ -55,6 +59,7 @@ impl TestTx {
             id,
             sender,
             nonce,
+            channel: None,
             one_time_id: None,
             window: Window::ANY,
             max_fee: 100,
@@ -76,9 +81,10 @@ impl TestTx {
 
     /// Its replay slot.
     pub(crate) const fn replay_slot(&self) -> ReplaySlot {
-        match self.one_time_id {
-            Some(id) => ReplaySlot::OneTimeId(id),
-            None => ReplaySlot::Nonce(self.nonce),
+        match (self.one_time_id, self.channel) {
+            (Some(id), _) => ReplaySlot::OneTimeId(id),
+            (None, Some(slot)) => ReplaySlot::Channel(slot, self.nonce),
+            (None, None) => ReplaySlot::Nonce(self.nonce),
         }
     }
 
@@ -190,8 +196,11 @@ impl World {
         let mut accounts: Vec<Address> =
             facts.charges().iter().map(|charge| charge.account).collect();
         let mut storage = Vec::new();
-        for (_, condition) in tx.predicate_conditions() {
-            let key = condition.key;
+        let next_nonce_key = facts.lane_key().next_nonce_key();
+        for key in next_nonce_key
+            .into_iter()
+            .chain(tx.predicate_conditions().map(|(_, condition)| condition.key))
+        {
             match key {
                 Key::Balance(address) | Key::Nonce(address) => accounts.push(address),
                 Key::Storage(slot) => storage.push((slot, self.value(Key::Storage(slot)))),

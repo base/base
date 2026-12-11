@@ -68,6 +68,9 @@ rules read nothing else.
 
 `Pool::audit` recomputes every derived value (lane prefixes, terms, funding sums, waits, order
 positions, condition truths, budget usage) from the stored transactions and reports the first
-mismatch. `tests/model.rs` drives the pool and a naive model through random admissions, blocks,
-rewinds, environment changes, rejections, false wakes and rechecks, and compares every answer and
-the full state after each step. Raise the number of cases with `PROPTEST_CASES`.
+mismatch. `tests/lean_model.rs` drives the pool and the Lean model in `lean/mempool` through
+random admissions, blocks, rewinds, environment changes, rejections, false wakes and rechecks, and
+compares every answer and the full state after each step, then runs `Pool::audit`. It needs the
+model built, so it is ignored by default: `lean/mempool/check.sh` builds the model and runs it,
+and the `lean-mempool` CI job runs that script on changes to the pool, the model, the
+dependencies or the toolchain. Raise the number of cases with `PROPTEST_CASES`.
