@@ -4960,7 +4960,11 @@ version = "0.0.0"
 dependencies = [
  "alloy-consensus 2.5.0",
  "alloy-eips 2.5.0",
+ "alloy-evm",
+ "alloy-hardforks 0.4.11",
  "alloy-primitives",
+ "alloy-signer 2.5.0",
+ "alloy-signer-local 2.5.0",
  "alloy-sol-types",
  "base-common-base-tx",
  "base-common-chains",
@@ -4971,6 +4975,7 @@ dependencies = [
  "base-common-l1-fees",
  "base-execution-base-tx",
  "base-mempool",
+ "proptest",
  "revm",
  "thiserror 2.0.21",
 ]
