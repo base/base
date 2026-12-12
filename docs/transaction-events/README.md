@@ -20,7 +20,7 @@ inclusion, and legacy flashblock events default to 30 days. Ingest rejects event
 whose `event_time` is already outside its window or more than an hour in the
 future. A retried `event_id` dedupes only within the same UTC hour of its
 `event_time`. `TXPOOL_SEND_RAW_TRANSACTION_VALIDITY` uses the same warm window as
-`TXPOOL_SEND_RAW_TRANSACTION`. `BUILDER_EXPIRED` and the legacy
+`TXPOOL_SEND_RAW_TRANSACTION`. `BUILDER_EXPIRED` and
 `BUILDER_DEFERRED` use the same hot window as the other per-attempt builder
 decisions.
 
@@ -223,48 +223,48 @@ including `BUILDER_EXPIRED`, `BUILDER_ACCEPTED`, and
 `BUILDER_INCLUDED` — must not repeat that list; join them back by `tx_hash`. A
 replacement is a fresh admission with its own `tx_hash` and/or predicate list;
 `TXPOOL_REPLACED.replacement_hash` links the outgoing transaction to the
-incoming one. `base_insertValidatedTransaction` uses
+incoming one. `base_insertValidatedTransactionsV2` uses
 `TXPOOL_VALIDATED_INSERT_ACCEPTED` / `TXPOOL_VALIDATED_INSERT_REJECTED`.
 
 Forwarding:
 
 - `TXPOOL_BUILDER_CONSUMED` (retired)
-- `TXPOOL_BUILDER_FORWARD_ATTEMPT`
+- `TXPOOL_BUILDER_FORWARD_ATTEMPT` (retired)
 - `TXPOOL_BUILDER_FORWARD_SUCCESS` (retired)
 - `TXPOOL_BUILDER_FORWARD_FAILURE` (retired)
 - `TXPOOL_BUILDER_FORWARD_DROPPED`
 - `TXPOOL_VALIDATED_INSERT_ACCEPTED`
 - `TXPOOL_VALIDATED_INSERT_REJECTED`
 
-A mempool node forwards each pending transaction to every configured builder,
-and forwards it again every `--tx-forwarding-resend-after-ms` while it stays
-pending. A transaction carrying validity predicates is resent only after its
-forward to that builder failed. Each destination has its own pool reader and queue, so the mempool
-node does not journal the hand-off: it no longer emits
-`TXPOOL_BUILDER_CONSUMED`, `TXPOOL_BUILDER_FORWARD_SUCCESS` or
-`TXPOOL_BUILDER_FORWARD_FAILURE`. A send that reaches a builder is recorded by
+The ingress (`base ingress`, producer `base-ingress`) sends each transaction to
+every replica of the mempool: the sequencers and the shadow builders. It journals
+the receipt as `TXPOOL_SEND_RAW_TRANSACTION` or
+`TXPOOL_SEND_RAW_TRANSACTION_VALIDITY` and does not journal the hand-off to each
+replica. The mempool nodes that forwarded to builders before the ingress emitted
+the four retired types, which stay in the schema so historical journals still
+parse. A send that reaches a builder is recorded by
 that builder as `TXPOOL_VALIDATED_INSERT_ACCEPTED` or
 `TXPOOL_VALIDATED_INSERT_REJECTED`, whose event ID includes the builder host and
 which only the active sequencer journals. Every builder receives every
-transaction, so a node-side failure row per destination duplicated the leader's
-verdict and added standby and canary verdicts that never decide inclusion; on
-mainnet those were 88% of the rows. Per-builder rejection counts remain in the
-forwarder metrics. A send that never reaches the builder is recorded by the
-mempool node as `TXPOOL_BUILDER_FORWARD_DROPPED`, and
-`TXPOOL_BUILDER_FORWARD_ATTEMPT` is emitted only for RPC retries
-(`data.attempt` >= 1). The time a transaction was queued for each destination,
-its position in the pool iterator, and how many times it was resent are not
-journaled; the reader and forwarder metrics cover them in aggregate.
+transaction, so a sender-side row per destination would duplicate the leader's
+verdict and add the verdicts of standby sequencers and shadow builders, which never decide
+inclusion. A transaction that never reaches a replica is recorded by the ingress as
+`TXPOOL_BUILDER_FORWARD_DROPPED`, with the replica in `data.copy` and the cause in
+`data.kind`: `bytes` (the replica's outbox was full), `transport`, `timeout` or
+`refused`. The
+ingress metrics count the same drops per replica, under the `copy` label.
 
-One builder verdict is not journaled: a capacity discard. When a store of the
-builder's pool (validity, standard or Base transaction sidecar) is full and evicts the
-newcomer on arrival (`PoolErrorKind::DiscardedOnInsert`), the insert RPC still
-returns the error, but the builder emits no `TXPOOL_VALIDATED_INSERT_REJECTED`,
-whether or not the transaction carries validity predicates. A full pool discards
-on most inserts, and only the aggregate is needed to tell that a pool is full:
-`txpool.builder_rpc.txs_rejected{reason="discarded_on_insert"}`
-counts the discards from all three stores, and `txpool.validity.evicted` and
-`txpool.validity.pool_transactions` give the validity pool's evictions and
+One builder verdict is not journaled: a capacity discard. With the mempool off, a
+store of the builder's pool (validity, standard or Base transaction sidecar) that
+is full evicts the newcomer on arrival (`PoolErrorKind::DiscardedOnInsert`). With
+it on, the mempool refuses it for now because the pool or one of its accounts is
+full. The insert RPC still returns the error, but the builder emits no
+`TXPOOL_VALIDATED_INSERT_REJECTED`. A full pool discards on most inserts, and only
+the aggregate is needed to tell that a pool is full:
+`txpool.builder_rpc.txs_rejected` counts the discards, under
+`reason="discarded_on_insert"` with the mempool off and `reason="pool_full"` or
+`"account_full"` with it on. `txpool.validity.evicted` and
+`txpool.validity.pool_transactions` give the old validity pool's evictions and
 occupancy (in Datadog: `base.reth_txpool_builder_rpc_txs_rejected.count`,
 `base.reth_txpool_validity_evicted.count` and
 `base.reth_txpool_validity_pool_transactions`). Every other pool rejection
@@ -274,41 +274,35 @@ from the leader did not necessarily fail to reach it. Capacity discards leave no
 verdict, and neither do inserts the builder refuses before asking the pool
 (undecodable bytes, extension or validity-signature policy, an oversized batch).
 
-`TXPOOL_BUILDER_FORWARD_DROPPED` is emitted only for transaction-scoped drops
-where the forwarding task still knows the `tx_hash`, such as final RPC failure
-after retries. Broadcast lag is intentionally excluded from the transaction
-journal and remains visible through logs and metrics.
-
 Builder:
 
 - `BUILDER_ACCEPTED`
 - `BUILDER_REJECTED`
+- `BUILDER_DEFERRED`
 - `BUILDER_EXPIRED`
 - `BUILDER_INCLUDED`
 - `BUILDER_PAYLOAD_FINALIZED`
 - `BUILDER_FLASHBLOCK_STARTED` (legacy)
 - `BUILDER_FLASHBLOCK_PUBLISHED` (legacy)
 - `BUILDER_FLASHBLOCK_BUILD_STOPPED` (legacy)
-- `BUILDER_DEFERRED` (legacy)
 
 The three `BUILDER_FLASHBLOCK_*` types are legacy events from the retired
 Flashblocks builder: they stay in the schema so historical journals still parse,
 and no current builder emits them.
-`BUILDER_DEFERRED` is legacy too: builders journaled it when they parked a
-validity transaction, with `data.defer_reason` set to
-`validity_predicate_not_satisfied` or `predicate_eval_budget_exhausted`. It
-stays in the schema so journals from those builders still parse, and no
-current builder emits it.
+Older builders journaled `BUILDER_DEFERRED` when they parked a validity
+transaction, with `data.defer_reason` set to
+`validity_predicate_not_satisfied` or `predicate_eval_budget_exhausted`; no
+current builder emits those two reasons.
 
-Leader gating: every sequencer runs a builder, and every mempool node forwards
-every transaction to every builder, so without gating each builder journals its
+Leader gating: every sequencer runs a builder, and the ingress sends every
+transaction to every builder, so without gating each builder journals its
 own `TXPOOL_VALIDATED_INSERT_ACCEPTED` or `TXPOOL_VALIDATED_INSERT_REJECTED`
 verdict for the same transaction (five rows per transaction on mainnet). Only
 the active sequencer builds blocks, so only its journal, verdicts included, is
 kept. The builder polls the local consensus node's
-`admin_sequencerActive` when `--builder.transaction-events.consensus-url` (for
+`admin_sequencerActive` when `--builder.consensus-url` (for
 example `http://localhost:9545`) is set, every
-`--builder.transaction-events.leader-poll-interval-ms` (default 500), and
+`--builder.leader-poll-interval-ms` (default 500), and
 journals nothing while the answer is `false`. The unified `base sequencer`
 binary runs the consensus node in the same process and defaults the URL to that
 node's own admin RPC (`--rpc.addr`/`--rpc.port`, requires `--rpc.enable-admin`),
@@ -327,14 +321,25 @@ only when the leader's pool rejects it, and around a transfer, for
 one poll interval plus the request's latency, either both or neither sequencer
 may journal.
 
-Builder caveat: `BUILDER_ACCEPTED`, `BUILDER_REJECTED`, and `BUILDER_EXPIRED`
-are emitted per payload-building attempt and include
+Builder caveat: `BUILDER_ACCEPTED`, `BUILDER_REJECTED`, `BUILDER_DEFERRED`, and
+`BUILDER_EXPIRED` are emitted per payload-building attempt and include
 `payload_id` and `block_number`. The same transaction can therefore produce
 multiple decision events across build attempts. The builder does not emit
 `BUILDER_CONSIDERED`. The native builder journals only validity-gated
-candidates; a candidate whose
-predicates pass but which is then skipped (block limits, resource metering,
-coinbase tip, nonce or EVM validation) gets `BUILDER_REJECTED`. A candidate
+candidates. A candidate whose predicates pass but which the build then skips
+gets `BUILDER_REJECTED` when it is rejected for good (`data.permanent` is
+always `true`): the EVM failed it in the mempool's build and no earlier write of
+the block explains the failure, its nonce is already used, or resource metering excludes it
+for good. It gets `BUILDER_DEFERRED`,
+with the reason in `data.defer_reason` and its detail in `data.defer_detail`,
+when a later build may still include it: block gas, DA or size limits,
+resource metering for this block, the coinbase tip, a failed state read, an EVM
+failure an earlier write of the block explains (a lack of funds or a nonce failure), or an
+EVM failure the legacy pool keeps. Such a candidate is deferred again on each
+build that reaches it and skips it, so the same reason repeats until it is
+included or removed. The mempool's build stops once the smallest transaction
+no longer fits the block, so the candidates behind that point get no event from
+that build. A candidate
 the builder parks gets no event, whether its predicate is not satisfied or
 the build had already spent its time budget for evaluating validity
 predicates. Parking is the most frequent builder decision and almost never
@@ -365,8 +370,8 @@ root, or RPC response changes.
 `BUILDER_INCLUDED` is emitted when the builder finalizes the payload it can
 serve via `engine_getPayload` and includes
 `data.inclusion_signal = "builder_finalized_payload"`. The payload loop emits
-nonce and validation skips as `BUILDER_REJECTED` rather than inventing
-replacement relationships. `BUILDER_PAYLOAD_FINALIZED` is emitted once for each
+nonce and validation skips as `BUILDER_REJECTED` or `BUILDER_DEFERRED` rather
+than inventing replacement relationships. `BUILDER_PAYLOAD_FINALIZED` is emitted once for each
 built payload and links `payload_id` to the builder's block hash and number even
 when the payload contains no user transactions. It includes `data.parent_hash`,
 `data.transaction_count`, `data.gas_used`, `data.gas_limit`, and

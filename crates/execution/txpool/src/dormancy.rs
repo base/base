@@ -9,9 +9,10 @@ use alloy_primitives::{
     B256, TxHash,
     map::{B256Map, B256Set, HashMap},
 };
+use base_mempool_rpc::{ValidityOperator, ValidityPredicate};
 use revm::{database::TransitionState, state::EvmState};
 
-use crate::{ParkedPredicateIndex, ValidityOperator, ValidityPredicate, two_d_nonce_pool::LaneId};
+use crate::{ParkedPredicateIndex, two_d_nonce_pool::LaneId};
 
 /// Where the native builder keeps the validity transactions it parked from one block to the next.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

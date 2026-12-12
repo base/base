@@ -7,9 +7,8 @@ use std::{
 };
 
 use alloy_primitives::{B256, TxHash, map::B256Set};
-use base_execution_txpool::{
-    BasePooledTx, BestTransactionsHold, PredicateContext, ValidityConditions, ValidityPredicate,
-};
+use base_execution_txpool::{BasePooledTx, BestTransactionsHold, ValidityConditions};
+use base_mempool_rpc::{PredicateContext, ValidityPredicate};
 use parking_lot::Mutex;
 use reth_tasks::Runtime;
 use reth_transaction_pool::ValidPoolTransaction;
@@ -571,7 +570,7 @@ impl RestingPredicateStore {
 #[cfg(test)]
 mod tests {
     use alloy_primitives::{Address, U256};
-    use base_execution_txpool::ValidityOperator;
+    use base_mempool_rpc::ValidityOperator;
     use revm::{
         database::{AccountStatus, TransitionAccount, TransitionState, states::StorageSlot},
         state::{Account, AccountInfo},

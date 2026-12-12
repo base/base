@@ -1,6 +1,6 @@
 //! Benchmarks for compiled validity conditions (validity predicate batches): ingestion,
-//! repeated evaluation in the candidate loop, resting/parking membership checks, and
-//! builder forwarding, plus a retained-memory report per predicate mix.
+//! repeated evaluation in the candidate loop and resting/parking membership checks, plus a
+//! retained-memory report per predicate mix.
 //!
 //! Timing predicates are interleaved with state predicates rather than leading the batch,
 //! so the benchmark exercises wire orders where the block-number predicate is not first.
@@ -18,7 +18,6 @@ use std::{
     alloc::{GlobalAlloc, Layout, System},
     hint::black_box,
     sync::atomic::{AtomicUsize, Ordering},
-    time::Instant,
 };
 
 use alloy_consensus::{InMemorySize, SignableTransaction, TxEip1559};
@@ -26,13 +25,12 @@ use alloy_eips::eip2718::Encodable2718;
 use alloy_primitives::{Address, Bytes, Signature, TxKind, U256};
 use base_common_consensus::{BaseTransactionSigned, BaseTxEnvelope};
 use base_execution_payload_builder::ValidityPredicateKey;
-use base_execution_txpool::{
-    BasePooledTransaction, PredicateContext, TransactionValidity, ValidatedTransactionExtensions,
-    ValidityConditions, ValidityOperator, ValidityPredicate,
+use base_execution_txpool::{BasePooledTransaction, ValidityConditions};
+use base_mempool_rpc::{
+    PredicateContext, TransactionValidity, ValidityOperator, ValidityPredicate,
 };
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput};
 use reth_primitives_traits::Recovered;
-use reth_transaction_pool::{TransactionOrigin, ValidPoolTransaction, identifier::TransactionId};
 use revm::{database::InMemoryDB, state::AccountInfo};
 
 /// Counts allocations so the report can show real allocator traffic next to `heap_size`.
@@ -246,17 +244,6 @@ fn json_decoded(predicates: Vec<ValidityPredicate>) -> TransactionValidity {
     serde_json::from_str(&json).expect("deserializes")
 }
 
-fn pooled(transaction: BasePooledTransaction) -> ValidPoolTransaction<BasePooledTransaction> {
-    ValidPoolTransaction {
-        transaction,
-        transaction_id: TransactionId::new(0.into(), NONCE),
-        propagate: false,
-        timestamp: Instant::now(),
-        origin: TransactionOrigin::Private,
-        authority_ids: None,
-    }
-}
-
 fn report_memory() {
     let plain_size = transfer(Vec::new()).size();
     println!(
@@ -454,18 +441,6 @@ fn membership(c: &mut Criterion) {
     group.finish();
 }
 
-/// Builder forwarding: extracting the wire sidecar from a pooled transaction.
-fn forward(c: &mut Criterion) {
-    let mut group = c.benchmark_group("validity_conditions/forward");
-    for mix in MIXES {
-        let transaction = pooled(transfer(mix.predicates()));
-        group.bench_function(BenchmarkId::new("extract", mix.name), |b| {
-            b.iter(|| black_box(TransactionValidity::extract(&transaction)));
-        });
-    }
-    group.finish();
-}
-
 fn main() {
     report_memory();
     let mut criterion = Criterion::default().configure_from_args();
@@ -473,6 +448,5 @@ fn main() {
     evaluate(&mut criterion);
     evaluate_pool(&mut criterion);
     membership(&mut criterion);
-    forward(&mut criterion);
     criterion.final_summary();
 }

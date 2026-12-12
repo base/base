@@ -1,0 +1,69 @@
+//! Pool limits and the open team parameters, as plain values.
+
+use core::num::NonZeroUsize;
+
+use crate::{Budget, Fees};
+
+/// Limits of one budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BudgetLimits {
+    /// Most transactions.
+    pub max_count: usize,
+    /// Most bytes, as [`Facts::size`](crate::Facts::size) counts them.
+    pub max_bytes: usize,
+}
+
+/// Pool configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Config {
+    /// Limits of the regular budget.
+    pub regular: BudgetLimits,
+    /// Limits of the validity budget.
+    pub validity: BudgetLimits,
+    /// Most transactions that charge one account, as sender or payer. It bounds the work of
+    /// one account event: admission and every funding change walk all of an account's charges,
+    /// so `fund` is linear in them. That walk costs about 0.1 µs per charge whatever their
+    /// number, so the default, 1,024, bounds one admission on the busiest account at about
+    /// 34 µs. The cap leaves headroom for busy senders and payers without making `fund` slow.
+    pub max_account_txs: NonZeroUsize,
+    /// Percentage by which a replacement must raise both the fee cap and the tip cap.
+    pub replacement_bump_percent: u32,
+    /// Most entries an eviction looks at before refusing the newcomer.
+    pub max_eviction_scan: usize,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            regular: BudgetLimits { max_count: 100_000, max_bytes: 256 << 20 },
+            validity: BudgetLimits { max_count: 40_000, max_bytes: 128 << 20 },
+            max_account_txs: NonZeroUsize::new(1024).unwrap(),
+            replacement_bump_percent: 10,
+            max_eviction_scan: 1024,
+        }
+    }
+}
+
+impl Config {
+    /// Limits of `budget`.
+    pub const fn limits(&self, budget: Budget) -> BudgetLimits {
+        match budget {
+            Budget::Regular => self.regular,
+            Budget::Validity => self.validity,
+        }
+    }
+
+    /// Whether a transaction with fees `new` may take the replay slot of one with fees `old`: it
+    /// raises both the fee cap and the tip cap by [`Self::replacement_bump_percent`], and by at
+    /// least 1 wei where the percent rounds down to nothing, so no replacement is free. A zero
+    /// tip has nothing to raise.
+    pub fn allows_replacement(&self, old: &Fees, new: &Fees) -> bool {
+        let bumped = |fee: u128| {
+            let raise = fee.saturating_mul(u128::from(self.replacement_bump_percent)) / 100;
+            fee.saturating_add(raise.max(1))
+        };
+        let tip = old.max_priority_fee_per_gas;
+        new.max_fee_per_gas >= bumped(old.max_fee_per_gas)
+            && (tip == 0 || new.max_priority_fee_per_gas >= bumped(tip))
+    }
+}

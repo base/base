@@ -7,9 +7,10 @@ use alloy_primitives::{
     Address, TxHash, U256,
     map::{AddressMap, B256Map, B256Set, HashMap, U256Map, U256Set},
 };
+use base_mempool_rpc::{PredicateContext, ValidityOperator, ValidityPredicate};
 use revm::{Database, database::TransitionState, state::EvmState};
 
-use crate::{PredicateContext, ValidityConditions, ValidityOperator, ValidityPredicate};
+use crate::ValidityConditions;
 
 /// The number of parked predicates at which a flat bucket becomes ordered by default.
 pub const DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD: usize = 32;
@@ -719,6 +720,7 @@ pub mod test_utils {
 #[cfg(test)]
 mod tests {
     use alloy_primitives::{Address, B256, U256, map::B256Set};
+    use base_mempool_rpc::{PredicateContext, ValidityOperator, ValidityPredicate};
     use revm::{
         database::{AccountStatus, InMemoryDB, TransitionAccount, TransitionState},
         state::{Account, AccountInfo, EvmState, EvmStorageSlot},
@@ -730,7 +732,7 @@ mod tests {
         ValidityPredicateKey,
         test_utils::{ReadError, RecordingDatabase},
     };
-    use crate::{PredicateContext, ValidityConditions, ValidityOperator, ValidityPredicate};
+    use crate::ValidityConditions;
 
     fn balance(address: Address, op: ValidityOperator, value: u64) -> ValidityPredicate {
         ValidityPredicate::Balance { address, op, value: U256::from(value) }

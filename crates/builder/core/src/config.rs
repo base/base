@@ -1,16 +1,18 @@
 //! Builder Configuration
 
-use core::time::Duration;
+use core::{num::NonZeroUsize, time::Duration};
 use std::sync::Arc;
 
 use base_execution_payload_builder::{
     DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD,
     config::{BaseBuilderConfig, BaseDAConfig, GasLimitConfig},
 };
+use base_mempool_actor::SharedMempool;
+use url::Url;
 
 use crate::{
-    BuilderMetrics, NoopMeteringProvider, RejectionCache, ResourceMeteringConfig,
-    SharedMeteringProvider,
+    BuilderMetrics, MempoolFlag, NoopMeteringProvider, RejectionCache, ReplicaApiExtensionConfig,
+    ResourceMeteringConfig, SharedMeteringProvider,
 };
 
 /// Configuration values for the Base block builder.
@@ -56,13 +58,30 @@ pub struct BuilderConfig {
     /// IO from the engine's validation-path IO. Adds overhead to every state read, so this is
     /// driven by reth's `--engine.state-provider-metrics` and stays off by default.
     pub state_provider_metrics: bool,
+
+    /// How the node runs the new mempool.
+    pub mempool_flag: MempoolFlag,
+
+    /// Check workers of the new mempool.
+    pub mempool_workers: NonZeroUsize,
+
+    /// Replica RPC URLs of the other replicas, whose pool the new mempool reloads at start.
+    pub mempool_replicas: Vec<Url>,
+
+    /// The replica RPC's checks on validity predicates, which the new mempool also holds what
+    /// it reloads from its replicas to.
+    pub replica_api: ReplicaApiExtensionConfig,
+
+    /// The new mempool, set once by the payload service when it starts, before the RPC
+    /// modules are built. Shared by reference with the replica RPC.
+    pub mempool: SharedMempool,
 }
 
 impl BuilderConfig {
     /// Native payload builder settings derived from this configuration.
     ///
     /// The rejection cache and metering provider are shared by reference so the build loop and
-    /// the `meterBundle` and `insertValidatedTransaction` RPC paths observe the same state.
+    /// the `meterBundle` RPC path observe the same state.
     pub fn payload_builder_config(&self) -> BaseBuilderConfig {
         BaseBuilderConfig {
             da_config: self.da_config.clone(),
@@ -99,6 +118,11 @@ impl core::fmt::Debug for BuilderConfig {
             .field("rejection_cache_size", &self.rejection_cache.entry_count())
             .field("manifest_precheck_enabled", &self.manifest_precheck_enabled)
             .field("state_provider_metrics", &self.state_provider_metrics)
+            .field("mempool_flag", &self.mempool_flag)
+            .field("mempool_workers", &self.mempool_workers)
+            .field("mempool_replicas", &self.mempool_replicas)
+            .field("replica_api", &self.replica_api)
+            .field("mempool", &self.mempool)
             .finish()
     }
 }
@@ -120,6 +144,11 @@ impl Default for BuilderConfig {
             rejection_cache: RejectionCache::default(),
             manifest_precheck_enabled: true,
             state_provider_metrics: false,
+            mempool_flag: MempoolFlag::Off,
+            mempool_workers: MempoolFlag::DEFAULT_WORKERS,
+            mempool_replicas: Vec::new(),
+            replica_api: ReplicaApiExtensionConfig::default(),
+            mempool: SharedMempool::default(),
         }
     }
 }
@@ -135,6 +164,20 @@ impl BuilderConfig {
     #[must_use]
     pub const fn with_manifest_precheck_enabled(mut self, enabled: bool) -> Self {
         self.manifest_precheck_enabled = enabled;
+        self
+    }
+
+    /// Runs the new mempool as `flag` says.
+    #[must_use]
+    pub const fn with_mempool_flag(mut self, flag: MempoolFlag) -> Self {
+        self.mempool_flag = flag;
+        self
+    }
+
+    /// Reloads the new mempool from `replicas` at start.
+    #[must_use]
+    pub fn with_mempool_replicas(mut self, replicas: Vec<Url>) -> Self {
+        self.mempool_replicas = replicas;
         self
     }
 

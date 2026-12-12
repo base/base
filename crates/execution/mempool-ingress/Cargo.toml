@@ -1,0 +1,44 @@
+[package]
+name = "base-mempool-ingress"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "Stateless transaction ingress: checks what needs no state and fans submissions out to every mempool replica"
+
+[lints]
+workspace = true
+
+[dependencies]
+# ethereum
+alloy-primitives = { workspace = true, features = ["serde"] }
+
+# base
+base-health.workspace = true
+base-metrics.workspace = true
+base-mempool-check.workspace = true
+base-mempool-rpc.workspace = true
+base-observability-events.workspace = true
+
+# rpc
+jsonrpsee = { workspace = true, features = ["server", "http-client"] }
+
+# misc
+url.workspace = true
+eyre.workspace = true
+metrics = { workspace = true, optional = true }
+tower.workspace = true
+tokio-util.workspace = true
+tracing = { workspace = true, features = ["std"] }
+serde_json = { workspace = true, features = ["std", "raw_value"] }
+tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
+
+[features]
+default = [ "metrics" ]
+metrics = [
+	"base-metrics/metrics",
+	"base-observability-events/metrics",
+	"dep:metrics",
+]

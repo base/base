@@ -7,134 +7,19 @@ Transaction pool for Base.
 Extends Reth's transaction pool with Base-specific validation and ordering for the Base node.
 `BaseTransactionValidator` enforces L1 data fee checks and Base-specific validity rules.
 `BaseOrdering` and `TimestampOrdering` provide customizable transaction prioritization strategies.
-Also includes a `BuilderApiImpl` for builder-specific pool management.
+The validity predicates pooled transactions carry, and their signing contract, are defined in
+`base-mempool-rpc`.
 
-### Pluggable builder wire format
+When the node builds from the new mempool (`--mempool.mode on`), this pool is closed: `BaseTransactionValidator::with_closed` refuses every transaction
+with `BaseTxPoolError::Closed`, "this node's transaction pool is closed; it builds from base-mempool", so a
+transaction sent straight to the node is never left in a pool that does not build.
 
-`ValidatedTransaction<E>` is the payload of `base_insertValidatedTransaction`, the endpoint mempool
-nodes use to forward transactions to a builder. `E` carries additional wire fields and defaults to
-`NoExtensions`, which encodes to exactly the same bytes as a struct without the field at all — so
-the default is wire-compatible in both directions with peers that predate the parameter.
-
-Downstream node builds substitute their own payload by implementing
-`ValidatedTransactionExtensions<T>`, then registering the generic monomorphizations:
-
-```rust,ignore
-use base_execution_txpool::{
-    BuilderApiImpl, BuilderApiServer, DEFAULT_MAX_VALIDITY_PREDICATES, ExtensionError,
-    ValidatedTransactionExtensions,
-};
-
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
-struct MyExtensions {
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    my_field: Option<u64>,
-}
-
-impl ValidatedTransactionExtensions<MyPooledTx> for MyExtensions {
-    fn extract(tx: &ValidPoolTransaction<MyPooledTx>) -> Self { /* ... */ }
-    fn apply(self, tx: MyPooledTx) -> Result<MyPooledTx, ExtensionError> { /* ... */ }
-}
-
-// Builder (ingress) side, in place of the stock `BuilderApiExtension`:
-let api = BuilderApiImpl::<_, MyExtensions>::with_extensions(pool, true, DEFAULT_MAX_VALIDITY_PREDICATES);
-modules.merge_configured(api.into_rpc())?;
-
-// Mempool (egress) forwarding is provided by `base-tx-forwarding`.
-```
-
-Extension payloads must serialize as a JSON map (a braced struct, not a unit struct) and must avoid
-`u128`/`i128` fields, which `serde_json` cannot represent through `#[serde(flatten)]`.
-
-### Signed validity predicates
-
-`TransactionValidity` carries off-chain predicates separately from the signed Ethereum
-transaction. The transaction signature alone does **not** authorize those predicates.
-Anyone holding the raw transaction can otherwise add a state predicate that delays
-inclusion until their front-run has changed a pool's reserves. This can aid a sandwich
-within the user's on-chain slippage limit; it does not change their signed calldata.
-
-Use the shared `--validity-signature-mode off|verify-if-present|required` option
-on forwarding ingress nodes and builders. It defaults to `off`: unsigned and signed
-predicates are accepted without signature verification. Supplied signatures, even invalid
-ones, are preserved for forwarding; malformed wire encodings and invalid predicate
-parameters are still rejected. On builders the mode covers both
-`base_sendRawTransactionValidity` and `base_insertValidatedTransaction`.
-
-In `off` mode, nodes accept signed clients during rollout, but do not authenticate them.
-Deploy `verify-if-present` to **every** ingress and builder so raw ingress verifies supplied signatures
-while continuing to accept unsigned predicates. Migrate wallets and load clients to
-signing, observe signed/unsigned admission counters, then switch the fleet to `required`.
-At raw ingress, `required` rejects any non-empty predicate batch without valid sender
-authorization. Builder insertion checks signature presence only and trusts the forwarder
-to have verified it. Plain transactions need no extra signature.
-Query nodes proxy sidecars unchanged and leave policy to the upstream sequencer.
-
-**Off and optional verification modes are compatibility stages, not sandwich protection.**
-As long as unsigned predicates are accepted, an intermediary can remove a
-signature and submit different unsigned predicates. Do not claim protection
-until **every forwarding ingress node** and each builder's raw ingress runs `required`,
-each builder's insert policy requires signatures, and `base_insertValidatedTransaction`
-is reachable only by trusted forwarders. A `required` builder alone is not protection:
-an `off` forwarder can pass through a dummy signature and modified predicates, which
-the builder's presence-only check will accept. Mixed-mode deployments are rollout
-stages, not an authorization guarantee.
-
-#### Wallet signing contract
-
-Sign the EIP-712 digest returned by `ValidityAuthorization::signing_hash` using
-`eth_signTypedData_v4` (not `personal_sign`). Submit the signature as
-`validity_signature` alongside `validity` in the RPC options or builder payload.
-It uses Alloy's signature JSON object (`r`, `s`, and `yParity` hex quantities).
-The domain is `{ name: "Base Transaction Validity", version: "1", chainId }`;
-`chainId` is the transaction's chain ID. There is no verifying contract.
-
-```text
-ValidityPredicate(uint8 kind,uint8 operator,address account,uint256 slot,uint256 mask,uint256 value)
-ValidityAuthorization(bytes32 transactionHash,ValidityPredicate[] validity)
-```
-
-`transactionHash` hashes the complete signed EIP-2718 transaction envelope.
-`kind` is balance = 0, storage = 1, block number = 2, flashblock index = 3, nonce = 4.
-Flashblock-index predicates still decode but are rejected at ingress: Base no longer
-builds flashblocks.
-`operator` is `<` = 0, `<=` = 1, `=` = 2, `!=` = 3, `>` = 4, `>=` = 5.
-Balance and nonce predicates use `account`; storage uses `account`, `slot`, and `mask`.
-Nonce predicates read the account's protocol nonce, not a Base transaction channel nonce.
-Unused fields are zero; omitted storage masks become `U256::MAX`.
-`ValidityPredicateKind` and `ValidityOperator` define these explicit wire IDs.
-All fields participate in each predicate's EIP-712 struct hash. Sort the typed
-predicates by their struct hashes in ascending byte order before signing;
-`ValidityAuthorization::canonical_predicates` builds this wallet-facing array.
-Retain duplicates. Conjunction permutations produce the same digest; adding,
-removing, or changing a predicate changes it. Evaluation uses its independent
-cheap-first ordering and does not affect the signing contract.
-
-Raw ingress reuses the recovered envelope sender to verify sidecar signatures
-and rejects high-s signatures. Only sender-address secp256k1
-authorization is supported; contract wallets without that key cannot use
-signed sidecars. Deposits and unprotected legacy transactions
-have no chain-bound signing domain and cannot authorize signed predicates.
-Shadow-only predicate injection is incompatible with signature enforcement.
-Predicates remain builder-side metadata, not on-chain consensus rules: a holder
-can still strip the entire sidecar and submit the underlying plain transaction.
-This feature prevents unauthorized predicate attachment, not all sandwich attacks.
-
-`ValidityAuthorization::validate_recovered` reuses the sender already recovered at raw
-ingress, including the builder's own `base_sendRawTransactionValidity` endpoint.
-`base_insertValidatedTransaction` trusts forwarding mempool nodes to verify signatures
-and only checks the local mode against signature presence. It does not recover either
-the envelope sender or the sidecar signer again; restrict this endpoint to trusted forwarders.
-Generic extension attachment does not take a validity-specific mode or enforce signature policy.
-`with_validity(TransactionValidity)` attaches the sidecar without signature verification.
-Raw ingress calls `validate_recovered` before attachment; the trusted builder insert
-path attaches directly, then checks the local signature-presence policy.
-
-`txpool.validity_signature.rejected{site,reason}` records bounded rejection reasons
-at `ingress` and `builder`, independently of generic extension errors.
-`txpool.validity_signature.accepted{site,signature}` separates signed and unsigned
-sidecars to help operators assess migration readiness. RPC signature errors carry
-the same stable rejection reason in their `data` field.
+With the new mempool off, this pool also serves the v1 builder insert: `BuilderApiImpl`
+answers `base_insertValidatedTransaction` and `base_insertValidatedTransactions`, whose payload
+is `ValidatedTransaction<E>`, for the RPC nodes that forward their pool with
+`base-tx-forwarding`. The raw validity ingress of those nodes bounds each validity
+transaction's lifetime with `ValidityExpiry`. Off mode stays the rollback path until the mainnet
+cutover, after which the v1 insert, forwarding and this pool go together.
 
 ### Validity pool
 
@@ -223,7 +108,7 @@ rolled out.
   lanes that share a nonce space with a standard store, dormant ones included, to collect the
   standard transactions bridged behind them; that cost for mixed lanes is a known gap. Every other
   snapshot offers them: a build started while another owns the index, a build before the Denim
-  network upgrade, and RPC and forwarding readers. Pending and queued counts and lane events do
+  network upgrade, and RPC readers. Pending and queued counts and lane events do
   not change.
 - **Park.** A transaction still parked on a failed predicate when the owning build stops
   selecting becomes dormant when the build seals, under that predicate, and the sealed block

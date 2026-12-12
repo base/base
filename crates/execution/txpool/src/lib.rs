@@ -33,25 +33,6 @@ mod best;
 mod conditions;
 pub use conditions::{ValidityBounds, ValidityConditions};
 
-mod validity_signature_mode;
-pub use validity_signature_mode::ValiditySignatureMode;
-
-mod validity_signing;
-pub use validity_signing::{
-    ValidityAuthorization as Eip712ValidityAuthorization,
-    ValidityPredicate as Eip712ValidityPredicate,
-};
-
-mod validity_authorization;
-pub use validity_authorization::{ValidityAuthorization, ValidityAuthorizationError};
-
-mod validity;
-pub use validity::{
-    DEFAULT_MAX_VALIDITY_EXPIRY_SECS, DEFAULT_MAX_VALIDITY_PREDICATES, PredicateContext,
-    TransactionValidity, ValidityOperator, ValidityPredicate, ValidityPredicateError,
-    ValidityPredicateKind, deserialize_bounded_predicates,
-};
-
 mod predicate_index;
 #[cfg(test)]
 pub use predicate_index::test_utils;
@@ -93,6 +74,16 @@ pub use state_diff_maintain::{
     InvalidationCause, StateDiffInvalidation, maintain_state_diff_invalidation,
 };
 
+mod validity_expiry;
+// The validity types live in `base-mempool-rpc`. The old pool and the v1 builder insert keep
+// serving them under this crate's paths while `--mempool.mode off` stays the rollback path.
+pub use base_mempool_check::ValiditySignatureMode;
+pub use base_mempool_rpc::{
+    DEFAULT_MAX_VALIDITY_PREDICATES, TransactionValidity, ValidityAuthorization, ValidityOperator,
+    ValidityPredicate,
+};
+pub use validity_expiry::{DEFAULT_MAX_VALIDITY_EXPIRY_SECS, ValidityExpiry, ValidityExpiryError};
+
 mod pool_error_label;
 pub use pool_error_label::PoolRejectionLabel;
 
@@ -120,6 +111,6 @@ mod validity_admission;
 pub use validity_admission::ValidityPoolFullReason;
 
 mod metrics;
-pub use metrics::{GuardMetrics, ValidatorMetrics, ValidityPoolMetrics, ValiditySignatureMetrics};
+pub use metrics::{GuardMetrics, ValidatorMetrics, ValidityPoolMetrics};
 
 pub mod estimated_da_size;

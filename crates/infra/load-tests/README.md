@@ -72,7 +72,7 @@ validity:
 
 Keep the existing validity ratio and predicate configuration alongside that setting.
 Signing uses the controlled sender's key and the EIP-712 contract documented in
-[base-execution-txpool](../../execution/txpool/README.md#signed-validity-predicates).
+[base-mempool-rpc](../../execution/mempool-rpc/README.md#signed-validity-predicates).
 Adaptive mode observes ingress errors only: an asynchronous builder drop cannot
 trigger it. In `off` mode, nodes preserve signatures without checking them; operators
 should deploy `verify-if-present` fleet-wide to verify signed requests while accepting
@@ -703,8 +703,9 @@ confirm the spike landed via the `by_cohort` / `fullest_block` breakdown in the
 summary. Exactly one of `value` or `offset` may be set on a `block_number`
 predicate; setting both or neither is a configuration error.
 
-**Required setup for end-to-end evaluation.** If forwarding is used, configure `--enable-tx-forwarding` and `--builder-rpc-urls=<url>` on ingress.
-The submission proxy must also route `base_sendRawTransactionValidity` to that ingress.
+**Required setup for end-to-end evaluation.** Submit to an endpoint that serves
+`base_sendRawTransactionValidity`: the builder, an RPC node that proxies to it, or the ingress
+in front of the sequencers.
 Rejected requests must not be retried as plain `eth_sendRawTransaction`.
 The builder evaluates state and block predicates against state during block building.
 

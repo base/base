@@ -32,7 +32,7 @@ use base_consensus_node::{
     StandaloneDevError, StandaloneImpersonationQueue,
 };
 use base_execution_chainspec::BaseChainSpec;
-use base_execution_txpool::ValiditySignatureMode;
+use base_mempool_check::ValiditySignatureMode;
 use base_node_runner::{
     BaseNodeExtension, NodeHooks,
     test_utils::{L1_BLOCK_INFO_DEPOSIT_TX, load_chain_spec},
@@ -108,6 +108,7 @@ async fn standalone_dev_chain_extends_and_resumes_denim_head() -> Result<()> {
         p2p_port: None,
         metrics_port: None,
         validity_signature_mode: ValiditySignatureMode::Off,
+        mempool: false,
         extra_extensions: vec![Box::new(ImpersonationRpcExtension(queue.clone()))],
         persistence_threshold: Some(0),
         persistence_backpressure_threshold: None,

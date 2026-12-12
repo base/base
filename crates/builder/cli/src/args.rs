@@ -1,15 +1,16 @@
 //! Builder CLI arguments and config conversion helpers.
 
-use core::time::Duration;
+use core::{num::NonZeroUsize, time::Duration};
 use std::{path::PathBuf, sync::Arc};
 
 use base_builder_core::{
-    BuilderApiExtensionConfig, BuilderConfig, DEFAULT_MAX_VALIDITY_PREDICATES, RejectionCache,
-    ResourceMeteringConfig, SequencerLeadershipConfig, SharedMeteringProvider,
-    ValiditySignatureMode,
+    BuilderConfig, MempoolFlag, RejectionCache, ReplicaApiExtensionConfig, ResourceMeteringConfig,
+    SequencerLeadershipConfig, SharedMeteringProvider,
 };
 use base_builder_metering::MeteringStore;
 use base_execution_cli::ShadowIndexerArgs;
+use base_mempool_check::ValiditySignatureMode;
+use base_mempool_rpc::DEFAULT_MAX_VALIDITY_PREDICATES;
 use base_node_core::{HasRollupArgs, RollupArgs};
 use base_observability_events::{
     DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_FILES, DEFAULT_QUEUE_CAPACITY, TransactionEventProducer,
@@ -65,24 +66,6 @@ pub struct TransactionEventsArgs {
         default_value = "unknown"
     )]
     pub network: String,
-
-    /// RPC URL of the consensus node whose `admin_sequencerActive` answer decides whether this
-    /// builder journals transaction events. Unset, the standalone builder journals regardless of
-    /// leadership, while `base sequencer` asks the consensus node running in its own process.
-    #[arg(
-        long = "builder.transaction-events.consensus-url",
-        env = "BUILDER_TRANSACTION_EVENTS_CONSENSUS_URL"
-    )]
-    pub consensus_url: Option<Url>,
-
-    /// Milliseconds between two `admin_sequencerActive` requests.
-    #[arg(
-        long = "builder.transaction-events.leader-poll-interval-ms",
-        env = "BUILDER_TRANSACTION_EVENTS_LEADER_POLL_INTERVAL_MS",
-        default_value_t = SequencerLeadershipConfig::DEFAULT_POLL_INTERVAL.as_millis() as u64,
-        value_parser = clap::value_parser!(u64).range(1..)
-    )]
-    pub leader_poll_interval_ms: u64,
 }
 
 impl Default for TransactionEventsArgs {
@@ -95,9 +78,6 @@ impl Default for TransactionEventsArgs {
             max_files: DEFAULT_MAX_FILES,
             required: false,
             network: "unknown".to_string(),
-            consensus_url: None,
-            leader_poll_interval_ms: SequencerLeadershipConfig::DEFAULT_POLL_INTERVAL.as_millis()
-                as u64,
         }
     }
 }
@@ -116,20 +96,40 @@ impl TransactionEventsArgs {
             network: self.network.clone(),
         }
     }
+}
 
-    /// Returns the leadership probe config for the configured consensus node URL, or for
-    /// `default_consensus_url` when none is configured. A binary that runs the consensus node in
-    /// the same process passes that node's own RPC address so the probe needs no configuration.
-    pub fn leadership_config(
-        &self,
-        default_consensus_url: Option<Url>,
-    ) -> Option<SequencerLeadershipConfig> {
-        self.consensus_url.clone().or(default_consensus_url).map(|consensus_url| {
-            SequencerLeadershipConfig {
-                poll_interval: Duration::from_millis(self.leader_poll_interval_ms),
-                ..SequencerLeadershipConfig::new(consensus_url)
-            }
-        })
+/// Where the builder learns whether its sequencer leads.
+#[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
+pub struct LeadershipArgs {
+    /// RPC URL of the consensus node whose `admin_sequencerActive` answer decides whether this
+    /// builder journals transaction events, and whether its mempool answers as the leader. Unset,
+    /// the standalone builder journals regardless of leadership and cannot run `--mempool.mode
+    /// on`, while `base sequencer` asks the consensus node running in its own process.
+    #[arg(
+        long = "builder.consensus-url",
+        alias = "builder.transaction-events.consensus-url",
+        env = "BUILDER_TRANSACTION_EVENTS_CONSENSUS_URL"
+    )]
+    pub consensus_url: Option<Url>,
+
+    /// Milliseconds between two `admin_sequencerActive` requests.
+    #[arg(
+        long = "builder.leader-poll-interval-ms",
+        alias = "builder.transaction-events.leader-poll-interval-ms",
+        env = "BUILDER_TRANSACTION_EVENTS_LEADER_POLL_INTERVAL_MS",
+        default_value_t = SequencerLeadershipConfig::DEFAULT_POLL_INTERVAL.as_millis() as u64,
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    pub leader_poll_interval_ms: u64,
+}
+
+impl Default for LeadershipArgs {
+    fn default() -> Self {
+        Self {
+            consensus_url: None,
+            leader_poll_interval_ms: SequencerLeadershipConfig::DEFAULT_POLL_INTERVAL.as_millis()
+                as u64,
+        }
     }
 }
 
@@ -229,9 +229,28 @@ pub struct Args {
     )]
     pub manifest_precheck_enabled: bool,
 
+    /// How the node runs `base-mempool`: `off`; or `on`, building the blocks while the node's own
+    /// pool refuses every transaction.
+    #[arg(long = "mempool.mode", value_enum, default_value_t = MempoolFlag::Off)]
+    pub mempool_mode: MempoolFlag,
+
+    /// Check workers of `base-mempool`.
+    #[arg(long = "mempool.workers", default_value_t = MempoolFlag::DEFAULT_WORKERS)]
+    pub mempool_workers: NonZeroUsize,
+
+    /// Replica RPC URLs of the other replicas (sequencers and shadow builders), separated
+    /// by commas. A starting `base-mempool` reloads the pools of those that serve it. Unset, it
+    /// starts empty.
+    #[arg(long = "mempool.replicas", value_delimiter = ',')]
+    pub mempool_replicas: Vec<Url>,
+
     /// Transaction event journal configuration
     #[command(flatten)]
     pub transaction_events: TransactionEventsArgs,
+
+    /// Sequencer leadership probe configuration
+    #[command(flatten)]
+    pub leadership: LeadershipArgs,
 
     /// Shadow indexer `ExEx` configuration
     #[command(flatten)]
@@ -271,16 +290,50 @@ impl Default for Args {
             rejection_cache_max_capacity: 100_000,
             rejection_cache_ttl_secs: 1800,
             manifest_precheck_enabled: true,
+            mempool_mode: MempoolFlag::Off,
+            mempool_workers: MempoolFlag::DEFAULT_WORKERS,
+            mempool_replicas: Vec::new(),
             transaction_events: TransactionEventsArgs::default(),
+            leadership: LeadershipArgs::default(),
             shadow_indexer: ShadowIndexerArgs::default(),
         }
     }
 }
 
 impl Args {
+    /// Returns the leadership probe config, if anything needs leadership: the transaction event
+    /// journal, or a mempool that answers (`--mempool.mode on`). The probe asks the configured
+    /// consensus node URL, or `default_consensus_url` when none is configured; a binary that runs
+    /// the consensus node in the same process passes that node's own RPC address. The journal
+    /// runs ungated without a URL, but an answering mempool must know whether it leads, so it
+    /// refuses to start without one.
+    pub fn leadership_config(
+        &self,
+        default_consensus_url: Option<Url>,
+    ) -> eyre::Result<Option<SequencerLeadershipConfig>> {
+        let mempool_on = self.mempool_mode == MempoolFlag::On;
+        if !self.transaction_events.enabled && !mempool_on {
+            return Ok(None);
+        }
+        let Some(consensus_url) = self.leadership.consensus_url.clone().or(default_consensus_url)
+        else {
+            eyre::ensure!(
+                !mempool_on,
+                "--mempool.mode on needs a consensus node to read leadership from: set \
+                 --builder.consensus-url, or, in `base sequencer`, --rpc.enable-admin so the \
+                 embedded consensus node answers"
+            );
+            return Ok(None);
+        };
+        Ok(Some(SequencerLeadershipConfig {
+            poll_interval: Duration::from_millis(self.leadership.leader_poll_interval_ms),
+            ..SequencerLeadershipConfig::new(consensus_url)
+        }))
+    }
+
     /// Builds configuration for the builder transaction insertion RPC.
-    pub const fn builder_api_config(&self) -> BuilderApiExtensionConfig {
-        BuilderApiExtensionConfig::new(self.validity_max_predicates)
+    pub const fn replica_api_config(&self) -> ReplicaApiExtensionConfig {
+        ReplicaApiExtensionConfig::new(self.validity_max_predicates)
             .with_validity_signature_mode(self.validity_signature_mode)
     }
 
@@ -291,6 +344,7 @@ impl Args {
         self,
         metering_provider: SharedMeteringProvider,
     ) -> eyre::Result<BuilderConfig> {
+        let replica_api = self.replica_api_config();
         if self.enable_resource_metering && self.resource_metering_schedule.is_none() {
             warn!(
                 "--builder.enable-resource-metering (BUILDER_ENABLE_RESOURCE_METERING) is enabled without --payload.resource-metering-schedule (PAYLOAD_RESOURCE_METERING_SCHEDULE); native payload resource-metering schedule evaluation is inactive"
@@ -332,6 +386,11 @@ impl Args {
                 Duration::from_secs(self.rejection_cache_ttl_secs),
             ),
             manifest_precheck_enabled: self.manifest_precheck_enabled,
+            mempool_flag: self.mempool_mode,
+            mempool_workers: self.mempool_workers,
+            mempool_replicas: self.mempool_replicas,
+            replica_api,
+            mempool: Default::default(),
         })
     }
 }
@@ -361,6 +420,7 @@ mod tests {
     fn consensus_url_enables_the_leadership_probe() {
         let parsed = CommandParser::try_parse_from([
             "builder",
+            "--builder.transaction-events.enabled",
             "--builder.transaction-events.consensus-url",
             "http://localhost:9545",
             "--builder.transaction-events.leader-poll-interval-ms",
@@ -369,7 +429,7 @@ mod tests {
         .unwrap();
         let in_process: Url = "http://127.0.0.1:7545".parse().unwrap();
         assert_eq!(
-            parsed.args.transaction_events.leadership_config(Some(in_process.clone())),
+            parsed.args.leadership_config(Some(in_process.clone())).unwrap(),
             Some(SequencerLeadershipConfig {
                 poll_interval: Duration::from_millis(250),
                 ..SequencerLeadershipConfig::new("http://localhost:9545".parse().unwrap())
@@ -377,18 +437,17 @@ mod tests {
             "an explicit consensus URL wins over the default"
         );
 
-        let unset = CommandParser::try_parse_from(["builder"]).unwrap();
-        assert_eq!(unset.args.transaction_events.leadership_config(None), None);
+        let unset =
+            CommandParser::try_parse_from(["builder", "--builder.transaction-events.enabled"])
+                .unwrap();
+        assert_eq!(unset.args.leadership_config(None).unwrap(), None);
         assert_eq!(
-            unset.args.transaction_events.leadership_config(Some(in_process.clone())),
+            unset.args.leadership_config(Some(in_process.clone())).unwrap(),
             Some(SequencerLeadershipConfig::new(in_process))
         );
 
-        let zero = CommandParser::try_parse_from([
-            "builder",
-            "--builder.transaction-events.leader-poll-interval-ms",
-            "0",
-        ]);
+        let zero =
+            CommandParser::try_parse_from(["builder", "--builder.leader-poll-interval-ms", "0"]);
         assert!(zero.is_err(), "a zero poll interval must be rejected at parse time");
     }
 
@@ -434,7 +493,7 @@ mod tests {
     #[case::off("off", ValiditySignatureMode::Off)]
     #[case::verify_if_present("verify-if-present", ValiditySignatureMode::VerifyIfPresent)]
     #[case::required("required", ValiditySignatureMode::Required)]
-    fn builder_api_config_preserves_validity_settings(
+    fn replica_api_config_preserves_validity_settings(
         #[case] mode: &str,
         #[case] expected: ValiditySignatureMode,
     ) {
@@ -445,7 +504,7 @@ mod tests {
             "--validity-signature-mode",
             mode,
         ]);
-        let config = parsed.args.builder_api_config();
+        let config = parsed.args.replica_api_config();
 
         assert_eq!(config.max_validity_predicates, 7);
         assert_eq!(config.validity_signature_mode, expected);

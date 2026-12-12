@@ -1,14 +1,13 @@
 //! Sender authorization for off-chain validity predicates.
 
-use alloy_consensus::Transaction;
-use alloy_primitives::{Address, B256, U256};
-use alloy_sol_types::{SolStruct, eip712_domain};
-use reth_transaction_pool::PoolTransaction;
-
-use crate::{
-    BasePooledTransaction, Eip712ValidityAuthorization, Eip712ValidityPredicate,
-    TransactionValidity, ValidityPredicate, ValiditySignatureMode,
+use alloy_consensus::{
+    Transaction,
+    transaction::{Recovered, TxHashRef},
 };
+use alloy_primitives::B256;
+use base_mempool_check::{Predicate, Validity, ValidityError, ValiditySignatureMode};
+
+use crate::{TransactionValidity, ValidityPredicate};
 
 /// Failure to authorize a validity sidecar with the transaction sender's key.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -28,6 +27,17 @@ pub enum ValidityAuthorizationError {
 }
 
 impl ValidityAuthorizationError {
+    /// The signature failure `error` is, if it is one.
+    pub const fn from_validity_error(error: &ValidityError) -> Option<Self> {
+        match error {
+            ValidityError::MissingSignature => Some(Self::MissingSignature),
+            ValidityError::UnexpectedSignature => Some(Self::UnexpectedSignature),
+            ValidityError::MissingChainId => Some(Self::MissingChainId),
+            ValidityError::InvalidSignature => Some(Self::InvalidSignature),
+            _ => None,
+        }
+    }
+
     /// Returns a stable, low-cardinality metric and RPC rejection reason.
     pub const fn as_label(&self) -> &'static str {
         match self {
@@ -44,29 +54,26 @@ impl ValidityAuthorizationError {
 pub struct ValidityAuthorization;
 
 impl ValidityAuthorization {
-    /// Validates a sidecar at raw ingress after `recover_raw_transaction` has
-    /// recovered the sender. Never use this for a sender supplied on the wire.
-    pub fn validate_recovered(
-        tx: &BasePooledTransaction,
+    /// Validates a sidecar at raw ingress for `transaction`, whose signer was recovered from its
+    /// signature: the sender, the chain ID (`None` for deposits and unprotected legacy
+    /// transactions) and the hash the signature binds all come from that one transaction.
+    pub fn validate_recovered<T: Transaction + TxHashRef>(
+        transaction: &Recovered<T>,
         sidecar: TransactionValidity,
         mode: ValiditySignatureMode,
     ) -> Result<TransactionValidity, ValidityAuthorizationError> {
-        mode.check(!sidecar.validity.is_empty(), sidecar.validity_signature.as_ref())?;
-        if mode != ValiditySignatureMode::Off
-            && let Some(signature) = &sidecar.validity_signature
-        {
-            let chain_id = tx.chain_id().ok_or(ValidityAuthorizationError::MissingChainId)?;
-            if signature.normalize_s().is_some() {
-                return Err(ValidityAuthorizationError::InvalidSignature);
-            }
-            let digest = Self::signing_hash(chain_id, *tx.hash(), &sidecar.validity);
-            let signer = signature
-                .recover_address_from_prehash(&digest)
-                .map_err(|_| ValidityAuthorizationError::InvalidSignature)?;
-            if signer != tx.sender() {
-                return Err(ValidityAuthorizationError::InvalidSignature);
-            }
-        }
+        Validity::from(&sidecar)
+            .authorize(
+                mode,
+                transaction.chain_id(),
+                *transaction.tx_hash(),
+                transaction.signer(),
+                false,
+            )
+            .map_err(|error| {
+                ValidityAuthorizationError::from_validity_error(&error)
+                    .expect("authorization fails on the signature only")
+            })?;
         Ok(sidecar)
     }
 
@@ -81,71 +88,32 @@ impl ValidityAuthorization {
         transaction_hash: B256,
         predicates: &[ValidityPredicate],
     ) -> B256 {
-        let message = Eip712ValidityAuthorization {
-            transactionHash: transaction_hash,
-            validity: Self::canonical_predicates(predicates),
-        };
-        message.eip712_signing_hash(&eip712_domain! {
-            name: "Base Transaction Validity",
-            version: "1",
-            chain_id: chain_id,
-        })
-    }
-
-    /// Returns wallet-facing predicates sorted by their EIP-712 struct hashes.
-    /// Evaluation ordering remains independent; duplicate predicates are retained.
-    pub fn canonical_predicates(predicates: &[ValidityPredicate]) -> Vec<Eip712ValidityPredicate> {
-        let mut data: Vec<_> = predicates.iter().map(Self::predicate_data).collect();
-        data.sort_by_cached_key(SolStruct::eip712_hash_struct);
-        data
-    }
-
-    /// Converts a predicate to its canonical EIP-712 representation.
-    pub const fn predicate_data(predicate: &ValidityPredicate) -> Eip712ValidityPredicate {
-        let (account, slot, mask, op, value) = match predicate {
-            ValidityPredicate::Balance { address, op, value }
-            | ValidityPredicate::Nonce { address, op, value } => {
-                (*address, U256::ZERO, U256::ZERO, *op, *value)
-            }
-            ValidityPredicate::Storage { address, slot, mask, op, value } => {
-                (*address, *slot, *mask, *op, *value)
-            }
-            ValidityPredicate::BlockNumber { op, value }
-            | ValidityPredicate::FlashblockIndex { op, value } => {
-                (Address::ZERO, U256::ZERO, U256::ZERO, *op, *value)
-            }
-        };
-        Eip712ValidityPredicate {
-            kind: predicate.kind() as u8,
-            operator: op as u8,
-            account,
-            slot,
-            mask,
-            value,
-        }
+        let predicates: Vec<Predicate> = predicates.iter().map(Predicate::from).collect();
+        Validity::signing_hash(chain_id, transaction_hash, &predicates)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use alloy_consensus::{SignableTransaction, TxEip1559, TxLegacy};
-    use alloy_eips::eip2718::Encodable2718;
-    use alloy_primitives::{Signature, TxKind};
+    use alloy_consensus::{
+        SignableTransaction, Transaction, TxEip1559, TxLegacy,
+        transaction::{Recovered, SignerRecoverable},
+    };
+    use alloy_primitives::{Address, Signature, TxKind, U256};
     use alloy_signer::SignerSync;
     use alloy_signer_local::PrivateKeySigner;
     use base_common_consensus::{BaseTransactionSigned, BaseTypedTransaction, TxDeposit};
-    use reth_transaction_pool::{
-        TransactionOrigin, ValidPoolTransaction, identifier::TransactionId,
-    };
 
     use super::*;
-    use crate::{
-        TransactionValidity, ValidatedTransaction, ValidatedTransactionExtensions,
-        ValidityOperator, ValidityPredicateKind,
-    };
+    use crate::{ValidityOperator, ValidityPredicateKind};
+
+    /// `signed` with its sender recovered from its signature.
+    fn recover(signed: BaseTransactionSigned) -> Recovered<BaseTransactionSigned> {
+        signed.try_into_recovered().unwrap()
+    }
 
     fn verify(
-        tx: &BasePooledTransaction,
+        tx: &Recovered<BaseTransactionSigned>,
         predicates: &[ValidityPredicate],
         signature: Option<&Signature>,
     ) -> Result<(), ValidityAuthorizationError> {
@@ -160,7 +128,11 @@ mod tests {
         .map(|_| ())
     }
 
-    fn transaction(signer: &PrivateKeySigner, chain_id: u64, nonce: u64) -> BasePooledTransaction {
+    fn transaction(
+        signer: &PrivateKeySigner,
+        chain_id: u64,
+        nonce: u64,
+    ) -> Recovered<BaseTransactionSigned> {
         let tx = TxEip1559 {
             chain_id,
             nonce,
@@ -173,7 +145,7 @@ mod tests {
         let signature = signer.sign_hash_sync(&tx.signature_hash()).unwrap();
         let signed =
             BaseTransactionSigned::new_unhashed(BaseTypedTransaction::Eip1559(tx), signature);
-        BasePooledTransaction::recover_raw_transaction(&signed.encoded_2718()).unwrap()
+        recover(signed)
     }
 
     fn predicates() -> Vec<ValidityPredicate> {
@@ -203,13 +175,13 @@ mod tests {
 
     fn sign(
         signer: &PrivateKeySigner,
-        tx: &BasePooledTransaction,
+        tx: &Recovered<BaseTransactionSigned>,
         predicates: &[ValidityPredicate],
     ) -> Signature {
         signer
             .sign_hash_sync(&ValidityAuthorization::signing_hash(
-                tx.chain_id().unwrap(),
-                *tx.hash(),
+                tx.inner().chain_id().unwrap(),
+                tx.inner().tx_hash(),
                 predicates,
             ))
             .unwrap()
@@ -268,7 +240,7 @@ mod tests {
         let signature = signer.sign_hash_sync(&legacy.signature_hash()).unwrap();
         let signed =
             BaseTransactionSigned::new_unhashed(BaseTypedTransaction::Legacy(legacy), signature);
-        let tx = BasePooledTransaction::recover_raw_transaction(&signed.encoded_2718()).unwrap();
+        let tx = recover(signed);
         assert_eq!(
             verify(&tx, &predicates(), Some(&signature)),
             Err(ValidityAuthorizationError::MissingChainId),
@@ -280,67 +252,6 @@ mod tests {
                 ValiditySignatureMode::Off,
             )
             .is_ok()
-        );
-    }
-
-    #[test]
-    fn user_authorization_survives_sorting_and_builder_wire_forwarding() {
-        let signer = PrivateKeySigner::random();
-        let tx = transaction(&signer, 8453, 0);
-        let mut validity = predicates();
-        // Builder ingress rejects the trailing flashblock-index predicate.
-        validity.pop();
-        validity.push(ValidityPredicate::Nonce {
-            address: Address::repeat_byte(0x44),
-            op: ValidityOperator::Equal,
-            value: U256::from(7),
-        });
-        let signature = sign(&signer, &tx, &validity);
-        assert_eq!(verify(&tx, &validity, Some(&signature)), Ok(()));
-        let validity = ValidityAuthorization::validate_recovered(
-            &tx,
-            TransactionValidity { validity, validity_signature: Some(signature) },
-            ValiditySignatureMode::Required,
-        )
-        .unwrap();
-        let tx = tx.with_validity(validity);
-        let pooled = ValidPoolTransaction {
-            transaction: tx,
-            transaction_id: TransactionId::new(0.into(), 0),
-            propagate: false,
-            timestamp: std::time::Instant::now(),
-            origin: TransactionOrigin::Private,
-            authority_ids: None,
-        };
-        let wire = ValidatedTransaction {
-            sender: pooled.transaction.sender(),
-            raw: pooled.transaction.encoded_2718().clone(),
-            metering: None,
-            extensions: TransactionValidity::extract(&pooled),
-        };
-        let decoded: ValidatedTransaction<TransactionValidity> =
-            serde_json::from_str(&serde_json::to_string(&wire).unwrap()).unwrap();
-        let inbound = BasePooledTransaction::recover_raw_transaction(&decoded.raw).unwrap();
-        let inbound = decoded.extensions.apply(inbound).unwrap();
-        assert_eq!(inbound.validity_signature(), Some(signature));
-        assert_eq!(
-            verify(
-                &inbound,
-                &inbound.validity_predicates().cloned().collect::<Vec<_>>(),
-                inbound.validity_signature().as_ref(),
-            ),
-            Ok(())
-        );
-        // Replacing predicates through the unsigned API must not retain stale authorization.
-        let unsigned = inbound.with_validity_predicates(predicates());
-        assert_eq!(unsigned.validity_signature(), None);
-        assert_eq!(
-            verify(
-                &unsigned,
-                &unsigned.validity_predicates().cloned().collect::<Vec<_>>(),
-                unsigned.validity_signature().as_ref(),
-            ),
-            Err(ValidityAuthorizationError::MissingSignature)
         );
     }
 
@@ -460,7 +371,11 @@ mod tests {
             );
         }
         let wrong_domain = signer
-            .sign_hash_sync(&ValidityAuthorization::signing_hash(84532, *tx.hash(), &predicates))
+            .sign_hash_sync(&ValidityAuthorization::signing_hash(
+                84532,
+                tx.inner().tx_hash(),
+                &predicates,
+            ))
             .unwrap();
         assert_eq!(
             verify(&tx, &predicates, Some(&wrong_domain)),
@@ -518,9 +433,8 @@ mod tests {
             let validity =
                 ValidityAuthorization::validate_recovered(&tx, sidecar, ValiditySignatureMode::Off)
                     .unwrap();
-            let attached = tx.clone().with_validity(validity);
-            assert_eq!(attached.validity_signature(), Some(signature));
-            assert_eq!(attached.validity_predicates().count(), predicates.len());
+            assert_eq!(validity.validity_signature, Some(signature));
+            assert_eq!(validity.validity, predicates);
         }
     }
 
@@ -588,10 +502,7 @@ mod tests {
     #[test]
     fn rejects_predicates_for_transactions_without_a_chain_domain() {
         let deposit: BaseTransactionSigned = TxDeposit::default().into();
-        let tx = BasePooledTransaction::new(
-            alloy_consensus::transaction::Recovered::new_unchecked(deposit, Address::ZERO),
-            0,
-        );
+        let tx = Recovered::new_unchecked(deposit, Address::ZERO);
         let signature = Signature::new(U256::from(1), U256::from(1), false);
         assert_eq!(
             verify(&tx, &predicates(), Some(&signature)),

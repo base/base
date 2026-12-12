@@ -101,13 +101,41 @@ Useful sequencer-specific flags include:
 - `--conductor.binary-commit` uses the conductor binary commit endpoint.
 - `--builder.transaction-events.enabled` journals the builder's transaction events. Because the
   consensus node runs in the same process, the journal is gated on its own `admin_sequencerActive`
-  (requires `--rpc.enable-admin`) without setting `--builder.transaction-events.consensus-url`.
+  (requires `--rpc.enable-admin`) without setting `--builder.consensus-url`.
   The gate starts closed and opens on the first `true` answer, so a restarted standby journals
   nothing while its consensus node comes up.
   With the admin API or RPC server disabled, an ephemeral `--rpc.port 0`, and no explicit URL,
   startup logs a warning and every sequencer journals, standbys included. The gate covers every
   event the process journals, including `TXPOOL_SEND_RAW_TRANSACTION*` for transactions submitted
   to the sequencer directly.
+
+## `base ingress`
+
+`base ingress` runs the stateless transaction ingress: a JSON-RPC server that takes user
+transactions, refuses what it can refuse without chain state, and sends the rest to the replica
+RPC of every sequencer, answering with the leader's verdict. It holds no chain state, so any
+number of them can run side by side. The [ingress crate](../../crates/execution/mempool-ingress/README.md)
+describes what it serves and how it delivers.
+
+```sh
+base --chain sepolia ingress --ingress.sequencers <url>,<url>,<url>
+```
+
+- `--ingress.listen` is the server address (default `0.0.0.0:8545`); `GET /` answers 200 while
+  it listens.
+- `--ingress.sequencers` lists the replica RPCs of the replicas that may lead; the first one that
+  leads answers the user.
+- `--ingress.shadow-builders` lists the replica RPCs of the shadow builders, the replicas that never
+  lead: they get every transaction but never answer.
+- `--validity-signature-mode` (`BASE_INGRESS_VALIDITY_SIGNATURE_MODE`) checks the signature over validity predicates (default
+  `verify-if-present`). The builders trust what the ingress sends, so this is the only place the
+  signature is verified: never set it weaker than the builders' own mode, and tighten it here
+  first. `off` must be given explicitly.
+- `--builder.transaction-events.*` journals what the ingress receives and what it fails to
+  deliver, whatever the leadership.
+
+The chain ID comes from the root `--chain`. On SIGINT or SIGTERM the ingress stops accepting,
+lets in-flight requests finish, and delivers what each replica's outbox still holds.
 
 ## `base dev`
 

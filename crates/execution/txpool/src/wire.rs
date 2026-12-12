@@ -5,6 +5,8 @@ use base_bundles::MeterBundleResponse;
 use reth_transaction_pool::{PoolTransaction, ValidPoolTransaction};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
+use crate::{BasePooledTransaction, TransactionValidity};
+
 /// Default extension payload for [`ValidatedTransaction`], contributing no
 /// additional wire fields.
 ///
@@ -108,13 +110,51 @@ pub struct ValidatedTransaction<E = NoExtensions> {
     pub extensions: E,
 }
 
+impl ValidatedTransactionExtensions<BasePooledTransaction> for TransactionValidity {
+    fn is_empty(&self) -> bool {
+        self.validity.is_empty() && self.validity_signature.is_none()
+    }
+
+    fn validate(&self, max_items: usize) -> Result<(), ExtensionError> {
+        if self.validity.len() > max_items {
+            return Err(ExtensionError(format!(
+                "too many validity predicates: {} (maximum {max_items})",
+                self.validity.len()
+            )));
+        }
+        Ok(())
+    }
+
+    fn extract(tx: &ValidPoolTransaction<BasePooledTransaction>) -> Self {
+        Self {
+            validity: tx.transaction.validity_predicates().cloned().collect(),
+            validity_signature: tx.transaction.validity_signature(),
+        }
+    }
+
+    /// Applies the predicates to the builder-inbound transaction.
+    ///
+    /// This is the builder RPC ingress path, distinct from the mempool node's
+    /// `base_sendRawTransactionValidity`. The count bound is enforced separately
+    /// by [`Self::validate`]. Here each predicate's parameters are re-checked as
+    /// defense-in-depth against a misbehaving upstream. Unlike the mempool
+    /// ingress, an empty predicate set is not rejected: the builder legitimately
+    /// receives ordinary transactions that carry no predicates.
+    fn apply(self, tx: BasePooledTransaction) -> Result<BasePooledTransaction, ExtensionError> {
+        for (index, predicate) in self.validity.iter().enumerate() {
+            predicate.validate_params(index).map_err(|e| ExtensionError(e.to_string()))?;
+        }
+        Ok(tx.with_validity(self))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use alloy_primitives::U256;
     use base_bundles::MeterBundleResponse;
 
     use super::*;
-    use crate::{TransactionValidity, ValidityOperator, ValidityPredicate};
+    use crate::{ValidityOperator, ValidityPredicate};
 
     /// Mirrors the field layout this type had before `extensions` was added, so
     /// the tests below can assert byte-identical encoding against it.

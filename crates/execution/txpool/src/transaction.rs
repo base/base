@@ -21,6 +21,7 @@ use base_bundles::MeterBundleResponse;
 use base_common_consensus::{
     BASE_TX_TYPE_ID, BaseTransactionSigned, CoinbaseTip, TxBaseConstants, TxBaseSigned,
 };
+use base_mempool_rpc::{TransactionValidity, ValidityPredicate};
 use c_kzg::KzgSettings;
 use reth_primitives_traits::{InMemorySize, SignedTransaction};
 use reth_transaction_pool::{
@@ -188,10 +189,7 @@ impl<Cons: SignedTransaction, Pooled> BasePooledTransaction<Cons, Pooled> {
     /// Conditions are compiled once into timing bounds and separate state groups;
     /// each predicate is stored exactly once and re-combined for builder forwarding.
     #[must_use]
-    pub fn with_validity_predicates(
-        mut self,
-        validity_predicates: Vec<crate::ValidityPredicate>,
-    ) -> Self {
+    pub fn with_validity_predicates(mut self, validity_predicates: Vec<ValidityPredicate>) -> Self {
         self.validity_conditions = (!validity_predicates.is_empty())
             .then(|| Arc::new(crate::ValidityConditions::new(validity_predicates)));
         self.validity_signature = None;
@@ -200,7 +198,7 @@ impl<Cons: SignedTransaction, Pooled> BasePooledTransaction<Cons, Pooled> {
 
     /// Returns every submitted predicate, regrouped by kind, for builder forwarding.
     /// Pool and builder checks must use [`Self::validity_conditions`] instead.
-    pub fn validity_predicates(&self) -> impl Iterator<Item = &crate::ValidityPredicate> {
+    pub fn validity_predicates(&self) -> impl Iterator<Item = &ValidityPredicate> {
         self.validity_conditions().submitted()
     }
 
@@ -213,7 +211,7 @@ impl<Cons: SignedTransaction, Pooled> BasePooledTransaction<Cons, Pooled> {
     /// Attaches a validity sidecar without verifying its signature.
     /// Raw ingress must validate authorization first; builder insertion trusts its forwarder.
     #[must_use]
-    pub fn with_validity(mut self, validity: crate::TransactionValidity) -> Self {
+    pub fn with_validity(mut self, validity: TransactionValidity) -> Self {
         self = self.with_validity_predicates(validity.validity);
         self.validity_signature = validity.validity_signature;
         self
@@ -780,6 +778,11 @@ mod tests {
     };
     use base_execution_chainspec::BaseChainSpec;
     use base_execution_evm::BaseEvmConfig;
+    use base_mempool_check::ValiditySignatureMode;
+    use base_mempool_rpc::{
+        ReplicaTx, TransactionValidity, ValidityAuthorization, ValidityAuthorizationError,
+        ValidityOperator, ValidityPredicate,
+    };
     use reth_primitives_traits::InMemorySize;
     use reth_provider::test_utils::MockEthProvider;
     use reth_transaction_pool::{
@@ -788,8 +791,7 @@ mod tests {
     };
 
     use crate::{
-        BasePooledTransaction, BasePooledTx, BaseTransactionValidator, InvalidationKey,
-        ValidityOperator, ValidityPredicate, WatchSet,
+        BasePooledTransaction, BasePooledTx, BaseTransactionValidator, InvalidationKey, WatchSet,
     };
 
     fn meter_response(results: usize) -> MeterBundleResponse {
@@ -1266,5 +1268,151 @@ mod tests {
         assert!(transaction.validity_conditions().contains(&predicate));
         let cloned = transaction.clone();
         assert!(core::ptr::eq(transaction.validity_conditions(), cloned.validity_conditions()));
+    }
+
+    #[test]
+    fn with_validity_attaches_predicates_to_pooled_transaction() {
+        let signed: BaseTransactionSigned = TxDeposit {
+            source_hash: Default::default(),
+            from: Address::ZERO,
+            to: TxKind::Create,
+            mint: 0,
+            value: U256::ZERO,
+            gas_limit: 21_000,
+            is_system_transaction: false,
+            input: Default::default(),
+        }
+        .into();
+        let encoded_length = signed.encode_2718_len();
+        let transaction = BasePooledTransaction::<BaseTransactionSigned>::new(
+            Recovered::new_unchecked(signed, Address::ZERO),
+            encoded_length,
+        );
+        let expected = vec![ValidityPredicate::Storage {
+            address: Address::repeat_byte(0x11),
+            slot: U256::from(1),
+            mask: U256::MAX,
+            op: ValidityOperator::Equal,
+            value: U256::from(2),
+        }];
+        let extension =
+            TransactionValidity { validity: expected.clone(), validity_signature: None };
+
+        let transaction = transaction.with_validity(extension);
+
+        assert_eq!(transaction.validity_predicates().cloned().collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
+    fn with_validity_compiles_timing_before_state_and_lists_timing_first() {
+        let signed: BaseTransactionSigned = TxDeposit {
+            source_hash: Default::default(),
+            from: Address::ZERO,
+            to: TxKind::Create,
+            mint: 0,
+            value: U256::ZERO,
+            gas_limit: 21_000,
+            input: Default::default(),
+            is_system_transaction: false,
+        }
+        .into();
+        let encoded_length = signed.encode_2718_len();
+        let transaction = BasePooledTransaction::<BaseTransactionSigned>::new(
+            Recovered::new_unchecked(signed, Address::ZERO),
+            encoded_length,
+        );
+        let state_predicate = ValidityPredicate::Balance {
+            address: Address::ZERO,
+            op: ValidityOperator::Equal,
+            value: U256::ZERO,
+        };
+        let timing_predicate = ValidityPredicate::BlockNumber {
+            op: ValidityOperator::GreaterThanOrEqual,
+            value: U256::from(100),
+        };
+        // Submitted state-first; stored timing-first.
+        let extension = TransactionValidity {
+            validity: vec![state_predicate.clone(), timing_predicate.clone()],
+            validity_signature: None,
+        };
+
+        let transaction = transaction.with_validity(extension);
+
+        assert_eq!(
+            transaction.validity_predicates().cloned().collect::<Vec<_>>(),
+            [timing_predicate.clone(), state_predicate.clone()]
+        );
+        assert_eq!(
+            transaction
+                .validity_conditions()
+                .iter()
+                .map(|predicate| predicate.into_owned())
+                .collect::<Vec<_>>(),
+            [timing_predicate, state_predicate]
+        );
+    }
+
+    /// A signed validity sidecar survives the pool's predicate sorting and a trip over the
+    /// builder wire: the copy that decodes it verifies the same signature. Replacing the
+    /// predicates through the unsigned API drops the signature.
+    #[test]
+    fn validity_authorization_survives_sorting_and_the_builder_wire() {
+        let signer = signer();
+        let tx = TxEip1559 {
+            chain_id: ChainConfig::mainnet().chain_id,
+            gas_limit: 21_000,
+            to: TxKind::Call(Address::ZERO),
+            ..Default::default()
+        };
+        let signature = signer.sign_hash_sync(&tx.signature_hash()).unwrap();
+        let signed: BaseTransactionSigned = tx.into_signed(signature).into();
+        let tx = BasePooledTransaction::recover_raw_transaction(&signed.encoded_2718()).unwrap();
+        let authorize = |tx: &BasePooledTransaction| {
+            ValidityAuthorization::validate_recovered(
+                tx.transaction(),
+                TransactionValidity {
+                    validity: tx.validity_predicates().cloned().collect(),
+                    validity_signature: tx.validity_signature(),
+                },
+                ValiditySignatureMode::Required,
+            )
+        };
+        // Submitted state first; the pool keeps timing predicates first.
+        let validity = vec![
+            balance_predicate(),
+            ValidityPredicate::BlockNumber {
+                op: ValidityOperator::LessThanOrEqual,
+                value: U256::from(1_000),
+            },
+        ];
+        let digest = ValidityAuthorization::signing_hash(
+            ChainConfig::mainnet().chain_id,
+            *tx.hash(),
+            &validity,
+        );
+        let signature = signer.sign_hash_sync(&digest).unwrap();
+        let tx =
+            tx.with_validity(TransactionValidity { validity, validity_signature: Some(signature) });
+        assert!(authorize(&tx).is_ok());
+
+        let wire = ReplicaTx {
+            sender: tx.sender(),
+            raw: tx.encoded_2718().clone(),
+            validity: TransactionValidity {
+                validity: tx.validity_predicates().cloned().collect(),
+                validity_signature: tx.validity_signature(),
+            },
+        };
+        let decoded: ReplicaTx =
+            serde_json::from_str(&serde_json::to_string(&wire).unwrap()).unwrap();
+        let inbound = BasePooledTransaction::recover_raw_transaction(&decoded.raw)
+            .unwrap()
+            .with_validity(decoded.validity);
+        assert_eq!(inbound.validity_signature(), Some(signature));
+        assert!(authorize(&inbound).is_ok());
+
+        let unsigned = inbound.with_validity_predicates(vec![balance_predicate()]);
+        assert_eq!(unsigned.validity_signature(), None);
+        assert_eq!(authorize(&unsigned), Err(ValidityAuthorizationError::MissingSignature));
     }
 }

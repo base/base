@@ -35,6 +35,9 @@ pub enum TransactionEventProducer {
     /// base-routing proxyd.
     #[serde(rename = "base-routing/proxyd")]
     BaseRoutingProxyd,
+    /// The stateless transaction ingress, `base ingress`.
+    #[serde(rename = "base-ingress")]
+    BaseIngress,
 }
 
 impl fmt::Display for TransactionEventProducer {
@@ -44,6 +47,7 @@ impl fmt::Display for TransactionEventProducer {
             Self::BaseBuilder => "base-builder",
             Self::IngressRpc => "ingress-rpc",
             Self::BaseRoutingProxyd => "base-routing/proxyd",
+            Self::BaseIngress => "base-ingress",
         };
         f.write_str(value)
     }
@@ -183,9 +187,8 @@ pub enum TransactionEventType {
     /// The builder rejected a transaction during payload construction.
     #[serde(rename = "BUILDER_REJECTED")]
     BuilderRejected,
-    /// The builder deferred a transaction for later re-evaluation during payload construction.
-    ///
-    /// No longer emitted. Retained so historical events remain readable.
+    /// The builder left a transaction out of a payload for a reason a later payload may not
+    /// have, such as block limits; `data.defer_reason` says which, and `data.defer_detail` how.
     #[serde(rename = "BUILDER_DEFERRED")]
     BuilderDeferred,
     /// The builder discarded a transaction that can no longer become valid.

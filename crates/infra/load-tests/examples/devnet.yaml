@@ -75,9 +75,8 @@ transactions:
 #
 # A fraction of *senders* route their entire traffic through
 # base_sendRawTransactionValidity, carrying state predicates. For predicates to
-# be evaluated end-to-end, the ingress node must run with --enable-tx-forwarding
-# and a --builder-rpc-urls endpoint targeting the builder. Omit this block (or
-# set ratio: 0.0) to disable.
+# be evaluated end-to-end, submit to the builder or to a node that proxies to it.
+# Omit this block (or set ratio: 0.0) to disable.
 #
 # validity:
 #   ratio: 0.25                 # fraction of senders routed to the validity endpoint

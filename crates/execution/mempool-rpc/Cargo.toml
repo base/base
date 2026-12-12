@@ -1,0 +1,51 @@
+[package]
+name = "base-mempool-rpc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "The mempool's replica RPC and its wire types: validated inserts, pages and validity predicates"
+
+[lints]
+workspace = true
+
+[dependencies]
+# ethereum
+alloy-consensus.workspace = true
+alloy-primitives = { workspace = true, features = ["k256", "serde"] }
+
+# base
+base-mempool.workspace = true
+base-metrics.workspace = true
+base-mempool-check.workspace = true
+base-mempool-actor.workspace = true
+base-observability-events.workspace = true
+
+# rpc
+jsonrpsee = { workspace = true, features = ["server", "macros"] }
+
+# misc
+revm.workspace = true
+async-trait.workspace = true
+hostname.workspace = true
+thiserror.workspace = true
+metrics = { workspace = true, optional = true }
+tracing = { workspace = true, features = ["std"] }
+serde = { workspace = true, features = ["derive", "std"] }
+serde_json = { workspace = true, features = ["std"] }
+
+[dev-dependencies]
+rstest.workspace = true
+alloy-signer.workspace = true
+alloy-signer-local.workspace = true
+base-common-consensus.workspace = true
+
+[features]
+default = [ "metrics" ]
+metrics = [
+	"base-metrics/metrics",
+	"base-observability-events/metrics",
+	"dep:metrics",
+]

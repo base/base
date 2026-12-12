@@ -14,7 +14,6 @@ workspace = true
 [dependencies]
 # ethereum
 alloy-eips.workspace = true
-alloy-sol-types.workspace = true
 alloy-consensus.workspace = true
 alloy-primitives = { workspace = true, features = ["k256", "map-foldhash", "map-indexmap"] }
 
@@ -40,6 +39,10 @@ base-precompile-storage.workspace = true
 base-common-precompiles.workspace = true
 base-execution-base-tx.workspace = true
 base-common-consensus = { workspace = true, features = ["reth"] }
+
+# mempool
+base-mempool-rpc.workspace = true
+base-mempool-check.workspace = true
 
 # metrics
 base-metrics.workspace = true
@@ -75,18 +78,6 @@ reth-provider = { workspace = true, features = ["test-utils"] }
 reth-transaction-pool = { workspace = true, features = ["test-utils"] }
 base-observability-events = { workspace = true, features = ["test-utils"] }
 tokio = { workspace = true, features = ["time", "rt-multi-thread", "macros"] }
-
-[[bench]]
-name = "ingest_codec"
-harness = false
-
-[[bench]]
-name = "builder_insert"
-harness = false
-
-[[bench]]
-name = "builder_insert_iai"
-harness = false
 
 [[bench]]
 name = "pool_validation_iai"

@@ -511,8 +511,6 @@ services:
       - --bootnodes=${L2_EL_BOOTNODE_ENODE}
       - --rollup.discovery.v4
       - --rpc.forwarding-endpoint=http://base-builder:${L2_BUILDER_HTTP_PORT}
-      - --enable-tx-forwarding
-      - --builder-rpc-urls=${VALIDITY_BUILDER_RPC_URLS}
       - --enable-transaction-event-journal
       - --enable-metering
       - --l1-eth-rpc
@@ -614,8 +612,6 @@ services:
       - --rpc.eth-proof-window=1209600
       - --bootnodes=${L2_EL_BOOTNODE_ENODE}
       - --rollup.discovery.v4
-      - --enable-tx-forwarding
-      - --builder-rpc-urls=${VALIDITY_BUILDER_RPC_URLS}
       - --l1-eth-rpc
       - http://l1-el:${L1_HTTP_PORT}
       - --l1-beacon

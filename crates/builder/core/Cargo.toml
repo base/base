@@ -15,6 +15,10 @@ workspace = true
 # workspace
 base-bundles.workspace = true
 base-node-runner.workspace = true
+base-mempool-rpc.workspace = true
+base-mempool-reth.workspace = true
+base-mempool-actor.workspace = true
+base-mempool-check.workspace = true
 base-observability-events.workspace = true
 
 # reth
@@ -102,7 +106,7 @@ jsonrpsee-core.workspace = true
 jsonrpsee-types.workspace = true
 
 # cli
-clap.workspace = true
+clap = { workspace = true, features = ["derive"] }
 
 # tracing
 tracing = { workspace = true, features = ["std"] }
@@ -147,11 +151,14 @@ tikv-jemallocator = { workspace = true, optional = true }
 # workspace
 base-protocol.workspace = true
 base-test-utils.workspace = true
+base-mempool.workspace = true
 base-txpool-rpc.workspace = true
+base-mempool-ingress.workspace = true
 base-builder-core = { path = ".", features = ["test-utils"] }
 
 # reth
 reth-ipc.workspace = true
+reth-node-metrics.workspace = true
 reth-testing-utils.workspace = true
 reth-node-builder = { workspace = true, features = ["test-utils"] }
 
@@ -204,6 +211,7 @@ test-utils = [
 	"base-common-chains/test-utils",
 	"base-execution-base-tx/test-utils",
 	"base-execution-rpc/client",
+	"base-mempool-check/test-utils",
 	"base-node-core/test-utils",
 	"base-node-runner/test-utils",
 	"base-observability-events/test-utils",

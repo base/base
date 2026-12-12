@@ -26,13 +26,14 @@ pub struct ChainDriver<RpcProtocol: Protocol = Ipc> {
     provider: RootProvider<Base>,
     signer: Option<PrivateKeySigner>,
     gas_limit: Option<u64>,
+    block_time: Duration,
     validation_nodes: Vec<ExternalNode>,
 }
 
 // instantiation and configuration
 impl<RpcProtocol: Protocol> ChainDriver<RpcProtocol> {
-    /// How long each built block waits for the payload job before it is resolved, and how far
-    /// ahead of the parent its timestamp is set.
+    /// How far ahead of the parent a built block's timestamp is set, and by default how long it
+    /// waits for the payload job before it is resolved.
     pub const BLOCK_TIME: Duration = Duration::from_secs(1);
 
     /// Creates a new `ChainDriver` instance for a local instance of `RBuilder` running in-process
@@ -43,6 +44,7 @@ impl<RpcProtocol: Protocol> ChainDriver<RpcProtocol> {
             provider: instance.provider().await?,
             signer: Default::default(),
             gas_limit: None,
+            block_time: Self::BLOCK_TIME,
             validation_nodes: vec![],
         })
     }
@@ -54,6 +56,7 @@ impl<RpcProtocol: Protocol> ChainDriver<RpcProtocol> {
             provider,
             signer: Default::default(),
             gas_limit: None,
+            block_time: Self::BLOCK_TIME,
             validation_nodes: vec![],
         }
     }
@@ -69,6 +72,13 @@ impl<RpcProtocol: Protocol> ChainDriver<RpcProtocol> {
     /// set to a default value of `10_000_000`.
     pub const fn with_gas_limit(mut self, gas_limit: u64) -> Self {
         self.gas_limit = Some(gas_limit);
+        self
+    }
+
+    /// Sets how long each built block waits for the payload job before it is resolved (default
+    /// [`Self::BLOCK_TIME`]). Timestamps still advance by [`Self::BLOCK_TIME`] a block.
+    pub const fn with_block_time(mut self, block_time: Duration) -> Self {
+        self.block_time = block_time;
         self
     }
 
@@ -196,9 +206,9 @@ impl<RpcProtocol: Protocol> ChainDriver<RpcProtocol> {
 
         // wait for the block to be built for the specified chain block time
         if let Some(timestamp_jitter) = timestamp_jitter {
-            tokio::time::sleep(Self::BLOCK_TIME.saturating_sub(timestamp_jitter)).await;
+            tokio::time::sleep(self.block_time.saturating_sub(timestamp_jitter)).await;
         } else {
-            tokio::time::sleep(Self::BLOCK_TIME).await;
+            tokio::time::sleep(self.block_time).await;
         }
 
         let payload = self.engine_api.get_payload(payload_id).await?.execution_payload;

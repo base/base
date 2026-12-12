@@ -7,6 +7,7 @@ mod consensus;
 mod dev;
 mod execution;
 mod follow;
+mod ingress;
 #[cfg(feature = "reth-commands")]
 mod reth;
 mod rpc;

@@ -811,6 +811,9 @@ pub struct BasePoolBuilder<T = BasePooledTransaction> {
     pub validity_dormancy: ValidityDormancyMode,
     /// Operator-allowlisted Base transaction payers.
     pub allowlisted_payers: AddressSet,
+    /// Whether the pool refuses every transaction, because the node builds from the new
+    /// mempool.
+    pub closed: bool,
     /// Marker for the pooled transaction type.
     _pd: core::marker::PhantomData<T>,
 }
@@ -824,6 +827,7 @@ impl<T> Default for BasePoolBuilder<T> {
             validity_pool_limits: ValidityPoolLimits::inherit(),
             validity_dormancy: ValidityDormancyMode::Resting,
             allowlisted_payers: AddressSet::default(),
+            closed: false,
             _pd: Default::default(),
         }
     }
@@ -838,6 +842,7 @@ impl<T> Clone for BasePoolBuilder<T> {
             validity_pool_limits: self.validity_pool_limits,
             validity_dormancy: self.validity_dormancy,
             allowlisted_payers: self.allowlisted_payers.clone(),
+            closed: self.closed,
             _pd: core::marker::PhantomData,
         }
     }
@@ -881,6 +886,13 @@ impl<T> BasePoolBuilder<T> {
         self.allowlisted_payers = payers.into_iter().collect();
         self
     }
+
+    /// Closes the pool when `closed`: it refuses every transaction, because the node builds
+    /// from the new mempool.
+    pub const fn with_closed(mut self, closed: bool) -> Self {
+        self.closed = closed;
+        self
+    }
 }
 
 impl<Node, T, Evm> PoolBuilder<Node, Evm> for BasePoolBuilder<T>
@@ -903,6 +915,7 @@ where
             validity_pool_limits,
             validity_dormancy,
             allowlisted_payers,
+            closed,
             ..
         } = self;
 
@@ -924,6 +937,7 @@ where
                         .require_l1_data_gas_fee(!ctx.config().dev.dev)
                         .with_allowlisted_payers(allowlisted_payers.iter().copied())
                         .with_max_tx_gas_limit(ctx.config().txpool.max_tx_gas_limit)
+                        .with_closed(closed)
                 });
 
         let mut final_pool_config = ctx.pool_config();

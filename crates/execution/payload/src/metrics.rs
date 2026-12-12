@@ -111,6 +111,11 @@ base_metrics::define_metrics! {
     #[label(name = "bid", default = ["coinbase_tip", "priority_fee"])]
     tip_per_gas: histogram,
     #[describe(
+        "Mempool transactions the EVM failed in a build, by whether a write of the block before them explains the failure. An explained one is skipped. An unexplained one is rejected, leaves the pool, and means the mempool's check and the EVM disagree"
+    )]
+    #[label(name = "explained", default = ["true", "false"])]
+    mempool_evm_rejections_total: counter,
+    #[describe(
         "Time to build one block from the transaction pool in the native payload builder in seconds"
     )]
     native_payload_build_duration: histogram,
@@ -348,7 +353,7 @@ mod tests {
     use std::time::Duration;
 
     use alloy_primitives::{Address, B256, U256};
-    use base_execution_txpool::{ValidityOperator, ValidityPredicate};
+    use base_mempool_rpc::{ValidityOperator, ValidityPredicate};
     use metrics_exporter_prometheus::PrometheusBuilder;
 
     use super::*;

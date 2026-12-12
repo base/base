@@ -12,7 +12,7 @@ use base_common_genesis::{BaseFeature, BaseUpgrade, RollupConfig, SystemConfig};
 use base_common_network::Base;
 use base_consensus_node::StandalonePrefund;
 use base_execution_chainspec::BaseChainSpec;
-use base_execution_txpool::ValiditySignatureMode;
+use base_mempool_check::ValiditySignatureMode;
 use eyre::{Result, WrapErr, ensure};
 use reth_ethereum_forks::ForkCondition;
 use reth_primitives_traits::SealedHeader;
@@ -94,6 +94,7 @@ impl SnapshotL2Stack {
             metrics_port: None,
             extra_extensions: Vec::new(),
             validity_signature_mode: ValiditySignatureMode::Off,
+            mempool: false,
             persistence_threshold: Some(0),
             persistence_backpressure_threshold: Some(
                 block_interval.snapshot_persistence_backpressure_threshold(),
@@ -156,10 +157,8 @@ impl SnapshotL2Stack {
                 block_interval.snapshot_persistence_backpressure_threshold(),
             ),
             state_root_task_compare_updates: false,
-            tx_forwarding_config: None,
             upgrade_signal: None,
             extra_extensions: Vec::new(),
-            validity_signature_mode: ValiditySignatureMode::Off,
         });
         let client = match client_config {
             Some(client_config) => Some(

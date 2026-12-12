@@ -3,17 +3,15 @@
 use std::fmt;
 
 use alloy_primitives::{Address, Signature, U256};
-use reth_transaction_pool::ValidPoolTransaction;
+use base_mempool::Op;
+use base_mempool_check::{Predicate, Validity, ValiditySignatureMode};
 use revm::Database;
 use serde::{Deserializer, de};
 
-use crate::{BasePooledTransaction, ExtensionError, ValidatedTransactionExtensions};
+use crate::ValidityAuthorizationError;
 
 /// Default maximum number of experimental validity predicates carried by one transaction.
 pub const DEFAULT_MAX_VALIDITY_PREDICATES: usize = 64;
-
-/// Default maximum lifetime, in seconds, for experimental validity transactions.
-pub const DEFAULT_MAX_VALIDITY_EXPIRY_SECS: u64 = 60;
 
 /// Error returned when a batch of validity predicates fails ingress validation.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -21,7 +19,7 @@ pub enum ValidityPredicateError {
     /// The submission carried no predicates.
     ///
     /// A predicate-less submission has no advanced semantics to enforce, so it is
-    /// rejected rather than treated as a plain private transaction.
+    /// rejected rather than treated as a private transaction without predicates.
     #[error("validity predicates must not be empty")]
     Empty,
     /// The submission carried more predicates than the configured maximum.
@@ -53,52 +51,12 @@ pub enum ValidityPredicateError {
         /// Position of the offending predicate within the batch.
         index: usize,
     },
-    /// A block-number predicate's upper bound is already in the past.
-    ///
-    /// `current_block` is the block currently being built (one past the latest
-    /// committed block); a predicate whose greatest satisfiable block is below
-    /// it can never hold again, so the transaction would park in the pool until
-    /// block-expiry eviction and is rejected at ingress instead. `index` is the
-    /// position of the offending predicate within the batch, `bound` the
-    /// greatest block number at which the predicate can still hold.
-    ///
-    /// The message omits `current_block`: it is the validating node's view of
-    /// the chain head, and returning it to callers exposes per-node lag.
-    #[error(
-        "block-number predicate at index {index} already expired: last satisfiable block {bound} has already been built"
-    )]
-    ExpiredBlockBound {
-        /// Position of the offending predicate within the batch.
-        index: usize,
-        /// Greatest block number at which the predicate can still hold.
-        bound: U256,
-        /// Number of the block currently being built.
-        current_block: u64,
-    },
-    /// The submission has no block-number upper bound, so it does not have a bounded lifetime.
-    #[error("validity transactions require a block-number predicate with an upper bound")]
-    MissingBlockExpiry,
-    /// A block-number predicate's tightest upper bound exceeds the configured lifetime window.
-    ///
-    /// The message omits `maximum_block` because it is derived from the
-    /// validating node's chain head; see [`Self::ExpiredBlockBound`].
-    #[error(
-        "block-number predicate at index {index} expires too far in the future: last satisfiable block {bound} exceeds the maximum validity window of {max_expiry_secs} seconds"
-    )]
-    BlockExpiryWindowExceeded {
-        /// Position of the predicate that establishes the tightest upper bound.
-        index: usize,
-        /// Greatest block number at which the predicate can still hold.
-        bound: U256,
-        /// Greatest permitted block number for this submission.
-        maximum_block: u64,
-        /// Configured maximum validity window, in seconds.
-        max_expiry_secs: u64,
-    },
 }
 
-/// Stable predicate-kind identifiers in the EIP-712 signing contract.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Stable predicate-kind identifiers in the EIP-712 signing contract, named on the wire by the
+/// predicate's `type`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 #[repr(u8)]
 pub enum ValidityPredicateKind {
     /// Account balance comparison.
@@ -109,7 +67,7 @@ pub enum ValidityPredicateKind {
     BlockNumber = 2,
     /// Flashblock-index comparison.
     FlashblockIndex = 3,
-    /// Account protocol-nonce comparison.
+    /// Account nonce comparison.
     Nonce = 4,
 }
 
@@ -152,6 +110,32 @@ impl ValidityOperator {
     }
 }
 
+impl From<Op> for ValidityOperator {
+    fn from(op: Op) -> Self {
+        match op {
+            Op::Lt => Self::LessThan,
+            Op::Le => Self::LessThanOrEqual,
+            Op::Eq => Self::Equal,
+            Op::Ne => Self::NotEqual,
+            Op::Gt => Self::GreaterThan,
+            Op::Ge => Self::GreaterThanOrEqual,
+        }
+    }
+}
+
+impl From<ValidityOperator> for Op {
+    fn from(op: ValidityOperator) -> Self {
+        match op {
+            ValidityOperator::LessThan => Self::Lt,
+            ValidityOperator::LessThanOrEqual => Self::Le,
+            ValidityOperator::Equal => Self::Eq,
+            ValidityOperator::NotEqual => Self::Ne,
+            ValidityOperator::GreaterThan => Self::Gt,
+            ValidityOperator::GreaterThanOrEqual => Self::Ge,
+        }
+    }
+}
+
 /// Block-level context evaluated by non-state [`ValidityPredicate`] variants.
 ///
 /// Carries the properties of the block currently being built so that
@@ -169,12 +153,15 @@ pub struct PredicateContext {
 /// predicate compares `storage(address, slot) & mask` with `value`; omitted
 /// masks default to [`U256::MAX`]. The `balance` and `nonce` predicates have the
 /// same comparison fields but do not accept `slot` or `mask`. A `nonce` predicate
-/// reads the account's protocol nonce, not a Base transaction channel nonce. The
+/// reads the account nonce, not the value of a Base transaction nonce channel. The
 /// `block_number` predicate compares the block currently being built against
 /// `value`. It and `flashblock_index` accept only `op` and `value`;
 /// `flashblock_index` is rejected at ingress and never holds.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-#[serde(tag = "type", content = "params", rename_all = "snake_case", deny_unknown_fields)]
+///
+/// `params` decodes into typed fields whichever of `type` and `params` comes first, so a
+/// request cannot make the node buffer `params` as an untyped tree before its type is known.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "type", content = "params", rename_all = "snake_case")]
 pub enum ValidityPredicate {
     /// Compares an account balance with a value.
     Balance {
@@ -185,9 +172,9 @@ pub enum ValidityPredicate {
         /// Right-hand comparison value.
         value: U256,
     },
-    /// Compares an account's protocol nonce with a value.
+    /// Compares an account nonce with a value.
     Nonce {
-        /// Account whose protocol nonce is read.
+        /// Account whose account nonce is read.
         address: Address,
         /// Comparison to apply to the account nonce.
         op: ValidityOperator,
@@ -201,7 +188,6 @@ pub enum ValidityPredicate {
         /// Storage slot to read.
         slot: U256,
         /// Bit mask applied to the loaded storage value.
-        #[serde(default = "ValidityPredicate::default_mask")]
         mask: U256,
         /// Comparison to apply to the masked storage value.
         op: ValidityOperator,
@@ -280,93 +266,6 @@ impl ValidityPredicate {
         Ok(())
     }
 
-    /// Validates that a batch contains a `block_number` upper-bound predicate.
-    ///
-    /// Upper-bound operators (`<`, `<=`, and `=`) establish a finite last
-    /// satisfiable block. Lower bounds and `!=` leave future blocks
-    /// satisfiable and therefore do not provide the required expiry.
-    pub fn validate_has_block_expiry(predicates: &[Self]) -> Result<(), ValidityPredicateError> {
-        if predicates.iter().any(|predicate| {
-            matches!(
-                predicate,
-                Self::BlockNumber {
-                    op: ValidityOperator::LessThan
-                        | ValidityOperator::LessThanOrEqual
-                        | ValidityOperator::Equal,
-                    ..
-                }
-            )
-        }) {
-            Ok(())
-        } else {
-            Err(ValidityPredicateError::MissingBlockExpiry)
-        }
-    }
-
-    /// Validates that a batch has a `block_number` upper bound and that its
-    /// lifetime falls within the configured maximum.
-    ///
-    /// This is a pure validation step: no expiry bound is injected into or
-    /// rewritten on the submission. `current_block` is the in-progress build
-    /// target — one past the latest committed block. A batch must contain at
-    /// least one [`Self::BlockNumber`] predicate with an upper bound (`<`,
-    /// `<=`, or `=`). The tightest such bound determines the batch's last
-    /// satisfiable block.
-    ///
-    /// The bound must not precede `current_block`, because every block it
-    /// permits has already been sealed. It must also be no later than
-    /// `current_block` plus the number of full blocks that fit in
-    /// `max_expiry_secs` at `block_interval_millis`, so the transaction has a
-    /// bounded lifetime. Lower bounds (`>`, `>=`) and `!=` do not establish expiry.
-    /// State predicates ([`Self::Balance`], [`Self::Nonce`], [`Self::Storage`])
-    /// do not establish expiry.
-    ///
-    /// A bound equal to `current_block` is deliberately accepted: the block
-    /// being built can still include the transaction. `block_interval_millis`
-    /// must be the active full-block cadence.
-    pub fn validate_block_expiry_bounds(
-        predicates: &[Self],
-        current_block: u64,
-        max_expiry_secs: u64,
-        block_interval_millis: u64,
-    ) -> Result<(), ValidityPredicateError> {
-        let current = U256::from(current_block);
-        let mut upper = None;
-        for (index, predicate) in predicates.iter().enumerate() {
-            let Self::BlockNumber { op, value } = predicate else { continue };
-            // `< 0` can never hold because block numbers are non-negative, so it
-            // has an effective upper bound of zero.
-            let bound = match op {
-                ValidityOperator::LessThan => value.checked_sub(U256::from(1)).unwrap_or_default(),
-                ValidityOperator::LessThanOrEqual | ValidityOperator::Equal => *value,
-                ValidityOperator::NotEqual
-                | ValidityOperator::GreaterThan
-                | ValidityOperator::GreaterThanOrEqual => continue,
-            };
-            if upper.as_ref().is_none_or(|(_, upper_bound)| bound < *upper_bound) {
-                upper = Some((index, bound));
-            }
-        }
-        let Some((index, bound)) = upper else {
-            return Err(ValidityPredicateError::MissingBlockExpiry);
-        };
-        if bound < current {
-            return Err(ValidityPredicateError::ExpiredBlockBound { index, bound, current_block });
-        }
-        let max_expiry_blocks =
-            max_expiry_secs.saturating_mul(1_000).div_ceil(block_interval_millis);
-        let maximum_block = current_block.saturating_add(max_expiry_blocks);
-        if bound > U256::from(maximum_block) {
-            return Err(ValidityPredicateError::BlockExpiryWindowExceeded {
-                index,
-                bound,
-                maximum_block,
-                max_expiry_secs,
-            });
-        }
-        Ok(())
-    }
-
     /// Returns whether this predicate holds against the current build.
     ///
     /// State-reading variants ([`Self::Balance`], [`Self::Nonce`], [`Self::Storage`]) query
@@ -419,36 +318,8 @@ impl ValidityPredicate {
     /// discarded.
     #[must_use]
     pub fn is_batch_expired(predicates: &[Self], context: &PredicateContext) -> bool {
-        let current_block = U256::from(context.block_number);
-
-        // Tightest inclusive block upper bound. `None` means unbounded.
-        let mut block_upper: Option<U256> = None;
-
-        for predicate in predicates {
-            let (op, value) = match predicate {
-                Self::BlockNumber { op, value } => (op, value),
-                Self::FlashblockIndex { .. } => return true,
-                // State mismatches, including passed nonce bounds, rely on block expiry.
-                Self::Balance { .. } | Self::Nonce { .. } | Self::Storage { .. } => continue,
-            };
-            // Only `<`, `<=`, `=` cap a value from above; `!=`, `>`, `>=` do not.
-            let candidate = match op {
-                ValidityOperator::LessThan => match value.checked_sub(U256::from(1)) {
-                    Some(max) => max,
-                    // `< 0` can never hold because block numbers are non-negative,
-                    // so the batch is permanently expired.
-                    None => return true,
-                },
-                ValidityOperator::LessThanOrEqual | ValidityOperator::Equal => *value,
-                ValidityOperator::NotEqual
-                | ValidityOperator::GreaterThan
-                | ValidityOperator::GreaterThanOrEqual => continue,
-            };
-            block_upper = Some(block_upper.map_or(candidate, |current| current.min(candidate)));
-        }
-
-        // No block at or after the current one can satisfy the block predicates.
-        block_upper.is_some_and(|max| max < current_block)
+        Self::block_upper_bound(predicates)
+            .is_none_or(|last| last < U256::from(context.block_number))
     }
 
     /// Returns the inclusive last block at which these predicates can still be
@@ -461,27 +332,147 @@ impl ValidityPredicate {
     /// of [`Self::is_batch_expired`].
     #[must_use]
     pub fn block_expiry_bound(predicates: &[Self]) -> Option<u64> {
-        let mut upper: Option<U256> = None;
+        Self::block_upper_bound(predicates).map_or(Some(0), |last| u64::try_from(last).ok())
+    }
+
+    /// The tightest inclusive block upper bound of the `<`, `<=` and `=` block-number
+    /// predicates, `U256::MAX` when none bounds the block, or `None` when no block can satisfy
+    /// them: a [`Self::FlashblockIndex`] predicate, or `< 0`.
+    fn block_upper_bound(predicates: &[Self]) -> Option<U256> {
+        let mut last = U256::MAX;
         for predicate in predicates {
-            let (op, value) = match predicate {
-                Self::BlockNumber { op, value } => (op, value),
-                Self::FlashblockIndex { .. } => return Some(0),
-                Self::Balance { .. } | Self::Nonce { .. } | Self::Storage { .. } => continue,
+            let bound = match *predicate {
+                Self::BlockNumber { op: ValidityOperator::LessThan, value } => {
+                    value.checked_sub(U256::from(1))?
+                }
+                Self::BlockNumber {
+                    op: ValidityOperator::LessThanOrEqual | ValidityOperator::Equal,
+                    value,
+                } => value,
+                Self::FlashblockIndex { .. } => return None,
+                // State mismatches, including passed nonce bounds, rely on block expiry.
+                Self::BlockNumber { .. }
+                | Self::Balance { .. }
+                | Self::Nonce { .. }
+                | Self::Storage { .. } => continue,
             };
-            let candidate = match op {
-                ValidityOperator::LessThan => match value.checked_sub(U256::from(1)) {
-                    Some(max) => max,
-                    // `< 0` can never hold, so the batch is permanently expired.
-                    None => return Some(0),
-                },
-                ValidityOperator::LessThanOrEqual | ValidityOperator::Equal => *value,
-                ValidityOperator::NotEqual
-                | ValidityOperator::GreaterThan
-                | ValidityOperator::GreaterThanOrEqual => continue,
-            };
-            upper = Some(upper.map_or(candidate, |current| current.min(candidate)));
+            last = last.min(bound);
         }
-        upper.and_then(|bound| u64::try_from(bound).ok())
+        Some(last)
+    }
+}
+
+impl From<&ValidityPredicate> for Predicate {
+    fn from(predicate: &ValidityPredicate) -> Self {
+        match *predicate {
+            ValidityPredicate::Balance { address, op, value } => {
+                Self::Balance { address, op: op.into(), value }
+            }
+            ValidityPredicate::Nonce { address, op, value } => {
+                Self::Nonce { address, op: op.into(), value }
+            }
+            ValidityPredicate::Storage { address, slot, mask, op, value } => {
+                Self::Storage { address, slot, mask, op: op.into(), value }
+            }
+            ValidityPredicate::BlockNumber { op, value } => {
+                Self::BlockNumber { op: op.into(), value }
+            }
+            ValidityPredicate::FlashblockIndex { op, value } => {
+                Self::FlashblockIndex { op: op.into(), value }
+            }
+        }
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ValidityPredicate {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        /// The wire form: the kind, and every parameter any kind takes. A field present with
+        /// `null` is refused like any value of the wrong type.
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Wire {
+            #[serde(rename = "type")]
+            kind: ValidityPredicateKind,
+            params: Params,
+        }
+
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Params {
+            #[serde(default, deserialize_with = "present")]
+            address: Option<Address>,
+            #[serde(default, deserialize_with = "present")]
+            slot: Option<U256>,
+            #[serde(default, deserialize_with = "present")]
+            mask: Option<U256>,
+            op: ValidityOperator,
+            value: U256,
+        }
+
+        fn present<'de, D: Deserializer<'de>, T: serde::Deserialize<'de>>(
+            deserializer: D,
+        ) -> Result<Option<T>, D::Error> {
+            T::deserialize(deserializer).map(Some)
+        }
+
+        const ACCOUNT: &[&str] = &["address", "op", "value"];
+        const BLOCK: &[&str] = &["op", "value"];
+        let wire = Wire::deserialize(deserializer)?;
+        let params = wire.params;
+        let (op, value) = (params.op, params.value);
+        let refuse = |present: bool, field: &'static str, expected: &'static [&'static str]| {
+            if present { Err(de::Error::unknown_field(field, expected)) } else { Ok(()) }
+        };
+        let address = || params.address.ok_or_else(|| de::Error::missing_field("address"));
+        match wire.kind {
+            ValidityPredicateKind::Balance | ValidityPredicateKind::Nonce => {
+                refuse(params.slot.is_some(), "slot", ACCOUNT)?;
+                refuse(params.mask.is_some(), "mask", ACCOUNT)?;
+                let address = address()?;
+                Ok(if wire.kind == ValidityPredicateKind::Balance {
+                    Self::Balance { address, op, value }
+                } else {
+                    Self::Nonce { address, op, value }
+                })
+            }
+            ValidityPredicateKind::Storage => Ok(Self::Storage {
+                address: address()?,
+                slot: params.slot.ok_or_else(|| de::Error::missing_field("slot"))?,
+                mask: params.mask.unwrap_or_else(Self::default_mask),
+                op,
+                value,
+            }),
+            ValidityPredicateKind::BlockNumber | ValidityPredicateKind::FlashblockIndex => {
+                refuse(params.address.is_some(), "address", BLOCK)?;
+                refuse(params.slot.is_some(), "slot", BLOCK)?;
+                refuse(params.mask.is_some(), "mask", BLOCK)?;
+                Ok(if wire.kind == ValidityPredicateKind::BlockNumber {
+                    Self::BlockNumber { op, value }
+                } else {
+                    Self::FlashblockIndex { op, value }
+                })
+            }
+        }
+    }
+}
+
+impl From<Predicate> for ValidityPredicate {
+    fn from(predicate: Predicate) -> Self {
+        match predicate {
+            Predicate::Balance { address, op, value } => {
+                Self::Balance { address, op: op.into(), value }
+            }
+            Predicate::Nonce { address, op, value } => {
+                Self::Nonce { address, op: op.into(), value }
+            }
+            Predicate::Storage { address, slot, mask, op, value } => {
+                Self::Storage { address, slot, mask, op: op.into(), value }
+            }
+            Predicate::BlockNumber { op, value } => Self::BlockNumber { op: op.into(), value },
+            Predicate::FlashblockIndex { op, value } => {
+                Self::FlashblockIndex { op: op.into(), value }
+            }
+        }
     }
 }
 
@@ -490,7 +481,7 @@ impl ValidityPredicate {
 ///
 /// The count limit is otherwise enforced only after the whole vector has been
 /// deserialized (see [`ValidityPredicate::validate_batch`] and
-/// [`TransactionValidity::validate`]). That late check still allocates one
+/// [`TransactionValidity::admit`]). That late check still allocates one
 /// object per submitted item, so an unauthenticated caller can force the node to
 /// parse and allocate tens of thousands of predicates that are ultimately
 /// rejected. Aborting mid-stream at item 65 bounds the allocation to at most
@@ -543,6 +534,18 @@ where
     deserializer.deserialize_seq(BoundedPredicatesVisitor)
 }
 
+/// Why a replica refuses a validity sidecar from a trusted caller before its mempool checks the
+/// transaction.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum InadmissibleValidity {
+    /// The predicates break a limit of this replica.
+    #[error(transparent)]
+    Predicates(#[from] ValidityPredicateError),
+    /// The signature is absent where the policy requires one, or present without predicates.
+    #[error(transparent)]
+    Signature(#[from] ValidityAuthorizationError),
+}
+
 /// Experimental validity predicates carried with a validated transaction.
 /// The builder evaluates these predicates against each candidate insertion point.
 #[derive(Clone, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
@@ -559,50 +562,61 @@ pub struct TransactionValidity {
     pub validity_signature: Option<Signature>,
 }
 
-impl ValidatedTransactionExtensions<BasePooledTransaction> for TransactionValidity {
-    fn is_empty(&self) -> bool {
-        self.validity.is_empty() && self.validity_signature.is_none()
-    }
-
-    fn validate(&self, max_items: usize) -> Result<(), ExtensionError> {
-        if self.validity.len() > max_items {
-            return Err(ExtensionError(format!(
-                "too many validity predicates: {} (maximum {max_items})",
-                self.validity.len()
-            )));
-        }
-        Ok(())
-    }
-
-    fn extract(tx: &ValidPoolTransaction<BasePooledTransaction>) -> Self {
+impl From<&TransactionValidity> for Validity {
+    fn from(validity: &TransactionValidity) -> Self {
         Self {
-            validity: tx.transaction.validity_predicates().cloned().collect(),
-            validity_signature: tx.transaction.validity_signature(),
+            predicates: validity.validity.iter().map(Predicate::from).collect(),
+            signature: validity.validity_signature,
+        }
+    }
+}
+
+impl TransactionValidity {
+    /// Holds the signature's presence to `mode`: none without predicates, and one with them
+    /// when `mode` requires it. Raw ingress also verifies a present signature with
+    /// [`crate::ValidityAuthorization`]; a trusted caller already has.
+    pub const fn check_signature(
+        &self,
+        mode: ValiditySignatureMode,
+    ) -> Result<(), ValidityAuthorizationError> {
+        match (mode, self.validity.is_empty(), self.validity_signature.is_some()) {
+            (ValiditySignatureMode::Off, _, _) => Ok(()),
+            (_, true, true) => Err(ValidityAuthorizationError::UnexpectedSignature),
+            (ValiditySignatureMode::Required, false, false) => {
+                Err(ValidityAuthorizationError::MissingSignature)
+            }
+            _ => Ok(()),
         }
     }
 
-    /// Applies the predicates to the builder-inbound transaction.
-    ///
-    /// This is the builder RPC ingress path, distinct from the mempool node's
-    /// `base_sendRawTransactionValidity`. The count bound is enforced separately
-    /// by [`Self::validate`]; here each predicate's parameters are re-checked as
-    /// defense-in-depth against a misbehaving upstream. Unlike the mempool
-    /// ingress, an empty predicate set is not rejected: the builder legitimately
-    /// receives ordinary transactions that carry no predicates.
-    fn apply(self, tx: BasePooledTransaction) -> Result<BasePooledTransaction, ExtensionError> {
-        for (index, predicate) in self.validity.iter().enumerate() {
-            predicate.validate_params(index).map_err(|e| ExtensionError(e.to_string()))?;
+    /// Holds the sidecar a trusted caller sends to this replica's limits: at most
+    /// `max_predicates` predicates, and a signature present as `mode` requires. The replica RPC
+    /// and the replica reloader both admit by this rule.
+    pub fn admit(
+        &self,
+        max_predicates: usize,
+        mode: ValiditySignatureMode,
+    ) -> Result<(), InadmissibleValidity> {
+        let count = self.validity.len();
+        if count > max_predicates {
+            return Err(ValidityPredicateError::TooMany { count, max: max_predicates }.into());
         }
-        Ok(tx.with_validity(self))
+        Ok(self.check_signature(mode)?)
+    }
+}
+
+/// The wire form of what the mempool holds: the inverse of `Validity::from(&TransactionValidity)`.
+impl From<&Validity> for TransactionValidity {
+    fn from(validity: &Validity) -> Self {
+        Self {
+            validity: validity.predicates.iter().copied().map(ValidityPredicate::from).collect(),
+            validity_signature: validity.signature,
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use alloy_consensus::transaction::Recovered;
-    use alloy_eips::eip2718::Encodable2718;
-    use alloy_primitives::TxKind;
-    use base_common_consensus::{BaseTransactionSigned, TxDeposit};
     use revm::{database::InMemoryDB, state::AccountInfo};
     use serde_json::json;
 
@@ -918,104 +932,6 @@ mod tests {
     }
 
     #[test]
-    fn apply_attaches_validity_predicates_to_pooled_transaction() {
-        let signed: BaseTransactionSigned = TxDeposit {
-            source_hash: Default::default(),
-            from: Address::ZERO,
-            to: TxKind::Create,
-            mint: 0,
-            value: U256::ZERO,
-            gas_limit: 21_000,
-            is_system_transaction: false,
-            input: Default::default(),
-        }
-        .into();
-        let encoded_length = signed.encode_2718_len();
-        let transaction = BasePooledTransaction::new(
-            Recovered::new_unchecked(signed, Address::ZERO),
-            encoded_length,
-        );
-        let expected = vec![ValidityPredicate::Storage {
-            address: Address::repeat_byte(0x11),
-            slot: U256::from(1),
-            mask: U256::MAX,
-            op: ValidityOperator::Equal,
-            value: U256::from(2),
-        }];
-        let extension =
-            TransactionValidity { validity: expected.clone(), validity_signature: None };
-
-        let transaction = extension.apply(transaction).unwrap();
-
-        assert_eq!(transaction.validity_predicates().cloned().collect::<Vec<_>>(), expected);
-    }
-
-    #[test]
-    fn apply_compiles_timing_before_state_and_forwards_timing_first() {
-        let signed: BaseTransactionSigned = TxDeposit {
-            source_hash: Default::default(),
-            from: Address::ZERO,
-            to: TxKind::Create,
-            mint: 0,
-            value: U256::ZERO,
-            gas_limit: 21_000,
-            input: Default::default(),
-            is_system_transaction: false,
-        }
-        .into();
-        let encoded_length = signed.encode_2718_len();
-        let transaction = BasePooledTransaction::new(
-            Recovered::new_unchecked(signed, Address::ZERO),
-            encoded_length,
-        );
-        let state_predicate = ValidityPredicate::Balance {
-            address: Address::ZERO,
-            op: ValidityOperator::Equal,
-            value: U256::ZERO,
-        };
-        let timing_predicate = ValidityPredicate::BlockNumber {
-            op: ValidityOperator::GreaterThanOrEqual,
-            value: U256::from(100),
-        };
-        // Submitted state-first; stored and forwarded timing-first.
-        let extension = TransactionValidity {
-            validity: vec![state_predicate.clone(), timing_predicate.clone()],
-            validity_signature: None,
-        };
-
-        let transaction = extension.apply(transaction).unwrap();
-
-        assert_eq!(
-            transaction.validity_predicates().cloned().collect::<Vec<_>>(),
-            [timing_predicate.clone(), state_predicate.clone()]
-        );
-        assert_eq!(
-            transaction
-                .validity_conditions()
-                .iter()
-                .map(|predicate| predicate.into_owned())
-                .collect::<Vec<_>>(),
-            [timing_predicate, state_predicate]
-        );
-    }
-
-    #[test]
-    fn validate_rejects_configured_maximum() {
-        let predicate = ValidityPredicate::Balance {
-            address: Address::ZERO,
-            op: ValidityOperator::Equal,
-            value: U256::ZERO,
-        };
-        let extension =
-            TransactionValidity { validity: vec![predicate; 3], validity_signature: None };
-
-        let error = extension.validate(2).unwrap_err();
-
-        assert!(error.to_string().contains("too many validity predicates"));
-        assert!(error.to_string().contains("maximum 2"));
-    }
-
-    #[test]
     fn deserializes_block_number_and_flashblock_index_predicates() {
         let block_number: ValidityPredicate =
             serde_json::from_str(r#"{"type":"block_number","params":{"op":">=","value":"0x64"}}"#)
@@ -1120,98 +1036,6 @@ mod tests {
                 .unwrap(),
             predicate
         );
-    }
-
-    #[test]
-    fn apply_rejects_storage_value_outside_mask() {
-        let signed: BaseTransactionSigned = TxDeposit {
-            source_hash: Default::default(),
-            from: Address::ZERO,
-            to: TxKind::Create,
-            mint: 0,
-            value: U256::ZERO,
-            gas_limit: 21_000,
-            is_system_transaction: false,
-            input: Default::default(),
-        }
-        .into();
-        let encoded_length = signed.encode_2718_len();
-        let transaction = BasePooledTransaction::new(
-            Recovered::new_unchecked(signed, Address::ZERO),
-            encoded_length,
-        );
-        let extension = TransactionValidity {
-            validity: vec![ValidityPredicate::Storage {
-                address: Address::repeat_byte(0x22),
-                slot: U256::from(7),
-                mask: U256::from(0xff),
-                op: ValidityOperator::Equal,
-                value: U256::from(0x100),
-            }],
-            validity_signature: None,
-        };
-
-        let error = extension.apply(transaction).unwrap_err();
-
-        assert!(error.to_string().contains("outside its mask"));
-    }
-
-    #[test]
-    fn apply_rejects_flashblock_index() {
-        let signed: BaseTransactionSigned = TxDeposit {
-            source_hash: Default::default(),
-            from: Address::ZERO,
-            to: TxKind::Create,
-            mint: 0,
-            value: U256::ZERO,
-            gas_limit: 21_000,
-            is_system_transaction: false,
-            input: Default::default(),
-        }
-        .into();
-        let encoded_length = signed.encode_2718_len();
-        let transaction = BasePooledTransaction::new(
-            Recovered::new_unchecked(signed, Address::ZERO),
-            encoded_length,
-        );
-        let extension = TransactionValidity {
-            validity: vec![ValidityPredicate::FlashblockIndex {
-                op: ValidityOperator::GreaterThanOrEqual,
-                value: U256::from(1),
-            }],
-            validity_signature: None,
-        };
-
-        let error = extension.apply(transaction).unwrap_err();
-
-        assert!(error.to_string().contains("Base no longer builds flashblocks"));
-    }
-
-    #[test]
-    fn apply_accepts_empty_predicates() {
-        let signed: BaseTransactionSigned = TxDeposit {
-            source_hash: Default::default(),
-            from: Address::ZERO,
-            to: TxKind::Create,
-            mint: 0,
-            value: U256::ZERO,
-            gas_limit: 21_000,
-            is_system_transaction: false,
-            input: Default::default(),
-        }
-        .into();
-        let encoded_length = signed.encode_2718_len();
-        let transaction = BasePooledTransaction::new(
-            Recovered::new_unchecked(signed, Address::ZERO),
-            encoded_length,
-        );
-
-        // The builder path legitimately receives ordinary transactions with no
-        // predicates; unlike the mempool ingress, `apply` must not reject them.
-        let transaction = TransactionValidity::default().apply(transaction).unwrap();
-
-        assert!(transaction.validity_conditions().is_empty());
-        assert_eq!(transaction.validity_predicates().count(), 0);
     }
 
     #[test]
@@ -1361,103 +1185,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn validate_block_expiry_bounds_rejects_bounds_before_the_current_block() {
-        // The block currently being built is 100; a predicate whose last
-        // satisfiable block is below 100 can never hold again.
-        let expired = [
-            (ValidityOperator::LessThan, 100), // last satisfiable block 99
-            (ValidityOperator::LessThanOrEqual, 99),
-            (ValidityOperator::Equal, 99),
-            (ValidityOperator::LessThan, 0), // never satisfiable, reported as bound 0
-        ];
-        for (op, value) in expired {
-            let predicates = vec![block_number(op, value)];
-            assert!(
-                matches!(
-                    ValidityPredicate::validate_block_expiry_bounds(&predicates, 100, 60, 2_000),
-                    Err(ValidityPredicateError::ExpiredBlockBound {
-                        index: 0,
-                        current_block: 100,
-                        ..
-                    })
-                ),
-                "expected {op:?} {value} to be rejected",
-            );
-        }
-    }
-
-    #[test]
-    fn validate_block_expiry_bounds_accepts_bounds_within_the_window() {
-        // The block currently being built can still include a bound equal to it.
-        // Bounds through 130 are within the 60-second window
-        // at 2-second blocks.
-        let within_window = [
-            (ValidityOperator::Equal, 100),
-            (ValidityOperator::LessThanOrEqual, 100),
-            (ValidityOperator::LessThan, 101),
-            (ValidityOperator::LessThanOrEqual, 130),
-        ];
-        for (op, value) in within_window {
-            let predicates = vec![block_number(op, value)];
-            assert_eq!(
-                ValidityPredicate::validate_block_expiry_bounds(&predicates, 100, 60, 2_000),
-                Ok(()),
-                "expected {op:?} {value} to be accepted",
-            );
-        }
-    }
-
-    #[test]
-    fn validate_block_expiry_bounds_requires_an_upper_bound() {
-        let predicates = vec![
-            block_number(ValidityOperator::NotEqual, 0),
-            block_number(ValidityOperator::GreaterThan, 0),
-            block_number(ValidityOperator::GreaterThanOrEqual, 0),
-            ValidityPredicate::Balance {
-                address: Address::repeat_byte(0x11),
-                op: ValidityOperator::Equal,
-                value: U256::ZERO,
-            },
-        ];
-
-        assert_eq!(
-            ValidityPredicate::validate_block_expiry_bounds(&predicates, 100, 60, 2_000),
-            Err(ValidityPredicateError::MissingBlockExpiry)
-        );
-    }
-
-    #[test]
-    fn validate_block_expiry_bounds_uses_the_tightest_upper_bound() {
-        let predicates = vec![
-            block_number(ValidityOperator::LessThanOrEqual, 150),
-            block_number(ValidityOperator::LessThanOrEqual, 130),
-        ];
-
-        assert_eq!(
-            ValidityPredicate::validate_block_expiry_bounds(&predicates, 100, 60, 2_000),
-            Ok(())
-        );
-    }
-
-    #[test]
-    fn validate_block_expiry_bounds_reports_the_tightest_bound_outside_the_window() {
-        let predicates = vec![
-            block_number(ValidityOperator::LessThanOrEqual, 150),
-            block_number(ValidityOperator::LessThanOrEqual, 140),
-        ];
-
-        assert_eq!(
-            ValidityPredicate::validate_block_expiry_bounds(&predicates, 100, 60, 2_000),
-            Err(ValidityPredicateError::BlockExpiryWindowExceeded {
-                index: 1,
-                bound: U256::from(140),
-                maximum_block: 130,
-                max_expiry_secs: 60,
-            })
-        );
-    }
-
     /// Builds a context at the given build position.
     fn context_at(block_number: u64) -> PredicateContext {
         PredicateContext { block_number }
@@ -1470,10 +1197,10 @@ mod tests {
 
     #[test]
     fn block_number_upper_bound_expires_once_passed() {
-        for (op, deadline) in
+        for (op, expiry) in
             [(ValidityOperator::LessThanOrEqual, 100), (ValidityOperator::Equal, 100)]
         {
-            let predicates = [block_number(op, deadline)];
+            let predicates = [block_number(op, expiry)];
             assert!(!ValidityPredicate::is_batch_expired(&predicates, &context_at(100)));
             assert!(ValidityPredicate::is_batch_expired(&predicates, &context_at(101)));
         }
@@ -1589,5 +1316,25 @@ mod tests {
             value: U256::from(u64::MAX) + U256::from(1),
         };
         assert_eq!(ValidityPredicate::block_expiry_bound(&[predicate]), None);
+    }
+
+    #[rstest::rstest]
+    #[case::off(ValiditySignatureMode::Off, Ok(()))]
+    #[case::optional(
+        ValiditySignatureMode::VerifyIfPresent,
+        Err(ValidityAuthorizationError::UnexpectedSignature)
+    )]
+    #[case::required(
+        ValiditySignatureMode::Required,
+        Err(ValidityAuthorizationError::UnexpectedSignature)
+    )]
+    fn a_signature_without_predicates_obeys_the_mode(
+        #[case] mode: ValiditySignatureMode,
+        #[case] expected: Result<(), ValidityAuthorizationError>,
+    ) {
+        let signature = Signature::new(U256::ZERO, U256::ZERO, false);
+        let validity =
+            TransactionValidity { validity: Vec::new(), validity_signature: Some(signature) };
+        assert_eq!(validity.check_signature(mode), expected);
     }
 }

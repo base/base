@@ -7,14 +7,30 @@ use alloy_primitives::{Address, U256};
 use alloy_provider::Provider;
 use alloy_rpc_types_eth::Block;
 use base_builder_core::{
-    BuilderApiExtension, BuilderApiExtensionConfig, BuilderConfig, DEFAULT_MAX_VALIDITY_PREDICATES,
-    test_utils::{ChainDriverExt, LocalInstanceBuilder, ONE_ETH, setup_test_instance},
+    BuilderConfig,
+    test_utils::{
+        ChainDriverExt, LocalInstance, LocalInstanceBuilder, ONE_ETH, setup_test_instance,
+    },
 };
+use base_common_consensus::BaseTxEnvelope;
 use base_common_rpc_types::Transaction;
-use base_execution_txpool::{
-    TransactionValidity, ValidatedTransaction, ValidityOperator, ValidityPredicate,
-};
+use base_execution_txpool::BasePooledTransaction;
+use base_mempool_rpc::{TransactionValidity, ValidityOperator, ValidityPredicate};
 use futures::{StreamExt, future::join_all, stream};
+use reth_primitives_traits::Recovered;
+
+/// Adds `tx` to the node's pool carrying `validity`, as the builder's validity ingress does once
+/// it checked them.
+async fn pool_with_validity(
+    instance: &LocalInstance,
+    tx: &Recovered<BaseTxEnvelope>,
+    validity: Vec<ValidityPredicate>,
+) -> eyre::Result<()> {
+    let pooled: BasePooledTransaction =
+        BasePooledTransaction::new(tx.clone(), tx.encode_2718_len())
+            .with_validity(TransactionValidity { validity, validity_signature: None });
+    instance.pool_handle().add_external_transaction(pooled).await
+}
 
 /// This test ensures that pooled transactions are included in fee-priority order.
 #[tokio::test]
@@ -88,12 +104,7 @@ async fn fee_priority_ordering() -> eyre::Result<()> {
 /// predicate, while retaining priority over lower-priority work once it becomes valid.
 #[tokio::test]
 async fn predicates_delay_priority_without_blocking_nonce_descendants() -> eyre::Result<()> {
-    let instance = LocalInstanceBuilder::new(BuilderConfig::for_tests())
-        .install_ext::<BuilderApiExtension>(
-            BuilderApiExtensionConfig::new(DEFAULT_MAX_VALIDITY_PREDICATES).with_noop_metering(),
-        )
-        .build()
-        .await?;
+    let instance = LocalInstanceBuilder::new(BuilderConfig::for_tests()).build().await?;
     let driver = instance.driver().await?;
     let accounts = driver.fund_accounts(4, ONE_ETH).await?;
     let watched = Address::random();
@@ -109,23 +120,12 @@ async fn predicates_delay_priority_without_blocking_nonce_descendants() -> eyre:
         .build()
         .await;
     let parent_hash = parent.tx_hash();
-    let validated_parent = ValidatedTransaction {
-        sender: accounts[0].address(),
-        raw: parent.encoded_2718().into(),
-        metering: None,
-        extensions: TransactionValidity {
-            validity: vec![ValidityPredicate::Balance {
-                address: watched,
-                op: ValidityOperator::Equal,
-                value: U256::from_limbs([1, 0, 0, 0]),
-            }],
-            validity_signature: None,
-        },
+    let watches = ValidityPredicate::Balance {
+        address: watched,
+        op: ValidityOperator::Equal,
+        value: U256::from_limbs([1, 0, 0, 0]),
     };
-    driver
-        .provider()
-        .raw_request::<_, ()>("base_insertValidatedTransaction".into(), (validated_parent,))
-        .await?;
+    pool_with_validity(&instance, &parent, vec![watches]).await?;
 
     let child_hash = *driver
         .create_transaction()
@@ -176,12 +176,7 @@ async fn predicates_delay_priority_without_blocking_nonce_descendants() -> eyre:
 /// A nonce-gated transaction wakes within the same block after the watched sender executes.
 #[tokio::test]
 async fn nonce_predicate_promotes_after_watched_sender_executes() -> eyre::Result<()> {
-    let instance = LocalInstanceBuilder::new(BuilderConfig::for_tests())
-        .install_ext::<BuilderApiExtension>(
-            BuilderApiExtensionConfig::new(DEFAULT_MAX_VALIDITY_PREDICATES).with_noop_metering(),
-        )
-        .build()
-        .await?;
+    let instance = LocalInstanceBuilder::new(BuilderConfig::for_tests()).build().await?;
     let driver = instance.driver().await?;
     let accounts = driver.fund_accounts(2, ONE_ETH).await?;
     let watched_nonce = driver.provider().get_transaction_count(accounts[1].address()).await?;
@@ -193,23 +188,12 @@ async fn nonce_predicate_promotes_after_watched_sender_executes() -> eyre::Resul
         .build()
         .await;
     let gated_hash = gated.tx_hash();
-    let validated = ValidatedTransaction {
-        sender: accounts[0].address(),
-        raw: gated.encoded_2718().into(),
-        metering: None,
-        extensions: TransactionValidity {
-            validity: vec![ValidityPredicate::Nonce {
-                address: accounts[1].address(),
-                op: ValidityOperator::Equal,
-                value: U256::from(watched_nonce + 1),
-            }],
-            validity_signature: None,
-        },
+    let watches = ValidityPredicate::Nonce {
+        address: accounts[1].address(),
+        op: ValidityOperator::Equal,
+        value: U256::from(watched_nonce + 1),
     };
-    driver
-        .provider()
-        .raw_request::<_, ()>("base_insertValidatedTransaction".into(), (validated,))
-        .await?;
+    pool_with_validity(&instance, &gated, vec![watches]).await?;
     let trigger_hash = *driver
         .create_transaction()
         .with_signer(&accounts[1])
@@ -239,10 +223,6 @@ async fn nonce_predicate_promotes_after_watched_sender_executes() -> eyre::Resul
 async fn predicate_eval_hard_cutoff_defers_without_evaluating() -> eyre::Result<()> {
     let instance =
         LocalInstanceBuilder::new(BuilderConfig::for_tests().with_predicate_eval_hard_cutoff_ms(0))
-            .install_ext::<BuilderApiExtension>(
-                BuilderApiExtensionConfig::new(DEFAULT_MAX_VALIDITY_PREDICATES)
-                    .with_noop_metering(),
-            )
             .build()
             .await?;
     let driver = instance.driver().await?;
@@ -263,21 +243,7 @@ async fn predicate_eval_hard_cutoff_defers_without_evaluating() -> eyre::Result<
         .build()
         .await;
     let first_hash = first.tx_hash();
-    driver
-        .provider()
-        .raw_request::<_, ()>(
-            "base_insertValidatedTransaction".into(),
-            (ValidatedTransaction {
-                sender: accounts[0].address(),
-                raw: first.encoded_2718().into(),
-                metering: None,
-                extensions: TransactionValidity {
-                    validity: always_satisfied.clone(),
-                    validity_signature: None,
-                },
-            },),
-        )
-        .await?;
+    pool_with_validity(&instance, &first, always_satisfied.clone()).await?;
 
     let deferred = driver
         .create_transaction()
@@ -287,21 +253,7 @@ async fn predicate_eval_hard_cutoff_defers_without_evaluating() -> eyre::Result<
         .build()
         .await;
     let deferred_hash = deferred.tx_hash();
-    driver
-        .provider()
-        .raw_request::<_, ()>(
-            "base_insertValidatedTransaction".into(),
-            (ValidatedTransaction {
-                sender: accounts[1].address(),
-                raw: deferred.encoded_2718().into(),
-                metering: None,
-                extensions: TransactionValidity {
-                    validity: always_satisfied,
-                    validity_signature: None,
-                },
-            },),
-        )
-        .await?;
+    pool_with_validity(&instance, &deferred, always_satisfied).await?;
 
     let ordinary_hash = *driver
         .create_transaction()
@@ -340,12 +292,7 @@ async fn predicate_eval_hard_cutoff_defers_without_evaluating() -> eyre::Result<
 /// execution first satisfies it.
 #[tokio::test]
 async fn resting_transaction_is_included_once_its_blocking_state_changes() -> eyre::Result<()> {
-    let instance = LocalInstanceBuilder::new(BuilderConfig::for_tests())
-        .install_ext::<BuilderApiExtension>(
-            BuilderApiExtensionConfig::new(DEFAULT_MAX_VALIDITY_PREDICATES).with_noop_metering(),
-        )
-        .build()
-        .await?;
+    let instance = LocalInstanceBuilder::new(BuilderConfig::for_tests()).build().await?;
     let driver = instance.driver().await?;
     let accounts = driver.fund_accounts(2, ONE_ETH).await?;
     let watched = Address::random();
@@ -358,25 +305,12 @@ async fn resting_transaction_is_included_once_its_blocking_state_changes() -> ey
         .build()
         .await;
     let resting_hash = resting.tx_hash();
-    driver
-        .provider()
-        .raw_request::<_, ()>(
-            "base_insertValidatedTransaction".into(),
-            (ValidatedTransaction {
-                sender: accounts[0].address(),
-                raw: resting.encoded_2718().into(),
-                metering: None,
-                extensions: TransactionValidity {
-                    validity: vec![ValidityPredicate::Balance {
-                        address: watched,
-                        op: ValidityOperator::Equal,
-                        value: U256::from(1),
-                    }],
-                    validity_signature: None,
-                },
-            },),
-        )
-        .await?;
+    let watches = ValidityPredicate::Balance {
+        address: watched,
+        op: ValidityOperator::Equal,
+        value: U256::from(1),
+    };
+    pool_with_validity(&instance, &resting, vec![watches]).await?;
 
     let unsatisfied = driver.build_new_block().await?;
     assert!(!unsatisfied.transactions.hashes().any(|hash| hash == resting_hash));

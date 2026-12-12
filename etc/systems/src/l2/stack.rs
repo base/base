@@ -5,8 +5,14 @@
 //! - Consensus layer (in-process, derives L2 blocks from L1 data)
 //! - Batcher (in-process, submits L2 transaction batches to L1)
 //! - Client execution layer (in-process, follows the L2 and serves RPC traffic)
+//! - Optionally, the ingress between the client and the builder
 
-use std::{num::NonZeroU64, path::PathBuf, time::Duration};
+use std::{
+    net::{Ipv4Addr, SocketAddr},
+    num::NonZeroU64,
+    path::PathBuf,
+    time::Duration,
+};
 
 use alloy_consensus::SignableTransaction;
 use alloy_eips::{BlockNumberOrTag, eip2718::Encodable2718};
@@ -22,9 +28,9 @@ use base_common_network::Base;
 use base_common_rpc_types::BaseTransactionRequest;
 use base_consensus_node::NodeMode;
 use base_execution_cli::ExecutionUpgradeSignalConfig;
-use base_execution_txpool::ValiditySignatureMode;
+use base_mempool_check::ValiditySignatureMode;
+use base_mempool_ingress::{Ingress, IngressConfig, IngressHandle, Limits};
 use base_node_runner::BaseNodeExtension;
-use base_tx_forwarding::TxForwardingConfig;
 use base_upgrade_signal::UpgradeSignalConfig;
 use eyre::{Result, WrapErr};
 use tokio::time::{sleep, timeout};
@@ -77,10 +83,10 @@ pub struct L2StackConfig {
     pub l1_slot_duration: u64,
     /// Optional container configuration for stable naming and port binding.
     pub container_config: Option<L2ContainerConfig>,
-    /// Optional transaction forwarding configuration for the client node.
-    /// When set, the client will forward transactions to builder RPC endpoints.
-    pub tx_forwarding_config: Option<TxForwardingConfig>,
-    /// Signature policy shared by forwarding ingress and builder admission.
+    /// Runs the builder's mempool `on` with an ingress in front of it, to which the client
+    /// proxies the transactions it is sent.
+    pub ingress: bool,
+    /// Signature policy shared by the ingress and builder admission.
     pub validity_signature_mode: ValiditySignatureMode,
     /// Number of L1 blocks to keep distance from the L1 head for the client (validator)
     /// consensus node's derivation pipeline.
@@ -170,6 +176,7 @@ pub struct L2Stack {
     client: InProcessClient,
     client_consensus: L2ClientConsensus,
     shadow_sequencers: Vec<ShadowSequencer>,
+    ingress: Option<IngressHandle>,
 }
 
 impl std::fmt::Debug for L2Stack {
@@ -181,6 +188,7 @@ impl std::fmt::Debug for L2Stack {
             .field("client", &self.client)
             .field("client_consensus", &self.client_consensus)
             .field("shadow_sequencers", &self.shadow_sequencers)
+            .field("ingress", &self.ingress)
             .finish()
     }
 }
@@ -226,6 +234,7 @@ impl L2Stack {
             p2p_port: container_config.and_then(|c| c.builder_p2p_port),
             metrics_port: None,
             validity_signature_mode: config.validity_signature_mode,
+            mempool: config.ingress,
             extra_extensions: config.extra_builder_extensions,
             persistence_threshold: None,
             persistence_backpressure_threshold: None,
@@ -286,17 +295,27 @@ impl L2Stack {
             )
         };
 
-        // 4. Start the client (in-process EL).
-        // If tx forwarding is enabled, configure it with the builder's RPC URL
-        let tx_forwarding_config = if let Some(mut cfg) = config.tx_forwarding_config {
-            // Add the builder's RPC URL to the forwarding config
-            // The config may have empty builder_urls which we need to populate
-            if cfg.builder_urls.is_empty() {
-                cfg.builder_urls = vec![builder.rpc_url()?];
-            }
-            Some(cfg)
+        // 4. Start the ingress in front of the builder, when asked, then the client (in-process
+        // EL), which proxies the transactions it is sent to the ingress or else to the builder.
+        let ingress = if config.ingress {
+            Some(
+                Ingress::start(IngressConfig {
+                    chain_id: rollup_config.l2_chain_id.id(),
+                    listen: SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0),
+                    sequencers: vec![builder.rpc_url()?],
+                    shadow_builders: Vec::new(),
+                    signature_mode: config.validity_signature_mode,
+                    limits: Limits::DEFAULT,
+                })
+                .await
+                .wrap_err("Failed to start the ingress")?,
+            )
         } else {
             None
+        };
+        let sequencer_url = match &ingress {
+            Some(ingress) => format!("http://{}", ingress.local_addr()),
+            None => builder.rpc_url()?.to_string(),
         };
 
         let client_config = InProcessClientConfig {
@@ -304,7 +323,7 @@ impl L2Stack {
             chain_spec: ChainSpecSource::GenesisJson(config.l2_genesis.clone()),
             datadir: config.client_datadir,
             jwt_secret: config.jwt_secret,
-            builder_rpc_url: builder.rpc_url()?.to_string(),
+            builder_rpc_url: sequencer_url,
             builder_p2p_enode: builder.p2p_enode(),
             http_port: container_config.and_then(|c| c.client_http_port),
             ws_port: container_config.and_then(|c| c.client_ws_port),
@@ -314,8 +333,6 @@ impl L2Stack {
             persistence_threshold: None,
             persistence_backpressure_threshold: None,
             state_root_task_compare_updates: false,
-            tx_forwarding_config,
-            validity_signature_mode: config.validity_signature_mode,
             upgrade_signal: config.execution_upgrade_signal.clone(),
             extra_extensions: config.extra_client_extensions,
         };
@@ -542,6 +559,7 @@ impl L2Stack {
             client,
             client_consensus,
             shadow_sequencers,
+            ingress,
         })
     }
 
@@ -619,8 +637,12 @@ impl L2Stack {
             client,
             client_consensus,
             shadow_sequencers,
+            ingress,
         } = self;
 
+        if let Some(ingress) = ingress {
+            ingress.stop().await;
+        }
         for shadow in shadow_sequencers {
             shadow.shutdown().await.wrap_err("Failed to shut down shadow sequencer")?;
         }

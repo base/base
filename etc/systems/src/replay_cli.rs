@@ -27,7 +27,6 @@ use base_common_network::{Base, BaseEngineApi};
 use base_common_rpc_types_engine::BaseExecutionPayload;
 use base_consensus_engine::BaseEngineClient;
 use base_execution_chainspec::BaseChainSpec;
-use base_execution_txpool::ValiditySignatureMode;
 use base_node_core::args::{ProofsHistoryDbBackend, RollupArgs};
 use base_node_runner::BaseNodeExtension;
 use base_proofs_extension::ProofsHistoryExtension;
@@ -315,8 +314,6 @@ impl ReplayBenchmarkArgs {
                 block_interval.snapshot_persistence_backpressure_threshold(),
             ),
             state_root_task_compare_updates: !self.no_compare_updates,
-            tx_forwarding_config: None,
-            validity_signature_mode: ValiditySignatureMode::Off,
             upgrade_signal: None,
             extra_extensions: proofs_store
                 .into_iter()
