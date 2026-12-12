@@ -40,7 +40,7 @@ impl fmt::Debug for SignerConfig {
             }
             Self::Remote { endpoint, address } => f
                 .debug_struct("Remote")
-                .field("endpoint", endpoint)
+                .field("endpoint", &endpoint.origin().ascii_serialization())
                 .field("address", address)
                 .finish(),
         }
@@ -97,5 +97,20 @@ mod tests {
             address: Address::repeat_byte(0x42),
         };
         assert!(config.build_wallet().is_ok());
+    }
+
+    #[test]
+    fn remote_debug_redacts_endpoint_url() {
+        let config = SignerConfig::Remote {
+            endpoint: Url::parse("https://user:pass@signer.example.com:8546/v2/secret-key?tok=abc")
+                .unwrap(),
+            address: Address::repeat_byte(0x42),
+        };
+        let debug = format!("{config:?}");
+
+        assert!(debug.contains("https://signer.example.com:8546"), "got: {debug}");
+        for secret in ["user", "pass", "secret-key", "tok=abc"] {
+            assert!(!debug.contains(secret), "leaked secret {secret} in {debug}");
+        }
     }
 }

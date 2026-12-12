@@ -1,6 +1,6 @@
 //! CLI argument definitions for proposer.
 
-use std::{num::NonZeroUsize, time::Duration};
+use std::{fmt, num::NonZeroUsize, time::Duration};
 
 use alloy_primitives::Address;
 use base_cli_utils::CliStyles;
@@ -44,7 +44,7 @@ pub struct Cli {
 }
 
 /// Core proposer configuration arguments.
-#[derive(Debug, Args)]
+#[derive(Args)]
 #[command(next_help_heading = "Proposer")]
 pub struct ProposerArgs {
     /// Dry-run mode: source proofs but do not submit transactions onchain.
@@ -141,6 +141,30 @@ pub struct ProposerArgs {
     pub tx_manager: TxManagerCli,
 }
 
+impl fmt::Debug for ProposerArgs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProposerArgs")
+            .field("dry_run", &self.dry_run)
+            .field("prover_rpc", &self.prover_rpc.origin().ascii_serialization())
+            .field("l1_eth_rpc", &self.l1_eth_rpc.origin().ascii_serialization())
+            .field("l2_eth_rpc", &self.l2_eth_rpc.origin().ascii_serialization())
+            .field("anchor_state_registry_addr", &self.anchor_state_registry_addr)
+            .field("dispute_game_factory_addr", &self.dispute_game_factory_addr)
+            .field("game_type", &self.game_type)
+            .field("poll_interval", &self.poll_interval)
+            .field("rpc_timeout", &self.rpc_timeout)
+            .field("rollup_rpc", &self.rollup_rpc.origin().ascii_serialization())
+            .field("skip_tls_verify", &self.skip_tls_verify)
+            .field("rpc_max_retries", &self.rpc_max_retries)
+            .field("rpc_retry_initial_delay", &self.rpc_retry_initial_delay)
+            .field("rpc_retry_max_delay", &self.rpc_retry_max_delay)
+            .field("signer", &self.signer)
+            .field("recovery_scan_concurrency", &self.recovery_scan_concurrency)
+            .field("tx_manager", &self.tx_manager)
+            .finish()
+    }
+}
+
 /// Admin RPC server configuration arguments.
 #[derive(Debug, Args)]
 #[command(next_help_heading = "Admin RPC")]
@@ -226,5 +250,67 @@ mod tests {
         ]);
 
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_proposer_args_debug_redacts_rpc_and_signer_urls() {
+        let cli = Cli::try_parse_from([
+            "proposer",
+            "--prover-rpc",
+            "https://u1:p1@prover.example.com/v2/secret-prover?key=pv",
+            "--l1-eth-rpc",
+            "https://u2:p2@l1.example.com:8545/v2/secret-l1?key=l1",
+            "--l2-eth-rpc",
+            "https://u3:p3@l2.example.com/v2/secret-l2?key=l2",
+            "--anchor-state-registry-addr",
+            "0x1234567890123456789012345678901234567890",
+            "--dispute-game-factory-addr",
+            "0x2234567890123456789012345678901234567890",
+            "--game-type",
+            "1",
+            "--rollup-rpc",
+            "https://u4:p4@rollup.example.com/v2/secret-rollup?key=ro",
+            "--signer-endpoint",
+            "https://u5:p5@signer.example.com:8546/v2/secret-signer?key=sg",
+            "--signer-address",
+            "0x3234567890123456789012345678901234567890",
+        ])
+        .unwrap();
+
+        let debug = format!("{:?}", cli.proposer);
+
+        for expected in [
+            "https://prover.example.com",
+            "https://l1.example.com:8545",
+            "https://l2.example.com",
+            "https://rollup.example.com",
+            "https://signer.example.com:8546",
+        ] {
+            assert!(debug.contains(expected), "missing origin {expected} in {debug}");
+        }
+        for secret in [
+            "u1",
+            "p1",
+            "secret-prover",
+            "key=pv",
+            "u2",
+            "p2",
+            "secret-l1",
+            "key=l1",
+            "u3",
+            "p3",
+            "secret-l2",
+            "key=l2",
+            "u4",
+            "p4",
+            "secret-rollup",
+            "key=ro",
+            "u5",
+            "p5",
+            "secret-signer",
+            "key=sg",
+        ] {
+            assert!(!debug.contains(secret), "leaked secret {secret} in {debug}");
+        }
     }
 }

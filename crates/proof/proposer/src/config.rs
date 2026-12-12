@@ -1,6 +1,6 @@
 //! Configuration types and validation for the proposer.
 
-use std::{net::SocketAddr, time::Duration};
+use std::{fmt, net::SocketAddr, time::Duration};
 
 use alloy_primitives::Address;
 use base_cli_utils::{LogConfig, MetricsConfig};
@@ -11,7 +11,6 @@ use url::Url;
 use crate::cli::Cli;
 
 /// Validated proposer configuration.
-#[derive(Debug)]
 pub struct ProposerConfig {
     /// Dry-run mode: source proofs but do not submit transactions onchain.
     pub dry_run: bool,
@@ -53,6 +52,32 @@ pub struct ProposerConfig {
     pub tx_manager: Option<base_tx_manager::TxManagerConfig>,
     /// Maximum number of concurrent RPC calls during the recovery scan.
     pub recovery_scan_concurrency: usize,
+}
+
+impl fmt::Debug for ProposerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProposerConfig")
+            .field("dry_run", &self.dry_run)
+            .field("prover_rpc", &self.prover_rpc.origin().ascii_serialization())
+            .field("l1_eth_rpc", &self.l1_eth_rpc.origin().ascii_serialization())
+            .field("l2_eth_rpc", &self.l2_eth_rpc.origin().ascii_serialization())
+            .field("anchor_state_registry_addr", &self.anchor_state_registry_addr)
+            .field("dispute_game_factory_addr", &self.dispute_game_factory_addr)
+            .field("game_type", &self.game_type)
+            .field("poll_interval", &self.poll_interval)
+            .field("rpc_timeout", &self.rpc_timeout)
+            .field("rollup_rpc", &self.rollup_rpc.origin().ascii_serialization())
+            .field("skip_tls_verify", &self.skip_tls_verify)
+            .field("log", &self.log)
+            .field("metrics", &self.metrics)
+            .field("health_addr", &self.health_addr)
+            .field("admin_addr", &self.admin_addr)
+            .field("retry", &self.retry)
+            .field("signing", &self.signing)
+            .field("tx_manager", &self.tx_manager)
+            .field("recovery_scan_concurrency", &self.recovery_scan_concurrency)
+            .finish()
+    }
 }
 
 impl ProposerConfig {
@@ -322,5 +347,63 @@ mod tests {
         assert!(config.dry_run);
         assert!(config.signing.is_none());
         assert!(config.tx_manager.is_none());
+    }
+
+    #[test]
+    fn test_config_debug_redacts_rpc_and_signer_urls() {
+        let mut cli = minimal_cli();
+        cli.proposer.prover_rpc =
+            Url::parse("https://u1:p1@prover.example.com/v2/secret-prover?key=pv").unwrap();
+        cli.proposer.l1_eth_rpc =
+            Url::parse("https://u2:p2@l1.example.com:8545/v2/secret-l1?key=l1").unwrap();
+        cli.proposer.l2_eth_rpc =
+            Url::parse("https://u3:p3@l2.example.com/v2/secret-l2?key=l2").unwrap();
+        cli.proposer.rollup_rpc =
+            Url::parse("https://u4:p4@rollup.example.com/v2/secret-rollup?key=ro").unwrap();
+        cli.proposer.signer = SignerCli {
+            private_key: None,
+            signer_endpoint: Some(
+                Url::parse("https://u5:p5@signer.example.com:8546/v2/secret-signer?key=sg")
+                    .unwrap(),
+            ),
+            signer_address: Some(Address::repeat_byte(0x42)),
+        };
+
+        let config = ProposerConfig::from_cli(cli).unwrap();
+        let debug = format!("{config:?}");
+
+        for expected in [
+            "https://prover.example.com",
+            "https://l1.example.com:8545",
+            "https://l2.example.com",
+            "https://rollup.example.com",
+            "https://signer.example.com:8546",
+        ] {
+            assert!(debug.contains(expected), "missing origin {expected} in {debug}");
+        }
+        for secret in [
+            "u1",
+            "p1",
+            "secret-prover",
+            "key=pv",
+            "u2",
+            "p2",
+            "secret-l1",
+            "key=l1",
+            "u3",
+            "p3",
+            "secret-l2",
+            "key=l2",
+            "u4",
+            "p4",
+            "secret-rollup",
+            "key=ro",
+            "u5",
+            "p5",
+            "secret-signer",
+            "key=sg",
+        ] {
+            assert!(!debug.contains(secret), "leaked secret {secret} in {debug}");
+        }
     }
 }
