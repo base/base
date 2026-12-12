@@ -1,4 +1,4 @@
-use std::marker::PhantomData;
+use std::{cmp::Ordering, marker::PhantomData};
 
 use alloy_primitives::{B256, U256};
 use reth_db::{
@@ -95,24 +95,38 @@ where
         Ok(None)
     }
 
-    /// Walk forward from `first_key` (inclusive) until we find a *live* latest-≤-max value.
-    /// `first_key` must already be a *real key* in the table.
+    /// Walk forward from `(first_key, first_value)` (the key's lowest-block duplicate) until we
+    /// find a *live* latest-≤-max value.
     fn next_live_from(
         &mut self,
         mut first_key: T::Key,
+        mut first_value: T::Value,
     ) -> BaseProofsStorageResult<Option<(T::Key, V)>> {
         loop {
-            // Compute latest version ≤ max for this key
-            if let Some((k, v)) = self.seek_exact(first_key.clone())? {
-                return Ok(Some((k, v)));
+            // MDBX duplicates are sorted ascending by `block_number`, so `first_value` is the oldest
+            // version of `first_key`. Skip keys whose oldest version is already newer than
+            // `max_block_number` without issuing a redundant `seek_by_key_subkey`.
+            match first_value.block_number.cmp(&self.max_block_number) {
+                Ordering::Greater => {}
+                Ordering::Equal => {
+                    if let MaybeDeleted(Some(v)) = first_value.value {
+                        return Ok(Some((first_key, v)));
+                    }
+                }
+                Ordering::Less => {
+                    if let Some((k, v)) = self.seek_exact(first_key)? {
+                        return Ok(Some((k, v)));
+                    }
+                }
             }
 
             // Move to next distinct key, or EOF
-            let Some((next_key, _)) = self.cursor.next_no_dup()? else {
+            let Some((next_key, next_value)) = self.cursor.next_no_dup()? else {
                 return Ok(None);
             };
 
             first_key = next_key;
+            first_value = next_value;
         }
     }
 
@@ -122,8 +136,8 @@ where
     /// - Otherwise hop to next distinct key and repeat until we find a live version or hit EOF.
     fn seek(&mut self, start_key: T::Key) -> BaseProofsStorageResult<Option<(T::Key, V)>> {
         // Position MDBX at first key >= start_key
-        if let Some((first_key, _)) = self.cursor.seek(start_key)? {
-            return self.next_live_from(first_key);
+        if let Some((first_key, first_value)) = self.cursor.seek(start_key)? {
+            return self.next_live_from(first_key, first_value);
         }
         Ok(None)
     }
@@ -137,17 +151,17 @@ where
     {
         // If not positioned, start from the beginning (default key).
         if self.cursor.current()?.is_none() {
-            let Some((first_key, _)) = self.cursor.seek(T::Key::default())? else {
+            let Some((first_key, first_value)) = self.cursor.seek(T::Key::default())? else {
                 return Ok(None);
             };
-            return self.next_live_from(first_key);
+            return self.next_live_from(first_key, first_value);
         }
 
         // Otherwise advance to next distinct key and resume the walk.
-        let Some((next_key, _)) = self.cursor.next_no_dup()? else {
+        let Some((next_key, next_value)) = self.cursor.next_no_dup()? else {
             return Ok(None);
         };
-        self.next_live_from(next_key)
+        self.next_live_from(next_key, next_value)
     }
 }
 
@@ -1486,5 +1500,34 @@ mod tests {
         let result2 = TrieCursor::next(&mut cur2).expect("ok");
         assert!(result2.is_some(), "next() should work for non-first address without seek()");
         assert_eq!(result2.unwrap().0, path2);
+    }
+
+    #[test]
+    fn storage_cursor_skips_future_only_and_resolves_exact_block_entries() {
+        let db = setup_db();
+        let addr = B256::repeat_byte(0xAA);
+        let future_only = B256::from(U256::from(1u64));
+        let exact_tombstone = B256::from(U256::from(2u64));
+        let exact_live = B256::from(U256::from(3u64));
+        let older_live = B256::from(U256::from(4u64));
+
+        {
+            let wtx = db.tx_mut().expect("rw");
+            append_hashed_storage(&wtx, addr, future_only, 20, Some(U256::from(1u64)));
+            append_hashed_storage(&wtx, addr, exact_tombstone, 10, None);
+            append_hashed_storage(&wtx, addr, exact_tombstone, 20, Some(U256::from(2u64)));
+            append_hashed_storage(&wtx, addr, exact_live, 10, Some(U256::from(30u64)));
+            append_hashed_storage(&wtx, addr, exact_live, 20, Some(U256::from(31u64)));
+            append_hashed_storage(&wtx, addr, older_live, 5, Some(U256::from(40u64)));
+            append_hashed_storage(&wtx, addr, older_live, 8, Some(U256::from(41u64)));
+            append_hashed_storage(&wtx, addr, older_live, 20, Some(U256::from(42u64)));
+            wtx.commit().expect("commit");
+        }
+
+        let tx = db.tx().expect("ro");
+        let mut cursor = storage_cursor(&tx, 10, addr);
+        assert_eq!(cursor.seek(B256::ZERO).expect("seek"), Some((exact_live, U256::from(30u64))));
+        assert_eq!(cursor.next().expect("next"), Some((older_live, U256::from(41u64))));
+        assert_eq!(cursor.next().expect("eof"), None);
     }
 }

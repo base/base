@@ -58,6 +58,7 @@ pub type RocksDbLatestVersionResult<T> =
 const HASH_KEY_LEN: usize = 32;
 const PACKED_NIBBLES_KEY_LEN: usize = 33;
 const BLOCK_NUMBER_KEY_LEN: usize = 8;
+const MAX_HISTORY_KEY_LEN: usize = HASH_KEY_LEN + PACKED_NIBBLES_KEY_LEN;
 const DEFAULT_BLOCK_CACHE_SIZE: usize = 1024 << 20;
 const DEFAULT_BLOCK_SIZE: usize = 16 * 1024;
 const DEFAULT_BYTES_PER_SYNC: u64 = 4_194_304;
@@ -273,6 +274,9 @@ pub struct RocksdbHistoryIterator<'db> {
     prefix: Option<Vec<u8>>,
     /// Keeps the snapshot referenced by `iter` alive.
     _snapshot: Arc<RocksdbReadSnapshot<'db>>,
+    /// Number of raw `RocksDB` `iter.seek()` calls issued by this iterator (test-only).
+    #[cfg(test)]
+    seeks: usize,
 }
 
 /// Cursor over `RocksDB` versioned history rows.
@@ -304,6 +308,9 @@ pub struct RocksdbStorageCursor<'db> {
     pub inner: RocksdbVersionedCursor<'db, HashedStorageHistory>,
     /// Address whose storage slots are being iterated.
     pub hashed_address: B256,
+    /// Cached first live non-zero slot for the cached address, so the `seek(B256::ZERO)`
+    /// immediately following `is_storage_empty()` reuses the scan result instead of rescanning.
+    first_entry: Option<(B256, Option<(B256, U256)>)>,
 }
 
 /// `RocksDB` implementation of [`HashedCursor`] for account state.
@@ -2194,7 +2201,13 @@ impl<'db> RocksdbHistoryIterator<'db> {
         // The snapshot outlives the iterator: both are owned by `Self` and `iter` drops first.
         read_options.set_snapshot(&snapshot.snapshot);
         let iter = db.raw_iterator_cf_opt(&cf, read_options);
-        Ok(Self { iter, prefix: prefix.map(<[u8]>::to_vec), _snapshot: snapshot })
+        Ok(Self {
+            iter,
+            prefix: prefix.map(<[u8]>::to_vec),
+            _snapshot: snapshot,
+            #[cfg(test)]
+            seeks: 0,
+        })
     }
 
     /// Seeks to the first row of the first key at or after `key` and resolves the first live
@@ -2210,6 +2223,10 @@ impl<'db> RocksdbHistoryIterator<'db> {
     {
         // Under the reversed block-suffix encoding a key's newest row (block `u64::MAX`) sorts
         // first, so this lands on the first row of the first key `>= key`.
+        #[cfg(test)]
+        {
+            self.seeks += 1;
+        }
         self.iter.seek(encode_history_key::<T>(key, u64::MAX)?);
         self.resolve_live::<T, V>(max_block_number)
     }
@@ -2247,6 +2264,11 @@ impl<'db> RocksdbHistoryIterator<'db> {
         T: Table<Value = VersionedValue<V>> + RocksDbHistoryTable,
         T::Value: Decompress,
     {
+        const { assert!(T::KEY_LEN <= MAX_HISTORY_KEY_LEN) };
+
+        let mut key_buf = [0u8; MAX_HISTORY_KEY_LEN + BLOCK_NUMBER_KEY_LEN];
+        let row_len = T::KEY_LEN + BLOCK_NUMBER_KEY_LEN;
+
         loop {
             let Some(raw_key) = self.iter.key() else {
                 // `key()` returns `None` both on exhaustion and on I/O error, so an error here
@@ -2256,32 +2278,66 @@ impl<'db> RocksdbHistoryIterator<'db> {
                 self.iter.status().map_err(rocksdb_error)?;
                 return Ok(None);
             };
-            if raw_key.len() != T::KEY_LEN + BLOCK_NUMBER_KEY_LEN {
+            if raw_key.len() != row_len {
                 return Err(DatabaseError::Decode);
             }
-            let key_prefix = raw_key[..T::KEY_LEN].to_vec();
+            key_buf[..T::KEY_LEN].copy_from_slice(&raw_key[..T::KEY_LEN]);
             let block_number = decode_history_block_suffix(&raw_key[T::KEY_LEN..])?;
 
-            if block_number > max_block_number {
-                // The newest row is above the bound; the newest version at or below it is the
-                // first row `>= (key, max_block_number)`, if it still belongs to this key.
-                let mut target = key_prefix.clone();
-                target.extend_from_slice(&encode_history_block_suffix(max_block_number));
-                self.iter.seek(&target);
-                if !self.is_on_key(&key_prefix) {
-                    // No version at or below the bound: the key does not exist at
-                    // `max_block_number`, and the iterator already sits on the next key's
-                    // first row.
-                    continue;
-                }
+            if block_number > max_block_number
+                && !self.advance_to_max_block(&mut key_buf, T::KEY_LEN, max_block_number)?
+            {
+                // No version at or below the bound: the key does not exist at
+                // `max_block_number`, and the iterator already sits on the next key's
+                // first row (or is exhausted).
+                continue;
             }
 
             let raw_value = self.iter.value().ok_or(DatabaseError::Decode)?;
             if let MaybeDeleted(Some(value)) = T::Value::decompress(raw_value)?.value {
-                return Ok(Some((T::decode_history_key_prefix(&key_prefix)?, value)));
+                return Ok(Some((T::decode_history_key_prefix(&key_buf[..T::KEY_LEN])?, value)));
             }
-            self.skip_key_versions(&key_prefix);
+            self.skip_key_versions(&key_buf[..T::KEY_LEN]);
         }
+    }
+
+    /// Advances from a row of `key_buf[..key_len]` whose block exceeds `max_block_number` to the
+    /// newest row of the same key at or below `max_block_number`.
+    ///
+    /// Returns `Ok(true)` when positioned on a matching row for the same key, or `Ok(false)` when
+    /// no such version exists and the iterator already sits on the next key's first row (or is
+    /// exhausted). Steps sequentially up to [`Self::MAX_SEQUENTIAL_VERSION_SKIPS`] times before
+    /// falling back to a seek so keys with few future versions stay inside the current SST data
+    /// block instead of paying a multi-level LSM seek per key.
+    fn advance_to_max_block(
+        &mut self,
+        key_buf: &mut [u8],
+        key_len: usize,
+        max_block_number: u64,
+    ) -> Result<bool, DatabaseError> {
+        let row_len = key_len + BLOCK_NUMBER_KEY_LEN;
+        let key_prefix = &key_buf[..key_len];
+
+        for _ in 0..Self::MAX_SEQUENTIAL_VERSION_SKIPS {
+            self.iter.next();
+            let Some(raw_key) = self.iter.key() else {
+                return Ok(false);
+            };
+            if raw_key.len() != row_len || !raw_key.starts_with(key_prefix) {
+                return Ok(false);
+            }
+            if decode_history_block_suffix(&raw_key[key_len..])? <= max_block_number {
+                return Ok(true);
+            }
+        }
+
+        key_buf[key_len..row_len].copy_from_slice(&encode_history_block_suffix(max_block_number));
+        #[cfg(test)]
+        {
+            self.seeks += 1;
+        }
+        self.iter.seek(&key_buf[..row_len]);
+        Ok(self.is_on_key(&key_buf[..key_len]))
     }
 
     /// Returns whether the iterator is on a row of the key encoded as `key_prefix`.
@@ -2310,6 +2366,10 @@ impl<'db> RocksdbHistoryIterator<'db> {
         let mut last_row = Vec::with_capacity(key_prefix.len() + BLOCK_NUMBER_KEY_LEN);
         last_row.extend_from_slice(key_prefix);
         last_row.extend_from_slice(&encode_history_block_suffix(0));
+        #[cfg(test)]
+        {
+            self.seeks += 1;
+        }
         self.iter.seek(&last_row);
         if self.iter.key() == Some(last_row.as_slice()) {
             self.iter.next();
@@ -2593,7 +2653,11 @@ impl TrieStorageCursor for RocksdbTrieCursor<'_, StorageTrieHistory> {
 impl<'db> RocksdbStorageCursor<'db> {
     /// Creates a `RocksDB` storage cursor.
     pub fn new(db: &'db RocksDb, max_block_number: u64, hashed_address: B256) -> Self {
-        Self { inner: RocksdbVersionedCursor::new(db, max_block_number), hashed_address }
+        Self {
+            inner: RocksdbVersionedCursor::new(db, max_block_number),
+            hashed_address,
+            first_entry: None,
+        }
     }
 
     const fn new_with_snapshot(
@@ -2604,6 +2668,7 @@ impl<'db> RocksdbStorageCursor<'db> {
         Self {
             inner: RocksdbVersionedCursor::new_with_snapshot(snapshot, max_block_number),
             hashed_address,
+            first_entry: None,
         }
     }
 
@@ -2624,6 +2689,15 @@ impl HashedCursor for RocksdbStorageCursor<'_> {
     type Value = U256;
 
     fn seek(&mut self, key: B256) -> Result<Option<(B256, Self::Value)>, DatabaseError> {
+        if key.is_zero()
+            && let Some((cached_addr, first)) = self.first_entry
+            && cached_addr == self.hashed_address
+        {
+            self.inner.current_key =
+                first.map(|(slot, _)| HashedStorageKey::new(self.hashed_address, slot));
+            return Ok(first);
+        }
+
         let storage_key = HashedStorageKey::new(self.hashed_address, key);
         let result = self
             .inner
@@ -2633,13 +2707,17 @@ impl HashedCursor for RocksdbStorageCursor<'_> {
                     .then_some((key.hashed_storage_key, value.0))
             });
 
-        if let Some((_, value)) = result
+        let found = if let Some((_, value)) = result
             && value.is_zero()
         {
-            return self.next();
+            self.next()?
+        } else {
+            result
+        };
+        if key.is_zero() {
+            self.first_entry = Some((self.hashed_address, found));
         }
-
-        Ok(result)
+        Ok(found)
     }
 
     fn next(&mut self) -> Result<Option<(B256, Self::Value)>, DatabaseError> {
@@ -2671,6 +2749,11 @@ impl HashedCursor for RocksdbStorageCursor<'_> {
 
 impl HashedStorageCursor for RocksdbStorageCursor<'_> {
     fn is_storage_empty(&mut self) -> Result<bool, DatabaseError> {
+        if let Some((cached_addr, first)) = self.first_entry
+            && cached_addr == self.hashed_address
+        {
+            return Ok(first.is_none());
+        }
         let current_key = self.inner.current_key.clone();
         let result = self.seek(B256::ZERO);
         self.inner.current_key = current_key;
@@ -2680,6 +2763,7 @@ impl HashedStorageCursor for RocksdbStorageCursor<'_> {
     fn set_hashed_address(&mut self, hashed_address: B256) {
         self.hashed_address = hashed_address;
         self.inner.current_key = None;
+        self.first_entry = None;
     }
 }
 
@@ -3569,5 +3653,158 @@ mod tests {
             found, expected,
             "cursor should find all nibble paths for the address after flush"
         );
+    }
+
+    #[test]
+    fn resolve_live_steps_sequentially_over_future_only_keys_and_falls_back_on_deep_chains() {
+        let (storage, _dir) = temp_storage();
+        let address = B256::repeat_byte(0xAA);
+        let live_tail_slot = B256::repeat_byte(0xFF);
+        let updated_few_slot = B256::from(U256::from(1_000u64));
+        let updated_deep_slot = B256::from(U256::from(2_000u64));
+        let tombstoned_slot = B256::from(U256::from(3_000u64));
+        let deep_future_only_slot = B256::from(U256::from(4_000u64));
+
+        storage.set_initial_state_anchor(BlockNumHash::new(0, B256::ZERO)).unwrap();
+        storage
+            .store_hashed_storages(
+                address,
+                vec![
+                    (updated_few_slot, U256::from(11u64)),
+                    (updated_deep_slot, U256::from(22u64)),
+                    (tombstoned_slot, U256::from(33u64)),
+                    (live_tail_slot, U256::from(99u64)),
+                ],
+            )
+            .unwrap();
+        storage.commit_initial_state().unwrap();
+
+        // Block 1: tombstone `tombstoned_slot` at `max_block = 1`.
+        let mut parent_hash = B256::ZERO;
+        let block1 = block(1, parent_hash);
+        parent_hash = block1.block.hash;
+        let mut post1 = HashedPostState::default();
+        post1.storages.insert(
+            address,
+            reth_trie_common::HashedStorage::from_iter([(tombstoned_slot, U256::ZERO)]),
+        );
+        storage
+            .store_trie_updates(
+                block1,
+                BlockStateDiff {
+                    sorted_trie_updates: TrieUpdates::default().into_sorted(),
+                    sorted_post_state: post1.into_sorted(),
+                },
+            )
+            .unwrap();
+
+        // Block 2: burst of 500 single-version future-only slots ahead of `updated_few_slot`, plus
+        // updates to `updated_few_slot` and `tombstoned_slot`.
+        let block2 = block(2, parent_hash);
+        parent_hash = block2.block.hash;
+        let mut future_slots: Vec<(B256, U256)> =
+            (1u64..=500).map(|i| (B256::from(U256::from(i)), U256::from(i))).collect();
+        future_slots.push((updated_few_slot, U256::from(111u64)));
+        future_slots.push((tombstoned_slot, U256::from(333u64)));
+        let mut post2 = HashedPostState::default();
+        post2.storages.insert(address, reth_trie_common::HashedStorage::from_iter(future_slots));
+        storage
+            .store_trie_updates(
+                block2,
+                BlockStateDiff {
+                    sorted_trie_updates: TrieUpdates::default().into_sorted(),
+                    sorted_post_state: post2.into_sorted(),
+                },
+            )
+            .unwrap();
+
+        // Blocks 3..=22 (20 future versions > MAX_SEQUENTIAL_VERSION_SKIPS): write deep future
+        // chains on `updated_deep_slot` and `deep_future_only_slot`.
+        for b in 3u64..=22 {
+            let blk = block(b, parent_hash);
+            parent_hash = blk.block.hash;
+            let mut post = HashedPostState::default();
+            post.storages.insert(
+                address,
+                reth_trie_common::HashedStorage::from_iter([
+                    (updated_deep_slot, U256::from(b * 10)),
+                    (deep_future_only_slot, U256::from(b * 20)),
+                ]),
+            );
+            storage
+                .store_trie_updates(
+                    blk,
+                    BlockStateDiff {
+                        sorted_trie_updates: TrieUpdates::default().into_sorted(),
+                        sorted_post_state: post.into_sorted(),
+                    },
+                )
+                .unwrap();
+        }
+        storage.flush_and_compact().unwrap();
+
+        // Walk from B256::ZERO at block 1: skips 500 single-version future-only slots AND steps
+        // across 1 future version on `updated_few_slot` with ZERO extra seeks (only the initial seek).
+        let mut cursor = storage.storage_hashed_cursor(address, 1).unwrap();
+        assert_eq!(cursor.seek(B256::ZERO).unwrap(), Some((updated_few_slot, U256::from(11u64))));
+        assert_eq!(
+            cursor.inner.iter.as_ref().unwrap().seeks,
+            1,
+            "500 single-version future-only keys should be skipped with next(), not seek()"
+        );
+
+        // Next lands on `updated_deep_slot` (20 future versions > MAX_SEQUENTIAL_VERSION_SKIPS),
+        // triggering exactly one fallback seek to resolve its block-0 value.
+        assert_eq!(cursor.next().unwrap(), Some((updated_deep_slot, U256::from(22u64))));
+        assert_eq!(cursor.inner.iter.as_ref().unwrap().seeks, 2);
+
+        // Next skips `tombstoned_slot` (1 future version + block-1 tombstone -> sequential) and
+        // `deep_future_only_slot` (20 future versions -> 1 fallback seek), landing on `live_tail_slot`.
+        assert_eq!(cursor.next().unwrap(), Some((live_tail_slot, U256::from(99u64))));
+        assert_eq!(cursor.inner.iter.as_ref().unwrap().seeks, 3);
+        assert_eq!(cursor.next().unwrap(), None);
+    }
+
+    #[test]
+    fn storage_cursor_reuses_first_entry_across_is_storage_empty_and_seek_zero() {
+        let (storage, _dir) = temp_storage();
+        let addr1 = B256::repeat_byte(0x11);
+        let addr2 = B256::repeat_byte(0x22);
+        let slot1 = B256::from(U256::from(10u64));
+        let slot2 = B256::from(U256::from(20u64));
+        let slot3 = B256::from(U256::from(30u64));
+
+        storage.set_initial_state_anchor(BlockNumHash::new(0, B256::ZERO)).unwrap();
+        storage
+            .store_hashed_storages(
+                addr1,
+                vec![
+                    (slot1, U256::from(1u64)),
+                    (slot2, U256::from(2u64)),
+                    (slot3, U256::from(3u64)),
+                ],
+            )
+            .unwrap();
+        storage.commit_initial_state().unwrap();
+
+        // `is_storage_empty()` followed by `seek(B256::ZERO)` and `next()` scans once total.
+        let mut cursor = storage.storage_hashed_cursor(addr1, 0).unwrap();
+        assert!(!cursor.is_storage_empty().unwrap());
+        assert_eq!(cursor.inner.iter.as_ref().unwrap().seeks, 1);
+        assert_eq!(cursor.seek(B256::ZERO).unwrap(), Some((slot1, U256::from(1u64))));
+        assert_eq!(cursor.inner.iter.as_ref().unwrap().seeks, 1);
+        assert_eq!(cursor.next().unwrap(), Some((slot2, U256::from(2u64))));
+        assert_eq!(cursor.inner.iter.as_ref().unwrap().seeks, 1);
+
+        // Interleaved `seek(slot3)` followed by cached `seek(B256::ZERO)` and `next()` still
+        // advances correctly from `slot1` to `slot2`.
+        assert_eq!(cursor.seek(slot3).unwrap(), Some((slot3, U256::from(3u64))));
+        assert_eq!(cursor.seek(B256::ZERO).unwrap(), Some((slot1, U256::from(1u64))));
+        assert_eq!(cursor.next().unwrap(), Some((slot2, U256::from(2u64))));
+
+        // Switching addresses invalidates the cached first entry.
+        cursor.set_hashed_address(addr2);
+        assert!(cursor.is_storage_empty().unwrap());
+        assert_eq!(cursor.seek(B256::ZERO).unwrap(), None);
     }
 }

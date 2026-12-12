@@ -5,18 +5,20 @@
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 use alloy_eips::{BlockNumHash, NumHash, eip1898::BlockWithParent};
-use alloy_primitives::{B256, Bytes, U256, map::B256Map};
+use alloy_primitives::{Address, B256, Bytes, U256, keccak256, map::B256Map};
 use base_execution_trie::{
     BaseProofsHashedAccountCursorFactory, BaseProofsInitialStateStore, BaseProofsStorage,
     BaseProofsStore, BaseProofsTrieCursorFactory, BlockStateDiff, MdbxProofsStorage,
-    RocksdbProofsStorage, proof::DatabaseTrieWitness, provider::BaseProofsStateProviderRef,
+    RocksdbProofsStorage,
+    proof::{DatabaseProof, DatabaseTrieWitness},
+    provider::BaseProofsStateProviderRef,
 };
 use rand_08::{Rng, SeedableRng, rngs::StdRng};
 use reth_primitives_traits::Account;
 use reth_provider::{StateRootProvider, noop::NoopProvider};
 use reth_trie::{
-    hashed_cursor::HashedPostStateCursorFactory, trie_cursor::InMemoryTrieCursorFactory,
-    witness::TrieWitness,
+    hashed_cursor::HashedPostStateCursorFactory, proof::Proof,
+    trie_cursor::InMemoryTrieCursorFactory, witness::TrieWitness,
 };
 use reth_trie_common::{ExecutionWitnessMode, HashedPostState, HashedStorage, TrieInput};
 use tempfile::TempDir;
@@ -209,4 +211,137 @@ fn cached_witness_matches_uncached_rocksdb() {
 #[test]
 fn cached_witness_matches_uncached_mdbx() {
     check_backend(|path| MdbxProofsStorage::new(path).expect("mdbx"));
+}
+
+/// Verifies historical `Proof::overlay_account_proof` and `TrieWitness::overlay_witness` parity
+/// when a contract receives a burst of new slots after the queried block (covering empty, sparse,
+/// and wiped historical states).
+fn check_future_storage_burst<S>(open: impl Fn(&Path) -> S)
+where
+    S: BaseProofsStore + BaseProofsInitialStateStore + 'static,
+{
+    let dir = TempDir::new().expect("temp dir");
+    let store = Arc::new(open(dir.path()));
+    let storage: BaseProofsStorage<Arc<S>> = BaseProofsStorage::from(Arc::clone(&store));
+    let empty_addr = Address::repeat_byte(0x11);
+    let sparse_addr = Address::repeat_byte(0x22);
+    let empty_hashed = keccak256(empty_addr);
+    let sparse_hashed = keccak256(sparse_addr);
+    let live_slot = B256::repeat_byte(0x80);
+    let live_slot_hashed = keccak256(live_slot);
+
+    store.set_initial_state_anchor(BlockNumHash::new(0, block_hash(0))).expect("anchor");
+    store.commit_initial_state().expect("commit initial state");
+
+    let account = Account { nonce: 1, balance: U256::from(10u64), bytecode_hash: None };
+    let commit_block = |number: u64, post_state: HashedPostState| {
+        let (_, trie_updates) =
+            BaseProofsStateProviderRef::new(Box::<NoopProvider>::default(), &storage, number - 1)
+                .state_root_with_updates(post_state.clone())
+                .expect("state root");
+        let block_ref =
+            BlockWithParent::new(block_hash(number - 1), NumHash::new(number, block_hash(number)));
+        storage
+            .store_trie_updates(
+                block_ref,
+                BlockStateDiff {
+                    sorted_trie_updates: trie_updates.into_sorted(),
+                    sorted_post_state: post_state.into_sorted(),
+                },
+            )
+            .expect("store block");
+    };
+
+    // Block 1: `empty_addr` has 0 slots; `sparse_addr` has 1 live slot.
+    let mut block1 = HashedPostState::default();
+    block1.accounts.insert(empty_hashed, Some(account));
+    block1.accounts.insert(sparse_hashed, Some(account));
+    block1
+        .storages
+        .insert(sparse_hashed, HashedStorage::from_iter([(live_slot_hashed, U256::from(42u64))]));
+    commit_block(1, block1);
+
+    // Block 2: wipe `sparse_addr`'s slot so block 2 is empty for both accounts.
+    let mut block2 = HashedPostState::default();
+    block2
+        .storages
+        .insert(sparse_hashed, HashedStorage::from_iter([(live_slot_hashed, U256::ZERO)]));
+    commit_block(2, block2);
+
+    // Block 3: burst of 200 future slots on both accounts (sorting ahead of and behind `live_slot`).
+    let mut block3 = HashedPostState::default();
+    let burst: Vec<(B256, U256)> =
+        (1u64..=200).map(|i| (keccak256(B256::from(U256::from(i))), U256::from(i))).collect();
+    block3.storages.insert(empty_hashed, HashedStorage::from_iter(burst.clone()));
+    block3.storages.insert(sparse_hashed, HashedStorage::from_iter(burst));
+    commit_block(3, block3);
+
+    // At block 1: `empty_addr` has empty storage root; `sparse_addr` proves `live_slot == 42`.
+    let empty_proof =
+        Proof::<
+            BaseProofsTrieCursorFactory<'_, '_, Arc<S>>,
+            BaseProofsHashedAccountCursorFactory<'_, '_, Arc<S>>,
+        >::overlay_account_proof(&storage, 1, TrieInput::default(), empty_addr, &[])
+        .expect("empty_addr proof at block 1");
+    assert_eq!(empty_proof.storage_root, alloy_primitives::keccak256([0x80]));
+
+    let sparse_proof = Proof::<
+        BaseProofsTrieCursorFactory<'_, '_, Arc<S>>,
+        BaseProofsHashedAccountCursorFactory<'_, '_, Arc<S>>,
+    >::overlay_account_proof(
+        &storage, 1, TrieInput::default(), sparse_addr, &[live_slot]
+    )
+    .expect("sparse_addr proof at block 1");
+    assert_eq!(sparse_proof.storage_proofs[0].value, U256::from(42u64));
+
+    // At block 2 (after wipe, before burst): `sparse_addr` has empty storage root.
+    let wiped_proof = Proof::<
+        BaseProofsTrieCursorFactory<'_, '_, Arc<S>>,
+        BaseProofsHashedAccountCursorFactory<'_, '_, Arc<S>>,
+    >::overlay_account_proof(
+        &storage, 2, TrieInput::default(), sparse_addr, &[live_slot]
+    )
+    .expect("sparse_addr proof at block 2");
+    assert_eq!(wiped_proof.storage_root, alloy_primitives::keccak256([0x80]));
+    assert_eq!(wiped_proof.storage_proofs[0].value, U256::ZERO);
+
+    // Witness parity at blocks 1 and 2 matches uncached serial reference witness.
+    let mut target = HashedPostState::default();
+    target.accounts.insert(empty_hashed, Some(account));
+    target.accounts.insert(sparse_hashed, Some(account));
+    target
+        .storages
+        .insert(sparse_hashed, HashedStorage::from_iter([(live_slot_hashed, U256::from(7u64))]));
+    for query_block in [1u64, 2u64] {
+        for mode in [ExecutionWitnessMode::Legacy, ExecutionWitnessMode::Canonical] {
+            let expected = reference_witness(
+                &storage,
+                query_block,
+                TrieInput::default(),
+                target.clone(),
+                mode,
+            )
+            .map(BTreeMap::from_iter);
+            let actual = TrieWitness::overlay_witness(
+                &storage,
+                query_block,
+                TrieInput::default(),
+                target.clone(),
+                mode,
+            )
+            .map(BTreeMap::from_iter)
+            .map_err(|error| error.to_string());
+            assert_eq!(actual, expected, "block {query_block} mode {mode:?}");
+        }
+    }
+}
+
+#[test]
+fn future_storage_burst_matches_reference_rocksdb() {
+    check_future_storage_burst(|path| RocksdbProofsStorage::new(path).expect("rocksdb"));
+}
+
+#[test]
+fn future_storage_burst_matches_reference_mdbx() {
+    check_future_storage_burst(|path| MdbxProofsStorage::new(path).expect("mdbx"));
 }
