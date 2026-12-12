@@ -31,7 +31,10 @@ mod reader;
 pub use reader::{ArchiveStateSession, HistoryReader};
 
 mod exporter;
-pub use exporter::{ExportPreflight, HistoryExporter};
+pub use exporter::{
+    BackfillOutcome, BackfillRequest, BackfillStats, DEFAULT_BACKFILL_CONCURRENCY, ExportPreflight,
+    HistoryBackfiller, HistoryExporter,
+};
 
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_utils;

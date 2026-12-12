@@ -195,6 +195,11 @@ impl MaintenanceCommand {
             Self::Download(command) => {
                 runner.run_blocking_until_ctrl_c(command.execute::<BaseNode>())
             }
+            #[cfg(feature = "archive")]
+            Self::ArchiveBackfill(command) => {
+                let runtime = runner.runtime();
+                runner.block_on(command.execute(runtime))
+            }
         }
     }
 }

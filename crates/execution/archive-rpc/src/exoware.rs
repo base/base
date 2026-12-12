@@ -3,7 +3,7 @@
 use std::{sync::Arc, time::Duration};
 
 use alloy_primitives::B256;
-use base_archive::{BlockVerifier, HistoryExporter, HistoryReader, NodeState};
+use base_archive::{BlockVerifier, HistoryBackfiller, HistoryExporter, HistoryReader, NodeState};
 use base_execution_chainspec::BaseChainSpec;
 use base_exoware_archive::{
     ArchiveConfig, ArchiveError, DEFAULT_CACHE_BYTES, DEFAULT_EXPORT_BATCH_BLOCKS,
@@ -342,6 +342,38 @@ impl ArchiveBackend for ExowareArchiveArgs {
         }
         let store = self.connect_store()?;
         let config = self.archive_config(chain_spec.chain().id(), chain_spec.genesis_hash())?;
+        Ok(Some(Box::new(ExowareExporter {
+            store,
+            verifier: BlockVerifier::new(chain_spec),
+            config,
+            options: self.publisher_options(),
+            provision: self.archive_exoware_provision,
+        })))
+    }
+
+    fn validate_backfill(&self) -> Result<(), String> {
+        let refused = if self.archive_exoware_export {
+            Some("--archive.exoware.export")
+        } else if self.archive_exoware_prune_grace_segments != DEFAULT_PRUNE_GRACE_SEGMENTS {
+            Some("--archive.exoware.prune-grace-segments")
+        } else if self.archive_exoware_min_retention_margin != DEFAULT_MIN_RETENTION_MARGIN {
+            Some("--archive.exoware.min-retention-margin")
+        } else {
+            None
+        };
+        refused.map_or(Ok(()), |flag| {
+            Err(format!(
+                "{flag} configures the live exporter and is not accepted by archive-backfill"
+            ))
+        })
+    }
+
+    fn build_backfiller(
+        &self,
+        chain_spec: Arc<BaseChainSpec>,
+    ) -> eyre::Result<Option<Box<dyn HistoryBackfiller>>> {
+        let config = self.archive_config(chain_spec.chain().id(), chain_spec.genesis_hash())?;
+        let store = self.connect_store()?;
         Ok(Some(Box::new(ExowareExporter {
             store,
             verifier: BlockVerifier::new(chain_spec),
