@@ -20,3 +20,5 @@ import Mempool
 #print axioms Mempool.run_fresh
 #print axioms Mempool.evict_closed
 #print axioms Mempool.gapped_never_starves
+#print axioms Mempool.apply_conservation
+#print axioms Mempool.wake_complete

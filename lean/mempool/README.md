@@ -8,7 +8,7 @@ ids. A transaction holds its encoding and 480 bytes per predicate condition, at 
 predicate, as in `Facts::new`.
 
 Funding counts only the charges of transactions with no nonce gap ahead of them in their lane
-(`contiguous`), as the pool does. The proofs, 19 theorems listed in `AxiomCheck.lean`, by file:
+(`contiguous`), as the pool does. The proofs, 21 theorems listed in `AxiomCheck.lean`, by file:
 
 - `Mempool/Invariants.lean`: lane order, one transaction per replay slot, budgets within
   limits, eviction of strictly lower transactions only, and that a refusal changes nothing.
@@ -28,6 +28,10 @@ Funding counts only the charges of transactions with no nonce gap ahead of them 
 - `Mempool/Gapped.lean`: after any inputs, a transaction behind a nonce gap never waits for
   funds, and every other transaction waits for funds exactly as it would without it, so a
   gapped transaction never holds the balance of an account it charges.
+- `Mempool/Conservation.lean`: nothing leaves the pool silently, since after every input the
+  hashes held and the hashes reported removed are those held before and the newcomer added, and
+  a wakeable transaction filed under its first unmet condition misses no wake, since every state
+  where its conditions hold flips that condition. A rewind reports no transaction as included.
 
 `Main.lean` answers one JSON input per line, and `crates/execution/mempool/tests/lean_model.rs`
 drives the Rust pool and this model through the same random inputs and compares them. Some

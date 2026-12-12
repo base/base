@@ -37,6 +37,7 @@ lake env leanchecker Mempool.Meaning
 lake env leanchecker Mempool.Ready
 lake env leanchecker Mempool.Fresh
 lake env leanchecker Mempool.Gapped
+lake env leanchecker Mempool.Conservation
 
 MEMPOOL_LEAN_MODEL="$PWD/.lake/build/bin/mempool-model" \
   cargo test --manifest-path ../../Cargo.toml -p base-mempool \
