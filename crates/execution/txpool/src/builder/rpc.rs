@@ -24,7 +24,8 @@ use tracing::debug;
 use super::metrics::Metrics as BuilderApiMetrics;
 use crate::{
     BasePooledTransaction, NoExtensions, PoolRejectionLabel, ValidatedTransaction,
-    ValidatedTransactionExtensions, ValiditySignatureMetrics, ValiditySignatureMode,
+    ValidatedTransactionExtensions, ValidityAuthorization, ValiditySignatureMetrics,
+    ValiditySignatureMode,
 };
 
 /// Host name of this builder, part of the validated-insert event ID.
@@ -280,23 +281,28 @@ where
         }
         // Attach any extension data carried on the wire. This is a no-op for
         // `NoExtensions`, the default payload.
-        // Forwarding mempool nodes are trusted to authorize sidecars at raw ingress.
         let pool_tx = tx.extensions.apply(pool_tx).map_err(|error| {
             BuilderApiMetrics::extension_errors().increment(1);
             ErrorObjectOwned::owned(ErrorCode::InvalidParams.code(), error.to_string(), None::<()>)
         })?;
         // Every extension implementation must obey this builder's local rollout policy.
+        //
+        // The forwarder's claim that it authorized this sidecar is not sufficient: when a
+        // signature is present, verify it against the sender recovered from the envelope
+        // rather than the sender carried on the wire. A misconfigured or compromised
+        // forwarder cannot otherwise attach predicates to another account's transaction.
+        // Predicate-free traffic, the common case, returns before any recovery or hashing.
         let has_validity_predicates = !pool_tx.validity_conditions().is_empty();
-        self.validity_signature_mode
-            .check(has_validity_predicates, pool_tx.validity_signature().as_ref())
-            .map_err(|error| {
+        ValidityAuthorization::validate_forwarded(&pool_tx, self.validity_signature_mode).map_err(
+            |error| {
                 ValiditySignatureMetrics::rejected("builder", error.as_label()).increment(1);
                 ErrorObjectOwned::owned(
                     ErrorCode::InvalidParams.code(),
                     error.to_string(),
                     Some(error.as_label()),
                 )
-            })?;
+            },
+        )?;
         if has_validity_predicates {
             ValiditySignatureMetrics::accepted(
                 "builder",
@@ -427,9 +433,15 @@ mod tests {
         ValidatedTransaction, ValidityAuthorization, ValidityOperator, ValidityPredicate,
     };
 
-    fn signed_validity_transaction() -> ValidatedTransaction<TransactionValidity> {
-        let signer = PrivateKeySigner::random();
-        let tx = TxEip1559 { chain_id: 8453, gas_limit: 21_000, ..Default::default() };
+    /// A signed validity transaction from `signer`, authorized for `nonce`'s envelope.
+    ///
+    /// Taking the signer lets a test build two transactions from one account and try to move a
+    /// sidecar between them, which is the replay the digest's transaction-hash binding stops.
+    fn signed_validity_transaction_from(
+        signer: &PrivateKeySigner,
+        nonce: u64,
+    ) -> ValidatedTransaction<TransactionValidity> {
+        let tx = TxEip1559 { chain_id: 8453, nonce, gas_limit: 21_000, ..Default::default() };
         let signature = signer.sign_hash_sync(&tx.signature_hash()).unwrap();
         let signed =
             BaseTransactionSigned::new_unhashed(BaseTypedTransaction::Eip1559(tx), signature);
@@ -477,7 +489,7 @@ mod tests {
             DEFAULT_MAX_VALIDITY_PREDICATES,
         )
         .with_validity_signature_mode(ValiditySignatureMode::Required);
-        let tx = signed_validity_transaction();
+        let tx = signed_validity_transaction_from(&PrivateKeySigner::random(), 0);
         let error = handler.insert_validated_transaction(tx.clone()).await.unwrap_err();
         assert!(
             error.message().starts_with("pool rejected transaction:"),
@@ -494,14 +506,20 @@ mod tests {
         assert!(error.message().starts_with("pool rejected transaction:"));
     }
 
+    /// Authorized predicates from a correct forwarder are accepted; any sidecar the forwarder
+    /// could have altered or forged is rejected before the pool sees it.
+    ///
+    /// The signature is created for one specific (transaction, predicate set, chain) tuple, so
+    /// each altered field below must fail for its own reason rather than reaching the pool.
+    ///
+    /// `off` is excluded: it accepts unsigned sidecars by design, so it cannot reject these.
+    /// The verification modes below are the configurations that are meant to enforce.
     #[rstest::rstest]
-    #[case::off(ValiditySignatureMode::Off)]
     #[case::optional(ValiditySignatureMode::VerifyIfPresent)]
     #[case::required(ValiditySignatureMode::Required)]
     #[tokio::test]
-    async fn signed_validity_builder_trusts_forwarded_authorization(
+    async fn builder_rejects_forwarded_sidecar_the_sender_did_not_sign(
         #[case] mode: ValiditySignatureMode,
-        #[values("predicates", "sender", "transaction", "signature")] altered_field: &str,
     ) {
         let handler = BuilderApiImpl::<_, TransactionValidity>::with_extensions(
             NoopTransactionPool::<BasePooledTransaction>::new(),
@@ -509,25 +527,68 @@ mod tests {
             DEFAULT_MAX_VALIDITY_PREDICATES,
         )
         .with_validity_signature_mode(mode);
-        let mut tx = signed_validity_transaction();
-        match altered_field {
-            "predicates" => tx.extensions.validity.push(ValidityPredicate::Balance {
-                address: Address::repeat_byte(0x11),
-                op: ValidityOperator::Equal,
-                value: U256::ZERO,
-            }),
-            "sender" => tx.sender = Address::ZERO,
-            "transaction" => tx.raw = signed_validity_transaction().raw,
-            "signature" => {
-                tx.extensions.validity_signature =
-                    Some(Signature::new(U256::ZERO, U256::ZERO, false));
-            }
-            _ => unreachable!(),
-        }
-        let error = handler.insert_validated_transaction(tx).await.unwrap_err();
+        // An untouched, correctly authorized sidecar still reaches the pool, so the
+        // rejections below are enforcement and not a blanket refusal.
+        let signer = PrivateKeySigner::random();
+        let error = handler
+            .insert_validated_transaction(signed_validity_transaction_from(&signer, 0))
+            .await
+            .unwrap_err();
         assert!(
             error.message().starts_with("pool rejected transaction:"),
-            "trusted insert must not re-verify envelope or sidecar signatures: {error}"
+            "authorized predicates should reach pool insertion: {error}"
+        );
+        for (altered, expected_label) in [
+            ("predicates", "invalid"),
+            ("sender", "invalid"),
+            ("transaction", "invalid"),
+            ("signature", "invalid"),
+        ] {
+            let mut tx = signed_validity_transaction_from(&signer, 0);
+            match altered {
+                "predicates" => tx.extensions.validity.push(ValidityPredicate::Balance {
+                    address: Address::repeat_byte(0x11),
+                    op: ValidityOperator::Equal,
+                    value: U256::ZERO,
+                }),
+                // Claims a different sender than the key that signed the envelope.
+                "sender" => tx.sender = Address::ZERO,
+                // Another transaction from the same account: the sidecar still comes from the
+                // sender's key, so only the transaction-hash binding can reject it.
+                "transaction" => tx.raw = signed_validity_transaction_from(&signer, 1).raw,
+                "signature" => {
+                    tx.extensions.validity_signature =
+                        Some(Signature::new(U256::ZERO, U256::ZERO, false));
+                }
+                _ => unreachable!(),
+            }
+            let error = handler.insert_validated_transaction(tx).await.unwrap_err();
+            assert_eq!(error.code(), ErrorCode::InvalidParams.code());
+            assert_eq!(
+                error.data().unwrap().get(),
+                format!("\"{expected_label}\""),
+                "altered {altered} must be rejected as an authorization failure"
+            );
+        }
+    }
+
+    /// `off` is a compatibility stage, not enforcement: it must keep accepting an unsigned
+    /// sidecar so a mixed-mode fleet can roll out. Asserted here so tightening `off`
+    /// later cannot pass unnoticed.
+    #[tokio::test]
+    async fn builder_off_mode_still_inserts_unsigned_sidecars() {
+        let handler = BuilderApiImpl::<_, TransactionValidity>::with_extensions(
+            NoopTransactionPool::<BasePooledTransaction>::new(),
+            true,
+            DEFAULT_MAX_VALIDITY_PREDICATES,
+        )
+        .with_validity_signature_mode(ValiditySignatureMode::Off);
+        let mut unsigned = signed_validity_transaction_from(&PrivateKeySigner::random(), 0);
+        unsigned.extensions.validity_signature = None;
+        let error = handler.insert_validated_transaction(unsigned).await.unwrap_err();
+        assert!(
+            error.message().starts_with("pool rejected transaction:"),
+            "off must admit unsigned sidecars to the pool: {error}"
         );
     }
 
@@ -549,7 +610,7 @@ mod tests {
             DEFAULT_MAX_VALIDITY_PREDICATES,
         )
         .with_validity_signature_mode(mode);
-        let mut tx = signed_validity_transaction();
+        let mut tx = signed_validity_transaction_from(&PrivateKeySigner::random(), 0);
         match reason {
             "missing" => tx.extensions.validity_signature = None,
             "unexpected" => tx.extensions.validity.clear(),

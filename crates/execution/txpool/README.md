@@ -66,19 +66,24 @@ Deploy `verify-if-present` to **every** ingress and builder so raw ingress verif
 while continuing to accept unsigned predicates. Migrate wallets and load clients to
 signing, observe signed/unsigned admission counters, then switch the fleet to `required`.
 At raw ingress, `required` rejects any non-empty predicate batch without valid sender
-authorization. Builder insertion checks signature presence only and trusts the forwarder
-to have verified it. Plain transactions need no extra signature.
+authorization. Builder insertion re-verifies any supplied signature against the sender
+recovered from the envelope, so a misconfigured or compromised forwarder cannot attach
+predicates to another account's transaction. (Types that name their sender instead of
+carrying an ECDSA signature recover that field without crypto; they cannot authorize
+signed predicates because they have no chain-bound signing domain.)
+Plain transactions need no extra signature.
 Query nodes proxy sidecars unchanged and leave policy to the upstream sequencer.
 
 **Off and optional verification modes are compatibility stages, not sandwich protection.**
 As long as unsigned predicates are accepted, an intermediary can remove a
 signature and submit different unsigned predicates. Do not claim protection
-until **every forwarding ingress node** and each builder's raw ingress runs `required`,
-each builder's insert policy requires signatures, and `base_insertValidatedTransaction`
-is reachable only by trusted forwarders. A `required` builder alone is not protection:
-an `off` forwarder can pass through a dummy signature and modified predicates, which
-the builder's presence-only check will accept. Mixed-mode deployments are rollout
-stages, not an authorization guarantee.
+until **every forwarding ingress node** and each builder's raw ingress runs `required`
+and each builder's insert policy requires signatures. Builder-side verification covers
+the sidecar only: it does not authenticate the caller, so `base_insertValidatedTransaction`
+must still be reachable only by trusted forwarders. A `required` builder rejects a sidecar
+whose signature does not verify for the envelope sender, but it cannot recover an
+unsigned sidecar that an `off` forwarder stripped before forwarding.
+Mixed-mode deployments are rollout stages, not an authorization guarantee.
 
 #### Wallet signing contract
 
@@ -122,13 +127,17 @@ This feature prevents unauthorized predicate attachment, not all sandwich attack
 
 `ValidityAuthorization::validate_recovered` reuses the sender already recovered at raw
 ingress, including the builder's own `base_sendRawTransactionValidity` endpoint.
-`base_insertValidatedTransaction` trusts forwarding mempool nodes to verify signatures
-and only checks the local mode against signature presence. It does not recover either
-the envelope sender or the sidecar signer again; restrict this endpoint to trusted forwarders.
+`base_insertValidatedTransaction` applies the same mode and, when a sidecar signature is
+present, re-verifies it with `ValidityAuthorization::validate_forwarded`: it recovers the
+sender from the envelope, requires it to equal the wire `sender`, and checks the EIP-712
+authorization against that sender. It does not authenticate the caller, so keep the
+endpoint restricted to trusted forwarders; verification removes the reliance on the
+forwarder having checked the signature, not on who may call the endpoint.
 Generic extension attachment does not take a validity-specific mode or enforce signature policy.
 `with_validity(TransactionValidity)` attaches the sidecar without signature verification.
 Raw ingress calls `validate_recovered` before attachment; the trusted builder insert
-path attaches directly, then checks the local signature-presence policy.
+path attaches the sidecar and then applies `validate_forwarded`, which enforces the
+local policy and re-verifies any present signature.
 
 `txpool.validity_signature.rejected{site,reason}` records bounded rejection reasons
 at `ingress` and `builder`, independently of generic extension errors.
