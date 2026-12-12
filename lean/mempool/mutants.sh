@@ -104,8 +104,9 @@ work=.lake/mutants
 rm -rf "$work"
 mkdir -p "$work/test/Mempool" "$work/proof"
 cp lakefile.toml lean-toolchain lake-manifest.json Main.lean "$work/test/"
-# The test mutant builds only the executable, which reads the model alone.
-echo "import Mempool.Model" > "$work/test/Mempool.lean"
+# The test mutant builds only the executable, which reads the models alone.
+cp Mempool/Actor.lean "$work/test/Mempool/"
+printf 'import Mempool.Model\nimport Mempool.Actor\n' > "$work/test/Mempool.lean"
 cp -R lakefile.toml lean-toolchain lake-manifest.json Main.lean Mempool.lean Mempool "$work/proof/"
 cp Mempool/Model.lean "$work/Model.lean.orig"
 trap 'rm -rf "$work"' EXIT

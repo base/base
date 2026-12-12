@@ -1,10 +1,13 @@
 import Lean.Data.Json
 import Mempool.Model
+import Mempool.Actor
 
 /-!
-The model as a process for the differential test: one JSON input per line on stdin, one JSON
+The model as a process for the differential tests: one JSON input per line on stdin, one JSON
 answer per line on stdout. The first line is `init`. See `tests/lean_model.rs` in
-`crates/execution/mempool` for the format.
+`crates/execution/mempool` for the format. A first line with an `op` starts another session:
+`flips` answers which conditions a change of a value flips, and `actor` drives the actor model
+of `Mempool/Actor.lean` (see `tests/lean_actor.rs` in `crates/execution/mempool-actor`).
 -/
 
 open Lean Mempool
@@ -177,6 +180,94 @@ def flipsAnswer (j : Json) : Except String Json := do
   let flipped := (conditions.zipIdx.filter (fun (c, _) => c.holds a != c.holds b)).map (·.2)
   pure (Json.mkObj [("flips", toJson flipped)])
 
+def parseBlock (j : Json) : Except String Block := do
+  pure { hash := ← field j "hash", parent := ← field j "parent",
+         world := ← parseWorld (j.getObjValD "world"),
+         included := (← field j "included" : Array Nat).toList,
+         oneTimeIds := (← field j "one_time_ids" : Array Nat).toList }
+
+def parseChain (j : Json) : Except String Chain := do
+  pure { head := ← field j "head", holds := (← field j "holds" : Array Nat).toList }
+
+def parseKey (s : String) : Except String Key :=
+  match s.splitOn ":" with
+  | ["balance", a] => (Key.balance ·) <$> natOf (.str a)
+  | ["nonce", a] => (Key.nonce ·) <$> natOf (.str a)
+  | ["storage", a] => (Key.storage ·) <$> natOf (.str a)
+  | ["timestamp"] => pure .timestamp
+  | ["number"] => pure .number
+  | ["base_fee"] => pure .baseFee
+  | _ => throw s!"unknown key {s}"
+
+def parseMsg (j : Json) : Except String Msg := do
+  match (← field j "msg" : String) with
+  | "chain" => pure (.chain (← parseChain j))
+  | "build" => pure (.build (← parseChain j) (← field j "parent") (← field j "timestamp"))
+  | "report" => pure (.report (← field j "parent") (← field j "rejected" : Array Nat).toList
+      (← field j "false_wakes" : Array Nat).toList)
+  | "submit" => pure (.submit (← (← field j "txs" : Array Json).toList.mapM parseTx))
+  | "rechecked" => pure (.rechecked (← field j "head") (← field j "order" : Array Nat).toList)
+  | m => throw s!"unknown message {m}"
+
+def verdictStr : Verdict → String
+  | .pool a => admissionStr a
+  | .missingExpiry => "final:missing_expiry"
+  | .expired => "final:check_expired"
+  | .expiryTooFar => "not_now:expiry_too_far"
+  | .nonceTooLow => "final:nonce_too_low"
+  | .checkFunds => "not_now:check_funds"
+
+def standingJson (h : Nat) (st : Standing) : Json :=
+  Json.arr #[toJson h, toJson (toString st.rank), toJson st.arrival, toJson st.nonce]
+
+/-- Everything the actor test compares after a message. -/
+def observeActor (A : Actor) (answer : Answer) : Json :=
+  let es := A.s.pool.txs
+  Json.mkObj [
+    ("head", toJson A.head), ("seq", toJson A.seq), ("table_head", toJson A.tableHead),
+    ("txs", toJson (es.map (fun e => Json.arr #[toJson e.hash, toJson (ready es A.s.world e)]))),
+    ("inflight", toJson (A.inflight.map (·.map Tx.hash))),
+    ("view", match answer with
+      | .view (some v) => Json.mkObj [("parent", toJson v.parent), ("seq", toJson v.seq),
+          ("txs", toJson (v.txs.map (fun (t, st) => standingJson t.hash st)))]
+      | _ => Json.null),
+    ("verdicts", match answer with
+      | .verdicts vs => toJson (vs.map verdictStr)
+      | _ => Json.null),
+    ("passed", match answer with
+      | .passed hs => toJson hs
+      | _ => Json.null)]
+
+/-- The hashes each wake query returns. -/
+def wakes (A : Actor) (j : Json) : Except String Json := do
+  let queries ← (← field j "queries" : Array Json).toList.mapM fun q => do
+    let k ← parseKey (← field q "key")
+    pure ((A.wakeAt k (← field q "parent") (← field q "seq") (← natField q "old")
+      (← natField q "new")).map (·.hash))
+  pure (Json.mkObj [("wakes", toJson queries)])
+
+/-- The actor session: the first line names the pool's configuration and the start block, each
+next line is a block the run adds, a message, or wake queries. -/
+partial def actorSession (stdin stdout : IO.FS.Stream) (blocks : List Block) (A : Actor) :
+    IO Unit := do
+  let line ← stdin.getLine
+  if line.isEmpty then return
+  let bs : Blocks := fun h => blocks.find? (·.hash == h)
+  let step : Except String (List Block × Actor × Json) := do
+    let j ← Json.parse line
+    match (← field j "msg" : String) with
+    | "block" => pure (blocks ++ [← parseBlock (j.getObjValD "block")], A, Json.mkObj [])
+    | "wake" => pure (blocks, A, ← wakes A j)
+    | _ =>
+      let (A, answer) := A.step bs (← parseMsg j)
+      pure (blocks, A, observeActor A answer)
+  match step with
+  | .error e => throw (IO.userError s!"bad actor message: {e}")
+  | .ok (blocks, A, out) =>
+    stdout.putStrLn out.compress
+    stdout.flush
+    actorSession stdin stdout blocks A
+
 /-- Answers one command per line: a session that starts with `{"op": "flips", ...}` asks only
 that. -/
 partial def commands (stdin : IO.FS.Stream) (stdout : IO.FS.Stream) (line : String) : IO Unit := do
@@ -197,8 +288,19 @@ def main : IO Unit := do
   let stdin ← IO.getStdin
   let stdout ← IO.getStdout
   let init ← stdin.getLine
-  if (Json.parse init).toOption.any (fun j => !(j.getObjValD "op").isNull) then
-    return ← commands stdin stdout init
+  if let .ok j := Json.parse init then
+    if (j.getObjValD "op") == .str "actor" then
+      let start : Except String (Block × Config) := do
+        pure (← parseBlock (j.getObjValD "start"), ← parseConfig (j.getObjValD "config"))
+      match start with
+      | .error e => throw (IO.userError s!"bad actor init: {e}")
+      | .ok (start, c) =>
+        let A := Actor.init c start
+        stdout.putStrLn (observeActor A .none).compress
+        stdout.flush
+        return ← actorSession stdin stdout [start] A
+    if !(j.getObjValD "op").isNull then
+      return ← commands stdin stdout init
   let state : Except String State := do
     let j ← Json.parse init
     pure { config := ← parseConfig (j.getObjValD "config"),

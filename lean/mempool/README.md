@@ -8,7 +8,7 @@ ids. A transaction holds its encoding and 480 bytes per predicate condition, at 
 predicate, as in `Facts::new`.
 
 Funding counts only the charges of transactions with no nonce gap ahead of them in their lane
-(`contiguous`), as the pool does. The proofs, 21 theorems listed in `AxiomCheck.lean`, by file:
+(`contiguous`), as the pool does. The proofs, 23 theorems listed in `AxiomCheck.lean`, by file:
 
 - `Mempool/Invariants.lean`: lane order, one transaction per replay slot, budgets within
   limits, eviction of strictly lower transactions only, and that a refusal changes nothing.
@@ -32,6 +32,18 @@ Funding counts only the charges of transactions with no nonce gap ahead of them 
   hashes held and the hashes reported removed are those held before and the newcomer added, and
   a wakeable transaction filed under its first unmet condition misses no wake, since every state
   where its conditions hold flips that condition. A rewind reports no transaction as included.
+- `Mempool/ActorProofs.lean`, on the model of the pool actor in `Mempool/Actor.lean`: a sync to
+  a new head loses no transaction without a trace (each is pooled, queued for a recheck, kept by
+  a block of the ring, aged past the ring's depth, or removed for good by a rewind, never as an
+  inclusion), and a lost walk queues all of them for a recheck. A build's wakes are consistent
+  with its view: after any messages, a transaction a wake of that build returns has its earlier
+  lane members in the view, up to replacements on the same replay slot, each standing above it.
+
+`Mempool/Actor.lean` models `crates/execution/mempool-actor` as a pure, sequential state
+machine: the pool, the ring of its last 65 blocks, the read table's head, sequence and wake index,
+and the rechecks it hands to the workers, driven by chain changes, builds, reports, submissions
+(with the read table's fast path) and rechecked batches. The proofs quantify over every message
+sequence, which covers every order the mailbox's priorities and the workers' timing produce.
 
 `Main.lean` answers one JSON input per line, and `crates/execution/mempool/tests/lean_model.rs`
 drives the Rust pool and this model through the same random inputs and compares them. Some
