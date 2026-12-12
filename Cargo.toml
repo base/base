@@ -282,6 +282,7 @@ base-comp = { path = "crates/batcher/comp", default-features = false }
 
 # Utilities
 base-jwt = { path = "crates/utilities/jwt" }
+base-docs = { path = "crates/utilities/docs" }
 base-retry = { path = "crates/utilities/retry" }
 base-health = { path = "crates/utilities/health" }
 base-cli-utils = { path = "crates/utilities/cli" }
@@ -439,10 +440,13 @@ jsonrpsee-types = "0.26.0"
 
 # cli
 clap = "4.6.5"
-ratatui = { version = "0.30.0", default-features = false }
+anstyle = "1.0"
 indicatif = "0.18"
 crossterm = "0.29"
+unicode-width = "0.2"
 tracing-indicatif = "0.3"
+ratatui = { version = "0.30.0", default-features = false }
+pulldown-cmark = { version = "0.13", default-features = false }
 
 # tracing
 tracing-appender = "0.2.5"

@@ -4,6 +4,7 @@
 use base_batcher_cli::BatcherArgs;
 #[cfg(feature = "batcher")]
 use base_cli_utils::RuntimeManager;
+use base_docs::DocsCommand;
 use base_execution_cli::{
     chainspec::BaseChainSpecParser,
     commands::{MaintenanceCommand, base_proofs},
@@ -50,6 +51,9 @@ pub(crate) enum BaseCommand {
     /// Run only the consensus layer.
     #[command(name = "consensus")]
     Consensus(Box<ConsensusCommand>),
+    /// Search and read docs.base.org.
+    #[command(name = "docs")]
+    Docs(Box<DocsCommand>),
     /// Update the base binary to the latest release.
     #[command(name = "update")]
     Update(Box<UpdateCommand>),
@@ -87,6 +91,7 @@ impl BaseCommand {
             Self::Consensus(consensus) => {
                 (*consensus).run(chain_resolver.resolve()?, metrics_enabled)
             }
+            Self::Docs(docs) => Ok((*docs).run()?),
             Self::Update(update) => (*update).run(),
             #[cfg(feature = "reth-commands")]
             Self::Reth(reth) => {
