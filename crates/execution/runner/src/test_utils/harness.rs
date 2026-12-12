@@ -118,8 +118,20 @@ impl TestHarnessBuilder {
         self
     }
 
-    /// Set the node's `--rpc-cache.max-blocks`, for tests that need blocks to leave the RPC
-    /// block cache.
+    /// Serve `modules` over HTTP only, independently from `--ws.api`.
+    pub fn with_http_rpc_modules(mut self, modules: RpcModuleSelection) -> Self {
+        self.rpc.http_modules = Some(modules);
+        self
+    }
+
+    /// Serve `modules` over WS only, independently from `--http.api`.
+    pub fn with_ws_rpc_modules(mut self, modules: RpcModuleSelection) -> Self {
+        self.rpc.ws_modules = Some(modules);
+        self
+    }
+
+    /// Set the node's `--rpc-cache.max-blocks` and `--rpc-cache.max-receipts`, for tests that
+    /// need blocks and receipts to leave the RPC state cache.
     pub const fn with_rpc_cache_blocks(mut self, max: u32) -> Self {
         self.rpc.cache_blocks = Some(max);
         self

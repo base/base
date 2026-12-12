@@ -76,6 +76,8 @@ default = [
 	"reth-commands",
 ]
 batcher = [ "dep:base-batcher-cli" ]
+archive = [ "base-execution-cli/archive" ]
+exoware-archive = [ "archive", "base-execution-cli/exoware-archive" ]
 reth-commands = []
 asm-keccak = [ "base-execution-cli/asm-keccak" ]
 keccak-cache-global = [ "base-execution-cli/keccak-cache-global" ]

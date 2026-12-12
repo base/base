@@ -2,6 +2,8 @@
 
 use std::{net::Ipv4Addr, path::PathBuf, sync::Arc};
 
+#[cfg(feature = "archive")]
+use base_archive_rpc::ArchiveArgs;
 use base_execution_chainspec::BaseChainSpec;
 use base_node_runner::{BaseNodeBuilder, LaunchedBaseNode};
 use base_upgrade_signal::UpgradeSignalStartupMode;
@@ -170,17 +172,25 @@ pub struct ExecutionNodeArgs {
     /// Shadow indexer `ExEx` arguments.
     #[command(flatten)]
     pub shadow_indexer: ShadowIndexerArgs,
+
+    /// External archive arguments.
+    #[cfg(feature = "archive")]
+    #[command(flatten)]
+    pub archive: ArchiveArgs,
 }
 
 impl ExecutionNodeArgs {
     /// Converts parsed args into a launchable standard execution node configuration.
     pub fn into_launch_config(self, chain: Arc<BaseChainSpec>) -> ExecutionNodeLaunchConfig {
         let runtime = self.node.into_runtime_config(chain);
+        let standard = StandardNodeArgs::from(self.standard)
+            .with_metering(self.metering)
+            .with_shadow_indexer(self.shadow_indexer);
+        #[cfg(feature = "archive")]
+        let standard = StandardNodeArgs { archive: self.archive, ..standard };
         ExecutionNodeLaunchConfig {
             node_config: runtime.node_config,
-            standard: StandardNodeArgs::from(self.standard)
-                .with_metering(self.metering)
-                .with_shadow_indexer(self.shadow_indexer),
+            standard,
             with_unused_ports: runtime.with_unused_ports,
             upgrade_signal_startup: runtime.upgrade_signal_startup,
         }

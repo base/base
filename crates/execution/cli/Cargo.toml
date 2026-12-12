@@ -57,6 +57,7 @@ base-execution-payer-rpc.workspace = true
 base-observability-events.workspace = true
 base-execution-payload-builder.workspace = true
 base-execution-base-tx-rpc-node.workspace = true
+base-archive-rpc = { workspace = true, features = ["metrics"], optional = true }
 base-upgrade-signal = { workspace = true, features = ["metrics"] }
 
 # misc
@@ -120,6 +121,9 @@ jemalloc-prof = [ "jemalloc", "reth-node-metrics/jemalloc-prof" ]
 jemalloc-symbols = [ "jemalloc-prof", "reth-node-metrics/jemalloc-symbols" ]
 
 tracy = [ "reth-node-core/tracy", "reth-tracing/tracy" ]
+
+archive = [ "dep:base-archive-rpc" ]
+exoware-archive = [ "archive", "base-archive-rpc/exoware" ]
 
 dev = [
 	"base-common-consensus/arbitrary",
