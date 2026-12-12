@@ -16,8 +16,12 @@ workspace = true
 # workspace
 base-archive.workspace = true
 base-metrics.workspace = true
+base-common-consensus = { workspace = true, features = ["std", "k256", "reth"] }
 
 # alloy
+alloy-rlp.workspace = true
+alloy-eips = { workspace = true, features = ["std"] }
+alloy-consensus = { workspace = true, features = ["std", "k256"] }
 alloy-primitives = { workspace = true, features = ["std"] }
 
 # exoware
@@ -28,6 +32,9 @@ exoware-sdk.workspace = true
 bytes.workspace = true
 metrics = { workspace = true, optional = true }
 sha2 = { workspace = true, features = ["std"] }
+
+[dev-dependencies]
+base-archive = { workspace = true, features = ["test-utils"] }
 
 [features]
 default = []
