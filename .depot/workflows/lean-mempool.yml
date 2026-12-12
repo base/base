@@ -1,12 +1,21 @@
 name: Lean mempool model
-# Proofs of the mempool model, the differential test of the pool against it, and the mutants
-# that measure the test's reach (lean/mempool/check.sh). The differential test is ignored in the
-# workspace suite because it needs the model built, so this job runs it on every change that can
-# reach the pool: its code, the model, its dependencies and the toolchain.
+# Proofs of the mempool and pool actor models, the differential tests of the pool and of the
+# actor against them, and the mutants that measure the tests' reach (lean/mempool/check.sh). The
+# differential tests are ignored in the workspace suite because they need the models built, so
+# this job runs them on every change that can reach the pool: its code, the actor, the check, the
+# builder's selection, the EVM, the models, their dependencies and the toolchain. It also runs the
+# property tests of the builder's selection against a full-state oracle and of the check against
+# the Base EVM, which the workspace suite runs too, so a change to any of them is measured here
+# as a whole.
 on:
   pull_request:
     paths:
       - "crates/execution/mempool/**"
+      - "crates/execution/mempool-actor/**"
+      - "crates/execution/mempool-check/**"
+      - "crates/execution/payload/src/mempool.rs"
+      - "crates/execution/payload/tests/mempool_selection.rs"
+      - "crates/common/evm/**"
       - "lean/mempool/**"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -50,3 +59,7 @@ jobs:
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
       - name: Check
         run: ./lean/mempool/check.sh
+      - name: Builder selection against a full-state oracle
+        run: cargo test -p base-execution-payload-builder --test mempool_selection
+      - name: Check against the Base EVM, and panic freedom
+        run: cargo test -p base-mempool-check --test evm_agreement --test panic_freedom

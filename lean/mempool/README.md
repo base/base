@@ -53,16 +53,66 @@ limit of one, and a nonce one below the largest. `U256` and `u64` saturation sta
 model. A second command, `flips`, answers which conditions change truth between two values of
 their key, by definition, which the test compares with `Thresholds::flips` on fields at the
 edges of the word and values at the edges of fields.
-`./check.sh` builds everything, rejects `sorry` and non-standard axioms, replays the proofs
-with `leanchecker`, runs that differential test, and runs `mutants.sh`: mutants of the model
-that the test's random cases must tell apart from the Rust pool, or that must break a proof, so
-the reach of both stays measured. It needs `lake` (via elan) and `cargo`.
-
 `crates/execution/mempool-actor/tests/lean_actor.rs` starts a real mempool with one check
 worker on a test chain and drives it and the actor model through the same random runs: signed
 submissions, resubmissions on the fast path, blocks, reorgs, lost walks, rechecks checked at a
 head the pool left, builds and reports. After each step it compares verdicts, build views, the
 wakes of the last view, the read table (`get`, `by_sender`, `page`, `len`, `head`), and the
-actor's own audit. `mutants-actor.sh` measures it, and the actor proofs, with mutants of
-`Mempool/Actor.lean`. The same file pins what the model leaves out: a check made stale by a
-moving head, a check that panics, and a node that panics serving state, which stops the pool.
+actor's own audit. The same file pins what the model leaves out: a check made stale by a moving
+head, a check that panics, and a node that panics serving state, which stops the pool.
+
+## Mutants
+
+`mutants.sh` (29 mutants of `Mempool/Model.lean`) and `mutants-actor.sh` (6 mutants of
+`Mempool/Actor.lean`) each change one rule of a model. A `test` mutant must be told apart from
+the Rust code by the random cases of its differential test, a `proof` mutant must break a
+proof, and a `both` mutant must do both, so the reach of the tests and of the proofs stays
+measured. `mutants-lib.sh` builds each Rust test binary once, gives each mutant its own copy of
+the project with the real model's build, so that only what the mutated file reaches is rebuilt,
+runs each mutant's tests side by side until the first failure, and runs `MUTANT_JOBS` mutants at
+once (3 by default, within the memory of a laptop or a CI runner). The results print in list
+order, and the run fails if any mutant survives or cannot be measured.
+
+## Beyond the models
+
+Two property tests in the workspace suite check the code around the pool against oracles of
+their own, with no model:
+
+- `crates/execution/payload/tests/mempool_selection.rs` drives the builder's pick from the
+  mempool (`MempoolSelection`) on a real mempool and random blocks against a naive oracle that
+  keeps the whole state and rescans every pooled transaction on each write. It checks every pop,
+  the conditions read on the block's state, nonce order within a lane with a woken transaction
+  after its earlier lane members, skipped lanes, accounts created and destroyed in one
+  transaction, keys moved back and forth, wakes never served past the view's sequence, and that
+  `explains_evm_failure` explains every funds or nonce failure an earlier write of the block
+  caused and nothing else.
+- `crates/execution/mempool-check/tests/evm_agreement.rs` runs the check and the real Base EVM
+  (the builder's block executor) on random signed transactions of every poolable type over
+  random states. A transaction the check accepts and that is Ready in the next block is never
+  refused by the EVM, and at the funds rule's edge Ethereum costs agree with the EVM to the wei.
+  A final refusal stays final on every canonical extension of the chain, a refusal from the
+  stateless rules is the same on any state, and the EVM refuses what an EVM rule refuses. One
+  boundary is left out on purpose: above `2^128` wei, a balance no account holds, revm refuses
+  for good a transaction whose gas limit times fee cap overflows a `u128`, which the check,
+  saturating, would accept from an account holding `U256::MAX`.
+- `crates/execution/mempool-check/tests/panic_freedom.rs` calls `Check::shape` and
+  `Check::check`, with no `catch_unwind`, on arbitrary bytes, mutated valid encodings, extreme
+  predicates, policies, heads and states.
+
+## Running it
+
+`./check.sh` builds everything, rejects `sorry` and non-standard axioms, replays the proofs of
+all 12 modules with `leanchecker`, runs both differential tests, and runs both mutant scripts.
+It needs `lake` (via elan) and `cargo`, and takes about three and a half minutes on a 10-core
+laptop once the Rust tests are built. The CI job `.depot/workflows/lean-mempool.yml` runs it,
+then the three property tests above, on every change to the pool, the actor, the check, the
+builder's selection, the EVM, the models, the manifests or the toolchain.
+
+## Not covered
+
+The ingress (`crates/execution/mempool-ingress`), its HTTP surface and its gap, leader and
+verdict state machine, are not modeled or tested here. Neither is `RethBlock::convert` in
+`crates/execution/mempool-reth`, which turns a block reth executed into the block the pool
+follows. Saturation of 256-bit words, restart and the wake effect stream stay outside the Lean
+models, and the actor's differential test runs one check worker, while its proofs cover every
+order of messages.

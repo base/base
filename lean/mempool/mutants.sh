@@ -4,7 +4,7 @@
 # the random cases of `tests/lean_model.rs` (not the pinned ones): one that survives means the
 # generators no longer reach that rule. A `proof` mutant must break a proof: one that survives
 # means no theorem depends on that rule. A `both` mutant must do both. Run by check.sh after the
-# model passes.
+# model passes, in parallel (see mutants-lib.sh).
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -100,57 +100,10 @@ mutants=(
   "| .resync w => ({ s with world := w }, none, [])"
 )
 
+model=Model.lean
+crate=base-mempool
+test=lean_model
+filter=matches_lean_model
+cases=1024
 work=.lake/mutants
-rm -rf "$work"
-mkdir -p "$work/test/Mempool" "$work/proof"
-cp lakefile.toml lean-toolchain lake-manifest.json Main.lean "$work/test/"
-# The test mutant builds only the executable, which reads the models alone.
-cp Mempool/Actor.lean "$work/test/Mempool/"
-printf 'import Mempool.Model\nimport Mempool.Actor\n' > "$work/test/Mempool.lean"
-cp -R lakefile.toml lean-toolchain lake-manifest.json Main.lean Mempool.lean Mempool "$work/proof/"
-cp Mempool/Model.lean "$work/Model.lean.orig"
-trap 'rm -rf "$work"' EXIT
-
-survivors=0
-for ((i = 0; i < ${#mutants[@]}; i += 4)); do
-  kind=${mutants[i]}
-  name=${mutants[i + 1]}
-  for dir in test proof; do
-    MUTANT_TEXT=${mutants[i + 2]} MUTANT_REPLACEMENT=${mutants[i + 3]} \
-      python3 - "$work/Model.lean.orig" "$work/$dir/Mempool/Model.lean" <<'PY'
-import os, sys
-src = open(sys.argv[1]).read()
-text, replacement = os.environ["MUTANT_TEXT"], os.environ["MUTANT_REPLACEMENT"]
-if src.count(text) != 1:
-    sys.exit(f"mutant text found {src.count(text)} times: {text}")
-open(sys.argv[2], "w").write(src.replace(text, replacement))
-PY
-  done
-  if [ "$kind" != test ]; then
-    if (cd "$work/proof" && lake build Mempool >/dev/null 2>&1); then
-      echo "SURVIVED the proofs: $name"
-      survivors=$((survivors + 1))
-    else
-      echo "killed by a proof: $name"
-    fi
-  fi
-  if [ "$kind" != proof ]; then
-    (cd "$work/test" && lake build mempool-model >/dev/null)
-    # A failing case is not shrunk, and failure persistence is off: a mutant's failures are not
-    # saved as regression cases of the real model, and no saved case is replayed. A fixed seed
-    # and more cases make the measure the same on every run, so the gate never flakes.
-    if PROPTEST_DISABLE_FAILURE_PERSISTENCE=1 PROPTEST_MAX_SHRINK_ITERS=0 PROPTEST_RNG_SEED=6763 \
-      PROPTEST_CASES=1024 MEMPOOL_LEAN_MODEL="$PWD/$work/test/.lake/build/bin/mempool-model" \
-      cargo test -q --manifest-path ../../Cargo.toml -p base-mempool \
-      --test lean_model -- --ignored matches_lean_model >/dev/null 2>&1; then
-      echo "SURVIVED the test: $name"
-      survivors=$((survivors + 1))
-    else
-      echo "killed by the test: $name"
-    fi
-  fi
-done
-if [ "$survivors" -ne 0 ]; then
-  echo "error: $survivors mutant(s) of the model survived" >&2
-  exit 1
-fi
+source ./mutants-lib.sh
