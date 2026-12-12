@@ -1,13 +1,14 @@
 //! Validates a completed proof against fresh canonical roots and submits it to L1.
 
-use std::{sync::Arc, time::Duration};
+use std::{future::Future, sync::Arc, time::Duration};
 
 use alloy_primitives::{Address, B256, Bytes};
 use base_proof_contracts::{AggregateVerifierClient, DisputeGameFactoryClient, game_lookup_key};
 use base_proof_primitives::Proposal;
-use base_proof_rpc::RollupProvider;
+use base_proof_rpc::{RollupProvider, RpcError};
 use base_proof_submission::ProofSubmissionError;
 use futures::{StreamExt, stream};
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::{
@@ -41,6 +42,8 @@ pub enum SubmitAction {
     /// Proof is permanently invalid (e.g. signer not registered) — discard
     /// and re-prove on the next attempt.
     Discard(ProposerError),
+    /// Cancelled before an L1 transaction was started, or while running post-send RPCs.
+    Cancelled,
 }
 
 /// Validates a TEE proof against the canonical chain and submits it to L1.
@@ -53,6 +56,7 @@ pub struct ProofSubmitter {
     intervals: Arc<IntervalResolver>,
     game_type: u32,
     output_fetch_concurrency: usize,
+    rpc_timeout: Duration,
 }
 
 impl std::fmt::Debug for ProofSubmitter {
@@ -60,6 +64,7 @@ impl std::fmt::Debug for ProofSubmitter {
         f.debug_struct("ProofSubmitter")
             .field("game_type", &self.game_type)
             .field("output_fetch_concurrency", &self.output_fetch_concurrency)
+            .field("rpc_timeout", &self.rpc_timeout)
             .finish_non_exhaustive()
     }
 }
@@ -82,6 +87,7 @@ impl ProofSubmitter {
             intervals,
             game_type: config.game_type,
             output_fetch_concurrency: config.recovery_scan_concurrency,
+            rpc_timeout: config.rpc_timeout,
         }
     }
 
@@ -99,13 +105,17 @@ impl ProofSubmitter {
         starting_block_number: u64,
         target_block: u64,
         parent_address: Address,
+        cancel: &CancellationToken,
     ) -> Result<(RecoveredState, ProposalOutcome), SubmitAction> {
         // JIT validation: check that the proved output root still matches canonical.
         let canonical_output = self
-            .rollup_client
-            .fresh_output_at_block(target_block)
-            .await
-            .map_err(|e| SubmitAction::Failed(ProposerError::Rpc(e)))?;
+            .run_cancellable_rpc(cancel, "fresh_output_at_block", async {
+                self.rollup_client
+                    .fresh_output_at_block(target_block)
+                    .await
+                    .map_err(|e| SubmitAction::Failed(ProposerError::Rpc(e)))
+            })
+            .await?;
 
         if aggregate_proposal.output_root != canonical_output.output_root {
             warn!(
@@ -120,10 +130,13 @@ impl ProofSubmitter {
         // The intervals are a function of the starting block, not of process
         // config: the verifier switches cadence at the Denim activation block.
         let intervals = self
-            .intervals
-            .for_starting_block(starting_block_number)
-            .await
-            .map_err(SubmitAction::Failed)?;
+            .run_cancellable_rpc(cancel, "for_starting_block", async {
+                self.intervals
+                    .for_starting_block(starting_block_number)
+                    .await
+                    .map_err(SubmitAction::Failed)
+            })
+            .await?;
         if starting_block_number.checked_add(intervals.block_interval.get()) != Some(target_block) {
             return Err(SubmitAction::Failed(ProposerError::Internal(format!(
                 "target_block {target_block} is not {} blocks after starting block \
@@ -145,27 +158,45 @@ impl ProofSubmitter {
         }
 
         let rollup_client = Arc::clone(&self.rollup_client);
+        let rpc_timeout = self.rpc_timeout;
         let target_root = canonical_output.output_root;
-        let canonical_roots = stream::iter(intermediate_blocks.iter().copied())
-            .map(|block| {
-                let rollup_client = Arc::clone(&rollup_client);
-                async move {
-                    if block == target_block {
-                        Ok(target_root)
-                    } else {
-                        rollup_client
-                            .fresh_output_at_block(block)
-                            .await
-                            .map(|out| out.output_root)
-                            .map_err(|error| SubmitAction::Failed(ProposerError::Rpc(error)))
-                    }
-                }
+        let canonical_roots = cancel
+            .run_until_cancelled(async {
+                stream::iter(intermediate_blocks.iter().copied())
+                    .map(|block| {
+                        let rollup_client = Arc::clone(&rollup_client);
+                        async move {
+                            if block == target_block {
+                                Ok(target_root)
+                            } else {
+                                match tokio::time::timeout(
+                                    rpc_timeout,
+                                    rollup_client.fresh_output_at_block(block),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(out)) => Ok(out.output_root),
+                                    Ok(Err(error)) => {
+                                        Err(SubmitAction::Failed(ProposerError::Rpc(error)))
+                                    }
+                                    Err(_) => Err(SubmitAction::Failed(ProposerError::Rpc(
+                                        RpcError::Timeout(format!(
+                                            "fresh_output_at_block({block}) timed out after {}s",
+                                            rpc_timeout.as_secs()
+                                        )),
+                                    ))),
+                                }
+                            }
+                        }
+                    })
+                    .buffered(self.output_fetch_concurrency.max(1))
+                    .collect::<Vec<_>>()
+                    .await
+                    .into_iter()
+                    .collect::<Result<Vec<_>, _>>()
             })
-            .buffered(self.output_fetch_concurrency.max(1))
-            .collect::<Vec<_>>()
             .await
-            .into_iter()
-            .collect::<Result<Vec<_>, _>>()?;
+            .ok_or(SubmitAction::Cancelled)??;
 
         for ((block, proposal_root), canonical_root) in intermediate_blocks
             .iter()
@@ -194,21 +225,30 @@ impl ProofSubmitter {
         )
         .map_err(|e| SubmitAction::Failed(ProposerError::Config(e.to_string())))?;
         let existing_game = self
-            .factory_client
-            .games(self.game_type, key.root_claim, key.extra_data.clone())
-            .await
-            .map_err(|e| {
-                SubmitAction::Failed(ProposerError::Contract(format!(
-                    "matching game lookup failed: {e}"
-                )))
-            })?;
+            .run_cancellable_rpc(cancel, "factory.games", async {
+                self.factory_client
+                    .games(self.game_type, key.root_claim, key.extra_data.clone())
+                    .await
+                    .map_err(|e| {
+                        SubmitAction::Failed(ProposerError::Contract(format!(
+                            "matching game lookup failed: {e}"
+                        )))
+                    })
+            })
+            .await?;
 
         if existing_game != Address::ZERO {
             return self
-                .attach_existing_game_proof(existing_game, aggregate_proposal, target_block)
+                .attach_existing_game_proof(existing_game, aggregate_proposal, target_block, cancel)
                 .await;
         }
 
+        if cancel.is_cancelled() {
+            return Err(SubmitAction::Cancelled);
+        }
+
+        // Do not wrap `propose_output` in cancellation or timeout: `tx_manager.send()`
+        // is not cancellation-safe and owns its own `tx_send_timeout` and `close()`.
         let mut propose_timer = base_metrics::timed!(Metrics::proposal_l1_tx_duration_seconds());
         let propose_result = self
             .output_proposer
@@ -220,8 +260,9 @@ impl ProofSubmitter {
                 drop(propose_timer);
                 info!(target_block, "Dispute game created successfully");
                 Metrics::l2_output_proposals_total().increment(1);
+                Metrics::last_proposed_block().set(target_block as f64);
                 let game_address = self
-                    .lookup_recent_game(key.root_claim, &key.extra_data, key.target_block)
+                    .lookup_recent_game(key.root_claim, &key.extra_data, key.target_block, cancel)
                     .await?;
                 Ok((
                     RecoveredState {
@@ -246,10 +287,19 @@ impl ProofSubmitter {
             Err(ProposerError::Submission(ProofSubmissionError::GameAlreadyExists)) => {
                 drop(propose_timer);
                 info!(target_block, "Game already exists, checking fresh state from chain");
+                if cancel.is_cancelled() {
+                    return Err(SubmitAction::Cancelled);
+                }
                 let raced_game = self
-                    .lookup_recent_game(key.root_claim, &key.extra_data, key.target_block)
+                    .lookup_recent_game(key.root_claim, &key.extra_data, key.target_block, cancel)
                     .await?;
-                self.attach_existing_game_proof(raced_game, aggregate_proposal, target_block).await
+                self.attach_existing_game_proof(
+                    raced_game,
+                    aggregate_proposal,
+                    target_block,
+                    cancel,
+                )
+                .await
             }
             Err(e) => {
                 propose_timer.disarm();
@@ -258,14 +308,41 @@ impl ProofSubmitter {
         }
     }
 
+    async fn run_cancellable_rpc<T, F>(
+        &self,
+        cancel: &CancellationToken,
+        op: &'static str,
+        fut: F,
+    ) -> Result<T, SubmitAction>
+    where
+        F: Future<Output = Result<T, SubmitAction>>,
+    {
+        match cancel.run_until_cancelled(tokio::time::timeout(self.rpc_timeout, fut)).await {
+            Some(Ok(result)) => result,
+            Some(Err(_)) => Err(SubmitAction::Failed(ProposerError::Rpc(RpcError::Timeout(
+                format!("{op} timed out after {}s", self.rpc_timeout.as_secs()),
+            )))),
+            None => Err(SubmitAction::Cancelled),
+        }
+    }
+
     async fn lookup_recent_game(
         &self,
         output_root: B256,
         extra_data: &Bytes,
         target_block: u64,
+        cancel: &CancellationToken,
     ) -> Result<Address, SubmitAction> {
         for attempt in 1..=RECENT_GAME_LOOKUP_MAX_ATTEMPTS {
-            match self.factory_client.games(self.game_type, output_root, extra_data.clone()).await {
+            let lookup = self
+                .run_cancellable_rpc(cancel, "lookup_recent_game", async {
+                    Ok(self
+                        .factory_client
+                        .games(self.game_type, output_root, extra_data.clone())
+                        .await)
+                })
+                .await?;
+            match lookup {
                 Ok(game_address) if game_address != Address::ZERO => {
                     if attempt > 1 {
                         info!(
@@ -312,7 +389,13 @@ impl ProofSubmitter {
                 }
             }
 
-            tokio::time::sleep(RECENT_GAME_LOOKUP_RETRY_DELAY).await;
+            if cancel
+                .run_until_cancelled(tokio::time::sleep(RECENT_GAME_LOOKUP_RETRY_DELAY))
+                .await
+                .is_none()
+            {
+                return Err(SubmitAction::Cancelled);
+            }
         }
 
         Err(SubmitAction::GameAlreadyExists)
@@ -323,12 +406,17 @@ impl ProofSubmitter {
         game_address: Address,
         aggregate_proposal: &Proposal,
         target_block: u64,
+        cancel: &CancellationToken,
     ) -> Result<(RecoveredState, ProposalOutcome), SubmitAction> {
-        let game_l1_head = self.verifier_client.l1_head(game_address).await.map_err(|e| {
-            SubmitAction::Failed(ProposerError::Contract(format!(
-                "l1Head lookup failed for game {game_address}: {e}"
-            )))
-        })?;
+        let game_l1_head = self
+            .run_cancellable_rpc(cancel, "verifier.l1_head", async {
+                self.verifier_client.l1_head(game_address).await.map_err(|e| {
+                    SubmitAction::Failed(ProposerError::Contract(format!(
+                        "l1Head lookup failed for game {game_address}: {e}"
+                    )))
+                })
+            })
+            .await?;
         if game_l1_head != aggregate_proposal.l1_origin_hash {
             info!(
                 target_block,
@@ -340,6 +428,12 @@ impl ProofSubmitter {
             return Err(SubmitAction::GameAlreadyExists);
         }
 
+        if cancel.is_cancelled() {
+            return Err(SubmitAction::Cancelled);
+        }
+
+        // Do not wrap `verify_proposal_proof` in cancellation or timeout: `tx_manager.send()`
+        // is not cancellation-safe and owns its own `tx_send_timeout` and `close()`.
         let mut attach_timer = base_metrics::timed!(Metrics::proposal_l1_tx_duration_seconds());
         let outcome = match self
             .output_proposer
@@ -350,6 +444,7 @@ impl ProofSubmitter {
                 drop(attach_timer);
                 info!(target_block, game_address = %game_address, "TEE proof attached successfully");
                 Metrics::l2_output_proposals_total().increment(1);
+                Metrics::last_proposed_block().set(target_block as f64);
                 ProposalOutcome::Submitted
             }
             Ok(ProposalOutcome::DryRun) => {
@@ -363,6 +458,7 @@ impl ProofSubmitter {
                     game_address = %game_address,
                     "TEE proof was attached by another submitter"
                 );
+                Metrics::last_proposed_block().set(target_block as f64);
                 ProposalOutcome::Submitted
             }
             Err(e) => {
@@ -415,8 +511,17 @@ impl ProofSubmitter {
 
 #[cfg(test)]
 mod tests {
+    //! Proof submitter unit tests.
+    //!
+    //! Hand-rolled `SlowRollupClient` and `CancellingRaceProposer` are used because tests
+    //! coordinate in-flight cancellation and timeouts across async boundaries.
+
     use std::sync::{Arc, atomic::Ordering};
 
+    use async_trait::async_trait;
+    use base_common_genesis::RollupConfig;
+    use base_optimism_rpc::{OutputAtBlock, SyncStatus};
+    use base_proof_rpc::RpcResult;
     #[cfg(feature = "metrics")]
     use metrics_util::{
         MetricKind,
@@ -474,7 +579,14 @@ mod tests {
 
         let (aggregate_proposal, intermediate_roots) = proof_result(TEST_BLOCK_INTERVAL);
         let result = submitter
-            .submit(&aggregate_proposal, &intermediate_roots, 0, TEST_BLOCK_INTERVAL, Address::ZERO)
+            .submit(
+                &aggregate_proposal,
+                &intermediate_roots,
+                0,
+                TEST_BLOCK_INTERVAL,
+                Address::ZERO,
+                &CancellationToken::new(),
+            )
             .await;
 
         assert!(result.is_ok());
@@ -509,6 +621,7 @@ mod tests {
                         0,
                         TEST_BLOCK_INTERVAL,
                         Address::ZERO,
+                        &CancellationToken::new(),
                     )
                     .await
                     .unwrap();
@@ -548,7 +661,14 @@ mod tests {
         let intermediate_roots: Vec<B256> =
             [25, 50, 75, 100].map(|block| test_proposal(block).output_root).to_vec();
         let result = submitter
-            .submit(&aggregate_proposal, &intermediate_roots, 0, TEST_BLOCK_INTERVAL, Address::ZERO)
+            .submit(
+                &aggregate_proposal,
+                &intermediate_roots,
+                0,
+                TEST_BLOCK_INTERVAL,
+                Address::ZERO,
+                &CancellationToken::new(),
+            )
             .await;
 
         assert!(result.is_ok());
@@ -568,7 +688,14 @@ mod tests {
 
         let (aggregate_proposal, intermediate_roots) = proof_result(TEST_BLOCK_INTERVAL);
         let result = submitter
-            .submit(&aggregate_proposal, &intermediate_roots, 0, TEST_BLOCK_INTERVAL, Address::ZERO)
+            .submit(
+                &aggregate_proposal,
+                &intermediate_roots,
+                0,
+                TEST_BLOCK_INTERVAL,
+                Address::ZERO,
+                &CancellationToken::new(),
+            )
             .await;
 
         assert!(result.is_ok());
@@ -592,7 +719,14 @@ mod tests {
 
         let (aggregate_proposal, intermediate_roots) = proof_result(TEST_BLOCK_INTERVAL);
         let result = submitter
-            .submit(&aggregate_proposal, &intermediate_roots, 0, TEST_BLOCK_INTERVAL, Address::ZERO)
+            .submit(
+                &aggregate_proposal,
+                &intermediate_roots,
+                0,
+                TEST_BLOCK_INTERVAL,
+                Address::ZERO,
+                &CancellationToken::new(),
+            )
             .await;
 
         let (recovered, outcome) = result.unwrap();
@@ -623,6 +757,7 @@ mod tests {
                 25,
                 TEST_BLOCK_INTERVAL,
                 Address::ZERO,
+                &CancellationToken::new(),
             )
             .await;
 
@@ -644,8 +779,16 @@ mod tests {
         );
 
         let (aggregate_proposal, _) = proof_result(TEST_BLOCK_INTERVAL);
-        let result =
-            submitter.submit(&aggregate_proposal, &[], 0, TEST_BLOCK_INTERVAL, Address::ZERO).await;
+        let result = submitter
+            .submit(
+                &aggregate_proposal,
+                &[],
+                0,
+                TEST_BLOCK_INTERVAL,
+                Address::ZERO,
+                &CancellationToken::new(),
+            )
+            .await;
 
         assert!(matches!(
             result,
@@ -668,7 +811,14 @@ mod tests {
 
         let (aggregate_proposal, intermediate_roots) = proof_result(TEST_BLOCK_INTERVAL);
         let result = submitter
-            .submit(&aggregate_proposal, &intermediate_roots, 0, TEST_BLOCK_INTERVAL, Address::ZERO)
+            .submit(
+                &aggregate_proposal,
+                &intermediate_roots,
+                0,
+                TEST_BLOCK_INTERVAL,
+                Address::ZERO,
+                &CancellationToken::new(),
+            )
             .await;
 
         assert!(matches!(
@@ -694,7 +844,14 @@ mod tests {
 
         let (aggregate_proposal, intermediate_roots) = proof_result(TEST_BLOCK_INTERVAL);
         let result = submitter
-            .submit(&aggregate_proposal, &intermediate_roots, 0, TEST_BLOCK_INTERVAL, Address::ZERO)
+            .submit(
+                &aggregate_proposal,
+                &intermediate_roots,
+                0,
+                TEST_BLOCK_INTERVAL,
+                Address::ZERO,
+                &CancellationToken::new(),
+            )
             .await;
 
         assert!(matches!(result, Err(SubmitAction::GameAlreadyExists)));
@@ -737,6 +894,7 @@ mod tests {
                     0,
                     TEST_BLOCK_INTERVAL,
                     Address::ZERO,
+                    &CancellationToken::new(),
                 )
                 .await;
 
@@ -762,7 +920,14 @@ mod tests {
 
         let (aggregate_proposal, intermediate_roots) = proof_result(TEST_BLOCK_INTERVAL);
         let result = submitter
-            .submit(&aggregate_proposal, &intermediate_roots, 0, TEST_BLOCK_INTERVAL, Address::ZERO)
+            .submit(
+                &aggregate_proposal,
+                &intermediate_roots,
+                0,
+                TEST_BLOCK_INTERVAL,
+                Address::ZERO,
+                &CancellationToken::new(),
+            )
             .await;
 
         assert!(matches!(result, Err(SubmitAction::GameAlreadyExists)));
@@ -783,7 +948,14 @@ mod tests {
 
         let (aggregate_proposal, intermediate_roots) = proof_result(TEST_BLOCK_INTERVAL);
         let result = submitter
-            .submit(&aggregate_proposal, &intermediate_roots, 0, TEST_BLOCK_INTERVAL, Address::ZERO)
+            .submit(
+                &aggregate_proposal,
+                &intermediate_roots,
+                0,
+                TEST_BLOCK_INTERVAL,
+                Address::ZERO,
+                &CancellationToken::new(),
+            )
             .await;
 
         assert!(matches!(
@@ -819,6 +991,7 @@ mod tests {
                 0,
                 TEST_BLOCK_INTERVAL,
                 parent_address,
+                &CancellationToken::new(),
             )
             .await
             .expect("dry-run submit should advance cursor cleanly");
@@ -849,7 +1022,14 @@ mod tests {
 
         let (aggregate_proposal, intermediate_roots) = proof_result(TEST_BLOCK_INTERVAL);
         let (recovered, outcome) = submitter
-            .submit(&aggregate_proposal, &intermediate_roots, 0, TEST_BLOCK_INTERVAL, Address::ZERO)
+            .submit(
+                &aggregate_proposal,
+                &intermediate_roots,
+                0,
+                TEST_BLOCK_INTERVAL,
+                Address::ZERO,
+                &CancellationToken::new(),
+            )
             .await
             .expect("dry-run attach should advance cursor cleanly");
 
@@ -890,6 +1070,7 @@ mod tests {
                             0,
                             TEST_BLOCK_INTERVAL,
                             Address::ZERO,
+                            &CancellationToken::new(),
                         )
                         .await
                         .unwrap();
@@ -913,5 +1094,170 @@ mod tests {
                 _ => true,
             }
         }));
+    }
+
+    #[derive(Debug)]
+    struct SlowRollupClient {
+        delay: Duration,
+    }
+
+    #[async_trait]
+    impl RollupProvider for SlowRollupClient {
+        async fn rollup_config(&self) -> RpcResult<RollupConfig> {
+            unimplemented!()
+        }
+        async fn sync_status(&self) -> RpcResult<SyncStatus> {
+            unimplemented!()
+        }
+        async fn output_at_block(&self, block_number: u64) -> RpcResult<OutputAtBlock> {
+            tokio::time::sleep(self.delay).await;
+            MockRollupClient {
+                sync_status: test_sync_status(block_number, B256::ZERO),
+                output_roots: Default::default(),
+                max_safe_block: None,
+            }
+            .output_at_block(block_number)
+            .await
+        }
+        async fn fresh_output_at_block(&self, block_number: u64) -> RpcResult<OutputAtBlock> {
+            self.output_at_block(block_number).await
+        }
+    }
+
+    #[derive(Debug)]
+    struct CancellingRaceProposer {
+        cancel: CancellationToken,
+        created: std::sync::atomic::AtomicUsize,
+        verified: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl OutputProposer for CancellingRaceProposer {
+        async fn propose_output(
+            &self,
+            _proposal: &Proposal,
+            _parent_address: Address,
+            _intermediate_roots: &[B256],
+        ) -> Result<ProposalOutcome, ProposerError> {
+            self.created.fetch_add(1, Ordering::SeqCst);
+            // Simulate stop arriving while propose_output was in flight and raced.
+            self.cancel.cancel();
+            Err(ProposerError::Submission(ProofSubmissionError::GameAlreadyExists))
+        }
+
+        async fn verify_proposal_proof(
+            &self,
+            _game_address: Address,
+            _proposal: &Proposal,
+        ) -> Result<ProposalOutcome, ProposerError> {
+            self.verified.fetch_add(1, Ordering::SeqCst);
+            Ok(ProposalOutcome::Submitted)
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn submit_times_out_hanging_pre_send_rpc() {
+        let output = Arc::new(MockOutputProposer::default());
+        let submitter = ProofSubmitter::new(
+            Arc::clone(&output) as Arc<dyn OutputProposer>,
+            Arc::new(SlowRollupClient { delay: Duration::from_secs(60) }),
+            Arc::new(MockDisputeGameFactory::default()),
+            Arc::new(MockAggregateVerifier::default()),
+            test_fixed_interval_resolver(TEST_BLOCK_INTERVAL, TEST_BLOCK_INTERVAL),
+            &DriverConfig {
+                game_type: TEST_GAME_TYPE,
+                rpc_timeout: Duration::from_secs(5),
+                ..Default::default()
+            },
+        );
+
+        let (aggregate_proposal, intermediate_roots) = proof_result(TEST_BLOCK_INTERVAL);
+        let result = submitter
+            .submit(
+                &aggregate_proposal,
+                &intermediate_roots,
+                0,
+                TEST_BLOCK_INTERVAL,
+                Address::ZERO,
+                &CancellationToken::new(),
+            )
+            .await;
+
+        assert!(matches!(
+            result,
+            Err(SubmitAction::Failed(ProposerError::Rpc(RpcError::Timeout(_))))
+        ));
+        assert_eq!(*output.created.lock().unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn submit_cancels_during_pre_send_rpc_without_sending() {
+        let output = Arc::new(MockOutputProposer::default());
+        let submitter = ProofSubmitter::new(
+            Arc::clone(&output) as Arc<dyn OutputProposer>,
+            Arc::new(SlowRollupClient { delay: Duration::from_secs(60) }),
+            Arc::new(MockDisputeGameFactory::default()),
+            Arc::new(MockAggregateVerifier::default()),
+            test_fixed_interval_resolver(TEST_BLOCK_INTERVAL, TEST_BLOCK_INTERVAL),
+            &DriverConfig { game_type: TEST_GAME_TYPE, ..Default::default() },
+        );
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        let (aggregate_proposal, intermediate_roots) = proof_result(TEST_BLOCK_INTERVAL);
+        let result = submitter
+            .submit(
+                &aggregate_proposal,
+                &intermediate_roots,
+                0,
+                TEST_BLOCK_INTERVAL,
+                Address::ZERO,
+                &cancel,
+            )
+            .await;
+
+        assert!(matches!(result, Err(SubmitAction::Cancelled)));
+        assert_eq!(*output.created.lock().unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn submit_does_not_start_attach_after_cancel_during_propose_race() {
+        let cancel = CancellationToken::new();
+        let output = Arc::new(CancellingRaceProposer {
+            cancel: cancel.clone(),
+            created: std::sync::atomic::AtomicUsize::new(0),
+            verified: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let submitter = ProofSubmitter::new(
+            Arc::clone(&output) as Arc<dyn OutputProposer>,
+            Arc::new(MockRollupClient {
+                sync_status: test_sync_status(TEST_BLOCK_INTERVAL, B256::ZERO),
+                output_roots: Default::default(),
+                max_safe_block: None,
+            }),
+            Arc::new(MockDisputeGameFactory::with_uuid_game_responses([
+                Address::ZERO,
+                Address::repeat_byte(0xAA),
+            ])),
+            Arc::new(MockAggregateVerifier::default()),
+            test_fixed_interval_resolver(TEST_BLOCK_INTERVAL, TEST_BLOCK_INTERVAL),
+            &DriverConfig { game_type: TEST_GAME_TYPE, ..Default::default() },
+        );
+
+        let (aggregate_proposal, intermediate_roots) = proof_result(TEST_BLOCK_INTERVAL);
+        let result = submitter
+            .submit(
+                &aggregate_proposal,
+                &intermediate_roots,
+                0,
+                TEST_BLOCK_INTERVAL,
+                Address::ZERO,
+                &cancel,
+            )
+            .await;
+
+        assert!(matches!(result, Err(SubmitAction::Cancelled)));
+        assert_eq!(output.created.load(Ordering::SeqCst), 1);
+        assert_eq!(output.verified.load(Ordering::SeqCst), 0);
     }
 }

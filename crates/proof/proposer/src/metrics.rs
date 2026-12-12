@@ -67,9 +67,6 @@ base_metrics::define_metrics! {
     #[describe("Total output root mismatches detected at submit time")]
     root_mismatch_total: counter,
 
-    #[describe("Total inline submit attempts that exceeded the submit timeout")]
-    submit_timeouts_total: counter,
-
     #[describe("Time for one pipeline tick (seconds)")]
     tick_duration_seconds: histogram,
 
@@ -116,9 +113,4 @@ impl Metrics {
 
     /// Label value for a failed proof status response.
     pub const PROOF_STATUS_FAILED: &str = "failed";
-
-    /// Records that the proposer service has started by setting the `up` gauge to 1.
-    pub fn record_startup() {
-        Self::up().set(1.0);
-    }
 }

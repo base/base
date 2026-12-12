@@ -39,7 +39,10 @@ mod proof_submitter;
 pub use proof_submitter::{ProofSubmitter, SubmitAction};
 
 mod driver;
-pub use driver::{DriverConfig, PipelineHandle, ProposerDriverControl, RecoveredState};
+pub use driver::{
+    DriverConfig, PipelineHandle, PipelineSession, ProposerDriverControl, ProposerReadiness,
+    ReadinessState, RecoveredState, UNREADY_RECOVERY_FAILURE_THRESHOLD,
+};
 
 mod pipeline;
 pub use pipeline::{ProvingPipeline, RecoverySnapshot};

@@ -1,13 +1,6 @@
 //! Full proposer service lifecycle.
 
-use std::{
-    future::Future,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
-};
+use std::{future::Future, sync::Arc};
 
 use alloy_primitives::Address;
 use alloy_provider::{Provider, ProviderLayer};
@@ -34,7 +27,7 @@ use tracing::{info, warn};
 use crate::{
     Metrics,
     config::ProposerConfig,
-    driver::{DriverConfig, PipelineHandle, ProposerDriverControl},
+    driver::{DriverConfig, PipelineHandle, ProposerDriverControl, ProposerReadiness},
     output_proposer::{OutputProposer, ProposalSubmitter},
     pipeline::ProvingPipeline,
     proof_collector::ProofCollector,
@@ -43,11 +36,6 @@ use crate::{
     proof_submitter::ProofSubmitter,
     proposal_intervals::IntervalResolver,
 };
-
-const SUBMIT_TIMEOUT_SLACK: Duration = Duration::from_mins(2);
-const DEFAULT_TX_SEND_TIMEOUT: Duration = Duration::from_mins(10);
-const DEFAULT_SUBMIT_TIMEOUT: Duration =
-    Duration::from_secs(DEFAULT_TX_SEND_TIMEOUT.as_secs() + SUBMIT_TIMEOUT_SLACK.as_secs());
 
 /// Top-level proposer service.
 #[derive(Debug)]
@@ -92,14 +80,17 @@ impl ProposerService {
             "Resolved configuration"
         );
 
-        let ready = Arc::new(AtomicBool::new(false));
+        let readiness = ProposerReadiness::new();
         let health_server = HealthServer::bind(config.health_addr).await?;
-        let health_handle = tokio::spawn(health_server.serve(Arc::clone(&ready), cancel.clone()));
+        let health_handle =
+            tokio::spawn(health_server.serve(readiness.ready_flag(), cancel.clone()));
 
-        let (driver_handle, admin_server, balance_monitor_handle) =
-            match Self::start_components(config, cancel).await {
+        let (driver_handle, admin_server, balance_monitor_handle, tx_closer) =
+            match Self::start_components(config, cancel, readiness.clone()).await {
                 Ok(started) => started,
                 Err(err) => {
+                    readiness.mark_shutting_down();
+                    Metrics::up().set(0.0);
                     cancel.cancel();
                     Self::log_health_shutdown_result(health_handle.await);
                     return Err(err);
@@ -107,8 +98,6 @@ impl ProposerService {
             };
 
         if !cancel.is_cancelled() {
-            ready.store(true, Ordering::SeqCst);
-            Metrics::record_startup();
             info!(
                 poll_interval = ?poll_interval,
                 game_type,
@@ -118,11 +107,12 @@ impl ProposerService {
 
         Self::run_until_shutdown(
             cancel,
-            &ready,
+            &readiness,
             driver_handle.as_ref(),
             admin_server,
             health_handle,
             balance_monitor_handle,
+            tx_closer,
         )
         .await
     }
@@ -130,8 +120,13 @@ impl ProposerService {
     async fn start_components(
         config: ProposerConfig,
         cancel: &CancellationToken,
-    ) -> Result<(Arc<dyn ProposerDriverControl>, Option<ServerHandle>, Option<JoinHandle<()>>)>
-    {
+        readiness: ProposerReadiness,
+    ) -> Result<(
+        Arc<dyn ProposerDriverControl>,
+        Option<ServerHandle>,
+        Option<JoinHandle<()>>,
+        Option<Box<dyn FnOnce() + Send>>,
+    )> {
         let l1_config = L1ClientConfig::new(config.l1_eth_rpc.clone())
             .with_timeout(config.rpc_timeout)
             .with_retry_config(config.retry)
@@ -211,15 +206,11 @@ impl ProposerService {
             intermediate_block_interval = startup_intervals.intermediate_block_interval,
             "Validated proposal interval resolver"
         );
-        let submit_timeout =
-            config.tx_manager.as_ref().map_or(Some(DEFAULT_SUBMIT_TIMEOUT), |tx| {
-                (!tx.tx_send_timeout.is_zero())
-                    .then(|| tx.tx_send_timeout.saturating_add(SUBMIT_TIMEOUT_SLACK))
-            });
-
-        let (output_proposer, proposer_address, balance_monitor_provider) = if config.dry_run {
+        let (output_proposer, proposer_address, balance_monitor_provider, tx_closer) = if config
+            .dry_run
+        {
             info!("Dry-run mode enabled - proofs will be sourced but NOT submitted onchain");
-            (Arc::new(crate::DryRunProposer) as Arc<dyn OutputProposer>, None, None)
+            (Arc::new(crate::DryRunProposer) as Arc<dyn OutputProposer>, None, None, None)
         } else {
             let signing = config
                 .signing
@@ -249,6 +240,8 @@ impl ProposerService {
             .wrap_err("failed to construct tx manager")?;
             info!(addr = %sender_addr, "Transaction manager initialized");
 
+            let tx_manager_closer = tx_manager.clone();
+            let tx_closer: Box<dyn FnOnce() + Send> = Box::new(move || tx_manager_closer.close());
             let submitter = ProposalSubmitter::new(
                 tx_manager,
                 Arc::clone(&factory_client),
@@ -260,6 +253,7 @@ impl ProposerService {
                 Arc::new(submitter) as Arc<dyn OutputProposer>,
                 Some(sender_addr),
                 balance_monitor_provider,
+                Some(tx_closer),
             )
         };
         info!("Output proposer initialized");
@@ -267,7 +261,7 @@ impl ProposerService {
         let driver_config = DriverConfig {
             poll_interval: config.poll_interval,
             recovery_scan_concurrency: config.recovery_scan_concurrency,
-            submit_timeout,
+            rpc_timeout: config.rpc_timeout,
             game_type: config.game_type,
             proposer_address: proposer_address.unwrap_or_default(),
             anchor_state_registry_address: config.anchor_state_registry_addr,
@@ -304,14 +298,18 @@ impl ProposerService {
             Arc::clone(&rollup_client),
             proof_submitter,
             Arc::clone(&intervals),
-            driver_config.submit_timeout,
             driver_config.proposer_address,
         );
-        let pipeline =
-            ProvingPipeline::new(driver_config, proof_dispatcher, proof_recovery, proof_collector);
+        let pipeline = ProvingPipeline::new(
+            driver_config,
+            proof_dispatcher,
+            proof_recovery,
+            proof_collector,
+            readiness.clone(),
+        );
         info!("Proving pipeline initialized");
         let driver_handle: Arc<dyn ProposerDriverControl> =
-            Arc::new(PipelineHandle::new(pipeline, cancel.clone()));
+            Arc::new(PipelineHandle::new(pipeline, cancel.clone(), readiness));
 
         let admin_server = if let Some(admin_addr) = config.admin_addr {
             info!("Admin RPC enabled");
@@ -321,7 +319,10 @@ impl ProposerService {
             None
         };
 
-        if let Err(e) = driver_handle.start_proposer().await {
+        if !cancel.is_cancelled()
+            && let Err(e) = driver_handle.start_proposer().await
+            && !cancel.is_cancelled()
+        {
             cancel.cancel();
             if let Some(admin_server) = admin_server {
                 let _ = admin_server.stop();
@@ -347,7 +348,7 @@ impl ProposerService {
                 })
             });
 
-        Ok((driver_handle, admin_server, balance_monitor_handle))
+        Ok((driver_handle, admin_server, balance_monitor_handle, tx_closer))
     }
 
     fn log_health_shutdown_result(result: std::result::Result<Result<()>, JoinError>) {
@@ -360,11 +361,12 @@ impl ProposerService {
 
     async fn run_until_shutdown<F>(
         cancel: &CancellationToken,
-        ready: &AtomicBool,
+        readiness: &ProposerReadiness,
         driver_handle: &dyn ProposerDriverControl,
         admin_server: Option<ServerHandle>,
         health_handle: F,
         balance_monitor_handle: Option<JoinHandle<()>>,
+        tx_closer: Option<Box<dyn FnOnce() + Send>>,
     ) -> Result<()>
     where
         F: Future<Output = std::result::Result<Result<()>, JoinError>>,
@@ -394,11 +396,22 @@ impl ProposerService {
             }
         };
 
-        ready.store(false, Ordering::SeqCst);
+        readiness.mark_shutting_down();
+        Metrics::up().set(0.0);
+
+        // Close the transaction manager before joining the pipeline so in-flight
+        // receipt polling aborts promptly within k8s terminationGracePeriodSeconds.
+        if let Some(close_tx_manager) = tx_closer {
+            close_tx_manager();
+        }
 
         // Unconditional: a run that exited on the shutdown signal still needs joining.
         if let Err(e) = driver_handle.stop_proposer().await {
-            info!(reason = %e, "Proposer driver was already stopped");
+            if driver_handle.has_panicked() {
+                warn!(error = %e, "Proposer driver exited with panic");
+            } else {
+                info!(reason = %e, "Proposer driver was already stopped");
+            }
         }
 
         if let Some(admin_server) = admin_server {
@@ -418,6 +431,9 @@ impl ProposerService {
         }
 
         info!("Service stopped");
+        if driver_handle.has_panicked() {
+            return Err(eyre::eyre!("proving pipeline task panicked"));
+        }
         if let Some(err) = health_exit {
             return Err(err);
         }
@@ -438,6 +454,11 @@ mod tests {
     };
 
     use base_health::HealthServer;
+    #[cfg(feature = "metrics")]
+    use metrics_util::{
+        MetricKind,
+        debugging::{DebugValue, DebuggingRecorder},
+    };
     use tokio_util::sync::CancellationToken;
 
     use super::*;
@@ -446,19 +467,27 @@ mod tests {
     fn expect_stop_driver() -> MockProposerDriverControl {
         let mut driver = MockProposerDriverControl::new();
         driver.expect_stop_proposer().times(1).returning(|| Ok(()));
+        driver.expect_has_panicked().returning(|| false);
         driver
+    }
+
+    fn ready_state() -> ProposerReadiness {
+        let readiness = ProposerReadiness::new();
+        readiness.mark_running();
+        readiness
     }
 
     #[tokio::test]
     async fn run_until_shutdown_drains_health_and_balance_monitor_on_cancel() {
         let cancel = CancellationToken::new();
-        let ready = Arc::new(AtomicBool::new(true));
+        let readiness = ready_state();
         let driver = expect_stop_driver();
 
         let health_server = HealthServer::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
             .await
             .expect("bind loopback health listener");
-        let health_handle = tokio::spawn(health_server.serve(Arc::clone(&ready), cancel.clone()));
+        let health_handle =
+            tokio::spawn(health_server.serve(readiness.ready_flag(), cancel.clone()));
 
         let monitor_stopped = Arc::new(AtomicBool::new(false));
         let balance_monitor_handle = {
@@ -473,23 +502,24 @@ mod tests {
         cancel.cancel();
         let result = ProposerService::run_until_shutdown(
             &cancel,
-            &ready,
+            &readiness,
             &driver,
             None,
             health_handle,
             Some(balance_monitor_handle),
+            None,
         )
         .await;
 
         assert!(result.is_ok(), "clean cancellation should return Ok: {result:?}");
-        assert!(!ready.load(Ordering::SeqCst));
+        assert!(!readiness.is_ready());
         assert!(monitor_stopped.load(Ordering::SeqCst));
     }
 
     #[tokio::test]
     async fn run_until_shutdown_prefers_cancel_when_health_already_exited() {
         let cancel = CancellationToken::new();
-        let ready = AtomicBool::new(true);
+        let readiness = ready_state();
         let driver = expect_stop_driver();
         let health_handle = tokio::spawn(async { Ok(()) });
         tokio::task::yield_now().await;
@@ -497,22 +527,23 @@ mod tests {
         cancel.cancel();
         let result = ProposerService::run_until_shutdown(
             &cancel,
-            &ready,
+            &readiness,
             &driver,
             None,
             health_handle,
+            None,
             None,
         )
         .await;
 
         assert!(result.is_ok(), "cancel should win when both arms are ready: {result:?}");
-        assert!(!ready.load(Ordering::SeqCst));
+        assert!(!readiness.is_ready());
     }
 
     #[tokio::test]
     async fn run_until_shutdown_treats_raced_health_exit_during_cancel_as_ok() {
         let cancel = CancellationToken::new();
-        let ready = AtomicBool::new(true);
+        let readiness = ready_state();
         let driver = expect_stop_driver();
         let health_polls = AtomicUsize::new(0);
         // Simulates cancellation occurring right after the `biased;` select polls
@@ -529,23 +560,24 @@ mod tests {
 
         let result = ProposerService::run_until_shutdown(
             &cancel,
-            &ready,
+            &readiness,
             &driver,
             None,
             health_future,
+            None,
             None,
         )
         .await;
 
         assert!(result.is_ok(), "raced health exit during cancel should return Ok: {result:?}");
         assert_eq!(health_polls.load(Ordering::SeqCst), 1);
-        assert!(!ready.load(Ordering::SeqCst));
+        assert!(!readiness.is_ready());
     }
 
     #[tokio::test]
     async fn run_until_shutdown_cancels_service_and_errors_on_unexpected_health_ok() {
         let cancel = CancellationToken::new();
-        let ready = AtomicBool::new(true);
+        let readiness = ready_state();
         let driver = expect_stop_driver();
         let health_handle = tokio::spawn(async { Ok(()) });
         let monitor_stopped = Arc::new(AtomicBool::new(false));
@@ -560,34 +592,36 @@ mod tests {
 
         let err = ProposerService::run_until_shutdown(
             &cancel,
-            &ready,
+            &readiness,
             &driver,
             None,
             health_handle,
             Some(balance_monitor_handle),
+            None,
         )
         .await
         .expect_err("unexpected health exit must fail the service");
 
         assert!(err.to_string().contains("health server exited unexpectedly"), "got: {err}");
         assert!(cancel.is_cancelled());
-        assert!(!ready.load(Ordering::SeqCst));
+        assert!(!readiness.is_ready());
         assert!(monitor_stopped.load(Ordering::SeqCst));
     }
 
     #[tokio::test]
     async fn run_until_shutdown_propagates_unexpected_health_error_and_panic() {
         let cancel = CancellationToken::new();
-        let ready = AtomicBool::new(true);
+        let readiness = ready_state();
         let driver = expect_stop_driver();
         let health_handle = tokio::spawn(async { Err(eyre::eyre!("listener failed")) });
 
         let err = ProposerService::run_until_shutdown(
             &cancel,
-            &ready,
+            &readiness,
             &driver,
             None,
             health_handle,
+            None,
             None,
         )
         .await
@@ -596,21 +630,129 @@ mod tests {
         assert!(cancel.is_cancelled());
 
         let cancel = CancellationToken::new();
-        let ready = AtomicBool::new(true);
+        let readiness = ready_state();
         let driver = expect_stop_driver();
         let health_handle: JoinHandle<Result<()>> = tokio::spawn(async { panic!("boom") });
 
         let err = ProposerService::run_until_shutdown(
             &cancel,
-            &ready,
+            &readiness,
             &driver,
             None,
             health_handle,
+            None,
             None,
         )
         .await
         .expect_err("health panic must fail the service");
         assert!(err.to_string().contains("health server task panicked"), "got: {err}");
         assert!(cancel.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn run_until_shutdown_closes_tx_manager_before_stopping_driver() {
+        let cancel = CancellationToken::new();
+        let readiness = ready_state();
+        let tx_closed = Arc::new(AtomicBool::new(false));
+        let tx_closed_in_stop = Arc::clone(&tx_closed);
+        let mut driver = MockProposerDriverControl::new();
+        driver.expect_stop_proposer().times(1).returning(move || {
+            assert!(
+                tx_closed_in_stop.load(Ordering::SeqCst),
+                "tx_manager must be closed before joining driver stop"
+            );
+            Ok(())
+        });
+        driver.expect_has_panicked().returning(|| false);
+        let health_handle = tokio::spawn(async { Ok(()) });
+        let tx_closer: Box<dyn FnOnce() + Send> = Box::new(move || {
+            tx_closed.store(true, Ordering::SeqCst);
+        });
+
+        cancel.cancel();
+        let result = ProposerService::run_until_shutdown(
+            &cancel,
+            &readiness,
+            &driver,
+            None,
+            health_handle,
+            None,
+            Some(tx_closer),
+        )
+        .await;
+
+        assert!(result.is_ok(), "clean shutdown should return Ok: {result:?}");
+        assert!(!readiness.is_ready());
+    }
+
+    #[tokio::test]
+    async fn run_until_shutdown_errors_when_pipeline_panicked() {
+        let cancel = CancellationToken::new();
+        let readiness = ready_state();
+        let mut driver = MockProposerDriverControl::new();
+        driver
+            .expect_stop_proposer()
+            .times(1)
+            .returning(|| Err("proving pipeline task panicked: boom".into()));
+        driver.expect_has_panicked().returning(|| true);
+        let health_handle = tokio::spawn(async { Ok(()) });
+
+        cancel.cancel();
+        let err = ProposerService::run_until_shutdown(
+            &cancel,
+            &readiness,
+            &driver,
+            None,
+            health_handle,
+            None,
+            None,
+        )
+        .await
+        .expect_err("pipeline panic must fail the service");
+
+        assert!(err.to_string().contains("proving pipeline task panicked"), "got: {err}");
+        assert!(!readiness.is_ready());
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn run_until_shutdown_sets_up_gauge_to_zero() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+
+        ::metrics::with_local_recorder(&recorder, || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async {
+                Metrics::up().set(1.0);
+                let cancel = CancellationToken::new();
+                let readiness = ready_state();
+                let driver = expect_stop_driver();
+                let health_handle = tokio::spawn(async { Ok(()) });
+                cancel.cancel();
+                ProposerService::run_until_shutdown(
+                    &cancel,
+                    &readiness,
+                    &driver,
+                    None,
+                    health_handle,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            });
+        });
+
+        let up_value = snapshotter.snapshot().into_vec().into_iter().find_map(|(ck, _, _, v)| {
+            if ck.kind() == MetricKind::Gauge && ck.key().name() == "base_proposer.up" {
+                match v {
+                    DebugValue::Gauge(val) => Some(val.into_inner()),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        });
+        assert_eq!(up_value, Some(0.0));
     }
 }

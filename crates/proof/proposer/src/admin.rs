@@ -100,6 +100,10 @@ mod tests {
         fn is_running(&self) -> bool {
             self.running.load(Ordering::Acquire)
         }
+
+        fn has_panicked(&self) -> bool {
+            false
+        }
     }
 
     #[tokio::test]
