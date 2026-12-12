@@ -9,8 +9,9 @@
 
 mod backend;
 pub use backend::{
-    ArchiveBackend, DEFAULT_CALL_BUDGET, DEFAULT_TRACE_BUDGET, ExecutionBudgets,
-    RetentionRequirements,
+    ArchiveBackend, DEFAULT_CALL_BUDGET, DEFAULT_MAX_SPECULATIVE_KEYS, DEFAULT_SPECULATIVE_PASSES,
+    DEFAULT_SPECULATIVE_READS, DEFAULT_TRACE_BUDGET, ExecutionBudgets, RetentionRequirements,
+    SPECULATIVE_QUEUE_MULTIPLIER, SpeculationConfig,
 };
 
 #[cfg(feature = "exoware")]
@@ -46,7 +47,9 @@ mod executor;
 pub use executor::ArchiveExecutor;
 
 mod state;
-pub use state::{ArchiveStateProvider, ExecutionFailure};
+pub use state::{
+    ArchiveSpeculator, ArchiveStateProvider, ExecutionFailure, Guess, Speculation, SpeculativeRead,
+};
 
 mod history;
 pub use history::{ArchiveHistory, ExecutionCleanup};

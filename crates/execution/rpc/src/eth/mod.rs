@@ -6,7 +6,8 @@ mod pruned;
 #[cfg(feature = "pruned-history")]
 pub use pruned::{
     ExecutionKind, PrunedHistory, PrunedHistoryAlreadySet, PrunedHistoryError, PrunedHistoryFor,
-    PrunedState, TransactionLocation,
+    PrunedState, RECENT_REPLAY_BLOCKS, ReplayBlockCache, SPECULATIVE_CANCEL_CHECK_STRIDE,
+    SpeculativeCancelInspector, SpeculativePass, Speculator, TransactionLocation,
 };
 pub mod receipt;
 pub mod transaction;
@@ -24,7 +25,7 @@ mod pending_block;
 mod pubsub;
 
 #[cfg(feature = "pruned-history")]
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::{
     fmt::{self, Formatter},
     marker::PhantomData,
@@ -38,6 +39,8 @@ use base_common_rpc_types::BaseRpcTypes;
 use base_execution_chainspec::BaseChainSpec;
 use base_execution_evm::BaseNextBlockEnvAttributes;
 use eyre::WrapErr;
+#[cfg(feature = "pruned-history")]
+use lru::LruCache;
 pub use receipt::{BaseReceiptBuilder, ReceiptFieldsBuilder};
 use reth_chainspec::{ChainSpecProvider, EthereumHardforks, Hardforks};
 use reth_evm::ConfigureEvm;
@@ -59,9 +62,9 @@ use reth_rpc_eth_api::{
 #[cfg(feature = "pruned-history")]
 use reth_rpc_eth_types::{EthApiError, PendingBlockEnv};
 use reth_rpc_eth_types::{EthApiSettings, EthStateCache, FeeHistoryCache, GasPriceOracle};
-#[cfg(feature = "pruned-history")]
-use reth_storage_api::BlockReaderIdExt;
 use reth_storage_api::ProviderHeader;
+#[cfg(feature = "pruned-history")]
+use reth_storage_api::{BlockReaderIdExt, ProviderBlock};
 use reth_tasks::{
     Runtime,
     pool::{BlockingTaskGuard, BlockingTaskPool},
@@ -118,6 +121,8 @@ impl<N: RpcNodeCore, Rpc: RpcConvert> BaseEthApi<N, Rpc> {
             base_time,
             #[cfg(feature = "pruned-history")]
             pruned: OnceLock::new(),
+            #[cfg(feature = "pruned-history")]
+            replay_blocks: Mutex::new(LruCache::new(RECENT_REPLAY_BLOCKS)),
         });
         Self {
             inner,
@@ -285,6 +290,7 @@ where
         Self: SpawnBlocking,
     {
         let at = self.normalize_block_id(at);
+        self.clear_replay_block();
         async move {
             if at.is_pending() {
                 let PendingBlockEnv { evm_env, origin } = self.pending_block_env_and_cfg()?;
@@ -363,6 +369,9 @@ pub struct BaseEthApiInner<N: RpcNodeCore, Rpc: RpcConvert> {
     /// Archive serving history the node has pruned; unset leaves reth's defaults.
     #[cfg(feature = "pruned-history")]
     pruned: OnceLock<PrunedHistoryFor<N::Provider>>,
+    /// Per-task recovered block loaded right before `spawn_with_state_at_block(parent_hash, ...)`.
+    #[cfg(feature = "pruned-history")]
+    replay_blocks: ReplayBlockCache<ProviderBlock<N::Provider>>,
 }
 
 impl<N: RpcNodeCore, Rpc: RpcConvert> fmt::Debug for BaseEthApiInner<N, Rpc> {

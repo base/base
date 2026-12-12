@@ -23,15 +23,17 @@ use alloy_rpc_client::RpcClient;
 use base_archive::{BlockSource, BlockVerifier};
 use base_archive_rpc::{
     ArchiveArgs, ArchiveBackend, ArchiveBackfill, ArchiveBackfillArgs, ArchiveConverter,
-    ArchiveExecutor, ArchiveExtension, ArchiveHistory, BackfillError, ExecutionBudgets,
-    ExowareArchiveArgs, NEGATIVE_TX_HASH_CAPACITY, NEGATIVE_TX_HASH_TTL, NegativeTxCache,
-    PersistedHead, ProviderSource, RETENTION_TTL, RetentionCache,
+    ArchiveExecutor, ArchiveExtension, ArchiveHistory, BackfillError, DEFAULT_MAX_SPECULATIVE_KEYS,
+    DEFAULT_SPECULATIVE_PASSES, DEFAULT_SPECULATIVE_READS, ExecutionBudgets, ExowareArchiveArgs,
+    NEGATIVE_TX_HASH_CAPACITY, NEGATIVE_TX_HASH_TTL, NegativeTxCache, PersistedHead,
+    ProviderSource, RETENTION_TTL, RetentionCache, SpeculationConfig,
 };
 use base_common_consensus::BaseTxEnvelope;
 use base_common_precompiles::NonceManagerStorage;
 use base_common_rpc_types::BaseTransactionRequest;
 use base_execution_base_tx_rpc_node::TxBaseRpcExtension;
 use base_execution_chainspec::BaseChainSpec;
+use base_execution_evm::BaseEvmConfig;
 use base_execution_rpc::{ExecutionKind, PrunedHistory, PrunedState};
 use base_exoware_archive::{
     ArchiveKey, ArchiveStore, BlockCodec, ExowareArchive, ExowareHistoryReader,
@@ -1339,6 +1341,14 @@ async fn execution_paused_across_an_archive_prune_is_refused() {
                 NEGATIVE_TX_HASH_TTL,
             )),
             lookup_pruning: false,
+            speculative_passes: DEFAULT_SPECULATIVE_PASSES,
+            speculative_reads: Arc::new(tokio::sync::Semaphore::new(DEFAULT_SPECULATIVE_READS)),
+            speculative_queue: Arc::new(tokio::sync::Semaphore::new(
+                SpeculationConfig::default().queue_capacity(),
+            )),
+            speculative_runners: Arc::new(tokio::sync::Semaphore::new(DEFAULT_SPECULATIVE_READS)),
+            speculative_max_keys: DEFAULT_MAX_SPECULATIVE_KEYS,
+            evm_config: BaseEvmConfig::base(Arc::clone(&chain_spec)),
         };
         let bob_posting = ArchiveKey::state(&StateKey::account(Account::Bob.address()), 0);
         assert!(
@@ -1357,8 +1367,8 @@ async fn execution_paused_across_an_archive_prune_is_refused() {
             "the node refuses state at block 2, got {local:?}"
         );
         let started = std::time::Instant::now();
-        let PrunedState { state, conclude, deadline } = history
-            .state_at(number, hash, ExecutionKind::Call, started)
+        let PrunedState { state, conclude, deadline, .. } = history
+            .state_at(number, hash, ExecutionKind::Call, started, None)
             .await
             .expect("archived state opens");
         assert_eq!(
