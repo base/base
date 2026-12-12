@@ -7,8 +7,8 @@
 # To return to an official Reth tag, edit this file and run `just pin-reth`.
 
 repository = "https://github.com/base/reth"
-reference = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef"
-rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef"
+reference = "5786d96c4657bfd19faaab968b5ed1df60ae783b"
+rev = "5786d96c4657bfd19faaab968b5ed1df60ae783b"
 
 [upstream_base]
 tag = "v2.8.1"
@@ -21,3 +21,7 @@ head = "8572c88fe04fb2213d86f020ed9e72e612abb097"
 [[patches]]
 pr = "https://github.com/paradigmxyz/reth/pull/28148"
 head = "3c8b4e84357882802722f6adfdfde8f6167399d5"
+
+[[patches]]
+pr = "https://github.com/paradigmxyz/reth/pull/28352"
+head = "d87fd2a3d7d3e632b51c0467d2faa2fbd2c920ba"
