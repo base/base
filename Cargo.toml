@@ -221,6 +221,7 @@ base-txpool-tracing = { path = "crates/execution/txpool-tracing" }
 base-execution-payload-builder = { path = "crates/execution/payload" }
 base-execution-payer-rpc = { path = "crates/execution/payer-rpc" }
 base-execution-base-tx-rpc = { path = "crates/execution/base-tx-rpc" }
+base-exoware-archive = { path = "crates/execution/exoware-archive" }
 base-shadow-indexer-db = { path = "crates/execution/shadow-indexer-db" }
 base-execution-base-tx-rpc-node = { path = "crates/execution/base-tx-rpc-node" }
 base-execution-base-tx = { path = "crates/execution/base-tx", default-features = false }
@@ -628,3 +629,8 @@ notify = "8.2"
 
 # rate limiting
 governor = "0.7"
+
+# exoware archive
+roaring = "0.11.4"
+exoware-sdk = "2026.11.0"
+exoware-simulator = "2026.11.0"
