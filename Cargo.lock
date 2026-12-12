@@ -2961,6 +2961,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "base-archive"
+version = "0.0.0"
+dependencies = [
+ "alloy-consensus 2.5.0",
+ "alloy-eips 2.5.0",
+ "alloy-primitives",
+ "alloy-signer 2.5.0",
+ "alloy-signer-local 2.5.0",
+ "async-trait",
+ "base-common-chains",
+ "base-common-consensus",
+ "base-common-genesis",
+ "base-execution-chainspec",
+ "base-execution-consensus",
+ "base-metrics",
+ "futures",
+ "metrics",
+ "mockall",
+ "rayon",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "base-balance-monitor"
 version = "0.0.0"
 dependencies = [
