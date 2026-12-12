@@ -47,16 +47,20 @@ the change that replaced it.
   resyncs: the pool drops everything, starts again at the new head, and rechecks every
   transaction it held or that an applied block included, expired or consumed. A batch checked
   at a head the pool has left is rechecked at once, whatever its results: a refusal counts only
-  at the pool's head. Like a submission, it is rechecked at most twice. Then it is lost,
-  journaled as such, and a resend checks it afresh. Builds meanwhile read the pool as it is, at
+  at the pool's head. Unlike a submission, it is rechecked as often as it takes: nobody waits
+  on it, and the pool bounds the work. Builds meanwhile read the pool as it is, at
   their parent, so the first block after a reorg lacks the transactions the abandoned blocks
   included, and the next one has them. Checking them on the actor before that build would put
   state reads on the thread every pool input waits on, for a one-block delay in a rare event.
 - **Build.** `Mempool::build(parent, attributes)` moves the pool to `parent` and returns its
   Ready transactions, best first, each with its standing and lane. While the block executes,
-  the builder takes `Mempool::wakeables(key, parent)` on its first write to `key`: the lanes'
-  first Parked transactions that a write to `key` can make Ready, each with the conditions that
-  do not hold at the pool's head (`Unmet`), served only to a build on that head. The builder
+  the builder takes `Mempool::wakeables(key, parent, seq)` on its first write to `key`: the
+  lanes' first Parked transactions that a write to `key` can make Ready, each with the
+  conditions that do not hold at the pool's head (`Unmet`), served only to a build on that head
+  and only if set by the time of its view. The read table bumps a sequence on each write, and
+  `BuildView` carries the sequence the actor read when it took the view. A transaction
+  admitted after the view may be the one ahead of a newer wake record in its lane, so that
+  record waits for the next block. The builder
   derives each transaction's conditions on state from its predicates.
   `KeyWakeables::wake` returns each at most once per build. A build ends with one
   `Mempool::report`, filed at its parent if the pool is still there, before any build or block

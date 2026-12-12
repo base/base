@@ -276,10 +276,11 @@ impl Mempool {
         self.shared.table.by_sender(sender)
     }
 
-    /// The Parked transactions a write to `key` may make Ready, for a build on `parent`: see
-    /// [`ReadTable::wakeables`]. A copy, which the build consumes with [`KeyWakeables::wake`].
-    pub fn wakeables(&self, key: Key, parent: B256) -> KeyWakeables {
-        self.shared.table.wakeables(key, parent)
+    /// The Parked transactions a write to `key` may make Ready, for a build on `parent` with a
+    /// view at sequence `seq`: see [`ReadTable::wakeables`]. A copy, which the build consumes
+    /// with [`KeyWakeables::wake`].
+    pub fn wakeables(&self, key: Key, parent: B256, seq: u64) -> KeyWakeables {
+        self.shared.table.wakeables(key, parent, seq)
     }
 
     /// A page of the pool for a replica that reloads it: see [`ReadTable::page`].

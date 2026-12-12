@@ -33,8 +33,6 @@ pub enum CheckJob {
     Recheck {
         /// The transactions.
         txs: Vec<Arc<PooledTx>>,
-        /// Checks of this batch that already came back stale.
-        stale: usize,
     },
 }
 
@@ -69,10 +67,10 @@ impl CheckQueue {
     }
 
     /// Queues pooled transactions to recheck.
-    pub fn recheck(&self, txs: Vec<Arc<PooledTx>>, stale: usize) {
+    pub fn recheck(&self, txs: Vec<Arc<PooledTx>>) {
         let mut jobs = self.jobs.lock();
         if !jobs.stopping {
-            jobs.rechecks.push_back(CheckJob::Recheck { txs, stale });
+            jobs.rechecks.push_back(CheckJob::Recheck { txs });
             self.wake.notify_one();
         }
     }
@@ -105,7 +103,7 @@ impl CheckQueue {
 /// is rechecked at most [`Self::MAX_RECHECKS`] times, then answered
 /// [`NotNowReason::HeadMoving`]: the submitter decides whether to send it again. A transaction the
 /// pool rechecks goes back to the actor whatever the result, and the actor rechecks a stale
-/// one, as many times.
+/// one until it lands at the pool's head: nobody waits on it, and the pool bounds the work.
 #[derive(Debug)]
 pub struct Worker {
     shared: Arc<Shared>,
@@ -131,19 +129,19 @@ impl Worker {
                 CheckJob::Submit { txs, received, reply } => {
                     let _ = reply.send(self.check(txs, received));
                 }
-                CheckJob::Recheck { txs, stale } => self.recheck(txs, stale),
+                CheckJob::Recheck { txs } => self.recheck(txs),
             }
         }
     }
 
     /// Rechecks pooled transactions at the pool's head and posts the results to the
     /// actor, without waiting for it.
-    pub fn recheck(&self, txs: Vec<Arc<PooledTx>>, stale: usize) {
+    pub fn recheck(&self, txs: Vec<Arc<PooledTx>>) {
         let head = *self.shared.head.lock();
         let results = self.shared.chain.state(head.id().hash).map(|state| {
             txs.iter().map(|tx| self.check_one(&head, &*state, tx.resubmission())).collect()
         });
-        self.shared.mailbox.rechecked(Rechecked { at: head.id(), txs, stale, results });
+        self.shared.mailbox.rechecked(Rechecked { at: head.id(), txs, results });
     }
 
     /// Checks and admits `txs`, received at `received`, one verdict each, in order.

@@ -56,8 +56,6 @@ pub struct Rechecked {
     pub at: BlockNumHash,
     /// The transactions, in order.
     pub txs: Vec<Arc<PooledTx>>,
-    /// Checks of this batch that already came back stale.
-    pub stale: usize,
     /// One result per transaction, in order, or the error of the state read they all needed.
     pub results: Result<Vec<Result<Checked<PooledTx>, CheckError>>, StateError>,
 }

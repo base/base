@@ -62,6 +62,7 @@ use crate::{
 pub struct MempoolSelection<'a> {
     mempool: &'a Mempool,
     parent: B256,
+    seq: u64,
     base_fee: u64,
     ready: Peekable<vec::IntoIter<Candidate>>,
     woken: BinaryHeap<(Standing, usize)>,
@@ -77,6 +78,7 @@ impl<'a> MempoolSelection<'a> {
         Self {
             mempool,
             parent: view.parent.hash,
+            seq: view.seq,
             base_fee,
             ready: view.txs.into_iter().peekable(),
             woken: BinaryHeap::new(),
@@ -122,8 +124,9 @@ impl<'a> MempoolSelection<'a> {
         if old == new {
             return;
         }
-        let (mempool, parent) = (self.mempool, self.parent);
-        let wakeables = self.by_key.entry(key).or_insert_with(|| mempool.wakeables(key, parent));
+        let (mempool, parent, seq) = (self.mempool, self.parent, self.seq);
+        let wakeables =
+            self.by_key.entry(key).or_insert_with(|| mempool.wakeables(key, parent, seq));
         for woken in wakeables.wake(old, new) {
             let standing = woken.standing(self.base_fee);
             if self.skipped.contains(&woken.lane) {

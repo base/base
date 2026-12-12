@@ -10,7 +10,7 @@ use tracing::{error, info, warn};
 
 use crate::{
     AdmitRequest, BuildRequest, BuildView, Candidate, ChainBlock, Mempool, MempoolMetrics, Message,
-    PoolJournal, Rechecked, Report, Shared, Worker,
+    PoolJournal, Rechecked, Report, Shared,
 };
 
 /// A block the pool applied, with the pooled transactions it included, consumed or expired, which
@@ -110,7 +110,12 @@ impl Actor {
             lane: ranked.lane,
             unmet: Unmet::default(),
         }));
-        let view = BuildView { parent: self.pool.head(), env: *self.pool.env(), txs };
+        let view = BuildView {
+            parent: self.pool.head(),
+            seq: self.shared.table.seq(),
+            env: *self.pool.env(),
+            txs,
+        };
         let _ = request.reply.send(view);
     }
 
@@ -179,26 +184,16 @@ impl Actor {
 
     /// Files the results of rechecks: each transaction left the pool to be checked, and comes
     /// back as a new arrival unless its check refuses it. A batch checked at a head the pool has
-    /// left is rechecked whatever its results, since they say nothing of the pool's head, at
-    /// most [`Worker::MAX_RECHECKS`] times, like a submission: then the transaction is lost,
-    /// journaled as such, and a resend checks it afresh. A failed state read loses the transactions
-    /// it concerns, journaled as such: the node serves state at its head, so the failure is a node
-    /// fault. A transaction whose replay slot the chain consumed is not journaled: the chain most
-    /// likely included it. Neither is an expired one: the block that expired it journaled it
-    /// dropped. Each batch logs its refusals and failed reads in one line each.
+    /// left is rechecked whatever its results, since they say nothing of the pool's head, as
+    /// often as it takes: nobody waits on it, unlike a submission, and the pool bounds the work.
+    /// A failed state read loses the transactions it concerns, journaled as such: the node serves
+    /// state at its head, so the failure is a node fault. A transaction whose replay slot the
+    /// chain consumed is not journaled: the chain most likely included it. Neither is an expired
+    /// one: the block that expired it journaled it dropped. Each batch logs its refusals and
+    /// failed reads in one line each.
     fn rechecked(&mut self, batch: Rechecked) {
         if batch.at != self.pool.head() {
-            if batch.stale >= Worker::MAX_RECHECKS {
-                for tx in &batch.txs {
-                    PoolJournal::dropped(tx.hash(), "head_moving");
-                }
-                warn!(
-                    txs = batch.txs.len(),
-                    "head kept moving while transactions were rechecked: they are lost"
-                );
-            } else {
-                self.shared.checks.recheck(batch.txs, batch.stale + 1);
-            }
+            self.shared.checks.recheck(batch.txs);
             return;
         }
         let mut fxs = Vec::with_capacity(batch.txs.len());
@@ -373,7 +368,7 @@ impl Actor {
 
     fn flush_rechecks(&mut self) {
         for txs in self.rechecks.chunks(Mempool::ADMIT_BATCH) {
-            self.shared.checks.recheck(txs.to_vec(), 0);
+            self.shared.checks.recheck(txs.to_vec());
         }
         self.rechecks.clear();
     }

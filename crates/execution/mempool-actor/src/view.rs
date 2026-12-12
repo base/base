@@ -21,6 +21,9 @@ pub struct BuildAttributes {
 pub struct BuildView {
     /// The parent block; reports name it.
     pub parent: BlockNumHash,
+    /// The read table's sequence once the pool reached this view: the build wakes only the
+    /// records set at or before it, see [`crate::ReadTable::wakeables`].
+    pub seq: u64,
     /// The environment the transactions are Ready for.
     pub env: Env,
     /// The Ready transactions, best first. Every lane appears in nonce order.
