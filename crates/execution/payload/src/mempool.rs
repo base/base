@@ -323,6 +323,11 @@ where
 
         let parent = self.parent().hash();
         let attributes = self.mempool_attributes(builder);
+        // A resolved job cancels its in-flight rebuild before the next block lands, so checking
+        // here avoids rewinding the pool for a block nobody will use.
+        if self.cancel.is_cancelled() {
+            return Ok(Some(()));
+        }
         let Some(view) = mempool.build(parent, attributes) else {
             return Ok(None);
         };

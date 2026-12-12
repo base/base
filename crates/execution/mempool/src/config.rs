@@ -21,12 +21,10 @@ pub struct Config {
     /// Limits of the validity budget.
     pub validity: BudgetLimits,
     /// Most transactions that charge one account, as sender or payer. It bounds the work of
-    /// one account event: admission and every funding change walk all of an account's charges.
-    /// That walk costs about 0.1 µs per charge whatever their number, so
-    /// the default, 1,024, bounds one admission on the busiest account at about 34 µs: the actor
-    /// still admits more than 25,000 transactions a second on that account alone. A smaller cap
-    /// refuses honest traffic: at 16, the most a sender could queue, it refused 26-32% of the
-    /// load offered at 1.2 times what blocks hold in a sustained run.
+    /// one account event: admission and every funding change walk all of an account's charges,
+    /// so `fund` is linear in them. That walk costs about 0.1 µs per charge whatever their
+    /// number, so the default, 1,024, bounds one admission on the busiest account at about
+    /// 34 µs. The cap leaves headroom for busy senders and payers without making `fund` slow.
     pub max_account_txs: NonZeroUsize,
     /// Percentage by which a replacement must raise both the fee cap and the tip cap.
     pub replacement_bump_percent: u32,
