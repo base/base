@@ -12,12 +12,14 @@ use alloy_rpc_types_eth::{
     state::{EvmOverrides, StateOverride},
 };
 use base_common_chains::{BaseFeature, Upgrades};
+use base_common_consensus::{BaseBlock, BasePrimitives};
 use base_execution_chainspec::BaseChainSpec;
+use base_execution_consensus::calculate_receipt_root_no_memo;
 use base_execution_evm::{BaseNextBlockEnvAttributes, BasePendingForecast};
 use reth_chainspec::{ChainSpecProvider, EthChainSpec, EthereumHardforks};
 use reth_errors::RethError;
 use reth_evm::{ConfigureEvm, Evm, HaltReasonFor, execute::BlockBuilder};
-use reth_primitives_traits::SealedHeader;
+use reth_primitives_traits::{RecoveredBlock, SealedBlock, SealedHeader};
 use reth_revm::{database::StateProviderDatabase, db::State};
 use reth_rpc_convert::RpcTxReq;
 use reth_rpc_eth_api::{
@@ -37,11 +39,61 @@ use reth_tasks::CancelOnDrop;
 use revm::{
     Database,
     context::Block,
-    context_interface::{Cfg, result::ResultAndState},
+    context_interface::{
+        Cfg,
+        result::{ExecutionResult, ResultAndState},
+    },
 };
-use revm_inspectors::transfer::TransferInspector;
 
-use crate::{BaseEthApi, BaseEthApiError, eth::RpcNodeCore};
+use crate::{
+    BaseEthApi, BaseEthApiError, CommittedTransferInspector, EthTransfer, eth::RpcNodeCore,
+};
+
+/// Splits the `traceTransfers` logs of a simulated block between the call results and the header.
+///
+/// [`CommittedTransferInspector`] journals the transfer logs in a marked form. The `eth_simulateV1`
+/// spec reports them in the per-call results but keeps them out of `logsBloom` and
+/// `receiptsRoot`, so the header — and therefore the block hash — is the same with and without
+/// `traceTransfers`. This restores the spec form in `results` and recomputes the header fields
+/// from receipts without the marked logs. Logs emitted by contract code are kept in both.
+fn split_transfer_logs<H>(
+    mut result: reth_evm::execute::BlockBuilderOutcome<BasePrimitives>,
+    results: &mut [ExecutionResult<H>],
+    chain_spec: &BaseChainSpec,
+) -> reth_evm::execute::BlockBuilderOutcome<BasePrimitives> {
+    for call in results.iter_mut() {
+        if let ExecutionResult::Success { logs, .. } = call {
+            logs.iter_mut().for_each(EthTransfer::unmark_log);
+        }
+    }
+
+    let has_transfer_logs = result
+        .execution_result
+        .receipts
+        .iter()
+        .any(|receipt| receipt.as_receipt().logs.iter().any(EthTransfer::is_marked_log));
+    if !has_transfer_logs {
+        return result;
+    }
+
+    // Receipts without the transfer logs, for the header fields below.
+    let mut stripped_receipts = result.execution_result.receipts.clone();
+    for receipt in &mut stripped_receipts {
+        receipt.as_receipt_mut().logs.retain(|log| !EthTransfer::is_marked_log(log));
+    }
+
+    let timestamp = result.block.header().timestamp();
+    let (block, senders) = result.block.split();
+    let (mut header, body) = <BaseBlock as reth_primitives_traits::Block>::split(block);
+    header.receipts_root =
+        calculate_receipt_root_no_memo(&stripped_receipts, chain_spec, timestamp);
+    header.logs_bloom = alloy_primitives::logs_bloom(
+        stripped_receipts.iter().flat_map(|receipt| receipt.as_receipt().logs.iter()),
+    );
+
+    result.block = RecoveredBlock::new_sealed(SealedBlock::seal_parts(header, body), senders);
+    result
+}
 
 /// Rejects base fees that the execution environment cannot represent.
 fn ensure_base_fee_fits(overrides: Option<&BlockOverrides>) -> Result<(), EthApiError> {
@@ -53,8 +105,8 @@ fn ensure_base_fee_fits(overrides: Option<&BlockOverrides>) -> Result<(), EthApi
 
 impl<N, Rpc> EthCall for BaseEthApi<N, Rpc>
 where
-    N: RpcNodeCore,
-    N::Evm: ConfigureEvm<NextBlockEnvCtx = BaseNextBlockEnvAttributes>,
+    N: RpcNodeCore<Primitives = BasePrimitives>,
+    N::Evm: ConfigureEvm<Primitives = BasePrimitives, NextBlockEnvCtx = BaseNextBlockEnvAttributes>,
     N::Provider: ChainSpecProvider<ChainSpec = BaseChainSpec>,
     BaseEthApiError: FromEvmError<N::Evm>,
     Rpc: RpcConvert<Primitives = N::Primitives, Error = BaseEthApiError, Evm = N::Evm>,
@@ -207,9 +259,9 @@ where
                 };
 
                 let (result, results) = if trace_transfers {
-                    // prepare inspector to capture transfer inside the evm so they are recorded
-                    // and included in logs
-                    let inspector = TransferInspector::new(false).with_logs(true);
+                    // record committed transfers as logs inside the evm so they are included in
+                    // the call results
+                    let inspector = CommittedTransferInspector::default();
                     let evm =
                         this.evm_config().evm_with_env_and_inspector(&mut db, evm_env, inspector);
                     let mut builder = this.evm_config().create_block_builder(evm, &parent, ctx);
@@ -222,7 +274,7 @@ where
                         .map_err(|e| Self::Error::from_eth_err(EthApiError::other(e)))?;
                     }
 
-                    simulate::execute_transactions(
+                    let (result, mut results) = simulate::execute_transactions(
                         builder,
                         &state_provider,
                         calls,
@@ -231,7 +283,9 @@ where
                         this.compute_state_root_for_eth_simulate(),
                         this.converter(),
                     )
-                    .map_err(map_err)?
+                    .map_err(map_err)?;
+
+                    (split_transfer_logs(result, &mut results, &chain_spec), results)
                 } else {
                     let evm = this.evm_config().evm_with_env(&mut db, evm_env);
                     let mut builder = this.evm_config().create_block_builder(evm, &parent, ctx);
