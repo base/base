@@ -5,7 +5,7 @@ use reth_db::DatabaseEnv;
 use reth_node_builder::{
     FullNodeTypesAdapter, Node, NodeBuilder, NodeTypesWithDBAdapter, WithLaunchContext,
 };
-use reth_provider::providers::BlockchainProvider;
+use reth_provider::{ProviderFactory, providers::BlockchainProvider};
 
 use crate::node::BaseNode;
 
@@ -18,6 +18,10 @@ pub(crate) type ConcreteBaseAddOns = <BaseNode as Node<BaseNodeTypes>>::AddOns;
 
 /// A [`BlockchainProvider`] instance.
 pub type BaseProvider = BlockchainProvider<NodeTypesWithDBAdapter<BaseNode, DatabaseEnv>>;
+
+/// The [`ProviderFactory`] under [`BaseProvider`], as opened by
+/// [`BaseNode::provider_factory_builder`].
+pub type BaseProviderFactory = ProviderFactory<NodeTypesWithDBAdapter<BaseNode, DatabaseEnv>>;
 
 /// Convenience alias for the Base node builder type.
 pub type BaseNodeBuilder = WithLaunchContext<NodeBuilder<DatabaseEnv, BaseChainSpec>>;

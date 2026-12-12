@@ -201,6 +201,7 @@ base-consensus-upgrades = { path = "crates/consensus/upgrades", default-features
 base-consensus-providers = { path = "crates/consensus/providers", default-features = false }
 
 # Execution
+base-archive = { path = "crates/execution/archive" }
 base-node-core = { path = "crates/execution/node" }
 base-execution-cli = { path = "crates/execution/cli" }
 base-execution-evm = { path = "crates/execution/evm" }
