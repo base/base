@@ -249,6 +249,7 @@ mod tests {
             Arc::<MockRollupClient>::clone(&rollup),
             Arc::clone(&intervals),
             config.proposer_address,
+            ProofDispatcher::DEFAULT_MAX_IN_FLIGHT_PROOFS,
         );
         let proof_submitter = ProofSubmitter::new(
             output_proposer,
