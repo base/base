@@ -1,0 +1,9 @@
+name = "mempool"
+defaultTargets = ["Mempool", "mempool-model"]
+
+[[lean_lib]]
+name = "Mempool"
+
+[[lean_exe]]
+name = "mempool-model"
+root = "Main"
