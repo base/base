@@ -166,7 +166,7 @@ metrics-exporter-prometheus.workspace = true
 alloy-provider = { workspace = true, default-features = true, features = ["txpool-api"] }
 
 # rpc
-jsonrpsee = { workspace = true, features = ["server"] }
+jsonrpsee = { workspace = true, features = ["http-client", "server"] }
 
 # misc
 ctor.workspace = true
@@ -211,6 +211,7 @@ test-utils = [
 	"http-body-util",
 	"hyper",
 	"hyper-util",
+	"jsonrpsee/http-client",
 	"reth-chain-state/test-utils",
 	"reth-chainspec/test-utils",
 	"reth-db/test-utils",
