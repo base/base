@@ -37,6 +37,9 @@ pub struct Entry<T> {
     /// Arrival order, kept from its first entry until it leaves the pool.
     pub(crate) seq: u64,
     pub(crate) charges: Vec<LiveCharge>,
+    /// Whether no nonce gap is ahead of it in its lane, so it can execute once those ahead of it
+    /// do. Only such transactions count toward the funding of the accounts they charge.
+    pub(crate) contiguous: bool,
     /// Its conditions that do not hold, the only truth kept per condition: the conditions
     /// themselves are derived from `tx` ([`Conditional`]).
     pub(crate) unmet: Unmet,
@@ -406,6 +409,7 @@ impl<T: Conditional> Pool<T> {
             seq,
             charges,
             unmet: newcomer.unmet,
+            contiguous: false,
             false_wake: false,
             terms,
             place: order.place(budget, Status::Parked, terms, nonce, id),

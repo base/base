@@ -28,19 +28,23 @@ impl<T: Conditional> Pool<T> {
         }
     }
 
-    /// Prefix minimums of the rank terms and prefix maximum of arrival, along the lane. An
-    /// arrival change reorders the charges of the transaction's accounts.
+    /// Prefix minimums of the rank terms and prefix maximum of arrival, along the lane, and
+    /// whether a nonce gap is ahead of each transaction. A change of either changes the funding
+    /// of the transaction's accounts.
     fn derive_terms(&mut self, lane: LaneIdx) {
         let Some(state) = self.lanes.get(lane) else { return };
+        let next = self.lane_next_nonce(state);
         let mut prefix: Option<Terms> = None;
         let mut moved_accounts = Vec::new();
-        for id in &state.txs {
+        for (index, id) in state.txs.iter().enumerate() {
             let entry = &mut self.entries[*id];
             let own = Terms::own(&entry.fees, entry.seq);
             let terms = prefix.map_or(own, |prefix| prefix.then(own));
-            if entry.terms.arrival != terms.arrival {
+            let contiguous = Lane::in_order(next, index, entry.nonce);
+            if entry.contiguous != contiguous || entry.terms.arrival != terms.arrival {
                 moved_accounts.extend(entry.charges.iter().map(|live| live.account));
             }
+            entry.contiguous = contiguous;
             entry.terms = terms;
             prefix = Some(terms);
         }
@@ -50,8 +54,11 @@ impl<T: Conditional> Pool<T> {
     }
 
     /// Walks the charges on one account in funding order (arrival, then nonce) and marks the
-    /// ones its balance no longer covers. Every pooled charge counts, Ready or Parked, so the
-    /// rule has no fixed point to solve.
+    /// ones its balance no longer covers. Every pooled charge with no nonce gap ahead of it in
+    /// its lane counts, Ready or Parked, so the rule has no fixed point to solve. A charge behind
+    /// a gap cannot execute, so it neither counts nor waits for funds: a payer's balance is not
+    /// held by a transaction that cannot run. Admission still refuses a transaction an account
+    /// cannot pay for alone.
     fn fund(&mut self, account: AccountIdx) {
         let Some(state) = self.accounts.get_mut(account) else { return };
         state.dirty = false;
@@ -64,9 +71,12 @@ impl<T: Conditional> Pool<T> {
         let mut sum = U256::ZERO;
         let mut changed: Vec<EntryId> = Vec::new();
         for &(id, index) in &self.accounts[account].charged {
-            let live = &mut self.entries[id].charges[index as usize];
-            sum = sum.saturating_add(live.cost);
-            let short = sum > balance;
+            let entry = &mut self.entries[id];
+            let live = &mut entry.charges[index as usize];
+            let short = entry.contiguous && {
+                sum = sum.saturating_add(live.cost);
+                sum > balance
+            };
             if live.short != short {
                 live.short = short;
                 changed.push(id);

@@ -97,9 +97,21 @@ impl<T: Conditional> Pool<T> {
             });
             let mut sum = U256::ZERO;
             for (id, index) in charged {
-                let live = &self.entries[id].charges[index as usize];
-                sum = sum.saturating_add(live.cost);
-                ensure!(live.short == (sum > account.state.balance), "funding of {id:?}");
+                let entry = &self.entries[id];
+                let live = &entry.charges[index as usize];
+                let lane = &self.lanes[entry.lane];
+                let position = lane.txs.iter().position(|other| *other == id);
+                let contiguous = position.is_some_and(|position| {
+                    Lane::in_order(self.lane_next_nonce(lane), position, entry.nonce)
+                });
+                ensure!(entry.contiguous == contiguous, "gap ahead of {id:?}");
+                if contiguous {
+                    sum = sum.saturating_add(live.cost);
+                }
+                ensure!(
+                    live.short == (contiguous && sum > account.state.balance),
+                    "funding of {id:?}"
+                );
             }
         }
         ensure!(self.account_ids.len() == self.accounts.len(), "account index size");

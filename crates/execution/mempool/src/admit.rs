@@ -218,7 +218,7 @@ impl<T: Conditional> Pool<T> {
                 .filter(|(id, _)| !room.frees(*id))
                 .filter(|(id, _)| {
                     let other = &self.entries[*id];
-                    !(Some(other.lane) == lane && other.nonce > nonce)
+                    other.contiguous && !(Some(other.lane) == lane && other.nonce > nonce)
                 })
                 .fold(U256::ZERO, |sum, (id, index)| {
                     sum.saturating_add(self.entries[*id].charges[*index as usize].cost)

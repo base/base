@@ -25,12 +25,15 @@ rules read nothing else.
   the account's. A nonce channel (`ReplaySlot::Channel`) is a lane whose next nonce is the word
   at a storage slot, saturated to `u64`, which the pool follows from each block's storage
   changes like an account nonce. A one-time id is a lane of its own. Ready is a prefix of a
-  lane. One account's lanes share its balance and its cap: a channel stuck on a gap holds its
-  share of the balance, in arrival order, until it is filled, replaced or evicted.
+  lane. One account's lanes share its balance and its cap. A transaction behind a nonce gap
+  takes a place under the cap but none of the balance until the gap is filled.
 - **Funding.** A transaction an account it charges cannot pay for alone is refused for now
-  (`NotNow::InsufficientFunds`), as execution would refuse it at the head. Past that, for each
-  account, the charges of every pooled transaction (Ready or Parked, in any role) are summed in
-  arrival order, nonce order within a lane; those the balance does not cover wait.
+  (`NotNow::InsufficientFunds`), as execution would refuse it at the head, gap or not. Past
+  that, for each account, the charges of every pooled transaction with no nonce gap ahead of it
+  in its lane (Ready or Parked, in any role) are summed in arrival order, nonce order within a
+  lane; those the balance does not cover wait. A transaction behind a gap cannot execute, so it
+  does not count: one signed gapped transaction cannot hold a payer's balance ahead of
+  transactions that can run.
 - **Account cap.** At most `max_account_txs` pooled transactions charge one account, as sender
   or payer: every admission and funding change walks all of an account's charges.
 - **Order.** One fee order per budget, read from the top by the builder and from the bottom by

@@ -248,6 +248,18 @@ fn derive(txs: &[ModelTx], world: &World) -> Derived {
     }
 
     let lanes = lanes(txs);
+    let next_nonce = |lane: &LaneOf| match lane {
+        LaneOf::Nonce(sender) => Some(world.account(*sender).nonce),
+        LaneOf::OneTimeId(_) => None,
+    };
+    // Whether no nonce gap is ahead of it in its lane: only those count toward funding.
+    let mut contiguous = vec![false; n];
+    for (lane, members) in &lanes {
+        let next = next_nonce(lane);
+        for (position, &i) in members.iter().enumerate() {
+            contiguous[i] = next.is_none_or(|next| txs[i].nonce() == next + position as u64);
+        }
+    }
     let mut terms = vec![(0u128, 0u128, 0u64); n];
     for members in lanes.values() {
         let mut prefix: Option<(u128, u128, u64)> = None;
@@ -270,7 +282,7 @@ fn derive(txs: &[ModelTx], world: &World) -> Derived {
         members.sort_by_key(|i| (terms[*i].2, txs[*i].nonce()));
         let balance = world.account(account).balance;
         let mut sum = U256::ZERO;
-        for i in members {
+        for i in members.into_iter().filter(|i| contiguous[*i]) {
             sum = sum.saturating_add(cost(&txs[i].tx, account, &world.env.prices));
             if sum > balance {
                 waits[i].insert(Wait::Funds);
@@ -281,10 +293,7 @@ fn derive(txs: &[ModelTx], world: &World) -> Derived {
     let mut status = vec![Status::Parked; n];
     let mut wakeable = vec![None; n];
     for (lane, members) in &lanes {
-        let next = match lane {
-            LaneOf::Nonce(sender) => Some(world.account(*sender).nonce),
-            LaneOf::OneTimeId(_) => None,
-        };
+        let next = next_nonce(lane);
         let in_order = |position: usize, i: usize| {
             next.is_none_or(|next| txs[i].nonce() == next + position as u64)
         };
