@@ -44,7 +44,8 @@ impl ToRpcParams for RawParams {
 
 impl Ingress {
     /// Forwards `method` with `params` to the replica that leads, and returns its answer, errors
-    /// included. With no replica known to lead, the user is told to retry at once.
+    /// included. With no replica known to lead, the user is told to retry at once. The request
+    /// timeout bounds the whole read, the wait for one of the [`MAX_READS`] slots included.
     pub async fn forward(
         &self,
         method: &str,
@@ -54,7 +55,15 @@ impl Ingress {
             let why = "no replica leads at the moment; retry later";
             return Err(ErrorObjectOwned::owned(Verdict::UNKNOWN, why, None::<()>));
         };
-        match self.replicas[replica].reads.request(method, params).await {
+        let read = self.replicas[replica].reads.request(method, params);
+        let Ok(answer) = tokio::time::timeout(self.limits.request, read).await else {
+            return Err(ErrorObjectOwned::owned(
+                INTERNAL_ERROR_CODE,
+                "the leader did not answer in time",
+                None::<()>,
+            ));
+        };
+        match answer {
             Ok(answer) => Ok(answer),
             Err(ClientError::Call(error)) => Err(error),
             Err(error) => Err(ErrorObjectOwned::owned(

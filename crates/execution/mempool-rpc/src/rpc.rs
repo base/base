@@ -41,6 +41,14 @@ static BUILDER_HOST: LazyLock<String> = LazyLock::new(|| {
 /// and a response (160 MB).
 pub const MAX_MESSAGE_BYTES: usize = 10 * 1024 * 1024;
 
+/// Most transactions in one call of `base_insertValidatedTransactionsV2`: the ingress batches
+/// no more, and a replica refuses more before any check. Bytes do not bound how long the replica
+/// takes to answer, while the call timeout ([`REQUEST_TIMEOUT`], 5 s) holds for the whole call. A
+/// check with 64 predicates on keys no other transaction reads takes about 0.2 ms, so even at
+/// 1 ms a check, which leaves room for reads from a cold state, a full batch checked on one
+/// worker takes about 1 s and a healthy replica answers in time.
+pub const MAX_BATCH_TXS: usize = 1_024;
+
 /// Longest one call between the replicas and the ingress may take.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -62,8 +70,8 @@ pub trait ReplicaApi {
     /// `gap` says the caller lost transactions for this replica since its last delivered batch.
     /// The replica then reloads the other replicas' pools.
     ///
-    /// Only in `--mempool.mode on`. Fails as a whole otherwise, or when any entry does not
-    /// deserialize as a `ReplicaTx`.
+    /// Only in `--mempool.mode on`. Fails as a whole otherwise, when the batch holds more than
+    /// [`MAX_BATCH_TXS`] transactions, or when any entry does not deserialize as a `ReplicaTx`.
     #[method(name = "insertValidatedTransactionsV2")]
     async fn insert_validated_transactions_v2(
         &self,
@@ -138,6 +146,13 @@ impl ReplicaApiServer for ReplicaApiImpl {
         gap: bool,
     ) -> RpcResult<InsertResponse> {
         debug!(txs = txs.len(), gap, "rpc::insert_validated_transactions_v2");
+        if txs.len() > MAX_BATCH_TXS {
+            return Err(ErrorObjectOwned::owned(
+                ErrorCode::InvalidParams.code(),
+                format!("at most {MAX_BATCH_TXS} transactions per call"),
+                None::<()>,
+            ));
+        }
         let MempoolMode::On(mempool) = &self.mempool else {
             return Err(ErrorObjectOwned::owned(
                 RESOURCE_UNAVAILABLE,

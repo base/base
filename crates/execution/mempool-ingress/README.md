@@ -34,7 +34,8 @@ quote: a transaction that needs more than one eviction's pool room may need more
 Reads go to the last replica that answered as the leader, until another does or a call to it
 fails, so they keep working during a handover. A forwarded read is `-32002` while no replica has
 answered as the leader yet, or after the last one failed. At most `MAX_READS` reads are in flight to the leader at once; more wait
-for a slot, so reads cannot take the leader's connections.
+for a slot, so reads cannot take the leader's connections. The request timeout (5 s) bounds a
+read, its wait for a slot included.
 
 The validity-signature mode should be `verify-if-present` or stronger. The replicas trust what
 the ingress sends, so the ingress is the only place a predicate signature is verified, and its

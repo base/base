@@ -6,7 +6,8 @@ pub use metrics::{ReplicaApiMetrics, ValiditySignatureMetrics};
 
 mod rpc;
 pub use rpc::{
-    LEADER_POLL_INTERVAL, MAX_MESSAGE_BYTES, REQUEST_TIMEOUT, ReplicaApiImpl, ReplicaApiServer,
+    LEADER_POLL_INTERVAL, MAX_BATCH_TXS, MAX_MESSAGE_BYTES, REQUEST_TIMEOUT, ReplicaApiImpl,
+    ReplicaApiServer,
 };
 
 mod validity;

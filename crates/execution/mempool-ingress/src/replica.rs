@@ -9,7 +9,7 @@ use std::{
 };
 
 use alloy_primitives::TxHash;
-use base_mempool_rpc::{InsertResponse, MAX_MESSAGE_BYTES, WireVerdict};
+use base_mempool_rpc::{InsertResponse, MAX_BATCH_TXS, MAX_MESSAGE_BYTES, WireVerdict};
 use jsonrpsee::{
     core::{ClientError, client::ClientT},
     http_client::{HttpClient, HttpClientBuilder},
@@ -31,13 +31,6 @@ const CALL_BYTES: usize = concat!(
     r#""method":"base_insertValidatedTransactionsV2","params":[[],false]}"#,
 )
 .len();
-
-/// Most transactions in one call of [`INSERT`]. Bytes do not bound how long the replica takes to
-/// answer, while the call timeout ([`base_mempool_rpc::REQUEST_TIMEOUT`], 5 s) holds for the
-/// whole call. A check with 64 predicates on keys no other transaction reads takes about 0.2 ms,
-/// so even at 1 ms a check, which leaves room for reads from a cold state, a full batch checked on
-/// one worker takes about 1 s and a healthy replica answers in time.
-const MAX_BATCH_TXS: usize = 1_024;
 
 /// A transaction waiting for one replica.
 #[derive(Debug)]

@@ -26,7 +26,9 @@ signature it carries (`Validity::from(&TransactionValidity)`).
 (`with_leader`), and one `WireVerdict` per transaction, `{"status": "held"}`, or `notNow` or
 `final` with its `reason`. What the RPC's own checks refuse is `final`. The call returns once
 the mempool answered every transaction, so its caller's requests in flight are the
-back-pressure. An empty batch answers only `leader`. In `Off` it answers `-32002`.
+back-pressure. An empty batch answers only `leader`. In `Off` it answers `-32002`. A batch of
+more than `MAX_BATCH_TXS` (1,024) transactions, the most the ingress sends, is refused with
+`-32602` before any check.
 `gap: true` says the caller lost transactions for this replica
 since its last delivered batch; the replica then asks for a reload of the other replicas' pools
 (`Mempool::ask_reload`).

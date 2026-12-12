@@ -32,8 +32,10 @@ pub const ENVELOPE_BYTES: usize = 1024;
 
 /// Most bytes of one request: the largest submission, a transaction of
 /// [`CheckConfig::DEFAULT_MAX_TX_BYTES`] in hex with the most predicates, plus its envelope.
-/// It assumes one submission per request, which is what the proxy in front of the ingress sends.
-/// The server's default, 10 megabytes, let each of [`MAX_CONNECTIONS`] hold far more than that.
+/// The proxy in front of the ingress sends one submission per request. A JSON-RPC batch of
+/// smaller calls also fits, and the server runs its calls one after another, so a connection
+/// still has one call in flight. The server's default, 10 megabytes, let each of
+/// [`MAX_CONNECTIONS`] hold far more than that.
 pub const MAX_REQUEST_BYTES: u32 = (2 * CheckConfig::DEFAULT_MAX_TX_BYTES
     + DEFAULT_MAX_VALIDITY_PREDICATES * MAX_PREDICATE_JSON_BYTES
     + ENVELOPE_BYTES) as u32;
