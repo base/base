@@ -294,7 +294,13 @@ macro_rules! define_signer_cli {
                         "private_key",
                         &self.private_key.as_ref().map(|_| "[REDACTED]"),
                     )
-                    .field("signer_endpoint", &self.signer_endpoint)
+                    .field(
+                        "signer_endpoint",
+                        &self
+                            .signer_endpoint
+                            .as_ref()
+                            .map(|url| url.origin().ascii_serialization()),
+                    )
                     .field("signer_address", &self.signer_address)
                     .finish()
             }

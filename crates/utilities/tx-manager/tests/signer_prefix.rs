@@ -142,3 +142,27 @@ fn debug_redacts_private_key() {
         "debug output should not contain the key, got: {debug_output}"
     );
 }
+
+#[test]
+fn debug_redacts_signer_endpoint_url() {
+    let cli = TestCli::try_parse_from([
+        "test",
+        "--signer-endpoint",
+        "https://user:pass@signer.example.com:8546/v2/secret-key?tok=abc",
+        "--signer-address",
+        TEST_ADDRESS,
+    ])
+    .unwrap();
+
+    let debug_output = format!("{:?}", cli.signer);
+    assert!(
+        debug_output.contains("https://signer.example.com:8546"),
+        "debug output should preserve origin, got: {debug_output}"
+    );
+    for secret in ["user", "pass", "secret-key", "tok=abc"] {
+        assert!(
+            !debug_output.contains(secret),
+            "debug output leaked secret {secret}: {debug_output}"
+        );
+    }
+}

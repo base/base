@@ -138,7 +138,7 @@ impl ProposerService {
             .with_skip_tls_verify(config.skip_tls_verify)
             .with_metrics_prefix("base_proposer");
         let l1_client = Arc::new(L1Client::new(l1_config)?);
-        info!(endpoint = %config.l1_eth_rpc, "L1 client initialized");
+        info!(endpoint = %config.l1_eth_rpc.origin().ascii_serialization(), "L1 client initialized");
 
         let l2_config = L2ClientConfig::new(config.l2_eth_rpc.clone())
             .with_timeout(config.rpc_timeout)
@@ -146,14 +146,14 @@ impl ProposerService {
             .with_skip_tls_verify(config.skip_tls_verify)
             .with_metrics_prefix("base_proposer");
         let l2_client = Arc::new(L2Client::new(l2_config)?);
-        info!(endpoint = %config.l2_eth_rpc, "L2 client initialized");
+        info!(endpoint = %config.l2_eth_rpc.origin().ascii_serialization(), "L2 client initialized");
 
         let rollup_config = RollupClientConfig::new(config.rollup_rpc.clone())
             .with_timeout(config.rpc_timeout)
             .with_retry_config(config.retry)
             .with_skip_tls_verify(config.skip_tls_verify);
         let rollup_client = Arc::new(RollupClient::new(rollup_config)?);
-        info!(endpoint = %config.rollup_rpc, "Rollup client initialized");
+        info!(endpoint = %config.rollup_rpc.origin().ascii_serialization(), "Rollup client initialized");
 
         let prover_service_config = ProverServiceClientConfig::new(config.prover_rpc.to_string())
             .with_request_timeout(config.rpc_timeout)
@@ -161,7 +161,10 @@ impl ProposerService {
         let proof_requester = ProofRequesterClient::connect(&prover_service_config)
             .wrap_err("failed to create prover-service requester client")?;
         let proof_requester: Arc<dyn ProofRequesterProvider> = Arc::new(proof_requester);
-        info!(endpoint = %config.prover_rpc, "Prover-service requester client initialized");
+        info!(
+            endpoint = %config.prover_rpc.origin().ascii_serialization(),
+            "Prover-service requester client initialized"
+        );
 
         let read_provider = l1_client.provider().clone();
         let anchor_registry: Arc<dyn AnchorStateRegistryClient> =
