@@ -202,12 +202,17 @@ of the forwarding path:
 
 - builder: always registers `base_sendRawTransactionValidity` for direct
   submission.
-- mempool/client: `--enable-tx-forwarding` and a `--builder-rpc-urls` endpoint
-  targeting the builder
+- mempool node: `--enable-tx-forwarding` and a `--builder-rpc-urls` endpoint
+  targeting the builder, with no `--rpc.forwarding-endpoint`
 
-The default devnet compose files include these flags and schedule Cobalt at
-block 22 and Denim at block 25. Builder selection and block cadence change at
-Denim. Native payload building supports balance,
+In the default devnet, `base-rpc` is the mempool node: it admits validity
+transactions to its own pool on `L2_BASE_RPC_HTTP_PORT` and forwards them to the
+builders. `base-client` matches a public RPC node: with `--rpc.forwarding-endpoint`
+it proxies submissions, including `base_sendRawTransactionValidity`, and
+`base_transactionStatus` to the builder without holding them locally. The default
+devnet compose files include these flags and schedule Cobalt at block 22 and
+Denim at block 25. Builder selection and block cadence change at Denim. Native
+payload building supports balance,
 storage, and block-number predicates; `flashblock_index` predicates are rejected.
 
 Everest enables Base transactions and gas-limit fee billing, which bills
