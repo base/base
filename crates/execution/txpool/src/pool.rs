@@ -637,6 +637,23 @@ where
         discarded
     }
 
+    /// Re-anchors validity lanes whose sidecar channel was touched by an
+    /// insertion, replacement, or capacity eviction, as well as any senders
+    /// whose sidecar tip backing changed.
+    fn sync_sidecar_validity_lanes(
+        &self,
+        lane_id: Option<LaneId>,
+        evicted: &[Arc<ValidPoolTransaction<T>>],
+    ) {
+        self.sync_validity_lanes(
+            lane_id
+                .into_iter()
+                .chain(evicted.iter().filter_map(|evicted| Self::lane_id_of(&evicted.transaction)))
+                .map(|lane_id| (lane_id, None)),
+            false,
+        );
+    }
+
     /// The nonce right after the standard store's consecutive pending run that
     /// starts at `from` in `lane_id`, or `from` when no such run starts there.
     /// Validity transactions behind that run are executable; those behind a gap
@@ -1148,9 +1165,9 @@ where
             }
             None => None,
         };
-        let replaced = self
-            .protocol_replacement_hash(sender, nonce)
-            .or_else(|| cross.as_ref().map(|cross| *cross.transaction.hash()));
+        let protocol_replaced = self.protocol_replacement_hash(sender, nonce);
+        let replaced =
+            protocol_replaced.or_else(|| cross.as_ref().map(|cross| *cross.transaction.hash()));
         // Reserve guard capacity before reth publishes insertion events. A
         // tracked replacement bypasses this check and is reaccounted after the
         // protocol pool atomically accepts the fee bump.
@@ -1163,10 +1180,19 @@ where
                 if pre_admitted {
                     self.guard.write().release(&hash);
                 }
+                if let Some(replaced) = protocol_replaced
+                    && self.protocol_pool.get(&replaced).is_none()
+                {
+                    self.guard.write().release(&replaced);
+                    self.sync_validity_lanes([((sender, U256::ZERO), None)], false);
+                }
                 return Err(error);
             }
         };
-        self.gate_protocol_admission(hash, replaced, pre_admitted)?;
+        if let Err(error) = self.gate_protocol_admission(hash, replaced, pre_admitted) {
+            self.sync_validity_lanes([((sender, U256::ZERO), None)], false);
+            return Err(error);
+        }
         if let Some(cross) = cross {
             self.remove_cross_store_replaced(cross, hash);
         }
@@ -1491,6 +1517,19 @@ where
                     listeners.on_discarded(&evicted);
                     listeners.on_lane_moved(&outcome.anchor);
                     drop(listeners);
+                    if store == PoolStore::Sidecar {
+                        drop(pool);
+                        self.remove_block_expiry(&evicted);
+                        // A discarded sidecar insertion may still have removed its
+                        // replaced incumbent, evicted other lanes, or updated tip
+                        // backing; re-anchor validity lanes to the sidecar's new
+                        // pending runs.
+                        self.sync_sidecar_validity_lanes(lane_id, &evicted);
+                        return Err(PoolError::new(
+                            inserted_hash,
+                            PoolErrorKind::DiscardedOnInsert,
+                        ));
+                    }
                     // The diagnosis only reads the pool. Downgrading keeps the state it explains
                     // (no writer can land in between) while letting readers such as the block
                     // builder's best-transactions snapshot and dormancy wakes proceed.
@@ -1544,17 +1583,7 @@ where
                 if store == PoolStore::Sidecar {
                     // Validity lanes on the channels this insertion extended or
                     // the eviction shortened follow the sidecar's pending run.
-                    self.sync_validity_lanes(
-                        lane_id
-                            .into_iter()
-                            .chain(
-                                evicted
-                                    .iter()
-                                    .filter_map(|evicted| Self::lane_id_of(&evicted.transaction)),
-                            )
-                            .map(|lane_id| (lane_id, None)),
-                        false,
-                    );
+                    self.sync_sidecar_validity_lanes(lane_id, &evicted);
                 }
                 Ok(outcome.outcome)
             }
@@ -6743,6 +6772,179 @@ mod tests {
         assert_store(&pool, honest, PoolStore::Validity);
         assert_gone(&pool, behind_head);
         assert_store(&pool, head, PoolStore::Sidecar);
+    }
+
+    fn sized_self_paid_eoa_base_tx(
+        signer: &PrivateKeySigner,
+        nonce_key: U256,
+        nonce_sequence: u64,
+        max_fee_per_gas: u128,
+        metadata_len: usize,
+    ) -> BasePooledTransaction {
+        let tx = TxBase {
+            chain_id: test_chain_id(),
+            sender: None,
+            nonce_key,
+            nonce_sequence,
+            valid_after: 0,
+            valid_before: 0,
+            max_priority_fee_per_gas: max_fee_per_gas,
+            max_fee_per_gas,
+            gas_limit: 1_000_000,
+            account_changes: Vec::new(),
+            calls: Vec::new(),
+            metadata: Bytes::from(vec![0u8; metadata_len]),
+            payer: None,
+        };
+        sign_eoa_base_tx(signer, tx)
+    }
+
+    #[tokio::test]
+    async fn discarded_sidecar_replacement_re_anchors_validity_lane() {
+        let filler_a = signer();
+        let filler_b = signer();
+        let sender_a = signer();
+        let sender_b = signer();
+        let sender_c = signer();
+        let channel = U256::from(7);
+        let lane = (sender_a.address(), channel);
+
+        let filler_tx_a = sized_self_paid_eoa_base_tx(&filler_a, channel, 0, 10_000, 4_096);
+        let filler_tx_b = sized_self_paid_eoa_base_tx(&filler_b, channel, 0, 10_000, 4_096);
+        let incumbent_tx = sized_self_paid_eoa_base_tx(&sender_a, channel, 0, 5_000, 0);
+        let oversized_replacement =
+            sized_self_paid_eoa_base_tx(&sender_a, channel, 0, 6_000, 4_096);
+        let sidecar_byte_limit =
+            filler_tx_a.size() + filler_tx_b.size() + incumbent_tx.size() + 2_048;
+        assert!(
+            filler_tx_a.size() + filler_tx_b.size() + oversized_replacement.size()
+                > sidecar_byte_limit,
+            "oversized replacement must exceed the sidecar byte cap"
+        );
+
+        let config = PoolConfig {
+            pending_limit: SubPoolLimit::new(100, sidecar_byte_limit),
+            ..PoolConfig::default()
+        };
+        let (pool, client) = build_integration_pool_with_config(config);
+        let pool = pool.with_validity_pool_limits(ValidityPoolLimits::inherit().with_max_txs(2));
+        for account in [&filler_a, &filler_b, &sender_a, &sender_b, &sender_c] {
+            fund(&client, account.address());
+        }
+
+        add(&pool, filler_tx_a).await;
+        add(&pool, filler_tx_b).await;
+        let head = add(&pool, incumbent_tx).await;
+        let behind_head = add(&pool, validity_base_tx(&sender_a, channel, 1, 5_000)).await;
+        let executable_b = add(&pool, validity_1559(&sender_b, 0, 3_000)).await;
+        assert!(is_pending(&pool, behind_head), "sidecar head makes the validity lane executable");
+        assert_eq!(pool.validity.pool.read().lane_cursor(&lane).map(|c| c.next_nonce), Some(1));
+
+        let error = add_err(&pool, oversized_replacement).await;
+        assert!(matches!(error, PoolErrorKind::DiscardedOnInsert), "{error:?}");
+        assert_gone(&pool, head);
+        assert!(is_queued(&pool, behind_head), "discarded replacement must re-anchor the lane");
+        assert!(!is_pending(&pool, behind_head));
+        assert_eq!(pool.validity.pool.read().lane_cursor(&lane), Some(LaneCursor::at(0)));
+        assert!(!pool.validity.pool.read().is_shared_lane(&lane));
+
+        let executable_c = add(&pool, validity_1559(&sender_c, 0, 4_000)).await;
+        assert_store(&pool, executable_c, PoolStore::Validity);
+        assert_store(&pool, executable_b, PoolStore::Validity);
+        assert_gone(&pool, behind_head);
+    }
+
+    #[tokio::test]
+    async fn discarded_protocol_replacement_re_anchors_validity_lane() {
+        let filler_a = signer();
+        let filler_b = signer();
+        let sender_a = signer();
+        let sender_b = signer();
+        let sender_c = signer();
+        let lane = (sender_a.address(), U256::ZERO);
+
+        let filler_tx_a = sized_self_paid_eoa_base_tx(&filler_a, U256::ZERO, 0, 10_000, 4_096);
+        let filler_tx_b = sized_self_paid_eoa_base_tx(&filler_b, U256::ZERO, 0, 10_000, 4_096);
+        let incumbent_tx = sized_self_paid_eoa_base_tx(&sender_a, U256::ZERO, 0, 5_000, 0);
+        let oversized_replacement =
+            sized_self_paid_eoa_base_tx(&sender_a, U256::ZERO, 0, 6_000, 4_096);
+        let pending_byte_limit =
+            filler_tx_a.size() + filler_tx_b.size() + incumbent_tx.size() + 2_048;
+        assert!(
+            filler_tx_a.size() + filler_tx_b.size() + oversized_replacement.size()
+                > pending_byte_limit,
+            "oversized replacement must exceed the protocol pending byte cap"
+        );
+
+        let config = PoolConfig {
+            pending_limit: SubPoolLimit::new(100, pending_byte_limit),
+            ..PoolConfig::default()
+        };
+        let (pool, client) = build_integration_pool_with_config(config);
+        let pool = pool.with_validity_pool_limits(ValidityPoolLimits::inherit().with_max_txs(2));
+        for account in [&filler_a, &filler_b, &sender_a, &sender_b, &sender_c] {
+            fund(&client, account.address());
+        }
+
+        add(&pool, filler_tx_a).await;
+        add(&pool, filler_tx_b).await;
+        let head = add(&pool, incumbent_tx).await;
+        assert!(pool.guard.read().contains(&head));
+        let behind_head = add(&pool, validity_1559(&sender_a, 1, 5_000)).await;
+        let executable_b = add(&pool, validity_1559(&sender_b, 0, 3_000)).await;
+        assert!(is_pending(&pool, behind_head), "protocol head makes the validity lane executable");
+        assert_eq!(pool.validity.pool.read().lane_cursor(&lane).map(|c| c.next_nonce), Some(1));
+
+        let error = add_err(&pool, oversized_replacement).await;
+        assert!(matches!(error, PoolErrorKind::DiscardedOnInsert), "{error:?}");
+        assert_gone(&pool, head);
+        assert!(is_queued(&pool, behind_head), "discarded replacement must re-anchor the lane");
+        assert!(!is_pending(&pool, behind_head));
+        assert_eq!(pool.validity.pool.read().lane_cursor(&lane), Some(LaneCursor::at(0)));
+        assert!(!pool.validity.pool.read().is_shared_lane(&lane));
+
+        let executable_c = add(&pool, validity_1559(&sender_c, 0, 4_000)).await;
+        assert_store(&pool, executable_c, PoolStore::Validity);
+        assert_store(&pool, executable_b, PoolStore::Validity);
+        assert_gone(&pool, behind_head);
+    }
+
+    #[tokio::test]
+    async fn discarded_sidecar_insert_re_anchors_other_evicted_validity_lane() {
+        let filler = signer();
+        let other = signer();
+        let newcomer_sender = signer();
+        let channel = U256::from(8);
+        let other_lane = (other.address(), channel);
+
+        let filler_tx = sized_self_paid_eoa_base_tx(&filler, channel, 0, 10_000, 4_096);
+        let other_head = sized_self_paid_eoa_base_tx(&other, channel, 0, 4_000, 0);
+        let oversized_newcomer =
+            sized_self_paid_eoa_base_tx(&newcomer_sender, channel, 0, 5_000, 4_096);
+        let sidecar_byte_limit = filler_tx.size() + other_head.size() + 2_048;
+        assert!(filler_tx.size() + oversized_newcomer.size() > sidecar_byte_limit);
+
+        let config = PoolConfig {
+            pending_limit: SubPoolLimit::new(100, sidecar_byte_limit),
+            ..PoolConfig::default()
+        };
+        let (pool, client) = build_integration_pool_with_config(config);
+        for account in [&filler, &other, &newcomer_sender] {
+            fund(&client, account.address());
+        }
+
+        add(&pool, filler_tx).await;
+        let head = add(&pool, other_head).await;
+        let behind_head = add(&pool, validity_base_tx(&other, channel, 1, 5_000)).await;
+        assert!(is_pending(&pool, behind_head));
+
+        let error = add_err(&pool, oversized_newcomer).await;
+        assert!(matches!(error, PoolErrorKind::DiscardedOnInsert), "{error:?}");
+        assert_gone(&pool, head);
+        assert!(is_queued(&pool, behind_head));
+        assert!(!is_pending(&pool, behind_head));
+        assert_eq!(pool.validity.pool.read().lane_cursor(&other_lane), Some(LaneCursor::at(0)));
+        assert!(!pool.validity.pool.read().is_shared_lane(&other_lane));
     }
 
     #[tokio::test]
