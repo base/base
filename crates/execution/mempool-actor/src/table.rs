@@ -168,10 +168,13 @@ impl ReadTable {
             .collect();
         hashes.sort_unstable();
         let records = self.records.read();
-        let (mut txs, mut bytes) = (Vec::new(), 0);
-        for (taken, hash) in hashes.iter().enumerate() {
-            if bytes >= max_bytes {
-                return (txs, Some(hashes[taken - 1]));
+        let (mut txs, mut bytes): (Vec<TxRecord>, usize) = (Vec::new(), 0);
+        for hash in &hashes {
+            if bytes >= max_bytes
+                && let Some(last) = txs.last()
+            {
+                let last = last.tx.hash();
+                return (txs, Some(last));
             }
             if let Some(record) = records.by_hash.get(hash) {
                 bytes += record.tx.raw().len();
