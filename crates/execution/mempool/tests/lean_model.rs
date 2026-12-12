@@ -11,6 +11,12 @@
 //! The inputs cover the model's scope: predicates on balances, nonces, storage slots (whole
 //! words and byte fields) and block number, predicates that always hold, nonce channels whose
 //! words stay below `2^64`, and no `restart`. After each input the pool also audits its own indexes.
+//! Some transactions reach the edges of the values the model covers ([`Boundary`]): fees around
+//! the rank clamp, funded by a balance far above them, a gas limit of one and a nonce one below
+//! the largest. `U256` and `u64` saturation is outside the model.
+//!
+//! A second test checks the conditions a change of one value flips, `Thresholds::flips`, against
+//! the model's definition, on fields at the edges of the word and values at the edges of fields.
 
 use std::{
     collections::BTreeMap,
@@ -21,9 +27,9 @@ use std::{
 use alloy_eips::BlockNumHash;
 use alloy_primitives::{Address, B256, TxHash, U256};
 use base_mempool::{
-    AccountState, Admission, Budget, BudgetLimits, CONDITION_BYTES, CodeHash, Config, Effects, Env,
-    Field, Final, Key, NotNow, Op, Pool, Predicate, Prices, Ratio, Removal, Status, StorageSlot,
-    Subject, Test, Wait, Window,
+    AccountState, Admission, Budget, BudgetLimits, CONDITION_BYTES, CodeHash, Condition, Config,
+    Effects, Env, Field, Final, Key, NotNow, Op, Pool, Predicate, Prices, Ratio, Removal, Status,
+    StorageSlot, Subject, Test, Thresholds, Wait, Window,
 };
 use common::{Edits, TestTx, World};
 use proptest::prelude::*;
@@ -38,7 +44,12 @@ const ADDRESSES: [Address; 4] = [
     Address::repeat_byte(0xd4),
 ];
 const CONTRACT: Address = Address::repeat_byte(0xee);
+/// Index of a balance a block can set beyond [`BALANCES`]: far above every fee, so a transaction
+/// at the rank clamp can be paid for.
+const WHALE: usize = BALANCES.len();
 const BALANCES: [u64; 5] = [0, 1_000_000, 3_000_000, 10_000_000, 1_000_000_000_000];
+/// The rank clamp, `MAX_RANK_TERM` in the pool and `rankLimit` in the model.
+const RANK_LIMIT: u128 = 1 << 120;
 const HASH_BASE: u64 = 1 << 32;
 /// Senders with nonce channels, each with `CHANNELS` channels.
 const CHANNEL_SENDERS: usize = 2;
@@ -224,7 +235,7 @@ fn world_json(world: &World) -> Value {
         .map(|(index, address)| {
             let state = world.account(*address);
             let code = if state.code_hash.has_code() { state.code_hash.get()[0] } else { 0 };
-            json!([index, state.balance.to::<u64>(), state.nonce, code])
+            json!([index, state.balance.to_string(), state.nonce, code])
         })
         .collect();
     let storage: Vec<Value> = (0..SLOTS)
@@ -258,11 +269,11 @@ fn tx_json(tx: &TestTx) -> Value {
         "nonce": tx.nonce,
         "one_time_id": tx.one_time_id.map(|id| u64::from(id[0]) - 1),
         "channel": tx.channel.map(|slot| slot.slot.to::<u64>()),
-        "max_fee": tx.max_fee as u64,
-        "tip": tx.tip as u64,
+        "max_fee": tx.max_fee.to_string(),
+        "tip": tx.tip.to_string(),
         "gas": tx.gas,
-        "value": tx.value.to::<u64>(),
-        "coinbase": tx.coinbase_tip.to::<u64>(),
+        "value": tx.value.to_string(),
+        "coinbase": tx.coinbase_tip.to_string(),
         "size": tx.size,
         "l1": tx.l1_units,
         "first": tx.window.first_ms,
@@ -288,6 +299,22 @@ struct AdmitSpec {
     l1: u64,
     predicates: Vec<(usize, Op, u64)>,
     stale: bool,
+    boundary: Option<Boundary>,
+}
+
+/// A value at the edge of what the model covers, set on a transaction.
+#[derive(Debug, Clone, Copy)]
+enum Boundary {
+    /// A fee cap, with the tip cap at most it.
+    FeeCap(u128),
+    /// A tip cap, with the fee cap raised to it.
+    Tip(u128),
+    /// A coinbase tip.
+    Coinbase(u128),
+    /// A gas limit of one, so the coinbase tip per gas is the whole tip.
+    GasOne,
+    /// A nonce one below the largest, far ahead of its lane.
+    FarNonce,
 }
 
 #[derive(Debug, Clone)]
@@ -355,6 +382,18 @@ fn always_true() -> impl Strategy<Value = (usize, Op, u64)> {
     ]
 }
 
+/// Fees around and above the rank clamp, where the pool's terms stop growing.
+fn boundary() -> impl Strategy<Value = Boundary> {
+    let fee = prop::sample::select(vec![RANK_LIMIT - 1, RANK_LIMIT, RANK_LIMIT + 1, u128::MAX]);
+    prop_oneof![
+        fee.clone().prop_map(Boundary::FeeCap),
+        fee.clone().prop_map(Boundary::Tip),
+        fee.prop_map(Boundary::Coinbase),
+        Just(Boundary::GasOne),
+        Just(Boundary::FarNonce),
+    ]
+}
+
 fn admit_spec() -> impl Strategy<Value = AdmitSpec> {
     (
         (
@@ -383,6 +422,7 @@ fn admit_spec() -> impl Strategy<Value = AdmitSpec> {
             ),
         ],
         prop::bool::weighted(0.05),
+        prop::option::weighted(0.15, boundary()),
     )
         .prop_map(
             |(
@@ -392,6 +432,7 @@ fn admit_spec() -> impl Strategy<Value = AdmitSpec> {
                 (size, l1),
                 predicates,
                 stale,
+                boundary,
             )| AdmitSpec {
                 sender,
                 payer,
@@ -408,13 +449,17 @@ fn admit_spec() -> impl Strategy<Value = AdmitSpec> {
                 l1,
                 predicates,
                 stale,
+                boundary,
             },
         )
 }
 
 fn block_spec() -> impl Strategy<Value = BlockSpec> {
     (
-        prop::collection::vec((0..4usize, prop_oneof![1 => 0..3usize, 3 => 3..5usize]), 0..3),
+        prop::collection::vec(
+            (0..4usize, prop_oneof![2 => 0..3usize, 6 => 3..5usize, 1 => Just(WHALE)]),
+            0..3,
+        ),
         prop::collection::vec((0..4usize, 1..3u64), 0..3),
         any::<bool>(),
         prop::collection::vec((0..2u64, 0..6u64, 0..3u64), 0..3),
@@ -505,6 +550,20 @@ fn test_tx(id: u64, spec: &AdmitSpec, world: &World) -> TestTx {
     tx.payer = spec.payer.map(|payer| ADDRESSES[payer]).filter(|s| *s != tx.sender);
     tx.size = spec.size;
     tx.l1_units = spec.l1;
+    match spec.boundary {
+        Some(Boundary::FeeCap(fee)) => {
+            tx.max_fee = fee;
+            tx.tip = tx.tip.min(fee);
+        }
+        Some(Boundary::Tip(tip)) => {
+            tx.tip = tip;
+            tx.max_fee = tx.max_fee.max(tip);
+        }
+        Some(Boundary::Coinbase(coinbase)) => tx.coinbase_tip = U256::from(coinbase),
+        Some(Boundary::GasOne) => tx.gas = 1,
+        Some(Boundary::FarNonce) if tx.one_time_id.is_none() => tx.nonce = u64::MAX - 1,
+        _ => {}
+    }
     tx.predicates = spec
         .predicates
         .iter()
@@ -522,7 +581,7 @@ fn test_tx(id: u64, spec: &AdmitSpec, world: &World) -> TestTx {
 /// Limits small enough for random inputs to fill the budgets, reach the account cap with long
 /// lanes, and end the eviction scan early.
 fn config_strategy() -> impl Strategy<Value = Config> {
-    (3..9usize, 300..1_500usize, 2..6usize, 1..6usize, 2..11usize, 1..5usize).prop_map(
+    (3..9usize, 300..1_500usize, 2..6usize, 1..6usize, 1..11usize, 1..5usize).prop_map(
         |(count, bytes, validity_count, validity_predicates, account, scan)| Config {
             regular: BudgetLimits { max_count: count, max_bytes: bytes },
             validity: BudgetLimits {
@@ -571,7 +630,8 @@ fn edits(spec: &BlockSpec, world: &World, pooled: &[&TestTx]) -> Edits {
     };
     for (address, balance) in &spec.balances {
         let address = ADDRESSES[*address];
-        let balance = U256::from(BALANCES[*balance]);
+        let balance =
+            if *balance == WHALE { U256::from(1) << 200 } else { U256::from(BALANCES[*balance]) };
         edits.accounts.push((address, AccountState { balance, ..state(&edits, address) }));
     }
     // A sender or channel named twice moves on from where the edits before left it, so the block
@@ -725,7 +785,7 @@ fn compare(
         .as_array()
         .unwrap()
         .iter()
-        .map(|r| (u(&r[0]), i128::from(r[1].as_i64().unwrap()), u(&r[2]), u(&r[3])))
+        .map(|r| (u(&r[0]), r[1].as_str().unwrap().parse().unwrap(), u(&r[2]), u(&r[3])))
         .collect();
     prop_assert_eq!(pool.ready_len(), expected.len(), "ready count");
     prop_assert_eq!(ready, expected, "ready list");
@@ -894,8 +954,8 @@ fn run(
                 let mut tx = pooled[pick % pooled.len()].clone();
                 tx.id = next_id;
                 next_id += 1;
-                tx.max_fee += tx.max_fee / 5 + 1;
-                tx.tip += tx.tip / 5 + 1;
+                tx.max_fee = tx.max_fee.saturating_add(tx.max_fee / 5 + 1);
+                tx.tip = tx.tip.saturating_add(tx.tip / 5 + 1);
                 history.push(tx.clone());
                 let (admission, fx) = pool.admit(world.check(&tx));
                 let input = json!({ "op": "admit", "tx": tx_json(&tx), "stale": false });
@@ -950,6 +1010,128 @@ proptest! {
     }
 }
 
+/// A field at the edges of the word: the whole word, its lowest or highest byte, or any run of
+/// whole bytes.
+fn field() -> impl Strategy<Value = Field> {
+    prop_oneof![
+        Just(Field::FULL),
+        Just(Field::new(0, 8).unwrap()),
+        Just(Field::new(248, 8).unwrap()),
+        (0..32u8, 1..=32u16).prop_filter_map("a run of bytes in the word", |(offset, width)| {
+            Field::new(offset * 8, width * 8)
+        }),
+    ]
+}
+
+/// A threshold of a test on `field`: at its edges, or any value it holds.
+fn threshold(field: Field) -> impl Strategy<Value = U256> {
+    let max = field.max();
+    let mut edges = vec![U256::ZERO, U256::from(1), max - U256::from(1), max];
+    if max < U256::MAX {
+        edges.push(max + U256::from(1));
+    }
+    prop_oneof![
+        2 => prop::sample::select(edges),
+        1 => any::<[u8; 32]>().prop_map(move |bytes| U256::from_be_bytes(bytes) & max),
+    ]
+}
+
+fn test_on(field: Field) -> impl Strategy<Value = Test> {
+    (0..4u8, threshold(field)).prop_map(|(kind, value)| match kind {
+        0 => Test::Below(value),
+        1 => Test::NotBelow(value),
+        2 => Test::Equal(value),
+        _ => Test::NotEqual(value),
+    })
+}
+
+/// Words at the edges of the conditions' fields: zero, all ones, each field's mask and lowest bit
+/// and the values one below, and each threshold placed in its field and one below it, where a
+/// test changes.
+fn words(conditions: &[(Field, Test)]) -> Vec<U256> {
+    let mut words = vec![U256::ZERO, U256::from(1), U256::MAX];
+    for &(field, test) in conditions {
+        let mask = field.mask();
+        let low = U256::from(1) << mask.trailing_zeros();
+        words.extend([mask, mask - U256::from(1), low, low - U256::from(1)]);
+        let (Test::Below(t) | Test::NotBelow(t) | Test::Equal(t) | Test::NotEqual(t)) = test;
+        for value in [Some(t), t.checked_sub(U256::from(1)), t.checked_add(U256::from(1))] {
+            if let Some(value) = value.filter(|value| *value <= field.max()) {
+                words.push(field.place(value));
+                words.push(field.place(value) | !mask);
+            }
+        }
+    }
+    words
+}
+
+fn test_json(test: Test) -> Value {
+    let (name, value) = match test {
+        Test::Below(t) => ("below", t),
+        Test::NotBelow(t) => ("not_below", t),
+        Test::Equal(v) => ("equal", v),
+        Test::NotEqual(v) => ("not_equal", v),
+    };
+    json!({ "test": name, "value": value.to_string() })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: ProptestConfig::default().cases.max(256),
+        ..ProptestConfig::default()
+    })]
+
+    /// `Thresholds::flips` finds by threshold the conditions whose truth differs between two
+    /// words, which the model takes by definition, on one value with one or more conditions.
+    #[test]
+    #[ignore = "needs the Lean model: run lean/mempool/check.sh"]
+    fn flips_matches_lean_model(
+        (conditions, pairs) in prop::collection::vec(field().prop_flat_map(|f| (Just(f), test_on(f))), 1..7)
+            .prop_flat_map(|conditions| {
+                let words = words(&conditions);
+                let word = prop_oneof![
+                    3 => prop::sample::select(words),
+                    1 => any::<[u8; 32]>().prop_map(U256::from_be_bytes),
+                ];
+                (Just(conditions), prop::collection::vec((word.clone(), word), 1..12))
+            }),
+    ) {
+        let mut thresholds = Thresholds::default();
+        for (index, (field, test)) in conditions.iter().enumerate() {
+            thresholds.insert(Condition { key: Key::Number, field: *field, test: *test }, index);
+        }
+        let conditions: Vec<Value> = conditions
+            .iter()
+            .map(|(field, test)| {
+                let (offset, width) = field_bits(*field);
+                let mut condition = test_json(*test);
+                condition["offset"] = json!(offset);
+                condition["width"] = json!(width);
+                condition
+            })
+            .collect();
+        let mut lean = Lean::spawn();
+        for (a, b) in pairs {
+            let mut flipped = Vec::new();
+            thresholds.flips(a, b, &mut flipped);
+            flipped.sort_unstable();
+            let answer = lean.send(&json!({
+                "op": "flips",
+                "conditions": conditions,
+                "a": a.to_string(),
+                "b": b.to_string(),
+            }));
+            let expected: Vec<usize> = answer["flips"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|index| u(index) as usize)
+                .collect();
+            prop_assert_eq!(flipped, expected, "flips from {} to {}", a, b);
+        }
+    }
+}
+
 /// An admission of a transaction with an account nonce, no payer and no window.
 const fn admit(
     sender: usize,
@@ -976,6 +1158,7 @@ const fn admit(
         l1: 0,
         predicates,
         stale: false,
+        boundary: None,
     })
 }
 
@@ -1079,6 +1262,7 @@ fn gapped_sponsored_tx_does_not_freeze_payer() {
             l1: 0,
             predicates: Vec::new(),
             stale: false,
+            boundary: None,
         })
     };
     let paymaster = Action::Block(BlockSpec {
@@ -1095,4 +1279,29 @@ fn gapped_sponsored_tx_does_not_freeze_payer() {
         run(config(), vec![paymaster, sponsored(1, 2, 100), sponsored(2, 1, 50)]).unwrap();
     assert_eq!(admissions, [Admission::Held; 2]);
     assert_eq!(ready, BTreeMap::from([(0, false), (1, true)]));
+}
+
+/// A fee cap at the `u128` limit is replaced by an equal one: the bump a replacement needs
+/// saturates at the limit, in the pool and in the model. The boundary cases found the model
+/// refusing it while its bump did not saturate. Only a balance far above any real one pays for
+/// such a transaction.
+#[test]
+#[ignore = "needs the Lean model: run lean/mempool/check.sh"]
+fn replacement_bump_saturates_at_the_fee_limit() {
+    let whale = Action::Block(BlockSpec {
+        balances: vec![(1, WHALE)],
+        bumps: Vec::new(),
+        include: false,
+        storage: Vec::new(),
+        channels: Vec::new(),
+        code: None,
+        base_fee: 5,
+        one_time_ids: Vec::new(),
+    });
+    let (admissions, _) = run(
+        config(),
+        vec![whale, admit(1, 1, u128::MAX, u128::MAX, 0, 50, Vec::new()), Action::Bump { pick: 0 }],
+    )
+    .unwrap();
+    assert_eq!(admissions, [Admission::Held; 2]);
 }

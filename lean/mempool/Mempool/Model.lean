@@ -8,7 +8,8 @@ beyond what the rules name. The pool's inputs are modelled as plain values: a tr
 with its sender (no crypto), and the chain state a check or a block reads is an input (no EVM).
 
 Out of this model: `U256` saturation and the saturation of a channel's word to 64 bits (numbers
-are unbounded naturals), alerts on divergent reads, `restart`, the
+are unbounded naturals, but a replacement's fee bump saturates at `feeLimit` as in the pool),
+alerts on divergent reads, `restart`, the
 wake effect stream (the wake index is compared as a set), and the `Effects::moved` list (the
 driver derives it from statuses).
 -/
@@ -287,9 +288,14 @@ structure Config where
 def Config.maxCount (c : Config) (validity : Bool) : Nat := if validity then c.valCount else c.regCount
 def Config.maxBytes (c : Config) (validity : Bool) : Nat := if validity then c.valBytes else c.regBytes
 
-/-- A replacement raises the fee cap and the tip cap by the percent, and by at least 1. -/
+/-- The largest fee cap or tip cap: the pool holds them as `u128`. -/
+def feeLimit : Nat := 2 ^ 128 - 1
+
+/-- A replacement raises the fee cap and the tip cap by the percent, and by at least 1, both
+saturating at `feeLimit` as the pool computes them: a cap at the limit is replaced by an equal
+one. -/
 def Config.allowsReplacement (c : Config) (old new : Tx) : Bool :=
-  let bumped (fee : Nat) := fee + max (fee * c.bump / 100) 1
+  let bumped (fee : Nat) := min (fee + max (min (fee * c.bump) feeLimit / 100) 1) feeLimit
   decide (bumped old.maxFee ≤ new.maxFee) && (old.tip == 0 || decide (bumped old.tip ≤ new.tip))
 
 /-- The fees an account pays when it pays the fees. -/

@@ -30,7 +30,13 @@ Funding counts only the charges of transactions with no nonce gap ahead of them 
   gapped transaction never holds the balance of an account it charges.
 
 `Main.lean` answers one JSON input per line, and `crates/execution/mempool/tests/lean_model.rs`
-drives the Rust pool and this model through the same random inputs and compares them.
+drives the Rust pool and this model through the same random inputs and compares them. Some
+inputs sit at the edges of the values the model covers: fees around and above the rank clamp
+(`2^120`) and at the `u128` limit, where a replacement's fee bump saturates as in the pool, a gas
+limit of one, and a nonce one below the largest. `U256` and `u64` saturation stays out of the
+model. A second command, `flips`, answers which conditions change truth between two values of
+their key, by definition, which the test compares with `Thresholds::flips` on fields at the
+edges of the word and values at the edges of fields.
 `./check.sh` builds everything, rejects `sorry` and non-standard axioms, replays the proofs
 with `leanchecker`, runs that differential test, and runs `mutants.sh`: mutants of the model
 that the test's random cases must tell apart from the Rust pool, or that must break a proof, so
