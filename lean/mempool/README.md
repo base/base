@@ -57,3 +57,12 @@ edges of the word and values at the edges of fields.
 with `leanchecker`, runs that differential test, and runs `mutants.sh`: mutants of the model
 that the test's random cases must tell apart from the Rust pool, or that must break a proof, so
 the reach of both stays measured. It needs `lake` (via elan) and `cargo`.
+
+`crates/execution/mempool-actor/tests/lean_actor.rs` starts a real mempool with one check
+worker on a test chain and drives it and the actor model through the same random runs: signed
+submissions, resubmissions on the fast path, blocks, reorgs, lost walks, rechecks checked at a
+head the pool left, builds and reports. After each step it compares verdicts, build views, the
+wakes of the last view, the read table (`get`, `by_sender`, `page`, `len`, `head`), and the
+actor's own audit. `mutants-actor.sh` measures it, and the actor proofs, with mutants of
+`Mempool/Actor.lean`. The same file pins what the model leaves out: a check made stale by a
+moving head, a check that panics, and a node that panics serving state, which stops the pool.

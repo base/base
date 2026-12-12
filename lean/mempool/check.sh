@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Builds the Lean model of the mempool and its proofs, checks that the proofs use no `sorry` and
 # no axiom beyond Lean's standard ones, replays them through the kernel, and runs the
-# differential test of the Rust pool against the model, then checks that the test tells mutants
-# of the model apart from the pool, or a proof breaks on them (mutants.sh). Needs `lake` (elan)
-# and `cargo`.
+# differential tests of the Rust pool and of the Rust pool actor against the models, then checks
+# that the tests tell mutants of the models apart from the Rust code, or a proof breaks on them
+# (mutants.sh, mutants-actor.sh). Needs `lake` (elan) and `cargo`.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -44,5 +44,9 @@ lake env leanchecker Mempool.ActorProofs
 MEMPOOL_LEAN_MODEL="$PWD/.lake/build/bin/mempool-model" \
   cargo test --manifest-path ../../Cargo.toml -p base-mempool \
   --test lean_model -- --ignored
+MEMPOOL_LEAN_MODEL="$PWD/.lake/build/bin/mempool-model" \
+  cargo test --manifest-path ../../Cargo.toml -p base-mempool-actor \
+  --test lean_actor -- --ignored
 
 ./mutants.sh
+./mutants-actor.sh
