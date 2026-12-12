@@ -14,6 +14,13 @@ When the node builds from the new mempool (`--mempool.mode on`), this pool is cl
 with `BaseTxPoolError::Closed`, "this node's transaction pool is closed; it builds from base-mempool", so a
 transaction sent straight to the node is never left in a pool that does not build.
 
+With the new mempool off, this pool also serves the v1 builder insert: `BuilderApiImpl`
+answers `base_insertValidatedTransaction` and `base_insertValidatedTransactions`, whose payload
+is `ValidatedTransaction<E>`, for the RPC nodes that forward their pool with
+`base-tx-forwarding`. The raw validity ingress of those nodes bounds each validity
+transaction's lifetime with `ValidityExpiry`. Off mode stays the rollback path until the mainnet
+cutover, after which the v1 insert, forwarding and this pool go together.
+
 ### Validity pool
 
 `BaseTransactionPool` keeps three stores behind one `TransactionPool` surface:

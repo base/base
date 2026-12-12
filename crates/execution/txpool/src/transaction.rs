@@ -11,12 +11,13 @@ use alloy_consensus::{
     BlobTransactionValidationError, Transaction, Typed2718, transaction::Recovered,
 };
 use alloy_eips::{
-    eip2718::{Encodable2718, WithEncoded},
+    eip2718::{Eip2718Result, Encodable2718, WithEncoded},
     eip2930::AccessList,
     eip7594::BlobTransactionSidecarVariant,
     eip7702::SignedAuthorization,
 };
 use alloy_primitives::{Address, B256, Bytes, Signature, TxHash, TxKind, U256};
+use base_bundles::MeterBundleResponse;
 use base_common_consensus::{
     BASE_TX_TYPE_ID, BaseTransactionSigned, CoinbaseTip, TxBaseConstants, TxBaseSigned,
 };
@@ -119,6 +120,11 @@ pub struct BasePooledTransaction<
     /// The build-time predicates captured during Base transaction validation. Unset for other
     /// transaction types; see [`crate::WatchManifest`].
     watch_manifest: OnceLock<crate::WatchManifest>,
+    /// Optional `meter_bundle` result carried with the transaction.
+    ///
+    /// Behind [`Arc`] so [`Clone`] stays a pointer bump. Set from the wire `metering` field on
+    /// builder inserts; `None` for locally validated transactions.
+    metering: Option<Arc<MeterBundleResponse>>,
 }
 
 impl<Cons: SignedTransaction, Pooled> BasePooledTransaction<Cons, Pooled> {
@@ -162,7 +168,20 @@ impl<Cons: SignedTransaction, Pooled> BasePooledTransaction<Cons, Pooled> {
             sender_cost: OnceLock::new(),
             coinbase_tip_backing: CoinbaseTipBacking::default(),
             watch_manifest: OnceLock::new(),
+            metering: None,
         }
+    }
+
+    /// Attaches an in-process `meter_bundle` result to this transaction.
+    #[must_use]
+    pub fn with_metering(mut self, metering: MeterBundleResponse) -> Self {
+        self.metering = Some(Arc::new(metering));
+        self
+    }
+
+    /// Returns the attached `meter_bundle` result, if any.
+    pub fn metering(&self) -> Option<&MeterBundleResponse> {
+        self.metering.as_deref()
     }
 
     /// Sets the validity predicates required for this transaction's inclusion.
@@ -189,8 +208,8 @@ impl<Cons: SignedTransaction, Pooled> BasePooledTransaction<Cons, Pooled> {
         self.validity_conditions.as_deref().unwrap_or_else(|| crate::ValidityConditions::empty())
     }
 
-    /// Attaches a validity sidecar without verifying its signature: the `off`-mode raw ingress
-    /// validates its authorization first.
+    /// Attaches a validity sidecar without verifying its signature.
+    /// Raw ingress must validate authorization first; builder insertion trusts its forwarder.
     #[must_use]
     pub fn with_validity(mut self, validity: TransactionValidity) -> Self {
         self = self.with_validity_predicates(validity.validity);
@@ -233,6 +252,36 @@ impl<Cons: SignedTransaction, Pooled> BasePooledTransaction<Cons, Pooled> {
     /// Returns lazily computed EIP-2718 encoded bytes of the transaction.
     pub fn encoded_2718(&self) -> &Bytes {
         self.encoded_2718.get_or_init(|| self.inner.transaction().encoded_2718().into())
+    }
+
+    /// Decodes an EIP-2718 transaction whose sender is already known, keeping `encoded` as its
+    /// cached [`Self::encoded_2718`] instead of re-encoding the decoded transaction on first use.
+    ///
+    /// The bytes are kept only when decoding consumed all of them and they are as long as the
+    /// transaction's canonical encoding. Consuming every byte is not a proof on its own: as
+    /// [`base_common_consensus::decode_2718_canonical`] notes, EIP-2718 decoders may accept a
+    /// legacy transaction with a `0x00` type byte or a typed body without its type byte. Strict
+    /// RLP decoding fixes every body byte, so such envelope variants are the remaining
+    /// non-canonical forms, and each differs from the canonical length. The length check costs
+    /// no encoding.
+    ///
+    /// Other input decodes, or fails to, exactly as before. When it decodes, the cache is filled
+    /// from the decoded transaction, so the L1 fee and DA size always use the canonical encoding
+    /// that sealed blocks carry.
+    pub fn decode_2718_with_sender(encoded: Bytes, sender: Address) -> Eip2718Result<Self> {
+        let mut buf = encoded.as_ref();
+        let transaction = Cons::decode_2718(&mut buf)?;
+        let canonical = buf.is_empty() && transaction.encode_2718_len() == encoded.len();
+        let mut pooled = Self::new(Recovered::new_unchecked(transaction, sender), encoded.len());
+        if canonical {
+            debug_assert_eq!(
+                pooled.inner.transaction().encoded_2718(),
+                encoded.as_ref(),
+                "exactly decoded bytes must be the canonical EIP-2718 encoding"
+            );
+            pooled.encoded_2718 = OnceLock::from(encoded);
+        }
+        Ok(pooled)
     }
 }
 
@@ -364,6 +413,9 @@ impl<Cons: InMemorySize, Pooled> InMemorySize for BasePooledTransaction<Cons, Po
         let validity_predicates_size = self.validity_conditions.as_ref().map_or(0, |conditions| {
             core::mem::size_of::<crate::ValidityConditions>() + conditions.heap_size()
         });
+        let metering_size = self.metering.as_ref().map_or(0, |metering| {
+            core::mem::size_of::<MeterBundleResponse>() + metering.heap_size()
+        });
         self.inner.size()
             + core::mem::size_of::<u128>()
             + core::mem::size_of::<Option<Arc<crate::ValidityConditions>>>()
@@ -374,6 +426,8 @@ impl<Cons: InMemorySize, Pooled> InMemorySize for BasePooledTransaction<Cons, Po
             + core::mem::size_of::<OnceLock<crate::LimitClass>>()
             + core::mem::size_of::<OnceLock<crate::WatchManifest>>()
             + validity_predicates_size
+            + core::mem::size_of::<Option<Arc<MeterBundleResponse>>>()
+            + metering_size
     }
 }
 
@@ -592,6 +646,11 @@ pub trait BasePooledTx: PoolTransaction + DataAvailabilitySized {
     /// Defaults to a no-op for transaction types that do not carry a manifest.
     fn set_watch_manifest(&self, _watch_manifest: crate::WatchManifest) {}
 
+    /// Returns the attached `meter_bundle` result, if any.
+    fn metering(&self) -> Option<&MeterBundleResponse> {
+        None
+    }
+
     /// Returns whether this transaction belongs in the Base transaction sidecar.
     fn is_base_tx_sidecar_transaction(&self) -> bool {
         self.base_tx_nonce_channel_key().is_some() || self.is_base_tx_nonce_free()
@@ -680,6 +739,10 @@ where
     fn set_coinbase_tip_backed(&self, backed: bool) {
         self.coinbase_tip_backing.set(backed);
     }
+
+    fn metering(&self) -> Option<&MeterBundleResponse> {
+        self.metering.as_deref()
+    }
 }
 
 /// Trait for transactions that expose their received-at timestamp.
@@ -702,11 +765,12 @@ where
 mod tests {
     use std::sync::Arc;
 
-    use alloy_consensus::{SignableTransaction, TxEip1559, transaction::Recovered};
+    use alloy_consensus::{SignableTransaction, TxEip1559, TxLegacy, transaction::Recovered};
     use alloy_eips::eip2718::Encodable2718;
-    use alloy_primitives::{Address, Bytes, TxKind, U256};
+    use alloy_primitives::{Address, Bytes, Signature, TxKind, U256};
     use alloy_signer::SignerSync;
     use alloy_signer_local::PrivateKeySigner;
+    use base_bundles::{MeterBundleResponse, OpcodeGas, TransactionResult};
     use base_common_chains::ChainConfig;
     use base_common_consensus::{
         BasePooledTransaction as ConsensusPooledTransaction, BasePrimitives, BaseTransactionSigned,
@@ -729,6 +793,28 @@ mod tests {
     use crate::{
         BasePooledTransaction, BasePooledTx, BaseTransactionValidator, InvalidationKey, WatchSet,
     };
+
+    fn meter_response(results: usize) -> MeterBundleResponse {
+        MeterBundleResponse {
+            results: (0..results)
+                .map(|_| TransactionResult {
+                    coinbase_diff: U256::ZERO,
+                    eth_sent_to_coinbase: U256::ZERO,
+                    from_address: Address::ZERO,
+                    gas_fees: U256::ZERO,
+                    gas_price: U256::ZERO,
+                    gas_used: 21_000,
+                    to_address: None,
+                    tx_hash: Default::default(),
+                    value: U256::ZERO,
+                    execution_time_us: 1,
+                    opcode_gas: Vec::new(),
+                })
+                .collect(),
+            total_gas_used: 21_000 * results as u64,
+            ..MeterBundleResponse::default()
+        }
+    }
 
     fn signer() -> PrivateKeySigner {
         PrivateKeySigner::random()
@@ -962,6 +1048,87 @@ mod tests {
         assert_eq!(transaction.size(), size, "pooled size must not change while pooled");
     }
 
+    fn eip1559_encoded() -> (Bytes, Address) {
+        let signer = signer();
+        let tx = TxEip1559 {
+            chain_id: ChainConfig::mainnet().chain_id,
+            gas_limit: 21_000,
+            to: TxKind::Call(Address::ZERO),
+            input: Bytes::from(vec![0xAB; 64]),
+            ..Default::default()
+        };
+        let signature = signer.sign_hash_sync(&tx.signature_hash()).unwrap();
+        let signed: BaseTransactionSigned = tx.into_signed(signature).into();
+        (signed.encoded_2718().into(), signer.address())
+    }
+
+    #[test]
+    fn decode_2718_with_sender_reuses_the_received_encoding() {
+        let (encoded, sender) = eip1559_encoded();
+
+        let pooled =
+            <BasePooledTransaction>::decode_2718_with_sender(encoded.clone(), sender).unwrap();
+
+        assert_eq!(pooled.sender(), sender);
+        assert_eq!(pooled.encoded_length(), encoded.len());
+        assert_eq!(pooled.encoded_2718(), &encoded);
+        assert_eq!(
+            pooled.encoded_2718().as_ptr(),
+            encoded.as_ptr(),
+            "the cache shares the received bytes instead of re-encoding them"
+        );
+    }
+
+    #[test]
+    fn decode_2718_with_sender_excludes_trailing_bytes_from_the_encoding() {
+        let (encoded, sender) = eip1559_encoded();
+        let mut with_trailing = encoded.to_vec();
+        with_trailing.extend_from_slice(&[0xFF; 8]);
+
+        let pooled =
+            <BasePooledTransaction>::decode_2718_with_sender(with_trailing.into(), sender).unwrap();
+
+        assert_eq!(pooled.encoded_2718(), &encoded, "L1 fee and DA size use the canonical bytes");
+    }
+
+    /// Caching a non-canonical envelope would charge the L1 fee on bytes that sealed blocks do
+    /// not carry. Each such input must be rejected or cached as its canonical encoding.
+    #[test]
+    fn decode_2718_with_sender_never_caches_non_canonical_envelopes() {
+        let legacy: BaseTransactionSigned = TxLegacy {
+            chain_id: Some(ChainConfig::mainnet().chain_id),
+            nonce: 1,
+            gas_price: 2,
+            gas_limit: 21_000,
+            to: TxKind::Call(Address::ZERO),
+            ..Default::default()
+        }
+        .into_signed(Signature::test_signature())
+        .into();
+        let legacy = Bytes::from(legacy.encoded_2718());
+        let (typed, sender) = eip1559_encoded();
+        let tagged_legacy = Bytes::from([&[0x00][..], legacy.as_ref()].concat());
+        let untyped_body = typed.slice(1..);
+
+        for (case, input, canonical) in [
+            ("0x00-tagged legacy", tagged_legacy, legacy),
+            ("typed body without type byte", untyped_body, typed),
+        ] {
+            if let Ok(pooled) = <BasePooledTransaction>::decode_2718_with_sender(input, sender) {
+                assert_eq!(pooled.encoded_2718(), &canonical, "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn decode_2718_with_sender_rejects_malformed_bytes() {
+        let (encoded, sender) = eip1559_encoded();
+
+        let truncated = encoded.slice(..encoded.len() - 1);
+
+        assert!(<BasePooledTransaction>::decode_2718_with_sender(truncated, sender).is_err());
+    }
+
     #[test]
     fn l1_operator_fee_reservation_replaces_previous_reservation() {
         let mut transaction = eip1559_pooled_with_fees(0, 1_000);
@@ -973,6 +1140,81 @@ mod tests {
 
         transaction.set_l1_operator_fee_reservation(U256::from(7));
         assert_eq!(*transaction.cost(), l2_cost + U256::from(7));
+    }
+
+    #[test]
+    fn metering_defaults_to_none() {
+        let transaction = base_tx_pooled(U256::ZERO);
+
+        assert!(transaction.metering().is_none());
+    }
+
+    #[test]
+    fn retains_metering() {
+        let metering = meter_response(1);
+        let transaction = base_tx_pooled(U256::ZERO).with_metering(metering.clone());
+
+        assert_eq!(transaction.metering(), Some(&metering));
+    }
+
+    #[test]
+    fn clone_shares_metering_arc() {
+        let transaction = base_tx_pooled(U256::ZERO).with_metering(meter_response(1));
+        let cloned = transaction.clone();
+
+        assert!(
+            core::ptr::eq(
+                transaction.metering().expect("original should retain metering"),
+                cloned.metering().expect("clone should retain metering"),
+            ),
+            "payload-building clones should share the metering Arc, not deep-copy it"
+        );
+    }
+
+    #[test]
+    fn in_memory_size_includes_metering_results() {
+        let transaction = base_tx_pooled(U256::ZERO);
+        let size_without_metering = transaction.size();
+        let metering = meter_response(2);
+        let results_size = core::mem::size_of_val(metering.results.as_slice());
+
+        let transaction = transaction.with_metering(metering);
+
+        assert_eq!(
+            transaction.size(),
+            size_without_metering + core::mem::size_of::<MeterBundleResponse>() + results_size,
+            "attaching metering should add the Arc-allocated response plus the results slice"
+        );
+        assert!(transaction.metering().is_some(), "metering should stay attached");
+    }
+
+    #[test]
+    fn in_memory_size_includes_opcode_gas_heap() {
+        let transaction = base_tx_pooled(U256::ZERO);
+        let size_without_metering = transaction.size();
+        let opcode = OpcodeGas {
+            contract_address: Address::ZERO,
+            opcode: "SSTORE".to_string(),
+            count: 1,
+            gas_used: 20_000,
+        };
+        let mut metering = meter_response(1);
+        metering.results[0].opcode_gas = vec![opcode];
+        let results_size = core::mem::size_of_val(metering.results.as_slice());
+        let opcode_gas_size = core::mem::size_of_val(metering.results[0].opcode_gas.as_slice());
+        let opcode_name_size = "SSTORE".len();
+
+        let transaction = transaction.with_metering(metering);
+
+        assert_eq!(
+            transaction.size(),
+            size_without_metering
+                + core::mem::size_of::<MeterBundleResponse>()
+                + results_size
+                + opcode_gas_size
+                + opcode_name_size,
+            "pool size should include Arc-allocated response, opcode_gas entries, and opcode name bytes"
+        );
     }
 
     #[test]

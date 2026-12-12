@@ -76,13 +76,14 @@ fn main() {
             .with_gas_limit_config(gas_limit_config)
             .with_manifest_precheck_enabled(manifest_precheck_enabled)
             .with_service_builder(NativePayloadServiceBuilder::new(builder_config));
-        runner.install_ext::<MeteringStoreExtension>(metering_provider);
+        runner.install_ext::<MeteringStoreExtension>(Arc::clone(&metering_provider));
         runner.install_ext::<TxPoolRpcExtension>(TxPoolRpcConfig {
             mempool: Arc::clone(&mempool),
             ..Default::default()
         });
         runner.install_ext::<ReplicaApiExtension>(
             ReplicaApiExtensionArgs::from(replica_api_config)
+                .with_metering_provider(metering_provider)
                 .with_mempool(mempool)
                 .with_leader(leader),
         );

@@ -218,6 +218,7 @@ base-mempool-reth = { path = "crates/execution/mempool-reth" }
 base-mempool-ingress = { path = "crates/execution/mempool-ingress" }
 base-mempool-rpc = { path = "crates/execution/mempool-rpc" }
 base-proofs-extension = { path = "crates/execution/proofs" }
+base-tx-forwarding = { path = "crates/execution/tx-forwarding" }
 base-shadow-indexer = { path = "crates/execution/shadow-indexer" }
 base-execution-chainspec = { path = "crates/execution/chainspec" }
 base-execution-consensus = { path = "crates/execution/consensus" }

@@ -74,6 +74,30 @@ pub use state_diff_maintain::{
     InvalidationCause, StateDiffInvalidation, maintain_state_diff_invalidation,
 };
 
+mod validity_expiry;
+// The validity types live in `base-mempool-rpc`. The old pool and the v1 builder insert keep
+// serving them under this crate's paths while `--mempool.mode off` stays the rollback path.
+pub use base_mempool_check::ValiditySignatureMode;
+pub use base_mempool_rpc::{
+    DEFAULT_MAX_VALIDITY_PREDICATES, TransactionValidity, ValidityAuthorization, ValidityOperator,
+    ValidityPredicate,
+};
+pub use validity_expiry::{DEFAULT_MAX_VALIDITY_EXPIRY_SECS, ValidityExpiry, ValidityExpiryError};
+
+mod pool_error_label;
+pub use pool_error_label::PoolRejectionLabel;
+
+mod builder;
+pub use builder::{
+    BuilderApiImpl, BuilderApiMetrics, BuilderApiServer, InsertMetering,
+    MAX_VALIDATED_INSERT_BATCH, is_already_imported_rejection,
+};
+
+mod wire;
+pub use wire::{
+    ExtensionError, NoExtensions, ValidatedTransaction, ValidatedTransactionExtensions,
+};
+
 mod two_d_nonce_pool;
 pub use two_d_nonce_pool::SidecarSenderIds;
 

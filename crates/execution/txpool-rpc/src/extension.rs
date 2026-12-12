@@ -1,9 +1,10 @@
 //! `TxPool` RPC extension for registering transaction pool management APIs.
 
 use base_execution_rpc::SequencerClient;
+pub use base_execution_txpool::{
+    DEFAULT_MAX_VALIDITY_EXPIRY_SECS, DEFAULT_MAX_VALIDITY_PREDICATES, ValiditySignatureMode,
+};
 use base_mempool_actor::{MempoolMode, SharedMempool};
-use base_mempool_check::ValiditySignatureMode;
-use base_mempool_rpc::DEFAULT_MAX_VALIDITY_PREDICATES;
 use base_node_runner::{BaseNodeExtension, BaseRpcContext, FromExtensionConfig, NodeHooks};
 use reth_rpc_server_types::RethRpcModule;
 
@@ -67,6 +68,8 @@ impl BaseNodeExtension for TxPoolRpcExtension {
 pub struct SendRawTransactionValidityConfig {
     /// Maximum number of validity predicates accepted per transaction.
     pub max_validity_predicates: usize,
+    /// Maximum validity-transaction lifetime, in seconds.
+    pub max_validity_expiry_secs: u64,
     /// Staged sender-signature policy for validity predicates (default: off).
     pub validity_signature_mode: ValiditySignatureMode,
     /// Explain pool-full (`-32003`) rejections in the error (default: off). Enable it only on
@@ -82,6 +85,7 @@ impl Default for SendRawTransactionValidityConfig {
     fn default() -> Self {
         Self {
             max_validity_predicates: DEFAULT_MAX_VALIDITY_PREDICATES,
+            max_validity_expiry_secs: DEFAULT_MAX_VALIDITY_EXPIRY_SECS,
             validity_signature_mode: ValiditySignatureMode::Off,
             pool_full_diagnosis: false,
             sequencer_url: None,
@@ -101,9 +105,10 @@ impl BaseNodeExtension for SendRawTransactionValidityExtension {
         let config = self.config;
         builder.add_rpc_module(move |ctx: &mut BaseRpcContext<'_>| {
             let transaction_sender = ctx.registry.eth_api().eth_api().tx_batch_sender().clone();
-            let mut api = SendRawTransactionValidityApiImpl::with_max_validity_predicates(
+            let mut api = SendRawTransactionValidityApiImpl::with_validity_limits(
                 ctx.provider().clone(),
                 config.max_validity_predicates,
+                config.max_validity_expiry_secs,
                 transaction_sender,
             )
             .with_validity_signature_mode(config.validity_signature_mode)

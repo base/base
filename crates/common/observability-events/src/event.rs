@@ -136,13 +136,9 @@ pub enum TransactionEventType {
     #[serde(rename = "TXPOOL_TRACKING_OVERFLOWED")]
     Overflowed,
     /// Txpool attempted to forward a transaction to the builder.
-    ///
-    /// No longer emitted. Retained so historical events remain readable.
     #[serde(rename = "TXPOOL_BUILDER_FORWARD_ATTEMPT")]
     TxpoolBuilderForwardAttempt,
     /// Txpool successfully forwarded a transaction to the builder.
-    ///
-    /// No longer emitted. Retained so historical events remain readable.
     #[serde(rename = "TXPOOL_BUILDER_FORWARD_SUCCESS")]
     TxpoolBuilderForwardSuccess,
     /// Txpool failed to forward a transaction to the builder.
@@ -151,7 +147,7 @@ pub enum TransactionEventType {
     /// [`Self::TxpoolValidatedInsertRejected`]. Retained so historical events remain readable.
     #[serde(rename = "TXPOOL_BUILDER_FORWARD_FAILURE")]
     TxpoolBuilderForwardFailure,
-    /// A transaction did not reach a copy of the mempool: the ingress dropped it for that copy.
+    /// Txpool dropped a queued builder forward for a transaction.
     #[serde(rename = "TXPOOL_BUILDER_FORWARD_DROPPED")]
     TxpoolBuilderForwardDropped,
     /// Txpool consumed a transaction from the best-txs iterator for builder forwarding.
