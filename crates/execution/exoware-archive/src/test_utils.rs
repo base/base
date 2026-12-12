@@ -429,3 +429,35 @@ pub async fn published(
     publish_through(&archive, &fixture, config, 3).await;
     (fixture, archive)
 }
+
+/// Opens an [`crate::ArchiveReader`] for `node` with `head_ttl = Duration::ZERO`.
+pub async fn reader<S: ArchiveStore>(
+    archive: ExowareArchive<S>,
+    node: FixtureNode,
+) -> crate::ArchiveReader<S, FixtureNode> {
+    reader_with(
+        archive,
+        node,
+        crate::ReaderLimits { head_ttl: Duration::ZERO, ..Default::default() },
+    )
+    .await
+}
+
+/// Opens an [`crate::ArchiveReader`] for `node` with custom `limits`.
+pub async fn reader_with<S: ArchiveStore>(
+    archive: ExowareArchive<S>,
+    node: FixtureNode,
+    limits: crate::ReaderLimits,
+) -> crate::ArchiveReader<S, FixtureNode> {
+    let fixture = Arc::clone(&node.fixture);
+    crate::ArchiveReader::open(
+        archive,
+        fixture.verifier(),
+        Arc::new(node),
+        fixture.chain_spec.chain.id(),
+        fixture.blocks[0].hash(),
+        limits,
+    )
+    .await
+    .expect("reader opens")
+}
