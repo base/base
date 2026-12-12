@@ -2,6 +2,7 @@ import Mempool.Actor
 import Mempool.Pool.Conservation
 import Mempool.Pool.Fresh
 import Mempool.Pool.Gapped
+import Mempool.Pool.Liveness
 import Mempool.Pool.Ready
 
 /-!
@@ -17,6 +18,11 @@ import Mempool.Pool.Ready
    whose lane prefix in the pool, as it is then, is in the view, up to replacements on the same
    replay slot, and every one of those view transactions stands strictly above the woken one.
    So a build that merges woken transactions into its view reaches each lane in nonce order.
+3. `readyList_sorted`: a view lists its Ready transactions best first.
+4. `ring_bounded`: the ring holds between one and `reorgDepth + 1` blocks.
+5. `report_stale_noop` and `rechecked_stale_preserves_inflight`: a report from a build on a
+   parent the pool left changes nothing, and a batch checked at a head the pool left goes back
+   to the check queue whole.
 -/
 
 namespace Mempool
@@ -393,11 +399,13 @@ structure Actor.Core (A : Actor) : Prop where
   seqs : ∀ r ∈ A.wake, r.setSeq ≤ A.seq
 
 /-- What every reachable actor satisfies, the chain it follows included: the read table names
-the pool's head once it holds a record, each block of the ring is the block its hash names, and
-the pool's state is the state after the ring's last block. -/
+the pool's head once it holds a record, each block of the ring is the block its hash names, the
+ring holds between one and `reorgDepth + 1` blocks, and the pool's state is the state after the
+ring's last block. -/
 structure Actor.Good (bs : Blocks) (A : Actor) : Prop extends A.Core where
   table : A.wake = [] ∨ A.tableHead = A.head
   ring : ∀ a ∈ A.ring, bs a.block.hash = some a.block
+  ringLen : 1 ≤ A.ring.length ∧ A.ring.length ≤ reorgDepth + 1
   last : ∃ a, A.ring.getLast? = some a ∧ A.s.world.accounts = a.block.world.accounts ∧
     A.s.world.storage = a.block.world.storage
 
@@ -532,10 +540,11 @@ theorem absorb_flush_good {bs : Blocks} {A : Actor} (hA : A.Good bs) (is : List 
     split <;> simp
   obtain ⟨f1, f2, f3, f4, f5⟩ := hflush (A.absorb A.head is).1
   generalize (A.absorb A.head is).1 = B at *
-  refine ⟨⟨h1.of_eq f1 f2 f3, Or.inr ?_, ?_, a, ?_, ?_, ?_⟩, h2.of_eq f2 f3⟩
+  refine ⟨⟨h1.of_eq f1 f2 f3, Or.inr ?_, ?_, ?_, a, ?_, ?_, ?_⟩, h2.of_eq f2 f3⟩
   · rw [f5, h4]
     simp only [head, f4, h3]
   · rw [f4, h3]; exact hA.ring
+  · rw [f4, h3]; exact hA.ringLen
   · rw [f4, h3]; exact ha
   · rw [f1, w1]; exact hacc
   · rw [f1, w2]; exact hsto
@@ -545,7 +554,7 @@ theorem flush_good {bs : Blocks} {A : Actor} (hA : A.Good bs) : A.flush.Good bs 
   split
   · exact ⟨hA, Persist.refl A⟩
   · exact ⟨⟨⟨hA.inv, hA.fresh, hA.records, hA.seqs⟩, by simpa [head] using hA.table, hA.ring,
-      by simpa using hA.last⟩, Persist.refl A⟩
+      hA.ringLen, by simpa using hA.last⟩, Persist.refl A⟩
 
 theorem rewind_good {bs : Blocks} {A : Actor} (hA : A.Good bs) :
     A.rewind.1.Good bs ∧ A.Persist A.rewind.1 := by
@@ -568,12 +577,21 @@ theorem rewind_good {bs : Blocks} {A : Actor} (hA : A.Good bs) :
     simp only at h3 h4 hw ⊢
     rw [(apply_world _ _).2.1 _ _ _ _ rfl] at hw
     have hpm : parent ∈ R := List.mem_of_getLast? hpar
-    refine ⟨⟨h1.of_eq rfl rfl rfl, Or.inr ?_, ?_, parent, ?_, ?_, ?_⟩,
+    refine ⟨⟨h1.of_eq rfl rfl rfl, Or.inr ?_, ?_, ?_, parent, ?_, ?_, ?_⟩,
       (Persist.of_eq (h2.of_eq rfl rfl) rfl rfl)⟩
     · simp only [head, h3, h4, hdrop, hpar, Option.map_some, Option.getD_some]
     · intro a ha
       simp only [h3, hdrop] at ha
       exact hA.ring a (by rw [hR]; exact List.mem_append_left _ ha)
+    · simp only [h3, hdrop]
+      have hlen := hA.ringLen
+      rw [hR] at hlen
+      simp only [List.length_append, List.length_singleton] at hlen
+      have hpos : 1 ≤ R.length := by
+        cases R with
+        | nil => simp at hpar
+        | cons _ _ => simp
+      omega
     · simp only [h3, hdrop, hpar]
     · simp [hw]
     · simp [hw]
@@ -623,16 +641,26 @@ theorem extend_good {bs : Blocks} {A : Actor} {b : Block} (hA : A.Good bs)
         simp [reorgDepth] at hlen
       have hl : rest.getLast? = some ⟨b, und.map (·.1)⟩ := by
         rw [getLast?_tail (o := oldest) hne, ← heq, hlast]
-      refine ⟨⟨h1.of_eq rfl rfl rfl, Or.inr ?_, ?_, ⟨b, und.map (·.1)⟩, hl, ?_, ?_⟩,
+      refine ⟨⟨h1.of_eq rfl rfl rfl, Or.inr ?_, ?_, ?_, ⟨b, und.map (·.1)⟩, hl, ?_, ?_⟩,
         h2.of_eq rfl rfl⟩
       · simp [head, hl, h4]
       · intro a ha
         exact hok a (by rw [heq]; exact List.mem_cons_of_mem _ ha)
+      · have hl2 := congrArg List.length heq
+        have hr2 := hA.ringLen
+        rw [h3] at hl2
+        simp only [List.length_append, List.length_cons, List.length_nil] at hl2 hlen
+        show 1 ≤ rest.length ∧ rest.length ≤ reorgDepth + 1
+        omega
       · simp [hw]
       · simp [hw]
-    · refine ⟨⟨h1.of_eq rfl rfl rfl, Or.inr ?_, hok, ⟨b, und.map (·.1)⟩, hlast, ?_, ?_⟩,
+    · rename_i hlen
+      refine ⟨⟨h1.of_eq rfl rfl rfl, Or.inr ?_, hok, ?_, ⟨b, und.map (·.1)⟩, hlast, ?_, ?_⟩,
         h2.of_eq rfl rfl⟩
       · simp [head, h4]
+      · rw [heq] at hlen ⊢
+        simp only [List.length_cons] at hlen ⊢
+        omega
       · simp [hw]
       · simp [hw]
   · rename_i heq
@@ -715,7 +743,7 @@ theorem sync_good {bs : Blocks} (hbs : ∀ h b, bs h = some b → b.hash = h) {A
     rw [hab] at hw h1 h2 h3 h4 ⊢
     simp only at h3 h4 hw ⊢
     rw [(apply_world _ _).2.2 _ rfl] at hw
-    refine ⟨⟨h1.of_eq rfl rfl rfl, Or.inr ?_, ?_, ⟨target, []⟩, rfl, ?_, ?_⟩,
+    refine ⟨⟨h1.of_eq rfl rfl rfl, Or.inr ?_, ?_, by simp [reorgDepth], ⟨target, []⟩, rfl, ?_, ?_⟩,
       (Persist.of_eq (h2.of_eq rfl rfl) rfl rfl)⟩
     · simp [head, h4]
     · intro a ha
@@ -732,7 +760,7 @@ namespace Actor
 
 theorem good_inflight {bs : Blocks} {A : Actor} (hA : A.Good bs) (l : List (List Tx)) :
     ({ A with inflight := l } : Actor).Good bs :=
-  ⟨⟨hA.inv, hA.fresh, hA.records, hA.seqs⟩, hA.table, hA.ring, hA.last⟩
+  ⟨⟨hA.inv, hA.fresh, hA.records, hA.seqs⟩, hA.table, hA.ring, hA.ringLen, hA.last⟩
 
 theorem block_named {bs : Blocks} (hbs : ∀ h b, bs h = some b → b.hash = h) {c : Chain}
     {h : Nat} {b : Block} (hb : c.block bs h = some b) : bs b.hash = some b := by
@@ -825,10 +853,10 @@ theorem run_good {bs : Blocks} (hbs : ∀ h b, bs h = some b → b.hash = h) :
 
 theorem init_good {bs : Blocks} (c : Config) {start : Block} (hstart : bs start.hash = some start) :
     (init c start).Good bs :=
-  ⟨⟨⟨by simp [init], by simp [init], fun v => by simp [init]⟩, fun e he => by simp [init] at he,
+  ⟨⟨⟨by simp [init], by simp [init], fun v => by simp [init], fun a => by simp [init]⟩, fun e he => by simp [init] at he,
     fun r hr => by simp [init] at hr, fun r hr => by simp [init] at hr⟩,
     Or.inl rfl, fun a ha => by simp only [init, List.mem_singleton] at ha; subst ha; exact hstart,
-    ⟨start, []⟩, by simp [init], rfl, rfl⟩
+    by simp [init, reorgDepth], ⟨start, []⟩, by simp [init], rfl, rfl⟩
 
 /-- What a build's view is: the pool's head, the read table's sequence, the environment and
 the Ready transactions, once the actor handled the build. -/
@@ -979,5 +1007,46 @@ theorem view_wake_consistency (bs : Blocks) (hbs : ∀ h b, bs h = some b → b.
         simp only [Record.standing, h5, h3, venv, standing, rank]
       rw [this]
       exact hw
+
+/-- **A view is sorted best first.** The Ready transactions a build gets come in an order where no
+transaction stands strictly below one after it, so a build that takes them in order takes the
+best one left at each step. -/
+theorem readyList_sorted (s : State) : (readyList s).Pairwise (fun a b => ¬ a.2.lt b.2) := by
+  simp only [readyList]
+  rw [List.pairwise_map]
+  refine (List.pairwise_mergeSort ?_ ?_ _).imp ?_
+  · intro a b c hab hbc
+    simp only [Bool.not_eq_true', decide_eq_false_iff_not] at *
+    exact Standing.not_lt_trans hbc hab
+  · intro a b
+    simp only [Bool.or_eq_true, Bool.not_eq_true', decide_eq_false_iff_not]
+    exact (Standing.not_lt_total _ _).symm
+  · intro a b h
+    simpa using h
+
+/-- **The ring stays within its depth.** In every reachable actor the ring of applied blocks
+holds at least the head's block and at most `reorgDepth + 1` blocks, whatever the chain does. -/
+theorem ring_bounded (bs : Blocks) (hbs : ∀ h b, bs h = some b → b.hash = h) (cfg : Config)
+    {start : Block} (hstart : bs start.hash = some start) (ms : List Msg) :
+    1 ≤ ((Actor.init cfg start).run bs ms).ring.length ∧
+      ((Actor.init cfg start).run bs ms).ring.length ≤ reorgDepth + 1 :=
+  (Actor.run_good hbs ms (Actor.init_good cfg hstart)).1.ringLen
+
+/-- **A stale report changes nothing.** A report from a build on a parent other than the pool's
+head leaves the actor as it was: what that build rejected or woke falsely was judged against a
+state the pool no longer holds. -/
+theorem report_stale_noop (bs : Blocks) (A : Actor) {p : Nat} (hp : p ≠ A.head)
+    (rejected falseWakes : List Nat) :
+    (A.step bs (.report p rejected falseWakes)).1 = A := by
+  simp [Actor.step, hp]
+
+/-- **A stale recheck keeps its batch.** A batch a worker checked at a head the pool has left
+goes back to the end of the check queue, and nothing else changes: none of its transactions is
+lost and none is admitted on a verdict made at another head. -/
+theorem rechecked_stale_preserves_inflight (bs : Blocks) (A : Actor) {batch : List Tx}
+    {rest : List (List Tx)} (hq : A.inflight = batch :: rest) {atHead : Nat}
+    (hh : atHead ≠ A.head) (order : List Nat) :
+    (A.step bs (.rechecked atHead order)).1 = { A with inflight := rest ++ [batch] } := by
+  simp [Actor.step, hq, hh]
 
 end Mempool

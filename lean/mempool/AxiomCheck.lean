@@ -24,3 +24,7 @@ import Mempool
 #print axioms Mempool.wake_complete
 #print axioms Mempool.sync_conservation
 #print axioms Mempool.view_wake_consistency
+#print axioms Mempool.readyList_sorted
+#print axioms Mempool.ring_bounded
+#print axioms Mempool.report_stale_noop
+#print axioms Mempool.rechecked_stale_preserves_inflight

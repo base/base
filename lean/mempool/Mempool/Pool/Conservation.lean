@@ -9,9 +9,11 @@ import Mempool.Pool.Invariants
    transaction missing from both lists would be lost without a trace.
 2. `rewind_no_included`: rewinding a block reports no transaction as included, so the actor
    never undoes an inclusion while moving away from the block that made it.
-3. `wake_complete`: filing a wakeable transaction under its first unmet condition misses no
-   wake. Any state where all its conditions hold flips that condition, so the value of its key
-   differs, and a build that writes the key to reach that state visits it.
+3. `wake_complete`: filing a wakeable transaction under an unmet condition misses no wake. Any
+   state where all its conditions hold flips that condition, so the value of its key differs,
+   and a build that writes the key to reach that state visits it. The proof holds for any unmet
+   condition on a state key. That the pool picks the first one, as the Rust index does, is
+   checked by the differential test, not proved here.
 -/
 
 namespace Mempool
@@ -287,10 +289,13 @@ theorem rewind_no_included (old new : World) (inc on : List Nat) (es : List Entr
 
 /-! ## 3. Wake completeness -/
 
-/-- **Filing under the first unmet condition misses no wake.** A wakeable transaction is filed
-under a condition on a state key that fails now. In any state where all its conditions hold, that
+/-- **Filing under an unmet condition misses no wake.** A wakeable transaction is filed under a
+condition on a state key that fails now. In any state where all its conditions hold, that
 condition holds, so the value of its key differs: a build whose writes reach such a state writes
-that key, and the wake index visits the transaction. -/
+that key, and the wake index visits the transaction. The last conjunct follows from the two
+before it and is stated for use. Nothing here depends on which unmet condition is picked: that
+the model files the first one, as the Rust index does, is a rule the differential test checks
+(the mutant that files the last one is killed by the test alone). -/
 theorem wake_complete {es : List Entry} {w w' : World} {e : Entry} {c : Condition}
     (h : wakeable es w e = some c) (hall : (live w' e).all (·.2.2) = true) :
     c.key.isState = true ∧ c.holds (w.value c.key) = false ∧ c.holds (w'.value c.key) = true ∧

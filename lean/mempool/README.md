@@ -8,10 +8,11 @@ ids. A transaction holds its encoding and 480 bytes per predicate condition, at 
 predicate, as in `Facts::new`.
 
 Funding counts only the charges of transactions with no nonce gap ahead of them in their lane
-(`contiguous`), as the pool does. The proofs, 23 theorems listed in `AxiomCheck.lean`, by file:
+(`contiguous`), as the pool does. The proofs, 27 theorems listed in `AxiomCheck.lean`, by file:
 
 - `Mempool/Pool/Invariants.lean`: lane order, one transaction per replay slot, budgets within
-  limits, eviction of strictly lower transactions only, and that a refusal changes nothing.
+  limits, no account charged by more transactions than its cap, eviction of strictly lower
+  transactions only, and that a refusal changes nothing.
 - `Mempool/Pool/Promise.lean`: an admitted newcomer gets the standing eviction compared against, and
   an eviction takes the rest of the victim's lane with it.
 - `Mempool/Pool/MinTip.lean`: a pool-full refusal's min tip is a lower bound on what admits.
@@ -30,14 +31,18 @@ Funding counts only the charges of transactions with no nonce gap ahead of them 
   gapped transaction never holds the balance of an account it charges.
 - `Mempool/Pool/Conservation.lean`: nothing leaves the pool silently, since after every input the
   hashes held and the hashes reported removed are those held before and the newcomer added, and
-  a wakeable transaction filed under its first unmet condition misses no wake, since every state
-  where its conditions hold flips that condition. A rewind reports no transaction as included.
+  a wakeable transaction filed under an unmet condition misses no wake, since every state where
+  its conditions hold flips that condition. That the pool files the first unmet one is checked by
+  the differential test, not proved. A rewind reports no transaction as included.
 - `Mempool/Actor/Proofs.lean`, on the model of the pool actor in `Mempool/Actor.lean`: a sync to
   a new head loses no transaction without a trace (each is pooled, queued for a recheck, kept by
   a block of the ring, aged past the ring's depth, or removed for good by a rewind, never as an
   inclusion), and a lost walk queues all of them for a recheck. A build's wakes are consistent
   with its view: after any messages, a transaction a wake of that build returns has its earlier
   lane members in the view, up to replacements on the same replay slot, each standing above it.
+  A view lists its Ready transactions best first, the ring holds between one and 65 blocks, a
+  report from a build on a parent the pool left changes nothing, and a batch checked at a head
+  the pool left goes back to the check queue whole.
 
 `Mempool/Actor.lean` models `crates/execution/mempool-actor` as a pure, sequential state
 machine: the pool, the ring of its last 65 blocks, the read table's head, sequence and wake index,
@@ -63,7 +68,7 @@ head, a check that panics, and a node that panics serving state, which stops the
 
 ## Mutants
 
-`mutants-pool.sh` (29 mutants of `Mempool/Pool.lean`) and `mutants-actor.sh` (6 mutants of
+`mutants-pool.sh` (30 mutants of `Mempool/Pool.lean`) and `mutants-actor.sh` (6 mutants of
 `Mempool/Actor.lean`) each change one rule of a model. A `test` mutant must be told apart from
 the Rust code by the random cases of its differential test, a `proof` mutant must break a
 proof, and a `both` mutant must do both, so the reach of the tests and of the proofs stays

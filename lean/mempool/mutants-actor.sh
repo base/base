@@ -14,7 +14,7 @@ mutants=(
   both "wakes ignore the view's sequence"
   "r.cond.key == k && decide (r.setSeq ≤ seq) && !r.cond.holds old"
   "r.cond.key == k && !r.cond.holds old"
-  test "a report from a parent the pool left is filed"
+  both "a report from a parent the pool left is filed"
   "if p != A.head || (rejected.isEmpty && falseWakes.isEmpty) then (A, .none) else"
   "if rejected.isEmpty && falseWakes.isEmpty then (A, .none) else"
   both "a rewind forgets what the abandoned block removed"
@@ -29,7 +29,7 @@ mutants=(
   test "the view's sequence is read before the build's environment is recorded"
   "let v : View := ⟨A.head, A.seq, A.s.world.env, readyList A.s⟩"
   "let v : View := ⟨A.head, A0.seq, A.s.world.env, readyList A.s⟩"
-  test "a batch checked at a head the pool left is dropped"
+  both "a batch checked at a head the pool left is dropped"
   "({ A with inflight := rest ++ [batch] }, .passed [])"
   "({ A with inflight := rest }, .passed [])"
 )

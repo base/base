@@ -8,8 +8,8 @@ import Mempool.Pool
    first, so it is offered every lane in nonce order (txpool invariant 6).
 2. `run_inv`: in every state reachable from an empty pool, through any inputs and any chain
    states (blocks, rewinds, environments), at most one transaction holds each replay slot,
-   hashes are unique, and each budget's count and bytes are within its limits (invariants 5
-   and 8).
+   hashes are unique, each budget's count and bytes are within its limits (invariants 5
+   and 8), and no account is charged by more transactions than its cap.
 3. `admit_evicts_lower`: every transaction an admission evicts, lane suffixes included, stands
    strictly below the newcomer.
 4. `admit_refusal_unchanged`: an admission that does not hold the newcomer changes nothing,
@@ -142,8 +142,9 @@ theorem lane_order {es : List Entry} {w : World} {a b : Entry} (ha : a ∈ es)
 def TxInv (c : Config) (ts : List Tx) : Prop :=
   (ts.map Tx.hash).Nodup ∧
   ts.Pairwise (fun a b => sameReplaySlot a b = false) ∧
-  ∀ v, (ts.filter (·.validity == v)).length ≤ c.maxCount v ∧
-    ((ts.filter (·.validity == v)).map Tx.poolSize).sum ≤ c.maxBytes v
+  (∀ v, (ts.filter (·.validity == v)).length ≤ c.maxCount v ∧
+    ((ts.filter (·.validity == v)).map Tx.poolSize).sum ≤ c.maxBytes v) ∧
+  ∀ a, (ts.filter (·.accounts.contains a)).length ≤ c.maxAccount
 
 def Inv (s : State) : Prop := TxInv s.config (s.pool.txs.map Entry.tx)
 
@@ -156,8 +157,34 @@ theorem sum_le_of_sublist {l₁ l₂ : List Nat} (h : l₁.Sublist l₂) : l₁.
 theorem TxInv.sublist {c : Config} {ts ts' : List Tx} (h : TxInv c ts) (hs : ts'.Sublist ts) :
     TxInv c ts' :=
   ⟨h.1.sublist (hs.map _), h.2.1.sublist hs, fun v =>
-    ⟨Nat.le_trans (hs.filter _).length_le (h.2.2 v).1,
-     Nat.le_trans (sum_le_of_sublist ((hs.filter _).map _)) (h.2.2 v).2⟩⟩
+    ⟨Nat.le_trans (hs.filter _).length_le (h.2.2.1 v).1,
+     Nat.le_trans (sum_le_of_sublist ((hs.filter _).map _)) (h.2.2.1 v).2⟩,
+   fun a => Nat.le_trans (hs.filter _).length_le (h.2.2.2 a)⟩
+
+theorem length_filter_le_of_imp {α : Type} {p q : α → Bool} :
+    ∀ (l : List α), (∀ y ∈ l, q y = true → p y = true) →
+      (l.filter q).length ≤ (l.filter p).length
+  | [], _ => by simp
+  | y :: l, h => by
+    have ih := length_filter_le_of_imp l (fun z hz => h z (List.mem_cons_of_mem _ hz))
+    have hy := h y (by simp)
+    simp only [List.filter_cons]
+    cases hq : q y <;> cases hp : p y <;> simp_all <;> omega
+
+theorem length_filter_lt_of_imp {α : Type} {p q : α → Bool} :
+    ∀ (l : List α), (∀ y ∈ l, q y = true → p y = true) → ∀ z ∈ l, p z = true → q z = false →
+      (l.filter q).length < (l.filter p).length
+  | [], _, _, hz, _, _ => by simp at hz
+  | y :: l, h, z, hz, hpz, hqz => by
+    have hle := length_filter_le_of_imp l (fun u hu => h u (List.mem_cons_of_mem _ hu))
+    have hy := h y (by simp)
+    simp only [List.filter_cons]
+    rcases List.mem_cons.mp hz with rfl | hz
+    · simp only [hpz, hqz]
+      simp
+      omega
+    · have ih := length_filter_lt_of_imp l (fun u hu => h u (List.mem_cons_of_mem _ hu)) z hz hpz hqz
+      cases hq : q y <;> cases hp : p y <;> simp_all <;> omega
 
 theorem pairwise_ne {α : Type} {R : α → α → Prop} {l : List α} (h : l.Pairwise R) {a b : α}
     (ha : a ∈ l) (hb : b ∈ l) (hab : a ≠ b) : R a b ∨ R b a := by
@@ -208,18 +235,169 @@ theorem Ctx.room_fits (x : Ctx) {vs : List Nat} (h : x.room = .ok vs) : x.fits v
   subst h
   exact x.makeRoom_fits (by assumption)
 
+theorem Ctx.pick_mem (x : Ctx) (l : List Entry) {v : Entry} (h : x.pick l = some v) : v ∈ l := by
+  suffices ∀ acc, l.foldl (fun acc e => match acc with
+      | none => some e
+      | some b => if x.better e b then some e else some b) acc = some v → acc = some v ∨ v ∈ l by
+    rcases this none h with h | h
+    · cases h
+    · exact h
+  clear h
+  induction l with
+  | nil => exact fun acc h => Or.inl h
+  | cons e rest ih =>
+    intro acc h
+    rw [List.foldl_cons] at h
+    rcases ih _ h with h | h
+    · cases acc with
+      | none => simp at h; subst h; simp
+      | some b =>
+        simp only at h
+        split at h
+        · simp at h; subst h; simp
+        · simp at h; subst h; exact Or.inl rfl
+    · exact Or.inr (List.mem_cons_of_mem _ h)
+
+/-- The transactions charging `a` that the victims `vs` leave in the pool. -/
+def Ctx.charging (x : Ctx) (a : Addr) (vs : List Nat) : List Entry :=
+  x.es.filter (fun e => e.tx.accounts.contains a && !x.freed vs e.hash)
+
+theorem Ctx.freed_mono (x : Ctx) {vs vs' : List Nat} (h : ∀ g ∈ vs, g ∈ vs') {k : Nat}
+    (hk : x.freed vs k = true) : x.freed vs' k = true := by
+  simp only [Ctx.freed, Bool.or_eq_true, List.contains_iff_mem] at hk ⊢
+  rcases hk with hk | hk
+  · exact Or.inl hk
+  · exact Or.inr (h _ hk)
+
+theorem Ctx.charging_mono (x : Ctx) (a : Addr) {vs vs' : List Nat} (h : ∀ g ∈ vs, g ∈ vs') :
+    (x.charging a vs').length ≤ (x.charging a vs).length := by
+  refine length_filter_le_of_imp _ (fun e _ he => ?_)
+  simp only [Bool.and_eq_true, Bool.not_eq_true'] at he ⊢
+  refine ⟨he.1, ?_⟩
+  cases hf : x.freed vs e.hash
+  · rfl
+  · rw [x.freed_mono h hf] at he
+    exact absurd he.2 (by simp)
+
+theorem Ctx.evict_mono (x : Ctx) (v : Entry) (vs : List Nat) : ∀ g ∈ vs, g ∈ x.evict v vs :=
+  fun _ hg => List.mem_append_left _ hg
+
+theorem Ctx.scan_mono (x : Ctx) :
+    ∀ (l : List Entry) (n : Nat) (vs vs' : List Nat), x.scan l n vs = .ok vs' → ∀ g ∈ vs, g ∈ vs'
+  | [], _, _, _, h => by simp [Ctx.scan] at h
+  | e :: rest, n, vs, vs', h => by
+    unfold Ctx.scan at h
+    split at h
+    · simp at h
+    split at h
+    · simp at h
+    split at h
+    · exact x.scan_mono rest _ _ _ h
+    dsimp only at h
+    split at h
+    · exact x.scan_mono rest _ _ _ h
+    split at h
+    · simp at h; subst h; exact x.evict_mono _ _
+    · exact fun g hg => x.scan_mono rest _ _ _ h g (x.evict_mono _ _ g hg)
+
+theorem Ctx.makeRoom_mono (x : Ctx) {vs vs' : List Nat} (h : x.makeRoom vs = .ok vs') :
+    ∀ g ∈ vs, g ∈ vs' := by
+  unfold Ctx.makeRoom at h
+  split at h
+  · simp at h; subst h; exact fun _ hg => hg
+  · exact x.scan_mono _ _ _ _ h
+
+/-- At each account it walks, the cap eviction leaves room for the newcomer: with fewer
+transactions charging an account than the cap, nothing is evicted for it, and at the cap it
+evicts a transaction charging it. -/
+theorem Ctx.capEvict_cap (x : Ctx)
+    (hcap : ∀ a, (x.es.filter (fun e => e.tx.accounts.contains a)).length ≤ x.c.maxAccount) :
+    ∀ (accts : List Addr) (vs vs' : List Nat), x.capEvict accts vs = .ok vs' →
+      (∀ g ∈ vs, g ∈ vs') ∧ ∀ a ∈ accts, (x.charging a vs').length + 1 ≤ x.c.maxAccount
+  | [], vs, vs', h => by
+    simp [Ctx.capEvict] at h; subst h; exact ⟨fun _ hg => hg, by simp⟩
+  | a :: rest, vs, vs', h => by
+    unfold Ctx.capEvict at h
+    dsimp only at h
+    split at h
+    · rename_i hlt
+      obtain ⟨hsub, hrest⟩ := x.capEvict_cap hcap rest _ _ h
+      refine ⟨hsub, fun b hb => ?_⟩
+      rcases List.mem_cons.mp hb with rfl | hb
+      · have := x.charging_mono b hsub
+        simp only [Ctx.charging] at this ⊢
+        omega
+      · exact hrest b hb
+    split at h
+    · simp at h
+    split at h
+    · simp at h
+    rename_i v hpick
+    have hv := x.pick_mem _ hpick
+    simp only [List.mem_filter, Bool.and_eq_true, Bool.not_eq_true'] at hv
+    obtain ⟨hsub, hrest⟩ := x.capEvict_cap hcap rest _ _ h
+    refine ⟨fun g hg => hsub g (x.evict_mono _ _ g hg), fun b hb => ?_⟩
+    rcases List.mem_cons.mp hb with rfl | hb
+    · have hvin : v.hash ∈ vs' := hsub _ (by
+        simp only [Ctx.evict, List.mem_append, List.mem_map, List.mem_filter, Bool.and_eq_true,
+          beq_iff_eq, decide_eq_true_eq, Bool.not_eq_true']
+        exact Or.inr ⟨v, ⟨hv.1.1, ⟨⟨rfl, Nat.le_refl _⟩, hv.1.2.2⟩⟩, rfl⟩)
+      have h1 : (x.charging b vs').length < (x.charging b vs).length := by
+        refine length_filter_lt_of_imp _ (fun e _ he => ?_) v hv.1.1 ?_ ?_
+        · simp only [Bool.and_eq_true, Bool.not_eq_true'] at he ⊢
+          refine ⟨he.1, ?_⟩
+          cases hf : x.freed vs e.hash
+          · rfl
+          · rw [x.freed_mono (fun g hg => hsub g (x.evict_mono _ _ g hg)) hf] at he
+            exact absurd he.2 (by simp)
+        · simp only [Bool.and_eq_true, Bool.not_eq_true']
+          exact ⟨hv.1.2.1, hv.1.2.2⟩
+        · simp [Ctx.freed, hvin]
+      have h2 : (x.charging b vs).length ≤
+          (x.es.filter (fun e => e.tx.accounts.contains b)).length :=
+        length_filter_le_of_imp _ (fun e _ he => by
+          simp only [Bool.and_eq_true] at he
+          exact he.1)
+      have := hcap b
+      omega
+    · exact hrest b hb
+
+/-- An admission leaves room under the cap of every account the newcomer charges. -/
+theorem Ctx.room_cap (x : Ctx) (hinv : TxInv x.c (x.es.map Entry.tx)) {vs : List Nat}
+    (h : x.room = .ok vs) : ∀ a ∈ x.t.accounts, (x.charging a vs).length + 1 ≤ x.c.maxAccount := by
+  have hcap : ∀ a, (x.es.filter (fun e => e.tx.accounts.contains a)).length ≤ x.c.maxAccount := by
+    intro a
+    have := hinv.2.2.2 a
+    rw [List.filter_map, List.length_map] at this
+    exact this
+  unfold Ctx.room at h
+  split at h
+  · simp at h
+  rename_i vs₀ hcapE
+  split at h
+  · simp at h
+  simp at h
+  subst h
+  obtain ⟨-, hroom⟩ := x.capEvict_cap hcap _ _ _ hcapE
+  intro a ha
+  have := x.charging_mono a (x.makeRoom_mono (by assumption))
+  have := hroom a ha
+  omega
+
 /-- What admission adds keeps the invariant: the newcomer's hash is new, the transaction holding
-its replay slot is removed, and its budget fits once the victims leave. -/
+its replay slot is removed, its budget fits once the victims leave, and so does the cap of every
+account it charges. -/
 theorem held_inv (x : Ctx) (vs : List Nat) (n : Nat) (h : TxInv x.c (x.es.map Entry.tx))
     (hnew : ∀ e ∈ x.es, ¬ (e.hash == x.t.hash) = true)
     (hrep : x.replaced = (x.es.find? (fun e => sameReplaySlot e.tx x.t)).map (fun e : Entry => e.hash))
-    (hfits : x.fits vs = true) :
+    (hfits : x.fits vs = true)
+    (hacct : ∀ a ∈ x.t.accounts, (x.charging a vs).length + 1 ≤ x.c.maxAccount) :
     TxInv x.c ((x.es.filter (fun e : Entry => !x.freed vs e.hash) ++ [(⟨x.t, n, false⟩ : Entry)]).map
       Entry.tx) := by
-  obtain ⟨hnodup, hpair, hbud⟩ := h
+  obtain ⟨hnodup, hpair, hbud, hcap⟩ := h
   have hsub : ((x.es.filter (fun e => !x.freed vs e.hash)).map Entry.tx).Sublist
       (x.es.map Entry.tx) := List.filter_sublist.map _
-  refine ⟨?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_⟩
   · rw [List.map_append, List.map_append, List.nodup_append]
     refine ⟨hnodup.sublist (hsub.map _), by simp, ?_⟩
     intro a ha b hb
@@ -281,6 +459,29 @@ theorem held_inv (x : Ctx) (vs : List Nat) (n : Nat) (h : TxInv x.c (x.es.map En
       rw [hnil, List.append_nil]
       exact ⟨Nat.le_trans (hsub.filter _).length_le (hbud v).1,
         Nat.le_trans (sum_le_of_sublist ((hsub.filter _).map _)) (hbud v).2⟩
+  · intro a
+    rw [List.map_append, List.filter_append, List.length_append, List.filter_map,
+      List.length_map, List.filter_filter]
+    have hleft : (x.es.filter (fun e => (e.tx.accounts.contains a && !x.freed vs e.hash))).length
+        = (x.charging a vs).length := rfl
+    by_cases ha : a ∈ x.t.accounts
+    · have := hacct a ha
+      have hn : ([(⟨x.t, n, false⟩ : Entry)].map Entry.tx).filter (·.accounts.contains a) = [x.t] := by
+        simp [ha]
+      rw [hn]
+      simp only [Function.comp_def, List.length_singleton] at hleft ⊢
+      omega
+    · have hn : ([(⟨x.t, n, false⟩ : Entry)].map Entry.tx).filter (·.accounts.contains a) = [] := by
+        simp [ha]
+      rw [hn]
+      have h1 : (x.charging a vs).length ≤ (x.es.filter (fun e => e.tx.accounts.contains a)).length :=
+        length_filter_le_of_imp _ (fun e _ he => by
+          simp only [Bool.and_eq_true] at he
+          exact he.1)
+      have h2 := hcap a
+      rw [List.filter_map, List.length_map] at h2
+      simp only [Function.comp_def, List.length_nil] at hleft h1 h2 ⊢
+      omega
 
 theorem admit_inv (c : Config) (w : World) (p : Pool) (t : Tx) (stale : Bool)
     (h : TxInv c (p.txs.map Entry.tx)) :
@@ -293,7 +494,7 @@ theorem admit_inv (c : Config) (w : World) (p : Pool) (t : Tx) (stale : Bool)
   repeat (first
     | exact h
     | exact held_inv (admitCtx c w p t) _ _ h (List.find?_eq_none.mp hnone) rfl
-        (Ctx.room_fits _ (by assumption))
+        (Ctx.room_fits _ (by assumption)) (Ctx.room_cap _ h (by assumption))
     | split
     | dsimp only)
 
@@ -348,16 +549,16 @@ theorem apply_inv (s : State) (i : Input) (h : Inv s) : Inv (s.apply i).1 := by
     exact h.sublist ((removeWhere_sublist _ _).map _)
   | resync w =>
     simp only [State.apply]
-    exact ⟨by simp, by simp, fun v => by simp⟩
+    exact ⟨by simp, by simp, fun v => by simp, fun a => by simp⟩
 
 /-- **One transaction per replay slot, budgets within limits.** From an empty pool, any sequence
 of admissions, blocks, rewinds, environments, false wakes, rejections and resyncs keeps every
-replay slot held at most once, hashes unique, and every budget within its count and byte
-limits. -/
+replay slot held at most once, hashes unique, every budget within its count and byte limits,
+and every account charged by at most `maxAccount` transactions. -/
 theorem run_inv (c : Config) (w : World) (inputs : List Input) :
     Inv (inputs.foldl (fun s i => (s.apply i).1) { config := c, world := w }) := by
   suffices ∀ s : State, Inv s → Inv (inputs.foldl (fun s i => (s.apply i).1) s) from
-    this _ ⟨by simp, by simp, fun v => by simp⟩
+    this _ ⟨by simp, by simp, fun v => by simp, fun a => by simp⟩
   induction inputs with
   | nil => exact fun _ h => h
   | cons i rest ih => exact fun s h => ih _ (apply_inv s i h)
@@ -377,29 +578,6 @@ theorem Ctx.good_evict (x : Ctx) {v : Entry} {vs : List Nat} (hv : v ∈ x.es)
   · simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hcond
     exact ⟨u, hu, rfl,
       Standing.lt_of_below_of_lt (standing_below hv hcond.1.1.symm hcond.1.2) hlt⟩
-
-theorem Ctx.pick_mem (x : Ctx) (l : List Entry) {v : Entry} (h : x.pick l = some v) : v ∈ l := by
-  suffices ∀ acc, l.foldl (fun acc e => match acc with
-      | none => some e
-      | some b => if x.better e b then some e else some b) acc = some v → acc = some v ∨ v ∈ l by
-    rcases this none h with h | h
-    · cases h
-    · exact h
-  clear h
-  induction l with
-  | nil => exact fun acc h => Or.inl h
-  | cons e rest ih =>
-    intro acc h
-    rw [List.foldl_cons] at h
-    rcases ih _ h with h | h
-    · cases acc with
-      | none => simp at h; subst h; simp
-      | some b =>
-        simp only at h
-        split at h
-        · simp at h; subst h; simp
-        · simp at h; subst h; exact Or.inl rfl
-    · exact Or.inr (List.mem_cons_of_mem _ h)
 
 theorem Ctx.capEvict_good (x : Ctx) :
     ∀ (accts : List Addr) (vs vs' : List Nat), x.Good vs → x.capEvict accts vs = .ok vs' →
