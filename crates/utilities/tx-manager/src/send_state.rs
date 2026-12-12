@@ -4,7 +4,10 @@
 //! loop. All mutable fields use a [`std::sync::Mutex`] since critical sections
 //! are CPU-bound with no `.await` points.
 
-use std::{sync::Mutex, time::Duration};
+use std::{
+    sync::{Mutex, MutexGuard, PoisonError},
+    time::Duration,
+};
 
 use alloy_primitives::B256;
 
@@ -28,7 +31,6 @@ struct SendStateInner {
     nonce_too_low_count: u64,
     bump_count: u64,
     mempool_deadline: Option<Duration>,
-    assigned_nonce: Option<u64>,
 }
 
 impl SendState {
@@ -51,10 +53,14 @@ impl SendState {
                 nonce_too_low_count: 0,
                 bump_count: 0,
                 mempool_deadline: None,
-                assigned_nonce: None,
             }),
             safe_abort_nonce_too_low_count,
         })
+    }
+
+    /// Locks interior state, recovering from poison so `Drop` paths cannot double-panic.
+    fn lock_inner(&self) -> MutexGuard<'_, SendStateInner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Processes a send error, updating internal state accordingly.
@@ -63,7 +69,7 @@ impl SendState {
     /// - Other errors leave state unchanged and are handled by the send loop.
     pub fn process_send_error(&self, err: &TxManagerError) {
         if matches!(err, TxManagerError::NonceTooLow) {
-            let mut inner = self.inner.lock().expect("SendState mutex poisoned");
+            let mut inner = self.lock_inner();
             inner.nonce_too_low_count += 1;
         }
     }
@@ -71,7 +77,7 @@ impl SendState {
     /// Records that a transaction with the given hash has been observed
     /// onchain.
     pub fn tx_mined(&self, tx_hash: B256) {
-        let mut inner = self.inner.lock().expect("SendState mutex poisoned");
+        let mut inner = self.lock_inner();
         if !inner.mined_txs.contains(&tx_hash) {
             inner.mined_txs.push(tx_hash);
         }
@@ -85,7 +91,7 @@ impl SendState {
     /// aborts after a reorg removes all confirmations while ignoring no-op
     /// removals of hashes that were never tracked.
     pub fn tx_not_mined(&self, tx_hash: B256) {
-        let mut inner = self.inner.lock().expect("SendState mutex poisoned");
+        let mut inner = self.lock_inner();
         if let Some(idx) = inner.mined_txs.iter().position(|h| *h == tx_hash) {
             inner.mined_txs.swap_remove(idx);
             if inner.mined_txs.is_empty() {
@@ -112,7 +118,7 @@ impl SendState {
     /// 5. Otherwise, returns `None`.
     #[must_use]
     pub fn critical_error_at(&self, now: Duration) -> Option<TxManagerError> {
-        let inner = self.inner.lock().expect("SendState mutex poisoned");
+        let inner = self.lock_inner();
 
         if !inner.mined_txs.is_empty() {
             return None;
@@ -136,7 +142,7 @@ impl SendState {
     /// Returns `true` when there are mined transactions awaiting confirmation.
     #[must_use]
     pub fn is_waiting_for_confirmation(&self) -> bool {
-        let inner = self.inner.lock().expect("SendState mutex poisoned");
+        let inner = self.lock_inner();
         !inner.mined_txs.is_empty()
     }
 
@@ -144,14 +150,14 @@ impl SendState {
     /// already knew it, or its publish got no answer
     /// ([`TxManagerError::NoAnswer`]).
     pub fn record_publish(&self) {
-        let mut inner = self.inner.lock().expect("SendState mutex poisoned");
+        let mut inner = self.lock_inner();
         inner.has_published = true;
     }
 
     /// Records that a fee bump was performed, incrementing the bump counter
     /// and returning the new count.
     pub fn record_fee_bump(&self) -> u64 {
-        let mut inner = self.inner.lock().expect("SendState mutex poisoned");
+        let mut inner = self.lock_inner();
         inner.bump_count += 1;
         inner.bump_count
     }
@@ -162,7 +168,7 @@ impl SendState {
     /// not a relative timeout duration. Callers should pass `runtime.now() +
     /// timeout`.
     pub fn set_runtime_mempool_deadline(&self, absolute_deadline: Duration) {
-        let mut inner = self.inner.lock().expect("SendState mutex poisoned");
+        let mut inner = self.lock_inner();
         inner.mempool_deadline = Some(absolute_deadline);
     }
 
@@ -170,21 +176,8 @@ impl SendState {
     /// [`record_publish`](Self::record_publish).
     #[must_use]
     pub fn has_published(&self) -> bool {
-        let inner = self.inner.lock().expect("SendState mutex poisoned");
+        let inner = self.lock_inner();
         inner.has_published
-    }
-
-    /// Records the nonce assigned to this send after signing.
-    pub fn record_assigned_nonce(&self, nonce: u64) {
-        let mut inner = self.inner.lock().expect("SendState mutex poisoned");
-        inner.assigned_nonce = Some(nonce);
-    }
-
-    /// Returns the nonce assigned after signing, if preparation succeeded.
-    #[must_use]
-    pub fn assigned_nonce(&self) -> Option<u64> {
-        let inner = self.inner.lock().expect("SendState mutex poisoned");
-        inner.assigned_nonce
     }
 }
 
