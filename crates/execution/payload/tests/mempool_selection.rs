@@ -14,13 +14,24 @@
 //! conditions read the block's state as the full state does, that a lane comes out in nonce order
 //! with every transaction before a woken one popped first, and that `explains_evm_failure` marks
 //! every funds or nonce failure an earlier write of the block caused as explained, and no other.
-//! Transactions submitted after the view are never woken.
+//! Transactions submitted after the view are never woken. Each case draws the block's base fee
+//! from two values, so woken standings cross from the cap band of the rank to the tip band.
+//!
+//! The same cases, run by `selection_matches_lean_model`, also drive the Lean model of the
+//! selection in `lean/mempool` (`Mempool/Selection.lean`), the one its proofs are about, as a
+//! process that reads one JSON message per line. It gets the view, the base fee and the actor's
+//! wake records, those set after the view included, then every write, skip and pop, and every
+//! `explains_evm_failure` and `conditions_hold` question the selection gets, and the test
+//! compares each answer. That test is ignored by default because it needs the model built: run
+//! `lean/mempool/check.sh`.
 
 use std::{
     cmp::Reverse,
     collections::{HashMap, HashSet, VecDeque},
     convert::Infallible,
+    io::{BufRead, BufReader, Write},
     num::NonZeroUsize,
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::{Arc, OnceLock},
 };
 
@@ -35,8 +46,8 @@ use base_common_evm::{BaseTransactionError, BaseUpgrade, L1BlockInfo};
 use base_common_l1_fees::L1FeeParams;
 use base_execution_payload_builder::MempoolSelection;
 use base_mempool::{
-    AccountState, Block, BudgetLimits, Changes, Condition, Conditional, Config, Env, Key, LaneKey,
-    Op, Standing, Status, StorageSlot,
+    AccountState, Block, BudgetLimits, Changes, Condition, Conditional, Config, Env, Field, Key,
+    LaneKey, Op, Standing, Status, StorageSlot, Test,
 };
 use base_mempool_actor::{
     BuildAttributes, ChainBlock, ChainSource, Mempool, MempoolConfig, Threads, Verdict,
@@ -51,15 +62,19 @@ use revm::{
     },
     state::{Account, AccountInfo, Bytecode, EvmState, EvmStorageSlot},
 };
+use serde_json::{Value, json};
 
 const CHAIN_ID: u64 = 8453;
 const SENDERS: usize = 4;
 /// The sender whose lane may arrive after the view: the selection must never wake it.
 const LATE: usize = SENDERS - 1;
 const NONCES: u64 = 3;
-/// Tip cap and fee cap of each signed version of a nonce, all above [`BASE_FEE`].
+/// Tip cap and fee cap of each signed version of a nonce, all above every base fee in
+/// [`BASE_FEES`].
 const FEES: [(u128, u128); 3] = [(2, 40), (7, 15), (12, 30)];
-const BASE_FEE: u64 = 10;
+/// The base fees a block may have. A rank is the tip, or the fee cap less the base fee when that
+/// is lower: at 10 the version `(7, 15)` ranks by its fee cap, at 4 by its tip.
+const BASE_FEES: [u64; 2] = [10, 4];
 const GAS: u64 = 21_000;
 const GAS_LIMIT: u64 = 30_000_000;
 const UPGRADE: BaseUpgrade = BaseUpgrade::Isthmus;
@@ -239,7 +254,7 @@ impl ChainSource for TestChain {
     }
 }
 
-fn start(world: World) -> (Mempool, Threads) {
+fn start(world: World, base_fee: u64) -> (Mempool, Threads) {
     let fees = L1FeeParams {
         l1_base_fee: U256::ZERO,
         l1_fee_overhead: None,
@@ -256,7 +271,7 @@ fn start(world: World) -> (Mempool, Threads) {
     let env = Env {
         number: 1,
         timestamp_ms: TIMESTAMP_MS,
-        base_fee: BASE_FEE,
+        base_fee,
         prices: head.prices(),
         rules: UPGRADE as u64,
     };
@@ -308,6 +323,8 @@ struct Case {
     order: Vec<usize>,
     /// Whether [`LATE`]'s lane arrives after the view.
     late: bool,
+    /// The block's base fee, one of [`BASE_FEES`].
+    base_fee: u64,
     system_writes: Vec<(usize, u64)>,
     steps: Vec<StepSpec>,
 }
@@ -355,6 +372,7 @@ fn case() -> impl Strategy<Value = Case> {
         prop::collection::vec(prop::collection::vec(tx_spec(), 0..=NONCES as usize), SENDERS),
         prop::collection::vec(0usize..SENDERS, SENDERS * NONCES as usize),
         any::<bool>(),
+        prop::sample::select(BASE_FEES.to_vec()),
         writes(),
         prop::collection::vec(step(), 0..24),
     )
@@ -366,6 +384,7 @@ fn case() -> impl Strategy<Value = Case> {
                 lanes,
                 order,
                 late,
+                base_fee,
                 system_writes,
                 steps,
             )| {
@@ -376,6 +395,7 @@ fn case() -> impl Strategy<Value = Case> {
                     lanes,
                     order,
                     late,
+                    base_fee,
                     system_writes,
                     steps,
                 }
@@ -387,6 +407,10 @@ fn case() -> impl Strategy<Value = Case> {
 #[derive(Debug, Clone)]
 struct Tx {
     hash: TxHash,
+    /// Its number for the Lean model: its arrival in the pool.
+    id: u64,
+    /// Least tip cap and fee cap over its lane prefix, and its arrival (`Terms`).
+    terms: (u128, u128, u64),
     lane: LaneKey,
     nonce: u64,
     standing: Standing,
@@ -407,12 +431,16 @@ struct Oracle {
     consumed: HashSet<TxHash>,
     woken: Vec<Tx>,
     skipped: HashSet<LaneKey>,
+    /// Every write since the last drain, with the value it moved its key from: the calls of
+    /// `MempoolSelection::wake` its writes make, which the Lean model gets.
+    writes: Vec<(Key, U256, U256)>,
 }
 
 impl Oracle {
     /// A write to `key`: what it wakes, by a rescan of every wakeable transaction.
     fn write(&mut self, key: Key, new: U256) {
         let old = self.world.get(key);
+        self.writes.push((key, old, new));
         if old == new {
             return;
         }
@@ -464,6 +492,114 @@ impl Oracle {
     }
 }
 
+/// The Lean model, as a child process answering one line per message.
+struct Lean {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl Lean {
+    fn spawn() -> Self {
+        let path = std::env::var("MEMPOOL_LEAN_MODEL")
+            .expect("MEMPOOL_LEAN_MODEL must name the built model (lean/mempool/check.sh sets it)");
+        let mut child = Command::new(path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("start the Lean model");
+        let stdin = child.stdin.take().unwrap();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        Self { child, stdin, stdout }
+    }
+
+    fn send(&mut self, input: &Value) -> Value {
+        writeln!(self.stdin, "{input}").unwrap();
+        self.stdin.flush().unwrap();
+        let mut line = String::new();
+        self.stdout.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap_or_else(|_| panic!("model answered {line:?} to {input}"))
+    }
+
+    /// Hands over the writes the oracle logged, each as one wake call.
+    fn wake(&mut self, oracle: &mut Oracle) {
+        for (key, old, new) in oracle.writes.drain(..) {
+            self.send(&json!({
+                "msg": "wake",
+                "key": lean_key(key),
+                "old": old.to_string(),
+                "new": new.to_string(),
+            }));
+        }
+    }
+}
+
+impl Drop for Lean {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// An account's number for the Lean model.
+fn lean_address(address: Address) -> u64 {
+    match address {
+        TARGET => 10,
+        DOOMED => 11,
+        CONTRACT => 12,
+        address if address == Predeploys::L1_BLOCK_INFO => 13,
+        address => {
+            1 + (0..SENDERS).find(|&index| sender(index) == address).expect("a known account")
+                as u64
+        }
+    }
+}
+
+/// A storage slot's number for the Lean model, which names it alone.
+fn lean_slot(slot: StorageSlot) -> u64 {
+    let index = |slots: &[U256]| slots.iter().position(|held| *held == slot.slot).unwrap() as u64;
+    match slot.address {
+        CONTRACT => 100 + slot.slot.to::<u64>(),
+        DOOMED => 200 + slot.slot.to::<u64>(),
+        address if address == Predeploys::L1_BLOCK_INFO => {
+            if slot.slot == L1_OTHER_SLOT {
+                310
+            } else {
+                300 + index(&L1_FEE_SLOTS)
+            }
+        }
+        address => panic!("no storage of {address} is read or written"),
+    }
+}
+
+fn lean_key(key: Key) -> String {
+    match key {
+        Key::Balance(address) => format!("balance:{}", lean_address(address)),
+        Key::Nonce(address) => format!("nonce:{}", lean_address(address)),
+        Key::Storage(slot) => format!("storage:{}", lean_slot(slot)),
+        key => panic!("no write moves {key:?}"),
+    }
+}
+
+fn lean_lane(lane: LaneKey) -> u64 {
+    match lane {
+        LaneKey::Nonce(address) => lean_address(address),
+        lane => panic!("every lane is an account's nonces, not {lane:?}"),
+    }
+}
+
+/// A condition for the Lean model: every predicate reads its whole value.
+fn lean_condition(condition: Condition) -> Value {
+    assert_eq!(condition.field, Field::FULL);
+    let (test, value) = match condition.test {
+        Test::Below(value) => ("below", value),
+        Test::NotBelow(value) => ("not_below", value),
+        Test::Equal(value) => ("equal", value),
+        Test::NotEqual(value) => ("not_equal", value),
+    };
+    json!({ "key": lean_key(condition.key), "test": test, "value": value.to_string() })
+}
+
 /// The failure an EVM reports, by kind.
 fn failure(kind: usize) -> BaseTransactionError {
     match kind {
@@ -512,8 +648,9 @@ fn group(world: &World, writes: &[(usize, u64)]) -> HashMap<Address, AccountWrit
     accounts
 }
 
-/// Runs one case: the selection and the oracle, side by side.
-fn run(case: Case) -> Result<(), TestCaseError> {
+/// Runs one case: the selection and the oracle, side by side, and the Lean model with them when
+/// there is one.
+fn run(case: Case, mut lean: Option<Lean>) -> Result<(), TestCaseError> {
     let mut parent = World::default();
     for (slot, value) in case.storage.iter().enumerate() {
         parent.0.insert(write_key(slot), U256::from(*value));
@@ -523,7 +660,7 @@ fn run(case: Case) -> Result<(), TestCaseError> {
     for index in 0..SENDERS {
         parent.0.insert(Key::Balance(sender(index)), U256::from(SENDER_BALANCE));
     }
-    let (mempool, threads) = start(parent.clone());
+    let (mempool, threads) = start(parent.clone(), case.base_fee);
     let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
 
     // Submissions, in an order that interleaves lanes and keeps each lane in nonce order.
@@ -570,9 +707,15 @@ fn run(case: Case) -> Result<(), TestCaseError> {
     }
 
     // The oracle's own reading of the parent: every pooled transaction's conditions, standing,
-    // readiness, and the condition a wakeable one waits on.
+    // readiness, and the condition a wakeable one waits on. Those of the late lane arrived after
+    // the others, in nonce order.
+    let late: Vec<(usize, u64)> = if case.late {
+        (0..case.lanes[LATE].len() as u64).map(|nonce| (LATE, nonce)).collect()
+    } else {
+        Vec::new()
+    };
     let mut txs: HashMap<(usize, u64), Tx> = HashMap::new();
-    for (arrival, &(index, nonce)) in arrivals.iter().enumerate() {
+    for (arrival, &(index, nonce)) in arrivals.iter().chain(&late).enumerate() {
         let hash =
             alloy_primitives::keccak256(raw(index, nonce, case.lanes[index][nonce as usize].fee));
         let record = mempool.get(&hash).expect("a held transaction is pooled");
@@ -583,20 +726,33 @@ fn run(case: Case) -> Result<(), TestCaseError> {
         let arrival = arrival as u64;
         let standing = Standing {
             ready: true,
-            rank: (tip as i128).min(cap as i128 - i128::from(BASE_FEE)),
+            rank: (tip as i128).min(cap as i128 - i128::from(case.base_fee)),
             arrival: Reverse(arrival),
             nonce: Reverse(nonce),
         };
         let conditions: Vec<(usize, Condition)> = record.tx.predicate_conditions().collect();
         txs.insert(
             (index, nonce),
-            Tx { hash, lane: LaneKey::Nonce(sender(index)), nonce, standing, conditions },
+            Tx {
+                hash,
+                id: arrival,
+                terms: (tip, cap, arrival),
+                lane: LaneKey::Nonce(sender(index)),
+                nonce,
+                standing,
+                conditions,
+            },
         );
     }
     let mut ready_at_parent: HashSet<TxHash> = HashSet::new();
     let mut wakeable = Vec::new();
-    for index in (0..SENDERS).filter(|&index| early(index)) {
+    // The late lane's wake record, set after the view: no write may wake it.
+    let mut late_wakeable = Vec::new();
+    for index in 0..SENDERS {
         for nonce in 0..case.lanes[index].len() as u64 {
+            if !txs.contains_key(&(index, nonce)) {
+                break;
+            }
             let tx = &txs[&(index, nonce)];
             let unmet: Vec<Condition> = tx
                 .conditions
@@ -612,13 +768,19 @@ fn run(case: Case) -> Result<(), TestCaseError> {
                 .map(|(_, condition)| *condition)
                 .collect();
             if unmet.is_empty() {
-                ready_at_parent.insert(tx.hash);
+                if early(index) {
+                    ready_at_parent.insert(tx.hash);
+                }
                 prop_assert_eq!(mempool.get(&tx.hash).unwrap().status, Status::Ready);
                 continue;
             }
             prop_assert_eq!(mempool.get(&tx.hash).unwrap().status, Status::Parked);
             if unmet.iter().all(|condition| condition.key.is_state()) {
-                wakeable.push((tx.clone(), unmet[0]));
+                if early(index) {
+                    wakeable.push((tx.clone(), unmet[0]));
+                } else {
+                    late_wakeable.push((tx.clone(), unmet[0]));
+                }
             }
             break;
         }
@@ -642,8 +804,54 @@ fn run(case: Case) -> Result<(), TestCaseError> {
         consumed: HashSet::new(),
         woken: Vec::new(),
         skipped: HashSet::new(),
+        writes: Vec::new(),
     };
-    let mut selection = MempoolSelection::new(&mempool, view, BASE_FEE);
+    let by_id: HashMap<u64, Tx> = txs.values().map(|tx| (tx.id, tx.clone())).collect();
+    if let Some(lean) = &mut lean {
+        let ready: Vec<Value> = oracle
+            .ready
+            .iter()
+            .map(|tx| {
+                json!({
+                    "hash": tx.id,
+                    "lane": lean_lane(tx.lane),
+                    "nonce": tx.nonce,
+                    "rank": tx.standing.rank.to_string(),
+                    "arrival": tx.standing.arrival.0,
+                })
+            })
+            .collect();
+        let record = |(tx, waits_on): &(Tx, Condition), set_seq: u64| {
+            let mut record = lean_condition(*waits_on);
+            record["hash"] = json!(tx.id);
+            record["lane"] = json!(lean_lane(tx.lane));
+            record["nonce"] = json!(tx.nonce);
+            record["tip"] = json!(tx.terms.0.to_string());
+            record["cap"] = json!(tx.terms.1.to_string());
+            record["arrival"] = json!(tx.terms.2);
+            record["set_seq"] = json!(set_seq);
+            record
+        };
+        let records: Vec<Value> = oracle
+            .wakeable
+            .iter()
+            .map(|wakeable| record(wakeable, view.seq))
+            .chain(late_wakeable.iter().map(|wakeable| record(wakeable, view.seq + 1)))
+            .collect();
+        let l1_slots: Vec<u64> = L1_FEE_SLOTS
+            .iter()
+            .map(|slot| lean_slot(StorageSlot { address: Predeploys::L1_BLOCK_INFO, slot: *slot }))
+            .collect();
+        lean.send(&json!({
+            "op": "selection",
+            "base_fee": case.base_fee,
+            "seq": view.seq,
+            "l1_slots": l1_slots,
+            "ready": ready,
+            "records": records,
+        }));
+    }
+    let mut selection = MempoolSelection::new(&mempool, view, case.base_fee);
 
     // The system calls and deposits, before the pool transactions.
     let mut transitions = TransitionState::default();
@@ -679,12 +887,33 @@ fn run(case: Case) -> Result<(), TestCaseError> {
         }
     }
     selection.wake_by_transitions(&transitions);
+    if let Some(lean) = &mut lean {
+        lean.wake(&mut oracle);
+    }
 
     let mut steps = case.steps.iter();
     let mut popped: HashMap<LaneKey, Vec<u64>> = HashMap::new();
     loop {
         let expected = oracle.pop();
         let actual = selection.pop();
+        if let Some(lean) = &mut lean {
+            let popped = &lean.send(&json!({ "msg": "pop" }))["pop"];
+            let model = (!popped.is_null()).then(|| {
+                let tx = &by_id[&popped[0].as_u64().unwrap()];
+                let rank: i128 = popped[2].as_str().unwrap().parse().unwrap();
+                let standing = Standing {
+                    ready: true,
+                    rank,
+                    arrival: Reverse(popped[3].as_u64().unwrap()),
+                    nonce: Reverse(popped[4].as_u64().unwrap()),
+                };
+                (tx.hash, popped[1].as_bool().unwrap(), standing)
+            });
+            let real = actual
+                .as_ref()
+                .map(|candidate| (candidate.tx.hash(), candidate.is_woken(), candidate.standing));
+            prop_assert_eq!(real, model, "the selection and the Lean model popped apart");
+        }
         let (tx, woken) = match (expected, actual) {
             (None, None) => break,
             (Some((tx, woken)), Some(candidate)) => {
@@ -692,13 +921,37 @@ fn run(case: Case) -> Result<(), TestCaseError> {
                 prop_assert_eq!(candidate.standing, tx.standing);
                 prop_assert_eq!(candidate.lane, tx.lane);
                 prop_assert_eq!(candidate.is_woken(), woken);
+                let conditions: Vec<(Condition, bool)> =
+                    candidate.tx.state_conditions(candidate.unmet).collect();
                 let holds = selection
-                    .conditions_hold(
-                        candidate.tx.state_conditions(candidate.unmet),
-                        &mut oracle.world.clone(),
-                    )
+                    .conditions_hold(conditions.iter().copied(), &mut oracle.world.clone())
                     .unwrap();
                 prop_assert_eq!(holds, oracle.conditions_hold(&tx), "conditions of {}", tx.hash);
+                if let Some(lean) = &mut lean {
+                    let model: Vec<Value> = conditions
+                        .iter()
+                        .map(|(condition, at_parent)| {
+                            let mut model = lean_condition(*condition);
+                            model["at_parent"] = json!(at_parent);
+                            model
+                        })
+                        .collect();
+                    let values: Vec<Value> = conditions
+                        .iter()
+                        .map(|(condition, _)| {
+                            json!([
+                                lean_key(condition.key),
+                                oracle.world.get(condition.key).to_string()
+                            ])
+                        })
+                        .collect();
+                    let answer = lean.send(&json!({
+                        "msg": "holds",
+                        "conditions": model,
+                        "values": values,
+                    }));
+                    prop_assert_eq!(answer["holds"].as_bool(), Some(holds), "conditions in Lean");
+                }
                 (tx, woken)
             }
             (expected, actual) => {
@@ -720,8 +973,7 @@ fn run(case: Case) -> Result<(), TestCaseError> {
         lane.push(tx.nonce);
 
         if !oracle.conditions_hold(&tx) {
-            selection.skip(tx.lane);
-            oracle.skipped.insert(tx.lane);
+            skip(&mut selection, &mut oracle, lean.as_mut(), tx.lane);
             continue;
         }
         let Some(step) = steps.next() else { continue };
@@ -731,6 +983,15 @@ fn run(case: Case) -> Result<(), TestCaseError> {
             let error = failure(kind);
             let explained =
                 selection.explains_evm_failure(&error as &dyn InvalidTxError, sender, payer);
+            if let Some(lean) = &mut lean {
+                let answer = lean.send(&json!({
+                    "msg": "explains",
+                    "kind": kind.min(2),
+                    "sender": lean_address(sender),
+                    "payer": lean_address(payer),
+                }));
+                prop_assert_eq!(answer["explains"].as_bool(), Some(explained), "{} in Lean", error);
+            }
             let l1 = |world: &dyn Fn(Key) -> bool| {
                 L1_FEE_SLOTS.iter().any(|slot| {
                     world(Key::Storage(StorageSlot {
@@ -760,8 +1021,7 @@ fn run(case: Case) -> Result<(), TestCaseError> {
             prop_assert_eq!(explained, wrote, "{} explained", error);
         }
         if step.fails {
-            selection.skip(tx.lane);
-            oracle.skipped.insert(tx.lane);
+            skip(&mut selection, &mut oracle, lean.as_mut(), tx.lane);
             continue;
         }
 
@@ -813,6 +1073,9 @@ fn run(case: Case) -> Result<(), TestCaseError> {
         for (key, value) in wrote {
             oracle.write(key, value);
         }
+        if let Some(lean) = &mut lean {
+            lean.wake(&mut oracle);
+        }
     }
 
     // Nothing that arrived after the view was woken: the oracle never wakes it, and every pop
@@ -823,12 +1086,32 @@ fn run(case: Case) -> Result<(), TestCaseError> {
     Ok(())
 }
 
+/// Leaves `lane` out of the block, in the selection, the oracle and the Lean model.
+fn skip(
+    selection: &mut MempoolSelection<'_>,
+    oracle: &mut Oracle,
+    lean: Option<&mut Lean>,
+    lane: LaneKey,
+) {
+    selection.skip(lane);
+    oracle.skipped.insert(lane);
+    if let Some(lean) = lean {
+        lean.send(&json!({ "msg": "skip", "lane": lean_lane(lane) }));
+    }
+}
+
 proptest! {
     // 256 cases, or `PROPTEST_CASES`.
     #![proptest_config(ProptestConfig::default())]
 
     #[test]
     fn selection_matches_full_state_oracle(case in case()) {
-        run(case)?;
+        run(case, None)?;
+    }
+
+    #[test]
+    #[ignore = "needs the Lean model: run lean/mempool/check.sh"]
+    fn selection_matches_lean_model(case in case()) {
+        run(case, Some(Lean::spawn()))?;
     }
 }

@@ -80,11 +80,18 @@ head the pool left, builds and reports. After each step it compares verdicts, bu
 wakes of the last view, the read table (`get`, `by_sender`, `page`, `len`, `head`), and the
 actor's own audit. The same file pins what the model leaves out: a check made stale by a moving
 head, a check that panics, and a node that panics serving state, which stops the pool.
+`crates/execution/payload/tests/mempool_selection.rs` runs its oracle cases through the
+selection model too (`selection_matches_lean_model`): the model gets the view, the block's base
+fee (one of two, on either side of a fee cap band), and the actor's wake records, those of a
+lane submitted after the view included, set past the view's sequence. Then it gets every write,
+skip and pop, and every `explains_evm_failure` and `conditions_hold` question, and the test
+compares each answer with the real selection's.
 
 ## Mutants
 
-`mutants-pool.sh` (30 mutants of `Mempool/Pool.lean`) and `mutants-actor.sh` (6 mutants of
-`Mempool/Actor.lean`) each change one rule of a model. A `test` mutant must be told apart from
+`mutants-pool.sh` (30 mutants of `Mempool/Pool.lean`), `mutants-actor.sh` (6 mutants of
+`Mempool/Actor.lean`) and `mutants-selection.sh` (5 mutants of `Mempool/Selection.lean`) each
+change one rule of a model. A `test` mutant must be told apart from
 the Rust code by the random cases of its differential test, a `proof` mutant must break a
 proof, and a `both` mutant must do both, so the reach of the tests and of the proofs stays
 measured. `mutants-lib.sh` builds each Rust test binary once, gives each mutant its own copy of
@@ -105,7 +112,8 @@ their own, with no model:
   after its earlier lane members, skipped lanes, accounts created and destroyed in one
   transaction, keys moved back and forth, wakes never served past the view's sequence, and that
   `explains_evm_failure` explains every funds or nonce failure an earlier write of the block
-  caused and nothing else.
+  caused and nothing else, at two base fees. The same cases also drive the selection model,
+  above.
 - `crates/execution/mempool-check/tests/evm_agreement.rs` runs the check and the real Base EVM
   (the builder's block executor) on random signed transactions of every poolable type over
   random states. A transaction the check accepts and that is Ready in the next block is never
@@ -122,8 +130,9 @@ their own, with no model:
 ## Running it
 
 `./check.sh` builds everything, rejects `sorry` and non-standard axioms, replays the proofs of
-all 14 modules with `leanchecker`, runs both differential tests, and runs both mutant scripts.
-It needs `lake` (via elan) and `cargo`, and takes about three and a half minutes on a 10-core
+all 14 modules with `leanchecker`, runs the three differential tests, and runs the three mutant
+scripts.
+It needs `lake` (via elan) and `cargo`, and takes about four and a half minutes on a 10-core
 laptop once the Rust tests are built. The CI job `.depot/workflows/lean-mempool.yml` runs it,
 then the three property tests above, on every change to the pool, the actor, the check, the
 builder's selection, the EVM, the models, the manifests or the toolchain.
