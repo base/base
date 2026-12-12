@@ -1,4 +1,5 @@
 //! Contains Base transaction parts.
+use alloy_primitives::Address;
 pub use base_common_consensus::BASE_TX_TYPE_ID as BASE_TRANSACTION_TYPE;
 use base_common_consensus::TxBaseSigned;
 
@@ -63,6 +64,14 @@ pub struct TxBaseTransactionParts {
     /// [`TxBaseExecutionMode::Verified`], so block execution and txpool
     /// admission never reach the unverified path.
     pub mode: TxBaseExecutionMode,
+    /// Payer published to the `TxContext` precompile when an RPC simulation
+    /// runs an open payer transaction whose payer has not signed yet.
+    ///
+    /// The RPC layer sets a fresh random address for each request so nobody
+    /// can place state at it in advance. Simulation fails when it needs this
+    /// stand-in and none is set; verified execution ignores it.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub unsigned_open_payer: Option<Address>,
 }
 
 impl TxBaseTransactionParts {
@@ -71,6 +80,6 @@ impl TxBaseTransactionParts {
     /// parts through the consensus-tx conversion and then sets
     /// [`TxBaseExecutionMode::Simulate`] on the result.
     pub const fn new(signed: TxBaseSigned) -> Self {
-        Self { signed, mode: TxBaseExecutionMode::Verified }
+        Self { signed, mode: TxBaseExecutionMode::Verified, unsigned_open_payer: None }
     }
 }
