@@ -1,6 +1,6 @@
 //! Configuration types and validation for the proposer.
 
-use std::{net::SocketAddr, time::Duration};
+use std::{net::SocketAddr, num::NonZeroUsize, time::Duration};
 
 use alloy_primitives::Address;
 use base_cli_utils::{LogConfig, MetricsConfig};
@@ -52,7 +52,7 @@ pub struct ProposerConfig {
     /// `None` when running in dry-run mode.
     pub tx_manager: Option<base_tx_manager::TxManagerConfig>,
     /// Maximum number of concurrent RPC calls during the recovery scan.
-    pub recovery_scan_concurrency: usize,
+    pub recovery_scan_concurrency: NonZeroUsize,
 }
 
 impl ProposerConfig {
@@ -151,7 +151,7 @@ impl ProposerConfig {
             ),
             signing,
             tx_manager,
-            recovery_scan_concurrency: proposer.recovery_scan_concurrency.get(),
+            recovery_scan_concurrency: proposer.recovery_scan_concurrency,
         })
     }
 }
@@ -206,7 +206,7 @@ mod tests {
         assert!(!config.dry_run);
         assert_eq!(config.game_type, 1);
         assert_eq!(config.retry.max_attempts, Some(7));
-        assert_eq!(config.recovery_scan_concurrency, 4);
+        assert_eq!(config.recovery_scan_concurrency.get(), 4);
         assert_eq!(config.admin_addr.unwrap().port(), 8545);
         assert!(matches!(config.signing, Some(base_tx_manager::SignerConfig::Local { .. })));
         assert!(config.tx_manager.is_some());

@@ -523,7 +523,10 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::{num::NonZeroU64, sync::Arc};
+    use std::{
+        num::{NonZeroU64, NonZeroUsize},
+        sync::Arc,
+    };
 
     use alloy_primitives::{Address, B256};
     use base_proof_contracts::{
@@ -594,7 +597,7 @@ mod tests {
             factory_client,
             verifier_client,
             Arc::clone(&intervals),
-            &DriverConfig { recovery_scan_concurrency: 1, ..Default::default() },
+            &DriverConfig { recovery_scan_concurrency: NonZeroUsize::MIN, ..Default::default() },
         );
 
         ProofCollector::new(
@@ -1018,7 +1021,7 @@ mod tests {
             Arc::new(MockDisputeGameFactory::default()),
             Arc::new(MockAggregateVerifier::default()),
             Arc::clone(&intervals),
-            &DriverConfig { recovery_scan_concurrency: 1, ..Default::default() },
+            &DriverConfig { recovery_scan_concurrency: NonZeroUsize::MIN, ..Default::default() },
         );
         let collector = ProofCollector::new(
             Arc::clone(&requester) as Arc<dyn ProofRequesterProvider>,
@@ -1071,7 +1074,10 @@ mod tests {
                     Arc::new(MockDisputeGameFactory::default()),
                     Arc::new(MockAggregateVerifier::default()),
                     Arc::clone(&intervals),
-                    &DriverConfig { recovery_scan_concurrency: 1, ..Default::default() },
+                    &DriverConfig {
+                        recovery_scan_concurrency: NonZeroUsize::MIN,
+                        ..Default::default()
+                    },
                 );
                 let collector = ProofCollector::new(
                     Arc::clone(&requester) as Arc<dyn ProofRequesterProvider>,
