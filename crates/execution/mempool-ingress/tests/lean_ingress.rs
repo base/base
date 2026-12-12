@@ -572,7 +572,15 @@ async fn run_case(may_lead: Vec<bool>, cap_txs: usize, steps: Vec<Step>, barrier
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 128, ..ProptestConfig::default() })]
+    // 128 cases unless `PROPTEST_CASES` asks for another count.
+    #![proptest_config(ProptestConfig {
+        cases: if std::env::var_os("PROPTEST_CASES").is_some() {
+            ProptestConfig::default().cases
+        } else {
+            128
+        },
+        ..ProptestConfig::default()
+    })]
 
     /// Random runs on one to three replicas, each a sequencer or a shadow builder, with
     /// outboxes of one to four of the largest transactions, or with room to spare.
@@ -614,6 +622,7 @@ fn ingress_matches_lean_model_ping() {
         // The flag was delivered: the next ping does not carry it.
         run.take_call(0).await;
         run.forward().await;
+        run.finish().await;
     });
 }
 
@@ -624,15 +633,15 @@ fn ingress_matches_lean_model_ping() {
 fn pinned_timeout() {
     on_runtime(|barrier| async move {
         let limits = Limits {
-            request: Duration::from_secs(1),
+            request: Duration::from_secs(2),
             ping: Duration::from_secs(3_600),
             outbox_bytes: 1 << 20,
         };
         let mut run = Run::start(&barrier, &[true], limits).await;
-        // The first call never gets an answer, and times out one second after it started.
+        // The first call never gets an answer, and times out two seconds after it started.
         run.submit(0).await;
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        // This one waits behind it, and its own wait ends at one and a half seconds.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        // This one waits behind it, and its own wait ends at three seconds.
         run.submit(1).await;
         // The first call fails: the first submission is let go, and the second one's call
         // starts, carrying the gap flag.
@@ -645,7 +654,7 @@ fn pinned_timeout() {
         run.answers.insert(1, answer);
         run.ask(json!({ "msg": "tick", "sub": 1 }));
         run.compare().await;
-        // Its call fails at two seconds, which changes no verdict.
+        // Its call fails at four seconds, which changes no verdict.
         run.ask(json!({ "msg": "reply", "replica": 0 }));
         let second = run.inflight[0].take();
         run.call_ended(0).await;

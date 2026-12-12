@@ -295,6 +295,32 @@ fn start(world: World, base_fee: u64) -> (Mempool, Threads) {
     Mempool::start(config, Arc::new(chain)).unwrap()
 }
 
+/// The mempool of one case, stopped with its threads joined when the case ends, also on a failed
+/// check or while proptest shrinks the case, so no case leaves its actor and check worker behind.
+struct Running {
+    mempool: Mempool,
+    threads: Option<Threads>,
+}
+
+impl Running {
+    /// Stops the mempool, and fails if one of its threads panicked.
+    fn stop(mut self) {
+        self.mempool.stop();
+        if let Some(threads) = self.threads.take() {
+            threads.join().unwrap();
+        }
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.mempool.stop();
+        if let Some(threads) = self.threads.take() {
+            let _ = threads.join();
+        }
+    }
+}
+
 /// One transaction of a lane: its fee version and its predicates (subject, comparison, value).
 #[derive(Debug, Clone)]
 struct TxSpec {
@@ -661,6 +687,7 @@ fn run(case: Case, mut lean: Option<Lean>) -> Result<(), TestCaseError> {
         parent.0.insert(Key::Balance(sender(index)), U256::from(SENDER_BALANCE));
     }
     let (mempool, threads) = start(parent.clone(), case.base_fee);
+    let running = Running { mempool: mempool.clone(), threads: Some(threads) };
     let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
 
     // Submissions, in an order that interleaves lanes and keeps each lane in nonce order.
@@ -1081,8 +1108,7 @@ fn run(case: Case, mut lean: Option<Lean>) -> Result<(), TestCaseError> {
     // Nothing that arrived after the view was woken: the oracle never wakes it, and every pop
     // matched.
     prop_assert!(!case.late || !popped.contains_key(&LaneKey::Nonce(sender(LATE))));
-    mempool.stop();
-    threads.join().unwrap();
+    running.stop();
     Ok(())
 }
 

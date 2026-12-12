@@ -11,7 +11,7 @@ ids. A transaction holds its encoding and 480 bytes per predicate condition, at 
 predicate, as in `Facts::new`.
 
 Funding counts only the charges of transactions with no nonce gap ahead of them in their lane
-(`contiguous`), as the pool does. The proofs, 46 theorems listed in `AxiomCheck.lean`, by file:
+(`contiguous`), as the pool does. The proofs, 47 theorems listed in `AxiomCheck.lean`, by file:
 
 - `Mempool/Pool/Invariants.lean`: lane order, one transaction per replay slot, budgets within
   limits, no account charged by more transactions than its cap, eviction of strictly lower
@@ -21,6 +21,10 @@ Funding counts only the charges of transactions with no nonce gap ahead of them 
 - `Mempool/Pool/MinTip.lean`: a pool-full refusal's min tip is a lower bound on what admits.
 - `Mempool/Pool/Liveness.lean`: a newcomer that passes the checks is held when a victim below it,
   outside its lane, frees enough room and is within reach of the scan.
+- The admission theorems of `Promise.lean`, `MinTip.lean` and `Liveness.lean` (`admit_promise`,
+  `evict_closed`, `pool_full_minTip` and `admit_liveness`) take a newcomer checked at the pool's
+  head (`stale := false`). An admission checked at a head the pool left is covered by the
+  differential test only.
 - `Mempool/Pool/Meaning.lean`: a predicate's conditions hold exactly when the predicate as signed
   holds, an expired condition never holds again, and no condition on a growing value is an
   equality.
@@ -63,7 +67,8 @@ Funding counts only the charges of transactions with no nonce gap ahead of them 
   deliver in order at most once, a replica that missed something has its gap flag set or in
   flight in a call started after the miss, and reads go to a replica that may lead, answered as
   the leader and has not failed since, a target that other replicas' answers and failures leave
-  in place. Two bounded liveness theorems: a waiting submission resolves within a bounded number
+  in place. A batch has at most `MAX_BATCH_TXS` items and its call stays within
+  `MAX_MESSAGE_BYTES` unless it is a single item (`split_bounded`). Two bounded liveness theorems: a waiting submission resolves within a bounded number
   of completed calls of the replicas holding it, and a replica that owes the gap flag delivers it
   in at most two successful calls.
 
@@ -115,7 +120,7 @@ the leader or not, with too many verdicts, or an error) and forwarded reads. Aft
 compares every batch and its gap flag, every verdict, the read target and where reads go. The
 runs are deterministic on one thread: a test metrics recorder signals the end of each call through
 `ingress.batch_seconds`. Batches stay far below `MAX_MESSAGE_BYTES` there, so the byte limit of a
-call is proved but not tested. Two pinned runs, checked against the model too, cover a failed ping
+call is proved (`split_bounded`) but not tested. Two pinned runs, checked against the model too, cover a failed ping
 that carries the gap flag and a submission whose wait times out.
 
 ## Mutants
@@ -129,12 +134,14 @@ proof, and a `both` mutant must do both, so the reach of the tests and of the pr
 measured. `mutants-lib.sh` builds each Rust test binary once, gives each mutant its own copy of
 the project with the real model's build, so that only what the mutated file reaches is rebuilt,
 runs each mutant's tests side by side until the first failure, and runs `MUTANT_JOBS` mutants at
-once (3 by default, within the memory of a laptop or a CI runner). The results print in list
+once (3 by default, within the memory of a laptop or a CI runner). The tests of `mutants-ingress.sh`
+are the random cases of `ingress_matches_lean_model` and the pinned failed ping of
+`ingress_matches_lean_model_ping`, since its filter names both. The results print in list
 order, and the run fails if any mutant survives or cannot be measured.
 
 ## Beyond the models
 
-Two property tests in the workspace suite check the code around the pool against oracles of
+Three property tests in the workspace suite check the code around the pool against oracles of
 their own, with no model:
 
 - `crates/execution/payload/tests/mempool_selection.rs` drives the builder's pick from the

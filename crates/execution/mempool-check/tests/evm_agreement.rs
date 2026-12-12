@@ -56,7 +56,10 @@
 //! per-transaction gas cap, a sender with code, an empty authorization list, a delegation over
 //! code), it refuses the same transaction in the next block.
 
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use alloy_consensus::{
     SignableTransaction, Signed, TxEip1559, TxEip2930, TxEip7702, TxLegacy, transaction::Recovered,
@@ -90,7 +93,10 @@ use base_mempool_check::{
     Check, CheckConfig, CheckError, CheckFinal, CheckNotNow, Head, Predicate, State, StateError,
     Submission, Validity,
 };
-use proptest::prelude::*;
+use proptest::{
+    prelude::*,
+    test_runner::{RngSeed, TestRunner},
+};
 use revm::{
     context::{BlockEnv, CfgEnv},
     database::{CacheDB, EmptyDB, State as Database},
@@ -639,12 +645,9 @@ fn sign_ethereum<T: SignableTransaction<alloy_primitives::Signature>>(
     corrupt: bool,
 ) -> Signed<T> {
     let mut signature = signer(sender).sign_hash_sync(&tx.signature_hash()).unwrap();
+    // A zero `r` recovers no signer, where a flipped bit would most often recover another one.
     if corrupt {
-        signature = alloy_primitives::Signature::new(
-            signature.r() ^ U256::from(1),
-            signature.s(),
-            signature.v(),
-        );
+        signature = alloy_primitives::Signature::new(U256::ZERO, signature.s(), signature.v());
     }
     tx.into_signed(signature)
 }
@@ -1142,6 +1145,86 @@ impl Extension {
     }
 }
 
+/// Soundness on fixed cases reaches the EVM with every kind of transaction, so that a change to
+/// the strategies that makes the check refuse a kind, or never leaves it Ready, cannot leave the
+/// soundness property without cases of that kind. The cases are the same on every run, so this
+/// never flakes.
+#[test]
+fn soundness_reaches_the_evm_with_every_kind() {
+    let reached: [AtomicUsize; 5] = Default::default();
+    let mut runner = TestRunner::new(ProptestConfig {
+        cases: 256,
+        rng_seed: RngSeed::Fixed(6763),
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    });
+    if let Err(error) = runner.run(&case(), |case| soundness(&case, &reached)) {
+        panic!("{error}");
+    }
+    for (kind, count) in reached.iter().enumerate() {
+        assert!(count.load(Ordering::Relaxed) > 0, "no transaction of kind {kind} reached the EVM");
+    }
+}
+
+/// Soundness on one case: a transaction the check accepts and that is Ready in the next block is
+/// never refused by the EVM. Counts the case in `reached`, by kind, when it reaches the EVM.
+fn soundness(case: &Case, reached: &[AtomicUsize; 5]) -> Result<(), TestCaseError> {
+    let built = build(case);
+    let head = case.head.head(&built.world);
+    let check = Check::new(CheckConfig::new(CHAIN_ID));
+    let Ok(checked) = check.check(&head, &built.world, built.submission.clone()) else {
+        return Ok(());
+    };
+    if !ready(&built, &case.head, &checked) {
+        return Ok(());
+    }
+    reached[usize::from(case.tx.kind)].fetch_add(1, Ordering::Relaxed);
+    let executed = execute(&built.world, &case.head, &built.tx, &built.submission.raw);
+    prop_assert!(
+        executed.is_ok(),
+        "the check accepted a Ready transaction the EVM refused: {executed:?}"
+    );
+
+    // The funds rule at its edge: each charged account holds exactly what the check charges
+    // it, then one wei less.
+    let facts = checked.facts();
+    let prices = head.prices();
+    let mut tight = built.world.clone();
+    for (index, charge) in facts.charges().iter().enumerate() {
+        tight.account_mut(charge.account).balance = facts.cost(index, &prices);
+    }
+    let again = check.check(&head, &tight, built.submission.clone());
+    prop_assert!(again.is_ok(), "refused at the exact cost: {:?}", again.err());
+    let executed = execute(&tight, &case.head, &built.tx, &built.submission.raw);
+    prop_assert!(executed.is_ok(), "the EVM refused at the exact cost: {executed:?}");
+    for (index, charge) in facts.charges().iter().enumerate() {
+        let cost = facts.cost(index, &prices);
+        if cost.is_zero() {
+            continue;
+        }
+        let mut short = tight.clone();
+        short.account_mut(charge.account).balance = cost - U256::from(1);
+        let again = check.check(&head, &short, built.submission.clone());
+        prop_assert!(
+            matches!(
+                &again,
+                Err(CheckError::NotNow(CheckNotNow::InsufficientFunds { account, .. }))
+                    if *account == charge.account
+            ),
+            "accepted one wei short: {:?}",
+            again.map(|_| ())
+        );
+        // An Ethereum transaction's cost is the EVM's to the wei. A Base transaction's is an
+        // upper bound: the EVM prepays gas at the effective price, not the fee cap, and a
+        // coinbase tip the sender cannot pay only reverts the first phase.
+        if !matches!(built.tx, BasePooledTransaction::Base(_)) {
+            let executed = execute(&short, &case.head, &built.tx, &built.submission.raw);
+            prop_assert!(executed.is_err(), "the EVM included one wei short: {executed:?}");
+        }
+    }
+    Ok(())
+}
+
 proptest! {
     #![proptest_config(config(256))]
 
@@ -1149,58 +1232,7 @@ proptest! {
     /// refused by the EVM.
     #[test]
     fn checked_and_ready_transactions_execute(case in case()) {
-        let built = build(&case);
-        let head = case.head.head(&built.world);
-        let check = Check::new(CheckConfig::new(CHAIN_ID));
-        let Ok(checked) = check.check(&head, &built.world, built.submission.clone()) else {
-            return Ok(());
-        };
-        if !ready(&built, &case.head, &checked) {
-            return Ok(());
-        }
-        let executed = execute(&built.world, &case.head, &built.tx, &built.submission.raw);
-        prop_assert!(
-            executed.is_ok(),
-            "the check accepted a Ready transaction the EVM refused: {executed:?}"
-        );
-
-        // The funds rule at its edge: each charged account holds exactly what the check charges
-        // it, then one wei less.
-        let facts = checked.facts();
-        let prices = head.prices();
-        let mut tight = built.world.clone();
-        for (index, charge) in facts.charges().iter().enumerate() {
-            tight.account_mut(charge.account).balance = facts.cost(index, &prices);
-        }
-        let again = check.check(&head, &tight, built.submission.clone());
-        prop_assert!(again.is_ok(), "refused at the exact cost: {:?}", again.err());
-        let executed = execute(&tight, &case.head, &built.tx, &built.submission.raw);
-        prop_assert!(executed.is_ok(), "the EVM refused at the exact cost: {executed:?}");
-        for (index, charge) in facts.charges().iter().enumerate() {
-            let cost = facts.cost(index, &prices);
-            if cost.is_zero() {
-                continue;
-            }
-            let mut short = tight.clone();
-            short.account_mut(charge.account).balance = cost - U256::from(1);
-            let again = check.check(&head, &short, built.submission.clone());
-            prop_assert!(
-                matches!(
-                    &again,
-                    Err(CheckError::NotNow(CheckNotNow::InsufficientFunds { account, .. }))
-                        if *account == charge.account
-                ),
-                "accepted one wei short: {:?}",
-                again.map(|_| ())
-            );
-            // An Ethereum transaction's cost is the EVM's to the wei. A Base transaction's is an
-            // upper bound: the EVM prepays gas at the effective price, not the fee cap, and a
-            // coinbase tip the sender cannot pay only reverts the first phase.
-            if !matches!(built.tx, BasePooledTransaction::Base(_)) {
-                let executed = execute(&short, &case.head, &built.tx, &built.submission.raw);
-                prop_assert!(executed.is_err(), "the EVM included one wei short: {executed:?}");
-            }
-        }
+        soundness(&case, &Default::default())?;
     }
 
     /// Finality: a final refusal stays final on canonical extensions, a refusal from the

@@ -21,30 +21,39 @@
 # mutant's failures are not saved as regression cases of the real model, and no saved case is
 # replayed. A fixed seed makes the measure the same on every run, so the gate never flakes.
 all_tests_pass() {
-  local pids=() name pid status running
+  local pids=() remaining name pid status failed
   for name in $tests; do
     PROPTEST_DISABLE_FAILURE_PERSISTENCE=1 PROPTEST_MAX_SHRINK_ITERS=0 PROPTEST_RNG_SEED=6763 \
       PROPTEST_CASES=$cases "$test_binary" --ignored --exact "$name" >/dev/null 2>&1 &
     pids+=("$!")
   done
-  while :; do
-    running=0
+  # Each finished test is waited on once and dropped from `pids`: a shell may forget a status
+  # once it has been read, so waiting on the same process again could report a failure.
+  while [ "${#pids[@]}" -gt 0 ]; do
+    remaining=()
+    failed=0
     for pid in "${pids[@]}"; do
-      if kill -0 "$pid" 2>/dev/null; then
-        running=1
-      else
+      if [ "$failed" -eq 0 ] && ! kill -0 "$pid" 2>/dev/null; then
         status=0
         wait "$pid" || status=$?
         if [ "$status" -ne 0 ]; then
-          kill "${pids[@]}" 2>/dev/null || true
-          wait 2>/dev/null || true
-          return 1
+          failed=1
         fi
+      else
+        remaining+=("$pid")
       fi
     done
-    [ "$running" -eq 0 ] && return 0
-    sleep 0.2
+    if [ "$failed" -ne 0 ]; then
+      kill ${remaining[@]+"${remaining[@]}"} 2>/dev/null || true
+      wait 2>/dev/null || true
+      return 1
+    fi
+    pids=(${remaining[@]+"${remaining[@]}"})
+    if [ "${#pids[@]}" -gt 0 ]; then
+      sleep 0.2
+    fi
   done
+  return 0
 }
 
 run_mutant() {

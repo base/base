@@ -692,6 +692,9 @@ struct Run {
 }
 
 impl Run {
+    /// The most rounds of sentinels [`Self::quiesce`] sends before it fails.
+    const QUIESCE_ROUNDS: usize = 100;
+
     /// Starts the mempool on `chain`, and the model with it if `with_model`.
     fn start(chain: TestChain, with_model: bool) -> Self {
         let start = World {
@@ -851,8 +854,13 @@ impl Run {
     }
 
     /// Waits until the actor handled every message and the worker checked every recheck.
+    ///
+    /// Each round sends two sentinels and ends the wait once they alone reached the chain. A run
+    /// makes at most a few dozen rechecks per step, so a wait that takes more rounds than
+    /// [`Self::QUIESCE_ROUNDS`] means the test and the mempool fell out of step, and it fails
+    /// instead of hanging.
     fn quiesce(&self) -> Result<(), TestCaseError> {
-        loop {
+        for _ in 0..Self::QUIESCE_ROUNDS {
             let before = self.chain.calls();
             for _ in 0..2 {
                 let sentinel = Submission {
@@ -867,6 +875,7 @@ impl Run {
                 return Ok(());
             }
         }
+        panic!("the mempool did not settle within {} rounds of sentinels", Self::QUIESCE_ROUNDS);
     }
 
     /// Ends a step that started at state read `from`: waits, replays the recheck batches the
@@ -923,13 +932,14 @@ impl Run {
         let mut hashes: Vec<TxHash> =
             pooled.iter().map(|(index, _)| corpus()[*index as usize].hash).collect();
         hashes.sort_unstable();
-        for max_bytes in [1, 150, 400, usize::MAX] {
+        for max_bytes in [0, 1, 150, 400, usize::MAX] {
             self.check_pages(&hashes, max_bytes)?;
         }
         self.wakes()
     }
 
-    /// Pages cover the pool once, by hash, each stopping once its encodings reach `max_bytes`.
+    /// Pages cover the pool once, by hash, each stopping once its encodings reach `max_bytes`,
+    /// its first transaction always taken.
     fn check_pages(&self, hashes: &[TxHash], max_bytes: usize) -> Result<(), TestCaseError> {
         let mut seen = Vec::new();
         let mut after = None;
@@ -937,7 +947,11 @@ impl Run {
             let (txs, next) = self.mempool.page(after, max_bytes);
             let sizes: Vec<usize> = txs.iter().map(|r| r.tx.raw().len()).collect();
             let before_last: usize = sizes.iter().rev().skip(1).sum();
-            prop_assert!(before_last < max_bytes, "a page went on past {} bytes", max_bytes);
+            prop_assert!(
+                sizes.len() <= 1 || before_last < max_bytes,
+                "a page went on past {} bytes",
+                max_bytes
+            );
             seen.extend(txs.iter().map(|r| r.tx.hash()));
             match next {
                 Some(last) => {
@@ -1180,6 +1194,17 @@ impl Run {
     }
 }
 
+/// Stops the mempool and joins its threads when a run ends early, on a failed step or while
+/// proptest shrinks a case, so no run leaves its actor and check worker behind.
+impl Drop for Run {
+    fn drop(&mut self) {
+        self.mempool.stop();
+        if let Some(threads) = self.threads.take() {
+            let _ = threads.join();
+        }
+    }
+}
+
 fn op() -> impl Strategy<Value = Op> {
     prop_oneof![Just(Op::Lt), Just(Op::Le), Just(Op::Eq), Just(Op::Ne), Just(Op::Gt), Just(Op::Ge)]
 }
@@ -1251,7 +1276,12 @@ fn step() -> impl Strategy<Value = Step> {
 
 proptest! {
     #![proptest_config(ProptestConfig {
-        cases: ProptestConfig::default().cases.min(64),
+        // 64 cases unless `PROPTEST_CASES` asks for another count.
+        cases: if std::env::var_os("PROPTEST_CASES").is_some() {
+            ProptestConfig::default().cases
+        } else {
+            64
+        },
         ..ProptestConfig::default()
     })]
 

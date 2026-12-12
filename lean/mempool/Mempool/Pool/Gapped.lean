@@ -5,10 +5,10 @@ import Mempool.Pool.Promise
 # A transaction behind a nonce gap holds no funds
 
 `gapped_never_starves`: in every reachable pool, a transaction with a nonce gap ahead of it in
-its lane never waits for funds, and holding it changes whether any other transaction waits for
-funds: each waits for funds exactly as it would in the same pool without it. So one signed
-transaction that cannot execute, such as nonce 1 of an account without nonce 0, cannot hold the
-balance of an account it charges ahead of transactions that can run.
+its lane never waits for funds, and holding it never changes whether any other transaction
+waits for funds: each waits for funds exactly as it would in the same pool without it. So one
+signed transaction that cannot execute, such as nonce 1 of an account without nonce 0, cannot
+hold the balance of an account it charges ahead of transactions that can run.
 -/
 
 namespace Mempool

@@ -22,6 +22,8 @@ answers and timeouts (`Reach`):
 - I8 `read_target`: reads go to a replica that may lead, answered as the leader and has not
   failed since. Other replicas' answers and failures, and its own answers without leading, leave
   the target where it is.
+- I9 `split_bounded`: a call carries at most `MAX_BATCH_TXS` items, within `MAX_MESSAGE_BYTES`
+  unless it carries a single item.
 - L1 `resolve_bound`: a waiting submission resolves within a bounded number of completed calls
   of the replicas holding it, whatever their answers.
 - L2 `gap_delivered`: a replica that owes the gap flag owes nothing once its call in flight and
@@ -59,6 +61,43 @@ theorem split_append (l : List Item) : (split l).1 ++ (split l).2 = l := by
 
 theorem split_ne_nil {it : Item} {l : List Item} : (split (it :: l)).1 ≠ [] := by
   simp [split]
+
+/-- The bytes of a call carrying `batch`: `CALL_BYTES`, its items, and a comma between two. -/
+def callBytes (batch : List Item) : Nat := CALL_BYTES + sizes batch + (batch.length - 1)
+
+theorem takeMore_bounded : ∀ (bytes count : Nat) (l : List Item), count ≤ MAX_BATCH_TXS →
+    count + (takeMore bytes count l).1.length ≤ MAX_BATCH_TXS ∧
+      ((takeMore bytes count l).1 = [] ∨
+        bytes + sizes (takeMore bytes count l).1 + (takeMore bytes count l).1.length ≤
+          MAX_MESSAGE_BYTES)
+  | _, _, [], h => by simpa [takeMore] using h
+  | bytes, count, it :: rest, h => by
+    simp only [takeMore]
+    split
+    · next hc =>
+      have ih := takeMore_bounded (bytes + 1 + it.size) (count + 1) rest (by omega)
+      refine ⟨by simp; omega, Or.inr ?_⟩
+      rcases ih.2 with hb | hb
+      · simp [hb, sizes]; omega
+      · simp [sizes]; omega
+    · simpa using h
+
+/-- I9 `split_bounded`: a batch has at most `MAX_BATCH_TXS` items, and its call stays within
+`MAX_MESSAGE_BYTES` unless it is a single item, which is always taken. -/
+theorem split_bounded (l : List Item) :
+    (split l).1.length ≤ MAX_BATCH_TXS ∧
+      ((split l).1.length = 1 ∨ callBytes (split l).1 ≤ MAX_MESSAGE_BYTES) := by
+  cases l with
+  | nil => simp [split, callBytes, sizes, MAX_BATCH_TXS, CALL_BYTES, MAX_MESSAGE_BYTES]
+  | cons first rest =>
+    have h := takeMore_bounded (CALL_BYTES + first.size) 1 rest (by simp [MAX_BATCH_TXS])
+    refine ⟨by simp [split]; omega, ?_⟩
+    rcases h.2 with hb | hb
+    · left
+      simp [split, hb]
+    · right
+      simp [split, callBytes, sizes]
+      omega
 
 /-! ## The invariant -/
 
