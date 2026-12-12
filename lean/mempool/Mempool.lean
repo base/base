@@ -10,3 +10,5 @@ import Mempool.Pool.Gapped
 import Mempool.Pool.Conservation
 import Mempool.Actor
 import Mempool.Actor.Proofs
+import Mempool.Selection
+import Mempool.Selection.Proofs

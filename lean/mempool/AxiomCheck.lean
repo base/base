@@ -28,3 +28,12 @@ import Mempool
 #print axioms Mempool.ring_bounded
 #print axioms Mempool.report_stale_noop
 #print axioms Mempool.rechecked_stale_preserves_inflight
+#print axioms Mempool.Selection.pop_best
+#print axioms Mempool.Selection.skip_closed
+#print axioms Mempool.Selection.wake_sound
+#print axioms Mempool.Selection.wake_once
+#print axioms Mempool.Selection.wake_complete_run
+#print axioms Mempool.Selection.lane_order_run
+#print axioms Mempool.Selection.unwritten_unchanged
+#print axioms Mempool.Selection.explains_complete
+#print axioms Mempool.Selection.conditions_hold_exact

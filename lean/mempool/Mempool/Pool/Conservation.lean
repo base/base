@@ -295,7 +295,9 @@ condition holds, so the value of its key differs: a build whose writes reach suc
 that key, and the wake index visits the transaction. The last conjunct follows from the two
 before it and is stated for use. Nothing here depends on which unmet condition is picked: that
 the model files the first one, as the Rust index does, is a rule the differential test checks
-(the mutant that files the last one is killed by the test alone). -/
+(the mutant that files the last one is killed by the test alone). The run-level guarantee, that
+the writes of a block that make the filed condition true queue the transaction, is
+`Selection.wake_complete_run`. -/
 theorem wake_complete {es : List Entry} {w w' : World} {e : Entry} {c : Condition}
     (h : wakeable es w e = some c) (hall : (live w' e).all (·.2.2) = true) :
     c.key.isState = true ∧ c.holds (w.value c.key) = false ∧ c.holds (w'.value c.key) = true ∧

@@ -8,7 +8,7 @@ ids. A transaction holds its encoding and 480 bytes per predicate condition, at 
 predicate, as in `Facts::new`.
 
 Funding counts only the charges of transactions with no nonce gap ahead of them in their lane
-(`contiguous`), as the pool does. The proofs, 27 theorems listed in `AxiomCheck.lean`, by file:
+(`contiguous`), as the pool does. The proofs, 36 theorems listed in `AxiomCheck.lean`, by file:
 
 - `Mempool/Pool/Invariants.lean`: lane order, one transaction per replay slot, budgets within
   limits, no account charged by more transactions than its cap, eviction of strictly lower
@@ -43,12 +43,27 @@ Funding counts only the charges of transactions with no nonce gap ahead of them 
   A view lists its Ready transactions best first, the ring holds between one and 65 blocks, a
   report from a build on a parent the pool left changes nothing, and a batch checked at a head
   the pool left goes back to the check queue whole.
+- `Mempool/Selection/Proofs.lean`, on the model of the builder's pick in
+  `Mempool/Selection.lean`: a pop returns the best candidate left, a skipped lane stays out, a
+  write queues only records its key's condition flips to true, set by the view's sequence, no
+  record is queued twice, a chain of writes that makes a filed condition true queues its record
+  when the read table is at the view's parent (with `wake_complete`, a wakeable transaction
+  whose conditions hold at the end of the block is woken once unless its lane is skipped), each
+  lane comes out in nonce order, and a key the block did not write holds its parent value, so
+  `explains_evm_failure` explains every funds or nonce failure an earlier write caused and
+  `conditions_hold` reads the block's state exactly.
 
 `Mempool/Actor.lean` models `crates/execution/mempool-actor` as a pure, sequential state
 machine: the pool, the ring of its last 65 blocks, the read table's head, sequence and wake index,
 and the rechecks it hands to the workers, driven by chain changes, builds, reports, submissions
 (with the read table's fast path) and rechecked batches. The proofs quantify over every message
 sequence, which covers every order the mailbox's priorities and the workers' timing produce.
+
+`Mempool/Selection.lean` models `MempoolSelection` (`crates/execution/payload/src/mempool.rs`)
+line for line: the view's Ready transactions merged with the woken ones by standing, at the
+block's base fee, lanes skipped lazily, each key's records copied on its first write and
+consumed as they wake, and the keys written read by `explains_evm_failure` and
+`conditions_hold`. The EVM is left out: a write is a key with its old and new values.
 
 `Main.lean` answers one JSON input per line, and `crates/execution/mempool/tests/lean_model.rs`
 drives the Rust pool and this model through the same random inputs and compares them. Some
@@ -107,7 +122,7 @@ their own, with no model:
 ## Running it
 
 `./check.sh` builds everything, rejects `sorry` and non-standard axioms, replays the proofs of
-all 12 modules with `leanchecker`, runs both differential tests, and runs both mutant scripts.
+all 14 modules with `leanchecker`, runs both differential tests, and runs both mutant scripts.
 It needs `lake` (via elan) and `cargo`, and takes about three and a half minutes on a 10-core
 laptop once the Rust tests are built. The CI job `.depot/workflows/lean-mempool.yml` runs it,
 then the three property tests above, on every change to the pool, the actor, the check, the

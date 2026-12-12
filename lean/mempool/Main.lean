@@ -1,13 +1,16 @@
 import Lean.Data.Json
 import Mempool.Pool
 import Mempool.Actor
+import Mempool.Selection
 
 /-!
 The model as a process for the differential tests: one JSON input per line on stdin, one JSON
 answer per line on stdout. The first line is `init`. See `tests/lean_model.rs` in
 `crates/execution/mempool` for the format. A first line with an `op` starts another session:
-`flips` answers which conditions a change of a value flips, and `actor` drives the actor model
-of `Mempool/Actor.lean` (see `tests/lean_actor.rs` in `crates/execution/mempool-actor`).
+`flips` answers which conditions a change of a value flips, `actor` drives the actor model
+of `Mempool/Actor.lean` (see `tests/lean_actor.rs` in `crates/execution/mempool-actor`), and
+`selection` drives the model of the builder's pick of `Mempool/Selection.lean` (see
+`tests/mempool_selection.rs` in `crates/execution/payload`).
 -/
 
 open Lean Mempool
@@ -268,6 +271,68 @@ partial def actorSession (stdin stdout : IO.FS.Stream) (blocks : List Block) (A 
     stdout.flush
     actorSession stdin stdout blocks A
 
+/-- A signed integer written as a decimal string, as a rank that can pass 64 bits. -/
+def intField (j : Json) (k : String) : Except String Int := do
+  let s : String ← field j k
+  match s.toInt? with
+  | some i => pure i
+  | none => throw s!"not an integer: {s}"
+
+def parseCondition (j : Json) : Except String Condition := do
+  pure { key := ← parseKey (← field j "key"), field := Field.full, test := ← parseTest j }
+
+/-- A wake record of the actor's index: its transaction, condition, terms and sequence. -/
+def parseRecord (j : Json) : Except String Record := do
+  pure { hash := ← field j "hash", lane := .nonce (← field j "lane"), nonce := ← field j "nonce",
+         cond := ← parseCondition j,
+         terms := (← natField j "tip", ← natField j "cap", ← field j "arrival"), unmet := [],
+         setSeq := ← field j "set_seq" }
+
+def parseCand (j : Json) : Except String Selection.Cand := do
+  let nonce : Nat ← field j "nonce"
+  pure { hash := ← field j "hash", lane := .nonce (← field j "lane"), nonce,
+         standing := ⟨true, ← intField j "rank", ← field j "arrival", nonce⟩ }
+
+def poppedJson : Option Selection.Popped → Json
+  | none => Json.null
+  | some c => Json.arr #[toJson c.hash, toJson c.woken, toJson (toString c.standing.rank),
+      toJson c.standing.arrival, toJson c.standing.nonce]
+
+/-- The answer of the selection to one line: a write, a skip, a pop, or a question. -/
+def selectionStep (s : Selection.Sel) (j : Json) : Except String (Selection.Sel × Json) := do
+  match (← field j "msg" : String) with
+  | "wake" =>
+    pure (s.wake (← parseKey (← field j "key")) (← natField j "old") (← natField j "new"),
+      Json.mkObj [])
+  | "skip" => pure (s.skip (.nonce (← field j "lane")), Json.mkObj [])
+  | "pop" =>
+    let (s, c) := s.pop
+    pure (s, Json.mkObj [("pop", poppedJson c)])
+  | "explains" =>
+    pure (s, Json.mkObj [("explains",
+      toJson (s.explains (← field j "kind") (← field j "sender") (← field j "payer")))])
+  | "holds" =>
+    let conds ← (← field j "conditions" : Array Json).toList.mapM fun c => do
+      pure (← parseCondition c, (← field c "at_parent" : Bool))
+    let values ← (← field j "values" : Array (List Json)).toList.mapM fun
+      | [k, v] => do pure (← parseKey (← fromJson? k), ← natOf v)
+      | _ => throw "a value is a key and a number"
+    let value (k : Key) : Nat := ((values.find? (·.1 == k)).map (·.2)).getD 0
+    pure (s, Json.mkObj [("holds", toJson (s.conditionsHold conds value))])
+  | m => throw s!"unknown selection message {m}"
+
+/-- The selection session: the first line names the view, the base fee, the L1 fee slots and
+the actor's wake index at the view's parent, each next line is one call of the build. -/
+partial def selectionSession (stdin stdout : IO.FS.Stream) (s : Selection.Sel) : IO Unit := do
+  let line ← stdin.getLine
+  if line.isEmpty then return
+  match Json.parse line >>= selectionStep s with
+  | .error e => throw (IO.userError s!"bad selection message: {e}")
+  | .ok (s, out) =>
+    stdout.putStrLn out.compress
+    stdout.flush
+    selectionSession stdin stdout s
+
 /-- Answers one command per line: a session that starts with `{"op": "flips", ...}` asks only
 that. -/
 partial def commands (stdin : IO.FS.Stream) (stdout : IO.FS.Stream) (line : String) : IO Unit := do
@@ -299,6 +364,18 @@ def main : IO Unit := do
         stdout.putStrLn (observeActor A .none).compress
         stdout.flush
         return ← actorSession stdin stdout [start] A
+    if (j.getObjValD "op") == .str "selection" then
+      let start : Except String Selection.Sel := do
+        let ready ← (← field j "ready" : Array Json).toList.mapM parseCand
+        let records ← (← field j "records" : Array Json).toList.mapM parseRecord
+        pure (Selection.start (← field j "base_fee") (← field j "seq")
+          (← field j "l1_slots" : Array Nat).toList ready records)
+      match start with
+      | .error e => throw (IO.userError s!"bad selection init: {e}")
+      | .ok s =>
+        stdout.putStrLn (Json.mkObj []).compress
+        stdout.flush
+        return ← selectionSession stdin stdout s
     if !(j.getObjValD "op").isNull then
       return ← commands stdin stdout init
   let state : Except String State := do
