@@ -1,0 +1,50 @@
+[package]
+name = "base-exoware-archive"
+description = "Exoware-backed historical archive store: canonical segment rows, CAS-free publication, pruning, and auditing"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+# workspace
+base-archive.workspace = true
+base-metrics.workspace = true
+base-common-consensus = { workspace = true, features = ["std", "k256", "reth"] }
+
+# alloy
+alloy-rlp.workspace = true
+alloy-eips = { workspace = true, features = ["std"] }
+alloy-consensus = { workspace = true, features = ["std", "k256"] }
+alloy-primitives = { workspace = true, features = ["std"] }
+
+# exoware
+roaring.workspace = true
+exoware-sdk.workspace = true
+
+# async
+futures.workspace = true
+async-trait.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
+
+# misc
+bytes.workspace = true
+tracing.workspace = true
+metrics = { workspace = true, optional = true }
+sha2 = { workspace = true, features = ["std"] }
+rustls = { workspace = true, features = ["ring"] }
+
+[dev-dependencies]
+exoware-simulator.workspace = true
+base-archive = { workspace = true, features = ["test-utils"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[features]
+default = []
+metrics = [ "base-archive/metrics", "base-metrics/metrics", "dep:metrics" ]
