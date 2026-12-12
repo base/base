@@ -11,15 +11,23 @@ use alloy_rpc_types_eth::{
     simulate::{SimBlock, SimulatePayload, SimulatedBlock},
     state::{EvmOverrides, StateOverride},
 };
+#[cfg(feature = "pruned-history")]
+use alloy_rpc_types_eth::{Bundle, EthCallResponse, StateContext};
 use base_common_chains::{BaseFeature, Upgrades};
 use base_execution_chainspec::BaseChainSpec;
 use base_execution_evm::{BaseNextBlockEnvAttributes, BasePendingForecast};
 use reth_chainspec::{ChainSpecProvider, EthChainSpec, EthereumHardforks};
+#[cfg(feature = "pruned-history")]
+use reth_errors::ProviderError;
 use reth_errors::RethError;
 use reth_evm::{ConfigureEvm, Evm, HaltReasonFor, execute::BlockBuilder};
+#[cfg(feature = "pruned-history")]
+use reth_node_api::BlockBody;
 use reth_primitives_traits::SealedHeader;
 use reth_revm::{database::StateProviderDatabase, db::State};
 use reth_rpc_convert::RpcTxReq;
+#[cfg(feature = "pruned-history")]
+use reth_rpc_eth_api::helpers::Trace;
 use reth_rpc_eth_api::{
     EthApiTypes, FromEvmError, RpcBlock, RpcConvert,
     helpers::{
@@ -28,12 +36,18 @@ use reth_rpc_eth_api::{
     },
 };
 use reth_rpc_eth_types::{
-    EthApiError,
+    EthApiError, StateCacheDb,
     error::{AsEthApiError, FromEthApiError},
     simulate::{self, EthSimulateError},
 };
+#[cfg(feature = "pruned-history")]
+use reth_storage_api::BlockIdReader;
 use reth_storage_api::StateProvider;
 use reth_tasks::CancelOnDrop;
+#[cfg(feature = "pruned-history")]
+use reth_tasks::cancel::is_cancelled;
+#[cfg(feature = "pruned-history")]
+use revm::DatabaseCommit;
 use revm::{
     Database,
     context::Block,
@@ -41,6 +55,8 @@ use revm::{
 };
 use revm_inspectors::transfer::TransferInspector;
 
+#[cfg(feature = "pruned-history")]
+use crate::ExecutionKind;
 use crate::{BaseEthApi, BaseEthApiError, eth::RpcNodeCore};
 
 /// Rejects base fees that the execution environment cannot represent.
@@ -94,7 +110,7 @@ where
         // Load the state of the block resolved above: resolving a tag such as `latest` again
         // could return a newer block than `parent`.
         let state_at = if block.is_pending() { block } else { parent.hash().into() };
-        self.spawn_with_state_at_block(state_at, move |this, db| {
+        self.call_with_state_at_block(state_at, move |this, db| {
             let _permit = permit;
             let state_provider = db.database.0.0;
             let mut db = State::builder()
@@ -278,6 +294,125 @@ where
         .await
     }
 
+    #[cfg(feature = "pruned-history")]
+    async fn call_many(
+        &self,
+        bundles: Vec<Bundle<RpcTxReq<<Self::RpcConvert as RpcConvert>::Network>>>,
+        state_context: Option<StateContext>,
+        mut state_override: Option<StateOverride>,
+    ) -> Result<Vec<Vec<EthCallResponse>>, Self::Error>
+    where
+        Self: Trace,
+    {
+        if bundles.is_empty() {
+            return Err(EthApiError::InvalidParams(String::from("bundles are empty.")).into());
+        }
+
+        let permit =
+            self.acquire_owned_blocking_io().await.map_err(|_| EthApiError::InternalEthError)?;
+
+        let state_context = state_context.unwrap_or_default();
+        let transaction_index = state_context.transaction_index.unwrap_or_default();
+
+        // Normalize `earliest` to block 0 before resolving via `provider().block_hash_for_id` so
+        // pruned nodes do not substitute their local `earliest_block_number()` in place of genesis.
+        let mut target_block =
+            self.normalize_block_id(state_context.block_number.unwrap_or_default());
+        let is_block_target_pending = target_block.is_pending();
+
+        if !is_block_target_pending {
+            let Some(block_hash) = self
+                .provider()
+                .block_hash_for_id(target_block)
+                .map_err(Self::Error::from_eth_err::<ProviderError>)?
+            else {
+                return Err(EthApiError::HeaderNotFound(target_block).into());
+            };
+            target_block = block_hash.into();
+        }
+
+        let block = self
+            .recovered_block(target_block)
+            .await?
+            .ok_or(EthApiError::HeaderNotFound(target_block))?;
+        let evm_env = self.evm_env_for_header(block.sealed_block().sealed_header())?;
+
+        let mut at = block.parent_hash();
+        let mut replay_block_txs = true;
+
+        let num_txs =
+            transaction_index.index().unwrap_or_else(|| block.body().transactions().len());
+        if !is_block_target_pending && num_txs == block.body().transactions().len() {
+            at = block.hash();
+            replay_block_txs = false;
+        }
+
+        self.spawn_with_state_at_block(at, move |this, mut db| {
+            let _permit = permit;
+            let mut all_results = Vec::with_capacity(bundles.len());
+
+            if replay_block_txs {
+                this.replay_block_until(&mut db, &block, num_txs, None)?;
+            }
+
+            for (bundle_index, bundle) in bundles.into_iter().enumerate() {
+                if bundle.transactions.is_empty() {
+                    continue;
+                }
+
+                let mut bundle_results = Vec::with_capacity(bundle.transactions.len());
+                let block_overrides = bundle.block_override.map(Box::new);
+
+                for (tx_index, tx) in bundle.transactions.into_iter().enumerate() {
+                    if is_cancelled() {
+                        return Err(EthApiError::InternalEthError.into());
+                    }
+
+                    let overrides =
+                        EvmOverrides::new(state_override.take(), block_overrides.clone());
+
+                    let (current_evm_env, prepared_tx) = this
+                        .prepare_call_env(evm_env.clone(), tx, &mut db, overrides)
+                        .map_err(|err| {
+                            Self::Error::from_eth_err(EthApiError::call_many_error(
+                                bundle_index,
+                                tx_index,
+                                err.into(),
+                            ))
+                        })?;
+                    let res =
+                        this.transact(&mut db, current_evm_env, prepared_tx).map_err(|err| {
+                            Self::Error::from_eth_err(EthApiError::call_many_error(
+                                bundle_index,
+                                tx_index,
+                                err.into(),
+                            ))
+                        })?;
+
+                    match Self::Error::ensure_success(res.result) {
+                        Ok(output) => {
+                            bundle_results
+                                .push(EthCallResponse { value: Some(output), error: None });
+                        }
+                        Err(err) => {
+                            bundle_results.push(EthCallResponse {
+                                value: None,
+                                error: Some(err.to_string()),
+                            });
+                        }
+                    }
+
+                    db.commit(res.state);
+                }
+
+                all_results.push(bundle_results);
+            }
+
+            Ok(all_results)
+        })
+        .await
+    }
+
     async fn create_access_list_at(
         &self,
         request: RpcTxReq<<Self::RpcConvert as RpcConvert>::Network>,
@@ -377,7 +512,7 @@ where
         let cancel = guard.clone();
         let (evm_env, at, forecast) = BasePendingForecast::evm_env_at(self, at).await?;
         let result = self
-            .spawn_with_state_at_block(at, move |this, mut db| {
+            .call_with_state_at_block(at, move |this, mut db| {
                 let _permit = permit;
                 if cancel.is_cancelled() {
                     return Err(EthApiError::InternalEthError.into());
@@ -390,6 +525,19 @@ where
             .await;
         drop(guard);
         result
+    }
+
+    #[cfg(feature = "pruned-history")]
+    fn spawn_with_state_at_block<F, R>(
+        &self,
+        at: impl Into<BlockId>,
+        f: F,
+    ) -> impl Future<Output = Result<R, Self::Error>> + Send
+    where
+        F: FnOnce(Self, StateCacheDb) -> Result<R, Self::Error> + Send + 'static,
+        R: Send + 'static,
+    {
+        self.execution_task(at.into(), ExecutionKind::Trace, f)
     }
 
     #[inline]
@@ -410,6 +558,33 @@ where
     #[inline]
     fn compute_state_root_for_eth_simulate(&self) -> bool {
         self.inner.eth_api.compute_state_root_for_eth_simulate()
+    }
+}
+
+impl<N, Rpc> BaseEthApi<N, Rpc>
+where
+    N: RpcNodeCore,
+    BaseEthApiError: FromEvmError<N::Evm>,
+    Rpc: RpcConvert<Primitives = N::Primitives, Error = BaseEthApiError>,
+    Self: Call<Error = BaseEthApiError>,
+{
+    fn call_with_state_at_block<F, R>(
+        &self,
+        at: BlockId,
+        f: F,
+    ) -> impl Future<Output = Result<R, BaseEthApiError>> + Send
+    where
+        F: FnOnce(Self, StateCacheDb) -> Result<R, BaseEthApiError> + Send + 'static,
+        R: Send + 'static,
+    {
+        #[cfg(feature = "pruned-history")]
+        {
+            self.execution_task(at, ExecutionKind::Call, f)
+        }
+        #[cfg(not(feature = "pruned-history"))]
+        {
+            self.spawn_with_state_at_block(at, f)
+        }
     }
 }
 

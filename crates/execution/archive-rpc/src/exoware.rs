@@ -7,14 +7,17 @@ use base_archive::{BlockVerifier, HistoryExporter, HistoryReader, NodeState};
 use base_execution_chainspec::BaseChainSpec;
 use base_exoware_archive::{
     ArchiveConfig, ArchiveError, DEFAULT_CACHE_BYTES, DEFAULT_EXPORT_BATCH_BLOCKS,
-    DEFAULT_NAMESPACE, DEFAULT_PRUNE_GRACE_SEGMENTS, DEFAULT_STORE_TIMEOUT, ExowareExporter,
-    ExowareHistoryReader, ExowareReaderOptions, ExowareStore, MAX_BLOCKS_PER_SEGMENT,
-    PublisherOptions, ReaderLimits,
+    DEFAULT_NAMESPACE, DEFAULT_PREFETCH_BLOCKS, DEFAULT_PREFETCH_BYTES,
+    DEFAULT_PRUNE_GRACE_SEGMENTS, DEFAULT_STORE_TIMEOUT, ExowareExporter, ExowareHistoryReader,
+    ExowareReaderOptions, ExowareStore, MAX_BLOCKS_PER_SEGMENT, PublisherOptions, ReaderLimits,
 };
 use reth_chainspec::EthChainSpec;
 use tracing::info;
 
-use crate::{ArchiveBackend, RetentionRequirements};
+use crate::{
+    ArchiveBackend, DEFAULT_CALL_BUDGET, DEFAULT_TRACE_BUDGET, ExecutionBudgets,
+    RetentionRequirements,
+};
 
 /// Default blocks per segment (`N = 8192`).
 pub const DEFAULT_SEGMENT_BLOCKS: u64 = 8_192;
@@ -102,6 +105,27 @@ pub struct ExowareArchiveArgs {
     )]
     pub archive_exoware_timeout: Duration,
 
+    /// Whole-execution time budget for `eth_call` and `eth_simulateV1` over archived state.
+    #[arg(
+        long = "archive.exoware.call-budget",
+        id = "archive_exoware_call_budget",
+        default_value = "5s",
+        value_parser = humantime::parse_duration,
+        requires = "archive_exoware_url"
+    )]
+    pub archive_exoware_call_budget: Duration,
+
+    /// Whole-execution time budget for `trace_*`, `debug_trace*`, and `eth_callMany` over archived
+    /// state.
+    #[arg(
+        long = "archive.exoware.trace-budget",
+        id = "archive_exoware_trace_budget",
+        default_value = "10s",
+        value_parser = humantime::parse_duration,
+        requires = "archive_exoware_url"
+    )]
+    pub archive_exoware_trace_budget: Duration,
+
     /// Segments kept below the earliest served segment before rows are physically pruned.
     #[arg(
         long = "archive.exoware.prune-grace-segments",
@@ -130,6 +154,24 @@ pub struct ExowareArchiveArgs {
         requires = "archive_exoware_url"
     )]
     pub archive_exoware_min_retention_margin: u64,
+
+    /// Bytes of changesets prefetched per execution over archived state; `0` disables prefetch.
+    #[arg(
+        long = "archive.exoware.prefetch-bytes",
+        id = "archive_exoware_prefetch_bytes",
+        default_value_t = DEFAULT_PREFETCH_BYTES,
+        requires = "archive_exoware_url"
+    )]
+    pub archive_exoware_prefetch_bytes: usize,
+
+    /// Blocks after an execution's base block whose changesets are prefetched.
+    #[arg(
+        long = "archive.exoware.prefetch-blocks",
+        id = "archive_exoware_prefetch_blocks",
+        default_value_t = DEFAULT_PREFETCH_BLOCKS,
+        requires = "archive_exoware_url"
+    )]
+    pub archive_exoware_prefetch_blocks: u64,
 
     /// Bytes of the reader's cross-request cache; `0` disables caching.
     #[arg(
@@ -161,9 +203,13 @@ impl Default for ExowareArchiveArgs {
             archive_exoware_start_block: 0,
             archive_exoware_retain_segments: None,
             archive_exoware_timeout: DEFAULT_STORE_TIMEOUT,
+            archive_exoware_call_budget: DEFAULT_CALL_BUDGET,
+            archive_exoware_trace_budget: DEFAULT_TRACE_BUDGET,
             archive_exoware_prune_grace_segments: DEFAULT_PRUNE_GRACE_SEGMENTS,
             archive_exoware_export_batch_blocks: DEFAULT_EXPORT_BATCH_BLOCKS,
             archive_exoware_min_retention_margin: DEFAULT_MIN_RETENTION_MARGIN,
+            archive_exoware_prefetch_bytes: DEFAULT_PREFETCH_BYTES,
+            archive_exoware_prefetch_blocks: DEFAULT_PREFETCH_BLOCKS,
             archive_exoware_cache_bytes: DEFAULT_CACHE_BYTES,
             archive_exoware_connections: DEFAULT_STORE_CONNECTIONS,
         }
@@ -248,6 +294,13 @@ impl ArchiveBackend for ExowareArchiveArgs {
         }
     }
 
+    fn execution_budgets(&self) -> ExecutionBudgets {
+        ExecutionBudgets {
+            call: self.archive_exoware_call_budget,
+            trace: self.archive_exoware_trace_budget,
+        }
+    }
+
     fn build_reader(
         &self,
         node: Arc<dyn NodeState>,
@@ -270,10 +323,12 @@ impl ArchiveBackend for ExowareArchiveArgs {
             ExowareReaderOptions {
                 limits: ReaderLimits {
                     cache_bytes: self.archive_exoware_cache_bytes,
+                    prefetch_blocks: self.archive_exoware_prefetch_blocks,
                     ..ReaderLimits::default()
                 },
                 budget: self.archive_exoware_timeout,
                 retry_after,
+                prefetch_bytes: self.archive_exoware_prefetch_bytes,
             },
         )))
     }
@@ -348,9 +403,21 @@ mod tests {
             "2048",
             "--archive.exoware.connections",
             "4",
+            "--archive.exoware.call-budget",
+            "3s",
+            "--archive.exoware.trace-budget",
+            "20s",
+            "--archive.exoware.prefetch-bytes",
+            "1024",
+            "--archive.exoware.prefetch-blocks",
+            "32",
         ])
         .expect("valid flags parse");
         assert_eq!(args.archive_exoware_connections, 4);
+        assert_eq!(args.archive_exoware_call_budget, Duration::from_secs(3));
+        assert_eq!(args.archive_exoware_trace_budget, Duration::from_secs(20));
+        assert_eq!(args.archive_exoware_prefetch_bytes, 1024);
+        assert_eq!(args.archive_exoware_prefetch_blocks, 32);
         assert_eq!(args.archive_config(8453, B256::ZERO).unwrap().start_segment, 2);
 
         let url = ["--archive.exoware.url", "http://x"];

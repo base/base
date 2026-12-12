@@ -22,3 +22,4 @@ Default builds omit `base-archive-rpc` and `base-exoware-archive` completely. Ad
 - **`ArchiveEth` & `ArchiveConverter`:** Local-first, archive-on-prune overrides for blocks, transactions, receipts, logs, filters (`eth_getFilterLogs`), `eth_feeHistory`, and point state reads.
 - **`ProviderSource` & `RetentionCache`:** Reth provider adapter implementing `BlockSource` and `NodeState`, exact `LastFinalizedBlock` checking, and TTL-cached retention boundaries.
 - **`ArchiveExEx`:** Prune-hold `ExEx` releasing pruning up to the highest anchored archive head.
+- **`ArchiveExecutor`, `ArchiveStateProvider` & `ArchiveHistory`:** Dedicated `archive-exec` runtime and `PrunedHistory` hook bridging reth's `eth_call`, `eth_callMany`, `eth_simulateV1`, `trace_*`, and `debug_trace*` onto any backend's `ArchiveStateSession`.
