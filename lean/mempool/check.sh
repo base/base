@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Builds the Lean model of the mempool and its proofs, checks that the proofs use no `sorry` and
 # no axiom beyond Lean's standard ones, replays them through the kernel, and runs the
-# differential tests of the Rust pool, the Rust pool actor and the builder's selection against the
-# models, then checks that the tests tell mutants of the models apart from the Rust code, or a
-# proof breaks on them (mutants-pool.sh, mutants-actor.sh, mutants-selection.sh). Needs `lake`
-# (elan) and `cargo`.
+# differential tests of the Rust pool, the Rust pool actor, the builder's selection and the ingress
+# against the models, then checks that the tests tell mutants of the models apart from the Rust
+# code, or a proof breaks on them (mutants-pool.sh, mutants-actor.sh, mutants-selection.sh,
+# mutants-ingress.sh). Needs `lake` (elan) and `cargo`.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -55,7 +55,11 @@ MEMPOOL_LEAN_MODEL="$PWD/.lake/build/bin/mempool-model" \
 MEMPOOL_LEAN_MODEL="$PWD/.lake/build/bin/mempool-model" \
   cargo test --manifest-path ../../Cargo.toml -p base-execution-payload-builder \
   --test mempool_selection -- --ignored
+MEMPOOL_LEAN_MODEL="$PWD/.lake/build/bin/mempool-model" \
+  cargo test --manifest-path ../../Cargo.toml -p base-mempool-ingress \
+  --test lean_ingress -- --ignored
 
 ./mutants-pool.sh
 ./mutants-actor.sh
 ./mutants-selection.sh
+./mutants-ingress.sh

@@ -4984,15 +4984,21 @@ dependencies = [
 name = "base-mempool-ingress"
 version = "0.0.0"
 dependencies = [
+ "alloy-consensus 2.5.0",
+ "alloy-eips 2.5.0",
  "alloy-primitives",
+ "alloy-signer 2.5.0",
+ "alloy-signer-local 2.5.0",
  "base-health",
  "base-mempool-check",
  "base-mempool-rpc",
  "base-metrics",
  "base-observability-events",
  "eyre",
+ "futures",
  "jsonrpsee",
  "metrics",
+ "proptest",
  "serde_json",
  "tokio",
  "tokio-util",
