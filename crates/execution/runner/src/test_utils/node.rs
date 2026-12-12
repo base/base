@@ -1,6 +1,12 @@
 //! Local node setup with Base Sepolia chainspec
 
-use std::{any::Any, fmt, net::SocketAddr, path::PathBuf, sync::Arc};
+use std::{
+    any::Any,
+    fmt,
+    net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use alloy_provider::RootProvider;
 use alloy_rpc_client::RpcClient;
@@ -13,11 +19,12 @@ use reth_db::{
 };
 use reth_node_builder::{Node, NodeBuilder, NodeConfig, NodeHandle};
 use reth_node_core::{
-    args::{DatadirArgs, DiscoveryArgs, NetworkArgs, RpcServerArgs},
+    args::{DatadirArgs, DiscoveryArgs, NetworkArgs, PruningArgs, RpcServerArgs, StaticFilesArgs},
     dirs::{DataDirPath, MaybePlatformPath},
     exit::NodeExitFuture,
 };
 use reth_provider::providers::BlockchainProvider;
+use reth_rpc_server_types::RpcModuleSelection;
 use reth_tasks::Runtime;
 
 use crate::{
@@ -58,15 +65,45 @@ impl fmt::Debug for LocalNode {
     }
 }
 
+/// RPC server settings for a test node; each unset field keeps reth's default.
+#[derive(Debug, Clone, Default)]
+pub struct LocalNodeRpc {
+    /// `--rpc.gascap`, the gas bound for `eth_call` and `eth_estimateGas`.
+    pub gas_cap: Option<u64>,
+    /// `--rpc.max-logs-per-response`.
+    pub max_logs_per_response: Option<u64>,
+    /// `--http.api` and `--ws.api` modules (reth requires them equal on a shared port).
+    pub modules: Option<RpcModuleSelection>,
+    /// `--http.api` modules when configured independently from `--ws.api`.
+    pub http_modules: Option<RpcModuleSelection>,
+    /// `--ws.api` modules when configured independently from `--http.api`.
+    pub ws_modules: Option<RpcModuleSelection>,
+    /// `--rpc-cache.max-blocks`.
+    pub cache_blocks: Option<u32>,
+}
+
+/// Prune and static-file settings for a test node that keeps only recent history.
+///
+/// Static-file segments are pruned a whole file at a time, so a short retention window only
+/// takes effect with small `blocks_per_file_*` values.
+#[derive(Debug, Clone, Default)]
+pub struct LocalNodeRetention {
+    /// `--prune.*` settings.
+    pub pruning: PruningArgs,
+    /// `--static-files.*` settings.
+    pub static_files: StaticFilesArgs,
+}
+
 impl LocalNode {
-    /// Launch a new local node with the provided extensions and chain spec, and
-    /// `rpc_gas_cap` as its `--rpc.gascap` and `engine_api_store` as its
-    /// `--debug.engine-api-store` when set.
+    /// Launch a new local node with the provided extensions and chain spec, `rpc` as its RPC
+    /// server settings, and `engine_api_store` as its `--debug.engine-api-store` when set.
+    /// `retention` replaces the default (archive) prune and static-file settings when set.
     pub async fn new(
         extensions: Vec<Box<dyn BaseNodeExtension>>,
         chain_spec: Arc<BaseChainSpec>,
-        rpc_gas_cap: Option<u64>,
+        rpc: LocalNodeRpc,
         engine_api_store: Option<PathBuf>,
+        retention: Option<LocalNodeRetention>,
     ) -> Result<Self> {
         let exec = Runtime::test();
 
@@ -85,8 +122,31 @@ impl LocalNode {
         let mut rpc_args =
             RpcServerArgs::default().with_unused_ports().with_http().with_auth_ipc().with_ws();
         rpc_args.auth_ipc_path = unique_ipc_path;
-        if let Some(rpc_gas_cap) = rpc_gas_cap {
+        if let Some(rpc_gas_cap) = rpc.gas_cap {
             rpc_args.rpc_gas_cap = rpc_gas_cap;
+        }
+        if let Some(max) = rpc.max_logs_per_response {
+            rpc_args.rpc_max_logs_per_response = max.into();
+        }
+        if let Some(modules) = rpc.modules {
+            // reth requires the same modules on HTTP and WS when they share a port.
+            rpc_args.ws_api = Some(modules.clone());
+            rpc_args.http_api = Some(modules);
+        }
+        let separate_ws_port = rpc.http_modules.is_some() || rpc.ws_modules.is_some();
+        if separate_ws_port {
+            rpc_args.http_addr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+            rpc_args.ws_addr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+            if let Some(modules) = rpc.http_modules {
+                rpc_args.http_api = Some(modules);
+            }
+            if let Some(modules) = rpc.ws_modules {
+                rpc_args.ws_api = Some(modules);
+            }
+        }
+        if let Some(max) = rpc.cache_blocks {
+            rpc_args.rpc_state_cache.max_blocks = max;
+            rpc_args.rpc_state_cache.max_receipts = max;
         }
 
         let base_node = BaseNode::new(RollupArgs::default());
@@ -97,6 +157,14 @@ impl LocalNode {
             .with_network(network_config)
             .with_rpc(rpc_args)
             .with_unused_ports();
+        if separate_ws_port {
+            // Keep HTTP and WS on `127.0.0.1` (portable to macOS where `127.0.0.2` fails with
+            // `EADDRNOTAVAIL`) while giving WS a distinct non-zero port so reth does not merge
+            // HTTP and WS onto one server when both ports are 0.
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+            node_config.rpc.ws_port = listener.local_addr()?.port();
+            drop(listener);
+        }
 
         // The Engine API test harness builds blocks back-to-back and expects each canonical head to
         // be immediately usable as the next payload parent. Persist canonical blocks immediately so
@@ -104,6 +172,10 @@ impl LocalNode {
         // that reth 2.3.0 now consults during state-root/proof work.
         node_config.engine.persistence_threshold = 0;
         node_config.debug.engine_api_store = engine_api_store;
+        if let Some(retention) = retention {
+            node_config = node_config.with_pruning(retention.pruning);
+            node_config.static_files = retention.static_files;
+        }
 
         let datadir_path = MaybePlatformPath::<DataDirPath>::from(db_path.clone());
         node_config = node_config
@@ -173,6 +245,12 @@ impl LocalNode {
     /// Build an Engine API client that talks to the node's IPC endpoint.
     pub fn engine_api(&self) -> Result<EngineApi<crate::test_utils::engine::IpcEngine>> {
         EngineApi::<crate::test_utils::engine::IpcEngine>::new(self.engine_ipc_path.clone())
+    }
+
+    /// Data directory of the node: MDBX lives in it directly, with `static_files/` and
+    /// `rocksdb/` inside it.
+    pub fn datadir(&self) -> &Path {
+        &self._db_path
     }
 
     /// Clone the underlying blockchain provider so callers can inspect chain state.

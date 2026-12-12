@@ -52,9 +52,9 @@ pub use metrics::Metrics;
 
 mod sync;
 pub use sync::{
-    ForkchoiceCheckpointError, ForkchoiceCheckpointLabel, ForkchoiceCheckpointReader,
-    L2ForkchoiceState, NoopForkchoiceCheckpointReader, SyncStartError, find_starting_forkchoice,
-    find_starting_forkchoice_with_checkpoint_reader,
+    ForkchoiceCheckpointError, ForkchoiceCheckpointLabel, ForkchoiceCheckpointReader, HistoryWalk,
+    L2ForkchoiceState, NoopForkchoiceCheckpointReader, SyncStartError, SyncWalkPhase,
+    find_starting_forkchoice, find_starting_forkchoice_with_checkpoint_reader,
 };
 
 #[cfg(any(test, feature = "test-utils"))]
