@@ -41,10 +41,10 @@ use tracing::debug;
 
 use crate::{
     Admission, BasePooledTx, BaseTransactionValidator, BestTransactionsHold, DormancyBuild,
-    DormancyWake, GuardLimits, GuardMetrics, InvalidationCause, InvalidationKey, LimitRejection,
-    MempoolGuard, ParkableBestTransactions, ParkableTransactionPool, ParkedBestTransactions,
-    PoolStore, StateDiffInvalidation, UnixMillis, ValidityDormancyMode, ValidityPoolFullReason,
-    ValidityPoolLimits, ValidityPoolMetrics, WokenLane,
+    DormancyWake, FeeCaps, GuardLimits, GuardMetrics, InvalidationCause, InvalidationKey,
+    LimitRejection, MempoolGuard, ParkableBestTransactions, ParkableTransactionPool,
+    ParkedBestTransactions, PoolStore, StateDiffInvalidation, UnixMillis, ValidityDormancyMode,
+    ValidityPoolFullReason, ValidityPoolLimits, ValidityPoolMetrics, WokenLane,
     best::{BridgedDescendants, MergeBestTransactions},
     two_d_nonce_pool::{
         Bid, InsertOutcome, LaneCursor, LaneId, LaneUpdate, SidecarLimits, TwoDNoncePool,
@@ -322,7 +322,10 @@ where
             payer_allowlisted: class.payer_allowlisted,
             payer_balance: class.payer_balance,
             max_cost: class.max_cost,
-            priority: transaction.priority_fee_or_price(),
+            fee_caps: FeeCaps {
+                max_fee_per_gas: transaction.max_fee_per_gas(),
+                max_priority_fee_per_gas: transaction.priority_fee_or_price(),
+            },
             watch_set,
         })
     }
@@ -449,13 +452,14 @@ where
                 .flat_map(|diff| validity.sender_transaction_hashes(&diff.address))
                 .collect::<Vec<_>>()
         };
+        let base_fee = self.protocol_pool.block_info().pending_basefee;
         let dropped = {
             let mut guard = self.guard.write();
             let mut dropped = guard.invalidate_exact(exact);
             dropped.extend(behind.into_iter().filter(|hash| guard.release(hash)));
             for diff in diffs {
                 if let Some(balance) = diff.balance {
-                    dropped.extend(guard.on_balance_changed(diff.address, balance));
+                    dropped.extend(guard.on_balance_changed(diff.address, balance, base_fee));
                 }
             }
             dropped.extend(delegated);
@@ -2644,10 +2648,15 @@ where
         let mut dropped = self.validity.pool.read().unaffordable_transactions(
             accounts.iter().map(|account| (account.address, account.balance)),
         );
+        let base_fee = self.protocol_pool.block_info().pending_basefee;
         {
             let mut guard = self.guard.write();
             for account in &accounts {
-                dropped.extend(guard.on_balance_changed(account.address, account.balance));
+                dropped.extend(guard.on_balance_changed(
+                    account.address,
+                    account.balance,
+                    base_fee,
+                ));
             }
         }
         let invalidated = self.remove_from_stores(dropped, RemoveMode::Exact);
@@ -6427,6 +6436,45 @@ mod tests {
             "{error:?}"
         );
         assert!(pool.guard.read().contains(&replacement));
+    }
+
+    #[tokio::test]
+    async fn allowlisted_payer_balance_drop_evicts_by_effective_tip_at_the_pending_base_fee() {
+        let signer = signer();
+        let (pool, client) = build_integration_pool_with_policies(PoolPolicies {
+            allowlisted_payers: vec![signer.address()],
+            ..Default::default()
+        });
+        let with_fees = |nonce_key: u64, max_fee_per_gas, max_priority_fee_per_gas| {
+            let tx = TxBase {
+                nonce_key: U256::from(nonce_key),
+                max_fee_per_gas,
+                max_priority_fee_per_gas,
+                gas_limit: 1_000_000,
+                ..policy_tx(U256::ZERO)
+            };
+            sign_eoa_base_tx(&signer, tx).with_validity_predicates(resting_predicates())
+        };
+        // The higher declared priority fee sits under a fee cap that the pending
+        // base fee will exceed.
+        let capped_tx = with_fees(1, 2_999, 2_999);
+        let executable_tx = with_fees(2, 4_000, 1);
+        let balance = *capped_tx.cost() + *executable_tx.cost();
+        client.add_account(signer.address(), ExtendedAccount::new(0, balance));
+        let capped = add(&pool, capped_tx).await;
+        let executable = add(&pool, executable_tx).await;
+
+        pool.set_block_info(BlockInfo { pending_basefee: 3_000, ..pool.block_info() });
+        // The new balance covers either transaction alone, but not both.
+        let removed = pool.apply_state_diff(&[AccountStateDiff {
+            address: signer.address(),
+            balance: Some(balance - U256::from(1)),
+            ..Default::default()
+        }]);
+
+        assert_eq!(removed.iter().map(|tx| *tx.hash()).collect::<Vec<_>>(), vec![capped]);
+        assert!(pool.guard.read().contains(&executable));
+        assert!(pool.get(&executable).is_some());
     }
 
     #[tokio::test]
