@@ -12,3 +12,5 @@ import Mempool.Actor
 import Mempool.Actor.Proofs
 import Mempool.Selection
 import Mempool.Selection.Proofs
+import Mempool.Ingress
+import Mempool.Ingress.Proofs

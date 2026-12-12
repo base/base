@@ -37,3 +37,13 @@ import Mempool
 #print axioms Mempool.Selection.unwritten_unchanged
 #print axioms Mempool.Selection.explains_complete
 #print axioms Mempool.Selection.conditions_hold_exact
+#print axioms Mempool.Ingress.verdict_once
+#print axioms Mempool.Ingress.verdict_source
+#print axioms Mempool.Ingress.shadow_inert
+#print axioms Mempool.Ingress.no_leader_exact
+#print axioms Mempool.Ingress.bytes_exact
+#print axioms Mempool.Ingress.fifo_conservation
+#print axioms Mempool.Ingress.gap_never_lost
+#print axioms Mempool.Ingress.read_target
+#print axioms Mempool.Ingress.resolve_bound
+#print axioms Mempool.Ingress.gap_delivered

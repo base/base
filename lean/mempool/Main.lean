@@ -2,6 +2,7 @@ import Lean.Data.Json
 import Mempool.Pool
 import Mempool.Actor
 import Mempool.Selection
+import Mempool.Ingress
 
 /-!
 The model as a process for the differential tests: one JSON input per line on stdin, one JSON
@@ -10,7 +11,9 @@ answer per line on stdout. The first line is `init`. See `tests/lean_model.rs` i
 `flips` answers which conditions a change of a value flips, `actor` drives the actor model
 of `Mempool/Actor.lean` (see `tests/lean_actor.rs` in `crates/execution/mempool-actor`), and
 `selection` drives the model of the builder's pick of `Mempool/Selection.lean` (see
-`tests/mempool_selection.rs` in `crates/execution/payload`).
+`tests/mempool_selection.rs` in `crates/execution/payload`), and `ingress` drives the model of
+the ingress of `Mempool/Ingress.lean` (see `tests/lean_ingress.rs` in
+`crates/execution/mempool-ingress`).
 -/
 
 open Lean Mempool
@@ -333,6 +336,70 @@ partial def selectionSession (stdin stdout : IO.FS.Stream) (s : Selection.Sel) :
     stdout.flush
     selectionSession stdin stdout s
 
+def parseV (j : Json) : Except String Ingress.V := do
+  match (← fromJson? j : Array Json).toList with
+  | [k] => if k == .str "held" then pure .held else throw "unknown verdict"
+  | [k, r] =>
+    let reason : Nat ← fromJson? r
+    if k == .str "not_now" then pure (.notNow reason)
+    else if k == .str "final" then pure (.final reason)
+    else throw "unknown verdict"
+  | _ => throw "a verdict is a kind and a reason"
+
+def resJson : Option Ingress.Res → Json
+  | none => .null
+  | some (.wire .held) => Json.arr #["held"]
+  | some (.wire (.notNow r)) => Json.arr #["not_now", toJson r]
+  | some (.wire (.final r)) => Json.arr #["final", toJson r]
+  | some .finalAtIngress => Json.arr #["final_at_ingress"]
+  | some .noLeader => Json.arr #["no_leader"]
+  | some .timeout => Json.arr #["timeout"]
+
+/-- What the ingress test compares: the read target, each replica's call in flight (the
+submissions of its batch and the gap flag it carries) and outbox length, and each submission's
+verdict, null while it waits. -/
+def observeIngress (s : Ingress.Ing) : Json :=
+  let reps := (List.range s.n).map fun i =>
+    let r := s.rep i
+    Json.mkObj [
+      ("call", match r.inflight with
+        | none => Json.null
+        | some c => Json.arr #[toJson (c.batch.map (·.sub)), toJson c.gapSent]),
+      ("outbox", toJson r.outbox.length)]
+  Json.mkObj [
+    ("leader", toJson s.read),
+    ("reps", Json.arr reps.toArray),
+    ("verdicts", Json.arr (s.subs.reverse.map fun h =>
+      Json.arr #[toJson h, resJson (s.verdict h)]).toArray)]
+
+/-- The ingress step one line asks for. -/
+def ingressOp (j : Json) : Except String Ingress.Op := do
+  match (← field j "msg" : String) with
+  | "submit" => pure (.submit (← field j "sub") (← field j "size"))
+  | "refuse" => pure (.refuse (← field j "sub"))
+  | "start" => pure (.start (← field j "replica"))
+  | "reply" =>
+    let i ← field j "replica"
+    match j.getObjValD "verdicts" with
+    | .null => pure (.reply i .fail)
+    | vs => pure (.reply i (.ok (← field j "leader")
+        (← (← fromJson? vs : Array Json).toList.mapM parseV)))
+  | "tick" => pure (.tick (← field j "sub"))
+  | m => throw s!"unknown ingress message {m}"
+
+/-- The ingress session: the first line names the outbox bound and which replicas may lead,
+each next line is one step, answered with what the test compares. -/
+partial def ingressSession (stdin stdout : IO.FS.Stream) (s : Ingress.Ing) : IO Unit := do
+  let line ← stdin.getLine
+  if line.isEmpty then return
+  match Json.parse line >>= ingressOp with
+  | .error e => throw (IO.userError s!"bad ingress message: {e}")
+  | .ok op =>
+    let s := s.step op
+    stdout.putStrLn (observeIngress s).compress
+    stdout.flush
+    ingressSession stdin stdout s
+
 /-- Answers one command per line: a session that starts with `{"op": "flips", ...}` asks only
 that. -/
 partial def commands (stdin : IO.FS.Stream) (stdout : IO.FS.Stream) (line : String) : IO Unit := do
@@ -376,6 +443,16 @@ def main : IO Unit := do
         stdout.putStrLn (Json.mkObj []).compress
         stdout.flush
         return ← selectionSession stdin stdout s
+    if (j.getObjValD "op") == .str "ingress" then
+      let start : Except String Ingress.Ing := do
+        let mayLead : Array Bool ← field j "may_lead"
+        pure (Ingress.init mayLead.size (← field j "cap") fun i => mayLead.getD i false)
+      match start with
+      | .error e => throw (IO.userError s!"bad ingress init: {e}")
+      | .ok s =>
+        stdout.putStrLn (observeIngress s).compress
+        stdout.flush
+        return ← ingressSession stdin stdout s
     if !(j.getObjValD "op").isNull then
       return ← commands stdin stdout init
   let state : Except String State := do

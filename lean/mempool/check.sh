@@ -43,6 +43,8 @@ lake env leanchecker Mempool.Actor
 lake env leanchecker Mempool.Actor.Proofs
 lake env leanchecker Mempool.Selection
 lake env leanchecker Mempool.Selection.Proofs
+lake env leanchecker Mempool.Ingress
+lake env leanchecker Mempool.Ingress.Proofs
 
 MEMPOOL_LEAN_MODEL="$PWD/.lake/build/bin/mempool-model" \
   cargo test --manifest-path ../../Cargo.toml -p base-mempool \
