@@ -80,5 +80,10 @@ pub use reader::{
     LOG_CHUNKS_IN_FLIGHT, LOG_POSTINGS_IN_FLIGHT, ReaderLimits,
 };
 
+mod handle;
+pub use handle::{
+    DynNodeState, ExowareHistoryReader, ExowareReaderOptions, ExowareStateSession, OpenAttemptGuard,
+};
+
 #[cfg(test)]
 pub mod test_utils;
