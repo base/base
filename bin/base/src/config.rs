@@ -9,10 +9,6 @@ use base_common_chains::ChainConfig;
 use base_consensus_cli::ConsensusChainArgs;
 use base_execution_chainspec::BaseChainSpec;
 use eyre::WrapErr;
-use figment::{
-    Figment,
-    providers::{Env, Format, Serialized, Toml},
-};
 use serde::{Deserialize, Serialize};
 
 /// Prefix for chain configuration environment variables.
@@ -109,119 +105,166 @@ impl ChainResolver {
         );
     }
 
-    /// Resolves the configured chain input.
+    /// Resolves the configured chain input using process environment variables.
     pub(crate) fn resolve(&self) -> eyre::Result<ResolvedChainConfig> {
+        let env = std::env::vars_os()
+            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)));
+        self.resolve_with_env(env)
+    }
+
+    /// Resolves the configured chain input using the supplied environment variables.
+    pub(crate) fn resolve_with_env<I, K, V>(&self, env: I) -> eyre::Result<ResolvedChainConfig>
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<str>,
+        V: AsRef<str>,
+    {
         match &self.chain {
             ChainArg::BuiltIn(chain) => {
                 let config = ChainConfig::from_base_chain(chain)
                     .ok_or_else(|| eyre::eyre!("unknown built-in chain `{chain}`"))?;
-                let defaults = ResolvedChainConfig {
-                    name: chain.clone(),
-                    l2_chain_id: config.chain_id,
-                    l1_chain_id: config.l1_chain_id,
+                let mut partial = PartialChainConfig {
+                    name: Some(chain.clone()),
+                    l2_chain_id: Some(config.chain_id),
+                    l1_chain_id: Some(config.l1_chain_id),
                 };
-                let figment = Figment::from(Serialized::defaults(defaults))
-                    .merge(Env::prefixed(BASE_CHAIN_ENV_PREFIX));
-                Self::extract(figment, ChainArg::BuiltIn(chain.clone()))
+                partial.apply_env(env).and_then(|()| partial.into_resolved()).wrap_err_with(|| {
+                    format!("failed to resolve chain config for built-in chain `{chain}`")
+                })
             }
-            ChainArg::File(path) => Self::resolve_file(path),
+            ChainArg::File(path) => Self::resolve_file_with_env(path, env),
         }
     }
 
-    /// Resolves a chain config from a TOML file.
-    pub(crate) fn resolve_file(path: &Path) -> eyre::Result<ResolvedChainConfig> {
-        let figment =
-            Figment::new().merge(Toml::file(path)).merge(Env::prefixed(BASE_CHAIN_ENV_PREFIX));
-        Self::extract(figment, ChainArg::File(path.to_path_buf()))
+    /// Resolves a chain config from a TOML file using the supplied environment variables.
+    pub(crate) fn resolve_file_with_env<I, K, V>(
+        path: &Path,
+        env: I,
+    ) -> eyre::Result<ResolvedChainConfig>
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<str>,
+        V: AsRef<str>,
+    {
+        (|| -> eyre::Result<ResolvedChainConfig> {
+            let contents = std::fs::read_to_string(path)?;
+            let mut partial: PartialChainConfig = toml::from_str(&contents)?;
+            partial.apply_env(env)?;
+            partial.into_resolved()
+        })()
+        .wrap_err_with(|| format!("failed to resolve chain config from {}", path.display()))
+    }
+}
+
+/// Partially populated chain config before applying environment overrides.
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct PartialChainConfig {
+    /// Human-readable chain name.
+    pub(crate) name: Option<String>,
+    /// L2 chain ID.
+    pub(crate) l2_chain_id: Option<u64>,
+    /// L1 chain ID.
+    pub(crate) l1_chain_id: Option<u64>,
+}
+
+impl PartialChainConfig {
+    /// Applies `BASE_CHAIN_*` environment variable overrides.
+    pub(crate) fn apply_env<I, K, V>(&mut self, env: I) -> eyre::Result<()>
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<str>,
+        V: AsRef<str>,
+    {
+        for (key, value) in env {
+            let key = key.as_ref();
+            let Some(suffix) = key.get(..BASE_CHAIN_ENV_PREFIX.len()).and_then(|prefix| {
+                prefix
+                    .eq_ignore_ascii_case(BASE_CHAIN_ENV_PREFIX)
+                    .then(|| &key[BASE_CHAIN_ENV_PREFIX.len()..])
+            }) else {
+                continue;
+            };
+            let value = value.as_ref();
+            if suffix.eq_ignore_ascii_case("name") {
+                self.name = Some(value.to_owned());
+            } else if suffix.eq_ignore_ascii_case("l2_chain_id") {
+                self.l2_chain_id = Some(
+                    value
+                        .parse::<u64>()
+                        .wrap_err_with(|| format!("invalid integer for `{key}`: `{value}`"))?,
+                );
+            } else if suffix.eq_ignore_ascii_case("l1_chain_id") {
+                self.l1_chain_id = Some(
+                    value
+                        .parse::<u64>()
+                        .wrap_err_with(|| format!("invalid integer for `{key}`: `{value}`"))?,
+                );
+            }
+        }
+        Ok(())
     }
 
-    /// Extracts the merged chain config.
-    pub(crate) fn extract(figment: Figment, source: ChainArg) -> eyre::Result<ResolvedChainConfig> {
-        figment.extract::<ResolvedChainConfig>().wrap_err_with(|| match &source {
-            ChainArg::BuiltIn(chain) => {
-                format!("failed to resolve chain config for built-in chain `{chain}`")
-            }
-            ChainArg::File(path) => {
-                format!("failed to resolve chain config from {}", path.display())
-            }
+    /// Finalizes the partial config into a [`ResolvedChainConfig`].
+    pub(crate) fn into_resolved(self) -> eyre::Result<ResolvedChainConfig> {
+        Ok(ResolvedChainConfig {
+            name: self.name.ok_or_else(|| eyre::eyre!("missing field `name`"))?,
+            l2_chain_id: self
+                .l2_chain_id
+                .ok_or_else(|| eyre::eyre!("missing field `l2_chain_id`"))?,
+            l1_chain_id: self
+                .l1_chain_id
+                .ok_or_else(|| eyre::eyre!("missing field `l1_chain_id`"))?,
         })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use figment::Jail;
-
     use super::*;
 
-    #[allow(clippy::result_large_err)]
-    fn with_cleared_env(test: impl FnOnce(&mut Jail) -> figment::Result<()>) {
-        Jail::expect_with(|jail| {
-            jail.clear_env();
-            test(jail)
-        });
-    }
+    const EMPTY_ENV: [(&str, &str); 0] = [];
 
     #[test]
-    #[allow(clippy::result_large_err)]
     fn resolves_mainnet_builtin() {
-        with_cleared_env(|_| {
-            let resolved = ChainResolver::new(Some(ChainArg::BuiltIn("mainnet".to_owned())))
-                .resolve()
-                .unwrap();
+        let resolved = ChainResolver::new(Some(ChainArg::BuiltIn("mainnet".to_owned())))
+            .resolve_with_env(EMPTY_ENV)
+            .unwrap();
 
-            assert_eq!(resolved.name, "mainnet");
-            assert_eq!(resolved.l2_chain_id, 8453);
-            assert_eq!(resolved.l1_chain_id, 1);
-
-            Ok(())
-        });
+        assert_eq!(resolved.name, "mainnet");
+        assert_eq!(resolved.l2_chain_id, 8453);
+        assert_eq!(resolved.l1_chain_id, 1);
     }
 
     #[test]
-    #[allow(clippy::result_large_err)]
     fn resolves_sepolia_builtin() {
-        with_cleared_env(|_| {
-            let resolved = ChainResolver::new(Some(ChainArg::BuiltIn("sepolia".to_owned())))
-                .resolve()
-                .unwrap();
+        let resolved = ChainResolver::new(Some(ChainArg::BuiltIn("sepolia".to_owned())))
+            .resolve_with_env(EMPTY_ENV)
+            .unwrap();
 
-            assert_eq!(resolved.name, "sepolia");
-            assert_eq!(resolved.l2_chain_id, 84532);
-            assert_eq!(resolved.l1_chain_id, 11155111);
-
-            Ok(())
-        });
+        assert_eq!(resolved.name, "sepolia");
+        assert_eq!(resolved.l2_chain_id, 84532);
+        assert_eq!(resolved.l1_chain_id, 11155111);
     }
 
     #[test]
-    #[allow(clippy::result_large_err)]
     fn resolves_zeronet_builtin() {
-        with_cleared_env(|_| {
-            let resolved = ChainResolver::new(Some(ChainArg::BuiltIn("zeronet".to_owned())))
-                .resolve()
-                .unwrap();
+        let resolved = ChainResolver::new(Some(ChainArg::BuiltIn("zeronet".to_owned())))
+            .resolve_with_env(EMPTY_ENV)
+            .unwrap();
 
-            assert_eq!(resolved.name, "zeronet");
-            assert_eq!(resolved.l2_chain_id, 763360);
-
-            Ok(())
-        });
+        assert_eq!(resolved.name, "zeronet");
+        assert_eq!(resolved.l2_chain_id, 763360);
     }
 
     #[test]
-    #[allow(clippy::result_large_err)]
     fn resolves_dev_builtin() {
-        with_cleared_env(|_| {
-            let resolved =
-                ChainResolver::new(Some(ChainArg::BuiltIn("dev".to_owned()))).resolve().unwrap();
+        let resolved = ChainResolver::new(Some(ChainArg::BuiltIn("dev".to_owned())))
+            .resolve_with_env(EMPTY_ENV)
+            .unwrap();
 
-            assert_eq!(resolved.name, "dev");
-            assert_eq!(resolved.l2_chain_id, 84538453);
-            assert_eq!(resolved.l1_chain_id, 1337);
-
-            Ok(())
-        });
+        assert_eq!(resolved.name, "dev");
+        assert_eq!(resolved.l2_chain_id, 84538453);
+        assert_eq!(resolved.l1_chain_id, 1337);
     }
 
     #[test]
@@ -252,37 +295,82 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::result_large_err)]
     fn resolves_legacy_base_name_to_mainnet() {
-        with_cleared_env(|_| {
-            let chain: ChainArg = "base".parse().unwrap();
-            let resolved = ChainResolver::new(Some(chain)).resolve().unwrap();
+        let chain: ChainArg = "base".parse().unwrap();
+        let resolved = ChainResolver::new(Some(chain)).resolve_with_env(EMPTY_ENV).unwrap();
 
-            assert_eq!(resolved.name, "mainnet");
-            assert_eq!(resolved.l2_chain_id, 8453);
-            assert_eq!(resolved.l1_chain_id, 1);
-
-            Ok(())
-        });
+        assert_eq!(resolved.name, "mainnet");
+        assert_eq!(resolved.l2_chain_id, 8453);
+        assert_eq!(resolved.l1_chain_id, 1);
     }
 
     #[test]
-    #[allow(clippy::result_large_err)]
     fn resolves_custom_toml_file() {
-        with_cleared_env(|jail| {
-            let path = jail.directory().join("chain.toml");
-            jail.create_file(
-                &path,
-                "name = \"custom-chain\"\nl2_chain_id = 999\nl1_chain_id = 11155111\n",
-            )?;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chain.toml");
+        std::fs::write(
+            &path,
+            "name = \"custom-chain\"\nl2_chain_id = 999\nl1_chain_id = 11155111\n",
+        )
+        .unwrap();
 
-            let resolved = ChainResolver::resolve_file(&path).unwrap();
+        let resolved = ChainResolver::resolve_file_with_env(&path, EMPTY_ENV).unwrap();
 
-            assert_eq!(resolved.name, "custom-chain");
-            assert_eq!(resolved.l2_chain_id, 999);
-            assert_eq!(resolved.l1_chain_id, 11155111);
+        assert_eq!(resolved.name, "custom-chain");
+        assert_eq!(resolved.l2_chain_id, 999);
+        assert_eq!(resolved.l1_chain_id, 11155111);
+    }
 
-            Ok(())
-        });
+    #[test]
+    fn env_overrides_builtin_config() {
+        let resolved = ChainResolver::new(Some(ChainArg::BuiltIn("dev".to_owned())))
+            .resolve_with_env([
+                ("BASE_CHAIN_NAME", "custom-dev"),
+                ("base_chain_l2_chain_id", "42"),
+                ("BASE_CHAIN_L1_CHAIN_ID", "7"),
+                ("BASE_CHAIN_IGNORED", "value"),
+            ])
+            .unwrap();
+
+        assert_eq!(resolved.name, "custom-dev");
+        assert_eq!(resolved.l2_chain_id, 42);
+        assert_eq!(resolved.l1_chain_id, 7);
+    }
+
+    #[test]
+    fn env_completes_and_overrides_toml_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chain.toml");
+        std::fs::write(&path, "name = \"from-toml\"\nl1_chain_id = 1\n").unwrap();
+
+        let resolved = ChainResolver::resolve_file_with_env(
+            &path,
+            [("BASE_CHAIN_L2_CHAIN_ID", "999"), ("BASE_CHAIN_NAME", "from-env")],
+        )
+        .unwrap();
+
+        assert_eq!(resolved.name, "from-env");
+        assert_eq!(resolved.l2_chain_id, 999);
+        assert_eq!(resolved.l1_chain_id, 1);
+    }
+
+    #[test]
+    fn rejects_invalid_env_chain_id() {
+        let err = ChainResolver::new(Some(ChainArg::BuiltIn("dev".to_owned())))
+            .resolve_with_env([("BASE_CHAIN_L2_CHAIN_ID", "not-a-number")])
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("failed to resolve chain config for built-in chain `dev`")
+        );
+    }
+
+    #[test]
+    fn rejects_missing_toml_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chain.toml");
+        std::fs::write(&path, "name = \"incomplete\"\nl1_chain_id = 1\n").unwrap();
+
+        let err = ChainResolver::resolve_file_with_env(&path, EMPTY_ENV).unwrap_err();
+        assert!(err.to_string().contains("failed to resolve chain config from"));
     }
 }

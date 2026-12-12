@@ -54,7 +54,7 @@ tokio.workspace = true
 tracing.workspace = true
 tokio-util.workspace = true
 serde = { workspace = true, features = ["derive"] }
-figment = { workspace = true, features = ["env", "toml"] }
+toml = { workspace = true, features = ["parse", "serde"] }
 
 [dev-dependencies]
 url.workspace = true
@@ -62,7 +62,6 @@ rstest.workspace = true
 tempfile.workspace = true
 serde_json.workspace = true
 base-common-genesis.workspace = true
-figment = { workspace = true, features = ["test"] }
 reqwest = { workspace = true, default-features = true }
 axum = { workspace = true, features = ["tokio", "http1", "http2"] }
 tokio = { workspace = true, features = ["net", "time", "macros", "process", "rt-multi-thread"] }
