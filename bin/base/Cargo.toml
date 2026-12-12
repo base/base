@@ -78,7 +78,10 @@ default = [
 batcher = [ "dep:base-batcher-cli" ]
 reth-commands = []
 asm-keccak = [ "base-execution-cli/asm-keccak" ]
-keccak-cache-global = [ "base-execution-cli/keccak-cache-global" ]
+keccak-cache-global = [
+	"base-execution-cli/keccak-cache-global",
+	"base-reth-cli/keccak-cache-global",
+]
 jemalloc = [
 	"base-builder-core/jemalloc",
 	"base-execution-cli/jemalloc",

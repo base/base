@@ -5945,6 +5945,7 @@ dependencies = [
 name = "base-reth-cli"
 version = "0.0.0"
 dependencies = [
+ "alloy-primitives",
  "base-common-chains",
  "base-snapshot-manifest",
  "reth-cli-commands",
