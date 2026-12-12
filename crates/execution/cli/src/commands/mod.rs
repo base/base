@@ -12,6 +12,8 @@ use reth_cli_commands::{
 
 use crate::chainspec::BaseChainSpecParser;
 
+mod archive_backfill;
+pub use archive_backfill::ArchiveBackfillCommand;
 pub mod base_proofs;
 pub mod download;
 mod genesis_output_root;
@@ -54,6 +56,8 @@ pub enum MaintenanceCommand {
     SnapshotManifest(SnapshotManifestCommand),
     /// Download Base node snapshots from R2 storage.
     Download(download::BaseDownloadCommand<BaseChainSpecParser>),
+    /// Publish historical archive segments from a read-only archival datadir.
+    ArchiveBackfill(Box<ArchiveBackfillCommand>),
 }
 
 /// Execution-layer maintenance subcommands re-exposed under `base reth`.
@@ -157,6 +161,9 @@ pub enum Commands<Ext: clap::Args + fmt::Debug = NoArgs> {
     /// Download Base node snapshots from R2 storage.
     #[command(name = "download")]
     Download(download::BaseDownloadCommand<BaseChainSpecParser>),
+    /// Export finalized history from an archival datadir into the Exoware archive.
+    #[command(name = "archive-backfill")]
+    ArchiveBackfill(Box<ArchiveBackfillCommand>),
 }
 
 impl<Ext: clap::Args + fmt::Debug> Commands<Ext> {
@@ -178,6 +185,7 @@ impl<Ext: clap::Args + fmt::Debug> Commands<Ext> {
             Self::BaseProofs(cmd) => cmd.chain_spec(),
             Self::SnapshotManifest(_) => None,
             Self::Download(cmd) => cmd.chain_spec(),
+            Self::ArchiveBackfill(cmd) => cmd.chain_spec(),
         }
     }
 
@@ -214,6 +222,7 @@ impl<Ext: clap::Args + fmt::Debug> Commands<Ext> {
             Self::BaseProofs(cmd) => Err(Box::new(MaintenanceCommand::BaseProofs(cmd))),
             Self::SnapshotManifest(cmd) => Err(Box::new(MaintenanceCommand::SnapshotManifest(cmd))),
             Self::Download(cmd) => Err(Box::new(MaintenanceCommand::Download(cmd))),
+            Self::ArchiveBackfill(cmd) => Err(Box::new(MaintenanceCommand::ArchiveBackfill(cmd))),
         }
     }
 }

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use alloy_consensus::BlockHeader;
 use alloy_evm::{
@@ -28,7 +28,7 @@ use reth_rpc_eth_api::{
     },
 };
 use reth_rpc_eth_types::{
-    EthApiError,
+    EthApiError, StateCacheDb,
     error::{AsEthApiError, FromEthApiError},
     simulate::{self, EthSimulateError},
 };
@@ -41,7 +41,7 @@ use revm::{
 };
 use revm_inspectors::transfer::TransferInspector;
 
-use crate::{BaseEthApi, BaseEthApiError, eth::RpcNodeCore};
+use crate::{BaseEthApi, BaseEthApiError, ExecutionKind, SpeculativePass, eth::RpcNodeCore};
 
 /// Rejects base fees that the execution environment cannot represent.
 fn ensure_base_fee_fits(overrides: Option<&BlockOverrides>) -> Result<(), EthApiError> {
@@ -94,7 +94,7 @@ where
         // Load the state of the block resolved above: resolving a tag such as `latest` again
         // could return a newer block than `parent`.
         let state_at = if block.is_pending() { block } else { parent.hash().into() };
-        self.spawn_with_state_at_block(state_at, move |this, db| {
+        self.execution_task(state_at, ExecutionKind::Call, move |this, db| {
             let _permit = permit;
             let state_provider = db.database.0.0;
             let mut db = State::builder()
@@ -376,20 +376,58 @@ where
         let guard = CancelOnDrop::default();
         let cancel = guard.clone();
         let (evm_env, at, forecast) = BasePendingForecast::evm_env_at(self, at).await?;
-        let result = self
-            .spawn_with_state_at_block(at, move |this, mut db| {
-                let _permit = permit;
-                if cancel.is_cancelled() {
-                    return Err(EthApiError::InternalEthError.into());
+        // Over archived state the same call also runs as speculative passes (see
+        // `Speculator`), which start its reads ahead of it.
+        let pass: SpeculativePass<Self> = {
+            let (evm_env, request, overrides) =
+                (evm_env.clone(), request.clone(), overrides.clone());
+            Arc::new(move |this: Self, mut db: StateCacheDb| {
+                let Ok(overrides) = this.forecast_overrides(forecast, &mut db, overrides.clone())
+                else {
+                    return;
+                };
+                if let Ok((evm_env, tx_env)) =
+                    this.prepare_call_env(evm_env.clone(), request.clone(), &mut db, overrides)
+                {
+                    let _ = this.transact(&mut db, evm_env, tx_env);
                 }
-                let overrides = this.forecast_overrides(forecast, &mut db, overrides)?;
-                let (evm_env, tx_env) =
-                    this.prepare_call_env(evm_env, request, &mut db, overrides)?;
-                this.transact(&mut db, evm_env, tx_env)
             })
+        };
+        let result = self
+            .speculative_execution_task(
+                at,
+                ExecutionKind::Call,
+                move |this, mut db| {
+                    let _permit = permit;
+                    if cancel.is_cancelled() {
+                        return Err(EthApiError::InternalEthError.into());
+                    }
+                    let overrides = this.forecast_overrides(forecast, &mut db, overrides)?;
+                    let (evm_env, tx_env) =
+                        this.prepare_call_env(evm_env, request, &mut db, overrides)?;
+                    this.transact(&mut db, evm_env, tx_env)
+                },
+                Some(pass),
+            )
             .await;
         drop(guard);
         result
+    }
+
+    /// reth's default, unless a [`PrunedHistory`](crate::PrunedHistory) hook is installed:
+    /// then see [`BaseEthApi::execution_task`]. Every execution through here is an
+    /// [`ExecutionKind::Trace`]; `eth_call` and `eth_simulateV1` call `execution_task` as
+    /// [`ExecutionKind::Call`] directly.
+    fn spawn_with_state_at_block<F, R>(
+        &self,
+        at: impl Into<BlockId>,
+        f: F,
+    ) -> impl Future<Output = Result<R, Self::Error>> + Send
+    where
+        F: FnOnce(Self, StateCacheDb) -> Result<R, Self::Error> + Send + 'static,
+        R: Send + 'static,
+    {
+        self.execution_task(at.into(), ExecutionKind::Trace, f)
     }
 
     #[inline]
