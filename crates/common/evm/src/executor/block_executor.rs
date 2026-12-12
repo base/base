@@ -20,13 +20,14 @@ use base_common_flz::{flz_compress_len, tx_estimated_size_fjord_from_fastlz_size
 use base_execution_base_tx::IntrinsicGas;
 use revm::{
     Database as _, DatabaseCommit,
-    context::{Block, result::ResultAndState},
+    context::{Block, Cfg, result::ResultAndState},
     database::DatabaseCommitExt,
+    primitives::hardfork::SpecId,
 };
 
 use crate::{
     BASE_TRANSACTION_TYPE, BaseBlockExecutionCtx, BaseBlockExecutionError, BaseReceiptBuilder,
-    BaseTime, BaseTxEnv, BaseTxResult, DEPOSIT_TRANSACTION_TYPE, L1BlockInfo,
+    BaseTime, BaseTxEnv, BaseTxResult, DEPOSIT_TRANSACTION_TYPE, L1BlockInfo, SimulationEncoding,
     TxBaseCommittedPhases, canyon,
 };
 
@@ -95,6 +96,7 @@ where
     E: Evm<
             DB: Database + DatabaseCommit + StateDB,
             Tx: FromRecoveredTx<R::Transaction> + FromTxWithEncoded<R::Transaction> + BaseTxEnv,
+            Spec: Into<SpecId>,
         >,
     R: BaseReceiptBuilder<Transaction: Transaction + Encodable2718, Receipt: TxReceipt>,
     Spec: Upgrades,
@@ -133,10 +135,11 @@ where
         tx: impl RecoveredTx<R::Transaction>,
     ) -> Result<u64, BlockExecutionError> {
         // Use the enveloped tx if it is non-empty, caching its FastLZ size so the L1 cost charged
-        // during execution reuses it; otherwise use the encoded 2718 bytes.
+        // during execution reuses it; otherwise (an `eth_simulateV1` call) size the encoding
+        // priced as a signed transaction.
         let fastlz_size = tx_env
             .cache_encoded_bytes_fastlz_size()
-            .unwrap_or_else(|| flz_compress_len(tx.tx().encoded_2718().as_ref()));
+            .unwrap_or_else(|| flz_compress_len(&tx.tx().simulation_encoded_2718()));
         let encoded =
             tx_estimated_size_fjord_from_fastlz_size(fastlz_size).saturating_div(1_000_000);
 
@@ -157,6 +160,7 @@ where
     E: Evm<
             DB: Database + DatabaseCommit + StateDB,
             Tx: FromRecoveredTx<R::Transaction> + FromTxWithEncoded<R::Transaction> + BaseTxEnv,
+            Spec: Into<SpecId>,
         >,
     R: BaseReceiptBuilder<
             Transaction: Transaction + Encodable2718 + TransactionEnvelope<TxType: Send + 'static>,
@@ -214,6 +218,19 @@ where
     ) -> Result<Self::Result, BlockExecutionError> {
         let (mut tx_env, tx) = tx.into_parts();
         let is_deposit = tx.tx().ty() == DEPOSIT_TRANSACTION_TYPE;
+
+        // `eth_simulateV1` executes unsigned calls with an empty envelope, which prices the L1
+        // data fee and operator fee at zero. When fee charging is on (`validation=true`), price
+        // them from the call's encoding as a signed transaction, as the pool and block execution
+        // would. With fee charging disabled the envelope stays empty so the fee vaults are not
+        // credited fees nobody paid.
+        if !is_deposit
+            && tx_env.encoded_bytes().is_some_and(|encoded| encoded.is_empty())
+            && !self.evm.cfg_env().is_fee_charge_disabled()
+        {
+            tx_env =
+                E::Tx::from_encoded_tx(tx.tx(), *tx.signer(), tx.tx().simulation_encoded_2718());
+        }
 
         // The sum of the gas the transaction may consume, Tg, and the gas utilized in this block
         // prior, must be no greater than the block's gasLimit. For Base transactions the reserved
@@ -501,11 +518,13 @@ mod tests {
         let ctx = Context::base()
             .with_db(db)
             .with_chain(L1BlockInfo {
+                l2_block: Some(U256::from(1u64)),
                 operator_fee_scalar: Some(U256::from(2)),
                 operator_fee_constant: Some(U256::from(50)),
                 ..Default::default()
             })
             .with_block(BlockEnv {
+                number: U256::from(1u64),
                 timestamp: U256::from(jovian_timestamp),
                 gas_limit,
                 ..Default::default()
@@ -685,14 +704,39 @@ mod tests {
         assert!(result.blob_gas_used > result.gas_used);
     }
 
+    /// Whether the EVM charges fees, as `eth_simulateV1` selects with its `validation` flag.
+    #[derive(Clone, Copy, Debug)]
+    enum FeeCharge {
+        Enabled,
+        Disabled,
+    }
+
+    /// Balances after executing a large legacy transaction.
+    #[derive(Debug)]
+    struct LargeLegacyTxOutcome {
+        blob_gas_used: u64,
+        sender_balance: U256,
+        l1_fee_vault_balance: U256,
+        operator_fee_vault_balance: U256,
+    }
+
+    /// Sender balance large enough to also cover the L1 data fee and operator fee at a
+    /// non-trivial L1 base fee, so the fixture exercises a real charge.
+    const L1_AFFORDING_BALANCE: U256 = uint!(1_000_000_000_000_000_000_000_U256);
+
     fn execute_large_legacy_tx(
         empty_envelope: bool,
         block_gas_limit: u64,
-    ) -> Result<(u64, U256), BlockExecutionError> {
+        fee_charge: FeeCharge,
+    ) -> Result<LargeLegacyTxOutcome, BlockExecutionError> {
         const DA_FOOTPRINT_GAS_SCALAR: u16 = 400;
         const JOVIAN_TIMESTAMP: u64 = 1746806402;
 
         let mut db = prepare_jovian_db(DA_FOOTPRINT_GAS_SCALAR);
+        db.insert_account(
+            Address::ZERO,
+            AccountInfo { balance: L1_AFFORDING_BALANCE, ..Default::default() },
+        );
         let base_chain_upgrades = ChainUpgrades::new(
             BaseUpgrade::mainnet()
                 .into_iter()
@@ -706,46 +750,96 @@ mod tests {
             block_gas_limit,
             JOVIAN_TIMESTAMP,
         );
+        // A priced L1 chain, as a real block carries, so the L1 data fee is far above the
+        // fixture's otherwise sub-wei fee; the operator fee stays as the fixture sets it.
+        executor.evm.ctx_mut().chain.l1_base_fee = U256::from(1_000_000_000_000_000u128);
+        executor.evm.ctx_mut().chain.l1_base_fee_scalar = U256::from(3u64);
+        executor.evm.ctx_mut().chain.l1_blob_base_fee = Some(U256::from(2u64));
+        executor.evm.ctx_mut().chain.l1_blob_base_fee_scalar = Some(U256::from(4u64));
 
         let input: Bytes = (0..64u8).flat_map(|i| keccak256([i]).0).collect();
         let tx_inner = TxLegacy { gas_limit: 100_000, input, ..Default::default() };
+        // A block carries the transaction signed for real; `eth_simulateV1` builds it unsigned,
+        // with a zero signature, and passes an empty envelope.
+        let signature = if empty_envelope {
+            Signature::new(Default::default(), Default::default(), false)
+        } else {
+            let key = SigningKey::from_slice(&[0x22; 32]).expect("valid key");
+            let (sig, recovery_id) =
+                key.sign_prehash_recoverable(tx_inner.signature_hash().as_slice()).expect("signs");
+            Signature::from_signature_and_parity(sig, recovery_id.is_y_odd())
+        };
+        // The sender is fixed rather than recovered, so both runs debit the same funded account.
         let tx = Recovered::new_unchecked(
-            BaseTxEnvelope::Legacy(tx_inner.into_signed(Signature::new(
-                Default::default(),
-                Default::default(),
-                Default::default(),
-            ))),
+            BaseTxEnvelope::Legacy(tx_inner.into_signed(signature)),
             Address::ZERO,
         );
+
+        executor.evm.ctx_mut().cfg.disable_fee_charge = matches!(fee_charge, FeeCharge::Disabled);
 
         let output = if empty_envelope {
             executor.execute_transaction_without_commit(WithEncoded::new(Bytes::new(), tx))?
         } else {
             executor.execute_transaction_without_commit(tx)?
         };
-        let sender_balance = output.inner.result.state[&Address::ZERO].info.balance;
+        let state = &output.inner.result.state;
+        let sender_balance = state[&Address::ZERO].info.balance;
+        let vault_balance =
+            |vault| state.get(&vault).map_or(U256::ZERO, |account| account.info.balance);
+        let l1_fee_vault_balance = vault_balance(Predeploys::L1_FEE_VAULT);
+        let operator_fee_vault_balance = vault_balance(Predeploys::OPERATOR_FEE_VAULT);
         executor.commit_transaction(output);
         let (_, result) = executor.finish()?;
-        Ok((result.blob_gas_used, sender_balance))
+        Ok(LargeLegacyTxOutcome {
+            blob_gas_used: result.blob_gas_used,
+            sender_balance,
+            l1_fee_vault_balance,
+            operator_fee_vault_balance,
+        })
     }
 
+    /// With fee charging on (`eth_simulateV1` with `validation=true`), an unsigned call with an
+    /// empty envelope is priced like the signed transaction: same DA footprint, sender debit and
+    /// fee vault credits as block execution of the transaction signed for real.
     #[test]
-    fn test_jovian_da_footprint_empty_envelope_matches_recovered() {
+    fn test_empty_envelope_with_fee_charge_matches_recovered() {
         const BLOCK_GAS_LIMIT: u64 = 30_000_000;
 
-        let (recovered_blob_gas_used, recovered_sender_balance) =
-            execute_large_legacy_tx(false, BLOCK_GAS_LIMIT).unwrap();
-        let (empty_envelope_blob_gas_used, empty_envelope_sender_balance) =
-            execute_large_legacy_tx(true, BLOCK_GAS_LIMIT).unwrap();
+        let recovered =
+            execute_large_legacy_tx(false, BLOCK_GAS_LIMIT, FeeCharge::Enabled).unwrap();
+        let empty_envelope =
+            execute_large_legacy_tx(true, BLOCK_GAS_LIMIT, FeeCharge::Enabled).unwrap();
 
-        assert_eq!(empty_envelope_blob_gas_used, recovered_blob_gas_used);
-        assert!(recovered_sender_balance < SENDER_BALANCE);
-        assert_eq!(empty_envelope_sender_balance, SENDER_BALANCE);
+        assert!(recovered.sender_balance < L1_AFFORDING_BALANCE);
+        assert!(recovered.l1_fee_vault_balance > U256::ZERO);
+        assert!(recovered.operator_fee_vault_balance > U256::ZERO);
+        assert_eq!(empty_envelope.blob_gas_used, recovered.blob_gas_used);
+        assert_eq!(empty_envelope.sender_balance, recovered.sender_balance);
+        assert_eq!(empty_envelope.l1_fee_vault_balance, recovered.l1_fee_vault_balance);
+        assert_eq!(empty_envelope.operator_fee_vault_balance, recovered.operator_fee_vault_balance);
+    }
+
+    /// With fee charging disabled (`eth_simulateV1` with `validation=false`), an empty envelope
+    /// charges the sender nothing and credits the fee vaults nothing, while the DA footprint is
+    /// still sized from the encoded transaction.
+    #[test]
+    fn test_empty_envelope_without_fee_charge_charges_nothing() {
+        const BLOCK_GAS_LIMIT: u64 = 30_000_000;
+
+        let recovered =
+            execute_large_legacy_tx(false, BLOCK_GAS_LIMIT, FeeCharge::Enabled).unwrap();
+        let empty_envelope =
+            execute_large_legacy_tx(true, BLOCK_GAS_LIMIT, FeeCharge::Disabled).unwrap();
+
+        assert_eq!(empty_envelope.blob_gas_used, recovered.blob_gas_used);
+        assert_eq!(empty_envelope.sender_balance, L1_AFFORDING_BALANCE);
+        assert_eq!(empty_envelope.l1_fee_vault_balance, U256::ZERO);
+        assert_eq!(empty_envelope.operator_fee_vault_balance, U256::ZERO);
     }
 
     #[rstest]
     fn test_jovian_da_footprint_over_limit_rejected(#[values(false, true)] empty_envelope: bool) {
-        let err = execute_large_legacy_tx(empty_envelope, 200_000).unwrap_err();
+        let err = execute_large_legacy_tx(empty_envelope, 200_000, FeeCharge::Enabled).unwrap_err();
         assert!(matches!(
             err,
             BlockExecutionError::Validation(BlockValidationError::Other(ref inner))
