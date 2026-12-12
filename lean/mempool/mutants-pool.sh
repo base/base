@@ -8,7 +8,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-# Each mutant: its kind (test, proof or both), a name, then a text of Mempool/Model.lean that must
+# Each mutant: its kind (test, proof or both), a name, then a text of Mempool/Pool.lean that must
 # occur exactly once, and its replacement.
 mutants=(
   test "scan ignores lane suffixes"
@@ -100,7 +100,7 @@ mutants=(
   "| .resync w => ({ s with world := w }, none, [])"
 )
 
-model=Model.lean
+model=Pool.lean
 crate=base-mempool
 test=lean_model
 filter=matches_lean_model

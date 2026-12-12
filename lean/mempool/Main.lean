@@ -1,5 +1,5 @@
 import Lean.Data.Json
-import Mempool.Model
+import Mempool.Pool
 import Mempool.Actor
 
 /-!

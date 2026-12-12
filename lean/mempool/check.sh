@@ -3,7 +3,7 @@
 # no axiom beyond Lean's standard ones, replays them through the kernel, and runs the
 # differential tests of the Rust pool and of the Rust pool actor against the models, then checks
 # that the tests tell mutants of the models apart from the Rust code, or a proof breaks on them
-# (mutants.sh, mutants-actor.sh). Needs `lake` (elan) and `cargo`.
+# (mutants-pool.sh, mutants-actor.sh). Needs `lake` (elan) and `cargo`.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -28,18 +28,18 @@ if [ -n "$extra" ]; then
   exit 1
 fi
 
-lake env leanchecker Mempool.Model
-lake env leanchecker Mempool.Invariants
-lake env leanchecker Mempool.MinTip
-lake env leanchecker Mempool.Promise
-lake env leanchecker Mempool.Liveness
-lake env leanchecker Mempool.Meaning
-lake env leanchecker Mempool.Ready
-lake env leanchecker Mempool.Fresh
-lake env leanchecker Mempool.Gapped
-lake env leanchecker Mempool.Conservation
+lake env leanchecker Mempool.Pool
+lake env leanchecker Mempool.Pool.Invariants
+lake env leanchecker Mempool.Pool.MinTip
+lake env leanchecker Mempool.Pool.Promise
+lake env leanchecker Mempool.Pool.Liveness
+lake env leanchecker Mempool.Pool.Meaning
+lake env leanchecker Mempool.Pool.Ready
+lake env leanchecker Mempool.Pool.Fresh
+lake env leanchecker Mempool.Pool.Gapped
+lake env leanchecker Mempool.Pool.Conservation
 lake env leanchecker Mempool.Actor
-lake env leanchecker Mempool.ActorProofs
+lake env leanchecker Mempool.Actor.Proofs
 
 MEMPOOL_LEAN_MODEL="$PWD/.lake/build/bin/mempool-model" \
   cargo test --manifest-path ../../Cargo.toml -p base-mempool \
@@ -48,5 +48,5 @@ MEMPOOL_LEAN_MODEL="$PWD/.lake/build/bin/mempool-model" \
   cargo test --manifest-path ../../Cargo.toml -p base-mempool-actor \
   --test lean_actor -- --ignored
 
-./mutants.sh
+./mutants-pool.sh
 ./mutants-actor.sh

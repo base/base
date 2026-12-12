@@ -1,4 +1,4 @@
-import Mempool.Invariants
+import Mempool.Pool.Invariants
 
 /-!
 # The pool holds nothing the chain has made impossible

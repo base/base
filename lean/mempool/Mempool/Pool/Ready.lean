@@ -1,4 +1,4 @@
-import Mempool.Invariants
+import Mempool.Pool.Invariants
 
 /-!
 # What Ready promises the builder

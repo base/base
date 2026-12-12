@@ -1,5 +1,5 @@
-import Mempool.Fresh
-import Mempool.Promise
+import Mempool.Pool.Fresh
+import Mempool.Pool.Promise
 
 /-!
 # A transaction behind a nonce gap holds no funds

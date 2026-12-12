@@ -1,4 +1,4 @@
-import Mempool.Model
+import Mempool.Pool
 
 /-!
 # Invariants of the pool model

@@ -1,4 +1,4 @@
-import Mempool.Model
+import Mempool.Pool
 
 /-!
 # What a predicate means, and expiry

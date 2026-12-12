@@ -1,4 +1,4 @@
-# Runs mutants of one Lean model file, sourced by mutants.sh and mutants-actor.sh once they set:
+# Runs mutants of one Lean model file, sourced by each mutants-*.sh script once it sets:
 #
 # - `mutants`: for each mutant its kind (test, proof or both), a name, a text of the model file
 #   that must occur exactly once, and its replacement,
@@ -127,7 +127,9 @@ rm -rf "$work"
 mkdir -p "$work"
 trap 'rm -rf "$work"' EXIT
 count=$((${#mutants[@]} / 4))
-seq 0 $((count - 1)) | xargs -P "${MUTANT_JOBS:-3}" -I{} bash "$0" --mutant {}
+# The calling script has moved into its own directory, so it is run again by its base name: a
+# relative `$0` would no longer resolve from there.
+seq 0 $((count - 1)) | xargs -P "${MUTANT_JOBS:-3}" -I{} bash "./$(basename "$0")" --mutant {}
 
 survivors=0
 for ((i = 0; i < count; i++)); do

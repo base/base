@@ -1,4 +1,4 @@
-import Mempool.Model
+import Mempool.Pool
 
 /-!
 # A model of the pool actor

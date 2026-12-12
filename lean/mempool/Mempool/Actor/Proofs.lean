@@ -1,8 +1,8 @@
 import Mempool.Actor
-import Mempool.Conservation
-import Mempool.Fresh
-import Mempool.Gapped
-import Mempool.Ready
+import Mempool.Pool.Conservation
+import Mempool.Pool.Fresh
+import Mempool.Pool.Gapped
+import Mempool.Pool.Ready
 
 /-!
 # What the actor guarantees

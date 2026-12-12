@@ -1,4 +1,4 @@
-import Mempool.Invariants
+import Mempool.Pool.Invariants
 
 /-!
 # The newcomer's promised standing

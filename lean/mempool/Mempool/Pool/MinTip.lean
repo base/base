@@ -1,4 +1,4 @@
-import Mempool.Promise
+import Mempool.Pool.Promise
 
 /-!
 # A pool-full refusal's min tip is a lower bound

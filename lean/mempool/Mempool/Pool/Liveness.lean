@@ -1,4 +1,4 @@
-import Mempool.Promise
+import Mempool.Pool.Promise
 
 /-!
 # Admission liveness
