@@ -19,7 +19,8 @@ use base_proof_contracts::{
     AnchorStateRegistryContractClient, DisputeGameFactoryClient, DisputeGameFactoryContractClient,
 };
 use base_proof_rpc::{
-    L1Client, L1ClientConfig, L2Client, L2ClientConfig, RollupClient, RollupClientConfig,
+    HttpProvider, L1Client, L1ClientConfig, L2Client, L2ClientConfig, RollupClient,
+    RollupClientConfig,
 };
 use base_prover_service_client::{
     ProofRequesterClient, ProofRequesterProvider, ProverServiceClientConfig,
@@ -92,13 +93,24 @@ impl ProposerService {
             "Resolved configuration"
         );
 
+        if cancel.is_cancelled() {
+            info!("Shutdown signal received before startup, skipping service start");
+            return Ok(());
+        }
+
         let ready = Arc::new(AtomicBool::new(false));
         let health_server = HealthServer::bind(config.health_addr).await?;
         let health_handle = tokio::spawn(health_server.serve(Arc::clone(&ready), cancel.clone()));
 
         let (driver_handle, admin_server, balance_monitor_handle) =
             match Self::start_components(config, cancel).await {
-                Ok(started) => started,
+                Ok(Some(started)) => started,
+                Ok(None) => {
+                    cancel.cancel();
+                    Self::log_health_shutdown_result(health_handle.await);
+                    info!("Service stopped");
+                    return Ok(());
+                }
                 Err(err) => {
                     cancel.cancel();
                     Self::log_health_shutdown_result(health_handle.await);
@@ -128,10 +140,11 @@ impl ProposerService {
     }
 
     async fn start_components(
-        config: ProposerConfig,
+        mut config: ProposerConfig,
         cancel: &CancellationToken,
-    ) -> Result<(Arc<dyn ProposerDriverControl>, Option<ServerHandle>, Option<JoinHandle<()>>)>
-    {
+    ) -> Result<
+        Option<(Arc<dyn ProposerDriverControl>, Option<ServerHandle>, Option<JoinHandle<()>>)>,
+    > {
         let l1_config = L1ClientConfig::new(config.l1_eth_rpc.clone())
             .with_timeout(config.rpc_timeout)
             .with_retry_config(config.retry)
@@ -171,30 +184,15 @@ impl ProposerService {
             ));
         info!(address = %config.anchor_state_registry_addr, "AnchorStateRegistry client initialized");
 
-        let factory_client = DisputeGameFactoryContractClient::new(
-            config.dispute_game_factory_addr,
-            read_provider.clone(),
-        );
+        let factory_client: Arc<dyn DisputeGameFactoryClient> =
+            Arc::new(DisputeGameFactoryContractClient::new(
+                config.dispute_game_factory_addr,
+                read_provider.clone(),
+            ));
         info!(address = %config.dispute_game_factory_addr, "DisputeGameFactory client initialized");
 
-        let verifier_client = AggregateVerifierContractClient::new(read_provider);
-        let impl_address = factory_client.game_impls(config.game_type).await?;
-        if impl_address == Address::ZERO {
-            return Err(eyre::eyre!(
-                "no AggregateVerifier implementation registered for game type {}",
-                config.game_type
-            ));
-        }
-        let init_bond = factory_client.init_bonds(config.game_type).await?;
-        info!(
-            init_bond = %init_bond,
-            impl_address = %impl_address,
-            game_type = config.game_type,
-            "Read onchain config from AggregateVerifier and DisputeGameFactory"
-        );
-
-        let factory_client: Arc<dyn DisputeGameFactoryClient> = Arc::new(factory_client);
-        let verifier_client: Arc<dyn AggregateVerifierClient> = Arc::new(verifier_client);
+        let verifier_client: Arc<dyn AggregateVerifierClient> =
+            Arc::new(AggregateVerifierContractClient::new(read_provider));
 
         // The proposal intervals change at the Denim activation block, so they are
         // resolved from each game's starting block instead of being read once here.
@@ -203,64 +201,29 @@ impl ProposerService {
             Arc::clone(&factory_client),
             config.game_type,
         ));
-        let anchor_block = anchor_registry.anchor_snapshot().await?.anchor_root.l2_block_number;
-        let startup_intervals = intervals.for_starting_block(anchor_block).await?;
-        info!(
-            anchor_block,
-            block_interval = startup_intervals.block_interval,
-            intermediate_block_interval = startup_intervals.intermediate_block_interval,
-            "Validated proposal interval resolver"
-        );
+
         let submit_timeout =
             config.tx_manager.as_ref().map_or(Some(DEFAULT_SUBMIT_TIMEOUT), |tx| {
                 (!tx.tx_send_timeout.is_zero())
                     .then(|| tx.tx_send_timeout.saturating_add(SUBMIT_TIMEOUT_SLACK))
             });
 
-        let (output_proposer, proposer_address, balance_monitor_provider) = if config.dry_run {
-            info!("Dry-run mode enabled - proofs will be sourced but NOT submitted onchain");
-            (Arc::new(crate::DryRunProposer) as Arc<dyn OutputProposer>, None, None)
-        } else {
-            let signing = config
-                .signing
-                .ok_or_else(|| eyre::eyre!("signing config required when not in dry-run mode"))?;
-            let tx_config = config.tx_manager.ok_or_else(|| {
-                eyre::eyre!("tx manager config required when not in dry-run mode")
-            })?;
-
-            let sender_addr = signing.address();
-            let l1_tx_provider = L1Client::build_provider(
-                config.l1_eth_rpc.clone(),
-                tx_config.network_timeout,
-                config.skip_tls_verify,
-            )
-            .wrap_err("failed to build L1 transaction provider")?;
-
-            let l1_chain_id =
-                l1_tx_provider.get_chain_id().await.wrap_err("failed to fetch L1 chain ID")?;
-            let tx_manager = SimpleTxManager::new(
-                l1_tx_provider.clone(),
-                signing,
-                tx_config,
-                l1_chain_id,
-                Arc::new(BaseTxMetrics::new("proposer")),
-            )
+        let Some((output_proposer, proposer_address, balance_monitor_provider)) = cancel
+            .run_until_cancelled(async {
+                Self::validate_onchain_config(
+                    config.game_type,
+                    factory_client.as_ref(),
+                    anchor_registry.as_ref(),
+                    intervals.as_ref(),
+                )
+                .await?;
+                Self::init_output_proposer(&mut config, Arc::clone(&factory_client)).await
+            })
             .await
-            .wrap_err("failed to construct tx manager")?;
-            info!(addr = %sender_addr, "Transaction manager initialized");
-
-            let submitter = ProposalSubmitter::new(
-                tx_manager,
-                Arc::clone(&factory_client),
-                config.dispute_game_factory_addr,
-                config.game_type,
-            );
-            let balance_monitor_provider = config.metrics.enabled.then_some(l1_tx_provider);
-            (
-                Arc::new(submitter) as Arc<dyn OutputProposer>,
-                Some(sender_addr),
-                balance_monitor_provider,
-            )
+            .transpose()?
+        else {
+            info!("Shutdown signal received during startup, aborting initialization");
+            return Ok(None);
         };
         info!("Output proposer initialized");
 
@@ -347,7 +310,91 @@ impl ProposerService {
                 })
             });
 
-        Ok((driver_handle, admin_server, balance_monitor_handle))
+        Ok(Some((driver_handle, admin_server, balance_monitor_handle)))
+    }
+
+    async fn validate_onchain_config(
+        game_type: u32,
+        factory_client: &dyn DisputeGameFactoryClient,
+        anchor_registry: &dyn AnchorStateRegistryClient,
+        intervals: &IntervalResolver,
+    ) -> Result<()> {
+        let impl_address = factory_client.game_impls(game_type).await?;
+        if impl_address == Address::ZERO {
+            return Err(eyre::eyre!(
+                "no AggregateVerifier implementation registered for game type {game_type}"
+            ));
+        }
+        let init_bond = factory_client.init_bonds(game_type).await?;
+        info!(
+            init_bond = %init_bond,
+            impl_address = %impl_address,
+            game_type,
+            "Read onchain config from AggregateVerifier and DisputeGameFactory"
+        );
+
+        let anchor_block = anchor_registry.anchor_snapshot().await?.anchor_root.l2_block_number;
+        let startup_intervals = intervals.for_starting_block(anchor_block).await?;
+        info!(
+            anchor_block,
+            block_interval = startup_intervals.block_interval,
+            intermediate_block_interval = startup_intervals.intermediate_block_interval,
+            "Validated proposal interval resolver"
+        );
+        Ok(())
+    }
+
+    async fn init_output_proposer(
+        config: &mut ProposerConfig,
+        factory_client: Arc<dyn DisputeGameFactoryClient>,
+    ) -> Result<(Arc<dyn OutputProposer>, Option<Address>, Option<HttpProvider>)> {
+        if config.dry_run {
+            info!("Dry-run mode enabled - proofs will be sourced but NOT submitted onchain");
+            return Ok((Arc::new(crate::DryRunProposer) as Arc<dyn OutputProposer>, None, None));
+        }
+
+        let signing = config
+            .signing
+            .take()
+            .ok_or_else(|| eyre::eyre!("signing config required when not in dry-run mode"))?;
+        let tx_config = config
+            .tx_manager
+            .take()
+            .ok_or_else(|| eyre::eyre!("tx manager config required when not in dry-run mode"))?;
+
+        let sender_addr = signing.address();
+        let l1_tx_provider = L1Client::build_provider(
+            config.l1_eth_rpc.clone(),
+            tx_config.network_timeout,
+            config.skip_tls_verify,
+        )
+        .wrap_err("failed to build L1 transaction provider")?;
+
+        let l1_chain_id =
+            l1_tx_provider.get_chain_id().await.wrap_err("failed to fetch L1 chain ID")?;
+        let tx_manager = SimpleTxManager::new(
+            l1_tx_provider.clone(),
+            signing,
+            tx_config,
+            l1_chain_id,
+            Arc::new(BaseTxMetrics::new("proposer")),
+        )
+        .await
+        .wrap_err("failed to construct tx manager")?;
+        info!(addr = %sender_addr, "Transaction manager initialized");
+
+        let submitter = ProposalSubmitter::new(
+            tx_manager,
+            factory_client,
+            config.dispute_game_factory_addr,
+            config.game_type,
+        );
+        let balance_monitor_provider = config.metrics.enabled.then_some(l1_tx_provider);
+        Ok((
+            Arc::new(submitter) as Arc<dyn OutputProposer>,
+            Some(sender_addr),
+            balance_monitor_provider,
+        ))
     }
 
     fn log_health_shutdown_result(result: std::result::Result<Result<()>, JoinError>) {
@@ -438,10 +485,12 @@ mod tests {
     };
 
     use base_health::HealthServer;
+    use clap::Parser;
+    use tokio::{net::TcpListener, sync::Notify};
     use tokio_util::sync::CancellationToken;
 
     use super::*;
-    use crate::driver::MockProposerDriverControl;
+    use crate::{cli::Cli, driver::MockProposerDriverControl};
 
     fn expect_stop_driver() -> MockProposerDriverControl {
         let mut driver = MockProposerDriverControl::new();
@@ -612,5 +661,93 @@ mod tests {
         .expect_err("health panic must fail the service");
         assert!(err.to_string().contains("health server task panicked"), "got: {err}");
         assert!(cancel.is_cancelled());
+    }
+
+    fn dry_run_test_config(l1_rpc: &str, health_addr: SocketAddr) -> ProposerConfig {
+        let cli = Cli::try_parse_from([
+            "proposer",
+            "--dry-run",
+            "--prover-rpc",
+            "http://127.0.0.1:1",
+            "--l1-eth-rpc",
+            l1_rpc,
+            "--l2-eth-rpc",
+            "http://127.0.0.1:1",
+            "--rollup-rpc",
+            "http://127.0.0.1:1",
+            "--anchor-state-registry-addr",
+            "0x1234567890123456789012345678901234567890",
+            "--dispute-game-factory-addr",
+            "0x2234567890123456789012345678901234567890",
+            "--game-type",
+            "1",
+            "--rpc-timeout",
+            "30s",
+            "--rpc-max-retries",
+            "0",
+        ])
+        .expect("parse test proposer CLI");
+        let mut config = ProposerConfig::from_cli(cli).expect("build test proposer config");
+        config.health_addr = health_addr;
+        config
+    }
+
+    #[tokio::test]
+    async fn run_with_cancel_returns_ok_when_cancelled_before_startup() {
+        // Occupy a port and pass it as `health_addr` to prove startup exits
+        // before attempting `HealthServer::bind`.
+        let occupied = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .expect("bind occupied listener");
+        let config = dry_run_test_config(
+            "http://127.0.0.1:1",
+            occupied.local_addr().expect("occupied addr"),
+        );
+
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        let result = ProposerService::run_with_cancel(config, &cancel).await;
+        assert!(result.is_ok(), "pre-cancelled startup should return Ok: {result:?}");
+    }
+
+    #[tokio::test]
+    async fn run_with_cancel_exits_cleanly_when_cancelled_during_startup_rpc() {
+        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .expect("bind stalled L1 listener");
+        let l1_addr = listener.local_addr().expect("stalled L1 addr");
+        let accepted = Arc::new(Notify::new());
+        let accepted_clone = Arc::clone(&accepted);
+        let listener_handle = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.expect("accept startup RPC connection");
+            accepted_clone.notify_one();
+            std::future::pending::<()>().await;
+        });
+
+        let config = dry_run_test_config(
+            &format!("http://{l1_addr}"),
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        );
+        let cancel = CancellationToken::new();
+        let run_cancel = cancel.clone();
+        let run_handle =
+            tokio::spawn(
+                async move { ProposerService::run_with_cancel(config, &run_cancel).await },
+            );
+
+        tokio::time::timeout(Duration::from_secs(5), accepted.notified())
+            .await
+            .expect("startup RPC should connect to stalled L1 listener");
+        cancel.cancel();
+
+        let result = tokio::time::timeout(Duration::from_secs(2), run_handle)
+            .await
+            .expect("cancelled startup should return promptly before 30s RPC timeout")
+            .expect("service task should not panic");
+        assert!(result.is_ok(), "cancelled startup should return Ok: {result:?}");
+
+        listener_handle.abort();
+        let _ = listener_handle.await;
     }
 }
