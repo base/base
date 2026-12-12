@@ -1,8 +1,8 @@
 //! Deterministic instruction-count benchmark for assembling a Base mainnet-shaped block.
 //!
 //! Counts [`BaseBlockAssembler::assemble_block`], which turns an executed block into its header
-//! and body: the transactions root, the receipts root (`calculate_receipt_root_no_memo`), the
-//! logs bloom, and the Isthmus withdrawals root (the `L2ToL1MessagePasser` storage root). The
+//! and body: the transactions root, the receipts root and logs bloom (`calculate_receipt_root_and_logs_bloom`),
+//! and the Isthmus withdrawals root (the `L2ToL1MessagePasser` storage root). The
 //! native payload builder runs it once per built block, about 4×10^5 blocks per day after the
 //! Denim upgrade.
 //!
