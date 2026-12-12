@@ -1,9 +1,10 @@
 name: Lean mempool model
-# Proofs of the mempool and pool actor models, the differential tests of the pool and of the
-# actor against them, and the mutants that measure the tests' reach (lean/mempool/check.sh). The
-# differential tests are ignored in the workspace suite because they need the models built, so
-# this job runs them on every change that can reach the pool: its code, the actor, the check, the
-# builder's selection, the EVM, the models, their dependencies and the toolchain. It also runs the
+# Proofs of the models of the mempool's pool, pool actor, builder's selection and ingress, the
+# differential tests of the Rust code against them, and the mutants that measure the tests' reach
+# (lean/mempool/check.sh). The differential tests are ignored in the workspace suite because they
+# need the models built, so this job runs them on every change that can reach them: the pool, the
+# actor, the check, the ingress and its wire types, the builder's selection, the EVM, the models,
+# their dependencies and the toolchain. It also runs the
 # property tests of the builder's selection against a full-state oracle and of the check against
 # the Base EVM, which the workspace suite runs too, so a change to any of them is measured here
 # as a whole.
@@ -13,6 +14,8 @@ on:
       - "crates/execution/mempool/**"
       - "crates/execution/mempool-actor/**"
       - "crates/execution/mempool-check/**"
+      - "crates/execution/mempool-ingress/**"
+      - "crates/execution/mempool-rpc/**"
       - "crates/execution/payload/src/mempool.rs"
       - "crates/execution/payload/tests/mempool_selection.rs"
       - "crates/common/evm/**"
