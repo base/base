@@ -65,7 +65,11 @@ impl PubSubConnect for JwtWsConnect {
     }
 
     async fn connect(&self) -> TransportResult<ConnectionHandle> {
-        WsConnect::new(self.addr.as_str()).with_auth(self.mint_bearer()).connect().await
+        WsConnect::new(self.addr.as_str())
+            .with_auth(self.mint_bearer())
+            .with_max_retries(u32::MAX)
+            .connect()
+            .await
     }
 }
 
