@@ -288,17 +288,22 @@ pub type CanonicalTxReceipt<P> =
 pub struct CanonicalTxMeta;
 
 impl CanonicalTxMeta {
-    /// Returns whether `meta.block_hash` is the canonical block at `meta.block_number`.
+    /// Returns whether `meta.block_hash` is the canonical block at `meta.block_number`, at or
+    /// below the canonical head.
     ///
-    /// This is a single canonical-range read so that the head and the hash at the height come
-    /// from one view of the chain. A provider that serves the head from memory reads such a
-    /// range from one snapshot and returns nothing above that snapshot's head, whereas separate
-    /// head and hash reads can combine two views and accept a block from neither.
+    /// The hash comes from a single canonical-range read, so a provider that serves the head from
+    /// memory takes it from one snapshot and returns nothing above that snapshot's head. With no
+    /// block in memory the range is read from storage, which may still hold blocks above the head
+    /// after it moves back to a persisted block, so the head bound is also checked on its own.
+    /// Both checks must pass, so combining two views can only reject more.
     pub fn is_canonical<P: BlockNumReader>(
         provider: &P,
         meta: &TransactionMeta,
     ) -> ProviderResult<bool> {
         let number = meta.block_number;
+        if number > provider.best_block_number()? {
+            return Ok(false);
+        }
         let hashes = provider.canonical_hashes_range(number, number.saturating_add(1))?;
         Ok(hashes.first() == Some(&meta.block_hash))
     }
@@ -629,10 +634,12 @@ mod tests {
         fork_tx: TxHash,
     }
 
-    fn fork_fixture(fork_head: u64) -> ForkFixture {
-        let (ancestor_tx, stale_tx, fork_tx) = (chain_tx(0), chain_tx(1), chain_tx(2));
-        let hashes = (ancestor_tx.tx_hash(), stale_tx.tx_hash(), fork_tx.tx_hash());
-
+    /// The chain persisted up to [`PERSISTED_HEAD`], with `ancestor_tx` at [`FORK_POINT`] and
+    /// `stale_tx` in block [`REPLACED_NUMBER`], before any block is held in memory.
+    fn persisted_provider(
+        ancestor_tx: &TransactionSigned,
+        stale_tx: &TransactionSigned,
+    ) -> BlockchainProvider<MockNodeTypesWithDB> {
         let factory = create_test_provider_factory();
         let provider_rw = factory.database_provider_rw().unwrap();
         for number in 0..=PERSISTED_HEAD {
@@ -644,8 +651,14 @@ mod tests {
             provider_rw.insert_block(&block).unwrap();
         }
         provider_rw.commit().unwrap();
+        BlockchainProvider::new(factory).unwrap()
+    }
 
-        let provider = BlockchainProvider::new(factory).unwrap();
+    fn fork_fixture(fork_head: u64) -> ForkFixture {
+        let (ancestor_tx, stale_tx, fork_tx) = (chain_tx(0), chain_tx(1), chain_tx(2));
+        let hashes = (ancestor_tx.tx_hash(), stale_tx.tx_hash(), fork_tx.tx_hash());
+
+        let provider = persisted_provider(&ancestor_tx, &stale_tx);
         let fork: Vec<_> = (FORK_POINT + 1..=fork_head)
             .map(|number| {
                 if number == REPLACED_NUMBER {
@@ -727,6 +740,31 @@ mod tests {
             !CanonicalTxMeta::is_canonical(&provider, &stale_meta).unwrap(),
             "a replaced transaction must not keep a receipt"
         );
+    }
+
+    #[test]
+    fn persisted_transaction_above_canonical_head_is_not_served_without_memory_blocks() {
+        let stale_tx = chain_tx(1);
+        let provider = persisted_provider(&chain_tx(0), &stale_tx);
+        // Rewind the head below the persisted tip while the in-memory chain stays empty, so
+        // the persisted blocks above the head are still readable.
+        let head = chain_block(REPLACED_NUMBER - 1, 0);
+        provider.set_canonical_head(head.clone_sealed_header());
+        assert_eq!(provider.best_block_number().unwrap(), REPLACED_NUMBER - 1);
+
+        let (_, stale_meta) = provider
+            .transaction_by_hash_with_meta(*stale_tx.tx_hash())
+            .unwrap()
+            .expect("the persisted index must still hold the transaction above the head");
+        assert_eq!(stale_meta.block_number, REPLACED_NUMBER);
+
+        assert!(
+            CanonicalTxMeta::transaction_by_hash_with_meta(&provider, *stale_tx.tx_hash())
+                .unwrap()
+                .is_none(),
+            "a transaction above the canonical head must not resolve as mined"
+        );
+        assert!(is_canonical(&provider, &head));
     }
 
     #[test]
