@@ -24,7 +24,8 @@ pub struct Config {
     /// one account event: admission and every funding change walk all of an account's charges,
     /// so `fund` is linear in them. That walk costs about 0.1 µs per charge whatever their
     /// number, so the default, 1,024, bounds one admission on the busiest account at about
-    /// 34 µs. The cap leaves headroom for busy senders and payers without making `fund` slow.
+    /// 100 µs (1,024 × 0.1 µs). The cap leaves headroom for busy senders and payers without
+    /// making `fund` slow.
     pub max_account_txs: NonZeroUsize,
     /// Percentage by which a replacement must raise both the fee cap and the tip cap.
     pub replacement_bump_percent: u32,

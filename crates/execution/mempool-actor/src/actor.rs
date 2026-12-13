@@ -13,15 +13,19 @@ use crate::{
     PoolJournal, Rechecked, Report, Shared,
 };
 
-/// A block the pool applied, with the pooled transactions it included, consumed or expired, which
-/// a reorg that abandons it rechecks.
+/// A block the pool applied, with the pooled transactions it included, which a reorg that
+/// abandons it rechecks.
 #[derive(Debug)]
 pub struct Applied {
     /// The block.
     pub block: Arc<ChainBlock>,
-    /// The pooled transactions it removed that a reorg abandoning it rechecks: those it
-    /// included, whose replay slot it consumed, or that it expired.
-    pub removed: Vec<Arc<PooledTx>>,
+    /// The pooled transactions it included, which a reorg abandoning it rechecks. Empty once the
+    /// actor trimmed them to keep [`Actor::retain_cap`]: the block stays, so a rewind still
+    /// reverts its changes, but what it included is not rechecked.
+    pub included: Vec<Arc<PooledTx>>,
+    /// Bytes the transactions in `included` held in the pool, as the pool charged them: zero once
+    /// `included` is trimmed.
+    pub bytes: usize,
 }
 
 /// Where a walk from a target block back to the pool's blocks ended.
@@ -50,6 +54,10 @@ pub struct Actor {
     /// The last applied blocks, oldest first, the pool's head last: the node drops abandoned
     /// blocks, so a reorg rewinds from these.
     ring: VecDeque<Applied>,
+    /// [`Applied::bytes`] summed over the ring.
+    retained_bytes: usize,
+    /// Most bytes of included transactions the ring keeps: see [`Self::retain_cap`].
+    retain_cap: usize,
     /// Transactions to recheck at the end of the current message.
     rechecks: Vec<Arc<PooledTx>>,
 }
@@ -60,9 +68,19 @@ impl Actor {
 
     /// An empty pool at `head`.
     pub fn new(shared: Arc<Shared>, config: Config, head: Arc<ChainBlock>) -> Self {
+        let retain_cap = Self::retain_cap(&config);
         let pool = Pool::new(config, head.block().id, *head.env());
-        let ring = VecDeque::from([Applied { block: head, removed: Vec::new() }]);
-        Self { shared, pool, ring, rechecks: Vec::new() }
+        let ring = VecDeque::from([Applied { block: head, included: Vec::new(), bytes: 0 }]);
+        Self { shared, pool, ring, retained_bytes: 0, retain_cap, rechecks: Vec::new() }
+    }
+
+    /// Most bytes of included transactions the ring keeps for a reorg to recheck, measured as
+    /// [`Applied::bytes`]: a quarter of the pool's two budgets, 96 mebibytes by default. Blocks
+    /// full of pool transactions would otherwise keep [`Self::REORG_DEPTH`] blocks' worth in
+    /// memory beyond the pool's own bound. Past it the oldest blocks drop their included transactions,
+    /// which a reorg that deep then does not recheck: their senders send them again.
+    pub const fn retain_cap(config: &Config) -> usize {
+        config.regular.max_bytes.saturating_add(config.validity.max_bytes) / 4
     }
 
     /// Handles messages until told to stop.
@@ -88,7 +106,7 @@ impl Actor {
     }
 
     /// Answers a build: moves the pool to the parent, sets the block's environment (the
-    /// builder's attributes over the parent's), and hands over the Ready transactions. A parent
+    /// builder's timestamp and base fee over the parent's), and hands over the Ready transactions. A parent
     /// the node no longer holds gets no answer, so the block carries no pool transactions, and
     /// the pool stays where it is.
     fn build(&mut self, request: BuildRequest) {
@@ -100,7 +118,11 @@ impl Actor {
             };
             self.sync(parent);
         }
-        let env = Env { timestamp_ms: request.attributes.timestamp_ms, ..*self.head_block().env() };
+        let env = Env {
+            timestamp_ms: request.attributes.timestamp_ms,
+            base_fee: request.attributes.base_fee,
+            ..*self.head_block().env()
+        };
         let fx = self.pool.set_env(env);
         self.absorb(fx);
         let mut txs = Vec::with_capacity(self.pool.ready_len());
@@ -266,8 +288,8 @@ impl Actor {
 
     /// Moves the pool to `target`: walks parent links back to a block it applied, rewinds the
     /// blocks the target abandons, and applies the missing ones. Every pooled transaction an
-    /// abandoned block removed is rechecked. Resyncs when the walk is lost. The pool is not at
-    /// `target` already.
+    /// abandoned block included, and the ring still holds, is rechecked. Resyncs when the walk is
+    /// lost. The pool is not at `target` already.
     fn sync(&mut self, target: Arc<ChainBlock>) {
         match self.walk(Arc::clone(&target)) {
             Walk::Joins { fork, blocks } => {
@@ -276,16 +298,14 @@ impl Actor {
                     let env = *self.head_block().env();
                     let fx = self.pool.rewind(abandoned.block.block(), env);
                     self.absorb(fx);
-                    self.rechecks.extend(abandoned.removed);
+                    self.retained_bytes -= abandoned.bytes;
+                    self.rechecks.extend(abandoned.included);
                     MempoolMetrics::rewinds().increment(1);
                 }
                 for block in blocks.into_iter().rev() {
                     let fx = self.pool.extend(block.block(), *block.env());
-                    let removed = self.absorb(fx);
-                    self.ring.push_back(Applied { block, removed });
-                    if self.ring.len() > Self::REORG_DEPTH + 1 {
-                        self.ring.pop_front();
-                    }
+                    let (included, bytes) = self.absorb(fx);
+                    self.retain(Applied { block, included, bytes });
                 }
             }
             Walk::Lost => {
@@ -297,14 +317,39 @@ impl Actor {
                 MempoolMetrics::resyncs().increment(1);
                 // The target may abandon any block the pool applied.
                 for applied in self.ring.drain(..) {
-                    self.rechecks.extend(applied.removed);
+                    self.rechecks.extend(applied.included);
                 }
+                self.retained_bytes = 0;
                 let fx = self.pool.resync(target.block().id, *target.env());
                 self.absorb(fx);
-                self.ring.push_back(Applied { block: target, removed: Vec::new() });
+                self.ring.push_back(Applied { block: target, included: Vec::new(), bytes: 0 });
             }
         }
         *self.shared.head.lock() = *self.head_block().head();
+    }
+
+    /// Keeps a block it just applied: drops the oldest beyond [`Self::REORG_DEPTH`], then the
+    /// included transactions of the oldest blocks while the ring holds more than
+    /// [`Self::retain_cap`] bytes of them. A block that lost them keeps its place, so a rewind
+    /// through it still reverts its changes.
+    fn retain(&mut self, applied: Applied) {
+        self.retained_bytes += applied.bytes;
+        self.ring.push_back(applied);
+        if self.ring.len() > Self::REORG_DEPTH + 1
+            && let Some(popped) = self.ring.pop_front()
+        {
+            self.retained_bytes -= popped.bytes;
+        }
+        for entry in &mut self.ring {
+            if self.retained_bytes <= self.retain_cap {
+                break;
+            }
+            if !entry.included.is_empty() {
+                self.retained_bytes -= entry.bytes;
+                entry.included = Vec::new();
+                entry.bytes = 0;
+            }
+        }
     }
 
     /// Walks parent links from `target` to a block in the ring, at most
@@ -329,17 +374,20 @@ impl Actor {
     }
 
     /// Records what a pool input did in the read table and the journal, then acts on it.
-    /// Returns the pooled transactions a reorg would recheck.
-    fn absorb(&mut self, fx: Effects<PooledTx>) -> Vec<Arc<PooledTx>> {
+    /// Returns the pooled transactions it included, which a reorg would recheck, and the bytes
+    /// they held in the pool.
+    fn absorb(&mut self, fx: Effects<PooledTx>) -> (Vec<Arc<PooledTx>>, usize) {
         self.shared.table.apply(self.pool.head().hash, slice::from_ref(&fx));
         PoolJournal::record(&fx, false);
         self.react(fx)
     }
 
     /// Acts on what a pool input did, once the read table has it: logs its alerts, queues the
-    /// transactions it dropped to recheck, and returns those a reorg would recheck: included,
-    /// whose replay slot another transaction took, or expired.
-    fn react(&mut self, fx: Effects<PooledTx>) -> Vec<Arc<PooledTx>> {
+    /// transactions it dropped to recheck, and returns those it included, which a reorg would
+    /// recheck, with the bytes they held in the pool. Those whose replay slot another
+    /// transaction took, or that expired, are not kept: their sender sends them again if still
+    /// wanted.
+    fn react(&mut self, fx: Effects<PooledTx>) -> (Vec<Arc<PooledTx>>, usize) {
         for alert in &fx.alerts {
             let kind = match alert {
                 Alert::Diverged(key) => {
@@ -353,17 +401,22 @@ impl Actor {
             };
             MempoolMetrics::alerts(kind).increment(1);
         }
-        let mut undone = Vec::new();
+        let (mut undone, mut bytes) = (Vec::new(), 0_usize);
         for removed in fx.removed {
             match removed.reason {
-                Removal::Included | Removal::ReplaySlotConsumed | Removal::Expired => {
+                Removal::Included => {
+                    bytes = bytes.saturating_add(removed.size as usize);
                     undone.push(removed.tx);
                 }
                 Removal::Recheck | Removal::Resync => self.rechecks.push(removed.tx),
-                Removal::Replaced | Removal::Evicted | Removal::Rejected => {}
+                Removal::ReplaySlotConsumed
+                | Removal::Expired
+                | Removal::Replaced
+                | Removal::Evicted
+                | Removal::Rejected => {}
             }
         }
-        undone
+        (undone, bytes)
     }
 
     fn flush_rechecks(&mut self) {

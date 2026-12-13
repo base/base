@@ -4,7 +4,7 @@ use core::{num::NonZeroUsize, time::Duration};
 use std::{collections::BTreeMap, time::Instant};
 
 use alloy_rpc_client::RpcClient;
-use base_mempool_actor::{Mempool, MempoolConfig, MempoolMode};
+use base_mempool_actor::{Mempool, MempoolConfig, MempoolMode, NotNowReason, Verdict};
 use base_mempool_reth::{RethMempool, RethProvider};
 use base_mempool_rpc::{MempoolPage, REQUEST_TIMEOUT, ReplicaTx};
 use futures::FutureExt;
@@ -39,7 +39,7 @@ impl MempoolFlag {
     /// transactions sent to its RPC, which its own pool takes as local. The signature policy over
     /// validity predicates is the replica RPC's alone, so the check leaves it off. An error
     /// starting it stops the node, as does a node that keeps no block in memory
-    /// (`--engine.memory-block-buffer-target 0`).
+    /// (`--engine.memory-block-buffer-target 0`) or whose canonical head is before Ecotone.
     pub fn start<Node>(
         self,
         ctx: &BuilderContext<Node>,
@@ -99,8 +99,9 @@ impl MempoolFlag {
 /// lacks. After each reload it rests for its cooldown; asks meanwhile make one more reload after
 /// it. The replicas that did not serve a reload are reloaded after the cooldown, asked or not,
 /// until they serve: they may hold what the pool lacks. An ask meanwhile reloads every replica
-/// instead. Only a failed request counts: a transaction the pool answered not now during a reload,
-/// because its head moved or its state read failed, is not asked for again.
+/// instead. A reload fails, and its replica is retried, when a request fails or the check queue
+/// answers a transaction busy. A transaction the pool answered not now for another reason during a
+/// reload, because its head moved or its state read failed, is not asked for again.
 #[derive(Debug)]
 pub struct MempoolReloader {
     /// The node's pool.
@@ -120,6 +121,10 @@ impl MempoolReloader {
     /// How often a reload waiting for the pool's head to reach a replica's looks at it again: well
     /// under a block.
     const HEAD_POLL: Duration = Duration::from_millis(50);
+
+    /// Transactions a reload submits at once: a batch for each of the default
+    /// [`MempoolFlag::DEFAULT_WORKERS`].
+    const RELOAD_CHUNK: usize = 4 * Mempool::ADMIT_BATCH;
 
     /// Reloads the pool and marks it reloaded, then reloads it each time the pool asks, until the
     /// node stops.
@@ -206,9 +211,20 @@ impl MempoolReloader {
             if !refusing.is_empty() {
                 *verdicts.entry("rpc_checks").or_default() += refusing.len();
             }
-            let txs = admissible.into_iter().map(ReplicaTx::submission).collect();
-            for verdict in self.mempool.submit(txs).await {
-                *verdicts.entry(verdict.label()).or_default() += 1;
+            // Enough at a time to keep the default workers busy, not so many that the reload
+            // crowds live submissions out of the check queue.
+            let mut busy = false;
+            for chunk in admissible.chunks(Self::RELOAD_CHUNK) {
+                let txs = chunk.iter().copied().map(ReplicaTx::submission).collect();
+                for verdict in self.mempool.submit(txs).await {
+                    busy |= matches!(verdict, Verdict::NotNow(NotNowReason::Busy));
+                    *verdicts.entry(verdict.label()).or_default() += 1;
+                }
+            }
+            // A transaction refused busy would be lost: fail, so the reload runs again after
+            // its cooldown.
+            if busy {
+                eyre::bail!("check queue busy during reload");
             }
             let Some(next) = page.next else { return Ok(verdicts) };
             eyre::ensure!(

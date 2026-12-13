@@ -89,7 +89,10 @@ impl fmt::Display for Verdict {
                 write!(f, "{reason}; retry later")
             }
             Self::NotNow { reason, min_priority_fee_per_gas: Some(fee) } => {
-                write!(f, "{reason}; retry later with a priority fee per gas of at least {fee} wei")
+                write!(
+                    f,
+                    "{reason}; retry later with an effective tip per gas of at least {fee} wei (priority fee plus coinbase tip, with the fee cap at least that far above the base fee)"
+                )
             }
             Self::Unknown(_) => write!(f, "no replica answered as the leader: {held}"),
         }

@@ -655,12 +655,14 @@ impl<Txs> Builder<'_, Txs> {
                     ctx.builder_config.resource_metering.provider.as_ref(),
                     &rejected,
                 );
-                evict_permanently_rejected(rejected);
-                info!(
-                    target: "payload_builder",
-                    count,
-                    "evicted permanently rejected transactions from pool",
-                );
+                if matches!(mempool, MempoolMode::Off) {
+                    evict_permanently_rejected(rejected);
+                    info!(
+                        target: "payload_builder",
+                        count,
+                        "evicted permanently rejected transactions from pool",
+                    );
+                }
             }
             if cancelled.is_some() {
                 return Ok(BuildOutcomeKind::Cancelled);

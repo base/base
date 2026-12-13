@@ -3,12 +3,13 @@
 use core::fmt;
 use std::sync::Arc;
 
+use alloy_eips::BlockNumHash;
 use alloy_primitives::{Address, B256, Bytes, U256};
 use base_common_consensus::{BaseBlock, BasePrimitives};
 use base_execution_chainspec::BaseChainSpec;
 use base_mempool::{AccountState, CodeHash, StorageSlot};
 use base_mempool_actor::{ChainBlock, ChainSource};
-use base_mempool_check::{State, StateError};
+use base_mempool_check::{HeadError, State, StateError};
 use reth_chain_state::{CanonStateSubscriptions, CanonicalInMemoryState};
 use reth_chainspec::ChainSpecProvider;
 use reth_provider::{
@@ -55,6 +56,14 @@ pub enum RethStartError {
     /// The node does not have its canonical head.
     #[error("the canonical head {0} is missing")]
     HeadMissing(B256),
+    /// The canonical head is before Ecotone, or lacks the L1 fee scalars Ecotone initializes:
+    /// the pool cannot price its rollup fees.
+    #[error(
+        "--mempool.mode on needs a canonical head at or after Ecotone with initialized L1 fee scalars (head {} {}); sync past Ecotone or start from a snapshot",
+        .0.number,
+        .0.hash
+    )]
+    BeforeEcotone(BlockNumHash),
     /// The canonical head does not convert.
     #[error(transparent)]
     Block(#[from] ChainBlockError),
@@ -85,7 +94,13 @@ impl<P: RethProvider> RethChain<P> {
         let block = provider
             .recovered_block(head.into(), TransactionVariant::WithHash)?
             .ok_or(RethStartError::HeadMissing(head))?;
-        let start = Arc::new(RethBlock::convert(&block, &BundleState::default(), &spec)?);
+        let start = match RethBlock::convert(&block, &BundleState::default(), &spec) {
+            Ok(start) => Arc::new(start),
+            Err(ChainBlockError::Head(HeadError::BedrockFees)) => {
+                return Err(RethStartError::BeforeEcotone(block.num_hash()));
+            }
+            Err(error) => return Err(error.into()),
+        };
         Ok(Self { provider, memory, spec, start })
     }
 }

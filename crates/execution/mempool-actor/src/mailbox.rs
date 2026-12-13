@@ -58,6 +58,8 @@ pub struct Rechecked {
     pub txs: Vec<Arc<PooledTx>>,
     /// One result per transaction, in order, or the error of the state read they all needed.
     pub results: Result<Vec<Result<Checked<PooledTx>, CheckError>>, StateError>,
+    /// Dropped once the actor filed the batch, which wakes the worker that posted it.
+    pub done: mpsc::SyncSender<()>,
 }
 
 /// The next message for the actor.
@@ -128,8 +130,8 @@ impl Queues {
 /// batch of admissions or rechecks, or the blocks to apply. Chain wake-ups carry no data and
 /// coalesce into one.
 ///
-/// Admissions are not bounded here: each check worker has at most one batch in flight and waits
-/// for its answer, so the queue holds at most one batch per worker.
+/// Admissions and rechecks are not bounded here: each check worker has at most one batch in
+/// flight and waits until the actor handled it, so each queue holds at most one batch per worker.
 #[derive(Debug, Default)]
 pub struct Mailbox {
     queues: Mutex<Queues>,
@@ -155,9 +157,17 @@ impl Mailbox {
         self.post(|queues| queues.reports.push_back(report));
     }
 
-    /// Hands over the results of rechecks, without waiting: they are bounded by the pool.
-    pub fn rechecked(&self, batch: Rechecked) {
-        self.post(|queues| queues.rechecked.push_back(batch));
+    /// Hands over the results of rechecks read at `at` and waits until the actor filed them, or
+    /// stopped.
+    pub fn rechecked(
+        &self,
+        at: BlockNumHash,
+        txs: Vec<Arc<PooledTx>>,
+        results: Result<Vec<Result<Checked<PooledTx>, CheckError>>, StateError>,
+    ) {
+        let (done, ack) = mpsc::sync_channel(1);
+        self.post(|queues| queues.rechecked.push_back(Rechecked { at, txs, results, done }));
+        let _ = ack.recv();
     }
 
     /// Admits a batch the pool received at `received` and waits for the answers, or `None` if

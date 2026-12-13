@@ -92,6 +92,8 @@ pub struct Removed<T> {
     pub hash: TxHash,
     /// The transaction.
     pub tx: Arc<T>,
+    /// Bytes it held in the pool, as [`Facts::size`](crate::Facts::size) counts them.
+    pub size: u32,
     /// Why it left.
     pub reason: Removal,
 }

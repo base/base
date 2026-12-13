@@ -467,6 +467,6 @@ impl<T: Conditional> Pool<T> {
         } else {
             self.touch_lane(entry.lane);
         }
-        fx.removed.push(Removed { hash: entry.hash, tx: entry.tx, reason });
+        fx.removed.push(Removed { hash: entry.hash, tx: entry.tx, size: entry.size, reason });
     }
 }

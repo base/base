@@ -27,9 +27,16 @@ the change that replaced it.
 - **Check workers.** `Mempool::submit` first answers `Held` at once for a transaction the read
   table holds with the same validity predicates, so a resubmission, a reload from a replica or
   a replay costs a hash lookup. The pool refuses the same bytes with other predicates for now:
-  the pooled copy keeps its own. It queues the rest in batches for the workers. The queue has
-  no bound of its own: each caller waits for its verdicts before it submits more, so that wait
-  is its back-pressure. A worker checks a batch at the pool's head, sends the checked
+  the pooled copy keeps its own. It queues the rest in batches for the workers. Queued
+  submissions are bounded to 32 mebibytes (`CheckQueue::MAX_SUBMIT_BYTES`, counting each
+  transaction's encoding, its predicates and a fixed overhead): past it the queue first drops
+  the jobs of callers that stopped waiting, then answers `NotNow(Busy)`. A follower's replica
+  RPC asks for a reload when it answers `Busy`, so a follower that shed work heals itself. The
+  leader never does: it answered its submitter `NotNow`, and a reload would add to its own
+  overload. Workers take
+  submissions and rechecks in turn, so neither starves the other, and a worker posting
+  rechecks waits until the actor filed them, so the actor's queue holds at most one rechecked
+  batch per worker. A worker checks a batch at the pool's head, sends the checked
   transactions to the actor, and rechecks (at most twice) those the actor answers `Stale`
   because its head moved meanwhile. Each worker has one batch in flight, so the admission queue
   is bounded by the number of workers. The workers also recheck pool transactions for the
@@ -38,14 +45,16 @@ the change that replaced it.
   `Mempool::chain_changed` wake-up, which carries nothing, the actor walks parent links from the
   target to a block it applied, rewinds the blocks the target abandons and applies the missing
   ones. It keeps its own last 64 blocks, since the node drops abandoned ones, and rechecks
-  the pooled transactions an abandoned block included, expired, or whose replay slot it
-  consumed.
+  the pooled transactions an abandoned block included. It keeps at most a quarter of the
+  pool's two byte budgets of included transactions (96 mebibytes by default, `Actor::retain_cap`):
+  past that, the oldest blocks drop theirs and keep only the block, so a reorg that deep still
+  rewinds them but does not recheck what they included.
 - **Recheck.** A transaction is rechecked, on the workers, when code lands on its sender's
   account, when a fork activation changes the rules, or when a reorg or a resync takes it out
   of the pool. The pool drops it meanwhile, and it returns as a new arrival unless its check
   refuses it. A walk longer than 64 blocks, or through a block the node no longer holds,
   resyncs: the pool drops everything, starts again at the new head, and rechecks every
-  transaction it held or that an applied block included, expired or consumed. A batch checked
+  transaction it held or that a kept block included. A batch checked
   at a head the pool has left is rechecked at once, whatever its results: a refusal counts only
   at the pool's head. Unlike a submission, it is rechecked as often as it takes: nobody waits
   on it, and the pool bounds the work. Builds meanwhile read the pool as it is, at

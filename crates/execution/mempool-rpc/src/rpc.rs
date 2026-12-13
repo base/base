@@ -164,6 +164,16 @@ impl ReplicaApiServer for ReplicaApiImpl {
             mempool.ask_reload();
         }
         let answers = self.submit(mempool, txs).await;
+        let leader = self.leader.load(Ordering::Relaxed);
+        // This follower shed transactions the other replicas may hold: a reload brings them back.
+        // The leader answered its submitter `NotNow`, and a reload would add to its own overload.
+        if !leader
+            && answers
+                .iter()
+                .any(|answer| matches!(answer, Ok(Verdict::NotNow(NotNowReason::Busy))))
+        {
+            mempool.ask_reload();
+        }
         let verdicts = answers
             .into_iter()
             .map(|answer| match answer {
@@ -171,7 +181,7 @@ impl ReplicaApiServer for ReplicaApiImpl {
                 Err(error) => WireVerdict::Final { reason: error.message().to_owned() },
             })
             .collect();
-        Ok(InsertResponse { leader: self.leader.load(Ordering::Relaxed), verdicts })
+        Ok(InsertResponse { leader, verdicts })
     }
 
     async fn mempool_page(&self, after: Option<TxHash>) -> RpcResult<MempoolPage> {

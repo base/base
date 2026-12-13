@@ -53,14 +53,24 @@ impl KeyWakeables {
     /// Removes and returns the transactions whose condition a write from `old` to `new` makes
     /// true and that were set by `max_seq`. It visits each field filed under the key (at most
     /// 528, see [`base_mempool::Field`]) and the conditions the write flips.
+    ///
+    /// A flipped record set after `max_seq` is removed without being returned: the build never
+    /// wakes it, so later writes need not visit it again.
     pub fn wake(&mut self, old: U256, new: U256) -> Vec<Arc<Wakeable<PooledTx>>> {
         let mut flipped = Vec::new();
         self.conditions.flips(old, new, &mut flipped);
-        flipped.retain(|hash| {
-            let (set_at, record) = &self.records[hash];
-            *set_at <= self.max_seq && record.waits_on.holds(new)
-        });
-        flipped.iter().filter_map(|hash| self.remove(hash)).collect()
+        let mut woken = Vec::new();
+        for hash in flipped {
+            let (set_at, record) = &self.records[&hash];
+            if *set_at > self.max_seq {
+                self.remove(&hash);
+            } else if record.waits_on.holds(new)
+                && let Some(record) = self.remove(&hash)
+            {
+                woken.push(record);
+            }
+        }
+        woken
     }
 
     /// Number of waiting transactions, those set after `max_seq` included.

@@ -33,6 +33,9 @@ pub enum NotNowReason {
     /// The pool's head moved under every check of it.
     #[error("the chain moved under every check")]
     HeadMoving,
+    /// The check queue holds [`crate::CheckQueue::MAX_SUBMIT_BYTES`] of submissions already.
+    #[error("the mempool check queue is full")]
+    Busy,
 }
 
 /// Why a transaction is refused for good.
@@ -75,6 +78,7 @@ impl Verdict {
             Self::NotNow(NotNowReason::Stopping) => "stopping",
             Self::NotNow(NotNowReason::State) => "state",
             Self::NotNow(NotNowReason::HeadMoving) => "head_moving",
+            Self::NotNow(NotNowReason::Busy) => "busy",
             Self::Final(FinalReason::Pool(Final::ReplaySlotConsumed)) => "slot_consumed",
             Self::Final(FinalReason::Pool(Final::Expired)) => "expired",
             Self::Final(FinalReason::Check(CheckFinal::Internal)) => "internal",

@@ -48,12 +48,13 @@ use crate::{
 ///
 /// A lane skipped in the block stays out: its later transactions would fail on the nonce.
 ///
-/// The selection takes a copy of a key's wakeables on its first write to the key and wakes each
-/// transaction at most once, so its waking work is bounded by the number of wakeable
-/// transactions, however often the block's writes move a key. A woken transaction whose
-/// condition a later write falsified before it came up is a false wake: it is skipped, and waits
-/// for the next block. Nothing behind it in its lane is in the selection, so skipping its lane
-/// costs nothing.
+/// The selection takes a copy of a key's wakeables on its first write to the key and visits each
+/// wakeable record at most once: it wakes it or, if set after the view, drops it. So each write
+/// costs the active fields filed under its key, and the block's waking work is bounded by that
+/// plus one visit per wakeable record, however often its writes move a key. A woken transaction
+/// whose condition a later write falsified before it came up is a false wake: it is skipped, and
+/// is not woken again until it has been Ready at a head. Nothing behind it in its lane is in the
+/// selection, so skipping its lane costs nothing.
 ///
 /// A candidate's conditions are read from state only on the keys the block wrote, hits in the
 /// block's cache; every other condition keeps its truth at the parent. So a build reads no state
@@ -63,6 +64,7 @@ pub struct MempoolSelection<'a> {
     mempool: &'a Mempool,
     parent: B256,
     seq: u64,
+    /// The block's base fee, from the view's environment: woken transactions rank by it.
     base_fee: u64,
     ready: Peekable<vec::IntoIter<Candidate>>,
     woken: BinaryHeap<(Standing, usize)>,
@@ -73,13 +75,13 @@ pub struct MempoolSelection<'a> {
 }
 
 impl<'a> MempoolSelection<'a> {
-    /// The pick from `view`, for a block with `base_fee`, waking from `mempool`.
-    pub fn new(mempool: &'a Mempool, view: BuildView, base_fee: u64) -> Self {
+    /// The pick from `view`, waking from `mempool`.
+    pub fn new(mempool: &'a Mempool, view: BuildView) -> Self {
         Self {
             mempool,
             parent: view.parent.hash,
             seq: view.seq,
-            base_fee,
+            base_fee: view.env.base_fee,
             ready: view.txs.into_iter().peekable(),
             woken: BinaryHeap::new(),
             wakeables: Vec::new(),
@@ -255,7 +257,8 @@ where
     ChainSpec: reth_chainspec::EthChainSpec + Upgrades,
     Attrs: Attributes<Transaction = TxTy<Evm::Primitives>>,
 {
-    /// What a mempool build of this block sets: the block's timestamp in milliseconds.
+    /// What a mempool build of this block sets: the block's timestamp in milliseconds and its
+    /// base fee.
     pub fn mempool_attributes<Builder>(&self, builder: &mut Builder) -> BuildAttributes
     where
         Builder: BlockBuilder<Primitives = Evm::Primitives>,
@@ -273,6 +276,7 @@ where
         BuildAttributes {
             timestamp_ms: BaseTime { timestamp_millis_part }
                 .timestamp_ms(self.attributes().timestamp()),
+            base_fee: builder.evm_mut().block().basefee(),
         }
     }
 
@@ -331,7 +335,7 @@ where
         let Some(view) = mempool.build(parent, attributes) else {
             return Ok(None);
         };
-        let mut selection = MempoolSelection::new(mempool, view, base_fee);
+        let mut selection = MempoolSelection::new(mempool, view);
         selection.wake_by_transitions(system_writes);
 
         let mut affordability = CoinbaseTipAffordability::load(
@@ -342,13 +346,17 @@ where
         );
         // Only deposits write the L1 block info predeploy, so the scalar the sequencer
         // transactions left holds for every pool transaction.
-        let da_footprint_gas_scalar = self
+        let da_footprint_gas_scalar = if self
             .chain_spec
             .is_feature_active_at_timestamp(BaseFeature::DaFootprint, block_timestamp)
-            .then(|| {
+        {
+            Some(
                 L1BlockInfo::fetch_da_footprint_gas_scalar(builder.evm_mut().db_mut())
-                    .expect("DA footprint should always be available from the database post jovian")
-            });
+                    .map_err(PayloadBuilderError::other)?,
+            )
+        } else {
+            None
+        };
         let can_finalize_early = self.is_one_shot_building_active();
         let resource_metering = &self.builder_config.resource_metering;
         let mut resource_throttled = 0u64;

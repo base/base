@@ -58,6 +58,7 @@ impl<T: Conditional> Pool<T> {
             .map(|(_, entry)| Removed {
                 hash: entry.hash,
                 tx: Arc::clone(&entry.tx),
+                size: entry.size,
                 reason: Removal::Resync,
             })
             .collect();

@@ -33,8 +33,10 @@ alone, and reads nothing else:
 - Each nonce-free Base transaction gives the one-time id it consumed. The ids come from the
   transactions, since the nonce manager records a hash of each id, which cannot be read back.
 - The head's rollup fees come from the block's L1 info transaction (`Head::from_l1_info`),
-  which is what the block's state holds once it executed. Genesis has none and prices them
-  at zero. With subsecond blocks the head's millisecond timestamp comes from the block's
+  which is what the block's state holds once it executed. Genesis has no L1 info
+  transaction: where Ecotone is active at genesis, its rollup fees are zero. A canonical head
+  before Ecotone refuses to start (`RethStartError::BeforeEcotone`): the pool cannot price its
+  rollup fees. With subsecond blocks the head's millisecond timestamp comes from the block's
   time update.
 - Until a build gives the next block's timestamp, the pool takes it at its parent's time: the
   earliest it can be, so no window closes early. The next block's base fee and rules are

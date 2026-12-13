@@ -8,11 +8,14 @@ use base_mempool::{Env, LaneKey, Standing, Unmet};
 use base_mempool_check::PooledTx;
 
 /// What the builder knows of the block it builds better than the parent does. The rest of the
-/// block's environment (number, base fee, rollup fee prices, rules) comes from the parent.
+/// block's environment (number, rollup fee prices, rules) comes from the parent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BuildAttributes {
     /// The block's timestamp, in milliseconds.
     pub timestamp_ms: u64,
+    /// The block's base fee, as its EVM environment sets it: the one the build charges, so the
+    /// pool ranks and readies transactions by it.
+    pub base_fee: u64,
 }
 
 /// The Ready transactions at a parent block. The Parked transactions the block's own writes can
