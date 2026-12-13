@@ -176,7 +176,7 @@ mod tests {
     use serde_json::{json, value::to_raw_value};
 
     use super::*;
-    use crate::{PayerTransactionError, state::MockPayerChainState};
+    use crate::{PayerRequestError, PayerTransactionError, state::MockPayerChainState};
 
     fn everest_provider() -> MockEthProvider<BasePrimitives, Arc<BaseChainSpec>> {
         let mut genesis = build_test_genesis_everest();
@@ -215,6 +215,29 @@ mod tests {
                 "tokens": [{ "token": "native", "symbol": "ETH", "decimals": 18, "rate": "0x1" }]
             }]
         })
+    }
+
+    /// Sends `param` as the only parameter of `method` through the RPC module and returns the
+    /// error code and message. The chain state has no expectations, so reading it panics.
+    async fn rpc_error(method: &str, param: &str) -> (i64, String) {
+        let module = PayerApiImpl::new(
+            everest_provider(),
+            client(&MockServer::start()),
+            MockPayerChainState::new(),
+        )
+        .into_rpc();
+        let request =
+            format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":[{param}]}}"#);
+        let (response, _) = module.raw_json_request(&request, 1).await.unwrap();
+        let response: Value = serde_json::from_str(response.get()).unwrap();
+        let error = &response["error"];
+        (error["code"].as_i64().unwrap(), error["message"].as_str().unwrap().to_owned())
+    }
+
+    /// Pads `{"<field>":<value>, ... }` with whitespace inside the object to `len` bytes.
+    fn padded_object(field_and_value: &str, len: usize) -> String {
+        let padding = len - field_and_value.len() - 2;
+        format!("{{{field_and_value}{}}}", " ".repeat(padding))
     }
 
     fn state_error(code: i32, message: &'static str) -> ErrorObjectOwned {
@@ -456,5 +479,51 @@ mod tests {
         assert!(names.contains(&"payer_sendTransaction"));
         assert!(!names.contains(&"payer_signTransaction"));
         assert!(!names.contains(&"payer_getSponsorshipBalance"));
+    }
+
+    #[tokio::test]
+    async fn request_size_limit_counts_raw_bytes() {
+        let limit = PayerRequestFilter::MAX_REQUEST_BYTES;
+        let cases = [
+            ("payer_getTerms", r#""chainId":"0x1""#, PayerRequestError::ChainIdMismatch),
+            (
+                "payer_sendTransaction",
+                r#""transaction":"0x""#,
+                PayerRequestError::InvalidTransaction,
+            ),
+        ];
+
+        for (method, field, at_limit) in cases {
+            let (code, message) = rpc_error(method, &padded_object(field, limit)).await;
+            assert_eq!(
+                (code, message),
+                (ErrorCode::InvalidParams.code() as i64, at_limit.to_string())
+            );
+
+            let (code, message) = rpc_error(method, &padded_object(field, limit + 1)).await;
+            assert_eq!(
+                (code, message),
+                (ErrorCode::InvalidParams.code() as i64, PayerRequestError::TooLarge.to_string())
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn undecodable_request_is_malformed() {
+        let nested = format!("{}{}", "[".repeat(1_000), "]".repeat(1_000));
+
+        for method in ["payer_getTerms", "payer_sendTransaction"] {
+            assert_eq!(
+                rpc_error(method, &nested).await,
+                (ErrorCode::InvalidParams.code() as i64, PayerRequestError::Malformed.to_string())
+            );
+            assert_eq!(
+                rpc_error(method, r#""not an object""#).await,
+                (
+                    ErrorCode::InvalidParams.code() as i64,
+                    PayerRequestError::NotAnObject.to_string()
+                )
+            );
+        }
     }
 }
