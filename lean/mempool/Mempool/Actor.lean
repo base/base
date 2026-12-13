@@ -13,17 +13,18 @@ mailbox's priorities and the workers' timing can produce.
   its child) and what it included. A hash names one block. A `Chain` is what the node offers at
   one message: its head and the blocks it still holds in memory.
 - `Actor`: the pool (`State`), the ring of the last applied blocks (`Actor::ring`, at most
-  `REORG_DEPTH + 1`), the read table's head and sequence (`Records::head`, `Records::seq`, both
-  zero before its first write, as `ReadTable::default` and `Actor::new` leave them), its wake
-  index (one `Record` per wakeable transaction, with the sequence of the write that set it), the
-  transactions to recheck once the current message ends (`Actor::rechecks`), and the batches the
-  workers have yet to return (the check queue).
+  `REORG_DEPTH + 1`, keeping at most `retainCap` bytes of the transactions they included), the
+  read table's head and sequence (`Records::head`, `Records::seq`, both zero before its first
+  write, as `ReadTable::default` and `Actor::new` leave them), its wake index (one `Record` per
+  wakeable transaction, with the sequence of the write that set it), the transactions to recheck
+  once the current message ends (`Actor::rechecks`), and the batches the workers have yet to
+  return (the check queue).
 - `Msg`: a chain change, a build, a build's report, a submission (with the fast path of
   `Mempool::submit`, which answers a pooled transaction with the same predicates in the same
   order from the read table, without the actor), and a worker's rechecked batch.
 - `Actor.sync` mirrors `walk` and `sync`: a target that joins the ring rewinds the blocks it
-  abandons, rechecking what they removed, and applies the missing ones. Any other target
-  drains the ring into the rechecks and resyncs.
+  abandons, rechecking what they included and the ring still keeps, and applies the missing
+  ones. Any other target drains the ring into the rechecks and resyncs.
 
 A check is modelled by the rules a well-formed transaction can fail at the pool's head: the
 block-number bound its predicates must set, a consumed nonce, and an account that cannot pay for
@@ -55,11 +56,34 @@ structure Chain where
 def Chain.block (bs : Blocks) (c : Chain) (h : Nat) : Option Block :=
   if c.holds.contains h then bs h else none
 
-/-- A block the actor applied, with the pooled transactions it removed that a reorg abandoning
-it rechecks (`Applied`). -/
+/-- A block the actor applied, with the pooled transactions it included, which a reorg abandoning
+it rechecks (`Applied`). Empty once the actor trimmed them to keep `retainCap`: the block stays,
+so a rewind still reverts it. -/
 structure Applied where
   block : Block
-  removed : List Tx
+  included : List Tx
+
+/-- Most bytes of included transactions the ring keeps for a reorg to recheck: a quarter of the
+pool's two budgets (`Actor::retain_cap`). -/
+def retainCap (cfg : Config) : Nat := (cfg.regBytes + cfg.valBytes) / 4
+
+/-- Bytes the transactions an entry keeps held in the pool, as the pool charged them
+(`Applied::bytes`). -/
+def appliedBytes (a : Applied) : Nat := (a.included.map Tx.poolSize).sum
+
+/-- Bytes of included transactions a ring keeps (`Actor::retained_bytes`). -/
+def retainedBytes (ring : List Applied) : Nat := (ring.map appliedBytes).sum
+
+/-- Walks a ring from its oldest entry and, while it keeps more than `cap` bytes of included
+transactions, empties the entry's, keeping its block (`Actor::retain`). Returns the ring and the
+transactions it emptied. -/
+def trimRetained (cap : Nat) : List Applied → List Applied × List Tx
+  | [] => ([], [])
+  | a :: rest =>
+    if retainedBytes (a :: rest) ≤ cap then (a :: rest, [])
+    else
+      let (rest, trimmed) := trimRetained cap rest
+      ({ a with included := [] } :: rest, a.included ++ trimmed)
 
 /-- A wake record (`Wakeable`), with the read table's sequence when it was set. -/
 structure Record where
@@ -205,21 +229,23 @@ def applyAll (A : Actor) (head : Nat) (inputs : List Input) :
   let (A', as, gone) := feedAll (A.seq + 1) A inputs
   ({ A' with tableHead := head, seq := A.seq + 1 }, as, gone)
 
-/-- Queues what left to be checked again, and returns what a reorg would recheck: included,
-replay slot consumed, or expired (`Actor::react`). Replaced, evicted and rejected transactions
-are gone for good. -/
-def react (A : Actor) (gone : List (Tx × Removal)) : Actor × List (Tx × Removal) :=
+/-- Queues what left to be checked again, and returns what a reorg would recheck, the included
+transactions (`Actor::react`), then what left for good: replay slot consumed, expired, replaced,
+evicted or rejected. Rust keeps no trace of the latter; the model returns them for the proofs. -/
+def react (A : Actor) (gone : List (Tx × Removal)) :
+    Actor × List (Tx × Removal) × List (Tx × Removal) :=
   let again := gone.filter (fun (_, why) => why == .recheck || why == .resync)
-  let undone := gone.filter
-    (fun (_, why) => why == .included || why == .replaySlotConsumed || why == .expired)
-  ({ A with rechecks := A.rechecks ++ again.map (·.1) }, undone)
+  let undone := gone.filter (fun (_, why) => why == .included)
+  let dropped :=
+    gone.filter (fun (_, why) => !(why == .included || why == .recheck || why == .resync))
+  ({ A with rechecks := A.rechecks ++ again.map (·.1) }, undone, dropped)
 
 /-- `applyAll`, then `react` (`Actor::absorb` over a batch). -/
 def absorb (A : Actor) (head : Nat) (inputs : List Input) :
-    Actor × List (Option Admission) × List (Tx × Removal) :=
+    Actor × List (Option Admission) × List (Tx × Removal) × List (Tx × Removal) :=
   let (A, as, gone) := A.applyAll head inputs
-  let (A, undone) := A.react gone
-  (A, as, undone)
+  let (A, undone, dropped) := A.react gone
+  (A, as, undone, dropped)
 
 /-- The last index of the ring holding block `h` (`rposition`). -/
 def ringIndex (ring : List Applied) (h : Nat) : Option Nat :=
@@ -241,20 +267,21 @@ def walk (bs : Blocks) (c : Chain) (ring : List Applied) :
         | none => none
         | some b => walk bs c ring fuel b.parent none (blocks ++ [b])
 
-/-- What left the actor's records in a sync without a recheck: the removals of ring entries
-aged past the ring's depth, and what a rewind removed for good. -/
+/-- What left the actor's records in a sync without a recheck: the included transactions of ring
+entries aged past the ring's depth or trimmed past `retainCap`, and what the blocks rewound or
+applied removed for good. -/
 structure Gone where
   aged : List Tx := []
   dropped : List (Tx × Removal) := []
 
 /-- Rewinds the head block (`sync`, `Walk::Joins`): the pool moves back to its parent, and the
-transactions the block removed are rechecked. -/
+transactions the block included, if the ring still keeps them, are rechecked. -/
 def rewind (A : Actor) : Actor × List (Tx × Removal) :=
   match A.ring.dropLast.getLast?, A.ring.getLast? with
   | some parent, some abandoned =>
     let A := { A with ring := A.ring.dropLast }
-    let (A, _, dropped) := A.absorb parent.block.hash [.step parent.block.world false [] []]
-    ({ A with rechecks := A.rechecks ++ abandoned.removed }, dropped)
+    let (A, _, _, dropped) := A.absorb parent.block.hash [.step parent.block.world false [] []]
+    ({ A with rechecks := A.rechecks ++ abandoned.included }, dropped)
   | _, _ => (A, [])
 
 def rewinds : Nat → Actor → Actor × List (Tx × Removal)
@@ -264,34 +291,46 @@ def rewinds : Nat → Actor → Actor × List (Tx × Removal)
     let (A, d') := rewinds n A
     (A, d ++ d')
 
-/-- Applies `b`, a child of the head, and keeps it in the ring, dropping the oldest entry past
-the ring's depth. Returns what that entry would have rechecked. -/
-def extend (A : Actor) (b : Block) : Actor × List Tx :=
-  let (A, _, undone) := A.absorb b.hash [.step b.world true b.included b.oneTimeIds]
-  let ring := A.ring ++ [⟨b, undone.map (·.1)⟩]
-  match ring with
+/-- Drops the oldest entry of a ring past the ring's depth. Returns the ring and what that entry
+kept. -/
+def age : List Applied → List Applied × List Tx
   | oldest :: rest =>
-    if reorgDepth + 1 < ring.length then ({ A with ring := rest }, oldest.removed)
-    else ({ A with ring }, [])
-  | [] => ({ A with ring }, [])
+    if reorgDepth + 1 < (oldest :: rest).length then (rest, oldest.included)
+    else (oldest :: rest, [])
+  | [] => ([], [])
 
-def extendAll : List Block → Actor → Actor × List Tx
-  | [], A => (A, [])
+/-- Keeps an entry just applied (`Actor::retain`): pushes it, drops the oldest entry past the
+ring's depth, then trims the ring to `cap` bytes of included transactions. Returns the ring and
+what the dropped and trimmed entries kept, which a reorg no longer rechecks. -/
+def retain (cap : Nat) (ring : List Applied) (a : Applied) : List Applied × List Tx :=
+  let (ring, aged) := age (ring ++ [a])
+  let (ring, trimmed) := trimRetained cap ring
+  (ring, aged ++ trimmed)
+
+/-- Applies `b`, a child of the head, and keeps it in the ring with what it included. Returns
+what the ring no longer keeps, and what the block removed for good. -/
+def extend (A : Actor) (b : Block) : Actor × List Tx × List (Tx × Removal) :=
+  let (A, _, undone, dropped) := A.absorb b.hash [.step b.world true b.included b.oneTimeIds]
+  let (ring, aged) := retain (retainCap A.s.config) A.ring ⟨b, undone.map (·.1)⟩
+  ({ A with ring }, aged, dropped)
+
+def extendAll : List Block → Actor → Actor × List Tx × List (Tx × Removal)
+  | [], A => (A, [], [])
   | b :: rest, A =>
-    let (A, aged) := A.extend b
-    let (A, aged') := extendAll rest A
-    (A, aged ++ aged')
+    let (A, aged, dropped) := A.extend b
+    let (A, aged', dropped') := extendAll rest A
+    (A, aged ++ aged', dropped ++ dropped')
 
 /-- Moves the pool to `target` (`Actor::sync`). -/
 def sync (bs : Blocks) (c : Chain) (A : Actor) (target : Block) : Actor × Gone :=
   match walk bs c A.ring reorgDepth target.hash (some target) [] with
   | some (fork, blocks) =>
     let (A, dropped) := rewinds (A.ring.length - (fork + 1)) A
-    let (A, aged) := extendAll blocks.reverse A
-    (A, { aged, dropped })
+    let (A, aged, dropped') := extendAll blocks.reverse A
+    (A, { aged, dropped := dropped ++ dropped' })
   | none =>
-    let A := { A with rechecks := A.rechecks ++ A.ring.flatMap Applied.removed, ring := [] }
-    let (A, _, _) := A.absorb target.hash [.resync target.world]
+    let A := { A with rechecks := A.rechecks ++ A.ring.flatMap Applied.included, ring := [] }
+    let (A, _, _, _) := A.absorb target.hash [.resync target.world]
     ({ A with ring := [⟨target, []⟩] }, {})
 
 /-- Hands the rechecks of the message to the workers (`Actor::flush_rechecks`). -/
@@ -307,8 +346,8 @@ end Actor
 inductive Msg where
   /-- The node's head may have moved (`Mempool::chain_changed`). -/
   | chain (c : Chain)
-  /-- A build on `parent` at time `timestamp` (`Mempool::build`). -/
-  | build (c : Chain) (parent timestamp : Nat)
+  /-- A build on `parent` at time `timestamp` with base fee `baseFee` (`Mempool::build`). -/
+  | build (c : Chain) (parent timestamp baseFee : Nat)
   /-- What a build on `parent` rejected and woke falsely (`Mempool::report`). -/
   | report (parent : Nat) (rejected falseWakes : List Nat)
   /-- Submitted transactions, checked at the pool's head (`Mempool::submit`). -/
@@ -341,26 +380,26 @@ def step (bs : Blocks) (A : Actor) : Msg → Actor × Answer
     match c.block bs c.head with
     | some b => ((A.sync bs c b).1.flush, .none)
     | none => (A, .none)
-  | .build c p ts =>
+  | .build c p ts bf =>
     let moved : Option Actor :=
       if A.head == p then some A else (c.block bs p).map (fun b => (A.sync bs c b).1)
     match moved with
     | none => (A, .view none)
     | some A0 =>
-      let env := { A0.headWorld.env with timestamp := ts }
-      let (A, _, _) := A0.absorb A0.head [.env env]
+      let env := { A0.headWorld.env with timestamp := ts, baseFee := bf }
+      let (A, _, _, _) := A0.absorb A0.head [.env env]
       let v : View := ⟨A.head, A.seq, A.s.world.env, readyList A.s⟩
       (A.flush, .view (some v))
   | .report p rejected falseWakes =>
     if p != A.head || (rejected.isEmpty && falseWakes.isEmpty) then (A, .none) else
-    let (A, _, _) := A.absorb A.head (rejected.map .reject ++ falseWakes.map .falseWake)
+    let (A, _, _, _) := A.absorb A.head (rejected.map .reject ++ falseWakes.map .falseWake)
     (A.flush, .none)
   | .submit txs =>
     let known (t : Tx) := A.s.pool.txs.any (fun e => e.hash == t.hash && decide (e.tx.predicates = t.predicates))
     let checked := txs.map (fun t => if known t then some (.pool .held) else checkTx A.s.world t)
     let passing := (txs.zip checked).filterMap (fun (t, v) => if v.isNone then some t else none)
     if passing.isEmpty then (A, .verdicts (checked.map (·.getD (.pool .held)))) else
-    let (A, as, _) := A.absorb A.head (passing.map (.admit · false))
+    let (A, as, _, _) := A.absorb A.head (passing.map (.admit · false))
     (A.flush, .verdicts (mergeVerdicts checked as))
   | .rechecked atHead order =>
     match A.inflight with
@@ -369,7 +408,7 @@ def step (bs : Blocks) (A : Actor) : Msg → Actor × Answer
       if atHead != A.head then ({ A with inflight := rest ++ [batch] }, .passed []) else
       let passing := batch.filter (fun t => (checkTx A.s.world t).isNone)
       let ordered := order.filterMap (fun h => passing.find? (·.hash == h))
-      let (A, _, _) := { A with inflight := rest }.absorb A.head (ordered.map (.admit · false))
+      let (A, _, _, _) := { A with inflight := rest }.absorb A.head (ordered.map (.admit · false))
       (A.flush, .passed (passing.map (·.hash)))
 
 /-- The actor after messages `ms`. -/

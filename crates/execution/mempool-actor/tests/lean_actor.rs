@@ -27,7 +27,7 @@
 
 use std::{
     cmp::Reverse,
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     io::{BufRead, BufReader, Write},
     num::NonZeroUsize,
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
@@ -35,6 +35,7 @@ use std::{
         Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
+    time::Instant,
 };
 
 use alloy_consensus::{SignableTransaction, TxEip1559, TxEnvelope};
@@ -49,16 +50,17 @@ use base_mempool::{
     Op, Status, StorageSlot,
 };
 use base_mempool_actor::{
-    BuildAttributes, ChainBlock, ChainSource, FinalReason, Mempool, MempoolConfig, NotNowReason,
-    Report, Threads, Verdict,
+    BuildAttributes, ChainBlock, ChainSource, CheckJob, CheckQueue, FinalReason, Mempool,
+    MempoolConfig, NotNowReason, Report, Threads, Verdict,
 };
 use base_mempool_check::{
-    CheckConfig, CheckFinal, CheckNotNow, Head, Predicate, State, StateError, Submission, Validity,
-    ValidityError,
+    Check, CheckConfig, CheckFinal, CheckNotNow, Head, PooledTx, Predicate, State, StateError,
+    Submission, Validity, ValidityError,
 };
 use parking_lot::{Condvar, Mutex};
 use proptest::prelude::*;
 use serde_json::{Value, json};
+use tokio::sync::oneshot;
 
 const CHAIN_ID: u64 = 8453;
 const SENDERS: usize = 3;
@@ -516,9 +518,13 @@ fn world_json(world: &World, env: &Env) -> Value {
     json!({ "accounts": accounts, "storage": storage, "env": env_json(env) })
 }
 
+/// Every transaction of a run carries predicates and uses the validity budget, so the regular
+/// budget only sets the ring's retain cap with it: a quarter of both, 1,850 bytes, about one or
+/// two transactions. Blocks that include more trim the ring, and a reorg through them does not
+/// recheck what was trimmed.
 fn pool_config() -> Config {
     Config {
-        regular: BudgetLimits { max_count: 6, max_bytes: 4_000 },
+        regular: BudgetLimits { max_count: 6, max_bytes: 600 },
         validity: BudgetLimits { max_count: 4, max_bytes: 4 * 1_700 },
         max_account_txs: 3.try_into().unwrap(),
         replacement_bump_percent: 10,
@@ -662,9 +668,12 @@ enum Step {
         depth: usize,
         edits: Edits,
     },
+    /// A build `dt` milliseconds after its parent, at the parent's base fee or one of
+    /// [`BASE_FEES`].
     Build {
         at: BuildAt,
         dt: u64,
+        base_fee: Option<usize>,
     },
     Report {
         stale: bool,
@@ -1080,8 +1089,8 @@ impl Run {
                 self.chain.release();
                 self.settle(from, false)
             }
-            Step::Build { at, dt } => {
-                self.build(at, dt)?;
+            Step::Build { at, dt, base_fee } => {
+                self.build(at, dt, base_fee)?;
                 self.settle(from, false)
             }
             Step::Report { stale, rejected, false_wakes } => {
@@ -1138,7 +1147,12 @@ impl Run {
         Ok(())
     }
 
-    fn build(&mut self, at: BuildAt, dt: u64) -> Result<(), TestCaseError> {
+    fn build(
+        &mut self,
+        at: BuildAt,
+        dt: u64,
+        base_fee: Option<usize>,
+    ) -> Result<(), TestCaseError> {
         let parent = match at {
             BuildAt::Head => self.head(),
             BuildAt::Ancestor(depth) => {
@@ -1146,15 +1160,21 @@ impl Run {
             }
             BuildAt::Unknown => 1 << 40,
         };
-        let timestamp_ms =
-            self.chain.node.lock().blocks.get(&parent).map_or(0, |(_, world)| world.timestamp_ms)
-                + dt;
+        let (parent_ms, parent_fee) = self
+            .chain
+            .node
+            .lock()
+            .blocks
+            .get(&parent)
+            .map_or((0, 0), |(_, world)| (world.timestamp_ms, world.base_fee));
+        let timestamp_ms = parent_ms + dt;
+        let base_fee = base_fee.map_or(parent_fee, |index| BASE_FEES[index]);
         let holds = self.holds();
         let answer = self.send_model(json!({
             "msg": "build", "head": self.head(), "holds": holds, "parent": parent,
-            "timestamp": timestamp_ms,
+            "timestamp": timestamp_ms, "base_fee": base_fee,
         }));
-        let view = self.mempool.build(b256(parent), BuildAttributes { timestamp_ms });
+        let view = self.mempool.build(b256(parent), BuildAttributes { timestamp_ms, base_fee });
         let expected = &answer["view"];
         match view {
             None => prop_assert!(expected.is_null(), "no view, the model has {}", expected),
@@ -1263,8 +1283,9 @@ fn step() -> impl Strategy<Value = Step> {
         3 => (
             prop_oneof![4 => Just(BuildAt::Head), 1 => (1..3usize).prop_map(BuildAt::Ancestor), 1 => Just(BuildAt::Unknown)],
             0..3_000u64,
+            prop_oneof![2 => Just(None), 1 => (0..BASE_FEES.len()).prop_map(Some)],
         )
-            .prop_map(|(at, dt)| Step::Build { at, dt }),
+            .prop_map(|(at, dt, base_fee)| Step::Build { at, dt, base_fee }),
         1 => (
             any::<bool>(),
             prop::collection::vec(any::<usize>(), 0..2),
@@ -1351,4 +1372,291 @@ fn panicking_state_stops_the_mempool() {
     assert_eq!(verdicts, [Verdict::NotNow(NotNowReason::Stopping)]);
     assert!(run.mempool.audit().is_none());
     assert!(run.threads.take().unwrap().join().is_err());
+}
+
+/// One call on a [`CheckQueue`].
+#[derive(Debug, Clone)]
+enum QueueOp {
+    /// A submission of transactions, each `(raw bytes, predicates)`.
+    Submit(Vec<(usize, usize)>),
+    /// The submitter of a live submission, picked by index, stops waiting.
+    Cancel(usize),
+    /// A batch of pooled transactions to recheck, distinct from every other batch of the run.
+    Recheck,
+    Next,
+}
+
+/// A submission whose submitter still waits: its tag, its transactions as `(raw bytes,
+/// predicates)`, what it counts against [`CheckQueue::MAX_SUBMIT_BYTES`], and its verdicts'
+/// receiver.
+#[derive(Debug)]
+struct LiveSubmit {
+    tag: u64,
+    txs: Vec<(usize, usize)>,
+    bytes: usize,
+    reply: oneshot::Receiver<Vec<Verdict>>,
+}
+
+/// The kind of the last job a worker took, and whether a job of the other kind waited then.
+#[derive(Debug, Clone, Copy)]
+enum Taken {
+    Submit { rechecks_waited: bool },
+    Recheck { submits_waited: bool },
+}
+
+/// Zeroes the submissions slice their encodings from: the queue only counts their length.
+fn zeroes() -> &'static Bytes {
+    static ZEROES: OnceLock<Bytes> = OnceLock::new();
+    ZEROES.get_or_init(|| Bytes::from(vec![0; CheckQueue::MAX_SUBMIT_BYTES]))
+}
+
+/// The claimed sender that tags transaction `index` of submission `tag`: the queue never reads
+/// it, so it tells every queued transaction apart.
+fn queue_sender(tag: u64, index: usize) -> Address {
+    let mut bytes = [0; 20];
+    bytes[..8].copy_from_slice(&tag.to_be_bytes());
+    bytes[8..16].copy_from_slice(&(index as u64).to_be_bytes());
+    Address::from(bytes)
+}
+
+fn queue_submissions(tag: u64, txs: &[(usize, usize)]) -> Vec<Submission> {
+    txs.iter()
+        .enumerate()
+        .map(|(index, &(raw, predicates))| Submission {
+            raw: Bytes(zeroes().0.slice(..raw)),
+            sender: Some(queue_sender(tag, index)),
+            validity: Validity {
+                predicates: vec![
+                    Predicate::BlockNumber { op: Op::Le, value: U256::ZERO };
+                    predicates
+                ],
+                signature: None,
+            },
+        })
+        .collect()
+}
+
+/// What tells a queued transaction apart: its tag, its encoding's length and its predicates.
+fn queued_identity(tx: &Submission) -> (Option<Address>, usize, usize) {
+    (tx.sender, tx.raw.len(), tx.validity.predicates.len())
+}
+
+/// What a submission counts against [`CheckQueue::MAX_SUBMIT_BYTES`], as its documentation
+/// states it: each transaction's encoding, its predicates and 256 bytes.
+fn queue_bytes(txs: &[(usize, usize)]) -> usize {
+    txs.iter().map(|&(raw, predicates)| raw + predicates * size_of::<Predicate>() + 256).sum()
+}
+
+/// The corpus as pooled transactions, the parts of each a recheck batch carries.
+fn pooled_corpus() -> &'static [Arc<PooledTx>] {
+    static POOLED: OnceLock<Vec<Arc<PooledTx>>> = OnceLock::new();
+    POOLED.get_or_init(|| {
+        let check = Check::new(CheckConfig::new(CHAIN_ID));
+        (0..corpus().len())
+            .map(|index| {
+                let submission = submission(index, 10, &[]);
+                let shaped = check.shape(&submission).expect("a corpus transaction shapes");
+                Arc::new(PooledTx::new(
+                    shaped.tx,
+                    shaped.sender,
+                    shaped.payer,
+                    submission.raw,
+                    0,
+                    Vec::new(),
+                    None,
+                ))
+            })
+            .collect()
+    })
+}
+
+/// The recheck batch tagged `tag`: one to three pooled transactions, the first one's index the
+/// tag, so the batches of a run, fewer than the corpus, all differ.
+fn recheck_batch(tag: usize) -> Vec<Arc<PooledTx>> {
+    let pooled = pooled_corpus();
+    (0..=tag % 3).map(|offset| Arc::clone(&pooled[(tag + offset) % pooled.len()])).collect()
+}
+
+fn batch_hashes(txs: &[Arc<PooledTx>]) -> Vec<TxHash> {
+    txs.iter().map(|tx| tx.hash()).collect()
+}
+
+fn queue_op() -> impl Strategy<Value = QueueOp> {
+    // Encodings up to a third of the bound, so a few submissions reach it, and now and then one
+    // past the bound on its own.
+    let raw = prop_oneof![
+        4 => 0..1_024usize,
+        8 => 0..CheckQueue::MAX_SUBMIT_BYTES / 3,
+        1 => CheckQueue::MAX_SUBMIT_BYTES - 255..=CheckQueue::MAX_SUBMIT_BYTES,
+    ];
+    prop_oneof![
+        4 => prop::collection::vec((raw, 0..4usize), 1..3).prop_map(QueueOp::Submit),
+        2 => any::<usize>().prop_map(QueueOp::Cancel),
+        2 => Just(QueueOp::Recheck),
+        4 => Just(QueueOp::Next),
+    ]
+}
+
+/// Runs `ops` on a fresh [`CheckQueue`] and checks its contract on what the submitters and the
+/// workers see, without the queue's own bookkeeping: see `check_queue_bounds_and_fairness`.
+fn check_queue(ops: Vec<QueueOp>) -> Result<(), TestCaseError> {
+    let queue = CheckQueue::default();
+    let mut submits: VecDeque<LiveSubmit> = VecDeque::new();
+    let mut rechecks: VecDeque<usize> = VecDeque::new();
+    let mut last: Option<Taken> = None;
+    let mut next_submit = 0_u64;
+    let mut next_recheck = 0_usize;
+    for op in ops {
+        match op {
+            QueueOp::Submit(txs) => {
+                let tag = next_submit;
+                next_submit += 1;
+                let bytes = queue_bytes(&txs);
+                let (reply, receiver) = oneshot::channel();
+                let result = queue.submit(queue_submissions(tag, &txs), Instant::now(), reply);
+                let live_bytes: usize = submits.iter().map(|job| job.bytes).sum();
+                if live_bytes + bytes > CheckQueue::MAX_SUBMIT_BYTES {
+                    prop_assert_eq!(
+                        result,
+                        Err(NotNowReason::Busy),
+                        "{} bytes over {} live bytes",
+                        bytes,
+                        live_bytes
+                    );
+                } else {
+                    prop_assert_eq!(
+                        result,
+                        Ok(()),
+                        "{} bytes over {} live bytes",
+                        bytes,
+                        live_bytes
+                    );
+                    submits.push_back(LiveSubmit { tag, txs, bytes, reply: receiver });
+                }
+            }
+            QueueOp::Cancel(pick) => {
+                if !submits.is_empty() {
+                    let index = pick % submits.len();
+                    submits.remove(index);
+                }
+            }
+            QueueOp::Recheck => {
+                let tag = next_recheck;
+                next_recheck += 1;
+                queue.recheck(recheck_batch(tag));
+                rechecks.push_back(tag);
+            }
+            QueueOp::Next => {
+                // With no live job, the queue holds at most jobs whose submitters stopped
+                // waiting, which it may have dropped already: a worker could wait forever.
+                if submits.is_empty() && rechecks.is_empty() {
+                    continue;
+                }
+                let submits_waited = !submits.is_empty();
+                let rechecks_waited = !rechecks.is_empty();
+                match queue.next() {
+                    Some(CheckJob::Recheck { txs }) => {
+                        let Some(tag) = rechecks.pop_front() else {
+                            return Err(TestCaseError::fail("a recheck nobody queued"));
+                        };
+                        prop_assert_eq!(
+                            batch_hashes(&txs),
+                            batch_hashes(&recheck_batch(tag)),
+                            "rechecks out of order"
+                        );
+                        prop_assert!(
+                            !(submits_waited
+                                && matches!(last, Some(Taken::Recheck { submits_waited: true }))),
+                            "two rechecks in a row while submissions wait"
+                        );
+                        last = Some(Taken::Recheck { submits_waited });
+                    }
+                    Some(CheckJob::Submit { txs, reply, .. }) => {
+                        // The job of a submitter that stopped waiting may come out or not.
+                        if !reply.is_closed() {
+                            let Some(expected) = submits.pop_front() else {
+                                return Err(TestCaseError::fail("a submission nobody waits on"));
+                            };
+                            let identities: Vec<_> = txs.iter().map(queued_identity).collect();
+                            let expected_identities: Vec<_> = expected
+                                .txs
+                                .iter()
+                                .enumerate()
+                                .map(|(index, &(raw, predicates))| {
+                                    (Some(queue_sender(expected.tag, index)), raw, predicates)
+                                })
+                                .collect();
+                            prop_assert_eq!(
+                                identities,
+                                expected_identities,
+                                "submissions out of order"
+                            );
+                            prop_assert!(
+                                !(rechecks_waited
+                                    && matches!(
+                                        last,
+                                        Some(Taken::Submit { rechecks_waited: true })
+                                    )),
+                                "two submissions in a row while rechecks wait"
+                            );
+                        }
+                        last = Some(Taken::Submit { rechecks_waited });
+                    }
+                    None => prop_assert!(
+                        submits.is_empty() && rechecks.is_empty(),
+                        "no job while jobs wait"
+                    ),
+                }
+            }
+        }
+    }
+
+    // Once every submitter stopped waiting, a submission one byte past the bound is refused on
+    // its own, one of the whole bound fits, and then nothing more does.
+    submits.clear();
+    let (reply, _receiver) = oneshot::channel();
+    let over = queue_submissions(next_submit, &[(CheckQueue::MAX_SUBMIT_BYTES - 255, 0)]);
+    prop_assert_eq!(queue.submit(over, Instant::now(), reply), Err(NotNowReason::Busy));
+    let whole_txs = vec![(CheckQueue::MAX_SUBMIT_BYTES - 256, 0)];
+    let (reply, receiver) = oneshot::channel();
+    let whole = queue_submissions(next_submit + 1, &whole_txs);
+    prop_assert_eq!(queue.submit(whole, Instant::now(), reply), Ok(()));
+    submits.push_back(LiveSubmit {
+        tag: next_submit + 1,
+        bytes: queue_bytes(&whole_txs),
+        txs: whole_txs,
+        reply: receiver,
+    });
+    let (reply, _receiver) = oneshot::channel();
+    let more = queue_submissions(next_submit + 2, &[(0, 0)]);
+    prop_assert_eq!(queue.submit(more, Instant::now(), reply), Err(NotNowReason::Busy));
+
+    // Once stopped, the queue refuses submissions, gives no job, and drops the queued ones.
+    queue.stop();
+    let (reply, _receiver) = oneshot::channel();
+    let late = queue_submissions(next_submit + 3, &[(0, 0)]);
+    prop_assert_eq!(queue.submit(late, Instant::now(), reply), Err(NotNowReason::Stopping));
+    queue.recheck(recheck_batch(next_recheck));
+    prop_assert!(queue.next().is_none());
+    for mut job in submits {
+        prop_assert!(
+            matches!(job.reply.try_recv(), Err(oneshot::error::TryRecvError::Closed)),
+            "submission {} outlived the stop",
+            job.tag
+        );
+    }
+    Ok(())
+}
+
+proptest! {
+    /// The check queue's contract, on what submitters and workers see. A submission is refused
+    /// `Busy` exactly when it would take the submissions still waited on past
+    /// [`CheckQueue::MAX_SUBMIT_BYTES`], so those of submitters that stopped waiting never hold
+    /// the queue full. Live submissions and rechecks come out in order, never two of a kind in a
+    /// row while the other kind waits. Once stopped, the queue refuses submissions `Stopping`,
+    /// gives no job, and drops the queued ones.
+    #[test]
+    fn check_queue_bounds_and_fairness(ops in prop::collection::vec(queue_op(), 1..48)) {
+        check_queue(ops)?;
+    }
 }

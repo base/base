@@ -75,12 +75,13 @@ if src.count(text) != 1:
 open(sys.argv[2], "w").write(src.replace(text, replacement))
 PY
   : >"$out"
+  # Every mutant must still be a model: one that does not build breaks no proof that matters.
+  # The model executable reads the models alone, so it builds whatever a proof makes of them.
+  if ! (cd "$dir" && lake build mempool-model >/dev/null 2>&1); then
+    echo "ERROR the model does not build: $name" >>"$out"
+    return
+  fi
   if [ "$kind" != proof ]; then
-    # The model executable reads the models alone, so it builds whatever a proof makes of them.
-    if ! (cd "$dir" && lake build mempool-model >/dev/null 2>&1); then
-      echo "ERROR the model does not build: $name" >>"$out"
-      return
-    fi
     local model_binary="$PWD/$dir/.lake/build/bin/mempool-model"
     if (cd "../../$crate_dir" && MEMPOOL_LEAN_MODEL="$model_binary" all_tests_pass); then
       echo "SURVIVED the test: $name" >>"$out"

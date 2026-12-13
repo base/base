@@ -15,6 +15,10 @@
 //! the rank clamp, funded by a balance far above them, a gas limit of one and a nonce one below
 //! the largest. `U256` and `u64` saturation is outside the model.
 //!
+//! The wake index is also rebuilt from the effects alone: each input's `Effects::wake` changes
+//! applied to the index before it must give the pool's full index after it, as the read table
+//! relies on.
+//!
 //! A second test checks the conditions a change of one value flips, `Thresholds::flips`, against
 //! the model's definition, on fields at the edges of the word and values at the edges of fields.
 
@@ -28,8 +32,8 @@ use alloy_eips::BlockNumHash;
 use alloy_primitives::{Address, B256, TxHash, U256};
 use base_mempool::{
     AccountState, Admission, Budget, BudgetLimits, CONDITION_BYTES, CodeHash, Condition, Config,
-    Effects, Env, Field, Final, Key, NotNow, Op, Pool, Predicate, Prices, Ratio, Removal, Status,
-    StorageSlot, Subject, Test, Thresholds, Wait, Window,
+    Effects, Env, Field, Final, Key, LaneKey, NotNow, Op, Pool, Predicate, Prices, Ratio, Removal,
+    Status, StorageSlot, Subject, Terms, Test, Thresholds, Unmet, Wait, Wakeable, Window,
 };
 use common::{Edits, TestTx, World};
 use proptest::prelude::*;
@@ -837,6 +841,32 @@ fn compare(
     Ok(())
 }
 
+/// What a wake record says of its transaction: its terms, nonce, lane, the condition it waits on
+/// and its unmet conditions.
+type WakeRecord = (Terms, u64, LaneKey, Condition, Unmet);
+
+const fn wake_record(wakeable: &Wakeable<TestTx>) -> WakeRecord {
+    (wakeable.terms, wakeable.nonce, wakeable.lane, wakeable.waits_on, wakeable.unmet)
+}
+
+/// Applies an input's wake changes to `shadow`, then checks it is the pool's full wake index.
+fn follow_wakes(
+    shadow: &mut BTreeMap<TxHash, WakeRecord>,
+    fx: &Effects<TestTx>,
+    pool: &Pool<TestTx>,
+) -> Result<(), TestCaseError> {
+    for (hash, record) in &fx.wake {
+        match record {
+            Some(record) => shadow.insert(*hash, wake_record(record)),
+            None => shadow.remove(hash),
+        };
+    }
+    let full: BTreeMap<TxHash, WakeRecord> =
+        pool.wakeable().map(|wakeable| (wakeable.hash, wake_record(&wakeable))).collect();
+    prop_assert_eq!(&*shadow, &full, "wake index from the effects");
+    Ok(())
+}
+
 /// Runs `actions` on the pool and the model, and returns the pool's admission answers and the
 /// final statuses, by id to Ready, on which the pool and the model agree.
 fn run(
@@ -851,7 +881,9 @@ fn run(
         ..Default::default()
     };
     let block = world.extend(funding);
-    pool.extend(&block, world.env);
+    let mut shadow = BTreeMap::new();
+    let fx = pool.extend(&block, world.env);
+    follow_wakes(&mut shadow, &fx, &pool)?;
     pool.audit().map_err(|error| TestCaseError::fail(error.to_string()))?;
     let mut lean = Lean::spawn();
     let mut answer =
@@ -976,6 +1008,7 @@ fn run(
         };
         answer = lean.send(&input);
         compare(&pool, &fx, admission, &answer, &before)
+            .and_then(|()| follow_wakes(&mut shadow, &fx, &pool))
             .and_then(|()| pool.audit().map_err(|error| TestCaseError::fail(error.to_string())))
             .map_err(|error| TestCaseError::fail(format!("after {input}: {error}")))?;
         admissions.extend(admission);

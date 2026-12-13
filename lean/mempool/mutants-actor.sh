@@ -17,14 +17,14 @@ mutants=(
   both "a report from a parent the pool left is filed"
   "if p != A.head || (rejected.isEmpty && falseWakes.isEmpty) then (A, .none) else"
   "if rejected.isEmpty && falseWakes.isEmpty then (A, .none) else"
-  both "a rewind forgets what the abandoned block removed"
-  "({ A with rechecks := A.rechecks ++ abandoned.removed }, dropped)"
+  both "a rewind forgets what the abandoned block included"
+  "({ A with rechecks := A.rechecks ++ abandoned.included }, dropped)"
   "(A, dropped)"
   both "a lost walk keeps the ring"
-  "    let A := { A with rechecks := A.rechecks ++ A.ring.flatMap Applied.removed, ring := [] }
-    let (A, _, _) := A.absorb target.hash [.resync target.world]
+  "    let A := { A with rechecks := A.rechecks ++ A.ring.flatMap Applied.included, ring := [] }
+    let (A, _, _, _) := A.absorb target.hash [.resync target.world]
     ({ A with ring := [⟨target, []⟩] }, {})"
-  "    let (A, _, _) := A.absorb target.hash [.resync target.world]
+  "    let (A, _, _, _) := A.absorb target.hash [.resync target.world]
     ({ A with ring := A.ring ++ [⟨target, []⟩] }, {})"
   test "the view's sequence is read before the build's environment is recorded"
   "let v : View := ⟨A.head, A.seq, A.s.world.env, readyList A.s⟩"
@@ -32,6 +32,17 @@ mutants=(
   both "a batch checked at a head the pool left is dropped"
   "({ A with inflight := rest ++ [batch] }, .passed [])"
   "({ A with inflight := rest }, .passed [])"
+  both "an expired transaction is kept in the ring"
+  "let undone := gone.filter (fun (_, why) => why == .included)"
+  "let undone := gone.filter (fun (_, why) => why == .included || why == .expired)"
+  both "the ring does not trim past retainCap"
+  "  let (ring, trimmed) := trimRetained cap ring
+"
+  "  let trimmed : List Tx := []
+"
+  test "a build keeps the parent's base fee"
+  "let env := { A0.headWorld.env with timestamp := ts, baseFee := bf }"
+  "let env := { A0.headWorld.env with timestamp := ts }"
 )
 
 model=Actor.lean

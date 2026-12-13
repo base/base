@@ -18,7 +18,7 @@ fi
 axioms=$(lake env lean AxiomCheck.lean)
 echo "$axioms"
 expected=$(grep -c '^#print axioms' AxiomCheck.lean)
-if [ "$(grep -c 'depends on axioms' <<<"$axioms")" -ne "$expected" ]; then
+if [ "$(grep -c 'depends on axioms: \[.*\]$' <<<"$axioms")" -ne "$expected" ]; then
   echo "error: unexpected #print axioms output" >&2
   exit 1
 fi

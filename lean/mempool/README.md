@@ -11,7 +11,7 @@ ids. A transaction holds its encoding and 480 bytes per predicate condition, at 
 predicate, as in `Facts::new`.
 
 Funding counts only the charges of transactions with no nonce gap ahead of them in their lane
-(`contiguous`), as the pool does. The proofs, 47 theorems listed in `AxiomCheck.lean`, by file:
+(`contiguous`), as the pool does. The proofs, 48 theorems listed in `AxiomCheck.lean`, by file:
 
 - `Mempool/Pool/Invariants.lean`: lane order, one transaction per replay slot, budgets within
   limits, no account charged by more transactions than its cap, eviction of strictly lower
@@ -43,13 +43,15 @@ Funding counts only the charges of transactions with no nonce gap ahead of them 
   the differential test, not proved. A rewind reports no transaction as included.
 - `Mempool/Actor/Proofs.lean`, on the model of the pool actor in `Mempool/Actor.lean`: a sync to
   a new head loses no transaction without a trace (each is pooled, queued for a recheck, kept by
-  a block of the ring, aged past the ring's depth, or removed for good by a rewind, never as an
-  inclusion), and a lost walk queues all of them for a recheck. A build's wakes are consistent
-  with its view: after any messages, a transaction a wake of that build returns has its earlier
-  lane members in the view, up to replacements on the same replay slot, each standing above it.
-  A view lists its Ready transactions best first, the ring holds between one and 65 blocks, a
-  report from a build on a parent the pool left changes nothing, and a batch checked at a head
-  the pool left goes back to the check queue whole.
+  a block of the ring, aged past the ring's depth or trimmed past `retainCap`, or removed for
+  good by a block rewound or applied, never as an inclusion), and a lost walk queues all of them
+  for a recheck. A build's wakes are consistent with its view: after any messages, a transaction
+  a wake of that build returns has its earlier lane members in the view, up to replacements on
+  the same replay slot, each standing above it. A view lists its Ready transactions best first,
+  the ring holds between one and 65 blocks, the included transactions it keeps hold at most
+  `retainCap` bytes (`ring_retained_bounded`), a report from a build on a parent the pool left
+  changes nothing, and a batch checked at a head the pool left goes back to the check queue
+  whole.
 - `Mempool/Selection/Proofs.lean`, on the model of the builder's pick in
   `Mempool/Selection.lean`: a pop returns the best candidate left, a skipped lane stays out, a
   write queues only records its key's condition flips to true, set by the view's sequence, no
@@ -73,9 +75,11 @@ Funding counts only the charges of transactions with no nonce gap ahead of them 
   in at most two successful calls.
 
 `Mempool/Actor.lean` models `crates/execution/mempool-actor` as a pure, sequential state
-machine: the pool, the ring of its last 65 blocks, the read table's head, sequence and wake index,
-and the rechecks it hands to the workers, driven by chain changes, builds, reports, submissions
-(with the read table's fast path) and rechecked batches. The proofs quantify over every message
+machine: the pool, the ring of its last 65 blocks with the transactions each included, trimmed
+from the oldest to a quarter of the pool's two budgets as `Actor::retain` does, the read table's
+head, sequence and wake index, and the rechecks it hands to the workers, driven by chain
+changes, builds (at the builder's timestamp and base fee), reports, submissions (with the read
+table's fast path) and rechecked batches. The proofs quantify over every message
 sequence, which covers every order the mailbox's priorities and the workers' timing produce.
 
 `Mempool/Selection.lean` models `MempoolSelection` (`crates/execution/payload/src/mempool.rs`)
@@ -88,9 +92,8 @@ consumed as they wake, and the keys written read by `explains_evm_failure` and
 bytes, its batches split as `ReplicaTask::batch` splits them (at most `MAX_BATCH_TXS` items, and
 the call within `MAX_MESSAGE_BYTES` counting `CALL_BYTES` and a comma per extra item), its one call
 in flight, its gap flag, pings only once the outbox is empty, the read target with its compare and
-swap, and each submission's reply senders and verdict. The `Relaxed` atomics are modelled as
-sequentially consistent, which is sound here since the gap flag and the read target are each one
-location touched only by stores, swaps, `fetch_or` and a compare and swap.
+swap, and each submission's reply senders and verdict. A fanout to every replica is one atomic
+step, and the proved invariants hold per replica and per submission.
 
 `Main.lean` answers one JSON input per line, and `crates/execution/mempool/tests/lean_model.rs`
 drives the Rust pool and this model through the same random inputs and compares them. Some
@@ -99,14 +102,21 @@ inputs sit at the edges of the values the model covers: fees around and above th
 limit of one, and a nonce one below the largest. `U256` and `u64` saturation stays out of the
 model. A second command, `flips`, answers which conditions change truth between two values of
 their key, by definition, which the test compares with `Thresholds::flips` on fields at the
-edges of the word and values at the edges of fields.
+edges of the word and values at the edges of fields. The test also rebuilds the wake index from
+each input's `Effects::wake` changes alone and compares it with the pool's full index.
 `crates/execution/mempool-actor/tests/lean_actor.rs` starts a real mempool with one check
 worker on a test chain and drives it and the actor model through the same random runs: signed
 submissions, resubmissions on the fast path, blocks, reorgs, lost walks, rechecks checked at a
-head the pool left, builds and reports. After each step it compares verdicts, build views, the
-wakes of the last view, the read table (`get`, `by_sender`, `page`, `len`, `head`), and the
-actor's own audit. The same file pins what the model leaves out: a check made stale by a moving
-head, a check that panics, and a node that panics serving state, which stops the pool.
+head the pool left, builds at the parent's base fee or another, and reports. Its pool budgets
+set a retain cap of about one or two transactions, so blocks trim the ring and reorgs reach
+trimmed blocks. After each step it compares verdicts, build views, the wakes of the last view,
+the read table (`get`, `by_sender`, `page`, `len`, `head`), and the actor's own audit. The same
+file pins what the model leaves out: a check made stale by a moving head, a check that panics,
+and a node that panics serving state, which stops the pool. Its
+`check_queue_bounds_and_fairness` property test, which needs no model, checks the check queue
+against a model of its own: `Busy` exactly when the live submissions and the new one pass
+`MAX_SUBMIT_BYTES`, abandoned submissions reclaimed under pressure, a submission and a recheck
+in turn while both wait, and nothing after `stop`.
 `crates/execution/payload/tests/mempool_selection.rs` runs its oracle cases through the
 selection model too (`selection_matches_lean_model`): the model gets the view, the block's base
 fee (one of two, on either side of a fee cap band), and the actor's wake records, those of a
@@ -120,24 +130,24 @@ the leader or not, with too many verdicts, or an error) and forwarded reads. Aft
 compares every batch and its gap flag, every verdict, the read target and where reads go. The
 runs are deterministic on one thread: a test metrics recorder signals the end of each call through
 `ingress.batch_seconds`. Batches stay far below `MAX_MESSAGE_BYTES` there, so the byte limit of a
-call is proved (`split_bounded`) but not tested. Two pinned runs, checked against the model too, cover a failed ping
-that carries the gap flag and a submission whose wait times out.
+call is proved (`split_bounded`) but not tested. Two pinned runs, checked against the model too,
+cover a failed ping that carries the gap flag and a submission whose wait times out.
 
 ## Mutants
 
-`mutants-pool.sh` (30 mutants of `Mempool/Pool.lean`), `mutants-actor.sh` (6 mutants of
+`mutants-pool.sh` (30 mutants of `Mempool/Pool.lean`), `mutants-actor.sh` (9 mutants of
 `Mempool/Actor.lean`), `mutants-selection.sh` (5 mutants of `Mempool/Selection.lean`) and
-`mutants-ingress.sh` (6 mutants of `Mempool/Ingress.lean`) each change one rule of a model, 47 in
-all, of which the tests kill 46 and the proofs 29. A `test` mutant must be told apart from
-the Rust code by the random cases of its differential test, a `proof` mutant must break a
-proof, and a `both` mutant must do both, so the reach of the tests and of the proofs stays
-measured. `mutants-lib.sh` builds each Rust test binary once, gives each mutant its own copy of
-the project with the real model's build, so that only what the mutated file reaches is rebuilt,
-runs each mutant's tests side by side until the first failure, and runs `MUTANT_JOBS` mutants at
-once (3 by default, within the memory of a laptop or a CI runner). The tests of `mutants-ingress.sh`
-are the random cases of `ingress_matches_lean_model` and the pinned failed ping of
-`ingress_matches_lean_model_ping`, since its filter names both. The results print in list
-order, and the run fails if any mutant survives or cannot be measured.
+`mutants-ingress.sh` (6 mutants of `Mempool/Ingress.lean`) each change one rule of a model, 50 in
+all, of which the tests kill 49 and the proofs 31. Every mutant must still build as a model. A
+`test` mutant must be told apart from the Rust code by the random cases of its differential test,
+a `proof` mutant must break a proof, and a `both` mutant must do both, so the reach of the tests
+and of the proofs stays measured. `mutants-lib.sh` builds each Rust test binary once, gives each
+mutant its own copy of the project with the real model's build, so that only what the mutated file
+reaches is rebuilt, runs each mutant's tests side by side until the first failure, and runs
+`MUTANT_JOBS` mutants at once (3 by default, within the memory of a laptop or a CI runner). The
+tests of `mutants-ingress.sh` are the random cases of `ingress_matches_lean_model` and the pinned
+failed ping of `ingress_matches_lean_model_ping`, since its filter names both. The results print in
+list order, and the run fails if any mutant survives or cannot be measured.
 
 ## Beyond the models
 
@@ -158,7 +168,9 @@ their own, with no model:
   random states. A transaction the check accepts and that is Ready in the next block is never
   refused by the EVM, and at the funds rule's edge Ethereum costs agree with the EVM to the wei.
   A final refusal stays final on every canonical extension of the chain, a refusal from the
-  stateless rules is the same on any state, and the EVM refuses what an EVM rule refuses. One
+  stateless rules is the same on any state, and the EVM refuses what an EVM rule refuses. Head
+  and block times carry millisecond parts, the block's written to the `BaseTime` predeploy as its
+  metadata deposit would, and an executor error that is not a validation error fails the test. One
   boundary is left out on purpose: above `2^128` wei, a balance no account holds, revm refuses
   for good a transaction whose gas limit times fee cap overflows a `u128`, which the check,
   saturating, would accept from an account holding `U256::MAX`.
@@ -182,8 +194,8 @@ types, the builder's selection, the EVM, the models, the manifests or the toolch
 executed into the block the pool follows, is not modeled or tested here, nor is the ingress's own
 JSON-RPC server (`server.rs`). The check's agreement with the EVM leaves out balances of `2^128`
 wei and more, where revm refuses for good a payment that overflows a `u128`
-(`OverflowPaymentInTransaction`). Saturation of 256-bit words, restart and the wake effect stream
-stay outside the Lean models. The actor's differential test runs one check worker, while its
+(`OverflowPaymentInTransaction`). Saturation of 256-bit words and restart stay outside the Lean
+models, and the wake effect stream is checked against the full index by the pool's differential
+test only. The actor's differential test runs one check worker, while its
 proofs cover every order of messages. The ingress's differential runs never ping and never time
-out, which two pinned runs cover, and its proofs assume the ingress steps one at a time, which
-the `Relaxed` atomics on single locations allow.
+out, which two pinned runs cover, and its proofs take a fanout to every replica as one step.

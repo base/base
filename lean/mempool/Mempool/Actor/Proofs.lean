@@ -9,10 +9,11 @@ import Mempool.Pool.Ready
 # What the actor guarantees
 
 1. `sync_conservation`: moving the pool to a new head loses no transaction without a trace.
-   Every transaction pooled, or removed by a block of the ring, before the move is pooled after
-   it, queued for a recheck, removed by a block of the ring after it, removed by a ring entry
-   aged past the ring's depth, or removed for good by a rewind, which never names an inclusion.
-   When the walk is lost, every one of them is queued for a recheck.
+   Every transaction pooled, or included by a block of the ring and kept there, before the move
+   is, after it, pooled, queued for a recheck, kept by a block of the ring, kept by a ring entry
+   aged past the ring's depth or trimmed past `retainCap`, or removed for good by a block rewound
+   or applied, only for a consumed replay slot or an expiry. When the walk is lost, every one of
+   them is queued for a recheck.
 2. `view_wake_consistency`: a build's wakes are consistent with its view. Take any build's view
    and any messages after it. Every record a wake of that build returns names a transaction
    whose lane prefix in the pool, as it is then, is in the view, up to replacements on the same
@@ -20,7 +21,9 @@ import Mempool.Pool.Ready
    So a build that merges woken transactions into its view reaches each lane in nonce order.
 3. `readyList_sorted`: a view lists its Ready transactions best first.
 4. `ring_bounded`: the ring holds between one and `reorgDepth + 1` blocks.
-5. `report_stale_noop` and `rechecked_stale_preserves_inflight`: a report from a build on a
+5. `ring_retained_bounded`: the transactions the ring keeps for a reorg hold at most
+   `retainCap` bytes, a quarter of the pool's two budgets.
+6. `report_stale_noop` and `rechecked_stale_preserves_inflight`: a report from a build on a
    parent the pool left changes nothing, and a batch checked at a head the pool left goes back
    to the check queue whole.
 -/
@@ -67,10 +70,10 @@ theorem step_reasons (old new : World) (ext : Bool) (inc on : List Nat) (es : Li
        (try split) <;> simp)
 
 /-- Whether a transaction is still in the actor's records: pooled, queued for a recheck, or
-removed by a block of the ring. -/
+included by a block of the ring. -/
 def Actor.Kept (A : Actor) (x : Nat) : Prop :=
   x ∈ A.s.pool.txs.map Entry.hash ∨ x ∈ A.rechecks.map Tx.hash ∨
-    x ∈ (A.ring.flatMap Applied.removed).map Tx.hash
+    x ∈ (A.ring.flatMap Applied.included).map Tx.hash
 
 namespace Actor
 
@@ -88,19 +91,22 @@ theorem applyAll_one (A : Actor) (head : Nat) (i : Input) :
 theorem react_eq (A : Actor) (gone : List (Tx × Removal)) :
     A.react gone = ({ A with rechecks := A.rechecks ++
         (gone.filter (fun (_, why) => why == .recheck || why == .resync)).map (·.1) },
-      gone.filter (fun (_, why) => why == .included || why == .replaySlotConsumed || why == .expired)) :=
+      gone.filter (fun (_, why) => why == .included),
+      gone.filter (fun (_, why) => !(why == .included || why == .recheck || why == .resync))) :=
   rfl
 
 /-- One step input absorbed: the ring stays, the rechecks only grow, and each pooled
-transaction stays, is queued for a recheck, or is in what the step undid. -/
+transaction stays, is queued for a recheck, is in what the step included, or is in what it
+removed for good, for a consumed replay slot or an expiry. A rewind includes nothing. -/
 theorem absorb_step (A : Actor) (head : Nat) (w : World) (ext : Bool) (inc on : List Nat) :
-    let (A', _, undone) := A.absorb head [.step w ext inc on]
+    let (A', _, undone, dropped) := A.absorb head [.step w ext inc on]
     A'.ring = A.ring ∧ (∃ more, A'.rechecks = A.rechecks ++ more) ∧
     (∀ x ∈ A.s.pool.txs.map Entry.hash, x ∈ A'.s.pool.txs.map Entry.hash ∨
-      x ∈ A'.rechecks.map Tx.hash ∨ ∃ g ∈ undone, g.1.hash = x) ∧
-    (∀ g ∈ undone, ext = false → g.2 ≠ .included) ∧ A'.s.world = w := by
+      x ∈ A'.rechecks.map Tx.hash ∨ (∃ g ∈ undone, g.1.hash = x) ∨ ∃ g ∈ dropped, g.1.hash = x) ∧
+    (ext = false → undone = []) ∧
+    (∀ g ∈ dropped, g.2 = .replaySlotConsumed ∨ g.2 = .expired) ∧ A'.s.world = w := by
   simp only [absorb, applyAll_one, react_eq]
-  refine ⟨trivial, ⟨_, rfl⟩, ?_, ?_, rfl⟩
+  refine ⟨trivial, ⟨_, rfl⟩, ?_, ?_, ?_, rfl⟩
   · intro x hx
     have hperm := step_perm A.s.world w ext inc on A.s.pool.txs
     have hmem : x ∈ (Mempool.step A.s.world w ext inc on A.s.pool.txs).1.map Entry.hash ++
@@ -112,24 +118,34 @@ theorem absorb_step (A : Actor) (head : Nat) (w : World) (ext : Bool) (inc on : 
       exact h
     · right
       obtain ⟨e, he, rfl⟩ := List.mem_map.mp hx
-      obtain ⟨why, hin, hr⟩ := mem_removedTxs he h
-      have hwhy := step_reasons _ _ _ _ _ _ _ hr
+      obtain ⟨why, hin, -⟩ := mem_removedTxs he h
       simp only [State.apply] at hin ⊢
-      rcases hwhy with hw | hw | hw | hw <;> subst hw
-      · exact Or.inr ⟨(e.tx, .included), by simp [hin], rfl⟩
-      · exact Or.inr ⟨(e.tx, .replaySlotConsumed), by simp [hin], rfl⟩
-      · exact Or.inl (List.mem_map.mpr ⟨e.tx, List.mem_append_right _
-          (List.mem_map.mpr ⟨(e.tx, .recheck), by simp [hin], rfl⟩), rfl⟩)
-      · exact Or.inr ⟨(e.tx, .expired), by simp [hin], rfl⟩
-  · intro g hg hext
+      by_cases hr : why = .recheck ∨ why = .resync
+      · left
+        refine List.mem_map.mpr ⟨e.tx, List.mem_append_right _
+          (List.mem_map.mpr ⟨(e.tx, why), List.mem_filter.mpr ⟨hin, ?_⟩, rfl⟩), rfl⟩
+        rcases hr with rfl | rfl <;> rfl
+      · right
+        by_cases hi : why = .included
+        · subst hi
+          exact Or.inl ⟨(e.tx, .included), List.mem_filter.mpr ⟨hin, rfl⟩, rfl⟩
+        · refine Or.inr ⟨(e.tx, why), List.mem_filter.mpr ⟨hin, ?_⟩, rfl⟩
+          cases why <;> simp_all
+  · intro hext
     subst hext
-    simp only [List.mem_filter] at hg
-    obtain ⟨x, hx⟩ := removedTxs_reason hg.1
+    refine List.filter_eq_nil_iff.mpr fun ⟨t, why⟩ hg => ?_
+    obtain ⟨x, hx⟩ := removedTxs_reason hg
     simp only [State.apply] at hx
-    exact rewind_no_included _ _ _ _ _ _ hx
+    have := rewind_no_included _ _ _ _ _ _ hx
+    simpa using this
+  · intro ⟨t, why⟩ hg
+    obtain ⟨hin, hw⟩ := List.mem_filter.mp hg
+    obtain ⟨x, hx⟩ := removedTxs_reason hin
+    simp only [State.apply] at hx
+    rcases step_reasons _ _ _ _ _ _ _ hx with h | h | h | h <;> simp_all
 
 theorem mem_ring {ring : List Applied} {x : Nat} :
-    x ∈ (ring.flatMap Applied.removed).map Tx.hash ↔ ∃ a ∈ ring, x ∈ a.removed.map Tx.hash := by
+    x ∈ (ring.flatMap Applied.included).map Tx.hash ↔ ∃ a ∈ ring, x ∈ a.included.map Tx.hash := by
   simp only [List.mem_map, List.mem_flatMap]
   constructor
   · rintro ⟨t, ⟨a, ha, ht⟩, rfl⟩
@@ -142,11 +158,12 @@ theorem mem_rechecks_append {l more : List Tx} {x : Nat} (h : x ∈ l.map Tx.has
   rw [List.map_append]
   exact List.mem_append_left _ h
 
-/-- Rewinding the head block: what it removed is queued for a recheck, and what the rewind
-removes for good is no inclusion. -/
+/-- Rewinding the head block: what it included and the ring kept is queued for a recheck, and
+what the rewind removes for good is for a consumed replay slot or an expiry. -/
 theorem rewind_kept {A A' : Actor} {dropped : List (Tx × Removal)}
     (h : A.rewind = (A', dropped)) :
-    (∀ x, A.Kept x → A'.Kept x ∨ x ∈ dropped.map (·.1.hash)) ∧ (∀ g ∈ dropped, g.2 ≠ .included) := by
+    (∀ x, A.Kept x → A'.Kept x ∨ x ∈ dropped.map (·.1.hash)) ∧
+      (∀ g ∈ dropped, g.2 = .replaySlotConsumed ∨ g.2 = .expired) := by
   unfold rewind at h
   split at h
   · rename_i parent abandoned _ hlast
@@ -155,18 +172,21 @@ theorem rewind_kept {A A' : Actor} {dropped : List (Tx × Removal)}
     have hab := absorb_step { A with ring := A.ring.dropLast } parent.block.hash parent.block.world
       false [] []
     rcases hA : ({ A with ring := A.ring.dropLast } : Actor).absorb parent.block.hash
-      [.step parent.block.world false [] []] with ⟨A2, as, und⟩
+      [.step parent.block.world false [] []] with ⟨A2, as, und, dr⟩
     dsimp only at h
     rw [hA] at hab h
     simp only [Prod.mk.injEq] at h
     obtain ⟨rfl, rfl⟩ := h
-    obtain ⟨hring, ⟨more, hmore⟩, hpool, hinc, -⟩ := hab
-    refine ⟨?_, fun g hg => hinc g hg rfl⟩
+    obtain ⟨hring, ⟨more, hmore⟩, hpool, hund, hinc, -⟩ := hab
+    have hund := hund rfl
+    refine ⟨?_, hinc⟩
     intro x hx
     rcases hx with hx | hx | hx
-    · rcases hpool x hx with h | h | ⟨g, hg, rfl⟩
+    · rcases hpool x hx with h | h | ⟨g, hg, rfl⟩ | ⟨g, hg, rfl⟩
       · exact Or.inl (Or.inl h)
       · exact Or.inl (Or.inr (Or.inl (mem_rechecks_append h)))
+      · rw [hund] at hg
+        exact absurd hg List.not_mem_nil
       · exact Or.inr (List.mem_map_of_mem hg)
     · refine Or.inl (Or.inr (Or.inl (mem_rechecks_append ?_)))
       rw [hmore]
@@ -188,7 +208,8 @@ theorem rewind_kept {A A' : Actor} {dropped : List (Tx × Removal)}
 
 theorem rewinds_kept : ∀ (n : Nat) {A A' : Actor} {dropped : List (Tx × Removal)},
     rewinds n A = (A', dropped) →
-    (∀ x, A.Kept x → A'.Kept x ∨ x ∈ dropped.map (·.1.hash)) ∧ (∀ g ∈ dropped, g.2 ≠ .included)
+    (∀ x, A.Kept x → A'.Kept x ∨ x ∈ dropped.map (·.1.hash)) ∧
+      (∀ g ∈ dropped, g.2 = .replaySlotConsumed ∨ g.2 = .expired)
   | 0, A, A', dropped, h => by
     simp only [rewinds, Prod.mk.injEq] at h
     obtain ⟨rfl, rfl⟩ := h
@@ -212,93 +233,215 @@ theorem rewinds_kept : ∀ (n : Nat) {A A' : Actor} {dropped : List (Tx × Remov
       · exact h1.2 g hg
       · exact h2.2 g hg
 
-/-- Applying a block: what it removed and a reorg would recheck is kept in the ring, unless the
-ring ages its oldest entry out. -/
-theorem extend_kept {A A' : Actor} {b : Block} {aged : List Tx} (h : A.extend b = (A', aged)) :
-    ∀ x, A.Kept x → A'.Kept x ∨ x ∈ aged.map Tx.hash := by
+theorem age_kept : ∀ (l : List Applied) {x : Nat}, x ∈ (l.flatMap Applied.included).map Tx.hash →
+    x ∈ ((age l).1.flatMap Applied.included).map Tx.hash ∨ x ∈ (age l).2.map Tx.hash
+  | [], _, h => by simp at h
+  | oldest :: rest, x, h => by
+    simp only [age]
+    split
+    · simp only [List.flatMap_cons, List.map_append, List.mem_append] at h
+      exact h.elim Or.inr Or.inl
+    · exact Or.inl h
+
+/-- Dropping the oldest entry past the depth from a ring at most one past it: a ring of entries
+of the old one, between one and `reorgDepth + 1` long, with the same last entry. -/
+theorem age_props : ∀ (l : List Applied), l ≠ [] → l.length ≤ reorgDepth + 2 →
+    (∀ a ∈ (age l).1, a ∈ l) ∧ 1 ≤ (age l).1.length ∧ (age l).1.length ≤ reorgDepth + 1 ∧
+      (age l).1.getLast? = l.getLast?
+  | [], h, _ => absurd rfl h
+  | oldest :: rest, _, hlen => by
+    simp only [age]
+    split
+    · rename_i hgt
+      dsimp only
+      simp only [List.length_cons] at hgt hlen
+      have hne : rest ≠ [] := by
+        intro h
+        subst h
+        simp [reorgDepth] at hgt
+      refine ⟨fun a ha => List.mem_cons_of_mem _ ha, by omega, by omega, ?_⟩
+      cases rest with
+      | nil => exact absurd rfl hne
+      | cons a l => simp [List.getLast?_cons_cons]
+    · rename_i hle
+      dsimp only
+      simp only [List.length_cons] at hle
+      refine ⟨fun a ha => ha, ?_, ?_, rfl⟩ <;> simp only [List.length_cons] <;> omega
+
+theorem trimRetained_kept (cap : Nat) : ∀ (ring : List Applied) {x : Nat},
+    x ∈ (ring.flatMap Applied.included).map Tx.hash →
+    x ∈ ((trimRetained cap ring).1.flatMap Applied.included).map Tx.hash ∨
+      x ∈ (trimRetained cap ring).2.map Tx.hash
+  | [], _, h => by simp at h
+  | a :: rest, x, h => by
+    have ih := @trimRetained_kept cap rest x
+    rcases ht : trimRetained cap rest with ⟨r, t⟩
+    rw [ht] at ih
+    dsimp only at ih
+    simp only [trimRetained, ht]
+    split
+    · exact Or.inl h
+    · simp only [List.flatMap_cons, List.map_append, List.mem_append] at h ⊢
+      rcases h with h | h
+      · exact Or.inr (Or.inl h)
+      · rcases ih h with h | h
+        · exact Or.inl (Or.inr h)
+        · exact Or.inr (Or.inr h)
+
+/-- A trim keeps the ring's blocks and leaves it within `cap` bytes of included transactions. -/
+theorem trimRetained_props (cap : Nat) : ∀ ring : List Applied,
+    (trimRetained cap ring).1.map Applied.block = ring.map Applied.block ∧
+      retainedBytes (trimRetained cap ring).1 ≤ cap
+  | [] => by simp [trimRetained, retainedBytes]
+  | a :: rest => by
+    have ih := trimRetained_props cap rest
+    rcases ht : trimRetained cap rest with ⟨r, t⟩
+    rw [ht] at ih
+    dsimp only at ih
+    simp only [trimRetained, ht]
+    split
+    · exact ⟨rfl, by assumption⟩
+    · refine ⟨by simp [ih.1], ?_⟩
+      simpa [retainedBytes, appliedBytes] using ih.2
+
+theorem retain_kept (cap : Nat) (ring : List Applied) (a : Applied) {x : Nat}
+    (h : x ∈ ((ring ++ [a]).flatMap Applied.included).map Tx.hash) :
+    x ∈ ((retain cap ring a).1.flatMap Applied.included).map Tx.hash ∨
+      x ∈ (retain cap ring a).2.map Tx.hash := by
+  have h1 := age_kept (ring ++ [a]) h
+  rcases ha : age (ring ++ [a]) with ⟨P, aged⟩
+  rw [ha] at h1
+  dsimp only at h1
+  rcases ht : trimRetained cap P with ⟨R, t⟩
+  simp only [retain, ha, ht, List.map_append, List.mem_append]
+  rcases h1 with h1 | h1
+  · have h2 := trimRetained_kept cap P h1
+    rw [ht] at h2
+    exact h2.elim Or.inl (fun h => Or.inr (Or.inr h))
+  · exact Or.inr (Or.inl h1)
+
+/-- Keeping a block on a ring within its depth: the ring's blocks come from the old ring and the
+new entry, the new entry's block is last, the ring stays within its depth and within `cap`
+bytes of included transactions. -/
+theorem retain_props (cap : Nat) (ring : List Applied) (a : Applied)
+    (hlen : ring.length ≤ reorgDepth + 1) :
+    let R := (retain cap ring a).1
+    (∀ a' ∈ R, ∃ a0 ∈ ring ++ [a], a0.block = a'.block) ∧ 1 ≤ R.length ∧
+      R.length ≤ reorgDepth + 1 ∧ R.getLast?.map Applied.block = some a.block ∧
+      retainedBytes R ≤ cap := by
+  have h1 := age_props (ring ++ [a]) (by simp) (by simp; omega)
+  rcases ha : age (ring ++ [a]) with ⟨P, aged⟩
+  rw [ha] at h1
+  dsimp only at h1
+  obtain ⟨hmem, hl1, hl2, hlast⟩ := h1
+  have h2 := trimRetained_props cap P
+  rcases ht : trimRetained cap P with ⟨R, t⟩
+  rw [ht] at h2
+  dsimp only at h2
+  obtain ⟨hblocks, hcap⟩ := h2
+  simp only [retain, ha, ht]
+  have hlenR : R.length = P.length := by
+    have := congrArg List.length hblocks
+    simpa using this
+  refine ⟨fun a' ha' => ?_, by omega, by omega, ?_, hcap⟩
+  · have : a'.block ∈ P.map Applied.block := by
+      rw [← hblocks]
+      exact List.mem_map_of_mem ha'
+    obtain ⟨a0, h0, he⟩ := List.mem_map.mp this
+    exact ⟨a0, hmem a0 h0, he⟩
+  · rw [← List.getLast?_map, hblocks, List.getLast?_map, hlast]
+    simp
+
+/-- Applying a block: what it included and a reorg would recheck is kept in the ring, unless the
+ring ages it out past its depth or trims it past `retainCap`, and what it removed for good is for
+a consumed replay slot or an expiry. -/
+theorem extend_kept {A A' : Actor} {b : Block} {aged : List Tx} {dropped : List (Tx × Removal)}
+    (h : A.extend b = (A', aged, dropped)) :
+    (∀ x, A.Kept x → A'.Kept x ∨ x ∈ aged.map Tx.hash ∨ x ∈ dropped.map (·.1.hash)) ∧
+      ∀ g ∈ dropped, g.2 = .replaySlotConsumed ∨ g.2 = .expired := by
   unfold extend at h
   dsimp only at h
   have hab := absorb_step A b.hash b.world true b.included b.oneTimeIds
-  rcases hA : A.absorb b.hash [.step b.world true b.included b.oneTimeIds] with ⟨A2, as, und⟩
+  rcases hA : A.absorb b.hash [.step b.world true b.included b.oneTimeIds] with ⟨A2, as, und, dr⟩
   rw [hA] at hab h
-  obtain ⟨hring, ⟨more, hmore⟩, hpool, -, -⟩ := hab
+  obtain ⟨hring, ⟨more, hmore⟩, hpool, -, hdr, -⟩ := hab
   dsimp only at h
-  have hkept : ∀ x, A.Kept x → x ∈ A2.s.pool.txs.map Entry.hash ∨ x ∈ A2.rechecks.map Tx.hash ∨
-      x ∈ ((A2.ring ++ [(⟨b, und.map (·.1)⟩ : Applied)]).flatMap Applied.removed).map Tx.hash := by
+  simp only [Prod.mk.injEq] at h
+  obtain ⟨rfl, rfl, rfl⟩ := h
+  refine ⟨?_, hdr⟩
+  have hin : ∀ x, x ∈ ((A2.ring ++ [(⟨b, und.map (·.1)⟩ : Applied)]).flatMap Applied.included).map
+      Tx.hash → ({ A2 with ring := (retain (retainCap A2.s.config) A2.ring
+        ⟨b, und.map (·.1)⟩).1 } : Actor).Kept x ∨
+        x ∈ (retain (retainCap A2.s.config) A2.ring ⟨b, und.map (·.1)⟩).2.map Tx.hash ∨
+        x ∈ dr.map (·.1.hash) := by
     intro x hx
-    rcases hx with hx | hx | hx
-    · rcases hpool x hx with h | h | ⟨g, hg, rfl⟩
-      · exact Or.inl h
-      · exact Or.inr (Or.inl h)
-      · refine Or.inr (Or.inr (mem_ring.mpr ⟨(⟨b, und.map (·.1)⟩ : Applied), by simp, ?_⟩))
-        simp only [List.map_map]
-        exact List.mem_map_of_mem hg
-    · refine Or.inr (Or.inl ?_)
-      rw [hmore]
-      exact mem_rechecks_append hx
-    · refine Or.inr (Or.inr ?_)
-      rw [hring, List.flatMap_append, List.map_append]
-      exact List.mem_append_left _ hx
-  split at h
-  · rename_i oldest rest heq
-    split at h
-    · simp only [Prod.mk.injEq] at h
-      obtain ⟨rfl, rfl⟩ := h
-      intro x hx
-      rcases hkept x hx with h | h | h
-      · exact Or.inl (Or.inl h)
-      · exact Or.inl (Or.inr (Or.inl h))
-      · rw [heq] at h
-        obtain ⟨a, ha, hx⟩ := mem_ring.mp h
-        rcases List.mem_cons.mp ha with rfl | ha
-        · exact Or.inr hx
-        · exact Or.inl (Or.inr (Or.inr (mem_ring.mpr ⟨a, ha, hx⟩)))
-    · simp only [Prod.mk.injEq] at h
-      obtain ⟨rfl, rfl⟩ := h
-      intro x hx
-      rcases hkept x hx with h | h | h
-      · exact Or.inl (Or.inl h)
-      · exact Or.inl (Or.inr (Or.inl h))
-      · exact Or.inl (Or.inr (Or.inr h))
-  · rename_i heq
-    simp at heq
+    rcases retain_kept (retainCap A2.s.config) A2.ring ⟨b, und.map (·.1)⟩ hx with h | h
+    · exact Or.inl (Or.inr (Or.inr h))
+    · exact Or.inr (Or.inl h)
+  intro x hx
+  rcases hx with hx | hx | hx
+  · rcases hpool x hx with h | h | ⟨g, hg, rfl⟩ | ⟨g, hg, rfl⟩
+    · exact Or.inl (Or.inl h)
+    · exact Or.inl (Or.inr (Or.inl h))
+    · refine hin _ (mem_ring.mpr ⟨(⟨b, und.map (·.1)⟩ : Applied), by simp, ?_⟩)
+      simp only [List.map_map]
+      exact List.mem_map_of_mem hg
+    · exact Or.inr (Or.inr (List.mem_map_of_mem hg))
+  · refine Or.inl (Or.inr (Or.inl ?_))
+    rw [hmore]
+    exact mem_rechecks_append hx
+  · refine hin x ?_
+    rw [hring, List.flatMap_append, List.map_append]
+    exact List.mem_append_left _ hx
 
-theorem extendAll_kept : ∀ (blocks : List Block) {A A' : Actor} {aged : List Tx},
-    extendAll blocks A = (A', aged) → ∀ x, A.Kept x → A'.Kept x ∨ x ∈ aged.map Tx.hash
-  | [], A, A', aged, h => by
+theorem extendAll_kept : ∀ (blocks : List Block) {A A' : Actor} {aged : List Tx}
+    {dropped : List (Tx × Removal)}, extendAll blocks A = (A', aged, dropped) →
+    (∀ x, A.Kept x → A'.Kept x ∨ x ∈ aged.map Tx.hash ∨ x ∈ dropped.map (·.1.hash)) ∧
+      ∀ g ∈ dropped, g.2 = .replaySlotConsumed ∨ g.2 = .expired
+  | [], A, A', aged, dropped, h => by
     simp only [extendAll, Prod.mk.injEq] at h
-    obtain ⟨rfl, rfl⟩ := h
+    obtain ⟨rfl, rfl, rfl⟩ := h
     simp
-  | b :: rest, A, A', aged, h => by
+  | b :: rest, A, A', aged, dropped, h => by
     simp only [extendAll] at h
-    rcases he : A.extend b with ⟨A1, a1⟩
-    rcases hr : extendAll rest A1 with ⟨A2, a2⟩
+    rcases he : A.extend b with ⟨A1, a1, d1⟩
+    rcases hr : extendAll rest A1 with ⟨A2, a2, d2⟩
     rw [he, hr] at h
     simp only [Prod.mk.injEq] at h
-    obtain ⟨rfl, rfl⟩ := h
-    intro x hx
-    rcases extend_kept he x hx with h | h
-    · rcases extendAll_kept rest hr x h with h | h
-      · exact Or.inl h
-      · exact Or.inr (by rw [List.map_append]; exact List.mem_append_right _ h)
-    · exact Or.inr (by rw [List.map_append]; exact List.mem_append_left _ h)
+    obtain ⟨rfl, rfl, rfl⟩ := h
+    have h1 := extend_kept he
+    have h2 := extendAll_kept rest hr
+    refine ⟨fun x hx => ?_, fun g hg => ?_⟩
+    · simp only [List.map_append, List.mem_append]
+      rcases h1.1 x hx with h | h | h
+      · rcases h2.1 x h with h | h | h
+        · exact Or.inl h
+        · exact Or.inr (Or.inl (Or.inr h))
+        · exact Or.inr (Or.inr (Or.inr h))
+      · exact Or.inr (Or.inl (Or.inl h))
+      · exact Or.inr (Or.inr (Or.inl h))
+    · rcases List.mem_append.mp hg with hg | hg
+      · exact h1.2 g hg
+      · exact h2.2 g hg
 
 end Actor
 
 /-- **A sync loses nothing without a trace.** Moving the pool to `target`, every transaction
-pooled or removed by a block of the ring before is, after it, pooled, queued for a recheck,
-removed by a block of the ring, removed by a ring entry aged past `reorgDepth`, or removed for good
-by a rewind, which never names an inclusion. When the walk to `target` is lost, every one of
-them is queued for a recheck. -/
+pooled or included by a block of the ring and kept there before is, after it, pooled, queued for
+a recheck, kept by a block of the ring, in `gone.aged` (kept by a ring entry aged past
+`reorgDepth` or trimmed past `retainCap`), or in `gone.dropped` (removed for good by a block
+rewound or applied, and then only for a consumed replay slot or an expiry: never for an inclusion,
+a recheck or a resync). When the walk to `target` is lost, every one of them is queued for a
+recheck. -/
 theorem sync_conservation (bs : Blocks) (c : Chain) (A : Actor) (target : Block) :
     let (A', gone) := A.sync bs c target
-    (∀ x ∈ A.s.pool.txs.map Entry.hash ++ (A.ring.flatMap Applied.removed).map Tx.hash,
+    (∀ x ∈ A.s.pool.txs.map Entry.hash ++ (A.ring.flatMap Applied.included).map Tx.hash,
       A'.Kept x ∨ x ∈ gone.aged.map Tx.hash ∨ x ∈ gone.dropped.map (·.1.hash)) ∧
-    (∀ g ∈ gone.dropped, g.2 ≠ .included) ∧
+    (∀ g ∈ gone.dropped, g.2 = .replaySlotConsumed ∨ g.2 = .expired) ∧
     (Actor.walk bs c A.ring reorgDepth target.hash (some target) [] = none →
-      ∀ x ∈ A.s.pool.txs.map Entry.hash ++ (A.ring.flatMap Applied.removed).map Tx.hash,
+      ∀ x ∈ A.s.pool.txs.map Entry.hash ++ (A.ring.flatMap Applied.included).map Tx.hash,
         x ∈ A'.rechecks.map Tx.hash) := by
-  have hsrc : ∀ x ∈ A.s.pool.txs.map Entry.hash ++ (A.ring.flatMap Applied.removed).map Tx.hash,
+  have hsrc : ∀ x ∈ A.s.pool.txs.map Entry.hash ++ (A.ring.flatMap Applied.included).map Tx.hash,
       A.Kept x := by
     intro x hx
     rcases List.mem_append.mp hx with h | h
@@ -310,7 +453,7 @@ theorem sync_conservation (bs : Blocks) (c : Chain) (A : Actor) (target : Block)
   split at hs
   · rename_i fork blocks hwalk
     rcases hr : Actor.rewinds (A.ring.length - (fork + 1)) A with ⟨A1, d⟩
-    rcases he : Actor.extendAll blocks.reverse A1 with ⟨A2, aged⟩
+    rcases he : Actor.extendAll blocks.reverse A1 with ⟨A2, aged, d'⟩
     rw [hr] at hs
     dsimp only at hs
     rw [he] at hs
@@ -318,16 +461,21 @@ theorem sync_conservation (bs : Blocks) (c : Chain) (A : Actor) (target : Block)
     obtain ⟨rfl, rfl⟩ := hs
     have h1 := Actor.rewinds_kept _ hr
     have h2 := Actor.extendAll_kept _ he
-    refine ⟨fun x hx => ?_, h1.2, fun hnone => by simp [hwalk] at hnone⟩
-    rcases h1.1 x (hsrc x hx) with h | h
-    · rcases h2 x h with h | h
-      · exact Or.inl h
-      · exact Or.inr (Or.inl h)
-    · exact Or.inr (Or.inr h)
+    refine ⟨fun x hx => ?_, fun g hg => ?_, fun hnone => by simp [hwalk] at hnone⟩
+    · simp only [List.map_append, List.mem_append]
+      rcases h1.1 x (hsrc x hx) with h | h
+      · rcases h2.1 x h with h | h | h
+        · exact Or.inl h
+        · exact Or.inr (Or.inl h)
+        · exact Or.inr (Or.inr (Or.inr h))
+      · exact Or.inr (Or.inr (Or.inl h))
+    · rcases List.mem_append.mp hg with hg | hg
+      · exact h1.2 g hg
+      · exact h2.2 g hg
   · simp only [Actor.absorb, Actor.applyAll_one, Actor.react_eq, State.apply, Prod.mk.injEq] at hs
     obtain ⟨rfl, rfl⟩ := hs
-    have hall : ∀ x ∈ A.s.pool.txs.map Entry.hash ++ (A.ring.flatMap Applied.removed).map Tx.hash,
-        x ∈ (A.rechecks ++ A.ring.flatMap Applied.removed ++
+    have hall : ∀ x ∈ A.s.pool.txs.map Entry.hash ++ (A.ring.flatMap Applied.included).map Tx.hash,
+        x ∈ (A.rechecks ++ A.ring.flatMap Applied.included ++
           ((removedTxs A.s.pool.txs (A.s.pool.txs.map (·.hash, Removal.resync))).filter
             (fun (_, why) => why == .recheck || why == .resync)).map (·.1)).map Tx.hash := by
       intro x hx
@@ -400,26 +548,36 @@ structure Actor.Core (A : Actor) : Prop where
 
 /-- What every reachable actor satisfies, the chain it follows included: the read table names
 the pool's head once it holds a record, each block of the ring is the block its hash names, the
-ring holds between one and `reorgDepth + 1` blocks, and the pool's state is the state after the
-ring's last block. -/
+ring holds between one and `reorgDepth + 1` blocks and at most `retainCap` bytes of included
+transactions, and the pool's state is the state after the ring's last block. -/
 structure Actor.Good (bs : Blocks) (A : Actor) : Prop extends A.Core where
   table : A.wake = [] ∨ A.tableHead = A.head
   ring : ∀ a ∈ A.ring, bs a.block.hash = some a.block
   ringLen : 1 ≤ A.ring.length ∧ A.ring.length ≤ reorgDepth + 1
+  retained : retainedBytes A.ring ≤ retainCap A.s.config
   last : ∃ a, A.ring.getLast? = some a ∧ A.s.world.accounts = a.block.world.accounts ∧
     A.s.world.storage = a.block.world.storage
 
-/-- `B` comes after `A`: the read table's sequence only grows, and a record of `B` set by `A`'s
-sequence is a record of `A`. -/
+/-- `B` comes after `A`: the read table's sequence only grows, a record of `B` set by `A`'s
+sequence is a record of `A`, and the pool's configuration stays. -/
 def Actor.Persist (A B : Actor) : Prop :=
-  A.seq ≤ B.seq ∧ ∀ r ∈ B.wake, r.setSeq ≤ A.seq → r ∈ A.wake
+  A.seq ≤ B.seq ∧ (∀ r ∈ B.wake, r.setSeq ≤ A.seq → r ∈ A.wake) ∧ B.s.config = A.s.config
 
 namespace Actor
 
-theorem Persist.refl (A : Actor) : A.Persist A := ⟨Nat.le_refl _, fun _ h _ => h⟩
+theorem Persist.refl (A : Actor) : A.Persist A := ⟨Nat.le_refl _, fun _ h _ => h, rfl⟩
 
 theorem Persist.trans {A B C : Actor} (h₁ : A.Persist B) (h₂ : B.Persist C) : A.Persist C :=
-  ⟨Nat.le_trans h₁.1 h₂.1, fun r hr hs => h₁.2 r (h₂.2 r hr (Nat.le_trans hs h₁.1)) hs⟩
+  ⟨Nat.le_trans h₁.1 h₂.1, fun r hr hs => h₁.2.1 r (h₂.2.1 r hr (Nat.le_trans hs h₁.1)) hs,
+    h₂.2.2.trans h₁.2.2⟩
+
+theorem apply_config (s : State) (i : Input) : (s.apply i).1.config = s.config := by
+  cases i with
+  | admit t stale =>
+    simp only [State.apply]
+    rcases admit s.config s.world s.pool t stale with ⟨a, p, r⟩
+    rfl
+  | _ => simp [State.apply, State.settle, State.withTxs]
 
 /-- An input leaves the accounts and storage as they were, unless it moves to another state. -/
 def _root_.Mempool.Input.keepsState : Input → Bool
@@ -443,7 +601,7 @@ theorem feedAll_spec (seq : Nat) : ∀ (is : List Input) (A : Actor),
       ∀ r ∈ A'.wake, ∃ e ∈ A'.s.pool.txs, Matches A'.s e r) ∧
     (∀ r ∈ A'.wake, r ∈ A.wake ∨ r.setSeq = seq) ∧
     ((∀ i ∈ is, i.keepsState = true) → A'.s.world.accounts = A.s.world.accounts ∧
-      A'.s.world.storage = A.s.world.storage)
+      A'.s.world.storage = A.s.world.storage) ∧ A'.s.config = A.s.config
   | [], A => by simp [feedAll]; exact fun r hr => Or.inl hr
   | i :: is, A => by
     have ih := feedAll_spec seq is (A.feed seq i).1
@@ -451,9 +609,9 @@ theorem feedAll_spec (seq : Nat) : ∀ (is : List Input) (A : Actor),
     rcases hf : feedAll seq (A.feed seq i).1 is with ⟨A', as, gs⟩
     rw [hf] at ih
     simp only [feed_eq] at ih ⊢
-    obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10⟩ := ih
+    obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11⟩ := ih
     refine ⟨h1, h2, h3, h4, h5, fun h => h6 (apply_inv _ _ h), fun h => h7 (apply_fresh _ _ h),
-      fun _ => h8 (refresh_matches _ _ _), fun r hr => ?_, fun hk => ?_⟩
+      fun _ => h8 (refresh_matches _ _ _), fun r hr => ?_, fun hk => ?_, h11.trans (apply_config _ _)⟩
     · rcases h9 r hr with h | h
       · exact refresh_old _ _ _ r h
       · exact Or.inr h
@@ -471,10 +629,10 @@ theorem applyAll_spec (A : Actor) (head : Nat) (is : List Input) (hA : A.Core) :
   simp only [applyAll]
   rcases hf : feedAll (A.seq + 1) A is with ⟨A', as, gs⟩
   rw [hf] at h
-  obtain ⟨h1, h2, h3, _, h5, h6, h7, h8, h9, h10⟩ := h
+  obtain ⟨h1, h2, h3, _, h5, h6, h7, h8, h9, h10, h11⟩ := h
   dsimp only
   refine ⟨⟨h6 hA.inv, h7 hA.fresh, h8 hA.records, fun r hr => ?_⟩,
-    ⟨Nat.le_succ _, fun r hr hs => ?_⟩, h1, trivial, h2, h3, h10⟩
+    ⟨Nat.le_succ _, fun r hr hs => ?_, h11⟩, h1, trivial, h2, h3, h10⟩
   · rcases h9 r hr with h | h
     · exact Nat.le_trans (hA.seqs r h) (Nat.le_succ _)
     · exact Nat.le_of_eq h
@@ -492,6 +650,7 @@ theorem absorb_spec (A : Actor) (head : Nat) (is : List Input) (hA : A.Core) :
   simp only [absorb]
   rcases ha : A.applyAll head is with ⟨A', as, gs⟩
   rw [ha] at h
+  dsimp only at h
   obtain ⟨h1, h2, h3, h4, _, h6, h7⟩ := h
   exact ⟨⟨h1.inv, h1.fresh, h1.records, h1.seqs⟩, h2, h3, h4, h6, h7⟩
 
@@ -512,18 +671,12 @@ theorem Core.of_eq {A B : Actor} (h : A.Core) (hs : B.s = A.s) (hw : B.wake = A.
   · rw [hw, hq]; exact h4
 
 theorem Persist.of_eq {A B C : Actor} (h : A.Persist B) (hw : C.wake = B.wake)
-    (hq : C.seq = B.seq) : A.Persist C := by
-  obtain ⟨h1, h2⟩ := h
-  exact ⟨hq ▸ h1, fun r hr hs => h2 r (hw ▸ hr) hs⟩
+    (hq : C.seq = B.seq) (hc : C.s.config = B.s.config) : A.Persist C := by
+  obtain ⟨h1, h2, h3⟩ := h
+  exact ⟨hq ▸ h1, fun r hr hs => h2 r (hw ▸ hr) hs, hc.trans h3⟩
 
 theorem head_eq {A : Actor} {a : Applied} (h : A.ring.getLast? = some a) : A.head = a.block.hash := by
   simp [head, h]
-
-theorem getLast?_tail {o : Applied} {rest : List Applied} (h : rest ≠ []) :
-    rest.getLast? = (o :: rest).getLast? := by
-  cases rest with
-  | nil => exact absurd rfl h
-  | cons a l => simp [List.getLast?_cons_cons]
 
 /-- Inputs that keep the state, recorded at the pool's head, then the rechecks handed over: what
 builds, reports, submissions and rechecked batches do. -/
@@ -540,11 +693,13 @@ theorem absorb_flush_good {bs : Blocks} {A : Actor} (hA : A.Good bs) (is : List 
     split <;> simp
   obtain ⟨f1, f2, f3, f4, f5⟩ := hflush (A.absorb A.head is).1
   generalize (A.absorb A.head is).1 = B at *
-  refine ⟨⟨h1.of_eq f1 f2 f3, Or.inr ?_, ?_, ?_, a, ?_, ?_, ?_⟩, h2.of_eq f2 f3⟩
+  refine ⟨⟨h1.of_eq f1 f2 f3, Or.inr ?_, ?_, ?_, ?_, a, ?_, ?_, ?_⟩,
+    h2.of_eq f2 f3 (by rw [f1])⟩
   · rw [f5, h4]
     simp only [head, f4, h3]
   · rw [f4, h3]; exact hA.ring
   · rw [f4, h3]; exact hA.ringLen
+  · rw [f4, h3, f1, h2.2.2]; exact hA.retained
   · rw [f4, h3]; exact ha
   · rw [f1, w1]; exact hacc
   · rw [f1, w2]; exact hsto
@@ -554,7 +709,7 @@ theorem flush_good {bs : Blocks} {A : Actor} (hA : A.Good bs) : A.flush.Good bs 
   split
   · exact ⟨hA, Persist.refl A⟩
   · exact ⟨⟨⟨hA.inv, hA.fresh, hA.records, hA.seqs⟩, by simpa [head] using hA.table, hA.ring,
-      hA.ringLen, by simpa using hA.last⟩, Persist.refl A⟩
+      hA.ringLen, hA.retained, by simpa using hA.last⟩, Persist.refl A⟩
 
 theorem rewind_good {bs : Blocks} {A : Actor} (hA : A.Good bs) :
     A.rewind.1.Good bs ∧ A.Persist A.rewind.1 := by
@@ -571,14 +726,14 @@ theorem rewind_good {bs : Blocks} {A : Actor} (hA : A.Good bs) :
     obtain ⟨h1, h2, h3, h4, -, -⟩ := absorb_spec { A with ring := A.ring.dropLast }
       parent.block.hash [.step parent.block.world false [] []] hcore
     rcases hab : ({ A with ring := A.ring.dropLast } : Actor).absorb parent.block.hash
-      [.step parent.block.world false [] []] with ⟨A2, as, dropped⟩
+      [.step parent.block.world false [] []] with ⟨A2, as, und, dropped⟩
     dsimp only
     rw [hab] at hw h1 h2 h3 h4 ⊢
     simp only at h3 h4 hw ⊢
     rw [(apply_world _ _).2.1 _ _ _ _ rfl] at hw
     have hpm : parent ∈ R := List.mem_of_getLast? hpar
-    refine ⟨⟨h1.of_eq rfl rfl rfl, Or.inr ?_, ?_, ?_, parent, ?_, ?_, ?_⟩,
-      (Persist.of_eq (h2.of_eq rfl rfl) rfl rfl)⟩
+    refine ⟨⟨h1.of_eq rfl rfl rfl, Or.inr ?_, ?_, ?_, ?_, parent, ?_, ?_, ?_⟩,
+      (Persist.of_eq (h2.of_eq rfl rfl rfl) rfl rfl rfl)⟩
     · simp only [head, h3, h4, hdrop, hpar, Option.map_some, Option.getD_some]
     · intro a ha
       simp only [h3, hdrop] at ha
@@ -591,6 +746,12 @@ theorem rewind_good {bs : Blocks} {A : Actor} (hA : A.Good bs) :
         cases R with
         | nil => simp at hpar
         | cons _ _ => simp
+      omega
+    · have hr := hA.retained
+      have hc : A2.s.config = A.s.config := h2.2.2
+      rw [hR] at hr
+      simp only [h3, hdrop, hc]
+      simp only [retainedBytes, List.map_append, List.sum_append] at hr ⊢
       omega
     · simp only [h3, hdrop, hpar]
     · simp [hw]
@@ -616,7 +777,8 @@ theorem extend_good {bs : Blocks} {A : Actor} {b : Block} (hA : A.Good bs)
   obtain ⟨h1, h2, h3, h4, -, -⟩ :=
     absorb_spec A b.hash [.step b.world true b.included b.oneTimeIds] hA.toCore
   unfold extend
-  rcases hab : A.absorb b.hash [.step b.world true b.included b.oneTimeIds] with ⟨A2, as, und⟩
+  rcases hab : A.absorb b.hash [.step b.world true b.included b.oneTimeIds] with
+    ⟨A2, as, und, dr⟩
   rw [hab] at hw h1 h2 h3 h4
   simp only at h3 h4 hw
   rw [(apply_world _ _).2.1 _ _ _ _ rfl] at hw
@@ -628,43 +790,22 @@ theorem extend_good {bs : Blocks} {A : Actor} {b : Block} (hA : A.Good bs)
     · simp only [List.mem_singleton] at ha
       subst ha
       exact hb
-  have hlast : (A2.ring ++ [(⟨b, und.map (·.1)⟩ : Applied)]).getLast? =
-      some ⟨b, und.map (·.1)⟩ := by simp
-  split
-  · rename_i oldest rest heq
-    split
-    · rename_i hlen
-      have hne : rest ≠ [] := by
-        intro h
-        rw [h] at heq
-        rw [heq] at hlen
-        simp [reorgDepth] at hlen
-      have hl : rest.getLast? = some ⟨b, und.map (·.1)⟩ := by
-        rw [getLast?_tail (o := oldest) hne, ← heq, hlast]
-      refine ⟨⟨h1.of_eq rfl rfl rfl, Or.inr ?_, ?_, ?_, ⟨b, und.map (·.1)⟩, hl, ?_, ?_⟩,
-        h2.of_eq rfl rfl⟩
-      · simp [head, hl, h4]
-      · intro a ha
-        exact hok a (by rw [heq]; exact List.mem_cons_of_mem _ ha)
-      · have hl2 := congrArg List.length heq
-        have hr2 := hA.ringLen
-        rw [h3] at hl2
-        simp only [List.length_append, List.length_cons, List.length_nil] at hl2 hlen
-        show 1 ≤ rest.length ∧ rest.length ≤ reorgDepth + 1
-        omega
-      · simp [hw]
-      · simp [hw]
-    · rename_i hlen
-      refine ⟨⟨h1.of_eq rfl rfl rfl, Or.inr ?_, hok, ?_, ⟨b, und.map (·.1)⟩, hlast, ?_, ?_⟩,
-        h2.of_eq rfl rfl⟩
-      · simp [head, h4]
-      · rw [heq] at hlen ⊢
-        simp only [List.length_cons] at hlen ⊢
-        omega
-      · simp [hw]
-      · simp [hw]
-  · rename_i heq
-    simp at heq
+  obtain ⟨hmem, hl1, hl2, hlast, hcap⟩ := retain_props (retainCap A2.s.config) A2.ring
+    ⟨b, und.map (·.1)⟩ (h3 ▸ hA.ringLen.2)
+  generalize (retain (retainCap A2.s.config) A2.ring ⟨b, und.map (·.1)⟩).1 = R at *
+  obtain ⟨a, ha, hab⟩ : ∃ a, R.getLast? = some a ∧ a.block = b := by
+    cases h : R.getLast? with
+    | none => simp [h] at hlast
+    | some a => simp only [h, Option.map_some, Option.some.injEq] at hlast; exact ⟨a, rfl, hlast⟩
+  refine ⟨⟨h1.of_eq rfl rfl rfl, Or.inr ?_, ?_, ⟨hl1, hl2⟩, hcap, a, ha, ?_, ?_⟩,
+    h2.of_eq rfl rfl rfl⟩
+  · simp [head, ha, hab, h4]
+  · intro a' ha'
+    obtain ⟨a0, h0, he⟩ := hmem a' ha'
+    rw [← he]
+    exact hok a0 h0
+  · simp [hw, hab]
+  · simp [hw, hab]
 
 theorem extendAll_good {bs : Blocks} : ∀ (blocks : List Block) {A : Actor}, A.Good bs →
     (∀ b ∈ blocks, bs b.hash = some b) →
@@ -734,17 +875,18 @@ theorem sync_good {bs : Blocks} (hbs : ∀ h b, bs h = some b → b.hash = h) {A
     dsimp only
     rw [he]
     exact ⟨h2.1, h1.2.trans h2.2⟩
-  · let A1 : Actor := { A with rechecks := A.rechecks ++ A.ring.flatMap Applied.removed, ring := [] }
+  · let A1 : Actor := { A with rechecks := A.rechecks ++ A.ring.flatMap Applied.included, ring := [] }
     have hcore : A1.Core := hA.toCore.of_eq rfl rfl rfl
     have hw := absorb_world A1 target.hash (.resync target.world)
     obtain ⟨h1, h2, h3, h4, -, -⟩ := absorb_spec A1 target.hash [.resync target.world] hcore
-    rcases hab : A1.absorb target.hash [.resync target.world] with ⟨A2, as, und⟩
+    rcases hab : A1.absorb target.hash [.resync target.world] with ⟨A2, as, und, dr⟩
     dsimp only
     rw [hab] at hw h1 h2 h3 h4 ⊢
     simp only at h3 h4 hw ⊢
     rw [(apply_world _ _).2.2 _ rfl] at hw
-    refine ⟨⟨h1.of_eq rfl rfl rfl, Or.inr ?_, ?_, by simp [reorgDepth], ⟨target, []⟩, rfl, ?_, ?_⟩,
-      (Persist.of_eq (h2.of_eq rfl rfl) rfl rfl)⟩
+    refine ⟨⟨h1.of_eq rfl rfl rfl, Or.inr ?_, ?_, by simp [reorgDepth],
+      by simp [retainedBytes, appliedBytes], ⟨target, []⟩, rfl, ?_, ?_⟩,
+      (Persist.of_eq (h2.of_eq rfl rfl rfl) rfl rfl rfl)⟩
     · simp [head, h4]
     · intro a ha
       simp only [List.mem_singleton] at ha
@@ -760,7 +902,7 @@ namespace Actor
 
 theorem good_inflight {bs : Blocks} {A : Actor} (hA : A.Good bs) (l : List (List Tx)) :
     ({ A with inflight := l } : Actor).Good bs :=
-  ⟨⟨hA.inv, hA.fresh, hA.records, hA.seqs⟩, hA.table, hA.ring, hA.ringLen, hA.last⟩
+  ⟨⟨hA.inv, hA.fresh, hA.records, hA.seqs⟩, hA.table, hA.ring, hA.ringLen, hA.retained, hA.last⟩
 
 theorem block_named {bs : Blocks} (hbs : ∀ h b, bs h = some b → b.hash = h) {c : Chain}
     {h : Nat} {b : Block} (hb : c.block bs h = some b) : bs b.hash = some b := by
@@ -783,7 +925,7 @@ theorem step_good {bs : Blocks} (hbs : ∀ h b, bs h = some b → b.hash = h) {A
         have h2 := flush_good h1.1
         exact ⟨h2.1, h1.2.trans h2.2⟩
       · exact ⟨hA, Persist.refl A⟩
-  | build c p ts =>
+  | build c p ts bf =>
     simp only [step]
     have hmoved : ∀ A0, (if A.head == p then some A else (c.block bs p).map (fun b => (A.sync bs c b).1)) =
         some A0 → A0.Good bs ∧ A.Persist A0 := by
@@ -802,10 +944,10 @@ theorem step_good {bs : Blocks} (hbs : ∀ h b, bs h = some b → b.hash = h) {A
     · exact ⟨hA, Persist.refl A⟩
     · rename_i A0 hA0
       obtain ⟨g0, p0⟩ := hmoved A0 hA0
-      have h := absorb_flush_good g0 [.env { A0.headWorld.env with timestamp := ts }]
+      have h := absorb_flush_good g0 [.env { A0.headWorld.env with timestamp := ts, baseFee := bf }]
         (by simp [Input.keepsState])
-      rcases hab : A0.absorb A0.head [.env { A0.headWorld.env with timestamp := ts }] with
-        ⟨B, as, und⟩
+      rcases hab : A0.absorb A0.head [.env { A0.headWorld.env with timestamp := ts, baseFee := bf }] with
+        ⟨B, as, und, dr⟩
       rw [hab] at h
       exact ⟨h.1, p0.trans h.2⟩
   | report p rejected falseWakes =>
@@ -823,7 +965,7 @@ theorem step_good {bs : Blocks} (hbs : ∀ h b, bs h = some b → b.hash = h) {A
     · generalize ((txs.zip _).filterMap _) = passing
       have h := absorb_flush_good hA (passing.map (.admit · false))
         (by intro i hi; simp only [List.mem_map] at hi; obtain ⟨_, _, rfl⟩ := hi; rfl)
-      rcases hab : A.absorb A.head (passing.map (.admit · false)) with ⟨B, as, und⟩
+      rcases hab : A.absorb A.head (passing.map (.admit · false)) with ⟨B, as, und, dr⟩
       rw [hab] at h
       exact h
   | rechecked atHead order =>
@@ -838,7 +980,7 @@ theorem step_good {bs : Blocks} (hbs : ∀ h b, bs h = some b → b.hash = h) {A
         have h := absorb_flush_good hA' (ordered.map (.admit · false))
           (by intro i hi; simp only [List.mem_map] at hi; obtain ⟨_, _, rfl⟩ := hi; rfl)
         rcases hab : ({ A with inflight := rest } : Actor).absorb A.head
-          (ordered.map (.admit · false)) with ⟨B, as, und⟩
+          (ordered.map (.admit · false)) with ⟨B, as, und, dr⟩
         have hh : ({ A with inflight := rest } : Actor).head = A.head := rfl
         rw [hh, hab] at h
         exact h
@@ -856,19 +998,20 @@ theorem init_good {bs : Blocks} (c : Config) {start : Block} (hstart : bs start.
   ⟨⟨⟨by simp [init], by simp [init], fun v => by simp [init], fun a => by simp [init]⟩, fun e he => by simp [init] at he,
     fun r hr => by simp [init] at hr, fun r hr => by simp [init] at hr⟩,
     Or.inl rfl, fun a ha => by simp only [init, List.mem_singleton] at ha; subst ha; exact hstart,
-    by simp [init, reorgDepth], ⟨start, []⟩, by simp [init], rfl, rfl⟩
+    by simp [init, reorgDepth], by simp [init, retainedBytes, appliedBytes], ⟨start, []⟩,
+    by simp [init], rfl, rfl⟩
 
 /-- What a build's view is: the pool's head, the read table's sequence, the environment and
 the Ready transactions, once the actor handled the build. -/
-theorem build_view {bs : Blocks} {A A' : Actor} {c : Chain} {p ts : Nat} {v : View}
-    (h : A.step bs (.build c p ts) = (A', .view (some v))) :
+theorem build_view {bs : Blocks} {A A' : Actor} {c : Chain} {p ts bf : Nat} {v : View}
+    (h : A.step bs (.build c p ts bf) = (A', .view (some v))) :
     v.parent = A'.head ∧ v.seq = A'.seq ∧ v.env = A'.s.world.env ∧ v.txs = readyList A'.s := by
   simp only [step] at h
   split at h
   · simp at h
   · rename_i A0 _
-    rcases hab : A0.absorb A0.head [.env { A0.headWorld.env with timestamp := ts }] with
-      ⟨B, as, und⟩
+    rcases hab : A0.absorb A0.head [.env { A0.headWorld.env with timestamp := ts, baseFee := bf }] with
+      ⟨B, as, und, dr⟩
     rw [hab] at h
     simp only [Prod.mk.injEq, Answer.view.injEq, Option.some.injEq] at h
     obtain ⟨rfl, rfl⟩ := h
@@ -940,14 +1083,14 @@ the woken transaction taken as Ready. So a build that merges woken transactions 
 standing reaches each lane in nonce order, with every transaction ahead of a woken one. -/
 theorem view_wake_consistency (bs : Blocks) (hbs : ∀ h b, bs h = some b → b.hash = h)
     (cfg : Config) {start : Block} (hstart : bs start.hash = some start) (before : List Msg)
-    {A : Actor} {ch : Chain} {p ts : Nat} {v : View}
-    (hv : ((Actor.init cfg start).run bs before).step bs (.build ch p ts) = (A, .view (some v)))
+    {A : Actor} {ch : Chain} {p ts bf : Nat} {v : View}
+    (hv : ((Actor.init cfg start).run bs before).step bs (.build ch p ts bf) = (A, .view (some v)))
     (after : List Msg) (k : Key) (old new : Nat) :
     ∀ r ∈ (A.run bs after).wakeAt k v.parent v.seq old new,
       ∀ u ∈ (A.run bs after).s.pool.txs, u.lane = r.lane → u.nonce < r.nonce →
         ∃ c ∈ v.txs, sameReplaySlot c.1 u.tx = true ∧ (r.standing v.env.baseFee).lt c.2 := by
   have g0 := (Actor.run_good hbs before (Actor.init_good cfg hstart)).1
-  have g1 := Actor.step_good hbs g0 (.build ch p ts)
+  have g1 := Actor.step_good hbs g0 (.build ch p ts bf)
   rw [hv] at g1
   have g1 := g1.1
   obtain ⟨vpar, vseq, venv, vtxs⟩ := Actor.build_view hv
@@ -962,7 +1105,7 @@ theorem view_wake_consistency (bs : Blocks) (hbs : ∀ h b, bs h = some b → b.
   simp only [bne_iff_ne, ne_eq, Decidable.not_not] at htable
   simp only [List.mem_filter, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hr
   obtain ⟨hrB, ⟨⟨-, hset⟩, -⟩, -⟩ := hr
-  have hrA : r ∈ A.wake := pers.2 r hrB (vseq ▸ hset)
+  have hrA : r ∈ A.wake := pers.2.1 r hrB (vseq ▸ hset)
   obtain ⟨e₁, -, -, h2, h3, h4, h5⟩ := g1.records r hrA
   -- Both pools are at the view's parent, so their lanes start at the same nonces.
   have hhead : B.head = A.head := by
@@ -1031,6 +1174,16 @@ theorem ring_bounded (bs : Blocks) (hbs : ∀ h b, bs h = some b → b.hash = h)
     1 ≤ ((Actor.init cfg start).run bs ms).ring.length ∧
       ((Actor.init cfg start).run bs ms).ring.length ≤ reorgDepth + 1 :=
   (Actor.run_good hbs ms (Actor.init_good cfg hstart)).1.ringLen
+
+/-- **The ring keeps a bounded memory.** In every reachable actor the transactions the ring keeps
+for a reorg to recheck hold at most `retainCap` bytes in the pool, a quarter of the pool's two
+budgets, however many blocks of the ring are full of pool transactions. -/
+theorem ring_retained_bounded (bs : Blocks) (hbs : ∀ h b, bs h = some b → b.hash = h)
+    (cfg : Config) {start : Block} (hstart : bs start.hash = some start) (ms : List Msg) :
+    retainedBytes ((Actor.init cfg start).run bs ms).ring ≤ retainCap cfg := by
+  have h := Actor.run_good hbs ms (Actor.init_good cfg hstart)
+  have hr := h.1.retained
+  rwa [h.2.2.2] at hr
 
 /-- **A stale report changes nothing.** A report from a build on a parent other than the pool's
 head leaves the actor as it was: what that build rejected or woke falsely was judged against a

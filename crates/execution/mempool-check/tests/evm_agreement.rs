@@ -12,6 +12,12 @@
 //! block executor the builder uses ([`BaseBlockExecutor`]) on the block after the head, with its
 //! pre-execution changes applied.
 //!
+//! Since subsecond blocks, head and block times carry a millisecond part, and the block may share
+//! the head's second; before, they are whole seconds. Execution reads a Base transaction's window
+//! against the block's seconds and the millisecond part the `BaseTime` predeploy holds, which the
+//! block's metadata deposit writes before any pool transaction: the test runs no deposit, so the
+//! block's state holds that part already. Other transactions read no time.
+//!
 //! Soundness: when the check accepts a transaction and it is Ready in that block, the EVM never
 //! refuses it. Ready means:
 //!
@@ -85,8 +91,8 @@ use base_common_consensus::{
     TxBaseConstants, TxBaseSigned, TxBaseStaticError,
 };
 use base_common_evm::{
-    AlloyReceiptBuilder, BaseBlockExecutionCtx, BaseBlockExecutor, BaseEvmFactory, BaseSpecId,
-    BaseTime, BaseUpgrade, L1BlockInfo,
+    AlloyReceiptBuilder, BaseBlockExecutionCtx, BaseBlockExecutor, BaseEvmFactory, BaseFeature,
+    BaseSpecId, BaseTime, BaseUpgrade, L1BlockInfo,
 };
 use base_mempool::{AccountState, CodeHash, Conditional, Op, ReplaySlot, StorageSlot};
 use base_mempool_check::{
@@ -315,15 +321,19 @@ fn account_spec() -> impl Strategy<Value = AccountSpec> {
         })
 }
 
-/// The head: its number, its time in seconds, its gas limit and its upgrade, and the block after
-/// it: seconds later and its base fee.
+/// The head: its number, its time in seconds and the millisecond part of its time, its gas limit
+/// and its upgrade, and the block after it: seconds later, the millisecond part of its time and
+/// its base fee. The millisecond parts count only with subsecond blocks, and then the block may
+/// share the head's second (see [`HeadSpec::settle`]).
 #[derive(Debug, Clone)]
 struct HeadSpec {
     number: u64,
     timestamp: u64,
+    head_millis: u64,
     gas_limit: u64,
     upgrade: BaseUpgrade,
     dt: u64,
+    block_millis: u64,
     base_fee: u64,
 }
 
@@ -333,26 +343,60 @@ fn head_spec() -> impl Strategy<Value = HeadSpec> {
         1_700_000_000u64..1_800_000_000,
         prop_oneof![Just(30_000_000u64), Just(1_000_000u64), Just(200_000_000u64)],
         prop::sample::select(UPGRADES.to_vec()),
-        1u64..=3,
+        0u64..=3,
         prop_oneof![Just(0u64), Just(1u64), Just(7u64), Just(1_000_000_000u64)],
+        (millis(), millis()),
     )
-        .prop_map(|(number, timestamp, gas_limit, upgrade, dt, base_fee)| HeadSpec {
-            number,
-            timestamp,
-            gas_limit,
-            upgrade,
-            dt,
-            base_fee,
-        })
+        .prop_map(
+            |(number, timestamp, gas_limit, upgrade, dt, base_fee, (head_millis, block_millis))| {
+                HeadSpec {
+                    number,
+                    timestamp,
+                    head_millis,
+                    gas_limit,
+                    upgrade,
+                    dt,
+                    block_millis,
+                    base_fee,
+                }
+            },
+        )
+}
+
+/// The millisecond part of a block's time: mostly a whole second, as before subsecond blocks.
+fn millis() -> impl Strategy<Value = u64> {
+    prop_oneof![2 => Just(0u64), 1 => Just(999u64), 2 => 0u64..1_000]
 }
 
 impl HeadSpec {
-    const fn head_ms(&self) -> u64 {
-        self.timestamp * 1_000
+    /// Whether block times carry a millisecond part: before subsecond blocks they are whole
+    /// seconds.
+    const fn subsecond(&self) -> bool {
+        self.upgrade.is_feature_enabled(BaseFeature::SubsecondBlocks)
     }
 
+    const fn head_ms(&self) -> u64 {
+        self.timestamp * 1_000 + if self.subsecond() { self.head_millis } else { 0 }
+    }
+
+    /// The block's time as execution reads it: its timestamp in seconds, and the millisecond part
+    /// the `BaseTime` predeploy holds (see [`build`]).
     const fn block_ms(&self) -> u64 {
-        (self.timestamp + self.dt) * 1_000
+        (self.timestamp + self.dt) * 1_000 + if self.subsecond() { self.block_millis } else { 0 }
+    }
+
+    /// The block strictly after the head, once the upgrade is final: in the head's second only
+    /// with subsecond blocks, at a later millisecond part, and a second later otherwise.
+    const fn settle(mut self) -> Self {
+        if self.dt == 0 && !(self.subsecond() && self.head_millis < self.block_millis) {
+            if self.subsecond() && self.head_millis < 999 {
+                self.block_millis =
+                    self.head_millis + 1 + self.block_millis % (999 - self.head_millis);
+            } else {
+                self.dt = 1;
+            }
+        }
+        self
     }
 
     fn head(&self, world: &World) -> Head {
@@ -535,7 +579,9 @@ fn case() -> BoxedStrategy<Case> {
     )
         .prop_map(|(accounts, l1, head, tx, valid, perturb)| {
             let case = Case { accounts, l1, head, tx };
-            if valid { case.valid(perturb) } else { case }
+            let mut case = if valid { case.valid(perturb) } else { case };
+            case.head = case.head.settle();
+            case
         })
         .boxed()
 }
@@ -670,7 +716,8 @@ fn world(accounts: &[AccountSpec; SIGNERS], l1: &L1Spec) -> World {
         account.nonce = 1;
         account.code = Bytes::from_static(&[0x00]);
     }
-    // The `BaseTime` predeploy, installed since subsecond blocks, with a millisecond part of zero.
+    // The `BaseTime` predeploy, installed since subsecond blocks, with a millisecond part of zero
+    // until the block's own is written (see `build`).
     let implementation = U256::from_be_slice(BaseTime::IMPLEMENTATION_ADDRESS.as_slice());
     world.storage.insert((Predeploys::BASE_TIME, BaseTime::IMPLEMENTATION_SLOT), implementation);
     for (index, spec) in accounts.iter().enumerate() {
@@ -696,6 +743,15 @@ fn build(case: &Case) -> Built {
     let mut world = world(&case.accounts, &case.l1);
     let spec = &case.tx;
     let head = &case.head;
+    // Since subsecond blocks, the block's metadata deposit writes the millisecond part of its
+    // time to `BaseTime` before any pool transaction, and execution reads a Base transaction's
+    // window against it. The test runs no deposit, so the state holds it already.
+    if head.subsecond() {
+        world.storage.insert(
+            (Predeploys::BASE_TIME, BaseTime::TIMESTAMP_MILLIS_PART_SLOT),
+            U256::from(head.block_millis),
+        );
+    }
     let sender = address(spec.sender);
     let account_nonce = world.accounts[&sender].nonce;
     let nonce_of = |next: u64| match spec.nonce {
@@ -1024,7 +1080,9 @@ fn execute(world: &World, head: &HeadSpec, tx: &BasePooledTransaction, raw: &Byt
     match executor.execute_transaction_without_commit(WithEncoded::new(raw.clone(), recovered)) {
         Ok(result) => Ok(format!("{:?}", result.inner.result.result)),
         Err(BlockExecutionError::Validation(error)) => Err(format!("{error:?}")),
-        Err(error) => Err(format!("{error:?}")),
+        // A database or internal fault is no verdict on the transaction: counted as a refusal,
+        // it would pass for agreement with a refusal of the check.
+        Err(error) => panic!("unexpected non-validation executor error: {error:?}"),
     }
 }
 

@@ -24,9 +24,8 @@ the verdict each submission waits for. It follows the Rust code:
 - A submission resolves `noLeader` once no replica holds a reply sender for it and it got no
   verdict (the channel closes), and `timeout` when its wait ends first (`tick`).
 
-The atomics are `Relaxed`, and the model runs one step at a time. That is sound here: the gap
-flag and the read target are each one location, touched only by stores, swaps, `fetch_or` and a
-compare and swap, so every execution is one of the model's orders.
+The model runs one step at a time, and a fanout to every replica is one atomic step. The proved
+invariants hold per replica and per submission, not across replicas that interleave.
 
 Submissions are numbered, as the Rust code keeps one channel per call of `submit` whatever the
 transaction: the same bytes submitted twice are two submissions.

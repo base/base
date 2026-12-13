@@ -724,7 +724,7 @@ fn run(case: Case, mut lean: Option<Lean>) -> Result<(), TestCaseError> {
     prop_assert!(verdicts.iter().all(|verdict| *verdict == Verdict::Held), "{verdicts:?}");
 
     let view = mempool
-        .build(PARENT, BuildAttributes { timestamp_ms: TIMESTAMP_MS })
+        .build(PARENT, BuildAttributes { timestamp_ms: TIMESTAMP_MS, base_fee: case.base_fee })
         .expect("the pool holds its head");
     if case.late {
         let late: Vec<Submission> =
@@ -822,6 +822,36 @@ fn run(case: Case, mut lean: Option<Lean>) -> Result<(), TestCaseError> {
     }
     prop_assert_eq!(ready.len(), ready_at_parent.len());
 
+    // A late record a build's write flips is dropped at the first flip, never woken, however
+    // often the write moves its key back and forth. At the table's own sequence it wakes.
+    for (tx, waits_on) in &late_wakeable {
+        let old = parent.get(waits_on.key);
+        let new = (0..8u64)
+            .map(U256::from)
+            .chain([U256::MAX])
+            .find(|value| waits_on.holds(*value))
+            .expect("probe value for late record");
+        let mut table = mempool.wakeables(waits_on.key, PARENT, u64::MAX);
+        prop_assert!(
+            table.wake(old, new).iter().any(|record| record.hash == tx.hash),
+            "the late record of {} wakes at the table's sequence",
+            tx.hash
+        );
+        let mut build = mempool.wakeables(waits_on.key, PARENT, view.seq);
+        let before = build.len();
+        let woken = build.wake(old, new);
+        prop_assert!(woken.iter().all(|record| record.hash != tx.hash), "late {} woken", tx.hash);
+        prop_assert!(build.len() + woken.len() < before, "the first flip kept late {}", tx.hash);
+        for (from, to) in [(new, old), (old, new)] {
+            let woken = build.wake(from, to);
+            prop_assert!(
+                woken.iter().all(|record| record.hash != tx.hash),
+                "late {} woken",
+                tx.hash
+            );
+        }
+    }
+
     let mut oracle = Oracle {
         parent: parent.clone(),
         world: parent.clone(),
@@ -878,7 +908,7 @@ fn run(case: Case, mut lean: Option<Lean>) -> Result<(), TestCaseError> {
             "records": records,
         }));
     }
-    let mut selection = MempoolSelection::new(&mempool, view, case.base_fee);
+    let mut selection = MempoolSelection::new(&mempool, view);
 
     // The system calls and deposits, before the pool transactions.
     let mut transitions = TransitionState::default();

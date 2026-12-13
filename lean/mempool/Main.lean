@@ -208,7 +208,8 @@ def parseKey (s : String) : Except String Key :=
 def parseMsg (j : Json) : Except String Msg := do
   match (← field j "msg" : String) with
   | "chain" => pure (.chain (← parseChain j))
-  | "build" => pure (.build (← parseChain j) (← field j "parent") (← field j "timestamp"))
+  | "build" => pure (.build (← parseChain j) (← field j "parent") (← field j "timestamp")
+      (← field j "base_fee"))
   | "report" => pure (.report (← field j "parent") (← field j "rejected" : Array Nat).toList
       (← field j "false_wakes" : Array Nat).toList)
   | "submit" => pure (.submit (← (← field j "txs" : Array Json).toList.mapM parseTx))
