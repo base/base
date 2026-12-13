@@ -63,9 +63,9 @@ structure Applied where
   block : Block
   included : List Tx
 
-/-- Most bytes of included transactions the ring keeps for a reorg to recheck: a quarter of the
-pool's two budgets (`Actor::retain_cap`). -/
-def retainCap (cfg : Config) : Nat := (cfg.regBytes + cfg.valBytes) / 4
+/-- Most bytes of included transactions the ring keeps for a reorg to recheck: the pool's two
+budgets (`Actor::retain_cap`). -/
+def retainCap (cfg : Config) : Nat := cfg.regBytes + cfg.valBytes
 
 /-- Bytes the transactions an entry keeps held in the pool, as the pool charged them
 (`Applied::bytes`). -/

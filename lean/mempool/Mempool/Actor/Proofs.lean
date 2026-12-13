@@ -22,7 +22,7 @@ import Mempool.Pool.Ready
 3. `readyList_sorted`: a view lists its Ready transactions best first.
 4. `ring_bounded`: the ring holds between one and `reorgDepth + 1` blocks.
 5. `ring_retained_bounded`: the transactions the ring keeps for a reorg hold at most
-   `retainCap` bytes, a quarter of the pool's two budgets.
+   `retainCap` bytes, the pool's two budgets.
 6. `report_stale_noop` and `rechecked_stale_preserves_inflight`: a report from a build on a
    parent the pool left changes nothing, and a batch checked at a head the pool left goes back
    to the check queue whole.
@@ -1176,8 +1176,8 @@ theorem ring_bounded (bs : Blocks) (hbs : ∀ h b, bs h = some b → b.hash = h)
   (Actor.run_good hbs ms (Actor.init_good cfg hstart)).1.ringLen
 
 /-- **The ring keeps a bounded memory.** In every reachable actor the transactions the ring keeps
-for a reorg to recheck hold at most `retainCap` bytes in the pool, a quarter of the pool's two
-budgets, however many blocks of the ring are full of pool transactions. -/
+for a reorg to recheck hold at most `retainCap` bytes in the pool, the pool's two budgets,
+however many blocks of the ring are full of pool transactions. -/
 theorem ring_retained_bounded (bs : Blocks) (hbs : ∀ h b, bs h = some b → b.hash = h)
     (cfg : Config) {start : Block} (hstart : bs start.hash = some start) (ms : List Msg) :
     retainedBytes ((Actor.init cfg start).run bs ms).ring ≤ retainCap cfg := by

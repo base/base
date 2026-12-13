@@ -76,7 +76,7 @@ Funding counts only the charges of transactions with no nonce gap ahead of them 
 
 `Mempool/Actor.lean` models `crates/execution/mempool-actor` as a pure, sequential state
 machine: the pool, the ring of its last 65 blocks with the transactions each included, trimmed
-from the oldest to a quarter of the pool's two budgets as `Actor::retain` does, the read table's
+from the oldest to the pool's two budgets as `Actor::retain` does, the read table's
 head, sequence and wake index, and the rechecks it hands to the workers, driven by chain
 changes, builds (at the builder's timestamp and base fee), reports, submissions (with the read
 table's fast path) and rechecked batches. The proofs quantify over every message
@@ -108,15 +108,16 @@ each input's `Effects::wake` changes alone and compares it with the pool's full 
 worker on a test chain and drives it and the actor model through the same random runs: signed
 submissions, resubmissions on the fast path, blocks, reorgs, lost walks, rechecks checked at a
 head the pool left, builds at the parent's base fee or another, and reports. Its pool budgets
-set a retain cap of about one or two transactions, so blocks trim the ring and reorgs reach
-trimmed blocks. After each step it compares verdicts, build views, the wakes of the last view,
-the read table (`get`, `by_sender`, `page`, `len`, `head`), and the actor's own audit. The same
-file pins what the model leaves out: a check made stale by a moving head, a check that panics,
-and a node that panics serving state, which stops the pool. Its
-`check_queue_bounds_and_fairness` property test, which needs no model, checks the check queue
-against a model of its own: `Busy` exactly when the live submissions and the new one pass
-`MAX_SUBMIT_BYTES`, abandoned submissions reclaimed under pressure, a submission and a recheck
-in turn while both wait, and nothing after `stop`.
+set a retain cap of 7,400 bytes, the pool's two budgets, which random runs rarely pass before a
+reorg, so the pinned run `actor_matches_lean_model_past_the_retain_cap` includes two blocks past
+it: the ring trims one, and a lost walk reaches the trimmed block. After each step it compares
+verdicts, build views, the wakes of the last view, the read table (`get`, `by_sender`, `page`,
+`len`, `head`), and the actor's own audit. The same file pins what the model leaves out: a check
+made stale by a moving head, a check that panics, and a node that panics serving state, which
+stops the pool. Its `check_queue_fairness_and_purge` property test, which needs no model, checks
+the check queue against a model of its own: submissions and rechecks in order, a submission and
+a recheck in turn while both wait, the submissions of callers that stopped waiting dropped by the
+next submission, and nothing after `stop`.
 `crates/execution/payload/tests/mempool_selection.rs` runs its oracle cases through the
 selection model too (`selection_matches_lean_model`): the model gets the view, the block's base
 fee (one of two, on either side of a fee cap band), and the actor's wake records, those of a
@@ -145,9 +146,11 @@ and of the proofs stays measured. `mutants-lib.sh` builds each Rust test binary 
 mutant its own copy of the project with the real model's build, so that only what the mutated file
 reaches is rebuilt, runs each mutant's tests side by side until the first failure, and runs
 `MUTANT_JOBS` mutants at once (3 by default, within the memory of a laptop or a CI runner). The
-tests of `mutants-ingress.sh` are the random cases of `ingress_matches_lean_model` and the pinned
-failed ping of `ingress_matches_lean_model_ping`, since its filter names both. The results print in
-list order, and the run fails if any mutant survives or cannot be measured.
+tests of `mutants-actor.sh` are the random cases of `actor_matches_lean_model` and the pinned run
+of `actor_matches_lean_model_past_the_retain_cap`, and those of `mutants-ingress.sh` the random
+cases of `ingress_matches_lean_model` and the pinned failed ping of
+`ingress_matches_lean_model_ping`, since their filters name both. The results print in list order,
+and the run fails if any mutant survives or cannot be measured.
 
 ## Beyond the models
 

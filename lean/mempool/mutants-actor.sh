@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Measures the reach of the actor's differential test and of its proofs. Each mutant of the actor
 # model below changes one rule the actor implements. A `test` mutant must be told apart from the
-# real actor by the random runs of `crates/execution/mempool-actor/tests/lean_actor.rs`: one that
-# survives means the runs no longer reach that rule. A `proof` mutant must break a proof, and a
-# `both` mutant must do both. Run by check.sh after the model passes, in
+# real actor by the runs of `crates/execution/mempool-actor/tests/lean_actor.rs` the filter names,
+# random and pinned: one that survives means the runs no longer reach that rule. A `proof` mutant
+# must break a proof, and a `both` mutant must do both. Run by check.sh after the model passes, in
 # parallel (see mutants-lib.sh).
 set -euo pipefail
 cd "$(dirname "$0")"
