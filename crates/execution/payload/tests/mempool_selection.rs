@@ -812,15 +812,21 @@ fn run(case: Case, mut lean: Option<Lean>) -> Result<(), TestCaseError> {
             break;
         }
     }
-    let mut ready = VecDeque::new();
-    for candidate in &view.txs {
-        let tx = txs.values().find(|tx| tx.hash == candidate.tx.hash()).expect("a pooled tx");
-        prop_assert!(ready_at_parent.contains(&tx.hash));
+    // The view holds exactly the transactions ready at the parent, once each, best first. Every
+    // transaction arrived alone, so standings never tie and the order is the only one.
+    let mut ready: Vec<Tx> =
+        txs.values().filter(|tx| ready_at_parent.contains(&tx.hash)).cloned().collect();
+    ready.sort_by_key(|tx| Reverse(tx.standing));
+    prop_assert_eq!(
+        view.txs.iter().map(|candidate| candidate.tx.hash()).collect::<Vec<_>>(),
+        ready.iter().map(|tx| tx.hash).collect::<Vec<_>>(),
+        "the view's transactions and order"
+    );
+    for (candidate, tx) in view.txs.iter().zip(&ready) {
         prop_assert_eq!(candidate.standing, tx.standing, "standing of {}", tx.hash);
         prop_assert!(!candidate.is_woken());
-        ready.push_back(tx.clone());
     }
-    prop_assert_eq!(ready.len(), ready_at_parent.len());
+    let ready = VecDeque::from(ready);
 
     // A late record a build's write flips is dropped at the first flip, never woken, however
     // often the write moves its key back and forth. At the table's own sequence it wakes.

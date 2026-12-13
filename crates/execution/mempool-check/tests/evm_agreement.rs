@@ -53,14 +53,16 @@
 //! check refuses such a transaction for lack of funds.
 //!
 //! Finality: a refusal the check calls final stays final on every canonical extension of the
-//! chain: later blocks and times, nonces and nonce channels that only grow, arbitrary balances and
+//! chain: later blocks and times, a block gas limit that grows, nonces and nonce channels that only grow, arbitrary balances and
 //! other storage, delegations set or cleared, plain contract code kept, the same upgrade and
 //! policy. One exception is part of the contract: a one-time id held by the nonce manager is
 //! refused until the transaction's own window ends, after which the pool refuses it as expired. A
 //! refusal [`Check::shape`] gives is the one [`Check::check`] gives on any state. And where the EVM
 //! has a rule of its own (the chain id, a used nonce, the intrinsic gas, the init code size, the
 //! per-transaction gas cap, a sender with code, an empty authorization list, a delegation over
-//! code), it refuses the same transaction in the next block.
+//! code), it refuses the same transaction in the next block for that rule, or for one it checks
+//! first, in a block that would refuse it for nothing else (room for its gas, no base fee, funds
+//! to pay).
 
 use std::{
     collections::BTreeMap,
@@ -78,7 +80,7 @@ use alloy_eips::{
 };
 use alloy_evm::{
     EvmEnv, EvmFactory,
-    block::{BlockExecutionError, BlockExecutor},
+    block::{BlockExecutionError, BlockExecutor, BlockValidationError},
 };
 use alloy_hardforks::ForkCondition;
 use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, TxKind, U256, keccak256};
@@ -92,7 +94,7 @@ use base_common_consensus::{
 };
 use base_common_evm::{
     AlloyReceiptBuilder, BaseBlockExecutionCtx, BaseBlockExecutor, BaseEvmFactory, BaseFeature,
-    BaseSpecId, BaseTime, BaseUpgrade, L1BlockInfo,
+    BaseSpecId, BaseTime, BaseTransactionError, BaseUpgrade, L1BlockInfo,
 };
 use base_mempool::{AccountState, CodeHash, Conditional, Op, ReplaySlot, StorageSlot};
 use base_mempool_check::{
@@ -104,7 +106,7 @@ use proptest::{
     test_runner::{RngSeed, TestRunner},
 };
 use revm::{
-    context::{BlockEnv, CfgEnv},
+    context::{BlockEnv, CfgEnv, result::InvalidTransaction},
     database::{CacheDB, EmptyDB, State as Database},
     state::{AccountInfo, Bytecode},
 };
@@ -617,7 +619,7 @@ impl Case {
             let base = &mut tx.base;
             base.valid_after %= 3;
             base.valid_before = if base.key == 3 {
-                [2, 4, 7][usize::from(base.valid_before) % 3]
+                [1, 2, 4, 7][usize::from(base.valid_before) % 4]
             } else {
                 [0, 1, 2, 7][usize::from(base.valid_before) % 4]
             };
@@ -641,9 +643,10 @@ impl Case {
             5 => tx.tip = 3,
             6 => tx.corrupt = true,
             7 => tx.max_fee = 1,
+            // Just before the window opens, with its end well after the block.
             8 => {
                 tx.base.valid_after = 3;
-                tx.base.valid_before = 3;
+                tx.base.valid_before = 7;
             }
             9 => {
                 for authorization in &mut tx.authorizations {
@@ -665,6 +668,11 @@ impl Case {
             14 => {
                 tx.base.key = 3;
                 tx.base.valid_before = 8;
+            }
+            // Just after the window closed, with its start at least a second before the block.
+            15 => {
+                tx.base.valid_after %= 2;
+                tx.base.valid_before = 3;
             }
             _ => {}
         }
@@ -1035,7 +1043,132 @@ fn predicate_holds(predicate: &Predicate, world: &World, number: u64) -> bool {
 
 /// What the EVM did with a transaction in the block after the head: included it with a result
 /// that succeeded, reverted or halted, or refused it with an error.
-type Executed = Result<String, String>;
+type Executed = Result<String, Refused>;
+
+/// An EVM refusal: its error, and the rule it is for when [`EvmRule`] names it.
+#[derive(Debug)]
+struct Refused {
+    rule: Option<EvmRule>,
+    error: String,
+}
+
+/// A rule the EVM refuses a transaction for: one the check refuses it for good for too, or one
+/// a Base transaction's execution checks before them (its window, its one-time id, its nonce
+/// channel's word, a nonce ahead of its sequence).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EvmRule {
+    ChainId,
+    NonceTooLow,
+    IntrinsicGas,
+    InitCode,
+    TxGasCap,
+    SenderHasCode,
+    EmptyAuthorizationList,
+    DelegationOverCode,
+    Window,
+    Replayed,
+    NonceUnreadable,
+    NonceAhead,
+}
+
+impl EvmRule {
+    /// The order revm validates an Ethereum transaction in: the environment (chain id, the
+    /// per-transaction gas cap, the init code size, an empty authorization list), the intrinsic
+    /// gas, then the state (the sender's code, then its nonce).
+    const ETHEREUM_ORDER: [Self; 7] = [
+        Self::ChainId,
+        Self::TxGasCap,
+        Self::InitCode,
+        Self::EmptyAuthorizationList,
+        Self::IntrinsicGas,
+        Self::SenderHasCode,
+        Self::NonceTooLow,
+    ];
+
+    /// The order Base execution validates a Base transaction in: the chain id, the window, the
+    /// nonce (the nonce manager's read, then the sequence or the one-time id), the delegation,
+    /// the intrinsic gas, then the per-transaction gas cap.
+    const BASE_ORDER: [Self; 9] = [
+        Self::ChainId,
+        Self::Window,
+        Self::NonceUnreadable,
+        Self::NonceTooLow,
+        Self::NonceAhead,
+        Self::Replayed,
+        Self::DelegationOverCode,
+        Self::IntrinsicGas,
+        Self::TxGasCap,
+    ];
+
+    /// The EVM rule a final refusal of the check is for, if the EVM has one.
+    const fn of_check(error: &CheckFinal) -> Option<Self> {
+        Some(match error {
+            CheckFinal::ChainId | CheckFinal::Static(TxBaseStaticError::ChainIdMismatch) => {
+                Self::ChainId
+            }
+            CheckFinal::NonceTooLow { .. } => Self::NonceTooLow,
+            CheckFinal::IntrinsicGasTooLow => Self::IntrinsicGas,
+            CheckFinal::InitCodeTooLarge => Self::InitCode,
+            CheckFinal::GasAboveTxCap { .. } => Self::TxGasCap,
+            CheckFinal::SenderHasCode => Self::SenderHasCode,
+            CheckFinal::EmptyAuthorizationList => Self::EmptyAuthorizationList,
+            CheckFinal::DelegationOverCode => Self::DelegationOverCode,
+            _ => return None,
+        })
+    }
+
+    /// Whether an EVM refusing for `self` agrees with a check refusing for `expected`: the same
+    /// rule, or one the EVM validates first, so that it never reaches `expected`.
+    fn agrees_with(self, expected: Self, base: bool) -> bool {
+        let order: &[Self] = if base { &Self::BASE_ORDER } else { &Self::ETHEREUM_ORDER };
+        let rank = |rule| order.iter().position(|r| *r == rule);
+        self == expected || matches!((rank(self), rank(expected)), (Some(a), Some(b)) if a < b)
+    }
+
+    /// The rule an executor validation error is for, if [`EvmRule`] names it.
+    fn of(error: &BlockValidationError) -> Option<Self> {
+        let BlockValidationError::InvalidTx { error, .. } = error else { return None };
+        if let Some(invalid) = error.as_invalid_tx_err() {
+            return match invalid {
+                InvalidTransaction::InvalidChainId => Some(Self::ChainId),
+                InvalidTransaction::NonceTooLow { .. } => Some(Self::NonceTooLow),
+                InvalidTransaction::CallGasCostMoreThanGasLimit { .. }
+                | InvalidTransaction::GasFloorMoreThanGasLimit { .. } => Some(Self::IntrinsicGas),
+                InvalidTransaction::CreateInitCodeSizeLimit => Some(Self::InitCode),
+                InvalidTransaction::TxGasLimitGreaterThanCap { .. } => Some(Self::TxGasCap),
+                InvalidTransaction::RejectCallerWithCode => Some(Self::SenderHasCode),
+                InvalidTransaction::EmptyAuthorizationList => Some(Self::EmptyAuthorizationList),
+                _ => None,
+            };
+        }
+        let error = (&**error as &dyn core::any::Any).downcast_ref::<BaseTransactionError>()?;
+        let BaseTransactionError::TxBase(reason) = error else { return None };
+        let reason = reason.as_str();
+        if reason == "chain id mismatch" {
+            Some(Self::ChainId)
+        } else if reason.starts_with("nonce sequence") && reason.contains("is below") {
+            Some(Self::NonceTooLow)
+        } else if reason.starts_with("nonce sequence") && reason.contains("is ahead") {
+            Some(Self::NonceAhead)
+        } else if reason.contains("below intrinsic gas") || reason.contains("calldata floor") {
+            Some(Self::IntrinsicGas)
+        } else if reason.contains("per-transaction cap") {
+            Some(Self::TxGasCap)
+        } else if reason.starts_with("delegation cannot replace non-delegation code") {
+            Some(Self::DelegationOverCode)
+        } else if reason == "transaction is not yet valid"
+            || reason == "transaction validity window has expired"
+        {
+            Some(Self::Window)
+        } else if reason == "nonce-free replay hash already recorded" {
+            Some(Self::Replayed)
+        } else if reason.starts_with("nonce-manager read failed") {
+            Some(Self::NonceUnreadable)
+        } else {
+            None
+        }
+    }
+}
 
 fn spec_of(upgrade: BaseUpgrade) -> ChainUpgrades {
     let last = BaseUpgrade::EXECUTION_VARIANTS.iter().position(|u| *u == upgrade).unwrap();
@@ -1079,7 +1212,9 @@ fn execute(world: &World, head: &HeadSpec, tx: &BasePooledTransaction, raw: &Byt
     let recovered = Recovered::new_unchecked(envelope, sender);
     match executor.execute_transaction_without_commit(WithEncoded::new(raw.clone(), recovered)) {
         Ok(result) => Ok(format!("{:?}", result.inner.result.result)),
-        Err(BlockExecutionError::Validation(error)) => Err(format!("{error:?}")),
+        Err(BlockExecutionError::Validation(error)) => {
+            Err(Refused { rule: EvmRule::of(&error), error: format!("{error:?}") })
+        }
         // A database or internal fault is no verdict on the transaction: counted as a refusal,
         // it would pass for agreement with a refusal of the check.
         Err(error) => panic!("unexpected non-validation executor error: {error:?}"),
@@ -1117,27 +1252,16 @@ fn ready(
             .all(|predicate| predicate_holds(predicate, world, head.number + 1))
 }
 
-/// The final refusals the EVM has a rule of its own for.
-const fn evm_rule(error: &CheckFinal) -> bool {
-    matches!(
-        error,
-        CheckFinal::ChainId
-            | CheckFinal::Static(TxBaseStaticError::ChainIdMismatch)
-            | CheckFinal::NonceTooLow { .. }
-            | CheckFinal::IntrinsicGasTooLow
-            | CheckFinal::InitCodeTooLarge
-            | CheckFinal::GasAboveTxCap { .. }
-            | CheckFinal::SenderHasCode
-            | CheckFinal::EmptyAuthorizationList
-            | CheckFinal::DelegationOverCode
-    )
-}
+/// A block gas limit no case's transaction or DA footprint comes near.
+const ROOMY_GAS_LIMIT: u64 = 1 << 36;
 
-/// A canonical extension of the chain: blocks later, nonces and nonce channels that only grow,
-/// new balances, delegations set or cleared, and new L1 fees.
+/// A canonical extension of the chain: blocks later, a block gas limit that may grow, nonces and
+/// nonce channels that only grow, new balances, delegations set or cleared, and new L1 fees.
 #[derive(Debug, Clone)]
 struct Extension {
     blocks: u64,
+    /// The extension's block gas limit, if above the head's.
+    gas_limit: u64,
     nonces: [u64; SIGNERS],
     balances: [U256; SIGNERS],
     delegations: [Option<bool>; SIGNERS],
@@ -1150,6 +1274,7 @@ struct Extension {
 fn extension() -> impl Strategy<Value = Extension> {
     (
         1u64..50,
+        prop_oneof![Just(0u64), Just(30_000_000u64), Just(200_000_000u64)],
         [0u64..3, 0u64..3, 0u64..3],
         [balance(), balance(), balance()],
         [
@@ -1161,14 +1286,8 @@ fn extension() -> impl Strategy<Value = Extension> {
         l1_spec(),
         ([account_spec(), account_spec(), account_spec()], l1_spec()),
     )
-        .prop_map(|(blocks, nonces, balances, delegations, channels, l1, other)| Extension {
-            blocks,
-            nonces,
-            balances,
-            delegations,
-            channels,
-            l1,
-            other,
+        .prop_map(|(blocks, gas_limit, nonces, balances, delegations, channels, l1, other)| {
+            Extension { blocks, gas_limit, nonces, balances, delegations, channels, l1, other }
         })
 }
 
@@ -1199,6 +1318,7 @@ impl Extension {
         let mut later = head.clone();
         later.number += self.blocks;
         later.timestamp += self.blocks * 2;
+        later.gas_limit = later.gas_limit.max(self.gas_limit);
         (world, later)
     }
 }
@@ -1331,11 +1451,28 @@ proptest! {
             _ => prop_assert!(false, "{:?} became {:?} on an extension", error, again),
         }
 
-        if evm_rule(&error) {
-            let executed = execute(&built.world, &case.head, &built.tx, &built.submission.raw);
+        if let Some(expected) = EvmRule::of_check(&error) {
+            // In a block that refuses nothing else: no block gas or DA limit in reach, no base
+            // fee, and senders and payers that can pay, so the EVM refuses for a rule of the
+            // transaction alone.
+            let mut roomy = case.head;
+            roomy.gas_limit = ROOMY_GAS_LIMIT;
+            roomy.base_fee = 0;
+            let mut funded = built.world.clone();
+            for index in 0..SIGNERS {
+                funded.account_mut(address(index)).balance = U256::from(1u128 << 100);
+            }
+            let executed = execute(&funded, &roomy, &built.tx, &built.submission.raw);
+            let base = matches!(built.tx, BasePooledTransaction::Base(_));
             prop_assert!(
-                executed.is_err(),
-                "the check refused {error:?} for good, the EVM included it: {executed:?}"
+                matches!(&executed, Err(Refused { rule: Some(rule), .. })
+                    if rule.agrees_with(expected, base)),
+                "the check refused {:?} for good, the EVM {}",
+                error,
+                match &executed {
+                    Ok(result) => format!("included it: {result}"),
+                    Err(refused) => format!("refused it: {}", refused.error),
+                }
             );
         }
     }

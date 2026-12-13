@@ -35,7 +35,7 @@ use std::{
         Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use alloy_consensus::{SignableTransaction, TxEip1559, TxEnvelope};
@@ -332,6 +332,8 @@ struct Gate {
     entered: usize,
     passed: usize,
     open: bool,
+    /// Every read goes on, held or not: the run is tearing down.
+    freed: bool,
 }
 
 #[derive(Debug, Default)]
@@ -364,12 +366,25 @@ impl TestChain {
         *self.gate.lock() = Gate { hold: calls, ..Gate::default() };
     }
 
-    /// Waits until a held read waits for its release.
-    fn wait_held(&self) {
+    /// How long [`Self::wait_held`] waits for a read to reach the gate before it fails.
+    const HOLD_TIMEOUT: Duration = Duration::from_secs(5);
+
+    /// Waits until a held read waits for its release, and fails instead of hanging when none
+    /// comes within [`Self::HOLD_TIMEOUT`].
+    fn wait_held(&self) -> Result<(), TestCaseError> {
+        let deadline = Instant::now() + Self::HOLD_TIMEOUT;
         let mut gate = self.gate.lock();
         while gate.entered == gate.passed {
-            self.gate_moved.wait(&mut gate);
+            if self.gate_moved.wait_until(&mut gate, deadline).timed_out()
+                && gate.entered == gate.passed
+            {
+                return Err(TestCaseError::fail(format!(
+                    "no state read reached the gate within {:?}",
+                    Self::HOLD_TIMEOUT
+                )));
+            }
         }
+        Ok(())
     }
 
     /// Releases the held read and waits until it went on.
@@ -381,6 +396,15 @@ impl TestChain {
         while gate.passed < passed {
             self.gate_moved.wait(&mut gate);
         }
+    }
+
+    /// Lets every read go on, a held one included, without waiting: a run that ends early must
+    /// not leave its check worker parked at the gate, or joining it hangs.
+    fn free(&self) {
+        let mut gate = self.gate.lock();
+        gate.hold = 0;
+        gate.freed = true;
+        self.gate_moved.notify_all();
     }
 
     fn world(&self, id: u64) -> World {
@@ -440,7 +464,7 @@ impl ChainSource for TestChain {
             gate.hold -= 1;
             gate.entered += 1;
             self.gate_moved.notify_all();
-            while !gate.open {
+            while !gate.open && !gate.freed {
                 self.gate_moved.wait(&mut gate);
             }
             gate.open = false;
@@ -1079,7 +1103,7 @@ impl Run {
                 self.chain.hold(1);
                 self.mempool.chain_changed();
                 self.audit()?;
-                self.chain.wait_held();
+                self.chain.wait_held()?;
                 let id = self.add_block(self.head(), &Edits::default(), true);
                 self.canonical.push(id);
                 self.set_head(id);
@@ -1214,9 +1238,11 @@ impl Run {
 }
 
 /// Stops the mempool and joins its threads when a run ends early, on a failed step or while
-/// proptest shrinks a case, so no run leaves its actor and check worker behind.
+/// proptest shrinks a case, so no run leaves its actor and check worker behind. It frees the gate
+/// first, so a check worker held there by a step that failed midway goes on and can be joined.
 impl Drop for Run {
     fn drop(&mut self) {
+        self.chain.free();
         self.mempool.stop();
         if let Some(threads) = self.threads.take() {
             let _ = threads.join();
@@ -1354,7 +1380,7 @@ fn stale_check_is_checked_again_until_the_head_moves_too_often() {
             runtime.block_on(mempool.submit(vec![submission(corpus_index(0, 0, 0), 10, &[])]))
         });
         for _ in 0..moves {
-            run.chain.wait_held();
+            run.chain.wait_held().unwrap();
             let id = run.add_block(run.head(), &Edits::default(), true);
             run.canonical.push(id);
             run.set_head(id);
@@ -1408,11 +1434,11 @@ enum QueueOp {
     Next,
 }
 
-/// The kind of the last job a worker took, and whether a job of the other kind waited then.
+/// The kind of a job a worker took.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Taken {
-    Submit { rechecks_waited: bool },
-    Recheck { submits_waited: bool },
+enum JobKind {
+    Submit,
+    Recheck,
 }
 
 /// The submission tagged `tag`: one transaction whose claimed sender, which the queue never
@@ -1467,7 +1493,7 @@ fn check_queue(ops: Vec<QueueOp>) -> Result<(), TestCaseError> {
     let queue = CheckQueue::default();
     let mut submits: VecDeque<(u64, Option<oneshot::Receiver<Vec<Verdict>>>)> = VecDeque::new();
     let mut rechecks: VecDeque<usize> = VecDeque::new();
-    let mut last: Option<Taken> = None;
+    let mut last: Option<JobKind> = None;
     let (mut next_submit, mut next_recheck) = (0_u64, 0_usize);
     for op in ops {
         match op {
@@ -1495,7 +1521,7 @@ fn check_queue(ops: Vec<QueueOp>) -> Result<(), TestCaseError> {
             QueueOp::Next if submits.is_empty() && rechecks.is_empty() => {}
             QueueOp::Next => {
                 let (submits_waited, rechecks_waited) = (!submits.is_empty(), !rechecks.is_empty());
-                let taken = match queue.next() {
+                let (kind, other_waited) = match queue.next() {
                     Some(CheckJob::Recheck { txs }) => {
                         let tag = rechecks.pop_front();
                         prop_assert!(tag.is_some(), "a recheck nobody queued");
@@ -1507,7 +1533,7 @@ fn check_queue(ops: Vec<QueueOp>) -> Result<(), TestCaseError> {
                             hashes(&recheck_batch(tag.unwrap())),
                             "rechecks out of order"
                         );
-                        Taken::Recheck { submits_waited }
+                        (JobKind::Recheck, submits_waited)
                     }
                     Some(CheckJob::Submit { txs, reply, .. }) => {
                         let expected = submits.pop_front();
@@ -1515,20 +1541,15 @@ fn check_queue(ops: Vec<QueueOp>) -> Result<(), TestCaseError> {
                         let (tag, receiver) = expected.unwrap();
                         prop_assert_eq!(txs, queue_submission(tag), "submissions out of order");
                         prop_assert_eq!(reply.is_closed(), receiver.is_none());
-                        Taken::Submit { rechecks_waited }
+                        (JobKind::Submit, rechecks_waited)
                     }
                     None => return Err(TestCaseError::fail("no job while jobs wait")),
                 };
                 prop_assert!(
-                    !(last == Some(taken)
-                        && matches!(
-                            taken,
-                            Taken::Recheck { submits_waited: true }
-                                | Taken::Submit { rechecks_waited: true }
-                        )),
+                    !(last == Some(kind) && other_waited),
                     "two jobs of a kind in a row while the other kind waits"
                 );
-                last = Some(taken);
+                last = Some(kind);
             }
         }
     }
