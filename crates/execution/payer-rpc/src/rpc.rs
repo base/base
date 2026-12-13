@@ -134,7 +134,10 @@ where
     State: PayerChainState,
 {
     async fn get_terms(&self, request: Box<RawValue>) -> RpcResult<Value> {
-        let request = PayerRequestFilter::parse(&request).map_err(invalid_params)?;
+        let request = PayerRequestFilter::parse(&request).map_err(|error| {
+            debug!(error = %error, "rejected payer_getTerms before forward");
+            invalid_params(error)
+        })?;
         self.check_everest()?;
         PayerRequestFilter::validate_get_terms(&request, self.chain_id()).map_err(|error| {
             debug!(error = %error, "rejected payer_getTerms before forward");
@@ -144,7 +147,10 @@ where
     }
 
     async fn send_transaction(&self, request: Box<RawValue>) -> RpcResult<Value> {
-        let request = PayerRequestFilter::parse(&request).map_err(invalid_params)?;
+        let request = PayerRequestFilter::parse(&request).map_err(|error| {
+            debug!(error = %error, "rejected payer_sendTransaction before forward");
+            invalid_params(error)
+        })?;
         self.check_everest()?;
         let raw = PayerRequestFilter::validate_send_transaction(&request).map_err(|error| {
             debug!(error = %error, "rejected payer_sendTransaction before forward");
