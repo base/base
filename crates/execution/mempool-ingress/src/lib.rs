@@ -17,9 +17,7 @@ mod reads;
 pub use reads::{FORWARDED_READS, MAX_READS, RawParams, SYNC_REFUSAL};
 
 mod server;
-pub use server::{
-    ENVELOPE_BYTES, MAX_CONNECTIONS, MAX_PREDICATE_JSON_BYTES, MAX_REQUEST_BYTES, Server,
-};
+pub use server::{MAX_CONNECTIONS, MAX_REQUEST_BYTES, Server};
 
 mod journal;
 pub use journal::IngressJournal;

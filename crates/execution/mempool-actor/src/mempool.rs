@@ -193,8 +193,8 @@ impl Mempool {
     /// its own. [`Pool::admit`](base_mempool::Pool::admit) defines which transactions are
     /// duplicates; this lookup is only a conservative fast path, and what it misses the pool
     /// answers. Batches beyond [`Self::ADMIT_BATCH`] are split into jobs the workers take in
-    /// parallel. A job the check queue refuses, because it is full or stopping, answers each of
-    /// its transactions [`Verdict::NotNow`] with the queue's reason.
+    /// parallel. A job the check queue refuses because it is stopping answers each of its
+    /// transactions [`NotNowReason::Stopping`].
     pub async fn submit(&self, txs: Vec<Submission>) -> Vec<Verdict> {
         let received = Instant::now();
         let mut verdicts: Vec<Option<Verdict>> = Vec::with_capacity(txs.len());
@@ -222,12 +222,11 @@ impl Mempool {
             let (indices, chunk): (Vec<usize>, Vec<Submission>) =
                 unknown.by_ref().take(Self::ADMIT_BATCH).unzip();
             let (reply, answer) = oneshot::channel();
-            match self.shared.checks.submit(chunk, received, reply) {
-                Ok(()) => answers.push((indices, answer)),
-                Err(reason) => {
-                    for index in indices {
-                        verdicts[index] = Some(Verdict::NotNow(reason.clone()));
-                    }
+            if self.shared.checks.submit(chunk, received, reply) {
+                answers.push((indices, answer));
+            } else {
+                for index in indices {
+                    verdicts[index] = Some(Verdict::NotNow(NotNowReason::Stopping));
                 }
             }
         }

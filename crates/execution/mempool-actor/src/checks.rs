@@ -9,7 +9,7 @@ use std::{
 
 use alloy_primitives::keccak256;
 use base_mempool::Checked;
-use base_mempool_check::{CheckError, CheckFinal, Head, PooledTx, Predicate, State, Submission};
+use base_mempool_check::{CheckError, CheckFinal, Head, PooledTx, State, Submission};
 use parking_lot::{Condvar, Mutex};
 use tokio::sync::oneshot;
 use tracing::{debug, error};
@@ -36,36 +36,20 @@ pub enum CheckJob {
     },
 }
 
-/// A queued submission job, with what it counts against [`CheckQueue::MAX_SUBMIT_BYTES`].
-#[derive(Debug)]
-pub struct SubmitJob {
-    /// The transactions.
-    pub txs: Vec<Submission>,
-    /// When the pool received them.
-    pub received: Instant,
-    /// Where the verdicts go, one per transaction, in order.
-    pub reply: oneshot::Sender<Vec<Verdict>>,
-    /// What they count against [`CheckQueue::MAX_SUBMIT_BYTES`]: see
-    /// [`CheckQueue::submit_bytes`].
-    pub bytes: usize,
-}
-
 /// The jobs waiting for a worker.
 #[derive(Debug, Default)]
 pub struct Jobs {
     rechecks: VecDeque<Vec<Arc<PooledTx>>>,
-    submits: VecDeque<SubmitJob>,
-    /// The bytes of the queued submissions.
-    submit_bytes: usize,
+    /// Only [`CheckJob::Submit`] jobs.
+    submits: VecDeque<CheckJob>,
     /// Whether the next job is a submission, when both kinds wait.
     submit_turn: bool,
     stopping: bool,
 }
 
-/// The queue in front of the check workers, taking submissions and rechecks in turn. Queued
-/// submissions are bounded by [`Self::MAX_SUBMIT_BYTES`]: past it, the jobs of callers that
-/// stopped waiting are dropped, then new ones refused [`NotNowReason::Busy`]. A worker skips the
-/// job of a caller that stopped waiting, and rechecks are bounded by the pool.
+/// The queue in front of the check workers, taking submissions and rechecks in turn. Each new
+/// submission drops the queued jobs of callers that stopped waiting, so a caller's timeout bounds
+/// the submissions queued, and a worker skips such a job too. Rechecks are bounded by the pool.
 #[derive(Debug, Default)]
 pub struct CheckQueue {
     jobs: Mutex<Jobs>,
@@ -73,55 +57,23 @@ pub struct CheckQueue {
 }
 
 impl CheckQueue {
-    /// Most bytes of submissions queued, as [`Self::submit_bytes`] counts them.
-    pub const MAX_SUBMIT_BYTES: usize = 32 << 20;
-
-    /// What `txs` count against [`Self::MAX_SUBMIT_BYTES`]: each one's encoding, the size of
-    /// each of its queued predicates and 256 bytes, so the one budget bounds the raw bytes, the
-    /// predicates and the number of transactions.
-    pub fn submit_bytes(txs: &[Submission]) -> usize {
-        txs.iter()
-            .map(|tx| {
-                tx.raw
-                    .len()
-                    .saturating_add(
-                        tx.validity
-                            .predicates
-                            .len()
-                            .saturating_mul(core::mem::size_of::<Predicate>()),
-                    )
-                    .saturating_add(256)
-            })
-            .fold(0, usize::saturating_add)
-    }
-
-    /// Queues `txs`, received at `received`, for checking; the verdicts go to `reply`. Refuses
-    /// them [`NotNowReason::Stopping`] if stopping, or [`NotNowReason::Busy`] if they would take
-    /// the queued submissions past [`Self::MAX_SUBMIT_BYTES`] once the jobs of callers that
-    /// stopped waiting are dropped.
+    /// Queues `txs`, received at `received`, for checking; the verdicts go to `reply`. Returns
+    /// `false`, queuing nothing, if stopping.
     pub fn submit(
         &self,
         txs: Vec<Submission>,
         received: Instant,
         reply: oneshot::Sender<Vec<Verdict>>,
-    ) -> Result<(), NotNowReason> {
-        let bytes = Self::submit_bytes(&txs);
+    ) -> bool {
         let mut jobs = self.jobs.lock();
         if jobs.stopping {
-            return Err(NotNowReason::Stopping);
+            return false;
         }
-        if jobs.submit_bytes.saturating_add(bytes) > Self::MAX_SUBMIT_BYTES {
-            jobs.submits.retain(|job| !job.reply.is_closed());
-            jobs.submit_bytes =
-                jobs.submits.iter().map(|job| job.bytes).fold(0, usize::saturating_add);
-            if jobs.submit_bytes.saturating_add(bytes) > Self::MAX_SUBMIT_BYTES {
-                return Err(NotNowReason::Busy);
-            }
-        }
-        jobs.submits.push_back(SubmitJob { txs, received, reply, bytes });
-        jobs.submit_bytes = jobs.submit_bytes.saturating_add(bytes);
+        jobs.submits
+            .retain(|job| !matches!(job, CheckJob::Submit { reply, .. } if reply.is_closed()));
+        jobs.submits.push_back(CheckJob::Submit { txs, received, reply });
         self.wake.notify_one();
-        Ok(())
+        true
     }
 
     /// Queues pooled transactions to recheck.
@@ -142,12 +94,9 @@ impl CheckQueue {
                 return None;
             }
             let submit = jobs.submit_turn || jobs.rechecks.is_empty();
-            let job = if submit && let Some(job) = jobs.submits.pop_front() {
-                jobs.submit_bytes = jobs.submit_bytes.saturating_sub(job.bytes);
-                Some(CheckJob::Submit { txs: job.txs, received: job.received, reply: job.reply })
-            } else {
-                jobs.rechecks.pop_front().map(|txs| CheckJob::Recheck { txs })
-            };
+            let submitted = if submit { jobs.submits.pop_front() } else { None };
+            let job = submitted
+                .or_else(|| jobs.rechecks.pop_front().map(|txs| CheckJob::Recheck { txs }));
             if let Some(job) = job {
                 jobs.submit_turn = matches!(job, CheckJob::Recheck { .. });
                 return Some(job);

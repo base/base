@@ -4,10 +4,7 @@ use std::{net::SocketAddr, sync::Arc};
 
 use alloy_primitives::Bytes;
 use base_health::EthHealthCheckLayer;
-use base_mempool_check::CheckConfig;
-use base_mempool_rpc::{
-    DEFAULT_MAX_VALIDITY_PREDICATES, SendRawTransactionValidityOptions, TransactionValidity,
-};
+use base_mempool_rpc::{SendRawTransactionValidityOptions, TransactionValidity};
 use jsonrpsee::{
     RpcModule,
     server::{ServerBuilder, ServerConfig, ServerHandle},
@@ -22,23 +19,11 @@ use crate::{FORWARDED_READS, Ingress, Method, RawParams, SYNC_REFUSAL};
 /// load benchmark to measure it.
 pub const MAX_CONNECTIONS: u32 = 4_096;
 
-/// Most bytes of one predicate in JSON: a storage predicate with every field at its longest is
-/// about 330.
-pub const MAX_PREDICATE_JSON_BYTES: usize = 512;
-
-/// Most bytes of a request around its transaction and predicates: the JSON-RPC envelope, the
-/// method name and the predicates' signature.
-pub const ENVELOPE_BYTES: usize = 1024;
-
-/// Most bytes of one request: the largest submission, a transaction of
-/// [`CheckConfig::DEFAULT_MAX_TX_BYTES`] in hex with the most predicates, plus its envelope.
-/// The proxy in front of the ingress sends one submission per request. A JSON-RPC batch of
-/// smaller calls also fits, and the server runs its calls one after another, so a connection
-/// still has one call in flight. The server's default, 10 megabytes, let each of
-/// [`MAX_CONNECTIONS`] hold far more than that.
-pub const MAX_REQUEST_BYTES: u32 = (2 * CheckConfig::DEFAULT_MAX_TX_BYTES
-    + DEFAULT_MAX_VALIDITY_PREDICATES * MAX_PREDICATE_JSON_BYTES
-    + ENVELOPE_BYTES) as u32;
+/// Most bytes of one request: room for the largest submission, a transaction of 128 kibibytes in
+/// hex (256 kibibytes) with 64 validity predicates, its JSON-RPC envelope and formatting, with
+/// headroom. The server's default, 10 megabytes, let each of [`MAX_CONNECTIONS`] hold far more.
+/// A JSON-RPC batch of smaller calls also fits, and the server runs its calls one after another.
+pub const MAX_REQUEST_BYTES: u32 = 512 * 1024;
 
 /// The ingress's JSON-RPC server.
 #[derive(Debug, Clone, Copy)]

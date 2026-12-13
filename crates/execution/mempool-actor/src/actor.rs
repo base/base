@@ -75,12 +75,12 @@ impl Actor {
     }
 
     /// Most bytes of included transactions the ring keeps for a reorg to recheck, measured as
-    /// [`Applied::bytes`]: a quarter of the pool's two budgets, 96 mebibytes by default. Blocks
-    /// full of pool transactions would otherwise keep [`Self::REORG_DEPTH`] blocks' worth in
-    /// memory beyond the pool's own bound. Past it the oldest blocks drop their included transactions,
+    /// [`Applied::bytes`]: the pool's two byte budgets, 384 mebibytes by default. A rewind readmits
+    /// the retained transactions through the pool, which holds no more than its budgets, so
+    /// keeping more would not help. Past it the oldest blocks drop their included transactions,
     /// which a reorg that deep then does not recheck: their senders send them again.
     pub const fn retain_cap(config: &Config) -> usize {
-        config.regular.max_bytes.saturating_add(config.validity.max_bytes) / 4
+        config.regular.max_bytes.saturating_add(config.validity.max_bytes)
     }
 
     /// Handles messages until told to stop.

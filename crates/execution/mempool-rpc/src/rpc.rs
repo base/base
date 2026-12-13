@@ -163,17 +163,13 @@ impl ReplicaApiServer for ReplicaApiImpl {
         if gap {
             mempool.ask_reload();
         }
-        let answers = self.submit(mempool, txs).await;
+        // The ingress gives up at the same timeout and marks a gap. Dropping the pending verdicts
+        // here lets the check queue drop the jobs nobody waits for.
+        let answers =
+            tokio::time::timeout(REQUEST_TIMEOUT, self.submit(mempool, txs)).await.map_err(
+                |_| ErrorObjectOwned::owned(RESOURCE_UNAVAILABLE, "request timed out", None::<()>),
+            )?;
         let leader = self.leader.load(Ordering::Relaxed);
-        // This follower shed transactions the other replicas may hold: a reload brings them back.
-        // The leader answered its submitter `NotNow`, and a reload would add to its own overload.
-        if !leader
-            && answers
-                .iter()
-                .any(|answer| matches!(answer, Ok(Verdict::NotNow(NotNowReason::Busy))))
-        {
-            mempool.ask_reload();
-        }
         let verdicts = answers
             .into_iter()
             .map(|answer| match answer {
@@ -195,10 +191,11 @@ impl ReplicaApiServer for ReplicaApiImpl {
                 ));
             }
         };
-        // A transaction's JSON is longer than its raw bytes, so this page holds every
-        // transaction the JSON bound below can take. The JSON length depends on the predicates
-        // too, so only the encoding measures it.
-        let (records, mut next) = mempool.page(after, MAX_MESSAGE_BYTES);
+        // A transaction's JSON is its raw bytes in hex, more than twice as long, so a page of half
+        // the bound in raw bytes is about what the JSON bound below takes, without cloning twice
+        // as many records. The JSON length depends on the predicates too, so only the encoding
+        // measures it. The page holds at least one transaction, however large.
+        let (records, mut next) = mempool.page(after, MAX_MESSAGE_BYTES / 2);
         // Read after the page: the pool admits at a head only once it is there, so every
         // transaction in the page was admitted at this head or before.
         let head = mempool.head().id().number;

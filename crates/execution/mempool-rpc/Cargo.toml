@@ -31,6 +31,7 @@ revm.workspace = true
 async-trait.workspace = true
 hostname.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, features = ["time"] }
 metrics = { workspace = true, optional = true }
 tracing = { workspace = true, features = ["std"] }
 serde = { workspace = true, features = ["derive", "std"] }

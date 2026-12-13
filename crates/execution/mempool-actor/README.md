@@ -27,13 +27,9 @@ the change that replaced it.
 - **Check workers.** `Mempool::submit` first answers `Held` at once for a transaction the read
   table holds with the same validity predicates, so a resubmission, a reload from a replica or
   a replay costs a hash lookup. The pool refuses the same bytes with other predicates for now:
-  the pooled copy keeps its own. It queues the rest in batches for the workers. Queued
-  submissions are bounded to 32 mebibytes (`CheckQueue::MAX_SUBMIT_BYTES`, counting each
-  transaction's encoding, its predicates and a fixed overhead): past it the queue first drops
-  the jobs of callers that stopped waiting, then answers `NotNow(Busy)`. A follower's replica
-  RPC asks for a reload when it answers `Busy`, so a follower that shed work heals itself. The
-  leader never does: it answered its submitter `NotNow`, and a reload would add to its own
-  overload. Workers take
+  the pooled copy keeps its own. It queues the rest in batches for the workers. Each new
+  submission drops the queued jobs of callers that stopped waiting, and a worker skips such a
+  job, so the callers' timeouts bound the queued submissions. Workers take
   submissions and rechecks in turn, so neither starves the other, and a worker posting
   rechecks waits until the actor filed them, so the actor's queue holds at most one rechecked
   batch per worker. A worker checks a batch at the pool's head, sends the checked
@@ -45,8 +41,8 @@ the change that replaced it.
   `Mempool::chain_changed` wake-up, which carries nothing, the actor walks parent links from the
   target to a block it applied, rewinds the blocks the target abandons and applies the missing
   ones. It keeps its own last 64 blocks, since the node drops abandoned ones, and rechecks
-  the pooled transactions an abandoned block included. It keeps at most a quarter of the
-  pool's two byte budgets of included transactions (96 mebibytes by default, `Actor::retain_cap`):
+  the pooled transactions an abandoned block included. It keeps at most the pool's two
+  byte budgets of included transactions (384 mebibytes by default, `Actor::retain_cap`):
   past that, the oldest blocks drop theirs and keep only the block, so a reorg that deep still
   rewinds them but does not recheck what they included.
 - **Recheck.** A transaction is rechecked, on the workers, when code lands on its sender's

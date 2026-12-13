@@ -16,7 +16,7 @@ mod mailbox;
 pub use mailbox::{AdmitRequest, BuildRequest, Mailbox, Message, Queues, Rechecked, Report};
 
 mod checks;
-pub use checks::{CheckJob, CheckQueue, Jobs, SubmitJob, Worker};
+pub use checks::{CheckJob, CheckQueue, Jobs, Worker};
 
 mod actor;
 pub use actor::{Actor, Applied, Walk};
