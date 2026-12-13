@@ -167,7 +167,7 @@ jobs:
             [ -n "$entry" ] || continue
             cid=$(jq -r '.id' <<< "$entry")
             jq '{body}' <<< "$entry" | gh api -X PATCH "repos/$REPO/issues/comments/$cid" --input - --jq '.html_url'
-          done < <(jq -c '.resolve[]' "$plan")
+          done < <(jq -c '.patch[]' "$plan")
 
           create_count=$(jq '.create | length' "$plan")
           for ((i = 0; i < create_count; i++)); do

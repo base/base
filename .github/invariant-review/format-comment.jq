@@ -1,4 +1,4 @@
-# Plan PR comment creates and in-place resolution updates without ever deleting comments.
+# Plan PR comment creates and in-place updates/resolutions without ever deleting comments.
 #
 # Inputs:
 #   stdin                 findings.json ({status, findings: [...]})
@@ -10,7 +10,7 @@
 #   {
 #     summary: string,
 #     create:  [string, ...],
-#     resolve: [{id: number, body: string}, ...]
+#     patch:   [{id: number, body: string}, ...]
 #   }
 
 def clean(n):
@@ -23,7 +23,7 @@ def clean(n):
   | .[0:n];
 
 def finding_key:
-  [(.invariant | clean(64)), (.file | clean(200))] | tojson | @base64;
+  [(.invariant | clean(64)), (.file | gsub("^\\./+"; "") | clean(200))] | tojson | @base64;
 
 def render_item($repo; $sha):
   "#### " + (if .verdict == "violation" then "Violation" else "Doubt" end)
@@ -55,7 +55,7 @@ def render_summary($repo; $sha; $short; $items):
 def parse_finding_marker($body):
   ($body | capture("<!-- INVARIANT_REVIEW_FINDING status=(?<status>open|resolved) key=(?<key>[A-Za-z0-9+/=]+) -->") // null);
 
-def mark_resolved($raw_body; $short):
+def mark_closed($raw_body; $short; $heading; $note_prefix):
   ($raw_body | gsub("\r"; "")) as $body
   | (($body | capture("Automated invariant review \\(`(?<orig>[0-9a-fA-F]+)`\\)") // {orig: "earlier commit"}).orig) as $orig
   | (
@@ -65,47 +65,68 @@ def mark_resolved($raw_body; $short):
         ($body | sub("<!-- INVARIANT_REVIEW_SUMMARY -->"; "<!-- INVARIANT_REVIEW_SUMMARY -->\n<!-- INVARIANT_REVIEW_FINDING status=resolved key=legacy -->"))
       end
     )
-  | sub("### Invariant Review — Manual Security Review Requested"; "### Invariant Review — Resolved (`" + $short + "`)")
-  | sub("Automated invariant review \\(`[0-9a-fA-F]+`\\) flagged [^\\n]+"; "*(Original finding from `" + $orig + "` — no longer triggered on `" + $short + "`.)*");
+  | sub("### Invariant Review — Manual Security Review Requested"; "### Invariant Review — " + $heading + " (`" + $short + "`)")
+  | sub("Automated invariant review \\(`[0-9a-fA-F]+`\\) flagged [^\\n]+"; "*(Original finding from `" + $orig + "` — " + $note_prefix + " `" + $short + "`.)*");
 
 ($sha[0:12]) as $short
-| ((.status == "findings") and ((.findings | length) > 0)) as $has_findings
-| (if $has_findings then .findings else [] end) as $findings
-| ($existing[0] // []) as $prior
-| (
-    $prior
-    | map(
-        . as $c
-        | (parse_finding_marker($c.body // "")) as $m
-        | if $m != null then
-            if $m.status == "open" then {id: $c.id, body: $c.body, key: $m.key, legacy: false} else empty end
-          else
-            {id: $c.id, body: $c.body, key: null, legacy: true}
-          end
-      )
-  ) as $open_comments
-| (
-    $findings
-    | map(. + { _key: finding_key })
-    | group_by(._key)
-    | map({ key: .[0]._key, items: map(del(._key)) })
-  ) as $groups
-| ($groups | map(.key)) as $current_keys
-| ($open_comments | map(select(.key != null) | .key)) as $open_keys
-| {
-    summary: (if $has_findings then render_summary($repo; $sha; $short; $findings) else "" end),
-    create: [
-      $groups[]
-      | select((.key as $k | $open_keys | index($k)) == null)
-      | render_comment($repo; $sha; $short; .key; .items)
-    ],
-    resolve: [
-      $open_comments[]
-      | select(
-          if .legacy then ($has_findings | not)
-          else ((.key as $k | $current_keys | index($k)) == null)
-          end
+| (.status == "clean" or .status == "findings") as $evaluated
+| if ($evaluated | not) then
+    { summary: "", create: [], patch: [] }
+  else
+    ((.status == "findings") and ((.findings | length) > 0)) as $has_findings
+    | (if $has_findings then .findings else [] end) as $findings
+    | ($existing[0] // []) as $prior
+    | (
+        $prior
+        | map(
+            . as $c
+            | ($c.body // "" | gsub("\r"; "")) as $body
+            | (parse_finding_marker($body)) as $m
+            | if $m != null then
+                if $m.status == "open" then {id: $c.id, body: $body, key: $m.key, legacy: false} else empty end
+              else
+                {id: $c.id, body: $body, key: null, legacy: true}
+              end
+          )
+      ) as $open_comments
+    | (
+        $findings
+        | map(. + { _key: finding_key })
+        | group_by(._key)
+        | map({ key: .[0]._key, items: map(del(._key)) })
+      ) as $groups
+    | ($groups | map(.key)) as $current_keys
+    | ($open_comments | map(select(.key != null) | {(.key): .}) | add // {}) as $open_by_key
+    | {
+        summary: (if $has_findings then render_summary($repo; $sha; $short; $findings) else "" end),
+        create: [
+          $groups[]
+          | select($open_by_key[.key] == null)
+          | render_comment($repo; $sha; $short; .key; .items)
+        ],
+        patch: (
+          [
+            $groups[]
+            | ($open_by_key[.key]) as $open
+            | select($open != null)
+            | (render_comment($repo; $sha; $short; .key; .items)) as $updated
+            | select($updated != $open.body)
+            | { id: $open.id, body: $updated }
+          ]
+          + [
+            $open_comments[]
+            | if .legacy then
+                if $has_findings then
+                  { id: .id, body: mark_closed(.body; $short; "Superseded"; "superseded by per-finding review comments on") }
+                else
+                  { id: .id, body: mark_closed(.body; $short; "Resolved"; "no longer triggered on") }
+                end
+              elif ((.key as $k | $current_keys | index($k)) == null) then
+                { id: .id, body: mark_closed(.body; $short; "Resolved"; "no longer triggered on") }
+              else
+                empty
+              end
+          ]
         )
-      | { id: .id, body: mark_resolved(.body; $short) }
-    ]
-  }
+      }
+  end
