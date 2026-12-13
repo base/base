@@ -3073,8 +3073,8 @@ mod tests {
     use super::*;
     use crate::{
         BaseL1BlockInfo, BaseOrdering, BasePooledTransaction, BuilderApiImpl, BuilderApiServer,
-        DEFAULT_MAX_VALIDITY_PREDICATES, LimitClass, NoExtensions, TransactionValidity,
-        ValidatedTransaction, ValidityOperator, ValidityPredicate, WatchSet,
+        DEFAULT_MAX_VALIDITY_PREDICATES, DEFAULT_PAYMENT_LIMIT, LimitClass, NoExtensions,
+        TransactionValidity, ValidatedTransaction, ValidityOperator, ValidityPredicate, WatchSet,
         is_already_imported_rejection,
     };
 
@@ -4484,6 +4484,115 @@ mod tests {
         assert_eq!(pool.guard.read().len(), 1);
         commit_block(&pool, 3, vec![], vec![]);
         assert!(pool.guard.read().is_empty());
+    }
+
+    /// Adds `count` live transactions through the pool, spread round-robin
+    /// across the protocol pool, sidecar and validity store, and returns each
+    /// hash with the store that holds it.
+    async fn fill_live_records(
+        pool: &IntegrationPool,
+        client: &MockEthProvider<BasePrimitives, Arc<BaseChainSpec>>,
+        count: usize,
+    ) -> Vec<(TxHash, PoolStore)> {
+        let mut records = Vec::with_capacity(count);
+        let mut signer = funded_signer(client);
+        let mut sequence = 0;
+        for index in 0..count {
+            // Rotate signers before a self-paid payer reaches its payment limit.
+            if index % 15 == 0 && index > 0 {
+                signer = funded_signer(client);
+                sequence = 0;
+            }
+            sequence += 1;
+            let (transaction, store) = match index % 3 {
+                0 => (
+                    self_paid_eoa_base_tx(&signer, U256::ZERO, sequence - 1, 0, 1_000),
+                    PoolStore::Protocol,
+                ),
+                1 => (
+                    self_paid_eoa_base_tx(&signer, U256::from(sequence), 0, 0, 1_000),
+                    PoolStore::Sidecar,
+                ),
+                _ => (
+                    validity_base_tx(&signer, U256::from(1_000 + sequence), 0, 1_000),
+                    PoolStore::Validity,
+                ),
+            };
+            records.push((add(pool, transaction).await, store));
+        }
+        records
+    }
+
+    #[tokio::test]
+    async fn guard_reconcile_keeps_live_records_and_checks_one_batch_per_block() {
+        for live in [GUARD_RECONCILE_BATCH, GUARD_RECONCILE_BATCH + 1] {
+            let (pool, client) = build_integration_pool();
+            let records = fill_live_records(&pool, &client, live).await;
+            assert_eq!(pool.guard.read().len(), live);
+
+            commit_block(&pool, 1, vec![], vec![]);
+            assert_eq!(
+                pool.reconcile_backlog.lock().len(),
+                live - GUARD_RECONCILE_BATCH,
+                "{live}: one block checks exactly one batch"
+            );
+            commit_block(&pool, 2, vec![], vec![]);
+            assert!(
+                pool.reconcile_backlog.lock().is_empty(),
+                "{live}: the second block finishes its pass"
+            );
+
+            assert_eq!(pool.guard.read().len(), live, "{live}: no live record is released");
+            for (hash, store) in records {
+                assert_store(&pool, hash, store);
+                assert!(pool.guard.read().contains(&hash), "{live}: {store:?} {hash}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn guard_reconcile_frees_a_payer_slot_once_a_checked_record_is_orphaned() {
+        let (pool, client) = build_integration_pool();
+        let payer = funded_signer(&client);
+        let mut payer_hashes = Vec::new();
+        for sequence in 0..u64::from(DEFAULT_PAYMENT_LIMIT) {
+            payer_hashes.push(
+                add(&pool, self_paid_eoa_base_tx(&payer, U256::ZERO, sequence, 0, 1_000)).await,
+            );
+        }
+        fill_live_records(&pool, &client, GUARD_RECONCILE_BATCH).await;
+        let records = GUARD_RECONCILE_BATCH + payer_hashes.len();
+
+        // Finish one full pass so every record, including the payer's, has
+        // been checked while still live.
+        commit_block(&pool, 1, vec![], vec![]);
+        commit_block(&pool, 2, vec![], vec![]);
+        assert!(pool.reconcile_backlog.lock().is_empty());
+        assert_eq!(pool.guard.read().len(), records);
+
+        // The protocol pool drops the payer's last transaction without the
+        // guard observing it, so the payer stays at its payment limit.
+        let orphan = *payer_hashes.last().unwrap();
+        pool.protocol_pool.remove_transactions(vec![orphan]);
+        assert!(pool.get(&orphan).is_none());
+        let next = self_paid_eoa_base_tx(&payer, U256::from(1), 0, 0, 1_000);
+        let error = pool
+            .add_transaction(TransactionOrigin::External, next.clone())
+            .await
+            .expect_err("the orphaned record still books the payer's slot");
+        assert!(error.to_string().contains("payment limit"), "{error}");
+
+        // The next pass spans two blocks driven by different handles, which
+        // share one backlog.
+        let (first, second) = (pool.clone(), pool.clone());
+        commit_block(&first, 3, vec![], vec![]);
+        assert_eq!(pool.reconcile_backlog.lock().len(), records - GUARD_RECONCILE_BATCH);
+        commit_block(&second, 4, vec![], vec![]);
+        assert!(pool.reconcile_backlog.lock().is_empty());
+
+        assert!(!pool.guard.read().contains(&orphan));
+        assert_eq!(pool.guard.read().len(), records - 1);
+        add(&pool, next).await;
     }
 
     #[tokio::test]
