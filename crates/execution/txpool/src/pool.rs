@@ -51,6 +51,10 @@ use crate::{
 
 const SIDE_CAR_EVENT_CHANNEL_SIZE: usize = 1024;
 
+/// Guard records checked per canonical block by the rolling reconcile sweep, so
+/// per-block cost stays bounded however many Base transactions are resident.
+const GUARD_RECONCILE_BATCH: usize = 1024;
+
 /// A per-account canonical state delta used for mempool invalidation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AccountStateDiff {
@@ -183,6 +187,9 @@ pub struct BaseTransactionPool<
     /// entries are pruned before reth's pool update, so until that update
     /// finishes, a validation that predates the block must not re-admit them.
     protocol_admission_lock: Arc<Mutex<B256Set>>,
+    /// Guard records the rolling reconcile sweep has yet to check, refilled
+    /// from the guard once drained.
+    reconcile_backlog: Arc<Mutex<Vec<TxHash>>>,
     /// Whether builds may own the validity pool's dormancy index.
     dormancy: ValidityDormancyMode,
 }
@@ -219,6 +226,7 @@ where
             guard: Arc::clone(&self.guard),
             block_expiry: Arc::clone(&self.block_expiry),
             protocol_admission_lock: Arc::clone(&self.protocol_admission_lock),
+            reconcile_backlog: Arc::clone(&self.reconcile_backlog),
             dormancy: self.dormancy,
         }
     }
@@ -267,6 +275,7 @@ where
             guard: Arc::new(RwLock::new(MempoolGuard::unlimited())),
             block_expiry: Arc::new(RwLock::new(crate::BlockExpiryIndex::new())),
             protocol_admission_lock: Arc::new(Mutex::new(B256Set::default())),
+            reconcile_backlog: Arc::default(),
             dormancy: ValidityDormancyMode::default(),
         };
         pool.sync_base_fee();
@@ -934,18 +943,29 @@ where
         }
     }
 
+    /// Releases guard records whose transaction left every store through a path
+    /// the guard did not observe. Checks at most [`GUARD_RECONCILE_BATCH`]
+    /// records per call, cycling through a snapshot of the guard, so every
+    /// record is checked once per pass.
     fn reconcile_guard(&self) {
-        let tracked = self.guard.read().tracked_hashes();
-        if tracked.is_empty() {
+        let batch = {
+            let mut backlog = self.reconcile_backlog.lock();
+            if backlog.is_empty() {
+                *backlog = self.guard.read().tracked_hashes();
+            }
+            let keep = backlog.len().saturating_sub(GUARD_RECONCILE_BATCH);
+            backlog.split_off(keep)
+        };
+        if batch.is_empty() {
             return;
         }
-        let stale = self.untracked_in_every_store(tracked);
+        let stale = self.untracked_in_every_store(batch);
         if stale.is_empty() {
             return;
         }
 
         // Recheck only stale candidates under admission serialization. The
-        // initial full scan stays outside this critical section, while a
+        // initial scan stays outside this critical section, while a
         // reserved-before-insert transaction cannot be mistaken for an orphan.
         let _admission_guard = self.protocol_admission_lock.lock();
         let stale = self.untracked_in_every_store(stale);
@@ -4433,6 +4453,37 @@ mod tests {
             assert!(pool.get(&original_hash).is_none());
             assert!(pool.guard.read().contains(&bumped_hash));
         }
+    }
+
+    #[test]
+    fn guard_reconcile_checks_a_bounded_batch_per_block_and_releases_every_orphan() {
+        let (pool, _) = build_integration_pool();
+        // Records whose transactions are in no store, as if the protocol pool
+        // dropped them without the guard observing it.
+        let orphans = GUARD_RECONCILE_BATCH * 2 + 1;
+        for index in 0..orphans {
+            let account = Address::from_word(B256::from(U256::from(index + 1)));
+            pool.guard
+                .write()
+                .try_admit(Admission {
+                    hash: B256::from(U256::from(index + 1)),
+                    sender: account,
+                    payer: account,
+                    payer_allowlisted: false,
+                    payer_balance: U256::from(1_000),
+                    max_cost: U256::from(1),
+                    fee_caps: FeeCaps::default(),
+                    watch_set: WatchSet::new(),
+                })
+                .unwrap();
+        }
+
+        commit_block(&pool, 1, vec![], vec![]);
+        assert_eq!(pool.guard.read().len(), orphans - GUARD_RECONCILE_BATCH);
+        commit_block(&pool, 2, vec![], vec![]);
+        assert_eq!(pool.guard.read().len(), 1);
+        commit_block(&pool, 3, vec![], vec![]);
+        assert!(pool.guard.read().is_empty());
     }
 
     #[tokio::test]
