@@ -948,7 +948,7 @@ where
     /// records per call, cycling through a snapshot of the guard, so every
     /// record is checked once per pass.
     fn reconcile_guard(&self) {
-        let batch = {
+        let mut batch = {
             let mut backlog = self.reconcile_backlog.lock();
             if backlog.is_empty() {
                 *backlog = self.guard.read().tracked_hashes();
@@ -956,6 +956,11 @@ where
             let keep = backlog.len().saturating_sub(GUARD_RECONCILE_BATCH);
             backlog.split_off(keep)
         };
+        // The snapshot can be several blocks old; skip hashes the guard has
+        // since released through another path.
+        let guard = self.guard.read();
+        batch.retain(|hash| guard.contains(hash));
+        drop(guard);
         if batch.is_empty() {
             return;
         }
@@ -973,11 +978,9 @@ where
             return;
         }
         let mut guard = self.guard.write();
-        for hash in &stale {
-            guard.release(hash);
-        }
+        let released = stale.iter().filter(|hash| guard.release(hash)).count();
         drop(guard);
-        GuardMetrics::record_reconcile_releases(stale.len());
+        GuardMetrics::record_reconcile_releases(released);
     }
 
     /// Filters `hashes` down to those no store holds.
@@ -4593,6 +4596,39 @@ mod tests {
         assert!(!pool.guard.read().contains(&orphan));
         assert_eq!(pool.guard.read().len(), records - 1);
         add(&pool, next).await;
+    }
+
+    #[tokio::test]
+    async fn guard_reconcile_does_not_count_records_released_after_the_snapshot() {
+        let (pool, client) = build_integration_pool();
+        fill_live_records(&pool, &client, GUARD_RECONCILE_BATCH + 1).await;
+        commit_block(&pool, 1, vec![], vec![]);
+        let pending = pool.reconcile_backlog.lock().clone();
+        assert_eq!(pending.len(), 1);
+
+        // The one hash still waiting in the backlog leaves the pool through an
+        // observed path, which releases its guard record.
+        pool.remove_transactions(pending.clone());
+        assert!(!pool.guard.read().contains(&pending[0]));
+
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        metrics::with_local_recorder(&recorder, || commit_block(&pool, 2, vec![], vec![]));
+        let reconciled =
+            snapshotter.snapshot().into_vec().into_iter().find_map(|(key, _, _, value)| {
+                let is_reconcile = key.key().name() == "txpool.guard.invalidated"
+                    && key
+                        .key()
+                        .labels()
+                        .any(|label| label.key() == "cause" && label.value() == "reconcile");
+                match (is_reconcile, value) {
+                    (true, DebugValue::Counter(count)) => Some(count),
+                    _ => None,
+                }
+            });
+        assert_eq!(reconciled.unwrap_or_default(), 0);
+        assert!(pool.reconcile_backlog.lock().is_empty());
+        assert_eq!(pool.guard.read().len(), GUARD_RECONCILE_BATCH);
     }
 
     #[tokio::test]
