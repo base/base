@@ -12,7 +12,7 @@ use jsonrpsee::{
 };
 use reth_chainspec::{ChainSpecProvider, EthChainSpec};
 use reth_storage_api::BlockReaderIdExt;
-use serde_json::Value;
+use serde_json::{Value, value::RawValue};
 use tracing::{debug, warn};
 
 use crate::{PayerChainState, PayerRejection, PayerRequestFilter, PayerTransaction};
@@ -32,11 +32,11 @@ pub const PAYER_UNREACHABLE_RPC_ERROR: &str = "payer unreachable";
 pub trait PayerApi {
     /// Quotes token-payment terms and forwards the request upstream.
     #[method(name = "getTerms")]
-    async fn get_terms(&self, request: Value) -> RpcResult<Value>;
+    async fn get_terms(&self, request: Box<RawValue>) -> RpcResult<Value>;
 
     /// Checks a sender-signed transaction and forwards it for the payer to co-sign and submit.
     #[method(name = "sendTransaction")]
-    async fn send_transaction(&self, request: Value) -> RpcResult<Value>;
+    async fn send_transaction(&self, request: Box<RawValue>) -> RpcResult<Value>;
 }
 
 /// Proxies payer methods to the upstream payer service.
@@ -133,7 +133,8 @@ where
     Provider::ChainSpec: Upgrades + EthChainSpec,
     State: PayerChainState,
 {
-    async fn get_terms(&self, request: Value) -> RpcResult<Value> {
+    async fn get_terms(&self, request: Box<RawValue>) -> RpcResult<Value> {
+        let request = PayerRequestFilter::parse(&request).map_err(invalid_params)?;
         self.check_everest()?;
         PayerRequestFilter::validate_get_terms(&request, self.chain_id()).map_err(|error| {
             debug!(error = %error, "rejected payer_getTerms before forward");
@@ -142,7 +143,8 @@ where
         self.forward("payer_getTerms", &request).await
     }
 
-    async fn send_transaction(&self, request: Value) -> RpcResult<Value> {
+    async fn send_transaction(&self, request: Box<RawValue>) -> RpcResult<Value> {
+        let request = PayerRequestFilter::parse(&request).map_err(invalid_params)?;
         self.check_everest()?;
         let raw = PayerRequestFilter::validate_send_transaction(&request).map_err(|error| {
             debug!(error = %error, "rejected payer_sendTransaction before forward");
@@ -171,7 +173,7 @@ mod tests {
     use base_test_utils::build_test_genesis_everest;
     use httpmock::prelude::*;
     use reth_provider::test_utils::MockEthProvider;
-    use serde_json::json;
+    use serde_json::{json, value::to_raw_value};
 
     use super::*;
     use crate::{PayerTransactionError, state::MockPayerChainState};
@@ -196,12 +198,13 @@ mod tests {
         SequencerClient::new_http_with_headers(sequencer.base_url(), vec![]).unwrap()
     }
 
-    fn terms_request(from_byte: u8) -> Value {
-        json!({
+    fn terms_request(from_byte: u8) -> Box<RawValue> {
+        to_raw_value(&json!({
             "chainId": "0x2105",
             "from": format!("0x{:040x}", from_byte),
             "calls": [{ "to": "0x0000000000000000000000000000000000000002" }]
-        })
+        }))
+        .unwrap()
     }
 
     fn terms_response() -> Value {
@@ -226,7 +229,7 @@ mod tests {
     }
 
     /// A `payer_sendTransaction` request for an EOA-signed transaction paid by `payer`.
-    fn send_request_paid_by(payer: Option<Address>) -> Value {
+    fn send_request_paid_by(payer: Option<Address>) -> Box<RawValue> {
         let signer = PrivateKeySigner::random();
         let call = Call { to: Address::repeat_byte(0x11), value: U256::ZERO, data: Bytes::new() };
         let tx = TxBase {
@@ -239,10 +242,11 @@ mod tests {
         };
         let sender_auth = signer.sign_hash_sync(&tx.sender_signature_hash()).unwrap().as_bytes();
         let signed = TxBaseSigned::new(tx, Bytes::from(sender_auth.to_vec()), Bytes::new());
-        json!({ "transaction": hex::encode_prefixed(BaseTxEnvelope::Base(signed).encoded_2718()) })
+        let transaction = hex::encode_prefixed(BaseTxEnvelope::Base(signed).encoded_2718());
+        to_raw_value(&json!({ "transaction": transaction })).unwrap()
     }
 
-    fn send_request() -> Value {
+    fn send_request() -> Box<RawValue> {
         send_request_paid_by(Some(Address::repeat_byte(0xaa)))
     }
 
