@@ -24,9 +24,14 @@ rm -f "$out/findings.json" "$out/hunter.json" "$out/skeptic.json" "$out/candidat
 
 finish() {
   local status="$1"
+  local note="${2:-}"
   jq -n --arg s "$status" '{status: $s, findings: []}' > "$out/findings.json"
   if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-    echo "Invariant review: **$status**" >> "$GITHUB_STEP_SUMMARY"
+    if [ -n "$note" ]; then
+      echo "Invariant review: **$status** ($note)" >> "$GITHUB_STEP_SUMMARY"
+    else
+      echo "Invariant review: **$status**" >> "$GITHUB_STEP_SUMMARY"
+    fi
   fi
   exit 0
 }
@@ -77,11 +82,11 @@ all_docs=()
 for f in "$out/invariants/"*.md; do
   [ -f "$f" ] && all_docs+=("$(basename "$f")")
 done
-(( ${#all_docs[@]} > 0 )) || finish "skipped"
-[ -s "$out/files.txt" ] || finish "skipped"
+(( ${#all_docs[@]} > 0 )) || finish "skipped" "no invariant docs"
+[ -s "$out/files.txt" ] || finish "clean" "empty diff"
 
-# Deterministic pre-skip for docs-only / markdown-only / .github-only PRs.
-grep -qvE '^(docs/|\.github/)|\.md$' "$out/files.txt" || finish "skipped"
+# Deterministic fast-path for docs-only / markdown-only / .github-only PRs.
+grep -qvE '^(docs/|\.github/)|\.md$' "$out/files.txt" || finish "clean" "no code changes"
 
 # 2. Hunter: inspect diff + ALL invariant docs + full post-PR repository read-only.
 {
