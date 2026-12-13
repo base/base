@@ -2841,6 +2841,7 @@ dependencies = [
  "base-consensus-cli",
  "base-consensus-engine",
  "base-consensus-node",
+ "base-docs",
  "base-execution-chainspec",
  "base-execution-cli",
  "base-node-core",
@@ -4174,6 +4175,25 @@ dependencies = [
  "base-common-evm",
  "revm",
  "rstest",
+]
+
+[[package]]
+name = "base-docs"
+version = "0.0.0"
+dependencies = [
+ "anstyle",
+ "clap",
+ "crossterm",
+ "httpmock",
+ "pulldown-cmark",
+ "reqwest 0.13.4",
+ "rstest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "unicode-width",
+ "url",
 ]
 
 [[package]]

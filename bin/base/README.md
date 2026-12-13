@@ -291,6 +291,17 @@ To use a third-party consensus client, point it at the `base execution` auth end
 secret. To use a third-party execution client, point `base consensus --l2-engine-rpc` at that
 client's authenticated Engine API and pass its JWT secret.
 
+## `base docs`
+
+`base docs` searches and reads the Base documentation at docs.base.org. It renders pages in a
+terminal and prints plain markdown (or JSON with `--format json`) when piped or run by a coding
+agent. See [`crates/utilities/docs`](../../crates/utilities/docs/README.md).
+
+```text
+base docs search "flashblocks"
+base docs /get-started/base
+```
+
 ## `base update`
 
 `base update` updates the installed `base` binary by running `baseup --bin base` against the same
