@@ -90,6 +90,10 @@ jobs:
             echo "link_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Test comment formatter
+        shell: bash
+        run: bash "${{ steps.refs.outputs.script_dir }}/test-format-comment.sh"
+
       - name: Setup Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -163,17 +167,17 @@ jobs:
             exit 0
           fi
 
-          while IFS= read -r entry; do
-            [ -n "$entry" ] || continue
-            cid=$(jq -r '.id' <<< "$entry")
-            jq '{body}' <<< "$entry" | gh api -X PATCH "repos/$REPO/issues/comments/$cid" --input - --jq '.html_url'
-          done < <(jq -c '.patch[]' "$plan")
-
           create_count=$(jq '.create | length' "$plan")
           for ((i = 0; i < create_count; i++)); do
             jq -rj --argjson i "$i" '.create[$i]' "$plan" > "$OUT_DIR/comment.md"
             gh pr comment "$PR_NUMBER" --body-file "$OUT_DIR/comment.md"
           done
+
+          while IFS= read -r entry; do
+            [ -n "$entry" ] || continue
+            cid=$(jq -r '.id' <<< "$entry")
+            jq '{body}' <<< "$entry" | gh api -X PATCH "repos/$REPO/issues/comments/$cid" --input - --jq '.html_url'
+          done < <(jq -c '.patch[]' "$plan")
 
           if [ "$status" = "findings" ] && [ "$count" -gt 0 ]; then
             echo "::warning::Invariant review flagged $count item(s) for manual security review."
