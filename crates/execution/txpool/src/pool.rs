@@ -2572,22 +2572,24 @@ where
             .iter()
             .map(|account| (account.address, account.nonce))
             .collect();
-        // A reorg skips the state-diff listener, so its balances reach the lane
-        // stores only here.
-        let reorg_balances: Vec<(Address, U256)> = if reorg {
-            update
-                .changed_accounts
-                .iter()
-                .map(|account| (account.address, account.balance))
-                .collect()
-        } else {
-            Vec::new()
-        };
         // Free mined capacity atomically with admission before the heavier pool
         // maintenance. The transaction is already canonical, so it no longer
         // consumes an admission slot even until its pool entry is pruned below.
         {
             let _admission_guard = self.protocol_admission_lock.lock();
+            // A reorg skips the state-diff listener, so its balances reach the
+            // lane stores only here, before any admission can use the old ones.
+            // Mined transactions are left for pruning below.
+            if reorg {
+                let mut unaffordable = self.apply_lane_balances(
+                    update
+                        .changed_accounts
+                        .iter()
+                        .map(|account| (account.address, account.balance)),
+                );
+                unaffordable.retain(|hash| !mined_transactions.contains(hash));
+                self.remove_from_stores(unaffordable, RemoveMode::Exact);
+            }
             let mut guard = self.guard.write();
             for hash in &mined_transactions {
                 guard.release(hash);
@@ -2648,8 +2650,6 @@ where
                 self.validity.pool.read().lanes_ahead_of_state().keys().map(|lane| (*lane, None)),
             );
             if reorg {
-                let unaffordable = self.apply_lane_balances(reorg_balances.into_iter());
-                self.remove_from_stores(unaffordable, RemoveMode::Exact);
                 self.sync_validity_lanes(touched_lanes, false);
                 self.sync_validity_lanes(account_lanes, true);
             } else {
@@ -7053,6 +7053,38 @@ mod tests {
 
         assert_gone(&pool, unaffordable);
         assert_store(&pool, affordable, PoolStore::Validity);
+    }
+
+    #[tokio::test]
+    async fn a_validity_transaction_mined_by_a_reorg_emits_mined() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let transaction = validity_1559(&signer, 0, 1_000);
+        let hash = *transaction.hash();
+        let cost = *transaction.cost();
+        let mut events = pool
+            .add_transaction_and_subscribe(TransactionOrigin::External, transaction)
+            .await
+            .unwrap();
+        assert!(matches!(events.next().await, Some(TransactionEvent::Pending)));
+
+        // Paying for the mined transaction leaves less than its cost.
+        let block_hash = canonical_update(
+            &pool,
+            1,
+            vec![ChangedAccount {
+                address: signer.address(),
+                nonce: 1,
+                balance: cost - U256::from(1),
+            }],
+            vec![hash],
+            PoolUpdateKind::Reorg,
+        );
+
+        assert!(
+            matches!(events.next().await, Some(TransactionEvent::Mined(mined)) if mined == block_hash)
+        );
+        assert_gone(&pool, hash);
     }
 
     #[tokio::test]

@@ -4384,9 +4384,9 @@ mod tests {
         usage.apply_balance_updates([(other, U256::ZERO)]);
         assert_eq!(usage.balance_since(sender, validated, epoch).0, Some(validated));
 
-        // The newest batch naming the sender wins over older ones.
+        // The newest update naming the sender wins, within a batch and across batches.
         usage.apply_balance_updates([(sender, U256::from(7))]);
-        usage.apply_balance_updates([(sender, U256::from(9))]);
+        usage.apply_balance_updates([(sender, U256::from(8)), (sender, U256::from(9))]);
         assert_eq!(usage.balance_since(sender, validated, epoch).0, Some(U256::from(9)));
 
         // Exactly the retained window since `epoch` is still answered...
