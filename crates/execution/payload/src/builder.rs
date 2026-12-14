@@ -456,7 +456,8 @@ pub struct Builder<'a, Txs> {
     /// Yields the best transaction to include if transactions from the mempool are allowed.
     #[debug(skip)]
     best: Box<BestTransactionsFactory<'a, Txs>>,
-    /// Permanently removes mempool transactions that exceeded a per-transaction resource limit.
+    /// Permanently removes mempool transactions that exceeded a per-transaction resource limit
+    /// or whose nonce is below the sender's nonce.
     #[debug(skip)]
     evict_permanently_rejected: Box<dyn FnOnce(Vec<TxHash>) + 'a>,
     /// Carries resting validity transactions between builds; used from Denim on.
@@ -610,13 +611,18 @@ impl<Txs> Builder<'_, Txs> {
                 resting.as_ref(),
                 dormancy.as_mut(),
             )?;
-            if !info.permanently_rejected_txs.is_empty() {
-                let rejected = std::mem::take(&mut info.permanently_rejected_txs);
+            let mut rejected = std::mem::take(&mut info.permanently_rejected_txs);
+            if !rejected.is_empty() {
                 let count = rejected.len();
                 ctx.builder_config.rejection_cache.mark_rejected(&rejected);
                 RejectionCacheMetrics::insertions().increment(count as u64);
                 RejectionCacheMetrics::size()
                     .set(ctx.builder_config.rejection_cache.entry_count() as f64);
+            }
+            // Not cached: a reorg can lower the sender's nonce and make the transaction valid again.
+            rejected.append(&mut info.nonce_too_low_txs);
+            if !rejected.is_empty() {
+                let count = rejected.len();
                 MeteringProvider::remove(
                     ctx.builder_config.resource_metering.provider.as_ref(),
                     &rejected,
@@ -843,6 +849,9 @@ pub struct ExecutionInfo {
     /// Transaction hashes that exceeded a per-transaction resource limit and should be
     /// permanently removed from the pool and recorded in the shared rejection cache.
     pub permanently_rejected_txs: Vec<TxHash>,
+    /// Transaction hashes whose nonce is below the sender's nonce, to be removed from the pool
+    /// but not cached, since a reorg can make them valid again.
+    pub nonce_too_low_txs: Vec<TxHash>,
 }
 
 impl ExecutionInfo {
@@ -856,6 +865,7 @@ impl ExecutionInfo {
             inclusion: InclusionTracker::default(),
             resource_metering_usage: Vec::new(),
             permanently_rejected_txs: Vec::new(),
+            nonce_too_low_txs: Vec::new(),
         }
     }
 
@@ -1150,6 +1160,8 @@ where
     /// [`ExecutionInfo::permanently_rejected_txs`] for the payload job to remove from the
     /// pool and insert into [`crate::config::BaseBuilderConfig::rejection_cache`] after this scan.
     /// Later jobs sharing that cache skip the hash even if the pool has it again.
+    /// Nonce-too-low transactions are recorded on [`ExecutionInfo::nonce_too_low_txs`] and only
+    /// removed from the pool.
     /// Nonce-lane descendants are skipped for this scan via `mark_invalid`.
     /// Block-scope excludes only skip the current iterator.
     ///
@@ -1607,7 +1619,8 @@ where
                     ..
                 })) => {
                     if error.is_nonce_too_low() {
-                        trace!(target: "payload_builder", %error, ?tx, "skipping nonce too low transaction");
+                        trace!(target: "payload_builder", %error, ?tx, "evicting nonce too low transaction");
+                        info.nonce_too_low_txs.push(tx_hash);
                         if has_validity_predicates {
                             self.emit_validity_rejection(
                                 tx_hash,
@@ -3124,6 +3137,13 @@ mod tests {
         fn get(&self, tx_hash: &TxHash) -> Option<Arc<MeterBundleResponse>> {
             self.0.lock().unwrap().get(tx_hash).cloned().map(Arc::new)
         }
+
+        fn remove(&self, tx_hashes: &[TxHash]) {
+            let mut samples = self.0.lock().unwrap();
+            for tx_hash in tx_hashes {
+                samples.remove(tx_hash);
+            }
+        }
     }
 
     fn cpu_schedule(
@@ -3286,6 +3306,100 @@ mod tests {
         assert_eq!(included_tx_count(outcome), 0);
         assert_eq!(*evicted.lock().unwrap(), vec![tx_hash]);
         assert_eq!(invalid.lock().unwrap().len(), 1);
+    }
+
+    /// A parent state where the sender of `pool_transaction(0)` has already used nonce 0 and
+    /// `funded_senders` hold the maximum balance.
+    fn advanced_sender_provider(funded_senders: &[Address]) -> StateProviderTest {
+        let mut provider = funded_provider(funded_senders);
+        provider.insert_account(
+            pool_transaction(0).sender(),
+            Account { nonce: 1, balance: U256::MAX, ..Default::default() },
+            None,
+            HashMap::default(),
+        );
+        provider
+    }
+
+    fn build_over_with_eviction(
+        provider: &StateProviderTest,
+        ctx: BasePayloadBuilderCtx<BaseEvmConfig, BaseChainSpec>,
+        txs: Vec<BasePooledTransaction>,
+    ) -> (BuildOutcomeKind<crate::BaseBuiltPayload<BasePrimitives>>, Vec<TxHash>) {
+        let evicted = Arc::new(Mutex::new(Vec::new()));
+        let transactions =
+            TestParkableTransactions::recording(txs, Arc::new(Mutex::new(Vec::new())));
+        let outcome = Builder::new(|_, _, _| transactions)
+            .with_permanent_eviction({
+                let evicted = Arc::clone(&evicted);
+                move |hashes| evicted.lock().unwrap().extend(hashes)
+            })
+            .build(
+                StateProviderDatabase::new(provider.into_evm_state_provider()),
+                provider,
+                Some(state_root_handle()),
+                ctx,
+            )
+            .expect("payload must build");
+        let evicted = evicted.lock().unwrap().clone();
+        (outcome, evicted)
+    }
+
+    #[test]
+    fn nonce_too_low_transaction_is_evicted_but_not_cached() {
+        let stale = pool_transaction(0);
+        let stale_hash = *stale.hash();
+        let valid = pool_transaction_to(0, Address::repeat_byte(0x22), U256::ZERO);
+        let provider = advanced_sender_provider(&[valid.sender()]);
+        let ctx = pool_payload_context(DENIM_TIMESTAMP - 1);
+        let cache = ctx.builder_config.rejection_cache.clone();
+        let (outcome, evicted) = build_over_with_eviction(&provider, ctx, vec![stale, valid]);
+
+        // A valid transaction in the same build is included and not evicted.
+        assert_eq!(included_tx_count(outcome), 1);
+        assert_eq!(evicted, vec![stale_hash]);
+        assert!(!cache.is_rejected(&stale_hash));
+
+        // Once the sender is back at nonce 0, a later job sharing the cache includes it.
+        let mut ctx = pool_payload_context(DENIM_TIMESTAMP - 1);
+        ctx.builder_config.rejection_cache = cache;
+        let transactions = TestParkableTransactions::recording(
+            vec![pool_transaction(0)],
+            Arc::new(Mutex::new(Vec::new())),
+        );
+        let outcome = build_pool_payload_with(ctx, transactions, |_| {});
+        assert_eq!(included_tx_count(outcome), 1);
+    }
+
+    #[test]
+    fn nonce_and_resource_rejections_in_one_build_are_evicted_and_unmetered() {
+        let stale = pool_transaction(0);
+        let over_budget = pool_transaction(1);
+        let stale_hash = *stale.hash();
+        let over_budget_hash = *over_budget.hash();
+        // The stale sample fits the per-transaction budget, so that transaction reaches execution
+        // and fails the nonce check; the other sample exceeds it before execution.
+        let samples = Arc::new(MapProvider(Mutex::new(HashMap::from([
+            (stale_hash, meter_for(stale_hash, 50)),
+            (over_budget_hash, meter_for(over_budget_hash, 21_000)),
+        ]))));
+        let mut ctx = pool_payload_context(DENIM_TIMESTAMP - 1);
+        ctx.builder_config.resource_metering = metering_config(
+            cpu_schedule(1_000_000, Some(100), false),
+            Arc::clone(&samples) as SharedMeteringProvider,
+        );
+        let cache = ctx.builder_config.rejection_cache.clone();
+        let (outcome, mut evicted) =
+            build_over_with_eviction(&advanced_sender_provider(&[]), ctx, vec![stale, over_budget]);
+
+        assert_eq!(included_tx_count(outcome), 0);
+        evicted.sort();
+        let mut expected = vec![stale_hash, over_budget_hash];
+        expected.sort();
+        assert_eq!(evicted, expected);
+        assert!(samples.0.lock().unwrap().is_empty());
+        assert!(cache.is_rejected(&over_budget_hash));
+        assert!(!cache.is_rejected(&stale_hash));
     }
 
     #[test]
