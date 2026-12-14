@@ -610,7 +610,8 @@ impl<Txs> Builder<'_, Txs> {
                 resting.as_ref(),
                 dormancy.as_mut(),
             )?;
-            let mut evicted = std::mem::take(&mut info.unpayable_validity_txs);
+            let mut evicted = info
+                .take_unpayable_validity_txs(builder.evm_mut().db_mut().transition_state.as_ref());
             if !evicted.is_empty() {
                 info!(
                     target: "payload_builder",
@@ -854,10 +855,11 @@ pub struct ExecutionInfo {
     /// Transaction hashes that exceeded a per-transaction resource limit and should be
     /// permanently removed from the pool and recorded in the shared rejection cache.
     pub permanently_rejected_txs: Vec<TxHash>,
-    /// Self-paid validity transactions their sender cannot pay for, for example
-    /// after an L1 fee rise or a balance drop. They are removed from the pool so later builds do
-    /// not retry them, but are not cached as rejected: once funded, the sender can resubmit.
-    pub unpayable_validity_txs: Vec<TxHash>,
+    /// Self-paid validity transactions, with their senders, that the sender cannot pay for, for
+    /// example after an L1 fee rise or a balance drop. They are removed from the pool so later
+    /// builds do not retry them, but are not cached as rejected: once funded, the sender can
+    /// resubmit.
+    pub unpayable_validity_txs: Vec<(TxHash, Address)>,
 }
 
 impl ExecutionInfo {
@@ -873,6 +875,26 @@ impl ExecutionInfo {
             permanently_rejected_txs: Vec::new(),
             unpayable_validity_txs: Vec::new(),
         }
+    }
+
+    /// Takes the unpayable validity transactions to remove from the pool: those whose sender's
+    /// balance `transitions` (this block's changes) did not lower. A sender drawn down earlier in
+    /// this block may be short only here, if this block never lands, so its transaction is kept.
+    pub fn take_unpayable_validity_txs(
+        &mut self,
+        transitions: Option<&TransitionState>,
+    ) -> Vec<TxHash> {
+        self.unpayable_validity_txs
+            .drain(..)
+            .filter(|(_, sender)| {
+                transitions.is_some_and(|state| {
+                    state.transitions.get(sender).is_none_or(|account| {
+                        account.current_balance() >= account.previous_balance()
+                    })
+                })
+            })
+            .map(|(hash, _)| hash)
+            .collect()
     }
 
     /// Returns true if the transaction would exceed the block limits:
@@ -1461,7 +1483,7 @@ where
                     "skipping transaction unable to pay gas plus declared coinbase tip"
                 );
                 if evict_if_unpayable {
-                    info.unpayable_validity_txs.push(tx_hash);
+                    info.unpayable_validity_txs.push((tx_hash, tx.sender()));
                 }
                 if has_validity_predicates {
                     self.emit_validity_rejection(
@@ -1654,7 +1676,7 @@ where
                                     Some(InvalidTransaction::LackOfFundForMaxFee { .. })
                                 );
                             if unpayable {
-                                info.unpayable_validity_txs.push(tx_hash);
+                                info.unpayable_validity_txs.push((tx_hash, tx.signer()));
                             }
                             self.emit_validity_rejection(
                                 tx_hash,
@@ -2691,6 +2713,48 @@ mod tests {
             )]),
         );
         assert_eq!(included_tx_count(outcome), 0);
+        assert!(evicted.is_empty());
+    }
+
+    #[test]
+    fn native_builder_keeps_validity_candidate_its_sender_spent_for_earlier_in_the_block() {
+        // The balance covers either transaction's worst-case gas (100k gas at a 2 gwei fee cap).
+        // The first one pays its full fee cap for the gas it uses, which leaves too little for
+        // the second. Against the parent state the second is still payable.
+        let sender = Address::repeat_byte(0x54);
+        let sender_balance = U256::from(100_000u64 * 2_000_000_000);
+        let from_sender = |nonce, max_priority_fee_per_gas| {
+            let envelope = BaseTxEnvelope::Eip1559(
+                TxEip1559 {
+                    chain_id: 8_453,
+                    nonce,
+                    gas_limit: 100_000,
+                    max_fee_per_gas: 2_000_000_000,
+                    max_priority_fee_per_gas,
+                    to: TxKind::Call(Address::repeat_byte(0x55)),
+                    ..Default::default()
+                }
+                .into_signed(Signature::test_signature()),
+            );
+            let encoded_len = envelope.encode_2718_len();
+            BasePooledTransaction::new(Recovered::new_unchecked(envelope, sender), encoded_len)
+        };
+        let first = from_sender(0, 2_000_000_000);
+        let second = from_sender(1, 1).with_validity_predicates(block_one_predicate());
+        let mut provider = funded_provider(&[]);
+        provider.insert_account(
+            sender,
+            Account { balance: sender_balance, ..Default::default() },
+            None,
+            HashMap::default(),
+        );
+
+        let (outcome, evicted) = build_recording_evictions(
+            &provider,
+            pool_payload_context(DENIM_TIMESTAMP),
+            TestParkableTransactions::new(vec![first, second]),
+        );
+        assert_eq!(included_tx_count(outcome), 1);
         assert!(evicted.is_empty());
     }
 
