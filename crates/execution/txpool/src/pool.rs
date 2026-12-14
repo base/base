@@ -38,7 +38,7 @@ use tokio::{
     spawn,
     sync::mpsc::{self, error::TrySendError},
 };
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::{
     Admission, BasePooledTx, BaseTransactionValidator, BestTransactionsHold, DormancyBuild,
@@ -488,6 +488,10 @@ where
         // Keep classification-generation changes atomic with protocol admission.
         let _admission_guard = self.protocol_admission_lock.lock();
         self.validator().validator().clear_limit_classes();
+        // The skipped updates may have changed balances.
+        for store in self.lane_stores() {
+            store.pool.write().forget_balances();
+        }
         let dropped = self.guard.write().invalidate_all();
         let removed = self.remove_from_stores(dropped, RemoveMode::Exact);
         GuardMetrics::record_bulk_invalidations(removed.len(), cause);
@@ -2584,21 +2588,29 @@ where
             // applied a newer block than the one these accounts were loaded at.
             // Mined transactions are left for pruning below.
             if reorg {
-                let state = self.validator().validator().client().latest();
-                let balances: Vec<_> = update
-                    .changed_accounts
-                    .iter()
-                    .map(|account| {
-                        let latest = state
-                            .as_ref()
-                            .ok()
-                            .and_then(|state| state.account_balance(&account.address).ok());
-                        (account.address, latest.map_or(account.balance, Option::unwrap_or_default))
-                    })
-                    .collect();
-                let mut unaffordable = self.apply_lane_balances(balances.into_iter());
-                unaffordable.retain(|hash| !mined_transactions.contains(hash));
-                self.remove_from_stores(unaffordable, RemoveMode::Exact);
+                let balances = self.validator().validator().client().latest().and_then(|state| {
+                    update
+                        .changed_accounts
+                        .iter()
+                        .map(|account| {
+                            let balance = state.account_balance(&account.address)?;
+                            Ok((account.address, balance.unwrap_or_default()))
+                        })
+                        .collect::<Result<Vec<_>, _>>()
+                });
+                match balances {
+                    Ok(balances) => {
+                        let mut unaffordable = self.apply_lane_balances(balances.into_iter());
+                        unaffordable.retain(|hash| !mined_transactions.contains(hash));
+                        self.remove_from_stores(unaffordable, RemoveMode::Exact);
+                    }
+                    Err(error) => {
+                        warn!(error = %error, "failed to read reorg balances, marking them unknown");
+                        for store in self.lane_stores() {
+                            store.pool.write().forget_balances();
+                        }
+                    }
+                }
             }
             let mut guard = self.guard.write();
             for hash in &mined_transactions {
@@ -6980,6 +6992,34 @@ mod tests {
         assert_gone(&pool, rejected);
     }
 
+    #[rstest::rstest]
+    #[case::first_transaction(false)]
+    #[case::pooled_sender(true)]
+    #[tokio::test]
+    async fn a_validity_admission_spanning_a_feed_gap_is_rejected(#[case] pooled: bool) {
+        let (pool, client) = build_integration_pool();
+        let sender = funded_signer(&client);
+        if pooled {
+            add(&pool, validity_1559(&sender, 0, 1_000)).await;
+        }
+        let transaction = validity_1559(&sender, u64::from(pooled), 1_000);
+        let hash = *transaction.hash();
+        let balance_epoch = pool.validity.pool.read().balance_epoch();
+        let validated =
+            pool.validator().validate_transaction(TransactionOrigin::External, transaction).await;
+
+        pool.invalidate_all_tracked_transactions(InvalidationCause::FeedGap);
+        pool.add_validated_lane_transaction(
+            PoolStore::Validity,
+            validated,
+            TransactionOrigin::External,
+            balance_epoch,
+        )
+        .expect_err("balance updates may have been missed during validation");
+
+        assert_gone(&pool, hash);
+    }
+
     #[tokio::test]
     async fn a_validity_admission_keeps_a_sender_still_affordable_after_a_balance_drop() {
         let (pool, client) = build_integration_pool();
@@ -7067,6 +7107,24 @@ mod tests {
 
         assert_gone(&pool, unaffordable);
         assert_store(&pool, affordable, PoolStore::Validity);
+    }
+
+    #[tokio::test]
+    async fn a_reorg_treats_an_account_missing_from_the_latest_state_as_empty() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let hash = add(&pool, validity_1559(&signer, 0, 1_000)).await;
+        client.accounts.lock().remove(&signer.address());
+
+        canonical_update(
+            &pool,
+            1,
+            vec![account_at(signer.address(), 0)],
+            vec![],
+            PoolUpdateKind::Reorg,
+        );
+
+        assert_gone(&pool, hash);
     }
 
     #[tokio::test]

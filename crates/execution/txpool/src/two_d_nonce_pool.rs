@@ -388,6 +388,17 @@ impl SidecarUsage {
         recorded
     }
 
+    /// Marks every recorded balance unknown and moves the epoch past the
+    /// retained window, so no validation from before this call is trusted.
+    fn forget_balances(&mut self) -> Vec<Address> {
+        self.balance_epoch += RECENT_BALANCE_BATCHES as u64 + 1;
+        self.recent_balances.clear();
+        for recorded in self.sender_balances.values_mut() {
+            *recorded = (None, self.balance_epoch);
+        }
+        self.sender_balances.keys().copied().collect()
+    }
+
     fn record_validated_balance(&mut self, sender: Address, balance: U256, epoch: u64) {
         if !self.per_sender.contains_key(&sender) {
             return;
@@ -2116,6 +2127,15 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         updates: impl IntoIterator<Item = (Address, U256)>,
     ) {
         for sender in self.usage.apply_balance_updates(updates) {
+            self.refresh_tip_backing(sender);
+        }
+    }
+
+    /// Marks every balance unknown, for when balance updates may have been
+    /// missed. A sender's balance backs nothing until its next update or
+    /// validation, and validations already in flight are rejected.
+    pub(crate) fn forget_balances(&mut self) {
+        for sender in self.usage.forget_balances() {
             self.refresh_tip_backing(sender);
         }
     }
