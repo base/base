@@ -12,8 +12,9 @@ use std::{sync::Arc, time::Instant};
 
 use alloy_primitives::{Address, B256, Bytes};
 use base_proof_contracts::{encode_challenge_calldata, encode_nullify_calldata};
-use base_tx_manager::{TxCandidate, TxManager};
-use tokio::sync::Mutex;
+use base_tx_manager::{TxCandidate, TxManager, TxManagerError};
+use tokio::sync::{Mutex, MutexGuard};
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
 
 use crate::{ChallengeSubmitError, ChallengerMetrics, DisputeIntent};
@@ -143,6 +144,44 @@ impl<T: TxManager> ChallengeSubmitter<T> {
         to: Address,
         calldata: Bytes,
     ) -> Result<B256, ChallengeSubmitError> {
+        let send_guard = self.send_lock.lock().await;
+        self.send_bond_tx_with_guard(game_address, to, calldata, send_guard).await
+    }
+
+    /// Sends a bond or anchor maintenance transaction, cancelling cleanly if
+    /// `cancel` fires before the submitter send lock is acquired.
+    ///
+    /// Once the send lock is acquired, [`TxManager::send`] runs to completion (or
+    /// until the shared [`TxManager`] is closed on shutdown) rather than being
+    /// dropped mid-flight, preventing orphaned or unbumped nonces from stranding
+    /// subsequent sends on the shared sender account.
+    pub async fn send_bond_tx_unless_cancelled(
+        &self,
+        game_address: Address,
+        to: Address,
+        calldata: Bytes,
+        cancel: &CancellationToken,
+    ) -> Result<B256, ChallengeSubmitError> {
+        let send_guard = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                return Err(ChallengeSubmitError::TxManager(TxManagerError::ChannelClosed));
+            }
+            guard = self.send_lock.lock() => guard,
+        };
+        if cancel.is_cancelled() {
+            return Err(ChallengeSubmitError::TxManager(TxManagerError::ChannelClosed));
+        }
+        self.send_bond_tx_with_guard(game_address, to, calldata, send_guard).await
+    }
+
+    async fn send_bond_tx_with_guard(
+        &self,
+        game_address: Address,
+        to: Address,
+        calldata: Bytes,
+        _send_guard: MutexGuard<'_, ()>,
+    ) -> Result<B256, ChallengeSubmitError> {
         let candidate = TxCandidate { tx_data: calldata, to: Some(to), ..Default::default() };
 
         info!(
@@ -152,7 +191,6 @@ impl<T: TxManager> ChallengeSubmitter<T> {
             "sending bond transaction"
         );
 
-        let _send_guard = self.send_lock.lock().await;
         let start = Instant::now();
         let receipt = self.tx_manager.send(candidate).await?;
         let latency = start.elapsed();
