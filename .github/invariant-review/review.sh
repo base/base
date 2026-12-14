@@ -8,6 +8,7 @@ set -euo pipefail
 #   INVARIANT_REVIEW_MODEL   (default: claude-opus-5-5)
 #   INVARIANTS_REV           (default: <base_ref>; set HEAD to test new docs)
 #   CLAUDE_BIN               (default: claude)
+#   PRIOR_COMMENTS_JSON      (optional path to JSON array of existing bot comments)
 
 base="${1:?usage: review.sh <base_ref> <head_ref> <out_dir>}"
 head="${2:?usage: review.sh <base_ref> <head_ref> <out_dir>}"
@@ -18,9 +19,11 @@ model="${INVARIANT_REVIEW_MODEL:-claude-opus-5-5}"
 inv_rev="${INVARIANTS_REV:-$base}"
 claude="${CLAUDE_BIN:-claude}"
 timeout_bin="$(command -v timeout || command -v gtimeout || true)"
+prior_comments="${PRIOR_COMMENTS_JSON:-}"
 
 mkdir -p "$out/invariants"
-rm -f "$out/findings.json" "$out/hunter.json" "$out/skeptic.json" "$out/candidates.json"
+rm -f "$out/findings.json" "$out/hunter.json" "$out/skeptic.json" "$out/candidates.json" \
+  "$out/prior-open.json" "$out/invariant-lines.json" "$out/invariant-docs.json"
 
 finish() {
   local status="$1"
@@ -88,10 +91,80 @@ done
 # Deterministic fast-path for docs-only / markdown-only / .github-only PRs.
 grep -qvE '^(docs/|\.github/)|\.md$' "$out/files.txt" || finish "clean" "no code changes"
 
+inv_sha="$(git rev-parse "$inv_rev")"
+
+# Map "<doc>#<num>" -> {file, line} and "<doc>" -> file for deterministic invariant reflinks.
+for f in "$out/invariants/"*.md; do
+  [ -f "$f" ] || continue
+  doc="$(basename "$f" .md)"
+  awk -v doc="$doc" '
+    /^[0-9]+\.[[:space:]]/ {
+      n = $1
+      sub(/\..*/, "", n)
+      k = doc "#" n
+      if (!seen[k]++) printf "%s\tdocs/invariants/%s.md\t%d\n", k, doc, NR
+    }
+  ' "$f"
+done | jq -R -s '
+  split("\n")
+  | map(select(length > 0) | split("\t") | { key: .[0], value: { file: .[1], line: (.[2] | tonumber) } })
+  | from_entries
+' > "$out/invariant-lines.json"
+
+for f in "$out/invariants/"*.md; do
+  [ -f "$f" ] || continue
+  doc="$(basename "$f" .md)"
+  printf '%s\tdocs/invariants/%s.md\n' "$doc" "$doc"
+done | jq -R -s '
+  split("\n")
+  | map(select(length > 0) | split("\t") | { key: .[0], value: .[1] })
+  | from_entries
+' > "$out/invariant-docs.json"
+
+# Extract canonical currently-open keyed findings from prior PR comments so Skeptic re-verifies
+# them even if Hunter does not rediscover them on a later push.
+if [ -n "$prior_comments" ] && [ -s "$prior_comments" ]; then
+  jq -L "$here" '
+    include "marker";
+    canonical_open_groups
+    | map(
+        .canonical as $c
+        | ($c.key | try (@base64d | fromjson) catch null) as $pair
+        | select(
+            ($pair | type == "array" and length == 2)
+            and ($pair[0] | type == "string" and test("^[a-z0-9-]+#[0-9]+$"))
+            and ($pair[1] | type == "string" and test("^[A-Za-z0-9_./-]+$"))
+          )
+        | (if ($c.file_b64 // "") != "" then ($c.file_b64 | try @base64d catch null) else null end) as $cur_raw
+        | (
+            if ($cur_raw | type == "string" and test("^[A-Za-z0-9_./-]+$") and (gsub("^\\./+"; "") | length > 0)) then
+              ($cur_raw | gsub("^\\./+"; ""))
+            else
+              ($pair[1] | gsub("^\\./+"; ""))
+            end
+          ) as $cur_file
+        | {
+            id: $c.id,
+            key: $c.key,
+            invariant: $pair[0],
+            file: $cur_file,
+            body: extract_body($c.body)
+          }
+      )
+    | sort_by(.id)
+  ' "$prior_comments" > "$out/prior-open-all.json"
+  jq '.[-10:]' "$out/prior-open-all.json" > "$out/prior-open.json"
+  jq 'if length > 10 then .[:-10] | map(.key) else [] end' "$out/prior-open-all.json" > "$out/unverified-keys.json"
+else
+  echo '[]' > "$out/prior-open.json"
+  echo '[]' > "$out/unverified-keys.json"
+fi
+
 # 2. Hunter: inspect diff + ALL invariant docs + full post-PR repository read-only.
 {
   cat "$here/hunter.md"
   printf '\n# Inputs\n'
+  printf -- '- Changed files: %s/files.txt\n' "$out"
   printf -- '- Diff: %s/pr.diff\n' "$out"
   printf -- '- Invariant documents in %s/invariants/: %s\n' "$out" "${all_docs[*]}"
   printf -- '- Post-PR repository: current working directory\n'
@@ -99,50 +172,131 @@ grep -qvE '^(docs/|\.github/)|\.md$' "$out/files.txt" || finish "clean" "no code
 
 run_agent hunter high "Read,Grep,Glob" 60 20 "$out/hunter.prompt.txt"
 
-cand_count="$(jq '.candidates | length' "$out/hunter.json")"
+hunter_count="$(jq '.candidates | length' "$out/hunter.json")"
+
+# 3. Build unified candidate list: Hunter findings + any un-rediscovered prior open findings.
+jq --slurpfile prior "$out/prior-open.json" '
+  def norm_file: gsub("^\\./+"; "");
+  def pair_key($inv; $file): ($inv + "\u0000" + ($file | norm_file));
+  ($prior[0] | map({ (pair_key(.invariant; .file)): { key: .key, body: .body } }) | add // {}) as $prior_by_pair
+  | (
+      [
+        .candidates[]
+        | (pair_key(.invariant; .file)) as $pk
+        | {
+            source: "hunter",
+            invariant: .invariant,
+            file: (.file | norm_file),
+            line: .line,
+            title: .title,
+            scenario: .scenario,
+            path: .path,
+            why_new: .why_new
+          }
+          + (if .open_fact then {open_fact: .open_fact} else {} end)
+          + (if $prior_by_pair[$pk] != null then {prior_key: $prior_by_pair[$pk].key, prior_finding: $prior_by_pair[$pk].body} else {} end)
+      ]
+    ) as $from_hunter
+  | ($from_hunter | map(.prior_key // empty)) as $matched_prior_keys
+  | (
+      [
+        $prior[0][]
+        | .key as $k
+        | select(($matched_prior_keys | index($k)) == null)
+        | {
+            source: "prior_open",
+            prior_key: .key,
+            invariant: .invariant,
+            file: (.file | norm_file),
+            prior_finding: .body
+          }
+      ]
+    ) as $from_prior
+  | ($from_hunter + $from_prior)
+  | to_entries
+  | map(.value + { index: .key })
+' "$out/hunter.json" > "$out/candidates.json"
+
+cand_count="$(jq 'length' "$out/candidates.json")"
+reverify_count="$(jq '[.[] | select(.source == "prior_open")] | length' "$out/candidates.json")"
 if [ "$cand_count" -eq 0 ]; then
   finish "clean"
 fi
 
-# 3. Skeptic: independent fresh session tries to disprove every candidate.
-jq '[.candidates | to_entries[] | {index: .key, invariant: .value.invariant, file: .value.file, line: .value.line, title: .value.title, scenario: .value.scenario, path: .value.path, why_new: .value.why_new} + (if .value.open_fact then {open_fact: .value.open_fact} else {} end)]' \
-  "$out/hunter.json" > "$out/candidates.json"
-
+# 4. Skeptic: independent fresh session verifies Hunter candidates and re-verifies prior open findings.
 {
   cat "$here/skeptic.md"
   printf '\n# Inputs\n'
   printf -- '- Candidates: %s/candidates.json\n' "$out"
+  printf -- '- Changed files: %s/files.txt\n' "$out"
   printf -- '- Diff: %s/pr.diff\n' "$out"
   printf -- '- Invariant documents in %s/invariants/: %s\n' "$out" "${all_docs[*]}"
   printf -- '- Post-PR repository: current working directory\n'
 } > "$out/skeptic.prompt.txt"
 
-run_agent skeptic high "Read,Grep,Glob" 45 15 "$out/skeptic.prompt.txt"
+skeptic_turns=45
+skeptic_minutes=15
+if [ "$cand_count" -gt 5 ]; then
+  skeptic_turns=$((45 + (cand_count - 5) * 6))
+  if [ "$skeptic_turns" -gt 90 ]; then skeptic_turns=90; fi
+  skeptic_minutes=20
+fi
+run_agent skeptic high "Read,Grep,Glob" "$skeptic_turns" "$skeptic_minutes" "$out/skeptic.prompt.txt"
 
 # Fail closed if Skeptic did not cover every candidate index 0..N-1 exactly once.
 jq -e --slurpfile c "$out/candidates.json" \
   '([.verdicts[].index] | sort) == [range($c[0] | length)]' "$out/skeptic.json" > /dev/null \
   || { echo "::error::Invariant review: skeptic verdicts do not cover each candidate exactly once." >&2; exit 1; }
 
-# Merge surviving verdicts with original invariant IDs.
-jq --slurpfile c "$out/candidates.json" '
+# Merge surviving verdicts with original invariant IDs and deterministic invariant doc line links.
+jq \
+  --arg inv_sha "$inv_sha" \
+  --slurpfile c "$out/candidates.json" \
+  --slurpfile inv_lines "$out/invariant-lines.json" \
+  --slurpfile unverified "$out/unverified-keys.json" \
+  --slurpfile inv_docs "$out/invariant-docs.json" '
+  def norm_file: gsub("^\\./+"; "");
+  def pair_key($inv; $file): ($inv + "\u0000" + ($file | norm_file));
   [
     .verdicts[]
     | select(.verdict == "violation" or .verdict == "doubt")
     | . as $v
     | ($c[0][$v.index]) as $cand
+    | ($inv_lines[0][$cand.invariant]) as $loc
+    | ($inv_docs[0][($cand.invariant | split("#")[0])]) as $fallback_file
     | {
         invariant: $cand.invariant,
+        invariant_file: ($loc.file // $fallback_file // null),
+        invariant_line: ($loc.line // null),
+        comment_key: ($cand.prior_key // null),
         verdict: $v.verdict,
         title: $v.title,
-        file: $v.file,
+        file: ($v.file | norm_file),
         line: $v.line,
         summary: $v.summary,
-        resolve: $v.resolve
+        open_question: (if $v.verdict == "doubt" then ($v.open_question // "") else "" end)
       }
   ]
+  | (map(select(.comment_key != null) | { (pair_key(.invariant; .file)): .comment_key }) | add // {}) as $key_by_pair
+  | map(
+      if .comment_key == null and $key_by_pair[pair_key(.invariant; .file)] != null then
+        . + { comment_key: $key_by_pair[pair_key(.invariant; .file)] }
+      else
+        .
+      end
+    )
+  | reduce .[] as $item (
+      { seen: {}, items: [] };
+      (($item.comment_key // "") + "\u0000" + $item.invariant + "\u0000" + $item.file + "\u0000" + ($item.line | tostring)) as $dk
+      | if .seen[$dk] then .
+        else { seen: (.seen + { ($dk): true }), items: (.items + [$item]) }
+        end
+    )
+  | .items
   | {
       status: (if length > 0 then "findings" else "clean" end),
+      inv_rev_sha: $inv_sha,
+      unverified_keys: $unverified[0],
       findings: .
     }
 ' "$out/skeptic.json" > "$out/findings.json"
@@ -150,5 +304,9 @@ jq --slurpfile c "$out/candidates.json" '
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
   final_status="$(jq -r '.status' "$out/findings.json")"
   final_count="$(jq '.findings | length' "$out/findings.json")"
-  echo "Invariant review: **$final_status** ($final_count surviving of $cand_count candidates)" >> "$GITHUB_STEP_SUMMARY"
+  if [ "$reverify_count" -gt 0 ]; then
+    echo "Invariant review: **$final_status** ($final_count surviving of $cand_count candidates: $hunter_count hunter, $reverify_count re-verified)" >> "$GITHUB_STEP_SUMMARY"
+  else
+    echo "Invariant review: **$final_status** ($final_count surviving of $cand_count candidates)" >> "$GITHUB_STEP_SUMMARY"
+  fi
 fi
