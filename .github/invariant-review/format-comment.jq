@@ -35,6 +35,13 @@ def finding_key:
   else [(.invariant | clean(64)), (.file | gsub("^\\./+"; "") | clean(200))] | tojson | @base64
   end;
 
+def decode_key_file($key):
+  (($key | try (@base64d | fromjson) catch null)
+    | if (type == "array" and length == 2 and (.[1] | type == "string")) then
+        (.[1] | gsub("^\\./+"; ""))
+      else null
+      end);
+
 def body_start: "<!-- INVARIANT_REVIEW_BODY_START -->";
 def body_end: "<!-- INVARIANT_REVIEW_BODY_END -->";
 
@@ -64,8 +71,11 @@ def render_open_comment($repo; $sha; $inv_sha; $first; $last; $key; $items):
       "<sub>Invariant review (advisory) · first flagged `" + $first + "`, still present `" + $last + "`</sub>"
     end
   ) as $meta
+  | ($items[0].file // "" | gsub("^\\./+"; "") | clean(200)) as $cur_file
+  | (decode_key_file($key)) as $key_file
+  | (if ($cur_file != "" and $key_file != null and $cur_file != $key_file) then " file=" + ($cur_file | @base64) else "" end) as $file_attr
   | "<!-- INVARIANT_REVIEW_SUMMARY -->\n"
-  + "<!-- INVARIANT_REVIEW_FINDING status=open key=" + $key + " first_sha=" + $first + " last_sha=" + $last + " -->\n"
+  + "<!-- INVARIANT_REVIEW_FINDING status=open key=" + $key + " first_sha=" + $first + " last_sha=" + $last + $file_attr + " -->\n"
   + body_start + "\n"
   + ($items | map(render_item($repo; $sha; $inv_sha)) | join("\n\n---\n\n")) + "\n"
   + body_end + "\n\n"
@@ -78,7 +88,7 @@ def render_summary($repo; $sha; $inv_sha; $short; $items):
 def parse_finding_marker($body):
   (
     $body
-    | capture("<!-- INVARIANT_REVIEW_FINDING status=(?<status>open|resolved) key=(?<key>[A-Za-z0-9+/=]+)(?: first_sha=(?<first_sha>[0-9a-fA-F]+))?(?: last_sha=(?<last_sha>[0-9a-fA-F]+))?(?: resolved_sha=(?<resolved_sha>[0-9a-fA-F]+))? -->")
+    | capture("<!-- INVARIANT_REVIEW_FINDING status=(?<status>open|resolved) key=(?<key>[A-Za-z0-9+/=]+)(?: first_sha=(?<first_sha>[0-9a-fA-F]+))?(?: last_sha=(?<last_sha>[0-9a-fA-F]+))?(?: resolved_sha=(?<resolved_sha>[0-9a-fA-F]+))?(?: file=(?<file>[A-Za-z0-9+/=]+))? -->")
   ) // null;
 
 def extract_body($body):

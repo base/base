@@ -136,19 +136,27 @@ if [ -n "$prior_comments" ] && [ -s "$prior_comments" ]; then
     [
       .[]
       | (.body // "" | gsub("\r"; "")) as $body
-      | ($body | capture("<!-- INVARIANT_REVIEW_FINDING status=(?<status>open|resolved) key=(?<key>[A-Za-z0-9+/=]+)(?: first_sha=[0-9a-fA-F]+)?(?: last_sha=[0-9a-fA-F]+)?(?: resolved_sha=[0-9a-fA-F]+)? -->") // null) as $m
+      | ($body | capture("<!-- INVARIANT_REVIEW_FINDING status=(?<status>open|resolved) key=(?<key>[A-Za-z0-9+/=]+)(?: first_sha=[0-9a-fA-F]+)?(?: last_sha=[0-9a-fA-F]+)?(?: resolved_sha=[0-9a-fA-F]+)?(?: file=(?<file>[A-Za-z0-9+/=]+))? -->") // null) as $m
       | select($m != null and $m.status == "open")
-      | (($m.key | @base64d | try fromjson catch null)) as $pair
+      | (($m.key | try (@base64d | fromjson) catch null)) as $pair
       | select(
           ($pair | type == "array" and length == 2)
           and ($pair[0] | type == "string" and test("^[a-z0-9-]+#[0-9]+$"))
           and ($pair[1] | type == "string" and test("^[A-Za-z0-9_./-]+$"))
         )
+      | (if ($m.file // "") != "" then ($m.file | try @base64d catch null) else null end) as $cur_raw
+      | (
+          if ($cur_raw | type == "string" and test("^[A-Za-z0-9_./-]+$") and (gsub("^\\./+"; "") | length > 0)) then
+            ($cur_raw | gsub("^\\./+"; ""))
+          else
+            ($pair[1] | gsub("^\\./+"; ""))
+          end
+        ) as $cur_file
       | {
           id: (.id // 0),
           key: $m.key,
           invariant: $pair[0],
-          file: ($pair[1] | gsub("^\\./+"; "")),
+          file: $cur_file,
           body: extract_body($body)
         }
     ]
@@ -256,6 +264,8 @@ jq \
   --slurpfile c "$out/candidates.json" \
   --slurpfile inv_lines "$out/invariant-lines.json" \
   --slurpfile inv_docs "$out/invariant-docs.json" '
+  def norm_file: gsub("^\\./+"; "");
+  def pair_key($inv; $file): ($inv + "\u0000" + ($file | norm_file));
   [
     .verdicts[]
     | select(.verdict == "violation" or .verdict == "doubt")
@@ -270,12 +280,27 @@ jq \
         comment_key: ($cand.prior_key // null),
         verdict: $v.verdict,
         title: $v.title,
-        file: $v.file,
+        file: ($v.file | norm_file),
         line: $v.line,
         summary: $v.summary,
         open_question: (if $v.verdict == "doubt" then ($v.open_question // "") else "" end)
       }
   ]
+  | (map(select(.comment_key != null) | { (pair_key(.invariant; .file)): .comment_key }) | add // {}) as $key_by_pair
+  | map(
+      if .comment_key == null and $key_by_pair[pair_key(.invariant; .file)] != null then
+        .comment_key = $key_by_pair[pair_key(.invariant; .file)]
+      else .
+      end
+    )
+  | reduce .[] as $item (
+      { seen: {}, items: [] };
+      ($item.invariant + "\u0000" + $item.file + "\u0000" + ($item.line | tostring)) as $dk
+      | if .seen[$dk] then .
+        else { seen: (.seen + { ($dk): true }), items: (.items + [$item]) }
+        end
+    )
+  | .items
   | {
       status: (if length > 0 then "findings" else "clean" end),
       inv_rev_sha: $inv_sha,

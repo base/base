@@ -273,6 +273,8 @@ pass=$((pass + 1))
 #     (c) Skeptic confirms fix -> genuine Resolved
 #     (d) Hunter rediscovers same (invariant, file) as prior open -> merged with prior_finding attached (no dup)
 #     (e) Clean PR with 0 Hunter candidates & 0 prior open comments -> Skeptic NOT called
+#     (f) Moved finding preserves stable comment_key across subsequent pushes (Hunter rediscovery + resolution)
+#     (g) Simultaneous move + Hunter discovery on the same push reconciles to 1 finding on the original comment
 mkdir -p "$repo_dir/src"
 echo "fn send() {}" > "$repo_dir/src/service.rs"
 git -C "$repo_dir" add src/service.rs
@@ -357,7 +359,9 @@ assert_eq "17d single merged candidate" "$(jq 'length' "$tmp/out-17d/candidates.
 assert_eq "17d source hunter" "$(jq -r '.[0].source' "$tmp/out-17d/candidates.json")" "hunter"
 assert_contains "17d attaches prior_finding" "$(jq -r '.[0].prior_finding' "$tmp/out-17d/candidates.json")" "Concurrent nonce reset"
 
-# 17f: Skeptic re-confirms prior_open finding at a DIFFERENT post-PR file -> preserves comment_key (refreshes in place, no false Resolved)
+# 17f: Skeptic re-confirms prior_open finding at a DIFFERENT post-PR file -> preserves comment_key,
+#      tracks current file metadata in the marker, merges Hunter rediscovery on the next push (no dup),
+#      and resolves cleanly when later fixed.
 cat > "$tmp/skeptic-moved.json" <<'EOF'
 {"subtype":"success","is_error":false,"structured_output":{"verdicts":[{"index":0,"verdict":"violation","reason":"Confirmed after move","title":"Concurrent nonce reset","file":"src/bond.rs","line":42,"summary":"Moved to bond.rs but still shares NonceState.","open_question":""}]}}
 EOF
@@ -370,8 +374,59 @@ plan_f="$(run_plan "$sha4" "$(cat "$tmp/out-17f/findings.json")" "$(cat "$tmp/pr
 assert_eq "17f no duplicate create" "$(jq '.create | length' <<< "$plan_f")" "0"
 assert_eq "17f refreshes original comment" "$(jq '.patch | length' <<< "$plan_f")" "1"
 assert_eq "17f same comment id" "$(jq '.patch[0].id' <<< "$plan_f")" "9001"
-assert_contains "17f stays open" "$(jq -r '.patch[0].body' <<< "$plan_f")" "status=open "
-assert_contains "17f updates code link to moved file" "$(jq -r '.patch[0].body' <<< "$plan_f")" "/blob/$sha4/src/bond.rs#L42"
+moved_comment_f="$(jq -r '.patch[0].body' <<< "$plan_f")"
+assert_contains "17f stays open" "$moved_comment_f" "status=open "
+assert_contains "17f records current file metadata" "$moved_comment_f" "file=c3JjL2JvbmQucnM= -->"
+assert_contains "17f updates code link to moved file" "$moved_comment_f" "/blob/$sha4/src/bond.rs#L42"
+
+# Next push after move: Hunter rediscovers the bug at src/bond.rs -> merges with comment 9001 (0 dups)
+jq -n --arg b "$moved_comment_f" '[{id: 9001, body: $b}]' > "$tmp/prior-open-9001-moved.json"
+cat > "$tmp/hunter-moved.json" <<'EOF'
+{"subtype":"success","is_error":false,"structured_output":{"candidates":[{"invariant":"tx-manager#2","kind":"violation","file":"src/bond.rs","line":42,"title":"Concurrent nonce reset","scenario":"Two sends race","path":["src/bond.rs:42"],"why_new":"PR adds concurrency"}],"notes":""}}
+EOF
+: > "$tmp/calls-f2.log"
+(cd "$repo_dir" && CLAUDE_BIN="$mock_claude" MOCK_CALLS_LOG="$tmp/calls-f2.log" \
+  MOCK_HUNTER_OUT="$tmp/hunter-moved.json" MOCK_SKEPTIC_OUT="$tmp/skeptic-moved.json" \
+  PRIOR_COMMENTS_JSON="$tmp/prior-open-9001-moved.json" \
+  "$review_sh" "$base_docs" "$head_code" "$tmp/out-17f2")
+assert_eq "17f next push single merged candidate" "$(jq 'length' "$tmp/out-17f2/candidates.json")" "1"
+assert_eq "17f next push source hunter" "$(jq -r '.[0].source' "$tmp/out-17f2/candidates.json")" "hunter"
+assert_eq "17f next push file is moved path" "$(jq -r '.[0].file' "$tmp/out-17f2/candidates.json")" "src/bond.rs"
+plan_f2="$(run_plan "$sha5" "$(cat "$tmp/out-17f2/findings.json")" "$(cat "$tmp/prior-open-9001-moved.json")")"
+assert_eq "17f next push no duplicate create" "$(jq '.create | length' <<< "$plan_f2")" "0"
+assert_eq "17f next push refreshes comment 9001" "$(jq '.patch | length' <<< "$plan_f2")" "1"
+assert_eq "17f next push same comment id" "$(jq '.patch[0].id' <<< "$plan_f2")" "9001"
+moved_comment_f2="$(jq -r '.patch[0].body' <<< "$plan_f2")"
+assert_contains "17f next push keeps first_sha and file" "$moved_comment_f2" "first_sha=111111111111 last_sha=555555555555 file=c3JjL2JvbmQucnM= -->"
+
+# Subsequent push fixes the moved finding -> comment 9001 resolves cleanly (not treated as legacy)
+jq -n --arg b "$moved_comment_f2" '[{id: 9001, body: $b}]' > "$tmp/prior-open-9001-moved2.json"
+: > "$tmp/calls-f3.log"
+(cd "$repo_dir" && CLAUDE_BIN="$mock_claude" MOCK_CALLS_LOG="$tmp/calls-f3.log" \
+  MOCK_HUNTER_OUT="$tmp/hunter-empty.json" MOCK_SKEPTIC_OUT="$tmp/skeptic-reject.json" \
+  PRIOR_COMMENTS_JSON="$tmp/prior-open-9001-moved2.json" \
+  "$review_sh" "$base_docs" "$head_code" "$tmp/out-17f3")
+assert_eq "17f resolve re-verifies moved path" "$(jq -r '.[0].file' "$tmp/out-17f3/candidates.json")" "src/bond.rs"
+plan_f3="$(run_plan "$sha6" "$(cat "$tmp/out-17f3/findings.json")" "$(cat "$tmp/prior-open-9001-moved2.json")")"
+assert_eq "17f resolve creates nothing" "$(jq '.create | length' <<< "$plan_f3")" "0"
+assert_eq "17f resolve patches comment 9001" "$(jq '.patch | length' <<< "$plan_f3")" "1"
+assert_contains "17f resolves cleanly" "$(jq -r '.patch[0].body' <<< "$plan_f3")" "**Resolved (\`666666666666\`)** — no longer triggered (first flagged \`111111111111\`, last seen \`555555555555\`)."
+
+# 17g: Same push moves finding to src/bond.rs AND Hunter discovers it there -> reconciles to 1 finding on comment 9001
+cat > "$tmp/skeptic-both-moved.json" <<'EOF'
+{"subtype":"success","is_error":false,"structured_output":{"verdicts":[{"index":0,"verdict":"violation","reason":"Confirmed by Hunter","title":"Concurrent nonce reset","file":"src/bond.rs","line":42,"summary":"Moved to bond.rs and still shares NonceState.","open_question":""},{"index":1,"verdict":"violation","reason":"Prior finding moved here","title":"Concurrent nonce reset","file":"src/bond.rs","line":42,"summary":"Moved to bond.rs and still shares NonceState.","open_question":""}]}}
+EOF
+: > "$tmp/calls-g.log"
+(cd "$repo_dir" && CLAUDE_BIN="$mock_claude" MOCK_CALLS_LOG="$tmp/calls-g.log" \
+  MOCK_HUNTER_OUT="$tmp/hunter-moved.json" MOCK_SKEPTIC_OUT="$tmp/skeptic-both-moved.json" \
+  PRIOR_COMMENTS_JSON="$tmp/prior-open-9001.json" \
+  "$review_sh" "$base_docs" "$head_code" "$tmp/out-17g")
+assert_eq "17g reconciles to 1 finding" "$(jq '.findings | length' "$tmp/out-17g/findings.json")" "1"
+plan_g="$(run_plan "$sha4" "$(cat "$tmp/out-17g/findings.json")" "$(cat "$tmp/prior-open-9001.json")")"
+assert_eq "17g no duplicate create" "$(jq '.create | length' <<< "$plan_g")" "0"
+assert_eq "17g refreshes comment 9001" "$(jq '.patch | length' <<< "$plan_g")" "1"
+assert_eq "17g same comment id" "$(jq '.patch[0].id' <<< "$plan_g")" "9001"
+assert_contains "17g records moved file metadata" "$(jq -r '.patch[0].body' <<< "$plan_g")" "file=c3JjL2JvbmQucnM= -->"
 
 # 17e: Clean PR with 0 Hunter candidates & 0 prior open comments -> Skeptic NOT invoked
 : > "$tmp/calls-e.log"
