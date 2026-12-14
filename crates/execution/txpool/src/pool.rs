@@ -1,12 +1,7 @@
 //! Base transaction-pool wrapper that combines the reth protocol pool with a
 //! Base transaction 2D nonce sidecar and a separate validity pool.
 
-use std::{
-    collections::{HashMap, VecDeque},
-    fmt,
-    sync::Arc,
-    time::Instant,
-};
+use std::{collections::HashMap, fmt, sync::Arc, time::Instant};
 
 use alloy_eips::{
     BlockNumHash,
@@ -1348,7 +1343,8 @@ where
                 state_nonce,
                 ..
             } => {
-                let validated = Self::validated_pool_transaction(transaction, origin, propagate);
+                let mut validated =
+                    Self::validated_pool_transaction(transaction, origin, propagate);
                 let hash = *validated.hash();
                 let Some(lane_store) = self.lane_store(store) else {
                     return Err(PoolError::other(
@@ -1373,6 +1369,10 @@ where
                 let sender = validated.sender();
                 // Keep the lock order consistent everywhere: pool before listeners.
                 let mut pool = lane_store.pool.write();
+                // Stamp under the store lock, as reth does: a build reads bridged
+                // descendants by `timestamp <= snapshot_at`, and that cutoff only
+                // excludes later insertions if stamping and insertion are atomic.
+                validated.timestamp = Instant::now();
                 let mut listeners = lane_store.listeners.write();
                 let mut outcome = match pool.insert_validated_at(validated, cursor) {
                     Ok(outcome) => outcome,
@@ -1636,16 +1636,29 @@ where
         // not know is ahead of state. Only reth's snapshot is taken separately,
         // and a stale one leaves a validity head waiting, never released early.
         // The bookkeeping comes from the validity pool's incremental indexes,
-        // so this costs the lanes that straddle stores, not the pool sizes.
-        let (sidecar, validity, anchors, bridged) = {
+        // so this costs the lanes that straddle stores, not the pool sizes:
+        // bridged runs are read member by member as the merge reaches them.
+        let (sidecar, validity, anchors, bridged_next, snapshot_at) = {
             let sidecar = self.sidecar.pool.read();
             let validity = self.validity.pool.read();
             (
                 sidecar.best_transactions(self.ordering.clone(), base_fee, false),
                 validity.best_transactions(self.ordering.clone(), base_fee, skip_dormant),
                 validity.lanes_ahead_of_state().clone(),
-                self.bridged_descendants(&sidecar, &validity),
+                validity.shared_lanes_pending_end().collect(),
+                Instant::now(),
             )
+        };
+        // A member admitted after the snapshot waits for the next build, as in every store.
+        let (protocol_pool, sidecar_store) = (self.protocol_pool.clone(), self.sidecar.clone());
+        let read = move |lane_id: LaneId, nonce| {
+            let (sender, nonce_key) = lane_id;
+            if nonce_key.is_zero() {
+                protocol_pool.get_transaction_by_sender_and_nonce(sender, nonce)
+            } else {
+                sidecar_store.pool.read().lane_transaction(&lane_id, nonce)
+            }
+            .filter(|transaction| transaction.timestamp <= snapshot_at)
         };
         // Reth hands back a boxed iterator of a private type, so it is boxed
         // once more as a `MergeSource`: one allocation per build.
@@ -1658,29 +1671,7 @@ where
             base_fee,
         )
         .with_external_anchors(anchors)
-        .with_bridged_descendants(bridged)
-    }
-
-    /// For each validity lane that shares its nonce space with a standard
-    /// store, the consecutive run that store holds from where the validity
-    /// lane's pending run ends. The store queues those transactions behind the
-    /// gap the validity run fills, so only the merge can release them, after
-    /// that run.
-    fn bridged_descendants(
-        &self,
-        sidecar: &TwoDNoncePool<T>,
-        validity: &TwoDNoncePool<T>,
-    ) -> BridgedDescendants<T> {
-        let mut bridged = BridgedDescendants::default();
-        for (lane_id, end) in validity.shared_lanes_pending_end() {
-            let run: VecDeque<_> = (end..)
-                .map_while(|nonce| self.standard_transaction(sidecar, lane_id, nonce))
-                .collect();
-            if !run.is_empty() {
-                bridged.insert(lane_id, run);
-            }
-        }
-        bridged
+        .with_bridged_descendants(BridgedDescendants { next: bridged_next, read: Box::new(read) })
     }
 
     /// Wakes the dormant transactions a commit of build `build` that wrote
@@ -7072,6 +7063,122 @@ mod tests {
         let validity3 = add(&pool, validity_1559(&signer, 3, 1_000)).await;
         assert!(is_queued(&pool, validity3) && is_queued(&pool, standard4));
         assert_eq!(best_hashes(&pool), vec![unrelated]);
+    }
+
+    /// A build reads a bridged run only as far as it yields: creating the
+    /// iterator holds none of the run, and a descendant admitted mid-build
+    /// waits for the next build.
+    #[tokio::test]
+    async fn best_transactions_snapshot_does_not_hold_unreached_bridged_runs() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let validity0 = add(&pool, validity_1559(&signer, 0, 1_000)).await;
+        let mut run = Vec::new();
+        for nonce in 1..=8 {
+            run.push(add(&pool, signed_1559(&signer, nonce)).await);
+        }
+        let queued: Vec<_> = run.iter().map(|hash| pool.get(hash).expect("queued")).collect();
+        let held = |queued: &[Arc<ValidPoolTransaction<_>>]| {
+            queued.iter().map(Arc::strong_count).collect::<Vec<_>>()
+        };
+        let before = held(&queued);
+
+        let mut best = pool.best_transactions();
+        assert_eq!(held(&queued), before, "the snapshot holds none of the queued run");
+
+        let late = add(&pool, signed_1559(&signer, 9)).await;
+        let yielded: Vec<_> =
+            std::iter::from_fn(|| best.next()).map(|transaction| *transaction.hash()).collect();
+        assert_eq!(
+            yielded,
+            std::iter::once(validity0).chain(run.iter().copied()).collect::<Vec<_>>()
+        );
+        assert!(!yielded.contains(&late), "a mid-build arrival waits for the next build");
+        assert!(best_hashes(&pool).contains(&late));
+    }
+
+    /// Replaces the unread `run[1]` with `replacement` after a build snapshots, then drains it:
+    /// the build stops at the replaced slot without skipping to `run[2]`, and the next build
+    /// yields the replacement and the rest of the run in nonce order.
+    async fn assert_mid_build_replacement_waits(
+        pool: &IntegrationPool,
+        head: TxHash,
+        run: [TxHash; 3],
+        replacement: BasePooledTransaction,
+    ) {
+        let mut best = pool.best_transactions();
+        let replacement = add(pool, replacement).await;
+        assert_gone(pool, run[1]);
+        let yielded: Vec<_> =
+            std::iter::from_fn(|| best.next()).map(|transaction| *transaction.hash()).collect();
+        assert_eq!(yielded, vec![head, run[0]]);
+        assert_eq!(best_hashes(pool), vec![head, run[0], replacement, run[2]]);
+    }
+
+    #[tokio::test]
+    async fn a_protocol_member_replaced_mid_build_waits_for_the_next_build() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let head = add(&pool, validity_1559(&signer, 0, 1_000)).await;
+        let mut run = [TxHash::ZERO; 3];
+        for (index, nonce) in (1..=3).enumerate() {
+            run[index] = add(&pool, signed_1559_with_fees(&signer, nonce, 1_000, 100)).await;
+        }
+        let replacement = signed_1559_with_fees(&signer, 2, 2_000, 200);
+        assert_mid_build_replacement_waits(&pool, head, run, replacement).await;
+    }
+
+    #[tokio::test]
+    async fn a_sidecar_member_replaced_mid_build_waits_for_the_next_build() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let channel = U256::from(3);
+        let head = add(&pool, validity_base_tx(&signer, channel, 0, 1_000)).await;
+        let mut run = [TxHash::ZERO; 3];
+        for (index, nonce) in (1..=3).enumerate() {
+            run[index] = add(&pool, self_paid_eoa_base_tx(&signer, channel, nonce, 0, 1_000)).await;
+        }
+        let replacement = self_paid_eoa_base_tx(&signer, channel, 2, 0, 2_000);
+        assert_mid_build_replacement_waits(&pool, head, run, replacement).await;
+    }
+
+    /// A sidecar admission racing a build's snapshot: holding the validity pool pauses the
+    /// admission inside its cross-store lookup, after validation, and the build after it has
+    /// taken the sidecar guard, so the build snapshots before the newcomer is inserted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_sidecar_member_admitted_while_a_build_snapshots_waits_for_the_next_build() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let channel = U256::from(3);
+        let head = add(&pool, validity_base_tx(&signer, channel, 0, 1_000)).await;
+        let member = add(&pool, self_paid_eoa_base_tx(&signer, channel, 1, 0, 1_000)).await;
+        let late = self_paid_eoa_base_tx(&signer, channel, 2, 0, 1_000);
+        let late_hash = *late.hash();
+
+        let validity = pool.validity.pool.write();
+        let admission = tokio::spawn({
+            let pool = pool.clone();
+            async move { add(&pool, late).await }
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        let (drain, drain_signal) = std::sync::mpsc::channel::<()>();
+        let build = std::thread::spawn({
+            let pool = pool.clone();
+            move || {
+                let mut best = pool.best_transactions();
+                drain_signal.recv().unwrap();
+                std::iter::from_fn(|| best.next())
+                    .map(|transaction| *transaction.hash())
+                    .collect::<Vec<_>>()
+            }
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        drop(validity);
+        admission.await.unwrap();
+        drain.send(()).unwrap();
+
+        assert_eq!(build.join().unwrap(), vec![head, member]);
+        assert_eq!(best_hashes(&pool), vec![head, member, late_hash]);
     }
 
     /// The reviewer's second case: a waiting validity head must not starve

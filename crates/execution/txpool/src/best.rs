@@ -41,10 +41,24 @@ impl<T: BasePooledTx> MergeSource<T>
 type BoxedBest<T> = Box<dyn MergeSource<T>>;
 
 /// Standard transactions a standard store holds queued directly behind a
-/// validity lane's pending run, per lane and in nonce order. Their store never
-/// yields them (it sees a nonce gap), so the merge releases them itself once
-/// the validity run in front has been yielded.
-pub(crate) type BridgedDescendants<T> = HashMap<LaneId, VecDeque<Arc<ValidPoolTransaction<T>>>>;
+/// validity lane's pending run. Their store never yields them (it sees a nonce
+/// gap), so the merge releases them itself once the slot before each has been
+/// yielded. Only where each run starts is snapshotted: a member is read when the
+/// slot before it is yielded, so a run whose predecessor never is costs nothing.
+pub(crate) struct BridgedDescendants<T: BasePooledTx> {
+    /// Per lane, the nonce of the next member to read.
+    pub(crate) next: HashMap<LaneId, u64>,
+    /// Reads the member at a lane's nonce, if its store held it at the snapshot.
+    pub(crate) read: Box<dyn Fn(LaneId, u64) -> LaneMember<T> + Send>,
+}
+
+pub(crate) type LaneMember<T> = Option<Arc<ValidPoolTransaction<T>>>;
+
+impl<T: BasePooledTx> Default for BridgedDescendants<T> {
+    fn default() -> Self {
+        Self { next: HashMap::default(), read: Box::new(|_, _| None) }
+    }
+}
 
 /// A buffered transaction with its priority, computed once when it was buffered.
 struct Head<T: BasePooledTx, P: Ord + Clone> {
@@ -84,10 +98,6 @@ impl<T: BasePooledTx, P: Ord + Clone> Default for HeldLanes<T, P> {
 }
 
 impl<T: BasePooledTx, P: Ord + Clone> HeldLanes<T, P> {
-    const fn from_lanes(lanes: HashMap<LaneId, VecDeque<Arc<ValidPoolTransaction<T>>>>) -> Self {
-        Self { lanes, ready: BinaryHeap::new() }
-    }
-
     fn holds(&self, lane_id: &LaneId) -> bool {
         self.lanes.contains_key(lane_id)
     }
@@ -189,6 +199,8 @@ where
     /// cross-store predecessor was yielded.
     deferred: HeldLanes<T, O::PriorityValue>,
     /// Queued standard transactions behind validity runs; see [`BridgedDescendants`].
+    bridged_runs: BridgedDescendants<T>,
+    /// Bridged members read and waiting for the slot before them to be yielded.
     bridged: HeldLanes<T, O::PriorityValue>,
     /// The latest nonce yielded in each lane that straddles stores. A lane
     /// yields in nonce order, so this one slot says which successor is next;
@@ -218,6 +230,7 @@ where
             base_fee,
             external_anchors: HashMap::default(),
             deferred: HeldLanes::default(),
+            bridged_runs: BridgedDescendants::default(),
             bridged: HeldLanes::default(),
             yielded: HashMap::default(),
             invalid_lanes: HashSet::default(),
@@ -235,7 +248,7 @@ where
     /// Registers queued standard transactions sitting right behind validity
     /// runs, to be yielded once the run in front of them has been.
     pub(crate) fn with_bridged_descendants(mut self, bridged: BridgedDescendants<T>) -> Self {
-        self.bridged = HeldLanes::from_lanes(bridged);
+        self.bridged_runs = bridged;
         self
     }
 
@@ -272,7 +285,7 @@ where
 
     /// Whether a lane's bookkeeping crosses stores, i.e. yields in it must be remembered.
     fn straddles(&self, lane_id: &LaneId) -> bool {
-        self.external_anchors.contains_key(lane_id) || self.bridged.holds(lane_id)
+        self.external_anchors.contains_key(lane_id) || self.bridged_runs.next.contains_key(lane_id)
     }
 
     /// Whether the validity transaction may be offered as soon as its iterator
@@ -316,11 +329,25 @@ where
         if self.straddles(&lane_id) {
             self.yielded.insert(lane_id, nonce);
         }
+        self.read_bridged(lane_id, nonce);
         let priority_of = |transaction: &Arc<ValidPoolTransaction<T>>| {
             BestTransactionPriority::new(&self.ordering, transaction, self.base_fee)
         };
         self.deferred.release_after(lane_id, nonce, priority_of);
         self.bridged.release_after(lane_id, nonce, priority_of);
+    }
+
+    /// Reads the bridged member right after the yielded `nonce`, if its lane
+    /// has one there.
+    fn read_bridged(&mut self, lane_id: LaneId, nonce: u64) {
+        let Some(next) = self.bridged_runs.next.get_mut(&lane_id) else { return };
+        if Some(*next) != nonce.checked_add(1) {
+            return;
+        }
+        if let Some(transaction) = (self.bridged_runs.read)(lane_id, *next) {
+            *next = next.saturating_add(1);
+            self.bridged.push(lane_id, transaction);
+        }
     }
 
     fn pop_best(&mut self) -> Option<Arc<ValidPoolTransaction<T>>> {
@@ -439,7 +466,10 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::VecDeque, time::Instant};
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        time::Instant,
+    };
 
     use alloy_consensus::{Transaction, transaction::Recovered};
     use alloy_eips::eip2718::Encodable2718;
@@ -693,6 +723,27 @@ mod tests {
         }]
     }
 
+    /// Bridged runs on nonce key zero served from `members`, given in nonce
+    /// order per lane, counting every read in `reads`.
+    fn bridged_runs(
+        members: Vec<Arc<ValidPoolTransaction<BasePooledTransaction>>>,
+        reads: &Arc<AtomicUsize>,
+    ) -> BridgedDescendants<BasePooledTransaction> {
+        let mut next = HashMap::default();
+        let mut slots: HashMap<_, _> = HashMap::default();
+        for member in members {
+            let lane_id = (member.sender(), U256::ZERO);
+            next.entry(lane_id).or_insert_with(|| member.nonce());
+            slots.insert((lane_id, member.nonce()), member);
+        }
+        let reads = Arc::clone(reads);
+        let read = move |lane_id, nonce| {
+            reads.fetch_add(1, Ordering::Relaxed);
+            slots.get(&(lane_id, nonce)).cloned()
+        };
+        BridgedDescendants { next, read: Box::new(read) }
+    }
+
     #[test]
     fn merges_every_store_by_priority() {
         let protocol = valid_pool_transaction(signed_tx(&signer(), U256::ZERO, 0, 100, 100));
@@ -852,7 +903,6 @@ mod tests {
     #[test]
     fn bridged_standard_descendants_follow_the_validity_run_they_wait_for() {
         let signer = signer();
-        let lane = (signer.address(), U256::ZERO);
         let validity = valid_pool_transaction(
             signed_tx(&signer, U256::ZERO, 0, 1, 1_000)
                 .with_validity_predicates(resting_predicates()),
@@ -871,10 +921,7 @@ mod tests {
                 BaseOrdering::coinbase_tip(),
                 0,
             )
-            .with_bridged_descendants(HashMap::from_iter([(
-                lane,
-                descendants.iter().cloned().collect::<VecDeque<_>>(),
-            )]))
+            .with_bridged_descendants(bridged_runs(descendants.clone(), &Arc::default()))
         };
 
         let order: Vec<_> =
@@ -889,6 +936,50 @@ mod tests {
         let head = merged.next().expect("validity head");
         merged.mark_invalid(&head, InvalidPoolTransactionError::Underpriced);
         assert_eq!(merged.count(), 0);
+    }
+
+    #[test]
+    fn a_bridged_run_is_read_only_as_far_as_the_merge_reaches() {
+        const BASE_FEE: u64 = 100;
+        let signer = signer();
+        let validity = valid_pool_transaction(
+            signed_tx(&signer, U256::ZERO, 0, 1, 1_000)
+                .with_validity_predicates(resting_predicates()),
+        );
+        // A deep run queued behind the validity head, priced below the base fee.
+        let run: Vec<_> = (1..=100)
+            .map(|nonce| valid_pool_transaction(signed_tx(&signer, U256::ZERO, nonce, 1, 50)))
+            .collect();
+        let build = |validity: Vec<_>, reads: &Arc<AtomicUsize>| {
+            MergeBestTransactions::new(
+                Box::new(StaticBestTransactions::new(Vec::new())),
+                Box::new(StaticBestTransactions::new(Vec::new())),
+                Box::new(StaticBestTransactions::new(validity)),
+                BaseOrdering::coinbase_tip(),
+                BASE_FEE,
+            )
+            .with_bridged_descendants(bridged_runs(run.clone(), reads))
+        };
+
+        // A head that is never yielded reads none of the run.
+        let reads = Arc::default();
+        assert_eq!(build(Vec::new(), &reads).count(), 0);
+        assert_eq!(reads.load(Ordering::Relaxed), 0);
+
+        // A yielded head the builder rejects reads only the member behind it.
+        let reads = Arc::default();
+        let mut merged = build(vec![Arc::clone(&validity)], &reads);
+        let head = merged.next().expect("validity head");
+        merged.mark_invalid(&head, InvalidPoolTransactionError::Underpriced);
+        assert_eq!(merged.count(), 0);
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+
+        // An underpriced first member drops the run after reading only itself.
+        let reads = Arc::default();
+        let yielded: Vec<_> =
+            build(vec![Arc::clone(&validity)], &reads).map(|tx| *tx.hash()).collect();
+        assert_eq!(yielded, vec![*validity.hash()]);
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -1036,10 +1127,7 @@ mod tests {
             *standard_c.hash(),
             *child_a.hash(),
         ];
-        let bridged = BridgedDescendants::from_iter([
-            ((a.address(), U256::ZERO), VecDeque::from([child_a])),
-            ((b.address(), U256::ZERO), VecDeque::from([child_b])),
-        ]);
+        let bridged = bridged_runs(vec![child_a, child_b], &Arc::default());
 
         let merged = MergeBestTransactions::new(
             Box::new(StaticBestTransactions::new(vec![standard_c])),
