@@ -376,7 +376,14 @@ impl<C: Clock> BondManager<C> {
     ) -> Result<u64, ChallengeSubmitError> {
         let calldata = encode_resolve_calldata();
         info!(game = %game_address, "submitting resolve transaction");
-        match submitter.send_bond_tx(game_address, game_address, calldata).await {
+        let result = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                Err(ChallengeSubmitError::TxManager(TxManagerError::ChannelClosed))
+            }
+            result = submitter.send_bond_tx(game_address, game_address, calldata) => result,
+        };
+        match result {
             Ok(tx_hash) => {
                 let confirmed_at = self.clock.wall_clock_unix_secs();
                 info!(game = %game_address, tx_hash = %tx_hash, "resolve transaction confirmed");
@@ -503,11 +510,20 @@ impl<C: Clock> BondManager<C> {
         submitter: &ChallengeSubmitter<T>,
         cancel: &CancellationToken,
     ) -> Result<(), ChallengeSubmitError> {
+        if cancel.is_cancelled() {
+            return Err(ChallengeSubmitError::TxManager(TxManagerError::ChannelClosed));
+        }
         let calldata = encode_claim_credit_calldata();
         ChallengerMetrics::claim_credit_tx_submitted_total().increment(1);
         info!(game = %game_address, step, "submitting claimCredit transaction");
 
-        let result = submitter.send_bond_tx(game_address, game_address, calldata).await;
+        let result = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                Err(ChallengeSubmitError::TxManager(TxManagerError::ChannelClosed))
+            }
+            result = submitter.send_bond_tx(game_address, game_address, calldata) => result,
+        };
         match &result {
             Ok(tx_hash) => {
                 info!(game = %game_address, tx_hash = %tx_hash, step, "claimCredit transaction confirmed");
@@ -1297,5 +1313,97 @@ mod tests {
 
         assert!(cancel.is_cancelled());
         assert!(tx_manager.recorded_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancel_aborts_in_flight_bond_tx_and_releases_submitter_lock_for_dispute() {
+        #[derive(Debug, Clone)]
+        struct BondOnlyBlockingTxManager {
+            bond_game: Address,
+            dispute_tx_hash: B256,
+            bond_started: Arc<tokio::sync::Notify>,
+        }
+
+        impl TxManager for BondOnlyBlockingTxManager {
+            async fn send(
+                &self,
+                candidate: base_tx_manager::TxCandidate,
+            ) -> base_tx_manager::SendResponse {
+                if candidate.to == Some(self.bond_game) {
+                    self.bond_started.notify_one();
+                    std::future::pending::<()>().await;
+                }
+                Ok(receipt_with_status(true, self.dispute_tx_hash))
+            }
+
+            async fn send_async(
+                &self,
+                _candidate: base_tx_manager::TxCandidate,
+            ) -> base_tx_manager::SendHandle {
+                unimplemented!("not needed for these tests")
+            }
+
+            fn sender_address(&self) -> Address {
+                Address::ZERO
+            }
+        }
+
+        let claim_addr = claim_addr();
+        let bond_game = factory_game(0, 0).proxy;
+        let dispute_game = Address::repeat_byte(0xAA);
+        let dispute_tx_hash = B256::repeat_byte(0x42);
+
+        let verifier = verifier(game_state(Address::repeat_byte(0xDD), claim_addr, 0, false));
+        let factory = Arc::new(MockDisputeGameFactory::new(vec![factory_game(0, 0)]));
+        let mgr = BondManager::new(
+            BondManagerConfig {
+                claim_addresses: vec![claim_addr],
+                l1_rpc_url: "http://localhost:8545".parse().unwrap(),
+                lookback: 1000,
+                discovery_interval: TEST_DISCOVERY_INTERVAL,
+                metrics_enabled: false,
+            },
+            factory,
+            Arc::new(MockL2Provider::default()),
+            fixed_clock(2_000_000_000),
+        );
+
+        let bond_started = Arc::new(tokio::sync::Notify::new());
+        let submitter = ChallengeSubmitter::new(BondOnlyBlockingTxManager {
+            bond_game,
+            dispute_tx_hash,
+            bond_started: Arc::clone(&bond_started),
+        });
+        let cancel = CancellationToken::new();
+
+        let bond_handle = tokio::spawn(mgr.run(
+            verifier as Arc<dyn AggregateVerifierClient>,
+            submitter.clone(),
+            cancel.clone(),
+        ));
+
+        // BondManager now holds ChallengeSubmitter's send_lock inside send_bond_tx().
+        bond_started.notified().await;
+
+        let dispute_submitter = submitter.clone();
+        let dispute_handle = tokio::spawn(async move {
+            dispute_submitter
+                .submit_dispute(
+                    dispute_game,
+                    alloy_primitives::Bytes::from_static(&[0x01]),
+                    0,
+                    B256::ZERO,
+                    crate::DisputeIntent::Challenge,
+                )
+                .await
+        });
+
+        // Cancel shutdown without closing tx_manager: BondManager must abort its stuck
+        // bond tx and release send_lock so Driver's in-flight dispute drains cleanly.
+        cancel.cancel();
+
+        bond_handle.await.unwrap();
+        let submitted_hash = dispute_handle.await.unwrap().unwrap();
+        assert_eq!(submitted_hash, dispute_tx_hash);
     }
 }

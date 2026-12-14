@@ -245,31 +245,18 @@ impl ChallengerService {
     {
         // Drop guard ensures child tasks are cancelled even if the driver future panics.
         let cancel_guard = cancel.clone().drop_guard();
-        let mut close_tx_manager = Some(close_tx_manager);
-        let mut close_once = || {
-            if let Some(close) = close_tx_manager.take() {
-                close();
-            }
-        };
         tokio::pin!(driver);
 
-        let mut shutdown_closed = false;
-        let bond_exit = loop {
+        let bond_exit = if let Some(handle) = bond_handle.as_mut() {
             tokio::select! {
-                () = &mut driver => break None,
-                () = cancel.cancelled(), if !shutdown_closed => {
-                    shutdown_closed = true;
-                    ready.store(false, Ordering::SeqCst);
-                    close_once();
-                }
-                result = async { bond_handle.as_mut().expect("guarded").await }, if bond_handle.is_some() => {
+                () = &mut driver => None,
+                result = handle => {
                     bond_handle = None;
                     let unexpected = !cancel.is_cancelled();
                     if unexpected {
                         ready.store(false, Ordering::SeqCst);
                         cancel.cancel();
                     }
-                    close_once();
                     let err = match result {
                         Ok(()) if unexpected => {
                             Some(eyre::eyre!("bond manager task exited unexpectedly"))
@@ -281,15 +268,18 @@ impl ChallengerService {
                         warn!(error = %err, "Bond manager stopped unexpectedly, shutting down...");
                     }
                     driver.await;
-                    break err;
+                    err
                 }
             }
+        } else {
+            driver.await;
+            None
         };
         drop(cancel_guard);
 
         info!("Driver stopped, shutting down...");
         ready.store(false, Ordering::SeqCst);
-        close_once();
+        close_tx_manager();
 
         let bond_shutdown_err = if let Some(handle) = bond_handle {
             match handle.await {
@@ -441,25 +431,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shutdown_closes_tx_manager_while_driver_is_running() {
+    async fn shutdown_drains_driver_before_closing_tx_manager() {
         let cancel = CancellationToken::new();
         let ready = AtomicBool::new(true);
-        let tx_closed = Arc::new(tokio::sync::Notify::new());
-        let tx_closed_flag = Arc::new(AtomicBool::new(false));
+        let tx_closed = Arc::new(AtomicBool::new(false));
+        let bond_exited = Arc::new(tokio::sync::Notify::new());
         let health_cancel = cancel.child_token();
         let bond_cancel = cancel.child_token();
 
         let tx_closed_driver = Arc::clone(&tx_closed);
+        let bond_exited_driver = Arc::clone(&bond_exited);
         let driver = async move {
-            // Simulate Driver blocked on ChallengeSubmitter's send_lock until tx_manager closes.
-            tx_closed_driver.notified().await;
+            // Wait until shutdown has cancelled the bond task, then verify tx_manager
+            // is still open while the driver finishes its in-flight dispute step.
+            bond_exited_driver.notified().await;
+            assert!(!tx_closed_driver.load(Ordering::SeqCst));
         };
         let health_handle = tokio::spawn(async move {
             health_cancel.cancelled().await;
             Ok(())
         });
+        let bond_exited_task = Arc::clone(&bond_exited);
         let bond_handle = tokio::spawn(async move {
             bond_cancel.cancelled().await;
+            bond_exited_task.notify_one();
         });
 
         let cancel_trigger = cancel.clone();
@@ -468,22 +463,18 @@ mod tests {
         });
 
         let tx_closed_cb = Arc::clone(&tx_closed);
-        let tx_closed_flag_cb = Arc::clone(&tx_closed_flag);
         let result = ChallengerService::run_until_shutdown(
             &cancel,
             &ready,
             driver,
             Some(bond_handle),
             health_handle,
-            move || {
-                tx_closed_flag_cb.store(true, Ordering::SeqCst);
-                tx_closed_cb.notify_one();
-            },
+            move || tx_closed_cb.store(true, Ordering::SeqCst),
         )
         .await;
 
         assert!(result.is_ok());
         assert!(!ready.load(Ordering::SeqCst));
-        assert!(tx_closed_flag.load(Ordering::SeqCst));
+        assert!(tx_closed.load(Ordering::SeqCst));
     }
 }
