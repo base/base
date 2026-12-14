@@ -876,6 +876,29 @@ impl ExecutionInfo {
         }
     }
 
+    /// Records a self-paid validity transaction its sender cannot pay for, so the build removes
+    /// it from the pool, when the shortfall also holds before this block: `transitions`, this
+    /// block's changes so far, did not lower the sender's balance. A sender drawn down earlier in
+    /// this block, by its own transaction, one it sponsors, or its delegated code, may be short
+    /// only here if this block never lands, so its transaction is not recorded. Returns whether
+    /// it was recorded, which is the rejection's `permanent` flag.
+    pub fn record_unpayable_validity_tx(
+        &mut self,
+        tx_hash: TxHash,
+        sender: Address,
+        transitions: Option<&TransitionState>,
+    ) -> bool {
+        let holds_at_parent = transitions.is_some_and(|state| {
+            state.transitions.get(&sender).is_none_or(|transition| {
+                transition.current_balance() >= transition.previous_balance()
+            })
+        });
+        if holds_at_parent {
+            self.unpayable_validity_txs.push(tx_hash);
+        }
+        holds_at_parent
+    }
+
     /// Returns true if the transaction would exceed the block limits:
     /// - block gas limit: ensures the transaction still fits into the block. `tx_reserved_gas` is
     ///   the gas reserved against the block budget: `gas_limit` for ordinary transactions, and
@@ -1022,18 +1045,6 @@ where
     ///
     /// Replay-ID entries are independent, so they are committed rather than
     /// invalidating the sender's nonce lane.
-    /// Whether a shortfall `account` shows now also holds before this block: true when
-    /// `transitions`, this block's changes so far, did not lower its balance. A sender drawn
-    /// down earlier in this block, by its own transaction, one it sponsors, or its delegated
-    /// code, may be short only here if this block never lands.
-    fn shortfall_holds_at_parent(transitions: Option<&TransitionState>, account: Address) -> bool {
-        transitions.is_some_and(|state| {
-            state.transitions.get(&account).is_none_or(|transition| {
-                transition.current_balance() >= transition.previous_balance()
-            })
-        })
-    }
-
     fn skip_current<B>(best_txs: &mut B, sender: Address, nonce: u64, replay_independent: bool)
     where
         B: ParkablePayloadTransactions,
@@ -1476,13 +1487,11 @@ where
                     "skipping transaction unable to pay gas plus declared coinbase tip"
                 );
                 let evict = evict_if_unpayable
-                    && Self::shortfall_holds_at_parent(
-                        builder.evm_mut().db_mut().transition_state.as_ref(),
+                    && info.record_unpayable_validity_tx(
+                        tx_hash,
                         tx.sender(),
+                        builder.evm_mut().db_mut().transition_state.as_ref(),
                     );
-                if evict {
-                    info.unpayable_validity_txs.push(tx_hash);
-                }
                 if has_validity_predicates {
                     self.emit_validity_rejection(
                         tx_hash,
@@ -1673,13 +1682,11 @@ where
                                     error.as_invalid_tx_err(),
                                     Some(InvalidTransaction::LackOfFundForMaxFee { .. })
                                 )
-                                && Self::shortfall_holds_at_parent(
-                                    builder.evm_mut().db_mut().transition_state.as_ref(),
+                                && info.record_unpayable_validity_tx(
+                                    tx_hash,
                                     tx.signer(),
+                                    builder.evm_mut().db_mut().transition_state.as_ref(),
                                 );
-                            if unpayable {
-                                info.unpayable_validity_txs.push(tx_hash);
-                            }
                             self.emit_validity_rejection(
                                 tx_hash,
                                 validity_consideration_index,
