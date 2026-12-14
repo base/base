@@ -266,9 +266,15 @@ where
         tracing::Span::current().record("parent_num", ctx.parent().number());
 
         let pool = self.pool.clone();
+        let stale_nonce_pool = self.pool.clone();
         let builder = Builder::new(best)
             .with_permanent_eviction(move |hashes| {
                 let _ = pool.remove_transactions(hashes);
+            })
+            // Pruned as mined: the nonce is already used, and an exact removal would park the
+            // sender's later transactions behind a nonce gap.
+            .with_nonce_too_low_eviction(move |hashes| {
+                let _ = stale_nonce_pool.prune_transactions(hashes);
             })
             .with_resting_predicates(self.resting_predicates.clone())
             .with_dormancy(begin_dormancy);
@@ -456,10 +462,12 @@ pub struct Builder<'a, Txs> {
     /// Yields the best transaction to include if transactions from the mempool are allowed.
     #[debug(skip)]
     best: Box<BestTransactionsFactory<'a, Txs>>,
-    /// Permanently removes mempool transactions that exceeded a per-transaction resource limit
-    /// or whose nonce is below the sender's nonce.
+    /// Permanently removes mempool transactions that exceeded a per-transaction resource limit.
     #[debug(skip)]
     evict_permanently_rejected: Box<dyn FnOnce(Vec<TxHash>) + 'a>,
+    /// Removes mempool transactions whose nonce is below the sender's nonce.
+    #[debug(skip)]
+    evict_nonce_too_low: Box<dyn FnOnce(Vec<TxHash>) + 'a>,
     /// Carries resting validity transactions between builds; used from Denim on.
     resting_predicates: Option<RestingPredicateStore>,
     /// Starts the build against the validity pool's dormancy index; used from Denim on.
@@ -482,6 +490,7 @@ impl<'a, Txs> Builder<'a, Txs> {
         Self {
             best: Box::new(best),
             evict_permanently_rejected: Box::new(|_| {}),
+            evict_nonce_too_low: Box::new(|_| {}),
             resting_predicates: None,
             begin_dormancy: Box::new(|_, _, _| None),
         }
@@ -491,6 +500,13 @@ impl<'a, Txs> Builder<'a, Txs> {
     /// per-transaction resource limit.
     pub fn with_permanent_eviction(mut self, evict: impl FnOnce(Vec<TxHash>) + 'a) -> Self {
         self.evict_permanently_rejected = Box::new(evict);
+        self
+    }
+
+    /// Sets the callback used to remove mempool transactions whose nonce is below the sender's
+    /// nonce.
+    pub fn with_nonce_too_low_eviction(mut self, evict: impl FnOnce(Vec<TxHash>) + 'a) -> Self {
+        self.evict_nonce_too_low = Box::new(evict);
         self
     }
 
@@ -534,7 +550,13 @@ impl<Txs> Builder<'_, Txs> {
         >,
         Attrs: Attributes<Transaction = N::SignedTx>,
     {
-        let Self { best, evict_permanently_rejected, resting_predicates, begin_dormancy } = self;
+        let Self {
+            best,
+            evict_permanently_rejected,
+            evict_nonce_too_low,
+            resting_predicates,
+            begin_dormancy,
+        } = self;
         // The pool iterator's hold watches the job's cancellation through a weak reference. A
         // dropped `CancelOnDrop` clone cancels the job, so only this owner, dropped with `ctx` when
         // the build returns, keeps one.
@@ -611,18 +633,13 @@ impl<Txs> Builder<'_, Txs> {
                 resting.as_ref(),
                 dormancy.as_mut(),
             )?;
-            let mut rejected = std::mem::take(&mut info.permanently_rejected_txs);
-            if !rejected.is_empty() {
+            if !info.permanently_rejected_txs.is_empty() {
+                let rejected = std::mem::take(&mut info.permanently_rejected_txs);
                 let count = rejected.len();
                 ctx.builder_config.rejection_cache.mark_rejected(&rejected);
                 RejectionCacheMetrics::insertions().increment(count as u64);
                 RejectionCacheMetrics::size()
                     .set(ctx.builder_config.rejection_cache.entry_count() as f64);
-            }
-            // Not cached: a reorg can lower the sender's nonce and make the transaction valid again.
-            rejected.append(&mut info.nonce_too_low_txs);
-            if !rejected.is_empty() {
-                let count = rejected.len();
                 MeteringProvider::remove(
                     ctx.builder_config.resource_metering.provider.as_ref(),
                     &rejected,
@@ -632,6 +649,21 @@ impl<Txs> Builder<'_, Txs> {
                     target: "payload_builder",
                     count,
                     "evicted permanently rejected transactions from pool",
+                );
+            }
+            // Not cached: a reorg can lower the sender's nonce and make the transaction valid again.
+            if !info.nonce_too_low_txs.is_empty() {
+                let stale = std::mem::take(&mut info.nonce_too_low_txs);
+                let count = stale.len();
+                MeteringProvider::remove(
+                    ctx.builder_config.resource_metering.provider.as_ref(),
+                    &stale,
+                );
+                evict_nonce_too_low(stale);
+                debug!(
+                    target: "payload_builder",
+                    count,
+                    "evicted nonce too low transactions from pool",
                 );
             }
             if cancelled.is_some() {
@@ -3325,14 +3357,19 @@ mod tests {
         provider: &StateProviderTest,
         ctx: BasePayloadBuilderCtx<BaseEvmConfig, BaseChainSpec>,
         txs: Vec<BasePooledTransaction>,
-    ) -> (BuildOutcomeKind<crate::BaseBuiltPayload<BasePrimitives>>, Vec<TxHash>) {
-        let evicted = Arc::new(Mutex::new(Vec::new()));
+    ) -> (BuildOutcomeKind<crate::BaseBuiltPayload<BasePrimitives>>, Vec<TxHash>, Vec<TxHash>) {
+        let rejected = Arc::new(Mutex::new(Vec::new()));
+        let stale = Arc::new(Mutex::new(Vec::new()));
         let transactions =
             TestParkableTransactions::recording(txs, Arc::new(Mutex::new(Vec::new())));
         let outcome = Builder::new(|_, _, _| transactions)
             .with_permanent_eviction({
-                let evicted = Arc::clone(&evicted);
-                move |hashes| evicted.lock().unwrap().extend(hashes)
+                let rejected = Arc::clone(&rejected);
+                move |hashes| rejected.lock().unwrap().extend(hashes)
+            })
+            .with_nonce_too_low_eviction({
+                let stale = Arc::clone(&stale);
+                move |hashes| stale.lock().unwrap().extend(hashes)
             })
             .build(
                 StateProviderDatabase::new(provider.into_evm_state_provider()),
@@ -3341,23 +3378,26 @@ mod tests {
                 ctx,
             )
             .expect("payload must build");
-        let evicted = evicted.lock().unwrap().clone();
-        (outcome, evicted)
+        let rejected = rejected.lock().unwrap().clone();
+        let stale = stale.lock().unwrap().clone();
+        (outcome, rejected, stale)
     }
 
     #[test]
-    fn nonce_too_low_transaction_is_evicted_but_not_cached() {
+    fn nonce_too_low_transaction_is_pruned_but_not_cached() {
         let stale = pool_transaction(0);
         let stale_hash = *stale.hash();
         let valid = pool_transaction_to(0, Address::repeat_byte(0x22), U256::ZERO);
         let provider = advanced_sender_provider(&[valid.sender()]);
         let ctx = pool_payload_context(DENIM_TIMESTAMP - 1);
         let cache = ctx.builder_config.rejection_cache.clone();
-        let (outcome, evicted) = build_over_with_eviction(&provider, ctx, vec![stale, valid]);
+        let (outcome, rejected, evicted) =
+            build_over_with_eviction(&provider, ctx, vec![stale, valid]);
 
         // A valid transaction in the same build is included and not evicted.
         assert_eq!(included_tx_count(outcome), 1);
         assert_eq!(evicted, vec![stale_hash]);
+        assert!(rejected.is_empty());
         assert!(!cache.is_rejected(&stale_hash));
 
         // Once the sender is back at nonce 0, a later job sharing the cache includes it.
@@ -3372,7 +3412,7 @@ mod tests {
     }
 
     #[test]
-    fn nonce_and_resource_rejections_in_one_build_are_evicted_and_unmetered() {
+    fn nonce_and_resource_rejections_use_their_own_eviction_and_are_unmetered() {
         let stale = pool_transaction(0);
         let over_budget = pool_transaction(1);
         let stale_hash = *stale.hash();
@@ -3389,14 +3429,12 @@ mod tests {
             Arc::clone(&samples) as SharedMeteringProvider,
         );
         let cache = ctx.builder_config.rejection_cache.clone();
-        let (outcome, mut evicted) =
+        let (outcome, rejected, evicted) =
             build_over_with_eviction(&advanced_sender_provider(&[]), ctx, vec![stale, over_budget]);
 
         assert_eq!(included_tx_count(outcome), 0);
-        evicted.sort();
-        let mut expected = vec![stale_hash, over_budget_hash];
-        expected.sort();
-        assert_eq!(evicted, expected);
+        assert_eq!(rejected, vec![over_budget_hash]);
+        assert_eq!(evicted, vec![stale_hash]);
         assert!(samples.0.lock().unwrap().is_empty());
         assert!(cache.is_rejected(&over_budget_hash));
         assert!(!cache.is_rejected(&stale_hash));

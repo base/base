@@ -6283,6 +6283,22 @@ mod tests {
         assert_eq!(best_hashes(&pool), vec![standard0, validity1_hash]);
     }
 
+    /// The payload builder prunes a transaction whose nonce is already used. Unlike an exact
+    /// removal, pruning leaves the sender's later transactions pending.
+    #[tokio::test]
+    async fn pruning_a_used_nonce_keeps_later_transactions_pending() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let stale = add(&pool, signed_1559(&signer, 0)).await;
+        let next = add(&pool, signed_1559(&signer, 1)).await;
+        let validity = add(&pool, validity_1559(&signer, 2, 1_000)).await;
+
+        pool.prune_transactions(vec![stale]);
+        assert_gone(&pool, stale);
+        assert!(is_pending(&pool, next) && is_pending(&pool, validity));
+        assert_eq!(best_hashes(&pool), vec![next, validity]);
+    }
+
     #[tokio::test]
     async fn removing_standard_descendants_queues_but_keeps_validity_successors() {
         let (pool, client) = build_integration_pool();
