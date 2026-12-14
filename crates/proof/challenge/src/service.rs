@@ -38,9 +38,13 @@ use crate::{
 pub struct ChallengerService;
 
 impl ChallengerService {
-    /// Maximum time to let an in-flight driver step and any already-started bond
-    /// transaction drain after shutdown begins before forcing the shared
-    /// [`SimpleTxManager`] closed.
+    /// Maximum time to wait for `driver` to exit after shutdown begins before
+    /// force-closing the shared [`SimpleTxManager`].
+    ///
+    /// Once `driver` exits, [`SimpleTxManager`] is closed immediately, aborting
+    /// any remaining background bond send. This timeout caps shutdown well
+    /// before SIGKILL if `driver` is blocked behind a slow or unconfirmable
+    /// transaction.
     pub const DEFAULT_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
     /// Runs the full challenger service lifecycle.

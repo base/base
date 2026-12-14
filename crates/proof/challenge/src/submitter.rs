@@ -8,11 +8,15 @@
 //!    with a ZK proof to refute the fraudulent challenge.
 //! 3. **Wrong ZK proposal** — `nullify()` with a ZK proof.
 
+#[cfg(any(test, feature = "test-utils"))]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{sync::Arc, time::Instant};
 
 use alloy_primitives::{Address, B256, Bytes};
 use base_proof_contracts::{encode_challenge_calldata, encode_nullify_calldata};
-use base_tx_manager::{TxCandidate, TxManager, TxManagerError};
+use base_tx_manager::{TxCandidate, TxManager};
+#[cfg(any(test, feature = "test-utils"))]
+use tokio::sync::Notify;
 use tokio::sync::{Mutex, MutexGuard};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
@@ -30,17 +34,41 @@ use crate::{ChallengeSubmitError, ChallengerMetrics, DisputeIntent};
 pub struct ChallengeSubmitter<T> {
     tx_manager: T,
     send_lock: Arc<Mutex<()>>,
+    #[cfg(any(test, feature = "test-utils"))]
+    send_lock_waiters: Arc<AtomicUsize>,
+    #[cfg(any(test, feature = "test-utils"))]
+    send_lock_waiter_entered: Arc<Notify>,
 }
 
 impl<T: TxManager> ChallengeSubmitter<T> {
     /// Creates a new [`ChallengeSubmitter`] backed by the given transaction manager.
     pub fn new(tx_manager: T) -> Self {
-        Self { tx_manager, send_lock: Arc::new(Mutex::new(())) }
+        Self {
+            tx_manager,
+            send_lock: Arc::new(Mutex::new(())),
+            #[cfg(any(test, feature = "test-utils"))]
+            send_lock_waiters: Arc::new(AtomicUsize::new(0)),
+            #[cfg(any(test, feature = "test-utils"))]
+            send_lock_waiter_entered: Arc::new(Notify::new()),
+        }
     }
 
     /// Returns the address that will submit transactions on-chain.
     pub fn sender_address(&self) -> Address {
         self.tx_manager.sender_address()
+    }
+
+    /// Waits until at least one caller is actively blocked waiting to acquire
+    /// the submitter's shared send lock.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub async fn wait_for_send_lock_waiter(&self) {
+        loop {
+            let notified = self.send_lock_waiter_entered.notified();
+            if self.send_lock_waiters.load(Ordering::SeqCst) > 0 {
+                return;
+            }
+            notified.await;
+        }
     }
 
     /// Submits a dispute transaction (`nullify()` or `challenge()`) to the
@@ -99,7 +127,7 @@ impl<T: TxManager> ChallengeSubmitter<T> {
             "sending tx candidate",
         );
 
-        let _send_guard = self.send_lock.lock().await;
+        let _send_guard = self.acquire_send_lock(None).await.expect("uncancellable send lock");
         match intent {
             DisputeIntent::Nullify => ChallengerMetrics::nullify_tx_submitted_total().increment(1),
             DisputeIntent::Challenge => {
@@ -144,12 +172,16 @@ impl<T: TxManager> ChallengeSubmitter<T> {
         to: Address,
         calldata: Bytes,
     ) -> Result<B256, ChallengeSubmitError> {
-        let send_guard = self.send_lock.lock().await;
+        let send_guard = self.acquire_send_lock(None).await.expect("uncancellable send lock");
         self.send_bond_tx_with_guard(game_address, to, calldata, send_guard).await
     }
 
-    /// Sends a bond or anchor maintenance transaction, cancelling cleanly if
+    /// Sends a bond or anchor maintenance transaction, returning `Ok(None)` if
     /// `cancel` fires before the submitter send lock is acquired.
+    ///
+    /// `before_send` runs only after the send lock is acquired and cancellation
+    /// has not fired, right before calling [`TxManager::send`], so callers can
+    /// emit submission logs and counters accurately.
     ///
     /// Once the send lock is acquired, [`TxManager::send`] runs to completion (or
     /// until the shared [`TxManager`] is closed on shutdown) rather than being
@@ -161,18 +193,52 @@ impl<T: TxManager> ChallengeSubmitter<T> {
         to: Address,
         calldata: Bytes,
         cancel: &CancellationToken,
-    ) -> Result<B256, ChallengeSubmitError> {
-        let send_guard = tokio::select! {
-            biased;
-            () = cancel.cancelled() => {
-                return Err(ChallengeSubmitError::TxManager(TxManagerError::ChannelClosed));
-            }
-            guard = self.send_lock.lock() => guard,
+        before_send: impl FnOnce(),
+    ) -> Result<Option<B256>, ChallengeSubmitError> {
+        let Some(send_guard) = self.acquire_send_lock(Some(cancel)).await else {
+            return Ok(None);
         };
-        if cancel.is_cancelled() {
-            return Err(ChallengeSubmitError::TxManager(TxManagerError::ChannelClosed));
+        before_send();
+        self.send_bond_tx_with_guard(game_address, to, calldata, send_guard).await.map(Some)
+    }
+
+    async fn acquire_send_lock(
+        &self,
+        cancel: Option<&CancellationToken>,
+    ) -> Option<MutexGuard<'_, ()>> {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return None;
         }
-        self.send_bond_tx_with_guard(game_address, to, calldata, send_guard).await
+        if let Ok(guard) = self.send_lock.try_lock() {
+            return Some(guard);
+        }
+
+        #[cfg(any(test, feature = "test-utils"))]
+        struct WaiterGuard<'a>(&'a AtomicUsize);
+        #[cfg(any(test, feature = "test-utils"))]
+        impl Drop for WaiterGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        #[cfg(any(test, feature = "test-utils"))]
+        let _waiter_guard = {
+            self.send_lock_waiters.fetch_add(1, Ordering::SeqCst);
+            self.send_lock_waiter_entered.notify_waiters();
+            WaiterGuard(&self.send_lock_waiters)
+        };
+
+        match cancel {
+            Some(cancel) => {
+                let guard = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return None,
+                    guard = self.send_lock.lock() => guard,
+                };
+                (!cancel.is_cancelled()).then_some(guard)
+            }
+            None => Some(self.send_lock.lock().await),
+        }
     }
 
     async fn send_bond_tx_with_guard(
@@ -314,5 +380,87 @@ mod tests {
             matches!(err, ChallengeSubmitError::KnownRevert(KnownRevert::L1OriginTooOld)),
             "expected L1OriginTooOld, got {err:?}",
         );
+    }
+
+    #[tokio::test]
+    async fn send_bond_tx_unless_cancelled_returns_none_when_already_cancelled() {
+        let mock = MockTxManager::new(Ok(receipt_with_status(true, B256::repeat_byte(0xAA))));
+        let submitter = ChallengeSubmitter::new(mock.clone());
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        let mut called = false;
+        let result = submitter
+            .send_bond_tx_unless_cancelled(
+                Address::repeat_byte(0x01),
+                Address::repeat_byte(0x01),
+                Bytes::from_static(&[0x01]),
+                &cancel,
+                || called = true,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(result, None);
+        assert!(!called);
+        assert!(mock.recorded_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn send_bond_tx_unless_cancelled_returns_none_when_cancelled_waiting_on_lock() {
+        let mock = MockTxManager::new(Ok(receipt_with_status(true, B256::repeat_byte(0xAA))));
+        let submitter = ChallengeSubmitter::new(mock.clone());
+        let cancel = CancellationToken::new();
+
+        let held_guard = submitter.send_lock.lock().await;
+        let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let called_task = Arc::clone(&called);
+        let submitter_task = submitter.clone();
+        let cancel_task = cancel.clone();
+        let handle = tokio::spawn(async move {
+            submitter_task
+                .send_bond_tx_unless_cancelled(
+                    Address::repeat_byte(0x01),
+                    Address::repeat_byte(0x01),
+                    Bytes::from_static(&[0x01]),
+                    &cancel_task,
+                    || called_task.store(true, Ordering::SeqCst),
+                )
+                .await
+        });
+
+        submitter.wait_for_send_lock_waiter().await;
+        cancel.cancel();
+
+        let result = handle.await.unwrap().unwrap();
+        drop(held_guard);
+
+        assert_eq!(result, None);
+        assert!(!called.load(Ordering::SeqCst));
+        assert!(mock.recorded_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn send_bond_tx_unless_cancelled_runs_before_send_and_returns_hash() {
+        let tx_hash = B256::repeat_byte(0xCC);
+        let mock = MockTxManager::new(Ok(receipt_with_status(true, tx_hash)));
+        let submitter = ChallengeSubmitter::new(mock.clone());
+        let cancel = CancellationToken::new();
+
+        let mut called = false;
+        let result = submitter
+            .send_bond_tx_unless_cancelled(
+                Address::repeat_byte(0x01),
+                Address::repeat_byte(0x01),
+                Bytes::from_static(&[0x01]),
+                &cancel,
+                || called = true,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(result, Some(tx_hash));
+        assert!(called);
+        assert_eq!(mock.recorded_calls().len(), 1);
     }
 }

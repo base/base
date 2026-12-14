@@ -38,11 +38,8 @@ use base_proof_primitives::Proposal;
 use base_proof_rpc::L1Provider;
 use base_proof_submission::test_utils::SnarkReceiptFixture;
 use base_protocol::OutputRoot;
-use base_prover_service_client::{ProofRequesterProvider, ProverServiceClientError};
 use base_prover_service_protocol::{
-    DeleteProofRequest, DeleteProofsByTeeSignerRequest, GetProofRequest, GetProofResponse,
-    ListProofsRequest, ListProofsResponse, ProofRequestKind, ProofResult as ApiProofResult,
-    ProofStatus, ProveBlockRangeRequest, ProveBlockRangeResponse, TeeKind, TeeProofResult,
+    ProofRequestKind, ProofResult as ApiProofResult, ProofStatus, TeeKind, TeeProofResult,
     ZkBackend, ZkProofRequest, ZkVm,
 };
 use base_runtime::{Clock, TokioRuntime};
@@ -1228,53 +1225,6 @@ impl TxManager for BondBlockingTxManager {
     }
 }
 
-/// Wraps [`MockZkProofProvider`] and notifies when [`ProofRequesterProvider::get_proof`] is polled,
-/// allowing tests to synchronize until `Driver::step()` enters `ChallengeSubmitter::submit_dispute()`.
-#[derive(Debug)]
-struct NotifyingProofRequester {
-    inner: Arc<MockZkProofProvider>,
-    proof_polled: Arc<tokio::sync::Notify>,
-}
-
-#[async_trait]
-impl ProofRequesterProvider for NotifyingProofRequester {
-    async fn prove_block_range(
-        &self,
-        request: ProveBlockRangeRequest,
-    ) -> Result<ProveBlockRangeResponse, ProverServiceClientError> {
-        self.inner.prove_block_range(request).await
-    }
-
-    async fn get_proof(
-        &self,
-        request: GetProofRequest,
-    ) -> Result<GetProofResponse, ProverServiceClientError> {
-        self.proof_polled.notify_one();
-        self.inner.get_proof(request).await
-    }
-
-    async fn delete_proof_request(
-        &self,
-        request: DeleteProofRequest,
-    ) -> Result<(), ProverServiceClientError> {
-        self.inner.delete_proof_request(request).await
-    }
-
-    async fn delete_proofs_by_tee_signer(
-        &self,
-        request: DeleteProofsByTeeSignerRequest,
-    ) -> Result<u64, ProverServiceClientError> {
-        self.inner.delete_proofs_by_tee_signer(request).await
-    }
-
-    async fn list_proofs(
-        &self,
-        request: ListProofsRequest,
-    ) -> Result<ListProofsResponse, ProverServiceClientError> {
-        self.inner.list_proofs(request).await
-    }
-}
-
 #[tokio::test]
 async fn test_driver_scans_and_disputes_while_bond_claiming_is_blocked() {
     let claim_addr = Address::repeat_byte(0xEE);
@@ -1342,11 +1292,6 @@ async fn test_driver_scans_and_disputes_while_bond_claiming_is_blocked() {
     // Wait until the bond loop is actively blocked inside its in-flight claimCredit transaction.
     bond_started.notified().await;
 
-    let proof_polled = Arc::new(tokio::sync::Notify::new());
-    let zk = Arc::new(NotifyingProofRequester {
-        inner: succeeded_zk_prover(),
-        proof_polled: Arc::clone(&proof_polled),
-    });
     let mut driver = Driver::new(DriverComponents {
         scanner: GameScanner::new(
             Arc::clone(&factory),
@@ -1354,8 +1299,8 @@ async fn test_driver_scans_and_disputes_while_bond_claiming_is_blocked() {
             Arc::clone(&anchor_registry),
         ),
         validator: OutputValidator::new(Arc::clone(&l2)),
-        proof_requester: Arc::clone(&zk),
-        submitter,
+        proof_requester: succeeded_zk_prover(),
+        submitter: submitter.clone(),
         l1_provider: Arc::new(MockL1::failure("unused")),
         verifier_client: Arc::clone(&verifier) as Arc<dyn AggregateVerifierClient>,
         anchor_updater: AnchorUpdater::new(
@@ -1378,10 +1323,22 @@ async fn test_driver_scans_and_disputes_while_bond_claiming_is_blocked() {
 
     // Submitting the dispute must contend on ChallengeSubmitter's send_lock behind the single
     // in-flight bond tx rather than overlapping inside TxManager::send().
-    let step2 = tokio::spawn(async move {
+    let mut step2 = tokio::spawn(async move {
         driver.step().await.unwrap();
     });
-    proof_polled.notified().await;
+    tokio::select! {
+        () = submitter.wait_for_send_lock_waiter() => {}
+        res = &mut step2 => {
+            res.unwrap();
+            panic!(
+                "driver finished submitting dispute without contending on send_lock (max_in_flight={})",
+                max_in_flight.load(Ordering::SeqCst),
+            );
+        }
+        () = tokio::time::sleep(Duration::from_secs(2)) => {
+            panic!("timed out waiting for driver to contend on ChallengeSubmitter::send_lock");
+        }
+    }
     assert_eq!(in_flight.load(Ordering::SeqCst), 1);
     assert_eq!(max_in_flight.load(Ordering::SeqCst), 1);
     assert_eq!(
@@ -1447,8 +1404,10 @@ impl DisputeGameFactoryClient for GameCountFailingFactory {
     }
 }
 
-#[tokio::test]
-async fn test_step_polls_anchor_updater_even_when_scan_fails() {
+fn anchor_updater_test_driver(
+    fail_game_count: bool,
+    cancel: CancellationToken,
+) -> (Driver<MockL2Provider, MockZkProofProvider, MockTxManager>, MockTxManager, Address, Address) {
     let asr_address = Address::repeat_byte(0xAA);
     let next_game = addr(1);
     let (l2, _, root_15, root_20) = base_game_mocks();
@@ -1456,8 +1415,11 @@ async fn test_step_polls_anchor_updater_even_when_scan_fails() {
     let inner_factory = MockDisputeGameFactory::new(vec![]);
     let key = game_lookup_key(10, asr_address, 10, 5, &[root_15, root_20]).unwrap();
     inner_factory.insert_uuid_game(1, key.root_claim, key.extra_data, next_game);
-    let factory: Arc<dyn DisputeGameFactoryClient> =
-        Arc::new(GameCountFailingFactory(inner_factory));
+    let factory: Arc<dyn DisputeGameFactoryClient> = if fail_game_count {
+        Arc::new(GameCountFailingFactory(inner_factory))
+    } else {
+        Arc::new(inner_factory)
+    };
 
     let next_state = MockGameState {
         status: GameStatus::DefenderWins,
@@ -1476,72 +1438,7 @@ async fn test_step_polls_anchor_updater_even_when_scan_fails() {
     };
 
     let tx_manager = MockTxManager::new(Ok(receipt_with_status(true, DEFAULT_TX_HASH)));
-    let mut driver = Driver::new(DriverComponents {
-        scanner: GameScanner::new(
-            Arc::clone(&factory),
-            Arc::clone(&verifier) as Arc<dyn AggregateVerifierClient>,
-            Arc::clone(&anchor_registry)
-                as Arc<dyn base_proof_contracts::AnchorStateRegistryClient>,
-        ),
-        validator: OutputValidator::new(Arc::clone(&l2)),
-        proof_requester: succeeded_zk_prover(),
-        submitter: ChallengeSubmitter::new(tx_manager.clone()),
-        l1_provider: Arc::new(MockL1::failure("unused")),
-        verifier_client: Arc::clone(&verifier) as Arc<dyn AggregateVerifierClient>,
-        anchor_updater: AnchorUpdater::new(
-            factory,
-            anchor_registry,
-            l2 as Arc<dyn base_proof_rpc::L2Provider>,
-            asr_address,
-            1,
-        ),
-        poll_interval: Duration::from_millis(10),
-        max_proof_duration: Duration::from_secs(4 * 60 * 60),
-        tee_submit_retry_limit: 3,
-        cancel: CancellationToken::new(),
-    });
-
-    let err = driver.step().await.unwrap_err();
-    assert!(err.to_string().contains("simulated game_count RPC failure"));
-
-    let calls = tx_manager.recorded_calls();
-    assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].to, Some(asr_address));
-    assert_eq!(calls[0].tx_data, encode_set_anchor_state_calldata(next_game));
-}
-
-#[tokio::test]
-async fn test_step_skips_anchor_updater_when_cancelled() {
-    let asr_address = Address::repeat_byte(0xAA);
-    let next_game = addr(1);
-    let (l2, _, root_15, root_20) = base_game_mocks();
-
-    let inner_factory = MockDisputeGameFactory::new(vec![]);
-    let key = game_lookup_key(10, asr_address, 10, 5, &[root_15, root_20]).unwrap();
-    inner_factory.insert_uuid_game(1, key.root_claim, key.extra_data, next_game);
-    let factory: Arc<dyn DisputeGameFactoryClient> = Arc::new(inner_factory);
-
-    let next_state = MockGameState {
-        status: GameStatus::DefenderWins,
-        anchor_state_registry: asr_address,
-        is_finalized: true,
-        anchor_root: AnchorRoot { root: B256::ZERO, l2_block_number: 10 },
-        ..game_state(20)
-    };
-    let verifier = Arc::new(
-        MockAggregateVerifier::new(HashMap::from([(next_game, next_state)])).with_intervals(10, 5),
-    );
-    let anchor_registry = Arc::new(MockAnchorStateRegistry::new(Address::ZERO));
-    *anchor_registry.snapshot.lock().unwrap() = AnchorSnapshot {
-        anchor_root: AnchorRoot { root: B256::ZERO, l2_block_number: 10 },
-        anchor_game: Address::ZERO,
-    };
-
-    let cancel = CancellationToken::new();
-    cancel.cancel();
-
-    let tx_manager = MockTxManager::new(Ok(receipt_with_status(true, DEFAULT_TX_HASH)));
-    let mut driver = Driver::new(DriverComponents {
+    let driver = Driver::new(DriverComponents {
         scanner: GameScanner::new(
             Arc::clone(&factory),
             Arc::clone(&verifier) as Arc<dyn AggregateVerifierClient>,
@@ -1565,6 +1462,29 @@ async fn test_step_skips_anchor_updater_when_cancelled() {
         tee_submit_retry_limit: 3,
         cancel,
     });
+
+    (driver, tx_manager, asr_address, next_game)
+}
+
+#[tokio::test]
+async fn test_step_polls_anchor_updater_even_when_scan_fails() {
+    let (mut driver, tx_manager, asr_address, next_game) =
+        anchor_updater_test_driver(true, CancellationToken::new());
+
+    let err = driver.step().await.unwrap_err();
+    assert!(err.to_string().contains("simulated game_count RPC failure"));
+
+    let calls = tx_manager.recorded_calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].to, Some(asr_address));
+    assert_eq!(calls[0].tx_data, encode_set_anchor_state_calldata(next_game));
+}
+
+#[tokio::test]
+async fn test_step_skips_anchor_updater_when_cancelled() {
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let (mut driver, tx_manager, _, _) = anchor_updater_test_driver(false, cancel);
 
     driver.step().await.unwrap();
     assert!(
@@ -1800,163 +1720,212 @@ async fn spawn_mock_l1_rpc(state: Arc<MockL1RpcState>) -> (url::Url, tokio::task
     (format!("http://{addr}").parse().unwrap(), handle)
 }
 
+struct SharedSubmitterFixture {
+    bond_game: Address,
+    rpc_state: Arc<MockL1RpcState>,
+    rpc_handle: tokio::task::JoinHandle<()>,
+    tx_manager: SimpleTxManager<RootProvider>,
+    submitter: ChallengeSubmitter<SimpleTxManager<RootProvider>>,
+    cancel: CancellationToken,
+    bond_pass_done: Arc<tokio::sync::Notify>,
+    bond_handle: tokio::task::JoinHandle<()>,
+    driver: Option<Driver<MockL2Provider, MockZkProofProvider, SimpleTxManager<RootProvider>>>,
+}
+
+impl SharedSubmitterFixture {
+    async fn start(
+        revert_bond_estimate_gas: bool,
+        release_disputes: bool,
+        tx_send_timeout: Duration,
+    ) -> Self {
+        let claim_addr = Address::repeat_byte(0xEE);
+        let bond_game = addr(0);
+        let invalid_game_1 = addr(1);
+        let invalid_game_2 = addr(2);
+
+        let signer = PrivateKeySigner::random();
+        let bond_pass_finished = Arc::new(AtomicBool::new(false));
+        let rpc_state = Arc::new(MockL1RpcState {
+            sender: signer.address(),
+            bond_game,
+            block_hash: B256::repeat_byte(0x11),
+            chain_nonce: AtomicUsize::new(0),
+            nonce_queries: AtomicUsize::new(0),
+            bond_receipt_polls: AtomicUsize::new(0),
+            revert_bond_estimate_gas,
+            release_disputes: AtomicBool::new(release_disputes),
+            bond_pass_finished: Arc::clone(&bond_pass_finished),
+            dispute_published_during_bond: AtomicBool::new(false),
+            bond_estimate_started: tokio::sync::Notify::new(),
+            bond_estimate_release: tokio::sync::Notify::new(),
+            bond_polled: tokio::sync::Notify::new(),
+            dispute_published: tokio::sync::Notify::new(),
+            published: Mutex::new(Vec::new()),
+            confirmed_disputes: Mutex::new(HashSet::new()),
+        });
+        let (rpc_url, rpc_handle) = spawn_mock_l1_rpc(Arc::clone(&rpc_state)).await;
+
+        let tx_manager = SimpleTxManager::new(
+            RootProvider::new_http(rpc_url.clone()),
+            SignerConfig::local(signer),
+            TxManagerConfig {
+                num_confirmations: 1,
+                receipt_query_interval: Duration::from_millis(15),
+                resubmission_timeout: Duration::from_secs(60),
+                tx_send_timeout,
+                tx_not_in_mempool_timeout: Duration::ZERO,
+                network_timeout: Duration::from_secs(5),
+                ..TxManagerConfig::default()
+            },
+            1,
+            Arc::new(NoopTxMetrics),
+        )
+        .await
+        .unwrap();
+        let submitter = ChallengeSubmitter::new(tx_manager.clone());
+
+        let (l2, _, root_15, _root_20) = base_game_mocks();
+        let bond_state = MockGameState {
+            status: GameStatus::DefenderWins,
+            bond_recipient: claim_addr,
+            resolved_at: 2_000_000_000,
+            bond_unlocked: false,
+            ..game_state(10)
+        };
+        let invalid_state = MockGameState {
+            tee_prover: DEFAULT_TEE_PROVER,
+            intermediate_output_roots: vec![root_15, BOGUS_ROOT],
+            ..game_state(20)
+        };
+        let factory: Arc<dyn DisputeGameFactoryClient> =
+            Arc::new(MockDisputeGameFactory::new(vec![
+                factory_game(0, 0),
+                factory_game(1, 0),
+                factory_game(2, 0),
+            ]));
+        let verifier = Arc::new(MockAggregateVerifier::new(HashMap::from([
+            (bond_game, bond_state),
+            (invalid_game_1, invalid_state.clone()),
+            (invalid_game_2, invalid_state),
+        ])));
+        let anchor_registry = mock_anchor_registry(Address::ZERO);
+        let cancel = CancellationToken::new();
+
+        let bond_pass_done = Arc::new(tokio::sync::Notify::new());
+        let bond_manager = BondManager::new(
+            BondManagerConfig {
+                claim_addresses: vec![claim_addr],
+                l1_rpc_url: rpc_url,
+                lookback: 1000,
+                discovery_interval: Duration::from_secs(300),
+                metrics_enabled: false,
+            },
+            Arc::clone(&factory),
+            Arc::clone(&l2) as Arc<dyn base_proof_rpc::L2Provider>,
+            SleepNotifyingClock { bond_pass_finished, sleep_started: Arc::clone(&bond_pass_done) },
+        );
+
+        let mut driver = Driver::new(DriverComponents {
+            scanner: GameScanner::new(
+                Arc::clone(&factory),
+                Arc::clone(&verifier) as Arc<dyn AggregateVerifierClient>,
+                Arc::clone(&anchor_registry),
+            ),
+            validator: OutputValidator::new(Arc::clone(&l2)),
+            proof_requester: succeeded_zk_prover(),
+            submitter: submitter.clone(),
+            l1_provider: Arc::new(MockL1::failure("unused")),
+            verifier_client: Arc::clone(&verifier) as Arc<dyn AggregateVerifierClient>,
+            anchor_updater: AnchorUpdater::new(
+                factory,
+                anchor_registry,
+                l2 as Arc<dyn base_proof_rpc::L2Provider>,
+                Address::repeat_byte(0xAA),
+                1,
+            ),
+            poll_interval: Duration::from_millis(10),
+            max_proof_duration: Duration::from_secs(4 * 60 * 60),
+            tee_submit_retry_limit: 3,
+            cancel: cancel.child_token(),
+        });
+
+        // Queue ZK proofs for both invalid games before starting BondManager.
+        driver.step().await.unwrap();
+        assert_eq!(driver.proof_manager.pending_proofs_len(), 2);
+
+        let bond_handle = tokio::spawn(bond_manager.run(
+            Arc::clone(&verifier) as Arc<dyn AggregateVerifierClient>,
+            submitter.clone(),
+            cancel.child_token(),
+        ));
+
+        Self {
+            bond_game,
+            rpc_state,
+            rpc_handle,
+            tx_manager,
+            submitter,
+            cancel,
+            bond_pass_done,
+            bond_handle,
+            driver: Some(driver),
+        }
+    }
+
+    fn spawn_driver_step(&mut self) -> tokio::task::JoinHandle<()> {
+        let mut driver = self.driver.take().expect("driver step already spawned");
+        tokio::spawn(async move {
+            driver.step().await.unwrap();
+        })
+    }
+
+    async fn wait_for_driver_contention(&self, msg: &str) {
+        tokio::select! {
+            () = self.submitter.wait_for_send_lock_waiter() => {}
+            () = self.rpc_state.dispute_published.notified() => panic!("{msg}"),
+            () = tokio::time::sleep(Duration::from_secs(2)) => {
+                panic!("timed out waiting for driver to contend on ChallengeSubmitter::send_lock");
+            }
+        }
+    }
+
+    async fn shutdown(self) -> Arc<MockL1RpcState> {
+        self.cancel.cancel();
+        self.tx_manager.close();
+        self.bond_handle.await.unwrap();
+        self.rpc_handle.abort();
+        self.rpc_state
+    }
+}
+
 #[tokio::test]
 async fn test_driver_and_bond_manager_no_nonce_gap_on_pre_publish_revert() {
-    let claim_addr = Address::repeat_byte(0xEE);
-    let bond_game = addr(0);
-    let invalid_game_1 = addr(1);
-    let invalid_game_2 = addr(2);
-
-    let signer = PrivateKeySigner::random();
-    let bond_pass_finished = Arc::new(AtomicBool::new(false));
-    let rpc_state = Arc::new(MockL1RpcState {
-        sender: signer.address(),
-        bond_game,
-        block_hash: B256::repeat_byte(0x11),
-        chain_nonce: AtomicUsize::new(0),
-        nonce_queries: AtomicUsize::new(0),
-        bond_receipt_polls: AtomicUsize::new(0),
-        revert_bond_estimate_gas: true,
-        release_disputes: AtomicBool::new(true),
-        bond_pass_finished: Arc::clone(&bond_pass_finished),
-        dispute_published_during_bond: AtomicBool::new(false),
-        bond_estimate_started: tokio::sync::Notify::new(),
-        bond_estimate_release: tokio::sync::Notify::new(),
-        bond_polled: tokio::sync::Notify::new(),
-        dispute_published: tokio::sync::Notify::new(),
-        published: Mutex::new(Vec::new()),
-        confirmed_disputes: Mutex::new(HashSet::new()),
-    });
-    let (rpc_url, rpc_handle) = spawn_mock_l1_rpc(Arc::clone(&rpc_state)).await;
-
     // Default tx_send_timeout = Duration::ZERO (matching Challenger CLI default).
-    let tx_manager = SimpleTxManager::new(
-        RootProvider::new_http(rpc_url.clone()),
-        SignerConfig::local(signer),
-        TxManagerConfig {
-            num_confirmations: 1,
-            receipt_query_interval: Duration::from_millis(15),
-            resubmission_timeout: Duration::from_secs(60),
-            tx_send_timeout: Duration::ZERO,
-            tx_not_in_mempool_timeout: Duration::ZERO,
-            network_timeout: Duration::from_secs(5),
-            ..TxManagerConfig::default()
-        },
-        1,
-        Arc::new(NoopTxMetrics),
-    )
-    .await
-    .unwrap();
-    let submitter = ChallengeSubmitter::new(tx_manager.clone());
-
-    let (l2, _, root_15, _root_20) = base_game_mocks();
-    let bond_state = MockGameState {
-        status: GameStatus::DefenderWins,
-        bond_recipient: claim_addr,
-        resolved_at: 2_000_000_000,
-        bond_unlocked: false,
-        ..game_state(10)
-    };
-    let invalid_state = MockGameState {
-        tee_prover: DEFAULT_TEE_PROVER,
-        intermediate_output_roots: vec![root_15, BOGUS_ROOT],
-        ..game_state(20)
-    };
-    let factory: Arc<dyn DisputeGameFactoryClient> = Arc::new(MockDisputeGameFactory::new(vec![
-        factory_game(0, 0),
-        factory_game(1, 0),
-        factory_game(2, 0),
-    ]));
-    let verifier = Arc::new(MockAggregateVerifier::new(HashMap::from([
-        (bond_game, bond_state),
-        (invalid_game_1, invalid_state.clone()),
-        (invalid_game_2, invalid_state),
-    ])));
-    let anchor_registry = mock_anchor_registry(Address::ZERO);
-    let cancel = CancellationToken::new();
-
-    let bond_pass_done = Arc::new(tokio::sync::Notify::new());
-    let bond_manager = BondManager::new(
-        BondManagerConfig {
-            claim_addresses: vec![claim_addr],
-            l1_rpc_url: rpc_url,
-            lookback: 1000,
-            discovery_interval: Duration::from_secs(300),
-            metrics_enabled: false,
-        },
-        Arc::clone(&factory),
-        Arc::clone(&l2) as Arc<dyn base_proof_rpc::L2Provider>,
-        SleepNotifyingClock { bond_pass_finished, sleep_started: Arc::clone(&bond_pass_done) },
-    );
-    let proof_polled = Arc::new(tokio::sync::Notify::new());
-
-    let mut driver = Driver::new(DriverComponents {
-        scanner: GameScanner::new(
-            Arc::clone(&factory),
-            Arc::clone(&verifier) as Arc<dyn AggregateVerifierClient>,
-            Arc::clone(&anchor_registry),
-        ),
-        validator: OutputValidator::new(Arc::clone(&l2)),
-        proof_requester: Arc::new(NotifyingProofRequester {
-            inner: succeeded_zk_prover(),
-            proof_polled: Arc::clone(&proof_polled),
-        }),
-        submitter: submitter.clone(),
-        l1_provider: Arc::new(MockL1::failure("unused")),
-        verifier_client: Arc::clone(&verifier) as Arc<dyn AggregateVerifierClient>,
-        anchor_updater: AnchorUpdater::new(
-            factory,
-            anchor_registry,
-            l2 as Arc<dyn base_proof_rpc::L2Provider>,
-            Address::repeat_byte(0xAA),
-            1,
-        ),
-        poll_interval: Duration::from_millis(10),
-        max_proof_duration: Duration::from_secs(4 * 60 * 60),
-        tee_submit_retry_limit: 3,
-        cancel: cancel.child_token(),
-    });
-
-    // Queue ZK proofs for both invalid games before starting BondManager.
-    driver.step().await.unwrap();
-    assert_eq!(driver.proof_manager.pending_proofs_len(), 2);
-
-    let bond_handle = tokio::spawn(bond_manager.run(
-        Arc::clone(&verifier) as Arc<dyn AggregateVerifierClient>,
-        submitter,
-        cancel.child_token(),
-    ));
+    let mut fixture = SharedSubmitterFixture::start(true, true, Duration::ZERO).await;
 
     // Pause BondManager inside eth_estimateGas so Driver attempts to submit concurrently.
-    rpc_state.bond_estimate_started.notified().await;
+    fixture.rpc_state.bond_estimate_started.notified().await;
 
-    let step2 = tokio::spawn(async move {
-        driver.step().await.unwrap();
-    });
-    proof_polled.notified().await;
+    let step2 = fixture.spawn_driver_step();
+    fixture
+        .wait_for_driver_contention(
+            "dispute must stay queued behind in-flight bond eth_estimateGas",
+        )
+        .await;
 
     // While BondManager is paused inside eth_estimateGas, Driver must stay queued on
     // ChallengeSubmitter::send_lock and neither query nonces nor publish a dispute.
-    assert!(
-        tokio::time::timeout(Duration::from_millis(50), rpc_state.dispute_published.notified())
-            .await
-            .is_err(),
-        "dispute must stay queued behind in-flight bond eth_estimateGas",
-    );
-    assert_eq!(rpc_state.nonce_queries.load(Ordering::SeqCst), 0);
-    assert!(rpc_state.published.lock().unwrap().is_empty());
+    assert_eq!(fixture.rpc_state.nonce_queries.load(Ordering::SeqCst), 0);
+    assert!(fixture.rpc_state.published.lock().unwrap().is_empty());
 
     // Release BondManager's eth_estimateGas with ExecutionReverted (simulating another actor
     // winning permissionless claimCredit). With serialized send(), no nonce was allocated before
     // estimate_gas failed, so Driver publishes both disputes starting at nonce 0 with no gap.
-    rpc_state.bond_estimate_release.notify_one();
-    bond_pass_done.notified().await;
+    fixture.rpc_state.bond_estimate_release.notify_one();
+    fixture.bond_pass_done.notified().await;
     step2.await.unwrap();
 
-    cancel.cancel();
-    tx_manager.close();
-    bond_handle.await.unwrap();
-    rpc_handle.abort();
+    let rpc_state = fixture.shutdown().await;
 
     let published = rpc_state.published.lock().unwrap().clone();
     assert_eq!(published.len(), 2, "only the two dispute txs should publish, got {published:?}");
@@ -1969,157 +1938,33 @@ async fn test_driver_and_bond_manager_no_nonce_gap_on_pre_publish_revert() {
 
 #[tokio::test]
 async fn test_driver_and_bond_manager_preserve_distinct_nonces_across_send_timeout() {
-    let claim_addr = Address::repeat_byte(0xEE);
-    let bond_game = addr(0);
-    let invalid_game_1 = addr(1);
-    let invalid_game_2 = addr(2);
-
-    let signer = PrivateKeySigner::random();
-    let bond_pass_finished = Arc::new(AtomicBool::new(false));
-    let rpc_state = Arc::new(MockL1RpcState {
-        sender: signer.address(),
-        bond_game,
-        block_hash: B256::repeat_byte(0x11),
-        chain_nonce: AtomicUsize::new(0),
-        nonce_queries: AtomicUsize::new(0),
-        bond_receipt_polls: AtomicUsize::new(0),
-        revert_bond_estimate_gas: false,
-        release_disputes: AtomicBool::new(false),
-        bond_pass_finished: Arc::clone(&bond_pass_finished),
-        dispute_published_during_bond: AtomicBool::new(false),
-        bond_estimate_started: tokio::sync::Notify::new(),
-        bond_estimate_release: tokio::sync::Notify::new(),
-        bond_polled: tokio::sync::Notify::new(),
-        dispute_published: tokio::sync::Notify::new(),
-        published: Mutex::new(Vec::new()),
-        confirmed_disputes: Mutex::new(HashSet::new()),
-    });
-    let (rpc_url, rpc_handle) = spawn_mock_l1_rpc(Arc::clone(&rpc_state)).await;
-
-    let tx_manager = SimpleTxManager::new(
-        RootProvider::new_http(rpc_url.clone()),
-        SignerConfig::local(signer),
-        TxManagerConfig {
-            num_confirmations: 1,
-            receipt_query_interval: Duration::from_millis(15),
-            resubmission_timeout: Duration::from_secs(60),
-            tx_send_timeout: Duration::from_millis(250),
-            tx_not_in_mempool_timeout: Duration::ZERO,
-            network_timeout: Duration::from_secs(5),
-            ..TxManagerConfig::default()
-        },
-        1,
-        Arc::new(NoopTxMetrics),
-    )
-    .await
-    .unwrap();
-    let submitter = ChallengeSubmitter::new(tx_manager.clone());
-
-    let (l2, _, root_15, _root_20) = base_game_mocks();
-    let bond_state = MockGameState {
-        status: GameStatus::DefenderWins,
-        bond_recipient: claim_addr,
-        resolved_at: 2_000_000_000,
-        bond_unlocked: false,
-        ..game_state(10)
-    };
-    let invalid_state = MockGameState {
-        tee_prover: DEFAULT_TEE_PROVER,
-        intermediate_output_roots: vec![root_15, BOGUS_ROOT],
-        ..game_state(20)
-    };
-    let factory: Arc<dyn DisputeGameFactoryClient> = Arc::new(MockDisputeGameFactory::new(vec![
-        factory_game(0, 0),
-        factory_game(1, 0),
-        factory_game(2, 0),
-    ]));
-    let verifier = Arc::new(MockAggregateVerifier::new(HashMap::from([
-        (bond_game, bond_state),
-        (invalid_game_1, invalid_state.clone()),
-        (invalid_game_2, invalid_state),
-    ])));
-    let anchor_registry = mock_anchor_registry(Address::ZERO);
-    let cancel = CancellationToken::new();
-
-    let bond_timed_out = Arc::new(tokio::sync::Notify::new());
-    let bond_manager = BondManager::new(
-        BondManagerConfig {
-            claim_addresses: vec![claim_addr],
-            l1_rpc_url: rpc_url,
-            lookback: 1000,
-            discovery_interval: Duration::from_secs(300),
-            metrics_enabled: false,
-        },
-        Arc::clone(&factory),
-        Arc::clone(&l2) as Arc<dyn base_proof_rpc::L2Provider>,
-        SleepNotifyingClock { bond_pass_finished, sleep_started: Arc::clone(&bond_timed_out) },
-    );
-    let proof_polled = Arc::new(tokio::sync::Notify::new());
-
-    let mut driver = Driver::new(DriverComponents {
-        scanner: GameScanner::new(
-            Arc::clone(&factory),
-            Arc::clone(&verifier) as Arc<dyn AggregateVerifierClient>,
-            Arc::clone(&anchor_registry),
-        ),
-        validator: OutputValidator::new(Arc::clone(&l2)),
-        proof_requester: Arc::new(NotifyingProofRequester {
-            inner: succeeded_zk_prover(),
-            proof_polled: Arc::clone(&proof_polled),
-        }),
-        submitter: submitter.clone(),
-        l1_provider: Arc::new(MockL1::failure("unused")),
-        verifier_client: Arc::clone(&verifier) as Arc<dyn AggregateVerifierClient>,
-        anchor_updater: AnchorUpdater::new(
-            factory,
-            anchor_registry,
-            l2 as Arc<dyn base_proof_rpc::L2Provider>,
-            Address::repeat_byte(0xAA),
-            1,
-        ),
-        poll_interval: Duration::from_millis(10),
-        max_proof_duration: Duration::from_secs(4 * 60 * 60),
-        tee_submit_retry_limit: 3,
-        cancel: cancel.child_token(),
-    });
-
-    // Step 1 queues ZK proofs for both invalid games before starting BondManager.
-    driver.step().await.unwrap();
-    assert_eq!(driver.proof_manager.pending_proofs_len(), 2);
-
-    let bond_handle = tokio::spawn(bond_manager.run(
-        Arc::clone(&verifier) as Arc<dyn AggregateVerifierClient>,
-        submitter,
-        cancel.child_token(),
-    ));
+    let mut fixture = SharedSubmitterFixture::start(false, false, Duration::from_millis(250)).await;
 
     // Wait until BondManager has published nonce 0 and is actively polling receipts.
-    rpc_state.bond_polled.notified().await;
+    fixture.rpc_state.bond_polled.notified().await;
 
     // Simulate the bond tx landing onchain right as it times out so latest nonce advances to 1.
     // Hold dispute receipts back until after BondManager's SendTimeout completes: without
     // ChallengeSubmitter::send_lock, Driver would publish nonce 1 while BondManager is still live,
     // then BondManager's SendTimeout nonce reset would collide with the live dispute on nonce 1.
-    rpc_state.chain_nonce.store(1, Ordering::SeqCst);
-    let step2 = tokio::spawn(async move {
-        driver.step().await.unwrap();
-    });
-    proof_polled.notified().await;
+    fixture.rpc_state.chain_nonce.store(1, Ordering::SeqCst);
+    let step2 = fixture.spawn_driver_step();
+    fixture
+        .wait_for_driver_contention("dispute must not publish while the bond tx is still in flight")
+        .await;
 
-    bond_timed_out.notified().await;
+    fixture.bond_pass_done.notified().await;
     assert!(
-        !rpc_state.dispute_published_during_bond.load(Ordering::SeqCst),
+        !fixture.rpc_state.dispute_published_during_bond.load(Ordering::SeqCst),
         "dispute must not publish while the bond tx is still in flight",
     );
-    assert_eq!(rpc_state.published.lock().unwrap().len(), 1);
+    assert_eq!(fixture.rpc_state.published.lock().unwrap().len(), 1);
 
-    rpc_state.release_disputes.store(true, Ordering::SeqCst);
+    fixture.rpc_state.release_disputes.store(true, Ordering::SeqCst);
     step2.await.unwrap();
 
-    cancel.cancel();
-    tx_manager.close();
-    bond_handle.await.unwrap();
-    rpc_handle.abort();
+    let bond_game = fixture.bond_game;
+    let rpc_state = fixture.shutdown().await;
 
     let published = rpc_state.published.lock().unwrap().clone();
     assert_eq!(published.len(), 3, "expected 1 bond tx and 2 dispute txs, got {published:?}");
