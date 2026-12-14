@@ -417,17 +417,18 @@ assert_eq "17f resolve creates nothing" "$(jq '.create | length' <<< "$plan_f3")
 assert_eq "17f resolve patches comment 9001" "$(jq '.patch | length' <<< "$plan_f3")" "1"
 assert_contains "17f resolves cleanly" "$(jq -r '.patch[0].body' <<< "$plan_f3")" "**Resolved (\`666666666666\`)** — no longer triggered (first flagged \`111111111111\`, last seen \`555555555555\`)."
 
-# 17g: Same push moves finding to src/bond.rs AND Hunter discovers it there (even at a different line) -> reconciles to 1 finding on comment 9001 without doubled body
-cat > "$tmp/skeptic-both-moved.json" <<'EOF'
-{"subtype":"success","is_error":false,"structured_output":{"verdicts":[{"index":0,"verdict":"violation","reason":"Confirmed by Hunter","title":"Concurrent nonce reset","file":"src/bond.rs","line":42,"summary":"Moved to bond.rs and still shares NonceState.","open_question":""},{"index":1,"verdict":"violation","reason":"Prior finding moved here","title":"Concurrent nonce reset","file":"src/bond.rs","line":45,"summary":"Moved to bond.rs and still shares NonceState.","open_question":""}]}}
+# 17g: Same push moves finding to src/bond.rs AND Hunter discovers it there:
+#   (a) same line -> reconciles and dedupes to 1 finding on comment 9001 without doubled body
+#   (b) distinct line confirmed by Skeptic -> both attach to comment 9001 instead of silently dropping the new finding
+cat > "$tmp/skeptic-both-moved-same.json" <<'EOF'
+{"subtype":"success","is_error":false,"structured_output":{"verdicts":[{"index":0,"verdict":"violation","reason":"Confirmed by Hunter","title":"Concurrent nonce reset","file":"src/bond.rs","line":42,"summary":"Moved to bond.rs and still shares NonceState.","open_question":""},{"index":1,"verdict":"violation","reason":"Prior finding moved here","title":"Concurrent nonce reset","file":"src/bond.rs","line":42,"summary":"Moved to bond.rs and still shares NonceState.","open_question":""}]}}
 EOF
 : > "$tmp/calls-g.log"
 (cd "$repo_dir" && CLAUDE_BIN="$mock_claude" MOCK_CALLS_LOG="$tmp/calls-g.log" \
-  MOCK_HUNTER_OUT="$tmp/hunter-moved.json" MOCK_SKEPTIC_OUT="$tmp/skeptic-both-moved.json" \
+  MOCK_HUNTER_OUT="$tmp/hunter-moved.json" MOCK_SKEPTIC_OUT="$tmp/skeptic-both-moved-same.json" \
   PRIOR_COMMENTS_JSON="$tmp/prior-open-9001.json" \
   "$review_sh" "$base_docs" "$head_code" "$tmp/out-17g")
-assert_eq "17g reconciles to 1 finding" "$(jq '.findings | length' "$tmp/out-17g/findings.json")" "1"
-assert_eq "17g keeps prior_open line" "$(jq '.findings[0].line' "$tmp/out-17g/findings.json")" "45"
+assert_eq "17g same-line reconciles to 1 finding" "$(jq '.findings | length' "$tmp/out-17g/findings.json")" "1"
 plan_g="$(run_plan "$sha4" "$(cat "$tmp/out-17g/findings.json")" "$(cat "$tmp/prior-open-9001.json")")"
 assert_eq "17g no duplicate create" "$(jq '.create | length' <<< "$plan_g")" "0"
 assert_eq "17g refreshes comment 9001" "$(jq '.patch | length' <<< "$plan_g")" "1"
@@ -436,13 +437,30 @@ body_g="$(jq -r '.patch[0].body' <<< "$plan_g")"
 assert_contains "17g records moved file metadata" "$body_g" "file=c3JjL2JvbmQucnM= -->"
 assert_not_contains "17g no doubled body separator" "$body_g" $'\n---\n'
 
+cat > "$tmp/skeptic-both-moved-distinct.json" <<'EOF'
+{"subtype":"success","is_error":false,"structured_output":{"verdicts":[{"index":0,"verdict":"violation","reason":"Separate break in bond.rs","title":"Second nonce reset","file":"src/bond.rs","line":88,"summary":"Distinct break in bond.rs line 88.","open_question":""},{"index":1,"verdict":"violation","reason":"Prior finding moved here","title":"Concurrent nonce reset","file":"src/bond.rs","line":42,"summary":"Moved to bond.rs line 42.","open_question":""}]}}
+EOF
+: > "$tmp/calls-g2.log"
+(cd "$repo_dir" && CLAUDE_BIN="$mock_claude" MOCK_CALLS_LOG="$tmp/calls-g2.log" \
+  MOCK_HUNTER_OUT="$tmp/hunter-moved.json" MOCK_SKEPTIC_OUT="$tmp/skeptic-both-moved-distinct.json" \
+  PRIOR_COMMENTS_JSON="$tmp/prior-open-9001.json" \
+  "$review_sh" "$base_docs" "$head_code" "$tmp/out-17g2")
+assert_eq "17g distinct-line preserves both findings" "$(jq '.findings | length' "$tmp/out-17g2/findings.json")" "2"
+plan_g2="$(run_plan "$sha4" "$(cat "$tmp/out-17g2/findings.json")" "$(cat "$tmp/prior-open-9001.json")")"
+assert_eq "17g distinct-line no duplicate create" "$(jq '.create | length' <<< "$plan_g2")" "0"
+assert_eq "17g distinct-line patches comment 9001" "$(jq '.patch | length' <<< "$plan_g2")" "1"
+body_g2="$(jq -r '.patch[0].body' <<< "$plan_g2")"
+assert_contains "17g distinct-line keeps line 42" "$body_g2" "src/bond.rs:42"
+assert_contains "17g distinct-line keeps line 88" "$body_g2" "src/bond.rs:88"
+assert_contains "17g distinct-line groups with separator" "$body_g2" $'\n---\n'
+
 # 17h: Two distinct prior_open keys converging on the same post-PR file:line -> neither is dropped or falsely resolved
 f_other='{"invariant":"tx-manager#2","invariant_file":"docs/invariants/tx-manager.md","invariant_line":8,"verdict":"violation","title":"Caller nonce reset","file":"src/caller.rs","line":10,"summary":"Caller triggers concurrent reset.","open_question":""}'
 open_comment_other="$(run_plan "$sha1" "{\"status\":\"findings\",\"inv_rev_sha\":\"$base_docs\",\"findings\":[$f_other]}" '[]' | jq -r '.create[0]')"
 jq -n --arg b1 "$open_comment_a" --arg b2 "$open_comment_other" '[{id: 9001, body: $b1}, {id: 9002, body: $b2}]' > "$tmp/prior-two-keys.json"
 : > "$tmp/calls-h.log"
 (cd "$repo_dir" && CLAUDE_BIN="$mock_claude" MOCK_CALLS_LOG="$tmp/calls-h.log" \
-  MOCK_HUNTER_OUT="$tmp/hunter-empty.json" MOCK_SKEPTIC_OUT="$tmp/skeptic-both-moved.json" \
+  MOCK_HUNTER_OUT="$tmp/hunter-empty.json" MOCK_SKEPTIC_OUT="$tmp/skeptic-both-moved-same.json" \
   PRIOR_COMMENTS_JSON="$tmp/prior-two-keys.json" \
   "$review_sh" "$base_docs" "$head_code" "$tmp/out-17h")
 assert_eq "17h preserves both distinct keys" "$(jq '.findings | length' "$tmp/out-17h/findings.json")" "2"
@@ -450,6 +468,27 @@ plan_h="$(run_plan "$sha4" "$(cat "$tmp/out-17h/findings.json")" "$(cat "$tmp/pr
 assert_eq "17h no duplicate create" "$(jq '.create | length' <<< "$plan_h")" "0"
 assert_eq "17h patches both comments" "$(jq '.patch | length' <<< "$plan_h")" "2"
 assert_not_contains "17h neither falsely resolved" "$(jq -r '.patch[].body' <<< "$plan_h")" "status=resolved"
+
+# 17i: >10 open prior comments -> oldest overflow keys are emitted in unverified_keys and stay open instead of falsely resolving
+prior_12='[]'
+for i in $(seq 1 12); do
+  f_i="$(jq -n --arg f "src/f${i}.rs" '{invariant:"tx-manager#2",invariant_file:"docs/invariants/tx-manager.md",invariant_line:8,verdict:"violation",title:"Overflow test",file:$f,line:1,summary:"Test.",open_question:""}')"
+  c_i="$(run_plan "$sha1" "{\"status\":\"findings\",\"inv_rev_sha\":\"$base_docs\",\"findings\":[$f_i]}" '[]' | jq -r '.create[0]')"
+  prior_12="$(jq --argjson id "$((9100 + i))" --arg b "$c_i" '. + [{id:$id,body:$b}]' <<< "$prior_12")"
+done
+printf '%s' "$prior_12" > "$tmp/prior-12.json"
+jq -n '{subtype:"success",is_error:false,structured_output:{verdicts:[range(10) | {index:.,verdict:"rejected",reason:"Fixed",title:"Fixed",file:"src/f.rs",line:1,summary:"Fixed.",open_question:""}]}}' > "$tmp/skeptic-reject-10.json"
+: > "$tmp/calls-i.log"
+(cd "$repo_dir" && CLAUDE_BIN="$mock_claude" MOCK_CALLS_LOG="$tmp/calls-i.log" \
+  MOCK_HUNTER_OUT="$tmp/hunter-empty.json" MOCK_SKEPTIC_OUT="$tmp/skeptic-reject-10.json" \
+  PRIOR_COMMENTS_JSON="$tmp/prior-12.json" \
+  "$review_sh" "$base_docs" "$head_code" "$tmp/out-17i")
+assert_eq "17i caps Skeptic candidates at 10" "$(jq 'length' "$tmp/out-17i/candidates.json")" "10"
+assert_eq "17i records 2 unverified overflow keys" "$(jq '.unverified_keys | length' "$tmp/out-17i/findings.json")" "2"
+plan_i="$(run_plan "$sha4" "$(cat "$tmp/out-17i/findings.json")" "$prior_12")"
+assert_eq "17i resolves only the 10 checked comments" "$(jq '.patch | length' <<< "$plan_i")" "10"
+assert_not_contains "17i leaves oldest comment 9101 open" "$(jq -r '.patch[].id' <<< "$plan_i")" "9101"
+assert_not_contains "17i leaves second oldest comment 9102 open" "$(jq -r '.patch[].id' <<< "$plan_i")" "9102"
 
 # 17e: Clean PR with 0 Hunter candidates & 0 prior open comments -> Skeptic NOT invoked
 : > "$tmp/calls-e.log"

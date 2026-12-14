@@ -136,6 +136,7 @@ def render_closed_comment($comment; $short; $heading; $reason):
         | map({ key: .[0]._key, items: map(del(._key)) })
       ) as $groups
     | ($groups | map(.key)) as $current_keys
+    | ($current_keys + (.unverified_keys // [])) as $keep_keys
     | {
         summary: (if $has_findings then render_summary($repo; $sha; $inv_sha; $short; $findings) else "" end),
         create: [
@@ -158,7 +159,7 @@ def render_closed_comment($comment; $short; $heading; $reason):
           ]
           + [
             $open_groups[]
-            | select((.key as $k | $current_keys | index($k)) == null)
+            | select((.key as $k | $keep_keys | index($k)) == null)
             | .all[]
             | { id: .id, body: render_closed_comment(.; $short; "Resolved"; "no longer triggered") }
           ]

@@ -152,10 +152,12 @@ if [ -n "$prior_comments" ] && [ -s "$prior_comments" ]; then
           }
       )
     | sort_by(.id)
-    | .[-10:]
-  ' "$prior_comments" > "$out/prior-open.json"
+  ' "$prior_comments" > "$out/prior-open-all.json"
+  jq '.[-10:]' "$out/prior-open-all.json" > "$out/prior-open.json"
+  jq 'if length > 10 then .[:-10] | map(.key) else [] end' "$out/prior-open-all.json" > "$out/unverified-keys.json"
 else
   echo '[]' > "$out/prior-open.json"
+  echo '[]' > "$out/unverified-keys.json"
 fi
 
 # 2. Hunter: inspect diff + ALL invariant docs + full post-PR repository read-only.
@@ -251,6 +253,7 @@ jq \
   --arg inv_sha "$inv_sha" \
   --slurpfile c "$out/candidates.json" \
   --slurpfile inv_lines "$out/invariant-lines.json" \
+  --slurpfile unverified "$out/unverified-keys.json" \
   --slurpfile inv_docs "$out/invariant-docs.json" '
   def norm_file: gsub("^\\./+"; "");
   def pair_key($inv; $file): ($inv + "\u0000" + ($file | norm_file));
@@ -275,7 +278,13 @@ jq \
       }
   ]
   | (map(select(.comment_key != null) | { (pair_key(.invariant; .file)): .comment_key }) | add // {}) as $key_by_pair
-  | map(select(.comment_key != null or $key_by_pair[pair_key(.invariant; .file)] == null))
+  | map(
+      if .comment_key == null and $key_by_pair[pair_key(.invariant; .file)] != null then
+        . + { comment_key: $key_by_pair[pair_key(.invariant; .file)] }
+      else
+        .
+      end
+    )
   | reduce .[] as $item (
       { seen: {}, items: [] };
       (($item.comment_key // "") + "\u0000" + $item.invariant + "\u0000" + $item.file + "\u0000" + ($item.line | tostring)) as $dk
@@ -287,6 +296,7 @@ jq \
   | {
       status: (if length > 0 then "findings" else "clean" end),
       inv_rev_sha: $inv_sha,
+      unverified_keys: $unverified[0],
       findings: .
     }
 ' "$out/skeptic.json" > "$out/findings.json"
