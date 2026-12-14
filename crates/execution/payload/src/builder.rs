@@ -854,7 +854,7 @@ pub struct ExecutionInfo {
     /// Transaction hashes that exceeded a per-transaction resource limit and should be
     /// permanently removed from the pool and recorded in the shared rejection cache.
     pub permanently_rejected_txs: Vec<TxHash>,
-    /// Validity transactions that failed because their sender cannot pay for them, for example
+    /// Validity transactions their sender or gas payer cannot pay for, for example
     /// after an L1 fee rise or a balance drop. They are removed from the pool so later builds do
     /// not retry them, but are not cached as rejected: once funded, the sender can resubmit.
     pub unpayable_validity_txs: Vec<TxHash>,
@@ -1456,12 +1456,13 @@ where
                     "skipping transaction unable to pay gas plus declared coinbase tip"
                 );
                 if has_validity_predicates {
+                    info.unpayable_validity_txs.push(tx_hash);
                     self.emit_validity_rejection(
                         tx_hash,
                         validity_consideration_index,
                         "unaffordable_coinbase_tip",
                         "sender and gas payer cannot cover worst-case gas plus the declared coinbase tip",
-                        false,
+                        true,
                     );
                 }
                 Self::skip_current(&mut best_txs, tx.sender(), tx.nonce(), replay_independent);
@@ -1881,13 +1882,17 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    use alloy_consensus::{Header, SignableTransaction, Transaction, TxEip1559};
+    use alloy_consensus::{
+        Header, SignableTransaction, Transaction, TxEip1559, transaction::Recovered,
+    };
     use alloy_eips::eip2718::Encodable2718;
     use alloy_evm::Evm;
-    use alloy_primitives::{Address, B256, Signature, StorageKey, TxHash, TxKind, U256};
+    use alloy_primitives::{Address, B256, Bytes, Signature, StorageKey, TxHash, TxKind, U256};
     use base_bundles::{MeterBundleResponse, OpcodeGas, TransactionResult};
     use base_common_chains::{BaseUpgrade, ChainConfig};
-    use base_common_consensus::{BasePrimitives, BaseTxEnvelope, Predeploys, TxDeposit};
+    use base_common_consensus::{
+        BasePrimitives, BaseTxEnvelope, Call, Predeploys, TxBase, TxBaseSigned, TxDeposit,
+    };
     use base_common_evm::{BaseTime, L1BlockInfo};
     use base_execution_chainspec::{BaseChainSpec, BaseChainSpecBuilder};
     use base_execution_evm::BaseEvmConfig;
@@ -2538,6 +2543,32 @@ mod tests {
         (outcome, evicted)
     }
 
+    /// A Base transaction from `sender` that tips the sequencer fee vault, with gas paid by
+    /// `payer` or, when `None`, by the sender.
+    fn tipped_base_transaction(sender: Address, payer: Option<Address>) -> BasePooledTransaction {
+        let tx = TxBase {
+            chain_id: 8_453,
+            gas_limit: 100_000,
+            max_fee_per_gas: 2_000_000_000,
+            // Test blocks have a zero base fee, so the priority fee makes the gas prepay non-zero.
+            max_priority_fee_per_gas: 1,
+            payer,
+            calls: vec![vec![Call {
+                to: Predeploys::SEQUENCER_FEE_VAULT,
+                value: U256::from(1_000),
+                data: Bytes::new(),
+            }]],
+            ..Default::default()
+        };
+        let envelope = BaseTxEnvelope::Base(TxBaseSigned::new(
+            tx,
+            Bytes::from(vec![0u8; 65]),
+            Bytes::from(vec![0u8; 65]),
+        ));
+        let encoded_len = envelope.encode_2718_len();
+        BasePooledTransaction::new(Recovered::new_unchecked(envelope, sender), encoded_len)
+    }
+
     fn block_one_predicate() -> Vec<ValidityPredicate> {
         vec![ValidityPredicate::BlockNumber { op: ValidityOperator::Equal, value: U256::ONE }]
     }
@@ -2617,8 +2648,16 @@ mod tests {
             .with_validity_predicates(block_one_predicate());
         // Fails EVM validation for a reason unrelated to funds, so it stays pooled.
         let nonce_gap = pool_transaction(7).with_validity_predicates(block_one_predicate());
-        let unpayable_hash = *unpayable.hash();
-        let mut provider = funded_provider(&[]);
+        // Caught by the coinbase tip check before execution: one pays its own gas and one has
+        // an unfunded gas payer.
+        let self_paid_tip = tipped_base_transaction(Address::repeat_byte(0x51), None)
+            .with_validity_predicates(block_one_predicate());
+        let sponsored_tip =
+            tipped_base_transaction(Address::repeat_byte(0x52), Some(Address::repeat_byte(0x53)))
+                .with_validity_predicates(block_one_predicate());
+        let unpayable_hashes =
+            vec![*unpayable.hash(), *self_paid_tip.hash(), *sponsored_tip.hash()];
+        let mut provider = funded_provider(&[sponsored_tip.sender()]);
         provider.insert_account(
             unpayable.sender(),
             Account { balance: U256::from(10u64.pow(14)), ..Default::default() },
@@ -2629,10 +2668,10 @@ mod tests {
         let (outcome, evicted) = build_recording_evictions(
             &provider,
             pool_payload_context(DENIM_TIMESTAMP),
-            TestParkableTransactions::new(vec![unpayable, nonce_gap]),
+            TestParkableTransactions::new(vec![unpayable, nonce_gap, self_paid_tip, sponsored_tip]),
         );
         assert_eq!(included_tx_count(outcome), 0);
-        assert_eq!(evicted, vec![unpayable_hash]);
+        assert_eq!(evicted, unpayable_hashes);
 
         // The same shortfall on a transaction without validity predicates is only skipped.
         let (outcome, evicted) = build_recording_evictions(
