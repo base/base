@@ -126,8 +126,8 @@ mod tests {
 
     use super::{ProposerProofAdapter, TeeSessionKey};
     use crate::{
-        CollectorOutcome, DriverConfig, DryRunProposer, ProofCollector, ProofDispatcher,
-        ProofSubmitter, ProposalOutcome, ProposerError, RecoveredState,
+        CollectorOutcome, DispatcherCursor, DriverConfig, DryRunProposer, ProofCollector,
+        ProofDispatcher, ProofSubmitter, ProposalOutcome, ProposerError, RecoveredState,
         test_utils::{
             MockAggregateVerifier, MockDisputeGameFactory, MockL1, MockL2, MockProofRequester,
             MockRollupClient, test_fixed_interval_resolver, test_proposal, test_sync_status,
@@ -233,6 +233,7 @@ mod tests {
                 Arc::<MockRollupClient>::clone(&rollup_client),
                 Arc::clone(&intervals),
                 proposer_address,
+                ProofDispatcher::DEFAULT_MAX_IN_FLIGHT_PROOFS,
             );
             let submitter = ProofSubmitter::new(
                 Arc::new(DryRunProposer),
@@ -256,10 +257,17 @@ mod tests {
                 output_root: B256::repeat_byte(0x03),
                 l2_block_number: 100,
             };
-            let mut dispatch_cursor = initial;
+            let mut dispatch_cursor = DispatcherCursor::from_recovered(&initial);
             let sync_status = test_sync_status(200, B256::ZERO);
             let dispatched_through = AtomicU64::new(0);
-            dispatcher.tick(&mut dispatch_cursor, &sync_status, &dispatched_through).await;
+            dispatcher
+                .tick(
+                    &mut dispatch_cursor,
+                    initial.l2_block_number,
+                    &sync_status,
+                    &dispatched_through,
+                )
+                .await;
 
             let expected_session_id = ProposerProofAdapter::tee_session_id(&TeeSessionKey {
                 agreed_l2_output_root: initial.output_root,

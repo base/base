@@ -7,6 +7,8 @@ use base_cli_utils::CliStyles;
 use clap::{Args, Parser};
 use url::Url;
 
+use crate::ProofDispatcher;
+
 base_cli_utils::define_cli_env!("BASE_PROPOSER");
 base_cli_utils::define_log_args!("BASE_PROPOSER");
 base_cli_utils::define_metrics_args!("BASE_PROPOSER", 7300);
@@ -136,6 +138,15 @@ pub struct ProposerArgs {
     )]
     pub recovery_scan_concurrency: NonZeroUsize,
 
+    /// Maximum number of proof ranges dispatched ahead of the confirmed tip.
+    #[arg(
+        long = "max-in-flight-proofs",
+        env = cli_env!("MAX_IN_FLIGHT_PROOFS"),
+        default_value_t = ProofDispatcher::DEFAULT_MAX_IN_FLIGHT_PROOFS,
+        value_parser = clap::value_parser!(NonZeroUsize)
+    )]
+    pub max_in_flight_proofs: NonZeroUsize,
+
     /// Transaction manager configuration.
     #[command(flatten)]
     pub tx_manager: TxManagerCli,
@@ -201,6 +212,7 @@ mod tests {
         assert_eq!(cli.proposer.rpc_max_retries, 5);
         assert_eq!(cli.proposer.rpc_retry_initial_delay, Duration::from_millis(100));
         assert_eq!(cli.proposer.rpc_retry_max_delay, Duration::from_secs(10));
+        assert_eq!(cli.proposer.max_in_flight_proofs.get(), 8);
     }
 
     #[test]
@@ -222,6 +234,31 @@ mod tests {
             "--rollup-rpc",
             "http://localhost:7545",
             "--recovery-scan-concurrency",
+            "0",
+        ]);
+
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_max_in_flight_proofs_zero_rejected() {
+        let result = Cli::try_parse_from([
+            "proposer",
+            "--prover-rpc",
+            "http://localhost:8080",
+            "--l1-eth-rpc",
+            "http://localhost:8545",
+            "--l2-eth-rpc",
+            "http://localhost:9545",
+            "--anchor-state-registry-addr",
+            "0x1234567890123456789012345678901234567890",
+            "--dispute-game-factory-addr",
+            "0x2234567890123456789012345678901234567890",
+            "--game-type",
+            "1",
+            "--rollup-rpc",
+            "http://localhost:7545",
+            "--max-in-flight-proofs",
             "0",
         ]);
 

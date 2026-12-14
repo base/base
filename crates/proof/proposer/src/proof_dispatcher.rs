@@ -1,8 +1,12 @@
 //! Proof request construction and dispatch helpers for proposer TEE proofs.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
+use std::{
+    collections::VecDeque,
+    num::NonZeroUsize,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use alloy_eips::BlockNumberOrTag;
@@ -24,6 +28,77 @@ use crate::{
     proposal_intervals::{IntervalResolver, Intervals},
 };
 
+/// Tracks the dispatcher's L2 proof cursor and the target blocks currently
+/// dispatched ahead of the confirmed tip.
+///
+/// Unlike [`RecoveredState`], the dispatcher does not track an onchain
+/// `parent_address` because proof requests depend only on the agreed L2 block
+/// and output root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DispatcherCursor {
+    output_root: B256,
+    l2_block_number: u64,
+    in_flight_targets: VecDeque<u64>,
+}
+
+impl DispatcherCursor {
+    /// Creates a dispatcher cursor positioned at `l2_block_number` and `output_root`
+    /// with no in-flight proof requests.
+    pub const fn new(l2_block_number: u64, output_root: B256) -> Self {
+        Self { output_root, l2_block_number, in_flight_targets: VecDeque::new() }
+    }
+
+    /// Creates a dispatcher cursor initialized from an onchain [`RecoveredState`].
+    pub const fn from_recovered(recovered: &RecoveredState) -> Self {
+        Self::new(recovered.l2_block_number, recovered.output_root)
+    }
+
+    /// Returns the L2 block number of the dispatcher's current frontier.
+    pub const fn l2_block_number(&self) -> u64 {
+        self.l2_block_number
+    }
+
+    /// Returns the output root at the dispatcher's current frontier.
+    pub const fn output_root(&self) -> B256 {
+        self.output_root
+    }
+
+    /// Returns the number of dispatched proof ranges not yet confirmed at or below the tip.
+    pub fn in_flight(&self) -> usize {
+        self.in_flight_targets.len()
+    }
+
+    /// Advances the cursor from a newer onchain [`RecoveredState`] and drops any
+    /// in-flight targets now confirmed at or below `recovered.l2_block_number`.
+    pub fn advance_recovered(&mut self, recovered: &RecoveredState) {
+        self.prune_confirmed(recovered.l2_block_number);
+        if recovered.l2_block_number > self.l2_block_number {
+            self.l2_block_number = recovered.l2_block_number;
+            self.output_root = recovered.output_root;
+        }
+    }
+
+    /// Drops in-flight targets confirmed at or below `confirmed_tip`.
+    pub fn prune_confirmed(&mut self, confirmed_tip: u64) {
+        while self.in_flight_targets.front().is_some_and(|&block| block <= confirmed_tip) {
+            self.in_flight_targets.pop_front();
+        }
+    }
+
+    fn record_dispatched(
+        &mut self,
+        target_block: u64,
+        claimed_output_root: B256,
+        confirmed_tip: u64,
+    ) {
+        self.l2_block_number = target_block;
+        self.output_root = claimed_output_root;
+        if target_block > confirmed_tip {
+            self.in_flight_targets.push_back(target_block);
+        }
+    }
+}
+
 /// Builds and dispatches proposer TEE proof requests.
 pub struct ProofDispatcher {
     proof_requester: Arc<dyn ProofRequesterProvider>,
@@ -32,17 +107,22 @@ pub struct ProofDispatcher {
     rollup_client: Arc<dyn RollupProvider>,
     intervals: Arc<IntervalResolver>,
     proposer_address: Address,
+    max_in_flight_proofs: NonZeroUsize,
 }
 
 impl std::fmt::Debug for ProofDispatcher {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ProofDispatcher")
             .field("proposer_address", &self.proposer_address)
+            .field("max_in_flight_proofs", &self.max_in_flight_proofs)
             .finish_non_exhaustive()
     }
 }
 
 impl ProofDispatcher {
+    /// Default maximum number of proof ranges dispatched ahead of the confirmed tip.
+    pub const DEFAULT_MAX_IN_FLIGHT_PROOFS: NonZeroUsize = NonZeroUsize::new(8).unwrap();
+
     /// Creates a proof dispatcher.
     pub fn new(
         proof_requester: Arc<dyn ProofRequesterProvider>,
@@ -51,16 +131,25 @@ impl ProofDispatcher {
         rollup_client: Arc<dyn RollupProvider>,
         intervals: Arc<IntervalResolver>,
         proposer_address: Address,
+        max_in_flight_proofs: NonZeroUsize,
     ) -> Self {
-        Self { proof_requester, l1_client, l2_client, rollup_client, intervals, proposer_address }
+        Self {
+            proof_requester,
+            l1_client,
+            l2_client,
+            rollup_client,
+            intervals,
+            proposer_address,
+            max_in_flight_proofs,
+        }
     }
 
-    /// Builds a proof request for `target_block` using `recovered` as the agreed parent, for
+    /// Builds a proof request for `target_block` using `current` as the agreed parent, for
     /// a game created with `intervals`.
     async fn build_request(
         &self,
         target_block: u64,
-        recovered: &RecoveredState,
+        current: &DispatcherCursor,
         claimed_l2_output_root: B256,
         intervals: Intervals,
         sync_status: &SyncStatus,
@@ -68,7 +157,7 @@ impl ProofDispatcher {
         let l1_head = Self::select_l1_head_for_target(target_block, sync_status)?;
         let (l1_header, agreed_l2_head) = tokio::try_join!(
             self.l1_client.header_by_hash(l1_head.hash),
-            self.l2_client.header_by_number(BlockNumberOrTag::Number(recovered.l2_block_number)),
+            self.l2_client.header_by_number(BlockNumberOrTag::Number(current.l2_block_number)),
         )
         .map_err(ProposerError::Rpc)?;
         if l1_header.hash != l1_head.hash || l1_header.number != l1_head.number {
@@ -79,12 +168,12 @@ impl ProofDispatcher {
         }
 
         info!(
-            from_block = recovered.l2_block_number,
+            from_block = current.l2_block_number,
             to_block = target_block,
             l1_head_number = l1_header.number,
             l1_head_hash = %l1_header.hash,
             agreed_l2_head_hash = %agreed_l2_head.hash,
-            agreed_l2_output_root = %recovered.output_root,
+            agreed_l2_output_root = %current.output_root,
             claimed_l2_output_root = %claimed_l2_output_root,
             "Built proof request"
         );
@@ -92,7 +181,7 @@ impl ProofDispatcher {
         Ok(ProofRequest {
             l1_head: l1_header.hash,
             agreed_l2_head_hash: agreed_l2_head.hash,
-            agreed_l2_output_root: recovered.output_root,
+            agreed_l2_output_root: current.output_root,
             claimed_l2_output_root,
             claimed_l2_block_number: target_block,
             proposer: self.proposer_address,
@@ -192,17 +281,31 @@ impl ProofDispatcher {
         }
     }
 
-    /// Dispatches every target from the current dispatcher cursor up to the
-    /// finalized head in `sync_status`, advancing `dispatched_through`
-    /// monotonically as each target is accepted.
+    /// Dispatches targets from the current dispatcher cursor up to the
+    /// finalized head in `sync_status`, stopping once `max_in_flight_proofs`
+    /// ranges are in flight ahead of `confirmed_tip` and advancing
+    /// `dispatched_through` monotonically as each target is accepted.
     pub async fn tick(
         &self,
-        current: &mut RecoveredState,
+        current: &mut DispatcherCursor,
+        confirmed_tip: u64,
         sync_status: &SyncStatus,
         dispatched_through: &AtomicU64,
     ) {
+        current.prune_confirmed(confirmed_tip);
         let finalized_head = sync_status.finalized_l2.number;
         loop {
+            if current.in_flight() >= self.max_in_flight_proofs.get() {
+                debug!(
+                    in_flight = current.in_flight(),
+                    max_in_flight = self.max_in_flight_proofs.get(),
+                    current_block = current.l2_block_number,
+                    confirmed_tip,
+                    finalized_head,
+                    "In-flight proof limit reached, waiting for confirmed tip to advance"
+                );
+                break;
+            }
             // Resolved per target: the interval changes at the Denim activation
             // block, so the cursor's own starting block picks the cadence.
             let target =
@@ -266,8 +369,7 @@ impl ProofDispatcher {
                         from_block = current.l2_block_number,
                         "Proof request accepted by prover service"
                     );
-                    current.l2_block_number = target_block;
-                    current.output_root = claimed_l2_output_root;
+                    current.record_dispatched(target_block, claimed_l2_output_root, confirmed_tip);
                     dispatched_through.fetch_max(target_block, Ordering::Release);
                 }
                 Err(error) => {
@@ -345,15 +447,18 @@ mod tests {
         )
     }
 
-    fn cursor() -> RecoveredState {
-        RecoveredState {
-            parent_address: Address::ZERO,
-            output_root: B256::repeat_byte(0x03),
-            l2_block_number: 100,
-        }
+    fn cursor() -> DispatcherCursor {
+        DispatcherCursor::new(100, B256::repeat_byte(0x03))
     }
 
     fn dispatcher(requester: Arc<dyn ProofRequesterProvider>) -> ProofDispatcher {
+        dispatcher_with_limit(requester, ProofDispatcher::DEFAULT_MAX_IN_FLIGHT_PROOFS)
+    }
+
+    fn dispatcher_with_limit(
+        requester: Arc<dyn ProofRequesterProvider>,
+        max_in_flight_proofs: NonZeroUsize,
+    ) -> ProofDispatcher {
         let sync_status = test_sync_status(10_000, B256::ZERO);
         ProofDispatcher::new(
             requester,
@@ -366,6 +471,7 @@ mod tests {
             }),
             test_fixed_interval_resolver(100, 100),
             Address::ZERO,
+            max_in_flight_proofs,
         )
     }
 
@@ -424,17 +530,14 @@ mod tests {
             }),
             test_fixed_interval_resolver(100, 100),
             Address::repeat_byte(0x04),
+            ProofDispatcher::DEFAULT_MAX_IN_FLIGHT_PROOFS,
         );
-        let recovered = RecoveredState {
-            parent_address: Address::ZERO,
-            output_root: B256::repeat_byte(0x03),
-            l2_block_number: 100,
-        };
+        let current = DispatcherCursor::new(100, B256::repeat_byte(0x03));
 
         let err = dispatcher
             .build_request(
                 200,
-                &recovered,
+                &current,
                 B256::repeat_byte(0xaa),
                 Intervals {
                     block_interval: NonZeroU64::new(100).unwrap(),
@@ -483,19 +586,16 @@ mod tests {
     async fn tick_dispatches_all_targets_up_to_finalized_head() {
         let requester = Arc::new(MockProofRequester::default());
         let dispatcher = dispatcher(Arc::<MockProofRequester>::clone(&requester));
-        let mut current = RecoveredState {
-            parent_address: Address::ZERO,
-            output_root: B256::repeat_byte(0x03),
-            l2_block_number: 100,
-        };
+        let mut current = cursor();
 
         let dispatched_through = AtomicU64::new(0);
         dispatcher
-            .tick(&mut current, &test_sync_status(400, B256::ZERO), &dispatched_through)
+            .tick(&mut current, 100, &test_sync_status(400, B256::ZERO), &dispatched_through)
             .await;
 
         assert_eq!(requester.requests.lock().unwrap().len(), 3);
-        assert_eq!(current.l2_block_number, 400);
+        assert_eq!(current.l2_block_number(), 400);
+        assert_eq!(current.in_flight(), 3);
         assert_eq!(dispatched_through.load(Ordering::Acquire), 400);
     }
 
@@ -569,11 +669,11 @@ mod tests {
         let mut current = cursor();
         let dispatched_through = AtomicU64::new(0);
         dispatcher(Arc::new(requester))
-            .tick(&mut current, &test_sync_status(400, B256::ZERO), &dispatched_through)
+            .tick(&mut current, 100, &test_sync_status(400, B256::ZERO), &dispatched_through)
             .await;
 
-        assert_eq!(current.l2_block_number, 400);
-        assert_eq!(current.output_root, expected_parent);
+        assert_eq!(current.l2_block_number(), 400);
+        assert_eq!(current.output_root(), expected_parent);
     }
 
     #[tokio::test]
@@ -589,9 +689,9 @@ mod tests {
             let mut current = cursor();
             let dispatched_through = AtomicU64::new(0);
             dispatcher(Arc::new(requester))
-                .tick(&mut current, &test_sync_status(200, B256::ZERO), &dispatched_through)
+                .tick(&mut current, 100, &test_sync_status(200, B256::ZERO), &dispatched_through)
                 .await;
-            assert_eq!(current.l2_block_number, 200);
+            assert_eq!(current.l2_block_number(), 200);
         }
     }
 
@@ -623,9 +723,9 @@ mod tests {
             let mut current = cursor();
             let dispatched_through = AtomicU64::new(0);
             dispatcher(Arc::new(requester))
-                .tick(&mut current, &test_sync_status(200, B256::ZERO), &dispatched_through)
+                .tick(&mut current, 100, &test_sync_status(200, B256::ZERO), &dispatched_through)
                 .await;
-            assert_eq!(current.l2_block_number, 100);
+            assert_eq!(current.l2_block_number(), 100);
         }
     }
 
@@ -656,9 +756,9 @@ mod tests {
             let mut current = cursor();
             let dispatched_through = AtomicU64::new(0);
             dispatcher(Arc::new(requester))
-                .tick(&mut current, &test_sync_status(200, B256::ZERO), &dispatched_through)
+                .tick(&mut current, 100, &test_sync_status(200, B256::ZERO), &dispatched_through)
                 .await;
-            assert_eq!(current.l2_block_number, 100);
+            assert_eq!(current.l2_block_number(), 100);
         }
     }
 
@@ -685,9 +785,9 @@ mod tests {
         let mut current = cursor();
         let dispatched_through = AtomicU64::new(0);
         dispatcher(Arc::new(requester))
-            .tick(&mut current, &test_sync_status(200, B256::ZERO), &dispatched_through)
+            .tick(&mut current, 100, &test_sync_status(200, B256::ZERO), &dispatched_through)
             .await;
-        assert_eq!(current.l2_block_number, 200);
+        assert_eq!(current.l2_block_number(), 200);
     }
 
     #[tokio::test]
@@ -702,9 +802,9 @@ mod tests {
         let mut current = cursor();
         let dispatched_through = AtomicU64::new(0);
         dispatcher(Arc::new(requester))
-            .tick(&mut current, &test_sync_status(200, B256::ZERO), &dispatched_through)
+            .tick(&mut current, 100, &test_sync_status(200, B256::ZERO), &dispatched_through)
             .await;
-        assert_eq!(current.l2_block_number, 100);
+        assert_eq!(current.l2_block_number(), 100);
     }
 
     #[tokio::test]
@@ -721,10 +821,10 @@ mod tests {
         let mut current = cursor();
         let dispatched_through = AtomicU64::new(0);
         dispatcher(Arc::new(requester))
-            .tick(&mut current, &test_sync_status(400, B256::ZERO), &dispatched_through)
+            .tick(&mut current, 100, &test_sync_status(400, B256::ZERO), &dispatched_through)
             .await;
 
-        assert_eq!(current.l2_block_number, 200);
+        assert_eq!(current.l2_block_number(), 200);
         assert_eq!(dispatched_through.load(Ordering::Acquire), 200);
 
         // A pre-existing higher watermark must never be overwritten backwards.
@@ -736,8 +836,123 @@ mod tests {
             .returning(|_| Err(ProverServiceClientError::Timeout("simulated failure".into())));
         dispatched_through.store(500, Ordering::Release);
         dispatcher(Arc::new(failing_requester))
-            .tick(&mut earlier, &test_sync_status(400, B256::ZERO), &dispatched_through)
+            .tick(&mut earlier, 100, &test_sync_status(400, B256::ZERO), &dispatched_through)
             .await;
         assert_eq!(dispatched_through.load(Ordering::Acquire), 500);
+    }
+
+    #[tokio::test]
+    async fn tick_stops_at_max_in_flight_proofs_and_resumes_when_confirmed_tip_advances() {
+        let requester = Arc::new(MockProofRequester::default());
+        let dispatcher = dispatcher_with_limit(
+            Arc::<MockProofRequester>::clone(&requester),
+            NonZeroUsize::new(2).unwrap(),
+        );
+        let mut current = cursor();
+        let sync_status = test_sync_status(600, B256::ZERO);
+        let dispatched_through = AtomicU64::new(0);
+
+        // First tick dispatches at most max_in_flight_proofs (200 and 300).
+        dispatcher.tick(&mut current, 100, &sync_status, &dispatched_through).await;
+        assert_eq!(requester.requests.lock().unwrap().len(), 2);
+        assert_eq!(current.l2_block_number(), 300);
+        assert_eq!(current.in_flight(), 2);
+        assert_eq!(dispatched_through.load(Ordering::Acquire), 300);
+
+        // Next tick with unchanged confirmed_tip dispatches nothing.
+        dispatcher.tick(&mut current, 100, &sync_status, &dispatched_through).await;
+        assert_eq!(requester.requests.lock().unwrap().len(), 2);
+        assert_eq!(current.l2_block_number(), 300);
+        assert_eq!(current.in_flight(), 2);
+
+        // Confirming block 200 frees one slot and dispatches block 400.
+        dispatcher.tick(&mut current, 200, &sync_status, &dispatched_through).await;
+        assert_eq!(requester.requests.lock().unwrap().len(), 3);
+        assert_eq!(current.l2_block_number(), 400);
+        assert_eq!(current.in_flight(), 2);
+        assert_eq!(dispatched_through.load(Ordering::Acquire), 400);
+
+        // Confirming through block 400 frees both slots and dispatches 500 and 600.
+        dispatcher.tick(&mut current, 400, &sync_status, &dispatched_through).await;
+        assert_eq!(requester.requests.lock().unwrap().len(), 5);
+        assert_eq!(current.l2_block_number(), 600);
+        assert_eq!(current.in_flight(), 2);
+        assert_eq!(dispatched_through.load(Ordering::Acquire), 600);
+    }
+
+    #[tokio::test]
+    async fn tick_respects_max_in_flight_proofs_of_one() {
+        let requester = Arc::new(MockProofRequester::default());
+        let dispatcher = dispatcher_with_limit(
+            Arc::<MockProofRequester>::clone(&requester),
+            NonZeroUsize::new(1).unwrap(),
+        );
+        let mut current = cursor();
+        let sync_status = test_sync_status(400, B256::ZERO);
+        let dispatched_through = AtomicU64::new(0);
+
+        dispatcher.tick(&mut current, 100, &sync_status, &dispatched_through).await;
+        assert_eq!(requester.requests.lock().unwrap().len(), 1);
+        assert_eq!(current.l2_block_number(), 200);
+        assert_eq!(current.in_flight(), 1);
+
+        dispatcher.tick(&mut current, 100, &sync_status, &dispatched_through).await;
+        assert_eq!(requester.requests.lock().unwrap().len(), 1);
+        assert_eq!(current.l2_block_number(), 200);
+
+        dispatcher.tick(&mut current, 200, &sync_status, &dispatched_through).await;
+        assert_eq!(requester.requests.lock().unwrap().len(), 2);
+        assert_eq!(current.l2_block_number(), 300);
+        assert_eq!(current.in_flight(), 1);
+    }
+
+    #[tokio::test]
+    async fn advance_recovered_fast_forwards_cursor_and_clears_confirmed_in_flight() {
+        let requester = Arc::new(MockProofRequester::default());
+        let dispatcher = dispatcher_with_limit(
+            Arc::<MockProofRequester>::clone(&requester),
+            NonZeroUsize::new(2).unwrap(),
+        );
+        let mut current = cursor();
+        let dispatched_through = AtomicU64::new(0);
+
+        dispatcher
+            .tick(&mut current, 100, &test_sync_status(600, B256::ZERO), &dispatched_through)
+            .await;
+        assert_eq!(current.l2_block_number(), 300);
+        assert_eq!(current.in_flight(), 2);
+
+        let jumped_root = B256::repeat_byte(0xee);
+        current.advance_recovered(&RecoveredState {
+            parent_address: Address::repeat_byte(0xaa),
+            output_root: jumped_root,
+            l2_block_number: 500,
+        });
+        assert_eq!(current.l2_block_number(), 500);
+        assert_eq!(current.output_root(), jumped_root);
+        assert_eq!(current.in_flight(), 0);
+    }
+
+    #[tokio::test]
+    async fn tick_does_not_count_targets_at_or_below_confirmed_tip_as_in_flight() {
+        let requester = Arc::new(MockProofRequester::default());
+        let dispatcher = dispatcher_with_limit(
+            Arc::<MockProofRequester>::clone(&requester),
+            NonZeroUsize::new(1).unwrap(),
+        );
+        let mut current = cursor();
+        let dispatched_through = AtomicU64::new(0);
+
+        // Collector is already at block 300 while the dispatcher cursor is catching up from 100:
+        // targets 200 and 300 are at/below confirmed_tip and must not consume the single slot,
+        // so the tick also dispatches 400 and then stops at 1 in-flight.
+        dispatcher
+            .tick(&mut current, 300, &test_sync_status(500, B256::ZERO), &dispatched_through)
+            .await;
+
+        assert_eq!(requester.requests.lock().unwrap().len(), 3);
+        assert_eq!(current.l2_block_number(), 400);
+        assert_eq!(current.in_flight(), 1);
+        assert_eq!(dispatched_through.load(Ordering::Acquire), 400);
     }
 }

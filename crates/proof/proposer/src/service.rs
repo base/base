@@ -89,6 +89,7 @@ impl ProposerService {
             rpc_timeout = ?config.rpc_timeout,
             health_addr = %config.health_addr,
             admin_addr = ?config.admin_addr,
+            max_in_flight_proofs = config.max_in_flight_proofs.get(),
             "Resolved configuration"
         );
 
@@ -279,6 +280,7 @@ impl ProposerService {
             Arc::<RollupClient>::clone(&rollup_client),
             Arc::clone(&intervals),
             driver_config.proposer_address,
+            config.max_in_flight_proofs,
         );
         let proof_submitter = ProofSubmitter::new(
             output_proposer,
