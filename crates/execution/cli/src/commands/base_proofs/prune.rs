@@ -17,6 +17,10 @@ use reth_cli_commands::common::{AccessRights, CliNodeTypes, Environment, Environ
 use reth_node_core::version::version_metadata;
 use tracing::info;
 
+/// Default offline prune batch size for MDBX, kept smaller than `RocksDB` to bound the single
+/// MDBX write transaction's lock hold and dirty-page footprint.
+const DEFAULT_MDBX_PRUNE_BATCH_SIZE: u64 = 1_000;
+
 /// Prunes the proofs storage by removing old proof history and state updates.
 #[derive(Debug, Parser)]
 pub struct PruneCommand<C: ChainSpecParser> {
@@ -114,7 +118,9 @@ impl<C: ChainSpecParser<ChainSpec = BaseChainSpec>> PruneCommand<C> {
                     storage,
                     provider_factory,
                     proofs_history_window,
-                    proofs_history_prune_batch_size.unwrap_or(10_000),
+                    proofs_history_prune_batch_size.unwrap_or(
+                        <RocksdbProofsStorage as BaseProofsStore>::DEFAULT_PRUNE_BATCH_SIZE,
+                    ),
                 )?;
             }
             ProofsHistoryDbBackend::Mdbx => {
@@ -127,7 +133,7 @@ impl<C: ChainSpecParser<ChainSpec = BaseChainSpec>> PruneCommand<C> {
                     storage,
                     provider_factory,
                     proofs_history_window,
-                    proofs_history_prune_batch_size.unwrap_or(1_000),
+                    proofs_history_prune_batch_size.unwrap_or(DEFAULT_MDBX_PRUNE_BATCH_SIZE),
                 )?;
             }
         }
