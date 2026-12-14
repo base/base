@@ -11,6 +11,7 @@ use base_proof_contracts::{
 use base_proof_rpc::L2Provider;
 use base_tx_manager::TxManager;
 use futures::stream::{self, StreamExt};
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::{ChallengeSubmitter, ChallengerMetrics, OutputValidator};
@@ -58,7 +59,11 @@ impl AnchorUpdater {
         &mut self,
         verifier_client: &dyn AggregateVerifierClient,
         submitter: &ChallengeSubmitter<T>,
+        cancel: &CancellationToken,
     ) {
+        if cancel.is_cancelled() {
+            return;
+        }
         let anchor = match self.anchor_registry_client.anchor_snapshot().await {
             Ok(anchor) => anchor,
             Err(e) => {
@@ -102,7 +107,7 @@ impl AnchorUpdater {
             }
         }
 
-        if Self::try_update(game_address, verifier_client, submitter).await {
+        if Self::try_update(game_address, verifier_client, submitter, cancel).await {
             self.cached_next_game = None;
         }
     }
@@ -217,6 +222,7 @@ impl AnchorUpdater {
         game_address: Address,
         verifier_client: &dyn AggregateVerifierClient,
         submitter: &ChallengeSubmitter<T>,
+        cancel: &CancellationToken,
     ) -> bool {
         let asr_address = match verifier_client.anchor_state_registry(game_address).await {
             Ok(address) => address,
@@ -294,8 +300,8 @@ impl AnchorUpdater {
         }
 
         let calldata = encode_set_anchor_state_calldata(game_address);
-        match submitter.send_bond_tx(game_address, asr_address, calldata).await {
-            Ok(tx_hash) => {
+        match submitter.send_bond_tx(game_address, asr_address, calldata, cancel).await {
+            Ok(Some(tx_hash)) => {
                 info!(
                     game = %game_address,
                     asr = %asr_address,
@@ -308,6 +314,14 @@ impl AnchorUpdater {
                 .increment(1);
                 ChallengerMetrics::anchor_l2_block_number().set(game_info.l2_block_number as f64);
                 true
+            }
+            Ok(None) => {
+                debug!(
+                    game = %game_address,
+                    asr = %asr_address,
+                    "anchor update cancelled before send"
+                );
+                false
             }
             Err(e) => {
                 warn!(
@@ -415,7 +429,7 @@ mod tests {
         let (submitter, tx_manager) = submitter(vec![tx_success(tx_hash)]);
         let mut updater = updater(factory, anchor_registry, Arc::new(l2));
 
-        updater.poll(&verifier, &submitter).await;
+        updater.poll(&verifier, &submitter, &CancellationToken::new()).await;
 
         let calls = tx_manager.recorded_calls();
         assert_eq!(calls.len(), 1);
@@ -437,7 +451,7 @@ mod tests {
         let (submitter, tx_manager) = submitter(vec![]);
         let mut updater = updater(factory, anchor_registry, Arc::new(l2));
 
-        updater.poll(&verifier, &submitter).await;
+        updater.poll(&verifier, &submitter, &CancellationToken::new()).await;
 
         assert!(tx_manager.recorded_calls().is_empty());
     }
@@ -457,7 +471,7 @@ mod tests {
         let (submitter, tx_manager) = submitter(vec![tx_success(tx_hash)]);
         let mut updater = updater(Arc::clone(&factory), anchor_registry, Arc::new(l2));
 
-        updater.poll(&verifier, &submitter).await;
+        updater.poll(&verifier, &submitter, &CancellationToken::new()).await;
         factory.uuid_games.lock().unwrap().clear();
 
         let mut resolved_state = state;
@@ -465,7 +479,7 @@ mod tests {
         resolved_state.anchor_state_registry = ASR_ADDRESS;
         verifier.update_game(game, resolved_state);
 
-        updater.poll(&verifier, &submitter).await;
+        updater.poll(&verifier, &submitter, &CancellationToken::new()).await;
 
         let calls = tx_manager.recorded_calls();
         assert_eq!(calls.len(), 1);
@@ -488,9 +502,9 @@ mod tests {
         let (submitter, tx_manager) = submitter(vec![tx_success(tx_hash), tx_success(tx_hash)]);
         let mut updater = updater(Arc::clone(&factory), anchor_registry, Arc::new(l2));
 
-        updater.poll(&verifier, &submitter).await;
+        updater.poll(&verifier, &submitter, &CancellationToken::new()).await;
         factory.uuid_games.lock().unwrap().clear();
-        updater.poll(&verifier, &submitter).await;
+        updater.poll(&verifier, &submitter, &CancellationToken::new()).await;
 
         let calls = tx_manager.recorded_calls();
         assert_eq!(calls.len(), 1);
@@ -513,9 +527,9 @@ mod tests {
         let (submitter, tx_manager) = submitter(vec![]);
         let mut updater = updater(Arc::clone(&factory), anchor_registry, Arc::new(l2));
 
-        updater.poll(&verifier, &submitter).await;
+        updater.poll(&verifier, &submitter, &CancellationToken::new()).await;
         factory.uuid_games.lock().unwrap().clear();
-        updater.poll(&verifier, &submitter).await;
+        updater.poll(&verifier, &submitter, &CancellationToken::new()).await;
 
         assert!(tx_manager.recorded_calls().is_empty());
         assert_eq!(verifier.status_read_count(challenger_win), 1);
@@ -541,7 +555,7 @@ mod tests {
         let (submitter, tx_manager) = submitter(vec![tx_success(tx_hash)]);
         let mut updater = updater(factory, anchor_registry, Arc::new(l2));
 
-        updater.poll(&verifier, &submitter).await;
+        updater.poll(&verifier, &submitter, &CancellationToken::new()).await;
 
         let calls = tx_manager.recorded_calls();
         assert_eq!(calls.len(), 1);
@@ -564,7 +578,7 @@ mod tests {
         let (submitter, tx_manager) = submitter(vec![]);
         let mut updater = updater(factory, anchor_registry, Arc::new(l2));
 
-        updater.poll(&verifier, &submitter).await;
+        updater.poll(&verifier, &submitter, &CancellationToken::new()).await;
 
         assert!(tx_manager.recorded_calls().is_empty());
     }
@@ -622,7 +636,7 @@ mod tests {
         let (denim_submitter, tx_manager) = submitter(vec![tx_success(tx_hash)]);
         let mut denim_updater =
             updater(Arc::clone(&factory), Arc::clone(&anchor_registry), Arc::clone(&l2));
-        denim_updater.poll(&denim_verifier, &denim_submitter).await;
+        denim_updater.poll(&denim_verifier, &denim_submitter, &CancellationToken::new()).await;
 
         let calls = tx_manager.recorded_calls();
         assert_eq!(calls.len(), 1, "anchor should advance to the post-activation game");
@@ -632,7 +646,7 @@ mod tests {
         // old startup-cached updater would have used. It must not find the game.
         let (stale_submitter, tx_manager) = submitter(vec![tx_success(tx_hash)]);
         let mut stale_updater = updater(factory, anchor_registry, l2);
-        stale_updater.poll(&verifier(games), &stale_submitter).await;
+        stale_updater.poll(&verifier(games), &stale_submitter, &CancellationToken::new()).await;
 
         assert!(
             tx_manager.recorded_calls().is_empty(),

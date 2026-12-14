@@ -41,11 +41,18 @@ impl ChallengerService {
     /// Maximum time to wait for `driver` to exit after shutdown begins before
     /// force-closing the shared [`SimpleTxManager`].
     ///
-    /// Once `driver` exits, [`SimpleTxManager`] is closed immediately, aborting
-    /// any remaining background bond send. This timeout caps shutdown well
-    /// before SIGKILL if `driver` is blocked behind a slow or unconfirmable
-    /// transaction.
+    /// Once `driver` exits (or this timeout elapses), [`SimpleTxManager::close`]
+    /// wakes any in-flight receipt wait immediately. This timeout caps graceful
+    /// draining well before SIGKILL if `driver` is blocked behind a slow or
+    /// unconfirmable transaction.
     pub const DEFAULT_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+
+    /// Maximum time to wait for the background bond task to exit after
+    /// [`SimpleTxManager`] has been closed before aborting it.
+    ///
+    /// Bounds shutdown even if the bond task is stuck inside an uncancellable
+    /// L1 RPC call after transaction submission has already been closed.
+    pub const DEFAULT_BOND_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
     /// Runs the full challenger service lifecycle.
     ///
@@ -316,12 +323,22 @@ impl ChallengerService {
         ready.store(false, Ordering::SeqCst);
         close_once();
 
-        let bond_shutdown_err = if let Some(handle) = bond_handle {
-            match handle.await {
-                Ok(()) => None,
-                Err(e) => {
+        let bond_shutdown_err = if let Some(mut handle) = bond_handle {
+            let bond_timeout = shutdown_drain_timeout.min(Self::DEFAULT_BOND_SHUTDOWN_TIMEOUT);
+            match tokio::time::timeout(bond_timeout, &mut handle).await {
+                Ok(Ok(())) => None,
+                Ok(Err(e)) => {
                     warn!(error = %e, "Bond manager task panicked during shutdown");
                     Some(eyre::eyre!("bond manager task panicked: {e}"))
+                }
+                Err(_) => {
+                    warn!(
+                        timeout = ?bond_timeout,
+                        "Bond manager task did not exit after tx manager close; aborting"
+                    );
+                    handle.abort();
+                    let _ = handle.await;
+                    None
                 }
             }
         } else {
@@ -352,87 +369,78 @@ mod tests {
 
     use super::*;
 
-    #[tokio::test]
-    async fn bond_task_panic_cancels_driver_and_fails_service() {
-        let cancel = CancellationToken::new();
-        let ready = AtomicBool::new(true);
-        let tx_closed = Arc::new(AtomicBool::new(false));
-        let driver_cancel = cancel.child_token();
+    fn spawn_health(cancel: &CancellationToken) -> JoinHandle<Result<()>> {
         let health_cancel = cancel.child_token();
-
-        let driver = async move {
-            driver_cancel.cancelled().await;
-        };
-        let health_handle = tokio::spawn(async move {
+        tokio::spawn(async move {
             health_cancel.cancelled().await;
             Ok(())
-        });
-        let bond_handle = tokio::spawn(async {
-            panic!("simulated bond manager panic");
-        });
+        })
+    }
 
-        let tx_closed_ref = Arc::clone(&tx_closed);
+    async fn run_shutdown_case(
+        cancel: &CancellationToken,
+        driver: impl Future<Output = ()>,
+        bond_handle: JoinHandle<()>,
+        timeout: Duration,
+        on_close: impl FnOnce(),
+    ) -> (Result<()>, bool, bool) {
+        let ready = AtomicBool::new(true);
+        let tx_closed = Arc::new(AtomicBool::new(false));
+        let tx_closed_cb = Arc::clone(&tx_closed);
         let result = ChallengerService::run_until_shutdown(
-            &cancel,
+            cancel,
             &ready,
             driver,
             Some(bond_handle),
-            health_handle,
-            Duration::from_secs(5),
-            move || tx_closed_ref.store(true, Ordering::SeqCst),
+            spawn_health(cancel),
+            timeout,
+            move || {
+                tx_closed_cb.store(true, Ordering::SeqCst);
+                on_close();
+            },
         )
         .await;
+        (result, ready.load(Ordering::SeqCst), tx_closed.load(Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    async fn bond_task_panic_cancels_driver_and_fails_service() {
+        let cancel = CancellationToken::new();
+        let driver_cancel = cancel.child_token();
+        let driver = async move { driver_cancel.cancelled().await };
+        let bond_handle = tokio::spawn(async { panic!("simulated bond manager panic") });
+
+        let (result, ready, tx_closed) =
+            run_shutdown_case(&cancel, driver, bond_handle, Duration::from_secs(5), || {}).await;
 
         assert!(result.is_err());
         assert!(cancel.is_cancelled());
-        assert!(!ready.load(Ordering::SeqCst));
-        assert!(tx_closed.load(Ordering::SeqCst));
+        assert!(!ready);
+        assert!(tx_closed);
     }
 
     #[tokio::test]
     async fn bond_task_unexpected_exit_cancels_driver_and_fails_service() {
         let cancel = CancellationToken::new();
-        let ready = AtomicBool::new(true);
-        let tx_closed = Arc::new(AtomicBool::new(false));
         let driver_cancel = cancel.child_token();
-        let health_cancel = cancel.child_token();
-
-        let driver = async move {
-            driver_cancel.cancelled().await;
-        };
-        let health_handle = tokio::spawn(async move {
-            health_cancel.cancelled().await;
-            Ok(())
-        });
+        let driver = async move { driver_cancel.cancelled().await };
         let bond_handle = tokio::spawn(async {});
 
-        let tx_closed_ref = Arc::clone(&tx_closed);
-        let result = ChallengerService::run_until_shutdown(
-            &cancel,
-            &ready,
-            driver,
-            Some(bond_handle),
-            health_handle,
-            Duration::from_secs(5),
-            move || tx_closed_ref.store(true, Ordering::SeqCst),
-        )
-        .await;
+        let (result, ready, tx_closed) =
+            run_shutdown_case(&cancel, driver, bond_handle, Duration::from_secs(5), || {}).await;
 
         assert!(result.is_err());
         assert!(cancel.is_cancelled());
-        assert!(!ready.load(Ordering::SeqCst));
-        assert!(tx_closed.load(Ordering::SeqCst));
+        assert!(!ready);
+        assert!(tx_closed);
     }
 
     #[tokio::test]
     async fn bond_task_exiting_before_driver_on_shutdown_succeeds() {
         let cancel = CancellationToken::new();
-        let ready = AtomicBool::new(true);
         let driver_finished = Arc::new(AtomicBool::new(false));
-        let tx_closed = Arc::new(AtomicBool::new(false));
         let bond_cancel = cancel.child_token();
         let driver_cancel = cancel.child_token();
-        let health_cancel = cancel.child_token();
         let driver_finished_ref = Arc::clone(&driver_finished);
 
         let driver = async move {
@@ -440,32 +448,16 @@ mod tests {
             tokio::task::yield_now().await;
             driver_finished_ref.store(true, Ordering::SeqCst);
         };
-        let health_handle = tokio::spawn(async move {
-            health_cancel.cancelled().await;
-            Ok(())
-        });
-        let bond_handle = tokio::spawn(async move {
-            bond_cancel.cancelled().await;
-        });
-
+        let bond_handle = tokio::spawn(async move { bond_cancel.cancelled().await });
         cancel.cancel();
 
-        let tx_closed_ref = Arc::clone(&tx_closed);
-        let result = ChallengerService::run_until_shutdown(
-            &cancel,
-            &ready,
-            driver,
-            Some(bond_handle),
-            health_handle,
-            Duration::from_secs(5),
-            move || tx_closed_ref.store(true, Ordering::SeqCst),
-        )
-        .await;
+        let (result, ready, tx_closed) =
+            run_shutdown_case(&cancel, driver, bond_handle, Duration::from_secs(5), || {}).await;
 
         assert!(result.is_ok());
         assert!(driver_finished.load(Ordering::SeqCst));
-        assert!(!ready.load(Ordering::SeqCst));
-        assert!(tx_closed.load(Ordering::SeqCst));
+        assert!(!ready);
+        assert!(tx_closed);
     }
 
     #[tokio::test]
@@ -474,21 +466,14 @@ mod tests {
         let ready = AtomicBool::new(true);
         let tx_closed = Arc::new(AtomicBool::new(false));
         let bond_exited = Arc::new(tokio::sync::Notify::new());
-        let health_cancel = cancel.child_token();
         let bond_cancel = cancel.child_token();
 
         let tx_closed_driver = Arc::clone(&tx_closed);
         let bond_exited_driver = Arc::clone(&bond_exited);
         let driver = async move {
-            // Wait until shutdown has cancelled the bond task, then verify tx_manager
-            // is still open while the driver finishes its in-flight dispute step.
             bond_exited_driver.notified().await;
             assert!(!tx_closed_driver.load(Ordering::SeqCst));
         };
-        let health_handle = tokio::spawn(async move {
-            health_cancel.cancelled().await;
-            Ok(())
-        });
         let bond_exited_task = Arc::clone(&bond_exited);
         let bond_handle = tokio::spawn(async move {
             bond_cancel.cancelled().await;
@@ -496,9 +481,7 @@ mod tests {
         });
 
         let cancel_trigger = cancel.clone();
-        tokio::spawn(async move {
-            cancel_trigger.cancel();
-        });
+        tokio::spawn(async move { cancel_trigger.cancel() });
 
         let tx_closed_cb = Arc::clone(&tx_closed);
         let result = ChallengerService::run_until_shutdown(
@@ -506,7 +489,7 @@ mod tests {
             &ready,
             driver,
             Some(bond_handle),
-            health_handle,
+            spawn_health(&cancel),
             Duration::from_secs(5),
             move || tx_closed_cb.store(true, Ordering::SeqCst),
         )
@@ -518,50 +501,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shutdown_drain_timeout_closes_tx_manager_when_driver_is_stuck() {
+    async fn shutdown_drain_timeout_closes_tx_manager_and_aborts_stuck_bond_task() {
         let cancel = CancellationToken::new();
-        let ready = AtomicBool::new(true);
-        let tx_closed = Arc::new(AtomicBool::new(false));
         let tx_closed_notify = Arc::new(tokio::sync::Notify::new());
-        let health_cancel = cancel.child_token();
-        let bond_tx_closed_notify = Arc::clone(&tx_closed_notify);
-
         let driver_tx_closed_notify = Arc::clone(&tx_closed_notify);
-        let driver = async move {
-            // Simulate a driver waiting behind a stuck bond tx until tx_manager closes.
-            driver_tx_closed_notify.notified().await;
-        };
-        let health_handle = tokio::spawn(async move {
-            health_cancel.cancelled().await;
-            Ok(())
-        });
-        let bond_handle = tokio::spawn(async move {
-            bond_tx_closed_notify.notified().await;
-        });
+        let driver = async move { driver_tx_closed_notify.notified().await };
+        // Simulate a bond task stuck inside an uncancellable L1 RPC even after tx_manager closes.
+        let bond_handle = tokio::spawn(std::future::pending::<()>());
 
         let cancel_trigger = cancel.clone();
-        tokio::spawn(async move {
-            cancel_trigger.cancel();
-        });
+        tokio::spawn(async move { cancel_trigger.cancel() });
 
-        let tx_closed_cb = Arc::clone(&tx_closed);
-        let tx_closed_notify_cb = Arc::clone(&tx_closed_notify);
-        let result = ChallengerService::run_until_shutdown(
-            &cancel,
-            &ready,
-            driver,
-            Some(bond_handle),
-            health_handle,
-            Duration::from_millis(25),
-            move || {
-                tx_closed_cb.store(true, Ordering::SeqCst);
-                tx_closed_notify_cb.notify_waiters();
-            },
-        )
-        .await;
+        let (result, ready, tx_closed) =
+            run_shutdown_case(&cancel, driver, bond_handle, Duration::from_millis(25), move || {
+                tx_closed_notify.notify_waiters()
+            })
+            .await;
 
         assert!(result.is_ok());
-        assert!(!ready.load(Ordering::SeqCst));
-        assert!(tx_closed.load(Ordering::SeqCst));
+        assert!(!ready);
+        assert!(tx_closed);
     }
 }

@@ -177,7 +177,7 @@ impl<L2: L2Provider, P: ProofRequesterProvider, T: TxManager> Driver<L2, P, T> {
         };
 
         if !self.cancel.is_cancelled() {
-            self.anchor_updater.poll(&*self.verifier_client, &self.submitter).await;
+            self.anchor_updater.poll(&*self.verifier_client, &self.submitter, &self.cancel).await;
         }
 
         scan_result

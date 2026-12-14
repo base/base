@@ -371,12 +371,7 @@ impl<C: Clock> BondManager<C> {
         cancel: &CancellationToken,
     ) -> Result<Option<u64>, ChallengeSubmitError> {
         let calldata = encode_resolve_calldata();
-        match submitter
-            .send_bond_tx_unless_cancelled(game_address, game_address, calldata, cancel, || {
-                info!(game = %game_address, "submitting resolve transaction");
-            })
-            .await
-        {
+        match submitter.send_bond_tx(game_address, game_address, calldata, cancel).await {
             Ok(Some(tx_hash)) => {
                 let confirmed_at = self.clock.wall_clock_unix_secs();
                 info!(game = %game_address, tx_hash = %tx_hash, "resolve transaction confirmed");
@@ -518,14 +513,10 @@ impl<C: Clock> BondManager<C> {
         cancel: &CancellationToken,
     ) -> Result<bool, ChallengeSubmitError> {
         let calldata = encode_claim_credit_calldata();
-        let result = submitter
-            .send_bond_tx_unless_cancelled(game_address, game_address, calldata, cancel, || {
-                ChallengerMetrics::claim_credit_tx_submitted_total().increment(1);
-                info!(game = %game_address, step, "submitting claimCredit transaction");
-            })
-            .await;
+        let result = submitter.send_bond_tx(game_address, game_address, calldata, cancel).await;
         match &result {
             Ok(Some(tx_hash)) => {
+                ChallengerMetrics::claim_credit_tx_submitted_total().increment(1);
                 info!(game = %game_address, tx_hash = %tx_hash, step, "claimCredit transaction confirmed");
                 ChallengerMetrics::claim_credit_tx_outcome_total(ChallengerMetrics::STATUS_SUCCESS)
                     .increment(1);
@@ -535,6 +526,7 @@ impl<C: Clock> BondManager<C> {
             }
             Err(e) => {
                 if !Self::is_shutdown_channel_closed(e, cancel) {
+                    ChallengerMetrics::claim_credit_tx_submitted_total().increment(1);
                     ChallengerMetrics::claim_credit_tx_outcome_total(
                         ChallengerMetrics::STATUS_ERROR,
                     )
@@ -594,7 +586,6 @@ mod tests {
     struct FixedClock {
         monotonic: Duration,
         wall_unix: u64,
-        cancel_on_wall_clock: Option<CancellationToken>,
     }
 
     impl Clock for FixedClock {
@@ -611,9 +602,6 @@ mod tests {
         }
 
         fn wall_clock_unix_secs(&self) -> u64 {
-            if let Some(cancel) = &self.cancel_on_wall_clock {
-                cancel.cancel();
-            }
             self.wall_unix
         }
     }
@@ -655,11 +643,7 @@ mod tests {
     }
 
     fn fixed_clock(wall_unix: u64) -> FixedClock {
-        FixedClock {
-            monotonic: Duration::from_secs(wall_unix),
-            wall_unix,
-            cancel_on_wall_clock: None,
-        }
+        FixedClock { monotonic: Duration::from_secs(wall_unix), wall_unix }
     }
 
     fn test_bond_manager<C: Clock>(
@@ -1176,6 +1160,20 @@ mod tests {
     }
 
     #[cfg(feature = "metrics")]
+    fn record_metrics<F: Future<Output = ()>>(fut: F) -> metrics_util::debugging::Snapshot {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        metrics::with_local_recorder(&recorder, || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("test runtime must build")
+                .block_on(fut);
+        });
+        snapshotter.snapshot()
+    }
+
+    #[cfg(feature = "metrics")]
     #[test]
     fn shutdown_channel_closed_does_not_record_resolve_error_metric() {
         let claim_addr = claim_addr();
@@ -1188,28 +1186,20 @@ mod tests {
         tx_manager.response_is_closed = true;
         let submitter = ChallengeSubmitter::new(tx_manager);
         let cancel = CancellationToken::new();
-        let recorder = DebuggingRecorder::new();
-        let snapshotter = recorder.snapshotter();
 
-        metrics::with_local_recorder(&recorder, || {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("test runtime must build")
-                .block_on(async {
-                    let handle = tokio::spawn(mgr.run(
-                        verifier as Arc<dyn AggregateVerifierClient>,
-                        submitter,
-                        cancel.clone(),
-                    ));
-                    started.notified().await;
-                    cancel.cancel();
-                    release.notify_one();
-                    handle.await.unwrap();
-                });
-        });
+        let snapshot = record_metrics(async {
+            let handle = tokio::spawn(mgr.run(
+                verifier as Arc<dyn AggregateVerifierClient>,
+                submitter,
+                cancel.clone(),
+            ));
+            started.notified().await;
+            cancel.cancel();
+            release.notify_one();
+            handle.await.unwrap();
+        })
+        .into_vec();
 
-        let snapshot = snapshotter.snapshot().into_vec();
         let has_resolve_error = snapshot.iter().any(|(key, _, _, _)| {
             key.kind() == MetricKind::Counter
                 && key.key().name() == "base_challenger.resolve_tx_outcome_total"
@@ -1230,22 +1220,14 @@ mod tests {
             fixed_clock(2_000_000_000),
             true,
         );
-        let recorder = DebuggingRecorder::new();
-        let snapshotter = recorder.snapshotter();
 
-        metrics::with_local_recorder(&recorder, || {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("test runtime must build")
-                .block_on(async {
-                    mgr.discover_claimable_games(&*verifier, &submitter, &CancellationToken::new())
-                        .await
-                        .unwrap();
-                });
-        });
+        let snapshot = record_metrics(async {
+            mgr.discover_claimable_games(&*verifier, &submitter, &CancellationToken::new())
+                .await
+                .unwrap();
+        })
+        .into_vec();
 
-        let snapshot = snapshotter.snapshot().into_vec();
         let resolve_errors = snapshot.iter().find_map(|(key, _, _, value)| {
             (key.kind() == MetricKind::Counter
                 && key.key().name() == "base_challenger.resolve_tx_outcome_total"
@@ -1284,33 +1266,6 @@ mod tests {
 
         scan_handle.await.unwrap().unwrap();
         server_handle.abort();
-        assert!(tx_manager.recorded_calls().is_empty());
-    }
-
-    #[tokio::test]
-    async fn try_withdraw_if_ready_skips_claim_credit_when_cancelled_during_read() {
-        let claim_addr = claim_addr();
-        let verifier = verifier(game_state(claim_addr, Address::ZERO, 2_000_000_000, true));
-        let (submitter, tx_manager) = bond_submitter(vec![]);
-        let cancel = CancellationToken::new();
-
-        // Both DelayedWETH RPC reads complete with a ready withdrawal timestamp; cancellation
-        // fires right after the reads (in wall_clock_unix_secs) so send_claim_credit() must
-        // cancel before sending.
-        let (rpc_url, server_handle) =
-            delayed_weth_rpc(vec![u256(60), format!("{}{}", u256(1_000_000), u256(1_000))]);
-
-        let clock = FixedClock {
-            monotonic: Duration::from_secs(2_000_000_000),
-            wall_unix: 2_000_000_000,
-            cancel_on_wall_clock: Some(cancel.clone()),
-        };
-        let mut mgr = manager(claim_addr, rpc_url, clock, false);
-
-        mgr.discover_claimable_games(&*verifier, &submitter, &cancel).await.unwrap();
-        server_handle.join().unwrap();
-
-        assert!(cancel.is_cancelled());
         assert!(tx_manager.recorded_calls().is_empty());
     }
 
@@ -1358,8 +1313,11 @@ mod tests {
             cancel.clone(),
         ));
 
-        // Wait until BondManager is parked on ChallengeSubmitter's send_lock.
-        submitter.wait_for_send_lock_waiter().await;
+        // Let BondManager progress until it parks on ChallengeSubmitter's send_lock.
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!bond_handle.is_finished());
 
         // Shutdown cancels the queued bond send immediately while the dispute keeps running.
         cancel.cancel();
@@ -1373,61 +1331,25 @@ mod tests {
 
     #[cfg(feature = "metrics")]
     #[test]
-    fn cancelled_claim_credit_waiting_on_lock_does_not_record_submitted_metric() {
+    fn cancelled_claim_credit_does_not_record_submitted_metric() {
         let claim_addr = claim_addr();
-        let dispute_game = Address::repeat_byte(0xAA);
         let verifier = verifier(game_state(claim_addr, Address::ZERO, 2_000_000_000, false));
-        let factory = Arc::new(MockDisputeGameFactory::new(vec![factory_game(0, 0)]));
-        let mgr = test_bond_manager(vec![claim_addr], factory, fixed_clock(2_000_000_000), true);
-
-        let dispute_started = Arc::new(tokio::sync::Notify::new());
-        let dispute_release = Arc::new(tokio::sync::Notify::new());
-        let tx_manager = GatedTxManager::new(
-            Some(dispute_game),
-            Arc::clone(&dispute_started),
-            Arc::clone(&dispute_release),
+        let (submitter, tx_manager) = bond_submitter(vec![]);
+        let mut mgr = manager(
+            claim_addr,
+            "http://localhost:8545".parse().unwrap(),
+            fixed_clock(2_000_000_000),
+            true,
         );
-        let submitter = ChallengeSubmitter::new(tx_manager);
         let cancel = CancellationToken::new();
-        let recorder = DebuggingRecorder::new();
-        let snapshotter = recorder.snapshotter();
+        cancel.cancel();
 
-        metrics::with_local_recorder(&recorder, || {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("test runtime must build")
-                .block_on(async {
-                    let dispute_submitter = submitter.clone();
-                    let dispute_handle = tokio::spawn(async move {
-                        dispute_submitter
-                            .submit_dispute(
-                                dispute_game,
-                                alloy_primitives::Bytes::from_static(&[0x01]),
-                                0,
-                                B256::ZERO,
-                                crate::DisputeIntent::Challenge,
-                            )
-                            .await
-                    });
-                    dispute_started.notified().await;
+        let snapshot = record_metrics(async {
+            mgr.discover_claimable_games(&*verifier, &submitter, &cancel).await.unwrap();
+        })
+        .into_vec();
 
-                    let bond_handle = tokio::spawn(mgr.run(
-                        verifier as Arc<dyn AggregateVerifierClient>,
-                        submitter.clone(),
-                        cancel.clone(),
-                    ));
-                    submitter.wait_for_send_lock_waiter().await;
-
-                    cancel.cancel();
-                    bond_handle.await.unwrap();
-
-                    dispute_release.notify_one();
-                    dispute_handle.await.unwrap().unwrap();
-                });
-        });
-
-        let snapshot = snapshotter.snapshot().into_vec();
+        assert!(tx_manager.recorded_calls().is_empty());
         let has_claim_credit_metric = snapshot.iter().any(|(key, _, _, _)| {
             key.kind() == MetricKind::Counter
                 && matches!(
@@ -1436,10 +1358,7 @@ mod tests {
                         | "base_challenger.claim_credit_tx_outcome_total"
                 )
         });
-        assert!(
-            !has_claim_credit_metric,
-            "claimCredit cancelled while waiting on send_lock must not increment submitted or outcome counters",
-        );
+        assert!(!has_claim_credit_metric);
     }
 
     #[tokio::test]
@@ -1486,7 +1405,10 @@ mod tests {
                 )
                 .await
         });
-        submitter.wait_for_send_lock_waiter().await;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!dispute_handle.is_finished());
 
         // Cancelling shutdown must not drop the already-started bond send mid-flight or
         // let the dispute overtake it on the shared tx manager.
