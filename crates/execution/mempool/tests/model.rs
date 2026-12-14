@@ -3,7 +3,7 @@
 //!
 //! The model shares no code with the pool beyond the input types and the test chain: it keeps
 //! a flat list of transactions and re-derives lanes, terms, funding, readiness, standings and
-//! eviction choices by sorting everything, every time. It evaluates conditions from their
+//! eviction choices by sorting everything, every time. It evaluates predicates from their
 //! operators, not from the pool's normal form.
 
 use std::{cmp::Reverse, collections::BTreeMap, sync::Arc};
@@ -32,7 +32,7 @@ enum Check {
     After(u64),
     /// The block is at or before this time.
     Until(u64),
-    /// A predicate the sender signed, read from its operator.
+    /// A submitted predicate evaluated directly with its operator.
     Predicate(Predicate),
 }
 
@@ -82,12 +82,12 @@ impl Check {
     }
 }
 
-/// The largest value a condition's field can read.
+/// The largest value a predicate's field can read.
 fn field_max(predicate: &Predicate) -> U256 {
     predicate.subject().field().read(U256::MAX)
 }
 
-/// Whether a condition holds for every value its field can read.
+/// Whether a predicate holds for every value its field can read.
 fn always(predicate: &Predicate) -> bool {
     let (v, max) = (predicate.value(), field_max(predicate));
     match predicate.op() {
@@ -98,7 +98,7 @@ fn always(predicate: &Predicate) -> bool {
     }
 }
 
-/// Whether a condition holds for no value its field can read.
+/// Whether a predicate holds for no value its field can read.
 fn never(predicate: &Predicate) -> bool {
     let (v, max) = (predicate.value(), field_max(predicate));
     match predicate.op() {
@@ -115,7 +115,7 @@ fn pooled_size(tx: &TestTx) -> usize {
     tx.facts().size() as usize
 }
 
-/// Whether a transaction uses the validity budget: it has a condition that can fail.
+/// Whether a transaction has a predicate that can fail and uses the validity budget.
 fn is_validity(tx: &TestTx) -> bool {
     tx.predicates.iter().any(|predicate| !always(predicate))
 }
@@ -204,7 +204,7 @@ struct Derived {
     waits: Vec<Waits>,
     standing: Vec<(bool, i128, Reverse<u64>, Reverse<u64>)>,
     /// The state key it is filed under, when it is its lane's first Parked transaction, in
-    /// order, and fails only user checks on state keys: the key of the first one.
+    /// order, and fails only predicate conditions on state keys: the key of the first one.
     wakeable: Vec<Option<Key>>,
 }
 

@@ -3,9 +3,9 @@
 use alloy_consensus::Transaction;
 use alloy_primitives::{Address, Bytes, Signature, TxHash};
 use base_common_consensus::BasePooledTransaction;
-use base_mempool::{Conditional, Predicate as PoolPredicate, Window};
+use base_mempool::{Conditional, Predicate, Window};
 
-use crate::{Predicate, Validity};
+use crate::{SubmittedPredicate, Validity};
 
 /// A transaction submitted for a check.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,7 +34,7 @@ pub struct PooledTx {
     payer: Address,
     raw: Bytes,
     da_size: u64,
-    predicates: Box<[PoolPredicate]>,
+    predicates: Box<[Predicate]>,
     /// Boxed: most transactions carry none, and a signature is 72 bytes.
     signature: Option<Box<Signature>>,
 }
@@ -43,7 +43,7 @@ impl PooledTx {
     /// Bundles the parts of a checked transaction; `raw` is the encoding of `tx`, `da_size` its
     /// estimated compressed size in bytes, `sender` its authorized sender, `payer` the account
     /// that pays its fees, and `predicates` and
-    /// `signature` its validity predicates as the pool reads them and the sender's signature
+    /// `signature` its predicates as the pool reads them and the sender's optional signature
     /// over them.
     pub fn new(
         tx: BasePooledTransaction,
@@ -51,7 +51,7 @@ impl PooledTx {
         payer: Address,
         raw: Bytes,
         da_size: u64,
-        predicates: Vec<PoolPredicate>,
+        predicates: Vec<Predicate>,
         signature: Option<Signature>,
     ) -> Self {
         let predicates = predicates.into_boxed_slice();
@@ -70,7 +70,7 @@ impl PooledTx {
     }
 
     /// The nonce it takes on its sender's account, or `None` for a Base transaction on any key
-    /// but zero: a nonce-free one takes none, and one on a nonce channel takes the channel's.
+    /// but zero: a nonceless one takes none, and one on a nonce channel takes the channel's.
     pub fn account_nonce(&self) -> Option<u64> {
         match &self.tx {
             BasePooledTransaction::Base(signed) if !signed.tx().nonce_key.is_zero() => None,
@@ -103,7 +103,7 @@ impl PooledTx {
     /// it holds.
     pub fn validity(&self) -> Validity {
         Validity {
-            predicates: self.predicates.iter().map(Predicate::from_pool).collect(),
+            predicates: self.predicates.iter().map(SubmittedPredicate::from_pool).collect(),
             signature: self.signature.as_deref().copied(),
         }
     }
@@ -116,7 +116,7 @@ impl PooledTx {
 }
 
 impl Conditional for PooledTx {
-    fn predicates(&self) -> &[PoolPredicate] {
+    fn predicates(&self) -> &[Predicate] {
         &self.predicates
     }
 

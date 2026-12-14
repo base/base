@@ -1,11 +1,10 @@
-//! Validity predicates: comparisons a sender attaches to a transaction, as submitted and signed,
-//! and as the pool reads them.
+//! Predicates as submitted, encoded for EIP-712 signing and represented in the pool.
 
 use core::{fmt, str::FromStr};
 
 use alloy_primitives::{Address, B256, Signature, U256};
 use alloy_sol_types::{SolStruct, eip712_domain, sol};
-use base_mempool::{Field, Op, Predicate as PoolPredicate, StorageSlot, Subject};
+use base_mempool::{Field, Op, Predicate, StorageSlot, Subject};
 
 use crate::{CheckError, CheckFinal, CheckNotNow};
 
@@ -29,9 +28,9 @@ sol! {
     }
 }
 
-/// A predicate as submitted.
+/// A predicate before the check validates its fields and converts it to a pool [`Predicate`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Predicate {
+pub enum SubmittedPredicate {
     /// `balance(address) op value`.
     Balance {
         /// Account read.
@@ -163,16 +162,16 @@ impl FromStr for ValiditySignatureMode {
     }
 }
 
-/// The predicates submitted with a transaction, and the sender's signature over them.
+/// The predicates submitted with a transaction, and the sender's optional signature over them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Validity {
     /// The predicates; all must hold at inclusion.
-    pub predicates: Vec<Predicate>,
+    pub predicates: Vec<SubmittedPredicate>,
     /// The sender's EIP-712 signature over the predicates and the transaction hash.
     pub signature: Option<Signature>,
 }
 
-impl Predicate {
+impl SubmittedPredicate {
     /// The kind number of the signed form.
     pub const fn kind(&self) -> u8 {
         match self {
@@ -221,22 +220,22 @@ impl Predicate {
     ///
     /// A storage mask must be one run of bits: the pool compares a field as one unsigned
     /// number.
-    pub fn pool_predicate(&self, index: usize) -> Result<PoolPredicate, ValidityError> {
+    pub fn pool_predicate(&self, index: usize) -> Result<Predicate, ValidityError> {
         Ok(match *self {
             Self::Balance { address, op, value } => {
-                PoolPredicate::new(Subject::Balance(address), op, value)
+                Predicate::new(Subject::Balance(address), op, value)
             }
             Self::Nonce { address, op, value } => {
-                PoolPredicate::new(Subject::Nonce(address), op, value)
+                Predicate::new(Subject::Nonce(address), op, value)
             }
-            Self::BlockNumber { op, value } => PoolPredicate::new(Subject::Number, op, value),
+            Self::BlockNumber { op, value } => Predicate::new(Subject::Number, op, value),
             Self::Storage { address, slot, mask, op, value } => {
                 let field = Field::from_mask(mask).ok_or(ValidityError::SplitMask { index })?;
                 if !(value & !mask).is_zero() {
                     return Err(ValidityError::ValueOutsideMask { index });
                 }
                 let subject = Subject::Storage(StorageSlot { address, slot }, field);
-                PoolPredicate::new(subject, op, field.read(value))
+                Predicate::new(subject, op, field.read(value))
             }
             Self::FlashblockIndex { .. } => return Err(ValidityError::FlashblockIndex { index }),
         })
@@ -244,7 +243,7 @@ impl Predicate {
 
     /// The submitted form of a predicate the pool reads: the inverse of
     /// [`Self::pool_predicate`].
-    pub fn from_pool(predicate: &PoolPredicate) -> Self {
+    pub fn from_pool(predicate: &Predicate) -> Self {
         let (op, value) = (predicate.op(), predicate.value());
         match predicate.subject() {
             Subject::Balance(address) => Self::Balance { address, op, value },
@@ -281,10 +280,12 @@ impl Validity {
             .iter()
             .enumerate()
             .filter_map(|(index, predicate)| match *predicate {
-                Predicate::BlockNumber { op: Op::Lt, value } => {
+                SubmittedPredicate::BlockNumber { op: Op::Lt, value } => {
                     Some((index, value.saturating_sub(U256::from(1))))
                 }
-                Predicate::BlockNumber { op: Op::Le | Op::Eq, value } => Some((index, value)),
+                SubmittedPredicate::BlockNumber { op: Op::Le | Op::Eq, value } => {
+                    Some((index, value))
+                }
                 _ => None,
             })
             .min_by_key(|&(_, last)| last)
@@ -301,7 +302,7 @@ impl Validity {
 
     /// The predicates as the pool reads them, in order. The replica RPC bounds how many a
     /// transaction carries before it reaches the check.
-    pub fn pool_predicates(&self) -> Result<Vec<PoolPredicate>, ValidityError> {
+    pub fn pool_predicates(&self) -> Result<Vec<Predicate>, ValidityError> {
         self.predicates
             .iter()
             .enumerate()
@@ -350,9 +351,9 @@ impl Validity {
     /// The EIP-712 hash a sender signs to bind `predicates` to the transaction `tx_hash` on
     /// chain `chain_id`. The predicates are signed as a set, sorted by struct hash, duplicates
     /// kept.
-    pub fn signing_hash(chain_id: u64, tx_hash: B256, predicates: &[Predicate]) -> B256 {
+    pub fn signing_hash(chain_id: u64, tx_hash: B256, predicates: &[SubmittedPredicate]) -> B256 {
         let mut validity: Vec<ValidityPredicate> =
-            predicates.iter().map(Predicate::signed).collect();
+            predicates.iter().map(SubmittedPredicate::signed).collect();
         validity.sort_by_cached_key(SolStruct::eip712_hash_struct);
         let message = ValidityAuthorization { transactionHash: tx_hash, validity };
         message.eip712_signing_hash(&eip712_domain! {

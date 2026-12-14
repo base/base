@@ -70,7 +70,7 @@ impl RethBlock {
         Ok(ChainBlock::new(block, head, env))
     }
 
-    /// The one-time ids the block's nonce-free transactions consumed. They come from the
+    /// The one-time ids the block's nonceless transactions consumed. They come from the
     /// transactions: the nonce manager records a hash of each id, which cannot be read back.
     fn one_time_ids(block: &RecoveredBlock<BaseBlock>) -> Vec<B256> {
         block

@@ -1,10 +1,10 @@
-//! State predicates carried by pooled transactions.
+//! Predicates on account state, storage or block number submitted over RPC.
 
 use std::fmt;
 
 use alloy_primitives::{Address, Signature, U256};
 use base_mempool::Op;
-use base_mempool_check::{Predicate, Validity, ValiditySignatureMode};
+use base_mempool_check::{SubmittedPredicate, Validity, ValiditySignatureMode};
 use revm::Database;
 use serde::{Deserializer, de};
 
@@ -146,7 +146,7 @@ pub struct PredicateContext {
     pub block_number: u64,
 }
 
-/// A declared condition for a transaction.
+/// A predicate submitted with a transaction over RPC.
 ///
 /// The JSON representation uses a `type` tag and a `params` object, accepting
 /// `balance`, `nonce`, `storage`, `block_number`, or `flashblock_index`. A `storage`
@@ -362,7 +362,7 @@ impl ValidityPredicate {
     }
 }
 
-impl From<&ValidityPredicate> for Predicate {
+impl From<&ValidityPredicate> for SubmittedPredicate {
     fn from(predicate: &ValidityPredicate) -> Self {
         match *predicate {
             ValidityPredicate::Balance { address, op, value } => {
@@ -456,20 +456,22 @@ impl<'de> serde::Deserialize<'de> for ValidityPredicate {
     }
 }
 
-impl From<Predicate> for ValidityPredicate {
-    fn from(predicate: Predicate) -> Self {
+impl From<SubmittedPredicate> for ValidityPredicate {
+    fn from(predicate: SubmittedPredicate) -> Self {
         match predicate {
-            Predicate::Balance { address, op, value } => {
+            SubmittedPredicate::Balance { address, op, value } => {
                 Self::Balance { address, op: op.into(), value }
             }
-            Predicate::Nonce { address, op, value } => {
+            SubmittedPredicate::Nonce { address, op, value } => {
                 Self::Nonce { address, op: op.into(), value }
             }
-            Predicate::Storage { address, slot, mask, op, value } => {
+            SubmittedPredicate::Storage { address, slot, mask, op, value } => {
                 Self::Storage { address, slot, mask, op: op.into(), value }
             }
-            Predicate::BlockNumber { op, value } => Self::BlockNumber { op: op.into(), value },
-            Predicate::FlashblockIndex { op, value } => {
+            SubmittedPredicate::BlockNumber { op, value } => {
+                Self::BlockNumber { op: op.into(), value }
+            }
+            SubmittedPredicate::FlashblockIndex { op, value } => {
                 Self::FlashblockIndex { op: op.into(), value }
             }
         }
@@ -534,8 +536,7 @@ where
     deserializer.deserialize_seq(BoundedPredicatesVisitor)
 }
 
-/// Why a replica refuses a validity sidecar from a trusted caller before its mempool checks the
-/// transaction.
+/// Why a replica refuses predicates from a trusted caller before checking the transaction.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum InadmissibleValidity {
     /// The predicates break a limit of this replica.
@@ -565,7 +566,7 @@ pub struct TransactionValidity {
 impl From<&TransactionValidity> for Validity {
     fn from(validity: &TransactionValidity) -> Self {
         Self {
-            predicates: validity.validity.iter().map(Predicate::from).collect(),
+            predicates: validity.validity.iter().map(SubmittedPredicate::from).collect(),
             signature: validity.validity_signature,
         }
     }
@@ -589,7 +590,7 @@ impl TransactionValidity {
         }
     }
 
-    /// Holds the sidecar a trusted caller sends to this replica's limits: at most
+    /// Checks the predicates from a trusted caller against the replica's limits: at most
     /// `max_predicates` predicates, and a signature present as `mode` requires. The replica RPC
     /// and the replica reloader both admit by this rule.
     pub fn admit(

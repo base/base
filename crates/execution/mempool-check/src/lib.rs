@@ -8,7 +8,7 @@ pub use head::{Head, HeadError};
 
 mod validity;
 pub use validity::{
-    Predicate, Validity, ValidityAuthorization, ValidityError, ValidityPredicate,
+    SubmittedPredicate, Validity, ValidityAuthorization, ValidityError, ValidityPredicate,
     ValiditySignatureMode,
 };
 

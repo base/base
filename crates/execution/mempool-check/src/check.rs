@@ -240,7 +240,7 @@ impl Check {
         TxBaseStructure::validate(signed)?;
         signed.validate_admission_static(self.config.chain_id)?;
         match tx.nonce_key {
-            TxBaseConstants::NONCE_KEY_MAX => signed.validate_nonce_free_shape()?,
+            TxBaseConstants::NONCE_KEY_MAX => signed.validate_nonceless_shape()?,
             _ if tx.nonce_sequence == u64::MAX => return Err(CheckFinal::NonceSaturated),
             _ => {}
         }
@@ -332,7 +332,7 @@ impl Check {
     /// prepays: the value of the other calls is not, since a call the sender cannot fund
     /// reverts and the transaction is still included. The replay slot is a position in the sender's
     /// account nonce sequence (key zero), a position in one of its nonce channels (any other
-    /// key but the maximum), or the one-time id of a nonce-free transaction, and the window is
+    /// key but the maximum), or the one-time id of a nonceless transaction, and the window is
     /// the transaction's own.
     fn reduce_base<S: State + ?Sized>(
         &self,
@@ -347,10 +347,10 @@ impl Check {
         if !head.has(BaseFeature::TxBase) {
             return Err(CheckNotNow::TypeNotActive.into());
         }
-        let nonce_free = tx.nonce_key == TxBaseConstants::NONCE_KEY_MAX;
+        let nonceless = tx.nonce_key == TxBaseConstants::NONCE_KEY_MAX;
         // The including block is never earlier than the head.
-        if nonce_free && signed.validate_nonce_free_horizon(head.timestamp_ms()).is_err() {
-            return Err(CheckNotNow::NonceFreeWindowTooFar.into());
+        if nonceless && signed.validate_nonceless_horizon(head.timestamp_ms()).is_err() {
+            return Err(CheckNotNow::NoncelessWindowTooFar.into());
         }
         let sender = shaped.sender;
         let intrinsic = IntrinsicGas::compute(signed, sender);

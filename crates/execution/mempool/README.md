@@ -16,10 +16,13 @@ and the Parked ones its own writes can make Ready (`Wakeable`, reported in `Effe
 
 A transaction reaches the pool reduced to `Facts`: its replay slot, what inclusion consumes
 (`ReplaySlot`), the accounts it names and what each pays (`Accounts`), its fees, and the budget
-it uses. Its conditions, what must hold at inclusion, are not part of the facts: the pool derives
-them from the transaction itself (`Conditional`), from its fee cap, its protocol window
-(`Window`) and the predicates the sender signed (`Predicate`), each time it needs them. The pool
-rules read nothing else.
+it uses.
+
+A **predicate** (`Predicate`) is a comparison submitted with a transaction, such as `balance ≥ 2 ETH`.
+A **condition** (`Condition`) is a normalized test the pool derives from the fee cap, the protocol
+window (`Window`) or a predicate. For example, the predicate `block number = 100` yields two
+conditions: `block number ≥ 100` and `block number < 101`. The pool derives these tests on demand
+through `Conditional`.
 
 - **Lanes.** The transactions of an account's nonce sequence form a lane, whose next nonce is
   the account's. A nonce channel (`ReplaySlot::Channel`) is a lane whose next nonce is the word

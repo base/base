@@ -80,10 +80,10 @@ pub enum CheckFinal {
     /// A Base transaction whose nonce mode does not fit its content.
     #[error(transparent)]
     Nonce(#[from] NonceError),
-    /// A nonce-free Base transaction with a malformed window.
+    /// A nonceless Base transaction with a malformed window.
     #[error(transparent)]
     Window(#[from] TxBaseTimestampError),
-    /// A nonce-free Base transaction whose one-time id is already recorded.
+    /// A nonceless Base transaction whose one-time id is already recorded.
     #[error("one-time id already used")]
     Replayed,
     /// A Base transaction delegation over contract code.
@@ -124,10 +124,10 @@ pub enum CheckNotNow {
         /// Block gas limit.
         limit: u64,
     },
-    /// A nonce-free Base transaction whose window ends further after the head than the nonce
+    /// A nonceless Base transaction whose window ends further after the head than the nonce
     /// manager records one-time ids for.
     #[error("nonce-free transaction window ends too far ahead")]
-    NonceFreeWindowTooFar,
+    NoncelessWindowTooFar,
     /// The tightest block-number upper bound of the predicates is further after the block being
     /// built than [`Validity::MAX_EXPIRY_SECS`] of blocks.
     #[error(

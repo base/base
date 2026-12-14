@@ -121,7 +121,7 @@ impl<T: Conditional> Pool<T> {
             ensure!(!lane.txs.is_empty(), "empty lane");
             ensure!(
                 !matches!(lane.key, LaneKey::OneTimeId(_)) || lane.txs.len() == 1,
-                "one-time lane size"
+                "one-time id lane size"
             );
             if let LaneKey::Channel(slot) = lane.key
                 && let Some(value) = self.condition_index.value(Key::Storage(slot))

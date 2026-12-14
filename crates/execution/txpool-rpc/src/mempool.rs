@@ -33,7 +33,7 @@ pub trait MempoolEthApi {
     ///
     /// A nonzero `nonce_key` (a Base transaction nonce channel) answers the channel's nonce in
     /// the state at `block`, as an RPC node does, after the Base transaction upgrade only, and
-    /// pooled transactions do not count. The maximum key, nonce-free, has no nonce and is
+    /// pooled transactions do not count. The maximum key, nonceless, has no nonce and is
     /// refused.
     #[method(name = "getTransactionCount")]
     async fn transaction_count(
