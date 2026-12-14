@@ -6007,7 +6007,8 @@ mod tests {
     }
 
     /// A held validity head buffers only its direct standard successor: the merge drops the rest
-    /// of the queued run instead of handing every member to the parking iterator.
+    /// of the queued run instead of handing every member to the parking iterator. The sender's
+    /// other nonce channels are separate lanes and are still yielded.
     #[tokio::test]
     async fn held_validity_head_drops_its_queued_run_beyond_the_successor() {
         let (pool, client) = build_integration_pool();
@@ -6017,6 +6018,7 @@ mod tests {
         let standard1 = add(&pool, signed_1559_with_fees(&signer, 1, 1_000, 900)).await;
         let standard2 = add(&pool, signed_1559_with_fees(&signer, 2, 1_000, 950)).await;
         let unrelated = add(&pool, signed_1559_with_fees(&other, 0, 1_000, 500)).await;
+        let channel = add(&pool, self_paid_eoa_base_tx(&signer, U256::from(7), 0, 0, 700)).await;
         assert!(is_queued(&pool, standard1) && is_queued(&pool, standard2));
 
         let attributes = BestTransactionsAttributes::new(0, None);
@@ -6025,17 +6027,18 @@ mod tests {
             Some(Box::new(HoldOne(validity0))),
             None,
         );
-        let first = best.next().unwrap();
-        assert_eq!(*first.hash(), unrelated);
-        best.mark_committed(&first);
+        let commit_all = |best: &mut Box<dyn ParkableBestTransactions<BasePooledTransaction>>| {
+            let mut yielded = Vec::new();
+            while let Some(transaction) = best.next() {
+                best.mark_committed(&transaction);
+                yielded.push(*transaction.hash());
+            }
+            yielded
+        };
+        assert_eq!(commit_all(&mut best), vec![channel, unrelated]);
 
         assert!(best.promote(validity0));
-        let mut yielded = Vec::new();
-        while let Some(transaction) = best.next() {
-            best.mark_committed(&transaction);
-            yielded.push(*transaction.hash());
-        }
-        assert_eq!(yielded, vec![validity0, standard1], "the rest of the run waits");
+        assert_eq!(commit_all(&mut best), vec![validity0, standard1], "the rest of the run waits");
         drop(best);
 
         // The trimming is local to that build: once the block lands, the next build yields the

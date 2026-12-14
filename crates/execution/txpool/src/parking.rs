@@ -10,7 +10,6 @@ use alloy_primitives::{
     Address, B256, TxHash, U256,
     map::{HashMap, hash_map::Entry},
 };
-use reth_primitives_traits::transaction::error::InvalidTransactionError;
 use reth_transaction_pool::{
     BestTransactions, BestTransactionsAttributes, EthPoolTransaction, PoolTransaction,
     TransactionOrdering, TransactionPool, ValidPoolTransaction, error::InvalidPoolTransactionError,
@@ -18,7 +17,10 @@ use reth_transaction_pool::{
 };
 use revm::{database::TransitionState, state::EvmState};
 
-use crate::{BasePooledTx, BestTransactionPriority, DormancyBuild, UnifiedTipOrdering};
+use crate::{
+    BasePooledTx, BestTransactionPriority, DormancyBuild, UnifiedTipOrdering,
+    best::MergeBestTransactions,
+};
 
 /// A sequential transaction lane whose members must execute in nonce order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -355,13 +357,8 @@ where
                         continue;
                     }
                     BestTransactionLaneState::Held => {
-                        let nonce = transaction.nonce();
-                        let kind = InvalidPoolTransactionError::Consensus(
-                            InvalidTransactionError::NonceNotConsistent {
-                                tx: nonce,
-                                state: nonce.saturating_sub(1),
-                            },
-                        );
+                        let kind =
+                            MergeBestTransactions::<T, O>::predecessor_invalid(transaction.nonce());
                         self.inner.mark_invalid(&transaction, kind);
                         entry.insert(BestTransactionLaneState::Occupied(VecDeque::from([
                             transaction,
