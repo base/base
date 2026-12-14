@@ -3016,7 +3016,7 @@ mod tests {
         BaseL1BlockInfo, BaseOrdering, BasePooledTransaction, BuilderApiImpl, BuilderApiServer,
         DEFAULT_MAX_VALIDITY_PREDICATES, LimitClass, NoExtensions, TransactionValidity,
         ValidatedTransaction, ValidityOperator, ValidityPredicate, WatchSet,
-        is_already_imported_rejection,
+        is_already_imported_rejection, two_d_nonce_pool::RECENT_BALANCE_BATCHES,
     };
 
     fn test_chain_id() -> u64 {
@@ -6933,6 +6933,41 @@ mod tests {
         .expect("the sender's balance did not change");
 
         assert_store(&pool, hash, PoolStore::Validity);
+    }
+
+    #[tokio::test]
+    async fn a_validity_admission_spanning_more_than_the_retained_balance_batches_is_rejected() {
+        let (pool, client) = build_integration_pool();
+        let admit_after = |batches: usize| {
+            let pool = &pool;
+            let transaction = validity_1559(&funded_signer(&client), 0, 1_000);
+            async move {
+                let hash = *transaction.hash();
+                let balance_epoch = pool.validity.pool.read().balance_epoch();
+                let validated = pool
+                    .validator()
+                    .validate_transaction(TransactionOrigin::External, transaction)
+                    .await;
+                for _ in 0..batches {
+                    set_balance(pool, Address::repeat_byte(0x42), U256::ZERO);
+                }
+                let result = pool.add_validated_lane_transaction(
+                    PoolStore::Validity,
+                    validated,
+                    TransactionOrigin::External,
+                    balance_epoch,
+                );
+                (hash, result)
+            }
+        };
+
+        let (kept, result) = admit_after(RECENT_BALANCE_BATCHES).await;
+        result.expect("every batch since validation is still retained");
+        assert_store(&pool, kept, PoolStore::Validity);
+
+        let (rejected, result) = admit_after(RECENT_BALANCE_BATCHES + 1).await;
+        result.expect_err("the sender's balance is unknown once a batch ages out");
+        assert_gone(&pool, rejected);
     }
 
     #[tokio::test]
