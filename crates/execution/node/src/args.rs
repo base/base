@@ -269,7 +269,7 @@ pub struct ProofsHistoryRocksdbArgs {
 
     /// Maximum threads used to parallelize `RocksDB` prune delete collection.
     ///
-    /// Defaults to `min(available_parallelism, 8)` when unset.
+    /// Defaults to `(available_parallelism / 4).clamp(1, 8)` when unset.
     #[arg(
         long = "proofs-history.rocksdb.prune-threads",
         alias = "proofs.rocksdb.prune-threads",
