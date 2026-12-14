@@ -10,13 +10,14 @@ use tokio::{sync::RwLock, time};
 use tracing::{debug, error, trace, warn};
 
 use crate::{
-    HostConfig, HostProviders, Metrics, SharedKeyValueStore,
+    HostConfig, HostError, HostProviders, Metrics, SharedKeyValueStore,
     handler::{
         L1HeaderCache, L1HeaderPrefetcher, PayloadWitnessPrefetcher, handle_hint_with_prefetchers,
     },
 };
 
-/// Cap on `handle_hint` attempts before [`OnlineHostBackend::get_preimage`] gives up; previously
+/// Cap on `handle_hint` attempts before [`OnlineHostBackend::get_preimage`] gives up, or before
+/// [`OnlineHostBackend::route_hint`] falls back from a failed proactive hint; previously
 /// the loop was unbounded and could pin a [`PreimageServer`](crate::PreimageServer) task forever
 /// when an upstream RPC consistently failed.
 const MAX_HINT_ATTEMPTS: u32 = 5;
@@ -34,10 +35,6 @@ pub struct OnlineHostBackend {
     providers: Arc<HostProviders>,
     proactive_hints: HashSet<HintType>,
     last_hint: Arc<RwLock<Option<Hint<HintType>>>>,
-    /// Latest proactive hint whose eager fetch failed, with its remaining retry budget; retried
-    /// ahead of `last_hint` by [`PreimageFetcher::get_preimage`] until it succeeds, its budget is
-    /// spent, or a newer proactive hint replaces it.
-    pending_proactive_hint: RwLock<Option<(Hint<HintType>, u32)>>,
     payload_witness_prefetcher: PayloadWitnessPrefetcher,
     l1_header_prefetcher: L1HeaderPrefetcher,
 }
@@ -73,7 +70,6 @@ impl OnlineHostBackend {
             providers,
             proactive_hints: HashSet::default(),
             last_hint: Arc::new(RwLock::new(None)),
-            pending_proactive_hint: RwLock::new(None),
             payload_witness_prefetcher,
             l1_header_prefetcher,
         }
@@ -83,58 +79,6 @@ impl OnlineHostBackend {
     pub fn with_proactive_hint(mut self, hint_type: HintType) -> Self {
         self.proactive_hints.insert(hint_type);
         self
-    }
-
-    /// Fetches the data for `hint` into the KV store.
-    async fn fetch_hint(&self, hint: Hint<HintType>) -> crate::Result<()> {
-        handle_hint_with_prefetchers(
-            hint,
-            &self.cfg,
-            &self.providers,
-            Arc::clone(&self.kv),
-            Some(self.payload_witness_prefetcher.clone()),
-            Some(self.l1_header_prefetcher.clone()),
-        )
-        .await
-    }
-
-    /// Re-runs the pending proactive hint, if any, returning whether it ran successfully. The hint
-    /// is cleared once it succeeds and dropped once its retry budget is spent.
-    async fn retry_pending_proactive_hint(&self) -> crate::Result<bool> {
-        let Some((hint, _)) = self.pending_proactive_hint.read().await.clone() else {
-            return Ok(false);
-        };
-        let result = self.fetch_hint(hint.clone()).await;
-
-        let mut pending = self.pending_proactive_hint.write().await;
-        // A newer proactive hint may have replaced this one while it was being fetched.
-        let Some((_, remaining)) = pending.as_mut().filter(|(current, _)| *current == hint) else {
-            return result.map(|()| true);
-        };
-        let Err(e) = result else {
-            *pending = None;
-            return Ok(true);
-        };
-
-        *remaining -= 1;
-        if *remaining == 0 {
-            warn!(
-                target: "host_backend",
-                error = %e,
-                hint_type = %hint.ty,
-                "pending proactive hint retries exhausted, falling back to fine-grained hints",
-            );
-            *pending = None;
-        } else {
-            warn!(
-                target: "host_backend",
-                error = %e,
-                hint_type = %hint.ty,
-                attempts_remaining = *remaining,
-                "pending proactive hint retry failed",
-            );
-        }
-        Err(e)
     }
 }
 
@@ -148,21 +92,47 @@ impl HintRouter for OnlineHostBackend {
             .map_err(|e| PreimageOracleError::HintParseFailed(e.to_string()))?;
         if self.proactive_hints.contains(&parsed_hint.ty) {
             debug!(target: "host_backend", raw_hint = %hint, "proactive hint received, immediately fetching");
-            // An error here would end the hint router and the proof session, so a failed fetch is
-            // retained for `get_preimage` to retry with backoff instead.
-            let pending = match self.fetch_hint(parsed_hint.clone()).await {
-                Ok(()) => None,
-                Err(e) => {
+            // An error here would end the hint router and the proof session, so a fetch that keeps
+            // failing is logged and execution falls back to fine-grained hints.
+            let mut backoff = INITIAL_HINT_RETRY_BACKOFF;
+            for attempt in 1..=MAX_HINT_ATTEMPTS {
+                let Err(e) = handle_hint_with_prefetchers(
+                    parsed_hint.clone(),
+                    &self.cfg,
+                    &self.providers,
+                    Arc::clone(&self.kv),
+                    Some(self.payload_witness_prefetcher.clone()),
+                    Some(self.l1_header_prefetcher.clone()),
+                )
+                .await
+                else {
+                    break;
+                };
+
+                // A timeout has already spent the full witness RPC deadline, so it is not retried:
+                // a wedged endpoint costs one deadline per block instead of `MAX_HINT_ATTEMPTS`.
+                if matches!(e, HostError::PayloadWitnessTimeout(_)) || attempt == MAX_HINT_ATTEMPTS
+                {
                     warn!(
                         target: "host_backend",
                         error = %e,
                         hint_type = %parsed_hint.ty,
-                        "proactive hint fetch failed, deferring to preimage retries",
+                        attempt,
+                        "proactive hint fetch failed, falling back to fine-grained hints",
                     );
-                    Some((parsed_hint, MAX_HINT_ATTEMPTS))
+                    break;
                 }
-            };
-            *self.pending_proactive_hint.write().await = pending;
+                warn!(
+                    target: "host_backend",
+                    error = %e,
+                    hint_type = %parsed_hint.ty,
+                    attempt,
+                    max_attempts = MAX_HINT_ATTEMPTS,
+                    "proactive hint fetch failed, retrying",
+                );
+                time::sleep(backoff).await;
+                backoff = (backoff * 2).min(MAX_HINT_RETRY_BACKOFF);
+            }
         } else {
             let mut hint_lock = self.last_hint.write().await;
             hint_lock.replace(parsed_hint);
@@ -189,8 +159,7 @@ impl PreimageFetcher for OnlineHostBackend {
 
         // Snapshot the hint once, so failures observe a stable target rather than racing with the
         // hint writer.
-        let hint = self.last_hint.read().await.clone();
-        if hint.is_none() && self.pending_proactive_hint.read().await.is_none() {
+        let Some(hint) = self.last_hint.read().await.clone() else {
             warn!(
                 target: "host_backend",
                 preimage_key = %key,
@@ -199,59 +168,32 @@ impl PreimageFetcher for OnlineHostBackend {
             return Err(PreimageOracleError::Other(format!(
                 "preimage {key} missing from KV and no hint has been routed",
             )));
-        }
+        };
 
         let mut backoff = INITIAL_HINT_RETRY_BACKOFF;
         let mut last_error: Option<String> = None;
-        // Latest error from the pending proactive hint, if it never succeeded in this call.
-        let mut proactive_error: Option<String> = None;
         for attempt in 1..=MAX_HINT_ATTEMPTS {
-            // The pending proactive hint goes first: it bulk-populates the KV and can supply keys
-            // the fine-grained hint cannot, so its failure keeps the attempt failed.
-            let proactive = self.retry_pending_proactive_hint().await;
-            match &proactive {
-                Ok(true) => {
-                    proactive_error = None;
-                    let preimage = self.kv.read().await.get(key.into());
+            match handle_hint_with_prefetchers(
+                hint.clone(),
+                &self.cfg,
+                &self.providers,
+                Arc::clone(&self.kv),
+                Some(self.payload_witness_prefetcher.clone()),
+                Some(self.l1_header_prefetcher.clone()),
+            )
+            .await
+            {
+                Ok(()) => {
+                    let kv_lock = self.kv.read().await;
+                    let preimage = kv_lock.get(key.into());
+                    drop(kv_lock);
+
                     if let Some(data) = preimage {
                         return Ok(data);
                     }
-                }
-                Ok(false) => {}
-                Err(e) => proactive_error = Some(e.to_string()),
-            }
 
-            let mut result = proactive.map(drop);
-            if let Some(hint) = &hint
-                && let Err(e) = self.fetch_hint(hint.clone()).await
-            {
-                error!(
-                    target: "host_backend",
-                    error = %e,
-                    hint = ?hint,
-                    attempt,
-                    max_attempts = MAX_HINT_ATTEMPTS,
-                    "failed to prefetch hint",
-                );
-                result = Err(e);
-            }
-
-            let preimage = self.kv.read().await.get(key.into());
-            if let Some(data) = preimage {
-                return Ok(data);
-            }
-
-            match result {
-                Ok(()) => {
-                    // The pending proactive hint failed earlier attempts and then spent its
-                    // budget; surface its error rather than a bare `KeyNotFound`.
-                    if let Some(proactive_error) = proactive_error {
-                        return Err(PreimageOracleError::Other(format!(
-                            "pending proactive hint for preimage {key} failed: {proactive_error}",
-                        )));
-                    }
-                    // The hints completed but did not populate the requested key. Retrying them
-                    // will not produce a different result, so fail fast.
+                    // The hint completed but did not populate the requested key. Retrying the
+                    // same hint will not produce a different result, so fail fast.
                     warn!(
                         target: "host_backend",
                         preimage_key = %key,
@@ -262,7 +204,16 @@ impl PreimageFetcher for OnlineHostBackend {
                     return Err(PreimageOracleError::KeyNotFound);
                 }
                 Err(e) => {
-                    last_error = Some(e.to_string());
+                    let message = e.to_string();
+                    error!(
+                        target: "host_backend",
+                        error = %e,
+                        hint = ?hint,
+                        attempt,
+                        max_attempts = MAX_HINT_ATTEMPTS,
+                        "failed to prefetch hint",
+                    );
+                    last_error = Some(message);
 
                     if attempt < MAX_HINT_ATTEMPTS {
                         time::sleep(backoff).await;
@@ -283,11 +234,9 @@ impl PreimageFetcher for OnlineHostBackend {
 mod tests {
     use std::sync::Arc;
 
-    use alloy_consensus::Header;
     use alloy_genesis::ChainConfig;
     use alloy_primitives::{B256, Bytes, keccak256};
     use alloy_provider::{RootProvider, builder as provider_builder, mock::Asserter};
-    use alloy_rlp::Encodable;
     use alloy_rpc_types::debug::ExecutionWitness;
     use base_common_genesis::RollupConfig;
     use base_common_network::Base;
@@ -395,113 +344,96 @@ mod tests {
         }
     }
 
-    /// A transient `debug_executePayload` failure must not end the hint router: `route_hint` still
-    /// succeeds, and the next cold `get_preimage` retries the witness fetch and serves its nodes.
+    fn witness_hint() -> String {
+        let attributes = serde_json::to_vec(&BasePayloadAttributes::default()).unwrap();
+        HintType::L2PayloadWitness
+            .with_data(&[B256::ZERO.as_slice(), attributes.as_slice()])
+            .encode()
+    }
+
+    fn witness_backend(l2: RootProvider<Base>) -> OnlineHostBackend {
+        let mut cfg = test_cfg();
+        cfg.prover.enable_experimental_witness_endpoint = true;
+        let mut providers = test_providers();
+        providers.l2 = l2;
+        OnlineHostBackend::new(cfg, test_kv(), providers)
+            .with_proactive_hint(HintType::L2PayloadWitness)
+    }
+
+    /// A transient `debug_executePayload` failure is retried inside `route_hint`, so the witness
+    /// nodes are in the KV before any preimage is requested.
     #[tokio::test]
-    async fn retries_failed_proactive_witness_fetch_on_preimage_request() {
+    async fn retries_failed_proactive_witness_fetch() {
         let node = Bytes::from_static(b"witness trie node");
         let asserter = Asserter::new();
         asserter.push_failure_msg("proof node unavailable");
         asserter
             .push_success(&ExecutionWitness { state: vec![node.clone()], ..Default::default() });
+        let backend = witness_backend(provider_builder::<Base>().connect_mocked_client(asserter));
 
-        let mut cfg = test_cfg();
-        cfg.prover.enable_experimental_witness_endpoint = true;
-        let mut providers = test_providers();
-        providers.l2 = provider_builder::<Base>().connect_mocked_client(asserter);
-        let backend = OnlineHostBackend::new(cfg, test_kv(), providers)
-            .with_proactive_hint(HintType::L2PayloadWitness);
-
-        let attributes = serde_json::to_vec(&BasePayloadAttributes::default()).unwrap();
-        let hint =
-            HintType::L2PayloadWitness.with_data(&[B256::ZERO.as_slice(), attributes.as_slice()]);
         backend
-            .route_hint(hint.encode())
+            .route_hint(witness_hint())
             .await
-            .expect("a failed witness fetch must not fail the hint");
+            .expect("a transient witness failure must not fail the hint");
 
         let key = PreimageKey::new_keccak256(*keccak256(&node));
-        let preimage =
-            tokio::time::timeout(std::time::Duration::from_secs(10), backend.get_preimage(key))
-                .await
-                .expect("get_preimage should terminate")
-                .expect("witness fetch should be retried");
+        let preimage = backend.get_preimage(key).await.expect("witness node should be in the KV");
         assert_eq!(preimage, node.to_vec());
     }
 
-    /// With no pending proactive hint, a fine-grained hint that fails once and then succeeds
-    /// without populating the key reports `KeyNotFound`, not the stale transient error.
+    /// A witness fetch that keeps failing stops after `MAX_HINT_ATTEMPTS`, acknowledges the hint,
+    /// and leaves nothing behind for later cold lookups to retry.
     #[tokio::test]
-    async fn reports_key_not_found_after_transient_fine_grained_failure() {
-        let header = Header { number: 7, ..Default::default() };
-        let mut raw_header = Vec::new();
-        header.encode(&mut raw_header);
+    async fn falls_back_after_proactive_witness_retries_exhausted() {
         let asserter = Asserter::new();
-        asserter.push_failure_msg("l1 unavailable");
-        asserter.push_success(&Bytes::from(raw_header));
-
-        let mut providers = test_providers();
-        providers.l1 = provider_builder().connect_mocked_client(asserter);
-        let backend = OnlineHostBackend::new(test_cfg(), test_kv(), providers);
-
-        let hint = HintType::L1BlockHeader.with_data(&[header.hash_slow().as_slice()]);
-        backend.route_hint(hint.encode()).await.expect("route_hint should accept the hint");
-
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            backend.get_preimage(unknown_key()),
-        )
-        .await
-        .expect("get_preimage should terminate");
-        assert!(
-            matches!(result, Err(PreimageOracleError::KeyNotFound)),
-            "expected KeyNotFound, got {result:?}",
-        );
-    }
-
-    /// A persistently failing witness is retried at most `MAX_HINT_ATTEMPTS` times after the eager
-    /// failure, then dropped so later cold lookups stop re-issuing it.
-    #[tokio::test]
-    async fn drops_failed_proactive_witness_after_retry_budget() {
-        let asserter = Asserter::new();
-        for _ in 0..=MAX_HINT_ATTEMPTS {
+        for _ in 0..MAX_HINT_ATTEMPTS {
             asserter.push_failure_msg("proof node unavailable");
         }
+        let node = Bytes::from_static(b"witness trie node");
+        asserter
+            .push_success(&ExecutionWitness { state: vec![node.clone()], ..Default::default() });
+        let backend = witness_backend(provider_builder::<Base>().connect_mocked_client(asserter));
 
-        let mut cfg = test_cfg();
-        cfg.prover.enable_experimental_witness_endpoint = true;
-        let mut providers = test_providers();
-        providers.l2 = provider_builder::<Base>().connect_mocked_client(asserter);
-        let backend = OnlineHostBackend::new(cfg, test_kv(), providers)
-            .with_proactive_hint(HintType::L2PayloadWitness);
-
-        let attributes = serde_json::to_vec(&BasePayloadAttributes::default()).unwrap();
-        let hint =
-            HintType::L2PayloadWitness.with_data(&[B256::ZERO.as_slice(), attributes.as_slice()]);
         backend
-            .route_hint(hint.encode())
+            .route_hint(witness_hint())
             .await
-            .expect("a failed witness fetch must not fail the hint");
+            .expect("an exhausted witness fetch must not fail the hint");
 
-        let timeout = std::time::Duration::from_secs(10);
-        match tokio::time::timeout(timeout, backend.get_preimage(unknown_key()))
-            .await
-            .expect("get_preimage should terminate")
-        {
-            Err(PreimageOracleError::Other(msg)) => {
-                assert!(msg.contains("exhausted"), "unexpected error message: {msg}");
-            }
-            other => panic!("expected exhausted retries, got {other:?}"),
-        }
-
-        match tokio::time::timeout(timeout, backend.get_preimage(unknown_key()))
-            .await
-            .expect("get_preimage should terminate")
-        {
+        let key = PreimageKey::new_keccak256(*keccak256(&node));
+        match backend.get_preimage(key).await {
             Err(PreimageOracleError::Other(msg)) => {
                 assert!(msg.contains("no hint"), "unexpected error message: {msg}");
             }
-            other => panic!("expected the pending witness to be dropped, got {other:?}"),
+            other => panic!("expected no witness retry after the budget, got {other:?}"),
         }
+    }
+
+    /// A timed-out witness fetch is not retried, so a wedged endpoint costs one RPC deadline per
+    /// block rather than `MAX_HINT_ATTEMPTS` of them.
+    #[tokio::test(start_paused = true)]
+    async fn does_not_retry_timed_out_proactive_witness_fetch() {
+        // Matches `PAYLOAD_WITNESS_RPC_TIMEOUT` in the handler.
+        let witness_deadline = Duration::from_secs(60);
+        // Accepts connections and never responds, so every request runs into the deadline.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut connections = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                connections.push(socket);
+            }
+        });
+        let backend = witness_backend(RootProvider::new_http(url.parse().unwrap()));
+
+        let start = time::Instant::now();
+        backend
+            .route_hint(witness_hint())
+            .await
+            .expect("a timed-out witness fetch must not fail the hint");
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= witness_deadline && elapsed < witness_deadline * 2,
+            "expected exactly one timed-out attempt, took {elapsed:?}",
+        );
     }
 }
