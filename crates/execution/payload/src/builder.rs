@@ -854,7 +854,7 @@ pub struct ExecutionInfo {
     /// Transaction hashes that exceeded a per-transaction resource limit and should be
     /// permanently removed from the pool and recorded in the shared rejection cache.
     pub permanently_rejected_txs: Vec<TxHash>,
-    /// Validity transactions their sender or gas payer cannot pay for, for example
+    /// Self-paid validity transactions their sender cannot pay for, for example
     /// after an L1 fee rise or a balance drop. They are removed from the pool so later builds do
     /// not retry them, but are not cached as rejected: once funded, the sender can resubmit.
     pub unpayable_validity_txs: Vec<TxHash>,
@@ -1444,6 +1444,11 @@ where
             // it must be reserved against the block gas budget in addition to `gas_limit` (`0` for
             // non-Base / self-pay); see `IntrinsicGas::payer_auth_cost_of`.
             let tx_payer_auth = tx.as_base_tx().map_or(0, IntrinsicGas::payer_auth_cost_of);
+            // Only a self-paid shortfall is evicted: the sender is then the party that is short.
+            // A sponsor can be drained by other senders' transactions earlier in this block and
+            // topped up before the next one, so those are only skipped.
+            let evict_if_unpayable = has_validity_predicates
+                && tx.as_base_tx().is_none_or(|signed| signed.tx().payer.is_none());
 
             if coinbase_tip_affordability.unaffordable(
                 tx,
@@ -1455,14 +1460,16 @@ where
                     tx_hash = ?tx.hash(),
                     "skipping transaction unable to pay gas plus declared coinbase tip"
                 );
-                if has_validity_predicates {
+                if evict_if_unpayable {
                     info.unpayable_validity_txs.push(tx_hash);
+                }
+                if has_validity_predicates {
                     self.emit_validity_rejection(
                         tx_hash,
                         validity_consideration_index,
                         "unaffordable_coinbase_tip",
                         "sender and gas payer cannot cover worst-case gas plus the declared coinbase tip",
-                        true,
+                        evict_if_unpayable,
                     );
                 }
                 Self::skip_current(&mut best_txs, tx.sender(), tx.nonce(), replay_independent);
@@ -1641,10 +1648,11 @@ where
                             // Admission prices the L1 and operator fees at the head it saw, so a
                             // later fee rise or balance drop can leave the sender short. Remove
                             // the transaction rather than retry it every build.
-                            let unpayable = matches!(
-                                error.as_invalid_tx_err(),
-                                Some(InvalidTransaction::LackOfFundForMaxFee { .. })
-                            );
+                            let unpayable = evict_if_unpayable
+                                && matches!(
+                                    error.as_invalid_tx_err(),
+                                    Some(InvalidTransaction::LackOfFundForMaxFee { .. })
+                                );
                             if unpayable {
                                 info.unpayable_validity_txs.push(tx_hash);
                             }
@@ -2648,15 +2656,14 @@ mod tests {
             .with_validity_predicates(block_one_predicate());
         // Fails EVM validation for a reason unrelated to funds, so it stays pooled.
         let nonce_gap = pool_transaction(7).with_validity_predicates(block_one_predicate());
-        // Caught by the coinbase tip check before execution: one pays its own gas and one has
-        // an unfunded gas payer.
+        // Caught by the coinbase tip check before execution. The self-paid one is evicted. The
+        // sponsored one is only skipped: its unfunded gas payer may be topped up.
         let self_paid_tip = tipped_base_transaction(Address::repeat_byte(0x51), None)
             .with_validity_predicates(block_one_predicate());
         let sponsored_tip =
             tipped_base_transaction(Address::repeat_byte(0x52), Some(Address::repeat_byte(0x53)))
                 .with_validity_predicates(block_one_predicate());
-        let unpayable_hashes =
-            vec![*unpayable.hash(), *self_paid_tip.hash(), *sponsored_tip.hash()];
+        let unpayable_hashes = vec![*unpayable.hash(), *self_paid_tip.hash()];
         let mut provider = funded_provider(&[sponsored_tip.sender()]);
         provider.insert_account(
             unpayable.sender(),
