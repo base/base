@@ -729,10 +729,11 @@ impl<Txs> Builder<'_, Txs> {
 
     /// Builds the payload and returns its [`ExecutionWitness`] based on the state after execution.
     ///
-    /// Callers choose the block's gas limit and timestamp through the payload attributes, so the
-    /// work is bounded before execution: blocks above both the parent's gas limit and `gas_cap`
-    /// are rejected, and so are timestamps before deposit gas accounting, which is what makes
-    /// forced deposits count against the block gas limit.
+    /// Callers choose the block's gas limit, transactions and timestamp through the payload
+    /// attributes, so the work is bounded before execution: payloads that can use more gas than
+    /// both the parent's gas limit and `gas_cap` (zero meaning uncapped) are rejected, and so are
+    /// timestamps before deposit gas accounting, which is what makes forced deposits count
+    /// against the block gas limit.
     pub fn witness<Evm, ChainSpec, N, Attrs>(
         self,
         state_provider: impl StateProvider,
@@ -768,11 +769,19 @@ impl<Txs> Builder<'_, Txs> {
             ));
         }
         let mut builder = ctx.block_builder(&mut db)?;
-        let gas_limit = builder.evm().block().gas_limit();
-        let gas_cap = gas_cap.max(ctx.parent().gas_limit());
-        if gas_limit > gas_cap {
-            return Err(PayloadBuilderError::other(BasePayloadBuilderError::GasLimitExceedsCap {
-                gas_limit,
+        // With deposit gas accounted, execution uses at most the block gas limit and the sum of
+        // the transactions' gas limits.
+        let gas = ctx
+            .attributes()
+            .sequencer_transactions()
+            .iter()
+            .fold(0u64, |gas, tx| gas.saturating_add(tx.value().gas_limit()))
+            .min(builder.evm().block().gas_limit());
+        // As with `--rpc.gascap`, a zero cap means uncapped.
+        let gas_cap = if gas_cap == 0 { u64::MAX } else { gas_cap.max(ctx.parent().gas_limit()) };
+        if gas > gas_cap {
+            return Err(PayloadBuilderError::other(BasePayloadBuilderError::GasExceedsCap {
+                gas,
                 gas_cap,
             }));
         }
@@ -3023,31 +3032,54 @@ mod tests {
         assert!(err.to_string().contains("cancelled"), "{err}");
     }
 
+    fn deposit_tx(gas_limit: u64) -> WithEncoded<BaseTxEnvelope> {
+        let tx = BaseTxEnvelope::from(TxDeposit {
+            from: Address::repeat_byte(1),
+            to: TxKind::Call(Address::repeat_byte(2)),
+            gas_limit,
+            ..Default::default()
+        });
+        WithEncoded::new(tx.encoded_2718().into(), tx)
+    }
+
     #[test]
-    fn witness_bounds_caller_gas_limit() {
-        let mut ctx = pool_payload_context(DENIM_TIMESTAMP - 1);
-        // With `no_tx_pool`, a nonce gap fails the block once it executes, so accepted requests
-        // surface as a nonce error instead of reaching witness generation, which the test
-        // provider lacks.
+    fn witness_bounds_payload_gas() {
+        // The parent's gas limit is 30M. Accepted payloads end at a nonce gap after their
+        // transactions, before witness generation, which the test provider lacks.
+        let mut ctx = pool_payload_context(ChainConfig::MAINNET.regolith_timestamp);
         ctx.config.attributes.no_tx_pool = true;
-        ctx.config.attributes.transactions = vec![sequencer_attribute_tx(&pool_transaction(1))];
-        let witness = |ctx: &BasePayloadBuilderCtx<BaseEvmConfig, BaseChainSpec>, gas_cap| {
+        let nonce_gap = sequencer_attribute_tx(&pool_transaction(1));
+        let witness = |ctx: &mut BasePayloadBuilderCtx<BaseEvmConfig, BaseChainSpec>,
+                       gas_limit,
+                       deposit_gas_limit,
+                       gas_cap| {
+            ctx.config.attributes.gas_limit = Some(gas_limit);
+            ctx.config.attributes.transactions =
+                vec![deposit_tx(deposit_gas_limit), nonce_gap.clone()];
             Builder::new(|_, _, _| NoopPayloadTransactions::<BasePooledTransaction>::default())
                 .witness(test_state_provider(), NoopProvider::default(), ctx, gas_cap)
                 .unwrap_err()
                 .to_string()
         };
 
-        ctx.config.attributes.payload_attributes.timestamp =
-            ChainConfig::MAINNET.regolith_timestamp;
-        // The parent's gas limit (30M) is always allowed, even above a smaller cap.
-        let err = witness(&ctx, 1);
+        // The parent's gas limit is always allowed, even above a smaller cap.
+        let err = witness(&mut ctx, 30_000_000, 30_000_000, 1);
         assert!(err.contains("nonce"), "{err}");
 
-        ctx.config.attributes.gas_limit = Some(60_000_000);
-        let err = witness(&ctx, 59_999_999);
-        assert!(err.contains("block gas limit 60000000 exceeds the gas cap 59999999"), "{err}");
-        let err = witness(&ctx, 60_000_000);
+        // Transaction gas limits beyond the block gas limit are bounded by it.
+        let err = witness(&mut ctx, 60_000_000, u64::MAX, 59_999_999);
+        assert!(err.contains("payload gas 60000000 exceeds the gas cap 59999999"), "{err}");
+        let err = witness(&mut ctx, 60_000_000, 60_000_000, 60_000_000);
+        assert!(err.contains("nonce"), "{err}");
+
+        // A block gas limit above both caps is fine while its transactions stay under them.
+        let err = witness(&mut ctx, 60_000_000, 29_900_000, 1);
+        assert!(err.contains("nonce"), "{err}");
+        let err = witness(&mut ctx, 60_000_000, 29_900_001, 1);
+        assert!(err.contains("payload gas 30000001 exceeds the gas cap 30000000"), "{err}");
+
+        // A zero cap is uncapped.
+        let err = witness(&mut ctx, 60_000_000, 60_000_000, 0);
         assert!(err.contains("nonce"), "{err}");
     }
 
@@ -3058,21 +3090,12 @@ mod tests {
         let mut ctx = pool_payload_context(regolith - 1);
         ctx.config.attributes.no_tx_pool = true;
         ctx.config.attributes.gas_limit = Some(BLOCK_GAS_LIMIT);
-        let deposit = |gas_limit| {
-            let tx = BaseTxEnvelope::from(TxDeposit {
-                from: Address::repeat_byte(1),
-                to: TxKind::Call(Address::repeat_byte(2)),
-                gas_limit,
-                ..Default::default()
-            });
-            WithEncoded::new(tx.encoded_2718().into(), tx)
-        };
         // Accepted blocks end at a nonce gap after the deposit, before witness generation, which
         // the test provider lacks.
         let witness = |ctx: &mut BasePayloadBuilderCtx<BaseEvmConfig, BaseChainSpec>,
                        deposit_gas_limit| {
             ctx.config.attributes.transactions =
-                vec![deposit(deposit_gas_limit), sequencer_attribute_tx(&pool_transaction(1))];
+                vec![deposit_tx(deposit_gas_limit), sequencer_attribute_tx(&pool_transaction(1))];
             Builder::new(|_, _, _| NoopPayloadTransactions::<BasePooledTransaction>::default())
                 .witness(test_state_provider(), NoopProvider::default(), ctx, u64::MAX)
                 .unwrap_err()
