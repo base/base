@@ -1580,6 +1580,25 @@ where
                 continue;
             }
 
+            if coinbase_tip_affordability.insolvent_sender(tx, builder.evm_mut().db_mut()) {
+                trace!(
+                    target: "payload_builder",
+                    tx_hash = ?tx.hash(),
+                    "skipping transaction whose sender cannot cover its maximum cost"
+                );
+                if has_validity_predicates {
+                    self.emit_validity_rejection(
+                        tx_hash,
+                        validity_consideration_index,
+                        "insufficient_funds",
+                        "sender cannot cover L1 fees plus gas at the fee cap and value",
+                        false,
+                    );
+                }
+                Self::skip_current(&mut best_txs, tx.sender(), tx.nonce(), replay_independent);
+                continue;
+            }
+
             let tx_encoded = tx.encoded_2718().into_owned();
             let tx = tx.clone_into_consensus();
 
@@ -2804,6 +2823,113 @@ mod tests {
             .map(|event| event.data["permanent"].clone())
             .collect::<Vec<_>>();
         assert_eq!(permanent_rejections, [serde_json::Value::Bool(false)]);
+    }
+
+    fn builder_rejections(
+        event_capture: &TransactionEventCapture,
+        tx_hash: TxHash,
+    ) -> Vec<(serde_json::Value, serde_json::Value)> {
+        event_capture
+            .events()
+            .into_iter()
+            .filter(|event| {
+                event.tx_hash == Some(tx_hash)
+                    && event.event_type == TransactionEventType::BuilderRejected
+            })
+            .map(|event| (event.data["rejection_reason"].clone(), event.data["permanent"].clone()))
+            .collect()
+    }
+
+    /// A sender that cannot cover its maximum cost is skipped before execution and stays pooled.
+    #[test]
+    fn native_builder_skips_insolvent_sender_before_execution() {
+        let event_capture = TransactionEventCapture::install();
+        let insolvent = pool_transaction_to(0, Address::repeat_byte(0x54), U256::ZERO)
+            .with_validity_predicates(block_one_predicate());
+        let insolvent_hash = *insolvent.hash();
+        let evicted = Arc::new(Mutex::new(Vec::new()));
+
+        let outcome = build_parkable_pool_payload_with(
+            pool_payload_context(DENIM_TIMESTAMP),
+            TestParkableTransactions::new(vec![insolvent]),
+            &[],
+            |hashes| evicted.lock().unwrap().extend(hashes),
+        );
+
+        assert_eq!(included_tx_count(outcome), 0);
+        assert_eq!(
+            builder_rejections(&event_capture, insolvent_hash),
+            [("insufficient_funds".into(), false.into())]
+        );
+        assert!(evicted.lock().unwrap().is_empty());
+    }
+
+    /// Execution checks the nonce before the balance, so an unfunded candidate with a nonce gap
+    /// is left to execution and rejected on its nonce.
+    #[test]
+    fn native_builder_leaves_insolvent_nonce_gap_to_execution() {
+        let event_capture = TransactionEventCapture::install();
+        let gapped = pool_transaction_to(1, Address::repeat_byte(0x55), U256::ZERO)
+            .with_validity_predicates(block_one_predicate());
+        let gapped_hash = *gapped.hash();
+
+        let outcome = build_parkable_pool_payload(
+            pool_payload_context(DENIM_TIMESTAMP),
+            TestParkableTransactions::new(vec![gapped]),
+            &[],
+        );
+
+        assert_eq!(included_tx_count(outcome), 0);
+        assert_eq!(
+            builder_rejections(&event_capture, gapped_hash),
+            [("invalid_transaction".into(), false.into())]
+        );
+    }
+
+    /// The balance check reads the block's state, not the parent's: a candidate whose sender an
+    /// earlier transaction funds enough is included, and one it funds too little is skipped.
+    #[test]
+    fn native_builder_checks_sender_balance_against_in_block_state() {
+        const CANDIDATE_SENDER: Address = Address::repeat_byte(0x56);
+        // Gas at the fee cap is 100_000 * 2 gwei; the parent balance covers half of it.
+        const PARENT_BALANCE: u64 = 100_000_000_000_000;
+        let build = |top_up: u64| {
+            let event_capture = TransactionEventCapture::install();
+            let funding = pool_transaction_to(0, CANDIDATE_SENDER, U256::from(top_up));
+            let envelope = pool_transaction_to(0, Address::repeat_byte(0x57), U256::ZERO)
+                .clone_into_consensus()
+                .into_inner();
+            let encoded_len = envelope.encode_2718_len();
+            let candidate = BasePooledTransaction::new(
+                Recovered::new_unchecked(envelope, CANDIDATE_SENDER),
+                encoded_len,
+            )
+            .with_validity_predicates(block_one_predicate());
+            let candidate_hash = *candidate.hash();
+            let mut provider = funded_provider(&[funding.sender()]);
+            provider.insert_account(
+                CANDIDATE_SENDER,
+                Account { balance: U256::from(PARENT_BALANCE), ..Default::default() },
+                None,
+                HashMap::default(),
+            );
+            let outcome =
+                Builder::new(|_, _, _| TestParkableTransactions::new(vec![funding, candidate]))
+                    .build(
+                        StateProviderDatabase::new((&provider).into_evm_state_provider()),
+                        &provider,
+                        Some(state_root_handle()),
+                        pool_payload_context(DENIM_TIMESTAMP),
+                    )
+                    .expect("payload must build");
+            (included_tx_count(outcome), builder_rejections(&event_capture, candidate_hash))
+        };
+
+        assert_eq!(build(PARENT_BALANCE), (2, vec![]));
+        assert_eq!(
+            build(PARENT_BALANCE / 2),
+            (1, vec![("insufficient_funds".into(), false.into())])
+        );
     }
 
     #[test]

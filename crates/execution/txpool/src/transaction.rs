@@ -88,8 +88,8 @@ pub struct BasePooledTransaction<
     /// Worst-case cost including the L1 data and operator fees reserved at validation; see
     /// [`BasePooledTx::set_l1_operator_fee_reservation`].
     cost: U256,
-    /// The estimated size of this transaction, lazily computed.
-    estimated_tx_compressed_size: OnceLock<u64>,
+    /// The `FastLZ` compressed size of the EIP-2718 encoding, lazily computed.
+    fastlz_size: OnceLock<u32>,
     /// The pooled transaction type.
     _pd: core::marker::PhantomData<Pooled>,
     /// Cached EIP-2718 encoded bytes of the transaction, lazily computed.
@@ -155,7 +155,7 @@ impl<Cons: SignedTransaction, Pooled> BasePooledTransaction<Cons, Pooled> {
         Self {
             cost: inner.cost,
             inner,
-            estimated_tx_compressed_size: Default::default(),
+            fastlz_size: Default::default(),
             _pd: core::marker::PhantomData,
             encoded_2718: Default::default(),
             received_at,
@@ -246,9 +246,12 @@ impl<Cons: SignedTransaction, Pooled> BasePooledTransaction<Cons, Pooled> {
     /// `max(minTransactionSize, intercept + fastlzCoef*fastlzSize) / 1e6`
     /// Uses cached EIP-2718 encoded bytes to avoid recomputing the encoding for each estimation.
     pub fn estimated_compressed_size(&self) -> u64 {
-        *self
-            .estimated_tx_compressed_size
-            .get_or_init(|| base_common_flz::tx_estimated_size_fjord_bytes(self.encoded_2718()))
+        base_common_flz::tx_estimated_size_fjord_from_fastlz_size(self.fastlz_size()) / 1_000_000
+    }
+
+    /// Returns the `FastLZ` compressed size of the EIP-2718 encoding, computed once.
+    pub fn fastlz_size(&self) -> u32 {
+        *self.fastlz_size.get_or_init(|| base_common_flz::flz_compress_len(self.encoded_2718()))
     }
 
     /// Returns lazily computed EIP-2718 encoded bytes of the transaction.
@@ -546,6 +549,9 @@ pub trait BasePooledTx: PoolTransaction + DataAvailabilitySized {
     /// Returns the EIP-2718 encoded bytes of the transaction.
     fn encoded_2718(&self) -> Cow<'_, Bytes>;
 
+    /// Returns the `FastLZ` compressed size of [`Self::encoded_2718`].
+    fn fastlz_size(&self) -> u32;
+
     /// Adds the L1 data and operator fees the payer must also cover to
     /// [`PoolTransaction::cost`], replacing any previous reservation.
     ///
@@ -667,6 +673,10 @@ where
 {
     fn encoded_2718(&self) -> Cow<'_, Bytes> {
         Cow::Borrowed(self.encoded_2718())
+    }
+
+    fn fastlz_size(&self) -> u32 {
+        self.fastlz_size()
     }
 
     fn set_l1_operator_fee_reservation(&mut self, fee: U256) {
@@ -1019,6 +1029,29 @@ mod tests {
             transaction.size() >= size_without_keys + 2 * keys_size,
             "the keys are held by the transaction and again by the invalidation index"
         );
+    }
+
+    /// The DA size used for admission and packing is the Fjord estimate of the full encoding,
+    /// floored at the minimum transaction size.
+    #[test]
+    fn estimated_compressed_size_matches_the_fjord_estimate_of_the_encoding() {
+        let small = eip1559_pooled_with_fees(1, 2);
+        // Pseudo-random bytes, so `FastLZ` cannot shrink them below the minimum.
+        let metadata =
+            (0u32..2_048).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect::<Vec<_>>();
+        let large = sign_base_tx(TxBase {
+            metadata: Bytes::from(metadata),
+            ..base_tx_pooled(U256::ZERO).as_base_tx().unwrap().tx().clone()
+        });
+
+        assert_eq!(small.estimated_compressed_size(), 100, "below the minimum size");
+        for tx in [&small, &large] {
+            assert_eq!(
+                tx.estimated_compressed_size(),
+                base_common_flz::tx_estimated_size_fjord_bytes(tx.encoded_2718())
+            );
+        }
+        assert!(large.estimated_compressed_size() > 1_000);
     }
 
     #[test]
