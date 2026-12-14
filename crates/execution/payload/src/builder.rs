@@ -1533,19 +1533,24 @@ where
                     } else {
                         pending_resource_usage = decision.committed_usage();
                         let wake_start = Instant::now();
-                        let indexed = !predicate_index.is_empty();
-                        if indexed {
+                        if !predicate_index.is_empty() {
                             state_change_effects =
                                 predicate_index.affected_by_state(&result_and_state.state);
                             predicate_bucket_wakeups += state_change_effects.woken_buckets as u64;
                         }
+                        let mut resting_changed = false;
                         if let Some(resting) = resting {
-                            resting_woken = resting.wake_by_state(&result_and_state.state);
+                            (resting_woken, resting_changed) =
+                                resting.wake_by_state(&result_and_state.state);
                         }
-                        if owns_dormancy {
-                            best_txs.wake_by_state(&result_and_state.state);
-                        }
-                        if indexed || resting.is_some() || owns_dormancy {
+                        let dormancy_woke =
+                            owns_dormancy && best_txs.wake_by_state(&result_and_state.state);
+                        // A commit that wakes nothing is not charged, so plain commits and lock
+                        // waits shared with the pool never spend the budget.
+                        if !state_change_effects.affected_transactions.is_empty()
+                            || resting_changed
+                            || dormancy_woke
+                        {
                             *predicate_eval_duration.get_or_insert(Duration::ZERO) +=
                                 wake_start.elapsed();
                         }
@@ -1863,7 +1868,7 @@ mod tests {
     use reth_trie_parallel::state_root_task::{
         PayloadStateRootHandle, StateRootComputeOutcome, StateRootHandle, StateRootTaskCancelGuard,
     };
-    use revm::{Database, database::TransitionState};
+    use revm::{Database, database::TransitionState, state::EvmState};
 
     #[cfg(feature = "metrics")]
     use super::{BasePayloadBuilder, PayloadReady, broadcast};
@@ -2235,6 +2240,8 @@ mod tests {
         invalid: Arc<Mutex<Vec<(Address, u64)>>>,
         /// Parks held candidates before yielding them, as the pool's parking iterator does.
         hold: Option<Box<dyn BestTransactionsHold<BasePooledTransaction>>>,
+        /// Reports a dormancy wake for every commit that writes this account.
+        wake_on: Option<Address>,
     }
 
     impl TestParkableTransactions {
@@ -2254,6 +2261,7 @@ mod tests {
                 current: None,
                 invalid,
                 hold: None,
+                wake_on: None,
             }
         }
 
@@ -2263,6 +2271,12 @@ mod tests {
             hold: Option<Box<dyn BestTransactionsHold<BasePooledTransaction>>>,
         ) -> Self {
             self.hold = hold;
+            self
+        }
+
+        /// Reports a dormancy wake for every commit that writes `account`.
+        fn with_wake_on(mut self, account: Option<Address>) -> Self {
+            self.wake_on = account;
             self
         }
     }
@@ -2315,6 +2329,10 @@ mod tests {
 
         fn discard_parked(&mut self, transaction_hash: B256) -> bool {
             self.parked.remove(&transaction_hash).is_some()
+        }
+
+        fn wake_by_state(&mut self, state: &EvmState) -> bool {
+            self.wake_on.is_some_and(|account| state.contains_key(&account))
         }
     }
 
@@ -2941,39 +2959,56 @@ mod tests {
         );
     }
 
-    /// A build that owns the dormancy index charges its commit-path wake to the predicate budget:
-    /// with a 1 ns budget, a validity transaction after the first commit is deferred although no
-    /// predicate was evaluated before it.
-    #[test]
-    fn native_builder_charges_dormancy_wakes_to_the_predicate_budget() {
+    /// A commit is charged to the predicate budget only when it wakes something. With a 1 ns budget
+    /// and no evaluation before it, a validity transaction after a plain commit is still evaluated
+    /// in a resting or dormancy build, and deferred after a commit that wakes a dormant one.
+    #[rstest::rstest]
+    #[case::resting_plain_commit(false, false, true)]
+    #[case::dormancy_plain_commit(true, false, true)]
+    #[case::dormancy_wake(true, true, false)]
+    fn native_builder_charges_only_commits_that_wake_something(
+        #[case] dormancy: bool,
+        #[case] wakes: bool,
+        #[case] evaluated: bool,
+    ) {
         let matching =
             pool_transaction(0).with_validity_predicates(vec![ValidityPredicate::BlockNumber {
                 op: ValidityOperator::Equal,
                 value: U256::ONE,
             }]);
-        let plain = pool_transaction_to(0, Address::repeat_byte(0x61), U256::ONE);
+        let written = Address::repeat_byte(0x61);
+        let plain = pool_transaction_to(0, written, U256::ONE);
         let provider = funded_provider(&[matching.sender(), plain.sender()]);
         let mut ctx = pool_payload_context(DENIM_TIMESTAMP);
         ctx.builder_config.predicate_eval_hard_cutoff = Duration::from_nanos(1);
+        let transactions = vec![plain.clone(), matching.clone()];
 
-        let outcome = Builder::new(|_, _, _| {
-            TestParkableTransactions::new(vec![plain.clone(), matching.clone()])
+        let mut builder = Builder::new(move |_, resting, _| {
+            TestParkableTransactions::new(transactions)
+                .with_hold(resting.map(SharedRestingPredicates::iterator_hold))
+                .with_wake_on(wakes.then_some(written))
         })
-        .with_dormancy(|_, _, _| Some(DormancyBuild::new(1, |_| {})))
-        .build(
-            StateProviderDatabase::new((&provider).into_evm_state_provider()),
-            &provider,
-            Some(state_root_handle()),
-            ctx,
-        )
-        .expect("payload must build");
+        .with_resting_predicates(RestingPredicateStore::default());
+        if dormancy {
+            builder = builder.with_dormancy(|_, _, _| Some(DormancyBuild::new(1, |_| {})));
+        }
+        let outcome = builder
+            .build(
+                StateProviderDatabase::new((&provider).into_evm_state_provider()),
+                &provider,
+                Some(state_root_handle()),
+                ctx,
+            )
+            .expect("payload must build");
 
         let (BuildOutcomeKind::Better { payload } | BuildOutcomeKind::Freeze(payload)) = outcome
         else {
             panic!("expected a built payload, got {outcome:?}")
         };
         let included = payload.block().body().transactions.iter().map(|tx| tx.tx_hash());
-        assert_eq!(included.collect::<Vec<_>>(), [*plain.hash()]);
+        let expected =
+            if evaluated { vec![*plain.hash(), *matching.hash()] } else { vec![*plain.hash()] };
+        assert_eq!(included.collect::<Vec<_>>(), expected);
     }
 
     /// Builds a gated transaction, a predicate-matching transaction, and two triggers that each

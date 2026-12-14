@@ -7613,9 +7613,9 @@ mod tests {
             let build = begin(&pool, 2);
             let mut best = snapshot(&pool, &build);
 
-            best.wake_by_state(&slot_written(OTHER_SLOT));
+            assert!(!best.wake_by_state(&slot_written(OTHER_SLOT)));
             assert!(commit_all(&mut best).is_empty(), "an unrelated write wakes nothing");
-            best.wake_by_state(&slot_written(SLOT));
+            assert!(best.wake_by_state(&slot_written(SLOT)));
             assert_eq!(commit_all(&mut best), vec![parked]);
         }
 

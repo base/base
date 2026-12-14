@@ -78,8 +78,11 @@ where
     fn mark_committed(&mut self, transaction: &Arc<ValidPoolTransaction<T>>);
 
     /// Offers the dormant transactions a committed transaction's `state` may satisfy, each
-    /// followed by the rest of its lane. The default keeps no dormancy index and wakes nothing.
-    fn wake_by_state(&mut self, _state: &EvmState) {}
+    /// followed by the rest of its lane, and returns whether it offered any. The default keeps no
+    /// dormancy index and wakes nothing.
+    fn wake_by_state(&mut self, _state: &EvmState) -> bool {
+        false
+    }
 }
 
 /// A woken dormant transaction followed by the rest of its lane, in nonce order.
@@ -516,11 +519,14 @@ where
         }
     }
 
-    fn wake_by_state(&mut self, state: &EvmState) {
-        let Some(wake) = &self.wake else { return };
-        for (transaction, run) in wake(state) {
+    fn wake_by_state(&mut self, state: &EvmState) -> bool {
+        let Some(wake) = &self.wake else { return false };
+        let woken = wake(state);
+        let any = !woken.is_empty();
+        for (transaction, run) in woken {
             self.inject(transaction, run);
         }
+        any
     }
 }
 

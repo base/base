@@ -26,8 +26,8 @@ pub struct BuilderConfig {
     /// Maximum cumulative uncompressed (EIP-2718 encoded) block size in bytes, if any.
     pub max_uncompressed_block_size: Option<u64>,
 
-    /// Hard cutoff on cumulative validity-predicate evaluation time per payload build.
-    /// Once the cutoff is exceeded, further validity-gated transactions are deferred to a
+    /// Hard cutoff on cumulative validity-predicate work per payload build: evaluating predicates
+    /// and waking validity transactions after a commit. Once the cutoff is exceeded, further validity-gated transactions are deferred to a
     /// later build rather than evaluated. This is the guardrail backing the
     /// `base_builder_predicate_eval_duration_per_block` metric's P99 SLO.
     pub predicate_eval_hard_cutoff: Duration,
@@ -138,7 +138,7 @@ impl BuilderConfig {
         self
     }
 
-    /// Sets the validity-predicate evaluation hard cutoff in milliseconds.
+    /// Sets the validity-predicate work hard cutoff in milliseconds.
     #[must_use]
     pub const fn with_predicate_eval_hard_cutoff_ms(mut self, ms: u64) -> Self {
         self.predicate_eval_hard_cutoff = Duration::from_millis(ms);
