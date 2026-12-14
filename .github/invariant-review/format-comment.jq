@@ -13,6 +13,8 @@
 #     patch:   [{id: number, body: string}, ...]
 #   }
 
+include "marker";
+
 def clean(n):
   tostring
   | gsub("\r"; "")
@@ -22,9 +24,9 @@ def clean(n):
   | gsub("-->"; "--&gt;")
   | if length <= n then .
     else
-      .[0:(n + 1)]
-      | (if test("[[:space:]][^[:space:]]*$") then sub("[[:space:]][^[:space:]]*$"; "") else .[0:n] end)
-      | sub("[[:space:]]+$"; "") + "…"
+      .[0:(n + 1)] as $win
+      | ($win | if test("[[:space:]][^[:space:]]*$") then sub("[[:space:]][^[:space:]]*$"; "") else .[0:n] end | sub("[[:space:]]+$"; "")) as $cut
+      | (if ($cut | length) > 0 then $cut else ($win[0:n] | sub("[[:space:]]+$"; "")) end) + "…"
     end;
 
 def uri_path:
@@ -35,15 +37,6 @@ def finding_key:
   else [(.invariant | clean(64)), (.file | gsub("^\\./+"; "") | clean(200))] | tojson | @base64
   end;
 
-def decode_key_file($key):
-  (($key | try (@base64d | fromjson) catch null)
-    | if (type == "array" and length == 2 and (.[1] | type == "string")) then
-        (.[1] | gsub("^\\./+"; ""))
-      else null
-      end);
-
-def body_start: "<!-- INVARIANT_REVIEW_BODY_START -->";
-def body_end: "<!-- INVARIANT_REVIEW_BODY_END -->";
 
 def render_invariant_ref($repo; $inv_sha):
   (.invariant | clean(64)) as $id
@@ -85,20 +78,6 @@ def render_summary($repo; $sha; $inv_sha; $short; $items):
   ($items | map(render_item($repo; $sha; $inv_sha)) | join("\n\n---\n\n"))
   + "\n\n<sub>Invariant review (advisory) · `" + $short + "`</sub>";
 
-def parse_finding_marker($body):
-  (
-    $body
-    | capture("<!-- INVARIANT_REVIEW_FINDING status=(?<status>open|resolved) key=(?<key>[A-Za-z0-9+/=]+)(?: first_sha=(?<first_sha>[0-9a-fA-F]+))?(?: last_sha=(?<last_sha>[0-9a-fA-F]+))?(?: resolved_sha=(?<resolved_sha>[0-9a-fA-F]+))?(?: file=(?<file>[A-Za-z0-9+/=]+))? -->")
-  ) // null;
-
-def extract_body($body):
-  if (($body | contains(body_start + "\n")) and ($body | contains("\n" + body_end))) then
-    ($body | split(body_start + "\n")[1] | split("\n" + body_end)[0])
-  elif ($body | contains("\n#### ")) then
-    ($body | split("\n#### ")[1:] | join("\n#### ") | "#### " + . | split("\n\n---\n")[0] | split("\n\n<sub>")[0])
-  else
-    ($body | sub("^<!-- INVARIANT_REVIEW_SUMMARY -->\\n*"; "") | split("\n\n---\n")[0] | split("\n\n<sub>")[0])
-  end;
 
 def render_closed_comment($comment; $short; $heading; $reason):
   ($comment.key // "legacy") as $key
@@ -138,51 +117,17 @@ def render_closed_comment($comment; $short; $heading; $reason):
     ((.status == "findings") and ((.findings | length) > 0)) as $has_findings
     | (if $has_findings then .findings else [] end) as $findings
     | ($existing[0] // []) as $prior
+    | ($prior | canonical_open_groups) as $open_groups
     | (
         $prior
         | map(
             . as $c
             | ($c.body // "" | gsub("\r"; "")) as $body
-            | (parse_finding_marker($body)) as $m
-            | if $m != null then
-                if $m.status == "open" then
-                  {
-                    id: $c.id,
-                    body: $body,
-                    key: $m.key,
-                    first_sha: $m.first_sha,
-                    last_sha: $m.last_sha,
-                    legacy: false
-                  }
-                else
-                  empty
-                end
-              else
-                {
-                  id: $c.id,
-                  body: $body,
-                  key: null,
-                  first_sha: null,
-                  last_sha: null,
-                  legacy: true
-                }
-              end
+            | select(parse_finding_marker($body) == null)
+            | { id: $c.id, body: $body, key: null, first_sha: null, last_sha: null }
           )
         | sort_by(.id)
-      ) as $open_comments
-    | ($open_comments | map(select(.legacy))) as $legacy_open
-    | (
-        $open_comments
-        | map(select(.legacy | not))
-        | group_by(.key)
-        | map({
-            key: .[0].key,
-            canonical: .[-1],
-            duplicates: .[:-1],
-            first_sha: (map(.first_sha) | map(select(. != null)) | first // null),
-            all: .
-          })
-      ) as $open_groups
+      ) as $legacy_open
     | ($open_groups | map({ (.key): . }) | add // {}) as $open_by_key
     | (
         $findings

@@ -166,7 +166,7 @@ jobs:
           fi
 
           plan="$OUT_DIR/plan.json"
-          jq -f "$SCRIPT_DIR/format-comment.jq" \
+          jq -L "$SCRIPT_DIR" -f "$SCRIPT_DIR/format-comment.jq" \
             --arg repo "$REPO" \
             --arg sha "$LINK_SHA" \
             --slurpfile existing "$OUT_DIR/existing.json" \

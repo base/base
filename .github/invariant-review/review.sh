@@ -124,45 +124,33 @@ done | jq -R -s '
 # Extract canonical currently-open keyed findings from prior PR comments so Skeptic re-verifies
 # them even if Hunter does not rediscover them on a later push.
 if [ -n "$prior_comments" ] && [ -s "$prior_comments" ]; then
-  jq '
-    def body_start: "<!-- INVARIANT_REVIEW_BODY_START -->";
-    def body_end: "<!-- INVARIANT_REVIEW_BODY_END -->";
-    def extract_body($b):
-      if (($b | contains(body_start + "\n")) and ($b | contains("\n" + body_end))) then
-        ($b | split(body_start + "\n")[1] | split("\n" + body_end)[0])
-      else
-        ($b | sub("^<!-- INVARIANT_REVIEW_SUMMARY -->\\n*"; "") | split("\n\n---\n")[0] | split("\n\n<sub>")[0])
-      end;
-    [
-      .[]
-      | (.body // "" | gsub("\r"; "")) as $body
-      | ($body | capture("<!-- INVARIANT_REVIEW_FINDING status=(?<status>open|resolved) key=(?<key>[A-Za-z0-9+/=]+)(?: first_sha=[0-9a-fA-F]+)?(?: last_sha=[0-9a-fA-F]+)?(?: resolved_sha=[0-9a-fA-F]+)?(?: file=(?<file>[A-Za-z0-9+/=]+))? -->") // null) as $m
-      | select($m != null and $m.status == "open")
-      | (($m.key | try (@base64d | fromjson) catch null)) as $pair
-      | select(
-          ($pair | type == "array" and length == 2)
-          and ($pair[0] | type == "string" and test("^[a-z0-9-]+#[0-9]+$"))
-          and ($pair[1] | type == "string" and test("^[A-Za-z0-9_./-]+$"))
-        )
-      | (if ($m.file // "") != "" then ($m.file | try @base64d catch null) else null end) as $cur_raw
-      | (
-          if ($cur_raw | type == "string" and test("^[A-Za-z0-9_./-]+$") and (gsub("^\\./+"; "") | length > 0)) then
-            ($cur_raw | gsub("^\\./+"; ""))
-          else
-            ($pair[1] | gsub("^\\./+"; ""))
-          end
-        ) as $cur_file
-      | {
-          id: (.id // 0),
-          key: $m.key,
-          invariant: $pair[0],
-          file: $cur_file,
-          body: extract_body($body)
-        }
-    ]
-    | sort_by(.id)
-    | group_by(.key)
-    | map(.[-1])
+  jq -L "$here" '
+    include "marker";
+    canonical_open_groups
+    | map(
+        .canonical as $c
+        | ($c.key | try (@base64d | fromjson) catch null) as $pair
+        | select(
+            ($pair | type == "array" and length == 2)
+            and ($pair[0] | type == "string" and test("^[a-z0-9-]+#[0-9]+$"))
+            and ($pair[1] | type == "string" and test("^[A-Za-z0-9_./-]+$"))
+          )
+        | (if ($c.file_b64 // "") != "" then ($c.file_b64 | try @base64d catch null) else null end) as $cur_raw
+        | (
+            if ($cur_raw | type == "string" and test("^[A-Za-z0-9_./-]+$") and (gsub("^\\./+"; "") | length > 0)) then
+              ($cur_raw | gsub("^\\./+"; ""))
+            else
+              ($pair[1] | gsub("^\\./+"; ""))
+            end
+          ) as $cur_file
+        | {
+            id: $c.id,
+            key: $c.key,
+            invariant: $pair[0],
+            file: $cur_file,
+            body: extract_body($c.body)
+          }
+      )
     | sort_by(.id)
     | .[-10:]
   ' "$prior_comments" > "$out/prior-open.json"
@@ -287,12 +275,7 @@ jq \
       }
   ]
   | (map(select(.comment_key != null) | { (pair_key(.invariant; .file)): .comment_key }) | add // {}) as $key_by_pair
-  | map(
-      if .comment_key == null and $key_by_pair[pair_key(.invariant; .file)] != null then
-        .comment_key = $key_by_pair[pair_key(.invariant; .file)]
-      else .
-      end
-    )
+  | map(select(.comment_key != null or $key_by_pair[pair_key(.invariant; .file)] == null))
   | reduce .[] as $item (
       { seen: {}, items: [] };
       (($item.comment_key // "") + "\u0000" + $item.invariant + "\u0000" + $item.file + "\u0000" + ($item.line | tostring)) as $dk

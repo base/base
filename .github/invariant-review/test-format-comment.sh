@@ -41,7 +41,7 @@ assert_not_contains() {
 run_plan() {
   local sha="$1" findings_json="$2" existing_json="$3"
   printf '%s' "$existing_json" > "$tmp/existing.json"
-  printf '%s' "$findings_json" | jq -f "$jq_script" \
+  printf '%s' "$findings_json" | jq -L "$here" -f "$jq_script" \
     --arg repo "$repo" \
     --arg sha "$sha" \
     --slurpfile existing "$tmp/existing.json"
@@ -216,6 +216,11 @@ assert_not_contains "never cuts mid-word 2" "$c_evil" "wo…"
 existing="$(jq -n --arg b "$c_evil" '[{id: 5001, body: $b}]')"
 plan="$(run_plan "$sha2" '{"status":"clean","findings":[]}' "$existing")"
 assert_contains "sanitized close preserves text" "$(jq -r '.patch[0].body' <<< "$plan")" "word…"
+long_token="  https://example.com/$(awk 'BEGIN { for (i = 0; i < 4050; i++) printf "a" }')"
+tok_finding="$(jq -n --arg s "$long_token" '{invariant:"trie#4",invariant_file:"docs/invariants/trie.md",invariant_line:12,verdict:"violation",title:"Long token summary",file:"crates/a.rs",line:1,summary:$s,open_question:""}')"
+c_tok="$(run_plan "$sha1" "{\"status\":\"findings\",\"inv_rev_sha\":\"$inv_sha\",\"findings\":[$tok_finding]}" '[]' | jq -r '.create[0]')"
+assert_contains "leading-space long token keeps prefix" "$c_tok" "https://example.com/aaaa"
+assert_not_contains "leading-space long token not bare ellipsis" "$c_tok" $'\n\n…\n'
 pass=$((pass + 1))
 
 # 16. review.sh pre-checks: missing docs -> skipped; empty diff & docs-only diff -> clean
@@ -412,9 +417,9 @@ assert_eq "17f resolve creates nothing" "$(jq '.create | length' <<< "$plan_f3")
 assert_eq "17f resolve patches comment 9001" "$(jq '.patch | length' <<< "$plan_f3")" "1"
 assert_contains "17f resolves cleanly" "$(jq -r '.patch[0].body' <<< "$plan_f3")" "**Resolved (\`666666666666\`)** — no longer triggered (first flagged \`111111111111\`, last seen \`555555555555\`)."
 
-# 17g: Same push moves finding to src/bond.rs AND Hunter discovers it there -> reconciles to 1 finding on comment 9001
+# 17g: Same push moves finding to src/bond.rs AND Hunter discovers it there (even at a different line) -> reconciles to 1 finding on comment 9001 without doubled body
 cat > "$tmp/skeptic-both-moved.json" <<'EOF'
-{"subtype":"success","is_error":false,"structured_output":{"verdicts":[{"index":0,"verdict":"violation","reason":"Confirmed by Hunter","title":"Concurrent nonce reset","file":"src/bond.rs","line":42,"summary":"Moved to bond.rs and still shares NonceState.","open_question":""},{"index":1,"verdict":"violation","reason":"Prior finding moved here","title":"Concurrent nonce reset","file":"src/bond.rs","line":42,"summary":"Moved to bond.rs and still shares NonceState.","open_question":""}]}}
+{"subtype":"success","is_error":false,"structured_output":{"verdicts":[{"index":0,"verdict":"violation","reason":"Confirmed by Hunter","title":"Concurrent nonce reset","file":"src/bond.rs","line":42,"summary":"Moved to bond.rs and still shares NonceState.","open_question":""},{"index":1,"verdict":"violation","reason":"Prior finding moved here","title":"Concurrent nonce reset","file":"src/bond.rs","line":45,"summary":"Moved to bond.rs and still shares NonceState.","open_question":""}]}}
 EOF
 : > "$tmp/calls-g.log"
 (cd "$repo_dir" && CLAUDE_BIN="$mock_claude" MOCK_CALLS_LOG="$tmp/calls-g.log" \
@@ -422,11 +427,14 @@ EOF
   PRIOR_COMMENTS_JSON="$tmp/prior-open-9001.json" \
   "$review_sh" "$base_docs" "$head_code" "$tmp/out-17g")
 assert_eq "17g reconciles to 1 finding" "$(jq '.findings | length' "$tmp/out-17g/findings.json")" "1"
+assert_eq "17g keeps prior_open line" "$(jq '.findings[0].line' "$tmp/out-17g/findings.json")" "45"
 plan_g="$(run_plan "$sha4" "$(cat "$tmp/out-17g/findings.json")" "$(cat "$tmp/prior-open-9001.json")")"
 assert_eq "17g no duplicate create" "$(jq '.create | length' <<< "$plan_g")" "0"
 assert_eq "17g refreshes comment 9001" "$(jq '.patch | length' <<< "$plan_g")" "1"
 assert_eq "17g same comment id" "$(jq '.patch[0].id' <<< "$plan_g")" "9001"
-assert_contains "17g records moved file metadata" "$(jq -r '.patch[0].body' <<< "$plan_g")" "file=c3JjL2JvbmQucnM= -->"
+body_g="$(jq -r '.patch[0].body' <<< "$plan_g")"
+assert_contains "17g records moved file metadata" "$body_g" "file=c3JjL2JvbmQucnM= -->"
+assert_not_contains "17g no doubled body separator" "$body_g" $'\n---\n'
 
 # 17h: Two distinct prior_open keys converging on the same post-PR file:line -> neither is dropped or falsely resolved
 f_other='{"invariant":"tx-manager#2","invariant_file":"docs/invariants/tx-manager.md","invariant_line":8,"verdict":"violation","title":"Caller nonce reset","file":"src/caller.rs","line":10,"summary":"Caller triggers concurrent reset.","open_question":""}'
