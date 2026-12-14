@@ -428,6 +428,21 @@ assert_eq "17g refreshes comment 9001" "$(jq '.patch | length' <<< "$plan_g")" "
 assert_eq "17g same comment id" "$(jq '.patch[0].id' <<< "$plan_g")" "9001"
 assert_contains "17g records moved file metadata" "$(jq -r '.patch[0].body' <<< "$plan_g")" "file=c3JjL2JvbmQucnM= -->"
 
+# 17h: Two distinct prior_open keys converging on the same post-PR file:line -> neither is dropped or falsely resolved
+f_other='{"invariant":"tx-manager#2","invariant_file":"docs/invariants/tx-manager.md","invariant_line":8,"verdict":"violation","title":"Caller nonce reset","file":"src/caller.rs","line":10,"summary":"Caller triggers concurrent reset.","open_question":""}'
+open_comment_other="$(run_plan "$sha1" "{\"status\":\"findings\",\"inv_rev_sha\":\"$base_docs\",\"findings\":[$f_other]}" '[]' | jq -r '.create[0]')"
+jq -n --arg b1 "$open_comment_a" --arg b2 "$open_comment_other" '[{id: 9001, body: $b1}, {id: 9002, body: $b2}]' > "$tmp/prior-two-keys.json"
+: > "$tmp/calls-h.log"
+(cd "$repo_dir" && CLAUDE_BIN="$mock_claude" MOCK_CALLS_LOG="$tmp/calls-h.log" \
+  MOCK_HUNTER_OUT="$tmp/hunter-empty.json" MOCK_SKEPTIC_OUT="$tmp/skeptic-both-moved.json" \
+  PRIOR_COMMENTS_JSON="$tmp/prior-two-keys.json" \
+  "$review_sh" "$base_docs" "$head_code" "$tmp/out-17h")
+assert_eq "17h preserves both distinct keys" "$(jq '.findings | length' "$tmp/out-17h/findings.json")" "2"
+plan_h="$(run_plan "$sha4" "$(cat "$tmp/out-17h/findings.json")" "$(cat "$tmp/prior-two-keys.json")")"
+assert_eq "17h no duplicate create" "$(jq '.create | length' <<< "$plan_h")" "0"
+assert_eq "17h patches both comments" "$(jq '.patch | length' <<< "$plan_h")" "2"
+assert_not_contains "17h neither falsely resolved" "$(jq -r '.patch[].body' <<< "$plan_h")" "status=resolved"
+
 # 17e: Clean PR with 0 Hunter candidates & 0 prior open comments -> Skeptic NOT invoked
 : > "$tmp/calls-e.log"
 (cd "$repo_dir" && CLAUDE_BIN="$mock_claude" MOCK_CALLS_LOG="$tmp/calls-e.log" \

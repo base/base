@@ -207,12 +207,12 @@ jq --slurpfile prior "$out/prior-open.json" '
           + (if $prior_by_pair[$pk] != null then {prior_key: $prior_by_pair[$pk].key, prior_finding: $prior_by_pair[$pk].body} else {} end)
       ]
     ) as $from_hunter
-  | ($from_hunter | map(pair_key(.invariant; .file))) as $hunter_keys
+  | ($from_hunter | map(.prior_key // empty)) as $matched_prior_keys
   | (
       [
         $prior[0][]
-        | (pair_key(.invariant; .file)) as $pk
-        | select(($hunter_keys | index($pk)) == null)
+        | .key as $k
+        | select(($matched_prior_keys | index($k)) == null)
         | {
             source: "prior_open",
             prior_key: .key,
@@ -295,7 +295,7 @@ jq \
     )
   | reduce .[] as $item (
       { seen: {}, items: [] };
-      ($item.invariant + "\u0000" + $item.file + "\u0000" + ($item.line | tostring)) as $dk
+      (($item.comment_key // "") + "\u0000" + $item.invariant + "\u0000" + $item.file + "\u0000" + ($item.line | tostring)) as $dk
       | if .seen[$dk] then .
         else { seen: (.seen + { ($dk): true }), items: (.items + [$item]) }
         end
