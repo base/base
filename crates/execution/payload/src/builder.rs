@@ -1,6 +1,7 @@
 //! Base payload builder implementation.
 use std::{
     marker::PhantomData,
+    ops::DerefMut,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -610,8 +611,7 @@ impl<Txs> Builder<'_, Txs> {
                 resting.as_ref(),
                 dormancy.as_mut(),
             )?;
-            let mut evicted = info
-                .take_unpayable_validity_txs(builder.evm_mut().db_mut().transition_state.as_ref());
+            let mut evicted = std::mem::take(&mut info.unpayable_validity_txs);
             if !evicted.is_empty() {
                 info!(
                     target: "payload_builder",
@@ -855,11 +855,10 @@ pub struct ExecutionInfo {
     /// Transaction hashes that exceeded a per-transaction resource limit and should be
     /// permanently removed from the pool and recorded in the shared rejection cache.
     pub permanently_rejected_txs: Vec<TxHash>,
-    /// Self-paid validity transactions, with their senders, that the sender cannot pay for, for
-    /// example after an L1 fee rise or a balance drop. They are removed from the pool so later
-    /// builds do not retry them, but are not cached as rejected: once funded, the sender can
-    /// resubmit.
-    pub unpayable_validity_txs: Vec<(TxHash, Address)>,
+    /// Self-paid validity transactions their sender cannot pay for, for example after an L1 fee
+    /// rise or a balance drop. They are removed from the pool so later builds do not retry them,
+    /// but are not cached as rejected: once funded, the sender can resubmit.
+    pub unpayable_validity_txs: Vec<TxHash>,
 }
 
 impl ExecutionInfo {
@@ -875,26 +874,6 @@ impl ExecutionInfo {
             permanently_rejected_txs: Vec::new(),
             unpayable_validity_txs: Vec::new(),
         }
-    }
-
-    /// Takes the unpayable validity transactions to remove from the pool: those whose sender's
-    /// balance `transitions` (this block's changes) did not lower. A sender drawn down earlier in
-    /// this block may be short only here, if this block never lands, so its transaction is kept.
-    pub fn take_unpayable_validity_txs(
-        &mut self,
-        transitions: Option<&TransitionState>,
-    ) -> Vec<TxHash> {
-        self.unpayable_validity_txs
-            .drain(..)
-            .filter(|(_, sender)| {
-                transitions.is_some_and(|state| {
-                    state.transitions.get(sender).is_none_or(|account| {
-                        account.current_balance() >= account.previous_balance()
-                    })
-                })
-            })
-            .map(|(hash, _)| hash)
-            .collect()
     }
 
     /// Returns true if the transaction would exceed the block limits:
@@ -1043,6 +1022,18 @@ where
     ///
     /// Replay-ID entries are independent, so they are committed rather than
     /// invalidating the sender's nonce lane.
+    /// Whether a shortfall `account` shows now also holds before this block: true when
+    /// `transitions`, this block's changes so far, did not lower its balance. A sender drawn
+    /// down earlier in this block, by its own transaction, one it sponsors, or its delegated
+    /// code, may be short only here if this block never lands.
+    fn shortfall_holds_at_parent(transitions: Option<&TransitionState>, account: Address) -> bool {
+        transitions.is_some_and(|state| {
+            state.transitions.get(&account).is_none_or(|transition| {
+                transition.current_balance() >= transition.previous_balance()
+            })
+        })
+    }
+
     fn skip_current<B>(best_txs: &mut B, sender: Address, nonce: u64, replay_independent: bool)
     where
         B: ParkablePayloadTransactions,
@@ -1197,7 +1188,7 @@ where
     ///
     /// Returns `Ok(Some(()))` if the job was cancelled.
     #[instrument(skip_all, fields(phase = "mempool_txs"))]
-    pub fn execute_best_transactions<Builder>(
+    pub fn execute_best_transactions<Builder, StateDb>(
         &self,
         info: &mut ExecutionInfo,
         builder: &mut Builder,
@@ -1209,7 +1200,9 @@ where
     ) -> Result<Option<()>, PayloadBuilderError>
     where
         Builder: BlockBuilder<Primitives = Evm::Primitives>,
-        <<Builder::Executor as BlockExecutor>::Evm as AlloyEvm>::DB: Database,
+        <<Builder::Executor as BlockExecutor>::Evm as AlloyEvm>::DB:
+            Database + DerefMut<Target = State<StateDb>>,
+        StateDb: Database,
     {
         let gas_limit = builder.evm_mut().block().gas_limit();
         // If a gas limit is configured, use that limit as target if it's smaller, otherwise use
@@ -1482,8 +1475,13 @@ where
                     tx_hash = ?tx.hash(),
                     "skipping transaction unable to pay gas plus declared coinbase tip"
                 );
-                if evict_if_unpayable {
-                    info.unpayable_validity_txs.push((tx_hash, tx.sender()));
+                let evict = evict_if_unpayable
+                    && Self::shortfall_holds_at_parent(
+                        builder.evm_mut().db_mut().transition_state.as_ref(),
+                        tx.sender(),
+                    );
+                if evict {
+                    info.unpayable_validity_txs.push(tx_hash);
                 }
                 if has_validity_predicates {
                     self.emit_validity_rejection(
@@ -1491,7 +1489,7 @@ where
                         validity_consideration_index,
                         "unaffordable_coinbase_tip",
                         "sender and gas payer cannot cover worst-case gas plus the declared coinbase tip",
-                        evict_if_unpayable,
+                        evict,
                     );
                 }
                 Self::skip_current(&mut best_txs, tx.sender(), tx.nonce(), replay_independent);
@@ -1674,9 +1672,13 @@ where
                                 && matches!(
                                     error.as_invalid_tx_err(),
                                     Some(InvalidTransaction::LackOfFundForMaxFee { .. })
+                                )
+                                && Self::shortfall_holds_at_parent(
+                                    builder.evm_mut().db_mut().transition_state.as_ref(),
+                                    tx.signer(),
                                 );
                             if unpayable {
-                                info.unpayable_validity_txs.push((tx_hash, tx.signer()));
+                                info.unpayable_validity_txs.push(tx_hash);
                             }
                             self.emit_validity_rejection(
                                 tx_hash,
@@ -2749,6 +2751,8 @@ mod tests {
             HashMap::default(),
         );
 
+        let second_hash = *second.hash();
+        let event_capture = TransactionEventCapture::install();
         let (outcome, evicted) = build_recording_evictions(
             &provider,
             pool_payload_context(DENIM_TIMESTAMP),
@@ -2756,6 +2760,16 @@ mod tests {
         );
         assert_eq!(included_tx_count(outcome), 1);
         assert!(evicted.is_empty());
+        let permanent_rejections = event_capture
+            .events()
+            .into_iter()
+            .filter(|event| {
+                event.tx_hash == Some(second_hash)
+                    && event.event_type == TransactionEventType::BuilderRejected
+            })
+            .map(|event| event.data["permanent"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(permanent_rejections, [serde_json::Value::Bool(false)]);
     }
 
     #[test]
