@@ -266,6 +266,18 @@ pub struct ProofsHistoryRocksdbArgs {
         hide = true
     )]
     pub direct_io_for_flush_and_compaction: bool,
+
+    /// Maximum threads used to parallelize `RocksDB` prune delete collection.
+    ///
+    /// Defaults to `min(available_parallelism, 8)` when unset.
+    #[arg(
+        long = "proofs-history.rocksdb.prune-threads",
+        alias = "proofs.rocksdb.prune-threads",
+        value_name = "PROOFS_HISTORY_ROCKSDB_PRUNE_THREADS",
+        value_parser = clap::value_parser!(u32).range(1..),
+        hide = true
+    )]
+    pub prune_threads: Option<u32>,
 }
 
 impl Default for ProofsHistoryRocksdbArgs {
@@ -285,6 +297,7 @@ impl Default for ProofsHistoryRocksdbArgs {
             target_file_size_base_mib: DEFAULT_ROCKSDB_TARGET_FILE_SIZE_BASE_MIB,
             write_buffer_size_mib: DEFAULT_ROCKSDB_WRITE_BUFFER_SIZE_MIB,
             direct_io_for_flush_and_compaction: true,
+            prune_threads: None,
         }
     }
 }
@@ -324,6 +337,7 @@ impl ProofsHistoryRocksdbArgs {
             target_file_size_base: self.target_file_size_base_mib.saturating_mul(MIB),
             write_buffer_size: mib_to_usize(self.write_buffer_size_mib),
             use_direct_io_for_flush_and_compaction: self.direct_io_for_flush_and_compaction,
+            prune_threads: self.prune_threads.map(|threads| threads as usize),
         })
     }
 }
@@ -897,6 +911,8 @@ mod tests {
             "128",
             "--proofs-history.rocksdb.direct-io-for-flush-and-compaction",
             "false",
+            "--proofs-history.rocksdb.prune-threads",
+            "16",
         ])
         .args;
 
@@ -914,6 +930,7 @@ mod tests {
         assert_eq!(options.target_file_size_base, 512 * MIB);
         assert_eq!(options.write_buffer_size, mib_to_usize(128));
         assert!(!options.use_direct_io_for_flush_and_compaction);
+        assert_eq!(options.prune_threads, Some(16));
     }
 
     #[test]

@@ -76,7 +76,7 @@ const DEFAULT_TARGET_FILE_SIZE_BASE: u64 = 256 * 1024 * 1024;
 const DEFAULT_WRITE_BUFFER_SIZE: usize = 64 * 1024 * 1024;
 const DEFAULT_BLOOM_BITS_PER_KEY: f64 = 10.0;
 const PRUNE_DELETE_COLLECTION_CHUNK_SIZE: usize = 2_048;
-const PRUNE_MAX_THREADS: usize = 8;
+const DEFAULT_PRUNE_THREADS: usize = 8;
 
 /// Options for opening [`RocksdbProofsStorage`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,6 +107,10 @@ pub struct RocksdbProofsStorageOptions {
     pub target_file_size_base: u64,
     /// Whether flush and compaction files should use direct I/O.
     pub use_direct_io_for_flush_and_compaction: bool,
+    /// Maximum threads used to parallelize prune delete collection.
+    ///
+    /// When `None`, defaults to `min(available_parallelism, 8)`.
+    pub prune_threads: Option<usize>,
 }
 
 impl Default for RocksdbProofsStorageOptions {
@@ -125,6 +129,7 @@ impl Default for RocksdbProofsStorageOptions {
             write_buffer_size: DEFAULT_WRITE_BUFFER_SIZE,
             target_file_size_base: DEFAULT_TARGET_FILE_SIZE_BASE,
             use_direct_io_for_flush_and_compaction: DEFAULT_DIRECT_IO_FOR_FLUSH_AND_COMPACTION,
+            prune_threads: None,
         }
     }
 }
@@ -167,6 +172,7 @@ pub struct RocksdbProofsStorage {
     prune_lock: Mutex<()>,
     // Append and prune share read access. History rewrites take write access.
     history_gate: RwLock<()>,
+    prune_threads: Option<usize>,
     // Dedicated bounded pool so disk-bound prune scans cannot starve the global rayon pool used
     // by block execution and witness prewarming.
     prune_pool: OnceLock<rayon::ThreadPool>,
@@ -447,6 +453,7 @@ impl RocksdbProofsStorage {
             append_lock: Mutex::new(()),
             prune_lock: Mutex::new(()),
             history_gate: RwLock::new(()),
+            prune_threads: storage_options.prune_threads,
             prune_pool: OnceLock::new(),
         })
     }
@@ -689,9 +696,14 @@ impl RocksdbProofsStorage {
         if let Some(pool) = self.prune_pool.get() {
             return Ok(pool);
         }
-        let num_threads = thread::available_parallelism()
-            .map_or(1, std::num::NonZeroUsize::get)
-            .min(PRUNE_MAX_THREADS);
+        let num_threads = self.prune_threads.map_or_else(
+            || {
+                thread::available_parallelism()
+                    .map_or(1, std::num::NonZeroUsize::get)
+                    .min(DEFAULT_PRUNE_THREADS)
+            },
+            |threads| threads.max(1),
+        );
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(num_threads)
             .thread_name(|idx| format!("proofs-prune-{idx}"))
@@ -3136,6 +3148,26 @@ mod tests {
         assert_eq!(options.target_file_size_base, DEFAULT_TARGET_FILE_SIZE_BASE);
         assert_eq!(options.write_buffer_size, DEFAULT_WRITE_BUFFER_SIZE);
         assert!(options.use_direct_io_for_flush_and_compaction);
+        assert_eq!(options.prune_threads, None);
+    }
+
+    #[test]
+    fn prune_pool_respects_explicit_prune_threads_override() {
+        let dir = TempDir::new().unwrap();
+        let storage = RocksdbProofsStorage::new_with_options(
+            dir.path(),
+            RocksdbProofsStorageOptions { prune_threads: Some(2), ..Default::default() },
+        )
+        .expect("storage should open");
+        assert_eq!(storage.prune_pool().expect("pool should build").current_num_threads(), 2);
+
+        let dir_zero = TempDir::new().unwrap();
+        let storage_zero = RocksdbProofsStorage::new_with_options(
+            dir_zero.path(),
+            RocksdbProofsStorageOptions { prune_threads: Some(0), ..Default::default() },
+        )
+        .expect("storage should open");
+        assert_eq!(storage_zero.prune_pool().expect("pool should build").current_num_threads(), 1);
     }
 
     #[test]

@@ -15,7 +15,7 @@ use crate::{BaseProofsStorage, BaseProofsStore, prune::BaseProofStoragePruner};
 /// Each batch commits separately, as one MDBX write transaction or one `RocksDB` write batch.
 /// Batching amortizes per-commit overhead, including synced writes, while bounding
 /// the number of blocks in each commit's write set.
-const PRUNE_BATCH_SIZE: u64 = 2000;
+const PRUNE_BATCH_SIZE: u64 = 10_000;
 
 /// Periodic pruner task: constructs the pruner and runs it every interval.
 #[derive(Debug)]
