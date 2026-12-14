@@ -97,6 +97,9 @@ pub trait BaseProofsStore: Send + Sync + Debug {
     where
         Self: 'tx;
 
+    /// Default number of blocks pruned per commit by background pruning tasks.
+    const DEFAULT_PRUNE_BATCH_SIZE: u64 = 2_000;
+
     /// Get the earliest block number and hash that has been stored
     ///
     /// This is used to determine the block number of trie nodes with block number 0.

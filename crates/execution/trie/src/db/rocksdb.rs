@@ -1903,6 +1903,8 @@ impl BaseProofsStore for RocksdbProofsStorage {
     ) -> BaseProofsStorageResult<()> {
         self.set_earliest_block_number_hash(block_number, hash)
     }
+
+    const DEFAULT_PRUNE_BATCH_SIZE: u64 = 10_000;
 }
 
 impl BaseProofsInitialStateStore for RocksdbProofsStorage {
@@ -3054,12 +3056,15 @@ fn exact_prefix_read_options(prefix: &[u8]) -> ReadOptions {
     read_options
 }
 
-/// Builds read options for a reused prune iterator over exact `T::KEY_LEN` prefixes without
-/// polluting the block cache.
+/// Builds read options for a reused prune iterator over exact `T::KEY_LEN` prefixes.
+///
+/// Leaves `fill_cache` enabled (the default) because history CFs use `partition_filters` and
+/// `TwoLevelIndexSearch` with `cache_index_and_filter_blocks(true)`: disabling `fill_cache`
+/// prevents caching second-level filter/index partitions and forces repeated disk reads across
+/// adjacent sorted keys in the same chunk.
 fn prune_read_options() -> ReadOptions {
     let mut read_options = ReadOptions::default();
     read_options.set_prefix_same_as_start(true);
-    read_options.fill_cache(false);
     read_options
 }
 
