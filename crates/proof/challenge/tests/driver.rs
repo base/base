@@ -1,14 +1,23 @@
 //! Integration tests for the challenger [`Driver`] loop.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
+    future::Future,
     num::NonZeroU64,
-    sync::{Arc, Mutex},
+    pin::Pin,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
-use alloy_eips::BlockNumberOrTag;
+use alloy_consensus::{Transaction as _, TxEnvelope};
+use alloy_eips::{BlockNumberOrTag, Decodable2718};
 use alloy_primitives::{Address, B256, Bytes, U256};
+use alloy_provider::RootProvider;
+use alloy_rpc_types_eth::Block as RpcBlock;
+use alloy_signer_local::PrivateKeySigner;
 use async_trait::async_trait;
 use base_challenger::{
     AnchorUpdater, BondManager, BondManagerConfig, ChallengeSubmitter, ChallengerProofAdapter,
@@ -33,9 +42,17 @@ use base_prover_service_protocol::{
     ProofRequestKind, ProofResult as ApiProofResult, ProofStatus, TeeKind, TeeProofResult,
     ZkBackend, ZkProofRequest, ZkVm,
 };
-use base_runtime::TokioRuntime;
-use base_tx_manager::{SendHandle, SendResponse, TxCandidate, TxManager, TxManagerError};
+use base_runtime::{Clock, TokioRuntime};
+use base_tx_manager::{
+    NoopTxMetrics, SendHandle, SendResponse, SignerConfig, SimpleTxManager, TxCandidate, TxManager,
+    TxManagerConfig, TxManagerError,
+};
+use futures::stream::BoxStream;
 use rstest::rstest;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+};
 use tokio_util::sync::CancellationToken;
 
 const STORAGE_HASH: B256 = B256::repeat_byte(0xBB);
@@ -1195,8 +1212,22 @@ impl TxManager for BondBlockingTxManager {
         Ok(receipt_with_status(true, DEFAULT_TX_HASH))
     }
 
-    async fn send_async(&self, _candidate: TxCandidate) -> SendHandle {
-        unimplemented!("not needed for driver concurrency test")
+    async fn send_async(&self, candidate: TxCandidate) -> SendHandle {
+        let target = candidate.to;
+        self.calls.lock().unwrap().push(candidate);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if target == Some(self.blocked_target) {
+            let bond_started = Arc::clone(&self.bond_started);
+            let bond_release = Arc::clone(&self.bond_release);
+            tokio::spawn(async move {
+                bond_started.notify_one();
+                bond_release.notified().await;
+                let _ = tx.send(Err(TxManagerError::ChannelClosed));
+            });
+        } else {
+            let _ = tx.send(Ok(receipt_with_status(true, DEFAULT_TX_HASH)));
+        }
+        SendHandle::new(rx)
     }
 
     fn sender_address(&self) -> Address {
@@ -1408,4 +1439,359 @@ async fn test_step_polls_anchor_updater_even_when_scan_fails() {
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].to, Some(asr_address));
     assert_eq!(calls[0].tx_data, encode_set_anchor_state_calldata(next_game));
+}
+
+/// Test clock for [`BondManager`] that signals when the loop enters its sleep after a pass.
+#[derive(Clone)]
+struct SleepNotifyingClock {
+    sleep_started: Arc<tokio::sync::Notify>,
+}
+
+impl Clock for SleepNotifyingClock {
+    fn now(&self) -> Duration {
+        Duration::ZERO
+    }
+
+    fn sleep(&self, _duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        let started = Arc::clone(&self.sleep_started);
+        Box::pin(async move {
+            started.notify_one();
+            std::future::pending::<()>().await;
+        })
+    }
+
+    fn interval(&self, _period: Duration) -> BoxStream<'static, ()> {
+        Box::pin(futures::stream::pending())
+    }
+
+    fn wall_clock_unix_secs(&self) -> u64 {
+        2_000_000_000
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PublishedTx {
+    to: Option<Address>,
+    nonce: u64,
+    tx_hash: B256,
+}
+
+/// Minimal in-process JSON-RPC state driving a real [`SimpleTxManager`] over HTTP.
+#[derive(Debug)]
+struct MockL1RpcState {
+    sender: Address,
+    bond_game: Address,
+    block_hash: B256,
+    nonce_queries: AtomicUsize,
+    bond_receipt_polls: AtomicUsize,
+    release_disputes: AtomicBool,
+    bond_polled: tokio::sync::Notify,
+    dispute_published: tokio::sync::Notify,
+    published: Mutex<Vec<PublishedTx>>,
+    confirmed_disputes: Mutex<HashSet<B256>>,
+}
+
+impl MockL1RpcState {
+    fn handle_rpc_request(&self, req: &serde_json::Value) -> serde_json::Value {
+        let id = req.get("id").cloned().unwrap_or(serde_json::Value::Null);
+        let method = req.get("method").and_then(serde_json::Value::as_str).unwrap_or("");
+        let params = req.get("params").and_then(serde_json::Value::as_array);
+
+        let result = match method {
+            "eth_chainId" => serde_json::json!("0x1"),
+            "eth_getTransactionCount" => {
+                // Always report latest nonce 0 so a buggy NonceManager::reset() on
+                // SendTimeout immediately reallocates nonce 0 and collides with live sends.
+                self.nonce_queries.fetch_add(1, Ordering::SeqCst);
+                serde_json::json!("0x0")
+            }
+            "eth_maxPriorityFeePerGas" => serde_json::json!("0x3b9aca00"),
+            "eth_estimateGas" => serde_json::json!("0x5208"),
+            "eth_blockNumber" => serde_json::json!("0x10"),
+            "eth_getBlockByNumber" => {
+                let mut block: RpcBlock = RpcBlock::default();
+                block.header.hash = self.block_hash;
+                block.header.inner.number = 16;
+                block.header.inner.timestamp = 1_700_000_000;
+                block.header.inner.base_fee_per_gas = Some(1_000_000_000);
+                serde_json::to_value(block).unwrap()
+            }
+            "eth_sendRawTransaction" => {
+                let raw_hex = params
+                    .and_then(|p| p.first())
+                    .and_then(serde_json::Value::as_str)
+                    .expect("eth_sendRawTransaction missing raw tx");
+                let raw: Bytes = raw_hex.parse().expect("valid hex raw tx");
+                let envelope = TxEnvelope::decode_2718(&mut raw.as_ref()).expect("valid signed tx");
+                let tx_hash = *envelope.tx_hash();
+                let to = envelope.to();
+                let nonce = envelope.nonce();
+                self.published.lock().unwrap().push(PublishedTx { to, nonce, tx_hash });
+                if to != Some(self.bond_game) {
+                    self.dispute_published.notify_one();
+                }
+                serde_json::to_value(tx_hash).unwrap()
+            }
+            "eth_getTransactionReceipt" => {
+                let hash_hex = params
+                    .and_then(|p| p.first())
+                    .and_then(serde_json::Value::as_str)
+                    .expect("eth_getTransactionReceipt missing hash");
+                let requested: B256 = hash_hex.parse().expect("valid tx hash");
+                let found = self
+                    .published
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|tx| tx.tx_hash == requested)
+                    .cloned();
+                match found {
+                    Some(tx) if tx.to == Some(self.bond_game) => {
+                        if self.bond_receipt_polls.fetch_add(1, Ordering::SeqCst) + 1 == 10 {
+                            self.bond_polled.notify_one();
+                        }
+                        serde_json::Value::Null
+                    }
+                    Some(tx) if self.release_disputes.load(Ordering::SeqCst) => {
+                        self.confirmed_disputes.lock().unwrap().insert(tx.tx_hash);
+                        let mut receipt = receipt_with_status(true, tx.tx_hash);
+                        receipt.block_number = Some(16);
+                        receipt.block_hash = Some(self.block_hash);
+                        receipt.from = self.sender;
+                        receipt.to = tx.to;
+                        serde_json::to_value(receipt).unwrap()
+                    }
+                    _ => serde_json::Value::Null,
+                }
+            }
+            other => panic!("unexpected JSON-RPC method in test server: {other}"),
+        };
+
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": result,
+        })
+    }
+}
+
+async fn spawn_mock_l1_rpc(state: Arc<MockL1RpcState>) -> (url::Url, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let state = Arc::clone(&state);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let header_end = loop {
+                    let n = match stream.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let headers = String::from_utf8_lossy(&buf[..header_end]);
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, val) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| val.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while buf.len() < header_end + content_length {
+                    let n = match stream.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+
+                let body: serde_json::Value =
+                    serde_json::from_slice(&buf[header_end..header_end + content_length]).unwrap();
+                let response = match &body {
+                    serde_json::Value::Array(reqs) => serde_json::Value::Array(
+                        reqs.iter().map(|req| state.handle_rpc_request(req)).collect(),
+                    ),
+                    req => state.handle_rpc_request(req),
+                };
+                let payload = serde_json::to_vec(&response).unwrap();
+                let http_response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = stream.write_all(http_response.as_bytes()).await;
+                let _ = stream.write_all(&payload).await;
+            });
+        }
+    });
+    (format!("http://{addr}").parse().unwrap(), handle)
+}
+
+#[tokio::test]
+async fn test_driver_and_bond_manager_preserve_distinct_nonces_across_send_timeout() {
+    let claim_addr = Address::repeat_byte(0xEE);
+    let bond_game = addr(0);
+    let invalid_game_1 = addr(1);
+    let invalid_game_2 = addr(2);
+
+    let signer = PrivateKeySigner::random();
+    let rpc_state = Arc::new(MockL1RpcState {
+        sender: signer.address(),
+        bond_game,
+        block_hash: B256::repeat_byte(0x11),
+        nonce_queries: AtomicUsize::new(0),
+        bond_receipt_polls: AtomicUsize::new(0),
+        release_disputes: AtomicBool::new(false),
+        bond_polled: tokio::sync::Notify::new(),
+        dispute_published: tokio::sync::Notify::new(),
+        published: Mutex::new(Vec::new()),
+        confirmed_disputes: Mutex::new(HashSet::new()),
+    });
+    let (rpc_url, rpc_handle) = spawn_mock_l1_rpc(Arc::clone(&rpc_state)).await;
+
+    let tx_manager = SimpleTxManager::new(
+        RootProvider::new_http(rpc_url.clone()),
+        SignerConfig::local(signer),
+        TxManagerConfig {
+            num_confirmations: 1,
+            receipt_query_interval: Duration::from_millis(15),
+            resubmission_timeout: Duration::from_secs(60),
+            tx_send_timeout: Duration::from_millis(600),
+            tx_not_in_mempool_timeout: Duration::ZERO,
+            network_timeout: Duration::from_secs(5),
+            ..TxManagerConfig::default()
+        },
+        1,
+        Arc::new(NoopTxMetrics),
+    )
+    .await
+    .unwrap();
+    let submitter = ChallengeSubmitter::new(tx_manager.clone());
+
+    let (l2, _, root_15, _root_20) = base_game_mocks();
+    let bond_state = MockGameState {
+        status: GameStatus::DefenderWins,
+        bond_recipient: claim_addr,
+        resolved_at: 2_000_000_000,
+        bond_unlocked: false,
+        ..game_state(10)
+    };
+    let invalid_state = MockGameState {
+        tee_prover: DEFAULT_TEE_PROVER,
+        intermediate_output_roots: vec![root_15, BOGUS_ROOT],
+        ..game_state(20)
+    };
+    let factory: Arc<dyn DisputeGameFactoryClient> = Arc::new(MockDisputeGameFactory::new(vec![
+        factory_game(0, 0),
+        factory_game(1, 0),
+        factory_game(2, 0),
+    ]));
+    let verifier = Arc::new(MockAggregateVerifier::new(HashMap::from([
+        (bond_game, bond_state),
+        (invalid_game_1, invalid_state.clone()),
+        (invalid_game_2, invalid_state),
+    ])));
+    let anchor_registry = mock_anchor_registry(Address::ZERO);
+    let cancel = CancellationToken::new();
+
+    let bond_timed_out = Arc::new(tokio::sync::Notify::new());
+    let bond_manager = BondManager::new(
+        BondManagerConfig {
+            claim_addresses: vec![claim_addr],
+            l1_rpc_url: rpc_url,
+            lookback: 1000,
+            discovery_interval: Duration::from_secs(300),
+            metrics_enabled: false,
+        },
+        Arc::clone(&factory),
+        Arc::clone(&l2) as Arc<dyn base_proof_rpc::L2Provider>,
+        SleepNotifyingClock { sleep_started: Arc::clone(&bond_timed_out) },
+    );
+
+    let mut driver = Driver::new(DriverComponents {
+        scanner: GameScanner::new(
+            Arc::clone(&factory),
+            Arc::clone(&verifier) as Arc<dyn AggregateVerifierClient>,
+            Arc::clone(&anchor_registry),
+        ),
+        validator: OutputValidator::new(Arc::clone(&l2)),
+        proof_requester: succeeded_zk_prover(),
+        submitter: submitter.clone(),
+        l1_provider: Arc::new(MockL1::failure("unused")),
+        verifier_client: Arc::clone(&verifier) as Arc<dyn AggregateVerifierClient>,
+        anchor_updater: AnchorUpdater::new(
+            factory,
+            anchor_registry,
+            l2 as Arc<dyn base_proof_rpc::L2Provider>,
+            Address::repeat_byte(0xAA),
+            1,
+        ),
+        poll_interval: Duration::from_millis(10),
+        max_proof_duration: Duration::from_secs(4 * 60 * 60),
+        tee_submit_retry_limit: 3,
+        cancel: cancel.child_token(),
+    });
+
+    // Step 1 queues ZK proofs for both invalid games before starting the bond timeout clock.
+    driver.step().await.unwrap();
+    assert_eq!(driver.proof_manager.pending_proofs_len(), 2);
+
+    let bond_handle = tokio::spawn(bond_manager.run(
+        Arc::clone(&verifier) as Arc<dyn AggregateVerifierClient>,
+        submitter,
+        cancel.child_token(),
+    ));
+
+    // Wait until BondManager has published its bond tx (nonce 0) and polled receipts several
+    // times (~150ms into its 600ms timeout) so dispute #1 starts concurrently with plenty of
+    // remaining timeout headroom after the bond tx expires.
+    rpc_state.bond_polled.notified().await;
+
+    // Step 2 publishes the first dispute tx concurrently while the bond tx is still live.
+    let step2 = tokio::spawn(async move {
+        driver.step().await.unwrap();
+        driver
+    });
+    rpc_state.dispute_published.notified().await;
+
+    // Wait for the bond tx to hit SendTimeout after publish while the first dispute tx
+    // is still live and unmined. Under `send()`, this triggers NonceManager::reset() and
+    // causes the subsequent dispute tx to reuse nonce 0.
+    bond_timed_out.notified().await;
+
+    // Release dispute receipts so dispute #1 confirms and Driver submits dispute #2.
+    rpc_state.release_disputes.store(true, Ordering::SeqCst);
+    let _driver = step2.await.unwrap();
+
+    cancel.cancel();
+    tx_manager.close();
+    bond_handle.await.unwrap();
+    rpc_handle.abort();
+
+    let published = rpc_state.published.lock().unwrap().clone();
+    assert_eq!(published.len(), 3, "expected 1 bond tx and 2 dispute txs, got {published:?}");
+    assert_eq!(published[0].to, Some(bond_game));
+    assert_eq!(published[0].nonce, 0);
+    assert_eq!(
+        rpc_state.confirmed_disputes.lock().unwrap().len(),
+        2,
+        "both dispute txs must confirm rather than timing out",
+    );
+
+    let nonces: Vec<u64> = published.iter().map(|tx| tx.nonce).collect();
+    assert_eq!(nonces, vec![0, 1, 2], "concurrent sends must keep distinct nonces across timeout");
+
+    let unique_nonces: HashSet<u64> = nonces.into_iter().collect();
+    assert_eq!(unique_nonces.len(), 3);
+    assert_eq!(
+        rpc_state.nonce_queries.load(Ordering::SeqCst),
+        1,
+        "SendTimeout must not reset NonceManager or re-fetch latest nonce",
+    );
 }

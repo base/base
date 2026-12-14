@@ -14,7 +14,7 @@ See the [challenger glossary](GLOSSARY.md) for proof and dispute lifecycle terms
 - **Validator**: Verifies final and intermediate output roots for each `CandidateGame` by fetching L2 block headers and `L2ToL1MessagePasser` storage proofs, recomputing expected roots via `OutputRoot`, and comparing them against onchain claims.
 - **Dispute attempt**: Models one game's proof and dispute lifecycle across TEE and ZK proof sources, including ZK fallback, without I/O. Driven by the dispute proof manager.
 - **Submitter**: Submits dispute transactions onchain (`nullify()` / `challenge()`) for invalid games.
-- **Bond**: Background loop that resolves dispute games, unlocks bond credits, and withdraws them once the withdrawal delay has elapsed, independent of the driver loop.
+- **Bond**: Background loop that resolves dispute games, unlocks bond credits, and withdraws them once the withdrawal delay has elapsed, independent of `Driver::step()`. Shares the challenger EOA via `TxManager::send_async` (decoupling step execution and confirmation waits; L1 nonce-order coupling for unmined bond transactions or pre-publish nonce gaps remains until a dedicated bond signer is configured).
 - **Error**: Challenge submission error types.
 - **Service**: Full challenger service lifecycle (init, wiring, driver and bond loops, shutdown).
 - **Config**: Configuration types and validation.

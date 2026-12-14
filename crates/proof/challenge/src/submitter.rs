@@ -17,7 +17,11 @@ use tracing::{debug, info};
 
 use crate::{ChallengeSubmitError, ChallengerMetrics, DisputeIntent};
 
-/// Submits dispute transactions (nullify or challenge) to game contracts on L1.
+/// Submits dispute, bond, and anchor transactions to L1.
+///
+/// Submissions go through [`TxManager::send_async`] so concurrent callers
+/// sharing one [`SimpleTxManager`](base_tx_manager::SimpleTxManager) reserve
+/// monotonic nonces and never reset the nonce cache on `SendTimeout`.
 #[derive(Debug, Clone)]
 pub struct ChallengeSubmitter<T> {
     tx_manager: T,
@@ -97,7 +101,7 @@ impl<T: TxManager> ChallengeSubmitter<T> {
             }
         }
         let start = Instant::now();
-        let result = self.tx_manager.send(candidate).await;
+        let result = self.tx_manager.send_async(candidate).await.await;
         let latency = start.elapsed();
 
         let (status_label, succeeded) = match &result {
@@ -144,7 +148,7 @@ impl<T: TxManager> ChallengeSubmitter<T> {
         );
 
         let start = Instant::now();
-        let receipt = self.tx_manager.send(candidate).await?;
+        let receipt = self.tx_manager.send_async(candidate).await.await?;
         let latency = start.elapsed();
         ChallengerMetrics::bond_tx_latency_seconds().record(latency.as_secs_f64());
         let tx_hash = receipt.transaction_hash;

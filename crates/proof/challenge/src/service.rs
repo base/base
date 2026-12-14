@@ -84,6 +84,15 @@ impl ChallengerService {
         )
         .await
         .map_err(|e| eyre::eyre!("failed to construct tx manager: {e}"))?;
+        // Driver and BondManager share one SimpleTxManager (ChallengeSubmitter routes
+        // through `send_async` so concurrent sends reserve monotonic nonces and never
+        // reset the cache on SendTimeout). Running BondManager in the background removes
+        // inline Driver::step() stalls and sequential confirmation waits across bond
+        // batches, though sharing one EOA still couples L1 inclusion in two cases until
+        // a dedicated bond signer is added:
+        // 1. An unmined bond tx at nonce N blocks L1 inclusion of a dispute tx at N+1.
+        // 2. A pre-publish bond failure after Driver publishes N+1 returns N to the
+        //    reuse pool, leaving N+1 behind a nonce gap until a later send reclaims N.
         let submitter = ChallengeSubmitter::new(tx_manager.clone());
 
         let read_provider = RootProvider::new_http(l1_rpc_url.clone());

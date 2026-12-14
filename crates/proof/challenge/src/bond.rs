@@ -168,7 +168,9 @@ impl<C: Clock> BondManager<C> {
             if cancel.is_cancelled() {
                 break;
             }
-            if let Some(record) = self.process_action(action, verifier_client, submitter).await {
+            if let Some(record) =
+                self.process_action(action, verifier_client, submitter, cancel).await
+            {
                 finality_metric_records.push(record);
             }
         }
@@ -313,27 +315,39 @@ impl<C: Clock> BondManager<C> {
         }
     }
 
+    fn is_shutdown_channel_closed(err: &ChallengeSubmitError, cancel: &CancellationToken) -> bool {
+        cancel.is_cancelled()
+            && matches!(err, ChallengeSubmitError::TxManager(TxManagerError::ChannelClosed))
+    }
+
     async fn process_action<T: TxManager>(
         &mut self,
         action: BondAction,
         verifier_client: &dyn AggregateVerifierClient,
         submitter: &ChallengeSubmitter<T>,
+        cancel: &CancellationToken,
     ) -> Option<(Address, u64)> {
         let game_address = action.game_address();
         let result = match action {
             BondAction::Resolve(game_address) => self
-                .try_resolve(game_address, submitter)
+                .try_resolve(game_address, submitter, cancel)
                 .await
                 .map(Some)
                 .map_err(|e| eyre::eyre!(e)),
             BondAction::Unlock(game_address) => {
-                Self::send_claim_credit(game_address, "unlock", submitter)
+                Self::send_claim_credit(game_address, "unlock", submitter, cancel)
                     .await
                     .map(|()| None)
                     .map_err(|e| eyre::eyre!(e))
             }
             BondAction::WithdrawIfReady { game_address, bond_recipient } => self
-                .try_withdraw_if_ready(game_address, bond_recipient, verifier_client, submitter)
+                .try_withdraw_if_ready(
+                    game_address,
+                    bond_recipient,
+                    verifier_client,
+                    submitter,
+                    cancel,
+                )
                 .await
                 .map(|()| None),
         };
@@ -342,10 +356,9 @@ impl<C: Clock> BondManager<C> {
             Ok(Some(confirmed_at)) if self.metrics_enabled => Some((game_address, confirmed_at)),
             Ok(_) => None,
             Err(e) => {
-                if matches!(
-                    e.downcast_ref::<ChallengeSubmitError>(),
-                    Some(ChallengeSubmitError::TxManager(TxManagerError::ChannelClosed))
-                ) {
+                if e.downcast_ref::<ChallengeSubmitError>()
+                    .is_some_and(|err| Self::is_shutdown_channel_closed(err, cancel))
+                {
                     debug!(game = %game_address, "bond claim interrupted by shutdown");
                 } else {
                     warn!(game = %game_address, error = %e, "failed to advance bond claim");
@@ -359,6 +372,7 @@ impl<C: Clock> BondManager<C> {
         &self,
         game_address: Address,
         submitter: &ChallengeSubmitter<T>,
+        cancel: &CancellationToken,
     ) -> Result<u64, ChallengeSubmitError> {
         let calldata = encode_resolve_calldata();
         info!(game = %game_address, "submitting resolve transaction");
@@ -371,7 +385,7 @@ impl<C: Clock> BondManager<C> {
                 Ok(confirmed_at)
             }
             Err(e) => {
-                if !matches!(e, ChallengeSubmitError::TxManager(TxManagerError::ChannelClosed)) {
+                if !Self::is_shutdown_channel_closed(&e, cancel) {
                     ChallengerMetrics::resolve_tx_outcome_total(ChallengerMetrics::STATUS_ERROR)
                         .increment(1);
                 }
@@ -443,6 +457,7 @@ impl<C: Clock> BondManager<C> {
         bond_recipient: Address,
         verifier_client: &dyn AggregateVerifierClient,
         submitter: &ChallengeSubmitter<T>,
+        cancel: &CancellationToken,
     ) -> eyre::Result<()> {
         let (weth_client, delay) =
             self.weth_client_and_delay(verifier_client, game_address).await?;
@@ -467,7 +482,7 @@ impl<C: Clock> BondManager<C> {
             return Ok(());
         }
 
-        Self::send_claim_credit(game_address, "withdraw", submitter).await?;
+        Self::send_claim_credit(game_address, "withdraw", submitter, cancel).await?;
         ChallengerMetrics::bonds_completed_total().increment(1);
         Ok(())
     }
@@ -476,6 +491,7 @@ impl<C: Clock> BondManager<C> {
         game_address: Address,
         step: &'static str,
         submitter: &ChallengeSubmitter<T>,
+        cancel: &CancellationToken,
     ) -> Result<(), ChallengeSubmitError> {
         let calldata = encode_claim_credit_calldata();
         ChallengerMetrics::claim_credit_tx_submitted_total().increment(1);
@@ -489,7 +505,7 @@ impl<C: Clock> BondManager<C> {
                     .increment(1);
             }
             Err(e) => {
-                if !matches!(e, ChallengeSubmitError::TxManager(TxManagerError::ChannelClosed)) {
+                if !Self::is_shutdown_channel_closed(e, cancel) {
                     ChallengerMetrics::claim_credit_tx_outcome_total(
                         ChallengerMetrics::STATUS_ERROR,
                     )
@@ -558,6 +574,38 @@ mod tests {
 
         fn sleep(&self, _duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
             Box::pin(std::future::pending())
+        }
+
+        fn interval(&self, _period: Duration) -> BoxStream<'static, ()> {
+            Box::pin(futures::stream::pending())
+        }
+
+        fn wall_clock_unix_secs(&self) -> u64 {
+            self.wall_unix
+        }
+    }
+
+    #[derive(Clone)]
+    struct NotifyingClock {
+        wall_unix: u64,
+        sleep_started: Arc<tokio::sync::Notify>,
+        sleep_release: Arc<tokio::sync::Notify>,
+        sleep_durations: Arc<std::sync::Mutex<Vec<Duration>>>,
+    }
+
+    impl Clock for NotifyingClock {
+        fn now(&self) -> Duration {
+            Duration::from_secs(self.wall_unix)
+        }
+
+        fn sleep(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+            self.sleep_durations.lock().unwrap().push(duration);
+            let started = Arc::clone(&self.sleep_started);
+            let release = Arc::clone(&self.sleep_release);
+            Box::pin(async move {
+                started.notify_one();
+                release.notified().await;
+            })
         }
 
         fn interval(&self, _period: Duration) -> BoxStream<'static, ()> {
@@ -911,9 +959,24 @@ mod tests {
 
         async fn send_async(
             &self,
-            _candidate: base_tx_manager::TxCandidate,
+            candidate: base_tx_manager::TxCandidate,
         ) -> base_tx_manager::SendHandle {
-            unimplemented!("not needed for bond manager tests")
+            self.calls.lock().unwrap().push(candidate);
+            let started = Arc::clone(&self.started);
+            let release = Arc::clone(&self.release);
+            let response_is_closed = self.response_is_closed;
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                started.notify_one();
+                release.notified().await;
+                let response = if response_is_closed {
+                    Err(TxManagerError::ChannelClosed)
+                } else {
+                    Ok(receipt_with_status(true, B256::ZERO))
+                };
+                let _ = tx.send(response);
+            });
+            base_tx_manager::SendHandle::new(rx)
         }
 
         fn sender_address(&self) -> Address {
@@ -921,13 +984,22 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn run_repeats_scans_at_discovery_interval_until_cancelled() {
         let claim_addr = claim_addr();
         let initial_state = game_state(Address::repeat_byte(0xDD), claim_addr, 0, false);
         let verifier = verifier(initial_state);
         let factory = Arc::new(MockDisputeGameFactory::new(vec![factory_game(0, 0)]));
         let interval = Duration::from_secs(5);
+        let sleep_started = Arc::new(tokio::sync::Notify::new());
+        let sleep_release = Arc::new(tokio::sync::Notify::new());
+        let sleep_durations = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let clock = NotifyingClock {
+            wall_unix: 2_000_000_000,
+            sleep_started: Arc::clone(&sleep_started),
+            sleep_release: Arc::clone(&sleep_release),
+            sleep_durations: Arc::clone(&sleep_durations),
+        };
         let mgr = BondManager::new(
             BondManagerConfig {
                 claim_addresses: vec![claim_addr],
@@ -938,7 +1010,7 @@ mod tests {
             },
             factory,
             Arc::new(MockL2Provider::default()),
-            base_runtime::TokioRuntime::new(),
+            clock,
         );
         let (submitter, tx_manager) = bond_submitter(vec![
             Ok(receipt_with_status(true, B256::ZERO)),
@@ -952,17 +1024,9 @@ mod tests {
             cancel.clone(),
         ));
 
-        for _ in 0..16 {
-            if tx_manager.recorded_calls().len() == 1 {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
+        sleep_started.notified().await;
         assert_eq!(tx_manager.recorded_calls().len(), 1);
-        // Let the spawned loop finish the pass and park on `clock.sleep(interval)`.
-        for _ in 0..4 {
-            tokio::task::yield_now().await;
-        }
+        assert_eq!(*sleep_durations.lock().unwrap(), vec![interval]);
 
         verifier
             .games
@@ -970,14 +1034,10 @@ mod tests {
             .unwrap()
             .insert(addr(0), game_state(claim_addr, Address::ZERO, 2_000_000_000, false));
 
-        tokio::time::advance(interval).await;
-        for _ in 0..16 {
-            if tx_manager.recorded_calls().len() == 2 {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
+        sleep_release.notify_one();
+        sleep_started.notified().await;
         assert_eq!(tx_manager.recorded_calls().len(), 2);
+        assert_eq!(*sleep_durations.lock().unwrap(), vec![interval, interval]);
 
         cancel.cancel();
         handle.await.unwrap();
@@ -1115,5 +1175,42 @@ mod tests {
                 && key.key().labels().any(|l| l.key() == "status" && l.value() == "error")
         });
         assert!(!has_resolve_error);
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn unexpected_channel_closed_records_resolve_error_metric() {
+        let claim_addr = claim_addr();
+        let verifier = verifier(game_state(Address::repeat_byte(0xDD), claim_addr, 0, false));
+        let (submitter, _) = bond_submitter(vec![Err(TxManagerError::ChannelClosed)]);
+        let mut mgr = manager(
+            claim_addr,
+            "http://localhost:8545".parse().unwrap(),
+            fixed_clock(2_000_000_000),
+            true,
+        );
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+
+        metrics::with_local_recorder(&recorder, || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("test runtime must build")
+                .block_on(async {
+                    mgr.discover_claimable_games(&*verifier, &submitter, &CancellationToken::new())
+                        .await
+                        .unwrap();
+                });
+        });
+
+        let snapshot = snapshotter.snapshot().into_vec();
+        let resolve_errors = snapshot.iter().find_map(|(key, _, _, value)| {
+            (key.kind() == MetricKind::Counter
+                && key.key().name() == "base_challenger.resolve_tx_outcome_total"
+                && key.key().labels().any(|l| l.key() == "status" && l.value() == "error"))
+            .then_some(value)
+        });
+        assert!(matches!(resolve_errors, Some(DebugValue::Counter(1))));
     }
 }

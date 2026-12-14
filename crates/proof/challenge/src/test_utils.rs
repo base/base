@@ -825,9 +825,11 @@ impl L1Provider for MockL1 {
 /// Mock transaction manager for testing the driver and submitter.
 #[derive(Debug, Clone)]
 pub struct MockTxManager {
-    /// Queue of responses returned by [`send`](TxManager::send).
+    /// Queue of responses returned by [`send`](TxManager::send) and
+    /// [`send_async`](TxManager::send_async).
     pub responses: Arc<Mutex<VecDeque<SendResponse>>>,
-    /// Transaction candidates submitted through [`send`](TxManager::send).
+    /// Transaction candidates submitted through [`send`](TxManager::send) and
+    /// [`send_async`](TxManager::send_async).
     pub calls: Arc<Mutex<Vec<TxCandidate>>>,
 }
 
@@ -857,8 +859,10 @@ impl TxManager for MockTxManager {
         self.responses.lock().unwrap().pop_front().expect("MockTxManager has no more responses")
     }
 
-    async fn send_async(&self, _candidate: TxCandidate) -> SendHandle {
-        unimplemented!("not needed for these tests")
+    async fn send_async(&self, candidate: TxCandidate) -> SendHandle {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let _ = tx.send(self.send(candidate).await);
+        SendHandle::new(rx)
     }
 
     fn sender_address(&self) -> Address {
