@@ -80,7 +80,7 @@ impl ChallengerService {
         )
         .await
         .map_err(|e| eyre::eyre!("failed to construct tx manager: {e}"))?;
-        let submitter = ChallengeSubmitter::new(tx_manager);
+        let submitter = ChallengeSubmitter::new(tx_manager.clone());
 
         let read_provider = RootProvider::new_http(l1_rpc_url.clone());
         let factory_client = DisputeGameFactoryContractClient::new(
@@ -171,6 +171,14 @@ impl ChallengerService {
             cancel.clone(),
         ));
 
+        let bond_handle = bond_manager.map(|bond_manager| {
+            tokio::spawn(bond_manager.run(
+                Arc::clone(&verifier_client),
+                submitter.clone(),
+                cancel.child_token(),
+            ))
+        });
+
         let driver = Driver::new(DriverComponents {
             scanner,
             validator,
@@ -178,7 +186,6 @@ impl ChallengerService {
             submitter,
             l1_provider,
             verifier_client,
-            bond_manager,
             anchor_updater,
             poll_interval: config.poll_interval,
             max_proof_duration: config.max_proof_duration,
@@ -198,6 +205,14 @@ impl ChallengerService {
 
         info!("Driver stopped, shutting down...");
         ready.store(false, Ordering::SeqCst);
+        tx_manager.close();
+
+        if let Some(bond_handle) = bond_handle {
+            match bond_handle.await {
+                Ok(()) => {}
+                Err(e) => warn!(error = %e, "Bond manager task panicked"),
+            }
+        }
 
         match health_handle.await {
             Ok(Ok(())) => {}

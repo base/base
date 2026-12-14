@@ -18,7 +18,7 @@ use tracing::{debug, info};
 use crate::{ChallengeSubmitError, ChallengerMetrics, DisputeIntent};
 
 /// Submits dispute transactions (nullify or challenge) to game contracts on L1.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ChallengeSubmitter<T> {
     tx_manager: T,
 }

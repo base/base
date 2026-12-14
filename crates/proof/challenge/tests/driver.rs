@@ -10,8 +10,8 @@ use std::{
 use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::{Address, B256, Bytes};
 use base_challenger::{
-    AnchorUpdater, ChallengeSubmitter, ChallengerProofAdapter, DisputeProofManager, Driver,
-    DriverComponents, GameScanner, OutputValidator,
+    AnchorUpdater, BondManager, BondManagerConfig, ChallengeSubmitter, ChallengerProofAdapter,
+    DisputeProofManager, Driver, DriverComponents, GameScanner, OutputValidator,
     test_utils::{
         DEFAULT_L1_HEAD, DEFAULT_TEE_PROVER, MockAggregateVerifier, MockDisputeGameFactory,
         MockGameState, MockL1, MockL2Provider, MockTxManager, MockZkProofProvider,
@@ -31,7 +31,8 @@ use base_prover_service_protocol::{
     ProofRequestKind, ProofResult as ApiProofResult, ProofStatus, TeeKind, TeeProofResult,
     ZkBackend, ZkProofRequest, ZkVm,
 };
-use base_tx_manager::TxManagerError;
+use base_runtime::TokioRuntime;
+use base_tx_manager::{SendHandle, SendResponse, TxCandidate, TxManager, TxManagerError};
 use rstest::rstest;
 use tokio_util::sync::CancellationToken;
 
@@ -120,7 +121,6 @@ fn test_driver_with_timeout(
         submitter,
         l1_provider,
         verifier_client: verifier as Arc<dyn AggregateVerifierClient>,
-        bond_manager: None,
         anchor_updater: AnchorUpdater::new(
             factory,
             anchor_registry,
@@ -1171,4 +1171,144 @@ async fn test_step_zk_invalid_proof_ignores_game_without_reproving_or_resubmitti
     assert_eq!(driver.proof_manager.pending_proofs_len(), 0);
     assert_zk_requests(&zk, 1);
     assert_eq!(sent_disputes(&tx), vec![(addr(0), DisputeKind::Challenge)]);
+}
+
+#[derive(Debug, Clone)]
+struct BondBlockingTxManager {
+    blocked_target: Address,
+    bond_started: Arc<tokio::sync::Notify>,
+    bond_release: Arc<tokio::sync::Notify>,
+    calls: Arc<Mutex<Vec<TxCandidate>>>,
+}
+
+impl TxManager for BondBlockingTxManager {
+    async fn send(&self, candidate: TxCandidate) -> SendResponse {
+        let target = candidate.to;
+        self.calls.lock().unwrap().push(candidate);
+        if target == Some(self.blocked_target) {
+            self.bond_started.notify_one();
+            self.bond_release.notified().await;
+            return Err(TxManagerError::ChannelClosed);
+        }
+        Ok(receipt_with_status(true, DEFAULT_TX_HASH))
+    }
+
+    async fn send_async(&self, _candidate: TxCandidate) -> SendHandle {
+        unimplemented!("not needed for driver concurrency test")
+    }
+
+    fn sender_address(&self) -> Address {
+        Address::ZERO
+    }
+}
+
+#[tokio::test]
+async fn test_driver_scans_and_disputes_while_bond_claiming_is_blocked() {
+    let claim_addr = Address::repeat_byte(0xEE);
+    let bond_game = addr(0);
+    let invalid_game = addr(1);
+
+    let (l2, _, root_15, _root_20) = base_game_mocks();
+
+    let bond_state = MockGameState {
+        status: GameStatus::DefenderWins,
+        bond_recipient: claim_addr,
+        resolved_at: 2_000_000_000,
+        bond_unlocked: false,
+        ..game_state(10)
+    };
+    let invalid_state = MockGameState {
+        tee_prover: DEFAULT_TEE_PROVER,
+        intermediate_output_roots: vec![root_15, BOGUS_ROOT],
+        ..game_state(20)
+    };
+
+    let factory: Arc<dyn DisputeGameFactoryClient> =
+        Arc::new(MockDisputeGameFactory::new(vec![factory_game(0, 0), factory_game(1, 0)]));
+    let verifier = Arc::new(MockAggregateVerifier::new(HashMap::from([
+        (bond_game, bond_state),
+        (invalid_game, invalid_state),
+    ])));
+    let anchor_registry = mock_anchor_registry(Address::ZERO);
+
+    let bond_started = Arc::new(tokio::sync::Notify::new());
+    let bond_release = Arc::new(tokio::sync::Notify::new());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let tx_manager = BondBlockingTxManager {
+        blocked_target: bond_game,
+        bond_started: Arc::clone(&bond_started),
+        bond_release: Arc::clone(&bond_release),
+        calls: Arc::clone(&calls),
+    };
+    let submitter = ChallengeSubmitter::new(tx_manager);
+    let cancel = CancellationToken::new();
+
+    let bond_manager = BondManager::new(
+        BondManagerConfig {
+            claim_addresses: vec![claim_addr],
+            l1_rpc_url: "http://localhost:8545".parse().unwrap(),
+            lookback: 1000,
+            discovery_interval: Duration::from_secs(300),
+            metrics_enabled: false,
+        },
+        Arc::clone(&factory),
+        Arc::clone(&l2) as Arc<dyn base_proof_rpc::L2Provider>,
+        TokioRuntime::new(),
+    );
+
+    let bond_handle = tokio::spawn(bond_manager.run(
+        Arc::clone(&verifier) as Arc<dyn AggregateVerifierClient>,
+        submitter.clone(),
+        cancel.child_token(),
+    ));
+
+    // Wait until the bond loop is actively blocked inside its in-flight claimCredit transaction.
+    bond_started.notified().await;
+
+    let zk = succeeded_zk_prover();
+    let mut driver = Driver::new(DriverComponents {
+        scanner: GameScanner::new(
+            Arc::clone(&factory),
+            Arc::clone(&verifier) as Arc<dyn AggregateVerifierClient>,
+            Arc::clone(&anchor_registry),
+        ),
+        validator: OutputValidator::new(Arc::clone(&l2)),
+        proof_requester: Arc::clone(&zk),
+        submitter,
+        l1_provider: Arc::new(MockL1::failure("unused")),
+        verifier_client: Arc::clone(&verifier) as Arc<dyn AggregateVerifierClient>,
+        anchor_updater: AnchorUpdater::new(
+            factory,
+            anchor_registry,
+            l2 as Arc<dyn base_proof_rpc::L2Provider>,
+            Address::repeat_byte(0xAA),
+            1,
+        ),
+        poll_interval: Duration::from_millis(10),
+        max_proof_duration: Duration::from_secs(4 * 60 * 60),
+        tee_submit_retry_limit: 3,
+        cancel: cancel.child_token(),
+    });
+
+    // While the bond transaction remains blocked, the driver still scans, proves, and disputes.
+    driver.step().await.unwrap();
+    assert_eq!(driver.proof_manager.pending_proofs_len(), 1);
+    driver.step().await.unwrap();
+
+    let dispute_targets: Vec<(Address, DisputeKind)> = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|c| {
+            let to = c.to?;
+            let decoded = decode_dispute_calldata(&c.tx_data)?;
+            Some((to, decoded.kind))
+        })
+        .collect();
+    assert_eq!(dispute_targets, vec![(invalid_game, DisputeKind::Challenge)]);
+
+    // Simulate graceful shutdown: cancel token + close tx manager to unblock the in-flight bond tx.
+    cancel.cancel();
+    bond_release.notify_one();
+    bond_handle.await.unwrap();
 }

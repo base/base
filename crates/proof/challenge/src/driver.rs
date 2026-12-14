@@ -1,7 +1,7 @@
 //! Main driver loop for the challenger service.
 //!
 //! The [`Driver`] schedules game scanning, output validation, proof lifecycle
-//! work, bond discovery, and anchor maintenance.
+//! work, and anchor maintenance.
 
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
@@ -10,16 +10,15 @@ use alloy_primitives::Address;
 use base_proof_contracts::AggregateVerifierClient;
 use base_proof_rpc::{L1Provider, L2Provider};
 use base_prover_service_client::ProofRequesterProvider;
-use base_runtime::TokioRuntime;
 use base_tx_manager::TxManager;
 use tokio::select;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use crate::{
-    AnchorUpdater, BondManager, CandidateGame, ChallengeSubmitter, ChallengerMetrics,
-    DisputeIntent, DisputeProofManager, GameCategory, GameScanner, IntermediateValidationParams,
-    OutputValidator, ValidatorError,
+    AnchorUpdater, CandidateGame, ChallengeSubmitter, ChallengerMetrics, DisputeIntent,
+    DisputeProofManager, GameCategory, GameScanner, IntermediateValidationParams, OutputValidator,
+    ValidatorError,
 };
 
 /// Dependencies and runtime settings injected into the [`Driver`].
@@ -36,8 +35,6 @@ pub struct DriverComponents<L2: L2Provider, P: ProofRequesterProvider, T: TxMana
     pub l1_provider: Arc<dyn L1Provider>,
     /// Client for the aggregate verifier contract.
     pub verifier_client: Arc<dyn AggregateVerifierClient>,
-    /// Bond lifecycle manager (optional; enabled when claim addresses are configured).
-    pub bond_manager: Option<BondManager<TokioRuntime>>,
     /// Best-effort anchor state updater.
     pub anchor_updater: AnchorUpdater,
     /// How often the driver polls for new games.
@@ -58,7 +55,7 @@ impl<L2: L2Provider, P: ProofRequesterProvider, T: TxManager> std::fmt::Debug
     }
 }
 
-/// Orchestrates challenger scan, validation, proof, bond, and anchor work.
+/// Orchestrates challenger scan, validation, proof, and anchor work.
 pub struct Driver<L2, P, T>
 where
     L2: L2Provider,
@@ -67,7 +64,7 @@ where
 {
     /// Scans for new dispute games on L1.
     pub scanner: GameScanner,
-    /// Submits challenge transactions to L1 and bond/anchor maintenance transactions.
+    /// Submits challenge transactions to L1 and anchor maintenance transactions.
     pub submitter: ChallengeSubmitter<T>,
     /// Client for the aggregate verifier contract.
     pub verifier_client: Arc<dyn AggregateVerifierClient>,
@@ -81,8 +78,6 @@ where
     /// Onchain roots are immutable and finalized L2 blocks cannot reorg, so these games are
     /// skipped instead of revalidated every poll. Pruned to the games returned by each scan.
     pub valid_games: HashSet<Address>,
-    /// Bond lifecycle manager (optional; enabled when claim addresses are configured).
-    pub bond_manager: Option<BondManager<TokioRuntime>>,
     /// Best-effort anchor state updater.
     pub anchor_updater: AnchorUpdater,
     /// Interval between polling cycles.
@@ -115,7 +110,6 @@ impl<L2: L2Provider, P: ProofRequesterProvider, T: TxManager> Driver<L2, P, T> {
             verifier_client: components.verifier_client,
             validator,
             valid_games: HashSet::new(),
-            bond_manager: components.bond_manager,
             anchor_updater: components.anchor_updater,
             poll_interval: components.poll_interval,
             cancel: components.cancel,
@@ -145,13 +139,6 @@ impl<L2: L2Provider, P: ProofRequesterProvider, T: TxManager> Driver<L2, P, T> {
     #[tracing::instrument(name = "challenger.step", skip_all)]
     pub async fn step(&mut self) -> eyre::Result<()> {
         self.proof_manager.poll_pending_proofs(&self.submitter).await;
-        if let Some(bond_manager) = &mut self.bond_manager
-            && let Err(e) =
-                bond_manager.discover_claimable_games(&*self.verifier_client, &self.submitter).await
-        {
-            warn!(error = %e, "bond discovery scan failed");
-        }
-        self.anchor_updater.poll(&*self.verifier_client, &self.submitter).await;
 
         let candidates = self.scanner.scan().await?;
         let scanned_games: HashSet<Address> =
@@ -179,6 +166,8 @@ impl<L2: L2Provider, P: ProofRequesterProvider, T: TxManager> Driver<L2, P, T> {
                 warn!(error = %e, game_index = index, "failed to process candidate");
             }
         }
+
+        self.anchor_updater.poll(&*self.verifier_client, &self.submitter).await;
 
         Ok(())
     }

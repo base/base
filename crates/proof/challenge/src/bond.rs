@@ -10,8 +10,9 @@ use base_proof_contracts::{
 };
 use base_proof_rpc::L2Provider;
 use base_runtime::Clock;
-use base_tx_manager::TxManager;
+use base_tx_manager::{TxManager, TxManagerError};
 use futures::stream::{self, StreamExt};
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::{ChallengeSubmitError, ChallengeSubmitter, ChallengerMetrics, GameScanner};
@@ -94,6 +95,37 @@ impl<C: Clock> BondManager<C> {
         }
     }
 
+    /// Runs the bond discovery and claiming loop until `cancel` is triggered.
+    pub async fn run<T: TxManager>(
+        mut self,
+        verifier_client: Arc<dyn AggregateVerifierClient>,
+        submitter: ChallengeSubmitter<T>,
+        cancel: CancellationToken,
+    ) {
+        if self.claim_addresses.is_empty() {
+            debug!("bond manager is disabled, exiting loop");
+            return;
+        }
+
+        info!(interval = ?self.discovery_interval, "bond manager starting");
+        while !cancel.is_cancelled() {
+            if let Err(e) = self.scan_once(&*verifier_client, &submitter, &cancel).await {
+                warn!(error = %e, "bond discovery scan failed");
+            }
+
+            if cancel.is_cancelled() {
+                break;
+            }
+
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => break,
+                () = self.clock.sleep(self.discovery_interval) => {}
+            }
+        }
+        info!("bond manager shutting down");
+    }
+
     /// Scans the recent lookback window from scratch and advances ready bond claims.
     pub async fn discover_claimable_games<T: TxManager>(
         &mut self,
@@ -110,9 +142,23 @@ impl<C: Clock> BondManager<C> {
             return Ok(());
         }
 
-        let game_count = self.factory_client.game_count().await?;
+        self.scan_once(verifier_client, submitter, &CancellationToken::new()).await?;
+        self.last_scan = Some(now);
+        Ok(())
+    }
+
+    async fn scan_once<T: TxManager>(
+        &mut self,
+        verifier_client: &dyn AggregateVerifierClient,
+        submitter: &ChallengeSubmitter<T>,
+        cancel: &CancellationToken,
+    ) -> eyre::Result<()> {
+        let game_count = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Ok(()),
+            result = self.factory_client.game_count() => result?,
+        };
         if game_count == 0 {
-            self.last_scan = Some(now);
             debug!("no games found, skipping bond discovery scan");
             return Ok(());
         }
@@ -126,18 +172,32 @@ impl<C: Clock> BondManager<C> {
         );
 
         ChallengerMetrics::bond_discovery_scans_total("full").increment(1);
-        let actions = self.bond_actions(start_index..game_count, verifier_client).await;
+        let actions = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Ok(()),
+            actions = self.bond_actions(start_index..game_count, verifier_client) => actions,
+        };
         let action_count = actions.len();
         let mut finality_metric_records = Vec::new();
 
         for action in actions {
+            if cancel.is_cancelled() {
+                break;
+            }
             if let Some(record) = self.process_action(action, verifier_client, submitter).await {
                 finality_metric_records.push(record);
             }
         }
 
-        self.record_finality_metrics(finality_metric_records, verifier_client).await;
-        self.last_scan = Some(now);
+        if cancel.is_cancelled() {
+            return Ok(());
+        }
+
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Ok(()),
+            () = self.record_finality_metrics(finality_metric_records, verifier_client) => {}
+        }
 
         if action_count > 0 {
             ChallengerMetrics::bond_discovery_games_found_total().increment(action_count as u64);
@@ -303,7 +363,14 @@ impl<C: Clock> BondManager<C> {
             Ok(Some(confirmed_at)) if self.metrics_enabled => Some((game_address, confirmed_at)),
             Ok(_) => None,
             Err(e) => {
-                warn!(game = %game_address, error = %e, "failed to advance bond claim");
+                if matches!(
+                    e.downcast_ref::<ChallengeSubmitError>(),
+                    Some(ChallengeSubmitError::TxManager(TxManagerError::ChannelClosed))
+                ) {
+                    debug!(game = %game_address, "bond claim interrupted by shutdown");
+                } else {
+                    warn!(game = %game_address, error = %e, "failed to advance bond claim");
+                }
                 None
             }
         }
@@ -325,8 +392,10 @@ impl<C: Clock> BondManager<C> {
                 Ok(confirmed_at)
             }
             Err(e) => {
-                ChallengerMetrics::resolve_tx_outcome_total(ChallengerMetrics::STATUS_ERROR)
-                    .increment(1);
+                if !matches!(e, ChallengeSubmitError::TxManager(TxManagerError::ChannelClosed)) {
+                    ChallengerMetrics::resolve_tx_outcome_total(ChallengerMetrics::STATUS_ERROR)
+                        .increment(1);
+                }
                 Err(e)
             }
         }
@@ -440,9 +509,13 @@ impl<C: Clock> BondManager<C> {
                 ChallengerMetrics::claim_credit_tx_outcome_total(ChallengerMetrics::STATUS_SUCCESS)
                     .increment(1);
             }
-            Err(_) => {
-                ChallengerMetrics::claim_credit_tx_outcome_total(ChallengerMetrics::STATUS_ERROR)
-                    .increment(1)
+            Err(e) => {
+                if !matches!(e, ChallengeSubmitError::TxManager(TxManagerError::ChannelClosed)) {
+                    ChallengerMetrics::claim_credit_tx_outcome_total(
+                        ChallengerMetrics::STATUS_ERROR,
+                    )
+                    .increment(1);
+                }
             }
         }
         result.map(|_| ())
@@ -819,5 +892,236 @@ mod tests {
 
         assert_eq!(verifier.delayed_weth_reads.lock().unwrap().len(), 1);
         assert_eq!(tx_manager.recorded_calls().len(), 1);
+    }
+
+    #[derive(Debug, Clone)]
+    struct BlockingTxManager {
+        started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        calls: Arc<std::sync::Mutex<Vec<base_tx_manager::TxCandidate>>>,
+        response_is_closed: bool,
+    }
+
+    impl TxManager for BlockingTxManager {
+        async fn send(
+            &self,
+            candidate: base_tx_manager::TxCandidate,
+        ) -> base_tx_manager::SendResponse {
+            self.calls.lock().unwrap().push(candidate);
+            self.started.notify_one();
+            self.release.notified().await;
+            if self.response_is_closed {
+                Err(TxManagerError::ChannelClosed)
+            } else {
+                Ok(receipt_with_status(true, B256::ZERO))
+            }
+        }
+
+        async fn send_async(
+            &self,
+            _candidate: base_tx_manager::TxCandidate,
+        ) -> base_tx_manager::SendHandle {
+            unimplemented!("not needed for bond manager tests")
+        }
+
+        fn sender_address(&self) -> Address {
+            Address::ZERO
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_repeats_scans_at_discovery_interval_until_cancelled() {
+        let claim_addr = claim_addr();
+        let initial_state = game_state(Address::repeat_byte(0xDD), claim_addr, 0, false);
+        let verifier = verifier(initial_state);
+        let factory = Arc::new(MockDisputeGameFactory::new(vec![factory_game(0, 0)]));
+        let interval = Duration::from_secs(5);
+        let mgr = BondManager::new(
+            BondManagerConfig {
+                claim_addresses: vec![claim_addr],
+                l1_rpc_url: "http://localhost:8545".parse().unwrap(),
+                lookback: 1000,
+                discovery_interval: interval,
+                metrics_enabled: false,
+            },
+            factory,
+            Arc::new(MockL2Provider::default()),
+            base_runtime::TokioRuntime::new(),
+        );
+        let (submitter, tx_manager) = bond_submitter(vec![
+            Ok(receipt_with_status(true, B256::ZERO)),
+            Ok(receipt_with_status(true, B256::repeat_byte(0x01))),
+        ]);
+        let cancel = CancellationToken::new();
+
+        let handle = tokio::spawn(mgr.run(
+            Arc::clone(&verifier) as Arc<dyn AggregateVerifierClient>,
+            submitter,
+            cancel.clone(),
+        ));
+
+        for _ in 0..16 {
+            if tx_manager.recorded_calls().len() == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(tx_manager.recorded_calls().len(), 1);
+        // Let the spawned loop finish the pass and park on `clock.sleep(interval)`.
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+
+        verifier
+            .games
+            .lock()
+            .unwrap()
+            .insert(addr(0), game_state(claim_addr, Address::ZERO, 2_000_000_000, false));
+
+        tokio::time::advance(interval).await;
+        for _ in 0..16 {
+            if tx_manager.recorded_calls().len() == 2 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(tx_manager.recorded_calls().len(), 2);
+
+        cancel.cancel();
+        handle.await.unwrap();
+        assert_eq!(tx_manager.recorded_calls().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn run_stops_processing_remaining_actions_when_cancelled() {
+        let claim_addr = claim_addr();
+        let state = game_state(Address::repeat_byte(0xDD), claim_addr, 0, false);
+        let verifier = Arc::new(MockAggregateVerifier::new(HashMap::from([
+            (addr(0), state.clone()),
+            (addr(1), state.clone()),
+            (addr(2), state),
+        ])));
+        let factory = Arc::new(MockDisputeGameFactory::new(vec![
+            factory_game(0, 0),
+            factory_game(1, 0),
+            factory_game(2, 0),
+        ]));
+        let mgr = BondManager::new(
+            BondManagerConfig {
+                claim_addresses: vec![claim_addr],
+                l1_rpc_url: "http://localhost:8545".parse().unwrap(),
+                lookback: 1000,
+                discovery_interval: TEST_DISCOVERY_INTERVAL,
+                metrics_enabled: false,
+            },
+            factory,
+            Arc::new(MockL2Provider::default()),
+            fixed_clock(2_000_000_000),
+        );
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let submitter = ChallengeSubmitter::new(BlockingTxManager {
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+            calls: Arc::clone(&calls),
+            response_is_closed: false,
+        });
+        let cancel = CancellationToken::new();
+
+        let handle = tokio::spawn(mgr.run(
+            verifier as Arc<dyn AggregateVerifierClient>,
+            submitter,
+            cancel.clone(),
+        ));
+
+        started.notified().await;
+        cancel.cancel();
+        release.notify_one();
+
+        handle.await.unwrap();
+        assert_eq!(calls.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn run_exits_immediately_when_claim_addresses_empty() {
+        let verifier = verifier(game_state(claim_addr(), Address::ZERO, 0, false));
+        let factory = Arc::new(MockDisputeGameFactory::new(vec![factory_game(0, 0)]));
+        let mgr = BondManager::new(
+            BondManagerConfig {
+                claim_addresses: vec![],
+                l1_rpc_url: "http://localhost:8545".parse().unwrap(),
+                lookback: 1000,
+                discovery_interval: TEST_DISCOVERY_INTERVAL,
+                metrics_enabled: false,
+            },
+            factory,
+            Arc::new(MockL2Provider::default()),
+            fixed_clock(2_000_000_000),
+        );
+        let (submitter, tx_manager) = bond_submitter(vec![]);
+        let cancel = CancellationToken::new();
+
+        mgr.run(verifier as Arc<dyn AggregateVerifierClient>, submitter, cancel).await;
+
+        assert!(tx_manager.recorded_calls().is_empty());
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn shutdown_channel_closed_does_not_record_resolve_error_metric() {
+        let claim_addr = claim_addr();
+        let verifier = verifier(game_state(Address::repeat_byte(0xDD), claim_addr, 0, false));
+        let factory = Arc::new(MockDisputeGameFactory::new(vec![factory_game(0, 0)]));
+        let mgr = BondManager::new(
+            BondManagerConfig {
+                claim_addresses: vec![claim_addr],
+                l1_rpc_url: "http://localhost:8545".parse().unwrap(),
+                lookback: 1000,
+                discovery_interval: TEST_DISCOVERY_INTERVAL,
+                metrics_enabled: true,
+            },
+            factory,
+            Arc::new(MockL2Provider::default()),
+            fixed_clock(2_000_000_000),
+        );
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let submitter = ChallengeSubmitter::new(BlockingTxManager {
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+            calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            response_is_closed: true,
+        });
+        let cancel = CancellationToken::new();
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+
+        metrics::with_local_recorder(&recorder, || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("test runtime must build")
+                .block_on(async {
+                    let handle = tokio::spawn(mgr.run(
+                        verifier as Arc<dyn AggregateVerifierClient>,
+                        submitter,
+                        cancel.clone(),
+                    ));
+                    started.notified().await;
+                    cancel.cancel();
+                    release.notify_one();
+                    handle.await.unwrap();
+                });
+        });
+
+        let snapshot = snapshotter.snapshot().into_vec();
+        let has_resolve_error = snapshot.iter().any(|(key, _, _, _)| {
+            key.kind() == MetricKind::Counter
+                && key.key().name() == "base_challenger.resolve_tx_outcome_total"
+                && key.key().labels().any(|l| l.key() == "status" && l.value() == "error")
+        });
+        assert!(!has_resolve_error);
     }
 }

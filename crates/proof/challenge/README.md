@@ -14,9 +14,9 @@ See the [challenger glossary](GLOSSARY.md) for proof and dispute lifecycle terms
 - **Validator**: Verifies final and intermediate output roots for each `CandidateGame` by fetching L2 block headers and `L2ToL1MessagePasser` storage proofs, recomputing expected roots via `OutputRoot`, and comparing them against onchain claims.
 - **Dispute attempt**: Models one game's proof and dispute lifecycle across TEE and ZK proof sources, including ZK fallback, without I/O. Driven by the dispute proof manager.
 - **Submitter**: Submits dispute transactions onchain (`nullify()` / `challenge()`) for invalid games.
-- **Bond**: Resolves dispute games, unlocks bond credits, and withdraws them once the withdrawal delay has elapsed.
+- **Bond**: Background loop that resolves dispute games, unlocks bond credits, and withdraws them once the withdrawal delay has elapsed, independent of the driver loop.
 - **Error**: Challenge submission error types.
-- **Service**: Full challenger service lifecycle (init, wiring, driver loop, shutdown).
+- **Service**: Full challenger service lifecycle (init, wiring, driver and bond loops, shutdown).
 - **Config**: Configuration types and validation.
 - **CLI**: CLI argument definitions (`BASE_CHALLENGER_` env-var prefix).
 - **Metrics**: Prometheus metric definitions.
