@@ -55,6 +55,9 @@ pub struct SendRawTransactionValidityConfig {
     pub max_validity_expiry_secs: u64,
     /// Staged sender-signature policy for validity predicates (default: off).
     pub validity_signature_mode: ValiditySignatureMode,
+    /// Explain pool-full (`-32003`) rejections in the error (default: off). Enable it only on
+    /// nodes that do not build blocks: writers of the validity pool wait for the explanation.
+    pub pool_full_diagnosis: bool,
     /// Upstream sequencer RPC for query nodes that proxy rather than build transactions.
     pub sequencer_url: Option<String>,
     /// HTTP headers sent to the upstream sequencer, in `name=value` form.
@@ -67,6 +70,7 @@ impl Default for SendRawTransactionValidityConfig {
             max_validity_predicates: DEFAULT_MAX_VALIDITY_PREDICATES,
             max_validity_expiry_secs: DEFAULT_MAX_VALIDITY_EXPIRY_SECS,
             validity_signature_mode: ValiditySignatureMode::Off,
+            pool_full_diagnosis: false,
             sequencer_url: None,
             sequencer_headers: Vec::new(),
         }
@@ -90,7 +94,8 @@ impl BaseNodeExtension for SendRawTransactionValidityExtension {
                 config.max_validity_expiry_secs,
                 transaction_sender,
             )
-            .with_validity_signature_mode(config.validity_signature_mode);
+            .with_validity_signature_mode(config.validity_signature_mode)
+            .with_pool_full_diagnosis(config.pool_full_diagnosis);
             if let Some(url) = &config.sequencer_url {
                 api = api.with_sequencer_client(SequencerClient::new_http_with_headers(
                     url,

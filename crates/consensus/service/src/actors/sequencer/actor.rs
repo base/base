@@ -10,6 +10,7 @@ use async_trait::async_trait;
 use base_common_genesis::{BaseFeature, RollupConfig};
 use base_common_rpc_types_engine::PayloadReady;
 use base_consensus_derive::AttributesBuilder;
+use base_consensus_engine::{InsertTaskError, SynchronizeTaskError};
 use base_consensus_rpc::SequencerAdminAPIError;
 use base_protocol::{L2BlockInfo, to_system_config_from_payload};
 use tokio::{
@@ -33,7 +34,7 @@ use crate::{
             error::SequencerActorError,
             l1_origin::OriginSelector,
             recovery::RecoveryModeGuard,
-            seal::{PayloadSealer, SealStepError, SealStepOutcome, SealTrigger},
+            seal::{PayloadSealer, SealState, SealStepError, SealStepOutcome, SealTrigger},
             shadow_funding::ShadowFunding,
         },
     },
@@ -70,6 +71,12 @@ pub struct SequencerActor<
     /// The struct used to interact with the engine.
     pub engine_client: Arc<SequencerEngineClient_>,
     /// Whether the sequencer is active.
+    ///
+    /// When a conductor is configured the sequencer always starts inactive, whatever this is set
+    /// to: only the conductor may start it, through `admin_startSequencer`, after it has checked
+    /// leadership and the expected unsafe head. Otherwise a restarted leader whose execution
+    /// layer lost unpersisted blocks would build on its stale head and re-seal heights the
+    /// conductor already committed.
     pub is_active: bool,
     /// The node's operating mode.
     pub mode: NodeOperatingMode,
@@ -298,6 +305,16 @@ where
         }
     }
 
+    /// Answers a deferred `stop_sequencer` caller with the current stop head, if one is waiting.
+    async fn respond_pending_stop(&mut self) {
+        if let Some(tx) = self.pending_stop.take() {
+            let result = self.resolve_stop_head().await;
+            if tx.send(result).is_err() {
+                warn!(target: "sequencer", "Failed to send deferred stop_sequencer response");
+            }
+        }
+    }
+
     /// Discards private work after a coordinated admin reset and starts a fresh canonical cycle.
     /// The engine reset clears and reanchors its reconciliation gate, so any in-flight seal,
     /// reconciliation attempt, or actor-side cycle state from before the reset is stale.
@@ -309,12 +326,7 @@ where
     ) -> Result<(), SequencerActorError> {
         // A reset discards the in-flight seal outright, so resolve any pending stop response
         // now rather than leaving it stranded until actor teardown.
-        if let Some(tx) = self.pending_stop.take() {
-            let result = self.resolve_stop_head().await;
-            if tx.send(result).is_err() {
-                warn!(target: "sequencer", "Failed to send deferred stop_sequencer response");
-            }
-        }
+        self.respond_pending_stop().await;
         if let Some(shadow_state) = shadow.as_mut() {
             shadow_state.abort_reconciliation();
         }
@@ -539,12 +551,7 @@ where
 
                 // Respond to a pending stop_sequencer request now that the in-flight seal is
                 // complete.
-                if let Some(tx) = self.pending_stop.take() {
-                    let result = self.resolve_stop_head().await;
-                    if tx.send(result).is_err() {
-                        warn!(target: "sequencer", "Failed to send deferred stop_sequencer response");
-                    }
-                }
+                self.respond_pending_stop().await;
 
                 let awaiting_reconciliation =
                     shadow.as_ref().is_some_and(ShadowSequencingState::is_awaiting_reconciliation);
@@ -558,8 +565,40 @@ where
             }
             Ok(SealStepOutcome::Pending) => {}
             Err(err) => {
-                let step = self.sealer.as_ref().map(|s| s.state.label()).unwrap_or("unknown");
-                warn!(target: "sequencer", error = ?err, step, "Seal step failed, will retry");
+                // Never drop a seal the conductor already committed, or the next tick could build a
+                // conflicting block at that height.
+                let committed_to_conductor = self.conductor.is_some()
+                    && self.sealer.as_ref().is_some_and(|s| s.state != SealState::Private);
+                if let SealStepError::Insert(EngineClientError::InsertError(error)) = &err
+                    && shadow.is_none()
+                    && !committed_to_conductor
+                    && let Ok(unsafe_head) = self.engine_client.get_unsafe_head().await
+                    && self
+                        .sealer
+                        .as_ref()
+                        .is_some_and(|sealer| sealer.is_uninsertable(error, unsafe_head))
+                {
+                    warn!(target: "sequencer", error = ?error, "Engine cannot insert the sealed payload, rebuilding on the unsafe head");
+                    self.sealer = None;
+                    if matches!(
+                        error,
+                        InsertTaskError::ForkchoiceUpdateFailed(
+                            SynchronizeTaskError::InvalidForkchoiceState
+                                | SynchronizeTaskError::UnexpectedPayloadStatus(_)
+                        )
+                    ) && let Err(reset_err) = self
+                        .engine_client
+                        .reset_engine_forkchoice(ResetReason::InsertForkchoiceInvalid)
+                        .await
+                    {
+                        warn!(target: "sequencer", error = ?reset_err, "Failed to reset engine after uninsertable seal forkchoice error");
+                    }
+                    self.respond_pending_stop().await;
+                    build_ticker.reset_immediately();
+                } else {
+                    let step = self.sealer.as_ref().map(|s| s.state.label()).unwrap_or("unknown");
+                    warn!(target: "sequencer", error = ?err, step, "Seal step failed, will retry");
+                }
             }
         }
         Ok(())
@@ -784,6 +823,10 @@ where
         let mut build_ticker =
             ScheduledTicker::new(Duration::from_secs(self.rollup_config.block_time));
 
+        if self.conductor.is_some() && self.is_active {
+            info!(target: "sequencer", "Conductor configured, starting sequencer stopped until the conductor starts it");
+            self.is_active = false;
+        }
         self.update_metrics();
 
         let mut pipeline = BuildPipelineState::default();
@@ -1089,7 +1132,7 @@ mod tests {
             } else {
                 NodeOperatingMode::Sequencer
             },
-            None,
+            false,
             true,
             head_tx,
         )

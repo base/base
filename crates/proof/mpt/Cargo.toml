@@ -31,9 +31,9 @@ alloy-rpc-types = { workspace = true, features = ["eth", "debug"] }
 
 # General
 rand.workspace = true
-reqwest.workspace = true
 proptest.workspace = true
 tokio = { workspace = true, features = ["full"] }
+reqwest = { workspace = true, default-features = true }
 criterion = { workspace = true, features = ["html_reports"] }
 
 [features]

@@ -43,8 +43,8 @@ thiserror.workspace = true
 jsonrpsee = { workspace = true, features = ["server", "macros"] }
 
 [dev-dependencies]
-reqwest.workspace = true
 alloy-genesis.workspace = true
+reqwest = { workspace = true, default-features = true }
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
 base-common-genesis = { workspace = true, features = ["serde", "std"] }
 base-proof-primitives = { workspace = true, features = ["test-utils"] }

@@ -404,11 +404,8 @@ impl InProcessClient {
         extensions.push(Box::new(TxPoolRpcExtension::from_config(txpool_rpc_config)));
 
         // TxPool tracing extension (tracing disabled for client)
-        let txpool_config = TxpoolConfig {
-            tracing_enabled: false,
-            tracing_logs_enabled: false,
-            transaction_event_node_role: None,
-        };
+        let txpool_config =
+            TxpoolConfig { tracing_enabled: false, transaction_event_node_role: None };
         extensions.push(Box::new(TxPoolExtension::new(txpool_config)));
 
         // TxForwarding extension (optional - forwards txs to builder RPC)

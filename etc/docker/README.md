@@ -139,6 +139,13 @@ just devnet logs   # Stream logs from all containers
 just devnet status # Check block numbers and sync status
 ```
 
+In the HA devnet, op-conductor manages all three sequencers, so they boot with
+sequencing stopped. The one-shot `setup-conductor` service adds the two
+followers to the Raft cluster and starts the bootstrap leader's sequencer once at
+genesis, because op-conductor only starts a sequencer from a block already
+committed to Raft. After that, op-conductor starts and stops sequencers as
+leadership changes.
+
 To choose between this devnet and the snapshot devnet, see [docs/guides/DEVNET.md](../../docs/guides/DEVNET.md).
 
 ### Single-Anvil L1 local Nitro proving

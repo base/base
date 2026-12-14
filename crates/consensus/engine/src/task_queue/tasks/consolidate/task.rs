@@ -194,7 +194,7 @@ impl<EngineClient_: EngineClient> ConsolidateTask<EngineClient_> {
                         ..Default::default()
                     });
 
-                    info!(
+                    debug!(
                         target: "engine",
                         hash = %block_info.block_info.hash,
                         number = block_info.block_info.number,
@@ -227,7 +227,7 @@ impl<EngineClient_: EngineClient> ConsolidateTask<EngineClient_> {
                     let fcu_duration = fcu_start.elapsed();
                     let total_duration = global_start.elapsed();
 
-                    info!(
+                    debug!(
                         target: "engine",
                         hash = %block_info.block_info.hash,
                         number = block_info.block_info.number,

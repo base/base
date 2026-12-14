@@ -3,14 +3,10 @@
 use alloc::vec::Vec;
 
 use alloy_primitives::{Address, B256, Bytes, U256};
-use ambassador::Delegate;
 
 use crate::{
     DecodeError,
-    info::{
-        L1BlockInfoBedrockBaseFields,
-        bedrock_base::{L1BlockInfoBedrockBase, ambassador_impl_L1BlockInfoBedrockBaseFields},
-    },
+    info::{L1BlockInfoBedrockBaseFields, bedrock_base::L1BlockInfoBedrockBase},
 };
 /// Represents the fields within a Bedrock L1 block info transaction.
 ///
@@ -28,8 +24,7 @@ use crate::{
 // | 32      | L1FeeOverhead            |
 // | 32      | L1FeeScalar              |
 // +---------+--------------------------+
-#[derive(Debug, Clone, Hash, Eq, PartialEq, Default, Copy, Delegate)]
-#[delegate(L1BlockInfoBedrockBaseFields, target = "base")]
+#[derive(Debug, Clone, Hash, Eq, PartialEq, Default, Copy)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct L1BlockInfoBedrock {
     #[cfg_attr(feature = "serde", serde(flatten))]
@@ -39,6 +34,8 @@ pub struct L1BlockInfoBedrock {
     /// The fee scalar for L1 data. Deprecated in Ecotone.
     pub l1_fee_scalar: U256,
 }
+
+delegate_bedrock_base_fields!(L1BlockInfoBedrock, base);
 
 /// Accessors for fields deprecated after Bedrock.
 pub trait L1BlockInfoBedrockOnlyFields {

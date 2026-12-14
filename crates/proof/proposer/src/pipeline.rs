@@ -3,29 +3,52 @@
 use std::{
     panic::AssertUnwindSafe,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
 };
 
+use base_optimism_rpc::SyncStatus;
 use base_proof_rpc::RollupProvider;
 use futures::FutureExt;
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use crate::{
     Metrics,
     driver::{DriverConfig, RecoveredState},
-    proof_collector::ProofCollector,
+    output_proposer::ProposalOutcome,
+    proof_collector::{CollectorOutcome, ProofCollector},
     proof_dispatcher::ProofDispatcher,
     proof_recovery::{ProofRecovery, ProofRecoveryCache},
 };
 
+/// Consecutive recovery polls disagreeing with the collector's in-memory
+/// cursor before restarting the session from onchain state.
+///
+/// Tolerates brief L1 RPC read lag after local submissions while ensuring L1
+/// reorgs and same-depth parent swaps recover cleanly without leaving the
+/// dispatcher and collector in split-brain state.
+const MAX_UNCONFIRMED_SNAPSHOTS: u64 = 3;
+
+/// A single recovery poll snapshot broadcast from the recovery loop to the
+/// dispatcher and collector loops.
+#[derive(Debug, Clone)]
+pub struct RecoverySnapshot {
+    /// Monotonic per-session sequence number incremented on each published poll.
+    pub seq: u64,
+    /// Latest recovered onchain state.
+    pub recovered: RecoveredState,
+    /// Rollup sync status fetched for this poll.
+    pub sync_status: SyncStatus,
+}
+
 /// The proving pipeline.
 ///
-/// Runs concurrent dispatcher and collector tasks per [`Self::run`] session.
-/// The collector chains ready proofs internally and restarts both tasks only
-/// when it needs fresh onchain state.
+/// Runs a single recovery coordinator together with concurrent dispatcher and
+/// collector tasks per [`Self::run`] session. The collector chains ready proofs
+/// internally and restarts the session only when it needs fresh onchain state.
 pub struct ProvingPipeline<R>
 where
     R: RollupProvider + 'static,
@@ -61,11 +84,12 @@ where
 
     /// Runs the proving pipeline until cancelled.
     ///
-    /// Each session starts a dispatcher task and a collector task. The
-    /// dispatcher can run ahead up to the finalized head, while the collector
-    /// submits ready proofs in order from an internal cursor. Outcomes that
-    /// cannot safely advance that cursor restart both tasks from a fresh
-    /// recovery walk.
+    /// Each session runs one recovery loop that fans out [`RecoverySnapshot`]
+    /// values to concurrent dispatcher and collector tasks. Within a session,
+    /// both cursors move monotonically forward while tolerating brief L1 read
+    /// lag; sustained onchain divergence or terminal submission outcomes restart
+    /// the session cleanly with cancel-aware backoff on panics and restarts
+    /// that made no forward progress.
     pub async fn run(&self, cancel: CancellationToken) {
         info!(
             poll_interval_secs = self.config.poll_interval.as_secs(),
@@ -73,35 +97,82 @@ where
             "Starting proving pipeline"
         );
 
-        loop {
-            let dispatched_through = Arc::new(AtomicU64::new(0));
+        let mut highest_tip: Option<u64> = None;
 
-            // dispatcher_loop intentionally does not return; this branch keeps it
-            // polled while collector_loop remains the session restart signal.
-            // Dropping either loop mid-tick is safe: the next recovery walk
-            // rediscovers any already-broadcast L1 transaction from onchain state.
+        loop {
+            let dispatched_through = AtomicU64::new(0);
+            let session_tip = Mutex::new(None::<u64>);
+            let (recovery_tx, recovery_rx) = watch::channel::<Option<RecoverySnapshot>>(None);
+
+            // recovery_loop and dispatcher_loop intentionally do not return;
+            // collector_loop remains the session restart signal. Dropping any
+            // loop mid-tick is safe: the next recovery walk rediscovers any
+            // already-broadcast L1 transaction from onchain state.
             let session = async {
                 tokio::select! {
                     biased;
                     () = cancel.cancelled() => false,
-                    () = self.dispatcher_loop(Arc::clone(&dispatched_through)) => true,
-                    () = self.collector_loop(&cancel, Arc::clone(&dispatched_through)) => true,
+                    () = self.recovery_loop(recovery_tx, &session_tip) => true,
+                    () = self.dispatcher_loop(recovery_rx.clone(), &dispatched_through) => true,
+                    () = self.collector_loop(
+                        recovery_rx,
+                        &cancel,
+                        &dispatched_through,
+                        &session_tip,
+                    ) => true,
                 }
             };
             // Unwind safety: this assertion is scoped to one pipeline session. Session progress
             // lives in the loop-local caches/cursors above and is discarded on panic; `self` only
             // carries shared clients and static config that are reused after a fresh recovery walk.
-            let restart = AssertUnwindSafe(session).catch_unwind().await.unwrap_or_else(|panic| {
-                let panic = panic
-                    .downcast_ref::<&'static str>()
-                    .copied()
-                    .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
-                    .unwrap_or("unknown panic payload");
-                warn!(panic = %panic, "Pipeline loop panicked, restarting session");
-                true
-            });
+            let outcome = AssertUnwindSafe(session).catch_unwind().await;
+            let curr_tip = session_tip.into_inner().unwrap_or_else(|e| e.into_inner());
+            let prev_tip = highest_tip;
+            if let Some(curr) = curr_tip {
+                highest_tip = Some(highest_tip.map_or(curr, |prev| prev.max(curr)));
+            }
 
-            if !restart {
+            let should_backoff = match outcome {
+                Ok(false) => break,
+                Ok(true) if cancel.is_cancelled() => break,
+                Ok(true) => {
+                    // Allow one immediate restart after the first session observes a tip
+                    // (e.g. a freshly submitted game missed by RPC lag); subsequent restarts
+                    // back off unless the monotonic tip watermark advanced.
+                    let made_progress = match (prev_tip, curr_tip) {
+                        (None, Some(_)) => true,
+                        (Some(prev), Some(curr)) => curr > prev,
+                        (_, None) => false,
+                    };
+                    if !made_progress {
+                        warn!(
+                            backoff_secs = self.config.poll_interval.as_secs(),
+                            "Pipeline restarted without progress, backing off"
+                        );
+                    }
+                    !made_progress
+                }
+                Err(panic) => {
+                    let panic = panic
+                        .downcast_ref::<&'static str>()
+                        .copied()
+                        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+                        .unwrap_or("unknown panic payload");
+                    warn!(
+                        panic = %panic,
+                        backoff_secs = self.config.poll_interval.as_secs(),
+                        "Pipeline loop panicked, backing off before restarting session"
+                    );
+                    true
+                }
+            };
+
+            if should_backoff
+                && cancel
+                    .run_until_cancelled(tokio::time::sleep(self.config.poll_interval))
+                    .await
+                    .is_none()
+            {
                 break;
             }
 
@@ -111,36 +182,28 @@ where
         info!("Proving pipeline stopped");
     }
 
-    async fn dispatcher_loop(&self, dispatched_through: Arc<AtomicU64>) {
+    async fn recovery_loop(
+        &self,
+        tx: watch::Sender<Option<RecoverySnapshot>>,
+        session_tip: &Mutex<Option<u64>>,
+    ) {
         let mut cache: Option<ProofRecoveryCache> = None;
-        let mut cursor_source: Option<RecoveredState> = None;
-        let mut cursor: Option<RecoveredState> = None;
+        let mut seq: u64 = 0;
 
         loop {
-            {
-                let _tick_timer = base_metrics::timed!(Metrics::tick_duration_seconds());
+            let snapshot = {
+                let _tick_timer = base_metrics::timed!(Metrics::recovery_tick_duration_seconds());
+                self.proof_recovery.try_recover_and_plan(&mut cache).await
+            };
+            if let Some((recovered, sync_status)) = snapshot {
+                let finalized_head = sync_status.finalized_l2.number;
+                Metrics::safe_head().set(finalized_head as f64);
+                Metrics::finalized_head().set(finalized_head as f64);
+                Self::record_tip(session_tip, recovered.l2_block_number);
 
-                if let Some((recovered, finalized_head)) =
-                    self.proof_recovery.try_recover_and_plan(&mut cache).await
-                {
-                    Metrics::safe_head().set(finalized_head as f64);
-                    Metrics::finalized_head().set(finalized_head as f64);
-                    Metrics::last_proposed_block().set(recovered.l2_block_number as f64);
-
-                    // Dispatch failures retry from the in-memory cursor. A fresh recovery walk is
-                    // only needed when onchain state changes; try_recover_and_plan returns that as
-                    // a different recovered state, which resets the cursor here.
-                    if cursor_source != Some(recovered) || cursor.is_none() {
-                        cursor_source = Some(recovered);
-                        cursor = Some(recovered);
-                    }
-
-                    let current = cursor
-                        .as_mut()
-                        .expect("dispatcher cursor initialized from recovered state");
-                    self.proof_dispatcher.tick(current, finalized_head).await;
-
-                    dispatched_through.store(current.l2_block_number, Ordering::Relaxed);
+                seq += 1;
+                if tx.send(Some(RecoverySnapshot { seq, recovered, sync_status })).is_err() {
+                    return;
                 }
             }
 
@@ -148,86 +211,270 @@ where
         }
     }
 
-    async fn collector_loop(&self, cancel: &CancellationToken, dispatched_through: Arc<AtomicU64>) {
-        let mut cache: Option<ProofRecoveryCache> = None;
-        let mut cursor_source: Option<RecoveredState> = None;
+    async fn dispatcher_loop(
+        &self,
+        mut rx: watch::Receiver<Option<RecoverySnapshot>>,
+        dispatched_through: &AtomicU64,
+    ) {
         let mut cursor: Option<RecoveredState> = None;
 
         loop {
-            let restart = {
-                let _tick_timer = base_metrics::timed!(Metrics::collector_tick_duration_seconds());
-
-                if let Some((recovered, finalized_head)) =
-                    self.proof_recovery.try_recover_and_plan(&mut cache).await
-                {
-                    Metrics::safe_head().set(finalized_head as f64);
-                    Metrics::finalized_head().set(finalized_head as f64);
-                    Metrics::last_proposed_block().set(recovered.l2_block_number as f64);
-
-                    if cursor_source != Some(recovered) || cursor.is_none() {
-                        cursor_source = Some(recovered);
-                        cursor = Some(recovered);
-                    }
-
-                    let current =
-                        cursor.as_mut().expect("collector cursor initialized from recovered state");
-                    self.proof_collector
-                        .tick(
-                            current,
-                            finalized_head,
-                            dispatched_through.load(Ordering::Relaxed),
-                            cancel,
-                        )
-                        .await
-                } else {
-                    false
-                }
+            if rx.changed().await.is_err() {
+                return;
+            }
+            let Some(snapshot) = rx.borrow_and_update().clone() else {
+                continue;
             };
 
-            if restart {
-                break;
-            }
+            let _tick_timer = base_metrics::timed!(Metrics::tick_duration_seconds());
+            Self::advance_dispatcher_cursor(&mut cursor, snapshot.recovered);
+            let current =
+                cursor.as_mut().expect("dispatcher cursor initialized from recovered state");
+            self.proof_dispatcher.tick(current, &snapshot.sync_status, dispatched_through).await;
+        }
+    }
 
-            tokio::time::sleep(self.config.poll_interval).await;
+    async fn collector_loop(
+        &self,
+        mut rx: watch::Receiver<Option<RecoverySnapshot>>,
+        cancel: &CancellationToken,
+        dispatched_through: &AtomicU64,
+        session_tip: &Mutex<Option<u64>>,
+    ) {
+        let mut cursor: Option<RecoveredState> = None;
+        let mut last_seen_seq: u64 = 0;
+        let mut cursor_advanced_at_seq: u64 = 0;
+        let mut unconfirmed_snapshots: u64 = 0;
+        let mut cursor_is_dry_run = false;
+        let mut backed_off = false;
+
+        loop {
+            if backed_off {
+                backed_off = false;
+                if rx.has_changed().is_err() {
+                    return;
+                }
+            } else if rx.changed().await.is_err() {
+                return;
+            }
+            let Some(snapshot) = rx.borrow_and_update().clone() else {
+                continue;
+            };
+
+            let new_snapshots =
+                snapshot.seq.saturating_sub(last_seen_seq.max(cursor_advanced_at_seq));
+            last_seen_seq = snapshot.seq;
+            let finalized_head = snapshot.sync_status.finalized_l2.number;
+
+            let outcome = {
+                let _tick_timer = base_metrics::timed!(Metrics::collector_tick_duration_seconds());
+
+                if !Self::reconcile_collector_cursor(
+                    &mut cursor,
+                    &mut cursor_is_dry_run,
+                    &mut unconfirmed_snapshots,
+                    snapshot.recovered,
+                    new_snapshots,
+                ) {
+                    return;
+                }
+                let current =
+                    cursor.as_mut().expect("collector cursor initialized from recovered state");
+                let before_block = current.l2_block_number;
+
+                let tick = self
+                    .proof_collector
+                    .tick(
+                        current,
+                        finalized_head,
+                        dispatched_through.load(Ordering::Acquire),
+                        cancel,
+                    )
+                    .await;
+
+                if let Some(proposal_outcome) = tick.last_proposal {
+                    cursor_is_dry_run = proposal_outcome == ProposalOutcome::DryRun;
+                }
+
+                if current.l2_block_number > before_block {
+                    Self::record_tip(session_tip, current.l2_block_number);
+                    // Snapshots published before or during our submission cannot confirm
+                    // the game we just submitted, so only count later polls toward divergence.
+                    cursor_advanced_at_seq =
+                        rx.borrow().as_ref().map_or(snapshot.seq, |latest| latest.seq);
+                    unconfirmed_snapshots = 0;
+                }
+
+                tick.outcome
+            };
+
+            match outcome {
+                CollectorOutcome::Restart => return,
+                CollectorOutcome::Backoff => {
+                    tokio::time::sleep(self.config.poll_interval).await;
+                    backed_off = true;
+                }
+                CollectorOutcome::Idle => {}
+            }
+        }
+    }
+
+    fn record_tip(session_tip: &Mutex<Option<u64>>, block: u64) {
+        let mut guard = session_tip.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(guard.map_or(block, |prev| prev.max(block)));
+    }
+
+    const fn advance_dispatcher_cursor(
+        cursor: &mut Option<RecoveredState>,
+        recovered: RecoveredState,
+    ) {
+        match cursor.as_mut() {
+            Some(current) if recovered.l2_block_number > current.l2_block_number => {
+                *current = recovered;
+            }
+            Some(_) => {}
+            None => {
+                *cursor = Some(recovered);
+            }
+        }
+    }
+
+    /// Reconciles the collector's in-memory cursor against the latest recovery snapshot.
+    ///
+    /// For onchain-submitted cursors, returns `false` once onchain recovery has disagreed with
+    /// the cursor across [`MAX_UNCONFIRMED_SNAPSHOTS`] polls, signaling the session to restart so
+    /// recovery, dispatcher, and collector reset together without split-brain state. When the
+    /// cursor was advanced in dry-run mode, no L1 games were submitted, so lagging snapshots
+    /// never trigger a restart, onchain catch-up at the same block and output root refreshes
+    /// `parent_address`, and a same-block output root mismatch restarts the session.
+    fn reconcile_collector_cursor(
+        cursor: &mut Option<RecoveredState>,
+        cursor_is_dry_run: &mut bool,
+        unconfirmed_snapshots: &mut u64,
+        recovered: RecoveredState,
+        new_snapshots: u64,
+    ) -> bool {
+        match cursor.as_mut() {
+            None => {
+                *cursor = Some(recovered);
+                *cursor_is_dry_run = false;
+                *unconfirmed_snapshots = 0;
+                Metrics::last_proposed_block().set(recovered.l2_block_number as f64);
+                true
+            }
+            Some(current) if recovered.l2_block_number > current.l2_block_number => {
+                *current = recovered;
+                *cursor_is_dry_run = false;
+                *unconfirmed_snapshots = 0;
+                Metrics::last_proposed_block().set(recovered.l2_block_number as f64);
+                true
+            }
+            Some(current) if *current == recovered => {
+                if *cursor_is_dry_run {
+                    Metrics::last_proposed_block().set(recovered.l2_block_number as f64);
+                }
+                *cursor_is_dry_run = false;
+                *unconfirmed_snapshots = 0;
+                true
+            }
+            Some(current) if *cursor_is_dry_run => {
+                if recovered.l2_block_number == current.l2_block_number {
+                    if recovered.output_root != current.output_root {
+                        warn!(
+                            cursor_block = current.l2_block_number,
+                            cursor_root = ?current.output_root,
+                            recovered_root = ?recovered.output_root,
+                            "Dry-run collector cursor disagrees with recovered output root at same block, restarting session"
+                        );
+                        return false;
+                    }
+                    *current = recovered;
+                    *cursor_is_dry_run = false;
+                    Metrics::last_proposed_block().set(recovered.l2_block_number as f64);
+                }
+                *unconfirmed_snapshots = 0;
+                true
+            }
+            Some(current) if new_snapshots > 0 => {
+                *unconfirmed_snapshots = unconfirmed_snapshots.saturating_add(new_snapshots);
+                if *unconfirmed_snapshots >= MAX_UNCONFIRMED_SNAPSHOTS {
+                    warn!(
+                        cursor_block = current.l2_block_number,
+                        cursor_parent = %current.parent_address,
+                        recovered_block = recovered.l2_block_number,
+                        recovered_parent = %recovered.parent_address,
+                        unconfirmed_snapshots = *unconfirmed_snapshots,
+                        "Collector cursor unconfirmed by recovery across consecutive polls, restarting session"
+                    );
+                    return false;
+                }
+                true
+            }
+            Some(_) => true,
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    //! Pipeline coordination tests.
+    //!
+    //! The stateful fakes below (`CountingRollupClient`, `GatedProofRequester`,
+    //! `DynamicFactory`, `RecordingOutputProposer`) are hand-rolled rather than
+    //! `mockall::automock` because tests mutate L1 visibility, proof readiness,
+    //! and factory game state concurrently while `ProvingPipeline::run` is in flight.
+
     use std::{
         collections::HashMap,
         sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
+            Arc, Mutex,
+            atomic::{AtomicU64, AtomicUsize, Ordering},
         },
         time::Duration,
     };
 
-    use alloy_primitives::{Address, B256};
+    use alloy_primitives::{Address, B256, Bytes, U256};
     use async_trait::async_trait;
-    use base_proof_contracts::{AnchorStateRegistryClient, DisputeGameFactoryClient};
+    use base_common_genesis::RollupConfig;
+    use base_optimism_rpc::OutputAtBlock;
+    use base_proof_contracts::{
+        AnchorStateRegistryClient, ContractError, DisputeGameFactoryClient, GameAtIndex,
+        game_lookup_key,
+    };
+    use base_proof_primitives::Proposal;
+    use base_proof_rpc::{RollupProvider, RpcResult};
+    use base_proof_submission::ProofSubmissionError;
     use base_prover_service_client::{ProofRequesterProvider, ProverServiceClientError};
     use base_prover_service_protocol::{
         DeleteProofRequest, DeleteProofsByTeeSignerRequest, GetProofRequest, GetProofResponse,
-        ListProofsRequest, ListProofsResponse, ProveBlockRangeRequest, ProveBlockRangeResponse,
+        ListProofsRequest, ListProofsResponse, ProofRequestKind, ProofStatus,
+        ProveBlockRangeRequest, ProveBlockRangeResponse,
     };
+    #[cfg(feature = "metrics")]
+    use metrics_util::{
+        MetricKind,
+        debugging::{DebugValue, DebuggingRecorder},
+    };
+    use tokio::task::JoinHandle;
     use tokio_util::sync::CancellationToken;
 
     use super::*;
     use crate::{
-        OutputProposer, ProofRecoveryConfig, ProofSubmitter,
+        DryRunProposer, OutputProposer, ProofRecoveryConfig, ProofSubmitter, ProposerError,
         test_utils::{
             MockAggregateVerifier, MockAnchorStateRegistry, MockDisputeGameFactory, MockL1, MockL2,
-            MockOutputProposer, MockRollupClient, test_anchor_root, test_fixed_interval_resolver,
-            test_sync_status,
+            MockOutputProposer, MockProofRequester, MockRollupClient, TEST_IMPL_ADDRESS,
+            test_anchor_root, test_fixed_interval_resolver, test_sync_status,
         },
     };
+
+    const BLOCK_INTERVAL: u64 = 100;
 
     #[derive(Debug, Default)]
     struct RejectingProofRequester {
         prove_count: AtomicUsize,
         panic_on_first_prove: bool,
+        panic_always: bool,
     }
 
     #[async_trait]
@@ -237,7 +484,7 @@ mod tests {
             _request: ProveBlockRangeRequest,
         ) -> Result<ProveBlockRangeResponse, ProverServiceClientError> {
             let prove_count = self.prove_count.fetch_add(1, Ordering::SeqCst);
-            if self.panic_on_first_prove && prove_count == 0 {
+            if self.panic_always || (self.panic_on_first_prove && prove_count == 0) {
                 panic!("simulated dispatch panic");
             }
             Err(ProverServiceClientError::Timeout("simulated dispatch failure".into()))
@@ -272,33 +519,316 @@ mod tests {
         }
     }
 
-    fn test_pipeline(requester: Arc<RejectingProofRequester>) -> ProvingPipeline<MockRollupClient> {
-        let proof_requester: Arc<dyn ProofRequesterProvider> =
-            Arc::<RejectingProofRequester>::clone(&requester);
+    #[derive(Debug)]
+    struct CountingRollupClient {
+        inner: MockRollupClient,
+        sync_status_calls: AtomicUsize,
+    }
+
+    impl CountingRollupClient {
+        fn new(finalized_head: u64) -> Self {
+            Self {
+                inner: MockRollupClient {
+                    sync_status: test_sync_status(finalized_head, B256::ZERO),
+                    output_roots: HashMap::new(),
+                    max_safe_block: None,
+                },
+                sync_status_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl RollupProvider for CountingRollupClient {
+        async fn rollup_config(&self) -> RpcResult<RollupConfig> {
+            self.inner.rollup_config().await
+        }
+        async fn sync_status(&self) -> RpcResult<SyncStatus> {
+            self.sync_status_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.sync_status().await
+        }
+        async fn output_at_block(&self, block_number: u64) -> RpcResult<OutputAtBlock> {
+            self.inner.output_at_block(block_number).await
+        }
+        async fn fresh_output_at_block(&self, block_number: u64) -> RpcResult<OutputAtBlock> {
+            self.inner.fresh_output_at_block(block_number).await
+        }
+    }
+
+    #[derive(Debug)]
+    struct GatedProofRequester {
+        inner: MockProofRequester,
+        prove_calls: AtomicUsize,
+        dispatched_blocks: Mutex<Vec<u64>>,
+        ready_through: AtomicU64,
+    }
+
+    impl GatedProofRequester {
+        fn new(ready_through: u64) -> Self {
+            Self {
+                inner: MockProofRequester::default(),
+                prove_calls: AtomicUsize::new(0),
+                dispatched_blocks: Mutex::new(Vec::new()),
+                ready_through: AtomicU64::new(ready_through),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl ProofRequesterProvider for GatedProofRequester {
+        async fn prove_block_range(
+            &self,
+            request: ProveBlockRangeRequest,
+        ) -> Result<ProveBlockRangeResponse, ProverServiceClientError> {
+            self.prove_calls.fetch_add(1, Ordering::SeqCst);
+            if let ProofRequestKind::Tee(tee) = &request.proof.request {
+                self.dispatched_blocks.lock().unwrap().push(tee.proof.claimed_l2_block_number);
+            }
+            self.inner.prove_block_range(request).await
+        }
+
+        async fn get_proof(
+            &self,
+            request: GetProofRequest,
+        ) -> Result<GetProofResponse, ProverServiceClientError> {
+            let response = self.inner.get_proof(request.clone()).await?;
+            let ready_through = self.ready_through.load(Ordering::SeqCst);
+            let block =
+                self.inner.requests.lock().unwrap().get(&request.session_id).and_then(|req| {
+                    match &req.proof.request {
+                        ProofRequestKind::Tee(tee) => Some(tee.proof.claimed_l2_block_number),
+                        _ => None,
+                    }
+                });
+            if let Some(block) = block
+                && block > ready_through
+            {
+                return Ok(GetProofResponse {
+                    status: ProofStatus::Running,
+                    error_message: None,
+                    result: None,
+                });
+            }
+            Ok(response)
+        }
+
+        async fn delete_proof_request(
+            &self,
+            request: DeleteProofRequest,
+        ) -> Result<(), ProverServiceClientError> {
+            self.inner.delete_proof_request(request).await
+        }
+
+        async fn delete_proofs_by_tee_signer(
+            &self,
+            request: DeleteProofsByTeeSignerRequest,
+        ) -> Result<u64, ProverServiceClientError> {
+            self.inner.delete_proofs_by_tee_signer(request).await
+        }
+
+        async fn list_proofs(
+            &self,
+            request: ListProofsRequest,
+        ) -> Result<ListProofsResponse, ProverServiceClientError> {
+            self.inner.list_proofs(request).await
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct DynamicFactoryState {
+        games: Vec<((u32, B256, Bytes), Address)>,
+    }
+
+    impl DynamicFactoryState {
+        fn insert_game(&mut self, starting_block: u64, parent_address: Address) -> Address {
+            let target_block = starting_block + BLOCK_INTERVAL;
+            let root = B256::repeat_byte(target_block as u8);
+            let key = game_lookup_key(
+                starting_block,
+                parent_address,
+                BLOCK_INTERVAL,
+                BLOCK_INTERVAL,
+                &[root],
+            )
+            .expect("valid game lookup key");
+            let addr = Address::with_last_byte((self.games.len() as u8) + 1);
+            self.games.push(((0, key.root_claim, key.extra_data), addr));
+            addr
+        }
+    }
+
+    #[derive(Debug)]
+    struct DynamicFactory {
+        state: Arc<Mutex<DynamicFactoryState>>,
+        visible_limit: Option<Arc<AtomicUsize>>,
+    }
+
+    impl DynamicFactory {
+        fn new(state: Arc<Mutex<DynamicFactoryState>>) -> Arc<Self> {
+            Arc::new(Self { state, visible_limit: None })
+        }
+
+        fn lagging_view(
+            state: Arc<Mutex<DynamicFactoryState>>,
+            visible_limit: Arc<AtomicUsize>,
+        ) -> Arc<Self> {
+            Arc::new(Self { state, visible_limit: Some(visible_limit) })
+        }
+
+        fn visible_len(&self, total: usize) -> usize {
+            self.visible_limit
+                .as_ref()
+                .map_or(total, |limit| total.min(limit.load(Ordering::SeqCst)))
+        }
+    }
+
+    #[async_trait]
+    impl DisputeGameFactoryClient for DynamicFactory {
+        async fn game_count(&self) -> Result<u64, ContractError> {
+            let total = self.state.lock().unwrap().games.len();
+            Ok(self.visible_len(total) as u64)
+        }
+        async fn game_at_index(&self, _: u64) -> Result<GameAtIndex, ContractError> {
+            unimplemented!("unused in pipeline tests")
+        }
+        async fn init_bonds(&self, _: u32) -> Result<U256, ContractError> {
+            Ok(U256::ZERO)
+        }
+        async fn game_impls(&self, _: u32) -> Result<Address, ContractError> {
+            Ok(TEST_IMPL_ADDRESS)
+        }
+        async fn games(
+            &self,
+            game_type: u32,
+            root_claim: B256,
+            extra_data: Bytes,
+        ) -> Result<Address, ContractError> {
+            let guard = self.state.lock().unwrap();
+            let visible = self.visible_len(guard.games.len());
+            let key = (game_type, root_claim, extra_data);
+            Ok(guard.games[..visible]
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map_or(Address::ZERO, |(_, addr)| *addr))
+        }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum ProposalFault {
+        None,
+        AlwaysFail,
+        SlowAlwaysFail(Duration),
+        ValidateParentContract,
+        ValidateParentInvalidGame,
+    }
+
+    #[derive(Debug)]
+    struct RecordingOutputProposer {
+        factory_state: Arc<Mutex<DynamicFactoryState>>,
+        submitted: Mutex<Vec<(u64, Address)>>,
+        attempts: AtomicUsize,
+        attempted_blocks: Mutex<Vec<u64>>,
+        fault: ProposalFault,
+    }
+
+    impl RecordingOutputProposer {
+        fn new(factory_state: Arc<Mutex<DynamicFactoryState>>, fault: ProposalFault) -> Self {
+            Self {
+                factory_state,
+                submitted: Mutex::new(Vec::new()),
+                attempts: AtomicUsize::new(0),
+                attempted_blocks: Mutex::new(Vec::new()),
+                fault,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl OutputProposer for RecordingOutputProposer {
+        async fn propose_output(
+            &self,
+            proposal: &Proposal,
+            parent_address: Address,
+            intermediate_roots: &[B256],
+        ) -> Result<ProposalOutcome, ProposerError> {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            self.attempted_blocks.lock().unwrap().push(proposal.l2_block_number);
+            match self.fault {
+                ProposalFault::AlwaysFail => {
+                    return Err(ProposerError::Contract("insufficient funds".into()));
+                }
+                ProposalFault::SlowAlwaysFail(delay) => {
+                    tokio::time::sleep(delay).await;
+                    return Err(ProposerError::Contract("slow revert".into()));
+                }
+                _ => {}
+            }
+            let mut guard = self.factory_state.lock().unwrap();
+            let missing_parent = parent_address != Address::ZERO
+                && !guard.games.iter().any(|(_, addr)| *addr == parent_address);
+            if missing_parent {
+                match self.fault {
+                    ProposalFault::ValidateParentContract => {
+                        return Err(ProposerError::Contract(format!(
+                            "parent game {parent_address} missing onchain"
+                        )));
+                    }
+                    ProposalFault::ValidateParentInvalidGame => {
+                        return Err(ProposerError::Submission(
+                            ProofSubmissionError::InvalidParentGame,
+                        ));
+                    }
+                    ProposalFault::None
+                    | ProposalFault::AlwaysFail
+                    | ProposalFault::SlowAlwaysFail(_) => {}
+                }
+            }
+            self.submitted.lock().unwrap().push((proposal.l2_block_number, parent_address));
+            let starting_block = proposal.l2_block_number - BLOCK_INTERVAL;
+            let key = game_lookup_key(
+                starting_block,
+                parent_address,
+                BLOCK_INTERVAL,
+                BLOCK_INTERVAL,
+                intermediate_roots,
+            )
+            .expect("valid game lookup key");
+            let game_addr = Address::with_last_byte((guard.games.len() as u8) + 1);
+            guard.games.push(((0, key.root_claim, key.extra_data), game_addr));
+            Ok(ProposalOutcome::Submitted)
+        }
+
+        async fn verify_proposal_proof(
+            &self,
+            _game_address: Address,
+            _proposal: &Proposal,
+        ) -> Result<ProposalOutcome, ProposerError> {
+            Ok(ProposalOutcome::Submitted)
+        }
+    }
+
+    fn build_pipeline<R: RollupProvider + 'static>(
+        config: DriverConfig,
+        proof_requester: Arc<dyn ProofRequesterProvider>,
+        rollup: Arc<R>,
+        recovery_factory: Arc<dyn DisputeGameFactoryClient>,
+        submitter_factory: Arc<dyn DisputeGameFactoryClient>,
+        output_proposer: Arc<dyn OutputProposer>,
+    ) -> ProvingPipeline<R> {
         let l1 = Arc::new(MockL1::new(1000));
         let l2 = Arc::new(MockL2);
-        let rollup = Arc::new(MockRollupClient {
-            sync_status: test_sync_status(200, B256::ZERO),
-            output_roots: HashMap::new(),
-            max_safe_block: None,
-        });
         let anchor_registry: Arc<dyn AnchorStateRegistryClient> =
             Arc::new(MockAnchorStateRegistry {
                 anchor_root: test_anchor_root(0),
                 anchor_game: Address::ZERO,
             });
-        let factory: Arc<dyn DisputeGameFactoryClient> =
-            Arc::new(MockDisputeGameFactory::default());
         let verifier = Arc::new(MockAggregateVerifier::default());
-        let output_proposer: Arc<dyn OutputProposer> = Arc::new(MockOutputProposer::default());
-        let config =
-            DriverConfig { poll_interval: Duration::from_millis(10), ..Default::default() };
-        let intervals = test_fixed_interval_resolver(100, 100);
+        let intervals = test_fixed_interval_resolver(BLOCK_INTERVAL, BLOCK_INTERVAL);
         let proof_dispatcher = ProofDispatcher::new(
             Arc::clone(&proof_requester),
             Arc::<MockL1>::clone(&l1),
             l2,
-            Arc::<MockRollupClient>::clone(&rollup),
+            Arc::<R>::clone(&rollup),
             Arc::clone(&intervals),
             config.proposer_address,
         );
@@ -308,43 +838,139 @@ mod tests {
                 anchor_state_registry_address: config.anchor_state_registry_address,
                 scan_concurrency: config.recovery_scan_concurrency,
             },
-            Arc::<MockRollupClient>::clone(&rollup),
+            Arc::<R>::clone(&rollup),
             anchor_registry,
-            factory,
+            recovery_factory,
             Arc::clone(&intervals),
         ));
         let proof_submitter = ProofSubmitter::new(
             output_proposer,
-            Arc::<MockRollupClient>::clone(&rollup),
-            Arc::new(MockDisputeGameFactory::default()),
+            Arc::<R>::clone(&rollup),
+            submitter_factory,
             verifier,
             Arc::clone(&intervals),
             &config,
         );
         let proof_collector = ProofCollector::new(
-            Arc::clone(&proof_requester),
-            Arc::clone(&rollup),
+            proof_requester,
+            rollup,
             proof_submitter,
             intervals,
             config.submit_timeout,
+            config.proposer_address,
         );
         ProvingPipeline::new(config, proof_dispatcher, proof_recovery, proof_collector)
+    }
+
+    /// Running pipeline fixture with handles to mutate onchain/prover state in flight.
+    struct RunningHarness {
+        requester: Arc<GatedProofRequester>,
+        rollup: Arc<CountingRollupClient>,
+        factory_state: Arc<Mutex<DynamicFactoryState>>,
+        proposer: Arc<RecordingOutputProposer>,
+        recovery_visible: Option<Arc<AtomicUsize>>,
+        submitter_visible: Option<Arc<AtomicUsize>>,
+        cancel: CancellationToken,
+        handle: JoinHandle<()>,
+    }
+
+    impl RunningHarness {
+        fn start(
+            finalized_head: u64,
+            ready_through: u64,
+            poll_interval: Duration,
+            fault: ProposalFault,
+            lagging_recovery: Option<usize>,
+            lagging_submitter: Option<usize>,
+            seed_games: impl FnOnce(&mut DynamicFactoryState),
+        ) -> Self {
+            let requester = Arc::new(GatedProofRequester::new(ready_through));
+            let rollup = Arc::new(CountingRollupClient::new(finalized_head));
+            let factory_state = Arc::new(Mutex::new(DynamicFactoryState::default()));
+            seed_games(&mut factory_state.lock().unwrap());
+
+            let recovery_visible = lagging_recovery.map(|n| Arc::new(AtomicUsize::new(n)));
+            let recovery_factory: Arc<dyn DisputeGameFactoryClient> =
+                recovery_visible.as_ref().map_or_else(
+                    || DynamicFactory::new(Arc::clone(&factory_state)),
+                    |limit| {
+                        DynamicFactory::lagging_view(Arc::clone(&factory_state), Arc::clone(limit))
+                    },
+                );
+            let submitter_visible = lagging_submitter.map(|n| Arc::new(AtomicUsize::new(n)));
+            let submitter_factory: Arc<dyn DisputeGameFactoryClient> =
+                submitter_visible.as_ref().map_or_else(
+                    || DynamicFactory::new(Arc::clone(&factory_state)),
+                    |limit| {
+                        DynamicFactory::lagging_view(Arc::clone(&factory_state), Arc::clone(limit))
+                    },
+                );
+            let proposer =
+                Arc::new(RecordingOutputProposer::new(Arc::clone(&factory_state), fault));
+            let pipeline = build_pipeline(
+                DriverConfig { poll_interval, ..Default::default() },
+                Arc::clone(&requester) as Arc<dyn ProofRequesterProvider>,
+                Arc::clone(&rollup),
+                recovery_factory,
+                submitter_factory,
+                Arc::clone(&proposer) as Arc<dyn OutputProposer>,
+            );
+            let cancel = CancellationToken::new();
+            let run_cancel = cancel.clone();
+            let handle = tokio::spawn(async move { pipeline.run(run_cancel).await });
+            Self {
+                requester,
+                rollup,
+                factory_state,
+                proposer,
+                recovery_visible,
+                submitter_visible,
+                cancel,
+                handle,
+            }
+        }
+
+        fn submitted(&self) -> Vec<(u64, Address)> {
+            self.proposer.submitted.lock().unwrap().clone()
+        }
+
+        async fn stop(self) {
+            self.cancel.cancel();
+            self.handle.await.unwrap();
+        }
+    }
+
+    fn test_pipeline(requester: Arc<RejectingProofRequester>) -> ProvingPipeline<MockRollupClient> {
+        let config =
+            DriverConfig { poll_interval: Duration::from_millis(10), ..Default::default() };
+        let rollup = Arc::new(MockRollupClient {
+            sync_status: test_sync_status(200, B256::ZERO),
+            output_roots: HashMap::new(),
+            max_safe_block: None,
+        });
+        build_pipeline(
+            config,
+            requester,
+            rollup,
+            Arc::new(MockDisputeGameFactory::default()),
+            Arc::new(MockDisputeGameFactory::default()),
+            Arc::new(MockOutputProposer::default()),
+        )
     }
 
     #[tokio::test]
     async fn dispatcher_failure_keeps_dispatcher_loop_running() {
         let requester = Arc::new(RejectingProofRequester::default());
         let pipeline = test_pipeline(Arc::clone(&requester));
+        let cancel = CancellationToken::new();
 
         assert!(
-            tokio::time::timeout(
-                Duration::from_millis(100),
-                pipeline.dispatcher_loop(Arc::new(AtomicU64::new(0)))
-            )
-            .await
-            .is_err(),
-            "dispatcher failures should not end the dispatcher loop"
+            tokio::time::timeout(Duration::from_millis(100), pipeline.run(cancel.clone()))
+                .await
+                .is_err(),
+            "dispatcher failures should not end the pipeline"
         );
+        cancel.cancel();
         assert!(
             requester.prove_count.load(Ordering::SeqCst) > 1,
             "dispatcher should keep retrying after failures"
@@ -373,5 +999,501 @@ mod tests {
         tokio::time::timeout(Duration::from_millis(100), &mut run)
             .await
             .expect("pipeline should stop after cancellation");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn happy_path_pipelining_dispatches_once_per_target_without_redispatch() {
+        let h = RunningHarness::start(
+            400,
+            0,
+            Duration::from_secs(5),
+            ProposalFault::None,
+            None,
+            None,
+            |_| {},
+        );
+
+        // Tick 0: recovery runs once, dispatcher dispatches all 4 targets ahead.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(*h.requester.dispatched_blocks.lock().unwrap(), vec![100, 200, 300, 400]);
+        assert_eq!(h.requester.prove_calls.load(Ordering::SeqCst), 4);
+        assert_eq!(h.rollup.sync_status_calls.load(Ordering::SeqCst), 1);
+        assert!(h.submitted().is_empty());
+
+        // Release block 100 proof: collector lands game 100 without dispatcher re-dispatching.
+        h.requester.ready_through.store(100, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(h.submitted(), vec![(100, Address::ZERO)]);
+
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(h.requester.prove_calls.load(Ordering::SeqCst), 4);
+
+        // Release remaining proofs: collector chains 200 -> 300 -> 400.
+        h.requester.ready_through.store(400, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(
+            h.submitted(),
+            vec![
+                (100, Address::ZERO),
+                (200, Address::with_last_byte(1)),
+                (300, Address::with_last_byte(2)),
+                (400, Address::with_last_byte(3)),
+            ]
+        );
+        assert_eq!(h.requester.prove_calls.load(Ordering::SeqCst), 4);
+        h.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn persistent_submit_failure_backs_off_without_redispatching() {
+        let h = RunningHarness::start(
+            100,
+            100,
+            Duration::from_secs(10),
+            ProposalFault::AlwaysFail,
+            None,
+            None,
+            |_| {},
+        );
+
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(h.proposer.attempts.load(Ordering::SeqCst), 1);
+
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        assert_eq!(h.proposer.attempts.load(Ordering::SeqCst), 1);
+
+        for expected in 2..=5 {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            assert_eq!(h.proposer.attempts.load(Ordering::SeqCst), expected);
+        }
+        assert_eq!(h.requester.prove_calls.load(Ordering::SeqCst), 1);
+        h.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn panic_recovery_respects_poll_interval() {
+        let requester =
+            Arc::new(RejectingProofRequester { panic_always: true, ..Default::default() });
+        let pipeline = build_pipeline(
+            DriverConfig { poll_interval: Duration::from_secs(10), ..Default::default() },
+            Arc::clone(&requester) as Arc<dyn ProofRequesterProvider>,
+            Arc::new(CountingRollupClient::new(200)),
+            Arc::new(MockDisputeGameFactory::default()),
+            Arc::new(MockDisputeGameFactory::default()),
+            Arc::new(MockOutputProposer::default()),
+        );
+        let cancel = CancellationToken::new();
+        let handle = tokio::spawn({
+            let cancel = cancel.clone();
+            async move { pipeline.run(cancel).await }
+        });
+
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(requester.prove_count.load(Ordering::SeqCst), 1);
+
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        assert_eq!(requester.prove_count.load(Ordering::SeqCst), 1);
+
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(requester.prove_count.load(Ordering::SeqCst), 2);
+
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_millis(50), handle)
+            .await
+            .expect("pipeline should exit immediately on cancel during panic backoff")
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn consecutive_stalled_restarts_respect_poll_interval() {
+        let output_proposer = Arc::new(MockOutputProposer::default());
+        let pipeline = build_pipeline(
+            DriverConfig { poll_interval: Duration::from_secs(10), ..Default::default() },
+            Arc::new(MockProofRequester::default()),
+            Arc::new(CountingRollupClient::new(100)),
+            Arc::new(MockDisputeGameFactory::default()),
+            Arc::new(MockDisputeGameFactory::default()),
+            Arc::clone(&output_proposer) as Arc<dyn OutputProposer>,
+        );
+        let cancel = CancellationToken::new();
+        let handle = tokio::spawn({
+            let cancel = cancel.clone();
+            async move { pipeline.run(cancel).await }
+        });
+
+        // Session 1 restarts once immediately; session 2 stalls and enters poll_interval backoff.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(*output_proposer.created.lock().unwrap(), 2);
+
+        tokio::time::sleep(Duration::from_secs(7)).await;
+        assert_eq!(*output_proposer.created.lock().unwrap(), 2);
+
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(*output_proposer.created.lock().unwrap(), 3);
+
+        cancel.cancel();
+        handle.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_restart_after_advance_and_flickering_rpc_respect_backoff() {
+        let h = RunningHarness::start(
+            200,
+            200,
+            Duration::from_secs(10),
+            ProposalFault::None,
+            Some(1),
+            Some(1),
+            |_| {},
+        );
+
+        // Session 1 advances 0 -> 100, stalls on 200, restarts immediately; session 2 stalls on
+        // 200 and backs off (highest_tip = Some(100)).
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(h.proposer.attempts.load(Ordering::SeqCst), 3);
+
+        tokio::time::sleep(Duration::from_secs(7)).await;
+        assert_eq!(h.proposer.attempts.load(Ordering::SeqCst), 3);
+
+        // Flicker recovery down to 0 during backoff, then back up to 1: tip returning 0 -> 100
+        // (<= highest_tip 100) must still back off rather than resetting the watermark.
+        h.recovery_visible.as_ref().unwrap().store(0, Ordering::SeqCst);
+        h.submitter_visible.as_ref().unwrap().store(0, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(h.proposer.attempts.load(Ordering::SeqCst), 4);
+
+        h.recovery_visible.as_ref().unwrap().store(1, Ordering::SeqCst);
+        h.submitter_visible.as_ref().unwrap().store(1, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert_eq!(h.proposer.attempts.load(Ordering::SeqCst), 5);
+        tokio::time::sleep(Duration::from_secs(7)).await;
+        assert_eq!(h.proposer.attempts.load(Ordering::SeqCst), 5);
+
+        h.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lagging_l1_read_does_not_regress_collector_cursor() {
+        let h = RunningHarness::start(
+            400,
+            200,
+            Duration::from_secs(5),
+            ProposalFault::None,
+            Some(0),
+            None,
+            |_| {},
+        );
+
+        // Tick 0: collector chains 100 and 200 in memory.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(h.submitted(), vec![(100, Address::ZERO), (200, Address::with_last_byte(1))]);
+
+        // Recovery lags at game 100 for 2 polls (< MAX_UNCONFIRMED_SNAPSHOTS): cursor holds 200.
+        h.recovery_visible.as_ref().unwrap().store(1, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(h.submitted(), vec![(100, Address::ZERO), (200, Address::with_last_byte(1))]);
+
+        // Release 300 and 400 while recovery still lags: collector chains cleanly from 200.
+        h.requester.ready_through.store(400, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(
+            h.submitted(),
+            vec![
+                (100, Address::ZERO),
+                (200, Address::with_last_byte(1)),
+                (300, Address::with_last_byte(2)),
+                (400, Address::with_last_byte(3)),
+            ]
+        );
+        h.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn l1_reorg_dropping_external_tip_game_restarts_and_dispatches() {
+        // Session starts caught up at block 100 (e.g. submitted by another proposer), so
+        // dispatcher initializes at 100 with dispatched_through == 0 and prover has no proof 100.
+        let h = RunningHarness::start(
+            100,
+            100,
+            Duration::from_secs(5),
+            ProposalFault::None,
+            None,
+            None,
+            |state| {
+                state.insert_game(0, Address::ZERO);
+            },
+        );
+
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert_eq!(h.requester.prove_calls.load(Ordering::SeqCst), 0);
+        assert!(h.submitted().is_empty());
+
+        // L1 reorg drops game 100 while finalized_head stays at 100. After 3 unconfirmed polls,
+        // the session restarts so dispatcher resets to 0, dispatches 100, and collector submits it.
+        h.factory_state.lock().unwrap().games.clear();
+        tokio::time::sleep(Duration::from_secs(16)).await;
+        assert_eq!(h.requester.prove_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(h.submitted(), vec![(100, Address::ZERO)]);
+        h.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn l1_reorg_restarts_session_and_chains_subsequent_proofs() {
+        let h = RunningHarness::start(
+            200,
+            100,
+            Duration::from_secs(5),
+            ProposalFault::ValidateParentContract,
+            None,
+            None,
+            |_| {},
+        );
+
+        // Tick 0 submits 100; Tick 1 populates ProofRecoveryCache at block 100.
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert_eq!(h.submitted(), vec![(100, Address::ZERO)]);
+
+        // Drop game 100 on L1 while proof 200 is still running.
+        h.factory_state.lock().unwrap().games.clear();
+
+        // After 3 unconfirmed polls, session restarts cleanly and re-submits block 100.
+        tokio::time::sleep(Duration::from_secs(16)).await;
+        assert_eq!(h.submitted(), vec![(100, Address::ZERO), (100, Address::ZERO)]);
+
+        // Block 200 finishes proving and chains against the re-submitted game 100.
+        h.requester.ready_through.store(200, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(
+            h.submitted(),
+            vec![(100, Address::ZERO), (100, Address::ZERO), (200, Address::with_last_byte(1))]
+        );
+        h.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn same_depth_parent_swap_recovers_post_cache() {
+        let h = RunningHarness::start(
+            200,
+            100,
+            Duration::from_secs(5),
+            ProposalFault::ValidateParentContract,
+            None,
+            None,
+            |_| {},
+        );
+
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert_eq!(h.submitted(), vec![(100, Address::ZERO)]);
+
+        // Same-depth reorg replaces game 100 with 0x99 while keeping game_count == 1.
+        let replacement_parent = Address::with_last_byte(0x99);
+        h.factory_state.lock().unwrap().games[0].1 = replacement_parent;
+
+        // After 3 unconfirmed polls, session restarts from 0x99 and block 200 chains onto 0x99.
+        tokio::time::sleep(Duration::from_secs(16)).await;
+        h.requester.ready_through.store(200, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(h.submitted(), vec![(100, Address::ZERO), (200, replacement_parent)]);
+        h.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn invalid_parent_game_discards_proof_and_recovers_after_parent_swap() {
+        let h = RunningHarness::start(
+            200,
+            100,
+            Duration::from_secs(5),
+            ProposalFault::ValidateParentInvalidGame,
+            None,
+            None,
+            |_| {},
+        );
+
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert_eq!(h.submitted(), vec![(100, Address::ZERO)]);
+
+        let replacement_parent = Address::with_last_byte(0x99);
+        h.factory_state.lock().unwrap().games[0].1 = replacement_parent;
+        h.requester.ready_through.store(200, Ordering::SeqCst);
+
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert_eq!(h.submitted(), vec![(100, Address::ZERO), (200, replacement_parent)]);
+        h.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_failing_submit_counts_coalesced_unconfirmed_snapshots() {
+        // Submit takes 16s (> 3 * 5s poll_interval), so 3 recovery snapshots coalesce in watch
+        // during a single failing submission + 5s backoff. Sequence tracking must still restart
+        // immediately on the next wake rather than waiting 3 full slow-submit cycles.
+        let h = RunningHarness::start(
+            200,
+            200,
+            Duration::from_secs(5),
+            ProposalFault::SlowAlwaysFail(Duration::from_secs(16)),
+            None,
+            None,
+            |state| {
+                state.insert_game(0, Address::ZERO);
+            },
+        );
+
+        // Tick 0 recovers game 100 and starts slow failing submission for block 200.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(h.proposer.attempts.load(Ordering::SeqCst), 1);
+
+        // Drop game 100 while the slow submission for block 200 is in flight.
+        h.factory_state.lock().unwrap().games.clear();
+
+        // At t=16s submit fails -> 5s backoff -> wakes at t=21s having observed 4 coalesced
+        // unconfirmed snapshots (seq 2..=5) and immediately restarts into session 2 (attempt 2).
+        tokio::time::sleep(Duration::from_secs(21)).await;
+        assert_eq!(*h.proposer.attempted_blocks.lock().unwrap(), vec![200, 100]);
+        h.stop().await;
+    }
+
+    #[test]
+    fn reconcile_collector_cursor_dry_run_skips_restarts_and_refreshes_parent() {
+        let anchor = RecoveredState {
+            parent_address: Address::ZERO,
+            output_root: B256::repeat_byte(0x01),
+            l2_block_number: 100,
+        };
+        let dry_run_tip = RecoveredState {
+            parent_address: Address::ZERO,
+            output_root: B256::repeat_byte(0x02),
+            l2_block_number: 200,
+        };
+        let mut cursor = Some(dry_run_tip);
+        let mut cursor_is_dry_run = true;
+        let mut unconfirmed = 0;
+
+        // Lagging onchain recovery across more than MAX_UNCONFIRMED_SNAPSHOTS polls must not restart.
+        for _ in 0..=MAX_UNCONFIRMED_SNAPSHOTS {
+            assert!(ProvingPipeline::<MockRollupClient>::reconcile_collector_cursor(
+                &mut cursor,
+                &mut cursor_is_dry_run,
+                &mut unconfirmed,
+                anchor,
+                1,
+            ));
+            assert_eq!(cursor, Some(dry_run_tip));
+            assert!(cursor_is_dry_run);
+            assert_eq!(unconfirmed, 0);
+        }
+
+        // When a live proposer catches up onchain at the same block, refresh parent_address
+        // and mark the cursor confirmed onchain again.
+        let onchain_same_block = RecoveredState {
+            parent_address: Address::repeat_byte(0xaa),
+            output_root: B256::repeat_byte(0x02),
+            l2_block_number: 200,
+        };
+        assert!(ProvingPipeline::<MockRollupClient>::reconcile_collector_cursor(
+            &mut cursor,
+            &mut cursor_is_dry_run,
+            &mut unconfirmed,
+            onchain_same_block,
+            1,
+        ));
+        assert_eq!(cursor, Some(onchain_same_block));
+        assert!(!cursor_is_dry_run);
+        assert_eq!(unconfirmed, 0);
+    }
+
+    #[test]
+    fn reconcile_collector_cursor_dry_run_restarts_on_same_block_root_mismatch() {
+        let dry_run_tip = RecoveredState {
+            parent_address: Address::ZERO,
+            output_root: B256::repeat_byte(0x02),
+            l2_block_number: 200,
+        };
+        let mut cursor = Some(dry_run_tip);
+        let mut cursor_is_dry_run = true;
+        let mut unconfirmed = 0;
+
+        let diverged_onchain = RecoveredState {
+            parent_address: Address::repeat_byte(0xaa),
+            output_root: B256::repeat_byte(0x99),
+            l2_block_number: 200,
+        };
+        assert!(!ProvingPipeline::<MockRollupClient>::reconcile_collector_cursor(
+            &mut cursor,
+            &mut cursor_is_dry_run,
+            &mut unconfirmed,
+            diverged_onchain,
+            1,
+        ));
+        assert_eq!(cursor, Some(dry_run_tip));
+        assert!(cursor_is_dry_run);
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn reconcile_collector_cursor_dry_run_records_metric_on_exact_match_catch_up() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let attached_tip = RecoveredState {
+            parent_address: Address::repeat_byte(0xaa),
+            output_root: B256::repeat_byte(0x02),
+            l2_block_number: 200,
+        };
+        let mut cursor = Some(attached_tip);
+        let mut cursor_is_dry_run = true;
+        let mut unconfirmed = 0;
+
+        ::metrics::with_local_recorder(&recorder, || {
+            assert!(ProvingPipeline::<MockRollupClient>::reconcile_collector_cursor(
+                &mut cursor,
+                &mut cursor_is_dry_run,
+                &mut unconfirmed,
+                attached_tip,
+                1,
+            ));
+        });
+
+        assert_eq!(cursor, Some(attached_tip));
+        assert!(!cursor_is_dry_run);
+        assert_eq!(unconfirmed, 0);
+        let snapshot = snapshotter.snapshot().into_vec();
+        assert!(snapshot.iter().any(|(ck, _, _, value)| {
+            ck.kind() == MetricKind::Gauge
+                && ck.key().name() == "base_proposer.last_proposed_block"
+                && matches!(value, DebugValue::Gauge(v) if (v.into_inner() - 200.0).abs() < f64::EPSILON)
+        }));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dry_run_pipeline_advances_across_unconfirmed_snapshots_without_restarting() {
+        let requester = Arc::new(GatedProofRequester::new(200));
+        let rollup = Arc::new(CountingRollupClient::new(200));
+        let factory_state = Arc::new(Mutex::new(DynamicFactoryState::default()));
+        let poll_interval = Duration::from_secs(5);
+        let pipeline = build_pipeline(
+            DriverConfig { poll_interval, ..Default::default() },
+            Arc::clone(&requester) as Arc<dyn ProofRequesterProvider>,
+            Arc::clone(&rollup),
+            DynamicFactory::new(Arc::clone(&factory_state)),
+            DynamicFactory::new(Arc::clone(&factory_state)),
+            Arc::new(DryRunProposer),
+        );
+
+        let cancel = CancellationToken::new();
+        let run_cancel = cancel.clone();
+        let handle = tokio::spawn(async move { pipeline.run(run_cancel).await });
+
+        // Run through more than MAX_UNCONFIRMED_SNAPSHOTS recovery polls while no onchain
+        // games exist. Dry-run must keep its in-memory cursor instead of restarting and
+        // re-dispatching from block 0.
+        tokio::time::sleep(poll_interval * (MAX_UNCONFIRMED_SNAPSHOTS as u32 + 3)).await;
+
+        assert!(
+            rollup.sync_status_calls.load(Ordering::SeqCst) > MAX_UNCONFIRMED_SNAPSHOTS as usize
+        );
+        assert_eq!(*requester.dispatched_blocks.lock().unwrap(), vec![100, 200]);
+        assert!(factory_state.lock().unwrap().games.is_empty());
+
+        cancel.cancel();
+        handle.await.unwrap();
     }
 }

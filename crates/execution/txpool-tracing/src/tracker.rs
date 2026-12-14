@@ -14,7 +14,6 @@ use lru::LruCache;
 use reth_node_api::{BlockBody, NodePrimitives};
 use reth_primitives_traits::transaction::TxHashRef;
 use reth_provider::{CanonStateNotification, Chain};
-use reth_tracing::tracing::{debug, info};
 use reth_transaction_pool::{FullTransactionEvent, PoolTransaction};
 use serde_json::{Map, Value, json};
 
@@ -33,8 +32,6 @@ pub struct Tracker {
     tx_nonce_slots: LruCache<TxHash, NonceSlot>,
     /// Tracks end-to-end lifecycle per `(sender, nonce)` across replacements.
     nonce_summaries: LruCache<NonceSlot, NonceSummary>,
-    /// Enable `info` logs for transaction tracing.
-    enable_logs: bool,
     /// Optional node role label included in journal event data.
     node_role: Option<String>,
 }
@@ -48,20 +45,14 @@ impl Tracker {
     /// Producer-local event source label.
     const EVENT_SOURCE: &'static str = "txpool-tracing";
 
-    /// Create a new tracker.
-    pub fn new(enable_logs: bool) -> Self {
-        Self::new_with_node_role(enable_logs, None)
-    }
-
     /// Create a new tracker with an optional node role label.
-    pub fn new_with_node_role(enable_logs: bool, node_role: Option<String>) -> Self {
+    pub fn new(node_role: Option<String>) -> Self {
         let cache_size = NonZeroUsize::new(Self::MAX_SIZE).expect("non zero");
         Self {
             txs: LruCache::new(cache_size),
             tx_states: LruCache::new(cache_size),
             tx_nonce_slots: LruCache::new(cache_size),
             nonce_summaries: LruCache::new(cache_size),
-            enable_logs,
             node_role,
         }
     }
@@ -137,12 +128,11 @@ impl Tracker {
             return;
         }
 
-        // If the LRU is full and we're about to insert a new tx, log the `EventLog` for that tx
-        // before it gets evicted. This can be useful to see the full history of a transaction.
+        // If the LRU is full and we're about to insert a new tx, record the overflow for the
+        // tx that is about to be evicted.
         if self.txs.len() == Self::MAX_SIZE
             && let Some((tx_hash, event_log)) = self.txs.peek_lru()
         {
-            self.log(tx_hash, event_log, "Transaction inserted");
             self.emit_transaction_event(
                 *tx_hash,
                 TxEvent::Overflowed,
@@ -155,7 +145,7 @@ impl Tracker {
             );
         }
 
-        self.txs.put(tx_hash, EventLog::new(Local::now(), event));
+        self.txs.put(tx_hash, EventLog::new(event));
         self.emit_transaction_event(
             tx_hash,
             event,
@@ -199,7 +189,7 @@ impl Tracker {
                     event_log.pending_time = Some(Instant::now());
                 }
 
-                event_log.push(Local::now(), event);
+                event_log.push(event);
                 let event_index = event_log.events.len() - 1;
                 self.txs.put(tx_hash, event_log);
 
@@ -218,8 +208,7 @@ impl Tracker {
         }
 
         // Update the new pool the transaction is in.
-        self.tx_states.put(tx_hash, pool.clone());
-        debug!(target: "tracex", tx_hash = ?tx_hash, state = ?pool, "Transaction moved pools");
+        self.tx_states.put(tx_hash, pool);
     }
 
     /// Track a transaction being included in a block or dropped.
@@ -234,7 +223,7 @@ impl Tracker {
             }
             // Don't add it back to LRU so that we keep the LRU cache size small which will help longer-lived txs
             // but do update the event log with the final event (i.e., included/dropped).
-            event_log.push(Local::now(), event);
+            event_log.push(event);
 
             let time_pending_to_inclusion = if event == TxEvent::BlockInclusion {
                 event_log.pending_time.map(|pending_time| received_at.duration_since(pending_time))
@@ -256,7 +245,6 @@ impl Tracker {
             }
 
             self.nonce_completed(&tx_hash, &event, flow, received_at);
-            self.log(&tx_hash, &event_log, &format!("Transaction {event}"));
             // Inclusion is journaled by the builder; tracer emits cover mempool lifecycle only.
             if event != TxEvent::BlockInclusion {
                 self.emit_transaction_event(
@@ -278,12 +266,11 @@ impl Tracker {
         if let Some(mut event_log) = self.txs.pop(&tx_hash) {
             let mempool_time = event_log.mempool_time;
             let time_in_mempool = Instant::now().duration_since(mempool_time);
-            debug!(target: "tracex", tx_hash = ?tx_hash, replaced_by = ?replaced_by, "Transaction replaced");
 
             if self.is_overflowed(&tx_hash, &event_log) {
                 return;
             }
-            event_log.push(Local::now(), TxEvent::Replaced);
+            event_log.push(TxEvent::Replaced);
             let event_index = event_log.events.len() - 1;
             // Reset pending_time so the replacement tx measures its own
             // inclusion duration rather than inheriting from the original.
@@ -357,26 +344,13 @@ impl Tracker {
         }
     }
 
-    /// Logs an [`EventLog`] through tracing.
-    fn log(&self, tx_hash: &TxHash, event_log: &EventLog, msg: &str) {
-        if !self.enable_logs {
-            return;
-        }
-
-        let events = event_log.to_vec();
-        if !events.is_empty() {
-            info!(target: "tracex", tx_hash = ?tx_hash, events = ?events, %msg);
-        }
-    }
-
-    // If `is_overflowed` is true then we record an overflowed metric and log the event log
+    // If `is_overflowed` is true then we record an overflowed metric
     // and don't record the other event that was supposed to be recorded.
     fn is_overflowed(&self, tx_hash: &TxHash, event_log: &EventLog) -> bool {
         if event_log.events.len() < event_log.limit {
             return false;
         }
 
-        self.log(tx_hash, event_log, "Transaction removed from cache due to limit");
         self.emit_transaction_event(
             *tx_hash,
             TxEvent::Overflowed,
@@ -515,7 +489,7 @@ mod tests {
         #[case] steps: &[(Action, bool)],
         #[case] expected_events: &[TxEvent],
     ) {
-        let mut tracker = Tracker::new(false);
+        let mut tracker = Tracker::new(None);
         let tx_hash = TxHash::random();
 
         for (action, expect_pending_time) in steps {
@@ -539,7 +513,7 @@ mod tests {
 
         assert_eq!(tracker.txs.len(), 1);
         let event_log = tracker.txs.peek(&tx_hash).expect("tx should exist");
-        let events: Vec<TxEvent> = event_log.events.iter().map(|(_, event)| *event).collect();
+        let events: Vec<TxEvent> = event_log.events.clone();
         assert_eq!(events, expected_events);
     }
 
@@ -566,7 +540,7 @@ mod tests {
 
     #[test]
     fn test_transaction_moved_pending_to_queued() {
-        let mut tracker = Tracker::new(false);
+        let mut tracker = Tracker::new(None);
         let tx_hash = TxHash::random();
 
         // Start with pending transaction
@@ -583,14 +557,14 @@ mod tests {
         // Verify event was logged and pending_time is preserved
         let event_log = tracker.txs.get(&tx_hash).expect("tx should exist");
         assert_eq!(event_log.events.len(), 2);
-        assert_eq!(event_log.events[1].1, TxEvent::PendingToQueued);
+        assert_eq!(event_log.events[1], TxEvent::PendingToQueued);
         // pending_time should be preserved (not reset)
         assert_eq!(event_log.pending_time, pending_time);
     }
 
     #[test]
     fn test_transaction_moved_same_pool_no_event() {
-        let mut tracker = Tracker::new(false);
+        let mut tracker = Tracker::new(None);
         let tx_hash = TxHash::random();
 
         // Insert and move to pending
@@ -607,7 +581,7 @@ mod tests {
 
     #[test]
     fn test_transaction_completed_block_inclusion_with_pending_time() {
-        let mut tracker = Tracker::new(false);
+        let mut tracker = Tracker::new(None);
         let tx_hash = TxHash::random();
 
         // Create a pending transaction (which sets pending_time)
@@ -626,7 +600,7 @@ mod tests {
 
     #[test]
     fn test_transaction_completed_dropped() {
-        let mut tracker = Tracker::new(false);
+        let mut tracker = Tracker::new(None);
         let tx_hash = TxHash::random();
 
         // Insert transaction
@@ -641,7 +615,7 @@ mod tests {
 
     #[test]
     fn test_transaction_replaced() {
-        let mut tracker = Tracker::new(false);
+        let mut tracker = Tracker::new(None);
         let tx_hash = TxHash::random();
         let replacement_hash = TxHash::random();
 
@@ -661,8 +635,8 @@ mod tests {
 
         let event_log = tracker.txs.get(&replacement_hash).unwrap();
         assert_eq!(event_log.events.len(), 2);
-        assert_eq!(event_log.events[0].1, TxEvent::Pending);
-        assert_eq!(event_log.events[1].1, TxEvent::Replaced);
+        assert_eq!(event_log.events[0], TxEvent::Pending);
+        assert_eq!(event_log.events[1], TxEvent::Replaced);
 
         // pending_time should be reset, not inherited from original
         assert!(event_log.pending_time.unwrap() > original_pending_time.unwrap());
@@ -670,7 +644,7 @@ mod tests {
 
     #[test]
     fn test_transaction_replaced_nonexistent() {
-        let mut tracker = Tracker::new(false);
+        let mut tracker = Tracker::new(None);
         let tx_hash = TxHash::random();
         let replacement_hash = TxHash::random();
 
@@ -683,7 +657,7 @@ mod tests {
 
     #[test]
     fn test_is_overflowed() {
-        let mut tracker = Tracker::new(false);
+        let mut tracker = Tracker::new(None);
         let tx_hash = TxHash::random();
 
         // Create an event log - starts with 1 event (Pending)
@@ -693,7 +667,7 @@ mod tests {
         // Add events until we hit the limit (limit is 10, we have 1 event already)
         for _ in 0..9 {
             if let Some(mut event_log) = tracker.txs.pop(&tx_hash) {
-                event_log.push(Local::now(), TxEvent::PendingToQueued);
+                event_log.push(TxEvent::PendingToQueued);
                 tracker.txs.put(tx_hash, event_log);
             }
         }
@@ -710,7 +684,7 @@ mod tests {
 
     #[test]
     fn test_pending_time_resets_on_re_promotion() {
-        let mut tracker = Tracker::new(false);
+        let mut tracker = Tracker::new(None);
         let tx_hash = TxHash::random();
 
         // Start with queued
@@ -736,7 +710,7 @@ mod tests {
 
     #[test]
     fn test_full_transaction_lifecycle_queued_to_pending_to_inclusion() {
-        let mut tracker = Tracker::new(false);
+        let mut tracker = Tracker::new(None);
         let tx_hash = TxHash::random();
 
         // 1. Transaction enters as queued
@@ -751,8 +725,8 @@ mod tests {
 
         let event_log = tracker.txs.get(&tx_hash).unwrap();
         assert_eq!(event_log.events.len(), 2);
-        assert_eq!(event_log.events[0].1, TxEvent::Queued);
-        assert_eq!(event_log.events[1].1, TxEvent::QueuedToPending);
+        assert_eq!(event_log.events[0], TxEvent::Queued);
+        assert_eq!(event_log.events[1], TxEvent::QueuedToPending);
 
         // 3. Transaction included in block
         tracker.transaction_completed(tx_hash, TxEvent::BlockInclusion, Instant::now());
@@ -761,7 +735,7 @@ mod tests {
 
     #[test]
     fn test_full_transaction_lifecycle_pending_to_inclusion() {
-        let mut tracker = Tracker::new(false);
+        let mut tracker = Tracker::new(None);
         let tx_hash = TxHash::random();
 
         // 1. Transaction enters as pending
@@ -777,7 +751,7 @@ mod tests {
 
     #[test]
     fn test_multiple_transactions_independence() {
-        let mut tracker = Tracker::new(false);
+        let mut tracker = Tracker::new(None);
         let tx_hash1 = TxHash::random();
         let tx_hash2 = TxHash::random();
 
@@ -801,7 +775,7 @@ mod tests {
 
     #[test]
     fn test_nonce_tracking_simple_inclusion() {
-        let mut tracker = Tracker::new(false);
+        let mut tracker = Tracker::new(None);
         let tx_hash = TxHash::random();
         let sender = Address::random();
         let nonce = 42u64;
@@ -826,7 +800,7 @@ mod tests {
 
     #[test]
     fn test_nonce_tracking_with_replacement() {
-        let mut tracker = Tracker::new(false);
+        let mut tracker = Tracker::new(None);
         let original_hash = TxHash::random();
         let replacement_hash = TxHash::random();
         let sender = Address::random();
@@ -871,7 +845,7 @@ mod tests {
     #[case::validity(TxFlow::Validity, "validity")]
     fn inclusion_metrics_are_labeled_by_flow(#[case] flow: TxFlow, #[case] label: &str) {
         let rendered = render_metrics(|| {
-            let mut tracker = Tracker::new(false);
+            let mut tracker = Tracker::new(None);
             let tx_hash = TxHash::random();
             let nonce_slot = NonceSlot::new(Address::random(), 0);
             tracker.handle_event(pending_event(tx_hash), Some(PooledTxInfo { nonce_slot, flow }));
@@ -897,7 +871,7 @@ mod tests {
 
     #[test]
     fn transactions_default_to_standard_flow() {
-        let mut tracker = Tracker::new(false);
+        let mut tracker = Tracker::new(None);
         let tx_hash = TxHash::random();
         tracker.handle_event(pending_event(tx_hash), None);
 
@@ -911,7 +885,7 @@ mod tests {
     #[case::replacement_reported_first(true)]
     #[case::replacement_reported_later(false)]
     fn replacement_uses_its_own_flow(#[case] replacement_reported_first: bool) {
-        let mut tracker = Tracker::new(false);
+        let mut tracker = Tracker::new(None);
         let original = TxHash::random();
         let replacement = TxHash::random();
         let nonce_slot = NonceSlot::new(Address::random(), 0);

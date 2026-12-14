@@ -226,7 +226,6 @@ base-execution-base-tx = { path = "crates/execution/base-tx", default-features =
 
 # Infra
 base-acceptance = { path = "acceptance" }
-base-roxy = { path = "crates/infra/roxy" }
 basectl-cli = { path = "crates/infra/basectl" }
 base-fee-jobs = { path = "crates/infra/fee-jobs" }
 base-sidecrush = { path = "crates/infra/sidecrush" }
@@ -283,6 +282,7 @@ base-comp = { path = "crates/batcher/comp", default-features = false }
 
 # Utilities
 base-jwt = { path = "crates/utilities/jwt" }
+base-docs = { path = "crates/utilities/docs" }
 base-retry = { path = "crates/utilities/retry" }
 base-health = { path = "crates/utilities/health" }
 base-cli-utils = { path = "crates/utilities/cli" }
@@ -290,7 +290,7 @@ base-l1-head = { path = "crates/utilities/l1-head" }
 base-reth-cli = { path = "crates/utilities/reth-cli" }
 base-snapshot-manifest = { path = "crates/utilities/snapshot-manifest" }
 base-test-utils = { path = "crates/utilities/test-utils" }
-base-tx-manager = { path = "crates/utilities/tx-manager" }
+base-tx-manager = { path = "crates/utilities/tx-manager", default-features = false }
 base-optimism-rpc = { path = "crates/utilities/optimism-rpc" }
 base-trusted-proxy = { path = "crates/utilities/trusted-proxy" }
 base-upgrade-signal = { path = "crates/utilities/upgrade-signal" }
@@ -312,7 +312,6 @@ evm2 = { git = "https://github.com/alloy-rs/evm2", rev = "9b037449c846515624ff6a
 alloy-signer = "2.5.0"
 alloy-pubsub = "2.3.0"
 alloy-network = "2.5.0"
-alloy-provider = "2.5.0"
 alloy-contract = "2.5.0"
 alloy-json-rpc = "2.5.0"
 alloy-transport = "2.5.0"
@@ -342,6 +341,7 @@ alloy-transport-http = { version = "2.3.0", default-features = false }
 alloy-rpc-types-txpool = { version = "2.5.0", default-features = false }
 alloy-rpc-types-engine = { version = "2.5.0", default-features = false }
 alloy-network-primitives = { version = "2.3.0", default-features = false }
+alloy-provider = { version = "2.5.0", default-features = false, features = ["reqwest"] }
 
 # reth
 reth-zstd-compressors = { version = "0.8.2", default-features = false }
@@ -394,7 +394,6 @@ reth-tracing-otlp = { git = "https://github.com/base/reth", rev = "2b20e42de9c42
 reth-testing-utils = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
 reth-rpc-eth-types = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
 reth-network-peers = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-node-ethereum = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
 reth-trie-parallel = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
 reth-rpc-engine-api = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
 reth-e2e-test-utils = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
@@ -426,10 +425,10 @@ tokio-tungstenite = "0.29.0"
 
 # async
 futures = "0.3.31"
-reqwest = "0.13.1"
 async-stream = "0.3"
 async-channel = "2.5"
 async-trait = "0.1.83"
+reqwest = { version = "0.13.1", default-features = false }
 
 # grpc
 tonic = "0.14"
@@ -441,10 +440,13 @@ jsonrpsee-types = "0.26.0"
 
 # cli
 clap = "4.6.5"
-ratatui = { version = "0.30.0", default-features = false }
+anstyle = "1.0"
 indicatif = "0.18"
 crossterm = "0.29"
+unicode-width = "0.2"
 tracing-indicatif = "0.3"
+ratatui = { version = "0.30.0", default-features = false }
+pulldown-cmark = { version = "0.13", default-features = false }
 
 # tracing
 tracing-appender = "0.2.5"
@@ -482,11 +484,9 @@ sp1-cluster-artifact = { git = "https://github.com/succinctlabs/sp1-cluster", ta
 # crypto
 sha3 = "0.10"
 k256 = "0.13"
-p256 = "0.13"
 p384 = "0.13"
 blake3 = "1.8"
 getrandom = "0.4"
-rustls = "0.23.43"
 secp256k1 = "0.30"
 hex-literal = "1.1"
 x509-parser = "0.17"
@@ -494,6 +494,7 @@ sha2 = { version = "0.10", default-features = false }
 c-kzg = { version = "2.1.5", default-features = false }
 kzg-rs = { version = "0.2.9", default-features = false }
 ark-ff = { version = "0.6.0", default-features = false }
+rustls = { version = "0.23.43", default-features = false }
 coins-bip32 = { version = "0.12", default-features = false }
 coins-bip39 = { version = "0.12", default-features = false }
 ark-bls12-381 = { version = "0.6.0", default-features = false }
@@ -571,7 +572,7 @@ backtrace = "0.3"
 thiserror = { version = "2.0", default-features = false }
 
 # collections and concurrency
-lru = "0.16"
+lru = "0.18"
 moka = "0.12"
 rayon = "1.11"
 dashmap = "6.2"
@@ -607,7 +608,6 @@ quote = "1"
 ctor = "0.6"
 proc-macro2 = "1"
 auto_impl = "1.2.0"
-ambassador = "0.4.2"
 modular-bitfield = "0.13.1"
 static_assertions = { version = "1.1.0" }
 strum = { version = "0.27", default-features = false }

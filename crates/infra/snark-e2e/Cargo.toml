@@ -16,7 +16,6 @@ anyhow = { workspace = true }
 sp1-sdk = { workspace = true }
 tracing = { workspace = true }
 base-l1-head = { workspace = true }
-alloy-provider = { workspace = true }
 alloy-rpc-types = { workspace = true }
 alloy-primitives = { workspace = true }
 base-proof-contracts = { workspace = true }
@@ -26,6 +25,7 @@ base-prover-service-client = { workspace = true }
 base-prover-service-protocol = { workspace = true }
 bincode = { workspace = true, features = ["serde"] }
 base-proof-zk-backend = { workspace = true, default-features = false }
+alloy-provider = { workspace = true, features = ["reqwest-default-tls"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 
 [dev-dependencies]

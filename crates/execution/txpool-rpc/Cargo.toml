@@ -30,7 +30,8 @@ reth-transaction-pool.workspace = true
 
 # alloy
 alloy-consensus.workspace = true
-alloy-primitives.workspace = true
+alloy-rpc-types-eth.workspace = true
+alloy-primitives = { workspace = true, features = ["serde"] }
 
 # rpc
 jsonrpsee.workspace = true
@@ -45,6 +46,7 @@ tracing.workspace = true
 base-observability-events = { workspace = true, features = ["test-utils"] }
 base-common-consensus = { workspace = true, features = ["reth"] }
 base-execution-chainspec.workspace = true
+base-execution-evm.workspace = true
 base-test-utils.workspace = true
 
 eyre.workspace = true
@@ -53,6 +55,7 @@ metrics.workspace = true
 httpmock.workspace = true
 alloy-eips.workspace = true
 serde_json.workspace = true
+reth-tasks.workspace = true
 alloy-signer.workspace = true
 alloy-signer-local.workspace = true
 metrics-util = { workspace = true, features = ["debugging"] }

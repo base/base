@@ -300,7 +300,7 @@ impl<E: EngineClient + 'static> StandaloneSequencerNode<E> {
         let coordinator = SequencerEngineRequestCoordinator::new(
             processor,
             NodeOperatingMode::Sequencer,
-            None,
+            false,
             false,
             unsafe_head_tx,
         );

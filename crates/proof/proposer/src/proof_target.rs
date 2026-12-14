@@ -4,7 +4,7 @@ use alloy_primitives::B256;
 use base_proof_rpc::RollupProvider;
 use tracing::warn;
 
-use crate::proposal_intervals::Intervals;
+use crate::{Metrics, error::ProposerError, proposal_intervals::Intervals};
 
 /// The proposal that follows a game chain, as returned by
 /// [`crate::IntervalResolver::next_target`].
@@ -31,8 +31,49 @@ impl ProofTarget {
                     error = %e,
                     "Failed to fetch canonical output root"
                 );
+                Metrics::errors_total(ProposerError::Rpc(e).metric_label()).increment(1);
                 None
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(feature = "metrics")]
+    use std::{collections::HashMap, num::NonZeroU64};
+
+    #[cfg(feature = "metrics")]
+    use metrics_util::debugging::DebuggingRecorder;
+
+    #[cfg(feature = "metrics")]
+    use super::*;
+    #[cfg(feature = "metrics")]
+    use crate::test_utils::{MockRollupClient, recorded_error_counts, test_sync_status};
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn canonical_output_root_records_rpc_error_metric_on_failure() {
+        let recorder = DebuggingRecorder::new();
+        let target = ProofTarget {
+            block: 100,
+            intervals: Intervals {
+                block_interval: NonZeroU64::new(100).unwrap(),
+                intermediate_block_interval: NonZeroU64::new(100).unwrap(),
+            },
+        };
+        let rollup = MockRollupClient {
+            sync_status: test_sync_status(100, B256::ZERO),
+            output_roots: HashMap::new(),
+            max_safe_block: Some(0),
+        };
+
+        ::metrics::with_local_recorder(&recorder, || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let root = rt.block_on(target.canonical_output_root(&rollup));
+            assert!(root.is_none());
+        });
+
+        assert_eq!(recorded_error_counts(&recorder).get("rpc").copied().unwrap_or(0), 1);
     }
 }

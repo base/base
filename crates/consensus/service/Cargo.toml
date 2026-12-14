@@ -78,7 +78,7 @@ jsonrpsee = { workspace = true, features = ["server", "http-client"] }
 
 # Binary conductor commit endpoint
 ethereum_ssz.workspace = true
-reqwest.workspace = true
+reqwest = { workspace = true, default-features = true }
 
 # metrics
 metrics = { workspace = true, optional = true }

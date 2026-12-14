@@ -3,18 +3,12 @@
 use alloc::vec::Vec;
 
 use alloy_primitives::{Address, B256, Bytes};
-use ambassador::{Delegate, delegatable_trait};
 
 use crate::{
     DecodeError,
     info::{
-        bedrock_base::{
-            L1BlockInfoBedrockBaseFields, ambassador_impl_L1BlockInfoBedrockBaseFields,
-        },
-        ecotone_base::{
-            L1BlockInfoEcotoneBase, L1BlockInfoEcotoneBaseFields,
-            ambassador_impl_L1BlockInfoEcotoneBaseFields,
-        },
+        bedrock_base::L1BlockInfoBedrockBaseFields,
+        ecotone_base::{L1BlockInfoEcotoneBase, L1BlockInfoEcotoneBaseFields},
     },
 };
 
@@ -37,10 +31,7 @@ use crate::{
 /// | 4       | `OperatorFeeScalar`        |
 /// | 8       | `OperatorFeeConstant`      |
 /// +---------+--------------------------+
-#[derive(Debug, Clone, Hash, Eq, PartialEq, Default, Copy, Delegate)]
-#[allow(clippy::duplicated_attributes)]
-#[delegate(L1BlockInfoBedrockBaseFields, target = "base")]
-#[delegate(L1BlockInfoEcotoneBaseFields, target = "base")]
+#[derive(Debug, Clone, Hash, Eq, PartialEq, Default, Copy)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct L1BlockInfoIsthmus {
     #[cfg_attr(feature = "serde", serde(flatten))]
@@ -51,8 +42,10 @@ pub struct L1BlockInfoIsthmus {
     pub operator_fee_constant: u64,
 }
 
+delegate_bedrock_base_fields!(L1BlockInfoIsthmus, base);
+delegate_ecotone_base_fields!(L1BlockInfoIsthmus, base);
+
 /// Accessors for fields in Isthmus and later.
-#[delegatable_trait]
 pub trait L1BlockInfoIsthmusBaseFields: L1BlockInfoEcotoneBaseFields {
     /// The operator fee scalar
     fn operator_fee_scalar(&self) -> u32;

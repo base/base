@@ -21,36 +21,6 @@ base_metrics::define_metrics! {
     #[label(variant)]
     #[label(status)]
     calls_total: counter,
-    #[describe("Beryl native precompile call duration in seconds")]
-    #[label(precompile)]
-    #[label(method)]
-    #[label(variant)]
-    #[label(status)]
-    duration_seconds: histogram,
-    #[describe("Beryl native precompile calldata byte size")]
-    #[label(precompile)]
-    #[label(method)]
-    #[label(variant)]
-    #[label(status)]
-    input_bytes: histogram,
-    #[describe("Beryl native precompile gas used")]
-    #[label(precompile)]
-    #[label(method)]
-    #[label(variant)]
-    #[label(status)]
-    gas_used: histogram,
-    #[describe("Beryl native precompile state gas used")]
-    #[label(precompile)]
-    #[label(method)]
-    #[label(variant)]
-    #[label(status)]
-    state_gas_used: histogram,
-    #[describe("Beryl native precompile gas refunded")]
-    #[label(precompile)]
-    #[label(method)]
-    #[label(variant)]
-    #[label(status)]
-    gas_refunded: histogram,
     #[describe("Beryl native precompile errors by bounded class")]
     #[label(precompile)]
     #[label(method)]
@@ -113,33 +83,9 @@ impl PrecompileCallObserver for BerylPrecompileMetricsObserver {
             let method: SharedString = call.method.clone().into_owned().into();
             let variant = call.variant_label();
             let status = outcome.status.as_label();
-            let gas_refunded = outcome.gas_refunded.max(0) as f64;
 
             BerylPrecompileMetrics::calls_total(call.precompile, method.clone(), variant, status)
                 .increment(1);
-            BerylPrecompileMetrics::input_bytes(call.precompile, method.clone(), variant, status)
-                .record(call.input_bytes as f64);
-            BerylPrecompileMetrics::gas_used(call.precompile, method.clone(), variant, status)
-                .record(outcome.gas_used as f64);
-            BerylPrecompileMetrics::state_gas_used(
-                call.precompile,
-                method.clone(),
-                variant,
-                status,
-            )
-            .record(outcome.state_gas_used as f64);
-            BerylPrecompileMetrics::gas_refunded(call.precompile, method.clone(), variant, status)
-                .record(gas_refunded);
-
-            if let Some(duration_seconds) = outcome.duration_seconds {
-                BerylPrecompileMetrics::duration_seconds(
-                    call.precompile,
-                    method.clone(),
-                    variant,
-                    status,
-                )
-                .record(duration_seconds);
-            }
             if let Some(error) = outcome.error {
                 BerylPrecompileMetrics::errors_total(
                     call.precompile,

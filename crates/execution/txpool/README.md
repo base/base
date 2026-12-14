@@ -184,6 +184,21 @@ Occupancy is published as `txpool.validity.pool_transactions` and
 replacements that crossed a store boundary as
 `txpool.validity.cross_store_replaced{direction}`.
 
+A transaction the full pool discards on insert is rejected with reth's bare capacity error. A
+submitter that wants to know why marks the transaction with
+`BasePooledTransaction::with_pool_full_diagnosis`, as raw validity ingress does: the pool then
+works out the fee that would have admitted the transaction or the blocker no fee of its own can
+lift, and returns it as a `ValidityPoolFullReason` inside the pool error
+(`ValidityPoolFullReason::from_pool_error`). The diagnosis re-derives the eviction order without
+mutating the pool, walking only the transactions the newcomer would have to displace. It runs
+after the insert has notified its listeners and released the node-wide admission lock, under a read
+guard downgraded from the insert's write guard: the pool state it explains cannot change underneath
+it, readers such as the builder's best-transactions snapshot are not blocked, and other admissions
+and pool maintenance wait only if they need to write the validity pool. Those writers still wait for
+it, which is why raw ingress enables it only on nodes that do not build blocks. Builder inserts never opt in and pay nothing
+for it. `benches/validity_pool_full.rs` measures a rejection with and without it, and what a
+concurrent reader pays while rejections are diagnosed.
+
 ### Dormant validity transactions
 
 The native block builder parks a validity transaction whose predicate fails. Rather than offer

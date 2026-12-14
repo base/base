@@ -14,10 +14,10 @@ use alloy_rpc_types_engine::PayloadId;
 use base_common_genesis::RollupConfig;
 use base_consensus_derive::{AttributesBuilder, PipelineErrorKind};
 use base_protocol::{AttributesWithParent, BlockInfo, L2BlockInfo};
-use tracing::instrument;
+use tracing::{instrument, warn};
 
 use crate::{
-    Metrics, PoolActivation, ResetReason,
+    EngineClientError, Metrics, PoolActivation, ResetReason,
     actors::{
         SequencerEngineClient,
         sequencer::{
@@ -133,7 +133,18 @@ impl<A: AttributesBuilder, O: OriginSelector, E: SequencerEngineClient> PayloadB
         let build_requested_at = SystemTime::now();
 
         let payload_id =
-            self.engine_client.start_build_block(attributes_with_parent.clone()).await?;
+            match self.engine_client.start_build_block(attributes_with_parent.clone()).await {
+                Ok(payload_id) => payload_id,
+                Err(EngineClientError::StartBuildError(err)) if !err.is_fatal() => {
+                    warn!(
+                        target: "sequencer",
+                        error = ?err,
+                        "Recoverable build start error, rebuilding on the unsafe head"
+                    );
+                    return Ok(BuildOutcome::Deferred);
+                }
+                Err(err) => return Err(err.into()),
+            };
 
         Metrics::sequencer_block_building_start_task_duration()
             .record(build_request_start.elapsed());

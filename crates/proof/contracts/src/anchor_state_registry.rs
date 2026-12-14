@@ -153,7 +153,7 @@ impl AnchorStateRegistryClient for AnchorStateRegistryContractClient {
             .try_into()
             .map_err(|_| ContractError::validation("anchor l2SequenceNumber overflows u64"))?;
 
-        tracing::info!(
+        tracing::debug!(
             block_number,
             root = ?anchor.root,
             l2_block_number,

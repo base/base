@@ -2,13 +2,13 @@ use std::{
     num::NonZeroU64,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use alloy_primitives::{Address, B256, utils::parse_ether};
-use alloy_rpc_types_engine::ExecutionPayloadV1;
+use alloy_rpc_types_engine::{ExecutionPayloadV1, PayloadStatusEnum};
 use alloy_transport::TransportErrorKind;
 use base_common_consensus::BaseTxEnvelope;
 use base_common_genesis::{BaseUpgradeConfig, ChainGenesis, RollupConfig, UpgradeConfig};
@@ -16,14 +16,17 @@ use base_common_rpc_types_engine::{
     BaseExecutionPayload, BaseExecutionPayloadEnvelope, BasePayloadAttributes,
 };
 use base_consensus_derive::{BuilderError, PipelineErrorKind, test_utils::TestAttributesBuilder};
-use base_consensus_engine::SealTaskError;
+use base_consensus_engine::{
+    BuildTaskError, EngineBuildError, InsertTaskError, SealTaskError, SynchronizeTaskError,
+};
+use base_consensus_rpc::SequencerAdminAPIError;
 use base_protocol::{AttributesWithParent, BlockInfo, L2BlockInfo};
 use jsonrpsee::core::ClientError;
 use rstest::rstest;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
-    ConductorError, L1OriginSelectorError, NodeActor, NodeOperatingMode, ResetReason,
+    BuildOutcome, ConductorError, L1OriginSelectorError, NodeActor, NodeOperatingMode, ResetReason,
     ScheduledTicker, SealState, SealStepError, SealStepOutcome, SequencerActor,
     SequencerActorError, SequencerAdminQuery, SequencerConfig, ShadowFunding,
     UnsafePayloadGossipClientError, UnsealedPayloadHandle,
@@ -55,6 +58,17 @@ fn dummy_envelope() -> BaseExecutionPayloadEnvelope {
             transactions: vec![],
         }),
     }
+}
+
+fn envelope_on(parent: L2BlockInfo) -> BaseExecutionPayloadEnvelope {
+    let mut envelope = dummy_envelope();
+    let BaseExecutionPayload::V1(payload) = &mut envelope.execution_payload else {
+        unreachable!("dummy envelope is V1");
+    };
+    payload.parent_hash = parent.block_info.hash;
+    payload.block_number = parent.block_info.number + 1;
+    payload.block_hash = B256::with_last_byte(parent.block_info.number as u8 + 1);
+    envelope
 }
 
 fn conductor_rpc_error() -> ConductorError {
@@ -579,6 +593,476 @@ async fn test_stop_discards_queued_parent_and_restart_builds_immediately_on_fres
     actor_task.await.unwrap().unwrap();
 }
 
+/// Builds an actor booted with `--sequencer.stopped` unset, an engine whose unsafe head is `head`,
+/// and an engine-side start check that only accepts `head`'s hash. Every build parent is sent to
+/// the returned receiver.
+fn boot_test_actor(
+    head: L2BlockInfo,
+    conductor: Option<MockConductor>,
+    builds: usize,
+) -> (TestSequencerActor, mpsc::Sender<SequencerAdminQuery>, mpsc::UnboundedReceiver<u64>) {
+    let block_time = 2;
+    let (build_tx, build_rx) = mpsc::unbounded_channel();
+    let (admin_api_tx, admin_api_rx) = mpsc::channel(4);
+
+    let mut client = MockSequencerEngineClient::new();
+    client.expect_reset_engine_forkchoice().times(1).return_once(|_| Ok(()));
+    client.expect_get_unsafe_head().returning(move || Ok(head));
+    client.expect_prepare_sequencer_start().returning(move |expected| {
+        if expected == head.block_info.hash {
+            Ok(())
+        } else {
+            Err(EngineClientError::RequestError("block hash mismatch".to_string()))
+        }
+    });
+    client.expect_start_build_block().times(builds).returning(move |attributes| {
+        build_tx.send(attributes.parent().block_info.number).unwrap();
+        Ok(Default::default())
+    });
+
+    let mut origin_selector = MockOriginSelector::new();
+    origin_selector.expect_next_l1_origin().times(builds).returning(|_| Ok(BlockInfo::default()));
+
+    let rollup_config = Arc::new(RollupConfig {
+        block_time,
+        genesis: ChainGenesis {
+            l2_time: head.block_info.timestamp - head.block_info.number * block_time,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let engine_client = Arc::new(client);
+
+    let mut attributes = Vec::with_capacity(builds);
+    for _ in 0..builds {
+        attributes.push(Ok(attributes_at(head.block_info.timestamp + block_time)));
+    }
+
+    let mut actor = test_actor();
+    actor.admin_api_rx = admin_api_rx;
+    actor.conductor = conductor;
+    actor.is_active = true;
+    actor.builder.attributes_builder = TestAttributesBuilder { attributes, ..Default::default() };
+    actor.builder.engine_client = Arc::clone(&engine_client);
+    actor.builder.origin_selector = origin_selector;
+    actor.builder.rollup_config = Arc::clone(&rollup_config);
+    actor.engine_client = engine_client;
+    actor.rollup_config = rollup_config;
+    (actor, admin_api_tx, build_rx)
+}
+
+async fn query_sequencer_active(admin_api_tx: &mpsc::Sender<SequencerAdminQuery>) -> bool {
+    let (tx, rx) = oneshot::channel();
+    admin_api_tx.send(SequencerAdminQuery::SequencerActive(tx)).await.unwrap();
+    rx.await.unwrap().unwrap()
+}
+
+async fn request_start(
+    admin_api_tx: &mpsc::Sender<SequencerAdminQuery>,
+    unsafe_head: B256,
+) -> Result<(), SequencerAdminAPIError> {
+    let (tx, rx) = oneshot::channel();
+    admin_api_tx.send(SequencerAdminQuery::StartSequencer(unsafe_head, tx)).await.unwrap();
+    rx.await.unwrap()
+}
+
+/// A conductor-managed sequencer must not build on its local head at boot, even without
+/// `--sequencer.stopped`: after an unclean stop that head can be behind what the conductor
+/// already committed. It builds only once the conductor's admin start succeeds.
+#[tokio::test(start_paused = true)]
+async fn test_conductor_managed_sequencer_boots_stopped_until_admin_start() {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    let head = head_at_timestamp(10, B256::with_last_byte(10), now);
+    let mut conductor = MockConductor::new();
+    conductor.expect_leader().times(1).return_once(|| Ok(true));
+    let (actor, admin_api_tx, mut build_rx) = boot_test_actor(head, Some(conductor), 1);
+    let cancellation_token = actor.cancellation_token.clone();
+    let actor_task = tokio::spawn(actor.start(()));
+
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert!(!query_sequencer_active(&admin_api_tx).await);
+    assert!(build_rx.try_recv().is_err());
+
+    request_start(&admin_api_tx, head.block_info.hash).await.unwrap();
+    assert!(query_sequencer_active(&admin_api_tx).await);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_millis(1), build_rx.recv()).await.unwrap().unwrap(),
+        head.block_info.number
+    );
+
+    cancellation_token.cancel();
+    actor_task.await.unwrap().unwrap();
+}
+
+/// An admin start whose expected hash differs from the local unsafe head is refused, and the
+/// conductor-managed sequencer stays stopped instead of treating itself as already active.
+#[tokio::test(start_paused = true)]
+async fn test_conductor_managed_sequencer_rejects_start_on_mismatched_head() {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    let head = head_at_timestamp(10, B256::with_last_byte(10), now);
+    let mut conductor = MockConductor::new();
+    conductor.expect_leader().times(1).return_once(|| Ok(true));
+    let (actor, admin_api_tx, mut build_rx) = boot_test_actor(head, Some(conductor), 0);
+    let cancellation_token = actor.cancellation_token.clone();
+    let actor_task = tokio::spawn(actor.start(()));
+
+    let committed_elsewhere = B256::with_last_byte(11);
+    assert!(matches!(
+        request_start(&admin_api_tx, committed_elsewhere).await,
+        Err(SequencerAdminAPIError::RequestError(_))
+    ));
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert!(!query_sequencer_active(&admin_api_tx).await);
+    assert!(build_rx.try_recv().is_err());
+
+    cancellation_token.cancel();
+    actor_task.await.unwrap().unwrap();
+}
+
+/// Without a conductor, a sequencer started without `--sequencer.stopped` builds right away.
+#[tokio::test(start_paused = true)]
+async fn test_sequencer_without_conductor_boots_active() {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    let head = head_at_timestamp(10, B256::with_last_byte(10), now);
+    let (actor, _admin_api_tx, mut build_rx) = boot_test_actor(head, None, 1);
+    let cancellation_token = actor.cancellation_token.clone();
+    let actor_task = tokio::spawn(actor.start(()));
+
+    assert_eq!(build_rx.recv().await.unwrap(), head.block_info.number);
+
+    cancellation_token.cancel();
+    actor_task.await.unwrap().unwrap();
+}
+
+#[rstest]
+#[case::reset(EngineBuildError::ForkchoiceStateInvalid, false)]
+#[case::temporary(EngineBuildError::EngineSyncing, false)]
+#[case::flush(EngineBuildError::InvalidPayload(String::new()), true)]
+#[case::transport(
+    EngineBuildError::AttributesInsertionFailed(TransportErrorKind::custom_str("reset")),
+    false
+)]
+#[case::critical(EngineBuildError::FinalizedAheadOfUnsafe(11, 10), true)]
+#[tokio::test(start_paused = true)]
+async fn test_child_build_start_error_rebuilds_on_unsafe_head_unless_critical(
+    #[case] error: EngineBuildError,
+    #[case] fatal: bool,
+) {
+    let block_time = 2;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    let initial_head = head_at_timestamp(10, B256::with_last_byte(10), now - block_time);
+    let inserted_head = head_at_timestamp(11, B256::with_last_byte(11), now);
+    let reorged_head = head_at_timestamp(9, B256::with_last_byte(9), now - 2 * block_time);
+    let builds = if fatal { 2 } else { 3 };
+
+    let mut actor = test_actor();
+    let cancellation_token = actor.cancellation_token.clone();
+    let (build_tx, mut build_rx) = mpsc::unbounded_channel();
+    let get_head_calls = AtomicUsize::new(0);
+    let mut error = Some(error);
+
+    let mut client = MockSequencerEngineClient::new();
+    client.expect_reset_engine_forkchoice().times(1).return_once(|_| Ok(()));
+    client.expect_get_unsafe_head().times(builds).returning(move || {
+        Ok(if get_head_calls.fetch_add(1, Ordering::Relaxed) < 2 {
+            initial_head
+        } else {
+            reorged_head
+        })
+    });
+    client.expect_start_build_block().times(builds).returning(move |attributes| {
+        let parent = attributes.parent().block_info;
+        build_tx.send(parent).unwrap();
+        if parent == inserted_head.block_info {
+            return Err(EngineClientError::StartBuildError(BuildTaskError::EngineBuildError(
+                error.take().unwrap(),
+            )));
+        }
+        if parent == reorged_head.block_info {
+            cancellation_token.cancel();
+        }
+        Ok(Default::default())
+    });
+    client.expect_get_sealed_payload().times(1).return_once(|_, _| Ok(dummy_envelope()));
+    client.expect_insert_unsafe_payload().times(1).return_once(move |_| Ok(inserted_head));
+
+    let mut origin_selector = MockOriginSelector::new();
+    origin_selector.expect_next_l1_origin().times(builds).returning(|_| Ok(BlockInfo::default()));
+
+    let mut gossip = MockUnsafePayloadGossipClient::new();
+    gossip.expect_schedule_execution_payload_gossip().times(1).return_once(|_| Ok(()));
+
+    let rollup_config = Arc::new(RollupConfig {
+        block_time,
+        genesis: ChainGenesis {
+            l2_time: initial_head.block_info.timestamp - 10 * block_time,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let engine_client = Arc::new(client);
+
+    actor.builder.attributes_builder = TestAttributesBuilder {
+        attributes: vec![
+            Ok(BasePayloadAttributes::default()),
+            Ok(BasePayloadAttributes::default()),
+            Ok(BasePayloadAttributes::default()),
+        ],
+        ..Default::default()
+    };
+    actor.builder.engine_client = Arc::clone(&engine_client);
+    actor.builder.origin_selector = origin_selector;
+    actor.builder.rollup_config = Arc::clone(&rollup_config);
+    actor.engine_client = engine_client;
+    actor.rollup_config = rollup_config;
+    actor.unsafe_payload_gossip_client = gossip;
+
+    let result = tokio::spawn(actor.start(())).await.unwrap();
+
+    let mut expected_parents = vec![initial_head.block_info, inserted_head.block_info];
+    if fatal {
+        assert!(matches!(
+            result,
+            Err(SequencerActorError::EngineError(EngineClientError::StartBuildError(_)))
+        ));
+    } else {
+        result.unwrap();
+        expected_parents.push(reorged_head.block_info);
+    }
+    for expected in expected_parents {
+        assert_eq!(build_rx.recv().await.unwrap(), expected);
+    }
+    assert!(build_rx.try_recv().is_err());
+}
+
+#[rstest]
+#[case::active(true)]
+#[case::stopping(false)]
+#[tokio::test(start_paused = true)]
+async fn test_abandoned_seal_is_dropped_and_rebuilds_on_unsafe_head(#[case] active: bool) {
+    let block_time = 2;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    let sealed_parent = head_at_timestamp(10, B256::with_last_byte(10), now - block_time);
+    let reorged_head = head_at_timestamp(8, B256::with_last_byte(8), now - 3 * block_time);
+
+    let mut actor = test_actor();
+    let cancellation_token = actor.cancellation_token.clone();
+    let (build_tx, mut build_rx) = mpsc::unbounded_channel();
+    let (stop_tx, stop_rx) = oneshot::channel();
+
+    let mut client = MockSequencerEngineClient::new();
+    client.expect_reset_engine_forkchoice().times(1).return_once(|_| Ok(()));
+    client.expect_insert_unsafe_payload().times(1).return_once(|_| {
+        Err(EngineClientError::InsertError(InsertTaskError::ForkchoiceUpdateDidNotApply))
+    });
+    client.expect_get_unsafe_head().times(2).returning(move || Ok(reorged_head));
+    client.expect_start_build_block().times(usize::from(active)).returning(move |attributes| {
+        build_tx.send(attributes.parent().block_info).unwrap();
+        cancellation_token.cancel();
+        Ok(Default::default())
+    });
+
+    let mut origin_selector = MockOriginSelector::new();
+    origin_selector
+        .expect_next_l1_origin()
+        .times(usize::from(active))
+        .returning(|_| Ok(BlockInfo::default()));
+
+    let rollup_config = Arc::new(RollupConfig {
+        block_time,
+        genesis: ChainGenesis {
+            l2_time: sealed_parent.block_info.timestamp - 10 * block_time,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let engine_client = Arc::new(client);
+
+    let mut sealer = PayloadSealer::new(envelope_on(sealed_parent));
+    sealer.state = SealState::Gossiped;
+    actor.sealer = Some(sealer);
+    actor.is_active = active;
+    actor.pending_stop = (!active).then_some(stop_tx);
+    actor.builder.attributes_builder = TestAttributesBuilder {
+        attributes: vec![Ok(BasePayloadAttributes::default())],
+        ..Default::default()
+    };
+    actor.builder.engine_client = Arc::clone(&engine_client);
+    actor.builder.origin_selector = origin_selector;
+    actor.builder.rollup_config = Arc::clone(&rollup_config);
+    actor.engine_client = engine_client;
+    actor.rollup_config = rollup_config;
+
+    let cancellation_token = actor.cancellation_token.clone();
+    let actor_task = tokio::spawn(actor.start(()));
+
+    if active {
+        assert_eq!(build_rx.recv().await.unwrap(), reorged_head.block_info);
+    } else {
+        assert_eq!(stop_rx.await.unwrap().unwrap(), reorged_head.block_info.hash);
+        cancellation_token.cancel();
+    }
+    actor_task.await.unwrap().unwrap();
+}
+
+/// When engine insertion fails with an invalid forkchoice state on an uncommitted seal, the actor
+/// must reset the engine before answering a pending stop so callers observe the post-reset head.
+#[tokio::test(start_paused = true)]
+async fn test_seal_insert_invalid_forkchoice_resets_engine_before_stop_response() {
+    let sealed_parent = head_at_with_hash(10, B256::with_last_byte(10));
+    let reorged_head = head_at_with_hash(8, B256::with_last_byte(8));
+    let mut actor = test_actor();
+    let cancellation_token = actor.cancellation_token.clone();
+    let (stop_tx, stop_rx) = oneshot::channel();
+    let reset_done = Arc::new(AtomicBool::new(false));
+    let reset_done_for_reset = Arc::clone(&reset_done);
+    let reset_done_for_head = Arc::clone(&reset_done);
+
+    let mut client = MockSequencerEngineClient::new();
+    client
+        .expect_reset_engine_forkchoice()
+        .times(1)
+        .with(mockall::predicate::eq(ResetReason::SequencerStartup))
+        .return_once(|_| Ok(()));
+    client
+        .expect_reset_engine_forkchoice()
+        .times(1)
+        .with(mockall::predicate::eq(ResetReason::InsertForkchoiceInvalid))
+        .return_once(move |_| {
+            reset_done_for_reset.store(true, Ordering::SeqCst);
+            Ok(())
+        });
+    client.expect_insert_unsafe_payload().times(1).return_once(|_| {
+        Err(EngineClientError::InsertError(InsertTaskError::ForkchoiceUpdateFailed(
+            SynchronizeTaskError::InvalidForkchoiceState,
+        )))
+    });
+    client.expect_get_unsafe_head().times(2).returning(move || {
+        Ok(if reset_done_for_head.load(Ordering::SeqCst) { reorged_head } else { sealed_parent })
+    });
+
+    let rollup_config = Arc::new(RollupConfig { block_time: 2, ..Default::default() });
+    let mut sealer = PayloadSealer::new(envelope_on(sealed_parent));
+    sealer.state = SealState::Gossiped;
+    actor.sealer = Some(sealer);
+    actor.is_active = false;
+    actor.pending_stop = Some(stop_tx);
+    actor.engine_client = Arc::new(client);
+    actor.builder.rollup_config = Arc::clone(&rollup_config);
+    actor.rollup_config = rollup_config;
+
+    let actor_task = tokio::spawn(actor.start(()));
+    assert_eq!(stop_rx.await.unwrap().unwrap(), reorged_head.block_info.hash);
+    cancellation_token.cancel();
+    actor_task.await.unwrap().unwrap();
+}
+
+/// `PayloadBuilder::build_on` itself maps non-fatal `StartBuildError`s to `BuildOutcome::Deferred`
+/// so eager callers outside `handle_build_tick` also recover instead of failing the actor.
+#[tokio::test]
+async fn test_build_on_defers_non_fatal_start_build_error() {
+    let head = head_at_with_hash(10, B256::with_last_byte(10));
+    let mut client = MockSequencerEngineClient::new();
+    client.expect_start_build_block().times(1).return_once(|_| {
+        Err(EngineClientError::StartBuildError(BuildTaskError::EngineBuildError(
+            EngineBuildError::EngineSyncing,
+        )))
+    });
+    let mut origin_selector = MockOriginSelector::new();
+    origin_selector.expect_next_l1_origin().times(1).return_once(|_| Ok(BlockInfo::default()));
+
+    let mut actor = test_actor();
+    actor.builder.attributes_builder = TestAttributesBuilder {
+        attributes: vec![Ok(BasePayloadAttributes::default())],
+        ..Default::default()
+    };
+    actor.builder.engine_client = Arc::new(client);
+    actor.builder.origin_selector = origin_selector;
+
+    let outcome = actor.builder.build_on(head, None).await.unwrap();
+    assert!(matches!(outcome, BuildOutcome::Deferred));
+}
+
+#[tokio::test]
+async fn test_shadow_seal_insert_is_retried_after_reorg() {
+    let cycle_start = head_at_with_hash(10, B256::with_last_byte(10));
+    let reorged_head = head_at_with_hash(8, B256::with_last_byte(8));
+    let mut actor = test_actor();
+    let cancellation_token = actor.cancellation_token.clone();
+    let insert_calls = AtomicUsize::new(0);
+
+    let mut client = MockSequencerEngineClient::new();
+    client.expect_reset_engine_forkchoice_coordinated().times(1).return_once(|_| Ok(()));
+    client.expect_get_unsafe_head().returning({
+        let get_head_calls = AtomicUsize::new(0);
+        move || {
+            Ok(if get_head_calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                cycle_start
+            } else {
+                reorged_head
+            })
+        }
+    });
+    client.expect_insert_unsafe_payload().times(2).returning(move |_| {
+        if insert_calls.fetch_add(1, Ordering::Relaxed) == 1 {
+            cancellation_token.cancel();
+        }
+        Err(EngineClientError::InsertError(InsertTaskError::ForkchoiceUpdateDidNotApply))
+    });
+
+    let rollup_config = Arc::new(RollupConfig { block_time: 2, ..Default::default() });
+    actor.engine_client = Arc::new(client);
+    actor.builder.rollup_config = Arc::clone(&rollup_config);
+    actor.rollup_config = rollup_config;
+    actor.mode =
+        NodeOperatingMode::ShadowSequencer { blocks_per_cycle: NonZeroU64::new(2).unwrap() };
+    actor.sealer = Some(PayloadSealer::new_private(envelope_on(cycle_start), "shadow"));
+
+    actor.start(()).await.unwrap();
+}
+
+/// A seal already committed to the conductor must not be dropped when engine insertion fails with
+/// an uninsertable error; rebuilding would risk producing a conflicting block at the committed
+/// height.
+#[rstest]
+#[case::invalid_payload(invalid_payload_status())]
+#[case::parent_no_longer_head(InsertTaskError::ForkchoiceUpdateDidNotApply)]
+#[tokio::test]
+async fn test_conductor_committed_seal_insert_is_not_dropped(#[case] error: InsertTaskError) {
+    let sealed_parent = head_at_with_hash(10, B256::with_last_byte(10));
+    let reorged_head = head_at_with_hash(8, B256::with_last_byte(8));
+    let mut actor = test_actor();
+    let cancellation_token = actor.cancellation_token.clone();
+    let insert_calls = AtomicUsize::new(0);
+
+    let mut client = MockSequencerEngineClient::new();
+    client.expect_reset_engine_forkchoice().times(1).return_once(|_| Ok(()));
+    client.expect_get_unsafe_head().returning(move || Ok(reorged_head));
+    client.expect_start_build_block().times(0);
+    client.expect_insert_unsafe_payload().times(2).returning(move |_| {
+        if insert_calls.fetch_add(1, Ordering::Relaxed) == 1 {
+            cancellation_token.cancel();
+        }
+        Err(EngineClientError::InsertError(match &error {
+            InsertTaskError::UnexpectedPayloadStatus(status) => {
+                InsertTaskError::UnexpectedPayloadStatus(status.clone())
+            }
+            _ => InsertTaskError::ForkchoiceUpdateDidNotApply,
+        }))
+    });
+
+    let rollup_config = Arc::new(RollupConfig { block_time: 2, ..Default::default() });
+    let mut sealer = PayloadSealer::new(envelope_on(sealed_parent));
+    sealer.state = SealState::Gossiped;
+    actor.conductor = Some(MockConductor::new());
+    actor.engine_client = Arc::new(client);
+    actor.builder.rollup_config = Arc::clone(&rollup_config);
+    actor.rollup_config = rollup_config;
+    actor.sealer = Some(sealer);
+
+    actor.start(()).await.unwrap();
+}
+
 #[tokio::test]
 async fn shadow_cycle_reconciles_after_configured_private_block_count() {
     let cycle_start = head_at(0);
@@ -1025,6 +1509,42 @@ async fn test_seal_payload_failure_propagates() {
     let result = actor.seal_payload(&handle).await;
 
     assert!(result.is_err());
+}
+
+fn invalid_payload_status() -> InsertTaskError {
+    InsertTaskError::UnexpectedPayloadStatus(PayloadStatusEnum::Invalid {
+        validation_error: String::new(),
+    })
+}
+
+#[rstest]
+#[case::invalid_payload(invalid_payload_status(), 10, true)]
+#[case::invalid_forkchoice(
+    InsertTaskError::ForkchoiceUpdateFailed(SynchronizeTaskError::InvalidForkchoiceState),
+    10,
+    true
+)]
+#[case::invalid_forkchoice_status(
+    InsertTaskError::ForkchoiceUpdateFailed(SynchronizeTaskError::UnexpectedPayloadStatus(
+        PayloadStatusEnum::Invalid { validation_error: String::new() }
+    )),
+    10,
+    true
+)]
+#[case::parent_no_longer_head(InsertTaskError::ForkchoiceUpdateDidNotApply, 8, true)]
+#[case::transient_on_parent(InsertTaskError::ForkchoiceUpdateDidNotApply, 10, false)]
+#[case::transient_on_sealed_block(InsertTaskError::ForkchoiceUpdateDidNotApply, 11, false)]
+fn test_sealer_is_uninsertable_only_when_insert_can_never_succeed(
+    #[case] error: InsertTaskError,
+    #[case] unsafe_head_number: u64,
+    #[case] uninsertable: bool,
+) {
+    let parent = head_at_with_hash(10, B256::with_last_byte(10));
+    let unsafe_head =
+        head_at_with_hash(unsafe_head_number, B256::with_last_byte(unsafe_head_number as u8));
+    let sealer = PayloadSealer::new(envelope_on(parent));
+
+    assert_eq!(sealer.is_uninsertable(&error, unsafe_head), uninsertable);
 }
 
 // --- PayloadSealer::step tests ---

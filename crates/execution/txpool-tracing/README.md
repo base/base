@@ -20,8 +20,7 @@ Enable transaction tracing on the Base node CLI:
 
 ```bash
 cargo run -p base-reth-node --release -- \
-  --enable-transaction-tracing \
-  --enable-transaction-tracing-logs  # optional: emit per-tx lifecycle logs
+  --enable-transaction-tracing
 ```
 
 From code, wire the extension into the node builder:
@@ -31,8 +30,7 @@ use base_txpool_tracing::{TxpoolConfig, TxPoolExtension};
 
 let config = TxpoolConfig {
     tracing_enabled: true,
-    tracing_logs_enabled: true,
-    sequencer_rpc: None,
+    transaction_event_node_role: None,
 };
 let ext = TxPoolExtension::new(config);
 let builder = Box::new(ext).apply(builder);

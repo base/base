@@ -132,8 +132,8 @@ where
         tx_env: &mut E::Tx,
         tx: impl RecoveredTx<R::Transaction>,
     ) -> Result<u64, BlockExecutionError> {
-        // Use the enveloped tx if it exists, caching its FastLZ size so the L1 cost charged during
-        // execution reuses it; otherwise use the encoded 2718 bytes.
+        // Use the enveloped tx if it is non-empty, caching its FastLZ size so the L1 cost charged
+        // during execution reuses it; otherwise use the encoded 2718 bytes.
         let fastlz_size = tx_env
             .cache_encoded_bytes_fastlz_size()
             .unwrap_or_else(|| flz_compress_len(tx.tx().encoded_2718().as_ref()));
@@ -408,6 +408,7 @@ mod tests {
         primitives::HashMap,
         state::AccountInfo,
     };
+    use rstest::rstest;
 
     use super::*;
     use crate::{
@@ -440,6 +441,8 @@ mod tests {
         let _ = executor.execute_transaction(&tx);
         let _ = executor.execute_transaction(&tx_with_encoded);
     }
+
+    const SENDER_BALANCE: U256 = uint!(400_000_000_U256);
 
     fn prepare_jovian_db(da_footprint_gas_scalar: u16) -> revm::database::State<InMemoryDB> {
         const L1_BASE_FEE: U256 = uint!(1_U256);
@@ -478,7 +481,7 @@ mod tests {
 
         db.insert_account(
             Address::ZERO,
-            AccountInfo { balance: U256::from(400_000_000), ..Default::default() },
+            AccountInfo { balance: SENDER_BALANCE, ..Default::default() },
         );
 
         db
@@ -680,6 +683,77 @@ mod tests {
         assert_eq!(result.blob_gas_used, expected_da_footprint);
         assert_eq!(result.gas_used, gas_used_tx.tx_gas_used());
         assert!(result.blob_gas_used > result.gas_used);
+    }
+
+    fn execute_large_legacy_tx(
+        empty_envelope: bool,
+        block_gas_limit: u64,
+    ) -> Result<(u64, U256), BlockExecutionError> {
+        const DA_FOOTPRINT_GAS_SCALAR: u16 = 400;
+        const JOVIAN_TIMESTAMP: u64 = 1746806402;
+
+        let mut db = prepare_jovian_db(DA_FOOTPRINT_GAS_SCALAR);
+        let base_chain_upgrades = ChainUpgrades::new(
+            BaseUpgrade::mainnet()
+                .into_iter()
+                .chain(vec![(BaseUpgrade::Jovian, ForkCondition::Timestamp(JOVIAN_TIMESTAMP))]),
+        );
+        let receipt_builder = AlloyReceiptBuilder::default();
+        let mut executor = build_executor(
+            &mut db,
+            &receipt_builder,
+            &base_chain_upgrades,
+            block_gas_limit,
+            JOVIAN_TIMESTAMP,
+        );
+
+        let input: Bytes = (0..64u8).flat_map(|i| keccak256([i]).0).collect();
+        let tx_inner = TxLegacy { gas_limit: 100_000, input, ..Default::default() };
+        let tx = Recovered::new_unchecked(
+            BaseTxEnvelope::Legacy(tx_inner.into_signed(Signature::new(
+                Default::default(),
+                Default::default(),
+                Default::default(),
+            ))),
+            Address::ZERO,
+        );
+
+        let output = if empty_envelope {
+            executor.execute_transaction_without_commit(WithEncoded::new(Bytes::new(), tx))?
+        } else {
+            executor.execute_transaction_without_commit(tx)?
+        };
+        let sender_balance = output.inner.result.state[&Address::ZERO].info.balance;
+        executor.commit_transaction(output);
+        let (_, result) = executor.finish()?;
+        Ok((result.blob_gas_used, sender_balance))
+    }
+
+    #[test]
+    fn test_jovian_da_footprint_empty_envelope_matches_recovered() {
+        const BLOCK_GAS_LIMIT: u64 = 30_000_000;
+
+        let (recovered_blob_gas_used, recovered_sender_balance) =
+            execute_large_legacy_tx(false, BLOCK_GAS_LIMIT).unwrap();
+        let (empty_envelope_blob_gas_used, empty_envelope_sender_balance) =
+            execute_large_legacy_tx(true, BLOCK_GAS_LIMIT).unwrap();
+
+        assert_eq!(empty_envelope_blob_gas_used, recovered_blob_gas_used);
+        assert!(recovered_sender_balance < SENDER_BALANCE);
+        assert_eq!(empty_envelope_sender_balance, SENDER_BALANCE);
+    }
+
+    #[rstest]
+    fn test_jovian_da_footprint_over_limit_rejected(#[values(false, true)] empty_envelope: bool) {
+        let err = execute_large_legacy_tx(empty_envelope, 200_000).unwrap_err();
+        assert!(matches!(
+            err,
+            BlockExecutionError::Validation(BlockValidationError::Other(ref inner))
+                if matches!(
+                    inner.downcast_ref::<BaseBlockExecutionError>(),
+                    Some(BaseBlockExecutionError::TransactionDaFootprintAboveGasLimit { .. })
+                )
+        ));
     }
 
     /// Builds a signed Base transaction with the given `gas_limit`. When

@@ -18,7 +18,7 @@ use url::Url;
 #[derive(Parser, Clone, Debug, PartialEq, Eq)]
 pub struct SequencerArgs {
     /// Initialize the sequencer in a stopped state. The sequencer can be started using the
-    /// `admin_startSequencer` RPC.
+    /// `admin_startSequencer` RPC. Implied when `--conductor.rpc` is set.
     #[arg(
         long = "sequencer.stopped",
         default_value = "false",
@@ -89,7 +89,8 @@ pub struct SequencerArgs {
     )]
     pub shadow_funding_amount: Option<U256>,
 
-    /// Conductor service RPC endpoint. Providing this value enables the conductor service.
+    /// Conductor service RPC endpoint. Providing this value enables the conductor service, and
+    /// the sequencer then always starts stopped until the conductor starts it.
     #[arg(long = "conductor.rpc", env = "BASE_NODE_CONDUCTOR_RPC")]
     pub conductor_rpc: Option<Url>,
 

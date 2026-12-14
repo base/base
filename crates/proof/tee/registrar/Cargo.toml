@@ -34,7 +34,7 @@ x509-parser.workspace = true
 ciborium.workspace = true
 
 # HTTP (CRL fetching)
-reqwest.workspace = true
+reqwest = { workspace = true, default-features = true }
 
 # Contracts
 base-proof-contracts.workspace = true

@@ -69,7 +69,6 @@ async fn mempool(builder_urls: Vec<Url>) -> Result<TestHarness> {
     TestHarness::builder()
         .with_ext::<TxPoolExtension>(TxpoolConfig {
             tracing_enabled: true,
-            tracing_logs_enabled: false,
             transaction_event_node_role: None,
         })
         .with_ext::<SendRawTransactionValidityExtension>(SendRawTransactionValidityConfig::default())

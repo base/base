@@ -117,3 +117,9 @@ pub use tui::{
     AppFrame, AppLayout, Browser, Clipboard, ConsensusBadge, Keybinding, Toast, ToastLevel,
     ToastState, restore_terminal, setup_terminal,
 };
+
+#[cfg(test)]
+#[ctor::ctor]
+fn install_crypto_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}

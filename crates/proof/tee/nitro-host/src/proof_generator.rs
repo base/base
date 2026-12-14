@@ -62,6 +62,7 @@ pub struct ProofGenerator<Client> {
     submitter: ProofSubmitter<Client>,
     tasks: ProofTaskController,
     heartbeat: ProofGeneratorHeartbeatConfig,
+    shutdown: CancellationToken,
 }
 
 impl<Client> ProofGenerator<Client> {
@@ -71,7 +72,13 @@ impl<Client> ProofGenerator<Client> {
         submitter: ProofSubmitter<Client>,
         heartbeat: ProofGeneratorHeartbeatConfig,
     ) -> Self {
-        Self { pool, submitter, tasks: ProofTaskController::new(), heartbeat }
+        Self {
+            pool,
+            submitter,
+            tasks: ProofTaskController::new(),
+            heartbeat,
+            shutdown: CancellationToken::new(),
+        }
     }
 
     /// Limits how many proof submission tasks may run at once.
@@ -109,8 +116,14 @@ where
             "starting nitro proof generation"
         );
 
-        let generated = self
-            .with_heartbeat_while_generating(&request, async {
+        // A proof finished after shutdown could not be submitted, so stop generating and give
+        // the claim back instead of holding it until the process is killed.
+        let generated = tokio::select! {
+            biased;
+            () = self.shutdown.cancelled() => Err(ProofGeneratorError::Shutdown {
+                session_id: request.claim.session_id.clone(),
+            }),
+            generated = self.with_heartbeat_while_generating(&request, async {
                 let proof = self
                     .pool
                     .prove(request.proof.clone())
@@ -122,39 +135,40 @@ where
                     .await?;
                 let permit = self.tasks.acquire_submission_permit().await;
                 Ok((proof, permit))
-            })
-            .await
-            .inspect_err(|error| match error {
-                ProofGeneratorError::Generate { source, .. } => {
-                    warn!(
-                        session_id = %request.claim.session_id,
-                        lock_id = %request.claim.lock_id,
-                        worker_id = %request.claim.worker_id,
-                        l2_block,
-                        error = %source,
-                        "nitro proof generation failed"
-                    );
-                }
-                ProofGeneratorError::Heartbeat { source, .. } => {
-                    warn!(
-                        session_id = %request.claim.session_id,
-                        lock_id = %request.claim.lock_id,
-                        worker_id = %request.claim.worker_id,
-                        l2_block,
-                        error = %source,
-                        "aborting nitro proof generation due to heartbeat failure"
-                    );
-                }
-                _ => {}
-            });
+            }) => generated,
+        };
+        let generated = generated.inspect_err(|error| match error {
+            ProofGeneratorError::Generate { source, .. } => {
+                warn!(
+                    session_id = %request.claim.session_id,
+                    lock_id = %request.claim.lock_id,
+                    worker_id = %request.claim.worker_id,
+                    l2_block,
+                    error = %source,
+                    "nitro proof generation failed"
+                );
+            }
+            ProofGeneratorError::Heartbeat { source, .. } => {
+                warn!(
+                    session_id = %request.claim.session_id,
+                    lock_id = %request.claim.lock_id,
+                    worker_id = %request.claim.worker_id,
+                    l2_block,
+                    error = %source,
+                    "aborting nitro proof generation due to heartbeat failure"
+                );
+            }
+            _ => {}
+        });
         let (proof, permit) = match generated {
             Ok(generated) => generated,
             Err(error) => {
                 if matches!(
                     error,
                     ProofGeneratorError::Generate { source: NitroEnclavePoolError::Prover(_), .. }
+                        | ProofGeneratorError::Shutdown { .. }
                 ) {
-                    self.abandon_generation_failure(&request, &error).await;
+                    self.abandon(&request, &error).await;
                 }
                 return Err(error);
             }
@@ -183,11 +197,7 @@ where
         Ok(())
     }
 
-    async fn abandon_generation_failure(
-        &self,
-        request: &ProofGeneratorRequest,
-        error: &ProofGeneratorError,
-    ) {
+    async fn abandon(&self, request: &ProofGeneratorRequest, error: &ProofGeneratorError) {
         if let Err(abandon_error) = self
             .submitter
             .client()
@@ -204,7 +214,7 @@ where
                 lock_id = %request.claim.lock_id,
                 worker_id = %request.claim.worker_id,
                 error = %abandon_error,
-                "failed to abandon nitro proof job after generation failure"
+                "failed to abandon nitro proof job"
             );
         }
     }
@@ -356,6 +366,7 @@ where
     }
 
     fn shutdown(&self) {
+        self.shutdown.cancel();
         self.tasks.cancel_submissions();
     }
 
@@ -393,6 +404,12 @@ pub enum ProofGeneratorError {
         /// Underlying worker API error.
         #[source]
         source: ProverServiceClientError,
+    },
+    /// The worker shut down before the proof was generated.
+    #[error("worker shut down while generating proof for job {session_id}")]
+    Shutdown {
+        /// Proof session identifier.
+        session_id: String,
     },
     /// The generated proof could not be converted into a worker submission request.
     #[error("failed to build proof submission for job {session_id}: {source}")]
@@ -886,6 +903,26 @@ mod tests {
 
         assert!(matches!(err, ProofGeneratorError::Generate { .. }));
         assert_eq!(client.abandons().len(), 1);
+        assert!(client.submissions().is_empty());
+    }
+
+    #[tokio::test]
+    async fn shutdown_stops_generation_and_abandons_claim() {
+        let client = MockWorkerClient::default();
+        let generator =
+            generator_with_heartbeat(client.clone(), ProofGeneratorHeartbeatConfig::default());
+
+        generator.shutdown();
+        let err = generator.generate_and_submit(claimed_tee_job()).await.unwrap_err();
+
+        assert!(matches!(err, ProofGeneratorError::Shutdown { .. }));
+        let abandons = client.abandons();
+        assert_eq!(abandons.len(), 1);
+        assert_eq!(abandons[0].session_id, TEST_SESSION_ID);
+        assert_eq!(abandons[0].lock_id, TEST_LOCK_ID);
+        assert_eq!(abandons[0].worker_id, TEST_WORKER_ID);
+        assert!(abandons[0].error_message.contains("worker shut down"));
+        assert!(client.heartbeats().is_empty());
         assert!(client.submissions().is_empty());
     }
 }

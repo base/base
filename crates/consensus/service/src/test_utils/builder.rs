@@ -256,7 +256,7 @@ impl HarnessBuilder {
                     SequencerEngineRequestCoordinator::new(
                         engine_processor,
                         operating_mode,
-                        None,
+                        false,
                         self.sequencer_stopped,
                         unsafe_head_tx,
                     )

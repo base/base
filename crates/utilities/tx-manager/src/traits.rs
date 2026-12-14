@@ -53,9 +53,32 @@ impl Future for SendHandle {
 /// directly on [`SimpleTxManager`](crate::SimpleTxManager).
 pub trait TxManager: Send + Sync + Debug {
     /// Sends a transaction and waits for its receipt.
+    ///
+    /// # Cancellation safety
+    ///
+    /// Dropping the returned future before `eth_sendRawTransaction` begins
+    /// returns any allocated nonce synchronously without rewinding concurrent
+    /// sends. Once `eth_sendRawTransaction` is in flight or has succeeded, the
+    /// nonce stays committed so later sends cannot collide with a transaction
+    /// that may have reached the node. If an in-flight broadcast was cancelled
+    /// before reaching the node, [`NonceManager::reset`](crate::NonceManager::reset)
+    /// re-syncs nonces at or above `reserved_high_water` from chain; a non-zero
+    /// `tx_send_timeout` (`Duration::ZERO` by default) only triggers that reset
+    /// after a subsequent `send()` publishes into the mempool, not when the RPC
+    /// rejects future nonces with `NonceTooHigh`. Because `reset()` preserves
+    /// `reserved_high_water`, recovering a gap at or below a `send_async()`
+    /// reservation requires constructing a new manager.
     fn send(&self, candidate: TxCandidate) -> impl Future<Output = SendResponse> + Send;
 
     /// Sends a transaction asynchronously, returning a [`SendHandle`] for the result.
+    ///
+    /// # Cancellation safety
+    ///
+    /// Nonce reservation completes before spawning the background task, and the
+    /// spawned task owns the [`NonceLease`](crate::NonceLease) directly so dropping
+    /// it before `eth_sendRawTransaction` returns the nonce synchronously. Dropping
+    /// the returned [`SendHandle`] only detaches from the result without cancelling
+    /// the background send.
     fn send_async(&self, candidate: TxCandidate) -> impl Future<Output = SendHandle> + Send;
 
     /// Returns the address transactions are sent from.

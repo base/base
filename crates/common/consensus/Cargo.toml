@@ -27,7 +27,6 @@ alloy-rpc-types-eth = { workspace = true, optional = true }
 
 # misc
 thiserror.workspace = true
-ambassador.workspace = true
 
 # Base
 base-common-genesis.workspace = true

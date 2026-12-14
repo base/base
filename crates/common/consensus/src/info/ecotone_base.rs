@@ -1,15 +1,10 @@
 use alloc::vec::Vec;
 
 use alloy_primitives::{Address, B256, U256};
-use ambassador::{Delegate, delegatable_trait};
 
-use crate::info::{
-    L1BlockInfoBedrockBaseFields,
-    bedrock_base::{L1BlockInfoBedrockBase, ambassador_impl_L1BlockInfoBedrockBaseFields},
-};
+use crate::info::{L1BlockInfoBedrockBaseFields, bedrock_base::L1BlockInfoBedrockBase};
 
-#[derive(Debug, Clone, Hash, Eq, PartialEq, Default, Copy, Delegate)]
-#[delegate(L1BlockInfoBedrockBaseFields, target = "base")]
+#[derive(Debug, Clone, Hash, Eq, PartialEq, Default, Copy)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 /// The base fields shared by all L1 block info transactions from Ecotone onward.
 pub struct L1BlockInfoEcotoneBase {
@@ -21,6 +16,8 @@ pub struct L1BlockInfoEcotoneBase {
     /// The fee scalar for L1 data
     pub base_fee_scalar: u32,
 }
+
+delegate_bedrock_base_fields!(L1BlockInfoEcotoneBase, base);
 
 impl L1BlockInfoEcotoneBase {
     /// Construct new from all values.
@@ -171,7 +168,6 @@ impl L1BlockInfoEcotoneBase {
     }
 }
 /// Accessors to fields in Ecotone and later.
-#[delegatable_trait]
 pub trait L1BlockInfoEcotoneBaseFields: L1BlockInfoBedrockBaseFields {
     /// The current blob base fee on L1
     fn blob_base_fee(&self) -> u128;

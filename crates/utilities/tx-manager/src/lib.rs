@@ -34,7 +34,7 @@ mod traits;
 pub use traits::{SendHandle, SendResponse, TxManager};
 
 mod nonce;
-pub use nonce::{NonceGuard, NonceManager, NonceState};
+pub use nonce::{NonceLease, NonceManager};
 
 mod manager;
 pub use manager::{ConfirmedTx, PreparedTx, SimpleTxManager};
@@ -43,4 +43,6 @@ mod metrics;
 pub use metrics::{BaseTxMetrics, NoopTxMetrics, SendOutcome, TxManagerMetrics, TxMetrics};
 
 mod blob;
-pub use blob::{BlobTxBuilder, MAX_BLOBS_PER_TX};
+#[cfg(feature = "kzg")]
+pub use blob::BlobTxBuilder;
+pub use blob::MAX_BLOBS_PER_TX;

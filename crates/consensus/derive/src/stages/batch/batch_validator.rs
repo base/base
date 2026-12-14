@@ -307,7 +307,7 @@ where
             &inclusion_block,
         ) {
             BatchValidity::Accept => {
-                info!(target: "batch_validator", epoch_num = next_batch.epoch_num, "Found next batch");
+                debug!(target: "batch_validator", epoch_num = next_batch.epoch_num, "Found next batch");
                 Ok(next_batch)
             }
             BatchValidity::Past => {

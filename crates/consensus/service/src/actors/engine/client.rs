@@ -77,7 +77,7 @@ impl EngineDerivationClient for QueuedEngineDerivationClient {
     ) -> DerivationClientResult<()> {
         match self {
             Self::Enabled { derivation_actor_request_tx } => {
-                info!(target: "engine", safe_head = ?safe_head, "Sending new safe head to derivation actor");
+                debug!(target: "engine", safe_head = ?safe_head, "Sending new safe head to derivation actor");
                 derivation_actor_request_tx
                     .send(DerivationActorRequest::ProcessEngineSafeHeadUpdateRequest(Box::new(
                         safe_head,
