@@ -17,7 +17,7 @@ use jsonrpsee::{
 use moka::sync::Cache;
 use reth_transaction_pool::{
     AddedTransactionOutcome, PoolResult, PoolTransaction, TransactionOrigin, TransactionPool,
-    error::{PoolError, PoolErrorKind},
+    error::{InvalidPoolTransactionError, PoolError, PoolErrorKind},
 };
 use serde_json::{Map, json};
 use tracing::debug;
@@ -416,17 +416,19 @@ where
                 );
                 // Only verdicts about the transaction against pool and chain state, which can
                 // repeat on every resend; a state change that would clear one is seen once the
-                // entry expires. Not internal errors, pool-occupancy discards, or duplicates,
+                // entry expires. Not internal errors, including state reads that failed during
+                // validation (`InvalidTransaction(Other)`), per-sender slot limits, which free up
+                // as the sender's transactions are mined, pool-occupancy discards, or duplicates,
                 // which `already_pooled` answers while they are pooled.
-                if origin == TransactionOrigin::External
-                    && matches!(
-                        e.kind,
-                        PoolErrorKind::ReplacementUnderpriced
-                            | PoolErrorKind::SpammerExceededCapacity(_)
-                            | PoolErrorKind::FeeCapBelowMinimumProtocolFeeCap(_)
-                            | PoolErrorKind::InvalidTransaction(_)
-                    )
-                {
+                let lasting = match &e.kind {
+                    PoolErrorKind::ReplacementUnderpriced
+                    | PoolErrorKind::FeeCapBelowMinimumProtocolFeeCap(_) => true,
+                    PoolErrorKind::InvalidTransaction(error) => {
+                        !matches!(error, InvalidPoolTransactionError::Other(_))
+                    }
+                    _ => false,
+                };
+                if lasting && origin == TransactionOrigin::External {
                     self.rejected.insert(tx_hash, (label, error.clone()));
                 }
                 Err(error)
@@ -483,7 +485,7 @@ mod tests {
 
     use alloy_consensus::{SignableTransaction, TxEip1559};
     use alloy_eips::eip2718::Encodable2718;
-    use alloy_primitives::{Address, Bytes, Signature, TxHash, TxKind, U256};
+    use alloy_primitives::{Address, Bytes, Signature, TxHash, TxKind, U256, keccak256};
     use alloy_signer::SignerSync;
     use alloy_signer_local::PrivateKeySigner;
     use base_bundles::MeterBundleResponse;
@@ -492,8 +494,9 @@ mod tests {
 
     use super::*;
     use crate::{
-        BasePooledTransaction, DEFAULT_MAX_VALIDITY_PREDICATES, NoExtensions, TransactionValidity,
-        ValidatedTransaction, ValidityAuthorization, ValidityOperator, ValidityPredicate,
+        BasePooledTransaction, BaseTxPoolError, DEFAULT_MAX_VALIDITY_PREDICATES, NoExtensions,
+        TransactionValidity, ValidatedTransaction, ValidityAuthorization, ValidityOperator,
+        ValidityPredicate,
     };
 
     fn signed_validity_transaction() -> ValidatedTransaction<TransactionValidity> {
@@ -983,8 +986,9 @@ mod tests {
         assert_eq!(err.code(), ErrorCode::InternalError.code());
     }
 
-    /// An internal pool error says nothing lasting about the transaction, so a resend reaches the
-    /// pool again instead of being answered with the earlier error.
+    /// An internal pool error, or a state read that failed during validation, says nothing lasting
+    /// about the transaction, so a resend reaches the pool again instead of being answered with
+    /// the earlier error.
     #[tokio::test]
     async fn internal_pool_errors_are_not_replayed_to_resends() {
         let recorder = metrics_util::debugging::DebuggingRecorder::new();
@@ -992,7 +996,13 @@ mod tests {
         let _guard = metrics::set_default_local_recorder(&recorder);
         let handler = handler();
         let (sender, raw) = create_eip1559_tx();
+        let hash = keccak256(&raw);
         let tx = validated_transaction(sender, raw, NoExtensions {});
+        let read_failed = InvalidPoolTransactionError::other(BaseTxPoolError::TxBaseValidation {
+            reason: "sender account read failed",
+        });
+        let result = Err(PoolError::new(hash, PoolErrorKind::InvalidTransaction(read_failed)));
+        handler.finish_insert(hash, TransactionOrigin::External, 0, None, result).unwrap_err();
 
         handler.insert_validated_transaction(tx.clone()).await.unwrap_err();
         handler.insert_validated_transaction(tx).await.unwrap_err();

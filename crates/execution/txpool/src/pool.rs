@@ -3827,10 +3827,10 @@ mod tests {
         assert_eq!(admitted, readmitted);
     }
 
-    /// A batch records each extension-free rejection it gets from the pool against that
+    /// A batch records each lasting extension-free rejection it gets from the pool against that
     /// transaction, so resends are answered with it even once state would reject them
-    /// differently. A rejection of a transaction forwarded with predicates is not reused for the
-    /// same transaction forwarded without them.
+    /// differently. A per-sender slot limit frees up as the sender's transactions are mined, so
+    /// its resend is validated again, as is a transaction first forwarded with predicates.
     #[tokio::test]
     async fn rpc_insert_batch_remembers_each_lasting_rejection() {
         let one_slot = PoolConfig { max_account_slots: 1, ..PoolConfig::default() };
@@ -3875,13 +3875,36 @@ mod tests {
         for signer in [&parked, &spammer] {
             client.add_account(signer.address(), ExtendedAccount::new(0, U256::ZERO));
         }
-        for (tx, batched) in [(&underpriced, &results[1]), (&over_slots, &results[2])] {
+        let resend = handler.insert_validated_transaction(forwarded(&underpriced, Vec::new()));
+        assert_eq!(resend.await.err(), results[1]);
+        for (tx, batched) in [(&over_slots, &messages[2]), (&with_predicates, &messages[3])] {
             let resend = handler.insert_validated_transaction(forwarded(tx, Vec::new())).await;
-            assert_eq!(resend.err(), *batched);
+            assert_ne!(resend.err().map(|e| e.message().to_owned()), *batched);
         }
-        let plain = handler.insert_validated_transaction(forwarded(&with_predicates, Vec::new()));
-        let plain = plain.await.unwrap_err();
-        assert_ne!(Some(plain.message().to_owned()), messages[3]);
+    }
+
+    /// A fee cap below the protocol floor is answered from the remembered rejection on resend.
+    #[tokio::test]
+    async fn rpc_insert_answers_a_resent_fee_cap_rejection_without_validating_it() {
+        let config = PoolConfig { minimal_protocol_basefee: 1_001, ..PoolConfig::default() };
+        let (pool, client) = build_integration_pool_with_config(config);
+        let signer = funded_signer(&client);
+        let tx = signed_1559_with_fees(&signer, 0, 1_000, 0);
+        let handler = validity_handler(&pool);
+        let first = handler.insert_validated_transaction(forwarded(&tx, Vec::new())).await;
+        let first = first.unwrap_err();
+        assert_eq!(
+            first.message(),
+            format!(
+                "pool rejected transaction: {}",
+                PoolError::new(*tx.hash(), PoolErrorKind::FeeCapBelowMinimumProtocolFeeCap(1_000))
+            )
+        );
+
+        // Validating the transaction now would fail for lack of funds.
+        client.add_account(signer.address(), ExtendedAccount::new(0, U256::ZERO));
+        let resend = handler.insert_validated_transaction(forwarded(&tx, Vec::new())).await;
+        assert_eq!(resend, Err(first));
     }
 
     /// A capacity discard reflects the pool's occupancy, not the transaction, so a resend is
