@@ -21,6 +21,7 @@ use parking_lot::{Mutex, RwLock, RwLockWriteGuard};
 use reth_eth_wire_types::HandleMempoolData;
 use reth_execution_types::ChangedAccount;
 use reth_primitives_traits::Recovered;
+use reth_storage_api::StateProviderFactory;
 use reth_transaction_pool::{
     AddedTransactionOutcome, AllPoolTransactions, AllTransactionsEvents, BestTransactions,
     BestTransactionsAttributes, BlobStore, BlobStoreError, BlockInfo, FullTransactionEvent,
@@ -2545,7 +2546,7 @@ where
 
 impl<Client, S, Evm, T, O> TransactionPoolExt for BaseTransactionPool<Client, S, Evm, T, O>
 where
-    Client: 'static,
+    Client: StateProviderFactory + 'static,
     Evm: 'static,
     BaseTransactionValidator<Client, T, Evm>: TransactionValidator<Transaction = T>,
     T: BasePooledTx + reth_transaction_pool::EthPoolTransaction + 'static,
@@ -2579,14 +2580,23 @@ where
             let _admission_guard = self.protocol_admission_lock.lock();
             // A reorg skips the state-diff listener, so its balances reach the
             // lane stores only here, before any admission can use the old ones.
+            // They are read from the latest state: the listener may already have
+            // applied a newer block than the one these accounts were loaded at.
             // Mined transactions are left for pruning below.
             if reorg {
-                let mut unaffordable = self.apply_lane_balances(
-                    update
-                        .changed_accounts
-                        .iter()
-                        .map(|account| (account.address, account.balance)),
-                );
+                let state = self.validator().validator().client().latest();
+                let balances: Vec<_> = update
+                    .changed_accounts
+                    .iter()
+                    .map(|account| {
+                        let latest = state
+                            .as_ref()
+                            .ok()
+                            .and_then(|state| state.account_balance(&account.address).ok());
+                        (account.address, latest.map_or(account.balance, Option::unwrap_or_default))
+                    })
+                    .collect();
+                let mut unaffordable = self.apply_lane_balances(balances.into_iter());
                 unaffordable.retain(|hash| !mined_transactions.contains(hash));
                 self.remove_from_stores(unaffordable, RemoveMode::Exact);
             }
@@ -7030,22 +7040,26 @@ mod tests {
     async fn a_reorg_balance_drop_removes_unaffordable_validity_transactions() {
         let (pool, client) = build_integration_pool();
         let drained = funded_signer(&client);
-        let funded = funded_signer(&client);
+        let refunded = funded_signer(&client);
         let unaffordable = add(&pool, validity_1559(&drained, 0, 1_000)).await;
-        let affordable = add(&pool, validity_1559(&funded, 0, 1_000)).await;
+        let affordable = add(&pool, validity_1559(&refunded, 0, 1_000)).await;
         let cost = *pool.get(&unaffordable).unwrap().transaction.cost();
+        client.add_account(drained.address(), ExtendedAccount::new(0, cost - U256::from(1)));
+        client.add_account(refunded.address(), ExtendedAccount::new(0, cost));
 
-        // The new branch leaves both nonces unchanged.
+        // The update was loaded before a newer block reached the latest state,
+        // so its balances are the reverse of the current ones. The new branch
+        // leaves both nonces unchanged.
         canonical_update(
             &pool,
             1,
             vec![
+                ChangedAccount { address: drained.address(), nonce: 0, balance: cost },
                 ChangedAccount {
-                    address: drained.address(),
+                    address: refunded.address(),
                     nonce: 0,
                     balance: cost - U256::from(1),
                 },
-                ChangedAccount { address: funded.address(), nonce: 0, balance: cost },
             ],
             vec![],
             PoolUpdateKind::Reorg,
@@ -7069,6 +7083,7 @@ mod tests {
         assert!(matches!(events.next().await, Some(TransactionEvent::Pending)));
 
         // Paying for the mined transaction leaves less than its cost.
+        client.add_account(signer.address(), ExtendedAccount::new(1, cost - U256::from(1)));
         let block_hash = canonical_update(
             &pool,
             1,
@@ -7098,6 +7113,7 @@ mod tests {
         let validated =
             pool.validator().validate_transaction(TransactionOrigin::External, transaction).await;
 
+        client.add_account(drained.address(), ExtendedAccount::new(0, cost - U256::from(1)));
         canonical_update(
             &pool,
             1,
