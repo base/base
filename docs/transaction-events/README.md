@@ -269,9 +269,10 @@ occupancy (in Datadog: `base.reth_txpool_builder_rpc_txs_rejected.count`,
 `base.reth_txpool_validity_evicted.count` and
 `base.reth_txpool_validity_pool_transactions`). Every other pool rejection
 reason is still journaled. A rejection for a lasting reason (such as
-`ReplacementUnderpriced`) is journaled once: for 30 s the builder answers resends
-of that extension-free transaction from the earlier rejection, without asking
-the pool again, and emits no second row. That row would share the first one's event
+`ReplacementUnderpriced`) is journaled once while the builder remembers it (up
+to 30 s, fewer if the cache is full and drops it): until then the builder answers
+resends of that extension-free transaction from the earlier rejection, without
+asking the pool again, and emits no second row. That row would share the first one's event
 ID; `txpool.builder_rpc.txs_rejected` still counts every answer. Consequence for readers: a forwarded transaction with
 neither `TXPOOL_VALIDATED_INSERT_ACCEPTED` nor `TXPOOL_VALIDATED_INSERT_REJECTED`
 from the leader did not necessarily fail to reach it. Capacity discards leave no
