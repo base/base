@@ -989,8 +989,9 @@ mod tests {
     }
 
     /// A resend is answered from an earlier rejection only if that rejection is about the
-    /// transaction itself. An internal pool error, a failed state read during validation, or a
-    /// limit on what the pool holds for the sender reaches the pool again.
+    /// transaction itself. After a failed state read during validation or a limit on what the
+    /// pool holds for the sender, both inserts reach the pool; the no-op pool answers each with an
+    /// internal pool error, which is not remembered either.
     #[rstest::rstest]
     #[case::failed_state_read(
         InvalidPoolTransactionError::other(BaseTxPoolError::TxBaseValidation {
