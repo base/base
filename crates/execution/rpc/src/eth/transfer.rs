@@ -13,7 +13,7 @@
 //!   checkpoint exists: when the frame's interpreter starts, or when the frame
 //!   ends successfully without running code.
 //! - A selfdestruct that moves ETH to another account produces a log. A
-//!   selfdestruct to itself burns the balance instead and leaves no log.
+//!   selfdestruct to itself transfers no ETH to another account, so it leaves no log.
 //! - Unlike EIP-7708 logs, these logs are not part of the receipts: they are
 //!   filtered out before the simulated block's receipts, logsBloom and
 //!   receiptsRoot are computed, so those fields do not depend on the flag.
@@ -97,10 +97,9 @@ impl EthTransfer {
 
 /// Inserts an `eth_simulateV1` transfer log for every committed non-zero ETH transfer.
 ///
-/// Frames push their pending transfer in `call`/`create`, and the log is journaled once the
-/// frame's checkpoint is known to survive its revert: in `initialize_interp`, or in
-/// `call_end`/`create_end` for frames that finish without running code. Selfdestruct transfers
-/// are journaled by the `selfdestruct` hook, inside the frame's checkpoint.
+/// `call`/`create` stage the transfer until `initialize_interp`, after the frame takes its
+/// checkpoint, or until the frame ends successfully if it runs no code. The `selfdestruct`
+/// hook stages a transfer for `call_end`/`create_end` to journal when the frame succeeds.
 #[derive(Debug, Default)]
 pub struct CommittedTransferInspector {
     /// One entry per open frame; holds the frame's transfer until its log is journaled.
@@ -160,9 +159,8 @@ impl<CTX: ContextTr> Inspector<CTX> for CommittedTransferInspector {
     }
 
     fn selfdestruct(&mut self, contract: Address, target: Address, value: U256) {
-        // The hook runs inside the frame's checkpoint: a frame that reverts takes its
-        // selfdestruct log with it. A zero balance moves no ETH, and a selfdestruct to the
-        // contract itself burns its balance rather than moving it; neither leaves a log.
+        // Stage the transfer until the frame ends successfully. With a zero balance or the
+        // contract itself as target, no ETH moves to another account, so there is no log.
         if value.is_zero() || contract == target {
             return;
         }
@@ -188,7 +186,6 @@ mod tests {
     const PROBE: Address = address!("0x0000000000000000000000000000000000000b0b");
     const REVERTER: Address = address!("0x00000000000000000000000000000000000c0de1");
     const FORWARDER: Address = address!("0x000000000000000000000000000000000000f0f0");
-    const SUICIDE: Address = address!("0x0000000000000000000000000000000000500c1d");
     const RECIPIENT: Address = address!("0x000000000000000000000000000000000000c0c0");
 
     /// `CALL(gas, to, value, 0, 0, 0, 0)` followed by `POP`, ignoring the call result.
@@ -229,8 +226,6 @@ mod tests {
         db.insert_account_info(REVERTER, account(reverter_code, 10));
         // Sends 1 wei to the recipient and returns.
         db.insert_account_info(FORWARDER, account(call_with_value(RECIPIENT, 1), 0));
-        // Self-destructs to RECIPIENT, carrying its whole balance.
-        db.insert_account_info(SUICIDE, account(selfdestruct_code(), 2));
 
         let mut evm = Context::mainnet()
             .with_db(db)
@@ -295,7 +290,7 @@ mod tests {
 
     #[test]
     fn skips_selfdestruct_to_itself() {
-        // `SELFDESTRUCT(ADDRESS)` burns PROBE's balance instead of moving it.
+        // `SELFDESTRUCT(ADDRESS)` transfers no ETH to another account, so it leaves no log.
         assert_eq!(traced_logs(vec![0x30, 0xff], 0), vec![]);
     }
 
