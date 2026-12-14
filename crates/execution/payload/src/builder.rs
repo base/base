@@ -15,7 +15,7 @@ use alloy_primitives::{Address, B256, TxHash, U256};
 use alloy_rpc_types_debug::ExecutionWitness;
 use alloy_rpc_types_engine::PayloadId;
 use base_common_chains::{BaseFeature, Upgrades};
-use base_common_consensus::{BaseTransaction, DepositReceiptExt, Predeploys};
+use base_common_consensus::{DEPOSIT_TX_TYPE_ID, DepositReceiptExt, Predeploys};
 use base_common_evm::{BaseSpecId, BaseTime, L1BlockInfo, MeteredGas};
 use base_common_rpc_types_engine::PayloadReady;
 use base_execution_base_tx::IntrinsicGas;
@@ -1580,6 +1580,21 @@ where
                 continue;
             }
 
+            // A sequencer's block should never contain blob or deposit transactions from the pool.
+            if tx.is_eip4844() || tx.is_type(DEPOSIT_TX_TYPE_ID) {
+                if has_validity_predicates {
+                    self.emit_validity_rejection(
+                        tx_hash,
+                        validity_consideration_index,
+                        "sequencer_transaction",
+                        "blob and deposit transactions are not built from the pool",
+                        true,
+                    );
+                }
+                Self::skip_current(&mut best_txs, tx.sender(), tx.nonce(), replay_independent);
+                continue;
+            }
+
             if coinbase_tip_affordability.insolvent_sender(tx, builder.evm_mut().db_mut()) {
                 trace!(
                     target: "payload_builder",
@@ -1601,21 +1616,6 @@ where
 
             let tx_encoded = tx.encoded_2718().into_owned();
             let tx = tx.clone_into_consensus();
-
-            // A sequencer's block should never contain blob or deposit transactions from the pool.
-            if tx.is_eip4844() || tx.is_deposit() {
-                if has_validity_predicates {
-                    self.emit_validity_rejection(
-                        tx_hash,
-                        validity_consideration_index,
-                        "sequencer_transaction",
-                        "blob and deposit transactions are not built from the pool",
-                        true,
-                    );
-                }
-                Self::skip_current(&mut best_txs, tx.signer(), tx.nonce(), replay_independent);
-                continue;
-            }
 
             if self.cancel.is_cancelled() {
                 cancelled = true;
@@ -1949,7 +1949,7 @@ mod tests {
     };
 
     use alloy_consensus::{
-        Header, SignableTransaction, Transaction, TxEip1559, transaction::Recovered,
+        Header, Sealed, SignableTransaction, Transaction, TxEip1559, transaction::Recovered,
     };
     use alloy_eips::eip2718::Encodable2718;
     use alloy_evm::Evm;
@@ -2862,6 +2862,38 @@ mod tests {
             [("insufficient_funds".into(), false.into())]
         );
         assert!(evicted.lock().unwrap().is_empty());
+    }
+
+    /// Pool deposits are never built and are rejected permanently, even when their sender is
+    /// unfunded.
+    #[test]
+    fn native_builder_rejects_unfunded_pool_deposit_as_sequencer_transaction() {
+        let event_capture = TransactionEventCapture::install();
+        let sender = Address::repeat_byte(0x58);
+        let envelope = BaseTxEnvelope::Deposit(Sealed::new(TxDeposit {
+            from: sender,
+            to: TxKind::Call(Address::repeat_byte(0x59)),
+            value: U256::ONE,
+            gas_limit: 100_000,
+            ..Default::default()
+        }));
+        let encoded_len = envelope.encode_2718_len();
+        let deposit =
+            BasePooledTransaction::new(Recovered::new_unchecked(envelope, sender), encoded_len)
+                .with_validity_predicates(block_one_predicate());
+        let deposit_hash = *deposit.hash();
+
+        let outcome = build_parkable_pool_payload(
+            pool_payload_context(DENIM_TIMESTAMP),
+            TestParkableTransactions::new(vec![deposit]),
+            &[],
+        );
+
+        assert_eq!(included_tx_count(outcome), 0);
+        assert_eq!(
+            builder_rejections(&event_capture, deposit_hash),
+            [("sequencer_transaction".into(), true.into())]
+        );
     }
 
     /// Execution checks the nonce before the balance, so an unfunded candidate with a nonce gap

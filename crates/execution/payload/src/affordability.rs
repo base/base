@@ -1,4 +1,5 @@
-//! Build-time check that a declared Base transaction coinbase tip is payable.
+//! Build-time checks that a pool transaction's sender, and a declared Base
+//! transaction coinbase tip, can be paid.
 
 use alloy_primitives::{Address, U256};
 use base_common_evm::{BaseFeature, BaseSpecId, L1BlockInfo};
