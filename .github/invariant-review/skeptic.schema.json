@@ -5,7 +5,7 @@
   "properties": {
     "verdicts": {
       "type": "array",
-      "maxItems": 25,
+      "maxItems": 15,
       "items": {
         "type": "object",
         "additionalProperties": false,

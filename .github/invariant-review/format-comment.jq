@@ -31,7 +31,9 @@ def uri_path:
   tostring | gsub("^\\./+"; "") | split("/") | map(@uri) | join("/");
 
 def finding_key:
-  [(.invariant | clean(64)), (.file | gsub("^\\./+"; "") | clean(200))] | tojson | @base64;
+  if (.comment_key // "") != "" then .comment_key
+  else [(.invariant | clean(64)), (.file | gsub("^\\./+"; "") | clean(200))] | tojson | @base64
+  end;
 
 def body_start: "<!-- INVARIANT_REVIEW_BODY_START -->";
 def body_end: "<!-- INVARIANT_REVIEW_BODY_END -->";

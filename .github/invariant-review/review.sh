@@ -156,7 +156,7 @@ if [ -n "$prior_comments" ] && [ -s "$prior_comments" ]; then
     | group_by(.key)
     | map(.[-1])
     | sort_by(.id)
-    | .[-20:]
+    | .[-10:]
   ' "$prior_comments" > "$out/prior-open.json"
 else
   echo '[]' > "$out/prior-open.json"
@@ -180,7 +180,7 @@ hunter_count="$(jq '.candidates | length' "$out/hunter.json")"
 jq --slurpfile prior "$out/prior-open.json" '
   def norm_file: gsub("^\\./+"; "");
   def pair_key($inv; $file): ($inv + "\u0000" + ($file | norm_file));
-  ($prior[0] | map({ (pair_key(.invariant; .file)): .body }) | add // {}) as $prior_by_pair
+  ($prior[0] | map({ (pair_key(.invariant; .file)): { key: .key, body: .body } }) | add // {}) as $prior_by_pair
   | (
       [
         .candidates[]
@@ -196,7 +196,7 @@ jq --slurpfile prior "$out/prior-open.json" '
             why_new: .why_new
           }
           + (if .open_fact then {open_fact: .open_fact} else {} end)
-          + (if $prior_by_pair[$pk] != null then {prior_finding: $prior_by_pair[$pk]} else {} end)
+          + (if $prior_by_pair[$pk] != null then {prior_key: $prior_by_pair[$pk].key, prior_finding: $prior_by_pair[$pk].body} else {} end)
       ]
     ) as $from_hunter
   | ($from_hunter | map(pair_key(.invariant; .file))) as $hunter_keys
@@ -207,6 +207,7 @@ jq --slurpfile prior "$out/prior-open.json" '
         | select(($hunter_keys | index($pk)) == null)
         | {
             source: "prior_open",
+            prior_key: .key,
             invariant: .invariant,
             file: (.file | norm_file),
             prior_finding: .body
@@ -235,7 +236,14 @@ fi
   printf -- '- Post-PR repository: current working directory\n'
 } > "$out/skeptic.prompt.txt"
 
-run_agent skeptic high "Read,Grep,Glob" 45 15 "$out/skeptic.prompt.txt"
+skeptic_turns=45
+skeptic_minutes=15
+if [ "$cand_count" -gt 5 ]; then
+  skeptic_turns=$((45 + (cand_count - 5) * 6))
+  if [ "$skeptic_turns" -gt 90 ]; then skeptic_turns=90; fi
+  skeptic_minutes=20
+fi
+run_agent skeptic high "Read,Grep,Glob" "$skeptic_turns" "$skeptic_minutes" "$out/skeptic.prompt.txt"
 
 # Fail closed if Skeptic did not cover every candidate index 0..N-1 exactly once.
 jq -e --slurpfile c "$out/candidates.json" \
@@ -259,6 +267,7 @@ jq \
         invariant: $cand.invariant,
         invariant_file: ($loc.file // $fallback_file // null),
         invariant_line: ($loc.line // null),
+        comment_key: ($cand.prior_key // null),
         verdict: $v.verdict,
         title: $v.title,
         file: $v.file,
