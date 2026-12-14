@@ -84,15 +84,14 @@ impl ChallengerService {
         )
         .await
         .map_err(|e| eyre::eyre!("failed to construct tx manager: {e}"))?;
-        // Driver and BondManager share one SimpleTxManager (ChallengeSubmitter routes
-        // through `send_async` so concurrent sends reserve monotonic nonces and never
-        // reset the cache on SendTimeout). Running BondManager in the background removes
-        // inline Driver::step() stalls and sequential confirmation waits across bond
-        // batches, though sharing one EOA still couples L1 inclusion in two cases until
-        // a dedicated bond signer is added:
-        // 1. An unmined bond tx at nonce N blocks L1 inclusion of a dispute tx at N+1.
-        // 2. A pre-publish bond failure after Driver publishes N+1 returns N to the
-        //    reuse pool, leaving N+1 behind a nonce gap until a later send reclaims N.
+        // Driver and BondManager share one SimpleTxManager, serialized through
+        // ChallengeSubmitter's send mutex so TxManager::send() stays single-flight
+        // (gas estimation runs before nonce allocation, avoiding both concurrent
+        // SendTimeout nonce-reset collisions and pre-publish nonce-gap deadlocks).
+        // Running BondManager in the background keeps L1 discovery and reads out of
+        // Driver::step() and caps dispute waiting to at most the single in-flight
+        // bond tx; a dedicated bond signer remains a follow-up to eliminate single-tx
+        // head-of-line waiting on the shared EOA.
         let submitter = ChallengeSubmitter::new(tx_manager.clone());
 
         let read_provider = RootProvider::new_http(l1_rpc_url.clone());
@@ -246,18 +245,31 @@ impl ChallengerService {
     {
         // Drop guard ensures child tasks are cancelled even if the driver future panics.
         let cancel_guard = cancel.clone().drop_guard();
+        let mut close_tx_manager = Some(close_tx_manager);
+        let mut close_once = || {
+            if let Some(close) = close_tx_manager.take() {
+                close();
+            }
+        };
         tokio::pin!(driver);
 
-        let bond_exit = if let Some(handle) = bond_handle.as_mut() {
+        let mut shutdown_closed = false;
+        let bond_exit = loop {
             tokio::select! {
-                () = &mut driver => None,
-                result = handle => {
+                () = &mut driver => break None,
+                () = cancel.cancelled(), if !shutdown_closed => {
+                    shutdown_closed = true;
+                    ready.store(false, Ordering::SeqCst);
+                    close_once();
+                }
+                result = async { bond_handle.as_mut().expect("guarded").await }, if bond_handle.is_some() => {
                     bond_handle = None;
                     let unexpected = !cancel.is_cancelled();
                     if unexpected {
                         ready.store(false, Ordering::SeqCst);
                         cancel.cancel();
                     }
+                    close_once();
                     let err = match result {
                         Ok(()) if unexpected => {
                             Some(eyre::eyre!("bond manager task exited unexpectedly"))
@@ -269,18 +281,15 @@ impl ChallengerService {
                         warn!(error = %err, "Bond manager stopped unexpectedly, shutting down...");
                     }
                     driver.await;
-                    err
+                    break err;
                 }
             }
-        } else {
-            driver.await;
-            None
         };
         drop(cancel_guard);
 
         info!("Driver stopped, shutting down...");
         ready.store(false, Ordering::SeqCst);
-        close_tx_manager();
+        close_once();
 
         let bond_shutdown_err = if let Some(handle) = bond_handle {
             match handle.await {
@@ -429,5 +438,52 @@ mod tests {
         assert!(driver_finished.load(Ordering::SeqCst));
         assert!(!ready.load(Ordering::SeqCst));
         assert!(tx_closed.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn shutdown_closes_tx_manager_while_driver_is_running() {
+        let cancel = CancellationToken::new();
+        let ready = AtomicBool::new(true);
+        let tx_closed = Arc::new(tokio::sync::Notify::new());
+        let tx_closed_flag = Arc::new(AtomicBool::new(false));
+        let health_cancel = cancel.child_token();
+        let bond_cancel = cancel.child_token();
+
+        let tx_closed_driver = Arc::clone(&tx_closed);
+        let driver = async move {
+            // Simulate Driver blocked on ChallengeSubmitter's send_lock until tx_manager closes.
+            tx_closed_driver.notified().await;
+        };
+        let health_handle = tokio::spawn(async move {
+            health_cancel.cancelled().await;
+            Ok(())
+        });
+        let bond_handle = tokio::spawn(async move {
+            bond_cancel.cancelled().await;
+        });
+
+        let cancel_trigger = cancel.clone();
+        tokio::spawn(async move {
+            cancel_trigger.cancel();
+        });
+
+        let tx_closed_cb = Arc::clone(&tx_closed);
+        let tx_closed_flag_cb = Arc::clone(&tx_closed_flag);
+        let result = ChallengerService::run_until_shutdown(
+            &cancel,
+            &ready,
+            driver,
+            Some(bond_handle),
+            health_handle,
+            move || {
+                tx_closed_flag_cb.store(true, Ordering::SeqCst);
+                tx_closed_cb.notify_one();
+            },
+        )
+        .await;
+
+        assert!(result.is_ok());
+        assert!(!ready.load(Ordering::SeqCst));
+        assert!(tx_closed_flag.load(Ordering::SeqCst));
     }
 }

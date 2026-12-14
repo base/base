@@ -8,29 +8,33 @@
 //!    with a ZK proof to refute the fraudulent challenge.
 //! 3. **Wrong ZK proposal** — `nullify()` with a ZK proof.
 
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 
 use alloy_primitives::{Address, B256, Bytes};
 use base_proof_contracts::{encode_challenge_calldata, encode_nullify_calldata};
 use base_tx_manager::{TxCandidate, TxManager};
+use tokio::sync::Mutex;
 use tracing::{debug, info};
 
 use crate::{ChallengeSubmitError, ChallengerMetrics, DisputeIntent};
 
 /// Submits dispute, bond, and anchor transactions to L1.
 ///
-/// Submissions go through [`TxManager::send_async`] so concurrent callers
-/// sharing one [`SimpleTxManager`](base_tx_manager::SimpleTxManager) reserve
-/// monotonic nonces and never reset the nonce cache on `SendTimeout`.
+/// Clones share an async send mutex so [`TxManager::send`] remains single-flight
+/// across concurrent `Driver` and `BondManager` loops sharing one EOA. Keeping
+/// sends single-flight runs gas estimation before nonce allocation and avoids
+/// both concurrent `SendTimeout` nonce-reset collisions and pre-publish nonce-gap
+/// deadlocks.
 #[derive(Debug, Clone)]
 pub struct ChallengeSubmitter<T> {
     tx_manager: T,
+    send_lock: Arc<Mutex<()>>,
 }
 
 impl<T: TxManager> ChallengeSubmitter<T> {
     /// Creates a new [`ChallengeSubmitter`] backed by the given transaction manager.
-    pub const fn new(tx_manager: T) -> Self {
-        Self { tx_manager }
+    pub fn new(tx_manager: T) -> Self {
+        Self { tx_manager, send_lock: Arc::new(Mutex::new(())) }
     }
 
     /// Returns the address that will submit transactions on-chain.
@@ -94,6 +98,7 @@ impl<T: TxManager> ChallengeSubmitter<T> {
             "sending tx candidate",
         );
 
+        let _send_guard = self.send_lock.lock().await;
         match intent {
             DisputeIntent::Nullify => ChallengerMetrics::nullify_tx_submitted_total().increment(1),
             DisputeIntent::Challenge => {
@@ -101,7 +106,7 @@ impl<T: TxManager> ChallengeSubmitter<T> {
             }
         }
         let start = Instant::now();
-        let result = self.tx_manager.send_async(candidate).await.await;
+        let result = self.tx_manager.send(candidate).await;
         let latency = start.elapsed();
 
         let (status_label, succeeded) = match &result {
@@ -147,8 +152,9 @@ impl<T: TxManager> ChallengeSubmitter<T> {
             "sending bond transaction"
         );
 
+        let _send_guard = self.send_lock.lock().await;
         let start = Instant::now();
-        let receipt = self.tx_manager.send_async(candidate).await.await?;
+        let receipt = self.tx_manager.send(candidate).await?;
         let latency = start.elapsed();
         ChallengerMetrics::bond_tx_latency_seconds().record(latency.as_secs_f64());
         let tx_hash = receipt.transaction_hash;

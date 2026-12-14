@@ -459,11 +459,17 @@ impl<C: Clock> BondManager<C> {
         submitter: &ChallengeSubmitter<T>,
         cancel: &CancellationToken,
     ) -> eyre::Result<()> {
-        let (weth_client, delay) =
-            self.weth_client_and_delay(verifier_client, game_address).await?;
+        let (weth_client, delay) = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Ok(()),
+            result = self.weth_client_and_delay(verifier_client, game_address) => result?,
+        };
 
-        let delay_started_at =
-            weth_client.withdrawal_timestamp(game_address, bond_recipient).await?;
+        let delay_started_at = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Ok(()),
+            result = weth_client.withdrawal_timestamp(game_address, bond_recipient) => result?,
+        };
         if delay_started_at == 0 {
             debug!(game = %game_address, recipient = %bond_recipient, "bond marked unlocked without DelayedWETH withdrawal state");
             return Ok(());
@@ -479,6 +485,10 @@ impl<C: Clock> BondManager<C> {
                 remaining_secs = ready_at.saturating_sub(now),
                 "waiting for DelayedWETH delay"
             );
+            return Ok(());
+        }
+
+        if cancel.is_cancelled() {
             return Ok(());
         }
 
@@ -1212,5 +1222,95 @@ mod tests {
             .then_some(value)
         });
         assert!(matches!(resolve_errors, Some(DebugValue::Counter(1))));
+    }
+
+    #[tokio::test]
+    async fn try_withdraw_if_ready_cancels_hanging_weth_rpc() {
+        let claim_addr = claim_addr();
+        let verifier = verifier(game_state(claim_addr, Address::ZERO, 2_000_000_000, true));
+        let (submitter, tx_manager) = bond_submitter(vec![]);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rpc_url: url::Url =
+            format!("http://{}", listener.local_addr().unwrap()).parse().unwrap();
+        let connected = Arc::new(tokio::sync::Notify::new());
+        let connected_srv = Arc::clone(&connected);
+        let server_handle = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            connected_srv.notify_one();
+            std::future::pending::<()>().await;
+        });
+
+        let mut mgr = manager(claim_addr, rpc_url, fixed_clock(2_000_000_000), false);
+        let cancel = CancellationToken::new();
+        let cancel_scan = cancel.clone();
+        let scan_handle = tokio::spawn(async move {
+            mgr.discover_claimable_games(&*verifier, &submitter, &cancel_scan).await
+        });
+
+        connected.notified().await;
+        cancel.cancel();
+
+        scan_handle.await.unwrap().unwrap();
+        server_handle.abort();
+        assert!(tx_manager.recorded_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn try_withdraw_if_ready_skips_claim_credit_when_cancelled_during_read() {
+        struct CancellingClock {
+            wall_unix: u64,
+            cancel: CancellationToken,
+        }
+
+        impl Clock for CancellingClock {
+            fn now(&self) -> Duration {
+                Duration::from_secs(self.wall_unix)
+            }
+
+            fn sleep(&self, _duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+                Box::pin(std::future::pending())
+            }
+
+            fn interval(&self, _period: Duration) -> BoxStream<'static, ()> {
+                Box::pin(futures::stream::pending())
+            }
+
+            fn wall_clock_unix_secs(&self) -> u64 {
+                self.cancel.cancel();
+                self.wall_unix
+            }
+        }
+
+        let claim_addr = claim_addr();
+        let verifier = verifier(game_state(claim_addr, Address::ZERO, 2_000_000_000, true));
+        let (submitter, tx_manager) = bond_submitter(vec![]);
+        let cancel = CancellationToken::new();
+
+        // Both DelayedWETH RPC reads complete with a ready withdrawal timestamp; cancellation
+        // fires right after the reads (in wall_clock_unix_secs) so the post-read cancel guard
+        // must skip send_claim_credit().
+        let (rpc_url, server_handle) =
+            delayed_weth_rpc(vec![u256(60), format!("{}{}", u256(1_000_000), u256(1_000))]);
+
+        let factory = Arc::new(MockDisputeGameFactory::new(vec![factory_game(0, 0)]));
+        let mut mgr = BondManager::new(
+            BondManagerConfig {
+                claim_addresses: vec![claim_addr],
+                l1_rpc_url: rpc_url,
+                lookback: 1000,
+                discovery_interval: TEST_DISCOVERY_INTERVAL,
+                metrics_enabled: false,
+            },
+            factory,
+            Arc::new(MockL2Provider::default()),
+            CancellingClock { wall_unix: 2_000_000_000, cancel: cancel.clone() },
+        );
+
+        mgr.discover_claimable_games(&*verifier, &submitter, &cancel).await.unwrap();
+        server_handle.join().unwrap();
+
+        assert!(cancel.is_cancelled());
+        assert!(tx_manager.recorded_calls().is_empty());
     }
 }
