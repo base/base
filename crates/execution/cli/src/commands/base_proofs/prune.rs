@@ -62,15 +62,15 @@ pub struct PruneCommand<C: ChainSpecParser> {
     /// The batch size for pruning operations.
     ///
     /// Each batch materializes up to this many blocks of change-set keys before committing, so
-    /// reduce this value to bound memory usage when pruning a large range.
+    /// reduce this value to bound memory usage when pruning a large range. Defaults to `10_000`
+    /// for `RocksDB` and `1_000` for `MDBX`.
     #[arg(
         long = "proofs-history.prune-batch-size",
         visible_alias = "proofs.prune-batch-size",
-        default_value_t = 10_000,
         value_name = "PROOFS_HISTORY_PRUNE_BATCH_SIZE",
         value_parser = clap::value_parser!(u64).range(1..)
     )]
-    pub proofs_history_prune_batch_size: u64,
+    pub proofs_history_prune_batch_size: Option<u64>,
 }
 
 impl<C: ChainSpecParser<ChainSpec = BaseChainSpec>> PruneCommand<C> {
@@ -114,7 +114,7 @@ impl<C: ChainSpecParser<ChainSpec = BaseChainSpec>> PruneCommand<C> {
                     storage,
                     provider_factory,
                     proofs_history_window,
-                    proofs_history_prune_batch_size,
+                    proofs_history_prune_batch_size.unwrap_or(10_000),
                 )?;
             }
             ProofsHistoryDbBackend::Mdbx => {
@@ -127,7 +127,7 @@ impl<C: ChainSpecParser<ChainSpec = BaseChainSpec>> PruneCommand<C> {
                     storage,
                     provider_factory,
                     proofs_history_window,
-                    proofs_history_prune_batch_size,
+                    proofs_history_prune_batch_size.unwrap_or(1_000),
                 )?;
             }
         }
@@ -181,7 +181,7 @@ mod tests {
         let args = ["prune", "--proofs-history.storage-path", "/tmp/proofs"];
         let command = PruneCommand::<BaseChainSpecParser>::parse_from(args);
         assert_eq!(command.proofs_history_window, 6_480_000);
-        assert_eq!(command.proofs_history_prune_batch_size, 10_000);
+        assert_eq!(command.proofs_history_prune_batch_size, None);
         for flag in ["--proofs-history.window", "--proofs.window"] {
             let command = PruneCommand::<BaseChainSpecParser>::try_parse_from(
                 args.into_iter().chain([flag, "1"]),
