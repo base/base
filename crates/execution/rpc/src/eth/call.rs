@@ -354,7 +354,7 @@ where
                     let (body, senders) = block.split();
                     let (mut header, body) =
                         <BaseBlock as reth_primitives_traits::Block>::split(body);
-                    header.withdrawals_root = Some(root);
+                    header.withdrawals_root = root;
                     block =
                         RecoveredBlock::new_sealed(SealedBlock::seal_parts(header, body), senders);
                 }
@@ -479,28 +479,29 @@ where
     ///
     /// An untouched passer keeps a post-Isthmus parent's root, and storage the cache fully knows,
     /// such as one replaced by a `state` override, is rooted over its cached slots alone. Other
-    /// changes are layered over the trie of the base block, `depth` blocks below the head, which,
-    /// as for `eth_getProof`, must be within the proof window.
+    /// changes are layered over the trie of the base block, `depth` blocks below the head. As for
+    /// `eth_getProof`, that is limited to the proof window; beyond it the root is `None`, so the
+    /// header omits it rather than fail the simulation.
     pub fn simulated_withdrawals_root<DB>(
         &self,
         db: &State<DB>,
         parent: &SealedHeader<Header>,
         state: &impl StorageRootProvider,
         depth: u64,
-    ) -> Result<B256, EthApiError> {
+    ) -> Result<Option<B256>, EthApiError> {
         let passer = Predeploys::L2_TO_L1_MESSAGE_PASSER;
         let changed =
             db.cache.accounts.get(&passer).filter(|cached| !cached.status.is_not_modified());
         let storage =
             changed.and_then(|cached| cached.account.as_ref()).map(|account| &account.storage);
         if changed.is_some_and(|cached| cached.status.is_storage_known()) {
-            return Ok(storage_root_unhashed(
+            return Ok(Some(storage_root_unhashed(
                 storage
                     .into_iter()
                     .flatten()
                     .filter(|(_, value)| !value.is_zero())
                     .map(|(slot, value)| (B256::from(*slot), *value)),
-            ));
+            )));
         }
         if changed.is_none()
             && self
@@ -509,15 +510,15 @@ where
                 .is_feature_active_at_timestamp(BaseFeature::L2ToL1MessageRoot, parent.timestamp())
             && let Some(root) = parent.withdrawals_root()
         {
-            return Ok(root);
+            return Ok(Some(root));
         }
         if depth > self.inner.eth_api.eth_proof_window() {
-            return Err(EthApiError::ExceedsMaxProofWindow);
+            return Ok(None);
         }
-        Ok(state.storage_root(
+        Ok(Some(state.storage_root(
             passer,
             storage.map(HashedStorage::from_plain_storage).unwrap_or_default(),
-        )?)
+        )?))
     }
 
     /// Layers `forecast`'s pre-execution transition state beneath `overrides`.

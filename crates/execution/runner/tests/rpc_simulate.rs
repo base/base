@@ -318,14 +318,11 @@ async fn simulation_reports_post_isthmus_withdrawals_root() -> eyre::Result<()> 
                 .await?;
         assert_eq!(roots, vec![json!(keccak256([0x80]))]);
 
-        // The default proof window is 0: an untouched passer still reuses genesis's root, but
-        // layering a write over genesis's trie is refused like `eth_getProof`.
-        let roots = simulate(trace_transfers, json!("0x0"), json!([{}])).await?;
-        assert_eq!(roots, vec![genesis_root.clone()]);
-        let error = simulate(trace_transfers, json!("0x0"), json!([{ "calls": [write] }]))
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("proof window"), "{error}");
+        // The default proof window is 0: an untouched passer still reuses genesis's root, but a
+        // write on genesis would need its historical trie, so the root is omitted.
+        let roots =
+            simulate(trace_transfers, json!("0x0"), json!([{}, { "calls": [write] }])).await?;
+        assert_eq!(roots, vec![genesis_root.clone(), Value::Null]);
     }
     Ok(())
 }
