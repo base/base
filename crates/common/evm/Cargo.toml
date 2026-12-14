@@ -56,6 +56,11 @@ alloy-primitives = { workspace = true, default-features = false }
 revm = { workspace = true, features = ["optional_fee_charge"] }
 base-precompile-storage = { workspace = true, features = ["test-utils"] }
 serde_json = { workspace = true, default-features = false, features = ["alloc", "preserve_order"] }
+criterion.workspace = true
+
+[[bench]]
+name = "b20_call_cost"
+harness = false
 
 [features]
 default = [ "blst", "c-kzg", "portable", "secp256k1", "std" ]

@@ -3573,6 +3573,7 @@ dependencies = [
  "base-execution-base-tx",
  "base-metrics",
  "base-precompile-storage",
+ "criterion",
  "k256 0.13.4",
  "metrics",
  "reth-evm",

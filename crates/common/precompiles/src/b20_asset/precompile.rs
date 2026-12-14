@@ -30,7 +30,7 @@ impl B20AssetPrecompile {
     {
         let storage_features = UpgradeGatedStorageFeatures::from_upgrade(upgrade);
         base_precompile!(
-            alloc::format!("B20AssetToken@{token_address}"),
+            "B20AssetToken",
             storage_features: storage_features,
             |ctx, calldata| {
             let observer = observer.clone();

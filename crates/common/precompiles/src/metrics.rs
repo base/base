@@ -1,6 +1,6 @@
 //! Low-cardinality metadata for observing native precompile calls.
 
-use alloc::{borrow::Cow, string::ToString};
+use alloc::borrow::Cow;
 #[cfg(feature = "metrics")]
 use std::time::Instant;
 
@@ -509,10 +509,10 @@ impl PrecompileMetricLabels {
             return Self::unknown();
         };
         if let Some(method) = IB20Asset::IB20AssetCalls::name_by_selector(selector) {
-            return Cow::Owned(method.to_string());
+            return Cow::Borrowed(method);
         }
         if let Some(method) = IB20::IB20Calls::name_by_selector(selector) {
-            return Cow::Owned(method.to_string());
+            return Cow::Borrowed(method);
         }
         Self::unknown()
     }
@@ -532,10 +532,10 @@ impl PrecompileMetricLabels {
             return Self::unknown();
         };
         if let Some(method) = IB20Stablecoin::IB20StablecoinCalls::name_by_selector(selector) {
-            return Cow::Owned(method.to_string());
+            return Cow::Borrowed(method);
         }
         if let Some(method) = IB20::IB20Calls::name_by_selector(selector) {
-            return Cow::Owned(method.to_string());
+            return Cow::Borrowed(method);
         }
         Self::unknown()
     }

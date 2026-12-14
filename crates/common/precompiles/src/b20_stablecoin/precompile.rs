@@ -29,7 +29,7 @@ impl B20StablecoinPrecompile {
     {
         let storage_features = UpgradeGatedStorageFeatures::from_upgrade(upgrade);
         base_precompile!(
-            alloc::format!("B20StablecoinToken@{token_address}"),
+            "B20StablecoinToken",
             storage_features: storage_features,
             |ctx, calldata| {
             let observer = observer.clone();
