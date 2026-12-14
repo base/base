@@ -2593,6 +2593,15 @@ where
                         .map(|lane_id| (lane_id, Some(transaction.nonce().saturating_add(1))))
                 }));
             }
+            // Channel lanes follow only the sidecar, which is pruned already, so
+            // re-anchor them before releasing the lock: a concurrent admission
+            // syncing one would otherwise rebase it on the stale cursor and demote
+            // its executable transactions. Protocol-nonce lanes follow reth's pool
+            // and are re-anchored once its update below has finished.
+            self.sync_validity_lanes(
+                touched_lanes.iter().copied().filter(|(lane_id, _)| !lane_id.1.is_zero()),
+                false,
+            );
             let mut guard = self.guard.write();
             for hash in &mined_transactions {
                 guard.release(hash);
@@ -8756,6 +8765,51 @@ mod tests {
         let error = readmission.unwrap_err().kind;
         assert!(matches!(error, PoolErrorKind::AlreadyImported), "{error:?}");
         assert_gone(&pool, mined);
+    }
+
+    /// Mining a sidecar head moves the validity successor on its channel to the front of the
+    /// channel. A concurrent admission that re-syncs the channel while reth's update is still
+    /// running must see that move; re-anchoring on the pre-block cursor would put the successor
+    /// behind a gap, where validity-pool eviction ranks it below every executable transaction.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn canonical_prune_reanchors_channel_validity_lanes_before_reth_update() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let channel = U256::from(3);
+        let lane = (signer.address(), channel);
+        let sidecar0 = add(&pool, self_paid_eoa_base_tx(&signer, channel, 0, 0, 1_000)).await;
+        let successor = add(&pool, validity_base_tx(&signer, channel, 1, 1_000)).await;
+        assert!(is_pending(&pool, successor));
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let reth_pool = pool.protocol_pool.inner().get_pool_data();
+        let maintenance = {
+            let pool = pool.clone();
+            std::thread::spawn(move || commit_block(&pool, 1, Vec::new(), vec![sidecar0]))
+        };
+        while in_sidecar_pool(&pool, sidecar0) {
+            assert!(Instant::now() < deadline, "the sidecar head was not pruned");
+            std::thread::yield_now();
+        }
+        {
+            // Maintenance is now held at reth's pool lock. Taking the admission lock waits out
+            // the early locked section, then re-syncs the channel as a sidecar admission on it
+            // would.
+            let _admission = pool.protocol_admission_lock.lock();
+            pool.sync_validity_lanes([(lane, None)], false);
+            let validity = pool.validity.pool.read();
+            assert_eq!(validity.lane_cursor(&lane).map(|cursor| cursor.state_nonce), Some(1));
+            assert!(
+                validity.pending_transactions().iter().any(|tx| *tx.hash() == successor),
+                "the successor fell behind a gap"
+            );
+        }
+        drop(reth_pool);
+        maintenance.join().unwrap();
+
+        assert_gone(&pool, sidecar0);
+        assert_store(&pool, successor, PoolStore::Validity);
+        assert!(is_pending(&pool, successor));
     }
 
     #[tokio::test]
