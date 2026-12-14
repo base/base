@@ -773,7 +773,7 @@ impl<Txs> Builder<'_, Txs> {
         let gas_cap = if gas_cap == 0 { u64::MAX } else { gas_cap.max(ctx.parent().gas_limit()) };
         if gas_limit > gas_cap
             && header_provider
-                .header_by_number(ctx.parent().number() + 1)?
+                .header_by_number(ctx.parent().number().saturating_add(1))?
                 .is_none_or(|header| header.gas_limit() < gas_limit)
         {
             return Err(PayloadBuilderError::other(BasePayloadBuilderError::GasLimitExceedsCap {
