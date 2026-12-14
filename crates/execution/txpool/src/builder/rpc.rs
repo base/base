@@ -25,7 +25,7 @@ use tracing::debug;
 
 use super::metrics::Metrics as BuilderApiMetrics;
 use crate::{
-    BasePooledTransaction, NoExtensions, PoolRejectionLabel, ValidatedTransaction,
+    BasePooledTransaction, BasePooledTx, NoExtensions, PoolRejectionLabel, ValidatedTransaction,
     ValidatedTransactionExtensions, ValiditySignatureMetrics, ValiditySignatureMode,
 };
 
@@ -260,8 +260,9 @@ where
     ///
     /// Remembered rejections are keyed by transaction hash, which does not cover extensions, so
     /// only extension-free (`External`) inserts are answered from or recorded in them. An
-    /// underpriced replacement is answered only while the sender's nonce slot is still occupied,
-    /// so it is validated again as soon as the incumbent leaves the pool.
+    /// underpriced replacement is answered only while the sender's protocol nonce slot is still
+    /// occupied, so it is validated again as soon as the incumbent leaves the pool. Base sidecar
+    /// transactions hold a different slot, so their underpriced replacements are always validated.
     fn recently_rejected(
         &self,
         pool_tx: &BasePooledTransaction,
@@ -272,10 +273,11 @@ where
         }
         let (label, error, replacement) = self.rejected.get(pool_tx.hash())?;
         if replacement
-            && self
-                .pool
-                .get_transaction_by_sender_and_nonce(pool_tx.sender(), pool_tx.nonce())
-                .is_none()
+            && (pool_tx.is_base_tx_sidecar_transaction()
+                || self
+                    .pool
+                    .get_transaction_by_sender_and_nonce(pool_tx.sender(), pool_tx.nonce())
+                    .is_none())
         {
             return None;
         }

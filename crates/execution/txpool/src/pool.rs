@@ -3812,6 +3812,33 @@ mod tests {
         assert_store(&pool, *underpriced.hash(), PoolStore::Protocol);
     }
 
+    /// A Base sidecar transaction's replacement slot is its nonce channel, not the protocol nonce
+    /// slot, so a protocol transaction at the same nonce does not keep its remembered
+    /// underpriced replacement alive once the channel incumbent leaves.
+    #[tokio::test]
+    async fn rpc_insert_admits_a_rejected_channel_replacement_once_its_incumbent_leaves() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let channel = U256::from(1);
+        add(&pool, signed_1559(&signer, 0)).await;
+        let incumbent = add(&pool, self_paid_eoa_base_tx(&signer, channel, 0, 0, 1_000)).await;
+        let underpriced = self_paid_eoa_base_tx(&signer, channel, 0, 0, 1_001);
+        let handler = validity_handler(&pool);
+        let first = handler.insert_validated_transaction(forwarded(&underpriced, Vec::new()));
+        assert_eq!(
+            first.await.unwrap_err().message(),
+            format!(
+                "pool rejected transaction: {}",
+                PoolError::new(*underpriced.hash(), PoolErrorKind::ReplacementUnderpriced)
+            )
+        );
+
+        pool.remove_transactions(vec![incumbent]);
+        let resend = handler.insert_validated_transaction(forwarded(&underpriced, Vec::new()));
+        assert_eq!(resend.await, Ok(()));
+        assert_store(&pool, *underpriced.hash(), PoolStore::Sidecar);
+    }
+
     /// The builder remembers at most its capacity of rejections. Within it every resend is
     /// answered from memory; past it, a rejection the cache did not keep reaches the pool again.
     #[rstest::rstest]
