@@ -42,12 +42,10 @@ impl PreimageProvider {
     pub fn relabel(node: TrieNode) -> TrieNode {
         match node {
             TrieNode::Blinded(blinded) => TrieNode::new_blinded(Self::label(blinded.commitment())),
-            TrieNode::Extension { prefix, node } => {
-                TrieNode::Extension { prefix, node: alloc::boxed::Box::new(Self::relabel(*node)) }
+            TrieNode::Extension(ext) => {
+                TrieNode::new_extension(ext.prefix, Self::relabel(ext.node))
             }
-            TrieNode::Branch { stack } => {
-                TrieNode::Branch { stack: stack.into_iter().map(Self::relabel).collect() }
-            }
+            TrieNode::Branch(branch) => TrieNode::Branch(branch.map_children(Self::relabel)),
             other => other,
         }
     }

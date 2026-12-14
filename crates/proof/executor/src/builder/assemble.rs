@@ -167,17 +167,12 @@ where
     }
 
     /// Fetches the L2 to L1 message passer account from the cache or underlying trie.
-    ///
-    /// Both callers read after the block's state root is sealed, so the trie read does not retain
-    /// commitments. The proof executor builds a new [`StatelessL2Builder`] for each block, so the
-    /// trie is not sealed again. A caller that builds another block with the same builder still
-    /// gets the right state root, but rehashes the nodes on this path.
     fn message_passer_account(&mut self, block_number: u64) -> Result<B256, TrieDBError> {
         match self.trie_db.storage_roots().get(&Predeploys::L2_TO_L1_MESSAGE_PASSER) {
             Some(storage_root) => Ok(storage_root.blind()),
             None => Ok(self
                 .trie_db
-                .get_trie_account_unsealed(&Predeploys::L2_TO_L1_MESSAGE_PASSER, block_number)?
+                .get_trie_account(&Predeploys::L2_TO_L1_MESSAGE_PASSER, block_number)?
                 .ok_or(TrieDBError::MissingAccountInfo)?
                 .storage_root),
         }
@@ -223,18 +218,19 @@ mod tests {
     use alloc::collections::BTreeMap;
 
     use alloy_primitives::{Address, keccak256};
-    use alloy_trie::{KECCAK_EMPTY, Nibbles, TrieAccount};
+    use alloy_trie::{KECCAK_EMPTY, TrieAccount};
     use base_common_evm::BaseEvmFactory;
-    use base_proof_mpt::{NoopTrieHinter, TrieNode};
+    use base_proof_mpt::NoopTrieHinter;
 
     use super::*;
     use crate::PreimageProvider;
 
     // Computing the output root after the block's state root is sealed reads the message passer
-    // account from a path no execution read opened. The read must not keep the commitments of the
-    // nodes it opens: a later seal rehashes them instead of reusing their labels.
+    // account from a path no execution read opened. The builder goes on to build the next block,
+    // so the read must keep the commitments of the nodes it opens: the next seal reuses their
+    // labels instead of rehashing them.
     #[test]
-    fn test_compute_output_root_reads_message_passer_without_retaining_commitments() {
+    fn test_compute_output_root_reads_message_passer_retaining_commitments() {
         let message_passer_storage_root = B256::repeat_byte(0x42);
         let account = |storage_root| TrieAccount {
             nonce: 1,
@@ -271,18 +267,9 @@ mod tests {
             builder.compute_output_root().unwrap(),
             OutputRoot::from_parts(parent_root, message_passer_storage_root, parent.seal()).hash()
         );
-
-        // The same read through a trie that keeps no commitments on its path.
-        let mut unsealed = TrieNode::new_blinded(parent_root);
-        unsealed
-            .open_unsealed(
-                &Nibbles::unpack(keccak256(Predeploys::L2_TO_L1_MESSAGE_PASSER)),
-                &provider,
-            )
-            .unwrap()
-            .unwrap();
-        let rehashed_root = unsealed.blind();
-        assert_ne!(rehashed_root, parent_root);
-        assert_eq!(builder.trie_db.state_root(&BundleState::default()).unwrap(), rehashed_root);
+        // `provider` is labelled: `parent_root` is an opaque label rather than the hash of the
+        // decoded root, so `state_root` returns `parent_root` only while the opened nodes keep
+        // their commitments instead of being rehashed.
+        assert_eq!(builder.trie_db.state_root(&BundleState::default()).unwrap(), parent_root);
     }
 }

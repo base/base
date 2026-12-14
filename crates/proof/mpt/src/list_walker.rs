@@ -89,9 +89,9 @@ where
         fetcher: &F,
     ) -> OrderedListWalkerResult<VecDeque<(Bytes, Bytes)>> {
         match trie_node {
-            TrieNode::Branch { stack } => {
-                let mut leaf_values = VecDeque::with_capacity(stack.len());
-                for item in stack {
+            TrieNode::Branch(branch) => {
+                let mut leaf_values = VecDeque::with_capacity(branch.len());
+                for item in branch.children() {
                     match item {
                         TrieNode::Blinded(blinded) => {
                             // If the string is a hash, we need to grab the preimage for it and
@@ -109,13 +109,13 @@ where
                 }
                 Ok(leaf_values)
             }
-            TrieNode::Leaf { prefix, value } => {
-                Ok(vec![(prefix.to_vec().into(), value.clone())].into())
+            TrieNode::Leaf(leaf) => {
+                Ok(vec![(leaf.prefix.to_vec().into(), leaf.value.clone())].into())
             }
-            TrieNode::Extension { node, .. } => {
+            TrieNode::Extension(ext) => {
                 // If the node is a hash, we need to grab the preimage for it and continue
                 // recursing. If it is already retrieved, recurse on it.
-                match node.as_ref() {
+                match &ext.node {
                     TrieNode::Blinded(blinded) => {
                         let trie_node = Self::get_trie_node(blinded.commitment(), fetcher)?;
                         Ok(Self::fetch_leaves(&trie_node, fetcher)?)

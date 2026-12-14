@@ -46,10 +46,24 @@ where
 {
     /// The rollup configuration containing chain parameters and activation heights.
     pub(crate) config: &'a RollupConfig,
-    /// The trie database providing stateless access to L2 state via Merkle proofs.
+    /// The trie database providing stateless access to L2 state via Merkle proofs. Its parent
+    /// block header is the last block this builder built, or the header it was created with.
     pub(crate) trie_db: TrieDB<P, H>,
     /// The block executor factory for creating Base execution environments.
     pub(crate) factory: BaseBlockExecutorFactory<AlloyReceiptBuilder, RollupConfig, Evm>,
+}
+
+impl<P, H, Evm> StatelessL2Builder<'_, P, H, Evm>
+where
+    P: TrieDBProvider,
+    H: TrieHinter,
+    Evm: EvmFactory,
+{
+    /// Returns the sealed header of the last block built, or the initial parent header if no block
+    /// has been built yet.
+    pub const fn parent_block_header(&self) -> &Sealed<Header> {
+        self.trie_db.parent_block_header()
+    }
 }
 
 impl<'a, P, H, Evm> StatelessL2Builder<'a, P, H, Evm>
@@ -92,6 +106,9 @@ where
     /// This method performs the complete block building and execution process in a stateless
     /// manner, dynamically retrieving required state data via the trie database and producing
     /// a fully executed block with receipts and state commitments.
+    ///
+    /// If sealing fails after the trie has been mutated, the trie is reset back to
+    /// [`Self::parent_block_header`] so the builder stays consistent with its parent header.
     ///
     /// # Arguments
     /// * `attrs` - Payload attributes containing transactions and block metadata
@@ -162,10 +179,13 @@ where
             "Finished block building. Beginning sealing job."
         );
 
-        // Step 4. Merge state transitions and seal the block.
+        // Step 4. Merge state transitions and seal the block. Reset the trie on failure so a
+        // caller that reuses the builder does not observe partial state under the old header.
         state.merge_transitions(BundleRetention::Reverts);
         let bundle = state.take_bundle();
-        let header = self.seal_block(&attrs, parent_hash, &block_env, &ex_result, bundle)?;
+        let header = self
+            .seal_block(&attrs, parent_hash, &block_env, &ex_result, bundle)
+            .inspect_err(|_| self.trie_db.reset())?;
 
         info!(
             target: "block_builder",
@@ -198,5 +218,74 @@ impl From<(Sealed<Header>, BlockExecutionResult<BaseReceiptEnvelope>)> for Block
         (header, execution_result): (Sealed<Header>, BlockExecutionResult<BaseReceiptEnvelope>),
     ) -> Self {
         Self { header, execution_result }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
+
+    use alloy_consensus::Sealable;
+    use alloy_eips::Encodable2718;
+    use alloy_primitives::{Address, B256, TxKind, U256};
+    use alloy_trie::EMPTY_ROOT_HASH;
+    use base_common_consensus::TxDeposit;
+    use base_common_evm::BaseEvmFactory;
+    use base_proof_mpt::NoopTrieHinter;
+    use revm::database::BundleState;
+
+    use super::*;
+    use crate::NoopTrieDBProvider;
+
+    #[test]
+    fn test_failed_seal_resets_trie_db() {
+        let mut config = RollupConfig::default();
+        config.upgrades.isthmus_time = Some(1);
+
+        let parent = Header {
+            number: 0,
+            state_root: EMPTY_ROOT_HASH,
+            gas_limit: 30_000_000,
+            base_fee_per_gas: Some(1),
+            ..Default::default()
+        }
+        .seal_slow();
+        let mut builder = StatelessL2Builder::new(
+            &config,
+            BaseEvmFactory::default(),
+            NoopTrieDBProvider,
+            NoopTrieHinter,
+            parent.clone(),
+        );
+
+        let deposit = BaseTxEnvelope::Deposit(
+            TxDeposit {
+                source_hash: B256::repeat_byte(1),
+                from: Address::repeat_byte(1),
+                to: TxKind::Call(Address::repeat_byte(2)),
+                mint: 1,
+                value: U256::ZERO,
+                gas_limit: 21_000,
+                is_system_transaction: false,
+                input: Default::default(),
+            }
+            .seal_slow(),
+        );
+        let mut attrs = BasePayloadAttributes::default();
+        attrs.payload_attributes.timestamp = 1;
+        attrs.payload_attributes.parent_beacon_block_root = Some(B256::ZERO);
+        attrs.gas_limit = Some(30_000_000);
+        attrs.eip_1559_params = Some(Default::default());
+        attrs.transactions = Some(vec![deposit.encoded_2718().into()]);
+
+        // `seal_block` updates the trie with the minted balance, then fails looking up the absent
+        // message passer account for the Isthmus withdrawals root.
+        let err = builder.build_block(attrs).unwrap_err();
+        assert!(
+            matches!(err, ExecutorError::TrieDBError(TrieDBError::MissingAccountInfo)),
+            "{err}"
+        );
+        assert_eq!(builder.parent_block_header().hash(), parent.hash());
+        assert_eq!(builder.trie_db.state_root(&BundleState::default()).unwrap(), EMPTY_ROOT_HASH);
     }
 }
