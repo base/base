@@ -18,17 +18,23 @@
 //! everything else instead, so every released successor waits in the merge while the rest of
 //! the pool is selected.
 //!
+//! `parked_runs/first_300` yields a block's worth of candidates through the parking iterator
+//! while every validity head is held, each with a run of standard transactions queued behind it.
+//! It times the iteration only, not the snapshot.
+//!
 //! ```sh
 //! cargo bench -p base-execution-txpool --bench best_transactions
 //! ```
 
 mod support;
 
-use std::hint::black_box;
+use std::{hint::black_box, time::Duration};
 
-use base_execution_txpool::BasePooledTransaction;
-use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
-use reth_transaction_pool::{TransactionOrigin, TransactionPool};
+use base_execution_txpool::{BasePooledTransaction, BestTransactionsHold, ParkableTransactionPool};
+use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
+use reth_transaction_pool::{
+    BestTransactionsAttributes, TransactionOrigin, TransactionPool, ValidPoolTransaction,
+};
 use support::{BenchPool, build_pool, funded_signer, standard, validity};
 
 /// Standard transactions pending in reth, one per sender.
@@ -45,6 +51,20 @@ const BLOCK_CANDIDATES: usize = 300;
 const OUTBIDDING_TIP: u128 = 60;
 /// Tip of the standard successor in `shared_waiting`: below every other transaction.
 const WAITING_TIP: u128 = 1;
+/// Standard transactions queued behind each held validity head in `parked_runs`; with the head
+/// this fills reth's default of 16 slots per sender.
+const PARKED_RUN: u64 = 15;
+
+/// Holds every validity transaction, as a build's resting set holds unsatisfied heads.
+struct HoldAll;
+
+impl BestTransactionsHold<BasePooledTransaction> for HoldAll {
+    fn hold(&mut self, _transaction: &ValidPoolTransaction<BasePooledTransaction>) -> bool {
+        true
+    }
+
+    fn record_duration(&mut self, _duration: Duration) {}
+}
 
 async fn add(pool: &BenchPool, transactions: Vec<BasePooledTransaction>) {
     for transaction in transactions {
@@ -89,6 +109,29 @@ fn large_pool(shared_lanes: usize, successor_tip: u128) -> (BenchPool, tokio::ru
     (pool, runtime)
 }
 
+/// `PENDING_STANDARD` pending standard transactions plus `SHARED_LANES` senders, each with a
+/// validity transaction at nonce 0 and `PARKED_RUN` standard transactions queued behind it, all
+/// outbidding the pending ones.
+fn parked_runs_pool() -> (BenchPool, tokio::runtime::Runtime) {
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let pool = runtime.block_on(async {
+        let (pool, client) = build_pool(QUEUED_STANDARD);
+        let pending: Vec<_> = (0..PENDING_STANDARD)
+            .map(|index| standard(&funded_signer(&client), 0, 2 + index as u128 % 50))
+            .collect();
+        add(&pool, pending).await;
+        for _ in 0..SHARED_LANES {
+            let signer = funded_signer(&client);
+            let mut lane = vec![validity(&signer, 0, OUTBIDDING_TIP)];
+            lane.extend((1..=PARKED_RUN).map(|nonce| standard(&signer, nonce, OUTBIDDING_TIP)));
+            add(&pool, lane).await;
+        }
+        pool
+    });
+    assert_eq!(pool.pool_size().queued, SHARED_LANES * PARKED_RUN as usize, "runs are queued");
+    (pool, runtime)
+}
+
 fn best_transactions_benches(c: &mut Criterion) {
     let mut group = c.benchmark_group("txpool/best_transactions");
     group.sample_size(20);
@@ -121,6 +164,22 @@ fn best_transactions_benches(c: &mut Criterion) {
             });
         });
     }
+    let (pool, _runtime) = parked_runs_pool();
+    group.bench_function(BenchmarkId::new("first_300", "parked_runs"), |b| {
+        b.iter_batched(
+            || {
+                pool.best_transactions_with_attributes_and_parking(
+                    BestTransactionsAttributes::new(0, None),
+                    Some(Box::new(HoldAll)),
+                    None,
+                )
+            },
+            |best| {
+                assert_eq!(best.take(BLOCK_CANDIDATES).map(black_box).count(), BLOCK_CANDIDATES);
+            },
+            BatchSize::LargeInput,
+        );
+    });
     group.finish();
 }
 
