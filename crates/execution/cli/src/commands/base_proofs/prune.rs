@@ -66,7 +66,7 @@ pub struct PruneCommand<C: ChainSpecParser> {
     #[arg(
         long = "proofs-history.prune-batch-size",
         visible_alias = "proofs.prune-batch-size",
-        default_value_t = 1000,
+        default_value_t = 10_000,
         value_name = "PROOFS_HISTORY_PRUNE_BATCH_SIZE",
         value_parser = clap::value_parser!(u64).range(1..)
     )]
@@ -181,6 +181,7 @@ mod tests {
         let args = ["prune", "--proofs-history.storage-path", "/tmp/proofs"];
         let command = PruneCommand::<BaseChainSpecParser>::parse_from(args);
         assert_eq!(command.proofs_history_window, 6_480_000);
+        assert_eq!(command.proofs_history_prune_batch_size, 10_000);
         for flag in ["--proofs-history.window", "--proofs.window"] {
             let command = PruneCommand::<BaseChainSpecParser>::try_parse_from(
                 args.into_iter().chain([flag, "1"]),
