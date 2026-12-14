@@ -2729,7 +2729,8 @@ mod tests {
     fn native_builder_keeps_validity_candidate_its_sender_spent_for_earlier_in_the_block() {
         // The balance covers either transaction's worst-case gas (100k gas at a 2 gwei fee cap).
         // The first one pays its full fee cap for the gas it uses, which leaves too little for
-        // the second. Against the parent state the second is still payable.
+        // the second. Against the parent state the second is still payable. A transfer to the
+        // sender after the failure must not hide that the failure saw an in-block drain.
         let sender = Address::repeat_byte(0x54);
         let sender_balance = U256::from(100_000u64 * 2_000_000_000);
         let from_sender = |nonce, max_priority_fee_per_gas| {
@@ -2750,7 +2751,8 @@ mod tests {
         };
         let first = from_sender(0, 2_000_000_000);
         let second = from_sender(1, 1).with_validity_predicates(block_one_predicate());
-        let mut provider = funded_provider(&[]);
+        let top_up = pool_transaction_to(0, sender, U256::from(10u64.pow(15)));
+        let mut provider = funded_provider(&[top_up.sender()]);
         provider.insert_account(
             sender,
             Account { balance: sender_balance, ..Default::default() },
@@ -2763,9 +2765,9 @@ mod tests {
         let (outcome, evicted) = build_recording_evictions(
             &provider,
             pool_payload_context(DENIM_TIMESTAMP),
-            TestParkableTransactions::new(vec![first, second]),
+            TestParkableTransactions::new(vec![first, second, top_up]),
         );
-        assert_eq!(included_tx_count(outcome), 1);
+        assert_eq!(included_tx_count(outcome), 2);
         assert!(evicted.is_empty());
         let permanent_rejections = event_capture
             .events()
