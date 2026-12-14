@@ -4,7 +4,7 @@
 
 use std::{
     cmp::Reverse,
-    collections::{BTreeMap, BTreeSet, BinaryHeap, HashSet},
+    collections::{BTreeMap, BTreeSet, BinaryHeap, HashSet, VecDeque},
     ops::{Bound, Range},
     sync::Arc,
     time::Instant,
@@ -35,6 +35,11 @@ use crate::{
 
 /// A finite channel: `(sender, nonce_key)`.
 pub(crate) type LaneId = (Address, U256);
+
+/// Batches of balance updates kept so a validation that overlapped them still
+/// learns its sender's newer balance. Two batches land per canonical block, and
+/// a validation spanning more than this many is left with an unknown balance.
+const RECENT_BALANCE_BATCHES: usize = 8;
 
 /// Where a lane's cursor stands relative to canonical state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -312,6 +317,9 @@ struct SidecarUsage {
     /// Advanced by every batch of balance updates, so a balance read during
     /// validation can be ordered against them.
     balance_epoch: u64,
+    /// The last [`RECENT_BALANCE_BATCHES`] balance update batches with their
+    /// epochs, oldest first, including senders that had no entry then.
+    recent_balance_updates: VecDeque<(u64, Vec<(Address, U256)>)>,
     /// Each sender's live transactions, so a change in the sender's backing
     /// reaches them without scanning the pool.
     sender_hashes: HashMap<Address, HashSet<TxHash>>,
@@ -365,13 +373,22 @@ impl SidecarUsage {
         updates: impl IntoIterator<Item = (Address, U256)>,
     ) -> Vec<Address> {
         self.balance_epoch += 1;
+        // Reuse the oldest batch's allocation once the window is full.
+        let mut batch = if self.recent_balance_updates.len() == RECENT_BALANCE_BATCHES {
+            self.recent_balance_updates.pop_front().map(|(_, batch)| batch).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        batch.clear();
         let mut recorded = Vec::new();
         for (sender, balance) in updates {
+            batch.push((sender, balance));
             if self.per_sender.contains_key(&sender) {
                 self.sender_balances.insert(sender, (Some(balance), self.balance_epoch));
                 recorded.push(sender);
             }
         }
+        self.recent_balance_updates.push_back((self.balance_epoch, batch));
         recorded
     }
 
@@ -382,11 +399,31 @@ impl SidecarUsage {
         let recorded = match self.sender_balances.get(&sender) {
             Some((_, recorded_epoch)) if *recorded_epoch > epoch => return,
             Some(_) => (Some(balance), epoch),
-            None if epoch == self.balance_epoch => (Some(balance), epoch),
-            // A newer update may have been dropped while the sender had no entry.
-            None => (None, self.balance_epoch),
+            None => self.balance_since(sender, balance, epoch),
         };
         self.sender_balances.insert(sender, recorded);
+    }
+
+    /// `sender`'s current balance given `balance` read at epoch `epoch`: the
+    /// newest update for `sender` since then, else `balance`. Unknown when
+    /// batches since `epoch` are no longer retained.
+    fn balance_since(&self, sender: Address, balance: U256, epoch: u64) -> (Option<U256>, u64) {
+        let missed = self.balance_epoch.saturating_sub(epoch);
+        if missed > self.recent_balance_updates.len() as u64 {
+            return (None, self.balance_epoch);
+        }
+        self.recent_balance_updates
+            .iter()
+            .rev()
+            .take_while(|(batch_epoch, _)| *batch_epoch > epoch)
+            .find_map(|(batch_epoch, batch)| {
+                batch
+                    .iter()
+                    .rev()
+                    .find(|(address, _)| *address == sender)
+                    .map(|(_, balance)| (Some(*balance), *batch_epoch))
+            })
+            .unwrap_or((Some(balance), epoch))
     }
 
     /// Whether `sender`'s balance covers the summed `cost()` of all its sidecar
@@ -1416,6 +1453,16 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             .collect()
     }
 
+    /// Whether `sender`'s latest recorded balance covers `cost`. An unknown
+    /// balance covers nothing.
+    pub(crate) fn balance_covers(&self, sender: &Address, cost: U256) -> bool {
+        self.usage
+            .sender_balances
+            .get(sender)
+            .and_then(|(balance, _)| *balance)
+            .is_some_and(|balance| cost <= balance)
+    }
+
     /// Returns the lanes holding `sender`'s transactions, from the per-sender
     /// index rather than a pool scan.
     pub(crate) fn sender_lanes(&self, sender: &Address) -> HashSet<LaneId> {
@@ -2089,9 +2136,9 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     /// epoch `epoch`.
     ///
     /// A balance recorded by a later update wins. A sender with no recorded
-    /// balance takes the validation's balance only when no update has run since
-    /// `epoch`, because an update for a sender without sidecar transactions is
-    /// dropped; otherwise its balance is unknown, and backs nothing, until the
+    /// balance takes the newest retained update since `epoch`, or the
+    /// validation's balance when none names it; if updates since `epoch` are
+    /// no longer retained, its balance is unknown, and backs nothing, until the
     /// next update or validation.
     pub(crate) fn record_validated_balance(&mut self, sender: Address, balance: U256, epoch: u64) {
         self.usage.record_validated_balance(sender, balance, epoch);
@@ -4334,5 +4381,36 @@ mod tests {
         pool.remove_transactions(&[hash]);
         assert!(pool.nonce_free_transaction(&replay_id).is_none());
         assert_eq!((pool.len(), pool.size()), (0, 0));
+    }
+
+    #[test]
+    fn a_validated_balance_takes_the_newest_retained_update_for_its_sender() {
+        let [sender, other] = [Address::repeat_byte(1), Address::repeat_byte(2)];
+        let validated = U256::from(100);
+        let mut usage = SidecarUsage::default();
+        let epoch = usage.balance_epoch;
+
+        // No batch since `epoch` names the sender: the validated balance stands.
+        usage.apply_balance_updates([(other, U256::ZERO)]);
+        assert_eq!(usage.balance_since(sender, validated, epoch).0, Some(validated));
+
+        // The newest batch naming the sender wins over older ones.
+        usage.apply_balance_updates([(sender, U256::from(7))]);
+        usage.apply_balance_updates([(sender, U256::from(9))]);
+        assert_eq!(usage.balance_since(sender, validated, epoch).0, Some(U256::from(9)));
+
+        // Exactly the retained window since `epoch` is still answered...
+        let mut usage = SidecarUsage::default();
+        let epoch = usage.balance_epoch;
+        usage.apply_balance_updates([(sender, U256::from(3))]);
+        for _ in 1..RECENT_BALANCE_BATCHES {
+            usage.apply_balance_updates([(other, U256::ZERO)]);
+        }
+        assert_eq!(usage.balance_since(sender, validated, epoch).0, Some(U256::from(3)));
+
+        // ...but once the batch naming the sender is dropped, the balance is unknown.
+        usage.apply_balance_updates([(other, U256::ZERO)]);
+        assert_eq!(usage.recent_balance_updates.len(), RECENT_BALANCE_BATCHES);
+        assert_eq!(usage.balance_since(sender, validated, epoch).0, None);
     }
 }
