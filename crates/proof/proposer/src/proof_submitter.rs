@@ -1,6 +1,6 @@
 //! Validates a completed proof against fresh canonical roots and submits it to L1.
 
-use std::{sync::Arc, time::Duration};
+use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 
 use alloy_primitives::{Address, B256, Bytes};
 use base_proof_contracts::{AggregateVerifierClient, DisputeGameFactoryClient, game_lookup_key};
@@ -52,7 +52,7 @@ pub struct ProofSubmitter {
     verifier_client: Arc<dyn AggregateVerifierClient>,
     intervals: Arc<IntervalResolver>,
     game_type: u32,
-    output_fetch_concurrency: usize,
+    output_fetch_concurrency: NonZeroUsize,
 }
 
 impl std::fmt::Debug for ProofSubmitter {
@@ -161,7 +161,7 @@ impl ProofSubmitter {
                     }
                 }
             })
-            .buffered(self.output_fetch_concurrency.max(1))
+            .buffered(self.output_fetch_concurrency.get())
             .collect::<Vec<_>>()
             .await
             .into_iter()
@@ -539,7 +539,7 @@ mod tests {
             test_fixed_interval_resolver(TEST_BLOCK_INTERVAL, 25),
             &DriverConfig {
                 game_type: TEST_GAME_TYPE,
-                recovery_scan_concurrency: 2,
+                recovery_scan_concurrency: NonZeroUsize::new(2).unwrap(),
                 ..Default::default()
             },
         );

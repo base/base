@@ -13,6 +13,11 @@ pub use version::Version;
 mod engine;
 pub use engine::Engine;
 
+mod keccak;
+pub use keccak::{
+    KECCAK_CACHE_ENTRIES, KECCAK_CACHE_ENTRIES_ENV, KeccakCache, MIN_KECCAK_CACHE_ENTRIES,
+};
+
 mod snapshots;
 pub use base_snapshot_manifest::{
     ChunkFilename, ChunkedArchive, ComponentManifest, DEFAULT_BLOCKS_PER_FILE,
