@@ -5,7 +5,8 @@ use std::{
     marker::PhantomData,
     ops::{Bound, RangeBounds},
     path::Path,
-    sync::Arc,
+    sync::{Arc, OnceLock},
+    thread,
     time::Instant,
 };
 
@@ -14,6 +15,7 @@ use alloy_primitives::{B256, U256, map::HashMap};
 #[cfg(feature = "metrics")]
 use metrics::Label;
 use parking_lot::{Mutex, RwLock};
+use rayon::prelude::*;
 use reth_db::{
     DatabaseError,
     table::{Compress, Decompress, DupSort, Encode, Table},
@@ -73,6 +75,8 @@ const DEFAULT_MAX_WRITE_BUFFER_NUMBER: i32 = 3;
 const DEFAULT_TARGET_FILE_SIZE_BASE: u64 = 256 * 1024 * 1024;
 const DEFAULT_WRITE_BUFFER_SIZE: usize = 64 * 1024 * 1024;
 const DEFAULT_BLOOM_BITS_PER_KEY: f64 = 10.0;
+const PRUNE_DELETE_COLLECTION_CHUNK_SIZE: usize = 2_048;
+const DEFAULT_PRUNE_THREADS: usize = 8;
 
 /// Options for opening [`RocksdbProofsStorage`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,6 +107,10 @@ pub struct RocksdbProofsStorageOptions {
     pub target_file_size_base: u64,
     /// Whether flush and compaction files should use direct I/O.
     pub use_direct_io_for_flush_and_compaction: bool,
+    /// Maximum threads used to parallelize prune delete collection.
+    ///
+    /// When `None`, defaults to `(available_parallelism / 4).clamp(1, 8)`.
+    pub prune_threads: Option<usize>,
 }
 
 impl Default for RocksdbProofsStorageOptions {
@@ -121,6 +129,7 @@ impl Default for RocksdbProofsStorageOptions {
             write_buffer_size: DEFAULT_WRITE_BUFFER_SIZE,
             target_file_size_base: DEFAULT_TARGET_FILE_SIZE_BASE,
             use_direct_io_for_flush_and_compaction: DEFAULT_DIRECT_IO_FOR_FLUSH_AND_COMPACTION,
+            prune_threads: None,
         }
     }
 }
@@ -144,8 +153,18 @@ pub trait RocksDbHistoryTable: Table + DupSort<SubKey = u64> {
     /// Fixed encoded table-key length before the block-number suffix.
     const KEY_LEN: usize;
 
+    /// Appends the table key prefix used before the block-number suffix into `buf`.
+    fn encode_history_key_prefix_into(
+        key: &Self::Key,
+        buf: &mut Vec<u8>,
+    ) -> Result<(), DatabaseError>;
+
     /// Encodes the table key prefix used before the block-number suffix.
-    fn encode_history_key_prefix(key: &Self::Key) -> Result<Vec<u8>, DatabaseError>;
+    fn encode_history_key_prefix(key: &Self::Key) -> Result<Vec<u8>, DatabaseError> {
+        let mut encoded = Vec::with_capacity(Self::KEY_LEN);
+        Self::encode_history_key_prefix_into(key, &mut encoded)?;
+        Ok(encoded)
+    }
 
     /// Decodes the table key prefix used before the block-number suffix.
     fn decode_history_key_prefix(raw_key: &[u8]) -> Result<Self::Key, DatabaseError>;
@@ -163,6 +182,10 @@ pub struct RocksdbProofsStorage {
     prune_lock: Mutex<()>,
     // Append and prune share read access. History rewrites take write access.
     history_gate: RwLock<()>,
+    prune_threads: Option<usize>,
+    // Dedicated bounded pool so disk-bound prune scans cannot starve the global rayon pool used
+    // by block execution and witness prewarming.
+    prune_pool: OnceLock<rayon::ThreadPool>,
 }
 
 /// Preprocessed prune plan for a target block number.
@@ -440,6 +463,8 @@ impl RocksdbProofsStorage {
             append_lock: Mutex::new(()),
             prune_lock: Mutex::new(()),
             history_gate: RwLock::new(()),
+            prune_threads: storage_options.prune_threads,
+            prune_pool: OnceLock::new(),
         })
     }
 
@@ -677,6 +702,25 @@ impl RocksdbProofsStorage {
         Ok(())
     }
 
+    fn prune_pool(&self) -> BaseProofsStorageResult<&rayon::ThreadPool> {
+        if let Some(pool) = self.prune_pool.get() {
+            return Ok(pool);
+        }
+        let num_threads = self.prune_threads.map_or_else(
+            || {
+                let cpus = thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+                (cpus / 4).clamp(1, DEFAULT_PRUNE_THREADS)
+            },
+            |threads| threads.max(1),
+        );
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(num_threads)
+            .thread_name(|idx| format!("proofs-prune-{idx}"))
+            .build()
+            .map_err(|e| DatabaseError::Other(format!("failed to build prune thread pool: {e}")))?;
+        Ok(self.prune_pool.get_or_init(|| pool))
+    }
+
     /// Collects raw history keys older than each survivor version to prune.
     pub fn collect_history_preceding_deletes<T, V>(
         &self,
@@ -686,7 +730,7 @@ impl RocksdbProofsStorage {
     where
         T: Table<Value = VersionedValue<V>> + DupSort<SubKey = u64>,
         T: RocksDbHistoryTable,
-        T::Key: Clone + Ord,
+        T::Key: Clone + Ord + Sync,
         T::Value: Decompress,
     {
         let started = Instant::now();
@@ -710,43 +754,56 @@ impl RocksdbProofsStorage {
         }
 
         let cf = self.cf(T::NAME)?;
-        let mut deletes = Vec::new();
+        let chunk_deletes: Vec<Vec<Vec<u8>>> = self.prune_pool()?.install(|| {
+            cutoff_items
+                .par_chunks(PRUNE_DELETE_COLLECTION_CHUNK_SIZE)
+                .map(|chunk| -> BaseProofsStorageResult<Vec<Vec<u8>>> {
+                    let mut iter = snapshot.raw_iterator_cf_opt(&cf, prune_read_options());
+                    let mut chunk_deletes = Vec::new();
+                    let mut start_key = Vec::with_capacity(T::KEY_LEN + BLOCK_NUMBER_KEY_LEN);
 
-        for (key, survivor_block) in cutoff_items {
-            let prefix = encode_history_key_prefix::<T>(&key)?;
-            // Under the reversed block-suffix encoding, seeking at
-            // `survivor_block` lands on the newest stored version V with
-            // `V <= survivor_block` and then iterates DESCENDING through
-            // older versions. This is strictly cheaper than the legacy
-            // "start at block 0, walk up" pattern because newer-than-survivor
-            // rows are skipped entirely instead of being scanned past.
-            let start_key = encode_history_key::<T>(&key, survivor_block)?;
-            let read_options = exact_prefix_read_options(&prefix);
-            let iter = snapshot.iterator_cf_opt(
-                &cf,
-                read_options,
-                IteratorMode::From(&start_key, Direction::Forward),
-            );
+                    for (key, survivor_block) in chunk {
+                        // Under the reversed block-suffix encoding, seeking at `survivor_block`
+                        // lands on the newest stored version V with `V <= survivor_block` and
+                        // iterates DESCENDING through older versions.
+                        start_key.clear();
+                        T::encode_history_key_prefix_into(key, &mut start_key)?;
+                        start_key.extend_from_slice(&encode_history_block_suffix(*survivor_block));
+                        let prefix = &start_key[..T::KEY_LEN];
+                        iter.seek(&start_key);
 
-            for item in iter {
-                let (raw_key, raw_value) = item.map_err(rocksdb_error)?;
-                if !raw_key.starts_with(&prefix) {
-                    break;
-                }
+                        while let Some(raw_key) = iter.key() {
+                            if !raw_key.starts_with(prefix) {
+                                break;
+                            }
+                            if raw_key.len() != T::KEY_LEN + BLOCK_NUMBER_KEY_LEN {
+                                return Err(DatabaseError::Decode.into());
+                            }
 
-                let (_, block_number) = decode_history_key::<T>(&raw_key)?;
-                if block_number > survivor_block {
-                    continue;
-                }
-                if block_number == survivor_block {
-                    let value = T::Value::decompress(&raw_value)?;
-                    if value.value.0.is_none() {
-                        deletes.push(raw_key.to_vec());
+                            let block_number = decode_history_block_suffix(&raw_key[T::KEY_LEN..])?;
+                            if block_number == *survivor_block {
+                                let raw_value = iter.value().ok_or(DatabaseError::Decode)?;
+                                let value = T::Value::decompress(raw_value)?;
+                                if value.value.0.is_none() {
+                                    chunk_deletes.push(raw_key.to_vec());
+                                }
+                            } else if block_number < *survivor_block {
+                                chunk_deletes.push(raw_key.to_vec());
+                            }
+                            iter.next();
+                        }
+                        iter.status().map_err(rocksdb_error)?;
                     }
-                    continue;
-                }
-                deletes.push(raw_key.to_vec());
-            }
+
+                    Ok(chunk_deletes)
+                })
+                .collect::<BaseProofsStorageResult<Vec<_>>>()
+        })?;
+
+        let total_deletes: usize = chunk_deletes.iter().map(Vec::len).sum();
+        let mut deletes = Vec::with_capacity(total_deletes);
+        for chunk in chunk_deletes {
+            deletes.extend(chunk);
         }
 
         info!(
@@ -1236,22 +1293,47 @@ impl RocksdbProofsStorage {
             return Ok(None);
         };
 
-        let account_trie = self.collect_history_preceding_deletes::<AccountTrieHistory, _>(
-            &snapshot,
-            plan.acc_survivors,
-        )?;
-        let storage_trie = self.collect_history_preceding_deletes::<StorageTrieHistory, _>(
-            &snapshot,
-            plan.storage_survivors,
-        )?;
-        let hashed_account = self.collect_history_preceding_deletes::<HashedAccountHistory, _>(
-            &snapshot,
-            plan.hashed_acc_survivors,
-        )?;
-        let hashed_storage = self.collect_history_preceding_deletes::<HashedStorageHistory, _>(
-            &snapshot,
-            plan.hashed_storage_survivors,
-        )?;
+        let ((account_trie, storage_trie), (hashed_account, hashed_storage)) =
+            self.prune_pool()?.install(|| {
+                rayon::join(
+                    || {
+                        rayon::join(
+                            || {
+                                self.collect_history_preceding_deletes::<AccountTrieHistory, _>(
+                                    &snapshot,
+                                    plan.acc_survivors,
+                                )
+                            },
+                            || {
+                                self.collect_history_preceding_deletes::<StorageTrieHistory, _>(
+                                    &snapshot,
+                                    plan.storage_survivors,
+                                )
+                            },
+                        )
+                    },
+                    || {
+                        rayon::join(
+                            || {
+                                self.collect_history_preceding_deletes::<HashedAccountHistory, _>(
+                                    &snapshot,
+                                    plan.hashed_acc_survivors,
+                                )
+                            },
+                            || {
+                                self.collect_history_preceding_deletes::<HashedStorageHistory, _>(
+                                    &snapshot,
+                                    plan.hashed_storage_survivors,
+                                )
+                            },
+                        )
+                    },
+                )
+            });
+        let account_trie = account_trie?;
+        let storage_trie = storage_trie?;
+        let hashed_account = hashed_account?;
+        let hashed_storage = hashed_storage?;
 
         let counts = WriteCounts {
             account_trie_updates_written_total: account_trie.len() as u64,
@@ -1833,6 +1915,8 @@ impl BaseProofsStore for RocksdbProofsStorage {
     ) -> BaseProofsStorageResult<()> {
         self.set_earliest_block_number_hash(block_number, hash)
     }
+
+    const DEFAULT_PRUNE_BATCH_SIZE: u64 = 10_000;
 }
 
 impl BaseProofsInitialStateStore for RocksdbProofsStorage {
@@ -2741,7 +2825,8 @@ fn encode_history_key<T>(key: &T::Key, block_number: u64) -> Result<Vec<u8>, Dat
 where
     T: RocksDbHistoryTable,
 {
-    let mut encoded = encode_history_key_prefix::<T>(key)?;
+    let mut encoded = Vec::with_capacity(T::KEY_LEN + BLOCK_NUMBER_KEY_LEN);
+    T::encode_history_key_prefix_into(key, &mut encoded)?;
     encoded.extend_from_slice(&encode_history_block_suffix(block_number));
     Ok(encoded)
 }
@@ -2792,8 +2877,12 @@ where
 impl RocksDbHistoryTable for AccountTrieHistory {
     const KEY_LEN: usize = PACKED_NIBBLES_KEY_LEN;
 
-    fn encode_history_key_prefix(key: &Self::Key) -> Result<Vec<u8>, DatabaseError> {
-        Ok(encode_packed_nibbles(&key.0)?.to_vec())
+    fn encode_history_key_prefix_into(
+        key: &Self::Key,
+        buf: &mut Vec<u8>,
+    ) -> Result<(), DatabaseError> {
+        buf.extend_from_slice(&encode_packed_nibbles(&key.0)?);
+        Ok(())
     }
 
     fn decode_history_key_prefix(raw_key: &[u8]) -> Result<Self::Key, DatabaseError> {
@@ -2804,11 +2893,13 @@ impl RocksDbHistoryTable for AccountTrieHistory {
 impl RocksDbHistoryTable for StorageTrieHistory {
     const KEY_LEN: usize = HASH_KEY_LEN + PACKED_NIBBLES_KEY_LEN;
 
-    fn encode_history_key_prefix(key: &Self::Key) -> Result<Vec<u8>, DatabaseError> {
-        let mut encoded = Vec::with_capacity(Self::KEY_LEN);
-        encoded.extend_from_slice(key.hashed_address.as_slice());
-        encoded.extend_from_slice(&encode_packed_nibbles(&key.path.0)?);
-        Ok(encoded)
+    fn encode_history_key_prefix_into(
+        key: &Self::Key,
+        buf: &mut Vec<u8>,
+    ) -> Result<(), DatabaseError> {
+        buf.extend_from_slice(key.hashed_address.as_slice());
+        buf.extend_from_slice(&encode_packed_nibbles(&key.path.0)?);
+        Ok(())
     }
 
     fn decode_history_key_prefix(raw_key: &[u8]) -> Result<Self::Key, DatabaseError> {
@@ -2824,8 +2915,12 @@ impl RocksDbHistoryTable for StorageTrieHistory {
 impl RocksDbHistoryTable for HashedAccountHistory {
     const KEY_LEN: usize = HASH_KEY_LEN;
 
-    fn encode_history_key_prefix(key: &Self::Key) -> Result<Vec<u8>, DatabaseError> {
-        Ok(key.as_slice().to_vec())
+    fn encode_history_key_prefix_into(
+        key: &Self::Key,
+        buf: &mut Vec<u8>,
+    ) -> Result<(), DatabaseError> {
+        buf.extend_from_slice(key.as_slice());
+        Ok(())
     }
 
     fn decode_history_key_prefix(raw_key: &[u8]) -> Result<Self::Key, DatabaseError> {
@@ -2839,11 +2934,13 @@ impl RocksDbHistoryTable for HashedAccountHistory {
 impl RocksDbHistoryTable for HashedStorageHistory {
     const KEY_LEN: usize = HASH_KEY_LEN * 2;
 
-    fn encode_history_key_prefix(key: &Self::Key) -> Result<Vec<u8>, DatabaseError> {
-        let mut encoded = Vec::with_capacity(Self::KEY_LEN);
-        encoded.extend_from_slice(key.hashed_address.as_slice());
-        encoded.extend_from_slice(key.hashed_storage_key.as_slice());
-        Ok(encoded)
+    fn encode_history_key_prefix_into(
+        key: &Self::Key,
+        buf: &mut Vec<u8>,
+    ) -> Result<(), DatabaseError> {
+        buf.extend_from_slice(key.hashed_address.as_slice());
+        buf.extend_from_slice(key.hashed_storage_key.as_slice());
+        Ok(())
     }
 
     fn decode_history_key_prefix(raw_key: &[u8]) -> Result<Self::Key, DatabaseError> {
@@ -2970,9 +3067,28 @@ fn prefix_read_options(prefix: &[u8]) -> ReadOptions {
     read_options
 }
 
-/// Builds prefix-bounded read options that require matching start prefix.
+/// Builds prefix-bounded read options matching the CF's `fixed_prefix` extractor.
+///
+/// Leaves `total_order_seek` disabled so `RocksDB` uses prefix-mode seeking for exact `T::KEY_LEN`
+/// lookups instead of falling back to total-order seeks.
 fn exact_prefix_read_options(prefix: &[u8]) -> ReadOptions {
-    let mut read_options = prefix_read_options(prefix);
+    let mut read_options = ReadOptions::default();
+    read_options.set_iterate_lower_bound(prefix.to_vec());
+    if let Some(upper_bound) = prefix_upper_bound(prefix) {
+        read_options.set_iterate_upper_bound(upper_bound);
+    }
+    read_options.set_prefix_same_as_start(true);
+    read_options
+}
+
+/// Builds read options for a reused prune iterator over exact `T::KEY_LEN` prefixes.
+///
+/// Leaves `fill_cache` enabled (the default) because history CFs use `partition_filters` and
+/// `TwoLevelIndexSearch` with `cache_index_and_filter_blocks(true)`: disabling `fill_cache`
+/// prevents caching second-level filter/index partitions and forces repeated disk reads across
+/// adjacent sorted keys in the same chunk.
+fn prune_read_options() -> ReadOptions {
+    let mut read_options = ReadOptions::default();
     read_options.set_prefix_same_as_start(true);
     read_options
 }
@@ -3062,6 +3178,26 @@ mod tests {
         assert_eq!(options.target_file_size_base, DEFAULT_TARGET_FILE_SIZE_BASE);
         assert_eq!(options.write_buffer_size, DEFAULT_WRITE_BUFFER_SIZE);
         assert!(options.use_direct_io_for_flush_and_compaction);
+        assert_eq!(options.prune_threads, None);
+    }
+
+    #[test]
+    fn prune_pool_respects_explicit_prune_threads_override() {
+        let dir = TempDir::new().unwrap();
+        let storage = RocksdbProofsStorage::new_with_options(
+            dir.path(),
+            RocksdbProofsStorageOptions { prune_threads: Some(2), ..Default::default() },
+        )
+        .expect("storage should open");
+        assert_eq!(storage.prune_pool().expect("pool should build").current_num_threads(), 2);
+
+        let dir_zero = TempDir::new().unwrap();
+        let storage_zero = RocksdbProofsStorage::new_with_options(
+            dir_zero.path(),
+            RocksdbProofsStorageOptions { prune_threads: Some(0), ..Default::default() },
+        )
+        .expect("storage should open");
+        assert_eq!(storage_zero.prune_pool().expect("pool should build").current_num_threads(), 1);
     }
 
     #[test]
@@ -3568,6 +3704,205 @@ mod tests {
         assert_eq!(
             found, expected,
             "cursor should find all nibble paths for the address after flush"
+        );
+    }
+
+    #[test]
+    fn default_prune_batch_size_propagates_through_wrappers() {
+        assert_eq!(<RocksdbProofsStorage as BaseProofsStore>::DEFAULT_PRUNE_BATCH_SIZE, 10_000);
+        assert_eq!(
+            <Arc<RocksdbProofsStorage> as BaseProofsStore>::DEFAULT_PRUNE_BATCH_SIZE,
+            10_000
+        );
+        assert_eq!(
+            <crate::BaseProofsStorage<Arc<RocksdbProofsStorage>> as BaseProofsStore>::DEFAULT_PRUNE_BATCH_SIZE,
+            10_000
+        );
+    }
+
+    #[test]
+    fn prune_reused_iterator_across_flushed_ssts_and_chunks() {
+        let (storage, _dir) = temp_storage();
+        storage.set_earliest_block_number(0, B256::ZERO).expect("set earliest should succeed");
+
+        let total_keys = PRUNE_DELETE_COLLECTION_CHUNK_SIZE + 128;
+        let key_for = |i: usize| {
+            let mut bytes = [0u8; 32];
+            bytes[..8].copy_from_slice(&(i as u64 + 1).to_be_bytes());
+            B256::from(bytes)
+        };
+        let storage_addr = B256::repeat_byte(0xAA);
+        let branch_with = |byte: u8| {
+            reth_trie_common::BranchNodeCompact::new(
+                0b11,
+                0,
+                0,
+                vec![],
+                Some(B256::repeat_byte(byte)),
+            )
+        };
+        let nibble_paths = [
+            Nibbles::from_nibbles([0x1, 0x2]),
+            Nibbles::from_nibbles([0x3, 0x4, 0x5]),
+            Nibbles::from_nibbles([0x6, 0x7, 0x8, 0x9]),
+        ];
+
+        let mut b1_post = HashedPostState::default();
+        let mut b2_post = HashedPostState::default();
+        let mut b3_post = HashedPostState::default();
+        let mut b1_storage = reth_trie_common::HashedStorage::default();
+        let mut b2_storage = reth_trie_common::HashedStorage::default();
+        let mut b3_storage = reth_trie_common::HashedStorage::default();
+        let mut expected_account_deletes = 0u64;
+        let mut expected_storage_deletes = 0u64;
+
+        for i in 0..total_keys {
+            let key = key_for(i);
+            if i % 2 == 0 {
+                b1_post.accounts.insert(key, Some(Account { nonce: 1, ..Default::default() }));
+                b2_post.accounts.insert(key, Some(Account { nonce: 2, ..Default::default() }));
+                b3_post.accounts.insert(key, Some(Account { nonce: 3, ..Default::default() }));
+                expected_account_deletes += 1;
+            } else if i % 3 == 0 {
+                b1_post.accounts.insert(key, Some(Account { nonce: 1, ..Default::default() }));
+                b2_post.accounts.insert(key, None);
+                expected_account_deletes += 2;
+            } else {
+                b2_post.accounts.insert(key, Some(Account { nonce: 2, ..Default::default() }));
+            }
+
+            if i < 64 {
+                b1_storage.storage.insert(key, alloy_primitives::U256::from(1));
+                if i % 2 == 0 {
+                    b2_storage.storage.insert(key, alloy_primitives::U256::from(2));
+                    b3_storage.storage.insert(key, alloy_primitives::U256::from(3));
+                } else {
+                    b2_storage.storage.insert(key, alloy_primitives::U256::ZERO);
+                }
+                expected_storage_deletes += 1;
+            }
+        }
+        b1_post.storages.insert(storage_addr, b1_storage);
+        b2_post.storages.insert(storage_addr, b2_storage);
+        b3_post.storages.insert(storage_addr, b3_storage);
+
+        let mut b1_trie = TrieUpdates::default();
+        let mut b2_trie = TrieUpdates::default();
+        let mut b3_trie = TrieUpdates::default();
+        let mut b1_strie = reth_trie_common::updates::StorageTrieUpdates::default();
+        let mut b2_strie = reth_trie_common::updates::StorageTrieUpdates::default();
+        let mut b3_strie = reth_trie_common::updates::StorageTrieUpdates::default();
+
+        // Path 0: updated in b1, b2, b3 (1 delete: b1).
+        b1_trie.account_nodes.insert(nibble_paths[0], branch_with(1));
+        b2_trie.account_nodes.insert(nibble_paths[0], branch_with(2));
+        b3_trie.account_nodes.insert(nibble_paths[0], branch_with(3));
+        b1_strie.storage_nodes.insert(nibble_paths[0], branch_with(11));
+        b2_strie.storage_nodes.insert(nibble_paths[0], branch_with(12));
+        b3_strie.storage_nodes.insert(nibble_paths[0], branch_with(13));
+        // Path 1: written in b1, removed in b2 (2 deletes: b1 + b2 tombstone).
+        b1_trie.account_nodes.insert(nibble_paths[1], branch_with(4));
+        b2_trie.removed_nodes.insert(nibble_paths[1]);
+        b1_strie.storage_nodes.insert(nibble_paths[1], branch_with(14));
+        b2_strie.removed_nodes.insert(nibble_paths[1]);
+        // Path 2: only written in b2 (0 deletes).
+        b2_trie.account_nodes.insert(nibble_paths[2], branch_with(5));
+        b2_strie.storage_nodes.insert(nibble_paths[2], branch_with(15));
+        b1_trie.storage_tries.insert(storage_addr, b1_strie);
+        b2_trie.storage_tries.insert(storage_addr, b2_strie);
+        b3_trie.storage_tries.insert(storage_addr, b3_strie);
+
+        let b1 = BlockWithParent::new(B256::ZERO, NumHash::new(1, B256::repeat_byte(1)));
+        let b2 = BlockWithParent::new(b1.block.hash, NumHash::new(2, B256::repeat_byte(2)));
+        let b3 = BlockWithParent::new(b2.block.hash, NumHash::new(3, B256::repeat_byte(3)));
+
+        for (blk, trie, post) in
+            [(b1, b1_trie, b1_post), (b2, b2_trie, b2_post), (b3, b3_trie, b3_post)]
+        {
+            storage
+                .store_trie_updates(
+                    blk,
+                    BlockStateDiff {
+                        sorted_trie_updates: trie.into_sorted(),
+                        sorted_post_state: post.into_sorted(),
+                    },
+                )
+                .expect("store should succeed");
+            // Flush without compacting so seeks span multiple overlapping L0 SSTs.
+            for name in RocksdbProofsStorage::column_families() {
+                let cf = storage.cf(name).expect("cf should exist");
+                storage.db.flush_cf(&cf).expect("flush_cf should succeed");
+            }
+        }
+
+        let counts = storage.prune_earliest_state(b2).expect("prune should succeed");
+        assert_eq!(counts.hashed_accounts_written_total, expected_account_deletes);
+        assert_eq!(counts.hashed_storages_written_total, expected_storage_deletes);
+        assert_eq!(counts.account_trie_updates_written_total, 3);
+        assert_eq!(counts.storage_trie_updates_written_total, 3);
+
+        let mut cur_b2 = storage.account_hashed_cursor(2).expect("cursor b2 should open");
+        let mut cur_b3 = storage.account_hashed_cursor(3).expect("cursor b3 should open");
+        for i in 0..total_keys {
+            let key = key_for(i);
+            if i % 2 == 0 {
+                assert_eq!(cur_b2.seek_exact(key).unwrap().map(|a| a.nonce), Some(2));
+                assert_eq!(cur_b3.seek_exact(key).unwrap().map(|a| a.nonce), Some(3));
+            } else if i % 3 == 0 {
+                assert_eq!(cur_b2.seek_exact(key).unwrap(), None);
+                assert_eq!(cur_b3.seek_exact(key).unwrap(), None);
+            } else {
+                assert_eq!(cur_b2.seek_exact(key).unwrap().map(|a| a.nonce), Some(2));
+            }
+        }
+
+        let mut scur_b2 =
+            storage.storage_hashed_cursor(storage_addr, 2).expect("storage cursor b2 should open");
+        let mut scur_b3 =
+            storage.storage_hashed_cursor(storage_addr, 3).expect("storage cursor b3 should open");
+        for i in 0..64 {
+            let key = key_for(i);
+            if i % 2 == 0 {
+                assert_eq!(scur_b2.seek_exact(key).unwrap(), Some(alloy_primitives::U256::from(2)));
+                assert_eq!(scur_b3.seek_exact(key).unwrap(), Some(alloy_primitives::U256::from(3)));
+            } else {
+                assert_eq!(scur_b2.seek_exact(key).unwrap(), None);
+                assert_eq!(scur_b3.seek_exact(key).unwrap(), None);
+            }
+        }
+
+        let mut atrie_b2 = storage.account_trie_cursor(2).expect("account trie cursor b2");
+        let mut atrie_b3 = storage.account_trie_cursor(3).expect("account trie cursor b3");
+        assert_eq!(
+            atrie_b2.seek_exact(nibble_paths[0]).unwrap().map(|(_, b)| b),
+            Some(branch_with(2))
+        );
+        assert_eq!(
+            atrie_b3.seek_exact(nibble_paths[0]).unwrap().map(|(_, b)| b),
+            Some(branch_with(3))
+        );
+        assert_eq!(atrie_b2.seek_exact(nibble_paths[1]).unwrap(), None);
+        assert_eq!(
+            atrie_b2.seek_exact(nibble_paths[2]).unwrap().map(|(_, b)| b),
+            Some(branch_with(5))
+        );
+
+        let mut strie_b2 =
+            storage.storage_trie_cursor(storage_addr, 2).expect("storage trie cursor b2");
+        let mut strie_b3 =
+            storage.storage_trie_cursor(storage_addr, 3).expect("storage trie cursor b3");
+        assert_eq!(
+            strie_b2.seek_exact(nibble_paths[0]).unwrap().map(|(_, b)| b),
+            Some(branch_with(12))
+        );
+        assert_eq!(
+            strie_b3.seek_exact(nibble_paths[0]).unwrap().map(|(_, b)| b),
+            Some(branch_with(13))
+        );
+        assert_eq!(strie_b2.seek_exact(nibble_paths[1]).unwrap(), None);
+        assert_eq!(
+            strie_b2.seek_exact(nibble_paths[2]).unwrap().map(|(_, b)| b),
+            Some(branch_with(15))
         );
     }
 }
