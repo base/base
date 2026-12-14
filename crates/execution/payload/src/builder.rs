@@ -1601,13 +1601,19 @@ where
                     tx_hash = ?tx.hash(),
                     "skipping transaction whose sender cannot cover its maximum cost"
                 );
+                let evict = evict_if_unpayable
+                    && info.record_unpayable_validity_tx(
+                        tx_hash,
+                        tx.sender(),
+                        builder.evm_mut().db_mut().transition_state.as_ref(),
+                    );
                 if has_validity_predicates {
                     self.emit_validity_rejection(
                         tx_hash,
                         validity_consideration_index,
                         "insufficient_funds",
                         "sender cannot cover L1 fees plus gas at the fee cap and value",
-                        false,
+                        evict,
                     );
                 }
                 Self::skip_current(&mut best_txs, tx.sender(), tx.nonce(), replay_independent);
@@ -2840,28 +2846,32 @@ mod tests {
             .collect()
     }
 
-    /// A sender that cannot cover its maximum cost is skipped before execution and stays pooled.
+    /// A validity candidate whose sender cannot cover its maximum cost is rejected before execution
+    /// and evicted without entering the rejection cache, like an execution-time lack of funds. A
+    /// standard transaction from such a sender is only skipped.
     #[test]
-    fn native_builder_skips_insolvent_sender_before_execution() {
+    fn native_builder_evicts_insolvent_validity_sender_before_execution() {
         let event_capture = TransactionEventCapture::install();
         let insolvent = pool_transaction_to(0, Address::repeat_byte(0x54), U256::ZERO)
             .with_validity_predicates(block_one_predicate());
         let insolvent_hash = *insolvent.hash();
-        let evicted = Arc::new(Mutex::new(Vec::new()));
+        let standard = pool_transaction_to(0, Address::repeat_byte(0x5a), U256::ZERO);
+        let ctx = pool_payload_context(DENIM_TIMESTAMP);
+        let rejection_cache = ctx.builder_config.rejection_cache.clone();
 
-        let outcome = build_parkable_pool_payload_with(
-            pool_payload_context(DENIM_TIMESTAMP),
-            TestParkableTransactions::new(vec![insolvent]),
-            &[],
-            |hashes| evicted.lock().unwrap().extend(hashes),
+        let (outcome, evicted) = build_recording_evictions(
+            &funded_provider(&[]),
+            ctx,
+            TestParkableTransactions::new(vec![insolvent, standard]),
         );
 
         assert_eq!(included_tx_count(outcome), 0);
         assert_eq!(
             builder_rejections(&event_capture, insolvent_hash),
-            [("insufficient_funds".into(), false.into())]
+            [("insufficient_funds".into(), true.into())]
         );
-        assert!(evicted.lock().unwrap().is_empty());
+        assert_eq!(evicted, vec![insolvent_hash]);
+        assert!(!rejection_cache.is_rejected(&insolvent_hash));
     }
 
     /// Pool deposits are never built and are rejected permanently, even when their sender is
@@ -2919,7 +2929,8 @@ mod tests {
     }
 
     /// The balance check reads the block's state, not the parent's: a candidate whose sender an
-    /// earlier transaction funds enough is included, and one it funds too little is skipped.
+    /// earlier transaction funds enough is included, and one it funds too little is evicted, as
+    /// its sender was short before the block too.
     #[test]
     fn native_builder_checks_sender_balance_against_in_block_state() {
         const CANDIDATE_SENDER: Address = Address::repeat_byte(0x56);
@@ -2945,22 +2956,22 @@ mod tests {
                 None,
                 HashMap::default(),
             );
-            let outcome =
-                Builder::new(|_, _, _| TestParkableTransactions::new(vec![funding, candidate]))
-                    .build(
-                        StateProviderDatabase::new((&provider).into_evm_state_provider()),
-                        &provider,
-                        Some(state_root_handle()),
-                        pool_payload_context(DENIM_TIMESTAMP),
-                    )
-                    .expect("payload must build");
-            (included_tx_count(outcome), builder_rejections(&event_capture, candidate_hash))
+            let (outcome, evicted) = build_recording_evictions(
+                &provider,
+                pool_payload_context(DENIM_TIMESTAMP),
+                TestParkableTransactions::new(vec![funding, candidate]),
+            );
+            (
+                included_tx_count(outcome),
+                evicted == [candidate_hash],
+                builder_rejections(&event_capture, candidate_hash),
+            )
         };
 
-        assert_eq!(build(PARENT_BALANCE), (2, vec![]));
+        assert_eq!(build(PARENT_BALANCE), (2, false, vec![]));
         assert_eq!(
             build(PARENT_BALANCE / 2),
-            (1, vec![("insufficient_funds".into(), false.into())])
+            (1, true, vec![("insufficient_funds".into(), true.into())])
         );
     }
 
