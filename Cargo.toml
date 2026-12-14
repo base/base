@@ -512,8 +512,8 @@ tower-http = { version = "0.6", features = ["limit", "timeout"] }
 
 # p2p
 ipnet = "2.11"
-discv5 = { git = "https://github.com/sigp/discv5", rev = "7663c00" }
-enr = { version = "0.13", default-features = false }
+enr = { version = "0.14.0", default-features = false }
+discv5 = "0.12.0"
 bs58 = "0.5.1"
 libp2p = "0.56.0"
 multihash = "0.19"

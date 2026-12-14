@@ -89,6 +89,28 @@ skip = [
     "thiserror",
     "thiserror-impl",
 
+    # Discovery 0.12 uses newer networking/crypto versions than libp2p 0.56,
+    # reth v2.8 (discv5 0.10 / enr 0.13), and other upstream crypto consumers.
+    "aead",
+    "aes",
+    "aes-gcm",
+    "cipher",
+    "ctr",
+    "curve25519-dalek",
+    "discv5",
+    "ed25519",
+    "ed25519-dalek",
+    "enr",
+    "fiat-crypto",
+    "ghash",
+    "hkdf",
+    "inout",
+    "libp2p-identity",
+    "multiaddr",
+    "pkcs8",
+    "polyval",
+    "universal-hash",
+
     # Crypto/random crates - version differences from different crypto stacks
     "chacha20",
     "rand",

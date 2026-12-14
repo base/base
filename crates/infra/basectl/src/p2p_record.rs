@@ -66,7 +66,7 @@ impl BootNode {
         } else {
             return None;
         };
-        let compressed = enr.public_key().to_encoded_point(true);
+        let compressed = enr.public_key().to_sec1_point(true);
         let peer_id = secp256k1_compressed_to_libp2p_peer_id(compressed.as_bytes())?;
         Some(format!("/{ip_proto}/{ip}/tcp/{port}/p2p/{peer_id}"))
     }
