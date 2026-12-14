@@ -31,6 +31,10 @@ tracing.workspace = true
 thiserror.workspace = true
 async-trait.workspace = true
 
+[dev-dependencies]
+mockall.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }
+
 [features]
 std = [
 	"alloy-consensus/std",

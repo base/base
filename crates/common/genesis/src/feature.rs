@@ -134,8 +134,6 @@ features! {
         IsthmusUpgradeTransactions,
         /// Publish and accept execution-request-capable gossip payloads.
         GossipPayloadV4,
-        /// Reject proof derivation that exhausts its source before the claimed block.
-        StrictProofSourceExhaustion,
     },
     Jovian {
         /// Scale the operator fee scalar component by 100 instead of dividing by one million.

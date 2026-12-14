@@ -5248,8 +5248,10 @@ dependencies = [
  "base-consensus-derive",
  "base-proof-executor",
  "base-protocol",
+ "mockall",
  "spin 0.10.1",
  "thiserror 2.0.21",
+ "tokio",
  "tracing",
 ]
 
@@ -5663,7 +5665,6 @@ dependencies = [
  "anyhow",
  "async-trait",
  "base-common-chains",
- "base-common-consensus",
  "base-common-evm",
  "base-common-genesis",
  "base-common-precompiles",
