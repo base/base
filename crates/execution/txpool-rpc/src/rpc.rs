@@ -1793,6 +1793,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn remote_status_cancelled_call_frees_its_slot() -> eyre::Result<()> {
+        let (upstream, url, handle) = HoldingUpstream::start().await?;
+        let rpc = TransactionStatusApiImpl::new(Some(url), testing_pool())
+            .expect("should be able to init rpc");
+        let mut held = JoinSet::new();
+        for _ in 1..MAX_CONCURRENT_STATUS_REQUESTS {
+            let rpc = rpc.clone();
+            held.spawn(async move { rpc.transaction_status(TxHash::random()).await });
+        }
+        let cancelled = tokio::spawn({
+            let rpc = rpc.clone();
+            async move { rpc.transaction_status(TxHash::random()).await }
+        });
+        upstream.wait_for_in_flight(MAX_CONCURRENT_STATUS_REQUESTS).await?;
+        let rejected = rpc
+            .transaction_status(TxHash::random())
+            .await
+            .expect_err("a call over the cap should be rejected");
+        assert_eq!(rejected.code(), ErrorCode::ServerIsBusy.code());
+
+        cancelled.abort();
+        assert!(cancelled.await.expect_err("call should be cancelled").is_cancelled());
+
+        // The cancelled call's slot is free again: a new call is admitted and held upstream
+        // instead of being rejected as busy.
+        let admitted = tokio::time::timeout(
+            Duration::from_millis(500),
+            rpc.transaction_status(TxHash::random()),
+        )
+        .await;
+        assert!(admitted.is_err(), "the new call should be held upstream, got {admitted:?}");
+
+        upstream.release.close();
+        while let Some(result) = held.join_next().await {
+            assert_eq!(result?.expect("held call should succeed").status, Status::Unknown);
+        }
+        handle.stop()?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_remote_status_failures() -> eyre::Result<()> {
         let tx = TxHash::random();
 
