@@ -109,6 +109,22 @@ jobs:
           "$claude_path" --version
           echo "claude_path=$claude_path" >> "$GITHUB_OUTPUT"
 
+      - name: Fetch prior review comments
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ steps.refs.outputs.pr_number }}
+          REPO: ${{ github.repository }}
+          OUT_DIR: ${{ runner.temp }}/invariant-review
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$OUT_DIR"
+          marker="<!-- INVARIANT_REVIEW_SUMMARY -->"
+          comments_json=$(gh api --paginate --slurp "repos/$REPO/issues/$PR_NUMBER/comments")
+          jq --arg m "$marker" \
+            '[.[][] | select(.user.login == "github-actions[bot]" and .user.type == "Bot" and ((.body // "") | startswith($m))) | {id, body}]' \
+            <<< "$comments_json" > "$OUT_DIR/existing.json"
+
       - name: Run invariant review
         env:
           ANTHROPIC_API_KEY: ${{ secrets.LLM_GATEWAY_API_KEY }}
@@ -116,6 +132,7 @@ jobs:
           CLAUDE_BIN: ${{ steps.install-claude.outputs.claude_path }}
           CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
           INVARIANTS_REV: ${{ steps.refs.outputs.inv_rev }}
+          PRIOR_COMMENTS_JSON: ${{ runner.temp }}/invariant-review/existing.json
         run: >-
           "${{ steps.refs.outputs.script_dir }}/review.sh"
           "${{ steps.refs.outputs.base }}"

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Self-contained regression tests for format-comment.jq and review.sh pre-checks.
+# Self-contained regression tests for format-comment.jq and review.sh
+# (pre-checks, invariant reflink resolution, and Skeptic re-verification of open findings).
 here="$(cd "$(dirname "$0")" && pwd)"
 jq_script="$here/format-comment.jq"
 review_sh="$here/review.sh"
@@ -26,7 +27,7 @@ assert_eq() {
 assert_contains() {
   local label="$1" haystack="$2" needle="$3"
   if [[ "$haystack" != *"$needle"* ]]; then
-    fail "$label: expected output to contain '$needle'"
+    fail "$label: expected output to contain '$needle' (got: $haystack)"
   fi
 }
 
@@ -46,6 +47,7 @@ run_plan() {
     --slurpfile existing "$tmp/existing.json"
 }
 
+inv_sha="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 sha1="111111111111aaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 sha2="222222222222bbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 sha3="333333333333cccccccccccccccccccccccccccc"
@@ -53,9 +55,10 @@ sha4="444444444444dddddddddddddddddddddddddddd"
 sha5="555555555555eeeeeeeeeeeeeeeeeeeeeeeeeeee"
 sha6="666666666666ffffffffffffffffffffffffffff"
 
-f1='{"invariant":"trie#4","verdict":"violation","title":"Forged snapshot bounds","file":"crates/proof/server.rs","line":210,"summary":"Unchecked client snapshot height","resolve":"Validate snapshot against tip"}'
-f1_rebased='{"invariant":"trie#4","verdict":"violation","title":"Client snapshot unchecked","file":"./crates/proof/server.rs","line":225,"summary":"Still unchecked after rebase","resolve":"Validate snapshot height"}'
-f2='{"invariant":"rpc#1","verdict":"doubt","title":"Exposed admin route","file":"crates/rpc/api.rs","line":42,"summary":"Mutating endpoint mounted on public transport","resolve":"Gate behind admin flag"}'
+f1='{"invariant":"trie#4","invariant_file":"docs/invariants/trie.md","invariant_line":12,"verdict":"violation","title":"Forged snapshot bounds","file":"crates/proof/server.rs","line":210,"summary":"Unchecked client snapshot height lets queries read past the committed tip.","open_question":""}'
+f1_rebased='{"invariant":"trie#4","invariant_file":"docs/invariants/trie.md","invariant_line":12,"verdict":"violation","title":"Client snapshot unchecked","file":"./crates/proof/server.rs","line":225,"summary":"Still unchecked after rebase.","open_question":""}'
+f2='{"invariant":"rpc#1","invariant_file":"docs/invariants/rpc.md","invariant_line":7,"verdict":"doubt","title":"Exposed admin route","file":"crates/rpc/api.rs","line":42,"summary":"Mutating endpoint is mounted on the shared router.","open_question":"Confirm whether external ingress strips this method before reaching the node."}'
+f_no_line='{"invariant":"rpc#99","invariant_file":"docs/invariants/rpc.md","invariant_line":null,"verdict":"violation","title":"Missing line fallback","file":"crates/rpc/api.rs","line":99,"summary":"Doc exists without matching numbered line.","open_question":""}'
 
 # 1. Clean PR with no prior comments -> noop
 plan="$(run_plan "$sha1" '{"status":"clean","findings":[]}' '[]')"
@@ -64,147 +67,155 @@ assert_eq "clean create" "$(jq '.create | length' <<< "$plan")" "0"
 assert_eq "clean patch" "$(jq '.patch | length' <<< "$plan")" "0"
 pass=$((pass + 1))
 
-# 2. Initial finding -> creates 1 open comment with structured markers and populates summary
-plan="$(run_plan "$sha1" "{\"status\":\"findings\",\"findings\":[$f1]}" '[]')"
+# 2. Initial violation -> creates 1 concise open comment with invariant + code reflinks, no Fix/slop
+plan="$(run_plan "$sha1" "{\"status\":\"findings\",\"inv_rev_sha\":\"$inv_sha\",\"findings\":[$f1]}" '[]')"
 assert_eq "initial create" "$(jq '.create | length' <<< "$plan")" "1"
 assert_eq "initial patch" "$(jq '.patch | length' <<< "$plan")" "0"
 c1="$(jq -r '.create[0]' <<< "$plan")"
 assert_contains "initial marker" "$c1" "first_sha=111111111111 last_sha=111111111111 -->"
 assert_contains "initial body start" "$c1" "<!-- INVARIANT_REVIEW_BODY_START -->"
+assert_contains "invariant reflink" "$c1" "[\`trie#4\`](https://github.com/base/base/blob/$inv_sha/docs/invariants/trie.md#L12)"
+assert_contains "code reflink" "$c1" "([\`crates/proof/server.rs:210\`](https://github.com/base/base/blob/$sha1/crates/proof/server.rs#L210))"
+assert_not_contains "no fix section" "$c1" "Check / Fix"
+assert_not_contains "no open question on violation" "$c1" "Open question"
+assert_not_contains "no verbose banner" "$c1" "Manual Security Review Requested"
+assert_not_contains "no verbose intro" "$c1" "flagged **1** item(s)"
 assert_contains "initial summary" "$(jq -r '.summary' <<< "$plan")" "Forged snapshot bounds"
 pass=$((pass + 1))
 
-# 3. Exact same commit re-run -> noop (0 creates, 0 patches)
+# 3. Invariant reflink fallbacks: doc without line -> doc link; no inv_rev_sha -> plain code tag
+plan="$(run_plan "$sha1" "{\"status\":\"findings\",\"inv_rev_sha\":\"$inv_sha\",\"findings\":[$f_no_line]}" '[]')"
+c_noline="$(jq -r '.create[0]' <<< "$plan")"
+assert_contains "doc link without line" "$c_noline" "[\`rpc#99\`](https://github.com/base/base/blob/$inv_sha/docs/invariants/rpc.md)"
+assert_not_contains "no #Lnull" "$c_noline" "#Lnull"
+plan_nosha="$(run_plan "$sha1" "{\"status\":\"findings\",\"findings\":[$f_no_line]}" '[]')"
+assert_contains "plain tag without sha" "$(jq -r '.create[0]' <<< "$plan_nosha")" "**Violation · \`rpc#99\`**"
+pass=$((pass + 1))
+
+# 4. Exact same commit re-run -> noop (0 creates, 0 patches)
 existing="$(jq -n --arg b "$c1" '[{id: 1001, body: $b}]')"
-plan="$(run_plan "$sha1" "{\"status\":\"findings\",\"findings\":[$f1]}" "$existing")"
+plan="$(run_plan "$sha1" "{\"status\":\"findings\",\"inv_rev_sha\":\"$inv_sha\",\"findings\":[$f1]}" "$existing")"
 assert_eq "same-sha create" "$(jq '.create | length' <<< "$plan")" "0"
 assert_eq "same-sha patch" "$(jq '.patch | length' <<< "$plan")" "0"
 pass=$((pass + 1))
 
-# 4. status=skipped with an open comment -> strict noop (never falsely resolves)
+# 5. status=skipped with an open comment -> strict noop (never falsely resolves)
 plan="$(run_plan "$sha2" '{"status":"skipped","findings":[]}' "$existing")"
 assert_eq "skipped create" "$(jq '.create | length' <<< "$plan")" "0"
 assert_eq "skipped patch" "$(jq '.patch | length' <<< "$plan")" "0"
 pass=$((pass + 1))
 
-# 5. Rebase / leading './' on same (invariant, file) -> 0 creates, 1 in-place patch preserving first_sha
-plan="$(run_plan "$sha2" "{\"status\":\"findings\",\"findings\":[$f1_rebased]}" "$existing")"
+# 6. Rebase / leading './' on same (invariant, file) -> 0 creates, 1 in-place patch preserving first_sha
+plan="$(run_plan "$sha2" "{\"status\":\"findings\",\"inv_rev_sha\":\"$inv_sha\",\"findings\":[$f1_rebased]}" "$existing")"
 assert_eq "rebase create" "$(jq '.create | length' <<< "$plan")" "0"
 assert_eq "rebase patch" "$(jq '.patch | length' <<< "$plan")" "1"
 assert_eq "rebase patch id" "$(jq '.patch[0].id' <<< "$plan")" "1001"
 c1_v2="$(jq -r '.patch[0].body' <<< "$plan")"
 assert_contains "rebase keeps first_sha" "$c1_v2" "first_sha=111111111111 last_sha=222222222222 -->"
-assert_contains "rebase intro" "$c1_v2" "first flagged on \`111111111111\`, still active on \`222222222222\`"
-assert_contains "rebase line link" "$c1_v2" "/blob/$sha2/"
+assert_contains "rebase meta" "$c1_v2" "first flagged \`111111111111\`, still present \`222222222222\`"
+assert_contains "rebase line link" "$c1_v2" "/blob/$sha2/crates/proof/server.rs#L225"
 pass=$((pass + 1))
 
-# 6. Second concurrent finding -> creates 1 new comment while refreshing existing comment
+# 7. Second concurrent finding (doubt) -> creates new comment with Open question while refreshing existing
 existing="$(jq -n --arg b "$c1_v2" '[{id: 1001, body: $b}]')"
-plan="$(run_plan "$sha3" "{\"status\":\"findings\",\"findings\":[$f1_rebased,$f2]}" "$existing")"
+plan="$(run_plan "$sha3" "{\"status\":\"findings\",\"inv_rev_sha\":\"$inv_sha\",\"findings\":[$f1_rebased,$f2]}" "$existing")"
 assert_eq "second create" "$(jq '.create | length' <<< "$plan")" "1"
 assert_eq "second patch" "$(jq '.patch | length' <<< "$plan")" "1"
 c1_v3="$(jq -r '.patch[0].body' <<< "$plan")"
 c2="$(jq -r '.create[0]' <<< "$plan")"
 assert_contains "c2 marker" "$c2" "first_sha=333333333333 last_sha=333333333333 -->"
-assert_contains "c2 content" "$c2" "Exposed admin route"
+assert_contains "c2 doubt label" "$c2" "**Doubt · [\`rpc#1\`]"
+assert_contains "c2 open question" "$c2" "**Open question:** Confirm whether external ingress"
 pass=$((pass + 1))
 
-# 7. Partial fix: F1 clears, F2 remains -> F1 marked Resolved with first_sha & last_sha, F2 stays open
+# 8. Partial fix: F1 clears, F2 remains -> F1 marked Resolved with first_sha & last_sha, F2 stays open
 existing="$(jq -n --arg b1 "$c1_v3" --arg b2 "$c2" '[{id: 1001, body: $b1}, {id: 1002, body: $b2}]')"
-plan="$(run_plan "$sha4" "{\"status\":\"findings\",\"findings\":[$f2]}" "$existing")"
+plan="$(run_plan "$sha4" "{\"status\":\"findings\",\"inv_rev_sha\":\"$inv_sha\",\"findings\":[$f2]}" "$existing")"
 assert_eq "partial create" "$(jq '.create | length' <<< "$plan")" "0"
 assert_eq "partial patch" "$(jq '.patch | length' <<< "$plan")" "2"
 c1_resolved="$(jq -r '.patch[] | select(.id == 1001) | .body' <<< "$plan")"
 c2_v2="$(jq -r '.patch[] | select(.id == 1002) | .body' <<< "$plan")"
 assert_contains "f1 resolved status" "$c1_resolved" "status=resolved "
 assert_contains "f1 resolved shas" "$c1_resolved" "first_sha=111111111111 last_sha=333333333333 resolved_sha=444444444444 -->"
-assert_contains "f1 resolved note" "$c1_resolved" "First flagged on \`111111111111\`, last seen on \`333333333333\` — no longer triggered on \`444444444444\`"
+assert_contains "f1 resolved note" "$c1_resolved" "**Resolved (\`444444444444\`)** — no longer triggered (first flagged \`111111111111\`, last seen \`333333333333\`)."
 assert_contains "f1 preserves body" "$c1_resolved" "Client snapshot unchecked"
 assert_contains "f2 stays open" "$c2_v2" "status=open "
 pass=$((pass + 1))
 
-# 8. Full fix: F2 clears -> F2 marked Resolved, already-resolved F1 untouched
+# 9. Full fix: F2 clears -> F2 marked Resolved, already-resolved F1 untouched
 existing="$(jq -n --arg b1 "$c1_resolved" --arg b2 "$c2_v2" '[{id: 1001, body: $b1}, {id: 1002, body: $b2}]')"
 plan="$(run_plan "$sha5" '{"status":"clean","findings":[]}' "$existing")"
 assert_eq "full-fix create" "$(jq '.create | length' <<< "$plan")" "0"
 assert_eq "full-fix patch" "$(jq '.patch | length' <<< "$plan")" "1"
 assert_eq "full-fix patch id" "$(jq '.patch[0].id' <<< "$plan")" "1002"
 c2_resolved="$(jq -r '.patch[0].body' <<< "$plan")"
-assert_contains "f2 resolved" "$c2_resolved" "### Invariant Review — Resolved (\`555555555555\`)"
+assert_contains "f2 resolved" "$c2_resolved" "**Resolved (\`555555555555\`)**"
 pass=$((pass + 1))
 
-# 9. Subsequent clean push -> noop (resolved comments never touched again)
+# 10. Subsequent clean push -> noop (resolved comments never touched again)
 existing="$(jq -n --arg b1 "$c1_resolved" --arg b2 "$c2_resolved" '[{id: 1001, body: $b1}, {id: 1002, body: $b2}]')"
 plan="$(run_plan "$sha6" '{"status":"clean","findings":[]}' "$existing")"
 assert_eq "post-clean create" "$(jq '.create | length' <<< "$plan")" "0"
 assert_eq "post-clean patch" "$(jq '.patch | length' <<< "$plan")" "0"
 pass=$((pass + 1))
 
-# 10. Regression: F1 reintroduced after resolution -> posts brand-new comment with fresh first_sha
-plan="$(run_plan "$sha6" "{\"status\":\"findings\",\"findings\":[$f1]}" "$existing")"
+# 11. Regression: F1 reintroduced after resolution -> posts brand-new comment with fresh first_sha
+plan="$(run_plan "$sha6" "{\"status\":\"findings\",\"inv_rev_sha\":\"$inv_sha\",\"findings\":[$f1]}" "$existing")"
 assert_eq "regression create" "$(jq '.create | length' <<< "$plan")" "1"
 assert_eq "regression patch" "$(jq '.patch | length' <<< "$plan")" "0"
 c3="$(jq -r '.create[0]' <<< "$plan")"
 assert_contains "regression fresh first_sha" "$c3" "first_sha=666666666666 last_sha=666666666666 -->"
 pass=$((pass + 1))
 
-# 11. Duplicate open comments sharing the same key -> keeps highest id, preserves earliest first_sha, supersedes older duplicate
+# 12. Duplicate open comments sharing the same key -> keeps highest id, preserves earliest first_sha, supersedes older
 existing="$(jq -n --arg b1 "$c1" --arg b2 "$c1_v2" '[{id: 2001, body: $b1}, {id: 2002, body: $b2}]')"
-plan="$(run_plan "$sha3" "{\"status\":\"findings\",\"findings\":[$f1_rebased]}" "$existing")"
+plan="$(run_plan "$sha3" "{\"status\":\"findings\",\"inv_rev_sha\":\"$inv_sha\",\"findings\":[$f1_rebased]}" "$existing")"
 assert_eq "dup create" "$(jq '.create | length' <<< "$plan")" "0"
 assert_eq "dup patch count" "$(jq '.patch | length' <<< "$plan")" "2"
 dup_old="$(jq -r '.patch[] | select(.id == 2001) | .body' <<< "$plan")"
 dup_canon="$(jq -r '.patch[] | select(.id == 2002) | .body' <<< "$plan")"
-assert_contains "dup old superseded" "$dup_old" "### Invariant Review — Superseded (\`333333333333\`)"
+assert_contains "dup old superseded" "$dup_old" "**Superseded (\`333333333333\`)**"
 assert_contains "dup old status" "$dup_old" "status=resolved "
 assert_contains "dup canon open" "$dup_canon" "status=open "
 assert_contains "dup canon first_sha" "$dup_canon" "first_sha=111111111111 last_sha=333333333333 -->"
 pass=$((pass + 1))
 
-# 12. Closing a keyed comment does not depend on exact heading/intro wording
-custom_open="${c1/Manual Security Review Requested/Custom Heading}"
-custom_open="${custom_open/Automated invariant review/Some future intro prose}"
-existing="$(jq -n --arg b "$custom_open" '[{id: 3001, body: $b}]')"
+# 13. Closing a keyed comment (including prior v1 format) preserves body via BODY_START/BODY_END
+v1_open=$'<!-- INVARIANT_REVIEW_SUMMARY -->\n<!-- INVARIANT_REVIEW_FINDING status=open key=WyJ0cmllIzQiLCJjcmF0ZXMvcHJvb2Yvc2VydmVyLnJzIl0= first_sha=111111111111 last_sha=111111111111 -->\n### Invariant Review — Manual Security Review Requested\n\n<!-- INVARIANT_REVIEW_BODY_START -->\n#### Violation · `trie#4` — Previous format finding\n<!-- INVARIANT_REVIEW_BODY_END -->\n\n---\n*Advisory*'
+existing="$(jq -n --arg b "$v1_open" '[{id: 3001, body: $b}]')"
 plan="$(run_plan "$sha2" '{"status":"clean","findings":[]}' "$existing")"
-assert_eq "wording-indep patch" "$(jq '.patch | length' <<< "$plan")" "1"
-closed_custom="$(jq -r '.patch[0].body' <<< "$plan")"
-assert_contains "wording-indep heading" "$closed_custom" "### Invariant Review — Resolved (\`222222222222\`)"
-assert_contains "wording-indep sha" "$closed_custom" "First flagged on \`111111111111\` — no longer triggered on \`222222222222\`"
-assert_contains "wording-indep body" "$closed_custom" "Forged snapshot bounds"
+assert_eq "v1 close patch" "$(jq '.patch | length' <<< "$plan")" "1"
+closed_v1="$(jq -r '.patch[0].body' <<< "$plan")"
+assert_contains "v1 close heading" "$closed_v1" "**Resolved (\`222222222222\`)**"
+assert_contains "v1 close preserves body" "$closed_v1" "Previous format finding"
 pass=$((pass + 1))
 
-# 13. Legacy comment (no INVARIANT_REVIEW_FINDING marker) + active findings -> creates new keyed comment & supersedes legacy
-legacy=$'<!-- INVARIANT_REVIEW_SUMMARY -->\n### Invariant Review — Manual Security Review Requested\n\nAutomated invariant review (`000000000000`) flagged **1** item(s) requiring manual review:\n\n#### Violation · `trie#4` — Legacy finding\n- **Location:** [`a.rs:1`](https://github.com/base/base/blob/000000000000/a.rs#L1)\n- **Why:** Old bug\n- **Check / Fix:** Fix it\n\n---\n*Advisory check against `docs/invariants/*.md` on the base branch. Does not block merge.*'
+# 14. Legacy comment (no INVARIANT_REVIEW_FINDING marker) + active findings / clean
+legacy=$'<!-- INVARIANT_REVIEW_SUMMARY -->\n### Invariant Review — Manual Security Review Requested\n\n#### Violation · `trie#4` — Legacy finding\n- **Why:** Old bug\n\n---\n*Advisory*'
 existing="$(jq -n --arg b "$legacy" '[{id: 4001, body: $b}]')"
-plan="$(run_plan "$sha1" "{\"status\":\"findings\",\"findings\":[$f1]}" "$existing")"
+plan="$(run_plan "$sha1" "{\"status\":\"findings\",\"inv_rev_sha\":\"$inv_sha\",\"findings\":[$f1]}" "$existing")"
 assert_eq "legacy+findings create" "$(jq '.create | length' <<< "$plan")" "1"
 assert_eq "legacy+findings patch" "$(jq '.patch | length' <<< "$plan")" "1"
-legacy_superseded="$(jq -r '.patch[0].body' <<< "$plan")"
-assert_contains "legacy superseded heading" "$legacy_superseded" "### Invariant Review — Superseded (\`111111111111\`)"
-assert_contains "legacy key" "$legacy_superseded" "status=resolved key=legacy "
-assert_contains "legacy preserves body" "$legacy_superseded" "Legacy finding"
+assert_contains "legacy superseded" "$(jq -r '.patch[0].body' <<< "$plan")" "**Superseded (\`111111111111\`)**"
+plan_clean="$(run_plan "$sha1" '{"status":"clean","findings":[]}' "$existing")"
+assert_contains "legacy resolved" "$(jq -r '.patch[0].body' <<< "$plan_clean")" "**Resolved (\`111111111111\`)**"
+assert_contains "legacy body preserved" "$(jq -r '.patch[0].body' <<< "$plan_clean")" "Legacy finding"
 pass=$((pass + 1))
 
-# 14. Legacy comment + clean run -> marks Resolved and preserves body
-plan="$(run_plan "$sha1" '{"status":"clean","findings":[]}' "$existing")"
-assert_eq "legacy+clean create" "$(jq '.create | length' <<< "$plan")" "0"
-assert_eq "legacy+clean patch" "$(jq '.patch | length' <<< "$plan")" "1"
-legacy_resolved="$(jq -r '.patch[0].body' <<< "$plan")"
-assert_contains "legacy resolved heading" "$legacy_resolved" "### Invariant Review — Resolved (\`111111111111\`)"
-assert_contains "legacy resolved body" "$legacy_resolved" "Legacy finding"
-pass=$((pass + 1))
-
-# 15. Markdown and marker injection sanitization in untrusted finding text
-evil='{"invariant":"trie#4","verdict":"violation","title":"Ping @everyone ![img](https://evil)","file":"crates/a.rs","line":1,"summary":"Try <!-- INVARIANT_REVIEW_BODY_END --> spoof","resolve":"Safe fix"}'
-plan="$(run_plan "$sha1" "{\"status\":\"findings\",\"findings\":[$evil]}" '[]')"
+# 15. Markdown/marker sanitization AND word-boundary truncation (never cuts mid-word)
+long_summary="$(awk 'BEGIN { for (i = 0; i < 805; i++) printf "word "; print "FINALWORD" }')"
+evil="$(jq -n --arg s "$long_summary" '{invariant:"trie#4",invariant_file:"docs/invariants/trie.md",invariant_line:12,verdict:"violation",title:"Ping @everyone ![img](https://evil)",file:"crates/a.rs",line:1,summary:("Try <!-- INVARIANT_REVIEW_BODY_END --> " + $s),open_question:""}')"
+plan="$(run_plan "$sha1" "{\"status\":\"findings\",\"inv_rev_sha\":\"$inv_sha\",\"findings\":[$evil]}" '[]')"
 c_evil="$(jq -r '.create[0]' <<< "$plan")"
 assert_not_contains "sanitizes @mention" "$c_evil" "@everyone"
 assert_not_contains "sanitizes image" "$c_evil" "![img]"
 assert_contains "escapes html comment" "$c_evil" "&lt;!-- INVARIANT_REVIEW_BODY_END --&gt;"
-# Ensure closing still extracts the full sanitized body cleanly
+assert_contains "word-boundary ellipsis" "$c_evil" "word…"
+assert_not_contains "never cuts mid-word" "$c_evil" "wor…"
+assert_not_contains "never cuts mid-word 2" "$c_evil" "wo…"
 existing="$(jq -n --arg b "$c_evil" '[{id: 5001, body: $b}]')"
 plan="$(run_plan "$sha2" '{"status":"clean","findings":[]}' "$existing")"
-assert_contains "sanitized close preserves text" "$(jq -r '.patch[0].body' <<< "$plan")" "Safe fix"
+assert_contains "sanitized close preserves text" "$(jq -r '.patch[0].body' <<< "$plan")" "word…"
 pass=$((pass + 1))
 
 # 16. review.sh pre-checks: missing docs -> skipped; empty diff & docs-only diff -> clean
@@ -229,8 +240,17 @@ head_nodocs="$(git -C "$repo_dir" rev-parse HEAD)"
 assert_eq "review.sh missing docs status" "$(jq -r '.status' "$tmp/out-nodocs/findings.json")" "skipped"
 
 mkdir -p "$repo_dir/docs/invariants"
-echo "# Invariants" > "$repo_dir/docs/invariants/core.md"
-git -C "$repo_dir" add docs/invariants/core.md
+cat > "$repo_dir/docs/invariants/tx-manager.md" <<'EOF'
+# Tx Manager Invariants
+
+Scope note.
+
+## Nonces
+
+1. **First rule**: Never wrap nonces.
+2. **Second rule**: One live send per nonce.
+EOF
+git -C "$repo_dir" add docs/invariants/tx-manager.md
 git_commit "add invariant docs"
 base_docs="$(git -C "$repo_dir" rev-parse HEAD)"
 
@@ -240,11 +260,110 @@ assert_eq "review.sh empty diff status" "$(jq -r '.status' "$tmp/out-empty/findi
 echo "more docs" >> "$repo_dir/README.md"
 git -C "$repo_dir" add README.md
 git_commit "docs-only change"
-head_docs_only="$(git -C "$repo_dir" rev-parse HEAD)"
+head_docsonly="$(git -C "$repo_dir" rev-parse HEAD)"
 
-(cd "$repo_dir" && GITHUB_STEP_SUMMARY="$tmp/summary.md" "$review_sh" "$base_docs" "$head_docs_only" "$tmp/out-docsonly")
+(cd "$repo_dir" && GITHUB_STEP_SUMMARY="$tmp/summary.md" "$review_sh" "$base_docs" "$head_docsonly" "$tmp/out-docsonly")
 assert_eq "review.sh docs-only status" "$(jq -r '.status' "$tmp/out-docsonly/findings.json")" "clean"
 assert_contains "review.sh summary notes" "$(cat "$tmp/summary.md")" "no code changes"
+pass=$((pass + 1))
+
+# 17. review.sh end-to-end with mock claude:
+#     (a) invariant line resolution (tx-manager#2 -> docs/invariants/tx-manager.md#L8)
+#     (b) Hunter misses on next push, but prior open comment is STILL re-verified by Skeptic (no false Resolved!)
+#     (c) Skeptic confirms fix -> genuine Resolved
+#     (d) Hunter rediscovers same (invariant, file) as prior open -> merged with prior_finding attached (no dup)
+#     (e) Clean PR with 0 Hunter candidates & 0 prior open comments -> Skeptic NOT called
+mkdir -p "$repo_dir/src"
+echo "fn send() {}" > "$repo_dir/src/service.rs"
+git -C "$repo_dir" add src/service.rs
+git_commit "add code change"
+head_code="$(git -C "$repo_dir" rev-parse HEAD)"
+
+mock_claude="$tmp/mock-claude"
+cat > "$mock_claude" <<'MOCK'
+#!/usr/bin/env bash
+set -euo pipefail
+prompt="$(cat)"
+if [[ "$prompt" == *"Another reviewer flagged candidate"* ]]; then
+  echo "skeptic" >> "$MOCK_CALLS_LOG"
+  cat "$MOCK_SKEPTIC_OUT"
+else
+  echo "hunter" >> "$MOCK_CALLS_LOG"
+  cat "$MOCK_HUNTER_OUT"
+fi
+MOCK
+chmod +x "$mock_claude"
+
+# 17a: Hunter finds tx-manager#2 -> Skeptic confirms -> findings.json has exact line 8 + inv_rev_sha
+cat > "$tmp/hunter-hit.json" <<'EOF'
+{"subtype":"success","is_error":false,"structured_output":{"candidates":[{"invariant":"tx-manager#2","kind":"violation","file":"src/service.rs","line":1,"title":"Concurrent nonce reset","scenario":"Two sends race","path":["src/service.rs:1"],"why_new":"PR adds concurrency"}],"notes":""}}
+EOF
+cat > "$tmp/skeptic-hit.json" <<'EOF'
+{"subtype":"success","is_error":false,"structured_output":{"verdicts":[{"index":0,"verdict":"violation","reason":"Confirmed","title":"Concurrent nonce reset","file":"src/service.rs","line":1,"summary":"Two tasks share one NonceState and reset() clears committed_ahead.","open_question":""}]}}
+EOF
+: > "$tmp/calls-a.log"
+(cd "$repo_dir" && CLAUDE_BIN="$mock_claude" MOCK_CALLS_LOG="$tmp/calls-a.log" \
+  MOCK_HUNTER_OUT="$tmp/hunter-hit.json" MOCK_SKEPTIC_OUT="$tmp/skeptic-hit.json" \
+  "$review_sh" "$base_docs" "$head_code" "$tmp/out-17a")
+assert_eq "17a status" "$(jq -r '.status' "$tmp/out-17a/findings.json")" "findings"
+assert_eq "17a inv_rev_sha" "$(jq -r '.inv_rev_sha' "$tmp/out-17a/findings.json")" "$base_docs"
+assert_eq "17a invariant_file" "$(jq -r '.findings[0].invariant_file' "$tmp/out-17a/findings.json")" "docs/invariants/tx-manager.md"
+assert_eq "17a invariant_line" "$(jq -r '.findings[0].invariant_line' "$tmp/out-17a/findings.json")" "8"
+
+# Format the created comment from 17a to feed back as prior open comment in 17b/17c/17d
+plan_a="$(run_plan "$sha1" "$(cat "$tmp/out-17a/findings.json")" '[]')"
+open_comment_a="$(jq -r '.create[0]' <<< "$plan_a")"
+assert_contains "17a reflink line 8" "$open_comment_a" "[\`tx-manager#2\`](https://github.com/base/base/blob/$base_docs/docs/invariants/tx-manager.md#L8)"
+jq -n --arg b "$open_comment_a" '[{id: 9001, body: $b}]' > "$tmp/prior-open-9001.json"
+
+# 17b: Next push — Hunter returns [] (miss!), but prior open comment forces Skeptic re-verification -> stays open!
+cat > "$tmp/hunter-empty.json" <<'EOF'
+{"subtype":"success","is_error":false,"structured_output":{"candidates":[],"notes":"none"}}
+EOF
+: > "$tmp/calls-b.log"
+(cd "$repo_dir" && CLAUDE_BIN="$mock_claude" MOCK_CALLS_LOG="$tmp/calls-b.log" \
+  MOCK_HUNTER_OUT="$tmp/hunter-empty.json" MOCK_SKEPTIC_OUT="$tmp/skeptic-hit.json" \
+  PRIOR_COMMENTS_JSON="$tmp/prior-open-9001.json" \
+  "$review_sh" "$base_docs" "$head_code" "$tmp/out-17b")
+assert_eq "17b calls hunter+skeptic" "$(tr '\n' ',' < "$tmp/calls-b.log")" "hunter,skeptic,"
+assert_eq "17b candidate source" "$(jq -r '.[0].source' "$tmp/out-17b/candidates.json")" "prior_open"
+assert_eq "17b status stays findings" "$(jq -r '.status' "$tmp/out-17b/findings.json")" "findings"
+plan_b="$(run_plan "$sha2" "$(cat "$tmp/out-17b/findings.json")" "$(cat "$tmp/prior-open-9001.json")")"
+assert_eq "17b no new comment" "$(jq '.create | length' <<< "$plan_b")" "0"
+assert_eq "17b refreshes existing" "$(jq '.patch | length' <<< "$plan_b")" "1"
+assert_contains "17b stays open (not falsely resolved)" "$(jq -r '.patch[0].body' <<< "$plan_b")" "status=open "
+assert_contains "17b preserves first_sha" "$(jq -r '.patch[0].body' <<< "$plan_b")" "first_sha=111111111111 last_sha=222222222222 -->"
+
+# 17c: Next push — Skeptic confirms bug is fixed (rejected) -> clean -> comment genuinely Resolved!
+cat > "$tmp/skeptic-reject.json" <<'EOF'
+{"subtype":"success","is_error":false,"structured_output":{"verdicts":[{"index":0,"verdict":"rejected","reason":"Fixed by serializing sends","title":"Concurrent nonce reset","file":"src/service.rs","line":1,"summary":"","open_question":""}]}}
+EOF
+: > "$tmp/calls-c.log"
+(cd "$repo_dir" && CLAUDE_BIN="$mock_claude" MOCK_CALLS_LOG="$tmp/calls-c.log" \
+  MOCK_HUNTER_OUT="$tmp/hunter-empty.json" MOCK_SKEPTIC_OUT="$tmp/skeptic-reject.json" \
+  PRIOR_COMMENTS_JSON="$tmp/prior-open-9001.json" \
+  "$review_sh" "$base_docs" "$head_code" "$tmp/out-17c")
+assert_eq "17c status clean" "$(jq -r '.status' "$tmp/out-17c/findings.json")" "clean"
+plan_c="$(run_plan "$sha3" "$(cat "$tmp/out-17c/findings.json")" "$(cat "$tmp/prior-open-9001.json")")"
+assert_contains "17c genuinely resolved" "$(jq -r '.patch[0].body' <<< "$plan_c")" "**Resolved (\`333333333333\`)**"
+
+# 17d: Hunter rediscovers same (invariant, file) as prior open -> merged into 1 candidate with prior_finding
+: > "$tmp/calls-d.log"
+(cd "$repo_dir" && CLAUDE_BIN="$mock_claude" MOCK_CALLS_LOG="$tmp/calls-d.log" \
+  MOCK_HUNTER_OUT="$tmp/hunter-hit.json" MOCK_SKEPTIC_OUT="$tmp/skeptic-hit.json" \
+  PRIOR_COMMENTS_JSON="$tmp/prior-open-9001.json" \
+  "$review_sh" "$base_docs" "$head_code" "$tmp/out-17d")
+assert_eq "17d single merged candidate" "$(jq 'length' "$tmp/out-17d/candidates.json")" "1"
+assert_eq "17d source hunter" "$(jq -r '.[0].source' "$tmp/out-17d/candidates.json")" "hunter"
+assert_contains "17d attaches prior_finding" "$(jq -r '.[0].prior_finding' "$tmp/out-17d/candidates.json")" "Concurrent nonce reset"
+
+# 17e: Clean PR with 0 Hunter candidates & 0 prior open comments -> Skeptic NOT invoked
+: > "$tmp/calls-e.log"
+(cd "$repo_dir" && CLAUDE_BIN="$mock_claude" MOCK_CALLS_LOG="$tmp/calls-e.log" \
+  MOCK_HUNTER_OUT="$tmp/hunter-empty.json" MOCK_SKEPTIC_OUT="$tmp/skeptic-hit.json" \
+  "$review_sh" "$base_docs" "$head_code" "$tmp/out-17e")
+assert_eq "17e hunter only (no skeptic)" "$(tr '\n' ',' < "$tmp/calls-e.log")" "hunter,"
+assert_eq "17e status clean" "$(jq -r '.status' "$tmp/out-17e/findings.json")" "clean"
 pass=$((pass + 1))
 
 echo "All $pass invariant-review test suites passed."
