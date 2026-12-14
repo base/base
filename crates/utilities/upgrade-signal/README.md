@@ -86,8 +86,8 @@ Applying a positive timestamp installs or replaces a runtime activation override
 clears the activation by installing an explicit never-active override for that upgrade.
 Protocol-version failures fail the
 refresh without mutation. Entries that a specific activation sink does not support are reported as
-ignored, and contract schedule entries for upgrades newer than the binary knows are logged and
-ignored while mapping the contract schedule.
+ignored. Contract schedule entries for upgrades newer than the binary knows do not produce local
+activation overrides, while their protocol-version requirements still govern compatibility at activation.
 
 ## Protocol Versions
 
@@ -124,8 +124,9 @@ ordered by ascending numeric upgrade id. Upgrade names are kept offchain: the no
 entries onto its known hardfork ladder by registration id, aligning id `0` with the oldest
 contract-backed hardfork. This is a positional mapping by id, not a sort by timestamp, so the
 timestamps need not be monotonic. Contract entries beyond the ladder belong to upgrades newer than
-this binary knows and are logged and ignored, and hardforks without a contract entry produce no
-signal.
+this binary knows: they do not produce local activation overrides, while any positive activation with
+an unsupported minimum protocol version still governs compatibility at activation. Hardforks without
+a contract entry produce no signal.
 
 The timestamp semantics are:
 
