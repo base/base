@@ -142,6 +142,10 @@ impl Dormancy {
         self.entries.is_empty()
     }
 
+    pub(crate) fn contains(&self, hash: &TxHash) -> bool {
+        self.entries.contains_key(hash)
+    }
+
     pub(crate) fn lane_root(&self, lane_id: &LaneId) -> Option<TxHash> {
         self.lanes.get(lane_id).copied()
     }
