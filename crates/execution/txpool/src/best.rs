@@ -716,7 +716,7 @@ mod tests {
         assert!(merged.next().is_none());
     }
 
-    fn resting_predicates() -> Vec<ValidityPredicate> {
+    fn expiry_predicates() -> Vec<ValidityPredicate> {
         vec![ValidityPredicate::BlockNumber {
             op: ValidityOperator::LessThanOrEqual,
             value: U256::from(1_000),
@@ -750,7 +750,7 @@ mod tests {
         let sidecar = valid_pool_transaction(signed_tx(&signer(), U256::from(1), 0, 300, 300));
         let validity = valid_pool_transaction(
             signed_tx(&signer(), U256::ZERO, 0, 200, 200)
-                .with_validity_predicates(resting_predicates()),
+                .with_validity_predicates(expiry_predicates()),
         );
         let expected = [*sidecar.hash(), *validity.hash(), *protocol.hash()];
 
@@ -772,7 +772,7 @@ mod tests {
         let sidecar = valid_pool_transaction(signed_tx(&signer(), U256::from(1), 0, 100, 100));
         let validity = valid_pool_transaction(
             signed_tx(&signer(), U256::ZERO, 0, 100, 100)
-                .with_validity_predicates(resting_predicates()),
+                .with_validity_predicates(expiry_predicates()),
         );
         let expected = [*protocol.hash(), *sidecar.hash(), *validity.hash()];
 
@@ -796,7 +796,7 @@ mod tests {
             .map(|(nonce, tip)| {
                 valid_pool_transaction(
                     signed_tx(&signer, U256::ZERO, nonce, tip, 1_000)
-                        .with_validity_predicates(resting_predicates()),
+                        .with_validity_predicates(expiry_predicates()),
                 )
             })
             .into();
@@ -836,11 +836,11 @@ mod tests {
         let protocol = valid_pool_transaction(signed_tx(&waiting, U256::ZERO, 0, 1, 1_000));
         let waiting_validity = valid_pool_transaction(
             signed_tx(&waiting, U256::ZERO, 1, 900, 1_000)
-                .with_validity_predicates(resting_predicates()),
+                .with_validity_predicates(expiry_predicates()),
         );
         let other_validity = valid_pool_transaction(
             signed_tx(&other, U256::ZERO, 0, 500, 1_000)
-                .with_validity_predicates(resting_predicates()),
+                .with_validity_predicates(expiry_predicates()),
         );
         let build = |protocol| {
             MergeBestTransactions::new(
@@ -883,7 +883,7 @@ mod tests {
         let sidecar = valid_pool_transaction(signed_tx(&signer, channel, 0, 1, 1_000));
         let validity = valid_pool_transaction(
             signed_tx(&signer, channel, 1, 900, 1_000)
-                .with_validity_predicates(resting_predicates()),
+                .with_validity_predicates(expiry_predicates()),
         );
         let expected = [*sidecar.hash(), *validity.hash()];
 
@@ -905,7 +905,7 @@ mod tests {
         let signer = signer();
         let validity = valid_pool_transaction(
             signed_tx(&signer, U256::ZERO, 0, 1, 1_000)
-                .with_validity_predicates(resting_predicates()),
+                .with_validity_predicates(expiry_predicates()),
         );
         let descendants: Vec<_> = [(1, 900), (2, 950)]
             .map(|(nonce, tip)| {
@@ -944,7 +944,7 @@ mod tests {
         let signer = signer();
         let validity = valid_pool_transaction(
             signed_tx(&signer, U256::ZERO, 0, 1, 1_000)
-                .with_validity_predicates(resting_predicates()),
+                .with_validity_predicates(expiry_predicates()),
         );
         // A deep run queued behind the validity head, priced below the base fee.
         let run: Vec<_> = (1..=100)
@@ -1017,11 +1017,11 @@ mod tests {
         let validity = vec![
             valid_pool_transaction(
                 signed_tx(&signer_a, U256::ZERO, 0, 500, 500)
-                    .with_validity_predicates(resting_predicates()),
+                    .with_validity_predicates(expiry_predicates()),
             ),
             valid_pool_transaction(
                 signed_tx(&signer_a, U256::ZERO, 1, 400, 400)
-                    .with_validity_predicates(resting_predicates()),
+                    .with_validity_predicates(expiry_predicates()),
             ),
         ];
         let protocol = vec![
@@ -1067,13 +1067,13 @@ mod tests {
         let validity = vec![
             valid_pool_transaction(
                 signed_tx(&d, U256::ZERO, 0, 200, 200)
-                    .with_validity_predicates(resting_predicates()),
+                    .with_validity_predicates(expiry_predicates()),
             ),
             valid_pool_transaction(
-                signed_tx(&a, U256::ZERO, 1, 90, 90).with_validity_predicates(resting_predicates()),
+                signed_tx(&a, U256::ZERO, 1, 90, 90).with_validity_predicates(expiry_predicates()),
             ),
             valid_pool_transaction(
-                signed_tx(&a, U256::ZERO, 2, 80, 80).with_validity_predicates(resting_predicates()),
+                signed_tx(&a, U256::ZERO, 2, 80, 80).with_validity_predicates(expiry_predicates()),
             ),
         ];
         let (b0, c0, d0) = (*protocol[1].hash(), *protocol[2].hash(), *validity[0].hash());
@@ -1110,11 +1110,11 @@ mod tests {
         let validity = vec![
             valid_pool_transaction(
                 signed_tx(&a, U256::ZERO, 0, 900, 900)
-                    .with_validity_predicates(resting_predicates()),
+                    .with_validity_predicates(expiry_predicates()),
             ),
             valid_pool_transaction(
                 signed_tx(&b, U256::ZERO, 0, 800, 800)
-                    .with_validity_predicates(resting_predicates()),
+                    .with_validity_predicates(expiry_predicates()),
             ),
         ];
         let child_a = valid_pool_transaction(signed_tx(&a, U256::ZERO, 1, 10, 10));

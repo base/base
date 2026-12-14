@@ -150,7 +150,7 @@ impl<Pool, Client, Evm, Attrs> BasePayloadBuilder<Pool, Client, Evm, Attrs> {
     }
 
     /// Configures the builder with the given [`BaseBuilderConfig`].
-    pub fn with_builder_config(
+    pub const fn with_builder_config(
         pool: Pool,
         client: Client,
         evm_config: Evm,
@@ -1600,9 +1600,7 @@ where
                             owns_dormancy && best_txs.wake_by_state(&result_and_state.state);
                         // A commit that wakes nothing is not charged, so plain commits and lock
                         // waits shared with the pool never spend the budget.
-                        if !state_change_effects.affected_transactions.is_empty()
-                            || dormancy_woke
-                        {
+                        if !state_change_effects.affected_transactions.is_empty() || dormancy_woke {
                             *predicate_eval_duration.get_or_insert(Duration::ZERO) +=
                                 wake_start.elapsed();
                         }
@@ -2533,7 +2531,7 @@ mod tests {
         Txs: ParkablePayloadTransactions<Pooled = BasePooledTransaction> + Send + Sync,
     {
         let mut evicted = Vec::new();
-        let outcome = Builder::new(|_, _, _| transactions)
+        let outcome = Builder::new(|_, _| transactions)
             .with_permanent_eviction(|hashes| evicted = hashes)
             .build(
                 StateProviderDatabase::new((&provider).into_evm_state_provider()),
@@ -3129,7 +3127,7 @@ mod tests {
 
     /// A commit is charged to the predicate budget only when it wakes something. With a 1 ns budget
     /// and no evaluation before it, a validity transaction after a plain commit is still evaluated
-    /// in a build without index ownership or with it, and deferred after a commit that wakes a dormant one.
+    /// regardless of index ownership, but a dormancy wake defers it.
     #[rstest::rstest]
     #[case::non_owner_plain_commit(false, false, true)]
     #[case::dormancy_plain_commit(true, false, true)]
@@ -3152,8 +3150,7 @@ mod tests {
         let transactions = vec![plain.clone(), matching.clone()];
 
         let mut builder = Builder::new(move |_, _| {
-            TestParkableTransactions::new(transactions)
-                .with_wake_on(wakes.then_some(written))
+            TestParkableTransactions::new(transactions).with_wake_on(wakes.then_some(written))
         });
         if dormancy {
             builder = builder.with_dormancy(|_, _, _| Some(DormancyBuild::new(1, |_| {})));
@@ -3560,7 +3557,7 @@ mod tests {
         let stale = Arc::new(Mutex::new(Vec::new()));
         let transactions =
             TestParkableTransactions::recording(txs, Arc::new(Mutex::new(Vec::new())));
-        let outcome = Builder::new(|_, _, _| transactions)
+        let outcome = Builder::new(|_, _| transactions)
             .with_permanent_eviction({
                 let rejected = Arc::clone(&rejected);
                 move |hashes| rejected.lock().unwrap().extend(hashes)

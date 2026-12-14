@@ -40,7 +40,7 @@ use base_common_consensus::{
 use base_execution_txpool::{BasePooledTransaction, DEFAULT_PAYMENT_LIMIT};
 use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
 use reth_transaction_pool::{PoolTransaction, TransactionOrigin, TransactionPool};
-use support::{build_pool, funded_signer, standard, validity};
+use support::{funded_signer, pool::build_pool, standard, validity};
 
 /// Transactions per admitted batch.
 const BATCH: usize = 256;

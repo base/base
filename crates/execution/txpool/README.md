@@ -147,7 +147,7 @@ state flips or their block deadline passes, so the validity pool has
 its own count, size and per-sender caps and evicts only among validity
 transactions. A burst of conditional transactions therefore cannot push standard
 user transactions out of reth's pending subpool, and reth's own eviction cannot
-drop resting validity transactions.
+drop pending validity transactions.
 
 Delegation and validity predicates do not mix. The validator rejects a
 transaction with validity predicates that is an EIP-7702 transaction, carries a
@@ -164,7 +164,7 @@ another store replaces the incumbent under the usual price-bump rule and the
 incumbent's listeners see `Replaced`. Account semantics span the stores: a
 validity transaction right behind reth's or the sidecar's pending run is pending
 (`LaneCursor::next_nonce` follows that run), while a standard transaction behind a
-resting validity transaction stays queued in reth until the nonce gap closes.
+pending validity transaction stays queued in reth until the nonce gap closes.
 `best_transactions` merges the three stores by priority but never yields a
 sender's nonce `n + 1` before `n`: a validity head continuing a standard run waits
 until the merge has yielded the transaction before it, and standard transactions

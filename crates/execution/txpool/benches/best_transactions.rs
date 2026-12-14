@@ -20,7 +20,7 @@
 //! those validity transactions, so the snapshot's cost can be compared against the run length.
 //!
 //! `parked_runs/first_300` yields a block's worth of candidates through the parking iterator
-//! while every validity head is held, each with a run of standard transactions queued behind it.
+//! while every validity head is parked, each with a run of standard transactions queued behind it.
 //! It times the iteration only, not the snapshot.
 //!
 //! ```sh
@@ -29,20 +29,22 @@
 
 mod support;
 
-use std::{hint::black_box, time::Duration};
+use std::hint::black_box;
 
-use base_execution_txpool::{BasePooledTransaction, BestTransactionsHold, ParkableTransactionPool};
+use base_execution_txpool::{BasePooledTransaction, ParkableTransactionPool};
 use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
-use reth_transaction_pool::{
-    BestTransactionsAttributes, TransactionOrigin, TransactionPool, ValidPoolTransaction,
+use reth_transaction_pool::{BestTransactionsAttributes, TransactionOrigin, TransactionPool};
+use support::{
+    funded_signer,
+    pool::{BenchPool, build_pool},
+    standard, validity,
 };
-use support::{BenchPool, build_pool, funded_signer, standard, validity};
 
 /// Standard transactions pending in reth, one per sender.
 const PENDING_STANDARD: usize = 10_000;
 /// Standard transactions queued in reth behind a nonce gap; also the queued subpool limit.
 const QUEUED_STANDARD: usize = 20_000;
-/// Resting validity transactions, one per sender.
+/// Pending validity transactions, one per sender.
 const VALIDITY: usize = 25_000;
 /// Senders holding a validity transaction with a standard one queued behind it.
 const SHARED_LANES: usize = 1_000;
@@ -58,24 +60,13 @@ const WAITING_TIP: u128 = 1;
 /// this fills reth's default of 16 slots per sender.
 const PARKED_RUN: u64 = 15;
 
-/// Holds every validity transaction, as a build's resting set holds unsatisfied heads.
-struct HoldAll;
-
-impl BestTransactionsHold<BasePooledTransaction> for HoldAll {
-    fn hold(&mut self, _transaction: &ValidPoolTransaction<BasePooledTransaction>) -> bool {
-        true
-    }
-
-    fn record_duration(&mut self, _duration: Duration) {}
-}
-
 async fn add(pool: &BenchPool, transactions: Vec<BasePooledTransaction>) {
     for transaction in transactions {
         pool.add_transaction(TransactionOrigin::External, transaction).await.unwrap();
     }
 }
 
-/// A pool filled to the sizes above. `shared_lanes` senders hold both a resting validity
+/// A pool filled to the sizes above. `shared_lanes` senders hold both a pending validity
 /// transaction at nonce 0 and `run` standard transactions from nonce 1 paying `successor_tip`,
 /// which reth queues behind the gap.
 ///
@@ -97,10 +88,10 @@ fn large_pool(
             .map(|index| standard(&funded_signer(&client), 1, 2 + index as u128 % 50))
             .collect();
         add(&pool, queued).await;
-        let resting: Vec<_> = (0..VALIDITY - shared_lanes)
+        let resident: Vec<_> = (0..VALIDITY - shared_lanes)
             .map(|index| validity(&funded_signer(&client), 0, 2 + index as u128 % 50))
             .collect();
-        add(&pool, resting).await;
+        add(&pool, resident).await;
         let mut shared = Vec::with_capacity(shared_lanes * (run + 1));
         for index in 0..shared_lanes {
             let signer = funded_signer(&client);
@@ -178,12 +169,23 @@ fn best_transactions_benches(c: &mut Criterion) {
             || {
                 pool.best_transactions_with_attributes_and_parking(
                     BestTransactionsAttributes::new(0, None),
-                    Some(Box::new(HoldAll)),
                     None,
                 )
             },
-            |best| {
-                assert_eq!(best.take(BLOCK_CANDIDATES).map(black_box).count(), BLOCK_CANDIDATES);
+            |mut best| {
+                let mut parked = 0;
+                let mut selected = 0;
+                while selected < BLOCK_CANDIDATES {
+                    let tx = best.next().expect("enough standard candidates");
+                    if tx.transaction.validity_conditions().is_empty() {
+                        best.mark_committed(&tx);
+                        selected += 1;
+                    } else {
+                        best.park(&tx);
+                        parked += 1;
+                    }
+                }
+                assert_eq!(parked, SHARED_LANES);
             },
             BatchSize::LargeInput,
         );

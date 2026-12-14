@@ -28,7 +28,7 @@ use tokio_util::task::AbortOnDropHandle;
 const MUTATOR_INTERVAL: Duration = Duration::from_millis(1000);
 
 /// Mirrors the `validity-resting` benchmark workload (transactions gated on the parity of a
-/// mutator-flipped `DoubleCounter` slot, so each sender alternates between matching and resting,
+/// mutator-flipped `DoubleCounter` slot, so each sender alternates between matching and dormant,
 /// and expires a minute after it was prepared) with an always-true balance predicate in front, so
 /// account reads are exercised too. Scaled down for a devnet; the measured transactions stay
 /// plain transfers because the series depend on predicate evaluation, not the payload.
@@ -38,7 +38,7 @@ const MUTATOR_INTERVAL: Duration = Duration::from_millis(1000);
 /// chain on its 200 ms cadence, and the load runner's block watcher paces its confirmation scans
 /// by this interval, so a workload slower than the chain schedules its scans minutes out and
 /// observes no inclusions. The block-number offsets are counted in blocks, so they are stated in
-/// 200 ms units: ten blocks until the resting predicate is satisfied, three hundred (the 60 s
+/// 200 ms units: ten blocks until the height predicate is satisfied, three hundred (the 60 s
 /// ingress expiry window) until it expires.
 const WORKLOAD: &str = r#"
 transaction_submission_rpcs: ["http://placeholder"]
@@ -63,7 +63,7 @@ transactions:
 "#;
 
 #[tokio::test]
-async fn validity_resting_workload_populates_benchmark_series() -> Result<()> {
+async fn validity_dormancy_workload_populates_benchmark_series() -> Result<()> {
     let devnet = DevnetConfig::standard();
     let chain_id = devnet.l2_chain_id;
     let stack = SystemTestStackBuilder::new()

@@ -270,7 +270,10 @@ def main() -> int:
     args = parse_args()
     compare = IaiCompare(args.threshold_pct, args.gate, args.fail_pct)
     base_text = args.base.read_text(encoding="utf-8")
-    base = compare.parse(base_text)
+    # Keep the native gate comparable when the base predates the dormancy rename.
+    base = compare.parse(
+        base_text.replace("native_build_loop::resting_predicates", "native_build_loop::dormancy")
+    )
     head = compare.parse(args.head.read_text(encoding="utf-8"))
     failures = compare.gate_failures(base, head, GATED_ABSENT in base_text.splitlines())
     args.output.write_text(compare.render(base, head, args.run_url, failures), encoding="utf-8")

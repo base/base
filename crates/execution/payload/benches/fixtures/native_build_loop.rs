@@ -1,9 +1,12 @@
-//! Fixture for the native build-loop workload: a pool of never-satisfied resting validity
+//! Fixture for the native build-loop workload: a pool of never-satisfied gated validity
 //! transactions plus one block of filler transfers, and a post-Denim payload context, shared by
 //! the wall-clock bench (`native_build_loop.rs`) and the deterministic instruction-count gate
 //! (`native_build_loop_iai.rs`) so both measure the same workload.
 
-use std::{sync::Arc, time::Instant};
+#[path = "../../../txpool/benches/support/pool.rs"]
+mod pool;
+
+use std::sync::Arc;
 
 use alloy_consensus::{Header, SignableTransaction, TxEip1559};
 use alloy_eips::eip2718::Encodable2718;
@@ -18,29 +21,29 @@ use base_execution_payload_builder::{
     payload::EthPayloadBuilderAttributes,
 };
 use base_execution_txpool::{
-    BaseOrdering, BasePooledTransaction, DormancyBuild, ParkedBestTransactions, ValidityOperator,
+    BasePooledTransaction, DormancyBuild, ParkableTransactionPool, ValidityOperator,
     ValidityPredicate,
 };
+use pool::BenchPool;
 use reth_basic_payload_builder::PayloadConfig;
 use reth_ethereum_forks::ForkCondition;
 use reth_payload_builder::PayloadId;
 use reth_primitives_traits::{Recovered, SealedHeader};
-use reth_transaction_pool::{
-    TransactionOrigin, ValidPoolTransaction, identifier::TransactionId, pool::PendingPool,
+use reth_provider::test_utils::ExtendedAccount;
+use reth_transaction_pool::{BestTransactionsAttributes, TransactionOrigin, TransactionPool};
+use revm::{
+    database::{InMemoryDB, TransitionState},
+    state::AccountInfo,
 };
-use revm::{database::InMemoryDB, state::AccountInfo};
 
-type Ordering = BaseOrdering<BasePooledTransaction>;
-/// This pending pool has no validity index. Model its two snapshots explicitly: nothing
-/// writes a watched balance, so every sealed park stays dormant after the first block.
 pub(crate) struct Pool {
-    full: PendingPool<Ordering>,
-    active: PendingPool<Ordering>,
-    expected_parks: usize,
+    pool: BenchPool,
+    // Keep the validation tasks alive for the duration of the benchmark.
+    _runtime: tokio::runtime::Runtime,
 }
+
 pub(crate) type Ctx = BasePayloadBuilderCtx<BaseEvmConfig, BaseChainSpec>;
 
-const CHAIN_ID: u64 = 8_453;
 /// Plain transfers that fill each block.
 pub(crate) const FILLER_PER_BLOCK: usize = 120;
 const TRANSFER_GAS: u64 = 21_000;
@@ -54,15 +57,14 @@ fn address(index: usize) -> Address {
     Address::from_word(keccak256(index.to_be_bytes()))
 }
 
-/// Builds an executable transfer. Resting transactions get a higher tip so every block
-/// considers them before the filler.
+/// Builds an executable transfer. Gated transfers outbid filler on the first scan.
 fn transaction(
     sender_index: usize,
     priority_fee: u128,
     predicates: Vec<ValidityPredicate>,
-) -> Arc<ValidPoolTransaction<BasePooledTransaction>> {
+) -> BasePooledTransaction {
     let tx = TxEip1559 {
-        chain_id: CHAIN_ID,
+        chain_id: pool::chain_id(),
         nonce: 0,
         gas_limit: TRANSFER_GAS,
         max_fee_per_gas: 1_000_000_000_000,
@@ -76,56 +78,52 @@ fn transaction(
     let envelope = BaseTxEnvelope::Eip1559(tx.into_signed(Signature::test_signature()));
     let encoded_length = envelope.encode_2718_len();
     let sender = address(SENDER_OFFSET + sender_index);
-    let transaction = BasePooledTransaction::new(
+    BasePooledTransaction::new(
         Recovered::new_unchecked(BaseTransactionSigned::from(envelope), sender),
         encoded_length,
     )
-    .with_validity_predicates(predicates);
-    // Pool admission computes the hash and the DA-size estimate, so transactions reach the
-    // builder with both cached.
-    reth_transaction_pool::PoolTransaction::hash(&transaction);
-    transaction.estimated_compressed_size();
-
-    Arc::new(ValidPoolTransaction {
-        transaction_id: TransactionId::new(((SENDER_OFFSET + sender_index) as u64).into(), 0),
-        transaction,
-        propagate: true,
-        timestamp: Instant::now(),
-        origin: TransactionOrigin::External,
-        authority_ids: None,
-    })
+    .with_validity_predicates(predicates)
 }
 
-/// A pool of `resting` never-satisfied validity transactions, each watching its own balance, plus
-/// one block of filler, and the parent state that funds every sender.
-pub(crate) fn resting_pool(resting: usize) -> (Pool, InMemoryDB) {
-    let mut full = PendingPool::new(Ordering::coinbase_tip());
-    let mut active = PendingPool::new(Ordering::coinbase_tip());
+/// Admit gated transactions and one block of filler before measurement. Nothing writes
+/// the watched balances, so the first seal should leave every gated sender dormant.
+pub(crate) fn dormancy_pool(gated: usize) -> (Pool, InMemoryDB) {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
     let mut db = InMemoryDB::default();
-    for sender_index in 0..resting + FILLER_PER_BLOCK {
-        let (priority_fee, predicates) = if sender_index < resting {
-            (
-                10,
-                vec![ValidityPredicate::Balance {
-                    address: address(sender_index),
-                    op: ValidityOperator::Equal,
-                    value: U256::ONE,
-                }],
-            )
-        } else {
-            (1, Vec::new())
-        };
-        let tx = transaction(sender_index, priority_fee, predicates);
-        if sender_index >= resting {
-            active.add_transaction(Arc::clone(&tx), 0);
+    let pool = runtime.block_on(async {
+        let (pool, client) = pool::build_pool(FILLER_PER_BLOCK);
+        for index in 0..gated + FILLER_PER_BLOCK {
+            let sender = address(SENDER_OFFSET + index);
+            let balance = U256::from(u128::MAX);
+            client.add_account(sender, ExtendedAccount::new(0, balance));
+            db.insert_account_info(sender, AccountInfo { balance, ..Default::default() });
+            let tx = if index < gated {
+                transaction(
+                    index,
+                    10,
+                    vec![
+                        ValidityPredicate::BlockNumber {
+                            op: ValidityOperator::LessThanOrEqual,
+                            value: U256::from(1_000),
+                        },
+                        ValidityPredicate::Balance {
+                            address: address(index),
+                            op: ValidityOperator::Equal,
+                            value: U256::ONE,
+                        },
+                    ],
+                )
+            } else {
+                transaction(index, 1, Vec::new())
+            };
+            pool.add_transaction(TransactionOrigin::External, tx)
+                .await
+                .expect("admit benchmark transaction");
         }
-        full.add_transaction(tx, 0);
-        db.insert_account_info(
-            address(SENDER_OFFSET + sender_index),
-            AccountInfo { balance: U256::from(u128::MAX), ..Default::default() },
-        );
-    }
-    (Pool { full, active, expected_parks: resting }, db)
+        assert_eq!(pool.pool_size().pending, gated + FILLER_PER_BLOCK);
+        pool
+    });
+    (Pool { pool, _runtime: runtime }, db)
 }
 
 impl Pool {
@@ -133,14 +131,17 @@ impl Pool {
         &self,
         block: u64,
     ) -> (ParkableBestPayloadTransactions<BasePooledTransaction>, DormancyBuild) {
-        let (snapshot, expected) =
-            if block == 1 { (&self.full, self.expected_parks) } else { (&self.active, 0) };
-        let build = DormancyBuild::new(block, move |sealed| {
-            let (_, parks) = sealed.expect("benchmark block must seal");
-            assert_eq!(parks.len(), expected, "unexpected number of newly dormant transactions");
-        });
-        let best = ParkedBestTransactions::new(snapshot.best(), Ordering::coinbase_tip(), 0);
-        (ParkableBestPayloadTransactions::new(Box::new(best)), build)
+        // Each iteration starts at parent zero, off the previous iteration's sealed tip.
+        let parent = B256::from(U256::from(block - 1));
+        let build = self
+            .pool
+            .begin_dormancy_build(parent, block, Some(&TransitionState::default()))
+            .expect("exclusive benchmark build");
+        let best = self.pool.best_transactions_with_attributes_and_parking(
+            BestTransactionsAttributes::new(0, None),
+            Some(&build),
+        );
+        (ParkableBestPayloadTransactions::new(best), build)
     }
 }
 

@@ -1,13 +1,12 @@
 //! End-to-end benchmark of the native payload builder's selection loop across consecutive blocks.
 //!
 //! Each iteration builds [`BLOCKS`] one-shot blocks, the post-Denim shape, through
-//! `BasePayloadBuilderCtx::execute_best_transactions`. The pool holds `resting` validity
+//! `BasePayloadBuilderCtx::execute_best_transactions`. The pool holds `gated` validity
 //! transactions whose balance predicates never become satisfied, plus enough plain transfers to
 //! fill every block. Transaction events are enabled, as in production.
 //!
-//! Only the first block evaluates the resting transactions; later blocks hold them back
-//! unevaluated. Every block builds on the same parent state, so the carried set stays valid from
-//! block to block.
+//! The first build seals its failed predicates into the pool. Later builds extend that tip
+//! without writing any watched balances, so only filler remains in their snapshots.
 
 #[path = "fixtures/native_build_loop.rs"]
 mod fixture;
@@ -22,7 +21,7 @@ use base_observability_events::{
 };
 use criterion::{Criterion, criterion_group, criterion_main};
 use fixture::{
-    Ctx, FILLER_PER_BLOCK, Pool, payload_context, populated_rejection_cache, resting_pool,
+    Ctx, FILLER_PER_BLOCK, Pool, dormancy_pool, payload_context, populated_rejection_cache,
 };
 use reth_evm::execute::{BlockBuilder, BlockExecutor};
 use reth_revm::db::State;
@@ -30,8 +29,8 @@ use revm::database::InMemoryDB;
 
 /// Consecutive blocks built per iteration.
 const BLOCKS: u64 = 10;
-/// Resting validity transaction counts to measure.
-const RESTING_COUNTS: [usize; 2] = [20_000, 40_000];
+/// Gated validity transaction counts to measure.
+const GATED_COUNTS: [usize; 2] = [20_000, 40_000];
 /// Rejection-cache populations to measure: empty, and the order of magnitude a running builder
 /// holds from rejections in earlier blocks.
 const REJECTED_COUNTS: [usize; 2] = [0, 10_000];
@@ -70,20 +69,19 @@ fn native_build_loop_benches(c: &mut Criterion) {
     }))
     .expect("event writer initializes");
 
-    let mut group = c.benchmark_group("native_build_loop/resting_predicates");
+    let mut group = c.benchmark_group("native_build_loop/dormancy");
     group.sample_size(10).measurement_time(Duration::from_secs(20));
-    for resting in RESTING_COUNTS {
-        let (pool, db) = resting_pool(resting);
+    for gated in GATED_COUNTS {
+        let (pool, db) = dormancy_pool(gated);
         for rejected in REJECTED_COUNTS {
             // The empty-cache case keeps its original name so earlier results stay comparable.
             let rejected_suffix =
                 if rejected == 0 { String::new() } else { format!("/rejected={rejected}") };
             let mut ctx = payload_context(populated_rejection_cache(rejected));
             ctx.builder_config.predicate_eval_hard_cutoff = Duration::MAX;
-            group.bench_function(
-                format!("resting={resting}/blocks={BLOCKS}{rejected_suffix}"),
-                |b| b.iter(|| run_blocks(&ctx, &pool, &db)),
-            );
+            group.bench_function(format!("gated={gated}/blocks={BLOCKS}{rejected_suffix}"), |b| {
+                b.iter(|| run_blocks(&ctx, &pool, &db))
+            });
         }
     }
     group.finish();

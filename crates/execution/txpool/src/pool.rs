@@ -3957,7 +3957,7 @@ mod tests {
         assert_eq!(single, first);
         assert_eq!(batched, vec![Some(first)]);
 
-        let validity = handler.insert_validated_transaction(wire(resting_predicates())).await;
+        let validity = handler.insert_validated_transaction(wire(expiry_predicates())).await;
         let validity = validity.unwrap_err();
         assert_ne!(validity.message(), expected);
 
@@ -4184,7 +4184,7 @@ mod tests {
                 forwarded(&accepted, Vec::new()),
                 forwarded(&underpriced, Vec::new()),
                 forwarded(&over_slots, Vec::new()),
-                forwarded(&with_predicates, resting_predicates()),
+                forwarded(&with_predicates, expiry_predicates()),
             ])
             .await
             .unwrap();
@@ -4284,7 +4284,7 @@ mod tests {
             }
         };
         let predicates =
-            if store == PoolStore::Validity { resting_predicates() } else { Vec::new() };
+            if store == PoolStore::Validity { expiry_predicates() } else { Vec::new() };
         (pool, [transaction(2_000), transaction(1_000)], predicates)
     }
 
@@ -6863,12 +6863,12 @@ mod tests {
 
     /// A block bound none of these tests reach, so the transaction rests until
     /// something else removes it.
-    const RESTING_EXPIRY_BLOCK: u64 = 1_000;
+    const VALIDITY_EXPIRY_BLOCK: u64 = 1_000;
 
-    fn resting_predicates() -> Vec<ValidityPredicate> {
+    fn expiry_predicates() -> Vec<ValidityPredicate> {
         vec![ValidityPredicate::BlockNumber {
             op: ValidityOperator::LessThanOrEqual,
-            value: U256::from(RESTING_EXPIRY_BLOCK),
+            value: U256::from(VALIDITY_EXPIRY_BLOCK),
         }]
     }
 
@@ -6879,7 +6879,7 @@ mod tests {
         max_fee_per_gas: u128,
     ) -> BasePooledTransaction {
         signed_1559_with_fees(signer, nonce, max_fee_per_gas, max_fee_per_gas)
-            .with_validity_predicates(resting_predicates())
+            .with_validity_predicates(expiry_predicates())
     }
 
     fn validity_base_tx(
@@ -6889,7 +6889,7 @@ mod tests {
         max_fee_per_gas: u128,
     ) -> BasePooledTransaction {
         self_paid_eoa_base_tx(signer, nonce_key, nonce_sequence, 0, max_fee_per_gas)
-            .with_validity_predicates(resting_predicates())
+            .with_validity_predicates(expiry_predicates())
     }
 
     fn funded_signer(
@@ -7041,7 +7041,7 @@ mod tests {
         let nonce_free = add(
             &pool,
             signed_nonce_free_tx(&signers[3], nonce_free_expiry, 1_000)
-                .with_validity_predicates(resting_predicates()),
+                .with_validity_predicates(expiry_predicates()),
         )
         .await;
         let plain_1559 = add(&pool, signed_1559(&signers[4], 0)).await;
@@ -7160,7 +7160,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn standard_transaction_behind_a_resting_validity_transaction_stays_queued() {
+    async fn standard_transaction_behind_a_pending_validity_transaction_stays_queued() {
         let (pool, client) = build_integration_pool();
         let signer = funded_signer(&client);
         let validity0 = add(&pool, validity_1559(&signer, 0, 1_000)).await;
@@ -7304,7 +7304,7 @@ mod tests {
         let (pool, client) = build_integration_pool();
         let signer = funded_signer(&client);
         let validity = signed_1559_with_fees(&signer, 0, 1_000, 0)
-            .with_validity_predicates(resting_predicates());
+            .with_validity_predicates(expiry_predicates());
         let validity_hash = *validity.hash();
         let mut validity_events = pool
             .add_transaction_and_subscribe(TransactionOrigin::External, validity)
@@ -7426,7 +7426,7 @@ mod tests {
         let channel = U256::from(3);
         let incumbent = add(&pool, self_paid_eoa_base_tx(&signer, channel, 0, 0, 1_000)).await;
         assert!(pool.guard.read().contains(&incumbent));
-        let resting = add(&pool, validity_1559(&funded_signer(&client), 0, 5_000)).await;
+        let resident = add(&pool, validity_1559(&funded_signer(&client), 0, 5_000)).await;
 
         // The bumped validity copy outbids the sidecar incumbent but is the
         // cheapest member of the full validity pool, so it is evicted on insert.
@@ -7435,7 +7435,7 @@ mod tests {
         let error = add_err(&pool, newcomer).await;
         assert!(matches!(error, PoolErrorKind::DiscardedOnInsert), "{error:?}");
         assert_store(&pool, incumbent, PoolStore::Sidecar);
-        assert_store(&pool, resting, PoolStore::Validity);
+        assert_store(&pool, resident, PoolStore::Validity);
         assert!(pool.guard.read().contains(&incumbent), "the incumbent keeps its reservation");
         assert!(!pool.guard.read().contains(&newcomer_hash));
 
@@ -7494,7 +7494,7 @@ mod tests {
                 gas_limit: 1_000_000,
                 ..policy_tx(U256::ZERO)
             };
-            sign_eoa_base_tx(&signer, tx).with_validity_predicates(resting_predicates())
+            sign_eoa_base_tx(&signer, tx).with_validity_predicates(expiry_predicates())
         };
         // The higher declared priority fee sits under a fee cap that the pending
         // base fee will exceed.
@@ -7553,7 +7553,7 @@ mod tests {
         let signer = funded_signer(&client);
         let expiry = INTEGRATION_POOL_NOW_MS + 5_000;
         let validity = signed_nonce_free_tx(&signer, expiry, 1_000)
-            .with_validity_predicates(resting_predicates());
+            .with_validity_predicates(expiry_predicates());
         let validity_hash = *validity.hash();
         let mut events = pool
             .add_transaction_and_subscribe(TransactionOrigin::External, validity)
@@ -7568,7 +7568,7 @@ mod tests {
         let error = add_err(
             &pool,
             signed_nonce_free_tx(&signer, expiry, 1_000)
-                .with_validity_predicates(resting_predicates()),
+                .with_validity_predicates(expiry_predicates()),
         )
         .await;
         assert!(matches!(error, PoolErrorKind::AlreadyImported), "{error:?}");
@@ -7587,7 +7587,7 @@ mod tests {
 
         // And back into the validity pool under the same rule.
         let bumped = signed_nonce_free_tx(&signer, expiry, 1_210)
-            .with_validity_predicates(resting_predicates());
+            .with_validity_predicates(expiry_predicates());
         let bumped_hash = *bumped.hash();
         let mut events =
             pool.add_transaction_and_subscribe(TransactionOrigin::External, bumped).await.unwrap();
@@ -7678,7 +7678,7 @@ mod tests {
             let signer = funded_signer(&client);
             validity.push(add(&pool, validity_1559(&signer, 0, fee)).await);
         }
-        // A newcomer cheaper than everything resting is refused outright.
+        // A newcomer cheaper than everything already in the pool is refused outright.
         let cheap_signer = funded_signer(&client);
         let error = add_err(&pool, validity_1559(&cheap_signer, 0, 1_000)).await;
         assert!(matches!(error, PoolErrorKind::DiscardedOnInsert), "{error:?}");
@@ -7821,7 +7821,7 @@ mod tests {
             U256::ZERO,
             (2_000, 2_000),
         )
-        .with_validity_predicates(resting_predicates());
+        .with_validity_predicates(expiry_predicates());
         let behind_head = add(&pool, behind_head).await;
         assert!(is_pending(&pool, behind_head), "the sidecar head makes the lane executable");
 
@@ -8476,7 +8476,7 @@ mod tests {
         let [sender, payer] = std::array::from_fn(|_| funded_signer(&client));
         let tip = tipping_fees();
         let transaction = tipping_eoa_base_tx(&sender, Some(&payer), 0, tip)
-            .with_validity_predicates(resting_predicates());
+            .with_validity_predicates(expiry_predicates());
         let hash = *transaction.hash();
         let balance_epoch = pool.validity.pool.read().balance_epoch();
         let validated =
@@ -8595,7 +8595,7 @@ mod tests {
     async fn parking_iterator_snapshots_every_store_at_build_start() {
         let (pool, client) = build_integration_pool();
         let signers: [_; 6] = std::array::from_fn(|_| funded_signer(&client));
-        let resting = HashSet::from([
+        let resident = HashSet::from([
             add(&pool, signed_1559_with_fees(&signers[0], 0, 1_000, 1)).await,
             add(&pool, validity_1559(&signers[1], 0, 1_000)).await,
             add(&pool, self_paid_eoa_base_tx(&signers[2], U256::from(7), 0, 0, 1_000)).await,
@@ -8608,7 +8608,7 @@ mod tests {
             add(
                 &pool,
                 signed_1559_with_fees(&signers[4], 0, 1_000, 900)
-                    .with_validity_predicates(resting_predicates()),
+                    .with_validity_predicates(expiry_predicates()),
             )
             .await,
             add(&pool, self_paid_eoa_base_tx(&signers[5], U256::from(7), 0, 0, 1_000)).await,
@@ -8621,13 +8621,13 @@ mod tests {
 
         let yielded: HashSet<_> =
             std::iter::from_fn(|| build.next()).map(|transaction| *transaction.hash()).collect();
-        assert_eq!(yielded, resting, "mid-build arrivals must not join the build");
+        assert_eq!(yielded, resident, "mid-build arrivals must not join the build");
 
         let next: HashSet<_> = pool
             .best_transactions_with_attributes_and_parking(attributes, None)
             .map(|transaction| *transaction.hash())
             .collect();
-        assert_eq!(next, resting.into_iter().chain(late).collect(), "the next build takes them");
+        assert_eq!(next, resident.into_iter().chain(late).collect(), "the next build takes them");
     }
 
     /// The reviewer's case: a validity successor that outbids the standard
@@ -8641,13 +8641,13 @@ mod tests {
         let rich_validity1 = add(
             &pool,
             signed_1559_with_fees(&signer, 1, 1_000, 900)
-                .with_validity_predicates(resting_predicates()),
+                .with_validity_predicates(expiry_predicates()),
         )
         .await;
         let rich_validity2 = add(
             &pool,
             signed_1559_with_fees(&signer, 2, 1_000, 800)
-                .with_validity_predicates(resting_predicates()),
+                .with_validity_predicates(expiry_predicates()),
         )
         .await;
         let unrelated = add(&pool, signed_1559_with_fees(&other, 0, 1_000, 500)).await;
@@ -8676,7 +8676,7 @@ mod tests {
         let validity0 = add(
             &pool,
             signed_1559_with_fees(&signer, 0, 1_000, 1)
-                .with_validity_predicates(resting_predicates()),
+                .with_validity_predicates(expiry_predicates()),
         )
         .await;
         assert_eq!(best_hashes(&pool), vec![unrelated, validity0, rich_validity1, rich_validity2]);
@@ -8692,7 +8692,7 @@ mod tests {
         let validity0 = add(
             &pool,
             signed_1559_with_fees(&signer, 0, 1_000, 100)
-                .with_validity_predicates(resting_predicates()),
+                .with_validity_predicates(expiry_predicates()),
         )
         .await;
         let standard1 = add(&pool, signed_1559_with_fees(&signer, 1, 1_000, 900)).await;
@@ -8852,7 +8852,7 @@ mod tests {
         let waiting_validity = add(
             &pool,
             signed_1559_with_fees(&waiting, 1, 1_000, 900)
-                .with_validity_predicates(resting_predicates()),
+                .with_validity_predicates(expiry_predicates()),
         )
         .await;
         let mut other_validity = Vec::new();
@@ -8861,7 +8861,7 @@ mod tests {
                 add(
                     &pool,
                     signed_1559_with_fees(other, 0, 1_000, 500 - index as u128)
-                        .with_validity_predicates(resting_predicates()),
+                        .with_validity_predicates(expiry_predicates()),
                 )
                 .await,
             );
@@ -8924,7 +8924,7 @@ mod tests {
         let rich_validity1 = add(
             &pool,
             signed_base_tx(&signer, channel, 1, 0, 1_000, 1_000_000)
-                .with_validity_predicates(resting_predicates()),
+                .with_validity_predicates(expiry_predicates()),
         )
         .await;
         // Give the validity successor the higher priority through a tip.
@@ -8947,7 +8947,7 @@ mod tests {
             };
             add(
                 &pool,
-                sign_eoa_base_tx(&signer, tipped).with_validity_predicates(resting_predicates()),
+                sign_eoa_base_tx(&signer, tipped).with_validity_predicates(expiry_predicates()),
             )
             .await
         };
@@ -9130,7 +9130,7 @@ mod tests {
     async fn an_eip7702_transaction_cannot_carry_validity_predicates() {
         let (pool, client) = build_integration_pool();
         let signer = funded_signer(&client);
-        let transaction = signed_7702(&signer, 0).with_validity_predicates(resting_predicates());
+        let transaction = signed_7702(&signer, 0).with_validity_predicates(expiry_predicates());
 
         let error = add_err(&pool, transaction).await;
         assert!(is_delegated_validity_rejection(&error), "{error:?}");
@@ -9142,7 +9142,7 @@ mod tests {
         let (pool, client) = build_integration_pool();
         let signer = funded_signer(&client);
         let transaction =
-            delegation_base_tx(&signer, 0).with_validity_predicates(resting_predicates());
+            delegation_base_tx(&signer, 0).with_validity_predicates(expiry_predicates());
 
         let error = add_err(&pool, transaction).await;
         assert!(is_delegated_validity_rejection(&error), "{error:?}");
@@ -9216,7 +9216,7 @@ mod tests {
         let channel = add(
             &pool,
             sponsored_eoa_base_tx(&sender, &payer, U256::from(7), 1_000)
-                .with_validity_predicates(resting_predicates()),
+                .with_validity_predicates(expiry_predicates()),
         )
         .await;
         assert_store(&pool, channel, PoolStore::Validity);
@@ -9270,7 +9270,7 @@ mod tests {
             blocker: ValidityPredicate,
         ) -> BasePooledTransaction {
             transaction.with_validity_predicates(
-                resting_predicates().into_iter().chain([blocker]).collect(),
+                expiry_predicates().into_iter().chain([blocker]).collect(),
             )
         }
 
@@ -9668,13 +9668,13 @@ mod tests {
         let low_incumbent = add(
             &pool,
             signed_1559_with_fees(&low_incumbent_signer, 0, 10_000_000_000, 1_000_000_000)
-                .with_validity_predicates(resting_predicates()),
+                .with_validity_predicates(expiry_predicates()),
         )
         .await;
         let high_incumbent = add(
             &pool,
             signed_1559_with_fees(&high_incumbent_signer, 0, 10_000_000_000, 2_000_000_000)
-                .with_validity_predicates(resting_predicates()),
+                .with_validity_predicates(expiry_predicates()),
         )
         .await;
 
@@ -9683,7 +9683,7 @@ mod tests {
             .add_transaction(
                 TransactionOrigin::Private,
                 signed_1559_with_fees(&challenger, 0, 10_000_000_000, 500_000_000)
-                    .with_validity_predicates(resting_predicates())
+                    .with_validity_predicates(expiry_predicates())
                     .with_pool_full_diagnosis(),
             )
             .await
@@ -9699,7 +9699,7 @@ mod tests {
             .add_transaction(
                 TransactionOrigin::Private,
                 signed_1559_with_fees(&challenger, 0, 10_000_000_000, 1_000_000_000)
-                    .with_validity_predicates(resting_predicates())
+                    .with_validity_predicates(expiry_predicates())
                     .with_pool_full_diagnosis(),
             )
             .await
@@ -9712,7 +9712,7 @@ mod tests {
 
         // Submitting at the exact reported priority fee evicts the lowest incumbent and enters.
         let admitted_tx = signed_1559_with_fees(&challenger, 0, 10_000_000_000, 1_000_000_001)
-            .with_validity_predicates(resting_predicates());
+            .with_validity_predicates(expiry_predicates());
         let admitted_hash = *admitted_tx.hash();
         pool.add_transaction(TransactionOrigin::Private, admitted_tx.with_pool_full_diagnosis())
             .await
@@ -9729,13 +9729,13 @@ mod tests {
         let signer_c = funded_signer(&client);
         let signer_d = funded_signer(&client);
         let b0 = signed_1559_with_fees(&signer_b, 0, 50_000, 10_000)
-            .with_validity_predicates(resting_predicates());
+            .with_validity_predicates(expiry_predicates());
         let b1 = signed_1559_with_fees(&signer_b, 1, 50_000, 4_000)
-            .with_validity_predicates(resting_predicates());
+            .with_validity_predicates(expiry_predicates());
         let c0 = signed_1559_with_fees(&signer_c, 0, 50_000, 5_000)
-            .with_validity_predicates(resting_predicates());
+            .with_validity_predicates(expiry_predicates());
         let d0 = signed_1559_with_fees(&signer_d, 0, 50_000, 8_000)
-            .with_validity_predicates(resting_predicates());
+            .with_validity_predicates(expiry_predicates());
         let small_total = b0.size() + b1.size() + c0.size() + d0.size();
         let pool = pool
             .with_validity_pool_limits(ValidityPoolLimits::inherit().with_max_size(small_total));
@@ -9744,7 +9744,7 @@ mod tests {
         let c0_hash = add(&pool, c0).await;
         let d0_hash = add(&pool, d0).await;
 
-        let mut large_predicates = resting_predicates();
+        let mut large_predicates = expiry_predicates();
         for slot in 0..8u64 {
             large_predicates.push(ValidityPredicate::Storage {
                 address: Address::repeat_byte(0xab),
@@ -9826,13 +9826,13 @@ mod tests {
         let incumbent = add(
             &pool,
             signed_1559_with_fees(&incumbent_signer, 0, 5_000, 1_000)
-                .with_validity_predicates(resting_predicates()),
+                .with_validity_predicates(expiry_predicates()),
         )
         .await;
 
         let challenger = funded_signer(&client);
         let capped = signed_1559_with_fees(&challenger, 0, 2_200, 2_000)
-            .with_validity_predicates(resting_predicates());
+            .with_validity_predicates(expiry_predicates());
         let err = pool
             .add_transaction(TransactionOrigin::Private, capped.with_pool_full_diagnosis())
             .await
@@ -9848,7 +9848,7 @@ mod tests {
         assert_store(&pool, incumbent, PoolStore::Validity);
 
         let below_min_cap = signed_1559_with_fees(&challenger, 0, 2_500, 2_000)
-            .with_validity_predicates(resting_predicates());
+            .with_validity_predicates(expiry_predicates());
         assert!(
             pool.add_transaction(
                 TransactionOrigin::Private,
@@ -9859,7 +9859,7 @@ mod tests {
         );
 
         let sufficient_cap = signed_1559_with_fees(&challenger, 0, 2_501, 2_000)
-            .with_validity_predicates(resting_predicates());
+            .with_validity_predicates(expiry_predicates());
         let admitted_hash = *sufficient_cap.hash();
         pool.add_transaction(TransactionOrigin::Private, sufficient_cap.with_pool_full_diagnosis())
             .await
@@ -9988,7 +9988,7 @@ mod tests {
         let incumbent = add(
             &pool,
             tipping_eoa_base_tx(&incumbent_signer, None, 0, fractional_tip)
-                .with_validity_predicates(resting_predicates()),
+                .with_validity_predicates(expiry_predicates()),
         )
         .await;
 
@@ -9997,7 +9997,7 @@ mod tests {
             .add_transaction(
                 TransactionOrigin::Private,
                 signed_1559_with_fees(&challenger, 0, 1_000, 5)
-                    .with_validity_predicates(resting_predicates())
+                    .with_validity_predicates(expiry_predicates())
                     .with_pool_full_diagnosis(),
             )
             .await
@@ -10008,7 +10008,7 @@ mod tests {
         ));
 
         let below = signed_1559_with_fees(&challenger, 0, 1_000, 7)
-            .with_validity_predicates(resting_predicates());
+            .with_validity_predicates(expiry_predicates());
         assert!(
             pool.add_transaction(TransactionOrigin::Private, below.with_pool_full_diagnosis())
                 .await
@@ -10017,7 +10017,7 @@ mod tests {
         assert_store(&pool, incumbent, PoolStore::Validity);
 
         let exact = signed_1559_with_fees(&challenger, 0, 1_000, 8)
-            .with_validity_predicates(resting_predicates());
+            .with_validity_predicates(expiry_predicates());
         let exact_hash = *exact.hash();
         pool.add_transaction(TransactionOrigin::Private, exact.with_pool_full_diagnosis())
             .await
@@ -10034,7 +10034,7 @@ mod tests {
         let incumbent = add(
             &pool,
             signed_1559_with_fees(&incumbent_signer, 0, 1_000, 100)
-                .with_validity_predicates(resting_predicates()),
+                .with_validity_predicates(expiry_predicates()),
         )
         .await;
 
@@ -10045,7 +10045,7 @@ mod tests {
             0,
             U256::from(50) * U256::from(TIPPING_GAS_LIMIT),
         )
-        .with_validity_predicates(resting_predicates());
+        .with_validity_predicates(expiry_predicates());
         let err = pool
             .add_transaction(TransactionOrigin::Private, low_coinbase.with_pool_full_diagnosis())
             .await
@@ -10063,7 +10063,7 @@ mod tests {
 
         let tied_coinbase =
             tipping_eoa_base_tx(&challenger, None, 0, expected_min_tip - U256::from(1))
-                .with_validity_predicates(resting_predicates());
+                .with_validity_predicates(expiry_predicates());
         assert!(
             pool.add_transaction(
                 TransactionOrigin::Private,
@@ -10075,7 +10075,7 @@ mod tests {
         assert_store(&pool, incumbent, PoolStore::Validity);
 
         let winning_coinbase = tipping_eoa_base_tx(&challenger, None, 0, expected_min_tip)
-            .with_validity_predicates(resting_predicates());
+            .with_validity_predicates(expiry_predicates());
         let winning_hash = *winning_coinbase.hash();
         pool.add_transaction(
             TransactionOrigin::Private,
@@ -10112,7 +10112,7 @@ mod tests {
         add(
             &pool,
             signed_1559_with_fees(&incumbent_signer, 0, 5_000, 100)
-                .with_validity_predicates(resting_predicates()),
+                .with_validity_predicates(expiry_predicates()),
         )
         .await;
 
@@ -10124,7 +10124,7 @@ mod tests {
             0,
             U256::from(500) * U256::from(TIPPING_GAS_LIMIT),
         )
-        .with_validity_predicates(resting_predicates());
+        .with_validity_predicates(expiry_predicates());
         let err = pool
             .add_transaction(TransactionOrigin::Private, below_base.with_pool_full_diagnosis())
             .await
@@ -10164,7 +10164,7 @@ mod tests {
         let incumbent = add(
             &pool,
             signed_1559_with_fees(&funded_signer(&client), 0, 5_000, 100)
-                .with_validity_predicates(resting_predicates()),
+                .with_validity_predicates(expiry_predicates()),
         )
         .await;
 
@@ -10181,7 +10181,7 @@ mod tests {
                 U256::from(per_gas) * U256::from(TIPPING_GAS_LIMIT),
                 (0, max_fee_per_gas),
             )
-            .with_validity_predicates(resting_predicates())
+            .with_validity_predicates(expiry_predicates())
             .with_pool_full_diagnosis()
         };
         let err = pool
@@ -10232,9 +10232,9 @@ mod tests {
         client.add_account(overcommitted.address(), ExtendedAccount::new(0, balance));
 
         let first = tipping_base_tx(&overcommitted, None, U256::from(1), 0, 0, tip_amount)
-            .with_validity_predicates(resting_predicates());
+            .with_validity_predicates(expiry_predicates());
         let second = tipping_base_tx(&overcommitted, None, U256::from(2), 0, 0, tip_amount)
-            .with_validity_predicates(resting_predicates());
+            .with_validity_predicates(expiry_predicates());
         let validated_first_size = pool
             .validator()
             .validate_transaction(TransactionOrigin::External, first.clone())
@@ -10258,7 +10258,7 @@ mod tests {
         let first_hash = add(&pool, first).await;
         let second_hash = add(&pool, second).await;
 
-        let mut large_predicates = resting_predicates();
+        let mut large_predicates = expiry_predicates();
         for slot in 0..20u64 {
             large_predicates.push(ValidityPredicate::Storage {
                 address: Address::repeat_byte(0xab),
@@ -10328,7 +10328,7 @@ mod tests {
             low_coinbase_tip,
             (100, TIPPING_MAX_FEE_PER_GAS),
         )
-        .with_validity_predicates(resting_predicates());
+        .with_validity_predicates(expiry_predicates());
         let second = tipping_base_tx_with_fees(
             &overcommitted,
             None,
@@ -10338,7 +10338,7 @@ mod tests {
             low_coinbase_tip,
             (100, TIPPING_MAX_FEE_PER_GAS),
         )
-        .with_validity_predicates(resting_predicates());
+        .with_validity_predicates(expiry_predicates());
         let validated_first_size = pool
             .validator()
             .validate_transaction(TransactionOrigin::External, first.clone())
@@ -10362,7 +10362,7 @@ mod tests {
         add(&pool, first).await;
         add(&pool, second).await;
 
-        let mut large_predicates = resting_predicates();
+        let mut large_predicates = expiry_predicates();
         for slot in 0..20u64 {
             large_predicates.push(ValidityPredicate::Storage {
                 address: Address::repeat_byte(0xab),
@@ -10428,13 +10428,13 @@ mod tests {
         let incumbent = add(
             &pool,
             signed_1559_with_fees(&incumbent_signer, 0, 5_000, 1_000)
-                .with_validity_predicates(resting_predicates()),
+                .with_validity_predicates(expiry_predicates()),
         )
         .await;
 
         let challenger = funded_signer(&client);
         let legacy_low = signed_legacy_with_gas_price(&challenger, 0, 2_000)
-            .with_validity_predicates(resting_predicates());
+            .with_validity_predicates(expiry_predicates());
         let err = pool
             .add_transaction(TransactionOrigin::Private, legacy_low.with_pool_full_diagnosis())
             .await
@@ -10449,7 +10449,7 @@ mod tests {
         );
 
         let below_min = signed_legacy_with_gas_price(&challenger, 0, 2_500)
-            .with_validity_predicates(resting_predicates());
+            .with_validity_predicates(expiry_predicates());
         assert!(
             pool.add_transaction(TransactionOrigin::Private, below_min.with_pool_full_diagnosis())
                 .await
@@ -10458,7 +10458,7 @@ mod tests {
         assert_store(&pool, incumbent, PoolStore::Validity);
 
         let at_min = signed_legacy_with_gas_price(&challenger, 0, 2_501)
-            .with_validity_predicates(resting_predicates());
+            .with_validity_predicates(expiry_predicates());
         let admitted_hash = *at_min.hash();
         pool.add_transaction(TransactionOrigin::Private, at_min.with_pool_full_diagnosis())
             .await
@@ -10801,7 +10801,7 @@ mod tests {
             };
             let recovered = envelope.clone().try_into_recovered().unwrap();
             BasePooledTransaction::new(recovered, envelope.encode_2718_len())
-                .with_validity_predicates(resting_predicates())
+                .with_validity_predicates(expiry_predicates())
         }
 
         /// `in_lane` puts the challenger behind an existing sender's lane instead of on a
