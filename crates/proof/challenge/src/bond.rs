@@ -35,7 +35,7 @@ pub struct BondManagerConfig {
     pub l1_rpc_url: url::Url,
     /// Number of recent factory games to scan.
     pub lookback: u64,
-    /// Minimum interval between full discovery scans.
+    /// Interval between full discovery scans.
     pub discovery_interval: Duration,
     /// Whether finality metrics are recorded.
     pub metrics_enabled: bool,
@@ -59,7 +59,6 @@ pub struct BondManager<C: Clock> {
     clock: C,
     factory_client: Arc<dyn DisputeGameFactoryClient>,
     l2_provider: Arc<dyn L2Provider>,
-    last_scan: Option<Duration>,
     lookback: u64,
     discovery_interval: Duration,
     metrics_enabled: bool,
@@ -88,7 +87,6 @@ impl<C: Clock> BondManager<C> {
             clock,
             factory_client,
             l2_provider,
-            last_scan: None,
             lookback: config.lookback,
             discovery_interval: config.discovery_interval,
             metrics_enabled: config.metrics_enabled,
@@ -109,7 +107,9 @@ impl<C: Clock> BondManager<C> {
 
         info!(interval = ?self.discovery_interval, "bond manager starting");
         while !cancel.is_cancelled() {
-            if let Err(e) = self.scan_once(&*verifier_client, &submitter, &cancel).await {
+            if let Err(e) =
+                self.discover_claimable_games(&*verifier_client, &submitter, &cancel).await
+            {
                 warn!(error = %e, "bond discovery scan failed");
             }
 
@@ -131,28 +131,12 @@ impl<C: Clock> BondManager<C> {
         &mut self,
         verifier_client: &dyn AggregateVerifierClient,
         submitter: &ChallengeSubmitter<T>,
+        cancel: &CancellationToken,
     ) -> eyre::Result<()> {
         if self.claim_addresses.is_empty() {
             debug!("bond manager is disabled, skipping discovery scan");
             return Ok(());
         }
-
-        let now = self.clock.now();
-        if !self.scan_due(now) {
-            return Ok(());
-        }
-
-        self.scan_once(verifier_client, submitter, &CancellationToken::new()).await?;
-        self.last_scan = Some(now);
-        Ok(())
-    }
-
-    async fn scan_once<T: TxManager>(
-        &mut self,
-        verifier_client: &dyn AggregateVerifierClient,
-        submitter: &ChallengeSubmitter<T>,
-        cancel: &CancellationToken,
-    ) -> eyre::Result<()> {
         let game_count = tokio::select! {
             biased;
             () = cancel.cancelled() => return Ok(()),
@@ -205,11 +189,6 @@ impl<C: Clock> BondManager<C> {
         }
 
         Ok(())
-    }
-
-    fn scan_due(&self, now: Duration) -> bool {
-        self.last_scan
-            .is_none_or(|last_scan| now.saturating_sub(last_scan) >= self.discovery_interval)
     }
 
     async fn bond_actions(
@@ -739,7 +718,9 @@ mod tests {
             false,
         );
 
-        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        mgr.discover_claimable_games(&*verifier, &submitter, &CancellationToken::new())
+            .await
+            .unwrap();
 
         assert_eq!(tx_manager.recorded_calls().len(), 1);
         assert_eq!(verifier.game_info_read_count(addr(0)), 0);
@@ -767,7 +748,9 @@ mod tests {
                 .build()
                 .expect("test runtime must build")
                 .block_on(async {
-                    mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+                    mgr.discover_claimable_games(&*verifier, &submitter, &CancellationToken::new())
+                        .await
+                        .unwrap();
                 });
         });
 
@@ -813,8 +796,9 @@ mod tests {
             Ok(receipt_with_status(true, B256::ZERO)),
         ]);
 
-        let scan =
-            tokio::spawn(async move { mgr.discover_claimable_games(&*verifier, &submitter).await });
+        let scan = tokio::spawn(async move {
+            mgr.discover_claimable_games(&*verifier, &submitter, &CancellationToken::new()).await
+        });
         tokio::task::yield_now().await;
 
         assert_eq!(tx_manager.recorded_calls().len(), 2);
@@ -835,7 +819,9 @@ mod tests {
             false,
         );
 
-        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        mgr.discover_claimable_games(&*verifier, &submitter, &CancellationToken::new())
+            .await
+            .unwrap();
 
         assert!(tx_manager.recorded_calls().is_empty());
     }
@@ -854,7 +840,9 @@ mod tests {
             false,
         );
 
-        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        mgr.discover_claimable_games(&*verifier, &submitter, &CancellationToken::new())
+            .await
+            .unwrap();
 
         assert_eq!(tx_manager.recorded_calls().len(), 1);
     }
@@ -869,7 +857,9 @@ mod tests {
         let (submitter, tx_manager) = bond_submitter(vec![]);
         let mut mgr = manager(claim_addr, rpc_url, fixed_clock(150), false);
 
-        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        mgr.discover_claimable_games(&*verifier, &submitter, &CancellationToken::new())
+            .await
+            .unwrap();
         handle.join().unwrap();
 
         assert_eq!(verifier.delayed_weth_reads.lock().unwrap().len(), 1);
@@ -887,7 +877,9 @@ mod tests {
             bond_submitter(vec![Ok(receipt_with_status(true, B256::ZERO))]);
         let mut mgr = manager(claim_addr, rpc_url, fixed_clock(160), false);
 
-        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        mgr.discover_claimable_games(&*verifier, &submitter, &CancellationToken::new())
+            .await
+            .unwrap();
         handle.join().unwrap();
 
         assert_eq!(verifier.delayed_weth_reads.lock().unwrap().len(), 1);
