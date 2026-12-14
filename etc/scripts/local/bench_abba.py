@@ -36,9 +36,9 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
-# Match both sides of the native benchmark rename when comparing older refs.
+# Do not compare older builder-side holds with the pool dormancy workload.
 DORMANCY_BENCHES = [
-    ("base-execution-payload-builder", "native_build_loop", r"dormancy/|resting_predicates/"),
+    ("base-execution-payload-builder", "native_build_loop", r"dormancy/"),
 ]
 
 # `native_build_loop/dormancy/... time:   [1.2 s 1.3 s 1.4 s]` across two lines. The middle
@@ -119,7 +119,7 @@ def run_arm(arm: Arm, pin: str | None) -> None:
         measured = 0
         for line in proc.stdout.splitlines():
             if match := _BENCH_ID.match(line):
-                bench_id = match.group(1).replace("/resting_predicates/resting=", "/dormancy/gated=")
+                bench_id = match.group(1)
             elif (match := _TIME.search(line)) and bench_id:
                 estimate_ms = float(match.group(3)) * _UNITS_TO_MS[match.group(4)]
                 arm.results.setdefault(bench_id, []).append(estimate_ms)
