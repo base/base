@@ -3765,30 +3765,48 @@ mod tests {
     }
 
     /// A remembered rejection expires a fixed time after the pool gave it, however often a resend
-    /// is answered from it in between, so a transaction that became admissible is not held back
-    /// for as long as resends keep arriving.
+    /// is answered from it in between, so a transaction whose rejection would now differ is not
+    /// held back for as long as resends keep arriving.
     #[tokio::test]
     async fn rpc_insert_remembers_a_rejection_until_it_expires_despite_resends() {
         const TTL: Duration = Duration::from_secs(1);
         let (pool, client) = build_integration_pool();
         let signer = funded_signer(&client);
-        let incumbent = add(&pool, validity_1559(&signer, 0, 1_000)).await;
+        add(&pool, validity_1559(&signer, 0, 1_000)).await;
         let underpriced = signed_1559_with_fees(&signer, 0, 1_050, 0);
         let handler = validity_handler(&pool).with_rejected_insert_limits(100, TTL);
 
         let rejected_at = Instant::now();
         let first = handler.insert_validated_transaction(forwarded(&underpriced, Vec::new()));
         let first = first.await.unwrap_err();
-        // The transaction is admissible from here on.
-        pool.remove_transactions(vec![incumbent]);
+        // Validating the transaction now would fail for lack of funds.
+        client.add_account(signer.address(), ExtendedAccount::new(0, U256::ZERO));
 
         tokio::time::sleep(TTL / 2).await;
         let resend = handler.insert_validated_transaction(forwarded(&underpriced, Vec::new()));
-        assert_eq!(resend.await, Err(first));
+        assert_eq!(resend.await, Err(first.clone()));
         assert!(rejected_at.elapsed() < TTL, "the resend must land before expiry");
 
         // Past the original expiry, but before an expiry counted from the resend.
         tokio::time::sleep_until((rejected_at + TTL * 6 / 5).into()).await;
+        let resend = handler.insert_validated_transaction(forwarded(&underpriced, Vec::new()));
+        assert_ne!(resend.await, Err(first));
+    }
+
+    /// An underpriced replacement is answered from its remembered rejection only while the
+    /// incumbent holds the sender's nonce slot. Once the incumbent leaves the pool without being
+    /// mined, the next resend is validated and admitted.
+    #[tokio::test]
+    async fn rpc_insert_admits_a_rejected_replacement_once_its_incumbent_leaves() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let incumbent = add(&pool, validity_1559(&signer, 0, 1_000)).await;
+        let underpriced = signed_1559_with_fees(&signer, 0, 1_050, 0);
+        let handler = validity_handler(&pool);
+        let first = handler.insert_validated_transaction(forwarded(&underpriced, Vec::new()));
+        first.await.unwrap_err();
+
+        pool.remove_transactions(vec![incumbent]);
         let resend = handler.insert_validated_transaction(forwarded(&underpriced, Vec::new()));
         assert_eq!(resend.await, Ok(()));
         assert_store(&pool, *underpriced.hash(), PoolStore::Protocol);
@@ -3802,33 +3820,33 @@ mod tests {
     #[tokio::test]
     async fn rpc_insert_remembers_rejections_up_to_its_capacity(
         #[case] rejections: usize,
-        #[case] readmitted: usize,
+        #[case] revalidated: usize,
     ) {
         let (pool, client) = build_integration_pool();
         let handler =
             validity_handler(&pool).with_rejected_insert_limits(2, Duration::from_secs(60));
-        let mut incumbents = Vec::new();
-        let mut txs = Vec::new();
+        let mut rejected = Vec::new();
         for _ in 0..rejections {
             let signer = funded_signer(&client);
-            incumbents.push(add(&pool, validity_1559(&signer, 0, 1_000)).await);
-            txs.push(signed_1559_with_fees(&signer, 0, 1_050, 0));
-        }
-        for tx in &txs {
-            let result = handler.insert_validated_transaction(forwarded(tx, Vec::new())).await;
-            assert!(result.is_err(), "an underpriced replacement is rejected");
+            add(&pool, validity_1559(&signer, 0, 1_000)).await;
+            let tx = signed_1559_with_fees(&signer, 0, 1_050, 0);
+            let first = handler.insert_validated_transaction(forwarded(&tx, Vec::new())).await;
+            rejected.push((signer, tx, first.unwrap_err()));
         }
         handler.run_rejected_insert_maintenance();
 
-        // Every transaction is admissible from here on.
-        pool.remove_transactions(incumbents);
-        let mut admitted = 0;
-        for tx in &txs {
-            if handler.insert_validated_transaction(forwarded(tx, Vec::new())).await.is_ok() {
-                admitted += 1;
+        // Validating any of them now would fail for lack of funds.
+        for (signer, ..) in &rejected {
+            client.add_account(signer.address(), ExtendedAccount::new(0, U256::ZERO));
+        }
+        let mut validated = 0;
+        for (_, tx, first) in &rejected {
+            let resend = handler.insert_validated_transaction(forwarded(tx, Vec::new())).await;
+            if resend.as_ref().err() != Some(first) {
+                validated += 1;
             }
         }
-        assert_eq!(admitted, readmitted);
+        assert_eq!(validated, revalidated);
     }
 
     /// A batch records each lasting extension-free rejection it gets from the pool against that

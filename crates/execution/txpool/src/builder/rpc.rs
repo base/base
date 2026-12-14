@@ -4,6 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use alloy_consensus::Transaction as _;
 use alloy_primitives::TxHash;
 use base_bundles::MeterBundleResponse;
 use base_observability_events::{
@@ -101,8 +102,9 @@ pub struct BuilderApiImpl<P, E = NoExtensions> {
     max_extension_items: usize,
     validity_signature_mode: ValiditySignatureMode,
     metering_cache: Option<Arc<dyn InsertMetering>>,
-    /// Recent pool rejections of extension-free transactions, with their metric label.
-    rejected: Cache<TxHash, (&'static str, ErrorObjectOwned)>,
+    /// Recent pool rejections of extension-free transactions, with their metric label and whether
+    /// the rejection was against the transaction in the sender's nonce slot.
+    rejected: Cache<TxHash, (&'static str, ErrorObjectOwned, bool)>,
     _extensions: PhantomData<E>,
 }
 
@@ -183,7 +185,7 @@ where
         if let Some(result) = self.already_pooled(tx_hash) {
             return self.finish_insert(tx_hash, origin, encoded_len, metering, result);
         }
-        if let Some(error) = self.recently_rejected(tx_hash, origin) {
+        if let Some(error) = self.recently_rejected(&pool_tx, origin) {
             return Err(error);
         }
         let start = Instant::now();
@@ -211,7 +213,7 @@ where
                             .err();
                         continue;
                     }
-                    if let Some(error) = self.recently_rejected(tx_hash, origin) {
+                    if let Some(error) = self.recently_rejected(&pool_tx, origin) {
                         results[index] = Some(error);
                         continue;
                     }
@@ -257,16 +259,26 @@ where
     /// [`REJECTED_INSERT_TTL`], counting it as a rejection again.
     ///
     /// Remembered rejections are keyed by transaction hash, which does not cover extensions, so
-    /// only extension-free (`External`) inserts are answered from or recorded in them.
+    /// only extension-free (`External`) inserts are answered from or recorded in them. An
+    /// underpriced replacement is answered only while the sender's nonce slot is still occupied,
+    /// so it is validated again as soon as the incumbent leaves the pool.
     fn recently_rejected(
         &self,
-        tx_hash: TxHash,
+        pool_tx: &BasePooledTransaction,
         origin: TransactionOrigin,
     ) -> Option<ErrorObjectOwned> {
         if origin != TransactionOrigin::External {
             return None;
         }
-        let (label, error) = self.rejected.get(&tx_hash)?;
+        let (label, error, replacement) = self.rejected.get(pool_tx.hash())?;
+        if replacement
+            && self
+                .pool
+                .get_transaction_by_sender_and_nonce(pool_tx.sender(), pool_tx.nonce())
+                .is_none()
+        {
+            return None;
+        }
         BuilderApiMetrics::txs_rejected(label).increment(1);
         Some(error)
     }
@@ -414,8 +426,8 @@ where
                     format!("pool rejected transaction: {e}"),
                     None::<()>,
                 );
-                // Only verdicts that hold while the transaction in its slot stays the same: an
-                // underpriced replacement and a fee cap below the protocol floor. Validation
+                // Only verdicts that hold while the transaction in its slot stays: an underpriced
+                // replacement and a fee cap below the protocol floor. Validation
                 // errors are not remembered: mempool nodes run the same validation, so a lasting
                 // disagreement with them is rare, and many such errors depend on state or the
                 // head block (funds, nonces, fork activation, gas limit, failed reads). Neither
@@ -428,7 +440,8 @@ where
                             | PoolErrorKind::FeeCapBelowMinimumProtocolFeeCap(_)
                     )
                 {
-                    self.rejected.insert(tx_hash, (label, error.clone()));
+                    let replacement = matches!(e.kind, PoolErrorKind::ReplacementUnderpriced);
+                    self.rejected.insert(tx_hash, (label, error.clone(), replacement));
                 }
                 Err(error)
             }
