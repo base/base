@@ -1,13 +1,10 @@
 //! Wire checks that `eth_simulateV1` charges the fees a real block charges.
 
-use std::sync::Arc;
-
 use alloy_primitives::{Address, B256, U256};
 use base_common_consensus::Predeploys;
 use base_common_evm::L1BlockInfo;
-use base_execution_chainspec::BaseChainSpec;
 use base_node_runner::test_utils::TestHarness;
-use base_test_utils::{Account, build_test_genesis};
+use base_test_utils::Account;
 use serde_json::{Value, json};
 
 /// A validated simulation charges the L1 data fee, so it rejects a sender the transaction pool
@@ -19,10 +16,7 @@ async fn validated_simulation_charges_the_l1_data_fee() -> eyre::Result<()> {
     const L1_BASE_FEE: u64 = 1_000_000_000_000;
     const BASE_FEE_SCALAR: u32 = 1_000_000;
 
-    let harness = TestHarness::builder()
-        .with_chain_spec(Arc::new(BaseChainSpec::from_genesis(build_test_genesis())))
-        .build()
-        .await?;
+    let harness = TestHarness::new().await?;
     let client = harness.rpc_client()?;
     let sender = Address::with_last_byte(0x5a);
     let execution_cost = U256::from(GAS * MAX_FEE_PER_GAS);

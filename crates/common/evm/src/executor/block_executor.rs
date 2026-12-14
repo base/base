@@ -219,11 +219,9 @@ where
         let (mut tx_env, tx) = tx.into_parts();
         let is_deposit = tx.tx().ty() == DEPOSIT_TRANSACTION_TYPE;
 
-        // `eth_simulateV1` executes unsigned calls with an empty envelope, which prices the L1
-        // data fee and operator fee at zero. When fee charging is on (`validation=true`), price
-        // them from the call's encoding as a signed transaction, as the pool and block execution
-        // would. With fee charging disabled the envelope stays empty so the fee vaults are not
-        // credited fees nobody paid.
+        // `eth_simulateV1` passes an empty envelope, which prices the L1 data fee and operator fee
+        // at zero. With fee charging on (`validation=true`), price them as a signed transaction;
+        // with it off, keep the envelope empty so no fees are credited.
         if !is_deposit
             && tx_env.encoded_bytes().is_some_and(|encoded| encoded.is_empty())
             && !self.evm.cfg_env().is_fee_charge_disabled()
@@ -711,7 +709,7 @@ mod tests {
         Disabled,
     }
 
-    /// Balances after executing a large legacy transaction.
+    /// DA footprint and balances after executing a large legacy transaction.
     #[derive(Debug)]
     struct LargeLegacyTxOutcome {
         blob_gas_used: u64,
@@ -720,8 +718,7 @@ mod tests {
         operator_fee_vault_balance: U256,
     }
 
-    /// Sender balance large enough to also cover the L1 data fee and operator fee at a
-    /// non-trivial L1 base fee, so the fixture exercises a real charge.
+    /// Covers the L1 data fee and operator fee at the fixture's priced L1 chain.
     const L1_AFFORDING_BALANCE: U256 = uint!(1_000_000_000_000_000_000_000_U256);
 
     fn execute_large_legacy_tx(
@@ -750,8 +747,7 @@ mod tests {
             block_gas_limit,
             JOVIAN_TIMESTAMP,
         );
-        // A priced L1 chain, as a real block carries, so the L1 data fee is far above the
-        // fixture's otherwise sub-wei fee; the operator fee stays as the fixture sets it.
+        // Price the L1 data fee well above the fixture's sub-wei default.
         executor.evm.ctx_mut().chain.l1_base_fee = U256::from(1_000_000_000_000_000u128);
         executor.evm.ctx_mut().chain.l1_base_fee_scalar = U256::from(3u64);
         executor.evm.ctx_mut().chain.l1_blob_base_fee = Some(U256::from(2u64));
@@ -759,8 +755,7 @@ mod tests {
 
         let input: Bytes = (0..64u8).flat_map(|i| keccak256([i]).0).collect();
         let tx_inner = TxLegacy { gas_limit: 100_000, input, ..Default::default() };
-        // A block carries the transaction signed for real; `eth_simulateV1` builds it unsigned,
-        // with a zero signature, and passes an empty envelope.
+        // Blocks carry a real signature; `eth_simulateV1` calls carry a zero one.
         let signature = if empty_envelope {
             Signature::new(Default::default(), Default::default(), false)
         } else {
@@ -769,7 +764,7 @@ mod tests {
                 key.sign_prehash_recoverable(tx_inner.signature_hash().as_slice()).expect("signs");
             Signature::from_signature_and_parity(sig, recovery_id.is_y_odd())
         };
-        // The sender is fixed rather than recovered, so both runs debit the same funded account.
+        // Fixed sender, so both runs debit the same account.
         let tx = Recovered::new_unchecked(
             BaseTxEnvelope::Legacy(tx_inner.into_signed(signature)),
             Address::ZERO,

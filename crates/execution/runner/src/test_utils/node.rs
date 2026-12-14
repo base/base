@@ -18,7 +18,6 @@ use reth_node_core::{
     exit::NodeExitFuture,
 };
 use reth_provider::providers::BlockchainProvider;
-use reth_rpc_layer::JwtSecret;
 use reth_tasks::Runtime;
 
 use crate::{
@@ -32,7 +31,7 @@ pub type LocalNodeProvider = BaseProvider;
 pub struct LocalNode {
     /// HTTP API address of the local node.
     pub http_api_addr: SocketAddr,
-    engine_http_url: String,
+    engine_ipc_path: String,
     /// WebSocket API address of the local node.
     pub ws_api_addr: SocketAddr,
     provider: LocalNodeProvider,
@@ -54,7 +53,7 @@ impl fmt::Debug for LocalNode {
         f.debug_struct("LocalNode")
             .field("http_api_addr", &self.http_api_addr)
             .field("ws_api_addr", &self.ws_api_addr)
-            .field("engine_http_url", &self.engine_http_url)
+            .field("engine_ipc_path", &self.engine_ipc_path)
             .finish_non_exhaustive()
     }
 }
@@ -76,15 +75,16 @@ impl LocalNode {
             ..NetworkArgs::default()
         };
 
-        let mut rpc_args = RpcServerArgs::default().with_unused_ports().with_http().with_ws();
-        rpc_args.auth_port = 0;
-        // The public IPC server is unused by the harness; disabling it also keeps the node
-        // launchable where unix domain sockets cannot be bound (for example an OS sandbox).
-        rpc_args.ipcdisable = true;
-        // The engine client authenticates with the shared test secret over HTTP, so the node
-        // must use the same one instead of generating a random secret file.
-        rpc_args.auth_jwtsecret_hex =
-            Some(JwtSecret::from_hex(crate::test_utils::DEFAULT_JWT_SECRET.to_string())?);
+        let unique_ipc_path = format!(
+            "/tmp/reth_engine_api_{}_{}_{:?}.ipc",
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+            std::process::id(),
+            std::thread::current().id()
+        );
+
+        let mut rpc_args =
+            RpcServerArgs::default().with_unused_ports().with_http().with_auth_ipc().with_ws();
+        rpc_args.auth_ipc_path = unique_ipc_path;
         if let Some(rpc_gas_cap) = rpc_gas_cap {
             rpc_args.rpc_gas_cap = rpc_gas_cap;
         }
@@ -134,13 +134,13 @@ impl LocalNode {
             .ws_local_addr()
             .ok_or_else(|| eyre::eyre!("Failed to get websocket api address"))?;
 
-        let engine_http_url = node_handle.auth_server_handle().http_url();
+        let engine_ipc_path = node_config.rpc.auth_ipc_path;
         let provider = node_handle.provider().clone();
 
         Ok(Self {
             http_api_addr,
             ws_api_addr,
-            engine_http_url,
+            engine_ipc_path,
             provider,
             _node_exit_future: node_exit_future,
             _node: Box::new(node_handle),
@@ -170,9 +170,9 @@ impl LocalNode {
         self.http_api_addr
     }
 
-    /// Build an Engine API client that talks to the node's authenticated HTTP endpoint.
-    pub fn engine_api(&self) -> Result<EngineApi<crate::test_utils::engine::HttpEngine>> {
-        EngineApi::<crate::test_utils::engine::HttpEngine>::new(self.engine_http_url.clone())
+    /// Build an Engine API client that talks to the node's IPC endpoint.
+    pub fn engine_api(&self) -> Result<EngineApi<crate::test_utils::engine::IpcEngine>> {
+        EngineApi::<crate::test_utils::engine::IpcEngine>::new(self.engine_ipc_path.clone())
     }
 
     /// Clone the underlying blockchain provider so callers can inspect chain state.
