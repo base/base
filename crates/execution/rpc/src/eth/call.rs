@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use alloy_consensus::BlockHeader;
+use alloy_consensus::{BlockHeader, Header, proofs::storage_root_unhashed};
 use alloy_eips::eip2930::AccessList;
 use alloy_evm::{
     env::BlockEnvironment,
@@ -13,7 +13,7 @@ use alloy_rpc_types_eth::{
     state::{EvmOverrides, StateOverride},
 };
 use base_common_chains::{BaseFeature, Upgrades};
-use base_common_consensus::{BaseBlock, BasePrimitives};
+use base_common_consensus::{BaseBlock, BasePrimitives, Predeploys};
 use base_execution_chainspec::BaseChainSpec;
 use base_execution_consensus::calculate_receipt_root_no_memo;
 use base_execution_evm::{BaseNextBlockEnvAttributes, BasePendingForecast};
@@ -37,8 +37,9 @@ use reth_rpc_eth_types::{
     error::{AsEthApiError, FromEthApiError},
     simulate::{self, EthSimulateError},
 };
-use reth_storage_api::StateProvider;
+use reth_storage_api::{BlockNumReader, StateProvider, StorageRootProvider};
 use reth_tasks::{CancelOnDrop, cancel::is_cancelled};
+use reth_trie_common::HashedStorage;
 use revm::{
     Database,
     context::Block,
@@ -181,6 +182,7 @@ where
                 (&state_provider).into_evm_state_provider(),
             ));
             let mut parent = parent;
+            let base_number = parent.number();
 
             let chain_spec = this.provider().chain_spec();
             let genesis = chain_spec.genesis_header();
@@ -335,7 +337,27 @@ where
                     .map_err(map_err)?
                 };
 
-                let simulated_header = result.block.clone_sealed_header();
+                let mut block = result.block;
+                if !this.compute_state_root_for_eth_simulate()
+                    && chain_spec.is_feature_active_at_timestamp(
+                        BaseFeature::L2ToL1MessageRoot,
+                        block.timestamp(),
+                    )
+                {
+                    // Without state roots, reth assembles the block against a no-op provider,
+                    // which zeroes the withdrawals root.
+                    let root = this
+                        .simulated_withdrawals_root(&db, &parent, &state_provider, base_number)
+                        .map_err(Self::Error::from_eth_err)?;
+                    let (body, senders) = block.split();
+                    let (mut header, body) =
+                        <BaseBlock as reth_primitives_traits::Block>::split(body);
+                    header.withdrawals_root = Some(root);
+                    block =
+                        RecoveredBlock::new_sealed(SealedBlock::seal_parts(header, body), senders);
+                }
+
+                let simulated_header = block.clone_sealed_header();
                 db.override_block_hashes(BTreeMap::from([(
                     simulated_header.number(),
                     simulated_header.hash(),
@@ -343,7 +365,7 @@ where
                 parent = simulated_header;
 
                 let block = simulate::build_simulated_block::<BaseEthApiError, Rpc>(
-                    result.block,
+                    block,
                     results,
                     return_full_transactions.into(),
                     this.converter(),
@@ -448,6 +470,52 @@ where
             .with_database(database)
             .with_bundle_update_if(self.inner.eth_api.compute_state_root_for_eth_simulate())
             .build()
+    }
+
+    /// Returns the `L2ToL1MessagePasser` storage root after a block simulated on `db` without
+    /// state roots, which is the post-Isthmus `withdrawalsRoot`.
+    ///
+    /// An untouched passer keeps a post-Isthmus parent's root, and storage replaced by a `state`
+    /// override is rooted over its cached slots alone. Other changes are layered over the trie of
+    /// block `base_number`, which, as for `eth_getProof`, must be within the proof window.
+    pub fn simulated_withdrawals_root<DB>(
+        &self,
+        db: &State<DB>,
+        parent: &SealedHeader<Header>,
+        state: &impl StorageRootProvider,
+        base_number: u64,
+    ) -> Result<B256, EthApiError> {
+        let passer = Predeploys::L2_TO_L1_MESSAGE_PASSER;
+        let changed =
+            db.cache.accounts.get(&passer).filter(|cached| !cached.status.is_not_modified());
+        let storage =
+            changed.and_then(|cached| cached.account.as_ref()).map(|account| &account.storage);
+        if changed.is_some_and(|cached| cached.status.was_destroyed()) {
+            return Ok(storage_root_unhashed(
+                storage
+                    .into_iter()
+                    .flatten()
+                    .filter(|(_, value)| !value.is_zero())
+                    .map(|(slot, value)| (B256::from(*slot), *value)),
+            ));
+        }
+        if changed.is_none()
+            && self
+                .provider()
+                .chain_spec()
+                .is_feature_active_at_timestamp(BaseFeature::L2ToL1MessageRoot, parent.timestamp())
+            && let Some(root) = parent.withdrawals_root()
+        {
+            return Ok(root);
+        }
+        let best_number = self.provider().best_block_number()?;
+        if best_number.saturating_sub(base_number) > self.inner.eth_api.eth_proof_window() {
+            return Err(EthApiError::ExceedsMaxProofWindow);
+        }
+        Ok(state.storage_root(
+            passer,
+            storage.map(HashedStorage::from_plain_storage).unwrap_or_default(),
+        )?)
     }
 
     /// Layers `forecast`'s pre-execution transition state beneath `overrides`.

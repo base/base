@@ -1,10 +1,12 @@
 //! Wire checks for timestamp-dependent simulation environments.
 
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
+use alloy_genesis::GenesisAccount;
 use alloy_primitives::{B256, Bytes, bytes, keccak256};
 use base_common_consensus::Predeploys;
 use base_common_evm::L1BlockInfo;
+use base_common_rpc_types::BaseTransactionRequest;
 use base_execution_chainspec::BaseChainSpec;
 use base_node_runner::test_utils::TestHarness;
 use base_test_utils::{Account, build_test_genesis};
@@ -212,6 +214,104 @@ async fn simulation_keeps_storage_writes_across_blocks() -> eyre::Result<()> {
         assert_eq!(blocks.len(), 5, "blocks 2 to 4 must be filled in");
         assert_eq!(blocks[0]["calls"][0]["status"], "0x1", "the write must succeed");
         assert_eq!(blocks[4]["calls"][0]["returnData"], format!("0x{:064x}", 0x2a));
+    }
+    Ok(())
+}
+
+/// Without state roots, each simulated block's `withdrawalsRoot` is the `L2ToL1MessagePasser`
+/// storage root the node reports for the same storage in canonical blocks.
+#[tokio::test]
+async fn simulation_reports_post_isthmus_withdrawals_root() -> eyre::Result<()> {
+    let passer = Predeploys::L2_TO_L1_MESSAGE_PASSER;
+    let slot = |byte| B256::with_last_byte(byte);
+    let mut genesis = build_test_genesis();
+    // `SSTORE(calldataload(0), calldataload(32))`, over one genesis slot.
+    genesis.alloc.insert(
+        passer,
+        GenesisAccount::default()
+            .with_code(Some(bytes!("60203560003555")))
+            .with_storage(Some(BTreeMap::from([(slot(1), slot(0xaa))]))),
+    );
+    let harness = TestHarness::builder()
+        .with_chain_spec(Arc::new(BaseChainSpec::from_genesis(genesis)))
+        .build()
+        .await?;
+    let client = harness.rpc_client()?;
+    let canonical_root = async || -> eyre::Result<Value> {
+        let header: Value =
+            client.request("eth_getBlockByNumber", json!(["latest", false])).await?;
+        let proof: Value = client.request("eth_getProof", json!([passer, [], "latest"])).await?;
+        assert_eq!(header["withdrawalsRoot"], proof["storageHash"]);
+        Ok(header["withdrawalsRoot"].clone())
+    };
+    let simulate = async |trace_transfers: bool, block: Value, blocks: Value| {
+        let response: eyre::Result<Value> = client
+            .request(
+                "eth_simulateV1",
+                json!([{ "traceTransfers": trace_transfers, "blockStateCalls": blocks }, block]),
+            )
+            .await
+            .map_err(Into::into);
+        response.map(|response| {
+            response
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|b| b["withdrawalsRoot"].clone())
+                .collect::<Vec<_>>()
+        })
+    };
+    let mut input = [0u8; 64];
+    (input[31], input[63]) = (2, 0xbb);
+    let write =
+        json!({ "from": Account::Alice.address(), "to": passer, "input": Bytes::from(input) });
+
+    let genesis_root = canonical_root().await?;
+    let mut simulated_write = Vec::new();
+    for trace_transfers in [false, true] {
+        simulated_write.push(
+            simulate(trace_transfers, json!("latest"), json!([{ "calls": [write] }, {}])).await?,
+        );
+    }
+    let tx = BaseTransactionRequest::default().to(passer).input(Bytes::from(input).into()).nonce(0);
+    harness.build_block_from_transactions(vec![Account::Alice.sign_txn_request(tx)?.0]).await?;
+    let written_root = canonical_root().await?;
+    assert_ne!(written_root, genesis_root);
+    for roots in simulated_write {
+        assert_eq!(roots, vec![written_root.clone(); 2], "a write, then an empty block");
+    }
+
+    let slots = |entries: &[(u8, u8)]| -> Value {
+        entries.iter().map(|&(key, value)| (slot(key).to_string(), json!(slot(value)))).collect()
+    };
+    for trace_transfers in [false, true] {
+        let roots = simulate(
+            trace_transfers,
+            json!("latest"),
+            json!([
+                {},
+                { "stateOverrides": { (passer.to_string()): { "stateDiff": slots(&[(2, 0)]) } } },
+            ]),
+        )
+        .await?;
+        assert_eq!(roots, vec![written_root.clone(), genesis_root.clone()]);
+        // Replacing the storage drops slot 2 without an explicit zero.
+        let roots = simulate(
+            trace_transfers,
+            json!("latest"),
+            json!([{ "stateOverrides": { (passer.to_string()): { "state": slots(&[(1, 0xaa)]) } } }]),
+        )
+        .await?;
+        assert_eq!(roots, vec![genesis_root.clone()]);
+
+        // The default proof window is 0: an untouched passer still reuses genesis's root, but
+        // layering a write over genesis's trie is refused like `eth_getProof`.
+        let roots = simulate(trace_transfers, json!("0x0"), json!([{}])).await?;
+        assert_eq!(roots, vec![genesis_root.clone()]);
+        let error = simulate(trace_transfers, json!("0x0"), json!([{ "calls": [write] }]))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("proof window"), "{error}");
     }
     Ok(())
 }
