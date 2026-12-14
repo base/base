@@ -8,20 +8,22 @@ use std::{
 };
 
 use alloy_eips::BlockNumberOrTag;
-use alloy_primitives::{Address, B256, Bytes};
+use alloy_primitives::{Address, B256, Bytes, U256};
+use async_trait::async_trait;
 use base_challenger::{
     AnchorUpdater, BondManager, BondManagerConfig, ChallengeSubmitter, ChallengerProofAdapter,
     DisputeProofManager, Driver, DriverComponents, GameScanner, OutputValidator,
     test_utils::{
-        DEFAULT_L1_HEAD, DEFAULT_TEE_PROVER, MockAggregateVerifier, MockDisputeGameFactory,
-        MockGameState, MockL1, MockL2Provider, MockTxManager, MockZkProofProvider,
-        MockZkProofState, addr, build_test_header_and_account, factory_game, mock_anchor_registry,
-        receipt_with_status,
+        DEFAULT_L1_HEAD, DEFAULT_TEE_PROVER, MockAggregateVerifier, MockAnchorStateRegistry,
+        MockDisputeGameFactory, MockGameState, MockL1, MockL2Provider, MockTxManager,
+        MockZkProofProvider, MockZkProofState, addr, build_test_header_and_account, factory_game,
+        mock_anchor_registry, receipt_with_status,
     },
 };
 use base_proof_contracts::{
-    AggregateVerifierClient, DisputeGameFactoryClient, DisputeKind, GameStatus,
-    decode_dispute_calldata, invalid_proof_selector,
+    AggregateVerifierClient, AnchorRoot, AnchorSnapshot, ContractError, DisputeGameFactoryClient,
+    DisputeKind, GameAtIndex, GameStatus, decode_dispute_calldata,
+    encode_set_anchor_state_calldata, game_lookup_key, invalid_proof_selector,
 };
 use base_proof_primitives::Proposal;
 use base_proof_rpc::L1Provider;
@@ -1311,4 +1313,99 @@ async fn test_driver_scans_and_disputes_while_bond_claiming_is_blocked() {
     cancel.cancel();
     bond_release.notify_one();
     bond_handle.await.unwrap();
+}
+
+/// Wraps [`MockDisputeGameFactory`] so `game_count()` fails while keyed game lookups still work.
+#[derive(Debug)]
+struct GameCountFailingFactory(MockDisputeGameFactory);
+
+#[async_trait]
+impl DisputeGameFactoryClient for GameCountFailingFactory {
+    async fn game_count(&self) -> Result<u64, ContractError> {
+        Err(ContractError::Validation("simulated game_count RPC failure".to_string()))
+    }
+
+    async fn game_at_index(&self, index: u64) -> Result<GameAtIndex, ContractError> {
+        self.0.game_at_index(index).await
+    }
+
+    async fn init_bonds(&self, game_type: u32) -> Result<U256, ContractError> {
+        self.0.init_bonds(game_type).await
+    }
+
+    async fn game_impls(&self, game_type: u32) -> Result<Address, ContractError> {
+        self.0.game_impls(game_type).await
+    }
+
+    async fn games(
+        &self,
+        game_type: u32,
+        root_claim: B256,
+        extra_data: Bytes,
+    ) -> Result<Address, ContractError> {
+        self.0.games(game_type, root_claim, extra_data).await
+    }
+}
+
+#[tokio::test]
+async fn test_step_polls_anchor_updater_even_when_scan_fails() {
+    let asr_address = Address::repeat_byte(0xAA);
+    let next_game = addr(1);
+    let (l2, _, root_15, root_20) = base_game_mocks();
+
+    let inner_factory = MockDisputeGameFactory::new(vec![]);
+    let key = game_lookup_key(10, asr_address, 10, 5, &[root_15, root_20]).unwrap();
+    inner_factory.insert_uuid_game(1, key.root_claim, key.extra_data, next_game);
+    let factory: Arc<dyn DisputeGameFactoryClient> =
+        Arc::new(GameCountFailingFactory(inner_factory));
+
+    let next_state = MockGameState {
+        status: GameStatus::DefenderWins,
+        anchor_state_registry: asr_address,
+        is_finalized: true,
+        anchor_root: AnchorRoot { root: B256::ZERO, l2_block_number: 10 },
+        ..game_state(20)
+    };
+    let verifier = Arc::new(
+        MockAggregateVerifier::new(HashMap::from([(next_game, next_state)])).with_intervals(10, 5),
+    );
+    let anchor_registry = Arc::new(MockAnchorStateRegistry::new(Address::ZERO));
+    *anchor_registry.snapshot.lock().unwrap() = AnchorSnapshot {
+        anchor_root: AnchorRoot { root: B256::ZERO, l2_block_number: 10 },
+        anchor_game: Address::ZERO,
+    };
+
+    let tx_manager = MockTxManager::new(Ok(receipt_with_status(true, DEFAULT_TX_HASH)));
+    let mut driver = Driver::new(DriverComponents {
+        scanner: GameScanner::new(
+            Arc::clone(&factory),
+            Arc::clone(&verifier) as Arc<dyn AggregateVerifierClient>,
+            Arc::clone(&anchor_registry)
+                as Arc<dyn base_proof_contracts::AnchorStateRegistryClient>,
+        ),
+        validator: OutputValidator::new(Arc::clone(&l2)),
+        proof_requester: succeeded_zk_prover(),
+        submitter: ChallengeSubmitter::new(tx_manager.clone()),
+        l1_provider: Arc::new(MockL1::failure("unused")),
+        verifier_client: Arc::clone(&verifier) as Arc<dyn AggregateVerifierClient>,
+        anchor_updater: AnchorUpdater::new(
+            factory,
+            anchor_registry,
+            l2 as Arc<dyn base_proof_rpc::L2Provider>,
+            asr_address,
+            1,
+        ),
+        poll_interval: Duration::from_millis(10),
+        max_proof_duration: Duration::from_secs(4 * 60 * 60),
+        tee_submit_retry_limit: 3,
+        cancel: CancellationToken::new(),
+    });
+
+    let err = driver.step().await.unwrap_err();
+    assert!(err.to_string().contains("simulated game_count RPC failure"));
+
+    let calls = tx_manager.recorded_calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].to, Some(asr_address));
+    assert_eq!(calls[0].tx_data, encode_set_anchor_state_calldata(next_game));
 }

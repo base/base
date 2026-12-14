@@ -140,36 +140,45 @@ impl<L2: L2Provider, P: ProofRequesterProvider, T: TxManager> Driver<L2, P, T> {
     pub async fn step(&mut self) -> eyre::Result<()> {
         self.proof_manager.poll_pending_proofs(&self.submitter).await;
 
-        let candidates = self.scanner.scan().await?;
-        let scanned_games: HashSet<Address> =
-            candidates.iter().map(|candidate| candidate.factory.proxy).collect();
-        self.valid_games.retain(|game| scanned_games.contains(game));
+        let scan_result = match self.scanner.scan().await {
+            Ok(candidates) => {
+                let scanned_games: HashSet<Address> =
+                    candidates.iter().map(|candidate| candidate.factory.proxy).collect();
+                self.valid_games.retain(|game| scanned_games.contains(game));
 
-        // Read before any validation so a cached verdict only covers blocks that were already
-        // finalized when their roots were checked, never ones finalized on a fork mid-validation.
-        let finalized_l2_block = match self
-            .validator
-            .l2_provider
-            .header_by_number(BlockNumberOrTag::Finalized)
-            .await
-        {
-            Ok(header) => Some(header.number),
-            Err(e) => {
-                debug!(error = %e, "failed to fetch L2 finalized head; valid games will be revalidated");
-                None
+                // Read before any validation so a cached verdict only covers blocks that were
+                // already finalized when their roots were checked, never ones finalized on a fork
+                // mid-validation.
+                let finalized_l2_block = match self
+                    .validator
+                    .l2_provider
+                    .header_by_number(BlockNumberOrTag::Finalized)
+                    .await
+                {
+                    Ok(header) => Some(header.number),
+                    Err(e) => {
+                        debug!(
+                            error = %e,
+                            "failed to fetch L2 finalized head; valid games will be revalidated"
+                        );
+                        None
+                    }
+                };
+
+                for candidate in candidates {
+                    let index = candidate.index;
+                    if let Err(e) = self.process_candidate(candidate, finalized_l2_block).await {
+                        warn!(error = %e, game_index = index, "failed to process candidate");
+                    }
+                }
+                Ok(())
             }
+            Err(e) => Err(e),
         };
-
-        for candidate in candidates {
-            let index = candidate.index;
-            if let Err(e) = self.process_candidate(candidate, finalized_l2_block).await {
-                warn!(error = %e, game_index = index, "failed to process candidate");
-            }
-        }
 
         self.anchor_updater.poll(&*self.verifier_client, &self.submitter).await;
 
-        Ok(())
+        scan_result
     }
 
     /// Processes a candidate game according to its [`GameCategory`].
