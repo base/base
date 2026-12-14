@@ -13,7 +13,7 @@ base_metrics::define_metrics! {
     #[describe("Duration of rescanning parked transaction validity predicates in seconds")]
     validity_predicate_rescan_duration: histogram,
     #[describe(
-        "Total validity predicate evaluation time per build, inclusive of state loads, in seconds"
+        "Total validity predicate work per build, inclusive of state loads and commit wakes, in seconds"
     )]
     validity_predicate_eval_duration_per_block: histogram,
     #[describe(
@@ -130,7 +130,7 @@ base_metrics::define_metrics! {
 }
 
 impl ValidityMetrics {
-    /// Records the total validity predicate evaluation time accumulated across one build.
+    /// Records the total validity predicate work accumulated across one build.
     pub fn record_predicate_eval_duration(duration: Duration) {
         Self::validity_predicate_eval_duration_per_block().record(duration.as_secs_f64());
     }

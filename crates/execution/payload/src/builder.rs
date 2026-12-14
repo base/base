@@ -1533,23 +1533,21 @@ where
                     } else {
                         pending_resource_usage = decision.committed_usage();
                         let wake_start = Instant::now();
-                        if !predicate_index.is_empty() {
+                        let indexed = !predicate_index.is_empty();
+                        if indexed {
                             state_change_effects =
                                 predicate_index.affected_by_state(&result_and_state.state);
                             predicate_bucket_wakeups += state_change_effects.woken_buckets as u64;
                         }
-                        let mut resting_changed = false;
                         if let Some(resting) = resting {
-                            (resting_woken, resting_changed) =
-                                resting.wake_by_state(&result_and_state.state);
-                        }
-                        if !state_change_effects.affected_transactions.is_empty() || resting_changed
-                        {
-                            *predicate_eval_duration.get_or_insert(Duration::ZERO) +=
-                                wake_start.elapsed();
+                            resting_woken = resting.wake_by_state(&result_and_state.state);
                         }
                         if owns_dormancy {
                             best_txs.wake_by_state(&result_and_state.state);
+                        }
+                        if indexed || resting.is_some() || owns_dormancy {
+                            *predicate_eval_duration.get_or_insert(Duration::ZERO) +=
+                                wake_start.elapsed();
                         }
                         CommitChanges::Yes
                     }
@@ -2941,6 +2939,41 @@ mod tests {
                 .is_empty(),
             "the resting set carries nothing"
         );
+    }
+
+    /// A build that owns the dormancy index charges its commit-path wake to the predicate budget:
+    /// with a 1 ns budget, a validity transaction after the first commit is deferred although no
+    /// predicate was evaluated before it.
+    #[test]
+    fn native_builder_charges_dormancy_wakes_to_the_predicate_budget() {
+        let matching =
+            pool_transaction(0).with_validity_predicates(vec![ValidityPredicate::BlockNumber {
+                op: ValidityOperator::Equal,
+                value: U256::ONE,
+            }]);
+        let plain = pool_transaction_to(0, Address::repeat_byte(0x61), U256::ONE);
+        let provider = funded_provider(&[matching.sender(), plain.sender()]);
+        let mut ctx = pool_payload_context(DENIM_TIMESTAMP);
+        ctx.builder_config.predicate_eval_hard_cutoff = Duration::from_nanos(1);
+
+        let outcome = Builder::new(|_, _, _| {
+            TestParkableTransactions::new(vec![plain.clone(), matching.clone()])
+        })
+        .with_dormancy(|_, _, _| Some(DormancyBuild::new(1, |_| {})))
+        .build(
+            StateProviderDatabase::new((&provider).into_evm_state_provider()),
+            &provider,
+            Some(state_root_handle()),
+            ctx,
+        )
+        .expect("payload must build");
+
+        let (BuildOutcomeKind::Better { payload } | BuildOutcomeKind::Freeze(payload)) = outcome
+        else {
+            panic!("expected a built payload, got {outcome:?}")
+        };
+        let included = payload.block().body().transactions.iter().map(|tx| tx.tx_hash());
+        assert_eq!(included.collect::<Vec<_>>(), [*plain.hash()]);
     }
 
     /// Builds a gated transaction, a predicate-matching transaction, and two triggers that each

@@ -38,7 +38,7 @@ pub struct BaseBuilderConfig {
     /// captured payer and expiry predicates before execution.
     pub manifest_precheck_enabled: bool,
     /// Hard cutoff on cumulative validity-predicate work per payload build: evaluating predicates,
-    /// waking parked and resting transactions after a commit, and parking them again.
+    /// waking parked, resting and dormant transactions after each commit, and parking them again.
     pub predicate_eval_hard_cutoff: Duration,
     /// Number of parked predicates that converts one state bucket to ordered wakeups.
     pub predicate_bucket_ordered_threshold: usize,

@@ -424,22 +424,21 @@ impl SharedRestingPredicates {
     }
 
     /// Removes the members whose predicate may have changed in `state`, one committed
-    /// transaction's changes. Returns those the current iterator held, so the caller can promote
-    /// them, and whether any member was removed.
-    pub fn wake_by_state(&self, state: &EvmState) -> (Vec<TxHash>, bool) {
+    /// transaction's changes, and returns those the current iterator held so the caller can
+    /// promote them.
+    pub fn wake_by_state(&self, state: &EvmState) -> Vec<TxHash> {
         let mut inner = self.inner.lock();
         if inner.predicates.is_empty() {
-            return (Vec::new(), false);
+            return Vec::new();
         }
-        let woken = inner.predicates.woken_by_state(state);
         let mut held = Vec::new();
-        for &transaction_hash in &woken {
+        for transaction_hash in inner.predicates.woken_by_state(state) {
             inner.predicates.remove(transaction_hash);
             if inner.held.remove(&transaction_hash) {
                 held.push(transaction_hash);
             }
         }
-        (held, !woken.is_empty())
+        held
     }
 
     /// Returns and resets the work spent holding back resting transactions.
