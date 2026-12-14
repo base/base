@@ -400,12 +400,7 @@ where
             diff.push_exact_keys(&mut exact);
             diff.push_nonce_advances(&mut advances);
         }
-        for store in self.lane_stores() {
-            store.pool.write().apply_balance_updates(
-                diffs.iter().filter_map(|diff| Some((diff.address, diff.balance?))),
-            );
-        }
-        let unaffordable = self.validity.pool.read().unaffordable_transactions(
+        let unaffordable = self.apply_lane_balances(
             diffs.iter().filter_map(|diff| Some((diff.address, diff.balance?))),
         );
         let (behind, lane_moves) = self.resolve_nonce_advances(&advances);

@@ -37,8 +37,9 @@ use crate::{
 pub(crate) type LaneId = (Address, U256);
 
 /// Batches of balance updates kept so a validation that overlapped them still
-/// learns its sender's newer balance. Two batches land per canonical block, and
-/// a validation spanning more than this many is left with an unknown balance.
+/// learns its sender's newer balance. About one batch lands per canonical
+/// block, and a validation spanning more than this many is left with an unknown
+/// balance and rejected; the sender can resubmit.
 const RECENT_BALANCE_BATCHES: usize = 8;
 
 /// Where a lane's cursor stands relative to canonical state.
@@ -2122,7 +2123,8 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
 
     /// Records a batch of current account balances, which back the coinbase
     /// tips of the senders' sidecar transactions, and advances the balance
-    /// epoch. Senders with no sidecar transactions are ignored.
+    /// epoch. Every sender is kept in the recent batches, but only senders with
+    /// sidecar transactions get a recorded balance.
     pub(crate) fn apply_balance_updates(
         &mut self,
         updates: impl IntoIterator<Item = (Address, U256)>,
