@@ -17,7 +17,7 @@ use jsonrpsee::{
 use moka::sync::Cache;
 use reth_transaction_pool::{
     AddedTransactionOutcome, PoolResult, PoolTransaction, TransactionOrigin, TransactionPool,
-    error::{InvalidPoolTransactionError, PoolError, PoolErrorKind},
+    error::{PoolError, PoolErrorKind},
 };
 use serde_json::{Map, json};
 use tracing::debug;
@@ -414,23 +414,20 @@ where
                     format!("pool rejected transaction: {e}"),
                     None::<()>,
                 );
-                // Only verdicts that repeat on every resend: an underpriced replacement, a fee
-                // cap below the protocol floor, and a malformed transaction
-                // (`is_bad_transaction`); a state change that would clear one is seen once the
-                // entry expires. Base validation errors (`InvalidTransaction(Other)`) are left
-                // out because they include failed state reads. So are rejections that depend on
-                // what the pool holds and clear as the sender's transactions are mined, such as
-                // slot limits, as well as internal errors, discards, and duplicates.
-                let lasting = match &e.kind {
-                    PoolErrorKind::ReplacementUnderpriced
-                    | PoolErrorKind::FeeCapBelowMinimumProtocolFeeCap(_) => true,
-                    PoolErrorKind::InvalidTransaction(error) => {
-                        !matches!(error, InvalidPoolTransactionError::Other(_))
-                            && e.is_bad_transaction()
-                    }
-                    _ => false,
-                };
-                if lasting && origin == TransactionOrigin::External {
+                // Only verdicts that hold while the transaction in its slot stays the same: an
+                // underpriced replacement and a fee cap below the protocol floor. Validation
+                // errors are not remembered: mempool nodes run the same validation, so a lasting
+                // disagreement with them is rare, and many such errors depend on state or the
+                // head block (funds, nonces, fork activation, gas limit, failed reads). Neither
+                // are rejections that depend on what the pool holds, such as slot limits, nor
+                // internal errors, discards, or duplicates.
+                if origin == TransactionOrigin::External
+                    && matches!(
+                        e.kind,
+                        PoolErrorKind::ReplacementUnderpriced
+                            | PoolErrorKind::FeeCapBelowMinimumProtocolFeeCap(_)
+                    )
+                {
                     self.rejected.insert(tx_hash, (label, error.clone()));
                 }
                 Err(error)
@@ -492,7 +489,10 @@ mod tests {
     use alloy_signer_local::PrivateKeySigner;
     use base_bundles::MeterBundleResponse;
     use base_common_consensus::{BaseTransactionSigned, BaseTypedTransaction, TxDeposit};
-    use reth_transaction_pool::{error::Eip7702PoolTransactionError, noop::NoopTransactionPool};
+    use reth_transaction_pool::{
+        error::{Eip7702PoolTransactionError, InvalidPoolTransactionError},
+        noop::NoopTransactionPool,
+    };
 
     use super::*;
     use crate::{
@@ -988,26 +988,20 @@ mod tests {
         assert_eq!(err.code(), ErrorCode::InternalError.code());
     }
 
-    /// A resend is answered from an earlier rejection only if that rejection is about the
-    /// transaction itself. After a failed state read during validation or a limit on what the
-    /// pool holds for the sender, both inserts reach the pool; the no-op pool answers each with an
-    /// internal pool error, which is not remembered either.
+    /// A validation error is not remembered, whether it reflects a failed state read, what the
+    /// pool holds for the sender, or the head block, so both resends reach the pool. The no-op
+    /// pool answers each with an internal pool error, which is not remembered either.
     #[rstest::rstest]
-    #[case::failed_state_read(
-        InvalidPoolTransactionError::other(BaseTxPoolError::TxBaseValidation {
-            reason: "sender account read failed",
-        }),
-        2
-    )]
-    #[case::delegated_in_flight_limit(
-        InvalidPoolTransactionError::Eip7702(Eip7702PoolTransactionError::InflightTxLimitReached),
-        2
-    )]
-    #[case::malformed(InvalidPoolTransactionError::IntrinsicGasTooLow, 0)]
+    #[case::failed_state_read(InvalidPoolTransactionError::other(
+        BaseTxPoolError::TxBaseValidation { reason: "sender account read failed" }
+    ))]
+    #[case::delegated_in_flight_limit(InvalidPoolTransactionError::Eip7702(
+        Eip7702PoolTransactionError::InflightTxLimitReached
+    ))]
+    #[case::block_gas_limit(InvalidPoolTransactionError::ExceedsGasLimit(2, 1))]
     #[tokio::test]
-    async fn only_lasting_pool_rejections_are_replayed_to_resends(
+    async fn validation_errors_are_not_replayed_to_resends(
         #[case] earlier: InvalidPoolTransactionError,
-        #[case] expected_pool_inserts: usize,
     ) {
         let recorder = metrics_util::debugging::DebuggingRecorder::new();
         let snapshotter = recorder.snapshotter();
@@ -1032,7 +1026,7 @@ mod tests {
                 _ => None,
             },
         );
-        assert_eq!(pool_inserts.unwrap_or_default(), expected_pool_inserts);
+        assert_eq!(pool_inserts, Some(2));
     }
 
     #[test]
