@@ -3807,17 +3807,21 @@ mod tests {
         let (pool, client) = build_integration_pool();
         let handler =
             validity_handler(&pool).with_rejected_insert_limits(2, Duration::from_secs(60));
-        let unfunded: Vec<_> = (0..rejections).map(|_| signer()).collect();
-        let txs: Vec<_> = unfunded.iter().map(|signer| signed_1559(signer, 0)).collect();
+        let mut incumbents = Vec::new();
+        let mut txs = Vec::new();
+        for _ in 0..rejections {
+            let signer = funded_signer(&client);
+            incumbents.push(add(&pool, validity_1559(&signer, 0, 1_000)).await);
+            txs.push(signed_1559_with_fees(&signer, 0, 1_050, 0));
+        }
         for tx in &txs {
             let result = handler.insert_validated_transaction(forwarded(tx, Vec::new())).await;
-            assert!(result.is_err(), "an unfunded sender is rejected");
+            assert!(result.is_err(), "an underpriced replacement is rejected");
         }
         handler.run_rejected_insert_maintenance();
 
-        for signer in &unfunded {
-            fund(&client, signer.address());
-        }
+        // Every transaction is admissible from here on.
+        pool.remove_transactions(incumbents);
         let mut admitted = 0;
         for tx in &txs {
             if handler.insert_validated_transaction(forwarded(tx, Vec::new())).await.is_ok() {

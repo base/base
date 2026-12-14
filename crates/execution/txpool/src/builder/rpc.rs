@@ -414,17 +414,19 @@ where
                     format!("pool rejected transaction: {e}"),
                     None::<()>,
                 );
-                // Only verdicts about the transaction against pool and chain state, which can
-                // repeat on every resend; a state change that would clear one is seen once the
-                // entry expires. Not internal errors, including state reads that failed during
-                // validation (`InvalidTransaction(Other)`), per-sender slot limits, which free up
-                // as the sender's transactions are mined, pool-occupancy discards, or duplicates,
-                // which `already_pooled` answers while they are pooled.
+                // Only verdicts that repeat on every resend: an underpriced replacement, a fee
+                // cap below the protocol floor, and a malformed transaction
+                // (`is_bad_transaction`); a state change that would clear one is seen once the
+                // entry expires. Base validation errors (`InvalidTransaction(Other)`) are left
+                // out because they include failed state reads. So are rejections that depend on
+                // what the pool holds and clear as the sender's transactions are mined, such as
+                // slot limits, as well as internal errors, discards, and duplicates.
                 let lasting = match &e.kind {
                     PoolErrorKind::ReplacementUnderpriced
                     | PoolErrorKind::FeeCapBelowMinimumProtocolFeeCap(_) => true,
                     PoolErrorKind::InvalidTransaction(error) => {
                         !matches!(error, InvalidPoolTransactionError::Other(_))
+                            && e.is_bad_transaction()
                     }
                     _ => false,
                 };
@@ -490,7 +492,7 @@ mod tests {
     use alloy_signer_local::PrivateKeySigner;
     use base_bundles::MeterBundleResponse;
     use base_common_consensus::{BaseTransactionSigned, BaseTypedTransaction, TxDeposit};
-    use reth_transaction_pool::noop::NoopTransactionPool;
+    use reth_transaction_pool::{error::Eip7702PoolTransactionError, noop::NoopTransactionPool};
 
     use super::*;
     use crate::{
@@ -986,11 +988,26 @@ mod tests {
         assert_eq!(err.code(), ErrorCode::InternalError.code());
     }
 
-    /// An internal pool error, or a state read that failed during validation, says nothing lasting
-    /// about the transaction, so a resend reaches the pool again instead of being answered with
-    /// the earlier error.
+    /// A resend is answered from an earlier rejection only if that rejection is about the
+    /// transaction itself. An internal pool error, a failed state read during validation, or a
+    /// limit on what the pool holds for the sender reaches the pool again.
+    #[rstest::rstest]
+    #[case::failed_state_read(
+        InvalidPoolTransactionError::other(BaseTxPoolError::TxBaseValidation {
+            reason: "sender account read failed",
+        }),
+        2
+    )]
+    #[case::delegated_in_flight_limit(
+        InvalidPoolTransactionError::Eip7702(Eip7702PoolTransactionError::InflightTxLimitReached),
+        2
+    )]
+    #[case::malformed(InvalidPoolTransactionError::IntrinsicGasTooLow, 0)]
     #[tokio::test]
-    async fn internal_pool_errors_are_not_replayed_to_resends() {
+    async fn only_lasting_pool_rejections_are_replayed_to_resends(
+        #[case] earlier: InvalidPoolTransactionError,
+        #[case] expected_pool_inserts: usize,
+    ) {
         let recorder = metrics_util::debugging::DebuggingRecorder::new();
         let snapshotter = recorder.snapshotter();
         let _guard = metrics::set_default_local_recorder(&recorder);
@@ -998,10 +1015,7 @@ mod tests {
         let (sender, raw) = create_eip1559_tx();
         let hash = keccak256(&raw);
         let tx = validated_transaction(sender, raw, NoExtensions {});
-        let read_failed = InvalidPoolTransactionError::other(BaseTxPoolError::TxBaseValidation {
-            reason: "sender account read failed",
-        });
-        let result = Err(PoolError::new(hash, PoolErrorKind::InvalidTransaction(read_failed)));
+        let result = Err(PoolError::new(hash, PoolErrorKind::InvalidTransaction(earlier)));
         handler.finish_insert(hash, TransactionOrigin::External, 0, None, result).unwrap_err();
 
         handler.insert_validated_transaction(tx.clone()).await.unwrap_err();
@@ -1017,7 +1031,7 @@ mod tests {
                 _ => None,
             },
         );
-        assert_eq!(pool_inserts, Some(2));
+        assert_eq!(pool_inserts.unwrap_or_default(), expected_pool_inserts);
     }
 
     #[test]
