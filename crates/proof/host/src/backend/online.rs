@@ -251,7 +251,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        HostConfig, HostProviders, MemoryKeyValueStore, ProverConfig, SharedKeyValueStore,
+        HostConfig, HostProviders, MemoryKeyValueStore, PAYLOAD_WITNESS_RPC_TIMEOUT, ProverConfig,
+        SharedKeyValueStore,
     };
 
     fn test_kv() -> SharedKeyValueStore {
@@ -412,8 +413,6 @@ mod tests {
     /// block rather than `MAX_HINT_ATTEMPTS` of them.
     #[tokio::test(start_paused = true)]
     async fn does_not_retry_timed_out_proactive_witness_fetch() {
-        // Matches `PAYLOAD_WITNESS_RPC_TIMEOUT` in the handler.
-        let witness_deadline = Duration::from_secs(60);
         // Accepts connections and never responds, so every request runs into the deadline.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -432,7 +431,7 @@ mod tests {
             .expect("a timed-out witness fetch must not fail the hint");
         let elapsed = start.elapsed();
         assert!(
-            elapsed >= witness_deadline && elapsed < witness_deadline * 2,
+            elapsed >= PAYLOAD_WITNESS_RPC_TIMEOUT && elapsed < PAYLOAD_WITNESS_RPC_TIMEOUT * 2,
             "expected exactly one timed-out attempt, took {elapsed:?}",
         );
     }
