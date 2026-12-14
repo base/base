@@ -166,14 +166,15 @@ impl CoinbaseTipAffordability {
     /// The sender's balance can change after admission, for example when a
     /// delegated account is called by someone else, so this reads the block's
     /// current state. The L1 fee reuses the pooled transaction's cached
-    /// `FastLZ` size. A failed account read, or a nonce other than the
-    /// account's next one, is left to execution, which checks the nonce first.
+    /// `FastLZ` size. Unloaded L1 block info (see [`Self::load`]), a failed
+    /// account read, or a nonce other than the account's next one is left to
+    /// execution, which reports those before a lack of funds.
     pub fn insolvent_sender<T, DB>(&mut self, tx: &T, db: &mut DB) -> bool
     where
         T: BasePooledTx,
         DB: Database,
     {
-        if tx.as_base_tx().is_some() {
+        if tx.as_base_tx().is_some() || self.l1_block_info.l2_block.is_none() {
             return false;
         }
         let Ok(account) = db.basic(tx.sender()) else {
@@ -270,7 +271,7 @@ mod tests {
 
     fn without_l1_fees() -> CoinbaseTipAffordability {
         CoinbaseTipAffordability::new(
-            L1BlockInfo::default(),
+            L1BlockInfo { l2_block: Some(U256::ONE), ..Default::default() },
             BaseSpecId::new(BaseUpgrade::Isthmus),
             BASE_FEE,
         )
@@ -401,6 +402,7 @@ mod tests {
             l1_blob_base_fee_scalar: Some(U256::from(1u64)),
             operator_fee_scalar: Some(U256::from(1_000_000u64)),
             operator_fee_constant: Some(U256::from(500u64)),
+            l2_block: Some(U256::ONE),
             ..Default::default()
         }
     }
@@ -572,6 +574,24 @@ mod tests {
             "a nonce gap is left to execution, which rejects it on the nonce first"
         );
         assert!(!affordability.insolvent_sender(&tx, &mut FailingDatabase));
+    }
+
+    /// When the block's L1 fee parameters fail to load, execution fails on the
+    /// same read, so the check must not flag the sender on zero-priced fees.
+    #[test]
+    fn standard_check_leaves_unloaded_l1_block_info_to_execution() {
+        let mut affordability = CoinbaseTipAffordability::load(
+            &mut FailingDatabase,
+            1,
+            BaseSpecId::new(BaseUpgrade::Isthmus),
+            BASE_FEE,
+        );
+        let mut db = InMemoryDB::default();
+        assert!(!affordability.insolvent_sender(&standard_transfer(0, 0), &mut db));
+        assert!(
+            without_l1_fees().insolvent_sender(&standard_transfer(0, 0), &mut db),
+            "the same unfunded sender is flagged once L1 block info is loaded"
+        );
     }
 
     /// Base transactions are checked by `unaffordable`, which accounts for a
