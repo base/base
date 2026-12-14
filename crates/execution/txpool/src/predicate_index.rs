@@ -1298,6 +1298,8 @@ mod tests {
     #[case::destroyed_storage(Some((true, AccountStatus::Changed, nonce_only())))]
     #[case::destroyed_status(Some((false, AccountStatus::Destroyed, nonce_only())))]
     #[case::destroyed_code_only(Some((false, AccountStatus::Destroyed, code_only())))]
+    #[case::destroyed_again(Some((false, AccountStatus::DestroyedAgain, nonce_only())))]
+    #[case::destroyed_changed(Some((true, AccountStatus::DestroyedChanged, nonce_only())))]
     fn destroyed_accounts_wake_only_their_own_storage_blockers(
         #[values(1, 32)] threshold: usize,
         #[case] transition: Option<(bool, AccountStatus, AccountInfo)>,
