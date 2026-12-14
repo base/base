@@ -36,13 +36,12 @@ pub enum BasePayloadBuilderError {
     /// deposits would not be bounded by the block gas limit.
     #[error("deposit gas is not accounted at timestamp {0}")]
     DepositGasNotAccounted(u64),
-    /// Thrown when a witness payload can use more gas than the caller's gas cap.
-    #[error("payload gas {gas} exceeds the gas cap {gas_cap}")]
-    GasExceedsCap {
-        /// Most gas the payload can use: its block gas limit, or the sum of its transactions'
-        /// gas limits if lower.
-        gas: u64,
-        /// Maximum gas the caller accepts.
+    /// Thrown when a witness block's gas limit exceeds the caller's gas cap.
+    #[error("block gas limit {gas_limit} exceeds the gas cap {gas_cap}")]
+    GasLimitExceedsCap {
+        /// Gas limit of the block to execute.
+        gas_limit: u64,
+        /// Maximum gas limit the caller accepts.
         gas_cap: u64,
     },
 }
