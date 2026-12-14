@@ -1113,7 +1113,7 @@ mod tests {
 
     #[rstest]
     fn default_index_skips_writes_that_satisfy_no_parked_predicate(
-        #[values(2, 3, 31)] members: u8,
+        #[values(2, 3, 16)] members: u8,
     ) {
         let address = Address::with_last_byte(1);
         let mut index = ParkedPredicateIndex::default();

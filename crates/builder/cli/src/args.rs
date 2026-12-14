@@ -531,12 +531,14 @@ mod tests {
     }
 
     #[test]
-    fn predicate_bucket_threshold_cli_default_matches_core_default() {
+    fn predicate_bucket_threshold_defaults_match_core_default() {
         let parsed = CommandParser::try_parse_from(["builder"]).unwrap();
-        assert_eq!(
-            convert(parsed.args).predicate_bucket_ordered_threshold,
-            DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD
-        );
+        for args in [parsed.args, Args::default()] {
+            assert_eq!(
+                convert(args).predicate_bucket_ordered_threshold,
+                DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD
+            );
+        }
     }
 
     #[test]
