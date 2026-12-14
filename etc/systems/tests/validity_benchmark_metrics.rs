@@ -21,6 +21,8 @@ use base_system_tests::{
 use eyre::Result;
 use tokio_util::task::AbortOnDropHandle;
 
+const DORMANT: &str = "reth_txpool_validity_dormant_transactions";
+
 /// How often the mutator flips the `DoubleCounter` slot the workload's parity predicate reads.
 ///
 /// Short enough that a parked sender's in-flight transactions are released again within the run;
@@ -96,7 +98,7 @@ async fn validity_dormancy_workload_populates_benchmark_series() -> Result<()> {
             test_config.validate()?;
             let load_config = test_config.to_load_config(None)?;
 
-            let output = LoadTestExecutor::run_prepared(
+            let load = LoadTestExecutor::run_prepared(
                 test_config,
                 load_config,
                 funder,
@@ -109,15 +111,43 @@ async fn validity_dormancy_workload_populates_benchmark_series() -> Result<()> {
                     display: None,
                     before_cleanup: (|_: &MetricsSummary| {}) as fn(&MetricsSummary),
                 },
-            )
-            .await?;
+            );
+
+            // A final scrape alone can miss dormancy if every transaction has already woken.
+            // Stop sampling at the first positive gauge or when the workload finishes.
+            let metrics_url = stack.l2_stack().builder().metrics_url()?;
+            let client = reqwest::Client::builder().timeout(Duration::from_secs(5)).build()?;
+            let has_dormant = |snapshot: &PrometheusSnapshot| {
+                snapshot
+                    .delta(&PrometheusSnapshot::default())
+                    .get(DORMANT)
+                    .is_some_and(|count| *count > 0.0)
+            };
+            let observe_dormancy = async {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    if let Ok(snapshot) =
+                        PrometheusBlockCollector::scrape(&client, &metrics_url).await
+                        && has_dormant(&snapshot)
+                    {
+                        break;
+                    }
+                }
+            };
+            tokio::pin!(load);
+            let (output, observed) = tokio::select! {
+                result = &mut load => (result?, false),
+                () = observe_dormancy => (load.await?, true),
+            };
             if let Some(error) = output.run_error {
                 eyre::bail!("load test run error: {error}");
             }
-
-            let metrics_url = stack.l2_stack().builder().metrics_url()?;
-            let body = reqwest::get(metrics_url).await?.error_for_status()?.text().await?;
-            Ok((output.summary, PrometheusSnapshot::parse(&body), mutator))
+            let snapshot = PrometheusBlockCollector::scrape(&client, &metrics_url).await?;
+            eyre::ensure!(
+                observed || has_dormant(&snapshot),
+                "no dormant validity transactions observed during load"
+            );
+            Ok((output.summary, snapshot, mutator))
         }
         .await;
 
@@ -187,7 +217,7 @@ async fn validity_dormancy_workload_populates_benchmark_series() -> Result<()> {
         "reth_base_builder_predicate_slots_loaded_total_avg",
         "reth_base_builder_predicate_slots_loaded_unique_avg",
         // The gauge can be zero if all dormant transactions woke before the final scrape.
-        "reth_txpool_validity_dormant_transactions",
+        DORMANT,
         "reth_base_builder_predicate_buckets_avg",
         "reth_base_builder_predicate_bucket_max_depth_avg",
     ];
