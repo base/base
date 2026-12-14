@@ -65,7 +65,7 @@ rocksdb = { workspace = true, optional = true, features = ["snappy", "bindgen-ru
 
 [dev-dependencies]
 proptest.workspace = true
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["net", "test-util"] }
 base-proof-primitives = { workspace = true, features = ["test-utils"] }
 
 [features]

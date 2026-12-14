@@ -10,7 +10,7 @@ use tokio::{sync::RwLock, time};
 use tracing::{debug, error, trace, warn};
 
 use crate::{
-    HostConfig, HostError, HostProviders, Metrics, SharedKeyValueStore,
+    HostConfig, HostProviders, Metrics, PAYLOAD_WITNESS_RPC_TIMEOUT, SharedKeyValueStore,
     handler::{
         L1HeaderCache, L1HeaderPrefetcher, PayloadWitnessPrefetcher, handle_hint_with_prefetchers,
     },
@@ -94,6 +94,7 @@ impl HintRouter for OnlineHostBackend {
             debug!(target: "host_backend", raw_hint = %hint, "proactive hint received, immediately fetching");
             // An error here would end the hint router and the proof session, so a fetch that keeps
             // failing is logged and execution falls back to fine-grained hints.
+            let started = time::Instant::now();
             let mut backoff = INITIAL_HINT_RETRY_BACKOFF;
             for attempt in 1..=MAX_HINT_ATTEMPTS {
                 let Err(e) = handle_hint_with_prefetchers(
@@ -109,9 +110,10 @@ impl HintRouter for OnlineHostBackend {
                     break;
                 };
 
-                // A timeout has already spent the full witness RPC deadline, so it is not retried:
-                // a wedged endpoint costs one deadline per block instead of `MAX_HINT_ATTEMPTS`.
-                if matches!(e, HostError::PayloadWitnessTimeout(_)) || attempt == MAX_HINT_ATTEMPTS
+                // Retries stop once they have used one witness RPC deadline in total, so a wedged
+                // or slowly failing endpoint costs about one deadline per block, not
+                // `MAX_HINT_ATTEMPTS` of them.
+                if started.elapsed() >= PAYLOAD_WITNESS_RPC_TIMEOUT || attempt == MAX_HINT_ATTEMPTS
                 {
                     warn!(
                         target: "host_backend",
@@ -251,8 +253,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        HostConfig, HostProviders, MemoryKeyValueStore, PAYLOAD_WITNESS_RPC_TIMEOUT, ProverConfig,
-        SharedKeyValueStore,
+        HostConfig, HostProviders, MemoryKeyValueStore, ProverConfig, SharedKeyValueStore,
     };
 
     fn test_kv() -> SharedKeyValueStore {
@@ -409,8 +410,8 @@ mod tests {
         }
     }
 
-    /// A timed-out witness fetch is not retried, so a wedged endpoint costs one RPC deadline per
-    /// block rather than `MAX_HINT_ATTEMPTS` of them.
+    /// A timed-out witness fetch has already used the whole retry budget, so it is not retried: a
+    /// wedged endpoint costs one RPC deadline per block rather than `MAX_HINT_ATTEMPTS` of them.
     #[tokio::test(start_paused = true)]
     async fn does_not_retry_timed_out_proactive_witness_fetch() {
         // Accepts connections and never responds, so every request runs into the deadline.
