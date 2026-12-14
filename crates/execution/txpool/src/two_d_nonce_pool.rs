@@ -318,9 +318,10 @@ struct SidecarUsage {
     /// Advanced by every batch of balance updates, so a balance read during
     /// validation can be ordered against them.
     balance_epoch: u64,
-    /// The latest balance and epoch of every address named in the last
-    /// [`RECENT_BALANCE_BATCHES`] balance update batches, including senders
-    /// that had no entry then.
+    /// The latest balance and epoch of every address named in at least the
+    /// last [`RECENT_BALANCE_BATCHES`] balance update batches, including
+    /// senders that had no entry then. Pruned once every
+    /// [`RECENT_BALANCE_BATCHES`] batches, so it holds at most twice that many.
     recent_balances: HashMap<Address, (U256, u64)>,
     /// Each sender's live transactions, so a change in the sender's backing
     /// reaches them without scanning the pool.
@@ -375,8 +376,12 @@ impl SidecarUsage {
         updates: impl IntoIterator<Item = (Address, U256)>,
     ) -> Vec<Address> {
         self.balance_epoch += 1;
-        let oldest_retained = self.balance_epoch.saturating_sub(RECENT_BALANCE_BATCHES as u64);
-        self.recent_balances.retain(|_, (_, epoch)| *epoch > oldest_retained);
+        // An entry older than the window never answers a lookup, so pruning
+        // only bounds memory and can be batched.
+        if self.balance_epoch.is_multiple_of(RECENT_BALANCE_BATCHES as u64) {
+            let oldest_retained = self.balance_epoch - RECENT_BALANCE_BATCHES as u64;
+            self.recent_balances.retain(|_, (_, epoch)| *epoch > oldest_retained);
+        }
         let mut recorded = Vec::new();
         for (sender, balance) in updates {
             self.recent_balances.insert(sender, (balance, self.balance_epoch));
@@ -4420,7 +4425,39 @@ mod tests {
 
         // ...but once the batch naming the sender is dropped, the balance is unknown.
         usage.apply_balance_updates([(other, U256::ZERO)]);
-        assert!(!usage.recent_balances.contains_key(&sender), "aged-out updates are pruned");
         assert_eq!(usage.balance_since(sender, validated, epoch).0, None);
+
+        // Every validation epoch on either side of a prune gets the same answer
+        // as a full history would give, while the map stays capped.
+        let mut usage = SidecarUsage::default();
+        let mut history = Vec::new();
+        for batch in 0..4 * RECENT_BALANCE_BATCHES as u64 {
+            let epoch = usage.balance_epoch;
+            for validated_at in epoch.saturating_sub(RECENT_BALANCE_BATCHES as u64 + 1)..=epoch {
+                let expected = if epoch - validated_at > RECENT_BALANCE_BATCHES as u64 {
+                    None
+                } else {
+                    history
+                        .iter()
+                        .rev()
+                        .find(|(at, address, _)| *at > validated_at && *address == sender)
+                        .map_or(Some(validated), |(_, _, balance)| Some(*balance))
+                };
+                assert_eq!(usage.balance_since(sender, validated, validated_at).0, expected);
+            }
+            let fresh = Address::left_padding_from(&(batch + 3).to_be_bytes());
+            let updates = if batch % 3 == 0 {
+                vec![(sender, U256::from(batch)), (fresh, U256::ZERO)]
+            } else {
+                vec![(fresh, U256::ZERO)]
+            };
+            usage.apply_balance_updates(updates.iter().copied());
+            history.extend(
+                updates
+                    .into_iter()
+                    .map(|(address, balance)| (usage.balance_epoch, address, balance)),
+            );
+            assert!(usage.recent_balances.len() <= 2 * RECENT_BALANCE_BATCHES);
+        }
     }
 }
