@@ -1275,8 +1275,6 @@ where
                         &predicate_context,
                     )
                 };
-                *predicate_eval_duration.get_or_insert(Duration::ZERO) +=
-                    evaluation_start.elapsed();
                 if let Some(resting) = resting {
                     match &evaluation {
                         Ok(ValidityPredicateEvaluation::Unsatisfied {
@@ -1289,6 +1287,8 @@ where
                         }
                     }
                 }
+                *predicate_eval_duration.get_or_insert(Duration::ZERO) +=
+                    evaluation_start.elapsed();
                 match evaluation {
                     Ok(ValidityPredicateEvaluation::Matched) => {
                         evaluation_counters.increment(ValidityEvaluationOutcome::Matched, 1);
@@ -1532,6 +1532,7 @@ where
                         CommitChanges::No
                     } else {
                         pending_resource_usage = decision.committed_usage();
+                        let wake_start = Instant::now();
                         if !predicate_index.is_empty() {
                             state_change_effects =
                                 predicate_index.affected_by_state(&result_and_state.state);
@@ -1539,6 +1540,12 @@ where
                         }
                         if let Some(resting) = resting {
                             resting_woken = resting.wake_by_state(&result_and_state.state);
+                        }
+                        if !state_change_effects.affected_transactions.is_empty()
+                            || !resting_woken.is_empty()
+                        {
+                            *predicate_eval_duration.get_or_insert(Duration::ZERO) +=
+                                wake_start.elapsed();
                         }
                         if owns_dormancy {
                             best_txs.wake_by_state(&result_and_state.state);
@@ -1650,12 +1657,11 @@ where
                         ValidityEvaluationOutcome::RescanBudgetExhausted,
                         remaining as u64,
                     );
-                    // Their predicates may hold now, so they must not become dormant.
-                    if owns_dormancy {
-                        for parked_hash in &state_change_effects.affected_transactions[rescanned..]
-                        {
-                            predicate_index.remove(*parked_hash);
-                        }
+                    // They cannot be rescanned in this build. Dropping them keeps later commits
+                    // from waking them again and keeps them from becoming dormant although their
+                    // predicates may hold now.
+                    for parked_hash in &state_change_effects.affected_transactions[rescanned..] {
+                        predicate_index.remove(*parked_hash);
                     }
                     predicate_eval_cutoff_hit = true;
                     break;
@@ -1675,8 +1681,6 @@ where
                         &predicate_context,
                     )
                 };
-                *predicate_eval_duration.get_or_insert(Duration::ZERO) +=
-                    evaluation_start.elapsed();
                 match evaluation {
                     Ok(ValidityPredicateEvaluation::Matched) => {
                         evaluation_counters.increment(ValidityEvaluationOutcome::RescanMatched, 1);
@@ -1710,6 +1714,8 @@ where
                         best_txs.discard_parked(parked_hash);
                     }
                 }
+                *predicate_eval_duration.get_or_insert(Duration::ZERO) +=
+                    evaluation_start.elapsed();
             }
             if predicates_need_rescan {
                 ValidityMetrics::validity_predicate_rescan_duration()
@@ -2802,6 +2808,29 @@ mod tests {
         assert!(resting.member(*gated.hash(), gated.validity_conditions()).is_some());
     }
 
+    /// Waking a carried resting transaction is charged to the predicate budget: with a 1 ns budget
+    /// the wake alone spends it, so the woken transaction is deferred although no predicate was
+    /// evaluated before it.
+    #[test]
+    fn native_builder_charges_resting_wakes_to_the_predicate_budget() {
+        let watched_address = Address::repeat_byte(0x4e);
+        let blocker = ValidityPredicate::Balance {
+            address: watched_address,
+            op: ValidityOperator::Equal,
+            value: U256::ONE,
+        };
+        let gated = pool_transaction_to(0, Address::repeat_byte(0x5f), U256::ZERO)
+            .with_validity_predicates(vec![blocker.clone()]);
+        let trigger = pool_transaction_to(0, watched_address, U256::ONE);
+        let store = resting_store(pool_parent_hash(), &gated, blocker);
+        let mut ctx = pool_payload_context(DENIM_TIMESTAMP);
+        ctx.builder_config.predicate_eval_hard_cutoff = Duration::from_nanos(1);
+
+        let (included, _) = build_carrying_resting_with(ctx, &store, vec![gated, trigger.clone()]);
+
+        assert_eq!(included, [*trigger.hash()]);
+    }
+
     /// Resting transactions carry across blocks, which needs Denim.
     #[test]
     fn native_builder_ignores_the_resting_set_before_denim() {
@@ -2891,9 +2920,10 @@ mod tests {
         );
     }
 
-    /// Builds a gated transaction, a predicate-matching transaction, and a trigger that wakes the
-    /// gated one, with a 1 ns evaluation budget. Returns the trigger hash and the included hashes.
-    fn build_with_exhausted_predicate_budget() -> (TxHash, Vec<TxHash>) {
+    /// Builds a gated transaction, a predicate-matching transaction, and two triggers that each
+    /// change the gated one's watched balance, with a 1 ns evaluation budget. Returns the trigger
+    /// hashes and the included hashes.
+    fn build_with_exhausted_predicate_budget() -> ([TxHash; 2], Vec<TxHash>) {
         let watched_address = Address::repeat_byte(0x44);
         let gated = pool_transaction_to(0, Address::repeat_byte(0x55), U256::ZERO)
             .with_validity_predicates(vec![ValidityPredicate::Balance {
@@ -2907,14 +2937,16 @@ mod tests {
                 value: U256::ONE,
             }]);
         let trigger = pool_transaction_to(0, watched_address, U256::ONE);
-        let funded_senders = [gated.sender(), matching.sender(), trigger.sender()];
-        let trigger_hash = *trigger.hash();
+        let second_trigger = pool_transaction_to(0, watched_address, U256::from(2));
+        let funded_senders =
+            [gated.sender(), matching.sender(), trigger.sender(), second_trigger.sender()];
+        let trigger_hashes = [*trigger.hash(), *second_trigger.hash()];
         let mut ctx = pool_payload_context(DENIM_TIMESTAMP);
         ctx.builder_config.predicate_eval_hard_cutoff = Duration::from_nanos(1);
 
         let BuildOutcomeKind::Freeze(payload) = build_parkable_pool_payload(
             ctx,
-            TestParkableTransactions::new(vec![gated, matching, trigger]),
+            TestParkableTransactions::new(vec![gated, matching, trigger, second_trigger]),
             &funded_senders,
         ) else {
             panic!("Denim payload must freeze")
@@ -2927,13 +2959,13 @@ mod tests {
             .iter()
             .map(|transaction| transaction.tx_hash())
             .collect::<Vec<_>>();
-        (trigger_hash, included_hashes)
+        (trigger_hashes, included_hashes)
     }
 
     #[test]
     fn native_builder_bounds_initial_and_rescan_predicate_evaluation() {
-        let (trigger_hash, included_hashes) = build_with_exhausted_predicate_budget();
-        assert_eq!(included_hashes, vec![trigger_hash]);
+        let (trigger_hashes, included_hashes) = build_with_exhausted_predicate_budget();
+        assert_eq!(included_hashes, trigger_hashes);
     }
 
     #[cfg(feature = "metrics")]
@@ -2945,6 +2977,8 @@ mod tests {
         metrics::with_local_recorder(&recorder, build_with_exhausted_predicate_budget);
 
         let rendered = handle.render();
+        // Both triggers change the gated transaction's balance, but the first drops it from the
+        // index unchecked, so the second does not wake it again.
         for outcome in ["not_satisfied", "budget_exhausted", "rescan_budget_exhausted"] {
             assert!(
                 rendered.contains(&format!(
