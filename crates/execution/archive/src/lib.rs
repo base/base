@@ -28,7 +28,7 @@ pub use source::{BlockSource, LocalAvailability, NodeState, SegmentLoader};
 pub use source::{MockBlockSource, MockNodeState};
 
 mod reader;
-pub use reader::HistoryReader;
+pub use reader::{ArchiveStateSession, HistoryReader};
 
 mod exporter;
 pub use exporter::{ExportPreflight, HistoryExporter};

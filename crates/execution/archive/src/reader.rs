@@ -1,15 +1,44 @@
-//! Read-side archive backend trait.
+//! Read-side archive backend traits.
 
-use std::fmt;
+use std::{fmt, sync::Arc, time::Instant};
 
 use alloy_consensus::Header;
 use alloy_primitives::{Address, B256, Bytes, U256};
 use async_trait::async_trait;
 use base_common_consensus::BaseReceipt;
+use tracing::warn;
 
 use crate::{
-    AccountInfo, ArchiveError, ArchivedBlock, ArchivedLog, BlockBody, HashLookup, LogFilter,
+    AccountInfo, ArchiveError, ArchiveMetrics, ArchivedBlock, ArchivedLog, BlockBody, HashLookup,
+    LogFilter,
 };
+
+/// Pinned historical state session for one EVM execution (such as `eth_call` or `debug_trace*`)
+/// at the end of a specific archived block.
+///
+/// Backends hold any storage-specific request snapshot, prefetch window, and per-execution
+/// memoization behind this trait so the node execution layer stays backend-agnostic.
+#[async_trait]
+pub trait ArchiveStateSession: Send + Sync + fmt::Debug + 'static {
+    /// Reads the account state of `address` at this session's block.
+    async fn account(&self, address: Address) -> Result<Option<AccountInfo>, ArchiveError>;
+
+    /// Reads storage slot `key` of `address` at this session's block.
+    async fn storage(&self, address: Address, key: B256) -> Result<U256, ArchiveError>;
+
+    /// Concludes the session with the execution's `outcome` (checking retention prune races and
+    /// recording backend metrics).
+    async fn conclude(&self, outcome: Result<(), ArchiveError>) -> Result<(), ArchiveError>;
+
+    /// Records metrics when an execution was aborted or dropped before [`Self::conclude`]
+    /// finished (for example on deadline timeout or client disconnect).
+    fn record_aborted(&self, first_failure: Option<&ArchiveError>) {
+        if let Some(ArchiveError::Unavailable { domain, reason }) = first_failure {
+            ArchiveMetrics::faults(domain.name()).increment(1);
+            warn!(domain = domain.name(), reason = %reason, "archive answer rejected");
+        }
+    }
+}
 
 /// Verified historical chain reader implemented by external archive backends (for example
 /// Exoware KV/range storage or an R2/SlateDB object store).
@@ -69,4 +98,13 @@ pub trait HistoryReader: Send + Sync + fmt::Debug + 'static {
 
     /// Reads bytecode of `address` at the end of archived block `block`.
     async fn code_at(&self, address: Address, block: u64) -> Result<Bytes, ArchiveError>;
+
+    /// Opens a pinned [`ArchiveStateSession`] at the end of archived block `number`, verifying
+    /// its canonical header hash equals `hash` before `deadline`.
+    async fn open_state(
+        &self,
+        number: u64,
+        hash: B256,
+        deadline: Instant,
+    ) -> Result<Arc<dyn ArchiveStateSession>, ArchiveError>;
 }

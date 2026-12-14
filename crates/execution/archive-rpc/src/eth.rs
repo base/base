@@ -1716,6 +1716,15 @@ mod tests {
         async fn code_at(&self, _address: Address, _block: u64) -> Result<Bytes, ArchiveError> {
             Ok(Bytes::new())
         }
+
+        async fn open_state(
+            &self,
+            block: u64,
+            _hash: B256,
+            _deadline: std::time::Instant,
+        ) -> Result<Arc<dyn base_archive::ArchiveStateSession>, ArchiveError> {
+            Err(ArchiveError::NotArchived { block, highest: None })
+        }
     }
 
     fn dummy_archived_block() -> (ArchivedBlock, B256) {
