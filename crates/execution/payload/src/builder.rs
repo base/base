@@ -1538,11 +1538,12 @@ where
                                 predicate_index.affected_by_state(&result_and_state.state);
                             predicate_bucket_wakeups += state_change_effects.woken_buckets as u64;
                         }
+                        let mut resting_changed = false;
                         if let Some(resting) = resting {
-                            resting_woken = resting.wake_by_state(&result_and_state.state);
+                            (resting_woken, resting_changed) =
+                                resting.wake_by_state(&result_and_state.state);
                         }
-                        if !state_change_effects.affected_transactions.is_empty()
-                            || !resting_woken.is_empty()
+                        if !state_change_effects.affected_transactions.is_empty() || resting_changed
                         {
                             *predicate_eval_duration.get_or_insert(Duration::ZERO) +=
                                 wake_start.elapsed();
@@ -2827,6 +2828,28 @@ mod tests {
         ctx.builder_config.predicate_eval_hard_cutoff = Duration::from_nanos(1);
 
         let (included, _) = build_carrying_resting_with(ctx, &store, vec![gated, trigger.clone()]);
+
+        assert_eq!(included, [*trigger.hash()]);
+    }
+
+    /// A commit that wakes a carried resting transaction before the iterator reaches it is charged
+    /// to the predicate budget too: with a 1 ns budget the woken transaction is then deferred.
+    #[test]
+    fn native_builder_charges_resting_wakes_of_unheld_members_to_the_predicate_budget() {
+        let watched_address = Address::repeat_byte(0x4f);
+        let blocker = ValidityPredicate::Balance {
+            address: watched_address,
+            op: ValidityOperator::Equal,
+            value: U256::ONE,
+        };
+        let gated = pool_transaction_to(0, Address::repeat_byte(0x60), U256::ZERO)
+            .with_validity_predicates(vec![blocker.clone()]);
+        let trigger = pool_transaction_to(0, watched_address, U256::ONE);
+        let store = resting_store(pool_parent_hash(), &gated, blocker);
+        let mut ctx = pool_payload_context(DENIM_TIMESTAMP);
+        ctx.builder_config.predicate_eval_hard_cutoff = Duration::from_nanos(1);
+
+        let (included, _) = build_carrying_resting_with(ctx, &store, vec![trigger.clone(), gated]);
 
         assert_eq!(included, [*trigger.hash()]);
     }
