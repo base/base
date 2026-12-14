@@ -139,6 +139,9 @@ impl<L2: L2Provider, P: ProofRequesterProvider, T: TxManager> Driver<L2, P, T> {
     #[tracing::instrument(name = "challenger.step", skip_all)]
     pub async fn step(&mut self) -> eyre::Result<()> {
         self.proof_manager.poll_pending_proofs(&self.submitter).await;
+        if self.cancel.is_cancelled() {
+            return Ok(());
+        }
 
         let scan_result = match self.scanner.scan().await {
             Ok(candidates) => {
@@ -166,6 +169,9 @@ impl<L2: L2Provider, P: ProofRequesterProvider, T: TxManager> Driver<L2, P, T> {
                 };
 
                 for candidate in candidates {
+                    if self.cancel.is_cancelled() {
+                        return Ok(());
+                    }
                     let index = candidate.index;
                     if let Err(e) = self.process_candidate(candidate, finalized_l2_block).await {
                         warn!(error = %e, game_index = index, "failed to process candidate");

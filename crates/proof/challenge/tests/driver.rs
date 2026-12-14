@@ -1462,14 +1462,15 @@ async fn test_step_polls_anchor_updater_even_when_scan_fails() {
 }
 
 #[tokio::test]
-async fn test_step_skips_anchor_updater_when_cancelled() {
+async fn test_step_skips_scan_and_anchor_updater_when_cancelled() {
     let cancel = CancellationToken::new();
     cancel.cancel();
-    let (mut driver, tx_manager, _, _) = anchor_updater_test_driver(false, cancel);
+    // `fail_game_count = true` ensures `step()` fails if it still calls `scanner.scan()`.
+    let (mut driver, tx_manager, _, _) = anchor_updater_test_driver(true, cancel);
 
     driver.step().await.unwrap();
     assert!(
         tx_manager.recorded_calls().is_empty(),
-        "AnchorUpdater::poll() must not send transactions once shutdown is cancelled",
+        "step() must skip scanning and anchor updates once shutdown is cancelled",
     );
 }
