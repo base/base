@@ -97,12 +97,9 @@ where
         self.spawn_with_state_at_block(state_at, move |this, db| {
             let _permit = permit;
             let state_provider = db.database.0.0;
-            let mut db = State::builder()
-                .with_database(StateProviderDatabase::new(
-                    (&state_provider).into_evm_state_provider(),
-                ))
-                .with_bundle_update()
-                .build();
+            let mut db = this.simulate_db(StateProviderDatabase::new(
+                (&state_provider).into_evm_state_provider(),
+            ));
             let mut parent = parent;
 
             let chain_spec = this.provider().chain_spec();
@@ -304,6 +301,19 @@ where
     N: RpcNodeCore<Provider: ChainSpecProvider<ChainSpec = BaseChainSpec>>,
     Rpc: RpcConvert<Primitives = N::Primitives>,
 {
+    /// Builds the database shared by every block of one `eth_simulateV1` request.
+    ///
+    /// The cumulative change set is only kept when simulated blocks compute state roots. Without
+    /// them, nothing reads it, and the withdrawals root would rehash every earlier block's storage
+    /// writes in each block only to discard the result. Writes stay visible to later blocks
+    /// through the state cache either way.
+    pub fn simulate_db<DB: Database>(&self, database: DB) -> State<DB> {
+        State::builder()
+            .with_database(database)
+            .with_bundle_update_if(self.inner.eth_api.compute_state_root_for_eth_simulate())
+            .build()
+    }
+
     /// Layers `forecast`'s `BaseTime` state beneath `overrides`.
     pub fn forecast_overrides<DB: Database>(
         &self,
@@ -558,6 +568,12 @@ mod tests {
     use reth_rpc_convert::RpcConverter;
     use reth_rpc_eth_api::node::RpcNodeCoreAdapter;
     use reth_transaction_pool::noop::NoopTransactionPool;
+    use revm::{
+        DatabaseCommit,
+        database::{EmptyDB, states::bundle_state::BundleRetention},
+        primitives::{Address, AddressMap},
+        state::{Account, AccountInfo, EvmStorageSlot, TransactionId},
+    };
 
     use super::*;
     use crate::{
@@ -583,6 +599,11 @@ mod tests {
 
     /// Builds an API with no stored headers to distinguish validation from state loading.
     fn test_api() -> BaseEthApi<TestNode, TestRpcConvert> {
+        test_api_with_state_roots(false)
+    }
+
+    /// Builds [`test_api`] with `eth_simulateV1` state roots enabled or disabled.
+    fn test_api_with_state_roots(enabled: bool) -> BaseEthApi<TestNode, TestRpcConvert> {
         let provider =
             MockEthProvider::<BasePrimitives>::new().with_chain_spec(BaseChainSpec::mainnet());
         let base_time = BaseTimeCache::default();
@@ -596,6 +617,7 @@ mod tests {
             BaseEvmConfig::base(Arc::new(BaseChainSpec::mainnet())),
         )
         .with_rpc_converter(converter)
+        .compute_state_root_for_eth_simulate(enabled)
         .build_inner();
         BaseEthApi::new(inner, None, U256::ZERO, base_time)
     }
@@ -803,5 +825,43 @@ mod tests {
             .collect();
 
         assert_eq!(timestamps, vec![100, 100, 100, 100]);
+    }
+
+    /// Commits a write of `value` to `slot` of `address`, then closes the simulated block.
+    fn write_and_end_block(db: &mut State<EmptyDB>, address: Address, slot: U256, value: U256) {
+        db.load_cache_account(address).unwrap();
+        // A nonce keeps the touched account non-empty, so it is not cleared as empty.
+        let mut changed = Account::from(AccountInfo { nonce: 1, ..Default::default() });
+        changed.mark_touch();
+        changed
+            .storage
+            .insert(slot, EvmStorageSlot::new_changed(U256::ZERO, value, TransactionId::ZERO));
+        db.commit(AddressMap::from_iter([(address, changed)]));
+        db.merge_transitions(BundleRetention::Reverts);
+    }
+
+    #[test]
+    fn simulate_db_skips_change_set_without_state_roots() {
+        let mut db = test_api().simulate_db(EmptyDB::default());
+        let address = Address::repeat_byte(0x42);
+        write_and_end_block(&mut db, address, U256::from(1), U256::from(0x2a));
+        write_and_end_block(&mut db, address, U256::from(2), U256::from(0x2b));
+
+        assert!(db.bundle_state.state.is_empty(), "no change set accumulates across blocks");
+        assert_eq!(db.storage(address, U256::from(1)).unwrap(), U256::from(0x2a));
+        assert_eq!(db.storage(address, U256::from(2)).unwrap(), U256::from(0x2b));
+    }
+
+    #[test]
+    fn simulate_db_keeps_change_set_with_state_roots() {
+        let mut db = test_api_with_state_roots(true).simulate_db(EmptyDB::default());
+        let address = Address::repeat_byte(0x42);
+        write_and_end_block(&mut db, address, U256::from(1), U256::from(0x2a));
+        write_and_end_block(&mut db, address, U256::from(2), U256::from(0x2b));
+
+        let storage =
+            &db.bundle_state.account(&address).expect("change set holds the account").storage;
+        assert_eq!(storage[&U256::from(1)].present_value, U256::from(0x2a));
+        assert_eq!(storage[&U256::from(2)].present_value, U256::from(0x2b));
     }
 }

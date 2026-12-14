@@ -179,3 +179,39 @@ async fn simulation_da_footprint_scales_with_calldata() -> eyre::Result<()> {
     assert!(large > small, "large calldata blobGasUsed {large} must exceed {small}");
     Ok(())
 }
+
+/// A storage write in one simulated block is read back, with no new override, by a later block
+/// after filled-in empty blocks, with and without transfer tracing.
+#[tokio::test]
+async fn simulation_keeps_storage_writes_across_blocks() -> eyre::Result<()> {
+    let harness = TestHarness::builder()
+        .with_chain_spec(Arc::new(BaseChainSpec::from_genesis(build_test_genesis())))
+        .build()
+        .await?;
+    let client = harness.rpc_client()?;
+    let passer = Predeploys::L2_TO_L1_MESSAGE_PASSER;
+    // Empty calldata stores `0x2a` in slot 0; any other calldata returns slot 0.
+    let code = "0x361560105760005460005260206000f35b602a60005500";
+    let call =
+        |input: &str| json!({ "from": Account::Alice.address(), "to": passer, "input": input });
+    for trace_transfers in [false, true] {
+        let response: Value = client
+            .request(
+                "eth_simulateV1",
+                json!([{
+                    "traceTransfers": trace_transfers,
+                    "blockStateCalls": [
+                        { "stateOverrides": { (passer.to_string()): { "code": code } },
+                          "calls": [call("0x")] },
+                        { "blockOverrides": { "number": "0x5" }, "calls": [call("0x01")] }
+                    ]
+                }, "latest"]),
+            )
+            .await?;
+        let blocks = response.as_array().unwrap();
+        assert_eq!(blocks.len(), 5, "blocks 2 to 4 must be filled in");
+        assert_eq!(blocks[0]["calls"][0]["status"], "0x1", "the write must succeed");
+        assert_eq!(blocks[4]["calls"][0]["returnData"], format!("0x{:064x}", 0x2a));
+    }
+    Ok(())
+}
