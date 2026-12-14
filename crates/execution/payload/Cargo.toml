@@ -57,7 +57,6 @@ base-common-rpc-types-engine = { workspace = true, features = ["serde", "reth"] 
 # misc
 serde.workspace = true
 tracing.workspace = true
-parking_lot.workspace = true
 thiserror.workspace = true
 serde_json.workspace = true
 derive_more.workspace = true
@@ -108,14 +107,6 @@ harness = false
 
 [[bench]]
 name = "rejection_cache"
-harness = false
-
-[[bench]]
-name = "resting_carry"
-harness = false
-
-[[bench]]
-name = "native_resting_sweep"
 harness = false
 
 [features]

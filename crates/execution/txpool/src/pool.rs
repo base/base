@@ -39,11 +39,11 @@ use tokio::{
 use tracing::{debug, warn};
 
 use crate::{
-    Admission, BasePooledTx, BaseTransactionValidator, BestTransactionsHold, DormancyBuild,
-    DormancyWake, FeeCaps, GuardLimits, GuardMetrics, InvalidationCause, InvalidationKey,
-    LimitRejection, MempoolGuard, ParkableBestTransactions, ParkableTransactionPool,
-    ParkedBestTransactions, PoolStore, StateDiffInvalidation, UnixMillis, ValidityDormancyMode,
-    ValidityPoolFullReason, ValidityPoolLimits, ValidityPoolMetrics, WokenLane,
+    Admission, BasePooledTx, BaseTransactionValidator, DormancyBuild, DormancyWake, FeeCaps,
+    GuardLimits, GuardMetrics, InvalidationCause, InvalidationKey, LimitRejection, MempoolGuard,
+    ParkableBestTransactions, ParkableTransactionPool, ParkedBestTransactions, PoolStore,
+    StateDiffInvalidation, UnixMillis, ValidityPoolFullReason, ValidityPoolLimits,
+    ValidityPoolMetrics, WokenLane,
     best::{BridgedDescendants, MergeBestTransactions},
     two_d_nonce_pool::{
         Bid, InsertOutcome, LaneCursor, LaneId, LaneUpdate, SidecarLimits, TwoDNoncePool,
@@ -191,8 +191,6 @@ pub struct BaseTransactionPool<
     /// Guard records the rolling reconcile sweep has yet to check, refilled
     /// from the guard once drained.
     reconcile_backlog: Arc<Mutex<Vec<TxHash>>>,
-    /// Whether builds may own the validity pool's dormancy index.
-    dormancy: ValidityDormancyMode,
 }
 
 impl<Client, S, Evm, T, O> fmt::Debug for BaseTransactionPool<Client, S, Evm, T, O>
@@ -228,7 +226,6 @@ where
             block_expiry: Arc::clone(&self.block_expiry),
             protocol_admission_lock: Arc::clone(&self.protocol_admission_lock),
             reconcile_backlog: Arc::clone(&self.reconcile_backlog),
-            dormancy: self.dormancy,
         }
     }
 }
@@ -277,7 +274,6 @@ where
             block_expiry: Arc::new(RwLock::new(crate::BlockExpiryIndex::new())),
             protocol_admission_lock: Arc::new(Mutex::new(B256Set::default())),
             reconcile_backlog: Arc::default(),
-            dormancy: ValidityDormancyMode::default(),
         };
         pool.sync_base_fee();
         pool
@@ -310,15 +306,6 @@ where
     pub fn with_validity_pool_limits(self, limits: ValidityPoolLimits) -> Self {
         *self.validity.pool.write() = Self::validity_pool(self.protocol_pool.config(), limits);
         self.sync_base_fee();
-        self
-    }
-
-    /// Sets whether builds may own the validity pool's dormancy index; with
-    /// [`ValidityDormancyMode::Resting`] [`ParkableTransactionPool::begin_dormancy_build`]
-    /// never hands one out. Call before sharing the pool.
-    #[must_use]
-    pub const fn with_validity_dormancy(mut self, mode: ValidityDormancyMode) -> Self {
-        self.dormancy = mode;
         self
     }
 
@@ -2644,7 +2631,6 @@ where
     fn best_transactions_with_attributes_and_parking(
         &self,
         attributes: BestTransactionsAttributes,
-        hold: Option<Box<dyn BestTransactionsHold<Self::Transaction>>>,
         dormancy: Option<&DormancyBuild>,
     ) -> Box<dyn ParkableBestTransactions<Self::Transaction>> {
         let base_fee = attributes.basefee;
@@ -2659,7 +2645,6 @@ where
         });
         Box::new(
             ParkedBestTransactions::new(merged, self.ordering.clone(), base_fee)
-                .with_hold(hold)
                 .with_dormancy_wake(wake),
         )
     }
@@ -2670,9 +2655,6 @@ where
         block_number: u64,
         pre_selection: Option<&TransitionState>,
     ) -> Option<DormancyBuild> {
-        if self.dormancy != ValidityDormancyMode::Pool {
-            return None;
-        }
         let build = self.validity.pool.write().begin_build(parent, block_number, pre_selection)?;
         let pool = Arc::clone(&self.validity.pool);
         Some(DormancyBuild::new(build, move |sealed| match sealed {
@@ -2814,12 +2796,10 @@ where
         }
         self.protocol_pool.on_canonical_state_change(update);
         self.sync_base_fee();
-        if self.dormancy == ValidityDormancyMode::Pool {
-            self.validity
-                .pool
-                .write()
-                .observe_canonical(BlockNumHash::new(block_number, block_hash), reorg);
-        }
+        self.validity
+            .pool
+            .write()
+            .observe_canonical(BlockNumHash::new(block_number, block_hash), reorg);
         // `protocol_pool.on_canonical_state_change` has already advanced the
         // validator's head clock to this block.
         let now_ms = self.validator().validator().block_timestamp_ms();
@@ -7008,17 +6988,6 @@ mod tests {
         ChangedAccount { address, nonce, balance: U256::from(1_000_000_000_000_000_000u64) }
     }
 
-    /// Holds one transaction, as a build's resting set holds an unsatisfied validity head.
-    struct HoldOne(TxHash);
-
-    impl BestTransactionsHold<BasePooledTransaction> for HoldOne {
-        fn hold(&mut self, transaction: &ValidPoolTransaction<BasePooledTransaction>) -> bool {
-            *transaction.hash() == self.0
-        }
-
-        fn record_duration(&mut self, _duration: Duration) {}
-    }
-
     /// A held validity head buffers only its direct standard successor: the merge drops the rest
     /// of the queued run instead of handing every member to the parking iterator. The sender's
     /// other nonce channels are separate lanes and are still yielded.
@@ -7035,11 +7004,10 @@ mod tests {
         assert!(is_queued(&pool, standard1) && is_queued(&pool, standard2));
 
         let attributes = BestTransactionsAttributes::new(0, None);
-        let mut best = pool.best_transactions_with_attributes_and_parking(
-            attributes,
-            Some(Box::new(HoldOne(validity0))),
-            None,
-        );
+        let mut best = pool.best_transactions_with_attributes_and_parking(attributes, None);
+        let head = best.next().unwrap();
+        assert_eq!(*head.hash(), validity0);
+        best.park(&head);
         let commit_all = |best: &mut Box<dyn ParkableBestTransactions<BasePooledTransaction>>| {
             let mut yielded = Vec::new();
             while let Some(transaction) = best.next() {
@@ -8634,7 +8602,7 @@ mod tests {
         ]);
         let attributes = BestTransactionsAttributes::new(0, None);
 
-        let mut build = pool.best_transactions_with_attributes_and_parking(attributes, None, None);
+        let mut build = pool.best_transactions_with_attributes_and_parking(attributes, None);
         let late = [
             add(&pool, signed_1559_with_fees(&signers[3], 0, 1_000, 900)).await,
             add(
@@ -8656,7 +8624,7 @@ mod tests {
         assert_eq!(yielded, resting, "mid-build arrivals must not join the build");
 
         let next: HashSet<_> = pool
-            .best_transactions_with_attributes_and_parking(attributes, None, None)
+            .best_transactions_with_attributes_and_parking(attributes, None)
             .map(|transaction| *transaction.hash())
             .collect();
         assert_eq!(next, resting.into_iter().chain(late).collect(), "the next build takes them");
@@ -9306,13 +9274,6 @@ mod tests {
             )
         }
 
-        /// An integration pool run with `--rollup.validity-dormancy pool`.
-        fn pool_dormancy_pool()
-        -> (IntegrationPool, MockEthProvider<BasePrimitives, Arc<BaseChainSpec>>) {
-            let (pool, client) = build_integration_pool();
-            (pool.with_validity_dormancy(ValidityDormancyMode::Pool), client)
-        }
-
         /// The hash this node gives block `number`.
         fn block_hash(number: u64) -> B256 {
             B256::from(U256::from(number))
@@ -9341,7 +9302,6 @@ mod tests {
         ) -> Box<dyn ParkableBestTransactions<BasePooledTransaction>> {
             pool.best_transactions_with_attributes_and_parking(
                 BestTransactionsAttributes::new(0, None),
-                None,
                 Some(build),
             )
         }
@@ -9373,21 +9333,12 @@ mod tests {
             EvmState::from_iter([(CONTRACT, account)])
         }
 
-        /// Under the default `--rollup.validity-dormancy resting` no build owns the index, so
-        /// the native builder carries its resting set and every snapshot is the full one.
-        #[test]
-        fn the_resting_mode_never_hands_out_the_index() {
-            let (pool, _client) = build_integration_pool();
-            let no_writes = TransitionState::default();
-            assert!(pool.begin_dormancy_build(block_hash(0), 1, Some(&no_writes)).is_none());
-        }
-
         #[rstest]
         #[case::lane_root(false)]
         #[case::nonce_free(true)]
         #[tokio::test]
         async fn a_sealed_park_is_left_out_only_by_the_next_owning_build(#[case] nonce_free: bool) {
-            let (pool, client) = pool_dormancy_pool();
+            let (pool, client) = build_integration_pool();
             let signer = funded_signer(&client);
             let transaction = if nonce_free {
                 signed_nonce_free_tx(&signer, INTEGRATION_POOL_NOW_MS + 5_000, 1_000)
@@ -9400,6 +9351,18 @@ mod tests {
             let build = begin(&pool, 2);
             assert!(!offered(&pool, &build).contains(&parked));
             assert!(best_hashes(&pool).contains(&parked), "other snapshots offer it");
+
+            let concurrent =
+                pool.begin_dormancy_build(block_hash(1), 2, Some(&TransitionState::default()));
+            assert!(concurrent.is_none());
+            let mut best = pool.best_transactions_with_attributes_and_parking(
+                BestTransactionsAttributes::new(0, None),
+                concurrent.as_ref(),
+            );
+            assert!(
+                commit_all(&mut best).contains(&parked),
+                "a concurrent build evaluates the full snapshot"
+            );
         }
 
         #[rstest]
@@ -9457,7 +9420,7 @@ mod tests {
 
         #[tokio::test]
         async fn a_commit_wakes_a_dormant_transaction_into_the_running_build() {
-            let (pool, client) = pool_dormancy_pool();
+            let (pool, client) = build_integration_pool();
             let signer = funded_signer(&client);
             let nonce_free = signed_nonce_free_tx(&signer, INTEGRATION_POOL_NOW_MS + 5_000, 1_000);
             let parked = add(&pool, gated(nonce_free, slot_is_one())).await;
@@ -9475,7 +9438,7 @@ mod tests {
         /// behind it out of the snapshot; woken, it is offered with them in nonce order.
         #[tokio::test]
         async fn lane_successors_wait_behind_a_dormant_root() {
-            let (pool, client) = pool_dormancy_pool();
+            let (pool, client) = build_integration_pool();
             let signer = funded_signer(&client);
             let root = add(&pool, gated(signed_1559(&signer, 0), slot_is_one())).await;
             let tail = add(&pool, validity_1559(&signer, 1, 1_000)).await;
@@ -9530,7 +9493,7 @@ mod tests {
         #[case::bridged_standard(false)]
         #[tokio::test]
         async fn a_woken_lane_offers_what_arrived_after_the_snapshot(#[case] validity: bool) {
-            let (pool, client) = pool_dormancy_pool();
+            let (pool, client) = build_integration_pool();
             let signer = funded_signer(&client);
             let root = add(&pool, gated(signed_1559(&signer, 0), slot_is_one())).await;
             seal(&pool, 1, &[(root, slot_is_one())]);
@@ -9551,7 +9514,7 @@ mod tests {
         #[case::canonical_block_off_the_tip(PoolUpdateKind::Commit)]
         #[tokio::test]
         async fn a_discard_mid_build_keeps_the_running_builds_wakes(#[case] kind: PoolUpdateKind) {
-            let (pool, client) = pool_dormancy_pool();
+            let (pool, client) = build_integration_pool();
             let later = ValidityPredicate::BlockNumber {
                 op: ValidityOperator::GreaterThanOrEqual,
                 value: U256::from(100),
@@ -9577,7 +9540,7 @@ mod tests {
 
         #[tokio::test]
         async fn a_reorg_onto_the_tip_keeps_the_index() {
-            let (pool, client) = pool_dormancy_pool();
+            let (pool, client) = build_integration_pool();
             let signer = funded_signer(&client);
             let parked = add(&pool, gated(signed_1559(&signer, 0), slot_is_one())).await;
             let tip = canonical_update(&pool, 1, Vec::new(), Vec::new(), PoolUpdateKind::Commit);
@@ -9606,7 +9569,7 @@ mod tests {
         #[case::reorg(Discard::Reorg)]
         #[tokio::test]
         async fn leaving_the_tip_wakes_every_dormant_transaction(#[case] discard: Discard) {
-            let (pool, client) = pool_dormancy_pool();
+            let (pool, client) = build_integration_pool();
             let signer = funded_signer(&client);
             let parked = add(&pool, gated(signed_1559(&signer, 0), slot_is_one())).await;
             seal(&pool, 1, &[(parked, slot_is_one())]);
@@ -9658,7 +9621,7 @@ mod tests {
             #[case] number: u64,
             #[case] pre_selection: TransitionState,
         ) {
-            let (pool, client) = pool_dormancy_pool();
+            let (pool, client) = build_integration_pool();
             let signer = funded_signer(&client);
             let parked = add(&pool, gated(signed_1559(&signer, 0), blocker.clone())).await;
             seal(&pool, 1, &[(parked, blocker)]);
@@ -9675,7 +9638,7 @@ mod tests {
 
         #[tokio::test]
         async fn a_removed_dormant_transaction_leaves_the_index() {
-            let (pool, client) = pool_dormancy_pool();
+            let (pool, client) = build_integration_pool();
             let signer = funded_signer(&client);
             let transaction = gated(signed_1559(&signer, 0), slot_is_one());
             let parked = add(&pool, transaction.clone()).await;

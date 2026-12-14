@@ -2,13 +2,11 @@
 //! snapshot benchmark collects.
 //!
 //! Runs the load tester's validity path (`base_sendRawTransactionValidity` with slot-parity and
-//! offset `block_number` predicates) against a fresh devnet whose builder enforces resting
-//! predicates, then scrapes the builder's Prometheus endpoint the way `base-bench snapshot` does
-//! and checks that the flattened keys the benchmark allowlists are present with the expected shape.
+//! offset `block_number` predicates) against a fresh devnet, then scrapes the builder's
+//! Prometheus endpoint the way `base-bench snapshot` does. Check that the allowlisted keys
+//! are present with the expected shape.
 //!
-//! The devnet activates Denim at genesis: the native builder only parks resting transactions
-//! while one-shot payload building is active, which is a Denim feature, so a pre-Denim devnet
-//! would never populate the resting series.
+//! Denim is active at genesis so native builds use the validity pool's dormancy index.
 
 use std::time::Duration;
 
@@ -26,18 +24,15 @@ use tokio_util::task::AbortOnDropHandle;
 /// How often the mutator flips the `DoubleCounter` slot the workload's parity predicate reads.
 ///
 /// Short enough that a parked sender's in-flight transactions are released again within the run;
-/// long enough that they first rest across several of the devnet's 200 ms builds, which is what
-/// the parked and carried series count.
+/// long enough to keep them dormant across several of the devnet's 200 ms builds.
 const MUTATOR_INTERVAL: Duration = Duration::from_millis(1000);
 
 /// Mirrors the `validity-resting` benchmark workload (transactions gated on the parity of a
 /// mutator-flipped `DoubleCounter` slot, so each sender alternates between matching and resting,
 /// and expires a minute after it was prepared) with an always-true balance predicate in front, so
 /// account reads are exercised too. Scaled down for a devnet; the measured transactions stay
-/// plain transfers because the resting series depend on predicate evaluation, not the payload.
-///
-/// The workload adds the `>=` block-number rest window the real workload does not have, so the
-/// scaled-down run also drives the block-number carry-release reason the visualizer allowlists.
+/// plain transfers because the series depend on predicate evaluation, not the payload.
+/// A block-number lower bound also exercises waking dormant transactions by height.
 ///
 /// The block time must match the devnet the stack builds: activating Denim at genesis puts the
 /// chain on its 200 ms cadence, and the load runner's block watcher paces its confirmation scans
@@ -161,11 +156,7 @@ async fn validity_resting_workload_populates_benchmark_series() -> Result<()> {
     let totals = snapshot.delta(&PrometheusSnapshot::default());
     let validity_keys: Vec<_> = totals
         .iter()
-        .filter(|(key, _)| {
-            key.contains("validity")
-                || key.contains("resting_predicate")
-                || key.contains("predicate_")
-        })
+        .filter(|(key, _)| key.contains("validity") || key.contains("predicate_"))
         .collect();
     println!("validity-related builder series after the run:");
     for (key, value) in &validity_keys {
@@ -174,14 +165,8 @@ async fn validity_resting_workload_populates_benchmark_series() -> Result<()> {
 
     // Series that this workload must drive, each allowlisted for the benchmark visualizer.
     let positive = [
-        // Resting: a sender whose parity bit does not match the mutator-flipped slot is unsatisfied
-        // on first evaluation and parked by the enforcing iterator, carried into later builds where
-        // the pool iterator holds it at the source until the next flip releases it by state, then
-        // matched. A transaction still inside its block-number rest window is instead released at
-        // the next block start, driving the block-number carry-release reason.
+        // Gated transactions fail initially and match after the height or watched slot changes.
         "reth_base_builder_validity_predicate_evaluations_total_outcome_not_satisfied",
-        "reth_base_builder_resting_predicate_parked_total",
-        "reth_base_builder_resting_predicate_carry_released_total_reason_block_number",
         "reth_base_builder_validity_predicate_evaluations_total_outcome_matched",
         // Evaluation volume, pool admission and inclusion.
         "reth_base_builder_validity_predicate_candidates_evaluated_per_build_avg",
@@ -201,7 +186,8 @@ async fn validity_resting_workload_populates_benchmark_series() -> Result<()> {
         "reth_base_builder_predicate_accounts_loaded_unique_avg",
         "reth_base_builder_predicate_slots_loaded_total_avg",
         "reth_base_builder_predicate_slots_loaded_unique_avg",
-        "reth_base_builder_resting_predicate_carried_avg",
+        // The gauge can be zero if all dormant transactions woke before the final scrape.
+        "reth_txpool_validity_dormant_transactions",
         "reth_base_builder_predicate_buckets_avg",
         "reth_base_builder_predicate_bucket_max_depth_avg",
     ];

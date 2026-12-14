@@ -61,7 +61,7 @@ pub use predicate_index::{
 };
 
 mod dormancy;
-pub use dormancy::{BuildParks, DormancyBuild, ValidityDormancyMode};
+pub use dormancy::{BuildParks, DormancyBuild};
 
 mod block_expiry;
 pub use block_expiry::BlockExpiryIndex;
@@ -80,9 +80,8 @@ pub use ordering::{
 
 mod parking;
 pub use parking::{
-    BestTransactionLane, BestTransactionLaneState, BestTransactionsHold, DormancyWake,
-    HOLD_INTERRUPT_INTERVAL, ParkableBestTransactions, ParkableTransactionPool,
-    ParkedBestTransactions, WokenLane,
+    BestTransactionLane, BestTransactionLaneState, DormancyWake, ParkableBestTransactions,
+    ParkableTransactionPool, ParkedBestTransactions, WokenLane,
 };
 
 mod pool;

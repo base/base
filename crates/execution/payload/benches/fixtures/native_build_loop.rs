@@ -14,11 +14,11 @@ use base_execution_chainspec::{BaseChainSpec, BaseChainSpecBuilder};
 use base_execution_evm::BaseEvmConfig;
 use base_execution_payload_builder::{
     BasePayloadBuilderAttributes, ParkableBestPayloadTransactions, REJECTION_CACHE_MAX_CAPACITY,
-    REJECTION_CACHE_TTL, RejectionCache, SharedRestingPredicates, builder::BasePayloadBuilderCtx,
-    config::BaseBuilderConfig, payload::EthPayloadBuilderAttributes,
+    REJECTION_CACHE_TTL, RejectionCache, builder::BasePayloadBuilderCtx, config::BaseBuilderConfig,
+    payload::EthPayloadBuilderAttributes,
 };
 use base_execution_txpool::{
-    BaseOrdering, BasePooledTransaction, ParkedBestTransactions, ValidityOperator,
+    BaseOrdering, BasePooledTransaction, DormancyBuild, ParkedBestTransactions, ValidityOperator,
     ValidityPredicate,
 };
 use reth_basic_payload_builder::PayloadConfig;
@@ -31,7 +31,13 @@ use reth_transaction_pool::{
 use revm::{database::InMemoryDB, state::AccountInfo};
 
 type Ordering = BaseOrdering<BasePooledTransaction>;
-pub(crate) type Pool = PendingPool<Ordering>;
+/// This pending pool has no validity index. Model its two snapshots explicitly: nothing
+/// writes a watched balance, so every sealed park stays dormant after the first block.
+pub(crate) struct Pool {
+    full: PendingPool<Ordering>,
+    active: PendingPool<Ordering>,
+    expected_parks: usize,
+}
 pub(crate) type Ctx = BasePayloadBuilderCtx<BaseEvmConfig, BaseChainSpec>;
 
 const CHAIN_ID: u64 = 8_453;
@@ -93,7 +99,8 @@ fn transaction(
 /// A pool of `resting` never-satisfied validity transactions, each watching its own balance, plus
 /// one block of filler, and the parent state that funds every sender.
 pub(crate) fn resting_pool(resting: usize) -> (Pool, InMemoryDB) {
-    let mut pool = PendingPool::new(Ordering::coinbase_tip());
+    let mut full = PendingPool::new(Ordering::coinbase_tip());
+    let mut active = PendingPool::new(Ordering::coinbase_tip());
     let mut db = InMemoryDB::default();
     for sender_index in 0..resting + FILLER_PER_BLOCK {
         let (priority_fee, predicates) = if sender_index < resting {
@@ -108,25 +115,33 @@ pub(crate) fn resting_pool(resting: usize) -> (Pool, InMemoryDB) {
         } else {
             (1, Vec::new())
         };
-        pool.add_transaction(transaction(sender_index, priority_fee, predicates), 0);
+        let tx = transaction(sender_index, priority_fee, predicates);
+        if sender_index >= resting {
+            active.add_transaction(Arc::clone(&tx), 0);
+        }
+        full.add_transaction(tx, 0);
         db.insert_account_info(
             address(SENDER_OFFSET + sender_index),
             AccountInfo { balance: U256::from(u128::MAX), ..Default::default() },
         );
     }
-    (pool, db)
+    (Pool { full, active, expected_parks: resting }, db)
 }
 
-/// A parkable iterator over `pool` whose hold, when given, parks resting members at the source as
-/// the production pool iterator does.
-pub(crate) fn parkable(
-    pool: &Pool,
-    resting: Option<&SharedRestingPredicates>,
-) -> ParkableBestPayloadTransactions<BasePooledTransaction> {
-    ParkableBestPayloadTransactions::new(Box::new(
-        ParkedBestTransactions::new(pool.best(), Ordering::coinbase_tip(), 0)
-            .with_hold(resting.map(SharedRestingPredicates::iterator_hold)),
-    ))
+impl Pool {
+    pub(crate) fn begin(
+        &self,
+        block: u64,
+    ) -> (ParkableBestPayloadTransactions<BasePooledTransaction>, DormancyBuild) {
+        let (snapshot, expected) =
+            if block == 1 { (&self.full, self.expected_parks) } else { (&self.active, 0) };
+        let build = DormancyBuild::new(block, move |sealed| {
+            let (_, parks) = sealed.expect("benchmark block must seal");
+            assert_eq!(parks.len(), expected, "unexpected number of newly dormant transactions");
+        });
+        let best = ParkedBestTransactions::new(snapshot.best(), Ordering::coinbase_tip(), 0);
+        (ParkableBestPayloadTransactions::new(Box::new(best)), build)
+    }
 }
 
 /// A rejection cache with the builder's default sizing, holding `rejected` hashes of transactions

@@ -67,7 +67,6 @@ where
                 evm_config,
                 builder_config.payload_builder_config(),
             )
-            .with_task_executor(ctx.task_executor().clone())
             .with_payload_ready(self.payload_ready);
 
         let payload_config = ctx.config().builder.clone();

@@ -192,28 +192,6 @@ impl<T> ParkedPredicateIndex<T> {
         self.transactions.get(&transaction_hash).map(|entry| &entry.transaction)
     }
 
-    /// Returns the predicate an indexed transaction is parked under.
-    pub fn predicate(&self, transaction_hash: TxHash) -> Option<&ValidityPredicate> {
-        self.transactions.get(&transaction_hash).map(|entry| &entry.predicate)
-    }
-
-    /// Returns an indexed transaction and the predicate it is parked under, with one lookup.
-    pub fn entry(&self, transaction_hash: TxHash) -> Option<(&T, &ValidityPredicate)> {
-        self.transactions.get(&transaction_hash).map(|entry| (&entry.transaction, &entry.predicate))
-    }
-
-    /// Returns a mutable indexed parked transaction.
-    pub fn transaction_mut(&mut self, transaction_hash: TxHash) -> Option<&mut T> {
-        self.transactions.get_mut(&transaction_hash).map(|entry| &mut entry.transaction)
-    }
-
-    /// Returns a mutable indexed transaction and the predicate it is parked under, with one lookup.
-    pub fn entry_mut(&mut self, transaction_hash: TxHash) -> Option<(&mut T, &ValidityPredicate)> {
-        self.transactions
-            .get_mut(&transaction_hash)
-            .map(|entry| (&mut entry.transaction, &entry.predicate))
-    }
-
     /// Returns each indexed transaction's hash with the predicate it is parked under.
     pub fn parked(&self) -> impl Iterator<Item = (TxHash, &ValidityPredicate)> + '_ {
         self.transactions.iter().map(|(hash, entry)| (*hash, &entry.predicate))
@@ -308,29 +286,6 @@ impl<T> ParkedPredicateIndex<T> {
     /// Returns the number of indexed transactions.
     pub fn len(&self) -> usize {
         self.transactions.len()
-    }
-
-    /// Returns the transactions parked under `blocker`.
-    pub fn transactions_blocked_by(&self, blocker: ValidityPredicateKey) -> Vec<TxHash> {
-        let mut hashes = Vec::new();
-        if let Some(bucket) = self.blockers.get(&blocker) {
-            bucket.extend_all(&mut hashes);
-        }
-        hashes
-    }
-
-    /// Removes every entry for which `keep` returns `false` and returns how many were removed.
-    pub fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) -> usize {
-        let removed = self
-            .transactions
-            .iter()
-            .filter(|(_, entry)| !keep(&entry.transaction))
-            .map(|(hash, _)| *hash)
-            .collect::<Vec<_>>();
-        for hash in &removed {
-            self.remove(*hash);
-        }
-        removed.len()
     }
 
     /// Returns the number of distinct index buckets and the depth of the deepest one.
@@ -1426,7 +1381,8 @@ mod tests {
         index.remove(B256::with_last_byte(0));
         assert!(index.reindex(B256::with_last_byte(2), balance(other, ValidityOperator::Equal, 1)));
         assert_eq!(destroy(&index), hashes(&[1]));
-        index.retain(|_| false);
+        index.remove(B256::with_last_byte(1));
+        index.remove(B256::with_last_byte(3));
         assert!(index.storage_slots.is_empty());
     }
 

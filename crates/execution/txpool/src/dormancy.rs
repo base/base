@@ -2,7 +2,7 @@
 //! snapshot of the build that owns its dormancy index, until a write or a block height can satisfy
 //! them.
 
-use std::{collections::BTreeMap, fmt, str::FromStr};
+use std::collections::BTreeMap;
 
 use alloy_eips::BlockNumHash;
 use alloy_primitives::{
@@ -12,37 +12,6 @@ use alloy_primitives::{
 use revm::{database::TransitionState, state::EvmState};
 
 use crate::{ParkedPredicateIndex, ValidityOperator, ValidityPredicate, two_d_nonce_pool::LaneId};
-
-/// Where the native builder keeps the validity transactions it parked from one block to the next.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum ValidityDormancyMode {
-    /// The builder carries them in its own resting set.
-    #[default]
-    Resting,
-    /// The validity pool keeps them dormant, out of the owning build's snapshot.
-    Pool,
-}
-
-impl fmt::Display for ValidityDormancyMode {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::Resting => "resting",
-            Self::Pool => "pool",
-        })
-    }
-}
-
-impl FromStr for ValidityDormancyMode {
-    type Err = &'static str;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "resting" => Ok(Self::Resting),
-            "pool" => Ok(Self::Pool),
-            _ => Err("expected resting or pool"),
-        }
-    }
-}
 
 /// The transactions a build left parked, each with the predicate it failed.
 pub type BuildParks = Vec<(TxHash, ValidityPredicate)>;

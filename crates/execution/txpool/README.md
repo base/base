@@ -207,12 +207,6 @@ best-transactions snapshot until a write or a block height can satisfy it, so a 
 ready transactions, not the waiting ones. The build loop still evaluates every predicate before
 inclusion; dormancy only decides what the build sees.
 
-This applies under `--rollup.validity-dormancy pool`. The default, `resting`, keeps the native
-builder's own resting set, which carries parked transactions between the blocks it builds, and the
-pool never hands out its index. A `pool` build that does not get the index, because another build
-owns it, carries the resting set as under `resting`. The resting set is removed once `pool` is
-rolled out.
-
 - **One tip-scoped index.** The validity pool keeps one predicate index of dormant transactions,
   keyed by the state location that blocks each, and a tip: the last block this node sealed.
   Every dormant transaction fails its predicate on top of the tip. Only a nonce-free transaction

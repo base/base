@@ -16,20 +16,17 @@ use std::{hint::black_box, time::Duration};
 
 use alloy_primitives::{B256, U256};
 use base_common_consensus::Predeploys;
-use base_execution_payload_builder::{
-    DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD, RestingPredicates, SharedRestingPredicates,
-    builder::ExecutionInfo,
-};
+use base_execution_payload_builder::builder::ExecutionInfo;
 use base_observability_events::{
     GlobalTransactionEventWriter, TransactionEventProducer, TransactionEventWriterConfig,
 };
 use criterion::{Criterion, criterion_group, criterion_main};
 use fixture::{
-    Ctx, FILLER_PER_BLOCK, Pool, parkable, payload_context, populated_rejection_cache, resting_pool,
+    Ctx, FILLER_PER_BLOCK, Pool, payload_context, populated_rejection_cache, resting_pool,
 };
 use reth_evm::execute::{BlockBuilder, BlockExecutor};
 use reth_revm::db::State;
-use revm::database::{InMemoryDB, TransitionState};
+use revm::database::InMemoryDB;
 
 /// Consecutive blocks built per iteration.
 const BLOCKS: u64 = 10;
@@ -40,37 +37,24 @@ const RESTING_COUNTS: [usize; 2] = [20_000, 40_000];
 const REJECTED_COUNTS: [usize; 2] = [0, 10_000];
 
 /// Runs the selection loop for one block and returns the number of included transactions.
-fn run_block(ctx: &Ctx, pool: &Pool, db: &InMemoryDB, resting: &SharedRestingPredicates) -> usize {
+fn run_block(ctx: &Ctx, pool: &Pool, db: &InMemoryDB, block: u64) -> usize {
     let mut state = State::builder().with_database(db.clone()).with_bundle_update().build();
     state.load_cache_account(Predeploys::L1_BLOCK_INFO).expect("in-memory load cannot fail");
     let mut builder = ctx.block_builder(&mut state).expect("block builder");
     let mut info = ExecutionInfo::default();
+    let (transactions, mut build) = pool.begin(block);
     black_box(
-        ctx.execute_best_transactions(
-            &mut info,
-            &mut builder,
-            parkable(pool, Some(resting)),
-            Some(resting),
-            None,
-        )
-        .expect("in-memory execution cannot fail"),
+        ctx.execute_best_transactions(&mut info, &mut builder, transactions, Some(&mut build))
+            .expect("in-memory execution cannot fail"),
     );
+    build.seal(B256::from(U256::from(block)));
     builder.executor().receipts().len()
 }
 
-/// Builds [`BLOCKS`] consecutive blocks, carrying the resting set.
+/// Builds consecutive blocks with no writes to the watched balances.
 fn run_blocks(ctx: &Ctx, pool: &Pool, db: &InMemoryDB) {
-    let mut resting = RestingPredicates::new(DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD);
-    let mut parent = B256::ZERO;
     for block in 1..=BLOCKS {
-        // The production builder passes the pre-block writes; this loop makes none.
-        resting.begin_block(parent, block, Some(&TransitionState::default()));
-        let shared = SharedRestingPredicates::new(resting);
-        let included = run_block(ctx, pool, db, &shared);
-        assert_eq!(included, FILLER_PER_BLOCK);
-        resting = shared.take_predicates();
-        parent = B256::from(U256::from(block));
-        resting.end_block(parent);
+        assert_eq!(run_block(ctx, pool, db, block), FILLER_PER_BLOCK);
     }
 }
 
@@ -94,7 +78,8 @@ fn native_build_loop_benches(c: &mut Criterion) {
             // The empty-cache case keeps its original name so earlier results stay comparable.
             let rejected_suffix =
                 if rejected == 0 { String::new() } else { format!("/rejected={rejected}") };
-            let ctx = payload_context(populated_rejection_cache(rejected));
+            let mut ctx = payload_context(populated_rejection_cache(rejected));
+            ctx.builder_config.predicate_eval_hard_cutoff = Duration::MAX;
             group.bench_function(
                 format!("resting={resting}/blocks={BLOCKS}{rejected_suffix}"),
                 |b| b.iter(|| run_blocks(&ctx, &pool, &db)),
