@@ -9,9 +9,8 @@ with its sender (no crypto), and the chain state a check or a block reads is an 
 
 Out of this model: `U256` saturation and the saturation of a channel's word to 64 bits (numbers
 are unbounded naturals, but a replacement's fee bump saturates at `feeLimit` as in the pool),
-alerts on divergent reads, `restart`, the
-wake effect stream (the wake index is compared as a set), and the `Effects::moved` list (the
-driver derives it from statuses).
+alerts on divergent reads, the wake effect stream (the wake index is compared as a set), and the
+`Effects::moved` list (the driver derives it from statuses).
 -/
 
 namespace Mempool
@@ -134,7 +133,7 @@ def Subject.field : Subject → Field
   | .storage _ f => f
   | _ => Field.full
 
-/-- A predicate as the sender writes and signs it: `subject op value`. -/
+/-- A predicate as submitted: `subject op value`. -/
 structure Predicate where
   subject : Subject
   op : Op
@@ -196,10 +195,10 @@ structure Tx where
 namespace Tx
 
 /-- The conditions of its predicates. A predicate that never holds is refused before the pool. -/
-def conditions (t : Tx) : List Condition := t.predicates.flatMap (fun p => p.conditions.getD [])
+def predicateConditions (t : Tx) : List Condition := t.predicates.flatMap (fun p => p.conditions.getD [])
 
 /-- Whether it uses the validity budget: a condition of its predicates is left. -/
-def validity (t : Tx) : Bool := !t.conditions.isEmpty
+def validity (t : Tx) : Bool := !t.predicateConditions.isEmpty
 
 /-- The conditions its size charges (`Facts::new`): each predicate's, at least one per predicate,
 since a predicate that always holds stands for no condition but is still stored. -/
@@ -231,14 +230,14 @@ inductive ConditionKind where
   | baseFee | window | predicate
   deriving DecidableEq, Repr
 
-/-- The base fee and window conditions, then those of its predicates (`Newcomer::builtins`). -/
-def Tx.allConditions (t : Tx) : List (Condition × ConditionKind) :=
+/-- The base fee and window conditions, then those of its predicates (`Conditional::conditions`). -/
+def Tx.conditions (t : Tx) : List (Condition × ConditionKind) :=
   [(⟨.baseFee, .full, .below (t.maxFee + 1)⟩, .baseFee)]
   ++ (if t.first > 0 then [(⟨.timestamp, .full, .notBelow t.first⟩, .window)] else [])
   ++ (match t.last with
       | some l => [(⟨.timestamp, .full, .below (l + 1)⟩, .window)]
       | none => [])
-  ++ t.conditions.map (·, .predicate)
+  ++ t.predicateConditions.map (·, .predicate)
 
 structure Account where
   balance : Nat := 0
@@ -377,7 +376,7 @@ def fundSum (es : List Entry) (w : World) (a : Addr) (e : Entry) : Nat :=
 
 /-- Each condition with whether it holds now. -/
 def live (w : World) (e : Entry) : List (Condition × ConditionKind × Bool) :=
-  e.tx.allConditions.map (fun (p, k) => (p, k, p.holds (w.value p.key)))
+  e.tx.conditions.map (fun (p, k) => (p, k, p.holds (w.value p.key)))
 
 structure Waits where
   belowBaseFee : Bool
@@ -589,7 +588,7 @@ def replaySlotConsumed (w : World) (t : Tx) : Bool :=
 
 /-- A condition of the transaction has expired at `w`: it fails and can never hold again. -/
 def expiredAt (w : World) (t : Tx) : Bool :=
-  t.allConditions.any (fun (q, _) => q.expired (w.value q.key))
+  t.conditions.any (fun (q, _) => q.expired (w.value q.key))
 
 /-- The newcomer replaces a pooled transaction without raising its fees enough. -/
 def underpriced (c : Config) (p : Pool) (t : Tx) : Bool :=
@@ -603,7 +602,7 @@ def admit (c : Config) (w : World) (p : Pool) (t : Tx) (stale : Bool) :
     Admission × Pool × Removed :=
   let refuse (a : Admission) := (a, p, ([] : Removed))
   match p.txs.find? (fun e => e.hash == t.hash) with
-  | some e => refuse (if e.tx.conditions.isPerm t.conditions then .held else .notNow .otherPredicates)
+  | some e => refuse (if e.tx.predicateConditions.isPerm t.predicateConditions then .held else .notNow .otherPredicates)
   | none =>
   if stale then refuse .stale else
   if replaySlotConsumed w t then refuse (.final .replaySlotConsumed) else

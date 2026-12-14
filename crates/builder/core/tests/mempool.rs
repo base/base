@@ -872,7 +872,7 @@ async fn once_on_a_transaction_a_write_of_its_block_makes_the_evm_refuse_stays_p
 
 /// Once on, the node's own pool is closed, so the pending reads come from the mempool. The
 /// pending nonce counts the pooled transactions that follow the account's nonce without a gap,
-/// not one after the gap nor a nonce-free one; a pooled transaction reads by hash, pending, and
+/// not one after the gap nor a nonceless one; a pooled transaction reads by hash, pending, and
 /// its status is known. The other tags, and mined transactions, read the chain.
 #[tokio::test]
 async fn once_on_the_pending_reads_come_from_the_mempool() -> eyre::Result<()> {

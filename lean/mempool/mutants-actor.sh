@@ -12,8 +12,8 @@ cd "$(dirname "$0")"
 # occur exactly once, and its replacement.
 mutants=(
   both "wakes ignore the view's sequence"
-  "r.cond.key == k && decide (r.setSeq ≤ seq) && !r.cond.holds old"
-  "r.cond.key == k && !r.cond.holds old"
+  "r.waitsOn.key == k && decide (r.setSeq ≤ seq) && !r.waitsOn.holds old"
+  "r.waitsOn.key == k && !r.waitsOn.holds old"
   both "a report from a parent the pool left is filed"
   "if p != A.head || (rejected.isEmpty && falseWakes.isEmpty) then (A, .none) else"
   "if rejected.isEmpty && falseWakes.isEmpty then (A, .none) else"

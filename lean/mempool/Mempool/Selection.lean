@@ -104,7 +104,7 @@ on the first write the records set by the view's sequence. -/
 def copy (s : Sel) (k : Key) : List Record :=
   match s.table k with
   | some rs => rs
-  | none => s.index.filter (fun r => r.cond.key == k && decide (r.setSeq ≤ s.seq))
+  | none => s.index.filter (fun r => r.waitsOn.key == k && decide (r.setSeq ≤ s.seq))
 
 /-- Whether the next candidate is the best woken record: there is one, and it stands strictly
 above the next Ready candidate, if any. -/
@@ -140,7 +140,7 @@ def pop (s : Sel) : Sel × Option Popped := popAux (s.ready.length + s.woken.len
 def skip (s : Sel) (lane : LaneKey) : Sel := { s with skipped := lane :: s.skipped }
 
 /-- Whether a write from `old` to `new` wakes `r`: its condition fails before and holds after. -/
-def hit (old new : Nat) (r : Record) : Bool := !r.cond.holds old && r.cond.holds new
+def hit (old new : Nat) (r : Record) : Bool := !r.waitsOn.holds old && r.waitsOn.holds new
 
 /-- A write to `k` from `old` to `new` (`wake`). -/
 def wake (s : Sel) (k : Key) (old new : Nat) : Sel :=
@@ -164,8 +164,8 @@ def explains (s : Sel) (kind : Nat) (sender payer : Addr) : Bool :=
 /-- Whether every condition, each with its truth at the parent, holds on the block's state,
 whose values are `value` (`conditions_hold`). Only a condition on a key the block wrote is read.
 A written key that is not state is passed over, as the Rust code does. -/
-def conditionsHold (s : Sel) (conds : List (Condition × Bool)) (value : Key → Nat) : Bool :=
-  conds.all fun (c, atParent) =>
+def conditionsHold (s : Sel) (conditions : List (Condition × Bool)) (value : Key → Nat) : Bool :=
+  conditions.all fun (c, atParent) =>
     if s.written c.key then (if c.key.isState then c.holds (value c.key) else true) else atParent
 
 end Sel

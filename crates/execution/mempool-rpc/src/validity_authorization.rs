@@ -5,17 +5,17 @@ use alloy_consensus::{
     transaction::{Recovered, TxHashRef},
 };
 use alloy_primitives::B256;
-use base_mempool_check::{Predicate, Validity, ValidityError, ValiditySignatureMode};
+use base_mempool_check::{SubmittedPredicate, Validity, ValidityError, ValiditySignatureMode};
 
 use crate::{TransactionValidity, ValidityPredicate};
 
-/// Failure to authorize a validity sidecar with the transaction sender's key.
+/// Failure to authorize predicates with the transaction sender's key.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ValidityAuthorizationError {
     /// Non-empty predicates require a sender signature.
     #[error("validity predicates require a sender signature")]
     MissingSignature,
-    /// A signature without any predicates is not a valid sidecar.
+    /// A predicate signature requires at least one predicate.
     #[error("validity signature requires non-empty predicates")]
     UnexpectedSignature,
     /// Deposits and unprotected legacy transactions have no signing domain.
@@ -49,20 +49,20 @@ impl ValidityAuthorizationError {
     }
 }
 
-/// EIP-712 signing and verification for transaction validity sidecars.
+/// EIP-712 signing and verification for predicates.
 #[derive(Debug)]
 pub struct ValidityAuthorization;
 
 impl ValidityAuthorization {
-    /// Validates a sidecar at raw ingress for `transaction`, whose signer was recovered from its
+    /// Verifies the predicate signature at ingress for `transaction`, whose signer was recovered from its
     /// signature: the sender, the chain ID (`None` for deposits and unprotected legacy
     /// transactions) and the hash the signature binds all come from that one transaction.
     pub fn validate_recovered<T: Transaction + TxHashRef>(
         transaction: &Recovered<T>,
-        sidecar: TransactionValidity,
+        validity: TransactionValidity,
         mode: ValiditySignatureMode,
     ) -> Result<TransactionValidity, ValidityAuthorizationError> {
-        Validity::from(&sidecar)
+        Validity::from(&validity)
             .authorize(
                 mode,
                 transaction.chain_id(),
@@ -74,7 +74,7 @@ impl ValidityAuthorization {
                 ValidityAuthorizationError::from_validity_error(&error)
                     .expect("authorization fails on the signature only")
             })?;
-        Ok(sidecar)
+        Ok(validity)
     }
 
     /// Returns the EIP-712 digest a sender must sign to authorize these predicates.
@@ -88,7 +88,8 @@ impl ValidityAuthorization {
         transaction_hash: B256,
         predicates: &[ValidityPredicate],
     ) -> B256 {
-        let predicates: Vec<Predicate> = predicates.iter().map(Predicate::from).collect();
+        let predicates: Vec<SubmittedPredicate> =
+            predicates.iter().map(SubmittedPredicate::from).collect();
         Validity::signing_hash(chain_id, transaction_hash, &predicates)
     }
 }
@@ -394,7 +395,7 @@ mod tests {
         Err(ValidityAuthorizationError::MissingSignature)
     )]
     #[case::required_signed(ValiditySignatureMode::Required, true, Ok(()))]
-    fn staged_policy_authorizes_sidecars(
+    fn predicate_signature_policy(
         #[case] mode: ValiditySignatureMode,
         #[case] signed: bool,
         #[case] expected: Result<(), ValidityAuthorizationError>,
@@ -426,13 +427,16 @@ mod tests {
             Signature::new(signature.r(), curve_order - signature.s(), !signature.v()),
         ];
         for signature in signatures {
-            let sidecar = TransactionValidity {
+            let submitted = TransactionValidity {
                 validity: predicates.clone(),
                 validity_signature: Some(signature),
             };
-            let validity =
-                ValidityAuthorization::validate_recovered(&tx, sidecar, ValiditySignatureMode::Off)
-                    .unwrap();
+            let validity = ValidityAuthorization::validate_recovered(
+                &tx,
+                submitted,
+                ValiditySignatureMode::Off,
+            )
+            .unwrap();
             assert_eq!(validity.validity_signature, Some(signature));
             assert_eq!(validity.validity, predicates);
         }

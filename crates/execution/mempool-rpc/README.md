@@ -1,16 +1,16 @@
 # `base-mempool-rpc`
 
 The replica RPC of the Base mempool and the types on its wire: how the transaction ingress and
-the other mempool replicas (sequencers and shadow builders) reach a replica's mempool, and the validity
-predicates (state conditions a transaction waits on) with the sender signature that authorizes
-them. It does not depend on reth, so the ingress can use it without a node.
+other replicas reach a replica's mempool. A validity transaction carries predicates and an
+optional signature over them. The ingress can use this crate without a reth node.
 
 ## Replica wire format
 
 `ReplicaTx` is the payload of the replica's insert endpoint, which takes the
 transactions the ingress sends: the sender the ingress recovered, the EIP-2718 bytes, and the
-validity predicates with their signature (`TransactionValidity`), flattened into the same JSON
+predicates with their optional signature (`TransactionValidity`), flattened into the same JSON
 object. Without predicates it encodes as `{"sender", "raw"}` alone.
+`ValidityPredicate` is the RPC representation of a `SubmittedPredicate`.
 `SendRawTransactionValidityOptions` is the user-facing form of the predicates, the second
 parameter of `base_sendRawTransactionValidity`, shared by every server of that method.
 
@@ -80,14 +80,14 @@ removing, or changing a predicate changes it. Evaluation uses its independent
 cheap-first ordering and does not affect the signing contract.
 
 Only sender-address secp256k1 authorization is supported; deposits and unprotected legacy
-transactions have no chain-bound domain and cannot sign predicates. A holder can still strip
-the whole sidecar and submit the transaction without it.
+transactions have no chain-bound domain and cannot sign predicates. A holder can still submit
+the signed transaction without its predicates.
 
 `txpool.validity_signature.rejected{site,reason}` records bounded rejection reasons
 at `ingress` and `builder`; the builder counts its predicate-count refusals in
 `txpool.builder_rpc.txs_rejected{reason="too_many_predicates"}`.
 `txpool.validity_signature.accepted{site,signature}` separates signed and unsigned
-sidecars to help operators assess migration readiness. RPC signature errors carry
+predicate sets. RPC signature errors carry
 the same stable rejection reason in their `data` field.
 
 ## License

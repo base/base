@@ -52,7 +52,9 @@ use base_mempool::{
 use base_mempool_actor::{
     BuildAttributes, ChainBlock, ChainSource, Mempool, MempoolConfig, Threads, Verdict,
 };
-use base_mempool_check::{CheckConfig, Head, Predicate, State, StateError, Submission, Validity};
+use base_mempool_check::{
+    CheckConfig, Head, State, StateError, Submission, SubmittedPredicate, Validity,
+};
 use proptest::prelude::*;
 use revm::{
     context::result::InvalidTransaction,
@@ -93,7 +95,7 @@ const TARGET: Address = Address::repeat_byte(0x7a);
 /// An account a transaction may create and destroy: its balance, nonce and slots become zero.
 const DOOMED: Address = Address::repeat_byte(0xd0);
 
-/// The L1 fee slots whose write explains a lack of funds, and one slot that does not.
+/// The L1 fee storage slots whose write explains a lack of funds, and one slot that does not.
 const L1_FEE_SLOTS: [U256; 4] = [
     L1BlockInfo::L1_BASE_FEE_SLOT,
     L1BlockInfo::ECOTONE_L1_BLOB_BASE_FEE_SLOT,
@@ -160,23 +162,29 @@ fn write_key(index: usize) -> Key {
 }
 const WRITE_KEYS: usize = 21;
 
-/// A predicate subject: a contract slot, the target's balance or nonce, or the doomed account's
+/// A predicate subject: a storage slot, the target's balance or nonce, or the doomed account's
 /// balance or slot.
-fn predicate(subject: usize, op: Op, value: u64) -> Predicate {
+fn predicate(subject: usize, op: Op, value: u64) -> SubmittedPredicate {
     // `< 0` never holds, and the pool refuses a predicate that never holds.
     let value = U256::from(if op == Op::Lt { value.max(1) } else { value });
     match subject {
-        0..4 => Predicate::Storage {
+        0..4 => SubmittedPredicate::Storage {
             address: CONTRACT,
             slot: U256::from(subject),
             mask: U256::MAX,
             op,
             value,
         },
-        4 => Predicate::Balance { address: TARGET, op, value },
-        5 => Predicate::Nonce { address: TARGET, op, value },
-        6 => Predicate::Balance { address: DOOMED, op, value },
-        _ => Predicate::Storage { address: DOOMED, slot: U256::ZERO, mask: U256::MAX, op, value },
+        4 => SubmittedPredicate::Balance { address: TARGET, op, value },
+        5 => SubmittedPredicate::Nonce { address: TARGET, op, value },
+        6 => SubmittedPredicate::Balance { address: DOOMED, op, value },
+        _ => SubmittedPredicate::Storage {
+            address: DOOMED,
+            slot: U256::ZERO,
+            mask: U256::MAX,
+            op,
+            value,
+        },
     }
 }
 
@@ -582,7 +590,7 @@ fn lean_address(address: Address) -> u64 {
 }
 
 /// A storage slot's number for the Lean model, which names it alone.
-fn lean_slot(slot: StorageSlot) -> u64 {
+fn lean_storage_slot(slot: StorageSlot) -> u64 {
     let index = |slots: &[U256]| slots.iter().position(|held| *held == slot.slot).unwrap() as u64;
     match slot.address {
         CONTRACT => 100 + slot.slot.to::<u64>(),
@@ -602,7 +610,7 @@ fn lean_key(key: Key) -> String {
     match key {
         Key::Balance(address) => format!("balance:{}", lean_address(address)),
         Key::Nonce(address) => format!("nonce:{}", lean_address(address)),
-        Key::Storage(slot) => format!("storage:{}", lean_slot(slot)),
+        Key::Storage(slot) => format!("storage:{}", lean_storage_slot(slot)),
         key => panic!("no write moves {key:?}"),
     }
 }
@@ -693,13 +701,14 @@ fn run(case: Case, mut lean: Option<Lean>) -> Result<(), TestCaseError> {
     // Submissions, in an order that interleaves lanes and keeps each lane in nonce order.
     let submission = |index: usize, nonce: u64| {
         let spec = &case.lanes[index][nonce as usize];
-        let mut predicates: Vec<Predicate> = spec
+        let mut predicates: Vec<SubmittedPredicate> = spec
             .predicates
             .iter()
             .map(|&(subject, op, value)| predicate(subject, op, value))
             .collect();
         if !predicates.is_empty() {
-            predicates.push(Predicate::BlockNumber { op: Op::Le, value: U256::from(EXPIRY) });
+            predicates
+                .push(SubmittedPredicate::BlockNumber { op: Op::Le, value: U256::from(EXPIRY) });
         }
         Submission {
             raw: raw(index, nonce, spec.fee).clone(),
@@ -903,7 +912,9 @@ fn run(case: Case, mut lean: Option<Lean>) -> Result<(), TestCaseError> {
             .collect();
         let l1_slots: Vec<u64> = L1_FEE_SLOTS
             .iter()
-            .map(|slot| lean_slot(StorageSlot { address: Predeploys::L1_BLOCK_INFO, slot: *slot }))
+            .map(|slot| {
+                lean_storage_slot(StorageSlot { address: Predeploys::L1_BLOCK_INFO, slot: *slot })
+            })
             .collect();
         lean.send(&json!({
             "op": "selection",

@@ -96,9 +96,9 @@ theorem best_spec {bf : Nat} :
 structure Inv (s : Sel) : Prop where
   index : (s.index.map (·.hash)).Nodup
   table : ∀ k rs, s.table k = some rs →
-    rs.Sublist s.index ∧ ∀ r ∈ rs, r.cond.key = k ∧ r.setSeq ≤ s.seq
+    rs.Sublist s.index ∧ ∀ r ∈ rs, r.waitsOn.key = k ∧ r.setSeq ≤ s.seq
   queued : ∀ q ∈ s.queued, q ∈ s.index ∧ q.setSeq ≤ s.seq ∧
-    ∃ rs, s.table q.cond.key = some rs ∧ q.hash ∉ rs.map (·.hash)
+    ∃ rs, s.table q.waitsOn.key = some rs ∧ q.hash ∉ rs.map (·.hash)
   queuedNodup : (s.queued.map (·.hash)).Nodup
   wokenQueued : ∀ r ∈ s.woken, r ∈ s.queued
   wokenNodup : (s.woken.map (·.hash)).Nodup
@@ -122,7 +122,7 @@ theorem eq_of_hash {l : List Record} (h : (l.map (·.hash)).Nodup) {a b : Record
     · exact ih h.2 ha' hb'
 
 theorem copy_spec {s : Sel} (hs : Inv s) (k : Key) :
-    (s.copy k).Sublist s.index ∧ ∀ r ∈ s.copy k, r.cond.key = k ∧ r.setSeq ≤ s.seq := by
+    (s.copy k).Sublist s.index ∧ ∀ r ∈ s.copy k, r.waitsOn.key = k ∧ r.setSeq ≤ s.seq := by
   unfold Sel.copy
   split
   · rename_i rs h
@@ -520,8 +520,8 @@ queues is in the wake index at the view's parent, filed under `k`, set by the vi
 outside the skipped lanes, and its condition fails at `old` and holds at `new`. -/
 theorem wake_sound {s : Sel} (hs : Inv s) (k : Key) (old new : Nat) :
     ∀ r ∈ (s.wake k old new).woken, r ∈ s.woken ∨
-      (r ∈ s.index ∧ r.cond.key = k ∧ r.setSeq ≤ s.seq ∧ r.lane ∉ s.skipped ∧
-        r.cond.holds old = false ∧ r.cond.holds new = true) := by
+      (r ∈ s.index ∧ r.waitsOn.key = k ∧ r.setSeq ≤ s.seq ∧ r.lane ∉ s.skipped ∧
+        r.waitsOn.holds old = false ∧ r.waitsOn.holds new = true) := by
   intro r hr
   unfold Sel.wake at hr
   split at hr
@@ -596,20 +596,20 @@ theorem step_table (s : Sel) (op : Op) (k : Key) (hk : ∀ old new, op ≠ .wake
 /-- The record `r` is queued, or it is still to be woken under its key and its condition fails
 on the key's value `v`. -/
 def Pending (s : Sel) (r : Record) (v : Nat) : Prop :=
-  r ∈ s.queued ∨ ((s.table r.cond.key = none ∨ ∃ rs, s.table r.cond.key = some rs ∧ r ∈ rs) ∧
-    r.cond.holds v = false)
+  r ∈ s.queued ∨ ((s.table r.waitsOn.key = none ∨ ∃ rs, s.table r.waitsOn.key = some rs ∧ r ∈ rs) ∧
+    r.waitsOn.holds v = false)
 
 theorem run_pending : ∀ (ops : List Op) {s : Sel} {r : Record} {v : Nat}, Inv s →
     r ∈ s.index → r.setSeq ≤ s.seq → r.lane ∉ s.skipped → (∀ op ∈ ops, op ≠ .skip r.lane) →
-    Consistent r.cond.key v ops → Pending s r v →
-    Pending (run s ops).1 r (final r.cond.key v ops)
+    Consistent r.waitsOn.key v ops → Pending s r v →
+    Pending (run s ops).1 r (final r.waitsOn.key v ops)
   | [], _, _, _, _, _, _, _, _, _, hp => hp
   | op :: ops, s, r, v, hs, hri, hrs, hsk, hops, hcons, hp => by
     simp only [run]
     have hstep := step_index s op
     have hs' := step_inv hs op
-    have hnext : ∀ v', Consistent r.cond.key v' ops → Pending (s.step op).1 r v' →
-        Pending (run (s.step op).1 ops).1 r (final r.cond.key v' ops) := by
+    have hnext : ∀ v', Consistent r.waitsOn.key v' ops → Pending (s.step op).1 r v' →
+        Pending (run (s.step op).1 ops).1 r (final r.waitsOn.key v' ops) := by
       intro v' hc hp'
       refine run_pending ops hs' (hstep.1 ▸ hri) (hstep.2.1 ▸ hrs) ?_
         (fun o ho => hops o (List.mem_cons_of_mem _ ho)) hc hp'
@@ -639,7 +639,7 @@ theorem run_pending : ∀ (ops : List Op) {s : Sel} {r : Record} {v : Nat}, Inv 
       simp only [Consistent] at hcons
       obtain ⟨hold, hcons⟩ := hcons
       refine hnext _ hcons ?_
-      by_cases hk : k = r.cond.key
+      by_cases hk : k = r.waitsOn.key
       · subst hk
         rw [ite_eq_left_of_eq_true _ _ (eq_true rfl)]
         have hov := hold rfl
@@ -653,14 +653,14 @@ theorem run_pending : ∀ (ops : List Op) {s : Sel} {r : Record} {v : Nat}, Inv 
         rcases hp with hq | ⟨ht, hh⟩
         · exact Or.inl (List.mem_append_left _ hq)
         -- `r` is in the copy: queued if the write makes its condition true, left in it if not.
-        have hc : r ∈ s.copy r.cond.key := by
+        have hc : r ∈ s.copy r.waitsOn.key := by
           unfold Sel.copy
           rcases ht with ht | ⟨rs, ht, hr⟩
           · rw [ht]
             simp [hri, hrs]
           · rw [ht]; exact hr
-        cases hn : r.cond.holds new
-        · refine Or.inr ⟨Or.inr ⟨(s.copy r.cond.key).filter (fun x => !Sel.hit old new x),
+        cases hn : r.waitsOn.holds new
+        · refine Or.inr ⟨Or.inr ⟨(s.copy r.waitsOn.key).filter (fun x => !Sel.hit old new x),
             by simp, ?_⟩, hn⟩
           simp [List.mem_filter, hc, Sel.hit, hn]
         · refine Or.inl (List.mem_append_right _ ?_)
@@ -685,9 +685,9 @@ build checks its conditions at that point. -/
 theorem wake_complete_run (A : Actor) (v : View) (bf : Nat) (l1 : List Nat)
     (hidx : (A.wake.map (·.hash)).Nodup) (htable : A.tableHead = v.parent)
     {r : Record} (hr : r ∈ A.wake) (hseq : r.setSeq ≤ v.seq) {parentValue : Nat}
-    (hfail : r.cond.holds parentValue = false) (ops : List Op)
-    (hskip : ∀ op ∈ ops, op ≠ .skip r.lane) (hcons : Consistent r.cond.key parentValue ops)
-    (hholds : r.cond.holds (final r.cond.key parentValue ops) = true) :
+    (hfail : r.waitsOn.holds parentValue = false) (ops : List Op)
+    (hskip : ∀ op ∈ ops, op ≠ .skip r.lane) (hcons : Consistent r.waitsOn.key parentValue ops)
+    (hholds : r.waitsOn.holds (final r.waitsOn.key parentValue ops) = true) :
     r ∈ (run (ofView A v bf l1) ops).1.queued := by
   have hs : Inv (ofView A v bf l1) := by
     unfold ofView
@@ -931,13 +931,13 @@ Reading the block's state only on the keys it wrote gives whether every conditio
 block's whole state. -/
 theorem conditions_hold_exact {bf seq : Nat} {l1 : List Nat} {ready : List Cand}
     {index : List Record} (parent : Key → Nat) (ops : List Op)
-    (hcons : ∀ k, Consistent k (parent k) ops) (conds : List (Condition × Bool))
-    (hconds : ∀ p ∈ conds, p.1.key.isState = true ∧ p.2 = p.1.holds (parent p.1.key)) :
-    (run (start bf seq l1 ready index) ops).1.conditionsHold conds
+    (hcons : ∀ k, Consistent k (parent k) ops) (conditions : List (Condition × Bool))
+    (hconds : ∀ p ∈ conditions, p.1.key.isState = true ∧ p.2 = p.1.holds (parent p.1.key)) :
+    (run (start bf seq l1 ready index) ops).1.conditionsHold conditions
         (fun k => final k (parent k) ops) =
-      conds.all (fun p => p.1.holds (final p.1.key (parent p.1.key) ops)) := by
+      conditions.all (fun p => p.1.holds (final p.1.key (parent p.1.key) ops)) := by
   unfold Sel.conditionsHold
-  induction conds with
+  induction conditions with
   | nil => rfl
   | cons p rest ih =>
     simp only [List.all_cons]

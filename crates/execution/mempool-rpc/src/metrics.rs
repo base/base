@@ -15,11 +15,11 @@ base_metrics::define_metrics! {
 base_metrics::define_metrics! {
     txpool.validity_signature,
     struct = ValiditySignatureMetrics,
-    #[describe("Validity sidecars rejected by signature policy or authorization at an admission boundary")]
+    #[describe("Predicate sets rejected by signature policy or authorization")]
     #[label(name = "site", default = ["ingress", "builder"])]
     #[label(name = "reason", default = ["missing", "unexpected", "missing_chain_id", "invalid"])]
     rejected: counter,
-    #[describe("Policy-validated validity sidecars by signature presence, for staged rollout readiness")]
+    #[describe("Accepted predicate sets by signature presence")]
     #[label(name = "site", default = ["ingress", "builder"])]
     #[label(name = "signature", default = ["signed", "unsigned"])]
     accepted: counter,

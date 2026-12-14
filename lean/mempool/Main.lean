@@ -288,7 +288,7 @@ def parseCondition (j : Json) : Except String Condition := do
 /-- A wake record of the actor's index: its transaction, condition, terms and sequence. -/
 def parseRecord (j : Json) : Except String Record := do
   pure { hash := ← field j "hash", lane := .nonce (← field j "lane"), nonce := ← field j "nonce",
-         cond := ← parseCondition j,
+         waitsOn := ← parseCondition j,
          terms := (← natField j "tip", ← natField j "cap", ← field j "arrival"), unmet := [],
          setSeq := ← field j "set_seq" }
 
@@ -316,16 +316,16 @@ def selectionStep (s : Selection.Sel) (j : Json) : Except String (Selection.Sel 
     pure (s, Json.mkObj [("explains",
       toJson (s.explains (← field j "kind") (← field j "sender") (← field j "payer")))])
   | "holds" =>
-    let conds ← (← field j "conditions" : Array Json).toList.mapM fun c => do
+    let conditions ← (← field j "conditions" : Array Json).toList.mapM fun c => do
       pure (← parseCondition c, (← field c "at_parent" : Bool))
     let values ← (← field j "values" : Array (List Json)).toList.mapM fun
       | [k, v] => do pure (← parseKey (← fromJson? k), ← natOf v)
       | _ => throw "a value is a key and a number"
     let value (k : Key) : Nat := ((values.find? (·.1 == k)).map (·.2)).getD 0
-    pure (s, Json.mkObj [("holds", toJson (s.conditionsHold conds value))])
+    pure (s, Json.mkObj [("holds", toJson (s.conditionsHold conditions value))])
   | m => throw s!"unknown selection message {m}"
 
-/-- The selection session: the first line names the view, the base fee, the L1 fee slots and
+/-- The selection session: the first line names the view, the base fee, the L1 fee storage slots and
 the actor's wake index at the view's parent, each next line is one call of the build. -/
 partial def selectionSession (stdin stdout : IO.FS.Stream) (s : Selection.Sel) : IO Unit := do
   let line ← stdin.getLine

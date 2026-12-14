@@ -1,12 +1,10 @@
 //! Property test: [`Check::shape`] and [`Check::check`] never panic, whatever they are given.
 //!
-//! The inputs are arbitrary bytes, and valid encodings of every poolable type (legacy without a
-//! chain id, EIP-2930, EIP-1559, EIP-7702, and Base transactions with a payer, a coinbase tip, a
-//! delegation, a nonce channel or no nonce, at gas zero and nonce `u64::MAX`) truncated, cut or
-//! with bytes flipped or inserted. The predicates have arbitrary masks, values and comparisons,
-//! the signature over them is arbitrary, the policy is extreme (no byte allowed, no gas allowed,
-//! the largest minimum tip), the head sits at the ends of every range with extreme L1 fee
-//! parameters, and the state reads `U256::MAX`, `u64::MAX` or zero everywhere, with any code.
+//! Inputs include arbitrary bytes and mutated transactions of every poolable type. Base cases
+//! cover separate payers, direct tips, delegations, nonce channels and nonceless transactions.
+//! The generator also tries zero gas and nonce `u64::MAX`. Predicates have arbitrary masks,
+//! values, comparisons and signatures. Policy limits, block values and L1 fees cover boundary
+//! cases. State reads return zero, `U256::MAX` or `u64::MAX`, with arbitrary code.
 //!
 //! Both are called plainly, with no `catch_unwind`: a panic fails the case. The pool actor runs
 //! the check under `catch_unwind`, so a panic here would refuse a transaction as an internal
@@ -27,7 +25,7 @@ use base_common_genesis::BaseUpgrade;
 use base_common_l1_fees::L1FeeParams;
 use base_mempool::{AccountState, CodeHash, Op, StorageSlot};
 use base_mempool_check::{
-    Check, CheckConfig, Head, Predicate, State, StateError, Submission, Validity,
+    Check, CheckConfig, Head, State, StateError, Submission, SubmittedPredicate, Validity,
     ValiditySignatureMode,
 };
 use proptest::prelude::*;
@@ -208,24 +206,18 @@ fn op() -> impl Strategy<Value = Op> {
     prop_oneof![Just(Op::Lt), Just(Op::Le), Just(Op::Eq), Just(Op::Ne), Just(Op::Gt), Just(Op::Ge),]
 }
 
-fn predicate() -> impl Strategy<Value = Predicate> {
+fn predicate() -> impl Strategy<Value = SubmittedPredicate> {
     let address = any::<[u8; 20]>().prop_map(Address::from);
     prop_oneof![
-        (address.clone(), op(), word()).prop_map(|(address, op, value)| Predicate::Balance {
-            address,
-            op,
-            value
-        }),
-        (address.clone(), op(), word()).prop_map(|(address, op, value)| Predicate::Nonce {
-            address,
-            op,
-            value
-        }),
+        (address.clone(), op(), word())
+            .prop_map(|(address, op, value)| SubmittedPredicate::Balance { address, op, value }),
+        (address.clone(), op(), word())
+            .prop_map(|(address, op, value)| SubmittedPredicate::Nonce { address, op, value }),
         (address, word(), word(), op(), word()).prop_map(|(address, slot, mask, op, value)| {
-            Predicate::Storage { address, slot, mask, op, value }
+            SubmittedPredicate::Storage { address, slot, mask, op, value }
         }),
-        (op(), word()).prop_map(|(op, value)| Predicate::BlockNumber { op, value }),
-        (op(), word()).prop_map(|(op, value)| Predicate::FlashblockIndex { op, value }),
+        (op(), word()).prop_map(|(op, value)| SubmittedPredicate::BlockNumber { op, value }),
+        (op(), word()).prop_map(|(op, value)| SubmittedPredicate::FlashblockIndex { op, value }),
     ]
 }
 
@@ -242,7 +234,7 @@ fn submission() -> impl Strategy<Value = Submission> {
             2 => (prop::collection::vec(predicate(), 0..3), any::<u8>()).prop_map(
                 |(mut predicates, ahead)| {
                     let value = U256::from(u64::from(ahead) % 4);
-                    predicates.push(Predicate::BlockNumber { op: Op::Le, value });
+                    predicates.push(SubmittedPredicate::BlockNumber { op: Op::Le, value });
                     predicates
                 }
             ),

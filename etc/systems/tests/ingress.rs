@@ -37,8 +37,8 @@ const L2_CHAIN_ID: u64 = 84538453;
 const TX_RECEIPT_TIMEOUT: Duration = Duration::from_secs(60);
 const SYNC_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Number of Denim full blocks in the default 60-second validity window.
-const VALIDITY_EXPIRY_BLOCKS: u64 = 300;
+/// Maximum predicate expiry in blocks at 200 ms per block (60 seconds).
+const PREDICATE_EXPIRY_BLOCKS: u64 = 300;
 
 /// The value each test transaction sends.
 const TRANSFER_VALUE: u64 = 1_000_000_000;
@@ -83,7 +83,7 @@ fn signer(account: &Account) -> Result<PrivateKeySigner> {
 fn block_expiry_bound(current_block: u64) -> ValidityPredicate {
     ValidityPredicate::BlockNumber {
         op: ValidityOperator::LessThanOrEqual,
-        value: U256::from(current_block.saturating_add(VALIDITY_EXPIRY_BLOCKS)),
+        value: U256::from(current_block.saturating_add(PREDICATE_EXPIRY_BLOCKS)),
     }
 }
 

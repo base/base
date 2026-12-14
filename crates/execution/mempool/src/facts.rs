@@ -7,7 +7,7 @@ use crate::{Condition, Conditional, Field, Key, Prices, StorageSlot, Test};
 /// Most predicate conditions one transaction may carry, after normalization: the pool numbers a
 /// transaction's conditions with a `u8`, its three built-in ones (base fee, window start and
 /// end) first. The replica RPC sets the bound users meet, well below this one.
-pub const MAX_CONDITIONS: usize = u8::MAX as usize + 1 - 3;
+pub const MAX_PREDICATE_CONDITIONS: usize = u8::MAX as usize + 1 - 3;
 
 /// Bytes one predicate condition holds in the mempool beyond the transaction's encoding. A
 /// transaction's size counts them, so the validity byte budget bounds the memory of the
@@ -212,7 +212,7 @@ pub enum FactsError {
     /// The named payer is the sender.
     #[error("account charged twice")]
     DuplicateAccount,
-    /// More than [`MAX_CONDITIONS`] predicate conditions.
+    /// More than [`MAX_PREDICATE_CONDITIONS`] predicate conditions.
     #[error("too many conditions")]
     TooManyConditions,
     /// A predicate condition no value satisfies.
@@ -282,7 +282,7 @@ impl Facts {
             conditions += count;
             charged += count.max(1) as u32;
         }
-        if conditions > MAX_CONDITIONS {
+        if conditions > MAX_PREDICATE_CONDITIONS {
             return Err(FactsError::TooManyConditions);
         }
         let budget = if conditions == 0 { Budget::Regular } else { Budget::Validity };

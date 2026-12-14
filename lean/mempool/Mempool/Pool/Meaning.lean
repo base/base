@@ -3,17 +3,15 @@ import Mempool.Pool
 /-!
 # What a predicate means, and expiry
 
-The pool never evaluates a predicate as the sender signed it. It stores the predicate's
-conditions, in normal form (`Predicate.conditions`), and tests those. This file states what the
-predicate means directly (`Predicate.eval`: the field read, compared with the value by the
-operator) and proves the two agree.
+The pool derives conditions from each submitted predicate (`Predicate.conditions`).
+`Predicate.eval` evaluates the original comparison directly. The proofs relate the two:
 
 1. `conditions_iff_eval`: on any 256-bit value, the conditions of a predicate all hold exactly
-   when the predicate holds, and a predicate with no conditions (`none`) never holds. Each
+   when the predicate holds, and an impossible predicate (`none`) never holds. Each
    condition reads the predicate's key and field.
 2. `expired_final`: a condition of a transaction that has expired fails at every later value of
    its key, so removing the transaction loses nothing. It rests on
-   `allConditions_monotone_full`: a condition on a value that only grows reads the whole value.
+   `conditions_monotone_full`: a condition on a value that only grows reads the whole value.
 3. `no_equal_on_monotone`: no condition on a value that only grows is an equality. A growing
    value can jump over the expected one without the equality ever flipping, and the pool finds
    expired transactions through flips.
@@ -29,7 +27,7 @@ def Op.eval : Op → Nat → Nat → Bool
   | .gt, x, v => decide (v < x)
   | .ge, x, v => decide (v ≤ x)
 
-/-- The predicate as signed: the field of the value, compared with the value by the operator. -/
+/-- The predicate as submitted: the field of the value, compared with the value by the operator. -/
 def Predicate.eval (p : Predicate) (x : Nat) : Bool := p.op.eval (p.field.read x) p.value
 
 /-- A field of a 256-bit word is at most the field's largest value. -/
@@ -67,7 +65,7 @@ local macro "close" : tactic => `(tactic| (
     Bool.and_eq_true])
   omega))
 
-/-- **The normal form means what the sender signed.** On a 256-bit value, a predicate with no
+/-- **Normalization preserves the submitted predicate.** On a 256-bit value, a predicate with no
 conditions never holds, and otherwise its conditions all hold exactly when it holds. Each
 condition reads the predicate's key and field. -/
 theorem conditions_iff_eval (p : Predicate) {x : Nat} (hx : x < 2 ^ 256) :
@@ -161,15 +159,15 @@ theorem form_equal {p : Predicate} {v : Nat} (h : p.form = .test (.equal v)) : p
 
 /-- Every condition of a transaction on a value that only grows (the block number, the
 timestamp of its window) reads the whole value. -/
-theorem allConditions_monotone_full (t : Tx) :
-    ∀ qk ∈ t.allConditions, qk.1.key.monotone = true → qk.1.field = Field.full := by
+theorem conditions_monotone_full (t : Tx) :
+    ∀ qk ∈ t.conditions, qk.1.key.monotone = true → qk.1.field = Field.full := by
   intro qk hqk hm
-  simp only [Tx.allConditions, List.mem_append, List.mem_singleton, List.mem_map] at hqk
+  simp only [Tx.conditions, List.mem_append, List.mem_singleton, List.mem_map] at hqk
   rcases hqk with ((rfl | hw) | hw) | ⟨q, hq, rfl⟩
   · rfl
   · split at hw <;> simp_all
   · split at hw <;> simp_all
-  · simp only [Tx.conditions, List.mem_flatMap] at hq
+  · simp only [Tx.predicateConditions, List.mem_flatMap] at hq
     obtain ⟨p, -, hq⟩ := hq
     cases hc : p.conditions with
     | none => simp [hc] at hq
@@ -185,14 +183,14 @@ theorem allConditions_monotone_full (t : Tx) :
 /-- **No equality on a growing value.** No condition of a transaction on a value that only grows
 tests equality. -/
 theorem no_equal_on_monotone (t : Tx) :
-    ∀ qk ∈ t.allConditions, qk.1.key.monotone = true → ∀ v, qk.1.test ≠ .equal v := by
+    ∀ qk ∈ t.conditions, qk.1.key.monotone = true → ∀ v, qk.1.test ≠ .equal v := by
   intro qk hqk hm v hv
-  simp only [Tx.allConditions, List.mem_append, List.mem_singleton, List.mem_map] at hqk
+  simp only [Tx.conditions, List.mem_append, List.mem_singleton, List.mem_map] at hqk
   rcases hqk with ((rfl | hw) | hw) | ⟨q, hq, rfl⟩
   · simp at hv
   · split at hw <;> simp_all
   · split at hw <;> simp_all
-  · simp only [Tx.conditions, List.mem_flatMap] at hq
+  · simp only [Tx.predicateConditions, List.mem_flatMap] at hq
     obtain ⟨p, -, hq⟩ := hq
     cases hc : p.conditions with
     | none => simp [hc] at hq
@@ -223,7 +221,7 @@ theorem Condition.expired_final {c : Condition} {x y : Nat}
 fails at every later value, so a transaction removed as expired could never have been
 included. -/
 theorem expired_final (t : Tx) {x y : Nat} :
-    ∀ qk ∈ t.allConditions, qk.1.expired x = true → x ≤ y → qk.1.holds y = false :=
-  fun qk hqk h hxy => Condition.expired_final (allConditions_monotone_full t qk hqk) h hxy
+    ∀ qk ∈ t.conditions, qk.1.expired x = true → x ≤ y → qk.1.holds y = false :=
+  fun qk hqk h hxy => Condition.expired_final (conditions_monotone_full t qk hqk) h hxy
 
 end Mempool

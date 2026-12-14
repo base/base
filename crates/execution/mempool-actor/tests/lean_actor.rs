@@ -54,8 +54,8 @@ use base_mempool_actor::{
     MempoolConfig, NotNowReason, Report, Threads, Verdict,
 };
 use base_mempool_check::{
-    Check, CheckConfig, CheckFinal, CheckNotNow, Head, PooledTx, Predicate, State, StateError,
-    Submission, Validity, ValidityError,
+    Check, CheckConfig, CheckFinal, CheckNotNow, Head, PooledTx, State, StateError, Submission,
+    SubmittedPredicate, Validity, ValidityError,
 };
 use parking_lot::{Condvar, Mutex};
 use proptest::prelude::*;
@@ -175,7 +175,7 @@ fn block_id(hash: B256) -> u64 {
 
 /// A predicate on top of the tag: a subject (storage slots of [`CONTRACT`], then balances,
 /// then nonces of the senders), a comparison and an index into the subject's values.
-type PredSpec = (usize, Op, usize);
+type PredicateSpec = (usize, Op, usize);
 
 fn pred_value(subject: usize, value: usize) -> U256 {
     match subject {
@@ -187,31 +187,31 @@ fn pred_value(subject: usize, value: usize) -> U256 {
 
 /// What a submission sends: a transaction of the corpus, the last block its predicates allow,
 /// and its other predicates.
-type Pick = (usize, u64, Vec<PredSpec>);
+type Pick = (usize, u64, Vec<PredicateSpec>);
 
 /// The predicates a submission carries: its tag, the block-number bound every transaction with
 /// predicates needs, then `specs`.
-fn predicates(index: usize, expiry: u64, specs: &[PredSpec]) -> Vec<Predicate> {
-    let tag = Predicate::Storage {
+fn predicates(index: usize, expiry: u64, specs: &[PredicateSpec]) -> Vec<SubmittedPredicate> {
+    let tag = SubmittedPredicate::Storage {
         address: TAGS,
         slot: U256::from(index),
         mask: U256::MAX,
         op: Op::Ge,
         value: U256::ZERO,
     };
-    let bound = Predicate::BlockNumber { op: Op::Le, value: U256::from(expiry) };
+    let bound = SubmittedPredicate::BlockNumber { op: Op::Le, value: U256::from(expiry) };
     let rest = specs.iter().map(|&(subject, op, value)| {
         let value = pred_value(subject, value);
         match subject {
-            0..3 => Predicate::Storage {
+            0..3 => SubmittedPredicate::Storage {
                 address: CONTRACT,
                 slot: U256::from(subject),
                 mask: U256::MAX,
                 op,
                 value,
             },
-            3..6 => Predicate::Balance { address: address(subject - 3), op, value },
-            _ => Predicate::Nonce { address: address(subject - 6), op, value },
+            3..6 => SubmittedPredicate::Balance { address: address(subject - 3), op, value },
+            _ => SubmittedPredicate::Nonce { address: address(subject - 6), op, value },
         }
     });
     [tag, bound].into_iter().chain(rest).collect()
@@ -228,7 +228,7 @@ const fn op_str(op: Op) -> &'static str {
     }
 }
 
-fn tx_json(index: usize, expiry: u64, specs: &[PredSpec]) -> Value {
+fn tx_json(index: usize, expiry: u64, specs: &[PredicateSpec]) -> Value {
     let tx = &corpus()[index];
     let predicate = |key: &str, arg: u64, op: &str, value: u64| json!({ "key": key, "arg": arg, "offset": 0, "width": 256, "op": op, "value": value });
     let tag = predicate("storage", TAG_BASE + index as u64, "ge", 0);
@@ -262,7 +262,7 @@ fn tx_json(index: usize, expiry: u64, specs: &[PredSpec]) -> Value {
     })
 }
 
-fn submission(index: usize, expiry: u64, specs: &[PredSpec]) -> Submission {
+fn submission(index: usize, expiry: u64, specs: &[PredicateSpec]) -> Submission {
     Submission {
         raw: corpus()[index].raw.clone(),
         sender: None,
@@ -667,7 +667,7 @@ enum BuildAt {
 #[derive(Debug, Clone)]
 enum Step {
     /// Transactions, each with the last block its predicates allow, counted from the next block.
-    Submit(Vec<(usize, i64, Vec<PredSpec>)>),
+    Submit(Vec<(usize, i64, Vec<PredicateSpec>)>),
     /// A past submission again: the same predicates, which the read table answers, or the
     /// others reversed, which the actor checks and the pool compares.
     Again {
@@ -686,7 +686,7 @@ enum Step {
         edits: Edits,
     },
     /// A reorg whose rechecks the worker checks at the abandoned head, while the head moves on:
-    /// the actor rechecks them again at the new head.
+    /// the actor rechecks them at the new head.
     StaleRecheck {
         depth: usize,
         edits: Edits,
@@ -1255,7 +1255,7 @@ fn op() -> impl Strategy<Value = Op> {
 }
 
 /// Predicates that can hold: `< 0` never does, and the check refuses it for good.
-fn pred_specs() -> impl Strategy<Value = Vec<PredSpec>> {
+fn predicate_specs() -> impl Strategy<Value = Vec<PredicateSpec>> {
     prop_oneof![
         2 => Just(Vec::new()),
         1 => prop::collection::vec((0..9usize, op(), 0..8usize), 1..3).prop_map(|specs| {
@@ -1286,11 +1286,11 @@ fn edits() -> impl Strategy<Value = Edits> {
 
 /// A transaction of the corpus, mostly with a block-number bound the check accepts, sometimes
 /// one already passed or too far ahead.
-fn tx_pick() -> impl Strategy<Value = (usize, i64, Vec<PredSpec>)> {
+fn tx_pick() -> impl Strategy<Value = (usize, i64, Vec<PredicateSpec>)> {
     (
         (0..SENDERS, 0..NONCES, 0..FEES.len()),
         prop_oneof![1 => Just(-1i64), 3 => 0..4i64, 6 => 4..31i64, 1 => Just(31i64)],
-        pred_specs(),
+        predicate_specs(),
     )
         .prop_map(|((sender, nonce, fee), after, specs)| {
             (corpus_index(sender, nonce, fee), after, specs)
@@ -1366,11 +1366,11 @@ fn actor_matches_lean_model_past_the_retain_cap() {
     run.stop();
 }
 
-/// A submission whose check reads state at a head the pool has left is checked again at the
+/// A submission whose check reads state at a head the pool has left is rechecked at the
 /// new head, at most twice, then answered `HeadMoving`. Moving the head once under the check
 /// gets it held at the new head.
 #[test]
-fn stale_check_is_checked_again_until_the_head_moves_too_often() {
+fn stale_check_retries_are_bounded() {
     for (moves, expected) in [(1, Verdict::Held), (3, Verdict::NotNow(NotNowReason::HeadMoving))] {
         let mut run = Run::start(TestChain::default(), false);
         run.chain.hold(moves);

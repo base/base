@@ -25,7 +25,7 @@ Funding counts only the charges of transactions with no nonce gap ahead of them 
   `evict_closed`, `pool_full_minTip` and `admit_liveness`) take a newcomer checked at the pool's
   head (`stale := false`). An admission checked at a head the pool left is covered by the
   differential test only.
-- `Mempool/Pool/Meaning.lean`: a predicate's conditions hold exactly when the predicate as signed
+- `Mempool/Pool/Meaning.lean`: a predicate's conditions hold exactly when the submitted predicate
   holds, an expired condition never holds again, and no condition on a growing value is an
   equality.
 - `Mempool/Pool/Ready.lean`: the Ready transactions charging an account fit its balance together, a
@@ -169,13 +169,13 @@ their own, with no model:
 - `crates/execution/mempool-check/tests/evm_agreement.rs` runs the check and the real Base EVM
   (the builder's block executor) on random signed transactions of every poolable type over
   random states. A transaction the check accepts and that is Ready in the next block is never
-  refused by the EVM, and at the funds rule's edge Ethereum costs agree with the EVM to the wei.
+  rejected by the EVM, and at the funds rule's edge Ethereum costs agree with the EVM to the wei.
   A final refusal stays final on every canonical extension of the chain, a refusal from the
-  stateless rules is the same on any state, and the EVM refuses what an EVM rule refuses. Head
+  stateless rules is the same on any state, and corresponding EVM rejections agree. Head
   and block times carry millisecond parts, the block's written to the `BaseTime` predeploy as its
   metadata deposit would, and an executor error that is not a validation error fails the test. One
-  boundary is left out on purpose: above `2^128` wei, a balance no account holds, revm refuses
-  for good a transaction whose gas limit times fee cap overflows a `u128`, which the check,
+  boundary is left out on purpose: above `2^128` wei, a balance no account holds, revm rejects
+  a transaction whose gas limit times fee cap overflows a `u128`, which the check,
   saturating, would accept from an account holding `U256::MAX`.
 - `crates/execution/mempool-check/tests/panic_freedom.rs` calls `Check::shape` and
   `Check::check`, with no `catch_unwind`, on arbitrary bytes, mutated valid encodings, extreme
@@ -196,8 +196,8 @@ types, the builder's selection, the EVM, the models, the manifests or the toolch
 `crates/execution/mempool-reth`, the thin adapter whose `RethBlock::convert` turns a block reth
 executed into the block the pool follows, is not modeled or tested here, nor is the ingress's own
 JSON-RPC server (`server.rs`). The check's agreement with the EVM leaves out balances of `2^128`
-wei and more, where revm refuses for good a payment that overflows a `u128`
-(`OverflowPaymentInTransaction`). Saturation of 256-bit words and restart stay outside the Lean
+wei and more, where revm rejects a payment that overflows a `u128`
+(`OverflowPaymentInTransaction`). Saturation of 256-bit words and process restarts stay outside the Lean
 models, and the wake effect stream is checked against the full index by the pool's differential
 test only. The actor's differential test runs one check worker, while its
 proofs cover every order of messages. The ingress's differential runs never ping and never time

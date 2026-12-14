@@ -6,7 +6,7 @@
 //! and operator fees on the values execution reads. The transactions are signed legacy ones (with
 //! and without a chain id), EIP-2930, EIP-1559 and EIP-7702 ones, with random authorizations,
 //! valid or not, and Base transactions (`0x79`) on the account nonce, on nonce channels or
-//! nonce-free, with or without a payer, a coinbase tip, a delegation and a validity window.
+//! nonceless, with or without a payer, a coinbase tip, a delegation and a protocol window.
 //! Senders may hold plain contract code or an EIP-7702 delegation. Most cases are made valid, then
 //! moved just past one rule, so that they reach the EVM or the rule's edge. The EVM side is the
 //! block executor the builder uses ([`BaseBlockExecutor`]) on the block after the head, with its
@@ -22,10 +22,10 @@
 //! refuses it. Ready means:
 //!
 //! - its nonce is the next of its sequence: the account nonce, the nonce channel word, or for a
-//!   nonce-free transaction an unused one-time id,
+//!   nonceless transaction an unused one-time id,
 //! - its fee cap is at least the block's base fee,
 //! - the block's millisecond time is inside its window (inclusive for a nonce-bearing
-//!   transaction, exclusive at `valid_before` for a nonce-free one),
+//!   transaction, exclusive at `valid_before` for a nonceless one),
 //! - its predicates hold in the block.
 //!
 //! The rest of what the EVM checks the check already decided on the head's own state and limits:
@@ -43,11 +43,11 @@
 //! first phase.
 //!
 //! Where the check's policy leaves headroom under the EVM's rule, the cases cross both edges: a
-//! nonce-free transaction's window may end up to 20 seconds after the head for the check, and up
+//! nonceless transaction's window may end up to 20 seconds after the head for the check, and up
 //! to 30 seconds after the block for the nonce manager.
 //!
 //! Balances stay below `2^128` wei, which no account can hold. Above it they part on overflow:
-//! revm refuses for good a transaction whose gas limit times fee cap does not fit in a `u128`, or
+//! revm rejects a transaction whose gas limit times fee cap does not fit in a `u128`, or
 //! whose gas cost plus value does not fit in a `U256` (`OverflowPaymentInTransaction`), while the
 //! check saturates its cost, so an account holding `U256::MAX` would pass it. Below `2^128` the
 //! check refuses such a transaction for lack of funds.
@@ -98,8 +98,8 @@ use base_common_evm::{
 };
 use base_mempool::{AccountState, CodeHash, Conditional, Op, ReplaySlot, StorageSlot};
 use base_mempool_check::{
-    Check, CheckConfig, CheckError, CheckFinal, CheckNotNow, Head, Predicate, State, StateError,
-    Submission, Validity,
+    Check, CheckConfig, CheckError, CheckFinal, CheckNotNow, Head, State, StateError, Submission,
+    SubmittedPredicate, Validity,
 };
 use proptest::{
     prelude::*,
@@ -293,7 +293,7 @@ struct AccountSpec {
     channels: [U256; 2],
 }
 
-/// A balance, below `2^128` wei: no account holds that much, and revm refuses for good a
+/// A balance, below `2^128` wei: no account holds that much, and revm rejects a
 /// transaction whose gas limit times fee cap does not fit in a `u128`, or whose gas cost plus
 /// value does not fit in a `U256` (`OverflowPaymentInTransaction`), where the check, which
 /// saturates, would accept it from an account holding `U256::MAX`.
@@ -443,7 +443,7 @@ struct TxSpec {
 /// The fields of a Base transaction.
 #[derive(Debug, Clone)]
 struct BaseSpec {
-    /// Key 0, channel 1, channel 2, or nonce-free.
+    /// Key 0, channel 1, channel 2, or nonceless.
     key: u8,
     payer: Option<usize>,
     payer_corrupt: bool,
@@ -995,16 +995,16 @@ fn build(case: &Case) -> Built {
         .predicates
         .iter()
         .map(|&(subject, choice)| match subject {
-            0 => Predicate::BlockNumber {
+            0 => SubmittedPredicate::BlockNumber {
                 op: Op::Le,
                 value: U256::from(head.number + 1 + u64::from(choice)),
             },
-            1 => Predicate::Balance {
+            1 => SubmittedPredicate::Balance {
                 address: sender,
                 op: Op::Ge,
                 value: U256::from(u64::from(choice) * 1_000_000),
             },
-            _ => Predicate::Storage {
+            _ => SubmittedPredicate::Storage {
                 address: Predeploys::L1_BLOCK_INFO,
                 slot: L1BlockInfo::L1_BASE_FEE_SLOT,
                 mask: U256::MAX,
@@ -1020,7 +1020,7 @@ fn build(case: &Case) -> Built {
 }
 
 /// Whether a predicate holds in the block after the head.
-fn predicate_holds(predicate: &Predicate, world: &World, number: u64) -> bool {
+fn predicate_holds(predicate: &SubmittedPredicate, world: &World, number: u64) -> bool {
     let compare = |left: U256, op: Op, right: U256| match op {
         Op::Lt => left < right,
         Op::Le => left <= right,
@@ -1030,11 +1030,11 @@ fn predicate_holds(predicate: &Predicate, world: &World, number: u64) -> bool {
         Op::Ge => left >= right,
     };
     match *predicate {
-        Predicate::BlockNumber { op, value } => compare(U256::from(number), op, value),
-        Predicate::Balance { address, op, value } => {
+        SubmittedPredicate::BlockNumber { op, value } => compare(U256::from(number), op, value),
+        SubmittedPredicate::Balance { address, op, value } => {
             compare(world.account(address).unwrap().balance, op, value)
         }
-        Predicate::Storage { address, slot, mask, op, value } => {
+        SubmittedPredicate::Storage { address, slot, mask, op, value } => {
             compare(world.slot(address, slot) & mask, op, value)
         }
         _ => unreachable!("the cases carry no other predicate"),
@@ -1042,19 +1042,18 @@ fn predicate_holds(predicate: &Predicate, world: &World, number: u64) -> bool {
 }
 
 /// What the EVM did with a transaction in the block after the head: included it with a result
-/// that succeeded, reverted or halted, or refused it with an error.
-type Executed = Result<String, Refused>;
+/// that succeeded, reverted or halted, or rejected it with an error.
+type Executed = Result<String, EvmRejection>;
 
-/// An EVM refusal: its error, and the rule it is for when [`EvmRule`] names it.
+/// An EVM rejection: its error, and the rule it is for when [`EvmRule`] names it.
 #[derive(Debug)]
-struct Refused {
+struct EvmRejection {
     rule: Option<EvmRule>,
     error: String,
 }
 
-/// A rule the EVM refuses a transaction for: one the check refuses it for good for too, or one
-/// a Base transaction's execution checks before them (its window, its one-time id, its nonce
-/// channel's word, a nonce ahead of its sequence).
+/// An EVM rule corresponding to a final refusal by the check, or a rule that Base execution
+/// evaluates first (the protocol window, one-time id, nonce channel or account nonce).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EvmRule {
     ChainId,
@@ -1117,7 +1116,7 @@ impl EvmRule {
         })
     }
 
-    /// Whether an EVM refusing for `self` agrees with a check refusing for `expected`: the same
+    /// Whether the EVM rejection `self` agrees with the check's `expected` rule: the same
     /// rule, or one the EVM validates first, so that it never reaches `expected`.
     fn agrees_with(self, expected: Self, base: bool) -> bool {
         let order: &[Self] = if base { &Self::BASE_ORDER } else { &Self::ETHEREUM_ORDER };
@@ -1213,7 +1212,7 @@ fn execute(world: &World, head: &HeadSpec, tx: &BasePooledTransaction, raw: &Byt
     match executor.execute_transaction_without_commit(WithEncoded::new(raw.clone(), recovered)) {
         Ok(result) => Ok(format!("{:?}", result.inner.result.result)),
         Err(BlockExecutionError::Validation(error)) => {
-            Err(Refused { rule: EvmRule::of(&error), error: format!("{error:?}") })
+            Err(EvmRejection { rule: EvmRule::of(&error), error: format!("{error:?}") })
         }
         // A database or internal fault is no verdict on the transaction: counted as a refusal,
         // it would pass for agreement with a refusal of the check.
@@ -1345,7 +1344,7 @@ fn soundness_reaches_the_evm_with_every_kind() {
 }
 
 /// Soundness on one case: a transaction the check accepts and that is Ready in the next block is
-/// never refused by the EVM. Counts the case in `reached`, by kind, when it reaches the EVM.
+/// never rejected by the EVM. Counts the case in `reached`, by kind, when it reaches the EVM.
 fn soundness(case: &Case, reached: &[AtomicUsize; 5]) -> Result<(), TestCaseError> {
     let built = build(case);
     let head = case.head.head(&built.world);
@@ -1360,7 +1359,7 @@ fn soundness(case: &Case, reached: &[AtomicUsize; 5]) -> Result<(), TestCaseErro
     let executed = execute(&built.world, &case.head, &built.tx, &built.submission.raw);
     prop_assert!(
         executed.is_ok(),
-        "the check accepted a Ready transaction the EVM refused: {executed:?}"
+        "the check accepted a Ready transaction the EVM rejected: {executed:?}"
     );
 
     // The funds rule at its edge: each charged account holds exactly what the check charges
@@ -1374,7 +1373,7 @@ fn soundness(case: &Case, reached: &[AtomicUsize; 5]) -> Result<(), TestCaseErro
     let again = check.check(&head, &tight, built.submission.clone());
     prop_assert!(again.is_ok(), "refused at the exact cost: {:?}", again.err());
     let executed = execute(&tight, &case.head, &built.tx, &built.submission.raw);
-    prop_assert!(executed.is_ok(), "the EVM refused at the exact cost: {executed:?}");
+    prop_assert!(executed.is_ok(), "the EVM rejected at the exact cost: {executed:?}");
     for (index, charge) in facts.charges().iter().enumerate() {
         let cost = facts.cost(index, &prices);
         if cost.is_zero() {
@@ -1407,14 +1406,14 @@ proptest! {
     #![proptest_config(config(256))]
 
     /// Soundness: a transaction the check accepts and that is Ready in the next block is never
-    /// refused by the EVM.
+    /// rejected by the EVM.
     #[test]
     fn checked_and_ready_transactions_execute(case in case()) {
         soundness(&case, &Default::default())?;
     }
 
     /// Finality: a final refusal stays final on canonical extensions, a refusal from the
-    /// stateless rules is the same on any state, and the EVM refuses what an EVM rule refuses.
+    /// stateless rules is independent of state, and corresponding EVM rejections agree.
     #[test]
     fn final_refusals_stay_final(case in case(), extension in extension()) {
         let built = build(&case);
@@ -1453,7 +1452,7 @@ proptest! {
 
         if let Some(expected) = EvmRule::of_check(&error) {
             // In a block that refuses nothing else: no block gas or DA limit in reach, no base
-            // fee, and senders and payers that can pay, so the EVM refuses for a rule of the
+            // fee, and senders and payers that can pay, so the EVM rejects it for a rule of the
             // transaction alone.
             let mut roomy = case.head;
             roomy.gas_limit = ROOMY_GAS_LIMIT;
@@ -1465,13 +1464,13 @@ proptest! {
             let executed = execute(&funded, &roomy, &built.tx, &built.submission.raw);
             let base = matches!(built.tx, BasePooledTransaction::Base(_));
             prop_assert!(
-                matches!(&executed, Err(Refused { rule: Some(rule), .. })
+                matches!(&executed, Err(EvmRejection { rule: Some(rule), .. })
                     if rule.agrees_with(expected, base)),
                 "the check refused {:?} for good, the EVM {}",
                 error,
                 match &executed {
                     Ok(result) => format!("included it: {result}"),
-                    Err(refused) => format!("refused it: {}", refused.error),
+                    Err(rejection) => format!("rejected it: {}", rejection.error),
                 }
             );
         }

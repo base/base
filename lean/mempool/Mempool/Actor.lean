@@ -90,7 +90,7 @@ structure Record where
   hash : Nat
   lane : LaneKey
   nonce : Nat
-  cond : Condition
+  waitsOn : Condition
   /-- Tip term, cap term and arrival over the lane prefix (`Terms`). -/
   terms : Nat × Nat × Nat
   /-- Which conditions fail at the head (`Unmet`). -/
@@ -100,7 +100,7 @@ structure Record where
 /-- Whether two records agree but for their sequence: a record is set again only when this
 fails. -/
 def Record.same (a b : Record) : Bool :=
-  a.hash == b.hash && decide (a.lane = b.lane) && a.nonce == b.nonce && decide (a.cond = b.cond) &&
+  a.hash == b.hash && decide (a.lane = b.lane) && a.nonce == b.nonce && decide (a.waitsOn = b.waitsOn) &&
     decide (a.terms = b.terms) && decide (a.unmet = b.unmet)
 
 /-- The standing a woken transaction takes once Ready, at `baseFee` (`Wakeable::standing`). -/
@@ -109,7 +109,7 @@ def Record.standing (r : Record) (baseFee : Nat) : Standing :=
 
 /-- The record of pooled transaction `e`, wakeable under `c`, set at `seq`. -/
 def recordOf (s : State) (e : Entry) (c : Condition) (seq : Nat) : Record :=
-  { hash := e.hash, lane := e.lane, nonce := e.nonce, cond := c,
+  { hash := e.hash, lane := e.lane, nonce := e.nonce, waitsOn := c,
     terms := (tipTerm s.pool.txs e, capTerm s.pool.txs e, arrival s.pool.txs e),
     unmet := (live s.world e).map (·.2.2), setSeq := seq }
 
@@ -148,7 +148,7 @@ inductive Verdict where
   | checkFunds
   deriving DecidableEq, Repr
 
-/-- Blocks a transaction with predicates may wait for at most: 60 seconds of 2-second blocks
+/-- Blocks a validity transaction may wait for at most: 60 seconds of 2-second blocks
 (`Validity::MAX_EXPIRY_SECS`). -/
 def maxExpiryBlocks : Nat := 30
 
@@ -207,7 +207,7 @@ def head (A : Actor) : Nat := (A.ring.getLast?.map (·.block.hash)).getD 0
 def wakeAt (A : Actor) (k : Key) (parent seq old new : Nat) : List Record :=
   if A.tableHead != parent then [] else
   A.wake.filter fun r =>
-    r.cond.key == k && decide (r.setSeq ≤ seq) && !r.cond.holds old && r.cond.holds new
+    r.waitsOn.key == k && decide (r.setSeq ≤ seq) && !r.waitsOn.holds old && r.waitsOn.holds new
 
 /-- One pool input, its wake records set at `seq`. -/
 def feed (A : Actor) (seq : Nat) (i : Input) : Actor × Option Admission × List (Tx × Removal) :=
@@ -229,7 +229,7 @@ def applyAll (A : Actor) (head : Nat) (inputs : List Input) :
   let (A', as, gone) := feedAll (A.seq + 1) A inputs
   ({ A' with tableHead := head, seq := A.seq + 1 }, as, gone)
 
-/-- Queues what left to be checked again, and returns what a reorg would recheck, the included
+/-- Queues what left to be rechecked, and returns what a reorg would recheck, the included
 transactions (`Actor::react`), then what left for good: replay slot consumed, expired, replaced,
 evicted or rejected. Rust keeps no trace of the latter; the model returns them for the proofs. -/
 def react (A : Actor) (gone : List (Tx × Removal)) :

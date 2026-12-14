@@ -1,5 +1,5 @@
-//! Predicates, the comparisons a sender signs, and conditions, what must hold at inclusion, on
-//! one value of the chain or of the next block.
+//! A predicate is a comparison submitted with a transaction. The pool derives conditions
+//! from predicates, the fee cap and the protocol window to decide when the transaction can run.
 
 use alloy_primitives::{Address, U256};
 
@@ -183,8 +183,7 @@ pub enum SubjectKind {
     Number,
 }
 
-/// A predicate: `subject op value`, which the sender signs and which must hold when the
-/// transaction is included.
+/// A predicate: a submitted comparison (`subject op value`) that must hold at inclusion.
 ///
 /// A pooled transaction holds its predicates in this form only, so the subject is stored flat
 /// (88 bytes instead of 104 for an enum of subjects) and read back with [`Self::subject`]. Every
@@ -325,8 +324,7 @@ impl Test {
     }
 }
 
-/// A condition: what must hold at inclusion, in the normal form the pool stores. One field of
-/// one value, and a test on it that depends on the value.
+/// A condition is a normalized test on one field of a chain or block value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Condition {
     /// The value read.
@@ -356,8 +354,8 @@ impl Condition {
     }
 }
 
-/// What the pool reads of a transaction to derive its conditions: the predicates its sender
-/// signed and its protocol window. The pool stores neither the conditions nor their kinds. It
+/// What the pool reads of a transaction to derive its conditions: its submitted predicates
+/// and its protocol window. The pool stores neither the conditions nor their kinds. It
 /// derives them from these whenever it needs them, so they cannot drift from the transaction.
 ///
 /// A transaction numbers its conditions in one order: the fee cap against the base fee first

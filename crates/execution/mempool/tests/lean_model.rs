@@ -10,7 +10,7 @@
 //!
 //! The inputs cover the model's scope: predicates on balances, nonces, storage slots (whole
 //! words and byte fields) and block number, predicates that always hold, nonce channels whose
-//! words stay below `2^64`, and no `restart`. After each input the pool also audits its own indexes.
+//! words stay below `2^64`, and pool resyncs. After each input the pool also audits its own indexes.
 //! Some transactions reach the edges of the values the model covers ([`Boundary`]): fees around
 //! the rank clamp, funded by a balance far above them, a gas limit of one and a nonce one below
 //! the largest. `U256` and `u64` saturation is outside the model.
@@ -326,7 +326,7 @@ struct BlockSpec {
     balances: Vec<(usize, usize)>,
     bumps: Vec<(usize, u64)>,
     include: bool,
-    /// Writes to the predicate slots: (slot, low byte, second byte).
+    /// Writes to storage slots read by predicates: (slot, low byte, second byte).
     storage: Vec<(u64, u64, u64)>,
     /// Channels moved forward: (sender, channel, by).
     channels: Vec<(usize, usize, u64)>,
@@ -1268,13 +1268,8 @@ fn always_true_predicate_is_charged() {
     assert_eq!(admissions[1], Admission::Held);
 }
 
-/// A transaction behind a nonce gap holds none of its payer's balance. The paymaster, sender 3,
-/// has a balance of 100 units of 10,000 wei. The attacker, sender 1, signs nonce 1 with no nonce
-/// 0, of 10,000 gas at a fee cap of 100, costing the paymaster all 100 units: it passes admission,
-/// which checks one transaction alone, but cannot execute. The honest user, sender 2, then sends
-/// nonce 0 at a fee cap of 50, costing the same paymaster 50 units. Counting the gapped charge
-/// would leave the paymaster 50 units short and park the honest transaction. It is Ready, in the
-/// pool and in the model.
+/// Sender 3 pays for both transactions. The first could spend the entire balance but has a
+/// nonce gap. Its charge must not keep the second transaction from becoming Ready.
 #[test]
 #[ignore = "needs the Lean model: run lean/mempool/check.sh"]
 fn gapped_sponsored_tx_does_not_freeze_payer() {
@@ -1298,7 +1293,7 @@ fn gapped_sponsored_tx_does_not_freeze_payer() {
             boundary: None,
         })
     };
-    let paymaster = Action::Block(BlockSpec {
+    let fund_payer = Action::Block(BlockSpec {
         balances: vec![(3, 1)],
         bumps: Vec::new(),
         include: false,
@@ -1309,7 +1304,7 @@ fn gapped_sponsored_tx_does_not_freeze_payer() {
         one_time_ids: Vec::new(),
     });
     let (admissions, ready) =
-        run(config(), vec![paymaster, sponsored(1, 2, 100), sponsored(2, 1, 50)]).unwrap();
+        run(config(), vec![fund_payer, sponsored(1, 2, 100), sponsored(2, 1, 50)]).unwrap();
     assert_eq!(admissions, [Admission::Held; 2]);
     assert_eq!(ready, BTreeMap::from([(0, false), (1, true)]));
 }

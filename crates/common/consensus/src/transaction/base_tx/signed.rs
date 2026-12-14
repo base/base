@@ -158,12 +158,12 @@ pub enum TxBaseStaticError {
 /// **milliseconds** (the EIP evaluates `block.timestamp * 1000` against
 /// `valid_after`/`valid_before`). All variants except [`Self::NonceFreeMalformed`]
 /// describe a relationship between the window bounds and `now`.
-/// [`Self::NonceFreeMalformed`] is the exception: it reports a nonce-free
+/// [`Self::NonceFreeMalformed`] is the exception: it reports a nonceless
 /// *structural* precondition (`nonce_sequence`/`valid_before` field constraints)
 /// that does not depend on `now`. It lives here — rather than in
 /// [`TxBaseSigned::validate_static`] — only because those preconditions gate
-/// the very nonce-free window checks that follow it, so validating them in the
-/// same pass keeps the nonce-free rules in one place.
+/// the very nonceless window checks that follow it, so validating them in the
+/// same pass keeps the nonceless rules in one place.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum TxBaseTimestampError {
     /// Nonce-free mode (`nonce_key == NONCE_KEY_MAX`) requires `nonce_sequence
@@ -174,11 +174,11 @@ pub enum TxBaseTimestampError {
     /// docs).
     #[error("nonce-free transaction must set a non-zero valid_before and a zero nonce sequence")]
     NonceFreeMalformed,
-    /// A nonce-free transaction's `valid_before` is at or before the reference
+    /// A nonceless transaction's `valid_before` is at or before the reference
     /// time, so it has already elapsed and can never be included.
     #[error("nonce-free transaction validity window has already elapsed")]
     NonceFreeExpired,
-    /// A nonce-free transaction's `valid_before` is further into the future than
+    /// A nonceless transaction's `valid_before` is further into the future than
     /// the permitted [`TxBaseConstants::NONCE_FREE_MAX_EXPIRY_WINDOW`].
     #[error("nonce-free transaction validity window exceeds the maximum admission window")]
     NonceFreeExpiryTooFar,
@@ -293,7 +293,7 @@ impl TxBaseSigned {
     }
 
     /// Validates the validity-window admission rules for nonce-bearing and
-    /// nonce-free transactions against a single caller-supplied `now` value.
+    /// nonceless transactions against a single caller-supplied `now` value.
     ///
     /// `now` is the block's Unix timestamp in **milliseconds**: from Denim,
     /// `block.timestamp * 1000` plus the `BaseTime` millisecond part, so it
@@ -312,16 +312,16 @@ impl TxBaseSigned {
         let valid_after = tx.valid_after_ms();
         if tx.nonce_key == TxBaseConstants::NONCE_KEY_MAX {
             // Structural precondition first (independent of `now`).
-            self.validate_nonce_free_shape()?;
+            self.validate_nonceless_shape()?;
             if valid_after != 0 && now < valid_after {
                 return Err(TxBaseTimestampError::NotYetValid);
             }
-            // Exclusive for nonce-free transactions (see `last_valid_ms`): the
+            // Exclusive for nonceless transactions (see `last_valid_ms`): the
             // nonce-manager ring only records a strictly-future `valid_before`.
             if tx.is_expired_at(now) {
                 return Err(TxBaseTimestampError::NonceFreeExpired);
             }
-            self.validate_nonce_free_horizon(now)?;
+            self.validate_nonceless_horizon(now)?;
         } else {
             if valid_after != 0 && now < valid_after {
                 return Err(TxBaseTimestampError::NotYetValid);
@@ -335,23 +335,23 @@ impl TxBaseSigned {
         Ok(())
     }
 
-    /// Validates the shape of a nonce-free transaction, which does not depend on
+    /// Validates the shape of a nonceless transaction, which does not depend on
     /// any reference time: a zero `nonce_sequence` and a non-zero `valid_before`.
     ///
-    /// The caller checks that the transaction is nonce-free
+    /// The caller checks that the transaction is nonceless
     /// (`nonce_key == NONCE_KEY_MAX`).
-    pub const fn validate_nonce_free_shape(&self) -> Result<(), TxBaseTimestampError> {
+    pub const fn validate_nonceless_shape(&self) -> Result<(), TxBaseTimestampError> {
         if self.tx.nonce_sequence != 0 || self.tx.valid_before == 0 {
             return Err(TxBaseTimestampError::NonceFreeMalformed);
         }
         Ok(())
     }
 
-    /// Validates that a nonce-free transaction's window ends within
+    /// Validates that a nonceless transaction's window ends within
     /// [`TxBaseConstants::NONCE_FREE_MAX_EXPIRY_WINDOW`] of `now`, in
     /// milliseconds: the nonce manager records its one-time id only then.
     /// A later `now` may accept a transaction this refuses.
-    pub const fn validate_nonce_free_horizon(&self, now: u64) -> Result<(), TxBaseTimestampError> {
+    pub const fn validate_nonceless_horizon(&self, now: u64) -> Result<(), TxBaseTimestampError> {
         if self.tx.valid_before_ms()
             > now.saturating_add(TxBaseConstants::NONCE_FREE_MAX_EXPIRY_WINDOW)
         {

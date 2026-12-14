@@ -4,7 +4,7 @@ The check of the Base mempool: transaction validation that turns a submitted tra
 the facts the pool admits (`Checked`), or refuses it, by reading state at one head. A refusal
 is final (`CheckFinal`) when no later head accepts the same bytes, and not now (`CheckNotNow`)
 when only this head refuses them: a fork not active yet, gas or a DA footprint above the head's
-block gas limit, a nonce-free window or a predicate expiry that ends too far after the head,
+block gas limit, a nonceless window or a predicate expiry that ends too far after the head,
 or an account that cannot pay.
 
 ## Overview
@@ -37,9 +37,9 @@ Each transaction type reduces to what the pool reads of it: its facts, and throu
 
 | | Legacy, EIP-2930, EIP-1559, EIP-7702 | Base transaction (`0x79`) |
 | --- | --- | --- |
-| Replay slot | account nonce | account nonce (key zero), the sender's nonce channel for any other key, read from its nonce manager slot, or the one-time id of a nonce-free transaction (maximum key) |
+| Replay slot | account nonce | account nonce (key zero), a nonce channel for keys between zero and the maximum (exclusive), or the one-time id of a nonceless transaction (maximum key) |
 | Charges | sender: fees and value | payer: fees on gas plus payer authentication; sender: coinbase tip |
-| Window | none | `valid_after` to `valid_before`, inclusive, exclusive when nonce-free |
+| Window | none | `valid_after` to `valid_before`, inclusive, exclusive when nonceless |
 | Predicates | validity predicates | validity predicates |
 
 Each account is charged what execution takes from it before running the transaction. An
@@ -61,7 +61,8 @@ its sender, the account that pays its gas (its payer, or else its sender), and i
 compressed size. It holds its predicates once: the pool derives its conditions from them
 (`Conditional`), and the submitted form is derived back from them (`PooledTx::validity`).
 
-Validity predicates (balance, nonce, masked storage, block number) become pool conditions. A
+The check converts each `SubmittedPredicate` to the pool's `Predicate` after validating its
+storage mask and value, if present. The pool derives conditions from these predicates. A
 storage mask must be one run of whole bytes, as compilers lay out storage. Predicates must expire (`Validity::check_expiry`): one
 bounds the block number from above, and the tightest bound is neither before the next block
 nor more than `Validity::MAX_EXPIRY_SECS` (60 s) of blocks after it. A missing or passed bound

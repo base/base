@@ -502,7 +502,7 @@ theorem sync_conservation (bs : Blocks) (c : Chain) (A : Actor) (target : Block)
 is filed under, and its terms. -/
 def Matches (s : State) (e : Entry) (r : Record) : Prop :=
   r.hash = e.hash ∧ r.lane = e.lane ∧ r.nonce = e.nonce ∧
-    wakeable s.pool.txs s.world e = some r.cond ∧
+    wakeable s.pool.txs s.world e = some r.waitsOn ∧
     r.terms = (tipTerm s.pool.txs e, capTerm s.pool.txs e, arrival s.pool.txs e)
 
 theorem refresh_matches (old : List Record) (s : State) (seq : Nat) :

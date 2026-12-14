@@ -261,8 +261,7 @@ impl ReplicaApiImpl {
         results
     }
 
-    /// Holds a transaction's validity sidecar to this replica's limits
-    /// ([`TransactionValidity::admit`]), and counts the sidecars it accepts.
+    /// Checks the replica's predicate limit and signature policy ([`TransactionValidity::admit`]).
     fn check_validity(&self, validity: &TransactionValidity) -> RpcResult<()> {
         validity.admit(self.max_validity_predicates, self.validity_signature_mode).map_err(
             |error| {

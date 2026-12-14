@@ -30,7 +30,7 @@ alone, and reads nothing else:
 
 - Changes are the accounts and slots whose value moved: a bundle also lists what the block
   loaded without changing.
-- Each nonce-free Base transaction gives the one-time id it consumed. The ids come from the
+- Each nonceless Base transaction gives the one-time id it consumed. The ids come from the
   transactions, since the nonce manager records a hash of each id, which cannot be read back.
 - The head's rollup fees come from the block's L1 info transaction (`Head::from_l1_info`),
   which is what the block's state holds once it executed. Genesis has no L1 info
