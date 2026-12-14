@@ -295,14 +295,28 @@ async fn simulation_reports_post_isthmus_withdrawals_root() -> eyre::Result<()> 
         )
         .await?;
         assert_eq!(roots, vec![written_root.clone(), genesis_root.clone()]);
-        // Replacing the storage drops slot 2 without an explicit zero.
+        // A replacement persists into later blocks, and a second one drops slot 2 and its
+        // explicit zero slot.
+        let replace = |entries| json!({ (passer.to_string()): { "state": slots(entries) } });
         let roots = simulate(
             trace_transfers,
             json!("latest"),
-            json!([{ "stateOverrides": { (passer.to_string()): { "state": slots(&[(1, 0xaa)]) } } }]),
+            json!([
+                { "stateOverrides": replace(&[(1, 0xaa), (2, 0xbb)]) },
+                {},
+                { "stateOverrides": replace(&[(1, 0xaa), (3, 0)]) },
+            ]),
         )
         .await?;
-        assert_eq!(roots, vec![genesis_root.clone()]);
+        assert_eq!(roots, vec![written_root.clone(), written_root.clone(), genesis_root.clone()]);
+        // Clearing code, nonce and balance makes the override a new account, so the EVM no longer
+        // reads genesis slot 1 and the root covers only the override's zero slot: the empty root.
+        let fresh =
+            json!({ (passer.to_string()): { "code": "0x", "stateDiff": slots(&[(2, 0)]) } });
+        let roots =
+            simulate(trace_transfers, json!("latest"), json!([{ "stateOverrides": fresh }]))
+                .await?;
+        assert_eq!(roots, vec![json!(keccak256([0x80]))]);
 
         // The default proof window is 0: an untouched passer still reuses genesis's root, but
         // layering a write over genesis's trie is refused like `eth_getProof`.

@@ -165,6 +165,8 @@ where
         let permit =
             self.acquire_owned_blocking_io().await.map_err(|_| EthApiError::InternalEthError)?;
 
+        // Read before resolving `block`, so a new head cannot push `latest` out of the proof window.
+        let best_number = self.provider().best_block_number().map_err(Self::Error::from_eth_err)?;
         let base_block = self
             .recovered_block(block)
             .await?
@@ -182,7 +184,7 @@ where
                 (&state_provider).into_evm_state_provider(),
             ));
             let mut parent = parent;
-            let base_number = parent.number();
+            let depth = best_number.saturating_sub(parent.number());
 
             let chain_spec = this.provider().chain_spec();
             let genesis = chain_spec.genesis_header();
@@ -347,7 +349,7 @@ where
                     // Without state roots, reth assembles the block against a no-op provider,
                     // which zeroes the withdrawals root.
                     let root = this
-                        .simulated_withdrawals_root(&db, &parent, &state_provider, base_number)
+                        .simulated_withdrawals_root(&db, &parent, &state_provider, depth)
                         .map_err(Self::Error::from_eth_err)?;
                     let (body, senders) = block.split();
                     let (mut header, body) =
@@ -475,22 +477,23 @@ where
     /// Returns the `L2ToL1MessagePasser` storage root after a block simulated on `db` without
     /// state roots, which is the post-Isthmus `withdrawalsRoot`.
     ///
-    /// An untouched passer keeps a post-Isthmus parent's root, and storage replaced by a `state`
-    /// override is rooted over its cached slots alone. Other changes are layered over the trie of
-    /// block `base_number`, which, as for `eth_getProof`, must be within the proof window.
+    /// An untouched passer keeps a post-Isthmus parent's root, and storage the cache fully knows,
+    /// such as one replaced by a `state` override, is rooted over its cached slots alone. Other
+    /// changes are layered over the trie of the base block, `depth` blocks below the head, which,
+    /// as for `eth_getProof`, must be within the proof window.
     pub fn simulated_withdrawals_root<DB>(
         &self,
         db: &State<DB>,
         parent: &SealedHeader<Header>,
         state: &impl StorageRootProvider,
-        base_number: u64,
+        depth: u64,
     ) -> Result<B256, EthApiError> {
         let passer = Predeploys::L2_TO_L1_MESSAGE_PASSER;
         let changed =
             db.cache.accounts.get(&passer).filter(|cached| !cached.status.is_not_modified());
         let storage =
             changed.and_then(|cached| cached.account.as_ref()).map(|account| &account.storage);
-        if changed.is_some_and(|cached| cached.status.was_destroyed()) {
+        if changed.is_some_and(|cached| cached.status.is_storage_known()) {
             return Ok(storage_root_unhashed(
                 storage
                     .into_iter()
@@ -508,8 +511,7 @@ where
         {
             return Ok(root);
         }
-        let best_number = self.provider().best_block_number()?;
-        if best_number.saturating_sub(base_number) > self.inner.eth_api.eth_proof_window() {
+        if depth > self.inner.eth_api.eth_proof_window() {
             return Err(EthApiError::ExceedsMaxProofWindow);
         }
         Ok(state.storage_root(
