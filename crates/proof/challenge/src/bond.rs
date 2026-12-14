@@ -969,24 +969,9 @@ mod tests {
 
         async fn send_async(
             &self,
-            candidate: base_tx_manager::TxCandidate,
+            _candidate: base_tx_manager::TxCandidate,
         ) -> base_tx_manager::SendHandle {
-            self.calls.lock().unwrap().push(candidate);
-            let started = Arc::clone(&self.started);
-            let release = Arc::clone(&self.release);
-            let response_is_closed = self.response_is_closed;
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            tokio::spawn(async move {
-                started.notify_one();
-                release.notified().await;
-                let response = if response_is_closed {
-                    Err(TxManagerError::ChannelClosed)
-                } else {
-                    Ok(receipt_with_status(true, B256::ZERO))
-                };
-                let _ = tx.send(response);
-            });
-            base_tx_manager::SendHandle::new(rx)
+            unimplemented!("not needed for these tests")
         }
 
         fn sender_address(&self) -> Address {

@@ -1216,10 +1216,8 @@ impl TxManager for BondBlockingTxManager {
         Ok(receipt_with_status(true, DEFAULT_TX_HASH))
     }
 
-    async fn send_async(&self, candidate: TxCandidate) -> SendHandle {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let _ = tx.send(self.send(candidate).await);
-        SendHandle::new(rx)
+    async fn send_async(&self, _candidate: TxCandidate) -> SendHandle {
+        unimplemented!("not needed for these tests")
     }
 
     fn sender_address(&self) -> Address {
