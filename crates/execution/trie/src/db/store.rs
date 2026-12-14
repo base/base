@@ -617,9 +617,6 @@ impl BaseProofsStore for MdbxProofsStorage {
     where
         Self: 'tx;
 
-    // Keep MDBX batches small because `prune_earliest_state` runs inside a single write txn.
-    const DEFAULT_PRUNE_BATCH_SIZE: u64 = 2_000;
-
     fn ro_tx<'tx>(&'tx self) -> BaseProofsStorageResult<Self::Tx<'tx>> {
         Ok(self.env.tx()?)
     }

@@ -17,10 +17,6 @@ use reth_cli_commands::common::{AccessRights, CliNodeTypes, Environment, Environ
 use reth_node_core::version::version_metadata;
 use tracing::info;
 
-/// Default offline prune batch size for MDBX, kept smaller than `RocksDB` to bound the single
-/// MDBX write transaction's lock hold and dirty-page footprint.
-const DEFAULT_MDBX_PRUNE_BATCH_SIZE: u64 = 1_000;
-
 /// Prunes the proofs storage by removing old proof history and state updates.
 #[derive(Debug, Parser)]
 pub struct PruneCommand<C: ChainSpecParser> {
@@ -66,8 +62,8 @@ pub struct PruneCommand<C: ChainSpecParser> {
     /// The batch size for pruning operations.
     ///
     /// Each batch materializes up to this many blocks of change-set keys before committing, so
-    /// reduce this value to bound memory usage when pruning a large range. Defaults to `10_000`
-    /// for `RocksDB` and `1_000` for `MDBX`.
+    /// reduce this value to bound memory usage when pruning a large range. Defaults to the
+    /// storage backend's `DEFAULT_PRUNE_BATCH_SIZE` (`10_000` for `RocksDB`, `2_000` for `MDBX`).
     #[arg(
         long = "proofs-history.prune-batch-size",
         visible_alias = "proofs.prune-batch-size",
@@ -118,9 +114,7 @@ impl<C: ChainSpecParser<ChainSpec = BaseChainSpec>> PruneCommand<C> {
                     storage,
                     provider_factory,
                     proofs_history_window,
-                    proofs_history_prune_batch_size.unwrap_or(
-                        <RocksdbProofsStorage as BaseProofsStore>::DEFAULT_PRUNE_BATCH_SIZE,
-                    ),
+                    proofs_history_prune_batch_size,
                 )?;
             }
             ProofsHistoryDbBackend::Mdbx => {
@@ -133,7 +127,7 @@ impl<C: ChainSpecParser<ChainSpec = BaseChainSpec>> PruneCommand<C> {
                     storage,
                     provider_factory,
                     proofs_history_window,
-                    proofs_history_prune_batch_size.unwrap_or(DEFAULT_MDBX_PRUNE_BATCH_SIZE),
+                    proofs_history_prune_batch_size,
                 )?;
             }
         }
@@ -144,7 +138,7 @@ impl<C: ChainSpecParser<ChainSpec = BaseChainSpec>> PruneCommand<C> {
         storage: BaseProofsStorage<Arc<S>>,
         hash_reader: H,
         proofs_history_window: u64,
-        proofs_history_prune_batch_size: u64,
+        proofs_history_prune_batch_size: Option<u64>,
     ) -> eyre::Result<()>
     where
         S: BaseProofsStore + 'static,
@@ -163,7 +157,7 @@ impl<C: ChainSpecParser<ChainSpec = BaseChainSpec>> PruneCommand<C> {
             storage,
             hash_reader,
             proofs_history_window,
-            proofs_history_prune_batch_size,
+            proofs_history_prune_batch_size.unwrap_or(S::DEFAULT_PRUNE_BATCH_SIZE),
         );
         pruner.run();
         Ok(())
