@@ -233,6 +233,18 @@ impl WriteFence {
     }
 }
 
+/// A dormancy index a discard set aside. It holds the whole index so that freeing it, which costs
+/// one entry per transaction, happens after its transactions are ready again and outside the
+/// validity pool's lock.
+#[derive(Debug, Default)]
+pub(crate) struct SetAsideIndex {
+    _index: ParkedPredicateIndex<()>,
+    _block_releases: BTreeMap<u64, B256Set>,
+    _lanes: HashMap<LaneId, TxHash>,
+    /// Where each transaction was dormant.
+    pub entries: B256Map<(DormantSlot, Option<u64>)>,
+}
+
 /// The validity pool's dormancy index and the build lifecycle that scopes it to one tip; see the
 /// crate README.
 #[derive(Debug, Default)]
@@ -244,6 +256,9 @@ pub(crate) struct Dormancy {
     /// Dormant transactions blocked on a block number, by the first block that satisfies it.
     block_releases: BTreeMap<u64, B256Set>,
     lanes: HashMap<LaneId, TxHash>,
+    /// The index a discard set aside, until its transactions are ready again. Nothing becomes
+    /// dormant meanwhile, so the index stays empty and a later discard sets nothing more aside.
+    pub set_aside: Option<SetAsideIndex>,
     /// Pooled transactions waiting for classification against the tip.
     pub queue: IndexSet<TxHash>,
     /// What the owning build wrote on top of the tip. Behind its own lock so a commit records into
@@ -336,12 +351,16 @@ impl Dormancy {
         self.classified_mid_build.clear();
     }
 
-    /// Empties the index, returning where each transaction was dormant.
-    pub(crate) fn take_slots(&mut self) -> Vec<DormantSlot> {
-        self.index = ParkedPredicateIndex::default();
-        self.block_releases.clear();
-        self.lanes.clear();
-        self.entries.drain().map(|(_, (slot, _))| slot).collect()
+    /// Empties the index in constant time by setting it aside. Only called while no index is set
+    /// aside, since the index stays empty until the set-aside one is restored.
+    pub(crate) fn set_index_aside(&mut self) {
+        debug_assert!(self.set_aside.is_none(), "an index is already set aside");
+        self.set_aside = Some(SetAsideIndex {
+            _index: std::mem::take(&mut self.index),
+            _block_releases: std::mem::take(&mut self.block_releases),
+            _lanes: std::mem::take(&mut self.lanes),
+            entries: std::mem::take(&mut self.entries),
+        });
     }
 
     /// The dormant transactions whose block-number blocker `block` satisfies.
