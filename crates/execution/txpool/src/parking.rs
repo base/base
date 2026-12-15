@@ -501,6 +501,12 @@ where
 {
     fn park(&mut self, transaction: &Arc<ValidPoolTransaction<T>>) {
         let lane = BestTransactionLane::for_transaction(transaction);
+        // A parked head with nothing buffered yet is held like one parked at the source.
+        if let Some(state) = lane.and_then(|lane| self.lanes.get_mut(&lane))
+            && matches!(state, BestTransactionLaneState::Occupied(buffered) if buffered.is_empty())
+        {
+            *state = BestTransactionLaneState::Held;
+        }
         self.parked.insert(*transaction.hash(), (Arc::clone(transaction), lane));
     }
 
@@ -926,6 +932,39 @@ mod tests {
         assert!(best.promote(*held.hash()));
         assert_eq!(best.next().unwrap().hash(), held.hash());
         best.mark_committed(&held);
+        assert_eq!(best.next().unwrap().hash(), children[0].hash());
+        best.mark_committed(&children[0]);
+        assert!(best.next().is_none());
+    }
+
+    #[test]
+    fn parked_yielded_head_buffers_only_its_successor_before_other_lanes() {
+        let parked_signer = PrivateKeySigner::random();
+        let other_signer = PrivateKeySigner::random();
+        let head =
+            validity_transaction(&parked_signer, U256::ZERO, 0, 100, vec![balance_predicate()]);
+        let children: Vec<_> =
+            (1..=5).map(|nonce| transaction(&parked_signer, U256::ZERO, nonce, 90)).collect();
+        let other = transaction(&other_signer, U256::ZERO, 0, 50);
+        let mut source = vec![Arc::clone(&head)];
+        source.extend(children.iter().cloned());
+        source.push(Arc::clone(&other));
+        let mut best = ParkedBestTransactions::new(
+            StaticBestTransactions::new(source),
+            BaseOrdering::coinbase_tip(),
+            0,
+        );
+
+        assert_eq!(best.next().unwrap().hash(), head.hash());
+        best.park(&head);
+        // Reaching the other lane pulls only the parked head's successor.
+        assert_eq!(best.next().unwrap().hash(), other.hash());
+        assert_eq!(best.inner.pulls, 3);
+        best.mark_committed(&other);
+
+        assert!(best.promote(*head.hash()));
+        assert_eq!(best.next().unwrap().hash(), head.hash());
+        best.mark_committed(&head);
         assert_eq!(best.next().unwrap().hash(), children[0].hash());
         best.mark_committed(&children[0]);
         assert!(best.next().is_none());
