@@ -219,8 +219,14 @@ impl HarnessBuilder {
 
         fake_engine_client
             .set_l2_block_info_by_label(BlockNumberOrTag::Latest, self.initial_l2_head);
+        let mut pipeline = new_test_pipeline();
         if self.reset_recovery_support {
             fake_engine_handle.set_l2_block_by_label(BlockNumberOrTag::Latest, Default::default());
+            // The pipeline walks back to genesis and looks up its system config by hash.
+            pipeline
+                .l2_chain_provider
+                .system_configs
+                .insert(config.genesis.l2.hash, Default::default());
         }
 
         let initial_state = EngineState::default();
@@ -273,7 +279,7 @@ impl HarnessBuilder {
             QueuedDerivationEngineClient::new(engine_actor_request_tx.clone()),
             cancellation.clone(),
             derivation_actor_request_rx,
-            new_test_pipeline(),
+            pipeline,
             Arc::new(fake_safedb),
             // The actor only needs the Sender half of this unsafe-head watch;
             // the harness never observes the channel, so the Receiver is

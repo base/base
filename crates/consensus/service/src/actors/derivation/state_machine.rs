@@ -1,7 +1,6 @@
 use base_protocol::{AttributesWithParent, L2BlockInfo};
 use derive_more::PartialEq;
 use thiserror::Error;
-use tracing::info;
 
 /// The possible states of the [`DerivationStateMachine`] implemented by the
 /// [`crate::DerivationActor`].
@@ -10,6 +9,8 @@ pub enum DerivationState {
     /// The [`crate::DerivationActor`] is waiting for notification that the EL sync has completed
     /// before it can start derivation.
     AwaitingELSyncCompletion,
+    /// An engine reset is pending and EL sync has not yet completed.
+    AwaitingSignalAndELSync,
     /// The [`crate::DerivationActor`] is idle awaiting data.
     AwaitingL1Data,
     /// [`base_protocol::AttributesWithParent`] were sent to the [`crate::EngineActor`], and the
@@ -67,8 +68,24 @@ fn transition(
     state: &DerivationState,
     update: &DerivationStateUpdate,
 ) -> Result<DerivationState, DerivationStateTransitionError> {
+    // The engine can initiate a reset independently of the derivation loop.
+    if matches!(update, DerivationStateUpdate::SignalNeeded) {
+        return Ok(match state {
+            DerivationState::AwaitingELSyncCompletion
+            | DerivationState::AwaitingSignalAndELSync => DerivationState::AwaitingSignalAndELSync,
+            _ => DerivationState::AwaitingSignal,
+        });
+    }
     match state {
-        // NB: initial state. Once we transition away from this, we never go back.
+        DerivationState::AwaitingSignalAndELSync => match update {
+            DerivationStateUpdate::ELSyncCompleted(_) => Ok(DerivationState::AwaitingSignal),
+            DerivationStateUpdate::SignalProcessed => Ok(DerivationState::AwaitingELSyncCompletion),
+            DerivationStateUpdate::L1DataReceived => Ok(DerivationState::AwaitingSignalAndELSync),
+            _ => Err(DerivationStateTransitionError::InvalidTransition {
+                state: *state,
+                update: update.clone(),
+            }),
+        },
         DerivationState::AwaitingELSyncCompletion => match update {
             DerivationStateUpdate::ELSyncCompleted(_) => Ok(DerivationState::Deriving),
             DerivationStateUpdate::NewAttributesConfirmed(_)
@@ -108,9 +125,9 @@ fn transition(
             DerivationStateUpdate::SignalProcessed => {
                 Ok(DerivationState::AwaitingUpdateAfterSignal)
             }
-            DerivationStateUpdate::L1DataReceived | DerivationStateUpdate::MoreDataNeeded => {
-                Ok(DerivationState::AwaitingSignal)
-            }
+            DerivationStateUpdate::L1DataReceived
+            | DerivationStateUpdate::ELSyncCompleted(_)
+            | DerivationStateUpdate::MoreDataNeeded => Ok(DerivationState::AwaitingSignal),
             _ => Err(DerivationStateTransitionError::InvalidTransition {
                 state: *state,
                 update: update.clone(),
@@ -131,7 +148,6 @@ fn transition(
             DerivationStateUpdate::NewAttributesDerived(_) => {
                 Ok(DerivationState::AwaitingSafeHeadConfirmation)
             }
-            DerivationStateUpdate::SignalNeeded => Ok(DerivationState::AwaitingSignal),
             DerivationStateUpdate::MoreDataNeeded => Ok(DerivationState::AwaitingL1Data),
             _ => Err(DerivationStateTransitionError::InvalidTransition {
                 state: *state,
@@ -198,18 +214,14 @@ impl DerivationStateMachine {
         &mut self,
         state_update: &DerivationStateUpdate,
     ) -> Result<(), DerivationStateTransitionError> {
-        if let DerivationStateUpdate::NewAttributesConfirmed(safe_head) = state_update
-            && safe_head.block_info.hash == self.confirmed_safe_head.block_info.hash
-        {
-            info!(target: "derivation", ?safe_head, "Re-received safe head. Skipping state transition.");
-        }
-
         debug!(target: "derivation", state=?self.state, ?state_update, "Executing derivation state update.");
         self.state = transition(&self.state, state_update)?;
 
-        if let DerivationStateUpdate::NewAttributesConfirmed(safe_head) = state_update {
-            self.confirmed_safe_head = **safe_head;
-        } else if let DerivationStateUpdate::ELSyncCompleted(safe_head) = state_update {
+        // Sync completion can lift the sync gate without validating a pending reset head.
+        if self.state != DerivationState::AwaitingSignal
+            && let DerivationStateUpdate::NewAttributesConfirmed(safe_head)
+            | DerivationStateUpdate::ELSyncCompleted(safe_head) = state_update
+        {
             self.confirmed_safe_head = **safe_head;
         }
 
@@ -270,6 +282,13 @@ mod tests {
     #[case(AwaitingELSyncCompletion, NewAttributesConfirmed(block()), AwaitingELSyncCompletion)]
     #[case(AwaitingELSyncCompletion, SignalProcessed, AwaitingELSyncCompletion)]
     #[case(AwaitingELSyncCompletion, L1DataReceived, AwaitingELSyncCompletion)]
+    #[case(AwaitingELSyncCompletion, SignalNeeded, AwaitingSignalAndELSync)]
+    #[case(AwaitingSignalAndELSync, SignalProcessed, AwaitingELSyncCompletion)]
+    #[case(AwaitingSignalAndELSync, ELSyncCompleted(block()), AwaitingSignal)]
+    #[case(AwaitingL1Data, SignalNeeded, AwaitingSignal)]
+    #[case(AwaitingSafeHeadConfirmation, SignalNeeded, AwaitingSignal)]
+    #[case(AwaitingSignal, SignalNeeded, AwaitingSignal)]
+    #[case(AwaitingUpdateAfterSignal, SignalNeeded, AwaitingSignal)]
     // AwaitingL1Data valid transitions
     #[case(AwaitingL1Data, L1DataReceived, Deriving)]
     #[case(AwaitingL1Data, SignalProcessed, AwaitingUpdateAfterSignal)]
@@ -280,6 +299,7 @@ mod tests {
     // AwaitingSignal valid transitions
     #[case(AwaitingSignal, SignalProcessed, AwaitingUpdateAfterSignal)]
     #[case(AwaitingSignal, L1DataReceived, AwaitingSignal)]
+    #[case(AwaitingSignal, ELSyncCompleted(block()), AwaitingSignal)]
     #[case(AwaitingSignal, MoreDataNeeded, AwaitingSignal)]
     // AwaitingUpdateAfterSignal valid transitions
     #[case(AwaitingUpdateAfterSignal, L1DataReceived, Deriving)]
@@ -307,28 +327,22 @@ mod tests {
     // AwaitingELSyncCompletion invalid transitions
     #[case(AwaitingELSyncCompletion, MoreDataNeeded)]
     #[case(AwaitingELSyncCompletion, NewAttributesDerived(attrs()))]
-    #[case(AwaitingELSyncCompletion, SignalNeeded)]
     // AwaitingL1Data invalid transitions
     #[case(AwaitingL1Data, ELSyncCompleted(block()))]
     #[case(AwaitingL1Data, MoreDataNeeded)]
     #[case(AwaitingL1Data, NewAttributesDerived(attrs()))]
     #[case(AwaitingL1Data, NewAttributesConfirmed(block()))]
-    #[case(AwaitingL1Data, SignalNeeded)]
     // AwaitingSafeHeadConfirmation invalid transitions
     #[case(AwaitingSafeHeadConfirmation, ELSyncCompleted(block()))]
     #[case(AwaitingSafeHeadConfirmation, MoreDataNeeded)]
     #[case(AwaitingSafeHeadConfirmation, NewAttributesDerived(attrs()))]
-    #[case(AwaitingSafeHeadConfirmation, SignalNeeded)]
     // AwaitingSignal invalid transitions
-    #[case(AwaitingSignal, ELSyncCompleted(block()))]
     #[case(AwaitingSignal, NewAttributesDerived(attrs()))]
     #[case(AwaitingSignal, NewAttributesConfirmed(block()))]
-    #[case(AwaitingSignal, SignalNeeded)]
     // AwaitingUpdateAfterSignal invalid transitions
     #[case(AwaitingUpdateAfterSignal, ELSyncCompleted(block()))]
     #[case(AwaitingUpdateAfterSignal, MoreDataNeeded)]
     #[case(AwaitingUpdateAfterSignal, NewAttributesDerived(attrs()))]
-    #[case(AwaitingUpdateAfterSignal, SignalNeeded)]
     // Deriving invalid transitions
     #[case(Deriving, ELSyncCompleted(block()))]
     #[case(Deriving, L1DataReceived)]
