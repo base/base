@@ -7256,6 +7256,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_failed_balance_read_still_removes_unaffordable_transactions_and_rejects_admissions()
+    {
+        let (pool, client) = build_integration_pool();
+        let drained = funded_signer(&client);
+        let pooled = validity_1559(&drained, 0, 1_000);
+        let pooled_cost = *pooled.cost();
+        let pooled = add(&pool, pooled).await;
+        let transaction = validity_1559(&funded_signer(&client), 0, 1_000);
+        let hash = *transaction.hash();
+        let balance_epoch = pool.validity.pool.read().balance_epoch();
+        let validated =
+            pool.validator().validate_transaction(TransactionOrigin::External, transaction).await;
+
+        client.set_snap_state_reads_fail(true);
+        pool.update_accounts(vec![ChangedAccount {
+            address: drained.address(),
+            nonce: 0,
+            balance: pooled_cost - U256::from(1),
+        }]);
+        let error = pool
+            .add_validated_lane_transaction(
+                PoolStore::Validity,
+                validated,
+                TransactionOrigin::External,
+                balance_epoch,
+            )
+            .expect_err("no balance is known after the failed read");
+
+        assert!(error.to_string().contains("sender balance may have changed during validation"));
+        assert_gone(&pool, pooled);
+        assert_gone(&pool, hash);
+    }
+
+    #[tokio::test]
     async fn a_sponsored_validity_transaction_is_bounded_by_its_payer_not_its_sender() {
         let (pool, client) = build_integration_pool();
         let [sender, payer] = std::array::from_fn(|_| funded_signer(&client));
