@@ -5223,14 +5223,17 @@ name = "base-proof-contracts"
 version = "0.0.0"
 dependencies = [
  "alloy-contract",
+ "alloy-eips 2.5.0",
  "alloy-primitives",
  "alloy-provider",
  "alloy-sol-types",
  "alloy-transport",
  "async-trait",
  "futures",
+ "httpmock",
  "serde_json",
  "thiserror 2.0.21",
+ "tokio",
  "tracing",
  "url",
 ]
