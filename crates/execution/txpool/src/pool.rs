@@ -1432,7 +1432,9 @@ where
                 let tracked_replaced = replaced_hash.filter(|replaced| guard.contains(replaced));
                 let rejection = if !current {
                     Some(Self::stale_classification_error(hash))
-                } else if validity_cost.is_some_and(|cost| !pool.balance_covers(&sender, cost)) {
+                } else if validity_cost
+                    .is_some_and(|cost| !pool.balance_covers(&sender, cost, balance_epoch))
+                {
                     Some(PoolError::other(
                         hash,
                         "sender balance may have changed during validation",
@@ -2561,7 +2563,7 @@ where
     /// returns the validity transactions they no longer cover. Reorg and drift
     /// reload balances are loaded at an older block than one the state-diff
     /// listener may already have applied, so they are re-read here. If the read
-    /// fails, every lane balance is marked unknown and the given `accounts`
+    /// fails, validations in flight are distrusted and the given `accounts`
     /// balances still remove the validity transactions they no longer cover.
     fn apply_latest_lane_balances(
         &self,
@@ -2578,7 +2580,7 @@ where
         match balances {
             Ok(balances) => self.apply_lane_balances(balances.into_iter()),
             Err(error) => {
-                warn!(error = %error, "failed to read latest balances, marking them unknown");
+                warn!(error = %error, "failed to read latest balances, distrusting in-flight validations");
                 for store in self.lane_stores() {
                     store.pool.write().forget_balances();
                 }
@@ -5582,6 +5584,21 @@ mod tests {
             ..AccountStateDiff::new(attacker.address())
         }]);
         assert_eq!(best_hashes(&pool)[0], hash, "a canonical balance restore re-backs the tip");
+    }
+
+    #[tokio::test]
+    async fn sidecar_coinbase_tip_backing_survives_a_failed_balance_read() {
+        let (pool, client) = build_integration_pool();
+        let attacker = signer();
+        let (_, balance) = setup_tip_race(&pool, &client, &attacker).await;
+        let transaction = tipping_channel_base_tx(&attacker, None, 0, balance - tipping_fees());
+        let hash = *transaction.hash();
+        pool.add_transaction(TransactionOrigin::External, transaction).await.unwrap();
+
+        client.set_snap_state_reads_fail(true);
+        pool.update_accounts(vec![account_at(Address::repeat_byte(0x42), 0)]);
+
+        assert_eq!(best_hashes(&pool)[0], hash, "the tip stays backed by the recorded balance");
     }
 
     /// Validates `transaction`, applies `balance` for its sender as a newer

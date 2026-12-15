@@ -323,6 +323,10 @@ struct SidecarUsage {
     /// senders that had no entry then. Pruned once every
     /// [`RECENT_BALANCE_BATCHES`] batches, so it holds at most twice that many.
     recent_balances: HashMap<Address, (U256, u64)>,
+    /// The epoch of the last [`Self::forget_balances`] call. A validation that
+    /// observed an earlier epoch may have missed balance updates, so its
+    /// admission is never trusted.
+    balances_forgotten_at: u64,
     /// Each sender's live transactions, so a change in the sender's backing
     /// reaches them without scanning the pool.
     sender_hashes: HashMap<Address, HashSet<TxHash>>,
@@ -393,15 +397,13 @@ impl SidecarUsage {
         recorded
     }
 
-    /// Marks every recorded balance unknown and moves the epoch past the
-    /// retained window, so no validation from before this call is trusted.
-    fn forget_balances(&mut self) -> Vec<Address> {
+    /// Moves the epoch past the retained window and records it, so no
+    /// validation from before this call is trusted. Recorded balances keep
+    /// backing pooled transactions' tips until an update names their sender.
+    fn forget_balances(&mut self) {
         self.balance_epoch += RECENT_BALANCE_BATCHES as u64 + 1;
+        self.balances_forgotten_at = self.balance_epoch;
         self.recent_balances.clear();
-        for recorded in self.sender_balances.values_mut() {
-            *recorded = (None, self.balance_epoch);
-        }
-        self.sender_balances.keys().copied().collect()
     }
 
     fn record_validated_balance(&mut self, sender: Address, balance: U256, epoch: u64) {
@@ -1456,14 +1458,17 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             .collect()
     }
 
-    /// Whether `sender`'s latest recorded balance covers `cost`. An unknown
-    /// balance covers nothing.
-    pub(crate) fn balance_covers(&self, sender: &Address, cost: U256) -> bool {
-        self.usage
-            .sender_balances
-            .get(sender)
-            .and_then(|(balance, _)| *balance)
-            .is_some_and(|balance| cost <= balance)
+    /// Whether `sender`'s latest recorded balance covers `cost` for a
+    /// validation that observed balance epoch `epoch`. An unknown balance, or
+    /// one from before balance updates may have been missed, covers nothing.
+    pub(crate) fn balance_covers(&self, sender: &Address, cost: U256, epoch: u64) -> bool {
+        epoch >= self.usage.balances_forgotten_at
+            && self
+                .usage
+                .sender_balances
+                .get(sender)
+                .and_then(|(balance, _)| *balance)
+                .is_some_and(|balance| cost <= balance)
     }
 
     /// Returns the lanes holding `sender`'s transactions, from the per-sender
@@ -2136,13 +2141,11 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         }
     }
 
-    /// Marks every balance unknown, for when balance updates may have been
-    /// missed. A sender's balance backs nothing until its next update or
-    /// validation, and validations already in flight are rejected.
+    /// Distrusts every validation in flight, for when balance updates may have
+    /// been missed: their admissions are rejected. Recorded balances keep
+    /// backing pooled transactions' tips.
     pub(crate) fn forget_balances(&mut self) {
-        for sender in self.usage.forget_balances() {
-            self.refresh_tip_backing(sender);
-        }
+        self.usage.forget_balances();
     }
 
     /// Records the sender balance a validation read after observing balance
