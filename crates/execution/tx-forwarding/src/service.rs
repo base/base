@@ -17,8 +17,8 @@ use url::Url;
 
 use crate::{
     TxForwardingConfig,
-    forwarder::{DestinationForwarder, ForwardRequest},
-    reader::DestinationReader,
+    forwarder::{DestinationForwarder, ForwardRequest, SharedValidatedTransaction},
+    reader::{ForwardingHub, HubDestination},
 };
 
 /// Capacity of each destination's failure-report channel from forwarder to reader.
@@ -84,8 +84,10 @@ impl TxForwardingService {
 
         let reader_config = self.config.reader_config();
         let forwarder_config = Arc::new(self.config.forwarder_config());
-        let mut reader_tasks = Vec::with_capacity(self.config.builder_urls.len());
+        let mut reader_tasks = Vec::with_capacity(1);
         let mut forwarder_tasks = Vec::with_capacity(self.config.builder_urls.len());
+        let mut hub_destinations = Vec::with_capacity(self.config.builder_urls.len());
+        let capacity_notify = Arc::new(Notify::new());
 
         for builder_url in &self.config.builder_urls {
             let client = match HttpClientBuilder::default()
@@ -106,34 +108,38 @@ impl TxForwardingService {
 
             let (sender, receiver) = mpsc::channel(reader_config.channel_capacity);
             let (report, failures) = mpsc::channel(FAILURE_REPORT_CAPACITY);
-            let capacity_notify = Arc::new(Notify::new());
-            // `E` is named explicitly: nothing else in this expression pins the queue's item type,
-            // since both ends are generic over it.
-            let mut reader = DestinationReader::<P, E>::new(
-                pool.clone(),
-                reader_config.clone(),
-                sender,
-                reader_cancel.child_token(),
+            hub_destinations.push(HubDestination::new(
                 builder_url.clone(),
-            )
-            .with_failure_reports(failures)
-            .with_capacity_notify(Arc::clone(&capacity_notify));
-            let forwarder = DestinationForwarder::new(
+                &reader_config,
+                sender,
+                failures,
+            ));
+            let forwarder = DestinationForwarder::<SharedValidatedTransaction<E>>::new(
                 builder_url.clone(),
                 client,
                 receiver,
                 Arc::clone(&forwarder_config),
             )
             .with_failure_reports(report)
-            .with_capacity_notify(capacity_notify);
+            .with_capacity_notify(Arc::clone(&capacity_notify));
 
-            reader_tasks.push(executor.spawn_blocking_task(Box::pin(async move {
-                reader.run().await;
-            })));
             forwarder_tasks.push(executor.spawn_task(Box::pin(async move {
                 forwarder.run().await;
             })));
             info!(builder_url = %builder_url, "started transaction forwarding destination");
+        }
+
+        if !hub_destinations.is_empty() {
+            let mut hub = ForwardingHub::<P, E>::new(
+                pool,
+                reader_config,
+                hub_destinations,
+                capacity_notify,
+                reader_cancel.child_token(),
+            );
+            reader_tasks.push(executor.spawn_blocking_task(Box::pin(async move {
+                hub.run().await;
+            })));
         }
 
         TxForwardingHandle {
