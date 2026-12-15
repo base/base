@@ -327,10 +327,13 @@ mod tests {
         ZkBackend, ZkProofRequest, ZkProofResult, ZkVm,
     };
     use chrono::Utc;
-    use tokio::{sync::Notify, time::timeout};
+    use tokio::{
+        sync::Notify,
+        time::{Instant, timeout},
+    };
 
     use super::*;
-    use crate::{ProofTaskController, WorkerHeartbeatConfig};
+    use crate::{ClaimLease, ProofTaskController, WorkerHeartbeatConfig};
 
     #[derive(Clone, Debug)]
     struct MockWorkerClient {
@@ -342,7 +345,11 @@ mod tests {
     struct MockWorkerState {
         failures: Vec<ProverServiceClientError>,
         submissions: Vec<WorkerSubmitProofRequest>,
-        heartbeats: Vec<HeartbeatRequest>,
+        heartbeats: Vec<(Instant, HeartbeatRequest)>,
+        /// Errors returned by the next heartbeats, in order, before heartbeats succeed again.
+        heartbeat_failures: Vec<ProverServiceClientError>,
+        /// Lease granted by each successful heartbeat, reported as `lock_expires_at`.
+        heartbeat_lease: Option<Duration>,
     }
 
     impl MockWorkerClient {
@@ -352,13 +359,31 @@ mod tests {
                     failures,
                     submissions: Vec::new(),
                     heartbeats: Vec::new(),
+                    heartbeat_failures: Vec::new(),
+                    heartbeat_lease: None,
                 })),
                 submission_notify: Arc::new(Notify::new()),
             }
         }
 
+        fn with_heartbeat_failures(self, failures: Vec<ProverServiceClientError>) -> Self {
+            self.state.lock().expect("mock state poisoned").heartbeat_failures = failures;
+            self
+        }
+
+        fn with_heartbeat_lease(self, lease: Duration) -> Self {
+            self.state.lock().expect("mock state poisoned").heartbeat_lease = Some(lease);
+            self
+        }
+
         fn heartbeats(&self) -> Vec<HeartbeatRequest> {
-            self.state.lock().expect("mock state poisoned").heartbeats.clone()
+            let state = self.state.lock().expect("mock state poisoned");
+            state.heartbeats.iter().map(|(_, request)| request.clone()).collect()
+        }
+
+        fn heartbeat_times(&self) -> Vec<Instant> {
+            let state = self.state.lock().expect("mock state poisoned");
+            state.heartbeats.iter().map(|(sent_at, _)| *sent_at).collect()
         }
 
         fn submission_count(&self) -> usize {
@@ -389,8 +414,17 @@ mod tests {
             &self,
             request: HeartbeatRequest,
         ) -> Result<HeartbeatResponse, ProverServiceClientError> {
-            self.state.lock().expect("mock state poisoned").heartbeats.push(request);
-            Ok(HeartbeatResponse { job: proof_job_for_submission(&submit_request()) })
+            let mut state = self.state.lock().expect("mock state poisoned");
+            state.heartbeats.push((Instant::now(), request));
+            if !state.heartbeat_failures.is_empty() {
+                return Err(state.heartbeat_failures.remove(0));
+            }
+
+            let mut job = proof_job_for_submission(&submit_request());
+            job.lock_expires_at = state.heartbeat_lease.map(|lease| {
+                Utc::now() + chrono::Duration::from_std(lease).expect("lease fits chrono")
+            });
+            Ok(HeartbeatResponse { job })
         }
 
         async fn abandon_proof(
@@ -603,7 +637,12 @@ mod tests {
         );
         let controller = ProofTaskController::new();
         controller
-            .spawn_submission(&submitter, submit_request(), WorkerHeartbeatConfig::default())
+            .spawn_submission(
+                &submitter,
+                submit_request(),
+                WorkerHeartbeatConfig::default(),
+                ClaimLease::default(),
+            )
             .await;
 
         timeout(Duration::from_secs(1), client.wait_for_submission_count(1))
@@ -642,6 +681,7 @@ mod tests {
                 &submitter,
                 submit_request(),
                 WorkerHeartbeatConfig::new(HEARTBEAT_INTERVAL, 0),
+                ClaimLease::default(),
             )
             .await;
 
@@ -671,6 +711,7 @@ mod tests {
                 &submitter,
                 submit_request(),
                 WorkerHeartbeatConfig::new(HEARTBEAT_INTERVAL, 0),
+                ClaimLease::default(),
             )
             .await;
 
@@ -685,5 +726,139 @@ mod tests {
         sleep(HEARTBEAT_INTERVAL * 10).await;
         assert_eq!(client.heartbeats().len(), heartbeats);
         assert_eq!(client.submission_count(), 1);
+    }
+
+    /// Failure limit used by tests that send more retryable heartbeat failures than it allows.
+    const TEST_MAX_CONSECUTIVE_HEARTBEAT_FAILURES: u32 = 2;
+
+    /// Delivery backoff that keeps a delivery with retryable submission failures running for many
+    /// heartbeat intervals.
+    const LONG_DELIVERY_BACKOFF: Duration = Duration::from_secs(1);
+
+    fn long_delivery_submitter(client: MockWorkerClient) -> ProofSubmitter<MockWorkerClient> {
+        ProofSubmitter::new(client).with_backoff_config(RetryConfig::unbounded(
+            LONG_DELIVERY_BACKOFF,
+            LONG_DELIVERY_BACKOFF,
+        ))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delivery_heartbeats_outlast_retryable_failures() {
+        let heartbeat_failures = TEST_MAX_CONSECUTIVE_HEARTBEAT_FAILURES as usize + 3;
+        let client = MockWorkerClient::new(vec![retryable_error(), retryable_error()])
+            .with_heartbeat_failures((0..heartbeat_failures).map(|_| retryable_error()).collect());
+        let controller = ProofTaskController::new();
+        controller
+            .spawn_submission(
+                &long_delivery_submitter(client.clone()),
+                submit_request(),
+                WorkerHeartbeatConfig::with_max_consecutive_failures(
+                    HEARTBEAT_INTERVAL,
+                    0,
+                    TEST_MAX_CONSECUTIVE_HEARTBEAT_FAILURES,
+                ),
+                ClaimLease::default(),
+            )
+            .await;
+
+        controller.drain_submissions().await;
+        assert_eq!(client.submission_count(), 3);
+        let heartbeats = client.heartbeats();
+        assert!(
+            heartbeats.len() > heartbeat_failures + 1,
+            "expected renewals after {heartbeat_failures} failed heartbeats, got {} heartbeats",
+            heartbeats.len()
+        );
+        assert_heartbeats_for_claim(&heartbeats);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delivery_heartbeats_stop_on_rejection_and_delivery_completes() {
+        let client = MockWorkerClient::new(vec![retryable_error(), retryable_error()])
+            .with_heartbeat_failures(vec![non_retryable_error()]);
+        let controller = ProofTaskController::new();
+        controller
+            .spawn_submission(
+                &long_delivery_submitter(client.clone()),
+                submit_request(),
+                WorkerHeartbeatConfig::new(HEARTBEAT_INTERVAL, 0),
+                ClaimLease::default(),
+            )
+            .await;
+
+        controller.drain_submissions().await;
+        assert_eq!(client.submission_count(), 3);
+        assert_eq!(client.heartbeats().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delivery_heartbeat_renews_before_carried_lease_expiry() {
+        const CARRIED_LEASE: Duration = Duration::from_secs(1);
+        const LONG_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
+
+        let client = MockWorkerClient::new(vec![retryable_error()]);
+        let submitter = ProofSubmitter::new(client.clone()).with_backoff_config(
+            RetryConfig::unbounded(LONG_HEARTBEAT_INTERVAL, LONG_HEARTBEAT_INTERVAL),
+        );
+        let lease = ClaimLease::new(Some(
+            Utc::now() + chrono::Duration::from_std(CARRIED_LEASE).expect("lease fits chrono"),
+        ));
+        let started = Instant::now();
+        let controller = ProofTaskController::new();
+        controller
+            .spawn_submission(
+                &submitter,
+                submit_request(),
+                WorkerHeartbeatConfig::new(LONG_HEARTBEAT_INTERVAL, 0),
+                lease,
+            )
+            .await;
+
+        sleep(CARRIED_LEASE).await;
+        let heartbeat_times = client.heartbeat_times();
+        assert!(
+            heartbeat_times.first().is_some_and(|sent_at| *sent_at - started < CARRIED_LEASE),
+            "expected a heartbeat before the carried lease expired, got {:?}",
+            heartbeat_times.iter().map(|sent_at| *sent_at - started).collect::<Vec<_>>()
+        );
+
+        controller.cancel_and_drain_submissions().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delivery_heartbeat_pacing_follows_reported_lease() {
+        const REPORTED_LEASE: Duration = Duration::from_millis(200);
+        const LONG_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
+        const LOCK_DURATION_SECONDS: u32 = 2;
+        // Wall-clock time passes between the mock reporting the expiry and the loop reading it,
+        // and timers round to whole milliseconds.
+        const CLOCK_SLACK: Duration = Duration::from_millis(10);
+
+        // Three retryable submission failures keep delivery running for three seconds, well past
+        // the first heartbeat at half of the configured lock.
+        let client = MockWorkerClient::new((0..3).map(|_| retryable_error()).collect())
+            .with_heartbeat_lease(REPORTED_LEASE);
+        let controller = ProofTaskController::new();
+        controller
+            .spawn_submission(
+                &long_delivery_submitter(client.clone()),
+                submit_request(),
+                WorkerHeartbeatConfig::new(LONG_HEARTBEAT_INTERVAL, LOCK_DURATION_SECONDS),
+                ClaimLease::default(),
+            )
+            .await;
+
+        controller.drain_submissions().await;
+        let heartbeat_times = client.heartbeat_times();
+        assert!(heartbeat_times.len() >= 3, "got {} heartbeats", heartbeat_times.len());
+        // Each renewal reports a lease of `REPORTED_LEASE`, so the next heartbeat follows at half
+        // of it instead of at half of the configured two-second lock.
+        let expected_gap = REPORTED_LEASE / 2;
+        for gap in heartbeat_times.windows(2).map(|pair| pair[1] - pair[0]) {
+            assert!(
+                gap.abs_diff(expected_gap) <= CLOCK_SLACK,
+                "expected heartbeats {expected_gap:?} apart, got {gap:?}"
+            );
+        }
     }
 }

@@ -7,10 +7,10 @@ pub use claimed_job::{
 
 mod heartbeat;
 pub use heartbeat::{
-    ASSUMED_DEFAULT_WORKER_LOCK_DURATION_SECONDS, DEFAULT_WORKER_HEARTBEAT_INTERVAL,
+    ASSUMED_DEFAULT_WORKER_LOCK_DURATION_SECONDS, ClaimLease, DEFAULT_WORKER_HEARTBEAT_INTERVAL,
     DEFAULT_WORKER_HEARTBEAT_LOCK_DURATION_SECONDS,
     DEFAULT_WORKER_MAX_CONSECUTIVE_HEARTBEAT_FAILURES, MIN_WORKER_HEARTBEAT_INTERVAL,
-    WorkerHeartbeat, WorkerHeartbeatConfig,
+    WorkerHeartbeat, WorkerHeartbeatConfig, WorkerHeartbeatPhase,
 };
 
 mod job_discovery;

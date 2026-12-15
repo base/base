@@ -5,8 +5,8 @@ use std::{future::Future, sync::Arc};
 use async_trait::async_trait;
 use base_proof_primitives::ProofRequest as NitroProofRequest;
 use base_proof_worker::{
-    ClaimedProofJobHandler, ClaimedProofJobMetadata, ClaimedProofJobMetadataError, ProofSubmitter,
-    ProofTaskController, WorkerHeartbeat,
+    ClaimLease, ClaimedProofJobHandler, ClaimedProofJobMetadata, ClaimedProofJobMetadataError,
+    ProofSubmitter, ProofTaskController, WorkerHeartbeat, WorkerHeartbeatPhase,
 };
 pub use base_proof_worker::{
     DEFAULT_WORKER_HEARTBEAT_INTERVAL as DEFAULT_PROOF_GENERATOR_HEARTBEAT_INTERVAL,
@@ -116,6 +116,7 @@ where
             "starting nitro proof generation"
         );
 
+        let lease = ClaimLease::new(request.lock_expires_at);
         // A proof finished after shutdown could not be submitted, so stop generating and give
         // the claim back instead of holding it until the process is killed.
         let generated = tokio::select! {
@@ -123,7 +124,7 @@ where
             () = self.shutdown.cancelled() => Err(ProofGeneratorError::Shutdown {
                 session_id: request.claim.session_id.clone(),
             }),
-            generated = self.with_heartbeat_while_generating(&request, async {
+            generated = self.with_heartbeat_while_generating(&request, &lease, async {
                 let proof = self
                     .pool
                     .prove(request.proof.clone())
@@ -186,7 +187,13 @@ where
         })?;
 
         self.tasks
-            .spawn_submission_with_permit(&self.submitter, submit_request, self.heartbeat, permit)
+            .spawn_submission_with_permit(
+                &self.submitter,
+                submit_request,
+                self.heartbeat,
+                lease,
+                permit,
+            )
             .await;
 
         info!(
@@ -224,6 +231,7 @@ where
     async fn with_heartbeat_while_generating<Output, Generate>(
         &self,
         request: &ProofGeneratorRequest,
+        lease: &ClaimLease,
         generate: Generate,
     ) -> Result<Output, ProofGeneratorError>
     where
@@ -233,8 +241,11 @@ where
         let _heartbeat_cancel_guard = heartbeat_cancel.clone().drop_guard();
         // Heartbeats run on a dedicated blocking thread so a blocking `pool.prove`
         // future cannot starve lease renewals on the shared async runtime.
-        let mut heartbeat_failure =
-            self.spawn_heartbeat_until_failure(request.clone(), heartbeat_cancel.clone());
+        let mut heartbeat_failure = self.spawn_heartbeat_until_failure(
+            request.clone(),
+            lease.clone(),
+            heartbeat_cancel.clone(),
+        );
         tokio::pin!(generate);
 
         tokio::select! {
@@ -298,6 +309,7 @@ where
     fn spawn_heartbeat_until_failure(
         &self,
         request: ProofGeneratorRequest,
+        lease: ClaimLease,
         cancel: CancellationToken,
     ) -> JoinHandle<Option<ProverServiceClientError>> {
         let submitter = self.submitter.clone();
@@ -317,7 +329,8 @@ where
                         &submitter,
                         &request.claim,
                         heartbeat_config,
-                        request.lock_expires_at,
+                        &lease,
+                        WorkerHeartbeatPhase::Generation,
                     )
                     .instrument(span) => Some(source),
                     () = cancel.cancelled() => None,
@@ -462,6 +475,7 @@ mod tests {
     struct MockWorkerState {
         heartbeats: Vec<HeartbeatRequest>,
         heartbeat_failure: Option<MockHeartbeatFailure>,
+        heartbeat_lock_expires_at: Option<DateTime<Utc>>,
         abandons: Vec<AbandonProofRequest>,
         abandon_failure: bool,
         submissions: Vec<WorkerSubmitProofRequest>,
@@ -477,6 +491,15 @@ mod tests {
             Self {
                 state: Arc::new(Mutex::new(MockWorkerState {
                     heartbeat_failure: Some(failure),
+                    ..Default::default()
+                })),
+            }
+        }
+
+        fn with_heartbeat_lock_expires_at(lock_expires_at: DateTime<Utc>) -> Self {
+            Self {
+                state: Arc::new(Mutex::new(MockWorkerState {
+                    heartbeat_lock_expires_at: Some(lock_expires_at),
                     ..Default::default()
                 })),
             }
@@ -517,10 +540,10 @@ mod tests {
             &self,
             request: HeartbeatRequest,
         ) -> Result<HeartbeatResponse, ProverServiceClientError> {
-            let failure = {
+            let (failure, lock_expires_at) = {
                 let mut state = self.state.lock().expect("mock state lock should not be poisoned");
                 state.heartbeats.push(request.clone());
-                state.heartbeat_failure
+                (state.heartbeat_failure, state.heartbeat_lock_expires_at)
             };
 
             match failure {
@@ -529,15 +552,17 @@ mod tests {
                         message: "mock lease rejected".to_owned(),
                     })
                 }
-                None => Ok(HeartbeatResponse {
-                    job: proof_job(
+                None => {
+                    let mut job = proof_job(
                         request.session_id,
                         ProofJobStatus::Claimed,
                         Some(request.lock_id),
                         Some(request.worker_id),
                         PrimitiveRequestKind::Tee,
-                    ),
-                }),
+                    );
+                    job.lock_expires_at = lock_expires_at;
+                    Ok(HeartbeatResponse { job })
+                }
             }
         }
 
@@ -793,7 +818,7 @@ mod tests {
         let request = claimed_tee_request();
 
         let err = generator
-            .with_heartbeat_while_generating(&request, async {
+            .with_heartbeat_while_generating(&request, &ClaimLease::default(), async {
                 std::thread::sleep(Duration::from_millis(50));
                 Ok::<(), NitroEnclavePoolError>(())
             })
@@ -817,6 +842,7 @@ mod tests {
             generator
                 .with_heartbeat_while_generating(
                     &request,
+                    &ClaimLease::default(),
                     std::future::pending::<Result<(), NitroEnclavePoolError>>(),
                 )
                 .await
@@ -832,6 +858,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn generation_heartbeat_records_lease_expiry_for_delivery() {
+        const RENEWED_LEASE_SECONDS: i64 = 60;
+
+        let renewed_expiry = Utc::now() + chrono::Duration::seconds(RENEWED_LEASE_SECONDS);
+        let client = MockWorkerClient::with_heartbeat_lock_expires_at(renewed_expiry);
+        let generator = generator_with_heartbeat_interval(client.clone(), Duration::from_millis(5));
+        let request = claimed_tee_request();
+        let lease = ClaimLease::new(request.lock_expires_at);
+
+        generator
+            .with_heartbeat_while_generating(&request, &lease, async {
+                sleep(Duration::from_millis(25)).await;
+                Ok::<(), NitroEnclavePoolError>(())
+            })
+            .await
+            .expect("generation should succeed while heartbeats renew the claim");
+
+        assert!(!client.heartbeats().is_empty());
+        assert_eq!(lease.expires_at(), Some(renewed_expiry));
+    }
+
+    #[tokio::test]
     async fn short_generation_failure_does_not_heartbeat() {
         let client = MockWorkerClient::default();
         let generator =
@@ -839,7 +887,7 @@ mod tests {
         let request = claimed_tee_request();
 
         let err = generator
-            .with_heartbeat_while_generating(&request, async {
+            .with_heartbeat_while_generating(&request, &ClaimLease::default(), async {
                 tokio::task::yield_now().await;
                 Err::<(), NitroEnclavePoolError>(NitroEnclavePoolError::Busy)
             })
@@ -860,7 +908,7 @@ mod tests {
         let generation_finished_for_task = Arc::clone(&generation_finished);
 
         let err = generator
-            .with_heartbeat_while_generating(&request, async move {
+            .with_heartbeat_while_generating(&request, &ClaimLease::default(), async move {
                 sleep(Duration::from_millis(25)).await;
                 *generation_finished_for_task
                     .lock()

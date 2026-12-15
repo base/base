@@ -13,8 +13,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, warn};
 
 use crate::{
-    ClaimedProofJobMetadata, DEFAULT_JOB_DISCOVERY_MAX_CONCURRENT_JOBS, ProofSubmitter,
-    ProofSubmitterError, WorkerHeartbeat, WorkerHeartbeatConfig,
+    ClaimLease, ClaimedProofJobMetadata, DEFAULT_JOB_DISCOVERY_MAX_CONCURRENT_JOBS, ProofSubmitter,
+    ProofSubmitterError, WorkerHeartbeat, WorkerHeartbeatConfig, WorkerHeartbeatPhase,
 };
 
 /// Default maximum number of in-flight proof submission tasks.
@@ -108,24 +108,29 @@ impl ProofTaskController {
         submitter: &ProofSubmitter<Client>,
         request: WorkerSubmitProofRequest,
         heartbeat: WorkerHeartbeatConfig,
+        lease: ClaimLease,
     ) where
         Client: Clone + ProverWorkerProvider + 'static,
     {
         let permit = self.acquire_submission_permit().await;
-        self.spawn_submission_with_permit(submitter, request, heartbeat, permit).await;
+        self.spawn_submission_with_permit(submitter, request, heartbeat, lease, permit).await;
     }
 
     /// Spawns proof submission with an already-acquired permit.
     ///
-    /// The task renews the claim with `heartbeat` until delivery returns, so a slow delivery does
-    /// not let the lease expire and turn a valid proof into a stale-claim rejection. If heartbeats
-    /// fail terminally, delivery continues without them: the prover service decides whether the
-    /// claim is still valid when the proof arrives.
+    /// The task renews the claim with `heartbeat` until delivery returns or is cancelled, so a
+    /// slow delivery does not let the lease expire and turn a valid proof into a stale-claim
+    /// rejection. `lease` carries the latest expiry seen while generating, so the first renewal
+    /// lands before that lease runs out. Heartbeats follow [`WorkerHeartbeatPhase::Delivery`]:
+    /// transient failures are retried without limit, and only a non-retryable response from the
+    /// prover service stops them. Delivery then continues without heartbeats, and the prover
+    /// service decides whether the claim is still valid when the proof arrives.
     pub async fn spawn_submission_with_permit<Client>(
         &self,
         submitter: &ProofSubmitter<Client>,
         request: WorkerSubmitProofRequest,
         heartbeat: WorkerHeartbeatConfig,
+        lease: ClaimLease,
         permit: OwnedSemaphorePermit,
     ) where
         Client: Clone + ProverWorkerProvider + 'static,
@@ -146,12 +151,17 @@ impl ProofTaskController {
                 };
                 let delivery = submitter.submit_until_delivered_or_cancelled(request, &cancel);
                 tokio::pin!(delivery);
-                // The generation heartbeat renewed the lease within the last interval, so budget
-                // from the configured lock duration until a heartbeat response reports the expiry.
+                let renewal = WorkerHeartbeat::until_failure(
+                    &submitter,
+                    &claim,
+                    heartbeat,
+                    &lease,
+                    WorkerHeartbeatPhase::Delivery,
+                );
                 tokio::select! {
                     biased;
                     result = &mut delivery => return result,
-                    error = WorkerHeartbeat::until_failure(&submitter, &claim, heartbeat, None) => {
+                    error = renewal => {
                         warn!(
                             session_id = %claim.session_id,
                             lock_id = %claim.lock_id,
