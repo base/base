@@ -260,20 +260,35 @@ inclusion; dormancy only decides what the build sees.
   while a build owns the index only forgets the tip: that build still wakes what it left out, and
   its seal discards what it carried from before the discard. A discard takes constant time
   wherever it happens, including on the build path: it sets the index aside. Until canonical
-  maintenance has put the set-aside transactions back into snapshots, in one lock hold, the owning
-  build's snapshot offers every transaction, as other snapshots do, and nothing becomes dormant:
-  sealed parks join the classification queue, and classification waits. So at most one index is
-  ever set aside. Maintenance also queues the set-aside transactions for classification, so they
-  are classified against the tip rather than evaluated by every build.
+  maintenance has put the set-aside transactions back into snapshots, at most
+  `DORMANCY_MERGE_CHUNK` per lock hold, the owning build's snapshot offers every transaction, as
+  other snapshots do, and nothing becomes dormant: sealed parks join the classification queue, and
+  classification waits. So at most one index is ever set aside. Maintenance also queues the
+  set-aside transactions for classification, so they are classified against the tip rather than
+  evaluated by every build.
 - **Removal.** Removing, replacing, evicting or mining a dormant transaction, or anything else
   that changes its lane's root, drops it from the index.
+- **Canary.** A sampled health check, not a wake path. Each classification pass first re-evaluates,
+  against the tip's state, the next `DORMANCY_CANARY_BUDGET` (64) dormant transactions blocked on
+  state, in rotation. At most as many checks run at one tip as there were such transactions when its
+  parks finished merging, since a verdict cannot change while the tip does not. With nothing queued,
+  the end of a merge and each canonical block still wake the classifier for one sample each, so the
+  canary also runs in quiet periods, about two samples per tip; a full rotation then takes about
+  `len / 64` blocks. Wakes and new entries shift positions, so an entry can be skipped at one tip;
+  the rotation carries over to reach it later. Sampling is bounded so the canary never costs a state
+  read per dormant transaction per block. One whose predicates all hold missed a wake: it is
+  counted, and woken unless the tip moved since. While the owning build runs on a snapshot that left
+  it out, it stays dormant until that build seals, so the build's commits still wake it into the
+  build. Transactions blocked on a block number stay out of the rotation, since the build at their
+  height releases them.
 
 `txpool.validity.dormant_transactions` gauges the index after each seal or discard,
 `txpool.validity.dormancy_discards` counts discards of a non-empty index, and
 `txpool.validity.dormancy_classified{snapshot="before"|"after"}` counts classification installs
 made before or after the owning build took its snapshot; only `before` saves that build any work.
 `txpool.validity.dormancy_merge_wait` records how long a build starting waited for the previous
-build's parks to merge.
+build's parks to merge, and `txpool.validity.false_dormancy` counts the canary's matches; any
+non-zero rate means the index missed a wake.
 The end-to-end check is the native builder's in-build
 `base_builder.validity_predicate_evaluations_total{outcome="not_satisfied"}` rate.
 

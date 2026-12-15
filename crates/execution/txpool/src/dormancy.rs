@@ -11,7 +11,7 @@ use std::{
 use alloy_eips::BlockNumHash;
 use alloy_primitives::{
     Address, B256, TxHash, U256,
-    map::{AddressSet, B256Map, B256Set, HashMap, HashSet, IndexSet},
+    map::{AddressSet, B256Map, B256Set, HashMap, HashSet, IndexSet, hash_map},
 };
 use parking_lot::{Condvar, Mutex};
 use revm::{database::TransitionState, state::EvmState};
@@ -25,12 +25,16 @@ use crate::{
 /// validity pool's write lock only briefly and stops soon after its tip moves.
 pub const DORMANCY_CLASSIFICATION_CHUNK: usize = 256;
 
+/// Dormant transactions blocked on state that each classification pass re-evaluates.
+pub const DORMANCY_CANARY_BUDGET: usize = 64;
+
 /// Most state locations the owning build's [`WriteFence`] records; past it every location counts
 /// as written.
 pub const DORMANCY_FENCE_CAPACITY: usize = 65_536;
 
-/// Parks a merge makes dormant per hold of the validity pool's write lock, so a merge holds it only
-/// briefly and stops soon after its tip is discarded.
+/// Parks a merge makes dormant, or set-aside transactions a restore makes ready again, per hold of
+/// the validity pool's write lock, so neither holds it for long and a merge stops soon after its
+/// tip is discarded.
 pub const DORMANCY_MERGE_CHUNK: usize = 256;
 
 /// Longest a build starting waits for the previous build's parks to be merged into the dormancy
@@ -241,8 +245,9 @@ pub(crate) struct SetAsideIndex {
     _index: ParkedPredicateIndex<()>,
     _block_releases: BTreeMap<u64, B256Set>,
     _lanes: HashMap<LaneId, TxHash>,
-    /// Where each transaction was dormant.
-    pub entries: B256Map<(DormantSlot, Option<u64>)>,
+    /// Where each transaction was dormant, as an owned iterator so a restore can make them ready
+    /// a chunk at a time.
+    pub entries: hash_map::IntoIter<TxHash, (DormantSlot, Option<u64>)>,
 }
 
 /// The validity pool's dormancy index and the build lifecycle that scopes it to one tip; see the
@@ -256,6 +261,15 @@ pub(crate) struct Dormancy {
     /// Dormant transactions blocked on a block number, by the first block that satisfies it.
     block_releases: BTreeMap<u64, B256Set>,
     lanes: HashMap<LaneId, TxHash>,
+    /// Dormant transactions blocked on state, which the canary re-evaluates in rotation from
+    /// `canary_next`. Block-number blockers stay out: the build at their height releases them.
+    canary: IndexSet<TxHash>,
+    canary_next: usize,
+    /// Checks the canary has left at the tip. A verdict cannot change while the tip does not, so
+    /// once the rotation's length at the tip's start has been checked the canary waits for the
+    /// next tip. Best effort: removals and new entries shift positions, so an entry may be skipped
+    /// at one tip; `canary_next` carries over, so a later tip reaches it.
+    canary_unchecked: usize,
     /// The index a discard set aside, until its transactions are ready again. Nothing becomes
     /// dormant meanwhile, so the index stays empty and a later discard sets nothing more aside.
     pub set_aside: Option<SetAsideIndex>,
@@ -269,6 +283,10 @@ pub(crate) struct Dormancy {
     pub owner_snapshot_taken: AtomicBool,
     /// Transactions classified dormant after the owning build took its snapshot.
     pub classified_mid_build: B256Set,
+    /// Dormant transactions the canary found runnable while the owning build ran on a snapshot that
+    /// left them out. They stay dormant, so its commits still wake them into it, and wake at its
+    /// seal otherwise.
+    pub canary_matched: B256Set,
     /// The last block this node sealed; `None` before a seal and after a discard.
     pub tip: Option<BlockNumHash>,
     /// The build that owns the index, from its start until it is abandoned or its parks are merged
@@ -322,6 +340,9 @@ impl Dormancy {
         if let DormantSlot::Lane(lane_id) = slot {
             self.lanes.insert(lane_id, hash);
         }
+        if release.is_none() {
+            self.canary.insert(hash);
+        }
         self.index.park(hash, (), predicate);
         self.entries.insert(hash, (slot, release));
     }
@@ -329,6 +350,7 @@ impl Dormancy {
     /// Forgets `hash`, returning where it was dormant, or `None` when it was not.
     pub(crate) fn remove(&mut self, hash: TxHash) -> Option<DormantSlot> {
         let (slot, release) = self.entries.remove(&hash)?;
+        self.canary.swap_remove(&hash);
         if let DormantSlot::Lane(lane_id) = slot {
             self.lanes.remove(&lane_id);
         }
@@ -349,6 +371,7 @@ impl Dormancy {
         self.fence = Mutex::default();
         self.owner_snapshot_taken = AtomicBool::default();
         self.classified_mid_build.clear();
+        self.canary_matched.clear();
     }
 
     /// Empties the index in constant time by setting it aside. Only called while no index is set
@@ -359,8 +382,37 @@ impl Dormancy {
             _index: std::mem::take(&mut self.index),
             _block_releases: std::mem::take(&mut self.block_releases),
             _lanes: std::mem::take(&mut self.lanes),
-            entries: std::mem::take(&mut self.entries),
+            entries: std::mem::take(&mut self.entries).into_iter(),
         });
+        self.canary = IndexSet::default();
+        self.canary_next = 0;
+        self.canary_unchecked = 0;
+    }
+
+    /// Gives the canary as many checks at a new tip as there are dormant transactions blocked on
+    /// state.
+    pub(crate) fn restart_canary(&mut self) {
+        self.canary_unchecked = self.canary.len();
+    }
+
+    /// Whether the canary has dormant transactions left to check at the tip.
+    pub(crate) fn canary_pending(&self) -> bool {
+        self.canary_unchecked.min(self.canary.len()) > 0
+    }
+
+    /// The next dormant transactions blocked on state in the canary's rotation that it has not
+    /// checked at the tip, at most [`DORMANCY_CANARY_BUDGET`] of them.
+    pub(crate) fn take_canary(&mut self) -> Vec<TxHash> {
+        let len = self.canary.len();
+        let take = DORMANCY_CANARY_BUDGET.min(len).min(self.canary_unchecked);
+        if take == 0 {
+            return Vec::new();
+        }
+        self.canary_unchecked -= take;
+        let picked: Vec<_> =
+            (0..take).map(|offset| self.canary[(self.canary_next + offset) % len]).collect();
+        self.canary_next = (self.canary_next + picked.len()) % len;
+        picked
     }
 
     /// The dormant transactions whose block-number blocker `block` satisfies.
