@@ -709,8 +709,7 @@ impl InsertRejectionClass {
             PoolErrorKind::FeeCapBelowMinimumProtocolFeeCap(_) => Self::PermanentInvalid,
             PoolErrorKind::SpammerExceededCapacity(_) | PoolErrorKind::Other(_) => Self::Transient,
             PoolErrorKind::InvalidTransaction(invalid) => match invalid {
-                InvalidPoolTransactionError::ExceedsGasLimit(_, _)
-                | InvalidPoolTransactionError::MaxTxGasLimitExceeded(_, _)
+                InvalidPoolTransactionError::MaxTxGasLimitExceeded(_, _)
                 | InvalidPoolTransactionError::ExceedsFeeCap { .. }
                 | InvalidPoolTransactionError::ExceedsMaxInitCodeSize(_, _)
                 | InvalidPoolTransactionError::OversizedData { .. }
@@ -721,13 +720,13 @@ impl InsertRejectionClass {
                 | InvalidPoolTransactionError::PriorityFeeBelowMinimum { .. } => {
                     Self::DiscardedOnInsert
                 }
-                InvalidPoolTransactionError::Overdraft { .. }
+                InvalidPoolTransactionError::ExceedsGasLimit(_, _)
+                | InvalidPoolTransactionError::Overdraft { .. }
                 | InvalidPoolTransactionError::Eip7702(_) => Self::HeadDependentInvalid,
                 InvalidPoolTransactionError::Other(_) => Self::Transient,
                 InvalidPoolTransactionError::Consensus(consensus) => match consensus {
                     InvalidTransactionError::ChainIdMismatch
                     | InvalidTransactionError::OldLegacyChainId
-                    | InvalidTransactionError::TxTypeNotSupported
                     | InvalidTransactionError::GasTooLow
                     | InvalidTransactionError::GasTooHigh
                     | InvalidTransactionError::SignerAccountHasBytecode => Self::PermanentInvalid,
@@ -751,10 +750,12 @@ impl InsertRejectionClass {
         {
             return class;
         }
-        if error.code() == ErrorCode::InvalidParams.code() {
+        let msg = error.message();
+        if error.code() == ErrorCode::InvalidParams.code()
+            && msg.starts_with("failed to decode transaction:")
+        {
             return Self::PermanentInvalid;
         }
-        let msg = error.message();
         if msg.ends_with(ALREADY_IMPORTED) {
             return Self::AlreadyImported;
         }
@@ -765,12 +766,26 @@ impl InsertRejectionClass {
         }
         if msg.ends_with("transaction discarded outright due to pool size constraints")
             || msg.ends_with("discarded on insert")
-            || msg.contains("transaction fee cap below minimum protocol fee cap")
         {
             return Self::DiscardedOnInsert;
         }
-        if msg.contains("nonce too low")
-            || msg.contains("insufficient funds")
+        if let Some((_, rest)) = msg.split_once("next nonce ")
+            && let Some((state_str, tx_rest)) = rest.split_once(", tx nonce ")
+            && let (Ok(state), Ok(tx)) = (
+                state_str.parse::<u64>(),
+                tx_rest.split(|c: char| !c.is_ascii_digit()).next().unwrap_or("").parse::<u64>(),
+            )
+        {
+            return if tx < state { Self::PermanentInvalid } else { Self::HeadDependentInvalid };
+        }
+        if msg.contains("below chain minimum")
+            || msg.contains("fee cap below minimum")
+            || msg.contains("nonce too low")
+        {
+            return Self::PermanentInvalid;
+        }
+        if msg.contains("insufficient funds")
+            || msg.contains("overdraws from account")
             || msg.contains("nonce is not consistent")
         {
             return Self::HeadDependentInvalid;
@@ -1443,7 +1458,16 @@ mod tests {
         let handler = BuilderApiImpl::new(NoopTransactionPool::<BasePooledTransaction>::new());
         let hash = TxHash::repeat_byte(0x22);
         let reject = |kind| {
-            handler.finish_insert(hash, 0, None, Err(PoolError::new(hash, kind))).unwrap_err()
+            handler
+                .finish_insert(
+                    hash,
+                    TransactionOrigin::External,
+                    None,
+                    0,
+                    None,
+                    Err(PoolError::new(hash, kind)),
+                )
+                .unwrap_err()
         };
 
         assert_eq!(
@@ -1462,6 +1486,18 @@ mod tests {
             InsertRejectionClass::from_rpc_error(&reject(PoolErrorKind::InvalidTransaction(
                 InvalidPoolTransactionError::ExceedsGasLimit(30_000_000, 10_000_000)
             ))),
+            InsertRejectionClass::HeadDependentInvalid
+        );
+        assert_eq!(
+            InsertRejectionClass::from_rpc_error(&reject(PoolErrorKind::InvalidTransaction(
+                InvalidPoolTransactionError::Consensus(InvalidTransactionError::TxTypeNotSupported)
+            ))),
+            InsertRejectionClass::HeadDependentInvalid
+        );
+        assert_eq!(
+            InsertRejectionClass::from_rpc_error(&reject(
+                PoolErrorKind::FeeCapBelowMinimumProtocolFeeCap(1)
+            )),
             InsertRejectionClass::PermanentInvalid
         );
         assert_eq!(
@@ -1480,24 +1516,53 @@ mod tests {
             InsertRejectionClass::Transient
         );
 
-        let legacy_discard = ErrorObjectOwned::owned(
-            ErrorCode::InternalError.code(),
-            format!("pool rejected transaction: {}", PoolErrorKind::DiscardedOnInsert),
+        for kind in [
+            PoolErrorKind::AlreadyImported,
+            PoolErrorKind::ReplacementUnderpriced,
+            PoolErrorKind::DiscardedOnInsert,
+            PoolErrorKind::FeeCapBelowMinimumProtocolFeeCap(1),
+            PoolErrorKind::InvalidTransaction(InvalidPoolTransactionError::Consensus(
+                InvalidTransactionError::NonceNotConsistent { tx: 1, state: 2 },
+            )),
+            PoolErrorKind::InvalidTransaction(InvalidPoolTransactionError::Consensus(
+                InvalidTransactionError::NonceNotConsistent { tx: 5, state: 2 },
+            )),
+            PoolErrorKind::InvalidTransaction(InvalidPoolTransactionError::Overdraft {
+                cost: alloy_primitives::U256::from(100),
+                balance: alloy_primitives::U256::from(10),
+            }),
+        ] {
+            let structured = InsertRejectionClass::from_pool_error_kind(&kind);
+            let legacy = ErrorObjectOwned::owned(
+                ErrorCode::InternalError.code(),
+                format!("pool rejected transaction: {kind}"),
+                None::<()>,
+            );
+            assert_eq!(
+                InsertRejectionClass::from_rpc_error(&legacy),
+                structured,
+                "legacy fallback diverged from structured classification for {kind}"
+            );
+        }
+
+        let rollout_config_err = ErrorObjectOwned::owned(
+            ErrorCode::InvalidParams.code(),
+            "transaction extensions are disabled",
             None::<()>,
         );
         assert_eq!(
-            InsertRejectionClass::from_rpc_error(&legacy_discard),
-            InsertRejectionClass::DiscardedOnInsert
+            InsertRejectionClass::from_rpc_error(&rollout_config_err),
+            InsertRejectionClass::Transient
         );
 
-        let legacy_underpriced = ErrorObjectOwned::owned(
-            ErrorCode::InternalError.code(),
-            format!("pool rejected transaction: {}", PoolErrorKind::ReplacementUnderpriced),
+        let decode_err = ErrorObjectOwned::owned(
+            ErrorCode::InvalidParams.code(),
+            "failed to decode transaction: unexpected eof",
             None::<()>,
         );
         assert_eq!(
-            InsertRejectionClass::from_rpc_error(&legacy_underpriced),
-            InsertRejectionClass::ReplacementUnderpriced
+            InsertRejectionClass::from_rpc_error(&decode_err),
+            InsertRejectionClass::PermanentInvalid
         );
     }
 }

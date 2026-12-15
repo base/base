@@ -1188,7 +1188,7 @@ mod tests {
 
         assert_eq!(
             reported(&mut failures),
-            [(transaction::<NoExtensions>(2).tx_hash, InsertRejectionClass::HeadDependentInvalid)]
+            [(transaction::<NoExtensions>(2).tx_hash, InsertRejectionClass::PermanentInvalid)]
         );
     }
 
