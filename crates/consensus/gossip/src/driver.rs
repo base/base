@@ -1040,7 +1040,13 @@ mod tests {
             let mut local = test_driver();
             let mut remote = test_driver();
             let mut other = test_driver();
-            other.addr = "/ip6/::1/tcp/0".parse().unwrap();
+            // Linux routes all of 127/8 to loopback, even on IPv4-only CI runners.
+            // Other platforms may require an alias for a second IPv4 loopback address.
+            other.addr = if cfg!(target_os = "linux") {
+                "/ip4/127.0.1.1/tcp/0"
+            } else {
+                "/ip6/::1/tcp/0"
+            }.parse().unwrap();
             let other_id = *other.local_peer_id();
             local.dial_multiaddr(other.start().await.unwrap().with(Protocol::P2p(other_id)));
             drive_until(&mut local, &mut other, |a, _| a.swarm.is_connected(&other_id)).await;
