@@ -14,7 +14,7 @@ use futures::stream::{self, StreamExt};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use crate::{ChallengeSubmitter, ChallengerMetrics, OutputValidator};
+use crate::{BondTxKind, ChallengeSubmitter, ChallengerMetrics, OutputValidator};
 
 /// Best-effort updater for the `AnchorStateRegistry`.
 pub struct AnchorUpdater {
@@ -300,7 +300,10 @@ impl AnchorUpdater {
         }
 
         let calldata = encode_set_anchor_state_calldata(game_address);
-        match submitter.send_bond_tx(game_address, asr_address, calldata, cancel).await {
+        match submitter
+            .send_bond_tx(game_address, asr_address, calldata, BondTxKind::AnchorUpdate, cancel)
+            .await
+        {
             Ok(Some(tx_hash)) => {
                 info!(
                     game = %game_address,

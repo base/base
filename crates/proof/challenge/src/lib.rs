@@ -47,7 +47,7 @@ mod service;
 pub use service::ChallengerService;
 
 mod submitter;
-pub use submitter::ChallengeSubmitter;
+pub use submitter::{BondTxKind, ChallengeSubmitter};
 
 mod validator;
 pub use validator::{

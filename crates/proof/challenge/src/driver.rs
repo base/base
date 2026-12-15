@@ -138,7 +138,7 @@ impl<L2: L2Provider, P: ProofRequesterProvider, T: TxManager> Driver<L2, P, T> {
     /// Executes a single scan-validate-prove-submit cycle.
     #[tracing::instrument(name = "challenger.step", skip_all)]
     pub async fn step(&mut self) -> eyre::Result<()> {
-        self.proof_manager.poll_pending_proofs(&self.submitter).await;
+        self.proof_manager.poll_pending_proofs(&self.submitter, &self.cancel).await;
         if self.cancel.is_cancelled() {
             return Ok(());
         }

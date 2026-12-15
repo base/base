@@ -3,7 +3,10 @@
 
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -29,7 +32,7 @@ use base_prover_service_protocol::{
     ProofStatus, ProveBlockRangeRequest, ProveBlockRangeResponse, SnarkPlonkProofResult,
     ZkProofResult, ZkVm,
 };
-use base_tx_manager::{SendHandle, SendResponse, TxCandidate, TxManager};
+use base_tx_manager::{SendHandle, SendResponse, TxCandidate, TxManager, TxManagerError};
 
 /// Discovery interval used in tests (5 minutes).
 pub const TEST_DISCOVERY_INTERVAL: Duration = Duration::from_secs(300);
@@ -667,6 +670,8 @@ pub struct MockZkProofState {
     pub error_message: Option<String>,
     /// Every [`ProveBlockRangeRequest`] received by `prove_block_range`, in call order.
     pub prove_block_range_log: Vec<ProveBlockRangeRequest>,
+    /// Every session ID passed to `get_proof`, in call order.
+    pub get_proof_log: Vec<String>,
 }
 
 impl Default for MockZkProofState {
@@ -678,6 +683,7 @@ impl Default for MockZkProofState {
             omit_result_on_success: false,
             error_message: None,
             prove_block_range_log: Vec::new(),
+            get_proof_log: Vec::new(),
         }
     }
 }
@@ -695,9 +701,13 @@ impl ProofRequesterProvider for MockZkProofProvider {
 
     async fn get_proof(
         &self,
-        _request: GetProofRequest,
+        request: GetProofRequest,
     ) -> Result<GetProofResponse, ProverServiceClientError> {
-        let state = self.state.lock().unwrap().clone();
+        let state = {
+            let mut guard = self.state.lock().unwrap();
+            guard.get_proof_log.push(request.session_id);
+            guard.clone()
+        };
         let result = if state.proof_status == ProofStatus::Succeeded {
             if state.omit_result_on_success {
                 None
@@ -855,6 +865,120 @@ impl TxManager for MockTxManager {
     async fn send(&self, candidate: TxCandidate) -> SendResponse {
         self.calls.lock().unwrap().push(candidate);
         self.responses.lock().unwrap().pop_front().expect("MockTxManager has no more responses")
+    }
+
+    async fn send_async(&self, _candidate: TxCandidate) -> SendHandle {
+        unimplemented!("not needed for these tests")
+    }
+
+    fn sender_address(&self) -> Address {
+        Address::ZERO
+    }
+}
+
+/// Mock [`TxManager`] that pauses matching [`TxManager::send`] calls behind a
+/// [`tokio::sync::Notify`] gate and tracks peak concurrency and mid-send drops.
+#[derive(Debug, Clone)]
+pub struct GatedTxManager {
+    /// When `Some`, only transactions targeting this address block on `release`.
+    /// When `None`, every transaction blocks on `release`.
+    pub block_target: Option<Address>,
+    /// Notified as soon as a matching [`TxManager::send`] enters the gate.
+    pub started: Arc<tokio::sync::Notify>,
+    /// Notified by the test to release a blocked [`TxManager::send`].
+    pub release: Arc<tokio::sync::Notify>,
+    /// Recorded transaction candidates submitted through [`TxManager::send`].
+    pub calls: Arc<Mutex<Vec<TxCandidate>>>,
+    /// Number of [`TxManager::send`] calls currently executing.
+    pub in_flight: Arc<AtomicUsize>,
+    /// Peak number of concurrent [`TxManager::send`] calls observed.
+    pub max_in_flight: Arc<AtomicUsize>,
+    /// Set to `true` if a gated [`TxManager::send`] future is dropped before `release` fires.
+    pub dropped_mid_send: Arc<AtomicBool>,
+    /// When `true`, [`TxManager::send`] returns [`TxManagerError::ChannelClosed`].
+    pub response_is_closed: bool,
+    /// Transaction hash returned on successful receipts.
+    pub tx_hash: B256,
+}
+
+impl GatedTxManager {
+    /// Creates a gated mock transaction manager with default receipt hash [`B256::ZERO`].
+    pub fn new(
+        block_target: Option<Address>,
+        started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    ) -> Self {
+        Self {
+            block_target,
+            started,
+            release,
+            calls: Arc::new(Mutex::new(Vec::new())),
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            max_in_flight: Arc::new(AtomicUsize::new(0)),
+            dropped_mid_send: Arc::new(AtomicBool::new(false)),
+            response_is_closed: false,
+            tx_hash: B256::ZERO,
+        }
+    }
+
+    /// Returns a snapshot of recorded transaction candidates.
+    pub fn recorded_calls(&self) -> Vec<TxCandidate> {
+        self.calls.lock().unwrap().clone()
+    }
+
+    /// Returns the number of currently executing [`TxManager::send`] calls.
+    pub fn in_flight(&self) -> usize {
+        self.in_flight.load(Ordering::SeqCst)
+    }
+
+    /// Returns the peak number of concurrent [`TxManager::send`] calls observed.
+    pub fn max_in_flight(&self) -> usize {
+        self.max_in_flight.load(Ordering::SeqCst)
+    }
+
+    /// Returns whether any gated [`TxManager::send`] future was dropped before completion.
+    pub fn dropped_mid_send(&self) -> bool {
+        self.dropped_mid_send.load(Ordering::SeqCst)
+    }
+}
+
+impl TxManager for GatedTxManager {
+    async fn send(&self, candidate: TxCandidate) -> SendResponse {
+        struct DropGuard {
+            completed: bool,
+            dropped: Arc<AtomicBool>,
+            in_flight: Arc<AtomicUsize>,
+        }
+        impl Drop for DropGuard {
+            fn drop(&mut self) {
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                if !self.completed {
+                    self.dropped.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+
+        let active = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_in_flight.fetch_max(active, Ordering::SeqCst);
+        let mut guard = DropGuard {
+            completed: false,
+            dropped: Arc::clone(&self.dropped_mid_send),
+            in_flight: Arc::clone(&self.in_flight),
+        };
+
+        let target = candidate.to;
+        self.calls.lock().unwrap().push(candidate);
+        if self.block_target.is_none() || target == self.block_target {
+            self.started.notify_one();
+            self.release.notified().await;
+        }
+        guard.completed = true;
+
+        if self.response_is_closed {
+            Err(TxManagerError::ChannelClosed)
+        } else {
+            Ok(receipt_with_status(true, self.tx_hash))
+        }
     }
 
     async fn send_async(&self, _candidate: TxCandidate) -> SendHandle {

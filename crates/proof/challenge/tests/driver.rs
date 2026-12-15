@@ -2,11 +2,10 @@
 
 use std::{
     collections::HashMap,
+    future::Future,
     num::NonZeroU64,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::{Arc, Mutex},
+    task::{Context, Waker},
     time::Duration,
 };
 
@@ -17,10 +16,10 @@ use base_challenger::{
     AnchorUpdater, BondManager, BondManagerConfig, ChallengeSubmitter, ChallengerProofAdapter,
     DisputeProofManager, Driver, DriverComponents, GameScanner, OutputValidator,
     test_utils::{
-        DEFAULT_L1_HEAD, DEFAULT_TEE_PROVER, MockAggregateVerifier, MockAnchorStateRegistry,
-        MockDisputeGameFactory, MockGameState, MockL1, MockL2Provider, MockTxManager,
-        MockZkProofProvider, MockZkProofState, addr, build_test_header_and_account, factory_game,
-        mock_anchor_registry, receipt_with_status,
+        DEFAULT_L1_HEAD, DEFAULT_TEE_PROVER, GatedTxManager, MockAggregateVerifier,
+        MockAnchorStateRegistry, MockDisputeGameFactory, MockGameState, MockL1, MockL2Provider,
+        MockTxManager, MockZkProofProvider, MockZkProofState, addr, build_test_header_and_account,
+        factory_game, mock_anchor_registry, receipt_with_status,
     },
 };
 use base_proof_contracts::{
@@ -37,7 +36,7 @@ use base_prover_service_protocol::{
     ZkBackend, ZkProofRequest, ZkVm,
 };
 use base_runtime::TokioRuntime;
-use base_tx_manager::{SendHandle, SendResponse, TxCandidate, TxManager, TxManagerError};
+use base_tx_manager::TxManagerError;
 use rstest::rstest;
 use tokio_util::sync::CancellationToken;
 
@@ -1178,39 +1177,6 @@ async fn test_step_zk_invalid_proof_ignores_game_without_reproving_or_resubmitti
     assert_eq!(sent_disputes(&tx), vec![(addr(0), DisputeKind::Challenge)]);
 }
 
-#[derive(Debug, Clone)]
-struct BondBlockingTxManager {
-    blocked_target: Address,
-    bond_started: Arc<tokio::sync::Notify>,
-    bond_release: Arc<tokio::sync::Notify>,
-    calls: Arc<Mutex<Vec<TxCandidate>>>,
-    in_flight: Arc<AtomicUsize>,
-    max_in_flight: Arc<AtomicUsize>,
-}
-
-impl TxManager for BondBlockingTxManager {
-    async fn send(&self, candidate: TxCandidate) -> SendResponse {
-        let active = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-        self.max_in_flight.fetch_max(active, Ordering::SeqCst);
-        let target = candidate.to;
-        self.calls.lock().unwrap().push(candidate);
-        if target == Some(self.blocked_target) {
-            self.bond_started.notify_one();
-            self.bond_release.notified().await;
-        }
-        self.in_flight.fetch_sub(1, Ordering::SeqCst);
-        Ok(receipt_with_status(true, DEFAULT_TX_HASH))
-    }
-
-    async fn send_async(&self, _candidate: TxCandidate) -> SendHandle {
-        unimplemented!("not needed for these tests")
-    }
-
-    fn sender_address(&self) -> Address {
-        Address::ZERO
-    }
-}
-
 #[tokio::test]
 async fn test_driver_scans_and_disputes_while_bond_claiming_is_blocked() {
     let claim_addr = Address::repeat_byte(0xEE);
@@ -1242,18 +1208,10 @@ async fn test_driver_scans_and_disputes_while_bond_claiming_is_blocked() {
 
     let bond_started = Arc::new(tokio::sync::Notify::new());
     let bond_release = Arc::new(tokio::sync::Notify::new());
-    let calls = Arc::new(Mutex::new(Vec::new()));
-    let in_flight = Arc::new(AtomicUsize::new(0));
-    let max_in_flight = Arc::new(AtomicUsize::new(0));
-    let tx_manager = BondBlockingTxManager {
-        blocked_target: bond_game,
-        bond_started: Arc::clone(&bond_started),
-        bond_release: Arc::clone(&bond_release),
-        calls: Arc::clone(&calls),
-        in_flight: Arc::clone(&in_flight),
-        max_in_flight: Arc::clone(&max_in_flight),
-    };
-    let submitter = ChallengeSubmitter::new(tx_manager);
+    let mut tx_manager =
+        GatedTxManager::new(Some(bond_game), Arc::clone(&bond_started), Arc::clone(&bond_release));
+    tx_manager.tx_hash = DEFAULT_TX_HASH;
+    let submitter = ChallengeSubmitter::new(tx_manager.clone());
     let cancel = CancellationToken::new();
 
     let bond_manager = BondManager::new(
@@ -1278,6 +1236,7 @@ async fn test_driver_scans_and_disputes_while_bond_claiming_is_blocked() {
     // Wait until the bond loop is actively blocked inside its in-flight claimCredit transaction.
     bond_started.notified().await;
 
+    let zk = succeeded_zk_prover();
     let mut driver = Driver::new(DriverComponents {
         scanner: GameScanner::new(
             Arc::clone(&factory),
@@ -1285,7 +1244,7 @@ async fn test_driver_scans_and_disputes_while_bond_claiming_is_blocked() {
             Arc::clone(&anchor_registry),
         ),
         validator: OutputValidator::new(Arc::clone(&l2)),
-        proof_requester: succeeded_zk_prover(),
+        proof_requester: Arc::clone(&zk),
         submitter: submitter.clone(),
         l1_provider: Arc::new(MockL1::failure("unused")),
         verifier_client: Arc::clone(&verifier) as Arc<dyn AggregateVerifierClient>,
@@ -1309,21 +1268,22 @@ async fn test_driver_scans_and_disputes_while_bond_claiming_is_blocked() {
 
     // Submitting the dispute must contend on ChallengeSubmitter's send_lock behind the single
     // in-flight bond tx rather than overlapping inside TxManager::send().
-    let step2 = tokio::spawn(async move {
-        driver.step().await.unwrap();
-    });
-    for _ in 0..4 {
-        tokio::task::yield_now().await;
-    }
+    let mut step2 = std::pin::pin!(driver.step());
+    let mut cx = Context::from_waker(Waker::noop());
     assert!(
-        !step2.is_finished(),
+        step2.as_mut().poll(&mut cx).is_pending(),
         "driver finished submitting dispute without contending on send_lock (max_in_flight={})",
-        max_in_flight.load(Ordering::SeqCst),
+        tx_manager.max_in_flight(),
     );
-    assert_eq!(in_flight.load(Ordering::SeqCst), 1);
-    assert_eq!(max_in_flight.load(Ordering::SeqCst), 1);
     assert_eq!(
-        calls.lock().unwrap().len(),
+        zk.state.lock().unwrap().get_proof_log.len(),
+        1,
+        "driver must have polled the completed proof and parked inside submit_dispute on send_lock",
+    );
+    assert_eq!(tx_manager.in_flight(), 1);
+    assert_eq!(tx_manager.max_in_flight(), 1);
+    assert_eq!(
+        tx_manager.recorded_calls().len(),
         1,
         "dispute must stay queued behind the in-flight bond tx before release",
     );
@@ -1332,15 +1292,14 @@ async fn test_driver_scans_and_disputes_while_bond_claiming_is_blocked() {
     step2.await.unwrap();
 
     assert_eq!(
-        max_in_flight.load(Ordering::SeqCst),
+        tx_manager.max_in_flight(),
         1,
         "ChallengeSubmitter must keep TxManager::send() single-flight across Driver and BondManager",
     );
 
-    let dispute_targets: Vec<(Address, DisputeKind)> = calls
-        .lock()
-        .unwrap()
-        .iter()
+    let dispute_targets: Vec<(Address, DisputeKind)> = tx_manager
+        .recorded_calls()
+        .into_iter()
         .filter_map(|c| {
             let to = c.to?;
             let decoded = decode_dispute_calldata(&c.tx_data)?;

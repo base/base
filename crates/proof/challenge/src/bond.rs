@@ -15,7 +15,7 @@ use futures::stream::{self, StreamExt};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use crate::{ChallengeSubmitError, ChallengeSubmitter, ChallengerMetrics, GameScanner};
+use crate::{BondTxKind, ChallengeSubmitError, ChallengeSubmitter, ChallengerMetrics, GameScanner};
 
 #[derive(Debug, Clone, Copy)]
 enum BondAction {
@@ -371,7 +371,10 @@ impl<C: Clock> BondManager<C> {
         cancel: &CancellationToken,
     ) -> Result<Option<u64>, ChallengeSubmitError> {
         let calldata = encode_resolve_calldata();
-        match submitter.send_bond_tx(game_address, game_address, calldata, cancel).await {
+        match submitter
+            .send_bond_tx(game_address, game_address, calldata, BondTxKind::Resolve, cancel)
+            .await
+        {
             Ok(Some(tx_hash)) => {
                 let confirmed_at = self.clock.wall_clock_unix_secs();
                 info!(game = %game_address, tx_hash = %tx_hash, "resolve transaction confirmed");
@@ -513,10 +516,17 @@ impl<C: Clock> BondManager<C> {
         cancel: &CancellationToken,
     ) -> Result<bool, ChallengeSubmitError> {
         let calldata = encode_claim_credit_calldata();
-        let result = submitter.send_bond_tx(game_address, game_address, calldata, cancel).await;
+        let result = submitter
+            .send_bond_tx(
+                game_address,
+                game_address,
+                calldata,
+                BondTxKind::ClaimCredit(step),
+                cancel,
+            )
+            .await;
         match &result {
             Ok(Some(tx_hash)) => {
-                ChallengerMetrics::claim_credit_tx_submitted_total().increment(1);
                 info!(game = %game_address, tx_hash = %tx_hash, step, "claimCredit transaction confirmed");
                 ChallengerMetrics::claim_credit_tx_outcome_total(ChallengerMetrics::STATUS_SUCCESS)
                     .increment(1);
@@ -526,7 +536,6 @@ impl<C: Clock> BondManager<C> {
             }
             Err(e) => {
                 if !Self::is_shutdown_channel_closed(e, cancel) {
-                    ChallengerMetrics::claim_credit_tx_submitted_total().increment(1);
                     ChallengerMetrics::claim_credit_tx_outcome_total(
                         ChallengerMetrics::STATUS_ERROR,
                     )
@@ -565,6 +574,7 @@ mod tests {
         net::TcpListener,
         pin::Pin,
         sync::Arc,
+        task::{Context, Waker},
         thread,
     };
 
@@ -578,9 +588,9 @@ mod tests {
 
     use super::*;
     use crate::test_utils::{
-        MockAggregateVerifier, MockDisputeGameFactory, MockL2Provider, MockTxManager,
-        TEST_DISCOVERY_INTERVAL, addr, build_test_header_and_account, factory_game, mock_state,
-        receipt_with_status,
+        GatedTxManager, MockAggregateVerifier, MockDisputeGameFactory, MockL2Provider,
+        MockTxManager, TEST_DISCOVERY_INTERVAL, addr, build_test_header_and_account, factory_game,
+        mock_state, receipt_with_status,
     };
 
     struct FixedClock {
@@ -975,80 +985,6 @@ mod tests {
         assert_eq!(tx_manager.recorded_calls().len(), 1);
     }
 
-    #[derive(Debug, Clone)]
-    struct GatedTxManager {
-        block_target: Option<Address>,
-        started: Arc<tokio::sync::Notify>,
-        release: Arc<tokio::sync::Notify>,
-        calls: Arc<std::sync::Mutex<Vec<base_tx_manager::TxCandidate>>>,
-        dropped_mid_send: Arc<std::sync::atomic::AtomicBool>,
-        response_is_closed: bool,
-        tx_hash: B256,
-    }
-
-    impl GatedTxManager {
-        fn new(
-            block_target: Option<Address>,
-            started: Arc<tokio::sync::Notify>,
-            release: Arc<tokio::sync::Notify>,
-        ) -> Self {
-            Self {
-                block_target,
-                started,
-                release,
-                calls: Arc::new(std::sync::Mutex::new(Vec::new())),
-                dropped_mid_send: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                response_is_closed: false,
-                tx_hash: B256::ZERO,
-            }
-        }
-    }
-
-    impl TxManager for GatedTxManager {
-        async fn send(
-            &self,
-            candidate: base_tx_manager::TxCandidate,
-        ) -> base_tx_manager::SendResponse {
-            struct DropGuard {
-                completed: bool,
-                dropped: Arc<std::sync::atomic::AtomicBool>,
-            }
-            impl Drop for DropGuard {
-                fn drop(&mut self) {
-                    if !self.completed {
-                        self.dropped.store(true, std::sync::atomic::Ordering::SeqCst);
-                    }
-                }
-            }
-
-            let target = candidate.to;
-            self.calls.lock().unwrap().push(candidate);
-            if self.block_target.is_none() || target == self.block_target {
-                let mut guard =
-                    DropGuard { completed: false, dropped: Arc::clone(&self.dropped_mid_send) };
-                self.started.notify_one();
-                self.release.notified().await;
-                guard.completed = true;
-            }
-            if self.response_is_closed {
-                Err(TxManagerError::ChannelClosed)
-            } else {
-                Ok(receipt_with_status(true, self.tx_hash))
-            }
-        }
-
-        async fn send_async(
-            &self,
-            _candidate: base_tx_manager::TxCandidate,
-        ) -> base_tx_manager::SendHandle {
-            unimplemented!("not needed for these tests")
-        }
-
-        fn sender_address(&self) -> Address {
-            Address::ZERO
-        }
-    }
-
     #[tokio::test]
     async fn run_repeats_scans_at_discovery_interval_until_cancelled() {
         let claim_addr = claim_addr();
@@ -1307,21 +1243,17 @@ mod tests {
         });
         dispute_started.notified().await;
 
-        let bond_handle = tokio::spawn(mgr.run(
+        let mut bond_fut = std::pin::pin!(mgr.run(
             verifier as Arc<dyn AggregateVerifierClient>,
             submitter.clone(),
             cancel.clone(),
         ));
-
-        // Let BondManager progress until it parks on ChallengeSubmitter's send_lock.
-        for _ in 0..4 {
-            tokio::task::yield_now().await;
-        }
-        assert!(!bond_handle.is_finished());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(bond_fut.as_mut().poll(&mut cx).is_pending());
 
         // Shutdown cancels the queued bond send immediately while the dispute keeps running.
         cancel.cancel();
-        bond_handle.await.unwrap();
+        bond_fut.await;
         assert_eq!(calls.lock().unwrap().iter().filter(|c| c.to == Some(bond_game)).count(), 0);
 
         dispute_release.notify_one();
@@ -1331,25 +1263,67 @@ mod tests {
 
     #[cfg(feature = "metrics")]
     #[test]
-    fn cancelled_claim_credit_does_not_record_submitted_metric() {
+    fn cancelled_claim_credit_waiting_on_lock_does_not_record_submitted_metric() {
         let claim_addr = claim_addr();
+        let dispute_game = Address::repeat_byte(0xAA);
         let verifier = verifier(game_state(claim_addr, Address::ZERO, 2_000_000_000, false));
-        let (submitter, tx_manager) = bond_submitter(vec![]);
         let mut mgr = manager(
             claim_addr,
             "http://localhost:8545".parse().unwrap(),
             fixed_clock(2_000_000_000),
             true,
         );
+        let dispute_started = Arc::new(tokio::sync::Notify::new());
+        let dispute_release = Arc::new(tokio::sync::Notify::new());
+        let tx_manager = GatedTxManager::new(
+            Some(dispute_game),
+            Arc::clone(&dispute_started),
+            Arc::clone(&dispute_release),
+        );
+        let submitter = ChallengeSubmitter::new(tx_manager.clone());
         let cancel = CancellationToken::new();
-        cancel.cancel();
 
         let snapshot = record_metrics(async {
-            mgr.discover_claimable_games(&*verifier, &submitter, &cancel).await.unwrap();
+            let dispute_submitter = submitter.clone();
+            let dispute_handle = tokio::spawn(async move {
+                dispute_submitter
+                    .submit_dispute(
+                        dispute_game,
+                        alloy_primitives::Bytes::from_static(&[0x01]),
+                        0,
+                        B256::ZERO,
+                        crate::DisputeIntent::Challenge,
+                    )
+                    .await
+            });
+            dispute_started.notified().await;
+
+            // Single poll drives discover_claimable_games past discovery and into send_claim_credit's
+            // send_lock wait behind the in-flight dispute.
+            let mut bond_fut =
+                std::pin::pin!(mgr.discover_claimable_games(&*verifier, &submitter, &cancel));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(bond_fut.as_mut().poll(&mut cx).is_pending());
+
+            cancel.cancel();
+            bond_fut.await.unwrap();
+
+            dispute_release.notify_one();
+            dispute_handle.await.unwrap().unwrap();
         })
         .into_vec();
 
-        assert!(tx_manager.recorded_calls().is_empty());
+        assert_eq!(tx_manager.recorded_calls().len(), 1);
+        assert_eq!(tx_manager.recorded_calls()[0].to, Some(dispute_game));
+        let scan_count = snapshot.iter().find_map(|(key, _, _, value)| {
+            (key.kind() == MetricKind::Counter
+                && key.key().name() == "base_challenger.bond_discovery_scans_total")
+                .then_some(value)
+        });
+        assert!(
+            matches!(scan_count, Some(DebugValue::Counter(1))),
+            "bond discovery must have progressed past initial cancellation check into send_claim_credit",
+        );
         let has_claim_credit_metric = snapshot.iter().any(|(key, _, _, _)| {
             key.kind() == MetricKind::Counter
                 && matches!(
@@ -1359,6 +1333,93 @@ mod tests {
                 )
         });
         assert!(!has_claim_credit_metric);
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn claim_credit_records_submitted_metric_before_send_completes() {
+        let claim_addr = claim_addr();
+        let bond_game = factory_game(0, 0).proxy;
+        let verifier = verifier(game_state(claim_addr, Address::ZERO, 2_000_000_000, false));
+        let mut mgr = manager(
+            claim_addr,
+            "http://localhost:8545".parse().unwrap(),
+            fixed_clock(2_000_000_000),
+            true,
+        );
+        let bond_started = Arc::new(tokio::sync::Notify::new());
+        let bond_release = Arc::new(tokio::sync::Notify::new());
+        let tx_manager = GatedTxManager::new(
+            Some(bond_game),
+            Arc::clone(&bond_started),
+            Arc::clone(&bond_release),
+        );
+        let submitter = ChallengeSubmitter::new(tx_manager);
+        let cancel = CancellationToken::new();
+
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let counter_value = |snapshot: &[(
+            metrics_util::CompositeKey,
+            Option<metrics::Unit>,
+            Option<metrics::SharedString>,
+            DebugValue,
+        )],
+                             name: &str| {
+            snapshot.iter().find_map(|(key, _, _, value)| {
+                if key.kind() == MetricKind::Counter
+                    && key.key().name() == name
+                    && let DebugValue::Counter(count) = value
+                {
+                    return Some(*count);
+                }
+                None
+            })
+        };
+
+        let mut mid_snapshot = None;
+        metrics::with_local_recorder(&recorder, || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("test runtime must build")
+                .block_on(async {
+                    let mut bond_fut = std::pin::pin!(mgr.discover_claimable_games(
+                        &*verifier, &submitter, &cancel
+                    ));
+                    tokio::select! {
+                        res = &mut bond_fut => panic!("bond scan finished before send completed: {res:?}"),
+                        () = bond_started.notified() => {}
+                    }
+
+                    mid_snapshot = Some(snapshotter.snapshot().into_vec());
+                    bond_release.notify_one();
+                    bond_fut.await.unwrap();
+                });
+        });
+
+        let mid_snapshot = mid_snapshot.expect("in-flight snapshot must be captured");
+        assert_eq!(
+            counter_value(&mid_snapshot, "base_challenger.claim_credit_tx_submitted_total"),
+            Some(1),
+            "claim_credit_tx_submitted_total must increment while tx is in flight",
+        );
+        assert_eq!(
+            counter_value(&mid_snapshot, "base_challenger.claim_credit_tx_outcome_total"),
+            None,
+            "claim_credit_tx_outcome_total must stay 0 while tx is in flight",
+        );
+
+        let final_snapshot = snapshotter.snapshot().into_vec();
+        assert_eq!(
+            counter_value(&final_snapshot, "base_challenger.claim_credit_tx_submitted_total"),
+            Some(0),
+            "claim_credit_tx_submitted_total must not increment a second time after send completes",
+        );
+        assert_eq!(
+            counter_value(&final_snapshot, "base_challenger.claim_credit_tx_outcome_total"),
+            Some(1),
+        );
     }
 
     #[tokio::test]
@@ -1380,50 +1441,40 @@ mod tests {
             Arc::clone(&bond_release),
         );
         tx_manager.tx_hash = dispute_tx_hash;
-        let bond_dropped_mid_send = Arc::clone(&tx_manager.dropped_mid_send);
-        let submitter = ChallengeSubmitter::new(tx_manager);
+        let submitter = ChallengeSubmitter::new(tx_manager.clone());
         let cancel = CancellationToken::new();
 
-        let bond_handle = tokio::spawn(mgr.run(
+        let mut bond_fut = std::pin::pin!(mgr.run(
             verifier as Arc<dyn AggregateVerifierClient>,
             submitter.clone(),
             cancel.clone(),
         ));
-
-        // BondManager has already acquired send_lock and entered tx_manager.send().
-        bond_started.notified().await;
-
-        let dispute_submitter = submitter.clone();
-        let mut dispute_handle = tokio::spawn(async move {
-            dispute_submitter
-                .submit_dispute(
-                    dispute_game,
-                    alloy_primitives::Bytes::from_static(&[0x01]),
-                    0,
-                    B256::ZERO,
-                    crate::DisputeIntent::Challenge,
-                )
-                .await
-        });
-        for _ in 0..4 {
-            tokio::task::yield_now().await;
+        tokio::select! {
+            () = &mut bond_fut => panic!("bond loop exited before entering tx_manager.send()"),
+            () = bond_started.notified() => {}
         }
-        assert!(!dispute_handle.is_finished());
+
+        let mut dispute_fut = std::pin::pin!(submitter.submit_dispute(
+            dispute_game,
+            alloy_primitives::Bytes::from_static(&[0x01]),
+            0,
+            B256::ZERO,
+            crate::DisputeIntent::Challenge,
+        ));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(dispute_fut.as_mut().poll(&mut cx).is_pending());
 
         // Cancelling shutdown must not drop the already-started bond send mid-flight or
         // let the dispute overtake it on the shared tx manager.
         cancel.cancel();
-        assert!(
-            tokio::time::timeout(Duration::from_millis(25), &mut dispute_handle).await.is_err(),
-            "dispute must wait until the in-flight bond send finishes or tx_manager closes",
-        );
-        assert!(!bond_dropped_mid_send.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(bond_fut.as_mut().poll(&mut cx).is_pending());
+        assert!(dispute_fut.as_mut().poll(&mut cx).is_pending());
+        assert!(!tx_manager.dropped_mid_send());
 
         // Once the in-flight bond tx finishes, BondManager exits and the dispute drains cleanly.
         bond_release.notify_one();
-        bond_handle.await.unwrap();
-        let submitted_hash = dispute_handle.await.unwrap().unwrap();
-        assert_eq!(submitted_hash, dispute_tx_hash);
-        assert!(!bond_dropped_mid_send.load(std::sync::atomic::Ordering::SeqCst));
+        let ((), dispute_res) = tokio::join!(bond_fut, dispute_fut);
+        assert_eq!(dispute_res.unwrap(), dispute_tx_hash);
+        assert!(!tx_manager.dropped_mid_send());
     }
 }
