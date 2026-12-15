@@ -443,11 +443,21 @@ impl<L2: L2Provider, P: ProofRequesterProvider> DisputeProofManager<L2, P> {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, sync::Arc, time::Duration};
+    use std::{
+        collections::HashMap,
+        num::NonZeroU64,
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+
+    use alloy_primitives::Bytes;
+    use base_proof_primitives::Proposal;
+    use base_prover_service_protocol::{ProofResult, ProofStatus, TeeKind, TeeProofResult};
 
     use super::*;
     use crate::test_utils::{
-        MockAggregateVerifier, MockL1, MockL2Provider, MockZkProofProvider, addr,
+        GatedTxManager, MockAggregateVerifier, MockGameState, MockL1, MockL2Provider,
+        MockZkProofProvider, MockZkProofState, addr,
     };
 
     type TestManager = DisputeProofManager<MockL2Provider, MockZkProofProvider>;
@@ -474,14 +484,6 @@ mod tests {
 
     #[tokio::test]
     async fn poll_pending_proofs_stops_on_shutdown_channel_closed_without_reprove() {
-        use std::{num::NonZeroU64, sync::Mutex};
-
-        use alloy_primitives::Bytes;
-        use base_proof_primitives::Proposal;
-        use base_prover_service_protocol::{ProofResult, ProofStatus, TeeKind, TeeProofResult};
-
-        use crate::test_utils::{GatedTxManager, MockGameState, MockZkProofState};
-
         let game_1 = addr(1);
         let game_2 = addr(2);
         let expected_root = B256::repeat_byte(0xAA);
@@ -518,7 +520,7 @@ mod tests {
                 (game_2, MockGameState { tee_prover: addr(10), ..Default::default() }),
             ]))),
             Duration::from_secs(60),
-            1,
+            0,
         );
         let zk_fallback = ZkFallback {
             request: SnarkPlonkProofRequest {
