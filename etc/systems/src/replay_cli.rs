@@ -292,7 +292,9 @@ impl ReplayBenchmarkArgs {
                 Some((dir, ProofsHistoryDbBackend::Rocksdb))
             }
             Some(dir) if dir.join("mdbx.dat").exists() => Some((dir, ProofsHistoryDbBackend::Mdbx)),
-            Some(dir) => eyre::bail!("{} holds no RocksDB or MDBX proofs store", dir.display()),
+            Some(dir) => {
+                eyre::bail!("{} holds no RocksDB or MDBX proofs store", dir.display());
+            }
             None => None,
         };
 
@@ -722,7 +724,7 @@ impl ReplayBenchmarkArgs {
             2_000 => DevnetBlockInterval::TwoSeconds,
             200 => DevnetBlockInterval::TwoHundredMilliseconds,
             other => {
-                eyre::bail!("unsupported export block interval {other}ms; expected 2000 or 200")
+                eyre::bail!("unsupported export block interval {other}ms; expected 2000 or 200");
             }
         };
         let chain = SnapshotChainConfig {

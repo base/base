@@ -189,6 +189,6 @@ impl Config {
                 return Ok(game.game_type);
             }
         }
-        bail!("game {game_address} not found in DisputeGameFactory")
+        bail!("game {game_address} not found in DisputeGameFactory");
     }
 }

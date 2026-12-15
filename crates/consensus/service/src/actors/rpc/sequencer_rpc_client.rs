@@ -4,20 +4,24 @@
 use alloy_primitives::B256;
 use async_trait::async_trait;
 use base_consensus_rpc::{SequencerAdminAPIClient, SequencerAdminAPIError};
-use derive_more::Constructor;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::SequencerAdminQuery;
 
 /// Queued implementation of [`SequencerAdminAPIClient`] that handles requests by sending them to
 /// a handler via the contained sender.
-#[derive(Debug, Clone, Constructor)]
+#[derive(Debug, Clone)]
 pub struct QueuedSequencerAdminAPIClient {
     /// Queue used to relay admin queries
     request_tx: mpsc::Sender<SequencerAdminQuery>,
 }
 
 impl QueuedSequencerAdminAPIClient {
+    /// Creates a new [`QueuedSequencerAdminAPIClient`].
+    pub const fn new(request_tx: mpsc::Sender<SequencerAdminQuery>) -> Self {
+        Self { request_tx }
+    }
+
     async fn query<T>(
         &self,
         build: impl FnOnce(oneshot::Sender<Result<T, SequencerAdminAPIError>>) -> SequencerAdminQuery,
