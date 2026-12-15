@@ -13,8 +13,9 @@ use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, warn};
 
 use crate::{
-    ClaimLease, ClaimedProofJobMetadata, DEFAULT_JOB_DISCOVERY_MAX_CONCURRENT_JOBS, ProofSubmitter,
-    ProofSubmitterError, WorkerHeartbeat, WorkerHeartbeatConfig, WorkerHeartbeatPhase,
+    ClaimLease, ClaimedProofJobMetadata, DEFAULT_JOB_DISCOVERY_MAX_CONCURRENT_JOBS,
+    DeliveryRenewalStop, ProofSubmitter, ProofSubmitterError, WorkerHeartbeat,
+    WorkerHeartbeatConfig,
 };
 
 /// Default maximum number of in-flight proof submission tasks.
@@ -23,12 +24,12 @@ pub const DEFAULT_MAX_PENDING_SUBMISSIONS: usize = DEFAULT_JOB_DISCOVERY_MAX_CON
 /// Default grace period to wait for cancelled submissions before aborting them.
 pub const DEFAULT_SUBMISSION_SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
 
-/// Longest a submission keeps renewing its claim while delivery retries.
+/// Default for how long a submission keeps renewing its claim while delivery retries.
 ///
 /// Delivery retries transient failures without limit. If it kept renewing for as long, a proof
 /// whose delivery keeps failing while heartbeats succeed would hold its claim forever. Past this
 /// budget the lease is left to lapse, so another worker can take the job.
-pub const MAX_DELIVERY_LEASE_RENEWAL: Duration = Duration::from_secs(30 * 60);
+pub const DEFAULT_MAX_DELIVERY_LEASE_RENEWAL: Duration = Duration::from_secs(30 * 60);
 
 /// Cancellation and join control for spawned proof submission tasks.
 #[derive(Debug, Clone)]
@@ -37,6 +38,7 @@ pub struct ProofTaskController {
     submissions: Arc<Mutex<JoinSet<Result<WorkerSubmitProofResponse, ProofSubmitterError>>>>,
     submission_permits: Arc<Semaphore>,
     shutdown_grace: Duration,
+    max_delivery_lease_renewal: Duration,
 }
 
 impl ProofTaskController {
@@ -47,6 +49,7 @@ impl ProofTaskController {
             submissions: Arc::new(Mutex::new(JoinSet::new())),
             submission_permits: Arc::new(Semaphore::new(DEFAULT_MAX_PENDING_SUBMISSIONS)),
             shutdown_grace: DEFAULT_SUBMISSION_SHUTDOWN_GRACE,
+            max_delivery_lease_renewal: DEFAULT_MAX_DELIVERY_LEASE_RENEWAL,
         }
     }
 
@@ -55,6 +58,19 @@ impl ProofTaskController {
     pub fn with_max_pending_submissions(mut self, max_pending: usize) -> Self {
         let max_pending = max_pending.max(1);
         self.submission_permits = Arc::new(Semaphore::new(max_pending));
+        self
+    }
+
+    /// Limits how long a submission keeps renewing its claim while delivery retries.
+    ///
+    /// Once the budget runs out the lease is left to lapse, which frees the claim so another
+    /// worker can take the job. It does not end the submission or release its permit: delivery
+    /// keeps retrying until a `submit_proof` attempt gets a non-retryable answer from the prover
+    /// service, or until submissions are cancelled. Defaults to
+    /// [`DEFAULT_MAX_DELIVERY_LEASE_RENEWAL`].
+    #[must_use]
+    pub const fn with_max_delivery_lease_renewal(mut self, max_renewal: Duration) -> Self {
+        self.max_delivery_lease_renewal = max_renewal;
         self
     }
 
@@ -128,11 +144,16 @@ impl ProofTaskController {
     /// The task renews the claim with `heartbeat` until delivery returns, so a slow delivery does
     /// not let the lease expire and turn a valid proof into a stale-claim rejection. `lease`
     /// carries the latest expiry seen while generating, so the first renewal lands before that
-    /// lease runs out. Heartbeats follow [`WorkerHeartbeatPhase::Delivery`]: transient failures
-    /// are retried without limit, and only a non-retryable response from the prover service, or
-    /// [`MAX_DELIVERY_LEASE_RENEWAL`] running out, stops them. Delivery then continues without
-    /// heartbeats, and the prover service decides whether the claim is still valid when the proof
-    /// arrives.
+    /// lease runs out. Heartbeats follow [`WorkerHeartbeat::renew_during_delivery`]: transient
+    /// failures are retried without limit, and only a non-retryable response from the prover
+    /// service, or the renewal budget set by [`Self::with_max_delivery_lease_renewal`] running
+    /// out, stops them. Delivery then continues without heartbeats, and the prover service decides
+    /// whether the claim is still valid when the proof arrives.
+    ///
+    /// The task, and with it the permit, ends only when delivery succeeds, a `submit_proof`
+    /// attempt gets a non-retryable answer from the prover service, or submissions are cancelled.
+    /// If every attempt fails before reaching the prover service, the permit is held until
+    /// shutdown even after the claim has lapsed.
     ///
     /// Renewal also stops as soon as submissions are cancelled, even while a delivery attempt is
     /// still in flight, so shutdown never extends a lease the worker is about to give up.
@@ -147,6 +168,7 @@ impl ProofTaskController {
         Client: Clone + ProverWorkerProvider + 'static,
     {
         let cancel = self.submission_cancel.clone();
+        let max_renewal = self.max_delivery_lease_renewal;
         let submitter = submitter.clone();
         let span = tracing::Span::current();
 
@@ -162,33 +184,30 @@ impl ProofTaskController {
                 };
                 let delivery = submitter.submit_until_delivered_or_cancelled(request, &cancel);
                 tokio::pin!(delivery);
-                let renewal = timeout(
-                    MAX_DELIVERY_LEASE_RENEWAL,
-                    WorkerHeartbeat::until_failure(
-                        &submitter,
-                        &claim,
-                        heartbeat,
-                        &lease,
-                        WorkerHeartbeatPhase::Delivery,
-                    ),
+                let renewal = WorkerHeartbeat::renew_during_delivery(
+                    &submitter,
+                    &claim,
+                    heartbeat,
+                    &lease,
+                    max_renewal,
                 );
                 tokio::select! {
                     biased;
                     result = &mut delivery => return result,
                     () = cancel.cancelled() => {}
                     stopped = renewal => match stopped {
-                        Ok(error) => warn!(
+                        DeliveryRenewalStop::Rejected(error) => warn!(
                             session_id = %claim.session_id,
                             lock_id = %claim.lock_id,
                             worker_id = %claim.worker_id,
                             error = %error,
                             "proof job heartbeat stopped during proof submission"
                         ),
-                        Err(_elapsed) => warn!(
+                        DeliveryRenewalStop::BudgetExhausted => warn!(
                             session_id = %claim.session_id,
                             lock_id = %claim.lock_id,
                             worker_id = %claim.worker_id,
-                            renewal_budget_secs = MAX_DELIVERY_LEASE_RENEWAL.as_secs(),
+                            renewal_budget_secs = max_renewal.as_secs(),
                             "proof job lease renewal budget exhausted during proof submission"
                         ),
                     },

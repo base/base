@@ -1,12 +1,12 @@
 //! Proof generation orchestration for claimed Nitro worker jobs.
 
-use std::{future::Future, sync::Arc};
+use std::{future::Future, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use base_proof_primitives::ProofRequest as NitroProofRequest;
 use base_proof_worker::{
     ClaimLease, ClaimedProofJobHandler, ClaimedProofJobMetadata, ClaimedProofJobMetadataError,
-    ProofSubmitter, ProofTaskController, WorkerHeartbeat, WorkerHeartbeatPhase,
+    ProofSubmitter, ProofTaskController, WorkerHeartbeat,
 };
 pub use base_proof_worker::{
     DEFAULT_WORKER_HEARTBEAT_INTERVAL as DEFAULT_PROOF_GENERATOR_HEARTBEAT_INTERVAL,
@@ -26,6 +26,12 @@ use tracing::{Instrument, debug, info, info_span, warn};
 use crate::{
     NitroEnclavePool, NitroEnclavePoolError, ProofSubmitterRequest, ProofSubmitterRequestError,
 };
+
+/// How long a Nitro proof submission keeps renewing its claim while delivery retries.
+///
+/// A TEE proof is cheap to generate again, so a stuck delivery should free the job for another
+/// worker quickly.
+pub const NITRO_MAX_DELIVERY_LEASE_RENEWAL: Duration = Duration::from_secs(5 * 60);
 
 /// Claimed prover-service job data needed to generate and submit a Nitro proof.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,7 +81,8 @@ impl<Client> ProofGenerator<Client> {
         Self {
             pool,
             submitter,
-            tasks: ProofTaskController::new(),
+            tasks: ProofTaskController::new()
+                .with_max_delivery_lease_renewal(NITRO_MAX_DELIVERY_LEASE_RENEWAL),
             heartbeat,
             shutdown: CancellationToken::new(),
         }
@@ -330,7 +337,6 @@ where
                         &request.claim,
                         heartbeat_config,
                         &lease,
-                        WorkerHeartbeatPhase::Generation,
                     )
                     .instrument(span) => Some(source),
                     () = cancel.cancelled() => None,
@@ -869,7 +875,7 @@ mod tests {
 
         generator
             .with_heartbeat_while_generating(&request, &lease, async {
-                sleep(Duration::from_millis(25)).await;
+                wait_for_heartbeats(&client, 1).await;
                 Ok::<(), NitroEnclavePoolError>(())
             })
             .await

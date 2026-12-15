@@ -6,7 +6,6 @@ use async_trait::async_trait;
 use base_proof_worker::{
     ClaimLease, ClaimedProofJobHandler, ClaimedProofJobMetadata, ClaimedProofJobMetadataError,
     ProofSubmitter, ProofSubmitterError, ProofTaskController, WorkerHeartbeat,
-    WorkerHeartbeatPhase,
 };
 pub use base_proof_worker::{
     DEFAULT_WORKER_HEARTBEAT_INTERVAL as DEFAULT_PROOF_GENERATOR_HEARTBEAT_INTERVAL,
@@ -92,6 +91,7 @@ impl<Client> ProofGenerator<Client> {
         Self {
             provers,
             submitter,
+            // Keeps the default delivery renewal budget: a ZK proof is expensive to generate again.
             tasks: ProofTaskController::new(),
             heartbeat,
             poll_interval: DEFAULT_PROOF_GENERATOR_POLL_INTERVAL,
@@ -547,13 +547,8 @@ where
     where
         Generate: Future<Output = Result<Output, ZkProverError>>,
     {
-        let heartbeat = WorkerHeartbeat::until_failure(
-            &self.submitter,
-            &request.claim,
-            self.heartbeat,
-            lease,
-            WorkerHeartbeatPhase::Generation,
-        );
+        let heartbeat =
+            WorkerHeartbeat::until_failure(&self.submitter, &request.claim, self.heartbeat, lease);
         tokio::pin!(generate);
         tokio::pin!(heartbeat);
 
