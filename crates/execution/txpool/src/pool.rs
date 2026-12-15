@@ -5618,9 +5618,9 @@ mod tests {
     #[tokio::test]
     async fn sidecar_coinbase_tip_backing_survives_a_failed_balance_read() {
         let (pool, client) = build_integration_pool();
-        let attacker = signer();
-        let (_, balance) = setup_tip_race(&pool, &client, &attacker).await;
-        let transaction = tipping_channel_base_tx(&attacker, None, 0, balance - tipping_fees());
+        let sender = signer();
+        let (_, balance) = setup_tip_race(&pool, &client, &sender).await;
+        let transaction = tipping_channel_base_tx(&sender, None, 0, balance - tipping_fees());
         let hash = *transaction.hash();
         pool.add_transaction(TransactionOrigin::External, transaction).await.unwrap();
 
