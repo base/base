@@ -115,9 +115,7 @@ where
         L: FnOnce(WithLaunchContext<NodeBuilder<DatabaseEnv, BaseChainSpec>>, Ext) -> Fut,
         Fut: Future<Output = eyre::Result<()>>,
     {
-        self.configure().run(FnLauncher::new::<BaseChainSpecParser, Ext>(
-            async move |builder, ext| launcher(builder, ext).await,
-        ))
+        self.with_runner(CliRunner::try_default_runtime()?, launcher)
     }
 
     /// Execute the configured cli command with the provided [`CliRunner`].
