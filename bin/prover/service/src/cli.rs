@@ -158,13 +158,11 @@ impl ServiceArgs {
 
         let server_config = ServerConfig {
             max_proof_retries: self.max_proof_retries,
-            worker: WorkerApiConfig {
-                max_claim_age_seconds: self.worker_max_claim_age_seconds,
-                ..WorkerApiConfig::new(
-                    self.worker_default_lock_duration_seconds,
-                    self.worker_max_lock_duration_seconds,
-                )
-            },
+            worker: WorkerApiConfig::new(
+                self.worker_default_lock_duration_seconds,
+                self.worker_max_lock_duration_seconds,
+                self.worker_max_claim_age_seconds,
+            ),
             worker_queue: WorkerQueueConfig {
                 reclaim_attempts: self.worker_queue_reclaim_attempts,
                 reaper_batch_size: self.worker_queue_reaper_batch_size,
@@ -254,6 +252,10 @@ impl ServiceArgs {
             );
         }
 
+        if self.worker_max_claim_age_seconds == 0 {
+            eyre::bail!("WORKER_MAX_CLAIM_AGE_SECONDS must be greater than zero");
+        }
+
         if self.worker_max_lock_duration_seconds > self.worker_max_claim_age_seconds {
             eyre::bail!(
                 "WORKER_MAX_LOCK_DURATION_SECONDS must be less than or equal to \
@@ -263,5 +265,91 @@ impl ServiceArgs {
 
         info!("configuration validated");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::ServiceArgs;
+
+    fn parse(flags: &[&str]) -> ServiceArgs {
+        ServiceArgs::try_parse_from(
+            std::iter::once("base-prover-service").chain(flags.iter().copied()),
+        )
+        .expect("flags should parse")
+    }
+
+    fn validation_error(args: &ServiceArgs) -> String {
+        args.validate_config().expect_err("configuration should be rejected").to_string()
+    }
+
+    #[test]
+    fn validate_config_accepts_defaults() {
+        parse(&[]).validate_config().expect("default flags should be valid");
+    }
+
+    #[test]
+    fn validate_config_accepts_equal_bounds() {
+        let args = parse(&[
+            "--worker-default-lock-duration-seconds",
+            "600",
+            "--worker-max-lock-duration-seconds",
+            "600",
+            "--worker-max-claim-age-seconds",
+            "600",
+        ]);
+
+        args.validate_config().expect("equal bounds should be valid");
+    }
+
+    #[test]
+    fn validate_config_rejects_default_lock_above_max_lock() {
+        let args = parse(&[
+            "--worker-default-lock-duration-seconds",
+            "3601",
+            "--worker-max-lock-duration-seconds",
+            "3600",
+        ]);
+
+        assert!(validation_error(&args).contains("WORKER_DEFAULT_LOCK_DURATION_SECONDS"));
+    }
+
+    #[test]
+    fn validate_config_rejects_zero_claim_age() {
+        let mut args = parse(&[]);
+        args.worker_max_claim_age_seconds = 0;
+
+        assert!(
+            validation_error(&args)
+                .contains("WORKER_MAX_CLAIM_AGE_SECONDS must be greater than zero")
+        );
+    }
+
+    #[test]
+    fn parse_rejects_zero_claim_age_flag() {
+        let result = ServiceArgs::try_parse_from([
+            "base-prover-service",
+            "--worker-max-claim-age-seconds",
+            "0",
+        ]);
+
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn validate_config_rejects_max_lock_above_claim_age() {
+        let args = parse(&[
+            "--worker-max-lock-duration-seconds",
+            "7201",
+            "--worker-max-claim-age-seconds",
+            "7200",
+        ]);
+
+        assert!(validation_error(&args).contains(
+            "WORKER_MAX_LOCK_DURATION_SECONDS must be less than or equal to \
+                 WORKER_MAX_CLAIM_AGE_SECONDS"
+        ));
     }
 }

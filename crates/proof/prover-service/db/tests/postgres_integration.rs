@@ -1335,10 +1335,18 @@ async fn test_heartbeat_proof_job_bounds_total_claim_age() {
     };
     assert_eq!(renewed.lock_expires_at, Some(claimed_at + TimeDelta::hours(1)));
 
-    // Past the maximum age the renewal is refused and the lease ends immediately.
+    // Past the maximum age the renewal is refused, the lease ends immediately, and the
+    // refused heartbeat is not recorded.
     backdate_claim(id).await.unwrap();
     let refused = heartbeat(&first, "age-worker-a", 300).await.unwrap();
-    assert!(matches!(refused, HeartbeatOutcome::Expired(_)), "got {refused:?}");
+    let HeartbeatOutcome::ClaimAgeExceeded(refused) = refused else {
+        panic!("heartbeat on an over-age claim should be refused for age, got {refused:?}");
+    };
+    assert_eq!(refused.last_heartbeat_at, renewed.last_heartbeat_at);
+
+    // A later heartbeat on the lapsed claim still reports the age bound as the reason.
+    let late = heartbeat(&first, "age-worker-a", 300).await.unwrap();
+    assert!(matches!(late, HeartbeatOutcome::ClaimAgeExceeded(_)), "got {late:?}");
 
     // The job is reclaimable while attempts remain, and the new claim starts a fresh age.
     let second = repo
@@ -1354,7 +1362,7 @@ async fn test_heartbeat_proof_job_bounds_total_claim_age() {
     // With attempts exhausted, the reaper fails the over-age claim.
     backdate_claim(id).await.unwrap();
     let refused = heartbeat(&second, "age-worker-b", 300).await.unwrap();
-    assert!(matches!(refused, HeartbeatOutcome::Expired(_)), "got {refused:?}");
+    assert!(matches!(refused, HeartbeatOutcome::ClaimAgeExceeded(_)), "got {refused:?}");
     let failed = repo
         .fail_expired_proof_jobs(FailExpiredProofJobs {
             max_attempts: 2,

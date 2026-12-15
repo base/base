@@ -197,6 +197,21 @@ impl ProverServiceServer {
             HeartbeatOutcome::Expired(_) => {
                 Err(reject_ownership("heartbeat", &session_id, "lock has expired"))
             }
+            HeartbeatOutcome::ClaimAgeExceeded(job) => {
+                warn!(
+                    session_id = %session_id,
+                    worker_id = %job.worker_id.as_deref().unwrap_or("<unknown>"),
+                    attempt = job.attempt,
+                    claimed_at = ?job.claimed_at,
+                    max_claim_age_seconds = self.config.worker.max_claim_age_seconds,
+                    "worker proof job claim exceeded its maximum age"
+                );
+                Err(reject_ownership(
+                    "heartbeat",
+                    &session_id,
+                    "claim has exceeded its maximum age",
+                ))
+            }
             HeartbeatOutcome::Terminal(job)
                 if job.error_message.as_deref() == Some(PROOF_REQUEST_CANCELLED_MESSAGE) =>
             {

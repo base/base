@@ -45,29 +45,48 @@ impl WorkerApiConfig {
     /// proof still running at that age costs one attempt.
     pub const DEFAULT_MAX_CLAIM_AGE_SECONDS: u32 = 24 * 60 * 60;
 
-    /// Create worker API tuning with the default maximum claim age.
-    pub const fn new(default_lock_duration_seconds: u32, max_lock_duration_seconds: u32) -> Self {
+    /// Create worker API tuning.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the values violate any rule checked by [`Self::validate`].
+    pub const fn new(
+        default_lock_duration_seconds: u32,
+        max_lock_duration_seconds: u32,
+        max_claim_age_seconds: u32,
+    ) -> Self {
         let config = Self {
             default_lock_duration_seconds,
             max_lock_duration_seconds,
-            max_claim_age_seconds: Self::DEFAULT_MAX_CLAIM_AGE_SECONDS,
+            max_claim_age_seconds,
         };
         config.validate();
         config
     }
 
-    /// Panics if the default lock duration exceeds the max.
+    /// Checks the tuning invariants.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the default lock duration exceeds the max lock duration, if the max
+    /// claim age is zero, or if the max lock duration exceeds the max claim age (an
+    /// initial lease would then outlive the claim-age bound).
     pub const fn validate(&self) {
         assert!(
             self.default_lock_duration_seconds <= self.max_lock_duration_seconds,
             "default lock duration must not exceed max lock duration"
+        );
+        assert!(self.max_claim_age_seconds > 0, "max claim age must be greater than zero");
+        assert!(
+            self.max_lock_duration_seconds <= self.max_claim_age_seconds,
+            "max lock duration must not exceed max claim age"
         );
     }
 }
 
 impl Default for WorkerApiConfig {
     fn default() -> Self {
-        Self::new(300, 3600)
+        Self::new(300, 3600, Self::DEFAULT_MAX_CLAIM_AGE_SECONDS)
     }
 }
 
@@ -208,21 +227,72 @@ mod tests {
 
     #[test]
     fn worker_api_config_new_accepts_valid_durations() {
-        let config = WorkerApiConfig::new(300, 3600);
+        let config = WorkerApiConfig::new(300, 3600, 7200);
 
         assert_eq!(
             config,
             WorkerApiConfig {
                 default_lock_duration_seconds: 300,
                 max_lock_duration_seconds: 3600,
-                max_claim_age_seconds: 86_400,
+                max_claim_age_seconds: 7200,
             }
         );
     }
 
     #[test]
+    fn worker_api_config_default_is_valid() {
+        let config = WorkerApiConfig::default();
+
+        config.validate();
+        assert_eq!(config.max_claim_age_seconds, WorkerApiConfig::DEFAULT_MAX_CLAIM_AGE_SECONDS);
+    }
+
+    #[test]
+    fn worker_api_config_validate_accepts_equal_bounds() {
+        WorkerApiConfig {
+            default_lock_duration_seconds: 3600,
+            max_lock_duration_seconds: 3600,
+            max_claim_age_seconds: 3600,
+        }
+        .validate();
+    }
+
+    #[test]
     #[should_panic(expected = "default lock duration must not exceed max lock duration")]
-    fn worker_api_config_new_rejects_default_greater_than_max() {
-        let _ = WorkerApiConfig::new(3601, 3600);
+    fn worker_api_config_validate_rejects_default_greater_than_max() {
+        WorkerApiConfig {
+            default_lock_duration_seconds: 3601,
+            max_lock_duration_seconds: 3600,
+            max_claim_age_seconds: 7200,
+        }
+        .validate();
+    }
+
+    #[test]
+    #[should_panic(expected = "max claim age must be greater than zero")]
+    fn worker_api_config_validate_rejects_zero_claim_age() {
+        WorkerApiConfig {
+            default_lock_duration_seconds: 0,
+            max_lock_duration_seconds: 0,
+            max_claim_age_seconds: 0,
+        }
+        .validate();
+    }
+
+    #[test]
+    #[should_panic(expected = "max lock duration must not exceed max claim age")]
+    fn worker_api_config_validate_rejects_max_lock_greater_than_claim_age() {
+        WorkerApiConfig {
+            default_lock_duration_seconds: 300,
+            max_lock_duration_seconds: 7201,
+            max_claim_age_seconds: 7200,
+        }
+        .validate();
+    }
+
+    #[test]
+    #[should_panic(expected = "max lock duration must not exceed max claim age")]
+    fn worker_api_config_new_validates() {
+        let _ = WorkerApiConfig::new(300, 3600, 1800);
     }
 }
