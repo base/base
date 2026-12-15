@@ -40,8 +40,9 @@ pub struct WorkerApiConfig {
 }
 
 impl WorkerApiConfig {
-    /// Default maximum claim age: 24 hours, the default SP1 cluster and network
-    /// proof timeout, so a claim never expires before its proving backend gives up.
+    /// Default maximum claim age: 24 hours, matching the default SP1 cluster and
+    /// network proof timeouts. It bounds how long a stalled worker holds a job; a
+    /// proof still running at that age costs one attempt.
     pub const DEFAULT_MAX_CLAIM_AGE_SECONDS: u32 = 24 * 60 * 60;
 
     /// Create worker API tuning with the default maximum claim age.
