@@ -1,5 +1,7 @@
 //! RPC implementation for transaction submission, status queries, and pool management.
 
+use std::sync::Arc;
+
 use alloy_consensus::{BlockHeader, Typed2718};
 use alloy_primitives::{Address, Bytes, Signature, TxHash, U64, U128, U256};
 use alloy_rpc_types_eth::error::EthRpcErrorCode;
@@ -29,6 +31,7 @@ use reth_transaction_pool::{
     BatchTxRequest, PoolTransaction, TransactionOrigin, TransactionPool, error::PoolError,
 };
 use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
 use tracing::{debug, info, warn};
 
 /// Rejection message returned when a Base transaction validity transaction is
@@ -45,6 +48,13 @@ const FLASHBLOCK_INDEX_UNSUPPORTED_MESSAGE: &str =
 
 /// Legacy full-block cadence used before Denim activates.
 const LEGACY_BLOCK_INTERVAL_MILLIS: u64 = 2_000;
+
+/// Maximum in-flight `base_transactionStatus` requests forwarded to the sequencer.
+///
+/// The forwarding client opens a new upstream connection for every concurrent request that
+/// finds no idle one, so this cap also bounds the connections it holds. Calls over the cap fail
+/// immediately with a server-busy error rather than queuing without a deadline.
+const MAX_CONCURRENT_STATUS_REQUESTS: usize = 64;
 
 /// The status of a transaction.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug)]
@@ -119,6 +129,7 @@ pub trait AdminTxPoolApi {
 #[derive(Debug, Clone)]
 pub struct TransactionStatusApiImpl<Pool: TransactionPool> {
     sequencer_client: Option<HttpClient>,
+    sequencer_permits: Arc<Semaphore>,
     pool: Pool,
 }
 
@@ -414,7 +425,11 @@ impl<Pool: TransactionPool + 'static> TransactionStatusApiImpl<Pool> {
             None
         };
 
-        Ok(Self { sequencer_client, pool })
+        Ok(Self {
+            sequencer_client,
+            sequencer_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_STATUS_REQUESTS)),
+            pool,
+        })
     }
 }
 
@@ -428,6 +443,9 @@ impl<Pool: TransactionPool + 'static> TransactionStatusApiServer
             return Ok(TransactionStatusResponse { status });
         };
 
+        let Ok(_permit) = self.sequencer_permits.try_acquire() else {
+            return Err(ErrorCode::ServerIsBusy.into());
+        };
         sequencer_client
             .request::<TransactionStatusResponse, _>("base_transactionStatus", rpc_params![tx_hash])
             .await
@@ -616,7 +634,13 @@ impl<Pool: TransactionPool + 'static> AdminTxPoolApiServer for AdminTxPoolApiImp
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
 
     use alloy_consensus::{BlockBody, Header, SignableTransaction, TxEip1559};
     use alloy_eips::eip2718::Encodable2718;
@@ -641,6 +665,10 @@ mod tests {
     };
     use base_test_utils::build_test_genesis_everest;
     use httpmock::prelude::*;
+    use jsonrpsee::{
+        RpcModule,
+        server::{Server, ServerConfig, ServerHandle},
+    };
     use reth_chainspec::ForkCondition;
     use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
     use reth_tasks::Runtime;
@@ -653,6 +681,7 @@ mod tests {
         validate::EthTransactionValidatorBuilder,
     };
     use serde_json::{self, json};
+    use tokio::task::JoinSet;
 
     use super::*;
 
@@ -1636,6 +1665,171 @@ mod tests {
         assert_eq!(Status::Unknown, before);
         assert_eq!(Status::Known, after);
 
+        Ok(())
+    }
+
+    /// Upstream sequencer stub that holds every status call open until released.
+    struct HoldingUpstream {
+        in_flight: AtomicUsize,
+        release: Semaphore,
+        release_failing: Semaphore,
+    }
+
+    impl HoldingUpstream {
+        /// Calls for this hash wait on `release_failing`, then fail.
+        const FAILING_TX: TxHash = TxHash::ZERO;
+
+        async fn start() -> eyre::Result<(Arc<Self>, String, ServerHandle)> {
+            let upstream = Arc::new(Self {
+                in_flight: AtomicUsize::new(0),
+                release: Semaphore::new(0),
+                release_failing: Semaphore::new(0),
+            });
+            let mut module = RpcModule::new(Arc::clone(&upstream));
+            module.register_async_method(
+                "base_transactionStatus",
+                |params, upstream, _| async move {
+                    upstream.in_flight.fetch_add(1, Ordering::SeqCst);
+                    let failing = params.one::<TxHash>()? == Self::FAILING_TX;
+                    let gate = if failing { &upstream.release_failing } else { &upstream.release };
+                    let _ = gate.acquire().await;
+                    upstream.in_flight.fetch_sub(1, Ordering::SeqCst);
+                    if failing {
+                        return Err(ErrorObjectOwned::owned(
+                            -32000,
+                            "upstream failure",
+                            None::<()>,
+                        ));
+                    }
+                    RpcResult::Ok(TransactionStatusResponse { status: Status::Unknown })
+                },
+            )?;
+            let server = Server::builder()
+                .set_config(ServerConfig::builder().max_connections(1_024).build())
+                .build("127.0.0.1:0")
+                .await?;
+            let url = format!("http://{}", server.local_addr()?);
+            Ok((upstream, url, server.start(module)))
+        }
+
+        async fn wait_for_in_flight(&self, expected: usize) -> eyre::Result<()> {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while self.in_flight.load(Ordering::SeqCst) != expected {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await?;
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_status_rejects_calls_over_the_upstream_cap() -> eyre::Result<()> {
+        let (upstream, url, handle) = HoldingUpstream::start().await?;
+        let rpc = TransactionStatusApiImpl::new(Some(url), testing_pool())
+            .expect("should be able to init rpc");
+        let mut held = JoinSet::new();
+        for _ in 0..MAX_CONCURRENT_STATUS_REQUESTS {
+            let rpc = rpc.clone();
+            held.spawn(async move { rpc.transaction_status(TxHash::random()).await });
+        }
+        upstream.wait_for_in_flight(MAX_CONCURRENT_STATUS_REQUESTS).await?;
+
+        let rejected =
+            tokio::time::timeout(Duration::from_secs(1), rpc.transaction_status(TxHash::random()))
+                .await?
+                .expect_err("a call over the cap should be rejected");
+        assert_eq!(rejected.code(), ErrorCode::ServerIsBusy.code());
+        assert_eq!(upstream.in_flight.load(Ordering::SeqCst), MAX_CONCURRENT_STATUS_REQUESTS);
+
+        upstream.release.close();
+        while let Some(result) = held.join_next().await {
+            assert_eq!(result?.expect("held call should succeed").status, Status::Unknown);
+        }
+        let after = rpc.transaction_status(TxHash::random()).await?;
+        assert_eq!(after.status, Status::Unknown, "permits should be returned after calls finish");
+
+        handle.stop()?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn remote_status_failure_at_capacity_frees_its_slot() -> eyre::Result<()> {
+        let (upstream, url, handle) = HoldingUpstream::start().await?;
+        let rpc = TransactionStatusApiImpl::new(Some(url), testing_pool())
+            .expect("should be able to init rpc");
+        let mut held = JoinSet::new();
+        for _ in 1..MAX_CONCURRENT_STATUS_REQUESTS {
+            let rpc = rpc.clone();
+            held.spawn(async move { rpc.transaction_status(TxHash::random()).await });
+        }
+        let failing = tokio::spawn({
+            let rpc = rpc.clone();
+            async move { rpc.transaction_status(HoldingUpstream::FAILING_TX).await }
+        });
+        upstream.wait_for_in_flight(MAX_CONCURRENT_STATUS_REQUESTS).await?;
+
+        upstream.release_failing.close();
+        let error = failing.await?.expect_err("upstream failure should surface as an error");
+        assert_eq!(error.code(), ErrorCode::InternalError.code());
+
+        // The failed call's slot is free again: one replacement reaches upstream alongside the
+        // still-held calls, and the cap is full again after it.
+        let rpc_clone = rpc.clone();
+        held.spawn(async move { rpc_clone.transaction_status(TxHash::random()).await });
+        upstream.wait_for_in_flight(MAX_CONCURRENT_STATUS_REQUESTS).await?;
+        let rejected = rpc
+            .transaction_status(TxHash::random())
+            .await
+            .expect_err("the cap should be full again");
+        assert_eq!(rejected.code(), ErrorCode::ServerIsBusy.code());
+
+        upstream.release.close();
+        while let Some(result) = held.join_next().await {
+            assert_eq!(result?.expect("held call should succeed").status, Status::Unknown);
+        }
+        handle.stop()?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn remote_status_cancelled_call_frees_its_slot() -> eyre::Result<()> {
+        let (upstream, url, handle) = HoldingUpstream::start().await?;
+        let rpc = TransactionStatusApiImpl::new(Some(url), testing_pool())
+            .expect("should be able to init rpc");
+        let mut held = JoinSet::new();
+        for _ in 1..MAX_CONCURRENT_STATUS_REQUESTS {
+            let rpc = rpc.clone();
+            held.spawn(async move { rpc.transaction_status(TxHash::random()).await });
+        }
+        let cancelled = tokio::spawn({
+            let rpc = rpc.clone();
+            async move { rpc.transaction_status(TxHash::random()).await }
+        });
+        upstream.wait_for_in_flight(MAX_CONCURRENT_STATUS_REQUESTS).await?;
+        let rejected = rpc
+            .transaction_status(TxHash::random())
+            .await
+            .expect_err("a call over the cap should be rejected");
+        assert_eq!(rejected.code(), ErrorCode::ServerIsBusy.code());
+
+        cancelled.abort();
+        assert!(cancelled.await.expect_err("call should be cancelled").is_cancelled());
+
+        // The cancelled call's slot is free again: a new call is admitted and held upstream
+        // instead of being rejected as busy.
+        let admitted = tokio::time::timeout(
+            Duration::from_millis(500),
+            rpc.transaction_status(TxHash::random()),
+        )
+        .await;
+        assert!(admitted.is_err(), "the new call should be held upstream, got {admitted:?}");
+
+        upstream.release.close();
+        while let Some(result) = held.join_next().await {
+            assert_eq!(result?.expect("held call should succeed").status, Status::Unknown);
+        }
+        handle.stop()?;
         Ok(())
     }
 
