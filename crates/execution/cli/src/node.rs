@@ -6,7 +6,7 @@ use base_execution_chainspec::BaseChainSpec;
 use base_node_runner::{BaseNodeBuilder, LaunchedBaseNode};
 use base_upgrade_signal::UpgradeSignalStartupMode;
 use clap::{Args, value_parser};
-use reth_cli_runner::CliContext;
+use reth_cli_runner::{CliContext, CliRunner};
 use reth_db::init_db;
 use reth_node_builder::NodeBuilder;
 use reth_node_core::{
@@ -18,12 +18,35 @@ use reth_node_core::{
     version,
 };
 use reth_rpc_server_types::{LenientRpcModuleValidator, RpcModuleValidator};
+use reth_tasks::{RayonConfig, RuntimeBuildError, RuntimeConfig};
 use tracing::info;
 
 use crate::{MeteringArgs, RpcStandardNodeArgs, ShadowIndexerArgs, StandardNodeArgs};
 
 const DEFAULT_BASE_MAX_INBOUND_EL_PEERS: usize = 80;
 const DEFAULT_BASE_MAX_OUTBOUND_EL_PEERS: usize = 80;
+
+/// Builds a Reth [`RuntimeConfig`] from parsed [`EngineArgs`].
+///
+/// Mirrors upstream Reth CLI runtime wiring so engine thread-pool flags
+/// (`--engine.reserved-cpu-cores`, `--engine.storage-worker-count`,
+/// `--engine.account-worker-count`, `--engine.prewarming-threads`, and
+/// `--engine.cpu-cores`) configure the underlying runtime pools.
+pub fn runtime_config_from_engine(engine: &EngineArgs) -> RuntimeConfig {
+    let config = RuntimeConfig::default().with_rayon(RayonConfig {
+        reserved_cpu_cores: engine.reserved_cpu_cores,
+        proof_storage_worker_threads: engine.storage_worker_count,
+        proof_account_worker_threads: engine.account_worker_count,
+        prewarming_threads: engine.prewarming_threads,
+        ..Default::default()
+    });
+    if let Some(cpu_cores) = engine.cpu_cores { config.with_cpu_cores(cpu_cores) } else { config }
+}
+
+/// Builds a [`CliRunner`] whose runtime pools are sized from parsed [`EngineArgs`].
+pub fn try_cli_runner_from_engine(engine: &EngineArgs) -> Result<CliRunner, RuntimeBuildError> {
+    CliRunner::try_with_runtime_config(runtime_config_from_engine(engine))
+}
 
 /// Chainless execution-node arguments shared by embedded Base commands.
 #[derive(Debug, Clone, Args)]
@@ -476,5 +499,48 @@ mod tests {
         let (runtime, _standard) = launch.into_runtime_config();
         assert!(runtime.node_config.rpc.auth_ipc);
         assert_eq!(runtime.node_config.rpc.auth_ipc_path, "/tmp/engine.ipc");
+    }
+
+    #[test]
+    fn runtime_config_wires_engine_thread_pool_args() {
+        let args = CommandParser::<ExecutionNodeConfigArgs>::parse_from([
+            "reth",
+            "--engine.reserved-cpu-cores",
+            "4",
+            "--engine.storage-worker-count",
+            "32",
+            "--engine.account-worker-count",
+            "24",
+            "--engine.prewarming-threads",
+            "16",
+            "--engine.cpu-cores",
+            "8",
+        ])
+        .args;
+
+        let config = runtime_config_from_engine(&args.engine);
+        assert_eq!(config.rayon.reserved_cpu_cores, 4);
+        assert_eq!(config.rayon.proof_storage_worker_threads, Some(32));
+        assert_eq!(config.rayon.proof_account_worker_threads, Some(24));
+        assert_eq!(config.rayon.prewarming_threads, Some(16));
+        assert_eq!(config.rayon.cpu_threads, Some(8));
+
+        let runner = try_cli_runner_from_engine(&args.engine).expect("build cli runner");
+        let runtime = runner.runtime();
+        assert_eq!(runtime.cpu_pool().current_num_threads(), 8);
+        assert_eq!(runtime.proof_storage_worker_pool().num_threads(), 32);
+        assert_eq!(runtime.proof_account_worker_pool().num_threads(), 24);
+        assert_eq!(runtime.prewarming_pool().num_threads(), 16);
+    }
+
+    #[test]
+    fn runtime_config_leaves_unset_engine_thread_pool_args_default() {
+        let args = CommandParser::<ExecutionNodeConfigArgs>::parse_from(["reth"]).args;
+
+        let config = runtime_config_from_engine(&args.engine);
+        assert_eq!(config.rayon.proof_storage_worker_threads, None);
+        assert_eq!(config.rayon.proof_account_worker_threads, None);
+        assert_eq!(config.rayon.prewarming_threads, None);
+        assert_eq!(config.rayon.cpu_threads, None);
     }
 }

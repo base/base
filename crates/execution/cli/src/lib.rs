@@ -16,7 +16,7 @@ pub mod commands;
 mod node;
 pub use node::{
     ExecutionNodeArgs, ExecutionNodeConfigArgs, ExecutionNodeLaunchConfig,
-    ExecutionNodeRuntimeConfig,
+    ExecutionNodeRuntimeConfig, runtime_config_from_engine, try_cli_runner_from_engine,
 };
 /// Standard Base execution-node runner wiring.
 mod standard_node;
@@ -115,7 +115,9 @@ where
         L: FnOnce(WithLaunchContext<NodeBuilder<DatabaseEnv, BaseChainSpec>>, Ext) -> Fut,
         Fut: Future<Output = eyre::Result<()>>,
     {
-        self.with_runner(CliRunner::try_default_runtime()?, launcher)
+        self.configure().run(FnLauncher::new::<BaseChainSpecParser, Ext>(
+            async move |builder, ext| launcher(builder, ext).await,
+        ))
     }
 
     /// Execute the configured cli command with the provided [`CliRunner`].
