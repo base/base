@@ -2548,6 +2548,39 @@ where
     }
 }
 
+impl<Client, S, Evm, T, O> BaseTransactionPool<Client, S, Evm, T, O>
+where
+    Client: StateProviderFactory + 'static,
+    Evm: 'static,
+    BaseTransactionValidator<Client, T, Evm>: TransactionValidator<Transaction = T>,
+    T: BasePooledTx + reth_transaction_pool::EthPoolTransaction + 'static,
+    O: reth_transaction_pool::TransactionOrdering<Transaction = T> + Clone,
+    S: BlobStore + Clone,
+{
+    /// Applies the latest-state balances of `addresses` to the lane stores and
+    /// returns the validity transactions they no longer cover. Reorg and drift
+    /// reload balances are loaded at an older block than one the state-diff
+    /// listener may already have applied, so they are re-read here. If the read
+    /// fails, every lane balance is marked unknown instead.
+    fn apply_latest_lane_balances(&self, addresses: impl Iterator<Item = Address>) -> Vec<TxHash> {
+        let balances = self.validator().validator().client().latest().and_then(|state| {
+            addresses
+                .map(|address| Ok((address, state.account_balance(&address)?.unwrap_or_default())))
+                .collect::<Result<Vec<_>, _>>()
+        });
+        match balances {
+            Ok(balances) => self.apply_lane_balances(balances.into_iter()),
+            Err(error) => {
+                warn!(error = %error, "failed to read latest balances, marking them unknown");
+                for store in self.lane_stores() {
+                    store.pool.write().forget_balances();
+                }
+                Vec::new()
+            }
+        }
+    }
+}
+
 impl<Client, S, Evm, T, O> TransactionPoolExt for BaseTransactionPool<Client, S, Evm, T, O>
 where
     Client: StateProviderFactory + 'static,
@@ -2584,33 +2617,13 @@ where
             let _admission_guard = self.protocol_admission_lock.lock();
             // A reorg skips the state-diff listener, so its balances reach the
             // lane stores only here, before any admission can use the old ones.
-            // They are read from the latest state: the listener may already have
-            // applied a newer block than the one these accounts were loaded at.
             // Mined transactions are left for pruning below.
             if reorg {
-                let balances = self.validator().validator().client().latest().and_then(|state| {
-                    update
-                        .changed_accounts
-                        .iter()
-                        .map(|account| {
-                            let balance = state.account_balance(&account.address)?;
-                            Ok((account.address, balance.unwrap_or_default()))
-                        })
-                        .collect::<Result<Vec<_>, _>>()
-                });
-                match balances {
-                    Ok(balances) => {
-                        let mut unaffordable = self.apply_lane_balances(balances.into_iter());
-                        unaffordable.retain(|hash| !mined_transactions.contains(hash));
-                        self.remove_from_stores(unaffordable, RemoveMode::Exact);
-                    }
-                    Err(error) => {
-                        warn!(error = %error, "failed to read reorg balances, marking them unknown");
-                        for store in self.lane_stores() {
-                            store.pool.write().forget_balances();
-                        }
-                    }
-                }
+                let mut unaffordable = self.apply_latest_lane_balances(
+                    update.changed_accounts.iter().map(|account| account.address),
+                );
+                unaffordable.retain(|hash| !mined_transactions.contains(hash));
+                self.remove_from_stores(unaffordable, RemoveMode::Exact);
             }
             let mut guard = self.guard.write();
             for hash in &mined_transactions {
@@ -2692,8 +2705,8 @@ where
         // dropped reservation cannot be recreated from an older validation
         // snapshot after reth publishes the transaction.
         let _admission_guard = self.protocol_admission_lock.lock();
-        let mut dropped = self
-            .apply_lane_balances(accounts.iter().map(|account| (account.address, account.balance)));
+        let mut dropped =
+            self.apply_latest_lane_balances(accounts.iter().map(|account| account.address));
         {
             let mut guard = self.guard.write();
             for account in &accounts {
@@ -3022,6 +3035,7 @@ mod tests {
         InMemorySize, SealedBlock, transaction::error::InvalidTransactionError,
     };
     use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
+    use reth_storage_api::AccountReader;
     use reth_tasks::Runtime;
     use reth_transaction_pool::{
         BatchTxProcessor, BatchTxRequest, CanonicalStateUpdate, PoolConfig, PoolUpdateKind,
@@ -5270,7 +5284,13 @@ mod tests {
         BasePooledTransaction::from_pooled(Recovered::new_unchecked(pooled, signer.address()))
     }
 
+    /// Sets `address`'s balance in the provider, then passes it on the way a
+    /// drift reload does, so the pool reads the same balance back.
     fn set_balance(pool: &IntegrationPool, address: Address, balance: U256) {
+        let client = pool.validator().validator().client();
+        let nonce =
+            client.basic_account(&address).ok().flatten().map_or(0, |account| account.nonce);
+        client.add_account(address, ExtendedAccount::new(nonce, balance));
         pool.update_accounts(vec![ChangedAccount { address, nonce: 0, balance }]);
     }
 
@@ -7190,6 +7210,36 @@ mod tests {
             balance_epoch,
         )
         .expect_err("the reorg drained the sender");
+
+        assert_gone(&pool, hash);
+    }
+
+    #[tokio::test]
+    async fn a_drift_reload_cannot_restore_a_balance_a_newer_block_drained() {
+        let (pool, client) = build_integration_pool();
+        let drained = funded_signer(&client);
+        let transaction = validity_1559(&drained, 0, 1_000);
+        let hash = *transaction.hash();
+        let cost = *transaction.cost();
+        let balance_epoch = pool.validity.pool.read().balance_epoch();
+        let validated =
+            pool.validator().validate_transaction(TransactionOrigin::External, transaction).await;
+
+        client.add_account(drained.address(), ExtendedAccount::new(0, cost - U256::from(1)));
+        pool.apply_state_diff(&[AccountStateDiff {
+            address: drained.address(),
+            balance: Some(cost - U256::from(1)),
+            ..Default::default()
+        }]);
+        // Loaded before the block above, so it still carries the funded balance.
+        pool.update_accounts(vec![account_at(drained.address(), 0)]);
+        pool.add_validated_lane_transaction(
+            PoolStore::Validity,
+            validated,
+            TransactionOrigin::External,
+            balance_epoch,
+        )
+        .expect_err("the newer block drained the sender");
 
         assert_gone(&pool, hash);
     }
