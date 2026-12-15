@@ -298,12 +298,14 @@ where
 
     /// Computes the witness for the payload.
     ///
-    /// Stops early with [`BasePayloadBuilderError::Cancelled`] once `cancel` is cancelled.
+    /// Stops early with [`BasePayloadBuilderError::Cancelled`] once `cancel` is cancelled. See
+    /// [`Builder::witness`] for how `gas_cap` bounds the block's gas limit.
     pub fn payload_witness(
         &self,
         parent: SealedHeader<N::BlockHeader>,
         attributes: Attrs::RpcPayloadAttributes,
         cancel: CancelOnDrop,
+        gas_cap: u64,
     ) -> Result<ExecutionWitness, PayloadBuilderError>
     where
         Attrs: Attributes,
@@ -326,7 +328,7 @@ where
 
         let builder =
             Builder::new(|_, _, _| NoopPayloadTransactions::<Pool::Transaction>::default());
-        builder.witness(state_provider, &self.client, &ctx)
+        builder.witness(state_provider, &self.client, &ctx, gas_cap)
     }
 }
 
@@ -726,11 +728,18 @@ impl<Txs> Builder<'_, Txs> {
     }
 
     /// Builds the payload and returns its [`ExecutionWitness`] based on the state after execution.
+    ///
+    /// Callers choose the block's gas limit and timestamp through the payload attributes, so the
+    /// work is bounded before execution: blocks above the parent's gas limit, `gas_cap` (zero
+    /// meaning uncapped) and the gas limit of the node's own block at that height are rejected,
+    /// and so are timestamps before deposit gas accounting, which is what makes forced deposits
+    /// count against the block gas limit.
     pub fn witness<Evm, ChainSpec, N, Attrs>(
         self,
         state_provider: impl StateProvider,
         header_provider: impl reth_storage_api::HeaderProvider,
         ctx: &BasePayloadBuilderCtx<Evm, ChainSpec, Attrs>,
+        gas_cap: u64,
     ) -> Result<ExecutionWitness, PayloadBuilderError>
     where
         Evm: ConfigureEvm<
@@ -750,7 +759,28 @@ impl<Txs> Builder<'_, Txs> {
             .with_database(StateProviderDatabase::new((&state_provider).into_evm_state_provider()))
             .with_bundle_update()
             .build();
+        let timestamp = ctx.attributes().timestamp();
+        if !ctx
+            .chain_spec
+            .is_feature_active_at_timestamp(BaseFeature::DepositGasAccounting, timestamp)
+        {
+            return Err(PayloadBuilderError::other(
+                BasePayloadBuilderError::DepositGasNotAccounted(timestamp),
+            ));
+        }
         let mut builder = ctx.block_builder(&mut db)?;
+        let gas_limit = builder.evm().block().gas_limit();
+        let gas_cap = if gas_cap == 0 { u64::MAX } else { gas_cap.max(ctx.parent().gas_limit()) };
+        if gas_limit > gas_cap
+            && header_provider
+                .header_by_number(ctx.parent().number().saturating_add(1))?
+                .is_none_or(|header| header.gas_limit() < gas_limit)
+        {
+            return Err(PayloadBuilderError::other(BasePayloadBuilderError::GasLimitExceedsCap {
+                gas_limit,
+                gas_cap,
+            }));
+        }
         let block_number =
             builder.evm().block().number().try_into().expect("block_number must be < u64::MAX");
 
@@ -1830,8 +1860,8 @@ mod tests {
     use alloy_evm::Evm;
     use alloy_primitives::{Address, B256, Signature, StorageKey, TxHash, TxKind, U256};
     use base_bundles::{MeterBundleResponse, OpcodeGas, TransactionResult};
-    use base_common_chains::BaseUpgrade;
-    use base_common_consensus::{BasePrimitives, BaseTxEnvelope, Predeploys};
+    use base_common_chains::{BaseUpgrade, ChainConfig};
+    use base_common_consensus::{BasePrimitives, BaseTxEnvelope, Predeploys, TxDeposit};
     use base_common_evm::BaseTime;
     use base_execution_chainspec::{BaseChainSpec, BaseChainSpecBuilder};
     use base_execution_evm::BaseEvmConfig;
@@ -1847,7 +1877,7 @@ mod tests {
     use reth_payload_builder::PayloadId;
     use reth_payload_util::{NoopPayloadTransactions, PayloadTransactions};
     use reth_primitives_traits::{Account, SealedHeader, SignedTransaction, WithEncoded};
-    use reth_provider::noop::NoopProvider;
+    use reth_provider::{noop::NoopProvider, test_utils::MockEthProvider};
     use reth_revm::{database::StateProviderDatabase, db::State, test_utils::StateProviderTest};
     use reth_storage_api::StateProvider;
     use reth_tasks::CancelOnDrop;
@@ -2993,9 +3023,98 @@ mod tests {
 
         let err =
             Builder::new(|_, _, _| NoopPayloadTransactions::<BasePooledTransaction>::default())
-                .witness(test_state_provider(), NoopProvider::default(), &ctx)
+                .witness(test_state_provider(), NoopProvider::default(), &ctx, u64::MAX)
                 .unwrap_err();
         assert!(err.to_string().contains("cancelled"), "{err}");
+    }
+
+    #[test]
+    fn witness_bounds_caller_gas_limit() {
+        let mut ctx = pool_payload_context(ChainConfig::MAINNET.regolith_timestamp);
+        // With `no_tx_pool`, a nonce gap fails the block once it executes, so accepted requests
+        // surface as a nonce error instead of reaching witness generation, which the test
+        // provider lacks.
+        ctx.config.attributes.no_tx_pool = true;
+        ctx.config.attributes.transactions = vec![sequencer_attribute_tx(&pool_transaction(1))];
+        let witness = |ctx: &BasePayloadBuilderCtx<BaseEvmConfig, BaseChainSpec>,
+                       headers: &MockEthProvider<BasePrimitives>,
+                       gas_cap| {
+            Builder::new(|_, _, _| NoopPayloadTransactions::<BasePooledTransaction>::default())
+                .witness(test_state_provider(), headers.clone(), ctx, gas_cap)
+                .unwrap_err()
+                .to_string()
+        };
+        let headers = MockEthProvider::<BasePrimitives>::new();
+
+        // The parent's gas limit (30M) is always allowed, even above a smaller cap.
+        let err = witness(&ctx, &headers, 1);
+        assert!(err.contains("nonce"), "{err}");
+
+        ctx.config.attributes.gas_limit = Some(60_000_000);
+        let err = witness(&ctx, &headers, 59_999_999);
+        assert!(err.contains("block gas limit 60000000 exceeds the gas cap 59999999"), "{err}");
+        let err = witness(&ctx, &headers, 60_000_000);
+        assert!(err.contains("nonce"), "{err}");
+        // A zero cap is uncapped.
+        let err = witness(&ctx, &headers, 0);
+        assert!(err.contains("nonce"), "{err}");
+
+        // The gas limit of the node's own block at this height is allowed, as after a gas limit
+        // increase.
+        let child = Header { number: 1, gas_limit: 60_000_000, ..Default::default() };
+        headers.add_header(child.hash_slow(), child);
+        let err = witness(&ctx, &headers, 1);
+        assert!(err.contains("nonce"), "{err}");
+        ctx.config.attributes.gas_limit = Some(60_000_001);
+        let err = witness(&ctx, &headers, 1);
+        assert!(err.contains("block gas limit 60000001 exceeds the gas cap 30000000"), "{err}");
+    }
+
+    #[test]
+    fn witness_counts_forced_deposits_against_the_block_gas_limit() {
+        const BLOCK_GAS_LIMIT: u64 = 30_000_000;
+        let regolith = ChainConfig::MAINNET.regolith_timestamp;
+        let mut ctx = pool_payload_context(regolith - 1);
+        ctx.config.attributes.no_tx_pool = true;
+        ctx.config.attributes.gas_limit = Some(BLOCK_GAS_LIMIT);
+        let deposit = |gas_limit| {
+            let tx = BaseTxEnvelope::from(TxDeposit {
+                from: Address::repeat_byte(1),
+                to: TxKind::Call(Address::repeat_byte(2)),
+                gas_limit,
+                ..Default::default()
+            });
+            WithEncoded::new(tx.encoded_2718().into(), tx)
+        };
+        // Accepted blocks end at a nonce gap after the deposit, before witness generation, which
+        // the test provider lacks.
+        let witness = |ctx: &mut BasePayloadBuilderCtx<BaseEvmConfig, BaseChainSpec>,
+                       deposit_gas_limit| {
+            ctx.config.attributes.transactions =
+                vec![deposit(deposit_gas_limit), sequencer_attribute_tx(&pool_transaction(1))];
+            Builder::new(|_, _, _| NoopPayloadTransactions::<BasePooledTransaction>::default())
+                .witness(test_state_provider(), NoopProvider::default(), ctx, u64::MAX)
+                .unwrap_err()
+                .to_string()
+        };
+
+        // One second before Regolith, deposits would not count against the block gas limit.
+        let err = witness(&mut ctx, BLOCK_GAS_LIMIT + 1);
+        assert!(
+            err.contains(&format!("deposit gas is not accounted at timestamp {}", regolith - 1)),
+            "{err}"
+        );
+
+        ctx.config.attributes.payload_attributes.timestamp = regolith;
+        let err = witness(&mut ctx, BLOCK_GAS_LIMIT + 1);
+        assert!(
+            err.contains(
+                "transaction gas limit 30000001 is more than blocks available gas 30000000"
+            ),
+            "{err}"
+        );
+        let err = witness(&mut ctx, BLOCK_GAS_LIMIT);
+        assert!(err.contains("nonce"), "{err}");
     }
 
     #[derive(Debug)]

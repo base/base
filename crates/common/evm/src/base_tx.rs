@@ -49,7 +49,7 @@
 use alloc::{boxed::Box, rc::Rc};
 
 use alloy_evm::{Database as AlloyDatabase, EvmInternals};
-use alloy_primitives::{Address, B256, Bytes, U256, address};
+use alloy_primitives::{Address, B256, Bytes, U256};
 use base_common_consensus::{Predeploys, TxBaseConstants};
 use base_common_precompiles::{NonceManagerStorage, TxContextStorage};
 use base_execution_base_tx::{
@@ -186,12 +186,6 @@ struct CallsResult {
 pub struct TxBaseExecutor;
 
 impl TxBaseExecutor {
-    /// Payer published to the `TxContext` precompile when simulating an open
-    /// payer transaction before any payer has signed (its `payer_auth` does not
-    /// recover). The real payer is unknown, and the context cannot carry the
-    /// zero address, which would read back as `tx.origin` (the sender).
-    pub const UNSIGNED_OPEN_PAYER: Address = address!("0x0000000000000000000000000000000000008130");
-
     /// Executes the Base transaction currently set on `evm`, mutating the
     /// journal in place and returning the [`ExecutionResult`]. A success result
     /// is returned for an included transaction whether or not its `calls`
@@ -494,11 +488,11 @@ impl TxBaseExecutor {
 
         // Clone the envelope before taking a mutable borrow of `ctx` (same
         // pattern as `execute`).
-        let (signed, mode) = evm
+        let (signed, mode, unsigned_open_payer) = evm
             .ctx()
             .tx()
             .base_tx_parts()
-            .map(|parts| (parts.signed.clone(), parts.mode))
+            .map(|parts| (parts.signed.clone(), parts.mode, parts.unsigned_open_payer))
             .ok_or_else(|| {
                 BaseTransactionError::base_tx("transaction is not a Base transaction")
             })?;
@@ -514,13 +508,14 @@ impl TxBaseExecutor {
                 BaseTransactionError::base_tx("missing enveloped transaction bytes")
             })?;
 
-        let outcome = match Self::simulate_resolve(ctx, &signed, from, base_fee) {
-            Ok(outcome) => outcome,
-            Err(err) => {
-                Self::discard_transaction_state(evm);
-                return Err(err);
-            }
-        };
+        let outcome =
+            match Self::simulate_resolve(ctx, &signed, from, base_fee, unsigned_open_payer) {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    Self::discard_transaction_state(evm);
+                    return Err(err);
+                }
+            };
 
         // Dispatch `calls` from the resolved sender so `tx.origin` reads correctly
         // and bump its protocol nonce, as the execution path does.
@@ -863,6 +858,7 @@ impl TxBaseExecutor {
         signed: &base_common_consensus::TxBaseSigned,
         sender: Address,
         base_fee: u128,
+        unsigned_open_payer: Option<Address>,
     ) -> Result<TxBaseOutcome, EVMError<DB::Error, BaseTransactionError>>
     where
         DB: AlloyDatabase,
@@ -888,9 +884,18 @@ impl TxBaseExecutor {
         // must see the same address it would on-chain, or it could take a
         // different path and skew the estimate. A named payer's signature is not
         // verified here. An open payer is the signer its `payer_auth` recovers
-        // to; before a payer has signed (a stub that does not recover) the payer
-        // is unknown and published as `UNSIGNED_OPEN_PAYER`, never the sender.
-        let payer = signed.resolved_payer(sender).unwrap_or(Self::UNSIGNED_OPEN_PAYER);
+        // to. Before a payer has signed (a stub that does not recover), the
+        // payer is unknown, so the calls see the request's random stand-in:
+        // nobody can place state at it in advance. Without one, fail rather
+        // than publish a predictable address.
+        let payer = match signed.resolved_payer(sender) {
+            Ok(payer) => payer,
+            Err(_) => unsigned_open_payer.ok_or_else(|| {
+                BaseTransactionError::base_tx(
+                    "unsigned open payer simulation has no stand-in payer",
+                )
+            })?,
+        };
         TransactionAuthorizer::check(signed).map_err(BaseTransactionError::base_tx)?;
 
         let internals = EvmInternals::from_context(ctx);
@@ -2790,6 +2795,8 @@ mod tests {
         evm.ctx_mut().tx.base.caller = from;
         if let Some(parts) = evm.ctx_mut().tx.base_tx.as_mut() {
             parts.mode = TxBaseExecutionMode::Simulate;
+            // The stand-in the RPC layer supplies for an unsigned open payer.
+            parts.unsigned_open_payer = Some(payer);
         }
         let result = TxBaseExecutor::simulate(&mut evm).expect("estimate succeeds");
         assert!(result.is_success(), "estimate should report success, got {result:?}");
@@ -3628,10 +3635,76 @@ mod tests {
         evm.ctx_mut().tx.base.caller = sender;
         if let Some(parts) = evm.ctx_mut().tx.base_tx.as_mut() {
             parts.mode = TxBaseExecutionMode::Simulate;
+            parts.unsigned_open_payer =
+                Some(address!("0x00000000000000000000000000000000000000ea"));
         }
 
         let result = TxBaseExecutor::simulate(&mut evm).expect("an unsigned open payer simulates");
         assert!(result.is_success(), "expected success, got {result:?}");
+    }
+
+    /// The calls see the RPC request's stand-in only while the open payer is
+    /// unknown. A payer signature takes precedence, and a missing stand-in
+    /// fails instead of falling back to a predictable address.
+    #[test]
+    fn simulate_publishes_the_stand_in_only_for_an_unsigned_open_payer() {
+        let key = signing_key(0x37);
+        let payer_key = signing_key(0x38);
+        let sender = eoa_address(&key);
+        let signer = eoa_address(&payer_key);
+        let stand_in = address!("0x00000000000000000000000000000000000000eb");
+        let reader = address!("0x00000000000000000000000000000000000000e9");
+
+        // Calls `getTransactionPayer()` and returns the payer word.
+        let selector = ITransactionContext::getTransactionPayerCall::SELECTOR;
+        let mut code = vec![0x63];
+        code.extend_from_slice(&selector);
+        // PUSH1 0xe0 SHL PUSH1 0 MSTORE: the selector at memory[0..4].
+        code.extend_from_slice(&[0x60, 0xe0, 0x1b, 0x60, 0x00, 0x52]);
+        // CALL(gas, TxContext, 0, 0, 4, 0, 32).
+        code.extend_from_slice(&[0x60, 0x20, 0x60, 0x00, 0x60, 0x04, 0x60, 0x00, 0x60, 0x00, 0x73]);
+        code.extend_from_slice(TxContextStorage::ADDRESS.as_slice());
+        code.extend_from_slice(&[0x5a, 0xf1]);
+        // POP PUSH1 0x20 PUSH1 0 RETURN.
+        code.extend_from_slice(&[0x50, 0x60, 0x20, 0x60, 0x00, 0xf3]);
+
+        let tx = TxBase {
+            payer: Some(TxBaseConstants::OPEN_PAYER),
+            calls: vec![vec![Call { to: reader, value: U256::ZERO, data: Bytes::new() }]],
+            ..base_tx()
+        };
+        let sender_auth = eoa_sig(&key, tx.sender_signature_hash());
+        let signed_payer = TxBaseSigned::new(
+            tx.clone(),
+            sender_auth.clone(),
+            eoa_sig(&payer_key, tx.payer_signature_hash(sender)),
+        );
+        // `v = 0xff` is never a valid recovery byte.
+        let unsigned_payer = TxBaseSigned::new(tx, sender_auth, Bytes::from(vec![0xffu8; 65]));
+        let mut evm = evm_with_accounts(
+            U256::from(10u64).pow(U256::from(18u64)),
+            sender,
+            &[(reader, Bytes::from(code))],
+        );
+        let mut call = |signed: &TxBaseSigned, unsigned_open_payer| {
+            let mut tx = into_base_tx(signed);
+            tx.base.caller = sender;
+            if let Some(parts) = tx.base_tx.as_mut() {
+                parts.mode = TxBaseExecutionMode::Call;
+                parts.unsigned_open_payer = unsigned_open_payer;
+            }
+            evm.transact_raw(tx)
+        };
+        let payer_seen = |result: ExecutionResult<BaseHaltReason>| {
+            assert!(result.is_success(), "expected success, got {result:?}");
+            Address::from_word(B256::from_slice(result.output().expect("the reader returns data")))
+        };
+
+        let unsigned = call(&unsigned_payer, Some(stand_in)).expect("the stand-in simulates");
+        assert_eq!(payer_seen(unsigned.result), stand_in);
+        let signed = call(&signed_payer, Some(stand_in)).expect("a signed payer simulates");
+        assert_eq!(payer_seen(signed.result), signer);
+        assert!(call(&unsigned_payer, None).is_err(), "a missing stand-in must fail");
     }
 
     #[test]

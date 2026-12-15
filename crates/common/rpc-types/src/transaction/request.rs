@@ -1,14 +1,18 @@
-use alloc::{string::String, vec::Vec};
+use alloc::vec::Vec;
 use core::{fmt, marker::PhantomData};
 
 use alloy_consensus::{
     Sealed, SignableTransaction, Signed, TxEip1559, TxEip4844, TypedTransaction,
 };
-use alloy_eips::eip7702::SignedAuthorization;
+use alloy_eips::{
+    eip4844::{Blob, BlobTransactionSidecar, Bytes48},
+    eip7594::{BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant},
+    eip7702::SignedAuthorization,
+};
 #[cfg(feature = "network")]
 use alloy_network::TransactionBuilder;
 use alloy_network_primitives::TransactionBuilder7702;
-use alloy_primitives::{Address, Bytes, ChainId, Signature, TxKind, U256};
+use alloy_primitives::{Address, B256, Bytes, ChainId, Signature, TxKind, U256};
 use alloy_rpc_types_eth::{AccessList, TransactionInput, TransactionRequest};
 use base_common_consensus::{
     AccountChange, BASE_TX_TYPE_ID, BaseTxEnvelope, BaseTypedTransaction, Call, TxBaseConstants,
@@ -18,7 +22,6 @@ use serde::{
     Deserialize, Deserializer, Serialize,
     de::{self, IgnoredAny, SeqAccess, Visitor},
 };
-use serde_json::{Map, Value};
 
 use crate::Transaction;
 
@@ -115,8 +118,9 @@ pub struct TxBaseRequestFields {
     /// In open payer mode this is the payer's raw 65-byte signature, from which
     /// the payer is recovered. It is optional: before any payer has signed, an
     /// absent (or unrecoverable) signature is priced as 65 bytes and the payer
-    /// is simulated as the placeholder address
-    /// `0x0000000000000000000000000000000000008130`, never as the sender.
+    /// is simulated as a fresh random address for each request, never as the
+    /// sender. Supply the payer's signature to price calls that depend on the
+    /// payer's own state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payer_auth: Option<Bytes>,
 }
@@ -218,9 +222,9 @@ impl TxBaseRequestFields {
 ///
 /// Deserialization is a single pass over the JSON object rather than
 /// `#[serde(flatten)]`, which would buffer the whole object before decoding
-/// either half. The Base transaction fields decode straight into their bounded types,
-/// keys neither half defines are skipped without being buffered, and only
-/// [`TransactionRequest`]'s own keys are collected for it.
+/// either half. Every key decodes straight into its typed field, so a value of
+/// the wrong type fails at its first token, and keys neither half defines are
+/// skipped without being buffered.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize)]
 pub struct BaseTransactionRequest {
     #[serde(flatten)]
@@ -231,34 +235,47 @@ pub struct BaseTransactionRequest {
 
 impl<'de> Deserialize<'de> for BaseTransactionRequest {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        /// Blobs decoded through alloy's helper, which keeps each blob off the stack
+        /// in debug builds.
+        #[derive(Deserialize)]
+        struct Blobs(
+            #[serde(deserialize_with = "alloy_eips::eip4844::deserialize_blobs")] Vec<Blob>,
+        );
+
         /// Every key of both halves, so unknown keys are skipped rather than
         /// buffered. The [`TransactionRequest`] keys (including those of its
-        /// flattened `input` and blob `sidecar`) are kept as raw JSON values and
-        /// decoded by [`TransactionRequest`] itself.
+        /// flattened `input` and blob `sidecar`) use its own field types.
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Wire {
-            from: Option<Value>,
-            to: Option<Value>,
-            gas_price: Option<Value>,
-            max_fee_per_gas: Option<Value>,
-            max_priority_fee_per_gas: Option<Value>,
-            max_fee_per_blob_gas: Option<Value>,
-            gas: Option<Value>,
-            value: Option<Value>,
-            input: Option<Value>,
-            data: Option<Value>,
-            nonce: Option<Value>,
-            chain_id: Option<Value>,
-            access_list: Option<Value>,
-            #[serde(rename = "type")]
-            transaction_type: Option<Value>,
-            blob_versioned_hashes: Option<Value>,
-            blobs: Option<Value>,
-            commitments: Option<Value>,
-            proofs: Option<Value>,
-            cell_proofs: Option<Value>,
-            authorization_list: Option<Value>,
+            from: Option<Address>,
+            to: Option<TxKind>,
+            #[serde(default, with = "alloy_serde::quantity::opt")]
+            gas_price: Option<u128>,
+            #[serde(default, with = "alloy_serde::quantity::opt")]
+            max_fee_per_gas: Option<u128>,
+            #[serde(default, with = "alloy_serde::quantity::opt")]
+            max_priority_fee_per_gas: Option<u128>,
+            #[serde(default, with = "alloy_serde::quantity::opt")]
+            max_fee_per_blob_gas: Option<u128>,
+            #[serde(default, with = "alloy_serde::quantity::opt")]
+            gas: Option<u64>,
+            value: Option<U256>,
+            input: Option<Bytes>,
+            data: Option<Bytes>,
+            #[serde(default, with = "alloy_serde::quantity::opt")]
+            nonce: Option<u64>,
+            #[serde(default, with = "alloy_serde::quantity::opt")]
+            chain_id: Option<ChainId>,
+            access_list: Option<AccessList>,
+            #[serde(default, rename = "type", with = "alloy_serde::quantity::opt")]
+            transaction_type: Option<u8>,
+            blob_versioned_hashes: Option<Vec<B256>>,
+            blobs: Option<Blobs>,
+            commitments: Option<Vec<Bytes48>>,
+            proofs: Option<Vec<Bytes48>>,
+            cell_proofs: Option<Vec<Bytes48>>,
+            authorization_list: Option<Vec<SignedAuthorization>>,
             #[serde(default)]
             nonce_key: Option<U256>,
             #[serde(
@@ -285,33 +302,42 @@ impl<'de> Deserialize<'de> for BaseTransactionRequest {
         }
 
         let wire = Wire::deserialize(deserializer)?;
-        let inner: Map<String, Value> = [
-            ("from", wire.from),
-            ("to", wire.to),
-            ("gasPrice", wire.gas_price),
-            ("maxFeePerGas", wire.max_fee_per_gas),
-            ("maxPriorityFeePerGas", wire.max_priority_fee_per_gas),
-            ("maxFeePerBlobGas", wire.max_fee_per_blob_gas),
-            ("gas", wire.gas),
-            ("value", wire.value),
-            ("input", wire.input),
-            ("data", wire.data),
-            ("nonce", wire.nonce),
-            ("chainId", wire.chain_id),
-            ("accessList", wire.access_list),
-            ("type", wire.transaction_type),
-            ("blobVersionedHashes", wire.blob_versioned_hashes),
-            ("blobs", wire.blobs),
-            ("commitments", wire.commitments),
-            ("proofs", wire.proofs),
-            ("cellProofs", wire.cell_proofs),
-            ("authorizationList", wire.authorization_list),
-        ]
-        .into_iter()
-        .filter_map(|(key, value)| value.map(|value| (String::from(key), value)))
-        .collect();
-        let inner =
-            TransactionRequest::deserialize(Value::Object(inner)).map_err(de::Error::custom)?;
+        // An incomplete or ambiguous sidecar is dropped, as `TransactionRequest`
+        // drops it.
+        let sidecar =
+            match (wire.blobs, wire.commitments, wire.proofs, wire.cell_proofs) {
+                (Some(Blobs(blobs)), Some(commitments), Some(proofs), None) => {
+                    Some(BlobTransactionSidecarVariant::Eip4844(BlobTransactionSidecar::new(
+                        blobs,
+                        commitments,
+                        proofs,
+                    )))
+                }
+                (Some(Blobs(blobs)), Some(commitments), None, Some(cell_proofs)) => {
+                    Some(BlobTransactionSidecarVariant::Eip7594(
+                        BlobTransactionSidecarEip7594::new(blobs, commitments, cell_proofs),
+                    ))
+                }
+                _ => None,
+            };
+        let inner = TransactionRequest {
+            from: wire.from,
+            to: wire.to,
+            gas_price: wire.gas_price,
+            max_fee_per_gas: wire.max_fee_per_gas,
+            max_priority_fee_per_gas: wire.max_priority_fee_per_gas,
+            max_fee_per_blob_gas: wire.max_fee_per_blob_gas,
+            gas: wire.gas,
+            value: wire.value,
+            input: TransactionInput { input: wire.input, data: wire.data },
+            nonce: wire.nonce,
+            chain_id: wire.chain_id,
+            access_list: wire.access_list,
+            transaction_type: wire.transaction_type,
+            blob_versioned_hashes: wire.blob_versioned_hashes,
+            sidecar,
+            authorization_list: wire.authorization_list,
+        };
         let base_tx = TxBaseRequestFields {
             nonce_key: wire.nonce_key,
             account_changes: wire.account_changes,
@@ -808,6 +834,77 @@ mod tests {
         assert!(error.contains("`calls` with at most 1024 entries"), "{error}");
         let error = decode(max_calls, max_changes + 1).unwrap_err().to_string();
         assert!(error.contains("`accountChanges` with at most 1 entries"), "{error}");
+    }
+
+    #[test]
+    fn mistyped_standard_field_is_rejected_without_reading_the_rest() {
+        let element = json!({ "": { "": 0 } });
+        for key in ["from", "accessList"] {
+            let body = json!({ key: vec![element.clone(); 10_000] }).to_string();
+            let mut reader = body.as_bytes();
+            serde_json::from_reader::<_, BaseTransactionRequest>(&mut reader).unwrap_err();
+            let read = body.len() - reader.len();
+            assert!(read < 64, "{key}: read {read} of {} bytes before rejecting", body.len());
+        }
+    }
+
+    #[test]
+    fn standard_fields_decode_like_transaction_request() {
+        let blob = format!("0x{}", "01".repeat(131_072));
+        let point = format!("0x{}", "02".repeat(48));
+        for body in [
+            json!({ "blobs": [blob], "commitments": [point], "proofs": [point] }),
+            json!({ "blobs": [blob], "commitments": [point], "cellProofs": [point, point] }),
+            json!({ "from": SENDER, "to": null, "type": "0x2", "gas": "0x5208" }),
+            json!({ "input": "0x01", "data": "0x02", "nonce": null }),
+            json!({ "blobs": [], "commitments": [] }),
+            json!({ "blobs": [], "commitments": [], "proofs": [] }),
+            json!({ "blobs": [], "commitments": [], "cellProofs": [] }),
+            json!({ "blobs": [], "commitments": [], "proofs": [], "cellProofs": [] }),
+        ] {
+            let expected: TransactionRequest = serde_json::from_value(body.clone()).unwrap();
+            let request: BaseTransactionRequest = serde_json::from_value(body).unwrap();
+            assert_eq!(request.inner, expected);
+        }
+    }
+
+    #[test]
+    fn null_opposite_proof_key_keeps_a_complete_sidecar() {
+        let blob = format!("0x{}", "01".repeat(131_072));
+        let point = format!("0x{}", "02".repeat(48));
+        let eip4844 = json!({ "blobs": [blob], "commitments": [point], "proofs": [point] });
+        let eip7594 = json!({ "blobs": [blob], "commitments": [point], "cellProofs": [point] });
+        for (body, null_key, is_eip7594) in
+            [(eip4844, "cellProofs", false), (eip7594, "proofs", true)]
+        {
+            let mut with_null = body.clone();
+            with_null[null_key] = serde_json::Value::Null;
+            let expected: BaseTransactionRequest = serde_json::from_value(body).unwrap();
+            let request: BaseTransactionRequest = serde_json::from_value(with_null).unwrap();
+            let sidecar = request.inner.sidecar.as_ref().expect("complete sidecar is kept");
+            assert_eq!(matches!(sidecar, BlobTransactionSidecarVariant::Eip7594(_)), is_eip7594);
+            assert_eq!(request, expected);
+        }
+    }
+
+    #[test]
+    fn mistyped_sidecar_field_is_rejected() {
+        assert!(serde_json::from_value::<BaseTransactionRequest>(json!({ "blobs": 5 })).is_err());
+    }
+
+    #[test]
+    fn blob_sidecar_decodes_on_a_tokio_worker_sized_stack() {
+        let blob = format!("0x{}", "01".repeat(131_072));
+        let point = format!("0x{}", "02".repeat(48));
+        let body =
+            json!({ "blobs": [blob], "commitments": [point], "proofs": [point] }).to_string();
+        let request = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || serde_json::from_str::<BaseTransactionRequest>(&body).unwrap())
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(request.inner.sidecar.is_some());
     }
 
     #[test]

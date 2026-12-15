@@ -4586,6 +4586,7 @@ dependencies = [
  "base-common-rpc-types",
  "base-common-rpc-types-engine",
  "base-execution-chainspec",
+ "base-execution-consensus",
  "base-execution-evm",
  "base-execution-payload-builder",
  "base-execution-trie",
@@ -5224,14 +5225,17 @@ name = "base-proof-contracts"
 version = "0.0.0"
 dependencies = [
  "alloy-contract",
+ "alloy-eips 2.5.0",
  "alloy-primitives",
  "alloy-provider",
  "alloy-sol-types",
  "alloy-transport",
  "async-trait",
  "futures",
+ "httpmock",
  "serde_json",
  "thiserror 2.0.21",
+ "tokio",
  "tracing",
  "url",
 ]
@@ -5966,6 +5970,7 @@ dependencies = [
 name = "base-reth-cli"
 version = "0.0.0"
 dependencies = [
+ "alloy-primitives",
  "base-common-chains",
  "base-snapshot-manifest",
  "reth-cli-commands",

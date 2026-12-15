@@ -105,6 +105,10 @@ harness = false
 name = "validity_pool_full"
 harness = false
 
+[[bench]]
+name = "predicate_wake"
+harness = false
+
 [features]
 default = [ "metrics" ]
 metrics = [
