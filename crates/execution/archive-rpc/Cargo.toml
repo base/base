@@ -1,0 +1,66 @@
+[package]
+name = "base-archive-rpc"
+description = "Backend-agnostic node wiring for external historical archives: reth block source, read-only export server, offline backfill, and archive-backed eth_ RPC reads"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+# workspace
+base-archive.workspace = true
+base-common-chains.workspace = true
+base-execution-evm.workspace = true
+base-execution-rpc.workspace = true
+base-execution-chainspec.workspace = true
+base-exoware-archive = { workspace = true, optional = true }
+base-common-rpc-types = { workspace = true, features = ["reth"] }
+base-common-consensus = { workspace = true, features = ["std", "reth"] }
+
+# reth
+reth-db-api.workspace = true
+reth-provider.workspace = true
+reth-prune-types.workspace = true
+reth-rpc-convert.workspace = true
+reth-chainspec = { workspace = true, optional = true }
+reth-storage-api = { workspace = true, features = ["db-api"] }
+reth-primitives-traits = { workspace = true, features = ["rpc-compat"] }
+
+# alloy
+alloy-primitives.workspace = true
+alloy-eips = { workspace = true, features = ["std"] }
+alloy-consensus = { workspace = true, features = ["std"] }
+alloy-rpc-types-eth = { workspace = true, features = ["std"] }
+
+# misc
+lru.workspace = true
+eyre.workspace = true
+tracing.workspace = true
+async-trait.workspace = true
+humantime = { workspace = true, optional = true }
+clap = { workspace = true, features = ["derive"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time", "macros"] }
+
+[dev-dependencies]
+reth-db.workspace = true
+tempfile.workspace = true
+reth-node-api.workspace = true
+reth-db-common.workspace = true
+base-test-utils.workspace = true
+base-node-runner.workspace = true
+reth-stages-types.workspace = true
+reth-execution-types.workspace = true
+serde_json = { workspace = true, features = ["std"] }
+reth-provider = { workspace = true, features = ["test-utils"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[features]
+default = []
+exoware = [ "dep:base-exoware-archive", "dep:humantime", "dep:reth-chainspec" ]
+metrics = [ "base-archive/metrics", "base-exoware-archive?/metrics" ]

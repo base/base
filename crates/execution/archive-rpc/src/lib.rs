@@ -1,0 +1,37 @@
+#![doc = include_str!("../README.md")]
+#![doc(
+    html_logo_url = "https://avatars.githubusercontent.com/u/16627100?s=200&v=4",
+    html_favicon_url = "https://avatars.githubusercontent.com/u/16627100?s=200&v=4",
+    issue_tracker_base_url = "https://github.com/base/base/issues/"
+)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
+#![cfg_attr(not(test), warn(unused_crate_dependencies))]
+
+mod backend;
+pub use backend::{
+    ArchiveBackend, DEFAULT_CALL_BUDGET, DEFAULT_TRACE_BUDGET, ExecutionBudgets,
+    RetentionRequirements,
+};
+
+#[cfg(feature = "exoware")]
+mod exoware;
+#[cfg(feature = "exoware")]
+pub use exoware::{
+    DEFAULT_MIN_RETENTION_MARGIN, DEFAULT_SEGMENT_BLOCKS, DEFAULT_STORE_CONNECTIONS,
+    ExowareArchiveArgs,
+};
+
+mod args;
+pub use args::ArchiveArgs;
+
+mod retention;
+pub use retention::{
+    AnswerNeeds, HashMiss, LocalRetention, NEGATIVE_TX_HASH_CAPACITY, NEGATIVE_TX_HASH_TTL,
+    NegativeTxCache, RetentionCache, StateDomain,
+};
+
+mod source;
+pub use source::{ArchiveProvider, ProviderSource};
+
+mod convert;
+pub use convert::{ArchiveConverter, PreparedBlock};
