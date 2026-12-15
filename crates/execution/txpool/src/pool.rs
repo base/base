@@ -8,7 +8,10 @@ use alloy_eips::{
     eip4844::{BlobAndProofV1, BlobAndProofV2, BlobCellsAndProofsV1},
     eip7594::{BlobCellMask, BlobTransactionSidecarVariant},
 };
-use alloy_primitives::{Address, B256, TxHash, U256, map::AddressSet};
+use alloy_primitives::{
+    Address, B256, TxHash, U256,
+    map::{AddressSet, B256Set},
+};
 use base_common_precompiles::NonceManagerStorage;
 use base_execution_base_tx::{FeeCheck, IntrinsicGas};
 use futures::StreamExt;
@@ -175,7 +178,11 @@ pub struct BaseTransactionPool<
     /// Serializes pool admission with deadline eviction, state-diff
     /// invalidation and guard maintenance, so a same-nonce submission cannot
     /// race a sweep. Validation itself remains outside this lock.
-    protocol_admission_lock: Arc<Mutex<()>>,
+    ///
+    /// It holds the hashes an in-flight canonical update has mined: their lane
+    /// entries are pruned before reth's pool update, so until that update
+    /// finishes, a validation that predates the block must not re-admit them.
+    protocol_admission_lock: Arc<Mutex<B256Set>>,
     /// Whether builds may own the validity pool's dormancy index.
     dormancy: ValidityDormancyMode,
 }
@@ -259,7 +266,7 @@ where
             validity: LaneStore::new(validity),
             guard: Arc::new(RwLock::new(MempoolGuard::unlimited())),
             block_expiry: Arc::new(RwLock::new(crate::BlockExpiryIndex::new())),
-            protocol_admission_lock: Arc::new(Mutex::new(())),
+            protocol_admission_lock: Arc::new(Mutex::new(B256Set::default())),
             dormancy: ValidityDormancyMode::default(),
         };
         pool.sync_base_fee();
@@ -1363,6 +1370,11 @@ where
         let admission_guard = self.protocol_admission_lock.lock();
         if let Some(transaction) = validated.as_valid_transaction() {
             let hash = *transaction.transaction().hash();
+            // Its pooled entry was pruned as mined, but canonical maintenance has
+            // not finished, so this validation may predate the block.
+            if admission_guard.contains(&hash) {
+                return Err(PoolError::new(hash, PoolErrorKind::AlreadyImported));
+            }
             self.ensure_base_tx_fits_block_gas_limit(hash, &validated)?;
         }
         match validated {
@@ -2576,10 +2588,44 @@ where
             .map(|account| (account.address, account.nonce))
             .collect();
         // Free mined capacity atomically with admission before the heavier pool
-        // maintenance. The transaction is already canonical, so it no longer
-        // consumes an admission slot even until its pool entry is pruned below.
+        // maintenance. A mined transaction is already canonical, so it must not
+        // hold an admission slot or lane-store capacity that a concurrent
+        // admission could count when deciding what to evict. The hashes stay
+        // fenced from admission until reth's update below has finished.
+        let mut touched_lanes = Vec::new();
         {
-            let _admission_guard = self.protocol_admission_lock.lock();
+            let mut mined_fence = self.protocol_admission_lock.lock();
+            mined_fence.extend(mined_transactions.iter().copied());
+            for store in self.lane_stores() {
+                let mut pool = store.pool.write();
+                let pruned = pool.prune_mined(&mined_transactions);
+                let mut listeners = store.listeners.write();
+                if !pruned.removed.is_empty() {
+                    listeners.on_mined(&pruned.removed, block_hash);
+                }
+                listeners.on_lane_update(&pruned.lanes);
+                // Lane-store maintenance lock order is pool -> listeners -> guard.
+                // Mined hashes are released from the guard below.
+                let mut guard = self.guard.write();
+                for transaction in &pruned.lanes.discarded {
+                    guard.release(transaction.hash());
+                }
+                // Mined lane transactions moved their channel's canonical nonce past
+                // them; a validity lane on the same channel follows that move.
+                touched_lanes.extend(pruned.removed.iter().filter_map(|transaction| {
+                    Self::lane_id_of(&transaction.transaction)
+                        .map(|lane_id| (lane_id, Some(transaction.nonce().saturating_add(1))))
+                }));
+            }
+            // Channel lanes follow only the sidecar, which is pruned already, so
+            // re-anchor them before releasing the lock: a concurrent admission
+            // syncing one would otherwise rebase it on the stale cursor and demote
+            // its executable transactions. Protocol-nonce lanes follow reth's pool
+            // and are re-anchored once its update below has finished.
+            self.sync_validity_lanes(
+                touched_lanes.iter().copied().filter(|(lane_id, _)| !lane_id.1.is_zero()),
+                false,
+            );
             let mut guard = self.guard.write();
             for hash in &mined_transactions {
                 guard.release(hash);
@@ -2600,39 +2646,31 @@ where
         // `protocol_pool.on_canonical_state_change` has already advanced the
         // validator's head clock to this block.
         let now_ms = self.validator().validator().block_timestamp_ms();
-        let mut touched_lanes = Vec::new();
         for store in self.lane_stores() {
             let mut pool = store.pool.write();
-            let pruned = pool.prune_mined(&mined_transactions);
             let expired = pool.remove_expired_nonce_free(now_ms);
-            let mut listeners = store.listeners.write();
-            if !pruned.removed.is_empty() {
-                listeners.on_mined(&pruned.removed, block_hash);
+            if expired.is_empty() {
+                continue;
             }
-            listeners.on_lane_update(&pruned.lanes);
-            if !expired.is_empty() {
-                listeners.on_discarded(&expired);
-            }
+            store.listeners.write().on_discarded(&expired);
             // Lane-store maintenance lock order is pool -> listeners -> guard.
             let mut guard = self.guard.write();
-            for transaction in pruned.removed.iter().chain(&pruned.lanes.discarded).chain(&expired)
-            {
+            for transaction in &expired {
                 guard.release(transaction.hash());
             }
-            // Mined lane transactions moved their channel's canonical nonce past
-            // them; a validity lane on the same channel follows that move.
-            touched_lanes.extend(pruned.removed.iter().filter_map(|transaction| {
-                Self::lane_id_of(&transaction.transaction)
-                    .map(|lane_id| (lane_id, Some(transaction.nonce().saturating_add(1))))
-            }));
         }
         {
+            let mut mined_fence = self.protocol_admission_lock.lock();
+            // Reth's update is done, so lift this update's fence. Mined hashes are
+            // not remembered past it: a reorg may make them admissible again.
+            for hash in &mined_transactions {
+                mined_fence.remove(hash);
+            }
             // Re-anchor protocol-nonce validity lanes to the new account nonces,
             // and re-check every lane that relied on a standard pending run the
             // protocol pool may have reshuffled on its own. On a reorg only the
             // reported account nonces may move an anchor back; the mined
             // transactions' nonces are lower bounds and stay forward-only.
-            let _admission_guard = self.protocol_admission_lock.lock();
             let account_lanes = changed_nonces
                 .into_iter()
                 .map(|(address, nonce)| ((address, U256::ZERO), Some(nonce)));
@@ -9069,6 +9107,156 @@ mod tests {
             ValidityPoolFullReason::PriorityFeeTooLow { min_priority_fee_per_gas: 10_001 }
         );
         assert_store(&pool, incumbent, PoolStore::Validity);
+    }
+
+    /// Commits block 1 mining `mined` while canonical maintenance is stalled inside reth's own
+    /// pool update, and spawns `admit` inside that window. Returns the admission's result.
+    ///
+    /// Holding reth's pool lock stalls that update, so whatever maintenance does before it is
+    /// observable as a stable state. `admit` is spawned only after `mined` has left the lane
+    /// stores and maintenance has released the admission lock, which it does not take again
+    /// until reth's update returns. Maintenance completes only once the admission holds that
+    /// lock or has finished.
+    async fn admit_during_stalled_maintenance<R: Send + 'static>(
+        pool: &IntegrationPool,
+        changed_accounts: Vec<ChangedAccount>,
+        mined: TxHash,
+        admit: impl FnOnce() -> tokio::task::JoinHandle<R>,
+    ) -> R {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let admission = {
+            let reth_pool = pool.protocol_pool.inner().get_pool_data();
+            let maintenance = {
+                let pool = pool.clone();
+                std::thread::spawn(move || commit_block(&pool, 1, changed_accounts, vec![mined]))
+            };
+            while in_sidecar_pool(pool, mined) || in_validity_pool(pool, mined) {
+                assert!(
+                    Instant::now() < deadline,
+                    "mined capacity was not freed before reth's pool update"
+                );
+                std::thread::yield_now();
+            }
+            // Pruning runs under the admission lock, so taking it waits out the prune. From
+            // here on, maintenance is held at reth's pool lock and any holder of the admission
+            // lock is the admission spawned below.
+            drop(pool.protocol_admission_lock.lock());
+            let admission = admit();
+            while !(admission.is_finished() || pool.protocol_admission_lock.is_locked()) {
+                assert!(Instant::now() < deadline, "admission never reached the admission lock");
+                std::thread::yield_now();
+            }
+            drop(reth_pool);
+            maintenance.join().unwrap();
+            admission
+        };
+        admission.await.unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn canonical_prune_frees_validity_capacity_before_a_concurrent_admission() {
+        let (pool, client) = build_integration_pool();
+        let pool = pool.with_validity_pool_limits(ValidityPoolLimits::inherit().with_max_txs(2));
+        let mined_signer = funded_signer(&client);
+        let mined = add(&pool, validity_1559(&mined_signer, 0, 10_000)).await;
+        let resident = add(&pool, validity_1559(&funded_signer(&client), 0, 1_000)).await;
+        let newcomer_tx = validity_1559(&funded_signer(&client), 0, 5_000);
+        let newcomer = *newcomer_tx.hash();
+
+        let changed_accounts = vec![account_at(mined_signer.address(), 1)];
+        admit_during_stalled_maintenance(&pool, changed_accounts, mined, || {
+            let pool = pool.clone();
+            tokio::spawn(async move {
+                pool.add_transaction(TransactionOrigin::External, newcomer_tx).await
+            })
+        })
+        .await
+        .unwrap();
+
+        assert_gone(&pool, mined);
+        assert_store(&pool, resident, PoolStore::Validity);
+        assert_store(&pool, newcomer, PoolStore::Validity);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn canonical_prune_rejects_a_mined_transaction_validated_before_its_block() {
+        let (pool, client) = build_integration_pool();
+        let transaction = self_paid_eoa_base_tx(
+            &funded_signer(&client),
+            TxBaseConstants::NONCE_KEY_MAX,
+            0,
+            INTEGRATION_POOL_NOW_MS + TxBaseConstants::NONCE_FREE_MAX_EXPIRY_WINDOW,
+            1_000,
+        );
+        let mined = add(&pool, transaction.clone()).await;
+        // A second submission validated against the pre-block state still passes validation.
+        let balance_epoch = pool.sidecar.pool.read().balance_epoch();
+        let stale =
+            pool.validator().validate_transaction(TransactionOrigin::External, transaction).await;
+        assert!(stale.is_valid());
+
+        let readmission = admit_during_stalled_maintenance(&pool, Vec::new(), mined, || {
+            let pool = pool.clone();
+            tokio::task::spawn_blocking(move || {
+                pool.add_validated_lane_transaction(
+                    PoolStore::Sidecar,
+                    stale,
+                    TransactionOrigin::External,
+                    balance_epoch,
+                )
+                .map(|_| ())
+            })
+        })
+        .await;
+
+        let error = readmission.unwrap_err().kind;
+        assert!(matches!(error, PoolErrorKind::AlreadyImported), "{error:?}");
+        assert_gone(&pool, mined);
+    }
+
+    /// Mining a sidecar head moves the validity successor on its channel to the front of the
+    /// channel. A concurrent admission that re-syncs the channel while reth's update is still
+    /// running must see that move; re-anchoring on the pre-block cursor would put the successor
+    /// behind a gap, where validity-pool eviction ranks it below every executable transaction.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn canonical_prune_reanchors_channel_validity_lanes_before_reth_update() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let channel = U256::from(3);
+        let lane = (signer.address(), channel);
+        let sidecar0 = add(&pool, self_paid_eoa_base_tx(&signer, channel, 0, 0, 1_000)).await;
+        let successor = add(&pool, validity_base_tx(&signer, channel, 1, 1_000)).await;
+        assert!(is_pending(&pool, successor));
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let reth_pool = pool.protocol_pool.inner().get_pool_data();
+        let maintenance = {
+            let pool = pool.clone();
+            std::thread::spawn(move || commit_block(&pool, 1, Vec::new(), vec![sidecar0]))
+        };
+        while in_sidecar_pool(&pool, sidecar0) {
+            assert!(Instant::now() < deadline, "the sidecar head was not pruned");
+            std::thread::yield_now();
+        }
+        {
+            // Maintenance is now held at reth's pool lock. Taking the admission lock waits out
+            // the early locked section, then re-syncs the channel as a sidecar admission on it
+            // would.
+            let _admission = pool.protocol_admission_lock.lock();
+            pool.sync_validity_lanes([(lane, None)], false);
+            let validity = pool.validity.pool.read();
+            assert_eq!(validity.lane_cursor(&lane).map(|cursor| cursor.state_nonce), Some(1));
+            assert!(
+                validity.pending_transactions().iter().any(|tx| *tx.hash() == successor),
+                "the successor fell behind a gap"
+            );
+        }
+        drop(reth_pool);
+        maintenance.join().unwrap();
+
+        assert_gone(&pool, sidecar0);
+        assert_store(&pool, successor, PoolStore::Validity);
+        assert!(is_pending(&pool, successor));
     }
 
     #[tokio::test]
