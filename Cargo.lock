@@ -4728,6 +4728,7 @@ dependencies = [
  "jsonrpsee",
  "metrics",
  "metrics-util",
+ "moka",
  "parking_lot",
  "reth-chainspec",
  "reth-eth-wire-types",
