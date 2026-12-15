@@ -61,8 +61,8 @@ pub trait ConnectionGate {
     /// Blocks a given peer id.
     fn block_peer(&mut self, peer_id: &PeerId);
 
-    /// Unblocks a given peer id.
-    fn unblock_peer(&mut self, peer_id: &PeerId);
+    /// Unblocks a given peer id, returning whether it was previously blocked.
+    fn unblock_peer(&mut self, peer_id: &PeerId) -> bool;
 
     /// Lists the blocked peers.
     fn list_blocked_peers(&self) -> Vec<PeerId>;

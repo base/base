@@ -8,7 +8,9 @@ validates incoming blocks against the rollup config, `ConnectionGater` enforces 
 limits and peer bans, and Prometheus metrics are recorded via `Metrics`.
 
 Admin peer blocks disconnect the peer and recheck its identity when inbound or outbound
-connections finish authenticating. Address and subnet blocks apply to the remote TCP socket,
+connections finish authenticating. Blocking a configured trusted peer pauses gossipsub's
+explicit-peer retries until unblock. Unblocking other peers never grants trust.
+Address and subnet blocks apply to the remote TCP socket,
 including active connections and handshakes. For DNS dials, libp2p resolves the name asynchronously;
 the socket gate checks the connected IP before Noise negotiation. IPv4-mapped `IPv6` addresses and
 networks use their `IPv4` equivalents, and subnet rules ignore host bits.

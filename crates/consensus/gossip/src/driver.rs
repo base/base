@@ -672,9 +672,11 @@ mod tests {
     use base_common_genesis::UpgradeConfig;
     use base_common_rpc_types_engine::{BaseExecutionPayload, BaseExecutionPayloadV4, PayloadHash};
     use base_consensus_disc::Discv5Handler;
+    use futures::{FutureExt, future::poll_fn};
     use libp2p::{
         gossipsub::{Message, MessageAcceptance},
         multiaddr::Protocol,
+        swarm::{NetworkBehaviour, ToSwarm},
     };
     #[cfg(feature = "metrics")]
     use metrics_exporter_prometheus::PrometheusBuilder;
@@ -992,6 +994,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn peer_blocks_pause_only_configured_explicit_peer_retries() {
+        let config = crate::default_config_builder()
+            .heartbeat_initial_delay(Duration::from_millis(20))
+            .heartbeat_interval(Duration::from_millis(20))
+            .check_explicit_peers_ticks(1)
+            .build()
+            .unwrap();
+        let trusted = PeerId::random();
+        let control = PeerId::random();
+        let protected = PeerId::random();
+        let (mut driver, _signer) = GossipDriver::<ConnectionGater>::builder(
+            RollupConfig::default(),
+            Address::ZERO,
+            "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
+            Keypair::generate_secp256k1(),
+        )
+        .with_config(config)
+        .with_trusted_peers(
+            [trusted, control]
+                .into_iter()
+                .map(|id| format!("/ip4/127.0.0.1/tcp/1/p2p/{id}").parse().unwrap())
+                .collect(),
+        )
+        .build()
+        .unwrap();
+        driver.init_trusted_peers();
+        driver.protect_peer(protected);
+        let disc = Discv5Handler::new(Chain::base_mainnet().id(), tokio::sync::mpsc::channel(1).0);
+
+        // Observe gossipsub's dial requests before the swarm can filter or execute them.
+        let dials = |driver: &mut GossipDriver<ConnectionGater>| {
+            let gossip = &mut driver.behaviour_mut().gossipsub;
+            let mut ids = HashSet::new();
+            while let Some(event) = poll_fn(|cx| gossip.poll(cx)).now_or_never() {
+                if let ToSwarm::Dial { opts } = event {
+                    ids.insert(opts.get_peer_id().unwrap());
+                }
+            }
+            ids
+        };
+        for id in [trusted, protected] {
+            P2pRpcRequest::BlockPeer { id }.handle(&mut driver, &disc);
+        }
+        // Initialization already queued a dial for each configured peer.
+        assert_eq!(dials(&mut driver), HashSet::from([trusted, control]));
+        P2pRpcRequest::UnblockPeer { id: protected }.handle(&mut driver, &disc);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let mut retries = HashSet::new();
+            while !retries.contains(&control) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                retries.extend(dials(&mut driver));
+            }
+            assert_eq!(retries, HashSet::from([control]));
+        })
+        .await
+        .expect("the other trusted peer must still be retried");
+        P2pRpcRequest::UnblockPeer { id: trusted }.handle(&mut driver, &disc);
+        assert!(dials(&mut driver).contains(&trusted));
+    }
+
+    #[tokio::test]
     async fn pending_and_direct_swarm_dials_recheck_blocked_trusted_peer() {
         tokio::time::timeout(Duration::from_secs(5), async {
             let mut local = test_driver();
@@ -1008,7 +1071,7 @@ mod tests {
                 !a.connection_gate.current_dials.contains_key(&peer) && !a.swarm.is_connected(&peer)
             })
             .await;
-            // Like gossipsub's explicit-peer redial, this bypasses the driver's dial checks.
+            // A direct swarm dial bypasses the driver's dial checks.
             local.swarm.dial(addr).unwrap();
             drive_until(&mut local, &mut remote, |a, _| a.swarm.is_connected(&peer)).await;
             drive_until(&mut local, &mut remote, |a, _| !a.swarm.is_connected(&peer)).await;

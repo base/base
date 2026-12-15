@@ -152,12 +152,7 @@ impl ConnectionGater {
     /// Checks if a given [`IpAddr`] is within any of the `blocked_subnets`.
     pub fn check_ip_in_blocked_subnets(&self, ip_addr: &IpAddr) -> bool {
         let ip = ip_addr.to_canonical();
-        self.sockets
-            .lock()
-            .expect("socket gate poisoned")
-            .subnets
-            .iter()
-            .any(|net| net.contains(&ip))
+        SocketGate::lock(&self.sockets).subnets.iter().any(|net| net.contains(&ip))
     }
 }
 
@@ -173,7 +168,7 @@ impl ConnectionGate for ConnectionGater {
         }
 
         if let Some(ip) = Self::ip_from_addr(addr) {
-            return self.sockets.lock().expect("socket gate poisoned").check(ip);
+            return SocketGate::lock(&self.sockets).check(ip);
         }
         if endpoint.is_dialer()
             && addr.iter().any(|p| {
@@ -331,9 +326,9 @@ impl ConnectionGate for ConnectionGater {
         debug!(target: "gossip", peer=?peer_id, "Blocked peer");
     }
 
-    fn unblock_peer(&mut self, peer_id: &PeerId) {
-        self.blocked_peers.remove(peer_id);
+    fn unblock_peer(&mut self, peer_id: &PeerId) -> bool {
         debug!(target: "gossip", peer=?peer_id, "Unblocked peer");
+        self.blocked_peers.remove(peer_id)
     }
 
     fn list_blocked_peers(&self) -> Vec<PeerId> {
@@ -342,7 +337,7 @@ impl ConnectionGate for ConnectionGater {
 
     fn block_addr(&mut self, ip: IpAddr) {
         let ip = ip.to_canonical();
-        let mut gate = self.sockets.lock().expect("socket gate poisoned");
+        let mut gate = SocketGate::lock(&self.sockets);
         gate.addresses.insert(ip);
         gate.disconnect(ip.into());
         debug!(target: "gossip", ?ip, "Blocked ip address");
@@ -350,17 +345,17 @@ impl ConnectionGate for ConnectionGater {
 
     fn unblock_addr(&mut self, ip: IpAddr) {
         let ip = ip.to_canonical();
-        self.sockets.lock().expect("socket gate poisoned").addresses.remove(&ip);
+        SocketGate::lock(&self.sockets).addresses.remove(&ip);
         debug!(target: "gossip", ?ip, "Unblocked ip address");
     }
 
     fn list_blocked_addrs(&self) -> Vec<IpAddr> {
-        self.sockets.lock().expect("socket gate poisoned").addresses.iter().copied().collect()
+        SocketGate::lock(&self.sockets).addresses.iter().copied().collect()
     }
 
     fn block_subnet(&mut self, subnet: IpNet) {
         let subnet = Self::canonical_subnet(subnet);
-        let mut gate = self.sockets.lock().expect("socket gate poisoned");
+        let mut gate = SocketGate::lock(&self.sockets);
         gate.subnets.insert(subnet);
         gate.disconnect(subnet);
         debug!(target: "gossip", ?subnet, "Blocked subnet");
@@ -368,12 +363,12 @@ impl ConnectionGate for ConnectionGater {
 
     fn unblock_subnet(&mut self, subnet: IpNet) {
         let subnet = Self::canonical_subnet(subnet);
-        self.sockets.lock().expect("socket gate poisoned").subnets.remove(&subnet);
+        SocketGate::lock(&self.sockets).subnets.remove(&subnet);
         debug!(target: "gossip", ?subnet, "Unblocked subnet");
     }
 
     fn list_blocked_subnets(&self) -> Vec<IpNet> {
-        self.sockets.lock().expect("socket gate poisoned").subnets.iter().copied().collect()
+        SocketGate::lock(&self.sockets).subnets.iter().copied().collect()
     }
 
     fn protect_peer(&mut self, peer_id: PeerId) {

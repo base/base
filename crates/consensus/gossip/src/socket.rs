@@ -5,7 +5,7 @@ use std::{
     io,
     net::IpAddr,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     task::{Context, Poll},
 };
 
@@ -28,6 +28,12 @@ pub struct SocketGate {
 }
 
 impl SocketGate {
+    /// Keep the existing rules and registrations after a panic. In particular, socket
+    /// cleanup must not panic again while unwinding.
+    pub fn lock(gate: &Mutex<Self>) -> MutexGuard<'_, Self> {
+        gate.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Check a canonical remote IP against both sets of rules.
     pub fn check(&self, ip: IpAddr) -> Result<(), ConnectionError> {
         if self.addresses.contains(&ip) {
@@ -63,7 +69,7 @@ impl GatedSocket {
     /// Use the connected socket, since the swarm retains the original DNS multiaddr.
     pub fn register(stream: TcpStream, gate: Arc<Mutex<SocketGate>>) -> io::Result<Self> {
         let ip = stream.0.peer_addr()?.ip().to_canonical();
-        let mut state = gate.lock().expect("socket gate poisoned");
+        let mut state = SocketGate::lock(&gate);
         state.check(ip).map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err))?;
         let (tx, close) = oneshot::channel();
         let id = state.next_id;
@@ -83,7 +89,7 @@ impl GatedSocket {
 
 impl Drop for GatedSocket {
     fn drop(&mut self) {
-        self.gate.lock().expect("socket gate poisoned").sockets.remove(&self.id);
+        SocketGate::lock(&self.gate).sockets.remove(&self.id);
     }
 }
 
@@ -114,5 +120,39 @@ impl AsyncWrite for GatedSocket {
 
     fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.stream).poll_close(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::panic::catch_unwind;
+
+    use tokio::net::TcpListener;
+
+    use super::*;
+    use crate::{ConnectionGate, ConnectionGater};
+
+    #[tokio::test]
+    async fn poisoned_gate_allows_cleanup_and_preserves_blocks() {
+        let mut gate = ConnectionGater::default();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let socket = GatedSocket::register(TcpStream(stream), Arc::clone(&gate.sockets)).unwrap();
+        gate.block_subnet("192.0.2.0/24".parse().unwrap());
+        assert!(
+            catch_unwind(|| {
+                let _guard = gate.sockets.lock().unwrap();
+                panic!("poison socket gate");
+            })
+            .is_err()
+        );
+
+        drop(socket);
+        assert!(gate.check_ip_in_blocked_subnets(&"192.0.2.1".parse().unwrap()));
+        gate.block_addr(addr.ip());
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let err = GatedSocket::register(TcpStream(stream), Arc::clone(&gate.sockets)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     }
 }
