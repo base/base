@@ -16,11 +16,12 @@ use jsonrpsee::{
     types::{ErrorCode, ErrorObjectOwned},
 };
 use moka::sync::Cache;
+use reth_primitives_traits::transaction::error::InvalidTransactionError;
 use reth_storage_api::BlockReaderIdExt;
 use reth_transaction_pool::{
     AddedTransactionOutcome, PoolResult, PoolTransaction, PriceBumpConfig, TransactionOrigin,
     TransactionPool,
-    error::{PoolError, PoolErrorKind},
+    error::{InvalidPoolTransactionError, PoolError, PoolErrorKind},
 };
 use serde_json::{Map, json};
 use tracing::debug;
@@ -596,10 +597,11 @@ where
                 debug!(tx_hash = %tx_hash, error = %e, "pool rejected transaction");
                 let label = PoolRejectionLabel::from_error(&e);
                 BuilderApiMetrics::txs_rejected(label).increment(1);
+                let class = InsertRejectionClass::from_pool_error(&e);
                 let error = ErrorObjectOwned::owned(
                     ErrorCode::InternalError.code(),
                     format!("pool rejected transaction: {e}"),
-                    None::<()>,
+                    Some(class.as_str()),
                 );
                 // Only verdicts that hold while the transaction in the sender's slot stays: an
                 // underpriced replacement, remembered with that incumbent, and a fee cap below
@@ -639,7 +641,142 @@ const ALREADY_IMPORTED: &str = "already imported";
 /// message. Tests pin [`ALREADY_IMPORTED`] to the pool error's `Display` and run a real rejection
 /// through this check, so a change on either side fails them.
 pub fn is_already_imported_rejection(error: &ErrorObjectOwned) -> bool {
-    error.message().ends_with(ALREADY_IMPORTED)
+    InsertRejectionClass::from_rpc_error(error) == InsertRejectionClass::AlreadyImported
+}
+
+/// Structured classification of a builder validated-insert rejection, carried in the JSON-RPC
+/// error `data` field.
+///
+/// Forwarding mempool nodes use this to distinguish delivered duplicates, terminal rejections,
+/// capacity/fee-floor discards, head-skew rejections, and transient errors without amplifying
+/// rejected validity transactions into a resend storm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InsertRejectionClass {
+    /// Destination pool already holds the transaction (equivalent to delivered).
+    AlreadyImported,
+    /// Same-nonce replacement did not meet the required fee bump (terminal for this hash).
+    ReplacementUnderpriced,
+    /// Destination pool rejected the transaction due to capacity or fee floor.
+    DiscardedOnInsert,
+    /// Deterministic transaction invalidity that will not change across blocks.
+    PermanentInvalid,
+    /// State- or head-dependent rejection that may succeed once the destination catches up.
+    HeadDependentInvalid,
+    /// Transient provider, rate-limit, or unclassified error.
+    Transient,
+}
+
+impl InsertRejectionClass {
+    /// Static wire label carried in the JSON-RPC error `data` field.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AlreadyImported => "already_imported",
+            Self::ReplacementUnderpriced => "replacement_underpriced",
+            Self::DiscardedOnInsert => "discarded_on_insert",
+            Self::PermanentInvalid => "permanent_invalid",
+            Self::HeadDependentInvalid => "head_dependent_invalid",
+            Self::Transient => "transient",
+        }
+    }
+
+    /// Parses a wire label produced by [`Self::as_str`].
+    pub fn parse_str(label: &str) -> Option<Self> {
+        match label {
+            "already_imported" => Some(Self::AlreadyImported),
+            "replacement_underpriced" => Some(Self::ReplacementUnderpriced),
+            "discarded_on_insert" => Some(Self::DiscardedOnInsert),
+            "permanent_invalid" => Some(Self::PermanentInvalid),
+            "head_dependent_invalid" => Some(Self::HeadDependentInvalid),
+            "transient" => Some(Self::Transient),
+            _ => None,
+        }
+    }
+
+    /// Classifies a pool insertion error.
+    pub fn from_pool_error(error: &PoolError) -> Self {
+        Self::from_pool_error_kind(&error.kind)
+    }
+
+    /// Classifies a [`PoolErrorKind`] for forwarding retry policy.
+    pub fn from_pool_error_kind(kind: &PoolErrorKind) -> Self {
+        match kind {
+            PoolErrorKind::AlreadyImported => Self::AlreadyImported,
+            PoolErrorKind::ReplacementUnderpriced
+            | PoolErrorKind::ExistingConflictingTransactionType(_, _) => {
+                Self::ReplacementUnderpriced
+            }
+            PoolErrorKind::DiscardedOnInsert => Self::DiscardedOnInsert,
+            PoolErrorKind::FeeCapBelowMinimumProtocolFeeCap(_) => Self::PermanentInvalid,
+            PoolErrorKind::SpammerExceededCapacity(_) | PoolErrorKind::Other(_) => Self::Transient,
+            PoolErrorKind::InvalidTransaction(invalid) => match invalid {
+                InvalidPoolTransactionError::ExceedsGasLimit(_, _)
+                | InvalidPoolTransactionError::MaxTxGasLimitExceeded(_, _)
+                | InvalidPoolTransactionError::ExceedsFeeCap { .. }
+                | InvalidPoolTransactionError::ExceedsMaxInitCodeSize(_, _)
+                | InvalidPoolTransactionError::OversizedData { .. }
+                | InvalidPoolTransactionError::Eip2681
+                | InvalidPoolTransactionError::Eip4844(_)
+                | InvalidPoolTransactionError::IntrinsicGasTooLow => Self::PermanentInvalid,
+                InvalidPoolTransactionError::Underpriced
+                | InvalidPoolTransactionError::PriorityFeeBelowMinimum { .. } => {
+                    Self::DiscardedOnInsert
+                }
+                InvalidPoolTransactionError::Overdraft { .. }
+                | InvalidPoolTransactionError::Eip7702(_) => Self::HeadDependentInvalid,
+                InvalidPoolTransactionError::Other(_) => Self::Transient,
+                InvalidPoolTransactionError::Consensus(consensus) => match consensus {
+                    InvalidTransactionError::ChainIdMismatch
+                    | InvalidTransactionError::OldLegacyChainId
+                    | InvalidTransactionError::TxTypeNotSupported
+                    | InvalidTransactionError::GasTooLow
+                    | InvalidTransactionError::GasTooHigh
+                    | InvalidTransactionError::SignerAccountHasBytecode => Self::PermanentInvalid,
+                    InvalidTransactionError::NonceNotConsistent { tx, state } if tx < state => {
+                        Self::PermanentInvalid
+                    }
+                    _ => Self::HeadDependentInvalid,
+                },
+            },
+        }
+    }
+
+    /// Classifies a JSON-RPC error returned by `base_insertValidatedTransaction(s)`.
+    ///
+    /// Prefers the structured `data` label when emitted by upgraded builders and falls back to
+    /// exact legacy `PoolErrorKind` `Display` suffixes for backwards compatibility during rollouts.
+    pub fn from_rpc_error(error: &ErrorObjectOwned) -> Self {
+        if let Some(raw) = error.data()
+            && let Ok(label) = serde_json::from_str::<&str>(raw.get())
+            && let Some(class) = Self::parse_str(label)
+        {
+            return class;
+        }
+        if error.code() == ErrorCode::InvalidParams.code() {
+            return Self::PermanentInvalid;
+        }
+        let msg = error.message();
+        if msg.ends_with(ALREADY_IMPORTED) {
+            return Self::AlreadyImported;
+        }
+        if msg.ends_with("insufficient gas price to replace existing transaction")
+            || msg.ends_with("replacement transaction underpriced")
+        {
+            return Self::ReplacementUnderpriced;
+        }
+        if msg.ends_with("transaction discarded outright due to pool size constraints")
+            || msg.ends_with("discarded on insert")
+            || msg.contains("transaction fee cap below minimum protocol fee cap")
+        {
+            return Self::DiscardedOnInsert;
+        }
+        if msg.contains("nonce too low")
+            || msg.contains("insufficient funds")
+            || msg.contains("nonce is not consistent")
+        {
+            return Self::HeadDependentInvalid;
+        }
+        Self::Transient
+    }
 }
 
 impl<P, E> BuilderApiImpl<P, E> {
@@ -1299,5 +1436,68 @@ mod tests {
         assert!(is_already_imported_rejection(&duplicate), "{duplicate:?}");
         let underpriced = reject(PoolErrorKind::ReplacementUnderpriced).unwrap_err();
         assert!(!is_already_imported_rejection(&underpriced), "{underpriced:?}");
+    }
+
+    #[test]
+    fn insert_rejection_class_roundtrips_through_rpc_error_data_and_legacy_fallback() {
+        let handler = BuilderApiImpl::new(NoopTransactionPool::<BasePooledTransaction>::new());
+        let hash = TxHash::repeat_byte(0x22);
+        let reject = |kind| {
+            handler.finish_insert(hash, 0, None, Err(PoolError::new(hash, kind))).unwrap_err()
+        };
+
+        assert_eq!(
+            InsertRejectionClass::from_rpc_error(&reject(PoolErrorKind::AlreadyImported)),
+            InsertRejectionClass::AlreadyImported
+        );
+        assert_eq!(
+            InsertRejectionClass::from_rpc_error(&reject(PoolErrorKind::ReplacementUnderpriced)),
+            InsertRejectionClass::ReplacementUnderpriced
+        );
+        assert_eq!(
+            InsertRejectionClass::from_rpc_error(&reject(PoolErrorKind::DiscardedOnInsert)),
+            InsertRejectionClass::DiscardedOnInsert
+        );
+        assert_eq!(
+            InsertRejectionClass::from_rpc_error(&reject(PoolErrorKind::InvalidTransaction(
+                InvalidPoolTransactionError::ExceedsGasLimit(30_000_000, 10_000_000)
+            ))),
+            InsertRejectionClass::PermanentInvalid
+        );
+        assert_eq!(
+            InsertRejectionClass::from_rpc_error(&reject(PoolErrorKind::InvalidTransaction(
+                InvalidPoolTransactionError::Overdraft {
+                    cost: alloy_primitives::U256::from(100),
+                    balance: alloy_primitives::U256::from(10),
+                }
+            ))),
+            InsertRejectionClass::HeadDependentInvalid
+        );
+        assert_eq!(
+            InsertRejectionClass::from_rpc_error(&reject(PoolErrorKind::Other(Box::new(
+                std::io::Error::other("transient db error")
+            )))),
+            InsertRejectionClass::Transient
+        );
+
+        let legacy_discard = ErrorObjectOwned::owned(
+            ErrorCode::InternalError.code(),
+            format!("pool rejected transaction: {}", PoolErrorKind::DiscardedOnInsert),
+            None::<()>,
+        );
+        assert_eq!(
+            InsertRejectionClass::from_rpc_error(&legacy_discard),
+            InsertRejectionClass::DiscardedOnInsert
+        );
+
+        let legacy_underpriced = ErrorObjectOwned::owned(
+            ErrorCode::InternalError.code(),
+            format!("pool rejected transaction: {}", PoolErrorKind::ReplacementUnderpriced),
+            None::<()>,
+        );
+        assert_eq!(
+            InsertRejectionClass::from_rpc_error(&legacy_underpriced),
+            InsertRejectionClass::ReplacementUnderpriced
+        );
     }
 }

@@ -4,7 +4,7 @@ use std::{
 };
 
 use alloy_primitives::TxHash;
-use base_execution_txpool::{MAX_VALIDATED_INSERT_BATCH, is_already_imported_rejection};
+use base_execution_txpool::{InsertRejectionClass, MAX_VALIDATED_INSERT_BATCH};
 use base_observability_events::{
     TransactionEventProducer, TransactionEventType, transaction_event,
 };
@@ -32,13 +32,62 @@ const INSERT_BATCH_METHOD: &str = "base_insertValidatedTransactions";
 
 const CALL_ENVELOPE_BYTES: usize = 64;
 
-fn encoded_len<R: ForwardRequest>(request: &R) -> usize {
-    let params = request
-        .params()
-        .ok()
-        .and_then(|params| params.to_rpc_params().ok().flatten())
-        .map_or(0, |params| params.get().len());
-    CALL_ENVELOPE_BYTES + request.method().len() + params
+/// One request serialized once for both byte-size budgeting and RPC transmission.
+enum PreparedPayload {
+    BatchedInsert(Box<RawValue>),
+    SingleCall(ArrayParams),
+    SerializeError,
+}
+
+struct PreparedRequest {
+    tx_hash: Option<TxHash>,
+    method: &'static str,
+    encoded_bytes: usize,
+    payload: PreparedPayload,
+}
+
+impl PreparedRequest {
+    fn from_request<R: ForwardRequest>(request: &R, prefer_batched: bool) -> Self {
+        let method = request.method();
+        let tx_hash = request.tx_hash();
+        if prefer_batched && let Some(raw_res) = request.batched_insert() {
+            return raw_res.map_or_else(
+                |_| Self {
+                    tx_hash,
+                    method,
+                    encoded_bytes: CALL_ENVELOPE_BYTES + method.len(),
+                    payload: PreparedPayload::SerializeError,
+                },
+                |raw| {
+                    let encoded_bytes = CALL_ENVELOPE_BYTES + method.len() + raw.get().len();
+                    Self {
+                        tx_hash,
+                        method,
+                        encoded_bytes,
+                        payload: PreparedPayload::BatchedInsert(raw),
+                    }
+                },
+            );
+        }
+        request.params().map_or_else(
+            |_| Self {
+                tx_hash,
+                method,
+                encoded_bytes: CALL_ENVELOPE_BYTES + method.len(),
+                payload: PreparedPayload::SerializeError,
+            },
+            |params| {
+                let param_len =
+                    params.clone().to_rpc_params().ok().flatten().map_or(0, |raw| raw.get().len());
+                Self {
+                    tx_hash,
+                    method,
+                    encoded_bytes: CALL_ENVELOPE_BYTES + method.len() + param_len,
+                    payload: PreparedPayload::SingleCall(params),
+                }
+            },
+        )
+    }
 }
 
 /// Token-bucket rate limiter: a bucket of `max_rps` sends, refilled at `max_rps` per second.
@@ -120,8 +169,8 @@ pub(crate) struct DestinationForwarder<R> {
     limiter: RateLimiter,
     buffer: Vec<R>,
     buffer_limit: usize,
-    /// Where to report hashes whose forward failed, so the reader can resend them.
-    failures: Option<mpsc::Sender<TxHash>>,
+    /// Where to report hashes whose forward failed or was rejected, so the reader updates backoff.
+    failures: Option<mpsc::Sender<(TxHash, InsertRejectionClass)>>,
 }
 
 impl<R: ForwardRequest> DestinationForwarder<R> {
@@ -149,17 +198,19 @@ impl<R: ForwardRequest> DestinationForwarder<R> {
         }
     }
 
-    /// Reports the hash of every request whose forward failed on `failures`: those in a batch
-    /// dropped after its retries, and those the destination rejected for any reason other than
-    /// already holding the transaction. Reports are dropped when the channel is full.
-    pub(crate) fn with_failure_reports(mut self, failures: mpsc::Sender<TxHash>) -> Self {
+    /// Reports typed rejection and transport failures on `failures` so the reader can apply
+    /// rejection-specific backoff. Reports are dropped when the channel is full.
+    pub(crate) fn with_failure_reports(
+        mut self,
+        failures: mpsc::Sender<(TxHash, InsertRejectionClass)>,
+    ) -> Self {
         self.failures = Some(failures);
         self
     }
 
-    fn report_failure(&self, tx_hash: Option<TxHash>) {
+    fn report_failure(&self, tx_hash: Option<TxHash>, class: InsertRejectionClass) {
         if let (Some(failures), Some(tx_hash)) = (&self.failures, tx_hash) {
-            let _ = failures.try_send(tx_hash);
+            let _ = failures.try_send((tx_hash, class));
         }
     }
 
@@ -268,28 +319,30 @@ impl<R: ForwardRequest> DestinationForwarder<R> {
             self.buffer.len().min(self.config.max_batch_size)
         };
         let max_request_size = self.config.max_request_size as usize;
+        let prefer_batched = self.config.batched_insert;
         let mut request_size = 0usize;
-        let batch_size = self.buffer[..count_limit]
-            .iter()
-            .take_while(|request| {
-                request_size = request_size.saturating_add(encoded_len(*request));
-                request_size <= max_request_size
-            })
-            .count()
-            .max(1)
-            .min(count_limit);
-        let batch: Vec<R> = self.buffer.drain(..batch_size).collect();
+        let mut prepared = Vec::with_capacity(count_limit);
+        for request in &self.buffer[..count_limit] {
+            let item = PreparedRequest::from_request(request, prefer_batched);
+            request_size = request_size.saturating_add(item.encoded_bytes);
+            if !prepared.is_empty() && request_size > max_request_size {
+                break;
+            }
+            prepared.push(item);
+        }
+        let batch_size = prepared.len();
+        let raw_batch: Vec<R> = self.buffer.drain(..batch_size).collect();
         ForwarderMetrics::buffer_size(Arc::clone(&self.url_label)).set(self.buffer.len() as f64);
 
-        if batch.is_empty() {
+        if prepared.is_empty() {
             return;
         }
 
-        ForwarderMetrics::batch_size(Arc::clone(&self.url_label)).record(batch.len() as f64);
+        ForwarderMetrics::batch_size(Arc::clone(&self.url_label)).record(prepared.len() as f64);
 
         trace!(
             builder_url = %self.builder_url,
-            txs = batch.len(),
+            txs = prepared.len(),
             remaining = self.buffer.len(),
             "flushing batch",
         );
@@ -297,29 +350,45 @@ impl<R: ForwardRequest> DestinationForwarder<R> {
         // Spacing counts from the start of a send, so a slow builder does not add the full
         // interval on top of its own latency.
         self.limiter.record_send(Instant::now());
-        self.send_with_retries(batch).await;
+        self.send_prepared_with_retries(&raw_batch, &prepared).await;
     }
 
+    #[cfg(test)]
     async fn send_with_retries(&self, batch: Vec<R>) {
+        let prefer_batched = self.config.batched_insert;
+        let prepared: Vec<PreparedRequest> = batch
+            .iter()
+            .map(|request| PreparedRequest::from_request(request, prefer_batched))
+            .collect();
+        self.send_prepared_with_retries(&batch, &prepared).await;
+    }
+
+    #[cfg(test)]
+    async fn send(&self, batch: &[R]) -> Result<Vec<Result<(), ErrorObjectOwned>>, ClientError> {
+        let prefer_batched = self.config.batched_insert;
+        let prepared: Vec<PreparedRequest> = batch
+            .iter()
+            .map(|request| PreparedRequest::from_request(request, prefer_batched))
+            .collect();
+        self.send_prepared(batch, &prepared).await
+    }
+
+    async fn send_prepared_with_retries(&self, raw_batch: &[R], prepared: &[PreparedRequest]) {
         // Shutdown waits for this in-flight retry loop to finish. With the default backoff and
         // retry count, a down endpoint can add up to 700ms before the forwarder observes channel
         // closure; the service-level shutdown timeout is much larger than that.
-        // Parallel to `batch` by index, so a batch response entry maps back to the request that
-        // produced it. Collected once up front because both are read on every retry attempt.
-        let tx_hashes: Vec<Option<TxHash>> = batch.iter().map(ForwardRequest::tx_hash).collect();
-        let methods: Vec<&'static str> = batch.iter().map(ForwardRequest::method).collect();
-        let tx_count = batch.len() as u64;
+        let tx_count = prepared.len() as u64;
         let overall_start = Instant::now();
         for attempt in 0..=self.config.max_retries {
             // The first attempt is not journaled: a send that reaches the builder ends in that
             // builder's own insert event, and one that does not ends in a drop event here. Only
             // retries add information.
             if attempt > 0 {
-                for (tx_hash, method) in tx_hashes.iter().zip(&methods) {
+                for item in prepared {
                     self.emit_forward_event(
                         TransactionEventType::TxpoolBuilderForwardAttempt,
-                        *tx_hash,
-                        method,
+                        item.tx_hash,
+                        item.method,
                         Some(attempt),
                         Map::from_iter([
                             ("attempt".to_string(), json!(attempt)),
@@ -328,7 +397,7 @@ impl<R: ForwardRequest> DestinationForwarder<R> {
                     );
                 }
             }
-            let result = self.send(&batch).await;
+            let result = self.send_prepared(raw_batch, prepared).await;
 
             match result {
                 Ok(response) => {
@@ -339,7 +408,7 @@ impl<R: ForwardRequest> DestinationForwarder<R> {
                     let mut ok_count = 0u64;
                     let mut err_count = 0u64;
                     for (idx, res) in response.into_iter().enumerate() {
-                        let tx_hash = tx_hashes.get(idx).copied().flatten();
+                        let tx_hash = prepared.get(idx).and_then(|item| item.tx_hash);
                         match res {
                             // The destination journals its own verdict as
                             // `TXPOOL_VALIDATED_INSERT_ACCEPTED` or `_REJECTED` while it is the
@@ -348,13 +417,15 @@ impl<R: ForwardRequest> DestinationForwarder<R> {
                             // inclusion; the rejection metric below covers them in aggregate.
                             Ok(()) => ok_count += 1,
                             Err(e) => {
+                                let class = InsertRejectionClass::from_rpc_error(&e);
                                 debug!(
                                     builder_url = %self.builder_url,
+                                    rejection_class = %class.as_str(),
                                     error = %e,
                                     "batch item rejected",
                                 );
-                                if !is_already_imported_rejection(&e) {
-                                    self.report_failure(tx_hash);
+                                if class != InsertRejectionClass::AlreadyImported {
+                                    self.report_failure(tx_hash, class);
                                 }
                                 err_count += 1;
                             }
@@ -384,12 +455,12 @@ impl<R: ForwardRequest> DestinationForwarder<R> {
                 Err(err) => {
                     ForwarderMetrics::rpc_latency(Arc::clone(&self.url_label))
                         .record(overall_start.elapsed().as_secs_f64());
-                    for (tx_hash, method) in tx_hashes.iter().zip(&methods) {
-                        self.report_failure(*tx_hash);
+                    for item in prepared {
+                        self.report_failure(item.tx_hash, InsertRejectionClass::Transient);
                         self.emit_forward_event(
                             TransactionEventType::TxpoolBuilderForwardDropped,
-                            *tx_hash,
-                            method,
+                            item.tx_hash,
+                            item.method,
                             Some(attempt),
                             Map::from_iter([
                                 ("drop_reason".to_string(), json!("rpc_failure")),
@@ -418,33 +489,38 @@ impl<R: ForwardRequest> DestinationForwarder<R> {
         }
     }
 
-    /// Sends `batch` and returns one result per request, in order.
+    /// Sends `prepared` and returns one result per request, in order.
     ///
-    /// With `batched_insert` on, a batch made only of inserts, and no larger than
-    /// [`MAX_VALIDATED_INSERT_BATCH`], goes out as one [`INSERT_BATCH_METHOD`] call, which the
-    /// builder admits as one pool batch. Everything else goes out as a JSON-RPC batch of single
-    /// calls.
-    async fn send(&self, batch: &[R]) -> Result<Vec<Result<(), ErrorObjectOwned>>, ClientError> {
+    /// With `batched_insert` on, a batch made only of pre-serialized inserts, and no larger than
+    /// [`MAX_VALIDATED_INSERT_BATCH`], goes out as one [`INSERT_BATCH_METHOD`] call without
+    /// re-serializing its items. Everything else goes out as a JSON-RPC batch of single calls.
+    async fn send_prepared(
+        &self,
+        raw_batch: &[R],
+        prepared: &[PreparedRequest],
+    ) -> Result<Vec<Result<(), ErrorObjectOwned>>, ClientError> {
         if self.config.batched_insert
-            && batch.len() <= MAX_VALIDATED_INSERT_BATCH
-            && let Some(transactions) =
-                batch.iter().map(ForwardRequest::batched_insert).collect::<Option<Vec<_>>>()
+            && prepared.len() <= MAX_VALIDATED_INSERT_BATCH
+            && prepared.iter().all(|item| matches!(item.payload, PreparedPayload::BatchedInsert(_)))
         {
-            return self.send_insert_batch(transactions, batch.len()).await;
+            let transactions: Vec<&RawValue> = prepared
+                .iter()
+                .filter_map(|item| match &item.payload {
+                    PreparedPayload::BatchedInsert(raw) => Some(raw.as_ref()),
+                    _ => None,
+                })
+                .collect();
+            return self.send_insert_batch(&transactions, prepared.len()).await;
         }
-        let response = self.send_batch(batch).await?;
+        let response = self.send_batch(raw_batch, prepared).await?;
         Ok(response.into_iter().map(|result| result.map_err(ErrorObject::into_owned)).collect())
     }
 
     async fn send_insert_batch(
         &self,
-        transactions: Vec<Result<Box<RawValue>, serde_json::Error>>,
+        transactions: &[&RawValue],
         expected: usize,
     ) -> Result<Vec<Result<(), ErrorObjectOwned>>, ClientError> {
-        let transactions = transactions
-            .into_iter()
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(ClientError::ParseError)?;
         let mut params = ArrayParams::new();
         params.insert(transactions).map_err(ClientError::ParseError)?;
         // Each entry is `null` or the error `base_insertValidatedTransaction` would have returned.
@@ -468,14 +544,21 @@ impl<R: ForwardRequest> DestinationForwarder<R> {
             .collect()
     }
 
-    async fn send_batch(&self, batch: &[R]) -> Result<BatchResponse<'_, ()>, ClientError> {
+    async fn send_batch(
+        &self,
+        raw_batch: &[R],
+        prepared: &[PreparedRequest],
+    ) -> Result<BatchResponse<'_, ()>, ClientError> {
         let mut request = BatchRequestBuilder::new();
-        for item in batch {
-            // A payload that will not serialize fails the whole batch rather than panicking the
-            // task. `ParseError` is classified non-retryable below, which is correct: re-encoding
-            // the same value fails identically, so retrying would only delay the drop.
-            let params = item.params().map_err(ClientError::ParseError)?;
-            request.insert(item.method(), params).expect("valid method name");
+        for (raw, item) in raw_batch.iter().zip(prepared) {
+            let params = match &item.payload {
+                PreparedPayload::SingleCall(params) => params.clone(),
+                PreparedPayload::BatchedInsert(_) => {
+                    raw.params().map_err(ClientError::ParseError)?
+                }
+                PreparedPayload::SerializeError => raw.params().map_err(ClientError::ParseError)?,
+            };
+            request.insert(item.method, params).expect("valid method name");
         }
         self.client.batch_request(request).await
     }
@@ -1086,7 +1169,9 @@ mod tests {
         (url::Url::parse(&format!("http://{address}")).unwrap(), server.start(module))
     }
 
-    fn reported(failures: &mut mpsc::Receiver<TxHash>) -> Vec<TxHash> {
+    fn reported(
+        failures: &mut mpsc::Receiver<(TxHash, InsertRejectionClass)>,
+    ) -> Vec<(TxHash, InsertRejectionClass)> {
         std::iter::from_fn(|| failures.try_recv().ok()).collect()
     }
 
@@ -1101,7 +1186,10 @@ mod tests {
 
         forwarder.send_with_retries(batch).await;
 
-        assert_eq!(reported(&mut failures), [transaction::<NoExtensions>(2).tx_hash]);
+        assert_eq!(
+            reported(&mut failures),
+            [(transaction::<NoExtensions>(2).tx_hash, InsertRejectionClass::HeadDependentInvalid)]
+        );
     }
 
     /// Every transaction in a batch dropped after its retries is reported as a failure.
@@ -1114,7 +1202,10 @@ mod tests {
         let (report, mut failures) = mpsc::channel(8);
         let forwarder = forwarder(url, receiver, config(0, 0)).with_failure_reports(report);
         let batch: Vec<_> = (0..2).map(transaction::<NoExtensions>).collect();
-        let expected: Vec<_> = batch.iter().map(|request| request.tx_hash).collect();
+        let expected: Vec<_> = batch
+            .iter()
+            .map(|request| (request.tx_hash, InsertRejectionClass::Transient))
+            .collect();
 
         forwarder.send_with_retries(batch).await;
 
