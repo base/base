@@ -980,7 +980,8 @@ pub struct BasePayloadBuilder {
     /// Whether to drop positively stale Base transactions using their
     /// captured payer and expiry predicates before execution.
     pub manifest_precheck_enabled: bool,
-    /// Hard cutoff on cumulative validity-predicate evaluation time per payload build.
+    /// Hard cutoff on cumulative validity-predicate work per payload build: evaluating predicates
+    /// and waking validity transactions after a commit.
     pub predicate_eval_hard_cutoff: Duration,
     /// Number of parked predicates that converts one state bucket to ordered wakeups.
     pub predicate_bucket_ordered_threshold: usize,
@@ -1040,7 +1041,7 @@ impl BasePayloadBuilder {
         self
     }
 
-    /// Configure the cumulative validity-predicate evaluation time limit per payload build.
+    /// Configure the cumulative validity-predicate work limit per payload build.
     pub const fn with_predicate_eval_hard_cutoff(mut self, cutoff: Duration) -> Self {
         self.predicate_eval_hard_cutoff = cutoff;
         self
