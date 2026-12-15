@@ -23,7 +23,14 @@ base_metrics::define_metrics! {
     #[describe("Connections made to the libp2p Swarm")]
     #[label(
         name = "type",
-        default = ["connected", "outgoing_error", "incoming_error", "closed", "blocked_inbound"]
+        default = [
+            "connected",
+            "outgoing_error",
+            "incoming_error",
+            "closed",
+            "blocked_inbound",
+            "blocked_outbound"
+        ]
     )]
     gossipsub_connection: gauge,
 

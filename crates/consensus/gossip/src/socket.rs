@@ -40,6 +40,9 @@ impl SocketGate {
     }
 
     /// Wake matching sockets even when they are idle or still negotiating Noise.
+    ///
+    /// Pass a canonical subnet (see [`crate::ConnectionGater::canonical_subnet`]) so mapped
+    /// `IPv6` prefixes match the `IPv4` addresses stored at socket registration.
     pub fn disconnect(&mut self, subnet: IpNet) {
         for (_, (_, close)) in self.sockets.extract_if(|_, (ip, _)| subnet.contains(&*ip)) {
             let _ = close.send(());
