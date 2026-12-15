@@ -30,7 +30,28 @@ impl RawSpanBatch {
         self.payload.encode_payload(w)
     }
 
-    /// Decodes the [`RawSpanBatch`] from a reader.]
+    /// Decodes a span field like Go's `binary.ReadUvarint`, returning the unread suffix.
+    /// Unlike `unsigned-varint`, Go accepts redundant zero groups.
+    pub fn decode_uvarint(
+        input: &[u8],
+        field: SpanDecodingError,
+    ) -> Result<(u64, &[u8]), SpanBatchError> {
+        const MAX_BYTES: usize = 10;
+        let mut value = 0u64;
+        for (i, &byte) in input.iter().take(MAX_BYTES).enumerate() {
+            // Only bit 63 remains in the tenth byte, which must also terminate the value.
+            if i == MAX_BYTES - 1 && byte > 1 {
+                break;
+            }
+            value |= u64::from(byte & 0x7f) << (7 * i);
+            if byte < 0x80 {
+                return Ok((value, &input[i + 1..]));
+            }
+        }
+        Err(SpanBatchError::Decoding(field))
+    }
+
+    /// Decodes the [`RawSpanBatch`] from a reader.
     pub fn decode(r: &mut &[u8]) -> Result<Self, SpanBatchError> {
         let prefix = SpanBatchPrefix::decode_prefix(r)?;
         let payload = SpanBatchPayload::decode_payload(r)?;
@@ -97,6 +118,35 @@ impl RawSpanBatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decode_nonminimal_span_fields() {
+        let mut encoded = vec![0x81, 0, 0x82, 0]; // timestamp 1, origin 2
+        encoded.extend([0; 40]); // parent and origin checks
+        encoded.extend([0x81, 0, 0, 0x80, 0]); // one block, origin bits, zero transactions
+        let mut input = encoded.as_slice();
+        let batch = RawSpanBatch::decode(&mut input).unwrap();
+        assert_eq!(batch.prefix.rel_timestamp, 1);
+        assert_eq!(batch.prefix.l1_origin_num, 2);
+        assert_eq!(batch.payload.block_count, 1);
+        assert_eq!(batch.payload.block_tx_counts, [0]);
+        assert!(input.is_empty());
+    }
+
+    #[test]
+    fn decode_ten_byte_uvarints() {
+        let mut encoded = [0xff; 11];
+        encoded[9] = 1;
+        let mut input = encoded.as_slice();
+        let mut prefix = SpanBatchPrefix::default();
+        prefix.decode_rel_timestamp(&mut input).unwrap();
+        assert_eq!(prefix.rel_timestamp, u64::MAX);
+        assert_eq!(input, [0xff]);
+
+        encoded[9] = 0;
+        prefix.decode_rel_timestamp(&mut encoded.as_slice()).unwrap();
+        assert_eq!(prefix.rel_timestamp, u64::MAX >> 1);
+    }
 
     #[test]
     fn test_decode_encode_raw_span_batch() {

@@ -2,7 +2,7 @@
 
 use alloy_primitives::{FixedBytes, bytes};
 
-use crate::{SpanBatchError, SpanDecodingError};
+use crate::{RawSpanBatch, SpanBatchError, SpanDecodingError};
 
 /// Span Batch Prefix
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -30,8 +30,8 @@ impl SpanBatchPrefix {
 
     /// Decodes the relative timestamp from a reader.
     pub fn decode_rel_timestamp(&mut self, r: &mut &[u8]) -> Result<(), SpanBatchError> {
-        let (rel_timestamp, remaining) = unsigned_varint::decode::u64(r)
-            .map_err(|_| SpanBatchError::Decoding(SpanDecodingError::RelativeTimestamp))?;
+        let (rel_timestamp, remaining) =
+            RawSpanBatch::decode_uvarint(r, SpanDecodingError::RelativeTimestamp)?;
         *r = remaining;
         self.rel_timestamp = rel_timestamp;
         Ok(())
@@ -39,8 +39,8 @@ impl SpanBatchPrefix {
 
     /// Decodes the L1 origin number from a reader.
     pub fn decode_l1_origin_num(&mut self, r: &mut &[u8]) -> Result<(), SpanBatchError> {
-        let (l1_origin_num, remaining) = unsigned_varint::decode::u64(r)
-            .map_err(|_| SpanBatchError::Decoding(SpanDecodingError::L1OriginNumber))?;
+        let (l1_origin_num, remaining) =
+            RawSpanBatch::decode_uvarint(r, SpanDecodingError::L1OriginNumber)?;
         *r = remaining;
         self.l1_origin_num = l1_origin_num;
         Ok(())

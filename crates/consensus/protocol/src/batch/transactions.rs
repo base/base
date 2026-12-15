@@ -10,7 +10,7 @@ use alloy_rlp::{Buf, Decodable, Encodable};
 use base_common_consensus::{BaseTxEnvelope, OpTxType};
 
 use crate::{
-    SpanBatchBits, SpanBatchElement, SpanBatchError, SpanBatchTransactionData,
+    RawSpanBatch, SpanBatchBits, SpanBatchElement, SpanBatchError, SpanBatchTransactionData,
     SpanBatchTxBaseTransactionData, SpanDecodingError, read_tx_data,
 };
 
@@ -194,8 +194,7 @@ impl SpanBatchTransactions {
     pub fn decode_tx_nonces(&mut self, r: &mut &[u8]) -> Result<(), SpanBatchError> {
         let mut nonces = Vec::with_capacity(self.total_block_tx_count as usize);
         for _ in 0..self.total_block_tx_count {
-            let (nonce, remaining) = unsigned_varint::decode::u64(r)
-                .map_err(|_| SpanBatchError::Decoding(SpanDecodingError::TxNonces))?;
+            let (nonce, remaining) = RawSpanBatch::decode_uvarint(r, SpanDecodingError::TxNonces)?;
             nonces.push(nonce);
             *r = remaining;
         }
@@ -207,8 +206,7 @@ impl SpanBatchTransactions {
     pub fn decode_tx_gases(&mut self, r: &mut &[u8]) -> Result<(), SpanBatchError> {
         let mut gases = Vec::with_capacity(self.total_block_tx_count as usize);
         for _ in 0..self.total_block_tx_count {
-            let (gas, remaining) = unsigned_varint::decode::u64(r)
-                .map_err(|_| SpanBatchError::Decoding(SpanDecodingError::TxNonces))?;
+            let (gas, remaining) = RawSpanBatch::decode_uvarint(r, SpanDecodingError::TxGases)?;
             gases.push(gas);
             *r = remaining;
         }
@@ -273,8 +271,7 @@ impl SpanBatchTransactions {
 
     /// Decode a single uvarint-prefixed Base transaction auth proof from a reader.
     fn decode_base_tx_proof(r: &mut &[u8]) -> Result<Bytes, SpanBatchError> {
-        let (n, remaining) = unsigned_varint::decode::u64(r)
-            .map_err(|_| SpanBatchError::Decoding(SpanDecodingError::InvalidAuthData))?;
+        let (n, remaining) = RawSpanBatch::decode_uvarint(r, SpanDecodingError::InvalidAuthData)?;
         *r = remaining;
         if n > SpanBatchTxBaseTransactionData::MAX_AUTH_PROOF_BYTES {
             return Err(SpanBatchError::TooBigSpanBatchSize);
@@ -479,6 +476,50 @@ mod tests {
     use super::*;
 
     const BASE_TX_CHAIN_ID: u64 = 8453;
+
+    #[test]
+    fn decode_nonminimal_transaction_uvarints() {
+        let mut txs = SpanBatchTransactions {
+            total_block_tx_count: 1,
+            tx_types: vec![OpTxType::Base],
+            ..Default::default()
+        };
+        let mut input: &[u8] = &[0x81, 0, 0x82, 0, 0x81, 0, 0xab, 0x80, 0, 0xcd];
+        txs.decode_tx_nonces(&mut input).unwrap();
+        txs.decode_tx_gases(&mut input).unwrap();
+        txs.decode_base_tx_auth_data(&mut input).unwrap();
+        assert_eq!(txs.tx_nonces, [1]);
+        assert_eq!(txs.tx_gases, [2]);
+        assert_eq!(txs.base_tx_auth_data, [(Bytes::from_static(&[0xab]), Bytes::new())]);
+        assert_eq!(input, [0xcd]);
+    }
+
+    #[test]
+    fn invalid_transaction_uvarints_report_the_failed_field() {
+        let mut txs = SpanBatchTransactions {
+            total_block_tx_count: 1,
+            tx_types: vec![OpTxType::Base],
+            ..Default::default()
+        };
+        let mut overflow = [0x80; 10];
+        overflow[9] = 2;
+        let mut overlong = [0x80; 11];
+        overlong[10] = 0;
+        for input in [&[0x80][..], &overflow, &overlong] {
+            assert_eq!(
+                txs.decode_tx_nonces(&mut &input[..]),
+                Err(SpanBatchError::Decoding(SpanDecodingError::TxNonces))
+            );
+            assert_eq!(
+                txs.decode_tx_gases(&mut &input[..]),
+                Err(SpanBatchError::Decoding(SpanDecodingError::TxGases))
+            );
+            assert_eq!(
+                txs.decode_base_tx_auth_data(&mut &input[..]),
+                Err(SpanBatchError::Decoding(SpanDecodingError::InvalidAuthData))
+            );
+        }
+    }
 
     /// Regression: truncated input to `decode_tx_sigs` must return an error, not panic.
     /// A dishonest batcher can craft a span batch with fewer bytes than the declared tx count

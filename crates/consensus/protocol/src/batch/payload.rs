@@ -5,7 +5,8 @@ use alloc::vec::Vec;
 use alloy_primitives::bytes;
 
 use crate::{
-    SpanBatchBits, SpanBatchElement, SpanBatchError, SpanBatchTransactions, SpanDecodingError,
+    RawSpanBatch, SpanBatchBits, SpanBatchElement, SpanBatchError, SpanBatchTransactions,
+    SpanDecodingError,
 };
 
 /// Span Batch Payload
@@ -53,8 +54,8 @@ impl SpanBatchPayload {
 
     /// Decode a block count from a reader.
     pub fn decode_block_count(&mut self, r: &mut &[u8]) -> Result<(), SpanBatchError> {
-        let (block_count, remaining) = unsigned_varint::decode::u64(r)
-            .map_err(|_| SpanBatchError::Decoding(SpanDecodingError::BlockCount))?;
+        let (block_count, remaining) =
+            RawSpanBatch::decode_uvarint(r, SpanDecodingError::BlockCount)?;
         // The number of transactions in a single L2 block cannot be greater than
         // [SpanBatchElement::MAX_SPAN_BATCH_ELEMENTS].
         if block_count > SpanBatchElement::MAX_SPAN_BATCH_ELEMENTS {
@@ -75,8 +76,8 @@ impl SpanBatchPayload {
         let mut block_tx_counts = Vec::with_capacity(self.block_count as usize);
 
         for _ in 0..self.block_count {
-            let (block_tx_count, remaining) = unsigned_varint::decode::u64(r)
-                .map_err(|_| SpanBatchError::Decoding(SpanDecodingError::BlockTxCounts))?;
+            let (block_tx_count, remaining) =
+                RawSpanBatch::decode_uvarint(r, SpanDecodingError::BlockTxCounts)?;
 
             // The number of transactions in a single L2 block cannot be greater than
             // [SpanBatchElement::MAX_SPAN_BATCH_ELEMENTS].
