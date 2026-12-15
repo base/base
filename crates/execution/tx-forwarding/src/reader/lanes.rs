@@ -111,6 +111,11 @@ impl<T, P: Ord + Clone, K: Hash + Eq> LaneScheduler<T, P, K> {
         self.remaining == 0
     }
 
+    /// Returns `true` if `sequence` currently has an unpicked transaction in the scheduler.
+    pub(super) fn has_pending(&self, sequence: &K) -> bool {
+        self.last_of_sequence.get(sequence).is_some_and(|&index| self.entries[index].item.is_some())
+    }
+
     /// Removes and returns the best eligible transaction in `lane`, or `None` when nothing is left.
     pub(super) fn pop(&mut self, lane: Lane) -> Option<T> {
         loop {
