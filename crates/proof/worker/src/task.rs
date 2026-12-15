@@ -12,7 +12,10 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, warn};
 
-use crate::{DEFAULT_JOB_DISCOVERY_MAX_CONCURRENT_JOBS, ProofSubmitter, ProofSubmitterError};
+use crate::{
+    ClaimedProofJobMetadata, DEFAULT_JOB_DISCOVERY_MAX_CONCURRENT_JOBS, ProofSubmitter,
+    ProofSubmitterError, WorkerHeartbeat, WorkerHeartbeatConfig,
+};
 
 /// Default maximum number of in-flight proof submission tasks.
 pub const DEFAULT_MAX_PENDING_SUBMISSIONS: usize = DEFAULT_JOB_DISCOVERY_MAX_CONCURRENT_JOBS;
@@ -104,18 +107,25 @@ impl ProofTaskController {
         &self,
         submitter: &ProofSubmitter<Client>,
         request: WorkerSubmitProofRequest,
+        heartbeat: WorkerHeartbeatConfig,
     ) where
         Client: Clone + ProverWorkerProvider + 'static,
     {
         let permit = self.acquire_submission_permit().await;
-        self.spawn_submission_with_permit(submitter, request, permit).await;
+        self.spawn_submission_with_permit(submitter, request, heartbeat, permit).await;
     }
 
     /// Spawns proof submission with an already-acquired permit.
+    ///
+    /// The task renews the claim with `heartbeat` until delivery returns, so a slow delivery does
+    /// not let the lease expire and turn a valid proof into a stale-claim rejection. If heartbeats
+    /// fail terminally, delivery continues without them: the prover service decides whether the
+    /// claim is still valid when the proof arrives.
     pub async fn spawn_submission_with_permit<Client>(
         &self,
         submitter: &ProofSubmitter<Client>,
         request: WorkerSubmitProofRequest,
+        heartbeat: WorkerHeartbeatConfig,
         permit: OwnedSemaphorePermit,
     ) where
         Client: Clone + ProverWorkerProvider + 'static,
@@ -126,10 +136,35 @@ impl ProofTaskController {
 
         let mut submissions = self.submissions.lock().await;
         Self::drain_finished_submissions(&mut submissions);
-        submissions.spawn(async move {
-            let _permit = permit;
-            submitter.submit_until_delivered_or_cancelled(request, &cancel).instrument(span).await
-        });
+        submissions.spawn(
+            async move {
+                let _permit = permit;
+                let claim = ClaimedProofJobMetadata {
+                    session_id: request.session_id.clone(),
+                    lock_id: request.lock_id.clone(),
+                    worker_id: request.worker_id.clone(),
+                };
+                let delivery = submitter.submit_until_delivered_or_cancelled(request, &cancel);
+                tokio::pin!(delivery);
+                // The generation heartbeat renewed the lease within the last interval, so budget
+                // from the configured lock duration until a heartbeat response reports the expiry.
+                tokio::select! {
+                    biased;
+                    result = &mut delivery => return result,
+                    error = WorkerHeartbeat::until_failure(&submitter, &claim, heartbeat, None) => {
+                        warn!(
+                            session_id = %claim.session_id,
+                            lock_id = %claim.lock_id,
+                            worker_id = %claim.worker_id,
+                            error = %error,
+                            "proof job heartbeat stopped during proof submission"
+                        );
+                    }
+                }
+                delivery.await
+            }
+            .instrument(span),
+        );
     }
 
     fn drain_finished_submissions(

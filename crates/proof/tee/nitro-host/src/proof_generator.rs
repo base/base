@@ -185,7 +185,9 @@ where
             source,
         })?;
 
-        self.tasks.spawn_submission_with_permit(&self.submitter, submit_request, permit).await;
+        self.tasks
+            .spawn_submission_with_permit(&self.submitter, submit_request, self.heartbeat, permit)
+            .await;
 
         info!(
             session_id = %request.claim.session_id,
