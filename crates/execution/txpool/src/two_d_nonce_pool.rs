@@ -412,12 +412,16 @@ impl SidecarUsage {
         if !self.per_sender.contains_key(&sender) {
             return;
         }
-        let recorded = match self.sender_balances.get(&sender) {
-            Some((_, recorded_epoch)) if *recorded_epoch > epoch => return,
+        let recorded = self.validated_balance(sender, balance, epoch);
+        self.sender_balances.insert(sender, recorded);
+    }
+
+    fn validated_balance(&self, sender: Address, balance: U256, epoch: u64) -> (Option<U256>, u64) {
+        match self.sender_balances.get(&sender) {
+            Some(recorded) if recorded.1 > epoch => *recorded,
             Some(_) => (Some(balance), epoch),
             None => self.balance_since(sender, balance, epoch),
-        };
-        self.sender_balances.insert(sender, recorded);
+        }
     }
 
     /// `sender`'s current balance given `balance` read at epoch `epoch`: the
@@ -1460,17 +1464,21 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             .collect()
     }
 
-    /// Whether `sender`'s latest recorded balance covers `cost` for a
-    /// validation that observed balance epoch `epoch`. An unknown balance, or
-    /// one from before balance updates may have been missed, covers nothing.
-    pub(crate) fn balance_covers(&self, sender: &Address, cost: U256, epoch: u64) -> bool {
+    /// Checks the balance that would be recorded on admission, without changing
+    /// the lane or its dormant root. A gap in updates invalidates older reads.
+    pub(crate) fn balance_covers(
+        &self,
+        sender: Address,
+        cost: U256,
+        balance: U256,
+        epoch: u64,
+    ) -> bool {
         epoch >= self.usage.balances_forgotten_at
             && self
                 .usage
-                .sender_balances
-                .get(sender)
-                .and_then(|(balance, _)| *balance)
-                .is_some_and(|balance| cost <= balance)
+                .validated_balance(sender, balance, epoch)
+                .0
+                .is_some_and(|available| cost <= available)
     }
 
     /// Returns the lanes holding `sender`'s transactions, from the per-sender
@@ -1580,17 +1588,19 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         transaction: ValidPoolTransaction<T>,
         state_nonce: u64,
     ) -> PoolResult<InsertOutcome<T>> {
-        self.insert_validated_at(transaction, LaneCursor::at(state_nonce))
+        self.insert_validated_at(transaction, LaneCursor::at(state_nonce), |_| Ok(()))
     }
 
     /// [`Self::insert_validated`] with the lane anchored at `cursor`, whose
     /// `next_nonce` may sit past `state_nonce` when another store holds the
     /// pending run in between. A lane transaction below `cursor.next_nonce`
-    /// is rejected as already executed.
+    /// is rejected as already executed. Run `before_place` after lane checks
+    /// so duplicate, capacity and price errors retain precedence.
     pub(crate) fn insert_validated_at(
         &mut self,
         transaction: ValidPoolTransaction<T>,
         cursor: LaneCursor,
+        before_place: impl FnOnce(&Self) -> PoolResult<()>,
     ) -> PoolResult<InsertOutcome<T>> {
         let hash = *transaction.hash();
         if self.contains(&hash) {
@@ -1607,6 +1617,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             } else {
                 None
             };
+            before_place(self)?;
             return Ok(self.place_nonce_free(replay_id, transaction, replaced));
         }
 
@@ -1645,6 +1656,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
                 }
             })
             .transpose()?;
+        before_place(self)?;
         Ok(self.place_in_lane(lane_id, transaction, cursor, replaced))
     }
 
@@ -4305,7 +4317,7 @@ mod tests {
         let cursor = LaneCursor { state_nonce: 0, next_nonce: 2, run_bid };
 
         let behind = valid_pool_transaction(signed_1559(&signer, 1, 1_000));
-        let error = pool.insert_validated_at(behind, cursor).unwrap_err();
+        let error = pool.insert_validated_at(behind, cursor, |_| Ok(())).unwrap_err();
         assert!(
             matches!(
                 error.kind,
@@ -4319,7 +4331,7 @@ mod tests {
 
         let head = valid_pool_transaction(signed_1559(&signer, 2, 1_000));
         let head_hash = *head.hash();
-        let outcome = pool.insert_validated_at(head, cursor).unwrap();
+        let outcome = pool.insert_validated_at(head, cursor, |_| Ok(())).unwrap();
         assert!(matches!(outcome.outcome.state, AddedTransactionState::Pending));
         assert_eq!(pool.lane_cursor(&lane), Some(cursor));
         assert_eq!(*pool.lanes_ahead_of_state(), HashMap::from_iter([(lane, 0)]));
@@ -4342,8 +4354,8 @@ mod tests {
         let [second, third] =
             [2, 3].map(|nonce| valid_pool_transaction(signed_1559(&signer, nonce, 1_000)));
         let (second_hash, third_hash) = (*second.hash(), *third.hash());
-        pool.insert_validated_at(second, ahead).unwrap();
-        pool.insert_validated_at(third, ahead).unwrap();
+        pool.insert_validated_at(second, ahead, |_| Ok(())).unwrap();
+        pool.insert_validated_at(third, ahead, |_| Ok(())).unwrap();
 
         // The run in front was mined up to the cursor: the lane no longer depends on it.
         pool.set_lane_cursor(lane, LaneCursor::at(2));

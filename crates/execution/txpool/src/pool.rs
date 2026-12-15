@@ -1425,7 +1425,27 @@ where
                 // excludes later insertions if stamping and insertion are atomic.
                 validated.timestamp = Instant::now();
                 let mut listeners = lane_store.listeners.write();
-                let mut outcome = match pool.insert_validated_at(validated, cursor) {
+                // Classification changes are serialized by the admission lock.
+                // A stale classification still follows the existing rollback and
+                // listener path and takes precedence over the balance check.
+                let current = generation.is_none_or(|generation| {
+                    generation == self.validator().validator().limit_class_generation()
+                });
+                // Replacing a dormant root drops its wake registration, which
+                // rolling back the lane contents alone cannot restore.
+                let mut outcome = match pool.insert_validated_at(validated, cursor, |pool| {
+                    if current
+                        && validity_cost.is_some_and(|cost| {
+                            !pool.balance_covers(sender, cost, balance, balance_epoch)
+                        })
+                    {
+                        return Err(PoolError::other(
+                            hash,
+                            "sender balance may have changed during validation",
+                        ));
+                    }
+                    Ok(())
+                }) {
                     Ok(outcome) => outcome,
                     Err(PoolError {
                         hash,
@@ -1448,9 +1468,6 @@ where
                     guard.release(transaction.hash());
                 }
                 listeners.on_discarded(&outcome.anchor.discarded);
-                let current = generation.is_none_or(|generation| {
-                    generation == self.validator().validator().limit_class_generation()
-                });
                 let replaced_hash = outcome
                     .replaced
                     .as_ref()
@@ -1462,13 +1479,6 @@ where
                 let tracked_replaced = replaced_hash.filter(|replaced| guard.contains(replaced));
                 let rejection = if !current {
                     Some(Self::stale_classification_error(hash))
-                } else if validity_cost
-                    .is_some_and(|cost| !pool.balance_covers(&sender, cost, balance_epoch))
-                {
-                    Some(PoolError::other(
-                        hash,
-                        "sender balance may have changed during validation",
-                    ))
                 } else if let (Some(replaced), Some(admission)) = (tracked_replaced, &admission) {
                     guard
                         .check_replacement(&replaced, admission)
@@ -8498,6 +8508,59 @@ mod tests {
             let build = begin(&pool, 2);
             assert!(!offered(&pool, &build).contains(&parked));
             assert!(best_hashes(&pool).contains(&parked), "other snapshots offer it");
+        }
+
+        #[rstest]
+        #[case::unaffordable(2_000, false)]
+        #[case::underpriced(999, true)]
+        #[tokio::test]
+        async fn rejected_replacement_keeps_the_incumbent_dormant_until_its_slot_changes(
+            #[case] fee: u128,
+            #[case] underpriced: bool,
+        ) {
+            let (pool, client) = pool_dormancy_pool();
+            let signer = funded_signer(&client);
+            let incumbent = gated(signed_1559_with_fees(&signer, 0, 1_000, 1_000), slot_is_one());
+            let cost = *incumbent.cost();
+            let parked = add(&pool, incumbent).await;
+            seal(&pool, 1, &[(parked, slot_is_one())]);
+            let epoch = pool.validity.pool.read().balance_epoch();
+            let replacement = validity_1559(&signer, 0, fee);
+            let hash = *replacement.hash();
+            let validated = pool
+                .validator()
+                .validate_transaction(TransactionOrigin::External, replacement)
+                .await;
+            if underpriced {
+                // A gap also invalidates this balance read, but the price error wins.
+                pool.validity.pool.write().forget_balances();
+            } else {
+                set_balance(&pool, signer.address(), cost);
+            }
+            let error = pool
+                .add_validated_lane_transaction(
+                    PoolStore::Validity,
+                    validated,
+                    TransactionOrigin::External,
+                    epoch,
+                )
+                .unwrap_err();
+            if underpriced {
+                assert!(matches!(error.kind, PoolErrorKind::ReplacementUnderpriced));
+            } else {
+                assert!(
+                    error.to_string().contains("sender balance may have changed during validation")
+                );
+            }
+            assert_gone(&pool, hash);
+            assert_store(&pool, parked, PoolStore::Validity);
+            let build = begin(&pool, 2);
+            let mut best = snapshot(&pool, &build);
+            assert!(commit_all(&mut best).is_empty());
+            best.wake_by_state(&slot_written(OTHER_SLOT));
+            assert!(commit_all(&mut best).is_empty());
+            best.wake_by_state(&slot_written(SLOT));
+            assert_eq!(commit_all(&mut best), vec![parked]);
         }
 
         #[tokio::test]
