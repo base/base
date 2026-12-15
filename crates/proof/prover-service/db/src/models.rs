@@ -867,9 +867,12 @@ pub struct HeartbeatProofJob {
     pub worker_id: String,
     /// Lock duration in seconds. Callers must resolve the server default first.
     pub lock_duration_seconds: u32,
-    /// Maximum total claim age in seconds. The first heartbeat after the claim reaches
-    /// this age ends the claim instead of renewing it.
-    pub max_claim_age_seconds: u32,
+    /// Maximum total claim age in seconds for a TEE job. The first heartbeat after the
+    /// claim reaches this age ends the claim instead of renewing it.
+    pub max_tee_claim_age_seconds: u32,
+    /// Maximum total claim age in seconds for a ZK job, with the same effect as
+    /// [`Self::max_tee_claim_age_seconds`].
+    pub max_zk_claim_age_seconds: u32,
 }
 
 /// Parameters for abandoning the currently owned worker proof job.

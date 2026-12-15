@@ -1096,18 +1096,37 @@ async fn backdate_claim(pool: &PgPool, id: Uuid, age_seconds: i64) {
     .expect("backdate claim should succeed");
 }
 
-/// Heartbeat a claimed job under [`SHORT_MAX_CLAIM_AGE_SECONDS`].
+/// Heartbeat a claimed job under [`SHORT_MAX_CLAIM_AGE_SECONDS`] for every proof type.
 async fn heartbeat_short_claim_age(
     repo: &ProofRequestRepo,
     job: &ProofJob,
     worker_id: &str,
+) -> HeartbeatOutcome {
+    heartbeat_with_claim_ages(
+        repo,
+        job,
+        worker_id,
+        SHORT_MAX_CLAIM_AGE_SECONDS,
+        SHORT_MAX_CLAIM_AGE_SECONDS,
+    )
+    .await
+}
+
+/// Heartbeat a claimed job with separate TEE and ZK claim-age caps.
+async fn heartbeat_with_claim_ages(
+    repo: &ProofRequestRepo,
+    job: &ProofJob,
+    worker_id: &str,
+    max_tee_claim_age_seconds: u32,
+    max_zk_claim_age_seconds: u32,
 ) -> HeartbeatOutcome {
     repo.heartbeat_proof_job(HeartbeatProofJob {
         session_id: job.session_id.clone(),
         lock_id: job.lock_id.expect("claimed job has lock"),
         worker_id: worker_id.to_owned(),
         lock_duration_seconds: CLAIM_AGE_TEST_LOCK_SECONDS,
-        max_claim_age_seconds: SHORT_MAX_CLAIM_AGE_SECONDS,
+        max_tee_claim_age_seconds,
+        max_zk_claim_age_seconds,
     })
     .await
     .expect("heartbeat should not error")
@@ -1282,7 +1301,8 @@ async fn test_heartbeat_proof_job_guards_current_expired_and_reclaimed_locks() {
             lock_id: first_lock,
             worker_id: "first-worker".to_owned(),
             lock_duration_seconds: 7200,
-            max_claim_age_seconds: TEST_MAX_CLAIM_AGE_SECONDS,
+            max_tee_claim_age_seconds: TEST_MAX_CLAIM_AGE_SECONDS,
+            max_zk_claim_age_seconds: TEST_MAX_CLAIM_AGE_SECONDS,
         })
         .await
         .unwrap();
@@ -1300,7 +1320,8 @@ async fn test_heartbeat_proof_job_guards_current_expired_and_reclaimed_locks() {
             lock_id: Uuid::new_v4(),
             worker_id: "first-worker".to_owned(),
             lock_duration_seconds: 7200,
-            max_claim_age_seconds: TEST_MAX_CLAIM_AGE_SECONDS,
+            max_tee_claim_age_seconds: TEST_MAX_CLAIM_AGE_SECONDS,
+            max_zk_claim_age_seconds: TEST_MAX_CLAIM_AGE_SECONDS,
         })
         .await
         .unwrap();
@@ -1314,7 +1335,8 @@ async fn test_heartbeat_proof_job_guards_current_expired_and_reclaimed_locks() {
             lock_id: first_lock,
             worker_id: "first-worker".to_owned(),
             lock_duration_seconds: 3600,
-            max_claim_age_seconds: TEST_MAX_CLAIM_AGE_SECONDS,
+            max_tee_claim_age_seconds: TEST_MAX_CLAIM_AGE_SECONDS,
+            max_zk_claim_age_seconds: TEST_MAX_CLAIM_AGE_SECONDS,
         })
         .await
         .unwrap();
@@ -1333,7 +1355,8 @@ async fn test_heartbeat_proof_job_guards_current_expired_and_reclaimed_locks() {
             lock_id: first_lock,
             worker_id: "first-worker".to_owned(),
             lock_duration_seconds: 3600,
-            max_claim_age_seconds: TEST_MAX_CLAIM_AGE_SECONDS,
+            max_tee_claim_age_seconds: TEST_MAX_CLAIM_AGE_SECONDS,
+            max_zk_claim_age_seconds: TEST_MAX_CLAIM_AGE_SECONDS,
         })
         .await
         .unwrap();
@@ -1429,6 +1452,77 @@ async fn test_heartbeat_proof_job_ends_claim_at_max_age() {
         .await
         .unwrap();
     assert!(failed.iter().any(|job| job.id == id), "exhausted over-age job should fail");
+}
+
+#[tokio::test]
+#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+async fn test_heartbeat_proof_job_applies_claim_age_cap_by_proof_type() {
+    let pool = test_pool().await;
+    let repo = test_repo(pool.clone());
+
+    // Run once with only the TEE cap short and once with only the ZK cap short, so each
+    // job type is shown to follow its own cap and ignore the other.
+    for tee_cap_is_short in [true, false] {
+        let (tee_cap, zk_cap) = if tee_cap_is_short {
+            (SHORT_MAX_CLAIM_AGE_SECONDS, TEST_MAX_CLAIM_AGE_SECONDS)
+        } else {
+            (TEST_MAX_CLAIM_AGE_SECONDS, SHORT_MAX_CLAIM_AGE_SECONDS)
+        };
+
+        drain_claimable_tee_jobs(&repo).await;
+        drain_claimable_compressed_jobs(&repo).await;
+        let tee_id = repo.create(tee_request()).await.unwrap();
+        let zk_id = repo.create(compressed_request()).await.unwrap();
+        let tee_job = repo
+            .claim_next_proof_job(tee_claim("cap-tee-worker", 2))
+            .await
+            .unwrap()
+            .expect("TEE claim should succeed");
+        let zk_job = repo
+            .claim_next_proof_job(compressed_claim("cap-zk-worker", 2))
+            .await
+            .unwrap()
+            .expect("ZK claim should succeed");
+        assert_eq!(tee_job.id, tee_id);
+        assert_eq!(zk_job.id, zk_id);
+
+        // Both claims are past the short cap and well within the long one.
+        backdate_claim(&pool, tee_id, 2 * i64::from(SHORT_MAX_CLAIM_AGE_SECONDS)).await;
+        backdate_claim(&pool, zk_id, 2 * i64::from(SHORT_MAX_CLAIM_AGE_SECONDS)).await;
+        let (over_age, over_age_worker, within_age, within_age_worker) = if tee_cap_is_short {
+            (&tee_job, "cap-tee-worker", &zk_job, "cap-zk-worker")
+        } else {
+            (&zk_job, "cap-zk-worker", &tee_job, "cap-tee-worker")
+        };
+
+        let outcome =
+            heartbeat_with_claim_ages(&repo, within_age, within_age_worker, tee_cap, zk_cap).await;
+        assert!(
+            matches!(outcome, HeartbeatOutcome::Updated(_)),
+            "job under its own cap should renew (tee_cap_is_short = {tee_cap_is_short}), got {outcome:?}"
+        );
+
+        let outcome =
+            heartbeat_with_claim_ages(&repo, over_age, over_age_worker, tee_cap, zk_cap).await;
+        let HeartbeatOutcome::ClaimAgeExceeded(ended) = outcome else {
+            panic!(
+                "job over its own cap should end (tee_cap_is_short = {tee_cap_is_short}), got {outcome:?}"
+            );
+        };
+        let claimed_at = ended.claimed_at.expect("claim sets claimed_at");
+        assert_eq!(
+            ended.lock_expires_at,
+            Some(claimed_at + TimeDelta::seconds(SHORT_MAX_CLAIM_AGE_SECONDS.into()))
+        );
+
+        // The repeat is classified after the update matches nothing, using the same cap.
+        let outcome =
+            heartbeat_with_claim_ages(&repo, over_age, over_age_worker, tee_cap, zk_cap).await;
+        assert!(
+            matches!(outcome, HeartbeatOutcome::ClaimAgeAlreadyExceeded(_)),
+            "repeat heartbeat should report the age bound (tee_cap_is_short = {tee_cap_is_short}), got {outcome:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1858,7 +1952,8 @@ async fn test_fail_expired_proof_jobs_enforces_retry_exhaustion() {
             lock_id: second.lock_id.expect("second claim has lock"),
             worker_id: "retry-worker-b".to_owned(),
             lock_duration_seconds: 3600,
-            max_claim_age_seconds: TEST_MAX_CLAIM_AGE_SECONDS,
+            max_tee_claim_age_seconds: TEST_MAX_CLAIM_AGE_SECONDS,
+            max_zk_claim_age_seconds: TEST_MAX_CLAIM_AGE_SECONDS,
         })
         .await
         .unwrap();

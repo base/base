@@ -531,28 +531,33 @@ impl ProofRequestRepo {
 
     /// Extend the lock for the currently owned worker proof job (`heartbeat`).
     ///
-    /// A claim younger than `max_claim_age_seconds` renews to `NOW()` plus the lock
-    /// duration. The first heartbeat after the claim reaches that age ends it instead:
-    /// the lease is set to `claimed_at` plus the maximum age, which is already past, so
-    /// the job is reclaimable at once. Renewing in full until then keeps the worker's
-    /// heartbeat cadence steady; a worker that stops heartbeating still loses the job
-    /// when its ordinary lease lapses.
+    /// The maximum claim age is chosen by the job's proof type: the TEE cap for TEE jobs,
+    /// the ZK cap for every other job. A claim younger than that age renews to `NOW()`
+    /// plus the lock duration. The first heartbeat after the claim reaches that age ends
+    /// it instead: the lease is set to `claimed_at` plus the maximum age, which is already
+    /// past, so the job is reclaimable at once. Renewing in full until then keeps the
+    /// worker's heartbeat cadence steady; a worker that stops heartbeating still loses the
+    /// job when its ordinary lease lapses.
     pub async fn heartbeat_proof_job(&self, req: HeartbeatProofJob) -> Result<HeartbeatOutcome> {
         let session_id = canonical_session_id(&req.session_id)
             .map_err(|e| sqlx::Error::InvalidArgument(e.to_string()))?;
         let columns = PROOF_JOB_RETURNING_COLUMNS;
+        // The proof type is only known from the row, so the cap is picked in SQL. Claimed
+        // rows always carry `api_proof_type`, because the claim query filters on it.
+        let claim_deadline = "claimed_at + (CASE WHEN api_proof_type = $6 THEN $5 ELSE $7 END)\
+            ::double precision * INTERVAL '1 second'";
         let sql = format!(
             r#"
             UPDATE proof_requests
             SET last_heartbeat_at = CASE
-                    WHEN COALESCE(claimed_at + ($5)::double precision * INTERVAL '1 second' > NOW(), TRUE)
+                    WHEN COALESCE({claim_deadline} > NOW(), TRUE)
                     THEN NOW()
                     ELSE last_heartbeat_at
                 END,
                 lock_expires_at = CASE
-                    WHEN COALESCE(claimed_at + ($5)::double precision * INTERVAL '1 second' > NOW(), TRUE)
+                    WHEN COALESCE({claim_deadline} > NOW(), TRUE)
                     THEN NOW() + ($4)::double precision * INTERVAL '1 second'
-                    ELSE claimed_at + ($5)::double precision * INTERVAL '1 second'
+                    ELSE {claim_deadline}
                 END
             WHERE COALESCE(session_id, id::text) = $1
               AND job_status = 'CLAIMED'
@@ -560,8 +565,7 @@ impl ProofRequestRepo {
               AND worker_id = $3
               AND lock_expires_at > NOW()
             RETURNING {columns},
-                COALESCE(claimed_at + ($5)::double precision * INTERVAL '1 second' > NOW(), TRUE)
-                    AS within_claim_age
+                COALESCE({claim_deadline} > NOW(), TRUE) AS within_claim_age
             "#
         );
 
@@ -570,7 +574,9 @@ impl ProofRequestRepo {
             .bind(req.lock_id)
             .bind(&req.worker_id)
             .bind(i64::from(req.lock_duration_seconds))
-            .bind(i64::from(req.max_claim_age_seconds))
+            .bind(i64::from(req.max_tee_claim_age_seconds))
+            .bind(ApiProofType::Tee)
+            .bind(i64::from(req.max_zk_claim_age_seconds))
             .fetch_optional(&self.pool)
             .await?;
 
@@ -606,7 +612,13 @@ impl ProofRequestRepo {
             // bound: a heartbeat set it there, or the first lease was as long as the bound.
             // Any other lapsed lease was ended by a missed heartbeat.
             ClaimAuth::Expired => {
-                let max_claim_age = TimeDelta::seconds(i64::from(req.max_claim_age_seconds));
+                let max_claim_age_seconds = match job.api_proof_type {
+                    ApiProofType::Tee => req.max_tee_claim_age_seconds,
+                    ApiProofType::Compressed | ApiProofType::SnarkPlonk => {
+                        req.max_zk_claim_age_seconds
+                    }
+                };
+                let max_claim_age = TimeDelta::seconds(i64::from(max_claim_age_seconds));
                 let ended_by_age = job.claimed_at.zip(job.lock_expires_at).is_some_and(
                     |(claimed_at, expires_at)| expires_at == claimed_at + max_claim_age,
                 );

@@ -81,16 +81,26 @@ struct ServiceArgs {
     )]
     worker_max_lock_duration_seconds: u32,
 
-    /// Maximum total age of a worker claim. The first heartbeat after a claim reaches
-    /// it ends the claim, so a live worker can hold a job up to one heartbeat interval
-    /// past it. A worker that stops heartbeating loses the job when its lease lapses.
+    /// Maximum total age of a worker claim on a TEE job. The first heartbeat after a
+    /// claim reaches it ends the claim, so a live worker can hold a job up to one
+    /// heartbeat interval past it. A worker that stops heartbeating loses the job when
+    /// its lease lapses.
     #[arg(
         long,
-        env = "WORKER_MAX_CLAIM_AGE_SECONDS",
-        default_value_t = WorkerApiConfig::DEFAULT_MAX_CLAIM_AGE_SECONDS,
+        env = "WORKER_MAX_TEE_CLAIM_AGE_SECONDS",
+        default_value_t = WorkerApiConfig::DEFAULT_MAX_TEE_CLAIM_AGE_SECONDS,
         value_parser = clap::value_parser!(u32).range(1..)
     )]
-    worker_max_claim_age_seconds: u32,
+    worker_max_tee_claim_age_seconds: u32,
+
+    /// Maximum total age of a worker claim on a ZK job, enforced like the TEE cap.
+    #[arg(
+        long,
+        env = "WORKER_MAX_ZK_CLAIM_AGE_SECONDS",
+        default_value_t = WorkerApiConfig::DEFAULT_MAX_ZK_CLAIM_AGE_SECONDS,
+        value_parser = clap::value_parser!(u32).range(1..)
+    )]
+    worker_max_zk_claim_age_seconds: u32,
 
     #[arg(
         long,
@@ -174,7 +184,8 @@ impl ServiceArgs {
             worker: WorkerApiConfig::new(
                 self.worker_default_lock_duration_seconds,
                 self.worker_max_lock_duration_seconds,
-                self.worker_max_claim_age_seconds,
+                self.worker_max_tee_claim_age_seconds,
+                self.worker_max_zk_claim_age_seconds,
             ),
             worker_queue: WorkerQueueConfig {
                 reclaim_attempts: self.worker_queue_reclaim_attempts,
@@ -266,10 +277,17 @@ impl ServiceArgs {
             );
         }
 
-        if self.worker_max_lock_duration_seconds > self.worker_max_claim_age_seconds {
+        if self.worker_max_lock_duration_seconds > self.worker_max_tee_claim_age_seconds {
             eyre::bail!(
                 "WORKER_MAX_LOCK_DURATION_SECONDS must be less than or equal to \
-                 WORKER_MAX_CLAIM_AGE_SECONDS"
+                 WORKER_MAX_TEE_CLAIM_AGE_SECONDS"
+            );
+        }
+
+        if self.worker_max_lock_duration_seconds > self.worker_max_zk_claim_age_seconds {
+            eyre::bail!(
+                "WORKER_MAX_LOCK_DURATION_SECONDS must be less than or equal to \
+                 WORKER_MAX_ZK_CLAIM_AGE_SECONDS"
             );
         }
 
@@ -306,7 +324,9 @@ mod tests {
             "600",
             "--worker-max-lock-duration-seconds",
             "600",
-            "--worker-max-claim-age-seconds",
+            "--worker-max-tee-claim-age-seconds",
+            "600",
+            "--worker-max-zk-claim-age-seconds",
             "600",
         ]);
 
@@ -325,24 +345,29 @@ mod tests {
         assert!(validation_error(&args).contains("WORKER_DEFAULT_LOCK_DURATION_SECONDS"));
     }
 
+    /// Each claim-age flag paired with the env var its validation error names.
+    const CLAIM_AGE_FLAGS: [(&str, &str); 2] = [
+        ("--worker-max-tee-claim-age-seconds", "WORKER_MAX_TEE_CLAIM_AGE_SECONDS"),
+        ("--worker-max-zk-claim-age-seconds", "WORKER_MAX_ZK_CLAIM_AGE_SECONDS"),
+    ];
+
     #[test]
-    fn parse_rejects_zero_claim_age_flag() {
-        assert!(parse(&["--worker-max-claim-age-seconds", "0"]).is_err());
+    fn parse_rejects_zero_claim_age_flags() {
+        for (flag, _) in CLAIM_AGE_FLAGS {
+            assert!(parse(&[flag, "0"]).is_err(), "{flag} should reject zero");
+        }
     }
 
     #[test]
-    fn validate_config_rejects_max_lock_above_claim_age() {
-        let args = parse_valid(&[
-            "--worker-max-lock-duration-seconds",
-            "7201",
-            "--worker-max-claim-age-seconds",
-            "7200",
-        ]);
+    fn validate_config_rejects_max_lock_above_each_claim_age() {
+        for (flag, env) in CLAIM_AGE_FLAGS {
+            let args = parse_valid(&["--worker-max-lock-duration-seconds", "7201", flag, "7200"]);
 
-        assert!(validation_error(&args).contains(
-            "WORKER_MAX_LOCK_DURATION_SECONDS must be less than or equal to \
-                 WORKER_MAX_CLAIM_AGE_SECONDS"
-        ));
+            assert_eq!(
+                validation_error(&args),
+                format!("WORKER_MAX_LOCK_DURATION_SECONDS must be less than or equal to {env}")
+            );
+        }
     }
 
     #[test]

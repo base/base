@@ -65,7 +65,8 @@ impl InProcessProverService {
             worker: WorkerApiConfig::new(
                 DEFAULT_LOCK_DURATION_SECONDS,
                 MAX_LOCK_DURATION_SECONDS,
-                WorkerApiConfig::DEFAULT_MAX_CLAIM_AGE_SECONDS,
+                WorkerApiConfig::DEFAULT_MAX_TEE_CLAIM_AGE_SECONDS,
+                WorkerApiConfig::DEFAULT_MAX_ZK_CLAIM_AGE_SECONDS,
             ),
             worker_queue: WorkerQueueConfig::default(),
         };

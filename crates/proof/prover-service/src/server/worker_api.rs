@@ -175,7 +175,8 @@ impl ProverServiceServer {
                     self.config.worker,
                     lock_duration_seconds,
                 ),
-                max_claim_age_seconds: self.config.worker.max_claim_age_seconds,
+                max_tee_claim_age_seconds: self.config.worker.max_tee_claim_age_seconds,
+                max_zk_claim_age_seconds: self.config.worker.max_zk_claim_age_seconds,
             })
             .await
             .map_err(|e| internal(format!("Database error: {e}")))?;
@@ -204,7 +205,7 @@ impl ProverServiceServer {
                     worker_id = %job.worker_id.as_deref().unwrap_or("<unknown>"),
                     attempt = job.attempt,
                     claimed_at = ?job.claimed_at,
-                    max_claim_age_seconds = self.config.worker.max_claim_age_seconds,
+                    proof_type = %job.api_proof_type,
                     "worker proof job claim exceeded its maximum age"
                 );
                 metrics::record_claim_age_exceeded(&job);
