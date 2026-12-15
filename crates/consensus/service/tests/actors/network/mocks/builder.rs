@@ -115,7 +115,7 @@ impl TestNetworkBuilder {
             self.unsafe_block_signer,
             gossip_multiaddr,
             keypair,
-            LocalNode::new(local_node_key.clone(), node_addr, 0, 0),
+            LocalNode::new(local_node_key.clone(), Ipv4Addr::LOCALHOST.into(), 0, 0),
             discovery_config,
             Some(BlockSigner::Local(local_node_key.into())),
         )

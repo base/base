@@ -23,8 +23,6 @@ pub struct NetworkConfig {
     pub discovery_interval: Duration,
     /// The interval to remove peers from the discovery service.
     pub discovery_randomize: Option<Duration>,
-    /// Whether to update the ENR socket when the gossip listen address changes.
-    pub enr_update: bool,
     /// The gossip address.
     pub gossip_address: libp2p::Multiaddr,
     /// Whether gossip dials may reuse the listener port. Enabled by default for NAT traversal.
@@ -96,7 +94,6 @@ impl NetworkConfig {
             gossip_address,
             reuse_listener_port: true,
             unsafe_block_signer,
-            enr_update: true,
             keypair: Keypair::generate_secp256k1(),
             bootnodes: Default::default(),
             trusted_peers: Default::default(),

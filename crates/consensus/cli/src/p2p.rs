@@ -57,7 +57,8 @@ pub struct P2PNetworkArgs {
     pub private_key: Option<B256>,
 
     /// IP address or DNS hostname to advertise to external peers from Discv5.
-    /// Optional argument. Use the `p2p.listen.ip` if not set.
+    /// Defaults to a specific `p2p.listen.ip`. When listening on `0.0.0.0` or `::`, the ENR
+    /// omits the IP until discovery learns it from peers.
     /// Accepts either an IP address (e.g., "1.2.3.4") or a DNS hostname (e.g.,
     /// "node1.example.com"). DNS hostnames are resolved to IP addresses at startup.
     ///
@@ -66,8 +67,7 @@ pub struct P2PNetworkArgs {
     /// behind a NAT for instance).
     #[arg(long = "p2p.advertise.ip", env = "BASE_NODE_P2P_ADVERTISE_IP", value_parser = resolve_host)]
     pub advertise_ip: Option<IpAddr>,
-    /// TCP port to advertise to external peers from the discovery layer. Same as `p2p.listen.tcp`
-    /// if set to zero.
+    /// TCP port to advertise to external peers. If unset or zero, use the port gossip binds.
     #[arg(long = "p2p.advertise.tcp", env = "BASE_NODE_P2P_ADVERTISE_TCP_PORT")]
     pub advertise_tcp_port: Option<u16>,
     /// UDP port to advertise to external peers from the discovery layer.
@@ -599,10 +599,6 @@ impl P2PArgs {
         l1_rpc_timeout: Duration,
         genesis_signer: Option<alloy_primitives::Address>,
     ) -> Result<NetworkConfig, P2PConfigError> {
-        // Note: the advertised address is contained in the ENR for external peers from the
-        // discovery layer to use.
-
-        // Fallback to the listen ip if the advertise ip is not specified
         let advertise_ip = self.advertise_ip.unwrap_or(self.listen_ip);
 
         // If the advertise ip is set, we will disable the dynamic ENR updates.
@@ -688,7 +684,6 @@ impl P2PArgs {
             discovery_interval: Duration::from_secs(self.discovery_interval),
             discovery_address,
             discovery_randomize: self.discovery_randomize.map(Duration::from_secs),
-            enr_update: !static_ip,
             gossip_address,
             reuse_listener_port: true,
             keypair,
@@ -799,6 +794,7 @@ mod tests {
 
     use alloy_primitives::{Address, b256};
     use base_common_genesis::RollupConfig;
+    use base_consensus_node::NetworkBuilder;
     use base_consensus_peers::NodeRecord;
     use base_consensus_providers::L1_RPC_TIMEOUT;
     use clap::Parser;
@@ -1266,6 +1262,47 @@ mod tests {
         let err = err.to_string();
         assert!(err.contains("502"), "unexpected error: {err}");
         mock.assert_calls_async(2).await;
+    }
+
+    #[rstest]
+    #[case::wildcard_v4("0.0.0.0", None, None, None)]
+    #[case::wildcard_v6("::", None, None, None)]
+    #[case::specific("127.0.0.1", None, None, Some("127.0.0.1"))]
+    #[case::static_ip("0.0.0.0", Some("192.0.2.1"), None, Some("192.0.2.1"))]
+    #[case::port_override("0.0.0.0", None, Some(9333), None)]
+    #[tokio::test]
+    async fn test_gossip_start_preserves_enr_address(
+        #[case] listen: IpAddr,
+        #[case] advertise: Option<&str>,
+        #[case] tcp: Option<u16>,
+        #[case] expected_ip: Option<&str>,
+    ) {
+        let mut args = P2PArgs::default();
+        args.network.listen_ip = listen;
+        args.network.listen_tcp_port = 0;
+        args.network.listen_udp_port = 0;
+        args.network.advertise_ip = advertise.map(|ip| ip.parse().unwrap());
+        args.network.advertise_tcp_port = tcp;
+        args.network.advertise_udp_port = Some(9444);
+        args.network.disable_bootstore = true;
+        let rollup = RollupConfig { block_time: 2, ..Default::default() };
+        let config =
+            args.config(&rollup, 8453, None, L1_RPC_TIMEOUT, Some(Address::ZERO)).await.unwrap();
+        assert_eq!(config.discovery_config.enr_update, advertise.is_none());
+        let driver = NetworkBuilder::from(config).build().unwrap();
+        let record = driver.discovery.disc.external_enr();
+        let handler =
+            tokio::time::timeout(Duration::from_secs(5), driver.start()).await.unwrap().unwrap();
+        let Some(Protocol::Tcp(bound)) = handler.gossip.addr.iter().last() else {
+            panic!("expected a TCP listener");
+        };
+        let enr = record.read();
+        let ip = enr.ip4().map(IpAddr::V4).or_else(|| enr.ip6().map(IpAddr::V6));
+        assert_eq!(ip, expected_ip.map(|ip| ip.parse().unwrap()));
+        let (actual_tcp, udp) =
+            if listen.is_ipv4() { (enr.tcp4(), enr.udp4()) } else { (enr.tcp6(), enr.udp6()) };
+        assert_eq!(actual_tcp, Some(tcp.unwrap_or(bound)));
+        assert_eq!(udp, Some(9444));
     }
 
     #[rstest]

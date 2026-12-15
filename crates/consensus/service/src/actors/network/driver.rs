@@ -1,5 +1,3 @@
-use std::net::{IpAddr, SocketAddr};
-
 use alloy_primitives::Address;
 use base_consensus_disc::Discv5Driver;
 use base_consensus_gossip::{
@@ -21,11 +19,6 @@ pub struct NetworkDriver {
     pub gossip: GossipDriver<ConnectionGater>,
     /// The discovery driver.
     pub discovery: Discv5Driver,
-    /// Whether to update the ENR socket after the libp2p Swarm is started.
-    /// This is set to true by default.
-    /// This may be set to false if the node is configured to use a static advertised address (when
-    /// used with a nat for example).
-    pub enr_update: bool,
     /// The unsafe block signer sender.
     pub unsafe_block_signer_sender: watch::Sender<Address>,
     /// A block signer. This is optional and should be set if the node is configured to sign blocks
@@ -44,6 +37,9 @@ pub enum NetworkDriverError {
     /// An error occurred parsing the gossip listen address.
     #[error("error parsing gossip listen address: {0}")]
     InvalidGossipListenAddr(Multiaddr),
+    /// The bound TCP port could not be recorded in the local ENR.
+    #[error("failed to advertise gossip TCP port: {0}")]
+    AdvertiseTcpPort(#[from] discv5::enr::Error),
 }
 
 impl NetworkDriver {
@@ -52,19 +48,15 @@ impl NetworkDriver {
         // Start the libp2p Swarm
         let gossip_listen_addr = self.gossip.start().await?;
 
-        if self.enr_update {
-            // Update the local ENR socket to the gossip listen address.
-            // Parse the multiaddr to a socket address.
-            let ip_address = gossip_listen_addr
-                .iter()
-                .find_map(|p| match p {
-                    Protocol::Ip4(ip) => Some(IpAddr::V4(ip)),
-                    Protocol::Ip6(ip) => Some(IpAddr::V6(ip)),
-                    _ => None,
-                })
-                .ok_or_else(|| {
-                    NetworkDriverError::InvalidGossipListenAddr(gossip_listen_addr.clone())
-                })?;
+        // On wildcard binds the first NewListenAddr names an arbitrary interface.
+        // Only the ephemeral TCP port is shared by all interfaces.
+        let enr = self.discovery.disc.local_enr();
+        let port_key = match (enr.tcp4(), enr.tcp6()) {
+            (Some(0), _) => Some("tcp"),
+            (_, Some(0)) => Some("tcp6"),
+            _ => None,
+        };
+        if let Some(key) = port_key {
             let port = gossip_listen_addr
                 .iter()
                 .find_map(|p| match p {
@@ -75,7 +67,7 @@ impl NetworkDriver {
                     NetworkDriverError::InvalidGossipListenAddr(gossip_listen_addr.clone())
                 })?;
 
-            self.discovery.disc.update_local_enr_socket(SocketAddr::new(ip_address, port), true);
+            self.discovery.disc.enr_insert(key, &port)?;
         }
 
         // Start the discovery service.

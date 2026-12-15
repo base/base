@@ -15,7 +15,7 @@ pub struct LocalNode {
     /// The keypair to use for the local node. Should match the keypair used by the
     /// gossip service.
     pub signing_key: k256::ecdsa::SigningKey,
-    /// The IP address to advertise.
+    /// The IP address to advertise. An unspecified address selects only the port family.
     pub ip: IpAddr,
     /// The TCP port to advertise.
     pub tcp_port: u16,
@@ -58,12 +58,15 @@ impl LocalNode {
 
         let mut enr_builder = Enr::builder();
         enr_builder.add_value_rlp(BaseEnr::OPSTACK_ENR_KEY, base_enr_data.into());
+        if !self.ip.is_unspecified() {
+            enr_builder.ip(self.ip);
+        }
         match self.ip {
-            IpAddr::V4(addr) => {
-                enr_builder.ip4(addr).tcp4(self.tcp_port).udp4(self.udp_port);
+            IpAddr::V4(_) => {
+                enr_builder.tcp4(self.tcp_port).udp4(self.udp_port);
             }
-            IpAddr::V6(addr) => {
-                enr_builder.ip6(addr).tcp6(self.tcp_port).udp6(self.udp_port);
+            IpAddr::V6(_) => {
+                enr_builder.tcp6(self.tcp_port).udp6(self.udp_port);
             }
         }
 
