@@ -82,7 +82,14 @@ impl SafeHeadListener for FakeSafeDB {
     async fn safe_head_reset(&self, reset_safe_head: L2BlockInfo) -> Result<(), SafeDBError> {
         let mut state = self.state.lock().await;
         let reset_l1 = reset_safe_head.l1_origin.number;
-        state.entries.retain(|entry| entry.l1_block.number < reset_l1);
+        // Like SafeDB, only re-anchor when there is a tail to truncate.
+        let Some(first) = state.entries.iter().position(|entry| {
+            entry.l1_block.number >= reset_l1
+                && entry.safe_head.number >= reset_safe_head.block_info.number
+        }) else {
+            return Ok(());
+        };
+        state.entries.truncate(first);
         state.entries.push(SafeHeadResponse {
             l1_block: reset_safe_head.l1_origin,
             safe_head: reset_safe_head.block_info.id(),

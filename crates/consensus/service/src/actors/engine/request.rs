@@ -78,11 +78,21 @@ impl EngineClientError {
                 rpc,
             ))) => {
                 RateLimitRetryPolicy::default().should_retry(rpc)
-                    || rpc
-                        .as_transport_err()
-                        .and_then(|err| err.as_custom())
-                        .and_then(|err| err.downcast_ref::<reqwest::Error>())
-                        .is_some_and(|err| err.is_timeout() || err.is_connect())
+                    || rpc.as_transport_err().is_some_and(|kind| {
+                        kind.is_backend_gone()
+                            || kind
+                                .as_http_error()
+                                .is_some_and(|http| matches!(http.status, 500 | 502 | 504))
+                            || kind
+                                .as_custom()
+                                .and_then(|err| err.downcast_ref::<reqwest::Error>())
+                                .is_some_and(|err| {
+                                    err.is_timeout()
+                                        || err.is_connect()
+                                        || err.is_request()
+                                        || err.is_body()
+                                })
+                    })
             }
             EngineError::EngineReset(EngineResetError::SyncStart(
                 SyncStartError::BlockNotFound(_) | SyncStartError::ForkchoiceCheckpoint(_),
@@ -304,7 +314,11 @@ mod tests {
     use super::*;
 
     #[rstest]
+    #[case(SyncStartError::RpcError(TransportErrorKind::backend_gone()))]
+    #[case(SyncStartError::RpcError(TransportErrorKind::http_error(500, String::new())))]
+    #[case(SyncStartError::RpcError(TransportErrorKind::http_error(502, String::new())))]
     #[case(SyncStartError::RpcError(TransportErrorKind::http_error(503, String::new())))]
+    #[case(SyncStartError::RpcError(TransportErrorKind::http_error(504, String::new())))]
     #[case(SyncStartError::BlockNotFound(Default::default()))]
     #[case(SyncStartError::ForkchoiceCheckpoint(ForkchoiceCheckpointError::Unavailable("offline".into())))]
     fn transient_reset_reads_are_retryable(#[case] error: SyncStartError) {
@@ -315,6 +329,8 @@ mod tests {
     }
 
     #[rstest]
+    #[case(SyncStartError::RpcError(TransportErrorKind::http_error(401, String::new())).into())]
+    #[case(SyncStartError::RpcError(TransportErrorKind::http_error(501, String::new())).into())]
     #[case(SyncStartError::RpcError(TransportErrorKind::non_retryable_str("invalid request")).into())]
     #[case(SyncStartError::TooDeepReorg { previous_unsafe_origin: 100, walked_origin: 1 }.into())]
     #[case(SyncStartError::FinalizedL1OriginNotCanonical(B256::ZERO).into())]

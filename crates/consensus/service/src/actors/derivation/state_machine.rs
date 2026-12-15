@@ -99,7 +99,9 @@ fn transition(
             }),
         },
         DerivationState::AwaitingL1Data => match update {
-            DerivationStateUpdate::L1DataReceived => Ok(DerivationState::Deriving),
+            // The engine can consolidate in-flight attributes after a reset reached EOF.
+            DerivationStateUpdate::L1DataReceived
+            | DerivationStateUpdate::NewAttributesConfirmed(_) => Ok(DerivationState::Deriving),
             DerivationStateUpdate::SignalProcessed => {
                 Ok(DerivationState::AwaitingUpdateAfterSignal)
             }
@@ -293,6 +295,7 @@ mod tests {
     #[case(AwaitingUpdateAfterSignal, SignalNeeded, AwaitingSignal)]
     // AwaitingL1Data valid transitions
     #[case(AwaitingL1Data, L1DataReceived, Deriving)]
+    #[case(AwaitingL1Data, NewAttributesConfirmed(block()), Deriving)]
     #[case(AwaitingL1Data, SignalProcessed, AwaitingUpdateAfterSignal)]
     // AwaitingSafeHeadConfirmation valid transitions
     #[case(AwaitingSafeHeadConfirmation, NewAttributesConfirmed(block()), Deriving)]
@@ -336,7 +339,6 @@ mod tests {
     #[case(AwaitingL1Data, ELSyncCompleted(block()))]
     #[case(AwaitingL1Data, MoreDataNeeded)]
     #[case(AwaitingL1Data, NewAttributesDerived(attrs()))]
-    #[case(AwaitingL1Data, NewAttributesConfirmed(block()))]
     // AwaitingSafeHeadConfirmation invalid transitions
     #[case(AwaitingSafeHeadConfirmation, ELSyncCompleted(block()))]
     #[case(AwaitingSafeHeadConfirmation, MoreDataNeeded)]
