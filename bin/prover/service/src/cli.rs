@@ -6,7 +6,7 @@ use base_cli_utils::{LogConfig, RuntimeManager, TraceArgs};
 use base_prover_service::{
     ProverServiceServer, ServerConfig, StatusPoller, WorkerApiConfig, WorkerQueueConfig,
 };
-use base_prover_service_db::{DatabaseConfig, ProofRequestRepo};
+use base_prover_service_db::{ClaimProofJob, DatabaseConfig, ProofRequestRepo};
 use base_prover_service_protocol::{ProverRequesterApiServer, ProverWorkerApiServer};
 use clap::Parser;
 use eyre::eyre;
@@ -97,6 +97,18 @@ struct ServiceArgs {
     )]
     worker_queue_reaper_batch_size: u32,
 
+    /// Base cooldown before the worker that abandoned a job may claim it again;
+    /// doubles with each attempt up to 10 minutes. Other workers can claim the
+    /// job immediately. `0` disables the cooldown.
+    #[arg(
+        long,
+        env = "WORKER_QUEUE_ABANDON_COOLDOWN_BASE_SECONDS",
+        default_value_t = WorkerQueueConfig::DEFAULT_ABANDON_COOLDOWN_BASE_SECONDS,
+        value_parser = clap::value_parser!(u32)
+            .range(0..=i64::from(ClaimProofJob::MAX_ABANDON_COOLDOWN_SECONDS))
+    )]
+    worker_queue_abandon_cooldown_base_seconds: u32,
+
     #[arg(long = "rpc-listen-addr", env = "RPC_LISTEN_ADDR", default_value = "0.0.0.0:9000")]
     requester_rpc_listen_addr: SocketAddr,
 
@@ -155,6 +167,7 @@ impl ServiceArgs {
             worker_queue: WorkerQueueConfig {
                 reclaim_attempts: self.worker_queue_reclaim_attempts,
                 reaper_batch_size: self.worker_queue_reaper_batch_size,
+                abandon_cooldown_base_seconds: self.worker_queue_abandon_cooldown_base_seconds,
             },
         };
 
@@ -243,5 +256,38 @@ impl ServiceArgs {
 
         info!("configuration validated");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<ServiceArgs, clap::Error> {
+        ServiceArgs::try_parse_from(std::iter::once("prover-service").chain(args.iter().copied()))
+    }
+
+    #[test]
+    fn abandon_cooldown_base_defaults_to_thirty_seconds() {
+        let args = parse(&[]).expect("defaults should parse");
+        assert_eq!(args.worker_queue_abandon_cooldown_base_seconds, 30);
+    }
+
+    #[test]
+    fn abandon_cooldown_base_accepts_zero_and_cap() {
+        let args = parse(&["--worker-queue-abandon-cooldown-base-seconds", "0"])
+            .expect("zero disables the cooldown");
+        assert_eq!(args.worker_queue_abandon_cooldown_base_seconds, 0);
+
+        let cap = ClaimProofJob::MAX_ABANDON_COOLDOWN_SECONDS;
+        let args = parse(&["--worker-queue-abandon-cooldown-base-seconds", &cap.to_string()])
+            .expect("the cap is a valid base");
+        assert_eq!(args.worker_queue_abandon_cooldown_base_seconds, cap);
+    }
+
+    #[test]
+    fn abandon_cooldown_base_rejects_values_above_cap() {
+        let above_cap = (ClaimProofJob::MAX_ABANDON_COOLDOWN_SECONDS + 1).to_string();
+        assert!(parse(&["--worker-queue-abandon-cooldown-base-seconds", &above_cap]).is_err());
     }
 }

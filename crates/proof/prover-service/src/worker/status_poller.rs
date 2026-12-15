@@ -13,11 +13,24 @@ pub struct WorkerQueueConfig {
     pub reclaim_attempts: u32,
     /// Maximum expired claims to fail per poll tick.
     pub reaper_batch_size: u32,
+    /// Base cooldown in seconds before the worker that abandoned a job may claim
+    /// it again; doubles with each attempt up to
+    /// [`base_prover_service_db::ClaimProofJob::MAX_ABANDON_COOLDOWN_SECONDS`]. `0` disables the cooldown.
+    pub abandon_cooldown_base_seconds: u32,
+}
+
+impl WorkerQueueConfig {
+    /// Default for [`Self::abandon_cooldown_base_seconds`].
+    pub const DEFAULT_ABANDON_COOLDOWN_BASE_SECONDS: u32 = 30;
 }
 
 impl Default for WorkerQueueConfig {
     fn default() -> Self {
-        Self { reclaim_attempts: 5, reaper_batch_size: 100 }
+        Self {
+            reclaim_attempts: 5,
+            reaper_batch_size: 100,
+            abandon_cooldown_base_seconds: Self::DEFAULT_ABANDON_COOLDOWN_BASE_SECONDS,
+        }
     }
 }
 
