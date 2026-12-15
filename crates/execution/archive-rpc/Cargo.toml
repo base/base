@@ -19,6 +19,7 @@ base-common-chains.workspace = true
 base-execution-evm.workspace = true
 base-execution-rpc.workspace = true
 base-execution-chainspec.workspace = true
+base-execution-base-tx-rpc.workspace = true
 base-exoware-archive = { workspace = true, optional = true }
 base-common-rpc-types = { workspace = true, features = ["reth"] }
 base-common-consensus = { workspace = true, features = ["std", "reth"] }
@@ -28,19 +29,27 @@ reth-db-api.workspace = true
 reth-provider.workspace = true
 reth-prune-types.workspace = true
 reth-rpc-convert.workspace = true
+reth-rpc-eth-api.workspace = true
+reth-rpc-eth-types.workspace = true
+reth-transaction-pool.workspace = true
 reth-chainspec = { workspace = true, optional = true }
 reth-storage-api = { workspace = true, features = ["db-api"] }
 reth-primitives-traits = { workspace = true, features = ["rpc-compat"] }
 
 # alloy
+alloy-serde.workspace = true
 alloy-primitives.workspace = true
 alloy-eips = { workspace = true, features = ["std"] }
 alloy-consensus = { workspace = true, features = ["std"] }
 alloy-rpc-types-eth = { workspace = true, features = ["std"] }
 
+# rpc
+jsonrpsee = { workspace = true, features = ["server", "macros"] }
+
 # misc
 lru.workspace = true
 eyre.workspace = true
+futures.workspace = true
 tracing.workspace = true
 async-trait.workspace = true
 humantime = { workspace = true, optional = true }
@@ -49,6 +58,7 @@ tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time",
 
 [dev-dependencies]
 reth-db.workspace = true
+reth-rpc.workspace = true
 tempfile.workspace = true
 reth-node-api.workspace = true
 reth-db-common.workspace = true
