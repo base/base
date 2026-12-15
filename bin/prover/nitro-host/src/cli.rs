@@ -196,7 +196,8 @@ struct WorkerArgs {
     #[arg(long, env = "PROVER_SERVICE_REQUEST_TIMEOUT_SECS", default_value_t = 60)]
     prover_service_request_timeout_secs: u64,
 
-    /// Delay after an empty or failed discovery attempt, in milliseconds.
+    /// Delay after an empty or failed discovery attempt, and before claiming again after a
+    /// claimed job fails, in milliseconds.
     #[arg(long, env = "JOB_DISCOVERY_POLL_INTERVAL_MS", default_value_t = 5_000)]
     job_discovery_poll_interval_ms: u64,
 

@@ -17,17 +17,19 @@ use base_prover_service_protocol::{
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore},
     task::{JoinError, JoinHandle, JoinSet},
-    time::{Instant, sleep_until},
+    time::{Instant, sleep, sleep_until},
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::ClaimedProofJobHandler;
 
-/// Minimum delay used by the discovery loop when no job is available or an error occurs.
+/// Minimum delay used by the discovery loop when no job is available, an error occurs, or a
+/// claimed job fails.
 pub const MIN_JOB_DISCOVERY_POLL_INTERVAL: Duration = Duration::from_millis(1);
 
-/// Default delay used by the discovery loop when no job is available or an error occurs.
+/// Default delay used by the discovery loop when no job is available, an error occurs, or a
+/// claimed job fails.
 pub const DEFAULT_JOB_DISCOVERY_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Default lock duration requested when claiming a proof job.
@@ -202,7 +204,7 @@ impl JobDiscoveryConfig {
         self.lock_duration_seconds
     }
 
-    /// Sets the delay after empty or failed discovery attempts.
+    /// Sets the delay after empty or failed discovery attempts and after failed claimed jobs.
     pub const fn with_poll_interval(mut self, poll_interval: Duration) -> Self {
         self.poll_interval = poll_interval;
         self
@@ -256,6 +258,8 @@ pub struct JobDiscovery<Client, Generator> {
     config: JobDiscoveryConfig,
     generator_permits: Arc<Semaphore>,
     claim_offset: AtomicUsize,
+    /// Cancelled when the discovery loop stops so failed-job claim backoffs end immediately.
+    claim_backoff_cancel: CancellationToken,
 }
 
 /// Outcome of one job discovery poll.
@@ -293,6 +297,7 @@ impl<Client, Generator> JobDiscovery<Client, Generator> {
             config,
             generator_permits,
             claim_offset: AtomicUsize::new(0),
+            claim_backoff_cancel: CancellationToken::new(),
         }
     }
 
@@ -355,6 +360,7 @@ where
             }
         }
 
+        self.claim_backoff_cancel.cancel();
         self.proof_generator.shutdown();
         tokio::join!(
             async {
@@ -432,6 +438,12 @@ where
     }
 
     /// Builds a proof generator task for a claimed prover-service job.
+    ///
+    /// If generation fails, the task keeps its generator permit for one poll interval before
+    /// releasing it. The prover service hands the lowest pending job to whichever worker asks
+    /// first, so without this pause a worker that keeps failing would re-claim the job it just
+    /// released ahead of idle workers waiting on their poll timers. Successful jobs release the
+    /// permit immediately, and the pause ends early when the discovery loop stops.
     pub fn proof_generator_task(
         &self,
         job: ProofJob,
@@ -440,6 +452,8 @@ where
         let session_id = job.session_id.clone();
         let proof_generator = Arc::clone(&self.proof_generator);
         let worker_kind = self.config.claim_filter.log_label();
+        let claim_backoff = self.config.normalized_poll_interval();
+        let claim_backoff_cancel = self.claim_backoff_cancel.clone();
 
         Box::pin(async move {
             // Keep this permit until generation hands off to the submitter. This prevents the
@@ -450,8 +464,15 @@ where
                     session_id = %session_id,
                     worker_kind = worker_kind,
                     error = %error,
+                    claim_backoff_ms = claim_backoff.as_millis(),
                     "proof generator task failed"
                 );
+                // Hold the permit so this slot cannot re-claim the job it just failed ahead of
+                // idle workers polling on the same interval.
+                tokio::select! {
+                    () = claim_backoff_cancel.cancelled() => {}
+                    () = sleep(claim_backoff) => {}
+                }
             }
         })
     }
@@ -498,7 +519,7 @@ mod tests {
         ZkProofRequest,
     };
     use chrono::Utc;
-    use tokio::time::timeout;
+    use tokio::{sync::mpsc, time::timeout};
 
     use super::*;
 
@@ -512,6 +533,8 @@ mod tests {
         get_next_requests: Vec<GetNextProofRequest>,
         next_job: Option<ProofJob>,
         failed_claims: Vec<ProofType>,
+        reoffer_job: bool,
+        request_times: Vec<Instant>,
     }
 
     impl MockWorkerClient {
@@ -525,8 +548,29 @@ mod tests {
                     get_next_requests: Vec::new(),
                     next_job,
                     failed_claims,
+                    reoffer_job: false,
+                    request_times: Vec::new(),
                 })),
             }
+        }
+
+        /// Hands out the same job on every matching claim, like a service whose job is released.
+        fn reoffering(job: ProofJob) -> Self {
+            let client = Self::new(Some(job));
+            client
+                .state
+                .lock()
+                .expect("mock worker state lock should not be poisoned")
+                .reoffer_job = true;
+            client
+        }
+
+        fn request_times(&self) -> Vec<Instant> {
+            self.state
+                .lock()
+                .expect("mock worker state lock should not be poisoned")
+                .request_times
+                .clone()
         }
 
         fn get_next_requests(&self) -> Vec<GetNextProofRequest> {
@@ -548,6 +592,7 @@ mod tests {
             let mut state =
                 self.state.lock().expect("mock worker state lock should not be poisoned");
             state.get_next_requests.push(request);
+            state.request_times.push(Instant::now());
 
             if state.failed_claims.contains(&proof_type) {
                 return Err(ProverServiceClientError::Timeout(format!(
@@ -556,7 +601,11 @@ mod tests {
             }
 
             let job = state.next_job.as_ref().is_some_and(|job| job_proof_type(job) == proof_type);
-            let job = if job { state.next_job.take() } else { None };
+            let job = match (job, state.reoffer_job) {
+                (false, _) => None,
+                (true, true) => state.next_job.clone(),
+                (true, false) => state.next_job.take(),
+            };
 
             Ok(GetNextProofResponse { job })
         }
@@ -601,11 +650,13 @@ mod tests {
     struct MockGenerator {
         generated: Arc<Mutex<Vec<String>>>,
         can_claim: bool,
+        fail: bool,
+        handled: Option<mpsc::UnboundedSender<Instant>>,
     }
 
     #[async_trait]
     impl ClaimedProofJobHandler for MockGenerator {
-        type Error = std::convert::Infallible;
+        type Error = std::io::Error;
 
         async fn ready_to_claim(&self, _worker_id: &str) -> bool {
             self.can_claim
@@ -616,8 +667,41 @@ mod tests {
                 .lock()
                 .expect("generated jobs lock should not be poisoned")
                 .push(job.session_id);
+            if let Some(handled) = &self.handled {
+                handled.send(Instant::now()).expect("test should receive handled job times");
+            }
+            if self.fail {
+                return Err(std::io::Error::other("simulated proof generation failure"));
+            }
             Ok(())
         }
+    }
+
+    /// Poll interval used by discovery loop tests running on paused Tokio time.
+    const TEST_POLL_INTERVAL: Duration = Duration::from_secs(10);
+
+    /// Starts a discovery loop that keeps claiming the same job and reports each handled job.
+    fn spawn_reoffering_discovery(
+        fail: bool,
+    ) -> (MockWorkerClient, mpsc::UnboundedReceiver<Instant>, CancellationToken, JoinHandle<()>)
+    {
+        let client = MockWorkerClient::reoffering(compressed_job());
+        let (handled_tx, handled_rx) = mpsc::unbounded_channel();
+        let generator = Arc::new(MockGenerator {
+            can_claim: true,
+            fail,
+            handled: Some(handled_tx),
+            ..Default::default()
+        });
+        let discovery = JobDiscovery::new(
+            client.clone(),
+            generator,
+            JobDiscoveryConfig::zk("worker-a", vec![ZkVm::Sp1], vec![ZkBackend::Cluster])
+                .with_poll_interval(TEST_POLL_INTERVAL),
+        );
+        let cancel = CancellationToken::new();
+        let handle = discovery.spawn_until_cancelled(cancel.clone());
+        (client, handled_rx, cancel, handle)
     }
 
     fn compressed_job() -> ProofJob {
@@ -838,5 +922,54 @@ mod tests {
             *generated.lock().expect("generated jobs lock should not be poisoned"),
             Vec::<String>::new()
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_job_delays_next_claim_by_one_poll_interval() {
+        let (client, mut handled, cancel, handle) = spawn_reoffering_discovery(true);
+
+        let first = handled.recv().await.expect("first claimed job should be handled");
+        let second = handled.recv().await.expect("job should be claimed again after the backoff");
+
+        assert!(second.duration_since(first) >= TEST_POLL_INTERVAL);
+        assert!(
+            client.request_times().iter().all(|requested| *requested <= first
+                || requested.duration_since(first) >= TEST_POLL_INTERVAL),
+            "no claim request should reach the service during the post-failure backoff"
+        );
+
+        cancel.cancel();
+        timeout(TEST_POLL_INTERVAL, handle).await.expect("discovery should stop").unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn successful_job_claims_next_job_without_delay() {
+        let (_client, mut handled, cancel, handle) = spawn_reoffering_discovery(false);
+
+        let first = handled.recv().await.expect("first claimed job should be handled");
+        let second = handled.recv().await.expect("next job should be claimed");
+
+        assert!(second.duration_since(first) < TEST_POLL_INTERVAL);
+
+        cancel.cancel();
+        timeout(TEST_POLL_INTERVAL, handle).await.expect("discovery should stop").unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancellation_interrupts_failed_job_backoff() {
+        let (_client, mut handled, cancel, handle) = spawn_reoffering_discovery(true);
+
+        handled.recv().await.expect("first claimed job should be handled");
+        // Advance the paused clock directly: it does not auto-advance while the loop is busy, so
+        // a sleep here would hang instead of failing if the backoff were ever removed.
+        tokio::time::advance(TEST_POLL_INTERVAL / 2).await;
+        let cancelled_at = Instant::now();
+        cancel.cancel();
+
+        timeout(TEST_POLL_INTERVAL / 4, handle)
+            .await
+            .expect("discovery should stop without waiting out the backoff")
+            .unwrap();
+        assert_eq!(Instant::now(), cancelled_at);
     }
 }
