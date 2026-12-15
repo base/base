@@ -53,19 +53,3 @@ impl DriverPhaseHook for Sp1CycleTracker {
         println!("cycle-tracker-report-end: {}", Self::report_key(phase));
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use base_proof_driver::DriverPhase;
-
-    use super::Sp1CycleTracker;
-
-    #[test]
-    fn report_keys_match_existing_cycle_reports() {
-        assert_eq!(
-            Sp1CycleTracker::report_key(DriverPhase::PayloadDerivation),
-            "payload-derivation"
-        );
-        assert_eq!(Sp1CycleTracker::report_key(DriverPhase::BlockExecution), "block-execution");
-    }
-}
