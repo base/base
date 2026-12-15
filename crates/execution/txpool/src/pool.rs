@@ -3812,6 +3812,26 @@ mod tests {
         assert_store(&pool, *underpriced.hash(), PoolStore::Protocol);
     }
 
+    /// An underpriced replacement is answered from its remembered rejection only while the
+    /// incumbent it was priced against holds the slot. When a cheaper transaction has taken the
+    /// slot instead, the resend is validated against it and admitted.
+    #[tokio::test]
+    async fn rpc_insert_admits_a_rejected_replacement_once_a_cheaper_incumbent_takes_the_slot() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let incumbent = add(&pool, validity_1559(&signer, 0, 1_000)).await;
+        let replacement = signed_1559_with_fees(&signer, 0, 1_050, 0);
+        let handler = validity_handler(&pool);
+        let first = handler.insert_validated_transaction(forwarded(&replacement, Vec::new()));
+        first.await.unwrap_err();
+
+        pool.remove_transactions(vec![incumbent]);
+        add(&pool, signed_1559_with_fees(&signer, 0, 900, 0)).await;
+        let resend = handler.insert_validated_transaction(forwarded(&replacement, Vec::new()));
+        assert_eq!(resend.await, Ok(()));
+        assert_store(&pool, *replacement.hash(), PoolStore::Protocol);
+    }
+
     /// A Base sidecar transaction's replacement slot is its nonce channel, not the protocol nonce
     /// slot, so a protocol transaction at the same nonce does not keep its remembered
     /// underpriced replacement alive once the channel incumbent leaves.

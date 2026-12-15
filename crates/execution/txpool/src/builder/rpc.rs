@@ -5,7 +5,7 @@ use std::{
 };
 
 use alloy_consensus::Transaction as _;
-use alloy_primitives::TxHash;
+use alloy_primitives::{Address, TxHash};
 use base_bundles::MeterBundleResponse;
 use base_observability_events::{
     TransactionEventProducer, TransactionEventType, transaction_event,
@@ -102,9 +102,9 @@ pub struct BuilderApiImpl<P, E = NoExtensions> {
     max_extension_items: usize,
     validity_signature_mode: ValiditySignatureMode,
     metering_cache: Option<Arc<dyn InsertMetering>>,
-    /// Recent pool rejections of extension-free transactions, with their metric label and whether
-    /// the rejection was against the transaction in the sender's nonce slot.
-    rejected: Cache<TxHash, (&'static str, ErrorObjectOwned, bool)>,
+    /// Recent pool rejections of extension-free transactions, with their metric label and, for an
+    /// underpriced replacement, the hash of the incumbent it was priced against.
+    rejected: Cache<TxHash, (&'static str, ErrorObjectOwned, Option<TxHash>)>,
     _extensions: PhantomData<E>,
 }
 
@@ -183,15 +183,16 @@ where
         let (origin, pool_tx, metering) = self.prepare_insert(tx)?;
         let (tx_hash, encoded_len) = (*pool_tx.hash(), pool_tx.encoded_length());
         if let Some(result) = self.already_pooled(tx_hash) {
-            return self.finish_insert(tx_hash, origin, encoded_len, metering, result);
+            return self.finish_insert(tx_hash, origin, None, encoded_len, metering, result);
         }
         if let Some(error) = self.recently_rejected(&pool_tx, origin) {
             return Err(error);
         }
+        let slot = Self::protocol_slot(&pool_tx);
         let start = Instant::now();
         let result = self.pool.add_transaction(origin, pool_tx).await;
         BuilderApiMetrics::insert_duration().record(start.elapsed().as_secs_f64());
-        self.finish_insert(tx_hash, origin, encoded_len, metering, result)
+        self.finish_insert(tx_hash, origin, slot, encoded_len, metering, result)
     }
 
     async fn insert_validated_transactions(
@@ -209,7 +210,7 @@ where
                     let (tx_hash, encoded_len) = (*pool_tx.hash(), pool_tx.encoded_length());
                     if let Some(result) = self.already_pooled(tx_hash) {
                         results[index] = self
-                            .finish_insert(tx_hash, origin, encoded_len, metering, result)
+                            .finish_insert(tx_hash, origin, None, encoded_len, metering, result)
                             .err();
                         continue;
                     }
@@ -217,7 +218,8 @@ where
                         results[index] = Some(error);
                         continue;
                     }
-                    admitted.push((index, tx_hash, origin, encoded_len, metering));
+                    let slot = Self::protocol_slot(&pool_tx);
+                    admitted.push((index, tx_hash, origin, slot, encoded_len, metering));
                     batch.push((origin, pool_tx));
                 }
                 Err(error) => results[index] = Some(error),
@@ -227,12 +229,12 @@ where
         let outcomes = self.pool.add_transactions_with_origins(batch).await;
         // Each transaction waited for the whole pool batch, as a single insert waits for its own.
         let elapsed = start.elapsed().as_secs_f64();
-        for ((index, tx_hash, origin, encoded_len, metering), result) in
+        for ((index, tx_hash, origin, slot, encoded_len, metering), result) in
             admitted.into_iter().zip(outcomes)
         {
             BuilderApiMetrics::insert_duration().record(elapsed);
             results[index] =
-                self.finish_insert(tx_hash, origin, encoded_len, metering, result).err();
+                self.finish_insert(tx_hash, origin, slot, encoded_len, metering, result).err();
         }
         Ok(results)
     }
@@ -260,9 +262,8 @@ where
     ///
     /// Remembered rejections are keyed by transaction hash, which does not cover extensions, so
     /// only extension-free (`External`) inserts are answered from or recorded in them. An
-    /// underpriced replacement is answered only while the sender's protocol nonce slot is still
-    /// occupied, so it is validated again as soon as the incumbent leaves the pool. Base sidecar
-    /// transactions hold a different slot, so their underpriced replacements are always validated.
+    /// underpriced replacement is answered only while the incumbent it was priced against still
+    /// holds the sender's protocol nonce slot, so it is validated again once that slot changes.
     fn recently_rejected(
         &self,
         pool_tx: &BasePooledTransaction,
@@ -271,13 +272,12 @@ where
         if origin != TransactionOrigin::External {
             return None;
         }
-        let (label, error, replacement) = self.rejected.get(pool_tx.hash())?;
-        if replacement
-            && (pool_tx.is_base_tx_sidecar_transaction()
-                || self
-                    .pool
-                    .get_transaction_by_sender_and_nonce(pool_tx.sender(), pool_tx.nonce())
-                    .is_none())
+        let (label, error, incumbent) = self.rejected.get(pool_tx.hash())?;
+        if let Some(incumbent) = incumbent
+            && self
+                .pool
+                .get_transaction_by_sender_and_nonce(pool_tx.sender(), pool_tx.nonce())
+                .is_none_or(|current| *current.hash() != incumbent)
         {
             return None;
         }
@@ -288,8 +288,15 @@ where
 
 impl<P, E> BuilderApiImpl<P, E>
 where
+    P: TransactionPool<Transaction = BasePooledTransaction>,
     E: ValidatedTransactionExtensions<BasePooledTransaction>,
 {
+    /// Returns the protocol nonce slot `tx` would replace a transaction in, or `None` for a Base
+    /// sidecar transaction, which replaces within its nonce channel or replay slot instead.
+    fn protocol_slot(tx: &BasePooledTransaction) -> Option<(Address, u64)> {
+        (!tx.is_base_tx_sidecar_transaction()).then(|| (tx.sender(), tx.nonce()))
+    }
+
     /// Rejects a `base_insertValidatedTransactions` call carrying more than
     /// [`MAX_VALIDATED_INSERT_BATCH`] transactions, before any of them is processed.
     pub fn check_batch_size(len: usize) -> RpcResult<()> {
@@ -386,6 +393,7 @@ where
         &self,
         tx_hash: TxHash,
         origin: TransactionOrigin,
+        slot: Option<(Address, u64)>,
         encoded_len: usize,
         metering: Option<MeterBundleResponse>,
         result: PoolResult<AddedTransactionOutcome>,
@@ -428,22 +436,26 @@ where
                     format!("pool rejected transaction: {e}"),
                     None::<()>,
                 );
-                // Only verdicts that hold while the transaction in its slot stays: an underpriced
-                // replacement and a fee cap below the protocol floor. Validation
-                // errors are not remembered: mempool nodes run the same validation, so a lasting
-                // disagreement with them is rare, and many such errors depend on state or the
-                // head block (funds, nonces, fork activation, gas limit, failed reads). Neither
-                // are rejections that depend on what the pool holds, such as slot limits, nor
-                // internal errors, discards, or duplicates.
+                // Only verdicts that hold while the transaction in the sender's slot stays: an
+                // underpriced replacement, remembered with that incumbent, and a fee cap below
+                // the protocol floor. Validation errors are not remembered: mempool nodes run the
+                // same validation, so a lasting disagreement with them is rare, and many such
+                // errors depend on state or the head block (funds, nonces, fork activation, gas
+                // limit, failed reads). Neither are rejections that depend on what the pool
+                // holds, such as slot limits, nor internal errors, discards, or duplicates.
+                let incumbent = match e.kind {
+                    PoolErrorKind::ReplacementUnderpriced => slot
+                        .and_then(|(sender, nonce)| {
+                            self.pool.get_transaction_by_sender_and_nonce(sender, nonce)
+                        })
+                        .map(|incumbent| Some(*incumbent.hash())),
+                    PoolErrorKind::FeeCapBelowMinimumProtocolFeeCap(_) => Some(None),
+                    _ => None,
+                };
                 if origin == TransactionOrigin::External
-                    && matches!(
-                        e.kind,
-                        PoolErrorKind::ReplacementUnderpriced
-                            | PoolErrorKind::FeeCapBelowMinimumProtocolFeeCap(_)
-                    )
+                    && let Some(incumbent) = incumbent
                 {
-                    let replacement = matches!(e.kind, PoolErrorKind::ReplacementUnderpriced);
-                    self.rejected.insert(tx_hash, (label, error.clone(), replacement));
+                    self.rejected.insert(tx_hash, (label, error.clone(), incumbent));
                 }
                 Err(error)
             }
@@ -1026,7 +1038,9 @@ mod tests {
         let hash = keccak256(&raw);
         let tx = validated_transaction(sender, raw, NoExtensions {});
         let result = Err(PoolError::new(hash, PoolErrorKind::InvalidTransaction(earlier)));
-        handler.finish_insert(hash, TransactionOrigin::External, 0, None, result).unwrap_err();
+        handler
+            .finish_insert(hash, TransactionOrigin::External, None, 0, None, result)
+            .unwrap_err();
 
         handler.insert_validated_transaction(tx.clone()).await.unwrap_err();
         handler.insert_validated_transaction(tx).await.unwrap_err();
@@ -1058,6 +1072,7 @@ mod tests {
             handler.finish_insert(
                 hash,
                 TransactionOrigin::External,
+                None,
                 0,
                 None,
                 Err(PoolError::new(hash, kind)),
