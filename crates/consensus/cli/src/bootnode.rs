@@ -111,7 +111,10 @@ impl BootnodeEnr {
     pub fn run(self, chain: ConsensusChainArgs) -> eyre::Result<()> {
         let cfg = self.l2_config.load(&chain.l2_chain_id).map_err(|e| eyre::eyre!(e))?;
         let enr = self.p2p.local_enr(cfg.l2_chain_id.id())?;
-        self.p2p.write_enr_output(&enr)?;
+        if let Some(warning) = BootnodeP2PArgs::enr_warning(&enr) {
+            eprintln!("Warning: {warning}");
+        }
+        self.p2p.write_enr_file(&enr)?;
         println!("{enr}");
         Ok(())
     }
@@ -258,20 +261,25 @@ impl BootnodeP2PArgs {
             .map_err(|e| eyre::eyre!("Failed to build bootnode ENR: {e}"))
     }
 
-    /// Warns about unreachable records before logging or printing the ENR and optionally saves it.
-    pub fn write_enr_output(&self, enr: &Enr) -> eyre::Result<()> {
-        if enr.ip4().is_none() && enr.ip6().is_none() {
-            const WARNING: &str = "Peers cannot dial this bootnode ENR because it has no IP. \
-                The --p2p.enr-output file is a startup snapshot and does not refresh. \
-                Set --p2p.advertise.ip to a concrete IP peers can reach and regenerate the ENR.";
-            if tracing::enabled!(target: "rollup_node::bootnode", tracing::Level::WARN) {
-                warn!(target: "rollup_node::bootnode", "{WARNING}");
-            } else {
-                // The offline bootnode-enr command prints only the ENR on stdout.
-                eprintln!("Warning: {WARNING}");
-            }
-        }
+    /// Returns the warning for a bootnode snapshot that peers cannot dial.
+    pub fn enr_warning(enr: &Enr) -> Option<&'static str> {
+        (enr.ip4().is_none() && enr.ip6().is_none()).then_some(
+            "Peers cannot dial this bootnode ENR because it has no IP. \
+             The --p2p.enr-output file is a startup snapshot and does not refresh. \
+             Set --p2p.advertise.ip to a concrete IP peers can reach and regenerate the ENR.",
+        )
+    }
 
+    /// Logs any startup warning through the live bootnode's configured tracing subscriber.
+    pub fn write_enr_output(&self, enr: &Enr) -> eyre::Result<()> {
+        if let Some(warning) = Self::enr_warning(enr) {
+            warn!(target: "rollup_node::bootnode", message = warning);
+        }
+        self.write_enr_file(enr)
+    }
+
+    /// Writes the snapshot to `--p2p.enr-output` when configured.
+    pub fn write_enr_file(&self, enr: &Enr) -> eyre::Result<()> {
         let Some(path) = &self.enr_output else {
             return Ok(());
         };
@@ -519,6 +527,7 @@ mod tests {
         };
         let enr = p2p.local_enr(84538453).expect("ENR should build");
 
+        assert!(BootnodeP2PArgs::enr_warning(&enr).is_some());
         p2p.write_enr_output(&enr).expect("ENR output should be written");
 
         let written = std::fs::read_to_string(output).expect("ENR output should be readable");
