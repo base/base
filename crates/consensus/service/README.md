@@ -87,6 +87,8 @@ In `Deriving` the actor calls `pipeline.step()` in a loop. On `PreparedAttribute
 
 An engine reset blocks stepping until the pipeline accepts the reset head. If EL sync is also pending, the actor enters `AwaitingSignalAndELSync` and waits for both in either order. Temporary failures retry the same head. A reset error requests a fresh head from the engine. Both paths wait 100 ms initially and double the delay up to 10 seconds until a reset succeeds, since the engine can return the same unusable head. A critical failure stops the actor.
 
+When a retry comes due, the actor processes requests already queued so a newer reset can supersede it. Later arrivals wait behind the retry. If the engine defers the fresh-head request during EL sync or reports a forkchoice reset failure, the actor retries with the same backoff. Closed request or response channels stop the actor.
+
 The `AwaitingSafeHeadConfirmation` state persists until the engine actor confirms the attributes by calling back through `QueuedEngineDerivationClient::send_new_engine_safe_head()`. That call generates a `ProcessEngineSafeHeadUpdateRequest`, which records the new safe head in the `SafeDB` (paired with the L1 block from `pending_derived_from`) and transitions back to `Deriving` to produce the next batch of attributes.
 
 The `L2Finalizer` struct tracks finalization by maintaining a `BTreeMap<u64, u64>` from L1 block number to the highest L2 block number derived in that epoch. When the L1 watcher reports a new finalized L1 block, the actor calls `L2Finalizer::try_finalize_next()`, which scans the map for all entries at or below the finalized L1 number, drains them, and returns the highest L2 block number. That number is forwarded to the engine as a `ProcessFinalizedL2BlockNumberRequest`.

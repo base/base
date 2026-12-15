@@ -20,8 +20,8 @@ use tokio_util::sync::{CancellationToken, WaitForCancellationFuture};
 
 use crate::{
     CancellableContext, DerivationActorRequest, DerivationEngineClient, DerivationState,
-    DerivationStateMachine, DerivationStateTransitionError, DerivationStateUpdate, Metrics,
-    NodeActor, ResetReason, actors::derivation::L2Finalizer,
+    DerivationStateMachine, DerivationStateTransitionError, DerivationStateUpdate,
+    EngineClientError, Metrics, NodeActor, ResetReason, actors::derivation::L2Finalizer,
 };
 
 /// The [`NodeActor`] for the derivation sub-routine.
@@ -132,12 +132,56 @@ where
         )
     }
 
-    /// A reset invalidates queued work immediately, but only a successful reset can supply
-    /// the cursor for the next step. A new engine signal supersedes any scheduled retry.
-    async fn reset_pipeline(&mut self, reset: ResetSignal) -> Result<(), DerivationError> {
+    fn schedule_reset_retry(&mut self, head: Option<ResetSignal>, error: impl std::fmt::Display) {
         const INITIAL_DELAY: Duration = Duration::from_millis(100);
         const MAX_DELAY: Duration = Duration::from_secs(10);
 
+        self.reset_delay = (self.reset_delay * 2).clamp(INITIAL_DELAY, MAX_DELAY);
+        warn!(target: "derivation", %error, delay = ?self.reset_delay, reuse_head = head.is_some(), "Scheduling pipeline reset retry");
+        self.reset_retry = Some((Instant::now() + self.reset_delay, head));
+    }
+
+    /// Process only the backlog present at expiry. A queued replacement wins, but a stream
+    /// of unrelated updates cannot keep pushing the retry behind new arrivals.
+    async fn retry_reset(&mut self, head: Option<ResetSignal>) -> Result<(), DerivationError> {
+        self.reset_retry = None;
+        for _ in 0..self.inbound_request_rx.len() {
+            if self.cancellation_token.is_cancelled() {
+                return Ok(());
+            }
+            let Ok(request) = self.inbound_request_rx.try_recv() else { break };
+            let superseded = matches!(
+                &request,
+                DerivationActorRequest::ProcessEngineSignalRequest(signal)
+                    if matches!(**signal, Signal::Reset(_))
+            );
+            self.handle_derivation_actor_request(request).await?;
+            if superseded {
+                return Ok(());
+            }
+        }
+        if self.cancellation_token.is_cancelled() {
+            return Ok(());
+        }
+        if let Some(reset) = head {
+            return self.reset_pipeline(reset).await;
+        }
+
+        match self.engine_client.reset_engine_forkchoice(ResetReason::DerivationPipeline).await {
+            Ok(()) => Ok(()),
+            Err(
+                error @ (EngineClientError::ELSyncing | EngineClientError::ResetForkchoiceError(_)),
+            ) => {
+                self.schedule_reset_retry(None, error);
+                Ok(())
+            }
+            Err(error) => Err(DerivationError::Sender(Box::new(error))),
+        }
+    }
+
+    /// A reset invalidates queued work immediately, but only a successful reset can supply
+    /// the cursor for the next step. A new engine signal supersedes any scheduled retry.
+    async fn reset_pipeline(&mut self, reset: ResetSignal) -> Result<(), DerivationError> {
         match self.pipeline.signal(reset.signal()).await {
             Ok(()) => {
                 self.reset_retry = None;
@@ -149,11 +193,8 @@ where
                 return Err(error.into());
             }
             Err(error @ (PipelineErrorKind::Temporary(_) | PipelineErrorKind::Reset(_))) => {
-                let delay = (self.reset_delay * 2).clamp(INITIAL_DELAY, MAX_DELAY);
                 let reuse_head = matches!(error, PipelineErrorKind::Temporary(_));
-                warn!(target: "derivation", %error, ?delay, reuse_head, "Scheduling pipeline reset retry");
-                self.reset_delay = delay;
-                self.reset_retry = Some((Instant::now() + delay, reuse_head.then_some(reset)));
+                self.schedule_reset_retry(reuse_head.then_some(reset), error);
                 return Ok(());
             }
         }
@@ -471,15 +512,7 @@ where
                     }
                 } => {
                     recv_timer.disarm();
-                    self.reset_retry = None;
-                    if let Some(head) = reset {
-                        self.reset_pipeline(head).await?;
-                    } else {
-                        self.engine_client
-                            .reset_engine_forkchoice(ResetReason::DerivationPipeline)
-                            .await
-                            .map_err(|e| DerivationError::Sender(Box::new(e)))?;
-                    }
+                    self.retry_reset(reset).await?;
                 }
                 req = self.inbound_request_rx.recv() => {
                     recv_timer.stop();
@@ -523,13 +556,14 @@ mod tests {
 
     use base_common_genesis::{RollupConfig, SystemConfig};
     use base_consensus_derive::{OriginProvider, PipelineResult};
-    use base_consensus_safedb::DisabledSafeDB;
     use base_protocol::L2BlockInfo;
+    use futures::poll;
     use mockall::predicate::eq;
+    use rstest::rstest;
     use tokio::{sync::oneshot, task::JoinHandle, time::advance};
 
     use super::{super::engine_client::MockDerivationEngineClient, *};
-    use crate::DerivationActorRequest::*;
+    use crate::{DerivationActorRequest::*, test_utils::FakeSafeDB};
 
     mockall::mock! {
         Pipeline {
@@ -598,7 +632,7 @@ mod tests {
             token.clone(),
             rx,
             pipeline,
-            Arc::new(DisabledSafeDB),
+            Arc::new(FakeSafeDB::new()),
             watch::channel(None).0,
         );
         (tx, token, tokio::spawn(actor.start(())))
@@ -623,11 +657,17 @@ mod tests {
             },
         );
         pipeline.expect_signal_error().with(eq(head.signal())).once().returning(|_| None);
+        pipeline
+            .expect_signal_error()
+            .with(eq(head.signal()))
+            .once()
+            .returning(|_| Some(PipelineError::Eof.temp()));
+        pipeline.expect_signal_error().with(eq(head.signal())).once().returning(|_| None);
         pipeline.expect_origin().return_const(None);
         pipeline
             .expect_step()
             .with(eq(head.l2_safe_head))
-            .once()
+            .times(2)
             .returning(|_| StepResult::StepFailed(PipelineError::Eof.temp()));
         let (tx, token, task) = start(pipeline, MockDerivationEngineClient::new());
         tx.send(ProcessEngineSignalRequest(Box::new(head.signal()))).await.unwrap();
@@ -641,20 +681,131 @@ mod tests {
             assert_eq!(state(&tx).await, DerivationState::AwaitingSignal);
             assert!(attempts.is_empty());
             advance(Duration::from_millis(1)).await;
+            // Let the due retry run before enqueueing the next state query.
+            tokio::task::yield_now().await;
         }
+        assert_eq!(state(&tx).await, DerivationState::AwaitingL1Data);
+
+        // Success clears even a capped delay, including for the same head.
+        tx.send(ProcessEngineSignalRequest(Box::new(head.signal()))).await.unwrap();
+        assert_eq!(state(&tx).await, DerivationState::AwaitingSignal);
+        advance(Duration::from_millis(99)).await;
+        assert_eq!(state(&tx).await, DerivationState::AwaitingSignal);
+        advance(Duration::from_millis(1)).await;
+        tokio::task::yield_now().await;
         assert_eq!(state(&tx).await, DerivationState::AwaitingL1Data);
         token.cancel();
         task.await.unwrap().unwrap();
     }
 
+    #[rstest]
+    #[case(PipelineError::Eof.temp())]
+    #[case(PipelineErrorKind::Reset(ResetError::L1OriginMismatch(2, 3)))]
+    #[tokio::test(start_paused = true)]
+    async fn queued_reset_supersedes_due_retry_before_stepping(#[case] error: PipelineErrorKind) {
+        let old = reset(42);
+        let new = reset(37);
+        let mut pipeline = MockPipeline::new();
+        pipeline
+            .expect_signal_error()
+            .with(eq(old.signal()))
+            .once()
+            .return_once(move |_| Some(error));
+        pipeline.expect_signal_error().with(eq(new.signal())).once().returning(|_| None);
+        pipeline.expect_origin().return_const(None);
+        pipeline
+            .expect_step()
+            .with(eq(new.l2_safe_head))
+            .once()
+            .returning(|_| StepResult::StepFailed(PipelineError::Eof.temp()));
+        let (tx, rx) = mpsc::channel(16);
+        let token = CancellationToken::new();
+        let db = Arc::new(FakeSafeDB::new());
+        let handle = db.handle();
+        let actor = DerivationActor::new(
+            MockDerivationEngineClient::new(),
+            token.clone(),
+            rx,
+            pipeline,
+            db,
+            watch::channel(None).0,
+        );
+        let mut run = actor.start(());
+        tx.try_send(ProcessEngineSignalRequest(Box::new(old.signal()))).unwrap();
+        tx.try_send(ProcessEngineSyncCompletionRequest(Box::new(old.l2_safe_head))).unwrap();
+        tx.try_send(ProcessEngineSafeHeadUpdateRequest(Box::new(old.l2_safe_head))).unwrap();
+        assert!(poll!(&mut run).is_pending());
+        assert!(handle.latest().await.is_none());
+
+        // Hold the actor unpolled until both the deadline and the replacement are ready.
+        advance(Duration::from_millis(101)).await;
+        tx.try_send(ProcessL1HeadUpdateRequest(Box::default())).unwrap();
+        tx.try_send(ProcessEngineSignalRequest(Box::new(new.signal()))).unwrap();
+        tx.try_send(ProcessEngineSafeHeadUpdateRequest(Box::new(new.l2_safe_head))).unwrap();
+        assert!(poll!(&mut run).is_pending());
+        assert_eq!(handle.latest().await.unwrap().safe_head, new.l2_safe_head.block_info.id());
+        token.cancel();
+        run.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn requests_arriving_during_backlog_processing_do_not_starve_retry() {
+        let (tx, rx) = mpsc::channel(1);
+        let token = CancellationToken::new();
+        let (reply, observed) = oneshot::channel();
+        let refill = tx.clone();
+        let mut pipeline = MockPipeline::new();
+        let signal = reset(42).signal();
+        pipeline
+            .expect_signal_error()
+            .with(eq(signal))
+            .once()
+            .returning(|_| Some(PipelineError::Eof.temp()));
+        pipeline.expect_signal_error().with(eq(Signal::FlushChannel)).once().return_once(
+            move |_| {
+                refill.try_send(CurrentStateRequest(reply)).unwrap();
+                None
+            },
+        );
+        pipeline.expect_signal_error().with(eq(signal)).once().returning(|_| None);
+        pipeline.expect_origin().return_const(None);
+        let actor = DerivationActor::new(
+            MockDerivationEngineClient::new(),
+            token.clone(),
+            rx,
+            pipeline,
+            Arc::new(FakeSafeDB::new()),
+            watch::channel(None).0,
+        );
+        let mut run = actor.start(());
+        tx.try_send(ProcessEngineSignalRequest(Box::new(signal))).unwrap();
+        assert!(poll!(&mut run).is_pending());
+        advance(Duration::from_millis(101)).await;
+        tx.try_send(ProcessEngineSignalRequest(Box::new(Signal::FlushChannel))).unwrap();
+        assert!(poll!(&mut run).is_pending());
+        assert_eq!(observed.await.unwrap(), DerivationState::AwaitingELSyncCompletion);
+        token.cancel();
+        run.await.unwrap();
+    }
+
     #[tokio::test(start_paused = true)]
     async fn reset_error_waits_for_fresh_engine_head() {
         let mut engine = MockDerivationEngineClient::new();
+        let (requested, mut requests) = mpsc::unbounded_channel();
+        let mut responses = [
+            Err(EngineClientError::ELSyncing),
+            Err(EngineClientError::ResetForkchoiceError("EL unavailable".into())),
+            Ok(()),
+        ]
+        .into_iter();
         engine
             .expect_reset_engine_forkchoice()
             .with(eq(ResetReason::DerivationPipeline))
-            .once()
-            .returning(|_| Ok(()));
+            .times(3)
+            .returning(move |_| {
+                requested.send(()).unwrap();
+                responses.next().unwrap()
+            });
         let mut pipeline = MockPipeline::new();
         pipeline
             .expect_step()
@@ -680,7 +831,16 @@ mod tests {
         tx.send(ProcessEngineSignalRequest(Box::new(Signal::FlushChannel))).await.unwrap();
         tx.send(ProcessL1HeadUpdateRequest(Box::default())).await.unwrap();
         assert_eq!(state(&tx).await, DerivationState::AwaitingSignal);
+        for delay in [100, 200, 400] {
+            advance(Duration::from_millis(delay - 1)).await;
+            assert_eq!(state(&tx).await, DerivationState::AwaitingSignal);
+            assert!(requests.is_empty());
+            advance(Duration::from_millis(1)).await;
+            tokio::task::yield_now().await;
+            requests.try_recv().unwrap();
+        }
         advance(Duration::from_secs(30)).await;
+        assert_eq!(state(&tx).await, DerivationState::AwaitingSignal);
         tx.send(ProcessEngineSignalRequest(Box::new(reset(37).signal()))).await.unwrap();
         tx.send(ProcessEngineSafeHeadUpdateRequest(Box::new(reset(37).l2_safe_head)))
             .await
@@ -721,8 +881,13 @@ mod tests {
         task.await.unwrap().unwrap();
     }
 
+    #[rstest]
+    #[case(PipelineError::Eof.temp())]
+    #[case(PipelineErrorKind::Reset(ResetError::L1OriginMismatch(2, 3)))]
     #[tokio::test(start_paused = true)]
-    async fn newer_engine_head_supersedes_scheduled_derivation_reset() {
+    async fn newer_engine_head_supersedes_scheduled_derivation_reset(
+        #[case] error: PipelineErrorKind,
+    ) {
         let mut engine = MockDerivationEngineClient::new();
         engine.expect_reset_engine_forkchoice().once().returning(|_| Ok(()));
         let mut pipeline = MockPipeline::new();
@@ -733,7 +898,7 @@ mod tests {
             .expect_signal_error()
             .with(eq(reset(42).signal()))
             .once()
-            .returning(|_| Some(PipelineError::Eof.temp()));
+            .return_once(move |_| Some(error));
         pipeline.expect_signal_error().with(eq(reset(37).signal())).once().returning(|_| None);
         pipeline.expect_origin().return_const(None);
         pipeline
@@ -752,6 +917,39 @@ mod tests {
         assert_eq!(state(&tx).await, DerivationState::AwaitingL1Data);
         token.cancel();
         task.await.unwrap().unwrap();
+    }
+
+    #[rstest]
+    #[case(PipelineError::Eof.temp())]
+    #[case(PipelineErrorKind::Reset(ResetError::L1OriginMismatch(2, 3)))]
+    #[tokio::test(start_paused = true)]
+    async fn cancellation_stops_pending_reset(#[case] error: PipelineErrorKind) {
+        let mut pipeline = MockPipeline::new();
+        pipeline.expect_signal_error().once().return_once(move |_| Some(error));
+        let (tx, token, task) = start(pipeline, MockDerivationEngineClient::new());
+        tx.send(ProcessEngineSignalRequest(Box::new(reset(42).signal()))).await.unwrap();
+        assert_eq!(state(&tx).await, DerivationState::AwaitingSignalAndELSync);
+        token.cancel();
+        advance(Duration::from_secs(1)).await;
+        task.await.unwrap().unwrap();
+    }
+
+    #[rstest]
+    #[case(EngineClientError::RequestError("closed".into()))]
+    #[case(EngineClientError::ResponseError("closed".into()))]
+    #[tokio::test(start_paused = true)]
+    async fn closed_engine_channels_stop_reset_retries(#[case] error: EngineClientError) {
+        let mut engine = MockDerivationEngineClient::new();
+        engine.expect_reset_engine_forkchoice().once().return_once(move |_| Err(error));
+        let mut pipeline = MockPipeline::new();
+        pipeline
+            .expect_signal_error()
+            .once()
+            .returning(|_| Some(PipelineErrorKind::Reset(ResetError::L1OriginMismatch(2, 3))));
+        let (tx, _token, task) = start(pipeline, engine);
+        tx.send(ProcessEngineSignalRequest(Box::new(reset(42).signal()))).await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap();
+        assert!(matches!(result, Err(DerivationError::Sender(_))));
     }
 
     #[tokio::test]

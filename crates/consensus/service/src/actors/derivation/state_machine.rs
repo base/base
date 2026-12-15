@@ -283,6 +283,8 @@ mod tests {
     #[case(AwaitingELSyncCompletion, SignalProcessed, AwaitingELSyncCompletion)]
     #[case(AwaitingELSyncCompletion, L1DataReceived, AwaitingELSyncCompletion)]
     #[case(AwaitingELSyncCompletion, SignalNeeded, AwaitingSignalAndELSync)]
+    #[case(AwaitingSignalAndELSync, SignalNeeded, AwaitingSignalAndELSync)]
+    #[case(AwaitingSignalAndELSync, L1DataReceived, AwaitingSignalAndELSync)]
     #[case(AwaitingSignalAndELSync, SignalProcessed, AwaitingELSyncCompletion)]
     #[case(AwaitingSignalAndELSync, ELSyncCompleted(block()), AwaitingSignal)]
     #[case(AwaitingL1Data, SignalNeeded, AwaitingSignal)]
@@ -327,6 +329,9 @@ mod tests {
     // AwaitingELSyncCompletion invalid transitions
     #[case(AwaitingELSyncCompletion, MoreDataNeeded)]
     #[case(AwaitingELSyncCompletion, NewAttributesDerived(attrs()))]
+    #[case(AwaitingSignalAndELSync, MoreDataNeeded)]
+    #[case(AwaitingSignalAndELSync, NewAttributesDerived(attrs()))]
+    #[case(AwaitingSignalAndELSync, NewAttributesConfirmed(block()))]
     // AwaitingL1Data invalid transitions
     #[case(AwaitingL1Data, ELSyncCompleted(block()))]
     #[case(AwaitingL1Data, MoreDataNeeded)]
@@ -370,6 +375,17 @@ mod tests {
         let machine = DerivationStateMachine::new();
         assert_eq!(machine.current_state(), AwaitingELSyncCompletion);
         assert_eq!(machine.last_confirmed_safe_head(), L2BlockInfo::default());
+    }
+
+    #[test]
+    fn sync_completion_does_not_adopt_a_pending_reset_head() {
+        let mut machine = DerivationStateMachine::new();
+        machine.update(&NewAttributesConfirmed(block())).unwrap();
+        let confirmed = machine.last_confirmed_safe_head();
+        machine.update(&SignalNeeded).unwrap();
+        machine.update(&ELSyncCompleted(Box::default())).unwrap();
+        assert_eq!(machine.current_state(), AwaitingSignal);
+        assert_eq!(machine.last_confirmed_safe_head(), confirmed);
     }
 
     #[test]
