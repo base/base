@@ -99,6 +99,11 @@ impl RecentlySent {
         self.seen.contains_key(hash)
     }
 
+    /// Non-mutating check for whether `hash` is currently terminally suppressed or parked.
+    pub(super) fn is_suppressed(&self, hash: &B256) -> bool {
+        self.seen.get(hash).is_some_and(|entry| entry.suppressed)
+    }
+
     /// Records a hash as sent at `Instant::now()`.
     #[cfg(test)]
     pub(super) fn mark_sent(&mut self, hash: B256, is_validity: bool) {

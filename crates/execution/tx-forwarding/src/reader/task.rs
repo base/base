@@ -1,5 +1,6 @@
 use std::{
-    collections::HashMap,
+    cmp::Reverse,
+    collections::{BinaryHeap, HashMap, HashSet},
     fmt,
     sync::Arc,
     time::{Duration, Instant},
@@ -58,8 +59,18 @@ pub trait ReaderPool: Send + Sync {
     /// See [`TransactionPool::get`].
     fn get(&self, hash: &TxHash) -> Option<Arc<ValidPoolTransaction<Self::Transaction>>>;
 
+    /// See [`TransactionPool::get_all`].
+    fn get_all(&self, hashes: Vec<TxHash>) -> Vec<Arc<ValidPoolTransaction<Self::Transaction>>>;
+
     /// See [`TransactionPool::get_transaction_by_sender_and_nonce`].
     fn get_transaction_by_sender_and_nonce(
+        &self,
+        sender: Address,
+        nonce: u64,
+    ) -> Option<Arc<ValidPoolTransaction<Self::Transaction>>>;
+
+    /// See [`TransactionPool::get_pending_transaction_by_sender_and_nonce`].
+    fn get_pending_transaction_by_sender_and_nonce(
         &self,
         sender: Address,
         nonce: u64,
@@ -90,12 +101,24 @@ impl<P: TransactionPool> ReaderPool for P {
         TransactionPool::get(self, hash)
     }
 
+    fn get_all(&self, hashes: Vec<TxHash>) -> Vec<Arc<ValidPoolTransaction<Self::Transaction>>> {
+        TransactionPool::get_all(self, hashes)
+    }
+
     fn get_transaction_by_sender_and_nonce(
         &self,
         sender: Address,
         nonce: u64,
     ) -> Option<Arc<ValidPoolTransaction<Self::Transaction>>> {
         TransactionPool::get_transaction_by_sender_and_nonce(self, sender, nonce)
+    }
+
+    fn get_pending_transaction_by_sender_and_nonce(
+        &self,
+        sender: Address,
+        nonce: u64,
+    ) -> Option<Arc<ValidPoolTransaction<Self::Transaction>>> {
+        TransactionPool::get_pending_transaction_by_sender_and_nonce(self, sender, nonce)
     }
 }
 
@@ -143,6 +166,12 @@ pub(crate) struct DestinationReader<P: ReaderPool, E = NoExtensions> {
     capacity_notify: Option<Arc<Notify>>,
     /// Highest nonce of each sequence added to the current lanes since the last full read.
     queued: HashMap<BestTransactionLane, u64>,
+    /// Min-heap of scheduled resend deadlines (`(due, hash)`) so resends fire without 100ms full
+    /// pool walks.
+    resend_heap: BinaryHeap<Reverse<(Instant, TxHash)>>,
+    /// Set when an announced transaction could not be placed in nonce order (such as a mid-chain
+    /// replacement or keyed 2D-nonce successor), triggering an immediate full-read repair.
+    needs_full_read: bool,
     /// See [`Self::FULL_READ_INTERVAL`]; a field so tests can pin it.
     full_read_interval: Duration,
     lane_mix: LaneMix,
@@ -170,20 +199,18 @@ where
     /// transactions; after it, the refresh is a full read.
     const SNAPSHOT_MAX_AGE: Duration = Duration::from_millis(10);
 
-    /// Shortest time between full pool reads while the reader serves announcements one by one.
+    /// Backstop cadence between full pool reads while the announcement listener is open.
     ///
-    /// Within this window a wake caused by announcements looks the announced transactions up
-    /// individually and adds them to the current lanes instead of re-reading every pending
-    /// transaction to find the few new ones. The first refresh after the window is a full read,
-    /// which picks up whatever announcements missed (the listener drops them when its channel is
-    /// full) and transactions due for a resend. It also adds announced transactions that could not
-    /// be placed in nonce order (see [`Self::in_nonce_order`]).
-    ///
-    /// This is the normal repair cadence rather than a delivery ceiling: the full read can come
-    /// later by up to [`Self::SNAPSHOT_MAX_AGE`] or [`ReaderConfig::poll_interval`], plus however
-    /// long the reader waits for queue capacity. Once the pool closes the announcement listener,
-    /// every refresh is a full read.
-    const FULL_READ_INTERVAL: Duration = Duration::from_millis(100);
+    /// Fresh arrivals are served via `get`/`get_all` lookups, due resends are driven by
+    /// [`Self::resend_heap`], and out-of-order announcements or mid-chain replacements trigger a
+    /// repair full read capped at [`Self::REPAIR_READ_INTERVAL`] (100ms). This slower backstop
+    /// repairs transactions whose listener announcement was dropped with no in-pool successor.
+    /// Once the pool closes the announcement listener, every refresh is a full read.
+    const FULL_READ_INTERVAL: Duration = Duration::from_secs(2);
+
+    /// Minimum interval between repair full reads triggered by out-of-order announcements or
+    /// mid-chain replacements, keeping the worst-case scan rate capped at 10/s.
+    const REPAIR_READ_INTERVAL: Duration = Duration::from_millis(100);
 
     /// Creates a reader for one destination.
     pub(crate) fn new(
@@ -203,6 +230,8 @@ where
             failures: None,
             capacity_notify: None,
             queued: HashMap::new(),
+            resend_heap: BinaryHeap::new(),
+            needs_full_read: false,
             full_read_interval: Self::FULL_READ_INTERVAL,
             lane_mix,
             sender,
@@ -235,7 +264,14 @@ where
         let now = Instant::now();
         loop {
             match failures.try_recv() {
-                Ok((hash, class)) => self.recently_sent.mark_rejected(&hash, class, now),
+                Ok((hash, class)) => {
+                    self.recently_sent.mark_rejected(&hash, class, now);
+                    if let Some(due) = self.recently_sent.resend_due(&hash)
+                        && !self.recently_sent.is_suppressed(&hash)
+                    {
+                        self.resend_heap.push(Reverse((due, hash)));
+                    }
+                }
                 Err(mpsc::error::TryRecvError::Empty) => return,
                 Err(mpsc::error::TryRecvError::Disconnected) => {
                     self.failures = None;
@@ -276,18 +312,38 @@ where
             let stale = snapshot.as_ref().is_none_or(|(taken_at, cost, lanes)| {
                 lanes.is_empty() || taken_at.elapsed() >= Self::SNAPSHOT_MAX_AGE.max(*cost)
             });
-            if stale {
+            let repair_due = self.needs_full_read
+                && last_full.is_none_or(|(taken_at, _)| {
+                    taken_at.elapsed() >= Self::REPAIR_READ_INTERVAL.min(self.full_read_interval)
+                });
+            if stale || repair_due || (pending.is_some() && self.has_due_resend(Instant::now())) {
                 Self::drain_announcements(&mut pending, &mut announced);
-                let recent_full = last_full
-                    .is_some_and(|(taken_at, _)| taken_at.elapsed() < self.full_read_interval);
+                let recent_full = !repair_due
+                    && last_full
+                        .is_some_and(|(taken_at, _)| taken_at.elapsed() < self.full_read_interval);
                 if recent_full && pending.is_some() {
-                    // With nothing announced the current lanes are still the latest view; the
-                    // next full read is due when the interval runs out.
-                    if !announced.is_empty() {
+                    let now = Instant::now();
+                    let has_due = self.has_due_resend(now);
+                    if !announced.is_empty() || has_due {
                         let mut lanes =
                             snapshot.take().map_or_else(LaneScheduler::new, |(_, _, lanes)| lanes);
-                        self.push_announced(&mut lanes, &mut announced);
+                        if has_due {
+                            self.push_due_resends(&mut lanes, now);
+                        }
+                        if !announced.is_empty() {
+                            self.push_announced(&mut lanes, &mut announced);
+                        }
+                        let repair_ready_now = self.needs_full_read
+                            && last_full.is_none_or(|(taken_at, _)| {
+                                taken_at.elapsed()
+                                    >= Self::REPAIR_READ_INTERVAL.min(self.full_read_interval)
+                            });
                         snapshot = Some((Instant::now(), Duration::ZERO, lanes));
+                        if repair_ready_now {
+                            // Mid-chain replacement or out-of-order announcement: rebuild lanes
+                            // without waiting for the 2s backstop (capped by REPAIR_READ_INTERVAL).
+                            continue;
+                        }
                     }
                 } else {
                     let gap =
@@ -301,6 +357,7 @@ where
                     // Everything announced so far is in the pool, so the snapshot below covers it.
                     Self::drain_announcements(&mut pending, &mut announced);
                     announced.clear();
+                    self.needs_full_read = false;
                     let started = Instant::now();
                     let Some(lanes) = self.take_snapshot() else { break };
                     let taken_at = Instant::now();
@@ -313,7 +370,10 @@ where
             Metrics::iterations(Arc::clone(&self.url_label)).increment(1);
             match self.fill_queue(lanes) {
                 None => return,
-                Some(0) => announced.extend(self.wait_for_pending(&mut pending).await),
+                Some(0) => {
+                    let wait = self.next_wait_duration(last_full, pending.is_some());
+                    announced.extend(self.wait_for_pending(&mut pending, wait).await);
+                }
                 Some(_) => {}
             }
         }
@@ -332,6 +392,14 @@ where
         let ordering = UnifiedTipOrdering::<P::Transaction>::default();
         let mut lanes = LaneScheduler::new();
         self.queued.clear();
+        // A full read covers every due resend currently in the pool; drain expired heap entries so
+        // the heap stays bounded even if the announcement listener closes.
+        while let Some(&Reverse((due, _))) = self.resend_heap.peek() {
+            if due > started {
+                break;
+            }
+            self.resend_heap.pop();
+        }
         for tx in self.pool.best_transactions() {
             if self.cancel.is_cancelled() {
                 info!("reader cancelled during iteration");
@@ -387,7 +455,7 @@ where
         let now = Instant::now();
         let base_fee = self.pool.block_info().pending_basefee;
         let ordering = UnifiedTipOrdering::<P::Transaction>::default();
-        let mut txs: Vec<_> = announced.drain(..).filter_map(|hash| self.pool.get(&hash)).collect();
+        let mut txs = self.lookup_hashes(std::mem::take(announced));
         txs.sort_unstable_by_key(|tx| (tx.sender(), tx.nonce(), *tx.hash()));
         txs.dedup_by_key(|tx| *tx.hash());
         for tx in txs {
@@ -397,6 +465,7 @@ where
             let sequence = BestTransactionLane::for_transaction(&tx);
             if let Some(sequence) = sequence {
                 if !self.in_nonce_order(&tx, sequence) {
+                    self.needs_full_read = true;
                     continue;
                 }
                 self.queued.insert(sequence, tx.nonce());
@@ -405,6 +474,126 @@ where
             let priority = ordering.priority(&tx.transaction, base_fee);
             lanes.push(tx, sequence, arrived, priority);
         }
+    }
+
+    fn lookup_hashes(
+        &self,
+        mut hashes: Vec<TxHash>,
+    ) -> Vec<Arc<ValidPoolTransaction<P::Transaction>>> {
+        if hashes.is_empty() {
+            return Vec::new();
+        }
+        hashes.sort_unstable();
+        hashes.dedup();
+        if hashes.len() == 1 {
+            return self.pool.get(&hashes[0]).into_iter().collect();
+        }
+        self.pool.get_all(hashes)
+    }
+
+    fn has_due_resend(&self, now: Instant) -> bool {
+        self.resend_heap.peek().is_some_and(|Reverse((due, _))| *due <= now)
+    }
+
+    fn next_wait_duration(
+        &self,
+        last_full: Option<(Instant, Duration)>,
+        has_listener: bool,
+    ) -> Duration {
+        let mut wait = self.config.poll_interval;
+        if !has_listener {
+            return wait;
+        }
+        let now = Instant::now();
+        if let Some((taken_at, _)) = last_full {
+            let target = if self.needs_full_read {
+                Self::REPAIR_READ_INTERVAL.min(self.full_read_interval)
+            } else {
+                self.full_read_interval
+            };
+            wait = wait.min((taken_at + target).saturating_duration_since(now));
+        }
+        if let Some(&Reverse((due, _))) = self.resend_heap.peek() {
+            wait = wait.min(due.saturating_duration_since(now));
+        }
+        wait
+    }
+
+    /// Pops due entries from [`Self::resend_heap`] and pushes those still pending and executable
+    /// into `lanes` in per-sender nonce order, ranked below fresh transactions.
+    fn push_due_resends(&mut self, lanes: &mut Snapshot<P::Transaction>, now: Instant) {
+        let mut due_entries: Vec<(TxHash, Instant)> = Vec::new();
+        while let Some(&Reverse((due, hash))) = self.resend_heap.peek() {
+            if due > now {
+                break;
+            }
+            self.resend_heap.pop();
+            if self.recently_sent.was_recently_sent_at(&hash, now) {
+                continue;
+            }
+            due_entries.push((hash, due));
+        }
+        if due_entries.is_empty() {
+            return;
+        }
+        let due_map: HashMap<TxHash, Instant> = due_entries.into_iter().collect();
+        let mut txs = self.lookup_hashes(due_map.keys().copied().collect());
+        txs.sort_unstable_by_key(|tx| (tx.sender(), tx.nonce(), *tx.hash()));
+        let mut blocked_sequences: HashSet<BestTransactionLane> = HashSet::new();
+        let mut pushed_this_pass: HashSet<(BestTransactionLane, u64)> = HashSet::new();
+        for tx in txs {
+            let Some(&due) = due_map.get(tx.hash()) else { continue };
+            let sequence = BestTransactionLane::for_transaction(&tx);
+            // `get`/`get_all` search every subpool, so confirm protocol-nonce resends are still
+            // pending before re-forwarding. Keyed 2D-nonce and nonce-free resends are batched onto
+            // the periodic 2s backstop `best_transactions()` read rather than forcing repair walks.
+            let Some(sequence) = sequence else {
+                continue;
+            };
+            if sequence.nonce_key != U256::ZERO || blocked_sequences.contains(&sequence) {
+                continue;
+            }
+            let still_pending = self
+                .pool
+                .get_pending_transaction_by_sender_and_nonce(tx.sender(), tx.nonce())
+                .is_some_and(|pending_tx| pending_tx.hash() == tx.hash());
+            if !still_pending {
+                continue;
+            }
+            if !self.resend_in_nonce_order(&tx, sequence, lanes, &pushed_this_pass, now) {
+                blocked_sequences.insert(sequence);
+                self.needs_full_read = true;
+                continue;
+            }
+            self.queued.insert(sequence, tx.nonce());
+            pushed_this_pass.insert((sequence, tx.nonce()));
+            lanes.push(tx, Some(sequence), due, Priority::None);
+        }
+    }
+
+    fn resend_in_nonce_order(
+        &mut self,
+        tx: &Arc<ValidPoolTransaction<P::Transaction>>,
+        sequence: BestTransactionLane,
+        lanes: &Snapshot<P::Transaction>,
+        pushed_this_pass: &HashSet<(BestTransactionLane, u64)>,
+        now: Instant,
+    ) -> bool {
+        let nonce = tx.nonce();
+        if lanes.has_pending(&sequence)
+            && self.queued.get(&sequence).is_some_and(|&last| nonce < last)
+        {
+            return false;
+        }
+        let Some(previous) = nonce.checked_sub(1) else { return true };
+        if pushed_this_pass.contains(&(sequence, previous))
+            || (lanes.has_pending(&sequence) && self.queued.get(&sequence) == Some(&previous))
+        {
+            return true;
+        }
+        self.pool
+            .get_pending_transaction_by_sender_and_nonce(sequence.sender, previous)
+            .is_none_or(|prev| self.recently_sent.was_recently_sent_at(prev.hash(), now))
     }
 
     /// Returns whether an announced `tx` can join the current lanes without the builder seeing its
@@ -459,6 +648,11 @@ where
                         if is_validity { validity_resent += 1 } else { standard_resent += 1 }
                     }
                     self.recently_sent.mark_sent_at(hash, is_validity, now);
+                    let is_key0_lane = BestTransactionLane::for_transaction(&tx)
+                        .is_some_and(|seq| seq.nonce_key == U256::ZERO);
+                    if !is_validity && is_key0_lane {
+                        self.resend_heap.push(Reverse((now + self.config.resend_after, hash)));
+                    }
                     txs_sent += 1;
                 }
                 // Only this reader produces into the queue, so capacity cannot shrink between the
@@ -506,6 +700,7 @@ where
     async fn wait_for_pending(
         &self,
         pending: &mut Option<mpsc::Receiver<TxHash>>,
+        timeout: Duration,
     ) -> Option<TxHash> {
         let announced = async {
             match pending {
@@ -513,7 +708,7 @@ where
                     let hash = receiver.recv().await;
                     if hash.is_none() {
                         *pending = None;
-                        time::sleep(self.config.poll_interval).await;
+                        time::sleep(timeout).await;
                     }
                     hash
                 }
@@ -522,7 +717,7 @@ where
         };
         tokio::select! {
             hash = announced => hash,
-            () = time::sleep(self.config.poll_interval) => None,
+            () = time::sleep(timeout) => None,
             () = self.cancel.cancelled() => None,
         }
     }
@@ -620,6 +815,8 @@ impl<P: ReaderPool, E> fmt::Debug for DestinationReader<P, E> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use alloy_consensus::{SignableTransaction, TxEip1559, transaction::Recovered};
     use alloy_primitives::{Address, B256, Signature, TxKind, U256};
     use base_common_consensus::{BaseTransactionSigned, TxDeposit};
@@ -820,6 +1017,7 @@ mod tests {
             sender,
             cancel.clone(),
         );
+        reader.full_read_interval = Duration::ZERO;
         // A plain thread, so announcements keep coming while a snapshot blocks a runtime worker.
         let announcer = std::thread::spawn(move || {
             while !announce.is_closed() {
@@ -1260,5 +1458,222 @@ mod tests {
                 "forwarder drain must wake wait_for_capacity immediately without polling sleep"
             );
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resend_heap_fires_due_resends_without_full_pool_reads() {
+        let tx = transaction(0);
+        let (_announce, announcements) = mpsc::channel(16);
+        let (read_tx, mut reads) = mpsc::unbounded_channel();
+        let mut pool = MockReaderPool::new();
+        pool.expect_block_info().returning(BlockInfo::default);
+        pool.expect_pending_transactions_listener_for().return_once(move |_| announcements);
+        let initial = Arc::clone(&tx);
+        pool.expect_best_transactions().returning(move || {
+            let _ = read_tx.send(());
+            Box::new(std::iter::once(Arc::clone(&initial)))
+        });
+        let pooled = Arc::clone(&tx);
+        pool.expect_get()
+            .returning(move |hash| (hash == pooled.hash()).then(|| Arc::clone(&pooled)));
+        let pending_tx = Arc::clone(&tx);
+        pool.expect_get_pending_transaction_by_sender_and_nonce().returning(move |s, n| {
+            (s == pending_tx.sender() && n == pending_tx.nonce()).then(|| Arc::clone(&pending_tx))
+        });
+
+        let (sender, mut queue) = mpsc::channel(16);
+        let cancel = CancellationToken::new();
+        let mut reader: DestinationReader<MockReaderPool> = DestinationReader::new(
+            pool,
+            ReaderConfig {
+                resend_after: Duration::from_millis(40),
+                validity_hold: Duration::from_secs(60),
+                channel_capacity: 16,
+                poll_interval: Duration::from_secs(5),
+                fifo_percent: 20,
+            },
+            sender,
+            cancel.clone(),
+            "http://builder.test".parse().unwrap(),
+        );
+        reader.full_read_interval = Duration::from_secs(3600);
+
+        let run = tokio::spawn(async move { reader.run().await });
+        let first = time::timeout(Duration::from_secs(2), queue.recv()).await.unwrap().unwrap();
+        assert_eq!(first.tx_hash, *tx.hash());
+        reads.recv().await.expect("initial full read");
+
+        // Second delivery must come from the resend heap without triggering a second full read.
+        let second = time::timeout(Duration::from_secs(2), queue.recv()).await.unwrap().unwrap();
+        assert_eq!(second.tx_hash, *tx.hash());
+        assert!(reads.try_recv().is_err(), "resend fired via min-heap without a second full read");
+
+        cancel.cancel();
+        time::timeout(Duration::from_secs(2), run).await.unwrap().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mid_chain_replacement_triggers_immediate_full_read_despite_2s_backstop() {
+        let first = from_sender(0xaa, 0, 1);
+        let second = from_sender(0xaa, 1, 2);
+        let replacement = from_sender(0xaa, 0, 3);
+        let (announce, announcements) = mpsc::channel(16);
+
+        let state = Arc::new(std::sync::Mutex::new(vec![Arc::clone(&first), Arc::clone(&second)]));
+        let mut pool = MockReaderPool::new();
+        pool.expect_block_info().returning(BlockInfo::default);
+        pool.expect_pending_transactions_listener_for().return_once(move |_| announcements);
+        let state_read = Arc::clone(&state);
+        pool.expect_best_transactions().returning(move || {
+            let txs = state_read.lock().unwrap().clone();
+            Box::new(txs.into_iter())
+        });
+        let repl = Arc::clone(&replacement);
+        pool.expect_get().returning(move |hash| (hash == repl.hash()).then(|| Arc::clone(&repl)));
+
+        let (sender, mut queue) = mpsc::channel(16);
+        let cancel = CancellationToken::new();
+        let mut reader = paced_reader(pool, sender, cancel.clone());
+        // Pin backstop huge so only the immediate dirty trigger can deliver the replacement.
+        reader.full_read_interval = Duration::from_secs(3600);
+
+        let run = tokio::spawn(async move { reader.run().await });
+        assert_eq!(queue.recv().await.unwrap().tx_hash, *first.hash());
+        assert_eq!(queue.recv().await.unwrap().tx_hash, *second.hash());
+
+        // Replace nonce 0 while self.queued already holds nonce 1 for this sender.
+        *state.lock().unwrap() = vec![Arc::clone(&replacement), Arc::clone(&second)];
+        announce.send(*replacement.hash()).await.unwrap();
+
+        let delivered = time::timeout(Duration::from_millis(400), queue.recv())
+            .await
+            .expect("mid-chain replacement must repair within REPAIR_READ_INTERVAL, not 2s")
+            .unwrap();
+        assert_eq!(delivered.tx_hash, *replacement.hash());
+
+        cancel.cancel();
+        time::timeout(Duration::from_secs(2), run).await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn resend_heap_skips_transaction_no_longer_pending() {
+        let tx = from_sender(0xbb, 0, 1);
+        let mut pool = MockReaderPool::new();
+        let pooled = Arc::clone(&tx);
+        pool.expect_get()
+            .returning(move |hash| (hash == pooled.hash()).then(|| Arc::clone(&pooled)));
+        // Transaction is still in the pool (`get` returns Some), e.g. in BaseFee/Queued,
+        // but no longer pending.
+        pool.expect_get_pending_transaction_by_sender_and_nonce().returning(|_, _| None);
+
+        let (sender, _queue) = mpsc::channel(4);
+        let mut reader = paced_reader(pool, sender, CancellationToken::new());
+        let past = Instant::now() - Duration::from_secs(1);
+        reader.resend_heap.push(Reverse((past, *tx.hash())));
+
+        let mut lanes = LaneScheduler::new();
+        reader.push_due_resends(&mut lanes, Instant::now());
+        assert!(lanes.is_empty(), "non-pending transaction must not be re-forwarded");
+    }
+
+    #[test]
+    fn announced_batch_uses_get_all_for_multiple_hashes() {
+        let first = from_sender(0xc1, 0, 1);
+        let second = from_sender(0xc2, 0, 2);
+        let mut pool = MockReaderPool::new();
+        pool.expect_block_info().returning(BlockInfo::default);
+        let expected_first = Arc::clone(&first);
+        let expected_second = Arc::clone(&second);
+        pool.expect_get_all().times(1).returning(move |hashes| {
+            assert_eq!(hashes.len(), 2);
+            assert!(hashes.contains(expected_first.hash()));
+            assert!(hashes.contains(expected_second.hash()));
+            vec![Arc::clone(&expected_first), Arc::clone(&expected_second)]
+        });
+
+        let (sender, _queue) = mpsc::channel(4);
+        let mut reader = paced_reader(pool, sender, CancellationToken::new());
+        let mut lanes = LaneScheduler::new();
+        let mut hashes = vec![*first.hash(), *second.hash()];
+        reader.push_announced(&mut lanes, &mut hashes);
+        assert!(hashes.is_empty());
+        assert!(lanes.pop(Lane::Priority).is_some());
+        assert!(lanes.pop(Lane::Priority).is_some());
+        assert!(lanes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn multi_nonce_chain_resends_in_order_without_extra_full_reads() {
+        let tx0 = from_sender(0xd0, 0, 3);
+        let tx1 = from_sender(0xd0, 1, 2);
+        let tx2 = from_sender(0xd0, 2, 1);
+        let chain = vec![Arc::clone(&tx0), Arc::clone(&tx1), Arc::clone(&tx2)];
+        let full_reads = Arc::new(AtomicUsize::new(0));
+        let full_reads_in_pool = Arc::clone(&full_reads);
+
+        let mut pool = MockReaderPool::new();
+        pool.expect_block_info().returning(BlockInfo::default);
+        let (_announce_tx, announce_rx) = mpsc::channel(16);
+        let mut announce_rx = Some(announce_rx);
+        pool.expect_pending_transactions_listener_for()
+            .returning(move |_| announce_rx.take().unwrap());
+        let snap = chain.clone();
+        pool.expect_best_transactions().returning(move || {
+            full_reads_in_pool.fetch_add(1, Ordering::SeqCst);
+            Box::new(snap.clone().into_iter())
+        });
+        let lookup = chain.clone();
+        pool.expect_get_all().returning(move |hashes| {
+            lookup.iter().filter(|tx| hashes.contains(tx.hash())).cloned().collect()
+        });
+        let by_nonce = chain.clone();
+        pool.expect_get_pending_transaction_by_sender_and_nonce().returning(
+            move |sender, nonce| {
+                by_nonce.iter().find(|tx| tx.sender() == sender && tx.nonce() == nonce).cloned()
+            },
+        );
+
+        let (sender, mut queue) = mpsc::channel(16);
+        let cancel = CancellationToken::new();
+        let config = ReaderConfig {
+            poll_interval: Duration::from_millis(5),
+            resend_after: Duration::from_millis(40),
+            validity_hold: Duration::from_secs(60),
+            channel_capacity: 16,
+            fifo_percent: 20,
+        };
+        let mut reader = DestinationReader::<_, NoExtensions>::new(
+            pool,
+            config,
+            sender,
+            cancel.clone(),
+            "http://builder.test".parse().unwrap(),
+        );
+        let run = tokio::spawn(async move { reader.run().await });
+
+        // First delivery of all 3 nonces from the single initial full read.
+        let mut first_pass = Vec::new();
+        for _ in 0..3 {
+            let item = time::timeout(Duration::from_secs(2), queue.recv()).await.unwrap().unwrap();
+            first_pass.push(item.tx_hash);
+        }
+        assert_eq!(first_pass, vec![*tx0.hash(), *tx1.hash(), *tx2.hash()]);
+        assert_eq!(full_reads.load(Ordering::SeqCst), 1);
+
+        // Resends come due together; all 3 resend in gapless order with ZERO extra full reads.
+        let mut second_pass = Vec::new();
+        for _ in 0..3 {
+            let item = time::timeout(Duration::from_secs(2), queue.recv()).await.unwrap().unwrap();
+            second_pass.push(item.tx_hash);
+        }
+        assert_eq!(second_pass, vec![*tx0.hash(), *tx1.hash(), *tx2.hash()]);
+        assert_eq!(
+            full_reads.load(Ordering::SeqCst),
+            1,
+            "multi-nonce chain resends must not trigger repair full reads"
+        );
+
+        cancel.cancel();
+        time::timeout(Duration::from_secs(2), run).await.unwrap().unwrap();
     }
 }
