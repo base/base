@@ -16,6 +16,14 @@ use crate::{ClaimedProofJobMetadata, ProofSubmitter};
 /// Minimum proof-generation heartbeat interval.
 pub const MIN_WORKER_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(1);
 
+/// Shortest delay after a failed delivery heartbeat before the next attempt.
+///
+/// Delivery heartbeats normally pace at half the remaining lease. After a failure that halving
+/// would otherwise shrink the delay toward [`MIN_WORKER_HEARTBEAT_INTERVAL`], so an outage near the
+/// end of a lease would turn into a burst of attempts. The floor is capped at the configured
+/// interval.
+pub const DELIVERY_HEARTBEAT_RETRY_FLOOR: Duration = Duration::from_secs(1);
+
 /// Default interval between worker API heartbeats while a proof is being generated.
 pub const DEFAULT_WORKER_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -142,8 +150,9 @@ impl WorkerHeartbeat {
     /// [`WorkerHeartbeatConfig::effective_lock_duration`] when no expiry is known. Every
     /// `lock_expires_at` in a successful heartbeat response is recorded in `lease` and replaces
     /// the budget. Heartbeats are sent every interval, or at half the remaining lease when that is
-    /// shorter. Each attempt is bounded by the remaining lease, and during delivery by at least
-    /// one interval.
+    /// shorter. During delivery, the delay after a failed attempt is at least
+    /// [`DELIVERY_HEARTBEAT_RETRY_FLOOR`] (capped at the interval). Each attempt is bounded by the
+    /// remaining lease, and during delivery by at least one interval.
     pub async fn until_failure<Client>(
         submitter: &ProofSubmitter<Client>,
         claim: &ClaimedProofJobMetadata,
@@ -156,13 +165,22 @@ impl WorkerHeartbeat {
     {
         let interval = config.normalized_interval();
         let max_consecutive_failures = config.normalized_max_consecutive_failures();
+        let retry_floor = DELIVERY_HEARTBEAT_RETRY_FLOOR.min(interval);
         let mut consecutive_failures = 0;
-        let mut deadline = Self::deadline_from_expiry(lease.expires_at())
+        let mut last_attempt_failed = false;
+        let mut deadline = lease
+            .expires_at()
+            .map(Self::deadline_from_expiry)
             .unwrap_or_else(|| Instant::now() + config.effective_lock_duration());
 
         loop {
             // Check before sleeping so an already-expired claim aborts generation immediately.
             let delay = match (Self::remaining_lease(deadline), phase) {
+                // Halving the remaining lease after every failed delivery attempt would end in a
+                // burst of retries just before expiry, so failures wait at least the floor.
+                (Some(remaining), WorkerHeartbeatPhase::Delivery) if last_attempt_failed => {
+                    Self::delay_within_lease(interval, remaining).max(retry_floor)
+                }
                 (Some(remaining), _) => Self::delay_within_lease(interval, remaining),
                 (None, WorkerHeartbeatPhase::Generation) => {
                     Self::warn_lease_budget_exceeded(claim);
@@ -207,19 +225,21 @@ impl WorkerHeartbeat {
                         WorkerHeartbeatPhase::Generation => {
                             return Self::lease_budget_exceeded_error();
                         }
-                        WorkerHeartbeatPhase::Delivery => continue,
+                        WorkerHeartbeatPhase::Delivery => {
+                            last_attempt_failed = true;
+                            continue;
+                        }
                     }
                 }
             };
 
+            last_attempt_failed = result.is_err();
             match result {
                 Ok(response) => {
                     consecutive_failures = 0;
                     if let Some(expires_at) = response.job.lock_expires_at {
                         lease.record(expires_at);
-                        if let Some(next_deadline) = Self::deadline_from_expiry(Some(expires_at)) {
-                            deadline = next_deadline;
-                        }
+                        deadline = Self::deadline_from_expiry(expires_at);
                     }
                 }
                 Err(error) if error.is_retryable() => match phase {
@@ -266,10 +286,9 @@ impl WorkerHeartbeat {
         }
     }
 
-    fn deadline_from_expiry(lock_expires_at: Option<DateTime<Utc>>) -> Option<Instant> {
-        let expires_at = lock_expires_at?;
+    fn deadline_from_expiry(expires_at: DateTime<Utc>) -> Instant {
         let remaining = (expires_at - Utc::now()).to_std().unwrap_or_default();
-        Some(Instant::now() + remaining)
+        Instant::now() + remaining
     }
 
     fn warn_lease_budget_exceeded(claim: &ClaimedProofJobMetadata) {

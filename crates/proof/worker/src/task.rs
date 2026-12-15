@@ -125,14 +125,17 @@ impl ProofTaskController {
 
     /// Spawns proof submission with an already-acquired permit.
     ///
-    /// The task renews the claim with `heartbeat` until delivery returns or is cancelled, so a
-    /// slow delivery does not let the lease expire and turn a valid proof into a stale-claim
-    /// rejection. `lease` carries the latest expiry seen while generating, so the first renewal
-    /// lands before that lease runs out. Heartbeats follow [`WorkerHeartbeatPhase::Delivery`]:
-    /// transient failures are retried without limit, and only a non-retryable response from the
-    /// prover service stops them, or [`MAX_DELIVERY_LEASE_RENEWAL`] running out. Delivery then
-    /// continues without heartbeats, and the prover
-    /// service decides whether the claim is still valid when the proof arrives.
+    /// The task renews the claim with `heartbeat` until delivery returns, so a slow delivery does
+    /// not let the lease expire and turn a valid proof into a stale-claim rejection. `lease`
+    /// carries the latest expiry seen while generating, so the first renewal lands before that
+    /// lease runs out. Heartbeats follow [`WorkerHeartbeatPhase::Delivery`]: transient failures
+    /// are retried without limit, and only a non-retryable response from the prover service, or
+    /// [`MAX_DELIVERY_LEASE_RENEWAL`] running out, stops them. Delivery then continues without
+    /// heartbeats, and the prover service decides whether the claim is still valid when the proof
+    /// arrives.
+    ///
+    /// Renewal also stops as soon as submissions are cancelled, even while a delivery attempt is
+    /// still in flight, so shutdown never extends a lease the worker is about to give up.
     pub async fn spawn_submission_with_permit<Client>(
         &self,
         submitter: &ProofSubmitter<Client>,
@@ -172,6 +175,7 @@ impl ProofTaskController {
                 tokio::select! {
                     biased;
                     result = &mut delivery => return result,
+                    () = cancel.cancelled() => {}
                     stopped = renewal => match stopped {
                         Ok(error) => warn!(
                             session_id = %claim.session_id,
