@@ -540,10 +540,10 @@ and handling administrative RPC requests.
 
 The
 [`NetworkDriver`](https://github.com/base/base/blob/main/crates/consensus/service/src/actors/network/driver.rs)
-handles the startup sequence. It starts the gossip swarm first, gets back the actual listen address,
-optionally updates the local ENR with that address (so that other nodes discover the correct port),
-and then starts the discovery service. This ordering matters because the ENR needs to contain the
-real TCP port that gossip is listening on.
+starts the gossip swarm before discovery. If the ENR TCP port is zero, the driver fills it with
+the port gossip bound. It never copies the first listener IP into the ENR because a wildcard bind
+can report a loopback or private interface first. Without a concrete `--p2p.advertise.ip`, the ENR
+starts with the specific listen IP or, on a wildcard bind, no IP until discv5 learns one from peers.
 
 The `NetworkActor` communicates with the rest of the consensus node through `mpsc` channels bundled
 in a

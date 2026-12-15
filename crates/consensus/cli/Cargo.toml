@@ -76,6 +76,7 @@ serde_json = { workspace = true, features = ["std"] }
 rstest.workspace = true
 httpmock.workspace = true
 tempfile.workspace = true
+metrics-exporter-prometheus.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
 [features]

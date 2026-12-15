@@ -372,6 +372,16 @@ pub enum P2PConfigError {
 }
 
 impl P2PArgs {
+    /// Returns the concrete IP that pins the ENR, if configured.
+    pub fn static_ip(&self) -> Option<IpAddr> {
+        self.advertise_ip.filter(|ip| !ip.is_unspecified())
+    }
+
+    /// Returns the initial advertised IP, or the wildcard that selects the ENR port family.
+    pub fn advertised_ip(&self) -> IpAddr {
+        self.static_ip().unwrap_or(self.listen_ip)
+    }
+
     /// Checks if the listen ports are available on the system.
     ///
     /// If either of the ports are `0`, this check is skipped.
@@ -595,9 +605,6 @@ impl P2PArgs {
         l1_rpc_timeout: Duration,
         genesis_signer: Option<alloy_primitives::Address>,
     ) -> Result<NetworkConfig, P2PConfigError> {
-        let static_ip = self.advertise_ip.filter(|ip| !ip.is_unspecified());
-        let advertise_ip = static_ip.unwrap_or(self.listen_ip);
-
         // If an advertised port is unset or zero, use the corresponding listen port.
         let advertise_tcp_port = match self.advertise_tcp_port {
             None | Some(0) => self.listen_tcp_port,
@@ -626,8 +633,12 @@ impl P2PArgs {
         let local_node_key = k256::ecdsa::SigningKey::from_bytes(&secp256k1_key.into())
             .map_err(|e| eyre::eyre!("Impossible to convert keypair to k256 signing key. This is a bug since we only support secp256k1 keys: {e}"))?;
 
-        let discovery_address =
-            LocalNode::new(local_node_key, advertise_ip, advertise_tcp_port, advertise_udp_port);
+        let discovery_address = LocalNode::new(
+            local_node_key,
+            self.advertised_ip(),
+            advertise_tcp_port,
+            advertise_udp_port,
+        );
         let gossip_config = base_consensus_gossip::default_config_builder()
             .mesh_n(self.gossip_mesh_d)
             .mesh_n_low(self.gossip_mesh_dlo)
@@ -643,8 +654,10 @@ impl P2PArgs {
         });
 
         let discovery_listening_address = SocketAddr::new(self.listen_ip, self.listen_udp_port);
-        let discovery_config =
-            NetworkConfig::discv5_config(discovery_listening_address.into(), static_ip.is_some());
+        let discovery_config = NetworkConfig::discv5_config(
+            discovery_listening_address.into(),
+            self.static_ip().is_some(),
+        );
 
         let mut gossip_address = libp2p::Multiaddr::from(self.listen_ip);
         gossip_address.push(libp2p::multiaddr::Protocol::Tcp(self.listen_tcp_port));
