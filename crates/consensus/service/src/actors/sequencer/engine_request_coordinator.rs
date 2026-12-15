@@ -376,7 +376,7 @@ where
                     .finish(
                         ResetRequestOutcome::DerivationNotificationFailed,
                         self.processor.engine_state().sync_state.unsafe_head(),
-                        Err(EngineClientError::from_reset_error(&error)),
+                        Err(EngineClientError::ResetForkchoiceError(error.to_string())),
                     )
                     .await;
                 if self.is_shadow_active() {

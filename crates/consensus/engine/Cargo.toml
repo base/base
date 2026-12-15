@@ -41,6 +41,7 @@ base-common-rpc-types-engine = { workspace = true, features = ["serde", "std"] }
 url.workspace = true
 tokio.workspace = true
 tower.workspace = true
+reqwest.workspace = true
 async-trait.workspace = true
 opentelemetry.workspace = true
 opentelemetry-http.workspace = true

@@ -1,10 +1,7 @@
 use alloy_primitives::B256;
 use alloy_rpc_types_engine::PayloadId;
-use alloy_transport::layers::{RateLimitRetryPolicy, RetryPolicy};
 use base_common_rpc_types_engine::BaseExecutionPayloadEnvelope;
-use base_consensus_engine::{
-    BuildTaskError, EngineQueries, EngineResetError, InsertTaskError, SealTaskError, SyncStartError,
-};
+use base_consensus_engine::{BuildTaskError, EngineQueries, InsertTaskError, SealTaskError};
 use base_protocol::{AttributesWithParent, L2BlockInfo};
 use opentelemetry::Context;
 use thiserror::Error;
@@ -69,37 +66,9 @@ pub enum EngineClientError {
 }
 
 impl EngineClientError {
-    /// Classify before formatting the error for the request channel. The engine already
-    /// retries non-critical forkchoice updates internally. Only transient sync-start reads
-    /// can be retried here, never a safety refusal or a failed derivation notification.
+    /// Preserve the engine's retry decision when formatting the response.
     pub fn from_reset_error(error: &EngineError) -> Self {
-        let transient = match error {
-            EngineError::EngineReset(EngineResetError::SyncStart(SyncStartError::RpcError(
-                rpc,
-            ))) => {
-                RateLimitRetryPolicy::default().should_retry(rpc)
-                    || rpc.as_transport_err().is_some_and(|kind| {
-                        kind.is_backend_gone()
-                            || kind
-                                .as_http_error()
-                                .is_some_and(|http| matches!(http.status, 500 | 502 | 504))
-                            || kind
-                                .as_custom()
-                                .and_then(|err| err.downcast_ref::<reqwest::Error>())
-                                .is_some_and(|err| {
-                                    err.is_timeout()
-                                        || err.is_connect()
-                                        || err.is_request()
-                                        || err.is_body()
-                                })
-                    })
-            }
-            EngineError::EngineReset(EngineResetError::SyncStart(
-                SyncStartError::BlockNotFound(_) | SyncStartError::ForkchoiceCheckpoint(_),
-            )) => true,
-            _ => false,
-        };
-        if transient {
+        if matches!(error, EngineError::EngineReset(reset) if reset.is_transient()) {
             Self::TemporaryResetForkchoiceError(error.to_string())
         } else {
             Self::ResetForkchoiceError(error.to_string())
@@ -302,44 +271,4 @@ pub struct GetPayloadRequest {
     pub result_tx: mpsc::Sender<Result<BaseExecutionPayloadEnvelope, SealTaskError>>,
     /// [`opentelemetry::Context`] from the requester, for trace propagation.
     pub otel_cx: Context,
-}
-
-#[cfg(test)]
-mod tests {
-    use alloy_transport::TransportErrorKind;
-    use base_consensus_engine::{ForkchoiceCheckpointError, SynchronizeTaskError};
-    use base_protocol::BaseBlockConversionError;
-    use rstest::rstest;
-
-    use super::*;
-
-    #[rstest]
-    #[case(SyncStartError::RpcError(TransportErrorKind::backend_gone()))]
-    #[case(SyncStartError::RpcError(TransportErrorKind::http_error(500, String::new())))]
-    #[case(SyncStartError::RpcError(TransportErrorKind::http_error(502, String::new())))]
-    #[case(SyncStartError::RpcError(TransportErrorKind::http_error(503, String::new())))]
-    #[case(SyncStartError::RpcError(TransportErrorKind::http_error(504, String::new())))]
-    #[case(SyncStartError::BlockNotFound(Default::default()))]
-    #[case(SyncStartError::ForkchoiceCheckpoint(ForkchoiceCheckpointError::Unavailable("offline".into())))]
-    fn transient_reset_reads_are_retryable(#[case] error: SyncStartError) {
-        assert!(matches!(
-            EngineClientError::from_reset_error(&EngineError::EngineReset(error.into())),
-            EngineClientError::TemporaryResetForkchoiceError(_)
-        ));
-    }
-
-    #[rstest]
-    #[case(SyncStartError::RpcError(TransportErrorKind::http_error(401, String::new())).into())]
-    #[case(SyncStartError::RpcError(TransportErrorKind::http_error(501, String::new())).into())]
-    #[case(SyncStartError::RpcError(TransportErrorKind::non_retryable_str("invalid request")).into())]
-    #[case(SyncStartError::TooDeepReorg { previous_unsafe_origin: 100, walked_origin: 1 }.into())]
-    #[case(SyncStartError::FinalizedL1OriginNotCanonical(B256::ZERO).into())]
-    #[case(SynchronizeTaskError::FinalizedAheadOfUnsafe(1, 2).into())]
-    #[case(BaseBlockConversionError::MissingSystemConfigGenesis.into())]
-    fn terminal_resets_are_not_retryable(#[case] error: EngineResetError) {
-        assert!(matches!(
-            EngineClientError::from_reset_error(&EngineError::EngineReset(error)),
-            EngineClientError::ResetForkchoiceError(_)
-        ));
-    }
 }

@@ -63,8 +63,8 @@ where
     pending_derived_from: Option<BlockInfo>,
     /// Retry deadline and the failed operation to repeat.
     reset_retry: Option<(Instant, DerivationResetRetry)>,
-    /// Survives engine round trips because the engine can return the same unusable head.
-    reset_delay: Duration,
+    /// Retries scheduled since the last successful reset, including engine round trips.
+    reset_attempts: u32,
 }
 
 /// Which side of a derivation reset needs another attempt.
@@ -113,7 +113,7 @@ where
             safe_head_listener,
             pending_derived_from: None,
             reset_retry: None,
-            reset_delay: Duration::ZERO,
+            reset_attempts: 0,
         }
     }
 
@@ -153,10 +153,11 @@ where
         const INITIAL_DELAY: Duration = Duration::from_millis(100);
         const MAX_DELAY: Duration = Duration::from_secs(10);
 
-        self.reset_delay = (self.reset_delay * 2).clamp(INITIAL_DELAY, MAX_DELAY);
-        Metrics::derivation_pending_reset_attempts().increment(1.0);
-        warn!(target: "derivation", %error, delay = ?self.reset_delay, ?retry, "Scheduling pipeline reset retry");
-        self.reset_retry = Some((Instant::now() + self.reset_delay, retry));
+        let delay = (INITIAL_DELAY * 2u32.saturating_pow(self.reset_attempts)).min(MAX_DELAY);
+        self.reset_attempts = self.reset_attempts.saturating_add(1);
+        Metrics::derivation_pending_reset_attempts().set(f64::from(self.reset_attempts));
+        warn!(target: "derivation", %error, attempt = self.reset_attempts, ?delay, ?retry, "Scheduling pipeline reset retry");
+        self.reset_retry = Some((Instant::now() + delay, retry));
     }
 
     /// Process only the backlog present at expiry. A queued replacement wins, but a stream
@@ -222,7 +223,7 @@ where
         match self.pipeline.signal(reset.signal()).await {
             Ok(()) => {
                 self.reset_retry = None;
-                self.reset_delay = Duration::ZERO;
+                self.reset_attempts = 0;
                 Metrics::derivation_pending_reset_attempts().set(0.0);
                 info!(target: "derivation", head = ?reset.l2_safe_head, "Pipeline accepted reset");
             }
@@ -591,6 +592,8 @@ mod tests {
     use base_consensus_derive::{OriginProvider, PipelineResult};
     use base_consensus_safedb::{SafeDB, SafeDBReader};
     use futures::poll;
+    #[cfg(feature = "metrics")]
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
     use mockall::predicate::eq;
     use rstest::rstest;
     use tokio::{sync::oneshot, task::JoinHandle, time::advance};
@@ -675,6 +678,36 @@ mod tests {
         let (reply, rx) = oneshot::channel();
         tx.send(CurrentStateRequest(reply)).await.unwrap();
         rx.await.unwrap()
+    }
+
+    #[cfg(feature = "metrics")]
+    #[tokio::test(start_paused = true)]
+    async fn reset_gauge_reports_only_this_actors_pending_attempts() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        // A previous actor exited during backoff without clearing the shared gauge.
+        Metrics::derivation_pending_reset_attempts().set(7.0);
+        let mut pipeline = MockPipeline::new();
+        pipeline.expect_signal_error().times(2).returning(|_| Some(PipelineError::Eof.temp()));
+        pipeline.expect_signal_error().once().returning(|_| None);
+        pipeline.expect_origin().return_const(None);
+        let (tx, token, task) = start(pipeline, MockDerivationEngineClient::new());
+        tx.send(ProcessEngineSignalRequest(Box::new(reset(42).signal()))).await.unwrap();
+        for (elapsed, expected) in [(0, 1.0), (100, 2.0), (200, 0.0)] {
+            advance(Duration::from_millis(elapsed)).await;
+            tokio::task::yield_now().await;
+            state(&tx).await;
+            let (_, _, _, value) = snapshotter
+                .snapshot()
+                .into_vec()
+                .into_iter()
+                .find(|(key, ..)| key.key().name() == "base_node.derivation_pending_reset_attempts")
+                .unwrap();
+            assert_eq!(value, DebugValue::Gauge(expected.into()));
+        }
+        token.cancel();
+        task.await.unwrap().unwrap();
     }
 
     #[tokio::test(start_paused = true)]
