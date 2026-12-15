@@ -269,7 +269,7 @@ where
     /// The error a store is handed for a member whose lane predecessor was
     /// marked invalid: the account's nonce stays behind it. Advisory only:
     /// the stores park the lane whatever the kind, so `state` is approximate.
-    const fn predecessor_invalid(nonce: u64) -> InvalidPoolTransactionError {
+    pub(crate) const fn predecessor_invalid(nonce: u64) -> InvalidPoolTransactionError {
         InvalidPoolTransactionError::Consensus(InvalidTransactionError::NonceNotConsistent {
             tx: nonce,
             state: nonce.saturating_sub(1),

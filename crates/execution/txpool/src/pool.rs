@@ -6024,6 +6024,59 @@ mod tests {
         ChangedAccount { address, nonce, balance: U256::from(1_000_000_000_000_000_000u64) }
     }
 
+    /// Holds one transaction, as a build's resting set holds an unsatisfied validity head.
+    struct HoldOne(TxHash);
+
+    impl BestTransactionsHold<BasePooledTransaction> for HoldOne {
+        fn hold(&mut self, transaction: &ValidPoolTransaction<BasePooledTransaction>) -> bool {
+            *transaction.hash() == self.0
+        }
+
+        fn record_duration(&mut self, _duration: Duration) {}
+    }
+
+    /// A held validity head buffers only its direct standard successor: the merge drops the rest
+    /// of the queued run instead of handing every member to the parking iterator. The sender's
+    /// other nonce channels are separate lanes and are still yielded.
+    #[tokio::test]
+    async fn held_validity_head_drops_its_queued_run_beyond_the_successor() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let other = funded_signer(&client);
+        let validity0 = add(&pool, validity_1559(&signer, 0, 1_000)).await;
+        let standard1 = add(&pool, signed_1559_with_fees(&signer, 1, 1_000, 900)).await;
+        let standard2 = add(&pool, signed_1559_with_fees(&signer, 2, 1_000, 950)).await;
+        let unrelated = add(&pool, signed_1559_with_fees(&other, 0, 1_000, 500)).await;
+        let channel = add(&pool, self_paid_eoa_base_tx(&signer, U256::from(7), 0, 0, 700)).await;
+        assert!(is_queued(&pool, standard1) && is_queued(&pool, standard2));
+
+        let attributes = BestTransactionsAttributes::new(0, None);
+        let mut best = pool.best_transactions_with_attributes_and_parking(
+            attributes,
+            Some(Box::new(HoldOne(validity0))),
+            None,
+        );
+        let commit_all = |best: &mut Box<dyn ParkableBestTransactions<BasePooledTransaction>>| {
+            let mut yielded = Vec::new();
+            while let Some(transaction) = best.next() {
+                best.mark_committed(&transaction);
+                yielded.push(*transaction.hash());
+            }
+            yielded
+        };
+        assert_eq!(commit_all(&mut best), vec![channel, unrelated]);
+
+        assert!(best.promote(validity0));
+        assert_eq!(commit_all(&mut best), vec![validity0, standard1], "the rest of the run waits");
+        drop(best);
+
+        // The trimming is local to that build: once the block lands, the next build yields the
+        // rest of the run.
+        commit_block(&pool, 1, vec![account_at(signer.address(), 2)], vec![validity0, standard1]);
+        let mut best = pool.best_transactions_with_attributes(attributes);
+        assert_eq!(best.next().map(|transaction| *transaction.hash()), Some(standard2));
+    }
+
     #[tokio::test]
     async fn every_validity_transaction_kind_lands_in_the_validity_pool() {
         let (pool, client) = build_integration_pool();
