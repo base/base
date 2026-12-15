@@ -10,6 +10,7 @@
 /// active spec.
 ///
 /// [`DynPrecompile`]: alloy_evm::precompiles::DynPrecompile
+#[cfg(feature = "revm")]
 macro_rules! base_precompile {
     ($id:expr, storage_features: $storage_features:expr, |$ctx:ident, $calldata:ident| $impl:expr $(,)?) => {{
         ::alloy_evm::precompiles::DynPrecompile::new_stateful(
@@ -33,6 +34,7 @@ macro_rules! base_precompile {
     }};
 }
 
+#[cfg(feature = "revm")]
 pub(crate) use base_precompile;
 
 /// Decodes calldata into the requested ABI interface call or returns an unknown selector error.

@@ -14,7 +14,9 @@ pub use versions::{PolicyAbi, PolicyVersion, PolicyVersions};
 mod logic;
 pub use logic::{PolicyRegistryLogic, PolicyRegistryV1, PolicyRegistryV2, PolicyRegistryV3};
 
+#[cfg(feature = "revm")]
 mod precompile;
+#[cfg(feature = "revm")]
 pub use precompile::PolicyRegistryPrecompile;
 
 mod storage;

@@ -21,6 +21,22 @@ the native B-20 token system. Those exports cover the activation registry, polic
 factory, default B-20 token, stablecoin token, security token, and the reusable role, pause, policy,
 permit, and accounting helpers used by those precompiles.
 
+## Execution engines
+
+Native precompile logic (each `*Storage` dispatcher and the B-20 token `run` functions) is
+engine-neutral: it runs on a `base-precompile-storage` `StorageCtx`. Engine bindings, including the
+per-precompile entry types such as `NonceManager` and `B20Factory`, sit behind a cargo feature:
+
+| Feature | Entry point | Engine |
+| --- | --- | --- |
+| `revm` (default) | `BasePrecompiles::install*` builds an alloy-evm `PrecompilesMap` | revm |
+
+Native precompiles reject `DELEGATECALL`/`CALLCODE` with `DelegateCallNotAllowed` and zero gas, and
+price storage with the Osaka gas schedule whatever the active spec. B-20 token addresses are
+resolved on lookup, so they are neither listed among the precompile addresses nor pre-warmed. The
+fork-specific input-size limits (`GRANITE_MAX_INPUT_SIZE` and friends) are available without the
+`revm` feature.
+
 ## Behavior
 
 Bedrock, Regolith, Canyon, and Ecotone use the matching Ethereum precompile set for their execution
