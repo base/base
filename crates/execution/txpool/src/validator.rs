@@ -23,7 +23,8 @@ use base_execution_base_tx::{
     TransactionAuthorizer, TxAuthError,
 };
 use base_precompile_storage::{
-    BasePrecompileError, PrecompileStorageProvider, StorageCtx, validate_loaded_code_presence,
+    AccountInfo, BasePrecompileError, Bytecode, PrecompileStorageProvider, StorageCheckpoint,
+    StorageCtx, validate_loaded_code_presence,
 };
 use parking_lot::RwLock;
 use reth_chainspec::{ChainSpecProvider, EthChainSpec};
@@ -40,10 +41,6 @@ use reth_transaction_pool::{
     TransactionValidator,
     error::{InvalidPoolTransactionError, PoolTransactionError},
     validate::ValidTransaction,
-};
-use revm::{
-    context::journaled_state::JournalCheckpoint,
-    state::{AccountInfo, Bytecode},
 };
 
 use crate::{
@@ -154,8 +151,11 @@ impl PrecompileStorageProvider for StateProviderPrecompileStorage<'_> {
     ) -> Result<(), BasePrecompileError> {
         let account =
             self.state.basic_account(&address).map_err(Self::provider_error)?.unwrap_or_default();
-        let account_info = AccountInfo::from(account);
-        f(&account_info);
+        f(&AccountInfo {
+            balance: account.balance,
+            nonce: account.nonce,
+            code_hash: account.get_bytecode_hash(),
+        });
         Ok(())
     }
 
@@ -173,15 +173,18 @@ impl PrecompileStorageProvider for StateProviderPrecompileStorage<'_> {
         let code = if expected_hash == B256::ZERO || expected_hash == KECCAK_EMPTY {
             Bytecode::default()
         } else {
-            self.state
-                .bytecode_by_hash(&expected_hash)
-                .map_err(Self::provider_error)?
-                .ok_or_else(|| {
-                    BasePrecompileError::Fatal(
-                        "account code unavailable for non-empty code hash".into(),
-                    )
-                })?
-                .0
+            Bytecode::from(
+                &self
+                    .state
+                    .bytecode_by_hash(&expected_hash)
+                    .map_err(Self::provider_error)?
+                    .ok_or_else(|| {
+                        BasePrecompileError::Fatal(
+                            "account code unavailable for non-empty code hash".into(),
+                        )
+                    })?
+                    .0,
+            )
         };
         validate_loaded_code_presence(expected_hash, &code)?;
         f(&code);
@@ -283,13 +286,13 @@ impl PrecompileStorageProvider for StateProviderPrecompileStorage<'_> {
         Address::ZERO
     }
 
-    fn checkpoint(&mut self) -> JournalCheckpoint {
-        JournalCheckpoint::default()
+    fn checkpoint(&mut self) -> StorageCheckpoint {
+        StorageCheckpoint::new(0)
     }
 
     fn commit_latest_checkpoint(&mut self) {}
 
-    fn checkpoint_revert(&mut self, _checkpoint: JournalCheckpoint) {}
+    fn checkpoint_revert(&mut self, _checkpoint: StorageCheckpoint) {}
 
     fn metered_keccak256(&mut self, data: &[u8]) -> Result<B256, BasePrecompileError> {
         Ok(alloy_primitives::keccak256(data))
