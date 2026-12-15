@@ -397,9 +397,11 @@ impl SidecarUsage {
         recorded
     }
 
-    /// Moves the epoch past the retained window and records it, so no
-    /// validation from before this call is trusted. Recorded balances keep
-    /// backing pooled transactions' tips until an update names their sender.
+    /// Moves the epoch past the retained window and records it, so validity
+    /// admissions validated before this call are rejected. Recorded balances
+    /// keep backing pooled transactions' tips until an update names their
+    /// sender. A validation from before this call can still replace a pooled
+    /// sender's recorded balance, but only with one read no earlier than it.
     fn forget_balances(&mut self) {
         self.balance_epoch += RECENT_BALANCE_BATCHES as u64 + 1;
         self.balances_forgotten_at = self.balance_epoch;
