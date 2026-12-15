@@ -2,7 +2,7 @@
 //! transaction coinbase tip, can be paid.
 
 use alloy_primitives::{Address, U256};
-use base_common_evm::{BaseFeature, BaseSpecId, L1BlockInfo};
+use base_common_evm::{BaseSpecId, L1BlockInfo};
 use base_execution_base_tx::FeeCheck;
 use base_execution_txpool::BasePooledTx;
 use revm::Database;
@@ -186,20 +186,18 @@ impl CoinbaseTipAffordability {
         }
         let encoded = tx.encoded_2718();
         self.l1_block_info.clear_tx_l1_cost();
-        let l1_cost = self.l1_block_info.calculate_tx_l1_cost_with_fastlz_size(
+        // Fill the L1 cost cache from the pooled `FastLZ` size, as `tx_cost_with_tx` does for
+        // execution, so `tx_cost` charges the same L1 and operator fees without recompressing.
+        self.l1_block_info.calculate_tx_l1_cost_with_fastlz_size(
             &encoded,
             Some(tx.fastlz_size()),
             self.spec,
         );
-        let operator_cost = if self.spec.is_feature_enabled(BaseFeature::OperatorFee) {
-            self.l1_block_info.operator_fee_charge(&encoded, U256::from(tx.gas_limit()), self.spec)
-        } else {
-            U256::ZERO
-        };
+        let additional_cost =
+            self.l1_block_info.tx_cost(&encoded, U256::from(tx.gas_limit()), self.spec);
         // Execution's order: the L1 and operator fees come off first, then gas at the
         // fee cap plus value, where an overflow is its own error, not a lack of funds.
-        let Some(balance) = account.balance.checked_sub(l1_cost.saturating_add(operator_cost))
-        else {
+        let Some(balance) = account.balance.checked_sub(additional_cost) else {
             return true;
         };
         u128::from(tx.gas_limit())
