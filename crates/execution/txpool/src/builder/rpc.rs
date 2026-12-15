@@ -5,7 +5,7 @@ use std::{
 };
 
 use alloy_consensus::Transaction as _;
-use alloy_primitives::{Address, TxHash};
+use alloy_primitives::{Address, TxHash, keccak256};
 use base_bundles::MeterBundleResponse;
 use base_observability_events::{
     TransactionEventProducer, TransactionEventType, transaction_event,
@@ -190,6 +190,14 @@ where
 {
     async fn insert_validated_transaction(&self, tx: ValidatedTransaction<E>) -> RpcResult<()> {
         debug!(sender = %tx.sender, "rpc::insert_validated_transaction");
+        if let Some((tx_hash, result)) = self.pre_decode_already_pooled(&tx) {
+            let origin = if tx.extensions.is_empty() {
+                TransactionOrigin::External
+            } else {
+                TransactionOrigin::Private
+            };
+            return self.finish_insert(tx_hash, origin, None, tx.raw.len(), tx.metering, result);
+        }
         let (origin, pool_tx, metering) = self.prepare_insert(tx)?;
         let (tx_hash, encoded_len) = (*pool_tx.hash(), pool_tx.encoded_length());
         if let Some(result) = self.already_pooled(tx_hash) {
@@ -215,6 +223,17 @@ where
         let mut admitted = Vec::with_capacity(txs.len());
         let mut batch = Vec::with_capacity(txs.len());
         for (index, tx) in txs.into_iter().enumerate() {
+            if let Some((tx_hash, result)) = self.pre_decode_already_pooled(&tx) {
+                let origin = if tx.extensions.is_empty() {
+                    TransactionOrigin::External
+                } else {
+                    TransactionOrigin::Private
+                };
+                results[index] = self
+                    .finish_insert(tx_hash, origin, None, tx.raw.len(), tx.metering, result)
+                    .err();
+                continue;
+            }
             match self.prepare_insert(tx) {
                 Ok((origin, pool_tx, metering)) => {
                     let (tx_hash, encoded_len) = (*pool_tx.hash(), pool_tx.encoded_length());
@@ -234,6 +253,9 @@ where
                 }
                 Err(error) => results[index] = Some(error),
             }
+        }
+        if batch.is_empty() {
+            return Ok(results);
         }
         let start = Instant::now();
         let outcomes = self.pool.add_transactions_with_origins(batch).await;
@@ -297,6 +319,20 @@ where
         }
         BuilderApiMetrics::txs_rejected(label).increment(1);
         Some(error)
+    }
+
+    fn pre_decode_already_pooled(
+        &self,
+        tx: &ValidatedTransaction<E>,
+    ) -> Option<(TxHash, PoolResult<AddedTransactionOutcome>)>
+    where
+        E: ValidatedTransactionExtensions<BasePooledTransaction>,
+    {
+        if tx.raw.is_empty() || (!tx.extensions.is_empty() && !self.accept_extensions) {
+            return None;
+        }
+        let tx_hash = keccak256(&tx.raw);
+        self.already_pooled(tx_hash).map(|result| (tx_hash, result))
     }
 }
 
