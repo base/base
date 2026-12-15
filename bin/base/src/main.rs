@@ -15,6 +15,7 @@ static ALLOC: reth_cli_util::allocator::Allocator = reth_cli_util::allocator::ne
 static MALLOC_CONF: &[u8] = b"prof:true,prof_active:true,lg_prof_sample:19\0";
 
 fn main() {
+    base_reth_cli::init_keccak_cache!();
     // Keep reth_info and network identity aligned with the Base binary version.
     base_reth_cli::init_reth!();
     base_reth_cli::init_snapshots!();

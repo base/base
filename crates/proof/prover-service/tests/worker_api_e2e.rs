@@ -110,6 +110,7 @@ async fn drain_claimable_compressed_jobs(repo: &ProofRequestRepo) {
         zk_backends: vec![ZkBackend::Cluster],
         lock_duration_seconds: 3600,
         max_attempts: u32::MAX,
+        abandon_cooldown_base_seconds: WorkerQueueConfig::DEFAULT_ABANDON_COOLDOWN_BASE_SECONDS,
     };
 
     while repo

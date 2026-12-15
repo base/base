@@ -13,9 +13,9 @@ use std::{
     time::Duration,
 };
 
-use alloy_consensus::SignableTransaction;
+use alloy_consensus::{SignableTransaction, Transaction};
 use alloy_eips::BlockNumberOrTag;
-use alloy_json_rpc::{RequestPacket, ResponsePacket};
+use alloy_json_rpc::{ErrorPayload, RequestPacket, Response, ResponsePacket, ResponsePayload};
 use alloy_network::{EthereumWallet, TxSigner};
 use alloy_node_bindings::Anvil;
 use alloy_primitives::{Address, B256, Bytes, Signature, U256};
@@ -25,6 +25,7 @@ use alloy_signer_local::PrivateKeySigner;
 use alloy_transport::{BoxTransport, TransportError, TransportErrorKind, TransportFut};
 use async_trait::async_trait;
 use base_tx_manager::{NoopTxMetrics, SendState, SimpleTxManager, TxCandidate, TxManagerConfig};
+use tokio::sync::Notify;
 
 pub const TEST_RECIPIENT: Address = Address::with_last_byte(0x42);
 pub const SAFE_ABORT_DEPTH: u64 = 3;
@@ -99,6 +100,97 @@ pub async fn setup_losing_first_publish_answer(
     (manager, anvil, publishes)
 }
 
+/// Creates a [`SimpleTxManager`] over a fresh Anvil instance whose first
+/// `eth_sendRawTransaction` is intercepted with `action`, notifying `entered`
+/// once the intercept runs.
+pub async fn setup_with_first_publish_action(
+    config: TxManagerConfig,
+    action: FirstPublishAction,
+) -> (SimpleTxManager<RootProvider>, alloy_node_bindings::AnvilInstance, Arc<Notify>) {
+    let (provider, wallet, anvil) = setup_anvil();
+    let entered = Arc::new(Notify::new());
+    let transport = InterceptFirstPublish {
+        inner: provider.client().transport().clone(),
+        action,
+        entered: Arc::clone(&entered),
+        publishes: Arc::new(AtomicUsize::new(0)),
+    };
+    let provider = RootProvider::new(RpcClient::new(transport, true));
+    let (manager, anvil) = setup_manager(provider, wallet, anvil, config).await;
+    (manager, anvil, entered)
+}
+
+/// How [`InterceptFirstPublish`] handles the first `eth_sendRawTransaction`.
+#[derive(Debug, Clone, Copy)]
+pub enum FirstPublishAction {
+    /// Returns a JSON-RPC `nonce too high` error without forwarding to Anvil.
+    NonceTooHigh,
+    /// Hangs before forwarding to Anvil.
+    HangBeforeNode,
+    /// Forwards to Anvil and then hangs before returning the answer.
+    HangAfterNode,
+}
+
+/// Hand-rolled transport intercepting the first `eth_sendRawTransaction` against
+/// a live Anvil node so tests can drop `send()` at exact RPC boundaries.
+#[derive(Debug, Clone)]
+struct InterceptFirstPublish {
+    inner: BoxTransport,
+    action: FirstPublishAction,
+    entered: Arc<Notify>,
+    publishes: Arc<AtomicUsize>,
+}
+
+impl tower::Service<RequestPacket> for InterceptFirstPublish {
+    type Response = ResponsePacket;
+    type Error = TransportError;
+    type Future = TransportFut<'static>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, request: RequestPacket) -> Self::Future {
+        let is_first = request.method_names().any(|m| m == "eth_sendRawTransaction")
+            && self.publishes.fetch_add(1, Ordering::SeqCst) == 0;
+        if !is_first {
+            return self.inner.call(request);
+        }
+        let entered = Arc::clone(&self.entered);
+        match self.action {
+            FirstPublishAction::NonceTooHigh => {
+                let id = match request {
+                    RequestPacket::Single(req) => req.id().clone(),
+                    RequestPacket::Batch(_) => unreachable!("single RPC requests only"),
+                };
+                Box::pin(async move {
+                    entered.notify_one();
+                    Ok(ResponsePacket::Single(Response {
+                        id,
+                        payload: ResponsePayload::Failure(ErrorPayload {
+                            code: -32000,
+                            message: "nonce too high".into(),
+                            data: None,
+                        }),
+                    }))
+                })
+            }
+            FirstPublishAction::HangBeforeNode => Box::pin(async move {
+                entered.notify_one();
+                std::future::pending().await
+            }),
+            FirstPublishAction::HangAfterNode => {
+                let answer = self.inner.call(request);
+                Box::pin(async move {
+                    let _ = answer.await;
+                    entered.notify_one();
+                    std::future::pending().await
+                })
+            }
+        }
+    }
+}
+
 /// How [`LoseFirstPublishAnswer`] loses the answer to the first publish.
 #[derive(Debug, Clone, Copy)]
 pub enum LostAnswer {
@@ -160,6 +252,17 @@ pub async fn wait_for_publication(provider: &RootProvider, sender: Address) {
     })
     .await
     .expect("the transaction should reach the mempool within 5 s");
+}
+
+/// Returns the nonce of a transaction fetched from `provider`.
+pub async fn tx_nonce(provider: &RootProvider, tx_hash: B256) -> u64 {
+    provider
+        .get_transaction_by_hash(tx_hash)
+        .await
+        .expect("should fetch tx")
+        .expect("tx should exist")
+        .inner
+        .nonce()
 }
 
 /// Returns the only transaction in Anvil's mempool.

@@ -23,7 +23,7 @@ mod unix_millis;
 pub use unix_millis::UnixMillis;
 
 mod limits;
-pub use limits::{InflightCounters, PayerBook};
+pub use limits::{FeeCaps, InflightCounters, PayerBook};
 
 mod validator;
 pub use validator::{BaseL1BlockInfo, BaseTransactionValidator, BaseTxPoolError};

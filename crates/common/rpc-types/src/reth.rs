@@ -71,8 +71,20 @@ impl<Spec, Block: BlockEnvironment> TryIntoTxEnv<BaseRevm<TxEnv>, Spec, Block>
         if self.as_base_tx().is_some() {
             return Err(BaseTxEnvError::TxBaseUnsupported);
         }
+        let max_fee_per_gas = self.as_ref().max_fee_per_gas;
+        let mut base: TxEnv = self.as_ref().clone().try_into_tx_env(evm_env)?;
+        // The standard conversion prices an EIP-1559 request at its effective gas price.
+        // Keep the fee cap as the price instead, as a signed transaction carries it, so the
+        // gas the sender can afford is bounded by `gas * maxFeePerGas + value`, the same
+        // balance the transaction pool requires. The EVM still charges
+        // `min(maxFeePerGas, baseFee + maxPriorityFeePerGas)`; a missing tip is zero, since
+        // revm would otherwise charge the full cap.
+        if let Some(max_fee_per_gas) = max_fee_per_gas {
+            base.gas_price = max_fee_per_gas;
+            base.gas_priority_fee.get_or_insert(0);
+        }
         Ok(BaseRevm {
-            base: self.as_ref().clone().try_into_tx_env(evm_env)?,
+            base,
             enveloped_tx: Some(Bytes::new()),
             enveloped_tx_fastlz_size: None,
             deposit: Default::default(),
@@ -123,6 +135,7 @@ impl SignableTxRequest<BaseTxEnvelope> for BaseTransactionRequest {
 mod tests {
     use alloy_primitives::address;
     use base_common_consensus::{TxBaseConstants, TxBaseSigned, TxBaseStructuralError};
+    use revm::context_interface::Transaction as RevmTransaction;
     use serde_json::json;
 
     use super::*;
@@ -171,6 +184,33 @@ mod tests {
             serde_json::from_value(json!({ "from": FROM, "to": SENDER })).unwrap();
         let tx = TryIntoTxEnv::<BaseRevm<TxEnv>, _, _>::try_into_tx_env(plain, &env).unwrap();
         assert!(tx.base_tx.is_none());
+    }
+
+    /// An EIP-1559 request keeps its fee cap as the price, which bounds the gas the sender
+    /// can afford, while the EVM charges base fee + tip, or the base fee when no tip is given.
+    #[test]
+    fn standard_tx_env_keeps_the_fee_cap_as_price() {
+        let mut env = EvmEnv::<revm::primitives::hardfork::SpecId>::default();
+        env.block_env.basefee = 7;
+        let convert = |request: serde_json::Value| {
+            let request: BaseTransactionRequest = serde_json::from_value(request).unwrap();
+            TryIntoTxEnv::<BaseRevm<TxEnv>, _, _>::try_into_tx_env(request, &env).unwrap()
+        };
+
+        let tx = convert(
+            json!({ "to": SENDER, "maxFeePerGas": "0x100", "maxPriorityFeePerGas": "0x2" }),
+        );
+        assert_eq!(tx.base.gas_price, 0x100);
+        assert_eq!(RevmTransaction::effective_gas_price(&tx, 7), 9);
+
+        let tx = convert(json!({ "to": SENDER, "maxFeePerGas": "0x100" }));
+        assert_eq!(tx.base.gas_price, 0x100);
+        assert_eq!(RevmTransaction::effective_gas_price(&tx, 7), 7);
+
+        // A legacy gas price is unchanged.
+        let tx = convert(json!({ "to": SENDER, "gasPrice": "0x10" }));
+        assert_eq!(tx.base.gas_price, 0x10);
+        assert_eq!(RevmTransaction::effective_gas_price(&tx, 7), 0x10);
     }
 
     #[test]

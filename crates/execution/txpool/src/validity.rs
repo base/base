@@ -173,8 +173,8 @@ pub struct PredicateContext {
 /// `block_number` predicate compares the block currently being built against
 /// `value`. It and `flashblock_index` accept only `op` and `value`;
 /// `flashblock_index` is rejected at ingress and never holds.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-#[serde(tag = "type", content = "params", rename_all = "snake_case", deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "type", content = "params", rename_all = "snake_case")]
 pub enum ValidityPredicate {
     /// Compares an account balance with a value.
     Balance {
@@ -201,7 +201,6 @@ pub enum ValidityPredicate {
         /// Storage slot to read.
         slot: U256,
         /// Bit mask applied to the loaded storage value.
-        #[serde(default = "ValidityPredicate::default_mask")]
         mask: U256,
         /// Comparison to apply to the masked storage value.
         op: ValidityOperator,
@@ -485,6 +484,80 @@ impl ValidityPredicate {
     }
 }
 
+/// Decodes the `type`/`params` representation without buffering `params`.
+///
+/// A derived adjacently tagged decoder buffers `params` into an unbounded
+/// generic tree when it precedes `type`. Here `params` decodes straight into a
+/// fixed set of typed fields, so either key order is rejected at the
+/// first invalid token, and the fields are checked against `type` afterwards.
+impl<'de> serde::Deserialize<'de> for ValidityPredicate {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum Kind {
+            Balance,
+            Nonce,
+            Storage,
+            BlockNumber,
+            FlashblockIndex,
+        }
+
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Params {
+            address: Option<Address>,
+            slot: Option<U256>,
+            mask: Option<U256>,
+            op: ValidityOperator,
+            value: U256,
+        }
+
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Predicate {
+            #[serde(rename = "type")]
+            kind: Kind,
+            params: Params,
+        }
+
+        let predicate = Predicate::deserialize(deserializer)?;
+        let params = predicate.params;
+        let expected: &'static [&'static str] = match predicate.kind {
+            Kind::Storage => &["address", "slot", "mask", "op", "value"],
+            Kind::Balance | Kind::Nonce => &["address", "op", "value"],
+            Kind::BlockNumber | Kind::FlashblockIndex => &["op", "value"],
+        };
+        for (field, present) in [
+            ("address", params.address.is_some()),
+            ("slot", params.slot.is_some()),
+            ("mask", params.mask.is_some()),
+        ] {
+            if present && !expected.contains(&field) {
+                return Err(de::Error::unknown_field(field, expected));
+            }
+        }
+
+        let address = || params.address.ok_or_else(|| de::Error::missing_field("address"));
+        let (op, value) = (params.op, params.value);
+        Ok(match predicate.kind {
+            Kind::Balance => Self::Balance { address: address()?, op, value },
+            Kind::Nonce => Self::Nonce { address: address()?, op, value },
+            Kind::Storage => Self::Storage {
+                address: address()?,
+                slot: params.slot.ok_or_else(|| de::Error::missing_field("slot"))?,
+                mask: params.mask.unwrap_or_else(Self::default_mask),
+                op,
+                value,
+            },
+            Kind::BlockNumber => Self::BlockNumber { op, value },
+            Kind::FlashblockIndex => Self::FlashblockIndex { op, value },
+        })
+    }
+}
+
 /// Deserializes a sequence of [`ValidityPredicate`] while rejecting the batch as
 /// soon as it exceeds [`DEFAULT_MAX_VALIDITY_PREDICATES`].
 ///
@@ -646,6 +719,70 @@ mod tests {
         let flattened = r#"{"type":"balance","address":"0x1111111111111111111111111111111111111111","op":"=","value":"0x0"}"#;
 
         assert!(serde_json::from_str::<ValidityPredicate>(flattened).is_err());
+    }
+
+    #[test]
+    fn predicate_json_rejects_params_before_type_without_reading_the_whole_value() {
+        let valid = r#"{"params":{"address":"0x1111111111111111111111111111111111111111","slot":"0x7","op":"=","value":"0x12ab"},"type":"storage"}"#;
+        assert_eq!(
+            serde_json::from_str::<ValidityPredicate>(valid).unwrap(),
+            ValidityPredicate::Storage {
+                address: Address::repeat_byte(0x11),
+                slot: U256::from(7),
+                mask: U256::MAX,
+                op: ValidityOperator::Equal,
+                value: U256::from(0x12ab),
+            }
+        );
+
+        // An invalid `params` value listed before `type` must be rejected at its
+        // first invalid token, not after the decoder has buffered all of it.
+        let nested = format!("{}0{}", "[".repeat(100), "]".repeat(100));
+        let invalid =
+            format!(r#"{{"params":[{}],"type":"balance"}}"#, vec![nested; 5_000].join(","));
+        let mut reader = std::io::Cursor::new(invalid.as_bytes());
+        assert!(serde_json::from_reader::<_, ValidityPredicate>(&mut reader).is_err());
+        assert!(reader.position() < 64, "consumed {} bytes", reader.position());
+    }
+
+    #[test]
+    fn predicate_json_reads_null_optional_fields_and_positional_forms_as_their_object_form() {
+        let address = "0x1111111111111111111111111111111111111111";
+        let storage = ValidityPredicate::Storage {
+            address: Address::repeat_byte(0x11),
+            slot: U256::from(7),
+            mask: U256::MAX,
+            op: ValidityOperator::Equal,
+            value: U256::from(0x12ab),
+        };
+        let accepted = [
+            (
+                json!({"type": "storage", "params": {"address": address, "slot": "0x7", "mask": null, "op": "=", "value": "0x12ab"}}),
+                storage.clone(),
+            ),
+            (json!(["storage", [address, "0x7", null, "=", "0x12ab"]]), storage),
+            (
+                json!({"type": "balance", "params": [address, null, null, ">=", "0x1"]}),
+                ValidityPredicate::Balance {
+                    address: Address::repeat_byte(0x11),
+                    op: ValidityOperator::GreaterThanOrEqual,
+                    value: U256::from(1),
+                },
+            ),
+        ];
+        for (input, expected) in accepted {
+            assert_eq!(serde_json::from_value::<ValidityPredicate>(input).unwrap(), expected);
+        }
+
+        let rejected = [
+            json!({"type": "balance", "params": {"address": null, "op": "=", "value": "0x0"}}),
+            json!(["nonce", [null, null, null, "=", "0x0"]]),
+            json!({"type": "block_number", "params": {"mask": "0x1", "op": "=", "value": "0x0"}}),
+            json!(["balance", [address, "0x7", null, "=", "0x0"]]),
+        ];
+        for input in rejected {
+            assert!(serde_json::from_value::<ValidityPredicate>(input.clone()).is_err(), "{input}");
+        }
     }
 
     #[test]

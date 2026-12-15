@@ -73,4 +73,5 @@ pub use everest::ensure_base_tx_system_accounts;
 mod executor;
 pub use executor::{
     BaseBlockExecutionCtx, BaseBlockExecutor, BaseBlockExecutorFactory, BaseTxResult,
+    SimulationEncoding,
 };
