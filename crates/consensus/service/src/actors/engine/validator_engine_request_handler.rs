@@ -196,9 +196,7 @@ where
                                     .processor
                                     .notify_derivation_of_reset(safe_head)
                                     .await
-                                    .map_err(|error| {
-                                        EngineClientError::ResetForkchoiceError(error.to_string())
-                                    });
+                                    .map_err(|error| EngineClientError::from_reset_error(&error));
                                 let unsafe_after =
                                     self.processor.engine_state().sync_state.unsafe_head();
                                 let outcome = if response.is_ok() {
@@ -230,8 +228,7 @@ where
                                     unsafe_before,
                                     self.processor.engine_state().sync_state.unsafe_head(),
                                 );
-                                let response =
-                                    Err(EngineClientError::ResetForkchoiceError(error.to_string()));
+                                let response = Err(EngineClientError::from_reset_error(&error));
                                 if result_tx.send(response).await.is_err() {
                                     warn!(target: "engine", "Sending reset response failed");
                                     return Err(error);

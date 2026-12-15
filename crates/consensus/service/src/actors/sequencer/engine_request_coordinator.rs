@@ -376,7 +376,7 @@ where
                     .finish(
                         ResetRequestOutcome::DerivationNotificationFailed,
                         self.processor.engine_state().sync_state.unsafe_head(),
-                        Err(EngineClientError::ResetForkchoiceError(error.to_string())),
+                        Err(EngineClientError::from_reset_error(&error)),
                     )
                     .await;
                 if self.is_shadow_active() {
@@ -392,10 +392,8 @@ where
         } else {
             ResetRequestOutcome::Failed
         };
-        let response_payload = reset_res
-            .as_ref()
-            .map(|_| ())
-            .map_err(|e| EngineClientError::ResetForkchoiceError(e.to_string()));
+        let response_payload =
+            reset_res.as_ref().map(|_| ()).map_err(EngineClientError::from_reset_error);
         let reset_succeeded = reset_res.is_ok();
         if !responder.finish(reset_outcome, unsafe_after, response_payload).await {
             reset_res?;

@@ -1,7 +1,7 @@
 //! The derivation actor, its engine client, finalizer, requests and state machine.
 
 mod actor;
-pub use actor::{DerivationActor, DerivationError};
+pub use actor::{DerivationActor, DerivationError, DerivationResetRetry};
 
 mod engine_client;
 pub use engine_client::{DerivationEngineClient, QueuedDerivationEngineClient};

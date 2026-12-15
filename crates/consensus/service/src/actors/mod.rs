@@ -32,8 +32,8 @@ pub use rpc::{
 mod derivation;
 pub use derivation::{
     DerivationActor, DerivationActorRequest, DerivationClientError, DerivationClientResult,
-    DerivationEngineClient, DerivationError, DerivationState, DerivationStateMachine,
-    DerivationStateTransitionError, DerivationStateUpdate, L2Finalizer,
+    DerivationEngineClient, DerivationError, DerivationResetRetry, DerivationState,
+    DerivationStateMachine, DerivationStateTransitionError, DerivationStateUpdate, L2Finalizer,
     QueuedDerivationEngineClient,
 };
 
