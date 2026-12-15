@@ -13,7 +13,7 @@ workspace = true
 [dependencies]
 # reth
 reth-cli.workspace = true
-reth-tasks.workspace = true
+reth-tasks = { workspace = true, features = ["rayon"] }
 reth-discv4.workspace = true
 reth-discv5.workspace = true
 reth-db-api.workspace = true

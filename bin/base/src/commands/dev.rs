@@ -6,12 +6,11 @@ use alloy_rpc_types_engine::JwtSecret;
 use base_common_chains::ChainConfig;
 use base_consensus_engine::{EngineEndpoint, InMemoryTransport};
 use base_consensus_node::{StandaloneDevChain, StandaloneImpersonationQueue};
-use base_execution_cli::ExecutionNodeConfigArgs;
+use base_execution_cli::{ExecutionNodeConfigArgs, try_cli_runner_from_engine};
 use base_node_core::args::RollupArgs;
 use base_node_runner::{BaseNodeExtension, BaseNodeRunner, FromExtensionConfig, NodeHooks};
 use clap::Args;
 use eyre::OptionExt;
-use reth_cli_runner::CliRunner;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
@@ -73,7 +72,8 @@ impl DevCommand {
         let (consensus_failure_tx, consensus_failure) = mpsc::channel();
         let impersonation = StandaloneImpersonationQueue::default();
 
-        CliRunner::try_default_runtime()?.run_command_until_exit(|ctx| async move {
+        let runner = try_cli_runner_from_engine(&execution.node_config.engine)?;
+        runner.run_command_until_exit(|ctx| async move {
             let task_executor = ctx.task_executor.clone();
             info!(target: "base::dev", "starting execution node; database checks can take a while");
             let builder = execution.into_default_node_builder(ctx)?;

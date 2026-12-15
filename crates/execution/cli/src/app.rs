@@ -15,7 +15,8 @@ use tracing::{info, warn};
 
 use crate::{
     Cli,
-    commands::{MaintenanceCommand, RethMaintenanceSubcommand},
+    commands::{Commands, MaintenanceCommand, RethMaintenanceSubcommand},
+    try_cli_runner_from_engine,
 };
 
 /// A wrapper around a parsed CLI that handles command execution.
@@ -61,7 +62,10 @@ where
     ) -> Result<()> {
         let runner = match self.runner.take() {
             Some(runner) => runner,
-            None => CliRunner::try_default_runtime()?,
+            None => match &self.cli.command {
+                Commands::Node(command) => try_cli_runner_from_engine(&command.engine)?,
+                _ => CliRunner::try_default_runtime()?,
+            },
         };
 
         // add network name to logs dir
