@@ -45,13 +45,12 @@ static BUILDER_HOST: LazyLock<String> = LazyLock::new(|| {
 /// individual calls.
 pub const MAX_VALIDATED_INSERT_BATCH: usize = 1024;
 
-/// How long a builder answers repeat inserts of a transaction its pool rejected with that
-/// rejection, without validating it again.
+/// Maximum time a builder remembers a pool rejection across periodic mempool resends.
 ///
-/// Mempool nodes resend a pending transaction every few seconds whatever the builder answered, so
-/// a transaction the builder's pool rejects but a mempool node keeps would otherwise be validated
-/// again on every resend from every node. Longer than the resend interval; a transaction that
-/// becomes admissible within this window waits out the rest of it.
+/// Without [`BuilderApiImpl::with_price_bumps`], replacements go through normal pool admission.
+/// Otherwise, the builder replays an underpriced replacement rejection only if the incumbent's
+/// hash still matches the recorded hash and the replacement still fails the configured price
+/// bump check. Otherwise, the builder retries admission on that resend without waiting for expiry.
 pub const REJECTED_INSERT_TTL: Duration = Duration::from_secs(30);
 
 /// Most rejected transactions a builder remembers; see [`REJECTED_INSERT_TTL`].
