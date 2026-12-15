@@ -13,9 +13,7 @@ use base_consensus_cli::{
 };
 use base_consensus_engine::{EngineEndpoint, InMemoryTransport};
 use base_execution_chainspec::BaseChainSpec;
-use base_execution_cli::{
-    ExecutionNodeArgs, chainspec::chain_value_parser, try_cli_runner_from_engine,
-};
+use base_execution_cli::{EngineRuntime, ExecutionNodeArgs, chainspec::chain_value_parser};
 use clap::Args;
 use tokio_util::sync::CancellationToken;
 
@@ -68,7 +66,7 @@ impl FollowCommand {
         let mut rollup_config = follow_args.load_rollup_config()?;
         Arc::make_mut(&mut execution_chain).block_time = Some(rollup_config.block_time);
 
-        let runner = try_cli_runner_from_engine(&execution.node.engine)?;
+        let runner = EngineRuntime::try_cli_runner(&execution.node.engine)?;
         runner.run_command_until_exit(|ctx| async move {
             execution
                 .standard

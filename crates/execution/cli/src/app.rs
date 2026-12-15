@@ -14,9 +14,8 @@ use reth_tracing::{Layers, TracingGuards};
 use tracing::{info, warn};
 
 use crate::{
-    Cli,
+    Cli, EngineRuntime,
     commands::{Commands, MaintenanceCommand, RethMaintenanceSubcommand},
-    try_cli_runner_from_engine,
 };
 
 /// A wrapper around a parsed CLI that handles command execution.
@@ -63,7 +62,7 @@ where
         let runner = match self.runner.take() {
             Some(runner) => runner,
             None => match &self.cli.command {
-                Commands::Node(command) => try_cli_runner_from_engine(&command.engine)?,
+                Commands::Node(command) => EngineRuntime::try_cli_runner(&command.engine)?,
                 _ => CliRunner::try_default_runtime()?,
             },
         };

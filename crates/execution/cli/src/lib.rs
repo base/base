@@ -15,8 +15,8 @@ pub mod chainspec;
 pub mod commands;
 mod node;
 pub use node::{
-    ExecutionNodeArgs, ExecutionNodeConfigArgs, ExecutionNodeLaunchConfig,
-    ExecutionNodeRuntimeConfig, runtime_config_from_engine, try_cli_runner_from_engine,
+    EngineRuntime, ExecutionNodeArgs, ExecutionNodeConfigArgs, ExecutionNodeLaunchConfig,
+    ExecutionNodeRuntimeConfig,
 };
 /// Standard Base execution-node runner wiring.
 mod standard_node;
