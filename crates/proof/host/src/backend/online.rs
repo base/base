@@ -10,7 +10,8 @@ use tokio::{sync::RwLock, time};
 use tracing::{debug, error, trace, warn};
 
 use crate::{
-    HostConfig, HostProviders, Metrics, PAYLOAD_WITNESS_RPC_TIMEOUT, SharedKeyValueStore,
+    HostConfig, HostError, HostProviders, Metrics, PAYLOAD_WITNESS_RPC_TIMEOUT,
+    SharedKeyValueStore,
     handler::{
         L1HeaderCache, L1HeaderPrefetcher, PayloadWitnessPrefetcher, handle_hint_with_prefetchers,
     },
@@ -109,6 +110,12 @@ impl HintRouter for OnlineHostBackend {
                 else {
                     break;
                 };
+
+                // Only RPC failures can succeed on a retry. Other errors, such as malformed hint
+                // data, are bugs and end the session.
+                if !matches!(e, HostError::Transport(_) | HostError::PayloadWitnessTimeout(_)) {
+                    return Err(PreimageOracleError::Other(e.to_string()));
+                }
 
                 // Retries stop once they have used one witness RPC deadline in total, so a wedged
                 // or slowly failing endpoint costs about one deadline per block, not
@@ -408,6 +415,21 @@ mod tests {
             }
             other => panic!("expected no witness retry after the budget, got {other:?}"),
         }
+    }
+
+    /// Malformed witness hint data cannot succeed on a retry, so it fails the hint and the session
+    /// instead of falling back.
+    #[tokio::test]
+    async fn fails_malformed_proactive_witness_hint() {
+        let backend =
+            witness_backend(provider_builder::<Base>().connect_mocked_client(Asserter::new()));
+        let hint = HintType::L2PayloadWitness.with_data(&[&[0u8; 8][..]]).encode();
+
+        let result = backend.route_hint(hint).await;
+        assert!(
+            matches!(result, Err(PreimageOracleError::Other(ref msg)) if msg.contains("Invalid hint data length")),
+            "expected the malformed hint to fail, got {result:?}",
+        );
     }
 
     /// A timed-out witness fetch has already used the whole retry budget, so it is not retried: a
