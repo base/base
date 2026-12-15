@@ -100,6 +100,11 @@ const GUARD_RECONCILE_BATCH: usize = 1024;
 const VALIDITY_RESUBMISSION_REQUIRES_SIGNATURE: &str =
     "validity transaction resubmission requires a sender signature";
 
+/// Most transactions a batch admits per hold of `protocol_admission_lock`, so
+/// state-diff invalidation, canonical updates and expiry sweeps wait for at
+/// most this many admissions rather than a whole batch.
+const ADMISSION_LOCK_CHUNK: usize = 32;
+
 /// A per-account canonical state delta used for mempool invalidation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AccountStateDiff {
@@ -213,6 +218,9 @@ pub(crate) mod test_utils {
         sync::{Condvar, Mutex},
         time::{Duration, Instant},
     };
+
+    /// A callback a test installs to run at a lane batch's chunk release.
+    pub(crate) type ChunkReleaseHook = parking_lot::Mutex<Option<Box<dyn FnMut() + Send>>>;
 
     /// Pauses a test-controlled pool operation until the test releases it.
     #[derive(Debug, Default)]
@@ -338,6 +346,10 @@ pub struct BaseTransactionPool<
     fee_sync_boundary_pause: Arc<test_utils::FeeUpdatePause>,
     #[cfg(test)]
     fee_check_pause: Arc<test_utils::FeeUpdatePause>,
+    /// Runs each time a lane batch releases its locks between chunks, so a
+    /// test can change state exactly there.
+    #[cfg(test)]
+    lane_chunk_release_hook: Arc<test_utils::ChunkReleaseHook>,
 }
 
 impl<Client, S, Evm, T, O> fmt::Debug for BaseTransactionPool<Client, S, Evm, T, O>
@@ -387,6 +399,8 @@ where
             fee_sync_boundary_pause: Arc::clone(&self.fee_sync_boundary_pause),
             #[cfg(test)]
             fee_check_pause: Arc::clone(&self.fee_check_pause),
+            #[cfg(test)]
+            lane_chunk_release_hook: Arc::clone(&self.lane_chunk_release_hook),
         }
     }
 }
@@ -450,6 +464,8 @@ where
             fee_sync_boundary_pause: Arc::default(),
             #[cfg(test)]
             fee_check_pause: Arc::default(),
+            #[cfg(test)]
+            lane_chunk_release_hook: Arc::default(),
         };
         {
             let _fee_guard = pool.protocol_fee_update_lock.lock();
@@ -906,7 +922,16 @@ where
             self.protocol_admission_lock.is_locked(),
             "validity lanes are re-anchored under the admission lock"
         );
-        let backing_changes = self.sidecar.pool.write().take_backing_changes();
+        // A sender leaves the backing-change set with its last sidecar
+        // transaction, so an empty sidecar has none to take.
+        let backing_changes = if self.sidecar.pool.read().is_empty() {
+            Default::default()
+        } else {
+            self.sidecar.pool.write().take_backing_changes()
+        };
+        if backing_changes.is_empty() && self.validity.pool.read().is_empty() {
+            return Vec::new();
+        }
         let rebid_lanes: Vec<_> = {
             let validity = self.validity.pool.read();
             backing_changes.iter().flat_map(|sender| validity.sender_lanes(sender)).collect()
@@ -1724,17 +1749,118 @@ where
         &self,
         transactions: Vec<(TransactionOrigin, T)>,
     ) -> Vec<PoolResult<AddedTransactionOutcome>> {
-        let keys: Vec<_> = transactions
+        let mut results: Vec<Option<PoolResult<AddedTransactionOutcome>>> =
+            (0..transactions.len()).map(|_| None).collect();
+        let keys = transactions
             .iter()
-            .map(|(origin, tx)| (*origin, *tx.hash(), tx.sender(), tx.nonce()))
+            .enumerate()
+            .map(|(index, (origin, tx))| (index, *origin, *tx.hash(), tx.sender(), tx.nonce()))
             .collect();
         let validated = self.validator().validate_transactions(transactions).await;
-        keys.into_iter()
-            .zip(validated)
-            .map(|((origin, hash, sender, nonce), validated)| {
-                self.add_validated_protocol_transaction(origin, hash, sender, nonce, validated)
+        self.admit_protocol_batch(keys, validated, &mut results);
+        results.into_iter().map(|result| result.expect("every transaction is admitted")).collect()
+    }
+
+    /// Admits validated protocol-bound transactions in order, recording each
+    /// outcome at its `results` index, under the admission lock taken once per
+    /// [`ADMISSION_LOCK_CHUNK`] transactions.
+    fn admit_protocol_batch(
+        &self,
+        keys: Vec<(usize, TransactionOrigin, TxHash, Address, u64)>,
+        validated: Vec<TransactionValidationOutcome<T>>,
+        results: &mut [Option<PoolResult<AddedTransactionOutcome>>],
+    ) {
+        let mut entries = keys.into_iter().zip(validated).peekable();
+        while entries.peek().is_some() {
+            let _admission_guard = self.protocol_admission_lock.lock();
+            self.admit_protocol_chunk_locked(entries.by_ref().take(ADMISSION_LOCK_CHUNK), results);
+        }
+    }
+
+    /// Admits a chunk of validated protocol-bound transactions in order under
+    /// the admission lock. Contiguous same-origin runs of plain transactions
+    /// (see [`Self::is_plain_protocol_tx`]) go to reth in one insert while the
+    /// guard and the sidecar are empty, since the full admission gate would
+    /// change nothing for them; every other transaction takes the full gate.
+    fn admit_protocol_chunk_locked(
+        &self,
+        entries: impl Iterator<
+            Item = (
+                (usize, TransactionOrigin, TxHash, Address, u64),
+                TransactionValidationOutcome<T>,
+            ),
+        >,
+        results: &mut [Option<PoolResult<AddedTransactionOutcome>>],
+    ) {
+        debug_assert!(
+            self.protocol_admission_lock.is_locked(),
+            "protocol batches are admitted under the admission lock"
+        );
+        // Protocol admissions never add to the sidecar or open a validity lane.
+        let sidecar_empty = self.sidecar.pool.read().is_empty();
+        let validity_empty = self.validity.pool.read().is_empty();
+        let mut guard_empty = self.guard.read().is_empty();
+        let mut run: Option<(TransactionOrigin, Vec<usize>, Vec<TransactionValidationOutcome<T>>)> =
+            None;
+        for ((index, origin, hash, sender, nonce), outcome) in entries {
+            if guard_empty
+                && sidecar_empty
+                && self.is_plain_protocol_tx(&outcome, sender, validity_empty)
+            {
+                if run.as_ref().is_some_and(|(run_origin, ..)| *run_origin != origin) {
+                    self.flush_plain_protocol_run(run.take(), results);
+                }
+                let (_, indexes, outcomes) =
+                    run.get_or_insert_with(|| (origin, Vec::new(), Vec::new()));
+                indexes.push(index);
+                outcomes.push(outcome);
+            } else {
+                self.flush_plain_protocol_run(run.take(), results);
+                results[index] = Some(self.add_validated_protocol_transaction_locked(
+                    origin, hash, sender, nonce, outcome,
+                ));
+                guard_empty = self.guard.read().is_empty();
+            }
+        }
+        self.flush_plain_protocol_run(run, results);
+    }
+
+    /// Whether `outcome` is a valid plain transaction, neither a Base
+    /// transaction nor carrying validity predicates, whose hash the validity
+    /// readmission guard does not remember and whose sender holds no
+    /// protocol-nonce validity lane. With the guard and the sidecar empty too,
+    /// [`Self::admit_protocol_transaction_locked`] would do nothing for it
+    /// beyond reth's insert.
+    fn is_plain_protocol_tx(
+        &self,
+        outcome: &TransactionValidationOutcome<T>,
+        sender: Address,
+        validity_empty: bool,
+    ) -> bool {
+        !self.validity_readmission_non_empty.load(Ordering::Acquire)
+            && outcome.as_valid_transaction().is_some_and(|valid| {
+                let transaction = valid.transaction();
+                transaction.as_base_tx().is_none()
+                    && transaction.validity_conditions().is_empty()
+                    && (validity_empty
+                        || self.validity.pool.read().lane_cursor(&(sender, U256::ZERO)).is_none())
             })
-            .collect()
+    }
+
+    /// Inserts a run of plain transactions sharing one origin into reth with
+    /// one pool write and records their outcomes at their `results` indexes.
+    fn flush_plain_protocol_run(
+        &self,
+        run: Option<(TransactionOrigin, Vec<usize>, Vec<TransactionValidationOutcome<T>>)>,
+        results: &mut [Option<PoolResult<AddedTransactionOutcome>>],
+    ) {
+        let Some((origin, indexes, outcomes)) = run else {
+            return;
+        };
+        let inserted = self.protocol_pool.inner().add_transactions(origin, outcomes);
+        for (index, outcome) in indexes.into_iter().zip(inserted) {
+            results[index] = Some(outcome);
+        }
     }
 
     fn add_validated_protocol_transaction(
@@ -1745,7 +1871,19 @@ where
         nonce: u64,
         validated: TransactionValidationOutcome<T>,
     ) -> PoolResult<AddedTransactionOutcome> {
-        self.admit_protocol_transaction(hash, sender, nonce, validated, |validated| {
+        let _admission_guard = self.protocol_admission_lock.lock();
+        self.add_validated_protocol_transaction_locked(origin, hash, sender, nonce, validated)
+    }
+
+    fn add_validated_protocol_transaction_locked(
+        &self,
+        origin: TransactionOrigin,
+        hash: TxHash,
+        sender: Address,
+        nonce: u64,
+        validated: TransactionValidationOutcome<T>,
+    ) -> PoolResult<AddedTransactionOutcome> {
+        self.admit_protocol_transaction_locked(hash, sender, nonce, validated, |validated| {
             let mut outcomes =
                 self.protocol_pool.inner().add_transactions(origin, std::iter::once(validated));
             outcomes
@@ -1768,6 +1906,23 @@ where
         insert: impl FnOnce(TransactionValidationOutcome<T>) -> PoolResult<R>,
     ) -> PoolResult<R> {
         let _admission_guard = self.protocol_admission_lock.lock();
+        self.admit_protocol_transaction_locked(hash, sender, nonce, validated, insert)
+    }
+
+    /// [`Self::admit_protocol_transaction`] for a caller already holding the
+    /// admission lock.
+    fn admit_protocol_transaction_locked<R>(
+        &self,
+        hash: TxHash,
+        sender: Address,
+        nonce: u64,
+        validated: TransactionValidationOutcome<T>,
+        insert: impl FnOnce(TransactionValidationOutcome<T>) -> PoolResult<R>,
+    ) -> PoolResult<R> {
+        debug_assert!(
+            self.protocol_admission_lock.is_locked(),
+            "protocol transactions are admitted under the admission lock"
+        );
         // Reject stale validation before reth can replace the currently pooled transaction.
         self.ensure_protocol_classification_current(hash, &validated)?;
         self.ensure_base_tx_fits_block_gas_limit(hash, &validated)?;
@@ -1906,7 +2061,12 @@ where
         let validated = self.validator().validate_transaction(origin, transaction).await;
         if store != PoolStore::Validity {
             return self.add_validated_lane_transaction_guarded(
-                store, validated, origin, snapshot, false, None,
+                store,
+                validated,
+                origin,
+                snapshot,
+                false,
+                &mut (None, None),
             );
         }
         let validity_signature_verified = self.verified_validity_resubmission(&validated);
@@ -1917,7 +2077,7 @@ where
             origin,
             snapshot,
             validity_signature_verified,
-            Some(fee_guard),
+            &mut (None, Some(fee_guard)),
         );
         self.protocol_fee_update_released.notify_waiters();
         result
@@ -2038,6 +2198,147 @@ where
         Some(ValidationSnapshot { balance_epoch, code_epoch })
     }
 
+    /// Every store's [`Self::validation_snapshot`], indexed by
+    /// [`PoolStore::index`].
+    fn lane_validation_snapshots(&self) -> [Option<ValidationSnapshot>; 3] {
+        PoolStore::ALL.map(|store| self.validation_snapshot(store))
+    }
+
+    /// Admits lane senders' validated transactions in submission order,
+    /// recording each outcome at its `results` index, under the admission lock
+    /// (and, for chunks with a validity transaction, the fee-update lock) taken
+    /// once per [`ADMISSION_LOCK_CHUNK`] transactions.
+    ///
+    /// `snapshots` are the [`Self::lane_validation_snapshots`] read before
+    /// `outcomes` were validated. Whenever they have moved by the time a chunk
+    /// takes the locks, the transactions not yet admitted are validated again
+    /// under fresh snapshots, as each would have been when added on its own, so
+    /// a validation is never admitted against a snapshot taken after it.
+    async fn admit_lane_batch(
+        &self,
+        keys: &[(usize, TransactionOrigin, PoolStore, TxHash, Address, u64)],
+        mut outcomes: Vec<Option<TransactionValidationOutcome<T>>>,
+        mut snapshots: [Option<ValidationSnapshot>; 3],
+        results: &mut [Option<PoolResult<AddedTransactionOutcome>>],
+    ) where
+        Client: StateProviderFactory,
+    {
+        let mut next = 0;
+        while next < keys.len() {
+            let current = self.lane_validation_snapshots();
+            if current != snapshots {
+                snapshots = current;
+                self.revalidate_lane_outcomes(&keys[next..], &mut outcomes[next..]).await;
+            }
+            let end = keys.len().min(next + ADMISSION_LOCK_CHUNK);
+            let chunk = &keys[next..end];
+            let validity_signatures_verified: Vec<bool> = chunk
+                .iter()
+                .zip(&outcomes[next..end])
+                .map(|((_, _, store, ..), outcome)| {
+                    *store == PoolStore::Validity
+                        && outcome
+                            .as_ref()
+                            .is_some_and(|outcome| self.verified_validity_resubmission(outcome))
+                })
+                .collect();
+            let holds_validity =
+                chunk.iter().any(|(_, _, store, ..)| *store == PoolStore::Validity);
+            let fee_guard =
+                if holds_validity { Some(self.lock_protocol_fee_update().await) } else { None };
+            next += self.admit_lane_chunk(
+                chunk,
+                &mut outcomes[next..end],
+                &validity_signatures_verified,
+                &snapshots,
+                fee_guard,
+                results,
+            );
+            if holds_validity {
+                self.protocol_fee_update_released.notify_waiters();
+            }
+            #[cfg(test)]
+            if next < keys.len()
+                && let Some(hook) = self.lane_chunk_release_hook.lock().as_mut()
+            {
+                hook();
+            }
+        }
+    }
+
+    /// Validates again every outcome that still carries its transaction. A
+    /// validation error does not, and is kept.
+    async fn revalidate_lane_outcomes(
+        &self,
+        keys: &[(usize, TransactionOrigin, PoolStore, TxHash, Address, u64)],
+        outcomes: &mut [Option<TransactionValidationOutcome<T>>],
+    ) {
+        let mut positions = Vec::with_capacity(outcomes.len());
+        let mut transactions = Vec::with_capacity(outcomes.len());
+        for (position, ((_, origin, ..), outcome)) in
+            keys.iter().zip(outcomes.iter_mut()).enumerate()
+        {
+            let transaction = match outcome.take() {
+                Some(TransactionValidationOutcome::Valid { transaction, .. }) => {
+                    transaction.into_transaction()
+                }
+                Some(TransactionValidationOutcome::Invalid(transaction, _)) => transaction,
+                unvalidatable => {
+                    *outcome = unvalidatable;
+                    continue;
+                }
+            };
+            positions.push(position);
+            transactions.push((*origin, transaction));
+        }
+        let revalidated = self.validator().validate_transactions(transactions).await;
+        for (position, outcome) in positions.into_iter().zip(revalidated) {
+            outcomes[position] = Some(outcome);
+        }
+    }
+
+    /// Admits one chunk of [`Self::admit_lane_batch`] under one admission lock
+    /// and the caller's `fee_guard`, and returns how many transactions it
+    /// admitted. A validity capacity diagnosis releases both locks, so the
+    /// chunk ends after it and the rest wait for the next chunk.
+    fn admit_lane_chunk(
+        &self,
+        keys: &[(usize, TransactionOrigin, PoolStore, TxHash, Address, u64)],
+        outcomes: &mut [Option<TransactionValidationOutcome<T>>],
+        validity_signatures_verified: &[bool],
+        snapshots: &[Option<ValidationSnapshot>; 3],
+        fee_guard: Option<MutexGuard<'_, ()>>,
+        results: &mut [Option<PoolResult<AddedTransactionOutcome>>],
+    ) -> usize
+    where
+        Client: StateProviderFactory,
+    {
+        let mut locks = (Some(self.protocol_admission_lock.lock()), fee_guard);
+        for (position, &(index, origin, store, hash, sender, nonce)) in keys.iter().enumerate() {
+            let outcome = outcomes[position].take().expect("each outcome is admitted once");
+            results[index] = Some(match (store, snapshots[store.index()]) {
+                (PoolStore::Protocol, _) => self.add_validated_protocol_transaction_locked(
+                    origin, hash, sender, nonce, outcome,
+                ),
+                (store, Some(snapshot)) => self.add_validated_lane_transaction_guarded(
+                    store,
+                    outcome,
+                    origin,
+                    snapshot,
+                    validity_signatures_verified[position],
+                    &mut locks,
+                ),
+                (_, None) => {
+                    Err(PoolError::other(hash, "protocol-nonce transaction routed to a lane store"))
+                }
+            });
+            if locks.0.is_none() {
+                return position + 1;
+            }
+        }
+        keys.len()
+    }
+
     /// Composes the lane moves from the insertion anchor and the cursor
     /// restore into the net change listeners should see. Opposite moves of the
     /// same transaction cancel; discarded transactions are published separately
@@ -2100,16 +2401,17 @@ where
         // admissions do not read the protocol fee snapshot and skip it.
         let validity_signature_verified =
             store == PoolStore::Validity && self.verified_validity_resubmission(&validated);
-        let fee_guard =
-            (store == PoolStore::Validity).then(|| self.protocol_fee_update_lock.lock());
+        let mut locks =
+            (None, (store == PoolStore::Validity).then(|| self.protocol_fee_update_lock.lock()));
         let result = self.add_validated_lane_transaction_guarded(
             store,
             validated,
             origin,
             snapshot,
             validity_signature_verified,
-            fee_guard,
+            &mut locks,
         );
+        drop(locks);
         if store == PoolStore::Validity {
             self.protocol_fee_update_released.notify_waiters();
         }
@@ -2121,15 +2423,18 @@ where
     ///
     /// `validity_signature_verified` is the caller's
     /// [`Self::verified_validity_resubmission`] result, computed before the fee
-    /// lock was taken.
-    fn add_validated_lane_transaction_guarded(
-        &self,
+    /// lock was taken. `locks` holds the admission lock, which is taken there
+    /// unless the caller already holds it, and the fee-update lock. Both stay
+    /// with the caller on return, except that a validity capacity diagnosis
+    /// releases both before it walks the pool.
+    fn add_validated_lane_transaction_guarded<'a>(
+        &'a self,
         store: PoolStore,
         validated: TransactionValidationOutcome<T>,
         origin: TransactionOrigin,
         snapshot: ValidationSnapshot,
         validity_signature_verified: bool,
-        fee_guard: Option<MutexGuard<'_, ()>>,
+        locks: &mut (Option<MutexGuard<'a, B256Set>>, Option<MutexGuard<'a, ()>>),
     ) -> PoolResult<AddedTransactionOutcome>
     where
         Client: StateProviderFactory,
@@ -2141,12 +2446,12 @@ where
         // a finite 2D-nonce-channel transaction has no time-based expiry, so
         // without this it would linger indefinitely.
         let block_expiry_bound = Self::validity_block_expiry_bound(&validated);
-        let admission_guard = self.protocol_admission_lock.lock();
+        let mined_fence = locks.0.get_or_insert_with(|| self.protocol_admission_lock.lock());
         if let Some(transaction) = validated.as_valid_transaction() {
             let hash = *transaction.transaction().hash();
             // Its pooled entry was pruned as mined, but canonical maintenance has
             // not finished, so this validation may predate the block.
-            if admission_guard.contains(&hash) {
+            if mined_fence.contains(&hash) {
                 return Err(PoolError::new(hash, PoolErrorKind::AlreadyImported));
             }
             if store == PoolStore::Validity
@@ -2404,10 +2709,6 @@ where
                     (None, None) => None,
                 };
                 let mut evicted = pool.evict_over_capacity();
-                drop(fee_guard);
-                if store == PoolStore::Validity {
-                    self.protocol_fee_update_released.notify_waiters();
-                }
                 for transaction in &evicted {
                     guard.release(transaction.hash());
                 }
@@ -2473,7 +2774,10 @@ where
                     // need to write this store. Every block-expiry access holds the admission
                     // lock, so updating the index under this read guard cannot invert lock order.
                     self.remove_block_expiry(&evicted);
-                    drop(admission_guard);
+                    if locks.1.take().is_some() {
+                        self.protocol_fee_update_released.notify_waiters();
+                    }
+                    drop(locks.0.take());
                     let overflow_reason =
                         diagnose_overflow.then(|| pool.diagnose_discard(&discarded, cursor));
                     drop(pool);
@@ -3007,12 +3311,21 @@ where
         match PoolStore::of(&transaction) {
             PoolStore::Protocol => {
                 let hash = *transaction.hash();
+                if self.contains(&hash) {
+                    return Err(PoolError::new(hash, PoolErrorKind::AlreadyImported));
+                }
                 let sender = transaction.sender();
                 let nonce = transaction.nonce();
                 let validated = self.validator().validate_transaction(origin, transaction).await;
                 self.add_validated_protocol_transaction(origin, hash, sender, nonce, validated)
             }
-            store => self.add_lane_transaction(store, origin, transaction).await,
+            store => {
+                let hash = *transaction.hash();
+                if self.lane_store(store).is_some_and(|lane| lane.pool.read().contains(&hash)) {
+                    return Err(PoolError::new(hash, PoolErrorKind::AlreadyImported));
+                }
+                self.add_lane_transaction(store, origin, transaction).await
+            }
         }
     }
 
@@ -3031,11 +3344,12 @@ where
         &self,
         transactions: Vec<(TransactionOrigin, Self::Transaction)>,
     ) -> Vec<PoolResult<AddedTransactionOutcome>> {
-        // Senders with a transaction bound for a lane store keep their whole
-        // batch on the per-transaction path, in submission order, because their
-        // lane and cross-store replacement outcomes depend on that order. Every
-        // other transaction is protocol-bound and validated as one batch, which
-        // is admitted first: a batch promises no order across senders.
+        // Validation reads only canonical state, so every fresh transaction is
+        // validated in one batch. Senders with a transaction bound for a lane
+        // store are then admitted in submission order, because their lane and
+        // cross-store replacement outcomes depend on that order. Every other
+        // transaction is protocol-bound and admitted first: a batch promises no
+        // order across senders.
         let lane_senders: AddressSet = transactions
             .iter()
             .filter(|(_, transaction)| PoolStore::of(transaction).is_lane_store())
@@ -3047,27 +3361,38 @@ where
 
         let mut results: Vec<Option<PoolResult<AddedTransactionOutcome>>> =
             (0..transactions.len()).map(|_| None).collect();
-        let mut batched = Vec::new();
-        let mut batched_indexes = Vec::new();
-        let mut one_by_one = Vec::new();
-        for (index, (origin, transaction)) in transactions.into_iter().enumerate() {
-            if lane_senders.contains(&transaction.sender()) {
-                one_by_one.push((index, origin, transaction));
+        let mut lane_routed = Vec::with_capacity(transactions.len());
+        let mut protocol_keys = Vec::new();
+        let mut lane_keys = Vec::new();
+        for (index, (origin, transaction)) in transactions.iter().enumerate() {
+            let (hash, sender, nonce) =
+                (*transaction.hash(), transaction.sender(), transaction.nonce());
+            let lane_sender = lane_senders.contains(&sender);
+            if lane_sender {
+                lane_keys.push((index, *origin, PoolStore::of(transaction), hash, sender, nonce));
             } else {
-                batched_indexes.push(index);
-                batched.push((origin, transaction));
+                protocol_keys.push((index, *origin, hash, sender, nonce));
+            }
+            lane_routed.push(lane_sender);
+        }
+
+        // Read before validation starts, so admission can tell which state
+        // changes the validations may have missed.
+        let snapshots = self.lane_validation_snapshots();
+        let validated = self.validator().validate_transactions(transactions).await;
+        let mut protocol_outcomes = Vec::with_capacity(protocol_keys.len());
+        let mut lane_outcomes = Vec::with_capacity(lane_keys.len());
+        for (lane_sender, outcome) in lane_routed.into_iter().zip(validated) {
+            if lane_sender {
+                lane_outcomes.push(Some(outcome));
+            } else {
+                protocol_outcomes.push(outcome);
             }
         }
-        if !batched.is_empty() {
-            for (index, result) in
-                batched_indexes.into_iter().zip(self.add_protocol_batch(batched).await)
-            {
-                results[index] = Some(result);
-            }
+        if !protocol_keys.is_empty() {
+            self.admit_protocol_batch(protocol_keys, protocol_outcomes, &mut results);
         }
-        for (index, origin, transaction) in one_by_one {
-            results[index] = Some(self.add_transaction(origin, transaction).await);
-        }
+        self.admit_lane_batch(&lane_keys, lane_outcomes, snapshots, &mut results).await;
         results.into_iter().map(|result| result.expect("every transaction is admitted")).collect()
     }
 
@@ -3418,6 +3743,11 @@ where
         self.protocol_pool.get(tx_hash).or_else(|| {
             self.lane_stores().into_iter().find_map(|store| store.pool.read().get(tx_hash))
         })
+    }
+
+    fn contains(&self, tx_hash: &TxHash) -> bool {
+        self.protocol_pool.contains(tx_hash)
+            || self.lane_stores().into_iter().any(|store| store.pool.read().contains(tx_hash))
     }
 
     fn get_all(&self, txs: Vec<TxHash>) -> Vec<Arc<ValidPoolTransaction<Self::Transaction>>> {
@@ -5414,6 +5744,293 @@ mod tests {
         assert!(pool.sidecar.pool.read().contains(&sidecar_hash));
     }
 
+    #[tokio::test]
+    async fn mixed_plain_base_tx_and_guard_replacement_batch_matches_sequential() {
+        let (plain_a, plain_b, guarded) = (signer(), signer(), signer());
+        let base_tx = self_paid_eoa_base_tx(&guarded, U256::ZERO, 0, 0, 1_000);
+        let base_tx_hash = *base_tx.hash();
+        let plain_replacement = signed_1559_with_fees(&guarded, 0, 20_000, 10_000);
+        let replacement_hash = *plain_replacement.hash();
+        // The origin switch splits the plain run; the Base transaction takes the full gate
+        // and leaves the guard non-empty for the plain replacement that follows it.
+        let batch = vec![
+            (TransactionOrigin::External, signed_1559(&plain_a, 0)),
+            (TransactionOrigin::Private, signed_1559(&plain_b, 0)),
+            (TransactionOrigin::External, base_tx),
+            (TransactionOrigin::External, plain_replacement),
+            (TransactionOrigin::External, signed_1559(&plain_a, 1)),
+        ];
+        let funded = [plain_a.address(), plain_b.address(), guarded.address()];
+        let (batched, pool) = assert_batch_matches_sequential(batch, &funded).await;
+        assert!(batched.iter().all(Result::is_ok));
+        assert!(pool.contains(&replacement_hash));
+        assert!(!pool.guard.read().contains(&base_tx_hash));
+    }
+
+    #[tokio::test]
+    async fn mixed_protocol_and_validity_batch_preserves_lane_order_and_dedup() {
+        let (protocol, validity) = (signer(), signer());
+        let validity0 = validity_1559_with_fees(&validity, 0, 2_000, 1_000);
+        let validity1 = validity_1559_with_fees(&validity, 1, 2_000, 1_000);
+        let protocol0 = signed_1559(&protocol, 0);
+        let batch = vec![
+            (TransactionOrigin::External, protocol0.clone()),
+            (TransactionOrigin::External, signed_1559_with_fees(&validity, 0, 1_000, 0)),
+            (TransactionOrigin::Private, validity0.clone()),
+            (TransactionOrigin::Private, validity1.clone()),
+            (TransactionOrigin::External, protocol0),
+        ];
+        let funded = [protocol.address(), validity.address()];
+        let (batched, pool) = assert_batch_matches_sequential(batch, &funded).await;
+        assert!(batched[..4].iter().all(Result::is_ok));
+        assert!(
+            matches!(batched[4], Err(ref e) if matches!(e.kind, PoolErrorKind::AlreadyImported))
+        );
+        assert_store(&pool, *validity0.hash(), PoolStore::Validity);
+        assert_store(&pool, *validity1.hash(), PoolStore::Validity);
+    }
+
+    #[tokio::test]
+    async fn batch_refuses_a_remembered_validity_hash_without_predicates_like_sequential_add() {
+        let (remembered, other) = (signer(), signer());
+        let resubmission = signed_1559_with_fees(&remembered, 0, 1_000, 1_000);
+        let resubmission_hash = *resubmission.hash();
+        let batch = vec![
+            (TransactionOrigin::External, signed_1559(&other, 0)),
+            (TransactionOrigin::External, resubmission),
+            (TransactionOrigin::External, signed_1559(&other, 1)),
+        ];
+        let funded = [remembered.address(), other.address()];
+        let (batched, pool) = assert_batch_matches_sequential_after(
+            build_integration_pool,
+            async |pool: &IntegrationPool| {
+                let hash = add(pool, validity_1559(&remembered, 0, 1_000)).await;
+                assert_eq!(hash, resubmission_hash);
+                pool.invalidate_all_tracked_transactions(InvalidationCause::FeedGap);
+            },
+            batch,
+            &funded,
+        )
+        .await;
+        assert!(batched[0].is_ok() && batched[2].is_ok());
+        let error = batched[1].as_ref().expect_err("a remembered hash must not return plain");
+        assert!(error.to_string().contains("resubmission refused"), "{error:?}");
+        assert_gone(&pool, resubmission_hash);
+    }
+
+    /// An earlier batch entry can replace the pooled copy of a later one, so whether an entry is a
+    /// duplicate is only known when it is admitted.
+    #[rstest::rstest]
+    #[case::protocol(false)]
+    #[case::validity(true)]
+    #[tokio::test]
+    async fn batch_resubmitting_a_transaction_it_replaces_matches_sequential_add(
+        #[case] validity: bool,
+    ) {
+        let sender = signer();
+        let build = |max_fee, priority_fee| {
+            if validity {
+                validity_1559_with_fees(&sender, 0, max_fee, priority_fee)
+            } else {
+                signed_1559_with_fees(&sender, 0, max_fee, priority_fee)
+            }
+        };
+        let incumbent = build(1_000, 1_000);
+        let replacement = build(2_000, 2_000);
+        let replacement_hash = *replacement.hash();
+        let batch = vec![
+            (TransactionOrigin::Private, replacement),
+            (TransactionOrigin::Private, incumbent.clone()),
+        ];
+        let (batched, pool) = assert_batch_matches_sequential_after(
+            build_integration_pool,
+            async |pool: &IntegrationPool| {
+                add(pool, incumbent.clone()).await;
+            },
+            batch,
+            &[sender.address()],
+        )
+        .await;
+        assert!(batched[0].is_ok());
+        let error = batched[1].as_ref().expect_err("the replaced transaction must not return");
+        assert!(matches!(error.kind, PoolErrorKind::ReplacementUnderpriced), "{error:?}");
+        assert!(pool.contains(&replacement_hash));
+    }
+
+    #[tokio::test]
+    async fn batch_bounds_validity_sender_slots_like_sequential_add() {
+        let sender = signer();
+        let batch = (1..=3)
+            .map(|nonce| (TransactionOrigin::Private, validity_1559(&sender, nonce, 1_000)))
+            .chain([(TransactionOrigin::Private, validity_1559(&sender, 0, 1_000))])
+            .collect();
+        let two_slots = || {
+            let (pool, client) = build_integration_pool();
+            let limits = ValidityPoolLimits::inherit().with_max_account_slots(2);
+            (pool.with_validity_pool_limits(limits), client)
+        };
+        let (batched, _) = assert_batch_matches_sequential_after(
+            two_slots,
+            async |_| {},
+            batch,
+            &[sender.address()],
+        )
+        .await;
+        assert!(
+            matches!(batched[2], Err(ref e) if matches!(e.kind, PoolErrorKind::SpammerExceededCapacity(address) if address == sender.address())),
+            "{:?}",
+            batched[2]
+        );
+        assert!(batched[3].is_ok(), "the lane head is exempt from the slot bound");
+    }
+
+    #[tokio::test]
+    async fn batch_continues_after_a_diagnosed_validity_discard_like_sequential_add() {
+        let (incumbent, diagnosed, after) = (signer(), signer(), signer());
+        let batch = vec![
+            (TransactionOrigin::Private, validity_1559(&incumbent, 0, 10_000)),
+            (
+                TransactionOrigin::Private,
+                validity_1559(&diagnosed, 0, 1_000).with_pool_full_diagnosis(),
+            ),
+            (TransactionOrigin::External, signed_1559(&diagnosed, 0)),
+            (TransactionOrigin::Private, validity_1559(&after, 0, 1_000)),
+            (TransactionOrigin::External, signed_1559(&after, 1)),
+        ];
+        let one_validity_slot = || {
+            let (pool, client) = build_integration_pool();
+            (pool.with_validity_pool_limits(ValidityPoolLimits::inherit().with_max_txs(1)), client)
+        };
+        let funded = [incumbent.address(), diagnosed.address(), after.address()];
+        let (batched, _) =
+            assert_batch_matches_sequential_after(one_validity_slot, async |_| {}, batch, &funded)
+                .await;
+        assert!(
+            ValidityPoolFullReason::from_pool_error(batched[1].as_ref().unwrap_err()).is_some(),
+            "{:?}",
+            batched[1]
+        );
+        assert!(batched[2].is_ok(), "admission resumes after the diagnosis released its locks");
+    }
+
+    #[tokio::test]
+    async fn batch_revalidates_after_an_unrelated_code_change_at_a_chunk_release() {
+        let (senders, late) = chunk_release_senders();
+        let late_address = late.address();
+        let (batched, pool) = assert_batch_matches_sequential_across_chunk_release(
+            chunk_release_batch(&senders, &late),
+            move |pool, _| {
+                pool.apply_state_diff(&[AccountStateDiff {
+                    address: late_address,
+                    code_changed: true,
+                    ..Default::default()
+                }]);
+            },
+        )
+        .await;
+        assert!(batched.iter().all(Result::is_ok), "{batched:?}");
+        assert_store(&pool, batched.last().unwrap().as_ref().unwrap().hash, PoolStore::Validity);
+    }
+
+    #[tokio::test]
+    async fn batch_rejects_a_sender_delegated_at_a_chunk_release() {
+        let (senders, late) = chunk_release_senders();
+        let delegated = late.clone();
+        let (batched, _) = assert_batch_matches_sequential_across_chunk_release(
+            chunk_release_batch(&senders, &late),
+            move |pool, client| {
+                delegate(client, &delegated);
+                pool.apply_state_diff(&[AccountStateDiff {
+                    address: delegated.address(),
+                    code_changed: true,
+                    ..Default::default()
+                }]);
+            },
+        )
+        .await;
+        let error = batched.last().unwrap().as_ref().expect_err("delegated senders are refused");
+        assert!(is_delegated_validity_rejection(&error.kind), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn batch_rejects_a_sender_drained_at_a_chunk_release() {
+        let (senders, late) = chunk_release_senders();
+        let late_address = late.address();
+        let (batched, _) = assert_batch_matches_sequential_across_chunk_release(
+            chunk_release_batch(&senders, &late),
+            move |pool, client| {
+                client.add_account(late_address, ExtendedAccount::new(0, U256::ZERO));
+                pool.apply_state_diff(&[AccountStateDiff {
+                    address: late_address,
+                    balance: Some(U256::ZERO),
+                    ..Default::default()
+                }]);
+            },
+        )
+        .await;
+        let error = batched.last().unwrap().as_ref().expect_err("a drained sender is refused");
+        assert!(matches!(error.kind, PoolErrorKind::InvalidTransaction(_)), "{error:?}");
+    }
+
+    /// One sender per transaction of a full first lane chunk, and the sender of
+    /// the transaction admitted after the chunk releases its locks.
+    fn chunk_release_senders() -> (Vec<PrivateKeySigner>, PrivateKeySigner) {
+        ((0..ADMISSION_LOCK_CHUNK).map(|_| signer()).collect(), signer())
+    }
+
+    /// A validity transaction from each of `senders`, which fill the first lane
+    /// chunk, followed by one from `late`.
+    fn chunk_release_batch(
+        senders: &[PrivateKeySigner],
+        late: &PrivateKeySigner,
+    ) -> Vec<(TransactionOrigin, BasePooledTransaction)> {
+        senders
+            .iter()
+            .chain([late])
+            .map(|sender| (TransactionOrigin::Private, validity_1559(sender, 0, 1_000)))
+            .collect()
+    }
+
+    /// Adds `batch` one transaction at a time to one fresh pool, applying
+    /// `change` after the first [`ADMISSION_LOCK_CHUNK`] transactions, and as
+    /// one batch to another that applies `change` when it releases its locks
+    /// after the first chunk. Every sender in `batch` is funded. Asserts the
+    /// same outcome per transaction and the same pool size, and returns the
+    /// batched outcomes and pool.
+    async fn assert_batch_matches_sequential_across_chunk_release(
+        batch: Vec<(TransactionOrigin, BasePooledTransaction)>,
+        change: impl Fn(&IntegrationPool, &MockProvider) + Clone + Send + 'static,
+    ) -> (Vec<PoolResult<AddedTransactionOutcome>>, IntegrationPool) {
+        let funded: Vec<_> = batch.iter().map(|(_, transaction)| transaction.sender()).collect();
+        let (sequential_pool, client) = build_integration_pool();
+        funded.iter().for_each(|account| fund(&client, *account));
+        let mut sequential = Vec::new();
+        for (position, (origin, transaction)) in batch.clone().into_iter().enumerate() {
+            if position == ADMISSION_LOCK_CHUNK {
+                change(&sequential_pool, &client);
+            }
+            sequential.push(sequential_pool.add_transaction(origin, transaction).await);
+        }
+
+        let (batch_pool, client) = build_integration_pool();
+        funded.iter().for_each(|account| fund(&client, *account));
+        let change_once = {
+            let (pool, client) = (batch_pool.clone(), client.clone());
+            let mut change = Some(change);
+            move || {
+                if let Some(change) = change.take() {
+                    change(&pool, &client);
+                }
+            }
+        };
+        *batch_pool.lane_chunk_release_hook.lock() = Some(Box::new(change_once));
+        let batched = batch_pool.add_transactions_with_origins(batch).await;
+        batch_pool.lane_chunk_release_hook.lock().take();
+
+        assert_batch_outcomes_match(&batched, &sequential, &batch_pool, &sequential_pool);
+        (batched, batch_pool)
+    }
+
     /// Adds `batch` one transaction at a time to one fresh pool and as one
     /// batch to another, both funding `funded`, and asserts the same outcome
     /// per transaction and the same pool size. Returns the batched outcomes
@@ -5422,6 +6039,41 @@ mod tests {
         batch: Vec<(TransactionOrigin, BasePooledTransaction)>,
         funded: &[Address],
     ) -> (Vec<PoolResult<AddedTransactionOutcome>>, IntegrationPool) {
+        assert_batch_matches_sequential_after(build_integration_pool, async |_| {}, batch, funded)
+            .await
+    }
+
+    /// [`assert_batch_matches_sequential`] for pools made by `build` and
+    /// prepared by `setup` once `funded` is funded.
+    async fn assert_batch_matches_sequential_after(
+        build: impl Fn() -> (IntegrationPool, MockProvider),
+        setup: impl AsyncFn(&IntegrationPool),
+        batch: Vec<(TransactionOrigin, BasePooledTransaction)>,
+        funded: &[Address],
+    ) -> (Vec<PoolResult<AddedTransactionOutcome>>, IntegrationPool) {
+        let (sequential_pool, client) = build();
+        funded.iter().for_each(|account| fund(&client, *account));
+        setup(&sequential_pool).await;
+        let mut sequential = Vec::new();
+        for (origin, transaction) in batch.clone() {
+            sequential.push(sequential_pool.add_transaction(origin, transaction).await);
+        }
+
+        let (batch_pool, client) = build();
+        funded.iter().for_each(|account| fund(&client, *account));
+        setup(&batch_pool).await;
+        let batched = batch_pool.add_transactions_with_origins(batch).await;
+
+        assert_batch_outcomes_match(&batched, &sequential, &batch_pool, &sequential_pool);
+        (batched, batch_pool)
+    }
+
+    fn assert_batch_outcomes_match(
+        batched: &[PoolResult<AddedTransactionOutcome>],
+        sequential: &[PoolResult<AddedTransactionOutcome>],
+        batch_pool: &IntegrationPool,
+        sequential_pool: &IntegrationPool,
+    ) {
         // `PoolErrorKind` is not `PartialEq`; compare errors by hash and message.
         let comparable = |results: &[PoolResult<AddedTransactionOutcome>]| {
             results
@@ -5432,21 +6084,10 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        let (sequential_pool, client) = build_integration_pool();
-        funded.iter().for_each(|account| fund(&client, *account));
-        let mut sequential = Vec::new();
-        for (origin, transaction) in batch.clone() {
-            sequential.push(sequential_pool.add_transaction(origin, transaction).await);
-        }
-
-        let (batch_pool, client) = build_integration_pool();
-        funded.iter().for_each(|account| fund(&client, *account));
-        let batched = batch_pool.add_transactions_with_origins(batch).await;
-
-        assert_eq!(comparable(&batched), comparable(&sequential));
+        assert_eq!(comparable(batched), comparable(sequential));
         let size = |pool: &IntegrationPool| (pool.pool_size().pending, pool.pool_size().queued);
-        assert_eq!(size(&batch_pool), size(&sequential_pool));
-        (batched, batch_pool)
+        assert_eq!(size(batch_pool), size(sequential_pool));
+        assert_eq!(batch_pool.validity_pool_occupancy(), sequential_pool.validity_pool_occupancy());
     }
 
     #[tokio::test]
@@ -5526,6 +6167,28 @@ mod tests {
         assert_eq!(single.message(), expected);
         assert_eq!(batched, vec![Some(single)]);
         assert_eq!(pool.pool_size().pending, 1);
+    }
+
+    /// The transaction hash does not cover extensions, so holding the transaction must not hide
+    /// that a resent copy carries invalid ones.
+    #[tokio::test]
+    async fn rpc_insert_checks_the_extensions_of_a_pooled_duplicate() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let tx = signed_1559(&signer, 0);
+        add(&pool, tx.clone()).await;
+        let predicate = ValidityPredicate::BlockNumber {
+            op: ValidityOperator::LessThanOrEqual,
+            value: U256::MAX,
+        };
+        let wire = forwarded(&tx, vec![predicate; 2]);
+        let handler = BuilderApiImpl::with_extensions(pool, true, 1);
+
+        let single = handler.insert_validated_transaction(wire.clone()).await.unwrap_err();
+        let batched = handler.insert_validated_transactions(vec![wire]).await.unwrap();
+
+        assert_eq!(single.code(), jsonrpsee::types::ErrorCode::InvalidParams.code());
+        assert_eq!(batched, vec![Some(single)]);
     }
 
     /// A resent transaction the builder's pool rejected is answered with that rejection without
