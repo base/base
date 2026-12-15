@@ -147,8 +147,10 @@ impl P2pRpcRequest {
         let behaviour = gossip.swarm.behaviour_mut();
         let was_blocked = behaviour.peer_blocklist.unblock_peer(id);
         behaviour.gossipsub.remove_blacklisted_peer(&id);
-        if was_blocked && gossip.trusted_peers.iter().any(|(peer, _)| *peer == id) {
-            behaviour.gossipsub.add_explicit_peer(&id);
+        if was_blocked
+            && let Some((_, addr)) = gossip.trusted_peers.iter().find(|(peer, _)| *peer == id)
+        {
+            gossip.connect_trusted_peer(id, addr.clone());
         }
     }
 

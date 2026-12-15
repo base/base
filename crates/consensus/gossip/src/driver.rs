@@ -220,16 +220,19 @@ where
     }
 
     /// Protects and dials every trusted peer, then pins it as a gossipsub explicit peer.
-    ///
-    /// Dialing first matters: `add_explicit_peer` makes gossipsub dial by peer id alone, which
-    /// has no address; with our dial pending, that attempt is skipped instead of failing.
     fn init_trusted_peers(&mut self) {
         for (peer_id, addr) in self.trusted_peers.clone() {
             self.protect_peer(peer_id);
-            self.dial_multiaddr(addr.clone());
-            self.swarm.behaviour_mut().gossipsub.add_explicit_peer(&peer_id);
-            info!(target: "gossip", peer_id = %peer_id, addr = %addr, "Added trusted peer");
+            self.connect_trusted_peer(peer_id, addr);
         }
+    }
+
+    /// Dial the configured address first so gossipsub skips its addressless peer ID dial
+    /// while our dial is pending, even before Identify has learned any addresses.
+    pub fn connect_trusted_peer(&mut self, peer_id: PeerId, addr: Multiaddr) {
+        self.dial_multiaddr(addr.clone());
+        self.swarm.behaviour_mut().gossipsub.add_explicit_peer(&peer_id);
+        info!(target: "gossip", peer_id = %peer_id, addr = %addr, "Added trusted peer");
     }
 
     /// Dials every trusted peer that is not connected.
@@ -1070,6 +1073,7 @@ mod tests {
         // Initialization already queued a dial for each configured peer.
         assert_eq!(dials(&mut driver), HashSet::from([trusted, control]));
         P2pRpcRequest::UnblockPeer { id: protected }.handle(&mut driver, &disc);
+        assert!(!driver.connection_gate.pending_dials().contains(&protected));
         tokio::time::timeout(Duration::from_secs(2), async {
             let mut retries = HashSet::new();
             while !retries.contains(&control) {
@@ -1103,8 +1107,9 @@ mod tests {
             .await;
             // A direct swarm dial bypasses the driver's dial checks.
             assert!(matches!(local.swarm.dial(addr), Err(DialError::Denied { .. })));
+            // Identify has never learned this peer's address. No periodic redial runs here.
             P2pRpcRequest::UnblockPeer { id: peer }.handle(&mut local, &disc);
-            local.redial_trusted_peers();
+            assert_eq!(local.connection_gate.pending_dials(), vec![peer]);
             drive_until(&mut local, &mut remote, |a, _| a.swarm.is_connected(&peer)).await;
             drive_for(&mut local, &mut remote, Duration::from_millis(100)).await;
             assert!(local.swarm.is_connected(&peer));
@@ -1152,7 +1157,10 @@ mod tests {
     #[case::address(false)]
     #[case::subnet(true)]
     #[tokio::test]
-    async fn trusted_dns_retry_is_rejected_before_tcp_connect(#[case] subnet: bool) {
+    async fn trusted_dns_retry_is_rejected_before_tcp_connect(
+        #[case] subnet: bool,
+        #[values(false, true)] unblock: bool,
+    ) {
         #[cfg(feature = "metrics")]
         let recorder = PrometheusBuilder::new().build_recorder();
         #[cfg(feature = "metrics")]
@@ -1169,7 +1177,16 @@ mod tests {
         } else {
             driver.connection_gate.block_addr("127.0.0.1".parse().unwrap());
         }
-        driver.redial_trusted_peers();
+        let disc = Discv5Handler::new(Chain::base_mainnet().id(), tokio::sync::mpsc::channel(1).0);
+        if unblock {
+            P2pRpcRequest::BlockPeer { id: peer }.handle(&mut driver, &disc);
+            // Let the swarm process the queued disconnect before unblocking.
+            assert!(driver.next().now_or_never().is_none());
+            P2pRpcRequest::UnblockPeer { id: peer }.handle(&mut driver, &disc);
+        } else {
+            driver.redial_trusted_peers();
+        }
+        assert_eq!(driver.connection_gate.pending_dials(), vec![peer]);
         tokio::select! {
             biased;
             result = listener.accept() => panic!("blocked dial reached TCP: {result:?}"),
@@ -1181,6 +1198,10 @@ mod tests {
             _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("expected dial rejection"),
         }
         assert!(listener.accept().now_or_never().is_none());
+        // The first dial is no longer pending, so deduplication cannot hide another attempt.
+        P2pRpcRequest::UnblockPeer { id: peer }.handle(&mut driver, &disc);
+        assert!(driver.connection_gate.pending_dials().is_empty());
+        assert!(driver.next().now_or_never().is_none());
         #[cfg(feature = "metrics")]
         {
             let output = recorder.handle().render();
