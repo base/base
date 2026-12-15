@@ -561,6 +561,7 @@ where
             ctx.node.provider().clone(),
             ctx.node.task_executor().clone(),
             builder,
+            ctx.config.rpc.rpc_gas_cap,
         );
         let miner_ext = BaseMinerExtApi::new(da_config, gas_limit_config);
 
