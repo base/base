@@ -1034,9 +1034,10 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
                                 .map(|tx| Bid::with_tip_backing(&tx.transaction, true))
                                 .chain(lane.run_bid)
                                 .reduce(Bid::min)
-                            && let Some(received) = Self::bottleneck_since(lane, remaining, |tx| {
-                                Bid::with_tip_backing(&tx.transaction, true)
-                            })
+                            && let Some(received) =
+                                Self::bottleneck_since(lane, remaining, prefix_bid, |tx| {
+                                    Bid::with_tip_backing(&tx.transaction, true)
+                                })
                         {
                             if let Some(orig) = self.lane_candidates.get(&id) {
                                 superseded_hashes.insert(orig.hash);
@@ -1071,12 +1072,13 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
                         })
                         .chain(lane.run_bid)
                         .reduce(Bid::min)
-                    && let Some(received) = Self::bottleneck_since(lane, remaining, |tx| {
-                        Bid::with_tip_backing(
-                            &tx.transaction,
-                            tx.transaction.coinbase_tip_backed() || sender_backed,
-                        )
-                    })
+                    && let Some(received) =
+                        Self::bottleneck_since(lane, remaining, prefix_bid, |tx| {
+                            Bid::with_tip_backing(
+                                &tx.transaction,
+                                tx.transaction.coinbase_tip_backed() || sender_backed,
+                            )
+                        })
                 {
                     let prefix_gapless = remaining <= lane.consecutive_pending_len();
                     let prev_key = self.eviction_key(prev_tx, prefix_bid, prefix_gapless, received);
@@ -1218,7 +1220,10 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     /// does not date the candidate; when the run holds every component
     /// cheaper, the builder reaches the lane through its head, which dates
     /// it. The candidate dates no earlier than its own tail, whatever its
-    /// members or the run predate.
+    /// members or the run predate. Every member bidding the complete
+    /// `bottleneck` (including the run's minima) must also win the builder's
+    /// arrival-time tie before the tail can be included. Use the latest such
+    /// arrival, without resetting seniority for partial ties.
     ///
     /// The dating is taken over the whole bid, not just the component that
     /// binds the candidate's eviction group, because that component changes
@@ -1235,6 +1240,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     fn bottleneck_since(
         lane: &NonceLane<T>,
         remaining: usize,
+        bottleneck: Bid,
         member_bid: impl Fn(&ValidPoolTransaction<T>) -> Bid,
     ) -> Option<Reverse<Instant>> {
         let members = lane.transactions.values().take(remaining);
@@ -1248,10 +1254,14 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         // lane's bottleneck predates: dating an old head's arrival would rank
         // a late tail senior to a standalone transaction of equal bid that
         // arrived between them.
+        let mut latest_match = None;
         let mut tail = head.timestamp;
         for member in members {
             tail = member.timestamp;
             let bid = member_bid(member);
+            if bid == bottleneck {
+                latest_match = latest_match.max(Some(member.timestamp));
+            }
             if bid.fee_cap < min.fee_cap {
                 min.fee_cap = bid.fee_cap;
                 setters[0] = Some(member.timestamp);
@@ -1285,7 +1295,9 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
                 setters[2] = None;
             }
         }
-        Some(Reverse(setters.into_iter().flatten().max().unwrap_or(head.timestamp).max(tail)))
+        let since =
+            setters.into_iter().flatten().chain(latest_match).max().unwrap_or(head.timestamp);
+        Some(Reverse(since.max(tail)))
     }
 
     /// Ranks `transaction` by `bid`, what it pays once included; `gapless`
@@ -1396,7 +1408,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
                 .values()
                 .next()
                 .is_some_and(|member| member.transaction.coinbase_tip_backed());
-            let received = Self::bottleneck_since(lane, usize::MAX, |tx| {
+            let received = Self::bottleneck_since(lane, usize::MAX, bid, |tx| {
                 Bid::with_tip_backing(&tx.transaction, backed)
             });
             if let Some(received) = received {
@@ -3723,6 +3735,82 @@ mod tests {
         assert_eq!(evicted, vec![other_hash]);
         assert!(pool.contains(&tail_hash), "a lane older than the victim survives");
         assert!(pool.contains(&head_hash), "eviction never opens a gap");
+    }
+
+    #[rstest::rstest]
+    #[case::identical_bid(100, 500, None, true)]
+    #[case::higher_bid(200, 600, None, false)]
+    #[case::shared_cap_only(200, 500, None, false)]
+    #[case::shared_tip_only(100, 600, None, false)]
+    #[case::split_minima(200, 300, None, true)]
+    #[case::run_sets_cap(100, 500, Some(300), false)]
+    #[case::run_matches_bid(100, 500, Some(500), true)]
+    fn late_head_seniority_after_tail_eviction(
+        #[case] head_tip: u128,
+        #[case] head_cap: u128,
+        #[case] run_cap: Option<u128>,
+        #[case] evict_lane: bool,
+    ) {
+        let mut pool = capped_pool(2);
+        let now = Instant::now();
+        let sender = signer();
+        let key = U256::from(1);
+        let run_bid =
+            run_cap.map(|cap| Bid::of(&signed_channel_tx_with_tip(&sender, key, 0, 100, cap)));
+        let first = u64::from(run_bid.is_some());
+        let cursor = LaneCursor { state_nonce: 0, next_nonce: first, run_bid };
+        let tail = valid_pool_transaction_at(
+            signed_channel_tx_with_tip(&sender, key, first + 1, 100, 500),
+            now,
+        );
+        let other = valid_pool_transaction_at(
+            signed_channel_tx_with_tip(&signer(), key, 0, 100, 500),
+            now + std::time::Duration::from_secs(1),
+        );
+        let head = valid_pool_transaction_at(
+            signed_channel_tx_with_tip(&sender, key, first, head_tip, head_cap),
+            now + std::time::Duration::from_secs(2),
+        );
+        // A cheaper last nonce is evicted first, so the remaining prefix must
+        // be ranked afresh against the standalone transaction's tip of 100.
+        let last = valid_pool_transaction_at(
+            signed_channel_tx(&sender, key, first + 2, 50),
+            now + std::time::Duration::from_secs(3),
+        );
+        let expected = [*last.hash(), if evict_lane { *tail.hash() } else { *other.hash() }];
+        pool.insert_validated_at(tail, cursor).unwrap();
+        pool.insert_validated(other, 0).unwrap();
+        pool.insert_validated_at(head, cursor).unwrap();
+        pool.insert_validated_at(last, cursor).unwrap();
+
+        assert_eq!(evicted_hashes(&mut pool), expected);
+    }
+
+    #[test]
+    fn backed_head_matching_only_tip_and_fee_cap_keeps_tail_seniority() {
+        let mut pool = capped_pool(2);
+        let sender = signer();
+        let key = U256::from(1);
+        let now = Instant::now();
+        let tail =
+            valid_pool_transaction_at(signed_channel_tx_with_tip(&sender, key, 1, 100, 500), now);
+        let other = valid_pool_transaction_at(
+            signed_channel_tx_with_tip(&signer(), key, 0, 100, 500),
+            now + std::time::Duration::from_secs(1),
+        );
+        let other_hash = *other.hash();
+        // Once backed, the head also tips 100 per gas, but that tip is not
+        // limited by the fee cap, unlike the tail's priority fee.
+        let head = valid_pool_transaction_at(
+            signed_coinbase_tip_tx(&sender, key, 0, 5_000_000, 0, 500),
+            now + std::time::Duration::from_secs(2),
+        );
+        pool.insert_validated(tail, 0).unwrap();
+        pool.insert_validated(other, 0).unwrap();
+        pool.insert_validated(head, 0).unwrap();
+        pool.apply_balance_updates([(sender.address(), U256::MAX)]);
+
+        assert_eq!(evicted_hashes(&mut pool), [other_hash]);
     }
 
     #[test]
