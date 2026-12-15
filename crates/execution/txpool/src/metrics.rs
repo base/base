@@ -116,6 +116,8 @@ base_metrics::define_metrics! {
     #[describe("Validity transactions a classification pass made dormant, labeled by whether the owning build had taken its snapshot, which then still offers them")]
     #[label(name = "snapshot", default = ["before", "after"])]
     dormancy_classified: counter,
+    #[describe("Time a build starting waited for the previous build's parks to be merged into the dormancy index, in seconds")]
+    dormancy_merge_wait: histogram,
 }
 
 impl ValidityPoolMetrics {

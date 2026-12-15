@@ -117,7 +117,9 @@ where
     /// Starts a build of block `block_number` on `parent` against the pool's dormancy index,
     /// after the build applied `pre_selection` writes such as system calls and deposits, and
     /// before it takes its snapshot. Returns `None` if the pool has no index or another build
-    /// owns it.
+    /// owns it. While the previous seal's parks are still merging, this blocks for up to
+    /// [`DORMANCY_MERGE_WAIT_LIMIT`](crate::DORMANCY_MERGE_WAIT_LIMIT) and returns `None` if
+    /// the merge has not finished by then.
     fn begin_dormancy_build(
         &self,
         _parent: B256,

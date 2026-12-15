@@ -27,7 +27,7 @@ use reth_transaction_pool::{
 use revm::{database::TransitionState, state::EvmState};
 
 use crate::{
-    BasePooledTx, BestTransactionPriority, BuildParks, UnifiedTipPriority, ValidityPoolFullReason,
+    BasePooledTx, BestTransactionPriority, UnifiedTipPriority, ValidityPoolFullReason,
     ValidityPoolMetrics, ValidityPredicate,
     best::MergeSource,
     dormancy::{Dormancy, DormantSlot},
@@ -2370,24 +2370,52 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         self.dormancy.owner
     }
 
-    /// Ends build `build`, which sealed `block_hash`: the block becomes the
-    /// tip, and each of `parked` that is still pooled with the predicate it
-    /// failed, as a nonce-free transaction or the root of a lane anchored at
-    /// canonical state, becomes dormant. What the build carried is discarded
-    /// first when the index lost its tip mid-build. Ignored unless `build`
+    /// Records that build `build` sealed `block_hash`, which becomes the tip;
+    /// what the build carried is discarded first when the index lost its tip
+    /// mid-build. The build keeps the index until
+    /// [`Self::merge_build_parks`] merges its parks. Ignored unless `build`
     /// owns the index.
-    pub(crate) fn seal_build(&mut self, build: u64, block_hash: B256, parked: BuildParks) {
+    pub(crate) fn seal_build(&mut self, build: u64, block_hash: B256) {
         if self.dormancy.owner != Some(build) {
             return;
         }
-        self.dormancy.end_build();
+        self.dormancy.forget_build();
         if self.dormancy.tip.is_none() {
-            self.discard_dormancy();
+            self.empty_dormancy();
         }
         self.dormancy.tip = Some(BlockNumHash::new(self.dormancy.height, block_hash));
+    }
+
+    /// Makes each of `parked`, parks of sealed build `build`, that is still
+    /// pooled with the predicate it failed, as a nonce-free transaction or the
+    /// root of a lane anchored at canonical state, dormant on top of the tip
+    /// the build sealed. Returns whether it did: `false`, consuming nothing,
+    /// once `build` no longer owns the index or the index lost that tip.
+    pub(crate) fn merge_build_parks(
+        &mut self,
+        build: u64,
+        parked: impl IntoIterator<Item = (TxHash, ValidityPredicate)>,
+    ) -> bool {
+        if self.dormancy.owner != Some(build) || self.dormancy.tip.is_none() {
+            return false;
+        }
         for (hash, predicate) in parked {
             self.make_dormant(hash, predicate, self.dormancy.height);
         }
+        true
+    }
+
+    /// Ends sealed build `build`'s ownership once its parks are merged. When
+    /// the index lost the tip the build sealed, it is discarded. Ignored
+    /// unless `build` owns the index.
+    pub(crate) fn release_build(&mut self, build: u64) {
+        if self.dormancy.owner != Some(build) {
+            return;
+        }
+        if self.dormancy.tip.is_none() {
+            self.empty_dormancy();
+        }
+        self.dormancy.owner = None;
         ValidityPoolMetrics::dormant_transactions().set(self.dormancy.len() as f64);
     }
 
@@ -2450,7 +2478,10 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         let dormant_before = self.dormancy.len();
         let after_snapshot = *self.dormancy.owner_snapshot_taken.get_mut();
         for (hash, predicate) in dormant {
-            if self.dormancy.fence.get_mut().voids(&predicate) {
+            // Already dormant, as a sealed build's merge can make it after the
+            // pass took it: the entry stands, and a build that left it out of
+            // its snapshot must still be offered it when a commit wakes it.
+            if self.dormancy.is_dormant(&hash) || self.dormancy.fence.get_mut().voids(&predicate) {
                 continue;
             }
             self.make_dormant(hash, predicate, tip.number.saturating_add(1));
@@ -2496,10 +2527,12 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         (root.hash() == transaction.hash()).then_some(DormantSlot::Lane(lane_id))
     }
 
-    /// Discards the dormancy index when build `build` ends without sealing.
+    /// Discards the dormancy index when build `build` ends without sealing,
+    /// or without merging its parks after its seal.
     pub(crate) fn abandon_build(&mut self, build: u64) {
         if self.dormancy.owner == Some(build) {
-            self.dormancy.end_build();
+            self.dormancy.owner = None;
+            self.dormancy.forget_build();
             self.discard_dormancy();
         }
     }
@@ -2520,10 +2553,18 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     /// Forgets the tip and makes every dormant transaction ready. While a
     /// build owns the index it only forgets the tip: the owner left the
     /// dormant transactions out of its snapshot and still needs their entries
-    /// to wake them, so its seal or abandonment empties the index.
+    /// to wake them, so its seal, the merge of its parks or its abandonment
+    /// empties the index.
     fn discard_dormancy(&mut self) {
         self.dormancy.tip = None;
-        if self.dormancy.owner.is_some() || self.dormancy.is_empty() {
+        if self.dormancy.owner.is_none() {
+            self.empty_dormancy();
+        }
+    }
+
+    /// Makes every dormant transaction ready.
+    fn empty_dormancy(&mut self) {
+        if self.dormancy.is_empty() {
             return;
         }
         for slot in self.dormancy.take_slots() {
@@ -4980,7 +5021,9 @@ mod tests {
             let mut pool = TwoDNoncePool::new(PriceBumpConfig::default());
             let tip = BlockNumHash::new(1, B256::repeat_byte(1));
             let build = pool.begin_build(B256::ZERO, tip.number, None).unwrap();
-            pool.seal_build(build, tip.hash, Vec::new());
+            pool.seal_build(build, tip.hash);
+            pool.merge_build_parks(build, Vec::new());
+            pool.release_build(build);
             (pool, tip)
         }
 
@@ -5043,7 +5086,9 @@ mod tests {
                 Meanwhile::Nothing => {}
                 Meanwhile::NewTip => {
                     let build = pool.begin_build(tip.hash, 2, Some(&no_writes)).unwrap();
-                    pool.seal_build(build, B256::repeat_byte(2), Vec::new());
+                    pool.seal_build(build, B256::repeat_byte(2));
+                    pool.merge_build_parks(build, Vec::new());
+                    pool.release_build(build);
                 }
                 Meanwhile::Discard => {
                     pool.observe_canonical(BlockNumHash::new(1, B256::repeat_byte(9)), false);
@@ -5139,10 +5184,74 @@ mod tests {
             let no_writes = TransitionState::default();
 
             let build = pool.begin_build(tip.hash, 2, Some(&no_writes)).unwrap();
-            pool.seal_build(build, B256::repeat_byte(2), vec![(parked, slot_is_one())]);
+            pool.seal_build(build, B256::repeat_byte(2));
+            pool.merge_build_parks(build, vec![(parked, slot_is_one())]);
+            pool.release_build(build);
 
             assert!(pool.dormancy.is_dormant(&parked));
             assert!(pool.dormancy.queue.is_empty());
+        }
+
+        /// A seal moves the tip before its parks merge, so a classification installed in between
+        /// is for the new tip, which the sealed build's writes do not void.
+        #[test]
+        fn a_classification_between_a_seal_and_its_merge_installs() {
+            let (mut pool, tip) = pool_with_tip();
+            let hash = admit(&mut pool, &signer(), 1_000);
+            let no_writes = TransitionState::default();
+            let build = pool.begin_build(tip.hash, 2, Some(&no_writes)).unwrap();
+            pool.observe_commit(build, &slots_written([SLOT]));
+            let sealed = BlockNumHash::new(2, B256::repeat_byte(2));
+            pool.seal_build(build, sealed.hash);
+
+            pool.take_classification(sealed, usize::MAX).unwrap();
+            pool.install_classification(sealed, vec![(hash, slot_is_one())]);
+            pool.merge_build_parks(build, Vec::new());
+            pool.release_build(build);
+
+            assert!(pool.dormancy.is_dormant(&hash));
+        }
+
+        /// A pass can take a transaction at a new tip before the sealed build's merge makes it
+        /// dormant; installing it after the next build's snapshot must not count it as offered.
+        #[test]
+        fn a_classification_of_a_merged_park_leaves_its_wake_offered() {
+            let (mut pool, tip) = pool_with_tip();
+            let hash = admit(&mut pool, &signer(), 1_000);
+            let no_writes = TransitionState::default();
+            let build = pool.begin_build(tip.hash, 2, Some(&no_writes)).unwrap();
+            let sealed = BlockNumHash::new(2, B256::repeat_byte(2));
+            pool.seal_build(build, sealed.hash);
+            assert_eq!(hashes(&pool.take_classification(sealed, usize::MAX).unwrap()), vec![hash]);
+            pool.merge_build_parks(build, vec![(hash, slot_is_one())]);
+            pool.release_build(build);
+            let next = pool.begin_build(sealed.hash, 3, Some(&no_writes)).unwrap();
+            let _ = pool.best_transactions(BaseOrdering::coinbase_tip(), 0, true);
+
+            pool.install_classification(sealed, vec![(hash, slot_is_one())]);
+
+            assert_eq!(hashes(&pool.wake_for_commit(next, &[hash])), vec![hash]);
+        }
+
+        /// A discard between a seal and its merge drops the sealed tip, so the merge makes
+        /// nothing dormant and readies what the index held.
+        #[test]
+        fn a_discard_between_a_seal_and_its_merge_discards_the_index() {
+            let (mut pool, tip) = pool_with_tip();
+            let carried = admit(&mut pool, &signer(), 1_000);
+            pool.take_classification(tip, usize::MAX).unwrap();
+            pool.install_classification(tip, vec![(carried, slot_is_one())]);
+            let parked = admit(&mut pool, &signer(), 1_000);
+            let no_writes = TransitionState::default();
+            let build = pool.begin_build(tip.hash, 2, Some(&no_writes)).unwrap();
+            pool.seal_build(build, B256::repeat_byte(2));
+
+            pool.observe_canonical(BlockNumHash::new(2, B256::repeat_byte(9)), false);
+            pool.merge_build_parks(build, vec![(parked, slot_is_one())]);
+            pool.release_build(build);
+
+            assert!(!pool.dormancy.is_dormant(&carried) && !pool.dormancy.is_dormant(&parked));
+            assert!(pool.begin_build(B256::repeat_byte(2), 3, Some(&no_writes)).is_some());
         }
 
         /// A queued lane root left behind a gap, as a reorg leaves it, can no longer be dormant;
