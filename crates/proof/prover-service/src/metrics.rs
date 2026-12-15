@@ -26,6 +26,8 @@ pub const STUCK_REQUESTS: &str = "prover_service.stuck_requests";
 pub const RETRIED_REQUESTS: &str = "prover_service.retried_requests";
 /// Worker jobs terminally failed by a background reaper. Tags: `reason`, `proof_type`
 pub const WORKER_JOBS_FAILED: &str = "prover_service.worker_jobs_failed";
+/// Worker claims ended by a heartbeat after reaching the maximum claim age. Tags: `proof_type`
+pub const WORKER_CLAIMS_AGE_EXCEEDED: &str = "prover_service.worker_claims_age_exceeded";
 
 /// Terminal success status label.
 pub const PROOF_STATUS_SUCCEEDED: &str = "succeeded";
@@ -56,6 +58,10 @@ impl ProverMetrics {
         describe_counter!(
             WORKER_JOBS_FAILED,
             "Worker jobs terminally failed by a background reaper"
+        );
+        describe_counter!(
+            WORKER_CLAIMS_AGE_EXCEEDED,
+            "Worker claims ended by a heartbeat after reaching the maximum claim age"
         );
     }
 }
@@ -128,6 +134,14 @@ pub fn inc_worker_jobs_failed(reason: &str, proof_type: &str) {
     counter!(WORKER_JOBS_FAILED,
         "reason" => reason.to_string(),
         "proof_type" => proof_type.to_string(),
+    )
+    .increment(1);
+}
+
+/// Record a worker claim ended for exceeding its maximum age.
+pub fn record_claim_age_exceeded(job: &ProofJob) {
+    counter!(WORKER_CLAIMS_AGE_EXCEEDED,
+        "proof_type" => api_proof_type_label(job.api_proof_type),
     )
     .increment(1);
 }
@@ -309,6 +323,37 @@ mod tests {
                     .labels()
                     .any(|label| label.key() == "prover_id" && label.value() == "worker-1")
                 {
+                    return None;
+                }
+                match value {
+                    DebugValue::Counter(value) => Some(*value),
+                    _ => None,
+                }
+            }),
+            Some(1),
+        );
+    }
+
+    #[test]
+    fn claim_age_exceeded_records_proof_type_only() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let job = proof_job(Utc::now(), None);
+
+        metrics::with_local_recorder(&recorder, || {
+            record_claim_age_exceeded(&job);
+        });
+
+        let snapshot = snapshotter.snapshot().into_vec();
+        assert_eq!(
+            snapshot.iter().find_map(|(ck, _, _, value)| {
+                if ck.kind() != MetricKind::Counter || ck.key().name() != WORKER_CLAIMS_AGE_EXCEEDED
+                {
+                    return None;
+                }
+                let labels: Vec<_> =
+                    ck.key().labels().map(|label| (label.key(), label.value())).collect();
+                if labels != [("proof_type", "tee")] {
                     return None;
                 }
                 match value {

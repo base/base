@@ -31,11 +31,21 @@ use base_prover_service_protocol::{
     SnarkPlonkProofRequest, SnarkPlonkProofResult, TeeKind as ProtocolTeeKind, TeeProofRequest,
     TeeProofResult, ZkBackend, ZkProofRequest, ZkProofResult, ZkVm,
 };
+use chrono::TimeDelta;
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use uuid::Uuid;
 
 /// Proof request retry cap; must match prover `MAX_PROOF_RETRIES` default (`3`).
 const TEST_MAX_PROOF_RETRIES: i32 = 3;
+
+/// Claim-age bound for heartbeats in tests that do not exercise it (24 hours).
+const TEST_MAX_CLAIM_AGE_SECONDS: u32 = 86_400;
+
+/// Claim-age bound for tests that exercise it (1 hour).
+const SHORT_MAX_CLAIM_AGE_SECONDS: u32 = 3600;
+
+/// Lease requested by heartbeats in the claim-age tests (5 minutes).
+const CLAIM_AGE_TEST_LOCK_SECONDS: u32 = 300;
 
 /// Abandon cooldown base used by test claims; matches the prover service default.
 const TEST_ABANDON_COOLDOWN_BASE_SECONDS: u32 = 30;
@@ -1073,6 +1083,55 @@ async fn expire_lock(pool: &PgPool, id: Uuid) {
     .expect("expire lock should succeed");
 }
 
+/// Move a claim's start into the past so it appears `age_seconds` old.
+async fn backdate_claim(pool: &PgPool, id: Uuid, age_seconds: i64) {
+    sqlx::query(
+        "UPDATE proof_requests \
+         SET claimed_at = NOW() - ($2)::double precision * INTERVAL '1 second' WHERE id = $1",
+    )
+    .bind(id)
+    .bind(age_seconds)
+    .execute(pool)
+    .await
+    .expect("backdate claim should succeed");
+}
+
+/// Heartbeat a claimed job under [`SHORT_MAX_CLAIM_AGE_SECONDS`] for every proof type.
+async fn heartbeat_short_claim_age(
+    repo: &ProofRequestRepo,
+    job: &ProofJob,
+    worker_id: &str,
+) -> HeartbeatOutcome {
+    heartbeat_with_claim_ages(
+        repo,
+        job,
+        worker_id,
+        SHORT_MAX_CLAIM_AGE_SECONDS,
+        SHORT_MAX_CLAIM_AGE_SECONDS,
+    )
+    .await
+}
+
+/// Heartbeat a claimed job with separate TEE and ZK claim-age caps.
+async fn heartbeat_with_claim_ages(
+    repo: &ProofRequestRepo,
+    job: &ProofJob,
+    worker_id: &str,
+    max_tee_claim_age_seconds: u32,
+    max_zk_claim_age_seconds: u32,
+) -> HeartbeatOutcome {
+    repo.heartbeat_proof_job(HeartbeatProofJob {
+        session_id: job.session_id.clone(),
+        lock_id: job.lock_id.expect("claimed job has lock"),
+        worker_id: worker_id.to_owned(),
+        lock_duration_seconds: CLAIM_AGE_TEST_LOCK_SECONDS,
+        max_tee_claim_age_seconds,
+        max_zk_claim_age_seconds,
+    })
+    .await
+    .expect("heartbeat should not error")
+}
+
 fn compressed_result(bytes: Vec<u8>) -> ProtocolProofResult {
     ProtocolProofResult::Compressed(ZkProofResult {
         zk_vm: ZkVm::Sp1,
@@ -1242,6 +1301,8 @@ async fn test_heartbeat_proof_job_guards_current_expired_and_reclaimed_locks() {
             lock_id: first_lock,
             worker_id: "first-worker".to_owned(),
             lock_duration_seconds: 7200,
+            max_tee_claim_age_seconds: TEST_MAX_CLAIM_AGE_SECONDS,
+            max_zk_claim_age_seconds: TEST_MAX_CLAIM_AGE_SECONDS,
         })
         .await
         .unwrap();
@@ -1259,6 +1320,8 @@ async fn test_heartbeat_proof_job_guards_current_expired_and_reclaimed_locks() {
             lock_id: Uuid::new_v4(),
             worker_id: "first-worker".to_owned(),
             lock_duration_seconds: 7200,
+            max_tee_claim_age_seconds: TEST_MAX_CLAIM_AGE_SECONDS,
+            max_zk_claim_age_seconds: TEST_MAX_CLAIM_AGE_SECONDS,
         })
         .await
         .unwrap();
@@ -1272,6 +1335,8 @@ async fn test_heartbeat_proof_job_guards_current_expired_and_reclaimed_locks() {
             lock_id: first_lock,
             worker_id: "first-worker".to_owned(),
             lock_duration_seconds: 3600,
+            max_tee_claim_age_seconds: TEST_MAX_CLAIM_AGE_SECONDS,
+            max_zk_claim_age_seconds: TEST_MAX_CLAIM_AGE_SECONDS,
         })
         .await
         .unwrap();
@@ -1290,10 +1355,200 @@ async fn test_heartbeat_proof_job_guards_current_expired_and_reclaimed_locks() {
             lock_id: first_lock,
             worker_id: "first-worker".to_owned(),
             lock_duration_seconds: 3600,
+            max_tee_claim_age_seconds: TEST_MAX_CLAIM_AGE_SECONDS,
+            max_zk_claim_age_seconds: TEST_MAX_CLAIM_AGE_SECONDS,
         })
         .await
         .unwrap();
     assert!(matches!(stale, HeartbeatOutcome::StaleLock(_)));
+}
+
+#[tokio::test]
+#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+async fn test_heartbeat_proof_job_renews_fully_before_claim_age() {
+    let pool = test_pool().await;
+    let repo = test_repo(pool.clone());
+
+    drain_claimable_tee_jobs(&repo).await;
+    let id = repo.create(tee_request()).await.unwrap();
+    let job = repo
+        .claim_next_proof_job(tee_claim("age-renew-worker", 2))
+        .await
+        .unwrap()
+        .expect("claim should succeed");
+
+    // Ten seconds short of the maximum age, the lease still renews in full even though
+    // the new expiry lands past the cap.
+    backdate_claim(&pool, id, i64::from(SHORT_MAX_CLAIM_AGE_SECONDS) - 10).await;
+    let outcome = heartbeat_short_claim_age(&repo, &job, "age-renew-worker").await;
+    let HeartbeatOutcome::Updated(renewed) = outcome else {
+        panic!("heartbeat before the maximum age should renew, got {outcome:?}");
+    };
+    let claimed_at = renewed.claimed_at.expect("claim sets claimed_at");
+    let heartbeat_at = renewed.last_heartbeat_at.expect("renewal records the heartbeat");
+    let expires_at = renewed.lock_expires_at.expect("renewal sets the lease");
+    assert_eq!(expires_at, heartbeat_at + TimeDelta::seconds(CLAIM_AGE_TEST_LOCK_SECONDS.into()));
+    assert!(expires_at > claimed_at + TimeDelta::seconds(SHORT_MAX_CLAIM_AGE_SECONDS.into()));
+}
+
+#[tokio::test]
+#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+async fn test_heartbeat_proof_job_ends_claim_at_max_age() {
+    let pool = test_pool().await;
+    let repo = test_repo(pool.clone());
+
+    drain_claimable_tee_jobs(&repo).await;
+    let id = repo.create(tee_request()).await.unwrap();
+    let first = repo
+        .claim_next_proof_job(tee_claim("age-worker-a", 2))
+        .await
+        .unwrap()
+        .expect("first claim should succeed");
+    let outcome = heartbeat_short_claim_age(&repo, &first, "age-worker-a").await;
+    let HeartbeatOutcome::Updated(renewed) = outcome else {
+        panic!("heartbeat on a young claim should renew, got {outcome:?}");
+    };
+
+    // The first heartbeat past the maximum age ends the lease at exactly the cap, which is
+    // already in the past, and does not record the heartbeat.
+    backdate_claim(&pool, id, 2 * i64::from(SHORT_MAX_CLAIM_AGE_SECONDS)).await;
+    let outcome = heartbeat_short_claim_age(&repo, &first, "age-worker-a").await;
+    let HeartbeatOutcome::ClaimAgeExceeded(ended) = outcome else {
+        panic!("heartbeat past the maximum age should end the claim, got {outcome:?}");
+    };
+    let claimed_at = ended.claimed_at.expect("claim sets claimed_at");
+    assert_eq!(
+        ended.lock_expires_at,
+        Some(claimed_at + TimeDelta::seconds(SHORT_MAX_CLAIM_AGE_SECONDS.into()))
+    );
+    assert_eq!(ended.last_heartbeat_at, renewed.last_heartbeat_at);
+
+    // A repeat heartbeat still reports the age bound, as a claim that was already ended.
+    let outcome = heartbeat_short_claim_age(&repo, &first, "age-worker-a").await;
+    assert!(matches!(outcome, HeartbeatOutcome::ClaimAgeAlreadyExceeded(_)), "got {outcome:?}");
+
+    // The job is reclaimable at once, and the new claim starts a fresh age.
+    let second = repo
+        .claim_next_proof_job(tee_claim("age-worker-b", 2))
+        .await
+        .unwrap()
+        .expect("a claim ended for age should be reclaimable");
+    assert_eq!(second.id, id);
+    assert_eq!(second.attempt, 2);
+    assert_eq!(second.worker_id.as_deref(), Some("age-worker-b"));
+    let outcome = heartbeat_short_claim_age(&repo, &second, "age-worker-b").await;
+    assert!(matches!(outcome, HeartbeatOutcome::Updated(_)), "got {outcome:?}");
+
+    // With attempts exhausted, the reaper fails a claim ended for age.
+    backdate_claim(&pool, id, 2 * i64::from(SHORT_MAX_CLAIM_AGE_SECONDS)).await;
+    let outcome = heartbeat_short_claim_age(&repo, &second, "age-worker-b").await;
+    assert!(matches!(outcome, HeartbeatOutcome::ClaimAgeExceeded(_)), "got {outcome:?}");
+    let failed = repo
+        .fail_expired_proof_jobs(FailExpiredProofJobs {
+            max_attempts: 2,
+            batch_size: 100,
+            error_message: "worker lock expired after retry budget",
+        })
+        .await
+        .unwrap();
+    assert!(failed.iter().any(|job| job.id == id), "exhausted over-age job should fail");
+}
+
+#[tokio::test]
+#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+async fn test_heartbeat_proof_job_applies_claim_age_cap_by_proof_type() {
+    let pool = test_pool().await;
+    let repo = test_repo(pool.clone());
+
+    // Run once with only the TEE cap short and once with only the ZK cap short, so each
+    // job type is shown to follow its own cap and ignore the other.
+    for tee_cap_is_short in [true, false] {
+        let (tee_cap, zk_cap) = if tee_cap_is_short {
+            (SHORT_MAX_CLAIM_AGE_SECONDS, TEST_MAX_CLAIM_AGE_SECONDS)
+        } else {
+            (TEST_MAX_CLAIM_AGE_SECONDS, SHORT_MAX_CLAIM_AGE_SECONDS)
+        };
+
+        drain_claimable_tee_jobs(&repo).await;
+        drain_claimable_compressed_jobs(&repo).await;
+        let tee_id = repo.create(tee_request()).await.unwrap();
+        let zk_id = repo.create(compressed_request()).await.unwrap();
+        let tee_job = repo
+            .claim_next_proof_job(tee_claim("cap-tee-worker", 2))
+            .await
+            .unwrap()
+            .expect("TEE claim should succeed");
+        let zk_job = repo
+            .claim_next_proof_job(compressed_claim("cap-zk-worker", 2))
+            .await
+            .unwrap()
+            .expect("ZK claim should succeed");
+        assert_eq!(tee_job.id, tee_id);
+        assert_eq!(zk_job.id, zk_id);
+
+        // Both claims are past the short cap and well within the long one.
+        backdate_claim(&pool, tee_id, 2 * i64::from(SHORT_MAX_CLAIM_AGE_SECONDS)).await;
+        backdate_claim(&pool, zk_id, 2 * i64::from(SHORT_MAX_CLAIM_AGE_SECONDS)).await;
+        let (over_age, over_age_worker, within_age, within_age_worker) = if tee_cap_is_short {
+            (&tee_job, "cap-tee-worker", &zk_job, "cap-zk-worker")
+        } else {
+            (&zk_job, "cap-zk-worker", &tee_job, "cap-tee-worker")
+        };
+
+        let outcome =
+            heartbeat_with_claim_ages(&repo, within_age, within_age_worker, tee_cap, zk_cap).await;
+        assert!(
+            matches!(outcome, HeartbeatOutcome::Updated(_)),
+            "job under its own cap should renew (tee_cap_is_short = {tee_cap_is_short}), got {outcome:?}"
+        );
+
+        let outcome =
+            heartbeat_with_claim_ages(&repo, over_age, over_age_worker, tee_cap, zk_cap).await;
+        let HeartbeatOutcome::ClaimAgeExceeded(ended) = outcome else {
+            panic!(
+                "job over its own cap should end (tee_cap_is_short = {tee_cap_is_short}), got {outcome:?}"
+            );
+        };
+        let claimed_at = ended.claimed_at.expect("claim sets claimed_at");
+        assert_eq!(
+            ended.lock_expires_at,
+            Some(claimed_at + TimeDelta::seconds(SHORT_MAX_CLAIM_AGE_SECONDS.into()))
+        );
+
+        // The repeat is classified after the update matches nothing, using the same cap.
+        let outcome =
+            heartbeat_with_claim_ages(&repo, over_age, over_age_worker, tee_cap, zk_cap).await;
+        assert!(
+            matches!(outcome, HeartbeatOutcome::ClaimAgeAlreadyExceeded(_)),
+            "repeat heartbeat should report the age bound (tee_cap_is_short = {tee_cap_is_short}), got {outcome:?}"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+async fn test_heartbeat_proof_job_reports_lapsed_lease_as_expired() {
+    let pool = test_pool().await;
+    let repo = test_repo(pool.clone());
+
+    drain_claimable_tee_jobs(&repo).await;
+    let id = repo.create(tee_request()).await.unwrap();
+    let job = repo
+        .claim_next_proof_job(tee_claim("age-lapsed-worker", 2))
+        .await
+        .unwrap()
+        .expect("claim should succeed");
+
+    // A lease that lapsed on a claim younger than the maximum age was missed, not aged out.
+    expire_lock(&pool, id).await;
+    let outcome = heartbeat_short_claim_age(&repo, &job, "age-lapsed-worker").await;
+    assert!(matches!(outcome, HeartbeatOutcome::Expired(_)), "got {outcome:?}");
+
+    // The claim is now over the maximum age, but its lease did not end at the cap value,
+    // so a missed heartbeat ended it, not the age bound.
+    backdate_claim(&pool, id, 3 * i64::from(SHORT_MAX_CLAIM_AGE_SECONDS)).await;
+    let outcome = heartbeat_short_claim_age(&repo, &job, "age-lapsed-worker").await;
+    assert!(matches!(outcome, HeartbeatOutcome::Expired(_)), "got {outcome:?}");
 }
 
 #[tokio::test]
@@ -1697,6 +1952,8 @@ async fn test_fail_expired_proof_jobs_enforces_retry_exhaustion() {
             lock_id: second.lock_id.expect("second claim has lock"),
             worker_id: "retry-worker-b".to_owned(),
             lock_duration_seconds: 3600,
+            max_tee_claim_age_seconds: TEST_MAX_CLAIM_AGE_SECONDS,
+            max_zk_claim_age_seconds: TEST_MAX_CLAIM_AGE_SECONDS,
         })
         .await
         .unwrap();
