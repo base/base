@@ -1650,10 +1650,15 @@ where
             )
         };
         // A member admitted after the snapshot waits for the next build, as in every store.
-        let pool = self.clone();
-        let read = move |lane_id, nonce| {
-            pool.standard_transaction(&pool.sidecar.pool.read(), lane_id, nonce)
-                .filter(|transaction| transaction.timestamp <= snapshot_at)
+        let (protocol_pool, sidecar_store) = (self.protocol_pool.clone(), self.sidecar.clone());
+        let read = move |lane_id: LaneId, nonce| {
+            let (sender, nonce_key) = lane_id;
+            if nonce_key.is_zero() {
+                protocol_pool.get_transaction_by_sender_and_nonce(sender, nonce)
+            } else {
+                sidecar_store.pool.read().lane_transaction(&lane_id, nonce)
+            }
+            .filter(|transaction| transaction.timestamp <= snapshot_at)
         };
         // Reth hands back a boxed iterator of a private type, so it is boxed
         // once more as a `MergeSource`: one allocation per build.
@@ -7167,7 +7172,10 @@ mod tests {
                     .collect::<Vec<_>>()
             }
         });
-        std::thread::sleep(Duration::from_millis(200));
+        // The build holds the sidecar guard while it waits for the validity pool.
+        while pool.sidecar.pool.try_write().is_some() {
+            std::thread::yield_now();
+        }
         drop(validity);
         admission.await.unwrap();
         drain.send(()).unwrap();
