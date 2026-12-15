@@ -23,7 +23,7 @@ mod cursor;
 pub use cursor::PipelineCursor;
 
 mod phase;
-pub use phase::{DriverPhase, DriverPhaseHook};
+pub use phase::{DriverPhase, DriverPhaseGuard, DriverPhaseHook};
 
 mod tip;
 pub use tip::TipCursor;

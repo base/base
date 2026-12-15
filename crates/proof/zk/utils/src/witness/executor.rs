@@ -183,7 +183,6 @@ where
                 |_, output_root| intermediate_roots.push(output_root),
             )
             .await?;
-        let intermediate_roots = intermediate_roots.finish()?;
         #[cfg(target_os = "zkvm")]
         println!("cycle-tracker-report-end: block-execution-and-derivation");
 
@@ -192,7 +191,10 @@ where
         ////////////////////////////////////////////////////////////////
 
         let derived_l2_block_number = safe_head.block_info.number;
+        // Before `finish`, so a derivation that exhausts its source reports the short block range
+        // rather than an intermediate-root sampling error.
         ensure_derived_block_matches_claim(derived_l2_block_number, boot.claimed_l2_block_number)?;
+        let intermediate_roots = intermediate_roots.finish()?;
 
         if output_root != boot.claimed_l2_output_root {
             return Err(anyhow!(

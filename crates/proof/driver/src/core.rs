@@ -11,8 +11,8 @@ use base_protocol::L2BlockInfo;
 use spin::RwLock;
 
 use crate::{
-    DriverError, DriverPhase, DriverPhaseHook, DriverPipeline, DriverResult, Executor,
-    PipelineCursor, TipCursor,
+    DriverError, DriverPhase, DriverPhaseGuard, DriverPhaseHook, DriverPipeline, DriverResult,
+    Executor, PipelineCursor, TipCursor,
 };
 
 /// The Rollup Driver entrypoint.
@@ -69,12 +69,13 @@ where
                     .unwrap_or((tip_cursor.l2_safe_head, tip_cursor.l2_safe_head_output_root)));
             }
 
-            hook.phase_start(DriverPhase::PayloadDerivation);
-            let mut attributes = match self.pipeline.produce_payload(tip_cursor.l2_safe_head).await
-            {
+            let produced = {
+                let _phase = DriverPhaseGuard::start(&mut hook, DriverPhase::PayloadDerivation);
+                self.pipeline.produce_payload(tip_cursor.l2_safe_head).await
+            };
+            let mut attributes = match produced {
                 Ok(attrs) => attrs.take_inner(),
                 Err(PipelineErrorKind::Critical(PipelineError::EndOfSource)) => {
-                    hook.phase_end(DriverPhase::PayloadDerivation);
                     warn!(target: "client", "Exhausted data source; Halting derivation and using current safe head.");
 
                     // Adjust the target block number to the current safe head, as no more blocks
@@ -90,10 +91,9 @@ where
                     return Err(e.into());
                 }
             };
-            hook.phase_end(DriverPhase::PayloadDerivation);
 
             self.executor.update_safe_head(tip_cursor.l2_safe_head_header.clone());
-            hook.phase_start(DriverPhase::BlockExecution);
+            let block_execution = DriverPhaseGuard::start(&mut hook, DriverPhase::BlockExecution);
             let outcome = match self.executor.execute_payload(attributes.clone()).await {
                 Ok(outcome) => outcome,
                 Err(e) => {
@@ -104,7 +104,6 @@ where
                         attributes.payload_attributes.timestamp,
                     ) {
                         // Pre-Holocene, discard the block if execution fails.
-                        hook.phase_end(DriverPhase::BlockExecution);
                         continue;
                     }
 
@@ -143,7 +142,7 @@ where
                     }
                 }
             };
-            hook.phase_end(DriverPhase::BlockExecution);
+            drop(block_execution);
 
             // Get the pipeline origin and update the tip cursor.
             let origin = self.pipeline.origin().ok_or(PipelineError::MissingOrigin.crit())?;
@@ -166,6 +165,7 @@ where
 #[cfg(test)]
 mod tests {
     use alloc::{boxed::Box, collections::VecDeque};
+    use core::cell::RefCell;
 
     use alloy_consensus::{Header, Sealed};
     use async_trait::async_trait;
@@ -180,7 +180,7 @@ mod tests {
 
     /// Hand-rolled because a `mockall` mock of `Pipeline` fails `clippy::result_large_err`:
     /// the generated code wraps `Result<_, PipelineErrorKind>` in closures.
-    #[derive(Debug, Default)]
+    #[derive(Debug)]
     struct ScriptedPipeline {
         payloads: VecDeque<Result<AttributesWithParent, PipelineErrorKind>>,
         config: RollupConfig,
@@ -242,23 +242,41 @@ mod tests {
     }
 
     #[derive(Debug, thiserror::Error)]
-    #[error("execution failed")]
-    struct ExecutionFailed;
+    enum ExecutionError {
+        #[error("deposit-only retryable execution failure")]
+        Retryable,
+        #[error("fatal execution failure")]
+        Fatal,
+    }
 
-    mockall::mock! {
-        #[derive(Debug)]
-        BlockExecutor {}
+    /// Hand-rolled because `Executor::is_deposit_only_retryable` is an associated function, which
+    /// `mockall` mocks as process-global state that parallel tests would race on.
+    #[derive(Debug)]
+    struct ScriptedExecutor {
+        results: VecDeque<Result<BlockBuildingOutcome, ExecutionError>>,
+    }
 
-        #[async_trait]
-        impl Executor for BlockExecutor {
-            type Error = ExecutionFailed;
-            async fn wait_until_ready(&mut self);
-            fn update_safe_head(&mut self, header: Sealed<Header>);
-            async fn execute_payload(
-                &mut self,
-                attributes: BasePayloadAttributes,
-            ) -> Result<BlockBuildingOutcome, ExecutionFailed>;
-            fn compute_output_root(&mut self) -> Result<B256, ExecutionFailed>;
+    #[async_trait]
+    impl Executor for ScriptedExecutor {
+        type Error = ExecutionError;
+
+        fn is_deposit_only_retryable(error: &Self::Error) -> bool {
+            matches!(error, ExecutionError::Retryable)
+        }
+
+        async fn wait_until_ready(&mut self) {}
+
+        fn update_safe_head(&mut self, _header: Sealed<Header>) {}
+
+        async fn execute_payload(
+            &mut self,
+            _attributes: BasePayloadAttributes,
+        ) -> Result<BlockBuildingOutcome, Self::Error> {
+            self.results.pop_front().expect("driver executed more payloads than scripted")
+        }
+
+        fn compute_output_root(&mut self) -> Result<B256, Self::Error> {
+            Ok(B256::ZERO)
         }
     }
 
@@ -266,40 +284,43 @@ mod tests {
     enum Event {
         Start(DriverPhase),
         End(DriverPhase),
+        Block(u64),
     }
 
-    /// Hand-rolled because the tests assert one call log ordered across `phase_start` and
-    /// `phase_end`.
-    #[derive(Debug, Default)]
-    struct RecordingHook(Vec<Event>);
+    /// Hand-rolled because the tests assert one call log ordered across `phase_start`,
+    /// `phase_end`, and `on_block`.
+    #[derive(Debug)]
+    struct RecordingHook<'a>(&'a RefCell<Vec<Event>>);
 
-    impl DriverPhaseHook for &mut RecordingHook {
+    impl DriverPhaseHook for RecordingHook<'_> {
         fn phase_start(&mut self, phase: DriverPhase) {
-            self.0.push(Event::Start(phase));
+            self.0.borrow_mut().push(Event::Start(phase));
         }
 
         fn phase_end(&mut self, phase: DriverPhase) {
-            self.0.push(Event::End(phase));
+            self.0.borrow_mut().push(Event::End(phase));
         }
     }
 
-    /// A driver whose pipeline yields `payloads` and whose executor fails the first block.
-    fn driver(
-        payloads: Vec<Result<AttributesWithParent, PipelineErrorKind>>,
-    ) -> Driver<MockBlockExecutor, ScriptedPipeline, ScriptedPipeline> {
-        let mut cursor = PipelineCursor::new(0, BlockInfo::default());
-        cursor.advance(
-            BlockInfo::default(),
-            TipCursor::new(L2BlockInfo::default(), Sealed::new(Header::default()), B256::ZERO),
-        );
-        let mut executor = MockBlockExecutor::new();
-        executor.expect_update_safe_head().return_const(());
-        executor.expect_execute_payload().times(1).returning(|_| Err(ExecutionFailed));
-        let pipeline = ScriptedPipeline { payloads: payloads.into(), ..Default::default() };
-        Driver::new(Arc::new(RwLock::new(cursor)), executor, pipeline)
+    /// The header of the only block the tests derive.
+    fn derived_header() -> Sealed<Header> {
+        Sealed::new(Header { number: 1, ..Default::default() })
     }
 
-    fn block_attributes() -> AttributesWithParent {
+    /// A rollup config with Holocene active or not. The derived block is its L2 genesis, so
+    /// building its `L2BlockInfo` needs no L1-info deposit.
+    fn config(holocene: bool) -> RollupConfig {
+        let mut config = RollupConfig::default();
+        let header = derived_header();
+        config.genesis.l2.number = header.number;
+        config.genesis.l2.hash = header.hash();
+        if holocene {
+            config.upgrades.set_activation_timestamp(BaseUpgrade::Holocene, 0);
+        }
+        config
+    }
+
+    fn payload() -> AttributesWithParent {
         AttributesWithParent {
             attributes: BasePayloadAttributes::default(),
             parent: L2BlockInfo::default(),
@@ -308,18 +329,94 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn ends_each_phase_when_the_driver_moves_on() {
-        let config = RollupConfig::default();
-        let mut hook = RecordingHook::default();
+    fn executed() -> Result<BlockBuildingOutcome, ExecutionError> {
+        Ok(BlockBuildingOutcome::from((derived_header(), Default::default())))
+    }
 
-        driver(vec![Ok(block_attributes()), Err(PipelineError::EndOfSource.crit())])
-            .advance_to_target(&config, Some(1), &mut hook, |_, _| {})
-            .await
-            .expect("source exhaustion lowers the target to the safe head");
+    /// Advances from block 0 to block 1 with the scripted pipeline and executor, returning the
+    /// driver result and the ordered phase and block events.
+    async fn advance(
+        config: RollupConfig,
+        payloads: Vec<Result<AttributesWithParent, PipelineErrorKind>>,
+        results: Vec<Result<BlockBuildingOutcome, ExecutionError>>,
+    ) -> (DriverResult<(L2BlockInfo, B256), ExecutionError>, Vec<Event>) {
+        let mut cursor = PipelineCursor::new(0, BlockInfo::default());
+        cursor.advance(
+            BlockInfo::default(),
+            TipCursor::new(L2BlockInfo::default(), Sealed::new(Header::default()), B256::ZERO),
+        );
+        let executor = ScriptedExecutor { results: results.into() };
+        let pipeline = ScriptedPipeline { payloads: payloads.into(), config: config.clone() };
+        let mut driver = Driver::new(Arc::new(RwLock::new(cursor)), executor, pipeline);
+
+        let events = RefCell::new(Vec::new());
+        let mut hook = RecordingHook(&events);
+        let result = driver
+            .advance_to_target(&config, Some(1), &mut hook, |block, _| {
+                events.borrow_mut().push(Event::Block(block.block_info.number));
+            })
+            .await;
+        (result, events.into_inner())
+    }
+
+    #[tokio::test]
+    async fn reports_phases_before_the_derived_block() {
+        let (result, events) = advance(config(false), vec![Ok(payload())], vec![executed()]).await;
+
+        assert_eq!(result.expect("block 1 is derived").0.block_info.number, 1);
+        assert_eq!(
+            events,
+            [
+                Event::Start(PayloadDerivation),
+                Event::End(PayloadDerivation),
+                Event::Start(BlockExecution),
+                Event::End(BlockExecution),
+                Event::Block(1),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn reports_one_block_execution_phase_across_a_deposit_only_retry() {
+        let (result, events) = advance(
+            config(true),
+            vec![Ok(payload())],
+            vec![Err(ExecutionError::Retryable), executed()],
+        )
+        .await;
+
+        assert_eq!(result.expect("the deposit-only retry derives block 1").0.block_info.number, 1);
+        assert_eq!(
+            events,
+            [
+                Event::Start(PayloadDerivation),
+                Event::End(PayloadDerivation),
+                Event::Start(BlockExecution),
+                Event::End(BlockExecution),
+                Event::Block(1),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn ends_phases_whose_result_is_discarded() {
+        let (result, events) = advance(
+            config(false),
+            vec![Ok(payload()), Err(PipelineError::EndOfSource.crit())],
+            vec![Err(ExecutionError::Fatal)],
+        )
+        .await;
 
         assert_eq!(
-            hook.0,
+            result
+                .expect("source exhaustion lowers the target to the safe head")
+                .0
+                .block_info
+                .number,
+            0
+        );
+        assert_eq!(
+            events,
             [
                 Event::Start(PayloadDerivation),
                 Event::End(PayloadDerivation),
@@ -334,22 +431,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn does_not_end_a_phase_that_returns_an_error() {
-        let mut config = RollupConfig::default();
-        config.upgrades.set_activation_timestamp(BaseUpgrade::Holocene, 0);
-        let mut hook = RecordingHook::default();
+    async fn ends_a_phase_that_fails() {
+        let (result, events) =
+            advance(config(true), vec![Ok(payload())], vec![Err(ExecutionError::Fatal)]).await;
 
-        driver(vec![Ok(block_attributes())])
-            .advance_to_target(&config, Some(1), &mut hook, |_, _| {})
-            .await
-            .expect_err("post-Holocene, a non-retryable execution error is fatal");
-
+        result.expect_err("post-Holocene, a non-retryable execution error is fatal");
         assert_eq!(
-            hook.0,
+            events,
             [
                 Event::Start(PayloadDerivation),
                 Event::End(PayloadDerivation),
                 Event::Start(BlockExecution),
+                Event::End(BlockExecution),
             ]
         );
     }
