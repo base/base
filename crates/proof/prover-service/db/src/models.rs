@@ -908,10 +908,14 @@ pub enum HeartbeatOutcome {
     StaleLock(ProofJob),
     /// The lock matched the job but had expired.
     Expired(ProofJob),
-    /// The lock matched the job, but the claim reached its maximum total age, so the
+    /// The lock matched the job, but the claim reached its maximum total age, so this
     /// heartbeat ended the lease instead of renewing it. The job is reclaimable like
     /// any lapsed lease.
     ClaimAgeExceeded(ProofJob),
+    /// The lock matched the job, but an earlier heartbeat already ended the claim for
+    /// reaching its maximum total age. Reported for a repeat of that heartbeat, such
+    /// as a retry after a lost response.
+    ClaimAgeAlreadyExceeded(ProofJob),
     /// The job is already terminal.
     Terminal(ProofJob),
     /// The update was denied, but the diagnostic read did not identify a stable reason.

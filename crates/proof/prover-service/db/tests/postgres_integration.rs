@@ -1393,9 +1393,9 @@ async fn test_heartbeat_proof_job_ends_claim_at_max_age() {
     );
     assert_eq!(ended.last_heartbeat_at, renewed.last_heartbeat_at);
 
-    // A repeat heartbeat finds the lapsed lease and still reports the age bound.
+    // A repeat heartbeat still reports the age bound, as a claim that was already ended.
     let outcome = heartbeat_short_claim_age(&repo, &first, "age-worker-a").await;
-    assert!(matches!(outcome, HeartbeatOutcome::ClaimAgeExceeded(_)), "got {outcome:?}");
+    assert!(matches!(outcome, HeartbeatOutcome::ClaimAgeAlreadyExceeded(_)), "got {outcome:?}");
 
     // The job is reclaimable at once, and the new claim starts a fresh age.
     let second = repo

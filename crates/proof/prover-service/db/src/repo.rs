@@ -603,7 +603,7 @@ impl ProofRequestRepo {
                     |(claimed_at, expires_at)| expires_at == claimed_at + max_claim_age,
                 );
                 if ended_by_age {
-                    Ok(HeartbeatOutcome::ClaimAgeExceeded(job))
+                    Ok(HeartbeatOutcome::ClaimAgeAlreadyExceeded(job))
                 } else {
                     Ok(HeartbeatOutcome::Expired(job))
                 }

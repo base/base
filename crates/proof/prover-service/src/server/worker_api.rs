@@ -211,6 +211,12 @@ impl ProverServiceServer {
                     "heartbeat rejected for session_id {session_id}: claim has exceeded its maximum age"
                 )))
             }
+            // The heartbeat that ended the claim already logged and counted it.
+            HeartbeatOutcome::ClaimAgeAlreadyExceeded(_) => Err(reject_ownership(
+                "heartbeat",
+                &session_id,
+                "claim has exceeded its maximum age",
+            )),
             HeartbeatOutcome::Terminal(job)
                 if job.error_message.as_deref() == Some(PROOF_REQUEST_CANCELLED_MESSAGE) =>
             {
