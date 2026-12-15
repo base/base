@@ -955,7 +955,6 @@ dependencies = [
  "alloy-sol-types",
  "anyhow",
  "async-trait",
- "base-common-consensus",
  "base-common-evm",
  "base-common-genesis",
  "base-common-precompiles",

@@ -10,7 +10,6 @@ repository.workspace = true
 
 [dependencies]
 # ethereum
-base-common-consensus.workspace = true
 alloy-consensus.workspace = true
 alloy-eips.workspace = true
 alloy-primitives.workspace = true
