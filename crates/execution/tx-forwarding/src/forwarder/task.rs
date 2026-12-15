@@ -46,7 +46,7 @@ impl ToRpcParams for RawRpcParams {
 
 /// One request serialized once for both byte-size budgeting and RPC transmission.
 enum PreparedPayload {
-    BatchedInsert(Box<RawValue>),
+    BatchedInsert(Arc<RawValue>),
     SingleCall(Option<Box<RawValue>>),
     SerializeError,
 }
@@ -62,7 +62,7 @@ impl PreparedRequest {
     fn from_request<R: ForwardRequest>(request: &R, prefer_batched: bool) -> Self {
         let method = request.method();
         let tx_hash = request.tx_hash();
-        if prefer_batched && let Some(raw_res) = request.batched_insert() {
+        if prefer_batched && let Some(raw_res) = request.batched_insert_arc() {
             return raw_res.map_or_else(
                 |_| Self {
                     tx_hash,
