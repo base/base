@@ -3,10 +3,8 @@
 use core::time::Duration;
 use std::sync::Arc;
 
-use base_execution_payload_builder::{
-    DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD,
-    config::{BaseBuilderConfig, BaseDAConfig, GasLimitConfig},
-};
+pub use base_execution_payload_builder::DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD;
+use base_execution_payload_builder::config::{BaseBuilderConfig, BaseDAConfig, GasLimitConfig};
 
 use crate::{
     BuilderMetrics, NoopMeteringProvider, RejectionCache, ResourceMeteringConfig,

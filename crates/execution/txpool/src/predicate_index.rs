@@ -12,7 +12,11 @@ use revm::{Database, database::TransitionState, state::EvmState};
 use crate::{PredicateContext, ValidityConditions, ValidityOperator, ValidityPredicate};
 
 /// The number of parked predicates at which a flat bucket becomes ordered by default.
-pub const DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD: usize = 32;
+///
+/// A flat bucket wakes every member on any write to its location, so the default orders state
+/// buckets once they hold a second member. A single flat member costs at most one wake per
+/// write, and keeps the common one-member bucket off the larger ordered representation.
+pub const DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD: usize = 2;
 
 /// Location that currently blocks a parked validity predicate.
 ///
@@ -1111,6 +1115,31 @@ mod tests {
                 .affected_by_state(&EvmState::from_iter([(address, account)]))
                 .affected_transactions,
             vec![hash],
+        );
+    }
+
+    #[rstest]
+    fn default_index_skips_writes_that_satisfy_no_parked_predicate(
+        #[values(2, 3, 16)] members: u8,
+    ) {
+        let address = Address::with_last_byte(1);
+        let mut index = ParkedPredicateIndex::default();
+        for byte in 0..members {
+            index.park(
+                B256::with_last_byte(byte),
+                (),
+                storage(address, U256::MAX, ValidityOperator::Equal, 3),
+            );
+        }
+        assert!(
+            index
+                .affected_by_state(&changed_storage(address, 1, 2))
+                .affected_transactions
+                .is_empty()
+        );
+        assert_eq!(
+            index.affected_by_state(&changed_storage(address, 2, 3)).affected_transactions.len(),
+            usize::from(members)
         );
     }
 

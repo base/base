@@ -8,7 +8,7 @@
 #![cfg_attr(not(test), allow(unused_crate_dependencies))]
 
 mod config;
-pub use config::BuilderConfig;
+pub use config::{BuilderConfig, DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD};
 
 mod metrics;
 pub use metrics::BuilderMetrics;
