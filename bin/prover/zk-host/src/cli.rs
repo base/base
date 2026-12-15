@@ -123,8 +123,7 @@ struct WorkerArgs {
     #[arg(long, env = "AGGREGATION_GAS_LIMIT", default_value_t = 1_000_000_000_000)]
     aggregation_gas_limit: u64,
 
-    /// Delay after an empty or failed discovery attempt, and before claiming again after a
-    /// claimed job fails, in milliseconds.
+    /// Delay after an empty or failed discovery attempt, in milliseconds.
     #[arg(long, env = "JOB_DISCOVERY_POLL_INTERVAL_MS", default_value_t = 5_000)]
     job_discovery_poll_interval_ms: u64,
 
