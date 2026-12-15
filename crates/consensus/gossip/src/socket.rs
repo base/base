@@ -104,7 +104,7 @@ impl SocketGate {
                 ConnectionError::SubnetBlocked { .. } => "blocked_subnet",
                 _ => unreachable!("socket checks only reject addresses and subnets"),
             };
-            Metrics::record_block(endpoint, reason);
+            Metrics::record_block_reason(endpoint, reason);
             io::Error::new(io::ErrorKind::PermissionDenied, error)
         })
     }

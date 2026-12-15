@@ -116,7 +116,7 @@ impl Behaviour {
 }
 
 impl From<Infallible> for Event {
-    /// Converts an impossible connection limits event to [`Event`].
+    /// Neither `peer_blocklist` nor `connection_limits` can emit an [`Event`].
     fn from(value: Infallible) -> Self {
         match value {}
     }

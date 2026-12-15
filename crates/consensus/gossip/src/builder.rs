@@ -1,13 +1,14 @@
 //! A builder for the [`GossipDriver`].
 
-use std::{num::NonZeroUsize, sync::Arc, time::Duration};
+use std::{io, num::NonZeroUsize, sync::Arc, time::Duration};
 
 use alloy_primitives::Address;
 use base_common_genesis::RollupConfig;
 use base_consensus_peers::{PeerMonitoring, PeerScoreLevel};
 use libp2p::{
-    Multiaddr, SwarmBuilder, Transport, core::upgrade::Version, gossipsub::Config,
-    identity::Keypair, noise::Config as NoiseConfig, yamux::Config as YamuxConfig,
+    Multiaddr, SwarmBuilder, Transport, TransportError, core::upgrade::Version, dns,
+    gossipsub::Config, identity::Keypair, noise::Config as NoiseConfig,
+    yamux::Config as YamuxConfig,
 };
 use tokio::sync::watch::{self};
 
@@ -257,14 +258,24 @@ impl GossipDriverBuilder {
             })
             .upgrade(Version::V1Lazy)
             .authenticate(noise)
-            .multiplex(YamuxConfig::default());
+            .multiplex(YamuxConfig::default())
+            // Keep socket errors intact and wrap Noise and Yamux errors as I/O failures.
+            .map_err(|mux| {
+                mux.either(
+                    |auth| auth.either(|tcp| tcp.into_inner(), io::Error::other),
+                    io::Error::other,
+                )
+            });
+        // Preserve the full DNS candidate list in the swarm error chain. The builder's
+        // transport choice otherwise forwards only the last DNS error's source.
+        let transport = dns::tokio::Transport::system(tcp)
+            .map_err(|_| GossipDriverBuilderError::TcpError)?
+            .map_err(TransportError::Other);
         debug!(target: "gossip", peer_id = %keypair.public().to_peer_id(), "Building Swarm");
         let swarm = SwarmBuilder::with_existing_identity(keypair)
             .with_tokio()
-            .with_other_transport(|_| tcp)
+            .with_other_transport(|_| transport)
             .expect("preconfigured TCP transport is infallible")
-            .with_dns()
-            .map_err(|_| GossipDriverBuilderError::TcpError)?
             .with_behaviour(|_| behaviour)
             .map_err(|_| GossipDriverBuilderError::WithBehaviourError)?
             .with_swarm_config(|c| c.with_idle_connection_timeout(timeout))

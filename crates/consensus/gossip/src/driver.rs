@@ -601,25 +601,36 @@ where
                 if let Some(peer_id) = _peer_id {
                     self.connection_gate.remove_dial(&peer_id);
                 }
-                if let DialError::Denied { cause } = &error
-                    && cause.downcast_ref::<Blocked>().is_some()
-                {
-                    Metrics::record_block(Endpoint::Dialer, "blocked_peer");
-                } else {
-                    Metrics::gossipsub_connection("outgoing_error").increment(1.0);
-                }
+                let outcome = match &error {
+                    DialError::Denied { cause } if cause.downcast_ref::<Blocked>().is_some() => {
+                        Metrics::record_block_reason(Endpoint::Dialer, "blocked_peer");
+                        "blocked_outbound"
+                    }
+                    DialError::Transport(errors)
+                        if !errors.is_empty()
+                            && errors.iter().all(|(_, err)| Metrics::transport_blocked(err)) =>
+                    {
+                        "blocked_outbound"
+                    }
+                    _ => "outgoing_error",
+                };
+                Metrics::gossipsub_connection(outcome).increment(1.0);
             }
             SwarmEvent::IncomingConnectionError {
                 error, connection_id: _connection_id, ..
             } => {
                 debug!(target: "gossip", error = ?error, "Incoming connection error");
-                if let ListenError::Denied { cause } = &error
-                    && cause.downcast_ref::<Blocked>().is_some()
-                {
-                    Metrics::record_block(Endpoint::Listener, "blocked_peer");
-                } else {
-                    Metrics::gossipsub_connection("incoming_error").increment(1.0);
-                }
+                let outcome = match &error {
+                    ListenError::Denied { cause } if cause.downcast_ref::<Blocked>().is_some() => {
+                        Metrics::record_block_reason(Endpoint::Listener, "blocked_peer");
+                        "blocked_inbound"
+                    }
+                    ListenError::Transport(err) if Metrics::transport_blocked(err) => {
+                        "blocked_inbound"
+                    }
+                    _ => "incoming_error",
+                };
+                Metrics::gossipsub_connection(outcome).increment(1.0);
             }
             SwarmEvent::ConnectionClosed { peer_id, cause, .. } => {
                 let peer_count = self.swarm.connected_peers().count();
@@ -679,6 +690,9 @@ fn peerstore_eviction_candidate<T>(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "metrics")]
+    use std::io;
+
     use alloy_chains::Chain;
     use alloy_eips::eip7685::EMPTY_REQUESTS_HASH;
     use alloy_primitives::{B256, Signature};
@@ -687,6 +701,8 @@ mod tests {
     use base_common_rpc_types_engine::{BaseExecutionPayload, BaseExecutionPayloadV4, PayloadHash};
     use base_consensus_disc::Discv5Handler;
     use futures::{FutureExt, future::poll_fn};
+    #[cfg(feature = "metrics")]
+    use libp2p::{dns, swarm::ConnectionId};
     use libp2p::{
         gossipsub::{Message, MessageAcceptance},
         multiaddr::Protocol,
@@ -1173,10 +1189,52 @@ mod tests {
                 output.contains(&format!("base_node_dial_peer_error{{type=\"{reason}\"}} 1")),
                 "{output}"
             );
-            assert!(
-                output.contains("base_node_gossipsub_connection{type=\"blocked_outbound\"} 1"),
-                "{output}"
-            );
+            assert_eq!(connection_count(&output, "blocked_outbound"), 1);
+            assert_eq!(connection_count(&output, "outgoing_error"), 0);
+        }
+    }
+
+    #[cfg(feature = "metrics")]
+    fn connection_count(output: &str, label: &str) -> u64 {
+        let prefix = format!("base_node_gossipsub_connection{{type=\"{label}\"}} ");
+        // The local recorder omits untouched series.
+        output.lines().find_map(|line| line.strip_prefix(&prefix)).unwrap_or("0").parse().unwrap()
+    }
+
+    #[cfg(feature = "metrics")]
+    #[rstest::rstest]
+    #[case::all_blocked(None, "blocked_outbound")]
+    #[case::mixed(Some(io::ErrorKind::ConnectionRefused), "outgoing_error")]
+    #[case::os_permission_denied(Some(io::ErrorKind::PermissionDenied), "outgoing_error")]
+    #[tokio::test]
+    async fn dns_failure_counts_one_connection_outcome(
+        #[case] failure: Option<io::ErrorKind>,
+        #[case] expected: &str,
+    ) {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let mut driver = test_driver();
+        let mut gate = crate::SocketGate::default();
+        gate.block_subnet("192.0.2.0/24".parse().unwrap());
+        let blocked = |ip: &str| gate.admit(ip.parse().unwrap(), Endpoint::Dialer).unwrap_err();
+        // libp2p DNS exposes only the last candidate via Error::source().
+        let errors = dns::Error::Dial(vec![
+            dns::Error::Transport(
+                failure.map(io::Error::from).unwrap_or_else(|| blocked("192.0.2.1")),
+            ),
+            dns::Error::Transport(blocked("192.0.2.2")),
+        ]);
+        driver.handle_event(SwarmEvent::OutgoingConnectionError {
+            connection_id: ConnectionId::new_unchecked(1),
+            peer_id: None,
+            error: DialError::Transport(vec![(
+                "/dns/example.org/tcp/1234".parse().unwrap(),
+                TransportError::Other(io::Error::other(errors)),
+            )]),
+        });
+        let output = recorder.handle().render();
+        for label in ["blocked_outbound", "outgoing_error"] {
+            assert_eq!(connection_count(&output, label), u64::from(label == expected), "{output}");
         }
     }
 
@@ -1219,10 +1277,8 @@ mod tests {
             output.contains(&format!("base_node_inbound_connection_error{{type=\"{reason}\"}} 1")),
             "{output}"
         );
-        assert!(
-            output.contains("base_node_gossipsub_connection{type=\"blocked_inbound\"} 1"),
-            "{output}"
-        );
+        assert_eq!(connection_count(&output, "blocked_inbound"), 1);
+        assert_eq!(connection_count(&output, "incoming_error"), 0);
     }
 
     #[rstest::rstest]
