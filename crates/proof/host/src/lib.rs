@@ -13,7 +13,7 @@ mod server;
 pub use server::PreimageServer;
 
 mod handler;
-pub use handler::{handle_hint, parse_blob_hint};
+pub use handler::{PAYLOAD_WITNESS_RPC_TIMEOUT, handle_hint, parse_blob_hint};
 
 mod kv;
 #[cfg(feature = "disk")]
