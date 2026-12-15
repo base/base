@@ -912,9 +912,10 @@ pub enum HeartbeatOutcome {
     /// heartbeat ended the lease instead of renewing it. The job is reclaimable like
     /// any lapsed lease.
     ClaimAgeExceeded(ProofJob),
-    /// The lock matched the job, but an earlier heartbeat already ended the claim for
-    /// reaching its maximum total age. Reported for a repeat of that heartbeat, such
-    /// as a retry after a lost response.
+    /// The lock matched the job, but its lease had already ended at the claim's
+    /// maximum total age. Reported for a repeat of the heartbeat that ended the
+    /// claim, such as a retry after a lost response, and for a first lease as long
+    /// as the maximum age that lapsed without a heartbeat.
     ClaimAgeAlreadyExceeded(ProofJob),
     /// The job is already terminal.
     Terminal(ProofJob),

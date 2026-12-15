@@ -594,9 +594,9 @@ impl ProofRequestRepo {
             ClaimAuth::Terminal => Ok(HeartbeatOutcome::Terminal(job)),
             ClaimAuth::NotClaimed => Ok(HeartbeatOutcome::NotClaimed(job)),
             ClaimAuth::StaleLock => Ok(HeartbeatOutcome::StaleLock(job)),
-            // Only the age bound sets the lease to exactly `claimed_at` plus the maximum age,
-            // so that value marks a repeat heartbeat after the claim was ended for age. Any
-            // other lapsed lease was ended by a missed heartbeat.
+            // A lease that ended at exactly `claimed_at` plus the maximum age ended at the age
+            // bound: a heartbeat set it there, or the first lease was as long as the bound.
+            // Any other lapsed lease was ended by a missed heartbeat.
             ClaimAuth::Expired => {
                 let max_claim_age = TimeDelta::seconds(i64::from(req.max_claim_age_seconds));
                 let ended_by_age = job.claimed_at.zip(job.lock_expires_at).is_some_and(
