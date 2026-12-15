@@ -13,10 +13,10 @@ build-elfs: build-range-elf build-agg-elf
 # Build the range program ELF (reproducible docker build)
 #
 # SP1 v6.10.0's Docker rustc is 1.96, older than the workspace toolchain.
-# Ignore package rust-version so the guest still compiles under it. Crates
-# built into the range and aggregation ELFs (derive, blobs, and their deps)
-# must not use language or std features newer than Rust 1.96 until SP1 ships
-# a newer rustc.
+# Ignore package rust-version so the guest still compiles under it. Workspace
+# crates built into the range and aggregation ELFs pin `rust-version = "1.96"`,
+# so clippy's `incompatible_msrv` rejects newer std APIs in them. Keep that pin
+# on any crate newly pulled into the guest until SP1 ships a newer rustc.
 build-range-elf:
     #!/usr/bin/env bash
     set -euo pipefail
