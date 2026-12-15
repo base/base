@@ -2561,11 +2561,18 @@ where
     /// returns the validity transactions they no longer cover. Reorg and drift
     /// reload balances are loaded at an older block than one the state-diff
     /// listener may already have applied, so they are re-read here. If the read
-    /// fails, every lane balance is marked unknown instead.
-    fn apply_latest_lane_balances(&self, addresses: impl Iterator<Item = Address>) -> Vec<TxHash> {
+    /// fails, every lane balance is marked unknown and the given `accounts`
+    /// balances still remove the validity transactions they no longer cover.
+    fn apply_latest_lane_balances(
+        &self,
+        accounts: impl Iterator<Item = (Address, U256)> + Clone,
+    ) -> Vec<TxHash> {
         let balances = self.validator().validator().client().latest().and_then(|state| {
-            addresses
-                .map(|address| Ok((address, state.account_balance(&address)?.unwrap_or_default())))
+            accounts
+                .clone()
+                .map(|(address, _)| {
+                    Ok((address, state.account_balance(&address)?.unwrap_or_default()))
+                })
                 .collect::<Result<Vec<_>, _>>()
         });
         match balances {
@@ -2575,7 +2582,7 @@ where
                 for store in self.lane_stores() {
                     store.pool.write().forget_balances();
                 }
-                Vec::new()
+                self.validity.pool.read().unaffordable_transactions(accounts)
             }
         }
     }
@@ -2620,7 +2627,10 @@ where
             // Mined transactions are left for pruning below.
             if reorg {
                 let mut unaffordable = self.apply_latest_lane_balances(
-                    update.changed_accounts.iter().map(|account| account.address),
+                    update
+                        .changed_accounts
+                        .iter()
+                        .map(|account| (account.address, account.balance)),
                 );
                 unaffordable.retain(|hash| !mined_transactions.contains(hash));
                 self.remove_from_stores(unaffordable, RemoveMode::Exact);
@@ -2705,8 +2715,9 @@ where
         // dropped reservation cannot be recreated from an older validation
         // snapshot after reth publishes the transaction.
         let _admission_guard = self.protocol_admission_lock.lock();
-        let mut dropped =
-            self.apply_latest_lane_balances(accounts.iter().map(|account| account.address));
+        let mut dropped = self.apply_latest_lane_balances(
+            accounts.iter().map(|account| (account.address, account.balance)),
+        );
         {
             let mut guard = self.guard.write();
             for account in &accounts {
