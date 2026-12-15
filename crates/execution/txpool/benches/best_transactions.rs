@@ -23,17 +23,47 @@
 //! while every validity head is parked, each with a run of standard transactions queued behind it.
 //! It times the iteration only, not the snapshot.
 //!
+//! `dormant_scaling` holds 1 000 ready validity transactions and a growing number of others that
+//! the build of block 1 parked, and times the snapshot of the build owning the dormancy index,
+//! which leaves the dormant ones out; it should stay flat as the dormant count grows. In `dormant_scaling_shared` every sender also has a
+//! standard transaction queued behind its validity one, so the snapshot bridges the 1 000 ready
+//! lanes and still walks the dormant ones, the known gap for shared lanes;
+//! `dormant_scaling_nonce_free` holds nonce-free Base transactions instead.
+//!
+//! `dormancy_commit_wake` times what each commit of the build owning the index pays to find the
+//! dormant transactions it may wake, when it wakes none, as the dormant count grows.
+//!
 //! ```sh
 //! cargo bench -p base-execution-txpool --bench best_transactions
 //! ```
 
 mod support;
 
-use std::hint::black_box;
+use std::{
+    hint::black_box,
+    time::{Duration, Instant},
+};
 
-use base_execution_txpool::{BasePooledTransaction, ParkableTransactionPool};
+use alloy_consensus::transaction::Recovered;
+use alloy_primitives::{Address, B256, Bytes, TxHash, U256};
+use alloy_signer::SignerSync;
+use alloy_signer_local::PrivateKeySigner;
+use base_common_chains::ChainConfig;
+use base_common_consensus::{
+    BasePooledTransaction as ConsensusPooledTransaction, TxBase, TxBaseConstants, TxBaseSigned,
+};
+use base_execution_txpool::{
+    BasePooledTransaction, DormancyBuild, ParkableBestTransactions, ParkableTransactionPool,
+    ValidityOperator, ValidityPredicate,
+};
 use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
-use reth_transaction_pool::{BestTransactionsAttributes, TransactionOrigin, TransactionPool};
+use reth_transaction_pool::{
+    BestTransactionsAttributes, PoolTransaction, TransactionOrigin, TransactionPool,
+};
+use revm::{
+    database::TransitionState,
+    state::{Account, EvmState, EvmStorageSlot},
+};
 use support::{
     funded_signer,
     pool::{BenchPool, build_pool},
@@ -193,5 +223,208 @@ fn best_transactions_benches(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, best_transactions_benches);
+/// Ready validity transactions in every `dormant_scaling` pool.
+const SCALING_READY: usize = 1_000;
+/// Dormant transaction counts the `dormant_scaling` arms hold.
+const DORMANT_SCALING: [usize; 3] = [0, 25_000, 75_000];
+/// Nonce-free expiry a few seconds past the bench pool's clock, in milliseconds.
+const NONCE_FREE_VALID_BEFORE_MS: u64 = 1_700_000_005_000;
+/// The block the build that parks the dormant transactions seals, which becomes the tip.
+const TIP: B256 = B256::repeat_byte(1);
+
+/// The validity transactions a `dormant_scaling` pool holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScalingKind {
+    /// Lane roots.
+    Lanes,
+    /// Lane roots, each with a standard transaction queued behind.
+    SharedLanes,
+    /// Nonce-free Base transactions.
+    NonceFree,
+}
+
+/// The block-number bound every `dormant_scaling` transaction carries, as [`validity`] does.
+const fn expiry_bound() -> ValidityPredicate {
+    ValidityPredicate::BlockNumber {
+        op: ValidityOperator::LessThanOrEqual,
+        value: U256::from_limbs([1_000, 0, 0, 0]),
+    }
+}
+
+/// A storage slot nobody writes holding one: the predicate dormant transactions are blocked on.
+const fn blocked_slot() -> ValidityPredicate {
+    ValidityPredicate::Storage {
+        address: Address::repeat_byte(0xcc),
+        slot: U256::ZERO,
+        mask: U256::MAX,
+        op: ValidityOperator::Equal,
+        value: U256::ONE,
+    }
+}
+
+/// A nonce-free Base transaction from `signer` paying `fee` per gas and carrying `predicates`.
+fn nonce_free(
+    signer: &PrivateKeySigner,
+    fee: u128,
+    predicates: Vec<ValidityPredicate>,
+) -> BasePooledTransaction {
+    let tx = TxBase {
+        chain_id: ChainConfig::mainnet().chain_id,
+        sender: None,
+        nonce_key: TxBaseConstants::NONCE_KEY_MAX,
+        nonce_sequence: 0,
+        valid_after: 0,
+        valid_before: NONCE_FREE_VALID_BEFORE_MS,
+        max_priority_fee_per_gas: 0,
+        max_fee_per_gas: fee,
+        gas_limit: 50_000,
+        account_changes: Vec::new(),
+        calls: Vec::new(),
+        metadata: Bytes::new(),
+        payer: None,
+    };
+    let signature = signer.sign_hash_sync(&tx.sender_signature_hash()).unwrap();
+    let signed = TxBaseSigned::new(tx, Bytes::from(signature.as_bytes().to_vec()), Bytes::new());
+    BasePooledTransaction::from_pooled(Recovered::new_unchecked(
+        ConsensusPooledTransaction::Base(signed),
+        signer.address(),
+    ))
+    .with_validity_predicates(predicates)
+}
+
+/// The snapshot of `build`, which owns the dormancy index.
+fn owner_snapshot(
+    pool: &BenchPool,
+    build: &DormancyBuild,
+) -> Box<dyn ParkableBestTransactions<BasePooledTransaction>> {
+    pool.best_transactions_with_attributes_and_parking(
+        BestTransactionsAttributes::new(0, None),
+        Some(build),
+    )
+}
+
+/// A pool holding [`SCALING_READY`] ready validity transactions and `dormant` dormant ones of
+/// `kind`, each from its own sender, with the build of block 2 owning the index. The build of block 1 parks the dormant ones and seals.
+///
+/// The runtime hosting the validation tasks is returned with the pool so it outlives the
+/// measurement.
+fn dormant_scaling_pool(
+    dormant: usize,
+    kind: ScalingKind,
+) -> (BenchPool, DormancyBuild, tokio::runtime::Runtime) {
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let (pool, parked) = runtime.block_on(async {
+        let (pool, client) = build_pool(SCALING_READY + DORMANT_SCALING[2]);
+        let mut transactions = Vec::new();
+        let mut parked = Vec::with_capacity(dormant);
+        for index in 0..SCALING_READY + dormant {
+            let signer = funded_signer(&client);
+            let tip = 2 + index as u128 % 50;
+            let mut predicates = vec![expiry_bound()];
+            if index >= SCALING_READY {
+                predicates.push(blocked_slot());
+            }
+            let transaction = match kind {
+                ScalingKind::NonceFree => nonce_free(&signer, 1_000 + tip, predicates),
+                _ => standard(&signer, 0, tip).with_validity_predicates(predicates),
+            };
+            if index >= SCALING_READY {
+                parked.push(*transaction.hash());
+            }
+            transactions.push(transaction);
+            if kind == ScalingKind::SharedLanes {
+                transactions.push(standard(&signer, 1, tip));
+            }
+        }
+        add(&pool, transactions).await;
+        (pool, parked)
+    });
+    let size = pool.pool_size();
+    let shared = if kind == ScalingKind::SharedLanes { SCALING_READY + dormant } else { 0 };
+    assert_eq!(size.pending, SCALING_READY + dormant, "every validity transaction is admitted");
+    assert_eq!(size.queued, shared, "standard successors are queued");
+    let build = park(&pool, parked);
+    let offered = if kind == ScalingKind::SharedLanes { 2 * SCALING_READY } else { SCALING_READY };
+    let mut best = owner_snapshot(&pool, &build);
+    let mut yielded = 0;
+    // Committing each releases the standard transaction bridged behind it.
+    while let Some(transaction) = best.next() {
+        best.mark_committed(&transaction);
+        yielded += 1;
+    }
+    assert_eq!(yielded, offered, "dormant ones are left out");
+    (pool, build, runtime)
+}
+
+/// Longest [`park`] waits for the parks of block 1 to merge.
+const MERGE_DEADLINE: Duration = Duration::from_secs(60);
+
+/// Builds block 1 parking `parked` on [`blocked_slot`] and seals it as [`TIP`], then starts the
+/// build of block 2 on it, which owns the index once the parks have merged.
+fn park(pool: &BenchPool, parked: Vec<TxHash>) -> DormancyBuild {
+    let no_writes = TransitionState::default();
+    let mut build = pool.begin_dormancy_build(B256::ZERO, 1, Some(&no_writes)).unwrap();
+    for hash in parked {
+        build.park(hash, blocked_slot());
+    }
+    build.seal(TIP);
+    let deadline = Instant::now() + MERGE_DEADLINE;
+    loop {
+        if let Some(build) = pool.begin_dormancy_build(TIP, 2, Some(&no_writes)) {
+            return build;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "block 1's parks did not merge within {MERGE_DEADLINE:?}"
+        );
+    }
+}
+
+fn dormant_scaling_benches(c: &mut Criterion) {
+    let mut group = c.benchmark_group("txpool/best_transactions");
+    group.sample_size(20);
+    for (name, kind) in [
+        ("dormant_scaling", ScalingKind::Lanes),
+        ("dormant_scaling_shared", ScalingKind::SharedLanes),
+        ("dormant_scaling_nonce_free", ScalingKind::NonceFree),
+    ] {
+        for dormant in DORMANT_SCALING {
+            let (pool, build, _runtime) = dormant_scaling_pool(dormant, kind);
+            let id = BenchmarkId::new(format!("{name}/snapshot"), dormant);
+            group.bench_function(id, |b| b.iter(|| black_box(owner_snapshot(&pool, &build))));
+        }
+    }
+    group.finish();
+}
+
+/// One committed transaction's state: a storage write no dormant transaction is blocked on.
+fn unrelated_commit() -> EvmState {
+    let mut account = Account::default();
+    account.storage.insert(
+        U256::from(7),
+        EvmStorageSlot::new_changed(U256::ZERO, U256::from(1), Default::default()),
+    );
+    account.mark_touch();
+    EvmState::from_iter([(Address::repeat_byte(0xdd), account)])
+}
+
+fn dormancy_commit_wake_benches(c: &mut Criterion) {
+    let mut group = c.benchmark_group("txpool/dormancy_commit_wake");
+    let commit = unrelated_commit();
+    for dormant in DORMANT_SCALING {
+        let (pool, build, _runtime) = dormant_scaling_pool(dormant, ScalingKind::Lanes);
+        let mut best = owner_snapshot(&pool, &build);
+        group.bench_function(BenchmarkId::new("commit", dormant), |b| {
+            b.iter(|| best.wake_by_state(black_box(&commit)));
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    best_transactions_benches,
+    dormant_scaling_benches,
+    dormancy_commit_wake_benches
+);
 criterion_main!(benches);
