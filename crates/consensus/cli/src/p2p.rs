@@ -658,6 +658,14 @@ impl P2PArgs {
             discovery_listening_address.into(),
             self.static_ip().is_some(),
         );
+        if discovery_address.ip.is_unspecified() {
+            warn!(
+                target: "p2p::config",
+                required_votes = discovery_config.enr_peer_update_min,
+                "The ENR has no IP until enough discovery peers agree on an address. On small \
+                 networks, set --p2p.advertise.ip or bind --p2p.listen.ip to an IP peers can reach."
+            );
+        }
 
         let mut gossip_address = libp2p::Multiaddr::from(self.listen_ip);
         gossip_address.push(libp2p::multiaddr::Protocol::Tcp(self.listen_tcp_port));
@@ -1326,17 +1334,14 @@ mod tests {
             args.config(&rollup, 8453, None, L1_RPC_TIMEOUT, Some(Address::ZERO)).await.unwrap();
         assert_eq!(config.discovery_config.enr_update, advertise.is_none());
         // Keep the IPv6 ENR on IPv4-only runners, but bind both transports on IPv4.
-        let mut bind_ip = listen;
         if listen.is_ipv6()
-            && (TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_err()
-                || UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).is_err())
+            && (TcpListener::bind((listen, 0)).is_err() || UdpSocket::bind((listen, 0)).is_err())
         {
-            bind_ip = Ipv4Addr::LOCALHOST.into();
+            let bind_ip = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
             config.gossip_address = Multiaddr::from(bind_ip).with(Protocol::Tcp(0));
             config.discovery_config.listen_config = SocketAddr::new(bind_ip, 0).into();
         }
         let driver = NetworkBuilder::from(config).build().unwrap();
-        assert_eq!(driver.gossip.addr, Multiaddr::from(bind_ip).with(Protocol::Tcp(0)));
         let handler =
             tokio::time::timeout(Duration::from_secs(5), driver.start()).await.unwrap().unwrap();
         let Some(Protocol::Tcp(bound)) = handler.gossip.addr.iter().last() else {

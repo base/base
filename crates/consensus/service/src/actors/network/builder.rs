@@ -217,6 +217,34 @@ mod tests {
         )
     }
 
+    #[tokio::test]
+    async fn startup_uses_bound_port_in_advertised_family() {
+        let CombinedKey::Secp256k1(key) = CombinedKey::generate_secp256k1() else { unreachable!() };
+        let advertised = "2001:db8::1".parse().unwrap();
+        let driver = network_builder(NetworkBuilderParams::default())
+            .with_gossip_address("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+            .with_discovery_address(LocalNode::new(key, IpAddr::V6(advertised), 0, 9223))
+            .with_discovery_config(NetworkConfig::discv5_config(
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)).into(),
+                true,
+            ))
+            .build()
+            .unwrap();
+        let (addr, enr) = tokio::time::timeout(Duration::from_secs(5), async {
+            let handler = driver.start().await.unwrap();
+            let enr = handler.discovery.local_enr().await.unwrap();
+            (handler.gossip.addr, enr)
+        })
+        .await
+        .unwrap();
+        let Some(libp2p::multiaddr::Protocol::Tcp(port)) = addr.iter().last() else {
+            panic!("expected a TCP listener");
+        };
+        assert_ne!(port, 0);
+        assert_eq!((enr.ip6(), enr.tcp6()), (Some(advertised), Some(port)));
+        assert_eq!((enr.ip4(), enr.tcp4()), (None, None));
+    }
+
     #[test]
     fn test_build_simple_succeeds() {
         let signer = Address::random();

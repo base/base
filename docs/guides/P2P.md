@@ -226,6 +226,8 @@ The consensus `bootnode` command writes `--p2p.enr-output` once at startup. If i
 dial the exported ENR. Discovery can learn an IP later without updating the file. Set
 `--p2p.advertise.ip` to an IP peers can reach, then restart the bootnode or regenerate the record
 with `bootnode-enr` using the same key and ports. Distribute the new ENR to peers.
+The offline `bootnode-enr` command prints the record to stdout even when it has no IP. It warns
+on stderr and exits successfully, so a successful export alone does not mean the record is dialable.
 
 The [`Discv5Driver`](https://github.com/base/base/blob/main/crates/consensus/disc/src/driver.rs)
 orchestrates the discovery process. When it starts, it goes through a clear sequence. First, it
@@ -581,6 +583,11 @@ addresses, `--p2p.advertise.ip` for NAT (Network Address Translation) scenarios 
 behind a router and its public IP address differs from its local IP, `--p2p.priv.path` for the
 node's secp256k1 private key, and the mesh parameters like `--p2p.gossip.mesh.d` for the target mesh
 size.
+
+With the default wildcard listener and no concrete advertised IP, the node starts with no IP in
+its ENR. Discovery requires at least 10 peers to agree on the external address. A small or private
+network may never reach that threshold. Set `--p2p.advertise.ip` to pin a reachable address, or
+use a specific `--p2p.listen.ip` to advertise it initially and allow discovery to update it later.
 
 The startup flow in the CLI's `exec()` function loads the rollup configuration, parses the P2P
 arguments into a `NetworkConfig`, constructs a `NetworkBuilder` with both the gossip and discovery

@@ -74,6 +74,7 @@ impl BootnodeCommand {
         let driver = consensus.discovery_driver(chain_id)?;
         let (handler, mut discovered_enrs) = driver.start();
         let local_enr = handler.local_enr().await.wrap_err("discovery service stopped")?;
+        consensus.warn_if_missing_ip(&local_enr);
         consensus.write_enr_output(&local_enr)?;
 
         info!(

@@ -1,13 +1,12 @@
 use alloy_primitives::Address;
-use base_consensus_disc::Discv5Driver;
+use base_consensus_disc::{AdvertiseTcpPortError, Discv5Driver};
 use base_consensus_gossip::{
     ConnectionGater, GATER_PRUNE_INTERVAL, GossipDriver, PEER_SCORE_INSPECT_FREQUENCY,
     PENDING_DIAL_PRUNE_INTERVAL, TRUSTED_PEER_REDIAL_INTERVAL,
 };
 use base_consensus_sources::{BlockSigner, BlockSignerStartError};
-use discv5::multiaddr::Protocol;
 use futures::future::OptionFuture;
-use libp2p::{Multiaddr, TransportError};
+use libp2p::TransportError;
 use tokio::sync::watch;
 
 use crate::actors::network::handler::NetworkHandler;
@@ -34,41 +33,16 @@ pub enum NetworkDriverError {
     /// An error occurred starting the block signer client.
     #[error("error starting block signer client: {0}")]
     BlockSignerStartError(#[from] BlockSignerStartError),
-    /// An error occurred parsing the gossip listen address.
-    #[error("error parsing gossip listen address: {0}")]
-    InvalidGossipListenAddr(Multiaddr),
     /// The bound TCP port could not be recorded in the local ENR.
     #[error("failed to advertise gossip TCP port: {0}")]
-    AdvertiseTcpPort(#[from] discv5::enr::Error),
+    AdvertiseTcpPort(#[from] AdvertiseTcpPortError),
 }
 
 impl NetworkDriver {
     /// Starts the network.
     pub async fn start(mut self) -> Result<NetworkHandler, NetworkDriverError> {
-        // Start the libp2p Swarm
         let gossip_listen_addr = self.gossip.start().await?;
-
-        // On wildcard binds the first NewListenAddr names an arbitrary interface.
-        // Only the ephemeral TCP port is shared by all interfaces.
-        let enr = self.discovery.disc.local_enr();
-        let port_key = match (enr.tcp4(), enr.tcp6()) {
-            (Some(0), _) => Some("tcp"),
-            (_, Some(0)) => Some("tcp6"),
-            _ => None,
-        };
-        if let Some(key) = port_key {
-            let port = gossip_listen_addr
-                .iter()
-                .find_map(|p| match p {
-                    Protocol::Tcp(port) => Some(port),
-                    _ => None,
-                })
-                .ok_or_else(|| {
-                    NetworkDriverError::InvalidGossipListenAddr(gossip_listen_addr.clone())
-                })?;
-
-            self.discovery.disc.enr_insert(key, &port)?;
-        }
+        self.discovery.advertise_gossip_tcp_port(&gossip_listen_addr)?;
 
         // Start the discovery service.
         let (handler, enr_receiver) = self.discovery.start();
