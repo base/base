@@ -1486,7 +1486,15 @@ where
                     tx_hash = ?tx.hash(),
                     "skipping transaction unable to pay gas plus declared coinbase tip"
                 );
+                // Admission does not require the tip, and the pool holds a transaction whose
+                // sender covers the prepay but not the tip until it funds the tip, so only a
+                // prepay shortfall is evicted.
                 let evict = evict_if_unpayable
+                    && coinbase_tip_affordability.unaffordable_prepay(
+                        tx,
+                        tx_payer_auth,
+                        builder.evm_mut().db_mut(),
+                    )
                     && info.record_unpayable_validity_tx(
                         tx_hash,
                         tx.sender(),
@@ -2688,14 +2696,25 @@ mod tests {
         // Fails EVM validation for a reason unrelated to funds, so it stays pooled.
         let nonce_gap = pool_transaction(7).with_validity_predicates(block_one_predicate());
         // Caught by the coinbase tip check before execution. The self-paid one is evicted. The
-        // sponsored one is only skipped: its unfunded gas payer may be topped up.
+        // sponsored one is only skipped: its unfunded gas payer may be topped up. The one whose
+        // sender covers the gas but not the tip is only skipped too, since admission does not
+        // require the tip and the pool holds it until the sender funds it.
         let self_paid_tip = tipped_base_transaction(Address::repeat_byte(0x51), None)
             .with_validity_predicates(block_one_predicate());
         let sponsored_tip =
             tipped_base_transaction(Address::repeat_byte(0x52), Some(Address::repeat_byte(0x53)))
                 .with_validity_predicates(block_one_predicate());
+        let tip_short = tipped_base_transaction(Address::repeat_byte(0x54), None)
+            .with_validity_predicates(block_one_predicate());
         let unpayable_hashes = vec![*unpayable.hash(), *self_paid_tip.hash()];
         let mut provider = funded_provider(&[sponsored_tip.sender()]);
+        // 100k gas at 1 wei covers the prepay; the 1,000 wei tip is not covered.
+        provider.insert_account(
+            tip_short.sender(),
+            Account { balance: U256::from(100_500), ..Default::default() },
+            None,
+            HashMap::default(),
+        );
         provider.insert_account(
             unpayable.sender(),
             Account { balance: U256::from(10u64.pow(14)), ..Default::default() },
@@ -2706,7 +2725,13 @@ mod tests {
         let (outcome, evicted) = build_recording_evictions(
             &provider,
             pool_payload_context(DENIM_TIMESTAMP),
-            TestParkableTransactions::new(vec![unpayable, nonce_gap, self_paid_tip, sponsored_tip]),
+            TestParkableTransactions::new(vec![
+                unpayable,
+                nonce_gap,
+                self_paid_tip,
+                sponsored_tip,
+                tip_short,
+            ]),
         );
         assert_eq!(included_tx_count(outcome), 0);
         assert_eq!(evicted, unpayable_hashes);
