@@ -135,19 +135,20 @@ impl P2pRpcRequest {
 
     fn block_peer<G: ConnectionGate>(id: PeerId, gossip: &mut GossipDriver<G>) {
         gossip.connection_gate.block_peer(&id);
-        let gossipsub = &mut gossip.swarm.behaviour_mut().gossipsub;
+        let behaviour = gossip.swarm.behaviour_mut();
+        behaviour.peer_blocklist.block_peer(id);
         // Gossipsub retries disconnected explicit peers even when blacklisted.
-        gossipsub.remove_explicit_peer(&id);
-        gossipsub.blacklist_peer(&id);
-        let _ = gossip.swarm.disconnect_peer_id(id);
+        behaviour.gossipsub.remove_explicit_peer(&id);
+        behaviour.gossipsub.blacklist_peer(&id);
     }
 
     fn unblock_peer<G: ConnectionGate>(id: PeerId, gossip: &mut GossipDriver<G>) {
-        let was_blocked = gossip.connection_gate.unblock_peer(&id);
-        let gossipsub = &mut gossip.swarm.behaviour_mut().gossipsub;
-        gossipsub.remove_blacklisted_peer(&id);
+        gossip.connection_gate.unblock_peer(&id);
+        let behaviour = gossip.swarm.behaviour_mut();
+        let was_blocked = behaviour.peer_blocklist.unblock_peer(id);
+        behaviour.gossipsub.remove_blacklisted_peer(&id);
         if was_blocked && gossip.trusted_peers.iter().any(|(peer, _)| *peer == id) {
-            gossipsub.add_explicit_peer(&id);
+            behaviour.gossipsub.add_explicit_peer(&id);
         }
     }
 

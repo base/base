@@ -7,14 +7,13 @@ use base_common_genesis::RollupConfig;
 use base_consensus_peers::{PeerMonitoring, PeerScoreLevel};
 use libp2p::{
     Multiaddr, SwarmBuilder, Transport, core::upgrade::Version, gossipsub::Config,
-    identity::Keypair, noise::Config as NoiseConfig, tcp::Config as TcpConfig,
-    yamux::Config as YamuxConfig,
+    identity::Keypair, noise::Config as NoiseConfig, yamux::Config as YamuxConfig,
 };
 use tokio::sync::watch::{self};
 
 use crate::{
     Behaviour, BlockHandler, ConnectionLimitsConfig, DEFAULT_MAX_ESTABLISHED_CONNECTIONS,
-    DEFAULT_MAX_IDENTIFY_PEERSTORE_PEERS, GatedSocket, GaterConfig, GossipDriver,
+    DEFAULT_MAX_IDENTIFY_PEERSTORE_PEERS, GatedSocket, GatedTcp, GaterConfig, GossipDriver,
     GossipDriverBuilderError, GossipDriverConfig, Handler,
 };
 
@@ -251,9 +250,11 @@ impl GossipDriverBuilder {
         let gate = crate::ConnectionGater::new(self.gater_config.take().unwrap_or_default());
         let sockets = Arc::clone(&gate.sockets);
         let noise = NoiseConfig::new(&keypair).map_err(|_| GossipDriverBuilderError::TcpError)?;
-        // Keep libp2p's TCP upgrades, but check the connected socket before Noise.
-        let tcp = libp2p::tcp::tokio::Transport::new(TcpConfig::default().nodelay(true))
-            .and_then(move |stream, _| std::future::ready(GatedSocket::register(stream, sockets)))
+        // Recheck the socket before Noise in case a block landed during connect.
+        let tcp = GatedTcp::new(Arc::clone(&sockets))
+            .and_then(move |stream, endpoint| {
+                std::future::ready(GatedSocket::register(stream, sockets, endpoint.to_endpoint()))
+            })
             .upgrade(Version::V1Lazy)
             .authenticate(noise)
             .multiplex(YamuxConfig::default());

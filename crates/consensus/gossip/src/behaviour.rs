@@ -4,6 +4,7 @@ use std::convert::Infallible;
 
 use derive_more::Debug;
 use libp2p::{
+    allow_block_list::{self, BlockedPeers},
     gossipsub::{Config, IdentTopic, MessageAuthenticity},
     swarm::NetworkBehaviour,
 };
@@ -29,8 +30,9 @@ pub enum BehaviourError {
 #[derive(NetworkBehaviour, Debug)]
 #[behaviour(out_event = "Event")]
 pub struct Behaviour {
-    // Keep this first: libp2p calls behaviour connection hooks in field order, and connection
-    // limits should reject excess connections before other behaviours allocate handlers.
+    /// Hooks run in field order. Reject blocked identities before limits and protocol handlers.
+    #[debug(skip)]
+    pub peer_blocklist: allow_block_list::Behaviour<BlockedPeers>,
     /// Enforces hard caps for pending and established libp2p connections.
     #[debug(skip)]
     pub connection_limits: libp2p::connection_limits::Behaviour,
@@ -103,7 +105,13 @@ impl Behaviour {
             info!(target: "gossip", topic = %topic, "Subscribed");
         }
 
-        Ok(Self { connection_limits, identify, ping, gossipsub })
+        Ok(Self {
+            peer_blocklist: Default::default(),
+            connection_limits,
+            identify,
+            ping,
+            gossipsub,
+        })
     }
 }
 

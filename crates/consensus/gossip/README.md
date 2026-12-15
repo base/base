@@ -7,12 +7,14 @@ that subscribes to unsafe block topics and propagates validated payloads. `Block
 validates incoming blocks against the rollup config, `ConnectionGater` enforces IP-based rate
 limits and peer bans, and Prometheus metrics are recorded via `Metrics`.
 
-Admin peer blocks disconnect the peer and recheck its identity when inbound or outbound
-connections finish authenticating. Blocking a configured trusted peer pauses gossipsub's
-explicit-peer retries until unblock. Unblocking other peers never grants trust.
-Address and subnet blocks apply to the remote TCP socket,
-including active connections and handshakes. For DNS dials, libp2p resolves the name asynchronously;
-the socket gate checks the connected IP before Noise negotiation. IPv4-mapped `IPv6` addresses and
+Admin peer blocks disconnect the peer and reject known peer IDs before dialing. For inbound
+connections and dials without a peer ID, the swarm checks the authenticated identity before
+admitting the connection. Blocking a configured trusted peer pauses gossipsub's explicit-peer
+retries until unblock. Unblocking other peers never grants trust.
+
+Address and subnet blocks interrupt matching TCP connections and handshakes. The transport
+checks each resolved IP before dialing, including trusted peer retries, and checks the actual
+remote socket before Noise negotiation in both directions. IPv4-mapped `IPv6` addresses and
 networks use their `IPv4` equivalents, and subnet rules ignore host bits.
 
 Base does not advertise or implement the legacy op-node `payload_by_number` request-response

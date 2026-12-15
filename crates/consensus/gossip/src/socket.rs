@@ -11,18 +11,16 @@ use std::{
 
 use futures::{AsyncRead, AsyncWrite};
 use ipnet::IpNet;
-use libp2p::tcp::tokio::TcpStream;
+use libp2p::{core::Endpoint, tcp::tokio::TcpStream};
 use tokio::sync::oneshot;
 
-use crate::ConnectionError;
+use crate::{ConnectionError, Metrics};
 
 /// IP rules and live sockets share a lock so a block cannot race socket registration.
 #[derive(Debug, Default)]
 pub struct SocketGate {
-    /// Canonical addresses denied by the admin RPC.
-    pub addresses: HashSet<IpAddr>,
-    /// Canonical networks denied by the admin RPC.
-    pub subnets: HashSet<IpNet>,
+    addresses: HashSet<IpAddr>,
+    subnets: HashSet<IpNet>,
     next_id: u64,
     sockets: HashMap<u64, (IpAddr, oneshot::Sender<()>)>,
 }
@@ -34,22 +32,85 @@ impl SocketGate {
         gate.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Check a canonical remote IP against both sets of rules.
+    /// Convert only prefixes wholly within the IPv4-mapped range (`::ffff:0:0/96`).
+    fn canonical_subnet(subnet: IpNet) -> IpNet {
+        let subnet = subnet.trunc();
+        if let IpNet::V6(net) = subnet
+            && net.prefix_len() >= 96
+            && let Some(ip) = net.addr().to_ipv4_mapped()
+        {
+            return IpNet::new_assert(ip.into(), net.prefix_len() - 96);
+        }
+        subnet
+    }
+
+    /// Block an address and interrupt its active sockets.
+    pub fn block_addr(&mut self, ip: IpAddr) {
+        let ip = ip.to_canonical();
+        self.addresses.insert(ip);
+        self.disconnect(ip.into());
+    }
+
+    /// Remove an exact address rule, retaining any overlapping subnet rules.
+    pub fn unblock_addr(&mut self, ip: IpAddr) {
+        self.addresses.remove(&ip.to_canonical());
+    }
+
+    /// Canonical address rules for the admin RPC.
+    pub fn addresses(&self) -> Vec<IpAddr> {
+        self.addresses.iter().copied().collect()
+    }
+
+    /// Block a network and interrupt its active sockets.
+    pub fn block_subnet(&mut self, subnet: IpNet) {
+        let subnet = Self::canonical_subnet(subnet);
+        self.subnets.insert(subnet);
+        self.disconnect(subnet);
+    }
+
+    /// Remove a network rule regardless of host bits or mapped address form.
+    pub fn unblock_subnet(&mut self, subnet: IpNet) {
+        self.subnets.remove(&Self::canonical_subnet(subnet));
+    }
+
+    /// Canonical network rules for the admin RPC.
+    pub fn subnets(&self) -> Vec<IpNet> {
+        self.subnets.iter().copied().collect()
+    }
+
+    /// Whether a network rule covers the address.
+    pub fn in_blocked_subnet(&self, ip: IpAddr) -> bool {
+        let ip = ip.to_canonical();
+        self.subnets.iter().any(|net| net.contains(&ip))
+    }
+
+    /// Check a remote IP against both sets of rules.
     pub fn check(&self, ip: IpAddr) -> Result<(), ConnectionError> {
+        let ip = ip.to_canonical();
         if self.addresses.contains(&ip) {
             return Err(ConnectionError::AddressBlocked { ip });
         }
-        if self.subnets.iter().any(|net| net.contains(&ip)) {
+        if self.in_blocked_subnet(ip) {
             return Err(ConnectionError::SubnetBlocked { ip });
         }
         Ok(())
     }
 
+    /// Record denials here because failed transports never reach swarm admission.
+    pub fn admit(&self, ip: IpAddr, endpoint: Endpoint) -> io::Result<()> {
+        self.check(ip).map_err(|error| {
+            let reason = match error {
+                ConnectionError::AddressBlocked { .. } => "blocked_address",
+                ConnectionError::SubnetBlocked { .. } => "blocked_subnet",
+                _ => unreachable!("socket checks only reject addresses and subnets"),
+            };
+            Metrics::record_block(endpoint, reason);
+            io::Error::new(io::ErrorKind::PermissionDenied, error)
+        })
+    }
+
     /// Wake matching sockets even when they are idle or still negotiating Noise.
-    ///
-    /// Pass a canonical subnet (see [`crate::ConnectionGater::canonical_subnet`]) so mapped
-    /// `IPv6` prefixes match the `IPv4` addresses stored at socket registration.
-    pub fn disconnect(&mut self, subnet: IpNet) {
+    fn disconnect(&mut self, subnet: IpNet) {
         for (_, (_, close)) in self.sockets.extract_if(|_, (ip, _)| subnet.contains(&*ip)) {
             let _ = close.send(());
         }
@@ -67,10 +128,14 @@ pub struct GatedSocket {
 
 impl GatedSocket {
     /// Use the connected socket, since the swarm retains the original DNS multiaddr.
-    pub fn register(stream: TcpStream, gate: Arc<Mutex<SocketGate>>) -> io::Result<Self> {
+    pub fn register(
+        stream: TcpStream,
+        gate: Arc<Mutex<SocketGate>>,
+        endpoint: Endpoint,
+    ) -> io::Result<Self> {
         let ip = stream.0.peer_addr()?.ip().to_canonical();
         let mut state = SocketGate::lock(&gate);
-        state.check(ip).map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err))?;
+        state.admit(ip, endpoint)?;
         let (tx, close) = oneshot::channel();
         let id = state.next_id;
         state.next_id += 1;
@@ -132,13 +197,34 @@ mod tests {
     use super::*;
     use crate::{ConnectionGate, ConnectionGater};
 
+    #[test]
+    fn mapped_address_and_subnet_rules_unblock_independently() {
+        let mut gate = SocketGate::default();
+        let native = "192.0.2.9".parse().unwrap();
+        let mapped = "::ffff:192.0.2.9".parse().unwrap();
+        gate.block_addr(native);
+        gate.block_subnet("::ffff:192.0.2.7/120".parse().unwrap());
+        assert!(
+            matches!(gate.check(mapped), Err(ConnectionError::AddressBlocked { ip }) if ip == native)
+        );
+
+        gate.unblock_addr(mapped);
+        assert!(
+            matches!(gate.check(mapped), Err(ConnectionError::SubnetBlocked { ip }) if ip == native)
+        );
+        gate.unblock_subnet("192.0.2.0/24".parse().unwrap());
+        gate.check(mapped).unwrap();
+    }
+
     #[tokio::test]
     async fn poisoned_gate_allows_cleanup_and_preserves_blocks() {
         let mut gate = ConnectionGater::default();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-        let socket = GatedSocket::register(TcpStream(stream), Arc::clone(&gate.sockets)).unwrap();
+        let socket =
+            GatedSocket::register(TcpStream(stream), Arc::clone(&gate.sockets), Endpoint::Dialer)
+                .unwrap();
         gate.block_subnet("192.0.2.0/24".parse().unwrap());
         assert!(
             catch_unwind(|| {
@@ -152,7 +238,9 @@ mod tests {
         assert!(gate.check_ip_in_blocked_subnets(&"192.0.2.1".parse().unwrap()));
         gate.block_addr(addr.ip());
         let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-        let err = GatedSocket::register(TcpStream(stream), Arc::clone(&gate.sockets)).unwrap_err();
+        let err =
+            GatedSocket::register(TcpStream(stream), Arc::clone(&gate.sockets), Endpoint::Dialer)
+                .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     }
 }

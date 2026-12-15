@@ -16,9 +16,11 @@ use discv5::Enr;
 use futures::stream::StreamExt;
 use libp2p::{
     Multiaddr, PeerId, Swarm, TransportError,
+    allow_block_list::Blocked,
+    core::Endpoint,
     gossipsub::{IdentTopic, MessageId},
     swarm::{
-        SwarmEvent,
+        DialError, ListenError, SwarmEvent,
         dial_opts::{DialOpts, PeerCondition},
     },
 };
@@ -599,13 +601,25 @@ where
                 if let Some(peer_id) = _peer_id {
                     self.connection_gate.remove_dial(&peer_id);
                 }
-                Metrics::gossipsub_connection("outgoing_error").increment(1.0);
+                if let DialError::Denied { cause } = &error
+                    && cause.downcast_ref::<Blocked>().is_some()
+                {
+                    Metrics::record_block(Endpoint::Dialer, "blocked_peer");
+                } else {
+                    Metrics::gossipsub_connection("outgoing_error").increment(1.0);
+                }
             }
             SwarmEvent::IncomingConnectionError {
                 error, connection_id: _connection_id, ..
             } => {
                 debug!(target: "gossip", error = ?error, "Incoming connection error");
-                Metrics::gossipsub_connection("incoming_error").increment(1.0);
+                if let ListenError::Denied { cause } = &error
+                    && cause.downcast_ref::<Blocked>().is_some()
+                {
+                    Metrics::record_block(Endpoint::Listener, "blocked_peer");
+                } else {
+                    Metrics::gossipsub_connection("incoming_error").increment(1.0);
+                }
             }
             SwarmEvent::ConnectionClosed { peer_id, cause, .. } => {
                 let peer_count = self.swarm.connected_peers().count();
@@ -1072,9 +1086,7 @@ mod tests {
             })
             .await;
             // A direct swarm dial bypasses the driver's dial checks.
-            local.swarm.dial(addr).unwrap();
-            drive_until(&mut local, &mut remote, |a, _| a.swarm.is_connected(&peer)).await;
-            drive_until(&mut local, &mut remote, |a, _| !a.swarm.is_connected(&peer)).await;
+            assert!(matches!(local.swarm.dial(addr), Err(DialError::Denied { .. })));
             P2pRpcRequest::UnblockPeer { id: peer }.handle(&mut local, &disc);
             local.redial_trusted_peers();
             drive_until(&mut local, &mut remote, |a, _| a.swarm.is_connected(&peer)).await;
@@ -1083,6 +1095,134 @@ mod tests {
         })
         .await
         .expect("blocked trusted peer must stay disconnected until unblocked");
+    }
+
+    #[rstest::rstest]
+    #[case::inbound(true)]
+    #[case::unknown_outbound(false)]
+    #[tokio::test]
+    async fn blocked_identity_is_denied_before_swarm_admission(#[case] inbound: bool) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut local = test_driver();
+            let mut remote = test_driver();
+            let peer = *remote.local_peer_id();
+            let disc = Discv5Handler::new(Chain::base_mainnet().id(), tokio::sync::mpsc::channel(1).0);
+            P2pRpcRequest::BlockPeer { id: peer }.handle(&mut local, &disc);
+            // Omit /p2p so the peer identity is only available after Noise.
+            if inbound {
+                remote.swarm.dial(local.start().await.unwrap()).unwrap();
+            } else {
+                local.swarm.dial(remote.start().await.unwrap()).unwrap();
+            }
+            loop {
+                tokio::select! {
+                    event = local.next() => {
+                        let event = event.unwrap();
+                        assert!(!local.swarm.is_connected(&peer), "{event:?}");
+                        let denied = matches!(&event,
+                            SwarmEvent::IncomingConnectionError { error: ListenError::Denied { cause }, .. } |
+                            SwarmEvent::OutgoingConnectionError { error: DialError::Denied { cause }, .. }
+                            if cause.downcast_ref::<libp2p::allow_block_list::Blocked>().is_some());
+                        local.handle_event(event);
+                        if denied { break; }
+                    }
+                    event = remote.next() => { remote.handle_event(event.unwrap()); }
+                }
+            }
+        }).await.expect("blocked identity must be denied during admission");
+    }
+
+    #[rstest::rstest]
+    #[case::address(false)]
+    #[case::subnet(true)]
+    #[tokio::test]
+    async fn trusted_dns_retry_is_rejected_before_tcp_connect(#[case] subnet: bool) {
+        #[cfg(feature = "metrics")]
+        let recorder = PrometheusBuilder::new().build_recorder();
+        #[cfg(feature = "metrics")]
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let mut driver = test_driver();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let peer = PeerId::random();
+        let dns = format!("/dns4/localhost/tcp/{port}/p2p/{peer}").parse().unwrap();
+        driver.trusted_peers = vec![(peer, dns)];
+        driver.protect_peer(peer);
+        if subnet {
+            driver.connection_gate.block_subnet("::ffff:127.0.0.7/120".parse().unwrap());
+        } else {
+            driver.connection_gate.block_addr("127.0.0.1".parse().unwrap());
+        }
+        driver.redial_trusted_peers();
+        tokio::select! {
+            biased;
+            result = listener.accept() => panic!("blocked dial reached TCP: {result:?}"),
+            event = driver.next() => {
+                let event = event.unwrap();
+                assert!(matches!(event, SwarmEvent::OutgoingConnectionError { peer_id: Some(id), .. } if id == peer));
+                driver.handle_event(event);
+            }
+            _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("expected dial rejection"),
+        }
+        assert!(listener.accept().now_or_never().is_none());
+        #[cfg(feature = "metrics")]
+        {
+            let output = recorder.handle().render();
+            let reason = if subnet { "blocked_subnet" } else { "blocked_address" };
+            assert!(
+                output.contains(&format!("base_node_dial_peer_error{{type=\"{reason}\"}} 1")),
+                "{output}"
+            );
+            assert!(
+                output.contains("base_node_gossipsub_connection{type=\"blocked_outbound\"} 1"),
+                "{output}"
+            );
+        }
+    }
+
+    #[cfg(feature = "metrics")]
+    #[rstest::rstest]
+    #[case::address(false)]
+    #[case::subnet(true)]
+    #[tokio::test]
+    async fn inbound_socket_rejection_records_block_metrics(#[case] subnet: bool) {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let mut driver = test_driver();
+        let addr = driver.start().await.unwrap();
+        let mut remote = test_driver();
+        let reason = if subnet {
+            driver.connection_gate.block_subnet("127.0.0.0/24".parse().unwrap());
+            "blocked_subnet"
+        } else {
+            driver.connection_gate.block_addr("::ffff:127.0.0.1".parse().unwrap());
+            "blocked_address"
+        };
+        remote.swarm.dial(addr).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                tokio::select! {
+                    event = driver.next() => {
+                        let event = event.unwrap();
+                        let rejected = matches!(event, SwarmEvent::IncomingConnectionError { .. });
+                        driver.handle_event(event);
+                        if rejected { break; }
+                    }
+                    event = remote.next() => { remote.handle_event(event.unwrap()); }
+                }
+            }
+        })
+        .await
+        .expect("expected inbound TCP rejection");
+        let output = recorder.handle().render();
+        assert!(
+            output.contains(&format!("base_node_inbound_connection_error{{type=\"{reason}\"}} 1")),
+            "{output}"
+        );
+        assert!(
+            output.contains("base_node_gossipsub_connection{type=\"blocked_inbound\"} 1"),
+            "{output}"
+        );
     }
 
     #[rstest::rstest]

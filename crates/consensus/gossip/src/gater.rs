@@ -72,7 +72,7 @@ impl Default for GaterConfig {
 /// A connection gate that regulates peer connections for the libp2p gossip swarm.
 ///
 /// An implementation of the [`ConnectionGate`] trait.
-#[derive(Default, Debug, Clone)]
+#[derive(Default, Debug)]
 pub struct ConnectionGater {
     /// The configuration for the connection gater.
     config: GaterConfig,
@@ -130,29 +130,19 @@ impl ConnectionGater {
 
     /// Constructs the [`IpAddr`] from the given [`Multiaddr`].
     pub fn ip_from_addr(addr: &Multiaddr) -> Option<IpAddr> {
-        addr.iter().find_map(|component| match component {
-            Protocol::Ip4(ip) => Some(IpAddr::V4(ip)),
-            Protocol::Ip6(ip) => Some(ip.to_canonical()),
-            _ => None,
-        })
-    }
-
-    /// Convert only prefixes wholly within the IPv4-mapped range (`::ffff:0:0/96`).
-    pub fn canonical_subnet(subnet: IpNet) -> IpNet {
-        let subnet = subnet.trunc();
-        if let IpNet::V6(net) = subnet
-            && net.prefix_len() >= 96
-            && let Some(ip) = net.addr().to_ipv4_mapped()
-        {
-            return IpNet::new_assert(ip.into(), net.prefix_len() - 96);
-        }
-        subnet
+        // TCP consumes the last IP before the port, ignoring outer protocol prefixes.
+        addr.iter()
+            .filter_map(|component| match component {
+                Protocol::Ip4(ip) => Some(IpAddr::V4(ip)),
+                Protocol::Ip6(ip) => Some(ip.to_canonical()),
+                _ => None,
+            })
+            .last()
     }
 
     /// Checks if a given [`IpAddr`] is within any of the `blocked_subnets`.
     pub fn check_ip_in_blocked_subnets(&self, ip_addr: &IpAddr) -> bool {
-        let ip = ip_addr.to_canonical();
-        SocketGate::lock(&self.sockets).subnets.iter().any(|net| net.contains(&ip))
+        SocketGate::lock(&self.sockets).in_blocked_subnet(*ip_addr)
     }
 }
 
@@ -326,9 +316,9 @@ impl ConnectionGate for ConnectionGater {
         debug!(target: "gossip", peer=?peer_id, "Blocked peer");
     }
 
-    fn unblock_peer(&mut self, peer_id: &PeerId) -> bool {
+    fn unblock_peer(&mut self, peer_id: &PeerId) {
+        self.blocked_peers.remove(peer_id);
         debug!(target: "gossip", peer=?peer_id, "Unblocked peer");
-        self.blocked_peers.remove(peer_id)
     }
 
     fn list_blocked_peers(&self) -> Vec<PeerId> {
@@ -336,39 +326,31 @@ impl ConnectionGate for ConnectionGater {
     }
 
     fn block_addr(&mut self, ip: IpAddr) {
-        let ip = ip.to_canonical();
-        let mut gate = SocketGate::lock(&self.sockets);
-        gate.addresses.insert(ip);
-        gate.disconnect(ip.into());
+        SocketGate::lock(&self.sockets).block_addr(ip);
         debug!(target: "gossip", ?ip, "Blocked ip address");
     }
 
     fn unblock_addr(&mut self, ip: IpAddr) {
-        let ip = ip.to_canonical();
-        SocketGate::lock(&self.sockets).addresses.remove(&ip);
+        SocketGate::lock(&self.sockets).unblock_addr(ip);
         debug!(target: "gossip", ?ip, "Unblocked ip address");
     }
 
     fn list_blocked_addrs(&self) -> Vec<IpAddr> {
-        SocketGate::lock(&self.sockets).addresses.iter().copied().collect()
+        SocketGate::lock(&self.sockets).addresses()
     }
 
     fn block_subnet(&mut self, subnet: IpNet) {
-        let subnet = Self::canonical_subnet(subnet);
-        let mut gate = SocketGate::lock(&self.sockets);
-        gate.subnets.insert(subnet);
-        gate.disconnect(subnet);
+        SocketGate::lock(&self.sockets).block_subnet(subnet);
         debug!(target: "gossip", ?subnet, "Blocked subnet");
     }
 
     fn unblock_subnet(&mut self, subnet: IpNet) {
-        let subnet = Self::canonical_subnet(subnet);
-        SocketGate::lock(&self.sockets).subnets.remove(&subnet);
+        SocketGate::lock(&self.sockets).unblock_subnet(subnet);
         debug!(target: "gossip", ?subnet, "Unblocked subnet");
     }
 
     fn list_blocked_subnets(&self) -> Vec<IpNet> {
-        SocketGate::lock(&self.sockets).subnets.iter().copied().collect()
+        SocketGate::lock(&self.sockets).subnets()
     }
 
     fn protect_peer(&mut self, peer_id: PeerId) {

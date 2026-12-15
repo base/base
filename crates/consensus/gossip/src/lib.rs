@@ -43,6 +43,9 @@ pub use gater::{ConnectionGater, DialInfo, GaterConfig};
 mod socket;
 pub use socket::{GatedSocket, SocketGate};
 
+mod transport;
+pub use transport::GatedTcp;
+
 mod builder;
 pub use builder::GossipDriverBuilder;
 

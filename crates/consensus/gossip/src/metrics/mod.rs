@@ -1,5 +1,7 @@
 //! Metrics for the Gossip stack.
 
+use libp2p::core::Endpoint;
+
 base_metrics::define_metrics! {
     base_node
 
@@ -154,4 +156,20 @@ base_metrics::define_metrics! {
     #[describe("Distribution of block versions")]
     #[label(name = "version", default = ["v1", "v2", "v3", "v4"])]
     block_version: counter,
+}
+
+impl Metrics {
+    /// Count a denied transport or authenticated peer by direction and reason.
+    pub fn record_block(endpoint: Endpoint, reason: &'static str) {
+        match endpoint {
+            Endpoint::Listener => {
+                Self::inbound_connection_error(reason).increment(1.0);
+                Self::gossipsub_connection("blocked_inbound").increment(1.0);
+            }
+            Endpoint::Dialer => {
+                Self::dial_peer_error(reason).increment(1.0);
+                Self::gossipsub_connection("blocked_outbound").increment(1.0);
+            }
+        }
+    }
 }
