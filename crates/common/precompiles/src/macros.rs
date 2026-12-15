@@ -41,9 +41,10 @@ macro_rules! base_precompile {
 
 pub(crate) use base_precompile;
 
-/// Decodes calldata into the requested ABI interface call or returns an unknown selector error.
+/// Decodes calldata into the requested ABI interface. When a context is supplied,
+/// skip formatting the decoder message on forks that return only the selector.
 macro_rules! decode_precompile_call {
-    ($calldata:expr, $call_ty:ty $(,)?) => {{
+    ($calldata:expr, $call_ty:ty $(, ctx: $ctx:expr)? $(,)?) => {{
         let calldata = $calldata;
         let selector = match calldata.get(..4) {
             Some(bytes) => {
@@ -65,6 +66,13 @@ macro_rules! decode_precompile_call {
             Err(error)
                 if <$call_ty as ::alloy_sol_types::SolInterface>::valid_selector(selector) =>
             {
+                $(
+                    if $ctx.storage_features().selector_only_abi_decode_errors_enabled() {
+                        return Err(::base_precompile_storage::BasePrecompileError::Revert(
+                            selector.into(),
+                        ));
+                    }
+                )?
                 return Err(::base_precompile_storage::BasePrecompileError::AbiDecodeFailed {
                     selector,
                     error: ::alloc::string::ToString::to_string(&error),
