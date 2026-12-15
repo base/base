@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-ARG RUST_VERSION=1.96.0
+ARG RUST_VERSION=1.100.1
 ARG RUSTFLAGS="-C link-arg=-fuse-ld=lld"
 FROM public.ecr.aws/docker/library/rust:${RUST_VERSION}-trixie AS rust-builder-base
 ARG RUSTFLAGS

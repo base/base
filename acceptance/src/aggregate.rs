@@ -259,16 +259,16 @@ impl Aggregate {
                         if canonical.starts_with(&canonical_bundle) {
                             Ok(canonical)
                         } else {
-                            bail!("evidence escapes bundle")
+                            bail!("evidence escapes bundle");
                         }
                     })
                     .and_then(|canonical| {
                         let metadata = fs::symlink_metadata(&source)?;
                         if metadata.file_type().is_symlink() || !metadata.is_file() {
-                            bail!("evidence is not a regular file")
+                            bail!("evidence is not a regular file");
                         }
                         if *copied_bytes + metadata.len() > MAX_BYTES {
-                            bail!("aggregate evidence exceeds 20 MiB")
+                            bail!("aggregate evidence exceeds 20 MiB");
                         }
                         Ok((canonical, metadata.len()))
                     });

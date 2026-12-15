@@ -2,7 +2,6 @@ use std::fmt::Debug;
 
 use async_trait::async_trait;
 use base_protocol::AttributesWithParent;
-use derive_more::Constructor;
 use tokio::sync::mpsc;
 
 use crate::{
@@ -31,10 +30,17 @@ pub trait DerivationEngineClient: Debug + Send + Sync {
 }
 
 /// Client to use to send messages to the Engine Actor's inbound channel.
-#[derive(Clone, Constructor, Debug)]
+#[derive(Clone, Debug)]
 pub struct QueuedDerivationEngineClient {
     /// A channel to use to send the [`EngineActorRequest`]s to the `EngineActor`.
     pub engine_actor_request_tx: mpsc::Sender<EngineActorRequest>,
+}
+
+impl QueuedDerivationEngineClient {
+    /// Creates a new [`QueuedDerivationEngineClient`].
+    pub const fn new(engine_actor_request_tx: mpsc::Sender<EngineActorRequest>) -> Self {
+        Self { engine_actor_request_tx }
+    }
 }
 
 #[async_trait]

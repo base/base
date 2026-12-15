@@ -4595,7 +4595,6 @@ dependencies = [
  "base-observability-events",
  "base-protocol",
  "criterion",
- "derive_more 2.1.1",
  "eyre",
  "futures",
  "http 1.4.2",

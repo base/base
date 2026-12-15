@@ -23,7 +23,7 @@ solidity = { version = "0.8.33", bin = "solc", platforms.linux-x64.asset_pattern
 # Keep stable first in this array and aligned with rust-toolchain.toml. The
 # nightly request is locked to a date and provides the cargo +nightly alias.
 rust = [
-    { version = "1.96.0", profile = "minimal", components = ["clippy", "rustfmt"], targets = ["riscv32imac-unknown-none-elf"] },
+    { version = "1.100.1", profile = "minimal", components = ["clippy", "rustfmt"], targets = ["riscv32imac-unknown-none-elf"] },
     { version = "nightly", profile = "minimal", components = ["rustfmt", "rust-src"] },
 ]
 

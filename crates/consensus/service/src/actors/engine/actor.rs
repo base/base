@@ -1,7 +1,6 @@
 //! The [`EngineActor`].
 
 use async_trait::async_trait;
-use derive_more::Constructor;
 use futures::FutureExt;
 use tokio::sync::mpsc;
 use tokio_util::{
@@ -15,7 +14,7 @@ use crate::{
 
 /// The [`EngineActor`] is an intermediary that receives [`EngineActorRequest`] and delegates:
 /// - Node engine requests to the configured [`EngineRequestReceiver`].
-#[derive(Constructor, Debug)]
+#[derive(Debug)]
 pub struct EngineActor<EngineRequestReceiver_>
 where
     EngineRequestReceiver_: EngineRequestReceiver,
@@ -26,6 +25,20 @@ where
     inbound_request_rx: mpsc::Receiver<EngineActorRequest>,
     /// The processor for engine requests
     engine_receiver: EngineRequestReceiver_,
+}
+
+impl<EngineRequestReceiver_> EngineActor<EngineRequestReceiver_>
+where
+    EngineRequestReceiver_: EngineRequestReceiver,
+{
+    /// Creates a new [`EngineActor`].
+    pub const fn new(
+        cancellation_token: CancellationToken,
+        inbound_request_rx: mpsc::Receiver<EngineActorRequest>,
+        engine_receiver: EngineRequestReceiver_,
+    ) -> Self {
+        Self { cancellation_token, inbound_request_rx, engine_receiver }
+    }
 }
 
 impl<EngineRequestReceiver_> CancellableContext for EngineActor<EngineRequestReceiver_>

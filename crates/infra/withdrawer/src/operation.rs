@@ -754,7 +754,7 @@ impl Withdrawer {
             let transaction_hashes =
                 manager.map(|sender| sender.journal.hashes()).unwrap_or_default();
             if transaction_hashes.is_empty() {
-                SubmitError::NotSent(source)
+                SubmitError::NotSent(Box::new(source))
             } else {
                 SubmitError::MaybeIncluded(MaybeIncluded {
                     transaction_hashes,
@@ -786,8 +786,8 @@ impl Withdrawer {
                 return Ok(None);
             }
             let withdrawal_sender = manager.ok_or_else(|| {
-                SubmitError::NotSent(WithdrawerError::TxManager(TxManagerError::InvalidConfig(
-                    "missing withdrawal transaction manager".into(),
+                SubmitError::NotSent(Box::new(WithdrawerError::TxManager(
+                    TxManagerError::InvalidConfig("missing withdrawal transaction manager".into()),
                 )))
             })?;
             let tx_manager = &withdrawal_sender.manager;
@@ -2174,7 +2174,10 @@ mod tests {
             .submit(&rpc, sender, Some(&manager), Bytes::new(), None, Instant::now())
             .await
             .unwrap_err();
-        assert!(matches!(error, SubmitError::NotSent(WithdrawerError::Timeout(_))), "{error:?}");
+        assert!(
+            matches!(error, SubmitError::NotSent(ref err) if matches!(**err, WithdrawerError::Timeout(_))),
+            "{error:?}"
+        );
     }
 
     #[tokio::test]

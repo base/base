@@ -46,7 +46,9 @@ async fn snapshot_devnet_mines_follows_and_includes_rpc_transaction() -> Result<
         snapshot.block_interval = match value.to_str() {
             Some("2s") => DevnetBlockInterval::TwoSeconds,
             Some("200ms") => DevnetBlockInterval::TwoHundredMilliseconds,
-            _ => eyre::bail!("BASE_SNAPSHOT_BLOCK_INTERVAL must be 2s or 200ms"),
+            _ => {
+                eyre::bail!("BASE_SNAPSHOT_BLOCK_INTERVAL must be 2s or 200ms");
+            }
         };
     }
     snapshot.prefund =

@@ -420,8 +420,12 @@ async fn searcher_reactions(early_broadcast: bool) -> Result<Vec<Reaction>> {
 
     let mut searcher = Searcher { rpc, gossip, frozen_at, rollup_config, chain_id };
     let reactions = tokio::select! {
-        exit = &mut engine_actor => bail!("engine actor stopped: {exit:?}"),
-        exit = &mut sequencer_actor => bail!("sequencer actor stopped: {exit:?}"),
+        exit = &mut engine_actor => {
+            bail!("engine actor stopped: {exit:?}");
+        }
+        exit = &mut sequencer_actor => {
+            bail!("sequencer actor stopped: {exit:?}");
+        }
         reactions = async {
             searcher.await_scheduled_cadence().await?;
             let mut reactions = Vec::new();
@@ -441,7 +445,7 @@ async fn searcher_reactions(early_broadcast: bool) -> Result<Vec<Reaction>> {
                     return Ok(reactions);
                 }
             }
-            bail!("test host too slow to model the scenario: {reactions:?}")
+            bail!("test host too slow to model the scenario: {reactions:?}");
         } => reactions?,
     };
 
