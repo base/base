@@ -47,6 +47,7 @@ use revm::{
         Cfg,
         result::{ExecutionResult, ResultAndState},
     },
+    database::states::CacheAccount,
 };
 use revm_inspectors::access_list::AccessListInspector;
 
@@ -185,6 +186,7 @@ where
             ));
             let mut parent = parent;
             let depth = best_number.saturating_sub(parent.number());
+            let mut last_passer = None;
 
             let chain_spec = this.provider().chain_spec();
             let genesis = chain_spec.genesis_header();
@@ -349,7 +351,13 @@ where
                     // Without state roots, reth assembles the block against a no-op provider,
                     // which zeroes the withdrawals root.
                     let root = this
-                        .simulated_withdrawals_root(&db, &parent, &state_provider, depth)
+                        .simulated_withdrawals_root(
+                            &db,
+                            &mut last_passer,
+                            &parent,
+                            &state_provider,
+                            depth,
+                        )
                         .map_err(Self::Error::from_eth_err)?;
                     let (body, senders) = block.split();
                     let (mut header, body) =
@@ -477,14 +485,16 @@ where
     /// Returns the `L2ToL1MessagePasser` storage root after a block simulated on `db` without
     /// state roots, which is the post-Isthmus `withdrawalsRoot`.
     ///
-    /// An untouched passer keeps a post-Isthmus parent's root, and storage the cache fully knows,
-    /// such as one replaced by a `state` override, is rooted over its cached slots alone. Other
-    /// changes are layered over the trie of the base block, `depth` blocks below the head. As for
-    /// `eth_getProof`, that is limited to the proof window; beyond it the root is `None`, so the
-    /// header omits it rather than fail the simulation.
+    /// A passer unchanged since `last_passer`, its cache entry after the previous simulated block,
+    /// keeps a post-Isthmus parent's root, so blocks that do not touch it hash nothing. Storage
+    /// the cache fully knows, such as one replaced by a `state` override, is rooted over its
+    /// cached slots alone. Other changes are layered over the trie of the base block, `depth`
+    /// blocks below the head. As for `eth_getProof`, that is limited to the proof window; beyond
+    /// it the root is `None`, so the header omits it rather than fail the simulation.
     pub fn simulated_withdrawals_root<DB>(
         &self,
         db: &State<DB>,
+        last_passer: &mut Option<CacheAccount>,
         parent: &SealedHeader<Header>,
         state: &impl StorageRootProvider,
         depth: u64,
@@ -492,6 +502,16 @@ where
         let passer = Predeploys::L2_TO_L1_MESSAGE_PASSER;
         let changed =
             db.cache.accounts.get(&passer).filter(|cached| !cached.status.is_not_modified());
+        if changed == last_passer.as_ref()
+            && self
+                .provider()
+                .chain_spec()
+                .is_feature_active_at_timestamp(BaseFeature::L2ToL1MessageRoot, parent.timestamp())
+            && let Some(root) = parent.withdrawals_root()
+        {
+            return Ok(Some(root));
+        }
+        *last_passer = changed.cloned();
         let storage =
             changed.and_then(|cached| cached.account.as_ref()).map(|account| &account.storage);
         if changed.is_some_and(|cached| cached.status.is_storage_known()) {
@@ -502,15 +522,6 @@ where
                     .filter(|(_, value)| !value.is_zero())
                     .map(|(slot, value)| (B256::from(*slot), *value)),
             )));
-        }
-        if changed.is_none()
-            && self
-                .provider()
-                .chain_spec()
-                .is_feature_active_at_timestamp(BaseFeature::L2ToL1MessageRoot, parent.timestamp())
-            && let Some(root) = parent.withdrawals_root()
-        {
-            return Ok(Some(root));
         }
         if depth > self.inner.eth_api.eth_proof_window() {
             return Ok(None);
