@@ -843,6 +843,17 @@ pub struct ClaimProofJob {
     pub lock_duration_seconds: u32,
     /// Reclaim budget for expired claims.
     pub max_attempts: u32,
+    /// Base cooldown in seconds that keeps the worker which last abandoned a job
+    /// from claiming it again; `0` disables the cooldown.
+    ///
+    /// The cooldown is `base * 2^(attempt - 1)` seconds, capped at
+    /// [`Self::MAX_ABANDON_COOLDOWN_SECONDS`]. Other workers are never delayed.
+    pub abandon_cooldown_base_seconds: u32,
+}
+
+impl ClaimProofJob {
+    /// Upper bound on the abandon cooldown, however many attempts a job has used.
+    pub const MAX_ABANDON_COOLDOWN_SECONDS: u32 = 10 * 60;
 }
 
 /// Parameters for extending the currently owned worker proof job lock.
@@ -879,7 +890,8 @@ pub struct AbandonProofJob {
 /// Outcome of attempting to abandon a worker proof job.
 #[derive(Debug, Clone)]
 pub enum AbandonProofOutcome {
-    /// The job was made immediately claimable again.
+    /// The job was requeued: other workers can claim it immediately, and the
+    /// abandoning worker can claim it again once its cooldown has elapsed.
     Requeued(ProofJob),
     /// The job exhausted its claim budget and failed terminally.
     Failed(ProofJob),

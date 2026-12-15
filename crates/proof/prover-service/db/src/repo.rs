@@ -454,8 +454,10 @@ impl ProofRequestRepo {
 
     /// Atomically claim the next eligible worker proof job (`getNextProof`).
     ///
-    /// Expired claims are reclaimable while `attempt < max_attempts`. Rows are
-    /// locked with `FOR UPDATE SKIP LOCKED` so concurrent workers do not double-claim.
+    /// Expired claims are reclaimable while `attempt < max_attempts`. The worker
+    /// that last abandoned a job skips it until its abandon cooldown has elapsed
+    /// (see [`ClaimProofJob::abandon_cooldown_base_seconds`]). Rows are locked with
+    /// `FOR UPDATE SKIP LOCKED` so concurrent workers do not double-claim.
     pub async fn claim_next_proof_job(&self, req: ClaimProofJob) -> Result<Option<ProofJob>> {
         let lock_id = Uuid::new_v4();
         let sql = claim_query(req.api_proof_type);
@@ -469,6 +471,9 @@ impl ProofRequestRepo {
                     .bind(req.api_proof_type)
                     .bind(&req.tee_kinds)
                     .bind(i64::from(req.max_attempts))
+                    .bind(i64::from(req.abandon_cooldown_base_seconds))
+                    .bind(i64::from(ClaimProofJob::MAX_ABANDON_COOLDOWN_SECONDS))
+                    .bind(ABANDON_COOLDOWN_MAX_DOUBLINGS)
                     .fetch_optional(&self.pool)
                     .await?
             }
@@ -488,6 +493,9 @@ impl ProofRequestRepo {
                     .bind(&req.zk_vms)
                     .bind(&zk_backends)
                     .bind(i64::from(req.max_attempts))
+                    .bind(i64::from(req.abandon_cooldown_base_seconds))
+                    .bind(i64::from(ClaimProofJob::MAX_ABANDON_COOLDOWN_SECONDS))
+                    .bind(ABANDON_COOLDOWN_MAX_DOUBLINGS)
                     .fetch_optional(&self.pool)
                     .await?
             }
@@ -611,7 +619,15 @@ impl ProofRequestRepo {
         }
     }
 
-    /// Abandon the currently owned proof job, requeueing it immediately while attempts remain.
+    /// Abandon the currently owned proof job, requeueing it while attempts remain.
+    ///
+    /// A requeued job records the abandoning worker and time. Every other worker
+    /// can claim it immediately, while the abandoning worker must wait out a
+    /// cooldown that doubles with each attempt (see
+    /// [`ClaimProofJob::abandon_cooldown_base_seconds`]), so a worker that keeps
+    /// failing cannot burn the job's attempts ahead of healthy workers. Worker ids
+    /// change on every process start, so this does not hold back a crash-looping
+    /// worker. Once attempts are exhausted the job fails terminally.
     pub async fn abandon_proof_job(&self, req: AbandonProofJob) -> Result<AbandonProofOutcome> {
         let session_id = canonical_session_id(&req.session_id)
             .map_err(|e| sqlx::Error::InvalidArgument(e.to_string()))?;
@@ -676,7 +692,9 @@ impl ProofRequestRepo {
                 lock_id = NULL,
                 lock_expires_at = NULL,
                 claimed_at = NULL,
-                last_heartbeat_at = NULL
+                last_heartbeat_at = NULL,
+                last_failed_worker_id = $5,
+                last_failed_at = NOW()
             WHERE id = $1
             RETURNING {columns}
             "#
@@ -686,6 +704,7 @@ impl ProofRequestRepo {
             .bind(if exhausted { "FAILED" } else { "PENDING" })
             .bind(if exhausted { ProofStatus::Failed } else { ProofStatus::Created })
             .bind(exhausted.then_some(req.error_message.as_str()))
+            .bind(&req.worker_id)
             .fetch_one(&mut *tx)
             .await?;
         let job = row_to_proof_job(&row)?;
@@ -1606,7 +1625,19 @@ const PROOF_JOB_RETURNING_COLUMNS: &str = "id, COALESCE(session_id, id::text) AS
      created_at, updated_at, completed_at, retry_count, \
      job_status, worker_id, lock_id, lock_expires_at, claimed_at, attempt, last_heartbeat_at";
 
+/// Exponent cap for the abandon cooldown doubling in [`claim_query`].
+///
+/// `2^30` seconds exceeds any cooldown cap, so clamping the exponent never changes
+/// the result; it only keeps `power()` far from floating-point overflow when
+/// `attempt` is large.
+const ABANDON_COOLDOWN_MAX_DOUBLINGS: i32 = 30;
+
 /// Build the atomic claim query for a proof type.
+///
+/// Both variants skip a job for the worker that last abandoned it until
+/// `last_failed_at + LEAST(cap, base * 2^(attempt - 1))` has passed. The check
+/// is written so jobs that were never abandoned (`NULL` columns) stay claimable
+/// by every worker, and it applies to `PENDING` and expired-lease jobs alike.
 ///
 /// Capability columns (`tee_kind` for TEE, `zk_vm`/`zk_backend` for ZK) are
 /// hardcoded as literals in each variant rather than interpolated from a value,
@@ -1634,6 +1665,15 @@ fn claim_query(api_proof_type: ApiProofType) -> String {
                       job_status = 'PENDING'
                       OR (job_status = 'CLAIMED' AND lock_expires_at < NOW() AND attempt < $6)
                   )
+                  AND (
+                      last_failed_worker_id IS DISTINCT FROM $1
+                      OR last_failed_at IS NULL
+                      OR last_failed_at <= NOW() - LEAST(
+                          ($8)::double precision,
+                          ($7)::double precision
+                              * power(2::double precision, LEAST(GREATEST(attempt - 1, 0), $9))
+                      ) * INTERVAL '1 second'
+                  )
                 ORDER BY start_block_number ASC, created_at ASC, id ASC
                 FOR UPDATE SKIP LOCKED
                 LIMIT 1
@@ -1660,6 +1700,15 @@ fn claim_query(api_proof_type: ApiProofType) -> String {
                   AND (
                       job_status = 'PENDING'
                       OR (job_status = 'CLAIMED' AND lock_expires_at < NOW() AND attempt < $7)
+                  )
+                  AND (
+                      last_failed_worker_id IS DISTINCT FROM $1
+                      OR last_failed_at IS NULL
+                      OR last_failed_at <= NOW() - LEAST(
+                          ($9)::double precision,
+                          ($8)::double precision
+                              * power(2::double precision, LEAST(GREATEST(attempt - 1, 0), $10))
+                      ) * INTERVAL '1 second'
                   )
                 ORDER BY start_block_number ASC, created_at ASC, id ASC
                 FOR UPDATE SKIP LOCKED

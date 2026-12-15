@@ -15,11 +15,11 @@ use std::{
 
 use alloy_eips::Encodable2718;
 use alloy_genesis::{Genesis, GenesisAccount};
-use alloy_primitives::{Address, B256, U256, address, bytes, hex};
+use alloy_primitives::{Address, B256, U256, address, bytes, hex, keccak256};
 use alloy_rpc_client::RpcClient;
 use base_common_consensus::{Predeploys, TxBaseConstants};
 use base_common_evm::BaseTime;
-use base_common_precompiles::NonceManagerStorage;
+use base_common_precompiles::{NonceManagerStorage, TxContextStorage};
 use base_execution_base_tx_rpc_node::TxBaseRpcExtension;
 use base_execution_chainspec::BaseChainSpec;
 use base_node_runner::{
@@ -444,6 +444,42 @@ async fn eth_call_for_base_tx_request_returns_the_call_output() -> eyre::Result<
         output,
         alloy_primitives::Bytes::from(U256::from(42u64).to_be_bytes::<32>().to_vec())
     );
+    Ok(())
+}
+
+/// Before any payer has signed, an open payer is priced as an account with no
+/// prior state: funding the fixed address the simulation once published as the
+/// payer does not lower the estimate for a call that pays the payer.
+#[tokio::test]
+async fn unsigned_open_payer_estimate_ignores_state_at_a_fixed_address() -> eyre::Result<()> {
+    let alice: Address = Account::Alice.address();
+    let payer_pay = address!("0x00000000000000000000000000000000000000fc");
+    // PUSH4 getTransactionPayer() PUSH1 0xe0 SHL PUSH1 0 MSTORE, then
+    // CALL(gas, TxContext, 0, 0, 4, 0, 32) POP to load the payer at memory[0],
+    // then CALL(gas, payer, CALLVALUE, 0, 0, 0, 0) STOP. A value call to an
+    // empty account costs more than one to an existing account.
+    let mut code = vec![0x63];
+    code.extend_from_slice(&keccak256("getTransactionPayer()")[..4]);
+    code.extend_from_slice(&[0x60, 0xe0, 0x1b, 0x60, 0x00, 0x52]);
+    code.extend_from_slice(&[0x60, 0x20, 0x60, 0x00, 0x60, 0x04, 0x60, 0x00, 0x60, 0x00, 0x73]);
+    code.extend_from_slice(TxContextStorage::ADDRESS.as_slice());
+    code.extend_from_slice(&[0x5a, 0xf1, 0x50]);
+    code.extend_from_slice(&[0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x34, 0x60, 0x00]);
+    code.extend_from_slice(&[0x51, 0x5a, 0xf1, 0x00]);
+    let (_harness, client) = setup_with(genesis_with_code(payer_pay, code.into())).await?;
+    let request = json!({
+        "from": alice,
+        // The open payer, written as one zero byte.
+        "payer": "0x00",
+        "calls": [[{ "to": payer_pay, "value": "0x1", "data": "0x" }]],
+    });
+    let fixed = address!("0x0000000000000000000000000000000000008130");
+    let funded = json!({ (fixed.to_string()): { "balance": "0x1" } });
+
+    let gas: U256 = client.request("eth_estimateGas", (&request, "latest")).await?;
+    let with_fixed_funded: U256 =
+        client.request("eth_estimateGas", (&request, "latest", funded)).await?;
+    assert_eq!(with_fixed_funded, gas, "state at a fixed address must not lower the estimate");
     Ok(())
 }
 

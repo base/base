@@ -6,7 +6,7 @@ use base_cli_utils::{LogConfig, RuntimeManager, TraceArgs};
 use base_prover_service::{
     ProverServiceServer, ServerConfig, StatusPoller, WorkerApiConfig, WorkerQueueConfig,
 };
-use base_prover_service_db::{DatabaseConfig, ProofRequestRepo};
+use base_prover_service_db::{ClaimProofJob, DatabaseConfig, ProofRequestRepo};
 use base_prover_service_protocol::{ProverRequesterApiServer, ProverWorkerApiServer};
 use clap::Parser;
 use eyre::eyre;
@@ -108,6 +108,18 @@ struct ServiceArgs {
     )]
     worker_queue_reaper_batch_size: u32,
 
+    /// Base cooldown before the worker that abandoned a job may claim it again;
+    /// doubles with each attempt up to 10 minutes. Other workers can claim the
+    /// job immediately. `0` disables the cooldown.
+    #[arg(
+        long,
+        env = "WORKER_QUEUE_ABANDON_COOLDOWN_BASE_SECONDS",
+        default_value_t = WorkerQueueConfig::DEFAULT_ABANDON_COOLDOWN_BASE_SECONDS,
+        value_parser = clap::value_parser!(u32)
+            .range(0..=i64::from(ClaimProofJob::MAX_ABANDON_COOLDOWN_SECONDS))
+    )]
+    worker_queue_abandon_cooldown_base_seconds: u32,
+
     #[arg(long = "rpc-listen-addr", env = "RPC_LISTEN_ADDR", default_value = "0.0.0.0:9000")]
     requester_rpc_listen_addr: SocketAddr,
 
@@ -167,6 +179,7 @@ impl ServiceArgs {
             worker_queue: WorkerQueueConfig {
                 reclaim_attempts: self.worker_queue_reclaim_attempts,
                 reaper_batch_size: self.worker_queue_reaper_batch_size,
+                abandon_cooldown_base_seconds: self.worker_queue_abandon_cooldown_base_seconds,
             },
         };
 
@@ -267,15 +280,14 @@ impl ServiceArgs {
 
 #[cfg(test)]
 mod tests {
-    use clap::Parser;
+    use super::*;
 
-    use super::ServiceArgs;
+    fn parse(args: &[&str]) -> Result<ServiceArgs, clap::Error> {
+        ServiceArgs::try_parse_from(std::iter::once("prover-service").chain(args.iter().copied()))
+    }
 
-    fn parse(flags: &[&str]) -> ServiceArgs {
-        ServiceArgs::try_parse_from(
-            std::iter::once("base-prover-service").chain(flags.iter().copied()),
-        )
-        .expect("flags should parse")
+    fn parse_valid(args: &[&str]) -> ServiceArgs {
+        parse(args).expect("flags should parse")
     }
 
     fn validation_error(args: &ServiceArgs) -> String {
@@ -284,12 +296,12 @@ mod tests {
 
     #[test]
     fn validate_config_accepts_defaults() {
-        parse(&[]).validate_config().expect("default flags should be valid");
+        parse_valid(&[]).validate_config().expect("default flags should be valid");
     }
 
     #[test]
     fn validate_config_accepts_equal_bounds() {
-        let args = parse(&[
+        let args = parse_valid(&[
             "--worker-default-lock-duration-seconds",
             "600",
             "--worker-max-lock-duration-seconds",
@@ -303,7 +315,7 @@ mod tests {
 
     #[test]
     fn validate_config_rejects_default_lock_above_max_lock() {
-        let args = parse(&[
+        let args = parse_valid(&[
             "--worker-default-lock-duration-seconds",
             "3601",
             "--worker-max-lock-duration-seconds",
@@ -315,18 +327,12 @@ mod tests {
 
     #[test]
     fn parse_rejects_zero_claim_age_flag() {
-        let result = ServiceArgs::try_parse_from([
-            "base-prover-service",
-            "--worker-max-claim-age-seconds",
-            "0",
-        ]);
-
-        assert!(result.is_err());
+        assert!(parse(&["--worker-max-claim-age-seconds", "0"]).is_err());
     }
 
     #[test]
     fn validate_config_rejects_max_lock_above_claim_age() {
-        let args = parse(&[
+        let args = parse_valid(&[
             "--worker-max-lock-duration-seconds",
             "7201",
             "--worker-max-claim-age-seconds",
@@ -337,5 +343,29 @@ mod tests {
             "WORKER_MAX_LOCK_DURATION_SECONDS must be less than or equal to \
                  WORKER_MAX_CLAIM_AGE_SECONDS"
         ));
+    }
+
+    #[test]
+    fn abandon_cooldown_base_defaults_to_thirty_seconds() {
+        let args = parse(&[]).expect("defaults should parse");
+        assert_eq!(args.worker_queue_abandon_cooldown_base_seconds, 30);
+    }
+
+    #[test]
+    fn abandon_cooldown_base_accepts_zero_and_cap() {
+        let args = parse(&["--worker-queue-abandon-cooldown-base-seconds", "0"])
+            .expect("zero disables the cooldown");
+        assert_eq!(args.worker_queue_abandon_cooldown_base_seconds, 0);
+
+        let cap = ClaimProofJob::MAX_ABANDON_COOLDOWN_SECONDS;
+        let args = parse(&["--worker-queue-abandon-cooldown-base-seconds", &cap.to_string()])
+            .expect("the cap is a valid base");
+        assert_eq!(args.worker_queue_abandon_cooldown_base_seconds, cap);
+    }
+
+    #[test]
+    fn abandon_cooldown_base_rejects_values_above_cap() {
+        let above_cap = (ClaimProofJob::MAX_ABANDON_COOLDOWN_SECONDS + 1).to_string();
+        assert!(parse(&["--worker-queue-abandon-cooldown-base-seconds", &above_cap]).is_err());
     }
 }

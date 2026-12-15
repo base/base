@@ -47,6 +47,12 @@ const SHORT_MAX_CLAIM_AGE_SECONDS: u32 = 3600;
 /// Lease requested by heartbeats in the claim-age tests (5 minutes).
 const CLAIM_AGE_TEST_LOCK_SECONDS: u32 = 300;
 
+/// Abandon cooldown base used by test claims; matches the prover service default.
+const TEST_ABANDON_COOLDOWN_BASE_SECONDS: u32 = 30;
+
+/// Reclaim budget for abandon-cooldown tests, large enough that abandons requeue.
+const COOLDOWN_TEST_MAX_ATTEMPTS: u32 = 5;
+
 /// Connect to the test database using `DATABASE_URL` env var.
 async fn test_pool() -> PgPool {
     let url = std::env::var("DATABASE_URL")
@@ -1028,6 +1034,7 @@ fn claim_job(
         },
         lock_duration_seconds: 3600,
         max_attempts,
+        abandon_cooldown_base_seconds: TEST_ABANDON_COOLDOWN_BASE_SECONDS,
     }
 }
 
@@ -2259,4 +2266,300 @@ async fn test_record_worker_proof_session_rejects_not_claimed_and_terminal() {
         .await
         .unwrap();
     assert!(matches!(not_claimed, RecordSessionOutcome::NotClaimed));
+}
+
+// ============================================================
+// Abandon cooldown tests (`abandon_proof_job` + `claim_next_proof_job`)
+// ============================================================
+
+/// A worker id unique to one test run, so leftover rows never collide.
+fn unique_worker(prefix: &str) -> String {
+    format!("{prefix}-{}", Uuid::new_v4())
+}
+
+/// Claim the next job with `claim`, then abandon it as the same worker and
+/// return the requeued job.
+async fn claim_and_abandon(repo: &ProofRequestRepo, claim: ClaimProofJob) -> ProofJob {
+    let worker_id = claim.worker_id.clone();
+    let job =
+        repo.claim_next_proof_job(claim).await.unwrap().expect("a pending job should be claimed");
+    let outcome = repo
+        .abandon_proof_job(AbandonProofJob {
+            session_id: job.session_id.clone(),
+            lock_id: job.lock_id.expect("claimed job has a lock"),
+            worker_id,
+            error_message: "generation failed".to_owned(),
+            max_attempts: COOLDOWN_TEST_MAX_ATTEMPTS,
+        })
+        .await
+        .unwrap();
+    let AbandonProofOutcome::Requeued(job) = outcome else {
+        panic!("abandon with attempts left should requeue the job");
+    };
+    job
+}
+
+/// Put a job back in `PENDING` with `attempt`, last abandoned by `worker_id`
+/// `seconds_ago` seconds before now.
+async fn set_abandoned_state(
+    pool: &PgPool,
+    id: Uuid,
+    worker_id: &str,
+    attempt: i32,
+    seconds_ago: i64,
+) {
+    sqlx::query(
+        r#"
+        UPDATE proof_requests
+        SET job_status = 'PENDING',
+            status = 'CREATED',
+            worker_id = NULL,
+            lock_id = NULL,
+            lock_expires_at = NULL,
+            claimed_at = NULL,
+            last_heartbeat_at = NULL,
+            attempt = $2,
+            last_failed_worker_id = $3,
+            last_failed_at = NOW() - ($4)::double precision * INTERVAL '1 second'
+        WHERE id = $1
+        "#,
+    )
+    .bind(id)
+    .bind(attempt)
+    .bind(worker_id)
+    .bind(seconds_ago)
+    .execute(pool)
+    .await
+    .expect("setting abandoned state should succeed");
+}
+
+/// Move a job's `last_failed_at` back by `seconds`, as if that time had passed.
+async fn age_last_failure(pool: &PgPool, id: Uuid, seconds: i64) {
+    sqlx::query(
+        "UPDATE proof_requests \
+         SET last_failed_at = last_failed_at - ($2)::double precision * INTERVAL '1 second' \
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(seconds)
+    .execute(pool)
+    .await
+    .expect("aging last failure should succeed");
+}
+
+#[tokio::test]
+#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+async fn test_abandon_cooldown_skips_abandoning_worker_for_tee_job() {
+    let pool = test_pool().await;
+    let repo = test_repo(pool.clone());
+    let worker_a = unique_worker("tee-cooldown-a");
+    let worker_b = unique_worker("tee-cooldown-b");
+
+    drain_claimable_tee_jobs(&repo).await;
+    let id = repo.create(tee_request()).await.unwrap();
+    let requeued = claim_and_abandon(&repo, tee_claim(&worker_a, COOLDOWN_TEST_MAX_ATTEMPTS)).await;
+    assert_eq!(requeued.id, id);
+    assert_eq!(requeued.job_status, ProofJobStatus::Pending);
+
+    let (last_failed_worker_id, has_last_failed_at): (Option<String>, bool) = sqlx::query_as(
+        "SELECT last_failed_worker_id, last_failed_at IS NOT NULL FROM proof_requests WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(last_failed_worker_id.as_deref(), Some(worker_a.as_str()));
+    assert!(has_last_failed_at);
+
+    assert!(
+        repo.claim_next_proof_job(tee_claim(&worker_a, COOLDOWN_TEST_MAX_ATTEMPTS))
+            .await
+            .unwrap()
+            .is_none(),
+        "the abandoning worker must not re-claim the job during its cooldown"
+    );
+    let reclaimed = repo
+        .claim_next_proof_job(tee_claim(&worker_b, COOLDOWN_TEST_MAX_ATTEMPTS))
+        .await
+        .unwrap()
+        .expect("another worker should claim the abandoned job immediately");
+    assert_eq!(reclaimed.id, id);
+    assert_eq!(reclaimed.attempt, 2);
+}
+
+#[tokio::test]
+#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+async fn test_abandon_cooldown_skips_abandoning_worker_for_zk_job() {
+    let pool = test_pool().await;
+    let repo = test_repo(pool);
+    let worker_a = unique_worker("zk-cooldown-a");
+    let worker_b = unique_worker("zk-cooldown-b");
+
+    drain_claimable_compressed_jobs(&repo).await;
+    let id = repo.create(compressed_request()).await.unwrap();
+    let requeued =
+        claim_and_abandon(&repo, compressed_claim(&worker_a, COOLDOWN_TEST_MAX_ATTEMPTS)).await;
+    assert_eq!(requeued.id, id);
+
+    assert!(
+        repo.claim_next_proof_job(compressed_claim(&worker_a, COOLDOWN_TEST_MAX_ATTEMPTS))
+            .await
+            .unwrap()
+            .is_none(),
+        "the abandoning worker must not re-claim the job during its cooldown"
+    );
+    let reclaimed = repo
+        .claim_next_proof_job(compressed_claim(&worker_b, COOLDOWN_TEST_MAX_ATTEMPTS))
+        .await
+        .unwrap()
+        .expect("another worker should claim the abandoned job immediately");
+    assert_eq!(reclaimed.id, id);
+}
+
+#[tokio::test]
+#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+async fn test_abandon_cooldown_lets_same_worker_reclaim_after_it_elapses() {
+    let pool = test_pool().await;
+    let repo = test_repo(pool.clone());
+    let worker_a = unique_worker("tee-cooldown-elapsed");
+
+    drain_claimable_tee_jobs(&repo).await;
+    let id = repo.create(tee_request()).await.unwrap();
+    claim_and_abandon(&repo, tee_claim(&worker_a, COOLDOWN_TEST_MAX_ATTEMPTS)).await;
+    assert!(
+        repo.claim_next_proof_job(tee_claim(&worker_a, COOLDOWN_TEST_MAX_ATTEMPTS))
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // attempt = 1, so the cooldown is exactly the base.
+    age_last_failure(&pool, id, i64::from(TEST_ABANDON_COOLDOWN_BASE_SECONDS) + 1).await;
+    let reclaimed = repo
+        .claim_next_proof_job(tee_claim(&worker_a, COOLDOWN_TEST_MAX_ATTEMPTS))
+        .await
+        .unwrap()
+        .expect("the abandoning worker should re-claim the job once the cooldown elapsed");
+    assert_eq!(reclaimed.id, id);
+    assert_eq!(reclaimed.attempt, 2);
+}
+
+#[tokio::test]
+#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+async fn test_abandon_cooldown_doubles_with_attempt_and_is_capped() {
+    let pool = test_pool().await;
+    let repo = test_repo(pool.clone());
+    let worker_a = unique_worker("zk-cooldown-growth");
+    let base = i64::from(TEST_ABANDON_COOLDOWN_BASE_SECONDS);
+    let cap = i64::from(ClaimProofJob::MAX_ABANDON_COOLDOWN_SECONDS);
+    // Margin either side of each cooldown boundary, in seconds.
+    let margin = 5;
+
+    drain_claimable_compressed_jobs(&repo).await;
+    let id = repo.create(compressed_request()).await.unwrap();
+
+    // (attempt, expected cooldown in seconds). The last two exceed the cap. The
+    // largest attempt checks the cooldown does not overflow; it stays one below
+    // `i32::MAX` because a successful claim increments `attempt`.
+    let cases = [(1, base), (2, base * 2), (3, base * 4), (6, cap), (i32::MAX - 1, cap)];
+    for (attempt, cooldown) in cases {
+        set_abandoned_state(&pool, id, &worker_a, attempt, cooldown - margin).await;
+        assert!(
+            repo.claim_next_proof_job(compressed_claim(&worker_a, u32::MAX))
+                .await
+                .unwrap()
+                .is_none(),
+            "attempt {attempt}: job must stay hidden before {cooldown}s"
+        );
+
+        set_abandoned_state(&pool, id, &worker_a, attempt, cooldown + margin).await;
+        let reclaimed = repo
+            .claim_next_proof_job(compressed_claim(&worker_a, u32::MAX))
+            .await
+            .unwrap()
+            .unwrap_or_else(|| {
+                panic!("attempt {attempt}: job must be claimable after {cooldown}s")
+            });
+        assert_eq!(reclaimed.id, id);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+async fn test_abandon_cooldown_zero_base_disables_cooldown() {
+    let pool = test_pool().await;
+    let repo = test_repo(pool);
+    let worker_a = unique_worker("tee-cooldown-disabled");
+
+    drain_claimable_tee_jobs(&repo).await;
+    let id = repo.create(tee_request()).await.unwrap();
+    let disabled = |worker_id: &str| ClaimProofJob {
+        abandon_cooldown_base_seconds: 0,
+        ..tee_claim(worker_id, COOLDOWN_TEST_MAX_ATTEMPTS)
+    };
+    claim_and_abandon(&repo, disabled(&worker_a)).await;
+
+    let reclaimed = repo
+        .claim_next_proof_job(disabled(&worker_a))
+        .await
+        .unwrap()
+        .expect("with a zero base the abandoning worker re-claims immediately");
+    assert_eq!(reclaimed.id, id);
+}
+
+#[tokio::test]
+#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+async fn test_abandon_cooldown_hands_abandoning_worker_the_next_job() {
+    let pool = test_pool().await;
+    let repo = test_repo(pool);
+    let worker_a = unique_worker("zk-cooldown-next");
+
+    drain_claimable_compressed_jobs(&repo).await;
+    let abandoned_id = repo.create(compressed_request_at(100)).await.unwrap();
+    claim_and_abandon(&repo, compressed_claim(&worker_a, COOLDOWN_TEST_MAX_ATTEMPTS)).await;
+    let fresh_id = repo.create(compressed_request_at(200)).await.unwrap();
+
+    // The never-abandoned job is claimable by the same worker even though the
+    // lower-block abandoned job is ahead of it in claim order.
+    let next = repo
+        .claim_next_proof_job(compressed_claim(&worker_a, COOLDOWN_TEST_MAX_ATTEMPTS))
+        .await
+        .unwrap()
+        .expect("the worker should get the next eligible job");
+    assert_eq!(next.id, fresh_id);
+    assert_ne!(next.id, abandoned_id);
+}
+
+#[tokio::test]
+#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+async fn test_abandon_cooldown_applies_to_expired_lease_reclaim() {
+    let pool = test_pool().await;
+    let repo = test_repo(pool.clone());
+    let worker_a = unique_worker("tee-cooldown-lease-a");
+    let worker_b = unique_worker("tee-cooldown-lease-b");
+    let worker_c = unique_worker("tee-cooldown-lease-c");
+
+    drain_claimable_tee_jobs(&repo).await;
+    let id = repo.create(tee_request()).await.unwrap();
+    claim_and_abandon(&repo, tee_claim(&worker_a, COOLDOWN_TEST_MAX_ATTEMPTS)).await;
+    repo.claim_next_proof_job(tee_claim(&worker_b, COOLDOWN_TEST_MAX_ATTEMPTS))
+        .await
+        .unwrap()
+        .expect("another worker should claim the abandoned job");
+    expire_lock(&pool, id).await;
+
+    assert!(
+        repo.claim_next_proof_job(tee_claim(&worker_a, COOLDOWN_TEST_MAX_ATTEMPTS))
+            .await
+            .unwrap()
+            .is_none(),
+        "the abandoning worker must not take over an expired lease during its cooldown"
+    );
+    let reclaimed = repo
+        .claim_next_proof_job(tee_claim(&worker_c, COOLDOWN_TEST_MAX_ATTEMPTS))
+        .await
+        .unwrap()
+        .expect("another worker should reclaim the expired lease");
+    assert_eq!(reclaimed.id, id);
+    assert_eq!(reclaimed.attempt, 3);
 }

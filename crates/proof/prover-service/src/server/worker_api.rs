@@ -95,6 +95,7 @@ impl ProverServiceServer {
                 request.lock_duration_seconds,
             ),
             max_attempts: self.config.worker_queue.reclaim_attempts,
+            abandon_cooldown_base_seconds: self.config.worker_queue.abandon_cooldown_base_seconds,
         };
 
         let job = self

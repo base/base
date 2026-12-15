@@ -19,7 +19,7 @@ use alloy_primitives::{
 };
 
 use crate::{
-    InflightCounters, InvalidationIndex, InvalidationKey, PayerBook, UnixMillis, WatchSet,
+    FeeCaps, InflightCounters, InvalidationIndex, InvalidationKey, PayerBook, UnixMillis, WatchSet,
 };
 
 /// Default cap on inflight payments per count-limited payer account.
@@ -98,8 +98,8 @@ pub struct Admission {
     pub payer_balance: U256,
     /// The maximum cost this transaction can charge the payer.
     pub max_cost: U256,
-    /// Effective-tip priority used for balance-bounded eviction ordering.
-    pub priority: u128,
+    /// Declared fee caps that rank the transaction for balance-bounded eviction.
+    pub fee_caps: FeeCaps,
     /// The invalidation surfaces this transaction depends on.
     pub watch_set: WatchSet,
 }
@@ -228,7 +228,7 @@ impl MempoolGuard {
                 .payer_books
                 .entry(admission.payer)
                 .or_insert_with(|| PayerBook::new(admission.payer_balance));
-            !book.try_reserve(admission.hash, admission.max_cost, admission.priority)
+            !book.try_reserve(admission.hash, admission.max_cost, admission.fee_caps)
         } {
             self.payment_counts.decrement(admission.payer);
             // A freshly created, now-empty payer book is pruned to avoid leaking
@@ -297,7 +297,7 @@ impl MempoolGuard {
             self.payer_books
                 .entry(admission.payer)
                 .or_insert_with(|| PayerBook::new(admission.payer_balance))
-                .try_reserve(admission.hash, admission.max_cost, admission.priority)
+                .try_reserve(admission.hash, admission.max_cost, admission.fee_caps)
         };
         // An allowlisted payer whose reservation didn't fit leaves a freshly
         // created, still-empty book behind — prune it so a payer that never
@@ -424,18 +424,24 @@ impl MempoolGuard {
 
     /// Re-evaluates a payer's balance against its sponsored transactions.
     ///
-    /// * Balance-bounded (allowlisted) payers evict from the low-priority end until
-    ///   `reserved ≤ balance` (an aggregate set constraint).
+    /// * Balance-bounded (allowlisted) payers evict in ascending effective tip
+    ///   at `base_fee` until `reserved ≤ balance` (an aggregate set
+    ///   constraint); see [`PayerBook::set_balance`].
     /// * Other payers (and self-paying senders) drop any individual
     ///   transaction whose max cost now exceeds the balance (per-transaction
     ///   threshold), matching standard EIP-1559 semantics.
     ///
     /// Returns the dropped hashes.
-    pub fn on_balance_changed(&mut self, account: Address, new_balance: U256) -> Vec<TxHash> {
+    pub fn on_balance_changed(
+        &mut self,
+        account: Address,
+        new_balance: U256,
+        base_fee: u64,
+    ) -> Vec<TxHash> {
         let mut dropped = Vec::new();
 
         if let Some(book) = self.payer_books.get_mut(&account) {
-            dropped.extend(book.set_balance(new_balance));
+            dropped.extend(book.set_balance(new_balance, base_fee));
         }
 
         // Per-transaction threshold for unbooked payers/self-pay. Collect
@@ -501,7 +507,7 @@ mod tests {
             payer_allowlisted: false,
             payer_balance: U256::from(1_000_000u64),
             max_cost: U256::from(max_cost),
-            priority: 1,
+            fee_caps: FeeCaps::default(),
             watch_set: WatchSet::new(),
         }
     }
@@ -563,7 +569,7 @@ mod tests {
         assert_eq!(guard.len(), 20);
 
         // A balance drop evicts from the book.
-        assert!(!guard.on_balance_changed(payer, U256::from(500u64)).is_empty());
+        assert!(!guard.on_balance_changed(payer, U256::from(500u64), 0).is_empty());
         for hash in guard.tracked_hashes() {
             assert!(guard.release(&hash));
         }
@@ -674,9 +680,9 @@ mod tests {
         assert!(guard.try_admit(adm).is_ok());
 
         // Balance still covers it: kept.
-        assert!(guard.on_balance_changed(account, U256::from(500u64)).is_empty());
+        assert!(guard.on_balance_changed(account, U256::from(500u64), 0).is_empty());
         // Balance drops below cost: dropped.
-        let dropped = guard.on_balance_changed(account, U256::from(499u64));
+        let dropped = guard.on_balance_changed(account, U256::from(499u64), 0);
         assert_eq!(dropped, vec![hash(1)]);
         assert!(guard.is_empty());
     }
@@ -693,7 +699,7 @@ mod tests {
         };
 
         assert!(guard.try_admit(admission).is_ok());
-        guard.on_balance_changed(watched, U256::from(499u64));
+        guard.on_balance_changed(watched, U256::from(499u64), 0);
     }
 
     #[test]
@@ -815,7 +821,7 @@ mod tests {
         guard.insert_forced(make(2, 70));
         assert!(guard.contains(&hash(2)));
         // A balance drop below the reservation still evicts it (book-tracked).
-        let dropped = guard.on_balance_changed(payer, U256::from(50u64));
+        let dropped = guard.on_balance_changed(payer, U256::from(50u64), 0);
         assert_eq!(dropped, vec![hash(2)]);
         assert!(guard.is_empty());
     }
@@ -848,7 +854,7 @@ mod tests {
         assert_eq!(guard.try_admit(make(4, 10)), Err(LimitRejection::PaymentLimit));
 
         // The fallback record is evictable by the per-transaction threshold.
-        let dropped = guard.on_balance_changed(payer, U256::from(100u64));
+        let dropped = guard.on_balance_changed(payer, U256::from(100u64), 0);
         assert_eq!(dropped, vec![hash(2)]);
         guard.try_admit(make(5, 10)).unwrap();
     }
@@ -870,12 +876,15 @@ mod tests {
         let mut guard = MempoolGuard::new(GuardLimits::default());
         let payer = addr(9);
 
-        let make = |h: u8, cost: u64, priority: u128| Admission {
+        let make = |h: u8, cost: u64, priority_fee: u128| Admission {
             payer,
             payer_allowlisted: true,
             payer_balance: U256::from(1_000u64),
             max_cost: U256::from(cost),
-            priority,
+            fee_caps: FeeCaps {
+                max_fee_per_gas: priority_fee,
+                max_priority_fee_per_gas: priority_fee,
+            },
             watch_set: WatchSet::new().watch(InvalidationKey::Balance(payer)),
             ..self_pay(h, addr(h + 1), cost)
         };
@@ -886,7 +895,7 @@ mod tests {
 
         // Balance drops to 500: must shed until reserved ≤ 500, evicting the two
         // lowest-priority txs (prio 5 then 10).
-        let mut dropped = guard.on_balance_changed(payer, U256::from(500u64));
+        let mut dropped = guard.on_balance_changed(payer, U256::from(500u64), 0);
         dropped.sort();
         assert_eq!(dropped, vec![hash(1), hash(3)]);
         assert!(guard.contains(&hash(2)));
