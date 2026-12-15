@@ -142,7 +142,7 @@ impl ConnectionGater {
     pub fn ip_from_addr(addr: &Multiaddr) -> Option<IpAddr> {
         addr.iter().find_map(|component| match component {
             libp2p::multiaddr::Protocol::Ip4(ip) => Some(IpAddr::V4(ip)),
-            libp2p::multiaddr::Protocol::Ip6(ip) => Some(IpAddr::V6(ip)),
+            libp2p::multiaddr::Protocol::Ip6(ip) => Some(ip.to_canonical()),
             _ => None,
         })
     }
@@ -200,6 +200,17 @@ impl ConnectionGater {
         )
     }
 
+    /// Convert only prefixes wholly within the IPv4-mapped range (`::ffff:0:0/96`).
+    pub fn canonical_subnet(subnet: IpNet) -> IpNet {
+        if let IpNet::V6(net) = subnet
+            && net.prefix_len() >= 96
+            && let Some(ip) = net.addr().to_ipv4_mapped()
+        {
+            return IpNet::new_assert(ip.into(), net.prefix_len() - 96);
+        }
+        subnet
+    }
+
     /// Checks if a given [`IpAddr`] is within any of the `blocked_subnets`.
     pub fn check_ip_in_blocked_subnets(&self, ip_addr: &IpAddr) -> bool {
         self.blocked_subnets.iter().any(|subnet| subnet.contains(ip_addr))
@@ -211,7 +222,7 @@ impl ConnectionGater {
     /// unresolved DNS addresses based on the connection direction.
     pub fn blocklist_ip_from_addr(addr: &Multiaddr) -> Result<Option<IpAddr>, ConnectionError> {
         match Self::try_resolve_dns(addr) {
-            Some(Ok(ip)) => Ok(Some(ip)),
+            Some(Ok(ip)) => Ok(Some(ip.to_canonical())),
             Some(Err(())) => Ok(None),
             None => Self::ip_from_addr(addr)
                 .map(Some)
@@ -413,11 +424,13 @@ impl ConnectionGate for ConnectionGater {
     }
 
     fn block_addr(&mut self, ip: IpAddr) {
+        let ip = ip.to_canonical();
         self.blocked_addrs.insert(ip);
         debug!(target: "gossip", ?ip, "Blocked ip address");
     }
 
     fn unblock_addr(&mut self, ip: IpAddr) {
+        let ip = ip.to_canonical();
         self.blocked_addrs.remove(&ip);
         debug!(target: "gossip", ?ip, "Unblocked ip address");
     }
@@ -427,11 +440,13 @@ impl ConnectionGate for ConnectionGater {
     }
 
     fn block_subnet(&mut self, subnet: IpNet) {
+        let subnet = Self::canonical_subnet(subnet);
         self.blocked_subnets.insert(subnet);
         debug!(target: "gossip", ?subnet, "Blocked subnet");
     }
 
     fn unblock_subnet(&mut self, subnet: IpNet) {
+        let subnet = Self::canonical_subnet(subnet);
         self.blocked_subnets.remove(&subnet);
         debug!(target: "gossip", ?subnet, "Unblocked subnet");
     }
@@ -634,6 +649,27 @@ mod tests {
 
         let result = gater.can_connect_inbound(&peer_id, &addr);
         assert!(matches!(result, Err(ConnectionError::PeerBlocked { .. })));
+    }
+
+    #[test]
+    fn inbound_mapped_ipv4_matches_address_and_subnet_blocks() {
+        let mut gater = ConnectionGater::default();
+        let peer = PeerId::random();
+        let mapped = "/ip6/::ffff:192.0.2.7/tcp/9003".parse().unwrap();
+        let ip = "192.0.2.7".parse().unwrap();
+        gater.block_addr(ip);
+        assert!(matches!(
+            gater.can_connect_inbound(&peer, &mapped),
+            Err(ConnectionError::AddressBlocked { .. })
+        ));
+        gater.unblock_addr("::ffff:192.0.2.7".parse().unwrap());
+        gater.block_subnet("192.0.2.0/24".parse().unwrap());
+        assert!(matches!(
+            gater.can_connect_inbound(&peer, &mapped),
+            Err(ConnectionError::SubnetBlocked { .. })
+        ));
+        gater.unblock_subnet("::ffff:192.0.2.0/120".parse().unwrap());
+        assert!(gater.can_connect_inbound(&peer, &mapped).is_ok());
     }
 
     #[test]

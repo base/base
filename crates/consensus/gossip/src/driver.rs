@@ -2,6 +2,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    net::IpAddr,
     num::NonZeroUsize,
     sync::Arc,
     time::{Duration, Instant, SystemTime},
@@ -14,11 +15,12 @@ use base_consensus_peers::{EnrValidation, PeerMonitoring, PeerUtils};
 use derive_more::Debug;
 use discv5::Enr;
 use futures::stream::StreamExt;
+use ipnet::IpNet;
 use libp2p::{
     Multiaddr, PeerId, Swarm, TransportError,
     gossipsub::{IdentTopic, MessageId},
     swarm::{
-        SwarmEvent,
+        ConnectionId, SwarmEvent,
         dial_opts::{DialOpts, PeerCondition},
     },
 };
@@ -71,6 +73,8 @@ pub struct GossipDriver<G: ConnectionGate> {
     pub peer_monitoring: Option<PeerMonitoring>,
     /// Tracks connection start time for peers
     pub peer_connection_start: HashMap<PeerId, Instant>,
+    /// Remote transport IP per connection, independent of peer-advertised listen addresses.
+    pub connection_ips: HashMap<ConnectionId, IpAddr>,
     /// The connection gate.
     pub connection_gate: G,
     /// The configured libp2p connection limits enforced by the swarm.
@@ -129,6 +133,7 @@ where
             peerstore: LruCache::new(config.max_identify_peerstore_peers),
             peer_monitoring: config.peer_monitoring,
             peer_connection_start: Default::default(),
+            connection_ips: HashMap::new(),
             connection_gate: gate,
             connection_limits_config: config.connection_limits_config,
             ping: Arc::new(Mutex::new(Default::default())),
@@ -559,6 +564,16 @@ where
         None
     }
 
+    /// Close only the connections whose remote endpoint falls within the blocked range.
+    pub fn disconnect_subnet(&mut self, subnet: IpNet) {
+        let subnet = ConnectionGater::canonical_subnet(subnet);
+        for (&id, ip) in &self.connection_ips {
+            if subnet.contains(ip) {
+                self.swarm.close_connection(id);
+            }
+        }
+    }
+
     /// Handles the [`SwarmEvent<Event>`].
     pub fn handle_event(&mut self, event: SwarmEvent<Event>) -> Option<NetworkPayloadEnvelope> {
         match event {
@@ -568,16 +583,19 @@ where
             SwarmEvent::ConnectionEstablished { peer_id, connection_id, endpoint, .. } => {
                 self.connection_gate.remove_dial(&peer_id);
 
-                if endpoint.is_listener() {
-                    let addr = endpoint.get_remote_address();
-                    if let Err(error) = self.connection_gate.can_connect_inbound(&peer_id, addr) {
-                        debug!(target: "gossip", peer_id = %peer_id, addr = %addr, error = ?error, "Closing blocked inbound connection");
-                        self.swarm.close_connection(connection_id);
-                        Metrics::gossipsub_connection("blocked_inbound").increment(1.0);
-                        return None;
-                    }
+                let addr = endpoint.get_remote_address();
+                if endpoint.is_listener()
+                    && let Err(error) = self.connection_gate.can_connect_inbound(&peer_id, addr)
+                {
+                    debug!(target: "gossip", peer_id = %peer_id, addr = %addr, error = ?error, "Closing blocked inbound connection");
+                    self.swarm.close_connection(connection_id);
+                    Metrics::gossipsub_connection("blocked_inbound").increment(1.0);
+                    return None;
                 }
 
+                if let Some(ip) = ConnectionGater::ip_from_addr(addr) {
+                    self.connection_ips.insert(connection_id, ip);
+                }
                 let peer_count = self.swarm.connected_peers().count();
                 debug!(target: "gossip", peer_id = %peer_id, peer_count, "Connection established");
                 Metrics::gossipsub_connection("connected").increment(1.0);
@@ -599,7 +617,8 @@ where
                 debug!(target: "gossip", error = ?error, "Incoming connection error");
                 Metrics::gossipsub_connection("incoming_error").increment(1.0);
             }
-            SwarmEvent::ConnectionClosed { peer_id, cause, .. } => {
+            SwarmEvent::ConnectionClosed { peer_id, connection_id, cause, .. } => {
+                self.connection_ips.remove(&connection_id);
                 let peer_count = self.swarm.connected_peers().count();
                 debug!(target: "gossip", ?peer_id, ?cause, peer_count, "Connection closed");
                 Metrics::gossipsub_connection("closed").increment(1.0);
@@ -663,6 +682,7 @@ mod tests {
     use alloy_rpc_types_engine::{ExecutionPayloadV2, ExecutionPayloadV3};
     use base_common_genesis::UpgradeConfig;
     use base_common_rpc_types_engine::{BaseExecutionPayload, BaseExecutionPayloadV4, PayloadHash};
+    use base_consensus_disc::Discv5Handler;
     use libp2p::{
         gossipsub::{Message, MessageAcceptance},
         multiaddr::Protocol,
@@ -671,6 +691,7 @@ mod tests {
     use metrics_exporter_prometheus::PrometheusBuilder;
 
     use super::*;
+    use crate::P2pRpcRequest;
 
     /// A real TCP gossip pair. The second peer retains its original subscriptions
     /// to model a node that has not implemented topic retirement yet.
@@ -909,6 +930,50 @@ mod tests {
                 event = b.next() => { b.handle_event(event.expect("swarm remains open")); }
             }
         }
+    }
+
+    #[rstest::rstest]
+    #[case::peer(|id| P2pRpcRequest::BlockPeer { id }, true)]
+    #[case::address(|_| P2pRpcRequest::BlockAddr { address: "::ffff:127.0.0.1".parse().unwrap() }, true)]
+    #[case::subnet(|_| P2pRpcRequest::BlockSubnet { address: "127.0.0.0/24".parse().unwrap() }, false)]
+    #[tokio::test]
+    async fn rpc_block_disconnects_existing_connection(
+        #[case] request: fn(PeerId) -> P2pRpcRequest,
+        #[case] inbound: bool,
+    ) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut local = test_driver();
+            let mut remote = test_driver();
+            let local_id = *local.local_peer_id();
+            let remote_id = *remote.local_peer_id();
+            if inbound {
+                remote.dial_multiaddr(local.start().await.unwrap().with(Protocol::P2p(local_id)));
+            } else {
+                local.dial_multiaddr(remote.start().await.unwrap().with(Protocol::P2p(remote_id)));
+            }
+            drive_until(&mut local, &mut remote, |a, b| {
+                a.swarm.is_connected(&remote_id) && b.swarm.is_connected(&local_id)
+            })
+            .await;
+
+            let disc =
+                Discv5Handler::new(Chain::base_mainnet().id(), tokio::sync::mpsc::channel(1).0);
+            P2pRpcRequest::BlockPeer { id: PeerId::random() }.handle(&mut local, &disc);
+            P2pRpcRequest::BlockAddr { address: "127.0.0.2".parse().unwrap() }
+                .handle(&mut local, &disc);
+            P2pRpcRequest::BlockSubnet { address: "127.0.1.0/24".parse().unwrap() }
+                .handle(&mut local, &disc);
+            drive_for(&mut local, &mut remote, Duration::from_millis(100)).await;
+            assert!(local.swarm.is_connected(&remote_id));
+
+            request(remote_id).handle(&mut local, &disc);
+            drive_until(&mut local, &mut remote, |a, b| {
+                !a.swarm.is_connected(&remote_id) && !b.swarm.is_connected(&local_id)
+            })
+            .await;
+        })
+        .await
+        .expect("RPC block must close the live connection");
     }
 
     #[tokio::test]
