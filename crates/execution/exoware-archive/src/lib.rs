@@ -66,5 +66,11 @@ pub use exporter::ExowareExporter;
 mod audit;
 pub use audit::{AuditCell, AuditFinding, AuditPass, AuditReport, SegmentAuditor};
 
+mod cache;
+pub use cache::{
+    CACHE_ENTRY_OVERHEAD, CacheEntries, CacheEntry, CacheKey, ChangeRow, ChangesetWindow,
+    ExecutionState, KeyPostings, ReadCache, ReadMemo,
+};
+
 #[cfg(test)]
 pub mod test_utils;
