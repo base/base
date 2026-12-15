@@ -82,6 +82,7 @@ impl BaseNodeExtension for BuilderApiExtension {
                 true,
                 config.max_validity_predicates,
             )
+            .with_price_bumps(ctx.pool().protocol_pool().config().price_bumps)
             .with_validity_signature_mode(config.validity_signature_mode)
             .with_metering_cache(Arc::new(InsertMeteringAdapter(Arc::clone(&metering_provider))));
             ctx.modules.merge_configured(api.into_rpc())?;

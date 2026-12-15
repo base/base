@@ -3791,6 +3791,7 @@ mod tests {
         pool: &IntegrationPool,
     ) -> BuilderApiImpl<IntegrationPool, TransactionValidity> {
         BuilderApiImpl::with_extensions(pool.clone(), true, DEFAULT_MAX_VALIDITY_PREDICATES)
+            .with_price_bumps(pool.protocol_pool().config().price_bumps)
     }
 
     /// A remembered rejection expires a fixed time after the pool gave it, however often a resend
@@ -3820,6 +3821,45 @@ mod tests {
         tokio::time::sleep_until((rejected_at + TTL * 6 / 5).into()).await;
         let resend = handler.insert_validated_transaction(forwarded(&underpriced, Vec::new()));
         assert_ne!(resend.await, Err(first));
+    }
+
+    #[tokio::test]
+    async fn rpc_insert_rechecks_configured_bump_when_slot_changes_before_recording() {
+        let mut config = PoolConfig::default();
+        config.price_bumps.default_price_bump = 3;
+        let (pool, client) = build_integration_pool_with_config(config);
+        let handler = validity_handler(&pool);
+        let signer = funded_signer(&client);
+        let incumbent = add(&pool, validity_1559(&signer, 0, 1_100)).await;
+        let replacement = signed_1559_with_fees(&signer, 0, 1_050, 0);
+        let result = pool.add_transaction(TransactionOrigin::External, replacement.clone()).await;
+        assert!(matches!(
+            &result.as_ref().unwrap_err().kind,
+            PoolErrorKind::ReplacementUnderpriced
+        ));
+
+        // The recorded occupant admits a 5% bump under this pool's 3% rule, but not the default.
+        pool.remove_transactions(vec![incumbent]);
+        add(&pool, signed_1559_with_fees(&signer, 0, 1_000, 0)).await;
+        handler.finish_external_insert(&replacement, result).unwrap_err();
+        handler.insert_validated_transaction(forwarded(&replacement, Vec::new())).await.unwrap();
+        assert_store(&pool, *replacement.hash(), PoolStore::Protocol);
+    }
+
+    #[tokio::test]
+    async fn rpc_insert_revalidates_replacements_without_price_bumps() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        add(&pool, validity_1559(&signer, 0, 1_000)).await;
+        let tx = signed_1559_with_fees(&signer, 0, 1_050, 0);
+        let handler =
+            BuilderApiImpl::with_extensions(pool.clone(), true, DEFAULT_MAX_VALIDITY_PREDICATES);
+        let first =
+            handler.insert_validated_transaction(forwarded(&tx, Vec::new())).await.unwrap_err();
+        client.add_account(signer.address(), ExtendedAccount::new(0, U256::ZERO));
+        let resend =
+            handler.insert_validated_transaction(forwarded(&tx, Vec::new())).await.unwrap_err();
+        assert_ne!(first, resend);
     }
 
     /// An underpriced replacement is answered from its remembered rejection only while the

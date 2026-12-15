@@ -17,7 +17,8 @@ use jsonrpsee::{
 };
 use moka::sync::Cache;
 use reth_transaction_pool::{
-    AddedTransactionOutcome, PoolResult, PoolTransaction, TransactionOrigin, TransactionPool,
+    AddedTransactionOutcome, PoolResult, PoolTransaction, PriceBumpConfig, TransactionOrigin,
+    TransactionPool,
     error::{PoolError, PoolErrorKind},
 };
 use serde_json::{Map, json};
@@ -102,8 +103,9 @@ pub struct BuilderApiImpl<P, E = NoExtensions> {
     max_extension_items: usize,
     validity_signature_mode: ValiditySignatureMode,
     metering_cache: Option<Arc<dyn InsertMetering>>,
+    price_bumps: Option<PriceBumpConfig>,
     /// Recent pool rejections of extension-free transactions, with their metric label and, for an
-    /// underpriced replacement, the hash of the incumbent it was priced against.
+    /// underpriced replacement, the hash occupying the slot when the verdict was recorded.
     rejected: Cache<TxHash, (&'static str, ErrorObjectOwned, Option<TxHash>)>,
     _extensions: PhantomData<E>,
 }
@@ -134,12 +136,21 @@ impl<P, E> BuilderApiImpl<P, E> {
             max_extension_items,
             validity_signature_mode: ValiditySignatureMode::Off,
             metering_cache: None,
+            price_bumps: None,
             rejected: Cache::builder()
                 .max_capacity(REJECTED_INSERT_CAPACITY)
                 .time_to_live(REJECTED_INSERT_TTL)
                 .build(),
             _extensions: PhantomData,
         }
+    }
+
+    /// Enables replacement rejection caching with the pool's configured price bumps.
+    /// Without this policy, replacements always go through normal pool admission.
+    #[must_use]
+    pub const fn with_price_bumps(mut self, price_bumps: PriceBumpConfig) -> Self {
+        self.price_bumps = Some(price_bumps);
+        self
     }
 
     /// Sets the shared staged validity-signature rollout policy (default: off).
@@ -262,8 +273,7 @@ where
     ///
     /// Remembered rejections are keyed by transaction hash, which does not cover extensions, so
     /// only extension-free (`External`) inserts are answered from or recorded in them. An
-    /// underpriced replacement is answered only while the incumbent it was priced against still
-    /// holds the sender's protocol nonce slot, so it is validated again once that slot changes.
+    /// underpriced replacement must still be underpriced against the recorded slot occupant.
     fn recently_rejected(
         &self,
         pool_tx: &BasePooledTransaction,
@@ -273,13 +283,18 @@ where
             return None;
         }
         let (label, error, incumbent) = self.rejected.get(pool_tx.hash())?;
-        if let Some(incumbent) = incumbent
-            && self
-                .pool
-                .get_transaction_by_sender_and_nonce(pool_tx.sender(), pool_tx.nonce())
-                .is_none_or(|current| *current.hash() != incumbent)
-        {
-            return None;
+        if let Some(incumbent) = incumbent {
+            // The slot can change between admission and recording the verdict, so even a
+            // matching hash is not proof that this transaction was priced against it.
+            let current =
+                self.pool.get_transaction_by_sender_and_nonce(pool_tx.sender(), pool_tx.nonce())?;
+            if *current.hash() != incumbent
+                || !current
+                    .transaction
+                    .is_replacement_underpriced(pool_tx, self.price_bumps.as_ref()?)
+            {
+                return None;
+            }
         }
         BuilderApiMetrics::txs_rejected(label).increment(1);
         Some(error)
@@ -384,6 +399,23 @@ where
         Ok((origin, pool_tx, metering))
     }
 
+    /// Completes a real pool insert after a test has changed the sender's nonce slot.
+    #[cfg(test)]
+    pub fn finish_external_insert(
+        &self,
+        tx: &BasePooledTransaction,
+        result: PoolResult<AddedTransactionOutcome>,
+    ) -> RpcResult<()> {
+        self.finish_insert(
+            *tx.hash(),
+            TransactionOrigin::External,
+            Self::protocol_slot(tx),
+            tx.encoded_length(),
+            None,
+            result,
+        )
+    }
+
     /// Records the pool's verdict on one prepared transaction and maps it to the RPC result.
     ///
     /// A capacity discard ([`PoolErrorKind::DiscardedOnInsert`]) is counted in `txs_rejected` but
@@ -444,7 +476,7 @@ where
                 // limit, failed reads). Neither are rejections that depend on what the pool
                 // holds, such as slot limits, nor internal errors, discards, or duplicates.
                 let incumbent = match e.kind {
-                    PoolErrorKind::ReplacementUnderpriced => slot
+                    PoolErrorKind::ReplacementUnderpriced if self.price_bumps.is_some() => slot
                         .and_then(|(sender, nonce)| {
                             self.pool.get_transaction_by_sender_and_nonce(sender, nonce)
                         })

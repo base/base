@@ -118,7 +118,8 @@ fn builder_insert(c: &mut Criterion) {
         for dup_percent in DUP_PERCENTS {
             let dups = batch_size * dup_percent / 100;
             let (pool, client) = build_pool();
-            let handler = BuilderApiImpl::new(pool.clone());
+            let handler = BuilderApiImpl::new(pool.clone())
+                .with_price_bumps(pool.protocol_pool().config().price_bumps);
 
             let (pooled, mut batch): (Vec<_>, Vec<_>) =
                 (0..dups).map(|_| transaction(&client)).unzip();

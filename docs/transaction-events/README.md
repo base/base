@@ -271,7 +271,8 @@ occupancy (in Datadog: `base.reth_txpool_builder_rpc_txs_rejected.count`,
 reason is still journaled. A rejection for a lasting reason (such as
 `ReplacementUnderpriced`) is journaled once while the builder remembers it (up
 to 30 s, fewer if the cache is full and drops it, and for an underpriced
-replacement only while the same incumbent holds the sender's nonce slot): until then the builder answers
+replacement only while the recorded incumbent holds the sender's nonce slot and
+the configured price bump still rules out the replacement): until then the builder answers
 resends of that extension-free transaction from the earlier rejection, without
 asking the pool again, and emits no second row. That row would share the first one's event
 ID; `txpool.builder_rpc.txs_rejected` still counts every answer. Consequence for readers: a forwarded transaction with
