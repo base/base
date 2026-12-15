@@ -8,9 +8,10 @@ use base_consensus_cli::{
 };
 use base_consensus_engine::{EngineEndpoint, InMemoryTransport};
 use base_execution_chainspec::BaseChainSpec;
-use base_execution_cli::{EngineRuntime, ExecutionNodeArgs, chainspec::chain_value_parser};
+use base_execution_cli::{ExecutionNodeArgs, chainspec::chain_value_parser};
 use base_upgrade_signal::UpgradeSignalStartupMode;
 use clap::Args;
+use reth_cli_runner::CliRunner;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::ResolvedChainConfig;
@@ -68,8 +69,7 @@ impl RpcCommand {
         let mut rollup_config = consensus_args.load_rollup_config()?;
         Arc::make_mut(&mut execution_chain).block_time = Some(rollup_config.block_time);
 
-        let runner = EngineRuntime::try_cli_runner(&execution.node.engine)?;
-        runner.run_command_until_exit(|ctx| async move {
+        CliRunner::try_default_runtime()?.run_command_until_exit(|ctx| async move {
             execution
                 .standard
                 .rollup_args
