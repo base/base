@@ -10,9 +10,10 @@ use alloy_primitives::B256;
 use base_cli_utils::{LogConfig, RuntimeManager};
 use base_common_genesis::RollupConfig;
 use base_consensus_disc::{Discv5Builder, LocalNode};
+use base_consensus_node::NetworkConfig;
 use base_consensus_peers::{BootNode, BootNodes, BootStoreFile, SecretKeyLoader};
 use clap::Args;
-use discv5::{Config, ConfigBuilder, Enr, enr::k256};
+use discv5::{Config, Enr, enr::k256};
 use eyre::Context;
 use libp2p::identity::Keypair;
 use tokio::time::Duration;
@@ -131,6 +132,8 @@ pub struct BootnodeP2PArgs {
     pub private_key: Option<B256>,
 
     /// IP address or DNS hostname to advertise to external peers from Discv5.
+    /// If omitted or set to `0.0.0.0` or `::`, discovery can update the IP. The ENR starts with
+    /// the listen IP if specific, or no IP until discovery learns one from peers.
     #[arg(long = "p2p.advertise.ip", env = "BASE_NODE_P2P_ADVERTISE_IP", value_parser = resolve_host)]
     pub advertise_ip: Option<IpAddr>,
 
@@ -319,9 +322,14 @@ impl BootnodeP2PArgs {
         )
     }
 
+    /// Returns the concrete IP that pins the ENR, if configured.
+    pub fn static_ip(&self) -> Option<IpAddr> {
+        self.advertise_ip.filter(|ip| !ip.is_unspecified())
+    }
+
     /// Returns the advertised IP address.
     pub fn advertised_ip(&self) -> IpAddr {
-        self.advertise_ip.unwrap_or(self.listen_ip)
+        self.static_ip().unwrap_or(self.listen_ip)
     }
 
     /// Returns the advertised TCP port.
@@ -337,14 +345,7 @@ impl BootnodeP2PArgs {
     /// Builds the discv5 configuration.
     pub fn discovery_config(&self) -> Config {
         let listen_config = SocketAddr::new(self.listen_ip, self.listen_udp_port).into();
-        let mut builder = ConfigBuilder::new(listen_config);
-
-        if self.advertise_ip.is_some() {
-            builder.disable_enr_update();
-            builder.auto_nat_listen_duration(None);
-        }
-
-        builder.build()
+        NetworkConfig::discv5_config(listen_config, self.static_ip().is_some())
     }
 
     /// Returns the bootstore configuration.
@@ -426,6 +427,15 @@ mod tests {
     }
 
     #[test]
+    fn wildcard_advertise_ip_behaves_like_an_omitted_ip() {
+        for (listen, advertise) in [("0.0.0.0", "0.0.0.0"), ("::", "::"), ("127.0.0.1", "::")] {
+            let p2p = p2p_args(&["--p2p.listen.ip", listen, "--p2p.advertise.ip", advertise]);
+            assert!(p2p.discovery_config().enr_update);
+            assert_eq!(p2p.advertised_ip(), listen.parse::<IpAddr>().unwrap());
+        }
+    }
+
+    #[test]
     fn advertised_address_uses_static_overrides() {
         let p2p = p2p_args(&[
             "--p2p.listen.ip",
@@ -439,6 +449,7 @@ mod tests {
         ]);
 
         assert_eq!(p2p.advertised_ip(), IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
+        assert!(!p2p.discovery_config().enr_update);
         assert_eq!(p2p.advertised_tcp_port(), 30303);
         assert_eq!(p2p.advertised_udp_port(), 30304);
     }
