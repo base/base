@@ -379,14 +379,27 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn remaining_lease_is_none_once_the_deadline_is_reached() {
-        let now = Instant::now();
+    async fn generation_aborts_without_heartbeat_when_lease_already_expired() {
+        let calls = Arc::new(AtomicU32::new(0));
+        let submitter = ProofSubmitter::new(HangingClient { calls: Arc::clone(&calls) });
+        let claim = ClaimedProofJobMetadata {
+            session_id: "session-1".to_owned(),
+            lock_id: "lock-1".to_owned(),
+            worker_id: "worker-1".to_owned(),
+        };
+        let lease = ClaimLease::new(Some(Utc::now() - chrono::Duration::seconds(1)));
 
-        assert_eq!(WorkerHeartbeat::remaining_lease(now), None);
-        assert_eq!(
-            WorkerHeartbeat::remaining_lease(now + MIN_WORKER_HEARTBEAT_INTERVAL),
-            Some(MIN_WORKER_HEARTBEAT_INTERVAL)
-        );
+        let error = WorkerHeartbeat::until_failure(
+            &submitter,
+            &claim,
+            WorkerHeartbeatConfig::new(Duration::from_secs(1), 100),
+            &lease,
+            WorkerHeartbeatPhase::Generation,
+        )
+        .await;
+
+        assert!(matches!(error, ProverServiceClientError::LeaseBudgetExceeded(_)));
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "no heartbeat on an expired lease");
     }
 
     #[tokio::test(start_paused = true)]
