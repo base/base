@@ -234,6 +234,13 @@ pub struct BaseTransactionRequest {
 
 impl<'de> Deserialize<'de> for BaseTransactionRequest {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        /// Blobs decoded through alloy's helper, which keeps each blob off the stack
+        /// in debug builds.
+        #[derive(Deserialize)]
+        struct Blobs(
+            #[serde(deserialize_with = "alloy_eips::eip4844::deserialize_blobs")] Vec<Blob>,
+        );
+
         /// Every key of both halves, so unknown keys are skipped rather than
         /// buffered. The [`TransactionRequest`] keys (including those of its
         /// flattened `input` and blob `sidecar`) use its own field types.
@@ -263,7 +270,7 @@ impl<'de> Deserialize<'de> for BaseTransactionRequest {
             #[serde(default, rename = "type", with = "alloy_serde::quantity::opt")]
             transaction_type: Option<u8>,
             blob_versioned_hashes: Option<Vec<B256>>,
-            blobs: Option<Vec<Blob>>,
+            blobs: Option<Blobs>,
             commitments: Option<Vec<Bytes48>>,
             proofs: Option<Vec<Bytes48>>,
             cell_proofs: Option<Vec<Bytes48>>,
@@ -298,14 +305,14 @@ impl<'de> Deserialize<'de> for BaseTransactionRequest {
         // drops it.
         let sidecar =
             match (wire.blobs, wire.commitments, wire.proofs, wire.cell_proofs) {
-                (Some(blobs), Some(commitments), Some(proofs), None) => {
+                (Some(Blobs(blobs)), Some(commitments), Some(proofs), None) => {
                     Some(BlobTransactionSidecarVariant::Eip4844(BlobTransactionSidecar::new(
                         blobs,
                         commitments,
                         proofs,
                     )))
                 }
-                (Some(blobs), Some(commitments), None, Some(cell_proofs)) => {
+                (Some(Blobs(blobs)), Some(commitments), None, Some(cell_proofs)) => {
                     Some(BlobTransactionSidecarVariant::Eip7594(
                         BlobTransactionSidecarEip7594::new(blobs, commitments, cell_proofs),
                     ))
@@ -882,6 +889,21 @@ mod tests {
     #[test]
     fn mistyped_sidecar_field_is_rejected() {
         assert!(serde_json::from_value::<BaseTransactionRequest>(json!({ "blobs": 5 })).is_err());
+    }
+
+    #[test]
+    fn blob_sidecar_decodes_on_a_tokio_worker_sized_stack() {
+        let blob = format!("0x{}", "01".repeat(131_072));
+        let point = format!("0x{}", "02".repeat(48));
+        let body =
+            json!({ "blobs": [blob], "commitments": [point], "proofs": [point] }).to_string();
+        let request = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || serde_json::from_str::<BaseTransactionRequest>(&body).unwrap())
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(request.inner.sidecar.is_some());
     }
 
     #[test]
