@@ -69,9 +69,8 @@ impl<C: ChainSpecParser<ChainSpec = BaseChainSpec>> InitCommand<C> {
         );
         proofs_history_db.ensure_storage_path_matches(&storage_path)?;
 
-        // Read-only mode can only warn about static-file inconsistencies, so skip the slow scan.
-        let Environment { provider_factory, .. } =
-            env.init::<N>(AccessRights::RoInconsistent, runtime)?;
+        // Initialize the environment with read-only access
+        let Environment { provider_factory, .. } = env.init::<N>(AccessRights::RO, runtime)?;
 
         // The store is not wrapped in the metrics layer: it records one histogram entry per
         // written item, which a chain-sized init cannot afford.

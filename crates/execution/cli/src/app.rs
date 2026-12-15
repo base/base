@@ -73,9 +73,8 @@ where
 
         self.init_tracing(&runner)?;
 
-        // Install the prometheus recorder to be sure to record all metrics. `base-proofs` serves
-        // no metrics endpoint, so upkeep would never drain histogram buckets and they would grow
-        // without bound; without a recorder its metrics are no-ops.
+        // `proofs` has no metrics endpoint to run upkeep. Installing a recorder here would
+        // retain histogram samples for the entire backfill.
         if !matches!(self.cli.command, Commands::BaseProofs(_)) {
             install_prometheus_recorder();
         }
