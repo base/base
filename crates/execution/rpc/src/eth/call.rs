@@ -387,7 +387,10 @@ where
         request: RpcTxReq<<Self::RpcConvert as RpcConvert>::Network>,
         state_override: Option<StateOverride>,
     ) -> Result<AccessListResult, Self::Error> {
+        let permit =
+            self.acquire_owned_blocking_io().await.map_err(|_| EthApiError::InternalEthError)?;
         self.spawn_with_state_at_block(at, move |this, mut db| {
+            let _permit = permit;
             let initial = request.as_ref().access_list.clone().unwrap_or_default();
             let (evm_env, mut tx_env) = this.prepare_call_env(
                 evm_env,
@@ -685,12 +688,12 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{sync::Arc, time::Duration};
 
     use alloy_consensus::Header;
     use base_common_chains::BaseUpgrade;
     use base_common_consensus::BasePrimitives;
-    use base_common_rpc_types::BaseRpcTypes;
+    use base_common_rpc_types::{BaseRpcTypes, BaseTransactionRequest};
     use base_execution_chainspec::BaseChainSpecBuilder;
     use base_execution_evm::BaseEvmConfig;
     use base_execution_txpool::BasePooledTransaction;
@@ -707,6 +710,7 @@ mod tests {
         primitives::{Address, AddressMap},
         state::{Account, AccountInfo, EvmStorageSlot, TransactionId},
     };
+    use tokio::time::timeout;
 
     use super::*;
     use crate::{
@@ -753,6 +757,57 @@ mod tests {
         .compute_state_root_for_eth_simulate(enabled)
         .build_inner();
         BaseEthApi::new(inner, None, U256::ZERO, base_time)
+    }
+
+    #[tokio::test]
+    async fn create_access_list_waits_for_one_blocking_io_permit() {
+        let api = test_api();
+        let semaphore = api.blocking_io_task_guard();
+        let capacity = semaphore.available_permits();
+        let mut held = semaphore.try_acquire_many(capacity.try_into().unwrap()).unwrap();
+        let env = api.evm_config().evm_env(&Header::default()).unwrap();
+        let request = BaseTransactionRequest::default().to(Address::with_last_byte(0xaa));
+        let call = api.create_access_list_with(env, BlockId::latest(), request, None);
+        tokio::pin!(call);
+        assert!(futures::poll!(&mut call).is_pending());
+
+        // Tokio assigns the released permit to the queued waiter before it is polled again.
+        drop(held.split(1).unwrap());
+        assert!(semaphore.try_acquire().is_err(), "access list did not queue for a permit");
+        let result = timeout(Duration::from_secs(5), call).await.unwrap().unwrap();
+        assert_eq!(result.error, None);
+        assert_eq!(semaphore.available_permits(), 1);
+    }
+
+    #[test]
+    fn cancelled_access_list_keeps_permit_until_worker_exits() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let api = test_api();
+            let semaphore = api.blocking_io_task_guard();
+            let capacity = semaphore.available_permits();
+            // Keep the worker queued so cancellation cannot race with completion.
+            let (release, wait) = tokio::sync::oneshot::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || wait.blocking_recv());
+            let env = api.evm_config().evm_env(&Header::default()).unwrap();
+            let mut call = Box::pin(api.create_access_list_with(
+                env,
+                BlockId::latest(),
+                Default::default(),
+                None,
+            ));
+            assert!(futures::poll!(&mut call).is_pending());
+            drop(call);
+            assert_eq!(semaphore.available_permits(), capacity - 1);
+            release.send(()).unwrap();
+            blocker.await.unwrap().unwrap();
+            let all = semaphore.acquire_many(capacity.try_into().unwrap());
+            let _permits = timeout(Duration::from_secs(5), all).await.unwrap().unwrap();
+        });
     }
 
     /// Checks call validation before state loading at both literal boundary values.
