@@ -135,6 +135,28 @@ impl CoinbaseTipAffordability {
         );
         Self::unaffordable_tip(sender, payer, prepay, tip, db)
     }
+
+    /// Returns `true` when the sender cannot cover the transaction's prepay alone, before any
+    /// coinbase tip, from the balance currently in `db`.
+    ///
+    /// Only meaningful for a self-paid transaction, whose sender is its gas payer. Admission
+    /// does not require the tip, so a sender that covers the prepay but not the tip is held
+    /// by the pool until it funds the tip. A failed account read is treated as affordable.
+    pub fn unaffordable_prepay<T, DB>(&mut self, tx: &T, payer_auth: u64, db: &mut DB) -> bool
+    where
+        T: BasePooledTx,
+        DB: Database,
+    {
+        let prepay = self.prepay(
+            &tx.encoded_2718(),
+            tx.gas_limit(),
+            payer_auth,
+            tx.max_fee_per_gas(),
+            tx.max_priority_fee_per_gas().unwrap_or_default(),
+        );
+        db.basic(tx.sender())
+            .is_ok_and(|info| info.map_or(U256::ZERO, |info| info.balance) < prepay)
+    }
 }
 
 #[cfg(test)]
@@ -403,5 +425,26 @@ mod tests {
             AccountInfo { balance: balance - U256::from(1u64), ..Default::default() },
         );
         assert!(without_l1_fees().unaffordable(&tx, 0, &mut db));
+    }
+
+    /// A self-paying sender that covers the prepay but not the tip is short only on the tip,
+    /// which admission does not require.
+    #[test]
+    fn tip_only_shortfall_still_covers_the_prepay() {
+        // min(max_fee = 10, base_fee + priority = 2 + 1) = 3 wei per gas.
+        let tx = self_paid_tip(10, 1);
+        let prepay = U256::from(GAS_LIMIT * 3);
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(SENDER, AccountInfo { balance: prepay, ..Default::default() });
+        let mut affordability = without_l1_fees();
+        assert!(affordability.unaffordable(&tx, 0, &mut db));
+        assert!(!affordability.unaffordable_prepay(&tx, 0, &mut db));
+
+        db.insert_account_info(
+            SENDER,
+            AccountInfo { balance: prepay - U256::from(1u64), ..Default::default() },
+        );
+        assert!(affordability.unaffordable_prepay(&tx, 0, &mut db));
+        assert!(!affordability.unaffordable_prepay(&tx, 0, &mut FailingDatabase));
     }
 }
