@@ -29,6 +29,7 @@ roaring.workspace = true
 exoware-sdk.workspace = true
 
 # async
+futures.workspace = true
 async-trait.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 
