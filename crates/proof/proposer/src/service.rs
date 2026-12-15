@@ -97,9 +97,15 @@ impl ProposerService {
         let health_handle = tokio::spawn(health_server.serve(Arc::clone(&ready), cancel.clone()));
 
         let (driver_handle, admin_server, balance_monitor_handle) =
-            match Self::start_components(config, cancel).await {
-                Ok(started) => started,
-                Err(err) => {
+            match cancel.run_until_cancelled(Self::start_components(config, cancel)).await {
+                Some(Ok(started)) => started,
+                None => {
+                    info!("Shutdown signal received during startup, aborting initialization");
+                    Self::log_health_shutdown_result(health_handle.await);
+                    info!("Service stopped");
+                    return Ok(());
+                }
+                Some(Err(err)) => {
                     cancel.cancel();
                     Self::log_health_shutdown_result(health_handle.await);
                     return Err(err);
@@ -322,7 +328,6 @@ impl ProposerService {
         };
 
         if let Err(e) = driver_handle.start_proposer().await {
-            cancel.cancel();
             if let Some(admin_server) = admin_server {
                 let _ = admin_server.stop();
                 admin_server.stopped().await;
@@ -438,10 +443,12 @@ mod tests {
     };
 
     use base_health::HealthServer;
+    use clap::Parser;
+    use tokio::{net::TcpListener, sync::Notify};
     use tokio_util::sync::CancellationToken;
 
     use super::*;
-    use crate::driver::MockProposerDriverControl;
+    use crate::{cli::Cli, driver::MockProposerDriverControl};
 
     fn expect_stop_driver() -> MockProposerDriverControl {
         let mut driver = MockProposerDriverControl::new();
@@ -612,5 +619,71 @@ mod tests {
         .expect_err("health panic must fail the service");
         assert!(err.to_string().contains("health server task panicked"), "got: {err}");
         assert!(cancel.is_cancelled());
+    }
+
+    fn dry_run_test_config(l1_rpc: &str) -> ProposerConfig {
+        let cli = Cli::try_parse_from([
+            "proposer",
+            "--dry-run",
+            "--prover-rpc",
+            "http://127.0.0.1:1",
+            "--l1-eth-rpc",
+            l1_rpc,
+            "--l2-eth-rpc",
+            "http://127.0.0.1:1",
+            "--rollup-rpc",
+            "http://127.0.0.1:1",
+            "--anchor-state-registry-addr",
+            "0x1234567890123456789012345678901234567890",
+            "--dispute-game-factory-addr",
+            "0x2234567890123456789012345678901234567890",
+            "--game-type",
+            "1",
+            "--rpc-timeout",
+            "30s",
+            "--rpc-max-retries",
+            "0",
+        ])
+        .expect("parse test proposer CLI");
+        let mut config = ProposerConfig::from_cli(cli).expect("build test proposer config");
+        config.health_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        config
+    }
+
+    #[tokio::test]
+    async fn run_with_cancel_exits_cleanly_when_cancelled_during_startup_rpc() {
+        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .expect("bind stalled L1 listener");
+        let l1_addr = listener.local_addr().expect("stalled L1 addr");
+        let accepted = Arc::new(Notify::new());
+        let accepted_clone = Arc::clone(&accepted);
+        let listener_handle = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.expect("accept startup RPC connection");
+            accepted_clone.notify_one();
+            std::future::pending::<()>().await;
+        });
+
+        let config = dry_run_test_config(&format!("http://{l1_addr}"));
+        let cancel = CancellationToken::new();
+        let run_cancel = cancel.clone();
+        let run_handle =
+            tokio::spawn(
+                async move { ProposerService::run_with_cancel(config, &run_cancel).await },
+            );
+
+        tokio::time::timeout(Duration::from_secs(5), accepted.notified())
+            .await
+            .expect("startup RPC should connect to stalled L1 listener");
+        cancel.cancel();
+
+        let result = tokio::time::timeout(Duration::from_secs(2), run_handle)
+            .await
+            .expect("cancelled startup should return promptly before 30s RPC timeout")
+            .expect("service task should not panic");
+        assert!(result.is_ok(), "cancelled startup should return Ok: {result:?}");
+
+        listener_handle.abort();
+        let _ = listener_handle.await;
     }
 }
