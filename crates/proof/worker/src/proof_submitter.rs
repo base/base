@@ -333,7 +333,9 @@ mod tests {
     };
 
     use super::*;
-    use crate::{ClaimLease, ProofTaskController, WorkerHeartbeatConfig};
+    use crate::{
+        ClaimLease, MAX_DELIVERY_LEASE_RENEWAL, ProofTaskController, WorkerHeartbeatConfig,
+    };
 
     #[derive(Clone, Debug)]
     struct MockWorkerClient {
@@ -697,6 +699,39 @@ mod tests {
 
         sleep(HEARTBEAT_INTERVAL * 10).await;
         assert_eq!(client.heartbeats().len(), heartbeats.len());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn task_controller_stops_renewing_claim_after_renewal_budget() {
+        // Delivery keeps failing for longer than the renewal budget while heartbeats succeed.
+        const SUBMIT_BACKOFF: Duration = Duration::from_secs(60);
+        let failing_attempts = MAX_DELIVERY_LEASE_RENEWAL.as_secs() / SUBMIT_BACKOFF.as_secs() * 2;
+        let client =
+            MockWorkerClient::new((0..failing_attempts).map(|_| retryable_error()).collect());
+        let submitter = ProofSubmitter::new(client.clone())
+            .with_backoff_config(RetryConfig::unbounded(SUBMIT_BACKOFF, SUBMIT_BACKOFF));
+        let controller = ProofTaskController::new();
+        controller
+            .spawn_submission(
+                &submitter,
+                submit_request(),
+                WorkerHeartbeatConfig::new(HEARTBEAT_INTERVAL, 0),
+                ClaimLease::default(),
+            )
+            .await;
+
+        client.wait_for_submission_count(1).await;
+        sleep(MAX_DELIVERY_LEASE_RENEWAL + HEARTBEAT_INTERVAL).await;
+        let renewals = client.heartbeats().len();
+        assert!(renewals > 0, "expected heartbeats within the renewal budget");
+
+        // Past the budget the claim is no longer renewed, but delivery is still retrying.
+        sleep(HEARTBEAT_INTERVAL * 10).await;
+        assert_eq!(client.heartbeats().len(), renewals, "heartbeats continued past the budget");
+        assert_eq!(controller.pending_submissions(), 1);
+
+        controller.cancel_and_drain_submissions().await;
+        assert_eq!(controller.pending_submissions(), 0);
     }
 
     #[tokio::test(start_paused = true)]

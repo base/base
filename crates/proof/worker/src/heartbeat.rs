@@ -162,7 +162,7 @@ impl WorkerHeartbeat {
 
         loop {
             // Check before sleeping so an already-expired claim aborts generation immediately.
-            let delay = match (deadline.checked_duration_since(Instant::now()), phase) {
+            let delay = match (Self::remaining_lease(deadline), phase) {
                 (Some(remaining), _) => Self::delay_within_lease(interval, remaining),
                 (None, WorkerHeartbeatPhase::Generation) => {
                     Self::warn_lease_budget_exceeded(claim);
@@ -174,7 +174,7 @@ impl WorkerHeartbeat {
             };
             sleep(delay).await;
 
-            let attempt_timeout = match (deadline.checked_duration_since(Instant::now()), phase) {
+            let attempt_timeout = match (Self::remaining_lease(deadline), phase) {
                 (Some(remaining), WorkerHeartbeatPhase::Generation) => remaining,
                 (None, WorkerHeartbeatPhase::Generation) => {
                     Self::warn_lease_budget_exceeded(claim);
@@ -245,6 +245,13 @@ impl WorkerHeartbeat {
                 Err(error) => return error,
             }
         }
+    }
+
+    /// Time left before `deadline`, or `None` once it has been reached.
+    ///
+    /// A lease with no time left counts as run out, so the loop never sleeps for a zero delay.
+    fn remaining_lease(deadline: Instant) -> Option<Duration> {
+        deadline.checked_duration_since(Instant::now()).filter(|remaining| !remaining.is_zero())
     }
 
     fn delay_within_lease(interval: Duration, remaining: Duration) -> Duration {
@@ -350,6 +357,17 @@ mod tests {
         ) -> Result<RecordProofSessionResponse, ProverServiceClientError> {
             unreachable!()
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn remaining_lease_is_none_once_the_deadline_is_reached() {
+        let now = Instant::now();
+
+        assert_eq!(WorkerHeartbeat::remaining_lease(now), None);
+        assert_eq!(
+            WorkerHeartbeat::remaining_lease(now + MIN_WORKER_HEARTBEAT_INTERVAL),
+            Some(MIN_WORKER_HEARTBEAT_INTERVAL)
+        );
     }
 
     #[tokio::test(start_paused = true)]
