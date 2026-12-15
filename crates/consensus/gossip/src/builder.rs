@@ -1,20 +1,21 @@
 //! A builder for the [`GossipDriver`].
 
-use std::{num::NonZeroUsize, time::Duration};
+use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 
 use alloy_primitives::Address;
 use base_common_genesis::RollupConfig;
 use base_consensus_peers::{PeerMonitoring, PeerScoreLevel};
 use libp2p::{
-    Multiaddr, SwarmBuilder, gossipsub::Config, identity::Keypair, noise::Config as NoiseConfig,
-    tcp::Config as TcpConfig, yamux::Config as YamuxConfig,
+    Multiaddr, SwarmBuilder, Transport, core::upgrade::Version, gossipsub::Config,
+    identity::Keypair, noise::Config as NoiseConfig, tcp::Config as TcpConfig,
+    yamux::Config as YamuxConfig,
 };
 use tokio::sync::watch::{self};
 
 use crate::{
     Behaviour, BlockHandler, ConnectionLimitsConfig, DEFAULT_MAX_ESTABLISHED_CONNECTIONS,
-    DEFAULT_MAX_IDENTIFY_PEERSTORE_PEERS, GaterConfig, GossipDriver, GossipDriverBuilderError,
-    GossipDriverConfig, Handler,
+    DEFAULT_MAX_IDENTIFY_PEERSTORE_PEERS, GatedSocket, GaterConfig, GossipDriver,
+    GossipDriverBuilderError, GossipDriverConfig, Handler,
 };
 
 /// A builder for the [`GossipDriver`].
@@ -247,29 +248,26 @@ impl GossipDriverBuilder {
             }
         }
 
-        // Build the swarm with DNS+TCP transport.
-        // Note: with_dns() must be called after with_tcp() to wrap TCP with DNS resolution.
+        let gate = crate::ConnectionGater::new(self.gater_config.take().unwrap_or_default());
+        let sockets = Arc::clone(&gate.sockets);
+        let noise = NoiseConfig::new(&keypair).map_err(|_| GossipDriverBuilderError::TcpError)?;
+        // Keep libp2p's TCP upgrades, but check the connected socket before Noise.
+        let tcp = libp2p::tcp::tokio::Transport::new(TcpConfig::default().nodelay(true))
+            .and_then(move |stream, _| std::future::ready(GatedSocket::register(stream, sockets)))
+            .upgrade(Version::V1Lazy)
+            .authenticate(noise)
+            .multiplex(YamuxConfig::default());
         debug!(target: "gossip", peer_id = %keypair.public().to_peer_id(), "Building Swarm");
         let swarm = SwarmBuilder::with_existing_identity(keypair)
             .with_tokio()
-            .with_tcp(
-                TcpConfig::default().nodelay(true),
-                |i: &Keypair| {
-                    debug!(target: "gossip", peer_id = %i.public().to_peer_id(), "Noise Config");
-                    NoiseConfig::new(i)
-                },
-                YamuxConfig::default,
-            )
-            .map_err(|_| GossipDriverBuilderError::TcpError)?
+            .with_other_transport(|_| tcp)
+            .expect("preconfigured TCP transport is infallible")
             .with_dns()
             .map_err(|_| GossipDriverBuilderError::TcpError)?
             .with_behaviour(|_| behaviour)
             .map_err(|_| GossipDriverBuilderError::WithBehaviourError)?
             .with_swarm_config(|c| c.with_idle_connection_timeout(timeout))
             .build();
-
-        let gater_config = self.gater_config.take().unwrap_or_default();
-        let gate = crate::ConnectionGater::new(gater_config);
 
         Ok((
             GossipDriver::new(

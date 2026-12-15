@@ -38,7 +38,10 @@ mod gate;
 pub use gate::ConnectionGate;
 
 mod gater;
-pub use gater::{ConnectionGater, DialInfo, DnsResolutionFailure, GaterConfig};
+pub use gater::{ConnectionGater, DialInfo, GaterConfig};
+
+mod socket;
+pub use socket::{GatedSocket, SocketGate};
 
 mod builder;
 pub use builder::GossipDriverBuilder;
