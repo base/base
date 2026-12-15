@@ -28,13 +28,21 @@ alloy-primitives = { workspace = true, features = ["std"] }
 roaring.workspace = true
 exoware-sdk.workspace = true
 
+# async
+async-trait.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
+
 # misc
 bytes.workspace = true
+tracing.workspace = true
 metrics = { workspace = true, optional = true }
 sha2 = { workspace = true, features = ["std"] }
+rustls = { workspace = true, features = ["ring"] }
 
 [dev-dependencies]
+exoware-simulator.workspace = true
 base-archive = { workspace = true, features = ["test-utils"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread"] }
 
 [features]
 default = []
