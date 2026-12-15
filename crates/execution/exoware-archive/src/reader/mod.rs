@@ -11,6 +11,10 @@
 //!   bodies, receipts, Regolith deposit nonce checks, and cached changeset rows.
 //! - [`mod@locators`]: verified block-hash and tx-hash locator scans (`0x01`/`0x02`) with fresh
 //!   head floor and cached-empty-head refresh (T1/T4).
+//! - [`mod@state`]: historical account/storage/code resolution (`0x03`, `0x14`/`0x15`) and
+//!   changeset prefetch windows (T2/T4).
+//! - [`mod@logs`]: verified wildcard bloom scans (`0x10`) and concurrent chunked posting-list
+//!   log queries (`0x04`/`0x05`) (T1/T6).
 
 use std::{
     sync::{
@@ -32,6 +36,8 @@ use crate::{
 
 mod blocks;
 mod locators;
+mod logs;
+mod state;
 
 /// Default maximum address plus topic alternatives in one log query.
 pub const DEFAULT_MAX_LOG_ALTERNATIVES: usize = 100;

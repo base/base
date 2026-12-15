@@ -494,15 +494,15 @@ mod tests {
         },
     };
 
-    use alloy_primitives::{Address, B256, Bytes as AlloyBytes, U256};
+    use alloy_primitives::{Address, B256, Bloom, Bytes as AlloyBytes, U256};
     use async_trait::async_trait;
     use base_common_consensus::DepositReceiptExt;
     use exoware_sdk::{RangeMode, prune_policy::PrunePolicy};
 
     use super::*;
     use crate::{
-        AccountInfo, AuditFinding, ExowareArchive, ReadCache, ReaderLimits, SegmentAuditor,
-        VALUE_PART_LEN,
+        AccountInfo, AuditFinding, ExowareArchive, LogFilter, ReadCache, ReaderLimits,
+        SegmentAuditor, VALUE_PART_LEN,
         test_utils::{
             ChainFixture, FaultyStore, FixtureNode, TEST_N, TestSimulator, bounded, fixture_config,
             publish_through, published, reader,
@@ -569,6 +569,11 @@ mod tests {
                 r.block(10).await,
                 Err(ArchiveError::Unavailable { domain: ArchiveDomain::Receipts, .. })
             ));
+            let filter10 = LogFilter { from: 10, to: 10, ..Default::default() };
+            assert!(matches!(
+                r.logs(&filter10).await,
+                Err(ArchiveError::Unavailable { domain: ArchiveDomain::Receipts, .. })
+            ));
             let auditor = SegmentAuditor::new(archive.clone(), r.config, fixture.verifier());
             let report = auditor.audit_segment(1).await.unwrap();
             assert!(matches!(
@@ -576,7 +581,28 @@ mod tests {
                 [AuditFinding::BlockInvalid { block: 10, .. }]
             ));
 
-            // 2. Regolith deposit-nonce corruption passes receipt root but is rejected on read,
+            // 2. Tampered header with zeroed logs_bloom rejected on wildcard bloom scan.
+            let mut zeroed_bloom = fixture.blocks[3].header.clone();
+            assert_ne!(zeroed_bloom.logs_bloom, Bloom::ZERO, "block 3 emits logs");
+            zeroed_bloom.logs_bloom = Bloom::ZERO;
+            archive
+                .store
+                .put(&[(
+                    ArchiveKey::block(Family::Header, 3),
+                    Bytes::from(BlockCodec::encode_header(&zeroed_bloom)),
+                )])
+                .await
+                .unwrap();
+            let wildcard = LogFilter { from: 1, to: 5, ..Default::default() };
+            assert!(
+                matches!(
+                    r.logs(&wildcard).await,
+                    Err(ArchiveError::Unavailable { domain: ArchiveDomain::Header, .. })
+                ),
+                "wildcard bloom scan must reject tampered header with zeroed bloom"
+            );
+
+            // 3. Regolith deposit-nonce corruption passes receipt root but is rejected on read,
             // and a tampered changeset row must not poison ReadCache once repaired.
             let orig_changes =
                 BlockCodec::encode_account_changes(1, &fixture.blocks[1].account_changes).unwrap();
