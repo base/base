@@ -5,6 +5,11 @@
 /// `storage_features:` is required — every caller must state the fork feature set
 /// the wrapper runs under, so a future feature-sensitive field cannot silently
 /// inherit `StorageFeatures::Legacy`. See [`crate::UpgradeGatedStorageFeatures::from_upgrade`].
+///
+/// This macro is the only constructor of `PrecompileId::Custom` ids in the node. Consumers
+/// rely on that: `eth_simulateV1` treats a `Custom` id as a Base native precompile bound to its
+/// canonical address and rejects moving it. Build every Base native precompile through this
+/// macro, and do not use `Custom` for a precompile that can be relocated.
 macro_rules! base_precompile {
     ($id:expr, storage_features: $storage_features:expr, |$ctx:ident, $calldata:ident| $impl:expr $(,)?) => {{
         ::alloy_evm::precompiles::DynPrecompile::new_stateful(

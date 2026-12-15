@@ -100,6 +100,7 @@ alloy-signer.workspace = true
 reth-network-api.workspace = true
 alloy-signer-local.workspace = true
 reth-execution-types.workspace = true
+base-common-precompiles.workspace = true
 reth-provider = { workspace = true, features = ["test-utils"] }
 
 [[bench]]

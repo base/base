@@ -5,7 +5,7 @@ use alloy_eips::eip2930::{AccessList, AccessListItem, AccessListResult};
 use alloy_evm::{
     env::BlockEnvironment,
     overrides::{OverrideBlockHashes, apply_block_overrides, apply_state_overrides},
-    precompiles::PrecompilesMap,
+    precompiles::{Precompile, PrecompilesMap},
 };
 use alloy_primitives::{B256, U256};
 use alloy_rpc_types_eth::{
@@ -41,6 +41,7 @@ use reth_tasks::CancelOnDrop;
 use revm::{
     context::Block,
     context_interface::{Cfg, result::ResultAndState},
+    precompile::PrecompileId,
     state::EvmState,
 };
 use revm_inspectors::{access_list::AccessListInspector, transfer::TransferInspector};
@@ -584,10 +585,15 @@ where
     Ok(out)
 }
 
-/// Reject lookup-only moves before applying any part of the batch. This error takes precedence
-/// over reth's move validation; batches without such a move keep reth's errors, including for
-/// self-moves. On alloy-evm upgrades, recheck that `addresses()` lists only installed entries:
-/// `get()` also consults the lookup, but `move_precompiles()` can only extract installed entries.
+/// Reject lookup-only moves and moves of installed Base native precompiles before applying any
+/// part of the batch. These errors take precedence over reth's move validation; batches without
+/// such a move keep reth's errors, including for self-moves. On alloy-evm upgrades, recheck that
+/// `addresses()` lists only installed entries: `get()` also consults the lookup, but
+/// `move_precompiles()` can only extract installed entries.
+///
+/// Base native precompiles (created by `base_precompile!` with a [`PrecompileId::Custom`] id) bind
+/// their storage and log emitter to their canonical address, so a relocated copy would still read,
+/// write and log as the source.
 fn apply_base_precompile_overrides(
     state_overrides: &StateOverride,
     precompiles: &mut PrecompilesMap,
@@ -605,6 +611,16 @@ fn apply_base_precompile_overrides(
                 "movePrecompileToAddress is not supported for dynamic precompile {source}"
             )));
         }
+
+        let source_is_base_native = source_is_installed
+            && precompiles.get(source).is_some_and(|precompile| {
+                matches!(precompile.precompile_id(), PrecompileId::Custom(_))
+            });
+        if source_is_base_native {
+            return Err(EthApiError::InvalidParams(format!(
+                "movePrecompileToAddress is not supported for Base native precompile {source}"
+            )));
+        }
     }
     simulate::apply_precompile_overrides(state_overrides, precompiles).map_err(EthApiError::other)
 }
@@ -616,6 +632,7 @@ mod tests {
     use alloy_primitives::{Address, Bytes, address};
     use alloy_rpc_types_eth::state::AccountOverride;
     use base_common_chains::BaseUpgrade;
+    use base_common_precompiles::{BasePrecompiles, NonceManagerStorage};
     use base_execution_chainspec::BaseChainSpecBuilder;
     use jsonrpsee_types::ErrorObjectOwned;
     use reth_chainspec::ForkCondition;
@@ -627,6 +644,7 @@ mod tests {
     const INSTALLED: Address = Address::with_last_byte(1);
     const DEST: Address = address!("0x0000000000000000000000000000000000000100");
     const DEAD: Address = address!("0x000000000000000000000000000000000000dead");
+    const BEEF: Address = address!("0x000000000000000000000000000000000000beef");
 
     fn precompiles_with_lookup() -> PrecompilesMap {
         let mut map = PrecompilesMap::from_static(Precompiles::cancun());
@@ -688,6 +706,38 @@ mod tests {
                 .unwrap_err();
             assert_eq!(ErrorObjectOwned::from(err).code(), -32602);
         }
+    }
+
+    #[test]
+    fn apply_base_precompile_overrides_rejects_installed_native_source_atomically() {
+        let mut map = BasePrecompiles::new_with_spec(BaseUpgrade::Cobalt).install();
+        let native = NonceManagerStorage::ADDRESS;
+        let overrides = moves(&[(native, DEAD), (INSTALLED, BEEF)]);
+        let err = apply_base_precompile_overrides(&overrides, &mut map).unwrap_err();
+        assert!(matches!(err, EthApiError::InvalidParams(msg) if msg ==
+            format!("movePrecompileToAddress is not supported for Base native precompile {native}")));
+        assert!(map.get(&native).is_some());
+        assert!(map.get(&INSTALLED).is_some());
+        assert!(map.get(&DEAD).is_none());
+        assert!(map.get(&BEEF).is_none());
+    }
+
+    #[test]
+    fn apply_base_precompile_overrides_moves_ethereum_precompile_beside_natives() {
+        let mut map = BasePrecompiles::new_with_spec(BaseUpgrade::Cobalt).install();
+        apply_base_precompile_overrides(&moves(&[(INSTALLED, BEEF)]), &mut map).unwrap();
+        assert!(map.get(&BEEF).is_some());
+        assert!(map.get(&INSTALLED).is_none());
+    }
+
+    #[test]
+    fn apply_base_precompile_overrides_keeps_reth_self_move_error_for_native() {
+        let mut map = BasePrecompiles::new_with_spec(BaseUpgrade::Cobalt).install();
+        let native = NonceManagerStorage::ADDRESS;
+        let err =
+            apply_base_precompile_overrides(&moves(&[(native, native)]), &mut map).unwrap_err();
+        assert_eq!(ErrorObjectOwned::from(err).code(), -38022);
+        assert!(map.get(&native).is_some());
     }
 
     fn denim_spec() -> BaseChainSpec {
