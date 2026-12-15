@@ -694,7 +694,8 @@ where
     ///    current base fee and blob base fee instead, with the fee overrides
     ///    as a floor up to the policy's upper bound.
     /// 4. Build a [`TransactionRequest`] with all fields set manually
-    /// 5. Estimate gas via the provider; use `max(estimate, candidate.gas_limit)` as floor
+    /// 5. Estimate gas via the provider, add the candidate's margin, and use
+    ///    `max(estimate, candidate.gas_limit)` as floor
     /// 6. Assign nonce via [`NonceManager::next_nonce`]
     /// 7. Sign and RLP-encode to raw transaction bytes
     ///
@@ -873,6 +874,8 @@ where
         .map_err(|_| self.rpc_error("estimate_gas timed out"))?
         .map_err(|e| self.classify_and_record_rpc(&e))?;
         tx_request.sidecar = sidecar_stash;
+        let estimated = estimated
+            .saturating_add(estimated.saturating_mul(candidate.gas_estimate_margin_percent) / 100);
         let gas_floor = fee_overrides.as_ref().map_or(0, |fo| fo.gas_limit_floor);
         let gas_limit = candidate.gas_limit.max(gas_floor).max(estimated);
         tx_request = tx_request.with_gas_limit(gas_limit);
@@ -4007,5 +4010,41 @@ mod tests {
             "gas_limit should be >= 21,000 for a value transfer, got {}",
             prepared.gas_limit,
         );
+    }
+
+    #[rstest]
+    #[case::no_margin(0, 100_000)]
+    #[case::twenty_percent_margin(20, 120_000)]
+    #[tokio::test]
+    async fn prepare_adds_the_candidate_margin_to_the_gas_estimate(
+        #[case] gas_estimate_margin_percent: u64,
+        #[case] expected_gas_limit: u64,
+    ) {
+        let asserter = Asserter::new();
+        asserter.push_success(&1u64);
+        asserter.push_success(&100_000u64);
+        let manager = SimpleTxManager::from_wallet(
+            mocked(&asserter),
+            EthereumWallet::from(PrivateKeySigner::random()),
+            TxManagerConfig::default(),
+            1,
+            Arc::new(NoopTxMetrics),
+        )
+        .await
+        .unwrap();
+        let candidate = TxCandidate {
+            to: Some(Address::with_last_byte(0x42)),
+            gas_estimate_margin_percent,
+            ..Default::default()
+        };
+        let caps = GasPriceCaps { gas_tip_cap: 1, gas_fee_cap: 2, raw_gas_fee_cap: 2 };
+
+        let (prepared, _) = manager
+            .prepare_with_initial_caps(&candidate, None, Some(caps), Some(0), None)
+            .await
+            .unwrap();
+
+        assert_eq!(prepared.gas_limit, expected_gas_limit);
+        assert_eq!(decode_eip1559(&prepared).gas_limit, expected_gas_limit);
     }
 }

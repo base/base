@@ -23,6 +23,9 @@ pub struct TxCandidate {
     pub to: Option<Address>,
     /// Gas limit. `0` means auto-estimate.
     pub gas_limit: u64,
+    /// Extra gas added to the `eth_estimateGas` result, as a percentage of the estimate.
+    /// `0` adds none. Set it when execution can cost more at inclusion than at estimation.
+    pub gas_estimate_margin_percent: u64,
     /// ETH value to send.
     pub value: U256,
 }
