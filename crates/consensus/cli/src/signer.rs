@@ -8,7 +8,6 @@ use std::{path::PathBuf, str::FromStr};
 use alloy_primitives::{Address, B256};
 use alloy_signer::{Signer, k256::ecdsa};
 use alloy_signer_local::PrivateKeySigner;
-use base_consensus_peers::SecretKeyLoader;
 use base_consensus_sources::{BlockSigner, ClientCert, RemoteSigner};
 use clap::Parser;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
@@ -24,7 +23,7 @@ pub struct SignerArgs {
         conflicts_with = "endpoint"
     )]
     pub sequencer_key: Option<B256>,
-    /// An optional path to a file containing the sequencer private key.
+    /// Path to an existing file containing the hex-encoded sequencer private key.
     /// This is mutually exclusive with `p2p.sequencer.key`.
     #[arg(
         long = "p2p.sequencer.key.path",
@@ -90,9 +89,22 @@ pub enum SignerArgsParseError {
     /// The sequencer key is invalid.
     #[error("sequencer key is invalid")]
     SequencerKeyInvalid(#[from] ecdsa::Error),
-    /// Failed to load sequencer key from file.
-    #[error("failed to load sequencer key from file")]
-    SequencerKeyFileError(#[from] base_consensus_peers::KeypairError),
+    /// The configured sequencer key file could not be read.
+    #[error("failed to read sequencer key file {}: {source}", path.display())]
+    SequencerKeyFileRead {
+        /// Configured key path.
+        path: PathBuf,
+        /// Underlying filesystem error.
+        source: std::io::Error,
+    },
+    /// The file does not contain a hex-encoded 32-byte key.
+    #[error("expected a hex-encoded 32-byte sequencer key in {}", path.display())]
+    SequencerKeyFileDecode {
+        /// Configured key path.
+        path: PathBuf,
+        /// Hex decoding error.
+        source: alloy_primitives::hex::FromHexError,
+    },
     /// The address is required if `signer.endpoint` is provided.
     #[error("address is required when `signer.endpoint` is provided")]
     AddressRequired,
@@ -134,12 +146,14 @@ impl SignerArgs {
         match (self.sequencer_key, &self.sequencer_key_path) {
             (Some(key), None) => Ok(Some(key)),
             (None, Some(path)) => {
-                let keypair = SecretKeyLoader::load(path)?;
-                // Extract the private key bytes from the secp256k1 keypair
-                let secp256k1_keypair = keypair
-                    .try_into_secp256k1()
-                    .map_err(|_| SignerArgsParseError::SequencerKeyInvalid(ecdsa::Error::new()))?;
-                Ok(Some(B256::from_slice(&secp256k1_keypair.secret().to_bytes())))
+                // Unlike a P2P identity, a replacement signing key would be rejected by peers.
+                let contents = std::fs::read_to_string(path).map_err(|source| {
+                    SignerArgsParseError::SequencerKeyFileRead { path: path.clone(), source }
+                })?;
+                let key = B256::from_str(contents.trim()).map_err(|source| {
+                    SignerArgsParseError::SequencerKeyFileDecode { path: path.clone(), source }
+                })?;
+                Ok(Some(key))
             }
             (Some(_), Some(_)) => Err(SignerArgsParseError::ConflictingSequencerKeyInputs),
             (None, None) => Ok(None),
@@ -183,5 +197,45 @@ impl SignerArgs {
             client_cert,
             headers,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_sequencer_key_fails_without_creating_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sequencer.key");
+        let args = SignerArgs { sequencer_key_path: Some(path.clone()), ..Default::default() };
+
+        let err = args.config(1).unwrap_err();
+        assert!(err.to_string().contains(&path.display().to_string()));
+        assert!(!path.try_exists().unwrap());
+    }
+
+    #[test]
+    fn unreadable_sequencer_key_reports_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        let args = SignerArgs { sequencer_key_path: Some(path.clone()), ..Default::default() };
+
+        let err = args.config(1).unwrap_err();
+        assert!(err.to_string().contains(&path.display().to_string()));
+    }
+
+    #[test]
+    fn sequencer_key_file_accepts_hex_with_prefix_and_whitespace() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sequencer.key");
+        let key = B256::repeat_byte(1);
+        std::fs::write(&path, format!("  {key:#x}\r\n")).unwrap();
+        let args = SignerArgs { sequencer_key_path: Some(path), ..Default::default() };
+
+        let Some(BlockSigner::Local(signer)) = args.config(1).unwrap() else {
+            panic!("expected local sequencer signer");
+        };
+        assert_eq!(signer.to_bytes(), key);
     }
 }
