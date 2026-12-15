@@ -856,8 +856,8 @@ pub struct HeartbeatProofJob {
     pub worker_id: String,
     /// Lock duration in seconds. Callers must resolve the server default first.
     pub lock_duration_seconds: u32,
-    /// Maximum total claim age in seconds. The renewed lease never extends past
-    /// `claimed_at` plus this age, so a claim older than it is not renewed.
+    /// Maximum total claim age in seconds. The first heartbeat after the claim reaches
+    /// this age ends the claim instead of renewing it.
     pub max_claim_age_seconds: u32,
 }
 
@@ -909,7 +909,8 @@ pub enum HeartbeatOutcome {
     /// The lock matched the job but had expired.
     Expired(ProofJob),
     /// The lock matched the job, but the claim reached its maximum total age, so the
-    /// lease was not renewed. The job is reclaimable like any lapsed lease.
+    /// heartbeat ended the lease instead of renewing it. The job is reclaimable like
+    /// any lapsed lease.
     ClaimAgeExceeded(ProofJob),
     /// The job is already terminal.
     Terminal(ProofJob),

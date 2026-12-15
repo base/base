@@ -81,8 +81,9 @@ struct ServiceArgs {
     )]
     worker_max_lock_duration_seconds: u32,
 
-    /// Maximum total age of a worker claim. Heartbeats cannot renew a lease past
-    /// it, so a stalled worker loses the job to the reclaim and retry-limit path.
+    /// Maximum total age of a worker claim. The first heartbeat after a claim reaches
+    /// it ends the claim, so a live worker can hold a job up to one heartbeat interval
+    /// past it. A worker that stops heartbeating loses the job when its lease lapses.
     #[arg(
         long,
         env = "WORKER_MAX_CLAIM_AGE_SECONDS",
@@ -252,10 +253,6 @@ impl ServiceArgs {
             );
         }
 
-        if self.worker_max_claim_age_seconds == 0 {
-            eyre::bail!("WORKER_MAX_CLAIM_AGE_SECONDS must be greater than zero");
-        }
-
         if self.worker_max_lock_duration_seconds > self.worker_max_claim_age_seconds {
             eyre::bail!(
                 "WORKER_MAX_LOCK_DURATION_SECONDS must be less than or equal to \
@@ -314,17 +311,6 @@ mod tests {
         ]);
 
         assert!(validation_error(&args).contains("WORKER_DEFAULT_LOCK_DURATION_SECONDS"));
-    }
-
-    #[test]
-    fn validate_config_rejects_zero_claim_age() {
-        let mut args = parse(&[]);
-        args.worker_max_claim_age_seconds = 0;
-
-        assert!(
-            validation_error(&args)
-                .contains("WORKER_MAX_CLAIM_AGE_SECONDS must be greater than zero")
-        );
     }
 
     #[test]

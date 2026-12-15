@@ -35,14 +35,18 @@ pub struct WorkerApiConfig {
     pub default_lock_duration_seconds: u32,
     /// Upper bound a worker-requested lock duration is clamped to.
     pub max_lock_duration_seconds: u32,
-    /// Maximum total age of a claim; heartbeats cannot renew a lease past it.
+    /// Maximum total age of a claim; the first heartbeat after a claim reaches it ends
+    /// the claim instead of renewing the lease.
     pub max_claim_age_seconds: u32,
 }
 
 impl WorkerApiConfig {
     /// Default maximum claim age: 24 hours, matching the default SP1 cluster and
     /// network proof timeouts. It bounds how long a stalled worker holds a job; a
-    /// proof still running at that age costs one attempt.
+    /// proof still running at that age costs one attempt. A live worker's claim can
+    /// outlive the cap by up to one heartbeat interval, because the cap is enforced
+    /// on the next heartbeat; a worker that stops heartbeating loses the job when its
+    /// ordinary lease lapses.
     pub const DEFAULT_MAX_CLAIM_AGE_SECONDS: u32 = 24 * 60 * 60;
 
     /// Create worker API tuning.
@@ -68,10 +72,15 @@ impl WorkerApiConfig {
     ///
     /// # Panics
     ///
-    /// Panics if the default lock duration exceeds the max lock duration, if the max
+    /// Panics if the default lock duration is zero (an initial claim would already be
+    /// expired), if the default lock duration exceeds the max lock duration, if the max
     /// claim age is zero, or if the max lock duration exceeds the max claim age (an
     /// initial lease would then outlive the claim-age bound).
     pub const fn validate(&self) {
+        assert!(
+            self.default_lock_duration_seconds > 0,
+            "default lock duration must be greater than zero"
+        );
         assert!(
             self.default_lock_duration_seconds <= self.max_lock_duration_seconds,
             "default lock duration must not exceed max lock duration"
@@ -272,9 +281,20 @@ mod tests {
     #[should_panic(expected = "max claim age must be greater than zero")]
     fn worker_api_config_validate_rejects_zero_claim_age() {
         WorkerApiConfig {
-            default_lock_duration_seconds: 0,
-            max_lock_duration_seconds: 0,
+            default_lock_duration_seconds: 300,
+            max_lock_duration_seconds: 3600,
             max_claim_age_seconds: 0,
+        }
+        .validate();
+    }
+
+    #[test]
+    #[should_panic(expected = "default lock duration must be greater than zero")]
+    fn worker_api_config_validate_rejects_zero_default_lock_duration() {
+        WorkerApiConfig {
+            default_lock_duration_seconds: 0,
+            max_lock_duration_seconds: 3600,
+            max_claim_age_seconds: 7200,
         }
         .validate();
     }

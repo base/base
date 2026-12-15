@@ -522,6 +522,13 @@ impl ProofRequestRepo {
     }
 
     /// Extend the lock for the currently owned worker proof job (`heartbeat`).
+    ///
+    /// A claim younger than `max_claim_age_seconds` renews to `NOW()` plus the lock
+    /// duration. The first heartbeat after the claim reaches that age ends it instead:
+    /// the lease is set to `claimed_at` plus the maximum age, which is already past, so
+    /// the job is reclaimable at once. Renewing in full until then keeps the worker's
+    /// heartbeat cadence steady; a worker that stops heartbeating still loses the job
+    /// when its ordinary lease lapses.
     pub async fn heartbeat_proof_job(&self, req: HeartbeatProofJob) -> Result<HeartbeatOutcome> {
         let session_id = canonical_session_id(&req.session_id)
             .map_err(|e| sqlx::Error::InvalidArgument(e.to_string()))?;
@@ -534,10 +541,11 @@ impl ProofRequestRepo {
                     THEN NOW()
                     ELSE last_heartbeat_at
                 END,
-                lock_expires_at = LEAST(
-                    NOW() + ($4)::double precision * INTERVAL '1 second',
-                    claimed_at + ($5)::double precision * INTERVAL '1 second'
-                )
+                lock_expires_at = CASE
+                    WHEN COALESCE(claimed_at + ($5)::double precision * INTERVAL '1 second' > NOW(), TRUE)
+                    THEN NOW() + ($4)::double precision * INTERVAL '1 second'
+                    ELSE claimed_at + ($5)::double precision * INTERVAL '1 second'
+                END
             WHERE COALESCE(session_id, id::text) = $1
               AND job_status = 'CLAIMED'
               AND lock_id = $2
@@ -559,8 +567,6 @@ impl ProofRequestRepo {
             .await?;
 
         if let Some(row) = row {
-            // A claim past its maximum age gets a lease already in the past and no
-            // heartbeat: it is expired now and reclaimable like any lapsed lease.
             let job = row_to_proof_job(&row)?;
             return Ok(if row.try_get("within_claim_age")? {
                 HeartbeatOutcome::Updated(job)
@@ -573,7 +579,6 @@ impl ProofRequestRepo {
             return Ok(HeartbeatOutcome::NotFound);
         };
 
-        let now = Utc::now();
         match ClaimAuth::classify(
             JobLockState {
                 status: job.job_status,
@@ -583,19 +588,19 @@ impl ProofRequestRepo {
             },
             req.lock_id,
             &req.worker_id,
-            now,
+            Utc::now(),
         ) {
             ClaimAuth::Authorized => Ok(HeartbeatOutcome::Unknown(job)),
             ClaimAuth::Terminal => Ok(HeartbeatOutcome::Terminal(job)),
             ClaimAuth::NotClaimed => Ok(HeartbeatOutcome::NotClaimed(job)),
             ClaimAuth::StaleLock => Ok(HeartbeatOutcome::StaleLock(job)),
-            // A lease that ran all the way to the claim's maximum age was ended by the age
-            // bound. One that lapsed earlier was ended by a missed heartbeat, even if the
-            // heartbeat arrives after the claim would have aged out.
+            // Only the age bound sets the lease to exactly `claimed_at` plus the maximum age,
+            // so that value marks a repeat heartbeat after the claim was ended for age. Any
+            // other lapsed lease was ended by a missed heartbeat.
             ClaimAuth::Expired => {
                 let max_claim_age = TimeDelta::seconds(i64::from(req.max_claim_age_seconds));
                 let ended_by_age = job.claimed_at.zip(job.lock_expires_at).is_some_and(
-                    |(claimed_at, expires_at)| expires_at >= claimed_at + max_claim_age,
+                    |(claimed_at, expires_at)| expires_at == claimed_at + max_claim_age,
                 );
                 if ended_by_age {
                     Ok(HeartbeatOutcome::ClaimAgeExceeded(job))

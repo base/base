@@ -206,11 +206,10 @@ impl ProverServiceServer {
                     max_claim_age_seconds = self.config.worker.max_claim_age_seconds,
                     "worker proof job claim exceeded its maximum age"
                 );
-                Err(reject_ownership(
-                    "heartbeat",
-                    &session_id,
-                    "claim has exceeded its maximum age",
-                ))
+                metrics::record_claim_age_exceeded(&job);
+                Err(failed_precondition(format!(
+                    "heartbeat rejected for session_id {session_id}: claim has exceeded its maximum age"
+                )))
             }
             HeartbeatOutcome::Terminal(job)
                 if job.error_message.as_deref() == Some(PROOF_REQUEST_CANCELLED_MESSAGE) =>
