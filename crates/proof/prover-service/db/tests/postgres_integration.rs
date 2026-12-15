@@ -31,11 +31,15 @@ use base_prover_service_protocol::{
     SnarkPlonkProofRequest, SnarkPlonkProofResult, TeeKind as ProtocolTeeKind, TeeProofRequest,
     TeeProofResult, ZkBackend, ZkProofRequest, ZkProofResult, ZkVm,
 };
+use chrono::TimeDelta;
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use uuid::Uuid;
 
 /// Proof request retry cap; must match prover `MAX_PROOF_RETRIES` default (`3`).
 const TEST_MAX_PROOF_RETRIES: i32 = 3;
+
+/// Claim-age bound for heartbeats in tests that do not exercise it (24 hours).
+const TEST_MAX_CLAIM_AGE_SECONDS: u32 = 86_400;
 
 /// Connect to the test database using `DATABASE_URL` env var.
 async fn test_pool() -> PgPool {
@@ -1235,6 +1239,7 @@ async fn test_heartbeat_proof_job_guards_current_expired_and_reclaimed_locks() {
             lock_id: first_lock,
             worker_id: "first-worker".to_owned(),
             lock_duration_seconds: 7200,
+            max_claim_age_seconds: TEST_MAX_CLAIM_AGE_SECONDS,
         })
         .await
         .unwrap();
@@ -1252,6 +1257,7 @@ async fn test_heartbeat_proof_job_guards_current_expired_and_reclaimed_locks() {
             lock_id: Uuid::new_v4(),
             worker_id: "first-worker".to_owned(),
             lock_duration_seconds: 7200,
+            max_claim_age_seconds: TEST_MAX_CLAIM_AGE_SECONDS,
         })
         .await
         .unwrap();
@@ -1265,6 +1271,7 @@ async fn test_heartbeat_proof_job_guards_current_expired_and_reclaimed_locks() {
             lock_id: first_lock,
             worker_id: "first-worker".to_owned(),
             lock_duration_seconds: 3600,
+            max_claim_age_seconds: TEST_MAX_CLAIM_AGE_SECONDS,
         })
         .await
         .unwrap();
@@ -1283,10 +1290,80 @@ async fn test_heartbeat_proof_job_guards_current_expired_and_reclaimed_locks() {
             lock_id: first_lock,
             worker_id: "first-worker".to_owned(),
             lock_duration_seconds: 3600,
+            max_claim_age_seconds: TEST_MAX_CLAIM_AGE_SECONDS,
         })
         .await
         .unwrap();
     assert!(matches!(stale, HeartbeatOutcome::StaleLock(_)));
+}
+
+#[tokio::test]
+#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+async fn test_heartbeat_proof_job_bounds_total_claim_age() {
+    let pool = test_pool().await;
+    let repo = test_repo(pool.clone());
+    let heartbeat = |job: &base_prover_service_db::ProofJob, worker_id: &str, lock_secs| {
+        repo.heartbeat_proof_job(HeartbeatProofJob {
+            session_id: job.session_id.clone(),
+            lock_id: job.lock_id.expect("claimed job has lock"),
+            worker_id: worker_id.to_owned(),
+            lock_duration_seconds: lock_secs,
+            max_claim_age_seconds: 3600,
+        })
+    };
+    let backdate_claim = |id: Uuid| {
+        sqlx::query(
+            "UPDATE proof_requests SET claimed_at = NOW() - INTERVAL '2 hours' WHERE id = $1",
+        )
+        .bind(id)
+        .execute(&pool)
+    };
+
+    drain_claimable_tee_jobs(&repo).await;
+    let id = repo.create(tee_request()).await.unwrap();
+    let first = repo
+        .claim_next_proof_job(tee_claim("age-worker-a", 2))
+        .await
+        .unwrap()
+        .expect("first claim should succeed");
+    let claimed_at = first.claimed_at.expect("claim sets claimed_at");
+
+    // A claim younger than the maximum age renews, but never past claimed_at + 1 hour.
+    let HeartbeatOutcome::Updated(renewed) = heartbeat(&first, "age-worker-a", 7200).await.unwrap()
+    else {
+        panic!("heartbeat on a young claim should renew");
+    };
+    assert_eq!(renewed.lock_expires_at, Some(claimed_at + TimeDelta::hours(1)));
+
+    // Past the maximum age the renewal is refused and the lease ends immediately.
+    backdate_claim(id).await.unwrap();
+    let refused = heartbeat(&first, "age-worker-a", 300).await.unwrap();
+    assert!(matches!(refused, HeartbeatOutcome::Expired(_)), "got {refused:?}");
+
+    // The job is reclaimable while attempts remain, and the new claim starts a fresh age.
+    let second = repo
+        .claim_next_proof_job(tee_claim("age-worker-b", 2))
+        .await
+        .unwrap()
+        .expect("an over-age claim should be reclaimable");
+    assert_eq!(second.id, id);
+    assert_eq!(second.attempt, 2);
+    let renewed = heartbeat(&second, "age-worker-b", 300).await.unwrap();
+    assert!(matches!(renewed, HeartbeatOutcome::Updated(_)), "got {renewed:?}");
+
+    // With attempts exhausted, the reaper fails the over-age claim.
+    backdate_claim(id).await.unwrap();
+    let refused = heartbeat(&second, "age-worker-b", 300).await.unwrap();
+    assert!(matches!(refused, HeartbeatOutcome::Expired(_)), "got {refused:?}");
+    let failed = repo
+        .fail_expired_proof_jobs(FailExpiredProofJobs {
+            max_attempts: 2,
+            batch_size: 100,
+            error_message: "worker lock expired after retry budget",
+        })
+        .await
+        .unwrap();
+    assert!(failed.iter().any(|job| job.id == id), "exhausted over-age job should fail");
 }
 
 #[tokio::test]
@@ -1690,6 +1767,7 @@ async fn test_fail_expired_proof_jobs_enforces_retry_exhaustion() {
             lock_id: second.lock_id.expect("second claim has lock"),
             worker_id: "retry-worker-b".to_owned(),
             lock_duration_seconds: 3600,
+            max_claim_age_seconds: TEST_MAX_CLAIM_AGE_SECONDS,
         })
         .await
         .unwrap();

@@ -174,6 +174,7 @@ impl ProverServiceServer {
                     self.config.worker,
                     lock_duration_seconds,
                 ),
+                max_claim_age_seconds: self.config.worker.max_claim_age_seconds,
             })
             .await
             .map_err(|e| internal(format!("Database error: {e}")))?;

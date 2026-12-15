@@ -530,13 +530,16 @@ impl ProofRequestRepo {
             r#"
             UPDATE proof_requests
             SET last_heartbeat_at = NOW(),
-                lock_expires_at = NOW() + ($4)::double precision * INTERVAL '1 second'
+                lock_expires_at = LEAST(
+                    NOW() + ($4)::double precision * INTERVAL '1 second',
+                    claimed_at + ($5)::double precision * INTERVAL '1 second'
+                )
             WHERE COALESCE(session_id, id::text) = $1
               AND job_status = 'CLAIMED'
               AND lock_id = $2
               AND worker_id = $3
               AND lock_expires_at > NOW()
-            RETURNING {columns}
+            RETURNING {columns}, lock_expires_at > NOW() AS lock_renewed
             "#
         );
 
@@ -545,11 +548,19 @@ impl ProofRequestRepo {
             .bind(req.lock_id)
             .bind(&req.worker_id)
             .bind(i64::from(req.lock_duration_seconds))
+            .bind(i64::from(req.max_claim_age_seconds))
             .fetch_optional(&self.pool)
             .await?;
 
         if let Some(row) = row {
-            return row_to_proof_job(&row).map(HeartbeatOutcome::Updated);
+            // A claim past its maximum age gets a lease already in the past: it is
+            // expired now and reclaimable like any lapsed lease.
+            let job = row_to_proof_job(&row)?;
+            return Ok(if row.try_get("lock_renewed")? {
+                HeartbeatOutcome::Updated(job)
+            } else {
+                HeartbeatOutcome::Expired(job)
+            });
         }
 
         let Some(job) = self.get_proof_job_by_canonical_session_id(&session_id).await? else {

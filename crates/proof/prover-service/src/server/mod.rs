@@ -35,12 +35,22 @@ pub struct WorkerApiConfig {
     pub default_lock_duration_seconds: u32,
     /// Upper bound a worker-requested lock duration is clamped to.
     pub max_lock_duration_seconds: u32,
+    /// Maximum total age of a claim; heartbeats cannot renew a lease past it.
+    pub max_claim_age_seconds: u32,
 }
 
 impl WorkerApiConfig {
-    /// Create worker API tuning.
+    /// Default maximum claim age: 24 hours, the default SP1 cluster and network
+    /// proof timeout, so a claim never expires before its proving backend gives up.
+    pub const DEFAULT_MAX_CLAIM_AGE_SECONDS: u32 = 24 * 60 * 60;
+
+    /// Create worker API tuning with the default maximum claim age.
     pub const fn new(default_lock_duration_seconds: u32, max_lock_duration_seconds: u32) -> Self {
-        let config = Self { default_lock_duration_seconds, max_lock_duration_seconds };
+        let config = Self {
+            default_lock_duration_seconds,
+            max_lock_duration_seconds,
+            max_claim_age_seconds: Self::DEFAULT_MAX_CLAIM_AGE_SECONDS,
+        };
         config.validate();
         config
     }
@@ -201,7 +211,11 @@ mod tests {
 
         assert_eq!(
             config,
-            WorkerApiConfig { default_lock_duration_seconds: 300, max_lock_duration_seconds: 3600 }
+            WorkerApiConfig {
+                default_lock_duration_seconds: 300,
+                max_lock_duration_seconds: 3600,
+                max_claim_age_seconds: 86_400,
+            }
         );
     }
 

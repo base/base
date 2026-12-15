@@ -856,6 +856,9 @@ pub struct HeartbeatProofJob {
     pub worker_id: String,
     /// Lock duration in seconds. Callers must resolve the server default first.
     pub lock_duration_seconds: u32,
+    /// Maximum total claim age in seconds. The renewed lease never extends past
+    /// `claimed_at` plus this age, so a claim older than it is not renewed.
+    pub max_claim_age_seconds: u32,
 }
 
 /// Parameters for abandoning the currently owned worker proof job.

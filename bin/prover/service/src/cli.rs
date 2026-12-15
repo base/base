@@ -81,6 +81,16 @@ struct ServiceArgs {
     )]
     worker_max_lock_duration_seconds: u32,
 
+    /// Maximum total age of a worker claim. Heartbeats cannot renew a lease past
+    /// it, so a stalled worker loses the job to the reclaim and retry-limit path.
+    #[arg(
+        long,
+        env = "WORKER_MAX_CLAIM_AGE_SECONDS",
+        default_value_t = WorkerApiConfig::DEFAULT_MAX_CLAIM_AGE_SECONDS,
+        value_parser = clap::value_parser!(u32).range(1..)
+    )]
+    worker_max_claim_age_seconds: u32,
+
     #[arg(
         long,
         env = "WORKER_QUEUE_RECLAIM_ATTEMPTS",
@@ -148,10 +158,13 @@ impl ServiceArgs {
 
         let server_config = ServerConfig {
             max_proof_retries: self.max_proof_retries,
-            worker: WorkerApiConfig::new(
-                self.worker_default_lock_duration_seconds,
-                self.worker_max_lock_duration_seconds,
-            ),
+            worker: WorkerApiConfig {
+                max_claim_age_seconds: self.worker_max_claim_age_seconds,
+                ..WorkerApiConfig::new(
+                    self.worker_default_lock_duration_seconds,
+                    self.worker_max_lock_duration_seconds,
+                )
+            },
             worker_queue: WorkerQueueConfig {
                 reclaim_attempts: self.worker_queue_reclaim_attempts,
                 reaper_batch_size: self.worker_queue_reaper_batch_size,
@@ -238,6 +251,13 @@ impl ServiceArgs {
             eyre::bail!(
                 "WORKER_DEFAULT_LOCK_DURATION_SECONDS must be less than or equal to \
                  WORKER_MAX_LOCK_DURATION_SECONDS"
+            );
+        }
+
+        if self.worker_max_lock_duration_seconds > self.worker_max_claim_age_seconds {
+            eyre::bail!(
+                "WORKER_MAX_LOCK_DURATION_SECONDS must be less than or equal to \
+                 WORKER_MAX_CLAIM_AGE_SECONDS"
             );
         }
 
