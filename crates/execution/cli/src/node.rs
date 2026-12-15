@@ -3,6 +3,7 @@
 use std::{net::Ipv4Addr, path::PathBuf, sync::Arc};
 
 use base_execution_chainspec::BaseChainSpec;
+use base_exoware_archive_rpc::ExowareArchiveArgs;
 use base_node_runner::{BaseNodeBuilder, LaunchedBaseNode};
 use base_upgrade_signal::UpgradeSignalStartupMode;
 use clap::{Args, value_parser};
@@ -170,6 +171,10 @@ pub struct ExecutionNodeArgs {
     /// Shadow indexer `ExEx` arguments.
     #[command(flatten)]
     pub shadow_indexer: ShadowIndexerArgs,
+
+    /// Exoware archive (`--archive.exoware.*`) arguments.
+    #[command(flatten)]
+    pub exoware_archive: ExowareArchiveArgs,
 }
 
 impl ExecutionNodeArgs {
@@ -180,7 +185,8 @@ impl ExecutionNodeArgs {
             node_config: runtime.node_config,
             standard: StandardNodeArgs::from(self.standard)
                 .with_metering(self.metering)
-                .with_shadow_indexer(self.shadow_indexer),
+                .with_shadow_indexer(self.shadow_indexer)
+                .with_exoware_archive(self.exoware_archive),
             with_unused_ports: runtime.with_unused_ports,
             upgrade_signal_startup: runtime.upgrade_signal_startup,
         }
@@ -398,6 +404,63 @@ mod tests {
         assert_eq!(
             launch_config.standard.metering.metering_metered_opcodes,
             vec!["SSTORE".to_string()]
+        );
+    }
+
+    /// The `--archive.exoware.*` flags parse on the shared execution args and reach the
+    /// launch config's standard node args unchanged.
+    #[test]
+    fn standard_execution_args_parse_exoware_archive_separately() {
+        let off = CommandParser::<ExecutionNodeArgs>::parse_from(["reth"]).args;
+        assert_eq!(off.exoware_archive, ExowareArchiveArgs::default(), "no flags keeps defaults");
+
+        let args = CommandParser::<ExecutionNodeArgs>::parse_from([
+            "reth",
+            "--archive.exoware.url",
+            "http://127.0.0.1:8080",
+            "--archive.exoware.export",
+            "--archive.exoware.segment-blocks",
+            "64",
+            "--archive.exoware.min-retention-margin",
+            "32",
+        ])
+        .args;
+        let expected = ExowareArchiveArgs {
+            archive_exoware_url: Some("http://127.0.0.1:8080".to_string()),
+            archive_exoware_export: true,
+            archive_exoware_segment_blocks: 64,
+            archive_exoware_min_retention_margin: 32,
+            ..ExowareArchiveArgs::default()
+        };
+        assert_eq!(args.exoware_archive, expected, "archive flags land in the flattened args");
+
+        let launch_config = args.into_launch_config(Arc::new(BaseChainSpec::devnet()));
+        assert_eq!(
+            launch_config.standard.exoware_archive, expected,
+            "archive args reach the standard node args"
+        );
+    }
+
+    /// `base rpc` refuses an invalid `--archive.exoware.namespace` at parse time with the
+    /// store's rule in the message.
+    #[test]
+    fn standard_execution_args_refuse_invalid_exoware_namespace() {
+        let err = CommandParser::<ExecutionNodeArgs>::try_parse_from([
+            "reth",
+            "--archive.exoware.url",
+            "http://127.0.0.1:8080",
+            "--archive.exoware.namespace",
+            "pr6735-run2",
+        ])
+        .expect_err("a namespace without the trailing slash");
+        assert_eq!(
+            err.kind(),
+            clap::error::ErrorKind::ValueValidation,
+            "refused as invalid: {err}"
+        );
+        assert!(
+            err.to_string().contains("namespace \"pr6735-run2\" must match ^[a-z0-9-]+/$"),
+            "the error states the rule: {err}"
         );
     }
 

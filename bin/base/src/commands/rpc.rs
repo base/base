@@ -151,6 +151,7 @@ mod tests {
 
     use base_consensus_cli::ConsensusNodeConfigArgs;
     use base_execution_chainspec::BaseChainSpec;
+    use base_exoware_archive_rpc::ExowareArchiveArgs;
     use clap::Parser;
 
     use crate::{cli::BaseCli, commands::BaseCommand, config::ChainArg};
@@ -353,6 +354,35 @@ mod tests {
         assert!(rpc.execution_chain.is_some());
         assert_eq!(rpc.consensus.rpc_flags.listen_port, 8549);
         assert_eq!(rpc.consensus.p2p_flags.network.listen_tcp_port, 8003);
+    }
+
+    /// `base rpc` accepts the `--archive.exoware.*` flags without clashing with the execution
+    /// or consensus args, and they reach the standard node args of the launch config.
+    #[test]
+    fn parses_exoware_archive_args() {
+        let cli = BaseCli::parse_from(rpc_args(&[
+            "base",
+            "rpc",
+            "--archive.exoware.url",
+            "http://host.containers.internal:8080",
+            "--archive.exoware.export",
+        ]));
+
+        let BaseCommand::Rpc(rpc) = cli.command else {
+            panic!("expected rpc command");
+        };
+
+        let launch_config = rpc.execution.into_launch_config(BaseChainSpec::devnet().into());
+
+        assert_eq!(
+            launch_config.standard.exoware_archive,
+            ExowareArchiveArgs {
+                archive_exoware_url: Some("http://host.containers.internal:8080".to_string()),
+                archive_exoware_export: true,
+                ..ExowareArchiveArgs::default()
+            },
+            "archive flags reach the standard node args"
+        );
     }
 
     #[test]
