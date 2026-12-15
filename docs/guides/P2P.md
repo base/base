@@ -221,6 +221,12 @@ hardcoded into the client. The bootnode responds to FINDNODE requests, giving th
 set of peers. From there, the new node performs several random lookups to fill its routing table,
 and within minutes it has a healthy set of diverse peers.
 
+The consensus `bootnode` command writes `--p2p.enr-output` once at startup. If it listens on
+`0.0.0.0` or `::` without a concrete advertised IP, it warns and starts normally, but peers cannot
+dial the exported ENR. Discovery can learn an IP later without updating the file. Set
+`--p2p.advertise.ip` to an IP peers can reach, then restart the bootnode or regenerate the record
+with `bootnode-enr` using the same key and ports. Distribute the new ENR to peers.
+
 The [`Discv5Driver`](https://github.com/base/base/blob/main/crates/consensus/disc/src/driver.rs)
 orchestrates the discovery process. When it starts, it goes through a clear sequence. First, it
 initializes the discv5 UDP service with exponential backoff retries (waiting progressively longer

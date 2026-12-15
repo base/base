@@ -185,7 +185,8 @@ pub struct BootnodeP2PArgs {
     #[arg(long = "p2p.discovery.randomize", env = "BASE_NODE_P2P_DISCOVERY_RANDOMIZE")]
     pub discovery_randomize: Option<u64>,
 
-    /// Path to write the local bootnode ENR after it is materialized.
+    /// Write the bootnode ENR once at startup. Discovery updates do not refresh this file.
+    /// On a wildcard listener, set `--p2p.advertise.ip` to an IP peers can reach.
     #[arg(long = "p2p.enr-output", env = "BASE_NODE_P2P_ENR_OUTPUT")]
     pub enr_output: Option<PathBuf>,
 }
@@ -257,8 +258,20 @@ impl BootnodeP2PArgs {
             .map_err(|e| eyre::eyre!("Failed to build bootnode ENR: {e}"))
     }
 
-    /// Writes the local ENR to `--p2p.enr-output`, if configured.
+    /// Warns about unreachable records before logging or printing the ENR and optionally saves it.
     pub fn write_enr_output(&self, enr: &Enr) -> eyre::Result<()> {
+        if enr.ip4().is_none() && enr.ip6().is_none() {
+            const WARNING: &str = "Peers cannot dial this bootnode ENR because it has no IP. \
+                The --p2p.enr-output file is a startup snapshot and does not refresh. \
+                Set --p2p.advertise.ip to a concrete IP peers can reach and regenerate the ENR.";
+            if tracing::enabled!(target: "rollup_node::bootnode", tracing::Level::WARN) {
+                warn!(target: "rollup_node::bootnode", "{WARNING}");
+            } else {
+                // The offline bootnode-enr command prints only the ENR on stdout.
+                eprintln!("Warning: {WARNING}");
+            }
+        }
+
         let Some(path) = &self.enr_output else {
             return Ok(());
         };
