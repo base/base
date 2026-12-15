@@ -15,7 +15,10 @@ mod config;
 pub use config::ProposerConfig;
 
 mod output_proposer;
-pub use output_proposer::{DryRunProposer, OutputProposer, ProposalOutcome, ProposalSubmitter};
+pub use output_proposer::{
+    DryRunProposer, GAME_CREATION_GAS_ESTIMATE_MARGIN_PERCENT, OutputProposer, ProposalOutcome,
+    ProposalSubmitter,
+};
 
 mod proof_adapter;
 pub use proof_adapter::{ProposerProofAdapter, TeeSessionKey};

@@ -12,7 +12,7 @@ use jsonrpsee::{
 };
 use reth_chainspec::{ChainSpecProvider, EthChainSpec};
 use reth_storage_api::BlockReaderIdExt;
-use serde_json::Value;
+use serde_json::{Value, value::RawValue};
 use tracing::{debug, warn};
 
 use crate::{PayerChainState, PayerRejection, PayerRequestFilter, PayerTransaction};
@@ -32,11 +32,11 @@ pub const PAYER_UNREACHABLE_RPC_ERROR: &str = "payer unreachable";
 pub trait PayerApi {
     /// Quotes token-payment terms and forwards the request upstream.
     #[method(name = "getTerms")]
-    async fn get_terms(&self, request: Value) -> RpcResult<Value>;
+    async fn get_terms(&self, request: Box<RawValue>) -> RpcResult<Value>;
 
     /// Checks a sender-signed transaction and forwards it for the payer to co-sign and submit.
     #[method(name = "sendTransaction")]
-    async fn send_transaction(&self, request: Value) -> RpcResult<Value>;
+    async fn send_transaction(&self, request: Box<RawValue>) -> RpcResult<Value>;
 }
 
 /// Proxies payer methods to the upstream payer service.
@@ -133,7 +133,11 @@ where
     Provider::ChainSpec: Upgrades + EthChainSpec,
     State: PayerChainState,
 {
-    async fn get_terms(&self, request: Value) -> RpcResult<Value> {
+    async fn get_terms(&self, request: Box<RawValue>) -> RpcResult<Value> {
+        let request = PayerRequestFilter::parse(&request).map_err(|error| {
+            debug!(error = %error, "rejected payer_getTerms before forward");
+            invalid_params(error)
+        })?;
         self.check_everest()?;
         PayerRequestFilter::validate_get_terms(&request, self.chain_id()).map_err(|error| {
             debug!(error = %error, "rejected payer_getTerms before forward");
@@ -142,7 +146,11 @@ where
         self.forward("payer_getTerms", &request).await
     }
 
-    async fn send_transaction(&self, request: Value) -> RpcResult<Value> {
+    async fn send_transaction(&self, request: Box<RawValue>) -> RpcResult<Value> {
+        let request = PayerRequestFilter::parse(&request).map_err(|error| {
+            debug!(error = %error, "rejected payer_sendTransaction before forward");
+            invalid_params(error)
+        })?;
         self.check_everest()?;
         let raw = PayerRequestFilter::validate_send_transaction(&request).map_err(|error| {
             debug!(error = %error, "rejected payer_sendTransaction before forward");
@@ -171,10 +179,10 @@ mod tests {
     use base_test_utils::build_test_genesis_everest;
     use httpmock::prelude::*;
     use reth_provider::test_utils::MockEthProvider;
-    use serde_json::json;
+    use serde_json::{json, value::to_raw_value};
 
     use super::*;
-    use crate::{PayerTransactionError, state::MockPayerChainState};
+    use crate::{PayerRequestError, PayerTransactionError, state::MockPayerChainState};
 
     fn everest_provider() -> MockEthProvider<BasePrimitives, Arc<BaseChainSpec>> {
         let mut genesis = build_test_genesis_everest();
@@ -196,12 +204,13 @@ mod tests {
         SequencerClient::new_http_with_headers(sequencer.base_url(), vec![]).unwrap()
     }
 
-    fn terms_request(from_byte: u8) -> Value {
-        json!({
+    fn terms_request(from_byte: u8) -> Box<RawValue> {
+        to_raw_value(&json!({
             "chainId": "0x2105",
             "from": format!("0x{:040x}", from_byte),
             "calls": [{ "to": "0x0000000000000000000000000000000000000002" }]
-        })
+        }))
+        .unwrap()
     }
 
     fn terms_response() -> Value {
@@ -212,6 +221,29 @@ mod tests {
                 "tokens": [{ "token": "native", "symbol": "ETH", "decimals": 18, "rate": "0x1" }]
             }]
         })
+    }
+
+    /// Sends `param` as the only parameter of `method` through the RPC module and returns the
+    /// error code and message. The chain state has no expectations, so reading it panics.
+    async fn rpc_error(method: &str, param: &str) -> (i64, String) {
+        let module = PayerApiImpl::new(
+            everest_provider(),
+            client(&MockServer::start()),
+            MockPayerChainState::new(),
+        )
+        .into_rpc();
+        let request =
+            format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":[{param}]}}"#);
+        let (response, _) = module.raw_json_request(&request, 1).await.unwrap();
+        let response: Value = serde_json::from_str(response.get()).unwrap();
+        let error = &response["error"];
+        (error["code"].as_i64().unwrap(), error["message"].as_str().unwrap().to_owned())
+    }
+
+    /// Pads `{"<field>":<value>, ... }` with whitespace inside the object to `len` bytes.
+    fn padded_object(field_and_value: &str, len: usize) -> String {
+        let padding = len - field_and_value.len() - 2;
+        format!("{{{field_and_value}{}}}", " ".repeat(padding))
     }
 
     fn state_error(code: i32, message: &'static str) -> ErrorObjectOwned {
@@ -226,7 +258,7 @@ mod tests {
     }
 
     /// A `payer_sendTransaction` request for an EOA-signed transaction paid by `payer`.
-    fn send_request_paid_by(payer: Option<Address>) -> Value {
+    fn send_request_paid_by(payer: Option<Address>) -> Box<RawValue> {
         let signer = PrivateKeySigner::random();
         let call = Call { to: Address::repeat_byte(0x11), value: U256::ZERO, data: Bytes::new() };
         let tx = TxBase {
@@ -239,10 +271,11 @@ mod tests {
         };
         let sender_auth = signer.sign_hash_sync(&tx.sender_signature_hash()).unwrap().as_bytes();
         let signed = TxBaseSigned::new(tx, Bytes::from(sender_auth.to_vec()), Bytes::new());
-        json!({ "transaction": hex::encode_prefixed(BaseTxEnvelope::Base(signed).encoded_2718()) })
+        let transaction = hex::encode_prefixed(BaseTxEnvelope::Base(signed).encoded_2718());
+        to_raw_value(&json!({ "transaction": transaction })).unwrap()
     }
 
-    fn send_request() -> Value {
+    fn send_request() -> Box<RawValue> {
         send_request_paid_by(Some(Address::repeat_byte(0xaa)))
     }
 
@@ -452,5 +485,51 @@ mod tests {
         assert!(names.contains(&"payer_sendTransaction"));
         assert!(!names.contains(&"payer_signTransaction"));
         assert!(!names.contains(&"payer_getSponsorshipBalance"));
+    }
+
+    #[tokio::test]
+    async fn request_size_limit_counts_raw_bytes() {
+        let limit = PayerRequestFilter::MAX_REQUEST_BYTES;
+        let cases = [
+            ("payer_getTerms", r#""chainId":"0x1""#, PayerRequestError::ChainIdMismatch),
+            (
+                "payer_sendTransaction",
+                r#""transaction":"0x""#,
+                PayerRequestError::InvalidTransaction,
+            ),
+        ];
+
+        for (method, field, at_limit) in cases {
+            let (code, message) = rpc_error(method, &padded_object(field, limit)).await;
+            assert_eq!(
+                (code, message),
+                (ErrorCode::InvalidParams.code() as i64, at_limit.to_string())
+            );
+
+            let (code, message) = rpc_error(method, &padded_object(field, limit + 1)).await;
+            assert_eq!(
+                (code, message),
+                (ErrorCode::InvalidParams.code() as i64, PayerRequestError::TooLarge.to_string())
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn undecodable_request_is_malformed() {
+        let nested = format!("{}{}", "[".repeat(1_000), "]".repeat(1_000));
+
+        for method in ["payer_getTerms", "payer_sendTransaction"] {
+            assert_eq!(
+                rpc_error(method, &nested).await,
+                (ErrorCode::InvalidParams.code() as i64, PayerRequestError::Malformed.to_string())
+            );
+            assert_eq!(
+                rpc_error(method, r#""not an object""#).await,
+                (
+                    ErrorCode::InvalidParams.code() as i64,
+                    PayerRequestError::NotAnObject.to_string()
+                )
+            );
+        }
     }
 }

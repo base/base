@@ -362,6 +362,8 @@ where
     where
         Self: 'tx;
 
+    const DEFAULT_PRUNE_BATCH_SIZE: u64 = S::DEFAULT_PRUNE_BATCH_SIZE;
+
     #[inline]
     fn get_earliest_block_number(&self) -> BaseProofsStorageResult<Option<(u64, B256)>> {
         self.storage.get_earliest_block_number()

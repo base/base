@@ -46,8 +46,14 @@ pub(crate) struct BaseCli {
 }
 
 impl BaseCli {
-    /// Runs the selected command with shared process initialization.
+    /// Runs the selected command, initializing shared telemetry for non-docs commands.
     pub(crate) fn run(self) -> eyre::Result<()> {
+        let chain = ChainResolver::new(self.chain);
+        if matches!(self.command, BaseCommand::Docs(_)) {
+            // Docs stdout is a result stream, not a node log stream.
+            return self.command.run(chain, false);
+        }
+
         // Tonic captures the runtime during OTLP initialization. Keep it alive while the
         // command runs, but leave its context before commands enter their own runtimes.
         let tracing_runtime = self
@@ -78,7 +84,7 @@ impl BaseCli {
             base_cli_utils::register_version_metrics!();
         }
 
-        self.command.run(ChainResolver::new(self.chain), metrics_enabled)
+        self.command.run(chain, metrics_enabled)
     }
 }
 

@@ -59,6 +59,7 @@ impl BatchTxCandidateBuilder {
                 tx_data: Bytes::new(),
                 value: U256::ZERO,
                 gas_limit: 0,
+                gas_estimate_margin_percent: 0,
                 blobs: Arc::from(blobs),
             },
             payload_size as u64,
@@ -72,6 +73,7 @@ impl BatchTxCandidateBuilder {
             tx_data: FrameEncoder::to_calldata(frame),
             value: U256::ZERO,
             gas_limit: 0,
+            gas_estimate_margin_percent: 0,
             blobs: Arc::from([]),
         }
     }

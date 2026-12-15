@@ -10,6 +10,8 @@ use base_common_consensus::{
     BaseReceiptEnvelope, BaseTxEnvelope, DepositReceipt, OpTxType, TxBaseReceipt,
 };
 
+use crate::SimulationEncoding;
+
 /// Boxed receipt-builder context returned for deposit transactions.
 pub(crate) type ReceiptBuilderError<'a, Tx, E> = Box<ReceiptBuilderCtx<'a, Tx, E>>;
 
@@ -17,7 +19,7 @@ pub(crate) type ReceiptBuilderError<'a, Tx, E> = Box<ReceiptBuilderCtx<'a, Tx, E
 #[auto_impl::auto_impl(&, Arc)]
 pub trait BaseReceiptBuilder: Debug {
     /// Transaction type.
-    type Transaction: TransactionEnvelope<TxType: Send + 'static>;
+    type Transaction: TransactionEnvelope<TxType: Send + 'static> + SimulationEncoding;
     /// Receipt type.
     type Receipt;
 

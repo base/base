@@ -90,6 +90,10 @@ jobs:
             echo "link_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Test comment formatter
+        shell: bash
+        run: bash "${{ steps.refs.outputs.script_dir }}/test-format-comment.sh"
+
       - name: Setup Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -105,6 +109,22 @@ jobs:
           "$claude_path" --version
           echo "claude_path=$claude_path" >> "$GITHUB_OUTPUT"
 
+      - name: Fetch prior review comments
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ steps.refs.outputs.pr_number }}
+          REPO: ${{ github.repository }}
+          OUT_DIR: ${{ runner.temp }}/invariant-review
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$OUT_DIR"
+          marker="<!-- INVARIANT_REVIEW_SUMMARY -->"
+          comments_json=$(gh api --paginate --slurp "repos/$REPO/issues/$PR_NUMBER/comments")
+          jq --arg m "$marker" \
+            '[.[][] | select(.user.login == "github-actions[bot]" and .user.type == "Bot" and ((.body // "") | startswith($m))) | {id, body}]' \
+            <<< "$comments_json" > "$OUT_DIR/existing.json"
+
       - name: Run invariant review
         env:
           ANTHROPIC_API_KEY: ${{ secrets.LLM_GATEWAY_API_KEY }}
@@ -112,13 +132,14 @@ jobs:
           CLAUDE_BIN: ${{ steps.install-claude.outputs.claude_path }}
           CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
           INVARIANTS_REV: ${{ steps.refs.outputs.inv_rev }}
+          PRIOR_COMMENTS_JSON: ${{ runner.temp }}/invariant-review/existing.json
         run: >-
           "${{ steps.refs.outputs.script_dir }}/review.sh"
           "${{ steps.refs.outputs.base }}"
           "${{ steps.refs.outputs.head }}"
           "${{ runner.temp }}/invariant-review"
 
-      - name: Publish or clear review summary
+      - name: Publish or update review summary
         if: success()
         env:
           GH_TOKEN: ${{ github.token }}
@@ -126,6 +147,7 @@ jobs:
           LINK_SHA: ${{ steps.refs.outputs.link_sha }}
           REPO: ${{ github.repository }}
           OUT_DIR: ${{ runner.temp }}/invariant-review
+          SCRIPT_DIR: ${{ steps.refs.outputs.script_dir }}
           DRY_RUN: ${{ (github.event_name == 'workflow_dispatch' && inputs.dry_run) || vars.INVARIANT_REVIEW_DRY_RUN == 'true' }}
         shell: bash
         run: |
@@ -135,54 +157,45 @@ jobs:
           status=$(jq -r '.status' "$findings")
           count=$(jq '.findings | length' "$findings")
 
-          if [ "$status" = "findings" ] && [ "$count" -gt 0 ]; then
-            head_short="${LINK_SHA:0:12}"
-            jq -r --arg marker "$marker" --arg repo "$REPO" --arg sha "$LINK_SHA" --arg short "$head_short" '
-              def clean(n):
-                tostring
-                | gsub("\r"; "")
-                | gsub("@"; "@\u200b")
-                | gsub("!\\["; "!\u200b[")
-                | gsub("<!--"; "&lt;!--")
-                | gsub("-->"; "--&gt;")
-                | .[0:n];
-              $marker,
-              "",
-              "### Invariant Review — Manual Security Review Requested",
-              "",
-              "Automated invariant review (`" + $short + "`) flagged **" + ((.findings | length) | tostring) + "** item(s) requiring manual review:",
-              "",
-              (.findings[] |
-                "#### " + (if .verdict == "violation" then "Violation" else "Doubt" end) + " · `" + (.invariant | clean(64)) + "` — " + (.title | clean(140)),
-                "- **Location:** [`" + (.file | clean(200)) + ":" + (.line | tostring) + "`](https://github.com/" + $repo + "/blob/" + $sha + "/" + (.file | @uri) + "#L" + (.line | tostring) + ")",
-                "- **Why:** " + (.summary | clean(900)),
-                "- **Check / Fix:** " + (.resolve | clean(400)),
-                ""
-              ),
-              "---",
-              "*Advisory check against `docs/invariants/*.md` on the base branch. Does not block merge.*"
-            ' "$findings" > "$OUT_DIR/comment.md"
+          echo '[]' > "$OUT_DIR/existing.json"
+          if [ "$DRY_RUN" != "true" ]; then
+            comments_json=$(gh api --paginate --slurp "repos/$REPO/issues/$PR_NUMBER/comments")
+            jq --arg m "$marker" \
+              '[.[][] | select(.user.login == "github-actions[bot]" and .user.type == "Bot" and ((.body // "") | startswith($m))) | {id, body}]' \
+              <<< "$comments_json" > "$OUT_DIR/existing.json"
+          fi
 
-            if [ "$DRY_RUN" = "true" ]; then
-              cat "$OUT_DIR/comment.md" >> "$GITHUB_STEP_SUMMARY"
+          plan="$OUT_DIR/plan.json"
+          jq -L "$SCRIPT_DIR" -f "$SCRIPT_DIR/format-comment.jq" \
+            --arg repo "$REPO" \
+            --arg sha "$LINK_SHA" \
+            --slurpfile existing "$OUT_DIR/existing.json" \
+            "$findings" > "$plan"
+
+          summary=$(jq -r '.summary' "$plan")
+          if [ -n "$summary" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            printf '\n%s\n' "$summary" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          if [ "$DRY_RUN" = "true" ]; then
+            if [ "$status" = "findings" ] && [ "$count" -gt 0 ]; then
               echo "::warning::Invariant review (dry-run) flagged $count item(s); see job summary."
-              exit 0
             fi
-          elif [ "$DRY_RUN" = "true" ]; then
             exit 0
           fi
 
-          # Capture pre-existing bot comments before posting so we never delete a newer run.
-          stale_ids=$(gh api --paginate --slurp "repos/$REPO/issues/$PR_NUMBER/comments" \
-            | jq -r --arg m "$marker" '[.[][] | select(.user.login == "github-actions[bot]" and .user.type == "Bot" and ((.body // "") | startswith($m)))] | .[].id')
+          create_count=$(jq '.create | length' "$plan")
+          for ((i = 0; i < create_count; i++)); do
+            jq -rj --argjson i "$i" '.create[$i]' "$plan" > "$OUT_DIR/comment.md"
+            gh pr comment "$PR_NUMBER" --body-file "$OUT_DIR/comment.md"
+          done
+
+          while IFS= read -r entry; do
+            [ -n "$entry" ] || continue
+            cid=$(jq -r '.id' <<< "$entry")
+            jq '{body}' <<< "$entry" | gh api -X PATCH "repos/$REPO/issues/comments/$cid" --input - --jq '.html_url'
+          done < <(jq -c '.patch[]' "$plan")
 
           if [ "$status" = "findings" ] && [ "$count" -gt 0 ]; then
-            gh pr comment "$PR_NUMBER" --body-file "$OUT_DIR/comment.md"
             echo "::warning::Invariant review flagged $count item(s) for manual security review."
           fi
-
-          # Remove superseded bot summaries only after any new summary is safely posted.
-          while IFS= read -r cid; do
-            [ -n "$cid" ] || continue
-            gh api -X DELETE "repos/$REPO/issues/comments/$cid"
-          done <<< "$stale_ids"

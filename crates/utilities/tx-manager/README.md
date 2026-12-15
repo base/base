@@ -48,10 +48,8 @@ confirmation.
 
 ### Nonce management
 
-- **`NonceManager`** — lazy-initialized nonce cache with mutex-guarded allocation.
-- **`NonceGuard`** — RAII guard holding a reserved nonce; drop consumes it, or
-  call `rollback()` on failure to return it for reuse.
-- **`NonceState`** — snapshot of the current nonce state.
+- **`NonceManager`** — lazy-initialized nonce cache with synchronous lease-based allocation.
+- **`NonceLease`** — move-only RAII nonce lease; call `commit()` once published or handed off, or drop it to return the nonce for reuse without rewinding concurrent sends.
 
 ### Send state
 

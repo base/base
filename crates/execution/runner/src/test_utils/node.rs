@@ -85,6 +85,10 @@ impl LocalNode {
         let mut rpc_args =
             RpcServerArgs::default().with_unused_ports().with_http().with_auth_ipc().with_ws();
         rpc_args.auth_ipc_path = unique_ipc_path;
+        // HTTP and WS share a port, so both serve the same modules; `debug` adds the
+        // `debug_executePayload` extension.
+        rpc_args.http_api = Some("eth,net,web3,debug".parse()?);
+        rpc_args.ws_api = rpc_args.http_api.clone();
         if let Some(rpc_gas_cap) = rpc_gas_cap {
             rpc_args.rpc_gas_cap = rpc_gas_cap;
         }

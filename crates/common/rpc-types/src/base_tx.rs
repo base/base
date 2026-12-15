@@ -138,8 +138,8 @@ impl BaseTransactionRequest {
                     None if named => Self::default_prefixed_auth(),
                     // The sender estimates before any payer has signed, so an
                     // absent `payer_auth` for the open payer is priced as a
-                    // 65-byte signature. This bare stub never recovers, leaving
-                    // the payer unknown rather than a random address or the
+                    // 65-byte signature. This bare stub never recovers, so the
+                    // simulation uses its random stand-in payer, never the
                     // sender.
                     None => Self::default_bare_auth(),
                 };
