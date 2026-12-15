@@ -13,7 +13,6 @@ workspace = true
 [dependencies]
 # reth
 reth-cli.workspace = true
-reth-tasks = { workspace = true, features = ["rayon"] }
 reth-discv4.workspace = true
 reth-discv5.workspace = true
 reth-db-api.workspace = true
@@ -34,6 +33,7 @@ reth-network-peers.workspace = true
 reth-ethereum-forks.workspace = true
 reth-rpc-server-types.workspace = true
 reth-db = { workspace = true, features = ["mdbx"] }
+reth-tasks = { workspace = true, features = ["rayon"] }
 
 # op-reth
 base-metering.workspace = true

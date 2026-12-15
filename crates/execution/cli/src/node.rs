@@ -26,26 +26,36 @@ use crate::{MeteringArgs, RpcStandardNodeArgs, ShadowIndexerArgs, StandardNodeAr
 const DEFAULT_BASE_MAX_INBOUND_EL_PEERS: usize = 80;
 const DEFAULT_BASE_MAX_OUTBOUND_EL_PEERS: usize = 80;
 
-/// Builds a Reth [`RuntimeConfig`] from parsed [`EngineArgs`].
-///
-/// Mirrors upstream Reth CLI runtime wiring so engine thread-pool flags
-/// (`--engine.reserved-cpu-cores`, `--engine.storage-worker-count`,
-/// `--engine.account-worker-count`, `--engine.prewarming-threads`, and
-/// `--engine.cpu-cores`) configure the underlying runtime pools.
-pub fn runtime_config_from_engine(engine: &EngineArgs) -> RuntimeConfig {
-    let config = RuntimeConfig::default().with_rayon(RayonConfig {
-        reserved_cpu_cores: engine.reserved_cpu_cores,
-        proof_storage_worker_threads: engine.storage_worker_count,
-        proof_account_worker_threads: engine.account_worker_count,
-        prewarming_threads: engine.prewarming_threads,
-        ..Default::default()
-    });
-    if let Some(cpu_cores) = engine.cpu_cores { config.with_cpu_cores(cpu_cores) } else { config }
-}
+/// Helpers for building a Reth [`RuntimeConfig`] and [`CliRunner`] from parsed [`EngineArgs`].
+#[derive(Debug, Clone, Copy)]
+pub struct EngineRuntime;
 
-/// Builds a [`CliRunner`] whose runtime pools are sized from parsed [`EngineArgs`].
-pub fn try_cli_runner_from_engine(engine: &EngineArgs) -> Result<CliRunner, RuntimeBuildError> {
-    CliRunner::try_with_runtime_config(runtime_config_from_engine(engine))
+impl EngineRuntime {
+    /// Builds a Reth [`RuntimeConfig`] from parsed [`EngineArgs`].
+    ///
+    /// Mirrors upstream Reth CLI runtime wiring so thread-pool flags
+    /// (`--engine.reserved-cpu-cores`, `--engine.storage-worker-count`,
+    /// `--engine.account-worker-count`, `--engine.prewarming-threads`, and
+    /// `--cpu-cores`) configure the underlying runtime pools.
+    pub fn config(engine: &EngineArgs) -> RuntimeConfig {
+        let config = RuntimeConfig::default().with_rayon(RayonConfig {
+            reserved_cpu_cores: engine.reserved_cpu_cores,
+            proof_storage_worker_threads: engine.storage_worker_count,
+            proof_account_worker_threads: engine.account_worker_count,
+            prewarming_threads: engine.prewarming_threads,
+            ..Default::default()
+        });
+        if let Some(cpu_cores) = engine.cpu_cores {
+            config.with_cpu_cores(cpu_cores)
+        } else {
+            config
+        }
+    }
+
+    /// Builds a [`CliRunner`] whose runtime pools are sized from parsed [`EngineArgs`].
+    pub fn try_cli_runner(engine: &EngineArgs) -> Result<CliRunner, RuntimeBuildError> {
+        CliRunner::try_with_runtime_config(Self::config(engine))
+    }
 }
 
 /// Chainless execution-node arguments shared by embedded Base commands.
@@ -513,19 +523,19 @@ mod tests {
             "24",
             "--engine.prewarming-threads",
             "16",
-            "--engine.cpu-cores",
+            "--cpu-cores",
             "8",
         ])
         .args;
 
-        let config = runtime_config_from_engine(&args.engine);
+        let config = EngineRuntime::config(&args.engine);
         assert_eq!(config.rayon.reserved_cpu_cores, 4);
         assert_eq!(config.rayon.proof_storage_worker_threads, Some(32));
         assert_eq!(config.rayon.proof_account_worker_threads, Some(24));
         assert_eq!(config.rayon.prewarming_threads, Some(16));
         assert_eq!(config.rayon.cpu_threads, Some(8));
 
-        let runner = try_cli_runner_from_engine(&args.engine).expect("build cli runner");
+        let runner = EngineRuntime::try_cli_runner(&args.engine).expect("build cli runner");
         let runtime = runner.runtime();
         assert_eq!(runtime.cpu_pool().current_num_threads(), 8);
         assert_eq!(runtime.proof_storage_worker_pool().num_threads(), 32);
@@ -537,7 +547,7 @@ mod tests {
     fn runtime_config_leaves_unset_engine_thread_pool_args_default() {
         let args = CommandParser::<ExecutionNodeConfigArgs>::parse_from(["reth"]).args;
 
-        let config = runtime_config_from_engine(&args.engine);
+        let config = EngineRuntime::config(&args.engine);
         assert_eq!(config.rayon.proof_storage_worker_threads, None);
         assert_eq!(config.rayon.proof_account_worker_threads, None);
         assert_eq!(config.rayon.prewarming_threads, None);

@@ -3,9 +3,7 @@
 use std::sync::Arc;
 
 use base_execution_chainspec::BaseChainSpec;
-use base_execution_cli::{
-    ExecutionNodeArgs, chainspec::chain_value_parser, try_cli_runner_from_engine,
-};
+use base_execution_cli::{EngineRuntime, ExecutionNodeArgs, chainspec::chain_value_parser};
 use clap::Args;
 
 use crate::config::ResolvedChainConfig;
@@ -42,7 +40,7 @@ impl ExecutionCommand {
         };
         let execution = self.execution.into_launch_config(chain);
 
-        let runner = try_cli_runner_from_engine(&execution.node_config.engine)?;
+        let runner = EngineRuntime::try_cli_runner(&execution.node_config.engine)?;
         runner.run_command_until_exit(|ctx| async move {
             let handle = execution.launch_default(ctx).await?.handle;
             handle.node_exit_future.await
