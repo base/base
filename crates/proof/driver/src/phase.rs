@@ -36,6 +36,7 @@ impl<H: DriverPhaseHook + ?Sized> DriverPhaseHook for &mut H {
 /// Reports a [`DriverPhase`] to a [`DriverPhaseHook`] for as long as it lives: `phase_start` on
 /// creation and `phase_end` on drop, so the end is reported on every exit from the phase.
 #[derive(Debug)]
+#[must_use = "dropping the guard immediately reports the end of the phase"]
 pub struct DriverPhaseGuard<'a, H: DriverPhaseHook + ?Sized> {
     hook: &'a mut H,
     phase: DriverPhase,
