@@ -1289,7 +1289,12 @@ mod tests {
         let config =
             args.config(&rollup, 8453, None, L1_RPC_TIMEOUT, Some(Address::ZERO)).await.unwrap();
         assert_eq!(config.discovery_config.enr_update, advertise.is_none());
-        let driver = NetworkBuilder::from(config).build().unwrap();
+        // Exercise the IPv6 ENR even on IPv4-only hosts. The advertised port family
+        // comes from the ENR, independently of the interface reported by gossip.
+        let driver = NetworkBuilder::from(config)
+            .with_gossip_address("/ip4/0.0.0.0/tcp/0".parse().unwrap())
+            .build()
+            .unwrap();
         let record = driver.discovery.disc.external_enr();
         let handler =
             tokio::time::timeout(Duration::from_secs(5), driver.start()).await.unwrap().unwrap();
