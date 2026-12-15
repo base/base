@@ -15,7 +15,7 @@ use alloy_primitives::{Address, B256, TxHash, U256};
 use alloy_rpc_types_debug::ExecutionWitness;
 use alloy_rpc_types_engine::PayloadId;
 use base_common_chains::{BaseFeature, Upgrades};
-use base_common_consensus::{BaseTransaction, DepositReceiptExt, Predeploys};
+use base_common_consensus::{DEPOSIT_TX_TYPE_ID, DepositReceiptExt, Predeploys};
 use base_common_evm::{BaseSpecId, BaseTime, L1BlockInfo, MeteredGas};
 use base_common_rpc_types_engine::PayloadReady;
 use base_execution_base_tx::IntrinsicGas;
@@ -1580,11 +1580,8 @@ where
                 continue;
             }
 
-            let tx_encoded = tx.encoded_2718().into_owned();
-            let tx = tx.clone_into_consensus();
-
             // A sequencer's block should never contain blob or deposit transactions from the pool.
-            if tx.is_eip4844() || tx.is_deposit() {
+            if tx.is_eip4844() || tx.is_type(DEPOSIT_TX_TYPE_ID) {
                 if has_validity_predicates {
                     self.emit_validity_rejection(
                         tx_hash,
@@ -1594,9 +1591,37 @@ where
                         true,
                     );
                 }
-                Self::skip_current(&mut best_txs, tx.signer(), tx.nonce(), replay_independent);
+                Self::skip_current(&mut best_txs, tx.sender(), tx.nonce(), replay_independent);
                 continue;
             }
+
+            if coinbase_tip_affordability.insolvent_sender(tx, builder.evm_mut().db_mut()) {
+                trace!(
+                    target: "payload_builder",
+                    tx_hash = ?tx.hash(),
+                    "skipping transaction whose sender cannot cover its maximum cost"
+                );
+                let evict = evict_if_unpayable
+                    && info.record_unpayable_validity_tx(
+                        tx_hash,
+                        tx.sender(),
+                        builder.evm_mut().db_mut().transition_state.as_ref(),
+                    );
+                if has_validity_predicates {
+                    self.emit_validity_rejection(
+                        tx_hash,
+                        validity_consideration_index,
+                        "insufficient_funds",
+                        "sender cannot cover L1 fees plus gas at the fee cap and value",
+                        evict,
+                    );
+                }
+                Self::skip_current(&mut best_txs, tx.sender(), tx.nonce(), replay_independent);
+                continue;
+            }
+
+            let tx_encoded = tx.encoded_2718().into_owned();
+            let tx = tx.clone_into_consensus();
 
             if self.cancel.is_cancelled() {
                 cancelled = true;
@@ -1930,7 +1955,7 @@ mod tests {
     };
 
     use alloy_consensus::{
-        Header, SignableTransaction, Transaction, TxEip1559, transaction::Recovered,
+        Header, Sealed, SignableTransaction, Transaction, TxEip1559, transaction::Recovered,
     };
     use alloy_eips::eip2718::Encodable2718;
     use alloy_evm::Evm;
@@ -2804,6 +2829,150 @@ mod tests {
             .map(|event| event.data["permanent"].clone())
             .collect::<Vec<_>>();
         assert_eq!(permanent_rejections, [serde_json::Value::Bool(false)]);
+    }
+
+    fn builder_rejections(
+        event_capture: &TransactionEventCapture,
+        tx_hash: TxHash,
+    ) -> Vec<(serde_json::Value, serde_json::Value)> {
+        event_capture
+            .events()
+            .into_iter()
+            .filter(|event| {
+                event.tx_hash == Some(tx_hash)
+                    && event.event_type == TransactionEventType::BuilderRejected
+            })
+            .map(|event| (event.data["rejection_reason"].clone(), event.data["permanent"].clone()))
+            .collect()
+    }
+
+    /// A validity candidate whose sender cannot cover its maximum cost is rejected before execution
+    /// and evicted without entering the rejection cache, like an execution-time lack of funds. A
+    /// standard transaction from such a sender is only skipped.
+    #[test]
+    fn native_builder_evicts_insolvent_validity_sender_before_execution() {
+        let event_capture = TransactionEventCapture::install();
+        let insolvent = pool_transaction_to(0, Address::repeat_byte(0x54), U256::ZERO)
+            .with_validity_predicates(block_one_predicate());
+        let insolvent_hash = *insolvent.hash();
+        let standard = pool_transaction_to(0, Address::repeat_byte(0x5a), U256::ZERO);
+        let ctx = pool_payload_context(DENIM_TIMESTAMP);
+        let rejection_cache = ctx.builder_config.rejection_cache.clone();
+
+        let (outcome, evicted) = build_recording_evictions(
+            &funded_provider(&[]),
+            ctx,
+            TestParkableTransactions::new(vec![insolvent, standard]),
+        );
+
+        assert_eq!(included_tx_count(outcome), 0);
+        assert_eq!(
+            builder_rejections(&event_capture, insolvent_hash),
+            [("insufficient_funds".into(), true.into())]
+        );
+        assert_eq!(evicted, vec![insolvent_hash]);
+        assert!(!rejection_cache.is_rejected(&insolvent_hash));
+    }
+
+    /// Pool deposits are never built and are rejected permanently, even when their sender is
+    /// unfunded.
+    #[test]
+    fn native_builder_rejects_unfunded_pool_deposit_as_sequencer_transaction() {
+        let event_capture = TransactionEventCapture::install();
+        let sender = Address::repeat_byte(0x58);
+        let envelope = BaseTxEnvelope::Deposit(Sealed::new(TxDeposit {
+            from: sender,
+            to: TxKind::Call(Address::repeat_byte(0x59)),
+            value: U256::ONE,
+            gas_limit: 100_000,
+            ..Default::default()
+        }));
+        let encoded_len = envelope.encode_2718_len();
+        let deposit =
+            BasePooledTransaction::new(Recovered::new_unchecked(envelope, sender), encoded_len)
+                .with_validity_predicates(block_one_predicate());
+        let deposit_hash = *deposit.hash();
+
+        let outcome = build_parkable_pool_payload(
+            pool_payload_context(DENIM_TIMESTAMP),
+            TestParkableTransactions::new(vec![deposit]),
+            &[],
+        );
+
+        assert_eq!(included_tx_count(outcome), 0);
+        assert_eq!(
+            builder_rejections(&event_capture, deposit_hash),
+            [("sequencer_transaction".into(), true.into())]
+        );
+    }
+
+    /// Execution checks the nonce before the balance, so an unfunded candidate with a nonce gap
+    /// is left to execution and rejected on its nonce.
+    #[test]
+    fn native_builder_leaves_insolvent_nonce_gap_to_execution() {
+        let event_capture = TransactionEventCapture::install();
+        let gapped = pool_transaction_to(1, Address::repeat_byte(0x55), U256::ZERO)
+            .with_validity_predicates(block_one_predicate());
+        let gapped_hash = *gapped.hash();
+
+        let outcome = build_parkable_pool_payload(
+            pool_payload_context(DENIM_TIMESTAMP),
+            TestParkableTransactions::new(vec![gapped]),
+            &[],
+        );
+
+        assert_eq!(included_tx_count(outcome), 0);
+        assert_eq!(
+            builder_rejections(&event_capture, gapped_hash),
+            [("invalid_transaction".into(), false.into())]
+        );
+    }
+
+    /// The balance check reads the block's state, not the parent's: a candidate whose sender an
+    /// earlier transaction funds enough is included, and one it funds too little is evicted, as
+    /// its sender was short before the block too.
+    #[test]
+    fn native_builder_checks_sender_balance_against_in_block_state() {
+        const CANDIDATE_SENDER: Address = Address::repeat_byte(0x56);
+        // Gas at the fee cap is 100_000 * 2 gwei; the parent balance covers half of it.
+        const PARENT_BALANCE: u64 = 100_000_000_000_000;
+        let build = |top_up: u64| {
+            let event_capture = TransactionEventCapture::install();
+            let funding = pool_transaction_to(0, CANDIDATE_SENDER, U256::from(top_up));
+            let envelope = pool_transaction_to(0, Address::repeat_byte(0x57), U256::ZERO)
+                .clone_into_consensus()
+                .into_inner();
+            let encoded_len = envelope.encode_2718_len();
+            let candidate = BasePooledTransaction::new(
+                Recovered::new_unchecked(envelope, CANDIDATE_SENDER),
+                encoded_len,
+            )
+            .with_validity_predicates(block_one_predicate());
+            let candidate_hash = *candidate.hash();
+            let mut provider = funded_provider(&[funding.sender()]);
+            provider.insert_account(
+                CANDIDATE_SENDER,
+                Account { balance: U256::from(PARENT_BALANCE), ..Default::default() },
+                None,
+                HashMap::default(),
+            );
+            let (outcome, evicted) = build_recording_evictions(
+                &provider,
+                pool_payload_context(DENIM_TIMESTAMP),
+                TestParkableTransactions::new(vec![funding, candidate]),
+            );
+            (
+                included_tx_count(outcome),
+                evicted == [candidate_hash],
+                builder_rejections(&event_capture, candidate_hash),
+            )
+        };
+
+        assert_eq!(build(PARENT_BALANCE), (2, false, vec![]));
+        assert_eq!(
+            build(PARENT_BALANCE / 2),
+            (1, true, vec![("insufficient_funds".into(), true.into())])
+        );
     }
 
     #[test]
