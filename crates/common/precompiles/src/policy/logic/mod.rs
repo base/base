@@ -35,6 +35,7 @@ mod tests {
     const ADMIN: Address = address!("0x1000000000000000000000000000000000000001");
     const ALICE: Address = address!("0xA000000000000000000000000000000000000001");
     const BOB: Address = address!("0xB000000000000000000000000000000000000001");
+    const NEW_ADMIN: Address = address!("0x2000000000000000000000000000000000000002");
 
     // These limits are part of the shared wire format, independent of the logic under test.
     const COUNTER_MASK: u64 = (1u64 << 56) - 1;
@@ -94,6 +95,22 @@ mod tests {
         version.implementation().is_authorized(storage, policy_id, account).unwrap()
     }
 
+    fn create_union(version: PolicyVersion, rt: &mut Storage, children: Vec<u64>) -> u64 {
+        rt.set_caller(ADMIN);
+        version
+            .implementation()
+            .create_composite_policy(rt, ADMIN, PolicyType::UNION, children)
+            .unwrap()
+    }
+
+    fn create_intersect(version: PolicyVersion, rt: &mut Storage, children: Vec<u64>) -> u64 {
+        rt.set_caller(ADMIN);
+        version
+            .implementation()
+            .create_composite_policy(rt, ADMIN, PolicyType::INTERSECT, children)
+            .unwrap()
+    }
+
     // --- version matrix ---
 
     /// Runs each listed test once per version, as `<set>::<test>::version_<n>_PolicyVersion__<V>`.
@@ -147,21 +164,46 @@ mod tests {
             allowlist_non_member_is_not_authorized,
             allowlist_add_then_remove_member,
             allowlist_batch_update_flips_all_accounts,
+            update_allowlist_too_many_accounts_reverts,
+            update_allowlist_max_batch_size_succeeds,
             allowlist_readding_existing_member_is_idempotent,
             allowlist_removing_non_member_is_idempotent,
             blocklist_non_member_is_authorized,
             blocklist_block_then_unblock_member,
+            update_blocklist_too_many_accounts_reverts,
             create_policy_with_accounts_seeds_members,
             create_policy_with_accounts_empty_batch_emits_seed_event,
             create_policy_with_accounts_zero_account_is_seeded,
             create_policy_with_accounts_too_many_accounts_reverts,
             create_policy_with_accounts_zero_admin_precedes_batch_size_revert,
             create_policy_with_accounts_blocklist_seeds_blocked_members,
+            admin_transfer_two_step,
+            finalize_update_admin_unauthorized_reverts,
+            builtin_policies_reject_admin_mutations,
             policy_exists_builtin_ids_always_return_true,
+            get_policy_admin_builtin_ids_return_zero_address,
+            get_policy_admin_nonexistent_policy_returns_zero_address,
+            pending_policy_admin_builtin_ids_return_zero_address,
+            pending_policy_admin_builtin_ids_short_circuit_staged_slot,
+            pending_policy_admin_counter_one_blocklist_reads_staged_slot,
+            pending_policy_admin_unknown_id_returns_zero_address,
+            pending_policy_admin_nonexistent_well_formed_policy_returns_zero_address,
+            update_allowlist_on_blocklist_policy_reverts,
+            update_blocklist_on_allowlist_policy_reverts,
+            update_allowlist_on_blocklist_policy_by_non_admin_reverts_with_incompatible_type,
+            update_blocklist_on_allowlist_policy_by_non_admin_reverts_with_incompatible_type,
+            finalize_update_admin_without_pending_reverts,
+            stage_update_admin_unauthorized_reverts,
+            renounce_admin_freezes_policy,
+            renounce_admin_unauthorized_reverts,
         ],
         composite: [
             malformed_policy_id_is_authorized_returns_false,
             create_policy_zero_admin_precedes_incompatible_type,
+            get_policy_admin_malformed_policy_id_returns_zero_address,
+            pending_policy_admin_malformed_policy_id_returns_zero_address,
+            union_is_authorized_if_any_child_authorizes,
+            intersect_is_authorized_only_if_all_children_authorize,
         ],
     }
 
@@ -311,6 +353,28 @@ mod tests {
         assert!(!is_authorized(version, &rt, id, BOB));
     }
 
+    fn update_allowlist_too_many_accounts_reverts(version: PolicyVersion) {
+        let logic = version.implementation();
+        let mut rt = initialized(version);
+        let id = create_allowlist(version, &mut rt);
+        let accounts = many_accounts(MAX_ACCOUNTS_PER_BATCH + 1);
+        let err = logic.update_allowlist(&mut rt, id, true, accounts).unwrap_err();
+        assert_eq!(
+            err,
+            BasePrecompileError::revert(IPolicyRegistry::BatchSizeTooLarge {
+                maxBatchSize: U256::from(MAX_ACCOUNTS_PER_BATCH),
+            })
+        );
+    }
+
+    fn update_allowlist_max_batch_size_succeeds(version: PolicyVersion) {
+        let logic = version.implementation();
+        let mut rt = initialized(version);
+        let id = create_allowlist(version, &mut rt);
+        let accounts = many_accounts(MAX_ACCOUNTS_PER_BATCH);
+        logic.update_allowlist(&mut rt, id, true, accounts).unwrap();
+    }
+
     fn allowlist_readding_existing_member_is_idempotent(version: PolicyVersion) {
         let logic = version.implementation();
         let mut rt = initialized(version);
@@ -345,6 +409,20 @@ mod tests {
         assert!(!is_authorized(version, &rt, id, ALICE));
         logic.update_blocklist(&mut rt, id, false, vec![ALICE]).unwrap();
         assert!(is_authorized(version, &rt, id, ALICE));
+    }
+
+    fn update_blocklist_too_many_accounts_reverts(version: PolicyVersion) {
+        let logic = version.implementation();
+        let mut rt = initialized(version);
+        let id = create_blocklist(version, &mut rt);
+        let accounts = many_accounts(MAX_ACCOUNTS_PER_BATCH + 1);
+        let err = logic.update_blocklist(&mut rt, id, true, accounts).unwrap_err();
+        assert_eq!(
+            err,
+            BasePrecompileError::revert(IPolicyRegistry::BatchSizeTooLarge {
+                maxBatchSize: U256::from(MAX_ACCOUNTS_PER_BATCH),
+            })
+        );
     }
 
     // --- createPolicyWithAccounts ---
@@ -424,6 +502,41 @@ mod tests {
         assert!(!is_authorized(version, &rt, id, BOB));
     }
 
+    // --- two-step admin transfer ---
+
+    fn admin_transfer_two_step(version: PolicyVersion) {
+        let logic = version.implementation();
+        let mut rt = initialized(version);
+        let id = create_allowlist(version, &mut rt);
+        logic.stage_update_admin(&mut rt, id, NEW_ADMIN).unwrap();
+        rt.set_caller(NEW_ADMIN);
+        logic.finalize_update_admin(&mut rt, id).unwrap();
+        logic.update_allowlist(&mut rt, id, true, vec![ALICE]).unwrap();
+        assert!(is_authorized(version, &rt, id, ALICE));
+        assert_eq!(logic.get_policy_admin(&rt, id).unwrap(), NEW_ADMIN);
+    }
+
+    fn finalize_update_admin_unauthorized_reverts(version: PolicyVersion) {
+        let logic = version.implementation();
+        let mut rt = initialized(version);
+        let id = create_allowlist(version, &mut rt);
+        logic.stage_update_admin(&mut rt, id, NEW_ADMIN).unwrap();
+        rt.set_caller(ALICE);
+        let err = logic.finalize_update_admin(&mut rt, id).unwrap_err();
+        assert!(matches!(err, BasePrecompileError::Revert(_)));
+    }
+
+    fn builtin_policies_reject_admin_mutations(version: PolicyVersion) {
+        let logic = version.implementation();
+        let mut rt = initialized(version);
+        for policy_id in
+            [PolicyRegistryStorage::ALWAYS_ALLOW_ID, PolicyRegistryStorage::ALWAYS_BLOCK_ID]
+        {
+            let err = logic.stage_update_admin(&mut rt, policy_id, ALICE).unwrap_err();
+            assert!(matches!(err, BasePrecompileError::Revert(_)));
+        }
+    }
+
     // --- read helpers for built-in / unknown / malformed IDs ---
 
     fn policy_exists_builtin_ids_always_return_true(version: PolicyVersion) {
@@ -433,12 +546,124 @@ mod tests {
         assert!(logic.policy_exists(&rt, PolicyRegistryStorage::ALWAYS_BLOCK_ID).unwrap());
     }
 
+    fn get_policy_admin_builtin_ids_return_zero_address(version: PolicyVersion) {
+        let logic = version.implementation();
+        let rt = initialized(version);
+        assert_eq!(
+            logic.get_policy_admin(&rt, PolicyRegistryStorage::ALWAYS_ALLOW_ID).unwrap(),
+            Address::ZERO
+        );
+        assert_eq!(
+            logic.get_policy_admin(&rt, PolicyRegistryStorage::ALWAYS_BLOCK_ID).unwrap(),
+            Address::ZERO
+        );
+    }
+
+    fn get_policy_admin_nonexistent_policy_returns_zero_address(version: PolicyVersion) {
+        let logic = version.implementation();
+        let rt = initialized(version);
+        assert_eq!(logic.get_policy_admin(&rt, 0xdeadbeef).unwrap(), Address::ZERO);
+    }
+
+    fn pending_policy_admin_builtin_ids_return_zero_address(version: PolicyVersion) {
+        let logic = version.implementation();
+        let rt = initialized(version);
+        assert_eq!(
+            logic.pending_policy_admin(&rt, PolicyRegistryStorage::ALWAYS_ALLOW_ID).unwrap(),
+            Address::ZERO
+        );
+        assert_eq!(
+            logic.pending_policy_admin(&rt, PolicyRegistryStorage::ALWAYS_BLOCK_ID).unwrap(),
+            Address::ZERO
+        );
+    }
+
+    fn pending_policy_admin_builtin_ids_short_circuit_staged_slot(version: PolicyVersion) {
+        let logic = version.implementation();
+        let mut rt = initialized(version);
+        for policy_id in
+            [PolicyRegistryStorage::ALWAYS_ALLOW_ID, PolicyRegistryStorage::ALWAYS_BLOCK_ID]
+        {
+            rt.pending_admins.insert(policy_id, NEW_ADMIN);
+            assert_eq!(
+                logic.pending_policy_admin(&rt, policy_id).unwrap(),
+                Address::ZERO,
+                "built-in policy {policy_id} must ignore a staged pending slot"
+            );
+        }
+    }
+
+    fn pending_policy_admin_counter_one_blocklist_reads_staged_slot(version: PolicyVersion) {
+        let logic = version.implementation();
+        // BLOCKLIST counter=1 is not ALWAYS_BLOCK_ID, which is ALLOWLIST counter=1.
+        let counter_one_blocklist = make_id(version, PolicyType::BLOCKLIST as u8, 1);
+        assert_ne!(counter_one_blocklist, PolicyRegistryStorage::ALWAYS_BLOCK_ID);
+        let mut rt = initialized(version);
+        rt.pending_admins.insert(counter_one_blocklist, NEW_ADMIN);
+        assert_eq!(logic.pending_policy_admin(&rt, counter_one_blocklist).unwrap(), NEW_ADMIN);
+    }
+
+    fn pending_policy_admin_unknown_id_returns_zero_address(version: PolicyVersion) {
+        let logic = version.implementation();
+        let rt = initialized(version);
+        assert_eq!(logic.pending_policy_admin(&rt, 0xdeadbeef).unwrap(), Address::ZERO);
+    }
+
+    fn pending_policy_admin_nonexistent_well_formed_policy_returns_zero_address(
+        version: PolicyVersion,
+    ) {
+        let logic = version.implementation();
+        let rt = initialized(version);
+        let nonexistent = make_id(version, 0, 999);
+        assert_eq!(logic.pending_policy_admin(&rt, nonexistent).unwrap(), Address::ZERO);
+    }
+
     fn malformed_policy_id_is_authorized_returns_false(version: PolicyVersion) {
         let logic = version.implementation();
         // Type byte 4 is above INTERSECT (3), so it is malformed (not a composite).
         let malformed: u64 = (4u64 << 56) | 42;
         let rt = initialized(version);
         assert!(!logic.is_authorized(&rt, malformed, ALICE).unwrap());
+    }
+
+    fn update_allowlist_on_blocklist_policy_reverts(version: PolicyVersion) {
+        let logic = version.implementation();
+        let mut rt = initialized(version);
+        let id = create_blocklist(version, &mut rt);
+        let err = logic.update_allowlist(&mut rt, id, true, vec![ALICE]).unwrap_err();
+        assert_eq!(err, BasePrecompileError::revert(IPolicyRegistry::IncompatiblePolicyType {}));
+    }
+
+    fn update_blocklist_on_allowlist_policy_reverts(version: PolicyVersion) {
+        let logic = version.implementation();
+        let mut rt = initialized(version);
+        let id = create_allowlist(version, &mut rt);
+        let err = logic.update_blocklist(&mut rt, id, true, vec![ALICE]).unwrap_err();
+        assert_eq!(err, BasePrecompileError::revert(IPolicyRegistry::IncompatiblePolicyType {}));
+    }
+
+    fn update_allowlist_on_blocklist_policy_by_non_admin_reverts_with_incompatible_type(
+        version: PolicyVersion,
+    ) {
+        let logic = version.implementation();
+        let mut rt = initialized(version);
+        let id = create_blocklist(version, &mut rt);
+        rt.set_caller(ALICE);
+        let member = if version == PolicyVersion::V1 { ALICE } else { BOB };
+        let err = logic.update_allowlist(&mut rt, id, true, vec![member]).unwrap_err();
+        assert_eq!(err, BasePrecompileError::revert(IPolicyRegistry::IncompatiblePolicyType {}));
+    }
+
+    fn update_blocklist_on_allowlist_policy_by_non_admin_reverts_with_incompatible_type(
+        version: PolicyVersion,
+    ) {
+        let logic = version.implementation();
+        let mut rt = initialized(version);
+        let id = create_allowlist(version, &mut rt);
+        rt.set_caller(ALICE);
+        let member = if version == PolicyVersion::V1 { ALICE } else { BOB };
+        let err = logic.update_blocklist(&mut rt, id, true, vec![member]).unwrap_err();
+        assert_eq!(err, BasePrecompileError::revert(IPolicyRegistry::IncompatiblePolicyType {}));
     }
 
     /// Precedence pin: a zero admin is rejected before the composite-type check, matching the
@@ -450,5 +675,83 @@ mod tests {
             let err = logic.create_policy(&mut rt, Address::ZERO, policy_type).unwrap_err();
             assert_eq!(err, BasePrecompileError::revert(IPolicyRegistry::ZeroAddress {}));
         }
+    }
+
+    fn finalize_update_admin_without_pending_reverts(version: PolicyVersion) {
+        let logic = version.implementation();
+        let mut rt = initialized(version);
+        let id = create_allowlist(version, &mut rt);
+        let err = logic.finalize_update_admin(&mut rt, id).unwrap_err();
+        assert_eq!(err, BasePrecompileError::revert(IPolicyRegistry::NoPendingAdmin {}));
+    }
+
+    fn stage_update_admin_unauthorized_reverts(version: PolicyVersion) {
+        let logic = version.implementation();
+        let mut rt = initialized(version);
+        let id = create_allowlist(version, &mut rt);
+        rt.set_caller(ALICE);
+        let err = logic.stage_update_admin(&mut rt, id, NEW_ADMIN).unwrap_err();
+        assert_eq!(err, BasePrecompileError::revert(IPolicyRegistry::Unauthorized {}));
+    }
+
+    // --- renounceAdmin ---
+
+    fn renounce_admin_freezes_policy(version: PolicyVersion) {
+        let logic = version.implementation();
+        let mut rt = initialized(version);
+        let id = create_allowlist(version, &mut rt);
+        logic.renounce_admin(&mut rt, id).unwrap();
+        let err = logic.update_allowlist(&mut rt, id, true, vec![ALICE]).unwrap_err();
+        assert_eq!(err, BasePrecompileError::revert(IPolicyRegistry::Unauthorized {}));
+    }
+
+    fn renounce_admin_unauthorized_reverts(version: PolicyVersion) {
+        let logic = version.implementation();
+        let mut rt = initialized(version);
+        let id = create_allowlist(version, &mut rt);
+        rt.set_caller(ALICE);
+        let err = logic.renounce_admin(&mut rt, id).unwrap_err();
+        assert_eq!(err, BasePrecompileError::revert(IPolicyRegistry::Unauthorized {}));
+    }
+
+    fn get_policy_admin_malformed_policy_id_returns_zero_address(version: PolicyVersion) {
+        let logic = version.implementation();
+        let rt = initialized(version);
+        let malformed: u64 = (4u64 << 56) | 42;
+        assert_eq!(logic.get_policy_admin(&rt, malformed).unwrap(), Address::ZERO);
+    }
+
+    fn pending_policy_admin_malformed_policy_id_returns_zero_address(version: PolicyVersion) {
+        let logic = version.implementation();
+        let rt = initialized(version);
+        let malformed: u64 = (4u64 << 56) | 42;
+        assert_eq!(logic.pending_policy_admin(&rt, malformed).unwrap(), Address::ZERO);
+    }
+
+    // --- composite policies (UNION / INTERSECT) ---
+
+    fn union_is_authorized_if_any_child_authorizes(version: PolicyVersion) {
+        let logic = version.implementation();
+        let mut rt = initialized(version);
+        let a = create_allowlist(version, &mut rt);
+        let b = create_allowlist(version, &mut rt);
+        logic.update_allowlist(&mut rt, a, true, vec![ALICE]).unwrap();
+        logic.update_allowlist(&mut rt, b, true, vec![BOB]).unwrap();
+        let id = create_union(version, &mut rt, vec![a, b]);
+        assert!(logic.is_authorized(&rt, id, ALICE).unwrap());
+        assert!(logic.is_authorized(&rt, id, BOB).unwrap());
+        assert!(!logic.is_authorized(&rt, id, NEW_ADMIN).unwrap());
+    }
+
+    fn intersect_is_authorized_only_if_all_children_authorize(version: PolicyVersion) {
+        let logic = version.implementation();
+        let mut rt = initialized(version);
+        let a = create_allowlist(version, &mut rt);
+        let b = create_allowlist(version, &mut rt);
+        logic.update_allowlist(&mut rt, a, true, vec![ALICE, BOB]).unwrap();
+        logic.update_allowlist(&mut rt, b, true, vec![ALICE]).unwrap();
+        let id = create_intersect(version, &mut rt, vec![a, b]);
+        assert!(logic.is_authorized(&rt, id, ALICE).unwrap());
+        assert!(!logic.is_authorized(&rt, id, BOB).unwrap());
     }
 }
