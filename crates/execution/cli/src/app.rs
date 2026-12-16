@@ -14,7 +14,7 @@ use reth_tracing::{Layers, TracingGuards};
 use tracing::{info, warn};
 
 use crate::{
-    Cli,
+    Cli, Commands,
     commands::{MaintenanceCommand, RethMaintenanceSubcommand},
 };
 
@@ -73,8 +73,11 @@ where
 
         self.init_tracing(&runner)?;
 
-        // Install the prometheus recorder to be sure to record all metrics
-        install_prometheus_recorder();
+        // `proofs` has no metrics endpoint to run upkeep. Installing a recorder here would
+        // retain histogram samples for the entire backfill.
+        if !matches!(self.cli.command, Commands::BaseProofs(_)) {
+            install_prometheus_recorder();
+        }
 
         match self.cli.command.split_node() {
             Ok(command) => {
