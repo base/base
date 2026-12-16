@@ -2,12 +2,12 @@
 //! See `common` for storage features and how to refresh intentional changes.
 
 use alloy_primitives::{B256, Bytes, U256, b256};
-use alloy_sol_types::{SolCall, SolError, SolEvent, SolInterface, SolValue};
+use alloy_sol_types::{SolCall, SolEvent, SolInterface, SolValue};
 use base_common_genesis::BaseUpgrade;
 use base_common_precompiles::{
     Asset, AssetAccounting, AssetV1, AssetVersion, AssetVersions, B20_MAX_SUPPLY_CAP, B20AssetInit,
     B20AssetStorage, B20AssetToken, B20PolicyType, B20TokenRole, FakePolicyAccounting, IB20,
-    IB20Asset, NoopPrecompileCallObserver, PolicyVersion, TokenAccounting,
+    IB20Asset, PolicyVersion, TokenAccounting,
 };
 use base_precompile_storage::{BasePrecompileError, Handler, HashMapStorageProvider, StorageCtx};
 
@@ -30,6 +30,13 @@ const SUITE: Suite<AssetVariant> = Suite {
 };
 
 golden_tests!(token, SUITE);
+golden_tests!(token_v1, SUITE);
+golden_tests!(SUITE;
+    golden_grant_role_unchecked_bootstraps_first_admin(ROOT_GRANT_UNCHECKED),
+);
+golden_tests!(SUITE;
+    golden_transfer_with_memo_emits_transfer_then_memo,
+);
 
 // --- fixtures ---------------------------------------------------------------
 
@@ -41,8 +48,6 @@ const LOGIC: AssetV1 = AssetV1;
 // --- pinned storage hashes (bless with BLESS_GOLDEN=1; see module docs) --------
 
 const ROOT_FRESH: B256 = b256!("e29cabf2f5d0e0eedebf4697b61ad93a4a24fa2d911d4004d641bb0b123fa091");
-const ROOT_TRANSFER_WITH_MEMO: B256 =
-    b256!("1373d29ddaf8cf795c185c179ccd72a3be6a518eaf6e909bc660f0d9c430faa2");
 const ROOT_TRANSFER_FROM_WITH_MEMO: B256 =
     b256!("d8a423aeeb838ccf840c3304426a44affa08f7e4c73dab6b6d0355ea9a93cb55");
 const ROOT_MINT_WITH_MEMO: B256 =
@@ -154,84 +159,11 @@ fn golden_v2_selectors_unknown_at_v1() {
     }
 }
 
-/// The seize common selectors (`seizeWithMemo` and the `SEIZE_ROLE` / `SEIZE_EXEMPT_POLICY` /
-/// `SEIZE_RECEIVER_POLICY` getters) were introduced at Cobalt (`AssetV2`). At V1 (Beryl) they are
-/// absent from the frozen common `IB20` surface, so `route` rejects them as `UnknownFunctionSelector`.
-#[test]
-fn golden_seize_selectors_unknown_at_v1() {
-    let mut s = fresh();
-    let calls: Vec<Vec<u8>> = vec![
-        IB20::seizeWithMemoCall { from: ALICE, to: BOB, amount: u(1), memo: MEMO }.abi_encode(),
-        IB20::SEIZE_ROLECall {}.abi_encode(),
-        IB20::SEIZE_EXEMPT_POLICYCall {}.abi_encode(),
-        IB20::SEIZE_RECEIVER_POLICYCall {}.abi_encode(),
-    ];
-    for calldata in calls {
-        let selector: [u8; 4] = calldata[..4].try_into().unwrap();
-        let err = op(&mut s, ALICE, FakePolicyAccounting::new(), calldata).unwrap_err();
-        assert_eq!(err, BasePrecompileError::UnknownFunctionSelector(selector));
-    }
-}
-
-/// The seize policy scopes were introduced at Cobalt (`AssetV2`). Although the `SEIZE_EXEMPT_POLICY()`
-/// / `SEIZE_RECEIVER_POLICY()` getter selectors are absent from V1, the scope *values* must also not
-/// leak through the common `updatePolicy` selector, which is dialable on V1: V1 rejects them with
-/// `UnsupportedPolicyType`, matching the base-std `v1.0.0` reference.
-#[test]
-fn golden_update_policy_rejects_seize_scopes_at_v1() {
-    for scope in [B20PolicyType::SeizeExempt.id(), B20PolicyType::SeizeReceiver.id()] {
-        let mut s = fresh();
-        let mut policy = FakePolicyAccounting::new();
-        policy.create_existing_policy(7);
-        let err = op_privileged(
-            &mut s,
-            ADMIN,
-            policy,
-            IB20::updatePolicyCall { policyScope: scope, newPolicyId: 7 }.abi_encode(),
-        )
-        .unwrap_err();
-        assert_eq!(
-            err,
-            BasePrecompileError::revert(IB20::UnsupportedPolicyType { policyScope: scope })
-        );
-    }
-}
-
-/// Companion to [`golden_update_policy_rejects_seize_scopes_at_v1`] on the read path: the common
-/// `policyId` selector is dialable on V1 but must reject the V2-only seize scopes.
-#[test]
-fn golden_policy_id_rejects_seize_scopes_at_v1() {
-    for scope in [B20PolicyType::SeizeExempt.id(), B20PolicyType::SeizeReceiver.id()] {
-        let mut s = fresh();
-        let err = op(
-            &mut s,
-            ALICE,
-            FakePolicyAccounting::new(),
-            IB20::policyIdCall { policyScope: scope }.abi_encode(),
-        )
-        .unwrap_err();
-        assert_eq!(
-            err,
-            BasePrecompileError::revert(IB20::UnsupportedPolicyType { policyScope: scope })
-        );
-    }
-}
-
 // ============================================================================
 // transfer
 // ============================================================================
 
 type MemoRun = fn(&mut HashMapStorageProvider) -> Result<Bytes, BasePrecompileError>;
-
-fn run_transfer_memo(s: &mut HashMapStorageProvider) -> Result<Bytes, BasePrecompileError> {
-    seed(s, |t| fund(t, ALICE, u(100)));
-    op_privileged(
-        s,
-        ALICE,
-        FakePolicyAccounting::new(),
-        IB20::transferWithMemoCall { to: BOB, amount: u(30), memo: MEMO }.abi_encode(),
-    )
-}
 
 fn run_transfer_from_memo(s: &mut HashMapStorageProvider) -> Result<Bytes, BasePrecompileError> {
     seed(s, |t| {
@@ -288,16 +220,6 @@ fn assert_memo_variant_emits_transfer_then_memo(
 }
 
 #[test]
-fn golden_transfer_with_memo_emits_transfer_then_memo() {
-    assert_memo_variant_emits_transfer_then_memo(
-        "transfer_with_memo",
-        ROOT_TRANSFER_WITH_MEMO,
-        run_transfer_memo,
-        ok_true(),
-    );
-}
-
-#[test]
 fn golden_transfer_from_with_memo_emits_transfer_then_memo() {
     assert_memo_variant_emits_transfer_then_memo(
         "transfer_from_with_memo",
@@ -328,32 +250,6 @@ fn golden_burn_with_memo_emits_transfer_then_memo() {
 }
 
 // ============================================================================
-// pause / unpause
-// ============================================================================
-
-/// The `SEIZE` pause feature was introduced at Cobalt (`AssetV2`) as enum member 3. On the frozen V1
-/// (Beryl) common wire the `PausableFeature` enum has only three members, so `pause`/`unpause`/
-/// `isPaused` carrying `SEIZE` fail to decode (`AbiDecodeFailed`) before any shared validation runs.
-/// Unlike the `bytes32` policy scope, the enum argument is range-checked by the wire decode itself.
-#[test]
-fn golden_seize_pause_feature_unknown_at_v1() {
-    let calls: Vec<Vec<u8>> = vec![
-        IB20::pauseCall { features: vec![IB20::PausableFeature::SEIZE] }.abi_encode(),
-        IB20::unpauseCall { features: vec![IB20::PausableFeature::SEIZE] }.abi_encode(),
-        IB20::isPausedCall { feature: IB20::PausableFeature::SEIZE }.abi_encode(),
-    ];
-    for calldata in calls {
-        let mut s = fresh();
-        let selector: [u8; 4] = calldata[..4].try_into().unwrap();
-        let err = op_privileged(&mut s, ADMIN, FakePolicyAccounting::new(), calldata).unwrap_err();
-        assert!(
-            matches!(err, BasePrecompileError::AbiDecodeFailed { selector: s, .. } if s == selector),
-            "expected AbiDecodeFailed for selector {selector:?}, got {err:?}"
-        );
-    }
-}
-
-// ============================================================================
 // permit
 // ============================================================================
 
@@ -375,262 +271,6 @@ fn golden_permit_sets_allowance_and_increments_nonce() {
     assert_root("permit", s, ROOT_PERMIT);
 }
 
-#[test]
-fn golden_permit_reverts_when_expired() {
-    let mut s = fresh();
-    let owner = anvil_owner();
-    let domain = domain_separator(&mut s);
-    let call = signed_permit(domain, U256::ZERO, owner, BOB, u(1), u(10));
-    s.set_timestamp(u(11));
-    let err = op(&mut s, owner, FakePolicyAccounting::new(), call.abi_encode()).unwrap_err();
-    assert_eq!(err, BasePrecompileError::revert(IB20::ExpiredSignature { deadline: u(10) }));
-}
-
-/// V1 `permit` is deliberately UNMETERED (Beryl's gas schedule is frozen): it hashes with plain
-/// `keccak256` and recovers without a `deduct_gas` charge, so `gas_deducted()` stays `0`. The V2
-/// golden pins this at `3000`; that metered/unmetered contrast is the point of this pair.
-#[test]
-fn golden_permit_charges_no_recovery_gas() {
-    let mut s = fresh();
-    let owner = anvil_owner();
-    let calldata =
-        signed_permit(domain_separator(&mut fresh()), U256::ZERO, owner, BOB, u(500), U256::MAX)
-            .abi_encode();
-    s.set_caller(owner);
-    s.set_timestamp(U256::ZERO);
-    StorageCtx::enter(&mut s, |ctx| {
-        B20AssetToken::with_storage_and_policy(
-            B20AssetStorage::from_address(TOKEN, ctx),
-            FakePolicyAccounting::new(),
-            PolicyVersion::V1,
-        )
-        .route(ctx, &calldata, AssetVersion::V1, true, NoopPrecompileCallObserver)
-    })
-    .expect("permit must succeed");
-    assert_eq!(s.gas_deducted(), 0, "V1 permit must not charge any recovery gas (unmetered)");
-}
-
-// ============================================================================
-// computed reads
-// ============================================================================
-
-#[test]
-fn golden_read_is_paused_and_paused_features() {
-    let mut s = fresh();
-    op_privileged(
-        &mut s,
-        ADMIN,
-        FakePolicyAccounting::new(),
-        IB20::pauseCall { features: vec![IB20::PausableFeature::MINT] }.abi_encode(),
-    )
-    .unwrap();
-
-    let paused_mint = op(
-        &mut s,
-        ALICE,
-        FakePolicyAccounting::new(),
-        IB20::isPausedCall { feature: IB20::PausableFeature::MINT }.abi_encode(),
-    )
-    .unwrap();
-    assert_eq!(paused_mint, Bytes::from(true.abi_encode()));
-
-    let paused_transfer = op(
-        &mut s,
-        ALICE,
-        FakePolicyAccounting::new(),
-        IB20::isPausedCall { feature: IB20::PausableFeature::TRANSFER }.abi_encode(),
-    )
-    .unwrap();
-    assert_eq!(paused_transfer, Bytes::from(false.abi_encode()));
-
-    let features =
-        op(&mut s, ALICE, FakePolicyAccounting::new(), IB20::pausedFeaturesCall {}.abi_encode())
-            .unwrap();
-    assert_eq!(features, Bytes::from(vec![IB20::PausableFeature::MINT].abi_encode()));
-}
-
-#[test]
-fn golden_read_policy_id_and_unsupported_scope() {
-    let mut s = fresh();
-    let ok = op(
-        &mut s,
-        ALICE,
-        FakePolicyAccounting::new(),
-        IB20::policyIdCall { policyScope: B20PolicyType::TransferSender.id() }.abi_encode(),
-    )
-    .unwrap();
-    assert_eq!(ok, Bytes::from(0u64.abi_encode()));
-
-    let bad_scope = B256::repeat_byte(0xEE);
-    let err = op(
-        &mut s,
-        ALICE,
-        FakePolicyAccounting::new(),
-        IB20::policyIdCall { policyScope: bad_scope }.abi_encode(),
-    )
-    .unwrap_err();
-    assert_eq!(
-        err,
-        BasePrecompileError::revert(IB20::UnsupportedPolicyType { policyScope: bad_scope })
-    );
-}
-
-#[test]
-fn golden_read_domain_separator() {
-    let mut s = fresh();
-    let expected = domain_separator(&mut s);
-    let out =
-        op(&mut s, ALICE, FakePolicyAccounting::new(), IB20::DOMAIN_SEPARATORCall {}.abi_encode())
-            .unwrap();
-    assert_eq!(out, Bytes::from(expected.abi_encode()));
-    assert_root("read_domain_separator", s, ROOT_FRESH);
-}
-
-#[test]
-fn golden_read_eip712_domain() {
-    let mut s = fresh();
-    let out =
-        op(&mut s, ALICE, FakePolicyAccounting::new(), IB20::eip712DomainCall {}.abi_encode())
-            .unwrap();
-    let decoded = IB20::eip712DomainCall::abi_decode_returns(&out).unwrap();
-    assert_eq!(decoded.name, NAME);
-    assert_eq!(decoded.version, "1");
-    assert_eq!(decoded.chainId, U256::from(CHAIN_ID));
-    assert_eq!(decoded.verifyingContract, TOKEN);
-    assert_eq!(decoded.fields, alloy_primitives::FixedBytes::<1>::from([0x0f]));
-}
-
-// ============================================================================
-// direct + constant reads
-// ============================================================================
-
-#[test]
-fn golden_read_metadata_and_supply() {
-    let mut s = fresh();
-    let cases: Vec<(Vec<u8>, Bytes)> = vec![
-        (IB20::nameCall {}.abi_encode(), Bytes::from(NAME.abi_encode())),
-        (IB20::symbolCall {}.abi_encode(), Bytes::from(SYMBOL.abi_encode())),
-        (IB20::decimalsCall {}.abi_encode(), Bytes::from(u(6).abi_encode())),
-        (IB20::totalSupplyCall {}.abi_encode(), Bytes::from(U256::ZERO.abi_encode())),
-        (IB20::supplyCapCall {}.abi_encode(), Bytes::from(B20_MAX_SUPPLY_CAP.abi_encode())),
-        (IB20::contractURICall {}.abi_encode(), Bytes::from(String::new().abi_encode())),
-        (IB20::balanceOfCall { account: ALICE }.abi_encode(), Bytes::from(U256::ZERO.abi_encode())),
-        (
-            IB20::allowanceCall { owner: ALICE, spender: BOB }.abi_encode(),
-            Bytes::from(U256::ZERO.abi_encode()),
-        ),
-        (IB20::noncesCall { owner: ALICE }.abi_encode(), Bytes::from(U256::ZERO.abi_encode())),
-        (
-            IB20::hasRoleCall { role: B20TokenRole::Mint.id(), account: ALICE }.abi_encode(),
-            Bytes::from(false.abi_encode()),
-        ),
-        (
-            IB20::getRoleAdminCall { role: B20TokenRole::Mint.id() }.abi_encode(),
-            Bytes::from(B256::ZERO.abi_encode()),
-        ),
-    ];
-    for (calldata, expected) in cases {
-        let out = op(&mut s, ALICE, FakePolicyAccounting::new(), calldata).unwrap();
-        assert_eq!(out, expected);
-    }
-    assert_root("read_metadata", s, ROOT_FRESH);
-}
-
-#[test]
-fn golden_read_role_and_policy_constants() {
-    let mut s = fresh();
-    let cases: Vec<(Vec<u8>, B256)> = vec![
-        (IB20::DEFAULT_ADMIN_ROLECall {}.abi_encode(), B20TokenRole::DefaultAdmin.id()),
-        (IB20::MINT_ROLECall {}.abi_encode(), B20TokenRole::Mint.id()),
-        (IB20::BURN_ROLECall {}.abi_encode(), B20TokenRole::Burn.id()),
-        (IB20::BURN_BLOCKED_ROLECall {}.abi_encode(), B20TokenRole::BurnBlocked.id()),
-        (IB20::PAUSE_ROLECall {}.abi_encode(), B20TokenRole::Pause.id()),
-        (IB20::UNPAUSE_ROLECall {}.abi_encode(), B20TokenRole::Unpause.id()),
-        (IB20::METADATA_ROLECall {}.abi_encode(), B20TokenRole::Metadata.id()),
-        (IB20::TRANSFER_SENDER_POLICYCall {}.abi_encode(), B20PolicyType::TransferSender.id()),
-        (IB20::TRANSFER_RECEIVER_POLICYCall {}.abi_encode(), B20PolicyType::TransferReceiver.id()),
-        (IB20::TRANSFER_EXECUTOR_POLICYCall {}.abi_encode(), B20PolicyType::TransferExecutor.id()),
-        (IB20::MINT_RECEIVER_POLICYCall {}.abi_encode(), B20PolicyType::MintReceiver.id()),
-    ];
-    for (calldata, expected) in cases {
-        let out = op(&mut s, ALICE, FakePolicyAccounting::new(), calldata).unwrap();
-        assert_eq!(out, Bytes::from(expected.abi_encode()));
-    }
-    assert_root("read_constants", s, ROOT_FRESH);
-}
-
-// ============================================================================
-// dispatch envelope (full path: nonpayable / uninitialized / pre-Beryl)
-// ============================================================================
-
-#[test]
-fn dispatch_rejects_nonzero_value() {
-    let mut s = fresh();
-    let calldata = IB20::balanceOfCall { account: ALICE }.abi_encode();
-    s.set_call_value(U256::ONE);
-    let out = StorageCtx::enter(&mut s, |ctx| {
-        B20AssetToken::with_storage_and_policy(
-            B20AssetStorage::from_address(TOKEN, ctx),
-            FakePolicyAccounting::new(),
-            PolicyVersion::V1,
-        )
-        .dispatch_with_observer(
-            ctx,
-            &calldata,
-            BaseUpgrade::Beryl,
-            NoopPrecompileCallObserver,
-        )
-    })
-    .expect("dispatch must not fatally error");
-    assert!(out.is_revert());
-    assert_eq!(out.bytes, Bytes::from(IB20::NonPayable {}.abi_encode()));
-}
-
-#[test]
-fn dispatch_reverts_before_beryl() {
-    let mut s = fresh();
-    let calldata = IB20::balanceOfCall { account: ALICE }.abi_encode();
-    let out = StorageCtx::enter(&mut s, |ctx| {
-        B20AssetToken::with_storage_and_policy(
-            B20AssetStorage::from_address(TOKEN, ctx),
-            FakePolicyAccounting::new(),
-            PolicyVersion::V1,
-        )
-        .dispatch_with_observer(
-            ctx,
-            &calldata,
-            BaseUpgrade::Azul,
-            NoopPrecompileCallObserver,
-        )
-    })
-    .expect("dispatch must not fatally error");
-    assert!(out.is_revert());
-    assert!(out.bytes.is_empty());
-}
-
-#[test]
-fn dispatch_reverts_when_uninitialized() {
-    // No `fresh()` init and no marker bytecode => is_initialized is false.
-    let mut s = storage_at(BaseUpgrade::Beryl);
-    let calldata = IB20::balanceOfCall { account: ALICE }.abi_encode();
-    let out = StorageCtx::enter(&mut s, |ctx| {
-        B20AssetToken::with_storage_and_policy(
-            B20AssetStorage::from_address(TOKEN, ctx),
-            FakePolicyAccounting::new(),
-            PolicyVersion::V1,
-        )
-        .dispatch_with_observer(
-            ctx,
-            &calldata,
-            BaseUpgrade::Beryl,
-            NoopPrecompileCallObserver,
-        )
-    })
-    .expect("dispatch must not fatally error");
-    assert!(out.is_revert());
-    assert!(out.bytes.is_empty());
-}
-
 // ============================================================================
 // additional branch coverage: unprivileged auth guards + revert edges
 // ============================================================================
@@ -647,72 +287,6 @@ fn assert_unprivileged_requires_role(calldata: Vec<u8>, role: B256) {
             neededRole: role,
         })
     );
-}
-
-// ============================================================================
-// dispatch harness wrappers (no-observer dispatch, version-resolver gating, factory bootstrap)
-// ============================================================================
-
-#[test]
-fn golden_dispatch_no_observer_wrapper_reverts_uninitialized() {
-    // Exercises the no-observer `dispatch()` wrapper + the is_initialized=false gate.
-    let mut s = storage_at(BaseUpgrade::Beryl);
-    s.set_caller(ALICE);
-    let calldata = IB20::balanceOfCall { account: ALICE }.abi_encode();
-    let out = StorageCtx::enter(&mut s, |ctx| {
-        B20AssetToken::with_storage_and_policy(
-            B20AssetStorage::from_address(TOKEN, ctx),
-            FakePolicyAccounting::new(),
-            PolicyVersion::V1,
-        )
-        .dispatch(ctx, &calldata, BaseUpgrade::Beryl)
-    })
-    .expect("dispatch must not fatally error");
-    assert!(out.is_revert());
-}
-
-#[test]
-fn golden_inner_reverts_before_beryl() {
-    // Exercises the version-resolution None branch (pre-introduction fork): before Beryl no
-    // version is active, so the resolver-gated path reverts without routing.
-    let mut s = fresh();
-    let calldata = IB20::balanceOfCall { account: ALICE }.abi_encode();
-    let err = StorageCtx::enter(&mut s, |ctx| {
-        let mut token = B20AssetToken::with_storage_and_policy(
-            B20AssetStorage::from_address(TOKEN, ctx),
-            FakePolicyAccounting::new(),
-            PolicyVersion::V1,
-        );
-        AssetVersions::from_base_upgrade(BaseUpgrade::Azul).map_or_else(
-            || Err(BasePrecompileError::Revert(Bytes::new())),
-            |version| token.route(ctx, &calldata, version, false, NoopPrecompileCallObserver),
-        )
-    })
-    .unwrap_err();
-    assert_eq!(err, BasePrecompileError::Revert(Bytes::new()));
-}
-
-#[test]
-fn golden_grant_role_unchecked_bootstraps_first_admin() {
-    // The factory bootstrap path: grants DEFAULT_ADMIN with no caller-auth check.
-    let mut s = fresh();
-    s.set_caller(TOKEN);
-    StorageCtx::enter(&mut s, |ctx| {
-        let mut token = B20AssetToken::with_storage_and_policy(
-            B20AssetStorage::from_address(TOKEN, ctx),
-            FakePolicyAccounting::new(),
-            PolicyVersion::V1,
-        );
-        token
-            .grant_role_unchecked(B20TokenRole::DefaultAdmin.id(), ADMIN, TOKEN, BaseUpgrade::Beryl)
-            .unwrap();
-    });
-    read(&mut s, |t| {
-        assert!(t.has_role(B20TokenRole::DefaultAdmin.id(), ADMIN).unwrap());
-        assert_eq!(t.role_member_count(B20TokenRole::DefaultAdmin.id()).unwrap(), U256::ONE);
-    });
-    assert_eq!(last_topic0(&s), IB20::RoleGranted::SIGNATURE_HASH);
-    assert_root("grant_unchecked", s, ROOT_GRANT_UNCHECKED);
 }
 
 // ============================================================================

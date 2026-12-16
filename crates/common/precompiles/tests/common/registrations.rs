@@ -51,6 +51,15 @@ macro_rules! golden_tests {
             golden_set_role_admin,
             golden_update_policy,
             golden_update_policy_reverts_missing_policy,
+            golden_permit_reverts_when_expired,
+            golden_read_policy_id_and_unsupported_scope,
+            golden_read_domain_separator,
+            golden_read_eip712_domain,
+            golden_read_metadata_and_supply,
+            golden_read_role_and_policy_constants,
+            dispatch_rejects_nonzero_value,
+            dispatch_reverts_when_uninitialized,
+            golden_dispatch_no_observer_wrapper_reverts_uninitialized,
             golden_transfer_reverts_zero_sender,
             golden_transfer_from_reverts_zero_receiver,
             golden_transfer_from_reverts_zero_sender,
@@ -73,6 +82,36 @@ macro_rules! golden_tests {
             golden_grant_default_admin_bumps_member_count,
             golden_grant_role_idempotent_when_already_held,
             golden_revoke_role_noop_when_not_held,
+        );
+    };
+    (memo, $suite:expr) => {
+        $crate::golden_tests!($suite;
+            golden_transfer_with_memo_emits_transfer_then_memo,
+            golden_transfer_from_with_memo,
+            golden_mint_with_memo,
+            golden_burn_with_memo,
+        );
+    };
+    (token_v1, $suite:expr) => {
+        $crate::golden_tests!($suite;
+            golden_seize_selectors_unknown_at_v1,
+            golden_update_policy_rejects_seize_scopes_at_v1,
+            golden_policy_id_rejects_seize_scopes_at_v1,
+            golden_seize_pause_feature_unknown_at_v1,
+            golden_permit_charges_no_recovery_gas,
+            golden_read_is_paused_and_paused_features,
+            dispatch_reverts_before_beryl,
+            golden_inner_reverts_before_beryl,
+        );
+    };
+    (stablecoin, $suite:expr) => {
+        $crate::golden_tests!($suite;
+            golden_read_currency,
+        );
+    };
+    (stablecoin_v2_plus, $suite:expr) => {
+        $crate::golden_tests!($suite;
+            golden_permit_charges_recovery_gas,
         );
     };
 }

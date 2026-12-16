@@ -1,17 +1,21 @@
 //! Stablecoin fixtures and variant-specific golden cases.
-use alloy_primitives::{B256, Bytes, b256};
+use alloy_primitives::{B256, Bytes, U256, b256};
+use alloy_sol_types::{SolCall, SolValue};
 use base_common_genesis::BaseUpgrade;
 use base_common_precompiles::{
     B20_MAX_SUPPLY_CAP, B20StablecoinInit, B20StablecoinStorage, B20StablecoinToken, B20TokenRole,
-    FakePolicyAccounting, NoopPrecompileCallObserver, PolicyVersion, StablecoinVersion,
-    StablecoinVersions,
+    FakePolicyAccounting, IB20Stablecoin, NoopPrecompileCallObserver, PolicyVersion,
+    StablecoinVersion, StablecoinVersions,
 };
 use base_precompile_storage::{
     BasePrecompileError, HashMapStorageProvider, PrecompileResult, StorageCtx,
 };
 
-use super::token::{Roots, TokenVariant};
-use crate::common::{ADMIN, CHAIN_ID, TOKEN, storage_at};
+use super::token::{Roots, Suite, TokenVariant};
+use crate::common::{
+    ADMIN, ALICE, BOB, CHAIN_ID, TOKEN, anvil_owner, assert_token_root as assert_root,
+    signed_permit, storage_at, u,
+};
 
 pub const V1_ROOTS: Roots = Roots {
     approve: b256!("9837570caf42d864a0bac32087df15d3666a0de714567d951564b145b2b5a41e"),
@@ -179,5 +183,51 @@ impl TokenVariant for StablecoinVariant {
         self.token(ctx, FakePolicyAccounting::new())
             .grant_role_unchecked(B20TokenRole::DefaultAdmin.id(), ADMIN, TOKEN, upgrade)
             .unwrap();
+    }
+}
+
+impl Suite<StablecoinVariant> {
+    // computed reads
+
+    pub fn golden_read_currency(&self) {
+        let mut s = self.fresh();
+        let out = self
+            .op(
+                &mut s,
+                ALICE,
+                FakePolicyAccounting::new(),
+                IB20Stablecoin::currencyCall {}.abi_encode(),
+            )
+            .unwrap();
+        assert_eq!(out, Bytes::from(CURRENCY.abi_encode()));
+        assert_root("read_currency", s, self.roots.fresh);
+    }
+
+    /// V2 `permit` charges the fixed ECRECOVER-equivalent recovery cost (`PermitArgs::RECOVER_GAS`,
+    /// 3000) on the real provider. The `.route(...)` path bills no calldata gas — that lives in
+    /// `dispatch_with_observer` — so the observed `gas_deducted()` is exactly the recovery charge. The
+    /// V1 golden pins this at `0`; that metered/unmetered contrast is the point of this pair.
+    pub fn golden_permit_charges_recovery_gas(&self) {
+        let mut s = self.fresh();
+        let owner = anvil_owner();
+        let calldata = signed_permit(
+            self.domain_separator(&mut self.fresh()),
+            U256::ZERO,
+            owner,
+            BOB,
+            u(500),
+            U256::MAX,
+        )
+        .abi_encode();
+        s.set_caller(owner);
+        StorageCtx::enter(&mut s, |ctx| {
+            self.variant.route(ctx, FakePolicyAccounting::new(), &calldata, true)
+        })
+        .expect("permit must succeed");
+        assert_eq!(
+            s.gas_deducted(),
+            3000,
+            "permit must charge the fixed ECRECOVER-equivalent cost"
+        );
     }
 }
