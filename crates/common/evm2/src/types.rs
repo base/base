@@ -47,27 +47,6 @@ pub struct BaseTxResultExt {
     pub payer_auth_gas_reserved: Option<u64>,
 }
 
-/// Exposes the metered gas a transaction result carries, so code generic over the EVM types (the
-/// payload builder) can report it.
-pub trait MeteredGasReport {
-    /// The gas the transaction metered and, for a Base transaction, the payer-authentication
-    /// gas reserved on top of its `gas_limit`. `None` when the transaction never reached
-    /// settlement.
-    fn metered_gas(&self) -> Option<(u64, Option<u64>)>;
-}
-
-/// EVM types whose transaction results report their metered gas, to bound code generic over the
-/// EVM types (the payload builder and its node wiring) without naming `evm2` traits.
-pub trait MeteredGasEvmTypes: EvmTypesHost<TxResultExt: MeteredGasReport> {}
-
-impl<T: EvmTypesHost<TxResultExt: MeteredGasReport>> MeteredGasEvmTypes for T {}
-
-impl MeteredGasReport for BaseTxResultExt {
-    fn metered_gas(&self) -> Option<(u64, Option<u64>)> {
-        self.metered_gas_used.map(|gas_used| (gas_used, self.payer_auth_gas_reserved))
-    }
-}
-
 /// EVM instance-wide extension state for Base transactions.
 ///
 /// Carries the L1 data fee and operator fee computed and charged in

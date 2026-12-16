@@ -31,8 +31,9 @@ pub enum BaseTxEnvelope {
 pub struct TxBaseEnv {
     /// The signed Base transaction.
     pub signed: TxBaseSigned,
-    /// The EIP-2718 encoded bytes, as posted to L1. They price the intrinsic gas, the L1 data
-    /// fee, the operator fee, and the Jovian DA footprint.
+    /// The EIP-2718 encoded bytes, as posted to L1. They price the L1 data fee and the Jovian DA
+    /// footprint, and empty bytes exempt the transaction from the operator fee. Intrinsic gas is
+    /// priced from `signed`.
     pub enveloped: Bytes,
     /// `Some` only on the read-only RPC path (`eth_call` / `eth_estimateGas`), which skips
     /// signature verification and fee settlement and reverts all state. Block execution and pool

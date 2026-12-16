@@ -56,8 +56,8 @@ transaction registry and static handler hooks. This crate defines that family fo
   (refund cap, EIP-7623 floor, vault credits; under gas-limit billing, the reserved
   `gas_limit + payer_auth_cost` budget). The receipt is an `TxBaseReceipt` carrying
   `committedPhases`, reported through [`BaseTxResultExt::base_tx_committed_phases`]. The envelope
-  ([`TxBaseEnv`]) carries the EIP-2718 bytes that price intrinsic gas, the L1 fee, and the DA
-  footprint.
+  ([`TxBaseEnv`]) carries the EIP-2718 bytes that price the L1 data fee and the DA footprint;
+  intrinsic gas is priced from the signed transaction.
 - **Base transaction simulation** for RPC: an envelope built with `BaseTxEnvelope::base_tx_simulation`
   runs the calls from the recovered signer without verifying signatures, touching the nonce, or
   settling fees, and rolls all state back while keeping the logs.

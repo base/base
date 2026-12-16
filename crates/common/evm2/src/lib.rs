@@ -45,4 +45,4 @@ mod transition;
 pub use transition::{BaseBlockState, BaseForkActivations, IrregularStateChange};
 
 mod types;
-pub use types::{BaseEvmExt, BaseEvmTypes, BaseTxResultExt, MeteredGasEvmTypes, MeteredGasReport};
+pub use types::{BaseEvmExt, BaseEvmTypes, BaseTxResultExt};
