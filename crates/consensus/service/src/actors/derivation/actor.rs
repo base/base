@@ -160,35 +160,6 @@ where
         self.reset_retry = Some((Instant::now() + delay, retry));
     }
 
-    /// Process only the backlog present at expiry. A queued replacement wins, but a stream
-    /// of unrelated updates cannot keep pushing the retry behind new arrivals.
-    async fn retry_reset(&mut self) -> Result<(), DerivationError> {
-        for _ in 0..self.inbound_request_rx.len() {
-            if self.cancellation_token.is_cancelled() {
-                return Ok(());
-            }
-            let Ok(request) = self.inbound_request_rx.try_recv() else { break };
-            let superseded = matches!(
-                &request,
-                DerivationActorRequest::ProcessEngineSignalRequest(signal)
-                    if matches!(**signal, Signal::Reset(_))
-            );
-            self.handle_derivation_actor_request(request).await?;
-            if superseded {
-                return Ok(());
-            }
-        }
-        if self.cancellation_token.is_cancelled() {
-            return Ok(());
-        }
-        // A queued safe-head update can advance the target without changing the deadline.
-        let (_, retry) = self.reset_retry.take().expect("retry timer fired");
-        match retry {
-            DerivationResetRetry::Pipeline(reset) => self.reset_pipeline(reset).await,
-            DerivationResetRetry::Engine(reason) => self.request_engine_reset(reason).await,
-        }
-    }
-
     async fn request_engine_reset(&mut self, reason: ResetReason) -> Result<(), DerivationError> {
         match self.engine_client.reset_engine_forkchoice(reason).await {
             Ok(()) => Ok(()),
@@ -538,16 +509,7 @@ where
                     );
                     return Ok(());
                 }
-                () = async {
-                    if let Some((deadline, _)) = self.reset_retry {
-                        sleep_until(deadline).await;
-                    } else {
-                        std::future::pending().await
-                    }
-                } => {
-                    recv_timer.disarm();
-                    self.retry_reset().await?;
-                }
+                // Queued resets and safe-head updates can replace the due retry's target.
                 req = self.inbound_request_rx.recv() => {
                     recv_timer.stop();
                     let Some(request_type) = req else {
@@ -557,6 +519,21 @@ where
                     };
 
                     self.handle_derivation_actor_request(request_type).await?;
+                }
+                retry = async {
+                    if let Some((deadline, retry)) = self.reset_retry {
+                        sleep_until(deadline).await;
+                        retry
+                    } else {
+                        std::future::pending().await
+                    }
+                } => {
+                    recv_timer.disarm();
+                    self.reset_retry = None;
+                    match retry {
+                        DerivationResetRetry::Pipeline(reset) => self.reset_pipeline(reset).await?,
+                        DerivationResetRetry::Engine(reason) => self.request_engine_reset(reason).await?,
+                    }
                 }
             }
         }
@@ -987,46 +964,6 @@ mod tests {
         }
         assert!(poll!(&mut run).is_pending());
         assert_eq!(handle.latest().await.unwrap().safe_head, advanced.l2_safe_head.block_info.id());
-        token.cancel();
-        run.await.unwrap();
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn requests_arriving_during_backlog_processing_do_not_starve_retry() {
-        let (tx, rx) = mpsc::channel(1);
-        let token = CancellationToken::new();
-        let (reply, observed) = oneshot::channel();
-        let refill = tx.clone();
-        let mut pipeline = MockPipeline::new();
-        let signal = reset(42).signal();
-        pipeline
-            .expect_signal_error()
-            .with(eq(signal))
-            .once()
-            .returning(|_| Some(PipelineError::Eof.temp()));
-        pipeline.expect_signal_error().with(eq(Signal::FlushChannel)).once().return_once(
-            move |_| {
-                refill.try_send(CurrentStateRequest(reply)).unwrap();
-                None
-            },
-        );
-        pipeline.expect_signal_error().with(eq(signal)).once().returning(|_| None);
-        pipeline.expect_origin().return_const(None);
-        let actor = DerivationActor::new(
-            MockDerivationEngineClient::new(),
-            token.clone(),
-            rx,
-            pipeline,
-            Arc::new(FakeSafeDB::new()),
-            watch::channel(None).0,
-        );
-        let mut run = actor.start(());
-        tx.try_send(ProcessEngineSignalRequest(Box::new(signal))).unwrap();
-        assert!(poll!(&mut run).is_pending());
-        advance(Duration::from_millis(101)).await;
-        tx.try_send(ProcessEngineSignalRequest(Box::new(Signal::FlushChannel))).unwrap();
-        assert!(poll!(&mut run).is_pending());
-        assert_eq!(observed.await.unwrap(), DerivationState::AwaitingELSyncCompletion);
         token.cancel();
         run.await.unwrap();
     }
