@@ -670,40 +670,27 @@ impl<S: StablecoinAccounting, A: PolicyAccounting> Stablecoin<S, A> for Stableco
 
 #[cfg(test)]
 mod tests {
-    use alloc::{string::ToString, vec};
+    use alloc::vec;
 
-    use alloy_primitives::{Address, B256, U256, keccak256};
-    use alloy_sol_types::SolEvent;
     use base_precompile_storage::BasePrecompileError;
-    use k256::ecdsa::SigningKey;
 
+    use super::super::test_helpers::{self, token};
     use crate::{
-        B20PolicyType, B20StablecoinToken, B20TokenRole, FakePolicyAccounting, IB20,
-        InMemoryTokenAccounting, PermitArgs, PolicyRegistryStorage, PolicyVersion, Stablecoin,
-        StablecoinV1, Token, TokenAccounting,
+        IB20, Stablecoin, StablecoinV1,
+        common::token_test_helpers::{self, ADMIN, Cases},
     };
 
-    const TOKEN: Address = Address::repeat_byte(0x22);
-    const ADMIN: Address = Address::repeat_byte(0xAD);
-    const ALICE: Address = Address::repeat_byte(0xA1);
-    const BOB: Address = Address::repeat_byte(0xB0);
-    const CHAIN_ID: u64 = 8453;
     const LOGIC: StablecoinV1 = StablecoinV1;
+    const SUITE: Cases<StablecoinV1, test_helpers::Tok> =
+        Cases { logic: LOGIC, token: test_helpers::token, address: test_helpers::TOKEN };
 
-    include!("../../common/token_cases.rs");
-    include!("stablecoin_cases.rs");
-    include!("stablecoin_reverts_cases.rs");
+    token_test_helpers::token_tests!(SUITE);
+    test_helpers::stablecoin_tests!(SUITE);
+    test_helpers::stablecoin_reverts_tests!(SUITE);
 
     #[test]
-    fn transfer_reverts_on_zero_receiver() {
-        let mut tok = token();
-        fund(&mut tok, ALICE, U256::from(10u64));
-        let err =
-            LOGIC.transfer(&mut tok, ALICE, Address::ZERO, U256::from(1u64), true).unwrap_err();
-        assert_eq!(
-            err,
-            BasePrecompileError::revert(IB20::InvalidReceiver { receiver: Address::ZERO })
-        );
+    fn domain_typehash_matches_eip712_domain_type() {
+        token_test_helpers::check_domain(super::DOMAIN_TYPEHASH, super::VERSION);
     }
 
     /// `SEIZE` is Cobalt-only. The Beryl wire rejects it at decode; this pins the matching
@@ -721,19 +708,6 @@ mod tests {
             expected
         );
         assert_eq!(LOGIC.is_paused(&tok, IB20::PausableFeature::SEIZE).unwrap_err(), expected);
-    }
-
-    #[test]
-    fn mint_unprivileged_requires_mint_role() {
-        let mut tok = token();
-        let err = LOGIC.mint(&mut tok, ALICE, BOB, U256::from(1u64), false).unwrap_err();
-        assert_eq!(
-            err,
-            BasePrecompileError::revert(IB20::AccessControlUnauthorizedAccount {
-                account: ALICE,
-                neededRole: B20TokenRole::Mint.id(),
-            })
-        );
     }
 
     #[test]

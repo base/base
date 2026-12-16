@@ -747,44 +747,30 @@ impl<S: StablecoinAccounting, A: PolicyAccounting> Stablecoin<S, A> for Stableco
 
 #[cfg(test)]
 mod tests {
-    use alloc::{string::ToString, vec, vec::Vec};
-
-    use alloy_primitives::{Address, B256, U256, keccak256};
-    use alloy_sol_types::SolEvent;
+    use alloy_primitives::{Address, U256};
     use base_precompile_storage::{BasePrecompileError, Result};
-    use k256::ecdsa::SigningKey;
     use rstest::rstest;
 
+    use super::super::test_helpers::{self, Tok, token};
     use crate::{
-        B20PolicyType, B20StablecoinToken, B20TokenRole, FakePolicyAccounting, IB20,
-        InMemoryTokenAccounting, PermitArgs, PolicyRegistryStorage, PolicyVersion, Stablecoin,
-        StablecoinV2, Token, TokenAccounting,
+        B20TokenRole, IB20, Stablecoin, StablecoinV2,
+        common::token_test_helpers::{
+            self, ADMIN, ALICE, BOB, Cases, MEMO, fund, grant, make_seizable,
+        },
     };
 
-    const TOKEN: Address = Address::repeat_byte(0x22);
-    const ADMIN: Address = Address::repeat_byte(0xAD);
-    const ALICE: Address = Address::repeat_byte(0xA1);
-    const BOB: Address = Address::repeat_byte(0xB0);
-    const MEMO: B256 = B256::repeat_byte(0x77);
-    const CHAIN_ID: u64 = 8453;
     const LOGIC: StablecoinV2 = StablecoinV2;
+    const SUITE: Cases<StablecoinV2, test_helpers::Tok> =
+        Cases { logic: LOGIC, token: test_helpers::token, address: test_helpers::TOKEN };
 
-    include!("../../common/token_cases.rs");
-    include!("../../common/token_v2_plus_cases.rs");
-    include!("../../common/seize_receiver_cases.rs");
-    include!("stablecoin_cases.rs");
+    token_test_helpers::token_tests!(SUITE);
+    token_test_helpers::token_v2_plus_tests!(SUITE);
+    token_test_helpers::seize_receiver_tests!(SUITE);
+    test_helpers::stablecoin_tests!(SUITE);
 
     #[test]
-    fn mint_unprivileged_requires_mint_role() {
-        let mut tok = token();
-        let err = LOGIC.mint(&mut tok, ALICE, BOB, U256::from(1u64), false).unwrap_err();
-        assert_eq!(
-            err,
-            BasePrecompileError::revert(IB20::AccessControlUnauthorizedAccount {
-                account: ALICE,
-                neededRole: B20TokenRole::Mint.id(),
-            })
-        );
+    fn domain_typehash_matches_eip712_domain_type() {
+        token_test_helpers::check_domain(super::DOMAIN_TYPEHASH, super::VERSION);
     }
 
     #[rstest]
@@ -841,22 +827,6 @@ mod tests {
 
     #[test]
     fn paused_features_reports_active_set() {
-        let mut tok = token();
-        LOGIC
-            .pause(
-                &mut tok,
-                ADMIN,
-                vec![
-                    IB20::PausableFeature::MINT,
-                    IB20::PausableFeature::BURN,
-                    IB20::PausableFeature::SEIZE,
-                ],
-                true,
-            )
-            .unwrap();
-        let features = LOGIC.paused_features(&tok).unwrap();
-        assert_eq!(features.len(), 3);
-        assert!(features.contains(&IB20::PausableFeature::SEIZE));
-        assert!(LOGIC.is_paused(&tok, IB20::PausableFeature::SEIZE).unwrap());
+        SUITE.paused_features_reports_active_set();
     }
 }

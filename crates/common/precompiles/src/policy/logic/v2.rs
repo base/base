@@ -580,23 +580,13 @@ impl<S: PolicyAccounting> PolicyRegistryLogic<S> for PolicyRegistryV2 {
 
 #[cfg(test)]
 mod tests {
-    use alloc::{vec, vec::Vec};
 
-    use alloy_primitives::{Address, U256, address};
-    use alloy_sol_types::SolEvent;
-    use base_precompile_storage::BasePrecompileError;
+    use super::super::test_helpers::{self, Cases};
+    use crate::PolicyRegistryV2 as Registry;
 
-    use crate::{
-        FakePolicyAccounting, IPolicyRegistry, IPolicyRegistry::PolicyType, PolicyRegistryLogic,
-        PolicyRegistryV2 as Registry,
-    };
-
-    const ADMIN: Address = address!("0x1000000000000000000000000000000000000001");
-    const ALICE: Address = address!("0xA000000000000000000000000000000000000001");
-    const BOB: Address = address!("0xB000000000000000000000000000000000000001");
-    const NEW_ADMIN: Address = address!("0x2000000000000000000000000000000000000002");
     const LOGIC: Registry = Registry;
+    const SUITE: Cases<Registry> = Cases { logic: LOGIC };
 
-    include!("policy_cases.rs");
-    include!("policy_v2_plus_cases.rs");
+    test_helpers::policy_tests!(SUITE);
+    test_helpers::policy_v2_plus_tests!(SUITE);
 }

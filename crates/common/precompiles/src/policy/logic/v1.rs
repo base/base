@@ -424,36 +424,35 @@ impl<S: PolicyAccounting> PolicyRegistryLogic<S> for PolicyRegistryV1 {
 
 #[cfg(test)]
 mod tests {
-    use alloc::{vec, vec::Vec};
+    use alloc::vec;
 
-    use alloy_primitives::{Address, U256, address};
-    use alloy_sol_types::SolEvent;
+    use alloy_primitives::Address;
     use base_precompile_storage::{BasePrecompileError, Result};
     use rstest::rstest;
 
+    use super::super::test_helpers::{
+        self, ADMIN, ALICE, Cases, NEW_ADMIN, Storage, many_accounts, set_caller,
+    };
     use crate::{
-        FakePolicyAccounting, IPolicyRegistry, IPolicyRegistry::PolicyType, PolicyRegistryLogic,
+        IPolicyRegistry, IPolicyRegistry::PolicyType, PolicyRegistryLogic,
         PolicyRegistryV1 as Registry,
     };
 
-    const ADMIN: Address = address!("0x1000000000000000000000000000000000000001");
-    const ALICE: Address = address!("0xA000000000000000000000000000000000000001");
-    const BOB: Address = address!("0xB000000000000000000000000000000000000001");
-    const NEW_ADMIN: Address = address!("0x2000000000000000000000000000000000000002");
     const LOGIC: Registry = Registry;
+    const SUITE: Cases<Registry> = Cases { logic: LOGIC };
 
-    include!("policy_cases.rs");
+    test_helpers::policy_tests!(SUITE);
 
     #[test]
     fn malformed_policy_id_is_authorized_returns_false() {
         let malformed: u64 = (2u64 << 56) | 42;
-        let rt = initialized();
+        let rt = SUITE.initialized();
         assert!(!LOGIC.is_authorized(&rt, malformed, ALICE).unwrap());
     }
 
     #[test]
     fn create_policy_with_accounts_invalid_policy_type_precedes_batch_size_revert() {
-        let mut rt = initialized();
+        let mut rt = SUITE.initialized();
         let accounts = many_accounts(Registry::MAX_ACCOUNTS_PER_BATCH + 1);
         let err = LOGIC
             .create_policy_with_accounts(&mut rt, ADMIN, PolicyType::__Invalid, accounts)
@@ -467,7 +466,7 @@ mod tests {
     /// calldata can produce one, and the frozen answer must stay `enum_conversion_error`.
     #[test]
     fn create_policy_rejects_composite_types() {
-        let mut rt = initialized();
+        let mut rt = SUITE.initialized();
         for policy_type in [PolicyType::UNION, PolicyType::INTERSECT] {
             let err = LOGIC.create_policy(&mut rt, ADMIN, policy_type).unwrap_err();
             assert_eq!(err, BasePrecompileError::enum_conversion_error());
@@ -476,57 +475,57 @@ mod tests {
 
     #[test]
     fn get_policy_admin_malformed_policy_id_returns_zero_address() {
-        let rt = initialized();
+        let rt = SUITE.initialized();
         let malformed: u64 = (2u64 << 56) | 42;
         assert_eq!(LOGIC.get_policy_admin(&rt, malformed).unwrap(), Address::ZERO);
     }
 
     #[test]
     fn pending_policy_admin_malformed_policy_id_returns_zero_address() {
-        let rt = initialized();
+        let rt = SUITE.initialized();
         let malformed: u64 = (2u64 << 56) | 42;
         assert_eq!(LOGIC.pending_policy_admin(&rt, malformed).unwrap(), Address::ZERO);
     }
 
     #[rstest]
     #[case::update_allowlist_on_blocklist(
-        create_blocklist,
+        |rt: &mut Storage| SUITE.create_blocklist(rt),
         ADMIN,
         |mut rt: Storage, id: u64| LOGIC.update_allowlist(&mut rt, id, true, vec![ALICE]),
         BasePrecompileError::revert(IPolicyRegistry::IncompatiblePolicyType {})
     )]
     #[case::update_blocklist_on_allowlist(
-        create_allowlist,
+        |rt: &mut Storage| SUITE.create_allowlist(rt),
         ADMIN,
         |mut rt: Storage, id: u64| LOGIC.update_blocklist(&mut rt, id, true, vec![ALICE]),
         BasePrecompileError::revert(IPolicyRegistry::IncompatiblePolicyType {})
     )]
     #[case::update_allowlist_on_blocklist_as_non_admin(
-        create_blocklist,
+        |rt: &mut Storage| SUITE.create_blocklist(rt),
         ALICE,
         |mut rt: Storage, id: u64| LOGIC.update_allowlist(&mut rt, id, true, vec![ALICE]),
         BasePrecompileError::revert(IPolicyRegistry::IncompatiblePolicyType {})
     )]
     #[case::update_blocklist_on_allowlist_as_non_admin(
-        create_allowlist,
+        |rt: &mut Storage| SUITE.create_allowlist(rt),
         ALICE,
         |mut rt: Storage, id: u64| LOGIC.update_blocklist(&mut rt, id, true, vec![ALICE]),
         BasePrecompileError::revert(IPolicyRegistry::IncompatiblePolicyType {})
     )]
     #[case::finalize_admin_without_pending(
-        create_allowlist,
+        |rt: &mut Storage| SUITE.create_allowlist(rt),
         ADMIN,
         |mut rt: Storage, id: u64| LOGIC.finalize_update_admin(&mut rt, id),
         BasePrecompileError::revert(IPolicyRegistry::NoPendingAdmin {})
     )]
     #[case::stage_admin_as_non_admin(
-        create_allowlist,
+        |rt: &mut Storage| SUITE.create_allowlist(rt),
         ALICE,
         |mut rt: Storage, id: u64| LOGIC.stage_update_admin(&mut rt, id, NEW_ADMIN),
         BasePrecompileError::revert(IPolicyRegistry::Unauthorized {})
     )]
     #[case::update_allowlist_after_renounce(
-        create_allowlist,
+        |rt: &mut Storage| SUITE.create_allowlist(rt),
         ADMIN,
         |mut rt: Storage, id: u64| {
             LOGIC.renounce_admin(&mut rt, id).unwrap();
@@ -535,7 +534,7 @@ mod tests {
         BasePrecompileError::revert(IPolicyRegistry::Unauthorized {})
     )]
     #[case::renounce_admin_as_non_admin(
-        create_allowlist,
+        |rt: &mut Storage| SUITE.create_allowlist(rt),
         ALICE,
         |mut rt: Storage, id: u64| LOGIC.renounce_admin(&mut rt, id),
         BasePrecompileError::revert(IPolicyRegistry::Unauthorized {})
@@ -546,7 +545,7 @@ mod tests {
         #[case] operation: fn(Storage, u64) -> Result<()>,
         #[case] expected: BasePrecompileError,
     ) {
-        let mut rt = initialized();
+        let mut rt = SUITE.initialized();
         let id = create(&mut rt);
         set_caller(&mut rt, caller);
         assert_eq!(operation(rt, id).unwrap_err(), expected);

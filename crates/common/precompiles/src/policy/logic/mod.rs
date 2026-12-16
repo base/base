@@ -9,6 +9,9 @@
 mod interface;
 pub use interface::PolicyRegistryLogic;
 
+#[cfg(test)]
+mod test_helpers;
+
 mod v1;
 pub use v1::PolicyRegistryV1;
 

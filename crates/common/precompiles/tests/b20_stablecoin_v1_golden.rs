@@ -1,120 +1,90 @@
 //! Golden tests pinning Stablecoin **V1** behavior of the B-20 precompile (BOP-425).
-//!
-//! Every op (mutations, computed reads, direct/const reads) is driven through the
-//! **version-resolver-gated** dispatch path (`BaseUpgrade::Beryl` -> `StablecoinVersion::V1`)
-//! against the real EVM-backed `B20StablecoinStorage` over `HashMapStorageProvider`, with an
-//! `FakePolicyAccounting` for deterministic allow/block decisions. Each case asserts:
-//!   1. exact returned ABI bytes (or the typed revert),
-//!   2. resulting state (balances / supply / roles / allowances / storage),
-//!   3. emitted events, and
-//!   4. a per-case keccak storage **hash** snapshot (the frozen-manifest baseline).
-//!
-//! Because the per-op suite resolves the version via `StablecoinVersions::from_base_upgrade`,
-//! it breaks if dispatch ever routes to the wrong version. Privileged behavior is exercised via
-//! `route` with `privileged = true`; the guard envelope (nonpayable / uninitialized / pre-Beryl)
-//! via the full `dispatch_with_observer`.
-//!
-//! ## Blessing storage hashes
-//! State-root constants below are pinned. To (re)generate them after an intentional change, run:
-//! `BLESS_GOLDEN=1 cargo test -p base-common-precompiles --features test-utils \
-//!    --test b20_stablecoin_v1_golden -- --nocapture` and copy the printed `GOLDEN_ROOT` values.
+//! See `common` for storage features and how to refresh intentional changes.
 
 use IB20::IB20Calls as C;
 use IB20Stablecoin::IB20StablecoinCalls as SC;
-use alloy_primitives::{Address, B256, Bytes, U256, b256};
-use alloy_sol_types::{SolCall, SolError, SolEvent, SolValue};
+use alloy_primitives::{Address, B256, U256, b256};
+use alloy_sol_types::SolCall;
 use base_common_genesis::BaseUpgrade;
 use base_common_precompiles::{
-    B20_MAX_SUPPLY_CAP, B20PolicyType, B20StablecoinInit, B20StablecoinStorage as TokenStorage,
-    B20StablecoinToken as TokenInstance, B20TokenRole, FakePolicyAccounting, IB20, IB20Stablecoin,
-    NoopPrecompileCallObserver, PolicyVersion, Stablecoin, StablecoinV1, StablecoinVersion,
-    StablecoinVersions as TokenVersions, TokenAccounting,
+    B20PolicyType, B20StablecoinStorage as TokenStorage, FakePolicyAccounting, IB20,
+    IB20Stablecoin, PolicyVersion, StablecoinV1, StablecoinVersion,
+    StablecoinVersions as TokenVersions,
 };
-use base_precompile_storage::{BasePrecompileError, HashMapStorageProvider, StorageCtx};
 
 mod common;
-use common::{
-    ADMIN, ALICE, BOB, CAROL, CHAIN_ID, MEMO, POLICY_ID, TOKEN, allow0, anvil_owner,
-    assert_token_root as assert_root, bless_or_assert_gas, fund, give_role, last_topic0, ok_true,
-    signed_permit, storage_at, u,
-};
+#[path = "common/stablecoin.rs"]
+#[doc(hidden)]
+pub mod stablecoin;
+use common::{ADMIN, BOB, anvil_owner, bless_or_assert_gas, signed_permit, u};
+use stablecoin::token::{Roots, Suite, seed};
 
-// --- fixtures ---------------------------------------------------------------
-
-const UPGRADE: BaseUpgrade = BaseUpgrade::Beryl;
-const TOKEN_VERSION: StablecoinVersion = StablecoinVersion::V1;
-const POLICY_VERSION: PolicyVersion = PolicyVersion::V1;
-
-const NAME: &str = "USD Coin";
-const SYMBOL: &str = "USDC";
-const CURRENCY: &str = "USD";
-const LOGIC: StablecoinV1 = StablecoinV1;
-
-// --- pinned storage hashes (bless with BLESS_GOLDEN=1; see module docs) --------
-
-const ROOT_FRESH: B256 = b256!("7f52ac593dc5c5de5e040f65148db8c081010c85db757516d9eb2c19e8903951");
-const ROOT_TRANSFER_PRIV: B256 =
-    b256!("55bdd0b008a5e28bd9dee4572766a7bce75b0147fb614c9b4874963fc18ef390");
-const ROOT_TRANSFER_UNPRIV: B256 =
-    b256!("dc5dfb01848c6061b25b98deee929c2bc9dd05191e1892186254aedef4445ace");
-const ROOT_TRANSFER_WITH_MEMO: B256 =
-    b256!("8c9923a10e52e0dd795aed030a844bcff443ee66d4908caf897a525e1de4f867");
-const ROOT_TRANSFER_FROM_FINITE: B256 =
-    b256!("9f644119a7130cd4fabba18dae6980e4b9a48f5416819c1954e9e932e514e6e7");
-const ROOT_TRANSFER_FROM_INFINITE: B256 =
-    b256!("82e62dc5394bea0ebfe17dd63a093c52b4ceae8facf063b44ccc0597480cc49c");
-const ROOT_TRANSFER_FROM_WITH_MEMO: B256 =
-    b256!("982762526afaf9b37c8bc0090352cb27d2150603791690d7344ea19ae7143269");
-const ROOT_APPROVE: B256 =
-    b256!("9837570caf42d864a0bac32087df15d3666a0de714567d951564b145b2b5a41e");
-const ROOT_MINT_PRIV: B256 =
-    b256!("749a0f706e60853de51cd87c7312c104b0783c731b39d34016be07f9c76c0c50");
-const ROOT_MINT_UNPRIV: B256 =
-    b256!("1d5cf40eb04aafe96b4a32c9734f58a94ee0eca0ddbffbc3d6ab9f45db9cc587");
-const ROOT_MINT_WITH_MEMO: B256 =
-    b256!("aea0744daa897ae140dc5fdabbd66bd520815e87c75086f1caf5bd5d8db45455");
-const ROOT_BURN: B256 = b256!("e292d12852ea52c48bf7869feac153e12aff28fdc301d0c641fa3629d258dcef");
-const ROOT_BURN_WITH_MEMO: B256 =
-    b256!("a261f181fb9c7b7143307339be3844de4584275bac4bc002a1cdbc2547757898");
-const ROOT_BURN_BLOCKED: B256 =
-    b256!("adc5a77aca0c7da11dd25ff69d2434badf8d0f035eacd2de7cdf5592efc31c2a");
-const ROOT_PAUSE: B256 = b256!("8fc4e227c8dcc72faebe02a2f0154ff0834d5a99cf472e15ea6e49d742c299ef");
-const ROOT_UNPAUSE: B256 =
-    b256!("67f1ec70420578aafb490cdc86a5e450211342259aa79b0fb18944bffe3de1e8");
-const ROOT_UPDATE_SUPPLY_CAP: B256 =
-    b256!("18b9e262e9471a0013e0600b698ef9c74bcfccefcfcad83a46251c9f8e817e27");
-const ROOT_UPDATE_NAME: B256 =
-    b256!("a9b4b1d35935031022f5f9da53db1b75cca0f290cd0c477d88452806abfb802c");
-const ROOT_UPDATE_SYMBOL: B256 =
-    b256!("aad153e419c17753d3bf730d6183164458c858379a81e4eb35687b08005617ad");
-const ROOT_UPDATE_CONTRACT_URI: B256 =
-    b256!("2678f67a192fd017125a2b1b9616a894a156018956e7bb99a15ac8bdf475a7a1");
-const ROOT_GRANT_ROLE: B256 =
-    b256!("e8ec8239f7b10e736151fc068e82a2d0940a4f6ebf184bf71616d9058467570f");
-const ROOT_REVOKE_ROLE: B256 =
-    b256!("9cd346a450843658a0d04ec37a78709b1faf2a973cbdcf796b44f03643243bad");
-const ROOT_RENOUNCE_ROLE: B256 =
-    b256!("4de44c01372b636686247aea8724576df6e778f2a94535a2efd71b6b81625441");
-const ROOT_RENOUNCE_LAST_ADMIN: B256 =
-    b256!("143ade4c83f79a0ebc2bbc75c7d6e8a4ce7ace0235c0ffce003e5f6518276826");
-const ROOT_SET_ROLE_ADMIN: B256 =
-    b256!("fd229bb98a9695f489f482515f62a4389565473c86517c76de97e7731a60c5fe");
-const ROOT_UPDATE_POLICY: B256 =
-    b256!("b2c704ab3f2d4cb586548ef9374a83d1727515c33d599295904056fcecd97775");
-const ROOT_PERMIT: B256 = b256!("7c710860355d6a906d9342a724549a59f7359b2d8aff6bf8b5039562c93c71a6");
-const ROOT_GRANT_DEFAULT_ADMIN: B256 =
-    b256!("c828bb784b6ca1d7a3a255a7e5264350ce4293acc38820a57bcc93853abea9f4");
-const ROOT_GRANT_IDEMPOTENT: B256 =
-    b256!("76f5d7e14530b4534e18e2e3c4a3a3035da857704c314ccfc7f9445ecfe90da8");
 const ROOT_GRANT_UNCHECKED: B256 =
     b256!("c83dd3df2a6f62c0775fb908d7a921f65c8e0e735bdb9b0adf7d1e489b657688");
 
-// --- harness ----------------------------------------------------------------
+const SUITE: Suite<StablecoinV1> = Suite {
+    upgrade: BaseUpgrade::Beryl,
+    logic: StablecoinV1,
+    version: StablecoinVersion::V1,
+    policy: PolicyVersion::V1,
+    name: "USD Coin",
+    symbol: "USDC",
+    roots: Roots {
+        approve: b256!("9837570caf42d864a0bac32087df15d3666a0de714567d951564b145b2b5a41e"),
+        burn: b256!("e292d12852ea52c48bf7869feac153e12aff28fdc301d0c641fa3629d258dcef"),
+        burn_blocked: b256!("adc5a77aca0c7da11dd25ff69d2434badf8d0f035eacd2de7cdf5592efc31c2a"),
+        burn_with_memo: b256!("a261f181fb9c7b7143307339be3844de4584275bac4bc002a1cdbc2547757898"),
+        fresh: b256!("7f52ac593dc5c5de5e040f65148db8c081010c85db757516d9eb2c19e8903951"),
+        grant_default_admin: b256!(
+            "c828bb784b6ca1d7a3a255a7e5264350ce4293acc38820a57bcc93853abea9f4"
+        ),
+        grant_idempotent: b256!("76f5d7e14530b4534e18e2e3c4a3a3035da857704c314ccfc7f9445ecfe90da8"),
+        grant_role: b256!("e8ec8239f7b10e736151fc068e82a2d0940a4f6ebf184bf71616d9058467570f"),
+        mint_priv: b256!("749a0f706e60853de51cd87c7312c104b0783c731b39d34016be07f9c76c0c50"),
+        mint_unpriv: b256!("1d5cf40eb04aafe96b4a32c9734f58a94ee0eca0ddbffbc3d6ab9f45db9cc587"),
+        mint_with_memo: b256!("aea0744daa897ae140dc5fdabbd66bd520815e87c75086f1caf5bd5d8db45455"),
+        pause: b256!("8fc4e227c8dcc72faebe02a2f0154ff0834d5a99cf472e15ea6e49d742c299ef"),
+        permit: b256!("7c710860355d6a906d9342a724549a59f7359b2d8aff6bf8b5039562c93c71a6"),
+        renounce_last_admin: b256!(
+            "143ade4c83f79a0ebc2bbc75c7d6e8a4ce7ace0235c0ffce003e5f6518276826"
+        ),
+        renounce_role: b256!("4de44c01372b636686247aea8724576df6e778f2a94535a2efd71b6b81625441"),
+        revoke_role: b256!("9cd346a450843658a0d04ec37a78709b1faf2a973cbdcf796b44f03643243bad"),
+        set_role_admin: b256!("fd229bb98a9695f489f482515f62a4389565473c86517c76de97e7731a60c5fe"),
+        transfer_from_finite: b256!(
+            "9f644119a7130cd4fabba18dae6980e4b9a48f5416819c1954e9e932e514e6e7"
+        ),
+        transfer_from_infinite: b256!(
+            "82e62dc5394bea0ebfe17dd63a093c52b4ceae8facf063b44ccc0597480cc49c"
+        ),
+        transfer_from_with_memo: b256!(
+            "982762526afaf9b37c8bc0090352cb27d2150603791690d7344ea19ae7143269"
+        ),
+        transfer_priv: b256!("55bdd0b008a5e28bd9dee4572766a7bce75b0147fb614c9b4874963fc18ef390"),
+        transfer_unpriv: b256!("dc5dfb01848c6061b25b98deee929c2bc9dd05191e1892186254aedef4445ace"),
+        transfer_with_memo: b256!(
+            "8c9923a10e52e0dd795aed030a844bcff443ee66d4908caf897a525e1de4f867"
+        ),
+        unpause: b256!("67f1ec70420578aafb490cdc86a5e450211342259aa79b0fb18944bffe3de1e8"),
+        update_contract_uri: b256!(
+            "2678f67a192fd017125a2b1b9616a894a156018956e7bb99a15ac8bdf475a7a1"
+        ),
+        update_name: b256!("a9b4b1d35935031022f5f9da53db1b75cca0f290cd0c477d88452806abfb802c"),
+        update_policy: b256!("b2c704ab3f2d4cb586548ef9374a83d1727515c33d599295904056fcecd97775"),
+        update_supply_cap: b256!(
+            "18b9e262e9471a0013e0600b698ef9c74bcfccefcfcad83a46251c9f8e817e27"
+        ),
+        update_symbol: b256!("aad153e419c17753d3bf730d6183164458c858379a81e4eb35687b08005617ad"),
+    },
+};
 
-include!("common/token.rs");
-include!("common/token_v1.rs");
-include!("common/memo.rs");
-include!("common/stablecoin.rs");
+golden_tests!(token, SUITE);
+golden_tests!(token_v1, SUITE);
+golden_tests!(SUITE;
+    golden_grant_role_unchecked_bootstraps_first_admin(ROOT_GRANT_UNCHECKED),
+);
+golden_tests!(memo, SUITE);
+golden_tests!(stablecoin, SUITE);
 
 /// Like [`gas`], but for calls expected to revert — still counts the storage footprint
 /// incurred before the revert.
@@ -124,10 +94,12 @@ fn gas_reverting(
     policy: FakePolicyAccounting,
     calldata: Vec<u8>,
 ) -> (u64, u64, u64) {
-    let mut s = fresh();
+    let mut s = SUITE.fresh();
     seed(&mut s, setup);
     s.reset_counters();
-    op_privileged(&mut s, caller, policy, calldata).expect_err("gas-footprint op must revert");
+    SUITE
+        .op_privileged(&mut s, caller, policy, calldata)
+        .expect_err("gas-footprint op must revert");
     (s.counter_sload(), s.counter_sstore(), s.counter_keccak256())
 }
 
@@ -148,8 +120,8 @@ fn resolver_activates_v1_at_beryl() {
 
 #[test]
 fn golden_gas_footprints() {
-    let mut actual = balance_gas();
-    actual.extend(config_gas());
+    let mut actual = SUITE.balance_gas();
+    actual.extend(SUITE.config_gas());
     actual.extend([
         (
             "update_policy_reverts_missing_policy",
@@ -166,12 +138,12 @@ fn golden_gas_footprints() {
         ),
         (
             "permit",
-            gas(
+            SUITE.gas(
                 |_t| {},
                 anvil_owner(),
                 FakePolicyAccounting::new(),
                 signed_permit(
-                    domain_separator(&mut fresh()),
+                    SUITE.domain_separator(&mut SUITE.fresh()),
                     U256::ZERO,
                     anvil_owner(),
                     BOB,
@@ -365,4 +337,8 @@ const _: fn(C) = |call| {
         | C::TRANSFER_EXECUTOR_POLICY(_)
         | C::MINT_RECEIVER_POLICY(_) => common::covered(&[golden_read_role_and_policy_constants]),
     }
+};
+
+const _: fn(SC) = |ext| match ext {
+    SC::currency(_) => common::covered(&[golden_read_currency]),
 };

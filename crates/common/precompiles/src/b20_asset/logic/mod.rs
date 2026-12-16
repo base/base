@@ -13,6 +13,9 @@ use crate::{AssetAccounting, PolicyAccounting, PolicyRegistryLogic, PolicyVersio
 mod interface;
 pub use interface::Asset;
 
+#[cfg(test)]
+mod test_helpers;
+
 mod v1;
 pub use v1::AssetV1;
 

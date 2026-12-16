@@ -1,115 +1,31 @@
 //! Golden tests pinning Asset **V1** behavior of the B-20 precompile.
-//!
-//! These are authored and pinned against the shipped **v1.1.1** (pre-versioned) asset
-//! implementation; the conversion to the versioned precompile structure is behavior-preserving
-//! and continues to satisfy every pin below unchanged.
-//!
-//! Every op (mutations, computed reads, direct/const reads) is driven through the
-//! **version-resolver-gated** dispatch path (`BaseUpgrade::Beryl` -> `AssetVersion::V1`) against
-//! the real EVM-backed `B20AssetStorage` over `HashMapStorageProvider`, with an `FakePolicyAccounting`
-//! for deterministic allow/block decisions. Each case asserts:
-//!   1. exact returned ABI bytes (or the typed revert),
-//!   2. resulting state (balances / supply / roles / allowances / multiplier / metadata / storage),
-//!   3. emitted events, and
-//!   4. a per-case keccak storage **hash** snapshot (the frozen-manifest baseline).
-//!
-//! Because the per-op suite resolves the version via `AssetVersions::from_base_upgrade`, it breaks
-//! if dispatch ever routes to the wrong version. Privileged behavior is exercised via
-//! `route` with `privileged = true`; the guard envelope (nonpayable / uninitialized / pre-Beryl)
-//! via the full `dispatch_with_observer`.
-//!
-//! ## Blessing storage hashes
-//! State-root constants below are pinned. To (re)generate them after an intentional change, run:
-//! `BLESS_GOLDEN=1 cargo test -p base-common-precompiles --features test-utils \
-//!    --test b20_asset_v1_golden -- --nocapture` and copy the printed `GOLDEN_ROOT` values.
+//! See `common` for storage features and how to refresh intentional changes.
 
 use IB20::IB20Calls as C;
 use IB20Asset::IB20AssetCalls as SC;
-use alloy_primitives::{Address, B256, Bytes, U256, b256, keccak256};
-use alloy_sol_types::{SolCall, SolError, SolEvent, SolInterface, SolValue};
+use alloy_primitives::{B256, Bytes, U256, b256};
+use alloy_sol_types::{SolCall, SolEvent, SolInterface};
 use base_common_genesis::BaseUpgrade;
 use base_common_precompiles::{
-    Asset, AssetAccounting, AssetV1, AssetVersion, AssetVersions as TokenVersions,
-    B20_MAX_SUPPLY_CAP, B20AssetInit, B20AssetStorage as TokenStorage,
-    B20AssetToken as TokenInstance, B20PolicyType, B20TokenRole, FakePolicyAccounting, IB20,
-    IB20Asset, NoopPrecompileCallObserver, PolicyVersion, TokenAccounting,
+    AssetAccounting, AssetV1, AssetVersion, AssetVersions as TokenVersions,
+    B20AssetStorage as TokenStorage, B20TokenRole, FakePolicyAccounting, IB20, IB20Asset,
+    PolicyVersion, TokenAccounting,
 };
-use base_precompile_storage::{BasePrecompileError, Handler, HashMapStorageProvider, StorageCtx};
+use base_precompile_storage::{BasePrecompileError, HashMapStorageProvider};
 
+#[path = "common/asset.rs"]
+#[doc(hidden)]
+pub mod asset;
 mod common;
+use asset::{
+    operator_role,
+    token::{Roots, Suite, read, seed},
+};
 use common::{
-    ADMIN, ALICE, BOB, CAROL, CHAIN_ID, MEMO, POLICY_ID, TOKEN, allow0, anvil_owner,
-    assert_token_root as assert_root, bless_or_assert_gas, fund, give_role, last_topic0, ok_true,
-    signed_permit, storage_at, u,
+    ADMIN, ALICE, BOB, CAROL, MEMO, TOKEN, anvil_owner, assert_token_root as assert_root,
+    bless_or_assert_gas, fund, give_role, ok_true, signed_permit, u,
 };
 
-// --- fixtures ---------------------------------------------------------------
-
-const UPGRADE: BaseUpgrade = BaseUpgrade::Beryl;
-const TOKEN_VERSION: AssetVersion = AssetVersion::V1;
-const POLICY_VERSION: PolicyVersion = PolicyVersion::V1;
-
-const NAME: &str = "Base Asset";
-const SYMBOL: &str = "bASSET";
-const DECIMALS: u8 = 6;
-const LOGIC: AssetV1 = AssetV1;
-
-// --- pinned storage hashes (bless with BLESS_GOLDEN=1; see module docs) --------
-
-const ROOT_FRESH: B256 = b256!("e29cabf2f5d0e0eedebf4697b61ad93a4a24fa2d911d4004d641bb0b123fa091");
-const ROOT_TRANSFER_PRIV: B256 =
-    b256!("8a8c95a5a46fd1968f924479897846bdd2a1cc88c8365741c782c47b0d3ffa81");
-const ROOT_TRANSFER_UNPRIV: B256 =
-    b256!("63c542ccf49f3be8d67a0e5fc4d1d0f6126e81157d1b1b53b969154ddf9a4f8b");
-const ROOT_TRANSFER_WITH_MEMO: B256 =
-    b256!("1373d29ddaf8cf795c185c179ccd72a3be6a518eaf6e909bc660f0d9c430faa2");
-const ROOT_TRANSFER_FROM_FINITE: B256 =
-    b256!("826132aed4b216cb6157dfbe2eee15c5529b40c640532dc1edd39023d7bfe43e");
-const ROOT_TRANSFER_FROM_INFINITE: B256 =
-    b256!("c7c98558f1eefd845c4c8ae6994cfe27921f7e1f75b32a06b1042aea23eedbed");
-const ROOT_TRANSFER_FROM_WITH_MEMO: B256 =
-    b256!("d8a423aeeb838ccf840c3304426a44affa08f7e4c73dab6b6d0355ea9a93cb55");
-const ROOT_APPROVE: B256 =
-    b256!("eb54df6e31bdfe6ff3b9c898e776c7a9aa6249604c421c247014bfe38c5320d5");
-const ROOT_MINT_PRIV: B256 =
-    b256!("9028416ca6edfb4e75add6f4f9a93b5bf19fe6a04d5b57c5a49ded3009cf3f39");
-const ROOT_MINT_UNPRIV: B256 =
-    b256!("3374c9af2e12ba5ec092f1c4f1f52142110af23ac420f0eb5153bc18b2788666");
-const ROOT_MINT_WITH_MEMO: B256 =
-    b256!("7d1fce256019cc70fd7f68fb4f6070aca3fb313f4a31ed99aa42acacc65affe8");
-const ROOT_BURN: B256 = b256!("ade155c4138f7b71f96ace7ac3a5804c10e94c421d79331c790867ba79bf66c1");
-const ROOT_BURN_WITH_MEMO: B256 =
-    b256!("f2dc0e262f62cde4e299e8d2bba339f9cd2d28cc25607a327553d324db6e7596");
-const ROOT_BURN_BLOCKED: B256 =
-    b256!("5249765fc1a60e0cca911b0dfca10bcc7c4afd23e15b1b7dbc3d4e91bb9e4603");
-const ROOT_PAUSE: B256 = b256!("1c2af409faaa966d7e866226209ad6e34784c8f6b34771a5857f3592cdd269fa");
-const ROOT_UNPAUSE: B256 =
-    b256!("6487edf62f45d0209b1d93e668a6d7b7879133062927908c2fd2addd0d7c649f");
-const ROOT_UPDATE_SUPPLY_CAP: B256 =
-    b256!("b7da26ed4139cc7f730792550ee8ce46e0c1d9d7fe480e580d6772ea5000d09b");
-const ROOT_UPDATE_NAME: B256 =
-    b256!("1d4993119f19447ea2738eafadf0dd6fd4d9843ebff11af78f6140c60522f3cd");
-const ROOT_UPDATE_SYMBOL: B256 =
-    b256!("5948dd0afd2cfe783d54fa684a0e79f74afb28ebf3a699868f0e43a607039b9d");
-const ROOT_UPDATE_CONTRACT_URI: B256 =
-    b256!("b9110c98a36b52516f37b6e7b2f1ca7bf45a7a69d882bd73fbd12307d0c24aa7");
-const ROOT_GRANT_ROLE: B256 =
-    b256!("db7327c728187786e000a33766fc33d14f6e990b40b467388e46bf92fe1270f4");
-const ROOT_REVOKE_ROLE: B256 =
-    b256!("bae23d9d6012567505cb15687219c903a7f6264221ae1ce651b157f796116791");
-const ROOT_RENOUNCE_ROLE: B256 =
-    b256!("d51de5372be373c54b010cf92edd87a100b94142641b251e1cc0d3a38d35a50a");
-const ROOT_RENOUNCE_LAST_ADMIN: B256 =
-    b256!("4e3aaeac81242cb1de6434972071d768a40283dc2b428b915125db89b5a35d5d");
-const ROOT_SET_ROLE_ADMIN: B256 =
-    b256!("8b9c7bb4b91bea8469409833f010f0e7d599bec804863b28f8d7c643d2e8f9ee");
-const ROOT_UPDATE_POLICY: B256 =
-    b256!("17c384f3c7009cde9c64520ca48e735f0e74ff44a1c20f5f835252ed5316d633");
-const ROOT_PERMIT: B256 = b256!("073a87de0e60125aeb9df668b6d9462d33559bd8696360dc0fc87ad062545803");
-const ROOT_GRANT_DEFAULT_ADMIN: B256 =
-    b256!("e47421a3157f752161dd7daaa3a042639cb27e92a7d6045a0a541f014feb03ec");
-const ROOT_GRANT_IDEMPOTENT: B256 =
-    b256!("05e26defbbd563cd07319fe3155331476630d5ea43ff8da11ac2283c01253cb8");
 const ROOT_GRANT_UNCHECKED: B256 =
     b256!("3a3145f737b772e3f4cee5cf2c36531117a1e7b9891775d09371c777ed3922a9");
 
@@ -131,11 +47,75 @@ const ROOT_METADATA_REMOVE: B256 =
 const ROOT_ANNOUNCE: B256 =
     b256!("bc541cb4aecf8c93e8bc0b495eb7d1011c614fcb65704b848a961bb7207dcb83");
 
-// --- harness ----------------------------------------------------------------
+const SUITE: Suite<AssetV1> = Suite {
+    upgrade: BaseUpgrade::Beryl,
+    logic: AssetV1,
+    version: AssetVersion::V1,
+    policy: PolicyVersion::V1,
+    name: "Base Asset",
+    symbol: "bASSET",
+    roots: Roots {
+        approve: b256!("eb54df6e31bdfe6ff3b9c898e776c7a9aa6249604c421c247014bfe38c5320d5"),
+        burn: b256!("ade155c4138f7b71f96ace7ac3a5804c10e94c421d79331c790867ba79bf66c1"),
+        burn_blocked: b256!("5249765fc1a60e0cca911b0dfca10bcc7c4afd23e15b1b7dbc3d4e91bb9e4603"),
+        burn_with_memo: b256!("f2dc0e262f62cde4e299e8d2bba339f9cd2d28cc25607a327553d324db6e7596"),
+        fresh: b256!("e29cabf2f5d0e0eedebf4697b61ad93a4a24fa2d911d4004d641bb0b123fa091"),
+        grant_default_admin: b256!(
+            "e47421a3157f752161dd7daaa3a042639cb27e92a7d6045a0a541f014feb03ec"
+        ),
+        grant_idempotent: b256!("05e26defbbd563cd07319fe3155331476630d5ea43ff8da11ac2283c01253cb8"),
+        grant_role: b256!("db7327c728187786e000a33766fc33d14f6e990b40b467388e46bf92fe1270f4"),
+        mint_priv: b256!("9028416ca6edfb4e75add6f4f9a93b5bf19fe6a04d5b57c5a49ded3009cf3f39"),
+        mint_unpriv: b256!("3374c9af2e12ba5ec092f1c4f1f52142110af23ac420f0eb5153bc18b2788666"),
+        mint_with_memo: b256!("7d1fce256019cc70fd7f68fb4f6070aca3fb313f4a31ed99aa42acacc65affe8"),
+        pause: b256!("1c2af409faaa966d7e866226209ad6e34784c8f6b34771a5857f3592cdd269fa"),
+        permit: b256!("073a87de0e60125aeb9df668b6d9462d33559bd8696360dc0fc87ad062545803"),
+        renounce_last_admin: b256!(
+            "4e3aaeac81242cb1de6434972071d768a40283dc2b428b915125db89b5a35d5d"
+        ),
+        renounce_role: b256!("d51de5372be373c54b010cf92edd87a100b94142641b251e1cc0d3a38d35a50a"),
+        revoke_role: b256!("bae23d9d6012567505cb15687219c903a7f6264221ae1ce651b157f796116791"),
+        set_role_admin: b256!("8b9c7bb4b91bea8469409833f010f0e7d599bec804863b28f8d7c643d2e8f9ee"),
+        transfer_from_finite: b256!(
+            "826132aed4b216cb6157dfbe2eee15c5529b40c640532dc1edd39023d7bfe43e"
+        ),
+        transfer_from_infinite: b256!(
+            "c7c98558f1eefd845c4c8ae6994cfe27921f7e1f75b32a06b1042aea23eedbed"
+        ),
+        transfer_from_with_memo: b256!(
+            "d8a423aeeb838ccf840c3304426a44affa08f7e4c73dab6b6d0355ea9a93cb55"
+        ),
+        transfer_priv: b256!("8a8c95a5a46fd1968f924479897846bdd2a1cc88c8365741c782c47b0d3ffa81"),
+        transfer_unpriv: b256!("63c542ccf49f3be8d67a0e5fc4d1d0f6126e81157d1b1b53b969154ddf9a4f8b"),
+        transfer_with_memo: b256!(
+            "1373d29ddaf8cf795c185c179ccd72a3be6a518eaf6e909bc660f0d9c430faa2"
+        ),
+        unpause: b256!("6487edf62f45d0209b1d93e668a6d7b7879133062927908c2fd2addd0d7c649f"),
+        update_contract_uri: b256!(
+            "b9110c98a36b52516f37b6e7b2f1ca7bf45a7a69d882bd73fbd12307d0c24aa7"
+        ),
+        update_name: b256!("1d4993119f19447ea2738eafadf0dd6fd4d9843ebff11af78f6140c60522f3cd"),
+        update_policy: b256!("17c384f3c7009cde9c64520ca48e735f0e74ff44a1c20f5f835252ed5316d633"),
+        update_supply_cap: b256!(
+            "b7da26ed4139cc7f730792550ee8ce46e0c1d9d7fe480e580d6772ea5000d09b"
+        ),
+        update_symbol: b256!("5948dd0afd2cfe783d54fa684a0e79f74afb28ebf3a699868f0e43a607039b9d"),
+    },
+};
 
-include!("common/asset.rs");
-include!("common/token.rs");
-include!("common/token_v1.rs");
+golden_tests!(asset, SUITE);
+golden_tests!(SUITE;
+    golden_read_multiplier_and_scaled_balances(ROOT_MULTIPLIER_SCALED),
+    golden_read_is_announcement_id_used(ROOT_ANNOUNCE_ID_USED),
+    golden_read_extra_metadata(ROOT_EXTRA_METADATA_READ),
+    golden_batch_mint(ROOT_BATCH_MINT),
+    golden_update_extra_metadata_set(ROOT_METADATA_SET),
+);
+golden_tests!(token, SUITE);
+golden_tests!(token_v1, SUITE);
+golden_tests!(SUITE;
+    golden_grant_role_unchecked_bootstraps_first_admin(ROOT_GRANT_UNCHECKED),
+);
 
 // Version resolver
 
@@ -152,7 +132,7 @@ fn resolver_maps_forks_to_versions() {
 /// deleted hand-written fork gate.
 #[test]
 fn golden_v2_selectors_unknown_at_v1() {
-    let mut s = fresh();
+    let mut s = SUITE.fresh();
     let calls: Vec<Vec<u8>> = vec![
         IB20Asset::uiMultiplierCall {}.abi_encode(),
         IB20Asset::newUIMultiplierCall {}.abi_encode(),
@@ -171,7 +151,7 @@ fn golden_v2_selectors_unknown_at_v1() {
     ];
     for calldata in calls {
         let selector: [u8; 4] = calldata[..4].try_into().unwrap();
-        let err = op(&mut s, ALICE, FakePolicyAccounting::new(), calldata).unwrap_err();
+        let err = SUITE.op(&mut s, ALICE, FakePolicyAccounting::new(), calldata).unwrap_err();
         assert_eq!(err, BasePrecompileError::UnknownFunctionSelector(selector));
     }
 }
@@ -180,7 +160,7 @@ type MemoRun = fn(&mut HashMapStorageProvider) -> Result<Bytes, BasePrecompileEr
 
 fn run_transfer_memo(s: &mut HashMapStorageProvider) -> Result<Bytes, BasePrecompileError> {
     seed(s, |t| fund(t, ALICE, u(100)));
-    op_privileged(
+    SUITE.op_privileged(
         s,
         ALICE,
         FakePolicyAccounting::new(),
@@ -193,7 +173,7 @@ fn run_transfer_from_memo(s: &mut HashMapStorageProvider) -> Result<Bytes, BaseP
         fund(t, ALICE, u(100));
         t.set_allowance(ALICE, BOB, u(40)).unwrap();
     });
-    op_privileged(
+    SUITE.op_privileged(
         s,
         BOB,
         FakePolicyAccounting::new(),
@@ -205,7 +185,7 @@ fn run_transfer_from_memo(s: &mut HashMapStorageProvider) -> Result<Bytes, BaseP
 fn run_mint_memo(s: &mut HashMapStorageProvider) -> Result<Bytes, BasePrecompileError> {
     let mut policy = FakePolicyAccounting::new();
     policy.allow(0, BOB);
-    op_privileged(
+    SUITE.op_privileged(
         s,
         ADMIN,
         policy,
@@ -218,7 +198,7 @@ fn run_burn_memo(s: &mut HashMapStorageProvider) -> Result<Bytes, BasePrecompile
         fund(t, ALICE, u(100));
         give_role(t, B20TokenRole::Burn.id(), ALICE);
     });
-    op(
+    SUITE.op(
         s,
         ALICE,
         FakePolicyAccounting::new(),
@@ -232,7 +212,7 @@ fn assert_memo_variant_emits_transfer_then_memo(
     run: MemoRun,
     expected: Bytes,
 ) {
-    let mut s = fresh();
+    let mut s = SUITE.fresh();
     let out = run(&mut s).unwrap();
 
     assert_eq!(out, expected);
@@ -246,7 +226,7 @@ fn assert_memo_variant_emits_transfer_then_memo(
 fn golden_transfer_with_memo_emits_transfer_then_memo() {
     assert_memo_variant_emits_transfer_then_memo(
         "transfer_with_memo",
-        ROOT_TRANSFER_WITH_MEMO,
+        SUITE.roots.transfer_with_memo,
         run_transfer_memo,
         ok_true(),
     );
@@ -256,7 +236,7 @@ fn golden_transfer_with_memo_emits_transfer_then_memo() {
 fn golden_transfer_from_with_memo_emits_transfer_then_memo() {
     assert_memo_variant_emits_transfer_then_memo(
         "transfer_from_with_memo",
-        ROOT_TRANSFER_FROM_WITH_MEMO,
+        SUITE.roots.transfer_from_with_memo,
         run_transfer_from_memo,
         ok_true(),
     );
@@ -266,7 +246,7 @@ fn golden_transfer_from_with_memo_emits_transfer_then_memo() {
 fn golden_mint_with_memo_emits_transfer_then_memo() {
     assert_memo_variant_emits_transfer_then_memo(
         "mint_with_memo",
-        ROOT_MINT_WITH_MEMO,
+        SUITE.roots.mint_with_memo,
         run_mint_memo,
         Bytes::new(),
     );
@@ -276,7 +256,7 @@ fn golden_mint_with_memo_emits_transfer_then_memo() {
 fn golden_burn_with_memo_emits_transfer_then_memo() {
     assert_memo_variant_emits_transfer_then_memo(
         "burn_with_memo",
-        ROOT_BURN_WITH_MEMO,
+        SUITE.roots.burn_with_memo,
         run_burn_memo,
         Bytes::new(),
     );
@@ -284,15 +264,17 @@ fn golden_burn_with_memo_emits_transfer_then_memo() {
 
 #[test]
 fn golden_update_multiplier() {
-    let mut s = fresh();
+    let mut s = SUITE.fresh();
     seed(&mut s, |t| give_role(t, operator_role(), ALICE));
-    let out = op(
-        &mut s,
-        ALICE,
-        FakePolicyAccounting::new(),
-        IB20Asset::updateMultiplierCall { newMultiplier: TokenStorage::WAD * u(2) }.abi_encode(),
-    )
-    .unwrap();
+    let out = SUITE
+        .op(
+            &mut s,
+            ALICE,
+            FakePolicyAccounting::new(),
+            IB20Asset::updateMultiplierCall { newMultiplier: TokenStorage::WAD * u(2) }
+                .abi_encode(),
+        )
+        .unwrap();
     assert!(out.is_empty());
     read(&mut s, |t| assert_eq!(t.multiplier().unwrap(), TokenStorage::WAD * u(2)));
     assert_eq!(
@@ -304,7 +286,7 @@ fn golden_update_multiplier() {
 
 #[test]
 fn golden_update_multiplier_unprivileged_requires_role() {
-    assert_unprivileged_requires_role(
+    SUITE.assert_unprivileged_requires_role(
         IB20Asset::updateMultiplierCall { newMultiplier: TokenStorage::WAD }.abi_encode(),
         operator_role(),
     );
@@ -312,19 +294,20 @@ fn golden_update_multiplier_unprivileged_requires_role() {
 
 #[test]
 fn golden_update_extra_metadata_remove() {
-    let mut s = fresh();
+    let mut s = SUITE.fresh();
     seed(&mut s, |t| {
         give_role(t, B20TokenRole::Metadata.id(), ALICE);
         t.set_extra_metadata_value("category", "commodity".into()).unwrap();
     });
-    let out = op(
-        &mut s,
-        ALICE,
-        FakePolicyAccounting::new(),
-        IB20Asset::updateExtraMetadataCall { key: "category".into(), value: String::new() }
-            .abi_encode(),
-    )
-    .unwrap();
+    let out = SUITE
+        .op(
+            &mut s,
+            ALICE,
+            FakePolicyAccounting::new(),
+            IB20Asset::updateExtraMetadataCall { key: "category".into(), value: String::new() }
+                .abi_encode(),
+        )
+        .unwrap();
     assert!(out.is_empty());
     read(&mut s, |t| assert_eq!(t.extra_metadata("category").unwrap(), ""));
     assert_eq!(
@@ -339,24 +322,25 @@ fn golden_update_extra_metadata_remove() {
 
 #[test]
 fn golden_announce_emits_and_runs_internal_calls() {
-    let mut s = fresh();
+    let mut s = SUITE.fresh();
     seed(&mut s, |t| give_role(t, operator_role(), ALICE));
     // An internal `updateMultiplier` runs under the operator role ALICE already holds.
     let inner =
         IB20Asset::updateMultiplierCall { newMultiplier: TokenStorage::WAD * u(2) }.abi_encode();
-    let out = op(
-        &mut s,
-        ALICE,
-        FakePolicyAccounting::new(),
-        IB20Asset::announceCall {
-            internalCalls: vec![Bytes::from(inner)],
-            id: "2026-split".into(),
-            description: "2:1 split".into(),
-            uri: "ipfs://split".into(),
-        }
-        .abi_encode(),
-    )
-    .unwrap();
+    let out = SUITE
+        .op(
+            &mut s,
+            ALICE,
+            FakePolicyAccounting::new(),
+            IB20Asset::announceCall {
+                internalCalls: vec![Bytes::from(inner)],
+                id: "2026-split".into(),
+                description: "2:1 split".into(),
+                uri: "ipfs://split".into(),
+            }
+            .abi_encode(),
+        )
+        .unwrap();
     assert!(out.is_empty());
     read(&mut s, |t| {
         assert!(t.is_announcement_id_used("2026-split").unwrap());
@@ -387,7 +371,7 @@ fn golden_announce_emits_and_runs_internal_calls() {
 /// consensus-frozen and must never take the new V2-only bounded-rejection path.
 #[test]
 fn golden_announce_malformed_id_stays_on_owned_diagnostic_at_v1() {
-    let mut s = fresh();
+    let mut s = SUITE.fresh();
     let marker = "malformed-id-marker";
     let mut calldata = IB20Asset::announceCall {
         internalCalls: vec![],
@@ -399,7 +383,7 @@ fn golden_announce_malformed_id_stays_on_owned_diagnostic_at_v1() {
     let at = calldata.windows(marker.len()).position(|w| w == marker.as_bytes()).unwrap();
     calldata[at..at + marker.len()].fill(0xff);
 
-    let err = op(&mut s, ALICE, FakePolicyAccounting::new(), calldata.clone()).unwrap_err();
+    let err = SUITE.op(&mut s, ALICE, FakePolicyAccounting::new(), calldata.clone()).unwrap_err();
     let oracle_error = IB20Asset::IB20AssetCalls::abi_decode_validate(&calldata).unwrap_err();
     assert_eq!(
         err,
@@ -413,7 +397,7 @@ fn golden_announce_malformed_id_stays_on_owned_diagnostic_at_v1() {
 
 #[test]
 fn golden_announce_unprivileged_requires_role() {
-    assert_unprivileged_requires_role(
+    SUITE.assert_unprivileged_requires_role(
         IB20Asset::announceCall {
             internalCalls: vec![],
             id: "x".into(),
@@ -434,12 +418,12 @@ fn golden_announce_unprivileged_requires_role() {
 
 #[test]
 fn golden_gas_footprints() {
-    let mut actual = balance_gas();
-    actual.extend(config_gas());
+    let mut actual = SUITE.balance_gas();
+    actual.extend(SUITE.config_gas());
     actual.extend([
         (
             "update_multiplier",
-            gas(
+            SUITE.gas(
                 |_t| {},
                 ADMIN,
                 FakePolicyAccounting::new(),
@@ -449,7 +433,7 @@ fn golden_gas_footprints() {
         ),
         (
             "batch_mint",
-            gas(
+            SUITE.gas(
                 |_t| {},
                 ADMIN,
                 {
@@ -467,7 +451,7 @@ fn golden_gas_footprints() {
         ),
         (
             "announce",
-            gas(
+            SUITE.gas(
                 |_t| {},
                 ADMIN,
                 FakePolicyAccounting::new(),
@@ -482,7 +466,7 @@ fn golden_gas_footprints() {
         ),
         (
             "update_extra_metadata",
-            gas(
+            SUITE.gas(
                 |_t| {},
                 ADMIN,
                 FakePolicyAccounting::new(),
@@ -495,12 +479,12 @@ fn golden_gas_footprints() {
         ),
         (
             "permit",
-            gas(
+            SUITE.gas(
                 |_t| {},
                 anvil_owner(),
                 FakePolicyAccounting::new(),
                 signed_permit(
-                    domain_separator(&mut fresh()),
+                    SUITE.domain_separator(&mut SUITE.fresh()),
                     U256::ZERO,
                     anvil_owner(),
                     BOB,

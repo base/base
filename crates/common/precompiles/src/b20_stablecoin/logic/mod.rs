@@ -13,6 +13,9 @@ use crate::{PolicyAccounting, PolicyRegistryLogic, PolicyVersion, StablecoinAcco
 mod interface;
 pub use interface::Stablecoin;
 
+#[cfg(test)]
+mod test_helpers;
+
 mod v1;
 pub use v1::StablecoinV1;
 

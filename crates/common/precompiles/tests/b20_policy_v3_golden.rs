@@ -1,92 +1,55 @@
 //! Golden tests pinning Policy Registry **V3** behavior of the B-20 precompile.
-//!
-//! V3 is activated at Denim and extends V2 with query-time inverted policy IDs. Its storage
-//! layout remains identical to V2: inversion is represented only by bit 63 of the policy ID. These
-//! goldens pin Denim behavior independently. They run production Cobalt storage features (Denim
-//! inherits them via `upgrade >= Cobalt`) while the V1 suite runs Legacy, so an operation that
-//! writes shrinking dynamic values can legitimately diverge from V1's Legacy pin.
-//!
-//! Every op (policy creation, admin lifecycle, allow/block membership, and evaluation reads) is
-//! driven through the real `PolicyRegistryStorage` entry (version-resolver-gated `dispatch`,
-//! `BaseUpgrade::Denim` -> `PolicyVersion::V3`) over `HashMapStorageProvider` configured with
-//! `StorageFeatures::Cobalt` (the production storage config at Denim).
-//! Each case asserts:
-//!   1. exact returned ABI bytes (or the typed revert),
-//!   2. resulting registry state,
-//!   3. emitted events, and
-//!   4. a per-case keccak storage **hash** snapshot (the frozen-manifest baseline), scoped to the
-//!      registry address so it is independent of activation-registry scaffolding.
-//!
-//! Write ops require the `PolicyRegistry` activation feature; `fresh()` activates it. Read ops
-//! bypass activation. Custom policy IDs encode `(type << 56) | counter`, with the shared counter
-//! starting at 2 (built-ins `ALWAYS_ALLOW` = 0 and `ALWAYS_BLOCK` consume 0 and 1).
-//!
-//! ## Blessing storage hashes
-//! State-hash constants below are pinned. To (re)generate them after an intentional change, run:
-//! `BLESS_GOLDEN=1 cargo test -p base-common-precompiles --features test-utils \
-//!    --test b20_policy_v3_golden -- --nocapture` and copy the printed `GOLDEN_ROOT` values.
+//! See `common` for storage features and how to refresh intentional changes.
 
 use IPolicyRegistry::{IPolicyRegistryCalls as C, PolicyType};
-use alloy_primitives::{Address, B256, Bytes, LogData, U256, b256, keccak256};
-use alloy_sol_types::{SolCall, SolError, SolEvent};
+use alloy_primitives::{B256, Bytes, b256};
+use alloy_sol_types::SolCall;
 use base_common_genesis::BaseUpgrade;
 use base_common_precompiles::{
-    ActivationAdminConfig, ActivationFeature, ActivationRegistryStorage, IPolicyRegistry,
-    PolicyRegistryStorage, PolicyRegistryV3, PolicyVersion, PolicyVersions,
-    UpgradeGatedStorageFeatures,
+    IPolicyRegistry, PolicyRegistryV3, PolicyVersion, PolicyVersions, UpgradeGatedStorageFeatures,
 };
-use base_precompile_storage::{HashMapStorageProvider, StorageCtx};
+use base_precompile_storage::HashMapStorageProvider;
 
 mod common;
 use common::{
-    ACTIVATION_ADMIN, ADMIN, ALICE, BOB, CHAIN_ID, bless_or_assert_gas, bless_or_assert_root,
+    ALICE, CHAIN_ID,
+    policy::{ALLOWLIST_ID, OUTSIDER, Roots, Suite},
 };
 
-// --- fixtures ---------------------------------------------------------------
-
-const UPGRADE: BaseUpgrade = BaseUpgrade::Denim;
-
-const ADMIN2: Address = Address::repeat_byte(0xA2);
-const OUTSIDER: Address = Address::repeat_byte(0x0F);
-
-/// First custom BLOCKLIST id in a fresh registry: `(0 << 56) | 2`.
-const BLOCKLIST_ID: u64 = 2;
-/// First custom ALLOWLIST id in a fresh registry: `(1 << 56) | 2`.
-const ALLOWLIST_ID: u64 = (1u64 << 56) | 2;
-
-// --- pinned storage hashes (bless with BLESS_GOLDEN=1; see module docs) --------
-//
-// V3 preserves V2 storage layout. These roots remain independently pinned because they execute
-// at Denim under `StorageFeatures::Cobalt`, while the V1 suite runs Legacy.
-
-const ROOT_CREATE_BLOCKLIST: B256 =
-    b256!("5ff0dab60b6daec34cbc6135f09097ddbbe31c6f662d4cdd9c6c4c7b5a589556");
-const ROOT_CREATE_ALLOWLIST: B256 =
-    b256!("d3897ed8f0dd86ed6a036e2c1386e43d3a54adfc3cf79a05bdd69fbabcdf402f");
-const ROOT_CREATE_WITH_ACCOUNTS: B256 =
-    b256!("5d5964977121364f0c16ef145e1edcafe296cfed6e5a932506cb10a35fa969c1");
-const ROOT_CREATE_WITH_ACCOUNTS_BLOCKLIST: B256 =
-    b256!("a7935cb41217a504a2ca9bd9517aebaaef9d54fe58f685bd569a590749f3d569");
-const ROOT_UPDATE_ALLOWLIST: B256 =
-    b256!("ae7e56989c3a1dab0b1de0b272dad0381a62414917d9fd82541f35764087748e");
-const ROOT_UPDATE_ALLOWLIST_REMOVE: B256 =
-    b256!("26874cf1f9e3b7a06e33cc25b500e0fe8fc03c084bb2d6eee390e6adb5cb879d");
-const ROOT_UPDATE_BLOCKLIST: B256 =
-    b256!("a7935cb41217a504a2ca9bd9517aebaaef9d54fe58f685bd569a590749f3d569");
-const ROOT_STAGE_FINALIZE_ADMIN: B256 =
-    b256!("8af193788c98e688ce3bb069b241f1fea51bd8dc6d9aa95995bcd956071a111d");
-const ROOT_RENOUNCE_ADMIN: B256 =
-    b256!("5d31ed7e17637df947521d71d43d5d9b93e75b070e6ffeee6e442ac9a2ce0e5b");
-// Composite roots are V2-only (no V1 equivalent). Bless with BLESS_GOLDEN=1.
 const ROOT_CREATE_COMPOSITE_UNION: B256 =
     b256!("f76b88e4cd8e2379cd8fe082a8530e187eca346599b679abb5038aaf62d048ee");
 const ROOT_UPDATE_COMPOSITE: B256 =
     b256!("fa1912098beb387418d4c28bf4d9cc499f0f2cf8a623e6d57a768bcf062c9094");
 
-// --- harness ----------------------------------------------------------------
+const SUITE: Suite = Suite {
+    upgrade: BaseUpgrade::Denim,
+    roots: Roots {
+        create_allowlist: b256!("d3897ed8f0dd86ed6a036e2c1386e43d3a54adfc3cf79a05bdd69fbabcdf402f"),
+        create_blocklist: b256!("5ff0dab60b6daec34cbc6135f09097ddbbe31c6f662d4cdd9c6c4c7b5a589556"),
+        create_with_accounts: b256!(
+            "5d5964977121364f0c16ef145e1edcafe296cfed6e5a932506cb10a35fa969c1"
+        ),
+        create_with_accounts_blocklist: b256!(
+            "a7935cb41217a504a2ca9bd9517aebaaef9d54fe58f685bd569a590749f3d569"
+        ),
+        renounce_admin: b256!("5d31ed7e17637df947521d71d43d5d9b93e75b070e6ffeee6e442ac9a2ce0e5b"),
+        stage_finalize_admin: b256!(
+            "8af193788c98e688ce3bb069b241f1fea51bd8dc6d9aa95995bcd956071a111d"
+        ),
+        update_allowlist: b256!("ae7e56989c3a1dab0b1de0b272dad0381a62414917d9fd82541f35764087748e"),
+        update_allowlist_remove: b256!(
+            "26874cf1f9e3b7a06e33cc25b500e0fe8fc03c084bb2d6eee390e6adb5cb879d"
+        ),
+        update_blocklist: b256!("a7935cb41217a504a2ca9bd9517aebaaef9d54fe58f685bd569a590749f3d569"),
+    },
+};
 
-include!("common/policy.rs");
-include!("common/policy_v2_plus.rs");
+golden_tests!(policy, SUITE);
+golden_tests!(policy_v2_plus, SUITE);
+golden_tests!(SUITE;
+    golden_create_composite_union(ROOT_CREATE_COMPOSITE_UNION),
+    golden_update_composite(ROOT_UPDATE_COMPOSITE),
+);
 
 // Version resolver
 
@@ -118,7 +81,7 @@ const fn uncreated_policy_id(type_byte: u8) -> u64 {
 /// must therefore check `policyExists` when they store a policy ID.
 #[test]
 fn golden_is_authorized_uncreated_simple_and_composite_ids_evaluate_as_empty_sets() {
-    let mut s = fresh();
+    let mut s = SUITE.fresh();
     let expected_authorization = [
         (PolicyType::BLOCKLIST, true),
         (PolicyType::ALLOWLIST, false),
@@ -127,17 +90,20 @@ fn golden_is_authorized_uncreated_simple_and_composite_ids_evaluate_as_empty_set
     ];
     for (policy_type, expected_authorized) in expected_authorization {
         let policy_id = uncreated_policy_id(policy_type as u8);
-        let authorized = is_authorized(&mut s, policy_id, ALICE);
+        let authorized = SUITE.is_authorized(&mut s, policy_id, ALICE);
         assert_eq!(authorized, expected_authorized, "uncreated {policy_type:?}");
     }
 }
 
 #[test]
 fn golden_is_authorized_denies_malformed_and_inverted_uncreated_ids() {
-    let mut s = fresh();
+    let mut s = SUITE.fresh();
     for type_byte in FIRST_MALFORMED_TYPE_BYTE..=u8::MAX {
         let policy_id = uncreated_policy_id(type_byte);
-        assert!(!is_authorized(&mut s, policy_id, ALICE), "type byte {type_byte:#04x} authorized");
+        assert!(
+            !SUITE.is_authorized(&mut s, policy_id, ALICE),
+            "type byte {type_byte:#04x} authorized"
+        );
     }
 }
 
@@ -147,12 +113,12 @@ fn golden_is_authorized_denies_malformed_and_inverted_uncreated_ids() {
 fn golden_inverted_policy_id_reads_before_activation() {
     let mut storage = HashMapStorageProvider::new_with_storage_features(
         CHAIN_ID,
-        UpgradeGatedStorageFeatures::from_upgrade(UPGRADE),
+        UpgradeGatedStorageFeatures::from_upgrade(BaseUpgrade::Denim),
     );
     let policy_id = ALLOWLIST_ID;
     let calldata = IPolicyRegistry::invertedPolicyIdCall { policyId: policy_id }.abi_encode();
 
-    let (reverted, return_data) = call_policy(&mut storage, OUTSIDER, calldata);
+    let (reverted, return_data) = SUITE.call_policy(&mut storage, OUTSIDER, calldata);
 
     assert!(!reverted, "invertedPolicyId is a view and must bypass activation");
     assert_eq!(

@@ -802,45 +802,34 @@ mod tests {
         vec,
     };
 
-    use alloy_primitives::{Address, B256, U256, keccak256};
+    use alloy_primitives::{B256, U256, keccak256};
     use alloy_sol_types::SolEvent;
     use base_precompile_storage::{BasePrecompileError, Result};
-    use k256::ecdsa::SigningKey;
     use rstest::rstest;
 
+    use super::super::test_helpers::{self, Tok, token};
     use crate::{
-        Asset, AssetAccounting, AssetV1, B20AssetStorage, B20AssetToken, B20PolicyType,
-        B20TokenRole, FakePolicyAccounting, IB20, IB20Asset, InMemoryTokenAccounting, PermitArgs,
-        PolicyRegistryStorage, PolicyVersion, Token, TokenAccounting,
+        Asset, AssetAccounting, AssetV1, B20AssetStorage, B20TokenRole, IB20, IB20Asset, Token,
+        common::token_test_helpers::{self, ADMIN, ALICE, BOB, Cases, last_event_sig},
     };
 
-    const TOKEN: Address = Address::repeat_byte(0x21);
-    const ADMIN: Address = Address::repeat_byte(0xAD);
-    const ALICE: Address = Address::repeat_byte(0xA1);
-    const BOB: Address = Address::repeat_byte(0xB0);
-    const CHAIN_ID: u64 = 8453;
     const LOGIC: AssetV1 = AssetV1;
+    const SUITE: Cases<AssetV1, test_helpers::Tok> =
+        Cases { logic: LOGIC, token: test_helpers::token, address: test_helpers::TOKEN };
 
-    include!("../../common/token_cases.rs");
-    include!("asset_cases.rs");
+    token_test_helpers::token_tests!(SUITE);
+    test_helpers::asset_tests!(SUITE);
+
+    #[test]
+    fn domain_typehash_matches_eip712_domain_type() {
+        token_test_helpers::check_domain(super::DOMAIN_TYPEHASH, super::VERSION);
+    }
 
     // --- role identifiers ---
 
     #[test]
     fn operator_role_matches_solidity_hash() {
         assert_eq!(AssetV1::OPERATOR_ROLE, keccak256("OPERATOR_ROLE"));
-    }
-
-    #[test]
-    fn transfer_reverts_on_zero_receiver() {
-        let mut tok = token();
-        fund(&mut tok, ALICE, U256::from(10u64));
-        let err =
-            LOGIC.transfer(&mut tok, ALICE, Address::ZERO, U256::from(1u64), true).unwrap_err();
-        assert_eq!(
-            err,
-            BasePrecompileError::revert(IB20::InvalidReceiver { receiver: Address::ZERO })
-        );
     }
 
     /// Unprivileged callers are rejected by the access-control gate, which names the role the

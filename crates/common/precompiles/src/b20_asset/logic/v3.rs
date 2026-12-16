@@ -1070,59 +1070,33 @@ mod tests {
     use alloc::{
         string::{String, ToString},
         vec,
-        vec::Vec,
     };
 
-    use alloy_primitives::{Address, B256, FixedBytes, LogData, U256, keccak256};
-    use alloy_sol_types::SolEvent;
+    use alloy_primitives::{Address, U256, keccak256};
     use base_precompile_storage::BasePrecompileError;
-    use k256::ecdsa::SigningKey;
 
+    use super::super::test_helpers::{self, TOKEN, token};
     use crate::{
-        Asset, AssetAccounting, AssetV3, B20AssetStorage, B20AssetToken, B20PolicyType,
-        B20TokenRole, B20Variant, FakePolicyAccounting, IB20, IB20Asset, InMemoryTokenAccounting,
-        PermitArgs, PolicyRegistryStorage, PolicyVersion, Token, TokenAccounting,
+        Asset, AssetV3, B20AssetStorage, B20TokenRole, IB20, Token, TokenAccounting,
+        common::token_test_helpers::{
+            self, ADMIN, ALICE, BOB, Cases, MEMO, fund, grant, make_seizable,
+        },
     };
 
-    const TOKEN: Address = Address::repeat_byte(0x21);
-    const ADMIN: Address = Address::repeat_byte(0xAD);
-    const ALICE: Address = Address::repeat_byte(0xA1);
-    const BOB: Address = Address::repeat_byte(0xB0);
-    const MEMO: B256 = B256::repeat_byte(0x77);
-    const CHAIN_ID: u64 = 8453;
     const LOGIC: AssetV3 = AssetV3;
+    const SUITE: Cases<AssetV3, test_helpers::Tok> =
+        Cases { logic: LOGIC, token: test_helpers::token, address: test_helpers::TOKEN };
 
-    include!("../../common/token_cases.rs");
-    include!("asset_cases.rs");
-    include!("asset_v2_plus_cases.rs");
-    include!("../../common/token_v2_plus_cases.rs");
-    include!("../../common/token_v3_cases.rs");
-    include!("../../common/seize_receiver_cases.rs");
-
-    #[test]
-    fn transfer_reverts_on_zero_receiver() {
-        let mut tok = token();
-        fund(&mut tok, ALICE, U256::from(10u64));
-        let err =
-            LOGIC.transfer(&mut tok, ALICE, Address::ZERO, U256::from(1u64), true).unwrap_err();
-        assert_eq!(
-            err,
-            BasePrecompileError::revert(IB20::InvalidReceiver { receiver: Address::ZERO })
-        );
-    }
+    token_test_helpers::token_tests!(SUITE);
+    test_helpers::asset_tests!(SUITE);
+    test_helpers::asset_v2_plus_tests!(SUITE);
+    token_test_helpers::token_v2_plus_tests!(SUITE);
+    token_test_helpers::token_v3_tests!(SUITE);
+    token_test_helpers::seize_receiver_tests!(SUITE);
 
     #[test]
-    fn seize_reverts_on_zero_receiver() {
-        let mut tok = token();
-        make_seizable(&mut tok);
-        grant(&mut tok, B20TokenRole::Seize.id(), ADMIN);
-        let err = LOGIC
-            .seize_with_memo(&mut tok, ADMIN, ALICE, Address::ZERO, U256::from(1u64), MEMO)
-            .unwrap_err();
-        assert_eq!(
-            err,
-            BasePrecompileError::revert(IB20::InvalidReceiver { receiver: Address::ZERO })
-        );
+    fn domain_typehash_matches_eip712_domain_type() {
+        token_test_helpers::check_domain(super::DOMAIN_TYPEHASH, super::VERSION);
     }
 
     // --- role identifiers ---
@@ -1149,15 +1123,7 @@ mod tests {
 
     #[test]
     fn mint_unprivileged_requires_mint_role() {
-        let mut tok = token();
-        let err = LOGIC.mint(&mut tok, ALICE, BOB, U256::from(1u64), false).unwrap_err();
-        assert_eq!(
-            err,
-            BasePrecompileError::revert(IB20::AccessControlUnauthorizedAccount {
-                account: ALICE,
-                neededRole: B20TokenRole::Mint.id(),
-            })
-        );
+        SUITE.mint_unprivileged_requires_mint_role();
     }
 
     #[test]
@@ -1288,64 +1254,11 @@ mod tests {
 
     #[test]
     fn update_ui_multiplier_requires_operator_role() {
-        let mut tok = token();
-        set_now(&mut tok, U256::from(1u64));
-        let err = LOGIC
-            .update_ui_multiplier(&mut tok, ALICE, wad(), U256::from(2u64), false)
-            .unwrap_err();
-        assert_eq!(
-            err,
-            BasePrecompileError::revert(IB20::AccessControlUnauthorizedAccount {
-                account: ALICE,
-                neededRole: AssetV3::OPERATOR_ROLE,
-            })
-        );
-        // Once granted, the same call succeeds.
-        grant(&mut tok, AssetV3::OPERATOR_ROLE, ALICE);
-        LOGIC.update_ui_multiplier(&mut tok, ALICE, wad(), U256::from(2u64), false).unwrap();
-    }
-
-    #[test]
-    fn supports_interface_advertises_claimed_ids_only() {
-        // IERC165, IScaledUIAmount, IScaledUIAmountNewUIMultiplier, IScaledUIAmountBalances, and the
-        // IScaledUIAmountConversion extension (0x57854fc3), claimed by the interface review.
-        for id in [
-            [0x01, 0xff, 0xc9, 0xa7],
-            [0xa6, 0x0b, 0xf1, 0x3d],
-            [0x4b, 0xd2, 0x76, 0x48],
-            [0xd8, 0x90, 0xfd, 0x71],
-            [0x57, 0x85, 0x4f, 0xc3],
-        ] {
-            assert!(
-                <AssetV3 as Asset<InMemoryTokenAccounting, FakePolicyAccounting>>::supports_interface(
-                    &LOGIC,
-                    FixedBytes::new(id)
-                )
-                .unwrap()
-            );
-        }
-        // An arbitrary id is not advertised.
-        for id in [[0xde, 0xad, 0xbe, 0xef], [0xff, 0xff, 0xff, 0xff]] {
-            assert!(
-                !<AssetV3 as Asset<InMemoryTokenAccounting, FakePolicyAccounting>>::supports_interface(
-                    &LOGIC,
-                    FixedBytes::new(id)
-                )
-                .unwrap()
-            );
-        }
+        SUITE.update_ui_multiplier_requires_operator_role(AssetV3::OPERATOR_ROLE);
     }
 
     #[test]
     fn max_ui_multiplier_getter_returns_uint128_max() {
-        // Pins the const definition (the U256 limbs must equal type(uint128).max, the value the
-        // setter guards enforce) and the getter that exposes it.
-        assert_eq!(AssetV3::MAX_UI_MULTIPLIER, U256::from(u128::MAX));
-        let value =
-            <AssetV3 as Asset<InMemoryTokenAccounting, FakePolicyAccounting>>::max_ui_multiplier(
-                &LOGIC,
-            )
-            .unwrap();
-        assert_eq!(value, U256::from(u128::MAX));
+        SUITE.max_ui_multiplier_getter_returns_uint128_max(AssetV3::MAX_UI_MULTIPLIER);
     }
 }
