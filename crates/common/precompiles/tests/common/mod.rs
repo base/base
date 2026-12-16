@@ -12,6 +12,7 @@
 #![allow(dead_code, unreachable_pub)]
 
 pub mod asset;
+mod coverage;
 mod registrations;
 pub mod stablecoin;
 pub mod token;

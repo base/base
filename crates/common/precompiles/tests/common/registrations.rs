@@ -104,6 +104,33 @@ macro_rules! golden_tests {
             golden_inner_reverts_before_beryl,
         );
     };
+    (token_v2_plus, $suite:expr) => {
+        $crate::golden_tests!($suite;
+            golden_seize_reverts_missing_role,
+            golden_seize_reverts_zero_receiver,
+            golden_seize_reverts_account_not_seizable,
+            golden_seize_reverts_insufficient_balance,
+            golden_seize_reverts_when_paused,
+            golden_seize_enforces_receiver_policy,
+            golden_seize_privileged_still_enforces_role_and_seizable,
+            golden_read_seize_role_and_policy_constants,
+            golden_read_is_paused_and_paused_features_includes_seize,
+            golden_transfer_unprivileged_zero_receiver_storage_access,
+        );
+    };
+    (token_v3, $suite:expr) => {
+        $crate::golden_tests!($suite;
+            golden_transfer_unprivileged_enforces_executor_policy,
+            golden_transfer_reverts_token_receiver,
+            golden_transfer_with_memo_unprivileged_enforces_executor_policy,
+            golden_transfer_from_self_unprivileged_enforces_executor_policy,
+            golden_transfer_from_with_memo_self_unprivileged_enforces_executor_policy,
+            golden_transfer_from_reverts_token_receiver_before_sender_validation,
+            golden_mint_reverts_token_receiver,
+            golden_seize_reverts_token_receiver_before_sender_validation,
+            golden_seize_recovers_a_balance_from_token_source,
+        );
+    };
     (stablecoin, $suite:expr) => {
         $crate::golden_tests!($suite;
             golden_read_currency,
