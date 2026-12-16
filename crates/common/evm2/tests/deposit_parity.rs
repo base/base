@@ -279,6 +279,27 @@ fn parity_call_contract_with_sstore() {
 }
 
 #[test]
+fn parity_deposit_sender_is_warm() {
+    // Runtime code: CALLER, EXTCODESIZE, POP, STOP. A cold sender would cost 2,500 extra gas.
+    let target = Address::repeat_byte(0x34);
+    assert_parity(Fixture {
+        seed: vec![Seed {
+            address: target,
+            balance: U256::ZERO,
+            nonce: 1,
+            code: vec![0x33, 0x3b, 0x50, 0x00],
+        }],
+        to: TxKind::Call(target),
+        mint: 1_000,
+        value: U256::ZERO,
+        gas_limit: 100_000,
+        input: vec![],
+        is_system: false,
+        compare: vec![(SENDER, vec![])],
+    });
+}
+
+#[test]
 fn parity_create_deposit() {
     // Init code: PUSH1 0x00, PUSH1 0x00, RETURN  (deploys empty runtime code, succeeds).
     assert_parity(Fixture {

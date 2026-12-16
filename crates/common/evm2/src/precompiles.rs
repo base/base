@@ -196,8 +196,8 @@ mod tests {
     /// The RIP-7212 secp256r1 `P256VERIFY` precompile address.
     const P256_ADDRESS: Address = address!("0x0000000000000000000000000000000000000100");
 
-    /// Builds a minimal EVM at `upgrade` (the capped precompile fns ignore the EVM, but their
-    /// signature requires one).
+    /// Builds a minimal EVM at `upgrade`, which the capped precompile fns read their input
+    /// through.
     fn evm(upgrade: BaseUpgrade) -> Evm<'static, BaseEvmTypes> {
         let spec = BaseSpecId::new(upgrade);
         Evm::new(

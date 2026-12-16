@@ -114,10 +114,9 @@ impl BaseEvmTypes {
         let mut tx_gas =
             GasTracker::new_with_execution_gas_and_reservoir(execution_gas_limit, reservoir);
         // Deposits cannot fail fatally per the OP-stack spec (the revm reference catches every
-        // transaction-level error in `catch_error` and returns a failed deposit); only a database
-        // error is genuinely fatal. `prepare_initial_frame` only produces `Fatal` errors today,
-        // but matching on the variant future-proofs against evm2 introducing typed frame errors:
-        // a `Fatal` propagates, anything else settles as a failed deposit.
+        // transaction-level error in `catch_error` and returns a failed deposit); only database
+        // and unrecoverable execution (`Fatal`) errors propagate, and any other handler error
+        // settles as a failed deposit. `execute_initial_frame` below returns only those two.
         let frame = match prepare_initial_frame(
             host,
             tx.from,
@@ -150,10 +149,9 @@ impl BaseEvmTypes {
         }
 
         // Success or revert: finalize gas like a standard transaction, but skip the fee charge
-        // and beneficiary reward (deposits are funded on L1). As with prepare_initial_frame, a
-        // database error propagates as fatal while any other error settles as a failed deposit —
-        // deposits never fail fatally per the OP-stack spec. finalize_gas only surfaces `Fatal`
-        // errors today; the match makes the invariant explicit and future-proofs it.
+        // and beneficiary reward (deposits are funded on L1). As with prepare_initial_frame, only
+        // database and unrecoverable execution errors propagate; any other error settles as a
+        // failed deposit.
         match finalize_gas(
             host,
             GasSettlement {
@@ -392,8 +390,8 @@ mod tests {
 
     #[test]
     fn deposit_warms_the_coinbase_once_eip3651_is_active() {
-        // The deposit handler pre-warms its base set (sender, destination, coinbase, precompiles)
-        // via `warm_base_accounts`, which — like the standard handlers — warms the coinbase only
+        // The deposit handler pre-warms the destination, coinbase, and precompiles via
+        // `warm_base_accounts` (the sender in `prepare_deposit_sender`), which warms the coinbase only
         // once EIP-3651 is active. The deposit path bypasses the framework's normal tx-setup
         // warming, so nothing else warms the coinbase here: a contract that EXTCODESIZE's the
         // coinbase pays cold gas (2600) before EIP-3651 and warm gas (100) after. The 2500-gas
