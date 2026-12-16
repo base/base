@@ -174,7 +174,6 @@ where
     fn begin_reset(&mut self) -> Result<(), DerivationStateTransitionError> {
         self.derivation_state_machine.update(&DerivationStateUpdate::SignalNeeded)?;
         self.reset_recovery.retry = None;
-        self.derivation_origin_tx.send_replace(None);
         self.finalizer.clear();
         self.pending_derived_from = None;
         Ok(())
@@ -1056,10 +1055,23 @@ mod tests {
     async fn cancellation_stops_pending_reset(#[case] error: PipelineErrorKind) {
         let mut pipeline = MockPipeline::new();
         pipeline.expect_signal_error().once().return_once(move |_| Some(error));
-        let (tx, token, task) =
-            start(pipeline, MockDerivationEngineClient::new(), FakeSafeDB::new());
+        let (tx, rx) = mpsc::channel(16);
+        let token = CancellationToken::new();
+        let origin = BlockInfo { number: 7, ..Default::default() };
+        let (origin_tx, origin_rx) = watch::channel(Some(origin));
+        let actor = DerivationActor::new(
+            MockDerivationEngineClient::new(),
+            token.clone(),
+            rx,
+            pipeline,
+            Arc::new(FakeSafeDB::new()),
+            origin_tx,
+        );
+        let task = tokio::spawn(actor.start(()));
         tx.send(ProcessEngineSignalRequest(Box::new(reset(42).signal()))).await.unwrap();
         assert_eq!(state(&tx).await, DerivationState::AwaitingSignalAndELSync);
+        // syncStatus keeps the last origin until the pipeline accepts the reset.
+        assert_eq!(*origin_rx.borrow(), Some(origin));
         token.cancel();
         advance(Duration::from_secs(1)).await;
         task.await.unwrap().unwrap();
