@@ -102,10 +102,19 @@ impl SafeDB {
         head: &L2BlockInfo,
     ) -> Result<bool, redb::StorageError> {
         let mut later = table.range((Excluded(head.l1_origin.number), Unbounded))?;
-        Ok(later
-            .next()
-            .transpose()?
-            .is_none_or(|(_, value)| Self::decode_value(value.value()).2 >= head.block_info.number))
+        let Some((key, value)) = later.next().transpose()? else { return Ok(true) };
+        let (_, _, later_l2) = Self::decode_value(value.value());
+        if later_l2 < head.block_info.number {
+            tracing::debug!(
+                l1_origin = head.l1_origin.number,
+                l2_number = head.block_info.number,
+                later_l1 = key.value(),
+                later_l2,
+                "skipping safe head anchor that conflicts with a later inclusion",
+            );
+            return Ok(false);
+        }
+        Ok(true)
     }
 }
 
@@ -351,6 +360,33 @@ mod tests {
             .unwrap();
         let err = db.safe_head_at_l1(100).await.unwrap_err();
         assert!(matches!(err, SafeDBError::NotFound));
+    }
+
+    #[tokio::test]
+    async fn origin_update_preserves_lower_head_at_later_inclusion() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = SafeDB::open(dir.path().join("test.redb")).unwrap();
+        let included = l2_block_info(0xAA, 42, 1, 100);
+        db.safe_head_updated(included, block_info(2, 110)).await.unwrap();
+        db.safe_head_updated(l2_block_info(0xBB, 43, 1, 100), block_info(1, 100)).await.unwrap();
+
+        assert!(matches!(db.safe_head_at_l1(100).await, Err(SafeDBError::NotFound)));
+        assert_eq!(db.safe_head_at_l1(110).await.unwrap().safe_head, included.block_info.id());
+    }
+
+    #[tokio::test]
+    async fn reset_truncates_orphans_without_backdating_past_a_retained_inclusion() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = SafeDB::open(dir.path().join("test.redb")).unwrap();
+        let included = l2_block_info(0xAA, 42, 1, 100);
+        db.safe_head_updated(included, block_info(2, 110)).await.unwrap();
+        db.safe_head_updated(l2_block_info(0xCC, 50, 1, 100), block_info(3, 120)).await.unwrap();
+        db.safe_head_reset(l2_block_info(0xBB, 43, 1, 100)).await.unwrap();
+
+        assert!(matches!(db.safe_head_at_l1(100).await, Err(SafeDBError::NotFound)));
+        let latest = db.safe_head_at_l1(120).await.unwrap();
+        assert_eq!(latest.l1_block, block_info(2, 110).id());
+        assert_eq!(latest.safe_head, included.block_info.id());
     }
 
     #[tokio::test]

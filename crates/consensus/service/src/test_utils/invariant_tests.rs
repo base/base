@@ -7,7 +7,7 @@ use base_consensus_safedb::SafeHeadResponse;
 use base_protocol::{BlockInfo, L2BlockInfo};
 
 use super::{Driver, EngineClientCall, HarnessBuilder, ScriptedForkchoiceResponse};
-use crate::{EngineActorRequest, NodeMode};
+use crate::{DerivationState, EngineActorRequest, NodeMode};
 
 fn valid_fcu() -> ScriptedForkchoiceResponse {
     ScriptedForkchoiceResponse::Ok(ForkchoiceUpdated {
@@ -275,6 +275,40 @@ async fn sequencer_recovers_when_el_becomes_ready_after_bootstrap_probe() {
         crate::DerivationState::AwaitingL1Data,
         "sync completion must automatically unblock derivation and attempt catch-up"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn engine_reset_waits_for_pipeline_backoff_before_recording_genesis() {
+    let mut driver = Driver::new();
+    let node = driver
+        .spawn_node(
+            NodeMode::Validator,
+            HarnessBuilder::new()
+                .with_reset_recovery_support()
+                .with_system_config_misses(2)
+                .with_scripted_el_responses([invalid_fcu(), valid_fcu()]),
+        )
+        .await;
+    let harness = driver.harness(node);
+    let db = harness.fake_safedb_handle().clone();
+    let (attributes, _) = harness.fake_l1().derive(block(1, B256::ZERO, hash_for(1), 1));
+    harness
+        .engine_request_sender()
+        .send(EngineActorRequest::ProcessDerivedAttributesRequest(Box::new(attributes)))
+        .await
+        .unwrap();
+
+    // The invalid forkchoice triggers an engine reset. Two unavailable config reads
+    // should delay acceptance by 100 + 200 ms, even though the engine is ready.
+    driver.tick(299).await;
+    assert!(db.latest().await.is_none());
+    assert!(matches!(
+        driver.harness(node).derivation_state().await,
+        DerivationState::AwaitingSignal | DerivationState::AwaitingSignalAndELSync
+    ));
+    driver.tick(10).await;
+    let accepted = db.latest().await.unwrap();
+    assert_eq!(accepted.safe_head.hash, ConsensusHeader::default().hash_slow());
 }
 
 #[tokio::test(start_paused = true)]

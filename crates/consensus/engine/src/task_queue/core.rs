@@ -653,15 +653,16 @@ impl EngineResetError {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{net::Ipv4Addr, sync::Arc, time::Duration};
 
+    use alloy_json_rpc::ErrorPayload;
     use alloy_primitives::{B256, FixedBytes};
     use alloy_rpc_types_engine::{ForkchoiceUpdated, PayloadId, PayloadStatus, PayloadStatusEnum};
-    use alloy_transport::TransportErrorKind;
+    use alloy_transport::{TransportError, TransportErrorKind};
     use base_common_genesis::RollupConfig;
     use base_protocol::BaseBlockConversionError;
     use rstest::rstest;
-    use tokio::sync::watch;
+    use tokio::{net::TcpSocket, sync::watch};
 
     use crate::{
         Engine, EngineResetError, EngineState, EngineSyncStateUpdate, EngineTask, EngineTaskError,
@@ -672,6 +673,37 @@ mod tests {
             test_engine_client_builder,
         },
     };
+
+    #[tokio::test]
+    async fn refused_reset_connection_is_retryable() {
+        // Reserve a loopback port without listening so no other test can accept the request.
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        let error = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap()
+            .get(format!("http://{}", socket.local_addr().unwrap()))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(error.is_connect());
+        let rpc = TransportErrorKind::custom(error);
+        assert!(EngineResetError::SyncStart(SyncStartError::RpcError(rpc)).is_transient());
+    }
+
+    #[rstest]
+    #[case(-32005, true)]
+    #[case(-32602, false)]
+    fn reset_uses_rpc_rate_limit_policy(#[case] code: i64, #[case] retry: bool) {
+        let rpc =
+            TransportError::ErrorResp(ErrorPayload { code, message: "error".into(), data: None });
+        assert_eq!(
+            EngineResetError::SyncStart(SyncStartError::RpcError(rpc)).is_transient(),
+            retry
+        );
+    }
 
     #[rstest]
     #[case(SyncStartError::RpcError(TransportErrorKind::backend_gone()))]
@@ -700,7 +732,7 @@ mod tests {
         let rpc = TransportErrorKind::http_error_with_retry_after(
             status,
             String::new(),
-            Some(std::time::Duration::from_secs(1)),
+            Some(Duration::from_secs(1)),
         );
         assert_eq!(
             EngineResetError::SyncStart(SyncStartError::RpcError(rpc)).is_transient(),

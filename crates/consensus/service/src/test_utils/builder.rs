@@ -117,6 +117,7 @@ pub struct HarnessBuilder {
     initial_safedb: Vec<SafeHeadResponse>,
     initial_l2_head: L2BlockInfo,
     reset_recovery_support: bool,
+    system_config_misses: usize,
     sequencer_stopped: bool,
 }
 
@@ -128,6 +129,7 @@ impl Default for HarnessBuilder {
             initial_safedb: Vec::new(),
             initial_l2_head: L2BlockInfo::default(),
             reset_recovery_support: false,
+            system_config_misses: 0,
             sequencer_stopped: false,
         }
     }
@@ -187,6 +189,12 @@ impl HarnessBuilder {
         self
     }
 
+    /// Makes the first `count` pipeline reset config reads fail temporarily.
+    pub const fn with_system_config_misses(mut self, count: usize) -> Self {
+        self.system_config_misses = count;
+        self
+    }
+
     /// Builds a live actor harness with all seams replaced by deterministic fakes.
     pub async fn build(self) -> Harness {
         let cancellation = CancellationToken::new();
@@ -220,6 +228,7 @@ impl HarnessBuilder {
         fake_engine_client
             .set_l2_block_info_by_label(BlockNumberOrTag::Latest, self.initial_l2_head);
         let mut pipeline = new_test_pipeline();
+        pipeline.l2_chain_provider.system_config_misses = self.system_config_misses;
         if self.reset_recovery_support {
             fake_engine_handle.set_l2_block_by_label(BlockNumberOrTag::Latest, Default::default());
             // The pipeline walks back to genesis and looks up its system config by hash.
