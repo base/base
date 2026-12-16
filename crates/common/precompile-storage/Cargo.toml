@@ -22,6 +22,9 @@ alloy-evm = { workspace = true, optional = true }
 # revm
 revm = { workspace = true, optional = true }
 
+# evm2
+evm2 = { workspace = true, optional = true }
+
 # base
 base-precompile-macros.workspace = true
 
@@ -46,9 +49,11 @@ std = [
 	"alloy-primitives/std",
 	"alloy-sol-types/std",
 	"derive_more/std",
+	"evm2?/std",
 	"revm?/std",
 	"thiserror/std",
 	"tracing/std",
 ]
 revm = [ "dep:alloy-evm", "dep:revm" ]
+evm2 = [ "dep:evm2" ]
 test-utils = [ "std" ]
