@@ -106,6 +106,10 @@ name = "validity_pool_full"
 harness = false
 
 [[bench]]
+name = "validity_capacity"
+harness = false
+
+[[bench]]
 name = "predicate_wake"
 harness = false
 

@@ -44,22 +44,31 @@ const DENIM_TIMESTAMP: u64 = 1;
 
 /// A hash-derived address, so hash maps see keys distributed like real addresses whatever the
 /// process's random hash seed; sequential small keys cluster under some seeds.
-fn address(index: usize) -> Address {
+pub(crate) fn address(index: usize) -> Address {
     Address::from_word(keccak256(index.to_be_bytes()))
 }
 
 /// Builds an executable transfer. Resting transactions get a higher tip so every block
 /// considers them before the filler.
-fn transaction(
+pub(crate) fn transaction(
     sender_index: usize,
     priority_fee: u128,
+    predicates: Vec<ValidityPredicate>,
+) -> Arc<ValidPoolTransaction<BasePooledTransaction>> {
+    priced_transaction(sender_index, priority_fee, 1_000_000_000_000, predicates)
+}
+
+pub(crate) fn priced_transaction(
+    sender_index: usize,
+    priority_fee: u128,
+    fee_cap: u128,
     predicates: Vec<ValidityPredicate>,
 ) -> Arc<ValidPoolTransaction<BasePooledTransaction>> {
     let tx = TxEip1559 {
         chain_id: CHAIN_ID,
         nonce: 0,
         gas_limit: TRANSFER_GAS,
-        max_fee_per_gas: 1_000_000_000_000,
+        max_fee_per_gas: fee_cap,
         max_priority_fee_per_gas: priority_fee,
         to: TxKind::Call(Address::repeat_byte(0xee)),
         // Distinguishes otherwise identical transfers from different senders.
