@@ -558,7 +558,7 @@ fn access_target(field_name: &Ident, keys: &[Ident]) -> TokenStream {
 
     let mut target = quote! { self.#field_name };
     for key in keys {
-        target = quote! { #target.uncached_at(&#key) };
+        target = quote! { #target.at(&#key) };
     }
     target
 }

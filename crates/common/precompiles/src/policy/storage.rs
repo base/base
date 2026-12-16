@@ -99,35 +99,35 @@ impl PolicyAccounting for PolicyRegistryStorage<'_> {
     }
 
     fn read_policy_word(&self, policy_id: u64) -> Result<U256> {
-        self.policies.uncached_at(&policy_id).read()
+        self.policies.at(&policy_id).read()
     }
 
     fn write_policy_word(&mut self, policy_id: u64, word: U256) -> Result<()> {
-        self.policies.uncached_at(&policy_id).write(word)
+        self.policies.at(&policy_id).write(word)
     }
 
     fn read_member(&self, policy_id: u64, account: Address) -> Result<bool> {
-        self.members.uncached_at(&policy_id).uncached_at(&account).read()
+        self.members.at(&policy_id).at(&account).read()
     }
 
     fn set_member(&mut self, policy_id: u64, account: Address) -> Result<()> {
-        self.members.uncached_at(&policy_id).uncached_at(&account).write(true)
+        self.members.at(&policy_id).at(&account).write(true)
     }
 
     fn delete_member(&mut self, policy_id: u64, account: Address) -> Result<()> {
-        self.members.uncached_at(&policy_id).uncached_at(&account).delete()
+        self.members.at(&policy_id).at(&account).delete()
     }
 
     fn read_pending_admin(&self, policy_id: u64) -> Result<Address> {
-        self.pending_admins.uncached_at(&policy_id).read()
+        self.pending_admins.at(&policy_id).read()
     }
 
     fn write_pending_admin(&mut self, policy_id: u64, admin: Address) -> Result<()> {
-        self.pending_admins.uncached_at(&policy_id).write(admin)
+        self.pending_admins.at(&policy_id).write(admin)
     }
 
     fn delete_pending_admin(&mut self, policy_id: u64) -> Result<()> {
-        self.pending_admins.uncached_at(&policy_id).delete()
+        self.pending_admins.at(&policy_id).delete()
     }
 
     fn read_next_counter(&self) -> Result<u64> {
@@ -147,12 +147,12 @@ impl PolicyAccounting for PolicyRegistryStorage<'_> {
     }
 
     fn read_children(&self, policy_id: u64) -> Result<Vec<u64>> {
-        self.children.uncached_at(&policy_id).read()
+        self.children.at(&policy_id).read()
     }
 
     fn read_children_inline(&self, policy_id: u64) -> Result<([u64; 4], usize)> {
         const { assert!(crate::PolicyRegistryV2::MAX_CHILD_POLICIES == 4) };
-        let len_slot = self.children.uncached_at(&policy_id).len_slot();
+        let len_slot = self.children.at(&policy_id).len_slot();
         let len_word = self.storage.sload(Self::ADDRESS, len_slot)?;
         if len_word.is_zero() {
             return Ok(([0u64; 4], 0));
@@ -173,7 +173,7 @@ impl PolicyAccounting for PolicyRegistryStorage<'_> {
     }
 
     fn write_children(&mut self, policy_id: u64, child_policy_ids: &[u64]) -> Result<()> {
-        self.children.uncached_at(&policy_id).write(child_policy_ids.to_vec())
+        self.children.at(&policy_id).write(child_policy_ids.to_vec())
     }
 }
 

@@ -386,7 +386,7 @@ fn expand_asset(input: DeriveInput) -> syn::Result<TokenStream> {
                 ::base_precompile_storage::Handler::read(
                     &self.asset
                         .extra_metadata
-                        .uncached_at(&::alloc::string::String::from(key)),
+                        .at(&::alloc::string::String::from(key)),
                 )
             }
 
@@ -398,11 +398,11 @@ fn expand_asset(input: DeriveInput) -> syn::Result<TokenStream> {
                 let key = ::alloc::string::String::from(key);
                 if value.is_empty() {
                     ::base_precompile_storage::Handler::delete(
-                        &mut self.asset.extra_metadata.uncached_at(&key),
+                        &mut self.asset.extra_metadata.at(&key),
                     )
                 } else {
                     ::base_precompile_storage::Handler::write(
-                        &mut self.asset.extra_metadata.uncached_at(&key),
+                        &mut self.asset.extra_metadata.at(&key),
                         value,
                     )
                 }
@@ -415,7 +415,7 @@ fn expand_asset(input: DeriveInput) -> syn::Result<TokenStream> {
                 ::base_precompile_storage::Handler::read(
                     &self.asset
                         .used_announcement_ids
-                        .uncached_at(&::alloc::string::String::from(id)),
+                        .at(&::alloc::string::String::from(id)),
                 )
             }
 
@@ -426,7 +426,7 @@ fn expand_asset(input: DeriveInput) -> syn::Result<TokenStream> {
                 ::base_precompile_storage::Handler::write(
                     &mut self.asset
                         .used_announcement_ids
-                        .uncached_at(&::alloc::string::String::from(id)),
+                        .at(&::alloc::string::String::from(id)),
                     true,
                 )
             }

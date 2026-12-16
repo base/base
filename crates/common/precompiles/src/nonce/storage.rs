@@ -116,7 +116,7 @@ impl NonceManagerStorage<'_> {
         if nonce_key == Self::PROTOCOL_NONCE_KEY {
             return Err(BasePrecompileError::revert(INonceManager::ProtocolNonceNotSupported {}));
         }
-        self.nonces.uncached_at(&account).uncached_at(&nonce_key).read()
+        self.nonces.at(&account).at(&nonce_key).read()
     }
 
     /// Returns the EVM storage slot that holds the 2D channel nonce for
@@ -159,7 +159,7 @@ impl NonceManagerStorage<'_> {
             return Err(BasePrecompileError::revert(INonceManager::InvalidNonceKey {}));
         }
 
-        let mut slot = self.nonces.uncached_at(&account).uncached_at(&nonce_key);
+        let mut slot = self.nonces.at(&account).at(&nonce_key);
         let current = slot.read()?;
         let new_nonce = current
             .checked_add(1)
@@ -180,7 +180,7 @@ impl NonceManagerStorage<'_> {
     /// near an entry's expiry boundary; this getter is an advisory pre-filter and
     /// the block-timestamp check at inclusion is authoritative.
     pub fn is_expiring_nonce_seen(&self, hash: B256, now_ms: u64) -> Result<bool> {
-        let expiry_ms = self.expiring_nonce_seen.uncached_at(&hash).read()?;
+        let expiry_ms = self.expiring_nonce_seen.at(&hash).read()?;
         Ok(expiry_ms != 0 && expiry_ms > now_ms)
     }
 
@@ -229,7 +229,7 @@ impl NonceManagerStorage<'_> {
         }
 
         // 2. Replay check: reject if the hash is already seen and not yet expired.
-        let mut seen_slot = self.expiring_nonce_seen.uncached_at(&expiring_nonce_hash);
+        let mut seen_slot = self.expiring_nonce_seen.at(&expiring_nonce_hash);
         let seen_expiry = seen_slot.read()?;
         if seen_expiry != 0 && seen_expiry > now_ms {
             return Err(BasePrecompileError::revert(INonceManager::ExpiringNonceReplay {}));
@@ -253,14 +253,14 @@ impl NonceManagerStorage<'_> {
             ptr if ptr < Self::REPLAY_BUFFER_CAPACITY => ptr,
             _ => 0,
         };
-        let mut ring_slot = self.expiring_nonce_ring.uncached_at(&ptr);
+        let mut ring_slot = self.expiring_nonce_ring.at(&ptr);
         let old_hash = ring_slot.read()?;
 
         // 4. Reclaim the slot only if its occupant has expired (or is empty).
         // The buffer is sized so entries should always be expired by the time the
         // pointer wraps, but verify in case throughput exceeds expectations.
         if old_hash != B256::ZERO {
-            let mut old_seen_slot = self.expiring_nonce_seen.uncached_at(&old_hash);
+            let mut old_seen_slot = self.expiring_nonce_seen.at(&old_hash);
             let old_expiry = old_seen_slot.read()?;
             if old_expiry != 0 && old_expiry > now_ms {
                 return Err(BasePrecompileError::revert(INonceManager::ExpiringNonceSetFull {}));
@@ -377,7 +377,7 @@ mod tests {
         StorageCtx::enter(&mut storage, |ctx| {
             let mut mgr = NonceManagerStorage::new(ctx);
             // Seed the channel at the maximum so the next increment overflows.
-            mgr.nonces.at_mut(&ACCOUNT_A).at_mut(&nonce_key).write(u64::MAX).unwrap();
+            mgr.nonces.at(&ACCOUNT_A).at(&nonce_key).write(u64::MAX).unwrap();
             let err = mgr.increment_nonce(ACCOUNT_A, nonce_key).unwrap_err();
             assert_eq!(err, BasePrecompileError::revert(INonceManager::NonceOverflow {}));
         });
@@ -395,8 +395,8 @@ mod tests {
             // (simulating a full ring) so the slot cannot be reclaimed.
             let occupant = B256::repeat_byte(0xAB);
             let ptr = mgr.expiring_nonce_ring_ptr.read().unwrap();
-            mgr.expiring_nonce_ring.at_mut(&ptr).write(occupant).unwrap();
-            mgr.expiring_nonce_seen.at_mut(&occupant).write(now_ms + 20_000).unwrap();
+            mgr.expiring_nonce_ring.at(&ptr).write(occupant).unwrap();
+            mgr.expiring_nonce_seen.at(&occupant).write(now_ms + 20_000).unwrap();
 
             let err = mgr
                 .check_and_mark_expiring_nonce(B256::repeat_byte(0xCD), now_ms + 20_000, now_ms)

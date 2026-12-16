@@ -127,13 +127,13 @@ impl B20CoreStorageHandler<'_> {
     }
 
     /// Debits `from` and credits `to` by `amount`, reusing each account's derived balance slot
-    /// across its read and write without touching `HandlerCache`.
+    /// across its read and write.
     ///
     /// Preserves the exact SLOAD/SSTORE order (`from` read -> `from` write -> `to` read -> `to` write)
     /// including for self-transfers (`from == to`).
     #[inline]
     pub fn move_balance(&self, from: Address, to: Address, amount: U256) -> Result<()> {
-        let mut from_slot = self.balances.uncached_at(&from);
+        let mut from_slot = self.balances.at(&from);
         let from_balance = from_slot.read()?;
         if from_balance < amount {
             return Err(BasePrecompileError::revert(IB20::InsufficientBalance {
@@ -145,7 +145,7 @@ impl B20CoreStorageHandler<'_> {
         let new_from_balance =
             from_balance.checked_sub(amount).ok_or_else(BasePrecompileError::under_overflow)?;
         from_slot.write(new_from_balance)?;
-        let mut to_slot = if to == from { from_slot } else { self.balances.uncached_at(&to) };
+        let mut to_slot = if to == from { from_slot } else { self.balances.at(&to) };
         let to_balance = to_slot.read()?;
         let new_to_balance =
             to_balance.checked_add(amount).ok_or_else(BasePrecompileError::under_overflow)?;

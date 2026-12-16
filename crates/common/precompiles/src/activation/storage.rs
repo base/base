@@ -78,7 +78,7 @@ impl ActivationRegistryStorage<'_> {
 
     /// Returns true when the feature is activated.
     pub fn is_activated(&self, feature: B256) -> Result<bool> {
-        self.features.uncached_at(&feature).read()
+        self.features.at(&feature).read()
     }
 
     /// Returns `Ok(())` when the feature is activated.
@@ -146,7 +146,7 @@ impl ActivationRegistryStorage<'_> {
 
         let caller = self.require_admin_caller(admin_config)?;
 
-        let mut feature_slot = self.features.uncached_at(&feature);
+        let mut feature_slot = self.features.at(&feature);
         let current_activated_state = feature_slot.read()?;
 
         let is_activating_and_already_activated = to_activated_state && current_activated_state;

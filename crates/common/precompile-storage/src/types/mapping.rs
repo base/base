@@ -1,16 +1,10 @@
 //! Type-safe wrapper for EVM storage mappings (hash-based key-value storage).
 
-use core::{
-    marker::PhantomData,
-    ops::{Index, IndexMut},
-};
+use core::marker::PhantomData;
 
 use alloy_primitives::{Address, U256};
 
-use crate::{
-    provider::{Layout, LayoutCtx, StorableType, StorageKey},
-    types::HandlerCache,
-};
+use crate::provider::{Layout, LayoutCtx, StorableType, StorageKey};
 
 /// Marker type for EVM storage mappings.
 #[derive(Debug, Clone)]
@@ -20,13 +14,22 @@ pub struct Mapping<K, V: StorableType> {
 }
 
 /// Type-safe access wrapper for EVM storage mappings.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct MappingHandler<'a, K, V: StorableType> {
     base_slot: U256,
     address: Address,
     storage: crate::StorageCtx<'a>,
-    cache: HandlerCache<K, V::Handler<'a>>,
+    _phantom: PhantomData<(K, V)>,
 }
+
+impl<K, V: StorableType> Clone for MappingHandler<'_, K, V> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<K, V: StorableType> Copy for MappingHandler<'_, K, V> {}
 
 impl<K, V: StorableType> Default for Mapping<K, V> {
     fn default() -> Self {
@@ -38,7 +41,7 @@ impl<'a, K, V: StorableType> MappingHandler<'a, K, V> {
     /// Creates a new mapping with the given base slot and contract address.
     #[inline]
     pub const fn new(base_slot: U256, address: Address, storage: crate::StorageCtx<'a>) -> Self {
-        Self { base_slot, address, storage, cache: HandlerCache::new() }
+        Self { base_slot, address, storage, _phantom: PhantomData }
     }
 
     /// Returns the base storage slot for this mapping.
@@ -47,61 +50,13 @@ impl<'a, K, V: StorableType> MappingHandler<'a, K, V> {
         self.base_slot
     }
 
-    /// Returns an uncached handler for the given key on the stack without touching `HandlerCache`.
+    /// Returns a handler for the given key on the stack.
     #[inline]
-    pub fn uncached_at(&self, key: &K) -> V::Handler<'a>
+    pub fn at(&self, key: &K) -> V::Handler<'a>
     where
         K: StorageKey,
     {
         V::handle(key.mapping_slot(self.base_slot), LayoutCtx::FULL, self.address, self.storage)
-    }
-
-    /// Returns a handler for the given key (immutable access, cached).
-    pub fn at(&self, key: &K) -> &V::Handler<'a>
-    where
-        K: StorageKey + Eq + Clone + Ord,
-    {
-        let (base_slot, address, storage) = (self.base_slot, self.address, self.storage);
-        self.cache.get_or_insert(key, || {
-            V::handle(key.mapping_slot(base_slot), LayoutCtx::FULL, address, storage)
-        })
-    }
-
-    /// Returns a mutable handler for the given key (mutable access, cached).
-    pub fn at_mut(&mut self, key: &K) -> &mut V::Handler<'a>
-    where
-        K: StorageKey + Eq + Clone + Ord,
-    {
-        let (base_slot, address, storage) = (self.base_slot, self.address, self.storage);
-        self.cache.get_or_insert_mut(key, || {
-            V::handle(key.mapping_slot(base_slot), LayoutCtx::FULL, address, storage)
-        })
-    }
-}
-
-impl<'a, K, V: StorableType> Index<K> for MappingHandler<'a, K, V>
-where
-    K: StorageKey + Eq + Clone + Ord,
-{
-    type Output = V::Handler<'a>;
-
-    fn index(&self, key: K) -> &Self::Output {
-        let (base_slot, address, storage) = (self.base_slot, self.address, self.storage);
-        self.cache.get_or_insert(&key, || {
-            V::handle(key.mapping_slot(base_slot), LayoutCtx::FULL, address, storage)
-        })
-    }
-}
-
-impl<'a, K, V: StorableType> IndexMut<K> for MappingHandler<'a, K, V>
-where
-    K: StorageKey + Eq + Clone + Ord,
-{
-    fn index_mut(&mut self, key: K) -> &mut Self::Output {
-        let (base_slot, address, storage) = (self.base_slot, self.address, self.storage);
-        self.cache.get_or_insert_mut(&key, || {
-            V::handle(key.mapping_slot(base_slot), LayoutCtx::FULL, address, storage)
-        })
     }
 }
 
@@ -179,13 +134,13 @@ mod tests {
             let mapping = MappingHandler::<Address, U256>::new(base_slot, address, ctx);
 
             let key = Address::from([0x20; 20]);
-            let slot1 = &mapping[key];
-            let slot2 = &mapping[key];
+            let slot1 = mapping.at(&key);
+            let slot2 = mapping.at(&key);
             assert_eq!(slot1.slot(), slot2.slot());
 
             let key1 = Address::from([0x21; 20]);
             let key2 = Address::from([0x22; 20]);
-            assert_ne!(mapping[key1].slot(), mapping[key2].slot());
+            assert_ne!(mapping.at(&key1).slot(), mapping.at(&key2).slot());
         });
     }
 }
