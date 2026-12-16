@@ -435,7 +435,6 @@ mod tests {
 
     use alloy_primitives::{Address, B256, Bytes, U256};
     use async_trait::async_trait;
-    use base_common_genesis::RollupConfig;
     use base_optimism_rpc::OutputAtBlock;
     use base_proof_contracts::{
         AnchorStateRegistryClient, ContractError, DisputeGameFactoryClient, GameAtIndex,
@@ -540,9 +539,6 @@ mod tests {
 
     #[async_trait]
     impl RollupProvider for CountingRollupClient {
-        async fn rollup_config(&self) -> RpcResult<RollupConfig> {
-            self.inner.rollup_config().await
-        }
         async fn sync_status(&self) -> RpcResult<SyncStatus> {
             self.sync_status_calls.fetch_add(1, Ordering::SeqCst);
             self.inner.sync_status().await
