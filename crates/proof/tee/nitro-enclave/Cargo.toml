@@ -59,5 +59,9 @@ hex.workspace = true
 serde_json.workspace = true
 tracing-subscriber = { workspace = true, features = ["fmt"] }
 
+[features]
+# Builds the blst this crate links, through `base-proof`, in portable mode.
+portable = [ "base-proof/portable" ]
+
 [package.metadata.cargo-udeps.ignore]
 normal = ["aws-nitro-enclaves-nsm-api"]

@@ -138,7 +138,7 @@ Besides tests, `just ci` / `just pr` run several static checks:
 | Dependency bans/licenses | `cargo deny check bans --hide-inclusion-graph` | Enforces `deny.toml` (allowed licenses, banned crates, source restrictions) |
 | `no_std` | `etc/scripts/ci/check-no-std.sh` | Confirms `no_std` crates still compile without `std` |
 | `no_std` (proof) | `etc/scripts/ci/check-no-std-proof.sh` | Same, for bare-metal FPVM proof crates |
-| Nitro precompile features | `etc/scripts/ci/check-nitro-precompile-features.sh` | Confirms the Nitro host resolves the node's native precompile backends, and the enclave resolves only `std` and builds blst `portable` |
+| Nitro precompile features | `etc/scripts/ci/check-nitro-precompile-features.sh` | Confirms the Nitro host resolves the node's native precompile backends, the enclave resolves only `std`, and both build blst `portable` |
 | Feature flags | `zepter format features && zepter` | Validates Cargo feature propagation across the workspace |
 | Links | `lychee --config ./lychee.toml .` | Checks for dead links across the repo |
 

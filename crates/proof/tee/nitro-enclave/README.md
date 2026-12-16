@@ -26,13 +26,15 @@ enables none, so linking it does not change what a binary runs.
   (libsecp256k1, blst and c-kzg).
 - The enclave (`bin/prover/nitro-enclave`) holds the signing key and keeps the
   pure-Rust precompiles. It still links blst through c-kzg to check blob
-  commitments, and enables `portable` there so blst selects CPU instructions at
-  run time instead of probing the build machine and the enclave image stays
-  reproducible.
+  commitments.
+
+Both binaries build blst in portable mode, so it selects CPU instructions at run
+time instead of probing the build machine. The enclave binary does so through
+this crate's `portable` feature, which keeps the enclave image reproducible.
 
 `just check::nitro-precompile-features` fails if the host stops resolving a
 backend the node resolves, if the enclave resolves any `revm-precompile`
-feature other than `std`, or if the enclave stops building blst `portable`.
+feature other than `std`, or if either binary stops building blst `portable`.
 
 ## License
 

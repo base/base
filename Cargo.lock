@@ -5870,7 +5870,6 @@ name = "base-prover-nitro-enclave"
 version = "0.0.0"
 dependencies = [
  "base-proof-tee-nitro-enclave",
- "c-kzg",
  "eyre",
  "tokio",
 ]

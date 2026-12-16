@@ -4,9 +4,6 @@
 
 #[cfg(target_os = "linux")]
 use base_proof_tee_nitro_enclave::NitroEnclave;
-// Depended on only to build blst `portable`.
-#[cfg(target_os = "linux")]
-use c_kzg as _;
 
 #[cfg(target_os = "linux")]
 #[tokio::main]

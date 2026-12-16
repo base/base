@@ -12,8 +12,10 @@ set -euo pipefail
 #   only the features in ENCLAVE_ALLOWED_FEATURES. Enabling anything else there is a
 #   deliberate change to the enclave's trusted code: set it in
 #   bin/prover/nitro-enclave/Cargo.toml and update this check.
-# - The enclave still links blst through c-kzg, and must build it `portable` so the measured
-#   image does not depend on the build machine's CPU.
+# - Both link blst and must build it `portable`, so blst picks CPU instructions at run time
+#   instead of probing the build machine's CPU. For the enclave, which links blst through
+#   c-kzg, that keeps the measured image independent of where it was built. For the host it
+#   keeps the image runnable on CPUs without ADX.
 #
 # Release images are built per package, so this resolves each binary on its own with
 # `cargo tree` instead of relying on workspace feature unification. It only reads the
@@ -62,11 +64,13 @@ on_one_line() {
 node_features=$(resolved_features "$NODE_PACKAGE" "$NODE_TARGET" revm-precompile)
 host_features=$(resolved_features "$HOST_PACKAGE" "$HOST_TARGET" revm-precompile)
 enclave_features=$(resolved_features "$ENCLAVE_PACKAGE" "$ENCLAVE_TARGET" revm-precompile)
+host_blst_features=$(resolved_features "$HOST_PACKAGE" "$HOST_TARGET" blst)
 enclave_blst_features=$(resolved_features "$ENCLAVE_PACKAGE" "$ENCLAVE_TARGET" blst)
 
 echo "$NODE_PACKAGE revm-precompile features: $(on_one_line "$node_features")"
 echo "$HOST_PACKAGE revm-precompile features: $(on_one_line "$host_features")"
 echo "$ENCLAVE_PACKAGE revm-precompile features: $(on_one_line "$enclave_features")"
+echo "$HOST_PACKAGE blst features: $(on_one_line "$host_blst_features")"
 echo "$ENCLAVE_PACKAGE blst features: $(on_one_line "$enclave_blst_features")"
 
 for backend in "${NATIVE_BACKENDS[@]}"; do
@@ -88,8 +92,12 @@ while IFS= read -r feature; do
   fi
 done <<< "$node_features"
 
+if ! has_feature "$host_blst_features" portable; then
+  failures+=("$HOST_PACKAGE builds blst without 'portable'; enable it on base-common-evm in bin/prover/nitro-host/Cargo.toml.")
+fi
+
 if ! has_feature "$enclave_blst_features" portable; then
-  failures+=("$ENCLAVE_PACKAGE builds blst without 'portable'; enable it on c-kzg in bin/prover/nitro-enclave/Cargo.toml.")
+  failures+=("$ENCLAVE_PACKAGE builds blst without 'portable'; enable the 'portable' feature of base-proof-tee-nitro-enclave in bin/prover/nitro-enclave/Cargo.toml.")
 fi
 
 if [ "${#failures[@]}" -ne 0 ]; then
@@ -99,4 +107,4 @@ if [ "${#failures[@]}" -ne 0 ]; then
   exit 1
 fi
 
-echo "The Nitro host resolves the node's precompile backends; the enclave resolves only its allowed features and builds blst portable."
+echo "The Nitro host resolves the node's precompile backends; the enclave resolves only its allowed features; both build blst portable."

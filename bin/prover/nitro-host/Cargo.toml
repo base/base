@@ -24,7 +24,9 @@ base-prover-service-client.workspace = true
 base-proof-host = { workspace = true, features = ["metrics"] }
 base-proof-tee-nitro-enclave = { workspace = true, optional = true }
 # Re-execute blocks on the node's native precompile backends. Enabled here, on the binary,
-# so the host's backends are chosen independently of the enclave's.
+# so the host's backends are chosen independently of the enclave's. `portable`, which the
+# node does not set, makes blst pick ADX at run time instead of probing the build machine's
+# CPU, so the host image also runs on CPUs without ADX.
 base-common-evm = { workspace = true, features = ["blst", "c-kzg", "portable", "secp256k1"] }
 
 # CLI / errors
