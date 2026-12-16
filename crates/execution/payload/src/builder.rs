@@ -20,8 +20,8 @@ use base_common_evm::{BaseSpecId, BaseTime, L1BlockInfo, MeteredGas};
 use base_common_rpc_types_engine::PayloadReady;
 use base_execution_base_tx::IntrinsicGas;
 use base_execution_txpool::{
-    BasePooledTx, DormancyBuild, GuardMetrics, ParkableTransactionPool, PredicateContext,
-    UnixMillis, estimated_da_size::DataAvailabilitySized,
+    BasePooledTx, DormancyBuild, GuardMetrics, ParkableTransactionPool, PoolStore,
+    PredicateContext, UnixMillis, estimated_da_size::DataAvailabilitySized,
 };
 use base_observability_events::{
     TransactionEventProducer, TransactionEventType, transaction_event,
@@ -467,7 +467,8 @@ pub struct Builder<'a, Txs> {
     /// per-transaction resource limit, and validity transactions their sender cannot pay for.
     #[debug(skip)]
     evict_permanently_rejected: Box<dyn FnOnce(Vec<TxHash>) + 'a>,
-    /// Removes mempool transactions whose nonce is below the sender's nonce.
+    /// Removes standard protocol-nonce mempool transactions whose nonce is below the sender's
+    /// nonce.
     #[debug(skip)]
     evict_nonce_too_low: Box<dyn FnOnce(Vec<TxHash>) + 'a>,
     /// Carries resting validity transactions between builds; used from Denim on.
@@ -504,8 +505,8 @@ impl<'a, Txs> Builder<'a, Txs> {
         self
     }
 
-    /// Sets the callback used to remove mempool transactions whose nonce is below the sender's
-    /// nonce.
+    /// Sets the callback used to remove standard protocol-nonce mempool transactions whose nonce
+    /// is below the sender's nonce.
     pub fn with_nonce_too_low_eviction(mut self, evict: impl FnOnce(Vec<TxHash>) + 'a) -> Self {
         self.evict_nonce_too_low = Box::new(evict);
         self
@@ -916,9 +917,13 @@ pub struct ExecutionInfo {
     /// rise or a balance drop. They are removed from the pool so later builds do not retry them,
     /// but are not cached as rejected: once funded, the sender can resubmit.
     pub unpayable_validity_txs: Vec<TxHash>,
-    /// Hash, sender and nonce of transactions whose nonce is below the sender's nonce in this
-    /// build. Those the parent state already passed are removed from the pool but not cached,
-    /// since a reorg can make them valid again.
+    /// Hash, sender and nonce of standard protocol-nonce transactions whose nonce is below the
+    /// sender's nonce in this build. Those the parent state already passed are removed from the
+    /// pool but not cached, since a reorg can make them valid again.
+    ///
+    /// Validity and 2D-nonce transactions are skipped but never listed. A validity transaction
+    /// can be the pool's only link to the sender's later standard transactions, which pruning it
+    /// would leave queued; its block-number expiry removes it instead.
     pub nonce_too_low_txs: Vec<(TxHash, Address, u64)>,
 }
 
@@ -1252,8 +1257,9 @@ where
     /// [`ExecutionInfo::permanently_rejected_txs`] for the payload job to remove from the
     /// pool and insert into [`crate::config::BaseBuilderConfig::rejection_cache`] after this scan.
     /// Later jobs sharing that cache skip the hash even if the pool has it again.
-    /// Nonce-too-low transactions are recorded on [`ExecutionInfo::nonce_too_low_txs`]; the
-    /// payload job removes those whose nonce the parent state already used.
+    /// Nonce-too-low standard protocol-nonce transactions are recorded on
+    /// [`ExecutionInfo::nonce_too_low_txs`]; the payload job removes those whose nonce the parent
+    /// state already used.
     /// Nonce-lane descendants are skipped for this scan via `mark_invalid`.
     /// Block-scope excludes only skip the current iterator.
     ///
@@ -1768,8 +1774,10 @@ where
                     ..
                 })) => {
                     if error.is_nonce_too_low() {
-                        trace!(target: "payload_builder", %error, ?tx, "evicting nonce too low transaction");
-                        info.nonce_too_low_txs.push((tx_hash, tx.signer(), tx.nonce()));
+                        trace!(target: "payload_builder", %error, ?tx, "skipping nonce too low transaction");
+                        if PoolStore::of(&pooled.transaction) == PoolStore::Protocol {
+                            info.nonce_too_low_txs.push((tx_hash, tx.signer(), tx.nonce()));
+                        }
                         if has_validity_predicates {
                             self.emit_validity_rejection(
                                 tx_hash,
@@ -4110,6 +4118,38 @@ mod tests {
         assert_eq!(included_tx_count(outcome), 2);
         assert!(rejected.is_empty());
         assert_eq!(evicted, vec![used_hash]);
+    }
+
+    #[test]
+    fn nonce_too_low_validity_transaction_is_skipped_but_not_pruned() {
+        // The pool can hold this sender's nonce 1 as queued, reachable only behind the validity
+        // transaction at the used nonce 0. Pruning the validity transaction would strand it.
+        // The transfer values keep these hashes apart from other tests' transactions.
+        let lane_sender = Address::repeat_byte(0xa3);
+        let stale_validity = pool_transaction_from(lane_sender, 0, U256::from(7))
+            .with_validity_predicates(block_one_predicate());
+        let descendant = pool_transaction_from(lane_sender, 1, U256::from(7));
+        let stale_sender = Address::repeat_byte(0xa4);
+        let stale_standard = pool_transaction_from(stale_sender, 0, U256::from(8));
+        let stale_standard_hash = *stale_standard.hash();
+        let mut provider = funded_provider(&[]);
+        for sender in [lane_sender, stale_sender] {
+            provider.insert_account(
+                sender,
+                Account { nonce: 1, balance: U256::MAX, ..Default::default() },
+                None,
+                HashMap::default(),
+            );
+        }
+        let (outcome, rejected, evicted) = build_over_with_eviction(
+            &provider,
+            pool_payload_context(DENIM_TIMESTAMP),
+            vec![stale_validity, descendant, stale_standard],
+        );
+
+        assert_eq!(included_tx_count(outcome), 1);
+        assert!(rejected.is_empty());
+        assert_eq!(evicted, vec![stale_standard_hash]);
     }
 
     #[test]
