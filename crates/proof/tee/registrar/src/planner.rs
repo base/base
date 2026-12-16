@@ -357,7 +357,7 @@ mod tests {
     fn prepare_registration_plan_from_base_fixture_pins_literals() {
         let attestation = base_fixture_attestation();
 
-        // Strict COSE rejects trailing bytes that `AttestationReport::parse` accepts.
+        // The COSE envelope must consume the entire input.
         let mut trailing = attestation.clone();
         trailing.push(0x00);
         assert!(matches!(

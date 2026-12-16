@@ -8,9 +8,7 @@
 //! Includes M-01 audit fixes: `basicConstraints`, `keyUsage`, path length
 //! constraints, subject/issuer chain consistency, and validity period checks.
 
-use alloy_primitives::B256;
 use p384::ecdsa::{Signature, VerifyingKey, signature::Verifier};
-use sha2::{Digest, Sha256};
 use x509_parser::{
     certificate::X509Certificate,
     oid_registry::{OID_KEY_TYPE_EC_PUBLIC_KEY, OID_NIST_EC_P384, OID_SIG_ECDSA_WITH_SHA384},
@@ -19,51 +17,18 @@ use x509_parser::{
 
 use crate::{Result, VerifierError};
 
-/// Computes accumulated path digests for a chain of DER-encoded certificates.
-///
-/// Returns one `B256` per certificate, where:
-/// - `digests[0] = sha256(certs_der[0])`
-/// - `digests[i] = sha256(digests[i-1] || sha256(certs_der[i]))` for `i > 0`
-///
-/// This mirrors the on-chain `NitroEnclaveVerifier` path digest accumulation
-/// used for intermediate certificate caching. Both this function and the
-/// Solidity implementation must produce identical digests for the same input.
-///
-/// Returns an empty `Vec` for an empty input.
-pub fn compute_path_digests(certs_der: &[&[u8]]) -> Vec<B256> {
-    let mut digests = Vec::with_capacity(certs_der.len());
-    let mut path_digest = B256::ZERO;
-
-    for (i, der) in certs_der.iter().enumerate() {
-        let cert_digest = B256::from_slice(Sha256::digest(der).as_slice());
-        if i == 0 {
-            path_digest = cert_digest;
-        } else {
-            let mut hasher = Sha256::new();
-            hasher.update(path_digest.as_slice());
-            hasher.update(cert_digest.as_slice());
-            path_digest = B256::from_slice(hasher.finalize().as_slice());
-        }
-        digests.push(path_digest);
-    }
-
-    digests
-}
-
-/// Parsed DER certificate with its raw bytes.
+/// Parsed DER certificate.
 #[derive(Debug)]
 struct ParsedCert<'a> {
     /// The parsed x509 certificate.
     cert: X509Certificate<'a>,
-    /// The original DER bytes (for hashing).
-    der: &'a [u8],
 }
 
 /// A certificate chain validator for Nitro Enclave attestations.
 ///
 /// Parses DER-encoded certificates and verifies the chain from root to leaf,
 /// including signature verification (P384/ECDSA-SHA384), x509 content
-/// validation (M-01 audit fixes), and certificate digest accumulation.
+/// validation (M-01 audit fixes).
 #[derive(Debug)]
 pub struct CertChain<'a> {
     /// Parsed certificates in chain order: root → intermediates → leaf.
@@ -91,41 +56,25 @@ impl<'a> CertChain<'a> {
                         remaining.len()
                     )));
                 }
-                Ok(ParsedCert { cert, der })
+                Ok(ParsedCert { cert })
             })
             .collect::<Result<Vec<_>>>()?;
 
         Ok(Self { certs: parsed })
     }
 
-    /// Verifies the certificate chain and returns accumulated cert digests
-    /// paired with expiry timestamps.
+    /// Verifies the certificate chain and returns expiry timestamps in seconds.
     ///
     /// Skips verification of the first `trusted_prefix_len` certificates
     /// (they are already trusted on-chain). Verifies from `trusted_prefix_len`
     /// through the leaf certificate.
-    ///
-    /// Returns `(Vec<B256>, Vec<u64>)`:
-    /// - Accumulated path digests (one per cert), matching the on-chain
-    ///   `VerifierJournal.certs` field.
-    /// - Certificate expiry timestamps (`notAfter` as seconds since epoch),
-    ///   matching the on-chain `VerifierJournal.certExpiries` field.
-    pub fn verify_chain(
-        &self,
-        trusted_prefix_len: usize,
-        timestamp: u64,
-    ) -> Result<(Vec<B256>, Vec<u64>)> {
+    pub fn verify_chain(&self, trusted_prefix_len: usize, timestamp: u64) -> Result<Vec<u64>> {
         if trusted_prefix_len > self.certs.len() {
             return Err(VerifierError::CertificateVerification(format!(
                 "trusted prefix length {trusted_prefix_len} exceeds chain length {}",
                 self.certs.len()
             )));
         }
-
-        // Compute accumulated path digests for all certs (including trusted
-        // prefix). This is pure hashing and does not depend on validation.
-        let der_refs: Vec<&[u8]> = self.certs.iter().map(|c| c.der).collect();
-        let digests = compute_path_digests(&der_refs);
 
         let mut expiries = Vec::with_capacity(self.certs.len());
 
@@ -198,7 +147,7 @@ impl<'a> CertChain<'a> {
             Self::verify_signature(parent, parsed, i)?;
         }
 
-        Ok((digests, expiries))
+        Ok(expiries)
     }
 
     /// Returns the public key bytes from the leaf certificate.
@@ -425,11 +374,8 @@ mod tests {
         let certs = vec![root_der.as_slice()];
         let chain = CertChain::from_der(&certs).unwrap();
         // Root validity: 2019-10-28 to 2049-10-28.
-        let (digests, expiries) = chain.verify_chain(0, 1_700_000_000_000).unwrap();
-        assert_eq!(digests.len(), 1);
+        let expiries = chain.verify_chain(0, 1_700_000_000_000).unwrap();
         assert_eq!(expiries.len(), 1);
-        let expected = B256::from_slice(Sha256::digest(&root_der).as_slice());
-        assert_eq!(digests[0], expected);
         assert_eq!(expiries[0], EXPECTED_EXPIRIES[0]);
     }
 
@@ -437,8 +383,7 @@ mod tests {
     fn full_chain_verifies_all_untrusted(full_chain_der: Vec<Vec<u8>>) {
         let refs: Vec<&[u8]> = full_chain_der.iter().map(|c| c.as_slice()).collect();
         let chain = CertChain::from_der(&refs).unwrap();
-        let (digests, expiries) = chain.verify_chain(0, VALID_TIMESTAMP_MS).unwrap();
-        assert_eq!(digests.len(), 5);
+        let expiries = chain.verify_chain(0, VALID_TIMESTAMP_MS).unwrap();
         assert_eq!(expiries.len(), 5);
     }
 
@@ -451,8 +396,7 @@ mod tests {
     fn full_chain_with_trusted_prefix(full_chain_der: Vec<Vec<u8>>, #[case] prefix_len: usize) {
         let refs: Vec<&[u8]> = full_chain_der.iter().map(|c| c.as_slice()).collect();
         let chain = CertChain::from_der(&refs).unwrap();
-        let (digests, expiries) = chain.verify_chain(prefix_len, VALID_TIMESTAMP_MS).unwrap();
-        assert_eq!(digests.len(), 5);
+        let expiries = chain.verify_chain(prefix_len, VALID_TIMESTAMP_MS).unwrap();
         assert_eq!(expiries.len(), 5);
         // Structural invariant: each child cert expires at or before its parent
         // (AWS issues progressively shorter-lived certs down the chain).
@@ -482,25 +426,6 @@ mod tests {
         let err = chain.verify_chain(trusted_prefix_len, VALID_TIMESTAMP_MS).unwrap_err();
 
         assert!(err.to_string().contains("self-issued"), "unexpected error: {err}");
-    }
-
-    #[rstest]
-    fn digests_are_accumulated_path_hashes(full_chain_der: Vec<Vec<u8>>) {
-        let refs: Vec<&[u8]> = full_chain_der.iter().map(|c| c.as_slice()).collect();
-        let chain = CertChain::from_der(&refs).unwrap();
-        let (digests, _expiries) = chain.verify_chain(5, 0).unwrap();
-
-        // First digest = sha256(root_der).
-        let root_hash = B256::from_slice(Sha256::digest(&full_chain_der[0]).as_slice());
-        assert_eq!(digests[0], root_hash);
-
-        // Second digest = sha256(root_hash || sha256(inter1_der)).
-        let inter1_hash = B256::from_slice(Sha256::digest(&full_chain_der[1]).as_slice());
-        let mut hasher = Sha256::new();
-        hasher.update(root_hash.as_slice());
-        hasher.update(inter1_hash.as_slice());
-        let expected = B256::from_slice(hasher.finalize().as_slice());
-        assert_eq!(digests[1], expected);
     }
 
     #[rstest]
@@ -549,8 +474,7 @@ mod tests {
         let certs = vec![root_der.as_slice()];
         let chain = CertChain::from_der(&certs).unwrap();
         // All trusted → timestamp 0 is fine (validation skipped).
-        let (digests, expiries) = chain.verify_chain(1, 0).unwrap();
-        assert_eq!(digests.len(), 1);
+        let expiries = chain.verify_chain(1, 0).unwrap();
         assert_eq!(expiries.len(), 1);
     }
 
@@ -630,7 +554,7 @@ mod tests {
         let refs: Vec<&[u8]> = full_chain_der.iter().map(|c| c.as_slice()).collect();
         let chain = CertChain::from_der(&refs).unwrap();
         // All trusted — skip validation so we can inspect expiries regardless of timestamp.
-        let (_digests, expiries) = chain.verify_chain(5, 0).unwrap();
+        let expiries = chain.verify_chain(5, 0).unwrap();
         assert_eq!(expiries.len(), EXPECTED_EXPIRIES.len());
 
         // Verify each cert's notAfter against the known X.509 validity periods.
@@ -645,20 +569,12 @@ mod tests {
         let chain = CertChain::from_der(&refs).unwrap();
 
         // Trusted prefix = 4: root + 3 intermediates cached, only leaf validated.
-        let (_digests, expiries_prefix4) = chain.verify_chain(4, VALID_TIMESTAMP_MS).unwrap();
+        let expiries_prefix4 = chain.verify_chain(4, VALID_TIMESTAMP_MS).unwrap();
         // All trusted: skip all validation.
-        let (_digests, expiries_all) = chain.verify_chain(5, 0).unwrap();
+        let expiries_all = chain.verify_chain(5, 0).unwrap();
 
         // Expiries must be identical regardless of trusted prefix length,
         // since notAfter is extracted unconditionally for all certs.
         assert_eq!(expiries_prefix4, expiries_all);
-    }
-
-    #[rstest]
-    fn expiries_length_matches_digests_length(full_chain_der: Vec<Vec<u8>>) {
-        let refs: Vec<&[u8]> = full_chain_der.iter().map(|c| c.as_slice()).collect();
-        let chain = CertChain::from_der(&refs).unwrap();
-        let (digests, expiries) = chain.verify_chain(0, VALID_TIMESTAMP_MS).unwrap();
-        assert_eq!(digests.len(), expiries.len());
     }
 }

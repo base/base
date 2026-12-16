@@ -2,7 +2,6 @@ use alloc::vec::Vec;
 use core::num::NonZeroU64;
 
 use alloy_primitives::{Address, B256};
-use base_proof_preimage::PreimageKey;
 
 use crate::Proposal;
 
@@ -93,14 +92,4 @@ impl ProofRequest {
                 .expect("intermediate block interval must be non-zero"),
         }
     }
-}
-
-/// A proof request bundled with the witness data needed to fulfill it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct ProofBundle {
-    /// What to prove.
-    pub request: ProofRequest,
-    /// The preimage key-value pairs.
-    pub preimages: Vec<(PreimageKey, Vec<u8>)>,
 }

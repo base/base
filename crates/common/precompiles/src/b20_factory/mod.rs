@@ -8,7 +8,9 @@ mod dispatch;
 mod logic;
 pub use logic::{CommonParams, Factory, FactoryV1, InitCalls, TokenCreateParams};
 
+#[cfg(feature = "revm")]
 mod precompile;
+#[cfg(feature = "revm")]
 pub use precompile::B20Factory;
 
 mod storage;

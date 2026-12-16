@@ -68,7 +68,7 @@ impl<B: ProverBackend> ProverService<B> {
     ) -> Result<ProofResult, ProverError<B>> {
         info!(l2_block = request.claimed_l2_block_number, "starting proof generation");
 
-        let host = Host::new(HostConfig { request, prover: self.config.clone(), data_dir: None });
+        let host = Host::new(HostConfig { request, prover: self.config.clone() });
         let l1_header_cache = self.l1_header_cache.get_or_init(L1HeaderCache::new).clone();
         let oracle = self.backend.create_oracle();
 

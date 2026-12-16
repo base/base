@@ -25,12 +25,6 @@ pub enum HostError {
     /// Invalid hint data length.
     #[error("Invalid hint data length")]
     InvalidHintDataLength,
-    /// Precompile not accelerated.
-    #[error("Precompile not accelerated")]
-    PrecompileNotAccelerated,
-    /// Failed precompile execution.
-    #[error("Failed precompile execution: {0}")]
-    PrecompileExecutionFailed(String),
     /// Output root mismatch.
     #[error("Output root does not match L2 head")]
     OutputRootMismatch,
@@ -59,12 +53,6 @@ pub enum HostError {
     /// Failed to fetch blob sidecars.
     #[error("Failed to fetch blob sidecars: {0}")]
     BlobSidecarFetchFailed(String),
-    /// Failed to set key-value pair.
-    #[error("Failed to set key-value pair: {0}")]
-    KeyValueSetFailed(String),
-    /// Failed to convert slice to B256.
-    #[error("Failed to convert slice to B256: {0}")]
-    B256ConversionFailed(String),
     /// Failed to fetch header RLP.
     #[error("Failed to fetch header RLP: {0}")]
     HeaderRlpFetchFailed(String),

@@ -17,14 +17,11 @@ use tokio::{
     sync::RwLock,
     task::{self, JoinHandle},
 };
-use tracing::{Instrument, info, info_span, warn};
+use tracing::{Instrument, info, info_span};
 
-#[cfg(feature = "disk")]
-use crate::DiskKeyValueStore;
 use crate::{
-    BootKeyValueStore, HostConfig, HostError, HostProviders, MemoryKeyValueStore, Metrics,
-    OfflineHostBackend, OnlineHostBackend, PreimageServer, RecordingOracle, Result,
-    SharedKeyValueStore, SplitKeyValueStore, handler::L1HeaderCache,
+    BootKeyValueStore, HostConfig, HostError, HostProviders, Metrics, OnlineHostBackend,
+    PreimageServer, RecordingOracle, Result, SharedKeyValueStore, handler::L1HeaderCache,
 };
 
 /// The proof host orchestrator.
@@ -61,41 +58,21 @@ impl Host {
     {
         self.validate_supported_chain()?;
 
-        let task_handle = if let Some(data_dir) = &self.config.data_dir {
-            warn!(
-                l2_chain_id = self.config.prover.l2_chain_id,
-                data_dir = %data_dir.display(),
-                "offline proof host will not refresh rollup config from L2 RPC; using configured rollup config"
-            );
-            let kv_store = self.create_key_value_store()?;
-            task::spawn(async {
-                PreimageServer::new(
-                    OracleServer::new(preimage),
-                    HintReader::new(hint),
-                    Arc::new(OfflineHostBackend::new(kv_store)),
-                )
-                .start()
-                .await
-            })
-        } else {
-            let providers = self.create_providers().await?;
-            let config = self.resolve_online_config(&providers).await?;
-            let kv_store = Self::create_key_value_store_for_config(&config)?;
-            let backend = OnlineHostBackend::new(config, Arc::clone(&kv_store), providers)
-                .with_proactive_hint(HintType::L2PayloadWitness);
+        let providers = self.create_providers().await?;
+        let config = self.resolve_online_config(&providers).await?;
+        let kv_store = Self::create_key_value_store_for_config(&config);
+        let backend = OnlineHostBackend::new(config, Arc::clone(&kv_store), providers)
+            .with_proactive_hint(HintType::L2PayloadWitness);
 
-            task::spawn(async {
-                PreimageServer::new(
-                    OracleServer::new(preimage),
-                    HintReader::new(hint),
-                    Arc::new(backend),
-                )
-                .start()
-                .await
-            })
-        };
-
-        Ok(task_handle)
+        Ok(task::spawn(async {
+            PreimageServer::new(
+                OracleServer::new(preimage),
+                HintReader::new(hint),
+                Arc::new(backend),
+            )
+            .start()
+            .await
+        }))
     }
 
     /// Runs the fault-proof program in-process, capturing all fetched preimages into the
@@ -124,7 +101,7 @@ impl Host {
 
         let providers = self.create_providers().await?;
         let config = self.resolve_online_config(&providers).await?;
-        let kv_store = Self::create_key_value_store_for_config(&config)?;
+        let kv_store = Self::create_key_value_store_for_config(&config);
         let backend = Arc::new(
             OnlineHostBackend::new_with_l1_header_cache(
                 config,
@@ -204,11 +181,6 @@ impl Host {
         Ok(())
     }
 
-    /// Creates the key-value store for the host backend.
-    pub fn create_key_value_store(&self) -> Result<SharedKeyValueStore> {
-        Self::create_key_value_store_for_config(&self.config)
-    }
-
     async fn resolve_online_config(&self, providers: &HostProviders) -> Result<HostConfig> {
         let rollup_config: RollupConfig =
             serde_json::from_value(providers.l2_node.optimism_rollup_config().await?)?;
@@ -228,30 +200,8 @@ impl Host {
         Ok(config)
     }
 
-    fn create_key_value_store_for_config(config: &HostConfig) -> Result<SharedKeyValueStore> {
-        let boot_kv = BootKeyValueStore::new(config.clone());
-
-        let kv_store: SharedKeyValueStore = if let Some(ref data_dir) = config.data_dir {
-            #[cfg(feature = "disk")]
-            {
-                let disk_kv_store = DiskKeyValueStore::new(data_dir.clone());
-                let split_kv_store = SplitKeyValueStore::new(boot_kv, disk_kv_store);
-                Arc::new(RwLock::new(split_kv_store))
-            }
-            #[cfg(not(feature = "disk"))]
-            {
-                let _ = data_dir;
-                let mem_kv_store = MemoryKeyValueStore::new();
-                let split_kv_store = SplitKeyValueStore::new(boot_kv, mem_kv_store);
-                Arc::new(RwLock::new(split_kv_store))
-            }
-        } else {
-            let mem_kv_store = MemoryKeyValueStore::new();
-            let split_kv_store = SplitKeyValueStore::new(boot_kv, mem_kv_store);
-            Arc::new(RwLock::new(split_kv_store))
-        };
-
-        Ok(kv_store)
+    fn create_key_value_store_for_config(config: &HostConfig) -> SharedKeyValueStore {
+        Arc::new(RwLock::new(BootKeyValueStore::new(config.clone())))
     }
 
     /// Creates the providers required for the host backend.
@@ -282,10 +232,12 @@ async fn rpc_provider<N: Network>(url: &str) -> Result<RootProvider<N>> {
 #[cfg(test)]
 mod tests {
     use alloy_genesis::ChainConfig;
+    use base_proof::L2_CHAIN_ID_KEY;
+    use base_proof_preimage::PreimageKey;
     use base_proof_primitives::ProofRequest;
 
     use super::*;
-    use crate::ProverConfig;
+    use crate::{KeyValueStore, ProverConfig};
 
     const UNSUPPORTED_CHAIN_ID: u64 = 999_999_999;
 
@@ -302,8 +254,24 @@ mod tests {
                 l1_config: ChainConfig::default(),
                 enable_experimental_witness_endpoint: false,
             },
-            data_dir: None,
         })
+    }
+
+    #[test]
+    fn boot_store_caches_non_local_preimages() {
+        let mut store = BootKeyValueStore::new(host_for_chain(8453).config);
+        let key = PreimageKey::new_keccak256([7; 32]).into();
+        assert_eq!(store.get(key), None);
+        store.set(key, vec![1, 2, 3]).unwrap();
+        assert_eq!(store.get(key), Some(vec![1, 2, 3]));
+    }
+
+    #[test]
+    fn cached_preimages_cannot_shadow_boot_parameters() {
+        let mut store = BootKeyValueStore::new(host_for_chain(8453).config);
+        let key = PreimageKey::new_local(L2_CHAIN_ID_KEY.to()).into();
+        store.set(key, 1_u64.to_be_bytes().to_vec()).unwrap();
+        assert_eq!(store.get(key), Some(8453_u64.to_be_bytes().to_vec()));
     }
 
     #[test]
