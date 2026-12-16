@@ -225,8 +225,8 @@ macro_rules! define_tx_manager_cli {
 /// `CHALLENGER_PRIVATE_KEY`.
 ///
 /// The macro also generates:
-/// - Custom `Debug` impl that redacts `private_key` (`--help` likewise never
-///   prints the value of its env var)
+/// - Custom `Debug` impl that redacts `private_key` and `signer_endpoint`
+///   (`--help` likewise never prints the values of their env vars)
 /// - `impl TryFrom<SignerCli> for SignerConfig` that validates and converts
 ///
 /// # Required downstream dependencies
@@ -272,6 +272,7 @@ macro_rules! define_signer_cli {
             #[arg(
                 long = "signer-endpoint",
                 env = concat!($prefix, "_", "SIGNER_ENDPOINT"),
+                hide_env_values = true,
                 conflicts_with = "private_key",
                 requires = "signer_address",
             )]
@@ -294,7 +295,13 @@ macro_rules! define_signer_cli {
                         "private_key",
                         &self.private_key.as_ref().map(|_| "[REDACTED]"),
                     )
-                    .field("signer_endpoint", &self.signer_endpoint)
+                    .field(
+                        "signer_endpoint",
+                        &self
+                            .signer_endpoint
+                            .as_ref()
+                            .map(|url| url.origin().ascii_serialization()),
+                    )
                     .field("signer_address", &self.signer_address)
                     .finish()
             }
