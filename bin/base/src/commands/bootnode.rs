@@ -45,7 +45,7 @@ impl BootnodeCommand {
             let _upgrade_countdown_metrics = metrics_enabled
                 .then(|| CliMetrics::spawn_upgrade_countdown_recorder(rollup_config.clone()));
             let chain_id = rollup_config.l2_chain_id.id();
-            self.consensus.check_ports()?;
+            self.consensus.check_startup()?;
 
             let mut consensus_bootnode =
                 tokio::spawn(Self::run_consensus(self.consensus, chain_id));
@@ -74,7 +74,6 @@ impl BootnodeCommand {
         let driver = consensus.discovery_driver(chain_id)?;
         let (handler, mut discovered_enrs) = driver.start();
         let local_enr = handler.local_enr().await.wrap_err("discovery service stopped")?;
-        consensus.warn_if_missing_ip(&local_enr);
         consensus.write_enr_output(&local_enr)?;
 
         info!(

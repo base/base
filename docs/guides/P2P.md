@@ -221,13 +221,16 @@ hardcoded into the client. The bootnode responds to FINDNODE requests, giving th
 set of peers. From there, the new node performs several random lookups to fill its routing table,
 and within minutes it has a healthy set of diverse peers.
 
-The consensus `bootnode` command writes `--p2p.enr-output` once at startup. If it listens on
-`0.0.0.0` or `::` without a concrete advertised IP, it warns and starts normally, but peers cannot
-dial the exported ENR. Discovery can learn an IP later without updating the file. Set
-`--p2p.advertise.ip` to an IP peers can reach, then restart the bootnode or regenerate the record
-with `bootnode-enr` using the same key and ports. Distribute the new ENR to peers.
-The offline `bootnode-enr` command prints the record to stdout even when it has no IP. It warns
-on stderr and exits successfully, so a successful export alone does not mean the record is dialable.
+`base-consensus bootnode-enr` and both live bootnodes (`base-consensus bootnode` and
+`base bootnode` with `--p2p.enr-output`) require a concrete IP for export. With only a wildcard
+address (`0.0.0.0` or `::`), they exit nonzero before printing an ENR or writing a snapshot.
+Without a file export, a live bootnode warns and starts, but peers cannot dial its initial ENR.
+
+To migrate, set `--p2p.advertise.ip` to an address peers can reach or bind `--p2p.listen.ip`
+to a specific reachable interface. Regenerate the ENR with the same key, chain and ports, then
+redistribute it. Discovery never refreshes the startup snapshot. A failed export leaves any old
+file in place, so check the exit status and clear stale snapshots before relying on a file-size
+healthcheck. The Docker devnet passes its fixed `L2_EL_BOOTNODE_ADVERTISE_IP` to both layers.
 
 The [`Discv5Driver`](https://github.com/base/base/blob/main/crates/consensus/disc/src/driver.rs)
 orchestrates the discovery process. When it starts, it goes through a clear sequence. First, it
@@ -584,10 +587,16 @@ behind a router and its public IP address differs from its local IP, `--p2p.priv
 node's secp256k1 private key, and the mesh parameters like `--p2p.gossip.mesh.d` for the target mesh
 size.
 
-With the default wildcard listener and no concrete advertised IP, the node starts with no IP in
-its ENR. Discovery requires at least 10 peers to agree on the external address. A small or private
-network may never reach that threshold. Set `--p2p.advertise.ip` to pin a reachable address, or
-use a specific `--p2p.listen.ip` to advertise it initially and allow discovery to update it later.
+With a wildcard listener and no concrete advertised IP, the node starts with no IP in its ENR.
+It warns only on chains without built-in bootnodes. An unspecified `--p2p.advertise.ip` behaves
+like an omitted value. A specific `--p2p.listen.ip` seeds the ENR and still allows updates.
+
+By default, discv5 0.12 needs at least 10 peers to report the same external IP and UDP port
+within two minutes, with a clear lead over competing addresses. It counts IPv4 and IPv6 votes
+separately. After changing the socket, discv5 checks for two incoming connections within five
+minutes. If that check fails, it removes that family's IP and UDP port and pauses voting for six
+hours. On small networks or behind NAT, set a reachable `--p2p.advertise.ip` to disable these
+updates and checks. Set the advertised ports too if your router remaps them.
 
 The startup flow in the CLI's `exec()` function loads the rollup configuration, parses the P2P
 arguments into a `NetworkConfig`, constructs a `NetworkBuilder` with both the gossip and discovery

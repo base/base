@@ -20,7 +20,9 @@ use base_consensus_gossip::{
     DEFAULT_MAX_PENDING_OUTGOING_CONNECTIONS, DEFAULT_PENDING_DIAL_TIMEOUT, GaterConfig,
 };
 use base_consensus_node::NetworkConfig;
-use base_consensus_peers::{BootNode, BootStoreFile, PeerMonitoring, PeerScoreLevel, PeerUtils};
+use base_consensus_peers::{
+    BootNode, BootNodes, BootStoreFile, PeerMonitoring, PeerScoreLevel, PeerUtils,
+};
 use base_consensus_providers::{AlloyChainProvider, L1RpcProvider};
 use base_retry::RetryConfig;
 use clap::Parser;
@@ -659,7 +661,8 @@ impl P2PArgs {
             discovery_listening_address.into(),
             self.static_ip().is_some(),
         );
-        if discovery_address.ip.is_unspecified() {
+        if discovery_address.ip.is_unspecified() && BootNodes::from_chain_id(l2_chain_id).is_empty()
+        {
             warn!(
                 target: "p2p::config",
                 required_votes = discovery_config.enr_peer_update_min,

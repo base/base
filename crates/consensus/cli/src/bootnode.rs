@@ -78,12 +78,11 @@ impl Bootnode {
         let _upgrade_countdown_metrics =
             self.metrics.enabled.then(|| CliMetrics::spawn_upgrade_countdown_recorder(cfg.clone()));
         let chain_id = cfg.l2_chain_id.id();
-        self.p2p.check_ports()?;
+        self.p2p.check_startup()?;
 
         let driver = self.p2p.discovery_driver(chain_id)?;
         let (handler, mut discovered_enrs) = driver.start();
         let local_enr = handler.local_enr().await.wrap_err("discovery service stopped")?;
-        self.p2p.warn_if_missing_ip(&local_enr);
         self.p2p.write_enr_output(&local_enr)?;
 
         info!(
@@ -113,27 +112,9 @@ impl BootnodeEnr {
     pub fn run(self, chain: ConsensusChainArgs) -> eyre::Result<()> {
         let cfg = self.l2_config.load(&chain.l2_chain_id).map_err(|e| eyre::eyre!(e))?;
         let enr = self.p2p.local_enr(cfg.l2_chain_id.id())?;
-        if let Some(warning) = self.warning(&enr) {
-            eprintln!("Warning: {warning}");
-        }
         self.p2p.write_enr_output(&enr)?;
         println!("{enr}");
         Ok(())
-    }
-
-    /// Diagnostic for scripts exporting an offline record without a dialable address.
-    pub fn warning(&self, enr: &Enr) -> Option<&'static str> {
-        if enr.ip4().is_some() || enr.ip6().is_some() {
-            return None;
-        }
-        Some(if self.p2p.enr_output.is_some() {
-            "bootnode-enr generated a record without an IP. Peers cannot dial it. \
-             The --p2p.enr-output file is a snapshot. Regenerate it with --p2p.advertise.ip \
-             set to an IP peers can reach."
-        } else {
-            "bootnode-enr generated a record without an IP. Peers cannot dial it. \
-             Set --p2p.advertise.ip to an IP peers can reach."
-        })
     }
 }
 
@@ -206,7 +187,7 @@ pub struct BootnodeP2PArgs {
     pub discovery_randomize: Option<u64>,
 
     /// Write the bootnode ENR once at startup. Discovery updates do not refresh this file.
-    /// On a wildcard listener, set `--p2p.advertise.ip` to an IP peers can reach.
+    /// Requires a concrete `--p2p.advertise.ip` or `--p2p.listen.ip`.
     #[arg(long = "p2p.enr-output", env = "BASE_NODE_P2P_ENR_OUTPUT")]
     pub enr_output: Option<PathBuf>,
 }
@@ -233,8 +214,9 @@ impl Default for BootnodeP2PArgs {
 }
 
 impl BootnodeP2PArgs {
-    /// Checks if the configured listen port is available on the system.
-    pub fn check_ports(&self) -> eyre::Result<()> {
+    /// Checks the initial ENR and UDP bind before starting either discovery service.
+    pub fn check_startup(&self) -> eyre::Result<()> {
+        self.check_ip(self.enr_output.is_some())?;
         if self.listen_udp_port == 0 {
             return Ok(());
         }
@@ -269,8 +251,9 @@ impl BootnodeP2PArgs {
         builder.build().map_err(Into::into)
     }
 
-    /// Builds the local bootnode ENR without starting the discovery service.
+    /// Builds an offline bootnode ENR for export without starting discovery.
     pub fn local_enr(&self, chain_id: u64) -> eyre::Result<Enr> {
+        self.check_ip(true)?;
         let keypair = self.keypair(chain_id)?;
         let local_node_key = Self::local_node_key(keypair)?;
         self.advertised_node(local_node_key)
@@ -278,25 +261,20 @@ impl BootnodeP2PArgs {
             .map_err(|e| eyre::eyre!("Failed to build bootnode ENR: {e}"))
     }
 
-    /// Warns when peers cannot dial the live bootnode's initial record.
-    pub fn warn_if_missing_ip(&self, enr: &Enr) {
-        if enr.ip4().is_some() || enr.ip6().is_some() {
-            return;
-        }
-        if let Some(path) = &self.enr_output {
-            warn!(
-                target: "rollup_node::bootnode",
-                path = %path.display(),
-                "Peers cannot dial this ENR because it has no IP. The --p2p.enr-output file is a \
-                 startup snapshot and does not refresh. Restart with --p2p.advertise.ip set to \
-                 an IP peers can reach."
+    /// Only a live bootnode without a snapshot can wait for peer address votes.
+    pub fn check_ip(&self, exporting: bool) -> eyre::Result<()> {
+        if self.advertised_ip().is_unspecified() {
+            eyre::ensure!(
+                !exporting,
+                "Cannot export a bootnode ENR without an IP. Set --p2p.advertise.ip or \
+                 --p2p.listen.ip to an IP peers can reach."
             );
-        } else {
             warn!(
                 target: "rollup_node::bootnode",
                 "Peers cannot dial this ENR because it has no IP. Set --p2p.advertise.ip to an IP peers can reach."
             );
         }
+        Ok(())
     }
 
     /// Writes the snapshot to `--p2p.enr-output` when configured.
@@ -536,43 +514,25 @@ mod tests {
     }
 
     #[test]
-    fn bootnode_warnings_depend_on_the_exported_ip_and_output_path() {
-        for (ip, should_warn) in
-            [("0.0.0.0", true), ("::", true), ("192.0.2.1", false), ("2001:db8::1", false)]
-        {
-            for enr_output in [None, Some(PathBuf::from("bootnode.enr"))] {
-                let p2p = BootnodeP2PArgs {
-                    private_key: Some(B256::repeat_byte(1)),
-                    listen_ip: ip.parse().unwrap(),
-                    enr_output,
-                    ..Default::default()
-                };
-                let enr = p2p.local_enr(8453).unwrap();
-                let command = BootnodeEnr { p2p, l2_config: Default::default() };
-                let warning = command.warning(&enr);
-                assert_eq!(warning.is_some(), should_warn);
-                if let Some(warning) = warning {
-                    assert_eq!(
-                        warning.contains("--p2p.enr-output"),
-                        command.p2p.enr_output.is_some()
-                    );
-                }
+    fn only_live_bootnodes_without_export_can_start_without_an_ip() {
+        for ip in ["0.0.0.0", "::"] {
+            let mut p2p = BootnodeP2PArgs {
+                private_key: Some(B256::repeat_byte(1)),
+                listen_ip: ip.parse().unwrap(),
+                listen_udp_port: 0,
+                ..Default::default()
+            };
+            p2p.check_startup().unwrap();
+            assert!(p2p.local_enr(8453).is_err());
 
-                let log = tempfile::NamedTempFile::new().unwrap();
-                let subscriber = tracing_subscriber::fmt()
-                    .with_max_level(tracing::Level::WARN)
-                    .with_writer(log.reopen().unwrap())
-                    .finish();
-                tracing::subscriber::with_default(subscriber, || {
-                    command.p2p.warn_if_missing_ip(&enr)
-                });
-                let output = fs::read_to_string(log.path()).unwrap();
-                assert_eq!(!output.is_empty(), should_warn);
-                assert_eq!(
-                    output.contains("--p2p.enr-output"),
-                    should_warn && command.p2p.enr_output.is_some()
-                );
-            }
+            p2p.enr_output = Some("bootnode.enr".into());
+            p2p.advertise_ip = Some(p2p.listen_ip);
+            assert!(p2p.check_startup().is_err());
+            assert!(p2p.local_enr(8453).is_err());
+
+            p2p.advertise_ip = Some("2001:db8::1".parse().unwrap());
+            p2p.check_startup().unwrap();
+            assert_eq!(p2p.local_enr(8453).unwrap().ip6(), Some("2001:db8::1".parse().unwrap()));
         }
     }
 
@@ -585,6 +545,7 @@ mod tests {
                 "1d2b0bda21d56b8bd12d4f94ebacffdfb35f5e226f84b461103bb8beab6353be"
             )),
             enr_output: Some(output.clone()),
+            listen_ip: Ipv4Addr::LOCALHOST.into(),
             ..Default::default()
         };
         let enr = p2p.local_enr(84538453).expect("ENR should build");
