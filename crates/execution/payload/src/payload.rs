@@ -12,7 +12,8 @@ use alloy_eips::{
 use alloy_primitives::{Address, B64, B256, Bytes, U256};
 use alloy_rpc_types_engine::{
     BlobsBundleV1, BlobsBundleV2, ExecutionPayloadEnvelopeV2, ExecutionPayloadFieldV2,
-    ExecutionPayloadV1, ExecutionPayloadV3, PayloadAttributes as EthPayloadAttributes, PayloadId,
+    ExecutionPayloadV1, ExecutionPayloadV2, ExecutionPayloadV3,
+    PayloadAttributes as EthPayloadAttributes, PayloadId,
 };
 use base_common_chains::{BaseFeature, Upgrades};
 use base_common_consensus::{
@@ -357,16 +358,64 @@ where
 }
 
 // V1 engine_getPayloadV1 response
+impl<T, N> BaseBuiltPayload<N>
+where
+    T: SignedTransaction,
+    N: NodePrimitives<Block = Block<T>>,
+{
+    fn execution_payload_v1(&self) -> ExecutionPayloadV1 {
+        let block = self.block();
+        let header = block.header();
+        let transactions =
+            block.body().transactions.iter().map(|tx| tx.encoded_2718().into()).collect();
+        ExecutionPayloadV1 {
+            parent_hash: header.parent_hash(),
+            fee_recipient: header.beneficiary(),
+            state_root: header.state_root(),
+            receipts_root: header.receipts_root(),
+            logs_bloom: header.logs_bloom(),
+            prev_randao: header.mix_hash().unwrap_or_default(),
+            block_number: header.number(),
+            gas_limit: header.gas_limit(),
+            gas_used: header.gas_used(),
+            timestamp: header.timestamp(),
+            base_fee_per_gas: U256::from(header.base_fee_per_gas().unwrap_or_default()),
+            extra_data: header.extra_data().clone(),
+            block_hash: block.hash(),
+            transactions,
+        }
+    }
+
+    fn execution_payload_v2(&self) -> ExecutionPayloadV2 {
+        ExecutionPayloadV2 {
+            payload_inner: self.execution_payload_v1(),
+            withdrawals: self
+                .block()
+                .body()
+                .withdrawals
+                .as_ref()
+                .map(|w| w.to_vec())
+                .unwrap_or_default(),
+        }
+    }
+
+    fn execution_payload_v3(&self) -> ExecutionPayloadV3 {
+        let header = self.block().header();
+        ExecutionPayloadV3 {
+            blob_gas_used: header.blob_gas_used().unwrap_or_default(),
+            excess_blob_gas: header.excess_blob_gas().unwrap_or_default(),
+            payload_inner: self.execution_payload_v2(),
+        }
+    }
+}
+
 impl<T, N> From<BaseBuiltPayload<N>> for ExecutionPayloadV1
 where
     T: SignedTransaction,
     N: NodePrimitives<Block = Block<T>>,
 {
     fn from(value: BaseBuiltPayload<N>) -> Self {
-        Self::from_block_unchecked(
-            value.block().hash(),
-            &Arc::unwrap_or_clone(value.block).into_block(),
-        )
+        value.execution_payload_v1()
     }
 }
 
@@ -377,15 +426,13 @@ where
     N: NodePrimitives<Block = Block<T>>,
 {
     fn from(value: BaseBuiltPayload<N>) -> Self {
-        let BaseBuiltPayload { block, fees, .. } = value;
+        let execution_payload = if value.block().body().withdrawals.is_some() {
+            ExecutionPayloadFieldV2::V2(value.execution_payload_v2())
+        } else {
+            ExecutionPayloadFieldV2::V1(value.execution_payload_v1())
+        };
 
-        Self {
-            block_value: fees,
-            execution_payload: ExecutionPayloadFieldV2::from_block_unchecked(
-                block.hash(),
-                &Arc::unwrap_or_clone(block).into_block(),
-            ),
-        }
+        Self { block_value: value.fees, execution_payload }
     }
 }
 
@@ -395,16 +442,12 @@ where
     N: NodePrimitives<Block = Block<T>>,
 {
     fn from(value: BaseBuiltPayload<N>) -> Self {
-        let BaseBuiltPayload { block, fees, .. } = value;
-
-        let parent_beacon_block_root = block.parent_beacon_block_root.unwrap_or_default();
+        let parent_beacon_block_root = value.block().parent_beacon_block_root.unwrap_or_default();
+        let execution_payload = value.execution_payload_v3();
 
         Self {
-            execution_payload: ExecutionPayloadV3::from_block_unchecked(
-                block.hash(),
-                &Arc::unwrap_or_clone(block).into_block(),
-            ),
-            block_value: fees,
+            execution_payload,
+            block_value: value.fees,
             // From the engine API spec:
             //
             // > Client software **MAY** use any heuristics to decide whether to set
