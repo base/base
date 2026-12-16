@@ -142,7 +142,7 @@ impl Discv5Driver {
 
         for bn in bootnodes.0.into_iter().chain(BootNodes::from_chain_id(chain_id).0) {
             let res = match bn {
-                BootNode::Enr(enr) => Ok(enr.clone()),
+                BootNode::Enr(enr) => Ok(enr),
                 // libp2p and discv5 use different multiaddr versions but share the wire format.
                 BootNode::Enode(enode) => disc.request_enr(enode.to_vec()).await,
             };
@@ -249,8 +249,8 @@ impl Discv5Driver {
                                     }
                                 }
                                 HandlerRequest::LocalEnr(tx) => {
-                                    let enr = self.disc.local_enr().clone();
-                                    if let Err(e) = tx.send(enr.clone()) {
+                                    let enr = self.disc.local_enr();
+                                    if let Err(e) = tx.send(enr) {
                                         warn!(target: "discovery", error = ?e, "Failed to send local enr");
                                     }
                                 }

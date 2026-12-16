@@ -4,7 +4,6 @@ use alloc::{vec, vec::Vec};
 use core::cmp::Ordering;
 
 use alloy_primitives::bytes;
-use alloy_rlp::Buf;
 
 use crate::SpanBatchError;
 
@@ -26,20 +25,10 @@ impl SpanBatchBits {
 
     /// Decodes a standard span-batch bitlist from a reader.
     /// The bitlist is encoded as big-endian integer, left-padded with zeroes to a multiple of 8
-    /// bits. The encoded bitlist cannot be longer than `bit_length`.
+    /// bits. Like op-node, require the full byte length even when the missing bits would be zero.
     pub fn decode(b: &mut &[u8], bit_length: usize) -> Result<Self, SpanBatchError> {
-        let buffer_len = bit_length / 8 + if !bit_length.is_multiple_of(8) { 1 } else { 0 };
-        let bits = if b.len() < buffer_len {
-            let mut bits = vec![0; buffer_len];
-            bits[..b.len()].copy_from_slice(b);
-            b.advance(b.len());
-            bits
-        } else {
-            let v = b[..buffer_len].to_vec();
-            b.advance(buffer_len);
-            v
-        };
-        let sb_bits = Self(bits);
+        let bits = b.split_off(..bit_length.div_ceil(8)).ok_or(SpanBatchError::BitfieldTooShort)?;
+        let sb_bits = Self(bits.to_vec());
 
         if sb_bits.bit_len() > bit_length {
             return Err(SpanBatchError::BitfieldTooLong);
@@ -197,6 +186,23 @@ mod tests {
             assert_eq!(bits.0.len(), (first_index / 8) + 1);
             assert_eq!(bits.bit_len(), second_index + 1);
         }
+    }
+
+    #[test]
+    fn decode_rejects_truncated_bitlists() {
+        for (mut input, bit_length) in [(&[][..], 1), (&[1][..], 9), (&[0][..], 16)] {
+            assert_eq!(
+                SpanBatchBits::decode(&mut input, bit_length),
+                Err(SpanBatchError::BitfieldTooShort)
+            );
+        }
+    }
+
+    #[test]
+    fn decode_consumes_only_the_declared_bitlist() {
+        let mut input = &[1, 0, 42][..];
+        assert_eq!(SpanBatchBits::decode(&mut input, 9).unwrap().as_ref(), &[1, 0]);
+        assert_eq!(input, &[42]);
     }
 
     #[test]

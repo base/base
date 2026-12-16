@@ -13,7 +13,6 @@ use base_common_rpc_types_engine::{
     BaseExecutionPayloadV4, BasePayloadAttributes, ExecutionData,
 };
 use base_execution_payload_builder::Attributes;
-use derive_more::Constructor;
 use jsonrpsee::proc_macros::rpc;
 use jsonrpsee_core::{RpcResult, server::RpcModule};
 use jsonrpsee_types::{
@@ -255,9 +254,18 @@ pub trait BaseEngineApi<Engine: EngineTypes> {
 
 /// The Engine API implementation that grants the Consensus layer access to data and
 /// functions in the Execution layer that are crucial for the consensus process.
-#[derive(Debug, Constructor)]
+#[derive(Debug)]
 pub struct BaseEngineApi<Provider, EngineT: EngineTypes, Pool, Validator, ChainSpec> {
     inner: EngineApi<Provider, EngineT, Pool, Validator, ChainSpec>,
+}
+
+impl<Provider, EngineT: EngineTypes, Pool, Validator, ChainSpec>
+    BaseEngineApi<Provider, EngineT, Pool, Validator, ChainSpec>
+{
+    /// Creates a new [`BaseEngineApi`].
+    pub const fn new(inner: EngineApi<Provider, EngineT, Pool, Validator, ChainSpec>) -> Self {
+        Self { inner }
+    }
 }
 
 impl<Provider, PayloadT, Pool, Validator, ChainSpec> Clone

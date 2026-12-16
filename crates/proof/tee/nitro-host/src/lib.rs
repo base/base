@@ -20,8 +20,8 @@ pub use proof_generator::{
     DEFAULT_PROOF_GENERATOR_HEARTBEAT_INTERVAL,
     DEFAULT_PROOF_GENERATOR_HEARTBEAT_LOCK_DURATION_SECONDS,
     DEFAULT_PROOF_GENERATOR_MAX_CONSECUTIVE_HEARTBEAT_FAILURES,
-    MIN_PROOF_GENERATOR_HEARTBEAT_INTERVAL, ProofGenerator, ProofGeneratorError,
-    ProofGeneratorHeartbeatConfig, ProofGeneratorRequest,
+    MIN_PROOF_GENERATOR_HEARTBEAT_INTERVAL, NITRO_MAX_DELIVERY_LEASE_RENEWAL, ProofGenerator,
+    ProofGeneratorError, ProofGeneratorHeartbeatConfig, ProofGeneratorRequest,
 };
 
 mod host;

@@ -10,13 +10,15 @@ use tokio::{sync::RwLock, time};
 use tracing::{debug, error, trace, warn};
 
 use crate::{
-    HostConfig, HostProviders, Metrics, SharedKeyValueStore,
+    HostConfig, HostError, HostProviders, Metrics, PAYLOAD_WITNESS_RPC_TIMEOUT,
+    SharedKeyValueStore,
     handler::{
         L1HeaderCache, L1HeaderPrefetcher, PayloadWitnessPrefetcher, handle_hint_with_prefetchers,
     },
 };
 
-/// Cap on `handle_hint` attempts before [`OnlineHostBackend::get_preimage`] gives up; previously
+/// Cap on `handle_hint` attempts before [`OnlineHostBackend::get_preimage`] gives up, or before
+/// [`OnlineHostBackend::route_hint`] falls back from a failed proactive hint; previously
 /// the loop was unbounded and could pin a [`PreimageServer`](crate::PreimageServer) task forever
 /// when an upstream RPC consistently failed.
 const MAX_HINT_ATTEMPTS: u32 = 5;
@@ -91,16 +93,55 @@ impl HintRouter for OnlineHostBackend {
             .map_err(|e| PreimageOracleError::HintParseFailed(e.to_string()))?;
         if self.proactive_hints.contains(&parsed_hint.ty) {
             debug!(target: "host_backend", raw_hint = %hint, "proactive hint received, immediately fetching");
-            handle_hint_with_prefetchers(
-                parsed_hint,
-                &self.cfg,
-                &self.providers,
-                Arc::clone(&self.kv),
-                Some(self.payload_witness_prefetcher.clone()),
-                Some(self.l1_header_prefetcher.clone()),
-            )
-            .await
-            .map_err(|e| PreimageOracleError::Other(e.to_string()))?;
+            // An error here would end the hint router and the proof session, so a fetch that keeps
+            // failing is logged and execution falls back to fine-grained hints.
+            let started = time::Instant::now();
+            let mut backoff = INITIAL_HINT_RETRY_BACKOFF;
+            for attempt in 1..=MAX_HINT_ATTEMPTS {
+                let Err(e) = handle_hint_with_prefetchers(
+                    parsed_hint.clone(),
+                    &self.cfg,
+                    &self.providers,
+                    Arc::clone(&self.kv),
+                    Some(self.payload_witness_prefetcher.clone()),
+                    Some(self.l1_header_prefetcher.clone()),
+                )
+                .await
+                else {
+                    break;
+                };
+
+                // Only RPC failures can succeed on a retry. Other errors, such as malformed hint
+                // data, are bugs and end the session.
+                if !matches!(e, HostError::Transport(_) | HostError::PayloadWitnessTimeout(_)) {
+                    return Err(PreimageOracleError::Other(e.to_string()));
+                }
+
+                // Retries stop once they have used one witness RPC deadline in total, so a wedged
+                // or slowly failing endpoint costs about one deadline per block, not
+                // `MAX_HINT_ATTEMPTS` of them.
+                if started.elapsed() >= PAYLOAD_WITNESS_RPC_TIMEOUT || attempt == MAX_HINT_ATTEMPTS
+                {
+                    warn!(
+                        target: "host_backend",
+                        error = %e,
+                        hint_type = %parsed_hint.ty,
+                        attempt,
+                        "proactive hint fetch failed, falling back to fine-grained hints",
+                    );
+                    break;
+                }
+                warn!(
+                    target: "host_backend",
+                    error = %e,
+                    hint_type = %parsed_hint.ty,
+                    attempt,
+                    max_attempts = MAX_HINT_ATTEMPTS,
+                    "proactive hint fetch failed, retrying",
+                );
+                time::sleep(backoff).await;
+                backoff = (backoff * 2).min(MAX_HINT_RETRY_BACKOFF);
+            }
         } else {
             let mut hint_lock = self.last_hint.write().await;
             hint_lock.replace(parsed_hint);
@@ -203,8 +244,12 @@ mod tests {
     use std::sync::Arc;
 
     use alloy_genesis::ChainConfig;
-    use alloy_provider::RootProvider;
+    use alloy_primitives::{B256, Bytes, keccak256};
+    use alloy_provider::{RootProvider, builder as provider_builder, mock::Asserter};
+    use alloy_rpc_types::debug::ExecutionWitness;
     use base_common_genesis::RollupConfig;
+    use base_common_network::Base;
+    use base_common_rpc_types_engine::BasePayloadAttributes;
     use base_consensus_providers::{OnlineBeaconClient, OnlineBlobProvider};
     use base_proof::{Hint, HintType};
     use base_proof_preimage::{
@@ -306,5 +351,111 @@ mod tests {
             }
             other => panic!("expected Other error after retries, got {other:?}"),
         }
+    }
+
+    fn witness_hint() -> String {
+        let attributes = serde_json::to_vec(&BasePayloadAttributes::default()).unwrap();
+        HintType::L2PayloadWitness
+            .with_data(&[B256::ZERO.as_slice(), attributes.as_slice()])
+            .encode()
+    }
+
+    fn witness_backend(l2: RootProvider<Base>) -> OnlineHostBackend {
+        let mut cfg = test_cfg();
+        cfg.prover.enable_experimental_witness_endpoint = true;
+        let mut providers = test_providers();
+        providers.l2 = l2;
+        OnlineHostBackend::new(cfg, test_kv(), providers)
+            .with_proactive_hint(HintType::L2PayloadWitness)
+    }
+
+    /// A transient `debug_executePayload` failure is retried inside `route_hint`, so the witness
+    /// nodes are in the KV before any preimage is requested.
+    #[tokio::test]
+    async fn retries_failed_proactive_witness_fetch() {
+        let node = Bytes::from_static(b"witness trie node");
+        let asserter = Asserter::new();
+        asserter.push_failure_msg("proof node unavailable");
+        asserter
+            .push_success(&ExecutionWitness { state: vec![node.clone()], ..Default::default() });
+        let backend = witness_backend(provider_builder::<Base>().connect_mocked_client(asserter));
+
+        backend
+            .route_hint(witness_hint())
+            .await
+            .expect("a transient witness failure must not fail the hint");
+
+        let key = PreimageKey::new_keccak256(*keccak256(&node));
+        let preimage = backend.get_preimage(key).await.expect("witness node should be in the KV");
+        assert_eq!(preimage, node.to_vec());
+    }
+
+    /// A witness fetch that keeps failing stops after `MAX_HINT_ATTEMPTS`, acknowledges the hint,
+    /// and leaves nothing behind for later cold lookups to retry.
+    #[tokio::test]
+    async fn falls_back_after_proactive_witness_retries_exhausted() {
+        let asserter = Asserter::new();
+        for _ in 0..MAX_HINT_ATTEMPTS {
+            asserter.push_failure_msg("proof node unavailable");
+        }
+        let node = Bytes::from_static(b"witness trie node");
+        asserter
+            .push_success(&ExecutionWitness { state: vec![node.clone()], ..Default::default() });
+        let backend = witness_backend(provider_builder::<Base>().connect_mocked_client(asserter));
+
+        backend
+            .route_hint(witness_hint())
+            .await
+            .expect("an exhausted witness fetch must not fail the hint");
+
+        let key = PreimageKey::new_keccak256(*keccak256(&node));
+        match backend.get_preimage(key).await {
+            Err(PreimageOracleError::Other(msg)) => {
+                assert!(msg.contains("no hint"), "unexpected error message: {msg}");
+            }
+            other => panic!("expected no witness retry after the budget, got {other:?}"),
+        }
+    }
+
+    /// Malformed witness hint data cannot succeed on a retry, so it fails the hint and the session
+    /// instead of falling back.
+    #[tokio::test]
+    async fn fails_malformed_proactive_witness_hint() {
+        let backend =
+            witness_backend(provider_builder::<Base>().connect_mocked_client(Asserter::new()));
+        let hint = HintType::L2PayloadWitness.with_data(&[&[0u8; 8][..]]).encode();
+
+        let result = backend.route_hint(hint).await;
+        assert!(
+            matches!(result, Err(PreimageOracleError::Other(ref msg)) if msg.contains("Invalid hint data length")),
+            "expected the malformed hint to fail, got {result:?}",
+        );
+    }
+
+    /// A timed-out witness fetch has already used the whole retry budget, so it is not retried: a
+    /// wedged endpoint costs one RPC deadline per block rather than `MAX_HINT_ATTEMPTS` of them.
+    #[tokio::test(start_paused = true)]
+    async fn does_not_retry_timed_out_proactive_witness_fetch() {
+        // Accepts connections and never responds, so every request runs into the deadline.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut connections = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                connections.push(socket);
+            }
+        });
+        let backend = witness_backend(RootProvider::new_http(url.parse().unwrap()));
+
+        let start = time::Instant::now();
+        backend
+            .route_hint(witness_hint())
+            .await
+            .expect("a timed-out witness fetch must not fail the hint");
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= PAYLOAD_WITNESS_RPC_TIMEOUT && elapsed < PAYLOAD_WITNESS_RPC_TIMEOUT * 2,
+            "expected exactly one timed-out attempt, took {elapsed:?}",
+        );
     }
 }

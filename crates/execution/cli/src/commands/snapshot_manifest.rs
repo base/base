@@ -127,7 +127,7 @@ fn infer_snapshot_block_from_db(source_datadir: &std::path::Path) -> Result<u64>
             return Ok(checkpoint.block_number);
         }
     }
-    eyre::bail!("could not infer block from the Finish stage checkpoint")
+    eyre::bail!("could not infer block from the Finish stage checkpoint");
 }
 
 fn infer_snapshot_block_from_headers(source_datadir: &std::path::Path) -> Result<u64> {
@@ -144,7 +144,7 @@ fn infer_blocks_per_file(source_datadir: &std::path::Path) -> Result<u64> {
         let span = end.saturating_sub(start).saturating_add(1);
         if let Some(existing) = inferred {
             if existing != span {
-                eyre::bail!("inconsistent header static-file ranges; pass --blocks-per-file")
+                eyre::bail!("inconsistent header static-file ranges; pass --blocks-per-file");
             }
         } else {
             inferred = Some(span);

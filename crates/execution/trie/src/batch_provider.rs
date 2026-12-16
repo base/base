@@ -7,7 +7,6 @@ use alloy_primitives::{
     keccak256,
     map::{B256Map, HashMap},
 };
-use derive_more::Constructor;
 use reth_primitives_traits::{Account, Bytecode};
 use reth_provider::{
     AccountReader, BlockHashReader, BytecodeReader, HashedPostStateProvider, ProviderError,
@@ -39,11 +38,21 @@ use crate::{
 };
 
 /// State provider that reads through an active [`BaseProofsBatchSession`]'s transaction.
-#[derive(Constructor)]
 pub struct BaseProofsBatchStateProviderRef<'a, S: BaseProofsBatchSession> {
     latest: Box<dyn StateProvider + Send + 'a>,
     session: &'a S,
     block_number: BlockNumber,
+}
+
+impl<'a, S: BaseProofsBatchSession> BaseProofsBatchStateProviderRef<'a, S> {
+    /// Creates a new [`BaseProofsBatchStateProviderRef`].
+    pub const fn new(
+        latest: Box<dyn StateProvider + Send + 'a>,
+        session: &'a S,
+        block_number: BlockNumber,
+    ) -> Self {
+        Self { latest, session, block_number }
+    }
 }
 
 impl<S> Debug for BaseProofsBatchStateProviderRef<'_, S>

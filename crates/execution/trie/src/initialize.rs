@@ -5,7 +5,6 @@ use std::{marker::PhantomData, time::Instant};
 
 use alloy_eips::BlockNumHash;
 use alloy_primitives::B256;
-use derive_more::Constructor;
 use reth_db::{
     DatabaseError,
     cursor::{DbCursorRO, DbDupCursorRO},
@@ -43,11 +42,18 @@ pub enum RethTrieStorageLayout {
 }
 
 /// Initialization job for external storage.
-#[derive(Debug, Constructor)]
+#[derive(Debug)]
 pub struct InitializationJob<Tx: DbTx, S: BaseProofsInitialStateStore> {
     storage: S,
     tx: Tx,
     trie_layout: RethTrieStorageLayout,
+}
+
+impl<Tx: DbTx, S: BaseProofsInitialStateStore> InitializationJob<Tx, S> {
+    /// Creates a new [`InitializationJob`].
+    pub const fn new(storage: S, tx: Tx, trie_layout: RethTrieStorageLayout) -> Self {
+        Self { storage, tx, trie_layout }
+    }
 }
 
 /// Macro to generate simple cursor iterators for tables
@@ -1509,7 +1515,7 @@ mod tests {
 
         fn spend_write(&self) -> BaseProofsStorageResult<()> {
             self.writes_left
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(1))
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(1))
                 .map(drop)
                 .map_err(|_| DatabaseError::Other("simulated crash".to_string()).into())
         }

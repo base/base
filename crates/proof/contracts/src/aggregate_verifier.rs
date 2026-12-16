@@ -769,7 +769,7 @@ impl AggregateVerifierClient for AggregateVerifierContractClient {
             )));
         }
 
-        let roots = raw.chunks_exact(32).map(|chunk| B256::from_slice(chunk)).collect();
+        let roots = raw.as_chunks::<32>().0.iter().map(|chunk| B256::from(*chunk)).collect();
 
         Ok(roots)
     }

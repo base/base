@@ -4,8 +4,8 @@ use std::{collections::HashMap, future::Future, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use base_proof_worker::{
-    ClaimedProofJobHandler, ClaimedProofJobMetadata, ClaimedProofJobMetadataError, ProofSubmitter,
-    ProofSubmitterError, ProofTaskController, WorkerHeartbeat,
+    ClaimLease, ClaimedProofJobHandler, ClaimedProofJobMetadata, ClaimedProofJobMetadataError,
+    ProofSubmitter, ProofSubmitterError, ProofTaskController, WorkerHeartbeat,
 };
 pub use base_proof_worker::{
     DEFAULT_WORKER_HEARTBEAT_INTERVAL as DEFAULT_PROOF_GENERATOR_HEARTBEAT_INTERVAL,
@@ -91,6 +91,7 @@ impl<Client> ProofGenerator<Client> {
         Self {
             provers,
             submitter,
+            // Keeps the default delivery renewal budget: a ZK proof is expensive to generate again.
             tasks: ProofTaskController::new(),
             heartbeat,
             poll_interval: DEFAULT_PROOF_GENERATOR_POLL_INTERVAL,
@@ -155,8 +156,9 @@ where
             "starting zk proof generation"
         );
 
+        let lease = ClaimLease::new(request.lock_expires_at);
         let generated = self
-            .with_heartbeat_while_generating(&request, async {
+            .with_heartbeat_while_generating(&request, &lease, async {
                 let result = self.prove_to_completion(&request).await?;
                 let permit = self.tasks.acquire_submission_permit().await;
                 Ok((result, permit))
@@ -213,7 +215,15 @@ where
             source,
         })?;
 
-        self.tasks.spawn_submission_with_permit(&self.submitter, submit_request, permit).await;
+        self.tasks
+            .spawn_submission_with_permit(
+                &self.submitter,
+                submit_request,
+                self.heartbeat,
+                lease,
+                permit,
+            )
+            .await;
 
         info!(
             session_id = %request.claim.session_id,
@@ -531,17 +541,14 @@ where
     async fn with_heartbeat_while_generating<Output, Generate>(
         &self,
         request: &ProofGeneratorRequest,
+        lease: &ClaimLease,
         generate: Generate,
     ) -> Result<Output, ProofGeneratorError>
     where
         Generate: Future<Output = Result<Output, ZkProverError>>,
     {
-        let heartbeat = WorkerHeartbeat::until_failure(
-            &self.submitter,
-            &request.claim,
-            self.heartbeat,
-            request.lock_expires_at,
-        );
+        let heartbeat =
+            WorkerHeartbeat::until_failure(&self.submitter, &request.claim, self.heartbeat, lease);
         tokio::pin!(generate);
         tokio::pin!(heartbeat);
 
