@@ -8,7 +8,9 @@
 
 use alloy_consensus::{TxEip1559, transaction::Recovered};
 use alloy_primitives::{Address, Bytes, TxKind, U256};
-use base_common_consensus::{BaseReceipt, Predeploys, TxDeposit};
+use base_common_consensus::{
+    BaseReceipt, Predeploys, TxBase, TxBaseConstants, TxBaseSigned, TxDeposit,
+};
 use base_common_evm2::{
     BaseBlockExecutionCtx, BaseBlockExecutor, BaseEvmExt, BaseEvmTypes, BaseSpecId, BaseTxEnvelope,
 };
@@ -306,8 +308,6 @@ fn azul_exempts_deposits_from_the_per_tx_gas_cap() {
 
 #[test]
 fn base_tx_block_gas_reservation_includes_payer_auth() {
-    use base_common_consensus::{TxBase, TxBaseConstants, TxBaseSigned};
-
     // A payer auth blob (`K1 authenticator || data`) so the payer-auth reservation is non-zero.
     let mut payer_auth = TxBaseConstants::K1_AUTHENTICATOR.to_vec();
     payer_auth.extend_from_slice(&[0xab; 65]);
@@ -331,8 +331,6 @@ fn base_tx_block_gas_reservation_includes_payer_auth() {
 
 #[test]
 fn rejects_base_tx_before_execution() {
-    use base_common_consensus::{TxBase, TxBaseConstants, TxBaseSigned};
-
     let signed = TxBaseSigned::new(
         TxBase { gas_limit: 100_000, sender: Some(SENDER), ..Default::default() },
         Bytes::from(TxBaseConstants::K1_AUTHENTICATOR.to_vec()),
