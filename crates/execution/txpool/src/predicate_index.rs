@@ -177,6 +177,13 @@ impl<T> ParkedPredicateIndex<T> {
         self.blockers.reserve(additional);
     }
 
+    /// Drops all parked transactions and wake registrations, retaining the tables for reuse.
+    pub fn clear(&mut self) {
+        self.transactions.clear();
+        self.blockers.clear();
+        self.storage_slots.clear();
+    }
+
     /// Adds a parked transaction under its currently unsatisfied predicate.
     pub fn park(&mut self, transaction_hash: TxHash, transaction: T, predicate: ValidityPredicate) {
         self.remove(transaction_hash);
@@ -1226,6 +1233,26 @@ mod tests {
             index.affected_by_state(&changed_storage(address, 0x10a, 0x20b)).affected_transactions,
             vec![not_equal]
         );
+    }
+
+    #[test]
+    fn clear_retains_reservations_without_stale_wakes() {
+        let address = Address::with_last_byte(1);
+        let predicate = storage(address, U256::MAX, ValidityOperator::Equal, 1);
+        let mut index = ParkedPredicateIndex::new(1);
+        index.reserve(128);
+        index.park(B256::ZERO, (), predicate.clone());
+        index.clear();
+
+        assert!(index.is_empty());
+        assert!(index.transactions.capacity() >= 128);
+        assert!(index.blockers.capacity() >= 128);
+        let state = changed_storage(address, 0, 1);
+        assert_eq!(index.affected_by_state(&state), StateChangeEffects::default());
+
+        let next = B256::with_last_byte(1);
+        index.park(next, (), predicate);
+        assert_eq!(index.affected_by_state(&state).affected_transactions, vec![next]);
     }
 
     #[test]

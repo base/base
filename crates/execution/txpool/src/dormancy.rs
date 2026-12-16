@@ -196,7 +196,7 @@ impl Dormancy {
 
     /// Empties the index, returning where each transaction was dormant.
     pub(crate) fn take_slots(&mut self) -> Vec<DormantSlot> {
-        self.index = ParkedPredicateIndex::default();
+        self.index.clear();
         self.block_releases.clear();
         self.lanes.clear();
         self.entries.drain().map(|(_, (slot, _))| slot).collect()
