@@ -10,7 +10,10 @@ base_metrics::define_metrics! {
     #[describe("Total number of factory game indices evaluated during scanning")]
     games_scanned_total: counter,
 
-    #[describe("Latest factory index scanned by the game scanner")]
+    #[describe(
+        "Latest factory index scanned by the game scanner; absent until the first scan completes"
+    )]
+    #[no_zero]
     scan_head: gauge,
 
     #[describe("Total number of games found to be invalid during validation")]
@@ -212,6 +215,43 @@ mod tests {
                         && *value == DebugValue::Gauge(0.0.into())
                 }),
                 "an observed zero balance must be published"
+            );
+        });
+    }
+
+    #[test]
+    fn scan_head_is_absent_until_observed_including_zero() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        metrics::with_local_recorder(&recorder, || {
+            ChallengerMetrics::init();
+            assert!(
+                !snapshotter
+                    .snapshot()
+                    .into_vec()
+                    .iter()
+                    .any(|(key, _, _, _)| key.key().name() == "base_challenger.scan_head"),
+                "scan_head must be absent before the first scan completes"
+            );
+
+            ChallengerMetrics::scan_head().set(0.0);
+            assert!(
+                snapshotter.snapshot().into_vec().iter().any(|(key, _, _, value)| {
+                    key.kind() == MetricKind::Gauge
+                        && key.key().name() == "base_challenger.scan_head"
+                        && *value == DebugValue::Gauge(0.0.into())
+                }),
+                "an observed zero scan_head must be published"
+            );
+
+            ChallengerMetrics::scan_head().set(42.0);
+            assert!(
+                snapshotter.snapshot().into_vec().iter().any(|(key, _, _, value)| {
+                    key.kind() == MetricKind::Gauge
+                        && key.key().name() == "base_challenger.scan_head"
+                        && *value == DebugValue::Gauge(42.0.into())
+                }),
+                "an observed non-zero scan_head must be published"
             );
         });
     }
