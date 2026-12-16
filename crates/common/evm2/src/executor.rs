@@ -6,6 +6,7 @@ use alloy_primitives::{Address, B256, Bytes};
 use base_common_consensus::{BASE_TX_TYPE_ID, BaseReceipt, DepositReceipt, TxBaseReceipt};
 use base_common_flz::flz_compress_len;
 use base_common_genesis::BaseFeature;
+use base_execution_base_tx::TxBaseError;
 use evm2::{
     BlockStateAccumulator, Evm, EvmFeatures, PendingState, SpecId, TxResultWithState,
     evm::{BEACON_ROOTS_ADDRESS, HISTORY_STORAGE_ADDRESS, SystemTx},
@@ -363,6 +364,13 @@ impl<'a, S: BaseBlockState> BaseBlockExecutor<'a, S> {
         tx: &Recovered<BaseTxEnvelope>,
         da_fallback: impl FnOnce() -> Vec<u8>,
     ) -> HandlerResult<BaseExecutedTx> {
+        // A block includes what it executes, so it must never run an unverified read-only
+        // Base transaction simulation, which skips signature checks and fee settlement.
+        if tx.as_base_tx().is_some_and(|tx| tx.simulation.is_some()) {
+            return Err(HandlerError::external(TxBaseError::invalid(
+                "Base transaction simulation in block execution",
+            )));
+        }
         let mut da_fallback = Some(da_fallback);
         let priced;
         let tx = match tx.inner() {

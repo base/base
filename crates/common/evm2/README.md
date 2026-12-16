@@ -60,7 +60,8 @@ transaction registry and static handler hooks. This crate defines that family fo
   intrinsic gas is priced from the signed transaction.
 - **Base transaction simulation** for RPC: an envelope built with `BaseTxEnvelope::base_tx_simulation`
   runs the calls from the recovered signer without verifying signatures, touching the nonce, or
-  settling fees, and rolls all state back while keeping the logs.
+  settling fees, and rolls all state back while keeping the logs. The block executor rejects it,
+  so a simulation is never included.
   [`TxBaseSimulationMode::Call`] reports one run's metered gas (`eth_call`);
   [`TxBaseSimulationMode::Estimate`] reports the smallest gas limit at which the calls succeed
   (`eth_estimateGas`). Execute it with `Evm::call_tx`.

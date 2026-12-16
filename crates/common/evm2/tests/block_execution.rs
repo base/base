@@ -7,13 +7,14 @@
 //! the block-executor additions: receipt building, cumulative gas, and block-state commit.
 
 use alloy_consensus::{TxEip1559, transaction::Recovered};
+use alloy_eips::Encodable2718;
 use alloy_primitives::{Address, Bytes, TxKind, U256};
 use base_common_consensus::{
     BaseReceipt, Predeploys, TxBase, TxBaseConstants, TxBaseSigned, TxDeposit,
 };
 use base_common_evm2::{
     BaseBlockExecutionCtx, BaseBlockExecutor, BaseEvmExt, BaseEvmTypes, BaseSpecId, BaseTxEnvelope,
-    L1Block,
+    L1Block, TxBaseSimulation, TxBaseSimulationMode,
 };
 use base_common_genesis::BaseUpgrade;
 use base_common_l1_fees::L1FeeParams;
@@ -356,7 +357,6 @@ fn base_tx_block_gas_reservation_includes_payer_auth() {
 
 /// The execution envelope of `signed`, carrying its EIP-2718 encoding.
 fn base_tx_envelope(signed: TxBaseSigned) -> BaseTxEnvelope {
-    use alloy_eips::Encodable2718;
     let encoded = base_common_consensus::BaseTxEnvelope::Base(signed.clone()).encoded_2718();
     BaseTxEnvelope::base_tx(signed, encoded.into())
 }
@@ -374,6 +374,30 @@ fn rejects_base_tx_transaction_before_everest() {
         .execute_transaction(&Recovered::new_unchecked(base_tx_envelope(signed), SENDER))
         .expect_err("Base transactions are not active before Everest");
     assert!(format!("{err}").contains("not active before Everest"), "got: {err}");
+    assert!(executor.receipts().is_empty(), "a rejected transaction has no receipt");
+}
+
+/// A read-only simulation skips signature checks and fee settlement, so a block never executes
+/// one, even where Base transactions are active.
+#[test]
+fn rejects_base_tx_simulation_in_block() {
+    let signed = TxBaseSigned::new(
+        TxBase { gas_limit: 100_000, ..Default::default() },
+        Bytes::new(),
+        Bytes::new(),
+    );
+    let encoded = base_common_consensus::BaseTxEnvelope::Base(signed.clone()).encoded_2718();
+    let simulation = BaseTxEnvelope::base_tx_simulation(
+        signed,
+        encoded.into(),
+        TxBaseSimulation { mode: TxBaseSimulationMode::Call, unsigned_open_payer: None },
+    );
+    let mut executor =
+        executor_with_block_gas_limit(BaseSpecId::new(BaseUpgrade::Everest), 30_000_000);
+    let err = executor
+        .execute_transaction(&Recovered::new_unchecked(simulation, SENDER))
+        .expect_err("a block must not execute a Base transaction simulation");
+    assert!(format!("{err}").contains("simulation in block execution"), "got: {err}");
     assert!(executor.receipts().is_empty(), "a rejected transaction has no receipt");
 }
 

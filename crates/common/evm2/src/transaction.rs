@@ -77,9 +77,10 @@ impl BaseTxEnvelope {
 
     /// Builds the execution envelope of a signed Base transaction from its EIP-2718 encoding.
     ///
-    /// Empty `encoded` bytes price a standard transaction's L1 data and operator fees as zero:
-    /// Reth's `eth_simulateV1` executes its calls with an empty encoding for exactly that effect,
-    /// as the revm reference does.
+    /// Empty `encoded` bytes price a non-deposit transaction's L1 data and operator fees as zero.
+    /// Reth's `eth_simulateV1` executes its calls with an empty encoding; with fee charging on,
+    /// the block executor then prices them from its `da_fallback` bytes, as the revm reference
+    /// does.
     pub fn from_signed(tx: BaseTransactionSigned, encoded: Bytes) -> Self {
         let standard = |tx: EthereumTxEnvelope<_>| Self::Standard {
             tx: TxEnvelope::from(tx),

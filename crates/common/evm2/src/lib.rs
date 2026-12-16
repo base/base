@@ -32,7 +32,7 @@ pub use executor::{
 };
 
 mod base_tx;
-pub use base_tx::{TxBaseHandler, TxBasePrepared, TxBaseSettlement};
+pub use base_tx::{Evm2CallHost, TxBaseHandler, TxBasePrepared, TxBaseSettlement};
 
 mod registry;
 

@@ -89,7 +89,6 @@ impl TxBaseHandler {
             return Err(Self::reject(TxBasePipeline::not_active_error()));
         }
         host.ext_mut().tx_origin = signer;
-        let now = TxBasePipeline::block_timestamp(host.block().timestamp).map_err(Self::reject)?;
         let mut block = TxBaseBlockContext {
             chain_id: host.version().chain_id,
             now_ms: 0,
@@ -120,6 +119,8 @@ impl TxBaseHandler {
         }
 
         TxBasePipeline::check_chain_id(tx.signed.tx(), block.chain_id).map_err(Self::reject)?;
+        // Checked only on the verified path, as in revm: a simulation never reads the time.
+        let now = TxBasePipeline::block_timestamp(host.block().timestamp).map_err(Self::reject)?;
         // `eth_call`, `eth_estimateGas` and unvalidated `eth_simulateV1` disable fee charging:
         // nothing is pre-charged or settled and the payer's balance is not checked.
         block.fee_charge = host.feature(EvmFeatures::FEE_CHARGE);
@@ -354,8 +355,10 @@ impl TxBaseHandler {
 }
 
 /// The EVM2 state and frames as the [`TxBaseCallHost`] of [`TxBaseCalls::execute`].
-struct Evm2CallHost<'h, 'a> {
-    host: &'h mut Evm<'a, BaseEvmTypes>,
+#[derive(Debug)]
+pub struct Evm2CallHost<'h, 'a> {
+    /// The EVM the calls run on.
+    pub host: &'h mut Evm<'a, BaseEvmTypes>,
 }
 
 impl Evm2CallHost<'_, '_> {
@@ -475,12 +478,13 @@ impl TxBaseCallHost for Evm2CallHost<'_, '_> {
             ..MessageExt::default()
         };
         // The executed frame's gas is settled: a halt has consumed all of it, and a failed frame's
-        // refund is dropped.
+        // refund is dropped. A frame that failed before running (insufficient value, call depth)
+        // is a revert that returns its gas, as revm classifies it.
         let result = Host::execute_message(self.host, &mut message)?;
         Ok(TxBaseCallFrame {
             status: if result.stop.is_success() {
                 TxBaseCallStatus::Success
-            } else if result.stop.is_revert() {
+            } else if result.stop.is_frame_revert() {
                 TxBaseCallStatus::Revert
             } else {
                 TxBaseCallStatus::Halt
