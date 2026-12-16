@@ -11,16 +11,35 @@
 /// canonical address and rejects moving it. Build every Base native precompile through this
 /// macro, and do not use `Custom` for a precompile that can be relocated.
 macro_rules! base_precompile {
-    ($id:expr, storage_features: $storage_features:expr, |$ctx:ident, $calldata:ident| $impl:expr $(,)?) => {{
+    ($id:expr, storage_features: $storage_features:expr, |$ctx:ident, $calldata:ident| $impl:expr $(,)?) => {
+        $crate::macros::base_precompile!(
+            $id,
+            storage_features: $storage_features,
+            min_gas: 0,
+            |$ctx, $calldata| $impl
+        )
+    };
+    // `min_gas:` is the base cost every call pays, including a rejected DELEGATECALL or CALLCODE.
+    // A call carrying less halts out of gas before any storage-provider setup, so a call that
+    // cannot pay costs the node only the lookup.
+    ($id:expr, storage_features: $storage_features:expr, min_gas: $min_gas:expr, |$ctx:ident, $calldata:ident| $impl:expr $(,)?) => {{
         ::alloy_evm::precompiles::DynPrecompile::new_stateful(
             ::revm::precompile::PrecompileId::Custom($id.into()),
             move |input| {
+                let min_gas: u64 = $min_gas;
+                if input.gas < min_gas {
+                    return ::base_precompile_storage::IntoEnginePrecompileResult::into_revm(
+                        ::base_precompile_storage::BasePrecompileError::OutOfGas
+                            .into_precompile_result(0, 0),
+                    );
+                }
+
                 if !input.is_direct_call() {
                     return ::base_precompile_storage::IntoEnginePrecompileResult::into_revm(
                         ::base_precompile_storage::BasePrecompileError::revert(
                             ::base_precompile_storage::DelegateCallNotAllowed {},
                         )
-                        .into_precompile_result(0, 0),
+                        .into_precompile_result(min_gas, 0),
                     );
                 }
 

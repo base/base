@@ -48,6 +48,11 @@ impl<S: StablecoinAccounting, A: PolicyAccounting> B20StablecoinToken<S, A> {
             observer.clone(),
             PrecompileMetricLabels::b20_stablecoin_call(calldata),
         );
+        // Charge the per-call base cost before any other work, so from Everest every call that
+        // reaches the recorder pays it, including calls that revert on attached value.
+        if let Err(error) = recorder.deduct_call_base_gas(ctx, upgrade) {
+            return recorder.record_base_error_result(ctx, error);
+        }
         if !ctx.call_value().is_zero() {
             return recorder
                 .record_base_error_result(ctx, BasePrecompileError::revert(IB20::NonPayable {}));
@@ -353,7 +358,8 @@ mod tests {
 
     use crate::{
         B20StablecoinToken, FakePolicyAccounting, IB20, InMemoryTokenAccounting,
-        NoopPrecompileCallObserver, PolicyVersion, StablecoinVersion, TestStablecoinToken,
+        NoopPrecompileCallObserver, PRECOMPILE_CALL_BASE_GAS, PolicyVersion, StablecoinVersion,
+        TestStablecoinToken,
     };
 
     const TOKEN: Address = Address::repeat_byte(0x01);
@@ -416,5 +422,31 @@ mod tests {
 
         assert!(out.is_revert());
         assert_eq!(out.bytes, Bytes::from(IB20::NonPayable {}.abi_encode()));
+    }
+
+    /// From Everest the per-call base cost is charged before the value check, so a call that
+    /// reverts `NonPayable` still pays it; earlier forks charge nothing.
+    #[test]
+    fn nonpayable_revert_charges_call_base_gas_from_everest() {
+        let calldata = IB20::balanceOfCall { account: Address::ZERO }.abi_encode();
+        let gas_charged_at = |upgrade| {
+            let mut storage = HashMapStorageProvider::new(1);
+            storage.set_call_value(U256::from(1u64));
+            let before = storage.gas_deducted();
+            let out = StorageCtx::enter(&mut storage, |ctx| {
+                make_token().dispatch_with_observer(
+                    ctx,
+                    &calldata,
+                    upgrade,
+                    NoopPrecompileCallObserver,
+                )
+            })
+            .expect("dispatch must not fatally error");
+            assert_eq!(out.bytes, Bytes::from(IB20::NonPayable {}.abi_encode()));
+            storage.gas_deducted() - before
+        };
+
+        assert_eq!(gas_charged_at(BaseUpgrade::Denim), 0);
+        assert_eq!(gas_charged_at(BaseUpgrade::Everest), PRECOMPILE_CALL_BASE_GAS);
     }
 }

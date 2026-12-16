@@ -7,7 +7,8 @@ use base_precompile_storage::BasePrecompileError;
 
 use crate::{
     B20StablecoinStorage, B20StablecoinToken, PolicyRegistryStorage, PolicyVersions,
-    PrecompileCallObserver, UpgradeGatedStorageFeatures, macros::base_precompile,
+    PrecompileCallObserver, PrecompileCallRecorder, UpgradeGatedStorageFeatures,
+    macros::base_precompile,
 };
 
 /// Entry point for the stablecoin B-20 variant.
@@ -28,9 +29,11 @@ impl B20StablecoinPrecompile {
         O: PrecompileCallObserver,
     {
         let storage_features = UpgradeGatedStorageFeatures::from_upgrade(upgrade);
+        let min_gas = PrecompileCallRecorder::<O>::call_base_gas(upgrade);
         base_precompile!(
             "B20StablecoinToken",
             storage_features: storage_features,
+            min_gas: min_gas,
             |ctx, calldata| {
             let observer = observer.clone();
             let Some(version) = PolicyVersions::from_base_upgrade(upgrade) else {

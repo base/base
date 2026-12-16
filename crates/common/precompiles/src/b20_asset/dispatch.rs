@@ -50,6 +50,11 @@ impl<S: AssetAccounting, A: PolicyAccounting> B20AssetToken<S, A> {
             observer.clone(),
             PrecompileMetricLabels::b20_asset_call(calldata),
         );
+        // Charge the per-call base cost before any other work, so from Everest every call that
+        // reaches the recorder pays it, including calls that revert on attached value.
+        if let Err(error) = recorder.deduct_call_base_gas(ctx, upgrade) {
+            return recorder.record_base_error_result(ctx, error);
+        }
         if !ctx.call_value().is_zero() {
             return recorder
                 .record_base_error_result(ctx, BasePrecompileError::revert(IB20::NonPayable {}));
@@ -625,8 +630,8 @@ mod tests {
         ActivationAdminConfig, ActivationFeature, ActivationRegistryStorage, AssetAccounting,
         AssetV1, AssetVersion, B20AssetStorage, B20AssetToken, B20TokenRole, CALLDATA_WORD_GAS,
         FakePolicyAccounting, IB20, IB20Asset, InMemoryTokenAccounting, NoopPrecompileCallObserver,
-        PolicyVersion, PrecompileCallMetric, PrecompileCallObserver, PrecompileCallOutcome,
-        PrecompileCallStatus, PrecompileErrorKind, Token, TokenAccounting,
+        PRECOMPILE_CALL_BASE_GAS, PolicyVersion, PrecompileCallMetric, PrecompileCallObserver,
+        PrecompileCallOutcome, PrecompileCallStatus, PrecompileErrorKind, Token, TokenAccounting,
         UpgradeGatedStorageFeatures,
     };
 
@@ -1342,7 +1347,7 @@ mod tests {
     }
 
     /// From Everest every internal call pays calldata gas, so each reference to a shared payload
-    /// pays for that payload again.
+    /// pays for that payload again. Only the outer call pays the per-call base cost.
     #[test]
     fn everest_announce_charges_calldata_gas_for_each_internal_call() {
         let references = 8;
@@ -1352,7 +1357,7 @@ mod tests {
         assert_eq!(
             announce_gas(BaseUpgrade::Everest, &calldata)
                 - announce_gas(BaseUpgrade::Denim, &calldata),
-            references as u64 * calldata_gas(&internal_call),
+            PRECOMPILE_CALL_BASE_GAS + references as u64 * calldata_gas(&internal_call),
         );
     }
 
@@ -1375,5 +1380,57 @@ mod tests {
                 - announce_gas(BaseUpgrade::Everest, &aliased),
             calldata_gas(&separate) - calldata_gas(&aliased),
         );
+    }
+
+    /// Everest adds the fixed per-call base cost on top of calldata gas; earlier forks do not.
+    #[test]
+    fn dispatch_charges_call_base_gas_from_everest() {
+        let calldata = IB20::balanceOfCall { account: ALICE }.abi_encode();
+        let gas_charged_at = |upgrade| {
+            let mut storage = storage_with_caller(ALICE);
+            let before = storage.gas_deducted();
+            let output = StorageCtx::enter(&mut storage, |ctx| {
+                make_token().dispatch_with_observer(
+                    ctx,
+                    &calldata,
+                    upgrade,
+                    NoopPrecompileCallObserver,
+                )
+            })
+            .expect("dispatch should not fatally error");
+            assert!(output.is_success());
+            storage.gas_deducted() - before
+        };
+
+        assert_eq!(
+            gas_charged_at(BaseUpgrade::Everest) - gas_charged_at(BaseUpgrade::Denim),
+            PRECOMPILE_CALL_BASE_GAS
+        );
+    }
+
+    /// From Everest the per-call base cost is charged before the value check, so a call that
+    /// reverts `NonPayable` still pays it; earlier forks charge nothing.
+    #[test]
+    fn nonpayable_revert_charges_call_base_gas_from_everest() {
+        let calldata = IB20::balanceOfCall { account: ALICE }.abi_encode();
+        let gas_charged_at = |upgrade| {
+            let mut storage = storage_with_caller(ALICE);
+            storage.set_call_value(U256::from(1u64));
+            let before = storage.gas_deducted();
+            let out = StorageCtx::enter(&mut storage, |ctx| {
+                make_token().dispatch_with_observer(
+                    ctx,
+                    &calldata,
+                    upgrade,
+                    NoopPrecompileCallObserver,
+                )
+            })
+            .expect("dispatch must not fatally error");
+            assert_eq!(out.bytes, Bytes::from(IB20::NonPayable {}.abi_encode()));
+            storage.gas_deducted() - before
+        };
+
+        assert_eq!(gas_charged_at(BaseUpgrade::Denim), 0);
+        assert_eq!(gas_charged_at(BaseUpgrade::Everest), PRECOMPILE_CALL_BASE_GAS);
     }
 }

@@ -230,6 +230,10 @@ features! {
         /// Charge calldata gas for each nested payload B20 decodes again: internal calls routed by
         /// `announce` and `createB20`, and the strings `createB20` copies out of its `params`.
         ChargeB20DecodedCalldata,
+        /// Charge a fixed base cost at the start of every call into a Base native precompile that
+        /// dispatches through the call recorder: B20 tokens, the B20 factory, and the policy and
+        /// activation registries.
+        PrecompileCallBaseGas,
     },
 }
 

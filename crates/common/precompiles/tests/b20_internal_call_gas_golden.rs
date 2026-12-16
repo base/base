@@ -3,8 +3,8 @@
 //!
 //! Every case is driven through the real `dispatch` entry over `HashMapStorageProvider` and pins
 //! the gas deducted by that one call. The provider does not meter storage access, so the pinned
-//! amount is what the dispatchers charge themselves: calldata gas, plus the deployment cost of a
-//! created token's marker bytecode.
+//! amount is what the dispatchers charge themselves: calldata gas, the deployment cost of a
+//! created token's marker bytecode, and from Everest the fixed per-call base cost.
 //!
 //! Beryl, Cobalt and Denim are live and charge only the outer calldata, however many internal
 //! calls it carries or how its offsets alias. From Everest each internal call, and each `createB20`
@@ -414,34 +414,38 @@ fn golden_internal_call_gas_is_frozen_before_everest() {
 }
 
 /// From Everest each internal call and init call also pays calldata gas for its own bytes, at 6
-/// gas per 32-byte word, and so does each `createB20` `params` string. `announce` calls that carry
-/// no internal calls, and `batchMint`, whose arrays hold static elements and route nothing, cost
-/// what they cost before Everest. Later forks inherit the charge.
+/// gas per 32-byte word, and so does each `createB20` `params` string. Every call also pays the
+/// fixed per-call base cost once, for the outer call only. `announce` calls that carry no internal
+/// calls, and `batchMint`, whose arrays hold static elements and route nothing, cost what they cost
+/// before Everest plus that base cost. Later forks inherit both charges.
 #[test]
 fn golden_internal_call_gas_from_everest() {
     let expected: &[(&str, u64)] = &[
-        ("announce_no_internal_calls", 60),
-        // 84 + 12 for one 36-byte call.
-        ("announce_one_internal_call", 96),
-        // 144 + 12 + 18 + 18 for one 36-byte and two 68-byte calls.
-        ("announce_three_internal_calls", 192),
-        // 180 + 8 * 66: every reference pays for the 324-byte payload it aliases.
-        ("announce_aliased_internal_calls", 708),
-        // 180 + 8 * 66: the same shape with `isAnnouncementIdUsed(string)` as the shared call.
-        ("announce_aliased_id_lookups", 708),
-        ("batch_mint_static_arrays", 54),
+        // Every amount below includes the 400 gas per-call base cost.
+        // 60 + 400.
+        ("announce_no_internal_calls", 460),
+        // 84 + 400 + 12 for one 36-byte call.
+        ("announce_one_internal_call", 496),
+        // 144 + 400 + 12 + 18 + 18 for one 36-byte and two 68-byte calls.
+        ("announce_three_internal_calls", 592),
+        // 180 + 400 + 8 * 66: every reference pays for the 324-byte payload it aliases.
+        ("announce_aliased_internal_calls", 1_108),
+        // 180 + 400 + 8 * 66: the same shape, with `isAnnouncementIdUsed(string)` shared.
+        ("announce_aliased_id_lookups", 1_108),
+        // 54 + 400.
+        ("batch_mint_static_arrays", 454),
         // Every `createB20` below also pays for its `params` strings: + 12 for the asset's two
         // one-word strings, + 18 for the stablecoin's three.
-        // 32,338 + 12.
-        ("create_asset_no_init_calls", 32_350),
-        // 32,368 + 12 + 18 for one 68-byte call.
-        ("create_asset_one_init_call", 32_398),
-        // 32,380 + 18 + 18 for one 68-byte call.
-        ("create_stablecoin_one_init_call", 32_416),
-        // 32,458 + 12 + 8 * 66: every reference pays for the 324-byte payload it aliases.
-        ("create_asset_aliased_init_calls", 32_998),
-        // 32,458 + 12 + 108 for the 548-byte `announce`, + 12 + 12 for its two 36-byte calls.
-        ("create_asset_nested_announce_init_call", 32_602),
+        // 32,338 + 400 + 12.
+        ("create_asset_no_init_calls", 32_750),
+        // 32,368 + 400 + 12 + 18 for one 68-byte call.
+        ("create_asset_one_init_call", 32_798),
+        // 32,380 + 400 + 18 + 18 for one 68-byte call.
+        ("create_stablecoin_one_init_call", 32_816),
+        // 32,458 + 400 + 12 + 8 * 66: every reference pays for the 324-byte payload it aliases.
+        ("create_asset_aliased_init_calls", 33_398),
+        // 32,458 + 400 + 12 + 108 for the 548-byte `announce`, + 12 + 12 for its two 36-byte calls.
+        ("create_asset_nested_announce_init_call", 33_002),
     ];
 
     for upgrade in [BaseUpgrade::Everest, BaseUpgrade::Zenith] {

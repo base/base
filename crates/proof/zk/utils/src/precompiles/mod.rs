@@ -191,7 +191,7 @@ mod tests {
         ActivationFeature, ActivationRegistryStorage, B20AssetStorage, B20FactoryStorage,
         B20Variant, CALLDATA_WORD_GAS, IActivationRegistry, IB20, IB20Asset, IB20Factory,
         INonceManager, IPolicyRegistry, ITransactionContext, NonceManagerStorage,
-        PolicyRegistryStorage, TxContextStorage,
+        PRECOMPILE_CALL_BASE_GAS, PolicyRegistryStorage, TxContextStorage,
     };
     use revm::{
         Context,
@@ -522,7 +522,8 @@ mod tests {
                 // One affordable warm read, on a token absent from both fixture databases.
                 let (unloaded, _) = B20Variant::Asset.compute_address(admin, B256::ZERO);
                 let data = IB20Factory::isB20InitializedCall { token: unloaded }.abi_encode();
-                let gas = CALLDATA_WORD_GAS * (data.len() as u64).div_ceil(32)
+                let gas = PRECOMPILE_CALL_BASE_GAS
+                    + CALLDATA_WORD_GAS * (data.len() as u64).div_ceil(32)
                     + GasParams::default().warm_storage_read_cost();
                 let mut call = create_call_inputs(B20FactoryStorage::ADDRESS, data.into(), gas);
                 call.target_address = B20FactoryStorage::ADDRESS;

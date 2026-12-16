@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use alloy_primitives::Bytes;
 use alloy_sol_types::{SolCall, SolError};
+use base_common_genesis::{BaseFeature, BaseUpgrade};
 use base_precompile_storage::{
     BasePrecompileError, PrecompileError, PrecompileOutput, PrecompileResult, Result, StorageCtx,
 };
@@ -576,6 +577,16 @@ impl PrecompileCallTimer {
     }
 }
 
+/// Fixed cost charged at the start of every call into a Base native precompile that dispatches
+/// through [`PrecompileCallRecorder`] once [`BaseFeature::PrecompileCallBaseGas`] is active.
+///
+/// Covers the per-call host work (precompile lookup, storage-provider setup, call recording)
+/// that the selector-specific charges do not, so native precompile calls, including empty or
+/// unknown-selector calls, cost the node about as much CPU per unit of gas as equivalent EVM
+/// contracts.
+/// Part of the receipts/gas-used commitment: must be identical across all Base execution clients.
+pub const PRECOMPILE_CALL_BASE_GAS: u64 = 400;
+
 /// Per-call recorder for native precompile observations.
 #[derive(Debug)]
 pub struct PrecompileCallRecorder<O> {
@@ -604,6 +615,21 @@ where
     /// Returns the current call metadata.
     pub const fn call(&self) -> &PrecompileCallMetric {
         &self.call
+    }
+
+    /// Returns the fixed per-call base cost charged at `upgrade`: zero before
+    /// [`BaseFeature::PrecompileCallBaseGas`] activates.
+    pub const fn call_base_gas(upgrade: BaseUpgrade) -> u64 {
+        if upgrade.is_feature_enabled(BaseFeature::PrecompileCallBaseGas) {
+            PRECOMPILE_CALL_BASE_GAS
+        } else {
+            0
+        }
+    }
+
+    /// Deducts the fixed per-call base cost active at `upgrade`.
+    pub fn deduct_call_base_gas(&self, ctx: StorageCtx<'_>, upgrade: BaseUpgrade) -> Result<()> {
+        ctx.deduct_gas(Self::call_base_gas(upgrade))
     }
 
     /// Records a Base precompile error before it is converted to a [`PrecompileResult`].

@@ -5,7 +5,8 @@ use base_common_genesis::BaseUpgrade;
 
 use crate::{
     ActivationAdminConfig, ActivationRegistryStorage, NoopPrecompileCallObserver,
-    PrecompileCallObserver, UpgradeGatedStorageFeatures, macros::base_precompile,
+    PrecompileCallObserver, PrecompileCallRecorder, UpgradeGatedStorageFeatures,
+    macros::base_precompile,
 };
 
 /// Entry point for the activation registry precompile.
@@ -47,9 +48,11 @@ impl ActivationRegistry {
         O: PrecompileCallObserver,
     {
         let storage_features = UpgradeGatedStorageFeatures::from_upgrade(upgrade);
+        let min_gas = PrecompileCallRecorder::<O>::call_base_gas(upgrade);
         base_precompile!(
             "ActivationRegistry",
             storage_features: storage_features,
+            min_gas: min_gas,
             |ctx, calldata| {
             let observer = observer.clone();
             ActivationRegistryStorage::new(ctx).dispatch_with_observer(

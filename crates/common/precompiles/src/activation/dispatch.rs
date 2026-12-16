@@ -47,6 +47,11 @@ impl ActivationRegistryStorage<'_> {
             observer,
             PrecompileMetricLabels::activation_call(calldata),
         );
+        // Charge the per-call base cost before any other work, so from Everest every call that
+        // reaches the recorder pays it, including calls that revert on attached value.
+        if let Err(error) = recorder.deduct_call_base_gas(ctx, upgrade) {
+            return recorder.record_base_error_result(ctx, error);
+        }
         // Activation-registry selectors are all nonpayable; reject attached ETH from Cobalt
         // onward. Pre-Cobalt (Beryl) preserves the historical accept-and-strand behavior so
         // replay of live-installed activation calls remains byte-identical.
@@ -110,7 +115,10 @@ mod tests {
     use base_common_genesis::BaseUpgrade;
     use base_precompile_storage::{HashMapStorageProvider, StorageCtx};
 
-    use crate::{ActivationAdminConfig, ActivationRegistryStorage, IActivationRegistry};
+    use crate::{
+        ActivationAdminConfig, ActivationRegistryStorage, IActivationRegistry,
+        PRECOMPILE_CALL_BASE_GAS,
+    };
 
     const ADMIN: Address = address!("0xcb00000000000000000000000000000000000000");
     const NEW_ADMIN: Address = address!("0xcd00000000000000000000000000000000000000");
@@ -218,5 +226,51 @@ mod tests {
             Bytes::from(IActivationRegistry::NonPayable {}.abi_encode()),
             "pre-Cobalt must never emit NonPayable",
         );
+    }
+
+    /// Everest charges the fixed per-call base cost even on empty calldata; earlier forks do not.
+    #[test]
+    fn dispatch_charges_call_base_gas_from_everest() {
+        let gas_charged_at = |upgrade| {
+            let mut storage = HashMapStorageProvider::new(1);
+            let before = storage.gas_deducted();
+            let output = StorageCtx::enter(&mut storage, |ctx| {
+                ActivationRegistryStorage::new(ctx).dispatch(ctx, &[], STATE_ADMIN_CONFIG, upgrade)
+            })
+            .expect("dispatch must not fatally error");
+            assert!(output.is_revert());
+            storage.gas_deducted() - before
+        };
+
+        assert_eq!(gas_charged_at(BaseUpgrade::Denim), 0);
+        assert_eq!(gas_charged_at(BaseUpgrade::Everest), PRECOMPILE_CALL_BASE_GAS);
+    }
+
+    /// From Everest the per-call base cost is charged before the value check, so a call that
+    /// reverts `NonPayable` still pays it; earlier forks charge nothing.
+    #[test]
+    fn nonpayable_revert_charges_call_base_gas_from_everest() {
+        let gas_charged_at = |upgrade| {
+            let mut storage = HashMapStorageProvider::new(1);
+            storage.set_caller(ADMIN);
+            storage.set_call_value(U256::from(1u64));
+            let calldata =
+                IActivationRegistry::isActivatedCall { feature: B256::ZERO }.abi_encode();
+            let before = storage.gas_deducted();
+            let output = StorageCtx::enter(&mut storage, |ctx| {
+                ActivationRegistryStorage::new(ctx).dispatch(
+                    ctx,
+                    &calldata,
+                    STATE_ADMIN_CONFIG,
+                    upgrade,
+                )
+            })
+            .expect("nonzero value must revert, not fatally error");
+            assert_eq!(output.bytes, Bytes::from(IActivationRegistry::NonPayable {}.abi_encode()));
+            storage.gas_deducted() - before
+        };
+
+        assert_eq!(gas_charged_at(BaseUpgrade::Denim), 0);
+        assert_eq!(gas_charged_at(BaseUpgrade::Everest), PRECOMPILE_CALL_BASE_GAS);
     }
 }

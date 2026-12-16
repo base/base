@@ -4,7 +4,8 @@ use alloy_evm::precompiles::{DynPrecompile, PrecompilesMap};
 use base_common_genesis::BaseUpgrade;
 
 use crate::{
-    B20FactoryStorage, PrecompileCallObserver, UpgradeGatedStorageFeatures, macros::base_precompile,
+    B20FactoryStorage, PrecompileCallObserver, PrecompileCallRecorder, UpgradeGatedStorageFeatures,
+    macros::base_precompile,
 };
 
 /// Entry point for the `B20Factory` precompile.
@@ -34,9 +35,11 @@ impl B20Factory {
         O: PrecompileCallObserver,
     {
         let storage_features = UpgradeGatedStorageFeatures::from_upgrade(upgrade);
+        let min_gas = PrecompileCallRecorder::<O>::call_base_gas(upgrade);
         base_precompile!(
             "B20Factory",
             storage_features: storage_features,
+            min_gas: min_gas,
             |ctx, calldata| {
             let observer = observer.clone();
             B20FactoryStorage::new(ctx).dispatch_with_observer(ctx, calldata, upgrade, observer)

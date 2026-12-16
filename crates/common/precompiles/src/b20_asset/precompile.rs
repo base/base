@@ -7,7 +7,7 @@ use base_precompile_storage::BasePrecompileError;
 
 use crate::{
     B20AssetStorage, B20AssetToken, PolicyRegistryStorage, PolicyVersions, PrecompileCallObserver,
-    UpgradeGatedStorageFeatures, macros::base_precompile,
+    PrecompileCallRecorder, UpgradeGatedStorageFeatures, macros::base_precompile,
 };
 
 /// Entry point for the asset B-20 token precompile.
@@ -29,9 +29,11 @@ impl B20AssetPrecompile {
         O: PrecompileCallObserver,
     {
         let storage_features = UpgradeGatedStorageFeatures::from_upgrade(upgrade);
+        let min_gas = PrecompileCallRecorder::<O>::call_base_gas(upgrade);
         base_precompile!(
             "B20AssetToken",
             storage_features: storage_features,
+            min_gas: min_gas,
             |ctx, calldata| {
             let observer = observer.clone();
             let Some(version) = PolicyVersions::from_base_upgrade(upgrade) else {

@@ -5,7 +5,7 @@ use base_common_genesis::BaseUpgrade;
 
 use crate::{
     NoopPrecompileCallObserver, PolicyRegistryStorage, PrecompileCallObserver,
-    UpgradeGatedStorageFeatures, macros::base_precompile,
+    PrecompileCallRecorder, UpgradeGatedStorageFeatures, macros::base_precompile,
 };
 
 /// EVM entry point for the `PolicyRegistry` precompile.
@@ -41,9 +41,11 @@ impl PolicyRegistryPrecompile {
         O: PrecompileCallObserver,
     {
         let storage_features = UpgradeGatedStorageFeatures::from_upgrade(upgrade);
+        let min_gas = PrecompileCallRecorder::<O>::call_base_gas(upgrade);
         base_precompile!(
             "PolicyRegistryPrecompile",
             storage_features: storage_features,
+            min_gas: min_gas,
             |ctx, calldata| {
             let observer = observer.clone();
             PolicyRegistryStorage::new(ctx)
