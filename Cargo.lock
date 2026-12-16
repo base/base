@@ -5880,6 +5880,7 @@ dependencies = [
  "alloy-primitives",
  "base-cli-utils",
  "base-common-chains",
+ "base-common-evm",
  "base-proof-host",
  "base-proof-tee-nitro-enclave",
  "base-proof-tee-nitro-host",

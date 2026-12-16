@@ -13,16 +13,13 @@ workspace = true
 
 [dependencies]
 # base
+base-common-evm.workspace = true
 base-common-chains.workspace = true
 base-proof = { workspace = true, features = ["std"] }
 base-proof-client = { workspace = true, features = ["std"] }
 base-proof-preimage = { workspace = true, features = ["serde"] }
 base-proof-primitives = { workspace = true, features = ["serde"] }
 base-common-genesis = { workspace = true, features = ["serde"] }
-# Re-execute blocks on the same native precompile backends as the node. `portable` makes
-# blst pick ADX at run time instead of probing the build machine's CPU, which keeps the
-# enclave image reproducible and runnable on CPUs without ADX.
-base-common-evm = { workspace = true, features = ["blst", "c-kzg", "portable", "secp256k1"] }
 
 # alloy
 alloy-chains.workspace = true
@@ -64,3 +61,7 @@ tracing-subscriber = { workspace = true, features = ["fmt"] }
 
 [package.metadata.cargo-udeps.ignore]
 normal = ["aws-nitro-enclaves-nsm-api"]
+
+[features]
+# Builds the blst this crate links, through `base-proof`, in portable mode.
+portable = [ "base-proof/portable" ]
