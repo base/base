@@ -76,6 +76,8 @@ jobs:
         run: cargo deny check bans --hide-inclusion-graph
       - name: Check crate dependencies
         run: ./etc/scripts/ci/check-crate-deps.sh
+      - name: Check Nitro precompile features
+        run: ./etc/scripts/ci/check-nitro-precompile-features.sh
       - name: Validate operator compose
         run: docker compose config -q
   format:
