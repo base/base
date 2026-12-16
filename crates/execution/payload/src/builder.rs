@@ -20,8 +20,8 @@ use base_common_evm::{BaseSpecId, BaseTime, L1BlockInfo, MeteredGas};
 use base_common_rpc_types_engine::PayloadReady;
 use base_execution_base_tx::IntrinsicGas;
 use base_execution_txpool::{
-    BasePooledTx, DormancyBuild, GuardMetrics, ParkableTransactionPool, PredicateContext,
-    UnixMillis, estimated_da_size::DataAvailabilitySized,
+    BasePooledTx, DormancyBuild, GuardMetrics, ParkableTransactionPool, PoolStore,
+    PredicateContext, UnixMillis, estimated_da_size::DataAvailabilitySized,
 };
 use base_observability_events::{
     TransactionEventProducer, TransactionEventType, transaction_event,
@@ -267,9 +267,15 @@ where
         tracing::Span::current().record("parent_num", ctx.parent().number());
 
         let pool = self.pool.clone();
+        let stale_nonce_pool = self.pool.clone();
         let builder = Builder::new(best)
             .with_permanent_eviction(move |hashes| {
                 let _ = pool.remove_transactions(hashes);
+            })
+            // Pruned as mined: the nonce is already used, and an exact removal would park the
+            // sender's later transactions behind a nonce gap.
+            .with_nonce_too_low_eviction(move |hashes| {
+                let _ = stale_nonce_pool.prune_transactions(hashes);
             })
             .with_resting_predicates(self.resting_predicates.clone())
             .with_dormancy(begin_dormancy);
@@ -461,6 +467,10 @@ pub struct Builder<'a, Txs> {
     /// per-transaction resource limit, and validity transactions their sender cannot pay for.
     #[debug(skip)]
     evict_permanently_rejected: Box<dyn FnOnce(Vec<TxHash>) + 'a>,
+    /// Removes standard protocol-nonce mempool transactions whose nonce is below the sender's
+    /// nonce.
+    #[debug(skip)]
+    evict_nonce_too_low: Box<dyn FnOnce(Vec<TxHash>) + 'a>,
     /// Carries resting validity transactions between builds; used from Denim on.
     resting_predicates: Option<RestingPredicateStore>,
     /// Starts the build against the validity pool's dormancy index; used from Denim on.
@@ -483,6 +493,7 @@ impl<'a, Txs> Builder<'a, Txs> {
         Self {
             best: Box::new(best),
             evict_permanently_rejected: Box::new(|_| {}),
+            evict_nonce_too_low: Box::new(|_| {}),
             resting_predicates: None,
             begin_dormancy: Box::new(|_, _, _| None),
         }
@@ -491,6 +502,13 @@ impl<'a, Txs> Builder<'a, Txs> {
     /// Sets the callback used to remove mempool transactions the build found it should not retry.
     pub fn with_permanent_eviction(mut self, evict: impl FnOnce(Vec<TxHash>) + 'a) -> Self {
         self.evict_permanently_rejected = Box::new(evict);
+        self
+    }
+
+    /// Sets the callback used to remove standard protocol-nonce mempool transactions whose nonce
+    /// is below the sender's nonce.
+    pub fn with_nonce_too_low_eviction(mut self, evict: impl FnOnce(Vec<TxHash>) + 'a) -> Self {
+        self.evict_nonce_too_low = Box::new(evict);
         self
     }
 
@@ -534,7 +552,13 @@ impl<Txs> Builder<'_, Txs> {
         >,
         Attrs: Attributes<Transaction = N::SignedTx>,
     {
-        let Self { best, evict_permanently_rejected, resting_predicates, begin_dormancy } = self;
+        let Self {
+            best,
+            evict_permanently_rejected,
+            evict_nonce_too_low,
+            resting_predicates,
+            begin_dormancy,
+        } = self;
         // The pool iterator's hold watches the job's cancellation through a weak reference. A
         // dropped `CancelOnDrop` clone cancels the job, so only this owner, dropped with `ctx` when
         // the build returns, keeps one.
@@ -639,6 +663,21 @@ impl<Txs> Builder<'_, Txs> {
             }
             if !evicted.is_empty() {
                 evict_permanently_rejected(evicted);
+            }
+            // Not cached: a reorg can lower the sender's nonce and make the transaction valid again.
+            if !info.nonce_too_low_txs.is_empty() {
+                let stale = std::mem::take(&mut info.nonce_too_low_txs);
+                let count = stale.len();
+                MeteringProvider::remove(
+                    ctx.builder_config.resource_metering.provider.as_ref(),
+                    &stale,
+                );
+                evict_nonce_too_low(stale);
+                debug!(
+                    target: "payload_builder",
+                    count,
+                    "evicted nonce too low transactions from pool",
+                );
             }
             if cancelled.is_some() {
                 return Ok(BuildOutcomeKind::Cancelled);
@@ -859,6 +898,13 @@ pub struct ExecutionInfo {
     /// rise or a balance drop. They are removed from the pool so later builds do not retry them,
     /// but are not cached as rejected: once funded, the sender can resubmit.
     pub unpayable_validity_txs: Vec<TxHash>,
+    /// Standard protocol-nonce transactions whose nonce the parent state already used. They are
+    /// removed from the pool but not cached, since a reorg can make them valid again.
+    ///
+    /// Validity and 2D-nonce transactions are skipped but never listed. A validity transaction
+    /// can be the pool's only link to the sender's later standard transactions, which pruning it
+    /// would leave queued; its block-number expiry removes it instead.
+    pub nonce_too_low_txs: Vec<TxHash>,
 }
 
 impl ExecutionInfo {
@@ -873,6 +919,7 @@ impl ExecutionInfo {
             resource_metering_usage: Vec::new(),
             permanently_rejected_txs: Vec::new(),
             unpayable_validity_txs: Vec::new(),
+            nonce_too_low_txs: Vec::new(),
         }
     }
 
@@ -897,6 +944,29 @@ impl ExecutionInfo {
             self.unpayable_validity_txs.push(tx_hash);
         }
         holds_at_parent
+    }
+
+    /// Records a nonce-too-low transaction so the build removes it from the pool, when the parent
+    /// state already used its nonce: `transitions`, this block's changes so far, either did not
+    /// touch the sender or started from a parent nonce above `nonce`. An earlier transaction in
+    /// this block, such as an EIP-7702 authorization, can raise the sender's nonce in a block
+    /// that never lands, so its transaction is not recorded. Returns whether it was recorded.
+    pub fn record_nonce_too_low_tx(
+        &mut self,
+        tx_hash: TxHash,
+        sender: Address,
+        nonce: u64,
+        transitions: Option<&TransitionState>,
+    ) -> bool {
+        let used_at_parent = transitions.is_some_and(|state| {
+            state.transitions.get(&sender).is_none_or(|transition| {
+                transition.previous_info.as_ref().is_some_and(|parent| parent.nonce > nonce)
+            })
+        });
+        if used_at_parent {
+            self.nonce_too_low_txs.push(tx_hash);
+        }
+        used_at_parent
     }
 
     /// Returns true if the transaction would exceed the block limits:
@@ -1190,6 +1260,8 @@ where
     /// [`ExecutionInfo::permanently_rejected_txs`] for the payload job to remove from the
     /// pool and insert into [`crate::config::BaseBuilderConfig::rejection_cache`] after this scan.
     /// Later jobs sharing that cache skip the hash even if the pool has it again.
+    /// Nonce-too-low standard protocol-nonce transactions whose nonce the parent state already
+    /// used are recorded on [`ExecutionInfo::nonce_too_low_txs`] for the payload job to remove.
     /// Nonce-lane descendants are skipped for this scan via `mark_invalid`.
     /// Block-scope excludes only skip the current iterator.
     ///
@@ -1705,6 +1777,14 @@ where
                 })) => {
                     if error.is_nonce_too_low() {
                         trace!(target: "payload_builder", %error, ?tx, "skipping nonce too low transaction");
+                        if PoolStore::of(&pooled.transaction) == PoolStore::Protocol {
+                            info.record_nonce_too_low_tx(
+                                tx_hash,
+                                tx.signer(),
+                                tx.nonce(),
+                                builder.evm_mut().db_mut().transition_state.as_ref(),
+                            );
+                        }
                         if has_validity_predicates {
                             self.emit_validity_rejection(
                                 tx_hash,
@@ -2346,6 +2426,16 @@ mod tests {
         let encoded_len = envelope.encode_2718_len();
         BasePooledTransaction::new(
             envelope.try_into_recovered().expect("test signature must recover"),
+            encoded_len,
+        )
+    }
+
+    /// A transfer attributed to `sender`, so several transactions can share one sender.
+    fn pool_transaction_from(sender: Address, nonce: u64, value: U256) -> BasePooledTransaction {
+        let transaction = pool_transaction_to(nonce, Address::repeat_byte(0x11), value);
+        let encoded_len = transaction.encoded_length();
+        BasePooledTransaction::new(
+            Recovered::new_unchecked(transaction.into_consensus().into_inner(), sender),
             encoded_len,
         )
     }
@@ -3735,6 +3825,13 @@ mod tests {
         fn get(&self, tx_hash: &TxHash) -> Option<Arc<MeterBundleResponse>> {
             self.0.lock().unwrap().get(tx_hash).cloned().map(Arc::new)
         }
+
+        fn remove(&self, tx_hashes: &[TxHash]) {
+            let mut samples = self.0.lock().unwrap();
+            for tx_hash in tx_hashes {
+                samples.remove(tx_hash);
+            }
+        }
     }
 
     fn cpu_schedule(
@@ -3897,6 +3994,185 @@ mod tests {
         assert_eq!(included_tx_count(outcome), 0);
         assert_eq!(*evicted.lock().unwrap(), vec![tx_hash]);
         assert_eq!(invalid.lock().unwrap().len(), 1);
+    }
+
+    /// A parent state where the sender of `pool_transaction(0)` has already used nonce 0 and
+    /// `funded_senders` hold the maximum balance.
+    fn advanced_sender_provider(funded_senders: &[Address]) -> StateProviderTest {
+        let mut provider = funded_provider(funded_senders);
+        provider.insert_account(
+            pool_transaction(0).sender(),
+            Account { nonce: 1, balance: U256::MAX, ..Default::default() },
+            None,
+            HashMap::default(),
+        );
+        provider
+    }
+
+    fn build_over_with_eviction(
+        provider: &StateProviderTest,
+        ctx: BasePayloadBuilderCtx<BaseEvmConfig, BaseChainSpec>,
+        txs: Vec<BasePooledTransaction>,
+    ) -> (BuildOutcomeKind<crate::BaseBuiltPayload<BasePrimitives>>, Vec<TxHash>, Vec<TxHash>) {
+        let rejected = Arc::new(Mutex::new(Vec::new()));
+        let stale = Arc::new(Mutex::new(Vec::new()));
+        let transactions =
+            TestParkableTransactions::recording(txs, Arc::new(Mutex::new(Vec::new())));
+        let outcome = Builder::new(|_, _, _| transactions)
+            .with_permanent_eviction({
+                let rejected = Arc::clone(&rejected);
+                move |hashes| rejected.lock().unwrap().extend(hashes)
+            })
+            .with_nonce_too_low_eviction({
+                let stale = Arc::clone(&stale);
+                move |hashes| stale.lock().unwrap().extend(hashes)
+            })
+            .build(
+                StateProviderDatabase::new(provider.into_evm_state_provider()),
+                provider,
+                Some(state_root_handle()),
+                ctx,
+            )
+            .expect("payload must build");
+        let rejected = rejected.lock().unwrap().clone();
+        let stale = stale.lock().unwrap().clone();
+        (outcome, rejected, stale)
+    }
+
+    #[test]
+    fn nonce_too_low_transaction_is_pruned_but_not_cached() {
+        let stale = pool_transaction(0);
+        let stale_hash = *stale.hash();
+        let valid = pool_transaction_to(0, Address::repeat_byte(0x22), U256::ZERO);
+        let provider = advanced_sender_provider(&[valid.sender()]);
+        let ctx = pool_payload_context(DENIM_TIMESTAMP - 1);
+        let cache = ctx.builder_config.rejection_cache.clone();
+        let (outcome, rejected, evicted) =
+            build_over_with_eviction(&provider, ctx, vec![stale, valid]);
+
+        // A valid transaction in the same build is included and not evicted.
+        assert_eq!(included_tx_count(outcome), 1);
+        assert_eq!(evicted, vec![stale_hash]);
+        assert!(rejected.is_empty());
+        assert!(!cache.is_rejected(&stale_hash));
+
+        // Once the sender is back at nonce 0, a later job sharing the cache includes it.
+        let mut ctx = pool_payload_context(DENIM_TIMESTAMP - 1);
+        ctx.builder_config.rejection_cache = cache;
+        let transactions = TestParkableTransactions::recording(
+            vec![pool_transaction(0)],
+            Arc::new(Mutex::new(Vec::new())),
+        );
+        let outcome = build_pool_payload_with(ctx, transactions, |_| {});
+        assert_eq!(included_tx_count(outcome), 1);
+    }
+
+    #[test]
+    fn nonce_and_resource_rejections_use_their_own_eviction_and_are_unmetered() {
+        let stale = pool_transaction(0);
+        let over_budget = pool_transaction(1);
+        let stale_hash = *stale.hash();
+        let over_budget_hash = *over_budget.hash();
+        // The stale sample fits the per-transaction budget, so that transaction reaches execution
+        // and fails the nonce check; the other sample exceeds it before execution.
+        let samples = Arc::new(MapProvider(Mutex::new(HashMap::from([
+            (stale_hash, meter_for(stale_hash, 50)),
+            (over_budget_hash, meter_for(over_budget_hash, 21_000)),
+        ]))));
+        let mut ctx = pool_payload_context(DENIM_TIMESTAMP - 1);
+        ctx.builder_config.resource_metering = metering_config(
+            cpu_schedule(1_000_000, Some(100), false),
+            Arc::clone(&samples) as SharedMeteringProvider,
+        );
+        let cache = ctx.builder_config.rejection_cache.clone();
+        let (outcome, rejected, evicted) =
+            build_over_with_eviction(&advanced_sender_provider(&[]), ctx, vec![stale, over_budget]);
+
+        assert_eq!(included_tx_count(outcome), 0);
+        assert_eq!(rejected, vec![over_budget_hash]);
+        assert_eq!(evicted, vec![stale_hash]);
+        assert!(samples.0.lock().unwrap().is_empty());
+        assert!(cache.is_rejected(&over_budget_hash));
+        assert!(!cache.is_rejected(&stale_hash));
+    }
+
+    #[test]
+    fn nonce_used_only_in_this_build_is_not_pruned() {
+        // The sender's nonce 0 is used by the first transaction in this build, so the second
+        // transaction at nonce 0 fails against the in-build state but not the parent state.
+        let fresh_sender = Address::repeat_byte(0xa1);
+        let first = pool_transaction_from(fresh_sender, 0, U256::ZERO);
+        let same_nonce = pool_transaction_from(fresh_sender, 0, U256::from(1));
+        // This sender's parent nonce is 1; its nonce-1 transaction runs first in this build, and
+        // its nonce-0 transaction was already used before it.
+        let advanced_sender = Address::repeat_byte(0xa2);
+        let advanced = pool_transaction_from(advanced_sender, 1, U256::ZERO);
+        let used = pool_transaction_from(advanced_sender, 0, U256::ZERO);
+        let used_hash = *used.hash();
+        let mut provider = funded_provider(&[fresh_sender]);
+        provider.insert_account(
+            advanced_sender,
+            Account { nonce: 1, balance: U256::MAX, ..Default::default() },
+            None,
+            HashMap::default(),
+        );
+        let (outcome, rejected, evicted) = build_over_with_eviction(
+            &provider,
+            pool_payload_context(DENIM_TIMESTAMP - 1),
+            vec![first, same_nonce, advanced, used],
+        );
+
+        assert_eq!(included_tx_count(outcome), 2);
+        assert!(rejected.is_empty());
+        assert_eq!(evicted, vec![used_hash]);
+    }
+
+    #[test]
+    fn nonce_too_low_tx_is_recorded_only_with_transition_tracking() {
+        let sender = Address::repeat_byte(0xa5);
+        let mut info = ExecutionInfo::new();
+
+        // Without bundle tracking the build cannot tell an in-block nonce rise from a used
+        // parent nonce, so it keeps the transaction.
+        assert!(!info.record_nonce_too_low_tx(B256::repeat_byte(1), sender, 0, None));
+        assert!(info.nonce_too_low_txs.is_empty());
+
+        // Tracked and untouched in this block: the parent state used the nonce.
+        let untouched = TransitionState::default();
+        assert!(info.record_nonce_too_low_tx(B256::repeat_byte(2), sender, 0, Some(&untouched)));
+        assert_eq!(info.nonce_too_low_txs, vec![B256::repeat_byte(2)]);
+    }
+
+    #[test]
+    fn nonce_too_low_validity_transaction_is_skipped_but_not_pruned() {
+        // The pool can hold this sender's nonce 1 as queued, reachable only behind the validity
+        // transaction at the used nonce 0. Pruning the validity transaction would strand it.
+        // The transfer values keep these hashes apart from other tests' transactions.
+        let lane_sender = Address::repeat_byte(0xa3);
+        let stale_validity = pool_transaction_from(lane_sender, 0, U256::from(7))
+            .with_validity_predicates(block_one_predicate());
+        let descendant = pool_transaction_from(lane_sender, 1, U256::from(7));
+        let stale_sender = Address::repeat_byte(0xa4);
+        let stale_standard = pool_transaction_from(stale_sender, 0, U256::from(8));
+        let stale_standard_hash = *stale_standard.hash();
+        let mut provider = funded_provider(&[]);
+        for sender in [lane_sender, stale_sender] {
+            provider.insert_account(
+                sender,
+                Account { nonce: 1, balance: U256::MAX, ..Default::default() },
+                None,
+                HashMap::default(),
+            );
+        }
+        let (outcome, rejected, evicted) = build_over_with_eviction(
+            &provider,
+            pool_payload_context(DENIM_TIMESTAMP),
+            vec![stale_validity, descendant, stale_standard],
+        );
+
+        assert_eq!(included_tx_count(outcome), 1);
+        assert!(rejected.is_empty());
+        assert_eq!(evicted, vec![stale_standard_hash]);
     }
 
     #[test]

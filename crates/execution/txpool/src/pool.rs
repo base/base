@@ -6763,6 +6763,22 @@ mod tests {
         assert_eq!(best_hashes(&pool), vec![standard0, validity1_hash]);
     }
 
+    /// The payload builder prunes a transaction whose nonce is already used. Unlike an exact
+    /// removal, pruning leaves the sender's later transactions pending.
+    #[tokio::test]
+    async fn pruning_a_used_nonce_keeps_later_transactions_pending() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let stale = add(&pool, signed_1559(&signer, 0)).await;
+        let next = add(&pool, signed_1559(&signer, 1)).await;
+        let validity = add(&pool, validity_1559(&signer, 2, 1_000)).await;
+
+        pool.prune_transactions(vec![stale]);
+        assert_gone(&pool, stale);
+        assert!(is_pending(&pool, next) && is_pending(&pool, validity));
+        assert_eq!(best_hashes(&pool), vec![next, validity]);
+    }
+
     #[tokio::test]
     async fn removing_standard_descendants_queues_but_keeps_validity_successors() {
         let (pool, client) = build_integration_pool();
@@ -8967,6 +8983,42 @@ mod tests {
             assert!(commit_all(&mut best).is_empty());
             best.wake_by_state(&slot_written(SLOT));
             assert_eq!(commit_all(&mut best), vec![root, tail, bridged]);
+        }
+
+        /// Admissions validated before a block can leave a validity transaction pending below
+        /// the canonical nonce, with the sender's next standard transaction queued behind it.
+        /// The builder skips that validity transaction without pruning it, so a descendant one
+        /// build had no room for is offered behind it again in the next.
+        #[tokio::test]
+        async fn a_stale_validity_head_bridges_its_standard_descendant_in_every_build() {
+            let (pool, client) = pool_dormancy_pool();
+            let signer = funded_signer(&client);
+            // The canonical nonce moves to 1 while the validator's state still reads 0.
+            commit_block(&pool, 1, vec![account_at(signer.address(), 1)], Vec::new());
+            let descendant = add(&pool, signed_1559(&signer, 1)).await;
+            let stale = add(&pool, validity_1559(&signer, 0, 1_000)).await;
+            assert!(is_queued(&pool, descendant));
+
+            let build = begin(&pool, 2);
+            let mut best = snapshot(&pool, &build);
+            let head = best.next().expect("the stale validity head is offered");
+            assert_eq!(*head.hash(), stale);
+            // Nonce too low: skipped as committed, so the lane behind it stays in the build.
+            best.mark_committed(&head);
+            let bridged = best.next().expect("the standard descendant is bridged");
+            assert_eq!(*bridged.hash(), descendant);
+            // The block has no room left for it.
+            let no_room = InvalidPoolTransactionError::ExceedsGasLimit(
+                bridged.gas_limit(),
+                bridged.gas_limit() - 1,
+            );
+            best.mark_invalid(&bridged, no_room);
+            assert!(best.next().is_none());
+            drop(best);
+            build.seal(block_hash(2));
+
+            let build = begin(&pool, 3);
+            assert_eq!(commit_all(&mut snapshot(&pool, &build)), vec![stale, descendant]);
         }
 
         #[rstest]
