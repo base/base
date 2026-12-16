@@ -301,12 +301,8 @@ impl PrecompileStorageProvider for HashMapStorageProvider {
         })
     }
 
-    fn commit_latest_checkpoint(&mut self) {
-        self.snapshots.commit_latest();
-    }
-
-    fn assert_latest_checkpoint(&self, checkpoint: &StorageCheckpoint) {
-        self.snapshots.assert_latest(checkpoint);
+    fn checkpoint_commit(&mut self, checkpoint: StorageCheckpoint) {
+        self.snapshots.take(checkpoint);
     }
 
     fn checkpoint_revert(&mut self, checkpoint: StorageCheckpoint) {
@@ -637,22 +633,22 @@ mod tests {
     }
 
     #[test]
-    fn commit_latest_checkpoint_does_not_revert_mutations() {
+    fn checkpoint_commit_does_not_revert_mutations() {
         let mut p = HashMapStorageProvider::new(1);
-        p.checkpoint();
+        let cp = p.checkpoint();
         p.sstore(ADDR, KEY, U256::from(42u64)).unwrap();
-        p.commit_latest_checkpoint();
+        p.checkpoint_commit(cp);
         assert_eq!(p.sload(ADDR, KEY).unwrap(), U256::from(42u64));
     }
 
     #[test]
     #[should_panic(expected = "stale or out-of-order checkpoint")]
-    fn assert_latest_checkpoint_rejects_out_of_order_checkpoint() {
+    fn checkpoint_commit_rejects_out_of_order_checkpoint() {
         let mut p = HashMapStorageProvider::new(1);
         let outer = p.checkpoint();
         p.checkpoint();
 
-        p.assert_latest_checkpoint(&outer);
+        p.checkpoint_commit(outer);
     }
 
     #[test]

@@ -1,13 +1,14 @@
 //! Explicit storage context for Base native precompiles.
 //!
-//! [`StorageCtx`] is a zero-size token that provides access to the current
+//! [`StorageCtx`] is a token that provides access to the current
 //! scoped [`PrecompileStorageProvider`]. All storage operations within a
 //! precompile call receive a context from [`StorageCtx::enter`].
 
-use alloc::string::ToString;
-#[cfg(any(test, feature = "test-utils"))]
-use alloc::vec::Vec;
-use core::{cell::RefCell, fmt};
+use alloc::{string::ToString, vec::Vec};
+use core::{
+    cell::{Cell, RefCell},
+    fmt,
+};
 
 use alloy_primitives::{Address, B256, Bytes, LogData, U256};
 
@@ -19,13 +20,52 @@ use crate::{
 
 type ScopedProvider<'a> = dyn PrecompileStorageProvider + 'a;
 
+/// Owns the provider checkpoints opened by a single [`StorageCtx::enter`] call.
+/// The first handle stays inline so ordinary single-guard calls do not allocate another stack.
+pub struct StorageScope<'a> {
+    provider: &'a mut ScopedProvider<'a>,
+    top: Option<StorageCheckpoint>,
+    parents: Vec<StorageCheckpoint>,
+}
+
+impl fmt::Debug for StorageScope<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StorageScope").field("top", &self.top).finish_non_exhaustive()
+    }
+}
+
+impl StorageScope<'_> {
+    fn pop(&mut self) -> StorageCheckpoint {
+        core::mem::replace(&mut self.top, self.parents.pop()).expect("active checkpoint")
+    }
+
+    fn rollback_to(&mut self, depth: usize) {
+        while self.top.is_some() && self.parents.len() >= depth {
+            let checkpoint = self.pop();
+            self.provider.checkpoint_revert(checkpoint);
+        }
+    }
+}
+
+/// Rolls back any outstanding frames once the context closure releases its borrows.
+#[derive(Debug)]
+pub struct StorageScopeGuard<'a>(StorageCtx<'a>);
+
+impl Drop for StorageScopeGuard<'_> {
+    fn drop(&mut self) {
+        self.0.storage.borrow_mut().rollback_to(0);
+    }
+}
+
 /// Scoped handle providing access to the active [`PrecompileStorageProvider`].
 ///
 /// Values of this type are created by [`StorageCtx::enter`] and cannot outlive
 /// that closure.
 #[derive(Clone, Copy)]
 pub struct StorageCtx<'a> {
-    storage: &'a RefCell<&'a mut ScopedProvider<'a>>,
+    storage: &'a RefCell<StorageScope<'a>>,
+    // None poisons the scope after an inverted drop, even if a caller catches a panic.
+    depth: &'a Cell<Option<usize>>,
 }
 
 impl fmt::Debug for StorageCtx<'_> {
@@ -36,13 +76,20 @@ impl fmt::Debug for StorageCtx<'_> {
 
 impl StorageCtx<'_> {
     /// Enter the storage context. All storage operations must happen within the closure.
+    ///
+    /// # Panics
+    /// Dropping a guard out of order invalidates this context. The next access or normal
+    /// return panics, and the scope rolls back all still-open checkpoints in reverse order.
     pub fn enter<S, R>(storage: &mut S, f: impl for<'ctx> FnOnce(StorageCtx<'ctx>) -> R) -> R
     where
         S: PrecompileStorageProvider,
     {
-        let storage: &mut ScopedProvider<'_> = storage;
-        let cell = RefCell::new(storage);
-        f(StorageCtx { storage: &cell })
+        let cell = RefCell::new(StorageScope { provider: storage, top: None, parents: Vec::new() });
+        let depth = Cell::new(Some(0));
+        let guard = StorageScopeGuard(StorageCtx { storage: &cell, depth: &depth });
+        let result = f(guard.0);
+        assert_eq!(depth.get(), Some(0), "stale or out-of-order checkpoint");
+        result
     }
 
     /// Enters the storage context for one native precompile call.
@@ -67,12 +114,17 @@ impl StorageCtx<'_> {
 }
 
 impl<'a> StorageCtx<'a> {
+    fn active_depth(&self) -> usize {
+        self.depth.get().expect("stale or out-of-order checkpoint")
+    }
+
     fn with_storage<F, R>(&self, f: F) -> R
     where
         F: FnOnce(&mut dyn PrecompileStorageProvider) -> R,
     {
         let mut guard = self.storage.borrow_mut();
-        f(&mut **guard)
+        guard.rollback_to(self.active_depth());
+        f(guard.provider)
     }
 
     fn try_with_storage<F, R>(&self, f: F) -> Result<R>
@@ -82,7 +134,8 @@ impl<'a> StorageCtx<'a> {
         let mut guard = self.storage.try_borrow_mut().map_err(|_| {
             BasePrecompileError::Fatal("Storage context is already mutably borrowed".to_string())
         })?;
-        f(&mut **guard)
+        guard.rollback_to(self.active_depth());
+        f(guard.provider)
     }
 
     // --- Provider method delegates ---
@@ -248,8 +301,15 @@ impl<'a> StorageCtx<'a> {
 
     /// Creates a journal checkpoint and returns a RAII guard that auto-reverts on drop.
     pub fn checkpoint(&self) -> CheckpointGuard<'a> {
-        let checkpoint = self.with_storage(|s| s.checkpoint());
-        CheckpointGuard { storage: *self, checkpoint: Some(checkpoint) }
+        let mut scope = self.storage.borrow_mut();
+        let depth = self.active_depth();
+        scope.rollback_to(depth);
+        let checkpoint = scope.provider.checkpoint();
+        if let Some(parent) = scope.top.replace(checkpoint) {
+            scope.parents.push(parent);
+        }
+        self.depth.set(Some(depth + 1));
+        CheckpointGuard { storage: *self, depth: depth + 1 }
     }
 
     /// Returns a success [`PrecompileOutput`] with the current gas used and accumulated refund.
@@ -305,7 +365,7 @@ impl Drop for CallerGuard<'_> {
         if let Some(previous) = self.previous.take() {
             match self.storage.storage.try_borrow_mut() {
                 Ok(mut guard) => {
-                    guard.replace_caller(previous);
+                    guard.provider.replace_caller(previous);
                 }
                 Err(_) => tracing::warn!(
                     "skipping caller restore: RefCell already borrowed (likely during unwind)"
@@ -318,33 +378,33 @@ impl Drop for CallerGuard<'_> {
 /// RAII guard for atomic state mutation batching.
 ///
 /// On drop, automatically reverts all state changes made since the checkpoint
-/// unless [`commit`](CheckpointGuard::commit) is called.
+/// unless [`commit`](CheckpointGuard::commit) is called. A dropped guard's rollback runs
+/// before the next storage access or at scope exit, including during unwinding.
 #[derive(Debug)]
 pub struct CheckpointGuard<'a> {
     storage: StorageCtx<'a>,
-    checkpoint: Option<StorageCheckpoint>,
+    depth: usize,
 }
 
 impl CheckpointGuard<'_> {
     /// Commits all state changes since the checkpoint.
     ///
     /// Panics if a newer checkpoint is still open.
-    pub fn commit(mut self) {
-        let checkpoint = self.checkpoint.take();
-        if let Some(checkpoint) = checkpoint {
-            self.storage.with_storage(|storage| {
-                storage.assert_latest_checkpoint(&checkpoint);
-                storage.commit_latest_checkpoint();
-            });
-        }
+    pub fn commit(self) {
+        assert_eq!(self.storage.active_depth(), self.depth, "stale or out-of-order checkpoint");
+        let mut scope = self.storage.storage.borrow_mut();
+        scope.rollback_to(self.depth);
+        let checkpoint = scope.pop();
+        scope.provider.checkpoint_commit(checkpoint);
     }
 }
 
 impl Drop for CheckpointGuard<'_> {
     fn drop(&mut self) {
-        if let Some(cp) = self.checkpoint.take() {
-            self.storage.with_storage(|storage| storage.checkpoint_revert(cp));
-        }
+        // Never borrow the provider or panic here: callbacks can drop guards while the
+        // provider is borrowed, and destructors can run in any order during unwinding.
+        let depth = self.storage.depth;
+        depth.set((depth.get() == Some(self.depth)).then_some(self.depth - 1));
     }
 }
 
@@ -354,14 +414,14 @@ use crate::hashmap::HashMapStorageProvider;
 #[cfg(any(test, feature = "test-utils"))]
 impl StorageCtx<'_> {
     fn with_hashmap<R>(&self, f: impl FnOnce(&mut HashMapStorageProvider) -> R) -> R {
-        let mut guard = self.storage.borrow_mut();
-        // SAFETY: Test-utils code always uses `HashMapStorageProvider`. The borrow
-        // guard stays alive for the full callback, preserving `RefCell` borrow checks.
-        let provider = unsafe {
-            &mut *(&mut **guard as *mut dyn PrecompileStorageProvider
-                as *mut HashMapStorageProvider)
-        };
-        f(provider)
+        self.with_storage(|provider| {
+            // SAFETY: Test-utils code always uses `HashMapStorageProvider`. The borrow
+            // guard stays alive for the full callback, preserving `RefCell` borrow checks.
+            f(unsafe {
+                &mut *(provider as *mut dyn PrecompileStorageProvider
+                    as *mut HashMapStorageProvider)
+            })
+        })
     }
 
     /// Executes a closure with account info from the test storage provider.

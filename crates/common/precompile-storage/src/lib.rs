@@ -31,7 +31,7 @@ mod registration;
 pub use registration::NativePrecompile;
 
 mod storage_ctx;
-pub use storage_ctx::{CheckpointGuard, StorageCtx};
+pub use storage_ctx::{CheckpointGuard, StorageCtx, StorageScope, StorageScopeGuard};
 
 mod types;
 pub use types::{

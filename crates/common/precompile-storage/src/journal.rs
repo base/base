@@ -247,13 +247,9 @@ impl PrecompileStorageProvider for JournalStorageProvider<'_> {
         self.checkpoints.push(self.internals.checkpoint())
     }
 
-    fn commit_latest_checkpoint(&mut self) {
-        self.checkpoints.commit_latest();
+    fn checkpoint_commit(&mut self, checkpoint: StorageCheckpoint) {
+        self.checkpoints.take(checkpoint);
         self.internals.checkpoint_commit();
-    }
-
-    fn assert_latest_checkpoint(&self, checkpoint: &StorageCheckpoint) {
-        self.checkpoints.assert_latest(checkpoint);
     }
 
     fn checkpoint_revert(&mut self, checkpoint: StorageCheckpoint) {

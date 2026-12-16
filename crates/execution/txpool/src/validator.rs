@@ -291,12 +291,8 @@ impl PrecompileStorageProvider for StateProviderPrecompileStorage<'_> {
         self.checkpoints.push(())
     }
 
-    fn commit_latest_checkpoint(&mut self) {
-        self.checkpoints.commit_latest();
-    }
-
-    fn assert_latest_checkpoint(&self, checkpoint: &StorageCheckpoint) {
-        self.checkpoints.assert_latest(checkpoint);
+    fn checkpoint_commit(&mut self, checkpoint: StorageCheckpoint) {
+        self.checkpoints.take(checkpoint);
     }
 
     fn checkpoint_revert(&mut self, checkpoint: StorageCheckpoint) {

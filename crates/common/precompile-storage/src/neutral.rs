@@ -197,7 +197,7 @@ impl<C> CheckpointStack<C> {
     }
 
     /// Panics if the handle is stale, foreign, or out of order.
-    pub fn assert_latest(&self, checkpoint: &StorageCheckpoint) {
+    fn assert_latest(&self, checkpoint: &StorageCheckpoint) {
         let same_owner = match (&self.fallback, &checkpoint.fallback) {
             (None, None) => self.owner == checkpoint.owner,
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
@@ -207,14 +207,6 @@ impl<C> CheckpointStack<C> {
             same_owner && self.checkpoints.last().is_some_and(|(id, _)| *id == checkpoint.id),
             "stale or out-of-order checkpoint"
         );
-    }
-
-    /// Forgets the most recent checkpoint, keeping its changes.
-    ///
-    /// # Panics
-    /// Panics if there is no active checkpoint.
-    pub fn commit_latest(&mut self) {
-        self.checkpoints.pop().expect("no active checkpoint");
     }
 
     /// Removes exactly one checkpoint, validating the handle before changing the stack.
@@ -392,6 +384,18 @@ mod tests {
         let own = stack.push(());
         assert!(std::panic::catch_unwind(|| stack.assert_latest(&foreign)).is_err());
         stack.take(own);
+    }
+
+    #[test]
+    fn stale_checkpoint_cannot_target_a_reused_depth() {
+        let mut stack = CheckpointStack::default();
+        let first = stack.push(1);
+        // Public commits and reverts consume the handle. Simulate retaining a stale token.
+        let stale = StorageCheckpoint { fallback: first.fallback.clone(), ..first };
+        assert_eq!(stack.take(first), 1);
+        let second = stack.push(2);
+        assert!(std::panic::catch_unwind(|| stack.assert_latest(&stale)).is_err());
+        assert_eq!(stack.take(second), 2);
     }
 
     #[test]
