@@ -1,5 +1,8 @@
 #![doc = include_str!("../README.md")]
 
+#[cfg(any(test, feature = "test-utils"))]
+pub mod test_utils;
+
 mod claimed_job;
 pub use claimed_job::{
     ClaimedProofJobHandler, ClaimedProofJobMetadata, ClaimedProofJobMetadataError,
@@ -26,5 +29,5 @@ pub use proof_submitter::{ProofSubmitter, ProofSubmitterError};
 mod task;
 pub use task::{
     DEFAULT_MAX_DELIVERY_LEASE_RENEWAL, DEFAULT_MAX_PENDING_SUBMISSIONS,
-    DEFAULT_SUBMISSION_SHUTDOWN_GRACE, ProofTaskController,
+    DEFAULT_SUBMISSION_SHUTDOWN_GRACE, ProofGeneration, ProofTaskController,
 };

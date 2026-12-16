@@ -302,15 +302,12 @@ impl RegistrationChecker {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        collections::HashMap,
-        sync::{Arc, atomic::Ordering},
-    };
+    use std::sync::{Arc, atomic::Ordering};
 
     use base_proof_contracts::TEEProverRegistryClient;
 
     use super::*;
-    use crate::test_utils::{AddressBasedMockRegistry, MockRegistry};
+    use crate::test_utils::MockRegistry;
 
     fn test_checker_with_mock(
         registry: impl TEEProverRegistryClient + 'static,
@@ -388,7 +385,7 @@ mod tests {
     #[tokio::test]
     async fn pending_health_latch_does_not_authorize_proving_or_routing() {
         let pending = B256::repeat_byte(1);
-        let registry = AddressBasedMockRegistry::new(HashMap::new());
+        let registry = MockRegistry::default();
         let checker = two_enclave_client_checker(registry.clone())
             .with_pending_image_hash(Some(pending))
             .unwrap();
@@ -415,7 +412,7 @@ mod tests {
     #[tokio::test]
     async fn pending_health_reads_each_invalid_enclave_client_once_per_poll_before_latch() {
         let pending = B256::repeat_byte(1);
-        let registry = AddressBasedMockRegistry::new(HashMap::new());
+        let registry = MockRegistry::default();
         let checker = two_enclave_client_checker(registry.clone())
             .with_pending_image_hash(Some(pending))
             .unwrap();
@@ -439,7 +436,7 @@ mod tests {
 
     #[tokio::test]
     async fn pending_health_skips_image_reads_for_valid_signers_and_validity_errors() {
-        let registry = AddressBasedMockRegistry::new(HashMap::new());
+        let registry = MockRegistry::default();
         let checker = two_enclave_client_checker(registry.clone())
             .with_pending_image_hash(Some(B256::repeat_byte(1)))
             .unwrap();
@@ -483,7 +480,7 @@ mod tests {
     #[tokio::test]
     async fn pending_health_can_recover_from_one_image_rpc_failure() {
         let pending = B256::repeat_byte(1);
-        let registry = AddressBasedMockRegistry::new(HashMap::new());
+        let registry = MockRegistry::default();
         let checker = two_enclave_client_checker(registry.clone())
             .with_pending_image_hash(Some(pending))
             .unwrap();
@@ -586,7 +583,7 @@ mod tests {
 
     #[tokio::test]
     async fn select_all_skips_invalid_returns_only_valid() {
-        let registry = AddressBasedMockRegistry::new(HashMap::new());
+        let registry = MockRegistry::default();
         let checker = two_enclave_client_checker(registry.clone());
         let (addr0, addr1) = two_enclave_client_signers(&checker).await;
 
@@ -601,7 +598,7 @@ mod tests {
 
     #[tokio::test]
     async fn select_all_both_valid_returns_in_config_order() {
-        let registry = AddressBasedMockRegistry::new(HashMap::new());
+        let registry = MockRegistry::default();
         let checker = two_enclave_client_checker(registry.clone());
         let (addr0, addr1) = two_enclave_client_signers(&checker).await;
 
@@ -618,7 +615,7 @@ mod tests {
 
     #[tokio::test]
     async fn select_all_none_valid_returns_no_valid_signer() {
-        let registry = AddressBasedMockRegistry::new(HashMap::new());
+        let registry = MockRegistry::default();
         let checker = two_enclave_client_checker(registry);
 
         let err = checker.select_all_valid_enclaves().await.unwrap_err();
@@ -632,7 +629,7 @@ mod tests {
 
     #[tokio::test]
     async fn health_any_valid_returns_true() {
-        let registry = AddressBasedMockRegistry::new(HashMap::new());
+        let registry = MockRegistry::default();
         let checker = two_enclave_client_checker(registry.clone());
         let (addr0, addr1) = two_enclave_client_signers(&checker).await;
 
@@ -644,7 +641,7 @@ mod tests {
 
     #[tokio::test]
     async fn health_latches_with_multi_enclave_client() {
-        let registry = AddressBasedMockRegistry::new(HashMap::new());
+        let registry = MockRegistry::default();
         let checker = two_enclave_client_checker(registry.clone());
         let (addr0, addr1) = two_enclave_client_signers(&checker).await;
 
@@ -661,7 +658,7 @@ mod tests {
 
     #[tokio::test]
     async fn select_all_valid_returns_valid_when_other_rpc_fails() {
-        let registry = AddressBasedMockRegistry::new(HashMap::new());
+        let registry = MockRegistry::default();
         let checker = two_enclave_client_checker(registry.clone());
         let (addr0, addr1) = two_enclave_client_signers(&checker).await;
 
@@ -679,7 +676,7 @@ mod tests {
 
     #[tokio::test]
     async fn select_all_valid_propagates_rpc_error_when_none_valid() {
-        let registry = AddressBasedMockRegistry::new(HashMap::new());
+        let registry = MockRegistry::default();
         let checker = two_enclave_client_checker(registry.clone());
         let (addr0, addr1) = two_enclave_client_signers(&checker).await;
 
@@ -694,7 +691,7 @@ mod tests {
 
     #[tokio::test]
     async fn require_valid_signer_checks_first_enclave_client_only() {
-        let registry = AddressBasedMockRegistry::new(HashMap::new());
+        let registry = MockRegistry::default();
         let checker = two_enclave_client_checker(registry.clone());
         let (addr0, addr1) = two_enclave_client_signers(&checker).await;
 
