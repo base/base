@@ -4328,11 +4328,12 @@ mod tests {
         let bid = |signer: &PrivateKeySigner, nonce, tip| {
             signed_1559_with_fees(signer, nonce, 5_000, tip)
         };
-        // Room for three transactions, by count or by their size in bytes.
+        // Room for three transactions, by count or by size. Signatures vary by a few bytes, so
+        // the size limit carries slack far smaller than a fourth transaction.
         let pending_limit = if by_count {
             SubPoolLimit::new(3, usize::MAX)
         } else {
-            SubPoolLimit::new(usize::MAX, 3 * bid(&signer(), 0, 1_000).size())
+            SubPoolLimit::new(usize::MAX, 3 * bid(&signer(), 0, 1_000).size() + 16)
         };
         let (pool, client) = build_integration_pool_with_config(PoolConfig {
             pending_limit,

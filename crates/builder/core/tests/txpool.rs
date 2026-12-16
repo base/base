@@ -89,20 +89,24 @@ async fn full_pool_makes_room_from_a_transaction_the_builder_could_not_fit() -> 
         .await?;
     assert!(set_limit, "miner_setMaxDASize should be executed successfully");
     let calldata: Bytes = (0..=u8::MAX).collect();
+    let mut large = Vec::new();
     for account in &accounts[..2] {
-        let _ = driver
+        let tx = driver
             .create_transaction()
             .with_signer(account)
             .with_input(calldata.clone())
             .with_max_priority_fee_per_gas(50)
             .send()
             .await?;
+        large.push(*tx.tx_hash());
     }
     let transfer = || driver.create_transaction().with_signer(&accounts[2]).send();
-    assert!(transfer().await.is_err(), "a full pool turns its lowest bidder away");
+    let refused = transfer().await.expect_err("a full pool turns its lowest bidder away");
+    assert!(refused.to_string().contains("txpool is full"), "{refused}");
 
     // The build skips both large transactions and reports them to the pool.
-    driver.build_new_block().await?;
+    let block = driver.build_new_block().await?;
+    assert!(large.iter().all(|tx| !block.includes(tx)), "neither large transaction fits");
     let transfer = transfer().await?;
     let block = driver.build_new_block().await?;
     assert!(block.includes(transfer.tx_hash()), "the transfer is admitted and included");
