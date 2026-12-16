@@ -1,9 +1,8 @@
 //! Engine-neutral precompile boundary types.
 //!
 //! Base-owned equivalents of the execution-engine types that surface at the
-//! precompile boundary: the precompile result/output/error/halt types, the
-//! `AccountInfo`/`Bytecode` state types read and written by native precompiles,
-//! and the checkpoint handle used for atomic state batches.
+//! precompile boundary: the precompile result/output/error/halt types and the
+//! `AccountInfo`/`Bytecode` state types read and written by native precompiles.
 //!
 //! The enshrined precompile logic (b20, policy, nonce, tx-context) is written
 //! against these types instead of naming an engine directly, so the same logic
@@ -11,13 +10,8 @@
 //! engine's provider (`revm_compat` for revm) and are exact, field-for-field
 //! mirrors of the engine types.
 
-use alloc::{string::String, sync::Arc, vec::Vec};
-#[cfg(feature = "std")]
-use core::cell::Cell;
-use core::{
-    result,
-    sync::atomic::{AtomicUsize, Ordering},
-};
+use alloc::{string::String, vec::Vec};
+use core::result;
 
 use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256, keccak256};
 
@@ -131,105 +125,30 @@ impl Bytecode {
     }
 }
 
-/// Opaque handle valid only at the top of its originating provider's stack.
-#[derive(Debug)]
-pub struct StorageCheckpoint {
-    owner: usize,
-    fallback: Option<Arc<()>>,
-    id: u64,
-}
-
-impl StorageCheckpoint {
-    // Zero is reserved for the allocation-backed fallback. Identity never enters engine state.
-    fn reserve(counter: &AtomicUsize, count: usize) -> Option<usize> {
-        counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(count)).ok()
-    }
-
-    fn next_owner() -> Option<usize> {
-        // Proof targets support pointer-width atomics but not necessarily AtomicU64.
-        static NEXT: AtomicUsize = AtomicUsize::new(1);
-        #[cfg(not(feature = "std"))]
-        {
-            Self::reserve(&NEXT, 1)
-        }
-        #[cfg(feature = "std")]
-        {
-            // Keep concurrent builder workers off a shared cache line between refills.
-            const BATCH: usize = 1024;
-            std::thread_local! {
-                static IDS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
-            }
-            IDS.try_with(|ids| {
-                let (mut next, mut end) = ids.get();
-                if next == end {
-                    next = Self::reserve(&NEXT, BATCH)?;
-                    end = next + BATCH;
-                }
-                ids.set((next + 1, end));
-                Some(next)
-            })
-            .ok()
-            .flatten()
-        }
-    }
-}
-
-/// Stack of engine journal checkpoints addressed by [`StorageCheckpoint`] handles.
-///
-/// Lets engine-backed providers hand out neutral handles while keeping each engine's own
-/// checkpoint type internal.
+/// Provider-owned stack that keeps a single checkpoint inline.
 #[derive(Debug)]
 pub struct CheckpointStack<C> {
-    owner: usize,
-    fallback: Option<Arc<()>>,
-    next_id: u64,
-    // Only nested checkpoints need heap storage for their parents.
-    top: Option<(u64, C)>,
-    parents: Vec<(u64, C)>,
+    top: Option<C>,
+    parents: Vec<C>,
 }
 
 impl<C> Default for CheckpointStack<C> {
     fn default() -> Self {
-        Self { owner: 0, fallback: None, next_id: 0, top: None, parents: Vec::new() }
+        Self { top: None, parents: Vec::new() }
     }
 }
 
 impl<C> CheckpointStack<C> {
-    /// Records an engine checkpoint and returns its handle.
-    pub fn push(&mut self, checkpoint: C) -> StorageCheckpoint {
-        let id = self.next_id;
-        if id == 0 {
-            if let Some(owner) = StorageCheckpoint::next_owner() {
-                self.owner = owner;
-            } else {
-                // Process-wide exhaustion must neither recycle IDs nor fail a valid transaction.
-                self.fallback = Some(Arc::new(()));
-            }
-        }
-        self.next_id = id.checked_add(1).expect("checkpoint ID exhausted");
-        if let Some(parent) = self.top.replace((id, checkpoint)) {
+    /// Records the latest checkpoint.
+    pub fn push(&mut self, checkpoint: C) {
+        if let Some(parent) = self.top.replace(checkpoint) {
             self.parents.push(parent);
         }
-        StorageCheckpoint { owner: self.owner, fallback: self.fallback.clone(), id }
     }
 
-    /// Panics if the handle is stale, foreign, or out of order.
-    fn assert_latest(&self, checkpoint: &StorageCheckpoint) {
-        let same_owner = match (&self.fallback, &checkpoint.fallback) {
-            (None, None) => self.owner == checkpoint.owner,
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-            _ => false,
-        };
-        assert!(
-            same_owner && self.top.as_ref().is_some_and(|(id, _)| *id == checkpoint.id),
-            "stale or out-of-order checkpoint"
-        );
-    }
-
-    /// Removes exactly one checkpoint, validating the handle before changing the stack.
-    pub fn take(&mut self, checkpoint: StorageCheckpoint) -> C {
-        self.assert_latest(&checkpoint);
-        core::mem::replace(&mut self.top, self.parents.pop()).expect("validated checkpoint").1
+    /// Removes the latest checkpoint. Panics if the stack is empty.
+    pub fn pop(&mut self) -> C {
+        core::mem::replace(&mut self.top, self.parents.pop()).expect("no active checkpoint")
     }
 }
 
@@ -376,64 +295,15 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_owner_reservations_never_wrap() {
-        let counter = AtomicUsize::new(usize::MAX - 2);
-        assert_eq!(StorageCheckpoint::reserve(&counter, 2), Some(usize::MAX - 2));
-        assert_eq!(StorageCheckpoint::reserve(&counter, 1), None);
-        assert_eq!(StorageCheckpoint::reserve(&counter, 1), None);
-    }
-
-    #[test]
-    #[should_panic(expected = "stale or out-of-order checkpoint")]
-    fn checkpoint_stack_rejects_foreign_handle_across_workers() {
-        let foreign = std::thread::spawn(|| CheckpointStack::default().push(())).join().unwrap();
-        let mut stack = CheckpointStack::default();
-        stack.push(());
-        stack.take(foreign);
-    }
-
-    #[test]
-    fn checkpoint_stack_rejects_foreign_handle_after_owner_exhaustion() {
-        let exhausted =
-            || CheckpointStack { next_id: 1, fallback: Some(Arc::new(())), ..Default::default() };
-        let mut stack = exhausted();
-        let foreign = exhausted().push(());
-        let own = stack.push(());
-        assert!(std::panic::catch_unwind(|| stack.assert_latest(&foreign)).is_err());
-        stack.take(own);
-    }
-
-    #[test]
-    fn stale_checkpoint_cannot_target_a_reused_depth() {
-        let mut stack = CheckpointStack::default();
-        let first = stack.push(1);
-        // Public commits and reverts consume the handle. Simulate retaining a stale token.
-        let stale = StorageCheckpoint { fallback: first.fallback.clone(), ..first };
-        assert_eq!(stack.take(first), 1);
-        let second = stack.push(2);
-        assert!(std::panic::catch_unwind(|| stack.assert_latest(&stale)).is_err());
-        assert_eq!(stack.take(second), 2);
-    }
-
-    #[test]
     fn checkpoint_stack_reverts_in_reverse_order() {
         let mut stack = CheckpointStack::default();
-        let outer = stack.push("outer");
-        let inner = stack.push("inner");
-        let leaf = stack.push("leaf");
-        assert_eq!(stack.take(leaf), "leaf");
-        assert_eq!(stack.take(inner), "inner");
-        let sibling = stack.push("sibling");
-        assert_eq!(stack.take(sibling), "sibling");
-        assert_eq!(stack.take(outer), "outer");
-    }
-
-    #[test]
-    #[should_panic(expected = "stale or out-of-order checkpoint")]
-    fn checkpoint_stack_rejects_foreign_handle() {
-        let mut stack = CheckpointStack::default();
-        let foreign = CheckpointStack::default().push(());
-        stack.push(());
-        stack.take(foreign);
+        stack.push("outer");
+        stack.push("inner");
+        stack.push("leaf");
+        assert_eq!(stack.pop(), "leaf");
+        assert_eq!(stack.pop(), "inner");
+        stack.push("sibling");
+        assert_eq!(stack.pop(), "sibling");
+        assert_eq!(stack.pop(), "outer");
     }
 }

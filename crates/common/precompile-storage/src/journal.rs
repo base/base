@@ -21,7 +21,7 @@ use revm::context::journaled_state::JournalCheckpoint;
 
 use crate::{
     error::{BasePrecompileError, Result},
-    neutral::{AccountInfo, Bytecode, CheckpointStack, StorageCheckpoint},
+    neutral::{AccountInfo, Bytecode, CheckpointStack},
     provider::{PrecompileStorageProvider, validate_loaded_code_presence},
 };
 
@@ -243,17 +243,17 @@ impl PrecompileStorageProvider for JournalStorageProvider<'_> {
         core::mem::replace(&mut self.caller, caller)
     }
 
-    fn checkpoint(&mut self) -> StorageCheckpoint {
-        self.checkpoints.push(self.internals.checkpoint())
+    fn checkpoint(&mut self) {
+        self.checkpoints.push(self.internals.checkpoint());
     }
 
-    fn checkpoint_commit(&mut self, checkpoint: StorageCheckpoint) {
-        self.checkpoints.take(checkpoint);
+    fn checkpoint_commit(&mut self) {
+        self.checkpoints.pop();
         self.internals.checkpoint_commit();
     }
 
-    fn checkpoint_revert(&mut self, checkpoint: StorageCheckpoint) {
-        self.internals.checkpoint_revert(self.checkpoints.take(checkpoint));
+    fn checkpoint_revert(&mut self) {
+        self.internals.checkpoint_revert(self.checkpoints.pop());
     }
 
     fn metered_keccak256(&mut self, data: &[u8]) -> Result<B256> {

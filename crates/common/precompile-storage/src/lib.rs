@@ -11,7 +11,7 @@ pub use error::{BasePrecompileError, DelegateCallNotAllowed, IntoPrecompileResul
 mod neutral;
 pub use neutral::{
     AccountInfo, Bytecode, CheckpointStack, PrecompileError, PrecompileHalt, PrecompileOutput,
-    PrecompileResult, PrecompileStatus, StorageCheckpoint,
+    PrecompileResult, PrecompileStatus,
 };
 
 mod packing;
@@ -31,9 +31,7 @@ mod registration;
 pub use registration::NativePrecompile;
 
 mod storage_ctx;
-pub use storage_ctx::{
-    CheckpointGuard, StorageCtx, StorageScope, StorageScopeGuard, StorageSession,
-};
+pub use storage_ctx::{CheckpointGuard, StorageCtx};
 
 mod types;
 pub use types::{

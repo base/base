@@ -4,7 +4,7 @@ use alloy_primitives::{Address, B256, LogData, U256};
 
 use crate::{
     error::BasePrecompileError,
-    neutral::{AccountInfo, Bytecode, CheckpointStack, StorageCheckpoint},
+    neutral::{AccountInfo, Bytecode, CheckpointStack},
     provider::{
         KECCAK256_GAS, KECCAK256_WORD_GAS, PrecompileStorageProvider, StorageFeatures,
         validate_loaded_code_presence,
@@ -289,7 +289,7 @@ impl PrecompileStorageProvider for HashMapStorageProvider {
         core::mem::replace(&mut self.caller, caller)
     }
 
-    fn checkpoint(&mut self) -> StorageCheckpoint {
+    fn checkpoint(&mut self) {
         self.snapshots.push(Snapshot {
             internals: self.internals.clone(),
             transient: self.transient.clone(),
@@ -298,15 +298,15 @@ impl PrecompileStorageProvider for HashMapStorageProvider {
             events: self.events.clone(),
             gas_refunded: self.gas_refunded,
             state_gas_used: self.state_gas_used,
-        })
+        });
     }
 
-    fn checkpoint_commit(&mut self, checkpoint: StorageCheckpoint) {
-        self.snapshots.take(checkpoint);
+    fn checkpoint_commit(&mut self) {
+        self.snapshots.pop();
     }
 
-    fn checkpoint_revert(&mut self, checkpoint: StorageCheckpoint) {
-        let snapshot = self.snapshots.take(checkpoint);
+    fn checkpoint_revert(&mut self) {
+        let snapshot = self.snapshots.pop();
         self.internals = snapshot.internals;
         self.transient = snapshot.transient;
         self.accounts = snapshot.accounts;
@@ -562,9 +562,9 @@ mod tests {
     fn checkpoint_revert_restores_internals() {
         let mut p = HashMapStorageProvider::new(1);
         p.sstore(ADDR, KEY, U256::from(1u64)).unwrap();
-        let cp = p.checkpoint();
+        p.checkpoint();
         p.sstore(ADDR, KEY, U256::from(2u64)).unwrap();
-        p.checkpoint_revert(cp);
+        p.checkpoint_revert();
         assert_eq!(p.sload(ADDR, KEY).unwrap(), U256::from(1u64));
     }
 
@@ -572,9 +572,9 @@ mod tests {
     fn checkpoint_revert_restores_transient() {
         let mut p = HashMapStorageProvider::new(1);
         p.tstore(ADDR, KEY, U256::from(10u64)).unwrap();
-        let cp = p.checkpoint();
+        p.checkpoint();
         p.tstore(ADDR, KEY, U256::from(99u64)).unwrap();
-        p.checkpoint_revert(cp);
+        p.checkpoint_revert();
         assert_eq!(p.tload(ADDR, KEY).unwrap(), U256::from(10u64));
     }
 
@@ -583,10 +583,10 @@ mod tests {
         let mut p = HashMapStorageProvider::new(1);
         let code_before = Bytecode::new_legacy([0x60u8, 0x00].as_ref().into());
         p.set_code(ADDR, code_before.clone()).unwrap();
-        let cp = p.checkpoint();
+        p.checkpoint();
         let code_after = Bytecode::new_legacy([0x60u8, 0x01].as_ref().into());
         p.set_code(ADDR, code_after).unwrap();
-        p.checkpoint_revert(cp);
+        p.checkpoint_revert();
         let mut seen_hash = None;
         p.with_account_info(ADDR, &mut |info| {
             seen_hash = Some(info.code_hash);
@@ -601,10 +601,10 @@ mod tests {
         let mut p = HashMapStorageProvider::new(1);
         let event_before = LogData::new_unchecked(vec![], Bytes::from_static(b"before"));
         p.emit_event(ADDR, event_before).unwrap();
-        let cp = p.checkpoint();
+        p.checkpoint();
         let event_after = LogData::new_unchecked(vec![], Bytes::from_static(b"after"));
         p.emit_event(ADDR, event_after).unwrap();
-        p.checkpoint_revert(cp);
+        p.checkpoint_revert();
         let events = p.get_events(ADDR);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].data, Bytes::from_static(b"before"));
@@ -614,10 +614,10 @@ mod tests {
     fn checkpoint_revert_restores_gas_refunded() {
         let mut p = HashMapStorageProvider::new(1);
         p.refund_gas(1_000);
-        let cp = p.checkpoint();
+        p.checkpoint();
         p.refund_gas(500);
         assert_eq!(p.gas_refunded(), 1_500);
-        p.checkpoint_revert(cp);
+        p.checkpoint_revert();
         assert_eq!(p.gas_refunded(), 1_000);
     }
 
@@ -625,30 +625,29 @@ mod tests {
     fn checkpoint_revert_restores_state_gas_used() {
         let mut p = HashMapStorageProvider::new(1);
         p.deduct_state_gas(100).unwrap();
-        let cp = p.checkpoint();
+        p.checkpoint();
         p.deduct_state_gas(50).unwrap();
         assert_eq!(p.state_gas_used(), 150);
-        p.checkpoint_revert(cp);
+        p.checkpoint_revert();
         assert_eq!(p.state_gas_used(), 100);
     }
 
     #[test]
     fn checkpoint_commit_does_not_revert_mutations() {
         let mut p = HashMapStorageProvider::new(1);
-        let cp = p.checkpoint();
+        p.checkpoint();
         p.sstore(ADDR, KEY, U256::from(42u64)).unwrap();
-        p.checkpoint_commit(cp);
+        p.checkpoint_commit();
         assert_eq!(p.sload(ADDR, KEY).unwrap(), U256::from(42u64));
     }
 
     #[test]
-    #[should_panic(expected = "stale or out-of-order checkpoint")]
-    fn checkpoint_commit_rejects_out_of_order_checkpoint() {
+    #[should_panic(expected = "no active checkpoint")]
+    fn checkpoint_commit_rejects_empty_stack() {
         let mut p = HashMapStorageProvider::new(1);
-        let outer = p.checkpoint();
         p.checkpoint();
-
-        p.checkpoint_commit(outer);
+        p.checkpoint_revert();
+        p.checkpoint_commit();
     }
 
     #[test]

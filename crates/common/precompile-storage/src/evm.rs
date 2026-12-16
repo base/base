@@ -17,7 +17,7 @@ use revm::{
 
 use crate::{
     error::{BasePrecompileError, Result},
-    neutral::{AccountInfo, Bytecode, CheckpointStack, StorageCheckpoint},
+    neutral::{AccountInfo, Bytecode, CheckpointStack},
     provider::{
         KECCAK256_GAS, KECCAK256_WORD_GAS, PrecompileStorageProvider, StorageFeatures,
         validate_loaded_code_presence,
@@ -354,17 +354,17 @@ impl PrecompileStorageProvider for EvmPrecompileStorageProvider<'_> {
         core::mem::replace(&mut self.caller, caller)
     }
 
-    fn checkpoint(&mut self) -> StorageCheckpoint {
-        self.checkpoints.push(self.internals.checkpoint())
+    fn checkpoint(&mut self) {
+        self.checkpoints.push(self.internals.checkpoint());
     }
 
-    fn checkpoint_commit(&mut self, checkpoint: StorageCheckpoint) {
-        self.checkpoints.take(checkpoint);
+    fn checkpoint_commit(&mut self) {
+        self.checkpoints.pop();
         self.internals.checkpoint_commit();
     }
 
-    fn checkpoint_revert(&mut self, checkpoint: StorageCheckpoint) {
-        self.internals.checkpoint_revert(self.checkpoints.take(checkpoint));
+    fn checkpoint_revert(&mut self) {
+        self.internals.checkpoint_revert(self.checkpoints.pop());
     }
 }
 
@@ -456,6 +456,18 @@ mod tests {
                         drop(inner);
                         outer.commit();
                     }
+                    "sibling" => {
+                        drop(inner);
+                        let sibling = ctx.checkpoint();
+                        assert_eq!(ctx.tload_unmetered(addr, key).unwrap(), U256::from(11));
+                        ctx.tstore(addr, key, U256::from(33)).unwrap();
+                        drop(sibling);
+                        outer.commit();
+                    }
+                    "exit" => {
+                        drop(inner);
+                        drop(outer);
+                    }
                     "commit" => outer.commit(),
                     "drop" => drop(outer),
                     "inverted_unwind" => {
@@ -467,8 +479,9 @@ mod tests {
             });
         }));
         let value = provider.tload_unmetered(addr, key).unwrap();
-        assert_eq!(value, U256::from(if case == "nested" { 11 } else { 5 }), "{case}");
-        if case == "borrowed" || case == "nested" {
+        let committed = matches!(case, "nested" | "sibling");
+        assert_eq!(value, U256::from(if committed { 11 } else { 5 }), "{case}");
+        if committed || matches!(case, "borrowed" | "exit") {
             result.unwrap();
         } else if case.ends_with("unwind") {
             assert_eq!(result.unwrap_err().downcast_ref::<&str>(), Some(&"original panic"));
@@ -479,7 +492,16 @@ mod tests {
 
     #[rstest::rstest]
     fn guard_cleanup_preserves_parent(
-        #[values("nested", "commit", "drop", "borrowed", "inverted_unwind", "borrowed_unwind")]
+        #[values(
+            "nested",
+            "sibling",
+            "exit",
+            "commit",
+            "drop",
+            "borrowed",
+            "inverted_unwind",
+            "borrowed_unwind"
+        )]
         case: &str,
         #[values(true, false)] metered: bool,
     ) {
@@ -506,34 +528,23 @@ mod tests {
     fn check_nested_checkpoints(provider: &mut impl PrecompileStorageProvider) {
         let addr = Address::repeat_byte(0x42);
         let key = U256::from(7);
-        let outer = provider.checkpoint();
+        provider.checkpoint();
         provider.tstore(addr, key, U256::ONE).unwrap();
-        let committed = provider.checkpoint();
+        provider.checkpoint();
         provider.tstore(addr, key, U256::from(2)).unwrap();
-        provider.checkpoint_commit(committed);
+        provider.checkpoint_commit();
         assert_eq!(provider.tload_unmetered(addr, key).unwrap(), U256::from(2));
 
-        let inner = provider.checkpoint();
+        provider.checkpoint();
         provider.tstore(addr, key, U256::from(3)).unwrap();
-        let mut foreign = HashMapStorageProvider::new(1);
-        assert!(
-            catch_unwind(AssertUnwindSafe(|| provider.checkpoint_commit(foreign.checkpoint())))
-                .is_err()
-        );
-        assert!(
-            catch_unwind(AssertUnwindSafe(|| provider.checkpoint_revert(foreign.checkpoint())))
-                .is_err()
-        );
         assert_eq!(provider.tload_unmetered(addr, key).unwrap(), U256::from(3));
-        provider.checkpoint_revert(inner);
+        provider.checkpoint_revert();
         assert_eq!(provider.tload_unmetered(addr, key).unwrap(), U256::from(2));
-        provider.checkpoint_revert(outer);
+        provider.checkpoint_revert();
         assert_eq!(provider.tload_unmetered(addr, key).unwrap(), U256::ZERO);
 
-        assert!(
-            catch_unwind(AssertUnwindSafe(|| provider.checkpoint_commit(foreign.checkpoint())))
-                .is_err()
-        );
+        assert!(catch_unwind(AssertUnwindSafe(|| provider.checkpoint_commit())).is_err());
+        assert!(catch_unwind(AssertUnwindSafe(|| provider.checkpoint_revert())).is_err());
     }
 
     #[test]

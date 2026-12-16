@@ -8,7 +8,7 @@ use alloy_primitives::{Address, B256, KECCAK256_EMPTY, LogData, U256, keccak256}
 
 use crate::{
     error::{BasePrecompileError, Result},
-    neutral::{AccountInfo, Bytecode, StorageCheckpoint},
+    neutral::{AccountInfo, Bytecode},
 };
 
 /// Yellow Paper `G_keccak256`: base gas of a Keccak256 hash.
@@ -123,15 +123,12 @@ pub trait PrecompileStorageProvider {
     /// Replaces the current caller address and returns the previous caller.
     fn replace_caller(&mut self, caller: Address) -> Address;
 
-    /// Creates a new journal checkpoint for atomic state management.
-    fn checkpoint(&mut self) -> StorageCheckpoint;
-    /// Commits the most recently created active checkpoint.
-    ///
-    /// # Panics
-    /// Panics if there is no active checkpoint or the handle is stale, foreign or out of order.
-    fn checkpoint_commit(&mut self, checkpoint: StorageCheckpoint);
-    /// Reverts the top checkpoint. Panics on a stale, foreign, or out-of-order handle.
-    fn checkpoint_revert(&mut self, checkpoint: StorageCheckpoint);
+    /// Opens a checkpoint on this provider's stack. Checkpoints close in strict LIFO order.
+    fn checkpoint(&mut self);
+    /// Commits the latest checkpoint. Panics if this provider has no open checkpoint.
+    fn checkpoint_commit(&mut self);
+    /// Reverts the latest checkpoint. Panics if this provider has no open checkpoint.
+    fn checkpoint_revert(&mut self);
 
     /// Computes keccak256 and charges the appropriate gas.
     fn metered_keccak256(&mut self, data: &[u8]) -> Result<B256> {
