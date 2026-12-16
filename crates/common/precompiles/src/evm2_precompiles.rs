@@ -62,7 +62,8 @@ impl BaseNativePrecompile {
         })
     }
 
-    /// Returns the precompile identifier reported for a fixed-address native precompile.
+    /// Returns the precompile identifier: the revm id for a fixed-address native precompile, and
+    /// the unqualified variant name for a B-20 token (revm appends `@<token address>`).
     pub const fn id(self) -> &'static str {
         match self {
             Self::B20Factory => B20Factory::ID,
@@ -89,7 +90,8 @@ impl BaseNativePrecompile {
 ///
 /// Every other address is served by the wrapped static set. Native precompiles price storage with
 /// the Osaka gas schedule, matching the revm dispatch, and reject `DELEGATECALL`/`CALLCODE`.
-/// They cannot be relocated with [`PrecompileProvider::move_precompiles`].
+/// They cannot be relocated with [`PrecompileProvider::move_precompiles`]. A static precompile
+/// moved onto a native address replaces the native one there, as in revm's `PrecompilesMap`.
 #[derive(Debug, Clone)]
 pub struct BaseEvm2Precompiles<T: EvmTypes, O = NoopPrecompileCallObserver> {
     inner: Precompiles<T>,
@@ -141,20 +143,32 @@ impl<T: EvmTypes, O> BaseEvm2Precompiles<T, O> {
 
     /// Returns the native precompile served at `address`, if any.
     ///
-    /// Fixed-address native precompiles take precedence over the static set, which takes
-    /// precedence over B-20 token addresses.
+    /// The static set takes precedence, so a static precompile moved onto a native address
+    /// replaces it. The two sets are otherwise disjoint.
     pub fn native(&self, address: &Address) -> Option<BaseNativePrecompile> {
+        if self.inner.as_map().contains(address) {
+            return None;
+        }
+        self.native_outside_static(address)
+    }
+
+    /// Returns the native precompile at `address`, ignoring the static set.
+    fn native_outside_static(&self, address: &Address) -> Option<BaseNativePrecompile> {
         if let Some((_, native)) =
             BaseNativePrecompile::fixed_at(self.upgrade).find(|(fixed, _)| fixed == address)
         {
             return Some(native);
         }
-        if !self.upgrade.is_feature_enabled(BaseFeature::TokenPrecompiles)
-            || self.inner.as_map().contains(address)
-        {
+        if !self.upgrade.is_feature_enabled(BaseFeature::TokenPrecompiles) {
             return None;
         }
         B20Variant::from_address(*address).map(BaseNativePrecompile::B20Token)
+    }
+
+    /// Fixed-address native precompiles not shadowed by a moved static precompile.
+    fn fixed_natives(&self) -> impl Iterator<Item = (Address, BaseNativePrecompile)> + '_ {
+        BaseNativePrecompile::fixed_at(self.upgrade)
+            .filter(|(address, _)| !self.inner.as_map().contains(address))
     }
 }
 
@@ -171,13 +185,19 @@ impl<T: EvmTypes, O: PrecompileCallObserver> BaseEvm2Precompiles<T, O> {
     {
         let upgrade = self.upgrade;
         let observer = self.observer.clone();
-        let calldata = message.input.as_owned().map_or_else(
-            || Cow::Owned(evm.message_input(message).to_vec()),
-            |bytes| Cow::Borrowed(bytes.as_ref()),
-        );
+        let direct_call = message.is_direct_call();
+        let calldata = if direct_call {
+            message.input.as_owned().map_or_else(
+                || Cow::Owned(evm.message_input(message).to_vec()),
+                |bytes| Cow::Borrowed(bytes.as_ref()),
+            )
+        } else {
+            // A delegated call is rejected before the calldata is read.
+            Cow::Borrowed(&[][..])
+        };
         let calldata = calldata.as_ref();
         StorageCtx::enter_direct_call(
-            message.is_direct_call(),
+            direct_call,
             || {
                 Evm2PrecompileStorageProvider::new(
                     evm,
@@ -234,7 +254,7 @@ where
 {
     fn addresses(&self) -> Vec<Address> {
         let mut addresses = self.inner.addresses();
-        addresses.extend(BaseNativePrecompile::fixed_at(self.upgrade).map(|(address, _)| address));
+        addresses.extend(self.fixed_natives().map(|(address, _)| address));
         addresses
     }
 
@@ -248,7 +268,7 @@ where
     fn precompile_ids(&self) -> Vec<(Address, PrecompileId)> {
         let mut ids = self.inner.precompile_ids();
         ids.extend(
-            BaseNativePrecompile::fixed_at(self.upgrade).map(|(address, native)| {
+            self.fixed_natives().map(|(address, native)| {
                 (address, PrecompileId::Custom(Cow::Borrowed(native.id())))
             }),
         );
@@ -256,7 +276,7 @@ where
     }
 
     fn contains(&self, address: &Address) -> bool {
-        self.native(address).is_some() || self.inner.as_map().contains(address)
+        self.inner.as_map().contains(address) || self.native_outside_static(address).is_some()
     }
 
     fn move_precompiles(
@@ -276,5 +296,157 @@ where
             Some(native) => Some(self.run_native(native, evm, message, gas)),
             None => self.inner.execute(evm, message, gas),
         }
+    }
+}
+
+#[cfg(all(test, feature = "revm"))]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use alloy_evm::precompiles::Precompile as _;
+    use alloy_primitives::{Bytes, address};
+    use alloy_sol_types::SolError;
+    use base_precompile_storage::DelegateCallNotAllowed;
+    use evm2::{
+        BaseEvmConfigSelector, Evm, EvmTypesHost, Precompiles, SpecId, env::BlockEnv,
+        evm::InMemoryDB, interpreter::MessageKind, registry::TxRegistry,
+    };
+
+    use super::*;
+    use crate::{B20Variant, BasePrecompiles};
+
+    /// Minimal EVM types whose extension reports a transaction origin, as native precompiles need.
+    #[derive(Debug)]
+    struct TestTypes;
+
+    #[derive(Debug, Default)]
+    struct TestExt;
+
+    impl Evm2TxOrigin for TestExt {
+        fn tx_origin(&self) -> Address {
+            Address::ZERO
+        }
+    }
+
+    impl EvmTypesHost for TestTypes {
+        type ConfigSelector = BaseEvmConfigSelector;
+        type SpecId = SpecId;
+        type Tx = ();
+        type EvmExt = TestExt;
+        type MessageExt = ();
+        type MessageResultExt = ();
+        type TxEnvExt = ();
+        type TxResultExt = ();
+        type BlockEnvExt = ();
+        type Host<'a> = Evm<'a, Self>;
+    }
+
+    /// A B-20 stablecoin token address (prefix `0xb2`, discriminant at byte 10).
+    const STABLECOIN_TOKEN: Address = address!("0xb200000000000000000001aaaaaaaaaaaaaaaaaa");
+
+    fn provider(upgrade: BaseUpgrade) -> BaseEvm2Precompiles<TestTypes> {
+        BaseEvm2Precompiles::new(Precompiles::base(SpecId::OSAKA), upgrade)
+    }
+
+    /// Addresses and ids of native precompiles, without the shared static set.
+    type NativeIds = BTreeSet<(Address, String)>;
+
+    /// The native precompiles each engine (evm2, revm) installs at `upgrade`.
+    fn native_ids(upgrade: BaseUpgrade) -> (NativeIds, NativeIds) {
+        let statics: BTreeSet<_> =
+            Precompiles::<TestTypes>::base(SpecId::OSAKA).addresses().into_iter().collect();
+        let evm2 = provider(upgrade)
+            .precompile_ids()
+            .into_iter()
+            .filter(|(address, _)| !statics.contains(address))
+            .map(|(address, id)| (address, id.name().to_string()))
+            .collect();
+        let revm_map = BasePrecompiles::new_with_spec(upgrade).install();
+        let revm_statics: BTreeSet<_> =
+            BasePrecompiles::new_with_spec(upgrade).precompiles().addresses().copied().collect();
+        let revm = revm_map
+            .addresses()
+            .filter(|address| !revm_statics.contains(*address))
+            .map(|address| {
+                let id = revm_map.get(address).unwrap().precompile_id().name().to_string();
+                (*address, id)
+            })
+            .collect();
+        (evm2, revm)
+    }
+
+    #[test]
+    fn native_set_matches_revm_at_every_upgrade() {
+        for upgrade in BaseUpgrade::EXECUTION_VARIANTS {
+            let (evm2, revm) = native_ids(upgrade);
+            assert_eq!(evm2, revm, "native precompiles diverge at {upgrade:?}");
+            let provider = provider(upgrade);
+            let tokens = upgrade.is_feature_enabled(BaseFeature::TokenPrecompiles);
+            assert_eq!(provider.contains(&STABLECOIN_TOKEN), tokens, "{upgrade:?}");
+            assert_eq!(
+                revm_contains(upgrade, STABLECOIN_TOKEN),
+                tokens,
+                "revm token lookup at {upgrade:?}"
+            );
+            // B-20 tokens resolve on lookup but are neither listed nor pre-warmed.
+            assert!(!provider.addresses().contains(&STABLECOIN_TOKEN));
+            let mut warm = PrewarmSet::new();
+            provider.warm_addresses(&mut warm);
+            assert!(!warm.is_warm(&STABLECOIN_TOKEN));
+            for (address, _) in &evm2 {
+                assert!(warm.is_warm(address) && provider.contains(address), "{upgrade:?}");
+            }
+        }
+    }
+
+    fn revm_contains(upgrade: BaseUpgrade, address: Address) -> bool {
+        BasePrecompiles::new_with_spec(upgrade).install().get(&address).is_some()
+    }
+
+    #[test]
+    fn static_precompile_moved_onto_a_native_address_replaces_it() {
+        let identity = address!("0x0000000000000000000000000000000000000004");
+        let mut provider = provider(BaseUpgrade::Cobalt);
+        provider.move_precompiles(&[(identity, TxContextStorage::ADDRESS)]).unwrap();
+
+        assert_eq!(provider.native(&TxContextStorage::ADDRESS), None);
+        let ids = provider.precompile_ids();
+        let at_target: Vec<_> =
+            ids.iter().filter(|(address, _)| *address == TxContextStorage::ADDRESS).collect();
+        assert_eq!(at_target.len(), 1, "the moved precompile is listed once: {at_target:?}");
+        assert_eq!(at_target[0].1, PrecompileId::Identity);
+        assert_eq!(
+            provider.addresses().iter().filter(|a| **a == TxContextStorage::ADDRESS).count(),
+            1
+        );
+    }
+
+    #[test]
+    fn native_precompiles_reject_delegated_calls() {
+        let mut evm = Evm::<TestTypes>::new(
+            SpecId::OSAKA,
+            BlockEnv::<TestTypes>::default(),
+            TxRegistry::new(),
+            InMemoryDB::default(),
+            Precompiles::base(SpecId::OSAKA),
+        );
+        let mut provider = provider(BaseUpgrade::Cobalt);
+        for target in [TxContextStorage::ADDRESS, STABLECOIN_TOKEN] {
+            let message = Message::<TestTypes> {
+                kind: MessageKind::DelegateCall,
+                destination: Address::repeat_byte(0x11),
+                call_target: target,
+                input: Bytes::from_static(&[0xde, 0xad, 0xbe, 0xef]).into(),
+                gas_limit: 100_000,
+                ..Default::default()
+            };
+            let mut gas = GasTracker::new(message.gas_limit);
+            let result = provider.execute(&mut evm, &message, &mut gas).expect("native target");
+            let Err(PrecompileError::Revert(output)) = result else {
+                panic!("{target}: expected a revert, got {result:?}");
+            };
+            assert_eq!(output, Bytes::from(DelegateCallNotAllowed {}.abi_encode()), "{target}");
+        }
+        assert_eq!(B20Variant::from_address(STABLECOIN_TOKEN), Some(B20Variant::Stablecoin));
     }
 }
