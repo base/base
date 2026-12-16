@@ -146,7 +146,7 @@ impl<C> CheckpointStack<C> {
         let id = self.next_id;
         self.next_id = id.checked_add(1).expect("checkpoint ID exhausted");
         self.checkpoints.push((id, checkpoint));
-        StorageCheckpoint { owner: self.owner.get_or_insert_default().clone(), id }
+        StorageCheckpoint { owner: Arc::clone(self.owner.get_or_insert_default()), id }
     }
 
     /// Panics if the handle is stale, foreign, or out of order.
