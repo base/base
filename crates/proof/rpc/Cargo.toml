@@ -52,4 +52,5 @@ backon.workspace = true
 moka = { workspace = true, features = ["future"] }
 
 [dev-dependencies]
+metrics-util = { workspace = true, features = ["debugging"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }

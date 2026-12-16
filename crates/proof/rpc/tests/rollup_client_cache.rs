@@ -13,6 +13,7 @@ use std::{
 
 use alloy_primitives::B256;
 use base_proof_rpc::{RollupClient, RollupProvider, RpcClientConfig};
+use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 use serde_json::Value;
 use url::Url;
 
@@ -108,8 +109,12 @@ async fn fresh_output_at_block_bypasses_and_updates_cache() {
     let fresh_root: B256 = fresh_root_hex.parse().expect("fresh root");
 
     let (url, calls, server) = start_output_rpc(vec![stale_root_hex, fresh_root_hex], block_number);
-    let client = RollupClient::new(RpcClientConfig::new(url).with_timeout(Duration::from_secs(5)))
-        .expect("rollup client");
+    let recorder = DebuggingRecorder::new();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let config = RpcClientConfig::new(url)
+        .with_timeout(Duration::from_secs(5))
+        .with_metrics_prefix("proposer");
+    let client = RollupClient::new(config).expect("rollup client");
 
     let first = client.output_at_block(block_number).await.expect("first cached read");
     assert_eq!(first.output_root, stale_root);
@@ -129,4 +134,14 @@ async fn fresh_output_at_block_bypasses_and_updates_cache() {
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 
     server.join().expect("mock server");
+
+    let snapshot = recorder.snapshotter().snapshot().into_vec();
+    for (name, count) in [("proposer_cache_misses_total", 1), ("proposer_cache_hits_total", 2)] {
+        assert!(
+            snapshot.iter().any(|(key, _, _, value)| {
+                key.key().name() == name && *value == DebugValue::Counter(count)
+            }),
+            "expected {name} to be {count}"
+        );
+    }
 }

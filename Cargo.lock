@@ -5431,6 +5431,7 @@ dependencies = [
  "base-optimism-rpc",
  "base-retry",
  "metrics",
+ "metrics-util",
  "moka",
  "serde",
  "serde_json",

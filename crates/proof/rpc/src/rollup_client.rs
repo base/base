@@ -40,7 +40,11 @@ impl RollupClient {
             config.skip_tls_verify,
         )?);
 
-        let output_cache = MeteredCache::with_capacity("rollup_output_at_block", config.cache_size);
+        let mut output_cache =
+            MeteredCache::with_capacity("rollup_output_at_block", config.cache_size);
+        if let Some(prefix) = &config.metrics_prefix {
+            output_cache = output_cache.with_metrics_prefix(prefix);
+        }
 
         Ok(Self { provider, output_cache, retry_config: config.retry_config })
     }
