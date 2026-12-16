@@ -247,13 +247,12 @@ fn balance_check_disabled_matches_revm() {
     assert!(fees < U256::from(GAS_LIMIT) * U256::from(max_fee), "fees must be below max upfront");
     // Empty, short of the fees, exactly the fees, and the fees plus more than the gas.
     let balances = [U256::ZERO, fees / U256::from(2), fees, fees + gas_cost * U256::from(2)];
-    for (fee_charge, balance) in [true].into_iter().flat_map(|f| balances.map(|b| (f, b))) {
+    for balance in balances {
         let evm2 = {
             let spec = BaseSpecId::new(BaseUpgrade::Isthmus);
             let mut version = Version::new(spec.into());
             version.features.remove(EvmFeatures::BALANCE_CHECK);
             version.features.remove(EvmFeatures::BALANCE_TOP_UP);
-            version.features.set(EvmFeatures::FEE_CHARGE, fee_charge);
             let mut db = InMemoryDB::default();
             db.insert_account_info(&SENDER, evm2::AccountInfo { balance, ..Default::default() });
             let block = BlockEnv::<BaseEvmTypes> {
@@ -300,7 +299,6 @@ fn balance_check_disabled_matches_revm() {
             db.insert_account_info(SENDER, RevmAccountInfo { balance, ..Default::default() });
             let mut cfg = CfgEnv::new_with_spec(RevmBaseSpecId::new(BaseUpgrade::Isthmus));
             cfg.disable_balance_check = true;
-            cfg.disable_fee_charge = !fee_charge;
             let mut evm = Context::base()
                 .with_db(db)
                 .with_chain(L1BlockInfo {
@@ -337,6 +335,6 @@ fn balance_check_disabled_matches_revm() {
                 (result.is_success(), sender, target)
             })
         };
-        assert_eq!(evm2, revm, "balance {balance}, fee charge {fee_charge}");
+        assert_eq!(evm2, revm, "balance {balance}");
     }
 }

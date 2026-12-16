@@ -129,7 +129,7 @@ impl BaseEvmTypes {
         // Deposits cannot fail fatally per the OP-stack spec (the revm reference catches every
         // transaction-level error in `catch_error` and returns a failed deposit); only database
         // and unrecoverable execution (`Fatal`) errors propagate, and any other handler error
-        // settles as a failed deposit. `execute_initial_frame` below returns only those two.
+        // settles as a failed deposit.
         let frame = match prepare_initial_frame(
             host,
             tx.from,
@@ -149,8 +149,16 @@ impl BaseEvmTypes {
             chain_id: U256::from(host.version().chain_id),
             ..TxEnvExt::default()
         };
+        // As with prepare_initial_frame, only database and unrecoverable execution errors
+        // propagate; any other error settles as a failed deposit.
         let result =
-            execute_initial_frame(host, frame, &mut tx_gas, execution_gas_limit, reservoir)?;
+            match execute_initial_frame(host, frame, &mut tx_gas, execution_gas_limit, reservoir)
+                .map_err(HandlerError::from)
+            {
+                Ok(result) => result,
+                Err(err @ (HandlerError::Database(_) | HandlerError::Fatal(_))) => return Err(err),
+                Err(_) => return Ok(Self::failed_deposit(host, start, tx)),
+            };
 
         // A halt has no L2 fee payer to refund, so it is charged the full gas limit. evm2 has
         // already rolled back the execution state; the mint and nonce bump are retained. A
