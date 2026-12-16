@@ -141,8 +141,13 @@ mod tests {
     /// populated slots and with the empty Ecotone scalars that fall back to the Bedrock formula.
     #[test]
     fn read_fee_params_matches_revm() {
-        // Distinct bytes in every slot, so a field read from the wrong slot or offset shows up.
-        let populated = |slot: u8| U256::from_be_bytes([slot.wrapping_mul(0x1f) | 1; 32]);
+        // A distinct byte at every position of every slot, so a field read from the wrong slot or
+        // byte offset shows up.
+        let populated = |slot: u8| {
+            U256::from_be_bytes::<32>(core::array::from_fn(|i| {
+                slot.wrapping_mul(32).wrapping_add(i as u8 + 1)
+            }))
+        };
         let empty_scalars = |slot: u8| match slot {
             3 | 7 => U256::ZERO,
             _ => populated(slot),
