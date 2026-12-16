@@ -157,8 +157,7 @@ impl PolicyRegistryV2 {
         policy_id: u64,
         account: Address,
     ) -> Result<bool> {
-        let (children, len) = storage.read_children_inline(policy_id)?;
-        for &child in &children[..len] {
+        for &child in storage.read_children_inline(policy_id)?.as_slice() {
             if self.is_authorized(storage, child, account)? {
                 return Ok(true);
             }
@@ -174,8 +173,7 @@ impl PolicyRegistryV2 {
         policy_id: u64,
         account: Address,
     ) -> Result<bool> {
-        let (children, len) = storage.read_children_inline(policy_id)?;
-        for &child in &children[..len] {
+        for &child in storage.read_children_inline(policy_id)?.as_slice() {
             if !self.is_authorized(storage, child, account)? {
                 return Ok(false);
             }

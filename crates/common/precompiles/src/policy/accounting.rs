@@ -5,6 +5,32 @@ use alloc::vec::Vec;
 use alloy_primitives::{Address, LogData, U256};
 use base_precompile_storage::Result;
 
+/// Composite child-policy IDs stored either inline on the stack (for the common `<= 4` case) or
+/// on the heap if a policy ever has more than 4 children.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChildPolicyIds {
+    /// Up to 4 child IDs stored inline without heap allocation.
+    Inline {
+        /// Packed child policy IDs; elements `..len` are valid.
+        ids: [u64; 4],
+        /// Number of valid IDs in `ids` (`0..=4`).
+        len: usize,
+    },
+    /// Heap-allocated fallback for composite policies with more than 4 children.
+    Heap(Vec<u64>),
+}
+
+impl ChildPolicyIds {
+    /// Returns the child policy IDs as a slice.
+    #[inline]
+    pub fn as_slice(&self) -> &[u64] {
+        match self {
+            Self::Inline { ids, len } => &ids[..*len],
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+}
+
 /// Raw storage port the policy-registry logic operates on.
 pub trait PolicyAccounting {
     /// Returns the current call's caller address.
@@ -49,23 +75,10 @@ pub trait PolicyAccounting {
     /// Reads the composite child-policy IDs stored for `policy_id` (empty if none).
     fn read_children(&self, policy_id: u64) -> Result<Vec<u64>>;
 
-    /// Reads up to 4 composite child-policy IDs into a stack array without heap allocation.
-    ///
-    /// Returns a fatal error if storage contains more than 4 child policies so children are never
-    /// silently truncated.
-    fn read_children_inline(&self, policy_id: u64) -> Result<([u64; 4], usize)> {
-        const { assert!(crate::PolicyRegistryV2::MAX_CHILD_POLICIES == 4) };
-        let vec = self.read_children(policy_id)?;
-        if vec.len() > 4 {
-            return Err(base_precompile_storage::BasePrecompileError::Fatal(alloc::format!(
-                "composite policy child count {} exceeds inline capacity 4",
-                vec.len()
-            )));
-        }
-        let mut buf = [0u64; 4];
-        let len = vec.len();
-        buf[..len].copy_from_slice(&vec);
-        Ok((buf, len))
+    /// Reads composite child-policy IDs without heap allocation for the common `<= 4` case,
+    /// falling back to a heap `Vec` if a policy ever has more than 4 children.
+    fn read_children_inline(&self, policy_id: u64) -> Result<ChildPolicyIds> {
+        Ok(ChildPolicyIds::Heap(self.read_children(policy_id)?))
     }
 
     /// Replaces the composite child-policy set for `policy_id` in full.
