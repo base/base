@@ -27,8 +27,8 @@ use reth_transaction_pool::{
 use revm::{database::TransitionState, state::EvmState};
 
 use crate::{
-    BasePooledTx, BestTransactionPriority, UnifiedTipPriority, ValidityPoolFullReason,
-    ValidityPoolMetrics, ValidityPredicate,
+    BasePooledTx, BestTransactionPriority, DORMANCY_MERGE_CHUNK, UnifiedTipPriority,
+    ValidityPoolFullReason, ValidityPoolMetrics, ValidityPredicate,
     best::MergeSource,
     dormancy::{Dormancy, DormantSlot, SetAsideIndex},
 };
@@ -2383,6 +2383,13 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         if self.dormancy.owner != Some(build) {
             return;
         }
+        // The canary's verdicts hold only while the tip they were reached on does.
+        let matched = std::mem::take(&mut self.dormancy.canary_matched);
+        if self.dormancy.tip.is_some() {
+            for hash in matched {
+                self.wake(hash);
+            }
+        }
         self.dormancy.forget_build();
         if self.dormancy.tip.is_none() {
             self.empty_dormancy();
@@ -2419,6 +2426,8 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         if self.dormancy.tip.is_none() {
             self.empty_dormancy();
         }
+        // The tip is final once its parks are merged; what is dormant on it is checked anew.
+        self.dormancy.restart_canary();
         self.dormancy.owner = None;
         ValidityPoolMetrics::dormant_transactions().set(self.dormancy.len() as f64);
     }
@@ -2475,12 +2484,70 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         Some(candidates)
     }
 
-    /// The tip to classify the queue against, while anything is queued and no
-    /// discarded index is set aside.
+    /// The canary's next dormant transactions blocked on state, to re-evaluate
+    /// against the state of canonical block `canonical`; none unless
+    /// `canonical` is the tip.
+    pub(crate) fn take_canary(
+        &mut self,
+        canonical: BlockNumHash,
+    ) -> Vec<Arc<ValidPoolTransaction<T>>> {
+        if self.dormancy.tip != Some(canonical) {
+            return Vec::new();
+        }
+        let hashes = self.dormancy.take_canary();
+        hashes.iter().filter_map(|hash| self.hashes.get(hash).cloned()).collect()
+    }
+
+    /// Wakes each of `runnable`, canary transactions taken at `tip` whose
+    /// predicates all hold on top of it, that is still pooled and dormant,
+    /// counting each as a false dormancy. Ignored unless the tip is still
+    /// `tip`, since a verdict on another tip's state proves nothing. While the
+    /// owning build runs on a snapshot that left them out, they stay dormant
+    /// until its seal, so that its commits still wake them into it.
+    pub(crate) fn wake_runnable(
+        &mut self,
+        tip: BlockNumHash,
+        runnable: &[Arc<ValidPoolTransaction<T>>],
+    ) {
+        if self.dormancy.tip != Some(tip) {
+            return;
+        }
+        let defer = *self.dormancy.owner_snapshot_taken.get_mut();
+        let mut detected = 0;
+        for transaction in runnable {
+            let hash = *transaction.hash();
+            if !self.hashes.get(&hash).is_some_and(|pooled| Arc::ptr_eq(pooled, transaction))
+                || !self.dormancy.is_dormant(&hash)
+            {
+                continue;
+            }
+            if defer {
+                detected += u64::from(self.dormancy.canary_matched.insert(hash));
+            } else {
+                self.wake(hash);
+                detected += 1;
+            }
+        }
+        if detected > 0 {
+            ValidityPoolMetrics::false_dormancy().increment(detected);
+            ValidityPoolMetrics::dormant_transactions().set(self.dormancy.len() as f64);
+        }
+    }
+
+    /// Whether `hash` is dormant.
+    #[cfg(test)]
+    pub(crate) fn is_dormant(&self, hash: &TxHash) -> bool {
+        self.dormancy.is_dormant(hash)
+    }
+
+    /// The tip to classify the queue against, and to run the canary on, while
+    /// anything is queued or left for the canary to check and no discarded
+    /// index is set aside.
     pub(crate) fn classification_tip(&self) -> Option<BlockNumHash> {
-        self.dormancy
-            .tip
-            .filter(|_| !self.dormancy.queue.is_empty() && self.dormancy.set_aside.is_none())
+        self.dormancy.tip.filter(|_| {
+            (!self.dormancy.queue.is_empty() || self.dormancy.canary_pending())
+                && self.dormancy.set_aside.is_none()
+        })
     }
 
     /// Makes each of `dormant`, which a classification taken at `tip` found
@@ -2593,18 +2660,27 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         ValidityPoolMetrics::dormant_transactions().set(0.0);
     }
 
-    /// Puts back into snapshots the transactions of the index a discard set
-    /// aside and queues them for classification against the tip. Returns the
-    /// set-aside index for the caller to free after releasing the lock.
-    pub(crate) fn restore_dormancy(&mut self) -> Option<SetAsideIndex> {
-        let set_aside = self.dormancy.set_aside.take();
-        for (hash, (slot, _)) in set_aside.iter().flat_map(|index| &index.entries) {
-            self.make_ready(*slot);
-            if self.hashes.contains_key(hash) {
-                self.dormancy.queue.insert(*hash);
+    /// Puts back into snapshots up to [`DORMANCY_MERGE_CHUNK`] transactions of
+    /// the index a discard set aside and queues them for classification
+    /// against the tip. The index stays set aside, so the owning build's
+    /// snapshot offers every transaction, until its last chunk; it then moves
+    /// to `restored` for the caller to free after releasing the lock. Returns
+    /// whether chunks remain: `false` after the last one, or when nothing is
+    /// set aside.
+    pub(crate) fn restore_dormancy(&mut self, restored: &mut Option<SetAsideIndex>) -> bool {
+        let Some(index) = self.dormancy.set_aside.as_mut() else { return false };
+        let chunk: Vec<_> = index.entries.by_ref().take(DORMANCY_MERGE_CHUNK).collect();
+        let remaining = index.entries.len() > 0;
+        if !remaining {
+            *restored = self.dormancy.set_aside.take();
+        }
+        for (hash, (slot, _)) in chunk {
+            self.make_ready(slot);
+            if self.hashes.contains_key(&hash) {
+                self.dormancy.queue.insert(hash);
             }
         }
-        set_aside
+        remaining
     }
 
     /// Records in the fence what a commit of build `build`, which owns the
@@ -5029,11 +5105,13 @@ mod tests {
     }
 
     mod classification {
+        use alloy_primitives::map::B256Set;
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
         use revm::state::{Account, EvmStorageSlot};
         use rstest::rstest;
 
         use super::*;
-        use crate::DORMANCY_FENCE_CAPACITY;
+        use crate::{DORMANCY_CANARY_BUDGET, DORMANCY_FENCE_CAPACITY, DORMANCY_MERGE_CHUNK};
 
         const CONTRACT: Address = Address::repeat_byte(0xc0);
         const SLOT: U256 = U256::from_limbs([1, 0, 0, 0]);
@@ -5316,7 +5394,7 @@ mod tests {
 
             assert!(!pool.dormancy.is_dormant(&parked));
             assert!(pool.take_classification(sealed, usize::MAX).is_none());
-            pool.restore_dormancy();
+            while pool.restore_dormancy(&mut None) {}
             let mut taken = hashes(&pool.take_classification(sealed, usize::MAX).unwrap());
             taken.sort();
             let mut expected = vec![carried, parked];
@@ -5339,7 +5417,7 @@ mod tests {
             let build = pool.begin_build(sealed.hash, 3, Some(&no_writes)).unwrap();
             let _ = pool.best_transactions(BaseOrdering::coinbase_tip(), 0, true);
 
-            pool.restore_dormancy();
+            while pool.restore_dormancy(&mut None) {}
             pool.take_classification(sealed, usize::MAX).unwrap();
             pool.install_classification(sealed, vec![(hash, slot_is_one())]);
 
@@ -5365,6 +5443,210 @@ mod tests {
             assert_eq!(take(&mut pool), Some(vec![]));
             assert_eq!(take(&mut pool), Some(vec![eligible]));
             assert_eq!(take(&mut pool), None);
+        }
+
+        /// Admits a nonce-free transaction of a new signer gated on `predicate`.
+        fn admit_gated(
+            pool: &mut TwoDNoncePool<BasePooledTransaction>,
+            predicate: ValidityPredicate,
+        ) -> TxHash {
+            let transaction = signed_nonce_free_tx(&signer(), 10_000, 0, 1_000)
+                .with_validity_predicates(vec![predicate]);
+            let transaction = valid_pool_transaction(transaction);
+            let hash = *transaction.hash();
+            pool.insert_validated(transaction, 0).unwrap();
+            hash
+        }
+
+        /// Makes each of `dormant` dormant on top of `tip`, as a classification pass does.
+        fn classify_dormant(
+            pool: &mut TwoDNoncePool<BasePooledTransaction>,
+            tip: BlockNumHash,
+            dormant: &[(TxHash, ValidityPredicate)],
+        ) {
+            pool.take_classification(tip, usize::MAX).unwrap();
+            pool.install_classification(tip, dormant.to_vec());
+            assert!(dormant.iter().all(|(hash, _)| pool.dormancy.is_dormant(hash)));
+        }
+
+        /// The hashes the owning build's snapshot offers.
+        fn owner_snapshot(pool: &TwoDNoncePool<BasePooledTransaction>) -> B256Set {
+            pool.best_transactions(BaseOrdering::coinbase_tip(), 0, true)
+                .map(|transaction| *transaction.hash())
+                .collect()
+        }
+
+        #[test]
+        fn the_canary_rotates_through_every_dormant_transaction_blocked_on_state() {
+            let (mut pool, tip) = pool_with_tip();
+            let state_blocked: Vec<_> = (0..=DORMANCY_CANARY_BUDGET)
+                .map(|_| (admit_gated(&mut pool, slot_is_one()), slot_is_one()))
+                .collect();
+            let from_block_ten = ValidityPredicate::BlockNumber {
+                op: ValidityOperator::GreaterThanOrEqual,
+                value: U256::from(10),
+            };
+            let block_bound = admit_gated(&mut pool, from_block_ten.clone());
+            classify_dormant(
+                &mut pool,
+                tip,
+                &[state_blocked.as_slice(), &[(block_bound, from_block_ten)]].concat(),
+            );
+
+            assert!(pool.take_canary(tip).is_empty(), "a classification just checked them");
+
+            let next = carry_to_next_tip(&mut pool, tip);
+            let first = hashes(&pool.take_canary(next));
+            let second = hashes(&pool.take_canary(next));
+            assert_eq!(first.len(), DORMANCY_CANARY_BUDGET);
+            let sampled: B256Set = first.into_iter().chain(second).collect();
+            let expected: B256Set = state_blocked.iter().map(|(hash, _)| *hash).collect();
+            assert_eq!(sampled, expected, "a block-number blocker waits for its height");
+            assert!(pool.take_canary(next).is_empty(), "each was checked at this tip");
+
+            let after = carry_to_next_tip(&mut pool, next);
+            assert_eq!(pool.take_canary(after).len(), DORMANCY_CANARY_BUDGET);
+        }
+
+        /// A runnable verdict wakes the transaction only while the tip it was reached on is still
+        /// the tip; a woken transaction leaves the rotation.
+        #[rstest]
+        #[case::same_tip(false)]
+        #[case::new_tip(true)]
+        fn a_canary_verdict_wakes_only_on_the_tip_it_was_reached_on(#[case] new_tip: bool) {
+            let (mut pool, tip) = pool_with_tip();
+            let hash = admit(&mut pool, &signer(), 1_000);
+            classify_dormant(&mut pool, tip, &[(hash, slot_is_one())]);
+            let reached_on = carry_to_next_tip(&mut pool, tip);
+            let canary = pool.take_canary(reached_on);
+            assert_eq!(hashes(&canary), vec![hash]);
+            let mut current = reached_on;
+            if new_tip {
+                current = carry_to_next_tip(&mut pool, current);
+            }
+
+            pool.wake_runnable(reached_on, &canary);
+            assert_eq!(pool.dormancy.is_dormant(&hash), new_tip);
+            assert_eq!(owner_snapshot(&pool).contains(&hash), !new_tip);
+            let next = carry_to_next_tip(&mut pool, current);
+            assert_eq!(hashes(&pool.take_canary(next)).is_empty(), !new_tip);
+        }
+
+        #[derive(Debug, Clone, Copy)]
+        enum OwnerCommit {
+            BeforeTheCanary,
+            AfterTheCanary,
+            None,
+        }
+
+        /// A canary match while the owning build runs on a snapshot that left the transaction out
+        /// does not take it from that build: a commit writing its location still wakes it into
+        /// the build, exactly once, and without one it wakes at the seal.
+        #[rstest]
+        #[case::commit_before_the_canary(OwnerCommit::BeforeTheCanary)]
+        #[case::commit_after_the_canary(OwnerCommit::AfterTheCanary)]
+        #[case::no_commit(OwnerCommit::None)]
+        fn a_canary_match_leaves_the_owning_builds_wake_to_it(#[case] commit: OwnerCommit) {
+            let (mut pool, tip) = pool_with_tip();
+            let hash = admit(&mut pool, &signer(), 1_000);
+            classify_dormant(&mut pool, tip, &[(hash, slot_is_one())]);
+            let tip = carry_to_next_tip(&mut pool, tip);
+            let no_writes = TransitionState::default();
+            let build = pool.begin_build(tip.hash, tip.number + 1, Some(&no_writes)).unwrap();
+            assert!(!owner_snapshot(&pool).contains(&hash));
+
+            let recorder = DebuggingRecorder::new();
+            metrics::with_local_recorder(&recorder, || {
+                let mut affected = Vec::new();
+                if matches!(commit, OwnerCommit::BeforeTheCanary) {
+                    affected = pool.observe_commit(build, &slots_written([SLOT]));
+                }
+                let canary = pool.take_canary(tip);
+                pool.wake_runnable(tip, &canary);
+                if matches!(commit, OwnerCommit::AfterTheCanary) {
+                    affected = pool.observe_commit(build, &slots_written([SLOT]));
+                }
+                let woken = hashes(&pool.wake_for_commit(build, &affected));
+                let expected =
+                    if matches!(commit, OwnerCommit::None) { vec![] } else { vec![hash] };
+                assert_eq!(woken, expected);
+
+                pool.seal_build(build, B256::repeat_byte(0xaa));
+            });
+            assert!(!pool.dormancy.is_dormant(&hash));
+            assert!(hashes(&pool.wake_for_commit(build, &[hash])).is_empty());
+            assert_eq!(false_dormancies(&recorder), 1, "the miss is counted once, when detected");
+        }
+
+        /// The classifier runs while the canary has something to check at the tip, even with
+        /// nothing queued, and sleeps once it has checked everything.
+        #[test]
+        fn the_classifier_runs_until_the_canary_has_checked_the_tip() {
+            let (mut pool, tip) = pool_with_tip();
+            assert_eq!(pool.classification_tip(), None);
+            let hash = admit(&mut pool, &signer(), 1_000);
+            classify_dormant(&mut pool, tip, &[(hash, slot_is_one())]);
+            assert_eq!(pool.classification_tip(), None, "nothing queued or left to check");
+
+            let next = carry_to_next_tip(&mut pool, tip);
+            assert_eq!(pool.classification_tip(), Some(next));
+            assert_eq!(hashes(&pool.take_canary(next)), vec![hash]);
+            assert_eq!(pool.classification_tip(), None);
+        }
+
+        /// The false dormancies `recorder` counted.
+        fn false_dormancies(recorder: &DebuggingRecorder) -> u64 {
+            recorder
+                .snapshotter()
+                .snapshot()
+                .into_vec()
+                .into_iter()
+                .find_map(|(key, _, _, value)| match value {
+                    DebugValue::Counter(count)
+                        if key.key().name() == "txpool.validity.false_dormancy" =>
+                    {
+                        Some(count)
+                    }
+                    _ => None,
+                })
+                .unwrap_or(0)
+        }
+
+        /// Seals the block after `tip` with nothing written or parked and merges it, so what was
+        /// dormant on `tip` is carried to the returned tip.
+        fn carry_to_next_tip(
+            pool: &mut TwoDNoncePool<BasePooledTransaction>,
+            tip: BlockNumHash,
+        ) -> BlockNumHash {
+            let no_writes = TransitionState::default();
+            let build = pool.begin_build(tip.hash, tip.number + 1, Some(&no_writes)).unwrap();
+            let next = BlockNumHash::new(tip.number + 1, B256::from(U256::from(tip.number + 1)));
+            pool.seal_build(build, next.hash);
+            pool.merge_build_parks(build, Vec::new());
+            pool.release_build(build);
+            next
+        }
+
+        /// A restore makes a set-aside index ready a chunk per lock hold; until its last chunk the
+        /// owning build's snapshot offers every transaction, so none waits on a chunk not yet
+        /// restored.
+        #[test]
+        fn the_owning_snapshot_offers_every_transaction_until_a_restore_ends() {
+            let (mut pool, tip) = pool_with_tip();
+            let dormant: Vec<_> = (0..=DORMANCY_MERGE_CHUNK)
+                .map(|_| (admit(&mut pool, &signer(), 1_000), slot_is_one()))
+                .collect();
+            classify_dormant(&mut pool, tip, &dormant);
+            pool.observe_canonical(BlockNumHash::new(1, B256::repeat_byte(9)), false);
+
+            let mut restored = None;
+            assert!(pool.restore_dormancy(&mut restored));
+            assert!(restored.is_none());
+            assert_eq!(owner_snapshot(&pool).len(), dormant.len());
+            assert!(!pool.restore_dormancy(&mut restored), "no chunk remains after the last");
+            assert!(restored.is_some());
+            assert_eq!(owner_snapshot(&pool).len(), dormant.len());
+            assert_eq!(pool.dormancy.queue.len(), dormant.len());
         }
     }
 }

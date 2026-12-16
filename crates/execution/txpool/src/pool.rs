@@ -153,6 +153,7 @@ impl<T: BasePooledTx> Clone for LaneStore<T> {
 /// transactions against its dormancy tip; see the crate README. Signals
 /// coalesce in a single slot, and the worker exits once the handle drops. A
 /// signal may carry a sender the worker answers once it has handled it.
+#[derive(Clone)]
 struct DormancyClassifier {
     signals: SyncSender<Option<Sender<()>>>,
     /// Set by canonical maintenance so the worker retries a tip whose state
@@ -178,8 +179,8 @@ impl DormancyClassifier {
         Ok(Self { signals, canonical, exited: Arc::default() })
     }
 
-    /// Classifies the queue on every signal, [`DORMANCY_CLASSIFICATION_CHUNK`]
-    /// at a time: each chunk is taken and installed under a short write lock
+    /// Runs the canary and classifies the queue on every signal, the queue
+    /// [`DORMANCY_CLASSIFICATION_CHUNK`] at a time: each chunk is taken and installed under a short write lock
     /// and evaluated without one, until the queue is empty or the tip moves.
     /// Opens the tip's state provider for each wake and drops it before
     /// waiting again, and ignores a tip whose state was unavailable until
@@ -215,6 +216,12 @@ impl DormancyClassifier {
         }
     }
 
+    /// Classifies the queue against `state`, the tip's, after first waking
+    /// those of the canary's next
+    /// [`DORMANCY_CANARY_BUDGET`](crate::DORMANCY_CANARY_BUDGET) dormant
+    /// transactions not yet checked at the tip whose predicates all hold on
+    /// top of it. The canary's sample is taken in the lock hold that takes
+    /// the first chunk.
     fn drain<T: BasePooledTx>(
         pool: &RwLock<TwoDNoncePool<T>>,
         tip: BlockNumHash,
@@ -222,12 +229,30 @@ impl DormancyClassifier {
     ) {
         let mut db = StateProviderDatabase::new(state.into_evm_state_provider());
         let context = PredicateContext { block_number: tip.number.saturating_add(1) };
-        loop {
-            let taken = pool.write().take_classification(tip, DORMANCY_CLASSIFICATION_CHUNK);
-            let Some(chunk) = taken else { break };
-            if chunk.is_empty() {
-                continue;
-            }
+        let (canary, mut taken) = {
+            let mut validity = pool.write();
+            (
+                validity.take_canary(tip),
+                validity.take_classification(tip, DORMANCY_CLASSIFICATION_CHUNK),
+            )
+        };
+        let runnable: Vec<_> = canary
+            .into_iter()
+            .filter(|transaction| {
+                matches!(
+                    ValidityPredicateEvaluation::evaluate(
+                        transaction.transaction.validity_conditions(),
+                        &mut db,
+                        &context,
+                    ),
+                    Ok(ValidityPredicateEvaluation::Matched)
+                )
+            })
+            .collect();
+        if !runnable.is_empty() {
+            pool.write().wake_runnable(tip, &runnable);
+        }
+        while let Some(chunk) = taken {
             let dormant = chunk
                 .iter()
                 .filter_map(|transaction| {
@@ -246,6 +271,7 @@ impl DormancyClassifier {
                 })
                 .collect();
             pool.write().install_classification(tip, dormant);
+            taken = pool.write().take_classification(tip, DORMANCY_CLASSIFICATION_CHUNK);
         }
     }
 
@@ -2978,6 +3004,13 @@ where
         let build = self.validity.pool.write().begin_build(parent, block_number, pre_selection)?;
         let (pool, gate) = (Arc::clone(&self.validity.pool), Arc::clone(&self.dormancy_merge));
         let merger = self.dormancy_merger().cloned();
+        let classifier = self.dormancy_classifier().cloned();
+        // Ending the build's ownership restarts the canary on its tip.
+        let signal = move || {
+            if let Some(classifier) = &classifier {
+                classifier.queued();
+            }
+        };
         Some(DormancyBuild::new(build, move |sealed| {
             let Some((block_hash, parked)) = sealed else {
                 pool.write().abandon_build(build);
@@ -2985,6 +3018,7 @@ where
             };
             if parked.is_empty() {
                 SealMerge::start(pool, None, build, parked).seal_alone(block_hash);
+                signal();
                 return;
             }
             // The seal only moves the tip. The parks merge afterwards on the
@@ -2995,8 +3029,14 @@ where
             let merge = SealMerge::start(Arc::clone(&pool), Some(gate), build, parked);
             pool.write().seal_build(build, block_hash);
             match merger {
-                Some(merger) => merger.run(Box::new(move || merge.run())),
-                None => merge.run(),
+                Some(merger) => merger.run(Box::new(move || {
+                    merge.run();
+                    signal();
+                })),
+                None => {
+                    merge.run();
+                    signal();
+                }
             }
         }))
     }
@@ -3134,14 +3174,24 @@ where
         }
         self.protocol_pool.on_canonical_state_change(update);
         self.sync_base_fee();
-        let mut validity = self.validity.pool.write();
-        validity.observe_canonical(BlockNumHash::new(block_number, block_hash), reorg);
+        self.validity
+            .pool
+            .write()
+            .observe_canonical(BlockNumHash::new(block_number, block_hash), reorg);
         // Discards on the build path only set the index aside; its
-        // transactions become ready again here, and the set-aside index is
-        // freed once the lock is released.
-        let set_aside = validity.restore_dormancy();
-        drop(validity);
-        drop(set_aside);
+        // transactions become ready again here, a chunk per write-lock
+        // hold, and the set-aside index is freed once the lock is released.
+        // Each chunk unlocks fairly so waiting builds and admissions take
+        // the lock before the next chunk.
+        let mut restored = None;
+        loop {
+            let mut validity = self.validity.pool.write();
+            if !validity.restore_dormancy(&mut restored) {
+                break;
+            }
+            RwLockWriteGuard::unlock_fair(validity);
+        }
+        drop(restored);
         // `protocol_pool.on_canonical_state_change` has already advanced the
         // validator's head clock to this block.
         let now_ms = self.validator().validator().block_timestamp_ms();
@@ -9663,7 +9713,7 @@ mod tests {
 
         /// Puts back into snapshots what discards set aside, as canonical maintenance does.
         fn restore(pool: &IntegrationPool) {
-            pool.validity.pool.write().restore_dormancy();
+            while pool.validity.pool.write().restore_dormancy(&mut None) {}
         }
 
         /// Occupies the merger's thread until the returned sender sends or drops, so merges queue
@@ -10278,6 +10328,36 @@ mod tests {
             let no_writes = TransitionState::default();
             let build = pool.begin_dormancy_build(tip, 2, Some(&no_writes)).unwrap();
             assert_eq!(offered(&pool, &build).contains(&admitted), ready);
+        }
+
+        /// A dormant transaction whose predicates all hold on top of the tip, as a missed wake
+        /// leaves one, is woken by the next classification pass.
+        #[tokio::test]
+        async fn a_classification_pass_wakes_a_wrongly_dormant_transaction() {
+            let (pool, client) = dormancy_pool();
+            let slot_is_zero = ValidityPredicate::Storage {
+                address: CONTRACT,
+                slot: SLOT,
+                mask: U256::MAX,
+                op: ValidityOperator::Equal,
+                value: U256::ZERO,
+            };
+            let wrongly = add(&pool, gated(transaction(&client, true), slot_is_zero.clone())).await;
+            let tip = canonical_block(&pool, 1).hash();
+            let no_writes = TransitionState::default();
+            let mut build = pool.begin_dormancy_build(block_hash(0), 1, Some(&no_writes)).unwrap();
+            build.park(wrongly, slot_is_zero);
+            build.seal(tip);
+            pool.dormancy_merge.wait(Duration::from_secs(10));
+
+            // Nothing is admitted: the merge's end alone has the classifier run the canary.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while pool.validity.pool.read().is_dormant(&wrongly) {
+                assert!(Instant::now() < deadline, "the canary did not wake it");
+                std::thread::yield_now();
+            }
+            let build = pool.begin_dormancy_build(tip, 2, Some(&no_writes)).unwrap();
+            assert!(offered(&pool, &build).contains(&wrongly));
         }
 
         #[tokio::test]
