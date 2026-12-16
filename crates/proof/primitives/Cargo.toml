@@ -16,8 +16,6 @@ workspace = true
 # General
 thiserror.workspace = true
 async-trait.workspace = true
-alloy-eips = { workspace = true }
-alloy-chains = { workspace = true }
 alloy-primitives = { workspace = true }
 base-proof-preimage = { workspace = true }
 base-common-genesis = { workspace = true }
@@ -32,8 +30,6 @@ serde_json = { workspace = true, features = ["std"] }
 [features]
 default = []
 std = [
-	"alloy-chains/std",
-	"alloy-eips/std",
 	"alloy-primitives/std",
 	"base-common-genesis/std",
 	"base-proof-preimage/std",
@@ -41,8 +37,6 @@ std = [
 	"thiserror/std",
 ]
 serde = [
-	"alloy-chains/serde",
-	"alloy-eips/serde",
 	"alloy-primitives/serde",
 	"base-common-genesis/serde",
 	"base-proof-preimage/serde",

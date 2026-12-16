@@ -921,8 +921,6 @@ dependencies = [
 name = "base-proof-primitives"
 version = "0.0.0"
 dependencies = [
- "alloy-chains",
- "alloy-eips",
  "alloy-primitives",
  "async-trait",
  "base-common-genesis",

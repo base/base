@@ -1481,25 +1481,6 @@ mod tests {
             }
             Ok(state.revoked.contains(&cert_id))
         }
-
-        async fn owner(&self) -> std::result::Result<Address, ContractError> {
-            Ok(Address::ZERO)
-        }
-
-        async fn revoker(&self) -> std::result::Result<Address, ContractError> {
-            Ok(Address::ZERO)
-        }
-
-        async fn compute_cert_id(&self, cert: Bytes) -> std::result::Result<B256, ContractError> {
-            self.chain
-                .0
-                .lock()
-                .unwrap()
-                .specs
-                .get(cert.as_ref())
-                .map(|spec| spec.revocation_id)
-                .ok_or_else(|| ContractError::validation("unknown certificate"))
-        }
     }
 
     #[derive(Clone, Debug)]
