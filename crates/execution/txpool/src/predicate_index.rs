@@ -18,6 +18,11 @@ use crate::{PredicateContext, ValidityConditions, ValidityOperator, ValidityPred
 /// write, and keeps the common one-member bucket off the larger ordered representation.
 pub const DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD: usize = 2;
 
+/// The number of distinct masks an ordered bucket indexes per comparison kind. Predicates with
+/// any further mask share one set that every write to the bucket's location wakes, so the groups a
+/// write walks do not grow with the number of parked masks.
+pub const MAX_ORDERED_BUCKET_MASKS: usize = 16;
+
 /// Location that currently blocks a parked validity predicate.
 ///
 /// State keys ([`Self::Balance`], [`Self::Nonce`], [`Self::Storage`]) are woken by
@@ -108,7 +113,8 @@ impl ValidityPredicateEvaluation {
 ///
 /// Buckets start as compact hash sets. Once a state bucket reaches `ordered_threshold`, it is
 /// converted for the rest of the build into an ordered representation. The latter wakes only
-/// false predicates whose comparison can become true for the observed old/new state transition.
+/// false predicates whose comparison can become true for the observed old/new state transition,
+/// except predicates beyond [`MAX_ORDERED_BUCKET_MASKS`], which every write wakes.
 #[derive(Debug)]
 pub struct ParkedPredicateIndex<T> {
     blockers: HashMap<ValidityPredicateKey, PredicateBucket>,
@@ -136,6 +142,7 @@ struct OrderedPredicateBucket {
     equal: U256Map<U256Map<B256Set>>,
     not_equal: U256Map<B256Set>,
     never: B256Set,
+    overflow: B256Set,
     len: usize,
 }
 
@@ -506,12 +513,18 @@ impl OrderedPredicateBucket {
         let Some((mask, kind)) = ordered_predicate(predicate) else { return };
         let hashes = match kind {
             OrderedPredicateKind::Threshold(value) => {
-                self.thresholds.entry(mask).or_default().entry(value).or_default()
+                match mask_group(&mut self.thresholds, mask) {
+                    Some(group) => group.entry(value).or_default(),
+                    None => &mut self.overflow,
+                }
             }
-            OrderedPredicateKind::Equal(value) => {
-                self.equal.entry(mask).or_default().entry(value).or_default()
+            OrderedPredicateKind::Equal(value) => match mask_group(&mut self.equal, mask) {
+                Some(group) => group.entry(value).or_default(),
+                None => &mut self.overflow,
+            },
+            OrderedPredicateKind::NotEqual => {
+                mask_group(&mut self.not_equal, mask).unwrap_or(&mut self.overflow)
             }
-            OrderedPredicateKind::NotEqual => self.not_equal.entry(mask).or_default(),
             OrderedPredicateKind::Never => &mut self.never,
         };
         self.len += usize::from(hashes.insert(hash));
@@ -528,7 +541,7 @@ impl OrderedPredicateBucket {
             }
             OrderedPredicateKind::NotEqual => remove_hash(&mut self.not_equal, mask, None, hash),
             OrderedPredicateKind::Never => self.never.remove(&hash),
-        };
+        } || self.overflow.remove(&hash);
         self.len -= usize::from(removed);
     }
 
@@ -539,12 +552,13 @@ impl OrderedPredicateBucket {
                 .flat_map(BTreeMap::values)
                 .chain(self.equal.values().flat_map(U256Map::values))
                 .chain(self.not_equal.values())
-                .chain(core::iter::once(&self.never))
+                .chain([&self.never, &self.overflow])
                 .flat_map(|hashes| hashes.iter().copied()),
         );
     }
 
     fn extend_affected(&self, old: U256, new: U256, target: &mut Vec<TxHash>) {
+        target.extend(self.overflow.iter().copied());
         for (mask, thresholds) in &self.thresholds {
             let old = old & *mask;
             let new = new & *mask;
@@ -590,6 +604,15 @@ fn ordered_predicate(predicate: &ValidityPredicate) -> Option<(U256, OrderedPred
         ValidityOperator::NotEqual => OrderedPredicateKind::NotEqual,
     };
     Some((mask, kind))
+}
+
+/// Returns the `mask` group, or `None` when it is absent and `groups` already holds
+/// [`MAX_ORDERED_BUCKET_MASKS`] masks.
+fn mask_group<M: Default>(groups: &mut U256Map<M>, mask: U256) -> Option<&mut M> {
+    if groups.len() >= MAX_ORDERED_BUCKET_MASKS && !groups.contains_key(&mask) {
+        return None;
+    }
+    Some(groups.entry(mask).or_default())
 }
 
 /// Removes `hash` from the `mask` group, pruning the group once it is empty, and returns whether
@@ -737,8 +760,8 @@ mod tests {
     use rstest::rstest;
 
     use super::{
-        ParkedPredicateIndex, StateChangeEffects, ValidityPredicateEvaluation,
-        ValidityPredicateKey,
+        MAX_ORDERED_BUCKET_MASKS, ParkedPredicateIndex, StateChangeEffects,
+        ValidityPredicateEvaluation, ValidityPredicateKey,
         test_utils::{ReadError, RecordingDatabase},
     };
     use crate::{PredicateContext, ValidityConditions, ValidityOperator, ValidityPredicate};
@@ -1265,6 +1288,35 @@ mod tests {
         );
         assert_eq!(index.remove(hash), Some(7));
         assert!(index.is_empty());
+    }
+
+    #[test]
+    fn ordered_bucket_wakes_predicates_beyond_the_mask_cap_on_every_write() {
+        let address = Address::with_last_byte(1);
+        let hashes: Vec<B256> =
+            (0..=MAX_ORDERED_BUCKET_MASKS as u8).map(B256::with_last_byte).collect();
+        let mut index = ParkedPredicateIndex::new(1);
+        // Each predicate waits for its own bit, so each has a distinct mask.
+        for (bit, hash) in hashes.iter().enumerate() {
+            let mask = 1 << bit;
+            index.park(
+                *hash,
+                (),
+                storage(address, U256::from(mask), ValidityOperator::Equal, mask),
+            );
+        }
+        let overflowed = hashes[MAX_ORDERED_BUCKET_MASKS];
+        let woken = |index: &ParkedPredicateIndex<()>, new: u64| {
+            B256Set::from_iter(
+                index.affected_by_state(&changed_storage(address, 0, new)).affected_transactions,
+            )
+        };
+
+        assert_eq!(woken(&index, 1 << 20), B256Set::from_iter([overflowed]));
+        assert_eq!(woken(&index, 1 << 3), B256Set::from_iter([hashes[3], overflowed]));
+        assert_eq!(index.remove(overflowed), Some(()));
+        assert!(woken(&index, 1 << 20).is_empty());
+        assert_eq!(index.bucket_stats(), (1, MAX_ORDERED_BUCKET_MASKS));
     }
 
     #[test]
