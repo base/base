@@ -2,7 +2,7 @@
 
 use alloy_primitives::U256;
 use base_common_consensus::{DEPOSIT_TX_TYPE_ID, TxDeposit};
-use base_common_genesis::BaseUpgrade;
+use base_common_genesis::BaseFeature;
 use evm2::{
     Evm, EvmFeatures, SpecId, TxResult,
     env::TxEnvExt,
@@ -108,7 +108,8 @@ impl BaseEvmTypes {
             }
         }
 
-        let regolith = (host.config_spec_id().upgrade() as u8) >= (BaseUpgrade::Regolith as u8);
+        let regolith =
+            host.config_spec_id().upgrade().is_feature_enabled(BaseFeature::DepositGasAccounting);
         if tx.is_system_transaction && regolith {
             return Ok(Self::failed_deposit(host, start, tx));
         }
@@ -224,6 +225,7 @@ impl BaseEvmTypes {
 mod tests {
     use alloy_consensus::transaction::Recovered;
     use alloy_primitives::{Address, Bytes, TxKind, U256};
+    use base_common_genesis::BaseUpgrade;
     use evm2::{Evm, Precompiles, env::BlockEnv, evm::InMemoryDB};
 
     use super::*;

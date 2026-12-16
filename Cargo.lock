@@ -3584,7 +3584,6 @@ version = "0.0.0"
 dependencies = [
  "alloy-consensus 2.5.0",
  "alloy-eips 2.5.0",
- "alloy-evm",
  "alloy-hardforks 0.4.11",
  "alloy-primitives",
  "base-common-base-tx",

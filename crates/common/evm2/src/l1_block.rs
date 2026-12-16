@@ -89,11 +89,9 @@ impl L1Block {
         upgrade: BaseUpgrade,
         mut read: impl FnMut(U256) -> Result<U256, E>,
     ) -> Result<L1FeeParams, E> {
-        let at = |fork: BaseUpgrade| (upgrade as u8) >= (fork as u8);
-
         let mut params =
             L1FeeParams { l1_base_fee: read(Self::L1_BASE_FEE_SLOT)?, ..Default::default() };
-        if !at(BaseUpgrade::Ecotone) {
+        if !upgrade.is_feature_enabled(BaseFeature::BlobAwareL1Fees) {
             params.l1_base_fee_scalar = read(Self::L1_SCALAR_SLOT)?;
             params.l1_fee_overhead = Some(read(Self::L1_OVERHEAD_SLOT)?);
             return Ok(params);
@@ -111,18 +109,70 @@ impl L1Block {
             params.l1_fee_overhead = Some(read(Self::L1_OVERHEAD_SLOT)?);
         }
 
-        if at(BaseUpgrade::Isthmus) {
-            let operator = read(Self::OPERATOR_FEE_SCALARS_SLOT)?.to_be_bytes::<32>();
-            params.operator_fee_scalar =
-                Some(U256::from_be_slice(&operator[Self::OPERATOR_FEE_SCALAR_OFFSET..][..4]));
-            params.operator_fee_constant =
-                Some(U256::from_be_slice(&operator[Self::OPERATOR_FEE_CONSTANT_OFFSET..][..8]));
-        }
-        if at(BaseUpgrade::Jovian) {
+        let operator_fee = upgrade.is_feature_enabled(BaseFeature::OperatorFee);
+        let da_footprint = upgrade.is_feature_enabled(BaseFeature::DaFootprint);
+        if operator_fee || da_footprint {
             let packed = read(Self::OPERATOR_FEE_SCALARS_SLOT)?.to_be_bytes::<32>();
-            params.da_footprint_gas_scalar =
-                Some(U256::from_be_slice(&packed[Self::DA_FOOTPRINT_GAS_SCALAR_OFFSET..][..2]));
+            if operator_fee {
+                params.operator_fee_scalar =
+                    Some(U256::from_be_slice(&packed[Self::OPERATOR_FEE_SCALAR_OFFSET..][..4]));
+                params.operator_fee_constant =
+                    Some(U256::from_be_slice(&packed[Self::OPERATOR_FEE_CONSTANT_OFFSET..][..8]));
+            }
+            if da_footprint {
+                params.da_footprint_gas_scalar =
+                    Some(U256::from_be_slice(&packed[Self::DA_FOOTPRINT_GAS_SCALAR_OFFSET..][..2]));
+            }
         }
         Ok(params)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::convert::Infallible;
+
+    use base_common_evm::{BaseSpecId, L1BlockInfo};
+    use revm::database::InMemoryDB;
+
+    use super::*;
+
+    /// Decoding must match the revm reference's `L1BlockInfo::try_fetch` at every fork, both with
+    /// populated slots and with the empty Ecotone scalars that fall back to the Bedrock formula.
+    #[test]
+    fn read_fee_params_matches_revm() {
+        // Distinct bytes in every slot, so a field read from the wrong slot or offset shows up.
+        let populated = |slot: u8| U256::from_be_bytes([slot.wrapping_mul(0x1f) | 1; 32]);
+        let empty_scalars = |slot: u8| match slot {
+            3 | 7 => U256::ZERO,
+            _ => populated(slot),
+        };
+        for slots in [&populated as &dyn Fn(u8) -> U256, &empty_scalars] {
+            let mut db = InMemoryDB::default();
+            for slot in 0..=8 {
+                db.insert_account_storage(Predeploys::L1_BLOCK_INFO, U256::from(slot), slots(slot))
+                    .unwrap();
+            }
+            for upgrade in BaseUpgrade::EXECUTION_VARIANTS {
+                let evm2 = L1Block::read_fee_params(upgrade, |slot| {
+                    Ok::<_, Infallible>(slots(slot.to::<u8>()))
+                })
+                .unwrap();
+                let revm =
+                    L1BlockInfo::try_fetch(&mut db, U256::ZERO, BaseSpecId::new(upgrade)).unwrap();
+                let revm = L1FeeParams {
+                    l1_base_fee: revm.l1_base_fee,
+                    l1_fee_overhead: revm.l1_fee_overhead,
+                    l1_base_fee_scalar: revm.l1_base_fee_scalar,
+                    l1_blob_base_fee: revm.l1_blob_base_fee,
+                    l1_blob_base_fee_scalar: revm.l1_blob_base_fee_scalar,
+                    operator_fee_scalar: revm.operator_fee_scalar,
+                    operator_fee_constant: revm.operator_fee_constant,
+                    empty_ecotone_scalars: revm.empty_ecotone_scalars,
+                    da_footprint_gas_scalar: revm.da_footprint_gas_scalar.map(U256::from),
+                };
+                assert_eq!(evm2, revm, "fee params diverged at {upgrade:?}");
+            }
+        }
     }
 }

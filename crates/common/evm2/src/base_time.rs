@@ -104,7 +104,7 @@ impl BaseTime {
     /// Decodes the millisecond part from the low `uint16` of a
     /// [`TIMESTAMP_MILLIS_PART_SLOT`](Self::TIMESTAMP_MILLIS_PART_SLOT) value.
     pub const fn decode_timestamp_millis_part(slot: U256) -> u16 {
-        (slot.as_limbs()[0] & u16::MAX as u64) as u16
+        BaseTimePredeploy::decode_timestamp_millis_part(slot)
     }
 
     /// Installs the `BaseTime` implementation and links its existing proxy before transactions.
