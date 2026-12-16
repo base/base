@@ -1,4 +1,5 @@
 //! Tests script multiple send results while retaining the ordered candidate log across clones.
+
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex},
@@ -8,6 +9,7 @@ use alloy_consensus::{Eip658Value, Receipt, ReceiptEnvelope, ReceiptWithBloom};
 use alloy_primitives::{Address, B256, Bloom};
 use alloy_rpc_types_eth::TransactionReceipt;
 use base_tx_manager::{SendHandle, SendResponse, TxCandidate, TxManager};
+
 /// Mock transaction manager for testing the driver and submitter.
 #[derive(Debug, Clone)]
 pub struct MockTxManager {

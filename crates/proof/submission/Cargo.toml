@@ -37,4 +37,9 @@ tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
 
 [features]
 snark-receipt = [ "dep:base-proof-primitives", "dep:bincode" ]
-test-utils = [ "dep:alloy-consensus", "snark-receipt" ]
+test-utils = [
+	"base-proof-contracts/test-utils",
+	"base-proof-primitives?/test-utils",
+	"dep:alloy-consensus",
+	"snark-receipt",
+]

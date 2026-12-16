@@ -10,10 +10,7 @@ use base_retry::RetryConfig;
 use jsonrpsee::http_client::HttpClient;
 use tracing::{debug, warn};
 
-use crate::{
-    ProverServiceClientBuildError, ProverServiceClientConfig, ProverServiceClientError,
-    retry::retry,
-};
+use crate::{ProverServiceClientBuildError, ProverServiceClientConfig, ProverServiceClientError};
 
 /// Abstraction over proof requester JSON-RPC methods.
 ///
@@ -111,7 +108,7 @@ impl ProofRequesterClient {
             "proving block range"
         );
 
-        retry(
+        ProverServiceClientConfig::retry(
             self.retry,
             || self.inner.prove_block_range(request.clone()),
             |error, delay| {
@@ -132,7 +129,7 @@ impl ProofRequesterClient {
         request: GetProofRequest,
     ) -> Result<GetProofResponse, ProverServiceClientError> {
         debug!(session_id = %request.session_id, "fetching proof");
-        retry(
+        ProverServiceClientConfig::retry(
             self.retry,
             || self.inner.get_proof(request.clone()),
             |error, delay| {
@@ -153,7 +150,7 @@ impl ProofRequesterClient {
         request: CancelProofRequest,
     ) -> Result<(), ProverServiceClientError> {
         debug!(session_id = %request.session_id, "cancelling proof");
-        retry(
+        ProverServiceClientConfig::retry(
             self.retry,
             || self.inner.cancel_proof_request(request.clone()),
             |error, delay| {
@@ -174,7 +171,7 @@ impl ProofRequesterClient {
         request: DeleteProofRequest,
     ) -> Result<(), ProverServiceClientError> {
         debug!(session_id = %request.session_id, "deleting proof");
-        retry(
+        ProverServiceClientConfig::retry(
             self.retry,
             || self.inner.delete_proof_request(request.clone()),
             |error, delay| {
@@ -195,7 +192,7 @@ impl ProofRequesterClient {
         request: DeleteProofsByTeeSignerRequest,
     ) -> Result<u64, ProverServiceClientError> {
         debug!(tee_signer = %request.tee_signer, "deleting proofs by TEE signer");
-        retry(
+        ProverServiceClientConfig::retry(
             self.retry,
             || self.inner.delete_proofs_by_tee_signer(request),
             |error, delay| {
@@ -221,7 +218,7 @@ impl ProofRequesterClient {
             status_filter = ?request.status_filter,
             "listing proofs"
         );
-        retry(
+        ProverServiceClientConfig::retry(
             self.retry,
             || self.inner.list_proofs(request),
             |error, delay| {

@@ -13,7 +13,6 @@ use url::Url;
 use super::{
     HttpProvider, RpcClientConfig,
     cache::MeteredCache,
-    config::retry,
     error::{RpcError, RpcResult},
     traits::L1Provider,
 };
@@ -75,11 +74,14 @@ impl L1Provider for L1Client {
     async fn header_by_number(&self, block: BlockNumberOrTag) -> RpcResult<Header> {
         let block_id: BlockId = block.into();
 
-        let block = retry(self.retry_config, "L1Client::header_by_number", || async {
-            self.provider.get_block(block_id).await.map_err(RpcError::from)
-        })
-        .await?
-        .ok_or_else(|| RpcError::HeaderNotFound(format!("Header not found for {block_id:?}")))?;
+        let block =
+            RpcClientConfig::retry(self.retry_config, "L1Client::header_by_number", || async {
+                self.provider.get_block(block_id).await.map_err(RpcError::from)
+            })
+            .await?
+            .ok_or_else(|| {
+                RpcError::HeaderNotFound(format!("Header not found for {block_id:?}"))
+            })?;
 
         let header = block.header;
 
@@ -95,11 +97,12 @@ impl L1Provider for L1Client {
             return Ok(header);
         }
 
-        let block = retry(self.retry_config, "L1Client::header_by_hash", || async {
-            self.provider.get_block(BlockId::Hash(hash.into())).await.map_err(RpcError::from)
-        })
-        .await?
-        .ok_or_else(|| RpcError::HeaderNotFound(format!("Header not found for hash {hash}")))?;
+        let block =
+            RpcClientConfig::retry(self.retry_config, "L1Client::header_by_hash", || async {
+                self.provider.get_block(BlockId::Hash(hash.into())).await.map_err(RpcError::from)
+            })
+            .await?
+            .ok_or_else(|| RpcError::HeaderNotFound(format!("Header not found for hash {hash}")))?;
 
         let header = block.header;
 
@@ -110,7 +113,7 @@ impl L1Provider for L1Client {
     }
 
     async fn get_balance(&self, address: Address) -> RpcResult<U256> {
-        retry(self.retry_config, "L1Client::get_balance", || async {
+        RpcClientConfig::retry(self.retry_config, "L1Client::get_balance", || async {
             self.provider.get_balance(address).await.map_err(RpcError::from)
         })
         .await

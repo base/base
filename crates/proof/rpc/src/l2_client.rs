@@ -10,7 +10,6 @@ use base_retry::RetryConfig;
 use super::{
     L2HttpProvider, RpcClientConfig,
     cache::MeteredCache,
-    config::retry,
     error::{RpcError, RpcResult},
     traits::L2Provider,
     types::BaseHeader,
@@ -107,7 +106,7 @@ impl L2Provider for L2Client {
 
         let empty_keys: Vec<B256> = vec![];
         let proof: EIP1186AccountProofResponse =
-            retry(self.retry_config, "L2Client::get_proof", || async {
+            RpcClientConfig::retry(self.retry_config, "L2Client::get_proof", || async {
                 self.provider
                     .get_proof(address, empty_keys.clone())
                     .hash(block_hash)
@@ -125,11 +124,14 @@ impl L2Provider for L2Client {
     async fn header_by_number(&self, block: BlockNumberOrTag) -> RpcResult<BaseHeader> {
         let block_id: BlockId = block.into();
 
-        let block = retry(self.retry_config, "L2Client::header_by_number", || async {
-            self.provider.get_block(block_id).await.map_err(RpcError::from)
-        })
-        .await?
-        .ok_or_else(|| RpcError::HeaderNotFound(format!("Header not found for {block_id:?}")))?;
+        let block =
+            RpcClientConfig::retry(self.retry_config, "L2Client::header_by_number", || async {
+                self.provider.get_block(block_id).await.map_err(RpcError::from)
+            })
+            .await?
+            .ok_or_else(|| {
+                RpcError::HeaderNotFound(format!("Header not found for {block_id:?}"))
+            })?;
 
         let header = block.header;
 

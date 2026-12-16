@@ -504,7 +504,7 @@ mod tests {
             MockWorkerClient::new(compressed_job()).with_heartbeats([], Reply::FailRetryably);
         let heartbeats = spawn_delivery_heartbeats(&client, lease_expiring_in(INTERVAL));
 
-        timeout(INTERVAL * 10, client.wait_for_calls(HEARTBEATS, 0))
+        timeout(INTERVAL * 10, client.wait_for_heartbeats(HEARTBEATS))
             .await
             .expect("delivery heartbeats should keep retrying");
         heartbeats.abort();
@@ -526,7 +526,7 @@ mod tests {
         let heartbeats = spawn_delivery_heartbeats(&client, lease.clone());
 
         // Waiting for the heartbeat after the renewal ensures the renewal has been recorded.
-        timeout(INTERVAL * 10, client.wait_for_calls(HEARTBEAT_FAILURES + 2, 0))
+        timeout(INTERVAL * 10, client.wait_for_heartbeats(HEARTBEAT_FAILURES + 2))
             .await
             .expect("delivery heartbeats should continue past the lease deadline");
         heartbeats.abort();
@@ -546,7 +546,7 @@ mod tests {
         );
         let heartbeats = spawn_delivery_heartbeats(&client, ClaimLease::default());
 
-        timeout(INTERVAL * 10, client.wait_for_calls(3, 0))
+        timeout(INTERVAL * 10, client.wait_for_heartbeats(3))
             .await
             .expect("delivery heartbeats should retry after a hung attempt");
         assert!(!heartbeats.is_finished(), "delivery heartbeats stopped after a hung attempt");
@@ -570,7 +570,7 @@ mod tests {
 
         // A zero-delay regression reaches the count without advancing paused time, so the wait
         // returns at once and the gap assertions fail instead of the test hanging.
-        timeout(INTERVAL * (HEARTBEATS as u32 + 1), client.wait_for_calls(HEARTBEATS, 0))
+        timeout(INTERVAL * (HEARTBEATS as u32 + 1), client.wait_for_heartbeats(HEARTBEATS))
             .await
             .expect("delivery heartbeats should continue after the lease expired");
         heartbeats.abort();

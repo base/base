@@ -111,32 +111,42 @@ impl MockWorkerClient {
     pub fn get_next_requests(&self) -> Vec<GetNextProofRequest> {
         self.state.lock().unwrap().claims.clone()
     }
+
     /// Recorded heartbeat metadata.
     pub fn heartbeats(&self) -> Vec<HeartbeatRequest> {
         self.state.lock().unwrap().heartbeats.iter().map(|(_, request)| request.clone()).collect()
     }
+
     /// Instants at which heartbeats were sent.
     pub fn heartbeat_times(&self) -> Vec<Instant> {
         self.state.lock().unwrap().heartbeats.iter().map(|(at, _)| *at).collect()
     }
+
     /// Recorded abandon requests.
     pub fn abandons(&self) -> Vec<AbandonProofRequest> {
         self.state.lock().unwrap().abandons.clone()
     }
+
     /// Number of delivery attempts.
     pub fn submission_count(&self) -> usize {
         self.state.lock().unwrap().submissions.len()
     }
 
-    /// Wait until both call counts are reached, including in-flight calls.
-    pub async fn wait_for_calls(&self, heartbeats: usize, submissions: usize) {
+    /// Wait for heartbeat attempts, including in-flight calls.
+    pub async fn wait_for_heartbeats(&self, count: usize) {
+        self.wait_until(|state| state.heartbeats.len() >= count).await;
+    }
+
+    /// Wait for submission attempts, including in-flight calls.
+    pub async fn wait_for_submissions(&self, count: usize) {
+        self.wait_until(|state| state.submissions.len() >= count).await;
+    }
+
+    async fn wait_until(&self, ready: impl Fn(&WorkerState) -> bool) {
         loop {
             let notified = self.changed.notified();
-            {
-                let state = self.state.lock().unwrap();
-                if state.heartbeats.len() >= heartbeats && state.submissions.len() >= submissions {
-                    return;
-                }
+            if ready(&self.state.lock().unwrap()) {
+                return;
             }
             notified.await;
         }
@@ -245,6 +255,7 @@ impl ProverWorkerProvider for MockWorkerClient {
     ) -> Result<GetProofSessionResponse, ProverServiceClientError> {
         unreachable!()
     }
+
     async fn record_proof_session(
         &self,
         _: RecordProofSessionRequest,
@@ -252,6 +263,7 @@ impl ProverWorkerProvider for MockWorkerClient {
         unreachable!()
     }
 }
+
 /// Compressed job for worker tests that need no backend-specific fields.
 pub fn compressed_job() -> ProofJob {
     let now = Utc::now();

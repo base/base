@@ -11,10 +11,7 @@ use base_retry::RetryConfig;
 use jsonrpsee::http_client::HttpClient;
 use tracing::{debug, warn};
 
-use crate::{
-    ProverServiceClientBuildError, ProverServiceClientConfig, ProverServiceClientError,
-    retry::retry,
-};
+use crate::{ProverServiceClientBuildError, ProverServiceClientConfig, ProverServiceClientError};
 
 /// Abstraction over prover worker JSON-RPC methods.
 ///
@@ -167,7 +164,7 @@ impl ProverWorkerClient {
             worker_id = %request.worker_id,
             "submitting proof job result"
         );
-        retry(
+        ProverServiceClientConfig::retry(
             self.retry,
             || self.inner.submit_proof(request.clone()),
             |error, delay| {
@@ -194,7 +191,7 @@ impl ProverWorkerClient {
             session_type = ?request.session_type,
             "looking up backend session"
         );
-        retry(
+        ProverServiceClientConfig::retry(
             self.retry,
             || self.inner.get_proof_session(request.clone()),
             |error, delay| {
@@ -223,7 +220,7 @@ impl ProverWorkerClient {
             backend_session_id = %request.backend_session_id,
             "recording backend session"
         );
-        retry(
+        ProverServiceClientConfig::retry(
             self.retry,
             || self.inner.record_proof_session(request.clone()),
             |error, delay| {

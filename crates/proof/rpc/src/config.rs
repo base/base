@@ -13,18 +13,6 @@ use crate::{RpcError, RpcResult};
 /// Default LRU cache size for RPC responses.
 pub const DEFAULT_CACHE_SIZE: usize = 1000;
 
-/// Retry transient failures only, with the same policy for all proof RPC reads.
-pub async fn retry<T, F: Future<Output = RpcResult<T>>>(
-    config: RetryConfig,
-    operation: &'static str,
-    call: impl Fn() -> F,
-) -> RpcResult<T> {
-    call.retry(config.to_backoff_builder())
-        .when(RpcError::is_retryable)
-        .notify(|error, delay| tracing::debug!(%error, ?delay, operation, "retrying RPC read"))
-        .await
-}
-
 /// Configuration for the RPC client.
 #[derive(Debug, Clone)]
 pub struct RpcClientConfig {
@@ -83,6 +71,18 @@ impl RpcClientConfig {
     pub fn with_metrics_prefix(mut self, prefix: impl Into<String>) -> Self {
         self.metrics_prefix = Some(prefix.into());
         self
+    }
+
+    /// Retry transient failures only, with the same policy for all proof RPC reads.
+    pub async fn retry<T, F: Future<Output = RpcResult<T>>>(
+        config: RetryConfig,
+        operation: &'static str,
+        call: impl Fn() -> F,
+    ) -> RpcResult<T> {
+        call.retry(config.to_backoff_builder())
+            .when(RpcError::is_retryable)
+            .notify(|error, delay| tracing::debug!(%error, ?delay, operation, "retrying RPC read"))
+            .await
     }
 
     /// Builds an HTTP provider configured with the given endpoint, timeout, and TLS settings.

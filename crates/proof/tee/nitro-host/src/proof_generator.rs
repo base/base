@@ -542,7 +542,7 @@ mod tests {
     }
 
     async fn wait_for_heartbeat(client: &MockWorkerClient) {
-        tokio::time::timeout(Duration::from_secs(2), client.wait_for_calls(1, 0))
+        tokio::time::timeout(Duration::from_secs(2), client.wait_for_heartbeats(1))
             .await
             .expect("heartbeat starved");
     }

@@ -9,7 +9,6 @@ use base_retry::RetryConfig;
 use super::{
     HttpProvider, RpcClientConfig,
     cache::MeteredCache,
-    config::retry,
     error::{RpcError, RpcResult},
     traits::RollupProvider,
 };
@@ -52,7 +51,7 @@ impl RollupClient {
     }
 
     async fn request_output_at_block(&self, block_number: u64) -> RpcResult<OutputAtBlock> {
-        retry(self.retry_config, "RollupClient::output_at_block", || async {
+        RpcClientConfig::retry(self.retry_config, "RollupClient::output_at_block", || async {
             self.provider
                 .optimism_output_at_block(BlockNumberOrTag::Number(block_number))
                 .await
@@ -67,7 +66,7 @@ impl RollupClient {
 #[async_trait]
 impl RollupProvider for RollupClient {
     async fn sync_status(&self) -> RpcResult<SyncStatus> {
-        retry(self.retry_config, "RollupClient::sync_status", || async {
+        RpcClientConfig::retry(self.retry_config, "RollupClient::sync_status", || async {
             self.provider
                 .optimism_sync_status()
                 .await

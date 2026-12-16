@@ -27,9 +27,6 @@ base-optimism-rpc.workspace = true
 base-common-network.workspace = true
 base-common-rpc-types.workspace = true
 
-# Consensus
-base-common-genesis = { workspace = true, features = ["serde"] }
-
 # Retry
 base-retry.workspace = true
 

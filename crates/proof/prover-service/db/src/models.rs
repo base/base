@@ -39,6 +39,7 @@ pub use base_prover_service_protocol::{
     BackendSessionState as SessionStatus, ProofJobStatus, ProofType as ApiProofType, SessionType,
     TeeKind, ZkVm as ZkVmKind,
 };
+
 /// Outcome of attempting to retry or fail a stuck proof request.
 #[derive(Debug, Clone)]
 pub enum RetryOutcome {

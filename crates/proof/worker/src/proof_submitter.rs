@@ -357,7 +357,7 @@ mod tests {
             async move { submitter.submit_until_delivered_or_cancelled(submit_request(), &cancel).await }
         });
 
-        timeout(Duration::from_secs(1), client.wait_for_calls(0, 1))
+        timeout(Duration::from_secs(1), client.wait_for_submissions(1))
             .await
             .expect("first submission attempt should happen");
         cancel.cancel();
@@ -388,7 +388,7 @@ mod tests {
             )
             .await;
 
-        timeout(Duration::from_secs(1), client.wait_for_calls(0, 1))
+        timeout(Duration::from_secs(1), client.wait_for_submissions(1))
             .await
             .expect("first submission attempt should happen");
         timeout(Duration::from_secs(1), controller.cancel_and_drain_submissions())
@@ -462,7 +462,7 @@ mod tests {
             )
             .await;
 
-        client.wait_for_calls(0, 1).await;
+        client.wait_for_submissions(1).await;
         sleep(RENEWAL_BUDGET + HEARTBEAT_INTERVAL).await;
         let renewals = client.heartbeats().len();
         assert!(renewals > 0, "expected heartbeats within the renewal budget");
@@ -493,7 +493,7 @@ mod tests {
             )
             .await;
 
-        client.wait_for_calls(0, 1).await;
+        client.wait_for_submissions(1).await;
         sleep(HEARTBEAT_INTERVAL * 5).await;
         assert!(!client.heartbeats().is_empty(), "expected heartbeats while delivery is retrying");
 
@@ -652,8 +652,8 @@ mod tests {
             )
             .await;
 
-        client.wait_for_calls(0, 1).await;
-        client.wait_for_calls(1, 0).await;
+        client.wait_for_submissions(1).await;
+        client.wait_for_heartbeats(1).await;
         controller.cancel_submissions();
         let heartbeats = client.heartbeats().len();
 

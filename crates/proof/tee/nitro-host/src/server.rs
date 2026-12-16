@@ -19,6 +19,7 @@ use super::{health::RegistrationHealthzRpc, registration::RegistrationChecker};
 /// Registrar-facing signer and health endpoints.
 #[derive(Debug)]
 pub struct NitroProverServer;
+
 impl NitroProverServer {
     fn rpc_err(code: i32, err: impl std::fmt::Display) -> jsonrpsee::types::ErrorObjectOwned {
         jsonrpsee::types::ErrorObjectOwned::owned(code, err.to_string(), None::<()>)
