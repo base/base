@@ -3,7 +3,7 @@
 use alloc::{borrow::Cow, vec::Vec};
 
 use alloy_primitives::Address;
-use base_common_genesis::BaseUpgrade;
+use base_common_genesis::{BaseFeature, BaseUpgrade};
 use base_precompile_storage::{
     Evm2PrecompileStorageProvider, Evm2TxOrigin, IntoEvm2PrecompileResult, StorageCtx,
 };
@@ -43,24 +43,23 @@ pub enum BaseNativePrecompile {
 }
 
 impl BaseNativePrecompile {
-    /// Fixed-address native precompiles installed from Beryl.
-    const BERYL: [(Address, Self); 3] = [
-        (B20FactoryStorage::ADDRESS, Self::B20Factory),
-        (PolicyRegistryStorage::ADDRESS, Self::PolicyRegistry),
-        (ActivationRegistryStorage::ADDRESS, Self::ActivationRegistry),
-    ];
-
-    /// Fixed-address native precompiles added at Cobalt.
-    const COBALT: [(Address, Self); 2] = [
-        (TxContextStorage::ADDRESS, Self::TxContext),
-        (NonceManagerStorage::ADDRESS, Self::NonceManager),
+    const FIXED: [(Address, Self, BaseFeature); 5] = [
+        (B20FactoryStorage::ADDRESS, Self::B20Factory, BaseFeature::TokenFactoryPrecompile),
+        (PolicyRegistryStorage::ADDRESS, Self::PolicyRegistry, BaseFeature::PolicyPrecompile),
+        (
+            ActivationRegistryStorage::ADDRESS,
+            Self::ActivationRegistry,
+            BaseFeature::ActivationRegistry,
+        ),
+        (TxContextStorage::ADDRESS, Self::TxContext, BaseFeature::TransactionContextPrecompile),
+        (NonceManagerStorage::ADDRESS, Self::NonceManager, BaseFeature::NonceManagerPrecompile),
     ];
 
     /// Returns the fixed-address native precompiles installed at `upgrade`.
     pub fn fixed_at(upgrade: BaseUpgrade) -> impl Iterator<Item = (Address, Self)> {
-        let beryl: &[_] = if upgrade >= BaseUpgrade::Beryl { &Self::BERYL } else { &[] };
-        let cobalt: &[_] = if upgrade >= BaseUpgrade::Cobalt { &Self::COBALT } else { &[] };
-        beryl.iter().chain(cobalt).copied()
+        Self::FIXED.iter().filter_map(move |&(address, native, feature)| {
+            upgrade.is_feature_enabled(feature).then_some((address, native))
+        })
     }
 
     /// Returns the precompile identifier reported for a fixed-address native precompile.
@@ -150,7 +149,9 @@ impl<T: EvmTypes, O> BaseEvm2Precompiles<T, O> {
         {
             return Some(native);
         }
-        if self.upgrade < BaseUpgrade::Beryl || self.inner.as_map().contains(address) {
+        if !self.upgrade.is_feature_enabled(BaseFeature::TokenPrecompiles)
+            || self.inner.as_map().contains(address)
+        {
             return None;
         }
         B20Variant::from_address(*address).map(BaseNativePrecompile::B20Token)
@@ -196,7 +197,7 @@ impl<T: EvmTypes, O: PrecompileCallObserver> BaseEvm2Precompiles<T, O> {
                         calldata,
                         ActivationAdminConfig::new(
                             self.activation_admin_address,
-                            upgrade >= BaseUpgrade::Cobalt,
+                            upgrade.is_feature_enabled(BaseFeature::StatefulActivationAdmin),
                         ),
                         upgrade,
                         observer,
