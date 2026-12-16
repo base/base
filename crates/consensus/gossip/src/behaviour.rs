@@ -14,7 +14,7 @@ use libp2p::{
 };
 use tracing::info;
 
-use crate::{ConnectionLimitsConfig, Event, Handler};
+use crate::{ConnectionLimitsConfig, Event, GateBehaviour, Handler};
 
 /// An error that can occur when creating a [`Behaviour`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -34,8 +34,9 @@ pub enum BehaviourError {
 #[derive(NetworkBehaviour, Debug)]
 #[behaviour(out_event = "Event")]
 pub struct Behaviour {
-    // Keep this first: libp2p calls behaviour connection hooks in field order, and connection
-    // limits should reject excess connections before other behaviours allocate handlers.
+    /// Hooks run in field order. Reject blocked sources and identities before limits.
+    #[debug(skip)]
+    pub gate: GateBehaviour,
     /// Enforces hard caps for pending and established libp2p connections.
     #[debug(skip)]
     pub connection_limits: libp2p::connection_limits::Behaviour,
@@ -51,27 +52,13 @@ pub struct Behaviour {
 
 impl Behaviour {
     /// Configures the swarm behaviors, subscribes to the gossip topics, and returns a new
-    /// [`Behaviour`].
+    /// [`Behaviour`] with the given connection limits and transport admission gate.
     pub fn new(
         public_key: libp2p::identity::PublicKey,
         cfg: Config,
         handlers: &[Box<dyn Handler>],
-    ) -> Result<Self, BehaviourError> {
-        Self::new_with_connection_limits(
-            public_key,
-            cfg,
-            handlers,
-            ConnectionLimitsConfig::default(),
-        )
-    }
-
-    /// Configures the swarm behaviors, subscribes to the gossip topics, and returns a new
-    /// [`Behaviour`] with the given connection limits.
-    pub fn new_with_connection_limits(
-        public_key: libp2p::identity::PublicKey,
-        cfg: Config,
-        handlers: &[Box<dyn Handler>],
         connection_limits: ConnectionLimitsConfig,
+        gate: GateBehaviour,
     ) -> Result<Self, BehaviourError> {
         let connection_limits = libp2p::connection_limits::Behaviour::new(connection_limits.into());
         let ping = libp2p::ping::Behaviour::default();
@@ -108,12 +95,12 @@ impl Behaviour {
             info!(target: "gossip", topic = %topic, "Subscribed");
         }
 
-        Ok(Self { connection_limits, identify, ping, gossipsub })
+        Ok(Self { gate, connection_limits, identify, ping, gossipsub })
     }
 }
 
 impl From<Infallible> for Event {
-    /// Converts an impossible connection limits event to [`Event`].
+    /// Neither `gate` nor `connection_limits` can emit an [`Event`].
     fn from(value: Infallible) -> Self {
         match value {}
     }
@@ -129,6 +116,17 @@ mod tests {
     use super::*;
     use crate::{config, handler::BlockHandler};
 
+    fn test_behaviour(handlers: &[Box<dyn Handler>]) -> Behaviour {
+        Behaviour::new(
+            libp2p::identity::Keypair::generate_secp256k1().public(),
+            config::default_config(),
+            handlers,
+            ConnectionLimitsConfig::default(),
+            GateBehaviour::new(Default::default()),
+        )
+        .unwrap()
+    }
+
     fn base_mainnet_topics() -> Vec<TopicHash> {
         vec![
             IdentTopic::new("/optimism/8453/0/blocks").hash(),
@@ -140,15 +138,11 @@ mod tests {
 
     #[test]
     fn test_behaviour_no_handlers() {
-        let key = libp2p::identity::Keypair::generate_secp256k1();
-        let cfg = config::default_config();
-        let handlers = vec![];
-        let _ = Behaviour::new(key.public(), cfg, &handlers).unwrap();
+        assert_eq!(test_behaviour(&[]).gossipsub.topics().count(), 0);
     }
 
     #[test]
     fn startup_after_isthmus_only_subscribes_to_v4() {
-        let key = libp2p::identity::Keypair::generate_secp256k1();
         let (_, recv) = tokio::sync::watch::channel(Address::ZERO);
         let handler = BlockHandler::new(
             RollupConfig {
@@ -159,22 +153,18 @@ mod tests {
             recv,
         );
         let expected = handler.blocks_v4_topic.hash();
-        let behaviour =
-            Behaviour::new(key.public(), config::default_config(), &[Box::new(handler)]).unwrap();
+        let behaviour = test_behaviour(&[Box::new(handler)]);
         assert_eq!(behaviour.gossipsub.topics().cloned().collect::<Vec<_>>(), [expected]);
     }
 
     #[test]
     fn test_behaviour_with_handlers() {
-        let key = libp2p::identity::Keypair::generate_secp256k1();
-        let cfg = config::default_config();
         let (_, recv) = tokio::sync::watch::channel(Address::default());
         let block_handler = BlockHandler::new(
             RollupConfig { l2_chain_id: Chain::base_mainnet(), ..Default::default() },
             recv,
         );
-        let handlers: Vec<Box<dyn Handler>> = vec![Box::new(block_handler)];
-        let behaviour = Behaviour::new(key.public(), cfg, &handlers).unwrap();
+        let behaviour = test_behaviour(&[Box::new(block_handler)]);
         let mut topics = behaviour.gossipsub.topics().cloned().collect::<Vec<TopicHash>>();
         topics.sort();
         assert_eq!(topics, base_mainnet_topics());
