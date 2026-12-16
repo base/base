@@ -642,9 +642,6 @@ where
         match outcome {
             BuildOutcome::Ready(payload) => {
                 self.record_build_start(&payload);
-                pipeline.last_build_start_overhead = SystemTime::now()
-                    .duration_since(self.slot_start(&payload))
-                    .unwrap_or(Duration::ZERO);
                 let target =
                     self.block_seal_target(payload.block_number(), pipeline.last_seal_duration);
                 build_ticker.reset_l1_origin_retry_budget();
@@ -685,6 +682,10 @@ where
         let handle_block_number = handle.block_number();
         let payload_id = handle.payload_id;
         let trigger = if handle.frozen { SealTrigger::ReadyHint } else { SealTrigger::Deadline };
+        let build_start_overhead = handle
+            .build_acknowledged_at
+            .duration_since(self.slot_start(&handle))
+            .unwrap_or(Duration::ZERO);
         let request_offset =
             SystemTime::now().duration_since(self.slot_start(&handle)).unwrap_or(Duration::ZERO);
         match self.try_seal_handle(handle).await? {
@@ -694,8 +695,7 @@ where
                     .record(request_offset);
                 pipeline.sealed_payload_id = Some(payload_id);
                 pipeline.last_seal_duration = dur;
-                pipeline.pending_block_overhead =
-                    Some((trigger, pipeline.last_build_start_overhead + dur));
+                pipeline.pending_block_overhead = Some((trigger, build_start_overhead + dur));
                 self.sealer = Some(new_sealer);
                 let target = self.block_seal_target(
                     handle_block_number.saturating_add(1),
@@ -1622,6 +1622,7 @@ mod tests {
             ),
             frozen: false,
             build_requested_at: SystemTime::now(),
+            build_acknowledged_at: SystemTime::now(),
         };
         (ready, BuildPipelineState { next_payload_to_seal: Some(handle), ..Default::default() })
     }
