@@ -24,18 +24,22 @@ permit, and accounting helpers used by those precompiles.
 ## Execution engines
 
 Native precompile logic (each `*Storage` dispatcher and the B-20 token `run` functions) is
-engine-neutral: it runs on a `base-precompile-storage` `StorageCtx`. Engine bindings, including the
-per-precompile entry types such as `NonceManager` and `B20Factory`, sit behind a cargo feature:
+engine-neutral: it runs on a `base-precompile-storage` `StorageCtx`. Engine bindings sit behind a
+cargo feature:
 
 | Feature | Entry point | Engine |
 | --- | --- | --- |
 | `revm` (default) | `BasePrecompiles::install*` builds an alloy-evm `PrecompilesMap` | revm |
+| `evm2` | `BaseEvm2Precompiles` is an evm2 `PrecompileProvider` | evm2 |
 
-Native precompiles reject `DELEGATECALL`/`CALLCODE` with `DelegateCallNotAllowed` and zero gas, and
-price storage with the Osaka gas schedule whatever the active spec. B-20 token addresses are
-resolved on lookup, so they are neither listed among the precompile addresses nor pre-warmed. The
-fork-specific input-size limits (`GRANITE_MAX_INPUT_SIZE` and friends) are available without the
-`revm` feature.
+Both install the same native precompiles at the same addresses for each upgrade and report the same
+precompile IDs (the `ID` of each entry type such as `NonceManager`). They reject
+`DELEGATECALL`/`CALLCODE` with `DelegateCallNotAllowed` and zero gas, and price storage with the
+Osaka gas schedule whatever the active spec. B-20 token addresses are resolved on lookup on both
+engines, so they are neither listed among the precompile addresses nor pre-warmed.
+`BaseEvm2Precompiles` wraps a caller-supplied static evm2 `Precompiles` set for every other
+address. The fork-specific input-size limits (`GRANITE_MAX_INPUT_SIZE` and friends) are available
+without either feature.
 
 ## Behavior
 
