@@ -1,25 +1,16 @@
 //! A builder for the [`GossipDriver`].
 
-use std::{io, num::NonZeroUsize, sync::Arc, time::Duration};
+use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 
 use alloy_primitives::Address;
 use base_common_genesis::RollupConfig;
 use base_consensus_peers::{PeerMonitoring, PeerScoreLevel};
-use libp2p::{
-    Multiaddr, Swarm, Transport,
-    core::{muxing::StreamMuxerBox, transport::timeout::TransportTimeout, upgrade::Version},
-    dns,
-    gossipsub::Config,
-    identity::Keypair,
-    noise::Config as NoiseConfig,
-    swarm,
-    yamux::Config as YamuxConfig,
-};
+use libp2p::{Multiaddr, Swarm, gossipsub::Config, identity::Keypair, swarm};
 use tokio::sync::watch::{self};
 
 use crate::{
     Behaviour, BlockHandler, ConnectionLimitsConfig, DEFAULT_MAX_ESTABLISHED_CONNECTIONS,
-    DEFAULT_MAX_IDENTIFY_PEERSTORE_PEERS, GatedSocket, GatedTcp, GaterConfig, GossipDriver,
+    DEFAULT_MAX_IDENTIFY_PEERSTORE_PEERS, GateBehaviour, GatedTcp, GaterConfig, GossipDriver,
     GossipDriverBuilderError, GossipDriverConfig, Handler,
 };
 
@@ -229,11 +220,13 @@ impl GossipDriverBuilder {
             target: "gossip",
             max_identify_peerstore_peers, "Configured identify peerstore limit"
         );
+        let gate = crate::ConnectionGater::new(self.gater_config.take().unwrap_or_default());
         let mut behaviour = Behaviour::new_with_connection_limits(
             keypair.public(),
             config,
             &[Box::new(handler.clone())],
             connection_limits_config,
+            GateBehaviour::new(Arc::clone(&gate.sockets)),
         )?;
 
         // If peer scoring is configured, set it on the behaviour.
@@ -253,31 +246,10 @@ impl GossipDriverBuilder {
             }
         }
 
-        let gate = crate::ConnectionGater::new(self.gater_config.take().unwrap_or_default());
-        let sockets = Arc::clone(&gate.sockets);
-        behaviour.gate.sockets = Arc::clone(&sockets);
-        let noise = NoiseConfig::new(&keypair).map_err(|_| GossipDriverBuilderError::TcpError)?;
-        // Recheck the socket before Noise in case a block landed during connect.
-        let tcp = GatedTcp::new(Arc::clone(&sockets))
-            .and_then(move |stream, _| std::future::ready(GatedSocket::register(stream, sockets)))
-            .upgrade(Version::V1Lazy)
-            .authenticate(noise)
-            .multiplex(YamuxConfig::default())
-            // Keep socket errors intact and wrap Noise and Yamux errors as I/O failures.
-            .map_err(|mux| {
-                mux.either(
-                    |auth| auth.either(|tcp| tcp.into_inner(), io::Error::other),
-                    io::Error::other,
-                )
-            });
-        // Keep the same handshake timeout as SwarmBuilder, with one explicit transport stack.
-        const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-        let transport = dns::tokio::Transport::system(tcp)
-            .map_err(|_| GossipDriverBuilderError::TcpError)?
-            .map(|(peer, mux), _| (peer, StreamMuxerBox::new(mux)));
+        let transport = GatedTcp::new(Arc::clone(&gate.sockets)).build_transport(&keypair)?;
         debug!(target: "gossip", peer_id = %keypair.public().to_peer_id(), "Building Swarm");
         let swarm = Swarm::new(
-            TransportTimeout::new(transport, HANDSHAKE_TIMEOUT).boxed(),
+            transport,
             behaviour,
             keypair.public().to_peer_id(),
             swarm::Config::with_tokio_executor().with_idle_connection_timeout(timeout),

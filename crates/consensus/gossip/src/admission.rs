@@ -21,10 +21,9 @@ use crate::{
 };
 
 /// Reject blocked sources before reserving a pending slot, and identities before admission.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct GateBehaviour {
-    /// IP rules shared with the TCP transport.
-    pub sockets: Arc<Mutex<SocketGate>>,
+    sockets: Arc<Mutex<SocketGate>>,
     blocked: HashSet<PeerId>,
     pending_close: Vec<PeerId>,
     waker: Option<Waker>,
@@ -60,13 +59,22 @@ impl<G: ConnectionGate> GossipDriver<G> {
         }
         behaviour.gate.pending_close.retain(|peer| *peer != id);
         behaviour.gossipsub.remove_blacklisted_peer(&id);
-        if let Some((_, addr)) = self.trusted_peers.iter().find(|(peer, _)| *peer == id) {
-            self.connect_trusted_peer(id, addr.clone());
+        // A rule may still cover the first configured address. Stop at the first usable one.
+        for index in 0..self.trusted_peers.len() {
+            let (peer, addr) = &self.trusted_peers[index];
+            if *peer == id && self.connect_trusted_peer(id, addr.clone()) {
+                break;
+            }
         }
     }
 }
 
 impl GateBehaviour {
+    /// Use the same address and subnet rules as the TCP transport.
+    pub fn new(sockets: Arc<Mutex<SocketGate>>) -> Self {
+        Self { sockets, blocked: HashSet::new(), pending_close: Vec::new(), waker: None }
+    }
+
     fn check_peer(&self, peer_id: PeerId) -> Result<(), ConnectionDenied> {
         if self.blocked.contains(&peer_id) {
             return Err(ConnectionDenied::new(ConnectionError::PeerBlocked { peer_id }));

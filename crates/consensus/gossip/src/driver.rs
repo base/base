@@ -226,32 +226,37 @@ where
     fn init_trusted_peers(&mut self) {
         for (peer_id, addr) in self.trusted_peers.clone() {
             self.protect_peer(peer_id);
+            info!(target: "gossip", peer_id = %peer_id, addr = %addr, "Added trusted peer");
             self.connect_trusted_peer(peer_id, addr);
         }
     }
 
     /// Dial the configured address first so gossipsub skips its addressless peer ID dial
     /// while our dial is pending, even before Identify has learned any addresses.
-    pub fn connect_trusted_peer(&mut self, peer_id: PeerId, addr: Multiaddr) {
+    /// Returns whether the peer was pinned.
+    pub fn connect_trusted_peer(&mut self, peer_id: PeerId, addr: Multiaddr) -> bool {
         if self.swarm.behaviour().blocked_peers().contains(&peer_id) {
-            return;
+            return false;
         }
         if !self.swarm.is_connected(&peer_id)
             && !self.connection_gate.is_dialing(&peer_id)
-            && !self.dial_multiaddr(addr.clone())
+            && !self.dial_multiaddr(addr)
         {
-            return;
+            return false;
         }
         self.swarm.behaviour_mut().gossipsub.add_explicit_peer(&peer_id);
-        info!(target: "gossip", peer_id = %peer_id, addr = %addr, "Added trusted peer");
+        true
     }
 
     /// Dials every trusted peer that is not connected.
     pub fn redial_trusted_peers(&mut self) {
         for (peer_id, addr) in self.trusted_peers.clone() {
-            if !self.swarm.is_connected(&peer_id) {
+            if !self.swarm.is_connected(&peer_id)
+                && !self.connection_gate.is_dialing(&peer_id)
+                && !self.swarm.behaviour().blocked_peers().contains(&peer_id)
+            {
                 debug!(target: "gossip", peer_id = %peer_id, "Redialing disconnected trusted peer");
-                self.connect_trusted_peer(peer_id, addr);
+                self.dial_multiaddr(addr);
             }
         }
     }
@@ -931,23 +936,23 @@ mod tests {
         assert!(!output.contains("base_node_block_topic_retirements_total"));
     }
 
-    fn test_driver() -> GossipDriver<ConnectionGater> {
+    fn test_driver_builder() -> GossipDriverBuilder {
         let rollup_config = RollupConfig {
             l2_chain_id: Chain::base_mainnet(),
             block_time: 2,
             ..Default::default()
         };
 
-        let (driver, _signer) = GossipDriver::<ConnectionGater>::builder(
+        GossipDriver::<ConnectionGater>::builder(
             rollup_config,
             Address::repeat_byte(0x11),
             "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
             Keypair::generate_secp256k1(),
         )
-        .build()
-        .unwrap();
+    }
 
-        driver
+    fn test_driver() -> GossipDriver<ConnectionGater> {
+        test_driver_builder().build().unwrap().0
     }
 
     /// Drives both swarms until `done` holds.
@@ -1161,7 +1166,10 @@ mod tests {
             let id = *remote.local_peer_id();
             let address = remote.start().await.unwrap().with(Protocol::P2p(id));
             if trusted {
-                local.trusted_peers = vec![(id, address.clone())];
+                // An earlier configured address can still be blocked at peer unblock.
+                let blocked = format!("/ip4/192.0.2.1/tcp/9003/p2p/{id}").parse().unwrap();
+                local.connection_gate.block_addr("192.0.2.1".parse().unwrap());
+                local.trusted_peers = vec![(id, blocked), (id, address.clone())];
                 local.protect_peer(id);
             }
             let disc =
@@ -1303,8 +1311,14 @@ mod tests {
         #[case] subnet: bool,
     ) {
         tokio::time::timeout(Duration::from_secs(10), async {
-            let mut local = test_driver();
-            let mut remote = test_driver();
+            let heartbeat = Duration::from_millis(20);
+            let config = crate::default_config_builder()
+                .heartbeat_initial_delay(heartbeat)
+                .heartbeat_interval(heartbeat)
+                .build()
+                .unwrap();
+            let mut local = test_driver_builder().with_config(config.clone()).build().unwrap().0;
+            let mut remote = test_driver_builder().with_config(config).build().unwrap().0;
             let id = *remote.local_peer_id();
             let local_id = *local.local_peer_id();
             let local_addr = local.start().await.unwrap().with(Protocol::P2p(local_id));
@@ -1352,7 +1366,7 @@ mod tests {
                     .any(|(p, topics)| p == &id && topics.contains(&&topic))
             })
             .await;
-            drive_for(&mut local, &mut remote, Duration::from_secs(3)).await;
+            drive_for(&mut local, &mut remote, heartbeat * 6).await;
             assert!(local.swarm.is_connected(&id));
             assert_eq!(
                 local.swarm.behaviour().gossipsub.mesh_peers(&topic).any(|p| p == &id),
@@ -1375,13 +1389,18 @@ mod tests {
         driver.block_peer(id);
         driver.unblock_peer(id);
         assert!(!driver.connection_gate.is_dialing(&id));
-        let gossip = &mut driver.behaviour_mut().gossipsub;
-        while let Some(event) = poll_fn(|cx| gossip.poll(cx)).now_or_never() {
-            assert!(!matches!(event, ToSwarm::Dial { .. }), "unexpected addressless dial");
-        }
+        let assert_no_addressless_dial = |driver: &mut GossipDriver<ConnectionGater>| {
+            let gossip = &mut driver.behaviour_mut().gossipsub;
+            while let Some(event) = poll_fn(|cx| gossip.poll(cx)).now_or_never() {
+                assert!(!matches!(event, ToSwarm::Dial { .. }), "unexpected addressless dial");
+            }
+        };
+        assert_no_addressless_dial(&mut driver);
         driver.connection_gate.unblock_addr(ip);
         driver.redial_trusted_peers();
         assert!(driver.connection_gate.is_dialing(&id));
+        driver.redial_trusted_peers();
+        assert_no_addressless_dial(&mut driver);
     }
 
     #[rstest::rstest]
@@ -1498,28 +1517,47 @@ mod tests {
     #[case::address(false)]
     #[case::subnet(true)]
     #[tokio::test]
-    async fn inbound_socket_rejection_records_block_metrics(#[case] subnet: bool) {
+    async fn inbound_socket_rejection_records_block_metrics(
+        #[case] subnet: bool,
+        #[values(false, true)] after_admission: bool,
+    ) {
         let recorder = PrometheusBuilder::new().build_recorder();
         let _guard = metrics::set_default_local_recorder(&recorder);
         let mut driver = test_driver();
         let addr = driver.start().await.unwrap();
         let mut remote = test_driver();
-        let reason = if subnet {
-            driver.connection_gate.block_subnet("127.0.0.0/24".parse().unwrap());
-            "blocked_subnet"
-        } else {
-            driver.connection_gate.block_addr("::ffff:127.0.0.1".parse().unwrap());
-            "blocked_address"
+        let block = |driver: &mut GossipDriver<ConnectionGater>| {
+            if subnet {
+                driver.connection_gate.block_subnet("127.0.0.0/24".parse().unwrap());
+            } else {
+                driver.connection_gate.block_addr("::ffff:127.0.0.1".parse().unwrap());
+            }
         };
+        if !after_admission {
+            block(&mut driver);
+        }
         remote.swarm.dial(addr).unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 tokio::select! {
                     event = driver.next() => {
                         let event = event.unwrap();
-                        let rejected = matches!(event, SwarmEvent::IncomingConnectionError { .. });
-                        driver.handle_event(event);
-                        if rejected { break; }
+                        match &event {
+                            SwarmEvent::IncomingConnection { .. } => {
+                                // On this single-threaded runtime the upgrade task cannot run
+                                // until we yield, so registration observes the new rule.
+                                assert!(after_admission);
+                                block(&mut driver);
+                            }
+                            SwarmEvent::IncomingConnectionError { error, .. } => {
+                                assert!(matches!((after_admission, error),
+                                    (true, ListenError::Transport(_)) | (false, ListenError::Denied { .. })
+                                ), "{error:?}");
+                                driver.handle_event(event);
+                                break;
+                            }
+                            _ => { driver.handle_event(event); }
+                        }
                     }
                     event = remote.next() => { remote.handle_event(event.unwrap()); }
                 }
@@ -1528,6 +1566,7 @@ mod tests {
         .await
         .expect("expected inbound TCP rejection");
         let output = recorder.handle().render();
+        let reason = if subnet { "blocked_subnet" } else { "blocked_address" };
         assert!(
             output.contains(&format!("base_node_inbound_connection_error{{type=\"{reason}\"}} 1")),
             "{output}"

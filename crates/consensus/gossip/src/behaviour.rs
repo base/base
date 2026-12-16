@@ -58,16 +58,18 @@ impl Behaviour {
             cfg,
             handlers,
             ConnectionLimitsConfig::default(),
+            GateBehaviour::new(Default::default()),
         )
     }
 
     /// Configures the swarm behaviors, subscribes to the gossip topics, and returns a new
-    /// [`Behaviour`] with the given connection limits.
+    /// [`Behaviour`] with the given connection limits and transport admission gate.
     pub fn new_with_connection_limits(
         public_key: libp2p::identity::PublicKey,
         cfg: Config,
         handlers: &[Box<dyn Handler>],
         connection_limits: ConnectionLimitsConfig,
+        gate: GateBehaviour,
     ) -> Result<Self, BehaviourError> {
         let connection_limits = libp2p::connection_limits::Behaviour::new(connection_limits.into());
         let ping = libp2p::ping::Behaviour::default();
@@ -104,7 +106,7 @@ impl Behaviour {
             info!(target: "gossip", topic = %topic, "Subscribed");
         }
 
-        Ok(Self { gate: Default::default(), connection_limits, identify, ping, gossipsub })
+        Ok(Self { gate, connection_limits, identify, ping, gossipsub })
     }
 }
 

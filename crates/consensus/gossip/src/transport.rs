@@ -5,16 +5,27 @@ use std::{
     pin::Pin,
     sync::{Arc, Mutex},
     task::{Context, Poll},
+    time::Duration,
 };
 
 use libp2p::{
-    Multiaddr, Transport, TransportError,
-    core::transport::{DialOpts, ListenerId, TransportEvent, timeout::TransportTimeoutError},
+    Multiaddr, PeerId, Transport, TransportError,
+    core::{
+        muxing::StreamMuxerBox,
+        transport::{
+            Boxed, DialOpts, ListenerId, TransportEvent,
+            timeout::{TransportTimeout, TransportTimeoutError},
+        },
+        upgrade::Version,
+    },
     dns,
+    identity::Keypair,
+    noise::Config as NoiseConfig,
     tcp::{Config, tokio::Transport as Tcp},
+    yamux::Config as YamuxConfig,
 };
 
-use crate::{ConnectionError, ConnectionGater, SocketGate};
+use crate::{ConnectionError, ConnectionGater, GatedSocket, GossipDriverBuilderError, SocketGate};
 
 /// Checks each resolved candidate before TCP opens a socket, including behaviour-initiated dials.
 #[derive(derive_more::Debug)]
@@ -28,6 +39,34 @@ impl GatedTcp {
     /// Create a TCP transport sharing the live socket blocklist.
     pub fn new(gate: Arc<Mutex<SocketGate>>) -> Self {
         Self { tcp: Tcp::new(Config::default().nodelay(true)), gate }
+    }
+
+    /// Build the swarm transport whose boxed errors are classified by [`Self::block_reason`].
+    pub fn build_transport(
+        self,
+        keypair: &Keypair,
+    ) -> Result<Boxed<(PeerId, StreamMuxerBox)>, GossipDriverBuilderError> {
+        // Match SwarmBuilder's handshake timeout.
+        const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+        let sockets = Arc::clone(&self.gate);
+        let noise = NoiseConfig::new(keypair).map_err(|_| GossipDriverBuilderError::TcpError)?;
+        // Recheck the socket before Noise in case a block landed during connect.
+        let tcp = self
+            .and_then(move |stream, _| std::future::ready(GatedSocket::register(stream, sockets)))
+            .upgrade(Version::V1Lazy)
+            .authenticate(noise)
+            .multiplex(YamuxConfig::default())
+            // Keep socket errors intact and wrap Noise and Yamux errors as I/O failures.
+            .map_err(|mux| {
+                mux.either(
+                    |auth| auth.either(|tcp| tcp.into_inner(), io::Error::other),
+                    io::Error::other,
+                )
+            });
+        let transport = dns::tokio::Transport::system(tcp)
+            .map_err(|_| GossipDriverBuilderError::TcpError)?
+            .map(|(peer, mux), _| (peer, StreamMuxerBox::new(mux)));
+        Ok(TransportTimeout::new(transport, HANDSHAKE_TIMEOUT).boxed())
     }
 
     /// Inspect the complete error boxed by our TCP/DNS transport, including every candidate.
