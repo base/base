@@ -16,7 +16,7 @@ use common::{
     ADMIN, ALICE, BOB, CAROL, CHAIN_ID, MEMO, POLICY_ID, TOKEN, allow0, anvil_owner,
     assert_token_root as assert_root,
     asset::{AssetVariant, V1_ROOTS, operator_role},
-    bless_or_assert_gas, fund, give_role, last_topic0, ok_true, signed_permit, storage_at,
+    bless_or_assert_gas, fund, give_role, ok_true, signed_permit, storage_at,
     token::Suite,
     u,
 };
@@ -54,7 +54,6 @@ const ROOT_MINT_WITH_MEMO: B256 =
     b256!("7d1fce256019cc70fd7f68fb4f6070aca3fb313f4a31ed99aa42acacc65affe8");
 const ROOT_BURN_WITH_MEMO: B256 =
     b256!("f2dc0e262f62cde4e299e8d2bba339f9cd2d28cc25607a327553d324db6e7596");
-const ROOT_PERMIT: B256 = b256!("073a87de0e60125aeb9df668b6d9462d33559bd8696360dc0fc87ad062545803");
 const ROOT_GRANT_UNCHECKED: B256 =
     b256!("3a3145f737b772e3f4cee5cf2c36531117a1e7b9891775d09371c777ed3922a9");
 
@@ -247,28 +246,6 @@ fn golden_burn_with_memo_emits_transfer_then_memo() {
         run_burn_memo,
         Bytes::new(),
     );
-}
-
-// ============================================================================
-// permit
-// ============================================================================
-
-#[test]
-fn golden_permit_sets_allowance_and_increments_nonce() {
-    let mut s = fresh();
-    let owner = anvil_owner();
-    let domain = domain_separator(&mut s);
-    let call = signed_permit(domain, U256::ZERO, owner, BOB, u(500), U256::MAX);
-    s.set_timestamp(U256::ZERO);
-    let out = op(&mut s, owner, FakePolicyAccounting::new(), call.abi_encode()).unwrap();
-
-    assert!(out.is_empty());
-    read(&mut s, |t| {
-        assert_eq!(t.allowance(owner, BOB).unwrap(), u(500));
-        assert_eq!(t.nonce(owner).unwrap(), U256::ONE);
-    });
-    assert_eq!(last_topic0(&s), IB20::Approval::SIGNATURE_HASH);
-    assert_root("permit", s, ROOT_PERMIT);
 }
 
 // ============================================================================

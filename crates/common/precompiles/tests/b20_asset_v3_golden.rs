@@ -17,8 +17,7 @@ use common::{
     ADMIN, ALICE, BOB, CAROL, CHAIN_ID, MEMO, POLICY_ID, POLICY_ID_2, TOKEN, allow0, anvil_owner,
     assert_token_root as assert_root,
     asset::{AssetVariant, V1_ROOTS, operator_role, warp},
-    bless_or_assert_gas, fund, give_role, last_topic0, seize_receiver_policy, signed_permit,
-    storage_at,
+    bless_or_assert_gas, fund, give_role, seize_receiver_policy, signed_permit, storage_at,
     token::Suite,
     u,
 };
@@ -54,7 +53,6 @@ const LOGIC: AssetV3 = AssetV3;
 // V1 pin. Re-blessing reflects the true Denim snapshot for each.
 
 const ROOT_FRESH: B256 = b256!("e29cabf2f5d0e0eedebf4697b61ad93a4a24fa2d911d4004d641bb0b123fa091");
-const ROOT_PERMIT: B256 = b256!("073a87de0e60125aeb9df668b6d9462d33559bd8696360dc0fc87ad062545803");
 const ROOT_MULTIPLIER_SCALED: B256 =
     b256!("686201a1ea687d57677c2b0bbf82da29be8e43b7028935651294f77cbd4e32e2");
 const ROOT_ANNOUNCE_ID_USED: B256 =
@@ -186,24 +184,6 @@ fn golden_seize_reverts_zero_from() {
 // ============================================================================
 // permit (behavior-preserving: V1 roots reused)
 // ============================================================================
-
-#[test]
-fn golden_permit_sets_allowance_and_increments_nonce() {
-    let mut s = fresh();
-    let owner = anvil_owner();
-    let domain = domain_separator(&mut s);
-    let call = signed_permit(domain, U256::ZERO, owner, BOB, u(500), U256::MAX);
-    s.set_timestamp(U256::ZERO);
-    let out = op(&mut s, owner, FakePolicyAccounting::new(), call.abi_encode()).unwrap();
-
-    assert!(out.is_empty());
-    read(&mut s, |t| {
-        assert_eq!(t.allowance(owner, BOB).unwrap(), u(500));
-        assert_eq!(t.nonce(owner).unwrap(), U256::ONE);
-    });
-    assert_eq!(last_topic0(&s), IB20::Approval::SIGNATURE_HASH);
-    assert_root("permit", s, ROOT_PERMIT);
-}
 
 /// V2 `permit` charges the fixed ECRECOVER-equivalent recovery cost (`PermitArgs::RECOVER_GAS`,
 /// 3000) on the real provider. The `.route(...)` path bills no calldata gas — that lives in

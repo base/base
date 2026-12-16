@@ -51,6 +51,7 @@ macro_rules! golden_tests {
             golden_set_role_admin,
             golden_update_policy,
             golden_update_policy_reverts_missing_policy,
+            golden_permit_sets_allowance_and_increments_nonce,
             golden_permit_reverts_when_expired,
             golden_read_policy_id_and_unsupported_scope,
             golden_read_domain_separator,
@@ -139,6 +140,9 @@ macro_rules! golden_tests {
     (stablecoin_v2_plus, $suite:expr) => {
         $crate::golden_tests!($suite;
             golden_permit_charges_recovery_gas,
+            golden_gas_footprints,
+            golden_gas_footprint_memo_variants_add_no_storage_cost,
+            golden_gas_footprint_seize_writes_no_more_than_transfer,
         );
     };
 }

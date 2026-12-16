@@ -11,7 +11,7 @@ use base_precompile_storage::{
 };
 
 use crate::common::{
-    ADMIN, ALICE, BOB, CAROL, CHAIN_ID, MEMO, POLICY_ID, POLICY_ID_2, TOKEN, anvil_owner,
+    ADMIN, ALICE, BOB, CAROL, CHAIN_ID, MEMO, POLICY_ID, POLICY_ID_2, TOKEN, allow0, anvil_owner,
     assert_token_root as assert_root, bless_or_assert_gas, fund, give_role, last_topic0, ok_true,
     seize_receiver_policy, signed_permit, storage_at, u,
 };
@@ -950,6 +950,23 @@ impl<V: TokenVariant> Suite<V> {
 
     // permit
 
+    pub fn golden_permit_sets_allowance_and_increments_nonce(&self) {
+        let mut s = self.fresh();
+        let owner = anvil_owner();
+        let domain = self.domain_separator(&mut s);
+        let call = signed_permit(domain, U256::ZERO, owner, BOB, u(500), U256::MAX);
+        s.set_timestamp(U256::ZERO);
+        let out = self.op(&mut s, owner, FakePolicyAccounting::new(), call.abi_encode()).unwrap();
+
+        assert!(out.is_empty());
+        self.read(&mut s, |t| {
+            assert_eq!(t.allowance(owner, BOB).unwrap(), u(500));
+            assert_eq!(t.nonce(owner).unwrap(), U256::ONE);
+        });
+        assert_eq!(last_topic0(&s), IB20::Approval::SIGNATURE_HASH);
+        assert_root("permit", s, self.roots.permit);
+    }
+
     pub fn golden_permit_reverts_when_expired(&self) {
         let mut s = self.fresh();
         let owner = anvil_owner();
@@ -1490,6 +1507,183 @@ impl<V: TokenVariant> Suite<V> {
         assert!(out.is_empty());
         self.read(&mut s, |t| assert!(!t.has_role(B20TokenRole::Mint.id(), ALICE).unwrap()));
         assert_root("revoke_noop", s, self.roots.fresh);
+    }
+
+    pub fn balance_gas(&self) -> Vec<GasFootprint> {
+        vec![
+            (
+                "transfer",
+                self.gas(
+                    |t| fund(t, ALICE, u(100)),
+                    ALICE,
+                    FakePolicyAccounting::new(),
+                    IB20::transferCall { to: BOB, amount: u(30) }.abi_encode(),
+                ),
+            ),
+            (
+                "transfer_from",
+                self.gas(
+                    |t| {
+                        fund(t, ALICE, u(100));
+                        t.set_allowance(ALICE, BOB, u(40)).unwrap();
+                    },
+                    BOB,
+                    FakePolicyAccounting::new(),
+                    IB20::transferFromCall { from: ALICE, to: BOB, amount: u(30) }.abi_encode(),
+                ),
+            ),
+            (
+                "approve",
+                self.gas(
+                    |_t| {},
+                    ALICE,
+                    FakePolicyAccounting::new(),
+                    IB20::approveCall { spender: BOB, amount: u(50) }.abi_encode(),
+                ),
+            ),
+            (
+                "mint",
+                self.gas(
+                    |_t| {},
+                    ADMIN,
+                    allow0(BOB),
+                    IB20::mintCall { to: BOB, amount: u(100) }.abi_encode(),
+                ),
+            ),
+            (
+                "burn",
+                self.gas(
+                    |t| {
+                        fund(t, ALICE, u(100));
+                        give_role(t, B20TokenRole::Burn.id(), ALICE);
+                    },
+                    ALICE,
+                    FakePolicyAccounting::new(),
+                    IB20::burnCall { amount: u(40) }.abi_encode(),
+                ),
+            ),
+            (
+                "burn_blocked",
+                self.gas(
+                    |t| {
+                        fund(t, ALICE, u(100));
+                        t.set_policy_id(B20PolicyType::TransferSender.id(), POLICY_ID).unwrap();
+                    },
+                    ADMIN,
+                    FakePolicyAccounting::new(),
+                    IB20::burnBlockedCall { from: ALICE, amount: u(40) }.abi_encode(),
+                ),
+            ),
+        ]
+    }
+
+    pub fn config_gas(&self) -> Vec<GasFootprint> {
+        vec![
+            (
+                "pause",
+                self.gas(
+                    |_t| {},
+                    ADMIN,
+                    FakePolicyAccounting::new(),
+                    IB20::pauseCall { features: vec![IB20::PausableFeature::MINT] }.abi_encode(),
+                ),
+            ),
+            (
+                "unpause",
+                self.gas(
+                    |_t| {},
+                    ADMIN,
+                    FakePolicyAccounting::new(),
+                    IB20::unpauseCall { features: vec![IB20::PausableFeature::MINT] }.abi_encode(),
+                ),
+            ),
+            (
+                "update_supply_cap",
+                self.gas(
+                    |_t| {},
+                    ADMIN,
+                    FakePolicyAccounting::new(),
+                    IB20::updateSupplyCapCall { newSupplyCap: u(1_000) }.abi_encode(),
+                ),
+            ),
+            (
+                "update_name",
+                self.gas(
+                    |_t| {},
+                    ADMIN,
+                    FakePolicyAccounting::new(),
+                    IB20::updateNameCall { newName: "New Name".into() }.abi_encode(),
+                ),
+            ),
+            (
+                "update_symbol",
+                self.gas(
+                    |_t| {},
+                    ADMIN,
+                    FakePolicyAccounting::new(),
+                    IB20::updateSymbolCall { newSymbol: "USDX".into() }.abi_encode(),
+                ),
+            ),
+            (
+                "update_contract_uri",
+                self.gas(
+                    |_t| {},
+                    ADMIN,
+                    FakePolicyAccounting::new(),
+                    IB20::updateContractURICall { newURI: "ipfs://x".into() }.abi_encode(),
+                ),
+            ),
+            (
+                "grant_role",
+                self.gas(
+                    |_t| {},
+                    ADMIN,
+                    FakePolicyAccounting::new(),
+                    IB20::grantRoleCall { role: B20TokenRole::Mint.id(), account: ALICE }
+                        .abi_encode(),
+                ),
+            ),
+            (
+                "revoke_role",
+                self.gas(
+                    |t| give_role(t, B20TokenRole::Mint.id(), ALICE),
+                    ADMIN,
+                    FakePolicyAccounting::new(),
+                    IB20::revokeRoleCall { role: B20TokenRole::Mint.id(), account: ALICE }
+                        .abi_encode(),
+                ),
+            ),
+            (
+                "set_role_admin",
+                self.gas(
+                    |_t| {},
+                    ADMIN,
+                    FakePolicyAccounting::new(),
+                    IB20::setRoleAdminCall {
+                        role: B20TokenRole::Mint.id(),
+                        newAdminRole: B20TokenRole::Metadata.id(),
+                    }
+                    .abi_encode(),
+                ),
+            ),
+            (
+                "update_policy",
+                self.gas(
+                    |_t| {},
+                    ADMIN,
+                    {
+                        let mut p = FakePolicyAccounting::new();
+                        p.create_existing_policy(7);
+                        p
+                    },
+                    IB20::updatePolicyCall {
+                        policyScope: B20PolicyType::TransferSender.id(),
+                        newPolicyId: 7,
+                    }
+                    .abi_encode(),
+                ),
+            ),
+        ]
     }
 
     pub fn golden_transfer_with_memo_emits_transfer_then_memo(&self) {
