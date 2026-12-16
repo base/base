@@ -7,12 +7,12 @@ use evm2::{
     env::TxEnvExt,
     ethereum::{
         TxEnvelope, eip1559, eip2930, eip7702, execute_initial_frame, finalize_gas,
-        initial_gas_and_reservoir, intrinsic_gas, legacy, prepare_initial_frame,
+        initial_gas_and_reservoir, intrinsic_and_floor_gas, legacy, prepare_initial_frame,
         warm_base_accounts,
     },
     handler::GasSettlement,
     interpreter::{GasTracker, InstrStop},
-    registry::{HandlerError, HandlerResult, TxRegistry, TxRequest},
+    registry::{HandlerError, HandlerResult, TxRegistry, TxRequest, handler},
 };
 
 use crate::{BaseEvmTypes, BaseSpecId, BaseTxEnvelope, BaseTxHandlerHooks};
@@ -30,22 +30,31 @@ impl BaseEvmTypes {
         let mut registry = TxRegistry::new().with_handler(
             DEPOSIT_TX_TYPE_ID,
             BaseTxEnvelope::as_deposit,
-            Self::handle_deposit,
+            handler(|_| Ok(()), |req, ()| Self::handle_deposit(req)),
         );
         registry.register(
             0,
             |tx: &BaseTxEnvelope| tx.as_standard().and_then(TxEnvelope::as_legacy),
-            legacy::handle_with_hooks::<Self, BaseTxHandlerHooks>,
+            handler(
+                legacy::prepare_with_hooks::<Self, BaseTxHandlerHooks>,
+                legacy::execute_prepared::<Self, BaseTxHandlerHooks>,
+            ),
         );
         registry.register(
             1,
             |tx: &BaseTxEnvelope| tx.as_standard().and_then(TxEnvelope::as_eip2930),
-            eip2930::handle_with_hooks::<Self, BaseTxHandlerHooks>,
+            handler(
+                eip2930::prepare_with_hooks::<Self, BaseTxHandlerHooks>,
+                eip2930::execute_prepared::<Self, BaseTxHandlerHooks>,
+            ),
         );
         registry.register(
             2,
             |tx: &BaseTxEnvelope| tx.as_standard().and_then(TxEnvelope::as_eip1559),
-            eip1559::handle_with_hooks::<Self, BaseTxHandlerHooks>,
+            handler(
+                eip1559::prepare_with_hooks::<Self, BaseTxHandlerHooks>,
+                eip1559::execute_prepared::<Self, BaseTxHandlerHooks>,
+            ),
         );
         // Type 3 (EIP-4844 blob transactions) is intentionally not registered:
         // Base rejects blob transactions, so no handler exists for them.
@@ -55,7 +64,10 @@ impl BaseEvmTypes {
             registry.register(
                 4,
                 |tx: &BaseTxEnvelope| tx.as_standard().and_then(TxEnvelope::as_eip7702),
-                eip7702::handle_with_hooks::<Self, BaseTxHandlerHooks>,
+                handler(
+                    eip7702::prepare_with_hooks::<Self, BaseTxHandlerHooks>,
+                    eip7702::execute_prepared::<Self, BaseTxHandlerHooks>,
+                ),
             );
         }
         registry
@@ -87,12 +99,13 @@ impl BaseEvmTypes {
 
         // Pre-warm the sender, destination, coinbase, and precompiles, matching the standard
         // transaction handlers so warm/cold (EIP-2929) access gas agrees with the reference.
-        warm_base_accounts(host, tx.from, tx.to);
+        warm_base_accounts(host, tx.to);
 
         // Meter the deposit like a standard transaction: charge intrinsic gas up front, then
         // run the call/create frame with the remaining gas. A deposit that cannot afford its
         // intrinsic cost is settled as a failed deposit.
-        let intrinsic = intrinsic_gas(host.version(), tx.from, tx.to, &tx.input, 0, 0, tx.value);
+        let (intrinsic, _) =
+            intrinsic_and_floor_gas(host.version(), tx.from, tx.to, &tx.input, 0, 0, tx.value);
         if tx.gas_limit < intrinsic {
             return Ok(Self::failed_deposit(tx));
         }
@@ -115,23 +128,17 @@ impl BaseEvmTypes {
             &mut tx_gas,
         ) {
             Ok(frame) => frame,
-            Err(err @ HandlerError::Fatal(_)) => return Err(err),
+            Err(err @ (HandlerError::Database(_) | HandlerError::Fatal(_))) => return Err(err),
             Err(_) => return Ok(Self::failed_deposit(tx)),
         };
-        let tx_env = TxEnvExt {
+        *host.tx_env_mut() = TxEnvExt {
             origin: tx.from,
             gas_price: U256::ZERO,
             chain_id: U256::from(host.version().chain_id),
             ..TxEnvExt::default()
         };
-        let result = execute_initial_frame(
-            host,
-            &tx_env,
-            frame,
-            &mut tx_gas,
-            execution_gas_limit,
-            reservoir,
-        );
+        let result =
+            execute_initial_frame(host, frame, &mut tx_gas, execution_gas_limit, reservoir)?;
 
         // A halt has no L2 fee payer to refund, so it is charged the full gas limit. evm2 has
         // already rolled back the execution state; the mint and nonce bump are retained. A
@@ -155,12 +162,11 @@ impl BaseEvmTypes {
                 gas_limit: tx.gas_limit,
                 floor_gas: 0,
                 initial_state_gas: 0,
-                state_refund: 0,
                 result,
             },
         ) {
             Ok(result) => Ok(result),
-            Err(err @ HandlerError::Fatal(_)) => Err(err),
+            Err(err @ (HandlerError::Database(_) | HandlerError::Fatal(_))) => Err(err),
             Err(_) => Ok(Self::failed_deposit(tx)),
         }
     }
@@ -172,7 +178,8 @@ impl BaseEvmTypes {
     /// The nonce is bumped once here (mirroring the standard-transaction handlers; evm2 only
     /// bumps automatically for nested creates).
     pub fn prepare_deposit_sender(host: &mut Evm<'_, Self>, tx: &TxDeposit) -> HandlerResult<u64> {
-        let mut account = host.state_mut().account(&tx.from, false).map_err(HandlerError::Fatal)?;
+        let mut account = host.state_mut().account(&tx.from)?;
+        account.warm();
         account.add_balance(U256::from(tx.mint));
         let nonce = account.nonce();
         account.bump_nonce();
