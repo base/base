@@ -27,6 +27,7 @@ mod tests {
     use alloy_sol_types::SolEvent;
     use base_precompile_storage::{BasePrecompileError, Result};
     use rstest::rstest;
+    use rstest_reuse::{apply, template};
 
     use crate::{
         FakePolicyAccounting, IPolicyRegistry, IPolicyRegistry::PolicyType, PolicyRegistryStorage,
@@ -97,48 +98,58 @@ mod tests {
         }
     }
 
-    // --- built-in IDs ---
+    // --- version matrices ---
 
+    /// Every version; shared tests `#[apply]` this so each version runs as its own case.
+    #[template]
     #[rstest]
-    fn always_allow_id_authorizes_any_account(
+    fn all_versions(
         #[values(PolicyVersion::V1, PolicyVersion::V2, PolicyVersion::V3)] version: PolicyVersion,
     ) {
+    }
+
+    /// Versions with composite policies, V2 onward.
+    #[template]
+    #[rstest]
+    fn composite_versions(#[values(PolicyVersion::V2, PolicyVersion::V3)] version: PolicyVersion) {}
+
+    /// Stops compiling when a version is added: list it in the templates above, then here.
+    const _: fn(PolicyVersion) = |version| match version {
+        PolicyVersion::V1 | PolicyVersion::V2 | PolicyVersion::V3 => {}
+    };
+
+    // --- built-in IDs ---
+
+    #[apply(all_versions)]
+    fn always_allow_id_authorizes_any_account(version: PolicyVersion) {
         let rt = version.initialized();
         assert!(version.is_authorized(&rt, PolicyRegistryStorage::ALWAYS_ALLOW_ID, ALICE));
         assert!(version.is_authorized(&rt, PolicyRegistryStorage::ALWAYS_ALLOW_ID, BOB));
     }
 
-    #[rstest]
-    fn always_block_id_rejects_any_account(
-        #[values(PolicyVersion::V1, PolicyVersion::V2, PolicyVersion::V3)] version: PolicyVersion,
-    ) {
+    #[apply(all_versions)]
+    fn always_block_id_rejects_any_account(version: PolicyVersion) {
         let rt = version.initialized();
         assert!(!version.is_authorized(&rt, PolicyRegistryStorage::ALWAYS_BLOCK_ID, ALICE));
         assert!(!version.is_authorized(&rt, PolicyRegistryStorage::ALWAYS_BLOCK_ID, BOB));
     }
 
-    #[rstest]
-    fn unknown_blocklist_policy_id_authorizes_account(
-        #[values(PolicyVersion::V1, PolicyVersion::V2, PolicyVersion::V3)] version: PolicyVersion,
-    ) {
+    #[apply(all_versions)]
+    fn unknown_blocklist_policy_id_authorizes_account(version: PolicyVersion) {
         // 0xdeadbeef has type byte 0 (BLOCKLIST); no members blocked => authorized.
         let rt = version.initialized();
         assert!(version.is_authorized(&rt, 0xdeadbeef, ALICE));
     }
 
-    #[rstest]
-    fn unknown_allowlist_policy_id_does_not_authorize_account(
-        #[values(PolicyVersion::V1, PolicyVersion::V2, PolicyVersion::V3)] version: PolicyVersion,
-    ) {
+    #[apply(all_versions)]
+    fn unknown_allowlist_policy_id_does_not_authorize_account(version: PolicyVersion) {
         let unknown_allowlist = version.make_id(PolicyType::ALLOWLIST as u8, 9999);
         let rt = version.initialized();
         assert!(!version.is_authorized(&rt, unknown_allowlist, ALICE));
     }
 
-    #[rstest]
-    fn malformed_policy_id_policy_exists_returns_false(
-        #[values(PolicyVersion::V1, PolicyVersion::V2, PolicyVersion::V3)] version: PolicyVersion,
-    ) {
+    #[apply(all_versions)]
+    fn malformed_policy_id_policy_exists_returns_false(version: PolicyVersion) {
         let logic = version.implementation();
         let malformed: u64 = (5u64 << 56) | 100;
         let rt = version.initialized();
@@ -147,10 +158,8 @@ mod tests {
 
     // --- ensure_initialized_and_get_counter ---
 
-    #[rstest]
-    fn first_create_policy_initializes_builtins_and_starts_counter_at_two(
-        #[values(PolicyVersion::V1, PolicyVersion::V2, PolicyVersion::V3)] version: PolicyVersion,
-    ) {
+    #[apply(all_versions)]
+    fn first_create_policy_initializes_builtins_and_starts_counter_at_two(version: PolicyVersion) {
         let logic = version.implementation();
         let mut rt = bare();
         let id = logic.create_policy(&mut rt, ADMIN, PolicyType::ALLOWLIST).unwrap();
@@ -160,10 +169,8 @@ mod tests {
         assert!(rt.initialized);
     }
 
-    #[rstest]
-    fn ensure_initialized_and_get_counter_is_idempotent(
-        #[values(PolicyVersion::V1, PolicyVersion::V2, PolicyVersion::V3)] version: PolicyVersion,
-    ) {
+    #[apply(all_versions)]
+    fn ensure_initialized_and_get_counter_is_idempotent(version: PolicyVersion) {
         let mut rt = bare();
         for _ in 0..3 {
             version.initialize(&mut rt).unwrap();
@@ -173,20 +180,16 @@ mod tests {
 
     // --- createPolicy ---
 
-    #[rstest]
-    fn create_policy_zero_admin_reverts(
-        #[values(PolicyVersion::V1, PolicyVersion::V2, PolicyVersion::V3)] version: PolicyVersion,
-    ) {
+    #[apply(all_versions)]
+    fn create_policy_zero_admin_reverts(version: PolicyVersion) {
         let logic = version.implementation();
         let mut rt = version.initialized();
         let err = logic.create_policy(&mut rt, Address::ZERO, PolicyType::ALLOWLIST).unwrap_err();
         assert_eq!(err, BasePrecompileError::revert(IPolicyRegistry::ZeroAddress {}));
     }
 
-    #[rstest]
-    fn create_policy_ids_encode_type_in_top_byte_and_increment_counter(
-        #[values(PolicyVersion::V1, PolicyVersion::V2, PolicyVersion::V3)] version: PolicyVersion,
-    ) {
+    #[apply(all_versions)]
+    fn create_policy_ids_encode_type_in_top_byte_and_increment_counter(version: PolicyVersion) {
         let mut rt = version.initialized();
         let id1 = version.create_allowlist(&mut rt);
         let id2 = version.create_blocklist(&mut rt);
@@ -196,10 +199,8 @@ mod tests {
         assert_eq!(id2 & COUNTER_MASK, 3);
     }
 
-    #[rstest]
-    fn create_policy_at_counter_mask_reverts_with_under_overflow(
-        #[values(PolicyVersion::V1, PolicyVersion::V2, PolicyVersion::V3)] version: PolicyVersion,
-    ) {
+    #[apply(all_versions)]
+    fn create_policy_at_counter_mask_reverts_with_under_overflow(version: PolicyVersion) {
         let logic = version.implementation();
         let mut rt = version.initialized();
         rt.next_counter = COUNTER_MASK;
@@ -207,9 +208,9 @@ mod tests {
         assert_eq!(err, BasePrecompileError::under_overflow());
     }
 
-    #[rstest]
+    #[apply(all_versions)]
     fn create_policy_at_counter_mask_minus_one_consumes_last_slot_then_reverts(
-        #[values(PolicyVersion::V1, PolicyVersion::V2, PolicyVersion::V3)] version: PolicyVersion,
+        version: PolicyVersion,
     ) {
         let logic = version.implementation();
         let mut rt = version.initialized();
@@ -220,10 +221,8 @@ mod tests {
         assert_eq!(err, BasePrecompileError::under_overflow());
     }
 
-    #[rstest]
-    fn create_policy_emits_policy_created_and_admin_updated_events(
-        #[values(PolicyVersion::V1, PolicyVersion::V2, PolicyVersion::V3)] version: PolicyVersion,
-    ) {
+    #[apply(all_versions)]
+    fn create_policy_emits_policy_created_and_admin_updated_events(version: PolicyVersion) {
         let mut rt = version.initialized();
         let id = version.create_allowlist(&mut rt);
         let events = &rt.events;
@@ -234,10 +233,8 @@ mod tests {
         assert_eq!(created.policyType, PolicyType::ALLOWLIST);
     }
 
-    #[rstest]
-    fn update_allowlist_emits_allowlist_updated_event(
-        #[values(PolicyVersion::V1, PolicyVersion::V2, PolicyVersion::V3)] version: PolicyVersion,
-    ) {
+    #[apply(all_versions)]
+    fn update_allowlist_emits_allowlist_updated_event(version: PolicyVersion) {
         let logic = version.implementation();
         let mut rt = version.initialized();
         let id = version.create_allowlist(&mut rt);
@@ -252,19 +249,15 @@ mod tests {
 
     // --- ALLOWLIST membership ---
 
-    #[rstest]
-    fn allowlist_non_member_is_not_authorized(
-        #[values(PolicyVersion::V1, PolicyVersion::V2, PolicyVersion::V3)] version: PolicyVersion,
-    ) {
+    #[apply(all_versions)]
+    fn allowlist_non_member_is_not_authorized(version: PolicyVersion) {
         let mut rt = version.initialized();
         let id = version.create_allowlist(&mut rt);
         assert!(!version.is_authorized(&rt, id, ALICE));
     }
 
-    #[rstest]
-    fn allowlist_add_then_remove_member(
-        #[values(PolicyVersion::V1, PolicyVersion::V2, PolicyVersion::V3)] version: PolicyVersion,
-    ) {
+    #[apply(all_versions)]
+    fn allowlist_add_then_remove_member(version: PolicyVersion) {
         let logic = version.implementation();
         let mut rt = version.initialized();
         let id = version.create_allowlist(&mut rt);
@@ -274,10 +267,8 @@ mod tests {
         assert!(!version.is_authorized(&rt, id, ALICE));
     }
 
-    #[rstest]
-    fn allowlist_batch_update_flips_all_accounts(
-        #[values(PolicyVersion::V1, PolicyVersion::V2, PolicyVersion::V3)] version: PolicyVersion,
-    ) {
+    #[apply(all_versions)]
+    fn allowlist_batch_update_flips_all_accounts(version: PolicyVersion) {
         let logic = version.implementation();
         let mut rt = version.initialized();
         let id = version.create_allowlist(&mut rt);
@@ -289,10 +280,8 @@ mod tests {
         assert!(!version.is_authorized(&rt, id, BOB));
     }
 
-    #[rstest]
-    fn allowlist_readding_existing_member_is_idempotent(
-        #[values(PolicyVersion::V1, PolicyVersion::V2, PolicyVersion::V3)] version: PolicyVersion,
-    ) {
+    #[apply(all_versions)]
+    fn allowlist_readding_existing_member_is_idempotent(version: PolicyVersion) {
         let logic = version.implementation();
         let mut rt = version.initialized();
         let id = version.create_allowlist(&mut rt);
@@ -302,10 +291,8 @@ mod tests {
         assert!(version.is_authorized(&rt, id, ALICE));
     }
 
-    #[rstest]
-    fn allowlist_removing_non_member_is_idempotent(
-        #[values(PolicyVersion::V1, PolicyVersion::V2, PolicyVersion::V3)] version: PolicyVersion,
-    ) {
+    #[apply(all_versions)]
+    fn allowlist_removing_non_member_is_idempotent(version: PolicyVersion) {
         let logic = version.implementation();
         let mut rt = version.initialized();
         let id = version.create_allowlist(&mut rt);
@@ -315,19 +302,15 @@ mod tests {
 
     // --- BLOCKLIST membership ---
 
-    #[rstest]
-    fn blocklist_non_member_is_authorized(
-        #[values(PolicyVersion::V1, PolicyVersion::V2, PolicyVersion::V3)] version: PolicyVersion,
-    ) {
+    #[apply(all_versions)]
+    fn blocklist_non_member_is_authorized(version: PolicyVersion) {
         let mut rt = version.initialized();
         let id = version.create_blocklist(&mut rt);
         assert!(version.is_authorized(&rt, id, ALICE));
     }
 
-    #[rstest]
-    fn blocklist_block_then_unblock_member(
-        #[values(PolicyVersion::V1, PolicyVersion::V2, PolicyVersion::V3)] version: PolicyVersion,
-    ) {
+    #[apply(all_versions)]
+    fn blocklist_block_then_unblock_member(version: PolicyVersion) {
         let logic = version.implementation();
         let mut rt = version.initialized();
         let id = version.create_blocklist(&mut rt);
@@ -339,10 +322,8 @@ mod tests {
 
     // --- createPolicyWithAccounts ---
 
-    #[rstest]
-    fn create_policy_with_accounts_seeds_members(
-        #[values(PolicyVersion::V1, PolicyVersion::V2, PolicyVersion::V3)] version: PolicyVersion,
-    ) {
+    #[apply(all_versions)]
+    fn create_policy_with_accounts_seeds_members(version: PolicyVersion) {
         let logic = version.implementation();
         let mut rt = version.initialized();
         let id = logic
@@ -352,10 +333,8 @@ mod tests {
         assert!(version.is_authorized(&rt, id, BOB));
     }
 
-    #[rstest]
-    fn create_policy_with_accounts_empty_batch_emits_seed_event(
-        #[values(PolicyVersion::V1, PolicyVersion::V2, PolicyVersion::V3)] version: PolicyVersion,
-    ) {
+    #[apply(all_versions)]
+    fn create_policy_with_accounts_empty_batch_emits_seed_event(version: PolicyVersion) {
         let logic = version.implementation();
         let mut rt = version.initialized();
         let id = logic
@@ -371,10 +350,8 @@ mod tests {
         assert!(updated.accounts.is_empty());
     }
 
-    #[rstest]
-    fn create_policy_with_accounts_zero_account_is_seeded(
-        #[values(PolicyVersion::V1, PolicyVersion::V2, PolicyVersion::V3)] version: PolicyVersion,
-    ) {
+    #[apply(all_versions)]
+    fn create_policy_with_accounts_zero_account_is_seeded(version: PolicyVersion) {
         let logic = version.implementation();
         let mut rt = version.initialized();
         let id = logic
@@ -388,10 +365,8 @@ mod tests {
         assert!(logic.is_authorized(&rt, id, Address::ZERO).unwrap());
     }
 
-    #[rstest]
-    fn create_policy_with_accounts_too_many_accounts_reverts(
-        #[values(PolicyVersion::V1, PolicyVersion::V2, PolicyVersion::V3)] version: PolicyVersion,
-    ) {
+    #[apply(all_versions)]
+    fn create_policy_with_accounts_too_many_accounts_reverts(version: PolicyVersion) {
         let logic = version.implementation();
         let mut rt = version.initialized();
         let accounts = many_accounts(MAX_ACCOUNTS_PER_BATCH + 1);
@@ -406,10 +381,8 @@ mod tests {
         );
     }
 
-    #[rstest]
-    fn create_policy_with_accounts_zero_admin_precedes_batch_size_revert(
-        #[values(PolicyVersion::V1, PolicyVersion::V2, PolicyVersion::V3)] version: PolicyVersion,
-    ) {
+    #[apply(all_versions)]
+    fn create_policy_with_accounts_zero_admin_precedes_batch_size_revert(version: PolicyVersion) {
         let logic = version.implementation();
         let mut rt = version.initialized();
         let accounts = many_accounts(MAX_ACCOUNTS_PER_BATCH + 1);
@@ -419,10 +392,8 @@ mod tests {
         assert_eq!(err, BasePrecompileError::revert(IPolicyRegistry::ZeroAddress {}));
     }
 
-    #[rstest]
-    fn create_policy_with_accounts_blocklist_seeds_blocked_members(
-        #[values(PolicyVersion::V1, PolicyVersion::V2, PolicyVersion::V3)] version: PolicyVersion,
-    ) {
+    #[apply(all_versions)]
+    fn create_policy_with_accounts_blocklist_seeds_blocked_members(version: PolicyVersion) {
         let logic = version.implementation();
         let mut rt = version.initialized();
         let id = logic
@@ -434,20 +405,16 @@ mod tests {
 
     // --- read helpers for built-in / unknown / malformed IDs ---
 
-    #[rstest]
-    fn policy_exists_builtin_ids_always_return_true(
-        #[values(PolicyVersion::V1, PolicyVersion::V2, PolicyVersion::V3)] version: PolicyVersion,
-    ) {
+    #[apply(all_versions)]
+    fn policy_exists_builtin_ids_always_return_true(version: PolicyVersion) {
         let logic = version.implementation();
         let rt = bare();
         assert!(logic.policy_exists(&rt, PolicyRegistryStorage::ALWAYS_ALLOW_ID).unwrap());
         assert!(logic.policy_exists(&rt, PolicyRegistryStorage::ALWAYS_BLOCK_ID).unwrap());
     }
 
-    #[rstest]
-    fn malformed_policy_id_is_authorized_returns_false(
-        #[values(PolicyVersion::V2, PolicyVersion::V3)] version: PolicyVersion,
-    ) {
+    #[apply(composite_versions)]
+    fn malformed_policy_id_is_authorized_returns_false(version: PolicyVersion) {
         let logic = version.implementation();
         // Type byte 4 is above INTERSECT (3), so it is malformed (not a composite).
         let malformed: u64 = (4u64 << 56) | 42;
@@ -457,10 +424,8 @@ mod tests {
 
     /// Precedence pin: a zero admin is rejected before the composite-type check, matching the
     /// base-std natspec order (`ZeroAddress` before `IncompatiblePolicyType`).
-    #[rstest]
-    fn create_policy_zero_admin_precedes_incompatible_type(
-        #[values(PolicyVersion::V2, PolicyVersion::V3)] version: PolicyVersion,
-    ) {
+    #[apply(composite_versions)]
+    fn create_policy_zero_admin_precedes_incompatible_type(version: PolicyVersion) {
         let logic = version.implementation();
         let mut rt = version.initialized();
         for policy_type in [PolicyType::UNION, PolicyType::INTERSECT] {

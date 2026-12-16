@@ -3681,6 +3681,7 @@ dependencies = [
  "k256 0.13.4",
  "revm",
  "rstest",
+ "rstest_reuse",
 ]
 
 [[package]]
@@ -19366,6 +19367,17 @@ dependencies = [
  "rustc_version 0.4.1",
  "syn 2.0.119",
  "unicode-ident",
+]
+
+[[package]]
+name = "rstest_reuse"
+version = "0.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8ef60cf9121b65330c7c844c94ad66b7d912e98b2ba07cb61ef4fd0dfa7042e2"
+dependencies = [
+ "quote",
+ "rand 0.8.7",
+ "syn 3.0.9",
 ]
 
 [[package]]
