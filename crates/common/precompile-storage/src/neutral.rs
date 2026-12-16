@@ -183,12 +183,14 @@ pub struct CheckpointStack<C> {
     owner: usize,
     fallback: Option<Arc<()>>,
     next_id: u64,
-    checkpoints: Vec<(u64, C)>,
+    // Only nested checkpoints need heap storage for their parents.
+    top: Option<(u64, C)>,
+    parents: Vec<(u64, C)>,
 }
 
 impl<C> Default for CheckpointStack<C> {
     fn default() -> Self {
-        Self { owner: 0, fallback: None, next_id: 0, checkpoints: Vec::new() }
+        Self { owner: 0, fallback: None, next_id: 0, top: None, parents: Vec::new() }
     }
 }
 
@@ -205,7 +207,9 @@ impl<C> CheckpointStack<C> {
             }
         }
         self.next_id = id.checked_add(1).expect("checkpoint ID exhausted");
-        self.checkpoints.push((id, checkpoint));
+        if let Some(parent) = self.top.replace((id, checkpoint)) {
+            self.parents.push(parent);
+        }
         StorageCheckpoint { owner: self.owner, fallback: self.fallback.clone(), id }
     }
 
@@ -217,7 +221,7 @@ impl<C> CheckpointStack<C> {
             _ => false,
         };
         assert!(
-            same_owner && self.checkpoints.last().is_some_and(|(id, _)| *id == checkpoint.id),
+            same_owner && self.top.as_ref().is_some_and(|(id, _)| *id == checkpoint.id),
             "stale or out-of-order checkpoint"
         );
     }
@@ -225,7 +229,7 @@ impl<C> CheckpointStack<C> {
     /// Removes exactly one checkpoint, validating the handle before changing the stack.
     pub fn take(&mut self, checkpoint: StorageCheckpoint) -> C {
         self.assert_latest(&checkpoint);
-        self.checkpoints.pop().expect("validated checkpoint").1
+        core::mem::replace(&mut self.top, self.parents.pop()).expect("validated checkpoint").1
     }
 }
 
@@ -416,7 +420,11 @@ mod tests {
         let mut stack = CheckpointStack::default();
         let outer = stack.push("outer");
         let inner = stack.push("inner");
+        let leaf = stack.push("leaf");
+        assert_eq!(stack.take(leaf), "leaf");
         assert_eq!(stack.take(inner), "inner");
+        let sibling = stack.push("sibling");
+        assert_eq!(stack.take(sibling), "sibling");
         assert_eq!(stack.take(outer), "outer");
     }
 
