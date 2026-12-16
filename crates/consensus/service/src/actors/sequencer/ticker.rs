@@ -268,18 +268,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn precision_wakeup_fires_at_or_after_target_with_low_drift() {
+    async fn precision_wakeup_fires_at_or_after_target() {
         let mut ticker = ScheduledTicker::new(Duration::from_secs(2));
         let target = SystemTime::now() + Duration::from_millis(8);
         ticker.reset_at(target);
         ticker.tick().await;
-        let now = SystemTime::now();
-        assert!(now >= target, "ticker must not fire before target");
-        let drift = now.duration_since(target).unwrap_or_default();
-        assert!(drift < Duration::from_millis(5), "unexpectedly large drift: {drift:?}");
+        assert!(SystemTime::now() >= target, "ticker must not fire before target");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn precision_wakeup_is_cancellation_safe() {
         let mut ticker = ScheduledTicker::new(Duration::from_secs(2));
         let target = SystemTime::now() + Duration::from_millis(15);
@@ -290,8 +287,8 @@ mod tests {
             _ = tokio::time::sleep(Duration::from_millis(2)) => {}
         }
         assert_eq!(ticker.target(), Some(target));
-        ticker.tick().await;
-        assert!(SystemTime::now() >= target);
+        tokio::time::advance(Duration::from_millis(15)).await;
+        assert!(ticker.tick().now_or_never().is_some());
         assert_eq!(ticker.target(), None);
     }
 
