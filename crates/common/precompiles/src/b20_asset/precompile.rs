@@ -43,25 +43,6 @@ impl B20AssetPrecompile {
         .dispatch_with_observer(ctx, calldata, upgrade, observer)
     }
 
-    /// Returns a revm [`DynPrecompile`] that observes and dispatches to [`B20AssetToken`] logic
-    /// at `token_address`, gated to the version active at `upgrade`.
-    #[cfg(feature = "revm")]
-    pub fn create_precompile_with_observer<O>(
-        token_address: Address,
-        upgrade: BaseUpgrade,
-        observer: O,
-    ) -> DynPrecompile
-    where
-        O: PrecompileCallObserver,
-    {
-        let storage_features = UpgradeGatedStorageFeatures::from_upgrade(upgrade);
-        base_precompile!(
-            alloc::format!("B20AssetToken@{token_address}"),
-            storage_features: storage_features,
-            |ctx, calldata| Self::run(ctx, calldata, token_address, upgrade, observer.clone())
-        )
-    }
-
     /// Returns a reusable revm [`DynPrecompile`] that dispatches to [`B20AssetToken`] at each
     /// invocation's `bytecode_address`, gated to the version active at `upgrade`.
     #[cfg(feature = "revm")]
