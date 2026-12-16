@@ -299,10 +299,12 @@ where
     }
 }
 
-#[cfg(all(test, feature = "revm"))]
+#[cfg(test)]
 mod tests {
+    #[cfg(feature = "revm")]
     use std::collections::BTreeSet;
 
+    #[cfg(feature = "revm")]
     use alloy_evm::precompiles::Precompile as _;
     use alloy_primitives::{Bytes, address};
     use alloy_sol_types::SolError;
@@ -313,7 +315,9 @@ mod tests {
     };
 
     use super::*;
-    use crate::{B20Variant, BasePrecompiles};
+    use crate::B20Variant;
+    #[cfg(feature = "revm")]
+    use crate::BasePrecompiles;
 
     /// Minimal EVM types whose extension reports a transaction origin, as native precompiles need.
     #[derive(Debug)]
@@ -344,14 +348,26 @@ mod tests {
     /// A B-20 stablecoin token address (prefix `0xb2`, discriminant at byte 10).
     const STABLECOIN_TOKEN: Address = address!("0xb200000000000000000001aaaaaaaaaaaaaaaaaa");
 
+    fn evm() -> Evm<'static, TestTypes> {
+        Evm::<TestTypes>::new(
+            SpecId::OSAKA,
+            BlockEnv::<TestTypes>::default(),
+            TxRegistry::new(),
+            InMemoryDB::default(),
+            Precompiles::base(SpecId::OSAKA),
+        )
+    }
+
     fn provider(upgrade: BaseUpgrade) -> BaseEvm2Precompiles<TestTypes> {
         BaseEvm2Precompiles::new(Precompiles::base(SpecId::OSAKA), upgrade)
     }
 
     /// Addresses and ids of native precompiles, without the shared static set.
+    #[cfg(feature = "revm")]
     type NativeIds = BTreeSet<(Address, String)>;
 
     /// The native precompiles each engine (evm2, revm) installs at `upgrade`.
+    #[cfg(feature = "revm")]
     fn native_ids(upgrade: BaseUpgrade) -> (NativeIds, NativeIds) {
         let statics: BTreeSet<_> =
             Precompiles::<TestTypes>::base(SpecId::OSAKA).addresses().into_iter().collect();
@@ -375,6 +391,7 @@ mod tests {
         (evm2, revm)
     }
 
+    #[cfg(feature = "revm")]
     #[test]
     fn native_set_matches_revm_at_every_upgrade() {
         for upgrade in BaseUpgrade::EXECUTION_VARIANTS {
@@ -399,6 +416,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "revm")]
     fn revm_contains(upgrade: BaseUpgrade, address: Address) -> bool {
         BasePrecompiles::new_with_spec(upgrade).install().get(&address).is_some()
     }
@@ -419,17 +437,23 @@ mod tests {
             provider.addresses().iter().filter(|a| **a == TxContextStorage::ADDRESS).count(),
             1
         );
+
+        // Calling the address runs IDENTITY, which echoes its input.
+        let input = Bytes::from_static(&[0xde, 0xad, 0xbe, 0xef]);
+        let message = Message::<TestTypes> {
+            call_target: TxContextStorage::ADDRESS,
+            input: input.clone().into(),
+            gas_limit: 100_000,
+            ..Default::default()
+        };
+        let mut gas = GasTracker::new(message.gas_limit);
+        let output = provider.execute(&mut evm(), &message, &mut gas).expect("precompile").unwrap();
+        assert_eq!(*output.bytes(), input);
     }
 
     #[test]
     fn native_precompiles_reject_delegated_calls() {
-        let mut evm = Evm::<TestTypes>::new(
-            SpecId::OSAKA,
-            BlockEnv::<TestTypes>::default(),
-            TxRegistry::new(),
-            InMemoryDB::default(),
-            Precompiles::base(SpecId::OSAKA),
-        );
+        let mut evm = evm();
         let mut provider = provider(BaseUpgrade::Cobalt);
         for target in [TxContextStorage::ADDRESS, STABLECOIN_TOKEN] {
             let message = Message::<TestTypes> {
@@ -446,6 +470,7 @@ mod tests {
                 panic!("{target}: expected a revert, got {result:?}");
             };
             assert_eq!(output, Bytes::from(DelegateCallNotAllowed {}.abi_encode()), "{target}");
+            assert_eq!(gas.spent(), 0, "{target}: the rejection is free");
         }
         assert_eq!(B20Variant::from_address(STABLECOIN_TOKEN), Some(B20Variant::Stablecoin));
     }
