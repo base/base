@@ -53,8 +53,16 @@ pub struct StorageScopeGuard<'a>(StorageCtx<'a>);
 
 impl Drop for StorageScopeGuard<'_> {
     fn drop(&mut self) {
-        self.0.storage.borrow_mut().rollback_to(0);
+        self.0.scope.storage.borrow_mut().rollback_to(0);
     }
+}
+
+/// Tracks live guards independently of the provider borrow held by account callbacks.
+#[derive(Debug)]
+pub struct StorageSession<'a> {
+    storage: RefCell<StorageScope<'a>>,
+    // None poisons the scope after an inverted drop, even if a caller catches a panic.
+    depth: Cell<Option<usize>>,
 }
 
 /// Scoped handle providing access to the active [`PrecompileStorageProvider`].
@@ -63,9 +71,7 @@ impl Drop for StorageScopeGuard<'_> {
 /// that closure.
 #[derive(Clone, Copy)]
 pub struct StorageCtx<'a> {
-    storage: &'a RefCell<StorageScope<'a>>,
-    // None poisons the scope after an inverted drop, even if a caller catches a panic.
-    depth: &'a Cell<Option<usize>>,
+    scope: &'a StorageSession<'a>,
 }
 
 impl fmt::Debug for StorageCtx<'_> {
@@ -84,11 +90,17 @@ impl StorageCtx<'_> {
     where
         S: PrecompileStorageProvider,
     {
-        let cell = RefCell::new(StorageScope { provider: storage, top: None, parents: Vec::new() });
-        let depth = Cell::new(Some(0));
-        let guard = StorageScopeGuard(StorageCtx { storage: &cell, depth: &depth });
+        let scope = StorageSession {
+            storage: RefCell::new(StorageScope {
+                provider: storage,
+                top: None,
+                parents: Vec::new(),
+            }),
+            depth: Cell::new(Some(0)),
+        };
+        let guard = StorageScopeGuard(StorageCtx { scope: &scope });
         let result = f(guard.0);
-        assert_eq!(depth.get(), Some(0), "stale or out-of-order checkpoint");
+        assert_eq!(scope.depth.get(), Some(0), "stale or out-of-order checkpoint");
         result
     }
 
@@ -114,15 +126,15 @@ impl StorageCtx<'_> {
 }
 
 impl<'a> StorageCtx<'a> {
-    fn active_depth(&self) -> usize {
-        self.depth.get().expect("stale or out-of-order checkpoint")
+    const fn active_depth(&self) -> usize {
+        self.scope.depth.get().expect("stale or out-of-order checkpoint")
     }
 
     fn with_storage<F, R>(&self, f: F) -> R
     where
         F: FnOnce(&mut dyn PrecompileStorageProvider) -> R,
     {
-        let mut guard = self.storage.borrow_mut();
+        let mut guard = self.scope.storage.borrow_mut();
         guard.rollback_to(self.active_depth());
         f(guard.provider)
     }
@@ -131,7 +143,7 @@ impl<'a> StorageCtx<'a> {
     where
         F: FnOnce(&mut dyn PrecompileStorageProvider) -> Result<R>,
     {
-        let mut guard = self.storage.try_borrow_mut().map_err(|_| {
+        let mut guard = self.scope.storage.try_borrow_mut().map_err(|_| {
             BasePrecompileError::Fatal("Storage context is already mutably borrowed".to_string())
         })?;
         guard.rollback_to(self.active_depth());
@@ -301,14 +313,14 @@ impl<'a> StorageCtx<'a> {
 
     /// Creates a journal checkpoint and returns a RAII guard that auto-reverts on drop.
     pub fn checkpoint(&self) -> CheckpointGuard<'a> {
-        let mut scope = self.storage.borrow_mut();
+        let mut scope = self.scope.storage.borrow_mut();
         let depth = self.active_depth();
         scope.rollback_to(depth);
         let checkpoint = scope.provider.checkpoint();
         if let Some(parent) = scope.top.replace(checkpoint) {
             scope.parents.push(parent);
         }
-        self.depth.set(Some(depth + 1));
+        self.scope.depth.set(Some(depth + 1));
         CheckpointGuard { storage: *self, depth: depth + 1 }
     }
 
@@ -363,7 +375,7 @@ struct CallerGuard<'a> {
 impl Drop for CallerGuard<'_> {
     fn drop(&mut self) {
         if let Some(previous) = self.previous.take() {
-            match self.storage.storage.try_borrow_mut() {
+            match self.storage.scope.storage.try_borrow_mut() {
                 Ok(mut guard) => {
                     guard.provider.replace_caller(previous);
                 }
@@ -392,7 +404,7 @@ impl CheckpointGuard<'_> {
     /// Panics if a newer checkpoint is still open.
     pub fn commit(self) {
         assert_eq!(self.storage.active_depth(), self.depth, "stale or out-of-order checkpoint");
-        let mut scope = self.storage.storage.borrow_mut();
+        let mut scope = self.storage.scope.storage.borrow_mut();
         scope.rollback_to(self.depth);
         let checkpoint = scope.pop();
         scope.provider.checkpoint_commit(checkpoint);
@@ -403,7 +415,7 @@ impl Drop for CheckpointGuard<'_> {
     fn drop(&mut self) {
         // Never borrow the provider or panic here: callbacks can drop guards while the
         // provider is borrowed, and destructors can run in any order during unwinding.
-        let depth = self.storage.depth;
+        let depth = &self.storage.scope.depth;
         depth.set((depth.get() == Some(self.depth)).then_some(self.depth - 1));
     }
 }
