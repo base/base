@@ -10,9 +10,11 @@ This crate owns the reusable Base transaction validation pipeline:
 - transaction sender and payer authorization with the native secp256k1
   authenticator (`ResolvedSender`, `TransactionAuthorizer`),
 - the delegation account change (`DelegationEffect`),
-- 2D nonce validation (`NonceValidator`), and
+- 2D nonce validation (`NonceValidator`),
 - intrinsic gas accounting and fee/balance validation (`IntrinsicGas`,
-  `TxBaseGasSchedule`, `FeeCheck`).
+  `TxBaseGasSchedule`, `FeeCheck`), and
+- the engine-neutral execution pipeline (`TxBasePipeline`, `TxBaseCalls`) invoked by execution
+  engines such as `base-common-evm`.
 
 ## Validation Layers
 
@@ -131,3 +133,54 @@ Intrinsic gas depends only on the signed transaction and its resolved sender,
 so the pool, the builder and execution derive the same value. It does not
 advance nonces, debit balances, or execute calls; the access costs of the
 dispatched calls are charged by the execution metering layer.
+
+## Engine-neutral execution pipeline
+
+Every execution engine runs a Base transaction through the same code; each engine only
+supplies its journal (as a gas-free `StorageCtx` provider), its call frames
+(`TxBaseCallHost`), and its fee routing.
+
+Gas-free pre-call work still updates the transaction's EIP-2929 access set. In both inclusion
+and simulation, the journal must warm each account and persistent storage slot it reads or
+writes. Calls and estimation probes inherit that warmth. For example, `getNonce(sender, 7)`
+after advancing channel 7 pays 100 gas for the slot read, versus 2,100 for an untouched
+channel. The engine also warms sender and payer before calls even when fees are disabled.
+
+```mermaid
+flowchart TD
+    A[engine: check Everest activation] --> B[TxBasePipeline::authorize_and_apply]
+    B -->|Invalid or PayerCannotPay| X[discard writes and reject transaction]
+    B -->|FatalStorage| Y[discard writes and abort execution]
+    B --> C[engine: bump protocol nonce if requested, pre-charge if fees enabled]
+    C --> D[engine: warm precompiles, coinbase, sender, payer]
+    D --> E[TxBaseCalls::execute: phases commit or revert in order]
+    E --> F[engine: settle fees if enabled]
+    E -->|host error| Y
+```
+
+- `authorize_and_apply` checks the chain ID and millisecond validity window before reading
+  state. It validates the nonce, authenticates sender and payer, installs or clears the
+  delegation, then advances the 2D channel, records the nonce-free replay hash, or requests
+  a protocol nonce bump. It checks intrinsic gas, the calldata floor, EIP-7825 and fee caps,
+  checks the payer's balance when charging fees, and publishes `TxContext`. A fatal storage
+  failure does not establish transaction invalidity.
+- `TxBaseCalls::execute` checkpoints each phase. The host warms individual accounts and reports
+  their prior warmth, emptiness and delegation. The dispatcher follows one delegation, prices
+  EIP-2929 accesses (intrinsic gas prepays only the first call's target), and charges creation
+  only for an affordable nonzero transfer to a different, empty account. The engine executes
+  the transfer and frame. A revert, halt or insufficient dispatch gas rolls back the phase
+  and skips later phases. Gas spent still counts; a halt consumes the whole remaining pool.
+  `committed_phases` is the receipt's `committedPhases`. A host error, including a frame
+  reporting more gas than it received, instead aborts execution. The dispatcher reverts the
+  active phase and the engine must discard the entire transaction, including earlier phases.
+- `TxBaseOutcome::billable_gas` charges `gas_limit + payer_auth_cost` under gas-limit billing
+  (Everest onward). Under metered billing it subtracts the EIP-3529-capped refund from sender
+  intrinsic plus call gas, applies the EIP-7623 floor, then adds payer authentication.
+- `simulate_resolve` uses the supplied sender, checks auth shape and resolves an open payer
+  by recovery or the request's stand-in. It skips chain, window, nonce sequence and payer balance
+  validation but still requires the protocol nonce for a delegation. It caps the gas budget,
+  applies the delegation and publishes `TxContext`. It advances
+  a 2D nonce or asks the engine to bump the protocol nonce, but records no nonce-free replay
+  hash. The engine reverts all simulation writes and settles no fees. For `eth_estimateGas`,
+  `search_estimate_pool` probes for a feasible pool and `TxBaseOutcome::estimate_gas` applies
+  the sender floor and adds payer authentication only under metered billing.
