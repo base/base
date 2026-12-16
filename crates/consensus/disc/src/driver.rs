@@ -7,7 +7,8 @@ use base_consensus_peers::{
     BootNode, BootNodes, BootStore, BootStoreFile, EnrValidation, PeerUtils,
 };
 use derive_more::Debug;
-use discv5::{Config, Discv5, Enr, IpMode, enr::NodeId};
+use discv5::{Config, Discv5, Enr, IpMode};
+use enr::NodeId;
 use tokio::{
     sync::mpsc::{Sender, channel, error::TrySendError},
     time::{Duration, sleep},
@@ -142,7 +143,8 @@ impl Discv5Driver {
         for bn in bootnodes.0.into_iter().chain(BootNodes::from_chain_id(chain_id).0) {
             let res = match bn {
                 BootNode::Enr(enr) => Ok(enr),
-                BootNode::Enode(enode) => disc.request_enr(enode.clone()).await,
+                // libp2p and discv5 use different multiaddr versions but share the wire format.
+                BootNode::Enode(enode) => disc.request_enr(enode.to_vec()).await,
             };
 
             let Ok(enr) = res else {
@@ -404,11 +406,9 @@ mod tests {
     };
 
     use base_common_chains::ChainConfig;
-    use discv5::{
-        ConfigBuilder,
-        enr::{CombinedKey, CombinedPublicKey},
-        handler::NodeContact,
-    };
+    use base_consensus_peers::{NodeRecord, PeerId};
+    use discv5::{ConfigBuilder, NodeContact};
+    use enr::{CombinedKey, CombinedPublicKey, EnrPublicKey};
     use tempfile::tempdir;
     use tokio::{net::UdpSocket, sync::mpsc};
 
@@ -511,8 +511,8 @@ mod tests {
                     Some(enr.public_key())
                 }
                 BootNode::Enode(_) => {
-                    let node_contact =
-                        NodeContact::try_from_multiaddr(node.to_multiaddr().unwrap()).unwrap();
+                    let addr = node.to_multiaddr().unwrap().to_vec().try_into().unwrap();
+                    let node_contact = NodeContact::try_from_multiaddr(addr).unwrap();
                     Some(node_contact.public_key())
                 }
             })
@@ -551,8 +551,8 @@ mod tests {
                     Some(enr.public_key())
                 }
                 BootNode::Enode(_) => {
-                    let node_contact =
-                        NodeContact::try_from_multiaddr(node.to_multiaddr().unwrap()).unwrap();
+                    let addr = node.to_multiaddr().unwrap().to_vec().try_into().unwrap();
+                    let node_contact = NodeContact::try_from_multiaddr(addr).unwrap();
                     Some(node_contact.public_key())
                 }
             })
@@ -702,6 +702,37 @@ mod tests {
 
     /// Chain ID with no hardcoded bootnodes, so the test never leaves localhost.
     const TEST_CHAIN_ID: u64 = 7_777_777;
+
+    #[tokio::test]
+    async fn bootstraps_signed_enr_from_unsigned_enode() {
+        let dir = tempdir().unwrap();
+        let port = free_udp_port();
+        let bootnode = start_driver(port, port, BootNodes::default(), dir.path().join("boot.json"));
+        let expected = tokio::time::timeout(Duration::from_secs(5), bootnode.local_enr())
+            .await
+            .unwrap()
+            .unwrap();
+        let enode = BootNode::from_unsigned(NodeRecord {
+            address: Ipv4Addr::LOCALHOST.into(),
+            udp_port: port,
+            tcp_port: 30303,
+            id: PeerId::from_slice(&expected.public_key().encode_uncompressed()),
+        })
+        .unwrap();
+
+        let peer_port = free_udp_port();
+        let peer = start_driver(
+            peer_port,
+            peer_port,
+            BootNodes(vec![enode]),
+            dir.path().join("peer.json"),
+        );
+        let table = tokio::time::timeout(Duration::from_secs(10), peer.table_enrs())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(table.contains(&expected));
+    }
 
     #[tokio::test]
     async fn admits_peer_whose_packets_leave_from_a_translated_port() {
