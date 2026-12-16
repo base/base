@@ -165,7 +165,7 @@ impl PolicyAccounting for PolicyRegistryStorage<'_> {
             let packed = self.storage.sload(Self::ADDRESS, data_slot)?;
             return Ok(crate::ChildPolicyIds::Inline { ids: *packed.as_limbs(), len });
         }
-        let mut out = Vec::with_capacity(len);
+        let mut out = Vec::new();
         for slot_idx in 0..len.div_ceil(4) {
             let slot = data_slot
                 .checked_add(U256::from(slot_idx))
