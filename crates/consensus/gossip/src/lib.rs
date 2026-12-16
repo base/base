@@ -19,6 +19,9 @@ pub use rpc::{
     PeerScores, PeerStats, ReqRespScores, TopicScores,
 };
 
+mod admission;
+pub use admission::GateBehaviour;
+
 mod behaviour;
 pub use behaviour::{Behaviour, BehaviourError};
 

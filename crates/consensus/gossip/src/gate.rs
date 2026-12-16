@@ -3,7 +3,7 @@
 use std::{net::IpAddr, time::Duration};
 
 use ipnet::IpNet;
-use libp2p::{Multiaddr, PeerId, core::Endpoint};
+use libp2p::{Multiaddr, PeerId};
 
 use crate::ConnectionError;
 
@@ -17,22 +17,6 @@ pub trait ConnectionGate {
     /// Returns Ok(()) if the peer can be dialed, or Err(ConnectionError) with the reason why not.
     fn can_connect_outbound(&mut self, addr: &Multiaddr) -> Result<(), ConnectionError>;
 
-    /// Check blocklists without applying dial rate limits. DNS dials defer IP checks to TCP.
-    fn check_blocklist(
-        &self,
-        peer_id: &PeerId,
-        addr: &Multiaddr,
-        endpoint: Endpoint,
-    ) -> Result<(), ConnectionError>;
-
-    /// Checks if an inbound peer is allowed to connect to the gossip swarm.
-    /// Returns Ok(()) if the peer can be accepted, or Err(ConnectionError) with the reason why not.
-    fn can_connect_inbound(
-        &mut self,
-        peer_id: &PeerId,
-        addr: &Multiaddr,
-    ) -> Result<(), ConnectionError>;
-
     /// Marks an address as currently being dialed.
     fn dialing(&mut self, addr: &Multiaddr);
 
@@ -44,6 +28,9 @@ pub trait ConnectionGate {
 
     /// Lists peer ids with outbound dials currently in progress.
     fn pending_dials(&self) -> Vec<PeerId>;
+
+    /// Whether the peer already has a pending driver dial.
+    fn is_dialing(&self, peer_id: &PeerId) -> bool;
 
     /// Returns pending outbound dials that exceeded their configured timeout.
     ///
@@ -57,15 +44,6 @@ pub trait ConnectionGate {
     /// Since peers can be protected from disconnection, this method
     /// checks if the peer is protected or not.
     fn can_disconnect(&self, peer_id: &Multiaddr) -> bool;
-
-    /// Blocks a given peer id.
-    fn block_peer(&mut self, peer_id: &PeerId);
-
-    /// Unblocks a given peer id.
-    fn unblock_peer(&mut self, peer_id: &PeerId);
-
-    /// Lists the blocked peers.
-    fn list_blocked_peers(&self) -> Vec<PeerId>;
 
     /// Blocks a given ip address from connecting to the gossip swarm.
     fn block_addr(&mut self, ip: IpAddr);

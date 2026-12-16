@@ -4,13 +4,12 @@ use std::convert::Infallible;
 
 use derive_more::Debug;
 use libp2p::{
-    allow_block_list::{self, BlockedPeers},
     gossipsub::{Config, IdentTopic, MessageAuthenticity},
     swarm::NetworkBehaviour,
 };
 use tracing::info;
 
-use crate::{ConnectionLimitsConfig, Event, Handler};
+use crate::{ConnectionLimitsConfig, Event, GateBehaviour, Handler};
 
 /// An error that can occur when creating a [`Behaviour`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -30,9 +29,9 @@ pub enum BehaviourError {
 #[derive(NetworkBehaviour, Debug)]
 #[behaviour(out_event = "Event")]
 pub struct Behaviour {
-    /// Hooks run in field order. Reject blocked identities before limits and protocol handlers.
+    /// Hooks run in field order. Reject blocked sources and identities before limits.
     #[debug(skip)]
-    pub peer_blocklist: allow_block_list::Behaviour<BlockedPeers>,
+    pub gate: GateBehaviour,
     /// Enforces hard caps for pending and established libp2p connections.
     #[debug(skip)]
     pub connection_limits: libp2p::connection_limits::Behaviour,
@@ -105,18 +104,12 @@ impl Behaviour {
             info!(target: "gossip", topic = %topic, "Subscribed");
         }
 
-        Ok(Self {
-            peer_blocklist: Default::default(),
-            connection_limits,
-            identify,
-            ping,
-            gossipsub,
-        })
+        Ok(Self { gate: Default::default(), connection_limits, identify, ping, gossipsub })
     }
 }
 
 impl From<Infallible> for Event {
-    /// Neither `peer_blocklist` nor `connection_limits` can emit an [`Event`].
+    /// Neither `gate` nor `connection_limits` can emit an [`Event`].
     fn from(value: Infallible) -> Self {
         match value {}
     }

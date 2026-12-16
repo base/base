@@ -16,11 +16,10 @@ use discv5::Enr;
 use futures::stream::StreamExt;
 use libp2p::{
     Multiaddr, PeerId, Swarm, TransportError,
-    allow_block_list::Blocked,
     core::Endpoint,
     gossipsub::{IdentTopic, MessageId},
     swarm::{
-        DialError, ListenError, SwarmEvent,
+        ConnectionId, DialError, ListenError, SwarmEvent,
         dial_opts::{DialOpts, PeerCondition},
     },
 };
@@ -34,8 +33,9 @@ use tokio::{
 };
 
 use crate::{
-    Behaviour, BlockHandler, ConnectionGate, ConnectionGater, ConnectionLimitsConfig, Event,
-    GossipDriverBuilder, Handler, HandlerEncodeError, Metrics, PublishError,
+    Behaviour, BlockHandler, ConnectionError, ConnectionGate, ConnectionGater,
+    ConnectionLimitsConfig, Event, GatedTcp, GossipDriverBuilder, Handler, HandlerEncodeError,
+    Metrics, PublishError,
 };
 
 /// Configuration applied when constructing a [`GossipDriver`].
@@ -75,6 +75,8 @@ pub struct GossipDriver<G: ConnectionGate> {
     pub peer_connection_start: HashMap<PeerId, Instant>,
     /// The connection gate.
     pub connection_gate: G,
+    /// Original driver addresses awaiting a dial outcome, distinct from behaviour-initiated dials.
+    dial_addresses: HashMap<ConnectionId, Multiaddr>,
     /// The configured libp2p connection limits enforced by the swarm.
     pub connection_limits_config: ConnectionLimitsConfig,
     /// Tracks ping times for peers.
@@ -132,6 +134,7 @@ where
             peer_monitoring: config.peer_monitoring,
             peer_connection_start: Default::default(),
             connection_gate: gate,
+            dial_addresses: HashMap::new(),
             connection_limits_config: config.connection_limits_config,
             ping: Arc::new(Mutex::new(Default::default())),
             next_topic_retirement: TokioInstant::now(),
@@ -230,7 +233,15 @@ where
     /// Dial the configured address first so gossipsub skips its addressless peer ID dial
     /// while our dial is pending, even before Identify has learned any addresses.
     pub fn connect_trusted_peer(&mut self, peer_id: PeerId, addr: Multiaddr) {
-        self.dial_multiaddr(addr.clone());
+        if self.swarm.behaviour().blocked_peers().contains(&peer_id) {
+            return;
+        }
+        if !self.swarm.is_connected(&peer_id)
+            && !self.connection_gate.is_dialing(&peer_id)
+            && !self.dial_multiaddr(addr.clone())
+        {
+            return;
+        }
         self.swarm.behaviour_mut().gossipsub.add_explicit_peer(&peer_id);
         info!(target: "gossip", peer_id = %peer_id, addr = %addr, "Added trusted peer");
     }
@@ -240,7 +251,7 @@ where
         for (peer_id, addr) in self.trusted_peers.clone() {
             if !self.swarm.is_connected(&peer_id) {
                 debug!(target: "gossip", peer_id = %peer_id, "Redialing disconnected trusted peer");
-                self.dial_multiaddr(addr);
+                self.connect_trusted_peer(peer_id, addr);
             }
         }
     }
@@ -374,29 +385,28 @@ where
         self.dial_multiaddr(multiaddr);
     }
 
-    /// Dials the given [`Multiaddr`].
-    pub fn dial_multiaddr(&mut self, addr: Multiaddr) {
+    /// Returns whether the swarm started a dial for the given [`Multiaddr`].
+    pub fn dial_multiaddr(&mut self, addr: Multiaddr) -> bool {
         // Check if we're allowed to dial the address.
         if let Err(connect_error) = self.connection_gate.can_connect_outbound(&addr) {
             debug!(target: "gossip", ?connect_error, "unable to dial peer");
-            return;
+            if let Some(reason) = connect_error.block_reason() {
+                Metrics::record_block(Endpoint::Dialer, reason);
+            }
+            return false;
         }
 
         // Extract the peer ID from the address.
         let Some(peer_id) = ConnectionGater::peer_id_from_addr(&addr) else {
             warn!(target: "gossip", peer=?addr, "Failed to extract PeerId from Multiaddr");
-            return;
+            return false;
         };
 
         if self.swarm.connected_peers().any(|p| p == &peer_id) {
             debug!(target: "gossip", peer=?addr, "Already connected to peer, not dialing");
             Metrics::dial_peer_error("already_connected").increment(1.0);
-            return;
+            return false;
         }
-
-        // Let the gate know we are dialing the address.
-        // Note: libp2p-dns will automatically resolve DNS multiaddrs at the transport layer.
-        self.connection_gate.dialing(&addr);
 
         let dial_opts = DialOpts::peer_id(peer_id)
             .addresses(vec![addr.clone()])
@@ -407,17 +417,47 @@ where
             dial_opts.allocate_new_port().build()
         };
 
+        let connection_id = dial_opts.connection_id();
         match self.swarm.dial(dial_opts) {
             Ok(_) => {
                 trace!(target: "gossip", peer=?addr, "Dialed peer");
-                self.connection_gate.dialed(&addr);
-                Metrics::dial_peer().increment(1.0);
+                self.connection_gate.dialing(&addr);
+                self.dial_addresses.insert(connection_id, addr);
+                true
             }
             Err(e) => {
-                error!(target: "gossip", error = ?e, "Failed to connect to peer");
-                self.connection_gate.remove_dial(&peer_id);
-                Metrics::dial_peer_error("connection_error").increment(1.0);
+                if let Some(reason) = Self::dial_block_reason(&e) {
+                    Metrics::record_block(Endpoint::Dialer, reason);
+                } else {
+                    error!(target: "gossip", error = ?e, "Failed to connect to peer");
+                    Metrics::dial_peer_error("connection_error").increment(1.0);
+                }
+                false
             }
+        }
+    }
+
+    fn dial_block_reason(error: &DialError) -> Option<&'static str> {
+        match error {
+            DialError::Denied { cause } => cause.downcast_ref::<ConnectionError>()?.block_reason(),
+            DialError::Transport(errors) => {
+                let mut reason = None;
+                for (_, error) in errors {
+                    reason = Some(GatedTcp::block_reason(error)?);
+                }
+                reason
+            }
+            _ => None,
+        }
+    }
+
+    fn finish_dial(&mut self, connection_id: ConnectionId, blocked: bool) {
+        // A DNS dial can be denied only after resolution. Charge only real attempts.
+        if let Some(addr) = self.dial_addresses.remove(&connection_id)
+            && !blocked
+        {
+            self.connection_gate.dialed(&addr);
+            Metrics::dial_peer().increment(1.0);
         }
     }
 
@@ -570,26 +610,9 @@ where
             SwarmEvent::Behaviour(behavior_event) => {
                 return self.handle_gossip_event(behavior_event);
             }
-            SwarmEvent::ConnectionEstablished { peer_id, connection_id, endpoint, .. } => {
+            SwarmEvent::ConnectionEstablished { peer_id, connection_id, .. } => {
+                self.finish_dial(connection_id, false);
                 self.connection_gate.remove_dial(&peer_id);
-
-                let addr = endpoint.get_remote_address();
-                let admission = if endpoint.is_listener() {
-                    self.connection_gate.can_connect_inbound(&peer_id, addr)
-                } else {
-                    self.connection_gate.check_blocklist(&peer_id, addr, endpoint.to_endpoint())
-                };
-                if let Err(error) = admission {
-                    debug!(target: "gossip", peer_id = %peer_id, addr = %addr, error = ?error, "Closing blocked connection");
-                    self.swarm.close_connection(connection_id);
-                    Metrics::gossipsub_connection(if endpoint.is_listener() {
-                        "blocked_inbound"
-                    } else {
-                        "blocked_outbound"
-                    })
-                    .increment(1.0);
-                    return None;
-                }
 
                 let peer_count = self.swarm.connected_peers().count();
                 debug!(target: "gossip", peer_id = %peer_id, peer_count, "Connection established");
@@ -598,42 +621,36 @@ where
 
                 self.peer_connection_start.insert(peer_id, Instant::now());
             }
-            SwarmEvent::OutgoingConnectionError { peer_id: _peer_id, error, .. } => {
+            SwarmEvent::OutgoingConnectionError { peer_id, connection_id, error } => {
                 debug!(target: "gossip", error = ?error, "Outgoing connection error");
                 // Remove the peer from current_dials so it can be dialed again
-                if let Some(peer_id) = _peer_id {
+                if let Some(peer_id) = peer_id {
                     self.connection_gate.remove_dial(&peer_id);
                 }
-                let outcome = match &error {
-                    DialError::Denied { cause } if cause.downcast_ref::<Blocked>().is_some() => {
-                        Metrics::record_block_reason(Endpoint::Dialer, "blocked_peer");
-                        "blocked_outbound"
-                    }
-                    DialError::Transport(errors)
-                        if !errors.is_empty()
-                            && errors.iter().all(|(_, err)| Metrics::transport_blocked(err)) =>
-                    {
-                        "blocked_outbound"
-                    }
-                    _ => "outgoing_error",
-                };
-                Metrics::gossipsub_connection(outcome).increment(1.0);
+                let reason = Self::dial_block_reason(&error);
+                self.finish_dial(connection_id, reason.is_some());
+                if let Some(reason) = reason {
+                    Metrics::record_block(Endpoint::Dialer, reason);
+                } else {
+                    Metrics::gossipsub_connection("outgoing_error").increment(1.0);
+                }
             }
             SwarmEvent::IncomingConnectionError {
                 error, connection_id: _connection_id, ..
             } => {
                 debug!(target: "gossip", error = ?error, "Incoming connection error");
-                let outcome = match &error {
-                    ListenError::Denied { cause } if cause.downcast_ref::<Blocked>().is_some() => {
-                        Metrics::record_block_reason(Endpoint::Listener, "blocked_peer");
-                        "blocked_inbound"
-                    }
-                    ListenError::Transport(err) if Metrics::transport_blocked(err) => {
-                        "blocked_inbound"
-                    }
-                    _ => "incoming_error",
+                let reason = match &error {
+                    ListenError::Denied { cause } => cause
+                        .downcast_ref::<ConnectionError>()
+                        .and_then(ConnectionError::block_reason),
+                    ListenError::Transport(err) => GatedTcp::block_reason(err),
+                    _ => None,
                 };
-                Metrics::gossipsub_connection(outcome).increment(1.0);
+                if let Some(reason) = reason {
+                    Metrics::record_block(Endpoint::Listener, reason);
+                } else {
+                    Metrics::gossipsub_connection("incoming_error").increment(1.0);
+                }
             }
             SwarmEvent::ConnectionClosed { peer_id, cause, .. } => {
                 let peer_count = self.swarm.connected_peers().count();
@@ -705,7 +722,7 @@ mod tests {
     use base_consensus_disc::Discv5Handler;
     use futures::{FutureExt, future::poll_fn};
     #[cfg(feature = "metrics")]
-    use libp2p::{dns, swarm::ConnectionId};
+    use libp2p::{core::transport::timeout::TransportTimeoutError, dns};
     use libp2p::{
         gossipsub::{Message, MessageAcceptance},
         multiaddr::Protocol,
@@ -1088,6 +1105,74 @@ mod tests {
         assert!(dials(&mut driver).contains(&trusted));
     }
 
+    #[rstest::rstest]
+    #[case::address(false)]
+    #[case::subnet(true)]
+    #[tokio::test]
+    async fn blocked_sources_leave_pending_slots_free(#[case] subnet: bool) {
+        let mut driver = test_driver();
+        if subnet {
+            driver.connection_gate.block_subnet("192.0.2.0/24".parse().unwrap());
+        } else {
+            driver.connection_gate.block_addr("192.0.2.7".parse().unwrap());
+        }
+        let local = "/ip4/127.0.0.1/tcp/9003".parse().unwrap();
+        let blocked = "/ip4/192.0.2.7/tcp/1234".parse().unwrap();
+        let allowed = "/ip4/192.0.3.7/tcp/1234".parse().unwrap();
+        let mut admit = |id, remote: &Multiaddr| {
+            driver.behaviour_mut().handle_pending_inbound_connection(
+                ConnectionId::new_unchecked(id),
+                &local,
+                remote,
+            )
+        };
+        let limit = crate::DEFAULT_MAX_PENDING_INCOMING_CONNECTIONS as usize;
+        let accepted = (0..limit).filter(|id| admit(*id, &blocked).is_ok()).count();
+        assert!(
+            admit(limit, &allowed).is_ok(),
+            "{accepted} blocked handshakes consumed pending slots"
+        );
+        assert_eq!(accepted, 0);
+        for id in 1..limit {
+            admit(limit + id, &allowed).unwrap();
+        }
+        // Even when the cap is full a blocked source must report the policy denial.
+        let denial = admit(2 * limit, &blocked).unwrap_err();
+        assert!(denial.downcast_ref::<ConnectionError>().is_some());
+        assert!(admit(2 * limit + 1, &allowed).is_err());
+    }
+
+    #[rstest::rstest]
+    #[case::trusted(true)]
+    #[case::manual(false)]
+    #[tokio::test]
+    async fn consecutive_peer_rpcs_preserve_fresh_dial(#[case] trusted: bool) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut local = test_driver();
+            let mut remote = test_driver();
+            let id = *remote.local_peer_id();
+            let address = remote.start().await.unwrap().with(Protocol::P2p(id));
+            if trusted {
+                local.trusted_peers = vec![(id, address.clone())];
+                local.protect_peer(id);
+            }
+            let disc =
+                Discv5Handler::new(Chain::base_mainnet().id(), tokio::sync::mpsc::channel(1).0);
+            P2pRpcRequest::BlockPeer { id }.handle(&mut local, &disc);
+            P2pRpcRequest::UnblockPeer { id }.handle(&mut local, &disc);
+            if !trusted {
+                P2pRpcRequest::ConnectPeer { address }.handle(&mut local, &disc);
+            }
+            drive_until(&mut local, &mut remote, |a, _| {
+                !a.connection_gate.current_dials.contains_key(&id)
+            })
+            .await;
+            assert!(local.swarm.is_connected(&id));
+        })
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn pending_and_direct_swarm_dials_recheck_blocked_trusted_peer() {
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -1143,7 +1228,7 @@ mod tests {
                         let denied = matches!(&event,
                             SwarmEvent::IncomingConnectionError { error: ListenError::Denied { cause }, .. } |
                             SwarmEvent::OutgoingConnectionError { error: DialError::Denied { cause }, .. }
-                            if cause.downcast_ref::<libp2p::allow_block_list::Blocked>().is_some());
+                            if matches!(cause.downcast_ref::<ConnectionError>(), Some(ConnectionError::PeerBlocked { peer_id }) if *peer_id == peer));
                         local.handle_event(event);
                         if denied { break; }
                     }
@@ -1151,6 +1236,74 @@ mod tests {
                 }
             }
         }).await.expect("blocked identity must be denied during admission");
+    }
+
+    #[rstest::rstest]
+    #[case::direct("ip4/127.0.0.1")]
+    #[case::dns("dns4/localhost")]
+    #[tokio::test]
+    async fn blocked_dials_preserve_the_first_attempt_after_unblock(#[case] host: &str) {
+        let mut local = test_driver();
+        let mut remote = test_driver();
+        let id = *remote.local_peer_id();
+        let addr: Multiaddr = remote
+            .start()
+            .await
+            .unwrap()
+            .with(Protocol::P2p(id))
+            .to_string()
+            .replace("ip4/127.0.0.1", host)
+            .parse()
+            .unwrap();
+        let ip = "127.0.0.1".parse().unwrap();
+        #[cfg(feature = "metrics")]
+        let recorder = PrometheusBuilder::new().build_recorder();
+        #[cfg(feature = "metrics")]
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            local.connection_gate.block_addr(ip);
+            local.dial_multiaddr(addr.clone());
+            drive_until(&mut local, &mut remote, |a, _| !a.connection_gate.is_dialing(&id)).await;
+            assert!(!local.swarm.is_connected(&id));
+            assert!(!local.connection_gate.dial_threshold_reached(&addr));
+            #[cfg(feature = "metrics")]
+            {
+                let output = recorder.handle().render();
+                assert_eq!(connection_count(&output, "blocked_outbound"), 1);
+                assert_eq!(connection_count(&output, "outgoing_error"), 0);
+                assert!(output.contains("base_node_dial_peer_error{type=\"blocked_address\"} 1"));
+                assert!(!output.contains("base_node_dial_peer 1"));
+            }
+            local.connection_gate.unblock_addr(ip);
+            assert!(local.dial_multiaddr(addr.clone()));
+            drive_until(&mut local, &mut remote, |a, _| a.swarm.is_connected(&id)).await;
+            assert!(local.connection_gate.dial_threshold_reached(&addr));
+            #[cfg(feature = "metrics")]
+            assert!(recorder.handle().render().contains("base_node_dial_peer 1"));
+        })
+        .await
+        .expect("unblocking must permit immediate redial without protection");
+    }
+
+    #[tokio::test]
+    async fn trusted_unblock_waits_for_direct_address_before_pinning() {
+        let mut driver = test_driver();
+        let id = PeerId::random();
+        let address = format!("/ip4/127.0.0.1/tcp/9003/p2p/{id}").parse().unwrap();
+        driver.trusted_peers = vec![(id, address)];
+        driver.protect_peer(id);
+        let ip = "127.0.0.1".parse().unwrap();
+        driver.connection_gate.block_addr(ip);
+        driver.block_peer(id);
+        driver.unblock_peer(id);
+        assert!(!driver.connection_gate.is_dialing(&id));
+        let gossip = &mut driver.behaviour_mut().gossipsub;
+        while let Some(event) = poll_fn(|cx| gossip.poll(cx)).now_or_never() {
+            assert!(!matches!(event, ToSwarm::Dial { .. }), "unexpected addressless dial");
+        }
+        driver.connection_gate.unblock_addr(ip);
+        driver.redial_trusted_peers();
+        assert!(driver.connection_gate.is_dialing(&id));
     }
 
     #[rstest::rstest]
@@ -1180,8 +1333,6 @@ mod tests {
         let disc = Discv5Handler::new(Chain::base_mainnet().id(), tokio::sync::mpsc::channel(1).0);
         if unblock {
             P2pRpcRequest::BlockPeer { id: peer }.handle(&mut driver, &disc);
-            // Let the swarm process the queued disconnect before unblocking.
-            assert!(driver.next().now_or_never().is_none());
             P2pRpcRequest::UnblockPeer { id: peer }.handle(&mut driver, &disc);
         } else {
             driver.redial_trusted_peers();
@@ -1237,7 +1388,7 @@ mod tests {
         let mut driver = test_driver();
         let mut gate = crate::SocketGate::default();
         gate.block_subnet("192.0.2.0/24".parse().unwrap());
-        let blocked = |ip: &str| gate.admit(ip.parse().unwrap(), Endpoint::Dialer).unwrap_err();
+        let blocked = |ip: &str| gate.admit(ip.parse().unwrap()).unwrap_err();
         // libp2p DNS exposes only the last candidate via Error::source().
         let errors = dns::Error::Dial(vec![
             dns::Error::Transport(
@@ -1250,13 +1401,18 @@ mod tests {
             peer_id: None,
             error: DialError::Transport(vec![(
                 "/dns/example.org/tcp/1234".parse().unwrap(),
-                TransportError::Other(io::Error::other(errors)),
+                TransportError::Other(io::Error::other(TransportTimeoutError::Other(errors))),
             )]),
         });
         let output = recorder.handle().render();
         for label in ["blocked_outbound", "outgoing_error"] {
             assert_eq!(connection_count(&output, label), u64::from(label == expected), "{output}");
         }
+        assert_eq!(
+            output.contains("base_node_dial_peer_error{type=\"blocked_subnet\"} 1"),
+            failure.is_none(),
+            "{output}"
+        );
     }
 
     #[cfg(feature = "metrics")]

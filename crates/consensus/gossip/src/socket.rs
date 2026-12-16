@@ -11,10 +11,10 @@ use std::{
 
 use futures::{AsyncRead, AsyncWrite};
 use ipnet::IpNet;
-use libp2p::{core::Endpoint, tcp::tokio::TcpStream};
+use libp2p::tcp::tokio::TcpStream;
 use tokio::sync::oneshot;
 
-use crate::{ConnectionError, Metrics};
+use crate::ConnectionError;
 
 /// IP rules and live sockets share a lock so a block cannot race socket registration.
 #[derive(Debug, Default)]
@@ -96,17 +96,9 @@ impl SocketGate {
         Ok(())
     }
 
-    /// Record denials here because failed transports never reach swarm admission.
-    pub fn admit(&self, ip: IpAddr, endpoint: Endpoint) -> io::Result<()> {
-        self.check(ip).map_err(|error| {
-            let reason = match error {
-                ConnectionError::AddressBlocked { .. } => "blocked_address",
-                ConnectionError::SubnetBlocked { .. } => "blocked_subnet",
-                _ => unreachable!("socket checks only reject addresses and subnets"),
-            };
-            Metrics::record_block_reason(endpoint, reason);
-            io::Error::new(io::ErrorKind::PermissionDenied, error)
-        })
+    /// Preserve the denial reason until the swarm reports the complete dial outcome.
+    pub fn admit(&self, ip: IpAddr) -> io::Result<()> {
+        self.check(ip).map_err(|error| io::Error::new(io::ErrorKind::PermissionDenied, error))
     }
 
     /// Wake matching sockets even when they are idle or still negotiating Noise.
@@ -128,14 +120,10 @@ pub struct GatedSocket {
 
 impl GatedSocket {
     /// Use the connected socket, since the swarm retains the original DNS multiaddr.
-    pub fn register(
-        stream: TcpStream,
-        gate: Arc<Mutex<SocketGate>>,
-        endpoint: Endpoint,
-    ) -> io::Result<Self> {
+    pub fn register(stream: TcpStream, gate: Arc<Mutex<SocketGate>>) -> io::Result<Self> {
         let ip = stream.0.peer_addr()?.ip().to_canonical();
         let mut state = SocketGate::lock(&gate);
-        state.admit(ip, endpoint)?;
+        state.admit(ip)?;
         let (tx, close) = oneshot::channel();
         let id = state.next_id;
         state.next_id += 1;
@@ -222,9 +210,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-        let socket =
-            GatedSocket::register(TcpStream(stream), Arc::clone(&gate.sockets), Endpoint::Dialer)
-                .unwrap();
+        let socket = GatedSocket::register(TcpStream(stream), Arc::clone(&gate.sockets)).unwrap();
         gate.block_subnet("192.0.2.0/24".parse().unwrap());
         assert!(
             catch_unwind(|| {
@@ -238,9 +224,7 @@ mod tests {
         assert!(gate.check_ip_in_blocked_subnets(&"192.0.2.1".parse().unwrap()));
         gate.block_addr(addr.ip());
         let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-        let err =
-            GatedSocket::register(TcpStream(stream), Arc::clone(&gate.sockets), Endpoint::Dialer)
-                .unwrap_err();
+        let err = GatedSocket::register(TcpStream(stream), Arc::clone(&gate.sockets)).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     }
 }

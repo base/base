@@ -111,9 +111,11 @@ impl P2pRpcRequest {
             Self::Peers { out, connected } => Self::handle_peers(out, connected, gossip, disc),
             Self::DisconnectPeer { peer_id } => Self::disconnect_peer(peer_id, gossip),
             Self::PeerStats(s) => Self::handle_peer_stats(s, gossip, disc),
-            Self::ConnectPeer { address } => gossip.dial_multiaddr(address),
-            Self::BlockPeer { id } => Self::block_peer(id, gossip),
-            Self::UnblockPeer { id } => Self::unblock_peer(id, gossip),
+            Self::ConnectPeer { address } => {
+                gossip.dial_multiaddr(address);
+            }
+            Self::BlockPeer { id } => gossip.block_peer(id),
+            Self::UnblockPeer { id } => gossip.unblock_peer(id),
             Self::ListBlockedPeers(s) => Self::list_blocked_peers(s, gossip),
             Self::BlockAddr { address } => gossip.connection_gate.block_addr(address),
             Self::UnblockAddr { address } => gossip.connection_gate.unblock_addr(address),
@@ -133,29 +135,8 @@ impl P2pRpcRequest {
         }
     }
 
-    fn block_peer<G: ConnectionGate>(id: PeerId, gossip: &mut GossipDriver<G>) {
-        gossip.connection_gate.block_peer(&id);
-        let behaviour = gossip.swarm.behaviour_mut();
-        behaviour.peer_blocklist.block_peer(id);
-        // Gossipsub retries disconnected explicit peers even when blacklisted.
-        behaviour.gossipsub.remove_explicit_peer(&id);
-        behaviour.gossipsub.blacklist_peer(&id);
-    }
-
-    fn unblock_peer<G: ConnectionGate>(id: PeerId, gossip: &mut GossipDriver<G>) {
-        gossip.connection_gate.unblock_peer(&id);
-        let behaviour = gossip.swarm.behaviour_mut();
-        let was_blocked = behaviour.peer_blocklist.unblock_peer(id);
-        behaviour.gossipsub.remove_blacklisted_peer(&id);
-        if was_blocked
-            && let Some((_, addr)) = gossip.trusted_peers.iter().find(|(peer, _)| *peer == id)
-        {
-            gossip.connect_trusted_peer(id, addr.clone());
-        }
-    }
-
     fn list_blocked_peers<G: ConnectionGate>(s: Sender<Vec<PeerId>>, gossip: &GossipDriver<G>) {
-        let blocked_peers = gossip.connection_gate.list_blocked_peers();
+        let blocked_peers = gossip.swarm.behaviour().blocked_peers().iter().copied().collect();
         if let Err(e) = s.send(blocked_peers) {
             warn!(target: "p2p::rpc", error = ?e, "Failed to send blocked peers through response channel");
         }
@@ -224,7 +205,7 @@ impl P2pRpcRequest {
         // Get connection gate information.
         let banned_subnets = gossip.connection_gate.list_blocked_subnets();
         let banned_ips = gossip.connection_gate.list_blocked_addrs();
-        let banned_peers = gossip.connection_gate.list_blocked_peers();
+        let banned_peers = gossip.swarm.behaviour().blocked_peers().clone();
         let protected_peers = gossip.connection_gate.list_protected_peers();
 
         // For each peer id, determine connectedness based on actual swarm connection state.
@@ -436,7 +417,7 @@ impl P2pRpcRequest {
             if let Err(e) = sender.send(PeerDump {
                 total_connected,
                 peers: infos,
-                banned_peers: banned_peers.into_iter().map(|p| p.to_string()).collect(),
+                banned_peers: banned_peers.iter().map(ToString::to_string).collect(),
                 banned_ips,
                 banned_subnets,
             }) {
@@ -521,7 +502,7 @@ impl P2pRpcRequest {
         let gossip_network_info = gossip.swarm.network_info();
         let table_info = disc.peer_count();
 
-        let banned_peers = gossip.connection_gate.list_blocked_peers().len();
+        let banned_peers = gossip.swarm.behaviour().blocked_peers().len();
         let max_peer_count = gossip.connection_limits_config.max_established;
 
         let topics = gossip.swarm.behaviour().gossipsub.topics().collect::<HashSet<_>>();

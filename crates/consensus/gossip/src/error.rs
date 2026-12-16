@@ -56,9 +56,6 @@ pub enum GossipDriverBuilderError {
     /// A TCP error.
     #[error("TCP error")]
     TcpError,
-    /// An error when setting the behaviour on the swarm builder.
-    #[error("error setting behaviour on swarm builder")]
-    WithBehaviourError,
     /// An error when building the gossip behaviour.
     #[error("error building gossip behaviour")]
     BehaviourError(BehaviourError),
@@ -109,4 +106,16 @@ pub enum ConnectionError {
         /// The IP address that belongs to a blocked subnet range
         ip: IpAddr,
     },
+}
+
+impl ConnectionError {
+    /// Metric label for administrative denials only.
+    pub const fn block_reason(&self) -> Option<&'static str> {
+        match self {
+            Self::PeerBlocked { .. } => Some("blocked_peer"),
+            Self::AddressBlocked { .. } => Some("blocked_address"),
+            Self::SubnetBlocked { .. } => Some("blocked_subnet"),
+            _ => None,
+        }
+    }
 }

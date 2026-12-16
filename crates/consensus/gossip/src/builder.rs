@@ -6,8 +6,13 @@ use alloy_primitives::Address;
 use base_common_genesis::RollupConfig;
 use base_consensus_peers::{PeerMonitoring, PeerScoreLevel};
 use libp2p::{
-    Multiaddr, SwarmBuilder, Transport, TransportError, core::upgrade::Version, dns,
-    gossipsub::Config, identity::Keypair, noise::Config as NoiseConfig,
+    Multiaddr, Swarm, Transport,
+    core::{muxing::StreamMuxerBox, transport::timeout::TransportTimeout, upgrade::Version},
+    dns,
+    gossipsub::Config,
+    identity::Keypair,
+    noise::Config as NoiseConfig,
+    swarm,
     yamux::Config as YamuxConfig,
 };
 use tokio::sync::watch::{self};
@@ -250,12 +255,11 @@ impl GossipDriverBuilder {
 
         let gate = crate::ConnectionGater::new(self.gater_config.take().unwrap_or_default());
         let sockets = Arc::clone(&gate.sockets);
+        behaviour.gate.sockets = Arc::clone(&sockets);
         let noise = NoiseConfig::new(&keypair).map_err(|_| GossipDriverBuilderError::TcpError)?;
         // Recheck the socket before Noise in case a block landed during connect.
         let tcp = GatedTcp::new(Arc::clone(&sockets))
-            .and_then(move |stream, endpoint| {
-                std::future::ready(GatedSocket::register(stream, sockets, endpoint.to_endpoint()))
-            })
+            .and_then(move |stream, _| std::future::ready(GatedSocket::register(stream, sockets)))
             .upgrade(Version::V1Lazy)
             .authenticate(noise)
             .multiplex(YamuxConfig::default())
@@ -266,20 +270,18 @@ impl GossipDriverBuilder {
                     io::Error::other,
                 )
             });
-        // Preserve the full DNS candidate list in the swarm error chain. The builder's
-        // transport choice otherwise forwards only the last DNS error's source.
+        // Keep the same handshake timeout as SwarmBuilder, with one explicit transport stack.
+        const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
         let transport = dns::tokio::Transport::system(tcp)
             .map_err(|_| GossipDriverBuilderError::TcpError)?
-            .map_err(TransportError::Other);
+            .map(|(peer, mux), _| (peer, StreamMuxerBox::new(mux)));
         debug!(target: "gossip", peer_id = %keypair.public().to_peer_id(), "Building Swarm");
-        let swarm = SwarmBuilder::with_existing_identity(keypair)
-            .with_tokio()
-            .with_other_transport(|_| transport)
-            .expect("preconfigured TCP transport is infallible")
-            .with_behaviour(|_| behaviour)
-            .map_err(|_| GossipDriverBuilderError::WithBehaviourError)?
-            .with_swarm_config(|c| c.with_idle_connection_timeout(timeout))
-            .build();
+        let swarm = Swarm::new(
+            TransportTimeout::new(transport, HANDSHAKE_TIMEOUT).boxed(),
+            behaviour,
+            keypair.public().to_peer_id(),
+            swarm::Config::with_tokio_executor().with_idle_connection_timeout(timeout),
+        );
 
         Ok((
             GossipDriver::new(

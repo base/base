@@ -1,10 +1,6 @@
 //! Metrics for the Gossip stack.
 
-use std::{error::Error, io};
-
-use libp2p::{TransportError, core::Endpoint, dns};
-
-use crate::ConnectionError;
+use libp2p::core::Endpoint;
 
 base_metrics::define_metrics! {
     base_node
@@ -163,38 +159,17 @@ base_metrics::define_metrics! {
 }
 
 impl Metrics {
-    /// Count individual denials separately from the swarm's final connection outcome.
-    pub fn record_block_reason(endpoint: Endpoint, reason: &'static str) {
+    /// Count one denial and one connection outcome per blocked attempt.
+    pub fn record_block(endpoint: Endpoint, reason: &'static str) {
         match endpoint {
-            Endpoint::Listener => Self::inbound_connection_error(reason).increment(1.0),
-            Endpoint::Dialer => Self::dial_peer_error(reason).increment(1.0),
-        }
-    }
-
-    /// A genuine failure on any resolved candidate makes this a transport error.
-    pub fn transport_blocked(error: &TransportError<io::Error>) -> bool {
-        let TransportError::Other(error) = error else { return false };
-        let Some(inner) = error.get_ref() else { return false };
-        let mut source: &(dyn Error + 'static) = inner;
-        loop {
-            if let Some(dns) = source.downcast_ref::<dns::Error<io::Error>>() {
-                return Self::dns_blocked(dns);
+            Endpoint::Listener => {
+                Self::inbound_connection_error(reason).increment(1.0);
+                Self::gossipsub_connection("blocked_inbound").increment(1.0);
             }
-            let Some(next) = source.source() else { return false };
-            source = next;
-        }
-    }
-
-    fn dns_blocked(error: &dns::Error<io::Error>) -> bool {
-        match error {
-            dns::Error::Dial(errors) => !errors.is_empty() && errors.iter().all(Self::dns_blocked),
-            dns::Error::Transport(error) => matches!(
-                error.get_ref().and_then(|e| e.downcast_ref::<ConnectionError>()),
-                Some(
-                    ConnectionError::AddressBlocked { .. } | ConnectionError::SubnetBlocked { .. }
-                )
-            ),
-            _ => false,
+            Endpoint::Dialer => {
+                Self::dial_peer_error(reason).increment(1.0);
+                Self::gossipsub_connection("blocked_outbound").increment(1.0);
+            }
         }
     }
 }
