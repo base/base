@@ -2,13 +2,13 @@
 
 use alloy_primitives::U256;
 use base_common_consensus::{DEPOSIT_TX_TYPE_ID, TxDeposit};
+use base_common_genesis::BaseUpgrade;
 use evm2::{
     Evm, EvmFeatures, SpecId, TxResult,
     env::TxEnvExt,
     ethereum::{
         TxEnvelope, eip1559, eip2930, eip7702, execute_initial_frame, finalize_gas,
-        initial_gas_and_reservoir, intrinsic_and_floor_gas, legacy, prepare_initial_frame,
-        warm_base_accounts,
+        intrinsic_and_floor_gas, legacy, prepare_initial_frame, warm_base_accounts,
     },
     evm::StateCheckpoint,
     handler::GasSettlement,
@@ -75,19 +75,22 @@ impl BaseEvmTypes {
     }
 
     /// Executes a deposit transaction, mirroring the OP-stack deposit rules of the revm
-    /// execution path (`base-common-evm`), for which Base is always Regolith-active.
+    /// execution path (`base-common-evm`).
     ///
     /// The minted value is credited to the sender before execution and kept regardless of the
-    /// outcome. System-transaction deposits are rejected (post-Regolith) and settled as failed
-    /// deposits. Deposits are exempt from the L1 data fee, the operator fee, and the
-    /// beneficiary reward, so gas is finalized without charging any fee. A halted deposit is
-    /// charged the full gas limit — there is no L2 fee payer to refund — while a reverted
-    /// deposit reports its actual gas, like any transaction.
+    /// outcome. From Regolith, system-transaction deposits are rejected and settled as failed
+    /// deposits; before Regolith they execute like any other deposit, as in the reference, which
+    /// dropped the historical pre-Regolith gas rules because Base launched with Regolith active.
+    /// Deposits are exempt from the L1 data fee, the operator fee, and the beneficiary reward,
+    /// so gas is finalized without charging any fee. A halted deposit is charged the full gas
+    /// limit — there is no L2 fee payer to refund — while a reverted deposit reports its actual
+    /// gas, like any transaction.
     pub fn handle_deposit(
         req: TxRequest<'_, '_, Self, TxDeposit>,
     ) -> HandlerResult<TxResult<Self>> {
         let host = req.host;
         let tx: &TxDeposit = *req.tx;
+        host.ext_mut().tx_origin = tx.from;
 
         // Credit the mint and bump the sender nonce, capturing the pre-bump nonce for a create
         // deposit's contract-address derivation.
@@ -105,8 +108,8 @@ impl BaseEvmTypes {
             }
         }
 
-        // System-transaction deposits are rejected post-Regolith (always active on Base).
-        if tx.is_system_transaction {
+        let regolith = (host.config_spec_id().upgrade() as u8) >= (BaseUpgrade::Regolith as u8);
+        if tx.is_system_transaction && regolith {
             return Ok(Self::failed_deposit(host, start, tx));
         }
 
@@ -114,22 +117,21 @@ impl BaseEvmTypes {
         // and precompiles to match the standard handlers' EIP-2929 access costs.
         warm_base_accounts(host, tx.to);
 
-        // Meter the deposit like a standard transaction: charge intrinsic gas up front, then
-        // run the call/create frame with the remaining gas. A deposit that cannot afford its
-        // intrinsic cost is settled as a failed deposit.
-        let (intrinsic, _) =
-            intrinsic_and_floor_gas(host.version(), tx.from, tx.to, &tx.input, 0, 0, tx.value);
-        if tx.gas_limit < intrinsic {
+        // Deposits are exempt from the per-transaction gas cap. Charge intrinsic gas up
+        // front and bill at least the EIP-7623 calldata floor. A deposit that cannot
+        // afford its intrinsic cost or floor is settled as a failed deposit.
+        let version = host.version();
+        let (intrinsic, floor_gas) =
+            intrinsic_and_floor_gas(version, tx.from, tx.to, &tx.input, 0, 0, tx.value);
+        if tx.gas_limit < intrinsic.max(floor_gas) {
             return Ok(Self::failed_deposit(host, start, tx));
         }
-        let (execution_gas_limit, reservoir) =
-            initial_gas_and_reservoir(host.version(), tx.gas_limit, intrinsic, 0);
-        let mut tx_gas =
-            GasTracker::new_with_execution_gas_and_reservoir(execution_gas_limit, reservoir);
+        let execution_gas = tx.gas_limit - intrinsic;
+        let mut tx_gas = GasTracker::new_with_execution_gas_and_reservoir(execution_gas, 0);
         // Deposits cannot fail fatally per the OP-stack spec (the revm reference catches every
-        // transaction-level error in `catch_error` and returns a failed deposit); only database
-        // and unrecoverable execution (`Fatal`) errors propagate, and any other handler error
-        // settles as a failed deposit.
+        // transaction-level error in `catch_error` and returns a failed deposit); only a database
+        // or unrecoverable execution error is genuinely fatal and propagates; any other handler
+        // error settles as a failed deposit.
         let frame = match prepare_initial_frame(
             host,
             tx.from,
@@ -151,8 +153,7 @@ impl BaseEvmTypes {
         };
         // `?` propagates every error here because `ExecutionError` has only the `Database` and
         // `Fatal` variants, both of which must propagate.
-        let result =
-            execute_initial_frame(host, frame, &mut tx_gas, execution_gas_limit, reservoir)?;
+        let result = execute_initial_frame(host, frame, &mut tx_gas, execution_gas, 0)?;
 
         // A halt has no L2 fee payer to refund, so it is charged the full gas limit. evm2 has
         // already rolled back the execution state; the mint and nonce bump are retained. A
@@ -165,15 +166,14 @@ impl BaseEvmTypes {
 
         // Success or revert: finalize gas like a standard transaction, but skip the fee charge
         // and beneficiary reward (deposits are funded on L1). As with prepare_initial_frame, only
-        // database and unrecoverable execution errors propagate; any other error settles as a
-        // failed deposit.
+        // database and unrecoverable execution errors propagate.
         match finalize_gas(
             host,
             GasSettlement {
                 caller: tx.from,
                 gas_price: U256::ZERO,
                 gas_limit: tx.gas_limit,
-                floor_gas: 0,
+                floor_gas,
                 initial_state_gas: 0,
                 result,
             },
@@ -184,8 +184,9 @@ impl BaseEvmTypes {
         }
     }
 
-    /// Credits a deposit's minted value to the sender and bumps its nonce, returning the
-    /// sender's pre-bump nonce (used to derive a create deposit's contract address).
+    /// Warms the sender, credits the deposit's minted value to it, and bumps its nonce,
+    /// returning the sender's pre-bump nonce (used to derive a create deposit's contract
+    /// address).
     ///
     /// The mint is added before execution and retained regardless of the deposit's outcome.
     /// The nonce is bumped once here (mirroring the standard-transaction handlers; evm2 only
@@ -223,7 +224,6 @@ impl BaseEvmTypes {
 mod tests {
     use alloy_consensus::transaction::Recovered;
     use alloy_primitives::{Address, Bytes, TxKind, U256};
-    use base_common_genesis::BaseUpgrade;
     use evm2::{Evm, Precompiles, env::BlockEnv, evm::InMemoryDB};
 
     use super::*;

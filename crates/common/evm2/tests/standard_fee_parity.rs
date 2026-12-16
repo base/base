@@ -16,13 +16,13 @@ use alloy_consensus::{TxEip1559, transaction::Recovered};
 use alloy_primitives::{Address, Bytes, TxKind, U256};
 use base_common_consensus::Predeploys;
 use base_common_evm::{
-    BaseSpecId as RevmBaseSpecId, BaseTransaction, Builder, DefaultBase, L1BlockInfo,
+    BaseSpecId as RevmBaseSpecId, BaseTransaction, Builder, DefaultBase, L1BlockInfo, MeteredGas,
 };
-use base_common_evm2::{BaseEvmTypes, BaseSpecId, BaseTxEnvelope, BaseTxHandlerHooks};
+use base_common_evm2::{BaseEvmExt, BaseEvmTypes, BaseSpecId, BaseTxEnvelope, BaseTxHandlerHooks};
 use base_common_genesis::BaseUpgrade;
 use base_common_l1_fees::L1FeeParams;
 use evm2::{
-    Evm, ExecutionConfig, Precompiles, Version, env::BlockEnv, ethereum::TxEnvelope,
+    Evm, EvmFeatures, ExecutionConfig, Precompiles, Version, env::BlockEnv, ethereum::TxEnvelope,
     evm::InMemoryDB, registry::HandlerError,
 };
 use revm::{
@@ -45,10 +45,10 @@ const L1_BASE_FEE: u64 = 1_000_000_000;
 const L1_BASE_FEE_SCALAR: u64 = 1_000;
 const OPERATOR_FEE_SCALAR: u64 = 2_000;
 const OPERATOR_FEE_CONSTANT: u64 = 7;
-// Ecotone (linear L1 cost), Fjord (FastLZ-estimated L1 cost), Isthmus (operator fee), and
-// Jovian (operator fee × multiplier) — exercising each distinct fee branch.
-const FORKS: [BaseUpgrade; 4] =
-    [BaseUpgrade::Ecotone, BaseUpgrade::Fjord, BaseUpgrade::Isthmus, BaseUpgrade::Jovian];
+/// The whole execution fork ladder, covering each distinct fee branch: pre-Ecotone (overhead L1
+/// cost), Ecotone (linear L1 cost), Fjord (FastLZ-estimated L1 cost), Isthmus (operator fee), and
+/// Jovian (operator fee × multiplier), plus the Base-specific upgrades after it.
+const FORKS: [BaseUpgrade; 14] = BaseUpgrade::EXECUTION_VARIANTS;
 
 /// Arbitrary EIP-2718-shaped bytes priced for the L1 data fee (same on both engines).
 fn enveloped() -> Bytes {
@@ -66,10 +66,19 @@ const fn fee_accounts() -> [Address; 5] {
     ]
 }
 
+/// Marks the block environment's L1 fee parameters as already loaded for block 0, like the revm
+/// reference's preloaded `L1BlockInfo { l2_block: Some(0), .. }`, so execution prices fees from
+/// them instead of reading the (empty) `L1Block` predeploy.
+fn preloaded_l1_fee_params() -> BaseEvmExt {
+    BaseEvmExt { l1_fee_params_block: Some(U256::ZERO), ..Default::default() }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct Outcome {
     success: bool,
     gas_used: u64,
+    /// The gas metered before gas-limit billing, as reported for the builder's events.
+    metered_gas_used: Option<u64>,
     balances: BTreeMap<Address, U256>,
 }
 
@@ -111,6 +120,7 @@ fn build_evm2(upgrade: BaseUpgrade, balance: U256) -> Evm<'static, BaseEvmTypes>
         ..Default::default()
     };
     Evm::new(spec, block, BaseEvmTypes::tx_registry(spec), db, Precompiles::base(spec.into()))
+        .with_ext(preloaded_l1_fee_params())
 }
 
 /// Runs the EIP-1559 transfer through evm2 at `upgrade` and captures the fee outcome.
@@ -132,7 +142,12 @@ fn run_evm2(upgrade: BaseUpgrade) -> Outcome {
         })
         .collect();
 
-    Outcome { success: result.status, gas_used: result.tx_gas_used(), balances }
+    Outcome {
+        success: result.status,
+        gas_used: result.tx_gas_used(),
+        metered_gas_used: result.ext.metered_gas_used,
+        balances,
+    }
 }
 
 /// Runs the same transfer through the revm reference at `upgrade`.
@@ -174,6 +189,7 @@ fn run_revm(upgrade: BaseUpgrade) -> Outcome {
         .enveloped_tx(Some(enveloped()))
         .build_fill();
     let ResultAndState { result, state } = evm.transact(tx).unwrap();
+    let metered_gas_used = MeteredGas::take().map(|metered| metered.gas_used);
 
     let balances = fee_accounts()
         .into_iter()
@@ -183,7 +199,12 @@ fn run_revm(upgrade: BaseUpgrade) -> Outcome {
         })
         .collect();
 
-    Outcome { success: result.is_success(), gas_used: result.tx_gas_used(), balances }
+    Outcome {
+        success: result.is_success(),
+        gas_used: result.tx_gas_used(),
+        metered_gas_used,
+        balances,
+    }
 }
 
 #[test]
@@ -197,8 +218,8 @@ fn standard_transaction_fee_distribution_matches_revm() {
 
 /// A caller funded for the gas cost but not the additional L1 and operator fees must have its
 /// transaction rejected, matching the revm reference's `LackOfFundForMaxFee`. Without the
-/// affordability check the underfunded caller would wrap through `charge_upfront`'s saturating
-/// subtraction into a spurious balance instead of failing.
+/// affordability check `charge_upfront`'s saturating subtraction would silently drain the
+/// caller's balance instead of failing the transaction.
 #[test]
 fn underfunded_caller_is_rejected_not_wrapped() {
     // Exactly the max gas cost (gas_limit * max_fee), with zero value: enough to clear the
@@ -233,7 +254,7 @@ fn underfunded_caller_is_rejected_not_wrapped() {
 
 /// With balance checks disabled (simulation) and fees charged, the caller must still cover the L1
 /// and operator fees from its own balance, then pays what gas it can and is lifted to at least
-/// `value`, as in revm. The max fee is
+/// `value`, as in revm. With fee charging also off, revm leaves the balance alone. The max fee is
 /// high enough that the fees sit below the max upfront cost, so a top-up to that cost would hide
 /// an unaffordable fee.
 #[test]
@@ -247,11 +268,12 @@ fn balance_check_disabled_matches_revm() {
     assert!(fees < U256::from(GAS_LIMIT) * U256::from(max_fee), "fees must be below max upfront");
     // Empty, short of the fees, exactly the fees, and the fees plus more than the gas.
     let balances = [U256::ZERO, fees / U256::from(2), fees, fees + gas_cost * U256::from(2)];
-    for balance in balances {
+    for (fee_charge, balance) in [true, false].into_iter().flat_map(|f| balances.map(|b| (f, b))) {
         let evm2 = {
             let spec = BaseSpecId::new(BaseUpgrade::Isthmus);
             let mut version = Version::new(spec.into());
             BaseTxHandlerHooks::disable_balance_check(&mut version);
+            version.features.set(EvmFeatures::FEE_CHARGE, fee_charge);
             let mut db = InMemoryDB::default();
             db.insert_account_info(&SENDER, evm2::AccountInfo { balance, ..Default::default() });
             let block = BlockEnv::<BaseEvmTypes> {
@@ -297,6 +319,7 @@ fn balance_check_disabled_matches_revm() {
             db.insert_account_info(SENDER, RevmAccountInfo { balance, ..Default::default() });
             let mut cfg = CfgEnv::new_with_spec(RevmBaseSpecId::new(BaseUpgrade::Isthmus));
             cfg.disable_balance_check = true;
+            cfg.disable_fee_charge = !fee_charge;
             let mut evm = Context::base()
                 .with_db(db)
                 .with_chain(L1BlockInfo {
@@ -333,8 +356,9 @@ fn balance_check_disabled_matches_revm() {
                 (result.is_success(), sender, target)
             })
         };
-        // A caller short of the fees is rejected; one that covers them executes like revm.
-        if balance < fees {
+        // A caller short of the fees is rejected when fees are charged; otherwise evm2 executes
+        // like revm.
+        if fee_charge && balance < fees {
             assert_eq!(
                 evm2,
                 Err(HandlerError::InsufficientFunds { fee: fees, balance }),
@@ -342,7 +366,7 @@ fn balance_check_disabled_matches_revm() {
             );
             assert_eq!(revm, None, "balance {balance}");
         } else {
-            assert_eq!(evm2.ok(), revm, "balance {balance}");
+            assert_eq!(evm2.ok(), revm, "balance {balance}, fee charge {fee_charge}");
         }
     }
 }

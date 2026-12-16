@@ -10,9 +10,10 @@ use evm2::{
     handler::{GasSettlement, TxHandlerHooks},
     interpreter::Host,
     registry::{HandlerError, HandlerResult},
+    version::GasId,
 };
 
-use crate::{BaseEvmTypes, transaction::BaseTxEnvelope};
+use crate::{BaseEvmTypes, L1Block, transaction::BaseTxEnvelope};
 
 /// Base transaction handler hooks.
 ///
@@ -43,8 +44,7 @@ impl BaseTxHandlerHooks {
         let Some(enveloped) = envelope.enveloped() else {
             return U256::ZERO;
         };
-        let upgrade = host.config_spec_id().upgrade();
-        host.block_env().ext.calculate_tx_l1_cost(enveloped, upgrade)
+        L1Block::tx_l1_fee(host, enveloped)
     }
 
     /// Returns the Isthmus operator fee for `envelope` over `gas`. Zero for deposits and before
@@ -67,11 +67,10 @@ impl BaseTxHandlerHooks {
     /// Rejects the transaction when `caller` cannot cover the full upfront charge — the maximum
     /// gas cost, the transferred value, and the OP-stack L1 data and operator fees.
     ///
-    /// The framework's `validate_sender_and_bump_nonce` already rejects a caller that cannot cover
-    /// the gas cost and value, but it is unaware of the L1 and operator fees charged here, and
+    /// The framework's `validate_sender_and_bump_nonce` already rejects a caller that cannot cover the gas cost
+    /// and value, but it is unaware of the L1 and operator fees charged here, and
     /// [`charge_upfront`] saturates at zero. Without this guard an underfunded caller would be
-    /// charged its whole balance instead of the transaction failing; this mirrors the revm
-    /// reference, which rejects such a caller with `LackOfFundForMaxFee`.
+    /// charged its whole balance instead of the transaction failing; this mirrors the revm reference, which rejects such a caller with `LackOfFundForMaxFee`.
     ///
     /// With balance checks disabled (simulation) the caller only has to cover the L1 and operator
     /// fees, as in revm. A no-op for deposits (funded on L1 and exempt) and when fee charging is
@@ -126,6 +125,8 @@ impl TxHandlerHooks<BaseEvmTypes> for BaseTxHandlerHooks {
         // Charge the upfront gas cost, the L1 data fee, and the operator fee (on the gas limit)
         // from the caller. Both fees are stashed for settlement so it charges/refunds against the
         // exact amounts collected here, without recomputing them.
+        host.ext_mut().tx_origin = caller;
+        L1Block::ensure_fee_params(host)?;
         let l1_fee = Self::l1_fee(host, envelope);
         let operator_fee = Self::operator_fee(host, envelope, envelope.gas_limit());
         if !host.feature(EvmFeatures::BALANCE_CHECK) && host.feature(EvmFeatures::BALANCE_TOP_UP) {
@@ -160,8 +161,34 @@ impl TxHandlerHooks<BaseEvmTypes> for BaseTxHandlerHooks {
     fn settle_transaction(
         host: &mut Evm<'_, BaseEvmTypes>,
         envelope: &BaseTxEnvelope,
-        gas: GasSettlement<BaseEvmTypes>,
+        mut gas: GasSettlement<BaseEvmTypes>,
     ) -> HandlerResult<TxResult<BaseEvmTypes>> {
+        // The gas this transaction metered: what it is charged, and its receipt reports, without
+        // gas-limit billing (`max(spent - capped refund, floor)`, as `finalize_gas` computes it).
+        // Reported in the result for the builder's transaction events; nothing on the consensus
+        // path reads it.
+        let refund_quotient = host.version().gas_params.get(GasId::MaxRefundQuotient);
+        let spent = gas
+            .gas_limit
+            .saturating_sub(gas.result.gas.remaining())
+            .saturating_sub(gas.result.gas.reservoir());
+        let metered = spent
+            .saturating_sub(gas.result.final_refund(gas.gas_limit, refund_quotient))
+            .max(gas.floor_gas);
+
+        // Gas-limit billing: a non-deposit transaction is billed, and reported, for the whole
+        // `gas_limit` it reserved. Spending the remaining gas and dropping the refund counter
+        // before settlement makes every fee, refund and receipt path below observe
+        // `gas_used == gas_limit`, matching the revm reference's `BaseHandler::refund`.
+        // Fee-charge-disabled simulation (`eth_call`, `eth_estimateGas`) keeps metered gas so
+        // estimation still finds the gas a call needs.
+        let bill_gas_limit =
+            host.config_spec_id().upgrade().is_feature_enabled(BaseFeature::GasLimitBilling)
+                && host.feature(EvmFeatures::FEE_CHARGE);
+        if bill_gas_limit {
+            gas.result.gas.spend_all();
+            gas.result.gas.set_refunded(0);
+        }
         let caller = gas.caller;
         let basefee = host.block_env().basefee;
         let l1_fee = host.ext().l1_fee;
@@ -172,23 +199,27 @@ impl TxHandlerHooks<BaseEvmTypes> for BaseTxHandlerHooks {
         // fee. The base fee is credited to its vault below (the OP-stack does not burn it).
         let mut result = default_settle_gas(host, gas)?;
         let gas_used = result.tx_gas_used();
+        debug_assert!(bill_gas_limit || gas_used == metered, "metered gas mirrors finalize_gas");
 
-        // Refund the operator fee down from the amount charged (on the gas limit) to the gas
-        // actually used; the net is credited to the operator-fee vault below.
-        let operator_fee_used = Self::operator_fee(host, envelope, gas_used);
-        let operator_fee_refund = operator_fee_charged.saturating_sub(operator_fee_used);
-        Self::credit(host, caller, operator_fee_refund)?;
+        if host.feature(EvmFeatures::FEE_CHARGE) {
+            // Refund the operator fee down from the amount charged (on the gas limit) to the gas
+            // actually used; the net is credited to the operator-fee vault below.
+            let operator_fee_used = Self::operator_fee(host, envelope, gas_used);
+            let operator_fee_refund = operator_fee_charged.saturating_sub(operator_fee_used);
+            Self::credit(host, caller, operator_fee_refund)?;
 
-        // Distribute the collected OP-stack fees to their vaults.
-        Self::credit(host, Predeploys::L1_FEE_VAULT, l1_fee)?;
-        Self::credit(
-            host,
-            Predeploys::BASE_FEE_VAULT,
-            basefee.saturating_mul(U256::from(gas_used)),
-        )?;
-        Self::credit(host, Predeploys::OPERATOR_FEE_VAULT, operator_fee_used)?;
+            // Distribute the collected OP-stack fees to their vaults.
+            Self::credit(host, Predeploys::L1_FEE_VAULT, l1_fee)?;
+            Self::credit(
+                host,
+                Predeploys::BASE_FEE_VAULT,
+                basefee.saturating_mul(U256::from(gas_used)),
+            )?;
+            Self::credit(host, Predeploys::OPERATOR_FEE_VAULT, operator_fee_used)?;
+        }
 
         result.ext.l1_fee = l1_fee;
+        result.ext.metered_gas_used = Some(metered);
         Ok(result)
     }
 }
