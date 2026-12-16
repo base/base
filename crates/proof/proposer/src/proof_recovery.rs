@@ -334,8 +334,6 @@ mod tests {
     #[cfg(feature = "metrics")]
     use async_trait::async_trait;
     #[cfg(feature = "metrics")]
-    use base_common_genesis::RollupConfig;
-    #[cfg(feature = "metrics")]
     use base_optimism_rpc::{OutputAtBlock, SyncStatus};
     use base_proof_contracts::AnchorRoot;
     #[cfg(feature = "metrics")]
@@ -1061,9 +1059,6 @@ mod tests {
     #[cfg(feature = "metrics")]
     #[async_trait]
     impl RollupProvider for FailingSyncStatusRollup {
-        async fn rollup_config(&self) -> RpcResult<RollupConfig> {
-            unimplemented!()
-        }
         async fn sync_status(&self) -> RpcResult<SyncStatus> {
             Err(RpcError::Connection("mock sync_status failure".into()))
         }

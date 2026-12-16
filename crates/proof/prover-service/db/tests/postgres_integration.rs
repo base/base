@@ -70,6 +70,16 @@ const fn test_repo(pool: PgPool) -> ProofRequestRepo {
     ProofRequestRepo::new(pool)
 }
 
+/// Insert a new proof request through the worker queue and return its id.
+async fn enqueue(repo: &ProofRequestRepo, request: CreateProofRequest) -> Uuid {
+    let outcome =
+        repo.create_for_worker_queue(request, TEST_MAX_PROOF_RETRIES, true).await.unwrap();
+    let CreateProofRequestOutcome::Created(id) = outcome else {
+        panic!("expected a new request, got {outcome:?}")
+    };
+    id
+}
+
 fn compressed_request() -> CreateProofRequest {
     compressed_request_at(100)
 }
@@ -174,6 +184,15 @@ async fn set_request_state(
         .unwrap();
 }
 
+/// Read the worker-owned `job_status` column directly.
+async fn job_status(pool: &PgPool, id: Uuid) -> ProofJobStatus {
+    sqlx::query_scalar("SELECT job_status FROM proof_requests WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
 /// Insert a RUNNING proof session row directly.
 async fn insert_running_session(
     pool: &PgPool,
@@ -197,7 +216,7 @@ async fn insert_running_session(
 /// Create a request in RUNNING state with an associated proof session.
 /// Returns `(request_id, backend_session_id)`.
 async fn setup_running_request(pool: &PgPool, repo: &ProofRequestRepo) -> (Uuid, String) {
-    let id = repo.create(compressed_request()).await.unwrap();
+    let id = enqueue(repo, compressed_request()).await;
     set_request_state(pool, id, ProofStatus::Running, ProofJobStatus::Pending).await;
     let backend_id = format!("session-{}", Uuid::new_v4());
     insert_running_session(pool, id, SessionType::Stark, &backend_id).await;
@@ -214,8 +233,8 @@ async fn test_create_and_get_compressed() {
     let pool = test_pool().await;
     let repo = test_repo(pool);
 
-    let id = repo.create(compressed_request()).await.unwrap();
-    let req = repo.get(id).await.unwrap().expect("should find request");
+    let id = enqueue(&repo, compressed_request()).await;
+    let req = repo.get_by_session_id(&id.to_string()).await.unwrap().expect("should find request");
 
     assert_eq!(req.id, id);
     assert_eq!(req.session_id, id.to_string());
@@ -244,8 +263,8 @@ async fn test_create_and_get_snark() {
     let pool = test_pool().await;
     let repo = test_repo(pool);
 
-    let id = repo.create(snark_request()).await.unwrap();
-    let req = repo.get(id).await.unwrap().expect("should find request");
+    let id = enqueue(&repo, snark_request()).await;
+    let req = repo.get_by_session_id(&id.to_string()).await.unwrap().expect("should find request");
 
     assert_eq!(req.start_block_number, 200);
     assert_eq!(req.number_of_blocks_to_prove, 10);
@@ -267,10 +286,11 @@ async fn test_create_with_session_id() {
     let mut req = compressed_request();
     set_request_session_id(&mut req, explicit_id.to_string());
 
-    let id = repo.create(req).await.unwrap();
+    let id = enqueue(&repo, req).await;
     assert_eq!(id, explicit_id);
 
-    let fetched = repo.get(id).await.unwrap().expect("should find request");
+    let fetched =
+        repo.get_by_session_id(&id.to_string()).await.unwrap().expect("should find request");
     assert_eq!(fetched.id, explicit_id);
     assert_eq!(fetched.session_id, explicit_id.to_string());
 }
@@ -285,10 +305,14 @@ async fn test_create_with_uppercase_session_id_is_canonicalized() {
     let mut req = compressed_request();
     set_request_session_id(&mut req, explicit_id.to_string().to_uppercase());
 
-    let id = repo.create(req).await.unwrap();
+    let id = enqueue(&repo, req).await;
     assert_eq!(id, explicit_id);
 
-    let fetched = repo.get(id).await.unwrap().expect("should find request by UUID session ID");
+    let fetched = repo
+        .get_by_session_id(&id.to_string())
+        .await
+        .unwrap()
+        .expect("should find request by UUID session ID");
     assert_eq!(fetched.id, explicit_id);
     assert_eq!(fetched.session_id, explicit_id.to_string());
 
@@ -328,11 +352,28 @@ async fn test_legacy_rollout_request_without_protocol_storage_is_readable_and_re
     .await
     .unwrap();
 
-    let fetched = repo.get(explicit_id).await.unwrap().expect("should synthesize protocol fields");
+    // A missing payload cannot safely supply the proof interval. Only the API type, VM and
+    // session ID have fallbacks.
+    let error = repo.get_by_session_id(&explicit_id.to_string()).await.unwrap_err();
+    assert!(
+        matches!(error, sqlx::Error::Protocol(message) if message.contains("no request_payload"))
+    );
+    sqlx::query("UPDATE proof_requests SET request_payload = $1 WHERE id = $2")
+        .bind(serde_json::to_value(&req.request_payload).unwrap())
+        .bind(explicit_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let fetched = repo
+        .get_by_session_id(&explicit_id.to_string())
+        .await
+        .unwrap()
+        .expect("should synthesize protocol fields");
     assert_eq!(fetched.api_proof_type, ApiProofType::Compressed);
     assert_eq!(fetched.zk_vm, Some(ZkVmKind::Sp1));
     serde_json::from_value::<ProtocolProofRequest>(fetched.request_payload)
-        .expect("synthesized protocol request payload should deserialize");
+        .expect("stored protocol request payload should deserialize");
 
     let (proofs, _) = repo
         .list_with_offset(&[ProofStatus::Created], ProofRequestPage::try_new(10_000, 0).unwrap())
@@ -355,7 +396,7 @@ async fn test_get_nonexistent_returns_none() {
     let pool = test_pool().await;
     let repo = test_repo(pool);
 
-    let result = repo.get(Uuid::new_v4()).await.unwrap();
+    let result = repo.get_by_session_id(&Uuid::new_v4().to_string()).await.unwrap();
     assert!(result.is_none());
 }
 
@@ -369,7 +410,7 @@ async fn test_get_sessions_for_request() {
     let pool = test_pool().await;
     let repo = test_repo(pool.clone());
 
-    let req_id = repo.create(snark_request()).await.unwrap();
+    let req_id = enqueue(&repo, snark_request()).await;
 
     insert_running_session(&pool, req_id, SessionType::Stark, &format!("stark-{}", Uuid::new_v4()))
         .await;
@@ -392,7 +433,7 @@ async fn test_retry_or_fail_stuck_request_retries() {
     let pool = test_pool().await;
     let repo = test_repo(pool.clone());
 
-    let id = repo.create(compressed_request()).await.unwrap();
+    let id = enqueue(&repo, compressed_request()).await;
     set_request_state(&pool, id, ProofStatus::Pending, ProofJobStatus::Pending).await;
     sqlx::query(
         r#"
@@ -419,7 +460,7 @@ async fn test_retry_or_fail_stuck_request_retries() {
     let outcome = repo.retry_or_fail_stuck_request(id, 3, "stuck in PENDING").await.unwrap();
     assert!(matches!(outcome, RetryOutcome::Retried));
 
-    let req = repo.get(id).await.unwrap().unwrap();
+    let req = repo.get_by_session_id(&id.to_string()).await.unwrap().unwrap();
     assert_eq!(req.status, ProofStatus::Created);
     assert_eq!(req.retry_count, 1);
     assert!(req.error_message.is_none());
@@ -437,7 +478,7 @@ async fn test_retry_or_fail_stuck_request_retries_tee_request() {
     let pool = test_pool().await;
     let repo = test_repo(pool.clone());
 
-    let id = repo.create(tee_request()).await.unwrap();
+    let id = enqueue(&repo, tee_request()).await;
     set_request_state(&pool, id, ProofStatus::Pending, ProofJobStatus::Pending).await;
 
     let stuck_requests = repo.get_stuck_requests(-1).await.unwrap();
@@ -449,7 +490,7 @@ async fn test_retry_or_fail_stuck_request_retries_tee_request() {
     let outcome = repo.retry_or_fail_stuck_request(id, 3, "stuck in PENDING").await.unwrap();
     assert!(matches!(outcome, RetryOutcome::Retried));
 
-    let req = repo.get(id).await.unwrap().unwrap();
+    let req = repo.get_by_session_id(&id.to_string()).await.unwrap().unwrap();
     assert_eq!(req.status, ProofStatus::Created);
     assert_eq!(req.retry_count, 1);
     assert!(req.proof_type.is_none());
@@ -461,7 +502,7 @@ async fn test_retry_or_fail_stuck_request_exhausted() {
     let pool = test_pool().await;
     let repo = test_repo(pool.clone());
 
-    let id = repo.create(compressed_request()).await.unwrap();
+    let id = enqueue(&repo, compressed_request()).await;
 
     // Retry 3 times: each cycle is claim → retry (resets to CREATED) → claim again
     for i in 0..3 {
@@ -482,7 +523,7 @@ async fn test_retry_or_fail_stuck_request_exhausted() {
     assert_eq!(job.job_status, ProofJobStatus::Failed);
     assert!(job.completed_at.is_some());
 
-    let req = repo.get(id).await.unwrap().unwrap();
+    let req = repo.get_by_session_id(&id.to_string()).await.unwrap().unwrap();
     assert_eq!(req.status, ProofStatus::Failed);
     assert!(req.error_message.as_deref().unwrap().contains("max retries exceeded"));
     assert!(req.completed_at.is_some());
@@ -500,7 +541,7 @@ async fn test_retry_or_fail_stuck_request_wrong_state() {
     let outcome = repo.retry_or_fail_stuck_request(id, 3, "stuck").await.unwrap();
     assert!(matches!(outcome, RetryOutcome::Skipped));
 
-    let req = repo.get(id).await.unwrap().unwrap();
+    let req = repo.get_by_session_id(&id.to_string()).await.unwrap().unwrap();
     assert_eq!(req.status, ProofStatus::Running); // unchanged
 }
 
@@ -547,7 +588,7 @@ async fn test_retry_or_fail_stuck_request_requeues_migration_parked_running_requ
 
     assert!(matches!(outcome, RetryOutcome::Retried));
 
-    let req = repo.get(id).await.unwrap().unwrap();
+    let req = repo.get_by_session_id(&id.to_string()).await.unwrap().unwrap();
     assert_eq!(req.status, ProofStatus::Created);
     assert_eq!(req.retry_count, 1);
     assert!(req.error_message.is_none());
@@ -633,7 +674,8 @@ async fn test_create_for_worker_queue_accepts_tee_requests() {
     let outcome = repo.create_for_worker_queue(req, TEST_MAX_PROOF_RETRIES, true).await.unwrap();
     let id = outcome.id();
 
-    let row = repo.get(id).await.unwrap().expect("TEE request should be stored");
+    let row =
+        repo.get_by_session_id(&explicit_id).await.unwrap().expect("TEE request should be stored");
     assert_eq!(row.session_id, explicit_id);
     assert_eq!(row.api_proof_type, ApiProofType::Tee);
     assert!(row.proof_type.is_none());
@@ -652,6 +694,7 @@ async fn test_create_for_worker_queue_accepts_tee_requests() {
 async fn test_create_for_worker_queue_idempotent_for_legacy_null_backend() {
     let pool = test_pool().await;
     let repo = test_repo(pool.clone());
+    drain_claimable_compressed_jobs(&repo).await;
 
     let explicit_id = Uuid::new_v4();
     let mut req = compressed_request();
@@ -723,7 +766,7 @@ async fn test_create_for_worker_queue_requeues_failed_row() {
     let second = repo.create_for_worker_queue(req, TEST_MAX_PROOF_RETRIES, true).await.unwrap();
     assert!(matches!(second, CreateProofRequestOutcome::Requeued(id) if id == explicit_id));
 
-    let after = repo.get(explicit_id).await.unwrap().unwrap();
+    let after = repo.get_by_session_id(&explicit_id.to_string()).await.unwrap().unwrap();
     assert_eq!(after.status, ProofStatus::Created);
     assert_eq!(after.retry_count, 1);
     assert!(after.error_message.is_none());
@@ -761,7 +804,7 @@ async fn test_create_for_worker_queue_does_not_requeue_failed_row_without_approv
         CreateProofRequestOutcome::RetryNotAllowed(id) if id == explicit_id
     ));
 
-    let after = repo.get(explicit_id).await.unwrap().unwrap();
+    let after = repo.get_by_session_id(&explicit_id.to_string()).await.unwrap().unwrap();
     assert_eq!(after.status, ProofStatus::Failed);
     assert_eq!(after.retry_count, 0);
     assert_eq!(after.error_message.as_deref(), Some("transient backend error"));
@@ -794,7 +837,7 @@ async fn test_create_for_worker_queue_replays_succeeded_row() {
     let second = repo.create_for_worker_queue(req, TEST_MAX_PROOF_RETRIES, true).await.unwrap();
     assert!(matches!(second, CreateProofRequestOutcome::Replayed(id) if id == explicit_id));
 
-    let after = repo.get(explicit_id).await.unwrap().unwrap();
+    let after = repo.get_by_session_id(&explicit_id.to_string()).await.unwrap().unwrap();
     assert_eq!(after.status, ProofStatus::Succeeded);
     assert_eq!(after.retry_count, 0);
     assert!(after.result_payload.is_some());
@@ -873,7 +916,8 @@ async fn test_cancel_proof_request_by_session_id_rejects_tee_and_dry_run() {
 #[tokio::test]
 #[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
 async fn test_cancel_proof_request_blocks_replay_and_worker_session_writes() {
-    let repo = test_repo(test_pool().await);
+    let pool = test_pool().await;
+    let repo = test_repo(pool.clone());
     drain_claimable_compressed_jobs(&repo).await;
 
     let session_id = Uuid::new_v4().to_string();
@@ -897,9 +941,9 @@ async fn test_cancel_proof_request_blocks_replay_and_worker_session_writes() {
         repo.create_for_worker_queue(request, TEST_MAX_PROOF_RETRIES, true).await.unwrap(),
         CreateProofRequestOutcome::Cancelled(_)
     ));
-    let job = repo.get_proof_job_by_session_id(&session_id).await.unwrap().unwrap();
-    assert_eq!(job.job_status, ProofJobStatus::Failed);
-    assert_eq!(job.error_message.as_deref(), Some(PROOF_REQUEST_CANCELLED_MESSAGE));
+    let row = repo.get_by_session_id(&session_id).await.unwrap().unwrap();
+    assert_eq!(job_status(&pool, row.id).await, ProofJobStatus::Failed);
+    assert_eq!(row.error_message.as_deref(), Some(PROOF_REQUEST_CANCELLED_MESSAGE));
 
     // The previous owner recording a backend session it submitted just before the cancel
     // is told the job was cancelled, so it can stop that backend proof.
@@ -954,7 +998,7 @@ async fn test_delete_proof_request_by_session_id_deletes_terminal_rows() {
         let outcome =
             repo.delete_proof_request_by_session_id(&explicit_id.to_string()).await.unwrap();
         assert_eq!(outcome, DeleteProofRequestOutcome::Deleted);
-        assert!(repo.get(explicit_id).await.unwrap().is_none());
+        assert!(repo.get_by_session_id(&explicit_id.to_string()).await.unwrap().is_none());
 
         let outbox_count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM proof_request_outbox WHERE proof_request_id = $1",
@@ -981,7 +1025,7 @@ async fn test_delete_proof_request_by_session_id_rejects_non_terminal_row() {
 
     let outcome = repo.delete_proof_request_by_session_id(&explicit_id.to_string()).await.unwrap();
     assert_eq!(outcome, DeleteProofRequestOutcome::NotCompleted(ProofStatus::Created));
-    assert!(repo.get(explicit_id).await.unwrap().is_some());
+    assert!(repo.get_by_session_id(&explicit_id.to_string()).await.unwrap().is_some());
 }
 
 // ============================================================
@@ -994,18 +1038,19 @@ async fn test_list_with_filter() {
     let pool = test_pool().await;
     let repo = test_repo(pool.clone());
 
-    let id1 = repo.create(compressed_request()).await.unwrap();
+    let id1 = enqueue(&repo, compressed_request()).await;
     let (id2, _backend_id) = setup_running_request(&pool, &repo).await;
 
     // List only CREATED
-    let created_list = repo.list(Some(ProofStatus::Created), 100).await.unwrap();
+    let page = ProofRequestPage::try_new(100, 0).unwrap();
+    let (created_list, _) = repo.list_with_offset(&[ProofStatus::Created], page).await.unwrap();
     let has_id1 = created_list.iter().any(|r| r.id == id1);
     let has_id2 = created_list.iter().any(|r| r.id == id2);
     assert!(has_id1, "CREATED request should be in list");
     assert!(!has_id2, "RUNNING request should not be in CREATED list");
 
     // List all
-    let all_list = repo.list(None, 100).await.unwrap();
+    let (all_list, _) = repo.list_with_offset(&[], page).await.unwrap();
     assert!(all_list.iter().any(|r| r.id == id1));
     assert!(all_list.iter().any(|r| r.id == id2));
 }
@@ -1154,7 +1199,7 @@ async fn test_claim_next_proof_job_claim_and_capabilities() {
     let repo = test_repo(pool.clone());
 
     drain_claimable_tee_jobs(&repo).await;
-    let id = repo.create(tee_request()).await.unwrap();
+    let id = enqueue(&repo, tee_request()).await;
 
     // A worker advertising no matching capability claims nothing.
     let no_caps = claim_job("no-caps", ApiProofType::Tee, vec![], vec![], 3);
@@ -1175,10 +1220,13 @@ async fn test_claim_next_proof_job_claim_and_capabilities() {
     assert!(job.lock_expires_at.is_some());
     assert!(job.claimed_at.is_some());
     assert!(job.last_heartbeat_at.is_some());
-    assert_eq!(repo.get(id).await.unwrap().unwrap().status, ProofStatus::Running);
+    assert_eq!(
+        repo.get_by_session_id(&id.to_string()).await.unwrap().unwrap().status,
+        ProofStatus::Running
+    );
 
     // The TEE queue is now drained, and a TEE worker never claims a ZK job.
-    repo.create(compressed_request()).await.unwrap();
+    enqueue(&repo, compressed_request()).await;
     assert!(repo.claim_next_proof_job(tee_claim("worker-2", 3)).await.unwrap().is_none());
 
     // An empty backend list defaults to cluster. Block-number ordering may surface a lower-block
@@ -1202,7 +1250,7 @@ async fn test_claim_next_proof_job_concurrent_workers_never_double_claim() {
     let repo_b = test_repo(pool.clone());
 
     drain_claimable_tee_jobs(&repo_a).await;
-    let id = repo_a.create(tee_request()).await.unwrap();
+    let id = enqueue(&repo_a, tee_request()).await;
 
     let (a, b) = tokio::join!(
         repo_a.claim_next_proof_job(tee_claim("worker-a", 3)),
@@ -1224,8 +1272,8 @@ async fn test_claim_next_proof_job_orders_by_start_block_number() {
     let repo = test_repo(pool);
 
     drain_claimable_compressed_jobs(&repo).await;
-    let high_block_id = repo.create(compressed_request_at(200)).await.unwrap();
-    let low_block_id = repo.create(compressed_request_at(100)).await.unwrap();
+    let high_block_id = enqueue(&repo, compressed_request_at(200)).await;
+    let low_block_id = enqueue(&repo, compressed_request_at(100)).await;
 
     let job = repo
         .claim_next_proof_job(compressed_claim("block-order-worker", 3))
@@ -1245,7 +1293,7 @@ async fn test_claim_next_proof_job_expired_lock_lifecycle() {
     let repo = test_repo(pool.clone());
 
     drain_claimable_tee_jobs(&repo).await;
-    let id = repo.create(tee_request()).await.unwrap();
+    let id = enqueue(&repo, tee_request()).await;
 
     // First claim, then expire the lock so it becomes reclaimable.
     let first = repo
@@ -1285,7 +1333,7 @@ async fn test_heartbeat_proof_job_guards_current_expired_and_reclaimed_locks() {
     let (explicit_id, uppercase_session_id) = uppercase_uuid_session_id();
     let mut request = tee_request();
     set_request_session_id(&mut request, uppercase_session_id.clone());
-    let id = repo.create(request).await.unwrap();
+    let id = enqueue(&repo, request).await;
     assert_eq!(id, explicit_id);
     let first = repo
         .claim_next_proof_job(tee_claim("first-worker", 3))
@@ -1370,7 +1418,7 @@ async fn test_heartbeat_proof_job_renews_fully_before_claim_age() {
     let repo = test_repo(pool.clone());
 
     drain_claimable_tee_jobs(&repo).await;
-    let id = repo.create(tee_request()).await.unwrap();
+    let id = enqueue(&repo, tee_request()).await;
     let job = repo
         .claim_next_proof_job(tee_claim("age-renew-worker", 2))
         .await
@@ -1398,7 +1446,7 @@ async fn test_heartbeat_proof_job_ends_claim_at_max_age() {
     let repo = test_repo(pool.clone());
 
     drain_claimable_tee_jobs(&repo).await;
-    let id = repo.create(tee_request()).await.unwrap();
+    let id = enqueue(&repo, tee_request()).await;
     let first = repo
         .claim_next_proof_job(tee_claim("age-worker-a", 2))
         .await
@@ -1471,8 +1519,8 @@ async fn test_heartbeat_proof_job_applies_claim_age_cap_by_proof_type() {
 
         drain_claimable_tee_jobs(&repo).await;
         drain_claimable_compressed_jobs(&repo).await;
-        let tee_id = repo.create(tee_request()).await.unwrap();
-        let zk_id = repo.create(compressed_request()).await.unwrap();
+        let tee_id = enqueue(&repo, tee_request()).await;
+        let zk_id = enqueue(&repo, compressed_request()).await;
         let tee_job = repo
             .claim_next_proof_job(tee_claim("cap-tee-worker", 2))
             .await
@@ -1532,7 +1580,7 @@ async fn test_heartbeat_proof_job_reports_lapsed_lease_as_expired() {
     let repo = test_repo(pool.clone());
 
     drain_claimable_tee_jobs(&repo).await;
-    let id = repo.create(tee_request()).await.unwrap();
+    let id = enqueue(&repo, tee_request()).await;
     let job = repo
         .claim_next_proof_job(tee_claim("age-lapsed-worker", 2))
         .await
@@ -1561,7 +1609,7 @@ async fn test_abandon_proof_job_requeues_then_terminally_fails_with_fencing() {
     let session_id = Uuid::new_v4().to_string();
     let mut request = compressed_request();
     set_request_session_id(&mut request, session_id.clone());
-    let id = repo.create(request).await.unwrap();
+    let id = enqueue(&repo, request).await;
     let first = repo
         .claim_next_proof_job(compressed_claim("abandon-worker-a", 2))
         .await
@@ -1673,7 +1721,7 @@ async fn test_complete_claimed_proof_job_guards_and_stores_result() {
     let (explicit_id, uppercase_session_id) = uppercase_uuid_session_id();
     let mut request = compressed_request();
     set_request_session_id(&mut request, uppercase_session_id.clone());
-    let id = repo.create(request).await.unwrap();
+    let id = enqueue(&repo, request).await;
     assert_eq!(id, explicit_id);
     let claimed = repo
         .claim_next_proof_job(compressed_claim("submit-worker", 3))
@@ -1693,7 +1741,9 @@ async fn test_complete_claimed_proof_job_guards_and_stores_result() {
         .await
         .unwrap();
     assert!(matches!(stale, SubmitProofOutcome::StaleLock(_)));
-    assert!(repo.get(id).await.unwrap().unwrap().result_payload.is_none());
+    assert!(
+        repo.get_by_session_id(&id.to_string()).await.unwrap().unwrap().result_payload.is_none()
+    );
 
     let result = compressed_result(vec![0xca, 0xfe]);
     let submitted = repo
@@ -1711,7 +1761,7 @@ async fn test_complete_claimed_proof_job_guards_and_stores_result() {
     assert_eq!(completed.job_status, ProofJobStatus::Succeeded);
     assert!(completed.completed_at.is_some());
 
-    let req = repo.get(id).await.unwrap().unwrap();
+    let req = repo.get_by_session_id(&id.to_string()).await.unwrap().unwrap();
     assert_eq!(req.status, ProofStatus::Succeeded);
     assert_eq!(req.stark_receipt.as_deref(), Some(&[0xca, 0xfe][..]));
     assert!(req.snark_receipt.is_none());
@@ -1737,7 +1787,7 @@ async fn test_complete_claimed_proof_job_guards_and_stores_result() {
     };
     assert_eq!(replayed.job_status, ProofJobStatus::Succeeded);
     assert_eq!(
-        repo.get(id).await.unwrap().unwrap().stark_receipt.as_deref(),
+        repo.get_by_session_id(&id.to_string()).await.unwrap().unwrap().stark_receipt.as_deref(),
         Some(&[0xca, 0xfe][..])
     );
 
@@ -1753,7 +1803,7 @@ async fn test_complete_claimed_proof_job_guards_and_stores_result() {
         .unwrap();
     assert!(matches!(conflict, SubmitProofOutcome::ResultConflict { .. }));
     assert_eq!(
-        repo.get(id).await.unwrap().unwrap().stark_receipt.as_deref(),
+        repo.get_by_session_id(&id.to_string()).await.unwrap().unwrap().stark_receipt.as_deref(),
         Some(&[0xca, 0xfe][..])
     );
 
@@ -1769,7 +1819,7 @@ async fn test_complete_claimed_proof_job_guards_and_stores_result() {
         .unwrap();
     assert!(matches!(foreign, SubmitProofOutcome::Terminal(_)));
     assert_eq!(
-        repo.get(id).await.unwrap().unwrap().stark_receipt.as_deref(),
+        repo.get_by_session_id(&id.to_string()).await.unwrap().unwrap().stark_receipt.as_deref(),
         Some(&[0xca, 0xfe][..])
     );
 }
@@ -1785,7 +1835,7 @@ async fn test_delete_proof_requests_by_tee_signer() {
     drain_claimable_tee_jobs(&repo).await;
     let mut ids = Vec::new();
     for submitted_signer in [signer, signer, other_signer] {
-        let id = repo.create(tee_request()).await.unwrap();
+        let id = enqueue(&repo, tee_request()).await;
         let claimed = repo
             .claim_next_proof_job(tee_claim("batch-delete-worker", 3))
             .await
@@ -1820,11 +1870,12 @@ async fn test_delete_proof_requests_by_tee_signer() {
     }
 
     assert_eq!(repo.delete_proof_requests_by_tee_signer(signer).await.unwrap(), 2);
-    assert!(repo.get(ids[0]).await.unwrap().is_none());
-    assert!(repo.get(ids[1]).await.unwrap().is_none());
-    let result: ProtocolProofResult =
-        serde_json::from_value(repo.get(ids[2]).await.unwrap().unwrap().result_payload.unwrap())
-            .unwrap();
+    assert!(repo.get_by_session_id(&ids[0].to_string()).await.unwrap().is_none());
+    assert!(repo.get_by_session_id(&ids[1].to_string()).await.unwrap().is_none());
+    let result: ProtocolProofResult = serde_json::from_value(
+        repo.get_by_session_id(&ids[2].to_string()).await.unwrap().unwrap().result_payload.unwrap(),
+    )
+    .unwrap();
     let ProtocolProofResult::Tee(result) = result else { panic!("expected TEE proof") };
     assert_eq!(result.tee_signer, other_signer.parse::<Address>().unwrap());
 
@@ -1835,10 +1886,10 @@ async fn test_delete_proof_requests_by_tee_signer() {
 #[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
 async fn test_complete_claimed_proof_job_rejects_mismatched_result() {
     let pool = test_pool().await;
-    let repo = test_repo(pool);
+    let repo = test_repo(pool.clone());
 
     drain_claimable_compressed_jobs(&repo).await;
-    let id = repo.create(compressed_request()).await.unwrap();
+    let id = enqueue(&repo, compressed_request()).await;
     let claimed = repo
         .claim_next_proof_job(compressed_claim("mismatch-worker", 3))
         .await
@@ -1884,13 +1935,10 @@ async fn test_complete_claimed_proof_job_rejects_mismatched_result() {
     assert!(matches!(mismatch, SubmitProofOutcome::ResultMismatch { .. }));
 
     // The job is left untouched.
-    let job = repo
-        .get_proof_job_by_session_id(&claimed.session_id)
-        .await
-        .unwrap()
-        .expect("job still exists");
-    assert_eq!(job.job_status, ProofJobStatus::Claimed);
-    assert!(repo.get(id).await.unwrap().unwrap().result_payload.is_none());
+    assert_eq!(job_status(&pool, id).await, ProofJobStatus::Claimed);
+    assert!(
+        repo.get_by_session_id(&id.to_string()).await.unwrap().unwrap().result_payload.is_none()
+    );
 }
 
 #[tokio::test]
@@ -1900,7 +1948,7 @@ async fn test_fail_expired_proof_jobs_enforces_retry_exhaustion() {
     let repo = test_repo(pool.clone());
 
     drain_claimable_tee_jobs(&repo).await;
-    let id = repo.create(tee_request()).await.unwrap();
+    let id = enqueue(&repo, tee_request()).await;
     let first = repo
         .claim_next_proof_job(tee_claim("retry-worker-a", 2))
         .await
@@ -1941,7 +1989,7 @@ async fn test_fail_expired_proof_jobs_enforces_retry_exhaustion() {
     assert!(job.completed_at.is_some());
     assert_eq!(job.error_message.as_deref(), Some("worker lock expired after retry budget"));
 
-    let req = repo.get(id).await.unwrap().unwrap();
+    let req = repo.get_by_session_id(&id.to_string()).await.unwrap().unwrap();
     assert_eq!(req.status, ProofStatus::Failed);
     assert_eq!(req.error_message.as_deref(), Some("worker lock expired after retry budget"));
     assert!(req.completed_at.is_some());
@@ -1968,9 +2016,9 @@ async fn test_fail_expired_proof_jobs_honors_batch_size() {
 
     drain_claimable_tee_jobs(&repo).await;
     let ids = [
-        repo.create(tee_request()).await.unwrap(),
-        repo.create(tee_request()).await.unwrap(),
-        repo.create(tee_request()).await.unwrap(),
+        enqueue(&repo, tee_request()).await,
+        enqueue(&repo, tee_request()).await,
+        enqueue(&repo, tee_request()).await,
     ];
 
     for _ in ids {
@@ -2027,7 +2075,7 @@ async fn test_record_worker_proof_session_records_resumes_and_updates() {
     let repo = test_repo(pool);
 
     drain_claimable_compressed_jobs(&repo).await;
-    let id = repo.create(compressed_request()).await.unwrap();
+    let id = enqueue(&repo, compressed_request()).await;
     let claimed = repo
         .claim_next_proof_job(compressed_claim("session-record-worker", 3))
         .await
@@ -2123,7 +2171,7 @@ async fn test_record_worker_proof_session_preserves_terminal_backend_sessions() 
     let repo = test_repo(pool.clone());
 
     drain_claimable_compressed_jobs(&repo).await;
-    let id = repo.create(compressed_request()).await.unwrap();
+    let id = enqueue(&repo, compressed_request()).await;
     let claimed = repo
         .claim_next_proof_job(compressed_claim("session-terminal-backend-worker", 3))
         .await
@@ -2228,7 +2276,7 @@ async fn test_record_worker_proof_session_guards_ownership() {
     let repo = test_repo(pool.clone());
 
     drain_claimable_compressed_jobs(&repo).await;
-    let id = repo.create(compressed_request()).await.unwrap();
+    let id = enqueue(&repo, compressed_request()).await;
     let claimed = repo
         .claim_next_proof_job(compressed_claim("session-guard-worker", 3))
         .await
@@ -2291,7 +2339,7 @@ async fn test_record_worker_proof_session_rejects_not_claimed_and_terminal() {
 
     // Terminal: a job that exhausts its retry budget fails terminally and can no
     // longer accept a worker session write.
-    let terminal_id = repo.create(compressed_request()).await.unwrap();
+    let terminal_id = enqueue(&repo, compressed_request()).await;
     let terminal_claim = repo
         .claim_next_proof_job(compressed_claim("session-terminal-worker", 1))
         .await
@@ -2328,7 +2376,7 @@ async fn test_record_worker_proof_session_rejects_not_claimed_and_terminal() {
     // NotClaimed: a job that has been released back to the pending pool (e.g.
     // after a reclaim) is no longer claimed, so the original holder's token is
     // rejected before the lock columns are even consulted.
-    let pending_id = repo.create(compressed_request()).await.unwrap();
+    let pending_id = enqueue(&repo, compressed_request()).await;
     let pending_claim = repo
         .claim_next_proof_job(compressed_claim("session-pending-worker", 2))
         .await
@@ -2451,7 +2499,7 @@ async fn test_abandon_cooldown_skips_abandoning_worker_for_tee_job() {
     let worker_b = unique_worker("tee-cooldown-b");
 
     drain_claimable_tee_jobs(&repo).await;
-    let id = repo.create(tee_request()).await.unwrap();
+    let id = enqueue(&repo, tee_request()).await;
     let requeued = claim_and_abandon(&repo, tee_claim(&worker_a, COOLDOWN_TEST_MAX_ATTEMPTS)).await;
     assert_eq!(requeued.id, id);
     assert_eq!(requeued.job_status, ProofJobStatus::Pending);
@@ -2491,7 +2539,7 @@ async fn test_abandon_cooldown_skips_abandoning_worker_for_zk_job() {
     let worker_b = unique_worker("zk-cooldown-b");
 
     drain_claimable_compressed_jobs(&repo).await;
-    let id = repo.create(compressed_request()).await.unwrap();
+    let id = enqueue(&repo, compressed_request()).await;
     let requeued =
         claim_and_abandon(&repo, compressed_claim(&worker_a, COOLDOWN_TEST_MAX_ATTEMPTS)).await;
     assert_eq!(requeued.id, id);
@@ -2519,7 +2567,7 @@ async fn test_abandon_cooldown_lets_same_worker_reclaim_after_it_elapses() {
     let worker_a = unique_worker("tee-cooldown-elapsed");
 
     drain_claimable_tee_jobs(&repo).await;
-    let id = repo.create(tee_request()).await.unwrap();
+    let id = enqueue(&repo, tee_request()).await;
     claim_and_abandon(&repo, tee_claim(&worker_a, COOLDOWN_TEST_MAX_ATTEMPTS)).await;
     assert!(
         repo.claim_next_proof_job(tee_claim(&worker_a, COOLDOWN_TEST_MAX_ATTEMPTS))
@@ -2551,7 +2599,7 @@ async fn test_abandon_cooldown_doubles_with_attempt_and_is_capped() {
     let margin = 5;
 
     drain_claimable_compressed_jobs(&repo).await;
-    let id = repo.create(compressed_request()).await.unwrap();
+    let id = enqueue(&repo, compressed_request()).await;
 
     // (attempt, expected cooldown in seconds). The last two exceed the cap. The
     // largest attempt checks the cooldown does not overflow; it stays one below
@@ -2587,7 +2635,7 @@ async fn test_abandon_cooldown_zero_base_disables_cooldown() {
     let worker_a = unique_worker("tee-cooldown-disabled");
 
     drain_claimable_tee_jobs(&repo).await;
-    let id = repo.create(tee_request()).await.unwrap();
+    let id = enqueue(&repo, tee_request()).await;
     let disabled = |worker_id: &str| ClaimProofJob {
         abandon_cooldown_base_seconds: 0,
         ..tee_claim(worker_id, COOLDOWN_TEST_MAX_ATTEMPTS)
@@ -2610,9 +2658,9 @@ async fn test_abandon_cooldown_hands_abandoning_worker_the_next_job() {
     let worker_a = unique_worker("zk-cooldown-next");
 
     drain_claimable_compressed_jobs(&repo).await;
-    let abandoned_id = repo.create(compressed_request_at(100)).await.unwrap();
+    let abandoned_id = enqueue(&repo, compressed_request_at(100)).await;
     claim_and_abandon(&repo, compressed_claim(&worker_a, COOLDOWN_TEST_MAX_ATTEMPTS)).await;
-    let fresh_id = repo.create(compressed_request_at(200)).await.unwrap();
+    let fresh_id = enqueue(&repo, compressed_request_at(200)).await;
 
     // The never-abandoned job is claimable by the same worker even though the
     // lower-block abandoned job is ahead of it in claim order.
@@ -2635,7 +2683,7 @@ async fn test_abandon_cooldown_applies_to_expired_lease_reclaim() {
     let worker_c = unique_worker("tee-cooldown-lease-c");
 
     drain_claimable_tee_jobs(&repo).await;
-    let id = repo.create(tee_request()).await.unwrap();
+    let id = enqueue(&repo, tee_request()).await;
     claim_and_abandon(&repo, tee_claim(&worker_a, COOLDOWN_TEST_MAX_ATTEMPTS)).await;
     repo.claim_next_proof_job(tee_claim(&worker_b, COOLDOWN_TEST_MAX_ATTEMPTS))
         .await
