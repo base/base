@@ -29,8 +29,8 @@ pub use engine::BaseEngineApiClient;
 pub use engine::{BaseEngineApi, BaseEngineApiServer, ENGINE_CAPABILITIES};
 pub use error::{BaseEthApiError, BaseInvalidTransactionError, SequencerClientError};
 pub use eth::{
-    BaseEthApi, BaseEthApiBuilder, BaseReceiptBuilder, BaseTimeCache, CommittedTransferInspector,
-    EthTransfer, TRANSFER_LOG_MARKER,
+    BaseEthApi, BaseEthApiBuilder, BaseReceiptBuilder, BaseTimeCache, CodeOverriddenPrecompiles,
+    CommittedTransferInspector, EthTransfer, TRANSFER_LOG_MARKER,
 };
 pub use metrics::{DebugApiExtMetrics, DebugApis, EthApiExtMetrics, SequencerMetrics};
 #[cfg(feature = "client")]

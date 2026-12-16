@@ -52,7 +52,8 @@ use revm::{
 use revm_inspectors::access_list::AccessListInspector;
 
 use crate::{
-    BaseEthApi, BaseEthApiError, CommittedTransferInspector, EthTransfer, eth::RpcNodeCore,
+    BaseEthApi, BaseEthApiError, CodeOverriddenPrecompiles, CommittedTransferInspector,
+    EthTransfer, eth::RpcNodeCore,
 };
 
 /// Splits the `traceTransfers` logs of a simulated block between the call results and the header.
@@ -311,6 +312,8 @@ where
                         )
                         .map_err(|e| Self::Error::from_eth_err(EthApiError::other(e)))?;
                     }
+                    CodeOverriddenPrecompiles::new(state_overrides.as_ref())
+                        .disable(builder.evm_mut().precompiles_mut());
 
                     let (result, mut results) = simulate::execute_transactions(
                         builder,
@@ -335,6 +338,8 @@ where
                         )
                         .map_err(|e| Self::Error::from_eth_err(EthApiError::other(e)))?;
                     }
+                    CodeOverriddenPrecompiles::new(state_overrides.as_ref())
+                        .disable(builder.evm_mut().precompiles_mut());
 
                     simulate::execute_transactions(
                         builder,
@@ -602,8 +607,14 @@ where
     BaseEthApiError: FromEvmError<N::Evm>,
     Rpc: RpcConvert<Primitives = N::Primitives, Error = BaseEthApiError, Evm = N::Evm>,
 {
-    /// Mirrors Reth's default with the scheduled pending forecast. Tracing keeps using the default
-    /// `spawn_with_call_at`.
+    /// Mirrors Reth's default with the scheduled pending forecast, and lets the request's `code`
+    /// overrides replace precompiles.
+    ///
+    /// Only the request's own overrides replace precompiles: the forecast plants the Everest
+    /// system-account stub at the nonce manager, which must stay a precompile as it does in the
+    /// next block. Tracing (`debug_traceCall`, `trace_call`) keeps Reth's default
+    /// `spawn_with_call_at`, whose EVM is built by `Trace::inspect` without the request's
+    /// overrides, so a traced call still dispatches to the native precompile.
     async fn transact_call_at(
         &self,
         request: RpcTxReq<<Self::RpcConvert as RpcConvert>::Network>,
@@ -622,10 +633,13 @@ where
                 if cancel.is_cancelled() {
                     return Err(EthApiError::InternalEthError.into());
                 }
+                let code_overrides = CodeOverriddenPrecompiles::new(overrides.state.as_ref());
                 let overrides = this.forecast_overrides(forecast, &mut db, overrides)?;
                 let (evm_env, tx_env) =
                     this.prepare_call_env(evm_env, request, &mut db, overrides)?;
-                this.transact(&mut db, evm_env, tx_env)
+                let mut evm = this.evm_config().evm_with_env(&mut db, evm_env);
+                code_overrides.disable(evm.precompiles_mut());
+                evm.transact(tx_env).map_err(Self::Error::from_evm_err)
             })
             .await;
         drop(guard);
