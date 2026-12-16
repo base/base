@@ -512,12 +512,12 @@ tower-http = { version = "0.6", features = ["limit", "timeout"] }
 
 # p2p
 ipnet = "2.11"
-enr = { version = "0.14.0", default-features = false }
-discv5 = "0.12.0"
 bs58 = "0.5.1"
+discv5 = "0.12.0"
 libp2p = "0.56.0"
 multihash = "0.19"
 libp2p-identity = "0.2.12"
+enr = { version = "0.14.0", default-features = false }
 unsigned-varint = { version = "0.8", default-features = false }
 
 # serde
