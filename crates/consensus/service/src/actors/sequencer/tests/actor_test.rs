@@ -105,6 +105,7 @@ fn handle_with_parent(number: u64, hash: B256) -> UnsealedPayloadHandle {
         ),
         frozen: false,
         build_requested_at: SystemTime::now(),
+        build_acknowledged_at: SystemTime::now(),
     }
 }
 
@@ -1540,6 +1541,7 @@ async fn test_seal_payload_success_returns_sealer() {
         attributes_with_parent: dummy_attributes_with_parent(),
         frozen: false,
         build_requested_at: SystemTime::now(),
+        build_acknowledged_at: SystemTime::now(),
     };
     let sealer = actor.seal_payload(&handle).await;
 
@@ -1564,6 +1566,7 @@ async fn test_shadow_seal_payload_returns_private_sealer() {
         attributes_with_parent: dummy_attributes_with_parent(),
         frozen: false,
         build_requested_at: SystemTime::now(),
+        build_acknowledged_at: SystemTime::now(),
     };
     let sealer = actor.seal_payload(&handle).await.unwrap();
 
@@ -1588,6 +1591,7 @@ async fn isolated_private_sealing_is_not_capped_by_shadow_cycle_limit() {
         attributes_with_parent: dummy_attributes_with_parent(),
         frozen: false,
         build_requested_at: SystemTime::now(),
+        build_acknowledged_at: SystemTime::now(),
     };
 
     for _ in 0..private_block_count {
@@ -1612,6 +1616,7 @@ async fn test_seal_payload_failure_propagates() {
         attributes_with_parent: dummy_attributes_with_parent(),
         frozen: false,
         build_requested_at: SystemTime::now(),
+        build_acknowledged_at: SystemTime::now(),
     };
     let result = actor.seal_payload(&handle).await;
 

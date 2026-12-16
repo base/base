@@ -31,8 +31,6 @@ pub struct BuildPipelineState {
     /// (`build_start_offset + seal_task_duration`) plus the seal trigger label, completed when
     /// `sealer.started_at.elapsed()` finishes at insert acknowledgement.
     pub pending_block_overhead: Option<(SealTrigger, Duration)>,
-    /// Elapsed time from slot start until `start_build_block` acknowledged the latest build.
-    pub last_build_start_overhead: Duration,
 }
 
 impl BuildPipelineState {
@@ -53,7 +51,6 @@ impl BuildPipelineState {
         self.pending_build_parent = None;
         self.last_block_complete_at = None;
         self.pending_block_overhead = None;
-        self.last_build_start_overhead = Duration::ZERO;
     }
 }
 

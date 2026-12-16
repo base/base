@@ -56,6 +56,8 @@ pub struct UnsealedPayloadHandle {
     /// Wall-clock time the build was requested from the engine. A Denim build reads the
     /// transaction pool once, after this request.
     pub build_requested_at: SystemTime,
+    /// Wall-clock time `start_build_block` acknowledged the build and returned `payload_id`.
+    pub build_acknowledged_at: SystemTime,
 }
 
 impl UnsealedPayloadHandle {
@@ -162,6 +164,7 @@ impl<A: AttributesBuilder, O: OriginSelector, E: SequencerEngineClient> PayloadB
             attributes_with_parent,
             frozen: false,
             build_requested_at,
+            build_acknowledged_at: SystemTime::now(),
         }))
     }
 
