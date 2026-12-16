@@ -27,7 +27,12 @@
 //!
 //! [`commit`]: redb::WriteTransaction::commit
 
-use std::{error::Error, path::Path, sync::Arc};
+use std::{
+    error::Error,
+    ops::Bound::{Excluded, Unbounded},
+    path::Path,
+    sync::Arc,
+};
 
 use alloy_eips::BlockNumHash;
 use alloy_primitives::B256;
@@ -89,6 +94,19 @@ impl SafeDB {
         let l2_number = u64::from_be_bytes(bytes[64..72].try_into().expect("8 bytes"));
         (l1_hash, l2_hash, l2_number)
     }
+
+    /// A later inclusion of a lower head rules out the epoch origin as a synthetic
+    /// anchor. Since the table is monotonic, only the next entry needs checking.
+    fn can_anchor_at_origin(
+        table: &redb::Table<'_, u64, &[u8; 72]>,
+        head: &L2BlockInfo,
+    ) -> Result<bool, redb::StorageError> {
+        let mut later = table.range((Excluded(head.l1_origin.number), Unbounded))?;
+        Ok(later
+            .next()
+            .transpose()?
+            .is_none_or(|(_, value)| Self::decode_value(value.value()).2 >= head.block_info.number))
+    }
 }
 
 #[async_trait]
@@ -113,6 +131,11 @@ impl SafeHeadListener for SafeDB {
             let txn = db.begin_write()?;
             {
                 let mut table = txn.open_table(SAFE_HEADS)?;
+                if l1_number == safe_head.l1_origin.number
+                    && !Self::can_anchor_at_origin(&table, &safe_head)?
+                {
+                    return Ok(());
+                }
                 table.insert(l1_number, &value)?;
             }
             txn.commit()?;
@@ -170,14 +193,14 @@ impl SafeHeadListener for SafeDB {
                             table.remove(key)?;
                         }
 
-                        // Re-anchor at the reset's stated L1 origin (not fk, which may be
-                        // a later L1 block when the reset origin falls in a gap between entries).
-                        let value = Self::encode_value(
-                            reset_safe_head.l1_origin.hash,
-                            reset_safe_head.block_info.hash,
-                            reset_safe_head.block_info.number,
-                        );
-                        table.insert(reset_safe_head.l1_origin.number, &value)?;
+                        if Self::can_anchor_at_origin(&table, &reset_safe_head)? {
+                            let value = Self::encode_value(
+                                reset_safe_head.l1_origin.hash,
+                                reset_safe_head.block_info.hash,
+                                reset_safe_head.block_info.number,
+                            );
+                            table.insert(reset_safe_head.l1_origin.number, &value)?;
+                        }
                         deleted
                     }
                     None => {

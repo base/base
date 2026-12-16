@@ -408,8 +408,8 @@ where
                 // Reset SafeDB when EL sync completes — the safe head may have advanced
                 // without derivation, making prior SafeDB entries inaccurate.
                 //
-                // Note: this only deletes entries at or after reset_safe_head.l1_origin and
-                // re-anchors there. Entries written by prior derivation runs at L1 blocks
+                // SafeDB only truncates at or after the reset origin and re-anchors there
+                // if consistent with retained inclusions. Entries at L1 blocks
                 // *before* l1_origin are preserved. If those earlier entries were produced on a
                 // now-diverged chain (e.g. a reorg that triggered EL sync), they are stale;
                 // derivation will overwrite them incrementally as it re-derives from genesis.
@@ -861,6 +861,66 @@ mod tests {
         tx.send(ProcessEngineSafeHeadUpdateRequest(Box::new(next))).await.unwrap();
         assert_eq!(state(&tx).await, DerivationState::AwaitingL1Data);
         assert_eq!(db.safe_head_at_l1(10).await.unwrap().safe_head, next.block_info.id());
+        token.cancel();
+        task.await.unwrap().unwrap();
+    }
+
+    #[rstest]
+    #[case::forward(false)]
+    #[case::rewind(true)]
+    #[tokio::test]
+    async fn restart_preserves_later_inclusion_in_same_epoch(#[case] rewind: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("safe.db");
+        let origin = BlockInfo { number: 100, ..Default::default() };
+        let inclusion = BlockInfo { number: 110, hash: B256::repeat_byte(1), ..Default::default() };
+        let mut head = reset(43);
+        head.l2_safe_head.l1_origin = origin.id();
+        let mut previous = head.l2_safe_head;
+        previous.block_info.number = 42;
+        {
+            let db = SafeDB::open(&path).unwrap();
+            db.safe_head_updated(previous, inclusion).await.unwrap();
+            if rewind {
+                let mut orphan = head.l2_safe_head;
+                orphan.block_info.number = 50;
+                db.safe_head_updated(orphan, BlockInfo { number: 120, ..Default::default() })
+                    .await
+                    .unwrap();
+            }
+        }
+        let db = Arc::new(SafeDB::open(&path).unwrap());
+        let mut pipeline = MockPipeline::new();
+        pipeline.expect_signal_error().with(eq(head.signal())).once().returning(|_| None);
+        pipeline.expect_origin().return_const(None);
+        pipeline
+            .expect_step()
+            .with(eq(head.l2_safe_head))
+            .once()
+            .returning(|_| StepResult::StepFailed(PipelineError::Eof.temp()));
+        let (tx, rx) = mpsc::channel(4);
+        let token = CancellationToken::new();
+        let actor = DerivationActor::new(
+            MockDerivationEngineClient::new(),
+            token.clone(),
+            rx,
+            pipeline,
+            Arc::<SafeDB>::clone(&db),
+            watch::channel(None).0,
+        );
+        let task = tokio::spawn(actor.start(()));
+        tx.send(ProcessEngineSignalRequest(Box::new(head.signal()))).await.unwrap();
+        assert_eq!(state(&tx).await, DerivationState::AwaitingELSyncCompletion);
+        let latest = db.safe_head_at_l1(120).await.unwrap();
+        assert_eq!(latest.l1_block, inclusion.id());
+        assert_eq!(latest.safe_head, previous.block_info.id());
+        assert!(matches!(
+            db.safe_head_at_l1(109).await,
+            Err(base_consensus_safedb::SafeDBError::NotFound)
+        ));
+        tx.send(ProcessEngineSyncCompletionRequest(Box::new(head.l2_safe_head))).await.unwrap();
+        assert_eq!(state(&tx).await, DerivationState::AwaitingL1Data);
+        assert_eq!(db.safe_head_at_l1(110).await.unwrap(), latest);
         token.cancel();
         task.await.unwrap().unwrap();
     }

@@ -624,11 +624,10 @@ impl EngineResetError {
     pub fn is_transient(&self) -> bool {
         match self {
             Self::SyncStart(SyncStartError::RpcError(rpc)) => {
-                if let Some(http) = rpc.as_transport_err().and_then(|kind| kind.as_http_error())
-                    && (500..600).contains(&http.status)
-                {
-                    // Not Implemented stays terminal even when Alloy sees a Retry-After header.
-                    return http.status != 501;
+                if let Some(http) = rpc.as_transport_err().and_then(|kind| kind.as_http_error()) {
+                    // Alloy treats any status >= 400 with Retry-After as retryable.
+                    return http.status == 429
+                        || ((500..600).contains(&http.status) && http.status != 501);
                 }
                 RateLimitRetryPolicy::default().should_retry(rpc)
                     || rpc.as_transport_err().is_some_and(|kind| {
@@ -691,9 +690,27 @@ mod tests {
     }
 
     #[rstest]
+    #[case(400, false)]
+    #[case(401, false)]
+    #[case(429, true)]
+    #[case(501, false)]
+    #[case(524, true)]
+    #[case(600, false)]
+    fn retry_after_does_not_change_http_reset_policy(#[case] status: u16, #[case] retry: bool) {
+        let rpc = TransportErrorKind::http_error_with_retry_after(
+            status,
+            String::new(),
+            Some(std::time::Duration::from_secs(1)),
+        );
+        assert_eq!(
+            EngineResetError::SyncStart(SyncStartError::RpcError(rpc)).is_transient(),
+            retry
+        );
+    }
+
+    #[rstest]
     #[case(SyncStartError::RpcError(TransportErrorKind::http_error(401, String::new())).into())]
     #[case(SyncStartError::RpcError(TransportErrorKind::http_error(501, String::new())).into())]
-    #[case(SyncStartError::RpcError(TransportErrorKind::http_error_with_retry_after(501, String::new(), Some(std::time::Duration::from_secs(1)))).into())]
     #[case(SyncStartError::RpcError(TransportErrorKind::http_error(600, String::new())).into())]
     #[case(SyncStartError::RpcError(TransportErrorKind::non_retryable_str("invalid request")).into())]
     #[case(SyncStartError::TooDeepReorg { previous_unsafe_origin: 100, walked_origin: 1 }.into())]
