@@ -16,7 +16,7 @@ use base_protocol::{BaseTimeUpdateTx, BlockInfo, L2BlockInfo};
 use tokio::sync::mpsc;
 
 use crate::{
-    EngineClient, EngineState, EngineTaskExt, InsertTaskError, SynchronizeTask,
+    EngineClient, EngineState, EngineTaskExt, InsertTaskError, Metrics, SynchronizeTask,
     state::EngineSyncStateUpdate,
 };
 
@@ -345,6 +345,7 @@ impl<EngineClient_: EngineClient> InsertTask<EngineClient_> {
         if self.local_self_built {
             make_sync_task().execute(state).await?;
             if state.sync_state.unsafe_head() == new_block_ref {
+                Metrics::engine_local_insert_fast_path_total("hit").increment(1);
                 let total_duration = time_start.elapsed();
                 info!(
                     target: "engine",
@@ -357,7 +358,8 @@ impl<EngineClient_: EngineClient> InsertTask<EngineClient_> {
                 );
                 return Ok(new_block_ref);
             }
-            debug!(
+            Metrics::engine_local_insert_fast_path_total("fallback").increment(1);
+            warn!(
                 target: "engine",
                 hash = %new_block_ref.block_info.hash,
                 number = new_block_ref.block_info.number,
@@ -1096,18 +1098,24 @@ mod tests {
         };
         let client = Arc::new(
             test_engine_client_builder()
-                .with_fork_choice_updated_v3_response(syncing_fcu)
+                .with_fork_choice_updated_v3_responses([syncing_fcu, valid_forkchoice_updated()])
                 .with_new_payload_v2_response(valid_payload_status())
                 .build(),
         );
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
-        // First FCU returns Syncing -> task must fall back to newPayload; second FCU still Syncing
-        // yields ForkchoiceUpdateDidNotApply, proving fallback ran without falsely advancing state.
-        let res =
+        // First FCU returns Syncing -> fallback calls newPayload (Valid) then FCU (Valid) -> Ok.
+        let inserted =
             InsertTask::local_unsafe_payload_with_result(Arc::clone(&client), config, envelope, tx)
                 .execute_with_result(&mut state)
-                .await;
-        assert!(matches!(res, Err(InsertTaskError::ForkchoiceUpdateDidNotApply)));
+                .await
+                .expect("fallback to newPayload + FCU should succeed");
+        assert_eq!(inserted.block_info.number, 1);
+        assert_eq!(state.sync_state.unsafe_head(), inserted);
         assert!(client.last_new_payload_v2().await.is_some(), "fallback must invoke new_payload");
+        assert_eq!(
+            client.storage().read().await.fork_choice_updated_v3_requests.len(),
+            2,
+            "should invoke FCU twice (fast-path Syncing + fallback Valid)"
+        );
     }
 }
