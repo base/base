@@ -86,9 +86,9 @@ impl ProverServiceServer {
     ) -> RpcResult<GetNextProofResponse> {
         let claim = ClaimProofJob {
             worker_id: request.worker_id,
-            api_proof_type: request.proof_type.into(),
-            tee_kinds: request.tee_kinds.into_iter().map(Into::into).collect(),
-            zk_vms: request.zk_vms.into_iter().map(Into::into).collect(),
+            api_proof_type: request.proof_type,
+            tee_kinds: request.tee_kinds,
+            zk_vms: request.zk_vms,
             zk_backends: request.zk_backends,
             lock_duration_seconds: resolve_lock_duration(
                 self.config.worker,
@@ -441,7 +441,7 @@ impl ProverServiceServer {
 
         let session = self
             .repo
-            .get_active_session(&session_id, request.session_type.into())
+            .get_active_session(&session_id, request.session_type)
             .await
             .map_err(|e| internal(format!("Database error: {e}")))?;
 
@@ -483,9 +483,9 @@ impl ProverServiceServer {
                 session_id,
                 lock_id,
                 worker_id: request.worker_id.clone(),
-                session_type: request.session_type.into(),
+                session_type: request.session_type,
                 backend_session_id: request.backend_session_id,
-                status: request.state.into(),
+                status: request.state,
                 error_message: None,
             })
             .await

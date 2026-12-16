@@ -27,43 +27,6 @@ impl ProofRequestRepo {
         Self { pool }
     }
 
-    /// Create a new proof request and return its UUID
-    pub async fn create(
-        &self,
-        req: CreateProofRequest,
-    ) -> std::result::Result<Uuid, CreateProofRequestError> {
-        let prepared = PreparedProofRequest::try_from(req)?;
-
-        sqlx::query(
-            r#"
-            INSERT INTO proof_requests (
-                id, session_id, request_payload, api_proof_type, zk_vm, tee_kind, zk_backend,
-                start_block_number, number_of_blocks_to_prove, sequence_window, proof_type, status,
-                prover_address, l1_head
-            )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
-            "#,
-        )
-        .bind(prepared.id)
-        .bind(&prepared.session_id)
-        .bind(&prepared.request_payload)
-        .bind(prepared.api_proof_type)
-        .bind(prepared.zk_vm)
-        .bind(prepared.tee_kind)
-        .bind(prepared.zk_backend.map(|zk_backend| zk_backend.as_str()))
-        .bind(prepared.start_block_number)
-        .bind(prepared.number_of_blocks_to_prove)
-        .bind(prepared.sequence_window)
-        .bind(prepared.proof_type)
-        .bind(ProofStatus::Created)
-        .bind(&prepared.prover_address)
-        .bind(&prepared.l1_head)
-        .execute(&self.pool)
-        .await?;
-
-        Ok(prepared.id)
-    }
-
     /// Atomically create or replay a proof request, requeueing a failed row
     /// only when `retry_failed` explicitly allows it.
     pub async fn create_for_worker_queue(
@@ -135,9 +98,9 @@ impl ProofRequestRepo {
         let existing_id: Uuid = row.get("id");
         let params = CreateRequestParams {
             request_payload: &prepared.request_payload,
-            api_proof_type: prepared.api_proof_type.into(),
-            zk_vm: prepared.zk_vm.map(Into::into),
-            tee_kind: prepared.tee_kind.map(Into::into),
+            api_proof_type: prepared.api_proof_type.as_str(),
+            zk_vm: prepared.zk_vm.map(ZkVmKind::as_str),
+            tee_kind: prepared.tee_kind.map(TeeKind::as_str),
             zk_backend: prepared.zk_backend.map(|zk_backend| zk_backend.as_str()),
             start_block_number: prepared.start_block_number,
             number_of_blocks_to_prove: prepared.number_of_blocks_to_prove,
@@ -400,30 +363,6 @@ impl ProofRequestRepo {
         Ok(deleted)
     }
 
-    /// Get a proof request by ID
-    pub async fn get(&self, id: Uuid) -> Result<Option<ProofRequest>> {
-        let row = sqlx::query(
-            r#"
-            SELECT
-                id, COALESCE(session_id, id::text) AS session_id,
-                request_payload, api_proof_type, zk_vm, tee_kind, zk_backend,
-                start_block_number, number_of_blocks_to_prove, sequence_window, proof_type,
-                stark_receipt, snark_receipt, result_payload,
-                submitted_by_worker_id, submitted_lock_id,
-                status, error_message,
-                prover_address, l1_head,
-                created_at, updated_at, completed_at, retry_count
-            FROM proof_requests
-            WHERE id = $1
-            "#,
-        )
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await?;
-
-        row.map(|r| row_to_proof_request(&r)).transpose()
-    }
-
     /// Get a proof request by public protocol session ID.
     pub async fn get_by_session_id(&self, session_id: &str) -> Result<Option<ProofRequest>> {
         let session_id = canonical_session_id(session_id)
@@ -502,13 +441,6 @@ impl ProofRequestRepo {
         };
 
         row.as_ref().map(row_to_proof_job).transpose()
-    }
-
-    /// Fetch a worker-visible proof job by protocol `session_id`.
-    pub async fn get_proof_job_by_session_id(&self, session_id: &str) -> Result<Option<ProofJob>> {
-        let session_id = canonical_session_id(session_id)
-            .map_err(|e| sqlx::Error::InvalidArgument(e.to_string()))?;
-        self.get_proof_job_by_canonical_session_id(&session_id).await
     }
 
     async fn get_proof_job_by_canonical_session_id(
@@ -1286,59 +1218,6 @@ impl ProofRequestRepo {
         .bind(stuck_timeout_mins)
         .fetch_all(&self.pool)
         .await?;
-
-        rows.iter().map(row_to_proof_request).collect()
-    }
-
-    /// List all proof requests with optional status filter
-    pub async fn list(
-        &self,
-        status_filter: Option<ProofStatus>,
-        limit: i64,
-    ) -> Result<Vec<ProofRequest>> {
-        let rows = if let Some(status) = status_filter {
-            sqlx::query(
-                r#"
-                SELECT
-                    id, COALESCE(session_id, id::text) AS session_id,
-                    request_payload, api_proof_type, zk_vm, tee_kind, zk_backend,
-                    start_block_number, number_of_blocks_to_prove, sequence_window, proof_type,
-                    stark_receipt, snark_receipt, result_payload,
-                    submitted_by_worker_id, submitted_lock_id,
-                    status, error_message,
-                    prover_address, l1_head,
-                    created_at, updated_at, completed_at, retry_count
-                FROM proof_requests
-                WHERE status = $1
-                ORDER BY created_at DESC
-                LIMIT $2
-                "#,
-            )
-            .bind(status)
-            .bind(limit)
-            .fetch_all(&self.pool)
-            .await?
-        } else {
-            sqlx::query(
-                r#"
-                SELECT
-                    id, COALESCE(session_id, id::text) AS session_id,
-                    request_payload, api_proof_type, zk_vm, tee_kind, zk_backend,
-                    start_block_number, number_of_blocks_to_prove, sequence_window, proof_type,
-                    stark_receipt, snark_receipt, result_payload,
-                    submitted_by_worker_id, submitted_lock_id,
-                    status, error_message,
-                    prover_address, l1_head,
-                    created_at, updated_at, completed_at, retry_count
-                FROM proof_requests
-                ORDER BY created_at DESC
-                LIMIT $1
-                "#,
-            )
-            .bind(limit)
-            .fetch_all(&self.pool)
-            .await?
-        };
 
         rows.iter().map(row_to_proof_request).collect()
     }

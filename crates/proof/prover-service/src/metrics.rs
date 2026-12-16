@@ -169,11 +169,7 @@ pub fn record_terminal_proof_job(status: &str, job: &ProofJob) {
 
 /// Map API proof type to a short string for metric tags.
 pub const fn api_proof_type_label(proof_type: ApiProofType) -> &'static str {
-    match proof_type {
-        ApiProofType::Compressed => "compressed",
-        ApiProofType::SnarkPlonk => "snark_plonk",
-        ApiProofType::Tee => "tee",
-    }
+    proof_type.as_str()
 }
 
 #[cfg(test)]
