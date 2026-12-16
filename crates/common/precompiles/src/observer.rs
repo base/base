@@ -11,11 +11,8 @@ pub trait PrecompileCallObserver: Clone + Send + Sync + 'static {
     /// Whether this observer consumes per-call metrics via [`Self::record_call`].
     ///
     /// Observers that do not record call metrics can set this to `false` so dispatch skips
-    /// timer reads and outcome construction.
+    /// outcome construction.
     const RECORDS_CALLS: bool = true;
-
-    /// Whether this observer consumes wall-clock call durations in [`PrecompileCallOutcome`].
-    const RECORDS_DURATION: bool = false;
 
     /// Called before executing a labeled precompile operation.
     fn start(&self, _label: &'static str) {}
