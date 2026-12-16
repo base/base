@@ -1002,7 +1002,7 @@ impl TxBaseExecutor {
         match error {
             TxBaseError::FatalStorage(reason) => EVMError::Custom(reason),
             TxBaseError::Invalid(reason) => {
-                EVMError::Transaction(BaseTransactionError::base_tx(reason))
+                EVMError::Transaction(BaseTransactionError::TxBase(reason))
             }
             TxBaseError::PayerCannotPay { balance, required } => {
                 EVMError::Transaction(Self::payer_cannot_pay(balance, required))
