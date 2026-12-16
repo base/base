@@ -60,8 +60,25 @@ impl<'a, K, V: StorableType> MappingHandler<'a, K, V> {
         })
     }
 
+    /// Builds a handler for the given key without caching it, so the key is never retained.
+    ///
+    /// Use this for variable-length keys taken from calldata (for example `String` keys
+    /// looked up by `&str`): the cached accessors keep an owned copy of every distinct key
+    /// until the handler is dropped. `Q` must derive the same slot as `K` for equal keys,
+    /// which holds for every `StorageKey` implementation and its `Borrow` form.
+    pub fn handler<Q>(&self, key: &Q) -> V::Handler<'a>
+    where
+        K: Borrow<Q>,
+        Q: StorageKey + ?Sized,
+    {
+        V::handle(key.mapping_slot(self.base_slot), LayoutCtx::FULL, self.address, self.storage)
+    }
+
     /// Looks up a handler by a borrowed key, deriving the slot from the owned mapping
     /// key only when inserting a new handler.
+    ///
+    /// The cache keeps an owned copy of every distinct key; for variable-length keys
+    /// from calldata, such as strings, use [`Self::handler`] instead.
     pub fn at_borrowed<Q>(&self, key: &Q) -> &V::Handler<'a>
     where
         K: StorageKey + Borrow<Q> + Ord,
@@ -134,11 +151,12 @@ where
 
 #[cfg(test)]
 mod tests {
-    use alloc::string::String;
+    use alloc::{format, string::String};
 
     use alloy_primitives::{Address, B256, U256, keccak256};
 
     use super::*;
+    use crate::Handler;
 
     fn old_mapping_slot<K: AsRef<[u8]>>(key: K, slot: U256) -> U256 {
         let key = key.as_ref();
@@ -194,6 +212,40 @@ mod tests {
                 assert_eq!(handle.slot(), owned.mapping_slot(base_slot));
                 assert!(core::ptr::eq(handle, mapping.at(&owned)));
             }
+        });
+    }
+
+    #[test]
+    fn uncached_string_handler_shares_storage_with_cached_path() {
+        let base_slot = U256::from(7u64);
+        let (mut storage, _) = crate::hashmap::setup_storage();
+        crate::StorageCtx::enter(&mut storage, |ctx| {
+            let mut mapping = MappingHandler::<String, String>::new(base_slot, Address::ZERO, ctx);
+            let long_key = "k".repeat(100);
+            for key in ["", "category", "metadata/地域", long_key.as_str()] {
+                let owned = key.to_owned();
+                mapping.handler(key).write(format!("uncached:{key}")).unwrap();
+                assert_eq!(mapping.at(&owned).read().unwrap(), format!("uncached:{key}"));
+
+                mapping.at_mut(&owned).write(format!("cached:{key}")).unwrap();
+                assert_eq!(mapping.handler(key).read().unwrap(), format!("cached:{key}"));
+
+                mapping.handler(key).delete().unwrap();
+                assert_eq!(mapping.at(&owned).read().unwrap(), "");
+            }
+        });
+    }
+
+    #[test]
+    fn uncached_handler_matches_cached_slot_for_fixed_keys() {
+        let base_slot = U256::from(9u64);
+        let (mut storage, _) = crate::hashmap::setup_storage();
+        crate::StorageCtx::enter(&mut storage, |ctx| {
+            let mapping = MappingHandler::<Address, bool>::new(base_slot, Address::ZERO, ctx);
+            let key = Address::from([0x55; 20]);
+            mapping.handler(&key).write(true).unwrap();
+            assert_eq!(mapping.handler(&key).slot(), mapping[key].slot());
+            assert!(mapping[key].read().unwrap());
         });
     }
 
