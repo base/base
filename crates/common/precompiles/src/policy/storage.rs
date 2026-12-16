@@ -1,6 +1,6 @@
 use alloc::vec::Vec;
 
-use alloy_primitives::{Address, LogData, U256, address, keccak256};
+use alloy_primitives::{Address, LogData, U256, address};
 use base_precompile_macros::contract;
 use base_precompile_storage::{Handler, Mapping, Result};
 
@@ -151,17 +151,16 @@ impl PolicyAccounting for PolicyRegistryStorage<'_> {
     }
 
     fn read_children_inline(&self, policy_id: u64) -> Result<crate::ChildPolicyIds> {
-        let len_slot = self.children.at(&policy_id).len_slot();
-        let len_word = self.storage.sload(Self::ADDRESS, len_slot)?;
+        let children = self.children.at(&policy_id);
+        let len_word = self.storage.sload(Self::ADDRESS, children.len_slot())?;
         if len_word.is_zero() {
             return Ok(crate::ChildPolicyIds::Inline { ids: [0u64; 4], len: 0 });
         }
-        let len: usize = len_word.try_into().map_err(|_| {
-            base_precompile_storage::BasePrecompileError::Fatal(alloc::string::String::from(
-                "Dynamic array length exceeds platform usize::MAX",
-            ))
-        })?;
-        let data_slot = U256::from_be_bytes(keccak256(len_slot.to_be_bytes::<32>()).0);
+        if len_word > U256::from(u32::MAX) {
+            return Err(base_precompile_storage::BasePrecompileError::under_overflow());
+        }
+        let len = len_word.to::<usize>();
+        let data_slot = children.data_slot();
         if len <= 4 {
             let packed = self.storage.sload(Self::ADDRESS, data_slot)?;
             return Ok(crate::ChildPolicyIds::Inline { ids: *packed.as_limbs(), len });
@@ -434,6 +433,22 @@ mod tests {
                 assert_eq!(loaded.as_slice(), expected);
                 assert_eq!(storage.read_children(policy_id).unwrap().as_slice(), expected);
             }
+        });
+    }
+
+    #[test]
+    fn read_children_inline_rejects_length_above_u32_max_like_vec_load() {
+        let mut s = seeded_storage();
+        StorageCtx::enter(&mut s, |ctx| {
+            let storage = PolicyRegistryStorage::new(ctx);
+            let len_slot = storage.children.at(&300).len_slot();
+            ctx.sstore(PolicyRegistryStorage::ADDRESS, len_slot, U256::from(u32::MAX) + U256::ONE)
+                .unwrap();
+            assert_eq!(
+                storage.read_children_inline(300),
+                Err(BasePrecompileError::under_overflow()),
+            );
+            assert_eq!(storage.read_children(300), Err(BasePrecompileError::under_overflow()));
         });
     }
 }
