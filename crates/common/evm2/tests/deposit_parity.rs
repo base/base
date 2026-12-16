@@ -359,7 +359,7 @@ fn parity_balance_check_disabled_lifts_depositor_to_value() {
         ("halt", deposit(false, 100_000, vec![0xfe])),
     ];
     for (name, fixture) in &fixtures {
-        for upgrade in FORKS {
+        for upgrade in forks() {
             let evm2 = run_evm2_with(fixture, upgrade, false);
             let revm = run_revm_with(fixture, upgrade, false);
             assert_eq!(evm2, revm, "{name} deposit outcomes diverged at {upgrade:?}");

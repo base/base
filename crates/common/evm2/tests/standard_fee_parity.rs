@@ -289,7 +289,8 @@ fn balance_check_disabled_matches_revm() {
                 BaseEvmTypes::tx_registry(spec),
                 db,
                 Precompiles::base(spec.into()),
-            );
+            )
+            .with_ext(preloaded_l1_fee_params());
             let tx = TxEnvelope::Eip1559(TxEip1559 {
                 chain_id: CHAIN_ID,
                 gas_limit: GAS_LIMIT,
