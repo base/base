@@ -139,7 +139,11 @@ impl BlobDecoder {
 
     /// Reassemble 4 x 6-bit encoded chunks into 3 bytes of output (x, y, z)
     /// and place them in their correct positions.
-    fn reassemble_bytes(mut output_pos: usize, encoded_byte: &[u8], output: &mut [u8]) -> usize {
+    const fn reassemble_bytes(
+        mut output_pos: usize,
+        encoded_byte: &[u8],
+        output: &mut [u8],
+    ) -> usize {
         output_pos -= 1;
         let x = (encoded_byte[0] & 0b0011_1111) | ((encoded_byte[1] & 0b0011_0000) << 2);
         let y = (encoded_byte[1] & 0b0000_1111) | ((encoded_byte[3] & 0b0000_1111) << 4);

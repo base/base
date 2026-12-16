@@ -4,7 +4,7 @@
 # them to the Nitro Enclave over vsock.
 
 # --- Builder ---
-FROM rust:1.96.0-trixie@sha256:58fe97504a0e4cbba5d85599619a589923d3e779472a6fb0840d58d1c4ba99d7 AS builder
+FROM rust:1.100.1-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2 AS builder
 WORKDIR /app
 
 RUN apt-get update && \

@@ -1,5 +1,10 @@
 //! Network Behaviour Module.
 
+#![expect(
+    unreachable_code,
+    reason = "libp2p NetworkBehaviour derive emits unreachable calls for Infallible connection_limits events"
+)]
+
 use std::convert::Infallible;
 
 use derive_more::Debug;

@@ -57,8 +57,9 @@ impl PresignBuffer {
         let generation = self.sender_generations.get_mut(sender_index)?;
         *generation = generation.wrapping_add(1);
         let removed_gas = self.senders[sender_index]
-            .drain(..)
+            .iter()
             .fold(0u128, |gas, tx| gas.saturating_add(u128::from(tx.estimated_gas)));
+        self.senders[sender_index].clear();
         self.buffered_gas = self.buffered_gas.saturating_sub(removed_gas);
         Some(*generation)
     }

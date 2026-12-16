@@ -2,14 +2,13 @@ use std::sync::Arc;
 
 use base_common_genesis::RollupConfig;
 use base_consensus_engine::{EngineClient, EngineState};
-use derive_more::Constructor;
 use tokio::sync::{Semaphore, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::{EngineError, EngineRpcRequest, NodeActor};
 
 /// Processor for [`EngineRpcRequest`] requests.
-#[derive(Constructor, Debug)]
+#[derive(Debug)]
 pub struct EngineRpcProcessor<EngineClient_: EngineClient> {
     /// An [`EngineClient`] used for creating engine tasks.
     engine_client: Arc<EngineClient_>,
@@ -19,6 +18,18 @@ pub struct EngineRpcProcessor<EngineClient_: EngineClient> {
     engine_state_receiver: watch::Receiver<EngineState>,
     /// Receiver for engine queue length updates.
     engine_queue_length_receiver: watch::Receiver<usize>,
+}
+
+impl<EngineClient_: EngineClient> EngineRpcProcessor<EngineClient_> {
+    /// Creates a new [`EngineRpcProcessor`].
+    pub const fn new(
+        engine_client: Arc<EngineClient_>,
+        rollup_config: Arc<RollupConfig>,
+        engine_state_receiver: watch::Receiver<EngineState>,
+        engine_queue_length_receiver: watch::Receiver<usize>,
+    ) -> Self {
+        Self { engine_client, rollup_config, engine_state_receiver, engine_queue_length_receiver }
+    }
 }
 
 impl<EngineClient_> EngineRpcProcessor<EngineClient_>

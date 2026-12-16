@@ -61,10 +61,9 @@ impl BootNode {
         };
         let (ip_proto, ip, port) = if let Some(socket) = enr.tcp4_socket() {
             ("ip4", socket.ip().to_string(), socket.port())
-        } else if let Some(socket) = enr.tcp6_socket() {
-            ("ip6", socket.ip().to_string(), socket.port())
         } else {
-            return None;
+            let socket = enr.tcp6_socket()?;
+            ("ip6", socket.ip().to_string(), socket.port())
         };
         let compressed = enr.public_key().to_encoded_point(true);
         let peer_id = secp256k1_compressed_to_libp2p_peer_id(compressed.as_bytes())?;

@@ -337,6 +337,7 @@ impl ConfirmJob {
                             Err(WithdrawerError::from(error).into())
                         }
                         Err(SubmitError::NotSent(error)) => {
+                            let error = *error;
                             if Instant::now() >= deadline {
                                 return Err(error.into());
                             }

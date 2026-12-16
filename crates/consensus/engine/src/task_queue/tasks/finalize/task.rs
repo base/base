@@ -5,7 +5,6 @@ use std::{sync::Arc, time::Instant};
 use async_trait::async_trait;
 use base_common_genesis::RollupConfig;
 use base_protocol::L2BlockInfo;
-use derive_more::Constructor;
 
 use crate::{
     EngineClient, EngineState, EngineTaskExt, FinalizeTaskError, Metrics, SynchronizeTask,
@@ -14,7 +13,7 @@ use crate::{
 
 /// The [`FinalizeTask`] fetches the [`L2BlockInfo`] at `block_number`, updates the [`EngineState`],
 /// and dispatches a forkchoice update to finalize the block.
-#[derive(Debug, Clone, Constructor)]
+#[derive(Debug, Clone)]
 pub struct FinalizeTask<EngineClient_: EngineClient> {
     /// The engine client.
     pub client: Arc<EngineClient_>,
@@ -22,6 +21,17 @@ pub struct FinalizeTask<EngineClient_: EngineClient> {
     pub cfg: Arc<RollupConfig>,
     /// The number of the L2 block to finalize.
     pub block_number: u64,
+}
+
+impl<EngineClient_: EngineClient> FinalizeTask<EngineClient_> {
+    /// Creates a new [`FinalizeTask`].
+    pub const fn new(
+        client: Arc<EngineClient_>,
+        cfg: Arc<RollupConfig>,
+        block_number: u64,
+    ) -> Self {
+        Self { client, cfg, block_number }
+    }
 }
 
 #[async_trait]

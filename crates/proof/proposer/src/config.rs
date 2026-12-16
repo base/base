@@ -11,15 +11,18 @@ use url::Url;
 use crate::cli::Cli;
 
 /// Validated proposer configuration.
-#[derive(Debug)]
+#[derive(derive_more::Debug)]
 pub struct ProposerConfig {
     /// Dry-run mode: source proofs but do not submit transactions onchain.
     pub dry_run: bool,
     /// URL of the prover RPC endpoint.
+    #[debug("{:?}", prover_rpc.origin().ascii_serialization())]
     pub prover_rpc: Url,
     /// URL of the L1 Ethereum RPC endpoint.
+    #[debug("{:?}", l1_eth_rpc.origin().ascii_serialization())]
     pub l1_eth_rpc: Url,
     /// URL of the L2 Ethereum RPC endpoint.
+    #[debug("{:?}", l2_eth_rpc.origin().ascii_serialization())]
     pub l2_eth_rpc: Url,
     /// Address of the `AnchorStateRegistry` contract on L1.
     pub anchor_state_registry_addr: Address,
@@ -32,6 +35,7 @@ pub struct ProposerConfig {
     /// RPC request timeout.
     pub rpc_timeout: Duration,
     /// URL of the rollup RPC endpoint.
+    #[debug("{:?}", rollup_rpc.origin().ascii_serialization())]
     pub rollup_rpc: Url,
     /// Skip TLS certificate verification.
     pub skip_tls_verify: bool,
@@ -322,5 +326,42 @@ mod tests {
         assert!(config.dry_run);
         assert!(config.signing.is_none());
         assert!(config.tx_manager.is_none());
+    }
+
+    #[test]
+    fn test_config_debug_redacts_rpc_and_signer_urls() {
+        let mut cli = minimal_cli();
+        cli.proposer.prover_rpc =
+            Url::parse("https://u1:p1@prover.example.com/v2/secret-prover?key=pv").unwrap();
+        cli.proposer.l1_eth_rpc =
+            Url::parse("https://u2:p2@l1.example.com:8545/v2/secret-l1?key=l1").unwrap();
+        cli.proposer.l2_eth_rpc =
+            Url::parse("https://u3:p3@l2.example.com/v2/secret-l2?key=l2").unwrap();
+        cli.proposer.rollup_rpc =
+            Url::parse("https://u4:p4@rollup.example.com/v2/secret-rollup?key=ro").unwrap();
+        cli.proposer.signer = SignerCli {
+            private_key: None,
+            signer_endpoint: Some(
+                Url::parse("https://u5:p5@signer.example.com:8546/v2/secret-signer?key=sg")
+                    .unwrap(),
+            ),
+            signer_address: Some(Address::repeat_byte(0x42)),
+        };
+
+        let config = ProposerConfig::from_cli(cli).unwrap();
+        let debug = format!("{config:?}");
+
+        for (origin, secrets) in [
+            ("https://prover.example.com", ["u1", "p1", "secret-prover", "key=pv"]),
+            ("https://l1.example.com:8545", ["u2", "p2", "secret-l1", "key=l1"]),
+            ("https://l2.example.com", ["u3", "p3", "secret-l2", "key=l2"]),
+            ("https://rollup.example.com", ["u4", "p4", "secret-rollup", "key=ro"]),
+            ("https://signer.example.com:8546", ["u5", "p5", "secret-signer", "key=sg"]),
+        ] {
+            assert!(debug.contains(origin), "missing origin {origin} in {debug}");
+            for secret in secrets {
+                assert!(!debug.contains(secret), "leaked secret {secret} in {debug}");
+            }
+        }
     }
 }

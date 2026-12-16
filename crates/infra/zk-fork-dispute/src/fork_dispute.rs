@@ -116,7 +116,7 @@ impl ZkForkDispute {
         bail!(
             "could not infer dispute intent (tee_prover={before_tee}, zk_prover={before_zk}); \
              pass --dispute-intent challenge|nullify"
-        )
+        );
     }
 
     fn validate_dispute_preconditions(

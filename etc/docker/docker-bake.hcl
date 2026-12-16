@@ -3,7 +3,7 @@ variable "PROFILE" {
 }
 
 variable "RUST_VERSION" {
-  default = "1.96.0"
+  default = "1.100.1"
 }
 
 variable "BASE_SUCCINCT_ELF_REQUIRE" {

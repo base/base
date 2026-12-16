@@ -33,9 +33,7 @@ pub struct AlloyL2ChainProvider {
     trust_rpc: bool,
     /// The rollup configuration.
     rollup_config: Arc<RollupConfig>,
-    /// The `block_by_number` LRU cache. Shares blocks with `block_by_hash_cache`.
-    block_by_number_cache: LruCache<u64, Arc<BaseBlock>>,
-    /// The `block_by_hash` LRU cache. Shares blocks with `block_by_number_cache`.
+    /// Cache only by hash: a reorg can replace the canonical block at a given height.
     block_by_hash_cache: LruCache<B256, Arc<BaseBlock>>,
 }
 
@@ -67,7 +65,6 @@ impl AlloyL2ChainProvider {
             inner,
             trust_rpc,
             rollup_config,
-            block_by_number_cache: LruCache::new(NonZeroUsize::new(cache_size).unwrap()),
             block_by_hash_cache: LruCache::new(NonZeroUsize::new(cache_size).unwrap()),
         }
     }
@@ -109,8 +106,6 @@ impl AlloyL2ChainProvider {
                     .map_transactions(|t| t.inner.inner.into_inner());
                 self.verify_block_hash(&block.header, hash)?;
                 let block = Arc::new(block);
-                // A block found by hash carries no claim to being canonical at its height, so do
-                // not seed the number-keyed cache from this lookup.
                 self.block_by_hash_cache.put(hash, Arc::clone(&block));
                 return Ok(block);
             }
@@ -227,7 +222,7 @@ impl BatchValidationProvider for AlloyL2ChainProvider {
     type Error = AlloyL2ChainProviderError;
 
     async fn l2_block_info_by_number(&mut self, number: u64) -> Result<L2BlockInfo, Self::Error> {
-        let block = self.fetch_block_by_number(number).await?;
+        let block = self.block_by_number(number).await?;
         L2BlockInfo::from_block_and_genesis(&block, &self.rollup_config.genesis)
             .map_err(|_| AlloyL2ChainProviderError::L2BlockInfoConstruction(number))
     }
@@ -239,22 +234,6 @@ impl BatchValidationProvider for AlloyL2ChainProvider {
     }
 
     async fn block_by_number(&mut self, number: u64) -> Result<BaseBlock, Self::Error> {
-        if let Some(block) = self.block_by_number_cache.get(&number) {
-            return Ok((**block).clone());
-        }
-
-        let block = self.fetch_block_by_number(number).await?;
-        self.block_by_number_cache.put(number, Arc::new(block.clone()));
-        Ok(block)
-    }
-}
-
-impl AlloyL2ChainProvider {
-    /// Fetches the block canonical at `number` without using the number-keyed cache.
-    async fn fetch_block_by_number(
-        &mut self,
-        number: u64,
-    ) -> Result<BaseBlock, AlloyL2ChainProviderError> {
         for attempt in 1..=L2_BLOCK_VISIBILITY_RETRY_ATTEMPTS {
             Metrics::l2_chain_requests(L2_BLOCK_REF_BY_NUMBER_METHOD).increment(1);
 
@@ -269,15 +248,13 @@ impl AlloyL2ChainProvider {
 
             if let Some(block) = block {
                 let block_hash = block.header.hash;
-                let block = Arc::new(
-                    block
-                        .map_header(|header| header.into_inner())
-                        .into_consensus()
-                        .map_transactions(|t| t.inner.inner.into_inner()),
-                );
+                let block = block
+                    .map_header(|header| header.into_inner())
+                    .into_consensus()
+                    .map_transactions(|t| t.inner.inner.into_inner());
                 self.verify_block_hash(&block.header, block_hash)?;
-                self.block_by_hash_cache.put(block_hash, Arc::clone(&block));
-                return Ok((*block).clone());
+                self.block_by_hash_cache.put(block_hash, Arc::new(block.clone()));
+                return Ok(block);
             }
 
             if attempt < L2_BLOCK_VISIBILITY_RETRY_ATTEMPTS {
@@ -449,7 +426,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_l2_block_info_by_number_bypasses_number_cache() {
+    async fn test_block_by_number_returns_replacement_after_reorg() {
+        let server = MockServer::start_async().await;
+        let mock = server
+            .mock_async(|when, then| {
+                when.method(POST).path("/").json_body_includes(
+                    r#"{"method":"eth_getBlockByNumber","params":["0x2a",true]}"#,
+                );
+                let hits = AtomicUsize::new(0);
+                then.respond_with(move |req| {
+                    let mut block = block_json(42);
+                    if hits.fetch_add(1, Ordering::SeqCst) > 0 {
+                        block["hash"] = json!(B256::repeat_byte(0x44));
+                        block["stateRoot"] = json!(B256::repeat_byte(0x55));
+                    }
+                    HttpMockResponse::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(json_rpc_response(req, block))
+                        .build()
+                });
+            })
+            .await;
+
+        let mut provider = l2_provider(&server);
+        let original = provider.block_by_number(42).await.unwrap();
+        let replacement = provider.block_by_number(42).await.unwrap();
+
+        assert_eq!(original.header.state_root, B256::repeat_byte(0x33));
+        assert_eq!(replacement.header.state_root, B256::repeat_byte(0x55));
+        mock.assert_calls_async(2).await;
+    }
+
+    #[tokio::test]
+    async fn test_l2_block_info_by_number_refetches_each_time() {
         let server = MockServer::start_async().await;
         let block_number = 42;
         let mock = server

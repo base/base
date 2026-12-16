@@ -203,6 +203,7 @@ impl InProcessBuilder {
                     true,
                     DEFAULT_MAX_VALIDITY_PREDICATES,
                 )
+                .with_price_bumps(ctx.pool().protocol_pool().config().price_bumps)
                 .with_validity_signature_mode(config.validity_signature_mode);
             ctx.modules.merge_configured(api.into_rpc())?;
             Ok(())

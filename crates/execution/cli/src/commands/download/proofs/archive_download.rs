@@ -218,7 +218,7 @@ impl ProofsArchiveDownload {
             Ok(bytes) => Some(String::from_utf8_lossy(&bytes).into_owned()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => {
-                eyre::bail!("failed to read {}: {error}", self.sidecar_path.display())
+                eyre::bail!("failed to read {}: {error}", self.sidecar_path.display());
             }
         };
 

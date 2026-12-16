@@ -116,11 +116,11 @@ where
                 self.receipts_fetcher.header_by_hash(epoch.hash).await.map_err(Into::into)?;
             if l2_parent.l1_origin.hash != header.parent_hash {
                 return Err(PipelineErrorKind::Reset(
-                    BuilderError::BlockMismatchEpochReset(
+                    BuilderError::BlockMismatchEpochReset(Box::new((
                         epoch,
                         l2_parent.l1_origin,
                         header.parent_hash,
-                    )
+                    )))
                     .into(),
                 ));
             }
@@ -161,12 +161,12 @@ where
         // between L1 and L2.
         if target_l2_time < l1_header.timestamp {
             return Err(PipelineErrorKind::Reset(
-                BuilderError::BrokenTimeInvariant(
+                BuilderError::BrokenTimeInvariant(Box::new((
                     l2_parent.l1_origin,
                     target_l2_time,
                     BlockNumHash { hash: l1_header.hash_slow(), number: l1_header.number },
                     l1_header.timestamp,
-                )
+                )))
                 .into(),
             ));
         }
@@ -650,8 +650,11 @@ mod tests {
         };
         // This should error because the l2 parent's l1_origin.hash should equal the epoch header
         // hash. Here we use the default header whose hash will not equal the custom `l2_hash`.
-        let expected =
-            BuilderError::BlockMismatchEpochReset(epoch, l2_parent.l1_origin, B256::default());
+        let expected = BuilderError::BlockMismatchEpochReset(Box::new((
+            epoch,
+            l2_parent.l1_origin,
+            B256::default(),
+        )));
         let err = builder.prepare_payload_attributes(l2_parent, epoch).await.unwrap_err();
         assert_eq!(err, PipelineErrorKind::Reset(expected.into()));
     }
@@ -705,12 +708,12 @@ mod tests {
         };
         let next_l2_time = cfg.l2_block_timestamp(l2_parent.block_info.number + 1);
         let block_id = BlockNumHash { hash, number: 0 };
-        let expected = BuilderError::BrokenTimeInvariant(
+        let expected = BuilderError::BrokenTimeInvariant(Box::new((
             l2_parent.l1_origin,
             next_l2_time,
             block_id,
             timestamp,
-        );
+        )));
         let err = builder.prepare_payload_attributes(l2_parent, epoch).await.unwrap_err();
         assert_eq!(err, PipelineErrorKind::Reset(ResetError::AttributesBuilder(expected)));
     }

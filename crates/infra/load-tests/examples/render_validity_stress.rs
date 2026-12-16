@@ -31,7 +31,9 @@ impl PredicateSet {
         match name {
             "parity-gate" => Ok(Self::ParityGate),
             "all-true" => Ok(Self::AllTrue),
-            other => bail!("unknown predicate set '{other}', expected parity-gate or all-true"),
+            other => {
+                bail!("unknown predicate set '{other}', expected parity-gate or all-true");
+            }
         }
     }
 }
