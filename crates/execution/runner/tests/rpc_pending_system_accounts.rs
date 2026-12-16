@@ -75,3 +75,28 @@ async fn latest_state_is_untouched_by_the_forecast() -> eyre::Result<()> {
     assert_eq!(code, "0x", "the latest state has no stub planted");
     Ok(())
 }
+
+/// `INonceManager.getNonce(address,uint256)` selector.
+const GET_NONCE_SELECTOR: &str = "89535803";
+
+#[tokio::test]
+async fn pending_calls_reach_the_nonce_manager_precompile_behind_the_stub() -> eyre::Result<()> {
+    let harness = TestHarness::builder()
+        .with_chain_spec(Arc::new(everest_at_pending_genesis()))
+        .build()
+        .await?;
+    let client = harness.rpc_client()?;
+    let alice = Account::Alice.address();
+
+    // The forecast plants the `0xEF` stub at the nonce manager. Calls to it must still run the
+    // precompile, as in the next block; running the stub would halt on the invalid opcode.
+    let input = format!(
+        "0x{GET_NONCE_SELECTOR}{:0>64}{:0>64}",
+        alice.to_string().trim_start_matches("0x").to_lowercase(),
+        "1"
+    );
+    let call = json!({ "from": alice, "to": NONCE_MANAGER, "input": input, "gas": "0x100000" });
+    let nonce: String = client.request("eth_call", json!([call, "pending"])).await?;
+    assert_eq!(nonce, format!("0x{}", "0".repeat(64)), "an unused nonce key reads as 0");
+    Ok(())
+}
