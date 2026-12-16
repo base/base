@@ -142,7 +142,7 @@ pub struct StorageCheckpoint {
 impl StorageCheckpoint {
     // Zero is reserved for the allocation-backed fallback. Identity never enters engine state.
     fn reserve(counter: &AtomicUsize, count: usize) -> Option<usize> {
-        counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(count)).ok()
+        counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(count)).ok()
     }
 
     fn next_owner() -> Option<usize> {
