@@ -31,8 +31,8 @@ enables none, so linking it does not change what a binary runs.
   reproducible.
 
 `just check::nitro-precompile-features` fails if the host stops resolving a
-backend the node resolves, if the enclave starts resolving one, or if the
-enclave stops building blst `portable`.
+backend the node resolves, if the enclave resolves any `revm-precompile`
+feature other than `std`, or if the enclave stops building blst `portable`.
 
 ## License
 

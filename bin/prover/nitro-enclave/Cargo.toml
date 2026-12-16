@@ -19,7 +19,8 @@ workspace = true
 eyre.workspace = true
 base-proof-tee-nitro-enclave.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
-# The enclave links blst through c-kzg to check blob commitments. `portable` makes blst pick
-# ADX at run time instead of probing the build machine's CPU, so the measured image does not
-# depend on where it was built.
+
+# blst build mode. The enclave links blst through c-kzg to check blob commitments. `portable`
+# makes blst pick ADX at run time instead of probing the build machine's CPU, so the measured
+# image does not depend on where it was built.
 c-kzg = { workspace = true, features = ["portable"] }

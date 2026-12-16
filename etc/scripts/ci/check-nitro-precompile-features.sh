@@ -8,9 +8,10 @@ set -euo pipefail
 #
 # - The Nitro host re-executes blocks to collect the witness and is not trusted, so it must
 #   resolve every backend the node resolves.
-# - The enclave holds the signing key and keeps the pure-Rust fallbacks, so it must resolve
-#   none of the native backends. Enabling one there is a deliberate change to the enclave's
-#   trusted code: set it in bin/prover/nitro-enclave/Cargo.toml and update this check.
+# - The enclave holds the signing key and keeps the pure-Rust fallbacks, so it may resolve
+#   only the features in ENCLAVE_ALLOWED_FEATURES. Enabling anything else there is a
+#   deliberate change to the enclave's trusted code: set it in
+#   bin/prover/nitro-enclave/Cargo.toml and update this check.
 # - The enclave still links blst through c-kzg, and must build it `portable` so the measured
 #   image does not depend on the build machine's CPU.
 #
@@ -27,6 +28,9 @@ ENCLAVE_TARGET=x86_64-unknown-linux-musl
 # The native backends the node is expected to resolve. Guards against an empty or
 # truncated feature list making the host comparison pass without checking anything.
 NATIVE_BACKENDS=(blst c-kzg secp256k1)
+# The only `revm-precompile` features the enclave may resolve. An allowlist, so a backend
+# this check has never heard of fails it too.
+ENCLAVE_ALLOWED_FEATURES=(std)
 
 failures=()
 
@@ -69,10 +73,14 @@ for backend in "${NATIVE_BACKENDS[@]}"; do
   if ! has_feature "$node_features" "$backend"; then
     failures+=("$NODE_PACKAGE no longer resolves revm-precompile '$backend'; update NATIVE_BACKENDS in this check.")
   fi
-  if has_feature "$enclave_features" "$backend"; then
-    failures+=("$ENCLAVE_PACKAGE resolves revm-precompile '$backend'; the enclave must keep the pure-Rust precompiles unless this check is changed on purpose.")
-  fi
 done
+
+enclave_allowed=$(printf '%s\n' "${ENCLAVE_ALLOWED_FEATURES[@]}")
+while IFS= read -r feature; do
+  if [ -n "$feature" ] && ! has_feature "$enclave_allowed" "$feature"; then
+    failures+=("$ENCLAVE_PACKAGE resolves revm-precompile '$feature', which is not in ENCLAVE_ALLOWED_FEATURES; the enclave must keep the pure-Rust precompiles unless this check is changed on purpose.")
+  fi
+done <<< "$enclave_features"
 
 while IFS= read -r feature; do
   if [ -n "$feature" ] && ! has_feature "$host_features" "$feature"; then
@@ -91,4 +99,4 @@ if [ "${#failures[@]}" -ne 0 ]; then
   exit 1
 fi
 
-echo "The Nitro host resolves the node's precompile backends; the enclave resolves none and builds blst portable."
+echo "The Nitro host resolves the node's precompile backends; the enclave resolves only its allowed features and builds blst portable."
