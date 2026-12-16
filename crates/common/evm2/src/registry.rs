@@ -10,6 +10,7 @@ use evm2::{
         initial_gas_and_reservoir, intrinsic_and_floor_gas, legacy, prepare_initial_frame,
         warm_base_accounts,
     },
+    evm::StateCheckpoint,
     handler::GasSettlement,
     interpreter::{GasTracker, InstrStop},
     registry::{HandlerError, HandlerResult, TxRegistry, TxRequest, handler},
@@ -92,9 +93,21 @@ impl BaseEvmTypes {
         // deposit's contract-address derivation.
         let nonce = Self::prepare_deposit_sender(host, tx)?;
 
+        // A failed deposit keeps only the mint and nonce bump: revm's `catch_error` discards the
+        // transaction and re-applies just those. So the simulation-only lift to `value` (balance
+        // checks disabled, as in revm) comes after this checkpoint, which every failure rolls
+        // back to.
+        let start = host.state().checkpoint();
+        if !host.feature(EvmFeatures::BALANCE_CHECK) {
+            let mut account = host.state_mut().account(&tx.from)?;
+            if account.balance() < tx.value {
+                account.set_balance(tx.value);
+            }
+        }
+
         // System-transaction deposits are rejected post-Regolith (always active on Base).
         if tx.is_system_transaction {
-            return Ok(Self::failed_deposit(tx));
+            return Ok(Self::failed_deposit(host, start, tx));
         }
 
         // `prepare_deposit_sender` already warmed the sender. Warm the destination, coinbase,
@@ -107,7 +120,7 @@ impl BaseEvmTypes {
         let (intrinsic, _) =
             intrinsic_and_floor_gas(host.version(), tx.from, tx.to, &tx.input, 0, 0, tx.value);
         if tx.gas_limit < intrinsic {
-            return Ok(Self::failed_deposit(tx));
+            return Ok(Self::failed_deposit(host, start, tx));
         }
         let (execution_gas_limit, reservoir) =
             initial_gas_and_reservoir(host.version(), tx.gas_limit, intrinsic, 0);
@@ -128,7 +141,7 @@ impl BaseEvmTypes {
         ) {
             Ok(frame) => frame,
             Err(err @ (HandlerError::Database(_) | HandlerError::Fatal(_))) => return Err(err),
-            Err(_) => return Ok(Self::failed_deposit(tx)),
+            Err(_) => return Ok(Self::failed_deposit(host, start, tx)),
         };
         *host.tx_env_mut() = TxEnvExt {
             origin: tx.from,
@@ -145,7 +158,7 @@ impl BaseEvmTypes {
         // OP-stack charges it the full gas limit, but evm2 classifies the stop as a revert. At
         // depth 0 this stop can only come from the initial transfer.
         if result.stop.is_halt() || result.stop == InstrStop::OutOfFunds {
-            return Ok(Self::failed_deposit(tx));
+            return Ok(Self::failed_deposit(host, start, tx));
         }
 
         // Success or revert: finalize gas like a standard transaction, but skip the fee charge
@@ -165,7 +178,7 @@ impl BaseEvmTypes {
         ) {
             Ok(result) => Ok(result),
             Err(err @ (HandlerError::Database(_) | HandlerError::Fatal(_))) => Err(err),
-            Err(_) => Ok(Self::failed_deposit(tx)),
+            Err(_) => Ok(Self::failed_deposit(host, start, tx)),
         }
     }
 
@@ -176,27 +189,25 @@ impl BaseEvmTypes {
     /// The nonce is bumped once here (mirroring the standard-transaction handlers; evm2 only
     /// bumps automatically for nested creates).
     pub fn prepare_deposit_sender(host: &mut Evm<'_, Self>, tx: &TxDeposit) -> HandlerResult<u64> {
-        // With balance checks disabled, revm lifts the depositor to at least `value`.
-        let balance_check = host.feature(EvmFeatures::BALANCE_CHECK);
         let mut account = host.state_mut().account(&tx.from)?;
         account.warm();
         account.add_balance(U256::from(tx.mint));
-        if !balance_check && account.balance() < tx.value {
-            account.set_balance(tx.value);
-        }
         let nonce = account.nonce();
         account.bump_nonce();
         Ok(nonce)
     }
 
-    /// Builds the result for a failed deposit: status `false`, the full gas limit charged, and
-    /// no output.
-    ///
-    /// The sender's mint and nonce bump are applied by
-    /// [`prepare_deposit_sender`](Self::prepare_deposit_sender) and any execution state has
-    /// already been rolled back, so only the result is assembled here. The halt reason is
-    /// reported uniformly as [`InstrStop::OutOfGas`] since the full gas limit is consumed.
-    pub fn failed_deposit(tx: &TxDeposit) -> TxResult<Self> {
+    /// Rolls the deposit back to `start`, keeping only the mint and nonce bump applied by
+    /// [`prepare_deposit_sender`](Self::prepare_deposit_sender), and builds the result for a
+    /// failed deposit: status `false`, the full gas limit charged, and no output. The halt reason
+    /// is reported uniformly as [`InstrStop::OutOfGas`] since the full gas limit is consumed.
+    pub fn failed_deposit(
+        host: &mut Evm<'_, Self>,
+        start: StateCheckpoint,
+        tx: &TxDeposit,
+    ) -> TxResult<Self> {
+        let features = host.version().features;
+        host.state_mut().rollback(start, features);
         TxResult::<Self> {
             status: false,
             total_gas_spent: tx.gas_limit,

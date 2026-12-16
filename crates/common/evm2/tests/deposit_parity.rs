@@ -320,23 +320,35 @@ fn parity_deposit_sender_is_warm() {
 }
 
 /// With balance checks disabled (simulation), revm lifts the depositor to at least `value`, so
-/// an unfunded value transfer succeeds instead of failing.
+/// an unfunded value transfer succeeds instead of failing. A deposit that then fails (a system
+/// transaction, too little intrinsic gas, or a halt) keeps only its mint and nonce bump, not the
+/// lift.
 #[test]
 fn parity_balance_check_disabled_lifts_depositor_to_value() {
-    let fixture = Fixture {
-        seed: vec![],
-        to: TxKind::Call(Address::repeat_byte(0x22)),
-        mint: 0,
+    let target = Address::repeat_byte(0x22);
+    let deposit = |is_system: bool, gas_limit: u64, code: Vec<u8>| Fixture {
+        seed: vec![Seed { address: target, balance: U256::ZERO, nonce: 0, code }],
+        to: TxKind::Call(target),
+        mint: 100,
         value: U256::from(300),
-        gas_limit: 100_000,
+        gas_limit,
         input: vec![],
-        is_system: false,
-        compare: vec![(SENDER, vec![]), (Address::repeat_byte(0x22), vec![])],
+        is_system,
+        compare: vec![(SENDER, vec![]), (target, vec![])],
     };
-    for upgrade in FORKS {
-        let evm2 = run_evm2_with(&fixture, upgrade, false);
-        let revm = run_revm_with(&fixture, upgrade, false);
-        assert_eq!(evm2, revm, "deposit outcomes diverged at {upgrade:?}");
+    let fixtures = [
+        ("success", deposit(false, 100_000, vec![])),
+        ("system transaction", deposit(true, 100_000, vec![])),
+        ("below intrinsic gas", deposit(false, 1_000, vec![])),
+        // INVALID halts the frame.
+        ("halt", deposit(false, 100_000, vec![0xfe])),
+    ];
+    for (name, fixture) in &fixtures {
+        for upgrade in FORKS {
+            let evm2 = run_evm2_with(fixture, upgrade, false);
+            let revm = run_revm_with(fixture, upgrade, false);
+            assert_eq!(evm2, revm, "{name} deposit outcomes diverged at {upgrade:?}");
+        }
     }
 }
 
