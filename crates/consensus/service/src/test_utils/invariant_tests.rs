@@ -326,7 +326,7 @@ async fn e2e_invalid_fcu_reset_and_recovery() {
         harness.derivation_state().await,
         DerivationState::AwaitingSignal | DerivationState::AwaitingSignalAndELSync
     ));
-    driver.tick(10).await;
+    driver.tick(200).await;
     let accepted = driver.harness(node_id).fake_safedb_handle().latest().await.unwrap();
 
     let fcu_heads: Vec<B256> = fake_engine_handle

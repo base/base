@@ -71,7 +71,7 @@ where
 
 /// Which side of a derivation reset needs another attempt.
 #[derive(Debug, Clone, Copy)]
-pub enum DerivationResetRetry {
+enum DerivationResetRetry {
     /// Reapply the same engine head after a temporary pipeline failure.
     Pipeline(ResetSignal),
     /// Request a fresh head, retaining the original reset reason across attempts.
@@ -146,6 +146,7 @@ where
 
     fn begin_reset(&mut self) -> Result<(), DerivationStateTransitionError> {
         self.derivation_state_machine.update(&DerivationStateUpdate::SignalNeeded)?;
+        self.reset_retry = None;
         self.derivation_origin_tx.send_replace(None);
         self.finalizer.clear();
         self.pending_derived_from = None;
@@ -202,7 +203,6 @@ where
     async fn reset_pipeline(&mut self, reset: ResetSignal) -> Result<(), DerivationError> {
         match self.pipeline.signal(reset.signal()).await {
             Ok(()) => {
-                self.reset_retry = None;
                 // Rewinding can succeed even when replay hits the same missing receipts.
                 if !self.recovering_step {
                     self.finish_reset_recovery();

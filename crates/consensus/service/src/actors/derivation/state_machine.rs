@@ -127,9 +127,9 @@ fn transition(
             DerivationStateUpdate::SignalProcessed => {
                 Ok(DerivationState::AwaitingUpdateAfterSignal)
             }
-            DerivationStateUpdate::L1DataReceived
-            | DerivationStateUpdate::ELSyncCompleted(_)
-            | DerivationStateUpdate::MoreDataNeeded => Ok(DerivationState::AwaitingSignal),
+            DerivationStateUpdate::L1DataReceived | DerivationStateUpdate::MoreDataNeeded => {
+                Ok(DerivationState::AwaitingSignal)
+            }
             _ => Err(DerivationStateTransitionError::InvalidTransition {
                 state: *state,
                 update: update.clone(),
@@ -217,16 +217,16 @@ impl DerivationStateMachine {
         state_update: &DerivationStateUpdate,
     ) -> Result<(), DerivationStateTransitionError> {
         debug!(target: "derivation", state=?self.state, ?state_update, "Executing derivation state update.");
-        self.state = transition(&self.state, state_update)?;
+        let next = transition(&self.state, state_update)?;
 
         // Sync completion can lift the sync gate without validating a pending reset head.
-        if self.state != DerivationState::AwaitingSignal
+        if self.state != DerivationState::AwaitingSignalAndELSync
             && let DerivationStateUpdate::NewAttributesConfirmed(safe_head)
             | DerivationStateUpdate::ELSyncCompleted(safe_head) = state_update
         {
             self.confirmed_safe_head = **safe_head;
         }
-
+        self.state = next;
         Ok(())
     }
 }
@@ -304,7 +304,6 @@ mod tests {
     // AwaitingSignal valid transitions
     #[case(AwaitingSignal, SignalProcessed, AwaitingUpdateAfterSignal)]
     #[case(AwaitingSignal, L1DataReceived, AwaitingSignal)]
-    #[case(AwaitingSignal, ELSyncCompleted(block()), AwaitingSignal)]
     #[case(AwaitingSignal, MoreDataNeeded, AwaitingSignal)]
     // AwaitingUpdateAfterSignal valid transitions
     #[case(AwaitingUpdateAfterSignal, L1DataReceived, Deriving)]
@@ -344,6 +343,7 @@ mod tests {
     #[case(AwaitingSafeHeadConfirmation, MoreDataNeeded)]
     #[case(AwaitingSafeHeadConfirmation, NewAttributesDerived(attrs()))]
     // AwaitingSignal invalid transitions
+    #[case(AwaitingSignal, ELSyncCompleted(block()))]
     #[case(AwaitingSignal, NewAttributesDerived(attrs()))]
     #[case(AwaitingSignal, NewAttributesConfirmed(block()))]
     // AwaitingUpdateAfterSignal invalid transitions

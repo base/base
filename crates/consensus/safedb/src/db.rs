@@ -95,7 +95,7 @@ impl SafeDB {
         (l1_hash, l2_hash, l2_number)
     }
 
-    /// A later inclusion of a lower head rules out the epoch origin as a synthetic
+    /// A later inclusion of the same or a lower head rules out the epoch origin as a synthetic
     /// anchor. Since the table is monotonic, only the next entry needs checking.
     fn can_anchor_at_origin(
         table: &redb::Table<'_, u64, &[u8; 72]>,
@@ -104,7 +104,7 @@ impl SafeDB {
         let mut later = table.range((Excluded(head.l1_origin.number), Unbounded))?;
         let Some((key, value)) = later.next().transpose()? else { return Ok(true) };
         let (_, _, later_l2) = Self::decode_value(value.value());
-        if later_l2 < head.block_info.number {
+        if later_l2 <= head.block_info.number {
             tracing::debug!(
                 l1_origin = head.l1_origin.number,
                 l2_number = head.block_info.number,
@@ -363,11 +363,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn origin_update_preserves_lower_head_at_later_inclusion() {
+    async fn origin_update_preserves_later_inclusion() {
         let dir = tempfile::tempdir().unwrap();
         let db = SafeDB::open(dir.path().join("test.redb")).unwrap();
         let included = l2_block_info(0xAA, 42, 1, 100);
         db.safe_head_updated(included, block_info(2, 110)).await.unwrap();
+        db.safe_head_updated(included, block_info(1, 100)).await.unwrap();
         db.safe_head_updated(l2_block_info(0xBB, 43, 1, 100), block_info(1, 100)).await.unwrap();
 
         assert!(matches!(db.safe_head_at_l1(100).await, Err(SafeDBError::NotFound)));

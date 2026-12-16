@@ -16,9 +16,8 @@ pub trait SafeHeadListener: Send + Sync + std::fmt::Debug {
     /// block is equal to or later than the epoch origin, and is the correct key for answering
     /// "after L1 block N was processed, what was the safe L2 head?"
     ///
-    /// When the inclusion block is unknown, callers may supply the epoch origin. To keep
-    /// safe L2 numbers nondecreasing with L1 height, an origin-keyed update is a successful
-    /// no-op if the next recorded L1 block has a lower safe L2 number.
+    /// When inclusion is unknown, callers may supply the epoch origin. To avoid backdating,
+    /// this is a no-op if the next recorded L1 block has the same or a lower safe L2 number.
     async fn safe_head_updated(
         &self,
         safe_head: L2BlockInfo,

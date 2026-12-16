@@ -25,7 +25,7 @@ impl FakeSafeDBState {
         let key = l1_block.number;
         if key == head.l1_origin.number
             && let Some((_, next)) = self.entries.range((Excluded(key), Unbounded)).next()
-            && next.safe_head.number < head.block_info.number
+            && next.safe_head.number <= head.block_info.number
         {
             return;
         }
@@ -139,6 +139,7 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(db.handle().latest().await.unwrap().safe_head.number, 50);
+        db.safe_head_updated(head, origin).await.unwrap();
         head.block_info.number = 43;
         db.safe_head_reset(head).await.unwrap();
         db.safe_head_updated(head, origin).await.unwrap();
