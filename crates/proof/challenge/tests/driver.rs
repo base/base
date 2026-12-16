@@ -14,8 +14,8 @@ use base_challenger::{
     DriverComponents, GameScanner, OutputValidator,
     test_utils::{
         DEFAULT_L1_HEAD, DEFAULT_TEE_PROVER, MockAggregateVerifier, MockDisputeGameFactory,
-        MockGameState, MockL1, MockL2Provider, MockTxManager, MockZkProofProvider,
-        MockZkProofState, addr, build_test_header_and_account, factory_game, mock_anchor_registry,
+        MockGameState, MockL1, MockL2Provider, MockZkProofProvider, MockZkProofState, addr,
+        build_test_header_and_account, factory_game, mock_anchor_registry,
     },
 };
 use base_proof_contracts::{
@@ -30,7 +30,7 @@ use base_prover_service_protocol::{
     ProofRequestKind, ProofResult as ApiProofResult, ProofStatus, TeeKind, TeeProofResult,
     ZkBackend, ZkProofRequest, ZkVm,
 };
-use base_tx_manager::TxManagerError;
+use base_tx_manager::{TxManagerError, test_utils::MockTxManager};
 use rstest::rstest;
 use tokio_util::sync::CancellationToken;
 

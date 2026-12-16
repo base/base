@@ -57,10 +57,11 @@ impl<'a, T: TxManager> AggregateProofSubmitter<'a, T> {
 #[cfg(test)]
 mod tests {
     use alloy_primitives::{Address, B256, Bytes, U256};
-    use base_tx_manager::TxManagerError;
+    use base_tx_manager::{TxManagerError, test_utils::MockTxManager};
 
     use super::AggregateProofSubmitter;
-    use crate::{ProofSubmissionError, test_utils::MockTxManager};
+    use crate::ProofSubmissionError;
+
     fn proof_bytes() -> Bytes {
         Bytes::from_static(&[0x00, 0xab, 0xcd])
     }

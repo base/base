@@ -81,11 +81,10 @@ hex.workspace = true
 [dev-dependencies]
 hex-literal.workspace = true
 async-trait.workspace = true
-alloy-consensus.workspace = true
 alloy-transport.workspace = true
 tracing-subscriber.workspace = true
-alloy-rpc-types-eth.workspace = true
 metrics-util = { workspace = true, features = ["debugging"] }
+base-tx-manager = { workspace = true, features = ["test-utils"] }
 base-proof-contracts = { workspace = true, features = ["test-utils"] }
 tokio = { workspace = true, features = ["rt", "macros", "test-util"] }
 

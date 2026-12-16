@@ -172,10 +172,9 @@ mod tests {
     use alloy_primitives::Address;
     use base_proof_contracts::l1_origin_too_old_selector;
     use base_proof_submission::KnownRevert;
-    use base_tx_manager::TxManagerError;
+    use base_tx_manager::{TxManagerError, test_utils::MockTxManager};
 
     use super::*;
-    use crate::test_utils::MockTxManager;
 
     #[tokio::test]
     async fn submit_dispute_success_returns_tx_hash() {

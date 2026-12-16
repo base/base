@@ -297,7 +297,7 @@ mod tests {
 
         let registry = MockRegistry::default();
         for signer in [addr1, addr2] {
-            registry.validity.lock().unwrap().set(signer, Ok(true));
+            registry.set_signer_validity(signer, Ok(true));
         }
 
         let checker = Arc::new(

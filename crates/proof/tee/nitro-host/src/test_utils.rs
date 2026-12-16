@@ -28,15 +28,9 @@ impl<T: Default> Default for RegistryReplies<T> {
 }
 
 impl<T: Copy> RegistryReplies<T> {
-    /// Replace all replies, including any previous signer overrides.
-    pub fn reset(&mut self, reply: Result<T, &'static str>) {
+    fn reset(&mut self, reply: Result<T, &'static str>) {
         self.default = reply;
         self.overrides.clear();
-    }
-
-    /// Set a single signer's response.
-    pub fn set(&mut self, signer: Address, reply: Result<T, &'static str>) {
-        self.overrides.insert(signer, reply);
     }
 
     fn get(&self, signer: Address) -> Result<T, base_proof_contracts::ContractError> {
@@ -51,24 +45,52 @@ impl<T: Copy> RegistryReplies<T> {
 /// In-memory mock of [`TEEProverRegistryClient`] for unit tests.
 #[derive(Debug, Clone, Default)]
 pub struct MockRegistry {
-    /// Responses for signer validity checks.
-    pub validity: Arc<Mutex<RegistryReplies<bool>>>,
-    /// Responses for registered image hash checks.
-    pub image_hash: Arc<Mutex<RegistryReplies<B256>>>,
+    validity: Arc<Mutex<RegistryReplies<bool>>>,
+    image_hash: Arc<Mutex<RegistryReplies<B256>>>,
+    image_hash_calls: Arc<Mutex<Vec<Address>>>,
     /// Number of times `is_valid_signer` has been called.
     pub call_count: Arc<AtomicUsize>,
     /// Whether image hash reads wait forever.
     pub image_hash_should_stall: Arc<AtomicBool>,
-    /// Signers queried for their image hash, in call order.
-    pub image_hash_calls: Arc<Mutex<Vec<Address>>>,
 }
 
 impl MockRegistry {
+    /// Error returned by a failing signer validity read.
+    pub const RPC_ERROR: &'static str = "mock RPC failure";
+
+    /// Error returned by a failing image hash read.
+    pub const IMAGE_HASH_RPC_ERROR: &'static str = "mock image hash RPC failure";
+
     /// Creates a new mock with the given initial validity and zero call count.
     pub fn new(valid: bool) -> Self {
         let registry = Self::default();
-        registry.validity.lock().unwrap().reset(Ok(valid));
+        registry.set_validity(Ok(valid));
         registry
+    }
+
+    /// Answer every validity check with `reply`, clearing per-signer overrides.
+    pub fn set_validity(&self, reply: Result<bool, &'static str>) {
+        self.validity.lock().unwrap().reset(reply);
+    }
+
+    /// Answer validity checks for `signer` with `reply`.
+    pub fn set_signer_validity(&self, signer: Address, reply: Result<bool, &'static str>) {
+        self.validity.lock().unwrap().overrides.insert(signer, reply);
+    }
+
+    /// Answer every image hash read with `reply`, clearing per-signer overrides.
+    pub fn set_image_hash(&self, reply: Result<B256, &'static str>) {
+        self.image_hash.lock().unwrap().reset(reply);
+    }
+
+    /// Answer image hash reads for `signer` with `reply`.
+    pub fn set_signer_image_hash(&self, signer: Address, reply: Result<B256, &'static str>) {
+        self.image_hash.lock().unwrap().overrides.insert(signer, reply);
+    }
+
+    /// Signers queried for their image hash, in call order.
+    pub fn image_hash_calls(&self) -> Vec<Address> {
+        self.image_hash_calls.lock().unwrap().clone()
     }
 }
 

@@ -480,6 +480,7 @@ mod tests {
     };
 
     use alloy_primitives::B256;
+    use base_tx_manager::test_utils::MockTxManager;
     use futures::stream::BoxStream;
     #[cfg(feature = "metrics")]
     use metrics_util::{
@@ -489,8 +490,8 @@ mod tests {
 
     use super::*;
     use crate::test_utils::{
-        MockAggregateVerifier, MockDisputeGameFactory, MockL2Provider, MockTxManager,
-        TEST_DISCOVERY_INTERVAL, addr, build_test_header_and_account, factory_game, mock_state,
+        MockAggregateVerifier, MockDisputeGameFactory, MockL2Provider, TEST_DISCOVERY_INTERVAL,
+        addr, build_test_header_and_account, factory_game, mock_state,
     };
 
     struct FixedClock {

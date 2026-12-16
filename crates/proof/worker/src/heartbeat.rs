@@ -361,7 +361,7 @@ mod tests {
     use super::*;
     use crate::{
         ProofSubmitter,
-        test_utils::{MockWorkerClient, Reply},
+        test_utils::{HeartbeatReply, MockWorkerClient},
     };
 
     /// Production-scale heartbeat interval for tests of pacing around the lease deadline.
@@ -448,8 +448,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn generation_aborts_without_heartbeat_when_lease_already_expired() {
-        let client = MockWorkerClient::for_job(MockWorkerClient::compressed_job())
-            .with_heartbeats([], Reply::Hang);
+        let client = MockWorkerClient::compressed().with_repeated_heartbeat(HeartbeatReply::Hang);
         let lease = ClaimLease::new(Some(Utc::now() - chrono::Duration::seconds(1)));
 
         let error = WorkerHeartbeat::until_failure(
@@ -466,8 +465,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn aborts_when_heartbeat_exceeds_remaining_lease() {
-        let client = MockWorkerClient::for_job(MockWorkerClient::compressed_job())
-            .with_heartbeats([], Reply::Hang);
+        let client = MockWorkerClient::compressed().with_repeated_heartbeat(HeartbeatReply::Hang);
         let config =
             WorkerHeartbeatConfig::with_max_consecutive_failures(Duration::from_secs(1), 2, 100);
 
@@ -502,8 +500,8 @@ mod tests {
         // Enough heartbeats to see every gap under the interval and two at the interval.
         const HEARTBEATS: usize = MAX_GAPS_SHORTER_THAN_INTERVAL + 3;
 
-        let client = MockWorkerClient::for_job(MockWorkerClient::compressed_job())
-            .with_heartbeats([], Reply::FailRetryably);
+        let client =
+            MockWorkerClient::compressed().with_repeated_heartbeat(HeartbeatReply::FailRetryably);
         let heartbeats = spawn_delivery_heartbeats(&client, lease_expiring_in(INTERVAL));
 
         timeout(INTERVAL * 10, client.wait_for_heartbeats(HEARTBEATS))
@@ -520,10 +518,9 @@ mod tests {
         const HEARTBEAT_FAILURES: usize = MAX_GAPS_SHORTER_THAN_INTERVAL + 2;
 
         let renewed_expiry = Utc::now() + chrono::Duration::seconds(120);
-        let client = MockWorkerClient::for_job(MockWorkerClient::compressed_job()).with_heartbeats(
-            std::iter::repeat_n(Reply::FailRetryably, HEARTBEAT_FAILURES),
-            Reply::Renew(Some(renewed_expiry)),
-        );
+        let client = MockWorkerClient::compressed()
+            .with_heartbeats(std::iter::repeat_n(HeartbeatReply::FailRetryably, HEARTBEAT_FAILURES))
+            .with_repeated_heartbeat(HeartbeatReply::Renew(Some(renewed_expiry)));
         let lease = lease_expiring_in(INTERVAL);
         let heartbeats = spawn_delivery_heartbeats(&client, lease.clone());
 
@@ -542,10 +539,9 @@ mod tests {
     async fn delivery_heartbeat_attempt_is_abandoned_after_one_interval() {
         // A renewal leaves far more than one interval of lease when the next attempt hangs.
         let renewed_expiry = Utc::now() + chrono::Duration::seconds(300);
-        let client = MockWorkerClient::for_job(MockWorkerClient::compressed_job()).with_heartbeats(
-            [Reply::Renew(Some(renewed_expiry)), Reply::Hang],
-            Reply::FailRetryably,
-        );
+        let client = MockWorkerClient::compressed()
+            .with_heartbeats([HeartbeatReply::Renew(Some(renewed_expiry)), HeartbeatReply::Hang])
+            .with_repeated_heartbeat(HeartbeatReply::FailRetryably);
         let heartbeats = spawn_delivery_heartbeats(&client, ClaimLease::default());
 
         timeout(INTERVAL * 10, client.wait_for_heartbeats(3))
@@ -562,8 +558,8 @@ mod tests {
     async fn delivery_heartbeats_with_expired_lease_pace_at_interval() {
         const HEARTBEATS: usize = 3;
 
-        let client = MockWorkerClient::for_job(MockWorkerClient::compressed_job())
-            .with_heartbeats([], Reply::FailRetryably);
+        let client =
+            MockWorkerClient::compressed().with_repeated_heartbeat(HeartbeatReply::FailRetryably);
         let started = Instant::now();
         let heartbeats = spawn_delivery_heartbeats(
             &client,
@@ -587,8 +583,8 @@ mod tests {
         const SHORT_INTERVAL: Duration = Duration::from_secs(1);
         const BUDGET: Duration = Duration::from_secs(5);
 
-        let client = MockWorkerClient::for_job(MockWorkerClient::compressed_job())
-            .with_heartbeats([], Reply::Renew(None));
+        let client =
+            MockWorkerClient::compressed().with_repeated_heartbeat(HeartbeatReply::Renew(None));
 
         let stop = timeout(
             BUDGET * 2,

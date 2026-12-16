@@ -498,7 +498,7 @@ mod tests {
     use tokio::time::timeout;
 
     use super::*;
-    use crate::test_utils::MockWorkerClient;
+    use crate::test_utils::MockDiscoveryClient;
 
     #[derive(Debug, Default)]
     struct MockGenerator {
@@ -612,7 +612,7 @@ mod tests {
 
     #[tokio::test]
     async fn claim_once_returns_empty_when_no_job_is_available() {
-        let client = MockWorkerClient::discovery(None, vec![]);
+        let client = MockDiscoveryClient::new(None, vec![]);
         let generator = Arc::new(MockGenerator { can_claim: true, ..Default::default() });
         let discovery = JobDiscovery::new(
             client.clone(),
@@ -631,7 +631,7 @@ mod tests {
 
     #[tokio::test]
     async fn claim_once_skips_claim_when_generator_is_not_ready() {
-        let client = MockWorkerClient::discovery(Some(compressed_job()), vec![]);
+        let client = MockDiscoveryClient::new(Some(compressed_job()), vec![]);
         let discovery = JobDiscovery::new(
             client.clone(),
             Arc::new(MockGenerator::default()),
@@ -646,7 +646,7 @@ mod tests {
 
     #[tokio::test]
     async fn claim_once_returns_empty_when_generator_permits_are_closed() {
-        let client = MockWorkerClient::discovery(Some(compressed_job()), vec![]);
+        let client = MockDiscoveryClient::new(Some(compressed_job()), vec![]);
         let discovery = JobDiscovery::new(
             client.clone(),
             Arc::new(MockGenerator { can_claim: true, ..Default::default() }),
@@ -662,7 +662,7 @@ mod tests {
 
     #[tokio::test]
     async fn claim_once_spawns_generator_task_when_job_is_available() {
-        let client = MockWorkerClient::discovery(Some(compressed_job()), vec![]);
+        let client = MockDiscoveryClient::new(Some(compressed_job()), vec![]);
         let generator = Arc::new(MockGenerator { can_claim: true, ..Default::default() });
         let generated = Arc::clone(&generator.generated);
         let discovery = JobDiscovery::new(
@@ -685,7 +685,7 @@ mod tests {
 
     #[tokio::test]
     async fn claim_once_rotates_zk_claim_order() {
-        let client = MockWorkerClient::discovery(Some(snark_job()), vec![]);
+        let client = MockDiscoveryClient::new(Some(snark_job()), vec![]);
         let generator = Arc::new(MockGenerator { can_claim: true, ..Default::default() });
         let generated = Arc::clone(&generator.generated);
         let discovery = JobDiscovery::new(
@@ -712,7 +712,7 @@ mod tests {
 
     #[tokio::test]
     async fn claim_once_returns_error_after_claim_failure_without_trying_next_type() {
-        let client = MockWorkerClient::discovery(Some(snark_job()), vec![ProofType::Compressed]);
+        let client = MockDiscoveryClient::new(Some(snark_job()), vec![ProofType::Compressed]);
         let generator = Arc::new(MockGenerator { can_claim: true, ..Default::default() });
         let generated = Arc::clone(&generator.generated);
         let discovery = JobDiscovery::new(

@@ -206,8 +206,7 @@ mod tests {
     use std::sync::Arc;
 
     use alloy_primitives::{Address, U256};
-    use base_proof_submission::test_utils::MockTxManager;
-    use base_tx_manager::{SendResponse, TxManagerError};
+    use base_tx_manager::{SendResponse, TxManagerError, test_utils::MockTxManager};
 
     use super::*;
     use crate::test_utils::{MockDisputeGameFactory, test_proposal};

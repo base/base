@@ -457,7 +457,7 @@ mod tests {
     use base_proof_tee_nitro_enclave::{EnclaveClient, Server as EnclaveServer};
     use base_proof_worker::{
         ProofSubmitter,
-        test_utils::{MockWorkerClient, Reply},
+        test_utils::{HeartbeatReply, MockWorkerClient},
     };
     use base_prover_service_protocol::{ProofJobStatus, ProofRequest, TeeKind, TeeProofRequest};
     use chrono::Utc;
@@ -642,7 +642,7 @@ mod tests {
 
     #[tokio::test]
     async fn ready_to_claim_is_false_when_registration_has_no_valid_signer() {
-        let client = MockWorkerClient::for_job(claimed_tee_job());
+        let client = MockWorkerClient::new(claimed_tee_job());
         let generator = ProofGenerator::new(
             Arc::new(test_pool_with_registry(MockRegistry::new(false))),
             ProofSubmitter::new(client),
@@ -654,8 +654,8 @@ mod tests {
 
     #[tokio::test]
     async fn heartbeat_failure_wins_after_generation_poll_blocks_runtime_thread() {
-        let client =
-            MockWorkerClient::for_job(claimed_tee_job()).with_heartbeats([], Reply::Rejected);
+        let client = MockWorkerClient::new(claimed_tee_job())
+            .with_repeated_heartbeat(HeartbeatReply::Rejected);
         let generator = generator_with_heartbeat_interval(client.clone(), Duration::from_millis(5));
         let request = claimed_tee_request();
 
@@ -678,7 +678,7 @@ mod tests {
 
     #[tokio::test]
     async fn heartbeat_stops_when_generation_future_is_aborted() {
-        let client = MockWorkerClient::for_job(claimed_tee_job());
+        let client = MockWorkerClient::new(claimed_tee_job());
         let generator = generator_with_heartbeat_interval(client.clone(), Duration::from_millis(5));
         let request = claimed_tee_request();
 
@@ -706,8 +706,8 @@ mod tests {
         const RENEWED_LEASE_SECONDS: i64 = 60;
 
         let renewed_expiry = Utc::now() + chrono::Duration::seconds(RENEWED_LEASE_SECONDS);
-        let client = MockWorkerClient::for_job(claimed_tee_job())
-            .with_heartbeats([], Reply::Renew(Some(renewed_expiry)));
+        let client = MockWorkerClient::new(claimed_tee_job())
+            .with_repeated_heartbeat(HeartbeatReply::Renew(Some(renewed_expiry)));
         let generator = generator_with_heartbeat_interval(client.clone(), Duration::from_millis(5));
         let request = claimed_tee_request();
         let lease = ClaimLease::new(request.lock_expires_at);
@@ -726,7 +726,7 @@ mod tests {
 
     #[tokio::test]
     async fn short_generation_failure_does_not_heartbeat() {
-        let client = MockWorkerClient::for_job(claimed_tee_job());
+        let client = MockWorkerClient::new(claimed_tee_job());
         let generator =
             generator_with_heartbeat_interval(client.clone(), Duration::from_millis(50));
         let request = claimed_tee_request();
@@ -746,8 +746,8 @@ mod tests {
 
     #[tokio::test]
     async fn heartbeat_failure_waits_for_in_flight_generation() {
-        let client =
-            MockWorkerClient::for_job(claimed_tee_job()).with_heartbeats([], Reply::Rejected);
+        let client = MockWorkerClient::new(claimed_tee_job())
+            .with_repeated_heartbeat(HeartbeatReply::Rejected);
         let generator = generator_with_heartbeat_interval(client.clone(), Duration::from_millis(5));
         let request = claimed_tee_request();
         let mut generation_finished = false;
@@ -771,7 +771,7 @@ mod tests {
 
     #[tokio::test]
     async fn generate_failure_does_not_spawn_submitter() {
-        let client = MockWorkerClient::for_job(claimed_tee_job());
+        let client = MockWorkerClient::new(claimed_tee_job());
         let generator =
             generator_with_heartbeat(client.clone(), ProofGeneratorHeartbeatConfig::default());
 
@@ -789,7 +789,7 @@ mod tests {
 
     #[tokio::test]
     async fn abandon_failure_preserves_generation_error() {
-        let client = MockWorkerClient::for_job(claimed_tee_job()).with_abandon_failure();
+        let client = MockWorkerClient::new(claimed_tee_job()).with_abandon_failure();
         let generator =
             generator_with_heartbeat(client.clone(), ProofGeneratorHeartbeatConfig::default());
 
@@ -802,7 +802,7 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_stops_generation_and_abandons_claim() {
-        let client = MockWorkerClient::for_job(claimed_tee_job());
+        let client = MockWorkerClient::new(claimed_tee_job());
         let generator =
             generator_with_heartbeat(client.clone(), ProofGeneratorHeartbeatConfig::default());
 

@@ -1,5 +1,4 @@
-//! Test utilities: mock stubs for contract clients, ZK proof provider, tx manager, and scanner
-//! tests.
+//! Test utilities: mock stubs for contract clients, ZK proof provider, and scanner tests.
 
 use std::{
     collections::HashMap,
@@ -21,7 +20,6 @@ use base_proof_contracts::{
     GameStatus,
 };
 use base_proof_rpc::{BaseHeader, L1Provider, L2Provider, RpcError, RpcResult};
-pub use base_proof_submission::test_utils::MockTxManager;
 use base_prover_service_client::{ProofRequesterProvider, ProverServiceClientError};
 use base_prover_service_protocol::{
     DeleteProofRequest, GetProofRequest, GetProofResponse, ProofResult as ApiProofResult,

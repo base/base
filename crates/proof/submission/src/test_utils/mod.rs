@@ -1,7 +1,4 @@
-//! Shared transaction and proof receipt fixtures.
-
-mod mock_tx;
-pub use mock_tx::MockTxManager;
+//! Shared proof receipt fixtures.
 
 #[cfg(feature = "snark-receipt")]
 mod snark;

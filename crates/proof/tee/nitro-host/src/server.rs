@@ -317,7 +317,7 @@ mod tests {
             RegistrationChecker::new(vec![Arc::clone(&enclave_client)], registry.clone()).unwrap(),
         );
         assert!(checker.check_health().await.unwrap());
-        registry.validity.lock().unwrap().reset(Err("mock RPC failure"));
+        registry.set_validity(Err(MockRegistry::RPC_ERROR));
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         drop(listener);
@@ -344,7 +344,7 @@ mod tests {
     async fn registrar_rpc_server_healthz_accepts_pending_image() {
         let pending = alloy_primitives::B256::repeat_byte(1);
         let registry = MockRegistry::new(false);
-        registry.image_hash.lock().unwrap().reset(Ok(pending));
+        registry.set_image_hash(Ok(pending));
         let server = Arc::new(EnclaveServer::new_local().unwrap());
         let enclave_client = Arc::new(EnclaveClient::in_process(server));
         let checker = Arc::new(

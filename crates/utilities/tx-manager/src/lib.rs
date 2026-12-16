@@ -46,3 +46,6 @@ mod blob;
 #[cfg(feature = "kzg")]
 pub use blob::BlobTxBuilder;
 pub use blob::MAX_BLOBS_PER_TX;
+
+#[cfg(any(test, feature = "test-utils"))]
+pub mod test_utils;
