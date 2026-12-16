@@ -1,0 +1,458 @@
+//! Differential parity harness for enshrined Base transaction (type `0x79`) execution.
+//!
+//! Runs the same signed Base transaction through the `base-common-evm2` [`TxBaseHandler`] and the
+//! revm-based `base-common-evm` reference ([`TxBaseExecutor`]), asserting the two engines agree on
+//! whether it is accepted, its success, gas used, metered gas, output, and logs, and the post-state
+//! (balance, nonce, code hash, and every slot the reference wrote) of each account either engine
+//! could touch: the actors, the coinbase, the fee vaults, and everything in the reference's state.
+//!
+//! Every case runs as an included transaction with fee charging on and off, and as an `eth_call`
+//! and `eth_estimateGas` simulation.
+//!
+//! [`TxBaseHandler`]: base_common_evm2::TxBaseHandler
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use alloy_consensus::transaction::Recovered;
+use alloy_eips::Encodable2718;
+use alloy_primitives::{Address, B256, Bytes, Log, U256, address, keccak256};
+use base_common_consensus::{
+    AccountChange, BaseTxEnvelope as ConsensusEnvelope, Call, Delegation, Predeploys, TxBase,
+    TxBaseConstants, TxBaseSigned,
+};
+use base_common_evm::{
+    BaseSpecId as RevmBaseSpecId, BaseTransaction, Builder, DefaultBase, MeteredGas,
+    TxBaseExecutionMode, TxBaseExecutor, TxBaseTransactionParts,
+};
+use base_common_evm2::{
+    BaseEvmTypes, BaseSpecId, BaseTxEnvelope, L1Block, TxBaseSimulation, TxBaseSimulationMode,
+};
+use base_common_genesis::BaseUpgrade;
+use evm2::{
+    Evm, EvmFeatures, ExecutionConfig, Precompiles, Version, bytecode::Bytecode as Evm2Bytecode,
+    env::BlockEnv, evm::InMemoryDB,
+};
+use k256::ecdsa::SigningKey;
+use revm::{
+    context::{BlockEnv as RevmBlockEnv, CfgEnv, Context, TxEnv},
+    context_interface::ContextTr,
+    database::InMemoryDB as RevmDb,
+    inspector::NoOpInspector,
+    state::{AccountInfo as RevmAccountInfo, Bytecode as RevmBytecode, EvmState},
+};
+
+const UPGRADE: BaseUpgrade = BaseUpgrade::Everest;
+const CHAIN_ID: u64 = 8453;
+const NOW: u64 = 1_000;
+const BASE_FEE: u64 = 1_000_000_000;
+const COINBASE: Address = address!("0x00000000000000000000000000000000000000bb");
+const STOP: Address = address!("0x00000000000000000000000000000000000000c1");
+const REVERT: Address = address!("0x00000000000000000000000000000000000000c2");
+const INVALID: Address = address!("0x00000000000000000000000000000000000000c3");
+/// Stores its first calldata word in slot 0.
+const STORE: Address = address!("0x00000000000000000000000000000000000000c4");
+/// Emits a log, so a delegated sender's call shows it ran the delegate's code.
+const LOGGER: Address = address!("0x00000000000000000000000000000000000000c5");
+
+const fn contracts() -> [(Address, Bytes); 5] {
+    [
+        (STOP, Bytes::from_static(&[0x00])),
+        (REVERT, Bytes::from_static(&[0x60, 0x00, 0x60, 0x00, 0xfd])),
+        (INVALID, Bytes::from_static(&[0xfe])),
+        // PUSH1 0 CALLDATALOAD PUSH1 0 SSTORE STOP
+        (STORE, Bytes::from_static(&[0x60, 0x00, 0x35, 0x60, 0x00, 0x55, 0x00])),
+        // PUSH1 0 PUSH1 0 LOG0 STOP
+        (LOGGER, Bytes::from_static(&[0x60, 0x00, 0x60, 0x00, 0xa0, 0x00])),
+    ]
+}
+
+/// Nonzero L1 data-fee and operator-fee parameters, read from the `L1Block` predeploy by both
+/// engines.
+fn l1_block_storage() -> [(U256, U256); 4] {
+    let mut scalars = [0u8; 32];
+    scalars[L1Block::BASE_FEE_SCALAR_OFFSET..][..4].copy_from_slice(&1_000u32.to_be_bytes());
+    scalars[L1Block::BLOB_BASE_FEE_SCALAR_OFFSET..][..4].copy_from_slice(&500u32.to_be_bytes());
+    let mut operator = [0u8; 32];
+    operator[L1Block::OPERATOR_FEE_SCALAR_OFFSET..][..4].copy_from_slice(&2_000u32.to_be_bytes());
+    [
+        (L1Block::L1_BASE_FEE_SLOT, U256::from(1_000_000_000u64)),
+        (L1Block::ECOTONE_L1_FEE_SCALARS_SLOT, U256::from_be_bytes(scalars)),
+        (L1Block::ECOTONE_L1_BLOB_BASE_FEE_SLOT, U256::from(10)),
+        (L1Block::OPERATOR_FEE_SCALARS_SLOT, U256::from_be_bytes(operator)),
+    ]
+}
+
+fn signing_key(byte: u8) -> SigningKey {
+    SigningKey::from_slice(&[byte; 32]).unwrap()
+}
+
+fn eoa_address(key: &SigningKey) -> Address {
+    let point = key.verifying_key().to_encoded_point(false);
+    Address::from_slice(&keccak256(&point.as_bytes()[1..])[12..])
+}
+
+/// 65-byte `r || s || v` signature over `hash`.
+fn eoa_sig(key: &SigningKey, hash: B256) -> Bytes {
+    let (signature, recid) = key.sign_prehash_recoverable(hash.as_slice()).unwrap();
+    let mut out = signature.to_bytes().to_vec();
+    out.push(recid.to_byte() + 27);
+    Bytes::from(out)
+}
+
+const fn call(to: Address) -> Call {
+    Call { to, value: U256::ZERO, data: Bytes::new() }
+}
+
+fn store(word: u8) -> Call {
+    Call { data: Bytes::from(U256::from(word).to_be_bytes_vec()), ..call(STORE) }
+}
+
+/// A Base transaction case: its body, and whether a separate payer sponsors it.
+#[derive(Debug, Clone)]
+struct Case {
+    name: &'static str,
+    tx: TxBase,
+    sponsored: bool,
+}
+
+impl Case {
+    fn new(name: &'static str, calls: Vec<Vec<Call>>) -> Self {
+        let tx = TxBase {
+            chain_id: CHAIN_ID,
+            max_priority_fee_per_gas: 1_000_000_000,
+            max_fee_per_gas: 5_000_000_000,
+            gas_limit: 1_000_000,
+            calls,
+            ..Default::default()
+        };
+        Self { name, tx, sponsored: false }
+    }
+
+    const fn sponsored(mut self) -> Self {
+        self.sponsored = true;
+        self
+    }
+
+    fn sender_key() -> SigningKey {
+        signing_key(0x78)
+    }
+
+    fn payer_key() -> SigningKey {
+        signing_key(0x79)
+    }
+
+    /// The signed transaction and its actors: `(signed, sender, payer)`.
+    fn signed(&self) -> (TxBaseSigned, Address, Address) {
+        let sender = eoa_address(&Self::sender_key());
+        let mut tx = self.tx.clone();
+        let payer = if self.sponsored { eoa_address(&Self::payer_key()) } else { sender };
+        if self.sponsored {
+            // An open payer authorizes with a plain EOA signature, recovered to `payer`.
+            tx.payer = Some(TxBaseConstants::OPEN_PAYER);
+        }
+        let sender_auth = eoa_sig(&Self::sender_key(), tx.sender_signature_hash());
+        let payer_auth = if self.sponsored {
+            eoa_sig(&Self::payer_key(), tx.payer_signature_hash(sender))
+        } else {
+            Bytes::new()
+        };
+        (TxBaseSigned::new(tx, sender_auth, payer_auth), sender, payer)
+    }
+}
+
+/// How the transaction is executed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// Included, with fee charging on or off (`eth_call` of a signed transaction).
+    Verified { fee_charge: bool },
+    /// A read-only `eth_call` simulation.
+    Call,
+    /// A read-only `eth_estimateGas` simulation.
+    Estimate,
+}
+
+impl Mode {
+    const ALL: [Self; 4] = [
+        Self::Verified { fee_charge: true },
+        Self::Verified { fee_charge: false },
+        Self::Call,
+        Self::Estimate,
+    ];
+
+    const fn fee_charge(self) -> bool {
+        matches!(self, Self::Verified { fee_charge: true })
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct AccountState {
+    balance: U256,
+    nonce: u64,
+    code_hash: B256,
+    storage: BTreeMap<U256, U256>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Outcome {
+    success: bool,
+    gas_used: u64,
+    metered_gas_used: Option<u64>,
+    output: Bytes,
+    logs: Vec<Log>,
+    accounts: BTreeMap<Address, AccountState>,
+}
+
+/// The accounts and slots compared after the transaction.
+type Watched = BTreeMap<Address, BTreeSet<U256>>;
+
+/// Normalizes an empty/zero code hash to the canonical empty-code keccak.
+fn norm_code_hash(hash: B256) -> B256 {
+    if hash == B256::ZERO { keccak256([]) } else { hash }
+}
+
+/// The pre-state both engines start from: the funded payer (the sender when self-paid), the
+/// contracts, and the `L1Block` fee parameters.
+fn funded(payer: Address) -> (Address, U256) {
+    (payer, U256::from(10u128.pow(18)))
+}
+
+fn encoded(signed: &TxBaseSigned) -> Bytes {
+    ConsensusEnvelope::Base(signed.clone()).encoded_2718().into()
+}
+
+/// Runs `case` in `mode` through the revm reference, returning its outcome and the accounts and
+/// slots its state touched.
+fn run_revm(case: &Case, mode: Mode, watched: &mut Watched) -> Option<Outcome> {
+    let (signed, sender, payer) = case.signed();
+    let mut db = RevmDb::default();
+    let (funded_address, funding) = funded(payer);
+    db.insert_account_info(
+        funded_address,
+        RevmAccountInfo { balance: funding, ..Default::default() },
+    );
+    for (address, code) in contracts() {
+        db.insert_account_info(
+            address,
+            RevmAccountInfo::default().with_code(RevmBytecode::new_legacy(code)),
+        );
+    }
+    for (slot, value) in l1_block_storage() {
+        db.insert_account_storage(Predeploys::L1_BLOCK_INFO, slot, value).unwrap();
+    }
+    let mut cfg = CfgEnv::new_with_spec(RevmBaseSpecId::new(UPGRADE)).with_chain_id(CHAIN_ID);
+    cfg.disable_fee_charge = !mode.fee_charge();
+    let mut evm = Context::base()
+        .with_db(db)
+        .with_cfg(cfg)
+        .with_block(RevmBlockEnv {
+            number: U256::from(1),
+            timestamp: U256::from(NOW),
+            basefee: BASE_FEE,
+            beneficiary: COINBASE,
+            ..Default::default()
+        })
+        .build_base()
+        .with_inspector(NoOpInspector);
+
+    let inner = signed.tx();
+    let mut parts = TxBaseTransactionParts::new(signed.clone());
+    parts.mode = match mode {
+        Mode::Verified { .. } => TxBaseExecutionMode::Verified,
+        Mode::Call => TxBaseExecutionMode::Call,
+        Mode::Estimate => TxBaseExecutionMode::Simulate,
+    };
+    evm.ctx_mut().tx = BaseTransaction {
+        base: TxEnv {
+            caller: sender,
+            gas_limit: inner.gas_limit,
+            gas_price: inner.max_fee_per_gas,
+            gas_priority_fee: Some(inner.max_priority_fee_per_gas),
+            chain_id: Some(inner.chain_id),
+            nonce: inner.nonce_sequence,
+            ..Default::default()
+        },
+        enveloped_tx: Some(encoded(&signed)),
+        enveloped_tx_fastlz_size: None,
+        deposit: Default::default(),
+        base_tx: Some(parts),
+    };
+    let (result, state) = if matches!(mode, Mode::Verified { .. }) {
+        let result = TxBaseExecutor::execute(&mut evm);
+        (result, evm.ctx_mut().journal_mut().finalize())
+    } else {
+        (TxBaseExecutor::simulate(&mut evm), EvmState::default())
+    };
+    let metered_gas_used = MeteredGas::take().map(|metered| metered.gas_used);
+    let result = result.map_err(|e| eprintln!("revm {}: {e:?}", case.name)).ok()?;
+
+    for (address, account) in &state {
+        watched.entry(*address).or_default().extend(account.storage.keys().copied());
+    }
+    let seeded = |address: Address| {
+        let mut info = AccountState { code_hash: keccak256([]), ..Default::default() };
+        if address == funded_address {
+            info.balance = funding;
+        }
+        if let Some((_, code)) = contracts().into_iter().find(|(a, _)| *a == address) {
+            info.code_hash = keccak256(&code);
+        }
+        info
+    };
+    let accounts = watched
+        .iter()
+        .map(|(address, slots)| {
+            let mut info = seeded(*address);
+            if let Some(account) = state.get(address) {
+                info.balance = account.info.balance;
+                info.nonce = account.info.nonce;
+                info.code_hash = norm_code_hash(account.info.code_hash);
+            }
+            for slot in slots {
+                let seed = l1_block_storage()
+                    .into_iter()
+                    .find(|(s, _)| *address == Predeploys::L1_BLOCK_INFO && s == slot)
+                    .map(|(_, value)| value)
+                    .unwrap_or_default();
+                let value = state
+                    .get(address)
+                    .and_then(|account| account.storage.get(slot))
+                    .map_or(seed, |value| value.present_value());
+                info.storage.insert(*slot, value);
+            }
+            (*address, info)
+        })
+        .collect();
+
+    Some(Outcome {
+        success: result.is_success(),
+        gas_used: result.tx_gas_used(),
+        metered_gas_used,
+        output: result.output().cloned().unwrap_or_default(),
+        logs: result.logs().to_vec(),
+        accounts,
+    })
+}
+
+/// Runs `case` in `mode` through evm2, reading back the `watched` accounts and slots.
+fn run_evm2(case: &Case, mode: Mode, watched: &Watched) -> Option<Outcome> {
+    let (signed, sender, payer) = case.signed();
+    let mut db = InMemoryDB::default();
+    let (funded_address, funding) = funded(payer);
+    db.insert_account_info(
+        &funded_address,
+        evm2::AccountInfo { balance: funding, ..Default::default() },
+    );
+    for (address, code) in contracts() {
+        let code = Some(Evm2Bytecode::new_legacy(code));
+        db.insert_account_info(&address, evm2::AccountInfo { code, ..Default::default() });
+    }
+    for (slot, value) in l1_block_storage() {
+        db.insert_account_storage(&Predeploys::L1_BLOCK_INFO, &slot, &value);
+    }
+    let spec = BaseSpecId::new(UPGRADE);
+    let mut version = Version::new(spec.into());
+    version.chain_id = CHAIN_ID;
+    version.features.set(EvmFeatures::FEE_CHARGE, mode.fee_charge());
+    let block = BlockEnv::<BaseEvmTypes> {
+        number: U256::from(1),
+        timestamp: U256::from(NOW),
+        basefee: U256::from(BASE_FEE),
+        beneficiary: COINBASE,
+        ..Default::default()
+    };
+    let mut evm = Evm::new_with_execution_config(
+        ExecutionConfig::for_spec_and_version(spec, version),
+        spec,
+        block,
+        BaseEvmTypes::tx_registry(spec),
+        db,
+        Precompiles::base(spec.into()),
+    );
+
+    let simulation = |mode| TxBaseSimulation { mode, unsigned_open_payer: None };
+    let envelope = match mode {
+        Mode::Verified { .. } => BaseTxEnvelope::base_tx(signed.clone(), encoded(&signed)),
+        Mode::Call => BaseTxEnvelope::base_tx_simulation(
+            signed.clone(),
+            encoded(&signed),
+            simulation(TxBaseSimulationMode::Call),
+        ),
+        Mode::Estimate => BaseTxEnvelope::base_tx_simulation(
+            signed.clone(),
+            encoded(&signed),
+            simulation(TxBaseSimulationMode::Estimate),
+        ),
+    };
+    let result = evm.transact(&Recovered::new_unchecked(envelope, sender)).ok()?.commit();
+
+    let accounts = watched
+        .iter()
+        .map(|(address, slots)| {
+            let info = evm.state_mut().account_info_untracked(address).unwrap().unwrap_or_default();
+            let storage = slots
+                .iter()
+                .map(|slot| (*slot, evm.state_mut().storage_slot_untracked(address, slot).unwrap()))
+                .collect();
+            let state = AccountState {
+                balance: info.balance,
+                nonce: info.nonce,
+                code_hash: norm_code_hash(info.code_hash),
+                storage,
+            };
+            (*address, state)
+        })
+        .collect();
+
+    Some(Outcome {
+        success: result.status,
+        gas_used: result.tx_gas_used(),
+        metered_gas_used: result.ext.metered_gas_used,
+        output: result.output,
+        logs: result.logs,
+        accounts,
+    })
+}
+
+#[test]
+fn base_tx_execution_matches_revm() {
+    let sender = eoa_address(&Case::sender_key());
+    let mut two_d_nonce = Case::new("2D nonce", vec![vec![call(STOP)]]);
+    two_d_nonce.tx.nonce_key = U256::from(7);
+    let mut delegation = Case::new("EIP-7702 delegation", vec![vec![call(sender)]]);
+    delegation.tx.account_changes = vec![AccountChange::Delegation(Delegation { target: LOGGER })];
+    let cases = [
+        Case::new("success", vec![vec![call(STOP)]]),
+        Case::new("sponsored success", vec![vec![call(STOP)]]).sponsored(),
+        Case::new("phase revert", vec![vec![call(STOP)], vec![call(REVERT)]]),
+        Case::new("halt", vec![vec![call(INVALID)]]),
+        // The sponsored sender holds no ether, so the transfer fails in the frame (OutOfFunds).
+        Case::new(
+            "unaffordable value",
+            vec![vec![Call { value: U256::from(1), ..call(STOP) }], vec![call(STOP)]],
+        )
+        .sponsored(),
+        // Slot 0 goes 0 -> 1 -> 0 across two calls of one phase, earning the restore refund.
+        Case::new("cross-call refund", vec![vec![store(1), store(0)]]),
+        two_d_nonce,
+        delegation,
+    ];
+
+    for case in &cases {
+        let (_, sender, payer) = case.signed();
+        for mode in Mode::ALL {
+            let mut watched: Watched = [sender, payer, COINBASE, STOP, STORE]
+                .into_iter()
+                .chain([
+                    Predeploys::BASE_FEE_VAULT,
+                    Predeploys::L1_FEE_VAULT,
+                    Predeploys::OPERATOR_FEE_VAULT,
+                ])
+                .map(|address| (address, BTreeSet::new()))
+                .collect();
+            let revm = run_revm(case, mode, &mut watched);
+            let evm2 = run_evm2(case, mode, &watched);
+            assert!(revm.is_some(), "{} must execute on revm in {mode:?}", case.name);
+            assert_eq!(evm2, revm, "{} diverged in {mode:?}", case.name);
+        }
+    }
+}

@@ -3597,6 +3597,7 @@ dependencies = [
  "base-execution-base-tx",
  "base-precompile-storage",
  "evm2",
+ "k256 0.13.4",
  "revm",
 ]
 

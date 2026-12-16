@@ -43,3 +43,6 @@ alloy-hardforks.workspace = true
 
 # revm
 revm = { workspace = true, features = ["std"] }
+
+# k256 — signs the transactions in the Base transaction parity harness.
+k256 = { workspace = true, features = ["ecdsa"] }
