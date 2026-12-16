@@ -29,7 +29,7 @@
 
 use std::{
     error::Error,
-    ops::Bound::{Excluded, Unbounded},
+    ops::Bound::{Excluded, Included, Unbounded},
     path::Path,
     sync::Arc,
 };
@@ -94,28 +94,6 @@ impl SafeDB {
         let l2_number = u64::from_be_bytes(bytes[64..72].try_into().expect("8 bytes"));
         (l1_hash, l2_hash, l2_number)
     }
-
-    /// A later inclusion of the same or a lower head rules out the epoch origin as a synthetic
-    /// anchor. Since the table is monotonic, only the next entry needs checking.
-    fn can_anchor_at_origin(
-        table: &redb::Table<'_, u64, &[u8; 72]>,
-        head: &L2BlockInfo,
-    ) -> Result<bool, redb::StorageError> {
-        let mut later = table.range((Excluded(head.l1_origin.number), Unbounded))?;
-        let Some((key, value)) = later.next().transpose()? else { return Ok(true) };
-        let (_, _, later_l2) = Self::decode_value(value.value());
-        if later_l2 <= head.block_info.number {
-            tracing::debug!(
-                l1_origin = head.l1_origin.number,
-                l2_number = head.block_info.number,
-                later_l1 = key.value(),
-                later_l2,
-                "skipping safe head anchor that conflicts with a later inclusion",
-            );
-            return Ok(false);
-        }
-        Ok(true)
-    }
 }
 
 #[async_trait]
@@ -140,11 +118,6 @@ impl SafeHeadListener for SafeDB {
             let txn = db.begin_write()?;
             {
                 let mut table = txn.open_table(SAFE_HEADS)?;
-                if l1_number == safe_head.l1_origin.number
-                    && !Self::can_anchor_at_origin(&table, &safe_head)?
-                {
-                    return Ok(());
-                }
                 table.insert(l1_number, &value)?;
             }
             txn.commit()?;
@@ -179,46 +152,52 @@ impl SafeHeadListener for SafeDB {
                 // Monotonicity assumption: L2 block numbers increase monotonically with L1
                 // block numbers in the DB. The scan stops at the first entry that meets the
                 // threshold; everything from that key onward is at-or-above the target.
-                let mut first_key: Option<u64> = None;
+                let mut first = None;
                 for entry in table.range(reset_safe_head.l1_origin.number..)? {
                     let entry = entry?;
-                    let (_, _, l2_number) = Self::decode_value(entry.1.value());
+                    let (_, l2_hash, l2_number) = Self::decode_value(entry.1.value());
                     if l2_number >= reset_safe_head.block_info.number {
-                        first_key = Some(entry.0.value());
+                        let known = l2_number == reset_safe_head.block_info.number
+                            && l2_hash == reset_safe_head.block_info.hash;
+                        first = Some((entry.0.value(), known));
                         break;
                     }
                 }
 
-                match first_key {
-                    Some(fk) => {
-                        // Collect only the u64 keys to delete (8 bytes each, not the full
-                        // 72-byte values) from first_key onward.
-                        let keys_to_delete: Vec<u64> = table
-                            .range(fk..)?
+                // Keep a recorded inclusion of the reset head itself and drop everything after.
+                let deleted = match first {
+                    Some((key, known)) => {
+                        let start = if known { Excluded(key) } else { Included(key) };
+                        let keys: Vec<u64> = table
+                            .range::<u64>((start, Unbounded))?
                             .map(|e| e.map(|e| e.0.value()))
                             .collect::<Result<_, _>>()?;
-                        let deleted = keys_to_delete.len();
-                        for key in keys_to_delete {
+                        for key in &keys {
                             table.remove(key)?;
                         }
+                        keys.len()
+                    }
+                    None => 0,
+                };
 
-                        if Self::can_anchor_at_origin(&table, &reset_safe_head)? {
-                            let value = Self::encode_value(
-                                reset_safe_head.l1_origin.hash,
-                                reset_safe_head.block_info.hash,
-                                reset_safe_head.block_info.number,
-                            );
-                            table.insert(reset_safe_head.l1_origin.number, &value)?;
-                        }
-                        deleted
-                    }
-                    None => {
-                        // Every entry in the range `[reset_origin..]` has an L2 number
-                        // *below* the reset target, meaning there is nothing to truncate.
-                        // Note: entries before `reset_origin` are unaffected regardless.
-                        0
-                    }
+                // Every retained later entry holds a lower or the same head, so anchoring at
+                // the epoch origin would backdate when it became safe.
+                let later = table
+                    .range((Excluded(reset_safe_head.l1_origin.number), Unbounded))?
+                    .next()
+                    .transpose()?
+                    .map(|(key, _)| key.value());
+                if let Some(later_l1) = later {
+                    tracing::debug!(later_l1, "keeping later inclusion instead of origin anchor");
+                } else {
+                    let value = Self::encode_value(
+                        reset_safe_head.l1_origin.hash,
+                        reset_safe_head.block_info.hash,
+                        reset_safe_head.block_info.number,
+                    );
+                    table.insert(reset_safe_head.l1_origin.number, &value)?;
                 }
+                deleted
             };
             txn.commit()?;
 
@@ -363,16 +342,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn origin_update_preserves_later_inclusion() {
+    async fn reset_keeps_recorded_inclusion_of_the_reset_head() {
         let dir = tempfile::tempdir().unwrap();
         let db = SafeDB::open(dir.path().join("test.redb")).unwrap();
-        let included = l2_block_info(0xAA, 42, 1, 100);
-        db.safe_head_updated(included, block_info(2, 110)).await.unwrap();
-        db.safe_head_updated(included, block_info(1, 100)).await.unwrap();
-        db.safe_head_updated(l2_block_info(0xBB, 43, 1, 100), block_info(1, 100)).await.unwrap();
+        let head = l2_block_info(0xAA, 42, 1, 100);
+        db.safe_head_updated(l2_block_info(0x99, 41, 1, 100), block_info(2, 105)).await.unwrap();
+        db.safe_head_updated(head, block_info(3, 106)).await.unwrap();
+        db.safe_head_updated(l2_block_info(0xCC, 50, 1, 100), block_info(4, 120)).await.unwrap();
+        db.safe_head_reset(head).await.unwrap();
+        // A head without a known inclusion cannot be backdated before 106.
+        db.safe_head_reset(l2_block_info(0xBB, 43, 1, 100)).await.unwrap();
 
         assert!(matches!(db.safe_head_at_l1(100).await, Err(SafeDBError::NotFound)));
-        assert_eq!(db.safe_head_at_l1(110).await.unwrap().safe_head, included.block_info.id());
+        let latest = db.safe_head_at_l1(120).await.unwrap();
+        assert_eq!(latest.l1_block, block_info(3, 106).id());
+        assert_eq!(latest.safe_head, head.block_info.id());
     }
 
     #[tokio::test]

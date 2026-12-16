@@ -16,16 +16,18 @@ pub trait SafeHeadListener: Send + Sync + std::fmt::Debug {
     /// block is equal to or later than the epoch origin, and is the correct key for answering
     /// "after L1 block N was processed, what was the safe L2 head?"
     ///
-    /// When inclusion is unknown, callers may supply the epoch origin. To avoid backdating,
-    /// this is a no-op if the next recorded L1 block has the same or a lower safe L2 number.
+    /// When the inclusion block is unknown, call [`Self::safe_head_reset`] instead.
     async fn safe_head_updated(
         &self,
         safe_head: L2BlockInfo,
         l1_block: BlockInfo,
     ) -> Result<(), SafeDBError>;
 
-    /// Truncates entries to reflect a safe head reset (reorg handling).
-    /// The same monotonicity rule applies to the origin anchor after truncation.
+    /// Records a safe head whose inclusion block is unknown, such as after an engine reset.
+    ///
+    /// Removes entries for later or orphaned L2 blocks but keeps an existing entry for this
+    /// exact block. Anchors the head at its epoch origin only when no later entry remains, so
+    /// a known inclusion is never backdated.
     async fn safe_head_reset(&self, reset_safe_head: L2BlockInfo) -> Result<(), SafeDBError>;
 }
 

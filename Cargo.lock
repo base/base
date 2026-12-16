@@ -3914,7 +3914,6 @@ dependencies = [
  "opentelemetry 0.32.0",
  "opentelemetry-http",
  "rand 0.9.5",
- "reqwest 0.13.4",
  "rstest",
  "serde",
  "serde_json",

@@ -5,10 +5,7 @@ use std::{cmp::Reverse, collections::BinaryHeap, sync::Arc, time::Instant};
 use alloy_rpc_types_engine::{
     ExecutionPayload, INVALID_FORK_CHOICE_STATE_ERROR, PayloadId, PayloadStatusEnum,
 };
-use alloy_transport::{
-    TransportError,
-    layers::{RateLimitRetryPolicy, RetryPolicy},
-};
+use alloy_transport::TransportError;
 use base_common_genesis::RollupConfig;
 use base_common_rpc_types_engine::{BaseExecutionPayload, BaseExecutionPayloadEnvelope};
 use base_protocol::{AttributesWithParent, BaseBlockConversionError, L2BlockInfo};
@@ -618,136 +615,23 @@ pub enum EngineResetError {
     SystemConfigConversion(#[from] BaseBlockConversionError),
 }
 
-impl EngineResetError {
-    /// Only transient sync-start reads are safe to retry. The engine already retries
-    /// non-critical forkchoice updates internally, and safety refusals must propagate.
-    pub fn is_transient(&self) -> bool {
-        match self {
-            Self::SyncStart(SyncStartError::RpcError(rpc)) => {
-                if let Some(http) = rpc.as_transport_err().and_then(|kind| kind.as_http_error()) {
-                    // Alloy treats any status >= 400 with Retry-After as retryable.
-                    return http.status == 429
-                        || ((500..600).contains(&http.status) && http.status != 501);
-                }
-                RateLimitRetryPolicy::default().should_retry(rpc)
-                    || rpc.as_transport_err().is_some_and(|kind| {
-                        kind.is_backend_gone()
-                            || kind
-                                .as_custom()
-                                .and_then(|err| err.downcast_ref::<reqwest::Error>())
-                                .is_some_and(|err| {
-                                    err.is_timeout()
-                                        || err.is_connect()
-                                        || err.is_request()
-                                        || err.is_body()
-                                })
-                    })
-            }
-            Self::SyncStart(
-                SyncStartError::BlockNotFound(_) | SyncStartError::ForkchoiceCheckpoint(_),
-            ) => true,
-            _ => false,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::{net::Ipv4Addr, sync::Arc, time::Duration};
+    use std::sync::Arc;
 
-    use alloy_json_rpc::ErrorPayload;
-    use alloy_primitives::{B256, FixedBytes};
+    use alloy_primitives::FixedBytes;
     use alloy_rpc_types_engine::{ForkchoiceUpdated, PayloadId, PayloadStatus, PayloadStatusEnum};
-    use alloy_transport::{TransportError, TransportErrorKind};
     use base_common_genesis::RollupConfig;
-    use base_protocol::BaseBlockConversionError;
-    use rstest::rstest;
-    use tokio::{net::TcpSocket, sync::watch};
+    use tokio::sync::watch;
 
     use crate::{
-        Engine, EngineResetError, EngineState, EngineSyncStateUpdate, EngineTask, EngineTaskError,
-        EngineTaskErrorSeverity, ForkchoiceCheckpointError, InsertPayloadSafety, SealTask,
-        SealTaskError, SyncStartError, SynchronizeTaskError,
+        Engine, EngineState, EngineSyncStateUpdate, EngineTask, EngineTaskError,
+        EngineTaskErrorSeverity, InsertPayloadSafety, SealTask, SealTaskError,
         test_utils::{
             TestAttributesBuilder, TestEngineStateBuilder, test_block_info,
             test_engine_client_builder,
         },
     };
-
-    #[tokio::test]
-    async fn refused_reset_connection_is_retryable() {
-        // Reserve a loopback port without listening so no other test can accept the request.
-        let socket = TcpSocket::new_v4().unwrap();
-        socket.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
-        let error = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(2))
-            .build()
-            .unwrap()
-            .get(format!("http://{}", socket.local_addr().unwrap()))
-            .send()
-            .await
-            .unwrap_err();
-        assert!(error.is_connect());
-        let rpc = TransportErrorKind::custom(error);
-        assert!(EngineResetError::SyncStart(SyncStartError::RpcError(rpc)).is_transient());
-    }
-
-    #[rstest]
-    #[case(-32005, true)]
-    #[case(-32602, false)]
-    fn reset_uses_rpc_rate_limit_policy(#[case] code: i64, #[case] retry: bool) {
-        let rpc =
-            TransportError::ErrorResp(ErrorPayload { code, message: "error".into(), data: None });
-        assert_eq!(
-            EngineResetError::SyncStart(SyncStartError::RpcError(rpc)).is_transient(),
-            retry
-        );
-    }
-
-    #[rstest]
-    #[case(SyncStartError::RpcError(TransportErrorKind::backend_gone()))]
-    #[case(SyncStartError::BlockNotFound(Default::default()))]
-    #[case(SyncStartError::ForkchoiceCheckpoint(ForkchoiceCheckpointError::Unavailable("offline".into())))]
-    fn transient_reset_reads_are_retryable(#[case] error: SyncStartError) {
-        assert!(EngineResetError::SyncStart(error).is_transient());
-    }
-
-    #[rstest]
-    #[case(400, false)]
-    #[case(401, false)]
-    #[case(429, true)]
-    #[case(500, true)]
-    #[case(501, false)]
-    #[case(502, true)]
-    #[case(503, true)]
-    #[case(504, true)]
-    #[case(520, true)]
-    #[case(524, true)]
-    #[case(599, true)]
-    #[case(600, false)]
-    fn http_reset_policy(
-        #[case] status: u16,
-        #[case] retry: bool,
-        #[values(None, Some(Duration::from_secs(1)))] retry_after: Option<Duration>,
-    ) {
-        let rpc =
-            TransportErrorKind::http_error_with_retry_after(status, String::new(), retry_after);
-        assert_eq!(
-            EngineResetError::SyncStart(SyncStartError::RpcError(rpc)).is_transient(),
-            retry
-        );
-    }
-
-    #[rstest]
-    #[case(SyncStartError::RpcError(TransportErrorKind::non_retryable_str("invalid request")).into())]
-    #[case(SyncStartError::TooDeepReorg { previous_unsafe_origin: 100, walked_origin: 1 }.into())]
-    #[case(SyncStartError::FinalizedL1OriginNotCanonical(B256::ZERO).into())]
-    #[case(SynchronizeTaskError::FinalizedAheadOfUnsafe(1, 2).into())]
-    #[case(BaseBlockConversionError::MissingSystemConfigGenesis.into())]
-    fn terminal_resets_are_not_retryable(#[case] error: EngineResetError) {
-        assert!(!error.is_transient());
-    }
 
     fn invalid_fcu() -> ForkchoiceUpdated {
         ForkchoiceUpdated {

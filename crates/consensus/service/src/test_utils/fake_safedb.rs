@@ -9,7 +9,6 @@ use std::{
     sync::Arc,
 };
 
-use alloy_eips::BlockNumHash;
 use async_trait::async_trait;
 use base_consensus_safedb::{SafeDBError, SafeDBReader, SafeHeadListener, SafeHeadResponse};
 use base_protocol::{BlockInfo, L2BlockInfo};
@@ -18,19 +17,6 @@ use tokio::sync::Mutex;
 #[derive(Clone, Debug, Default)]
 struct FakeSafeDBState {
     entries: BTreeMap<u64, SafeHeadResponse>,
-}
-
-impl FakeSafeDBState {
-    fn record(&mut self, head: &L2BlockInfo, l1_block: BlockNumHash) {
-        let key = l1_block.number;
-        if key == head.l1_origin.number
-            && let Some((_, next)) = self.entries.range((Excluded(key), Unbounded)).next()
-            && next.safe_head.number <= head.block_info.number
-        {
-            return;
-        }
-        self.entries.insert(key, SafeHeadResponse { l1_block, safe_head: head.block_info.id() });
-    }
 }
 
 /// Shared handle for querying and pre-populating fake `SafeDB` state.
@@ -89,23 +75,29 @@ impl SafeHeadListener for FakeSafeDB {
         safe_head: L2BlockInfo,
         l1_block: BlockInfo,
     ) -> Result<(), SafeDBError> {
-        self.state.lock().await.record(&safe_head, l1_block.id());
+        let entry =
+            SafeHeadResponse { l1_block: l1_block.id(), safe_head: safe_head.block_info.id() };
+        self.state.lock().await.entries.insert(l1_block.number, entry);
         Ok(())
     }
 
     async fn safe_head_reset(&self, reset_safe_head: L2BlockInfo) -> Result<(), SafeDBError> {
         let mut state = self.state.lock().await;
-        let reset_l1 = reset_safe_head.l1_origin.number;
-        // Like SafeDB, only re-anchor when there is a tail to truncate.
-        let Some((&first, _)) = state
-            .entries
-            .range(reset_l1..)
-            .find(|(_, entry)| entry.safe_head.number >= reset_safe_head.block_info.number)
-        else {
-            return Ok(());
-        };
-        drop(state.entries.split_off(&first));
-        state.record(&reset_safe_head, reset_safe_head.l1_origin);
+        let head = reset_safe_head.block_info.id();
+        let origin = reset_safe_head.l1_origin;
+        // Mirrors SafeDB: keep a recorded inclusion of the head, then anchor at the origin
+        // only if no later inclusion remains.
+        if let Some((&first, entry)) =
+            state.entries.range(origin.number..).find(|(_, e)| e.safe_head.number >= head.number)
+        {
+            let keep = entry.safe_head == head;
+            drop(state.entries.split_off(&(first + u64::from(keep))));
+        }
+        if state.entries.range((Excluded(origin.number), Unbounded)).next().is_none() {
+            state
+                .entries
+                .insert(origin.number, SafeHeadResponse { l1_block: origin, safe_head: head });
+        }
         Ok(())
     }
 }
@@ -128,23 +120,22 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn reset_and_origin_update_preserve_inclusion_order() {
+    async fn reset_keeps_known_inclusion_without_backdating() {
         let origin = BlockInfo { number: 100, ..Default::default() };
         let mut head = L2BlockInfo { l1_origin: origin.id(), ..Default::default() };
         let db = FakeSafeDB::new();
-        for (l1, l2) in [(120, 50), (110, 42)] {
+        for (l1, l2) in [(105, 41), (106, 42), (120, 50)] {
             head.block_info.number = l2;
             db.safe_head_updated(head, BlockInfo { number: l1, ..Default::default() })
                 .await
                 .unwrap();
         }
-        assert_eq!(db.handle().latest().await.unwrap().safe_head.number, 50);
-        db.safe_head_updated(head, origin).await.unwrap();
+        head.block_info.number = 42;
+        db.safe_head_reset(head).await.unwrap();
         head.block_info.number = 43;
         db.safe_head_reset(head).await.unwrap();
-        db.safe_head_updated(head, origin).await.unwrap();
         assert!(matches!(db.safe_head_at_l1(100).await, Err(SafeDBError::NotFound)));
         let latest = db.safe_head_at_l1(120).await.unwrap();
-        assert_eq!((latest.l1_block.number, latest.safe_head.number), (110, 42));
+        assert_eq!((latest.l1_block.number, latest.safe_head.number), (106, 42));
     }
 }

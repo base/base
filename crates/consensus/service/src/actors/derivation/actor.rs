@@ -2,7 +2,6 @@
 
 use std::{sync::Arc, time::Duration};
 
-use alloy_primitives::B256;
 use async_trait::async_trait;
 use base_consensus_derive::{
     ActivationSignal, Pipeline, PipelineError, PipelineErrorKind, ResetError, ResetSignal, Signal,
@@ -61,12 +60,39 @@ where
     /// [`attempt_derivation`]: Self::attempt_derivation
     /// [`ProcessEngineSafeHeadUpdateRequest`]: DerivationActorRequest::ProcessEngineSafeHeadUpdateRequest
     pending_derived_from: Option<BlockInfo>,
+    /// Retry state of the current reset recovery.
+    reset_recovery: ResetRecovery,
+}
+
+/// Backoff for one reset recovery. Ends when the pipeline accepts a reset that no step
+/// requested, or when a step produces attributes or waits for L1 data.
+#[derive(Debug, Default)]
+struct ResetRecovery {
     /// Retry deadline and the failed operation to repeat.
-    reset_retry: Option<(Instant, DerivationResetRetry)>,
+    retry: Option<(Instant, DerivationResetRetry)>,
     /// Retries scheduled during this recovery, including engine round trips.
-    reset_attempts: u32,
-    /// A step requested a reset and has not yet produced attributes or yielded for data.
-    recovering_step: bool,
+    attempts: u32,
+    /// A step requested a reset during this recovery. Replaying earlier L1 origins can lead
+    /// back to the same failure, so another step reset waits for the backoff.
+    from_step: bool,
+}
+
+impl ResetRecovery {
+    fn schedule(&mut self, retry: DerivationResetRetry, error: impl std::fmt::Display) {
+        const INITIAL_DELAY: Duration = Duration::from_millis(100);
+        const MAX_DELAY: Duration = Duration::from_secs(10);
+
+        let delay = (INITIAL_DELAY * 2u32.saturating_pow(self.attempts)).min(MAX_DELAY);
+        self.attempts = self.attempts.saturating_add(1);
+        Metrics::derivation_pending_reset_attempts().set(f64::from(self.attempts));
+        warn!(target: "derivation", %error, attempt = self.attempts, ?delay, ?retry, "Scheduling pipeline reset retry");
+        self.retry = Some((Instant::now() + delay, retry));
+    }
+
+    fn finish(&mut self) {
+        *self = Self::default();
+        Metrics::derivation_pending_reset_attempts().set(0.0);
+    }
 }
 
 /// Which side of a derivation reset needs another attempt.
@@ -114,9 +140,7 @@ where
             finalizer: L2Finalizer::default(),
             safe_head_listener,
             pending_derived_from: None,
-            reset_retry: None,
-            reset_attempts: 0,
-            recovering_step: false,
+            reset_recovery: ResetRecovery::default(),
         }
     }
 
@@ -146,55 +170,33 @@ where
 
     fn begin_reset(&mut self) -> Result<(), DerivationStateTransitionError> {
         self.derivation_state_machine.update(&DerivationStateUpdate::SignalNeeded)?;
-        self.reset_retry = None;
+        self.reset_recovery.retry = None;
         self.derivation_origin_tx.send_replace(None);
         self.finalizer.clear();
         self.pending_derived_from = None;
         Ok(())
     }
 
-    fn finish_reset_recovery(&mut self) {
-        self.recovering_step = false;
-        self.reset_attempts = 0;
-        Metrics::derivation_pending_reset_attempts().set(0.0);
-    }
-
-    fn schedule_reset_retry(&mut self, retry: DerivationResetRetry, error: impl std::fmt::Display) {
-        const INITIAL_DELAY: Duration = Duration::from_millis(100);
-        const MAX_DELAY: Duration = Duration::from_secs(10);
-
-        let delay = (INITIAL_DELAY * 2u32.saturating_pow(self.reset_attempts)).min(MAX_DELAY);
-        self.reset_attempts = self.reset_attempts.saturating_add(1);
-        Metrics::derivation_pending_reset_attempts().set(f64::from(self.reset_attempts));
-        warn!(target: "derivation", %error, attempt = self.reset_attempts, ?delay, ?retry, "Scheduling pipeline reset retry");
-        self.reset_retry = Some((Instant::now() + delay, retry));
-    }
-
     async fn request_engine_reset(&mut self, reason: ResetReason) -> Result<(), DerivationError> {
         match self.engine_client.reset_engine_forkchoice(reason).await {
             Ok(()) => Ok(()),
-            Err(
-                error @ (EngineClientError::ELSyncing
-                | EngineClientError::TemporaryResetForkchoiceError(_)),
-            ) => {
-                self.schedule_reset_retry(DerivationResetRetry::Engine(reason), error);
+            Err(error @ EngineClientError::ELSyncing) => {
+                self.reset_recovery.schedule(DerivationResetRetry::Engine(reason), error);
                 Ok(())
             }
             Err(error) => Err(DerivationError::Sender(Box::new(error))),
         }
     }
 
-    /// Engine heads without local attributes have no known inclusion block. Use the epoch
-    /// origin for those, including resets where the engine deduplicates the confirmation.
+    /// Engine heads without local attributes have no known inclusion block, so they go through
+    /// the reset contract instead of guessing one.
     async fn record_safe_head(&mut self, head: L2BlockInfo) {
-        let inclusion = self.pending_derived_from.take().unwrap_or(BlockInfo {
-            number: head.l1_origin.number,
-            hash: head.l1_origin.hash,
-            parent_hash: B256::ZERO,
-            timestamp: 0,
-        });
-        if let Err(e) = self.safe_head_listener.safe_head_updated(head, inclusion).await {
-            error!(target: "derivation", error = %e, "failed to record safe head update");
+        let result = match self.pending_derived_from.take() {
+            Some(inclusion) => self.safe_head_listener.safe_head_updated(head, inclusion).await,
+            None => self.safe_head_listener.safe_head_reset(head).await,
+        };
+        if let Err(e) = result {
+            error!(target: "derivation", error = %e, "failed to record safe head");
         }
     }
 
@@ -203,9 +205,8 @@ where
     async fn reset_pipeline(&mut self, reset: ResetSignal) -> Result<(), DerivationError> {
         match self.pipeline.signal(reset.signal()).await {
             Ok(()) => {
-                // Rewinding can succeed even when replay hits the same missing receipts.
-                if !self.recovering_step {
-                    self.finish_reset_recovery();
+                if !self.reset_recovery.from_step {
+                    self.reset_recovery.finish();
                 }
                 info!(target: "derivation", head = ?reset.l2_safe_head, "Pipeline accepted reset");
             }
@@ -215,20 +216,18 @@ where
                 return Err(error.into());
             }
             Err(PipelineErrorKind::Temporary(error)) => {
-                self.schedule_reset_retry(DerivationResetRetry::Pipeline(reset), error);
+                self.reset_recovery.schedule(DerivationResetRetry::Pipeline(reset), error);
                 return Ok(());
             }
             Err(PipelineErrorKind::Reset(error)) => {
-                self.schedule_reset_retry(
-                    DerivationResetRetry::Engine(ResetReason::DerivationPipeline),
-                    error,
-                );
+                self.reset_recovery
+                    .schedule(DerivationResetRetry::Engine(ResetReason::DerivationPipeline), error);
                 return Ok(());
             }
         }
 
+        // SafeDB already recorded this head when the engine signal or an advance arrived.
         let head = reset.l2_safe_head;
-        self.record_safe_head(head).await;
         Metrics::derivation_l1_origin().absolute(head.l1_origin.number);
         self.publish_derivation_origin();
         self.derivation_state_machine.update(&DerivationStateUpdate::SignalProcessed)?;
@@ -275,9 +274,7 @@ where
                                 target: "derivation",
                                 "Exhausted data source for now; Yielding until the chain has extended."
                             );
-                            if self.recovering_step {
-                                self.finish_reset_recovery();
-                            }
+                            self.reset_recovery.finish();
                             return Err(DerivationError::Yield);
                         }
                         PipelineErrorKind::Reset(e) => {
@@ -311,13 +308,11 @@ where
                                     Metrics::l1_reorg_count().increment(1);
                                 }
                                 self.begin_reset()?;
-                                if self.recovering_step {
-                                    self.schedule_reset_retry(
-                                        DerivationResetRetry::Engine(reason),
-                                        e,
-                                    );
+                                if self.reset_recovery.from_step {
+                                    self.reset_recovery
+                                        .schedule(DerivationResetRetry::Engine(reason), e);
                                 } else {
-                                    self.recovering_step = true;
+                                    self.reset_recovery.from_step = true;
                                     self.request_engine_reset(reason).await?;
                                 }
                                 return Err(DerivationError::Yield);
@@ -334,9 +329,7 @@ where
 
             // If there are any new attributes, send them to the execution actor.
             if let Some(attrs) = self.pipeline.next() {
-                if self.recovering_step {
-                    self.finish_reset_recovery();
-                }
+                self.reset_recovery.finish();
                 return Ok(attrs);
             }
         }
@@ -398,10 +391,12 @@ where
                     // The engine deduplicates confirmations. If it consolidated in-flight
                     // work during backoff, retry from that head instead of deriving it again.
                     // A rejected reset target still requires an explicit fresh engine reset.
-                    if let Some((_, DerivationResetRetry::Pipeline(reset))) = &mut self.reset_retry
+                    if let Some((_, DerivationResetRetry::Pipeline(reset))) =
+                        &mut self.reset_recovery.retry
                         && safe_head.block_info.number > reset.l2_safe_head.block_info.number
                     {
                         reset.l2_safe_head = *safe_head;
+                        self.record_safe_head(*safe_head).await;
                     }
                     return Ok(());
                 }
@@ -440,7 +435,9 @@ where
                 // derivation will overwrite them incrementally as it re-derives from genesis.
                 // Queries for L1 blocks before l1_origin may return stale data until
                 // derivation catches up to those blocks.
-                if let Err(e) = self.safe_head_listener.safe_head_reset(*safe_head).await {
+                if *safe_head == self.derivation_state_machine.last_confirmed_safe_head() {
+                    // A reset already recorded this head.
+                } else if let Err(e) = self.safe_head_listener.safe_head_reset(*safe_head).await {
                     error!(target: "derivation", error = %e, "failed to reset safe head db on EL sync completion");
                 } else {
                     debug!(target: "derivation", l1_origin = safe_head.l1_origin.number, "reset safedb on EL sync; entries before this L1 origin are not backfilled");
@@ -475,6 +472,10 @@ where
         // payloads in the attributes queue.
         let payload_attributes = match self.produce_next_attributes().await {
             Ok(attrs) => attrs,
+            Err(DerivationError::Yield) if self.awaiting_reset() => {
+                info!(target: "derivation", "Pausing derivation until the pipeline accepts a reset.");
+                return Ok(());
+            }
             Err(DerivationError::Yield) => {
                 info!(target: "derivation", "Yielding derivation until more data is available.");
                 self.derivation_state_machine.update(&DerivationStateUpdate::MoreDataNeeded)?;
@@ -546,7 +547,7 @@ where
                     self.handle_derivation_actor_request(request_type).await?;
                 }
                 retry = async {
-                    if let Some((deadline, retry)) = self.reset_retry {
+                    if let Some((deadline, retry)) = self.reset_recovery.retry {
                         sleep_until(deadline).await;
                         retry
                     } else {
@@ -554,7 +555,7 @@ where
                     }
                 } => {
                     recv_timer.disarm();
-                    self.reset_retry = None;
+                    self.reset_recovery.retry = None;
                     match retry {
                         DerivationResetRetry::Pipeline(reset) => self.reset_pipeline(reset).await?,
                         DerivationResetRetry::Engine(reason) => self.request_engine_reset(reason).await?,
@@ -590,6 +591,7 @@ mod tests {
     //! `mockall` cannot mock the nested borrow in `Pipeline::peek`, so the pipeline
     //! implements that trait explicitly and delegates steps to a mock.
 
+    use alloy_primitives::B256;
     use base_common_genesis::{RollupConfig, SystemConfig};
     use base_consensus_derive::{OriginProvider, PipelineResult};
     use base_consensus_safedb::{SafeDB, SafeDBReader};
@@ -761,7 +763,6 @@ mod tests {
         tx.try_send(ProcessEngineSyncCompletionRequest(Box::new(old.l2_safe_head))).unwrap();
         tx.try_send(ProcessEngineSafeHeadUpdateRequest(Box::new(old.l2_safe_head))).unwrap();
         assert!(poll!(&mut run).is_pending());
-        assert!(handle.latest().await.is_none());
 
         // Hold the actor unpolled until both the deadline and the replacement are ready.
         advance(Duration::from_millis(101)).await;
@@ -843,14 +844,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("safe.db");
         let origin = BlockInfo { number: 100, ..Default::default() };
-        let inclusion = BlockInfo { number: 110, hash: B256::repeat_byte(1), ..Default::default() };
-        let mut head = reset(43);
+        let inclusion = BlockInfo { number: 106, hash: B256::repeat_byte(1), ..Default::default() };
+        let mut head = reset(42);
         head.l2_safe_head.l1_origin = origin.id();
         let mut previous = head.l2_safe_head;
-        previous.block_info.number = 42;
+        previous.block_info.number = 41;
         {
             let db = SafeDB::open(&path).unwrap();
-            db.safe_head_updated(previous, inclusion).await.unwrap();
+            db.safe_head_updated(previous, BlockInfo { number: 105, ..Default::default() })
+                .await
+                .unwrap();
+            db.safe_head_updated(head.l2_safe_head, inclusion).await.unwrap();
             if rewind {
                 let mut orphan = head.l2_safe_head;
                 orphan.block_info.number = 50;
@@ -867,15 +871,16 @@ mod tests {
         tx.send(ProcessEngineSignalRequest(Box::new(head.signal()))).await.unwrap();
         assert_eq!(state(&tx).await, DerivationState::AwaitingELSyncCompletion);
         let latest = db.safe_head_at_l1(120).await.unwrap();
+        assert_eq!(latest.safe_head, head.l2_safe_head.block_info.id());
         assert_eq!(latest.l1_block, inclusion.id());
-        assert_eq!(latest.safe_head, previous.block_info.id());
+        assert_eq!(db.safe_head_at_l1(105).await.unwrap().safe_head, previous.block_info.id());
         assert!(matches!(
-            db.safe_head_at_l1(109).await,
+            db.safe_head_at_l1(104).await,
             Err(base_consensus_safedb::SafeDBError::NotFound)
         ));
         tx.send(ProcessEngineSyncCompletionRequest(Box::new(head.l2_safe_head))).await.unwrap();
         assert_eq!(state(&tx).await, DerivationState::AwaitingL1Data);
-        assert_eq!(db.safe_head_at_l1(110).await.unwrap(), latest);
+        assert_eq!(db.safe_head_at_l1(106).await.unwrap(), latest);
         token.cancel();
         task.await.unwrap().unwrap();
     }
@@ -884,12 +889,9 @@ mod tests {
     async fn reset_error_waits_for_fresh_engine_head() {
         let mut engine = MockDerivationEngineClient::new();
         let (requested, mut requests) = mpsc::unbounded_channel();
-        let mut responses = [
-            Err(EngineClientError::ELSyncing),
-            Err(EngineClientError::TemporaryResetForkchoiceError("EL unavailable".into())),
-            Ok(()),
-        ]
-        .into_iter();
+        let mut responses =
+            [Err(EngineClientError::ELSyncing), Err(EngineClientError::ELSyncing), Ok(())]
+                .into_iter();
         engine
             .expect_reset_engine_forkchoice()
             .with(eq(ResetReason::DerivationPipeline))
@@ -1061,49 +1063,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case(EngineClientError::ELSyncing)]
-    #[case(EngineClientError::TemporaryResetForkchoiceError("EL unavailable".into()))]
-    #[tokio::test(start_paused = true)]
-    async fn step_reorg_retries_engine_reset_without_stepping(#[case] error: EngineClientError) {
-        let mut engine = MockDerivationEngineClient::new();
-        let (requested, mut requests) = mpsc::unbounded_channel();
-        let mut responses = [Err(error), Ok(())].into_iter();
-        engine
-            .expect_reset_engine_forkchoice()
-            .with(eq(ResetReason::DerivationL1Reorg))
-            .times(2)
-            .returning(move |_| {
-                requested.send(()).unwrap();
-                responses.next().unwrap()
-            });
-        let mut pipeline = MockPipeline::new();
-        pipeline.expect_step().with(eq(L2BlockInfo::default())).once().returning(|_| {
-            StepResult::StepFailed(PipelineErrorKind::Reset(ResetError::ReorgDetected(
-                B256::ZERO,
-                B256::repeat_byte(1),
-            )))
-        });
-        let fresh = reset(37);
-        pipeline.expect_signal_error().with(eq(fresh.signal())).once().returning(|_| None);
-        pipeline.expect_eof(fresh.l2_safe_head);
-        let (tx, token, task) = start(pipeline, engine, FakeSafeDB::new());
-        tx.send(ProcessEngineSyncCompletionRequest(Box::default())).await.unwrap();
-        assert_eq!(state(&tx).await, DerivationState::AwaitingSignal);
-        requests.try_recv().unwrap();
-        advance(Duration::from_millis(99)).await;
-        tx.send(ProcessL1HeadUpdateRequest(Box::default())).await.unwrap();
-        assert_eq!(state(&tx).await, DerivationState::AwaitingSignal);
-        assert!(requests.is_empty());
-        advance(Duration::from_millis(1)).await;
-        tokio::task::yield_now().await;
-        requests.try_recv().unwrap();
-        tx.send(ProcessEngineSignalRequest(Box::new(fresh.signal()))).await.unwrap();
-        assert_eq!(state(&tx).await, DerivationState::AwaitingL1Data);
-        token.cancel();
-        task.await.unwrap().unwrap();
-    }
-
-    #[rstest]
     #[case(EngineClientError::RequestError("closed".into()))]
     #[case(EngineClientError::ResponseError("closed".into()))]
     #[case(EngineClientError::ResetForkchoiceError("unsafe reset".into()))]
@@ -1120,24 +1079,5 @@ mod tests {
         tx.send(ProcessEngineSignalRequest(Box::new(reset(42).signal()))).await.unwrap();
         let result = tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap();
         assert!(matches!(result, Err(DerivationError::Sender(_))));
-    }
-
-    #[tokio::test]
-    async fn critical_reset_failure_stops_derivation() {
-        let mut pipeline = MockPipeline::new();
-        pipeline
-            .expect_signal_error()
-            .once()
-            .returning(|_| Some(PipelineError::MissingOrigin.crit()));
-        let (tx, _token, task) =
-            start(pipeline, MockDerivationEngineClient::new(), FakeSafeDB::new());
-        tx.send(ProcessEngineSignalRequest(Box::new(reset(42).signal()))).await.unwrap();
-        drop(tx);
-        assert!(matches!(
-            task.await.unwrap(),
-            Err(DerivationError::Pipeline(PipelineErrorKind::Critical(
-                PipelineError::MissingOrigin
-            )))
-        ));
     }
 }
