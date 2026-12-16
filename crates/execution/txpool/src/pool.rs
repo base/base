@@ -3134,10 +3134,14 @@ where
         }
         self.protocol_pool.on_canonical_state_change(update);
         self.sync_base_fee();
-        self.validity
-            .pool
-            .write()
-            .observe_canonical(BlockNumHash::new(block_number, block_hash), reorg);
+        let mut validity = self.validity.pool.write();
+        validity.observe_canonical(BlockNumHash::new(block_number, block_hash), reorg);
+        // Discards on the build path only set the index aside; its
+        // transactions become ready again here, and the set-aside index is
+        // freed once the lock is released.
+        let set_aside = validity.restore_dormancy();
+        drop(validity);
+        drop(set_aside);
         // `protocol_pool.on_canonical_state_change` has already advanced the
         // validator's head clock to this block.
         let now_ms = self.validator().validator().block_timestamp_ms();
@@ -9657,6 +9661,11 @@ mod tests {
             pool.dormancy_merge.wait(Duration::from_secs(10));
         }
 
+        /// Puts back into snapshots what discards set aside, as canonical maintenance does.
+        fn restore(pool: &IntegrationPool) {
+            pool.validity.pool.write().restore_dormancy();
+        }
+
         /// Occupies the merger's thread until the returned sender sends or drops, so merges queue
         /// behind it; `then` runs on that thread afterwards.
         fn hold_merger(
@@ -9941,8 +9950,8 @@ mod tests {
             assert_eq!(commit_all(&mut best), vec![root, arrival]);
         }
 
-        /// A discard while a build owns the index leaves that build's wakes in place; its seal
-        /// makes its own parks dormant, not what it carried from before the discard.
+        /// A discard while a build owns the index leaves that build's wakes in place; its seal sets
+        /// what it carried aside, and its own parks wait for classification after the restore.
         #[rstest]
         #[case::reorg(PoolUpdateKind::Reorg)]
         #[case::canonical_block_off_the_tip(PoolUpdateKind::Commit)]
@@ -9967,9 +9976,72 @@ mod tests {
 
             build.park(woken, slot_is_one());
             build.seal(block_hash(2));
+            pool.dormancy_merge.wait(Duration::from_secs(10));
+            restore(&pool);
             let next = offered(&pool, &begin(&pool, 3));
-            assert!(!next.contains(&woken), "the build's own park is dormant");
-            assert!(next.contains(&carried), "what it carried is not");
+            assert!(next.contains(&woken), "the build's own park waits for classification");
+            assert!(next.contains(&carried), "what it carried is ready again");
+        }
+
+        /// A discard on the build path sets the index aside, so a build that owns the index offers
+        /// every transaction, each once, until canonical maintenance makes them ready again.
+        #[tokio::test]
+        async fn a_build_after_a_build_path_discard_offers_each_transaction_once() {
+            let (pool, client) = dormancy_pool();
+            let root = add(&pool, gated(transaction(&client, false), slot_is_one())).await;
+            seal(&pool, 1, &[(root, slot_is_one())]);
+            let no_writes = TransitionState::default();
+            let other_parent = B256::repeat_byte(0xff);
+            let mut build = pool.begin_dormancy_build(other_parent, 2, Some(&no_writes)).unwrap();
+            build.park(root, slot_is_one());
+            build.seal(block_hash(2));
+            pool.dormancy_merge.wait(Duration::from_secs(10));
+
+            let build = begin(&pool, 3);
+            let mut best = snapshot(&pool, &build);
+            best.wake_by_state(&slot_written(SLOT));
+            assert_eq!(commit_all(&mut best), vec![root]);
+        }
+
+        /// Builds on parents other than the tip, each parking the same transaction, discard the
+        /// index at most once before canonical maintenance restores it: nothing they park becomes
+        /// dormant meanwhile, so nothing is hidden before or after the restore.
+        #[tokio::test]
+        async fn repeated_discards_before_a_restore_hide_nothing() {
+            let (pool, client) = dormancy_pool();
+            let parked = add(&pool, gated(transaction(&client, false), slot_is_one())).await;
+            seal(&pool, 1, &[(parked, slot_is_one())]);
+            let no_writes = TransitionState::default();
+            for number in 2..5 {
+                let other_parent = B256::repeat_byte(0xf0 | number as u8);
+                let mut build =
+                    pool.begin_dormancy_build(other_parent, number, Some(&no_writes)).unwrap();
+                assert!(offered(&pool, &build).contains(&parked), "block {number}");
+                build.park(parked, slot_is_one());
+                build.seal(block_hash(number));
+                pool.dormancy_merge.wait(Duration::from_secs(10));
+            }
+
+            restore(&pool);
+            assert!(offered(&pool, &begin(&pool, 5)).contains(&parked));
+        }
+
+        /// Transactions a discard made ready are classified again once the index has a tip.
+        #[tokio::test]
+        async fn a_discarded_transaction_is_classified_against_the_next_tip() {
+            let (pool, client) = dormancy_pool();
+            seal_canonical_tip(&pool);
+            let admitted = admit_classified(&pool, &client).await;
+            let no_writes = TransitionState::default();
+            let other_parent = B256::repeat_byte(0xff);
+            let build = pool.begin_dormancy_build(other_parent, 2, Some(&no_writes)).unwrap();
+            let next_tip = canonical_block(&pool, 2).hash();
+            build.seal(next_tip);
+
+            commit_block(&pool, 2, Vec::new(), Vec::new());
+            pool.drain_dormancy_queue();
+            let build = pool.begin_dormancy_build(next_tip, 3, Some(&no_writes)).unwrap();
+            assert!(!offered(&pool, &build).contains(&admitted));
         }
 
         /// A seal returns before its parks merge, without an async runtime; a build starting
