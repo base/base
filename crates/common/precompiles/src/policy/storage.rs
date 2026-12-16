@@ -151,6 +151,7 @@ impl PolicyAccounting for PolicyRegistryStorage<'_> {
     }
 
     fn read_children_inline(&self, policy_id: u64) -> Result<([u64; 4], usize)> {
+        const { assert!(crate::PolicyRegistryV2::MAX_CHILD_POLICIES == 4) };
         let len_slot = self.children.uncached_at(&policy_id).len_slot();
         let len_word = self.storage.sload(Self::ADDRESS, len_slot)?;
         if len_word.is_zero() {
@@ -161,16 +162,14 @@ impl PolicyAccounting for PolicyRegistryStorage<'_> {
                 "Dynamic array length exceeds platform usize::MAX",
             ))
         })?;
-        if len <= 4 {
-            let data_slot = U256::from_be_bytes(keccak256(len_slot.to_be_bytes::<32>()).0);
-            let packed = self.storage.sload(Self::ADDRESS, data_slot)?;
-            let limbs = *packed.as_limbs();
-            return Ok((limbs, len));
+        if len > 4 {
+            return Err(base_precompile_storage::BasePrecompileError::Fatal(alloc::format!(
+                "composite policy child count {len} exceeds inline capacity 4"
+            )));
         }
-        let vec = self.children.uncached_at(&policy_id).read()?;
-        let mut buf = [0u64; 4];
-        buf.copy_from_slice(&vec[..4]);
-        Ok((buf, 4))
+        let data_slot = U256::from_be_bytes(keccak256(len_slot.to_be_bytes::<32>()).0);
+        let packed = self.storage.sload(Self::ADDRESS, data_slot)?;
+        Ok((*packed.as_limbs(), len))
     }
 
     fn write_children(&mut self, policy_id: u64, child_policy_ids: &[u64]) -> Result<()> {
@@ -409,6 +408,19 @@ mod tests {
                 assert_eq!(&buf[..len], expected);
                 assert_eq!(storage.read_children(policy_id).unwrap().as_slice(), expected);
             }
+        });
+    }
+
+    #[test]
+    fn read_children_inline_errors_when_child_count_exceeds_four() {
+        let mut s = seeded_storage();
+        StorageCtx::enter(&mut s, |ctx| {
+            let mut storage = PolicyRegistryStorage::new(ctx);
+            storage.write_children(200, &[1, 2, 3, 4, 5]).unwrap();
+            assert!(matches!(
+                storage.read_children_inline(200),
+                Err(BasePrecompileError::Fatal(_))
+            ));
         });
     }
 }

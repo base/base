@@ -50,11 +50,21 @@ pub trait PolicyAccounting {
     fn read_children(&self, policy_id: u64) -> Result<Vec<u64>>;
 
     /// Reads up to 4 composite child-policy IDs into a stack array without heap allocation.
+    ///
+    /// Returns a fatal error if storage contains more than 4 child policies so children are never
+    /// silently truncated.
     fn read_children_inline(&self, policy_id: u64) -> Result<([u64; 4], usize)> {
+        const { assert!(crate::PolicyRegistryV2::MAX_CHILD_POLICIES == 4) };
         let vec = self.read_children(policy_id)?;
+        if vec.len() > 4 {
+            return Err(base_precompile_storage::BasePrecompileError::Fatal(alloc::format!(
+                "composite policy child count {} exceeds inline capacity 4",
+                vec.len()
+            )));
+        }
         let mut buf = [0u64; 4];
-        let len = vec.len().min(4);
-        buf[..len].copy_from_slice(&vec[..len]);
+        let len = vec.len();
+        buf[..len].copy_from_slice(&vec);
         Ok((buf, len))
     }
 

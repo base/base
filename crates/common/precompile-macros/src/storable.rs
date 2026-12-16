@@ -498,7 +498,7 @@ fn gen_access_methods(fields: &[AccessField]) -> syn::Result<TokenStream> {
 fn gen_access_method(field: &AccessField, spec: &AccessSpec) -> syn::Result<TokenStream> {
     let (key_tys, value_ty) = access_types(field, spec)?;
     let (name, args) = (&spec.name, method_args(&spec.keys, &key_tys));
-    let target = access_target(&field.name, &spec.keys, false);
+    let target = access_target(&field.name, &spec.keys);
     let doc = format!("Reads the `{}` storage field.", field.name);
     Ok(quote! {
         #[doc = #doc]
@@ -511,7 +511,7 @@ fn gen_access_method(field: &AccessField, spec: &AccessSpec) -> syn::Result<Toke
 fn gen_mutate_method(field: &AccessField, spec: &AccessSpec) -> syn::Result<TokenStream> {
     let (key_tys, value_ty) = access_types(field, spec)?;
     let (name, value, args) = (&spec.name, &spec.value, method_args(&spec.keys, &key_tys));
-    let target = access_target(&field.name, &spec.keys, true);
+    let target = access_target(&field.name, &spec.keys);
     let doc = format!("Writes the `{}` storage field.", field.name);
     Ok(quote! {
         #[doc = #doc]
@@ -551,7 +551,7 @@ fn method_args<'a>(
     keys.iter().zip(key_tys).map(|(key, ty)| quote! { #key: #ty })
 }
 
-fn access_target(field_name: &Ident, keys: &[Ident], _mutator: bool) -> TokenStream {
+fn access_target(field_name: &Ident, keys: &[Ident]) -> TokenStream {
     if keys.is_empty() {
         return quote! { self.#field_name };
     }
