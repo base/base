@@ -1,9 +1,8 @@
 //! Shared harness for the B-20 precompile golden test suites.
 //!
-//! The four golden integration tests (`b20_asset_v1_golden`, `b20_stablecoin_v1_golden`,
-//! `b20_factory_v1_golden`, `b20_policy_v1_golden`) each compile this module independently,
-//! so not every binary uses every item. The fixtures and helpers live in [`utils`]; this
-//! module only re-exports them.
+//! Each binary supplies its fork, concrete types and independent storage pins. It includes
+//! the applicable suites directly so the tests retain their names and use those bindings
+//! without runtime branching. Only helpers in [`utils`] compile in every binary.
 #![allow(dead_code, unreachable_pub)]
 
 mod utils;
