@@ -17,3 +17,438 @@ pub use v2::PolicyRegistryV2;
 
 mod v3;
 pub use v3::PolicyRegistryV3;
+
+#[cfg(test)]
+mod tests {
+    //! Policy fixtures and assertions shared by the frozen registry implementations.
+    use alloc::{vec, vec::Vec};
+
+    use alloy_primitives::{Address, U256, address};
+    use alloy_sol_types::SolEvent;
+    use base_precompile_storage::{BasePrecompileError, Result};
+
+    use crate::{
+        FakePolicyAccounting, IPolicyRegistry, IPolicyRegistry::PolicyType, PolicyRegistryStorage,
+        PolicyRegistryV1, PolicyRegistryV2, PolicyRegistryV3, PolicyVersion,
+    };
+
+    const ADMIN: Address = address!("0x1000000000000000000000000000000000000001");
+    const ALICE: Address = address!("0xA000000000000000000000000000000000000001");
+    const BOB: Address = address!("0xB000000000000000000000000000000000000001");
+
+    // These limits are part of the shared wire format, independent of the logic under test.
+    const COUNTER_MASK: u64 = (1u64 << 56) - 1;
+    const BUILTIN_POLICY_COUNT: u64 = 2;
+    const MAX_ACCOUNTS_PER_BATCH: usize = 64;
+
+    type Storage = FakePolicyAccounting;
+
+    /// Bare storage (no built-ins seeded), caller = `ADMIN`.
+    fn bare() -> Storage {
+        FakePolicyAccounting::with_caller(ADMIN)
+    }
+
+    fn many_accounts(count: usize) -> Vec<Address> {
+        (0..count).map(|i| Address::from_word(U256::from(i as u64 + 1).into())).collect()
+    }
+
+    fn make_id(version: PolicyVersion, kind: u8, counter: u64) -> u64 {
+        match version {
+            PolicyVersion::V1 => PolicyRegistryV1::make_id(kind, counter),
+            PolicyVersion::V2 => PolicyRegistryV2::make_id(kind, counter),
+            PolicyVersion::V3 => PolicyRegistryV3::make_id(kind, counter),
+        }
+    }
+
+    fn initialize(version: PolicyVersion, storage: &mut Storage) -> Result<u64> {
+        match version {
+            PolicyVersion::V1 => PolicyRegistryV1.ensure_initialized_and_get_counter(storage),
+            PolicyVersion::V2 => PolicyRegistryV2.ensure_initialized_and_get_counter(storage),
+            PolicyVersion::V3 => PolicyRegistryV3.ensure_initialized_and_get_counter(storage),
+        }
+    }
+
+    /// Storage with both built-in policies seeded and the counter at 2.
+    fn initialized(version: PolicyVersion) -> Storage {
+        let mut storage = bare();
+        initialize(version, &mut storage).unwrap();
+        storage
+    }
+
+    fn create_allowlist(version: PolicyVersion, storage: &mut Storage) -> u64 {
+        storage.set_caller(ADMIN);
+        version.implementation().create_policy(storage, ADMIN, PolicyType::ALLOWLIST).unwrap()
+    }
+
+    fn create_blocklist(version: PolicyVersion, storage: &mut Storage) -> u64 {
+        storage.set_caller(ADMIN);
+        version.implementation().create_policy(storage, ADMIN, PolicyType::BLOCKLIST).unwrap()
+    }
+
+    fn is_authorized(
+        version: PolicyVersion,
+        storage: &Storage,
+        policy_id: u64,
+        account: Address,
+    ) -> bool {
+        version.implementation().is_authorized(storage, policy_id, account).unwrap()
+    }
+
+    // --- version matrix ---
+
+    /// Runs each listed test once per version, as `<set>::<test>::version_<n>_PolicyVersion__<V>`.
+    ///
+    /// `[V1, V2, V3]` is the only version list: `all` runs on every version and `composite` on
+    /// every version after V1, which has no composite policies. The guard matches exhaustively on
+    /// that same list, so a new `PolicyVersion` fails to compile until it is listed here, and then
+    /// runs in every shared test. A shared test missing from the invocation below is dead code.
+    macro_rules! version_matrix {
+        (all: [$($all:ident),+ $(,)?], composite: [$($composite:ident),+ $(,)?] $(,)?) => {
+            version_matrix!(@versions [V1, V2, V3] [$($all),+] [$($composite),+]);
+        };
+        (@versions [$first:ident, $($rest:ident),+] $all:tt $composite:tt) => {
+            const _: fn(PolicyVersion) = |version| match version {
+                PolicyVersion::$first $(| PolicyVersion::$rest)+ => {}
+            };
+            version_matrix!(@cases all (PolicyVersion::$first, $(PolicyVersion::$rest),+) $all);
+            version_matrix!(@cases composite ($(PolicyVersion::$rest),+) $composite);
+        };
+        (@cases $set:ident $versions:tt [$($test:ident),+]) => {
+            mod $set {
+                use rstest::rstest;
+
+                use crate::PolicyVersion;
+
+                $(
+                    #[rstest]
+                    fn $test(#[values $versions] version: PolicyVersion) {
+                        super::$test(version)
+                    }
+                )+
+            }
+        };
+    }
+
+    version_matrix! {
+        all: [
+            always_allow_id_authorizes_any_account,
+            always_block_id_rejects_any_account,
+            unknown_blocklist_policy_id_authorizes_account,
+            unknown_allowlist_policy_id_does_not_authorize_account,
+            malformed_policy_id_policy_exists_returns_false,
+            first_create_policy_initializes_builtins_and_starts_counter_at_two,
+            ensure_initialized_and_get_counter_is_idempotent,
+            create_policy_zero_admin_reverts,
+            create_policy_ids_encode_type_in_top_byte_and_increment_counter,
+            create_policy_at_counter_mask_reverts_with_under_overflow,
+            create_policy_at_counter_mask_minus_one_consumes_last_slot_then_reverts,
+            create_policy_emits_policy_created_and_admin_updated_events,
+            update_allowlist_emits_allowlist_updated_event,
+            allowlist_non_member_is_not_authorized,
+            allowlist_add_then_remove_member,
+            allowlist_batch_update_flips_all_accounts,
+            allowlist_readding_existing_member_is_idempotent,
+            allowlist_removing_non_member_is_idempotent,
+            blocklist_non_member_is_authorized,
+            blocklist_block_then_unblock_member,
+            create_policy_with_accounts_seeds_members,
+            create_policy_with_accounts_empty_batch_emits_seed_event,
+            create_policy_with_accounts_zero_account_is_seeded,
+            create_policy_with_accounts_too_many_accounts_reverts,
+            create_policy_with_accounts_zero_admin_precedes_batch_size_revert,
+            create_policy_with_accounts_blocklist_seeds_blocked_members,
+            policy_exists_builtin_ids_always_return_true,
+        ],
+        composite: [
+            malformed_policy_id_is_authorized_returns_false,
+            create_policy_zero_admin_precedes_incompatible_type,
+        ],
+    }
+
+    // --- built-in IDs ---
+
+    fn always_allow_id_authorizes_any_account(version: PolicyVersion) {
+        let rt = initialized(version);
+        assert!(is_authorized(version, &rt, PolicyRegistryStorage::ALWAYS_ALLOW_ID, ALICE));
+        assert!(is_authorized(version, &rt, PolicyRegistryStorage::ALWAYS_ALLOW_ID, BOB));
+    }
+
+    fn always_block_id_rejects_any_account(version: PolicyVersion) {
+        let rt = initialized(version);
+        assert!(!is_authorized(version, &rt, PolicyRegistryStorage::ALWAYS_BLOCK_ID, ALICE));
+        assert!(!is_authorized(version, &rt, PolicyRegistryStorage::ALWAYS_BLOCK_ID, BOB));
+    }
+
+    fn unknown_blocklist_policy_id_authorizes_account(version: PolicyVersion) {
+        // 0xdeadbeef has type byte 0 (BLOCKLIST); no members blocked => authorized.
+        let rt = initialized(version);
+        assert!(is_authorized(version, &rt, 0xdeadbeef, ALICE));
+    }
+
+    fn unknown_allowlist_policy_id_does_not_authorize_account(version: PolicyVersion) {
+        let unknown_allowlist = make_id(version, PolicyType::ALLOWLIST as u8, 9999);
+        let rt = initialized(version);
+        assert!(!is_authorized(version, &rt, unknown_allowlist, ALICE));
+    }
+
+    fn malformed_policy_id_policy_exists_returns_false(version: PolicyVersion) {
+        let logic = version.implementation();
+        let malformed: u64 = (5u64 << 56) | 100;
+        let rt = initialized(version);
+        assert!(!logic.policy_exists(&rt, malformed).unwrap());
+    }
+
+    // --- ensure_initialized_and_get_counter ---
+
+    fn first_create_policy_initializes_builtins_and_starts_counter_at_two(version: PolicyVersion) {
+        let logic = version.implementation();
+        let mut rt = bare();
+        let id = logic.create_policy(&mut rt, ADMIN, PolicyType::ALLOWLIST).unwrap();
+        assert_eq!(id & COUNTER_MASK, 2);
+        assert!(logic.policy_exists(&rt, PolicyRegistryStorage::ALWAYS_ALLOW_ID).unwrap());
+        assert!(logic.policy_exists(&rt, PolicyRegistryStorage::ALWAYS_BLOCK_ID).unwrap());
+        assert!(rt.initialized);
+    }
+
+    fn ensure_initialized_and_get_counter_is_idempotent(version: PolicyVersion) {
+        let mut rt = bare();
+        for _ in 0..3 {
+            initialize(version, &mut rt).unwrap();
+        }
+        assert_eq!(rt.next_counter, BUILTIN_POLICY_COUNT);
+    }
+
+    // --- createPolicy ---
+
+    fn create_policy_zero_admin_reverts(version: PolicyVersion) {
+        let logic = version.implementation();
+        let mut rt = initialized(version);
+        let err = logic.create_policy(&mut rt, Address::ZERO, PolicyType::ALLOWLIST).unwrap_err();
+        assert_eq!(err, BasePrecompileError::revert(IPolicyRegistry::ZeroAddress {}));
+    }
+
+    fn create_policy_ids_encode_type_in_top_byte_and_increment_counter(version: PolicyVersion) {
+        let mut rt = initialized(version);
+        let id1 = create_allowlist(version, &mut rt);
+        let id2 = create_blocklist(version, &mut rt);
+        assert_eq!((id1 >> 56) as u8, PolicyType::ALLOWLIST as u8);
+        assert_eq!((id2 >> 56) as u8, PolicyType::BLOCKLIST as u8);
+        assert_eq!(id1 & COUNTER_MASK, 2);
+        assert_eq!(id2 & COUNTER_MASK, 3);
+    }
+
+    fn create_policy_at_counter_mask_reverts_with_under_overflow(version: PolicyVersion) {
+        let logic = version.implementation();
+        let mut rt = initialized(version);
+        rt.next_counter = COUNTER_MASK;
+        let err = logic.create_policy(&mut rt, ADMIN, PolicyType::ALLOWLIST).unwrap_err();
+        assert_eq!(err, BasePrecompileError::under_overflow());
+    }
+
+    fn create_policy_at_counter_mask_minus_one_consumes_last_slot_then_reverts(
+        version: PolicyVersion,
+    ) {
+        let logic = version.implementation();
+        let mut rt = initialized(version);
+        rt.next_counter = COUNTER_MASK - 1;
+        let id = logic.create_policy(&mut rt, ADMIN, PolicyType::ALLOWLIST).unwrap();
+        assert_eq!(id & COUNTER_MASK, COUNTER_MASK - 1);
+        let err = logic.create_policy(&mut rt, ADMIN, PolicyType::ALLOWLIST).unwrap_err();
+        assert_eq!(err, BasePrecompileError::under_overflow());
+    }
+
+    fn create_policy_emits_policy_created_and_admin_updated_events(version: PolicyVersion) {
+        let mut rt = initialized(version);
+        let id = create_allowlist(version, &mut rt);
+        let events = &rt.events;
+        assert_eq!(events.len(), 2);
+        let created = IPolicyRegistry::PolicyCreated::decode_log_data(&events[0]).unwrap();
+        assert_eq!(created.policyId, id);
+        assert_eq!(created.creator, ADMIN);
+        assert_eq!(created.policyType, PolicyType::ALLOWLIST);
+    }
+
+    fn update_allowlist_emits_allowlist_updated_event(version: PolicyVersion) {
+        let logic = version.implementation();
+        let mut rt = initialized(version);
+        let id = create_allowlist(version, &mut rt);
+        logic.update_allowlist(&mut rt, id, true, vec![ALICE]).unwrap();
+        let updated =
+            IPolicyRegistry::AllowlistUpdated::decode_log_data(rt.events.last().unwrap()).unwrap();
+        assert_eq!(updated.policyId, id);
+        assert_eq!(updated.updater, ADMIN);
+        assert!(updated.allowed);
+        assert_eq!(updated.accounts, vec![ALICE]);
+    }
+
+    // --- ALLOWLIST membership ---
+
+    fn allowlist_non_member_is_not_authorized(version: PolicyVersion) {
+        let mut rt = initialized(version);
+        let id = create_allowlist(version, &mut rt);
+        assert!(!is_authorized(version, &rt, id, ALICE));
+    }
+
+    fn allowlist_add_then_remove_member(version: PolicyVersion) {
+        let logic = version.implementation();
+        let mut rt = initialized(version);
+        let id = create_allowlist(version, &mut rt);
+        logic.update_allowlist(&mut rt, id, true, vec![ALICE]).unwrap();
+        assert!(is_authorized(version, &rt, id, ALICE));
+        logic.update_allowlist(&mut rt, id, false, vec![ALICE]).unwrap();
+        assert!(!is_authorized(version, &rt, id, ALICE));
+    }
+
+    fn allowlist_batch_update_flips_all_accounts(version: PolicyVersion) {
+        let logic = version.implementation();
+        let mut rt = initialized(version);
+        let id = create_allowlist(version, &mut rt);
+        logic.update_allowlist(&mut rt, id, true, vec![ALICE, BOB]).unwrap();
+        assert!(is_authorized(version, &rt, id, ALICE));
+        assert!(is_authorized(version, &rt, id, BOB));
+        logic.update_allowlist(&mut rt, id, false, vec![ALICE, BOB]).unwrap();
+        assert!(!is_authorized(version, &rt, id, ALICE));
+        assert!(!is_authorized(version, &rt, id, BOB));
+    }
+
+    fn allowlist_readding_existing_member_is_idempotent(version: PolicyVersion) {
+        let logic = version.implementation();
+        let mut rt = initialized(version);
+        let id = create_allowlist(version, &mut rt);
+        for _ in 0..2 {
+            logic.update_allowlist(&mut rt, id, true, vec![ALICE]).unwrap();
+        }
+        assert!(is_authorized(version, &rt, id, ALICE));
+    }
+
+    fn allowlist_removing_non_member_is_idempotent(version: PolicyVersion) {
+        let logic = version.implementation();
+        let mut rt = initialized(version);
+        let id = create_allowlist(version, &mut rt);
+        logic.update_allowlist(&mut rt, id, false, vec![ALICE]).unwrap();
+        assert!(!is_authorized(version, &rt, id, ALICE));
+    }
+
+    // --- BLOCKLIST membership ---
+
+    fn blocklist_non_member_is_authorized(version: PolicyVersion) {
+        let mut rt = initialized(version);
+        let id = create_blocklist(version, &mut rt);
+        assert!(is_authorized(version, &rt, id, ALICE));
+    }
+
+    fn blocklist_block_then_unblock_member(version: PolicyVersion) {
+        let logic = version.implementation();
+        let mut rt = initialized(version);
+        let id = create_blocklist(version, &mut rt);
+        logic.update_blocklist(&mut rt, id, true, vec![ALICE]).unwrap();
+        assert!(!is_authorized(version, &rt, id, ALICE));
+        logic.update_blocklist(&mut rt, id, false, vec![ALICE]).unwrap();
+        assert!(is_authorized(version, &rt, id, ALICE));
+    }
+
+    // --- createPolicyWithAccounts ---
+
+    fn create_policy_with_accounts_seeds_members(version: PolicyVersion) {
+        let logic = version.implementation();
+        let mut rt = initialized(version);
+        let id = logic
+            .create_policy_with_accounts(&mut rt, ADMIN, PolicyType::ALLOWLIST, vec![ALICE, BOB])
+            .unwrap();
+        assert!(is_authorized(version, &rt, id, ALICE));
+        assert!(is_authorized(version, &rt, id, BOB));
+    }
+
+    fn create_policy_with_accounts_empty_batch_emits_seed_event(version: PolicyVersion) {
+        let logic = version.implementation();
+        let mut rt = initialized(version);
+        let id = logic
+            .create_policy_with_accounts(&mut rt, ADMIN, PolicyType::ALLOWLIST, Vec::new())
+            .unwrap();
+        let events = &rt.events;
+        assert_eq!(events.len(), 3);
+        let updated =
+            IPolicyRegistry::AllowlistUpdated::decode_log_data(events.last().unwrap()).unwrap();
+        assert_eq!(updated.policyId, id);
+        assert_eq!(updated.updater, ADMIN);
+        assert!(updated.allowed);
+        assert!(updated.accounts.is_empty());
+    }
+
+    fn create_policy_with_accounts_zero_account_is_seeded(version: PolicyVersion) {
+        let logic = version.implementation();
+        let mut rt = initialized(version);
+        let id = logic
+            .create_policy_with_accounts(
+                &mut rt,
+                ADMIN,
+                PolicyType::ALLOWLIST,
+                vec![ALICE, Address::ZERO],
+            )
+            .unwrap();
+        assert!(logic.is_authorized(&rt, id, Address::ZERO).unwrap());
+    }
+
+    fn create_policy_with_accounts_too_many_accounts_reverts(version: PolicyVersion) {
+        let logic = version.implementation();
+        let mut rt = initialized(version);
+        let accounts = many_accounts(MAX_ACCOUNTS_PER_BATCH + 1);
+        let err = logic
+            .create_policy_with_accounts(&mut rt, ADMIN, PolicyType::ALLOWLIST, accounts)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            BasePrecompileError::revert(IPolicyRegistry::BatchSizeTooLarge {
+                maxBatchSize: U256::from(MAX_ACCOUNTS_PER_BATCH),
+            })
+        );
+    }
+
+    fn create_policy_with_accounts_zero_admin_precedes_batch_size_revert(version: PolicyVersion) {
+        let logic = version.implementation();
+        let mut rt = initialized(version);
+        let accounts = many_accounts(MAX_ACCOUNTS_PER_BATCH + 1);
+        let err = logic
+            .create_policy_with_accounts(&mut rt, Address::ZERO, PolicyType::ALLOWLIST, accounts)
+            .unwrap_err();
+        assert_eq!(err, BasePrecompileError::revert(IPolicyRegistry::ZeroAddress {}));
+    }
+
+    fn create_policy_with_accounts_blocklist_seeds_blocked_members(version: PolicyVersion) {
+        let logic = version.implementation();
+        let mut rt = initialized(version);
+        let id = logic
+            .create_policy_with_accounts(&mut rt, ADMIN, PolicyType::BLOCKLIST, vec![ALICE, BOB])
+            .unwrap();
+        assert!(!is_authorized(version, &rt, id, ALICE));
+        assert!(!is_authorized(version, &rt, id, BOB));
+    }
+
+    // --- read helpers for built-in / unknown / malformed IDs ---
+
+    fn policy_exists_builtin_ids_always_return_true(version: PolicyVersion) {
+        let logic = version.implementation();
+        let rt = bare();
+        assert!(logic.policy_exists(&rt, PolicyRegistryStorage::ALWAYS_ALLOW_ID).unwrap());
+        assert!(logic.policy_exists(&rt, PolicyRegistryStorage::ALWAYS_BLOCK_ID).unwrap());
+    }
+
+    fn malformed_policy_id_is_authorized_returns_false(version: PolicyVersion) {
+        let logic = version.implementation();
+        // Type byte 4 is above INTERSECT (3), so it is malformed (not a composite).
+        let malformed: u64 = (4u64 << 56) | 42;
+        let rt = initialized(version);
+        assert!(!logic.is_authorized(&rt, malformed, ALICE).unwrap());
+    }
+
+    /// Precedence pin: a zero admin is rejected before the composite-type check, matching the
+    /// base-std natspec order (`ZeroAddress` before `IncompatiblePolicyType`).
+    fn create_policy_zero_admin_precedes_incompatible_type(version: PolicyVersion) {
+        let logic = version.implementation();
+        let mut rt = initialized(version);
+        for policy_type in [PolicyType::UNION, PolicyType::INTERSECT] {
+            let err = logic.create_policy(&mut rt, Address::ZERO, policy_type).unwrap_err();
+            assert_eq!(err, BasePrecompileError::revert(IPolicyRegistry::ZeroAddress {}));
+        }
+    }
+}
