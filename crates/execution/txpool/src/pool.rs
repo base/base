@@ -1239,7 +1239,7 @@ where
     /// descendants, transactions the latest block build could not fit, lowest priority first.
     /// Otherwise reth discards its lowest bidder, which can be a transaction the next block would
     /// include. Only an arrival that would become pending needs the room: one that is already
-    /// pooled, bids below the base fee or sits behind a nonce gap evicts nothing.
+    /// pooled, bids below the base fee or does not follow a pending predecessor evicts nothing.
     fn evict_block_limit_skips(&self, transaction: &T, state_nonce: u64) {
         let limit = &self.protocol_pool.config().pending_limit;
         let full = || {
@@ -1254,7 +1254,7 @@ where
                 && (nonce == state_nonce
                     || self
                         .protocol_pool
-                        .get_transaction_by_sender_and_nonce(sender, nonce - 1)
+                        .get_pending_transaction_by_sender_and_nonce(sender, nonce - 1)
                         .is_some())
         };
         if !full() || !becomes_pending() {
@@ -4359,6 +4359,7 @@ mod tests {
             pending_limit,
             ..PoolConfig::default()
         });
+        pool.set_block_info(BlockInfo { pending_basefee: 3_000, ..pool.block_info() });
         let (large, larger) = (funded_signer(&client), funded_signer(&client));
         let head = add(&pool, bid(&large, 0, 1_000)).await;
         let descendant = add(&pool, bid(&large, 1, 1_000)).await;
@@ -4367,8 +4368,11 @@ mod tests {
         assert!(matches!(add_err(&pool, newcomer(1)).await, PoolErrorKind::DiscardedOnInsert));
 
         pool.set_block_limit_skips(vec![best, head]);
-        // An arrival behind a nonce gap is queued, so it needs no pending room and evicts nothing.
-        add(&pool, bid(&funded_signer(&client), 1, 1)).await;
+        // An arrival whose predecessor is parked below the base fee does not become pending, so
+        // it needs no pending room and evicts nothing.
+        let parked = funded_signer(&client);
+        add(&pool, signed_1559_with_fees(&parked, 0, 1_000, 0)).await;
+        add(&pool, bid(&parked, 1, 1)).await;
         assert!(in_protocol_pool(&pool, head) && in_protocol_pool(&pool, best));
         let first = add(&pool, newcomer(1)).await;
         assert_gone(&pool, head);
