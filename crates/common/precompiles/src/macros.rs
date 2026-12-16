@@ -15,18 +15,16 @@ macro_rules! base_precompile {
         ::alloy_evm::precompiles::DynPrecompile::new_stateful(
             ::revm::precompile::PrecompileId::Custom($id.into()),
             move |input| {
-                let is_direct_call = input.is_direct_call();
                 let $calldata: &[u8] = input.data;
-                let mut provider = ::base_precompile_storage::EvmPrecompileStorageProvider::new_with_storage_features(
-                    input,
-                    ::revm::context_interface::cfg::GasParams::default(),
-                    $storage_features,
-                );
 
                 ::base_precompile_storage::IntoRevmPrecompileResult::into_revm(
                     ::base_precompile_storage::StorageCtx::enter_direct_call(
-                        &mut provider,
-                        is_direct_call,
+                        input.is_direct_call(),
+                        || ::base_precompile_storage::EvmPrecompileStorageProvider::new_with_storage_features(
+                            input,
+                            ::revm::context_interface::cfg::GasParams::default(),
+                            $storage_features,
+                        ),
                         |$ctx| $impl,
                     ),
                 )

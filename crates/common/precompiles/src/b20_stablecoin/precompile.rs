@@ -37,9 +37,7 @@ impl B20StablecoinPrecompile {
         )
         .dispatch_with_observer(ctx, calldata, upgrade, observer)
     }
-}
 
-impl B20StablecoinPrecompile {
     /// Returns a revm [`DynPrecompile`] that observes and dispatches to [`B20StablecoinToken`]
     /// logic at `token_address`, gated to the version active at `upgrade`.
     pub fn create_precompile_with_observer<O>(

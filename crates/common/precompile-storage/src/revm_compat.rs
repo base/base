@@ -32,12 +32,6 @@ impl From<&RevmBytecode> for Bytecode {
     }
 }
 
-impl From<RevmBytecode> for Bytecode {
-    fn from(value: RevmBytecode) -> Self {
-        Self::from(&value)
-    }
-}
-
 impl From<Bytecode> for RevmBytecode {
     fn from(value: Bytecode) -> Self {
         match value {
@@ -116,6 +110,12 @@ mod tests {
     use alloy_primitives::{Bytes, KECCAK256_EMPTY, U256, address};
 
     use super::*;
+
+    #[test]
+    fn keccak_gas_matches_revm() {
+        assert_eq!(crate::KECCAK256_GAS, revm::interpreter::gas::KECCAK256);
+        assert_eq!(crate::KECCAK256_WORD_GAS, revm::interpreter::gas::KECCAK256WORD);
+    }
 
     #[test]
     fn precompile_output_conversion_is_field_exact() {

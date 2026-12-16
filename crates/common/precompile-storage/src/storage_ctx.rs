@@ -49,10 +49,10 @@ impl StorageCtx<'_> {
     ///
     /// Native precompiles only run in their own account context: a delegated call
     /// (`DELEGATECALL`/`CALLCODE`, `is_direct_call == false`) reverts with
-    /// [`DelegateCallNotAllowed`] and zero gas used, without running `f`.
+    /// [`DelegateCallNotAllowed`] and zero gas used, without constructing the provider.
     pub fn enter_direct_call<S>(
-        storage: &mut S,
         is_direct_call: bool,
+        make_storage: impl FnOnce() -> S,
         f: impl for<'ctx> FnOnce(StorageCtx<'ctx>) -> PrecompileResult,
     ) -> PrecompileResult
     where
@@ -62,7 +62,7 @@ impl StorageCtx<'_> {
             return BasePrecompileError::revert(DelegateCallNotAllowed {})
                 .into_precompile_result(0, 0);
         }
-        Self::enter(storage, f)
+        Self::enter(&mut make_storage(), f)
     }
 }
 
@@ -147,8 +147,7 @@ impl<'a> StorageCtx<'a> {
     }
 
     /// Sets the bytecode at the given address.
-    pub fn set_code(&self, address: Address, code: impl Into<Bytecode>) -> Result<()> {
-        let code = code.into();
+    pub fn set_code(&self, address: Address, code: Bytecode) -> Result<()> {
         self.try_with_storage(|s| s.set_code(address, code))
     }
 
@@ -579,15 +578,17 @@ mod tests {
 
     #[test]
     fn enter_direct_call_rejects_delegated_calls_before_running() {
-        let mut storage = crate::hashmap::HashMapStorageProvider::new(1);
-
-        let delegated = StorageCtx::enter_direct_call(&mut storage, false, |_| {
-            panic!("a delegated call must not run the precompile body")
-        })
+        let delegated = StorageCtx::enter_direct_call::<HashMapStorageProvider>(
+            false,
+            || panic!("a delegated call must not construct the provider"),
+            |_| panic!("a delegated call must not run the precompile body"),
+        )
         .unwrap();
-        let direct = StorageCtx::enter_direct_call(&mut storage, true, |ctx| {
-            Ok(ctx.success_output(Bytes::from_static(b"ran")))
-        })
+        let direct = StorageCtx::enter_direct_call(
+            true,
+            || HashMapStorageProvider::new(1),
+            |ctx| Ok(ctx.success_output(Bytes::from_static(b"ran"))),
+        )
         .unwrap();
 
         assert!(delegated.is_revert());

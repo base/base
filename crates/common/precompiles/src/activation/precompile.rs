@@ -2,7 +2,6 @@
 
 use alloy_evm::precompiles::{DynPrecompile, PrecompilesMap};
 use base_common_genesis::BaseUpgrade;
-use base_precompile_storage::{PrecompileResult, StorageCtx};
 
 use crate::{
     ActivationAdminConfig, ActivationRegistryStorage, NoopPrecompileCallObserver,
@@ -17,29 +16,6 @@ impl ActivationRegistry {
     /// Precompile identifier reported to the execution engine.
     pub const ID: &'static str = "ActivationRegistry";
 
-    /// Observes and dispatches one activation registry call under `admin_config`, gated to the
-    /// version active at `upgrade`.
-    pub fn run<O>(
-        ctx: StorageCtx<'_>,
-        calldata: &[u8],
-        admin_config: ActivationAdminConfig,
-        upgrade: BaseUpgrade,
-        observer: O,
-    ) -> PrecompileResult
-    where
-        O: PrecompileCallObserver,
-    {
-        ActivationRegistryStorage::new(ctx).dispatch_with_observer(
-            ctx,
-            calldata,
-            admin_config,
-            upgrade,
-            observer,
-        )
-    }
-}
-
-impl ActivationRegistry {
     /// Installs the activation registry precompile with an explicit admin configuration.
     pub fn install_with_config(
         precompiles: &mut PrecompilesMap,
@@ -77,7 +53,9 @@ impl ActivationRegistry {
         base_precompile!(
             Self::ID,
             storage_features: storage_features,
-            |ctx, calldata| Self::run(ctx, calldata, admin_config, upgrade, observer.clone())
+            |ctx, calldata| ActivationRegistryStorage::new(ctx).dispatch_with_observer(
+                ctx, calldata, admin_config, upgrade, observer.clone(),
+            )
         )
     }
 }

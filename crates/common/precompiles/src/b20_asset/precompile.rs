@@ -37,9 +37,7 @@ impl B20AssetPrecompile {
         )
         .dispatch_with_observer(ctx, calldata, upgrade, observer)
     }
-}
 
-impl B20AssetPrecompile {
     /// Returns a revm [`DynPrecompile`] that observes and dispatches to [`B20AssetToken`] logic
     /// at `token_address`, gated to the version active at `upgrade`.
     pub fn create_precompile_with_observer<O>(
