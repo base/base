@@ -3,13 +3,14 @@
 use alloc::vec::Vec;
 
 use alloy_consensus::Transaction;
+use alloy_eips::eip2718::Decodable2718;
 use alloy_primitives::{
     Address, B256, Bytes, Sealable, Sealed, TxKind, U256, address, b256, hex, uint,
 };
 use base_common_genesis::{DenimTimestampSchedule, RollupConfig};
 
 use crate::{
-    BaseTimeDepositSource, BaseTransaction, DepositSourceDomain, Predeploys,
+    BaseTimeDepositSource, BaseTransaction, DEPOSIT_TX_TYPE_ID, DepositSourceDomain, Predeploys,
     REGOLITH_SYSTEM_TX_GAS, SystemAddresses, TxDeposit,
 };
 
@@ -241,6 +242,45 @@ impl BaseTimeUpdateTx {
             });
         }
 
+        Ok(())
+    }
+
+    /// Validates a Denim block's timestamp directly from raw EIP-2718 encoded transactions,
+    /// decoding only `tx[1]` instead of every transaction in the block.
+    pub fn validate_raw_block_timestamp(
+        rollup_config: &RollupConfig,
+        raw_transactions: &[Bytes],
+        block_number: u64,
+        timestamp: u64,
+    ) -> Result<(), BaseTimeScheduleError> {
+        let Some(schedule) = rollup_config.denim_timestamp_schedule() else {
+            return Ok(());
+        };
+        if !schedule.is_subsecond_active_at_block(block_number) {
+            return Ok(());
+        }
+        let (expected_timestamp, expected_millis_part) =
+            schedule.block_timestamp_parts(block_number);
+        if timestamp != expected_timestamp {
+            return Err(BaseTimeScheduleError::InvalidTimestamp {
+                expected: expected_timestamp,
+                actual: timestamp,
+            });
+        }
+        let raw = raw_transactions.get(1).ok_or(BaseTimeMetadataError::Missing)?;
+        if raw.first() != Some(&DEPOSIT_TX_TYPE_ID) {
+            return Err(BaseTimeMetadataError::NotDeposit.into());
+        }
+        let deposit = TxDeposit::decode_2718_exact(raw.as_ref())
+            .map_err(|_| BaseTimeMetadataError::NotDeposit)?;
+        let actual_millis_part =
+            Self::validate_deposit(&deposit, block_number)?.timestamp_millis_part();
+        if actual_millis_part != expected_millis_part {
+            return Err(BaseTimeScheduleError::InvalidTimestampMillisPart {
+                expected: expected_millis_part,
+                actual: actual_millis_part,
+            });
+        }
         Ok(())
     }
 
