@@ -72,6 +72,15 @@ impl Default for Bytecode {
 impl Bytecode {
     /// EIP-7702 designator prefix: magic bytes followed by the version byte.
     const EIP7702_PREFIX: [u8; 3] = [0xef, 0x01, 0x00];
+    const DESIGNATOR_LEN: usize = Self::EIP7702_PREFIX.len() + size_of::<Address>();
+
+    fn designator(delegate: &Address) -> [u8; Self::DESIGNATOR_LEN] {
+        let mut bytes = [0; Self::DESIGNATOR_LEN];
+        let (prefix, address) = bytes.split_at_mut(Self::EIP7702_PREFIX.len());
+        prefix.copy_from_slice(&Self::EIP7702_PREFIX);
+        address.copy_from_slice(delegate.as_slice());
+        bytes
+    }
 
     /// Creates legacy bytecode from its original bytes.
     pub const fn new_legacy(raw: Bytes) -> Self {
@@ -95,9 +104,7 @@ impl Bytecode {
     pub fn original_bytes(&self) -> Bytes {
         match self {
             Self::Legacy(raw) => raw.clone(),
-            Self::Eip7702(delegate) => {
-                [&Self::EIP7702_PREFIX[..], delegate.as_slice()].concat().into()
-            }
+            Self::Eip7702(delegate) => Bytes::copy_from_slice(&Self::designator(delegate)),
         }
     }
 
@@ -105,7 +112,7 @@ impl Bytecode {
     pub fn len(&self) -> usize {
         match self {
             Self::Legacy(raw) => raw.len(),
-            Self::Eip7702(_) => Self::EIP7702_PREFIX.len() + size_of::<Address>(),
+            Self::Eip7702(_) => Self::DESIGNATOR_LEN,
         }
     }
 
@@ -116,7 +123,11 @@ impl Bytecode {
 
     /// Computes the code hash: the Keccak256 hash of the original bytes.
     pub fn hash_slow(&self) -> B256 {
-        if self.is_empty() { KECCAK256_EMPTY } else { keccak256(self.original_bytes()) }
+        match self {
+            Self::Legacy(raw) if raw.is_empty() => KECCAK256_EMPTY,
+            Self::Legacy(raw) => keccak256(raw),
+            Self::Eip7702(delegate) => keccak256(Self::designator(delegate)),
+        }
     }
 }
 
@@ -131,7 +142,7 @@ pub struct StorageCheckpoint {
 impl StorageCheckpoint {
     // Zero is reserved for the allocation-backed fallback. Identity never enters engine state.
     fn reserve(counter: &AtomicUsize, count: usize) -> Option<usize> {
-        counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(count)).ok()
+        counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(count)).ok()
     }
 
     fn next_owner() -> Option<usize> {
@@ -148,7 +159,7 @@ impl StorageCheckpoint {
             std::thread_local! {
                 static IDS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
             }
-            IDS.with(|ids| {
+            IDS.try_with(|ids| {
                 let (mut next, mut end) = ids.get();
                 if next == end {
                     next = Self::reserve(&NEXT, BATCH)?;
@@ -157,6 +168,8 @@ impl StorageCheckpoint {
                 ids.set((next + 1, end));
                 Some(next)
             })
+            .ok()
+            .flatten()
         }
     }
 }

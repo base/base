@@ -62,7 +62,10 @@ impl DelegationEffect {
     /// code cannot be read.
     pub fn check(&self, sctx: StorageCtx<'_>) -> Result<(), DelegationError> {
         let can_replace = sctx.with_account_code(self.account, |code| {
-            Ok(Self::can_replace_code(code.original_bytes().as_ref()))
+            Ok(match code {
+                Bytecode::Eip7702(_) => true,
+                Bytecode::Legacy(raw) => Self::can_replace_code(raw),
+            })
         })?;
         if !can_replace {
             return Err(DelegationError::NonDelegatableCode { account: self.account });
@@ -127,7 +130,11 @@ mod tests {
         // Empty-code accounts and accounts already carrying a delegation may be
         // (re-)delegated: the only code-shape guard rejects ordinary bytecode.
         let target = Address::repeat_byte(0x44);
-        for existing in [None, Some(Bytecode::new_eip7702(Address::repeat_byte(0x11)))] {
+        for existing in [
+            None,
+            Some(Bytecode::new_eip7702(Address::repeat_byte(0x11))),
+            Some(Bytecode::new_legacy(Bytes::from_static(&[0xef, 0x01, 0x00]))),
+        ] {
             let mut storage = HashMapStorageProvider::new(1);
             if let Some(code) = existing {
                 storage.set_code(ACCOUNT, code).unwrap();
