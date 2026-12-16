@@ -14,7 +14,7 @@ base_metrics::define_metrics! {
     derivation_l1_origin: counter,
     #[describe("Critical errors in the derivation pipeline")]
     derivation_critical_errors: counter,
-    #[describe("Retries scheduled since the last successful derivation reset")]
+    #[describe("Retries scheduled during the current derivation reset recovery")]
     derivation_pending_reset_attempts: gauge,
     #[describe("Advisory follow-mode L1 origin check failures by reason")]
     #[label(name = "reason", default = ["unavailable", "fetch_failed", "not_canonical"])]

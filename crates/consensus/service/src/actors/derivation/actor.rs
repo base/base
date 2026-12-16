@@ -63,8 +63,10 @@ where
     pending_derived_from: Option<BlockInfo>,
     /// Retry deadline and the failed operation to repeat.
     reset_retry: Option<(Instant, DerivationResetRetry)>,
-    /// Retries scheduled since the last successful reset, including engine round trips.
+    /// Retries scheduled during this recovery, including engine round trips.
     reset_attempts: u32,
+    /// A step requested a reset and has not yet produced attributes or yielded for data.
+    recovering_step: bool,
 }
 
 /// Which side of a derivation reset needs another attempt.
@@ -114,6 +116,7 @@ where
             pending_derived_from: None,
             reset_retry: None,
             reset_attempts: 0,
+            recovering_step: false,
         }
     }
 
@@ -147,6 +150,12 @@ where
         self.finalizer.clear();
         self.pending_derived_from = None;
         Ok(())
+    }
+
+    fn finish_reset_recovery(&mut self) {
+        self.recovering_step = false;
+        self.reset_attempts = 0;
+        Metrics::derivation_pending_reset_attempts().set(0.0);
     }
 
     fn schedule_reset_retry(&mut self, retry: DerivationResetRetry, error: impl std::fmt::Display) {
@@ -194,8 +203,10 @@ where
         match self.pipeline.signal(reset.signal()).await {
             Ok(()) => {
                 self.reset_retry = None;
-                self.reset_attempts = 0;
-                Metrics::derivation_pending_reset_attempts().set(0.0);
+                // Rewinding can succeed even when replay hits the same missing receipts.
+                if !self.recovering_step {
+                    self.finish_reset_recovery();
+                }
                 info!(target: "derivation", head = ?reset.l2_safe_head, "Pipeline accepted reset");
             }
             Err(error @ PipelineErrorKind::Critical(_)) => {
@@ -264,6 +275,9 @@ where
                                 target: "derivation",
                                 "Exhausted data source for now; Yielding until the chain has extended."
                             );
+                            if self.recovering_step {
+                                self.finish_reset_recovery();
+                            }
                             return Err(DerivationError::Yield);
                         }
                         PipelineErrorKind::Reset(e) => {
@@ -297,7 +311,15 @@ where
                                     Metrics::l1_reorg_count().increment(1);
                                 }
                                 self.begin_reset()?;
-                                self.request_engine_reset(reason).await?;
+                                if self.recovering_step {
+                                    self.schedule_reset_retry(
+                                        DerivationResetRetry::Engine(reason),
+                                        e,
+                                    );
+                                } else {
+                                    self.recovering_step = true;
+                                    self.request_engine_reset(reason).await?;
+                                }
                                 return Err(DerivationError::Yield);
                             }
                         }
@@ -312,6 +334,9 @@ where
 
             // If there are any new attributes, send them to the execution actor.
             if let Some(attrs) = self.pipeline.next() {
+                if self.recovering_step {
+                    self.finish_reset_recovery();
+                }
                 return Ok(attrs);
             }
         }
@@ -1086,6 +1111,78 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(state(&tx).await, DerivationState::AwaitingL1Data);
+        token.cancel();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn successful_resets_back_off_until_derivation_makes_progress() {
+        let delays = [100, 200, 400, 800, 1600, 3200, 6400, 10000, 10000];
+        let head = reset(42);
+        let next = reset(43).l2_safe_head;
+        let (requested, mut requests) = mpsc::unbounded_channel();
+        let mut engine = MockDerivationEngineClient::new();
+        engine
+            .expect_reset_engine_forkchoice()
+            .with(eq(ResetReason::DerivationPipeline))
+            .times(delays.len() + 2)
+            .returning(move |_| {
+                requested.send(()).unwrap();
+                Ok(())
+            });
+        engine.expect_send_derived_attributes().once().returning(|_| Ok(()));
+        let mut pipeline = MockPipeline::new();
+        pipeline.expect_origin().return_const(None);
+        pipeline
+            .expect_signal_error()
+            .with(eq(head.signal()))
+            .times(delays.len() + 1)
+            .returning(|_| None);
+        // Rewinding succeeds, but receipts for a later L1 block are still missing.
+        let missing_receipts = |_| {
+            StepResult::OriginAdvanceErr(
+                ResetError::BlockNotFound(B256::repeat_byte(1).into()).reset(),
+            )
+        };
+        pipeline
+            .expect_step()
+            .with(eq(head.l2_safe_head))
+            .times(delays.len() + 1)
+            .returning(missing_receipts);
+        pipeline
+            .expect_step()
+            .with(eq(head.l2_safe_head))
+            .once()
+            .returning(|_| StepResult::PreparedAttributes);
+        pipeline.expect_next().once().return_once(move || {
+            Some(AttributesWithParent::new(
+                Default::default(),
+                head.l2_safe_head,
+                Some(BlockInfo::default()),
+                false,
+            ))
+        });
+        pipeline.expect_step().with(eq(next)).once().returning(missing_receipts);
+        let (tx, token, task) = start(pipeline, engine);
+        tx.send(ProcessEngineSyncCompletionRequest(Box::new(head.l2_safe_head))).await.unwrap();
+        assert_eq!(state(&tx).await, DerivationState::AwaitingSignal);
+        requests.try_recv().unwrap();
+        for delay in delays {
+            tx.send(ProcessEngineSignalRequest(Box::new(head.signal()))).await.unwrap();
+            assert_eq!(state(&tx).await, DerivationState::AwaitingSignal);
+            advance(Duration::from_millis(delay - 1)).await;
+            tx.send(ProcessL1HeadUpdateRequest(Box::default())).await.unwrap();
+            assert_eq!(state(&tx).await, DerivationState::AwaitingSignal);
+            assert!(requests.is_empty(), "extra engine reset before {delay} ms");
+            advance(Duration::from_millis(1)).await;
+            tokio::task::yield_now().await;
+            requests.try_recv().unwrap();
+        }
+        tx.send(ProcessEngineSignalRequest(Box::new(head.signal()))).await.unwrap();
+        assert_eq!(state(&tx).await, DerivationState::AwaitingSafeHeadConfirmation);
+        tx.send(ProcessEngineSafeHeadUpdateRequest(Box::new(next))).await.unwrap();
+        assert_eq!(state(&tx).await, DerivationState::AwaitingSignal);
+        requests.try_recv().expect("a new failure after progress should reset immediately");
         token.cancel();
         task.await.unwrap().unwrap();
     }
