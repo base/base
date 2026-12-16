@@ -106,6 +106,12 @@ fn split_transfer_logs<H>(
 /// the bound keeps a call whose accesses keep shifting with its gas from running unbounded.
 const MAX_ACCESS_LIST_RUNS: usize = 16;
 
+/// Maximum `L2ToL1MessagePasser` storage slots one `eth_simulateV1` request may process for
+/// `withdrawalsRoot` without state roots. Each block that has modified the passer compares, and
+/// may hash, all of its cached slots, and gas-free overrides can make that set large, so this
+/// bounds the work at override size times block count.
+const MAX_SIMULATE_PASSER_SLOTS: usize = 1_000_000;
+
 /// Returns the access list traced by `inspector` together with the entries of `listed`, the list
 /// that run had attached.
 ///
@@ -187,6 +193,7 @@ where
             let mut parent = parent;
             let depth = best_number.saturating_sub(parent.number());
             let mut last_passer = None;
+            let mut passer_slots_left = MAX_SIMULATE_PASSER_SLOTS;
 
             let chain_spec = this.provider().chain_spec();
             let genesis = chain_spec.genesis_header();
@@ -354,6 +361,7 @@ where
                         .simulated_withdrawals_root(
                             &db,
                             &mut last_passer,
+                            &mut passer_slots_left,
                             &parent,
                             &state_provider,
                             depth,
@@ -362,7 +370,7 @@ where
                     let (body, senders) = block.split();
                     let (mut header, body) =
                         <BaseBlock as reth_primitives_traits::Block>::split(body);
-                    header.withdrawals_root = root;
+                    header.withdrawals_root = Some(root);
                     block =
                         RecoveredBlock::new_sealed(SealedBlock::seal_parts(header, body), senders);
                 }
@@ -489,19 +497,25 @@ where
     /// keeps a post-Isthmus parent's root, so blocks that do not touch it hash nothing. Storage
     /// the cache fully knows, such as one replaced by a `state` override, is rooted over its
     /// cached slots alone. Other changes are layered over the trie of the base block, `depth`
-    /// blocks below the head. As for `eth_getProof`, that is limited to the proof window; beyond
-    /// it the root is `None`, so the header omits it rather than fail the simulation.
+    /// blocks below the head, which as for `eth_getProof` must be within the proof window. Each
+    /// block with a modified passer spends its cached slot count from `slots_left`.
     pub fn simulated_withdrawals_root<DB>(
         &self,
         db: &State<DB>,
         last_passer: &mut Option<CacheAccount>,
+        slots_left: &mut usize,
         parent: &SealedHeader<Header>,
         state: &impl StorageRootProvider,
         depth: u64,
-    ) -> Result<Option<B256>, EthApiError> {
+    ) -> Result<B256, EthApiError> {
         let passer = Predeploys::L2_TO_L1_MESSAGE_PASSER;
         let changed =
             db.cache.accounts.get(&passer).filter(|cached| !cached.status.is_not_modified());
+        let storage =
+            changed.and_then(|cached| cached.account.as_ref()).map(|account| &account.storage);
+        *slots_left = slots_left
+            .checked_sub(storage.map_or(0, |storage| storage.len()))
+            .ok_or_else(|| EthApiError::other(EthSimulateError::GasLimitReached))?;
         if changed == last_passer.as_ref()
             && self
                 .provider()
@@ -509,27 +523,25 @@ where
                 .is_feature_active_at_timestamp(BaseFeature::L2ToL1MessageRoot, parent.timestamp())
             && let Some(root) = parent.withdrawals_root()
         {
-            return Ok(Some(root));
+            return Ok(root);
         }
         *last_passer = changed.cloned();
-        let storage =
-            changed.and_then(|cached| cached.account.as_ref()).map(|account| &account.storage);
         if changed.is_some_and(|cached| cached.status.is_storage_known()) {
-            return Ok(Some(storage_root_unhashed(
+            return Ok(storage_root_unhashed(
                 storage
                     .into_iter()
                     .flatten()
                     .filter(|(_, value)| !value.is_zero())
                     .map(|(slot, value)| (B256::from(*slot), *value)),
-            )));
+            ));
         }
         if depth > self.inner.eth_api.eth_proof_window() {
-            return Ok(None);
+            return Err(EthApiError::ExceedsMaxProofWindow);
         }
-        Ok(Some(state.storage_root(
+        Ok(state.storage_root(
             passer,
             storage.map(HashedStorage::from_plain_storage).unwrap_or_default(),
-        )?))
+        )?)
     }
 
     /// Layers `forecast`'s pre-execution transition state beneath `overrides`.

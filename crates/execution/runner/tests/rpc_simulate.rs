@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use alloy_genesis::GenesisAccount;
-use alloy_primitives::{B256, Bytes, bytes, keccak256};
+use alloy_primitives::{B256, Bytes, U256, bytes, keccak256};
 use base_common_consensus::Predeploys;
 use base_common_evm::L1BlockInfo;
 use base_common_rpc_types::BaseTransactionRequest;
@@ -232,8 +232,11 @@ async fn simulation_reports_post_isthmus_withdrawals_root() -> eyre::Result<()> 
             .with_code(Some(bytes!("60203560003555")))
             .with_storage(Some(BTreeMap::from([(slot(1), slot(0xaa))]))),
     );
+    // A one-block proof window lets the report's replay on the parent of a canonical write
+    // compute its root, while two blocks back does not.
     let harness = TestHarness::builder()
         .with_chain_spec(Arc::new(BaseChainSpec::from_genesis(genesis)))
+        .with_eth_proof_window(1)
         .build()
         .await?;
     let client = harness.rpc_client()?;
@@ -244,34 +247,41 @@ async fn simulation_reports_post_isthmus_withdrawals_root() -> eyre::Result<()> 
         assert_eq!(header["withdrawalsRoot"], proof["storageHash"]);
         Ok(header["withdrawalsRoot"].clone())
     };
-    let simulate = async |trace_transfers: bool, block: Value, blocks: Value| {
-        let response: eyre::Result<Value> = client
-            .request(
-                "eth_simulateV1",
-                json!([{ "traceTransfers": trace_transfers, "blockStateCalls": blocks }, block]),
-            )
-            .await
-            .map_err(Into::into);
-        response.map(|response| {
-            response
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|b| b["withdrawalsRoot"].clone())
-                .collect::<Vec<_>>()
-        })
-    };
+    // Every `(traceTransfers, validation)` mode must report the same roots.
+    let modes = [(false, false), (true, false), (false, true)];
+    let simulate =
+        async |(trace_transfers, validation): (bool, bool), block: Value, blocks: Value| {
+            let response: Value = client
+                .request(
+                    "eth_simulateV1",
+                    json!([{
+                    "traceTransfers": trace_transfers,
+                    "validation": validation,
+                    "blockStateCalls": blocks,
+                }, block]),
+                )
+                .await?;
+            let blocks = response.as_array().unwrap();
+            for pair in blocks.windows(2) {
+                assert_eq!(pair[1]["parentHash"], pair[0]["hash"], "patched headers chain by hash");
+            }
+            eyre::Ok(blocks.iter().map(|b| b["withdrawalsRoot"].clone()).collect::<Vec<_>>())
+        };
     let mut input = [0u8; 64];
     (input[31], input[63]) = (2, 0xbb);
-    let write =
-        json!({ "from": Account::Alice.address(), "to": passer, "input": Bytes::from(input) });
+    let write = json!({
+        "from": Account::Alice.address(),
+        "to": passer,
+        "input": Bytes::from(input),
+        "maxFeePerGas": "0x3b9aca00",
+        "maxPriorityFeePerGas": "0x0",
+    });
 
     let genesis_root = canonical_root().await?;
     let mut simulated_write = Vec::new();
-    for trace_transfers in [false, true] {
-        simulated_write.push(
-            simulate(trace_transfers, json!("latest"), json!([{ "calls": [write] }, {}])).await?,
-        );
+    for mode in modes {
+        simulated_write
+            .push(simulate(mode, json!("latest"), json!([{ "calls": [write] }, {}])).await?);
     }
     let tx = BaseTransactionRequest::default().to(passer).input(Bytes::from(input).into()).nonce(0);
     harness.build_block_from_transactions(vec![Account::Alice.sign_txn_request(tx)?.0]).await?;
@@ -284,9 +294,12 @@ async fn simulation_reports_post_isthmus_withdrawals_root() -> eyre::Result<()> 
     let slots = |entries: &[(u8, u8)]| -> Value {
         entries.iter().map(|&(key, value)| (slot(key).to_string(), json!(slot(value)))).collect()
     };
-    for trace_transfers in [false, true] {
+    for mode in modes {
+        // The report's replay: the canonical write again, on the parent of its block.
+        let roots = simulate(mode, json!("0x0"), json!([{ "calls": [write] }])).await?;
+        assert_eq!(roots, vec![written_root.clone()]);
         let roots = simulate(
-            trace_transfers,
+            mode,
             json!("latest"),
             json!([
                 {},
@@ -299,7 +312,7 @@ async fn simulation_reports_post_isthmus_withdrawals_root() -> eyre::Result<()> 
         // explicit zero slot.
         let replace = |entries| json!({ (passer.to_string()): { "state": slots(entries) } });
         let roots = simulate(
-            trace_transfers,
+            mode,
             json!("latest"),
             json!([
                 { "stateOverrides": replace(&[(1, 0xaa), (2, 0xbb)]) },
@@ -313,16 +326,32 @@ async fn simulation_reports_post_isthmus_withdrawals_root() -> eyre::Result<()> 
         // reads genesis slot 1 and the root covers only the override's zero slot: the empty root.
         let fresh =
             json!({ (passer.to_string()): { "code": "0x", "stateDiff": slots(&[(2, 0)]) } });
-        let roots =
-            simulate(trace_transfers, json!("latest"), json!([{ "stateOverrides": fresh }]))
-                .await?;
+        let roots = simulate(mode, json!("latest"), json!([{ "stateOverrides": fresh }])).await?;
         assert_eq!(roots, vec![json!(keccak256([0x80]))]);
-
-        // The default proof window is 0: an untouched passer still reuses genesis's root, but a
-        // write on genesis would need its historical trie, so the root is omitted.
-        let roots =
-            simulate(trace_transfers, json!("0x0"), json!([{}, { "calls": [write] }])).await?;
-        assert_eq!(roots, vec![genesis_root.clone(), Value::Null]);
     }
+
+    // Each block after a passer override counts its slots against a 1,000,000-slot budget:
+    // 3,000 slots over 256 blocks fit, 4,000 do not.
+    let large = |count: u64| -> Value {
+        let state: serde_json::Map<String, Value> = (1..=count)
+            .map(|key| (B256::from(U256::from(key)).to_string(), json!(B256::with_last_byte(1))))
+            .collect();
+        json!([
+            { "stateOverrides": { (passer.to_string()): { "state": state } } },
+            { "blockOverrides": { "number": "0x101" } },
+        ])
+    };
+    let roots = simulate(modes[0], json!("latest"), large(3_000)).await?;
+    assert_eq!(roots.len(), 256);
+    assert!(roots.iter().all(|root| *root == roots[0]), "filler blocks keep the override's root");
+    let error = simulate(modes[0], json!("latest"), large(4_000)).await.unwrap_err();
+    assert!(error.to_string().contains("Client adjustable limit reached"), "{error}");
+
+    // Two blocks below the head, an untouched passer still reuses genesis's root, but a write
+    // needs the historical trie beyond the proof window, so the request fails.
+    harness.build_block_from_transactions(vec![]).await?;
+    assert_eq!(simulate(modes[0], json!("0x0"), json!([{}])).await?, vec![genesis_root]);
+    let error = simulate(modes[0], json!("0x0"), json!([{ "calls": [write] }])).await.unwrap_err();
+    assert!(error.to_string().contains("proof window"), "{error}");
     Ok(())
 }
