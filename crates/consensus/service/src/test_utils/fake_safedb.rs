@@ -77,7 +77,9 @@ impl SafeHeadListener for FakeSafeDB {
     ) -> Result<(), SafeDBError> {
         let entry =
             SafeHeadResponse { l1_block: l1_block.id(), safe_head: safe_head.block_info.id() };
-        self.state.lock().await.entries.insert(l1_block.number, entry);
+        let mut state = self.state.lock().await;
+        drop(state.entries.split_off(&(l1_block.number + 1)));
+        state.entries.insert(l1_block.number, entry);
         Ok(())
     }
 

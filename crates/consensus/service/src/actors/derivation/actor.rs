@@ -90,6 +90,9 @@ impl ResetRecovery {
     }
 
     fn finish(&mut self) {
+        if self.attempts == 0 && !self.from_step {
+            return;
+        }
         *self = Self::default();
         Metrics::derivation_pending_reset_attempts().set(0.0);
     }

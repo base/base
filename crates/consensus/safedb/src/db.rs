@@ -118,6 +118,8 @@ impl SafeHeadListener for SafeDB {
             let txn = db.begin_write()?;
             {
                 let mut table = txn.open_table(SAFE_HEADS)?;
+                // A later key can only come from a reorged L1 branch.
+                table.retain_in((Excluded(l1_number), Unbounded), |_, _| false)?;
                 table.insert(l1_number, &value)?;
             }
             txn.commit()?;
@@ -142,7 +144,7 @@ impl SafeHeadListener for SafeDB {
 
         tokio::task::spawn_blocking(move || -> Result<(), Box<dyn Error + Send + Sync>> {
             let txn = db.begin_write()?;
-            let entries_deleted: usize = {
+            let (entries_deleted, anchored) = {
                 let mut table = txn.open_table(SAFE_HEADS)?;
 
                 // Forward-scan from reset_origin to find the first entry whose L2 number
@@ -187,6 +189,7 @@ impl SafeHeadListener for SafeDB {
                     .next()
                     .transpose()?
                     .map(|(key, _)| key.value());
+                let anchored = later.is_none();
                 if let Some(later_l1) = later {
                     tracing::debug!(later_l1, "keeping later inclusion instead of origin anchor");
                 } else {
@@ -197,7 +200,7 @@ impl SafeHeadListener for SafeDB {
                     );
                     table.insert(reset_safe_head.l1_origin.number, &value)?;
                 }
-                deleted
+                (deleted, anchored)
             };
             txn.commit()?;
 
@@ -206,7 +209,7 @@ impl SafeHeadListener for SafeDB {
                 l2_number = reset_safe_head.block_info.number,
                 l2_hash = %reset_safe_head.block_info.hash,
                 entries_deleted,
-                was_noop = entries_deleted == 0,
+                was_noop = entries_deleted == 0 && !anchored,
                 "reset safe head",
             );
 
@@ -360,6 +363,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lower_canonical_inclusion_replaces_reorged_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = SafeDB::open(dir.path().join("test.redb")).unwrap();
+        let head = l2_block_info(0xAA, 42, 1, 100);
+        db.safe_head_updated(l2_block_info(0x99, 41, 1, 100), block_info(2, 103)).await.unwrap();
+        // An L1 reorg later orphans 106 but keeps the epoch origin canonical.
+        db.safe_head_updated(head, block_info(3, 106)).await.unwrap();
+        db.safe_head_reset(head).await.unwrap();
+        // The canonical branch includes the next block at a lower L1 height.
+        let next = l2_block_info(0xBB, 43, 1, 100);
+        db.safe_head_updated(next, block_info(4, 104)).await.unwrap();
+
+        for l1 in [104, 106, 120] {
+            let entry = db.safe_head_at_l1(l1).await.unwrap();
+            assert_eq!(
+                (entry.l1_block, entry.safe_head),
+                (block_info(4, 104).id(), next.block_info.id())
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn reset_truncates_orphans_without_backdating_past_a_retained_inclusion() {
         let dir = tempfile::tempdir().unwrap();
         let db = SafeDB::open(dir.path().join("test.redb")).unwrap();
@@ -450,7 +475,7 @@ mod tests {
             .unwrap();
 
         // Reset to L2=2000 with L1 origin at 200 — after all entries.
-        // No entries have L2 >= 2000 in the range [200..], so this is a no-op.
+        // No entries reach L2 2000, so nothing is deleted and the reset anchors at L1 200.
         let reset = l2_block_info(0xDD, 2000, 0x02, 200);
         db.safe_head_reset(reset).await.unwrap();
 

@@ -16,6 +16,7 @@ pub trait SafeHeadListener: Send + Sync + std::fmt::Debug {
     /// block is equal to or later than the epoch origin, and is the correct key for answering
     /// "after L1 block N was processed, what was the safe L2 head?"
     ///
+    /// Entries at later L1 blocks come from a reorged branch and are removed.
     /// When the inclusion block is unknown, call [`Self::safe_head_reset`] instead.
     async fn safe_head_updated(
         &self,
