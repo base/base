@@ -15,7 +15,7 @@ use futures::stream::{self, StreamExt};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use crate::{BondTxKind, ChallengeSubmitError, ChallengeSubmitter, ChallengerMetrics, GameScanner};
+use crate::{ChallengeSubmitError, ChallengeSubmitter, ChallengerMetrics, GameScanner};
 
 #[derive(Debug, Clone, Copy)]
 enum BondAction {
@@ -37,6 +37,8 @@ pub struct BondManagerConfig {
     pub lookback: u64,
     /// Interval between full discovery scans.
     pub discovery_interval: Duration,
+    /// Retry interval after a failed discovery scan (e.g. a transient `game_count()` RPC error).
+    pub retry_interval: Duration,
     /// Whether finality metrics are recorded.
     pub metrics_enabled: bool,
 }
@@ -51,6 +53,7 @@ pub struct BondManager<C: Clock> {
     l2_provider: Arc<dyn L2Provider>,
     lookback: u64,
     discovery_interval: Duration,
+    retry_interval: Duration,
     metrics_enabled: bool,
 }
 
@@ -79,6 +82,7 @@ impl<C: Clock> BondManager<C> {
             l2_provider,
             lookback: config.lookback,
             discovery_interval: config.discovery_interval,
+            retry_interval: config.retry_interval,
             metrics_enabled: config.metrics_enabled,
         }
     }
@@ -95,13 +99,20 @@ impl<C: Clock> BondManager<C> {
             return;
         }
 
-        info!(interval = ?self.discovery_interval, "bond manager starting");
+        info!(
+            interval = ?self.discovery_interval,
+            retry_interval = ?self.retry_interval,
+            "bond manager starting"
+        );
         while !cancel.is_cancelled() {
-            if let Err(e) =
-                self.discover_claimable_games(&*verifier_client, &submitter, &cancel).await
-            {
-                warn!(error = %e, "bond discovery scan failed");
-            }
+            let sleep_duration =
+                match self.discover_claimable_games(&*verifier_client, &submitter, &cancel).await {
+                    Ok(()) => self.discovery_interval,
+                    Err(e) => {
+                        warn!(error = %e, "bond discovery scan failed");
+                        self.retry_interval.min(self.discovery_interval)
+                    }
+                };
 
             if cancel.is_cancelled() {
                 break;
@@ -110,7 +121,7 @@ impl<C: Clock> BondManager<C> {
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => break,
-                () = self.clock.sleep(self.discovery_interval) => {}
+                () = self.clock.sleep(sleep_duration) => {}
             }
         }
         info!("bond manager shutting down");
@@ -372,7 +383,9 @@ impl<C: Clock> BondManager<C> {
     ) -> Result<Option<u64>, ChallengeSubmitError> {
         let calldata = encode_resolve_calldata();
         match submitter
-            .send_bond_tx(game_address, game_address, calldata, BondTxKind::Resolve, cancel)
+            .send_bond_tx(game_address, game_address, calldata, cancel, || {
+                info!(game = %game_address, "submitting resolve transaction");
+            })
             .await
         {
             Ok(Some(tx_hash)) => {
@@ -517,13 +530,10 @@ impl<C: Clock> BondManager<C> {
     ) -> Result<bool, ChallengeSubmitError> {
         let calldata = encode_claim_credit_calldata();
         let result = submitter
-            .send_bond_tx(
-                game_address,
-                game_address,
-                calldata,
-                BondTxKind::ClaimCredit(step),
-                cancel,
-            )
+            .send_bond_tx(game_address, game_address, calldata, cancel, || {
+                ChallengerMetrics::claim_credit_tx_submitted_total().increment(1);
+                info!(game = %game_address, step, "submitting claimCredit transaction");
+            })
             .await;
         match &result {
             Ok(Some(tx_hash)) => {
@@ -573,12 +583,16 @@ mod tests {
         io::{ErrorKind, Read, Write},
         net::TcpListener,
         pin::Pin,
-        sync::Arc,
-        task::{Context, Waker},
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
         thread,
     };
 
-    use alloy_primitives::B256;
+    use alloy_primitives::{B256, Bytes, U256};
+    use async_trait::async_trait;
+    use base_proof_contracts::{ContractError, GameAtIndex};
     use futures::stream::BoxStream;
     #[cfg(feature = "metrics")]
     use metrics_util::{
@@ -590,7 +604,7 @@ mod tests {
     use crate::test_utils::{
         GatedTxManager, MockAggregateVerifier, MockDisputeGameFactory, MockL2Provider,
         MockTxManager, TEST_DISCOVERY_INTERVAL, addr, build_test_header_and_account, factory_game,
-        mock_state, receipt_with_status,
+        mock_state, poll_until_parked, receipt_with_status,
     };
 
     struct FixedClock {
@@ -668,6 +682,7 @@ mod tests {
                 l1_rpc_url: "http://localhost:8545".parse().unwrap(),
                 lookback: 1000,
                 discovery_interval: TEST_DISCOVERY_INTERVAL,
+                retry_interval: Duration::from_secs(12),
                 metrics_enabled,
             },
             factory,
@@ -711,6 +726,7 @@ mod tests {
                 l1_rpc_url: rpc_url,
                 lookback: 1000,
                 discovery_interval: TEST_DISCOVERY_INTERVAL,
+                retry_interval: Duration::from_secs(12),
                 metrics_enabled,
             },
             factory,
@@ -884,6 +900,7 @@ mod tests {
                 l1_rpc_url: "http://localhost:8545".parse().unwrap(),
                 lookback: 1000,
                 discovery_interval: TEST_DISCOVERY_INTERVAL,
+                retry_interval: Duration::from_secs(12),
                 metrics_enabled: true,
             },
             factory,
@@ -1007,6 +1024,7 @@ mod tests {
                 l1_rpc_url: "http://localhost:8545".parse().unwrap(),
                 lookback: 1000,
                 discovery_interval: interval,
+                retry_interval: Duration::from_secs(12),
                 metrics_enabled: false,
             },
             factory,
@@ -1244,12 +1262,17 @@ mod tests {
         dispute_started.notified().await;
 
         let mut bond_fut = std::pin::pin!(mgr.run(
-            verifier as Arc<dyn AggregateVerifierClient>,
+            Arc::clone(&verifier) as Arc<dyn AggregateVerifierClient>,
             submitter.clone(),
             cancel.clone(),
         ));
-        let mut cx = Context::from_waker(Waker::noop());
-        assert!(bond_fut.as_mut().poll(&mut cx).is_pending());
+        poll_until_parked(bond_fut.as_mut());
+        assert_eq!(
+            verifier.game_over_reads.lock().unwrap().as_slice(),
+            &[bond_game],
+            "bond discovery must finish game_over and park on send_lock before cancellation",
+        );
+        assert_eq!(calls.lock().unwrap().len(), 1);
 
         // Shutdown cancels the queued bond send immediately while the dispute keeps running.
         cancel.cancel();
@@ -1298,12 +1321,16 @@ mod tests {
             });
             dispute_started.notified().await;
 
-            // Single poll drives discover_claimable_games past discovery and into send_claim_credit's
-            // send_lock wait behind the in-flight dispute.
+            // Drive discover_claimable_games until it finishes bond_claimed and parks on
+            // send_lock behind the in-flight dispute.
             let mut bond_fut =
                 std::pin::pin!(mgr.discover_claimable_games(&*verifier, &submitter, &cancel));
-            let mut cx = Context::from_waker(Waker::noop());
-            assert!(bond_fut.as_mut().poll(&mut cx).is_pending());
+            poll_until_parked(bond_fut.as_mut());
+            assert_eq!(
+                verifier.bond_claimed_reads.lock().unwrap().as_slice(),
+                &[addr(0)],
+                "bond discovery must finish bond_claimed and park on send_lock before cancellation",
+            );
 
             cancel.cancel();
             bond_fut.await.unwrap();
@@ -1461,14 +1488,13 @@ mod tests {
             B256::ZERO,
             crate::DisputeIntent::Challenge,
         ));
-        let mut cx = Context::from_waker(Waker::noop());
-        assert!(dispute_fut.as_mut().poll(&mut cx).is_pending());
+        poll_until_parked(dispute_fut.as_mut());
 
         // Cancelling shutdown must not drop the already-started bond send mid-flight or
         // let the dispute overtake it on the shared tx manager.
         cancel.cancel();
-        assert!(bond_fut.as_mut().poll(&mut cx).is_pending());
-        assert!(dispute_fut.as_mut().poll(&mut cx).is_pending());
+        poll_until_parked(bond_fut.as_mut());
+        poll_until_parked(dispute_fut.as_mut());
         assert!(!tx_manager.dropped_mid_send());
 
         // Once the in-flight bond tx finishes, BondManager exits and the dispute drains cleanly.
@@ -1476,5 +1502,95 @@ mod tests {
         let ((), dispute_res) = tokio::join!(bond_fut, dispute_fut);
         assert_eq!(dispute_res.unwrap(), dispute_tx_hash);
         assert!(!tx_manager.dropped_mid_send());
+    }
+
+    #[tokio::test]
+    async fn run_retries_at_retry_interval_after_scan_error_then_resumes_discovery_interval() {
+        #[derive(Debug)]
+        struct FlakyFactory {
+            attempts: AtomicUsize,
+            inner: MockDisputeGameFactory,
+        }
+
+        #[async_trait]
+        impl DisputeGameFactoryClient for FlakyFactory {
+            async fn game_count(&self) -> Result<u64, ContractError> {
+                if self.attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Err(ContractError::Validation("transient game_count error".into()));
+                }
+                self.inner.game_count().await
+            }
+
+            async fn game_at_index(&self, index: u64) -> Result<GameAtIndex, ContractError> {
+                self.inner.game_at_index(index).await
+            }
+
+            async fn init_bonds(&self, game_type: u32) -> Result<U256, ContractError> {
+                self.inner.init_bonds(game_type).await
+            }
+
+            async fn game_impls(&self, game_type: u32) -> Result<Address, ContractError> {
+                self.inner.game_impls(game_type).await
+            }
+
+            async fn games(
+                &self,
+                game_type: u32,
+                root_claim: B256,
+                extra_data: Bytes,
+            ) -> Result<Address, ContractError> {
+                self.inner.games(game_type, root_claim, extra_data).await
+            }
+        }
+
+        let claim_addr = claim_addr();
+        let factory = Arc::new(FlakyFactory {
+            attempts: AtomicUsize::new(0),
+            inner: MockDisputeGameFactory::new(vec![]),
+        });
+        let verifier = Arc::new(MockAggregateVerifier::new(HashMap::new()));
+        let (submitter, _) = bond_submitter(vec![]);
+
+        let sleep_started = Arc::new(tokio::sync::Notify::new());
+        let sleep_release = Arc::new(tokio::sync::Notify::new());
+        let sleep_durations = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let clock = NotifyingClock {
+            wall_unix: 2_000_000_000,
+            sleep_started: Arc::clone(&sleep_started),
+            sleep_release: Arc::clone(&sleep_release),
+            sleep_durations: Arc::clone(&sleep_durations),
+        };
+        let discovery_interval = Duration::from_secs(300);
+        let retry_interval = Duration::from_secs(12);
+        let mgr = BondManager::new(
+            BondManagerConfig {
+                claim_addresses: vec![claim_addr],
+                l1_rpc_url: "http://localhost:8545".parse().unwrap(),
+                lookback: 1000,
+                discovery_interval,
+                retry_interval,
+                metrics_enabled: false,
+            },
+            factory,
+            Arc::new(MockL2Provider::default()),
+            clock,
+        );
+        let cancel = CancellationToken::new();
+
+        let handle = tokio::spawn(mgr.run(
+            verifier as Arc<dyn AggregateVerifierClient>,
+            submitter,
+            cancel.clone(),
+        ));
+
+        sleep_started.notified().await;
+        assert_eq!(*sleep_durations.lock().unwrap(), vec![retry_interval]);
+
+        sleep_release.notify_one();
+        sleep_started.notified().await;
+        assert_eq!(*sleep_durations.lock().unwrap(), vec![retry_interval, discovery_interval]);
+
+        cancel.cancel();
+        handle.await.unwrap();
     }
 }

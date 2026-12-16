@@ -1,6 +1,6 @@
 //! Anchor root update management.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use alloy_primitives::Address;
 use base_proof_contracts::{
@@ -9,12 +9,12 @@ use base_proof_contracts::{
     game_lookup_key, resolve_intervals,
 };
 use base_proof_rpc::L2Provider;
-use base_tx_manager::TxManager;
+use base_tx_manager::{TxManager, TxManagerError};
 use futures::stream::{self, StreamExt};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use crate::{BondTxKind, ChallengeSubmitter, ChallengerMetrics, OutputValidator};
+use crate::{ChallengeSubmitError, ChallengeSubmitter, ChallengerMetrics, OutputValidator};
 
 /// Best-effort updater for the `AnchorStateRegistry`.
 pub struct AnchorUpdater {
@@ -54,6 +54,31 @@ impl AnchorUpdater {
         }
     }
 
+    /// Runs the anchor update polling loop until `cancel` is triggered.
+    pub async fn run<T: TxManager>(
+        mut self,
+        verifier_client: Arc<dyn AggregateVerifierClient>,
+        submitter: ChallengeSubmitter<T>,
+        poll_interval: Duration,
+        cancel: CancellationToken,
+    ) {
+        info!(interval = ?poll_interval, "anchor updater starting");
+        while !cancel.is_cancelled() {
+            self.poll(&*verifier_client, &submitter, &cancel).await;
+
+            if cancel.is_cancelled() {
+                break;
+            }
+
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => break,
+                () = tokio::time::sleep(poll_interval) => {}
+            }
+        }
+        info!("anchor updater shutting down");
+    }
+
     /// Finds the next game after the anchor game and advances the anchor root if it is ready.
     pub async fn poll<T: TxManager>(
         &mut self,
@@ -64,11 +89,30 @@ impl AnchorUpdater {
         if cancel.is_cancelled() {
             return;
         }
+
+        let candidate = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return,
+            candidate = self.find_ready_update(verifier_client) => candidate,
+        };
+        let Some((game_address, asr_address, game_l2_block)) = candidate else {
+            return;
+        };
+
+        if Self::submit_update(game_address, asr_address, game_l2_block, submitter, cancel).await {
+            self.cached_next_game = None;
+        }
+    }
+
+    async fn find_ready_update(
+        &mut self,
+        verifier_client: &dyn AggregateVerifierClient,
+    ) -> Option<(Address, Address, u64)> {
         let anchor = match self.anchor_registry_client.anchor_snapshot().await {
             Ok(anchor) => anchor,
             Err(e) => {
                 warn!(error = %e, "failed to read anchor snapshot for anchor update");
-                return;
+                return None;
             }
         };
 
@@ -76,11 +120,8 @@ impl AnchorUpdater {
             Some((cached_anchor, address)) if cached_anchor == anchor => address,
             _ => {
                 self.cached_next_game = None;
-                let Some(address) =
-                    self.next_game(verifier_client, anchor.anchor_root, anchor.anchor_game).await
-                else {
-                    return;
-                };
+                let address =
+                    self.next_game(verifier_client, anchor.anchor_root, anchor.anchor_game).await?;
                 self.cached_next_game = Some((anchor, address));
                 address
             }
@@ -90,7 +131,7 @@ impl AnchorUpdater {
             Ok(GameStatus::DefenderWins) => {}
             Ok(GameStatus::InProgress) => {
                 debug!(game = %game_address, "anchor update waiting for next game");
-                return;
+                return None;
             }
             Ok(status) => {
                 debug!(
@@ -99,17 +140,15 @@ impl AnchorUpdater {
                     "next game cannot update anchor"
                 );
                 self.cached_next_game = None;
-                return;
+                return None;
             }
             Err(e) => {
                 warn!(game = %game_address, error = %e, "failed to read next game status for anchor update");
-                return;
+                return None;
             }
         }
 
-        if Self::try_update(game_address, verifier_client, submitter, cancel).await {
-            self.cached_next_game = None;
-        }
+        Self::preflight_update(game_address, verifier_client).await
     }
 
     async fn next_game(
@@ -218,17 +257,15 @@ impl AnchorUpdater {
         }
     }
 
-    async fn try_update<T: TxManager>(
+    async fn preflight_update(
         game_address: Address,
         verifier_client: &dyn AggregateVerifierClient,
-        submitter: &ChallengeSubmitter<T>,
-        cancel: &CancellationToken,
-    ) -> bool {
+    ) -> Option<(Address, Address, u64)> {
         let asr_address = match verifier_client.anchor_state_registry(game_address).await {
             Ok(address) => address,
             Err(e) => {
                 warn!(game = %game_address, error = %e, "failed to read anchor registry for game");
-                return false;
+                return None;
             }
         };
 
@@ -236,11 +273,11 @@ impl AnchorUpdater {
             Ok(true) => {}
             Ok(false) => {
                 debug!(game = %game_address, asr = %asr_address, "anchor update waiting for finality");
-                return false;
+                return None;
             }
             Err(e) => {
                 warn!(game = %game_address, asr = %asr_address, error = %e, "failed to read game finality for anchor update");
-                return false;
+                return None;
             }
         }
 
@@ -248,7 +285,7 @@ impl AnchorUpdater {
             Ok(preflight) => preflight,
             Err(e) => {
                 warn!(game = %game_address, asr = %asr_address, error = %e, "failed to read anchor preflight");
-                return false;
+                return None;
             }
         };
 
@@ -264,7 +301,7 @@ impl AnchorUpdater {
             );
             ChallengerMetrics::anchor_update_tx_outcome_total(ChallengerMetrics::STATUS_SKIPPED)
                 .increment(1);
-            return false;
+            return None;
         }
 
         if preflight.paused || !preflight.respected {
@@ -275,14 +312,14 @@ impl AnchorUpdater {
                 respected = preflight.respected,
                 "anchor update waiting for registry eligibility"
             );
-            return false;
+            return None;
         }
 
         let game_info = match verifier_client.game_info(game_address).await {
             Ok(info) => info,
             Err(e) => {
                 warn!(game = %game_address, asr = %asr_address, error = %e, "failed to read game info for anchor update");
-                return false;
+                return None;
             }
         };
 
@@ -296,12 +333,28 @@ impl AnchorUpdater {
             );
             ChallengerMetrics::anchor_update_tx_outcome_total(ChallengerMetrics::STATUS_SKIPPED)
                 .increment(1);
-            return false;
+            return None;
         }
 
+        Some((game_address, asr_address, game_info.l2_block_number))
+    }
+
+    async fn submit_update<T: TxManager>(
+        game_address: Address,
+        asr_address: Address,
+        game_l2_block: u64,
+        submitter: &ChallengeSubmitter<T>,
+        cancel: &CancellationToken,
+    ) -> bool {
         let calldata = encode_set_anchor_state_calldata(game_address);
         match submitter
-            .send_bond_tx(game_address, asr_address, calldata, BondTxKind::AnchorUpdate, cancel)
+            .send_bond_tx(game_address, asr_address, calldata, cancel, || {
+                info!(
+                    game = %game_address,
+                    asr = %asr_address,
+                    "submitting anchor update transaction"
+                );
+            })
             .await
         {
             Ok(Some(tx_hash)) => {
@@ -315,7 +368,7 @@ impl AnchorUpdater {
                     ChallengerMetrics::STATUS_SUCCESS,
                 )
                 .increment(1);
-                ChallengerMetrics::anchor_l2_block_number().set(game_info.l2_block_number as f64);
+                ChallengerMetrics::anchor_l2_block_number().set(game_l2_block as f64);
                 true
             }
             Ok(None) => {
@@ -323,6 +376,20 @@ impl AnchorUpdater {
                     game = %game_address,
                     asr = %asr_address,
                     "anchor update cancelled before send"
+                );
+                false
+            }
+            Err(e)
+                if cancel.is_cancelled()
+                    && matches!(
+                        e,
+                        ChallengeSubmitError::TxManager(TxManagerError::ChannelClosed)
+                    ) =>
+            {
+                debug!(
+                    game = %game_address,
+                    asr = %asr_address,
+                    "anchor update interrupted by shutdown"
                 );
                 false
             }
@@ -655,5 +722,103 @@ mod tests {
             tx_manager.recorded_calls().is_empty(),
             "slow-cadence intervals build a different UUID, so no game is found"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_submits_update_and_exits_cleanly_on_cancel() {
+        let game = addr(1);
+        let tx_hash = B256::repeat_byte(0xDD);
+        let factory = Arc::new(MockDisputeGameFactory::new(vec![]));
+        let anchor_registry = Arc::new(MockAnchorStateRegistry::new(Address::ZERO));
+        let mut l2 = MockL2Provider::default();
+        let output_root = insert_l2_block(&mut l2, BLOCK_INTERVAL);
+        insert_next_game(&factory, ASR_ADDRESS, output_root, game);
+        let mut state = mock_state(GameStatus::DefenderWins, Address::ZERO, 100);
+        state.anchor_state_registry = ASR_ADDRESS;
+
+        let verifier = Arc::new(verifier(HashMap::from([(game, state)])));
+        let tx_started = Arc::new(tokio::sync::Notify::new());
+        let tx_release = Arc::new(tokio::sync::Notify::new());
+        let mut tx_manager = crate::test_utils::GatedTxManager::new(
+            Some(ASR_ADDRESS),
+            Arc::clone(&tx_started),
+            Arc::clone(&tx_release),
+        );
+        tx_manager.tx_hash = tx_hash;
+        let submitter = ChallengeSubmitter::new(tx_manager.clone());
+        let cancel = CancellationToken::new();
+
+        let updater = updater(factory, anchor_registry, Arc::new(l2));
+        let handle = tokio::spawn(updater.run(
+            verifier as Arc<dyn AggregateVerifierClient>,
+            submitter,
+            Duration::from_secs(12),
+            cancel.clone(),
+        ));
+
+        tx_started.notified().await;
+        cancel.cancel();
+        tx_release.notify_one();
+        handle.await.unwrap();
+
+        let calls = tx_manager.recorded_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].tx_data, encode_set_anchor_state_calldata(game));
+        assert_eq!(calls[0].to, Some(ASR_ADDRESS));
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn shutdown_channel_closed_does_not_record_anchor_error_metric() {
+        use metrics_util::{MetricKind, debugging::DebuggingRecorder};
+
+        let game = addr(1);
+        let factory = Arc::new(MockDisputeGameFactory::new(vec![]));
+        let anchor_registry = Arc::new(MockAnchorStateRegistry::new(Address::ZERO));
+        let mut l2 = MockL2Provider::default();
+        let output_root = insert_l2_block(&mut l2, BLOCK_INTERVAL);
+        insert_next_game(&factory, ASR_ADDRESS, output_root, game);
+        let mut state = mock_state(GameStatus::DefenderWins, Address::ZERO, 100);
+        state.anchor_state_registry = ASR_ADDRESS;
+
+        let verifier = verifier(HashMap::from([(game, state)]));
+        let tx_started = Arc::new(tokio::sync::Notify::new());
+        let tx_release = Arc::new(tokio::sync::Notify::new());
+        let mut tx_manager = crate::test_utils::GatedTxManager::new(
+            Some(ASR_ADDRESS),
+            Arc::clone(&tx_started),
+            Arc::clone(&tx_release),
+        );
+        tx_manager.response_is_closed = true;
+        let submitter = ChallengeSubmitter::new(tx_manager);
+        let mut updater = updater(factory, anchor_registry, Arc::new(l2));
+        let cancel = CancellationToken::new();
+
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        metrics::with_local_recorder(&recorder, || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("test runtime must build")
+                .block_on(async {
+                    let mut poll_fut = std::pin::pin!(updater.poll(&verifier, &submitter, &cancel));
+                    tokio::select! {
+                        () = &mut poll_fut => panic!("poll finished before tx started"),
+                        () = tx_started.notified() => {}
+                    }
+                    cancel.cancel();
+                    tx_release.notify_one();
+                    poll_fut.await;
+                });
+        });
+
+        let snapshot = snapshotter.snapshot().into_vec();
+        let has_error = snapshot.iter().any(|(key, _, _, _)| {
+            key.kind() == MetricKind::Counter
+                && key.key().name() == "base_challenger.anchor_update_tx_outcome_total"
+                && key.key().labels().any(|l| l.key() == "status" && l.value() == "error")
+        });
+        assert!(!has_error);
     }
 }

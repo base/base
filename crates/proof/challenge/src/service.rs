@@ -1,7 +1,6 @@
 //! Full challenger service lifecycle.
 
 use std::{
-    future::Future,
     pin::Pin,
     sync::{
         Arc,
@@ -47,12 +46,14 @@ impl ChallengerService {
     /// unconfirmable transaction.
     pub const DEFAULT_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
-    /// Maximum time to wait for the background bond task to exit after
-    /// [`SimpleTxManager`] has been closed before aborting it.
+    /// Maximum time to wait for remaining tasks (`driver`, `anchor updater`,
+    /// `bond manager`) to exit after [`SimpleTxManager`] has been closed before
+    /// aborting them.
     ///
-    /// Bounds shutdown even if the bond task is stuck inside an uncancellable
-    /// L1 RPC call after transaction submission has already been closed.
-    pub const DEFAULT_BOND_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+    /// Bounds shutdown symmetrically even if any task is stuck inside an
+    /// uncancellable RPC call after transaction submission has already been
+    /// closed.
+    pub const DEFAULT_TASK_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
     /// Runs the full challenger service lifecycle.
     ///
@@ -102,14 +103,14 @@ impl ChallengerService {
         )
         .await
         .map_err(|e| eyre::eyre!("failed to construct tx manager: {e}"))?;
-        // Driver and BondManager share one SimpleTxManager, serialized through
-        // ChallengeSubmitter's send mutex so TxManager::send() stays single-flight
-        // (gas estimation runs before nonce allocation, avoiding both concurrent
-        // SendTimeout nonce-reset collisions and pre-publish nonce-gap deadlocks).
-        // Running BondManager in the background keeps L1 discovery and reads out of
-        // Driver::step() and caps dispute waiting to at most the single in-flight
-        // bond tx; a dedicated bond signer remains a follow-up to eliminate single-tx
-        // head-of-line waiting on the shared EOA.
+        // Driver, AnchorUpdater, and BondManager share one SimpleTxManager, serialized
+        // through ChallengeSubmitter's FIFO send mutex so TxManager::send() stays
+        // single-flight (gas estimation runs before nonce allocation, avoiding both
+        // concurrent SendTimeout nonce-reset collisions and pre-publish nonce-gap
+        // deadlocks). Running AnchorUpdater and BondManager in the background keeps
+        // maintenance reads and tx confirmation waits out of Driver::step(), while the
+        // finite tx_send_timeout default (10m) bounds worst-case shared-EOA waits; a
+        // dedicated bond signer remains a follow-up to remove EOA contention altogether.
         let submitter = ChallengeSubmitter::new(tx_manager.clone());
 
         let read_provider = RootProvider::new_http(l1_rpc_url.clone());
@@ -181,6 +182,7 @@ impl ChallengerService {
                     l1_rpc_url,
                     lookback: config.bond_discovery_lookback_games,
                     discovery_interval: config.bond_discovery_interval,
+                    retry_interval: config.poll_interval,
                     metrics_enabled: config.metrics.enabled,
                 },
                 Arc::clone(&factory_client),
@@ -201,6 +203,13 @@ impl ChallengerService {
             cancel.clone(),
         ));
 
+        let anchor_handle = tokio::spawn(anchor_updater.run(
+            Arc::clone(&verifier_client),
+            submitter.clone(),
+            config.poll_interval,
+            cancel.child_token(),
+        ));
+
         let bond_handle = bond_manager.map(|bond_manager| {
             tokio::spawn(bond_manager.run(
                 Arc::clone(&verifier_client),
@@ -216,12 +225,12 @@ impl ChallengerService {
             submitter,
             l1_provider,
             verifier_client,
-            anchor_updater,
             poll_interval: config.poll_interval,
             max_proof_duration: config.max_proof_duration,
             tee_submit_retry_limit: config.tee_submit_retry_limit,
             cancel: cancel.child_token(),
         });
+        let driver_handle = tokio::spawn(driver.run());
 
         // Signal readiness immediately after initialization — the driver loop
         // itself is purely operational work that should not gate readiness probes.
@@ -231,13 +240,18 @@ impl ChallengerService {
         let result = Self::run_until_shutdown(
             &cancel,
             &ready,
-            driver.run(),
+            driver_handle,
+            anchor_handle,
             bond_handle,
-            health_handle,
-            Self::DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
             || tx_manager.close(),
         )
         .await;
+
+        match health_handle.await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => warn!(error = %e, "Health server error during shutdown"),
+            Err(e) => warn!(error = %e, "Health server task panicked"),
+        }
 
         signal_handle.abort();
         match signal_handle.await {
@@ -250,20 +264,15 @@ impl ChallengerService {
         result
     }
 
-    async fn run_until_shutdown<D, H>(
+    async fn run_until_shutdown(
         cancel: &CancellationToken,
         ready: &AtomicBool,
-        driver: D,
+        driver_handle: JoinHandle<()>,
+        anchor_handle: JoinHandle<()>,
         mut bond_handle: Option<JoinHandle<()>>,
-        health_handle: H,
-        shutdown_drain_timeout: Duration,
         close_tx_manager: impl FnOnce(),
-    ) -> Result<()>
-    where
-        D: Future<Output = ()>,
-        H: Future<Output = std::result::Result<Result<()>, JoinError>>,
-    {
-        // Drop guard ensures child tasks are cancelled even if the driver future panics.
+    ) -> Result<()> {
+        // Drop guard ensures child tasks are cancelled even if this future is dropped early.
         let cancel_guard = cancel.clone().drop_guard();
         let mut close_tx_manager = Some(close_tx_manager);
         let mut close_once = || {
@@ -271,90 +280,151 @@ impl ChallengerService {
                 close();
             }
         };
-        tokio::pin!(driver);
 
+        let mut driver_handle = Some(driver_handle);
+        let mut anchor_handle = Some(anchor_handle);
         let mut drain_deadline: Option<Pin<Box<tokio::time::Sleep>>> = None;
-        let mut forced_close = false;
-        let mut bond_exit = None;
+        let mut first_error: Option<eyre::Report> = None;
+
         loop {
             tokio::select! {
-                () = &mut driver => break,
+                result = async {
+                    driver_handle.as_mut().expect("guarded").await
+                }, if driver_handle.is_some() => {
+                    driver_handle = None;
+                    if let Err(e) = result {
+                        warn!(error = %e, "Driver task panicked, shutting down...");
+                        first_error = first_error
+                            .or_else(|| Some(eyre::eyre!("driver task panicked: {e}")));
+                    }
+                    break;
+                }
                 () = cancel.cancelled(), if drain_deadline.is_none() => {
                     ready.store(false, Ordering::SeqCst);
-                    drain_deadline = Some(Box::pin(tokio::time::sleep(shutdown_drain_timeout)));
+                    drain_deadline =
+                        Some(Box::pin(tokio::time::sleep(Self::DEFAULT_SHUTDOWN_DRAIN_TIMEOUT)));
                 }
                 () = async {
                     drain_deadline.as_mut().expect("guarded").await;
-                }, if drain_deadline.is_some() && !forced_close => {
-                    forced_close = true;
+                }, if drain_deadline.is_some() => {
                     warn!(
-                        timeout = ?shutdown_drain_timeout,
+                        timeout = ?Self::DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
                         "Shutdown drain timeout elapsed; closing transaction manager"
                     );
-                    close_once();
+                    break;
+                }
+                result = async {
+                    anchor_handle.as_mut().expect("guarded").await
+                }, if anchor_handle.is_some() => {
+                    anchor_handle = None;
+                    let err = Self::handle_background_exit(
+                        "anchor updater",
+                        result,
+                        cancel,
+                        ready,
+                        &mut drain_deadline,
+                    );
+                    first_error = first_error.or(err);
                 }
                 result = async {
                     bond_handle.as_mut().expect("guarded").await
                 }, if bond_handle.is_some() => {
                     bond_handle = None;
-                    let unexpected = !cancel.is_cancelled();
-                    ready.store(false, Ordering::SeqCst);
-                    if unexpected {
-                        cancel.cancel();
-                    }
-                    drain_deadline
-                        .get_or_insert_with(|| Box::pin(tokio::time::sleep(shutdown_drain_timeout)));
-                    bond_exit = match result {
-                        Ok(()) if unexpected => {
-                            Some(eyre::eyre!("bond manager task exited unexpectedly"))
-                        }
-                        Ok(()) => None,
-                        Err(e) => Some(eyre::eyre!("bond manager task panicked: {e}")),
-                    };
-                    if let Some(ref err) = bond_exit {
-                        warn!(error = %err, "Bond manager stopped unexpectedly, shutting down...");
-                    }
+                    let err = Self::handle_background_exit(
+                        "bond manager",
+                        result,
+                        cancel,
+                        ready,
+                        &mut drain_deadline,
+                    );
+                    first_error = first_error.or(err);
                 }
             }
         }
         drop(cancel_guard);
 
-        info!("Driver stopped, shutting down...");
+        info!("Service shutting down...");
         ready.store(false, Ordering::SeqCst);
         close_once();
 
-        let bond_shutdown_err = if let Some(mut handle) = bond_handle {
-            let bond_timeout = shutdown_drain_timeout.min(Self::DEFAULT_BOND_SHUTDOWN_TIMEOUT);
-            match tokio::time::timeout(bond_timeout, &mut handle).await {
-                Ok(Ok(())) => None,
-                Ok(Err(e)) => {
-                    warn!(error = %e, "Bond manager task panicked during shutdown");
-                    Some(eyre::eyre!("bond manager task panicked: {e}"))
+        let shutdown_deadline = tokio::time::Instant::now() + Self::DEFAULT_TASK_SHUTDOWN_TIMEOUT;
+        let (driver_shutdown_err, anchor_shutdown_err, bond_shutdown_err) = tokio::join!(
+            async {
+                match driver_handle {
+                    Some(handle) => Self::shutdown_task("driver", handle, shutdown_deadline).await,
+                    None => None,
                 }
-                Err(_) => {
-                    warn!(
-                        timeout = ?bond_timeout,
-                        "Bond manager task did not exit after tx manager close; aborting"
-                    );
-                    handle.abort();
-                    let _ = handle.await;
-                    None
+            },
+            async {
+                match anchor_handle {
+                    Some(handle) => {
+                        Self::shutdown_task("anchor updater", handle, shutdown_deadline).await
+                    }
+                    None => None,
                 }
-            }
-        } else {
-            None
-        };
+            },
+            async {
+                match bond_handle {
+                    Some(handle) => {
+                        Self::shutdown_task("bond manager", handle, shutdown_deadline).await
+                    }
+                    None => None,
+                }
+            },
+        );
+        first_error =
+            first_error.or(driver_shutdown_err).or(anchor_shutdown_err).or(bond_shutdown_err);
 
-        match health_handle.await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => warn!(error = %e, "Health server error during shutdown"),
-            Err(e) => warn!(error = %e, "Health server task panicked"),
-        }
-
-        if let Some(err) = bond_exit.or(bond_shutdown_err) {
+        if let Some(err) = first_error {
             return Err(err);
         }
         Ok(())
+    }
+
+    fn handle_background_exit(
+        name: &'static str,
+        result: std::result::Result<(), JoinError>,
+        cancel: &CancellationToken,
+        ready: &AtomicBool,
+        drain_deadline: &mut Option<Pin<Box<tokio::time::Sleep>>>,
+    ) -> Option<eyre::Report> {
+        let unexpected = !cancel.is_cancelled();
+        ready.store(false, Ordering::SeqCst);
+        if unexpected {
+            cancel.cancel();
+        }
+        drain_deadline.get_or_insert_with(|| {
+            Box::pin(tokio::time::sleep(Self::DEFAULT_SHUTDOWN_DRAIN_TIMEOUT))
+        });
+        let err = match result {
+            Ok(()) if unexpected => Some(eyre::eyre!("{name} task exited unexpectedly")),
+            Ok(()) => None,
+            Err(e) => Some(eyre::eyre!("{name} task panicked: {e}")),
+        };
+        if let Some(ref err) = err {
+            warn!(task = name, error = %err, "Background task stopped unexpectedly, shutting down...");
+        }
+        err
+    }
+
+    async fn shutdown_task(
+        name: &'static str,
+        mut handle: JoinHandle<()>,
+        deadline: tokio::time::Instant,
+    ) -> Option<eyre::Report> {
+        match tokio::time::timeout_at(deadline, &mut handle).await {
+            Ok(Ok(())) => None,
+            Ok(Err(e)) => {
+                warn!(task = name, error = %e, "Task panicked during shutdown");
+                Some(eyre::eyre!("{name} task panicked: {e}"))
+            }
+            Err(_) => {
+                warn!(task = name, "Task did not exit after tx manager close; aborting");
+                handle.abort();
+                let _ = handle.await;
+                None
+            }
+        }
     }
 }
 
@@ -369,19 +439,16 @@ mod tests {
 
     use super::*;
 
-    fn spawn_health(cancel: &CancellationToken) -> JoinHandle<Result<()>> {
-        let health_cancel = cancel.child_token();
-        tokio::spawn(async move {
-            health_cancel.cancelled().await;
-            Ok(())
-        })
+    fn spawn_idle_task(cancel: &CancellationToken) -> JoinHandle<()> {
+        let task_cancel = cancel.child_token();
+        tokio::spawn(async move { task_cancel.cancelled().await })
     }
 
     async fn run_shutdown_case(
         cancel: &CancellationToken,
-        driver: impl Future<Output = ()>,
-        bond_handle: JoinHandle<()>,
-        timeout: Duration,
+        driver_handle: JoinHandle<()>,
+        anchor_handle: JoinHandle<()>,
+        bond_handle: Option<JoinHandle<()>>,
         on_close: impl FnOnce(),
     ) -> (Result<()>, bool, bool) {
         let ready = AtomicBool::new(true);
@@ -390,10 +457,9 @@ mod tests {
         let result = ChallengerService::run_until_shutdown(
             cancel,
             &ready,
-            driver,
-            Some(bond_handle),
-            spawn_health(cancel),
-            timeout,
+            driver_handle,
+            anchor_handle,
+            bond_handle,
             move || {
                 tx_closed_cb.store(true, Ordering::SeqCst);
                 on_close();
@@ -406,12 +472,30 @@ mod tests {
     #[tokio::test]
     async fn bond_task_panic_cancels_driver_and_fails_service() {
         let cancel = CancellationToken::new();
-        let driver_cancel = cancel.child_token();
-        let driver = async move { driver_cancel.cancelled().await };
+        let driver_handle = spawn_idle_task(&cancel);
+        let anchor_handle = spawn_idle_task(&cancel);
         let bond_handle = tokio::spawn(async { panic!("simulated bond manager panic") });
 
         let (result, ready, tx_closed) =
-            run_shutdown_case(&cancel, driver, bond_handle, Duration::from_secs(5), || {}).await;
+            run_shutdown_case(&cancel, driver_handle, anchor_handle, Some(bond_handle), || {})
+                .await;
+
+        assert!(result.is_err());
+        assert!(cancel.is_cancelled());
+        assert!(!ready);
+        assert!(tx_closed);
+    }
+
+    #[tokio::test]
+    async fn anchor_task_panic_cancels_driver_and_fails_service() {
+        let cancel = CancellationToken::new();
+        let driver_handle = spawn_idle_task(&cancel);
+        let anchor_handle = tokio::spawn(async { panic!("simulated anchor updater panic") });
+        let bond_handle = spawn_idle_task(&cancel);
+
+        let (result, ready, tx_closed) =
+            run_shutdown_case(&cancel, driver_handle, anchor_handle, Some(bond_handle), || {})
+                .await;
 
         assert!(result.is_err());
         assert!(cancel.is_cancelled());
@@ -422,12 +506,13 @@ mod tests {
     #[tokio::test]
     async fn bond_task_unexpected_exit_cancels_driver_and_fails_service() {
         let cancel = CancellationToken::new();
-        let driver_cancel = cancel.child_token();
-        let driver = async move { driver_cancel.cancelled().await };
+        let driver_handle = spawn_idle_task(&cancel);
+        let anchor_handle = spawn_idle_task(&cancel);
         let bond_handle = tokio::spawn(async {});
 
         let (result, ready, tx_closed) =
-            run_shutdown_case(&cancel, driver, bond_handle, Duration::from_secs(5), || {}).await;
+            run_shutdown_case(&cancel, driver_handle, anchor_handle, Some(bond_handle), || {})
+                .await;
 
         assert!(result.is_err());
         assert!(cancel.is_cancelled());
@@ -439,20 +524,21 @@ mod tests {
     async fn bond_task_exiting_before_driver_on_shutdown_succeeds() {
         let cancel = CancellationToken::new();
         let driver_finished = Arc::new(AtomicBool::new(false));
-        let bond_cancel = cancel.child_token();
         let driver_cancel = cancel.child_token();
         let driver_finished_ref = Arc::clone(&driver_finished);
 
-        let driver = async move {
+        let driver_handle = tokio::spawn(async move {
             driver_cancel.cancelled().await;
             tokio::task::yield_now().await;
             driver_finished_ref.store(true, Ordering::SeqCst);
-        };
-        let bond_handle = tokio::spawn(async move { bond_cancel.cancelled().await });
+        });
+        let anchor_handle = spawn_idle_task(&cancel);
+        let bond_handle = spawn_idle_task(&cancel);
         cancel.cancel();
 
         let (result, ready, tx_closed) =
-            run_shutdown_case(&cancel, driver, bond_handle, Duration::from_secs(5), || {}).await;
+            run_shutdown_case(&cancel, driver_handle, anchor_handle, Some(bond_handle), || {})
+                .await;
 
         assert!(result.is_ok());
         assert!(driver_finished.load(Ordering::SeqCst));
@@ -470,10 +556,11 @@ mod tests {
 
         let tx_closed_driver = Arc::clone(&tx_closed);
         let bond_exited_driver = Arc::clone(&bond_exited);
-        let driver = async move {
+        let driver_handle = tokio::spawn(async move {
             bond_exited_driver.notified().await;
             assert!(!tx_closed_driver.load(Ordering::SeqCst));
-        };
+        });
+        let anchor_handle = spawn_idle_task(&cancel);
         let bond_exited_task = Arc::clone(&bond_exited);
         let bond_handle = tokio::spawn(async move {
             bond_cancel.cancelled().await;
@@ -487,10 +574,9 @@ mod tests {
         let result = ChallengerService::run_until_shutdown(
             &cancel,
             &ready,
-            driver,
+            driver_handle,
+            anchor_handle,
             Some(bond_handle),
-            spawn_health(&cancel),
-            Duration::from_secs(5),
             move || tx_closed_cb.store(true, Ordering::SeqCst),
         )
         .await;
@@ -500,26 +586,60 @@ mod tests {
         assert!(tx_closed.load(Ordering::SeqCst));
     }
 
-    #[tokio::test]
-    async fn shutdown_drain_timeout_closes_tx_manager_and_aborts_stuck_bond_task() {
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_drain_timeout_lets_driver_exit_after_tx_manager_close() {
         let cancel = CancellationToken::new();
         let tx_closed_notify = Arc::new(tokio::sync::Notify::new());
+        let driver_exited_cleanly = Arc::new(AtomicBool::new(false));
         let driver_tx_closed_notify = Arc::clone(&tx_closed_notify);
-        let driver = async move { driver_tx_closed_notify.notified().await };
+        let driver_exited_ref = Arc::clone(&driver_exited_cleanly);
+        let driver_handle = tokio::spawn(async move {
+            driver_tx_closed_notify.notified().await;
+            driver_exited_ref.store(true, Ordering::SeqCst);
+        });
+        let anchor_handle = spawn_idle_task(&cancel);
         // Simulate a bond task stuck inside an uncancellable L1 RPC even after tx_manager closes.
         let bond_handle = tokio::spawn(std::future::pending::<()>());
 
-        let cancel_trigger = cancel.clone();
-        tokio::spawn(async move { cancel_trigger.cancel() });
+        cancel.cancel();
+
+        let (result, ready, tx_closed) = run_shutdown_case(
+            &cancel,
+            driver_handle,
+            anchor_handle,
+            Some(bond_handle),
+            move || tx_closed_notify.notify_waiters(),
+        )
+        .await;
+
+        assert!(result.is_ok());
+        assert!(driver_exited_cleanly.load(Ordering::SeqCst));
+        assert!(!ready);
+        assert!(tx_closed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_drain_timeout_closes_tx_manager_and_aborts_stuck_driver() {
+        let cancel = CancellationToken::new();
+        // Simulate driver, anchor, and bond all hung inside uncancellable RPCs.
+        let driver_handle = tokio::spawn(std::future::pending::<()>());
+        let anchor_handle = tokio::spawn(std::future::pending::<()>());
+        let bond_handle = tokio::spawn(std::future::pending::<()>());
+
+        cancel.cancel();
+        let start = tokio::time::Instant::now();
 
         let (result, ready, tx_closed) =
-            run_shutdown_case(&cancel, driver, bond_handle, Duration::from_millis(25), move || {
-                tx_closed_notify.notify_waiters()
-            })
-            .await;
+            run_shutdown_case(&cancel, driver_handle, anchor_handle, Some(bond_handle), || {})
+                .await;
 
         assert!(result.is_ok());
         assert!(!ready);
         assert!(tx_closed);
+        assert_eq!(
+            start.elapsed(),
+            ChallengerService::DEFAULT_SHUTDOWN_DRAIN_TIMEOUT
+                + ChallengerService::DEFAULT_TASK_SHUTDOWN_TIMEOUT
+        );
     }
 }

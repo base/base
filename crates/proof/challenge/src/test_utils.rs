@@ -3,10 +3,13 @@
 
 use std::{
     collections::{HashMap, VecDeque},
+    future::Future,
+    pin::Pin,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
+    task::{Context, Wake, Waker},
     time::Duration,
 };
 
@@ -244,6 +247,10 @@ pub struct MockAggregateVerifier {
     pub delayed_weth_reads: Mutex<Vec<Address>>,
     /// Addresses passed to the interval reads, used by tests that assert read counts.
     pub intermediate_block_interval_reads: Mutex<Vec<Address>>,
+    /// Addresses passed to `game_over`, used by tests that assert bond discovery progress.
+    pub game_over_reads: Mutex<Vec<Address>>,
+    /// Addresses passed to `bond_claimed`, used by tests that assert bond discovery progress.
+    pub bond_claimed_reads: Mutex<Vec<Address>>,
     /// `(block_interval, intermediate_block_interval)` returned for starting blocks
     /// below `fast_activation_block`.
     pub intervals: (u64, u64),
@@ -263,6 +270,8 @@ impl MockAggregateVerifier {
             status_reads: Mutex::new(Vec::new()),
             delayed_weth_reads: Mutex::new(Vec::new()),
             intermediate_block_interval_reads: Mutex::new(Vec::new()),
+            game_over_reads: Mutex::new(Vec::new()),
+            bond_claimed_reads: Mutex::new(Vec::new()),
             intervals: (10, 5),
             fast_activation_block: u64::MAX,
             fast_intervals: (10, 5),
@@ -420,6 +429,7 @@ impl AggregateVerifierClient for MockAggregateVerifier {
     }
 
     async fn game_over(&self, game_address: Address) -> Result<bool, ContractError> {
+        self.game_over_reads.lock().unwrap().push(game_address);
         self.get(game_address, |s| s.game_over)
     }
 
@@ -436,6 +446,7 @@ impl AggregateVerifierClient for MockAggregateVerifier {
     }
 
     async fn bond_claimed(&self, game_address: Address) -> Result<bool, ContractError> {
+        self.bond_claimed_reads.lock().unwrap().push(game_address);
         self.get(game_address, |s| s.bond_claimed)
     }
 
@@ -988,6 +999,39 @@ impl TxManager for GatedTxManager {
     fn sender_address(&self) -> Address {
         Address::ZERO
     }
+}
+
+/// Polls `fut` until it parks on an external waiter (returning `Poll::Pending` without
+/// self-waking), panicking if it resolves or keeps self-waking indefinitely.
+pub fn poll_until_parked<F: Future>(mut fut: Pin<&mut F>) {
+    struct FlagWaker(AtomicBool);
+
+    impl Wake for FlagWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let flag = Arc::new(FlagWaker(AtomicBool::new(false)));
+    let waker = Waker::from(Arc::clone(&flag));
+    let mut cx = Context::from_waker(&waker);
+
+    for _ in 0..1024 {
+        flag.0.store(false, Ordering::SeqCst);
+        assert!(
+            fut.as_mut().poll(&mut cx).is_pending(),
+            "future resolved instead of parking on external waiter",
+        );
+        if !flag.0.load(Ordering::SeqCst) {
+            return;
+        }
+    }
+
+    panic!("future kept self-waking without parking on external waiter");
 }
 
 /// Builds a minimal [`TransactionReceipt`] with the given status and hash.

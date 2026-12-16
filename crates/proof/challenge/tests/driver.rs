@@ -2,10 +2,8 @@
 
 use std::{
     collections::HashMap,
-    future::Future,
     num::NonZeroU64,
     sync::{Arc, Mutex},
-    task::{Context, Waker},
     time::Duration,
 };
 
@@ -13,19 +11,18 @@ use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::{Address, B256, Bytes, U256};
 use async_trait::async_trait;
 use base_challenger::{
-    AnchorUpdater, BondManager, BondManagerConfig, ChallengeSubmitter, ChallengerProofAdapter,
+    BondManager, BondManagerConfig, ChallengeSubmitter, ChallengerProofAdapter,
     DisputeProofManager, Driver, DriverComponents, GameScanner, OutputValidator,
     test_utils::{
         DEFAULT_L1_HEAD, DEFAULT_TEE_PROVER, GatedTxManager, MockAggregateVerifier,
-        MockAnchorStateRegistry, MockDisputeGameFactory, MockGameState, MockL1, MockL2Provider,
-        MockTxManager, MockZkProofProvider, MockZkProofState, addr, build_test_header_and_account,
-        factory_game, mock_anchor_registry, receipt_with_status,
+        MockDisputeGameFactory, MockGameState, MockL1, MockL2Provider, MockTxManager,
+        MockZkProofProvider, MockZkProofState, addr, build_test_header_and_account, factory_game,
+        mock_anchor_registry, poll_until_parked, receipt_with_status,
     },
 };
 use base_proof_contracts::{
-    AggregateVerifierClient, AnchorRoot, AnchorSnapshot, ContractError, DisputeGameFactoryClient,
-    DisputeKind, GameAtIndex, GameStatus, decode_dispute_calldata,
-    encode_set_anchor_state_calldata, game_lookup_key, invalid_proof_selector,
+    AggregateVerifierClient, ContractError, DisputeGameFactoryClient, DisputeKind, GameAtIndex,
+    GameStatus, decode_dispute_calldata, invalid_proof_selector,
 };
 use base_proof_primitives::Proposal;
 use base_proof_rpc::L1Provider;
@@ -125,13 +122,6 @@ fn test_driver_with_timeout(
         submitter,
         l1_provider,
         verifier_client: verifier as Arc<dyn AggregateVerifierClient>,
-        anchor_updater: AnchorUpdater::new(
-            factory,
-            anchor_registry,
-            l2_provider as Arc<dyn base_proof_rpc::L2Provider>,
-            Address::repeat_byte(0xAA),
-            1,
-        ),
         poll_interval: Duration::from_millis(10),
         max_proof_duration,
         tee_submit_retry_limit: 3,
@@ -1220,6 +1210,7 @@ async fn test_driver_scans_and_disputes_while_bond_claiming_is_blocked() {
             l1_rpc_url: "http://localhost:8545".parse().unwrap(),
             lookback: 1000,
             discovery_interval: Duration::from_secs(300),
+            retry_interval: Duration::from_secs(12),
             metrics_enabled: false,
         },
         Arc::clone(&factory),
@@ -1248,13 +1239,6 @@ async fn test_driver_scans_and_disputes_while_bond_claiming_is_blocked() {
         submitter: submitter.clone(),
         l1_provider: Arc::new(MockL1::failure("unused")),
         verifier_client: Arc::clone(&verifier) as Arc<dyn AggregateVerifierClient>,
-        anchor_updater: AnchorUpdater::new(
-            factory,
-            anchor_registry,
-            l2 as Arc<dyn base_proof_rpc::L2Provider>,
-            Address::repeat_byte(0xAA),
-            1,
-        ),
         poll_interval: Duration::from_millis(10),
         max_proof_duration: Duration::from_secs(4 * 60 * 60),
         tee_submit_retry_limit: 3,
@@ -1269,12 +1253,7 @@ async fn test_driver_scans_and_disputes_while_bond_claiming_is_blocked() {
     // Submitting the dispute must contend on ChallengeSubmitter's send_lock behind the single
     // in-flight bond tx rather than overlapping inside TxManager::send().
     let mut step2 = std::pin::pin!(driver.step());
-    let mut cx = Context::from_waker(Waker::noop());
-    assert!(
-        step2.as_mut().poll(&mut cx).is_pending(),
-        "driver finished submitting dispute without contending on send_lock (max_in_flight={})",
-        tx_manager.max_in_flight(),
-    );
+    poll_until_parked(step2.as_mut());
     assert_eq!(
         zk.state.lock().unwrap().get_proof_log.len(),
         1,
@@ -1344,92 +1323,33 @@ impl DisputeGameFactoryClient for GameCountFailingFactory {
     }
 }
 
-fn anchor_updater_test_driver(
-    fail_game_count: bool,
-    cancel: CancellationToken,
-) -> (Driver<MockL2Provider, MockZkProofProvider, MockTxManager>, MockTxManager, Address, Address) {
-    let asr_address = Address::repeat_byte(0xAA);
-    let next_game = addr(1);
-    let (l2, _, root_15, root_20) = base_game_mocks();
+#[tokio::test]
+async fn test_step_skips_scan_when_cancelled() {
+    let (l2, _, _, _) = base_game_mocks();
+    let factory: Arc<dyn DisputeGameFactoryClient> =
+        Arc::new(GameCountFailingFactory(MockDisputeGameFactory::new(vec![])));
+    let verifier = Arc::new(MockAggregateVerifier::new(HashMap::new()));
+    let anchor_registry = mock_anchor_registry(Address::ZERO);
+    let cancel = CancellationToken::new();
+    cancel.cancel();
 
-    let inner_factory = MockDisputeGameFactory::new(vec![]);
-    let key = game_lookup_key(10, asr_address, 10, 5, &[root_15, root_20]).unwrap();
-    inner_factory.insert_uuid_game(1, key.root_claim, key.extra_data, next_game);
-    let factory: Arc<dyn DisputeGameFactoryClient> = if fail_game_count {
-        Arc::new(GameCountFailingFactory(inner_factory))
-    } else {
-        Arc::new(inner_factory)
-    };
-
-    let next_state = MockGameState {
-        status: GameStatus::DefenderWins,
-        anchor_state_registry: asr_address,
-        is_finalized: true,
-        anchor_root: AnchorRoot { root: B256::ZERO, l2_block_number: 10 },
-        ..game_state(20)
-    };
-    let verifier = Arc::new(
-        MockAggregateVerifier::new(HashMap::from([(next_game, next_state)])).with_intervals(10, 5),
-    );
-    let anchor_registry = Arc::new(MockAnchorStateRegistry::new(Address::ZERO));
-    *anchor_registry.snapshot.lock().unwrap() = AnchorSnapshot {
-        anchor_root: AnchorRoot { root: B256::ZERO, l2_block_number: 10 },
-        anchor_game: Address::ZERO,
-    };
-
-    let tx_manager = MockTxManager::new(Ok(receipt_with_status(true, DEFAULT_TX_HASH)));
-    let driver = Driver::new(DriverComponents {
+    // `GameCountFailingFactory` ensures `step()` fails if it still calls `scanner.scan()`.
+    let mut driver = Driver::new(DriverComponents {
         scanner: GameScanner::new(
-            Arc::clone(&factory),
-            Arc::clone(&verifier) as Arc<dyn AggregateVerifierClient>,
-            Arc::clone(&anchor_registry)
-                as Arc<dyn base_proof_contracts::AnchorStateRegistryClient>,
-        ),
-        validator: OutputValidator::new(Arc::clone(&l2)),
-        proof_requester: succeeded_zk_prover(),
-        submitter: ChallengeSubmitter::new(tx_manager.clone()),
-        l1_provider: Arc::new(MockL1::failure("unused")),
-        verifier_client: Arc::clone(&verifier) as Arc<dyn AggregateVerifierClient>,
-        anchor_updater: AnchorUpdater::new(
             factory,
+            Arc::clone(&verifier) as Arc<dyn AggregateVerifierClient>,
             anchor_registry,
-            l2 as Arc<dyn base_proof_rpc::L2Provider>,
-            asr_address,
-            1,
         ),
+        validator: OutputValidator::new(l2),
+        proof_requester: succeeded_zk_prover(),
+        submitter: ChallengeSubmitter::new(MockTxManager::with_responses(vec![])),
+        l1_provider: Arc::new(MockL1::failure("unused")),
+        verifier_client: verifier as Arc<dyn AggregateVerifierClient>,
         poll_interval: Duration::from_millis(10),
         max_proof_duration: Duration::from_secs(4 * 60 * 60),
         tee_submit_retry_limit: 3,
         cancel,
     });
 
-    (driver, tx_manager, asr_address, next_game)
-}
-
-#[tokio::test]
-async fn test_step_polls_anchor_updater_even_when_scan_fails() {
-    let (mut driver, tx_manager, asr_address, next_game) =
-        anchor_updater_test_driver(true, CancellationToken::new());
-
-    let err = driver.step().await.unwrap_err();
-    assert!(err.to_string().contains("simulated game_count RPC failure"));
-
-    let calls = tx_manager.recorded_calls();
-    assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].to, Some(asr_address));
-    assert_eq!(calls[0].tx_data, encode_set_anchor_state_calldata(next_game));
-}
-
-#[tokio::test]
-async fn test_step_skips_scan_and_anchor_updater_when_cancelled() {
-    let cancel = CancellationToken::new();
-    cancel.cancel();
-    // `fail_game_count = true` ensures `step()` fails if it still calls `scanner.scan()`.
-    let (mut driver, tx_manager, _, _) = anchor_updater_test_driver(true, cancel);
-
     driver.step().await.unwrap();
-    assert!(
-        tx_manager.recorded_calls().is_empty(),
-        "step() must skip scanning and anchor updates once shutdown is cancelled",
-    );
 }

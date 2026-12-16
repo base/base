@@ -1,7 +1,6 @@
 //! Main driver loop for the challenger service.
 //!
-//! The [`Driver`] schedules game scanning, output validation, proof lifecycle
-//! work, and anchor maintenance.
+//! The [`Driver`] schedules game scanning, output validation, and proof lifecycle work.
 
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
@@ -16,9 +15,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use crate::{
-    AnchorUpdater, CandidateGame, ChallengeSubmitter, ChallengerMetrics, DisputeIntent,
-    DisputeProofManager, GameCategory, GameScanner, IntermediateValidationParams, OutputValidator,
-    ValidatorError,
+    CandidateGame, ChallengeSubmitter, ChallengerMetrics, DisputeIntent, DisputeProofManager,
+    GameCategory, GameScanner, IntermediateValidationParams, OutputValidator, ValidatorError,
 };
 
 /// Dependencies and runtime settings injected into the [`Driver`].
@@ -35,8 +33,6 @@ pub struct DriverComponents<L2: L2Provider, P: ProofRequesterProvider, T: TxMana
     pub l1_provider: Arc<dyn L1Provider>,
     /// Client for the aggregate verifier contract.
     pub verifier_client: Arc<dyn AggregateVerifierClient>,
-    /// Best-effort anchor state updater.
-    pub anchor_updater: AnchorUpdater,
     /// How often the driver polls for new games.
     pub poll_interval: Duration,
     /// Maximum wall-clock time to wait for a ZK prover session before treating it as failed.
@@ -55,7 +51,7 @@ impl<L2: L2Provider, P: ProofRequesterProvider, T: TxManager> std::fmt::Debug
     }
 }
 
-/// Orchestrates challenger scan, validation, proof, and anchor work.
+/// Orchestrates challenger scan, validation, and proof lifecycle work.
 pub struct Driver<L2, P, T>
 where
     L2: L2Provider,
@@ -64,7 +60,7 @@ where
 {
     /// Scans for new dispute games on L1.
     pub scanner: GameScanner,
-    /// Submits challenge transactions to L1 and anchor maintenance transactions.
+    /// Submits challenge transactions to L1.
     pub submitter: ChallengeSubmitter<T>,
     /// Client for the aggregate verifier contract.
     pub verifier_client: Arc<dyn AggregateVerifierClient>,
@@ -78,8 +74,6 @@ where
     /// Onchain roots are immutable and finalized L2 blocks cannot reorg, so these games are
     /// skipped instead of revalidated every poll. Pruned to the games returned by each scan.
     pub valid_games: HashSet<Address>,
-    /// Best-effort anchor state updater.
-    pub anchor_updater: AnchorUpdater,
     /// Interval between polling cycles.
     pub poll_interval: Duration,
     /// Token used to signal graceful shutdown.
@@ -110,7 +104,6 @@ impl<L2: L2Provider, P: ProofRequesterProvider, T: TxManager> Driver<L2, P, T> {
             verifier_client: components.verifier_client,
             validator,
             valid_games: HashSet::new(),
-            anchor_updater: components.anchor_updater,
             poll_interval: components.poll_interval,
             cancel: components.cancel,
         }
@@ -143,50 +136,37 @@ impl<L2: L2Provider, P: ProofRequesterProvider, T: TxManager> Driver<L2, P, T> {
             return Ok(());
         }
 
-        let scan_result = match self.scanner.scan().await {
-            Ok(candidates) => {
-                let scanned_games: HashSet<Address> =
-                    candidates.iter().map(|candidate| candidate.factory.proxy).collect();
-                self.valid_games.retain(|game| scanned_games.contains(game));
+        let candidates = self.scanner.scan().await?;
+        let scanned_games: HashSet<Address> =
+            candidates.iter().map(|candidate| candidate.factory.proxy).collect();
+        self.valid_games.retain(|game| scanned_games.contains(game));
 
-                // Read before any validation so a cached verdict only covers blocks that were
-                // already finalized when their roots were checked, never ones finalized on a fork
-                // mid-validation.
-                let finalized_l2_block = match self
-                    .validator
-                    .l2_provider
-                    .header_by_number(BlockNumberOrTag::Finalized)
-                    .await
-                {
-                    Ok(header) => Some(header.number),
-                    Err(e) => {
-                        debug!(
-                            error = %e,
-                            "failed to fetch L2 finalized head; valid games will be revalidated"
-                        );
-                        None
-                    }
-                };
-
-                for candidate in candidates {
-                    if self.cancel.is_cancelled() {
-                        return Ok(());
-                    }
-                    let index = candidate.index;
-                    if let Err(e) = self.process_candidate(candidate, finalized_l2_block).await {
-                        warn!(error = %e, game_index = index, "failed to process candidate");
-                    }
+        // Read before any validation so a cached verdict only covers blocks that were
+        // already finalized when their roots were checked, never ones finalized on a fork
+        // mid-validation.
+        let finalized_l2_block =
+            match self.validator.l2_provider.header_by_number(BlockNumberOrTag::Finalized).await {
+                Ok(header) => Some(header.number),
+                Err(e) => {
+                    debug!(
+                        error = %e,
+                        "failed to fetch L2 finalized head; valid games will be revalidated"
+                    );
+                    None
                 }
-                Ok(())
-            }
-            Err(e) => Err(e),
-        };
+            };
 
-        if !self.cancel.is_cancelled() {
-            self.anchor_updater.poll(&*self.verifier_client, &self.submitter, &self.cancel).await;
+        for candidate in candidates {
+            if self.cancel.is_cancelled() {
+                return Ok(());
+            }
+            let index = candidate.index;
+            if let Err(e) = self.process_candidate(candidate, finalized_l2_block).await {
+                warn!(error = %e, game_index = index, "failed to process candidate");
+            }
         }
 
-        scan_result
+        Ok(())
     }
 
     /// Processes a candidate game according to its [`GameCategory`].

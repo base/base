@@ -8,59 +8,34 @@
 //!    with a ZK proof to refute the fraudulent challenge.
 //! 3. **Wrong ZK proposal** — `nullify()` with a ZK proof.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
-};
+use std::sync::Arc;
 
 use alloy_primitives::{Address, B256, Bytes};
 use base_proof_contracts::{encode_challenge_calldata, encode_nullify_calldata};
 use base_tx_manager::{TxCandidate, TxManager};
-use tokio::{
-    sync::{Mutex, MutexGuard, Notify},
-    time::Instant,
-};
+use tokio::{sync::Mutex, time::Instant};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
 
 use crate::{ChallengeSubmitError, ChallengerMetrics, DisputeIntent};
 
-/// Kind of bond or anchor maintenance transaction submitted through [`ChallengeSubmitter`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BondTxKind {
-    /// Dispute game `resolve()` transaction.
-    Resolve,
-    /// Dispute game `claimCredit()` transaction, tagged with its phase (`"unlock"` or `"withdraw"`).
-    ClaimCredit(&'static str),
-    /// Anchor state registry `setAnchorState()` transaction.
-    AnchorUpdate,
-}
-
 /// Submits dispute, bond, and anchor transactions to L1.
 ///
-/// Clones share an async send mutex so [`TxManager::send`] remains single-flight
-/// across concurrent `Driver` and `BondManager` loops sharing one EOA. Keeping
-/// sends single-flight runs gas estimation before nonce allocation and avoids
-/// both concurrent `SendTimeout` nonce-reset collisions and pre-publish nonce-gap
-/// deadlocks. Pending dispute transactions take priority over queued bond or
-/// anchor sends when contending for the shared lock.
+/// Clones share a FIFO async send mutex so [`TxManager::send`] remains
+/// single-flight across concurrent `Driver`, `AnchorUpdater`, and `BondManager`
+/// loops sharing one EOA. Keeping sends single-flight runs gas estimation before
+/// nonce allocation and avoids both concurrent `SendTimeout` nonce-reset
+/// collisions and pre-publish nonce-gap deadlocks.
 #[derive(Debug, Clone)]
 pub struct ChallengeSubmitter<T> {
     tx_manager: T,
     send_lock: Arc<Mutex<()>>,
-    pending_disputes: Arc<AtomicUsize>,
-    disputes_drained: Arc<Notify>,
 }
 
 impl<T: TxManager> ChallengeSubmitter<T> {
     /// Creates a new [`ChallengeSubmitter`] backed by the given transaction manager.
     pub fn new(tx_manager: T) -> Self {
-        Self {
-            tx_manager,
-            send_lock: Arc::new(Mutex::new(())),
-            pending_disputes: Arc::new(AtomicUsize::new(0)),
-            disputes_drained: Arc::new(Notify::new()),
-        }
+        Self { tx_manager, send_lock: Arc::new(Mutex::new(())) }
     }
 
     /// Returns the address that will submit transactions on-chain.
@@ -125,16 +100,6 @@ impl<T: TxManager> ChallengeSubmitter<T> {
         );
 
         let start = Instant::now();
-        struct PendingDisputeGuard<'a>(&'a AtomicUsize, &'a Notify);
-        impl Drop for PendingDisputeGuard<'_> {
-            fn drop(&mut self) {
-                if self.0.fetch_sub(1, Ordering::SeqCst) == 1 {
-                    self.1.notify_waiters();
-                }
-            }
-        }
-        self.pending_disputes.fetch_add(1, Ordering::SeqCst);
-        let _pending_dispute = PendingDisputeGuard(&self.pending_disputes, &self.disputes_drained);
         let _send_guard = self.send_lock.lock().await;
         match intent {
             DisputeIntent::Nullify => ChallengerMetrics::nullify_tx_submitted_total().increment(1),
@@ -175,54 +140,43 @@ impl<T: TxManager> ChallengeSubmitter<T> {
     /// Sends a bond or anchor maintenance transaction, returning `Ok(None)` if
     /// `cancel` fires before the submitter send lock is acquired.
     ///
-    /// Queued bond and anchor sends yield to any pending dispute transactions
-    /// before acquiring the shared send lock. Once the lock is acquired,
-    /// [`TxManager::send`] runs to completion (or until the shared [`TxManager`]
-    /// is closed on shutdown) rather than being dropped mid-flight, preventing
-    /// orphaned or unbumped nonces from stranding subsequent sends on the shared
-    /// sender account.
+    /// `before_send` runs once the send lock is held and immediately before
+    /// [`TxManager::send`] starts, allowing callers to log and record their own
+    /// submission metrics without recording cancelled sends.
+    ///
+    /// Once the lock is acquired, [`TxManager::send`] runs to completion (or
+    /// until the shared [`TxManager`] is closed on shutdown) rather than being
+    /// dropped mid-flight, preventing orphaned or unbumped nonces from stranding
+    /// subsequent sends on the shared sender account.
     pub async fn send_bond_tx(
         &self,
         game_address: Address,
         to: Address,
         calldata: Bytes,
-        kind: BondTxKind,
         cancel: &CancellationToken,
+        before_send: impl FnOnce(),
     ) -> Result<Option<B256>, ChallengeSubmitError> {
-        let Some(_send_guard) = self.acquire_bond_send_lock(cancel).await else {
+        if cancel.is_cancelled() {
             return Ok(None);
+        }
+        let _send_guard = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Ok(None),
+            guard = self.send_lock.lock() => guard,
         };
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
 
         let candidate = TxCandidate { tx_data: calldata, to: Some(to), ..Default::default() };
 
-        match kind {
-            BondTxKind::Resolve => {
-                info!(
-                    game = %game_address,
-                    to = %to,
-                    calldata_len = candidate.tx_data.len(),
-                    "submitting resolve transaction"
-                );
-            }
-            BondTxKind::ClaimCredit(step) => {
-                ChallengerMetrics::claim_credit_tx_submitted_total().increment(1);
-                info!(
-                    game = %game_address,
-                    to = %to,
-                    step,
-                    calldata_len = candidate.tx_data.len(),
-                    "submitting claimCredit transaction"
-                );
-            }
-            BondTxKind::AnchorUpdate => {
-                info!(
-                    game = %game_address,
-                    to = %to,
-                    calldata_len = candidate.tx_data.len(),
-                    "submitting anchor update transaction"
-                );
-            }
-        }
+        before_send();
+        info!(
+            game = %game_address,
+            to = %to,
+            calldata_len = candidate.tx_data.len(),
+            "sending bond transaction"
+        );
 
         let start = Instant::now();
         let receipt = self.tx_manager.send(candidate).await?;
@@ -235,44 +189,6 @@ impl<T: TxManager> ChallengeSubmitter<T> {
         }
 
         Ok(Some(tx_hash))
-    }
-
-    async fn acquire_bond_send_lock(
-        &self,
-        cancel: &CancellationToken,
-    ) -> Option<MutexGuard<'_, ()>> {
-        loop {
-            if cancel.is_cancelled() {
-                return None;
-            }
-
-            // Register for wakeups before reading pending_disputes so a dispute
-            // draining concurrently cannot miss our waiter registration.
-            let drained = self.disputes_drained.notified();
-            tokio::pin!(drained);
-            drained.as_mut().enable();
-            if self.pending_disputes.load(Ordering::SeqCst) > 0 {
-                tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => return None,
-                    () = drained => continue,
-                }
-            }
-
-            let guard = tokio::select! {
-                biased;
-                () = cancel.cancelled() => return None,
-                guard = self.send_lock.lock() => guard,
-            };
-            if cancel.is_cancelled() {
-                return None;
-            }
-            if self.pending_disputes.load(Ordering::SeqCst) > 0 {
-                drop(guard);
-                continue;
-            }
-            return Some(guard);
-        }
     }
 }
 
@@ -288,18 +204,15 @@ impl DisputeIntent {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        future::Future,
-        task::{Context, Waker},
-    };
-
     use alloy_primitives::Address;
     use base_proof_contracts::l1_origin_too_old_selector;
     use base_proof_submission::KnownRevert;
     use base_tx_manager::TxManagerError;
 
     use super::*;
-    use crate::test_utils::{MockTxManager, receipt_with_status};
+    use crate::test_utils::{
+        GatedTxManager, MockTxManager, poll_until_parked, receipt_with_status,
+    };
 
     #[tokio::test]
     async fn submit_dispute_success_returns_tx_hash() {
@@ -394,95 +307,83 @@ mod tests {
 
     #[tokio::test]
     async fn send_bond_tx_returns_none_when_cancelled_before_or_during_lock_wait() {
+        let bond_game = Address::repeat_byte(0x01);
+        let dispute_game = Address::repeat_byte(0x02);
         let tx_hash = B256::repeat_byte(0xAA);
-        let mock = MockTxManager::new(Ok(receipt_with_status(true, tx_hash)));
-        let submitter = ChallengeSubmitter::new(mock.clone());
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let mut tx_manager =
+            GatedTxManager::new(Some(dispute_game), Arc::clone(&started), Arc::clone(&release));
+        tx_manager.tx_hash = tx_hash;
+        let submitter = ChallengeSubmitter::new(tx_manager.clone());
 
         let already_cancelled = CancellationToken::new();
         already_cancelled.cancel();
+        let mut before_send_called = false;
         let immediate = submitter
             .send_bond_tx(
-                Address::repeat_byte(0x01),
-                Address::repeat_byte(0x01),
+                bond_game,
+                bond_game,
                 Bytes::from_static(&[0x01]),
-                BondTxKind::Resolve,
                 &already_cancelled,
+                || before_send_called = true,
             )
             .await
             .unwrap();
         assert_eq!(immediate, None);
+        assert!(!before_send_called);
+
+        let dispute_submitter = submitter.clone();
+        let dispute_handle = tokio::spawn(async move {
+            dispute_submitter
+                .submit_dispute(
+                    dispute_game,
+                    Bytes::from_static(&[0x02]),
+                    0,
+                    B256::ZERO,
+                    DisputeIntent::Challenge,
+                )
+                .await
+        });
+        started.notified().await;
 
         let cancel = CancellationToken::new();
-        let held_guard = submitter.send_lock.lock().await;
-        let mut fut = std::pin::pin!(submitter.send_bond_tx(
-            Address::repeat_byte(0x01),
-            Address::repeat_byte(0x01),
-            Bytes::from_static(&[0x01]),
-            BondTxKind::Resolve,
-            &cancel,
-        ));
-        let mut cx = Context::from_waker(Waker::noop());
-        assert!(fut.as_mut().poll(&mut cx).is_pending());
-        cancel.cancel();
+        let mut before_send_called = false;
+        {
+            let mut fut = std::pin::pin!(submitter.send_bond_tx(
+                bond_game,
+                bond_game,
+                Bytes::from_static(&[0x01]),
+                &cancel,
+                || before_send_called = true,
+            ));
+            poll_until_parked(fut.as_mut());
+            cancel.cancel();
+            assert_eq!(fut.await.unwrap(), None);
+        }
+        assert!(!before_send_called);
 
-        assert_eq!(fut.await.unwrap(), None);
-        drop(held_guard);
-        assert!(mock.recorded_calls().is_empty());
+        release.notify_one();
+        assert_eq!(dispute_handle.await.unwrap().unwrap(), tx_hash);
+        assert_eq!(
+            tx_manager.recorded_calls().into_iter().map(|c| c.to).collect::<Vec<_>>(),
+            vec![Some(dispute_game)],
+        );
 
+        let mut before_send_called = false;
         let sent = submitter
             .send_bond_tx(
-                Address::repeat_byte(0x01),
-                Address::repeat_byte(0x01),
+                bond_game,
+                bond_game,
                 Bytes::from_static(&[0x01]),
-                BondTxKind::Resolve,
                 &CancellationToken::new(),
+                || before_send_called = true,
             )
             .await
             .unwrap();
         assert_eq!(sent, Some(tx_hash));
-        assert_eq!(mock.recorded_calls().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn submit_dispute_takes_priority_over_queued_bond_sends() {
-        let bond_game = Address::repeat_byte(0x01);
-        let dispute_game = Address::repeat_byte(0x02);
-        let mock = MockTxManager::with_responses(vec![
-            Ok(receipt_with_status(true, B256::repeat_byte(0xAA))),
-            Ok(receipt_with_status(true, B256::repeat_byte(0xBB))),
-        ]);
-        let submitter = ChallengeSubmitter::new(mock.clone());
-        let cancel = CancellationToken::new();
-
-        // Hold send_lock, enqueue a bond send first, then enqueue a dispute.
-        let held_guard = submitter.send_lock.lock().await;
-        let mut bond_fut = std::pin::pin!(submitter.send_bond_tx(
-            bond_game,
-            bond_game,
-            Bytes::from_static(&[0x01]),
-            BondTxKind::Resolve,
-            &cancel,
-        ));
-        let mut dispute_fut = std::pin::pin!(submitter.submit_dispute(
-            dispute_game,
-            Bytes::from_static(&[0x02]),
-            0,
-            B256::ZERO,
-            DisputeIntent::Challenge,
-        ));
-        let mut cx = Context::from_waker(Waker::noop());
-        assert!(bond_fut.as_mut().poll(&mut cx).is_pending());
-        assert!(dispute_fut.as_mut().poll(&mut cx).is_pending());
-        assert_eq!(submitter.pending_disputes.load(Ordering::SeqCst), 1);
-
-        drop(held_guard);
-        let (bond_res, dispute_res) = tokio::join!(bond_fut, dispute_fut);
-        dispute_res.unwrap();
-        bond_res.unwrap();
-
-        let targets: Vec<Option<Address>> =
-            mock.recorded_calls().into_iter().map(|c| c.to).collect();
-        assert_eq!(targets, vec![Some(dispute_game), Some(bond_game)]);
+        assert!(before_send_called);
+        assert_eq!(tx_manager.recorded_calls().len(), 2);
     }
 
     #[cfg(feature = "metrics")]
@@ -495,8 +396,17 @@ mod tests {
             debugging::{DebugValue, DebuggingRecorder},
         };
 
-        let mock = MockTxManager::new(Ok(receipt_with_status(true, B256::repeat_byte(0xAA))));
-        let submitter = ChallengeSubmitter::new(mock);
+        let bond_game = Address::repeat_byte(0x01);
+        let dispute_game = Address::repeat_byte(0x02);
+        let bond_started = Arc::new(tokio::sync::Notify::new());
+        let bond_release = Arc::new(tokio::sync::Notify::new());
+        let mut tx_manager = GatedTxManager::new(
+            Some(bond_game),
+            Arc::clone(&bond_started),
+            Arc::clone(&bond_release),
+        );
+        tx_manager.tx_hash = B256::repeat_byte(0xAA);
+        let submitter = ChallengeSubmitter::new(tx_manager);
         let recorder = DebuggingRecorder::new();
         let snapshotter = recorder.snapshotter();
         let hold_duration = Duration::from_secs(5);
@@ -508,19 +418,32 @@ mod tests {
                 .build()
                 .expect("test runtime must build")
                 .block_on(async {
-                    let held_guard = submitter.send_lock.lock().await;
+                    let bond_submitter = submitter.clone();
+                    let bond_handle = tokio::spawn(async move {
+                        bond_submitter
+                            .send_bond_tx(
+                                bond_game,
+                                bond_game,
+                                Bytes::from_static(&[0x01]),
+                                &CancellationToken::new(),
+                                || {},
+                            )
+                            .await
+                    });
+                    bond_started.notified().await;
+
                     let mut dispute_fut = std::pin::pin!(submitter.submit_dispute(
-                        Address::repeat_byte(0x02),
+                        dispute_game,
                         Bytes::from_static(&[0x02]),
                         0,
                         B256::ZERO,
                         DisputeIntent::Challenge,
                     ));
-                    let mut cx = Context::from_waker(Waker::noop());
-                    assert!(dispute_fut.as_mut().poll(&mut cx).is_pending());
+                    poll_until_parked(dispute_fut.as_mut());
 
                     tokio::time::advance(hold_duration).await;
-                    drop(held_guard);
+                    bond_release.notify_one();
+                    bond_handle.await.unwrap().unwrap();
                     dispute_fut.await.unwrap();
                 });
         });

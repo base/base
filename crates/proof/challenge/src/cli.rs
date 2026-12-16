@@ -15,7 +15,7 @@ base_cli_utils::define_log_args!("BASE_CHALLENGER");
 base_cli_utils::define_metrics_args!("BASE_CHALLENGER", 7300);
 base_cli_utils::define_health_args!("BASE_CHALLENGER", 8080);
 base_tx_manager::define_signer_cli!("BASE_CHALLENGER");
-base_tx_manager::define_tx_manager_cli!("BASE_CHALLENGER");
+base_tx_manager::define_tx_manager_cli!("BASE_CHALLENGER", tx_send_timeout_default = "10m");
 
 /// Challenger - ZK-proof dispute game challenger for Base.
 #[derive(Debug, Parser)]
