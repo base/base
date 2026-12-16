@@ -86,3 +86,57 @@ async fn eth_simulate_runs_code_overridden_at_a_precompile() -> eyre::Result<()>
     assert_eq!(native[0]["calls"][0]["returnData"], json!(INPUT));
     Ok(())
 }
+
+/// Runtime that returns the 32-byte word `0x2a`, from the execution-apis fixture
+/// `ethSimulate-override-precompile-code-without-move`.
+const FIXTURE_CODE: &str = "0x602a60005260206000f3";
+/// The fixture's expected return data.
+const FIXTURE_RETURN: &str = "0x000000000000000000000000000000000000000000000000000000000000002a";
+
+/// The execution-apis fixture, sent as written, returns the override code's output.
+#[tokio::test]
+async fn eth_simulate_matches_the_execution_apis_precompile_fixture() -> eyre::Result<()> {
+    let harness = TestHarness::builder().build().await?;
+    let client = harness.rpc_client()?;
+    let blocks: Value = client
+        .request(
+            "eth_simulateV1",
+            json!([{ "blockStateCalls": [{
+                "stateOverrides": { IDENTITY.to_string(): { "code": FIXTURE_CODE } },
+                "calls": [{
+                    "from": "0xc000000000000000000000000000000000000000",
+                    "to": IDENTITY.to_string(),
+                    "input": INPUT
+                }]
+            }] }, "latest"]),
+        )
+        .await?;
+    assert_eq!(blocks[0]["calls"][0]["returnData"], json!(FIXTURE_RETURN));
+    Ok(())
+}
+
+/// Each precompile the report exercised (ecrecover, sha256, identity) runs the override code
+/// under `eth_call`.
+#[tokio::test]
+async fn eth_call_replaces_each_reported_precompile() -> eyre::Result<()> {
+    let harness = TestHarness::builder().build().await?;
+    let client = harness.rpc_client()?;
+    for precompile in [
+        address!("0x0000000000000000000000000000000000000001"),
+        address!("0x0000000000000000000000000000000000000002"),
+        IDENTITY,
+    ] {
+        let patched: Value = client
+            .request(
+                "eth_call",
+                json!([
+                    call(&precompile, INPUT),
+                    "latest",
+                    { precompile.to_string(): { "code": FIXTURE_CODE } }
+                ]),
+            )
+            .await?;
+        assert_eq!(patched, json!(FIXTURE_RETURN), "override code must replace {precompile}");
+    }
+    Ok(())
+}
