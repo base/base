@@ -86,6 +86,7 @@ alloy-transport.workspace = true
 tracing-subscriber.workspace = true
 alloy-rpc-types-eth.workspace = true
 metrics-util = { workspace = true, features = ["debugging"] }
+base-proof-contracts = { workspace = true, features = ["test-utils"] }
 tokio = { workspace = true, features = ["rt", "macros", "test-util"] }
 
 [features]

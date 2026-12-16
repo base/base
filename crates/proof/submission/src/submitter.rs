@@ -56,72 +56,11 @@ impl<'a, T: TxManager> AggregateProofSubmitter<'a, T> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
-    use alloy_consensus::{Eip658Value, Receipt, ReceiptEnvelope, ReceiptWithBloom};
-    use alloy_primitives::{Address, B256, Bloom, Bytes, U256};
-    use alloy_rpc_types_eth::TransactionReceipt;
-    use base_tx_manager::{SendHandle, SendResponse, TxCandidate, TxManager, TxManagerError};
+    use alloy_primitives::{Address, B256, Bytes, U256};
+    use base_tx_manager::TxManagerError;
 
     use super::AggregateProofSubmitter;
-    use crate::ProofSubmissionError;
-
-    fn receipt_with_status(success: bool, tx_hash: B256) -> TransactionReceipt {
-        let inner = ReceiptEnvelope::Legacy(ReceiptWithBloom {
-            receipt: Receipt {
-                status: Eip658Value::Eip658(success),
-                cumulative_gas_used: 21_000,
-                logs: vec![],
-            },
-            logs_bloom: Bloom::ZERO,
-        });
-        TransactionReceipt {
-            inner,
-            transaction_hash: tx_hash,
-            transaction_index: Some(0),
-            block_hash: Some(B256::ZERO),
-            block_number: Some(1),
-            gas_used: 21_000,
-            effective_gas_price: 1_000_000_000,
-            blob_gas_used: None,
-            blob_gas_price: None,
-            from: Address::ZERO,
-            to: Some(Address::ZERO),
-            contract_address: None,
-        }
-    }
-
-    #[derive(Debug)]
-    struct MockTxManager {
-        response: Mutex<Option<SendResponse>>,
-        candidate: Mutex<Option<TxCandidate>>,
-    }
-
-    impl MockTxManager {
-        fn new(response: SendResponse) -> Self {
-            Self { response: Mutex::new(Some(response)), candidate: Mutex::new(None) }
-        }
-
-        fn take_candidate(&self) -> Option<TxCandidate> {
-            self.candidate.lock().unwrap().take()
-        }
-    }
-
-    impl TxManager for MockTxManager {
-        async fn send(&self, candidate: TxCandidate) -> SendResponse {
-            *self.candidate.lock().unwrap() = Some(candidate);
-            self.response.lock().unwrap().take().expect("MockTxManager response already consumed")
-        }
-
-        async fn send_async(&self, _candidate: TxCandidate) -> SendHandle {
-            unimplemented!("not needed for these tests")
-        }
-
-        fn sender_address(&self) -> Address {
-            Address::ZERO
-        }
-    }
-
+    use crate::{MockTxManager, ProofSubmissionError, receipt_with_status};
     fn proof_bytes() -> Bytes {
         Bytes::from_static(&[0x00, 0xab, 0xcd])
     }
@@ -137,7 +76,7 @@ mod tests {
         let receipt = submitter.verify_proposal_proof(game_address, proof_bytes.clone()).await;
 
         assert_eq!(receipt.unwrap().transaction_hash, tx_hash);
-        let candidate = tx_manager.take_candidate().unwrap();
+        let candidate = tx_manager.recorded_calls().pop().unwrap();
         assert_eq!(candidate.to, Some(game_address));
         assert_eq!(candidate.value, U256::ZERO);
         assert_eq!(

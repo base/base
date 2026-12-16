@@ -17,6 +17,11 @@ mod snark_receipt;
 #[cfg(feature = "snark-receipt")]
 pub use snark_receipt::{SnarkReceiptDecodeError, SnarkReceiptEncoder};
 
+#[cfg(any(test, feature = "test-utils"))]
+mod mock_tx;
+#[cfg(any(test, feature = "test-utils"))]
+pub use mock_tx::{MockTxManager, receipt_with_status};
+
 mod submitter;
 pub use submitter::AggregateProofSubmitter;
 

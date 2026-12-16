@@ -220,7 +220,7 @@ pub enum GameLookupError {
 }
 
 /// Returns the number of roots needed to build a game UUID lookup key.
-pub fn game_lookup_count(
+fn game_lookup_count(
     block_interval: u64,
     intermediate_block_interval: u64,
 ) -> Result<usize, GameLookupError> {

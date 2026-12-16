@@ -2,18 +2,16 @@
 //! tests.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
-use alloy_consensus::{
-    Eip658Value, Header as ConsensusHeader, Receipt, ReceiptEnvelope, ReceiptWithBloom,
-};
+use alloy_consensus::Header as ConsensusHeader;
 use alloy_eips::BlockNumberOrTag;
-use alloy_primitives::{Address, B256, Bloom, Bytes, U256, keccak256};
+use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use alloy_rlp::Encodable;
-use alloy_rpc_types_eth::{EIP1186AccountProofResponse, Header as RpcHeader, TransactionReceipt};
+use alloy_rpc_types_eth::{EIP1186AccountProofResponse, Header as RpcHeader};
 use alloy_trie::{HashBuilder, Nibbles, TrieAccount, proof::ProofRetainer};
 use async_trait::async_trait;
 use base_common_consensus::Predeploys;
@@ -23,13 +21,13 @@ use base_proof_contracts::{
     GameStatus,
 };
 use base_proof_rpc::{BaseHeader, L1Provider, L2Provider, RpcError, RpcResult};
+pub use base_proof_submission::{MockTxManager, receipt_with_status};
 use base_prover_service_client::{ProofRequesterProvider, ProverServiceClientError};
 use base_prover_service_protocol::{
     DeleteProofRequest, GetProofRequest, GetProofResponse, ProofResult as ApiProofResult,
     ProofStatus, ProveBlockRangeRequest, ProveBlockRangeResponse, SnarkPlonkProofResult,
     ZkProofResult, ZkVm,
 };
-use base_tx_manager::{SendHandle, SendResponse, TxCandidate, TxManager};
 
 /// Discovery interval used in tests (5 minutes).
 pub const TEST_DISCOVERY_INTERVAL: Duration = Duration::from_secs(300);
@@ -594,10 +592,6 @@ impl MockL2Provider {
 
 #[async_trait]
 impl L2Provider for MockL2Provider {
-    async fn chain_config(&self) -> RpcResult<serde_json::Value> {
-        Ok(serde_json::Value::Null)
-    }
-
     async fn get_proof(
         &self,
         _address: Address,
@@ -629,17 +623,6 @@ impl L2Provider for MockL2Provider {
             .cloned()
             .map(Into::into)
             .ok_or_else(|| RpcError::HeaderNotFound(format!("no header for block {block_number}")))
-    }
-
-    async fn block_by_number(
-        &self,
-        _block: BlockNumberOrTag,
-    ) -> RpcResult<base_proof_rpc::BaseBlock> {
-        Err(RpcError::BlockNotFound("not implemented in mock".into()))
-    }
-
-    async fn block_by_hash(&self, _hash: B256) -> RpcResult<base_proof_rpc::BaseBlock> {
-        Err(RpcError::BlockNotFound("not implemented in mock".into()))
     }
 }
 
@@ -786,10 +769,6 @@ impl MockL1 {
 
 #[async_trait]
 impl L1Provider for MockL1 {
-    async fn block_number(&self) -> RpcResult<u64> {
-        unimplemented!("tests only use header_by_hash")
-    }
-
     async fn header_by_number(&self, _: BlockNumberOrTag) -> RpcResult<RpcHeader> {
         unimplemented!("tests only use header_by_hash")
     }
@@ -805,90 +784,8 @@ impl L1Provider for MockL1 {
             .ok_or_else(|| RpcError::HeaderNotFound(format!("mock: no header for hash {hash}")))
     }
 
-    async fn block_receipts(&self, _: B256) -> RpcResult<Vec<TransactionReceipt>> {
-        unimplemented!("tests only use header_by_hash")
-    }
-
-    async fn code_at(&self, _: Address, _: BlockNumberOrTag) -> RpcResult<Bytes> {
-        unimplemented!("tests only use header_by_hash")
-    }
-
-    async fn call_contract(&self, _: Address, _: Bytes, _: BlockNumberOrTag) -> RpcResult<Bytes> {
-        unimplemented!("tests only use header_by_hash")
-    }
-
     async fn get_balance(&self, _: Address) -> RpcResult<U256> {
         unimplemented!("tests only use header_by_hash")
-    }
-}
-
-/// Mock transaction manager for testing the driver and submitter.
-#[derive(Debug, Clone)]
-pub struct MockTxManager {
-    /// Queue of responses returned by [`send`](TxManager::send).
-    pub responses: Arc<Mutex<VecDeque<SendResponse>>>,
-    /// Transaction candidates submitted through [`send`](TxManager::send).
-    pub calls: Arc<Mutex<Vec<TxCandidate>>>,
-}
-
-impl MockTxManager {
-    /// Creates a new mock with a single pre-configured response.
-    pub fn new(response: SendResponse) -> Self {
-        Self::with_responses(vec![response])
-    }
-
-    /// Creates a new mock with multiple responses returned in order.
-    pub fn with_responses(responses: Vec<SendResponse>) -> Self {
-        Self {
-            responses: Arc::new(Mutex::new(VecDeque::from(responses))),
-            calls: Arc::new(Mutex::new(Vec::new())),
-        }
-    }
-
-    /// Returns the recorded transaction candidates.
-    pub fn recorded_calls(&self) -> Vec<TxCandidate> {
-        self.calls.lock().unwrap().clone()
-    }
-}
-
-impl TxManager for MockTxManager {
-    async fn send(&self, candidate: TxCandidate) -> SendResponse {
-        self.calls.lock().unwrap().push(candidate);
-        self.responses.lock().unwrap().pop_front().expect("MockTxManager has no more responses")
-    }
-
-    async fn send_async(&self, _candidate: TxCandidate) -> SendHandle {
-        unimplemented!("not needed for these tests")
-    }
-
-    fn sender_address(&self) -> Address {
-        Address::ZERO
-    }
-}
-
-/// Builds a minimal [`TransactionReceipt`] with the given status and hash.
-pub const fn receipt_with_status(success: bool, tx_hash: B256) -> TransactionReceipt {
-    let inner = ReceiptEnvelope::Legacy(ReceiptWithBloom {
-        receipt: Receipt {
-            status: Eip658Value::Eip658(success),
-            cumulative_gas_used: 21_000,
-            logs: vec![],
-        },
-        logs_bloom: Bloom::ZERO,
-    });
-    TransactionReceipt {
-        inner,
-        transaction_hash: tx_hash,
-        transaction_index: Some(0),
-        block_hash: Some(B256::ZERO),
-        block_number: Some(1),
-        gas_used: 21_000,
-        effective_gas_price: 1_000_000_000,
-        blob_gas_used: None,
-        blob_gas_price: None,
-        from: Address::ZERO,
-        to: Some(Address::ZERO),
-        contract_address: None,
     }
 }
 

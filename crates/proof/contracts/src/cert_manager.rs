@@ -29,12 +29,6 @@ sol! {
         /// Thrown when a non-root revocation is called by another account.
         error NotRevoker();
 
-        /// Returns the account that controls owner-only operations.
-        function owner() external view returns (address);
-
-        /// Returns the account allowed to revoke non-root certificates.
-        function revoker() external view returns (address);
-
         /// Verifies and caches a CA certificate using caller-supplied inverse hints.
         function verifyCACertWithHints(
             bytes calldata cert,
@@ -57,9 +51,6 @@ sol! {
 
         /// Returns whether a certificate issuer/serial identity is revoked.
         function isRevoked(bytes32 certId) external view returns (bool);
-
-        /// Computes the stable issuer/serial identity for a DER certificate.
-        function computeCertId(bytes calldata cert) external pure returns (bytes32 certId);
 
         /// Revokes a certificate issuer/serial identity.
         function revokeCert(bytes32 certId) external;
@@ -153,15 +144,6 @@ pub trait CertManagerClient: Send + Sync + std::fmt::Debug {
 
     /// Returns whether a certificate issuer/serial identity is revoked.
     async fn is_revoked(&self, cert_id: B256) -> Result<bool, ContractError>;
-
-    /// Returns the owner account.
-    async fn owner(&self) -> Result<Address, ContractError>;
-
-    /// Returns the non-root certificate revoker account.
-    async fn revoker(&self) -> Result<Address, ContractError>;
-
-    /// Computes the onchain issuer/serial identity for a DER certificate.
-    async fn compute_cert_id(&self, cert: Bytes) -> Result<B256, ContractError>;
 }
 
 /// Concrete implementation backed by Alloy's sol-generated contract bindings.
@@ -221,18 +203,6 @@ impl CertManagerClient for CertManagerContractClient {
     async fn is_revoked(&self, cert_id: B256) -> Result<bool, ContractError> {
         contract_call!(self.contract.isRevoked(cert_id).call(), format!("isRevoked({cert_id})"))
     }
-
-    async fn owner(&self) -> Result<Address, ContractError> {
-        contract_call!(self.contract.owner().call(), "owner()")
-    }
-
-    async fn revoker(&self) -> Result<Address, ContractError> {
-        contract_call!(self.contract.revoker().call(), "revoker()")
-    }
-
-    async fn compute_cert_id(&self, cert: Bytes) -> Result<B256, ContractError> {
-        contract_call!(self.contract.computeCertId(cert).call(), "computeCertId(bytes)")
-    }
 }
 
 /// Encodes a permissionless CA cache transaction using supplied signature hints.
@@ -283,10 +253,7 @@ mod tests {
         assert_eq!(ICertManager::verifyClientCertWithHintsCall::SELECTOR, [0x77, 0xf2, 0xdd, 0x74]);
         assert_eq!(ICertManager::loadVerifiedCall::SELECTOR, [0x9c, 0x32, 0x56, 0xed]);
         assert_eq!(ICertManager::isRevokedCall::SELECTOR, [0x42, 0x94, 0x85, 0x7f]);
-        assert_eq!(ICertManager::computeCertIdCall::SELECTOR, [0xad, 0x1f, 0xd8, 0xbd]);
         assert_eq!(ICertManager::revokeCertCall::SELECTOR, [0x8c, 0xb5, 0x0c, 0x44]);
-        assert_eq!(ICertManager::ownerCall::SELECTOR, [0x8d, 0xa5, 0xcb, 0x5b]);
-        assert_eq!(ICertManager::revokerCall::SELECTOR, [0x35, 0xde, 0xc5, 0xd1]);
     }
 
     #[test]

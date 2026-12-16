@@ -32,8 +32,12 @@ thiserror.workspace = true
 
 # Misc
 url.workspace = true
+mockall = { workspace = true, optional = true }
 
 [dev-dependencies]
 httpmock.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }
+
+[features]
+test-utils = [ "dep:mockall" ]

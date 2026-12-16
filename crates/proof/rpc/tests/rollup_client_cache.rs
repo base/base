@@ -12,7 +12,7 @@ use std::{
 };
 
 use alloy_primitives::B256;
-use base_proof_rpc::{RollupClient, RollupClientConfig, RollupProvider};
+use base_proof_rpc::{RollupClient, RollupProvider, RpcClientConfig};
 use serde_json::Value;
 use url::Url;
 
@@ -108,9 +108,8 @@ async fn fresh_output_at_block_bypasses_and_updates_cache() {
     let fresh_root: B256 = fresh_root_hex.parse().expect("fresh root");
 
     let (url, calls, server) = start_output_rpc(vec![stale_root_hex, fresh_root_hex], block_number);
-    let client =
-        RollupClient::new(RollupClientConfig::new(url).with_timeout(Duration::from_secs(5)))
-            .expect("rollup client");
+    let client = RollupClient::new(RpcClientConfig::new(url).with_timeout(Duration::from_secs(5)))
+        .expect("rollup client");
 
     let first = client.output_at_block(block_number).await.expect("first cached read");
     assert_eq!(first.output_root, stale_root);
