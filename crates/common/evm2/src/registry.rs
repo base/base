@@ -97,8 +97,8 @@ impl BaseEvmTypes {
             return Ok(Self::failed_deposit(tx));
         }
 
-        // Pre-warm the sender, destination, coinbase, and precompiles, matching the standard
-        // transaction handlers so warm/cold (EIP-2929) access gas agrees with the reference.
+        // `prepare_deposit_sender` already warmed the sender. Warm the destination, coinbase,
+        // and precompiles to match the standard handlers' EIP-2929 access costs.
         warm_base_accounts(host, tx.to);
 
         // Meter the deposit like a standard transaction: charge intrinsic gas up front, then
