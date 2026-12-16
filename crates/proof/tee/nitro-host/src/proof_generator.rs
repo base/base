@@ -19,7 +19,7 @@ use base_prover_service_client::{ProverServiceClientError, ProverWorkerProvider}
 use base_prover_service_protocol::{AbandonProofRequest, ProofJob, ProofRequestKind, TeeKind};
 use chrono::{DateTime, Utc};
 use thiserror::Error;
-use tokio::task::JoinHandle;
+use tokio::{task::JoinHandle, time::timeout};
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, debug, info, info_span, warn};
 
@@ -32,6 +32,12 @@ use crate::{
 /// A TEE proof is cheap to generate again, so a stuck delivery should free the job for another
 /// worker quickly.
 pub const NITRO_MAX_DELIVERY_LEASE_RENEWAL: Duration = Duration::from_secs(5 * 60);
+
+/// How long shutdown waits to return an unfinished Nitro job's claim to the prover service.
+///
+/// Without this bound a stalled `abandon_proof` call holds shutdown open for the client's full
+/// request timeout. If it expires, the claim is released when its lease runs out.
+pub const NITRO_SHUTDOWN_ABANDON_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Claimed prover-service job data needed to generate and submit a Nitro proof.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -171,12 +177,25 @@ where
         let (proof, permit) = match generated {
             Ok(generated) => generated,
             Err(error) => {
-                if matches!(
-                    error,
-                    ProofGeneratorError::Generate { source: NitroEnclavePoolError::Prover(_), .. }
-                        | ProofGeneratorError::Shutdown { .. }
-                ) {
-                    self.abandon(&request, &error).await;
+                match error {
+                    ProofGeneratorError::Generate {
+                        source: NitroEnclavePoolError::Prover(_),
+                        ..
+                    } => self.abandon(&request, &error).await,
+                    ProofGeneratorError::Shutdown { .. } => {
+                        timeout(NITRO_SHUTDOWN_ABANDON_TIMEOUT, self.abandon(&request, &error))
+                            .await
+                            .unwrap_or_else(|_| {
+                                warn!(
+                                    session_id = %request.claim.session_id,
+                                    lock_id = %request.claim.lock_id,
+                                    worker_id = %request.claim.worker_id,
+                                    timeout = ?NITRO_SHUTDOWN_ABANDON_TIMEOUT,
+                                    "timed out abandoning nitro proof job during shutdown"
+                                );
+                            });
+                    }
+                    _ => {}
                 }
                 return Err(error);
             }
@@ -816,6 +835,23 @@ mod tests {
         assert_eq!(abandons[0].lock_id, TEST_LOCK_ID);
         assert_eq!(abandons[0].worker_id, TEST_WORKER_ID);
         assert!(abandons[0].error_message.contains("worker shut down"));
+        assert!(client.heartbeats().is_empty());
+        assert_eq!(client.submission_count(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_stops_waiting_for_stalled_abandon() {
+        let client = MockWorkerClient::new(claimed_tee_job()).with_hanging_abandons();
+        let generator =
+            generator_with_heartbeat(client.clone(), ProofGeneratorHeartbeatConfig::default());
+
+        generator.shutdown();
+        let start = tokio::time::Instant::now();
+        let err = generator.generate_and_submit(claimed_tee_job()).await.unwrap_err();
+
+        assert!(matches!(err, ProofGeneratorError::Shutdown { .. }));
+        assert_eq!(start.elapsed(), NITRO_SHUTDOWN_ABANDON_TIMEOUT);
+        assert_eq!(client.abandons().len(), 1);
         assert!(client.heartbeats().is_empty());
         assert_eq!(client.submission_count(), 0);
     }

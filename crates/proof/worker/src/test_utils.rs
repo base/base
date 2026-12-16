@@ -45,6 +45,7 @@ pub struct WorkerState {
     hang_submissions: bool,
     abandons: Vec<AbandonProofRequest>,
     fail_abandon: bool,
+    hang_abandons: bool,
 }
 
 /// In-memory worker endpoint for a claimed job.
@@ -70,6 +71,7 @@ impl MockWorkerClient {
             hang_submissions: false,
             abandons: Vec::new(),
             fail_abandon: false,
+            hang_abandons: false,
         };
         Self { state: Arc::new(watch::Sender::new(state)), job: Arc::new(job) }
     }
@@ -139,6 +141,12 @@ impl MockWorkerClient {
     /// Reject attempts to abandon the job.
     pub fn with_abandon_failure(self) -> Self {
         self.state.send_modify(|state| state.fail_abandon = true);
+        self
+    }
+
+    /// Leave attempts to abandon the job in flight.
+    pub fn with_hanging_abandons(self) -> Self {
+        self.state.send_modify(|state| state.hang_abandons = true);
         self
     }
 
@@ -246,13 +254,16 @@ impl ProverWorkerProvider for MockWorkerClient {
         );
         job.worker_id = None;
         job.lock_id = None;
-        let mut fail = false;
+        let (mut fail, mut hang) = (false, false);
         self.state.send_modify(|state| {
             state.abandons.push(request);
-            fail = state.fail_abandon;
+            (fail, hang) = (state.fail_abandon, state.hang_abandons);
         });
         if fail {
             return Err(ProverServiceClientError::MissingResult("mock abandon failed".into()));
+        }
+        if hang {
+            return std::future::pending().await;
         }
         Ok(AbandonProofResponse { job })
     }

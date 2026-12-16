@@ -19,6 +19,9 @@ serde = { workspace = true, features = ["derive"] }
 # Time
 chrono = { workspace = true, features = ["serde"] }
 
+# Database mappings
+sqlx = { workspace = true, optional = true, features = ["derive"] }
+
 # RPC
 jsonrpsee = { workspace = true, optional = true }
 
@@ -36,3 +39,4 @@ workspace = true
 default = []
 rpc-client = [ "dep:jsonrpsee", "jsonrpsee/http-client", "jsonrpsee/macros" ]
 rpc-server = [ "dep:jsonrpsee", "jsonrpsee/macros", "jsonrpsee/server" ]
+sqlx = [ "dep:sqlx" ]

@@ -1,9 +1,6 @@
-use std::convert::TryFrom;
-
 use base_prover_service_protocol::{
     ProofRequest as ProtocolProofRequest, ProofRequestKind as ProtocolProofRequestKind,
-    ProofResult as ProtocolProofResult, TeeKind as ProtocolTeeKind, ZkBackend, ZkRangeError,
-    ZkVm as ProtocolZkVm,
+    ProofResult as ProtocolProofResult, ZkBackend, ZkRangeError,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -38,88 +35,10 @@ pub enum ProofStatus {
     Failed,
 }
 
-/// Worker-owned job lifecycle status, distinct from requester [`ProofStatus`].
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    sqlx::Type,
-    strum::Display,
-    strum::IntoStaticStr,
-)]
-#[sqlx(type_name = "VARCHAR", rename_all = "SCREAMING_SNAKE_CASE")]
-#[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
-pub enum ProofJobStatus {
-    /// Job is claimable and not currently owned by any worker.
-    Pending,
-    /// Job is currently claimed by a worker under an unexpired lock.
-    Claimed,
-    /// Job completed successfully through the worker API.
-    Succeeded,
-    /// Job failed terminally.
-    Failed,
-}
-
-/// Status of an individual proof session (STARK or SNARK)
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    sqlx::Type,
-    strum::Display,
-    strum::IntoStaticStr,
-)]
-#[sqlx(type_name = "VARCHAR", rename_all = "SCREAMING_SNAKE_CASE")]
-#[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
-pub enum SessionStatus {
-    /// Reservation placeholder before the backend job has been submitted. The row holds a
-    /// synthetic `backend_session_id` so the partial unique index serializes concurrent
-    /// reservations; sync loops skip it because they only poll RUNNING rows.
-    Submitting,
-    /// Backend session is actively running.
-    Running,
-    /// Backend session completed successfully.
-    Completed,
-    /// Backend session failed.
-    Failed,
-}
-
-impl SessionStatus {
-    /// Whether this status represents a terminal backend session.
-    pub const fn is_terminal(&self) -> bool {
-        matches!(self, Self::Completed | Self::Failed)
-    }
-}
-
-/// Type of proof session
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    sqlx::Type,
-    strum::Display,
-    strum::IntoStaticStr,
-)]
-#[sqlx(type_name = "VARCHAR", rename_all = "SCREAMING_SNAKE_CASE")]
-#[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
-pub enum SessionType {
-    /// STARK proof session.
-    Stark,
-    /// SNARK proof session.
-    Snark,
-}
+pub use base_prover_service_protocol::{
+    BackendSessionState as SessionStatus, ProofJobStatus, ProofType as ApiProofType, SessionType,
+    TeeKind, ZkVm as ZkVmKind,
+};
 
 /// Outcome of attempting to retry or fail a stuck proof request.
 #[derive(Debug, Clone)]
@@ -294,98 +213,6 @@ pub enum ProofType {
     OpSuccinctSp1ClusterSnarkPlonk,
 }
 
-impl ProofType {
-    /// Proto discriminant for `PROOF_TYPE_COMPRESSED`.
-    pub const PROTO_COMPRESSED: i32 = 3;
-    /// Proto discriminant for `PROOF_TYPE_SNARK_PLONK`.
-    pub const PROTO_SNARK_PLONK: i32 = 4;
-
-    /// Returns the proto wire value for this proof type.
-    pub const fn proto_i32(&self) -> i32 {
-        match self {
-            Self::OpSuccinctSp1ClusterCompressed => Self::PROTO_COMPRESSED,
-            Self::OpSuccinctSp1ClusterSnarkPlonk => Self::PROTO_SNARK_PLONK,
-        }
-    }
-}
-
-/// Convert from proto proof type integer to `ProofType`
-impl TryFrom<i32> for ProofType {
-    type Error = String;
-
-    fn try_from(value: i32) -> Result<Self, Self::Error> {
-        match value {
-            Self::PROTO_COMPRESSED => Ok(Self::OpSuccinctSp1ClusterCompressed),
-            Self::PROTO_SNARK_PLONK => Ok(Self::OpSuccinctSp1ClusterSnarkPlonk),
-            _ => Err(format!("Unknown proof type: {value}")),
-        }
-    }
-}
-
-/// Protocol-level proof type requested by API callers.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    sqlx::Type,
-    strum::Display,
-    strum::IntoStaticStr,
-)]
-#[sqlx(type_name = "VARCHAR", rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
-pub enum ApiProofType {
-    /// Compressed ZK proof.
-    Compressed,
-    /// PLONK SNARK proof.
-    SnarkPlonk,
-    /// Trusted execution environment proof.
-    Tee,
-}
-
-/// Protocol-level ZK virtual machine discriminator.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    sqlx::Type,
-    strum::Display,
-    strum::IntoStaticStr,
-)]
-#[sqlx(type_name = "VARCHAR", rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
-pub enum ZkVmKind {
-    /// Succinct SP1.
-    Sp1,
-}
-
-/// Protocol-level TEE implementation discriminator.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    sqlx::Type,
-    strum::Display,
-    strum::IntoStaticStr,
-)]
-#[sqlx(type_name = "VARCHAR", rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
-pub enum TeeKind {
-    /// AWS Nitro Enclaves.
-    AwsNitro,
-}
-
 /// A proof request record in the database
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProofRequest {
@@ -518,15 +345,15 @@ impl ProofJob {
         match result {
             ProtocolProofResult::Compressed(zk) => {
                 self.check_api_proof_type(ApiProofType::Compressed)?;
-                self.check_zk_vm(ZkVmKind::from(zk.zk_vm))?;
+                self.check_zk_vm(zk.zk_vm)?;
             }
             ProtocolProofResult::SnarkPlonk(snark) => {
                 self.check_api_proof_type(ApiProofType::SnarkPlonk)?;
-                self.check_zk_vm(ZkVmKind::from(snark.proof.zk_vm))?;
+                self.check_zk_vm(snark.proof.zk_vm)?;
             }
             ProtocolProofResult::Tee(tee) => {
                 self.check_api_proof_type(ApiProofType::Tee)?;
-                self.check_tee_kind(TeeKind::from(tee.tee_kind))?;
+                self.check_tee_kind(tee.tee_kind)?;
             }
         }
         Ok(())
@@ -761,7 +588,7 @@ impl DerivedProofRequestFields {
                 proof.validate_range()?;
                 Ok(Self {
                     api_proof_type: ApiProofType::Compressed,
-                    zk_vm: Some(protocol_zk_vm(proof.zk_vm)),
+                    zk_vm: Some(proof.zk_vm),
                     tee_kind: None,
                     zk_backend: Some(proof.zk_backend),
                     proof_type: Some(ProofType::OpSuccinctSp1ClusterCompressed),
@@ -776,7 +603,7 @@ impl DerivedProofRequestFields {
                 request.proof.validate_range()?;
                 Ok(Self {
                     api_proof_type: ApiProofType::SnarkPlonk,
-                    zk_vm: Some(protocol_zk_vm(request.proof.zk_vm)),
+                    zk_vm: Some(request.proof.zk_vm),
                     tee_kind: None,
                     zk_backend: Some(request.proof.zk_backend),
                     proof_type: Some(ProofType::OpSuccinctSp1ClusterSnarkPlonk),
@@ -790,7 +617,7 @@ impl DerivedProofRequestFields {
             ProtocolProofRequestKind::Tee(request) => Ok(Self {
                 api_proof_type: ApiProofType::Tee,
                 zk_vm: None,
-                tee_kind: Some(protocol_tee_kind(request.tee_kind)),
+                tee_kind: Some(request.tee_kind),
                 zk_backend: None,
                 proof_type: None,
                 start_block_number: request.proof.claimed_l2_block_number,
@@ -800,18 +627,6 @@ impl DerivedProofRequestFields {
                 l1_head: Some(format!("{:#x}", request.proof.l1_head)),
             }),
         }
-    }
-}
-
-const fn protocol_zk_vm(zk_vm: ProtocolZkVm) -> ZkVmKind {
-    match zk_vm {
-        ProtocolZkVm::Sp1 => ZkVmKind::Sp1,
-    }
-}
-
-const fn protocol_tee_kind(tee_kind: ProtocolTeeKind) -> TeeKind {
-    match tee_kind {
-        ProtocolTeeKind::AwsNitro => TeeKind::AwsNitro,
     }
 }
 
@@ -1226,17 +1041,6 @@ mod tests {
     }
 
     #[test]
-    fn test_proof_type_try_from_proto() {
-        assert_eq!(ProofType::try_from(3).unwrap(), ProofType::OpSuccinctSp1ClusterCompressed);
-        assert_eq!(ProofType::try_from(4).unwrap(), ProofType::OpSuccinctSp1ClusterSnarkPlonk);
-
-        assert!(ProofType::try_from(0).is_err());
-        assert!(ProofType::try_from(1).is_err());
-        assert!(ProofType::try_from(2).is_err());
-        assert!(ProofType::try_from(5).is_err());
-    }
-
-    #[test]
     fn validate_rejects_empty_session_ids() {
         let mut req = CreateProofRequest::new(compressed_protocol_request("session-1")).unwrap();
         req.session_id = String::new();
@@ -1373,5 +1177,43 @@ mod tests {
         let missing_expiry =
             ClaimAuth::classify(claimed(Some(lock), Some(worker), None), lock, worker, now);
         assert_eq!(missing_expiry, ClaimAuth::Expired);
+    }
+
+    fn pg_encoded<T: for<'q> sqlx::Encode<'q, sqlx::Postgres>>(value: T) -> String {
+        let mut buf = sqlx::postgres::PgArgumentBuffer::default();
+        let is_null = value.encode_by_ref(&mut buf).expect("enum should encode");
+        assert!(matches!(is_null, sqlx::encode::IsNull::No));
+        String::from_utf8(buf.to_vec()).expect("enum should encode as UTF-8")
+    }
+
+    /// Pins the strings the protocol enums write to Postgres `VARCHAR` columns
+    /// to the values the migrations and existing rows use, so a protocol enum
+    /// rename cannot silently drift from the database.
+    #[test]
+    fn protocol_enums_encode_to_migration_strings() {
+        assert_eq!(pg_encoded(ApiProofType::Compressed), "compressed");
+        assert_eq!(pg_encoded(ApiProofType::SnarkPlonk), "snark_plonk");
+        assert_eq!(pg_encoded(ApiProofType::Tee), "tee");
+        assert_eq!(pg_encoded(TeeKind::AwsNitro), "aws_nitro");
+        assert_eq!(pg_encoded(ZkVmKind::Sp1), "sp1");
+
+        assert_eq!(pg_encoded(ProofJobStatus::Pending), "PENDING");
+        assert_eq!(pg_encoded(ProofJobStatus::Claimed), "CLAIMED");
+        assert_eq!(pg_encoded(ProofJobStatus::Succeeded), "SUCCEEDED");
+        assert_eq!(pg_encoded(ProofJobStatus::Failed), "FAILED");
+
+        assert_eq!(pg_encoded(SessionType::Stark), "STARK");
+        assert_eq!(pg_encoded(SessionType::Snark), "SNARK");
+
+        assert_eq!(pg_encoded(SessionStatus::Submitting), "SUBMITTING");
+        assert_eq!(pg_encoded(SessionStatus::Running), "RUNNING");
+        assert_eq!(pg_encoded(SessionStatus::Completed), "COMPLETED");
+        assert_eq!(pg_encoded(SessionStatus::Failed), "FAILED");
+
+        for proof_type in [ApiProofType::Compressed, ApiProofType::SnarkPlonk, ApiProofType::Tee] {
+            assert_eq!(pg_encoded(proof_type), proof_type.as_str());
+        }
+        assert_eq!(pg_encoded(TeeKind::AwsNitro), TeeKind::AwsNitro.as_str());
+        assert_eq!(pg_encoded(ZkVmKind::Sp1), ZkVmKind::Sp1.as_str());
     }
 }

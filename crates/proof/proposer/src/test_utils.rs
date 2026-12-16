@@ -12,16 +12,13 @@ use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::{Address, B256, Bytes, U256};
 use alloy_rpc_types_eth::{EIP1186AccountProofResponse, Header};
 use async_trait::async_trait;
-use base_common_genesis::RollupConfig;
 use base_optimism_rpc::{L1BlockId, L1BlockRef, L2BlockRef, OutputAtBlock, SyncStatus};
 use base_proof_contracts::{
     AnchorRoot, AnchorSnapshot, AnchorStateRegistryClient, ContractError, DisputeGameFactoryClient,
     GameAtIndex, MockAggregateVerifierClient,
 };
 use base_proof_primitives::{ProofRequest, Proposal};
-use base_proof_rpc::{
-    BaseBlock, BaseHeader, L1Provider, L2Provider, RollupProvider, RpcError, RpcResult,
-};
+use base_proof_rpc::{BaseHeader, L1Provider, L2Provider, RollupProvider, RpcError, RpcResult};
 use base_prover_service_client::{ProofRequesterProvider, ProverServiceClientError};
 use base_prover_service_protocol::{
     DeleteProofRequest, DeleteProofsByTeeSignerRequest, GetProofRequest, GetProofResponse,
@@ -70,9 +67,6 @@ impl MockL1 {
 
 #[async_trait]
 impl L1Provider for MockL1 {
-    async fn block_number(&self) -> RpcResult<u64> {
-        Ok(self.latest_block_number)
-    }
     async fn header_by_number(
         &self,
         _: BlockNumberOrTag,
@@ -85,18 +79,6 @@ impl L1Provider for MockL1 {
             .cloned()
             .ok_or_else(|| RpcError::HeaderNotFound(format!("mock: no header for hash {hash}")))
     }
-    async fn block_receipts(
-        &self,
-        _: B256,
-    ) -> RpcResult<Vec<alloy_rpc_types_eth::TransactionReceipt>> {
-        unimplemented!()
-    }
-    async fn code_at(&self, _: Address, _: BlockNumberOrTag) -> RpcResult<Bytes> {
-        unimplemented!()
-    }
-    async fn call_contract(&self, _: Address, _: Bytes, _: BlockNumberOrTag) -> RpcResult<Bytes> {
-        unimplemented!()
-    }
     async fn get_balance(&self, _: Address) -> RpcResult<U256> {
         Ok(U256::ZERO)
     }
@@ -108,9 +90,6 @@ pub struct MockL2;
 
 #[async_trait]
 impl L2Provider for MockL2 {
-    async fn chain_config(&self) -> RpcResult<serde_json::Value> {
-        unimplemented!()
-    }
     async fn get_proof(&self, _: Address, _: B256) -> RpcResult<EIP1186AccountProofResponse> {
         unimplemented!()
     }
@@ -120,12 +99,6 @@ impl L2Provider for MockL2 {
             ..Default::default()
         }
         .into())
-    }
-    async fn block_by_number(&self, _: BlockNumberOrTag) -> RpcResult<BaseBlock> {
-        unimplemented!()
-    }
-    async fn block_by_hash(&self, _: B256) -> RpcResult<BaseBlock> {
-        unimplemented!()
     }
 }
 
@@ -146,9 +119,6 @@ pub struct MockRollupClient {
 
 #[async_trait]
 impl RollupProvider for MockRollupClient {
-    async fn rollup_config(&self) -> RpcResult<RollupConfig> {
-        unimplemented!()
-    }
     async fn sync_status(&self) -> RpcResult<SyncStatus> {
         Ok(self.sync_status.clone())
     }
