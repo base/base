@@ -25,11 +25,6 @@ pub struct NetworkBuilder {
     pub(super) gossip: GossipDriverBuilder,
     /// A signer for payloads.
     pub(super) signer: Option<BlockSigner>,
-    /// Whether to update the ENR socket after the libp2p Swarm is started.
-    /// This is set to true by default.
-    /// This may be set to false if the node is configured to use a static advertised address (when
-    /// used with a nat for example).
-    pub(super) enr_update: bool,
 }
 
 impl From<NetworkConfig> for NetworkBuilder {
@@ -43,7 +38,6 @@ impl From<NetworkConfig> for NetworkBuilder {
             config.discovery_config,
             config.gossip_signer,
         )
-        .with_enr_update(config.enr_update)
         .with_discovery_randomize(config.discovery_randomize)
         .with_bootstore(config.bootstore)
         .with_bootnodes(config.bootnodes)
@@ -85,13 +79,7 @@ impl NetworkBuilder {
                 keypair,
             ),
             signer,
-            enr_update: true,
         }
-    }
-
-    /// Sets the ENR update flag for the [`NetworkBuilder`].
-    pub fn with_enr_update(self, enr_update: bool) -> Self {
-        Self { enr_update, ..self }
     }
 
     /// Sets the configuration for the connection gater.
@@ -174,13 +162,7 @@ impl NetworkBuilder {
         let (gossip, unsafe_block_signer_sender) = self.gossip.build()?;
         let discovery = self.discovery.build()?;
 
-        Ok(NetworkDriver {
-            gossip,
-            discovery,
-            unsafe_block_signer_sender,
-            signer: self.signer,
-            enr_update: self.enr_update,
-        })
+        Ok(NetworkDriver { gossip, discovery, unsafe_block_signer_sender, signer: self.signer })
     }
 }
 
@@ -234,6 +216,34 @@ mod tests {
             discovery_config,
             None,
         )
+    }
+
+    #[tokio::test]
+    async fn startup_uses_bound_port_in_advertised_family() {
+        let CombinedKey::Secp256k1(key) = CombinedKey::generate_secp256k1() else { unreachable!() };
+        let advertised = "2001:db8::1".parse().unwrap();
+        let driver = network_builder(NetworkBuilderParams::default())
+            .with_gossip_address("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+            .with_discovery_address(LocalNode::new(key, IpAddr::V6(advertised), 0, 9223))
+            .with_discovery_config(NetworkConfig::discv5_config(
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)).into(),
+                true,
+            ))
+            .build()
+            .unwrap();
+        let (addr, enr) = tokio::time::timeout(Duration::from_secs(5), async {
+            let handler = driver.start().await.unwrap();
+            let enr = handler.discovery.local_enr().await.unwrap();
+            (handler.gossip.addr, enr)
+        })
+        .await
+        .unwrap();
+        let Some(libp2p::multiaddr::Protocol::Tcp(port)) = addr.iter().last() else {
+            panic!("expected a TCP listener");
+        };
+        assert_ne!(port, 0);
+        assert_eq!((enr.ip6(), enr.tcp6()), (Some(advertised), Some(port)));
+        assert_eq!((enr.ip4(), enr.tcp4()), (None, None));
     }
 
     #[test]

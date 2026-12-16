@@ -9,12 +9,15 @@ use base_consensus_peers::{
 use derive_more::Debug;
 use discv5::{Config, Discv5, Enr, IpMode};
 use enr::NodeId;
+use libp2p::{Multiaddr, multiaddr::Protocol};
 use tokio::{
     sync::mpsc::{Sender, channel, error::TrySendError},
     time::{Duration, sleep},
 };
 
-use crate::{Discv5Builder, Discv5Handler, HandlerRequest, LocalNode, Metrics};
+use crate::{
+    AdvertiseTcpPortError, Discv5Builder, Discv5Handler, HandlerRequest, LocalNode, Metrics,
+};
 
 /// Attempts to forward an ENR to the gossip service without spawning or parking on backpressure.
 fn try_forward_enr(enr_sender: &Sender<Enr>, enr: Enr) -> bool {
@@ -95,6 +98,24 @@ impl Discv5Driver {
             store_interval: Duration::from_secs(60),
             bootstore,
         })
+    }
+
+    /// Fills zero TCP ports without copying an arbitrary interface IP from `NewListenAddr`.
+    pub fn advertise_gossip_tcp_port(&self, addr: &Multiaddr) -> Result<(), AdvertiseTcpPortError> {
+        let enr = self.disc.local_enr();
+        for (key, advertised) in [("tcp", enr.tcp4()), ("tcp6", enr.tcp6())] {
+            if advertised == Some(0) {
+                let port = addr
+                    .iter()
+                    .find_map(|protocol| match protocol {
+                        Protocol::Tcp(port) => Some(port),
+                        _ => None,
+                    })
+                    .ok_or_else(|| AdvertiseTcpPortError::MissingTcpPort(addr.clone()))?;
+                self.disc.enr_insert(key, &port)?;
+            }
+        }
+        Ok(())
     }
 
     /// Whether an unverifiable ENR can be pinged without contacting a different IP.
@@ -444,6 +465,28 @@ mod tests {
         drop(rx);
 
         assert!(!try_forward_enr(&tx, test_enr()));
+    }
+
+    #[test]
+    fn gossip_fills_only_zero_tcp_ports_in_both_families() {
+        let key = CombinedKey::generate_secp256k1();
+        let enr = Enr::builder().tcp4(0).tcp6(0).udp6(9223).build(&key).unwrap();
+        let config = ConfigBuilder::new(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)).into()).build();
+        let disc = Discv5::new(enr, key, config).unwrap();
+        let driver =
+            Discv5Driver::new(disc, Duration::from_secs(5), 10, None, BootNodes::default())
+                .unwrap();
+        let addr = Multiaddr::from(Ipv4Addr::LOCALHOST);
+        assert!(matches!(
+            driver.advertise_gossip_tcp_port(&addr),
+            Err(AdvertiseTcpPortError::MissingTcpPort(_))
+        ));
+        driver.advertise_gossip_tcp_port(&addr.with(Protocol::Tcp(12345))).unwrap();
+        let enr = driver.disc.local_enr();
+        assert_eq!((enr.tcp4(), enr.tcp6()), (Some(12345), Some(12345)));
+        assert_eq!((enr.ip4(), enr.ip6(), enr.udp4(), enr.udp6()), (None, None, None, Some(9223)));
+        driver.advertise_gossip_tcp_port(&"/ip6/::1/tcp/54321".parse().unwrap()).unwrap();
+        assert_eq!(driver.disc.local_enr(), enr);
     }
 
     #[tokio::test]
