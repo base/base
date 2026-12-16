@@ -129,6 +129,9 @@ pub trait PrecompileStorageProvider {
     ///
     /// Keeps all state changes made since that checkpoint was opened. Commit is
     /// always stack-top / LIFO and does not target an older checkpoint token.
+    ///
+    /// # Panics
+    /// Panics if there is no active checkpoint.
     fn commit_latest_checkpoint(&mut self);
     /// Asserts that `checkpoint` is the most recently created active checkpoint.
     ///

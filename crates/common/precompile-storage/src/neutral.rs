@@ -12,7 +12,12 @@
 //! mirrors of the engine types.
 
 use alloc::{string::String, sync::Arc, vec::Vec};
-use core::result;
+#[cfg(feature = "std")]
+use core::cell::Cell;
+use core::{
+    result,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256, keccak256};
 
@@ -118,8 +123,42 @@ impl Bytecode {
 /// Opaque handle valid only at the top of its originating provider's stack.
 #[derive(Debug)]
 pub struct StorageCheckpoint {
-    owner: Arc<()>,
+    owner: usize,
+    fallback: Option<Arc<()>>,
     id: u64,
+}
+
+impl StorageCheckpoint {
+    // Zero is reserved for the allocation-backed fallback. Identity never enters engine state.
+    fn reserve(counter: &AtomicUsize, count: usize) -> Option<usize> {
+        counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(count)).ok()
+    }
+
+    fn next_owner() -> Option<usize> {
+        // Proof targets support pointer-width atomics but not necessarily AtomicU64.
+        static NEXT: AtomicUsize = AtomicUsize::new(1);
+        #[cfg(not(feature = "std"))]
+        {
+            Self::reserve(&NEXT, 1)
+        }
+        #[cfg(feature = "std")]
+        {
+            // Keep concurrent builder workers off a shared cache line between refills.
+            const BATCH: usize = 1024;
+            std::thread_local! {
+                static IDS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+            }
+            IDS.with(|ids| {
+                let (mut next, mut end) = ids.get();
+                if next == end {
+                    next = Self::reserve(&NEXT, BATCH)?;
+                    end = next + BATCH;
+                }
+                ids.set((next + 1, end));
+                Some(next)
+            })
+        }
+    }
 }
 
 /// Stack of engine journal checkpoints addressed by [`StorageCheckpoint`] handles.
@@ -128,15 +167,15 @@ pub struct StorageCheckpoint {
 /// checkpoint type internal.
 #[derive(Debug)]
 pub struct CheckpointStack<C> {
-    // Allocate an identity only for providers that actually open checkpoints.
-    owner: Option<Arc<()>>,
+    owner: usize,
+    fallback: Option<Arc<()>>,
     next_id: u64,
     checkpoints: Vec<(u64, C)>,
 }
 
 impl<C> Default for CheckpointStack<C> {
     fn default() -> Self {
-        Self { owner: None, next_id: 0, checkpoints: Vec::new() }
+        Self { owner: 0, fallback: None, next_id: 0, checkpoints: Vec::new() }
     }
 }
 
@@ -144,21 +183,36 @@ impl<C> CheckpointStack<C> {
     /// Records an engine checkpoint and returns its handle.
     pub fn push(&mut self, checkpoint: C) -> StorageCheckpoint {
         let id = self.next_id;
+        if id == 0 {
+            if let Some(owner) = StorageCheckpoint::next_owner() {
+                self.owner = owner;
+            } else {
+                // Process-wide exhaustion must neither recycle IDs nor fail a valid transaction.
+                self.fallback = Some(Arc::new(()));
+            }
+        }
         self.next_id = id.checked_add(1).expect("checkpoint ID exhausted");
         self.checkpoints.push((id, checkpoint));
-        StorageCheckpoint { owner: Arc::clone(self.owner.get_or_insert_default()), id }
+        StorageCheckpoint { owner: self.owner, fallback: self.fallback.clone(), id }
     }
 
     /// Panics if the handle is stale, foreign, or out of order.
     pub fn assert_latest(&self, checkpoint: &StorageCheckpoint) {
+        let same_owner = match (&self.fallback, &checkpoint.fallback) {
+            (None, None) => self.owner == checkpoint.owner,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
         assert!(
-            self.owner.as_ref().is_some_and(|owner| Arc::ptr_eq(owner, &checkpoint.owner))
-                && self.checkpoints.last().is_some_and(|(id, _)| *id == checkpoint.id),
+            same_owner && self.checkpoints.last().is_some_and(|(id, _)| *id == checkpoint.id),
             "stale or out-of-order checkpoint"
         );
     }
 
     /// Forgets the most recent checkpoint, keeping its changes.
+    ///
+    /// # Panics
+    /// Panics if there is no active checkpoint.
     pub fn commit_latest(&mut self) {
         self.checkpoints.pop().expect("no active checkpoint");
     }
@@ -310,6 +364,34 @@ mod tests {
         assert!(Bytecode::default().is_empty());
         assert_eq!(Bytecode::default().hash_slow(), KECCAK256_EMPTY);
         assert_eq!(Bytecode::new_legacy(Bytes::from_static(&[0xef])).len(), 1);
+    }
+
+    #[test]
+    fn checkpoint_owner_reservations_never_wrap() {
+        let counter = AtomicUsize::new(usize::MAX - 2);
+        assert_eq!(StorageCheckpoint::reserve(&counter, 2), Some(usize::MAX - 2));
+        assert_eq!(StorageCheckpoint::reserve(&counter, 1), None);
+        assert_eq!(StorageCheckpoint::reserve(&counter, 1), None);
+    }
+
+    #[test]
+    #[should_panic(expected = "stale or out-of-order checkpoint")]
+    fn checkpoint_stack_rejects_foreign_handle_across_workers() {
+        let foreign = std::thread::spawn(|| CheckpointStack::default().push(())).join().unwrap();
+        let mut stack = CheckpointStack::default();
+        stack.push(());
+        stack.take(foreign);
+    }
+
+    #[test]
+    fn checkpoint_stack_rejects_foreign_handle_after_owner_exhaustion() {
+        let exhausted =
+            || CheckpointStack { next_id: 1, fallback: Some(Arc::new(())), ..Default::default() };
+        let mut stack = exhausted();
+        let foreign = exhausted().push(());
+        let own = stack.push(());
+        assert!(std::panic::catch_unwind(|| stack.assert_latest(&foreign)).is_err());
+        stack.take(own);
     }
 
     #[test]
