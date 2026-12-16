@@ -168,7 +168,7 @@ impl ProofProposeRequest {
             )));
         };
 
-        let expected_root_count = details.block_interval / intermediate_root_interval.get();
+        let expected_root_count = details.block_interval / intermediate_root_interval;
         if expected_root_count != details.intermediate_root_count as u64 {
             return Err(not_provable(&format!(
                 "game committed {} intermediate root(s) but its {}-block range at a \

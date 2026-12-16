@@ -45,6 +45,9 @@ pub enum BaseEthApiError {
     /// invariant.
     #[error("invalid Base transaction receipt: {0}")]
     TxBaseCommittedPhases(#[from] TxBaseCommittedPhasesError),
+    /// `eth_createAccessList` traced the call this many times without the access list settling.
+    #[error("access list did not stabilize after {0} traced runs")]
+    AccessListUnstable(usize),
 }
 
 impl AsEthApiError for BaseEthApiError {
@@ -64,7 +67,8 @@ impl From<BaseEthApiError> for jsonrpsee_types::error::ErrorObject<'static> {
             BaseEthApiError::Evm(_)
             | BaseEthApiError::L1BlockFeeError
             | BaseEthApiError::L1BlockGasError
-            | BaseEthApiError::TxBaseCommittedPhases(_) => internal_rpc_err(err.to_string()),
+            | BaseEthApiError::TxBaseCommittedPhases(_)
+            | BaseEthApiError::AccessListUnstable(_) => internal_rpc_err(err.to_string()),
             BaseEthApiError::Sequencer(err) => err.into(),
         }
     }

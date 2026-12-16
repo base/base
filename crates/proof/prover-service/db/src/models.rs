@@ -867,6 +867,12 @@ pub struct HeartbeatProofJob {
     pub worker_id: String,
     /// Lock duration in seconds. Callers must resolve the server default first.
     pub lock_duration_seconds: u32,
+    /// Maximum total claim age in seconds for a TEE job. The first heartbeat after the
+    /// claim reaches this age ends the claim instead of renewing it.
+    pub max_tee_claim_age_seconds: u32,
+    /// Maximum total claim age in seconds for a ZK job, with the same effect as
+    /// [`Self::max_tee_claim_age_seconds`].
+    pub max_zk_claim_age_seconds: u32,
 }
 
 /// Parameters for abandoning the currently owned worker proof job.
@@ -917,6 +923,15 @@ pub enum HeartbeatOutcome {
     StaleLock(ProofJob),
     /// The lock matched the job but had expired.
     Expired(ProofJob),
+    /// The lock matched the job, but the claim reached its maximum total age, so this
+    /// heartbeat ended the lease instead of renewing it. The job is reclaimable like
+    /// any lapsed lease.
+    ClaimAgeExceeded(ProofJob),
+    /// The lock matched the job, but its lease had already ended at the claim's
+    /// maximum total age. Reported for a repeat of the heartbeat that ended the
+    /// claim, such as a retry after a lost response, and for a first lease as long
+    /// as the maximum age that lapsed without a heartbeat.
+    ClaimAgeAlreadyExceeded(ProofJob),
     /// The job is already terminal.
     Terminal(ProofJob),
     /// The update was denied, but the diagnostic read did not identify a stable reason.

@@ -4,9 +4,9 @@ use core::time::Duration;
 use std::{path::PathBuf, sync::Arc};
 
 use base_builder_core::{
-    BuilderApiExtensionConfig, BuilderConfig, DEFAULT_MAX_VALIDITY_PREDICATES, RejectionCache,
-    ResourceMeteringConfig, SequencerLeadershipConfig, SharedMeteringProvider,
-    ValiditySignatureMode,
+    BuilderApiExtensionConfig, BuilderConfig, DEFAULT_MAX_VALIDITY_PREDICATES,
+    DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD, RejectionCache, ResourceMeteringConfig,
+    SequencerLeadershipConfig, SharedMeteringProvider, ValiditySignatureMode,
 };
 use base_builder_metering::MeteringStore;
 use base_execution_cli::ShadowIndexerArgs;
@@ -183,16 +183,16 @@ pub struct Args {
     #[arg(long = "validity-signature-mode", default_value_t = ValiditySignatureMode::Off)]
     pub validity_signature_mode: ValiditySignatureMode,
 
-    /// Hard cutoff, in milliseconds, on cumulative validity-predicate evaluation time per
-    /// payload build. Once exceeded, further validity-gated transactions are deferred to a
-    /// later build rather than evaluated.
+    /// Hard cutoff, in milliseconds, on cumulative validity-predicate work per payload build:
+    /// evaluating predicates and waking validity transactions after each commit. Once exceeded,
+    /// further validity-gated transactions are deferred to a later build rather than evaluated.
     #[arg(long = "builder.predicate-eval-hard-cutoff-ms", default_value = "10")]
     pub predicate_eval_hard_cutoff_ms: u64,
 
     /// Parked predicate bucket depth at which state wakeups become threshold-aware.
     #[arg(
         long = "builder.predicate-bucket-ordered-threshold",
-        default_value = "32",
+        default_value_t = DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD,
         value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..)
     )]
     pub predicate_bucket_ordered_threshold: usize,
@@ -264,7 +264,7 @@ impl Default for Args {
             validity_max_predicates: DEFAULT_MAX_VALIDITY_PREDICATES,
             validity_signature_mode: ValiditySignatureMode::Off,
             predicate_eval_hard_cutoff_ms: 10,
-            predicate_bucket_ordered_threshold: 32,
+            predicate_bucket_ordered_threshold: DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD,
             max_uncompressed_block_size: None,
             tx_data_store_buffer_size: 10000,
             metering_store_ttl_secs: 30,
@@ -528,6 +528,17 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn predicate_bucket_threshold_defaults_match_core_default() {
+        let parsed = CommandParser::try_parse_from(["builder"]).unwrap();
+        for args in [parsed.args, Args::default()] {
+            assert_eq!(
+                convert(args).predicate_bucket_ordered_threshold,
+                DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD
+            );
+        }
     }
 
     #[test]

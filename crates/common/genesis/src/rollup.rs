@@ -662,8 +662,7 @@ mod tests {
                 | BaseFeature::EmptyRequestsHash
                 | BaseFeature::EngineApiV4
                 | BaseFeature::IsthmusUpgradeTransactions
-                | BaseFeature::GossipPayloadV4
-                | BaseFeature::StrictProofSourceExhaustion => BaseUpgrade::Isthmus,
+                | BaseFeature::GossipPayloadV4 => BaseUpgrade::Isthmus,
                 BaseFeature::ScaledOperatorFees
                 | BaseFeature::DaFootprint
                 | BaseFeature::DaAwareBaseFee

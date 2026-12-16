@@ -110,6 +110,7 @@ where
             .advance_to_target(
                 self.rollup_config.as_ref(),
                 Some(self.claimed_l2_block_number),
+                (),
                 on_block,
             )
             .await

@@ -130,7 +130,6 @@ mod tests {
     use base_common_consensus::BaseTransactionSigned;
     use base_node_runner::test_utils::TestHarness;
     use base_test_utils::Account;
-    use reth_primitives_traits::Block as _;
     use reth_transaction_pool::test_utils::TransactionBuilder;
 
     use super::*;

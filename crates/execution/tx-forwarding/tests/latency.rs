@@ -100,7 +100,8 @@ impl BaseNodeExtension for BuilderProbe {
                 ctx.pool().clone(),
                 true,
                 usize::MAX,
-            );
+            )
+            .with_price_bumps(ctx.pool().protocol_pool().config().price_bumps);
             let mut module = RpcModule::new((api, probes));
             module.register_async_method(
                 "base_insertValidatedTransaction",

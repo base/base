@@ -18,7 +18,7 @@ use spin::RwLock;
 use tracing::info;
 
 use crate::{
-    client::{advance_to_target, fetch_safe_head_hash},
+    client::{Sp1CycleTracker, fetch_safe_head_hash},
     precompiles::{CustomCrypto, ZkvmBaseEvmFactory},
 };
 
@@ -172,17 +172,17 @@ where
         // Run the derivation pipeline until we are able to produce the output root of the claimed
         // L2 block.
 
-        // Use custom advance to target with cycle tracking.
         #[cfg(target_os = "zkvm")]
         println!("cycle-tracker-report-start: block-execution-and-derivation");
-        let (safe_head, output_root, intermediate_roots) = advance_to_target(
-            &mut driver,
-            rollup_config.as_ref(),
-            Some(boot.claimed_l2_block_number),
-            IntermediateRootSampler::new(boot.intermediate_block_interval),
-        )
-        .await?;
-        let intermediate_roots = intermediate_roots.finish()?;
+        let mut intermediate_roots = IntermediateRootSampler::new(boot.intermediate_block_interval);
+        let (safe_head, output_root) = driver
+            .advance_to_target(
+                rollup_config.as_ref(),
+                Some(boot.claimed_l2_block_number),
+                Sp1CycleTracker,
+                |_, output_root| intermediate_roots.push(output_root),
+            )
+            .await?;
         #[cfg(target_os = "zkvm")]
         println!("cycle-tracker-report-end: block-execution-and-derivation");
 
@@ -191,7 +191,10 @@ where
         ////////////////////////////////////////////////////////////////
 
         let derived_l2_block_number = safe_head.block_info.number;
+        // Before `finish`, so a derivation that exhausts its source reports the short block range
+        // rather than an intermediate-root sampling error.
         ensure_derived_block_matches_claim(derived_l2_block_number, boot.claimed_l2_block_number)?;
+        let intermediate_roots = intermediate_roots.finish()?;
 
         if output_root != boot.claimed_l2_output_root {
             return Err(anyhow!(
