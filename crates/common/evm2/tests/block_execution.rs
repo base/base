@@ -185,7 +185,8 @@ fn rejects_post_regolith_deposit_over_block_gas_limit() {
         .expect_err("post-Regolith deposit over the block gas limit is rejected");
 }
 
-/// Builds a Jovian executor with the given block gas limit and DA-footprint gas scalar.
+/// Builds a Jovian executor with the given block gas limit and DA-footprint gas scalar, pricing
+/// nonzero L1 data and operator fees.
 fn jovian_executor(block_gas_limit: u64, da_scalar: u128) -> BaseBlockExecutor<'static> {
     let mut db = InMemoryDB::default();
     db.insert_account_info(
@@ -196,6 +197,10 @@ fn jovian_executor(block_gas_limit: u64, da_scalar: u128) -> BaseBlockExecutor<'
         beneficiary: COINBASE,
         gas_limit: U256::from(block_gas_limit),
         ext: L1FeeParams {
+            l1_base_fee: U256::from(1_000_000_000u64),
+            l1_base_fee_scalar: U256::from(1_000),
+            operator_fee_scalar: Some(U256::from(2_000)),
+            operator_fee_constant: Some(U256::from(7)),
             da_footprint_gas_scalar: Some(U256::from(da_scalar)),
             ..Default::default()
         },
@@ -355,4 +360,36 @@ fn exempts_pre_regolith_deposit_from_block_gas_limit() {
     executor
         .execute_transaction(&Recovered::new_unchecked(BaseTxEnvelope::Deposit(deposit), SENDER))
         .expect("pre-Regolith deposit is exempt from the block gas limit");
+}
+
+/// `eth_simulateV1` passes an empty envelope with fallback bytes. With fee charging on, the
+/// fallback must price the L1 data fee, operator fee, and DA footprint exactly as the real
+/// envelope does, as in revm.
+#[test]
+fn simulation_prices_fees_from_da_fallback() {
+    let real = jovian_transfer();
+    let enveloped = real.enveloped().cloned().expect("standard tx has an envelope");
+    // `BaseTxEnvelope::standard` rejects empty bytes, so build the simulated envelope directly.
+    let simulated = Recovered::new_unchecked(
+        BaseTxEnvelope::Standard {
+            tx: real.as_standard().cloned().unwrap(),
+            enveloped: Bytes::new(),
+        },
+        SENDER,
+    );
+    let run = |tx: &Recovered<BaseTxEnvelope>| {
+        let mut executor = jovian_executor(60_000_000, 1_000);
+        let executed = executor
+            .execute_transaction_without_commit_with_da_fallback(tx, || enveloped.to_vec())
+            .expect("tx executes");
+        let outcome = (executed.result.result.ext.clone(), executed.da_footprint);
+        executor.commit_transaction(executed).expect("tx commits");
+        let (mut evm, ..) = executor.finish();
+        let vaults = [Predeploys::L1_FEE_VAULT, Predeploys::OPERATOR_FEE_VAULT, SENDER]
+            .map(|vault| balance(&mut evm, vault));
+        (outcome, vaults)
+    };
+    let expected = run(&real);
+    assert!(expected.0.0.l1_fee > U256::ZERO, "the real envelope pays an L1 data fee");
+    assert_eq!(run(&simulated), expected, "the fallback bytes must price the simulated tx");
 }

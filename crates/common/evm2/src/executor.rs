@@ -7,8 +7,8 @@ use base_common_consensus::{BaseReceipt, DepositReceipt};
 use base_common_flz::flz_compress_len;
 use base_common_genesis::BaseFeature;
 use evm2::{
-    BlockStateAccumulator, Evm, PendingState, SpecId, TxResultWithState,
-    evm::{BEACON_ROOTS_ADDRESS, HISTORY_STORAGE_ADDRESS, SystemTx},
+    BlockStateAccumulator, Evm, EvmFeatures, PendingState, SpecId, TxResultWithState,
+    evm::{BEACON_ROOTS_ADDRESS, HISTORY_STORAGE_ADDRESS, SYSTEM_ADDRESS, SystemTx},
     registry::{HandlerError, HandlerResult},
 };
 
@@ -290,6 +290,9 @@ impl<'a, S: BaseBlockState> BaseBlockExecutor<'a, S> {
     }
 
     fn system_call(&mut self, address: Address, data: Bytes) -> HandlerResult<()> {
+        // A system call's `tx.origin` is the system address, as in revm; the previous
+        // transaction's origin must not leak into it.
+        self.evm.ext_mut().tx_origin = SYSTEM_ADDRESS;
         let state = self.evm.system_call(SystemTx::new(address, data))?.detach().pending_state;
         self.block_state.commit(&mut self.evm, state);
         Ok(())
@@ -366,20 +369,38 @@ impl<'a, S: BaseBlockState> BaseBlockExecutor<'a, S> {
     }
 
     /// Checks `tx` against the block's remaining gas and DA footprint, then executes it without
-    /// committing its state changes. When `tx` carries an empty envelope (as in `eth_simulateV1`,
-    /// which zeroes the L1 data fee), `da_fallback` supplies the EIP-2718 bytes used to size the
-    /// Jovian DA footprint.
+    /// committing its state changes.
+    ///
+    /// `eth_simulateV1` passes a standard transaction with an empty envelope. With fee charging on,
+    /// `da_fallback` supplies the EIP-2718 bytes that price its L1 data fee, operator fee, and
+    /// Jovian DA footprint, as in revm. With fee charging off, the envelope stays empty so no fee
+    /// is credited, and `da_fallback` only sizes the DA footprint.
     pub fn execute_transaction_without_commit_with_da_fallback(
         &mut self,
         tx: &Recovered<BaseTxEnvelope>,
         da_fallback: impl FnOnce() -> Vec<u8>,
     ) -> HandlerResult<BaseExecutedTx> {
+        let mut da_fallback = Some(da_fallback);
+        let priced;
+        let tx = match tx.inner() {
+            BaseTxEnvelope::Standard { tx: inner, enveloped }
+                if enveloped.is_empty() && self.evm.feature(EvmFeatures::FEE_CHARGE) =>
+            {
+                let bytes = da_fallback.take().map(|fallback| fallback()).unwrap_or_default();
+                priced = Recovered::new_unchecked(
+                    BaseTxEnvelope::Standard { tx: inner.clone(), enveloped: bytes.into() },
+                    tx.signer(),
+                );
+                &priced
+            }
+            _ => tx,
+        };
         let ty = tx.ty();
         let is_deposit = tx.is_deposit();
         let spec = self.evm.config_spec_id();
 
         // A transaction's reserved gas must fit in the block's remaining gas. For a Base transaction
-        // transaction the reservation adds the payer's authentication gas, metered on
+        // the reservation adds the payer's authentication gas, metered on
         // top of the sender-signed gas limit (the reference `reserved_block_gas`). Pre-Regolith
         // deposits are exempt (the reference's `is_regolith || !is_deposit` guard).
         let mut reserved_gas = tx.gas_limit();
@@ -396,13 +417,22 @@ impl<'a, S: BaseBlockState> BaseBlockExecutor<'a, S> {
             }));
         }
 
+        // Reject before anything, such as the L1 fee parameter load below, touches block state.
+        if tx.as_base_tx().is_some() {
+            return Err(HandlerError::external(TxBaseExecutionUnsupported));
+        }
+
         // From Jovian, each non-deposit transaction's DA footprint is metered against the block's
         // DA footprint budget: the block gas limit less what earlier transactions consumed.
         let mut fastlz = None;
         let da_footprint = if spec.is_feature_enabled(BaseFeature::DaFootprint) && !is_deposit {
             L1Block::ensure_fee_params(&mut self.evm)?;
             let fastlz_size = tx.enveloped().filter(|bytes| !bytes.is_empty()).map_or_else(
-                || flz_compress_len(&da_fallback()),
+                || {
+                    flz_compress_len(
+                        &da_fallback.take().map(|fallback| fallback()).unwrap_or_default(),
+                    )
+                },
                 |enveloped| {
                     // Compressed once here and reused by the L1 data fee (`L1Block::tx_l1_fee`).
                     let size = flz_compress_len(enveloped);
@@ -422,10 +452,6 @@ impl<'a, S: BaseBlockState> BaseBlockExecutor<'a, S> {
         } else {
             0
         };
-
-        if tx.as_base_tx().is_some() {
-            return Err(HandlerError::external(TxBaseExecutionUnsupported));
-        }
 
         // The deposit receipt records the depositor's nonce before the deposit executes, read
         // untracked so it does not perturb execution. Only post-Regolith deposit receipts carry it.

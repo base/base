@@ -216,9 +216,10 @@ impl TxHandlerHooks<BaseEvmTypes> for BaseTxHandlerHooks {
                 basefee.saturating_mul(U256::from(gas_used)),
             )?;
             Self::credit(host, Predeploys::OPERATOR_FEE_VAULT, operator_fee_used)?;
+            // Only a charged L1 fee is reported; with fee charging off nothing was collected.
+            result.ext.l1_fee = l1_fee;
         }
 
-        result.ext.l1_fee = l1_fee;
         result.ext.metered_gas_used = Some(metered);
         Ok(result)
     }
