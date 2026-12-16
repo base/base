@@ -3,16 +3,14 @@
 use std::sync::Arc;
 
 use base_prover_service_client::ProverWorkerProvider;
-use base_prover_service_protocol::{
-    AbandonProofRequest, WorkerSubmitProofRequest, WorkerSubmitProofResponse,
-};
+use base_prover_service_protocol::{WorkerSubmitProofRequest, WorkerSubmitProofResponse};
 use tokio::{
     sync::{Mutex, OwnedSemaphorePermit, Semaphore},
     task::JoinSet,
     time::{Duration, timeout},
 };
 use tokio_util::sync::CancellationToken;
-use tracing::{Instrument, info, warn};
+use tracing::{Instrument, warn};
 
 use crate::{
     ClaimLease, ClaimedProofJobMetadata, DEFAULT_JOB_DISCOVERY_MAX_CONCURRENT_JOBS,
@@ -32,89 +30,6 @@ pub const DEFAULT_SUBMISSION_SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
 /// whose delivery keeps failing while heartbeats succeed would hold its claim forever. Past this
 /// budget the lease is left to lapse, so another worker can take the job.
 pub const DEFAULT_MAX_DELIVERY_LEASE_RENEWAL: Duration = Duration::from_secs(30 * 60);
-
-/// A claimed job shares one lease across generation, backpressure and delivery.
-#[derive(Debug)]
-pub struct ProofGeneration<'a, Client> {
-    /// Current owner and fencing token.
-    pub claim: &'a ClaimedProofJobMetadata,
-    /// Updated by generation heartbeats until the submission takes over.
-    pub lease: ClaimLease,
-    /// Delivery client used for this job.
-    pub submitter: &'a ProofSubmitter<Client>,
-    /// Delivery concurrency and shutdown control.
-    pub tasks: &'a ProofTaskController,
-    /// Renewal policy for delivery.
-    pub heartbeat: WorkerHeartbeatConfig,
-}
-
-impl<Client: Clone + ProverWorkerProvider + 'static> ProofGeneration<'_, Client> {
-    /// Run inside the backend's heartbeat loop so waiting for capacity cannot lose the lease.
-    pub async fn generate<P, E>(
-        &self,
-        proof: impl Future<Output = Result<P, E>>,
-    ) -> Result<(P, OwnedSemaphorePermit), E> {
-        let proof = proof.await?;
-        Ok((proof, self.tasks.acquire_submission_permit().await))
-    }
-
-    /// Only abandon failures the backend knows are safe to requeue. A failed abandon must
-    /// never mask the original failure, and a submission conversion error is not requeued.
-    pub async fn finish<P, E: std::fmt::Display>(
-        self,
-        generated: Result<(P, OwnedSemaphorePermit), E>,
-        should_abandon: impl FnOnce(&E) -> bool,
-        build: impl FnOnce(P) -> Result<WorkerSubmitProofRequest, E>,
-    ) -> Result<(), E> {
-        let claim = self.claim;
-        let (proof, permit) = match generated {
-            Ok(pair) => pair,
-            Err(error) => {
-                warn!(
-                    session_id = %claim.session_id,
-                    lock_id = %claim.lock_id,
-                    worker_id = %claim.worker_id,
-                    %error,
-                    "proof generation stopped"
-                );
-                if should_abandon(&error) {
-                    let request = AbandonProofRequest {
-                        session_id: claim.session_id.clone(),
-                        lock_id: claim.lock_id.clone(),
-                        worker_id: claim.worker_id.clone(),
-                        error_message: error.to_string(),
-                    };
-                    if let Err(error) = self.submitter.client().abandon_proof(request).await {
-                        warn!(
-                            session_id = %claim.session_id,
-                            lock_id = %claim.lock_id,
-                            worker_id = %claim.worker_id,
-                            %error,
-                            "failed to abandon proof job"
-                        );
-                    }
-                }
-                return Err(error);
-            }
-        };
-        self.tasks
-            .spawn_submission_with_permit(
-                self.submitter,
-                build(proof)?,
-                self.heartbeat,
-                self.lease,
-                permit,
-            )
-            .await;
-        info!(
-            session_id = %claim.session_id,
-            lock_id = %claim.lock_id,
-            worker_id = %claim.worker_id,
-            "proof generated; proof submitter task spawned"
-        );
-        Ok(())
-    }
-}
 
 /// Cancellation and join control for spawned proof submission tasks.
 #[derive(Debug, Clone)]

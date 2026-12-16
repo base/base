@@ -2,7 +2,8 @@
 
 mod config;
 pub use config::{
-    ProverServiceClientBuildError, ProverServiceClientConfig, ProverServiceClientConfigError,
+    ProverRetry, ProverServiceClientBuildError, ProverServiceClientConfig,
+    ProverServiceClientConfigError,
 };
 
 mod error;

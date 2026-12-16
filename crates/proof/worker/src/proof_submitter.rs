@@ -248,7 +248,7 @@ mod tests {
     use super::*;
     use crate::{
         ClaimLease, ProofTaskController, WorkerHeartbeatConfig,
-        test_utils::{MockWorkerClient, Reply, compressed_job},
+        test_utils::{MockWorkerClient, Reply},
     };
 
     fn retryable_error() -> ProverServiceClientError {
@@ -275,7 +275,7 @@ mod tests {
     }
 
     fn delivery_client(errors: Vec<ProverServiceClientError>) -> MockWorkerClient {
-        MockWorkerClient::new(compressed_job()).with_submission_errors(errors)
+        MockWorkerClient::new(MockWorkerClient::compressed_job()).with_submission_errors(errors)
     }
     fn test_submitter(
         client: MockWorkerClient,

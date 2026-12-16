@@ -132,9 +132,8 @@ pub enum ProofStatus {
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(
     feature = "sqlx",
-    derive(sqlx::Type, strum::Display, strum::IntoStaticStr),
-    sqlx(type_name = "VARCHAR", rename_all = "SCREAMING_SNAKE_CASE"),
-    strum(serialize_all = "SCREAMING_SNAKE_CASE")
+    derive(sqlx::Type),
+    sqlx(type_name = "VARCHAR", rename_all = "SCREAMING_SNAKE_CASE")
 )]
 pub enum ProofJobStatus {
     /// Proof job is pending and not currently claimed by a worker.
@@ -569,9 +568,8 @@ pub struct WorkerSubmitProofResponse {
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(
     feature = "sqlx",
-    derive(sqlx::Type, strum::Display, strum::IntoStaticStr),
-    sqlx(type_name = "VARCHAR", rename_all = "SCREAMING_SNAKE_CASE"),
-    strum(serialize_all = "SCREAMING_SNAKE_CASE")
+    derive(sqlx::Type),
+    sqlx(type_name = "VARCHAR", rename_all = "SCREAMING_SNAKE_CASE")
 )]
 pub enum SessionType {
     /// STARK proving session.
@@ -585,9 +583,8 @@ pub enum SessionType {
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(
     feature = "sqlx",
-    derive(sqlx::Type, strum::Display, strum::IntoStaticStr),
-    sqlx(type_name = "VARCHAR", rename_all = "SCREAMING_SNAKE_CASE"),
-    strum(serialize_all = "SCREAMING_SNAKE_CASE")
+    derive(sqlx::Type),
+    sqlx(type_name = "VARCHAR", rename_all = "SCREAMING_SNAKE_CASE")
 )]
 pub enum BackendSessionState {
     /// Reservation placeholder before the backend job has been submitted.

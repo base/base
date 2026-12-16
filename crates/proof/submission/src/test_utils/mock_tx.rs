@@ -54,28 +54,30 @@ impl TxManager for MockTxManager {
     }
 }
 
-/// Builds a minimal [`TransactionReceipt`] with the given status and hash.
-pub const fn receipt_with_status(success: bool, tx_hash: B256) -> TransactionReceipt {
-    let inner = ReceiptEnvelope::Legacy(ReceiptWithBloom {
-        receipt: Receipt {
-            status: Eip658Value::Eip658(success),
-            cumulative_gas_used: 21_000,
-            logs: vec![],
-        },
-        logs_bloom: Bloom::ZERO,
-    });
-    TransactionReceipt {
-        inner,
-        transaction_hash: tx_hash,
-        transaction_index: Some(0),
-        block_hash: Some(B256::ZERO),
-        block_number: Some(1),
-        gas_used: 21_000,
-        effective_gas_price: 1_000_000_000,
-        blob_gas_used: None,
-        blob_gas_price: None,
-        from: Address::ZERO,
-        to: Some(Address::ZERO),
-        contract_address: None,
+impl MockTxManager {
+    /// Builds a minimal [`TransactionReceipt`] with the given status and hash.
+    pub const fn receipt_with_status(success: bool, tx_hash: B256) -> TransactionReceipt {
+        let inner = ReceiptEnvelope::Legacy(ReceiptWithBloom {
+            receipt: Receipt {
+                status: Eip658Value::Eip658(success),
+                cumulative_gas_used: 21_000,
+                logs: vec![],
+            },
+            logs_bloom: Bloom::ZERO,
+        });
+        TransactionReceipt {
+            inner,
+            transaction_hash: tx_hash,
+            transaction_index: Some(0),
+            block_hash: Some(B256::ZERO),
+            block_number: Some(1),
+            gas_used: 21_000,
+            effective_gas_price: 1_000_000_000,
+            blob_gas_used: None,
+            blob_gas_price: None,
+            from: Address::ZERO,
+            to: Some(Address::ZERO),
+            contract_address: None,
+        }
     }
 }

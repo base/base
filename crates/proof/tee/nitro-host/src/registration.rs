@@ -357,29 +357,28 @@ mod tests {
             .unwrap();
 
         for image_hash in [B256::ZERO, B256::repeat_byte(2)] {
-            *registry.image_hash.lock().unwrap() = image_hash;
+            registry.image_hash.lock().unwrap().reset(Ok(image_hash));
             assert!(!checker.check_health().await.unwrap());
         }
 
-        assert_eq!(registry.image_hash_call_count.load(Ordering::Relaxed), 2);
-        *registry.image_hash.lock().unwrap() = pending;
+        assert_eq!(registry.image_hash_calls.lock().unwrap().len(), 2);
+        registry.image_hash.lock().unwrap().reset(Ok(pending));
         assert!(checker.check_health().await.unwrap());
         assert!(checker.check_health().await.unwrap());
-        assert_eq!(registry.image_hash_call_count.load(Ordering::Relaxed), 3);
+        assert_eq!(registry.image_hash_calls.lock().unwrap().len(), 3);
         assert_eq!(registry.call_count.load(Ordering::Relaxed), 3);
     }
 
     #[tokio::test]
     async fn no_pending_hash_keeps_invalid_signers_unhealthy_without_image_reads() {
         let registry = MockRegistry::new(false);
-        *registry.image_hash.lock().unwrap() = B256::repeat_byte(1);
-        registry.image_hash_should_fail.store(true, Ordering::Relaxed);
+        registry.image_hash.lock().unwrap().reset(Err("mock image hash RPC failure"));
         let checker = test_checker_with_mock(registry.clone());
 
         assert!(!checker.check_health().await.unwrap());
         assert!(!checker.check_health().await.unwrap());
         assert_eq!(registry.call_count.load(Ordering::Relaxed), 2);
-        assert_eq!(registry.image_hash_call_count.load(Ordering::Relaxed), 0);
+        assert_eq!(registry.image_hash_calls.lock().unwrap().len(), 0);
     }
 
     #[tokio::test]
@@ -390,7 +389,7 @@ mod tests {
             .with_pending_image_hash(Some(pending))
             .unwrap();
         let (pending_signer, current_signer) = two_enclave_client_signers(&checker).await;
-        registry.image_hashes.lock().unwrap().insert(pending_signer, pending);
+        registry.image_hash.lock().unwrap().set(pending_signer, Ok(pending));
 
         assert!(checker.check_health().await.unwrap());
         assert!(matches!(checker.require_valid_signer().await,
@@ -400,7 +399,7 @@ mod tests {
             Err(RegistrationError::NoValidSigner { .. })
         ));
 
-        registry.validity_map.lock().unwrap().insert(current_signer, true);
+        registry.validity.lock().unwrap().set(current_signer, Ok(true));
         let selected = checker.select_all_valid_enclaves().await.unwrap();
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0].signer, current_signer);
@@ -422,13 +421,13 @@ mod tests {
         assert_eq!(*registry.image_hash_calls.lock().unwrap(), vec![a, b]);
         assert!(!checker.check_health().await.unwrap());
         assert_eq!(*registry.image_hash_calls.lock().unwrap(), vec![a, b, a, b]);
-        registry.image_hashes.lock().unwrap().insert(b, pending);
+        registry.image_hash.lock().unwrap().set(b, Ok(pending));
         assert!(checker.check_health().await.unwrap());
         assert_eq!(*registry.image_hash_calls.lock().unwrap(), vec![a, b, a, b, a, b]);
         assert_eq!(registry.call_count.load(Ordering::Relaxed), 6);
 
-        registry.should_fail.store(true, Ordering::Relaxed);
-        registry.image_hash_fail_signers.lock().unwrap().extend([a, b]);
+        registry.validity.lock().unwrap().reset(Err("mock RPC failure"));
+        registry.image_hash.lock().unwrap().reset(Err("mock image hash RPC failure"));
         assert!(checker.check_health().await.unwrap());
         assert_eq!(registry.call_count.load(Ordering::Relaxed), 6);
         assert_eq!(registry.image_hash_calls.lock().unwrap().len(), 6);
@@ -441,8 +440,8 @@ mod tests {
             .with_pending_image_hash(Some(B256::repeat_byte(1)))
             .unwrap();
         let (a, b) = two_enclave_client_signers(&checker).await;
-        registry.fail_signers.lock().unwrap().insert(a);
-        registry.validity_map.lock().unwrap().insert(b, true);
+        registry.validity.lock().unwrap().set(a, Err("mock RPC failure"));
+        registry.validity.lock().unwrap().set(b, Ok(true));
 
         assert!(checker.check_health().await.unwrap());
         assert_eq!(registry.call_count.load(Ordering::Relaxed), 2);
@@ -452,7 +451,7 @@ mod tests {
     #[tokio::test]
     async fn pending_health_image_rpc_failure_is_an_error_before_latch() {
         let registry = MockRegistry::new(false);
-        registry.image_hash_should_fail.store(true, Ordering::Relaxed);
+        registry.image_hash.lock().unwrap().reset(Err("mock image hash RPC failure"));
         let checker = test_checker_with_mock(registry)
             .with_pending_image_hash(Some(B256::repeat_byte(1)))
             .unwrap();
@@ -485,8 +484,8 @@ mod tests {
             .with_pending_image_hash(Some(pending))
             .unwrap();
         let (a, b) = two_enclave_client_signers(&checker).await;
-        registry.image_hash_fail_signers.lock().unwrap().insert(a);
-        registry.image_hashes.lock().unwrap().insert(b, pending);
+        registry.image_hash.lock().unwrap().set(a, Err("mock image hash RPC failure"));
+        registry.image_hash.lock().unwrap().set(b, Ok(pending));
 
         assert!(checker.check_health().await.unwrap());
         assert_eq!(*registry.image_hash_calls.lock().unwrap(), vec![a, b]);
@@ -520,8 +519,7 @@ mod tests {
 
         assert!(checker.check_health().await.unwrap());
 
-        registry.valid.store(false, Ordering::Relaxed);
-        registry.should_fail.store(true, Ordering::Relaxed);
+        registry.validity.lock().unwrap().reset(Err("mock RPC failure"));
 
         assert!(checker.check_health().await.unwrap());
     }
@@ -529,7 +527,7 @@ mod tests {
     #[tokio::test]
     async fn health_errors_on_rpc_failure_before_latch() {
         let registry = MockRegistry::new(false);
-        registry.should_fail.store(true, Ordering::Relaxed);
+        registry.validity.lock().unwrap().reset(Err("mock RPC failure"));
         let checker = test_checker_with_mock(registry);
         assert!(checker.check_health().await.is_err());
     }
@@ -540,7 +538,7 @@ mod tests {
         let checker = test_checker_with_mock(registry.clone());
         assert!(checker.check_health().await.unwrap());
 
-        registry.should_fail.store(true, Ordering::Relaxed);
+        registry.validity.lock().unwrap().reset(Err("mock RPC failure"));
         assert!(checker.check_health().await.unwrap());
     }
 
@@ -587,8 +585,8 @@ mod tests {
         let checker = two_enclave_client_checker(registry.clone());
         let (addr0, addr1) = two_enclave_client_signers(&checker).await;
 
-        registry.validity_map.lock().unwrap().insert(addr0, false);
-        registry.validity_map.lock().unwrap().insert(addr1, true);
+        registry.validity.lock().unwrap().set(addr0, Ok(false));
+        registry.validity.lock().unwrap().set(addr1, Ok(true));
 
         let valid = checker.select_all_valid_enclaves().await.unwrap();
         assert_eq!(valid.len(), 1);
@@ -602,8 +600,8 @@ mod tests {
         let checker = two_enclave_client_checker(registry.clone());
         let (addr0, addr1) = two_enclave_client_signers(&checker).await;
 
-        registry.validity_map.lock().unwrap().insert(addr0, true);
-        registry.validity_map.lock().unwrap().insert(addr1, true);
+        registry.validity.lock().unwrap().set(addr0, Ok(true));
+        registry.validity.lock().unwrap().set(addr1, Ok(true));
 
         let valid = checker.select_all_valid_enclaves().await.unwrap();
         assert_eq!(valid.len(), 2);
@@ -633,8 +631,8 @@ mod tests {
         let checker = two_enclave_client_checker(registry.clone());
         let (addr0, addr1) = two_enclave_client_signers(&checker).await;
 
-        registry.validity_map.lock().unwrap().insert(addr0, false);
-        registry.validity_map.lock().unwrap().insert(addr1, true);
+        registry.validity.lock().unwrap().set(addr0, Ok(false));
+        registry.validity.lock().unwrap().set(addr1, Ok(true));
 
         assert!(checker.check_health().await.unwrap());
     }
@@ -645,13 +643,12 @@ mod tests {
         let checker = two_enclave_client_checker(registry.clone());
         let (addr0, addr1) = two_enclave_client_signers(&checker).await;
 
-        registry.validity_map.lock().unwrap().insert(addr0, true);
-        registry.validity_map.lock().unwrap().insert(addr1, false);
+        registry.validity.lock().unwrap().set(addr0, Ok(true));
+        registry.validity.lock().unwrap().set(addr1, Ok(false));
 
         assert!(checker.check_health().await.unwrap());
 
-        registry.validity_map.lock().unwrap().insert(addr0, false);
-        registry.should_fail.store(true, Ordering::Relaxed);
+        registry.validity.lock().unwrap().reset(Err("mock RPC failure"));
 
         assert!(checker.check_health().await.unwrap());
     }
@@ -662,11 +659,10 @@ mod tests {
         let checker = two_enclave_client_checker(registry.clone());
         let (addr0, addr1) = two_enclave_client_signers(&checker).await;
 
-        registry.validity_map.lock().unwrap().insert(addr0, true);
-        registry.validity_map.lock().unwrap().insert(addr1, true);
+        registry.validity.lock().unwrap().set(addr0, Ok(true));
         // Enclave 1's validity check will fail at the RPC layer; enclave 0
         // is still valid and must be returned.
-        registry.fail_signers.lock().unwrap().insert(addr1);
+        registry.validity.lock().unwrap().set(addr1, Err("mock RPC failure"));
 
         let valid = checker.select_all_valid_enclaves().await.unwrap();
         assert_eq!(valid.len(), 1);
@@ -682,8 +678,8 @@ mod tests {
 
         // Enclave 0 RPC fails, enclave 1 reports not-valid. No valid signer,
         // so the RPC error should surface so the operator sees L1 trouble.
-        registry.fail_signers.lock().unwrap().insert(addr0);
-        registry.validity_map.lock().unwrap().insert(addr1, false);
+        registry.validity.lock().unwrap().set(addr0, Err("mock RPC failure"));
+        registry.validity.lock().unwrap().set(addr1, Ok(false));
 
         let err = checker.select_all_valid_enclaves().await.unwrap_err();
         assert!(matches!(err, RegistrationError::Rpc { .. }), "got {err:?}");
@@ -695,8 +691,8 @@ mod tests {
         let checker = two_enclave_client_checker(registry.clone());
         let (addr0, addr1) = two_enclave_client_signers(&checker).await;
 
-        registry.validity_map.lock().unwrap().insert(addr0, false);
-        registry.validity_map.lock().unwrap().insert(addr1, true);
+        registry.validity.lock().unwrap().set(addr0, Ok(false));
+        registry.validity.lock().unwrap().set(addr1, Ok(true));
 
         assert!(matches!(
             checker.require_valid_signer().await.unwrap_err(),

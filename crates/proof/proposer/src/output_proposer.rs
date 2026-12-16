@@ -206,7 +206,7 @@ mod tests {
     use std::sync::Arc;
 
     use alloy_primitives::{Address, U256};
-    use base_proof_submission::{MockTxManager, receipt_with_status};
+    use base_proof_submission::test_utils::MockTxManager;
     use base_tx_manager::{SendResponse, TxManagerError};
 
     use super::*;
@@ -220,7 +220,7 @@ mod tests {
 
     #[tokio::test]
     async fn propose_output_reverted() {
-        let submitter = test_submitter(Ok(receipt_with_status(false, B256::ZERO)));
+        let submitter = test_submitter(Ok(MockTxManager::receipt_with_status(false, B256::ZERO)));
         let err =
             submitter.propose_output(&test_proposal(200), Address::ZERO, &[]).await.unwrap_err();
         assert!(matches!(err, ProposerError::Submission(ProofSubmissionError::TxReverted(_))));
@@ -228,7 +228,7 @@ mod tests {
 
     #[tokio::test]
     async fn propose_output_asks_for_a_gas_estimate_margin() {
-        let submitter = test_submitter(Ok(receipt_with_status(true, B256::ZERO)));
+        let submitter = test_submitter(Ok(MockTxManager::receipt_with_status(true, B256::ZERO)));
         submitter.propose_output(&test_proposal(200), Address::ZERO, &[]).await.unwrap();
         let sent = submitter.tx_manager.recorded_calls();
         assert_eq!(sent[0].gas_estimate_margin_percent, 20);
@@ -255,7 +255,13 @@ mod tests {
         let factory = Arc::new(MockDisputeGameFactory::default());
         *factory.init_bond.lock().unwrap() = U256::from(100_u64);
         let submitter = ProposalSubmitter::new(
-            MockTxManager::with_responses(vec![Ok(receipt_with_status(true, B256::ZERO)); 2]),
+            MockTxManager::with_responses(vec![
+                Ok(MockTxManager::receipt_with_status(
+                    true,
+                    B256::ZERO
+                ));
+                2
+            ]),
             Arc::clone(&factory) as Arc<dyn DisputeGameFactoryClient>,
             Address::repeat_byte(0x01),
             1,

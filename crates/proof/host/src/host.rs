@@ -232,10 +232,12 @@ async fn rpc_provider<N: Network>(url: &str) -> Result<RootProvider<N>> {
 #[cfg(test)]
 mod tests {
     use alloy_genesis::ChainConfig;
+    use base_proof::L2_CHAIN_ID_KEY;
+    use base_proof_preimage::PreimageKey;
     use base_proof_primitives::ProofRequest;
 
     use super::*;
-    use crate::ProverConfig;
+    use crate::{KeyValueStore, ProverConfig};
 
     const UNSUPPORTED_CHAIN_ID: u64 = 999_999_999;
 
@@ -253,6 +255,23 @@ mod tests {
                 enable_experimental_witness_endpoint: false,
             },
         })
+    }
+
+    #[test]
+    fn boot_store_caches_non_local_preimages() {
+        let mut store = BootKeyValueStore::new(host_for_chain(8453).config);
+        let key = PreimageKey::new_keccak256([7; 32]).into();
+        assert_eq!(store.get(key), None);
+        store.set(key, vec![1, 2, 3]).unwrap();
+        assert_eq!(store.get(key), Some(vec![1, 2, 3]));
+    }
+
+    #[test]
+    fn cached_preimages_cannot_shadow_boot_parameters() {
+        let mut store = BootKeyValueStore::new(host_for_chain(8453).config);
+        let key = PreimageKey::new_local(L2_CHAIN_ID_KEY.to()).into();
+        store.set(key, 1_u64.to_be_bytes().to_vec()).unwrap();
+        assert_eq!(store.get(key), Some(8453_u64.to_be_bytes().to_vec()));
     }
 
     #[test]

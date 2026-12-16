@@ -92,7 +92,9 @@ impl<C> RunningServer<C> {
     }
 }
 
-/// Bounded retries with millisecond delays.
-pub fn fast_retry_config() -> RetryConfig {
-    RetryConfig::new(3, Duration::from_millis(1), Duration::from_millis(1))
+impl Script {
+    /// Bounded retries with millisecond delays.
+    pub fn fast_retry_config() -> RetryConfig {
+        RetryConfig::new(3, Duration::from_millis(1), Duration::from_millis(1))
+    }
 }

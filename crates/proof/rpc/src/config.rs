@@ -73,27 +73,11 @@ impl RpcClientConfig {
         self
     }
 
-    /// Retry transient failures only, with the same policy for all proof RPC reads.
-    pub async fn retry<T, F: Future<Output = RpcResult<T>>>(
-        config: RetryConfig,
-        operation: &'static str,
-        call: impl Fn() -> F,
-    ) -> RpcResult<T> {
-        call.retry(config.to_backoff_builder())
-            .when(RpcError::is_retryable)
-            .notify(|error, delay| tracing::debug!(%error, ?delay, operation, "retrying RPC read"))
-            .await
-    }
-
     /// Builds an HTTP provider configured with the given endpoint, timeout, and TLS settings.
-    pub fn build_client(
-        endpoint: Url,
-        timeout: Duration,
-        skip_tls_verify: bool,
-    ) -> RpcResult<RpcClient> {
-        let mut builder = Client::builder().timeout(timeout);
+    pub fn build_client(&self) -> RpcResult<RpcClient> {
+        let mut builder = Client::builder().timeout(self.timeout);
 
-        if skip_tls_verify {
+        if self.skip_tls_verify {
             tracing::warn!("TLS certificate verification is disabled for RPC connection");
             builder = builder.danger_accept_invalid_certs(true);
         }
@@ -102,7 +86,24 @@ impl RpcClientConfig {
             .build()
             .map_err(|e| RpcError::Connection(format!("Failed to build HTTP client: {e}")))?;
 
-        let http = Http::with_client(client, endpoint);
+        let http = Http::with_client(client, self.endpoint.clone());
         Ok(RpcClient::new(http, false))
+    }
+}
+
+/// Retry policy for proof RPC reads.
+#[derive(Debug, Clone, Copy)]
+pub struct RpcRetry(pub RetryConfig);
+impl RpcRetry {
+    /// Retry transient failures only, with the same policy for all proof RPC reads.
+    pub async fn run<T, F: Future<Output = RpcResult<T>>>(
+        &self,
+        operation: &'static str,
+        call: impl Fn() -> F,
+    ) -> RpcResult<T> {
+        call.retry(self.0.to_backoff_builder())
+            .when(RpcError::is_retryable)
+            .notify(|error, delay| tracing::debug!(%error, ?delay, operation, "retrying RPC read"))
+            .await
     }
 }

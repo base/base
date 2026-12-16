@@ -29,5 +29,5 @@ pub use proof_submitter::{ProofSubmitter, ProofSubmitterError};
 mod task;
 pub use task::{
     DEFAULT_MAX_DELIVERY_LEASE_RENEWAL, DEFAULT_MAX_PENDING_SUBMISSIONS,
-    DEFAULT_SUBMISSION_SHUTDOWN_GRACE, ProofGeneration, ProofTaskController,
+    DEFAULT_SUBMISSION_SHUTDOWN_GRACE, ProofTaskController,
 };

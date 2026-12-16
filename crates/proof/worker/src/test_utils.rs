@@ -264,32 +264,34 @@ impl ProverWorkerProvider for MockWorkerClient {
     }
 }
 
-/// Compressed job for worker tests that need no backend-specific fields.
-pub fn compressed_job() -> ProofJob {
-    let now = Utc::now();
-    ProofJob {
-        session_id: "session-1".into(),
-        status: ProofJobStatus::Claimed,
-        request: ProofRequest {
+impl MockWorkerClient {
+    /// Compressed job for worker tests that need no backend-specific fields.
+    pub fn compressed_job() -> ProofJob {
+        let now = Utc::now();
+        ProofJob {
             session_id: "session-1".into(),
-            request: ProofRequestKind::Compressed(ZkProofRequest {
-                start_block_number: 1,
-                number_of_blocks_to_prove: 1,
-                sequence_window: None,
-                l1_head: None,
-                schedule_l2_block_number: None,
-                intermediate_block_interval: NonZeroU64::MIN,
-                zk_vm: ZkVm::Sp1,
-                zk_backend: ZkBackend::Cluster,
-            }),
-        },
-        attempt: 1,
-        lock_id: Some("lock-1".into()),
-        worker_id: Some("worker-1".into()),
-        lock_expires_at: None,
-        created_at: now,
-        updated_at: now,
-        completed_at: None,
-        error_message: None,
+            status: ProofJobStatus::Claimed,
+            request: ProofRequest {
+                session_id: "session-1".into(),
+                request: ProofRequestKind::Compressed(ZkProofRequest {
+                    start_block_number: 1,
+                    number_of_blocks_to_prove: 1,
+                    sequence_window: None,
+                    l1_head: None,
+                    schedule_l2_block_number: None,
+                    intermediate_block_interval: NonZeroU64::MIN,
+                    zk_vm: ZkVm::Sp1,
+                    zk_backend: ZkBackend::Cluster,
+                }),
+            },
+            attempt: 1,
+            lock_id: Some("lock-1".into()),
+            worker_id: Some("worker-1".into()),
+            lock_expires_at: None,
+            created_at: now,
+            updated_at: now,
+            completed_at: None,
+            error_message: None,
+        }
     }
 }

@@ -60,7 +60,7 @@ mod tests {
     use base_tx_manager::TxManagerError;
 
     use super::AggregateProofSubmitter;
-    use crate::{MockTxManager, ProofSubmissionError, receipt_with_status};
+    use crate::{ProofSubmissionError, test_utils::MockTxManager};
     fn proof_bytes() -> Bytes {
         Bytes::from_static(&[0x00, 0xab, 0xcd])
     }
@@ -70,7 +70,7 @@ mod tests {
         let game_address = Address::repeat_byte(0x11);
         let proof_bytes = proof_bytes();
         let tx_hash = B256::repeat_byte(0xaa);
-        let tx_manager = MockTxManager::new(Ok(receipt_with_status(true, tx_hash)));
+        let tx_manager = MockTxManager::new(Ok(MockTxManager::receipt_with_status(true, tx_hash)));
         let submitter = AggregateProofSubmitter::new(&tx_manager);
 
         let receipt = submitter.verify_proposal_proof(game_address, proof_bytes.clone()).await;
@@ -88,7 +88,7 @@ mod tests {
     #[tokio::test]
     async fn verify_proposal_proof_maps_reverted_receipt() {
         let tx_hash = B256::repeat_byte(0xdd);
-        let tx_manager = MockTxManager::new(Ok(receipt_with_status(false, tx_hash)));
+        let tx_manager = MockTxManager::new(Ok(MockTxManager::receipt_with_status(false, tx_hash)));
         let submitter = AggregateProofSubmitter::new(&tx_manager);
 
         let err = submitter.verify_proposal_proof(Address::ZERO, proof_bytes()).await.unwrap_err();

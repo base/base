@@ -7,7 +7,7 @@
 #![cfg_attr(docsrs, feature(doc_cfg, doc_auto_cfg))]
 
 mod config;
-pub use config::{DEFAULT_CACHE_SIZE, RpcClientConfig};
+pub use config::{DEFAULT_CACHE_SIZE, RpcClientConfig, RpcRetry};
 
 mod cache;
 pub use cache::MeteredCache;

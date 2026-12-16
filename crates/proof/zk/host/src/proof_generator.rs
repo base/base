@@ -5,7 +5,7 @@ use std::{collections::HashMap, future::Future, sync::Arc, time::Duration};
 use async_trait::async_trait;
 use base_proof_worker::{
     ClaimLease, ClaimedProofJobHandler, ClaimedProofJobMetadata, ClaimedProofJobMetadataError,
-    ProofGeneration, ProofSubmitter, ProofSubmitterError, ProofTaskController, WorkerHeartbeat,
+    ProofSubmitter, ProofSubmitterError, ProofTaskController, WorkerHeartbeat,
 };
 pub use base_proof_worker::{
     DEFAULT_WORKER_HEARTBEAT_INTERVAL as DEFAULT_PROOF_GENERATOR_HEARTBEAT_INTERVAL,
@@ -16,8 +16,8 @@ pub use base_proof_worker::{
 };
 use base_prover_service_client::{ProverServiceClientError, ProverWorkerProvider};
 use base_prover_service_protocol::{
-    BackendSession, BackendSessionState, ProofJob, ProofRequestKind, ProofResult, SessionType,
-    WorkerSubmitProofRequest, ZkBackend,
+    AbandonProofRequest, BackendSession, BackendSessionState, ProofJob, ProofRequestKind,
+    ProofResult, SessionType, WorkerSubmitProofRequest, ZkBackend,
 };
 use chrono::{DateTime, Utc};
 use thiserror::Error;
@@ -156,47 +156,109 @@ where
             "starting zk proof generation"
         );
 
-        let generation = ProofGeneration {
-            claim: &request.claim,
-            lease: ClaimLease::new(request.lock_expires_at),
-            submitter: &self.submitter,
-            tasks: &self.tasks,
-            heartbeat: self.heartbeat,
-        };
+        let lease = ClaimLease::new(request.lock_expires_at);
         let generated = self
-            .with_heartbeat_while_generating(
-                &request,
-                &generation.lease,
-                generation.generate(self.prove_to_completion(&request)),
+            .with_heartbeat_while_generating(&request, &lease, async {
+                let result = self.prove_to_completion(&request).await?;
+                let permit = self.tasks.acquire_submission_permit().await;
+                Ok((result, permit))
+            })
+            .await
+            .inspect_err(|error| match error {
+                ProofGeneratorError::Generate { source, .. } => {
+                    warn!(
+                        session_id = %request.claim.session_id,
+                        lock_id = %request.claim.lock_id,
+                        worker_id = %request.claim.worker_id,
+                        zk_backend = %request.request.zk_backend(),
+                        error = %source,
+                        "zk proof generation failed"
+                    );
+                }
+                ProofGeneratorError::Heartbeat { source, .. } => {
+                    warn!(
+                        session_id = %request.claim.session_id,
+                        lock_id = %request.claim.lock_id,
+                        worker_id = %request.claim.worker_id,
+                        zk_backend = %request.request.zk_backend(),
+                        error = %source,
+                        "aborting zk proof generation due to heartbeat failure"
+                    );
+                }
+                _ => {}
+            });
+        let (result, permit) = match generated {
+            Ok(generated) => generated,
+            Err(error) => {
+                if matches!(
+                    error,
+                    ProofGeneratorError::Generate {
+                        source: ZkProverError::BackendSessionFailed { .. }
+                            | ZkProverError::BackendSessionNotFound { .. },
+                        ..
+                    }
+                ) {
+                    self.abandon_generation_failure(&request, &error).await;
+                }
+                return Err(error);
+            }
+        };
+
+        let submit_request = WorkerSubmitProofRequest::try_from(ProofSubmitterRequest {
+            session_id: request.claim.session_id.clone(),
+            lock_id: request.claim.lock_id.clone(),
+            worker_id: request.claim.worker_id.clone(),
+            result,
+        })
+        .map_err(|source| ProofGeneratorError::BuildSubmission {
+            session_id: request.claim.session_id.clone(),
+            source,
+        })?;
+
+        self.tasks
+            .spawn_submission_with_permit(
+                &self.submitter,
+                submit_request,
+                self.heartbeat,
+                lease,
+                permit,
             )
             .await;
-        generation
-            .finish(
-                generated,
-                |error| {
-                    matches!(
-                        error,
-                        ProofGeneratorError::Generate {
-                            source: ZkProverError::BackendSessionFailed { .. }
-                                | ZkProverError::BackendSessionNotFound { .. },
-                            ..
-                        }
-                    )
-                },
-                |result| {
-                    WorkerSubmitProofRequest::try_from(ProofSubmitterRequest {
-                        session_id: request.claim.session_id.clone(),
-                        lock_id: request.claim.lock_id.clone(),
-                        worker_id: request.claim.worker_id.clone(),
-                        result,
-                    })
-                    .map_err(|source| ProofGeneratorError::BuildSubmission {
-                        session_id: request.claim.session_id.clone(),
-                        source,
-                    })
-                },
-            )
+
+        info!(
+            session_id = %request.claim.session_id,
+            lock_id = %request.claim.lock_id,
+            worker_id = %request.claim.worker_id,
+            "zk proof generated; proof submitter task spawned"
+        );
+
+        Ok(())
+    }
+
+    async fn abandon_generation_failure(
+        &self,
+        request: &ProofGeneratorRequest,
+        error: &ProofGeneratorError,
+    ) {
+        if let Err(abandon_error) = self
+            .submitter
+            .client()
+            .abandon_proof(AbandonProofRequest {
+                session_id: request.claim.session_id.clone(),
+                lock_id: request.claim.lock_id.clone(),
+                worker_id: request.claim.worker_id.clone(),
+                error_message: error.to_string(),
+            })
             .await
+        {
+            warn!(
+                session_id = %request.claim.session_id,
+                lock_id = %request.claim.lock_id,
+                worker_id = %request.claim.worker_id,
+                error = %abandon_error,
+                "failed to abandon zk proof job after generation failure"
+            );
+        }
     }
 
     async fn prove_to_completion(

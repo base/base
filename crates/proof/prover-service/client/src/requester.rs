@@ -10,7 +10,9 @@ use base_retry::RetryConfig;
 use jsonrpsee::http_client::HttpClient;
 use tracing::{debug, warn};
 
-use crate::{ProverServiceClientBuildError, ProverServiceClientConfig, ProverServiceClientError};
+use crate::{
+    ProverRetry, ProverServiceClientBuildError, ProverServiceClientConfig, ProverServiceClientError,
+};
 
 /// Abstraction over proof requester JSON-RPC methods.
 ///
@@ -60,14 +62,14 @@ pub trait ProofRequesterProvider: Send + Sync {
 #[derive(Clone, Debug)]
 pub struct ProofRequesterClient {
     inner: HttpClient,
-    retry: RetryConfig,
+    retry: ProverRetry,
 }
 
 impl ProofRequesterClient {
     /// Create a requester client from an existing JSON-RPC HTTP client. Retries use
     /// [`RetryConfig::default`]; call [`Self::with_retry_config`] to override.
     pub fn new(inner: HttpClient) -> Self {
-        Self { inner, retry: RetryConfig::default() }
+        Self { inner, retry: ProverRetry::default() }
     }
 
     /// Connect a requester client using the provided configuration. The retry
@@ -81,7 +83,7 @@ impl ProofRequesterClient {
     /// Override the retry configuration applied to requester operations.
     #[must_use]
     pub const fn with_retry_config(mut self, retry: RetryConfig) -> Self {
-        self.retry = retry;
+        self.retry = ProverRetry(retry);
         self
     }
 
@@ -92,7 +94,7 @@ impl ProofRequesterClient {
 
     /// Return the retry configuration applied to requester operations.
     pub const fn retry_config(&self) -> RetryConfig {
-        self.retry
+        self.retry.0
     }
 
     /// Submit a prove-block-range proof request.
@@ -108,19 +110,19 @@ impl ProofRequesterClient {
             "proving block range"
         );
 
-        ProverServiceClientConfig::retry(
-            self.retry,
-            || self.inner.prove_block_range(request.clone()),
-            |error, delay| {
-                warn!(
-                    session_id = %request.proof.session_id,
-                    backoff_ms = delay.as_millis(),
-                    error_kind = error.kind(),
-                    "prove block range failed; retrying"
-                );
-            },
-        )
-        .await
+        self.retry
+            .run(
+                || self.inner.prove_block_range(request.clone()),
+                |error, delay| {
+                    warn!(
+                        session_id = %request.proof.session_id,
+                        backoff_ms = delay.as_millis(),
+                        error_kind = error.kind(),
+                        "prove block range failed; retrying"
+                    );
+                },
+            )
+            .await
     }
 
     /// Return proof status and result data for a submitted proof request.
@@ -129,19 +131,19 @@ impl ProofRequesterClient {
         request: GetProofRequest,
     ) -> Result<GetProofResponse, ProverServiceClientError> {
         debug!(session_id = %request.session_id, "fetching proof");
-        ProverServiceClientConfig::retry(
-            self.retry,
-            || self.inner.get_proof(request.clone()),
-            |error, delay| {
-                warn!(
-                    session_id = %request.session_id,
-                    backoff_ms = delay.as_millis(),
-                    error_kind = error.kind(),
-                    "get proof failed; retrying"
-                );
-            },
-        )
-        .await
+        self.retry
+            .run(
+                || self.inner.get_proof(request.clone()),
+                |error, delay| {
+                    warn!(
+                        session_id = %request.session_id,
+                        backoff_ms = delay.as_millis(),
+                        error_kind = error.kind(),
+                        "get proof failed; retrying"
+                    );
+                },
+            )
+            .await
     }
 
     /// Cancel a queued or running Cluster or Network proof request.
@@ -150,19 +152,19 @@ impl ProofRequesterClient {
         request: CancelProofRequest,
     ) -> Result<(), ProverServiceClientError> {
         debug!(session_id = %request.session_id, "cancelling proof");
-        ProverServiceClientConfig::retry(
-            self.retry,
-            || self.inner.cancel_proof_request(request.clone()),
-            |error, delay| {
-                warn!(
-                    session_id = %request.session_id,
-                    backoff_ms = delay.as_millis(),
-                    error_kind = error.kind(),
-                    "cancel proof failed; retrying"
-                );
-            },
-        )
-        .await
+        self.retry
+            .run(
+                || self.inner.cancel_proof_request(request.clone()),
+                |error, delay| {
+                    warn!(
+                        session_id = %request.session_id,
+                        backoff_ms = delay.as_millis(),
+                        error_kind = error.kind(),
+                        "cancel proof failed; retrying"
+                    );
+                },
+            )
+            .await
     }
 
     /// Delete a completed proof request so the same session id can be retried.
@@ -171,19 +173,19 @@ impl ProofRequesterClient {
         request: DeleteProofRequest,
     ) -> Result<(), ProverServiceClientError> {
         debug!(session_id = %request.session_id, "deleting proof");
-        ProverServiceClientConfig::retry(
-            self.retry,
-            || self.inner.delete_proof_request(request.clone()),
-            |error, delay| {
-                warn!(
-                    session_id = %request.session_id,
-                    backoff_ms = delay.as_millis(),
-                    error_kind = error.kind(),
-                    "delete proof failed; retrying"
-                );
-            },
-        )
-        .await
+        self.retry
+            .run(
+                || self.inner.delete_proof_request(request.clone()),
+                |error, delay| {
+                    warn!(
+                        session_id = %request.session_id,
+                        backoff_ms = delay.as_millis(),
+                        error_kind = error.kind(),
+                        "delete proof failed; retrying"
+                    );
+                },
+            )
+            .await
     }
 
     /// Delete completed TEE proof requests produced by one signer.
@@ -192,19 +194,19 @@ impl ProofRequesterClient {
         request: DeleteProofsByTeeSignerRequest,
     ) -> Result<u64, ProverServiceClientError> {
         debug!(tee_signer = %request.tee_signer, "deleting proofs by TEE signer");
-        ProverServiceClientConfig::retry(
-            self.retry,
-            || self.inner.delete_proofs_by_tee_signer(request),
-            |error, delay| {
-                warn!(
-                    tee_signer = %request.tee_signer,
-                    backoff_ms = delay.as_millis(),
-                    error_kind = error.kind(),
-                    "delete proofs by TEE signer failed; retrying"
-                );
-            },
-        )
-        .await
+        self.retry
+            .run(
+                || self.inner.delete_proofs_by_tee_signer(request),
+                |error, delay| {
+                    warn!(
+                        tee_signer = %request.tee_signer,
+                        backoff_ms = delay.as_millis(),
+                        error_kind = error.kind(),
+                        "delete proofs by TEE signer failed; retrying"
+                    );
+                },
+            )
+            .await
     }
 
     /// List submitted proof requests.
@@ -218,21 +220,21 @@ impl ProofRequesterClient {
             status_filter = ?request.status_filter,
             "listing proofs"
         );
-        ProverServiceClientConfig::retry(
-            self.retry,
-            || self.inner.list_proofs(request),
-            |error, delay| {
-                warn!(
-                    offset = request.offset,
-                    limit = request.limit,
-                    status_filter = ?request.status_filter,
-                    backoff_ms = delay.as_millis(),
-                    error_kind = error.kind(),
-                    "list proofs failed; retrying"
-                );
-            },
-        )
-        .await
+        self.retry
+            .run(
+                || self.inner.list_proofs(request),
+                |error, delay| {
+                    warn!(
+                        offset = request.offset,
+                        limit = request.limit,
+                        status_filter = ?request.status_filter,
+                        backoff_ms = delay.as_millis(),
+                        error_kind = error.kind(),
+                        "list proofs failed; retrying"
+                    );
+                },
+            )
+            .await
     }
 }
 
@@ -297,7 +299,7 @@ mod tests {
     use super::{ProofRequesterClient, ProofRequesterProvider};
     use crate::{
         ProverServiceClientError,
-        test_utils::{RunningServer, Script, ScriptedOutcome, fast_retry_config},
+        test_utils::{RunningServer, Script, ScriptedOutcome},
     };
 
     #[derive(Clone, Debug, Default)]
@@ -522,7 +524,7 @@ mod tests {
         let server = RunningServer::spawn(
             api.into_rpc(),
             ProofRequesterClient::connect,
-            fast_retry_config(),
+            Script::fast_retry_config(),
         )
         .await;
 
@@ -540,7 +542,7 @@ mod tests {
 
     #[tokio::test]
     async fn requester_propagates_final_error_when_retries_exhausted() {
-        let config = fast_retry_config();
+        let config = Script::fast_retry_config();
         let api = MockRequesterApi::default();
         // backon's `with_max_times(n)` allows `n` retries on top of the initial call,
         // so an exhausted run performs `max_attempts + 1` total calls.
@@ -570,7 +572,7 @@ mod tests {
         let server = RunningServer::spawn(
             api.into_rpc(),
             ProofRequesterClient::connect,
-            fast_retry_config(),
+            Script::fast_retry_config(),
         )
         .await;
 
@@ -594,7 +596,7 @@ mod tests {
         let server = RunningServer::spawn(
             api.into_rpc(),
             ProofRequesterClient::connect,
-            fast_retry_config(),
+            Script::fast_retry_config(),
         )
         .await;
 

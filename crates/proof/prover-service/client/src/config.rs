@@ -69,22 +69,27 @@ impl fmt::Debug for ProverServiceClientConfig {
     }
 }
 
-impl ProverServiceClientConfig {
-    /// Default per-request timeout for prover-service JSON-RPC calls.
-    pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
-
+/// Retry policy for idempotent prover requests.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ProverRetry(pub RetryConfig);
+impl ProverRetry {
     /// Retry transient failures of idempotent calls. Claims, heartbeats and abandons run once.
-    pub async fn retry<T, F: Future<Output = Result<T, JsonRpcClientError>>>(
-        config: RetryConfig,
+    pub async fn run<T, F: Future<Output = Result<T, JsonRpcClientError>>>(
+        &self,
         call: impl Fn() -> F,
         notify: impl Fn(&ProverServiceClientError, Duration),
     ) -> Result<T, ProverServiceClientError> {
         (|| async { call().await.map_err(ProverServiceClientError::from) })
-            .retry(config.to_backoff_builder())
+            .retry(self.0.to_backoff_builder())
             .when(ProverServiceClientError::is_retryable)
             .notify(notify)
             .await
     }
+}
+
+impl ProverServiceClientConfig {
+    /// Default per-request timeout for prover-service JSON-RPC calls.
+    pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
     /// Create a client configuration for the given HTTP endpoint.
     pub fn new(endpoint: impl Into<String>) -> Self {

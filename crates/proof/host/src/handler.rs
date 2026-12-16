@@ -1178,6 +1178,7 @@ async fn handle_hint_inner(
 
             let input_hash = keccak256(hint.data.as_ref());
 
+            // Keep the FPVM hint protocol: a zero status byte signals no accelerated result.
             let result = vec![0u8; 1];
 
             let mut kv_lock = kv.write().await;

@@ -296,7 +296,9 @@ mod tests {
         let addr2 = signer_for(&t2).await;
 
         let registry = MockRegistry::default();
-        registry.validity_map.lock().unwrap().extend([(addr1, true), (addr2, true)]);
+        for signer in [addr1, addr2] {
+            registry.validity.lock().unwrap().set(signer, Ok(true));
+        }
 
         let checker = Arc::new(
             RegistrationChecker::new(vec![Arc::clone(&t1), Arc::clone(&t2)], registry).unwrap(),

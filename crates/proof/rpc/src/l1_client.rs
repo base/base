@@ -1,17 +1,13 @@
 //! L1 RPC client implementation.
 
-use std::time::Duration;
-
 use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::{Address, B256, U256};
 use alloy_provider::{Provider, RootProvider};
 use alloy_rpc_types_eth::{BlockId, Header};
 use async_trait::async_trait;
-use base_retry::RetryConfig;
-use url::Url;
 
 use super::{
-    HttpProvider, RpcClientConfig,
+    HttpProvider, RpcClientConfig, RpcRetry,
     cache::MeteredCache,
     error::{RpcError, RpcResult},
     traits::L1Provider,
@@ -24,7 +20,7 @@ pub struct L1Client {
     /// Cache for headers by hash.
     headers_cache: MeteredCache<B256, Header>,
     /// Retry configuration.
-    retry_config: RetryConfig,
+    retry: RpcRetry,
 }
 
 impl std::fmt::Debug for L1Client {
@@ -36,26 +32,16 @@ impl std::fmt::Debug for L1Client {
 }
 
 impl L1Client {
-    /// Builds an [`HttpProvider`] configured with the given endpoint, timeout, and TLS settings.
-    pub fn build_provider(
-        endpoint: Url,
-        timeout: Duration,
-        skip_tls_verify: bool,
-    ) -> RpcResult<HttpProvider> {
-        Ok(RootProvider::new(RpcClientConfig::build_client(endpoint, timeout, skip_tls_verify)?))
-    }
-
     /// Creates a new L1 client from the given configuration.
     pub fn new(config: RpcClientConfig) -> RpcResult<Self> {
-        let provider =
-            Self::build_provider(config.endpoint, config.timeout, config.skip_tls_verify)?;
+        let provider = RootProvider::new(config.build_client()?);
 
         let mut headers_cache = MeteredCache::with_capacity("l1_headers", config.cache_size);
         if let Some(prefix) = &config.metrics_prefix {
             headers_cache = headers_cache.with_metrics_prefix(prefix);
         }
 
-        Ok(Self { provider, headers_cache, retry_config: config.retry_config })
+        Ok(Self { provider, headers_cache, retry: RpcRetry(config.retry_config) })
     }
 
     /// Returns the underlying [`HttpProvider`].
@@ -74,8 +60,9 @@ impl L1Provider for L1Client {
     async fn header_by_number(&self, block: BlockNumberOrTag) -> RpcResult<Header> {
         let block_id: BlockId = block.into();
 
-        let block =
-            RpcClientConfig::retry(self.retry_config, "L1Client::header_by_number", || async {
+        let block = self
+            .retry
+            .run("L1Client::header_by_number", || async {
                 self.provider.get_block(block_id).await.map_err(RpcError::from)
             })
             .await?
@@ -97,8 +84,9 @@ impl L1Provider for L1Client {
             return Ok(header);
         }
 
-        let block =
-            RpcClientConfig::retry(self.retry_config, "L1Client::header_by_hash", || async {
+        let block = self
+            .retry
+            .run("L1Client::header_by_hash", || async {
                 self.provider.get_block(BlockId::Hash(hash.into())).await.map_err(RpcError::from)
             })
             .await?
@@ -113,18 +101,20 @@ impl L1Provider for L1Client {
     }
 
     async fn get_balance(&self, address: Address) -> RpcResult<U256> {
-        RpcClientConfig::retry(self.retry_config, "L1Client::get_balance", || async {
-            self.provider.get_balance(address).await.map_err(RpcError::from)
-        })
-        .await
+        self.retry
+            .run("L1Client::get_balance", || async {
+                self.provider.get_balance(address).await.map_err(RpcError::from)
+            })
+            .await
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::net::TcpListener;
+    use std::{net::TcpListener, time::Duration};
 
     use alloy_transport_http::reqwest;
+    use url::Url;
 
     use super::*;
 
@@ -135,9 +125,8 @@ mod tests {
         let endpoint = Url::parse(&format!("http://{addr}")).expect("valid url");
 
         let timeout = Duration::from_millis(50);
-        let provider =
-            L1Client::build_provider(endpoint.clone(), timeout, false).expect("build provider");
         let config = RpcClientConfig::new(endpoint).with_timeout(timeout);
+        let provider: HttpProvider = RootProvider::new(config.build_client().unwrap());
         let l1_client = L1Client::new(config).expect("build l1 client");
 
         let is_timeout = |err: &(dyn std::error::Error + 'static)| {

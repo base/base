@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use base_retry::RetryConfig;
 
 use super::{
-    L2HttpProvider, RpcClientConfig,
+    L2HttpProvider, RpcClientConfig, RpcRetry,
     cache::MeteredCache,
     error::{RpcError, RpcResult},
     traits::L2Provider,
@@ -40,7 +40,7 @@ pub struct L2Client {
     /// Cache for account proofs.
     proofs_cache: MeteredCache<ProofCacheKey, EIP1186AccountProofResponse>,
     /// Retry configuration.
-    retry_config: RetryConfig,
+    retry: RpcRetry,
 }
 
 impl std::fmt::Debug for L2Client {
@@ -55,11 +55,7 @@ impl std::fmt::Debug for L2Client {
 impl L2Client {
     /// Creates a new L2 client from the given configuration.
     pub fn new(config: RpcClientConfig) -> RpcResult<Self> {
-        let provider = RootProvider::new(RpcClientConfig::build_client(
-            config.endpoint,
-            config.timeout,
-            config.skip_tls_verify,
-        )?);
+        let provider = RootProvider::new(config.build_client()?);
         let mut headers_cache = MeteredCache::with_capacity("l2_headers", config.cache_size);
         let mut proofs_cache = MeteredCache::with_capacity("l2_proofs", config.cache_size);
         if let Some(prefix) = &config.metrics_prefix {
@@ -67,7 +63,7 @@ impl L2Client {
             proofs_cache = proofs_cache.with_metrics_prefix(prefix);
         }
 
-        Ok(Self { provider, headers_cache, proofs_cache, retry_config: config.retry_config })
+        Ok(Self { provider, headers_cache, proofs_cache, retry: RpcRetry(config.retry_config) })
     }
 
     /// Returns the headers cache.
@@ -87,7 +83,7 @@ impl L2Client {
 
     /// Returns a reference to the retry configuration.
     pub const fn retry_config(&self) -> &RetryConfig {
-        &self.retry_config
+        &self.retry.0
     }
 }
 
@@ -105,8 +101,9 @@ impl L2Provider for L2Client {
         }
 
         let empty_keys: Vec<B256> = vec![];
-        let proof: EIP1186AccountProofResponse =
-            RpcClientConfig::retry(self.retry_config, "L2Client::get_proof", || async {
+        let proof: EIP1186AccountProofResponse = self
+            .retry
+            .run("L2Client::get_proof", || async {
                 self.provider
                     .get_proof(address, empty_keys.clone())
                     .hash(block_hash)
@@ -124,8 +121,9 @@ impl L2Provider for L2Client {
     async fn header_by_number(&self, block: BlockNumberOrTag) -> RpcResult<BaseHeader> {
         let block_id: BlockId = block.into();
 
-        let block =
-            RpcClientConfig::retry(self.retry_config, "L2Client::header_by_number", || async {
+        let block = self
+            .retry
+            .run("L2Client::header_by_number", || async {
                 self.provider.get_block(block_id).await.map_err(RpcError::from)
             })
             .await?
