@@ -3850,10 +3850,10 @@ mod tests {
             now + std::time::Duration::from_secs(3),
         );
         let expected = [*last.hash(), if evict_lane { *tail.hash() } else { *other.hash() }];
-        pool.insert_validated_at(tail, cursor).unwrap();
+        pool.insert_validated_at(tail, cursor, |_| Ok(())).unwrap();
         pool.insert_validated(other, 0).unwrap();
-        pool.insert_validated_at(head, cursor).unwrap();
-        pool.insert_validated_at(last, cursor).unwrap();
+        pool.insert_validated_at(head, cursor, |_| Ok(())).unwrap();
+        pool.insert_validated_at(last, cursor, |_| Ok(())).unwrap();
 
         assert_eq!(evicted_hashes(&mut pool), expected);
     }
