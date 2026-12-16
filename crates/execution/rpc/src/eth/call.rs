@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
-use alloy_consensus::BlockHeader;
+use alloy_consensus::{BlockHeader, Header, proofs::storage_root_unhashed};
+use alloy_eips::eip2930::AccessList;
 use alloy_evm::{
     env::BlockEnvironment,
     overrides::{OverrideBlockHashes, apply_block_overrides, apply_state_overrides},
@@ -12,13 +13,15 @@ use alloy_rpc_types_eth::{
     state::{EvmOverrides, StateOverride},
 };
 use base_common_chains::{BaseFeature, Upgrades};
-use base_common_consensus::{BaseBlock, BasePrimitives};
+use base_common_consensus::{BaseBlock, BasePrimitives, Predeploys};
 use base_execution_chainspec::BaseChainSpec;
 use base_execution_consensus::calculate_receipt_root_no_memo;
 use base_execution_evm::{BaseNextBlockEnvAttributes, BasePendingForecast};
 use reth_chainspec::{ChainSpecProvider, EthChainSpec, EthereumHardforks};
 use reth_errors::RethError;
-use reth_evm::{ConfigureEvm, Evm, HaltReasonFor, execute::BlockBuilder};
+use reth_evm::{
+    ConfigureEvm, Evm, EvmEnvFor, HaltReasonFor, TransactionEnvMut, execute::BlockBuilder,
+};
 use reth_primitives_traits::{RecoveredBlock, SealedBlock, SealedHeader};
 use reth_revm::{database::StateProviderDatabase, db::State};
 use reth_rpc_convert::RpcTxReq;
@@ -34,8 +37,9 @@ use reth_rpc_eth_types::{
     error::{AsEthApiError, FromEthApiError},
     simulate::{self, EthSimulateError},
 };
-use reth_storage_api::StateProvider;
-use reth_tasks::CancelOnDrop;
+use reth_storage_api::{BlockNumReader, StateProvider, StorageRootProvider};
+use reth_tasks::{CancelOnDrop, cancel::is_cancelled};
+use reth_trie_common::HashedStorage;
 use revm::{
     Database,
     context::Block,
@@ -43,10 +47,13 @@ use revm::{
         Cfg,
         result::{ExecutionResult, ResultAndState},
     },
+    database::states::CacheAccount,
 };
+use revm_inspectors::access_list::AccessListInspector;
 
 use crate::{
-    BaseEthApi, BaseEthApiError, CommittedTransferInspector, EthTransfer, eth::RpcNodeCore,
+    BaseEthApi, BaseEthApiError, CodeOverriddenPrecompiles, CommittedTransferInspector,
+    EthTransfer, eth::RpcNodeCore,
 };
 
 /// Splits the `traceTransfers` logs of a simulated block between the call results and the header.
@@ -95,6 +102,36 @@ fn split_transfer_logs<H>(
     result
 }
 
+/// Maximum number of traced runs `eth_createAccessList` makes while waiting for the access list
+/// to stop changing. Each run that changes the list adds at least one storage slot or account, so
+/// the bound keeps a call whose accesses keep shifting with its gas from running unbounded.
+const MAX_ACCESS_LIST_RUNS: usize = 16;
+
+/// Maximum `L2ToL1MessagePasser` storage slots one `eth_simulateV1` request may process for
+/// `withdrawalsRoot` without state roots. Each block that has modified the passer compares, and
+/// may hash, all of its cached slots, and gas-free overrides can make that set large, so this
+/// bounds the work at override size times block count.
+const MAX_SIMULATE_PASSER_SLOTS: usize = 1_000_000;
+
+/// Returns the access list traced by `inspector` together with the entries of `listed`, the list
+/// that run had attached.
+///
+/// The inspector drops listed entries of the sender, recipient and precompiles even when the run
+/// reads their storage, so the listed slots are kept, like geth does. The list then only grows
+/// from run to run, and a run that adds nothing marks it stable.
+fn extend_access_list(inspector: AccessListInspector, listed: &AccessList) -> AccessList {
+    let kept: Vec<_> = listed
+        .iter()
+        .filter(|item| {
+            !item.storage_keys.is_empty() || !inspector.excluded().contains(&item.address)
+        })
+        .cloned()
+        .collect();
+    let mut items = inspector.into_access_list().0;
+    items.extend(kept);
+    AccessListInspector::new(AccessList(items)).into_access_list()
+}
+
 /// Rejects base fees that the execution environment cannot represent.
 fn ensure_base_fee_fits(overrides: Option<&BlockOverrides>) -> Result<(), EthApiError> {
     if overrides.and_then(|block| block.base_fee).is_some_and(|fee| fee > U256::from(u64::MAX)) {
@@ -136,6 +173,8 @@ where
         let permit =
             self.acquire_owned_blocking_io().await.map_err(|_| EthApiError::InternalEthError)?;
 
+        // Read before resolving `block`, so a new head cannot push `latest` out of the proof window.
+        let best_number = self.provider().best_block_number().map_err(Self::Error::from_eth_err)?;
         let base_block = self
             .recovered_block(block)
             .await?
@@ -153,6 +192,9 @@ where
                 (&state_provider).into_evm_state_provider(),
             ));
             let mut parent = parent;
+            let depth = best_number.saturating_sub(parent.number());
+            let mut last_passer = None;
+            let mut passer_slots_left = MAX_SIMULATE_PASSER_SLOTS;
 
             let chain_spec = this.provider().chain_spec();
             let genesis = chain_spec.genesis_header();
@@ -270,6 +312,8 @@ where
                         )
                         .map_err(|e| Self::Error::from_eth_err(EthApiError::other(e)))?;
                     }
+                    CodeOverriddenPrecompiles::new(state_overrides.as_ref())
+                        .disable(builder.evm_mut().precompiles_mut());
 
                     let (result, mut results) = simulate::execute_transactions(
                         builder,
@@ -294,6 +338,8 @@ where
                         )
                         .map_err(|e| Self::Error::from_eth_err(EthApiError::other(e)))?;
                     }
+                    CodeOverriddenPrecompiles::new(state_overrides.as_ref())
+                        .disable(builder.evm_mut().precompiles_mut());
 
                     simulate::execute_transactions(
                         builder,
@@ -307,7 +353,34 @@ where
                     .map_err(map_err)?
                 };
 
-                let simulated_header = result.block.clone_sealed_header();
+                let mut block = result.block;
+                if !this.compute_state_root_for_eth_simulate()
+                    && chain_spec.is_feature_active_at_timestamp(
+                        BaseFeature::L2ToL1MessageRoot,
+                        block.timestamp(),
+                    )
+                {
+                    // Without state roots, reth assembles the block against a no-op provider,
+                    // which zeroes the withdrawals root.
+                    let root = this
+                        .simulated_withdrawals_root(
+                            &db,
+                            &mut last_passer,
+                            &mut passer_slots_left,
+                            &parent,
+                            &state_provider,
+                            depth,
+                        )
+                        .map_err(Self::Error::from_eth_err)?;
+                    let (body, senders) = block.split();
+                    let (mut header, body) =
+                        <BaseBlock as reth_primitives_traits::Block>::split(body);
+                    header.withdrawals_root = Some(root);
+                    block =
+                        RecoveredBlock::new_sealed(SealedBlock::seal_parts(header, body), senders);
+                }
+
+                let simulated_header = block.clone_sealed_header();
                 db.override_block_hashes(BTreeMap::from([(
                     simulated_header.number(),
                     simulated_header.hash(),
@@ -315,7 +388,7 @@ where
                 parent = simulated_header;
 
                 let block = simulate::build_simulated_block::<BaseEthApiError, Rpc>(
-                    result.block,
+                    block,
                     results,
                     return_full_transactions.into(),
                     this.converter(),
@@ -348,6 +421,60 @@ where
         };
         self.create_access_list_with(evm_env, at, request, state_override).await
     }
+
+    /// Traces the call with each candidate access list attached until the traced list stops
+    /// changing, like geth, so the returned list covers every account and slot the call accesses
+    /// once that list is attached, and `gasUsed` is the gas of that run.
+    async fn create_access_list_with(
+        &self,
+        evm_env: EvmEnvFor<Self::Evm>,
+        at: BlockId,
+        request: RpcTxReq<<Self::RpcConvert as RpcConvert>::Network>,
+        state_override: Option<StateOverride>,
+    ) -> Result<AccessListResult, Self::Error> {
+        let permit =
+            self.acquire_owned_blocking_io().await.map_err(|_| EthApiError::InternalEthError)?;
+        self.spawn_with_state_at_block(at, move |this, mut db| {
+            let _permit = permit;
+            let initial = request.as_ref().access_list.clone().unwrap_or_default();
+            let (evm_env, mut tx_env) = this.prepare_call_env(
+                evm_env,
+                request,
+                &mut db,
+                EvmOverrides::state(state_override),
+            )?;
+            let mut access_list = AccessListInspector::new(initial).into_access_list();
+            let mut evm = this.evm_config().evm_with_env_and_inspector(
+                &mut db,
+                evm_env,
+                AccessListInspector::default(),
+            );
+
+            for _ in 0..MAX_ACCESS_LIST_RUNS {
+                if is_cancelled() {
+                    return Err(EthApiError::InternalEthError.into());
+                }
+                tx_env.set_access_list(access_list.clone());
+                *evm.inspector_mut() = AccessListInspector::new(access_list.clone());
+                let result = evm.transact(tx_env.clone())?;
+                let traced = extend_access_list(core::mem::take(evm.inspector_mut()), &access_list);
+                if traced == access_list {
+                    let gas_used = result.result.tx_gas_used();
+                    let error =
+                        Self::Error::ensure_success(result.result).err().map(|e| e.to_string());
+                    return Ok(AccessListResult {
+                        access_list,
+                        gas_used: U256::from(gas_used),
+                        error,
+                    });
+                }
+                access_list = traced;
+            }
+
+            Err(BaseEthApiError::AccessListUnstable(MAX_ACCESS_LIST_RUNS))
+        })
+        .await
+    }
 }
 
 impl<N, Rpc> BaseEthApi<N, Rpc>
@@ -368,8 +495,62 @@ where
             .build()
     }
 
-    /// Layers `forecast`'s `BaseTime` state beneath `overrides`.
-    pub fn forecast_overrides<DB: Database>(
+    /// Returns the `L2ToL1MessagePasser` storage root after a block simulated on `db` without
+    /// state roots, which is the post-Isthmus `withdrawalsRoot`.
+    ///
+    /// A passer unchanged since `last_passer`, its cache entry after the previous simulated block,
+    /// keeps a post-Isthmus parent's root, so blocks that do not touch it hash nothing. Storage
+    /// the cache fully knows, such as one replaced by a `state` override, is rooted over its
+    /// cached slots alone. Other changes are layered over the trie of the base block, `depth`
+    /// blocks below the head, which as for `eth_getProof` must be within the proof window. Each
+    /// block with a modified passer spends its cached slot count from `slots_left`.
+    pub fn simulated_withdrawals_root<DB>(
+        &self,
+        db: &State<DB>,
+        last_passer: &mut Option<CacheAccount>,
+        slots_left: &mut usize,
+        parent: &SealedHeader<Header>,
+        state: &impl StorageRootProvider,
+        depth: u64,
+    ) -> Result<B256, EthApiError> {
+        let passer = Predeploys::L2_TO_L1_MESSAGE_PASSER;
+        let changed =
+            db.cache.accounts.get(&passer).filter(|cached| !cached.status.is_not_modified());
+        let storage =
+            changed.and_then(|cached| cached.account.as_ref()).map(|account| &account.storage);
+        *slots_left = slots_left
+            .checked_sub(storage.map_or(0, |storage| storage.len()))
+            .ok_or_else(|| EthApiError::other(EthSimulateError::GasLimitReached))?;
+        if changed == last_passer.as_ref()
+            && self
+                .provider()
+                .chain_spec()
+                .is_feature_active_at_timestamp(BaseFeature::L2ToL1MessageRoot, parent.timestamp())
+            && let Some(root) = parent.withdrawals_root()
+        {
+            return Ok(root);
+        }
+        *last_passer = changed.cloned();
+        if changed.is_some_and(|cached| cached.status.is_storage_known()) {
+            return Ok(storage_root_unhashed(
+                storage
+                    .into_iter()
+                    .flatten()
+                    .filter(|(_, value)| !value.is_zero())
+                    .map(|(slot, value)| (B256::from(*slot), *value)),
+            ));
+        }
+        if depth > self.inner.eth_api.eth_proof_window() {
+            return Err(EthApiError::ExceedsMaxProofWindow);
+        }
+        Ok(state.storage_root(
+            passer,
+            storage.map(HashedStorage::from_plain_storage).unwrap_or_default(),
+        )?)
+    }
+
+    /// Layers `forecast`'s pre-execution transition state beneath `overrides`.
+    pub fn forecast_overrides<DB: Database + core::fmt::Debug>(
         &self,
         forecast: Option<BasePendingForecast>,
         db: DB,
@@ -426,8 +607,14 @@ where
     BaseEthApiError: FromEvmError<N::Evm>,
     Rpc: RpcConvert<Primitives = N::Primitives, Error = BaseEthApiError, Evm = N::Evm>,
 {
-    /// Mirrors Reth's default with the scheduled pending forecast. Tracing keeps using the default
-    /// `spawn_with_call_at`.
+    /// Mirrors Reth's default with the scheduled pending forecast, and lets the request's `code`
+    /// overrides replace precompiles.
+    ///
+    /// Only the request's own overrides replace precompiles: the forecast plants the Everest
+    /// system-account stub at the nonce manager, which must stay a precompile as it does in the
+    /// next block. Tracing (`debug_traceCall`, `trace_call`) keeps Reth's default
+    /// `spawn_with_call_at`, whose EVM is built by `Trace::inspect` without the request's
+    /// overrides, so a traced call still dispatches to the native precompile.
     async fn transact_call_at(
         &self,
         request: RpcTxReq<<Self::RpcConvert as RpcConvert>::Network>,
@@ -446,10 +633,13 @@ where
                 if cancel.is_cancelled() {
                     return Err(EthApiError::InternalEthError.into());
                 }
+                let code_overrides = CodeOverriddenPrecompiles::new(overrides.state.as_ref());
                 let overrides = this.forecast_overrides(forecast, &mut db, overrides)?;
                 let (evm_env, tx_env) =
                     this.prepare_call_env(evm_env, request, &mut db, overrides)?;
-                this.transact(&mut db, evm_env, tx_env)
+                let mut evm = this.evm_config().evm_with_env(&mut db, evm_env);
+                code_overrides.disable(evm.precompiles_mut());
+                evm.transact(tx_env).map_err(Self::Error::from_evm_err)
             })
             .await;
         drop(guard);
@@ -606,12 +796,12 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{sync::Arc, time::Duration};
 
     use alloy_consensus::Header;
     use base_common_chains::BaseUpgrade;
     use base_common_consensus::BasePrimitives;
-    use base_common_rpc_types::BaseRpcTypes;
+    use base_common_rpc_types::{BaseRpcTypes, BaseTransactionRequest};
     use base_execution_chainspec::BaseChainSpecBuilder;
     use base_execution_evm::BaseEvmConfig;
     use base_execution_txpool::BasePooledTransaction;
@@ -628,6 +818,7 @@ mod tests {
         primitives::{Address, AddressMap},
         state::{Account, AccountInfo, EvmStorageSlot, TransactionId},
     };
+    use tokio::time::timeout;
 
     use super::*;
     use crate::{
@@ -674,6 +865,57 @@ mod tests {
         .compute_state_root_for_eth_simulate(enabled)
         .build_inner();
         BaseEthApi::new(inner, None, U256::ZERO, base_time)
+    }
+
+    #[tokio::test]
+    async fn create_access_list_waits_for_one_blocking_io_permit() {
+        let api = test_api();
+        let semaphore = api.blocking_io_task_guard();
+        let capacity = semaphore.available_permits();
+        let mut held = semaphore.try_acquire_many(capacity.try_into().unwrap()).unwrap();
+        let env = api.evm_config().evm_env(&Header::default()).unwrap();
+        let request = BaseTransactionRequest::default().to(Address::with_last_byte(0xaa));
+        let call = api.create_access_list_with(env, BlockId::latest(), request, None);
+        tokio::pin!(call);
+        assert!(futures::poll!(&mut call).is_pending());
+
+        // Tokio assigns the released permit to the queued waiter before it is polled again.
+        drop(held.split(1).unwrap());
+        assert!(semaphore.try_acquire().is_err(), "access list did not queue for a permit");
+        let result = timeout(Duration::from_secs(5), call).await.unwrap().unwrap();
+        assert_eq!(result.error, None);
+        assert_eq!(semaphore.available_permits(), 1);
+    }
+
+    #[test]
+    fn cancelled_access_list_keeps_permit_until_worker_exits() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let api = test_api();
+            let semaphore = api.blocking_io_task_guard();
+            let capacity = semaphore.available_permits();
+            // Keep the worker queued so cancellation cannot race with completion.
+            let (release, wait) = tokio::sync::oneshot::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || wait.blocking_recv());
+            let env = api.evm_config().evm_env(&Header::default()).unwrap();
+            let mut call = Box::pin(api.create_access_list_with(
+                env,
+                BlockId::latest(),
+                Default::default(),
+                None,
+            ));
+            assert!(futures::poll!(&mut call).is_pending());
+            drop(call);
+            assert_eq!(semaphore.available_permits(), capacity - 1);
+            release.send(()).unwrap();
+            blocker.await.unwrap().unwrap();
+            let all = semaphore.acquire_many(capacity.try_into().unwrap());
+            let _permits = timeout(Duration::from_secs(5), all).await.unwrap().unwrap();
+        });
     }
 
     /// Checks call validation before state loading at both literal boundary values.

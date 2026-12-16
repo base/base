@@ -224,7 +224,7 @@ impl ValidityConditions {
         self.balance.iter().chain(&self.nonce).chain(&self.storage)
     }
 
-    /// Normalized predicates in evaluation order, for parking and resting checks.
+    /// Normalized predicates in evaluation order, for parking and dormancy checks.
     ///
     /// Timing predicates are synthesized; state predicates are borrowed so successful
     /// evaluation and membership checks do not clone them.
@@ -235,7 +235,7 @@ impl ValidityConditions {
             .chain(self.state_predicates().map(Cow::Borrowed))
     }
 
-    /// Whether these conditions contain the normalized predicate recorded by a resting iterator.
+    /// Whether these conditions contain the normalized predicate recorded by the dormancy index.
     pub fn contains(&self, predicate: &ValidityPredicate) -> bool {
         match predicate {
             ValidityPredicate::BlockNumber { op, value } => self.block.contains(*op, *value),

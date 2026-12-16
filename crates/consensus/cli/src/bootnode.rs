@@ -10,9 +10,11 @@ use alloy_primitives::B256;
 use base_cli_utils::{LogConfig, RuntimeManager};
 use base_common_genesis::RollupConfig;
 use base_consensus_disc::{Discv5Builder, LocalNode};
+use base_consensus_node::NetworkConfig;
 use base_consensus_peers::{BootNode, BootNodes, BootStoreFile, SecretKeyLoader};
 use clap::Args;
-use discv5::{Config, ConfigBuilder, Enr, enr::k256};
+use discv5::{Config, Enr};
+use enr::k256;
 use eyre::Context;
 use libp2p::identity::Keypair;
 use tokio::time::Duration;
@@ -76,7 +78,7 @@ impl Bootnode {
         let _upgrade_countdown_metrics =
             self.metrics.enabled.then(|| CliMetrics::spawn_upgrade_countdown_recorder(cfg.clone()));
         let chain_id = cfg.l2_chain_id.id();
-        self.p2p.check_ports()?;
+        self.p2p.check_startup()?;
 
         let driver = self.p2p.discovery_driver(chain_id)?;
         let (handler, mut discovered_enrs) = driver.start();
@@ -131,6 +133,8 @@ pub struct BootnodeP2PArgs {
     pub private_key: Option<B256>,
 
     /// IP address or DNS hostname to advertise to external peers from Discv5.
+    /// If omitted or set to `0.0.0.0` or `::`, discovery can update the IP. The ENR starts with
+    /// the listen IP if specific, or no IP until discovery learns one from peers.
     #[arg(long = "p2p.advertise.ip", env = "BASE_NODE_P2P_ADVERTISE_IP", value_parser = resolve_host)]
     pub advertise_ip: Option<IpAddr>,
 
@@ -182,7 +186,8 @@ pub struct BootnodeP2PArgs {
     #[arg(long = "p2p.discovery.randomize", env = "BASE_NODE_P2P_DISCOVERY_RANDOMIZE")]
     pub discovery_randomize: Option<u64>,
 
-    /// Path to write the local bootnode ENR after it is materialized.
+    /// Write the bootnode ENR once at startup. Discovery updates do not refresh this file.
+    /// Requires a concrete `--p2p.advertise.ip` or `--p2p.listen.ip`.
     #[arg(long = "p2p.enr-output", env = "BASE_NODE_P2P_ENR_OUTPUT")]
     pub enr_output: Option<PathBuf>,
 }
@@ -209,8 +214,9 @@ impl Default for BootnodeP2PArgs {
 }
 
 impl BootnodeP2PArgs {
-    /// Checks if the configured listen port is available on the system.
-    pub fn check_ports(&self) -> eyre::Result<()> {
+    /// Checks the initial ENR and UDP bind before starting either discovery service.
+    pub fn check_startup(&self) -> eyre::Result<()> {
+        self.check_ip(self.enr_output.is_some())?;
         if self.listen_udp_port == 0 {
             return Ok(());
         }
@@ -245,8 +251,9 @@ impl BootnodeP2PArgs {
         builder.build().map_err(Into::into)
     }
 
-    /// Builds the local bootnode ENR without starting the discovery service.
+    /// Builds an offline bootnode ENR for export without starting discovery.
     pub fn local_enr(&self, chain_id: u64) -> eyre::Result<Enr> {
+        self.check_ip(true)?;
         let keypair = self.keypair(chain_id)?;
         let local_node_key = Self::local_node_key(keypair)?;
         self.advertised_node(local_node_key)
@@ -254,11 +261,32 @@ impl BootnodeP2PArgs {
             .map_err(|e| eyre::eyre!("Failed to build bootnode ENR: {e}"))
     }
 
-    /// Writes the local ENR to `--p2p.enr-output`, if configured.
+    /// Only a live bootnode without a snapshot can wait for peer address votes.
+    pub fn check_ip(&self, exporting: bool) -> eyre::Result<()> {
+        if self.advertised_ip().is_unspecified() {
+            eyre::ensure!(
+                !exporting,
+                "Cannot export a bootnode ENR without an IP. Set --p2p.advertise.ip or \
+                 --p2p.listen.ip to an IP peers can reach."
+            );
+            warn!(
+                target: "rollup_node::bootnode",
+                "Peers cannot dial this ENR because it has no IP. Set --p2p.advertise.ip to an IP peers can reach."
+            );
+        }
+        Ok(())
+    }
+
+    /// Writes the snapshot to `--p2p.enr-output` only if the record has a concrete IP.
     pub fn write_enr_output(&self, enr: &Enr) -> eyre::Result<()> {
         let Some(path) = &self.enr_output else {
             return Ok(());
         };
+        eyre::ensure!(
+            enr.ip4().is_some_and(|ip| !ip.is_unspecified())
+                || enr.ip6().is_some_and(|ip| !ip.is_unspecified()),
+            "Cannot write a bootnode ENR without a concrete IP."
+        );
 
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -319,9 +347,14 @@ impl BootnodeP2PArgs {
         )
     }
 
+    /// Returns the concrete IP that pins the ENR, if configured.
+    pub fn static_ip(&self) -> Option<IpAddr> {
+        self.advertise_ip.filter(|ip| !ip.is_unspecified())
+    }
+
     /// Returns the advertised IP address.
     pub fn advertised_ip(&self) -> IpAddr {
-        self.advertise_ip.unwrap_or(self.listen_ip)
+        self.static_ip().unwrap_or(self.listen_ip)
     }
 
     /// Returns the advertised TCP port.
@@ -337,14 +370,7 @@ impl BootnodeP2PArgs {
     /// Builds the discv5 configuration.
     pub fn discovery_config(&self) -> Config {
         let listen_config = SocketAddr::new(self.listen_ip, self.listen_udp_port).into();
-        let mut builder = ConfigBuilder::new(listen_config);
-
-        if self.advertise_ip.is_some() {
-            builder.disable_enr_update();
-            builder.auto_nat_listen_duration(None);
-        }
-
-        builder.build()
+        NetworkConfig::discv5_config(listen_config, self.static_ip().is_some())
     }
 
     /// Returns the bootstore configuration.
@@ -426,6 +452,15 @@ mod tests {
     }
 
     #[test]
+    fn wildcard_advertise_ip_behaves_like_an_omitted_ip() {
+        for (listen, advertise) in [("0.0.0.0", "0.0.0.0"), ("::", "::"), ("127.0.0.1", "::")] {
+            let p2p = p2p_args(&["--p2p.listen.ip", listen, "--p2p.advertise.ip", advertise]);
+            assert!(p2p.discovery_config().enr_update);
+            assert_eq!(p2p.advertised_ip(), listen.parse::<IpAddr>().unwrap());
+        }
+    }
+
+    #[test]
     fn advertised_address_uses_static_overrides() {
         let p2p = p2p_args(&[
             "--p2p.listen.ip",
@@ -439,6 +474,7 @@ mod tests {
         ]);
 
         assert_eq!(p2p.advertised_ip(), IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
+        assert!(!p2p.discovery_config().enr_update);
         assert_eq!(p2p.advertised_tcp_port(), 30303);
         assert_eq!(p2p.advertised_udp_port(), 30304);
     }
@@ -483,6 +519,75 @@ mod tests {
     }
 
     #[test]
+    fn only_live_bootnodes_without_export_can_start_without_an_ip() {
+        for ip in ["0.0.0.0", "::"] {
+            let mut p2p = BootnodeP2PArgs {
+                private_key: Some(B256::repeat_byte(1)),
+                listen_ip: ip.parse().unwrap(),
+                listen_udp_port: 0,
+                ..Default::default()
+            };
+            p2p.check_startup().unwrap();
+            assert!(p2p.local_enr(8453).is_err());
+
+            p2p.enr_output = Some("bootnode.enr".into());
+            p2p.advertise_ip = Some(p2p.listen_ip);
+            assert!(p2p.check_startup().is_err());
+            assert!(p2p.local_enr(8453).is_err());
+
+            p2p.advertise_ip = Some("2001:db8::1".parse().unwrap());
+            p2p.check_startup().unwrap();
+            assert_eq!(p2p.local_enr(8453).unwrap().ip6(), Some("2001:db8::1".parse().unwrap()));
+        }
+    }
+
+    #[test]
+    fn invalid_export_preserves_snapshot_and_does_not_create_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("bootnode.key");
+        let output = dir.path().join("bootnode.enr");
+        fs::write(&output, "previous snapshot").unwrap();
+        let command = BootnodeEnr {
+            p2p: BootnodeP2PArgs {
+                priv_path: Some(key.clone()),
+                enr_output: Some(output.clone()),
+                ..Default::default()
+            },
+            l2_config: Default::default(),
+        };
+
+        assert!(command.run(ConsensusChainArgs::default()).is_err());
+        assert!(!key.exists());
+        assert_eq!(fs::read_to_string(output).unwrap(), "previous snapshot");
+    }
+
+    #[test]
+    fn writer_rejects_ipless_enr_even_with_a_configured_ip() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("bootnode.enr");
+        let args = BootnodeP2PArgs {
+            advertise_ip: Some(Ipv4Addr::LOCALHOST.into()),
+            enr_output: Some(output.clone()),
+            ..Default::default()
+        };
+        let key = enr::CombinedKey::generate_secp256k1();
+        let enr = Enr::builder().tcp4(9222).udp4(9223).build(&key).unwrap();
+
+        assert!(args.write_enr_output(&enr).is_err());
+        assert!(!output.exists());
+        fs::write(&output, "previous snapshot").unwrap();
+        let wildcard = Enr::builder()
+            .ip4(Ipv4Addr::UNSPECIFIED)
+            .ip6(std::net::Ipv6Addr::UNSPECIFIED)
+            .build(&key)
+            .unwrap();
+        for invalid in [enr, wildcard] {
+            assert!(args.write_enr_output(&invalid).is_err());
+            assert_eq!(fs::read_to_string(&output).unwrap(), "previous snapshot");
+        }
+    }
+
+    #[test]
     fn writes_enr_output_file() {
         let dir = tempfile::tempdir().expect("tempdir should be created");
         let output = dir.path().join("nested").join("bootnode.enr");
@@ -491,6 +596,7 @@ mod tests {
                 "1d2b0bda21d56b8bd12d4f94ebacffdfb35f5e226f84b461103bb8beab6353be"
             )),
             enr_output: Some(output.clone()),
+            listen_ip: Ipv4Addr::LOCALHOST.into(),
             ..Default::default()
         };
         let enr = p2p.local_enr(84538453).expect("ENR should build");

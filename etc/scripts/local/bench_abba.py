@@ -11,7 +11,7 @@ arms while load swings average out. It is the local counterpart of the advisory
 CI numbers are too noisy to read on their own.
 
 Example, comparing the checked-out head against the merge base with `origin/main`
-on the resting-predicate scenarios of both builders:
+on the native builder dormancy workload:
 
     etc/scripts/local/bench_abba.py --rounds 3
 
@@ -36,19 +36,12 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
-# Benchmarks and criterion filters of the resting-predicate scenarios. Each entry is
-# `(package, bench target, filter regex)`; criterion matches the filter against the
-# full benchmark id.
-RESTING_BENCHES = [
-    (
-        "base-builder-core",
-        "tx_selection",
-        r"resting_blocks/|resting_predicates/resting=10000/",
-    ),
-    ("base-execution-payload-builder", "native_build_loop", r"resting_predicates/"),
+# Do not compare older builder-side holds with the pool dormancy workload.
+DORMANCY_BENCHES = [
+    ("base-execution-payload-builder", "native_build_loop", r"dormancy/"),
 ]
 
-# `tx_selection/resting_blocks/... time:   [1.2 s 1.3 s 1.4 s]` across two lines. The middle
+# `native_build_loop/dormancy/... time:   [1.2 s 1.3 s 1.4 s]` across two lines. The middle
 # value is criterion's point estimate of the iteration time (the regression slope, or the
 # mean when it has no slope), not a median.
 _BENCH_ID = re.compile(r"^([a-z_]+/\S+)\s*$")
@@ -95,7 +88,7 @@ def build_arm(arm: Arm, repo: Path, worktrees: Path) -> None:
         "BASE_SUCCINCT_ELF_STUB": "1",
     }
     try:
-        for package, bench, _ in RESTING_BENCHES:
+        for package, bench, _ in DORMANCY_BENCHES:
             out = run(
                 ["cargo", "bench", "-p", package, "--bench", bench, "--no-run"],
                 cwd=tree,
@@ -113,7 +106,7 @@ def build_arm(arm: Arm, repo: Path, worktrees: Path) -> None:
 
 def run_arm(arm: Arm, pin: str | None) -> None:
     """Runs every bench target of `arm` once and records each benchmark's point estimate."""
-    for _, bench, filter_regex in RESTING_BENCHES:
+    for _, bench, filter_regex in DORMANCY_BENCHES:
         cmd = [str(arm.binary(bench)), "--bench", filter_regex, "--noplot"]
         if pin:
             cmd = ["taskset", "-c", pin, *cmd]

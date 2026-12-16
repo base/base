@@ -651,7 +651,7 @@ impl SystemTestStackBuilder {
             "snapshot launcher requires L1-free mode"
         );
         let DevnetL2State::Snapshot(snapshot) = self.devnet_config.l2_state else {
-            eyre::bail!("snapshot launcher requires snapshot-backed L2 state")
+            eyre::bail!("snapshot launcher requires snapshot-backed L2 state");
         };
         let container_config = self.devnet_config.use_stable_ports.then(|| {
             let ports = &self.devnet_config.stable.ports;

@@ -3,6 +3,8 @@ name = "base-proof-primitives"
 description = "Shared primitive types and traits for the Base proof system"
 version.workspace = true
 edition.workspace = true
+# Compiled into the SP1 guest ELFs by SP1 rustc 1.96; see etc/just/succinct.just.
+rust-version = "1.96"
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true

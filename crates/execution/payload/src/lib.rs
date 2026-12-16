@@ -42,12 +42,6 @@ pub use metrics::{
     BuilderMetrics, ValidityEvaluationCounters, ValidityEvaluationOutcome, ValidityMetrics,
 };
 
-mod resting;
-pub use resting::{
-    FinishingRestingPredicates, HoldInterrupt, RESTING_UNSEEN_RETAINED_BLOCKS, RestingCarryOver,
-    RestingMember, RestingPredicateStore, RestingPredicates, RestingStats, SharedRestingPredicates,
-};
-
 mod inclusion;
 pub use inclusion::{FLOW_STANDARD, FLOW_VALIDITY, InclusionFlow, InclusionTracker};
 

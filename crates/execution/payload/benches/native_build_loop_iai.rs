@@ -3,31 +3,23 @@
 //!
 //! The `iai-callgrind` counterpart to `native_build_loop.rs`, over the same fixture at a
 //! callgrind-sized scale: [`BLOCKS`] one-shot blocks, the post-Denim shape, through
-//! `BasePayloadBuilderCtx::execute_best_transactions`, with [`RESTING`] never-satisfied validity
+//! `BasePayloadBuilderCtx::execute_best_transactions`, with [`GATED`] never-satisfied validity
 //! transactions ahead of a block of filler transfers and transaction events enabled, as in
-//! production. The native builder is the production block
-//! builder after the Denim network upgrade; its loop body runs once per candidate in every 200 ms
-//! block (about 10^9 candidates a day; see `docs/guides/HOT_PATH_PERFORMANCE_REVIEW.md`), and
-//! carried resting candidates make up most of a block's validity candidates.
+//! production.
 //!
-//! The first block evaluates the resting transactions; later blocks' pool iterators hold the
-//! carried members back at the source, so the build loop never sees them.
+//! Only the first snapshot includes the never-satisfied transactions. Sealing parks them in
+//! the pool index, so later snapshots must yield only filler.
 //!
 //! Building the pool, each block's state and block builder, and starting the event writer,
 //! happens in iai's unmeasured setup, and the blocks' state is handed back so it drops outside
-//! the counted region. The per-block resting carry-over (`RestingPredicates::begin_block`/
-//! `end_block`), creating each block's pool iterator (which takes the resting set's hold after
-//! the carry-over, as production does), and the candidate scans are counted. The event
-//! writer thread's serialization runs on its own thread and is not counted; the builder's
+//! the counted region. Index maintenance, iterator creation, candidate scans and sealing
+//! are counted. The event writer thread's serialization is not counted; the builder's
 //! per-event work on the build thread is. The wall-clock predicate-evaluation budget is lifted,
 //! because callgrind's slowdown would otherwise cut evaluation off at a timing-dependent
 //! candidate; natively these evaluations fit well within it.
 //!
 //! The teardown pins the candidates considered, transactions included, candidates deferred
-//! (parked by the build loop), and resting members carried into later blocks. Carried members are
-//! held by the pool iterators, so they appear in neither the considered nor the deferred count.
-//! They are fixed by the workload, so a mismatch means the builder now selects or carries
-//! differently, and the instruction count is not comparable with the base commit's.
+//! (parked by the build loop). The benchmark name is also the CI gate identifier.
 
 // iai-callgrind's `library_benchmark` / `library_benchmark_group` macros expand to
 // undocumented modules, functions, and constants that `-D warnings` rejects. Benches
@@ -43,27 +35,22 @@ use std::{any::Any, cell::Cell, hint::black_box, rc::Rc, time::Duration};
 use alloy_primitives::{Address, B256, TxHash, U256};
 use base_common_consensus::Predeploys;
 use base_execution_payload_builder::{
-    DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD, ParkableBestPayloadTransactions,
-    ParkablePayloadTransactions, RestingPredicates, SharedRestingPredicates,
-    builder::ExecutionInfo,
+    ParkableBestPayloadTransactions, ParkablePayloadTransactions, builder::ExecutionInfo,
 };
 use base_execution_txpool::BasePooledTransaction;
 use base_observability_events::{
     GlobalTransactionEventWriter, TransactionEventProducer, TransactionEventWriterConfig,
 };
-use fixture::{
-    FILLER_PER_BLOCK, parkable, payload_context, populated_rejection_cache, resting_pool,
-};
+use fixture::{FILLER_PER_BLOCK, dormancy_pool, payload_context, populated_rejection_cache};
 use iai_callgrind::{library_benchmark, library_benchmark_group, main};
 use reth_evm::execute::{BlockBuilder, BlockExecutor};
 use reth_payload_util::PayloadTransactions;
 use reth_revm::db::State;
-use revm::database::TransitionState;
 
 /// Consecutive blocks built per run.
 const BLOCKS: u64 = 5;
-/// Never-satisfied resting validity transactions in the pool.
-const RESTING: usize = 5_000;
+/// Never-satisfied gated validity transactions in the pool.
+const GATED: usize = 5_000;
 /// Event queue capacity, above the most events a run emits, so no event is dropped for
 /// backpressure and the build thread's work does not depend on writer-thread scheduling.
 const EVENT_QUEUE_CAPACITY: usize = 1 << 17;
@@ -113,6 +100,10 @@ impl ParkablePayloadTransactions for Counted {
         self.inner.promote(transaction_hash)
     }
 
+    fn wake_by_state(&mut self, state: &revm::state::EvmState) -> bool {
+        self.inner.wake_by_state(state)
+    }
+
     fn discard_parked(&mut self, transaction_hash: TxHash) -> bool {
         self.inner.discard_parked(transaction_hash)
     }
@@ -124,12 +115,9 @@ struct BlockTotals {
     considered: usize,
     included: usize,
     deferred: usize,
-    carried: usize,
 }
 
-/// Prepared blocks. Calling it runs only the carry-over, iterator creation, and candidate scans,
-/// and returns the
-/// blocks' state alongside the totals so that state drops outside the counted region.
+/// Prepared blocks and state, dropped outside the counted region.
 type Blocks = Box<dyn FnOnce() -> (BlockTotals, Box<dyn Any>)>;
 
 /// Builds the pool, every block's state and builder, and the event writer outside the counted
@@ -148,13 +136,13 @@ fn setup() -> Blocks {
     }))
     .expect("event writer initializes");
 
-    let (pool, db) = resting_pool(RESTING);
+    let (pool, db) = dormancy_pool(GATED);
     // Each block builder borrows the context and its state, and the prepared run must own the
     // builders, so both are leaked for the life of the single-run bench process.
     let mut ctx = payload_context(populated_rejection_cache(0));
     // Callgrind runs tens of times slower than native code, so the wall-clock predicate
     // evaluation budget would stop evaluation at a timing-dependent candidate. Natively this
-    // workload evaluates every resting transaction within the budget, so lift it to match.
+    // workload evaluates every gated transaction within the budget, so lift it to match.
     ctx.builder_config.predicate_eval_hard_cutoff = Duration::MAX;
     let ctx: &'static _ = Box::leak(Box::new(ctx));
     let lifecycle = Rc::new(Lifecycle::default());
@@ -169,43 +157,32 @@ fn setup() -> Blocks {
             (ctx.block_builder(state).expect("block builder"), ExecutionInfo::default())
         })
         .collect();
-    let mut resting = RestingPredicates::new(DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD);
 
     let run: Blocks = Box::new(move || {
         let mut included = 0;
-        let mut carried = 0;
         let mut finished = Vec::with_capacity(blocks.len());
-        let mut parent = B256::ZERO;
         for (block, (mut builder, mut info)) in (1..).zip(blocks) {
-            // The production builder passes the pre-block writes; these blocks make none.
-            carried +=
-                resting.begin_block(parent, block, Some(&TransitionState::default())).carried;
-            let shared = SharedRestingPredicates::new(resting);
-            let transactions =
-                Counted { inner: parkable(&pool, Some(&shared)), lifecycle: Rc::clone(&lifecycle) };
+            let (inner, mut build) = pool.begin(block);
+            let transactions = Counted { inner, lifecycle: Rc::clone(&lifecycle) };
             black_box(
                 ctx.execute_best_transactions(
                     &mut info,
                     &mut builder,
                     transactions,
-                    Some(&shared),
-                    None,
+                    Some(&mut build),
                 )
                 .expect("in-memory execution cannot fail"),
             );
             included += builder.executor().receipts().len();
-            resting = shared.take_predicates();
-            parent = B256::from(U256::from(block));
-            resting.end_block(parent);
+            build.seal(B256::from(U256::from(block)));
             finished.push((builder, info));
         }
         let totals = BlockTotals {
             considered: lifecycle.considered.get(),
             included,
             deferred: lifecycle.deferred.get(),
-            carried,
         };
-        (totals, Box::new((finished, resting, pool, events)))
+        (totals, Box::new((finished, pool, events)))
     });
     run
 }
@@ -213,16 +190,14 @@ fn setup() -> Blocks {
 /// Checks the run's outcomes against the workload's documented counts.
 fn check_outcomes((totals, _): (BlockTotals, Box<dyn Any>)) {
     let blocks = BLOCKS as usize;
-    // Every block includes the filler. Only the first block yields and evaluates every resting
-    // transaction, and the build loop parks it; every later block's pool iterator holds every
-    // carried member at the source.
+    // Every block includes the filler. Only the first block yields and evaluates every gated
+    // transaction, and the build loop parks it.
     assert_eq!(
         totals,
         BlockTotals {
-            considered: RESTING + FILLER_PER_BLOCK * blocks,
+            considered: GATED + FILLER_PER_BLOCK * blocks,
             included: FILLER_PER_BLOCK * blocks,
-            deferred: RESTING,
-            carried: RESTING * (blocks - 1),
+            deferred: GATED,
         },
         "native_build_loop outcomes changed"
     );
@@ -230,14 +205,14 @@ fn check_outcomes((totals, _): (BlockTotals, Box<dyn Any>)) {
 
 #[library_benchmark]
 #[bench::enforce(setup = setup, teardown = check_outcomes)]
-fn resting_predicates(run: Blocks) -> (BlockTotals, Box<dyn Any>) {
+fn dormancy(run: Blocks) -> (BlockTotals, Box<dyn Any>) {
     let (totals, state) = run();
     (black_box(totals), state)
 }
 
 library_benchmark_group!(
     name = native_build_loop;
-    benchmarks = resting_predicates
+    benchmarks = dormancy
 );
 
 main!(library_benchmark_groups = native_build_loop);

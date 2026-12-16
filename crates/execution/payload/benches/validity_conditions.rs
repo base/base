@@ -1,5 +1,5 @@
 //! Benchmarks for compiled validity conditions (validity predicate batches): ingestion,
-//! repeated evaluation in the candidate loop, resting/parking membership checks, and
+//! repeated evaluation in the candidate loop, dormancy/parking membership checks, and
 //! builder forwarding, plus a retained-memory report per predicate mix.
 //!
 //! Timing predicates are interleaved with state predicates rather than leading the batch,

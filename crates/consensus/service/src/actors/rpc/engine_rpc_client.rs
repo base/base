@@ -6,7 +6,6 @@ use base_common_genesis::RollupConfig;
 use base_consensus_engine::{EngineQueries, EngineState};
 use base_consensus_rpc::EngineRpcClient;
 use base_protocol::{L2BlockInfo, OutputRoot};
-use derive_more::Constructor;
 use jsonrpsee::{
     core::RpcResult,
     types::{ErrorCode, ErrorObject},
@@ -20,13 +19,18 @@ use crate::EngineRpcRequest;
 
 /// Queue-based implementation of the [`EngineRpcClient`] trait. This handles all channel-based
 /// operations, providing a nice facade for callers.
-#[derive(Clone, Constructor, Debug)]
+#[derive(Clone, Debug)]
 pub struct QueuedEngineRpcClient {
     /// A channel to use to send engine RPC requests.
     pub engine_rpc_request_tx: mpsc::Sender<EngineRpcRequest>,
 }
 
 impl QueuedEngineRpcClient {
+    /// Creates a new [`QueuedEngineRpcClient`].
+    pub const fn new(engine_rpc_request_tx: mpsc::Sender<EngineRpcRequest>) -> Self {
+        Self { engine_rpc_request_tx }
+    }
+
     /// Attempts to enqueue an engine query without waiting for channel capacity.
     ///
     /// Public RPC requests fail fast under load so they cannot block consensus-critical work.

@@ -13,6 +13,9 @@ use crate::{
 pub struct ActivationRegistry;
 
 impl ActivationRegistry {
+    /// Precompile identifier reported to the execution engine.
+    pub const ID: &'static str = "ActivationRegistry";
+
     /// Installs the activation registry precompile with an explicit admin configuration.
     pub fn install_with_config(
         precompiles: &mut PrecompilesMap,
@@ -37,7 +40,7 @@ impl ActivationRegistry {
         )));
     }
 
-    /// Creates the EVM precompile wrapper for the activation registry with an observer.
+    /// Creates the revm precompile wrapper for the activation registry with an observer.
     pub fn precompile_with_observer<O>(
         admin_config: ActivationAdminConfig,
         upgrade: BaseUpgrade,
@@ -48,18 +51,11 @@ impl ActivationRegistry {
     {
         let storage_features = UpgradeGatedStorageFeatures::from_upgrade(upgrade);
         base_precompile!(
-            "ActivationRegistry",
+            Self::ID,
             storage_features: storage_features,
-            |ctx, calldata| {
-            let observer = observer.clone();
-            ActivationRegistryStorage::new(ctx).dispatch_with_observer(
-                ctx,
-                calldata,
-                admin_config,
-                upgrade,
-                observer,
+            |ctx, calldata| ActivationRegistryStorage::new(ctx).dispatch_with_observer(
+                ctx, calldata, admin_config, upgrade, observer.clone(),
             )
-            }
         )
     }
 }

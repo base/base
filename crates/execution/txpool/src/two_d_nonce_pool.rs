@@ -36,6 +36,12 @@ use crate::{
 /// A finite channel: `(sender, nonce_key)`.
 pub(crate) type LaneId = (Address, U256);
 
+/// Batches of balance updates kept so a validation that overlapped them still
+/// learns its sender's newer balance. About one batch lands per canonical
+/// block, and a validation spanning more than this many is left with an unknown
+/// balance and rejected; the sender can resubmit.
+pub(crate) const RECENT_BALANCE_BATCHES: usize = 8;
+
 /// Where a lane's cursor stands relative to canonical state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LaneCursor {
@@ -312,6 +318,15 @@ struct SidecarUsage {
     /// Advanced by every batch of balance updates, so a balance read during
     /// validation can be ordered against them.
     balance_epoch: u64,
+    /// The latest balance and epoch of every address named in at least the
+    /// last [`RECENT_BALANCE_BATCHES`] balance update batches, including
+    /// senders that had no entry then. Pruned once every
+    /// [`RECENT_BALANCE_BATCHES`] batches, so it holds at most twice that many.
+    recent_balances: HashMap<Address, (U256, u64)>,
+    /// The epoch of the last [`Self::forget_balances`] call. A validation that
+    /// observed an earlier epoch may have missed balance updates, so its
+    /// admission is never trusted.
+    balances_forgotten_at: u64,
     /// Each sender's live transactions, so a change in the sender's backing
     /// reaches them without scanning the pool.
     sender_hashes: HashMap<Address, HashSet<TxHash>>,
@@ -365,8 +380,15 @@ impl SidecarUsage {
         updates: impl IntoIterator<Item = (Address, U256)>,
     ) -> Vec<Address> {
         self.balance_epoch += 1;
+        // An entry older than the window never answers a lookup, so pruning
+        // only bounds memory and can be batched.
+        if self.balance_epoch.is_multiple_of(RECENT_BALANCE_BATCHES as u64) {
+            let oldest_retained = self.balance_epoch - RECENT_BALANCE_BATCHES as u64;
+            self.recent_balances.retain(|_, (_, epoch)| *epoch > oldest_retained);
+        }
         let mut recorded = Vec::new();
         for (sender, balance) in updates {
+            self.recent_balances.insert(sender, (balance, self.balance_epoch));
             if self.per_sender.contains_key(&sender) {
                 self.sender_balances.insert(sender, (Some(balance), self.balance_epoch));
                 recorded.push(sender);
@@ -375,18 +397,44 @@ impl SidecarUsage {
         recorded
     }
 
+    /// Moves the epoch past the retained window and records it, so validity
+    /// admissions validated before this call are rejected. Recorded balances
+    /// keep backing pooled transactions' tips until an update names their
+    /// sender. A validation from before this call can still replace a pooled
+    /// sender's recorded balance, but only with one read no earlier than it.
+    fn forget_balances(&mut self) {
+        self.balance_epoch += RECENT_BALANCE_BATCHES as u64 + 1;
+        self.balances_forgotten_at = self.balance_epoch;
+        self.recent_balances.clear();
+    }
+
     fn record_validated_balance(&mut self, sender: Address, balance: U256, epoch: u64) {
         if !self.per_sender.contains_key(&sender) {
             return;
         }
-        let recorded = match self.sender_balances.get(&sender) {
-            Some((_, recorded_epoch)) if *recorded_epoch > epoch => return,
-            Some(_) => (Some(balance), epoch),
-            None if epoch == self.balance_epoch => (Some(balance), epoch),
-            // A newer update may have been dropped while the sender had no entry.
-            None => (None, self.balance_epoch),
-        };
+        let recorded = self.validated_balance(sender, balance, epoch);
         self.sender_balances.insert(sender, recorded);
+    }
+
+    fn validated_balance(&self, sender: Address, balance: U256, epoch: u64) -> (Option<U256>, u64) {
+        match self.sender_balances.get(&sender) {
+            Some(recorded) if recorded.1 > epoch => *recorded,
+            Some(_) => (Some(balance), epoch),
+            None => self.balance_since(sender, balance, epoch),
+        }
+    }
+
+    /// `sender`'s current balance given `balance` read at epoch `epoch`: the
+    /// newest update for `sender` since then, else `balance`. Unknown when
+    /// batches since `epoch` are no longer retained.
+    fn balance_since(&self, sender: Address, balance: U256, epoch: u64) -> (Option<U256>, u64) {
+        if self.balance_epoch.saturating_sub(epoch) > RECENT_BALANCE_BATCHES as u64 {
+            return (None, self.balance_epoch);
+        }
+        match self.recent_balances.get(&sender) {
+            Some((recent, recent_epoch)) if *recent_epoch > epoch => (Some(*recent), *recent_epoch),
+            _ => (Some(balance), epoch),
+        }
     }
 
     /// Whether `sender`'s balance covers the summed `cost()` of all its sidecar
@@ -1011,6 +1059,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
                                 tx,
                                 Bid::with_tip_backing(&tx.transaction, true),
                                 true,
+                                Reverse(tx.timestamp),
                             );
                             extra.push(&key, self.base_fee);
                         } else if let Some(nonce_key) = self.lane_key(&tx.transaction) {
@@ -1033,12 +1082,15 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
                                 .map(|tx| Bid::with_tip_backing(&tx.transaction, true))
                                 .chain(lane.run_bid)
                                 .reduce(Bid::min)
+                            && let Some(received) = Self::bottleneck_since(lane, remaining, |tx| {
+                                Bid::with_tip_backing(&tx.transaction, true)
+                            })
                         {
                             if let Some(orig) = self.lane_candidates.get(&id) {
                                 superseded_hashes.insert(orig.hash);
                             }
                             let gapless = remaining <= lane.consecutive_pending_len();
-                            let key = self.eviction_key(tail, prefix_bid, gapless);
+                            let key = self.eviction_key(tail, prefix_bid, gapless, received);
                             extra.push(&key, self.base_fee);
                         }
                     }
@@ -1067,9 +1119,15 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
                         })
                         .chain(lane.run_bid)
                         .reduce(Bid::min)
+                    && let Some(received) = Self::bottleneck_since(lane, remaining, |tx| {
+                        Bid::with_tip_backing(
+                            &tx.transaction,
+                            tx.transaction.coinbase_tip_backed() || sender_backed,
+                        )
+                    })
                 {
                     let prefix_gapless = remaining <= lane.consecutive_pending_len();
-                    let prev_key = self.eviction_key(prev_tx, prefix_bid, prefix_gapless);
+                    let prev_key = self.eviction_key(prev_tx, prefix_bid, prefix_gapless, received);
                     extra.push(&prev_key, self.base_fee);
                 }
             }
@@ -1198,13 +1256,101 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         self.eviction_order.first(self.base_fee)
     }
 
+    /// The seniority a lane's eviction candidate dates from. The builder
+    /// reaches the tail only after every member in front of it, and a member
+    /// holding the minimum of the component that ranks the lane's bottleneck
+    /// bid — what its members plus the run in front of them pay — must first
+    /// win the builder's arrival-time tie at that bid. So each component
+    /// dates from the latest arrival among the members that hold its
+    /// minimum, and the candidate from the latest of the three: a lane whose
+    /// cheap head arrived last dates from the head, not from its older tail,
+    /// even when the head matches the tail on one component alone. A
+    /// component held strictly cheaper by the external run in front of the
+    /// lane predates every member, so it does not date the candidate; when
+    /// the run holds every component cheaper, the builder reaches the lane
+    /// through its head, which dates it. The candidate dates no earlier than
+    /// its own tail, whatever its members or the run predate.
+    ///
+    /// The dating is taken over the whole bid, not just the component that
+    /// binds the candidate's eviction group, because that component changes
+    /// with the base fee. Dating from the latest of the three minima can only
+    /// make a candidate younger than its binding component alone, and every
+    /// member of a lane is the same sender, so the added youth is
+    /// self-inflicted: it can never outrank another sender's earlier
+    /// equal-bid transaction.
+    ///
+    /// `member_bid` supplies each member's bid; the caller passes the same
+    /// bid constructor it ranks by, so the candidate is dated at exactly the
+    /// bids it ranks at. Callers that take the run's cheaper components into
+    /// account fold them in on their side.
+    fn bottleneck_since(
+        lane: &NonceLane<T>,
+        remaining: usize,
+        member_bid: impl Fn(&ValidPoolTransaction<T>) -> Bid,
+    ) -> Option<Reverse<Instant>> {
+        let members = lane.transactions.values().take(remaining);
+        let head = members.clone().next()?;
+        let head_bid = member_bid(head);
+        // When each component of the minimum was last bid: the latest receive
+        // time among the members that hold it.
+        let mut min = head_bid;
+        let mut setters = [Some(head.timestamp); 3];
+        // The candidate arrives no earlier than its own tail, whatever the
+        // lane's bottleneck predates: dating an old head's arrival would rank
+        // a late tail senior to a standalone transaction of equal bid that
+        // arrived between them.
+        let mut tail = head.timestamp;
+        for member in members {
+            tail = member.timestamp;
+            let bid = member_bid(member);
+            if bid.fee_cap < min.fee_cap {
+                min.fee_cap = bid.fee_cap;
+                setters[0] = Some(member.timestamp);
+            } else if bid.fee_cap == min.fee_cap {
+                setters[0] = setters[0].map(|at| at.max(member.timestamp));
+            }
+            if bid.tip < min.tip {
+                min.tip = bid.tip;
+                setters[1] = Some(member.timestamp);
+            } else if bid.tip == min.tip {
+                setters[1] = setters[1].map(|at| at.max(member.timestamp));
+            }
+            if bid.tip_fee_cap < min.tip_fee_cap {
+                min.tip_fee_cap = bid.tip_fee_cap;
+                setters[2] = Some(member.timestamp);
+            } else if bid.tip_fee_cap == min.tip_fee_cap {
+                setters[2] = setters[2].map(|at| at.max(member.timestamp));
+            }
+        }
+        // The run in front of the lane holds a component cheaper than every
+        // member: that component predates the lane, so it does not date the
+        // candidate.
+        if let Some(run) = lane.run_bid {
+            if run.fee_cap < min.fee_cap {
+                setters[0] = None;
+            }
+            if run.tip < min.tip {
+                setters[1] = None;
+            }
+            if run.tip_fee_cap < min.tip_fee_cap {
+                setters[2] = None;
+            }
+        }
+        let since = setters.into_iter().flatten().max().unwrap_or(head.timestamp);
+        Some(Reverse(since.max(tail)))
+    }
+
     /// Ranks `transaction` by `bid`, what it pays once included; `gapless`
-    /// when no nonce gap sits in front of it.
+    /// when no nonce gap sits in front of it. `received`, its seniority, need
+    /// not be the tail's own: a lane's candidate is first reached at the
+    /// bottleneck bid, so the lane dates from when that bid arrived, not from
+    /// when its tail did.
     fn eviction_key(
         &self,
         transaction: &ValidPoolTransaction<T>,
         bid: Bid,
         gapless: bool,
+        received: Reverse<Instant>,
     ) -> EvictionKey {
         EvictionKey {
             gapless,
@@ -1213,7 +1359,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
                 .local_transactions
                 .is_local(transaction.origin, &transaction.sender()),
             bid,
-            received: Reverse(transaction.timestamp),
+            received,
             hash: *transaction.hash(),
         }
     }
@@ -1246,7 +1392,12 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             self.remove_candidate(&previous);
         }
         if let Some(transaction) = self.nonce_free.get(&replay_id) {
-            let key = self.eviction_key(transaction, Bid::of(&transaction.transaction), true);
+            let key = self.eviction_key(
+                transaction,
+                Bid::of(&transaction.transaction),
+                true,
+                Reverse(transaction.timestamp),
+            );
             self.insert_candidate(&key);
             self.nonce_free_candidates.insert(replay_id, key);
         }
@@ -1290,9 +1441,21 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         if let Some((_, tail)) = lane.transactions.last_key_value()
             && let Some(bid) = lane.bid()
         {
-            let key = self.eviction_key(tail, bid, lane.is_fully_pending());
-            self.insert_candidate(&key);
-            self.lane_candidates.insert(lane_id, key);
+            // Backing is per sender, so every member of the lane shares the
+            // backing of its first member.
+            let backed = lane
+                .transactions
+                .values()
+                .next()
+                .is_some_and(|member| member.transaction.coinbase_tip_backed());
+            let received = Self::bottleneck_since(lane, usize::MAX, |tx| {
+                Bid::with_tip_backing(&tx.transaction, backed)
+            });
+            if let Some(received) = received {
+                let key = self.eviction_key(tail, bid, lane.is_fully_pending(), received);
+                self.insert_candidate(&key);
+                self.lane_candidates.insert(lane_id, key);
+            }
         }
     }
 
@@ -1416,6 +1579,23 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             .collect()
     }
 
+    /// Checks the balance that would be recorded on admission, without changing
+    /// the lane or its dormant root. A gap in updates invalidates older reads.
+    pub(crate) fn balance_covers(
+        &self,
+        sender: Address,
+        cost: U256,
+        balance: U256,
+        epoch: u64,
+    ) -> bool {
+        epoch >= self.usage.balances_forgotten_at
+            && self
+                .usage
+                .validated_balance(sender, balance, epoch)
+                .0
+                .is_some_and(|available| cost <= available)
+    }
+
     /// Returns the lanes holding `sender`'s transactions, from the per-sender
     /// index rather than a pool scan.
     pub(crate) fn sender_lanes(&self, sender: &Address) -> HashSet<LaneId> {
@@ -1523,17 +1703,19 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         transaction: ValidPoolTransaction<T>,
         state_nonce: u64,
     ) -> PoolResult<InsertOutcome<T>> {
-        self.insert_validated_at(transaction, LaneCursor::at(state_nonce))
+        self.insert_validated_at(transaction, LaneCursor::at(state_nonce), |_| Ok(()))
     }
 
     /// [`Self::insert_validated`] with the lane anchored at `cursor`, whose
     /// `next_nonce` may sit past `state_nonce` when another store holds the
     /// pending run in between. A lane transaction below `cursor.next_nonce`
-    /// is rejected as already executed.
+    /// is rejected as already executed. Run `before_place` after lane checks
+    /// so duplicate, capacity and price errors retain precedence.
     pub(crate) fn insert_validated_at(
         &mut self,
         transaction: ValidPoolTransaction<T>,
         cursor: LaneCursor,
+        before_place: impl FnOnce(&Self) -> PoolResult<()>,
     ) -> PoolResult<InsertOutcome<T>> {
         let hash = *transaction.hash();
         if self.contains(&hash) {
@@ -1550,6 +1732,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             } else {
                 None
             };
+            before_place(self)?;
             return Ok(self.place_nonce_free(replay_id, transaction, replaced));
         }
 
@@ -1588,6 +1771,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
                 }
             })
             .transpose()?;
+        before_place(self)?;
         Ok(self.place_in_lane(lane_id, transaction, cursor, replaced))
     }
 
@@ -2075,7 +2259,8 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
 
     /// Records a batch of current account balances, which back the coinbase
     /// tips of the senders' sidecar transactions, and advances the balance
-    /// epoch. Senders with no sidecar transactions are ignored.
+    /// epoch. Every sender is kept in the recent batches, but only senders with
+    /// sidecar transactions get a recorded balance.
     pub(crate) fn apply_balance_updates(
         &mut self,
         updates: impl IntoIterator<Item = (Address, U256)>,
@@ -2085,13 +2270,20 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         }
     }
 
+    /// Distrusts every validation in flight, for when balance updates may have
+    /// been missed: their admissions are rejected. Recorded balances keep
+    /// backing pooled transactions' tips.
+    pub(crate) fn forget_balances(&mut self) {
+        self.usage.forget_balances();
+    }
+
     /// Records the sender balance a validation read after observing balance
     /// epoch `epoch`.
     ///
     /// A balance recorded by a later update wins. A sender with no recorded
-    /// balance takes the validation's balance only when no update has run since
-    /// `epoch`, because an update for a sender without sidecar transactions is
-    /// dropped; otherwise its balance is unknown, and backs nothing, until the
+    /// balance takes the newest retained update since `epoch`, or the
+    /// validation's balance when none names it; if updates since `epoch` are
+    /// no longer retained, its balance is unknown, and backs nothing, until the
     /// next update or validation.
     pub(crate) fn record_validated_balance(&mut self, sender: Address, balance: U256, epoch: u64) {
         self.usage.record_validated_balance(sender, balance, epoch);
@@ -3535,6 +3727,258 @@ mod tests {
     }
 
     #[test]
+    fn a_lanes_eviction_seniority_dates_from_its_bottleneck_bid() {
+        let mut pool = TwoDNoncePool::new(PriceBumpConfig::default()).with_limits(SidecarLimits {
+            capacity: SubPoolLimit::new(2, usize::MAX),
+            ..SidecarLimits::unlimited()
+        });
+        let now = Instant::now();
+        let lane_signer = signer();
+
+        // A high-bid tail lands first; a same-bid standalone candidate arrives
+        // next; the lane's low-bid head, which gates the tail, arrives last.
+        // The builder picks the standalone before the lane's tail, so the
+        // lane, whose bottleneck bid is the newest, must evict its tail first.
+        let rich_tail = valid_pool_transaction_at(
+            signed_channel_tx(&lane_signer, U256::from(1), 1, 5_000),
+            now,
+        );
+        let rich_tail_hash = *rich_tail.hash();
+        let honest = valid_pool_transaction_at(
+            signed_channel_tx(&signer(), U256::from(1), 0, 100),
+            now + std::time::Duration::from_secs(1),
+        );
+        let honest_hash = *honest.hash();
+        let cheap_head = valid_pool_transaction_at(
+            signed_channel_tx(&lane_signer, U256::from(1), 0, 100),
+            now + std::time::Duration::from_secs(2),
+        );
+        let cheap_head_hash = *cheap_head.hash();
+        pool.insert_validated(rich_tail, 0).unwrap();
+        pool.insert_validated(honest, 0).unwrap();
+        pool.insert_validated(cheap_head, 0).unwrap();
+
+        let evicted: Vec<_> =
+            pool.evict_over_capacity().iter().map(|transaction| *transaction.hash()).collect();
+
+        assert_eq!(evicted, vec![rich_tail_hash]);
+        assert!(pool.contains(&honest_hash), "an equal bid that arrived earlier survives");
+        assert!(pool.contains(&cheap_head_hash), "eviction never opens a gap");
+    }
+
+    #[test]
+    fn a_lane_whose_tail_holds_its_own_bottleneck_keeps_the_tails_seniority() {
+        let mut pool = TwoDNoncePool::new(PriceBumpConfig::default()).with_limits(SidecarLimits {
+            capacity: SubPoolLimit::new(2, usize::MAX),
+            ..SidecarLimits::unlimited()
+        });
+        let now = Instant::now();
+        let lane_signer = signer();
+
+        // The tail, not the dearer head, sets the lane's bid, and it arrived
+        // before the equally cheap standalone candidate. The lane dates from
+        // when its bottleneck bid arrived — with the tail — so it outranks the
+        // newer standalone and survives the capacity eviction.
+        let head = valid_pool_transaction_at(
+            signed_channel_tx(&lane_signer, U256::from(1), 0, 5_000),
+            now,
+        );
+        let head_hash = *head.hash();
+        let tail = valid_pool_transaction_at(
+            signed_channel_tx(&lane_signer, U256::from(1), 1, 100),
+            now + std::time::Duration::from_secs(1),
+        );
+        let tail_hash = *tail.hash();
+        let other = valid_pool_transaction_at(
+            signed_channel_tx(&signer(), U256::from(1), 0, 100),
+            now + std::time::Duration::from_secs(2),
+        );
+        let other_hash = *other.hash();
+        pool.insert_validated(head, 0).unwrap();
+        pool.insert_validated(tail, 0).unwrap();
+        pool.insert_validated(other, 0).unwrap();
+
+        let evicted: Vec<_> =
+            pool.evict_over_capacity().iter().map(|transaction| *transaction.hash()).collect();
+
+        assert_eq!(evicted, vec![other_hash]);
+        assert!(pool.contains(&tail_hash), "a lane older than the victim survives");
+        assert!(pool.contains(&head_hash), "eviction never opens a gap");
+    }
+
+    #[rstest::rstest]
+    #[case::identical_bid(100, 500, None, true)]
+    #[case::higher_bid(200, 600, None, false)]
+    #[case::shared_cap_only(200, 500, None, true)]
+    #[case::shared_tip_only(100, 600, None, true)]
+    #[case::split_minima(200, 300, None, true)]
+    #[case::run_sets_cap(100, 500, Some(300), true)]
+    #[case::run_holds_shared_cap(200, 500, Some(300), false)]
+    #[case::run_matches_bid(100, 500, Some(500), true)]
+    fn late_head_seniority_after_tail_eviction(
+        #[case] head_tip: u128,
+        #[case] head_cap: u128,
+        #[case] run_cap: Option<u128>,
+        #[case] evict_lane: bool,
+    ) {
+        let mut pool = capped_pool(2);
+        let now = Instant::now();
+        let sender = signer();
+        let key = U256::from(1);
+        let run_bid =
+            run_cap.map(|cap| Bid::of(&signed_channel_tx_with_tip(&sender, key, 0, 100, cap)));
+        let first = u64::from(run_bid.is_some());
+        let cursor = LaneCursor { state_nonce: 0, next_nonce: first, run_bid };
+        let tail = valid_pool_transaction_at(
+            signed_channel_tx_with_tip(&sender, key, first + 1, 100, 500),
+            now,
+        );
+        let other = valid_pool_transaction_at(
+            signed_channel_tx_with_tip(&signer(), key, 0, 100, 500),
+            now + std::time::Duration::from_secs(1),
+        );
+        let head = valid_pool_transaction_at(
+            signed_channel_tx_with_tip(&sender, key, first, head_tip, head_cap),
+            now + std::time::Duration::from_secs(2),
+        );
+        // A cheaper last nonce is evicted first, so the remaining prefix must
+        // be ranked afresh against the standalone transaction's tip of 100.
+        // A head tying the tail on one component alone still dates the lane:
+        // which component ranks it changes with the base fee.
+        let last = valid_pool_transaction_at(
+            signed_channel_tx(&sender, key, first + 2, 50),
+            now + std::time::Duration::from_secs(3),
+        );
+        let expected = [*last.hash(), if evict_lane { *tail.hash() } else { *other.hash() }];
+        pool.insert_validated_at(tail, cursor, |_| Ok(())).unwrap();
+        pool.insert_validated(other, 0).unwrap();
+        pool.insert_validated_at(head, cursor, |_| Ok(())).unwrap();
+        pool.insert_validated_at(last, cursor, |_| Ok(())).unwrap();
+
+        assert_eq!(evicted_hashes(&mut pool), expected);
+    }
+
+    #[test]
+    fn backed_head_matching_only_tip_and_fee_cap_dates_the_lane() {
+        let mut pool = capped_pool(2);
+        let sender = signer();
+        let key = U256::from(1);
+        let now = Instant::now();
+        let tail =
+            valid_pool_transaction_at(signed_channel_tx_with_tip(&sender, key, 1, 100, 500), now);
+        let other = valid_pool_transaction_at(
+            signed_channel_tx_with_tip(&signer(), key, 0, 100, 500),
+            now + std::time::Duration::from_secs(1),
+        );
+        let tail_hash = *tail.hash();
+        let other_hash = *other.hash();
+        // Once backed, the head also tips 100 per gas, but that tip is not
+        // limited by the fee cap, unlike the tail's priority fee. The builder
+        // still picks the earlier standalone before the head at that tip, so
+        // the lane dates from its head.
+        let head = valid_pool_transaction_at(
+            signed_coinbase_tip_tx(&sender, key, 0, 5_000_000, 0, 500),
+            now + std::time::Duration::from_secs(2),
+        );
+        let head_hash = *head.hash();
+        pool.insert_validated(tail, 0).unwrap();
+        pool.insert_validated(other, 0).unwrap();
+        pool.insert_validated(head, 0).unwrap();
+        pool.apply_balance_updates([(sender.address(), U256::MAX)]);
+
+        let built: Vec<_> = pool
+            .best_transactions(BaseOrdering::coinbase_tip(), 0, false)
+            .map(|transaction| *transaction.hash())
+            .collect();
+        assert_eq!(built, [other_hash, head_hash, tail_hash]);
+        assert_eq!(evicted_hashes(&mut pool), [tail_hash]);
+    }
+
+    #[rstest::rstest]
+    #[case::one_more_wei_of_fee_cap(100, 501, 0)]
+    #[case::higher_tip_capped_by_the_base_fee(200, 500, 450)]
+    fn a_late_head_tying_its_tail_on_the_ranking_component_dates_the_lane(
+        #[case] head_tip: u128,
+        #[case] head_cap: u128,
+        #[case] base_fee: u64,
+    ) {
+        let mut pool = capped_pool(2);
+        pool.set_base_fee(base_fee);
+        let now = Instant::now();
+        let lane_signer = signer();
+        let key = U256::from(1);
+
+        // The late head differs from its older tail and from the standalone
+        // on a bid component the builder does not rank by at this base fee,
+        // and ties them on the one it does. The builder breaks that tie by
+        // arrival, so it picks the earlier standalone before the head, and
+        // the lane's tail is its last pick.
+        let tail = valid_pool_transaction_at(
+            signed_channel_tx_with_tip(&lane_signer, key, 1, 100, 500),
+            now,
+        );
+        let tail_hash = *tail.hash();
+        let standalone = valid_pool_transaction_at(
+            signed_channel_tx_with_tip(&signer(), key, 0, 100, 500),
+            now + std::time::Duration::from_secs(1),
+        );
+        let standalone_hash = *standalone.hash();
+        let head = valid_pool_transaction_at(
+            signed_channel_tx_with_tip(&lane_signer, key, 0, head_tip, head_cap),
+            now + std::time::Duration::from_secs(2),
+        );
+        let head_hash = *head.hash();
+        pool.insert_validated(tail, 0).unwrap();
+        pool.insert_validated(standalone, 0).unwrap();
+        pool.insert_validated(head, 0).unwrap();
+
+        let built: Vec<_> = pool
+            .best_transactions(BaseOrdering::coinbase_tip(), base_fee, false)
+            .map(|transaction| *transaction.hash())
+            .collect();
+        assert_eq!(built, [standalone_hash, head_hash, tail_hash]);
+        assert_eq!(evicted_hashes(&mut pool), [tail_hash]);
+    }
+
+    #[test]
+    fn a_late_equal_bid_tail_never_outranks_an_earlier_standalone() {
+        let mut pool = TwoDNoncePool::new(PriceBumpConfig::default()).with_limits(SidecarLimits {
+            capacity: SubPoolLimit::new(2, usize::MAX),
+            ..SidecarLimits::unlimited()
+        });
+        let now = Instant::now();
+        let lane_signer = signer();
+
+        // The lane's cheap head, a standalone of equal bid, and the lane's
+        // tail of that same bid all arrive in that order. Dating the lane from
+        // the head would rank its tail senior to the standalone, which arrived
+        // before it; the tail is the newest equal-bid candidate and evicts.
+        let cheap_head =
+            valid_pool_transaction_at(signed_channel_tx(&lane_signer, U256::from(1), 0, 100), now);
+        let cheap_head_hash = *cheap_head.hash();
+        let standalone = valid_pool_transaction_at(
+            signed_channel_tx(&signer(), U256::from(1), 0, 100),
+            now + std::time::Duration::from_secs(1),
+        );
+        let standalone_hash = *standalone.hash();
+        let equal_bid_tail = valid_pool_transaction_at(
+            signed_channel_tx(&lane_signer, U256::from(1), 1, 100),
+            now + std::time::Duration::from_secs(2),
+        );
+        let equal_bid_tail_hash = *equal_bid_tail.hash();
+        pool.insert_validated(cheap_head, 0).unwrap();
+        pool.insert_validated(standalone, 0).unwrap();
+        pool.insert_validated(equal_bid_tail, 0).unwrap();
+
+        let evicted: Vec<_> =
+            pool.evict_over_capacity().iter().map(|transaction| *transaction.hash()).collect();
+
+        assert_eq!(evicted, vec![equal_bid_tail_hash]);
+        assert!(pool.contains(&standalone_hash), "an equal bid that arrived earlier survives");
+        assert!(pool.contains(&cheap_head_hash), "eviction never opens a gap");
+    }
+
+    #[test]
     fn full_sidecar_of_queued_spam_still_admits_a_cheaper_pending_head() {
         let mut pool = TwoDNoncePool::new(PriceBumpConfig::default()).with_limits(SidecarLimits {
             capacity: SubPoolLimit::new(2, usize::MAX),
@@ -4240,7 +4684,7 @@ mod tests {
         let cursor = LaneCursor { state_nonce: 0, next_nonce: 2, run_bid };
 
         let behind = valid_pool_transaction(signed_1559(&signer, 1, 1_000));
-        let error = pool.insert_validated_at(behind, cursor).unwrap_err();
+        let error = pool.insert_validated_at(behind, cursor, |_| Ok(())).unwrap_err();
         assert!(
             matches!(
                 error.kind,
@@ -4254,7 +4698,7 @@ mod tests {
 
         let head = valid_pool_transaction(signed_1559(&signer, 2, 1_000));
         let head_hash = *head.hash();
-        let outcome = pool.insert_validated_at(head, cursor).unwrap();
+        let outcome = pool.insert_validated_at(head, cursor, |_| Ok(())).unwrap();
         assert!(matches!(outcome.outcome.state, AddedTransactionState::Pending));
         assert_eq!(pool.lane_cursor(&lane), Some(cursor));
         assert_eq!(*pool.lanes_ahead_of_state(), HashMap::from_iter([(lane, 0)]));
@@ -4277,8 +4721,8 @@ mod tests {
         let [second, third] =
             [2, 3].map(|nonce| valid_pool_transaction(signed_1559(&signer, nonce, 1_000)));
         let (second_hash, third_hash) = (*second.hash(), *third.hash());
-        pool.insert_validated_at(second, ahead).unwrap();
-        pool.insert_validated_at(third, ahead).unwrap();
+        pool.insert_validated_at(second, ahead, |_| Ok(())).unwrap();
+        pool.insert_validated_at(third, ahead, |_| Ok(())).unwrap();
 
         // The run in front was mined up to the cursor: the lane no longer depends on it.
         pool.set_lane_cursor(lane, LaneCursor::at(2));
@@ -4334,5 +4778,70 @@ mod tests {
         pool.remove_transactions(&[hash]);
         assert!(pool.nonce_free_transaction(&replay_id).is_none());
         assert_eq!((pool.len(), pool.size()), (0, 0));
+    }
+
+    #[test]
+    fn a_validated_balance_takes_the_newest_retained_update_for_its_sender() {
+        let [sender, other] = [Address::repeat_byte(1), Address::repeat_byte(2)];
+        let validated = U256::from(100);
+        let mut usage = SidecarUsage::default();
+        // An update from before the validation started does not win.
+        usage.apply_balance_updates([(sender, U256::from(5))]);
+        let epoch = usage.balance_epoch;
+
+        // No batch since `epoch` names the sender: the validated balance stands.
+        usage.apply_balance_updates([(other, U256::ZERO)]);
+        assert_eq!(usage.balance_since(sender, validated, epoch).0, Some(validated));
+
+        // The newest update naming the sender wins, within a batch and across batches.
+        usage.apply_balance_updates([(sender, U256::from(7))]);
+        usage.apply_balance_updates([(sender, U256::from(8)), (sender, U256::from(9))]);
+        assert_eq!(usage.balance_since(sender, validated, epoch).0, Some(U256::from(9)));
+
+        // Exactly the retained window since `epoch` is still answered...
+        let mut usage = SidecarUsage::default();
+        let epoch = usage.balance_epoch;
+        usage.apply_balance_updates([(sender, U256::from(3))]);
+        for _ in 1..RECENT_BALANCE_BATCHES {
+            usage.apply_balance_updates([(other, U256::ZERO)]);
+        }
+        assert_eq!(usage.balance_since(sender, validated, epoch).0, Some(U256::from(3)));
+
+        // ...but once the batch naming the sender is dropped, the balance is unknown.
+        usage.apply_balance_updates([(other, U256::ZERO)]);
+        assert_eq!(usage.balance_since(sender, validated, epoch).0, None);
+
+        // Every validation epoch on either side of a prune gets the same answer
+        // as a full history would give, while the map stays capped.
+        let mut usage = SidecarUsage::default();
+        let mut history = Vec::new();
+        for batch in 0..4 * RECENT_BALANCE_BATCHES as u64 {
+            let epoch = usage.balance_epoch;
+            for validated_at in epoch.saturating_sub(RECENT_BALANCE_BATCHES as u64 + 1)..=epoch {
+                let expected = if epoch - validated_at > RECENT_BALANCE_BATCHES as u64 {
+                    None
+                } else {
+                    history
+                        .iter()
+                        .rev()
+                        .find(|(at, address, _)| *at > validated_at && *address == sender)
+                        .map_or(Some(validated), |(_, _, balance)| Some(*balance))
+                };
+                assert_eq!(usage.balance_since(sender, validated, validated_at).0, expected);
+            }
+            let fresh = Address::left_padding_from(&(batch + 3).to_be_bytes());
+            let updates = if batch % 3 == 0 {
+                vec![(sender, U256::from(batch)), (fresh, U256::ZERO)]
+            } else {
+                vec![(fresh, U256::ZERO)]
+            };
+            usage.apply_balance_updates(updates.iter().copied());
+            history.extend(
+                updates
+                    .into_iter()
+                    .map(|(address, balance)| (usage.balance_epoch, address, balance)),
+            );
+            assert!(usage.recent_balances.len() <= 2 * RECENT_BALANCE_BATCHES);
+        }
     }
 }

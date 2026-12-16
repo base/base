@@ -3,7 +3,6 @@
 use std::{sync::Arc, time::Instant};
 
 use alloy_eips::{BlockNumHash, NumHash, eip1898::BlockWithParent};
-use derive_more::Constructor;
 use reth_evm::{ConfigureEvm, execute::Executor};
 use reth_primitives_traits::{AlloyBlockHeader, BlockTy, NodePrimitives, RecoveredBlock};
 use reth_provider::{
@@ -23,7 +22,7 @@ use crate::{
 };
 
 /// Live trie collector for external proofs storage.
-#[derive(Debug, Constructor)]
+#[derive(Debug)]
 pub struct LiveTrieCollector<'tx, Evm, Provider, PreimageStore>
 where
     Evm: ConfigureEvm,
@@ -32,6 +31,21 @@ where
     evm_config: Evm,
     provider: Provider,
     storage: &'tx BaseProofsStorage<PreimageStore>,
+}
+
+impl<'tx, Evm, Provider, PreimageStore> LiveTrieCollector<'tx, Evm, Provider, PreimageStore>
+where
+    Evm: ConfigureEvm,
+    Provider: StateReader + DatabaseProviderFactory + StateProviderFactory,
+{
+    /// Creates a new [`LiveTrieCollector`].
+    pub const fn new(
+        evm_config: Evm,
+        provider: Provider,
+        storage: &'tx BaseProofsStorage<PreimageStore>,
+    ) -> Self {
+        Self { evm_config, provider, storage }
+    }
 }
 
 impl<'tx, Evm, Provider, Store> LiveTrieCollector<'tx, Evm, Provider, Store>

@@ -97,7 +97,7 @@ mod tests {
 
             let mem_kv = MemoryKeyValueStore::try_from(disk_kv).unwrap();
             for (k, v) in k_v {
-                assert_eq!(mem_kv.get(k.into()).unwrap(), v.clone());
+                assert_eq!(mem_kv.get(k.into()).unwrap(), v);
             }
         }
     }

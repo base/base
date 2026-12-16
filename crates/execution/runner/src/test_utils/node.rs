@@ -60,12 +60,13 @@ impl fmt::Debug for LocalNode {
 
 impl LocalNode {
     /// Launch a new local node with the provided extensions and chain spec, and
-    /// `rpc_gas_cap` as its `--rpc.gascap` and `engine_api_store` as its
-    /// `--debug.engine-api-store` when set.
+    /// `rpc_gas_cap` as its `--rpc.gascap`, `eth_proof_window` as its `--rpc.eth-proof-window`
+    /// and `engine_api_store` as its `--debug.engine-api-store` when set.
     pub async fn new(
         extensions: Vec<Box<dyn BaseNodeExtension>>,
         chain_spec: Arc<BaseChainSpec>,
         rpc_gas_cap: Option<u64>,
+        eth_proof_window: Option<u64>,
         engine_api_store: Option<PathBuf>,
     ) -> Result<Self> {
         let exec = Runtime::test();
@@ -91,6 +92,9 @@ impl LocalNode {
         rpc_args.ws_api = rpc_args.http_api.clone();
         if let Some(rpc_gas_cap) = rpc_gas_cap {
             rpc_args.rpc_gas_cap = rpc_gas_cap;
+        }
+        if let Some(eth_proof_window) = eth_proof_window {
+            rpc_args.rpc_eth_proof_window = eth_proof_window;
         }
 
         let base_node = BaseNode::new(RollupArgs::default());

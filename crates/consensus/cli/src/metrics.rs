@@ -96,7 +96,7 @@ impl CliMetrics {
                 (Self::P2P_PEER_REDIALING, p2p.peer_redial.unwrap_or(0).to_string()),
                 (Self::P2P_FLOOD_PUBLISH, p2p.gossip_flood_publish.to_string()),
                 (Self::P2P_DISCOVERY_INTERVAL, p2p.discovery_interval.to_string()),
-                (Self::P2P_ADVERTISE_IP, p2p.advertise_ip.unwrap_or(p2p.listen_ip).to_string()),
+                (Self::P2P_ADVERTISE_IP, p2p.advertised_ip().to_string()),
                 (
                     Self::P2P_ADVERTISE_TCP_PORT,
                     p2p.advertise_tcp_port.map_or_else(|| "auto".to_string(), |p| p.to_string())
@@ -306,8 +306,24 @@ fn seconds_until_next_upgrades(config: &RollupConfig, now: u64) -> Vec<(&'static
 mod tests {
     use alloy_chains::Chain;
     use base_common_genesis::{RuntimeUpgradeRegistry, UpgradeConfig};
+    use clap::Parser;
+    use metrics_exporter_prometheus::PrometheusBuilder;
 
     use super::*;
+
+    #[test]
+    fn wildcard_advertise_ip_reports_the_listen_ip() {
+        let args = P2PArgs::parse_from([
+            "test",
+            "--p2p.listen.ip",
+            "127.0.0.1",
+            "--p2p.advertise.ip",
+            "::",
+        ]);
+        let recorder = PrometheusBuilder::new().build_recorder();
+        metrics::with_local_recorder(&recorder, || CliMetrics::init_p2p(&args));
+        assert!(recorder.handle().render().contains(r#"base_node_advertise_ip="127.0.0.1""#));
+    }
 
     #[test]
     fn seconds_until_next_upgrades_returns_future_countdown() {

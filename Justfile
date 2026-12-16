@@ -66,10 +66,10 @@ setup:
     echo "Setup complete!"
 
 # Runs all ci checks
-ci: fix check::all test lychee zepter check::no-std check::no-std-proof
+ci: fix check::all test lychee zepter check::no-std check::no-std-proof check::nitro-precompile-features
 
 # Runs ci checks with tests scoped to crates affected by changes
-pr: fix check::format check::udeps check::clippy check::deny lychee zepter check::no-std check::no-std-proof test-affected
+pr: fix check::format check::udeps check::clippy check::deny lychee zepter check::no-std check::no-std-proof check::nitro-precompile-features test-affected
 
 # Performs lychee checks, installing the lychee command if necessary
 lychee:

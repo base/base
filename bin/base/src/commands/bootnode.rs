@@ -45,7 +45,7 @@ impl BootnodeCommand {
             let _upgrade_countdown_metrics = metrics_enabled
                 .then(|| CliMetrics::spawn_upgrade_countdown_recorder(rollup_config.clone()));
             let chain_id = rollup_config.l2_chain_id.id();
-            self.consensus.check_ports()?;
+            self.consensus.check_startup()?;
 
             let mut consensus_bootnode =
                 tokio::spawn(Self::run_consensus(self.consensus, chain_id));

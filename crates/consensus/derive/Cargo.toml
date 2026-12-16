@@ -3,6 +3,8 @@ name = "base-consensus-derive"
 description = "A no_std derivation pipeline implementation for Base"
 version.workspace = true
 edition.workspace = true
+# Compiled into the SP1 guest ELFs by SP1 rustc 1.96; see etc/just/succinct.just.
+rust-version = "1.96"
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true

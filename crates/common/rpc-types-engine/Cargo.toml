@@ -4,7 +4,8 @@ description = "Base RPC types for the `engine` namespace"
 
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+# Compiled into the SP1 guest ELFs by SP1 rustc 1.96; see etc/just/succinct.just.
+rust-version = "1.96"
 license.workspace = true
 homepage.workspace = true
 repository.workspace = true

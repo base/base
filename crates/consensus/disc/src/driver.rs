@@ -7,13 +7,17 @@ use base_consensus_peers::{
     BootNode, BootNodes, BootStore, BootStoreFile, EnrValidation, PeerUtils,
 };
 use derive_more::Debug;
-use discv5::{Config, Discv5, Enr, IpMode, enr::NodeId};
+use discv5::{Config, Discv5, Enr, IpMode};
+use enr::NodeId;
+use libp2p::{Multiaddr, multiaddr::Protocol};
 use tokio::{
     sync::mpsc::{Sender, channel, error::TrySendError},
     time::{Duration, sleep},
 };
 
-use crate::{Discv5Builder, Discv5Handler, HandlerRequest, LocalNode, Metrics};
+use crate::{
+    AdvertiseTcpPortError, Discv5Builder, Discv5Handler, HandlerRequest, LocalNode, Metrics,
+};
 
 /// Attempts to forward an ENR to the gossip service without spawning or parking on backpressure.
 fn try_forward_enr(enr_sender: &Sender<Enr>, enr: Enr) -> bool {
@@ -96,6 +100,24 @@ impl Discv5Driver {
         })
     }
 
+    /// Fills zero TCP ports without copying an arbitrary interface IP from `NewListenAddr`.
+    pub fn advertise_gossip_tcp_port(&self, addr: &Multiaddr) -> Result<(), AdvertiseTcpPortError> {
+        let enr = self.disc.local_enr();
+        for (key, advertised) in [("tcp", enr.tcp4()), ("tcp6", enr.tcp6())] {
+            if advertised == Some(0) {
+                let port = addr
+                    .iter()
+                    .find_map(|protocol| match protocol {
+                        Protocol::Tcp(port) => Some(port),
+                        _ => None,
+                    })
+                    .ok_or_else(|| AdvertiseTcpPortError::MissingTcpPort(addr.clone()))?;
+                self.disc.enr_insert(key, &port)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Whether an unverifiable ENR can be pinged without contacting a different IP.
     ///
     /// Uses the same address-family selection as [`Discv5::send_ping`].
@@ -141,8 +163,9 @@ impl Discv5Driver {
 
         for bn in bootnodes.0.into_iter().chain(BootNodes::from_chain_id(chain_id).0) {
             let res = match bn {
-                BootNode::Enr(enr) => Ok(enr.clone()),
-                BootNode::Enode(enode) => disc.request_enr(enode.clone()).await,
+                BootNode::Enr(enr) => Ok(enr),
+                // libp2p and discv5 use different multiaddr versions but share the wire format.
+                BootNode::Enode(enode) => disc.request_enr(enode.to_vec()).await,
             };
 
             let Ok(enr) = res else {
@@ -247,8 +270,8 @@ impl Discv5Driver {
                                     }
                                 }
                                 HandlerRequest::LocalEnr(tx) => {
-                                    let enr = self.disc.local_enr().clone();
-                                    if let Err(e) = tx.send(enr.clone()) {
+                                    let enr = self.disc.local_enr();
+                                    if let Err(e) = tx.send(enr) {
                                         warn!(target: "discovery", error = ?e, "Failed to send local enr");
                                     }
                                 }
@@ -404,11 +427,9 @@ mod tests {
     };
 
     use base_common_chains::ChainConfig;
-    use discv5::{
-        ConfigBuilder,
-        enr::{CombinedKey, CombinedPublicKey},
-        handler::NodeContact,
-    };
+    use base_consensus_peers::{NodeRecord, PeerId};
+    use discv5::{ConfigBuilder, NodeContact};
+    use enr::{CombinedKey, CombinedPublicKey, EnrPublicKey};
     use tempfile::tempdir;
     use tokio::{net::UdpSocket, sync::mpsc};
 
@@ -444,6 +465,28 @@ mod tests {
         drop(rx);
 
         assert!(!try_forward_enr(&tx, test_enr()));
+    }
+
+    #[test]
+    fn gossip_fills_only_zero_tcp_ports_in_both_families() {
+        let key = CombinedKey::generate_secp256k1();
+        let enr = Enr::builder().tcp4(0).tcp6(0).udp6(9223).build(&key).unwrap();
+        let config = ConfigBuilder::new(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)).into()).build();
+        let disc = Discv5::new(enr, key, config).unwrap();
+        let driver =
+            Discv5Driver::new(disc, Duration::from_secs(5), 10, None, BootNodes::default())
+                .unwrap();
+        let addr = Multiaddr::from(Ipv4Addr::LOCALHOST);
+        assert!(matches!(
+            driver.advertise_gossip_tcp_port(&addr),
+            Err(AdvertiseTcpPortError::MissingTcpPort(_))
+        ));
+        driver.advertise_gossip_tcp_port(&addr.with(Protocol::Tcp(12345))).unwrap();
+        let enr = driver.disc.local_enr();
+        assert_eq!((enr.tcp4(), enr.tcp6()), (Some(12345), Some(12345)));
+        assert_eq!((enr.ip4(), enr.ip6(), enr.udp4(), enr.udp6()), (None, None, None, Some(9223)));
+        driver.advertise_gossip_tcp_port(&"/ip6/::1/tcp/54321".parse().unwrap()).unwrap();
+        assert_eq!(driver.disc.local_enr(), enr);
     }
 
     #[tokio::test]
@@ -511,8 +554,8 @@ mod tests {
                     Some(enr.public_key())
                 }
                 BootNode::Enode(_) => {
-                    let node_contact =
-                        NodeContact::try_from_multiaddr(node.to_multiaddr().unwrap()).unwrap();
+                    let addr = node.to_multiaddr().unwrap().to_vec().try_into().unwrap();
+                    let node_contact = NodeContact::try_from_multiaddr(addr).unwrap();
                     Some(node_contact.public_key())
                 }
             })
@@ -551,8 +594,8 @@ mod tests {
                     Some(enr.public_key())
                 }
                 BootNode::Enode(_) => {
-                    let node_contact =
-                        NodeContact::try_from_multiaddr(node.to_multiaddr().unwrap()).unwrap();
+                    let addr = node.to_multiaddr().unwrap().to_vec().try_into().unwrap();
+                    let node_contact = NodeContact::try_from_multiaddr(addr).unwrap();
                     Some(node_contact.public_key())
                 }
             })
@@ -702,6 +745,37 @@ mod tests {
 
     /// Chain ID with no hardcoded bootnodes, so the test never leaves localhost.
     const TEST_CHAIN_ID: u64 = 7_777_777;
+
+    #[tokio::test]
+    async fn bootstraps_signed_enr_from_unsigned_enode() {
+        let dir = tempdir().unwrap();
+        let port = free_udp_port();
+        let bootnode = start_driver(port, port, BootNodes::default(), dir.path().join("boot.json"));
+        let expected = tokio::time::timeout(Duration::from_secs(5), bootnode.local_enr())
+            .await
+            .unwrap()
+            .unwrap();
+        let enode = BootNode::from_unsigned(NodeRecord {
+            address: Ipv4Addr::LOCALHOST.into(),
+            udp_port: port,
+            tcp_port: 30303,
+            id: PeerId::from_slice(&expected.public_key().encode_uncompressed()),
+        })
+        .unwrap();
+
+        let peer_port = free_udp_port();
+        let peer = start_driver(
+            peer_port,
+            peer_port,
+            BootNodes(vec![enode]),
+            dir.path().join("peer.json"),
+        );
+        let table = tokio::time::timeout(Duration::from_secs(10), peer.table_enrs())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(table.contains(&expected));
+    }
 
     #[tokio::test]
     async fn admits_peer_whose_packets_leave_from_a_translated_port() {

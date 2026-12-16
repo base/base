@@ -19,6 +19,9 @@ pub use rpc::{
     PeerScores, PeerStats, ReqRespScores, TopicScores,
 };
 
+mod admission;
+pub use admission::GateBehaviour;
+
 mod behaviour;
 pub use behaviour::{Behaviour, BehaviourError};
 
@@ -38,7 +41,13 @@ mod gate;
 pub use gate::ConnectionGate;
 
 mod gater;
-pub use gater::{ConnectionGater, DialInfo, DnsResolutionFailure, GaterConfig};
+pub use gater::{ConnectionGater, DialInfo, GaterConfig};
+
+mod socket;
+pub use socket::{GatedSocket, SocketGate};
+
+mod transport;
+pub use transport::GatedTcp;
 
 mod builder;
 pub use builder::GossipDriverBuilder;

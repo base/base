@@ -4,8 +4,24 @@
 
 GossipSub-based P2P networking for Base consensus. `GossipDriver` manages a libp2p swarm
 that subscribes to unsafe block topics and propagates validated payloads. `BlockHandler`
-validates incoming blocks against the rollup config, `ConnectionGater` enforces IP-based rate
-limits and peer bans, and Prometheus metrics are recorded via `Metrics`.
+validates incoming blocks against the rollup config, `ConnectionGater` limits redials, and
+`GateBehaviour` enforces administrative blocks before connection limits.
+
+Admin peer blocks disconnect the peer and reject known peer IDs before dialing. For inbound
+connections and dials without a peer ID, the swarm checks the authenticated identity before
+admitting the connection. Blocking a configured trusted peer pauses gossipsub's explicit-peer
+retries until unblock. Unblocking other peers never grants trust.
+
+Address and subnet blocks reject inbound connections before they consume pending slots and
+interrupt matching TCP connections and handshakes. The transport
+checks each resolved IP before dialing, including trusted peer retries, and checks the actual
+remote socket before Noise negotiation in both directions. IPv4-mapped `IPv6` addresses and
+networks use their `IPv4` equivalents, and subnet rules ignore host bits.
+
+A blocked direct address or entirely blocked DNS dial counts as one `blocked_outbound`
+and one `dial_peer_error`, without spending the redial budget or incrementing `dial_peer`.
+The last blocked candidate supplies the reason. If any candidate fails for a non-policy
+reason and none succeeds, the dial counts as an ordinary outgoing failure.
 
 Base does not advertise or implement the legacy op-node `payload_by_number` request-response
 protocol. This does not affect execution-layer synchronization or HTTP follow-mode payload fetching.

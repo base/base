@@ -286,7 +286,7 @@ impl LocalBenchmarkArgs {
             .unwrap_or_default();
         let result = self.run_one(test_config, false).await?;
         if let Some(error) = result.error {
-            eyre::bail!(error)
+            eyre::bail!(error);
         }
         Ok(())
     }
@@ -422,7 +422,7 @@ impl LocalBenchmarkArgs {
                 transaction_payload: workload.transaction_payload.clone(),
                 output_dir: output_dir_name.clone(),
                 success,
-                error: error.clone(),
+                error,
             });
             visualizer_runs.push(VisualizerRun {
                 id: format!("fresh-devnet-{}-{}", workload.workload, Utc::now().timestamp_millis()),
@@ -576,7 +576,7 @@ impl LocalBenchmarkArgs {
             eyre::bail!("failed to parse deployed {deployment_name} address from line: {line}");
         }
 
-        eyre::bail!("missing {deployment_name} address in devnet swap harness deployment")
+        eyre::bail!("missing {deployment_name} address in devnet swap harness deployment");
     }
 
     fn apply_devnet_swap_harness(
@@ -1037,10 +1037,10 @@ impl SnapshotBenchmarkArgs {
                 return Err(error.into());
             }
             if result.load_test.throughput.total_confirmed == 0 {
-                eyre::bail!("benchmark completed without confirmed transactions")
+                eyre::bail!("benchmark completed without confirmed transactions");
             }
             if result.load_test.gas.total_gas == 0 {
-                eyre::bail!("benchmark completed without measured gas")
+                eyre::bail!("benchmark completed without measured gas");
             }
             if let Some(expected_blocks) =
                 result.load_test.config.as_ref().and_then(|config| config.measurement_blocks)
@@ -1414,7 +1414,7 @@ impl SnapshotBenchmarkArgs {
         eyre::bail!(
             "unsupported block_time {:?}; expected 2s or 200ms for snapshot benchmarks",
             block_time
-        )
+        );
     }
 
     fn output_directory_name(path: &Path) -> String {

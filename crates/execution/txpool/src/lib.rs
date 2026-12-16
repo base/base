@@ -56,12 +56,12 @@ mod predicate_index;
 #[cfg(test)]
 pub use predicate_index::test_utils;
 pub use predicate_index::{
-    DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD, ParkedPredicateIndex, StateChangeEffects,
-    ValidityPredicateEvaluation, ValidityPredicateKey,
+    DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD, MAX_ORDERED_BUCKET_MASKS, ParkedPredicateIndex,
+    StateChangeEffects, ValidityPredicateEvaluation, ValidityPredicateKey,
 };
 
 mod dormancy;
-pub use dormancy::{BuildParks, DormancyBuild, ValidityDormancyMode};
+pub use dormancy::{BuildParks, DormancyBuild};
 
 mod block_expiry;
 pub use block_expiry::BlockExpiryIndex;
@@ -80,9 +80,8 @@ pub use ordering::{
 
 mod parking;
 pub use parking::{
-    BestTransactionLane, BestTransactionLaneState, BestTransactionsHold, DormancyWake,
-    HOLD_INTERRUPT_INTERVAL, ParkableBestTransactions, ParkableTransactionPool,
-    ParkedBestTransactions, WokenLane,
+    BestTransactionLane, BestTransactionLaneState, DormancyWake, ParkableBestTransactions,
+    ParkableTransactionPool, ParkedBestTransactions, WokenLane,
 };
 
 mod pool;
@@ -99,7 +98,8 @@ pub use pool_error_label::PoolRejectionLabel;
 mod builder;
 pub use builder::{
     BuilderApiImpl, BuilderApiMetrics, BuilderApiServer, InsertMetering,
-    MAX_VALIDATED_INSERT_BATCH, is_already_imported_rejection,
+    MAX_VALIDATED_INSERT_BATCH, REJECTED_INSERT_CAPACITY, REJECTED_INSERT_TTL,
+    is_already_imported_rejection,
 };
 
 mod wire;

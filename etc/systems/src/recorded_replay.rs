@@ -167,7 +167,9 @@ impl RecordedReplay {
                         BaseExecutionPayload::V4(payload) => {
                             engine.new_payload_v4(payload, parent_beacon_block_root).await
                         }
-                        _ => eyre::bail!("{file} holds a pre-Ecotone payload"),
+                        _ => {
+                            eyre::bail!("{file} holds a pre-Ecotone payload");
+                        }
                     }
                 }
             }

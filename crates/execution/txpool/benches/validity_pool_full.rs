@@ -57,9 +57,13 @@ use reth_provider::test_utils::ExtendedAccount;
 use reth_transaction_pool::{
     PoolTransaction, TransactionOrigin, TransactionPool, error::PoolErrorKind,
 };
-use support::{BenchPool, Client, build_pool, funded_signer, validity};
+use support::{
+    funded_signer,
+    pool::{BenchPool, Client, build_pool},
+    validity,
+};
 
-/// Validity transactions resting in the pool: a full production validity pool.
+/// Validity transactions in the pool: a full production validity pool.
 const RESIDENTS: usize = 40_000;
 /// Queued subpool limit of the bench pool; nothing is queued here.
 const QUEUED_LIMIT: usize = 1_000;

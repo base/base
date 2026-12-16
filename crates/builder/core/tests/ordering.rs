@@ -336,10 +336,9 @@ async fn predicate_eval_hard_cutoff_defers_without_evaluating() -> eyre::Result<
     Ok(())
 }
 
-/// A resting transaction whose predicate is unsatisfied is still included in the block whose
-/// execution first satisfies it.
+/// A gated transaction is included in the first block whose execution satisfies its predicate.
 #[tokio::test]
-async fn resting_transaction_is_included_once_its_blocking_state_changes() -> eyre::Result<()> {
+async fn gated_transaction_is_included_once_its_blocking_state_changes() -> eyre::Result<()> {
     let instance = LocalInstanceBuilder::new(BuilderConfig::for_tests())
         .install_ext::<BuilderApiExtension>(
             BuilderApiExtensionConfig::new(DEFAULT_MAX_VALIDITY_PREDICATES).with_noop_metering(),
@@ -350,21 +349,21 @@ async fn resting_transaction_is_included_once_its_blocking_state_changes() -> ey
     let accounts = driver.fund_accounts(2, ONE_ETH).await?;
     let watched = Address::random();
 
-    let resting = driver
+    let gated = driver
         .create_transaction()
         .with_signer(&accounts[0])
         .with_to(Address::random())
         .with_max_priority_fee_per_gas(100)
         .build()
         .await;
-    let resting_hash = resting.tx_hash();
+    let gated_hash = gated.tx_hash();
     driver
         .provider()
         .raw_request::<_, ()>(
             "base_insertValidatedTransaction".into(),
             (ValidatedTransaction {
                 sender: accounts[0].address(),
-                raw: resting.encoded_2718().into(),
+                raw: gated.encoded_2718().into(),
                 metering: None,
                 extensions: TransactionValidity {
                     validity: vec![ValidityPredicate::Balance {
@@ -379,7 +378,7 @@ async fn resting_transaction_is_included_once_its_blocking_state_changes() -> ey
         .await?;
 
     let unsatisfied = driver.build_new_block().await?;
-    assert!(!unsatisfied.transactions.hashes().any(|hash| hash == resting_hash));
+    assert!(!unsatisfied.transactions.hashes().any(|hash| hash == gated_hash));
 
     let trigger_hash = *driver
         .create_transaction()
@@ -392,7 +391,7 @@ async fn resting_transaction_is_included_once_its_blocking_state_changes() -> ey
         .tx_hash();
 
     let block = driver.build_new_block().await?;
-    let tracked = [trigger_hash, resting_hash];
+    let tracked = [trigger_hash, gated_hash];
     let actual = block
         .transactions
         .into_transactions()
