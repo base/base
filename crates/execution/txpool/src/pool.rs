@@ -19,6 +19,7 @@ use parking_lot::{Mutex, RwLock, RwLockWriteGuard};
 use reth_eth_wire_types::HandleMempoolData;
 use reth_execution_types::ChangedAccount;
 use reth_primitives_traits::Recovered;
+use reth_storage_api::StateProviderFactory;
 use reth_transaction_pool::{
     AddedTransactionOutcome, AllPoolTransactions, AllTransactionsEvents, BestTransactions,
     BestTransactionsAttributes, BlobStore, BlobStoreError, BlockInfo, FullTransactionEvent,
@@ -35,7 +36,7 @@ use tokio::{
     spawn,
     sync::mpsc::{self, error::TrySendError},
 };
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::{
     Admission, BasePooledTx, BaseTransactionValidator, BestTransactionsHold, DormancyBuild,
@@ -405,12 +406,7 @@ where
             diff.push_exact_keys(&mut exact);
             diff.push_nonce_advances(&mut advances);
         }
-        for store in self.lane_stores() {
-            store.pool.write().apply_balance_updates(
-                diffs.iter().filter_map(|diff| Some((diff.address, diff.balance?))),
-            );
-        }
-        let unaffordable = self.validity.pool.read().unaffordable_transactions(
+        let unaffordable = self.apply_lane_balances(
             diffs.iter().filter_map(|diff| Some((diff.address, diff.balance?))),
         );
         let (behind, lane_moves) = self.resolve_nonce_advances(&advances);
@@ -476,6 +472,19 @@ where
         removed
     }
 
+    /// Records `balances` in every lane store and returns the validity
+    /// transactions whose sender can no longer pay for them. Callers hold
+    /// `protocol_admission_lock`.
+    fn apply_lane_balances(
+        &self,
+        balances: impl Iterator<Item = (Address, U256)> + Clone,
+    ) -> Vec<TxHash> {
+        for store in self.lane_stores() {
+            store.pool.write().apply_balance_updates(balances.clone());
+        }
+        self.validity.pool.read().unaffordable_transactions(balances)
+    }
+
     /// Clears every guarded transaction, attributing the flush to `cause` for
     /// metrics. Used for the two fail-safe bulk paths (reorg and feed gap).
     pub fn invalidate_all_tracked_transactions(
@@ -485,6 +494,10 @@ where
         // Keep classification-generation changes atomic with protocol admission.
         let _admission_guard = self.protocol_admission_lock.lock();
         self.validator().validator().clear_limit_classes();
+        // The skipped updates may have changed balances.
+        for store in self.lane_stores() {
+            store.pool.write().forget_balances();
+        }
         let dropped = self.guard.write().invalidate_all();
         let removed = self.remove_from_stores(dropped, RemoveMode::Exact);
         GuardMetrics::record_bulk_invalidations(removed.len(), cause);
@@ -1409,6 +1422,14 @@ where
                 let lane_id = Self::lane_id_of(&validated.transaction);
                 let validity_predicates = validated.transaction.validity_conditions().len();
                 let sender = validated.sender();
+                // A balance update during validation is invisible to the state-diff
+                // affordability scan, so an ordinary validity transaction is
+                // rechecked against the newest balance this store recorded.
+                let validity_cost = validated
+                    .transaction
+                    .as_base_tx()
+                    .is_none()
+                    .then(|| *validated.transaction.cost());
                 // Keep the lock order consistent everywhere: pool before listeners.
                 let mut pool = lane_store.pool.write();
                 // Stamp under the store lock, as reth does: a build reads bridged
@@ -1416,7 +1437,27 @@ where
                 // excludes later insertions if stamping and insertion are atomic.
                 validated.timestamp = Instant::now();
                 let mut listeners = lane_store.listeners.write();
-                let mut outcome = match pool.insert_validated_at(validated, cursor) {
+                // Classification changes are serialized by the admission lock.
+                // A stale classification still follows the existing rollback and
+                // listener path and takes precedence over the balance check.
+                let current = generation.is_none_or(|generation| {
+                    generation == self.validator().validator().limit_class_generation()
+                });
+                // Replacing a dormant root drops its wake registration, which
+                // rolling back the lane contents alone cannot restore.
+                let mut outcome = match pool.insert_validated_at(validated, cursor, |pool| {
+                    if current
+                        && validity_cost.is_some_and(|cost| {
+                            !pool.balance_covers(sender, cost, balance, balance_epoch)
+                        })
+                    {
+                        return Err(PoolError::other(
+                            hash,
+                            "sender balance may have changed during validation",
+                        ));
+                    }
+                    Ok(())
+                }) {
                     Ok(outcome) => outcome,
                     Err(PoolError {
                         hash,
@@ -1439,9 +1480,6 @@ where
                     guard.release(transaction.hash());
                 }
                 listeners.on_discarded(&outcome.anchor.discarded);
-                let current = generation.is_none_or(|generation| {
-                    generation == self.validator().validator().limit_class_generation()
-                });
                 let replaced_hash = outcome
                     .replaced
                     .as_ref()
@@ -2558,9 +2596,49 @@ where
     }
 }
 
+impl<Client, S, Evm, T, O> BaseTransactionPool<Client, S, Evm, T, O>
+where
+    Client: StateProviderFactory + 'static,
+    Evm: 'static,
+    BaseTransactionValidator<Client, T, Evm>: TransactionValidator<Transaction = T>,
+    T: BasePooledTx + reth_transaction_pool::EthPoolTransaction + 'static,
+    O: reth_transaction_pool::TransactionOrdering<Transaction = T> + Clone,
+    S: BlobStore + Clone,
+{
+    /// Applies the latest-state balances of `addresses` to the lane stores and
+    /// returns the validity transactions they no longer cover. Reorg and drift
+    /// reload balances are loaded at an older block than one the state-diff
+    /// listener may already have applied, so they are re-read here. If the read
+    /// fails, validations in flight are distrusted and the given `accounts`
+    /// balances still remove the validity transactions they no longer cover.
+    fn apply_latest_lane_balances(
+        &self,
+        accounts: impl Iterator<Item = (Address, U256)> + Clone,
+    ) -> Vec<TxHash> {
+        let balances = self.validator().validator().client().latest().and_then(|state| {
+            accounts
+                .clone()
+                .map(|(address, _)| {
+                    Ok((address, state.account_balance(&address)?.unwrap_or_default()))
+                })
+                .collect::<Result<Vec<_>, _>>()
+        });
+        match balances {
+            Ok(balances) => self.apply_lane_balances(balances.into_iter()),
+            Err(error) => {
+                warn!(error = %error, "failed to read latest balances, distrusting in-flight validations");
+                for store in self.lane_stores() {
+                    store.pool.write().forget_balances();
+                }
+                self.validity.pool.read().unaffordable_transactions(accounts)
+            }
+        }
+    }
+}
+
 impl<Client, S, Evm, T, O> TransactionPoolExt for BaseTransactionPool<Client, S, Evm, T, O>
 where
-    Client: 'static,
+    Client: StateProviderFactory + 'static,
     Evm: 'static,
     BaseTransactionValidator<Client, T, Evm>: TransactionValidator<Transaction = T>,
     T: BasePooledTx + reth_transaction_pool::EthPoolTransaction + 'static,
@@ -2616,6 +2694,19 @@ where
                     Self::lane_id_of(&transaction.transaction)
                         .map(|lane_id| (lane_id, Some(transaction.nonce().saturating_add(1))))
                 }));
+            }
+            // A reorg skips the state-diff listener, so its balances reach the
+            // lane stores only here, before any admission can use the old ones.
+            // Mined transactions are pruned above and stay out of the removal.
+            if reorg {
+                let mut unaffordable = self.apply_latest_lane_balances(
+                    update
+                        .changed_accounts
+                        .iter()
+                        .map(|account| (account.address, account.balance)),
+                );
+                unaffordable.retain(|hash| !mined_transactions.contains(hash));
+                self.remove_from_stores(unaffordable, RemoveMode::Exact);
             }
             // Channel lanes follow only the sidecar, which is pruned already, so
             // re-anchor them before releasing the lock: a concurrent admission
@@ -2698,12 +2789,7 @@ where
         // dropped reservation cannot be recreated from an older validation
         // snapshot after reth publishes the transaction.
         let _admission_guard = self.protocol_admission_lock.lock();
-        for store in self.lane_stores() {
-            store.pool.write().apply_balance_updates(
-                accounts.iter().map(|account| (account.address, account.balance)),
-            );
-        }
-        let mut dropped = self.validity.pool.read().unaffordable_transactions(
+        let mut dropped = self.apply_latest_lane_balances(
             accounts.iter().map(|account| (account.address, account.balance)),
         );
         let base_fee = self.protocol_pool.block_info().pending_basefee;
@@ -3039,6 +3125,7 @@ mod tests {
         InMemorySize, SealedBlock, transaction::error::InvalidTransactionError,
     };
     use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
+    use reth_storage_api::AccountReader;
     use reth_tasks::Runtime;
     use reth_transaction_pool::{
         BatchTxProcessor, BatchTxRequest, CanonicalStateUpdate, PoolConfig, PoolUpdateKind,
@@ -3055,7 +3142,7 @@ mod tests {
         BaseL1BlockInfo, BaseOrdering, BasePooledTransaction, BuilderApiImpl, BuilderApiServer,
         DEFAULT_MAX_VALIDITY_PREDICATES, LimitClass, NoExtensions, TransactionValidity,
         ValidatedTransaction, ValidityOperator, ValidityPredicate, WatchSet,
-        is_already_imported_rejection,
+        is_already_imported_rejection, two_d_nonce_pool::RECENT_BALANCE_BATCHES,
     };
 
     fn test_chain_id() -> u64 {
@@ -5621,7 +5708,13 @@ mod tests {
         BasePooledTransaction::from_pooled(Recovered::new_unchecked(pooled, signer.address()))
     }
 
+    /// Sets `address`'s balance in the provider, then passes it on the way a
+    /// drift reload does, so the pool reads the same balance back.
     fn set_balance(pool: &IntegrationPool, address: Address, balance: U256) {
+        let client = pool.validator().validator().client();
+        let nonce =
+            client.basic_account(&address).ok().flatten().map_or(0, |account| account.nonce);
+        client.add_account(address, ExtendedAccount::new(nonce, balance));
         pool.update_accounts(vec![ChangedAccount { address, nonce: 0, balance }]);
     }
 
@@ -5902,6 +5995,21 @@ mod tests {
             ..AccountStateDiff::new(attacker.address())
         }]);
         assert_eq!(best_hashes(&pool)[0], hash, "a canonical balance restore re-backs the tip");
+    }
+
+    #[tokio::test]
+    async fn sidecar_coinbase_tip_backing_survives_a_failed_balance_read() {
+        let (pool, client) = build_integration_pool();
+        let sender = signer();
+        let (_, balance) = setup_tip_race(&pool, &client, &sender).await;
+        let transaction = tipping_channel_base_tx(&sender, None, 0, balance - tipping_fees());
+        let hash = *transaction.hash();
+        pool.add_transaction(TransactionOrigin::External, transaction).await.unwrap();
+
+        client.set_snap_state_reads_fail(true);
+        pool.update_accounts(vec![account_at(Address::repeat_byte(0x42), 0)]);
+
+        assert_eq!(best_hashes(&pool)[0], hash, "the tip stays backed by the recorded balance");
     }
 
     /// Validates `transaction`, applies `balance` for its sender as a newer
@@ -7519,6 +7627,392 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_validity_admission_rejects_a_sender_drained_during_validation() {
+        let (pool, client) = build_integration_pool();
+        let pool = pool.with_validity_pool_limits(ValidityPoolLimits::inherit().with_max_txs(1));
+        let resident = add(&pool, validity_1559(&funded_signer(&client), 0, 1_000)).await;
+        let drained = funded_signer(&client);
+        // Outbids the resident, so admitting it would evict the resident from the full store.
+        let transaction = validity_1559(&drained, 0, 2_000);
+        let hash = *transaction.hash();
+        let cost = *transaction.cost();
+        let balance_epoch = pool.validity.pool.read().balance_epoch();
+        let validated =
+            pool.validator().validate_transaction(TransactionOrigin::External, transaction).await;
+
+        pool.apply_state_diff(&[AccountStateDiff {
+            address: drained.address(),
+            balance: Some(cost - U256::from(1)),
+            ..Default::default()
+        }]);
+        let error = pool
+            .add_validated_lane_transaction(
+                PoolStore::Validity,
+                validated,
+                TransactionOrigin::External,
+                balance_epoch,
+            )
+            .expect_err("the drained sender can no longer pay");
+
+        assert!(error.to_string().contains("sender balance may have changed during validation"));
+        assert_gone(&pool, hash);
+        assert_store(&pool, resident, PoolStore::Validity);
+    }
+
+    #[tokio::test]
+    async fn a_validity_admission_ignores_balance_updates_for_other_accounts() {
+        let (pool, client) = build_integration_pool();
+        let sender = funded_signer(&client);
+        let transaction = validity_1559(&sender, 0, 1_000);
+        let hash = *transaction.hash();
+        let balance_epoch = pool.validity.pool.read().balance_epoch();
+        let validated =
+            pool.validator().validate_transaction(TransactionOrigin::External, transaction).await;
+
+        set_balance(&pool, Address::repeat_byte(0x42), U256::ZERO);
+        pool.add_validated_lane_transaction(
+            PoolStore::Validity,
+            validated,
+            TransactionOrigin::External,
+            balance_epoch,
+        )
+        .expect("the sender's balance did not change");
+
+        assert_store(&pool, hash, PoolStore::Validity);
+    }
+
+    #[tokio::test]
+    async fn a_validity_admission_spanning_more_than_the_retained_balance_batches_is_rejected() {
+        let (pool, client) = build_integration_pool();
+        let admit_after = |batches: usize| {
+            let pool = &pool;
+            let transaction = validity_1559(&funded_signer(&client), 0, 1_000);
+            async move {
+                let hash = *transaction.hash();
+                let balance_epoch = pool.validity.pool.read().balance_epoch();
+                let validated = pool
+                    .validator()
+                    .validate_transaction(TransactionOrigin::External, transaction)
+                    .await;
+                for _ in 0..batches {
+                    set_balance(pool, Address::repeat_byte(0x42), U256::ZERO);
+                }
+                let result = pool.add_validated_lane_transaction(
+                    PoolStore::Validity,
+                    validated,
+                    TransactionOrigin::External,
+                    balance_epoch,
+                );
+                (hash, result)
+            }
+        };
+
+        let (kept, result) = admit_after(RECENT_BALANCE_BATCHES).await;
+        result.expect("every batch since validation is still retained");
+        assert_store(&pool, kept, PoolStore::Validity);
+
+        let (rejected, result) = admit_after(RECENT_BALANCE_BATCHES + 1).await;
+        result.expect_err("the sender's balance is unknown once a batch ages out");
+        assert_gone(&pool, rejected);
+    }
+
+    #[rstest::rstest]
+    #[case::first_transaction(false)]
+    #[case::pooled_sender(true)]
+    #[tokio::test]
+    async fn a_validity_admission_spanning_a_feed_gap_is_rejected(#[case] pooled: bool) {
+        let (pool, client) = build_integration_pool();
+        let sender = funded_signer(&client);
+        if pooled {
+            add(&pool, validity_1559(&sender, 0, 1_000)).await;
+        }
+        let transaction = validity_1559(&sender, u64::from(pooled), 1_000);
+        let hash = *transaction.hash();
+        let balance_epoch = pool.validity.pool.read().balance_epoch();
+        let validated =
+            pool.validator().validate_transaction(TransactionOrigin::External, transaction).await;
+
+        pool.invalidate_all_tracked_transactions(InvalidationCause::FeedGap);
+        pool.add_validated_lane_transaction(
+            PoolStore::Validity,
+            validated,
+            TransactionOrigin::External,
+            balance_epoch,
+        )
+        .expect_err("balance updates may have been missed during validation");
+
+        assert_gone(&pool, hash);
+    }
+
+    #[tokio::test]
+    async fn a_validity_admission_keeps_a_sender_still_affordable_after_a_balance_drop() {
+        let (pool, client) = build_integration_pool();
+        let sender = funded_signer(&client);
+        let pooled = add(&pool, validity_1559(&sender, 0, 1_000)).await;
+        let transaction = validity_1559(&sender, 1, 1_000);
+        let hash = *transaction.hash();
+        let cost = *transaction.cost();
+        let balance_epoch = pool.validity.pool.read().balance_epoch();
+        let validated =
+            pool.validator().validate_transaction(TransactionOrigin::External, transaction).await;
+
+        pool.apply_state_diff(&[AccountStateDiff {
+            address: sender.address(),
+            balance: Some(cost),
+            ..Default::default()
+        }]);
+        pool.add_validated_lane_transaction(
+            PoolStore::Validity,
+            validated,
+            TransactionOrigin::External,
+            balance_epoch,
+        )
+        .expect("the recorded balance still covers the cost");
+
+        assert_store(&pool, pooled, PoolStore::Validity);
+        assert_store(&pool, hash, PoolStore::Validity);
+    }
+
+    #[tokio::test]
+    async fn a_rejected_validity_replacement_restores_the_incumbent() {
+        let (pool, client) = build_integration_pool();
+        let sender = funded_signer(&client);
+        let incumbent = add(&pool, validity_1559(&sender, 0, 1_000)).await;
+        let incumbent_cost = *pool.get(&incumbent).unwrap().transaction.cost();
+        let replacement = validity_1559(&sender, 0, 2_000);
+        let hash = *replacement.hash();
+        let balance_epoch = pool.validity.pool.read().balance_epoch();
+        let validated =
+            pool.validator().validate_transaction(TransactionOrigin::External, replacement).await;
+
+        // Still covers the incumbent, but not its fee bump.
+        set_balance(&pool, sender.address(), incumbent_cost);
+        pool.add_validated_lane_transaction(
+            PoolStore::Validity,
+            validated,
+            TransactionOrigin::External,
+            balance_epoch,
+        )
+        .expect_err("the sender can no longer pay for the replacement");
+
+        assert_gone(&pool, hash);
+        assert_store(&pool, incumbent, PoolStore::Validity);
+        assert!(is_pending(&pool, incumbent));
+    }
+
+    #[tokio::test]
+    async fn a_reorg_balance_drop_removes_unaffordable_validity_transactions() {
+        let (pool, client) = build_integration_pool();
+        let drained = funded_signer(&client);
+        let refunded = funded_signer(&client);
+        let unaffordable = add(&pool, validity_1559(&drained, 0, 1_000)).await;
+        let affordable = add(&pool, validity_1559(&refunded, 0, 1_000)).await;
+        let cost = *pool.get(&unaffordable).unwrap().transaction.cost();
+        client.add_account(drained.address(), ExtendedAccount::new(0, cost - U256::from(1)));
+        client.add_account(refunded.address(), ExtendedAccount::new(0, cost));
+
+        // The update was loaded before a newer block reached the latest state,
+        // so its balances are the reverse of the current ones. The new branch
+        // leaves both nonces unchanged.
+        canonical_update(
+            &pool,
+            1,
+            vec![
+                ChangedAccount { address: drained.address(), nonce: 0, balance: cost },
+                ChangedAccount {
+                    address: refunded.address(),
+                    nonce: 0,
+                    balance: cost - U256::from(1),
+                },
+            ],
+            vec![],
+            PoolUpdateKind::Reorg,
+        );
+
+        assert_gone(&pool, unaffordable);
+        assert_store(&pool, affordable, PoolStore::Validity);
+    }
+
+    #[tokio::test]
+    async fn a_reorg_treats_an_account_missing_from_the_latest_state_as_empty() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let hash = add(&pool, validity_1559(&signer, 0, 1_000)).await;
+        client.accounts.lock().remove(&signer.address());
+
+        canonical_update(
+            &pool,
+            1,
+            vec![account_at(signer.address(), 0)],
+            vec![],
+            PoolUpdateKind::Reorg,
+        );
+
+        assert_gone(&pool, hash);
+    }
+
+    #[tokio::test]
+    async fn a_validity_transaction_mined_by_a_reorg_emits_mined() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let transaction = validity_1559(&signer, 0, 1_000);
+        let hash = *transaction.hash();
+        let cost = *transaction.cost();
+        let mut events = pool
+            .add_transaction_and_subscribe(TransactionOrigin::External, transaction)
+            .await
+            .unwrap();
+        assert!(matches!(events.next().await, Some(TransactionEvent::Pending)));
+
+        // Paying for the mined transaction leaves less than its cost.
+        client.add_account(signer.address(), ExtendedAccount::new(1, cost - U256::from(1)));
+        let block_hash = canonical_update(
+            &pool,
+            1,
+            vec![ChangedAccount {
+                address: signer.address(),
+                nonce: 1,
+                balance: cost - U256::from(1),
+            }],
+            vec![hash],
+            PoolUpdateKind::Reorg,
+        );
+
+        assert!(
+            matches!(events.next().await, Some(TransactionEvent::Mined(mined)) if mined == block_hash)
+        );
+        assert_gone(&pool, hash);
+    }
+
+    #[tokio::test]
+    async fn a_validity_admission_rejects_a_sender_drained_by_a_reorg_during_validation() {
+        let (pool, client) = build_integration_pool();
+        let drained = funded_signer(&client);
+        let transaction = validity_1559(&drained, 0, 1_000);
+        let hash = *transaction.hash();
+        let cost = *transaction.cost();
+        let balance_epoch = pool.validity.pool.read().balance_epoch();
+        let validated =
+            pool.validator().validate_transaction(TransactionOrigin::External, transaction).await;
+
+        client.add_account(drained.address(), ExtendedAccount::new(0, cost - U256::from(1)));
+        canonical_update(
+            &pool,
+            1,
+            vec![ChangedAccount {
+                address: drained.address(),
+                nonce: 0,
+                balance: cost - U256::from(1),
+            }],
+            vec![],
+            PoolUpdateKind::Reorg,
+        );
+        pool.add_validated_lane_transaction(
+            PoolStore::Validity,
+            validated,
+            TransactionOrigin::External,
+            balance_epoch,
+        )
+        .expect_err("the reorg drained the sender");
+
+        assert_gone(&pool, hash);
+    }
+
+    #[tokio::test]
+    async fn a_drift_reload_cannot_restore_a_balance_a_newer_block_drained() {
+        let (pool, client) = build_integration_pool();
+        let drained = funded_signer(&client);
+        let transaction = validity_1559(&drained, 0, 1_000);
+        let hash = *transaction.hash();
+        let cost = *transaction.cost();
+        let balance_epoch = pool.validity.pool.read().balance_epoch();
+        let validated =
+            pool.validator().validate_transaction(TransactionOrigin::External, transaction).await;
+
+        client.add_account(drained.address(), ExtendedAccount::new(0, cost - U256::from(1)));
+        pool.apply_state_diff(&[AccountStateDiff {
+            address: drained.address(),
+            balance: Some(cost - U256::from(1)),
+            ..Default::default()
+        }]);
+        // Loaded before the block above, so it still carries the funded balance.
+        pool.update_accounts(vec![account_at(drained.address(), 0)]);
+        pool.add_validated_lane_transaction(
+            PoolStore::Validity,
+            validated,
+            TransactionOrigin::External,
+            balance_epoch,
+        )
+        .expect_err("the newer block drained the sender");
+
+        assert_gone(&pool, hash);
+    }
+
+    #[tokio::test]
+    async fn a_failed_balance_read_still_removes_unaffordable_transactions_and_rejects_admissions()
+    {
+        let (pool, client) = build_integration_pool();
+        let drained = funded_signer(&client);
+        let pooled = validity_1559(&drained, 0, 1_000);
+        let pooled_cost = *pooled.cost();
+        let pooled = add(&pool, pooled).await;
+        let transaction = validity_1559(&funded_signer(&client), 0, 1_000);
+        let hash = *transaction.hash();
+        let balance_epoch = pool.validity.pool.read().balance_epoch();
+        let validated =
+            pool.validator().validate_transaction(TransactionOrigin::External, transaction).await;
+
+        client.set_snap_state_reads_fail(true);
+        pool.update_accounts(vec![ChangedAccount {
+            address: drained.address(),
+            nonce: 0,
+            balance: pooled_cost - U256::from(1),
+        }]);
+        let error = pool
+            .add_validated_lane_transaction(
+                PoolStore::Validity,
+                validated,
+                TransactionOrigin::External,
+                balance_epoch,
+            )
+            .expect_err("no balance is known after the failed read");
+
+        assert!(error.to_string().contains("sender balance may have changed during validation"));
+        assert_gone(&pool, pooled);
+        assert_gone(&pool, hash);
+    }
+
+    #[tokio::test]
+    async fn a_sponsored_validity_transaction_is_bounded_by_its_payer_not_its_sender() {
+        let (pool, client) = build_integration_pool();
+        let [sender, payer] = std::array::from_fn(|_| funded_signer(&client));
+        let tip = tipping_fees();
+        let transaction = tipping_eoa_base_tx(&sender, Some(&payer), 0, tip)
+            .with_validity_predicates(resting_predicates());
+        let hash = *transaction.hash();
+        let balance_epoch = pool.validity.pool.read().balance_epoch();
+        let validated =
+            pool.validator().validate_transaction(TransactionOrigin::External, transaction).await;
+
+        // The sender can no longer back its tip, but the payer still covers the fees.
+        set_balance(&pool, sender.address(), tip - U256::from(1));
+        pool.add_validated_lane_transaction(
+            PoolStore::Validity,
+            validated,
+            TransactionOrigin::External,
+            balance_epoch,
+        )
+        .expect("the sender's balance does not bound a sponsored transaction");
+        assert_store(&pool, hash, PoolStore::Validity);
+
+        set_balance(&pool, sender.address(), U256::ZERO);
+        assert_store(&pool, hash, PoolStore::Validity);
+
+        set_balance(&pool, payer.address(), U256::from(1));
+        assert_gone(&pool, hash);
+    }
+
+    #[tokio::test]
     async fn update_accounts_re_anchors_validity_lanes_to_the_new_nonce() {
         let (pool, client) = build_integration_pool();
         let signer = funded_signer(&client);
@@ -8386,6 +8880,59 @@ mod tests {
             let build = begin(&pool, 2);
             assert!(!offered(&pool, &build).contains(&parked));
             assert!(best_hashes(&pool).contains(&parked), "other snapshots offer it");
+        }
+
+        #[rstest]
+        #[case::unaffordable(2_000, false)]
+        #[case::underpriced(999, true)]
+        #[tokio::test]
+        async fn rejected_replacement_keeps_the_incumbent_dormant_until_its_slot_changes(
+            #[case] fee: u128,
+            #[case] underpriced: bool,
+        ) {
+            let (pool, client) = pool_dormancy_pool();
+            let signer = funded_signer(&client);
+            let incumbent = gated(signed_1559_with_fees(&signer, 0, 1_000, 1_000), slot_is_one());
+            let cost = *incumbent.cost();
+            let parked = add(&pool, incumbent).await;
+            seal(&pool, 1, &[(parked, slot_is_one())]);
+            let epoch = pool.validity.pool.read().balance_epoch();
+            let replacement = validity_1559(&signer, 0, fee);
+            let hash = *replacement.hash();
+            let validated = pool
+                .validator()
+                .validate_transaction(TransactionOrigin::External, replacement)
+                .await;
+            if underpriced {
+                // A gap also invalidates this balance read, but the price error wins.
+                pool.validity.pool.write().forget_balances();
+            } else {
+                set_balance(&pool, signer.address(), cost);
+            }
+            let error = pool
+                .add_validated_lane_transaction(
+                    PoolStore::Validity,
+                    validated,
+                    TransactionOrigin::External,
+                    epoch,
+                )
+                .unwrap_err();
+            if underpriced {
+                assert!(matches!(error.kind, PoolErrorKind::ReplacementUnderpriced));
+            } else {
+                assert!(
+                    error.to_string().contains("sender balance may have changed during validation")
+                );
+            }
+            assert_gone(&pool, hash);
+            assert_store(&pool, parked, PoolStore::Validity);
+            let build = begin(&pool, 2);
+            let mut best = snapshot(&pool, &build);
+            assert!(commit_all(&mut best).is_empty());
+            best.wake_by_state(&slot_written(OTHER_SLOT));
+            assert!(commit_all(&mut best).is_empty());
+            best.wake_by_state(&slot_written(SLOT));
+            assert_eq!(commit_all(&mut best), vec![parked]);
         }
 
         #[tokio::test]
