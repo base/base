@@ -194,9 +194,9 @@ url = "https://github.com/casey/just/releases/download/1.58.0/just-1.58.0-aarch6
 url_api = "https://api.github.com/repos/casey/just/releases/assets/500509965"
 
 [[tools.rust]]
-version = "1.96.0"
+version = "1.100.1"
 backend = "core:rust"
-specifiers = ["1.96.0"]
+specifiers = ["1.100.1"]
 
 [tools.rust.options]
 components = "clippy,rustfmt"

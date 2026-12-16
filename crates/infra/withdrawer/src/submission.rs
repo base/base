@@ -21,7 +21,7 @@ pub struct WithdrawalSender {
 pub enum SubmitError {
     /// No broadcast was recorded and no receipt was returned by this submission.
     #[error(transparent)]
-    NotSent(WithdrawerError),
+    NotSent(Box<WithdrawerError>),
     /// At least one transaction may already be onchain; do not infer success from portal state.
     #[error(transparent)]
     MaybeIncluded(MaybeIncluded),
@@ -43,7 +43,7 @@ pub struct MaybeIncluded {
 impl From<SubmitError> for WithdrawerError {
     fn from(error: SubmitError) -> Self {
         match error {
-            SubmitError::NotSent(source) => source,
+            SubmitError::NotSent(source) => *source,
             SubmitError::MaybeIncluded(error) => Self::MaybeIncluded(error),
         }
     }

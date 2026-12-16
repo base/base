@@ -202,7 +202,9 @@ impl AcceptanceRunner {
                 None if options.endpoints.is_none() => {
                     options.output.join("private/devnet/l2/configs/rollup.json")
                 }
-                None => bail!("fork-window checks in attach mode require --rollup"),
+                None => {
+                    bail!("fork-window checks in attach mode require --rollup");
+                }
             };
             result.forks = config.verified_forks(&path)?;
         }

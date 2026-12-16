@@ -1,7 +1,7 @@
 [workspace.package]
 version = "0.0.0"
 edition = "2024"
-rust-version = "1.96"
+rust-version = "1.100"
 license = "MIT"
 homepage = "https://github.com/base/base"
 repository = "https://github.com/base/base"
@@ -48,12 +48,12 @@ default-members = [
 normal = ["rustls-platform-verifier"]
 
 [workspace.lints.rust]
-missing-debug-implementations = "warn"
-missing-docs = "warn"
-unreachable-pub = "warn"
-unused-must-use = "deny"
-rust-2018-idioms = "deny"
-unnameable-types = "warn"
+missing_debug_implementations = "warn"
+missing_docs = "warn"
+unreachable_pub = "warn"
+unused_must_use = "deny"
+rust_2018_idioms = { level = "deny", priority = -1 }
+unnameable_types = "warn"
 
 [workspace.lints.rustdoc]
 all = "warn"
@@ -63,40 +63,40 @@ all = "warn"
 all = { level = "warn", priority = -1 }
 
 # === Performance & Cloning ===
-missing-const-for-fn = "warn"
-redundant-clone = "warn"
-clone-on-ref-ptr = "warn"
-unnecessary-to-owned = "warn"
-cloned-instead-of-copied = "warn"
-flat-map-option = "warn"
-implicit-clone = "warn"
-or-fun-call = "warn"
+missing_const_for_fn = "warn"
+redundant_clone = "warn"
+clone_on_ref_ptr = "warn"
+unnecessary_to_owned = "warn"
+cloned_instead_of_copied = "warn"
+flat_map_option = "warn"
+implicit_clone = "warn"
+or_fun_call = "warn"
 
 # === Code Style ===
-wildcard-imports = "warn"
-use-self = "warn"
-option-if-let-else = "warn"
-uninlined-format-args = "warn"
-manual-string-new = "warn"
-single-char-pattern = "warn"
-redundant-else = "warn"
-match-same-arms = "warn"
+wildcard_imports = "warn"
+use_self = "warn"
+option_if_let_else = "warn"
+uninlined_format_args = "warn"
+manual_string_new = "warn"
+single_char_pattern = "warn"
+redundant_else = "warn"
+match_same_arms = "warn"
 
 # === Safety & Documentation ===
-undocumented-unsafe-blocks = "warn"
-doc-markdown = "warn"
+undocumented_unsafe_blocks = "warn"
+doc_markdown = "warn"
 
 # === Debugging Artifacts ===
-dbg-macro = "warn"
+dbg_macro = "warn"
 
 # === Code Quality ===
-branches-sharing-code = "warn"
-derive-partial-eq-without-eq = "warn"
-explicit-into-iter-loop = "warn"
-explicit-iter-loop = "warn"
-iter-with-drain = "warn"
-needless-pass-by-ref-mut = "warn"
-string-lit-as-bytes = "warn"
+branches_sharing_code = "warn"
+derive_partial_eq_without_eq = "warn"
+explicit_into_iter_loop = "warn"
+explicit_iter_loop = "warn"
+iter_with_drain = "warn"
+needless_pass_by_ref_mut = "warn"
+string_lit_as_bytes = "warn"
 
 [profile.dev]
 debug = "line-tables-only"
@@ -282,6 +282,7 @@ base-comp = { path = "crates/batcher/comp", default-features = false }
 
 # Utilities
 base-jwt = { path = "crates/utilities/jwt" }
+base-docs = { path = "crates/utilities/docs" }
 base-retry = { path = "crates/utilities/retry" }
 base-health = { path = "crates/utilities/health" }
 base-cli-utils = { path = "crates/utilities/cli" }
@@ -439,10 +440,13 @@ jsonrpsee-types = "0.26.0"
 
 # cli
 clap = "4.6.5"
-ratatui = { version = "0.30.0", default-features = false }
+anstyle = "1.0"
 indicatif = "0.18"
 crossterm = "0.29"
+unicode-width = "0.2"
 tracing-indicatif = "0.3"
+ratatui = { version = "0.30.0", default-features = false }
+pulldown-cmark = { version = "0.13", default-features = false }
 
 # tracing
 tracing-appender = "0.2.5"
@@ -508,12 +512,12 @@ tower-http = { version = "0.6", features = ["limit", "timeout"] }
 
 # p2p
 ipnet = "2.11"
-discv5 = { git = "https://github.com/sigp/discv5", rev = "7663c00" }
-enr = { version = "0.13", default-features = false }
 bs58 = "0.5.1"
+discv5 = "0.12.0"
 libp2p = "0.56.0"
 multihash = "0.19"
 libp2p-identity = "0.2.12"
+enr = { version = "0.14.0", default-features = false }
 unsigned-varint = { version = "0.8", default-features = false }
 
 # serde

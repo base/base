@@ -9,6 +9,9 @@ pub enum SpanBatchError {
     /// The bit field is too long
     #[error("The bit field is too long")]
     BitfieldTooLong,
+    /// The input ends before the declared number of bits.
+    #[error("The bit field is too short")]
+    BitfieldTooShort,
     /// Empty Span Batch
     #[error("Empty span batch")]
     EmptySpanBatch,

@@ -5,7 +5,7 @@ use std::{fmt::Debug, time::Duration};
 use alloy_eips::{BlockNumHash, eip1898::BlockWithParent};
 use alloy_primitives::{B256, U256};
 use auto_impl::auto_impl;
-use derive_more::{AddAssign, Constructor};
+use derive_more::AddAssign;
 use reth_primitives_traits::Account;
 use reth_trie::{
     hashed_cursor::{HashedCursor, HashedStorageCursor},
@@ -41,7 +41,7 @@ impl BlockStateDiff {
 }
 
 /// Counts of trie updates written to storage.
-#[derive(Debug, Clone, Default, AddAssign, Constructor, Eq, PartialEq)]
+#[derive(Debug, Clone, Default, AddAssign, Eq, PartialEq)]
 pub struct WriteCounts {
     /// Number of account trie updates written
     pub account_trie_updates_written_total: u64,
@@ -51,6 +51,23 @@ pub struct WriteCounts {
     pub hashed_accounts_written_total: u64,
     /// Number of hashed storages written
     pub hashed_storages_written_total: u64,
+}
+
+impl WriteCounts {
+    /// Creates a new [`WriteCounts`].
+    pub const fn new(
+        account_trie_updates_written_total: u64,
+        storage_trie_updates_written_total: u64,
+        hashed_accounts_written_total: u64,
+        hashed_storages_written_total: u64,
+    ) -> Self {
+        Self {
+            account_trie_updates_written_total,
+            storage_trie_updates_written_total,
+            hashed_accounts_written_total,
+            hashed_storages_written_total,
+        }
+    }
 }
 
 /// Duration metrics for block processing.
@@ -96,6 +113,9 @@ pub trait BaseProofsStore: Send + Sync + Debug {
     type Tx<'tx>: Debug + Send + Sync
     where
         Self: 'tx;
+
+    /// Default number of blocks pruned per commit by background pruning tasks.
+    const DEFAULT_PRUNE_BATCH_SIZE: u64 = 2_000;
 
     /// Get the earliest block number and hash that has been stored
     ///

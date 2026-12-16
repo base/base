@@ -66,11 +66,14 @@ impl Brotli {
             let old_len = output.len();
 
             match result {
-                // Buffer was already grown to the limit on a previous iteration, but the decompressor
-                // filled it and still has more to produce: stop per spec.
-                BrotliResult::NeedsMoreOutput if old_len >= max_rlp_bytes_per_channel => break,
-                // Enlarge output buffer to continue decompression.
-                BrotliResult::NeedsMoreOutput => {
+                // When both buffers run out, Brotli reports NeedsMoreInput even though
+                // it may still have buffered bytes to flush, as op-node's reader does.
+                BrotliResult::NeedsMoreOutput | BrotliResult::NeedsMoreInput
+                    if available_out == 0 =>
+                {
+                    if old_len >= max_rlp_bytes_per_channel {
+                        break;
+                    }
                     let new_len = core::cmp::min((old_len * 2).max(1), max_rlp_bytes_per_channel);
                     output.resize(new_len, 0);
                     available_out += new_len - old_len;
@@ -79,8 +82,7 @@ impl Brotli {
                 _ if written == 0 => {
                     return Err(BrotliDecompressionError::DecompressionFailed(result));
                 }
-                // Success, NeedsMoreInput or ResultFailure with some output written: return partial
-                // data.
+                // Keep partial output on truncated or invalid input.
                 _ => break,
             }
         }
@@ -92,6 +94,11 @@ impl Brotli {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(feature = "std"))]
+    extern crate std;
+
+    use std::io::Read;
+
     use alloy_primitives::hex;
     use base_common_genesis::RollupConfig;
 
@@ -143,6 +150,35 @@ mod tests {
             decompressed.len(),
             limit
         );
+    }
+
+    #[test]
+    fn test_decompress_truncated_matches_streaming_reader() {
+        let data: Vec<u8> = (0..2000).map(|i| ((i * 7) % 256) as u8).collect();
+        let mut compressed = Vec::new();
+        let params = brotli::enc::BrotliEncoderParams::default();
+        brotli::BrotliCompress(&mut &data[..], &mut compressed, &params).unwrap();
+        assert!(compressed.len() < data.len());
+
+        // Sweep offsets because only some prefixes exhaust input and output together.
+        let mut any_partial = false;
+        for trunc_len in (1..compressed.len()).step_by(3) {
+            let truncated = &compressed[..trunc_len];
+            let mut reader = brotli::Decompressor::new(truncated, 4096);
+            let mut expected = Vec::new();
+            // Like op-node, keep bytes the reader produced before reporting unexpected EOF.
+            let _ = reader.read_to_end(&mut expected);
+            any_partial |= !expected.is_empty();
+
+            let actual = Brotli
+                .decompress(truncated, RollupConfig::MAX_RLP_BYTES_PER_CHANNEL_FJORD as usize)
+                .unwrap_or_default();
+            assert_eq!(
+                actual, expected,
+                "streaming reader mismatch at truncation length {trunc_len}"
+            );
+        }
+        assert!(any_partial, "fixture should produce at least one non-empty partial decode");
     }
 
     #[test]

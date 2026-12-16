@@ -189,7 +189,7 @@ async fn nonce_manager_recovers_correct_nonce_after_reorg() {
         manager.provider().get_transaction_count(address).await.expect("should get tx count");
     assert_eq!(chain_nonce, 0, "chain nonce should be 0 after reorg");
 
-    manager.nonce_manager().reset().await;
+    manager.nonce_manager().reset();
 
     let guard = manager.nonce_manager().next_nonce().await.expect("should get nonce");
     assert_eq!(guard.nonce(), 0, "nonce should match chain state after reorg and reset");
@@ -206,16 +206,18 @@ async fn reserved_nonce_high_water_mark_survives_reorg() {
 
     let n0 = manager.nonce_manager().reserve_nonce().await.expect("should reserve nonce 0");
     let n1 = manager.nonce_manager().reserve_nonce().await.expect("should reserve nonce 1");
-    assert_eq!(n0, 0);
-    assert_eq!(n1, 1);
+    assert_eq!(n0.nonce(), 0);
+    assert_eq!(n1.nonce(), 1);
 
     revert(manager.provider(), snap).await;
     mine_block(manager.provider()).await;
 
-    manager.nonce_manager().reset().await;
+    manager.nonce_manager().reset();
 
     let guard = manager.nonce_manager().next_nonce().await.expect("should get nonce");
     assert_eq!(guard.nonce(), 2, "high-water mark should prevent reissue of reserved nonces");
+    n0.commit();
+    n1.commit();
 }
 
 /// Even a fully confirmed tx disappears under a deep reorg past

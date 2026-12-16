@@ -6,7 +6,7 @@ use base_cli_utils::{LogConfig, RuntimeManager, TraceArgs};
 use base_prover_service::{
     ProverServiceServer, ServerConfig, StatusPoller, WorkerApiConfig, WorkerQueueConfig,
 };
-use base_prover_service_db::{DatabaseConfig, ProofRequestRepo};
+use base_prover_service_db::{ClaimProofJob, DatabaseConfig, ProofRequestRepo};
 use base_prover_service_protocol::{ProverRequesterApiServer, ProverWorkerApiServer};
 use clap::Parser;
 use eyre::eyre;
@@ -81,6 +81,27 @@ struct ServiceArgs {
     )]
     worker_max_lock_duration_seconds: u32,
 
+    /// Maximum total age of a worker claim on a TEE job. The first heartbeat after a
+    /// claim reaches it ends the claim, so a live worker can hold a job up to one
+    /// heartbeat interval past it. A worker that stops heartbeating loses the job when
+    /// its lease lapses.
+    #[arg(
+        long,
+        env = "WORKER_MAX_TEE_CLAIM_AGE_SECONDS",
+        default_value_t = WorkerApiConfig::DEFAULT_MAX_TEE_CLAIM_AGE_SECONDS,
+        value_parser = clap::value_parser!(u32).range(1..)
+    )]
+    worker_max_tee_claim_age_seconds: u32,
+
+    /// Maximum total age of a worker claim on a ZK job, enforced like the TEE cap.
+    #[arg(
+        long,
+        env = "WORKER_MAX_ZK_CLAIM_AGE_SECONDS",
+        default_value_t = WorkerApiConfig::DEFAULT_MAX_ZK_CLAIM_AGE_SECONDS,
+        value_parser = clap::value_parser!(u32).range(1..)
+    )]
+    worker_max_zk_claim_age_seconds: u32,
+
     #[arg(
         long,
         env = "WORKER_QUEUE_RECLAIM_ATTEMPTS",
@@ -96,6 +117,18 @@ struct ServiceArgs {
         value_parser = clap::value_parser!(u32).range(1..)
     )]
     worker_queue_reaper_batch_size: u32,
+
+    /// Base cooldown before the worker that abandoned a job may claim it again;
+    /// doubles with each attempt up to 10 minutes. Other workers can claim the
+    /// job immediately. `0` disables the cooldown.
+    #[arg(
+        long,
+        env = "WORKER_QUEUE_ABANDON_COOLDOWN_BASE_SECONDS",
+        default_value_t = WorkerQueueConfig::DEFAULT_ABANDON_COOLDOWN_BASE_SECONDS,
+        value_parser = clap::value_parser!(u32)
+            .range(0..=i64::from(ClaimProofJob::MAX_ABANDON_COOLDOWN_SECONDS))
+    )]
+    worker_queue_abandon_cooldown_base_seconds: u32,
 
     #[arg(long = "rpc-listen-addr", env = "RPC_LISTEN_ADDR", default_value = "0.0.0.0:9000")]
     requester_rpc_listen_addr: SocketAddr,
@@ -151,10 +184,13 @@ impl ServiceArgs {
             worker: WorkerApiConfig::new(
                 self.worker_default_lock_duration_seconds,
                 self.worker_max_lock_duration_seconds,
+                self.worker_max_tee_claim_age_seconds,
+                self.worker_max_zk_claim_age_seconds,
             ),
             worker_queue: WorkerQueueConfig {
                 reclaim_attempts: self.worker_queue_reclaim_attempts,
                 reaper_batch_size: self.worker_queue_reaper_batch_size,
+                abandon_cooldown_base_seconds: self.worker_queue_abandon_cooldown_base_seconds,
             },
         };
 
@@ -241,7 +277,120 @@ impl ServiceArgs {
             );
         }
 
+        if self.worker_max_lock_duration_seconds > self.worker_max_tee_claim_age_seconds {
+            eyre::bail!(
+                "WORKER_MAX_LOCK_DURATION_SECONDS must be less than or equal to \
+                 WORKER_MAX_TEE_CLAIM_AGE_SECONDS"
+            );
+        }
+
+        if self.worker_max_lock_duration_seconds > self.worker_max_zk_claim_age_seconds {
+            eyre::bail!(
+                "WORKER_MAX_LOCK_DURATION_SECONDS must be less than or equal to \
+                 WORKER_MAX_ZK_CLAIM_AGE_SECONDS"
+            );
+        }
+
         info!("configuration validated");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<ServiceArgs, clap::Error> {
+        ServiceArgs::try_parse_from(std::iter::once("prover-service").chain(args.iter().copied()))
+    }
+
+    fn parse_valid(args: &[&str]) -> ServiceArgs {
+        parse(args).expect("flags should parse")
+    }
+
+    fn validation_error(args: &ServiceArgs) -> String {
+        args.validate_config().expect_err("configuration should be rejected").to_string()
+    }
+
+    #[test]
+    fn validate_config_accepts_defaults() {
+        parse_valid(&[]).validate_config().expect("default flags should be valid");
+    }
+
+    #[test]
+    fn validate_config_accepts_equal_bounds() {
+        let args = parse_valid(&[
+            "--worker-default-lock-duration-seconds",
+            "600",
+            "--worker-max-lock-duration-seconds",
+            "600",
+            "--worker-max-tee-claim-age-seconds",
+            "600",
+            "--worker-max-zk-claim-age-seconds",
+            "600",
+        ]);
+
+        args.validate_config().expect("equal bounds should be valid");
+    }
+
+    #[test]
+    fn validate_config_rejects_default_lock_above_max_lock() {
+        let args = parse_valid(&[
+            "--worker-default-lock-duration-seconds",
+            "3601",
+            "--worker-max-lock-duration-seconds",
+            "3600",
+        ]);
+
+        assert!(validation_error(&args).contains("WORKER_DEFAULT_LOCK_DURATION_SECONDS"));
+    }
+
+    /// Each claim-age flag paired with the env var its validation error names.
+    const CLAIM_AGE_FLAGS: [(&str, &str); 2] = [
+        ("--worker-max-tee-claim-age-seconds", "WORKER_MAX_TEE_CLAIM_AGE_SECONDS"),
+        ("--worker-max-zk-claim-age-seconds", "WORKER_MAX_ZK_CLAIM_AGE_SECONDS"),
+    ];
+
+    #[test]
+    fn parse_rejects_zero_claim_age_flags() {
+        for (flag, _) in CLAIM_AGE_FLAGS {
+            assert!(parse(&[flag, "0"]).is_err(), "{flag} should reject zero");
+        }
+    }
+
+    #[test]
+    fn validate_config_rejects_max_lock_above_each_claim_age() {
+        for (flag, env) in CLAIM_AGE_FLAGS {
+            let args = parse_valid(&["--worker-max-lock-duration-seconds", "7201", flag, "7200"]);
+
+            assert_eq!(
+                validation_error(&args),
+                format!("WORKER_MAX_LOCK_DURATION_SECONDS must be less than or equal to {env}")
+            );
+        }
+    }
+
+    #[test]
+    fn abandon_cooldown_base_defaults_to_thirty_seconds() {
+        let args = parse(&[]).expect("defaults should parse");
+        assert_eq!(args.worker_queue_abandon_cooldown_base_seconds, 30);
+    }
+
+    #[test]
+    fn abandon_cooldown_base_accepts_zero_and_cap() {
+        let args = parse(&["--worker-queue-abandon-cooldown-base-seconds", "0"])
+            .expect("zero disables the cooldown");
+        assert_eq!(args.worker_queue_abandon_cooldown_base_seconds, 0);
+
+        let cap = ClaimProofJob::MAX_ABANDON_COOLDOWN_SECONDS;
+        let args = parse(&["--worker-queue-abandon-cooldown-base-seconds", &cap.to_string()])
+            .expect("the cap is a valid base");
+        assert_eq!(args.worker_queue_abandon_cooldown_base_seconds, cap);
+    }
+
+    #[test]
+    fn abandon_cooldown_base_rejects_values_above_cap() {
+        let above_cap = (ClaimProofJob::MAX_ABANDON_COOLDOWN_SECONDS + 1).to_string();
+        assert!(parse(&["--worker-queue-abandon-cooldown-base-seconds", &above_cap]).is_err());
     }
 }

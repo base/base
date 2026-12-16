@@ -11,7 +11,6 @@ use std::{
 
 use alloy_eips::{BlockNumHash, eip1898::BlockWithParent};
 use alloy_primitives::{B256, U256};
-use derive_more::Constructor;
 use reth_db::DatabaseError;
 use reth_primitives_traits::Account;
 use reth_trie::{
@@ -226,10 +225,17 @@ impl StorageMetrics {
 }
 
 /// Wrapper for [`TrieCursor`] that records metrics.
-#[derive(Debug, Constructor, Clone)]
+#[derive(Debug, Clone)]
 pub struct BaseProofsTrieCursorWithMetrics<C> {
     cursor: C,
     metrics: Arc<StorageMetrics>,
+}
+
+impl<C> BaseProofsTrieCursorWithMetrics<C> {
+    /// Creates a new [`BaseProofsTrieCursorWithMetrics`].
+    pub const fn new(cursor: C, metrics: Arc<StorageMetrics>) -> Self {
+        Self { cursor, metrics }
+    }
 }
 
 impl<C: TrieCursor> TrieCursor for BaseProofsTrieCursorWithMetrics<C> {
@@ -275,10 +281,17 @@ impl<C: TrieStorageCursor> TrieStorageCursor for BaseProofsTrieCursorWithMetrics
 }
 
 /// Wrapper for [`HashedCursor`] type that records metrics.
-#[derive(Debug, Constructor, Clone)]
+#[derive(Debug, Clone)]
 pub struct BaseProofsHashedCursorWithMetrics<C> {
     cursor: C,
     metrics: Arc<StorageMetrics>,
+}
+
+impl<C> BaseProofsHashedCursorWithMetrics<C> {
+    /// Creates a new [`BaseProofsHashedCursorWithMetrics`].
+    pub const fn new(cursor: C, metrics: Arc<StorageMetrics>) -> Self {
+        Self { cursor, metrics }
+    }
 }
 
 impl<C: HashedCursor> HashedCursor for BaseProofsHashedCursorWithMetrics<C> {
@@ -361,6 +374,8 @@ where
         = S::Tx<'tx>
     where
         Self: 'tx;
+
+    const DEFAULT_PRUNE_BATCH_SIZE: u64 = S::DEFAULT_PRUNE_BATCH_SIZE;
 
     #[inline]
     fn get_earliest_block_number(&self) -> BaseProofsStorageResult<Option<(u64, B256)>> {

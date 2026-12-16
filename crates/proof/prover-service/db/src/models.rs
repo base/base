@@ -843,6 +843,17 @@ pub struct ClaimProofJob {
     pub lock_duration_seconds: u32,
     /// Reclaim budget for expired claims.
     pub max_attempts: u32,
+    /// Base cooldown in seconds that keeps the worker which last abandoned a job
+    /// from claiming it again; `0` disables the cooldown.
+    ///
+    /// The cooldown is `base * 2^(attempt - 1)` seconds, capped at
+    /// [`Self::MAX_ABANDON_COOLDOWN_SECONDS`]. Other workers are never delayed.
+    pub abandon_cooldown_base_seconds: u32,
+}
+
+impl ClaimProofJob {
+    /// Upper bound on the abandon cooldown, however many attempts a job has used.
+    pub const MAX_ABANDON_COOLDOWN_SECONDS: u32 = 10 * 60;
 }
 
 /// Parameters for extending the currently owned worker proof job lock.
@@ -856,6 +867,12 @@ pub struct HeartbeatProofJob {
     pub worker_id: String,
     /// Lock duration in seconds. Callers must resolve the server default first.
     pub lock_duration_seconds: u32,
+    /// Maximum total claim age in seconds for a TEE job. The first heartbeat after the
+    /// claim reaches this age ends the claim instead of renewing it.
+    pub max_tee_claim_age_seconds: u32,
+    /// Maximum total claim age in seconds for a ZK job, with the same effect as
+    /// [`Self::max_tee_claim_age_seconds`].
+    pub max_zk_claim_age_seconds: u32,
 }
 
 /// Parameters for abandoning the currently owned worker proof job.
@@ -876,7 +893,8 @@ pub struct AbandonProofJob {
 /// Outcome of attempting to abandon a worker proof job.
 #[derive(Debug, Clone)]
 pub enum AbandonProofOutcome {
-    /// The job was made immediately claimable again.
+    /// The job was requeued: other workers can claim it immediately, and the
+    /// abandoning worker can claim it again once its cooldown has elapsed.
     Requeued(ProofJob),
     /// The job exhausted its claim budget and failed terminally.
     Failed(ProofJob),
@@ -905,6 +923,15 @@ pub enum HeartbeatOutcome {
     StaleLock(ProofJob),
     /// The lock matched the job but had expired.
     Expired(ProofJob),
+    /// The lock matched the job, but the claim reached its maximum total age, so this
+    /// heartbeat ended the lease instead of renewing it. The job is reclaimable like
+    /// any lapsed lease.
+    ClaimAgeExceeded(ProofJob),
+    /// The lock matched the job, but its lease had already ended at the claim's
+    /// maximum total age. Reported for a repeat of the heartbeat that ended the
+    /// claim, such as a retry after a lost response, and for a first lease as long
+    /// as the maximum age that lapsed without a heartbeat.
+    ClaimAgeAlreadyExceeded(ProofJob),
     /// The job is already terminal.
     Terminal(ProofJob),
     /// The update was denied, but the diagnostic read did not identify a stable reason.

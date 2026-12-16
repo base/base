@@ -34,7 +34,7 @@ mod traits;
 pub use traits::{SendHandle, SendResponse, TxManager};
 
 mod nonce;
-pub use nonce::{NonceGuard, NonceManager, NonceState};
+pub use nonce::{NonceLease, NonceManager};
 
 mod manager;
 pub use manager::{ConfirmedTx, PreparedTx, SimpleTxManager};

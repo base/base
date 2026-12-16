@@ -7,14 +7,14 @@ use base_cli_utils::CliStyles;
 use clap::{Args, Parser};
 use url::Url;
 
+use crate::DriverConfig;
+
 base_cli_utils::define_cli_env!("BASE_PROPOSER");
 base_cli_utils::define_log_args!("BASE_PROPOSER");
 base_cli_utils::define_metrics_args!("BASE_PROPOSER", 7300);
 base_cli_utils::define_health_args!("BASE_PROPOSER", 8080);
 base_tx_manager::define_signer_cli!("BASE_PROPOSER");
 base_tx_manager::define_tx_manager_cli!("BASE_PROPOSER", tx_send_timeout_default = "10m");
-
-const DEFAULT_RECOVERY_SCAN_CONCURRENCY: usize = 8;
 
 /// Proposer - TEE-based output proposal generation for Base.
 #[derive(Debug, Parser)]
@@ -44,7 +44,7 @@ pub struct Cli {
 }
 
 /// Core proposer configuration arguments.
-#[derive(Debug, Args)]
+#[derive(Args, derive_more::Debug)]
 #[command(next_help_heading = "Proposer")]
 pub struct ProposerArgs {
     /// Dry-run mode: source proofs but do not submit transactions onchain.
@@ -52,15 +52,18 @@ pub struct ProposerArgs {
     pub dry_run: bool,
 
     /// URL of the prover RPC endpoint.
-    #[arg(long = "prover-rpc", env = cli_env!("PROVER_RPC"))]
+    #[arg(long = "prover-rpc", env = cli_env!("PROVER_RPC"), hide_env_values = true)]
+    #[debug("{:?}", prover_rpc.origin().ascii_serialization())]
     pub prover_rpc: Url,
 
     /// URL of the L1 Ethereum RPC endpoint.
-    #[arg(long = "l1-eth-rpc", env = cli_env!("L1_ETH_RPC"))]
+    #[arg(long = "l1-eth-rpc", env = cli_env!("L1_ETH_RPC"), hide_env_values = true)]
+    #[debug("{:?}", l1_eth_rpc.origin().ascii_serialization())]
     pub l1_eth_rpc: Url,
 
     /// URL of the L2 Ethereum RPC endpoint.
-    #[arg(long = "l2-eth-rpc", env = cli_env!("L2_ETH_RPC"))]
+    #[arg(long = "l2-eth-rpc", env = cli_env!("L2_ETH_RPC"), hide_env_values = true)]
+    #[debug("{:?}", l2_eth_rpc.origin().ascii_serialization())]
     pub l2_eth_rpc: Url,
 
     /// Address of the `AnchorStateRegistry` contract on L1.
@@ -94,7 +97,8 @@ pub struct ProposerArgs {
     pub rpc_timeout: Duration,
 
     /// URL of the rollup RPC endpoint.
-    #[arg(long = "rollup-rpc", env = cli_env!("ROLLUP_RPC"))]
+    #[arg(long = "rollup-rpc", env = cli_env!("ROLLUP_RPC"), hide_env_values = true)]
+    #[debug("{:?}", rollup_rpc.origin().ascii_serialization())]
     pub rollup_rpc: Url,
 
     /// Skip TLS certificate verification for L1, L2, and rollup RPC connections.
@@ -131,7 +135,7 @@ pub struct ProposerArgs {
     #[arg(
         long = "recovery-scan-concurrency",
         env = cli_env!("RECOVERY_SCAN_CONCURRENCY"),
-        default_value_t = NonZeroUsize::new(DEFAULT_RECOVERY_SCAN_CONCURRENCY).unwrap(),
+        default_value_t = DriverConfig::DEFAULT_RECOVERY_SCAN_CONCURRENCY,
         value_parser = clap::value_parser!(NonZeroUsize)
     )]
     pub recovery_scan_concurrency: NonZeroUsize,
@@ -168,6 +172,8 @@ pub struct AdminArgs {
 
 #[cfg(test)]
 mod tests {
+    use clap::CommandFactory;
+
     use super::*;
 
     #[test]
@@ -226,5 +232,68 @@ mod tests {
         ]);
 
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_proposer_args_debug_redacts_rpc_and_signer_urls() {
+        let cli = Cli::try_parse_from([
+            "proposer",
+            "--prover-rpc",
+            "https://u1:p1@prover.example.com/v2/secret-prover?key=pv",
+            "--l1-eth-rpc",
+            "https://u2:p2@l1.example.com:8545/v2/secret-l1?key=l1",
+            "--l2-eth-rpc",
+            "https://u3:p3@l2.example.com/v2/secret-l2?key=l2",
+            "--anchor-state-registry-addr",
+            "0x1234567890123456789012345678901234567890",
+            "--dispute-game-factory-addr",
+            "0x2234567890123456789012345678901234567890",
+            "--game-type",
+            "1",
+            "--rollup-rpc",
+            "https://u4:p4@rollup.example.com/v2/secret-rollup?key=ro",
+            "--signer-endpoint",
+            "https://u5:p5@signer.example.com:8546/v2/secret-signer?key=sg",
+            "--signer-address",
+            "0x3234567890123456789012345678901234567890",
+        ])
+        .unwrap();
+
+        let debug = format!("{cli:?}");
+
+        for (origin, secrets) in [
+            ("https://prover.example.com", ["u1", "p1", "secret-prover", "key=pv"]),
+            ("https://l1.example.com:8545", ["u2", "p2", "secret-l1", "key=l1"]),
+            ("https://l2.example.com", ["u3", "p3", "secret-l2", "key=l2"]),
+            ("https://rollup.example.com", ["u4", "p4", "secret-rollup", "key=ro"]),
+            ("https://signer.example.com:8546", ["u5", "p5", "secret-signer", "key=sg"]),
+        ] {
+            assert!(debug.contains(origin), "missing origin {origin} in {debug}");
+            for secret in secrets {
+                assert!(!debug.contains(secret), "leaked secret {secret} in {debug}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_rpc_and_signer_url_env_values_hidden_in_help() {
+        let cmd = Cli::command();
+        for long_name in [
+            "prover-rpc",
+            "l1-eth-rpc",
+            "l2-eth-rpc",
+            "rollup-rpc",
+            "private-key",
+            "signer-endpoint",
+        ] {
+            let arg = cmd
+                .get_arguments()
+                .find(|a| a.get_long() == Some(long_name))
+                .unwrap_or_else(|| panic!("{long_name} arg should exist"));
+            assert!(
+                arg.is_hide_env_values_set(),
+                "{long_name} should hide its env value from --help"
+            );
+        }
     }
 }

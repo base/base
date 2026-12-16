@@ -14,7 +14,7 @@ use base_common_genesis::{
     UpgradeActivationSink,
 };
 use base_protocol::OutputRoot;
-use derive_more::{Constructor, Deref, Into};
+use derive_more::{Deref, Into};
 use reth_chainspec::{
     BaseFeeParams, BaseFeeParamsKind, ChainSpec, DepositContract, DisplayHardforks, EthChainSpec,
     EthereumHardforks, ForkFilter, ForkId, Hardforks, Head,
@@ -98,7 +98,7 @@ impl GenesisInfo {
 }
 
 /// Base chain spec type.
-#[derive(Debug, Clone, Deref, Into, Constructor, PartialEq, Eq)]
+#[derive(Debug, Clone, Deref, Into, PartialEq, Eq)]
 pub struct BaseChainSpec {
     /// [`ChainSpec`].
     #[deref]
@@ -112,6 +112,15 @@ pub struct BaseChainSpec {
 }
 
 impl BaseChainSpec {
+    /// Creates a new [`BaseChainSpec`].
+    pub const fn new(
+        inner: ChainSpec,
+        activation_admin_address: Option<Address>,
+        block_time: Option<u64>,
+    ) -> Self {
+        Self { inner, activation_admin_address, block_time }
+    }
+
     /// Builds the Base Mainnet chain spec from [`ChainConfig::mainnet`].
     pub fn mainnet() -> Self {
         Self::try_from(ChainConfig::mainnet()).expect("Base mainnet chain config must be valid")

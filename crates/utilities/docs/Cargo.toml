@@ -1,0 +1,34 @@
+[package]
+name = "base-docs"
+description = "Search and read docs.base.org from the terminal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# cli
+anstyle.workspace = true
+crossterm.workspace = true
+unicode-width.workspace = true
+pulldown-cmark.workspace = true
+clap = { workspace = true, features = ["derive", "env"] }
+
+# HTTP and async
+url.workspace = true
+reqwest = { workspace = true, default-features = true }
+tokio = { workspace = true, features = ["macros", "rt", "signal", "time"] }
+
+# misc
+thiserror = { workspace = true, features = ["std"] }
+serde_json = { workspace = true, features = ["std"] }
+serde = { workspace = true, features = ["derive", "std"] }
+
+[dev-dependencies]
+rstest.workspace = true
+httpmock.workspace = true

@@ -12,8 +12,8 @@ pub trait BaseTxEnv {
 
     /// Returns the `FastLZ` compressed size of the encoded bytes, computing and caching it on
     /// first use so later L1 cost calculation for this transaction reuses it. `None` when the
-    /// encoded bytes are unavailable or empty, as on the `eth_simulateV1` path, which passes an
-    /// empty envelope to zero the L1 cost.
+    /// encoded bytes are unavailable or empty, as on the `eth_simulateV1` path with fee charging
+    /// disabled, whose empty envelope leaves the L1 cost at zero.
     fn cache_encoded_bytes_fastlz_size(&mut self) -> Option<u32> {
         self.encoded_bytes()
             .filter(|encoded| !encoded.is_empty())

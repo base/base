@@ -377,7 +377,7 @@ mod tests {
                 Some(0x79),
                 "config must generate native requests"
             );
-            let mut invalid = load.clone();
+            let mut invalid = load;
             invalid.validity_ratio = 1.0;
             assert!(invalid.validate().is_err(), "native swaps must reject validity-RPC routing");
         }

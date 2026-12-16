@@ -23,7 +23,7 @@ mod unix_millis;
 pub use unix_millis::UnixMillis;
 
 mod limits;
-pub use limits::{InflightCounters, PayerBook};
+pub use limits::{FeeCaps, InflightCounters, PayerBook};
 
 mod validator;
 pub use validator::{BaseL1BlockInfo, BaseTransactionValidator, BaseTxPoolError};
@@ -99,7 +99,8 @@ pub use pool_error_label::PoolRejectionLabel;
 mod builder;
 pub use builder::{
     BuilderApiImpl, BuilderApiMetrics, BuilderApiServer, InsertMetering,
-    MAX_VALIDATED_INSERT_BATCH, is_already_imported_rejection,
+    MAX_VALIDATED_INSERT_BATCH, REJECTED_INSERT_CAPACITY, REJECTED_INSERT_TTL,
+    is_already_imported_rejection,
 };
 
 mod wire;

@@ -149,7 +149,9 @@ async fn run_load_test(args: LoadArgs) -> Result<()> {
         let runner = LoadRunner::new(load_config)?;
         match runner.drain_accounts(funding_key).await {
             Ok(drained) => println!("Drained {} ETH back to funder.", format_ether(drained)),
-            Err(e) => bail!("drain failed: {e}"),
+            Err(e) => {
+                bail!("drain failed: {e}");
+            }
         }
         return Ok(());
     }
@@ -173,7 +175,9 @@ async fn run_load_test(args: LoadArgs) -> Result<()> {
                     format_ether(summary.weth_unwrapped)
                 );
             }
-            Err(e) => bail!("real-token recovery failed: {e}"),
+            Err(e) => {
+                bail!("real-token recovery failed: {e}");
+            }
         }
         if skip_drain {
             println!("Skipping drain due to --skip-drain.");
@@ -182,7 +186,9 @@ async fn run_load_test(args: LoadArgs) -> Result<()> {
                 Ok(drained) => {
                     println!("Drained {} ETH back to funder.", format_ether(drained))
                 }
-                Err(e) => bail!("drain failed: {e}"),
+                Err(e) => {
+                    bail!("drain failed: {e}");
+                }
             }
         }
         return Ok(());

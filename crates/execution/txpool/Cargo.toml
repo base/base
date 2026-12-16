@@ -58,6 +58,7 @@ async-trait.workspace = true
 derive_more.workspace = true
 parking_lot.workspace = true
 tokio-stream.workspace = true
+moka = { workspace = true, features = ["sync"] }
 tokio = { workspace = true, features = ["sync", "rt", "time"] }
 jsonrpsee = { workspace = true, features = ["http-client", "server", "macros"] }
 
@@ -102,6 +103,10 @@ harness = false
 
 [[bench]]
 name = "validity_pool_full"
+harness = false
+
+[[bench]]
+name = "predicate_wake"
 harness = false
 
 [features]

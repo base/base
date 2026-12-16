@@ -17,6 +17,7 @@ workspace = true
 
 [dependencies]
 # workspace
+base-docs.workspace = true
 base-reth-cli.workspace = true
 base-node-core.workspace = true
 base-txpool-rpc.workspace = true
@@ -78,7 +79,10 @@ default = [
 batcher = [ "dep:base-batcher-cli" ]
 reth-commands = []
 asm-keccak = [ "base-execution-cli/asm-keccak" ]
-keccak-cache-global = [ "base-execution-cli/keccak-cache-global" ]
+keccak-cache-global = [
+	"base-execution-cli/keccak-cache-global",
+	"base-reth-cli/keccak-cache-global",
+]
 jemalloc = [
 	"base-builder-core/jemalloc",
 	"base-execution-cli/jemalloc",

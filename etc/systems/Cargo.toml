@@ -104,8 +104,8 @@ reth-rpc-layer.workspace = true
 tower.workspace = true
 
 # p2p
-k256.workspace = true
 libp2p.workspace = true
+enr = { workspace = true, features = ["k256"] }
 
 # misc
 hex.workspace = true

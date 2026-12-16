@@ -7,7 +7,7 @@ use alloy_evm::{
     block::{BlockExecutorFactory, StateDB},
 };
 use base_common_chains::{ChainUpgrades, Upgrades};
-use revm::Inspector;
+use revm::{Inspector, primitives::hardfork::SpecId};
 
 use crate::{
     AlloyReceiptBuilder, BaseBlockExecutionCtx, BaseBlockExecutor, BaseEvmFactory,
@@ -60,8 +60,9 @@ where
         > + Clone,
     Spec: Upgrades + Clone,
     EvmF: EvmFactory<
-        Tx: FromRecoveredTx<R::Transaction> + FromTxWithEncoded<R::Transaction> + BaseTxEnv,
-    >,
+            Tx: FromRecoveredTx<R::Transaction> + FromTxWithEncoded<R::Transaction> + BaseTxEnv,
+            Spec: Into<SpecId>,
+        >,
     Self: 'static,
 {
     type EvmFactory = EvmF;

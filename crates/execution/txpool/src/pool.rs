@@ -1,19 +1,17 @@
 //! Base transaction-pool wrapper that combines the reth protocol pool with a
 //! Base transaction 2D nonce sidecar and a separate validity pool.
 
-use std::{
-    collections::{HashMap, VecDeque},
-    fmt,
-    sync::Arc,
-    time::Instant,
-};
+use std::{collections::HashMap, fmt, sync::Arc, time::Instant};
 
 use alloy_eips::{
     BlockNumHash,
     eip4844::{BlobAndProofV1, BlobAndProofV2, BlobCellsAndProofsV1},
     eip7594::{BlobCellMask, BlobTransactionSidecarVariant},
 };
-use alloy_primitives::{Address, B256, TxHash, U256, map::AddressSet};
+use alloy_primitives::{
+    Address, B256, TxHash, U256,
+    map::{AddressSet, B256Set},
+};
 use base_common_precompiles::NonceManagerStorage;
 use base_execution_base_tx::{FeeCheck, IntrinsicGas};
 use futures::StreamExt;
@@ -41,10 +39,10 @@ use tracing::debug;
 
 use crate::{
     Admission, BasePooledTx, BaseTransactionValidator, BestTransactionsHold, DormancyBuild,
-    DormancyWake, GuardLimits, GuardMetrics, InvalidationCause, InvalidationKey, LimitRejection,
-    MempoolGuard, ParkableBestTransactions, ParkableTransactionPool, ParkedBestTransactions,
-    PoolStore, StateDiffInvalidation, UnixMillis, ValidityDormancyMode, ValidityPoolFullReason,
-    ValidityPoolLimits, ValidityPoolMetrics, WokenLane,
+    DormancyWake, FeeCaps, GuardLimits, GuardMetrics, InvalidationCause, InvalidationKey,
+    LimitRejection, MempoolGuard, ParkableBestTransactions, ParkableTransactionPool,
+    ParkedBestTransactions, PoolStore, StateDiffInvalidation, UnixMillis, ValidityDormancyMode,
+    ValidityPoolFullReason, ValidityPoolLimits, ValidityPoolMetrics, WokenLane,
     best::{BridgedDescendants, MergeBestTransactions},
     two_d_nonce_pool::{
         Bid, InsertOutcome, LaneCursor, LaneId, LaneUpdate, SidecarLimits, TwoDNoncePool,
@@ -180,7 +178,11 @@ pub struct BaseTransactionPool<
     /// Serializes pool admission with deadline eviction, state-diff
     /// invalidation and guard maintenance, so a same-nonce submission cannot
     /// race a sweep. Validation itself remains outside this lock.
-    protocol_admission_lock: Arc<Mutex<()>>,
+    ///
+    /// It holds the hashes an in-flight canonical update has mined: their lane
+    /// entries are pruned before reth's pool update, so until that update
+    /// finishes, a validation that predates the block must not re-admit them.
+    protocol_admission_lock: Arc<Mutex<B256Set>>,
     /// Whether builds may own the validity pool's dormancy index.
     dormancy: ValidityDormancyMode,
 }
@@ -264,7 +266,7 @@ where
             validity: LaneStore::new(validity),
             guard: Arc::new(RwLock::new(MempoolGuard::unlimited())),
             block_expiry: Arc::new(RwLock::new(crate::BlockExpiryIndex::new())),
-            protocol_admission_lock: Arc::new(Mutex::new(())),
+            protocol_admission_lock: Arc::new(Mutex::new(B256Set::default())),
             dormancy: ValidityDormancyMode::default(),
         };
         pool.sync_base_fee();
@@ -322,7 +324,10 @@ where
             payer_allowlisted: class.payer_allowlisted,
             payer_balance: class.payer_balance,
             max_cost: class.max_cost,
-            priority: transaction.priority_fee_or_price(),
+            fee_caps: FeeCaps {
+                max_fee_per_gas: transaction.max_fee_per_gas(),
+                max_priority_fee_per_gas: transaction.priority_fee_or_price(),
+            },
             watch_set,
         })
     }
@@ -449,13 +454,14 @@ where
                 .flat_map(|diff| validity.sender_transaction_hashes(&diff.address))
                 .collect::<Vec<_>>()
         };
+        let base_fee = self.protocol_pool.block_info().pending_basefee;
         let dropped = {
             let mut guard = self.guard.write();
             let mut dropped = guard.invalidate_exact(exact);
             dropped.extend(behind.into_iter().filter(|hash| guard.release(hash)));
             for diff in diffs {
                 if let Some(balance) = diff.balance {
-                    dropped.extend(guard.on_balance_changed(diff.address, balance));
+                    dropped.extend(guard.on_balance_changed(diff.address, balance, base_fee));
                 }
             }
             dropped.extend(delegated);
@@ -635,6 +641,23 @@ where
             discarded.extend(update.discarded);
         }
         discarded
+    }
+
+    /// Re-anchors validity lanes whose sidecar channel was touched by an
+    /// insertion, replacement, or capacity eviction, as well as any senders
+    /// whose sidecar tip backing changed.
+    fn sync_sidecar_validity_lanes(
+        &self,
+        lane_id: Option<LaneId>,
+        evicted: &[Arc<ValidPoolTransaction<T>>],
+    ) {
+        self.sync_validity_lanes(
+            lane_id
+                .into_iter()
+                .chain(evicted.iter().filter_map(|evicted| Self::lane_id_of(&evicted.transaction)))
+                .map(|lane_id| (lane_id, None)),
+            false,
+        );
     }
 
     /// The nonce right after the standard store's consecutive pending run that
@@ -1148,9 +1171,9 @@ where
             }
             None => None,
         };
-        let replaced = self
-            .protocol_replacement_hash(sender, nonce)
-            .or_else(|| cross.as_ref().map(|cross| *cross.transaction.hash()));
+        let protocol_replaced = self.protocol_replacement_hash(sender, nonce);
+        let replaced =
+            protocol_replaced.or_else(|| cross.as_ref().map(|cross| *cross.transaction.hash()));
         // Reserve guard capacity before reth publishes insertion events. A
         // tracked replacement bypasses this check and is reaccounted after the
         // protocol pool atomically accepts the fee bump.
@@ -1163,10 +1186,19 @@ where
                 if pre_admitted {
                     self.guard.write().release(&hash);
                 }
+                if let Some(replaced) = protocol_replaced
+                    && self.protocol_pool.get(&replaced).is_none()
+                {
+                    self.guard.write().release(&replaced);
+                    self.sync_validity_lanes([((sender, U256::ZERO), None)], false);
+                }
                 return Err(error);
             }
         };
-        self.gate_protocol_admission(hash, replaced, pre_admitted)?;
+        if let Err(error) = self.gate_protocol_admission(hash, replaced, pre_admitted) {
+            self.sync_validity_lanes([((sender, U256::ZERO), None)], false);
+            return Err(error);
+        }
         if let Some(cross) = cross {
             self.remove_cross_store_replaced(cross, hash);
         }
@@ -1338,6 +1370,11 @@ where
         let admission_guard = self.protocol_admission_lock.lock();
         if let Some(transaction) = validated.as_valid_transaction() {
             let hash = *transaction.transaction().hash();
+            // Its pooled entry was pruned as mined, but canonical maintenance has
+            // not finished, so this validation may predate the block.
+            if admission_guard.contains(&hash) {
+                return Err(PoolError::new(hash, PoolErrorKind::AlreadyImported));
+            }
             self.ensure_base_tx_fits_block_gas_limit(hash, &validated)?;
         }
         match validated {
@@ -1348,7 +1385,8 @@ where
                 state_nonce,
                 ..
             } => {
-                let validated = Self::validated_pool_transaction(transaction, origin, propagate);
+                let mut validated =
+                    Self::validated_pool_transaction(transaction, origin, propagate);
                 let hash = *validated.hash();
                 let Some(lane_store) = self.lane_store(store) else {
                     return Err(PoolError::other(
@@ -1373,6 +1411,10 @@ where
                 let sender = validated.sender();
                 // Keep the lock order consistent everywhere: pool before listeners.
                 let mut pool = lane_store.pool.write();
+                // Stamp under the store lock, as reth does: a build reads bridged
+                // descendants by `timestamp <= snapshot_at`, and that cutoff only
+                // excludes later insertions if stamping and insertion are atomic.
+                validated.timestamp = Instant::now();
                 let mut listeners = lane_store.listeners.write();
                 let mut outcome = match pool.insert_validated_at(validated, cursor) {
                     Ok(outcome) => outcome,
@@ -1491,6 +1533,19 @@ where
                     listeners.on_discarded(&evicted);
                     listeners.on_lane_moved(&outcome.anchor);
                     drop(listeners);
+                    if store == PoolStore::Sidecar {
+                        drop(pool);
+                        self.remove_block_expiry(&evicted);
+                        // A discarded sidecar insertion may still have removed its
+                        // replaced incumbent, evicted other lanes, or updated tip
+                        // backing; re-anchor validity lanes to the sidecar's new
+                        // pending runs.
+                        self.sync_sidecar_validity_lanes(lane_id, &evicted);
+                        return Err(PoolError::new(
+                            inserted_hash,
+                            PoolErrorKind::DiscardedOnInsert,
+                        ));
+                    }
                     // The diagnosis only reads the pool. Downgrading keeps the state it explains
                     // (no writer can land in between) while letting readers such as the block
                     // builder's best-transactions snapshot and dormancy wakes proceed.
@@ -1544,17 +1599,7 @@ where
                 if store == PoolStore::Sidecar {
                     // Validity lanes on the channels this insertion extended or
                     // the eviction shortened follow the sidecar's pending run.
-                    self.sync_validity_lanes(
-                        lane_id
-                            .into_iter()
-                            .chain(
-                                evicted
-                                    .iter()
-                                    .filter_map(|evicted| Self::lane_id_of(&evicted.transaction)),
-                            )
-                            .map(|lane_id| (lane_id, None)),
-                        false,
-                    );
+                    self.sync_sidecar_validity_lanes(lane_id, &evicted);
                 }
                 Ok(outcome.outcome)
             }
@@ -1636,16 +1681,29 @@ where
         // not know is ahead of state. Only reth's snapshot is taken separately,
         // and a stale one leaves a validity head waiting, never released early.
         // The bookkeeping comes from the validity pool's incremental indexes,
-        // so this costs the lanes that straddle stores, not the pool sizes.
-        let (sidecar, validity, anchors, bridged) = {
+        // so this costs the lanes that straddle stores, not the pool sizes:
+        // bridged runs are read member by member as the merge reaches them.
+        let (sidecar, validity, anchors, bridged_next, snapshot_at) = {
             let sidecar = self.sidecar.pool.read();
             let validity = self.validity.pool.read();
             (
                 sidecar.best_transactions(self.ordering.clone(), base_fee, false),
                 validity.best_transactions(self.ordering.clone(), base_fee, skip_dormant),
                 validity.lanes_ahead_of_state().clone(),
-                self.bridged_descendants(&sidecar, &validity),
+                validity.shared_lanes_pending_end().collect(),
+                Instant::now(),
             )
+        };
+        // A member admitted after the snapshot waits for the next build, as in every store.
+        let (protocol_pool, sidecar_store) = (self.protocol_pool.clone(), self.sidecar.clone());
+        let read = move |lane_id: LaneId, nonce| {
+            let (sender, nonce_key) = lane_id;
+            if nonce_key.is_zero() {
+                protocol_pool.get_transaction_by_sender_and_nonce(sender, nonce)
+            } else {
+                sidecar_store.pool.read().lane_transaction(&lane_id, nonce)
+            }
+            .filter(|transaction| transaction.timestamp <= snapshot_at)
         };
         // Reth hands back a boxed iterator of a private type, so it is boxed
         // once more as a `MergeSource`: one allocation per build.
@@ -1658,29 +1716,7 @@ where
             base_fee,
         )
         .with_external_anchors(anchors)
-        .with_bridged_descendants(bridged)
-    }
-
-    /// For each validity lane that shares its nonce space with a standard
-    /// store, the consecutive run that store holds from where the validity
-    /// lane's pending run ends. The store queues those transactions behind the
-    /// gap the validity run fills, so only the merge can release them, after
-    /// that run.
-    fn bridged_descendants(
-        &self,
-        sidecar: &TwoDNoncePool<T>,
-        validity: &TwoDNoncePool<T>,
-    ) -> BridgedDescendants<T> {
-        let mut bridged = BridgedDescendants::default();
-        for (lane_id, end) in validity.shared_lanes_pending_end() {
-            let run: VecDeque<_> = (end..)
-                .map_while(|nonce| self.standard_transaction(sidecar, lane_id, nonce))
-                .collect();
-            if !run.is_empty() {
-                bridged.insert(lane_id, run);
-            }
-        }
-        bridged
+        .with_bridged_descendants(BridgedDescendants { next: bridged_next, read: Box::new(read) })
     }
 
     /// Wakes the dormant transactions a commit of build `build` that wrote
@@ -2552,10 +2588,44 @@ where
             .map(|account| (account.address, account.nonce))
             .collect();
         // Free mined capacity atomically with admission before the heavier pool
-        // maintenance. The transaction is already canonical, so it no longer
-        // consumes an admission slot even until its pool entry is pruned below.
+        // maintenance. A mined transaction is already canonical, so it must not
+        // hold an admission slot or lane-store capacity that a concurrent
+        // admission could count when deciding what to evict. The hashes stay
+        // fenced from admission until reth's update below has finished.
+        let mut touched_lanes = Vec::new();
         {
-            let _admission_guard = self.protocol_admission_lock.lock();
+            let mut mined_fence = self.protocol_admission_lock.lock();
+            mined_fence.extend(mined_transactions.iter().copied());
+            for store in self.lane_stores() {
+                let mut pool = store.pool.write();
+                let pruned = pool.prune_mined(&mined_transactions);
+                let mut listeners = store.listeners.write();
+                if !pruned.removed.is_empty() {
+                    listeners.on_mined(&pruned.removed, block_hash);
+                }
+                listeners.on_lane_update(&pruned.lanes);
+                // Lane-store maintenance lock order is pool -> listeners -> guard.
+                // Mined hashes are released from the guard below.
+                let mut guard = self.guard.write();
+                for transaction in &pruned.lanes.discarded {
+                    guard.release(transaction.hash());
+                }
+                // Mined lane transactions moved their channel's canonical nonce past
+                // them; a validity lane on the same channel follows that move.
+                touched_lanes.extend(pruned.removed.iter().filter_map(|transaction| {
+                    Self::lane_id_of(&transaction.transaction)
+                        .map(|lane_id| (lane_id, Some(transaction.nonce().saturating_add(1))))
+                }));
+            }
+            // Channel lanes follow only the sidecar, which is pruned already, so
+            // re-anchor them before releasing the lock: a concurrent admission
+            // syncing one would otherwise rebase it on the stale cursor and demote
+            // its executable transactions. Protocol-nonce lanes follow reth's pool
+            // and are re-anchored once its update below has finished.
+            self.sync_validity_lanes(
+                touched_lanes.iter().copied().filter(|(lane_id, _)| !lane_id.1.is_zero()),
+                false,
+            );
             let mut guard = self.guard.write();
             for hash in &mined_transactions {
                 guard.release(hash);
@@ -2576,39 +2646,31 @@ where
         // `protocol_pool.on_canonical_state_change` has already advanced the
         // validator's head clock to this block.
         let now_ms = self.validator().validator().block_timestamp_ms();
-        let mut touched_lanes = Vec::new();
         for store in self.lane_stores() {
             let mut pool = store.pool.write();
-            let pruned = pool.prune_mined(&mined_transactions);
             let expired = pool.remove_expired_nonce_free(now_ms);
-            let mut listeners = store.listeners.write();
-            if !pruned.removed.is_empty() {
-                listeners.on_mined(&pruned.removed, block_hash);
+            if expired.is_empty() {
+                continue;
             }
-            listeners.on_lane_update(&pruned.lanes);
-            if !expired.is_empty() {
-                listeners.on_discarded(&expired);
-            }
+            store.listeners.write().on_discarded(&expired);
             // Lane-store maintenance lock order is pool -> listeners -> guard.
             let mut guard = self.guard.write();
-            for transaction in pruned.removed.iter().chain(&pruned.lanes.discarded).chain(&expired)
-            {
+            for transaction in &expired {
                 guard.release(transaction.hash());
             }
-            // Mined lane transactions moved their channel's canonical nonce past
-            // them; a validity lane on the same channel follows that move.
-            touched_lanes.extend(pruned.removed.iter().filter_map(|transaction| {
-                Self::lane_id_of(&transaction.transaction)
-                    .map(|lane_id| (lane_id, Some(transaction.nonce().saturating_add(1))))
-            }));
         }
         {
+            let mut mined_fence = self.protocol_admission_lock.lock();
+            // Reth's update is done, so lift this update's fence. Mined hashes are
+            // not remembered past it: a reorg may make them admissible again.
+            for hash in &mined_transactions {
+                mined_fence.remove(hash);
+            }
             // Re-anchor protocol-nonce validity lanes to the new account nonces,
             // and re-check every lane that relied on a standard pending run the
             // protocol pool may have reshuffled on its own. On a reorg only the
             // reported account nonces may move an anchor back; the mined
             // transactions' nonces are lower bounds and stay forward-only.
-            let _admission_guard = self.protocol_admission_lock.lock();
             let account_lanes = changed_nonces
                 .into_iter()
                 .map(|(address, nonce)| ((address, U256::ZERO), Some(nonce)));
@@ -2644,10 +2706,15 @@ where
         let mut dropped = self.validity.pool.read().unaffordable_transactions(
             accounts.iter().map(|account| (account.address, account.balance)),
         );
+        let base_fee = self.protocol_pool.block_info().pending_basefee;
         {
             let mut guard = self.guard.write();
             for account in &accounts {
-                dropped.extend(guard.on_balance_changed(account.address, account.balance));
+                dropped.extend(guard.on_balance_changed(
+                    account.address,
+                    account.balance,
+                    base_fee,
+                ));
             }
         }
         let invalidated = self.remove_from_stores(dropped, RemoveMode::Exact);
@@ -3701,6 +3768,340 @@ mod tests {
         assert_eq!(single.message(), expected);
         assert_eq!(batched, vec![Some(single)]);
         assert_eq!(pool.pool_size().pending, 1);
+    }
+
+    /// A resent transaction the builder's pool rejected is answered with that rejection without
+    /// being validated again, through both insert methods. The same transaction forwarded with
+    /// predicates is a different insert and is validated.
+    #[tokio::test]
+    async fn rpc_insert_answers_a_resent_rejection_without_validating_it() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        add(&pool, validity_1559(&signer, 0, 1_000)).await;
+        let underpriced = signed_1559_with_fees(&signer, 0, 1_050, 0);
+        let wire = |validity| forwarded(&underpriced, validity);
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let handler = validity_handler(&pool);
+        let first = handler.insert_validated_transaction(wire(Vec::new())).await.unwrap_err();
+        let expected = format!(
+            "pool rejected transaction: {}",
+            PoolError::new(*underpriced.hash(), PoolErrorKind::ReplacementUnderpriced)
+        );
+        assert_eq!(first.message(), expected);
+
+        // Validating the transaction now would fail for lack of funds.
+        client.add_account(signer.address(), ExtendedAccount::new(0, U256::ZERO));
+        let single = handler.insert_validated_transaction(wire(Vec::new())).await.unwrap_err();
+        let batched = handler.insert_validated_transactions(vec![wire(Vec::new())]).await.unwrap();
+        assert_eq!(single, first);
+        assert_eq!(batched, vec![Some(first)]);
+
+        let validity = handler.insert_validated_transaction(wire(resting_predicates())).await;
+        let validity = validity.unwrap_err();
+        assert_ne!(validity.message(), expected);
+
+        let snapshot = snapshotter.snapshot().into_vec();
+        let underpriced_rejections = snapshot.iter().find_map(|(key, _, _, value)| {
+            (key.key().name() == "txpool.builder_rpc.txs_rejected"
+                && key.key().labels().any(|l| l.value() == "replacement_underpriced"))
+            .then_some(value)
+        });
+        assert_eq!(underpriced_rejections, Some(&DebugValue::Counter(3)));
+    }
+
+    /// `tx` as a mempool node forwards it to the builder, with `validity` predicates.
+    fn forwarded(
+        tx: &BasePooledTransaction,
+        validity: Vec<ValidityPredicate>,
+    ) -> ValidatedTransaction<TransactionValidity> {
+        let recovered = tx.clone_into_consensus();
+        ValidatedTransaction {
+            sender: recovered.signer(),
+            raw: recovered.inner().encoded_2718().into(),
+            metering: None,
+            extensions: TransactionValidity { validity, validity_signature: None },
+        }
+    }
+
+    fn validity_handler(
+        pool: &IntegrationPool,
+    ) -> BuilderApiImpl<IntegrationPool, TransactionValidity> {
+        BuilderApiImpl::with_extensions(pool.clone(), true, DEFAULT_MAX_VALIDITY_PREDICATES)
+            .with_price_bumps(pool.protocol_pool().config().price_bumps)
+    }
+
+    /// A remembered rejection expires a fixed time after the pool gave it, however often a resend
+    /// is answered from it in between, so a transaction whose rejection would now differ is not
+    /// held back for as long as resends keep arriving.
+    #[tokio::test]
+    async fn rpc_insert_remembers_a_rejection_until_it_expires_despite_resends() {
+        const TTL: Duration = Duration::from_secs(1);
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        add(&pool, validity_1559(&signer, 0, 1_000)).await;
+        let underpriced = signed_1559_with_fees(&signer, 0, 1_050, 0);
+        let handler = validity_handler(&pool).with_rejected_insert_limits(100, TTL);
+
+        let rejected_at = Instant::now();
+        let first = handler.insert_validated_transaction(forwarded(&underpriced, Vec::new()));
+        let first = first.await.unwrap_err();
+        // Validating the transaction now would fail for lack of funds.
+        client.add_account(signer.address(), ExtendedAccount::new(0, U256::ZERO));
+
+        tokio::time::sleep(TTL / 2).await;
+        let resend = handler.insert_validated_transaction(forwarded(&underpriced, Vec::new()));
+        assert_eq!(resend.await, Err(first.clone()));
+        assert!(rejected_at.elapsed() < TTL, "the resend must land before expiry");
+
+        // Past the original expiry, but before an expiry counted from the resend.
+        tokio::time::sleep_until((rejected_at + TTL * 6 / 5).into()).await;
+        let resend = handler.insert_validated_transaction(forwarded(&underpriced, Vec::new()));
+        assert_ne!(resend.await, Err(first));
+    }
+
+    #[tokio::test]
+    async fn rpc_insert_rechecks_configured_bump_when_slot_changes_before_recording() {
+        let mut config = PoolConfig::default();
+        config.price_bumps.default_price_bump = 3;
+        let (pool, client) = build_integration_pool_with_config(config);
+        let handler = validity_handler(&pool);
+        let signer = funded_signer(&client);
+        let incumbent = add(&pool, validity_1559(&signer, 0, 1_100)).await;
+        let replacement = signed_1559_with_fees(&signer, 0, 1_050, 0);
+        let result = pool.add_transaction(TransactionOrigin::External, replacement.clone()).await;
+        assert!(matches!(
+            &result.as_ref().unwrap_err().kind,
+            PoolErrorKind::ReplacementUnderpriced
+        ));
+
+        // The recorded occupant admits a 5% bump under this pool's 3% rule, but not the default.
+        pool.remove_transactions(vec![incumbent]);
+        add(&pool, signed_1559_with_fees(&signer, 0, 1_000, 0)).await;
+        handler.finish_external_insert(&replacement, result).unwrap_err();
+        handler.insert_validated_transaction(forwarded(&replacement, Vec::new())).await.unwrap();
+        assert_store(&pool, *replacement.hash(), PoolStore::Protocol);
+    }
+
+    #[tokio::test]
+    async fn rpc_insert_revalidates_replacements_without_price_bumps() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        add(&pool, validity_1559(&signer, 0, 1_000)).await;
+        let tx = signed_1559_with_fees(&signer, 0, 1_050, 0);
+        let handler =
+            BuilderApiImpl::with_extensions(pool.clone(), true, DEFAULT_MAX_VALIDITY_PREDICATES);
+        let first =
+            handler.insert_validated_transaction(forwarded(&tx, Vec::new())).await.unwrap_err();
+        client.add_account(signer.address(), ExtendedAccount::new(0, U256::ZERO));
+        let resend =
+            handler.insert_validated_transaction(forwarded(&tx, Vec::new())).await.unwrap_err();
+        assert_ne!(first, resend);
+    }
+
+    /// An underpriced replacement is answered from its remembered rejection only while the
+    /// incumbent holds the sender's nonce slot. Once the incumbent leaves the pool without being
+    /// mined, the next resend is validated and admitted.
+    #[tokio::test]
+    async fn rpc_insert_admits_a_rejected_replacement_once_its_incumbent_leaves() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let incumbent = add(&pool, validity_1559(&signer, 0, 1_000)).await;
+        let underpriced = signed_1559_with_fees(&signer, 0, 1_050, 0);
+        let handler = validity_handler(&pool);
+        let first = handler.insert_validated_transaction(forwarded(&underpriced, Vec::new()));
+        first.await.unwrap_err();
+
+        pool.remove_transactions(vec![incumbent]);
+        let resend = handler.insert_validated_transaction(forwarded(&underpriced, Vec::new()));
+        assert_eq!(resend.await, Ok(()));
+        assert_store(&pool, *underpriced.hash(), PoolStore::Protocol);
+    }
+
+    /// An underpriced replacement is answered from its remembered rejection only while the
+    /// incumbent it was priced against holds the slot. When a cheaper transaction has taken the
+    /// slot instead, the resend is validated against it and admitted.
+    #[tokio::test]
+    async fn rpc_insert_admits_a_rejected_replacement_once_a_cheaper_incumbent_takes_the_slot() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let incumbent = add(&pool, validity_1559(&signer, 0, 1_000)).await;
+        let replacement = signed_1559_with_fees(&signer, 0, 1_050, 0);
+        let handler = validity_handler(&pool);
+        let first = handler.insert_validated_transaction(forwarded(&replacement, Vec::new()));
+        first.await.unwrap_err();
+
+        pool.remove_transactions(vec![incumbent]);
+        add(&pool, signed_1559_with_fees(&signer, 0, 900, 0)).await;
+        let resend = handler.insert_validated_transaction(forwarded(&replacement, Vec::new()));
+        assert_eq!(resend.await, Ok(()));
+        assert_store(&pool, *replacement.hash(), PoolStore::Protocol);
+    }
+
+    /// A Base sidecar transaction's replacement slot is its nonce channel, not the protocol nonce
+    /// slot, so a protocol transaction at the same nonce does not keep its remembered
+    /// underpriced replacement alive once the channel incumbent leaves.
+    #[tokio::test]
+    async fn rpc_insert_admits_a_rejected_channel_replacement_once_its_incumbent_leaves() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let channel = U256::from(1);
+        add(&pool, signed_1559(&signer, 0)).await;
+        let incumbent = add(&pool, self_paid_eoa_base_tx(&signer, channel, 0, 0, 1_000)).await;
+        let underpriced = self_paid_eoa_base_tx(&signer, channel, 0, 0, 1_001);
+        let handler = validity_handler(&pool);
+        let first = handler.insert_validated_transaction(forwarded(&underpriced, Vec::new()));
+        assert_eq!(
+            first.await.unwrap_err().message(),
+            format!(
+                "pool rejected transaction: {}",
+                PoolError::new(*underpriced.hash(), PoolErrorKind::ReplacementUnderpriced)
+            )
+        );
+
+        pool.remove_transactions(vec![incumbent]);
+        let resend = handler.insert_validated_transaction(forwarded(&underpriced, Vec::new()));
+        assert_eq!(resend.await, Ok(()));
+        assert_store(&pool, *underpriced.hash(), PoolStore::Sidecar);
+    }
+
+    /// The builder remembers at most its capacity of rejections. Within it every resend is
+    /// answered from memory; past it, a rejection the cache did not keep reaches the pool again.
+    #[rstest::rstest]
+    #[case::at_capacity(2, 0)]
+    #[case::over_capacity(3, 1)]
+    #[tokio::test]
+    async fn rpc_insert_remembers_rejections_up_to_its_capacity(
+        #[case] rejections: usize,
+        #[case] revalidated: usize,
+    ) {
+        let (pool, client) = build_integration_pool();
+        let handler =
+            validity_handler(&pool).with_rejected_insert_limits(2, Duration::from_secs(60));
+        let mut rejected = Vec::new();
+        for _ in 0..rejections {
+            let signer = funded_signer(&client);
+            add(&pool, validity_1559(&signer, 0, 1_000)).await;
+            let tx = signed_1559_with_fees(&signer, 0, 1_050, 0);
+            let first = handler.insert_validated_transaction(forwarded(&tx, Vec::new())).await;
+            rejected.push((signer, tx, first.unwrap_err()));
+        }
+        handler.run_rejected_insert_maintenance();
+
+        // Validating any of them now would fail for lack of funds.
+        for (signer, ..) in &rejected {
+            client.add_account(signer.address(), ExtendedAccount::new(0, U256::ZERO));
+        }
+        let mut validated = 0;
+        for (_, tx, first) in &rejected {
+            let resend = handler.insert_validated_transaction(forwarded(tx, Vec::new())).await;
+            if resend.as_ref().err() != Some(first) {
+                validated += 1;
+            }
+        }
+        assert_eq!(validated, revalidated);
+    }
+
+    /// A batch records each lasting extension-free rejection it gets from the pool against that
+    /// transaction, so resends are answered with it even once state would reject them
+    /// differently. A per-sender slot limit frees up as the sender's transactions are mined, so
+    /// its resend is validated again, as is a transaction first forwarded with predicates.
+    #[tokio::test]
+    async fn rpc_insert_batch_remembers_each_lasting_rejection() {
+        let one_slot = PoolConfig { max_account_slots: 1, ..PoolConfig::default() };
+        let (pool, client) = build_integration_pool_with_config(one_slot);
+        let (parked, spammer) = (funded_signer(&client), funded_signer(&client));
+        add(&pool, validity_1559(&parked, 0, 1_000)).await;
+        add(&pool, signed_1559(&spammer, 0)).await;
+        let accepted = signed_1559(&funded_signer(&client), 0);
+        let underpriced = signed_1559_with_fees(&parked, 0, 1_050, 0);
+        let over_slots = signed_1559(&spammer, 1);
+        let with_predicates = signed_1559_with_fees(&parked, 0, 900, 900);
+        let handler = validity_handler(&pool);
+
+        let results = handler
+            .insert_validated_transactions(vec![
+                forwarded(&accepted, Vec::new()),
+                forwarded(&underpriced, Vec::new()),
+                forwarded(&over_slots, Vec::new()),
+                forwarded(&with_predicates, resting_predicates()),
+            ])
+            .await
+            .unwrap();
+        let rejection = |tx: &BasePooledTransaction, kind: PoolErrorKind| {
+            format!("pool rejected transaction: {}", PoolError::new(*tx.hash(), kind))
+        };
+        let messages: Vec<_> =
+            results.iter().map(|r| r.as_ref().map(|e| e.message().to_owned())).collect();
+        assert_eq!(
+            messages,
+            vec![
+                None,
+                Some(rejection(&underpriced, PoolErrorKind::ReplacementUnderpriced)),
+                Some(rejection(
+                    &over_slots,
+                    PoolErrorKind::SpammerExceededCapacity(spammer.address())
+                )),
+                Some(rejection(&with_predicates, PoolErrorKind::ReplacementUnderpriced)),
+            ]
+        );
+
+        // Validating any of them now would fail for lack of funds.
+        for signer in [&parked, &spammer] {
+            client.add_account(signer.address(), ExtendedAccount::new(0, U256::ZERO));
+        }
+        let resend = handler.insert_validated_transaction(forwarded(&underpriced, Vec::new()));
+        assert_eq!(resend.await.err(), results[1]);
+        for (tx, batched) in [(&over_slots, &messages[2]), (&with_predicates, &messages[3])] {
+            let resend = handler.insert_validated_transaction(forwarded(tx, Vec::new())).await;
+            assert_ne!(resend.err().map(|e| e.message().to_owned()), *batched);
+        }
+    }
+
+    /// A fee cap below the protocol floor is answered from the remembered rejection on resend.
+    #[tokio::test]
+    async fn rpc_insert_answers_a_resent_fee_cap_rejection_without_validating_it() {
+        let config = PoolConfig { minimal_protocol_basefee: 1_001, ..PoolConfig::default() };
+        let (pool, client) = build_integration_pool_with_config(config);
+        let signer = funded_signer(&client);
+        let tx = signed_1559_with_fees(&signer, 0, 1_000, 0);
+        let handler = validity_handler(&pool);
+        let first = handler.insert_validated_transaction(forwarded(&tx, Vec::new())).await;
+        let first = first.unwrap_err();
+        assert_eq!(
+            first.message(),
+            format!(
+                "pool rejected transaction: {}",
+                PoolError::new(*tx.hash(), PoolErrorKind::FeeCapBelowMinimumProtocolFeeCap(1_000))
+            )
+        );
+
+        // Validating the transaction now would fail for lack of funds.
+        client.add_account(signer.address(), ExtendedAccount::new(0, U256::ZERO));
+        let resend = handler.insert_validated_transaction(forwarded(&tx, Vec::new())).await;
+        assert_eq!(resend, Err(first));
+    }
+
+    /// A capacity discard reflects the pool's occupancy, not the transaction, so a resend is
+    /// admitted as soon as space opens.
+    #[tokio::test]
+    async fn rpc_insert_retries_a_capacity_discard_once_space_opens() {
+        let (pool, [incumbent, newcomer], _) = pool_with_full_store(PoolStore::Protocol);
+        let handler = validity_handler(&pool);
+        add(&pool, incumbent.clone()).await;
+        let discarded = handler.insert_validated_transaction(forwarded(&newcomer, Vec::new()));
+        assert_eq!(
+            discarded.await.unwrap_err().message(),
+            format!(
+                "pool rejected transaction: {}",
+                PoolError::new(*newcomer.hash(), PoolErrorKind::DiscardedOnInsert)
+            )
+        );
+
+        pool.remove_transactions(vec![*incumbent.hash()]);
+        let resend = handler.insert_validated_transaction(forwarded(&newcomer, Vec::new()));
+        assert_eq!(resend.await, Ok(()));
     }
 
     /// A pool whose stores hold one transaction each, with a transaction that fills `store`,
@@ -5995,6 +6396,59 @@ mod tests {
         ChangedAccount { address, nonce, balance: U256::from(1_000_000_000_000_000_000u64) }
     }
 
+    /// Holds one transaction, as a build's resting set holds an unsatisfied validity head.
+    struct HoldOne(TxHash);
+
+    impl BestTransactionsHold<BasePooledTransaction> for HoldOne {
+        fn hold(&mut self, transaction: &ValidPoolTransaction<BasePooledTransaction>) -> bool {
+            *transaction.hash() == self.0
+        }
+
+        fn record_duration(&mut self, _duration: Duration) {}
+    }
+
+    /// A held validity head buffers only its direct standard successor: the merge drops the rest
+    /// of the queued run instead of handing every member to the parking iterator. The sender's
+    /// other nonce channels are separate lanes and are still yielded.
+    #[tokio::test]
+    async fn held_validity_head_drops_its_queued_run_beyond_the_successor() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let other = funded_signer(&client);
+        let validity0 = add(&pool, validity_1559(&signer, 0, 1_000)).await;
+        let standard1 = add(&pool, signed_1559_with_fees(&signer, 1, 1_000, 900)).await;
+        let standard2 = add(&pool, signed_1559_with_fees(&signer, 2, 1_000, 950)).await;
+        let unrelated = add(&pool, signed_1559_with_fees(&other, 0, 1_000, 500)).await;
+        let channel = add(&pool, self_paid_eoa_base_tx(&signer, U256::from(7), 0, 0, 700)).await;
+        assert!(is_queued(&pool, standard1) && is_queued(&pool, standard2));
+
+        let attributes = BestTransactionsAttributes::new(0, None);
+        let mut best = pool.best_transactions_with_attributes_and_parking(
+            attributes,
+            Some(Box::new(HoldOne(validity0))),
+            None,
+        );
+        let commit_all = |best: &mut Box<dyn ParkableBestTransactions<BasePooledTransaction>>| {
+            let mut yielded = Vec::new();
+            while let Some(transaction) = best.next() {
+                best.mark_committed(&transaction);
+                yielded.push(*transaction.hash());
+            }
+            yielded
+        };
+        assert_eq!(commit_all(&mut best), vec![channel, unrelated]);
+
+        assert!(best.promote(validity0));
+        assert_eq!(commit_all(&mut best), vec![validity0, standard1], "the rest of the run waits");
+        drop(best);
+
+        // The trimming is local to that build: once the block lands, the next build yields the
+        // rest of the run.
+        commit_block(&pool, 1, vec![account_at(signer.address(), 2)], vec![validity0, standard1]);
+        let mut best = pool.best_transactions_with_attributes(attributes);
+        assert_eq!(best.next().map(|transaction| *transaction.hash()), Some(standard2));
+    }
+
     #[tokio::test]
     async fn every_validity_transaction_kind_lands_in_the_validity_pool() {
         let (pool, client) = build_integration_pool();
@@ -6430,6 +6884,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn allowlisted_payer_balance_drop_evicts_by_effective_tip_at_the_pending_base_fee() {
+        let signer = signer();
+        let (pool, client) = build_integration_pool_with_policies(PoolPolicies {
+            allowlisted_payers: vec![signer.address()],
+            ..Default::default()
+        });
+        let with_fees = |nonce_key: u64, max_fee_per_gas, max_priority_fee_per_gas| {
+            let tx = TxBase {
+                nonce_key: U256::from(nonce_key),
+                max_fee_per_gas,
+                max_priority_fee_per_gas,
+                gas_limit: 1_000_000,
+                ..policy_tx(U256::ZERO)
+            };
+            sign_eoa_base_tx(&signer, tx).with_validity_predicates(resting_predicates())
+        };
+        // The higher declared priority fee sits under a fee cap that the pending
+        // base fee will exceed.
+        let capped_tx = with_fees(1, 2_999, 2_999);
+        let executable_tx = with_fees(2, 4_000, 1);
+        let balance = *capped_tx.cost() + *executable_tx.cost();
+        client.add_account(signer.address(), ExtendedAccount::new(0, balance));
+        let capped = add(&pool, capped_tx).await;
+        let executable = add(&pool, executable_tx).await;
+
+        pool.set_block_info(BlockInfo { pending_basefee: 3_000, ..pool.block_info() });
+        // The new balance covers either transaction alone, but not both.
+        let removed = pool.apply_state_diff(&[AccountStateDiff {
+            address: signer.address(),
+            balance: Some(balance - U256::from(1)),
+            ..Default::default()
+        }]);
+
+        assert_eq!(removed.iter().map(|tx| *tx.hash()).collect::<Vec<_>>(), vec![capped]);
+        assert!(pool.guard.read().contains(&executable));
+        assert!(pool.get(&executable).is_some());
+    }
+
+    #[tokio::test]
     async fn mined_sidecar_head_promotes_the_validity_successor_on_its_channel() {
         let (pool, client) = build_integration_pool();
         let signer = funded_signer(&client);
@@ -6743,6 +7236,179 @@ mod tests {
         assert_store(&pool, honest, PoolStore::Validity);
         assert_gone(&pool, behind_head);
         assert_store(&pool, head, PoolStore::Sidecar);
+    }
+
+    fn sized_self_paid_eoa_base_tx(
+        signer: &PrivateKeySigner,
+        nonce_key: U256,
+        nonce_sequence: u64,
+        max_fee_per_gas: u128,
+        metadata_len: usize,
+    ) -> BasePooledTransaction {
+        let tx = TxBase {
+            chain_id: test_chain_id(),
+            sender: None,
+            nonce_key,
+            nonce_sequence,
+            valid_after: 0,
+            valid_before: 0,
+            max_priority_fee_per_gas: max_fee_per_gas,
+            max_fee_per_gas,
+            gas_limit: 1_000_000,
+            account_changes: Vec::new(),
+            calls: Vec::new(),
+            metadata: Bytes::from(vec![0u8; metadata_len]),
+            payer: None,
+        };
+        sign_eoa_base_tx(signer, tx)
+    }
+
+    #[tokio::test]
+    async fn discarded_sidecar_replacement_re_anchors_validity_lane() {
+        let filler_a = signer();
+        let filler_b = signer();
+        let sender_a = signer();
+        let sender_b = signer();
+        let sender_c = signer();
+        let channel = U256::from(7);
+        let lane = (sender_a.address(), channel);
+
+        let filler_tx_a = sized_self_paid_eoa_base_tx(&filler_a, channel, 0, 10_000, 4_096);
+        let filler_tx_b = sized_self_paid_eoa_base_tx(&filler_b, channel, 0, 10_000, 4_096);
+        let incumbent_tx = sized_self_paid_eoa_base_tx(&sender_a, channel, 0, 5_000, 0);
+        let oversized_replacement =
+            sized_self_paid_eoa_base_tx(&sender_a, channel, 0, 6_000, 4_096);
+        let sidecar_byte_limit =
+            filler_tx_a.size() + filler_tx_b.size() + incumbent_tx.size() + 2_048;
+        assert!(
+            filler_tx_a.size() + filler_tx_b.size() + oversized_replacement.size()
+                > sidecar_byte_limit,
+            "oversized replacement must exceed the sidecar byte cap"
+        );
+
+        let config = PoolConfig {
+            pending_limit: SubPoolLimit::new(100, sidecar_byte_limit),
+            ..PoolConfig::default()
+        };
+        let (pool, client) = build_integration_pool_with_config(config);
+        let pool = pool.with_validity_pool_limits(ValidityPoolLimits::inherit().with_max_txs(2));
+        for account in [&filler_a, &filler_b, &sender_a, &sender_b, &sender_c] {
+            fund(&client, account.address());
+        }
+
+        add(&pool, filler_tx_a).await;
+        add(&pool, filler_tx_b).await;
+        let head = add(&pool, incumbent_tx).await;
+        let behind_head = add(&pool, validity_base_tx(&sender_a, channel, 1, 5_000)).await;
+        let executable_b = add(&pool, validity_1559(&sender_b, 0, 3_000)).await;
+        assert!(is_pending(&pool, behind_head), "sidecar head makes the validity lane executable");
+        assert_eq!(pool.validity.pool.read().lane_cursor(&lane).map(|c| c.next_nonce), Some(1));
+
+        let error = add_err(&pool, oversized_replacement).await;
+        assert!(matches!(error, PoolErrorKind::DiscardedOnInsert), "{error:?}");
+        assert_gone(&pool, head);
+        assert!(is_queued(&pool, behind_head), "discarded replacement must re-anchor the lane");
+        assert!(!is_pending(&pool, behind_head));
+        assert_eq!(pool.validity.pool.read().lane_cursor(&lane), Some(LaneCursor::at(0)));
+        assert!(!pool.validity.pool.read().is_shared_lane(&lane));
+
+        let executable_c = add(&pool, validity_1559(&sender_c, 0, 4_000)).await;
+        assert_store(&pool, executable_c, PoolStore::Validity);
+        assert_store(&pool, executable_b, PoolStore::Validity);
+        assert_gone(&pool, behind_head);
+    }
+
+    #[tokio::test]
+    async fn discarded_protocol_replacement_re_anchors_validity_lane() {
+        let filler_a = signer();
+        let filler_b = signer();
+        let sender_a = signer();
+        let sender_b = signer();
+        let sender_c = signer();
+        let lane = (sender_a.address(), U256::ZERO);
+
+        let filler_tx_a = sized_self_paid_eoa_base_tx(&filler_a, U256::ZERO, 0, 10_000, 4_096);
+        let filler_tx_b = sized_self_paid_eoa_base_tx(&filler_b, U256::ZERO, 0, 10_000, 4_096);
+        let incumbent_tx = sized_self_paid_eoa_base_tx(&sender_a, U256::ZERO, 0, 5_000, 0);
+        let oversized_replacement =
+            sized_self_paid_eoa_base_tx(&sender_a, U256::ZERO, 0, 6_000, 4_096);
+        let pending_byte_limit =
+            filler_tx_a.size() + filler_tx_b.size() + incumbent_tx.size() + 2_048;
+        assert!(
+            filler_tx_a.size() + filler_tx_b.size() + oversized_replacement.size()
+                > pending_byte_limit,
+            "oversized replacement must exceed the protocol pending byte cap"
+        );
+
+        let config = PoolConfig {
+            pending_limit: SubPoolLimit::new(100, pending_byte_limit),
+            ..PoolConfig::default()
+        };
+        let (pool, client) = build_integration_pool_with_config(config);
+        let pool = pool.with_validity_pool_limits(ValidityPoolLimits::inherit().with_max_txs(2));
+        for account in [&filler_a, &filler_b, &sender_a, &sender_b, &sender_c] {
+            fund(&client, account.address());
+        }
+
+        add(&pool, filler_tx_a).await;
+        add(&pool, filler_tx_b).await;
+        let head = add(&pool, incumbent_tx).await;
+        assert!(pool.guard.read().contains(&head));
+        let behind_head = add(&pool, validity_1559(&sender_a, 1, 5_000)).await;
+        let executable_b = add(&pool, validity_1559(&sender_b, 0, 3_000)).await;
+        assert!(is_pending(&pool, behind_head), "protocol head makes the validity lane executable");
+        assert_eq!(pool.validity.pool.read().lane_cursor(&lane).map(|c| c.next_nonce), Some(1));
+
+        let error = add_err(&pool, oversized_replacement).await;
+        assert!(matches!(error, PoolErrorKind::DiscardedOnInsert), "{error:?}");
+        assert_gone(&pool, head);
+        assert!(is_queued(&pool, behind_head), "discarded replacement must re-anchor the lane");
+        assert!(!is_pending(&pool, behind_head));
+        assert_eq!(pool.validity.pool.read().lane_cursor(&lane), Some(LaneCursor::at(0)));
+        assert!(!pool.validity.pool.read().is_shared_lane(&lane));
+
+        let executable_c = add(&pool, validity_1559(&sender_c, 0, 4_000)).await;
+        assert_store(&pool, executable_c, PoolStore::Validity);
+        assert_store(&pool, executable_b, PoolStore::Validity);
+        assert_gone(&pool, behind_head);
+    }
+
+    #[tokio::test]
+    async fn discarded_sidecar_insert_re_anchors_other_evicted_validity_lane() {
+        let filler = signer();
+        let other = signer();
+        let newcomer_sender = signer();
+        let channel = U256::from(8);
+        let other_lane = (other.address(), channel);
+
+        let filler_tx = sized_self_paid_eoa_base_tx(&filler, channel, 0, 10_000, 4_096);
+        let other_head = sized_self_paid_eoa_base_tx(&other, channel, 0, 4_000, 0);
+        let oversized_newcomer =
+            sized_self_paid_eoa_base_tx(&newcomer_sender, channel, 0, 5_000, 4_096);
+        let sidecar_byte_limit = filler_tx.size() + other_head.size() + 2_048;
+        assert!(filler_tx.size() + oversized_newcomer.size() > sidecar_byte_limit);
+
+        let config = PoolConfig {
+            pending_limit: SubPoolLimit::new(100, sidecar_byte_limit),
+            ..PoolConfig::default()
+        };
+        let (pool, client) = build_integration_pool_with_config(config);
+        for account in [&filler, &other, &newcomer_sender] {
+            fund(&client, account.address());
+        }
+
+        add(&pool, filler_tx).await;
+        let head = add(&pool, other_head).await;
+        let behind_head = add(&pool, validity_base_tx(&other, channel, 1, 5_000)).await;
+        assert!(is_pending(&pool, behind_head));
+
+        let error = add_err(&pool, oversized_newcomer).await;
+        assert!(matches!(error, PoolErrorKind::DiscardedOnInsert), "{error:?}");
+        assert_gone(&pool, head);
+        assert!(is_queued(&pool, behind_head));
+        assert!(!is_pending(&pool, behind_head));
+        assert_eq!(pool.validity.pool.read().lane_cursor(&other_lane), Some(LaneCursor::at(0)));
+        assert!(!pool.validity.pool.read().is_shared_lane(&other_lane));
     }
 
     #[tokio::test]
@@ -7072,6 +7738,125 @@ mod tests {
         let validity3 = add(&pool, validity_1559(&signer, 3, 1_000)).await;
         assert!(is_queued(&pool, validity3) && is_queued(&pool, standard4));
         assert_eq!(best_hashes(&pool), vec![unrelated]);
+    }
+
+    /// A build reads a bridged run only as far as it yields: creating the
+    /// iterator holds none of the run, and a descendant admitted mid-build
+    /// waits for the next build.
+    #[tokio::test]
+    async fn best_transactions_snapshot_does_not_hold_unreached_bridged_runs() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let validity0 = add(&pool, validity_1559(&signer, 0, 1_000)).await;
+        let mut run = Vec::new();
+        for nonce in 1..=8 {
+            run.push(add(&pool, signed_1559(&signer, nonce)).await);
+        }
+        let queued: Vec<_> = run.iter().map(|hash| pool.get(hash).expect("queued")).collect();
+        let held = |queued: &[Arc<ValidPoolTransaction<_>>]| {
+            queued.iter().map(Arc::strong_count).collect::<Vec<_>>()
+        };
+        let before = held(&queued);
+
+        let mut best = pool.best_transactions();
+        assert_eq!(held(&queued), before, "the snapshot holds none of the queued run");
+
+        let late = add(&pool, signed_1559(&signer, 9)).await;
+        let yielded: Vec<_> =
+            std::iter::from_fn(|| best.next()).map(|transaction| *transaction.hash()).collect();
+        assert_eq!(
+            yielded,
+            std::iter::once(validity0).chain(run.iter().copied()).collect::<Vec<_>>()
+        );
+        assert!(!yielded.contains(&late), "a mid-build arrival waits for the next build");
+        assert!(best_hashes(&pool).contains(&late));
+    }
+
+    /// Replaces the unread `run[1]` with `replacement` after a build snapshots, then drains it:
+    /// the build stops at the replaced slot without skipping to `run[2]`, and the next build
+    /// yields the replacement and the rest of the run in nonce order.
+    async fn assert_mid_build_replacement_waits(
+        pool: &IntegrationPool,
+        head: TxHash,
+        run: [TxHash; 3],
+        replacement: BasePooledTransaction,
+    ) {
+        let mut best = pool.best_transactions();
+        let replacement = add(pool, replacement).await;
+        assert_gone(pool, run[1]);
+        let yielded: Vec<_> =
+            std::iter::from_fn(|| best.next()).map(|transaction| *transaction.hash()).collect();
+        assert_eq!(yielded, vec![head, run[0]]);
+        assert_eq!(best_hashes(pool), vec![head, run[0], replacement, run[2]]);
+    }
+
+    #[tokio::test]
+    async fn a_protocol_member_replaced_mid_build_waits_for_the_next_build() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let head = add(&pool, validity_1559(&signer, 0, 1_000)).await;
+        let mut run = [TxHash::ZERO; 3];
+        for (index, nonce) in (1..=3).enumerate() {
+            run[index] = add(&pool, signed_1559_with_fees(&signer, nonce, 1_000, 100)).await;
+        }
+        let replacement = signed_1559_with_fees(&signer, 2, 2_000, 200);
+        assert_mid_build_replacement_waits(&pool, head, run, replacement).await;
+    }
+
+    #[tokio::test]
+    async fn a_sidecar_member_replaced_mid_build_waits_for_the_next_build() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let channel = U256::from(3);
+        let head = add(&pool, validity_base_tx(&signer, channel, 0, 1_000)).await;
+        let mut run = [TxHash::ZERO; 3];
+        for (index, nonce) in (1..=3).enumerate() {
+            run[index] = add(&pool, self_paid_eoa_base_tx(&signer, channel, nonce, 0, 1_000)).await;
+        }
+        let replacement = self_paid_eoa_base_tx(&signer, channel, 2, 0, 2_000);
+        assert_mid_build_replacement_waits(&pool, head, run, replacement).await;
+    }
+
+    /// A sidecar admission racing a build's snapshot: holding the validity pool pauses the
+    /// admission inside its cross-store lookup, after validation, and the build after it has
+    /// taken the sidecar guard, so the build snapshots before the newcomer is inserted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_sidecar_member_admitted_while_a_build_snapshots_waits_for_the_next_build() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let channel = U256::from(3);
+        let head = add(&pool, validity_base_tx(&signer, channel, 0, 1_000)).await;
+        let member = add(&pool, self_paid_eoa_base_tx(&signer, channel, 1, 0, 1_000)).await;
+        let late = self_paid_eoa_base_tx(&signer, channel, 2, 0, 1_000);
+        let late_hash = *late.hash();
+
+        let validity = pool.validity.pool.write();
+        let admission = tokio::spawn({
+            let pool = pool.clone();
+            async move { add(&pool, late).await }
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        let (drain, drain_signal) = std::sync::mpsc::channel::<()>();
+        let build = std::thread::spawn({
+            let pool = pool.clone();
+            move || {
+                let mut best = pool.best_transactions();
+                drain_signal.recv().unwrap();
+                std::iter::from_fn(|| best.next())
+                    .map(|transaction| *transaction.hash())
+                    .collect::<Vec<_>>()
+            }
+        });
+        // The build holds the sidecar guard while it waits for the validity pool.
+        while pool.sidecar.pool.try_write().is_some() {
+            std::thread::yield_now();
+        }
+        drop(validity);
+        admission.await.unwrap();
+        drain.send(()).unwrap();
+
+        assert_eq!(build.join().unwrap(), vec![head, member]);
+        assert_eq!(best_hashes(&pool), vec![head, member, late_hash]);
     }
 
     /// The reviewer's second case: a waiting validity head must not starve
@@ -7440,6 +8225,40 @@ mod tests {
         assert!(is_delegated_validity_rejection(&error), "{error:?}");
     }
 
+    #[tokio::test]
+    async fn creating_a_sponsored_senders_account_keeps_its_validity_transactions() {
+        let (pool, client) = build_integration_pool();
+        // A sponsored sender needs no account in state.
+        let sender = signer();
+        let payer = funded_signer(&client);
+        let channel = add(
+            &pool,
+            sponsored_eoa_base_tx(&sender, &payer, U256::from(7), 1_000)
+                .with_validity_predicates(resting_predicates()),
+        )
+        .await;
+        assert_store(&pool, channel, PoolStore::Validity);
+
+        // A canonical block funds the sender, creating its account without code.
+        let mut bundle = revm::database::BundleState::default();
+        bundle.state.insert(
+            sender.address(),
+            revm::database::BundleAccount {
+                info: Some(revm::state::AccountInfo {
+                    balance: U256::from(1),
+                    ..Default::default()
+                }),
+                original_info: None,
+                storage: Default::default(),
+                status: revm::database::AccountStatus::InMemoryChange,
+            },
+        );
+        let removed = pool.apply_state_diff(&AccountStateDiff::collect(&bundle));
+
+        assert!(removed.is_empty(), "{removed:?}");
+        assert_store(&pool, channel, PoolStore::Validity);
+    }
+
     mod dormancy {
         use revm::{
             database::{AccountStatus, TransitionAccount, states::StorageSlot},
@@ -7579,9 +8398,9 @@ mod tests {
             let build = begin(&pool, 2);
             let mut best = snapshot(&pool, &build);
 
-            best.wake_by_state(&slot_written(OTHER_SLOT));
+            assert!(!best.wake_by_state(&slot_written(OTHER_SLOT)));
             assert!(commit_all(&mut best).is_empty(), "an unrelated write wakes nothing");
-            best.wake_by_state(&slot_written(SLOT));
+            assert!(best.wake_by_state(&slot_written(SLOT)));
             assert_eq!(commit_all(&mut best), vec![parked]);
         }
 
@@ -8622,6 +9441,156 @@ mod tests {
             ValidityPoolFullReason::PriorityFeeTooLow { min_priority_fee_per_gas: 10_001 }
         );
         assert_store(&pool, incumbent, PoolStore::Validity);
+    }
+
+    /// Commits block 1 mining `mined` while canonical maintenance is stalled inside reth's own
+    /// pool update, and spawns `admit` inside that window. Returns the admission's result.
+    ///
+    /// Holding reth's pool lock stalls that update, so whatever maintenance does before it is
+    /// observable as a stable state. `admit` is spawned only after `mined` has left the lane
+    /// stores and maintenance has released the admission lock, which it does not take again
+    /// until reth's update returns. Maintenance completes only once the admission holds that
+    /// lock or has finished.
+    async fn admit_during_stalled_maintenance<R: Send + 'static>(
+        pool: &IntegrationPool,
+        changed_accounts: Vec<ChangedAccount>,
+        mined: TxHash,
+        admit: impl FnOnce() -> tokio::task::JoinHandle<R>,
+    ) -> R {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let admission = {
+            let reth_pool = pool.protocol_pool.inner().get_pool_data();
+            let maintenance = {
+                let pool = pool.clone();
+                std::thread::spawn(move || commit_block(&pool, 1, changed_accounts, vec![mined]))
+            };
+            while in_sidecar_pool(pool, mined) || in_validity_pool(pool, mined) {
+                assert!(
+                    Instant::now() < deadline,
+                    "mined capacity was not freed before reth's pool update"
+                );
+                std::thread::yield_now();
+            }
+            // Pruning runs under the admission lock, so taking it waits out the prune. From
+            // here on, maintenance is held at reth's pool lock and any holder of the admission
+            // lock is the admission spawned below.
+            drop(pool.protocol_admission_lock.lock());
+            let admission = admit();
+            while !(admission.is_finished() || pool.protocol_admission_lock.is_locked()) {
+                assert!(Instant::now() < deadline, "admission never reached the admission lock");
+                std::thread::yield_now();
+            }
+            drop(reth_pool);
+            maintenance.join().unwrap();
+            admission
+        };
+        admission.await.unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn canonical_prune_frees_validity_capacity_before_a_concurrent_admission() {
+        let (pool, client) = build_integration_pool();
+        let pool = pool.with_validity_pool_limits(ValidityPoolLimits::inherit().with_max_txs(2));
+        let mined_signer = funded_signer(&client);
+        let mined = add(&pool, validity_1559(&mined_signer, 0, 10_000)).await;
+        let resident = add(&pool, validity_1559(&funded_signer(&client), 0, 1_000)).await;
+        let newcomer_tx = validity_1559(&funded_signer(&client), 0, 5_000);
+        let newcomer = *newcomer_tx.hash();
+
+        let changed_accounts = vec![account_at(mined_signer.address(), 1)];
+        admit_during_stalled_maintenance(&pool, changed_accounts, mined, || {
+            let pool = pool.clone();
+            tokio::spawn(async move {
+                pool.add_transaction(TransactionOrigin::External, newcomer_tx).await
+            })
+        })
+        .await
+        .unwrap();
+
+        assert_gone(&pool, mined);
+        assert_store(&pool, resident, PoolStore::Validity);
+        assert_store(&pool, newcomer, PoolStore::Validity);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn canonical_prune_rejects_a_mined_transaction_validated_before_its_block() {
+        let (pool, client) = build_integration_pool();
+        let transaction = self_paid_eoa_base_tx(
+            &funded_signer(&client),
+            TxBaseConstants::NONCE_KEY_MAX,
+            0,
+            INTEGRATION_POOL_NOW_MS + TxBaseConstants::NONCE_FREE_MAX_EXPIRY_WINDOW,
+            1_000,
+        );
+        let mined = add(&pool, transaction.clone()).await;
+        // A second submission validated against the pre-block state still passes validation.
+        let balance_epoch = pool.sidecar.pool.read().balance_epoch();
+        let stale =
+            pool.validator().validate_transaction(TransactionOrigin::External, transaction).await;
+        assert!(stale.is_valid());
+
+        let readmission = admit_during_stalled_maintenance(&pool, Vec::new(), mined, || {
+            let pool = pool.clone();
+            tokio::task::spawn_blocking(move || {
+                pool.add_validated_lane_transaction(
+                    PoolStore::Sidecar,
+                    stale,
+                    TransactionOrigin::External,
+                    balance_epoch,
+                )
+                .map(|_| ())
+            })
+        })
+        .await;
+
+        let error = readmission.unwrap_err().kind;
+        assert!(matches!(error, PoolErrorKind::AlreadyImported), "{error:?}");
+        assert_gone(&pool, mined);
+    }
+
+    /// Mining a sidecar head moves the validity successor on its channel to the front of the
+    /// channel. A concurrent admission that re-syncs the channel while reth's update is still
+    /// running must see that move; re-anchoring on the pre-block cursor would put the successor
+    /// behind a gap, where validity-pool eviction ranks it below every executable transaction.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn canonical_prune_reanchors_channel_validity_lanes_before_reth_update() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let channel = U256::from(3);
+        let lane = (signer.address(), channel);
+        let sidecar0 = add(&pool, self_paid_eoa_base_tx(&signer, channel, 0, 0, 1_000)).await;
+        let successor = add(&pool, validity_base_tx(&signer, channel, 1, 1_000)).await;
+        assert!(is_pending(&pool, successor));
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let reth_pool = pool.protocol_pool.inner().get_pool_data();
+        let maintenance = {
+            let pool = pool.clone();
+            std::thread::spawn(move || commit_block(&pool, 1, Vec::new(), vec![sidecar0]))
+        };
+        while in_sidecar_pool(&pool, sidecar0) {
+            assert!(Instant::now() < deadline, "the sidecar head was not pruned");
+            std::thread::yield_now();
+        }
+        {
+            // Maintenance is now held at reth's pool lock. Taking the admission lock waits out
+            // the early locked section, then re-syncs the channel as a sidecar admission on it
+            // would.
+            let _admission = pool.protocol_admission_lock.lock();
+            pool.sync_validity_lanes([(lane, None)], false);
+            let validity = pool.validity.pool.read();
+            assert_eq!(validity.lane_cursor(&lane).map(|cursor| cursor.state_nonce), Some(1));
+            assert!(
+                validity.pending_transactions().iter().any(|tx| *tx.hash() == successor),
+                "the successor fell behind a gap"
+            );
+        }
+        drop(reth_pool);
+        maintenance.join().unwrap();
+
+        assert_gone(&pool, sidecar0);
+        assert_store(&pool, successor, PoolStore::Validity);
+        assert!(is_pending(&pool, successor));
     }
 
     #[tokio::test]
