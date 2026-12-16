@@ -464,6 +464,9 @@ where
                 .collect::<Vec<_>>()
         };
         let base_fee = self.protocol_pool.block_info().pending_basefee;
+        self.release_orphans_before_balance_eviction(
+            diffs.iter().filter_map(|diff| Some((diff.address, diff.balance?))),
+        );
         let dropped = {
             let mut guard = self.guard.write();
             let mut dropped = guard.invalidate_exact(exact);
@@ -999,10 +1002,42 @@ where
     /// [`Self::reconcile_guard`] sweep can take many blocks to reach their
     /// records, so a payer at its limit is checked on demand. Runs under
     /// `protocol_admission_lock` with no store lock held.
+    ///
+    /// A payer is checked at most once per canonical update, so one that stays
+    /// at its limit is rejected without store lookups on every retry; see
+    /// [`MempoolGuard::payer_records_blocking`]. A reservation orphaned after
+    /// that check is released by the first admission the payer's limits would
+    /// reject after the next canonical update, unless the sweep reaches it
+    /// first.
     fn release_payer_orphans(&self, admission: &Admission) {
         let blocking = self.guard.read().payer_records_blocking(admission);
-        if !blocking.is_empty() {
-            self.release_orphans(blocking);
+        if blocking.is_empty() {
+            return;
+        }
+        self.release_orphans(blocking);
+        self.guard.write().mark_payer_checked(admission.payer);
+    }
+
+    /// Releases the orphaned records of every balance-bounded payer whose new
+    /// balance in `balances` no longer covers its reservations, before
+    /// [`MempoolGuard::on_balance_changed`] evicts for it. An orphan still
+    /// counts toward the payer's reserved sum, so without this a pooled
+    /// transaction could be evicted to cover one no store holds. Payers whose
+    /// new balance covers their reservations cost one book lookup. Runs under
+    /// `protocol_admission_lock` with no store lock held.
+    fn release_orphans_before_balance_eviction(
+        &self,
+        balances: impl IntoIterator<Item = (Address, U256)>,
+    ) {
+        let exceeding: Vec<TxHash> = {
+            let guard = self.guard.read();
+            balances
+                .into_iter()
+                .flat_map(|(payer, balance)| guard.payer_records_exceeding(payer, balance))
+                .collect()
+        };
+        if !exceeding.is_empty() {
+            self.release_orphans(exceeding);
         }
     }
 
@@ -2717,6 +2752,9 @@ where
             for hash in &mined_transactions {
                 mined_fence.remove(hash);
             }
+            // Reth's update is done and may have dropped transactions without
+            // reporting them, so payers at a limit are checked for orphans again.
+            self.guard.write().reset_payer_checks();
             // Re-anchor protocol-nonce validity lanes to the new account nonces,
             // and re-check every lane that relied on a standard pending run the
             // protocol pool may have reshuffled on its own. On a reorg only the
@@ -2758,6 +2796,9 @@ where
             accounts.iter().map(|account| (account.address, account.balance)),
         );
         let base_fee = self.protocol_pool.block_info().pending_basefee;
+        self.release_orphans_before_balance_eviction(
+            accounts.iter().map(|account| (account.address, account.balance)),
+        );
         {
             let mut guard = self.guard.write();
             for account in &accounts {
@@ -4669,7 +4710,8 @@ mod tests {
 
     /// An allowlisted payer is also bounded by its balance. A reservation whose
     /// transaction left the protocol pool unobserved must not make the payer
-    /// look unable to fund its next transaction.
+    /// look unable to fund its next transaction, while one whose transaction is
+    /// pooled does.
     #[tokio::test]
     async fn orphaned_reservation_does_not_block_an_allowlisted_payers_balance() {
         let payer = signer();
@@ -4688,21 +4730,180 @@ mod tests {
             ExtendedAccount::new(0, max_cost * U256::from(3) / U256::from(2)),
         );
 
-        let live = add(&pool, sponsored(&first_sender)).await;
+        let orphan = add(&pool, sponsored(&first_sender)).await;
+        pool.protocol_pool.remove_transactions(vec![orphan]);
+        assert!(pool.get(&orphan).is_none());
+        assert!(pool.guard.read().contains(&orphan));
+
+        let funded = add(&pool, sponsored(&second_sender)).await;
+        assert_store(&pool, funded, PoolStore::Protocol);
+        assert!(!pool.guard.read().contains(&orphan));
+
         let error = pool
-            .add_transaction(TransactionOrigin::External, sponsored(&second_sender))
+            .add_transaction(TransactionOrigin::External, sponsored(&third_sender))
             .await
             .expect_err("a live reservation uses up the payer's balance");
         assert!(error.to_string().contains("cannot fund"), "{error}");
-        assert!(pool.guard.read().contains(&live));
+        assert!(pool.guard.read().contains(&funded));
+    }
 
-        pool.protocol_pool.remove_transactions(vec![live]);
-        assert!(pool.get(&live).is_none());
-        assert!(pool.guard.read().contains(&live));
+    /// A payer that stays at its limit is checked against the stores once per
+    /// canonical update, not on every retry. A reservation orphaned after that
+    /// check keeps counting until the next canonical update, and the payer's
+    /// first submission after it releases the reservation, before the reconcile
+    /// sweep reaches it.
+    #[tokio::test]
+    async fn at_limit_payer_is_checked_for_orphans_once_per_canonical_update() {
+        let two_pending =
+            PoolConfig { pending_limit: SubPoolLimit::new(2, usize::MAX), ..PoolConfig::default() };
+        let (pool, client) = build_integration_pool_with_config(two_pending);
+        let pool =
+            pool.with_guard_limits(GuardLimits { payment_limit: 1, ..GuardLimits::default() });
+        // Two sweep batches of records in no store, so the pass that starts at
+        // block 1 is still running at block 2 on a snapshot that predates the
+        // payer's transaction.
+        for index in 0..GUARD_RECONCILE_BATCH * 2 {
+            let account = Address::from_word(B256::from(U256::from(index + 1)));
+            pool.guard
+                .write()
+                .try_admit(Admission {
+                    hash: B256::from(U256::from(index + 1)),
+                    sender: account,
+                    payer: account,
+                    payer_allowlisted: false,
+                    payer_balance: U256::from(1_000),
+                    max_cost: U256::from(1),
+                    fee_caps: FeeCaps::default(),
+                    watch_set: WatchSet::new(),
+                })
+                .unwrap();
+        }
+        commit_block(&pool, 1, vec![], vec![]);
 
-        let funded = add(&pool, sponsored(&third_sender)).await;
-        assert_store(&pool, funded, PoolStore::Protocol);
-        assert!(!pool.guard.read().contains(&live));
+        let [payer, high_payer, mid_payer] = std::array::from_fn(|_| funded_signer(&client));
+        let protocol_tx = |signer: &PrivateKeySigner, max_fee_per_gas: u128| {
+            self_paid_eoa_base_tx(signer, U256::ZERO, 0, 0, max_fee_per_gas)
+        };
+        let retry = || self_paid_eoa_base_tx(&payer, U256::from(1), 0, 0, 5_000);
+        let rejected_at_limit = |error: PoolError| {
+            assert!(error.to_string().contains("payment limit"), "{error}");
+        };
+
+        // The payer's only transaction is pooled: it is at its limit, and the
+        // check finds nothing to release.
+        let first = add(&pool, protocol_tx(&payer, 1_000)).await;
+        rejected_at_limit(
+            pool.add_transaction(TransactionOrigin::External, retry()).await.unwrap_err(),
+        );
+
+        // reth then evicts that transaction over capacity, in the same block.
+        add(&pool, protocol_tx(&high_payer, 3_000)).await;
+        add(&pool, protocol_tx(&mid_payer, 2_000)).await;
+        assert!(pool.get(&first).is_none(), "reth evicts the lowest fee");
+        rejected_at_limit(
+            pool.add_transaction(TransactionOrigin::External, retry()).await.unwrap_err(),
+        );
+        assert!(pool.guard.read().contains(&first), "the payer is not checked again this block");
+
+        commit_block(&pool, 2, vec![], vec![]);
+        assert!(pool.guard.read().contains(&first), "the sweep has not reached the orphan");
+        let reused = add(&pool, retry()).await;
+        assert_store(&pool, reused, PoolStore::Sidecar);
+        assert!(pool.guard.read().contains(&reused));
+        assert!(!pool.guard.read().contains(&first), "the orphan is released");
+    }
+
+    /// A canonical balance drop makes a balance-bounded payer shed reservations
+    /// until the rest fit. A reservation whose transaction reth evicted over
+    /// capacity is shed first: the pooled transactions it sponsors stay, even
+    /// though they tip less than the evicted one did.
+    #[tokio::test]
+    async fn balance_drop_releases_an_orphaned_reservation_before_evicting_pooled_transactions() {
+        for through_state_diff in [true, false] {
+            let payer = signer();
+            let two_pending = PoolConfig {
+                pending_limit: SubPoolLimit::new(2, usize::MAX),
+                ..PoolConfig::default()
+            };
+            let (pool, client) = build_integration_pool_full(
+                two_pending,
+                false,
+                PoolPolicies {
+                    allowlisted_payers: vec![payer.address()],
+                    ..PoolPolicies::default()
+                },
+            );
+            let [orphan_sender, low_sender, mid_sender, high_payer, mid_payer] =
+                std::array::from_fn(|_| funded_signer(&client));
+            let sponsored = |sender: &PrivateKeySigner, nonce_key: U256, tip: u128| {
+                sign_sponsored_base_tx(
+                    sender,
+                    &payer,
+                    TxBase {
+                        chain_id: test_chain_id(),
+                        sender: None,
+                        nonce_key,
+                        nonce_sequence: 0,
+                        valid_after: 0,
+                        valid_before: 0,
+                        max_priority_fee_per_gas: tip,
+                        max_fee_per_gas: 1_000,
+                        gas_limit: 1_000_000,
+                        account_changes: Vec::new(),
+                        calls: Vec::new(),
+                        metadata: Bytes::new(),
+                        payer: Some(payer.address()),
+                    },
+                )
+            };
+            let protocol_tx = |signer: &PrivateKeySigner, max_fee_per_gas: u128| {
+                self_paid_eoa_base_tx(signer, U256::ZERO, 0, 0, max_fee_per_gas)
+            };
+            let reserved = |hash: TxHash| {
+                let transaction = pool.get(&hash).unwrap();
+                transaction.transaction.limit_class().unwrap().max_cost
+            };
+            fund(&client, payer.address());
+
+            let orphan = add(&pool, sponsored(&orphan_sender, U256::ZERO, 5)).await;
+            let low = add(&pool, sponsored(&low_sender, U256::from(1), 1)).await;
+            let mid = add(&pool, sponsored(&mid_sender, U256::from(1), 2)).await;
+            // Every sponsored transaction reserves the same amount.
+            let max_cost = reserved(orphan);
+            assert_eq!([reserved(low), reserved(mid)], [max_cost; 2]);
+            add(&pool, protocol_tx(&high_payer, 3_000)).await;
+            add(&pool, protocol_tx(&mid_payer, 2_000)).await;
+            assert!(pool.get(&orphan).is_none(), "reth evicts the lowest protocol tip");
+            assert!(pool.guard.read().contains(&orphan), "its reservation is left behind");
+            assert_store(&pool, low, PoolStore::Sidecar);
+            assert_store(&pool, mid, PoolStore::Sidecar);
+
+            // The payer can now fund two of its three reservations.
+            let balance = max_cost * U256::from(2);
+            if through_state_diff {
+                let removed = pool.apply_state_diff(&[AccountStateDiff {
+                    address: payer.address(),
+                    balance: Some(balance),
+                    ..AccountStateDiff::new(payer.address())
+                }]);
+                assert!(removed.is_empty(), "no pooled transaction is evicted");
+            } else {
+                pool.update_accounts(vec![ChangedAccount {
+                    address: payer.address(),
+                    nonce: 0,
+                    balance,
+                }]);
+            }
+
+            assert!(
+                !pool.guard.read().contains(&orphan),
+                "{through_state_diff}: the orphan is released"
+            );
+            for live in [low, mid] {
+                assert_store(&pool, live, PoolStore::Sidecar);
+                assert!(pool.guard.read().contains(&live), "{through_state_diff}: {live}");
+            }
+        }
     }
 
     #[tokio::test]
