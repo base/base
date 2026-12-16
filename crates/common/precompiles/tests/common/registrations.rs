@@ -149,6 +149,23 @@ macro_rules! golden_tests {
         $crate::golden_tests!($suite;
             golden_seize_reverts_zero_from,
             golden_permit_charges_recovery_gas,
+            golden_update_multiplier_unprivileged_requires_role,
+            golden_multiplier_lazily_flips_at_maturity,
+            golden_new_ui_multiplier_and_effective_at_reads,
+            golden_balance_of_ui_and_total_supply_ui_scale_by_effective_multiplier,
+            golden_update_ui_multiplier_reverts_invalid_multiplier,
+            golden_update_ui_multiplier_reverts_effective_at_in_past,
+            golden_update_ui_multiplier_reverts_effective_at_too_far,
+            golden_update_ui_multiplier_reverts_schedule_overlap,
+            golden_update_ui_multiplier_unprivileged_requires_role,
+            golden_cancel_ui_multiplier_update_reverts_when_none,
+            golden_cancel_ui_multiplier_update_reverts_when_already_matured,
+            golden_cancel_ui_multiplier_update_unprivileged_requires_role,
+            golden_supports_interface_true_for_erc165_and_erc8056_ids,
+            golden_supports_interface_false_for_unrelated_id,
+            golden_supports_interface_true_for_conversion_extension_id,
+            golden_to_ui_amount_and_from_ui_amount_alias_conversions,
+            golden_max_ui_multiplier_returns_uint128_max,
         );
     };
     (stablecoin, $suite:expr) => {
