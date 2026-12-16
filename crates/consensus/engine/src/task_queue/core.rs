@@ -707,14 +707,6 @@ mod tests {
 
     #[rstest]
     #[case(SyncStartError::RpcError(TransportErrorKind::backend_gone()))]
-    #[case(SyncStartError::RpcError(TransportErrorKind::http_error(429, String::new())))]
-    #[case(SyncStartError::RpcError(TransportErrorKind::http_error(500, String::new())))]
-    #[case(SyncStartError::RpcError(TransportErrorKind::http_error(502, String::new())))]
-    #[case(SyncStartError::RpcError(TransportErrorKind::http_error(503, String::new())))]
-    #[case(SyncStartError::RpcError(TransportErrorKind::http_error(504, String::new())))]
-    #[case(SyncStartError::RpcError(TransportErrorKind::http_error(520, String::new())))]
-    #[case(SyncStartError::RpcError(TransportErrorKind::http_error(524, String::new())))]
-    #[case(SyncStartError::RpcError(TransportErrorKind::http_error(599, String::new())))]
     #[case(SyncStartError::BlockNotFound(Default::default()))]
     #[case(SyncStartError::ForkchoiceCheckpoint(ForkchoiceCheckpointError::Unavailable("offline".into())))]
     fn transient_reset_reads_are_retryable(#[case] error: SyncStartError) {
@@ -725,15 +717,22 @@ mod tests {
     #[case(400, false)]
     #[case(401, false)]
     #[case(429, true)]
+    #[case(500, true)]
     #[case(501, false)]
+    #[case(502, true)]
+    #[case(503, true)]
+    #[case(504, true)]
+    #[case(520, true)]
     #[case(524, true)]
+    #[case(599, true)]
     #[case(600, false)]
-    fn retry_after_does_not_change_http_reset_policy(#[case] status: u16, #[case] retry: bool) {
-        let rpc = TransportErrorKind::http_error_with_retry_after(
-            status,
-            String::new(),
-            Some(Duration::from_secs(1)),
-        );
+    fn http_reset_policy(
+        #[case] status: u16,
+        #[case] retry: bool,
+        #[values(None, Some(Duration::from_secs(1)))] retry_after: Option<Duration>,
+    ) {
+        let rpc =
+            TransportErrorKind::http_error_with_retry_after(status, String::new(), retry_after);
         assert_eq!(
             EngineResetError::SyncStart(SyncStartError::RpcError(rpc)).is_transient(),
             retry
@@ -741,9 +740,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case(SyncStartError::RpcError(TransportErrorKind::http_error(401, String::new())).into())]
-    #[case(SyncStartError::RpcError(TransportErrorKind::http_error(501, String::new())).into())]
-    #[case(SyncStartError::RpcError(TransportErrorKind::http_error(600, String::new())).into())]
     #[case(SyncStartError::RpcError(TransportErrorKind::non_retryable_str("invalid request")).into())]
     #[case(SyncStartError::TooDeepReorg { previous_unsafe_origin: 100, walked_origin: 1 }.into())]
     #[case(SyncStartError::FinalizedL1OriginNotCanonical(B256::ZERO).into())]

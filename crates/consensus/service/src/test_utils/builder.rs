@@ -116,8 +116,7 @@ pub struct HarnessBuilder {
     scripted_el_responses: Vec<ScriptedForkchoiceResponse>,
     initial_safedb: Vec<SafeHeadResponse>,
     initial_l2_head: L2BlockInfo,
-    reset_recovery_support: bool,
-    system_config_misses: usize,
+    reset_config_misses: Option<usize>,
     sequencer_stopped: bool,
 }
 
@@ -128,8 +127,7 @@ impl Default for HarnessBuilder {
             scripted_el_responses: Vec::new(),
             initial_safedb: Vec::new(),
             initial_l2_head: L2BlockInfo::default(),
-            reset_recovery_support: false,
-            system_config_misses: 0,
+            reset_config_misses: None,
             sequencer_stopped: false,
         }
     }
@@ -184,14 +182,9 @@ impl HarnessBuilder {
     /// succeed with the in-memory fakes, this seeds a default `Latest` L2 block and pins
     /// `genesis.l2.hash` to the hash of a default consensus header (the hash the default L2
     /// block resolves to). Off by default so unrelated tests keep the zero-hash genesis.
-    pub fn with_reset_recovery_support(mut self) -> Self {
-        self.reset_recovery_support = true;
-        self
-    }
-
-    /// Makes the first `count` pipeline reset config reads fail temporarily.
-    pub const fn with_system_config_misses(mut self, count: usize) -> Self {
-        self.system_config_misses = count;
+    /// The first `config_misses` pipeline config reads fail temporarily.
+    pub const fn with_reset_recovery_support(mut self, config_misses: usize) -> Self {
+        self.reset_config_misses = Some(config_misses);
         self
     }
 
@@ -210,7 +203,7 @@ impl HarnessBuilder {
         // it fetches the Latest L2 block (populated below as Block::default()) and verifies
         // its hash against genesis.l2.hash.  A mismatch produces InvalidGenesisHash and the
         // engine actor exits instead of recovering — defeating regression tests.
-        let config = Arc::new(if self.reset_recovery_support {
+        let config = Arc::new(if self.reset_config_misses.is_some() {
             RollupConfig {
                 genesis: ChainGenesis {
                     l2: BlockNumHash { number: 0, hash: ConsensusHeader::default().hash_slow() },
@@ -228,8 +221,8 @@ impl HarnessBuilder {
         fake_engine_client
             .set_l2_block_info_by_label(BlockNumberOrTag::Latest, self.initial_l2_head);
         let mut pipeline = new_test_pipeline();
-        pipeline.l2_chain_provider.system_config_misses = self.system_config_misses;
-        if self.reset_recovery_support {
+        if let Some(misses) = self.reset_config_misses {
+            pipeline.l2_chain_provider.system_config_misses = misses;
             fake_engine_handle.set_l2_block_by_label(BlockNumberOrTag::Latest, Default::default());
             // The pipeline walks back to genesis and looks up its system config by hash.
             pipeline

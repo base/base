@@ -176,7 +176,7 @@ async fn l5_no_cross_actor_deadlock() {
     let node_id = driver
         .spawn_node(
             NodeMode::Validator,
-            HarnessBuilder::new().with_reset_recovery_support().with_scripted_el_responses([
+            HarnessBuilder::new().with_reset_recovery_support(0).with_scripted_el_responses([
                 syncing_fcu(),
                 valid_fcu(),
                 valid_fcu(),
@@ -223,7 +223,7 @@ async fn sequencer_recovers_when_el_becomes_ready_after_bootstrap_probe() {
         .spawn_node(
             NodeMode::Sequencer,
             HarnessBuilder::new()
-                .with_reset_recovery_support()
+                .with_reset_recovery_support(0)
                 .with_sequencer_stopped(true)
                 .with_initial_l2_head(initial_head)
                 .with_scripted_el_responses(
@@ -278,40 +278,6 @@ async fn sequencer_recovers_when_el_becomes_ready_after_bootstrap_probe() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn engine_reset_waits_for_pipeline_backoff_before_recording_genesis() {
-    let mut driver = Driver::new();
-    let node = driver
-        .spawn_node(
-            NodeMode::Validator,
-            HarnessBuilder::new()
-                .with_reset_recovery_support()
-                .with_system_config_misses(2)
-                .with_scripted_el_responses([invalid_fcu(), valid_fcu()]),
-        )
-        .await;
-    let harness = driver.harness(node);
-    let db = harness.fake_safedb_handle().clone();
-    let (attributes, _) = harness.fake_l1().derive(block(1, B256::ZERO, hash_for(1), 1));
-    harness
-        .engine_request_sender()
-        .send(EngineActorRequest::ProcessDerivedAttributesRequest(Box::new(attributes)))
-        .await
-        .unwrap();
-
-    // The invalid forkchoice triggers an engine reset. Two unavailable config reads
-    // should delay acceptance by 100 + 200 ms, even though the engine is ready.
-    driver.tick(299).await;
-    assert!(db.latest().await.is_none());
-    assert!(matches!(
-        driver.harness(node).derivation_state().await,
-        DerivationState::AwaitingSignal | DerivationState::AwaitingSignalAndELSync
-    ));
-    driver.tick(10).await;
-    let accepted = db.latest().await.unwrap();
-    assert_eq!(accepted.safe_head.hash, ConsensusHeader::default().hash_slow());
-}
-
-#[tokio::test(start_paused = true)]
 async fn e2e_invalid_fcu_reset_and_recovery() {
     // Regression: 2026-06-25 mainnet incident.
     //
@@ -329,7 +295,7 @@ async fn e2e_invalid_fcu_reset_and_recovery() {
         .spawn_node(
             NodeMode::Validator,
             HarnessBuilder::new()
-                .with_reset_recovery_support()
+                .with_reset_recovery_support(2)
                 .with_scripted_el_responses([invalid_fcu(), valid_fcu()]),
         )
         .await;
@@ -352,7 +318,16 @@ async fn e2e_invalid_fcu_reset_and_recovery() {
         .await
         .expect("engine actor must accept the derived attributes");
 
-    driver.tick(50).await;
+    // Two unavailable config reads delay pipeline acceptance by 100 + 200 ms.
+    driver.tick(299).await;
+    let harness = driver.harness(node_id);
+    assert!(harness.fake_safedb_handle().latest().await.is_none());
+    assert!(matches!(
+        harness.derivation_state().await,
+        DerivationState::AwaitingSignal | DerivationState::AwaitingSignalAndELSync
+    ));
+    driver.tick(10).await;
+    let accepted = driver.harness(node_id).fake_safedb_handle().latest().await.unwrap();
 
     let fcu_heads: Vec<B256> = fake_engine_handle
         .calls()
@@ -372,6 +347,7 @@ async fn e2e_invalid_fcu_reset_and_recovery() {
     );
 
     let genesis_head = ConsensusHeader::default().hash_slow();
+    assert_eq!(accepted.safe_head.hash, genesis_head);
     assert_eq!(
         fcu_heads.get(1).copied(),
         Some(genesis_head),

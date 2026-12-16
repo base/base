@@ -612,8 +612,20 @@ mod tests {
             type Item = AttributesWithParent;
             fn next(&mut self) -> Option<AttributesWithParent>;
         }
-        impl OriginProvider for Pipeline {
-            fn origin(&self) -> Option<BlockInfo>;
+    }
+
+    impl OriginProvider for MockPipeline {
+        fn origin(&self) -> Option<BlockInfo> {
+            None
+        }
+    }
+
+    impl MockPipeline {
+        fn expect_eof(&mut self, cursor: L2BlockInfo) {
+            self.expect_step()
+                .with(eq(cursor))
+                .once()
+                .returning(|_| StepResult::StepFailed(PipelineError::Eof.temp()));
         }
     }
 
@@ -658,6 +670,7 @@ mod tests {
     fn start(
         pipeline: MockPipeline,
         engine: MockDerivationEngineClient,
+        db: impl SafeHeadListener + 'static,
     ) -> (
         mpsc::Sender<DerivationActorRequest>,
         CancellationToken,
@@ -670,7 +683,7 @@ mod tests {
             token.clone(),
             rx,
             pipeline,
-            Arc::new(FakeSafeDB::new()),
+            Arc::new(db),
             watch::channel(None).0,
         );
         (tx, token, tokio::spawn(actor.start(())))
@@ -693,8 +706,8 @@ mod tests {
         let mut pipeline = MockPipeline::new();
         pipeline.expect_signal_error().times(2).returning(|_| Some(PipelineError::Eof.temp()));
         pipeline.expect_signal_error().once().returning(|_| None);
-        pipeline.expect_origin().return_const(None);
-        let (tx, token, task) = start(pipeline, MockDerivationEngineClient::new());
+        let (tx, token, task) =
+            start(pipeline, MockDerivationEngineClient::new(), FakeSafeDB::new());
         tx.send(ProcessEngineSignalRequest(Box::new(reset(42).signal()))).await.unwrap();
         for (elapsed, expected) in [(0, 1.0), (100, 2.0), (200, 0.0)] {
             advance(Duration::from_millis(elapsed)).await;
@@ -712,67 +725,17 @@ mod tests {
         task.await.unwrap().unwrap();
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn temporary_reset_holds_through_sync_and_retries_with_capped_backoff() {
-        let head = reset(42);
-        let mut pipeline = MockPipeline::new();
-        let delays = [100, 200, 400, 800, 1600, 3200, 6400, 10000, 10000];
-        let (attempt, mut attempts) = mpsc::unbounded_channel();
-        pipeline.expect_signal_error().with(eq(head.signal())).times(delays.len()).returning(
-            move |_| {
-                attempt.send(()).unwrap();
-                Some(PipelineError::Eof.temp())
-            },
-        );
-        pipeline.expect_signal_error().with(eq(head.signal())).once().returning(|_| None);
-        pipeline
-            .expect_signal_error()
-            .with(eq(head.signal()))
-            .once()
-            .returning(|_| Some(PipelineError::Eof.temp()));
-        pipeline.expect_signal_error().with(eq(head.signal())).once().returning(|_| None);
-        pipeline.expect_origin().return_const(None);
-        pipeline
-            .expect_step()
-            .with(eq(head.l2_safe_head))
-            .times(2)
-            .returning(|_| StepResult::StepFailed(PipelineError::Eof.temp()));
-        let (tx, token, task) = start(pipeline, MockDerivationEngineClient::new());
-        tx.send(ProcessEngineSignalRequest(Box::new(head.signal()))).await.unwrap();
-        tx.send(ProcessEngineSafeHeadUpdateRequest(Box::new(head.l2_safe_head))).await.unwrap();
-        tx.send(ProcessEngineSyncCompletionRequest(Box::default())).await.unwrap();
-        for delay in delays {
-            assert_eq!(state(&tx).await, DerivationState::AwaitingSignal);
-            attempts.try_recv().unwrap();
-            advance(Duration::from_millis(delay - 1)).await;
-            tx.send(ProcessL1HeadUpdateRequest(Box::default())).await.unwrap();
-            assert_eq!(state(&tx).await, DerivationState::AwaitingSignal);
-            assert!(attempts.is_empty());
-            advance(Duration::from_millis(1)).await;
-            // Let the due retry run before enqueueing the next state query.
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(state(&tx).await, DerivationState::AwaitingL1Data);
-
-        // Success clears even a capped delay, including for the same head.
-        tx.send(ProcessEngineSignalRequest(Box::new(head.signal()))).await.unwrap();
-        assert_eq!(state(&tx).await, DerivationState::AwaitingSignal);
-        advance(Duration::from_millis(99)).await;
-        assert_eq!(state(&tx).await, DerivationState::AwaitingSignal);
-        advance(Duration::from_millis(1)).await;
-        tokio::task::yield_now().await;
-        assert_eq!(state(&tx).await, DerivationState::AwaitingL1Data);
-        token.cancel();
-        task.await.unwrap().unwrap();
-    }
-
     #[rstest]
-    #[case(PipelineError::Eof.temp())]
-    #[case(PipelineErrorKind::Reset(ResetError::L1OriginMismatch(2, 3)))]
+    #[case::replace_pipeline_retry(PipelineError::Eof.temp(), 37)]
+    #[case::replace_engine_retry(ResetError::L1OriginMismatch(2, 3).reset(), 37)]
+    #[case::advance_at_deadline(PipelineError::Eof.temp(), 43)]
     #[tokio::test(start_paused = true)]
-    async fn queued_reset_supersedes_due_retry_before_stepping(#[case] error: PipelineErrorKind) {
+    async fn queued_head_supersedes_due_retry(
+        #[case] error: PipelineErrorKind,
+        #[case] target: u64,
+    ) {
         let old = reset(42);
-        let new = reset(37);
+        let new = reset(target);
         let mut pipeline = MockPipeline::new();
         pipeline
             .expect_signal_error()
@@ -780,12 +743,7 @@ mod tests {
             .once()
             .return_once(move |_| Some(error));
         pipeline.expect_signal_error().with(eq(new.signal())).once().returning(|_| None);
-        pipeline.expect_origin().return_const(None);
-        pipeline
-            .expect_step()
-            .with(eq(new.l2_safe_head))
-            .once()
-            .returning(|_| StepResult::StepFailed(PipelineError::Eof.temp()));
+        pipeline.expect_eof(new.l2_safe_head);
         let (tx, rx) = mpsc::channel(16);
         let token = CancellationToken::new();
         let db = Arc::new(FakeSafeDB::new());
@@ -808,7 +766,9 @@ mod tests {
         // Hold the actor unpolled until both the deadline and the replacement are ready.
         advance(Duration::from_millis(101)).await;
         tx.try_send(ProcessL1HeadUpdateRequest(Box::default())).unwrap();
-        tx.try_send(ProcessEngineSignalRequest(Box::new(new.signal()))).unwrap();
+        if target < old.l2_safe_head.block_info.number {
+            tx.try_send(ProcessEngineSignalRequest(Box::new(new.signal()))).unwrap();
+        }
         tx.try_send(ProcessEngineSafeHeadUpdateRequest(Box::new(new.l2_safe_head))).unwrap();
         assert!(poll!(&mut run).is_pending());
         assert_eq!(handle.latest().await.unwrap().safe_head, new.l2_safe_head.block_info.id());
@@ -822,7 +782,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn reset_records_engine_head_and_accepts_confirmation_after_eof(#[case] reorg: bool) {
         let dir = tempfile::tempdir().unwrap();
-        let db = Arc::new(SafeDB::open(dir.path().join("safe.db")).unwrap());
+        let db = SafeDB::open(dir.path().join("safe.db")).unwrap();
         let head = reset(42);
         let advanced = reset(43);
         let next = reset(44).l2_safe_head;
@@ -841,25 +801,9 @@ mod tests {
                 .returning(|_| Some(PipelineError::Eof.temp()));
         }
         pipeline.expect_signal_error().with(eq(advanced.signal())).once().returning(|_| None);
-        pipeline.expect_origin().return_const(None);
-        for cursor in [advanced.l2_safe_head, next] {
-            pipeline
-                .expect_step()
-                .with(eq(cursor))
-                .once()
-                .returning(|_| StepResult::StepFailed(PipelineError::Eof.temp()));
-        }
-        let (tx, rx) = mpsc::channel(8);
-        let token = CancellationToken::new();
-        let actor = DerivationActor::new(
-            MockDerivationEngineClient::new(),
-            token.clone(),
-            rx,
-            pipeline,
-            Arc::<SafeDB>::clone(&db),
-            watch::channel(None).0,
-        );
-        let task = tokio::spawn(actor.start(()));
+        pipeline.expect_eof(advanced.l2_safe_head);
+        pipeline.expect_eof(next);
+        let (tx, token, task) = start(pipeline, MockDerivationEngineClient::new(), db.clone());
         if reorg {
             tx.send(ProcessEngineSignalRequest(Box::new(head.signal()))).await.unwrap();
             assert_eq!(state(&tx).await, DerivationState::AwaitingSignalAndELSync);
@@ -867,11 +811,12 @@ mod tests {
                 db.safe_head_at_l1(10).await.unwrap().safe_head,
                 head.l2_safe_head.block_info.id()
             );
+            advance(Duration::from_millis(50)).await;
             tx.send(ProcessEngineSafeHeadUpdateRequest(Box::new(advanced.l2_safe_head)))
                 .await
                 .unwrap();
             assert_eq!(state(&tx).await, DerivationState::AwaitingSignalAndELSync);
-            advance(Duration::from_millis(100)).await;
+            advance(Duration::from_millis(50)).await;
             tokio::task::yield_now().await;
         } else {
             tx.send(ProcessEngineSignalRequest(Box::new(advanced.signal()))).await.unwrap();
@@ -914,26 +859,11 @@ mod tests {
                     .unwrap();
             }
         }
-        let db = Arc::new(SafeDB::open(&path).unwrap());
+        let db = SafeDB::open(&path).unwrap();
         let mut pipeline = MockPipeline::new();
         pipeline.expect_signal_error().with(eq(head.signal())).once().returning(|_| None);
-        pipeline.expect_origin().return_const(None);
-        pipeline
-            .expect_step()
-            .with(eq(head.l2_safe_head))
-            .once()
-            .returning(|_| StepResult::StepFailed(PipelineError::Eof.temp()));
-        let (tx, rx) = mpsc::channel(4);
-        let token = CancellationToken::new();
-        let actor = DerivationActor::new(
-            MockDerivationEngineClient::new(),
-            token.clone(),
-            rx,
-            pipeline,
-            Arc::<SafeDB>::clone(&db),
-            watch::channel(None).0,
-        );
-        let task = tokio::spawn(actor.start(()));
+        pipeline.expect_eof(head.l2_safe_head);
+        let (tx, token, task) = start(pipeline, MockDerivationEngineClient::new(), db.clone());
         tx.send(ProcessEngineSignalRequest(Box::new(head.signal()))).await.unwrap();
         assert_eq!(state(&tx).await, DerivationState::AwaitingELSyncCompletion);
         let latest = db.safe_head_at_l1(120).await.unwrap();
@@ -948,109 +878,6 @@ mod tests {
         assert_eq!(db.safe_head_at_l1(110).await.unwrap(), latest);
         token.cancel();
         task.await.unwrap().unwrap();
-    }
-
-    #[tokio::test]
-    async fn delayed_reset_echo_preserves_pending_inclusion_block() {
-        let head = reset(42);
-        let next = reset(43).l2_safe_head;
-        let inclusion = BlockInfo { number: 99, ..Default::default() };
-        let mut pipeline = MockPipeline::new();
-        pipeline.expect_origin().return_const(None);
-        pipeline.expect_signal_error().with(eq(head.signal())).once().returning(|_| None);
-        pipeline
-            .expect_step()
-            .with(eq(L2BlockInfo::default()))
-            .once()
-            .returning(|_| StepResult::StepFailed(PipelineError::Eof.temp()));
-        pipeline
-            .expect_step()
-            .with(eq(head.l2_safe_head))
-            .once()
-            .returning(|_| StepResult::PreparedAttributes);
-        pipeline.expect_next().once().return_once(move || {
-            Some(AttributesWithParent::new(
-                Default::default(),
-                head.l2_safe_head,
-                Some(inclusion),
-                false,
-            ))
-        });
-        pipeline
-            .expect_step()
-            .with(eq(next))
-            .once()
-            .returning(|_| StepResult::StepFailed(PipelineError::Eof.temp()));
-        let mut engine = MockDerivationEngineClient::new();
-        engine.expect_send_derived_attributes().once().returning(|_| Ok(()));
-        let (tx, rx) = mpsc::channel(4);
-        let token = CancellationToken::new();
-        let db = Arc::new(FakeSafeDB::new());
-        let handle = db.handle();
-        let actor =
-            DerivationActor::new(engine, token.clone(), rx, pipeline, db, watch::channel(None).0);
-        let task = tokio::spawn(actor.start(()));
-        tx.send(ProcessEngineSyncCompletionRequest(Box::default())).await.unwrap();
-        tx.send(ProcessEngineSignalRequest(Box::new(head.signal()))).await.unwrap();
-        assert_eq!(state(&tx).await, DerivationState::AwaitingSafeHeadConfirmation);
-        tx.send(ProcessEngineSafeHeadUpdateRequest(Box::new(head.l2_safe_head))).await.unwrap();
-        assert_eq!(state(&tx).await, DerivationState::AwaitingSafeHeadConfirmation);
-        tx.send(ProcessEngineSafeHeadUpdateRequest(Box::new(next))).await.unwrap();
-        assert_eq!(state(&tx).await, DerivationState::AwaitingL1Data);
-        let latest = handle.latest().await.unwrap();
-        assert_eq!(latest.safe_head, next.block_info.id());
-        assert_eq!(latest.l1_block, inclusion.id());
-        token.cancel();
-        task.await.unwrap().unwrap();
-    }
-
-    #[rstest]
-    #[case(50)]
-    #[case(100)]
-    #[tokio::test(start_paused = true)]
-    async fn retry_uses_safe_head_advanced_during_backoff(#[case] elapsed_ms: u64) {
-        let old = reset(42);
-        let advanced = reset(43);
-        let mut pipeline = MockPipeline::new();
-        pipeline
-            .expect_signal_error()
-            .with(eq(old.signal()))
-            .once()
-            .returning(|_| Some(PipelineError::Eof.temp()));
-        pipeline.expect_signal_error().with(eq(advanced.signal())).once().returning(|_| None);
-        pipeline.expect_origin().return_const(None);
-        pipeline
-            .expect_step()
-            .with(eq(advanced.l2_safe_head))
-            .once()
-            .returning(|_| StepResult::StepFailed(PipelineError::Eof.temp()));
-        let (tx, rx) = mpsc::channel(4);
-        let token = CancellationToken::new();
-        let db = Arc::new(FakeSafeDB::new());
-        let handle = db.handle();
-        let actor = DerivationActor::new(
-            MockDerivationEngineClient::new(),
-            token.clone(),
-            rx,
-            pipeline,
-            db,
-            watch::channel(None).0,
-        );
-        let mut run = actor.start(());
-        tx.try_send(ProcessEngineSignalRequest(Box::new(old.signal()))).unwrap();
-        tx.try_send(ProcessEngineSyncCompletionRequest(Box::new(old.l2_safe_head))).unwrap();
-        assert!(poll!(&mut run).is_pending());
-        advance(Duration::from_millis(elapsed_ms)).await;
-        tx.try_send(ProcessEngineSafeHeadUpdateRequest(Box::new(advanced.l2_safe_head))).unwrap();
-        if elapsed_ms < 100 {
-            assert!(poll!(&mut run).is_pending());
-            assert!(handle.latest().await.is_none());
-            advance(Duration::from_millis(100 - elapsed_ms)).await;
-        }
-        assert!(poll!(&mut run).is_pending());
-        assert_eq!(handle.latest().await.unwrap().safe_head, advanced.l2_safe_head.block_info.id());
-        token.cancel();
-        run.await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]
@@ -1072,11 +899,7 @@ mod tests {
                 responses.next().unwrap()
             });
         let mut pipeline = MockPipeline::new();
-        pipeline
-            .expect_step()
-            .with(eq(L2BlockInfo::default()))
-            .once()
-            .returning(|_| StepResult::StepFailed(PipelineError::Eof.temp()));
+        pipeline.expect_eof(L2BlockInfo::default());
         pipeline
             .expect_signal_error()
             .with(eq(reset(42).signal()))
@@ -1084,13 +907,8 @@ mod tests {
             .returning(|_| Some(PipelineErrorKind::Reset(ResetError::L1OriginMismatch(2, 3))));
         pipeline.expect_signal_error().with(eq(Signal::FlushChannel)).once().returning(|_| None);
         pipeline.expect_signal_error().with(eq(reset(37).signal())).once().returning(|_| None);
-        pipeline.expect_origin().return_const(None);
-        pipeline
-            .expect_step()
-            .with(eq(reset(37).l2_safe_head))
-            .once()
-            .returning(|_| StepResult::StepFailed(PipelineError::Eof.temp()));
-        let (tx, token, task) = start(pipeline, engine);
+        pipeline.expect_eof(reset(37).l2_safe_head);
+        let (tx, token, task) = start(pipeline, engine, FakeSafeDB::new());
         tx.send(ProcessEngineSyncCompletionRequest(Box::default())).await.unwrap();
         tx.send(ProcessEngineSignalRequest(Box::new(reset(42).signal()))).await.unwrap();
         tx.send(ProcessEngineSignalRequest(Box::new(Signal::FlushChannel))).await.unwrap();
@@ -1132,7 +950,7 @@ mod tests {
             });
         engine.expect_send_derived_attributes().once().returning(|_| Ok(()));
         let mut pipeline = MockPipeline::new();
-        pipeline.expect_origin().return_const(None);
+        let inclusion = BlockInfo { number: 99, ..Default::default() };
         pipeline
             .expect_signal_error()
             .with(eq(head.signal()))
@@ -1158,12 +976,14 @@ mod tests {
             Some(AttributesWithParent::new(
                 Default::default(),
                 head.l2_safe_head,
-                Some(BlockInfo::default()),
+                Some(inclusion),
                 false,
             ))
         });
         pipeline.expect_step().with(eq(next)).once().returning(missing_receipts);
-        let (tx, token, task) = start(pipeline, engine);
+        let db = FakeSafeDB::new();
+        let handle = db.handle();
+        let (tx, token, task) = start(pipeline, engine, db);
         tx.send(ProcessEngineSyncCompletionRequest(Box::new(head.l2_safe_head))).await.unwrap();
         assert_eq!(state(&tx).await, DerivationState::AwaitingSignal);
         requests.try_recv().unwrap();
@@ -1180,8 +1000,14 @@ mod tests {
         }
         tx.send(ProcessEngineSignalRequest(Box::new(head.signal()))).await.unwrap();
         assert_eq!(state(&tx).await, DerivationState::AwaitingSafeHeadConfirmation);
+        // A delayed reset echo must not consume the pending inclusion block.
+        tx.send(ProcessEngineSafeHeadUpdateRequest(Box::new(head.l2_safe_head))).await.unwrap();
+        assert_eq!(state(&tx).await, DerivationState::AwaitingSafeHeadConfirmation);
         tx.send(ProcessEngineSafeHeadUpdateRequest(Box::new(next))).await.unwrap();
         assert_eq!(state(&tx).await, DerivationState::AwaitingSignal);
+        let latest = handle.latest().await.unwrap();
+        assert_eq!(latest.safe_head, next.block_info.id());
+        assert_eq!(latest.l1_block, inclusion.id());
         requests.try_recv().expect("a new failure after progress should reset immediately");
         token.cancel();
         task.await.unwrap().unwrap();
@@ -1202,7 +1028,7 @@ mod tests {
             .with(eq(reset(42).signal()))
             .times(delays.len())
             .returning(|_| Some(PipelineErrorKind::Reset(ResetError::L1OriginMismatch(2, 3))));
-        let (tx, token, task) = start(pipeline, engine);
+        let (tx, token, task) = start(pipeline, engine, FakeSafeDB::new());
         for delay in delays {
             // The engine can rebuild the same head from unchanged EL labels.
             tx.send(ProcessEngineSignalRequest(Box::new(reset(42).signal()))).await.unwrap();
@@ -1222,48 +1048,11 @@ mod tests {
     #[case(PipelineError::Eof.temp())]
     #[case(PipelineErrorKind::Reset(ResetError::L1OriginMismatch(2, 3)))]
     #[tokio::test(start_paused = true)]
-    async fn newer_engine_head_supersedes_scheduled_derivation_reset(
-        #[case] error: PipelineErrorKind,
-    ) {
-        let mut engine = MockDerivationEngineClient::new();
-        engine.expect_reset_engine_forkchoice().once().returning(|_| Ok(()));
-        let mut pipeline = MockPipeline::new();
-        pipeline.expect_step().with(eq(L2BlockInfo::default())).once().returning(|_| {
-            StepResult::StepFailed(PipelineErrorKind::Reset(ResetError::BadTimestamp(1, 2)))
-        });
-        pipeline
-            .expect_signal_error()
-            .with(eq(reset(42).signal()))
-            .once()
-            .return_once(move |_| Some(error));
-        pipeline.expect_signal_error().with(eq(reset(37).signal())).once().returning(|_| None);
-        pipeline.expect_origin().return_const(None);
-        pipeline
-            .expect_step()
-            .with(eq(reset(37).l2_safe_head))
-            .once()
-            .returning(|_| StepResult::StepFailed(PipelineError::Eof.temp()));
-        let (tx, token, task) = start(pipeline, engine);
-        tx.send(ProcessEngineSyncCompletionRequest(Box::default())).await.unwrap();
-        tx.send(ProcessEngineSignalRequest(Box::new(reset(42).signal()))).await.unwrap();
-        tx.send(ProcessL1HeadUpdateRequest(Box::default())).await.unwrap();
-        assert_eq!(state(&tx).await, DerivationState::AwaitingSignal);
-        tx.send(ProcessEngineSignalRequest(Box::new(reset(37).signal()))).await.unwrap();
-        assert_eq!(state(&tx).await, DerivationState::AwaitingL1Data);
-        advance(Duration::from_secs(1)).await;
-        assert_eq!(state(&tx).await, DerivationState::AwaitingL1Data);
-        token.cancel();
-        task.await.unwrap().unwrap();
-    }
-
-    #[rstest]
-    #[case(PipelineError::Eof.temp())]
-    #[case(PipelineErrorKind::Reset(ResetError::L1OriginMismatch(2, 3)))]
-    #[tokio::test(start_paused = true)]
     async fn cancellation_stops_pending_reset(#[case] error: PipelineErrorKind) {
         let mut pipeline = MockPipeline::new();
         pipeline.expect_signal_error().once().return_once(move |_| Some(error));
-        let (tx, token, task) = start(pipeline, MockDerivationEngineClient::new());
+        let (tx, token, task) =
+            start(pipeline, MockDerivationEngineClient::new(), FakeSafeDB::new());
         tx.send(ProcessEngineSignalRequest(Box::new(reset(42).signal()))).await.unwrap();
         assert_eq!(state(&tx).await, DerivationState::AwaitingSignalAndELSync);
         token.cancel();
@@ -1296,13 +1085,8 @@ mod tests {
         });
         let fresh = reset(37);
         pipeline.expect_signal_error().with(eq(fresh.signal())).once().returning(|_| None);
-        pipeline.expect_origin().return_const(None);
-        pipeline
-            .expect_step()
-            .with(eq(fresh.l2_safe_head))
-            .once()
-            .returning(|_| StepResult::StepFailed(PipelineError::Eof.temp()));
-        let (tx, token, task) = start(pipeline, engine);
+        pipeline.expect_eof(fresh.l2_safe_head);
+        let (tx, token, task) = start(pipeline, engine, FakeSafeDB::new());
         tx.send(ProcessEngineSyncCompletionRequest(Box::default())).await.unwrap();
         assert_eq!(state(&tx).await, DerivationState::AwaitingSignal);
         requests.try_recv().unwrap();
@@ -1332,7 +1116,7 @@ mod tests {
             .expect_signal_error()
             .once()
             .returning(|_| Some(PipelineErrorKind::Reset(ResetError::L1OriginMismatch(2, 3))));
-        let (tx, _token, task) = start(pipeline, engine);
+        let (tx, _token, task) = start(pipeline, engine, FakeSafeDB::new());
         tx.send(ProcessEngineSignalRequest(Box::new(reset(42).signal()))).await.unwrap();
         let result = tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap();
         assert!(matches!(result, Err(DerivationError::Sender(_))));
@@ -1345,7 +1129,8 @@ mod tests {
             .expect_signal_error()
             .once()
             .returning(|_| Some(PipelineError::MissingOrigin.crit()));
-        let (tx, _token, task) = start(pipeline, MockDerivationEngineClient::new());
+        let (tx, _token, task) =
+            start(pipeline, MockDerivationEngineClient::new(), FakeSafeDB::new());
         tx.send(ProcessEngineSignalRequest(Box::new(reset(42).signal()))).await.unwrap();
         drop(tx);
         assert!(matches!(
