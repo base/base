@@ -98,9 +98,9 @@ impl ProofRequestRepo {
         let existing_id: Uuid = row.get("id");
         let params = CreateRequestParams {
             request_payload: &prepared.request_payload,
-            api_proof_type: prepared.api_proof_type.into(),
-            zk_vm: prepared.zk_vm.map(Into::into),
-            tee_kind: prepared.tee_kind.map(Into::into),
+            api_proof_type: prepared.api_proof_type.as_str(),
+            zk_vm: prepared.zk_vm.map(ZkVmKind::as_str),
+            tee_kind: prepared.tee_kind.map(TeeKind::as_str),
             zk_backend: prepared.zk_backend.map(|zk_backend| zk_backend.as_str()),
             start_block_number: prepared.start_block_number,
             number_of_blocks_to_prove: prepared.number_of_blocks_to_prove,

@@ -167,19 +167,19 @@ pub enum CreateProofRequestValidationError {
     #[error("failed to serialize request_payload")]
     RequestPayloadSerialization,
     /// A backend proof type is required for the requested protocol proof type.
-    #[error("missing backend proof_type for {}", <&str>::from(*.api_proof_type))]
+    #[error("missing backend proof_type for {api_proof_type}")]
     MissingBackendProofType {
         /// Protocol proof type that needs a backend proof type.
         api_proof_type: ApiProofType,
     },
     /// A backend proof type was provided for a request that must not have one.
-    #[error("backend proof_type is not supported for {}", <&str>::from(*.api_proof_type))]
+    #[error("backend proof_type is not supported for {api_proof_type}")]
     UnexpectedBackendProofType {
         /// Protocol proof type that must not carry a backend proof type.
         api_proof_type: ApiProofType,
     },
     /// The backend proof type does not match the protocol proof type.
-    #[error("backend proof_type {proof_type} is invalid for {}", <&str>::from(*.api_proof_type))]
+    #[error("backend proof_type {proof_type} is invalid for {api_proof_type}")]
     BackendProofTypeMismatch {
         /// Protocol proof type requested by the API.
         api_proof_type: ApiProofType,
@@ -364,9 +364,8 @@ impl ProofJob {
             Ok(())
         } else {
             Err(format!(
-                "submitted {} result but claimed job proof type is {}",
-                <&str>::from(expected),
-                <&str>::from(self.api_proof_type)
+                "submitted {expected} result but claimed job proof type is {}",
+                self.api_proof_type
             ))
         }
     }
@@ -374,15 +373,10 @@ impl ProofJob {
     fn check_zk_vm(&self, submitted: ZkVmKind) -> Result<(), String> {
         match self.zk_vm {
             Some(expected) if expected == submitted => Ok(()),
-            Some(expected) => Err(format!(
-                "submitted zk_vm {} but claimed job zk_vm is {}",
-                <&str>::from(submitted),
-                <&str>::from(expected)
-            )),
-            None => Err(format!(
-                "submitted zk_vm {} but claimed job has no zk_vm",
-                <&str>::from(submitted)
-            )),
+            Some(expected) => {
+                Err(format!("submitted zk_vm {submitted} but claimed job zk_vm is {expected}"))
+            }
+            None => Err(format!("submitted zk_vm {submitted} but claimed job has no zk_vm")),
         }
     }
 
@@ -390,14 +384,9 @@ impl ProofJob {
         match self.tee_kind {
             Some(expected) if expected == submitted => Ok(()),
             Some(expected) => Err(format!(
-                "submitted tee_kind {} but claimed job tee_kind is {}",
-                <&str>::from(submitted),
-                <&str>::from(expected)
+                "submitted tee_kind {submitted} but claimed job tee_kind is {expected}"
             )),
-            None => Err(format!(
-                "submitted tee_kind {} but claimed job has no tee_kind",
-                <&str>::from(submitted)
-            )),
+            None => Err(format!("submitted tee_kind {submitted} but claimed job has no tee_kind")),
         }
     }
 }
@@ -1188,5 +1177,43 @@ mod tests {
         let missing_expiry =
             ClaimAuth::classify(claimed(Some(lock), Some(worker), None), lock, worker, now);
         assert_eq!(missing_expiry, ClaimAuth::Expired);
+    }
+
+    fn pg_encoded<T: for<'q> sqlx::Encode<'q, sqlx::Postgres>>(value: T) -> String {
+        let mut buf = sqlx::postgres::PgArgumentBuffer::default();
+        let is_null = value.encode_by_ref(&mut buf).expect("enum should encode");
+        assert!(matches!(is_null, sqlx::encode::IsNull::No));
+        String::from_utf8(buf.to_vec()).expect("enum should encode as UTF-8")
+    }
+
+    /// Pins the strings the protocol enums write to Postgres `VARCHAR` columns
+    /// to the values the migrations and existing rows use, so a protocol enum
+    /// rename cannot silently drift from the database.
+    #[test]
+    fn protocol_enums_encode_to_migration_strings() {
+        assert_eq!(pg_encoded(ApiProofType::Compressed), "compressed");
+        assert_eq!(pg_encoded(ApiProofType::SnarkPlonk), "snark_plonk");
+        assert_eq!(pg_encoded(ApiProofType::Tee), "tee");
+        assert_eq!(pg_encoded(TeeKind::AwsNitro), "aws_nitro");
+        assert_eq!(pg_encoded(ZkVmKind::Sp1), "sp1");
+
+        assert_eq!(pg_encoded(ProofJobStatus::Pending), "PENDING");
+        assert_eq!(pg_encoded(ProofJobStatus::Claimed), "CLAIMED");
+        assert_eq!(pg_encoded(ProofJobStatus::Succeeded), "SUCCEEDED");
+        assert_eq!(pg_encoded(ProofJobStatus::Failed), "FAILED");
+
+        assert_eq!(pg_encoded(SessionType::Stark), "STARK");
+        assert_eq!(pg_encoded(SessionType::Snark), "SNARK");
+
+        assert_eq!(pg_encoded(SessionStatus::Submitting), "SUBMITTING");
+        assert_eq!(pg_encoded(SessionStatus::Running), "RUNNING");
+        assert_eq!(pg_encoded(SessionStatus::Completed), "COMPLETED");
+        assert_eq!(pg_encoded(SessionStatus::Failed), "FAILED");
+
+        for proof_type in [ApiProofType::Compressed, ApiProofType::SnarkPlonk, ApiProofType::Tee] {
+            assert_eq!(pg_encoded(proof_type), proof_type.as_str());
+        }
+        assert_eq!(pg_encoded(TeeKind::AwsNitro), TeeKind::AwsNitro.as_str());
+        assert_eq!(pg_encoded(ZkVmKind::Sp1), ZkVmKind::Sp1.as_str());
     }
 }

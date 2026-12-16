@@ -29,9 +29,8 @@ impl ProofRequestIdCollisionMessage {
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(
     feature = "sqlx",
-    derive(sqlx::Type, strum::IntoStaticStr),
-    sqlx(type_name = "VARCHAR", rename_all = "snake_case"),
-    strum(serialize_all = "snake_case")
+    derive(sqlx::Type),
+    sqlx(type_name = "VARCHAR", rename_all = "snake_case")
 )]
 pub enum ProofType {
     /// Compressed ZK proof.
@@ -42,18 +41,49 @@ pub enum ProofType {
     Tee,
 }
 
+impl ProofType {
+    /// Returns the canonical wire and database representation.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Compressed => "compressed",
+            Self::SnarkPlonk => "snark_plonk",
+            Self::Tee => "tee",
+        }
+    }
+}
+
+impl fmt::Display for ProofType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Trusted execution environment implementation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(
     feature = "sqlx",
-    derive(sqlx::Type, strum::IntoStaticStr),
-    sqlx(type_name = "VARCHAR", rename_all = "snake_case"),
-    strum(serialize_all = "snake_case")
+    derive(sqlx::Type),
+    sqlx(type_name = "VARCHAR", rename_all = "snake_case")
 )]
 pub enum TeeKind {
     /// AWS Nitro Enclaves.
     AwsNitro,
+}
+
+impl TeeKind {
+    /// Returns the canonical wire and database representation.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AwsNitro => "aws_nitro",
+        }
+    }
+}
+
+impl fmt::Display for TeeKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// ZK virtual machine implementation.
@@ -61,13 +91,27 @@ pub enum TeeKind {
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(
     feature = "sqlx",
-    derive(sqlx::Type, strum::IntoStaticStr),
-    sqlx(type_name = "VARCHAR", rename_all = "snake_case"),
-    strum(serialize_all = "snake_case")
+    derive(sqlx::Type),
+    sqlx(type_name = "VARCHAR", rename_all = "snake_case")
 )]
 pub enum ZkVm {
     /// Succinct SP1.
     Sp1,
+}
+
+impl ZkVm {
+    /// Returns the canonical wire and database representation.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sp1 => "sp1",
+        }
+    }
+}
+
+impl fmt::Display for ZkVm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// ZK proving backend that executes a proof request.

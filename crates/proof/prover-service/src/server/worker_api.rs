@@ -110,7 +110,7 @@ impl ProverServiceServer {
                 info!(
                     worker_id = %worker_id,
                     session_id = %job.session_id,
-                    api_proof_type = %crate::metrics::api_proof_type_label(job.api_proof_type),
+                    api_proof_type = %job.api_proof_type,
                     attempt = job.attempt,
                     "claimed proof job for worker"
                 );
@@ -205,7 +205,7 @@ impl ProverServiceServer {
                     worker_id = %job.worker_id.as_deref().unwrap_or("<unknown>"),
                     attempt = job.attempt,
                     claimed_at = ?job.claimed_at,
-                    proof_type = %crate::metrics::api_proof_type_label(job.api_proof_type),
+                    proof_type = %job.api_proof_type,
                     "worker proof job claim exceeded its maximum age"
                 );
                 metrics::record_claim_age_exceeded(&job);
