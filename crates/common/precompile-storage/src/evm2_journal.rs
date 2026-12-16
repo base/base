@@ -134,6 +134,7 @@ impl<T: EvmTypes> PrecompileStorageProvider for Evm2JournalStorageProvider<'_, '
     }
 
     fn set_code(&mut self, address: Address, code: Bytecode) -> Result<()> {
+        self.load_account(address, false)?;
         self.evm
             .state_mut()
             .account(&address)
@@ -268,5 +269,38 @@ impl<T: EvmTypes> PrecompileStorageProvider for Evm2JournalStorageProvider<'_, '
 
     fn metered_keccak256(&mut self, data: &[u8]) -> Result<B256> {
         Ok(keccak256(data))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_primitives::Bytes;
+    use evm2::{
+        BaseEvmTypes, Precompiles, SpecId, env::BlockEnv, evm::InMemoryDB, registry::TxRegistry,
+    };
+
+    use super::*;
+
+    impl Evm2TxOrigin for () {
+        fn tx_origin(&self) -> Address {
+            Address::ZERO
+        }
+    }
+
+    #[test]
+    fn set_code_warms_the_account_for_subsequent_calls() {
+        let mut evm = Evm::<BaseEvmTypes>::new(
+            SpecId::OSAKA,
+            BlockEnv::<BaseEvmTypes>::default(),
+            TxRegistry::new(),
+            InMemoryDB::default(),
+            Precompiles::base(SpecId::OSAKA),
+        );
+        let address = Address::repeat_byte(0x42);
+        Evm2JournalStorageProvider::new(&mut evm, Address::ZERO)
+            .set_code(address, Bytecode::new_legacy(Bytes::from_static(&[0x00])))
+            .unwrap();
+        let account = Host::<BaseEvmTypes>::load_account(&mut evm, &address, true, false).unwrap();
+        assert!(!account.is_cold);
     }
 }
