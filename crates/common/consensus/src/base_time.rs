@@ -703,7 +703,7 @@ mod tests {
         };
 
         // Block 1 activates Denim at timestamp 2, millis 0; block 2 is timestamp 2, millis 200.
-        let cases: Vec<(u64, u64, Vec<BaseTransactionSigned>, Result<(), BaseTimeScheduleError>)> = vec![
+        let cases = [
             // Valid Denim block
             (2, 2, vec![l1_info.clone(), base_time_deposit(2, 200).seal_slow().into()], Ok(())),
             // Wrong whole-second timestamp
