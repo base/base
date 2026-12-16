@@ -5,10 +5,12 @@ use alloy_primitives::{Address, B256};
 use alloy_provider::{Provider, RootProvider};
 use alloy_rpc_types_eth::{BlockId, EIP1186AccountProofResponse};
 use async_trait::async_trait;
+use backon::Retryable;
 use base_retry::RetryConfig;
+use tracing::debug;
 
 use super::{
-    L2HttpProvider, RpcClientConfig, RpcRetry,
+    L2HttpProvider, RpcClientConfig,
     cache::MeteredCache,
     error::{RpcError, RpcResult},
     traits::L2Provider,
@@ -40,7 +42,7 @@ pub struct L2Client {
     /// Cache for account proofs.
     proofs_cache: MeteredCache<ProofCacheKey, EIP1186AccountProofResponse>,
     /// Retry configuration.
-    retry: RpcRetry,
+    retry_config: RetryConfig,
 }
 
 impl std::fmt::Debug for L2Client {
@@ -63,7 +65,7 @@ impl L2Client {
             proofs_cache = proofs_cache.with_metrics_prefix(prefix);
         }
 
-        Ok(Self { provider, headers_cache, proofs_cache, retry: RpcRetry(config.retry_config) })
+        Ok(Self { provider, headers_cache, proofs_cache, retry_config: config.retry_config })
     }
 
     /// Returns the headers cache.
@@ -83,7 +85,7 @@ impl L2Client {
 
     /// Returns a reference to the retry configuration.
     pub const fn retry_config(&self) -> &RetryConfig {
-        &self.retry.0
+        &self.retry_config
     }
 }
 
@@ -101,16 +103,24 @@ impl L2Provider for L2Client {
         }
 
         let empty_keys: Vec<B256> = vec![];
-        let proof: EIP1186AccountProofResponse = self
-            .retry
-            .run("L2Client::get_proof", || async {
-                self.provider
-                    .get_proof(address, empty_keys.clone())
-                    .hash(block_hash)
-                    .await
-                    .map_err(RpcError::from)
-            })
-            .await?;
+        let proof: EIP1186AccountProofResponse = (|| async {
+            self.provider
+                .get_proof(address, empty_keys.clone())
+                .hash(block_hash)
+                .await
+                .map_err(RpcError::from)
+        })
+        .retry(self.retry_config.to_backoff_builder())
+        .when(RpcError::is_retryable)
+        .notify(|error, delay| {
+            debug!(
+                error = %error,
+                delay = ?delay,
+                operation = "L2Client::get_proof",
+                "retrying RPC read"
+            );
+        })
+        .await?;
 
         // Cache the result
         self.proofs_cache.insert(cache_key, proof.clone()).await;
@@ -121,10 +131,16 @@ impl L2Provider for L2Client {
     async fn header_by_number(&self, block: BlockNumberOrTag) -> RpcResult<BaseHeader> {
         let block_id: BlockId = block.into();
 
-        let block = self
-            .retry
-            .run("L2Client::header_by_number", || async {
-                self.provider.get_block(block_id).await.map_err(RpcError::from)
+        let block = (|| async { self.provider.get_block(block_id).await.map_err(RpcError::from) })
+            .retry(self.retry_config.to_backoff_builder())
+            .when(RpcError::is_retryable)
+            .notify(|error, delay| {
+                debug!(
+                    error = %error,
+                    delay = ?delay,
+                    operation = "L2Client::header_by_number",
+                    "retrying RPC read"
+                );
             })
             .await?
             .ok_or_else(|| {

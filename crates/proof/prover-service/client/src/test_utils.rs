@@ -16,20 +16,25 @@ use jsonrpsee::{
 
 use crate::{ProverServiceClientBuildError, ProverServiceClientConfig, ProverServiceClientError};
 
+/// Bounded retries with millisecond delays.
+pub const FAST_RETRY_CONFIG: RetryConfig =
+    RetryConfig::new(3, Duration::from_millis(1), Duration::from_millis(1));
+
 /// Response to a single RPC attempt.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub enum ScriptedOutcome {
     /// Temporary outage.
     Retryable,
     /// Invalid request.
     Fatal,
     /// Normal response.
+    #[default]
     Success,
 }
 
-/// Per-method outcome queue and attempt count.
+/// Per-method attempt count, outcome queue, and fallback once the queue is empty.
 #[derive(Debug, Default, Clone)]
-pub struct Script(Arc<Mutex<(u32, VecDeque<ScriptedOutcome>)>>);
+pub struct Script(Arc<Mutex<(u32, VecDeque<ScriptedOutcome>, ScriptedOutcome)>>);
 
 impl Script {
     /// Append responses in call order.
@@ -37,16 +42,22 @@ impl Script {
         self.0.lock().unwrap().1.extend(outcomes);
     }
 
+    /// Respond with `outcome` once the queue is empty, instead of success.
+    pub fn set_fallback(&self, outcome: ScriptedOutcome) {
+        self.0.lock().unwrap().2 = outcome;
+    }
+
     /// Number of attempts so far.
     pub fn calls(&self) -> u32 {
         self.0.lock().unwrap().0
     }
 
-    /// Consume one response, defaulting to success.
+    /// Consume one queued response, or the fallback when the queue is empty.
     pub fn respond(&self, context: &str) -> RpcResult<()> {
         let mut state = self.0.lock().unwrap();
         state.0 += 1;
-        match state.1.pop_front().unwrap_or(ScriptedOutcome::Success) {
+        let fallback = state.2;
+        match state.1.pop_front().unwrap_or(fallback) {
             ScriptedOutcome::Success => Ok(()),
             ScriptedOutcome::Retryable => Err(ErrorObjectOwned::owned(
                 ProverServiceClientError::ERROR_UNAVAILABLE,
@@ -89,12 +100,5 @@ impl<C> RunningServer<C> {
     pub async fn shutdown(self) {
         self.handle.stop().unwrap();
         self.handle.stopped().await;
-    }
-}
-
-impl Script {
-    /// Bounded retries with millisecond delays.
-    pub fn fast_retry_config() -> RetryConfig {
-        RetryConfig::new(3, Duration::from_millis(1), Duration::from_millis(1))
     }
 }

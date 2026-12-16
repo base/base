@@ -10,7 +10,7 @@ use std::{
 };
 
 use alloy_primitives::Address;
-use alloy_provider::{Provider, ProviderLayer, RootProvider};
+use alloy_provider::{Provider, ProviderLayer};
 use base_balance_monitor::BalanceMonitorLayer;
 use base_cli_utils::RuntimeManager;
 use base_health::HealthServer;
@@ -237,13 +237,12 @@ impl ProposerService {
             })?;
 
             let sender_addr = signing.address();
-            let l1_tx_provider = RootProvider::new(
-                RpcClientConfig::new(config.l1_eth_rpc.clone())
-                    .with_timeout(tx_config.network_timeout)
-                    .with_skip_tls_verify(config.skip_tls_verify)
-                    .build_client()
-                    .wrap_err("failed to build L1 transaction provider")?,
-            );
+            let l1_tx_provider = L1Client::build_provider(
+                config.l1_eth_rpc.clone(),
+                tx_config.network_timeout,
+                config.skip_tls_verify,
+            )
+            .wrap_err("failed to build L1 transaction provider")?;
 
             let l1_chain_id =
                 l1_tx_provider.get_chain_id().await.wrap_err("failed to fetch L1 chain ID")?;

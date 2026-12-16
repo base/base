@@ -1,13 +1,19 @@
 //! L1 RPC client implementation.
 
+use std::time::Duration;
+
 use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::{Address, B256, U256};
 use alloy_provider::{Provider, RootProvider};
 use alloy_rpc_types_eth::{BlockId, Header};
 use async_trait::async_trait;
+use backon::Retryable;
+use base_retry::RetryConfig;
+use tracing::debug;
+use url::Url;
 
 use super::{
-    HttpProvider, RpcClientConfig, RpcRetry,
+    HttpProvider, RpcClientConfig,
     cache::MeteredCache,
     error::{RpcError, RpcResult},
     traits::L1Provider,
@@ -20,7 +26,7 @@ pub struct L1Client {
     /// Cache for headers by hash.
     headers_cache: MeteredCache<B256, Header>,
     /// Retry configuration.
-    retry: RpcRetry,
+    retry_config: RetryConfig,
 }
 
 impl std::fmt::Debug for L1Client {
@@ -32,6 +38,20 @@ impl std::fmt::Debug for L1Client {
 }
 
 impl L1Client {
+    /// Builds an [`HttpProvider`] with the given endpoint, timeout, and TLS settings, for callers
+    /// that need a raw provider without the client's caches or retries.
+    pub fn build_provider(
+        endpoint: Url,
+        timeout: Duration,
+        skip_tls_verify: bool,
+    ) -> RpcResult<HttpProvider> {
+        let client = RpcClientConfig::new(endpoint)
+            .with_timeout(timeout)
+            .with_skip_tls_verify(skip_tls_verify)
+            .build_client()?;
+        Ok(RootProvider::new(client))
+    }
+
     /// Creates a new L1 client from the given configuration.
     pub fn new(config: RpcClientConfig) -> RpcResult<Self> {
         let provider = RootProvider::new(config.build_client()?);
@@ -41,7 +61,7 @@ impl L1Client {
             headers_cache = headers_cache.with_metrics_prefix(prefix);
         }
 
-        Ok(Self { provider, headers_cache, retry: RpcRetry(config.retry_config) })
+        Ok(Self { provider, headers_cache, retry_config: config.retry_config })
     }
 
     /// Returns the underlying [`HttpProvider`].
@@ -60,10 +80,16 @@ impl L1Provider for L1Client {
     async fn header_by_number(&self, block: BlockNumberOrTag) -> RpcResult<Header> {
         let block_id: BlockId = block.into();
 
-        let block = self
-            .retry
-            .run("L1Client::header_by_number", || async {
-                self.provider.get_block(block_id).await.map_err(RpcError::from)
+        let block = (|| async { self.provider.get_block(block_id).await.map_err(RpcError::from) })
+            .retry(self.retry_config.to_backoff_builder())
+            .when(RpcError::is_retryable)
+            .notify(|error, delay| {
+                debug!(
+                    error = %error,
+                    delay = ?delay,
+                    operation = "L1Client::header_by_number",
+                    "retrying RPC read"
+                );
             })
             .await?
             .ok_or_else(|| {
@@ -84,13 +110,21 @@ impl L1Provider for L1Client {
             return Ok(header);
         }
 
-        let block = self
-            .retry
-            .run("L1Client::header_by_hash", || async {
-                self.provider.get_block(BlockId::Hash(hash.into())).await.map_err(RpcError::from)
-            })
-            .await?
-            .ok_or_else(|| RpcError::HeaderNotFound(format!("Header not found for hash {hash}")))?;
+        let block = (|| async {
+            self.provider.get_block(BlockId::Hash(hash.into())).await.map_err(RpcError::from)
+        })
+        .retry(self.retry_config.to_backoff_builder())
+        .when(RpcError::is_retryable)
+        .notify(|error, delay| {
+            debug!(
+                error = %error,
+                delay = ?delay,
+                operation = "L1Client::header_by_hash",
+                "retrying RPC read"
+            );
+        })
+        .await?
+        .ok_or_else(|| RpcError::HeaderNotFound(format!("Header not found for hash {hash}")))?;
 
         let header = block.header;
 
@@ -101,9 +135,16 @@ impl L1Provider for L1Client {
     }
 
     async fn get_balance(&self, address: Address) -> RpcResult<U256> {
-        self.retry
-            .run("L1Client::get_balance", || async {
-                self.provider.get_balance(address).await.map_err(RpcError::from)
+        (|| async { self.provider.get_balance(address).await.map_err(RpcError::from) })
+            .retry(self.retry_config.to_backoff_builder())
+            .when(RpcError::is_retryable)
+            .notify(|error, delay| {
+                debug!(
+                    error = %error,
+                    delay = ?delay,
+                    operation = "L1Client::get_balance",
+                    "retrying RPC read"
+                );
             })
             .await
     }
@@ -111,10 +152,9 @@ impl L1Provider for L1Client {
 
 #[cfg(test)]
 mod tests {
-    use std::{net::TcpListener, time::Duration};
+    use std::net::TcpListener;
 
     use alloy_transport_http::reqwest;
-    use url::Url;
 
     use super::*;
 
@@ -125,9 +165,10 @@ mod tests {
         let endpoint = Url::parse(&format!("http://{addr}")).expect("valid url");
 
         let timeout = Duration::from_millis(50);
-        let config = RpcClientConfig::new(endpoint).with_timeout(timeout);
-        let provider: HttpProvider = RootProvider::new(config.build_client().unwrap());
-        let l1_client = L1Client::new(config).expect("build l1 client");
+        let provider =
+            L1Client::build_provider(endpoint.clone(), timeout, false).expect("build provider");
+        let l1_client = L1Client::new(RpcClientConfig::new(endpoint).with_timeout(timeout))
+            .expect("build l1 client");
 
         let is_timeout = |err: &(dyn std::error::Error + 'static)| {
             let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err);

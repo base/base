@@ -3,10 +3,13 @@
 use alloy_eips::BlockNumberOrTag;
 use alloy_provider::RootProvider;
 use async_trait::async_trait;
+use backon::Retryable;
 use base_optimism_rpc::{OptimismRollupProviderExt, OutputAtBlock, SyncStatus};
+use base_retry::RetryConfig;
+use tracing::debug;
 
 use super::{
-    HttpProvider, RpcClientConfig, RpcRetry,
+    HttpProvider, RpcClientConfig,
     cache::MeteredCache,
     error::{RpcError, RpcResult},
     traits::RollupProvider,
@@ -19,7 +22,7 @@ pub struct RollupClient {
     /// Cache for `optimism_outputAtBlock` responses keyed by L2 block number.
     output_cache: MeteredCache<u64, OutputAtBlock>,
     /// Retry configuration.
-    retry: RpcRetry,
+    retry_config: RetryConfig,
 }
 
 impl std::fmt::Debug for RollupClient {
@@ -41,7 +44,7 @@ impl RollupClient {
             output_cache = output_cache.with_metrics_prefix(prefix);
         }
 
-        Ok(Self { provider, output_cache, retry: RpcRetry(config.retry_config) })
+        Ok(Self { provider, output_cache, retry_config: config.retry_config })
     }
 
     /// Returns the output-at-block cache.
@@ -50,29 +53,48 @@ impl RollupClient {
     }
 
     async fn request_output_at_block(&self, block_number: u64) -> RpcResult<OutputAtBlock> {
-        self.retry
-            .run("RollupClient::output_at_block", || async {
-                self.provider
-                    .optimism_output_at_block(BlockNumberOrTag::Number(block_number))
-                    .await
-                    .map_err(|e| {
-                        RpcError::InvalidResponse(format!("Failed to get output at block: {e}"))
-                    })
-            })
-            .await
+        (|| async {
+            self.provider
+                .optimism_output_at_block(BlockNumberOrTag::Number(block_number))
+                .await
+                .map_err(|e| {
+                    RpcError::InvalidResponse(format!("Failed to get output at block: {e}"))
+                })
+        })
+        .retry(self.retry_config.to_backoff_builder())
+        .when(RpcError::is_retryable)
+        .notify(|error, delay| {
+            debug!(
+                error = %error,
+                delay = ?delay,
+                operation = "RollupClient::output_at_block",
+                "retrying RPC read"
+            );
+        })
+        .await
     }
 }
 
 #[async_trait]
 impl RollupProvider for RollupClient {
     async fn sync_status(&self) -> RpcResult<SyncStatus> {
-        self.retry
-            .run("RollupClient::sync_status", || async {
-                self.provider.optimism_sync_status().await.map_err(|e| {
-                    RpcError::InvalidResponse(format!("Failed to get sync status: {e}"))
-                })
-            })
-            .await
+        (|| async {
+            self.provider
+                .optimism_sync_status()
+                .await
+                .map_err(|e| RpcError::InvalidResponse(format!("Failed to get sync status: {e}")))
+        })
+        .retry(self.retry_config.to_backoff_builder())
+        .when(RpcError::is_retryable)
+        .notify(|error, delay| {
+            debug!(
+                error = %error,
+                delay = ?delay,
+                operation = "RollupClient::sync_status",
+                "retrying RPC read"
+            );
+        })
+        .await
     }
 
     async fn output_at_block(&self, block_number: u64) -> RpcResult<OutputAtBlock> {

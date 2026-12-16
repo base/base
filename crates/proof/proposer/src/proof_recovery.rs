@@ -334,7 +334,6 @@ mod tests {
     #[cfg(feature = "metrics")]
     use async_trait::async_trait;
     #[cfg(feature = "metrics")]
-    #[cfg(feature = "metrics")]
     use base_optimism_rpc::{OutputAtBlock, SyncStatus};
     use base_proof_contracts::AnchorRoot;
     #[cfg(feature = "metrics")]
