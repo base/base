@@ -815,9 +815,9 @@ pub struct ExecutionInfo {
     /// can be the pool's only link to the sender's later standard transactions, which pruning it
     /// would leave queued; its block-number expiry removes it instead.
     pub nonce_too_low_txs: Vec<TxHash>,
-    /// Protocol-pool transactions skipped because they did not fit the remaining block gas or DA
-    /// budget while a plain transfer still did, in the order the build considered them. A full
-    /// pool evicts these before it turns away a transaction that could be included.
+    /// Protocol-pool transactions skipped for a block gas or DA limit, or for the per-transaction
+    /// DA limit, while a plain transfer still fit, in the order the build considered them. A
+    /// full pool evicts these before it turns away a transaction that could be included.
     pub block_limit_skips: Vec<TxHash>,
 }
 
@@ -1269,8 +1269,8 @@ where
                 L1BlockInfo::fetch_da_footprint_gas_scalar(builder.evm_mut().db_mut())
                     .expect("DA footprint should always be available from the database post jovian")
             });
-        // Whether a plain transfer still fits: a candidate skipped for a block limit is then too
-        // large for the space left, rather than the block being full.
+        // Whether a plain transfer still fits: a candidate skipped for a limit is then too large
+        // for the space left or for the per-transaction DA limit, rather than the block being full.
         let fits_transfer = |info: &ExecutionInfo| {
             !info.is_tx_over_limits(
                 ExecutionInfo::MIN_TRANSFER_SIZE,
