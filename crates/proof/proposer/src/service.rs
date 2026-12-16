@@ -10,7 +10,7 @@ use std::{
 };
 
 use alloy_primitives::Address;
-use alloy_provider::{Provider, ProviderLayer};
+use alloy_provider::{Provider, ProviderLayer, RootProvider};
 use base_balance_monitor::BalanceMonitorLayer;
 use base_cli_utils::RuntimeManager;
 use base_health::HealthServer;
@@ -18,9 +18,7 @@ use base_proof_contracts::{
     AggregateVerifierClient, AggregateVerifierContractClient, AnchorStateRegistryClient,
     AnchorStateRegistryContractClient, DisputeGameFactoryClient, DisputeGameFactoryContractClient,
 };
-use base_proof_rpc::{
-    L1Client, L1ClientConfig, L2Client, L2ClientConfig, RollupClient, RollupClientConfig,
-};
+use base_proof_rpc::{L1Client, L2Client, RollupClient, RpcClientConfig};
 use base_prover_service_client::{
     ProofRequesterClient, ProofRequesterProvider, ProverServiceClientConfig,
 };
@@ -138,7 +136,7 @@ impl ProposerService {
         cancel: &CancellationToken,
     ) -> Result<(Arc<dyn ProposerDriverControl>, Option<ServerHandle>, Option<JoinHandle<()>>)>
     {
-        let l1_config = L1ClientConfig::new(config.l1_eth_rpc.clone())
+        let l1_config = RpcClientConfig::new(config.l1_eth_rpc.clone())
             .with_timeout(config.rpc_timeout)
             .with_retry_config(config.retry)
             .with_skip_tls_verify(config.skip_tls_verify)
@@ -146,7 +144,7 @@ impl ProposerService {
         let l1_client = Arc::new(L1Client::new(l1_config)?);
         info!(endpoint = %config.l1_eth_rpc.origin().ascii_serialization(), "L1 client initialized");
 
-        let l2_config = L2ClientConfig::new(config.l2_eth_rpc.clone())
+        let l2_config = RpcClientConfig::new(config.l2_eth_rpc.clone())
             .with_timeout(config.rpc_timeout)
             .with_retry_config(config.retry)
             .with_skip_tls_verify(config.skip_tls_verify)
@@ -154,10 +152,11 @@ impl ProposerService {
         let l2_client = Arc::new(L2Client::new(l2_config)?);
         info!(endpoint = %config.l2_eth_rpc.origin().ascii_serialization(), "L2 client initialized");
 
-        let rollup_config = RollupClientConfig::new(config.rollup_rpc.clone())
+        let rollup_config = RpcClientConfig::new(config.rollup_rpc.clone())
             .with_timeout(config.rpc_timeout)
             .with_retry_config(config.retry)
-            .with_skip_tls_verify(config.skip_tls_verify);
+            .with_skip_tls_verify(config.skip_tls_verify)
+            .with_metrics_prefix("base_proposer");
         let rollup_client = Arc::new(RollupClient::new(rollup_config)?);
         info!(endpoint = %config.rollup_rpc.origin().ascii_serialization(), "Rollup client initialized");
 
@@ -238,12 +237,13 @@ impl ProposerService {
             })?;
 
             let sender_addr = signing.address();
-            let l1_tx_provider = L1Client::build_provider(
-                config.l1_eth_rpc.clone(),
-                tx_config.network_timeout,
-                config.skip_tls_verify,
-            )
-            .wrap_err("failed to build L1 transaction provider")?;
+            let l1_tx_provider = RootProvider::new(
+                RpcClientConfig::new(config.l1_eth_rpc.clone())
+                    .with_timeout(tx_config.network_timeout)
+                    .with_skip_tls_verify(config.skip_tls_verify)
+                    .build_client()
+                    .wrap_err("failed to build L1 transaction provider")?,
+            );
 
             let l1_chain_id =
                 l1_tx_provider.get_chain_id().await.wrap_err("failed to fetch L1 chain ID")?;

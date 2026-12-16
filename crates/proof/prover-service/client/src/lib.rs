@@ -2,11 +2,15 @@
 
 mod config;
 pub use config::{
-    ProverServiceClientBuildError, ProverServiceClientConfig, ProverServiceClientConfigError,
+    ProverRetry, ProverServiceClientBuildError, ProverServiceClientConfig,
+    ProverServiceClientConfigError,
 };
 
 mod error;
 pub use error::ProverServiceClientError;
+
+#[cfg(test)]
+pub mod test_utils;
 
 mod requester;
 pub use requester::{ProofRequesterClient, ProofRequesterProvider};

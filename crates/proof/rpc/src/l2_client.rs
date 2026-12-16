@@ -1,26 +1,18 @@
 //! L2 RPC client implementation.
 
-use std::time::Duration;
-
 use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::{Address, B256};
 use alloy_provider::{Provider, RootProvider};
-use alloy_rpc_client::RpcClient;
 use alloy_rpc_types_eth::{BlockId, EIP1186AccountProofResponse};
-use alloy_transport_http::{Http, reqwest::Client};
 use async_trait::async_trait;
-use backon::Retryable;
-use base_optimism_rpc::DebugProviderExt;
 use base_retry::RetryConfig;
-use url::Url;
 
 use super::{
-    L2HttpProvider,
+    L2HttpProvider, RpcClientConfig, RpcRetry,
     cache::MeteredCache,
-    config::DEFAULT_CACHE_SIZE,
     error::{RpcError, RpcResult},
     traits::L2Provider,
-    types::{BaseBlock, BaseHeader},
+    types::BaseHeader,
 };
 
 /// Cache key for account proofs (address + block hash).
@@ -39,85 +31,21 @@ impl ProofCacheKey {
     }
 }
 
-/// Configuration for the L2 client.
-#[derive(Debug, Clone)]
-pub struct L2ClientConfig {
-    /// RPC endpoint URL.
-    pub endpoint: Url,
-    /// Request timeout.
-    pub timeout: Duration,
-    /// Cache size for blocks, headers, and proofs.
-    pub cache_size: usize,
-    /// Retry configuration.
-    pub retry_config: RetryConfig,
-    /// Skip TLS certificate verification.
-    pub skip_tls_verify: bool,
-    /// Optional Prometheus metrics prefix for cache counters.
-    pub metrics_prefix: Option<String>,
-}
-
-impl L2ClientConfig {
-    /// Creates a new L2 client configuration with defaults.
-    pub fn new(endpoint: Url) -> Self {
-        Self {
-            endpoint,
-            timeout: Duration::from_secs(30),
-            cache_size: DEFAULT_CACHE_SIZE,
-            retry_config: RetryConfig::default(),
-            skip_tls_verify: false,
-            metrics_prefix: None,
-        }
-    }
-
-    /// Sets the request timeout.
-    pub const fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout;
-        self
-    }
-
-    /// Sets the cache size.
-    pub const fn with_cache_size(mut self, cache_size: usize) -> Self {
-        self.cache_size = cache_size;
-        self
-    }
-
-    /// Sets the retry configuration.
-    pub const fn with_retry_config(mut self, retry_config: RetryConfig) -> Self {
-        self.retry_config = retry_config;
-        self
-    }
-
-    /// Sets whether to skip TLS certificate verification.
-    pub const fn with_skip_tls_verify(mut self, skip: bool) -> Self {
-        self.skip_tls_verify = skip;
-        self
-    }
-
-    /// Sets the Prometheus metrics prefix for cache counters.
-    pub fn with_metrics_prefix(mut self, prefix: impl Into<String>) -> Self {
-        self.metrics_prefix = Some(prefix.into());
-        self
-    }
-}
-
 /// L2 RPC client implementation using Alloy.
 pub struct L2Client {
     /// The underlying HTTP provider (Base network for deposit tx support).
     provider: L2HttpProvider,
-    /// Cache for blocks by hash.
-    blocks_cache: MeteredCache<B256, BaseBlock>,
     /// Cache for headers by hash.
     headers_cache: MeteredCache<B256, BaseHeader>,
     /// Cache for account proofs.
     proofs_cache: MeteredCache<ProofCacheKey, EIP1186AccountProofResponse>,
     /// Retry configuration.
-    retry_config: RetryConfig,
+    retry: RpcRetry,
 }
 
 impl std::fmt::Debug for L2Client {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("L2Client")
-            .field("blocks_cache_entries", &self.blocks_cache.entry_count())
             .field("headers_cache_entries", &self.headers_cache.entry_count())
             .field("proofs_cache_entries", &self.proofs_cache.entry_count())
             .finish_non_exhaustive()
@@ -126,47 +54,16 @@ impl std::fmt::Debug for L2Client {
 
 impl L2Client {
     /// Creates a new L2 client from the given configuration.
-    pub fn new(config: L2ClientConfig) -> RpcResult<Self> {
-        // Create reqwest Client with timeout
-        let mut builder = Client::builder().timeout(config.timeout);
-
-        if config.skip_tls_verify {
-            tracing::warn!("TLS certificate verification is disabled for L2 RPC connection");
-            builder = builder.danger_accept_invalid_certs(true);
-        }
-
-        let client = builder
-            .build()
-            .map_err(|e| RpcError::Connection(format!("Failed to build HTTP client: {e}")))?;
-
-        // Create HTTP transport with custom client
-        let http = Http::with_client(client, config.endpoint);
-        let rpc_client = RpcClient::new(http, false);
-
-        // Create provider directly without fillers (read-only operations)
-        let provider = RootProvider::new(rpc_client);
-
-        let mut blocks_cache = MeteredCache::with_capacity("l2_blocks", config.cache_size);
+    pub fn new(config: RpcClientConfig) -> RpcResult<Self> {
+        let provider = RootProvider::new(config.build_client()?);
         let mut headers_cache = MeteredCache::with_capacity("l2_headers", config.cache_size);
         let mut proofs_cache = MeteredCache::with_capacity("l2_proofs", config.cache_size);
         if let Some(prefix) = &config.metrics_prefix {
-            blocks_cache = blocks_cache.with_metrics_prefix(prefix);
             headers_cache = headers_cache.with_metrics_prefix(prefix);
             proofs_cache = proofs_cache.with_metrics_prefix(prefix);
         }
 
-        Ok(Self {
-            provider,
-            blocks_cache,
-            headers_cache,
-            proofs_cache,
-            retry_config: config.retry_config,
-        })
-    }
-
-    /// Returns the blocks cache.
-    pub const fn blocks_cache(&self) -> &MeteredCache<B256, BaseBlock> {
-        &self.blocks_cache
+        Ok(Self { provider, headers_cache, proofs_cache, retry: RpcRetry(config.retry_config) })
     }
 
     /// Returns the headers cache.
@@ -186,24 +83,12 @@ impl L2Client {
 
     /// Returns a reference to the retry configuration.
     pub const fn retry_config(&self) -> &RetryConfig {
-        &self.retry_config
+        &self.retry.0
     }
 }
 
 #[async_trait]
 impl L2Provider for L2Client {
-    async fn chain_config(&self) -> RpcResult<serde_json::Value> {
-        let backoff = self.retry_config.to_backoff_builder();
-
-        (|| async { self.provider.debug_chain_config().await.map_err(RpcError::from) })
-            .retry(backoff)
-            .when(|e| e.is_retryable())
-            .notify(|err, dur| {
-                tracing::debug!(error = %err, delay = ?dur, "Retrying L2Client::chain_config");
-            })
-            .await
-    }
-
     async fn get_proof(
         &self,
         address: Address,
@@ -216,21 +101,16 @@ impl L2Provider for L2Client {
         }
 
         let empty_keys: Vec<B256> = vec![];
-        let backoff = self.retry_config.to_backoff_builder();
-
-        let proof: EIP1186AccountProofResponse = (|| async {
-            self.provider
-                .get_proof(address, empty_keys.clone())
-                .hash(block_hash)
-                .await
-                .map_err(RpcError::from)
-        })
-        .retry(backoff)
-        .when(|e| e.is_retryable())
-        .notify(|err, dur| {
-            tracing::debug!(error = %err, delay = ?dur, "Retrying L2Client::get_proof");
-        })
-        .await?;
+        let proof: EIP1186AccountProofResponse = self
+            .retry
+            .run("L2Client::get_proof", || async {
+                self.provider
+                    .get_proof(address, empty_keys.clone())
+                    .hash(block_hash)
+                    .await
+                    .map_err(RpcError::from)
+            })
+            .await?;
 
         // Cache the result
         self.proofs_cache.insert(cache_key, proof.clone()).await;
@@ -241,13 +121,10 @@ impl L2Provider for L2Client {
     async fn header_by_number(&self, block: BlockNumberOrTag) -> RpcResult<BaseHeader> {
         let block_id: BlockId = block.into();
 
-        let backoff = self.retry_config.to_backoff_builder();
-
-        let block = (|| async { self.provider.get_block(block_id).await.map_err(RpcError::from) })
-            .retry(backoff)
-            .when(|e| e.is_retryable())
-            .notify(|err, dur| {
-                tracing::debug!(error = %err, delay = ?dur, "Retrying L2Client::header_by_number");
+        let block = self
+            .retry
+            .run("L2Client::header_by_number", || async {
+                self.provider.get_block(block_id).await.map_err(RpcError::from)
             })
             .await?
             .ok_or_else(|| {
@@ -260,54 +137,5 @@ impl L2Provider for L2Client {
         self.headers_cache.insert(header.hash, header.clone()).await;
 
         Ok(header)
-    }
-
-    async fn block_by_number(&self, block: BlockNumberOrTag) -> RpcResult<BaseBlock> {
-        let block_id: BlockId = block.into();
-
-        let backoff = self.retry_config.to_backoff_builder();
-
-        let block = (|| async {
-            self.provider.get_block(block_id).full().await.map_err(RpcError::from)
-        })
-        .retry(backoff)
-        .when(|e| e.is_retryable())
-        .notify(|err, dur| {
-            tracing::debug!(error = %err, delay = ?dur, "Retrying L2Client::block_by_number");
-        })
-        .await?
-        .ok_or_else(|| RpcError::BlockNotFound(format!("Block not found for {block_id:?}")))?;
-
-        // Cache by hash
-        self.blocks_cache.insert(block.header.hash, block.clone()).await;
-        self.headers_cache.insert(block.header.hash, block.header.clone()).await;
-
-        Ok(block)
-    }
-
-    async fn block_by_hash(&self, hash: B256) -> RpcResult<BaseBlock> {
-        // Check cache first
-        if let Some(block) = self.blocks_cache.get(&hash).await {
-            return Ok(block);
-        }
-
-        let backoff = self.retry_config.to_backoff_builder();
-
-        let block = (|| async {
-            self.provider.get_block(BlockId::Hash(hash.into())).full().await.map_err(RpcError::from)
-        })
-        .retry(backoff)
-        .when(|e| e.is_retryable())
-        .notify(|err, dur| {
-            tracing::debug!(error = %err, delay = ?dur, "Retrying L2Client::block_by_hash");
-        })
-        .await?
-        .ok_or_else(|| RpcError::BlockNotFound(format!("Block not found for hash {hash}")))?;
-
-        // Cache the result
-        self.blocks_cache.insert(hash, block.clone()).await;
-        self.headers_cache.insert(hash, block.header.clone()).await;
-
-        Ok(block)
     }
 }

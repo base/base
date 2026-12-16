@@ -2,6 +2,7 @@
 
 use std::{fmt, time::Duration};
 
+use backon::Retryable;
 use base_retry::RetryConfig;
 use jsonrpsee::{
     core::client::Error as JsonRpcClientError,
@@ -10,6 +11,8 @@ use jsonrpsee::{
 use thiserror::Error;
 use tracing::debug;
 use url::Url;
+
+use crate::ProverServiceClientError;
 
 /// Errors that can occur during prover-service client configuration validation.
 #[derive(Clone, Debug, Error, Eq, PartialEq)]
@@ -63,6 +66,24 @@ impl fmt::Debug for ProverServiceClientConfig {
             .field("request_timeout", &self.request_timeout)
             .field("retry", &self.retry)
             .finish()
+    }
+}
+
+/// Retry policy for idempotent prover requests.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ProverRetry(pub RetryConfig);
+impl ProverRetry {
+    /// Retry transient failures of idempotent calls. Claims, heartbeats and abandons run once.
+    pub async fn run<T, F: Future<Output = Result<T, JsonRpcClientError>>>(
+        &self,
+        call: impl Fn() -> F,
+        notify: impl Fn(&ProverServiceClientError, Duration),
+    ) -> Result<T, ProverServiceClientError> {
+        (|| async { call().await.map_err(ProverServiceClientError::from) })
+            .retry(self.0.to_backoff_builder())
+            .when(ProverServiceClientError::is_retryable)
+            .notify(notify)
+            .await
     }
 }
 

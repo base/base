@@ -1,7 +1,6 @@
 //! Client for prover worker JSON-RPC methods.
 
 use async_trait::async_trait;
-use backon::Retryable;
 use base_prover_service_protocol::{
     AbandonProofRequest, AbandonProofResponse, GetNextProofRequest, GetNextProofResponse,
     GetProofSessionRequest, GetProofSessionResponse, HeartbeatRequest, HeartbeatResponse,
@@ -12,7 +11,9 @@ use base_retry::RetryConfig;
 use jsonrpsee::http_client::HttpClient;
 use tracing::{debug, warn};
 
-use crate::{ProverServiceClientBuildError, ProverServiceClientConfig, ProverServiceClientError};
+use crate::{
+    ProverRetry, ProverServiceClientBuildError, ProverServiceClientConfig, ProverServiceClientError,
+};
 
 /// Abstraction over prover worker JSON-RPC methods.
 ///
@@ -67,14 +68,14 @@ pub trait ProverWorkerProvider: Send + Sync {
 #[derive(Clone, Debug)]
 pub struct ProverWorkerClient {
     inner: HttpClient,
-    retry: RetryConfig,
+    retry: ProverRetry,
 }
 
 impl ProverWorkerClient {
     /// Create a worker client from an existing JSON-RPC HTTP client. Idempotent worker retries
     /// use [`RetryConfig::default`]; call [`Self::with_retry_config`] to override.
     pub fn new(inner: HttpClient) -> Self {
-        Self { inner, retry: RetryConfig::default() }
+        Self { inner, retry: ProverRetry::default() }
     }
 
     /// Connect a worker client using the provided configuration.
@@ -87,7 +88,7 @@ impl ProverWorkerClient {
     /// Override the retry configuration applied to idempotent worker operations.
     #[must_use]
     pub const fn with_retry_config(mut self, retry: RetryConfig) -> Self {
-        self.retry = retry;
+        self.retry = ProverRetry(retry);
         self
     }
 
@@ -98,7 +99,7 @@ impl ProverWorkerClient {
 
     /// Return the retry configuration applied to idempotent worker operations.
     pub const fn retry_config(&self) -> RetryConfig {
-        self.retry
+        self.retry.0
     }
 
     /// Atomically claim the next available proof job for this worker.
@@ -165,24 +166,21 @@ impl ProverWorkerClient {
             worker_id = %request.worker_id,
             "submitting proof job result"
         );
-        (|| {
-            let request = request.clone();
-
-            async move { Ok(self.inner.submit_proof(request).await?) }
-        })
-        .retry(self.retry.to_backoff_builder())
-        .when(ProverServiceClientError::is_retryable)
-        .notify(|error, delay| {
-            warn!(
-                session_id = %request.session_id,
-                lock_id = %request.lock_id,
-                worker_id = %request.worker_id,
-                backoff_ms = delay.as_millis(),
-                error = %error,
-                "submit proof failed; retrying"
-            );
-        })
-        .await
+        self.retry
+            .run(
+                || self.inner.submit_proof(request.clone()),
+                |error, delay| {
+                    warn!(
+                        session_id = %request.session_id,
+                        lock_id = %request.lock_id,
+                        worker_id = %request.worker_id,
+                        backoff_ms = delay.as_millis(),
+                        error = %error,
+                        "submit proof failed; retrying"
+                    );
+                },
+            )
+            .await
     }
 
     /// Look up the active backend session recorded for a claimed proof job.
@@ -195,23 +193,20 @@ impl ProverWorkerClient {
             session_type = ?request.session_type,
             "looking up backend session"
         );
-        (|| {
-            let request = request.clone();
-
-            async move { Ok(self.inner.get_proof_session(request).await?) }
-        })
-        .retry(self.retry.to_backoff_builder())
-        .when(ProverServiceClientError::is_retryable)
-        .notify(|error, delay| {
-            warn!(
-                session_id = %request.session_id,
-                session_type = ?request.session_type,
-                backoff_ms = delay.as_millis(),
-                error = %error,
-                "get proof session failed; retrying"
-            );
-        })
-        .await
+        self.retry
+            .run(
+                || self.inner.get_proof_session(request.clone()),
+                |error, delay| {
+                    warn!(
+                        session_id = %request.session_id,
+                        session_type = ?request.session_type,
+                        backoff_ms = delay.as_millis(),
+                        error = %error,
+                        "get proof session failed; retrying"
+                    );
+                },
+            )
+            .await
     }
 
     /// Record (insert or update) the backend session for a claimed proof job.
@@ -227,26 +222,23 @@ impl ProverWorkerClient {
             backend_session_id = %request.backend_session_id,
             "recording backend session"
         );
-        (|| {
-            let request = request.clone();
-
-            async move { Ok(self.inner.record_proof_session(request).await?) }
-        })
-        .retry(self.retry.to_backoff_builder())
-        .when(ProverServiceClientError::is_retryable)
-        .notify(|error, delay| {
-            warn!(
-                session_id = %request.session_id,
-                lock_id = %request.lock_id,
-                worker_id = %request.worker_id,
-                session_type = ?request.session_type,
-                backend_session_id = %request.backend_session_id,
-                backoff_ms = delay.as_millis(),
-                error = %error,
-                "record proof session failed; retrying"
-            );
-        })
-        .await
+        self.retry
+            .run(
+                || self.inner.record_proof_session(request.clone()),
+                |error, delay| {
+                    warn!(
+                        session_id = %request.session_id,
+                        lock_id = %request.lock_id,
+                        worker_id = %request.worker_id,
+                        session_type = ?request.session_type,
+                        backend_session_id = %request.backend_session_id,
+                        backoff_ms = delay.as_millis(),
+                        error = %error,
+                        "record proof session failed; retrying"
+                    );
+                },
+            )
+            .await
     }
 }
 
@@ -298,14 +290,8 @@ impl ProverWorkerProvider for ProverWorkerClient {
 #[cfg(test)]
 mod tests {
     use std::{
-        collections::VecDeque,
-        net::SocketAddr,
         num::NonZeroU64,
-        sync::{
-            Arc, Mutex,
-            atomic::{AtomicU32, Ordering},
-        },
-        time::Duration,
+        sync::{Arc, Mutex},
     };
 
     use base_prover_service_protocol::{
@@ -318,9 +304,7 @@ mod tests {
     use chrono::Utc;
     use jsonrpsee::{
         core::{RpcResult, async_trait, client::Error as JsonRpcClientError},
-        http_client::HttpClientBuilder,
-        server::{Server, ServerHandle},
-        types::{ErrorObjectOwned, error::ErrorCode},
+        types::ErrorObjectOwned,
     };
 
     use super::{
@@ -328,31 +312,21 @@ mod tests {
         ProverWorkerClient, ProverWorkerProvider, WorkerSubmitProofRequest,
         WorkerSubmitProofResponse,
     };
-    use crate::ProverServiceClientError;
+    use crate::{
+        ProverServiceClientError,
+        test_utils::{RunningServer, Script, ScriptedOutcome},
+    };
 
-    #[derive(Debug)]
-    enum ScriptedOutcome {
-        Retryable,
-        Fatal,
-        Success,
-    }
-
-    #[derive(Clone, Debug)]
+    #[derive(Clone, Debug, Default)]
     struct MockWorkerApi {
         state: Arc<Mutex<MockWorkerState>>,
         reject_heartbeat: bool,
-        get_next_script: Arc<Mutex<VecDeque<ScriptedOutcome>>>,
-        heartbeat_script: Arc<Mutex<VecDeque<ScriptedOutcome>>>,
-        abandon_script: Arc<Mutex<VecDeque<ScriptedOutcome>>>,
-        submit_script: Arc<Mutex<VecDeque<ScriptedOutcome>>>,
-        get_session_script: Arc<Mutex<VecDeque<ScriptedOutcome>>>,
-        record_session_script: Arc<Mutex<VecDeque<ScriptedOutcome>>>,
-        get_next_calls: Arc<AtomicU32>,
-        heartbeat_calls: Arc<AtomicU32>,
-        abandon_calls: Arc<AtomicU32>,
-        submit_calls: Arc<AtomicU32>,
-        get_session_calls: Arc<AtomicU32>,
-        record_session_calls: Arc<AtomicU32>,
+        get_next_script: Script,
+        heartbeat_script: Script,
+        abandon_script: Script,
+        submit_script: Script,
+        get_session_script: Script,
+        record_session_script: Script,
     }
 
     #[derive(Debug, Default)]
@@ -362,109 +336,16 @@ mod tests {
         submit_request: Option<WorkerSubmitProofRequest>,
     }
 
-    #[derive(Debug)]
-    struct RunningWorkerServer {
-        client: ProverWorkerClient,
-        handle: ServerHandle,
-    }
-
-    impl MockWorkerApi {
-        fn new() -> Self {
-            Self {
-                state: Arc::new(Mutex::new(MockWorkerState::default())),
-                reject_heartbeat: false,
-                get_next_script: Arc::new(Mutex::new(VecDeque::new())),
-                heartbeat_script: Arc::new(Mutex::new(VecDeque::new())),
-                abandon_script: Arc::new(Mutex::new(VecDeque::new())),
-                submit_script: Arc::new(Mutex::new(VecDeque::new())),
-                get_session_script: Arc::new(Mutex::new(VecDeque::new())),
-                record_session_script: Arc::new(Mutex::new(VecDeque::new())),
-                get_next_calls: Arc::new(AtomicU32::new(0)),
-                heartbeat_calls: Arc::new(AtomicU32::new(0)),
-                abandon_calls: Arc::new(AtomicU32::new(0)),
-                submit_calls: Arc::new(AtomicU32::new(0)),
-                get_session_calls: Arc::new(AtomicU32::new(0)),
-                record_session_calls: Arc::new(AtomicU32::new(0)),
-            }
-        }
-
-        fn rejecting_heartbeat() -> Self {
-            let mut api = Self::new();
-            api.reject_heartbeat = true;
-            api
-        }
-
-        fn queue_get_next_outcomes<I: IntoIterator<Item = ScriptedOutcome>>(&self, outcomes: I) {
-            self.get_next_script.lock().expect("script lock").extend(outcomes);
-        }
-
-        fn queue_heartbeat_outcomes<I: IntoIterator<Item = ScriptedOutcome>>(&self, outcomes: I) {
-            self.heartbeat_script.lock().expect("script lock").extend(outcomes);
-        }
-
-        fn queue_abandon_outcomes<I: IntoIterator<Item = ScriptedOutcome>>(&self, outcomes: I) {
-            self.abandon_script.lock().expect("script lock").extend(outcomes);
-        }
-
-        fn queue_submit_outcomes<I: IntoIterator<Item = ScriptedOutcome>>(&self, outcomes: I) {
-            self.submit_script.lock().expect("script lock").extend(outcomes);
-        }
-
-        fn queue_get_session_outcomes<I: IntoIterator<Item = ScriptedOutcome>>(&self, outcomes: I) {
-            self.get_session_script.lock().expect("script lock").extend(outcomes);
-        }
-
-        fn queue_record_session_outcomes<I: IntoIterator<Item = ScriptedOutcome>>(
-            &self,
-            outcomes: I,
-        ) {
-            self.record_session_script.lock().expect("script lock").extend(outcomes);
-        }
-
-        fn get_next_calls(&self) -> u32 {
-            self.get_next_calls.load(Ordering::SeqCst)
-        }
-
-        fn heartbeat_calls(&self) -> u32 {
-            self.heartbeat_calls.load(Ordering::SeqCst)
-        }
-
-        fn abandon_calls(&self) -> u32 {
-            self.abandon_calls.load(Ordering::SeqCst)
-        }
-
-        fn submit_calls(&self) -> u32 {
-            self.submit_calls.load(Ordering::SeqCst)
-        }
-
-        fn get_session_calls(&self) -> u32 {
-            self.get_session_calls.load(Ordering::SeqCst)
-        }
-
-        fn record_session_calls(&self) -> u32 {
-            self.record_session_calls.load(Ordering::SeqCst)
-        }
-    }
-
     #[async_trait]
     impl ProverWorkerApiServer for MockWorkerApi {
         async fn get_next_proof(
             &self,
             request: GetNextProofRequest,
         ) -> RpcResult<GetNextProofResponse> {
-            self.get_next_calls.fetch_add(1, Ordering::SeqCst);
             self.state.lock().expect("state lock should not be poisoned").get_next_request =
                 Some(request.clone());
 
-            match self.get_next_script.lock().expect("script lock").pop_front() {
-                Some(ScriptedOutcome::Retryable) => {
-                    return Err(unavailable_error("scripted get_next_proof retryable failure"));
-                }
-                Some(ScriptedOutcome::Fatal) => {
-                    return Err(invalid_params_error("scripted get_next_proof fatal failure"));
-                }
-                None | Some(ScriptedOutcome::Success) => {}
-            }
+            self.get_next_script.respond("get_next")?;
 
             let session_id = format!("session-for-{}", request.worker_id);
 
@@ -480,19 +361,10 @@ mod tests {
         }
 
         async fn heartbeat(&self, request: HeartbeatRequest) -> RpcResult<HeartbeatResponse> {
-            self.heartbeat_calls.fetch_add(1, Ordering::SeqCst);
             self.state.lock().expect("state lock should not be poisoned").heartbeat_request =
                 Some(request.clone());
 
-            match self.heartbeat_script.lock().expect("script lock").pop_front() {
-                Some(ScriptedOutcome::Retryable) => {
-                    return Err(unavailable_error("scripted heartbeat retryable failure"));
-                }
-                Some(ScriptedOutcome::Fatal) => {
-                    return Err(invalid_params_error("scripted heartbeat fatal failure"));
-                }
-                None | Some(ScriptedOutcome::Success) => {}
-            }
+            self.heartbeat_script.respond("heartbeat")?;
 
             if self.reject_heartbeat {
                 return Err(ErrorObjectOwned::owned(
@@ -520,16 +392,7 @@ mod tests {
             &self,
             request: AbandonProofRequest,
         ) -> RpcResult<AbandonProofResponse> {
-            self.abandon_calls.fetch_add(1, Ordering::SeqCst);
-            match self.abandon_script.lock().expect("script lock").pop_front() {
-                Some(ScriptedOutcome::Retryable) => {
-                    return Err(unavailable_error("scripted abandon_proof retryable failure"));
-                }
-                Some(ScriptedOutcome::Fatal) => {
-                    return Err(invalid_params_error("scripted abandon_proof fatal failure"));
-                }
-                None | Some(ScriptedOutcome::Success) => {}
-            }
+            self.abandon_script.respond("abandon")?;
 
             Ok(AbandonProofResponse {
                 job: proof_job(
@@ -546,19 +409,10 @@ mod tests {
             &self,
             request: WorkerSubmitProofRequest,
         ) -> RpcResult<WorkerSubmitProofResponse> {
-            self.submit_calls.fetch_add(1, Ordering::SeqCst);
             self.state.lock().expect("state lock should not be poisoned").submit_request =
                 Some(request.clone());
 
-            match self.submit_script.lock().expect("script lock").pop_front() {
-                Some(ScriptedOutcome::Retryable) => {
-                    return Err(unavailable_error("scripted submit_proof retryable failure"));
-                }
-                Some(ScriptedOutcome::Fatal) => {
-                    return Err(invalid_params_error("scripted submit_proof fatal failure"));
-                }
-                None | Some(ScriptedOutcome::Success) => {}
-            }
+            self.submit_script.respond("submit")?;
 
             Ok(WorkerSubmitProofResponse {
                 job: proof_job(
@@ -575,17 +429,7 @@ mod tests {
             &self,
             request: GetProofSessionRequest,
         ) -> RpcResult<GetProofSessionResponse> {
-            self.get_session_calls.fetch_add(1, Ordering::SeqCst);
-
-            match self.get_session_script.lock().expect("script lock").pop_front() {
-                Some(ScriptedOutcome::Retryable) => {
-                    return Err(unavailable_error("scripted get_proof_session retryable failure"));
-                }
-                Some(ScriptedOutcome::Fatal) => {
-                    return Err(invalid_params_error("scripted get_proof_session fatal failure"));
-                }
-                None | Some(ScriptedOutcome::Success) => {}
-            }
+            self.get_session_script.respond("get_session")?;
 
             Ok(GetProofSessionResponse {
                 session: Some(BackendSession {
@@ -599,21 +443,7 @@ mod tests {
             &self,
             request: RecordProofSessionRequest,
         ) -> RpcResult<RecordProofSessionResponse> {
-            self.record_session_calls.fetch_add(1, Ordering::SeqCst);
-
-            match self.record_session_script.lock().expect("script lock").pop_front() {
-                Some(ScriptedOutcome::Retryable) => {
-                    return Err(unavailable_error(
-                        "scripted record_proof_session retryable failure",
-                    ));
-                }
-                Some(ScriptedOutcome::Fatal) => {
-                    return Err(invalid_params_error(
-                        "scripted record_proof_session fatal failure",
-                    ));
-                }
-                None | Some(ScriptedOutcome::Success) => {}
-            }
+            self.record_session_script.respond("record_session")?;
 
             Ok(RecordProofSessionResponse {
                 session: BackendSession {
@@ -622,44 +452,6 @@ mod tests {
                 },
             })
         }
-    }
-
-    impl RunningWorkerServer {
-        async fn spawn(api: MockWorkerApi) -> Self {
-            Self::spawn_with_retry(api, RetryConfig::default()).await
-        }
-
-        async fn spawn_with_retry(api: MockWorkerApi, retry: RetryConfig) -> Self {
-            let addr: SocketAddr = "127.0.0.1:0".parse().expect("test address should parse");
-            let server = Server::builder().build(addr).await.expect("server should bind");
-            let local_addr = server.local_addr().expect("server should have local address");
-            let handle = server.start(api.into_rpc());
-            let endpoint = format!("http://{local_addr}");
-            let inner = HttpClientBuilder::default().build(endpoint).expect("client should build");
-
-            Self { client: ProverWorkerClient::new(inner).with_retry_config(retry), handle }
-        }
-
-        async fn shutdown(self) {
-            self.handle.stop().expect("server should stop");
-            self.handle.stopped().await;
-        }
-    }
-
-    fn unavailable_error(message: impl Into<String>) -> ErrorObjectOwned {
-        ErrorObjectOwned::owned(
-            ProverServiceClientError::ERROR_UNAVAILABLE,
-            message.into(),
-            None::<()>,
-        )
-    }
-
-    fn invalid_params_error(message: impl Into<String>) -> ErrorObjectOwned {
-        ErrorObjectOwned::owned(ErrorCode::InvalidParams.code(), message.into(), None::<()>)
-    }
-
-    fn fast_retry_config() -> RetryConfig {
-        RetryConfig::new(3, Duration::from_millis(1), Duration::from_millis(1))
     }
 
     fn sample_get_next_request(worker_id: &str) -> GetNextProofRequest {
@@ -769,8 +561,13 @@ mod tests {
 
     #[tokio::test]
     async fn worker_methods_round_trip_requests_and_responses() {
-        let api = MockWorkerApi::new();
-        let server = RunningWorkerServer::spawn(api.clone()).await;
+        let api = MockWorkerApi::default();
+        let server = RunningServer::spawn(
+            api.clone().into_rpc(),
+            ProverWorkerClient::connect,
+            RetryConfig::default(),
+        )
+        .await;
 
         let get_next_request = GetNextProofRequest {
             worker_id: "worker-claim".to_owned(),
@@ -833,8 +630,13 @@ mod tests {
 
     #[tokio::test]
     async fn worker_rpc_errors_preserve_rejection_context_and_retryability() {
-        let api = MockWorkerApi::rejecting_heartbeat();
-        let server = RunningWorkerServer::spawn(api).await;
+        let api = MockWorkerApi { reject_heartbeat: true, ..Default::default() };
+        let server = RunningServer::spawn(
+            api.into_rpc(),
+            ProverWorkerClient::connect,
+            RetryConfig::default(),
+        )
+        .await;
         let provider: &dyn ProverWorkerProvider = &server.client;
 
         let err = provider
@@ -863,10 +665,15 @@ mod tests {
 
     #[tokio::test]
     async fn worker_does_not_retry_retryable_get_next_proof() {
-        let api = MockWorkerApi::new();
-        api.queue_get_next_outcomes([ScriptedOutcome::Retryable, ScriptedOutcome::Success]);
+        let api = MockWorkerApi::default();
+        api.get_next_script.queue([ScriptedOutcome::Retryable, ScriptedOutcome::Success]);
         let api_clone = api.clone();
-        let server = RunningWorkerServer::spawn_with_retry(api, fast_retry_config()).await;
+        let server = RunningServer::spawn(
+            api.into_rpc(),
+            ProverWorkerClient::connect,
+            Script::fast_retry_config(),
+        )
+        .await;
 
         let err = server
             .client
@@ -875,17 +682,22 @@ mod tests {
             .expect_err("get_next_proof retryable error should not be retried");
 
         assert!(err.is_retryable());
-        assert_eq!(api_clone.get_next_calls(), 1);
+        assert_eq!(api_clone.get_next_script.calls(), 1);
 
         server.shutdown().await;
     }
 
     #[tokio::test]
     async fn worker_does_not_retry_retryable_heartbeat() {
-        let api = MockWorkerApi::new();
-        api.queue_heartbeat_outcomes([ScriptedOutcome::Retryable, ScriptedOutcome::Success]);
+        let api = MockWorkerApi::default();
+        api.heartbeat_script.queue([ScriptedOutcome::Retryable, ScriptedOutcome::Success]);
         let api_clone = api.clone();
-        let server = RunningWorkerServer::spawn_with_retry(api, fast_retry_config()).await;
+        let server = RunningServer::spawn(
+            api.into_rpc(),
+            ProverWorkerClient::connect,
+            Script::fast_retry_config(),
+        )
+        .await;
 
         let err = server
             .client
@@ -894,17 +706,22 @@ mod tests {
             .expect_err("heartbeat retryable error should not be retried");
 
         assert!(err.is_retryable());
-        assert_eq!(api_clone.heartbeat_calls(), 1);
+        assert_eq!(api_clone.heartbeat_script.calls(), 1);
 
         server.shutdown().await;
     }
 
     #[tokio::test]
     async fn worker_does_not_retry_retryable_abandon_proof() {
-        let api = MockWorkerApi::new();
-        api.queue_abandon_outcomes([ScriptedOutcome::Retryable, ScriptedOutcome::Success]);
+        let api = MockWorkerApi::default();
+        api.abandon_script.queue([ScriptedOutcome::Retryable, ScriptedOutcome::Success]);
         let api_clone = api.clone();
-        let server = RunningWorkerServer::spawn_with_retry(api, fast_retry_config()).await;
+        let server = RunningServer::spawn(
+            api.into_rpc(),
+            ProverWorkerClient::connect,
+            Script::fast_retry_config(),
+        )
+        .await;
 
         let error = server
             .client
@@ -913,17 +730,22 @@ mod tests {
             .expect_err("abandon_proof retryable error should not be retried");
 
         assert!(error.is_retryable());
-        assert_eq!(api_clone.abandon_calls(), 1);
+        assert_eq!(api_clone.abandon_script.calls(), 1);
 
         server.shutdown().await;
     }
 
     #[tokio::test]
     async fn worker_retries_retryable_submit_proof_until_success() {
-        let api = MockWorkerApi::new();
-        api.queue_submit_outcomes([ScriptedOutcome::Retryable, ScriptedOutcome::Success]);
+        let api = MockWorkerApi::default();
+        api.submit_script.queue([ScriptedOutcome::Retryable, ScriptedOutcome::Success]);
         let api_clone = api.clone();
-        let server = RunningWorkerServer::spawn_with_retry(api, fast_retry_config()).await;
+        let server = RunningServer::spawn(
+            api.into_rpc(),
+            ProverWorkerClient::connect,
+            Script::fast_retry_config(),
+        )
+        .await;
 
         let response = server
             .client
@@ -932,17 +754,22 @@ mod tests {
             .expect("submit_proof should succeed after retry");
 
         assert_eq!(response.job.session_id, "session-submit-retry");
-        assert_eq!(api_clone.submit_calls(), 2);
+        assert_eq!(api_clone.submit_script.calls(), 2);
 
         server.shutdown().await;
     }
 
     #[tokio::test]
     async fn worker_retries_retryable_get_proof_session_until_success() {
-        let api = MockWorkerApi::new();
-        api.queue_get_session_outcomes([ScriptedOutcome::Retryable, ScriptedOutcome::Success]);
+        let api = MockWorkerApi::default();
+        api.get_session_script.queue([ScriptedOutcome::Retryable, ScriptedOutcome::Success]);
         let api_clone = api.clone();
-        let server = RunningWorkerServer::spawn_with_retry(api, fast_retry_config()).await;
+        let server = RunningServer::spawn(
+            api.into_rpc(),
+            ProverWorkerClient::connect,
+            Script::fast_retry_config(),
+        )
+        .await;
 
         let response = server
             .client
@@ -953,17 +780,22 @@ mod tests {
         let session = response.session.expect("backend session should be returned");
         assert_eq!(session.backend_session_id, "backend-for-session-get-session-retry");
         assert_eq!(session.state, BackendSessionState::Running);
-        assert_eq!(api_clone.get_session_calls(), 2);
+        assert_eq!(api_clone.get_session_script.calls(), 2);
 
         server.shutdown().await;
     }
 
     #[tokio::test]
     async fn worker_retries_retryable_record_proof_session_until_success() {
-        let api = MockWorkerApi::new();
-        api.queue_record_session_outcomes([ScriptedOutcome::Retryable, ScriptedOutcome::Success]);
+        let api = MockWorkerApi::default();
+        api.record_session_script.queue([ScriptedOutcome::Retryable, ScriptedOutcome::Success]);
         let api_clone = api.clone();
-        let server = RunningWorkerServer::spawn_with_retry(api, fast_retry_config()).await;
+        let server = RunningServer::spawn(
+            api.into_rpc(),
+            ProverWorkerClient::connect,
+            Script::fast_retry_config(),
+        )
+        .await;
 
         let response = server
             .client
@@ -973,19 +805,20 @@ mod tests {
 
         assert_eq!(response.session.backend_session_id, "backend-record");
         assert_eq!(response.session.state, BackendSessionState::Running);
-        assert_eq!(api_clone.record_session_calls(), 2);
+        assert_eq!(api_clone.record_session_script.calls(), 2);
 
         server.shutdown().await;
     }
 
     #[tokio::test]
     async fn worker_propagates_final_error_when_retries_exhausted() {
-        let config = fast_retry_config();
-        let api = MockWorkerApi::new();
+        let config = Script::fast_retry_config();
+        let api = MockWorkerApi::default();
         let total_calls = config.max_attempts.expect("fast retry config should be bounded") + 1;
-        api.queue_submit_outcomes((0..total_calls).map(|_| ScriptedOutcome::Retryable));
+        api.submit_script.queue((0..total_calls).map(|_| ScriptedOutcome::Retryable));
         let api_clone = api.clone();
-        let server = RunningWorkerServer::spawn_with_retry(api, config).await;
+        let server =
+            RunningServer::spawn(api.into_rpc(), ProverWorkerClient::connect, config).await;
 
         let err = server
             .client
@@ -994,17 +827,22 @@ mod tests {
             .expect_err("retries should be exhausted");
 
         assert!(err.is_retryable());
-        assert_eq!(api_clone.submit_calls(), total_calls);
+        assert_eq!(api_clone.submit_script.calls(), total_calls);
 
         server.shutdown().await;
     }
 
     #[tokio::test]
     async fn worker_does_not_retry_fatal_heartbeat() {
-        let api = MockWorkerApi::new();
-        api.queue_heartbeat_outcomes([ScriptedOutcome::Fatal]);
+        let api = MockWorkerApi::default();
+        api.heartbeat_script.queue([ScriptedOutcome::Fatal]);
         let api_clone = api.clone();
-        let server = RunningWorkerServer::spawn_with_retry(api, fast_retry_config()).await;
+        let server = RunningServer::spawn(
+            api.into_rpc(),
+            ProverWorkerClient::connect,
+            Script::fast_retry_config(),
+        )
+        .await;
 
         let err = server
             .client
@@ -1013,7 +851,7 @@ mod tests {
             .expect_err("fatal error should not be retried");
 
         assert!(!err.is_retryable());
-        assert_eq!(api_clone.heartbeat_calls(), 1);
+        assert_eq!(api_clone.heartbeat_script.calls(), 1);
 
         server.shutdown().await;
     }

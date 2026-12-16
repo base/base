@@ -7,7 +7,7 @@
 #![cfg_attr(docsrs, feature(doc_cfg, doc_auto_cfg))]
 
 mod config;
-pub use config::DEFAULT_CACHE_SIZE;
+pub use config::{DEFAULT_CACHE_SIZE, RpcClientConfig, RpcRetry};
 
 mod cache;
 pub use cache::MeteredCache;
@@ -19,13 +19,13 @@ mod traits;
 pub use traits::{L1Provider, L2Provider, RollupProvider};
 
 mod l1_client;
-pub use l1_client::{L1Client, L1ClientConfig};
+pub use l1_client::L1Client;
 
 mod l2_client;
-pub use l2_client::{L2Client, L2ClientConfig, ProofCacheKey};
+pub use l2_client::{L2Client, ProofCacheKey};
 
 mod rollup_client;
-pub use rollup_client::{RollupClient, RollupClientConfig};
+pub use rollup_client::RollupClient;
 
 mod types;
-pub use types::{BaseBlock, BaseHeader, HttpProvider, L2HttpProvider};
+pub use types::{BaseHeader, HttpProvider, L2HttpProvider};
