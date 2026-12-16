@@ -21,6 +21,11 @@ impl BlockExpiryIndex {
         Self::default()
     }
 
+    /// Reserve the reverse index without assuming how deadlines are distributed.
+    pub(crate) fn reserve(&mut self, additional: usize) {
+        self.by_hash.reserve(additional);
+    }
+
     /// Registers an inclusive last valid block, replacing any previous deadline for `hash`.
     pub fn insert(&mut self, hash: TxHash, last_valid_block: u64) {
         self.remove(&hash);

@@ -759,6 +759,23 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         self
     }
 
+    /// With one lane per sender these tables otherwise grow together under the admission lock.
+    /// Keep sparse indexes and nonce-free storage lazy.
+    pub(crate) fn reserve_validity_indexes(&mut self, capacity: usize) {
+        self.hashes.reserve(capacity);
+        self.lanes.reserve(capacity);
+        self.lane_candidates.reserve(capacity);
+        self.ready_lanes.reserve(capacity);
+        self.usage.per_sender.reserve(capacity);
+        self.usage.sender_ids.ids.reserve(capacity);
+        self.usage.sender_ids.addresses.reserve(capacity);
+        self.usage.sender_costs.reserve(capacity);
+        self.usage.sender_balances.reserve(capacity);
+        self.usage.sender_hashes.reserve(capacity);
+        self.usage.applied_backing.reserve(capacity);
+        self.dormancy.reservation = capacity;
+    }
+
     /// Also stores transactions sequenced on the account's protocol nonce, in
     /// `(sender, 0)` lanes. Call before inserting.
     #[must_use]

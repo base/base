@@ -23,6 +23,20 @@ pub struct ValidityPoolLimits {
 }
 
 impl ValidityPoolLimits {
+    /// Limit upfront index allocations even when the operator sets an unlimited count.
+    const MAX_PREALLOCATED_ENTRIES: usize = 1_000_000;
+
+    /// Reserve only for explicit counts. Leave room for deleted hash slots during churn:
+    /// at 750k residents, 25% headroom crosses the 917,504-entry growth threshold.
+    pub(crate) fn initial_capacity<T>(self, config: &PoolConfig) -> usize {
+        let Some(count) = self.max_txs else { return 0 };
+        let bytes = self.max_size.unwrap_or(config.pending_limit.max_size);
+        count
+            .saturating_add(count / 4)
+            .min(bytes / size_of::<T>().max(1))
+            .min(Self::MAX_PREALLOCATED_ENTRIES)
+    }
+
     /// Limits that copy the protocol pool's pending limit in every dimension.
     pub const fn inherit() -> Self {
         Self { max_txs: None, max_size: None, max_account_slots: None }
@@ -67,6 +81,25 @@ impl ValidityPoolLimits {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reservations_are_opt_in_and_bounded_independently_of_admission() {
+        let config = PoolConfig {
+            pending_limit: SubPoolLimit { max_txs: 100, max_size: 4095 },
+            ..PoolConfig::default()
+        };
+        type Order = [u8; 1024];
+        let inherited = ValidityPoolLimits::inherit();
+        assert_eq!(inherited.initial_capacity::<Order>(&config), 0);
+        assert_eq!(inherited.with_max_size(8192).initial_capacity::<Order>(&config), 0);
+
+        let explicit = inherited.with_max_txs(usize::MAX);
+        assert_eq!(explicit.initial_capacity::<Order>(&config), 3);
+        assert_eq!(explicit.with_max_size(1023).initial_capacity::<Order>(&config), 0);
+        let unlimited = explicit.with_max_size(usize::MAX);
+        assert_eq!(unlimited.initial_capacity::<Order>(&config), 1_000_000);
+        assert_eq!(unlimited.resolve(&config).capacity.max_txs, usize::MAX);
+    }
 
     #[test]
     fn unset_fields_copy_the_pending_limit() {

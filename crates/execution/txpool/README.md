@@ -179,6 +179,14 @@ Capacity defaults to reth's pending subpool limit (`--txpool.pending-max-count`,
 `--txpool.pending-max-size`, `--txpool.max-account-slots`) and is overridable with
 `--rollup.validity-pool-max-count`, `--rollup.validity-pool-max-size` (megabytes)
 and `--rollup.validity-pool-max-account-slots`; see `ValidityPoolLimits`.
+
+Setting an explicit count reserves space in the common lane, sender, transaction and
+expiry indexes at startup. Pool dormancy reserves its indexes on the first park. The
+reservation includes 25% headroom for turnover, capped at one million entries and at the
+byte limit divided by the transaction type's in-memory size. Hash tables round up, so
+this trades earlier memory use for fewer resizes during admission and block building.
+The reservation does not change admission limits. Inheriting the count keeps allocation lazy.
+
 Occupancy is published as `txpool.validity.pool_transactions` and
 `txpool.validity.pool_bytes`, evictions as `txpool.validity.evicted`, and
 replacements that crossed a store boundary as

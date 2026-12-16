@@ -298,7 +298,14 @@ where
     /// Configures the validity pool's capacity. Call before sharing the pool.
     #[must_use]
     pub fn with_validity_pool_limits(self, limits: ValidityPoolLimits) -> Self {
-        *self.validity.pool.write() = Self::validity_pool(self.protocol_pool.config(), limits);
+        let config = self.protocol_pool.config();
+        let mut validity = Self::validity_pool(config, limits);
+        let capacity = limits.initial_capacity::<T>(config);
+        if capacity != 0 {
+            validity.reserve_validity_indexes(capacity);
+            self.block_expiry.write().reserve(capacity);
+        }
+        *self.validity.pool.write() = validity;
         self.sync_base_fee();
         self
     }

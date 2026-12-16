@@ -171,6 +171,12 @@ impl<T> ParkedPredicateIndex<T> {
         self.transactions.is_empty()
     }
 
+    /// Account for one distinct blocker per transaction. Storage slots can share a contract.
+    pub(crate) fn reserve(&mut self, additional: usize) {
+        self.transactions.reserve(additional);
+        self.blockers.reserve(additional);
+    }
+
     /// Adds a parked transaction under its currently unsatisfied predicate.
     pub fn park(&mut self, transaction_hash: TxHash, transaction: T, predicate: ValidityPredicate) {
         self.remove(transaction_hash);

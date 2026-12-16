@@ -123,6 +123,8 @@ pub(crate) struct Dormancy {
     /// Dormant transactions blocked on a block number, by the first block that satisfies it.
     block_releases: BTreeMap<u64, B256Set>,
     lanes: HashMap<LaneId, TxHash>,
+    /// Defer allocation until a build actually parks a transaction in this index.
+    pub reservation: usize,
     /// The last block this node sealed; `None` before a seal and after a discard.
     pub tip: Option<BlockNumHash>,
     /// The build that owns the index.
@@ -149,6 +151,11 @@ impl Dormancy {
     /// Indexes `hash`, dormant in `slot`, under `predicate`, which the build of block
     /// [`Self::height`] found failing.
     pub(crate) fn park(&mut self, hash: TxHash, slot: DormantSlot, predicate: ValidityPredicate) {
+        if self.entries.is_empty() && self.reservation != 0 {
+            self.entries.reserve(self.reservation);
+            self.lanes.reserve(self.reservation);
+            self.index.reserve(self.reservation);
+        }
         let release = match &predicate {
             ValidityPredicate::BlockNumber { op: ValidityOperator::NotEqual, .. } => {
                 Some(self.height.saturating_add(1))
