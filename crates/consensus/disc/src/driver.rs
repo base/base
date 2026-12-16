@@ -406,8 +406,9 @@ mod tests {
     };
 
     use base_common_chains::ChainConfig;
+    use base_consensus_peers::{NodeRecord, PeerId};
     use discv5::{ConfigBuilder, NodeContact};
-    use enr::{CombinedKey, CombinedPublicKey};
+    use enr::{CombinedKey, CombinedPublicKey, EnrPublicKey};
     use tempfile::tempdir;
     use tokio::{net::UdpSocket, sync::mpsc};
 
@@ -701,6 +702,37 @@ mod tests {
 
     /// Chain ID with no hardcoded bootnodes, so the test never leaves localhost.
     const TEST_CHAIN_ID: u64 = 7_777_777;
+
+    #[tokio::test]
+    async fn bootstraps_signed_enr_from_unsigned_enode() {
+        let dir = tempdir().unwrap();
+        let port = free_udp_port();
+        let bootnode = start_driver(port, port, BootNodes::default(), dir.path().join("boot.json"));
+        let expected = tokio::time::timeout(Duration::from_secs(5), bootnode.local_enr())
+            .await
+            .unwrap()
+            .unwrap();
+        let enode = BootNode::from_unsigned(NodeRecord {
+            address: Ipv4Addr::LOCALHOST.into(),
+            udp_port: port,
+            tcp_port: 30303,
+            id: PeerId::from_slice(&expected.public_key().encode_uncompressed()),
+        })
+        .unwrap();
+
+        let peer_port = free_udp_port();
+        let peer = start_driver(
+            peer_port,
+            peer_port,
+            BootNodes(vec![enode]),
+            dir.path().join("peer.json"),
+        );
+        let table = tokio::time::timeout(Duration::from_secs(10), peer.table_enrs())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(table.contains(&expected));
+    }
 
     #[tokio::test]
     async fn admits_peer_whose_packets_leave_from_a_translated_port() {
