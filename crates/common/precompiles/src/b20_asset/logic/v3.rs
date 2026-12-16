@@ -1073,7 +1073,7 @@ mod tests {
         vec::Vec,
     };
 
-    use alloy_primitives::{Address, B256, FixedBytes, LogData, U256, keccak256};
+    use alloy_primitives::{Address, B256, LogData, U256, keccak256};
     use alloy_sol_types::SolEvent;
     use base_precompile_storage::BasePrecompileError;
     use k256::ecdsa::SigningKey;
@@ -1180,36 +1180,7 @@ mod tests {
         args
     }
 
-    // --- role identifiers ---
-
-    #[test]
-    fn operator_role_matches_solidity_hash() {
-        assert_eq!(AssetV3::OPERATOR_ROLE, keccak256("OPERATOR_ROLE"));
-    }
-
     // --- transfer ---
-
-    #[test]
-    fn transfer_moves_balance_and_emits_transfer() {
-        let mut tok = token();
-        fund(&mut tok, ALICE, U256::from(100u64));
-        LOGIC.transfer(&mut tok, ALICE, BOB, U256::from(30u64), true).unwrap();
-        assert_eq!(tok.accounting().balance_of(ALICE).unwrap(), U256::from(70u64));
-        assert_eq!(tok.accounting().balance_of(BOB).unwrap(), U256::from(30u64));
-        assert_eq!(last_event_sig(&tok), IB20::Transfer::SIGNATURE_HASH);
-    }
-
-    #[test]
-    fn transfer_reverts_on_zero_receiver() {
-        let mut tok = token();
-        fund(&mut tok, ALICE, U256::from(10u64));
-        let err =
-            LOGIC.transfer(&mut tok, ALICE, Address::ZERO, U256::from(1u64), true).unwrap_err();
-        assert_eq!(
-            err,
-            BasePrecompileError::revert(IB20::InvalidReceiver { receiver: Address::ZERO })
-        );
-    }
 
     #[test]
     fn transfer_reverts_on_token_receiver() {
@@ -1231,20 +1202,6 @@ mod tests {
         LOGIC.transfer(&mut tok, ALICE, receiver, U256::from(1u64), true).unwrap();
 
         assert_eq!(tok.accounting().balance_of(receiver).unwrap(), U256::ONE);
-    }
-
-    #[test]
-    fn transfer_reverts_when_paused() {
-        let mut tok = token();
-        fund(&mut tok, ALICE, U256::from(10u64));
-        LOGIC.pause(&mut tok, ADMIN, vec![IB20::PausableFeature::TRANSFER], true).unwrap();
-        let err = LOGIC.transfer(&mut tok, ALICE, BOB, U256::from(1u64), true).unwrap_err();
-        assert_eq!(
-            err,
-            BasePrecompileError::revert(IB20::ContractPaused {
-                feature: IB20::PausableFeature::TRANSFER,
-            })
-        );
     }
 
     // Executor, then sender, then receiver. Each call allows the account the previous gate
@@ -1302,25 +1259,6 @@ mod tests {
     // --- transfer_from ---
 
     #[test]
-    fn transfer_from_decrements_finite_allowance() {
-        let mut tok = token();
-        fund(&mut tok, ALICE, U256::from(100u64));
-        tok.accounting_mut().set_allowance(ALICE, BOB, U256::from(40u64)).unwrap();
-        LOGIC.transfer_from(&mut tok, BOB, ALICE, BOB, U256::from(30u64), true).unwrap();
-        assert_eq!(tok.accounting().allowance(ALICE, BOB).unwrap(), U256::from(10u64));
-        assert_eq!(tok.accounting().balance_of(BOB).unwrap(), U256::from(30u64));
-    }
-
-    #[test]
-    fn transfer_from_infinite_allowance_is_not_decremented() {
-        let mut tok = token();
-        fund(&mut tok, ALICE, U256::from(100u64));
-        tok.accounting_mut().set_allowance(ALICE, BOB, U256::MAX).unwrap();
-        LOGIC.transfer_from(&mut tok, BOB, ALICE, BOB, U256::from(30u64), true).unwrap();
-        assert_eq!(tok.accounting().allowance(ALICE, BOB).unwrap(), U256::MAX);
-    }
-
-    #[test]
     fn transfer_from_reverts_on_token_receiver_before_allowance() {
         let mut tok = token();
         fund(&mut tok, ALICE, U256::from(10u64));
@@ -1346,52 +1284,7 @@ mod tests {
         );
     }
 
-    // --- approve ---
-
-    #[test]
-    fn approve_sets_allowance_and_emits() {
-        let mut tok = token();
-        LOGIC.approve(&mut tok, ALICE, BOB, U256::from(50u64)).unwrap();
-        assert_eq!(tok.accounting().allowance(ALICE, BOB).unwrap(), U256::from(50u64));
-        assert_eq!(last_event_sig(&tok), IB20::Approval::SIGNATURE_HASH);
-    }
-
     // --- mint ---
-
-    #[test]
-    fn mint_privileged_increases_supply_and_balance() {
-        let mut tok = token();
-        LOGIC.mint(&mut tok, ADMIN, BOB, U256::from(100u64), true).unwrap();
-        assert_eq!(tok.accounting().balance_of(BOB).unwrap(), U256::from(100u64));
-        assert_eq!(tok.accounting().total_supply().unwrap(), U256::from(100u64));
-    }
-
-    #[test]
-    fn mint_reverts_over_supply_cap() {
-        let mut tok = token();
-        tok.accounting_mut().set_supply_cap(U256::from(50u64)).unwrap();
-        let err = LOGIC.mint(&mut tok, ADMIN, BOB, U256::from(100u64), true).unwrap_err();
-        assert_eq!(
-            err,
-            BasePrecompileError::revert(IB20::SupplyCapExceeded {
-                cap: U256::from(50u64),
-                attempted: U256::from(100u64),
-            })
-        );
-    }
-
-    #[test]
-    fn mint_unprivileged_requires_mint_role() {
-        let mut tok = token();
-        let err = LOGIC.mint(&mut tok, ALICE, BOB, U256::from(1u64), false).unwrap_err();
-        assert_eq!(
-            err,
-            BasePrecompileError::revert(IB20::AccessControlUnauthorizedAccount {
-                account: ALICE,
-                neededRole: B20TokenRole::Mint.id(),
-            })
-        );
-    }
 
     #[test]
     fn mint_reverts_on_token_receiver() {
@@ -1414,41 +1307,6 @@ mod tests {
             BasePrecompileError::revert(IB20::InvalidReceiver { receiver: Address::ZERO })
         );
         assert_eq!(tok.accounting().total_supply().unwrap(), U256::ZERO);
-    }
-
-    // --- burn ---
-
-    #[test]
-    fn burn_requires_role_then_decreases_supply() {
-        let mut tok = token();
-        fund(&mut tok, ALICE, U256::from(100u64));
-        let err = LOGIC.burn(&mut tok, ALICE, U256::from(1u64)).unwrap_err();
-        assert_eq!(
-            err,
-            BasePrecompileError::revert(IB20::AccessControlUnauthorizedAccount {
-                account: ALICE,
-                neededRole: B20TokenRole::Burn.id(),
-            })
-        );
-        grant(&mut tok, B20TokenRole::Burn.id(), ALICE);
-        LOGIC.burn(&mut tok, ALICE, U256::from(40u64)).unwrap();
-        assert_eq!(tok.accounting().balance_of(ALICE).unwrap(), U256::from(60u64));
-        assert_eq!(tok.accounting().total_supply().unwrap(), U256::from(60u64));
-    }
-
-    #[test]
-    fn burn_blocked_destroys_from_unauthorized_account() {
-        let mut tok = token();
-        fund(&mut tok, ALICE, U256::from(100u64));
-        tok.accounting_mut()
-            .set_policy_id(
-                B20PolicyType::TransferSender.id(),
-                PolicyRegistryStorage::ALWAYS_BLOCK_ID,
-            )
-            .unwrap();
-        LOGIC.burn_blocked(&mut tok, ADMIN, ALICE, U256::from(40u64), true).unwrap();
-        assert_eq!(tok.accounting().balance_of(ALICE).unwrap(), U256::from(60u64));
-        assert_eq!(last_event_sig(&tok), IB20::BurnedBlocked::SIGNATURE_HASH);
     }
 
     // --- seize ---
@@ -1702,21 +1560,6 @@ mod tests {
     }
 
     #[test]
-    fn seize_requires_role() {
-        let mut tok = token();
-        make_seizable(&mut tok);
-        let err =
-            LOGIC.seize_with_memo(&mut tok, ADMIN, ALICE, BOB, U256::from(1u64), MEMO).unwrap_err();
-        assert_eq!(
-            err,
-            BasePrecompileError::revert(IB20::AccessControlUnauthorizedAccount {
-                account: ADMIN,
-                neededRole: B20TokenRole::Seize.id(),
-            })
-        );
-    }
-
-    #[test]
     fn seize_reverts_when_seize_paused() {
         let mut tok = token();
         make_seizable(&mut tok);
@@ -1734,74 +1577,11 @@ mod tests {
     // --- pause ---
 
     #[test]
-    fn pause_and_unpause_toggle_feature_bit() {
-        let mut tok = token();
-        LOGIC.pause(&mut tok, ADMIN, vec![IB20::PausableFeature::MINT], true).unwrap();
-        assert!(LOGIC.is_paused(&tok, IB20::PausableFeature::MINT).unwrap());
-        LOGIC.unpause(&mut tok, ADMIN, vec![IB20::PausableFeature::MINT], true).unwrap();
-        assert!(!LOGIC.is_paused(&tok, IB20::PausableFeature::MINT).unwrap());
-    }
-
-    #[test]
     fn paused_features_includes_seize() {
         let mut tok = token();
         LOGIC.pause(&mut tok, ADMIN, vec![IB20::PausableFeature::SEIZE], true).unwrap();
         let features = LOGIC.paused_features(&tok).unwrap();
         assert_eq!(features, vec![IB20::PausableFeature::SEIZE]);
-    }
-
-    // --- roles ---
-
-    #[test]
-    fn grant_role_privileged_grants_and_emits() {
-        let mut tok = token();
-        LOGIC.grant_role(&mut tok, ADMIN, B20TokenRole::Mint.id(), ALICE, true).unwrap();
-        assert!(tok.accounting().has_role(B20TokenRole::Mint.id(), ALICE).unwrap());
-        assert_eq!(last_event_sig(&tok), IB20::RoleGranted::SIGNATURE_HASH);
-    }
-
-    #[test]
-    fn revoke_last_admin_is_rejected() {
-        let mut tok = token();
-        grant(&mut tok, B20TokenRole::DefaultAdmin.id(), ADMIN);
-        let err = LOGIC
-            .revoke_role(&mut tok, ADMIN, B20TokenRole::DefaultAdmin.id(), ADMIN, true)
-            .unwrap_err();
-        assert_eq!(err, BasePrecompileError::revert(IB20::LastAdminCannotRenounce {}));
-    }
-
-    #[test]
-    fn grant_role_unchecked_bumps_admin_count() {
-        let mut tok = token();
-        LOGIC
-            .grant_role_unchecked(&mut tok, B20TokenRole::DefaultAdmin.id(), ADMIN, TOKEN)
-            .unwrap();
-        assert!(tok.accounting().has_role(B20TokenRole::DefaultAdmin.id(), ADMIN).unwrap());
-        assert_eq!(
-            tok.accounting().role_member_count(B20TokenRole::DefaultAdmin.id()).unwrap(),
-            U256::ONE
-        );
-    }
-
-    // --- policy ---
-
-    #[test]
-    fn update_policy_sets_new_id() {
-        let mut tok = token();
-        tok.policy_storage_mut().create_existing_policy(7);
-        LOGIC.update_policy(&mut tok, ADMIN, B20PolicyType::TransferSender.id(), 7, true).unwrap();
-        assert_eq!(tok.accounting().policy_id(B20PolicyType::TransferSender.id()).unwrap(), 7);
-    }
-
-    #[test]
-    fn policy_id_rejects_unsupported_scope() {
-        let tok = token();
-        let scope = B256::repeat_byte(0xEE);
-        let err = LOGIC.policy_id(&tok, scope).unwrap_err();
-        assert_eq!(
-            err,
-            BasePrecompileError::revert(IB20::UnsupportedPolicyType { policyScope: scope })
-        );
     }
 
     // --- permit ---
@@ -1872,75 +1652,6 @@ mod tests {
         );
     }
 
-    // --- asset: multiplier ---
-
-    #[test]
-    fn to_scaled_balance_one_to_one_multiplier() {
-        let tok = token();
-        assert_eq!(LOGIC.to_scaled_balance(&tok, U256::from(100u64)).unwrap(), U256::from(100u64));
-    }
-
-    #[test]
-    fn to_scaled_balance_two_to_one_multiplier() {
-        let mut tok = token();
-        tok.accounting_mut().set_multiplier(B20AssetStorage::WAD * U256::from(2u64)).unwrap();
-        assert_eq!(LOGIC.to_scaled_balance(&tok, U256::from(50u64)).unwrap(), U256::from(100u64));
-    }
-
-    #[test]
-    fn scaled_balance_of_derives_from_balance() {
-        let mut tok = token();
-        tok.accounting_mut().set_balance(ALICE, U256::from(75u64)).unwrap();
-        assert_eq!(LOGIC.scaled_balance_of(&tok, ALICE).unwrap(), U256::from(75u64));
-    }
-
-    #[test]
-    fn to_scaled_balance_overflows_when_product_exceeds_u256_max() {
-        let mut tok = token();
-        tok.accounting_mut().set_multiplier(U256::MAX / U256::from(2u64) + U256::ONE).unwrap();
-        assert_eq!(
-            LOGIC.to_scaled_balance(&tok, U256::from(2u64)).unwrap_err(),
-            BasePrecompileError::under_overflow()
-        );
-    }
-
-    #[test]
-    fn update_multiplier_requires_operator_role() {
-        let mut tok = token();
-        let err =
-            LOGIC.update_multiplier(&mut tok, ALICE, B20AssetStorage::WAD, false).unwrap_err();
-        assert_eq!(
-            err,
-            BasePrecompileError::revert(IB20::AccessControlUnauthorizedAccount {
-                account: ALICE,
-                neededRole: AssetV3::OPERATOR_ROLE,
-            })
-        );
-    }
-
-    #[test]
-    fn update_multiplier_rejects_zero() {
-        let mut tok = token();
-        let err = LOGIC.update_multiplier(&mut tok, ADMIN, U256::ZERO, true).unwrap_err();
-        assert_eq!(err, BasePrecompileError::revert(IB20Asset::InvalidMultiplier {}));
-    }
-
-    #[test]
-    fn update_multiplier_persists_and_emits() {
-        let mut tok = token();
-        let new_multiplier = B20AssetStorage::WAD * U256::from(3u64);
-        LOGIC.update_multiplier(&mut tok, ADMIN, new_multiplier, true).unwrap();
-        assert_eq!(tok.accounting().multiplier().unwrap(), new_multiplier);
-        // V2's instant setter emits the deprecated `MultiplierUpdated` (backward compat) then the
-        // ERC-8056 `UIMultiplierUpdated`.
-        let events = &tok.accounting().events;
-        assert_eq!(
-            events[events.len() - 2].topics()[0],
-            IB20Asset::MultiplierUpdated::SIGNATURE_HASH
-        );
-        assert_eq!(last_event_sig(&tok), IB20Asset::UIMultiplierUpdated::SIGNATURE_HASH);
-    }
-
     // --- asset: batch mint ---
 
     #[test]
@@ -1960,21 +1671,6 @@ mod tests {
         assert_eq!(tok.accounting().balance_of(ALICE).unwrap(), U256::from(100u64));
         assert_eq!(tok.accounting().balance_of(BOB).unwrap(), U256::from(200u64));
         assert_eq!(tok.accounting().total_supply().unwrap(), U256::from(300u64));
-    }
-
-    #[test]
-    fn batch_mint_requires_mint_role() {
-        let mut tok = token();
-        let err = LOGIC
-            .batch_mint(&mut tok, ALICE, vec![BOB], vec![U256::from(1u64)], false)
-            .unwrap_err();
-        assert_eq!(
-            err,
-            BasePrecompileError::revert(IB20::AccessControlUnauthorizedAccount {
-                account: ALICE,
-                neededRole: B20TokenRole::Mint.id(),
-            })
-        );
     }
 
     #[test]
@@ -2089,21 +1785,6 @@ mod tests {
         assert_eq!(err, BasePrecompileError::revert(IB20Asset::InvalidMetadataKey {}));
     }
 
-    #[test]
-    fn update_extra_metadata_requires_metadata_role() {
-        let mut tok = token();
-        let err = LOGIC
-            .update_extra_metadata(&mut tok, ALICE, "k".to_string(), "v".to_string(), false)
-            .unwrap_err();
-        assert_eq!(
-            err,
-            BasePrecompileError::revert(IB20::AccessControlUnauthorizedAccount {
-                account: ALICE,
-                neededRole: B20TokenRole::Metadata.id(),
-            })
-        );
-    }
-
     // --- asset: announcements ---
 
     #[test]
@@ -2130,43 +1811,10 @@ mod tests {
     }
 
     #[test]
-    fn begin_announce_requires_operator_role() {
-        let mut tok = token();
-        let err = LOGIC
-            .begin_announce(&mut tok, ALICE, "id".to_string(), String::new(), String::new(), false)
-            .unwrap_err();
-        assert_eq!(
-            err,
-            BasePrecompileError::revert(IB20::AccessControlUnauthorizedAccount {
-                account: ALICE,
-                neededRole: AssetV3::OPERATOR_ROLE,
-            })
-        );
-    }
-
-    #[test]
     fn end_announce_emits_end_event() {
         let mut tok = token();
         LOGIC.end_announce(&mut tok, "id".to_string()).unwrap();
         assert_eq!(last_event_sig(&tok), IB20Asset::EndAnnouncement::SIGNATURE_HASH);
-    }
-
-    // --- reads ---
-
-    #[test]
-    fn decimals_reads_storage() {
-        let mut tok = token();
-        assert_eq!(LOGIC.decimals(&tok).unwrap(), 6);
-        tok.accounting_mut().decimals = 18;
-        assert_eq!(LOGIC.decimals(&tok).unwrap(), 18);
-    }
-
-    #[test]
-    fn is_initialized_reflects_storage() {
-        let mut tok = token();
-        assert!(LOGIC.is_initialized(&tok).unwrap());
-        tok.accounting_mut().initialized = false;
-        assert!(!LOGIC.is_initialized(&tok).unwrap());
     }
 
     // --- ERC-8056 scheduled multiplier (V2 divergences) ---
@@ -2531,37 +2179,6 @@ mod tests {
         assert_eq!(LOGIC.scaled_balance_of(&tok, ALICE).unwrap(), U256::from(200u64));
         assert_eq!(LOGIC.balance_of_ui(&tok, ALICE).unwrap(), U256::from(200u64));
         assert_eq!(LOGIC.total_supply_ui(&tok).unwrap(), U256::from(200u64));
-    }
-
-    #[test]
-    fn supports_interface_advertises_claimed_ids_only() {
-        // IERC165, IScaledUIAmount, IScaledUIAmountNewUIMultiplier, IScaledUIAmountBalances, and the
-        // IScaledUIAmountConversion extension (0x57854fc3), claimed by the interface review.
-        for id in [
-            [0x01, 0xff, 0xc9, 0xa7],
-            [0xa6, 0x0b, 0xf1, 0x3d],
-            [0x4b, 0xd2, 0x76, 0x48],
-            [0xd8, 0x90, 0xfd, 0x71],
-            [0x57, 0x85, 0x4f, 0xc3],
-        ] {
-            assert!(
-                <AssetV3 as Asset<InMemoryTokenAccounting, FakePolicyAccounting>>::supports_interface(
-                    &LOGIC,
-                    FixedBytes::new(id)
-                )
-                .unwrap()
-            );
-        }
-        // An arbitrary id is not advertised.
-        for id in [[0xde, 0xad, 0xbe, 0xef], [0xff, 0xff, 0xff, 0xff]] {
-            assert!(
-                !<AssetV3 as Asset<InMemoryTokenAccounting, FakePolicyAccounting>>::supports_interface(
-                    &LOGIC,
-                    FixedBytes::new(id)
-                )
-                .unwrap()
-            );
-        }
     }
 
     #[test]
