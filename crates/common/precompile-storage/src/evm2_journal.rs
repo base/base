@@ -187,6 +187,8 @@ impl<T: EvmTypes> PrecompileStorageProvider for Evm2JournalStorageProvider<'_, '
         // enshrined system accounts that hold persistent storage (e.g. the 2D `NonceManager`) are
         // made EIP-161-non-empty out of band by the Everest transition's code stub. The write
         // touches the account, as revm's sstore does; evm2's host sstore does not.
+        // Expects a non-empty target (enshrined accounts carry code stubs): evm2 finalizes a write
+        // to an absent account differently from revm.
         self.load_account(address, false)?;
         self.evm
             .state_mut()
@@ -281,6 +283,7 @@ impl<T: EvmTypes> PrecompileStorageProvider for Evm2JournalStorageProvider<'_, '
 #[cfg(test)]
 mod tests {
     use alloy_consensus::transaction::Recovered;
+    #[cfg(feature = "revm")]
     use alloy_evm::{EvmInternals, eth::EthEvmContext};
     use alloy_primitives::Bytes;
     use evm2::{
@@ -290,12 +293,14 @@ mod tests {
         evm::InMemoryDB,
         registry::{TxRegistry, handler},
     };
+    #[cfg(feature = "revm")]
     use revm::{
         database::InMemoryDB as RevmDb, primitives::hardfork::SpecId as RevmSpecId,
         state::AccountInfo as RevmAccountInfo,
     };
 
     use super::*;
+    #[cfg(feature = "revm")]
     use crate::JournalStorageProvider;
 
     /// An existing empty account (no nonce, balance or code) with one stored slot: the EIP-161
@@ -333,6 +338,7 @@ mod tests {
     }
 
     /// Runs `body` against the revm journal holding `ADDR` and reports whether it touched `ADDR`.
+    #[cfg(feature = "revm")]
     fn revm_touched(body: fn(EvmInternals<'_>)) -> bool {
         let mut db = RevmDb::default();
         db.insert_account_info(ADDR, RevmAccountInfo::default());
@@ -342,20 +348,24 @@ mod tests {
         ctx.journaled_state.inner.state.get(&ADDR).is_some_and(|account| account.is_touched())
     }
 
+    /// An sstore touches its account, so EIP-161 clears an empty one, as revm does.
     #[test]
-    fn sstore_touches_the_account_like_revm() {
-        let revm = revm_touched(|internals| {
-            JournalStorageProvider::new(internals, Address::ZERO)
-                .sstore(ADDR, SLOT, U256::ZERO)
-                .unwrap();
-        });
+    fn sstore_touches_the_account() {
         let evm2 = evm2_touched(|evm| {
             Evm2JournalStorageProvider::new(evm, Address::ZERO)
                 .sstore(ADDR, SLOT, U256::ZERO)
                 .unwrap();
         });
-        assert!(revm);
-        assert_eq!(evm2, revm, "an sstore must touch its account, so EIP-161 clears it");
+        assert!(evm2, "an sstore must touch its account");
+        #[cfg(feature = "revm")]
+        assert_eq!(
+            revm_touched(|internals| {
+                JournalStorageProvider::new(internals, Address::ZERO)
+                    .sstore(ADDR, SLOT, U256::ZERO)
+                    .unwrap();
+            }),
+            evm2,
+        );
     }
 
     #[test]

@@ -242,6 +242,8 @@ where
             this.load_account(address, false)?;
             // revm's sstore touches the account (EIP-161); evm2's host sstore does not. Inside
             // `atomically`, an out-of-gas revert also undoes the touch.
+            // Expects a non-empty target (enshrined accounts carry code stubs): evm2 finalizes a
+            // write to an absent account differently from revm.
             this.evm.state_mut().account(&address).map_err(Self::host_failure)?.touch();
             let store = Host::<T>::sstore(this.evm, &address, &key, &value, false)
                 .map_err(Self::host_failure)?;
@@ -351,6 +353,7 @@ where
 #[cfg(test)]
 mod tests {
     use alloy_consensus::transaction::Recovered;
+    #[cfg(feature = "revm")]
     use alloy_evm::{EvmInternals, eth::EthEvmContext, precompiles::PrecompileInput};
     use evm2::{
         BaseEvmTypes, Precompiles, SpecId, Version,
@@ -359,12 +362,14 @@ mod tests {
         evm::InMemoryDB,
         registry::{TxRegistry, handler},
     };
+    #[cfg(feature = "revm")]
     use revm::{
         context_interface::cfg::GasParams as RevmGasParams, database::InMemoryDB as RevmDb,
         primitives::hardfork::SpecId as RevmSpecId, state::AccountInfo as RevmAccountInfo,
     };
 
     use super::*;
+    #[cfg(feature = "revm")]
     use crate::EvmPrecompileStorageProvider;
 
     /// An existing empty account (no nonce, balance or code) with one stored slot: the EIP-161
@@ -406,6 +411,33 @@ mod tests {
         )
     }
 
+    /// Runs a provider `sstore` of zero to `ADDR` with `gas_limit` inside a transaction, and
+    /// reports whether the finalized transaction touched `ADDR`.
+    fn evm2_sstore_touched(gas_limit: u64) -> bool {
+        let registry = TxRegistry::new().with_handler(
+            0,
+            |tx: &TxEnvelope| Some(tx),
+            handler(
+                |_| Ok(()),
+                move |req, ()| {
+                    let _ = provider(req.host, gas_limit).sstore(ADDR, SLOT, U256::ZERO);
+                    Ok(evm2::TxResult::<BaseEvmTypes>::default())
+                },
+            ),
+        );
+        let mut evm = evm2(evm2_db(), registry);
+        let tx = Recovered::new_unchecked(TxEnvelope::Legacy(Default::default()), Address::ZERO);
+        let executed = evm.transact(&tx).unwrap();
+        executed.changes().account_changes_for(&ADDR).is_some_and(|a| a.touched)
+    }
+
+    /// An sstore touches its account, so EIP-161 clears an empty one, as revm does.
+    #[test]
+    fn sstore_touches_the_account() {
+        assert!(evm2_sstore_touched(GAS), "an sstore must touch its account");
+    }
+
+    #[cfg(feature = "revm")]
     #[test]
     fn sstore_touches_the_account_like_revm() {
         let mut db = RevmDb::default();
@@ -427,25 +459,7 @@ mod tests {
             .sstore(ADDR, SLOT, U256::ZERO)
             .unwrap();
         let revm = ctx.journaled_state.inner.state[&ADDR].is_touched();
-
-        let registry = TxRegistry::new().with_handler(
-            0,
-            |tx: &TxEnvelope| Some(tx),
-            handler(
-                |_| Ok(()),
-                |req, ()| {
-                    provider(req.host, GAS).sstore(ADDR, SLOT, U256::ZERO).unwrap();
-                    Ok(evm2::TxResult::<BaseEvmTypes>::default())
-                },
-            ),
-        );
-        let mut evm = evm2(evm2_db(), registry);
-        let tx = Recovered::new_unchecked(TxEnvelope::Legacy(Default::default()), Address::ZERO);
-        let executed = evm.transact(&tx).unwrap();
-        let evm2 = executed.changes().account_changes_for(&ADDR).is_some_and(|a| a.touched);
-
-        assert!(revm);
-        assert_eq!(evm2, revm, "an sstore must touch its account, so EIP-161 clears it");
+        assert_eq!(evm2_sstore_touched(GAS), revm);
     }
 
     /// An sstore that runs out of gas rolls back its write and the account and slot warming.
@@ -461,5 +475,6 @@ mod tests {
         let slot = Host::<BaseEvmTypes>::sload(&mut evm, &ADDR, &SLOT, false).unwrap();
         assert!(slot.is_cold, "the slot warm must roll back");
         assert_eq!(slot.value, U256::from(5), "the write must roll back");
+        assert!(!evm2_sstore_touched(3_000), "the touch must roll back");
     }
 }
