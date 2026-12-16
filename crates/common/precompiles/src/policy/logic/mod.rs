@@ -32,10 +32,10 @@ mod tests {
         PolicyRegistryV1, PolicyRegistryV2, PolicyRegistryV3, PolicyVersion,
     };
 
-    const ADMIN: Address = address!("0x1000000000000000000000000000000000000001");
-    const ALICE: Address = address!("0xA000000000000000000000000000000000000001");
-    const BOB: Address = address!("0xB000000000000000000000000000000000000001");
-    const NEW_ADMIN: Address = address!("0x2000000000000000000000000000000000000002");
+    pub(super) const ADMIN: Address = address!("0x1000000000000000000000000000000000000001");
+    pub(super) const ALICE: Address = address!("0xA000000000000000000000000000000000000001");
+    pub(super) const BOB: Address = address!("0xB000000000000000000000000000000000000001");
+    pub(super) const NEW_ADMIN: Address = address!("0x2000000000000000000000000000000000000002");
 
     // These limits are part of the shared wire format, independent of the logic under test.
     const COUNTER_MASK: u64 = (1u64 << 56) - 1;
@@ -49,7 +49,7 @@ mod tests {
         FakePolicyAccounting::with_caller(ADMIN)
     }
 
-    fn many_accounts(count: usize) -> Vec<Address> {
+    pub(super) fn many_accounts(count: usize) -> Vec<Address> {
         (0..count).map(|i| Address::from_word(U256::from(i as u64 + 1).into())).collect()
     }
 
@@ -70,13 +70,13 @@ mod tests {
     }
 
     /// Storage with both built-in policies seeded and the counter at 2.
-    fn initialized(version: PolicyVersion) -> Storage {
+    pub(super) fn initialized(version: PolicyVersion) -> Storage {
         let mut storage = bare();
         initialize(version, &mut storage).unwrap();
         storage
     }
 
-    fn create_allowlist(version: PolicyVersion, storage: &mut Storage) -> u64 {
+    pub(super) fn create_allowlist(version: PolicyVersion, storage: &mut Storage) -> u64 {
         storage.set_caller(ADMIN);
         version.implementation().create_policy(storage, ADMIN, PolicyType::ALLOWLIST).unwrap()
     }
@@ -86,13 +86,37 @@ mod tests {
         version.implementation().create_policy(storage, ADMIN, PolicyType::BLOCKLIST).unwrap()
     }
 
-    fn is_authorized(
+    pub(super) fn is_authorized(
         version: PolicyVersion,
         storage: &Storage,
         policy_id: u64,
         account: Address,
     ) -> bool {
         version.implementation().is_authorized(storage, policy_id, account).unwrap()
+    }
+
+    pub(super) fn create_union(
+        version: PolicyVersion,
+        rt: &mut Storage,
+        children: Vec<u64>,
+    ) -> u64 {
+        rt.set_caller(ADMIN);
+        version
+            .implementation()
+            .create_composite_policy(rt, ADMIN, PolicyType::UNION, children)
+            .unwrap()
+    }
+
+    pub(super) fn create_intersect(
+        version: PolicyVersion,
+        rt: &mut Storage,
+        children: Vec<u64>,
+    ) -> u64 {
+        rt.set_caller(ADMIN);
+        version
+            .implementation()
+            .create_composite_policy(rt, ADMIN, PolicyType::INTERSECT, children)
+            .unwrap()
     }
 
     // --- version matrix ---
@@ -183,9 +207,33 @@ mod tests {
         ],
         composite: [
             malformed_policy_id_is_authorized_returns_false,
+            create_policy_with_accounts_composite_type_precedes_batch_size_revert,
+            create_policy_rejects_composite_types,
             create_policy_zero_admin_precedes_incompatible_type,
             get_policy_admin_malformed_policy_id_returns_zero_address,
             pending_policy_admin_malformed_policy_id_returns_zero_address,
+            composite_policy_child_ids_malformed_policy_id_returns_empty,
+            create_composite_encodes_gate_in_top_byte_and_is_observable,
+            create_composite_emits_created_admin_and_composite_updated_events,
+            union_is_authorized_if_any_child_authorizes,
+            intersect_is_authorized_only_if_all_children_authorize,
+            composite_evaluates_children_live,
+            update_composite_replaces_child_set,
+            composite_policy_child_ids_returns_the_set_in_creation_order,
+            composite_policy_child_ids_tracks_update_composite,
+            composite_policy_child_ids_matches_the_emitted_event,
+            composite_policy_child_ids_returns_empty_for_non_composites,
+            create_composite_zero_admin_reverts,
+            create_composite_non_composite_type_reverts,
+            create_composite_child_count_out_of_range_reverts,
+            create_composite_nonexistent_child_reverts_policy_not_found,
+            create_composite_builtin_child_reverts_invalid_child,
+            create_composite_composite_child_reverts_invalid_child,
+            create_composite_nonexistent_child_precedes_invalid_child,
+            update_composite_nonexistent_reverts_policy_not_found,
+            update_composite_on_simple_policy_reverts_incompatible_type,
+            update_composite_unauthorized_reverts,
+            update_composite_invalid_child_reverts,
         ],
     }
 
@@ -646,6 +694,43 @@ mod tests {
         assert_eq!(err, BasePrecompileError::revert(IPolicyRegistry::IncompatiblePolicyType {}));
     }
 
+    /// Precedence pin for the shared validator on the `createPolicyWithAccounts` path: a composite
+    /// type is rejected with `IncompatiblePolicyType` before the batch-size guard runs, matching
+    /// base-std's `ZeroAddress` -> `IncompatiblePolicyType` -> `BatchSizeTooLarge` order. Composite
+    /// discriminants (2/3) are the only invalid-type values that decode at V2 and reach the logic;
+    /// out-of-range bytes are rejected earlier at ABI decode (see `dispatch` tests).
+    fn create_policy_with_accounts_composite_type_precedes_batch_size_revert(
+        version: PolicyVersion,
+    ) {
+        let logic = version.implementation();
+        let mut rt = initialized(version);
+        let accounts = many_accounts(MAX_ACCOUNTS_PER_BATCH + 1);
+        for policy_type in [PolicyType::UNION, PolicyType::INTERSECT] {
+            let err = logic
+                .create_policy_with_accounts(&mut rt, ADMIN, policy_type, accounts.clone())
+                .unwrap_err();
+            assert_eq!(
+                err,
+                BasePrecompileError::revert(IPolicyRegistry::IncompatiblePolicyType {})
+            );
+        }
+    }
+
+    /// `createPolicy` admits only simple leaf types. `create_composite_policy` is the sole path
+    /// that validates children and writes a child set, so admitting a composite here would mint a
+    /// gate whose ID says UNION/INTERSECT over an empty child list.
+    fn create_policy_rejects_composite_types(version: PolicyVersion) {
+        let logic = version.implementation();
+        let mut rt = initialized(version);
+        for policy_type in [PolicyType::UNION, PolicyType::INTERSECT] {
+            let err = logic.create_policy(&mut rt, ADMIN, policy_type).unwrap_err();
+            assert_eq!(
+                err,
+                BasePrecompileError::revert(IPolicyRegistry::IncompatiblePolicyType {})
+            );
+        }
+    }
+
     /// Precedence pin: a zero admin is rejected before the composite-type check, matching the
     /// base-std natspec order (`ZeroAddress` before `IncompatiblePolicyType`).
     fn create_policy_zero_admin_precedes_incompatible_type(version: PolicyVersion) {
@@ -706,5 +791,316 @@ mod tests {
         let rt = initialized(version);
         let malformed: u64 = (4u64 << 56) | 42;
         assert_eq!(logic.pending_policy_admin(&rt, malformed).unwrap(), Address::ZERO);
+    }
+
+    fn composite_policy_child_ids_malformed_policy_id_returns_empty(version: PolicyVersion) {
+        let logic = version.implementation();
+        let rt = initialized(version);
+        let malformed: u64 = (4u64 << 56) | 42;
+        assert!(logic.composite_policy_child_ids(&rt, malformed).unwrap().is_empty());
+    }
+
+    // --- composite policies (UNION / INTERSECT) ---
+
+    fn create_composite_encodes_gate_in_top_byte_and_is_observable(version: PolicyVersion) {
+        let logic = version.implementation();
+        let mut rt = initialized(version);
+        let a = create_allowlist(version, &mut rt);
+        let b = create_allowlist(version, &mut rt);
+        let id = create_union(version, &mut rt, vec![a, b]);
+        assert_eq!((id >> 56) as u8, PolicyType::UNION as u8);
+        assert!(logic.policy_exists(&rt, id).unwrap());
+        assert_eq!(logic.get_policy_admin(&rt, id).unwrap(), ADMIN);
+    }
+
+    fn create_composite_emits_created_admin_and_composite_updated_events(version: PolicyVersion) {
+        let mut rt = initialized(version);
+        let a = create_allowlist(version, &mut rt);
+        let b = create_allowlist(version, &mut rt);
+        let before = rt.events.len();
+        let id = create_union(version, &mut rt, vec![a, b]);
+        let events = &rt.events[before..];
+        assert_eq!(events.len(), 3);
+        assert_eq!(
+            IPolicyRegistry::PolicyCreated::decode_log_data(&events[0]).unwrap().policyId,
+            id
+        );
+        assert_eq!(
+            IPolicyRegistry::PolicyAdminUpdated::decode_log_data(&events[1]).unwrap().newAdmin,
+            ADMIN
+        );
+        let updated = IPolicyRegistry::CompositePolicyUpdated::decode_log_data(&events[2]).unwrap();
+        assert_eq!(updated.policyId, id);
+        assert_eq!(updated.updater, ADMIN);
+        assert_eq!(updated.childPolicyIds, vec![a, b]);
+    }
+
+    fn union_is_authorized_if_any_child_authorizes(version: PolicyVersion) {
+        let logic = version.implementation();
+        let mut rt = initialized(version);
+        let a = create_allowlist(version, &mut rt);
+        let b = create_allowlist(version, &mut rt);
+        logic.update_allowlist(&mut rt, a, true, vec![ALICE]).unwrap();
+        logic.update_allowlist(&mut rt, b, true, vec![BOB]).unwrap();
+        let id = create_union(version, &mut rt, vec![a, b]);
+        assert!(logic.is_authorized(&rt, id, ALICE).unwrap());
+        assert!(logic.is_authorized(&rt, id, BOB).unwrap());
+        assert!(!logic.is_authorized(&rt, id, NEW_ADMIN).unwrap());
+    }
+
+    fn intersect_is_authorized_only_if_all_children_authorize(version: PolicyVersion) {
+        let logic = version.implementation();
+        let mut rt = initialized(version);
+        let a = create_allowlist(version, &mut rt);
+        let b = create_allowlist(version, &mut rt);
+        logic.update_allowlist(&mut rt, a, true, vec![ALICE, BOB]).unwrap();
+        logic.update_allowlist(&mut rt, b, true, vec![ALICE]).unwrap();
+        let id = create_intersect(version, &mut rt, vec![a, b]);
+        assert!(logic.is_authorized(&rt, id, ALICE).unwrap());
+        assert!(!logic.is_authorized(&rt, id, BOB).unwrap());
+    }
+
+    fn composite_evaluates_children_live(version: PolicyVersion) {
+        let logic = version.implementation();
+        let mut rt = initialized(version);
+        let a = create_allowlist(version, &mut rt);
+        let b = create_allowlist(version, &mut rt);
+        logic.update_allowlist(&mut rt, a, true, vec![ALICE]).unwrap();
+        let id = create_intersect(version, &mut rt, vec![a, b]);
+        // ALICE is in A but not B, so the intersection rejects.
+        assert!(!logic.is_authorized(&rt, id, ALICE).unwrap());
+        // Adding ALICE to B flips the result live, without touching the composite.
+        logic.update_allowlist(&mut rt, b, true, vec![ALICE]).unwrap();
+        assert!(logic.is_authorized(&rt, id, ALICE).unwrap());
+    }
+
+    fn update_composite_replaces_child_set(version: PolicyVersion) {
+        let logic = version.implementation();
+        let mut rt = initialized(version);
+        let a = create_allowlist(version, &mut rt);
+        let b = create_allowlist(version, &mut rt);
+        let c = create_allowlist(version, &mut rt);
+        logic.update_allowlist(&mut rt, a, true, vec![ALICE]).unwrap();
+        logic.update_allowlist(&mut rt, c, true, vec![BOB]).unwrap();
+        let id = create_union(version, &mut rt, vec![a, b]);
+        assert!(logic.is_authorized(&rt, id, ALICE).unwrap());
+        assert!(!logic.is_authorized(&rt, id, BOB).unwrap());
+        // Replace [a, b] with [b, c]: ALICE (only in a) drops out, BOB (in c) joins.
+        rt.set_caller(ADMIN);
+        logic.update_composite(&mut rt, id, vec![b, c]).unwrap();
+        assert!(!logic.is_authorized(&rt, id, ALICE).unwrap());
+        assert!(logic.is_authorized(&rt, id, BOB).unwrap());
+    }
+
+    fn composite_policy_child_ids_returns_the_set_in_creation_order(version: PolicyVersion) {
+        let logic = version.implementation();
+        let mut rt = initialized(version);
+        let a = create_allowlist(version, &mut rt);
+        let b = create_allowlist(version, &mut rt);
+        let c = create_allowlist(version, &mut rt);
+        let id = create_union(version, &mut rt, vec![c, a, b]);
+        // Order is preserved verbatim; the registry never sorts or dedupes the child set.
+        assert_eq!(logic.composite_policy_child_ids(&rt, id).unwrap(), vec![c, a, b]);
+    }
+
+    fn composite_policy_child_ids_tracks_update_composite(version: PolicyVersion) {
+        let logic = version.implementation();
+        let mut rt = initialized(version);
+        let a = create_allowlist(version, &mut rt);
+        let b = create_allowlist(version, &mut rt);
+        let c = create_allowlist(version, &mut rt);
+        let id = create_intersect(version, &mut rt, vec![a, b]);
+        assert_eq!(logic.composite_policy_child_ids(&rt, id).unwrap(), vec![a, b]);
+        rt.set_caller(ADMIN);
+        logic.update_composite(&mut rt, id, vec![b, c]).unwrap();
+        // Full replacement, not a merge — `a` is gone rather than retained as a stale tail.
+        assert_eq!(logic.composite_policy_child_ids(&rt, id).unwrap(), vec![b, c]);
+    }
+
+    fn composite_policy_child_ids_matches_the_emitted_event(version: PolicyVersion) {
+        let logic = version.implementation();
+        let mut rt = initialized(version);
+        let a = create_allowlist(version, &mut rt);
+        let b = create_allowlist(version, &mut rt);
+        let before = rt.events.len();
+        let id = create_union(version, &mut rt, vec![a, b]);
+        let emitted =
+            IPolicyRegistry::CompositePolicyUpdated::decode_log_data(&rt.events[before + 2])
+                .unwrap()
+                .childPolicyIds;
+        assert_eq!(logic.composite_policy_child_ids(&rt, id).unwrap(), emitted);
+    }
+
+    fn composite_policy_child_ids_returns_empty_for_non_composites(version: PolicyVersion) {
+        let logic = version.implementation();
+        let mut rt = initialized(version);
+        let simple = create_allowlist(version, &mut rt);
+        let malformed = make_id(version, 9, 1);
+        let uncreated_union = make_id(version, PolicyType::UNION as u8, 999);
+
+        for policy_id in [
+            simple,
+            PolicyRegistryStorage::ALWAYS_ALLOW_ID,
+            PolicyRegistryStorage::ALWAYS_BLOCK_ID,
+            malformed,
+            uncreated_union,
+        ] {
+            assert!(
+                logic.composite_policy_child_ids(&rt, policy_id).unwrap().is_empty(),
+                "expected an empty child set for policy {policy_id}"
+            );
+        }
+    }
+
+    fn create_composite_zero_admin_reverts(version: PolicyVersion) {
+        let logic = version.implementation();
+        let mut rt = initialized(version);
+        let a = create_allowlist(version, &mut rt);
+        let b = create_allowlist(version, &mut rt);
+        let err = logic
+            .create_composite_policy(&mut rt, Address::ZERO, PolicyType::UNION, vec![a, b])
+            .unwrap_err();
+        assert_eq!(err, BasePrecompileError::revert(IPolicyRegistry::ZeroAddress {}));
+    }
+
+    fn create_composite_non_composite_type_reverts(version: PolicyVersion) {
+        let logic = version.implementation();
+        let mut rt = initialized(version);
+        let a = create_allowlist(version, &mut rt);
+        let b = create_allowlist(version, &mut rt);
+        let err = logic
+            .create_composite_policy(&mut rt, ADMIN, PolicyType::ALLOWLIST, vec![a, b])
+            .unwrap_err();
+        assert_eq!(err, BasePrecompileError::revert(IPolicyRegistry::IncompatiblePolicyType {}));
+    }
+
+    fn create_composite_child_count_out_of_range_reverts(version: PolicyVersion) {
+        let logic = version.implementation();
+        let mut rt = initialized(version);
+        let ids: Vec<u64> = (0..5).map(|_| create_allowlist(version, &mut rt)).collect();
+        let range_err =
+            BasePrecompileError::revert(IPolicyRegistry::ChildPoliciesOutsideOfRange {});
+        // Too few (1) and too many (5) both revert with the same range error.
+        let too_few = logic
+            .create_composite_policy(&mut rt, ADMIN, PolicyType::UNION, vec![ids[0]])
+            .unwrap_err();
+        let too_many =
+            logic.create_composite_policy(&mut rt, ADMIN, PolicyType::UNION, ids).unwrap_err();
+        assert_eq!(too_few, range_err);
+        assert_eq!(too_many, range_err);
+    }
+
+    fn create_composite_nonexistent_child_reverts_policy_not_found(version: PolicyVersion) {
+        let logic = version.implementation();
+        let mut rt = initialized(version);
+        let a = create_allowlist(version, &mut rt);
+        let missing = make_id(version, PolicyType::ALLOWLIST as u8, 999);
+        let err = logic
+            .create_composite_policy(&mut rt, ADMIN, PolicyType::UNION, vec![a, missing])
+            .unwrap_err();
+        assert_eq!(err, BasePrecompileError::revert(IPolicyRegistry::PolicyNotFound {}));
+    }
+
+    fn create_composite_builtin_child_reverts_invalid_child(version: PolicyVersion) {
+        let logic = version.implementation();
+        let mut rt = initialized(version);
+        let a = create_allowlist(version, &mut rt);
+        let err = logic
+            .create_composite_policy(
+                &mut rt,
+                ADMIN,
+                PolicyType::UNION,
+                vec![a, PolicyRegistryStorage::ALWAYS_ALLOW_ID],
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            BasePrecompileError::revert(IPolicyRegistry::InvalidChildPolicy {
+                childPolicyId: PolicyRegistryStorage::ALWAYS_ALLOW_ID,
+            })
+        );
+    }
+
+    fn create_composite_composite_child_reverts_invalid_child(version: PolicyVersion) {
+        let logic = version.implementation();
+        let mut rt = initialized(version);
+        let a = create_allowlist(version, &mut rt);
+        let b = create_allowlist(version, &mut rt);
+        let inner = create_union(version, &mut rt, vec![a, b]);
+        let c = create_allowlist(version, &mut rt);
+        let err = logic
+            .create_composite_policy(&mut rt, ADMIN, PolicyType::INTERSECT, vec![c, inner])
+            .unwrap_err();
+        assert_eq!(
+            err,
+            BasePrecompileError::revert(IPolicyRegistry::InvalidChildPolicy {
+                childPolicyId: inner
+            })
+        );
+    }
+
+    fn create_composite_nonexistent_child_precedes_invalid_child(version: PolicyVersion) {
+        let logic = version.implementation();
+        // Two-pass validation: a missing child reverts PolicyNotFound even when another child
+        // is an invalid built-in (which would otherwise revert InvalidChildPolicy).
+        let mut rt = initialized(version);
+        let missing = make_id(version, PolicyType::ALLOWLIST as u8, 999);
+        let err = logic
+            .create_composite_policy(
+                &mut rt,
+                ADMIN,
+                PolicyType::UNION,
+                vec![PolicyRegistryStorage::ALWAYS_ALLOW_ID, missing],
+            )
+            .unwrap_err();
+        assert_eq!(err, BasePrecompileError::revert(IPolicyRegistry::PolicyNotFound {}));
+    }
+
+    fn update_composite_nonexistent_reverts_policy_not_found(version: PolicyVersion) {
+        let logic = version.implementation();
+        let mut rt = initialized(version);
+        let a = create_allowlist(version, &mut rt);
+        let b = create_allowlist(version, &mut rt);
+        let missing = make_id(version, PolicyType::UNION as u8, 999);
+        let err = logic.update_composite(&mut rt, missing, vec![a, b]).unwrap_err();
+        assert_eq!(err, BasePrecompileError::revert(IPolicyRegistry::PolicyNotFound {}));
+    }
+
+    fn update_composite_on_simple_policy_reverts_incompatible_type(version: PolicyVersion) {
+        let logic = version.implementation();
+        let mut rt = initialized(version);
+        let a = create_allowlist(version, &mut rt);
+        let b = create_allowlist(version, &mut rt);
+        let err = logic.update_composite(&mut rt, a, vec![a, b]).unwrap_err();
+        assert_eq!(err, BasePrecompileError::revert(IPolicyRegistry::IncompatiblePolicyType {}));
+    }
+
+    fn update_composite_unauthorized_reverts(version: PolicyVersion) {
+        let logic = version.implementation();
+        let mut rt = initialized(version);
+        let a = create_allowlist(version, &mut rt);
+        let b = create_allowlist(version, &mut rt);
+        let id = create_union(version, &mut rt, vec![a, b]);
+        rt.set_caller(ALICE);
+        let err = logic.update_composite(&mut rt, id, vec![a, b]).unwrap_err();
+        assert_eq!(err, BasePrecompileError::revert(IPolicyRegistry::Unauthorized {}));
+    }
+
+    fn update_composite_invalid_child_reverts(version: PolicyVersion) {
+        let logic = version.implementation();
+        let mut rt = initialized(version);
+        let a = create_allowlist(version, &mut rt);
+        let b = create_allowlist(version, &mut rt);
+        let id = create_union(version, &mut rt, vec![a, b]);
+        rt.set_caller(ADMIN);
+        let err = logic
+            .update_composite(&mut rt, id, vec![a, PolicyRegistryStorage::ALWAYS_BLOCK_ID])
+            .unwrap_err();
+        assert_eq!(
+            err,
+            BasePrecompileError::revert(IPolicyRegistry::InvalidChildPolicy {
+                childPolicyId: PolicyRegistryStorage::ALWAYS_BLOCK_ID,
+            })
+        );
     }
 }
