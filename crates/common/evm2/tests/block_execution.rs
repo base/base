@@ -13,6 +13,7 @@ use base_common_consensus::{
 };
 use base_common_evm2::{
     BaseBlockExecutionCtx, BaseBlockExecutor, BaseEvmExt, BaseEvmTypes, BaseSpecId, BaseTxEnvelope,
+    L1Block,
 };
 use base_common_genesis::BaseUpgrade;
 use base_common_l1_fees::L1FeeParams;
@@ -241,6 +242,30 @@ fn jovian_rejects_tx_over_da_footprint_budget() {
         .execute_transaction(&jovian_transfer())
         .expect_err("a tx over the block DA footprint budget is rejected");
     assert!(format!("{err}").contains("DA footprint"), "got: {err}");
+}
+
+/// The DA footprint check reads the L1 fee parameters from the `L1Block` predeploy without caching
+/// them, so a transaction it rejects leaves them for the next transaction to load.
+#[test]
+fn da_footprint_rejection_does_not_cache_fee_params() {
+    let mut packed = [0u8; 32];
+    packed[L1Block::DA_FOOTPRINT_GAS_SCALAR_OFFSET..][..2].copy_from_slice(&u16::MAX.to_be_bytes());
+    let mut db = InMemoryDB::default();
+    db.insert_account_storage(
+        &Predeploys::L1_BLOCK_INFO,
+        &L1Block::OPERATOR_FEE_SCALARS_SLOT,
+        &U256::from_be_bytes(packed),
+    );
+    let spec = BaseSpecId::new(BaseUpgrade::Jovian);
+    let block = BlockEnv::<BaseEvmTypes> { gas_limit: U256::from(1_000_000), ..Default::default() };
+    let evm =
+        Evm::new(spec, block, BaseEvmTypes::tx_registry(spec), db, Precompiles::base(spec.into()));
+    let mut executor = BaseBlockExecutor::new(evm, BaseBlockExecutionCtx::default());
+    let err = executor
+        .execute_transaction(&jovian_transfer())
+        .expect_err("a tx over the block DA footprint budget is rejected");
+    assert!(format!("{err}").contains("DA footprint"), "got: {err}");
+    assert_eq!(executor.evm_mut().ext().l1_fee_params_block, None);
 }
 
 #[test]

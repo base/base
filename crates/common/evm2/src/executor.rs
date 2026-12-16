@@ -417,7 +417,7 @@ impl<'a, S: BaseBlockState> BaseBlockExecutor<'a, S> {
             }));
         }
 
-        // Reject before anything, such as the L1 fee parameter load below, touches block state.
+        // Reject before anything, such as the L1 fee parameter read below, touches block state.
         if tx.as_base_tx().is_some() {
             return Err(HandlerError::external(TxBaseExecutionUnsupported));
         }
@@ -426,7 +426,13 @@ impl<'a, S: BaseBlockState> BaseBlockExecutor<'a, S> {
         // DA footprint budget: the block gas limit less what earlier transactions consumed.
         let mut fastlz = None;
         let da_footprint = if spec.is_feature_enabled(BaseFeature::DaFootprint) && !is_deposit {
-            L1Block::ensure_fee_params(&mut self.evm)?;
+            // Read the fee parameters without caching them: `before_execution` loads them for the
+            // block, and a transaction rejected before then must not pin them.
+            let params = if self.evm.ext().l1_fee_params_block == Some(self.evm.block().number) {
+                self.evm.block().ext
+            } else {
+                L1Block::fetch_fee_params(&mut self.evm)?
+            };
             let fastlz_size = tx.enveloped().filter(|bytes| !bytes.is_empty()).map_or_else(
                 || {
                     flz_compress_len(
@@ -440,7 +446,7 @@ impl<'a, S: BaseBlockState> BaseBlockExecutor<'a, S> {
                     size
                 },
             );
-            let footprint = self.evm.block().ext.jovian_da_footprint_from_fastlz_size(fastlz_size);
+            let footprint = params.jovian_da_footprint_from_fastlz_size(fastlz_size);
             let available = block_gas_limit.saturating_sub(self.da_footprint_used);
             if footprint > available {
                 return Err(HandlerError::external(DaFootprintAboveGasLimit {
