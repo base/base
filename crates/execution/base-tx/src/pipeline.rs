@@ -547,7 +547,7 @@ impl TxBasePipeline {
 mod tests {
     use alloy_primitives::Bytes;
     use base_common_consensus::{AccountChange, Delegation};
-    use base_precompile_storage::HashMapStorageProvider;
+    use base_precompile_storage::{Bytecode, HashMapStorageProvider};
 
     use super::*;
     use crate::{
@@ -658,10 +658,7 @@ mod tests {
             let result = StorageCtx::enter(&mut storage, |ctx| {
                 TxBasePipeline::simulate_resolve(ctx, &signed, sender, 1, 250_000, None)
             });
-            let delegate = storage
-                .get_account_info(sender)
-                .and_then(|info| info.code.as_ref())
-                .and_then(|code| code.eip7702_address());
+            let delegate = storage.get_code(sender).and_then(Bytecode::eip7702_address);
             if nonce_key.is_zero() {
                 assert!(result.unwrap().bump_protocol_nonce);
                 assert_eq!(delegate, Some(target));
