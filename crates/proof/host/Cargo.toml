@@ -57,23 +57,15 @@ base-metrics.workspace = true
 # `metrics` feature
 metrics = { workspace = true, optional = true }
 
-# optional - precompiles
-revm = { workspace = true, optional = true, features = ["std", "c-kzg", "secp256k1", "portable", "blst"] }
-
-# optional - disk
-rocksdb = { workspace = true, optional = true, features = ["snappy", "bindgen-runtime"] }
-
 [dev-dependencies]
 proptest.workspace = true
 tokio = { workspace = true, features = ["net", "test-util"] }
 base-proof-primitives = { workspace = true, features = ["test-utils"] }
 
 [features]
-disk = [ "dep:rocksdb" ]
 metrics = [
 	"base-common-evm/metrics",
 	"base-consensus-providers/metrics",
 	"base-metrics/metrics",
 	"dep:metrics",
 ]
-precompiles = [ "dep:revm" ]

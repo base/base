@@ -1,9 +1,8 @@
-use std::{fmt, net::SocketAddr, sync::Arc};
+use std::{net::SocketAddr, sync::Arc};
 
 use alloy_signer::utils::public_key_to_address;
 use base_health::{HealthzApiServer, HealthzRpc};
-use base_proof_host::ProverConfig;
-use base_proof_primitives::{EnclaveApiServer, ProofRequest, ProofResult, ProverApiServer};
+use base_proof_primitives::EnclaveApiServer;
 use base_proof_tee_nitro_enclave::{
     EnclaveClient, EnclaveFailure, EnclaveLinkError, EnclaveRequest,
 };
@@ -15,28 +14,11 @@ use jsonrpsee::{
 use k256::ecdsa::VerifyingKey;
 use tracing::{info, warn};
 
-use super::{
-    health::{RegistrationHealthConfig, RegistrationHealthzRpc},
-    pool::{NitroEnclavePool, NitroEnclavePoolError},
-    registration::RegistrationChecker,
-};
+use super::{health::RegistrationHealthzRpc, registration::RegistrationChecker};
 
-/// Host-side TEE prover server exposing a JSON-RPC interface.
-///
-/// Implements two JSON-RPC namespaces:
-/// - `prover_*`: proving operations (forwarded to the enclave over the Enclave link)
-/// - `enclave_*`: signer info queries (also forwarded over the Enclave link)
-pub struct NitroProverServer {
-    pool: NitroEnclavePool,
-    registration_health: Option<RegistrationHealthConfig>,
-}
-
-impl fmt::Debug for NitroProverServer {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("NitroProverServer").finish_non_exhaustive()
-    }
-}
-
+/// Registrar-facing signer and health endpoints.
+#[derive(Debug)]
+pub struct NitroProverServer;
 impl NitroProverServer {
     fn rpc_err(code: i32, err: impl std::fmt::Display) -> jsonrpsee::types::ErrorObjectOwned {
         jsonrpsee::types::ErrorObjectOwned::owned(code, err.to_string(), None::<()>)
@@ -49,87 +31,6 @@ impl NitroProverServer {
             }
             _ => Self::rpc_err(-32001, err),
         }
-    }
-
-    fn pool_err(err: NitroEnclavePoolError) -> jsonrpsee::types::ErrorObjectOwned {
-        match err {
-            NitroEnclavePoolError::Registration(e) => {
-                warn!(error = %e, "rejecting proof request: signer validation failed");
-                Self::rpc_err(-32001, e)
-            }
-            NitroEnclavePoolError::Busy => Self::rpc_err(-32002, err),
-            NitroEnclavePoolError::RegistrationCheckerMismatch { .. }
-            | NitroEnclavePoolError::Prover(_) => Self::rpc_err(-32000, err),
-        }
-    }
-
-    /// Create a server with the given prover config and enclave client.
-    pub fn new(config: ProverConfig, enclave_client: Arc<EnclaveClient>) -> Self {
-        Self::new_multi(config, vec![enclave_client])
-    }
-
-    /// Create a server with multiple enclave clients for dual-enclave deployments.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `enclave_clients` is empty.
-    pub fn new_multi(config: ProverConfig, enclave_clients: Vec<Arc<EnclaveClient>>) -> Self {
-        let pool = NitroEnclavePool::new_multi(config, enclave_clients);
-        Self { pool, registration_health: None }
-    }
-
-    /// Enables registration-gated health checks.
-    pub fn with_registration_health(mut self, config: RegistrationHealthConfig) -> Self {
-        self.registration_health = Some(config);
-        self
-    }
-
-    /// Start the JSON-RPC HTTP server on the given address.
-    pub async fn run(self, addr: SocketAddr) -> eyre::Result<ServerHandle> {
-        // SECURITY: This unauthenticated RPC server is an internal control-plane endpoint.
-        // Deployments must restrict it to trusted components on a private network.
-        let middleware = tower::ServiceBuilder::new()
-            .layer(ProxyGetRequestLayer::new([("/healthz", "healthz")])?);
-        let server = Server::builder().set_http_middleware(middleware).build(addr).await?;
-        let addr = server.local_addr()?;
-        info!(addr = %addr, "nitro rpc server started");
-
-        let mut module = RpcModule::new(());
-        let enclave_clients = self.pool.enclave_clients();
-        let mut pool = self.pool;
-
-        let checker = match self.registration_health {
-            Some(config) => {
-                info!(
-                    registry = %config.registry_address,
-                    "registration-gated health and proving guard enabled"
-                );
-                let checker = Arc::new(
-                    RegistrationChecker::from_health_config(enclave_clients.clone(), &config)
-                        .map_err(|e| eyre::eyre!("registration checker init failed: {e}"))?,
-                );
-                module.merge(
-                    RegistrationHealthzRpc::new(env!("CARGO_PKG_VERSION"), Arc::clone(&checker))
-                        .into_rpc(),
-                )?;
-                Some(checker)
-            }
-            None => {
-                module.merge(HealthzRpc::new(env!("CARGO_PKG_VERSION")).into_rpc())?;
-                None
-            }
-        };
-
-        if let Some(checker) = checker {
-            pool = pool
-                .with_registration_checker(checker)
-                .map_err(|e| eyre::eyre!("registration checker init failed: {e}"))?;
-        }
-        module.merge(NitroProverRpc { pool: Arc::new(pool) }.into_rpc())?;
-
-        module.merge(NitroSignerRpc { enclave_clients }.into_rpc())?;
-
-        Ok(server.start(module))
     }
 
     /// Start the registrar-facing signer API without exposing proof execution.
@@ -161,18 +62,6 @@ impl NitroProverServer {
         module.merge(NitroSignerRpc { enclave_clients }.into_rpc())?;
 
         Ok(server.start(module))
-    }
-}
-
-/// Inner RPC handler for `prover_*` methods.
-struct NitroProverRpc {
-    pool: Arc<NitroEnclavePool>,
-}
-
-#[async_trait]
-impl ProverApiServer for NitroProverRpc {
-    async fn prove(&self, request: ProofRequest) -> RpcResult<ProofResult> {
-        self.pool.prove(request).await.map_err(NitroProverServer::pool_err)
     }
 }
 
@@ -463,12 +352,5 @@ mod tests {
         let err = result.unwrap_err();
         assert_eq!(err.code(), -32602);
         assert!(err.message().contains("nonces length"));
-    }
-
-    #[test]
-    fn pool_busy_error_maps_to_retryable_rpc_code() {
-        let err = NitroProverServer::pool_err(NitroEnclavePoolError::Busy);
-        assert_eq!(err.code(), -32002);
-        assert!(err.message().contains("enclave busy"));
     }
 }
