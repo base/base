@@ -126,6 +126,11 @@ where
     ) -> Option<DormancyBuild> {
         None
     }
+
+    /// Replaces the transactions the latest block build skipped only because they did not fit the
+    /// remaining block gas or DA budget while a plain transfer still did, best first. When the
+    /// pending sub-pool is full, the pool evicts these to make room for an incoming transaction.
+    fn set_block_limit_skips(&self, _skipped: Vec<TxHash>) {}
 }
 
 /// Lane-aware parking over an existing best-transactions iterator.

@@ -191,6 +191,9 @@ pub struct BaseTransactionPool<
     /// Guard records the rolling reconcile sweep has yet to check, refilled
     /// from the guard once drained.
     reconcile_backlog: Arc<Mutex<Vec<TxHash>>>,
+    /// Transactions the latest block build skipped only for block limits, best first; see
+    /// [`ParkableTransactionPool::set_block_limit_skips`].
+    block_limit_skips: Arc<Mutex<Vec<TxHash>>>,
 }
 
 impl<Client, S, Evm, T, O> fmt::Debug for BaseTransactionPool<Client, S, Evm, T, O>
@@ -226,6 +229,7 @@ where
             block_expiry: Arc::clone(&self.block_expiry),
             protocol_admission_lock: Arc::clone(&self.protocol_admission_lock),
             reconcile_backlog: Arc::clone(&self.reconcile_backlog),
+            block_limit_skips: Arc::clone(&self.block_limit_skips),
         }
     }
 }
@@ -274,6 +278,7 @@ where
             block_expiry: Arc::new(RwLock::new(crate::BlockExpiryIndex::new())),
             protocol_admission_lock: Arc::new(Mutex::new(B256Set::default())),
             reconcile_backlog: Arc::default(),
+            block_limit_skips: Arc::default(),
         };
         pool.sync_base_fee();
         pool
@@ -1230,6 +1235,22 @@ where
         })
     }
 
+    /// Makes room in a full pending sub-pool for an incoming transaction of `size` bytes by
+    /// evicting, with their descendants, transactions the latest block build could not fit,
+    /// lowest priority first. Otherwise reth discards its lowest bidder, which can be a
+    /// transaction the next block would include.
+    fn evict_block_limit_skips(&self, size: usize) {
+        let limit = &self.protocol_pool.config().pending_limit;
+        loop {
+            let pool = self.protocol_pool.pool_size();
+            if !limit.is_exceeded(pool.pending + 1, pool.pending_size + size) {
+                return;
+            }
+            let Some(skipped) = self.block_limit_skips.lock().pop() else { return };
+            self.remove_from_stores(vec![skipped], RemoveMode::WithDescendants);
+        }
+    }
+
     /// Admits a validated protocol-nonce transaction into the reth pool through
     /// `insert`, under the admission lock. Reserves guard capacity first,
     /// replaces a same-nonce transaction the validity pool holds, and
@@ -1249,6 +1270,7 @@ where
         self.ensure_base_tx_fits_block_gas_limit(hash, &validated)?;
         let cross = match validated.as_valid_transaction() {
             Some(transaction) => {
+                self.evict_block_limit_skips(transaction.transaction().size());
                 self.cross_store_replacement(PoolStore::Protocol, transaction.transaction())?
             }
             None => None,
@@ -2661,6 +2683,10 @@ where
             Some((block_hash, parked)) => pool.write().seal_build(build, block_hash, parked),
             None => pool.write().abandon_build(build),
         }))
+    }
+
+    fn set_block_limit_skips(&self, skipped: Vec<TxHash>) {
+        *self.block_limit_skips.lock() = skipped;
     }
 }
 
@@ -4286,6 +4312,51 @@ mod tests {
         let predicates =
             if store == PoolStore::Validity { expiry_predicates() } else { Vec::new() };
         (pool, [transaction(2_000), transaction(1_000)], predicates)
+    }
+
+    /// A full pending sub-pool turns away a newcomer that bids less than everything it holds.
+    /// Once a block build reports pooled transactions as not fitting the space it had left, the
+    /// pool evicts those instead: lowest priority first, with their descendants, and only when
+    /// an arrival needs the room, whatever that arrival bids.
+    #[tokio::test]
+    async fn full_pool_evicts_block_limit_skips_instead_of_a_fitting_transaction() {
+        let three_pending =
+            PoolConfig { pending_limit: SubPoolLimit::new(3, usize::MAX), ..PoolConfig::default() };
+        let (pool, client) = build_integration_pool_with_config(three_pending);
+        let bid = |signer: &PrivateKeySigner, nonce, tip| {
+            signed_1559_with_fees(signer, nonce, 5_000, tip)
+        };
+        let (large, larger) = (funded_signer(&client), funded_signer(&client));
+        let head = add(&pool, bid(&large, 0, 1_000)).await;
+        let descendant = add(&pool, bid(&large, 1, 1_000)).await;
+        let best = add(&pool, bid(&larger, 0, 2_000)).await;
+        let newcomer = |tip| bid(&funded_signer(&client), 0, tip);
+        assert!(matches!(add_err(&pool, newcomer(1)).await, PoolErrorKind::DiscardedOnInsert));
+
+        pool.set_block_limit_skips(vec![best, head]);
+        let first = add(&pool, newcomer(1)).await;
+        assert_gone(&pool, head);
+        assert_gone(&pool, descendant);
+        // Room is left, so the second arrival evicts nothing.
+        let second = add(&pool, newcomer(1)).await;
+        assert!(in_protocol_pool(&pool, best));
+        // A higher bid takes the remaining skip's place rather than a lower bidder's.
+        add(&pool, newcomer(3_000)).await;
+        assert_gone(&pool, best);
+        assert!(in_protocol_pool(&pool, first) && in_protocol_pool(&pool, second));
+    }
+
+    /// Each build's report replaces the previous one, so a transaction the latest build did not
+    /// skip is not evicted.
+    #[tokio::test]
+    async fn block_limit_skips_are_replaced_by_the_next_build() {
+        let (pool, [incumbent, newcomer], _) = pool_with_full_store(PoolStore::Protocol);
+        let incumbent = add(&pool, incumbent).await;
+        pool.set_block_limit_skips(vec![incumbent]);
+        pool.set_block_limit_skips(Vec::new());
+
+        assert!(matches!(add_err(&pool, newcomer).await, PoolErrorKind::DiscardedOnInsert));
+        assert!(in_protocol_pool(&pool, incumbent));
     }
 
     /// The builder counts a capacity discard without journaling it, whichever store is full.

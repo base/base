@@ -30,7 +30,7 @@ use reth_basic_payload_builder::{
     BuildArguments, BuildOutcome, BuildOutcomeKind, MissingPayloadBehaviour, PayloadBuilder,
     PayloadConfig, is_better_payload,
 };
-use reth_chainspec::{ChainSpecProvider, EthChainSpec};
+use reth_chainspec::{ChainSpecProvider, EthChainSpec, MIN_TRANSACTION_GAS};
 use reth_evm::{
     BlockExecutorForEvm, ConfigureEvm, Database,
     execute::{
@@ -206,6 +206,7 @@ where
         args: BuildArguments<Attrs, BaseBuiltPayload<N>>,
         best: impl FnOnce(BestTransactionsAttributes, Option<&DormancyBuild>) -> Txs + Send + Sync + 'a,
         begin_dormancy: impl FnOnce(B256, u64, Option<&TransitionState>) -> Option<DormancyBuild> + 'a,
+        record_block_limit_skips: impl FnOnce(Vec<TxHash>) + 'a,
     ) -> Result<BuildOutcome<BaseBuiltPayload<N>>, PayloadBuilderError>
     where
         Txs: ParkablePayloadTransactions<
@@ -243,7 +244,8 @@ where
             .with_nonce_too_low_eviction(move |hashes| {
                 let _ = stale_nonce_pool.prune_transactions(hashes);
             })
-            .with_dormancy(begin_dormancy);
+            .with_dormancy(begin_dormancy)
+            .with_block_limit_skips(record_block_limit_skips);
 
         let state_provider = crate::BuilderStateProvider::new(
             self.client.state_by_block_hash(ctx.parent().hash())?,
@@ -335,6 +337,7 @@ where
             |parent, block_number, pre_selection| {
                 self.pool.begin_dormancy_build(parent, block_number, pre_selection)
             },
+            |skipped| self.pool.set_block_limit_skips(skipped),
         )?;
         if !no_tx_pool && let BuildOutcome::Freeze(payload) = &outcome {
             // The payload is fully assembled, including its state root. Reth may still be
@@ -373,6 +376,7 @@ where
                 NoopPayloadTransactions::<Arc<ValidPoolTransaction<Pool::Transaction>>>::default()
             },
             |_, _, _| None,
+            |_| {},
         )?
         .into_payload()
         .ok_or_else(|| PayloadBuilderError::MissingPayload)
@@ -420,6 +424,10 @@ pub struct Builder<'a, Txs> {
     /// Starts the build against the validity pool's dormancy index; used from Denim on.
     #[debug(skip)]
     begin_dormancy: Box<BeginDormancyFn<'a>>,
+    /// Receives the transactions the build skipped only for block limits; see
+    /// [`ExecutionInfo::block_limit_skips`].
+    #[debug(skip)]
+    record_block_limit_skips: Box<dyn FnOnce(Vec<TxHash>) + 'a>,
 }
 
 impl<'a, Txs> Builder<'a, Txs> {
@@ -432,6 +440,7 @@ impl<'a, Txs> Builder<'a, Txs> {
             evict_permanently_rejected: Box::new(|_| {}),
             evict_nonce_too_low: Box::new(|_| {}),
             begin_dormancy: Box::new(|_, _, _| None),
+            record_block_limit_skips: Box::new(|_| {}),
         }
     }
 
@@ -454,6 +463,12 @@ impl<'a, Txs> Builder<'a, Txs> {
         begin: impl FnOnce(B256, u64, Option<&TransitionState>) -> Option<DormancyBuild> + 'a,
     ) -> Self {
         self.begin_dormancy = Box::new(begin);
+        self
+    }
+
+    /// Sets the callback that receives the transactions the build skipped only for block limits.
+    pub fn with_block_limit_skips(mut self, record: impl FnOnce(Vec<TxHash>) + 'a) -> Self {
+        self.record_block_limit_skips = Box::new(record);
         self
     }
 }
@@ -479,7 +494,13 @@ impl<Txs> Builder<'_, Txs> {
         >,
         Attrs: Attributes<Transaction = N::SignedTx>,
     {
-        let Self { best, evict_permanently_rejected, evict_nonce_too_low, begin_dormancy } = self;
+        let Self {
+            best,
+            evict_permanently_rejected,
+            evict_nonce_too_low,
+            begin_dormancy,
+            record_block_limit_skips,
+        } = self;
         let build_start = Instant::now();
         debug!(target: "payload_builder", id=%ctx.payload_id(), parent_header = ?ctx.parent().hash(), parent_number = ctx.parent().number(), "building new payload");
 
@@ -526,6 +547,8 @@ impl<Txs> Builder<'_, Txs> {
                 best_txs,
                 dormancy.as_mut(),
             )?;
+            // Reported even when empty, so the pool forgets the previous build's skips.
+            record_block_limit_skips(std::mem::take(&mut info.block_limit_skips));
             let mut evicted = std::mem::take(&mut info.unpayable_validity_txs);
             if !evicted.is_empty() {
                 info!(
@@ -789,9 +812,16 @@ pub struct ExecutionInfo {
     /// can be the pool's only link to the sender's later standard transactions, which pruning it
     /// would leave queued; its block-number expiry removes it instead.
     pub nonce_too_low_txs: Vec<TxHash>,
+    /// Protocol-pool transactions skipped because they did not fit the remaining block gas or DA
+    /// budget while a plain transfer still did, in the order the build considered them. A full
+    /// pool evicts these before it turns away a transaction that could be included.
+    pub block_limit_skips: Vec<TxHash>,
 }
 
 impl ExecutionInfo {
+    /// Lower bound, in bytes, on the encoded and estimated DA size of a plain transfer.
+    pub const MIN_TRANSFER_SIZE: u64 = 100;
+
     /// Create a new instance with allocated slots.
     pub fn new() -> Self {
         Self {
@@ -804,6 +834,7 @@ impl ExecutionInfo {
             permanently_rejected_txs: Vec::new(),
             unpayable_validity_txs: Vec::new(),
             nonce_too_low_txs: Vec::new(),
+            block_limit_skips: Vec::new(),
         }
     }
 
@@ -1234,6 +1265,21 @@ where
                 L1BlockInfo::fetch_da_footprint_gas_scalar(builder.evm_mut().db_mut())
                     .expect("DA footprint should always be available from the database post jovian")
             });
+        // Whether a plain transfer still fits: a candidate skipped for a block limit is then too
+        // large for the space left, rather than the block being full.
+        let fits_transfer = |info: &ExecutionInfo| {
+            !info.is_tx_over_limits(
+                ExecutionInfo::MIN_TRANSFER_SIZE,
+                block_gas_limit,
+                tx_da_limit,
+                block_da_limit,
+                MIN_TRANSACTION_GAS,
+                da_footprint_gas_scalar,
+            ) && !info.is_tx_over_uncompressed_limit(
+                ExecutionInfo::MIN_TRANSFER_SIZE,
+                block_uncompressed_limit,
+            )
+        };
         // Set when the job is cancelled mid-scan. The loop breaks instead of returning so the
         // per-build validity metrics below are still recorded for scans cut short.
         let mut cancelled = false;
@@ -1504,6 +1550,8 @@ where
                         "transaction does not fit the remaining block gas or DA budget",
                         false,
                     );
+                } else if !tx.is_base_tx_sidecar_transaction() && fits_transfer(info) {
+                    info.block_limit_skips.push(tx_hash);
                 }
                 Self::skip_current(&mut best_txs, tx.sender(), tx.nonce(), replay_independent);
                 continue;
@@ -1518,6 +1566,8 @@ where
                         "transaction does not fit the remaining uncompressed block size budget",
                         false,
                     );
+                } else if !tx.is_base_tx_sidecar_transaction() && fits_transfer(info) {
+                    info.block_limit_skips.push(tx_hash);
                 }
                 Self::skip_current(&mut best_txs, tx.sender(), tx.nonce(), replay_independent);
                 continue;
@@ -3633,6 +3683,41 @@ mod tests {
         assert!(samples.0.lock().unwrap().is_empty());
         assert!(cache.is_rejected(&over_budget_hash));
         assert!(!cache.is_rejected(&stale_hash));
+    }
+
+    /// A transaction skipped for a block limit is reported to the pool only while a plain
+    /// transfer still fits. In the `block_full` case the first transaction leaves no such room.
+    #[rstest::rstest]
+    #[case::room_left(110_000, 0, true)]
+    #[case::block_full(0, 150, false)]
+    fn block_limit_skip_is_reported_only_while_a_transfer_still_fits(
+        #[case] block_gas_limit: u64,
+        #[case] block_da_limit: u64,
+        #[case] reported: bool,
+    ) {
+        let (included, skipped) = (pool_transaction(0), pool_transaction(1));
+        let skipped_hash = *skipped.hash();
+        let ctx = pool_payload_context(DENIM_TIMESTAMP - 1);
+        ctx.builder_config.gas_limit_config.set_gas_limit(block_gas_limit);
+        ctx.builder_config.da_config.set_max_block_size(block_da_limit);
+        let provider = funded_provider(&[included.sender()]);
+        let skips = Arc::new(Mutex::new(None));
+        let outcome = Builder::new(|_, _| TestParkableTransactions::new(vec![included, skipped]))
+            .with_block_limit_skips({
+                let skips = Arc::clone(&skips);
+                move |hashes| *skips.lock().unwrap() = Some(hashes)
+            })
+            .build(
+                StateProviderDatabase::new((&provider).into_evm_state_provider()),
+                &provider,
+                Some(state_root_handle()),
+                ctx,
+            )
+            .expect("payload must build");
+
+        assert_eq!(included_tx_count(outcome), 1);
+        let expected = if reported { vec![skipped_hash] } else { Vec::new() };
+        assert_eq!(skips.lock().unwrap().take(), Some(expected));
     }
 
     #[test]
