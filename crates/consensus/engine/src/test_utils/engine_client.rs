@@ -1,6 +1,9 @@
 //! Mock implementations for testing engine client functionality.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+};
 
 use alloy_eips::{BlockId, eip1898::BlockNumberOrTag};
 use alloy_json_rpc::ErrorPayload;
@@ -76,6 +79,8 @@ pub struct MockEngineStorage {
     pub fork_choice_updated_v2_requests: Vec<(ForkchoiceState, bool)>,
     /// Storage for `fork_choice_updated_v3` responses.
     pub fork_choice_updated_v3_response: Option<ForkchoiceUpdated>,
+    /// Optional FIFO queue of `fork_choice_updated_v3` responses consumed before `fork_choice_updated_v3_response`.
+    pub fork_choice_updated_v3_response_queue: VecDeque<ForkchoiceUpdated>,
     /// Storage for `fork_choice_updated_v3` requests and whether they included payload attributes.
     pub fork_choice_updated_v3_requests: Vec<(ForkchoiceState, bool)>,
 
@@ -211,6 +216,15 @@ impl MockEngineClientBuilder {
     /// Sets the `fork_choice_updated_v3` response.
     pub fn with_fork_choice_updated_v3_response(mut self, response: ForkchoiceUpdated) -> Self {
         self.storage.fork_choice_updated_v3_response = Some(response);
+        self
+    }
+
+    /// Appends a sequence of `fork_choice_updated_v3` responses consumed in FIFO order.
+    pub fn with_fork_choice_updated_v3_responses(
+        mut self,
+        responses: impl IntoIterator<Item = ForkchoiceUpdated>,
+    ) -> Self {
+        self.storage.fork_choice_updated_v3_response_queue.extend(responses);
         self
     }
 
@@ -650,6 +664,9 @@ impl BaseEngineApi for MockEngineClient {
             .push((fork_choice_state, payload_attributes.is_some()));
         if let Some(error) = storage.fork_choice_updated_v3_error.clone() {
             return Err(TransportError::ErrorResp(error));
+        }
+        if let Some(queued) = storage.fork_choice_updated_v3_response_queue.pop_front() {
+            return Ok(queued);
         }
         storage.fork_choice_updated_v3_response.clone().ok_or_else(|| {
             TransportError::from(TransportErrorKind::custom_str(
