@@ -62,7 +62,8 @@ pub use predicate_index::{
 
 mod dormancy;
 pub use dormancy::{
-    BuildParks, DORMANCY_CLASSIFICATION_CHUNK, DORMANCY_FENCE_CAPACITY, DormancyBuild,
+    BuildParks, DORMANCY_CLASSIFICATION_CHUNK, DORMANCY_FENCE_CAPACITY, DORMANCY_MERGE_CHUNK,
+    DORMANCY_MERGE_WAIT_LIMIT, DormancyBuild,
 };
 
 mod block_expiry;

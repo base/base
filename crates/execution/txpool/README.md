@@ -220,8 +220,14 @@ inclusion; dormancy only decides what the build sees.
   network upgrade, and RPC and forwarding readers. Pending and queued counts and lane events do
   not change.
 - **Park.** A transaction still parked on a failed predicate when the owning build stops
-  selecting becomes dormant when the build seals, under that predicate, and the sealed block
-  becomes the tip.
+  selecting becomes dormant under that predicate on top of the sealed block. The seal only makes
+  the sealed block the tip and returns; the pool's one merger thread, which needs no async runtime,
+  then merges the parks into the index off the build path, `DORMANCY_MERGE_CHUNK` per hold of the
+  pool's lock. The sealing build owns the index until the merge ends, so a build starting
+  meanwhile waits for it, up to `DORMANCY_MERGE_WAIT_LIMIT` (100 ms), and past that runs without
+  the index, without waiting for the lock. A discard before the merge ends makes the merge stop
+  and discard the index instead, and a merge that panics or that the merger never runs discards it
+  too, ending the build's ownership. A seal with nothing parked ends the build's ownership at once.
 - **Classify on admission.** So that no build pays for a newly admitted transaction the tip cannot
   run, a nonce-free transaction or anchored lane root admitted while the index has a tip queues
   for classification; nothing queues without a tip, and a transaction leaving the pool or becoming
@@ -260,6 +266,8 @@ inclusion; dormancy only decides what the build sees.
 `txpool.validity.dormancy_discards` counts discards of a non-empty index, and
 `txpool.validity.dormancy_classified{snapshot="before"|"after"}` counts classification installs
 made before or after the owning build took its snapshot; only `before` saves that build any work.
+`txpool.validity.dormancy_merge_wait` records how long a build starting waited for the previous
+build's parks to merge.
 The end-to-end check is the native builder's in-build
 `base_builder.validity_predicate_evaluations_total{outcome="not_satisfied"}` rate.
 
