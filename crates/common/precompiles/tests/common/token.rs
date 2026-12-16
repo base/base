@@ -4,24 +4,51 @@ use alloy_primitives::{Address, B256, Bytes, U256};
 use alloy_sol_types::{SolCall, SolError, SolEvent, SolValue};
 use base_common_genesis::BaseUpgrade;
 use base_common_precompiles::{
-    B20_MAX_SUPPLY_CAP, B20PolicyType, B20TokenRole, FakePolicyAccounting, IB20,
-    NoopPrecompileCallObserver, PolicyVersion, TokenAccounting,
+    B20_MAX_SUPPLY_CAP, B20PolicyType, B20TokenRole, FakePolicyAccounting, IB20, TokenAccounting,
 };
-use base_precompile_storage::{BasePrecompileError, HashMapStorageProvider, StorageCtx};
+use base_precompile_storage::{
+    BasePrecompileError, HashMapStorageProvider, PrecompileResult, StorageCtx,
+};
 
-use super::{Logic, TokenInstance, TokenStorage, TokenVersion, TokenVersions};
 use crate::common::{
     ADMIN, ALICE, BOB, CAROL, CHAIN_ID, MEMO, POLICY_ID, POLICY_ID_2, TOKEN, allow0, anvil_owner,
     assert_token_root as assert_root, bless_or_assert_gas, fund, give_role, last_topic0, ok_true,
     seize_receiver_policy, signed_permit, storage_at, u,
 };
 
+/// Operations that need a concrete token holder or a variant-specific ABI router.
+pub trait TokenVariant: Copy {
+    type Storage<'a>: TokenAccounting;
+    fn storage(ctx: StorageCtx<'_>) -> Self::Storage<'_>;
+    fn fresh(upgrade: BaseUpgrade, name: &str, symbol: &str) -> HashMapStorageProvider;
+    fn resolve(self, upgrade: BaseUpgrade) -> Option<Self>;
+    fn route(
+        self,
+        ctx: StorageCtx<'_>,
+        policy: FakePolicyAccounting,
+        calldata: &[u8],
+        privileged: bool,
+    ) -> Result<Bytes, BasePrecompileError>;
+    fn dispatch(
+        self,
+        ctx: StorageCtx<'_>,
+        calldata: &[u8],
+        upgrade: BaseUpgrade,
+    ) -> PrecompileResult;
+    fn dispatch_with_observer(
+        self,
+        ctx: StorageCtx<'_>,
+        calldata: &[u8],
+        upgrade: BaseUpgrade,
+    ) -> PrecompileResult;
+    fn domain_separator(self, ctx: StorageCtx<'_>) -> B256;
+    fn grant_first_admin(self, ctx: StorageCtx<'_>, upgrade: BaseUpgrade);
+}
+
 #[derive(Debug)]
-pub struct Suite<L> {
-    pub logic: L,
+pub struct Suite<V: TokenVariant> {
+    pub variant: V,
     pub upgrade: BaseUpgrade,
-    pub version: TokenVersion,
-    pub policy: PolicyVersion,
     pub name: &'static str,
     pub symbol: &'static str,
     pub roots: Roots,
@@ -62,37 +89,32 @@ pub struct Roots {
     pub update_symbol: B256,
 }
 
-/// Mutates raw token storage through the accounting port (test setup only).
-pub fn seed(storage: &mut HashMapStorageProvider, f: impl FnOnce(&mut TokenStorage<'_>)) {
-    StorageCtx::enter(storage, |ctx| {
-        f(&mut TokenStorage::from_address(TOKEN, ctx));
-    });
-}
-
-/// Reads token state through the accounting port.
-pub fn read<R>(storage: &mut HashMapStorageProvider, f: impl FnOnce(&TokenStorage<'_>) -> R) -> R {
-    StorageCtx::enter(storage, |ctx| f(&TokenStorage::from_address(TOKEN, ctx)))
-}
-
 /// Configures `from` as seizable (not authorized by `SeizeExempt`) and `to` as an authorized
 /// `SeizeReceiver`, using two distinct policy ids so the two scopes are independently exercised.
-pub fn make_seizable(token: &mut TokenStorage<'_>) {
+pub fn make_seizable(token: &mut impl TokenAccounting) {
     token.set_policy_id(B20PolicyType::SeizeExempt.id(), POLICY_ID).unwrap();
     token.set_policy_id(B20PolicyType::SeizeReceiver.id(), POLICY_ID_2).unwrap();
 }
 
-impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
-    /// Builds the token under test over `ctx`, backed by `policy`.
-    pub fn token<'a>(
+impl<V: TokenVariant> Suite<V> {
+    pub fn fresh(&self) -> HashMapStorageProvider {
+        V::fresh(self.upgrade, self.name, self.symbol)
+    }
+
+    /// Mutates raw token storage through the accounting port (test setup only).
+    pub fn seed(&self, storage: &mut HashMapStorageProvider, f: impl FnOnce(&mut V::Storage<'_>)) {
+        StorageCtx::enter(storage, |ctx| {
+            f(&mut V::storage(ctx));
+        });
+    }
+
+    /// Reads token state through the accounting port.
+    pub fn read<R>(
         &self,
-        ctx: StorageCtx<'a>,
-        policy: FakePolicyAccounting,
-    ) -> TokenInstance<TokenStorage<'a>, FakePolicyAccounting> {
-        TokenInstance::with_storage_and_policy(
-            TokenStorage::from_address(TOKEN, ctx),
-            policy,
-            self.policy,
-        )
+        storage: &mut HashMapStorageProvider,
+        f: impl FnOnce(&V::Storage<'_>) -> R,
+    ) -> R {
+        StorageCtx::enter(storage, |ctx| f(&V::storage(ctx)))
     }
 
     /// Drives one op through the resolver-gated unprivileged path.
@@ -105,15 +127,11 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
     ) -> Result<Bytes, BasePrecompileError> {
         storage.set_caller(caller);
         StorageCtx::enter(storage, |ctx| {
-            let version = TokenVersions::from_base_upgrade(self.upgrade)
+            let version = self
+                .variant
+                .resolve(self.upgrade)
                 .expect("the suite's upgrade activates a version");
-            self.token(ctx, policy).route(
-                ctx,
-                &calldata,
-                version,
-                false,
-                NoopPrecompileCallObserver,
-            )
+            version.route(ctx, policy, &calldata, false)
         })
     }
 
@@ -126,27 +144,19 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
         calldata: Vec<u8>,
     ) -> Result<Bytes, BasePrecompileError> {
         storage.set_caller(caller);
-        StorageCtx::enter(storage, |ctx| {
-            self.token(ctx, policy).route(
-                ctx,
-                &calldata,
-                self.version,
-                true,
-                NoopPrecompileCallObserver,
-            )
-        })
+        StorageCtx::enter(storage, |ctx| self.variant.route(ctx, policy, &calldata, true))
     }
 
     /// Runs `calldata` privileged after `setup`, returning `(sload, sstore, keccak256)` counts.
     pub fn gas(
         &self,
-        setup: impl FnOnce(&mut TokenStorage<'_>),
+        setup: impl FnOnce(&mut V::Storage<'_>),
         caller: Address,
         policy: FakePolicyAccounting,
         calldata: Vec<u8>,
     ) -> (u64, u64, u64) {
         let mut s = self.fresh();
-        seed(&mut s, setup);
+        self.seed(&mut s, setup);
         // Pinned so multiplier-scheduling calldata (`effectiveAt` etc.) is never accidentally
         // "in the past" relative to the provider's real wall-clock default timestamp.
         s.set_timestamp(U256::ZERO);
@@ -158,17 +168,14 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
 
     /// The EIP-712 domain separator for the token at [`TOKEN`] on [`CHAIN_ID`].
     pub fn domain_separator(&self, storage: &mut HashMapStorageProvider) -> B256 {
-        StorageCtx::enter(storage, |ctx| {
-            let token = self.token(ctx, FakePolicyAccounting::new());
-            self.logic.domain_separator(&token, CHAIN_ID).unwrap()
-        })
+        StorageCtx::enter(storage, |ctx| self.variant.domain_separator(ctx))
     }
 
     // transfer
 
     pub fn golden_transfer_privileged(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| fund(t, ALICE, u(100)));
+        self.seed(&mut s, |t| fund(t, ALICE, u(100)));
 
         let out = self
             .op_privileged(
@@ -180,7 +187,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
             .unwrap();
 
         assert_eq!(out, ok_true());
-        read(&mut s, |t| {
+        self.read(&mut s, |t| {
             assert_eq!(t.balance_of(ALICE).unwrap(), u(70));
             assert_eq!(t.balance_of(BOB).unwrap(), u(30));
         });
@@ -190,7 +197,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
 
     pub fn golden_transfer_unprivileged_allowed(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| {
+        self.seed(&mut s, |t| {
             fund(t, ALICE, u(100));
             t.set_policy_id(B20PolicyType::TransferSender.id(), POLICY_ID).unwrap();
             t.set_policy_id(B20PolicyType::TransferReceiver.id(), POLICY_ID).unwrap();
@@ -204,7 +211,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
             .unwrap();
 
         assert_eq!(out, ok_true());
-        read(&mut s, |t| {
+        self.read(&mut s, |t| {
             assert_eq!(t.balance_of(ALICE).unwrap(), u(90));
             assert_eq!(t.balance_of(BOB).unwrap(), u(10));
         });
@@ -213,7 +220,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
 
     pub fn golden_transfer_unprivileged_blocked_sender_reverts(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| {
+        self.seed(&mut s, |t| {
             fund(t, ALICE, u(100));
             // Configure a real sender policy that authorizes nobody => sender blocked.
             t.set_policy_id(B20PolicyType::TransferSender.id(), POLICY_ID).unwrap();
@@ -237,7 +244,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
 
     pub fn golden_transfer_reverts_zero_receiver(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| fund(t, ALICE, u(10)));
+        self.seed(&mut s, |t| fund(t, ALICE, u(10)));
         let err = self
             .op_privileged(
                 &mut s,
@@ -254,7 +261,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
 
     pub fn golden_transfer_reverts_insufficient_balance(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| fund(t, ALICE, u(10)));
+        self.seed(&mut s, |t| fund(t, ALICE, u(10)));
         let err = self
             .op_privileged(
                 &mut s,
@@ -275,7 +282,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
 
     pub fn golden_transfer_reverts_when_paused(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| fund(t, ALICE, u(10)));
+        self.seed(&mut s, |t| fund(t, ALICE, u(10)));
         self.op_privileged(
             &mut s,
             ADMIN,
@@ -303,7 +310,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
 
     pub fn golden_transfer_from_finite_allowance_decrements(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| {
+        self.seed(&mut s, |t| {
             fund(t, ALICE, u(100));
             t.set_allowance(ALICE, BOB, u(40)).unwrap();
         });
@@ -317,7 +324,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
             .unwrap();
 
         assert_eq!(out, ok_true());
-        read(&mut s, |t| {
+        self.read(&mut s, |t| {
             assert_eq!(t.allowance(ALICE, BOB).unwrap(), u(10));
             assert_eq!(t.balance_of(BOB).unwrap(), u(30));
         });
@@ -326,7 +333,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
 
     pub fn golden_transfer_from_infinite_allowance_not_decremented(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| {
+        self.seed(&mut s, |t| {
             fund(t, ALICE, u(100));
             t.set_allowance(ALICE, BOB, U256::MAX).unwrap();
         });
@@ -340,13 +347,13 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
             .unwrap();
 
         assert_eq!(out, ok_true());
-        read(&mut s, |t| assert_eq!(t.allowance(ALICE, BOB).unwrap(), U256::MAX));
+        self.read(&mut s, |t| assert_eq!(t.allowance(ALICE, BOB).unwrap(), U256::MAX));
         assert_root("transfer_from_infinite", s, self.roots.transfer_from_infinite);
     }
 
     pub fn golden_transfer_from_reverts_insufficient_allowance(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| {
+        self.seed(&mut s, |t| {
             fund(t, ALICE, u(100));
             t.set_allowance(ALICE, BOB, u(5)).unwrap();
         });
@@ -370,11 +377,11 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
 
     pub fn golden_transfer_from_unprivileged_enforces_executor_policy(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| {
+        self.seed(&mut s, |t| {
             fund(t, ALICE, u(100));
             t.set_allowance(ALICE, BOB, u(40)).unwrap();
         });
-        seed(&mut s, |t| {
+        self.seed(&mut s, |t| {
             t.set_policy_id(B20PolicyType::TransferExecutor.id(), POLICY_ID).unwrap();
         });
         // BOB (executor, != from) is not authorized under the executor policy => forbidden.
@@ -409,7 +416,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
             .unwrap();
 
         assert_eq!(out, ok_true());
-        read(&mut s, |t| assert_eq!(t.allowance(ALICE, BOB).unwrap(), u(50)));
+        self.read(&mut s, |t| assert_eq!(t.allowance(ALICE, BOB).unwrap(), u(50)));
         assert_eq!(last_topic0(&s), IB20::Approval::SIGNATURE_HASH);
         assert_root("approve", s, self.roots.approve);
     }
@@ -446,7 +453,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
             .unwrap();
 
         assert!(out.is_empty());
-        read(&mut s, |t| {
+        self.read(&mut s, |t| {
             assert_eq!(t.balance_of(BOB).unwrap(), u(100));
             assert_eq!(t.total_supply().unwrap(), u(100));
         });
@@ -471,7 +478,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
         );
 
         // With MINT_ROLE + authorized receiver => succeeds.
-        seed(&mut s, |t| give_role(t, B20TokenRole::Mint.id(), ALICE));
+        self.seed(&mut s, |t| give_role(t, B20TokenRole::Mint.id(), ALICE));
         let mut policy = FakePolicyAccounting::new();
         policy.allow(0, BOB);
         let out = self
@@ -479,13 +486,13 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
             .unwrap();
 
         assert!(out.is_empty());
-        read(&mut s, |t| assert_eq!(t.balance_of(BOB).unwrap(), u(75)));
+        self.read(&mut s, |t| assert_eq!(t.balance_of(BOB).unwrap(), u(75)));
         assert_root("mint_unprivileged", s, self.roots.mint_unpriv);
     }
 
     pub fn golden_mint_reverts_over_supply_cap(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| t.set_supply_cap(u(50)).unwrap());
+        self.seed(&mut s, |t| t.set_supply_cap(u(50)).unwrap());
         let mut policy = FakePolicyAccounting::new();
         policy.allow(0, BOB);
         let err = self
@@ -506,7 +513,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
 
     pub fn golden_burn_requires_role_then_reduces_supply(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| fund(t, ALICE, u(100)));
+        self.seed(&mut s, |t| fund(t, ALICE, u(100)));
 
         let err = self
             .op(
@@ -524,7 +531,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
             })
         );
 
-        seed(&mut s, |t| give_role(t, B20TokenRole::Burn.id(), ALICE));
+        self.seed(&mut s, |t| give_role(t, B20TokenRole::Burn.id(), ALICE));
         let out = self
             .op(
                 &mut s,
@@ -535,7 +542,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
             .unwrap();
 
         assert!(out.is_empty());
-        read(&mut s, |t| {
+        self.read(&mut s, |t| {
             assert_eq!(t.balance_of(ALICE).unwrap(), u(60));
             assert_eq!(t.total_supply().unwrap(), u(60));
         });
@@ -545,7 +552,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
 
     pub fn golden_burn_blocked_destroys_from_blocked_account(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| {
+        self.seed(&mut s, |t| {
             fund(t, ALICE, u(100));
             // Configure a real transfer-sender policy that does not authorize ALICE => blocked.
             t.set_policy_id(B20PolicyType::TransferSender.id(), POLICY_ID).unwrap();
@@ -561,14 +568,14 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
             .unwrap();
 
         assert!(out.is_empty());
-        read(&mut s, |t| assert_eq!(t.balance_of(ALICE).unwrap(), u(60)));
+        self.read(&mut s, |t| assert_eq!(t.balance_of(ALICE).unwrap(), u(60)));
         assert_eq!(last_topic0(&s), IB20::BurnedBlocked::SIGNATURE_HASH);
         assert_root("burn_blocked", s, self.roots.burn_blocked);
     }
 
     pub fn golden_burn_blocked_reverts_when_not_blocked(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| {
+        self.seed(&mut s, |t| {
             fund(t, ALICE, u(100));
             t.set_policy_id(B20PolicyType::TransferSender.id(), POLICY_ID).unwrap();
         });
@@ -672,14 +679,14 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
             .unwrap();
 
         assert!(out.is_empty());
-        read(&mut s, |t| assert_eq!(t.supply_cap().unwrap(), u(1_000)));
+        self.read(&mut s, |t| assert_eq!(t.supply_cap().unwrap(), u(1_000)));
         assert_eq!(last_topic0(&s), IB20::SupplyCapUpdated::SIGNATURE_HASH);
         assert_root("update_supply_cap", s, self.roots.update_supply_cap);
     }
 
     pub fn golden_update_supply_cap_reverts_below_supply(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| fund(t, ALICE, u(500)));
+        self.seed(&mut s, |t| fund(t, ALICE, u(500)));
         let err = self
             .op_privileged(
                 &mut s,
@@ -709,7 +716,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
             .unwrap();
 
         assert!(out.is_empty());
-        read(&mut s, |t| assert_eq!(t.name().unwrap(), "New Name"));
+        self.read(&mut s, |t| assert_eq!(t.name().unwrap(), "New Name"));
         let events = s.get_events(TOKEN);
         assert_eq!(events[events.len() - 2].topics()[0], IB20::NameUpdated::SIGNATURE_HASH);
         assert_eq!(events[events.len() - 1].topics()[0], IB20::EIP712DomainChanged::SIGNATURE_HASH);
@@ -728,7 +735,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
             .unwrap();
 
         assert!(out.is_empty());
-        read(&mut s, |t| assert_eq!(t.symbol().unwrap(), "USDX"));
+        self.read(&mut s, |t| assert_eq!(t.symbol().unwrap(), "USDX"));
         assert_eq!(last_topic0(&s), IB20::SymbolUpdated::SIGNATURE_HASH);
         assert_root("update_symbol", s, self.roots.update_symbol);
     }
@@ -745,7 +752,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
             .unwrap();
 
         assert!(out.is_empty());
-        read(&mut s, |t| assert_eq!(t.contract_uri().unwrap(), "ipfs://x"));
+        self.read(&mut s, |t| assert_eq!(t.contract_uri().unwrap(), "ipfs://x"));
         assert_eq!(last_topic0(&s), IB20::ContractURIUpdated::SIGNATURE_HASH);
         assert_root("update_contract_uri", s, self.roots.update_contract_uri);
     }
@@ -764,14 +771,14 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
             .unwrap();
 
         assert!(out.is_empty());
-        read(&mut s, |t| assert!(t.has_role(B20TokenRole::Mint.id(), ALICE).unwrap()));
+        self.read(&mut s, |t| assert!(t.has_role(B20TokenRole::Mint.id(), ALICE).unwrap()));
         assert_eq!(last_topic0(&s), IB20::RoleGranted::SIGNATURE_HASH);
         assert_root("grant_role", s, self.roots.grant_role);
     }
 
     pub fn golden_revoke_role(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| give_role(t, B20TokenRole::Mint.id(), ALICE));
+        self.seed(&mut s, |t| give_role(t, B20TokenRole::Mint.id(), ALICE));
         let out = self
             .op_privileged(
                 &mut s,
@@ -782,14 +789,14 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
             .unwrap();
 
         assert!(out.is_empty());
-        read(&mut s, |t| assert!(!t.has_role(B20TokenRole::Mint.id(), ALICE).unwrap()));
+        self.read(&mut s, |t| assert!(!t.has_role(B20TokenRole::Mint.id(), ALICE).unwrap()));
         assert_eq!(last_topic0(&s), IB20::RoleRevoked::SIGNATURE_HASH);
         assert_root("revoke_role", s, self.roots.revoke_role);
     }
 
     pub fn golden_revoke_last_admin_rejected(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| give_role(t, B20TokenRole::DefaultAdmin.id(), ADMIN));
+        self.seed(&mut s, |t| give_role(t, B20TokenRole::DefaultAdmin.id(), ADMIN));
         let err = self
             .op_privileged(
                 &mut s,
@@ -804,7 +811,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
 
     pub fn golden_renounce_role(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| give_role(t, B20TokenRole::Mint.id(), ALICE));
+        self.seed(&mut s, |t| give_role(t, B20TokenRole::Mint.id(), ALICE));
         let out = self
             .op(
                 &mut s,
@@ -816,14 +823,14 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
             .unwrap();
 
         assert!(out.is_empty());
-        read(&mut s, |t| assert!(!t.has_role(B20TokenRole::Mint.id(), ALICE).unwrap()));
+        self.read(&mut s, |t| assert!(!t.has_role(B20TokenRole::Mint.id(), ALICE).unwrap()));
         assert_eq!(last_topic0(&s), IB20::RoleRevoked::SIGNATURE_HASH);
         assert_root("renounce_role", s, self.roots.renounce_role);
     }
 
     pub fn golden_renounce_role_bad_confirmation(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| give_role(t, B20TokenRole::Mint.id(), ALICE));
+        self.seed(&mut s, |t| give_role(t, B20TokenRole::Mint.id(), ALICE));
         let err = self
             .op(
                 &mut s,
@@ -838,7 +845,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
 
     pub fn golden_renounce_last_admin(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| give_role(t, B20TokenRole::DefaultAdmin.id(), ADMIN));
+        self.seed(&mut s, |t| give_role(t, B20TokenRole::DefaultAdmin.id(), ADMIN));
         let out = self
             .op(
                 &mut s,
@@ -849,7 +856,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
             .unwrap();
 
         assert!(out.is_empty());
-        read(&mut s, |t| {
+        self.read(&mut s, |t| {
             assert!(!t.has_role(B20TokenRole::DefaultAdmin.id(), ADMIN).unwrap());
             assert_eq!(t.role_member_count(B20TokenRole::DefaultAdmin.id()).unwrap(), U256::ZERO);
         });
@@ -859,7 +866,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
 
     pub fn golden_renounce_last_admin_reverts_when_not_sole(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| {
+        self.seed(&mut s, |t| {
             give_role(t, B20TokenRole::DefaultAdmin.id(), ADMIN);
             give_role(t, B20TokenRole::DefaultAdmin.id(), BOB);
         });
@@ -890,7 +897,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
             .unwrap();
 
         assert!(out.is_empty());
-        read(&mut s, |t| {
+        self.read(&mut s, |t| {
             assert_eq!(t.role_admin(B20TokenRole::Mint.id()).unwrap(), B20TokenRole::Metadata.id())
         });
         assert_eq!(last_topic0(&s), IB20::RoleAdminChanged::SIGNATURE_HASH);
@@ -917,7 +924,9 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
             .unwrap();
 
         assert!(out.is_empty());
-        read(&mut s, |t| assert_eq!(t.policy_id(B20PolicyType::TransferSender.id()).unwrap(), 7));
+        self.read(&mut s, |t| {
+            assert_eq!(t.policy_id(B20PolicyType::TransferSender.id()).unwrap(), 7)
+        });
         assert_eq!(last_topic0(&s), IB20::PolicyUpdated::SIGNATURE_HASH);
         assert_root("update_policy", s, self.roots.update_policy);
     }
@@ -950,7 +959,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
         let out = self.op(&mut s, owner, FakePolicyAccounting::new(), call.abi_encode()).unwrap();
 
         assert!(out.is_empty());
-        read(&mut s, |t| {
+        self.read(&mut s, |t| {
             assert_eq!(t.allowance(owner, BOB).unwrap(), u(500));
             assert_eq!(t.nonce(owner).unwrap(), U256::ONE);
         });
@@ -1095,12 +1104,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
         let calldata = IB20::balanceOfCall { account: ALICE }.abi_encode();
         s.set_call_value(U256::ONE);
         let out = StorageCtx::enter(&mut s, |ctx| {
-            self.token(ctx, FakePolicyAccounting::new()).dispatch_with_observer(
-                ctx,
-                &calldata,
-                self.upgrade,
-                NoopPrecompileCallObserver,
-            )
+            self.variant.dispatch_with_observer(ctx, &calldata, self.upgrade)
         })
         .expect("dispatch must not fatally error");
         assert!(out.is_revert());
@@ -1112,12 +1116,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
         let mut s = storage_at(self.upgrade);
         let calldata = IB20::balanceOfCall { account: ALICE }.abi_encode();
         let out = StorageCtx::enter(&mut s, |ctx| {
-            self.token(ctx, FakePolicyAccounting::new()).dispatch_with_observer(
-                ctx,
-                &calldata,
-                self.upgrade,
-                NoopPrecompileCallObserver,
-            )
+            self.variant.dispatch_with_observer(ctx, &calldata, self.upgrade)
         })
         .expect("dispatch must not fatally error");
         assert!(out.is_revert());
@@ -1131,10 +1130,9 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
         let mut s = storage_at(self.upgrade);
         s.set_caller(ALICE);
         let calldata = IB20::balanceOfCall { account: ALICE }.abi_encode();
-        let out = StorageCtx::enter(&mut s, |ctx| {
-            self.token(ctx, FakePolicyAccounting::new()).dispatch(ctx, &calldata, self.upgrade)
-        })
-        .expect("dispatch must not fatally error");
+        let out =
+            StorageCtx::enter(&mut s, |ctx| self.variant.dispatch(ctx, &calldata, self.upgrade))
+                .expect("dispatch must not fatally error");
         assert!(out.is_revert());
     }
 
@@ -1220,7 +1218,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
 
     pub fn golden_burn_reverts_insufficient_balance(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| {
+        self.seed(&mut s, |t| {
             fund(t, ALICE, u(10));
             give_role(t, B20TokenRole::Burn.id(), ALICE);
         });
@@ -1244,7 +1242,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
 
     pub fn golden_burn_blocked_unprivileged_requires_role(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| fund(t, ALICE, u(100)));
+        self.seed(&mut s, |t| fund(t, ALICE, u(100)));
         let err = self
             .op(
                 &mut s,
@@ -1370,7 +1368,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
     pub fn golden_grant_role_unprivileged_non_admin_caller_reverts(&self) {
         // An admin exists, but ALICE is not the role's admin → the role check reverts.
         let mut s = self.fresh();
-        seed(&mut s, |t| give_role(t, B20TokenRole::DefaultAdmin.id(), ADMIN));
+        self.seed(&mut s, |t| give_role(t, B20TokenRole::DefaultAdmin.id(), ADMIN));
         let err = self
             .op(
                 &mut s,
@@ -1390,7 +1388,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
 
     pub fn golden_revoke_role_unprivileged_non_admin_caller_reverts(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| give_role(t, B20TokenRole::DefaultAdmin.id(), ADMIN));
+        self.seed(&mut s, |t| give_role(t, B20TokenRole::DefaultAdmin.id(), ADMIN));
         let err = self
             .op(
                 &mut s,
@@ -1410,7 +1408,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
 
     pub fn golden_set_role_admin_unprivileged_non_admin_caller_reverts(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| give_role(t, B20TokenRole::DefaultAdmin.id(), ADMIN));
+        self.seed(&mut s, |t| give_role(t, B20TokenRole::DefaultAdmin.id(), ADMIN));
         let err = self
             .op(
                 &mut s,
@@ -1434,7 +1432,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
 
     pub fn golden_renounce_role_reverts_last_admin(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| give_role(t, B20TokenRole::DefaultAdmin.id(), ADMIN));
+        self.seed(&mut s, |t| give_role(t, B20TokenRole::DefaultAdmin.id(), ADMIN));
         let err = self
             .op(
                 &mut s,
@@ -1452,7 +1450,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
 
     pub fn golden_grant_default_admin_bumps_member_count(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| give_role(t, B20TokenRole::DefaultAdmin.id(), ADMIN));
+        self.seed(&mut s, |t| give_role(t, B20TokenRole::DefaultAdmin.id(), ADMIN));
         let out = self
             .op_privileged(
                 &mut s,
@@ -1464,7 +1462,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
             .unwrap();
 
         assert!(out.is_empty());
-        read(&mut s, |t| {
+        self.read(&mut s, |t| {
             assert!(t.has_role(B20TokenRole::DefaultAdmin.id(), ALICE).unwrap());
             assert_eq!(t.role_member_count(B20TokenRole::DefaultAdmin.id()).unwrap(), u(2));
         });
@@ -1474,7 +1472,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
 
     pub fn golden_grant_role_idempotent_when_already_held(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| {
+        self.seed(&mut s, |t| {
             give_role(t, B20TokenRole::DefaultAdmin.id(), ADMIN);
             give_role(t, B20TokenRole::Mint.id(), ALICE);
         });
@@ -1490,7 +1488,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
 
         assert!(out.is_empty());
         // ALICE still holds MINT_ROLE; the grant emitted nothing (early return).
-        read(&mut s, |t| assert!(t.has_role(B20TokenRole::Mint.id(), ALICE).unwrap()));
+        self.read(&mut s, |t| assert!(t.has_role(B20TokenRole::Mint.id(), ALICE).unwrap()));
         assert_root("grant_idempotent", s, self.roots.grant_idempotent);
     }
 
@@ -1507,7 +1505,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
             .unwrap();
 
         assert!(out.is_empty());
-        read(&mut s, |t| assert!(!t.has_role(B20TokenRole::Mint.id(), ALICE).unwrap()));
+        self.read(&mut s, |t| assert!(!t.has_role(B20TokenRole::Mint.id(), ALICE).unwrap()));
         assert_root("revoke_noop", s, self.roots.fresh);
     }
 
@@ -1690,7 +1688,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
 
     pub fn golden_transfer_with_memo_emits_transfer_then_memo(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| fund(t, ALICE, u(100)));
+        self.seed(&mut s, |t| fund(t, ALICE, u(100)));
         let out = self
             .op_privileged(
                 &mut s,
@@ -1709,7 +1707,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
 
     pub fn golden_transfer_from_with_memo(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| {
+        self.seed(&mut s, |t| {
             fund(t, ALICE, u(100));
             t.set_allowance(ALICE, BOB, u(40)).unwrap();
         });
@@ -1757,7 +1755,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
 
     pub fn golden_burn_with_memo(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| {
+        self.seed(&mut s, |t| {
             fund(t, ALICE, u(100));
             give_role(t, B20TokenRole::Burn.id(), ALICE);
         });
@@ -1880,13 +1878,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
         s.set_caller(owner);
         s.set_timestamp(U256::ZERO);
         StorageCtx::enter(&mut s, |ctx| {
-            self.token(ctx, FakePolicyAccounting::new()).route(
-                ctx,
-                &calldata,
-                self.version,
-                true,
-                NoopPrecompileCallObserver,
-            )
+            self.variant.route(ctx, FakePolicyAccounting::new(), &calldata, true)
         })
         .expect("permit must succeed");
         assert_eq!(s.gas_deducted(), 0, "V1 permit must not charge any recovery gas (unmetered)");
@@ -1939,12 +1931,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
         let mut s = self.fresh();
         let calldata = IB20::balanceOfCall { account: ALICE }.abi_encode();
         let out = StorageCtx::enter(&mut s, |ctx| {
-            self.token(ctx, FakePolicyAccounting::new()).dispatch_with_observer(
-                ctx,
-                &calldata,
-                BaseUpgrade::Azul,
-                NoopPrecompileCallObserver,
-            )
+            self.variant.dispatch_with_observer(ctx, &calldata, BaseUpgrade::Azul)
         })
         .expect("dispatch must not fatally error");
         assert!(out.is_revert());
@@ -1956,12 +1943,9 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
         let mut s = self.fresh();
         s.set_caller(TOKEN);
         StorageCtx::enter(&mut s, |ctx| {
-            let mut token = self.token(ctx, FakePolicyAccounting::new());
-            token
-                .grant_role_unchecked(B20TokenRole::DefaultAdmin.id(), ADMIN, TOKEN, self.upgrade)
-                .unwrap();
+            self.variant.grant_first_admin(ctx, self.upgrade);
         });
-        read(&mut s, |t| {
+        self.read(&mut s, |t| {
             assert!(t.has_role(B20TokenRole::DefaultAdmin.id(), ADMIN).unwrap());
             assert_eq!(t.role_member_count(B20TokenRole::DefaultAdmin.id()).unwrap(), U256::ONE);
         });
@@ -1975,10 +1959,9 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
         let mut s = self.fresh();
         let calldata = IB20::balanceOfCall { account: ALICE }.abi_encode();
         let err = StorageCtx::enter(&mut s, |ctx| {
-            let mut token = self.token(ctx, FakePolicyAccounting::new());
-            TokenVersions::from_base_upgrade(BaseUpgrade::Azul).map_or_else(
+            self.variant.resolve(BaseUpgrade::Azul).map_or_else(
                 || Err(BasePrecompileError::Revert(Bytes::new())),
-                |version| token.route(ctx, &calldata, version, false, NoopPrecompileCallObserver),
+                |version| version.route(ctx, FakePolicyAccounting::new(), &calldata, false),
             )
         })
         .unwrap_err();
@@ -1992,13 +1975,13 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
     /// (Cantina #13 / BOP-600). Privileged success-path `self.gas()` cannot catch that.
     pub fn gas_unprivileged_revert(
         &self,
-        setup: impl FnOnce(&mut TokenStorage<'_>),
+        setup: impl FnOnce(&mut V::Storage<'_>),
         caller: Address,
         policy: FakePolicyAccounting,
         calldata: Vec<u8>,
     ) -> (u64, u64, u64) {
         let mut s = self.fresh();
-        seed(&mut s, setup);
+        self.seed(&mut s, setup);
         s.set_timestamp(U256::ZERO);
         s.reset_counters();
         let err = self
@@ -2011,9 +1994,42 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
         (s.counter_sload(), s.counter_sstore(), s.counter_keccak256())
     }
 
+    pub fn golden_seize_moves_balance_emits_transfer_memo_seized(&self, expected_root: B256) {
+        let mut s = self.fresh();
+        self.seed(&mut s, |t| {
+            fund(t, ALICE, u(100));
+            give_role(t, B20TokenRole::Seize.id(), ADMIN);
+            make_seizable(t);
+        });
+        let out = self
+            .op(
+                &mut s,
+                ADMIN,
+                seize_receiver_policy(BOB),
+                IB20::seizeWithMemoCall { from: ALICE, to: BOB, amount: u(40), memo: MEMO }
+                    .abi_encode(),
+            )
+            .unwrap();
+
+        assert!(out.is_empty(), "seizeWithMemo is a void admin op (no bool return)");
+        self.read(&mut s, |t| {
+            assert_eq!(t.balance_of(ALICE).unwrap(), u(60));
+            assert_eq!(t.balance_of(BOB).unwrap(), u(40));
+            assert_eq!(t.total_supply().unwrap(), u(100), "seize is a transfer, not a burn");
+        });
+        let events = s.get_events(TOKEN);
+        assert_eq!(events[events.len() - 3].topics()[0], IB20::Transfer::SIGNATURE_HASH);
+        assert_eq!(events[events.len() - 2].topics()[0], IB20::Memo::SIGNATURE_HASH);
+        assert_eq!(
+            events[events.len() - 1],
+            IB20::Seized { caller: ADMIN, from: ALICE, to: BOB, amount: u(40) }.encode_log_data()
+        );
+        assert_root("seize", s, expected_root);
+    }
+
     pub fn golden_seize_reverts_missing_role(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| {
+        self.seed(&mut s, |t| {
             fund(t, ALICE, u(100));
             make_seizable(t);
         });
@@ -2037,7 +2053,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
 
     pub fn golden_seize_reverts_zero_receiver(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| {
+        self.seed(&mut s, |t| {
             fund(t, ALICE, u(100));
             give_role(t, B20TokenRole::Seize.id(), ADMIN);
             make_seizable(t);
@@ -2064,7 +2080,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
 
     pub fn golden_seize_reverts_account_not_seizable(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| {
+        self.seed(&mut s, |t| {
             fund(t, ALICE, u(100));
             give_role(t, B20TokenRole::Seize.id(), ADMIN);
             // ALICE authorized under SeizeExempt => not seizable.
@@ -2086,7 +2102,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
 
     pub fn golden_seize_reverts_insufficient_balance(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| {
+        self.seed(&mut s, |t| {
             fund(t, ALICE, u(10));
             give_role(t, B20TokenRole::Seize.id(), ADMIN);
             make_seizable(t);
@@ -2112,7 +2128,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
 
     pub fn golden_seize_reverts_when_paused(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| {
+        self.seed(&mut s, |t| {
             fund(t, ALICE, u(100));
             give_role(t, B20TokenRole::Seize.id(), ADMIN);
             make_seizable(t);
@@ -2143,7 +2159,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
 
     pub fn golden_seize_enforces_receiver_policy(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| {
+        self.seed(&mut s, |t| {
             fund(t, ALICE, u(100));
             give_role(t, B20TokenRole::Seize.id(), ADMIN);
             make_seizable(t);
@@ -2171,7 +2187,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
         // seize_with_memo never accepts a `privileged` bypass: factory-privileged dispatch still
         // enforces both the role and the seizability guard.
         let mut s = self.fresh();
-        seed(&mut s, |t| fund(t, ALICE, u(100)));
+        self.seed(&mut s, |t| fund(t, ALICE, u(100)));
         let err = self
             .op_privileged(
                 &mut s,
@@ -2258,7 +2274,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
 
     pub fn golden_transfer_unprivileged_enforces_executor_policy(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| {
+        self.seed(&mut s, |t| {
             fund(t, ALICE, u(100));
             t.set_policy_id(B20PolicyType::TransferExecutor.id(), POLICY_ID).unwrap();
         });
@@ -2281,7 +2297,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
 
     pub fn golden_transfer_reverts_token_receiver(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| fund(t, ALICE, u(10)));
+        self.seed(&mut s, |t| fund(t, ALICE, u(10)));
         let err = self
             .op_privileged(
                 &mut s,
@@ -2291,12 +2307,12 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
             )
             .unwrap_err();
         assert_eq!(err, BasePrecompileError::revert(IB20::InvalidReceiver { receiver: TOKEN }));
-        read(&mut s, |t| assert_eq!(t.balance_of(ALICE).unwrap(), u(10)));
+        self.read(&mut s, |t| assert_eq!(t.balance_of(ALICE).unwrap(), u(10)));
     }
 
     pub fn golden_transfer_with_memo_unprivileged_enforces_executor_policy(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| {
+        self.seed(&mut s, |t| {
             fund(t, ALICE, u(100));
             t.set_policy_id(B20PolicyType::TransferExecutor.id(), POLICY_ID).unwrap();
         });
@@ -2319,7 +2335,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
 
     pub fn golden_transfer_from_self_unprivileged_enforces_executor_policy(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| {
+        self.seed(&mut s, |t| {
             fund(t, ALICE, u(100));
             t.set_allowance(ALICE, ALICE, u(10)).unwrap();
             t.set_policy_id(B20PolicyType::TransferExecutor.id(), POLICY_ID).unwrap();
@@ -2343,7 +2359,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
 
     pub fn golden_transfer_from_with_memo_self_unprivileged_enforces_executor_policy(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| {
+        self.seed(&mut s, |t| {
             fund(t, ALICE, u(100));
             t.set_allowance(ALICE, ALICE, u(10)).unwrap();
             t.set_policy_id(B20PolicyType::TransferExecutor.id(), POLICY_ID).unwrap();
@@ -2395,7 +2411,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
 
     pub fn golden_seize_reverts_token_receiver_before_sender_validation(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| give_role(t, B20TokenRole::Seize.id(), ADMIN));
+        self.seed(&mut s, |t| give_role(t, B20TokenRole::Seize.id(), ADMIN));
         let err = self
             .op(
                 &mut s,
@@ -2415,7 +2431,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
 
     pub fn golden_seize_recovers_a_balance_from_token_source(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| {
+        self.seed(&mut s, |t| {
             fund(t, TOKEN, u(10));
             give_role(t, B20TokenRole::Seize.id(), ADMIN);
             make_seizable(t);
@@ -2428,7 +2444,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
                 .abi_encode(),
         )
         .unwrap();
-        read(&mut s, |t| {
+        self.read(&mut s, |t| {
             assert_eq!(t.balance_of(TOKEN).unwrap(), U256::ZERO);
             assert_eq!(t.balance_of(BOB).unwrap(), u(10));
         });

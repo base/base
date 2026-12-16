@@ -577,16 +577,3 @@ impl<S: PolicyAccounting> PolicyRegistryLogic<S> for PolicyRegistryV2 {
         storage.read_children(policy_id)
     }
 }
-
-#[cfg(test)]
-mod tests {
-
-    use super::super::test_helpers::{self, Cases};
-    use crate::PolicyRegistryV2 as Registry;
-
-    const LOGIC: Registry = Registry;
-    const SUITE: Cases<Registry> = Cases { logic: LOGIC };
-
-    test_helpers::policy_tests!(SUITE);
-    test_helpers::policy_v2_plus_tests!(SUITE);
-}

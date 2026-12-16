@@ -1067,43 +1067,22 @@ impl<S: AssetAccounting, A: PolicyAccounting> Asset<S, A> for AssetV3 {
 
 #[cfg(test)]
 mod tests {
-    use alloc::{
-        string::{String, ToString},
-        vec,
-    };
+    use alloc::vec;
 
-    use alloy_primitives::{Address, U256, keccak256};
+    use alloy_primitives::{Address, U256};
     use base_precompile_storage::BasePrecompileError;
 
-    use super::super::test_helpers::{self, TOKEN, token};
+    use super::super::tests::{TOKEN, token};
     use crate::{
-        Asset, AssetV3, B20AssetStorage, B20TokenRole, IB20, Token, TokenAccounting,
-        common::token_test_helpers::{
-            self, ADMIN, ALICE, BOB, Cases, MEMO, fund, grant, make_seizable,
+        Asset, AssetV3, B20PolicyType, B20TokenRole, IB20, Token, TokenAccounting,
+        common::test_utils::fixtures::{
+            ADMIN, ALICE, BOB, MEMO, check_domain, fund, grant, make_seizable, other_b20_address,
         },
     };
 
-    const LOGIC: AssetV3 = AssetV3;
-    const SUITE: Cases<AssetV3, test_helpers::Tok> =
-        Cases { logic: LOGIC, token: test_helpers::token, address: test_helpers::TOKEN };
-
-    token_test_helpers::token_tests!(SUITE);
-    test_helpers::asset_tests!(SUITE);
-    test_helpers::asset_v2_plus_tests!(SUITE);
-    token_test_helpers::token_v2_plus_tests!(SUITE);
-    token_test_helpers::token_v3_tests!(SUITE);
-    token_test_helpers::seize_receiver_tests!(SUITE);
-
     #[test]
     fn domain_typehash_matches_eip712_domain_type() {
-        token_test_helpers::check_domain(super::DOMAIN_TYPEHASH, super::VERSION);
-    }
-
-    // --- role identifiers ---
-
-    #[test]
-    fn operator_role_matches_solidity_hash() {
-        assert_eq!(AssetV3::OPERATOR_ROLE, keccak256("OPERATOR_ROLE"));
+        check_domain(super::DOMAIN_TYPEHASH, super::VERSION);
     }
 
     #[test]
@@ -1111,7 +1090,7 @@ mod tests {
         let mut tok = token();
         fund(&mut tok, ALICE, U256::from(10u64));
 
-        let err = LOGIC
+        let err = AssetV3
             .transfer_from(&mut tok, BOB, ALICE, Address::ZERO, U256::from(1u64), true)
             .unwrap_err();
 
@@ -1122,15 +1101,10 @@ mod tests {
     }
 
     #[test]
-    fn mint_unprivileged_requires_mint_role() {
-        SUITE.mint_unprivileged_requires_mint_role();
-    }
-
-    #[test]
     fn mint_reverts_on_zero_receiver() {
         let mut tok = token();
 
-        let err = LOGIC.mint(&mut tok, ADMIN, Address::ZERO, U256::from(1u64), true).unwrap_err();
+        let err = AssetV3.mint(&mut tok, ADMIN, Address::ZERO, U256::from(1u64), true).unwrap_err();
 
         assert_eq!(
             err,
@@ -1146,7 +1120,7 @@ mod tests {
         make_seizable(&mut tok);
         grant(&mut tok, B20TokenRole::Seize.id(), ADMIN);
 
-        let err = LOGIC
+        let err = AssetV3
             .seize_with_memo(&mut tok, ADMIN, ALICE, TOKEN, U256::from(1u64), MEMO)
             .unwrap_err();
 
@@ -1155,40 +1129,11 @@ mod tests {
     }
 
     #[test]
-    fn update_multiplier_requires_operator_role() {
-        let mut tok = token();
-        let err =
-            LOGIC.update_multiplier(&mut tok, ALICE, B20AssetStorage::WAD, false).unwrap_err();
-        assert_eq!(
-            err,
-            BasePrecompileError::revert(IB20::AccessControlUnauthorizedAccount {
-                account: ALICE,
-                neededRole: AssetV3::OPERATOR_ROLE,
-            })
-        );
-    }
-
-    #[test]
-    fn batch_mint_requires_mint_role() {
-        let mut tok = token();
-        let err = LOGIC
-            .batch_mint(&mut tok, ALICE, vec![BOB], vec![U256::from(1u64)], false)
-            .unwrap_err();
-        assert_eq!(
-            err,
-            BasePrecompileError::revert(IB20::AccessControlUnauthorizedAccount {
-                account: ALICE,
-                neededRole: B20TokenRole::Mint.id(),
-            })
-        );
-    }
-
-    #[test]
     fn batch_mint_reverts_on_the_token_recipient() {
         let mut tok = token();
         grant(&mut tok, B20TokenRole::Mint.id(), ALICE);
 
-        let err = LOGIC
+        let err = AssetV3
             .batch_mint(
                 &mut tok,
                 ALICE,
@@ -1206,7 +1151,7 @@ mod tests {
         let mut tok = token();
         grant(&mut tok, B20TokenRole::Mint.id(), ALICE);
 
-        let err = LOGIC
+        let err = AssetV3
             .batch_mint(
                 &mut tok,
                 ALICE,
@@ -1223,42 +1168,122 @@ mod tests {
     }
 
     #[test]
-    fn update_extra_metadata_requires_metadata_role() {
+    fn transfer_reverts_on_token_receiver() {
         let mut tok = token();
-        let err = LOGIC
-            .update_extra_metadata(&mut tok, ALICE, "k".to_string(), "v".to_string(), false)
-            .unwrap_err();
+        fund(&mut tok, ALICE, U256::from(10u64));
+
+        let err = AssetV3.transfer(&mut tok, ALICE, TOKEN, U256::from(1u64), true).unwrap_err();
+
+        assert_eq!(err, BasePrecompileError::revert(IB20::InvalidReceiver { receiver: TOKEN }));
+        assert_eq!(tok.accounting().balance_of(ALICE).unwrap(), U256::from(10u64));
+    }
+
+    #[test]
+    fn transfer_allows_another_b20_receiver() {
+        let mut tok = token();
+        let receiver = other_b20_address();
+        fund(&mut tok, ALICE, U256::from(10u64));
+
+        AssetV3.transfer(&mut tok, ALICE, receiver, U256::from(1u64), true).unwrap();
+
+        assert_eq!(tok.accounting().balance_of(receiver).unwrap(), U256::ONE);
+    }
+
+    // Executor, then sender, then receiver. Each call allows the account the previous gate
+    // checks, so the next PolicyForbids names the next gate.
+    #[test]
+    fn transfer_policy_order_executor_then_sender_then_receiver() {
+        let mut tok = token();
+        fund(&mut tok, ALICE, U256::from(100));
+
+        // Counters 0 and 1 are reserved for ALWAYS_ALLOW / ALWAYS_BLOCK sentinels.
+        const EXECUTOR_POLICY: u64 = (1u64 << 56) | 3;
+        const SENDER_POLICY: u64 = (1u64 << 56) | 4;
+        const RECEIVER_POLICY: u64 = (1u64 << 56) | 5;
+
+        tok.accounting_mut()
+            .set_policy_id(B20PolicyType::TransferExecutor.id(), EXECUTOR_POLICY)
+            .unwrap();
+        tok.accounting_mut()
+            .set_policy_id(B20PolicyType::TransferSender.id(), SENDER_POLICY)
+            .unwrap();
+        tok.accounting_mut()
+            .set_policy_id(B20PolicyType::TransferReceiver.id(), RECEIVER_POLICY)
+            .unwrap();
+
+        let err = AssetV3.transfer(&mut tok, ALICE, BOB, U256::from(10), false).unwrap_err();
         assert_eq!(
             err,
-            BasePrecompileError::revert(IB20::AccessControlUnauthorizedAccount {
-                account: ALICE,
-                neededRole: B20TokenRole::Metadata.id(),
+            BasePrecompileError::revert(IB20::PolicyForbids {
+                policyScope: B20PolicyType::TransferExecutor.id(),
+                policyId: EXECUTOR_POLICY,
+            })
+        );
+
+        tok.policy_storage_mut().allow(EXECUTOR_POLICY, ALICE);
+        let err = AssetV3.transfer(&mut tok, ALICE, BOB, U256::from(10), false).unwrap_err();
+        assert_eq!(
+            err,
+            BasePrecompileError::revert(IB20::PolicyForbids {
+                policyScope: B20PolicyType::TransferSender.id(),
+                policyId: SENDER_POLICY,
+            })
+        );
+
+        tok.policy_storage_mut().allow(SENDER_POLICY, ALICE);
+        let err = AssetV3.transfer(&mut tok, ALICE, BOB, U256::from(10), false).unwrap_err();
+        assert_eq!(
+            err,
+            BasePrecompileError::revert(IB20::PolicyForbids {
+                policyScope: B20PolicyType::TransferReceiver.id(),
+                policyId: RECEIVER_POLICY,
             })
         );
     }
 
     #[test]
-    fn begin_announce_requires_operator_role() {
+    fn transfer_from_reverts_on_token_receiver_before_allowance() {
         let mut tok = token();
-        let err = LOGIC
-            .begin_announce(&mut tok, ALICE, "id".to_string(), String::new(), String::new(), false)
+        fund(&mut tok, ALICE, U256::from(10u64));
+
+        let err =
+            AssetV3.transfer_from(&mut tok, BOB, ALICE, TOKEN, U256::from(1u64), true).unwrap_err();
+
+        assert_eq!(err, BasePrecompileError::revert(IB20::InvalidReceiver { receiver: TOKEN }));
+    }
+
+    #[test]
+    fn mint_reverts_on_token_receiver() {
+        let mut tok = token();
+
+        let err = AssetV3.mint(&mut tok, ADMIN, TOKEN, U256::from(1u64), true).unwrap_err();
+
+        assert_eq!(err, BasePrecompileError::revert(IB20::InvalidReceiver { receiver: TOKEN }));
+        assert_eq!(tok.accounting().total_supply().unwrap(), U256::ZERO);
+    }
+
+    #[test]
+    fn seize_reverts_on_token_receiver_before_sender_validation() {
+        let mut tok = token();
+        grant(&mut tok, B20TokenRole::Seize.id(), ADMIN);
+
+        let err = AssetV3
+            .seize_with_memo(&mut tok, ADMIN, Address::ZERO, TOKEN, U256::from(1u64), MEMO)
             .unwrap_err();
-        assert_eq!(
-            err,
-            BasePrecompileError::revert(IB20::AccessControlUnauthorizedAccount {
-                account: ALICE,
-                neededRole: AssetV3::OPERATOR_ROLE,
-            })
-        );
+
+        assert_eq!(err, BasePrecompileError::revert(IB20::InvalidReceiver { receiver: TOKEN }));
     }
 
     #[test]
-    fn update_ui_multiplier_requires_operator_role() {
-        SUITE.update_ui_multiplier_requires_operator_role(AssetV3::OPERATOR_ROLE);
-    }
+    fn seize_can_recover_a_balance_from_the_token_address() {
+        let mut tok = token();
+        fund(&mut tok, TOKEN, U256::from(10u64));
+        make_seizable(&mut tok);
+        grant(&mut tok, B20TokenRole::Seize.id(), ADMIN);
 
-    #[test]
-    fn max_ui_multiplier_getter_returns_uint128_max() {
-        SUITE.max_ui_multiplier_getter_returns_uint128_max(AssetV3::MAX_UI_MULTIPLIER);
+        AssetV3.seize_with_memo(&mut tok, ADMIN, TOKEN, BOB, U256::from(10u64), MEMO).unwrap();
+
+        assert_eq!(tok.accounting().balance_of(TOKEN).unwrap(), U256::ZERO);
+        assert_eq!(tok.accounting().balance_of(BOB).unwrap(), U256::from(10u64));
     }
 }

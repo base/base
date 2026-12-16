@@ -90,27 +90,6 @@ macro_rules! reject_frozen_selector {
 
 pub(crate) use reject_frozen_selector;
 
-/// Register a group of typed helper methods as separate tests in each version's test module.
-#[cfg(test)]
-macro_rules! test_group {
-    ($group:ident, $($case:ident),+ $(,)?) => {
-        macro_rules! $group {
-            ($suite:expr) => {
-                $(
-                    #[test]
-                    fn $case() {
-                        $suite.$case();
-                    }
-                )+
-            };
-        }
-        pub(crate) use $group;
-    };
-}
-
-#[cfg(test)]
-pub(crate) use test_group;
-
 #[cfg(test)]
 mod tests {
     use alloy_sol_types::SolCall;

@@ -28,9 +28,6 @@ pub(super) mod test_utils;
 #[cfg(any(test, feature = "test-utils"))]
 pub use test_utils::{FakePolicyAccounting, InMemoryTokenAccounting, TestStablecoinToken};
 
-#[cfg(test)]
-pub(super) mod token_test_helpers;
-
 mod token;
 pub use token::Token;
 

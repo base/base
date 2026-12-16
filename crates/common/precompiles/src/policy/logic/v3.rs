@@ -616,17 +616,13 @@ mod tests {
 
     use base_precompile_storage::BasePrecompileError;
 
-    use super::super::test_helpers::{self, ADMIN, ALICE, BOB, Cases, NEW_ADMIN};
+    use super::super::tests::{ADMIN, ALICE, BOB, NEW_ADMIN};
     use crate::{
         IPolicyRegistry, IPolicyRegistry::PolicyType, PolicyRegistryLogic,
-        PolicyRegistryV3 as Registry,
+        PolicyRegistryV3 as Registry, PolicyVersion,
     };
 
     const LOGIC: Registry = Registry;
-    const SUITE: Cases<Registry> = Cases { logic: LOGIC };
-
-    test_helpers::policy_tests!(SUITE);
-    test_helpers::policy_v2_plus_tests!(SUITE);
 
     // --- inverted policy IDs (V3 / Denim) ---
 
@@ -640,10 +636,10 @@ mod tests {
 
     #[test]
     fn inverted_unknown_policy_fails_closed() {
-        let rt = SUITE.initialized();
+        let rt = PolicyVersion::V3.initialized();
         let unknown_blocklist = Registry::make_id(PolicyType::BLOCKLIST as u8, 999);
-        assert!(SUITE.is_authorized(&rt, unknown_blocklist, ALICE));
-        assert!(!SUITE.is_authorized(
+        assert!(PolicyVersion::V3.is_authorized(&rt, unknown_blocklist, ALICE));
+        assert!(!PolicyVersion::V3.is_authorized(
             &rt,
             unknown_blocklist | Registry::INVERTED_POLICY_BIT,
             ALICE,
@@ -652,22 +648,30 @@ mod tests {
 
     #[test]
     fn inverted_policies_negate_simple_composite_and_builtin_authorization() {
-        let mut rt = SUITE.initialized();
-        let allowlist = SUITE.create_allowlist(&mut rt);
+        let mut rt = PolicyVersion::V3.initialized();
+        let allowlist = PolicyVersion::V3.create_allowlist(&mut rt);
         LOGIC.update_allowlist(&mut rt, allowlist, true, vec![ALICE]).unwrap();
         let inverted_allowlist = allowlist | Registry::INVERTED_POLICY_BIT;
-        assert!(!SUITE.is_authorized(&rt, inverted_allowlist, ALICE));
-        assert!(SUITE.is_authorized(&rt, inverted_allowlist, BOB));
+        assert!(!PolicyVersion::V3.is_authorized(&rt, inverted_allowlist, ALICE));
+        assert!(PolicyVersion::V3.is_authorized(&rt, inverted_allowlist, BOB));
 
-        let other = SUITE.create_allowlist(&mut rt);
-        let composite = SUITE.create_union(&mut rt, vec![allowlist, other]);
-        assert!(SUITE.is_authorized(&rt, composite, ALICE));
-        assert!(!SUITE.is_authorized(&rt, composite | Registry::INVERTED_POLICY_BIT, ALICE,));
-        assert!(!SUITE.is_authorized(&rt, composite, BOB));
-        assert!(SUITE.is_authorized(&rt, composite | Registry::INVERTED_POLICY_BIT, BOB,));
+        let other = PolicyVersion::V3.create_allowlist(&mut rt);
+        let composite = PolicyVersion::V3.create_union(&mut rt, vec![allowlist, other]);
+        assert!(PolicyVersion::V3.is_authorized(&rt, composite, ALICE));
+        assert!(!PolicyVersion::V3.is_authorized(
+            &rt,
+            composite | Registry::INVERTED_POLICY_BIT,
+            ALICE,
+        ));
+        assert!(!PolicyVersion::V3.is_authorized(&rt, composite, BOB));
+        assert!(PolicyVersion::V3.is_authorized(
+            &rt,
+            composite | Registry::INVERTED_POLICY_BIT,
+            BOB,
+        ));
 
-        assert!(!SUITE.is_authorized(&rt, Registry::INVERTED_POLICY_BIT, ALICE));
-        assert!(SUITE.is_authorized(
+        assert!(!PolicyVersion::V3.is_authorized(&rt, Registry::INVERTED_POLICY_BIT, ALICE));
+        assert!(PolicyVersion::V3.is_authorized(
             &rt,
             Registry::ALWAYS_BLOCK_ID | Registry::INVERTED_POLICY_BIT,
             ALICE,
@@ -676,12 +680,13 @@ mod tests {
 
     #[test]
     fn inverted_simple_children_are_valid_and_remain_verbatim() {
-        let mut rt = SUITE.initialized();
-        let allowlist = SUITE.create_allowlist(&mut rt);
-        let exclusion = SUITE.create_allowlist(&mut rt);
+        let mut rt = PolicyVersion::V3.initialized();
+        let allowlist = PolicyVersion::V3.create_allowlist(&mut rt);
+        let exclusion = PolicyVersion::V3.create_allowlist(&mut rt);
         let inverted_exclusion = exclusion | Registry::INVERTED_POLICY_BIT;
         LOGIC.update_allowlist(&mut rt, allowlist, true, vec![ALICE]).unwrap();
-        let composite = SUITE.create_intersect(&mut rt, vec![allowlist, inverted_exclusion]);
+        let composite =
+            PolicyVersion::V3.create_intersect(&mut rt, vec![allowlist, inverted_exclusion]);
 
         assert_eq!(
             LOGIC.composite_policy_child_ids(&rt, composite).unwrap(),
@@ -693,19 +698,19 @@ mod tests {
                 .unwrap(),
             vec![allowlist, inverted_exclusion],
         );
-        assert!(SUITE.is_authorized(&rt, composite, ALICE));
+        assert!(PolicyVersion::V3.is_authorized(&rt, composite, ALICE));
 
         LOGIC.update_allowlist(&mut rt, exclusion, true, vec![ALICE]).unwrap();
-        assert!(!SUITE.is_authorized(&rt, composite, ALICE));
+        assert!(!PolicyVersion::V3.is_authorized(&rt, composite, ALICE));
     }
 
     #[test]
     fn update_composite_accepts_an_inverted_simple_child() {
-        let mut rt = SUITE.initialized();
-        let first = SUITE.create_allowlist(&mut rt);
-        let second = SUITE.create_allowlist(&mut rt);
-        let replacement = SUITE.create_allowlist(&mut rt);
-        let composite = SUITE.create_union(&mut rt, vec![first, second]);
+        let mut rt = PolicyVersion::V3.initialized();
+        let first = PolicyVersion::V3.create_allowlist(&mut rt);
+        let second = PolicyVersion::V3.create_allowlist(&mut rt);
+        let replacement = PolicyVersion::V3.create_allowlist(&mut rt);
+        let composite = PolicyVersion::V3.create_union(&mut rt, vec![first, second]);
         let inverted_replacement = replacement | Registry::INVERTED_POLICY_BIT;
 
         LOGIC.update_composite(&mut rt, composite, vec![first, inverted_replacement]).unwrap();
@@ -717,12 +722,12 @@ mod tests {
 
     #[test]
     fn inverted_composite_child_is_rejected_with_original_id() {
-        let mut rt = SUITE.initialized();
-        let first = SUITE.create_allowlist(&mut rt);
-        let second = SUITE.create_allowlist(&mut rt);
-        let composite = SUITE.create_union(&mut rt, vec![first, second]);
+        let mut rt = PolicyVersion::V3.initialized();
+        let first = PolicyVersion::V3.create_allowlist(&mut rt);
+        let second = PolicyVersion::V3.create_allowlist(&mut rt);
+        let composite = PolicyVersion::V3.create_union(&mut rt, vec![first, second]);
         let inverted_composite = composite | Registry::INVERTED_POLICY_BIT;
-        let third = SUITE.create_allowlist(&mut rt);
+        let third = PolicyVersion::V3.create_allowlist(&mut rt);
 
         let err = LOGIC
             .create_composite_policy(
@@ -742,8 +747,8 @@ mod tests {
 
     #[test]
     fn inverted_getters_resolve_the_base_policy() {
-        let mut rt = SUITE.initialized();
-        let policy_id = SUITE.create_allowlist(&mut rt);
+        let mut rt = PolicyVersion::V3.initialized();
+        let policy_id = PolicyVersion::V3.create_allowlist(&mut rt);
         let inverted = policy_id | Registry::INVERTED_POLICY_BIT;
         LOGIC.stage_update_admin(&mut rt, policy_id, NEW_ADMIN).unwrap();
 

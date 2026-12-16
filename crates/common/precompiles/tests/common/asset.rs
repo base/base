@@ -1,22 +1,59 @@
 //! Asset fixtures and variant-specific golden cases.
-use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
+use alloy_primitives::{Address, B256, Bytes, U256, b256, keccak256};
 use alloy_sol_types::{SolCall, SolEvent, SolValue};
+use base_common_genesis::BaseUpgrade;
 use base_common_precompiles::{
-    Asset as Logic, AssetAccounting, AssetVersion as TokenVersion, AssetVersions as TokenVersions,
-    B20_MAX_SUPPLY_CAP, B20AssetInit, B20AssetStorage as TokenStorage,
-    B20AssetToken as TokenInstance, B20TokenRole, ERC165_INTERFACE_ID, ERC8056_INTERFACE_IDS,
-    FakePolicyAccounting, IB20, IB20Asset, NoopPrecompileCallObserver, TokenAccounting,
+    AssetAccounting, AssetVersion, AssetVersions, B20_MAX_SUPPLY_CAP, B20AssetInit,
+    B20AssetStorage, B20AssetToken, B20TokenRole, ERC165_INTERFACE_ID, ERC8056_INTERFACE_IDS,
+    FakePolicyAccounting, IB20, IB20Asset, NoopPrecompileCallObserver, PolicyVersion,
+    TokenAccounting,
 };
-use base_precompile_storage::{BasePrecompileError, Handler, HashMapStorageProvider, StorageCtx};
+use base_precompile_storage::{
+    BasePrecompileError, Handler, HashMapStorageProvider, PrecompileResult, StorageCtx,
+};
 
+use super::token::{Roots, Suite, TokenVariant, make_seizable};
 use crate::common::{
-    ADMIN, ALICE, BOB, CAROL, MEMO, TOKEN, allow0, anvil_owner, assert_token_root as assert_root,
-    bless_or_assert_gas, fund, give_role, seize_receiver_policy, signed_permit, storage_at, u,
+    ADMIN, ALICE, BOB, CAROL, CHAIN_ID, MEMO, TOKEN, allow0, anvil_owner,
+    assert_token_root as assert_root, bless_or_assert_gas, fund, give_role, seize_receiver_policy,
+    signed_permit, storage_at, u,
 };
 
-#[path = "token.rs"]
-pub mod token;
-use token::{Suite, make_seizable, read, seed};
+pub const V1_ROOTS: Roots = Roots {
+    approve: b256!("eb54df6e31bdfe6ff3b9c898e776c7a9aa6249604c421c247014bfe38c5320d5"),
+    burn: b256!("ade155c4138f7b71f96ace7ac3a5804c10e94c421d79331c790867ba79bf66c1"),
+    burn_blocked: b256!("5249765fc1a60e0cca911b0dfca10bcc7c4afd23e15b1b7dbc3d4e91bb9e4603"),
+    burn_with_memo: b256!("f2dc0e262f62cde4e299e8d2bba339f9cd2d28cc25607a327553d324db6e7596"),
+    fresh: b256!("e29cabf2f5d0e0eedebf4697b61ad93a4a24fa2d911d4004d641bb0b123fa091"),
+    grant_default_admin: b256!("e47421a3157f752161dd7daaa3a042639cb27e92a7d6045a0a541f014feb03ec"),
+    grant_idempotent: b256!("05e26defbbd563cd07319fe3155331476630d5ea43ff8da11ac2283c01253cb8"),
+    grant_role: b256!("db7327c728187786e000a33766fc33d14f6e990b40b467388e46bf92fe1270f4"),
+    mint_priv: b256!("9028416ca6edfb4e75add6f4f9a93b5bf19fe6a04d5b57c5a49ded3009cf3f39"),
+    mint_unpriv: b256!("3374c9af2e12ba5ec092f1c4f1f52142110af23ac420f0eb5153bc18b2788666"),
+    mint_with_memo: b256!("7d1fce256019cc70fd7f68fb4f6070aca3fb313f4a31ed99aa42acacc65affe8"),
+    pause: b256!("1c2af409faaa966d7e866226209ad6e34784c8f6b34771a5857f3592cdd269fa"),
+    permit: b256!("073a87de0e60125aeb9df668b6d9462d33559bd8696360dc0fc87ad062545803"),
+    renounce_last_admin: b256!("4e3aaeac81242cb1de6434972071d768a40283dc2b428b915125db89b5a35d5d"),
+    renounce_role: b256!("d51de5372be373c54b010cf92edd87a100b94142641b251e1cc0d3a38d35a50a"),
+    revoke_role: b256!("bae23d9d6012567505cb15687219c903a7f6264221ae1ce651b157f796116791"),
+    set_role_admin: b256!("8b9c7bb4b91bea8469409833f010f0e7d599bec804863b28f8d7c643d2e8f9ee"),
+    transfer_from_finite: b256!("826132aed4b216cb6157dfbe2eee15c5529b40c640532dc1edd39023d7bfe43e"),
+    transfer_from_infinite: b256!(
+        "c7c98558f1eefd845c4c8ae6994cfe27921f7e1f75b32a06b1042aea23eedbed"
+    ),
+    transfer_from_with_memo: b256!(
+        "d8a423aeeb838ccf840c3304426a44affa08f7e4c73dab6b6d0355ea9a93cb55"
+    ),
+    transfer_priv: b256!("8a8c95a5a46fd1968f924479897846bdd2a1cc88c8365741c782c47b0d3ffa81"),
+    transfer_unpriv: b256!("63c542ccf49f3be8d67a0e5fc4d1d0f6126e81157d1b1b53b969154ddf9a4f8b"),
+    transfer_with_memo: b256!("1373d29ddaf8cf795c185c179ccd72a3be6a518eaf6e909bc660f0d9c430faa2"),
+    unpause: b256!("6487edf62f45d0209b1d93e668a6d7b7879133062927908c2fd2addd0d7c649f"),
+    update_contract_uri: b256!("b9110c98a36b52516f37b6e7b2f1ca7bf45a7a69d882bd73fbd12307d0c24aa7"),
+    update_name: b256!("1d4993119f19447ea2738eafadf0dd6fd4d9843ebff11af78f6140c60522f3cd"),
+    update_policy: b256!("17c384f3c7009cde9c64520ca48e735f0e74ff44a1c20f5f835252ed5316d633"),
+    update_supply_cap: b256!("b7da26ed4139cc7f730792550ee8ce46e0c1d9d7fe480e580d6772ea5000d09b"),
+    update_symbol: b256!("5948dd0afd2cfe783d54fa684a0e79f74afb28ebf3a699868f0e43a607039b9d"),
+};
 
 const DECIMALS: u8 = 6;
 
@@ -30,17 +67,37 @@ pub const fn warp(storage: &mut HashMapStorageProvider, ts: U256) {
     storage.set_timestamp(ts);
 }
 
-impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
-    /// Fresh provider with an initialized `Base Asset` at [`TOKEN`], matching the factory
-    /// bootstrap: the multiplier slot is left physically zero and the getter normalizes it to WAD.
-    pub fn fresh(&self) -> HashMapStorageProvider {
-        let mut storage = storage_at(self.upgrade);
+#[derive(Clone, Copy, Debug)]
+pub struct AssetVariant {
+    pub version: AssetVersion,
+    pub policy: PolicyVersion,
+}
+
+impl AssetVariant {
+    fn token<'a>(
+        self,
+        ctx: StorageCtx<'a>,
+        policy: FakePolicyAccounting,
+    ) -> B20AssetToken<B20AssetStorage<'a>, FakePolicyAccounting> {
+        B20AssetToken::with_storage_and_policy(Self::storage(ctx), policy, self.policy)
+    }
+}
+
+impl TokenVariant for AssetVariant {
+    type Storage<'a> = B20AssetStorage<'a>;
+
+    fn storage(ctx: StorageCtx<'_>) -> Self::Storage<'_> {
+        B20AssetStorage::from_address(TOKEN, ctx)
+    }
+
+    fn fresh(upgrade: BaseUpgrade, name: &str, symbol: &str) -> HashMapStorageProvider {
+        let mut storage = storage_at(upgrade);
         StorageCtx::enter(&mut storage, |ctx| {
-            let mut token = TokenStorage::from_address(TOKEN, ctx);
+            let mut token = Self::storage(ctx);
             token
                 .initialize(B20AssetInit {
-                    name: self.name.into(),
-                    symbol: self.symbol.into(),
+                    name: name.into(),
+                    symbol: symbol.into(),
                     supply_cap: B20_MAX_SUPPLY_CAP,
                     multiplier: U256::ZERO, // factory INITIAL_MULTIPLIER: physical zero, getter returns WAD
                     decimals: DECIMALS,
@@ -50,6 +107,72 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
         storage
     }
 
+    fn resolve(self, upgrade: BaseUpgrade) -> Option<Self> {
+        AssetVersions::from_base_upgrade(upgrade).map(|version| Self { version, ..self })
+    }
+
+    fn route(
+        self,
+        ctx: StorageCtx<'_>,
+        policy: FakePolicyAccounting,
+        calldata: &[u8],
+        privileged: bool,
+    ) -> Result<Bytes, BasePrecompileError> {
+        self.token(ctx, policy).route(
+            ctx,
+            calldata,
+            self.version,
+            privileged,
+            NoopPrecompileCallObserver,
+        )
+    }
+
+    fn dispatch(
+        self,
+        ctx: StorageCtx<'_>,
+        calldata: &[u8],
+        upgrade: BaseUpgrade,
+    ) -> PrecompileResult {
+        self.token(ctx, FakePolicyAccounting::new()).dispatch(ctx, calldata, upgrade)
+    }
+
+    fn dispatch_with_observer(
+        self,
+        ctx: StorageCtx<'_>,
+        calldata: &[u8],
+        upgrade: BaseUpgrade,
+    ) -> PrecompileResult {
+        self.token(ctx, FakePolicyAccounting::new()).dispatch_with_observer(
+            ctx,
+            calldata,
+            upgrade,
+            NoopPrecompileCallObserver,
+        )
+    }
+
+    fn domain_separator(self, ctx: StorageCtx<'_>) -> B256 {
+        let token = self.token(ctx, FakePolicyAccounting::new());
+        self.version.implementation().domain_separator(&token, CHAIN_ID).unwrap()
+    }
+
+    fn grant_first_admin(self, ctx: StorageCtx<'_>, upgrade: BaseUpgrade) {
+        self.token(ctx, FakePolicyAccounting::new())
+            .grant_role_unchecked(B20TokenRole::DefaultAdmin.id(), ADMIN, TOKEN, upgrade)
+            .unwrap();
+    }
+}
+
+pub struct AssetSuite(pub Suite<AssetVariant>);
+
+impl std::ops::Deref for AssetSuite {
+    type Target = Suite<AssetVariant>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl AssetSuite {
     // asset reads: OPERATOR_ROLE / WAD / multiplier / scaled balances / metadata
 
     pub fn golden_read_operator_role_and_wad(&self) {
@@ -71,16 +194,16 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
                 IB20Asset::WAD_PRECISIONCall {}.abi_encode(),
             )
             .unwrap();
-        assert_eq!(wad, Bytes::from(TokenStorage::WAD.abi_encode()));
+        assert_eq!(wad, Bytes::from(B20AssetStorage::WAD.abi_encode()));
         assert_root("read_operator_wad", s, self.roots.fresh);
     }
 
     pub fn golden_read_multiplier_and_scaled_balances(&self, expected_root: B256) {
         let mut s = self.fresh();
         // A doubled multiplier exercises the `* multiplier / WAD` and `* WAD / multiplier` paths.
-        seed(&mut s, |t| {
+        self.seed(&mut s, |t| {
             fund(t, ALICE, u(100));
-            t.set_multiplier(TokenStorage::WAD * u(2)).unwrap();
+            t.set_multiplier(B20AssetStorage::WAD * u(2)).unwrap();
         });
         let m = self
             .op(
@@ -90,7 +213,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
                 IB20Asset::multiplierCall {}.abi_encode(),
             )
             .unwrap();
-        assert_eq!(m, Bytes::from((TokenStorage::WAD * u(2)).abi_encode()));
+        assert_eq!(m, Bytes::from((B20AssetStorage::WAD * u(2)).abi_encode()));
 
         let scaled = self
             .op(
@@ -137,7 +260,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
             .unwrap();
         assert_eq!(unused, Bytes::from(false.abi_encode()));
 
-        seed(&mut s, |t| t.mark_announcement_id_used("evt-1").unwrap());
+        self.seed(&mut s, |t| t.mark_announcement_id_used("evt-1").unwrap());
         let used = self
             .op(
                 &mut s,
@@ -162,7 +285,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
             .unwrap();
         assert_eq!(empty, Bytes::from(String::new().abi_encode()));
 
-        seed(&mut s, |t| t.set_extra_metadata_value("category", "commodity".into()).unwrap());
+        self.seed(&mut s, |t| t.set_extra_metadata_value("category", "commodity".into()).unwrap());
         let set = self
             .op(
                 &mut s,
@@ -181,15 +304,15 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
     // token leaves the multiplier slot physically zero, and the getter normalizes it to WAD.
     pub fn golden_fresh_multiplier_slot_is_physical_zero(&self) {
         let mut s = self.fresh();
-        read(&mut s, |t| {
+        self.read(&mut s, |t| {
             assert_eq!(t.asset.multiplier.read().unwrap(), U256::ZERO); // raw slot
-            assert_eq!(t.multiplier().unwrap(), TokenStorage::WAD); // normalized getter
+            assert_eq!(t.multiplier().unwrap(), B20AssetStorage::WAD); // normalized getter
         });
     }
 
     pub fn golden_update_multiplier_reverts_zero(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| give_role(t, operator_role(), ALICE));
+        self.seed(&mut s, |t| give_role(t, operator_role(), ALICE));
         let err = self
             .op(
                 &mut s,
@@ -205,7 +328,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
 
     pub fn golden_batch_mint(&self, expected_root: B256) {
         let mut s = self.fresh();
-        seed(&mut s, |t| give_role(t, B20TokenRole::Mint.id(), ALICE));
+        self.seed(&mut s, |t| give_role(t, B20TokenRole::Mint.id(), ALICE));
         let mut policy = FakePolicyAccounting::new();
         policy.allow(0, BOB);
         policy.allow(0, CAROL);
@@ -222,7 +345,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
             )
             .unwrap();
         assert!(out.is_empty());
-        read(&mut s, |t| {
+        self.read(&mut s, |t| {
             assert_eq!(t.balance_of(BOB).unwrap(), u(30));
             assert_eq!(t.balance_of(CAROL).unwrap(), u(70));
             assert_eq!(t.total_supply().unwrap(), u(100));
@@ -232,7 +355,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
 
     pub fn golden_batch_mint_reverts_length_mismatch(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| give_role(t, B20TokenRole::Mint.id(), ALICE));
+        self.seed(&mut s, |t| give_role(t, B20TokenRole::Mint.id(), ALICE));
         let err = self
             .op(
                 &mut s,
@@ -253,7 +376,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
 
     pub fn golden_batch_mint_reverts_empty(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| give_role(t, B20TokenRole::Mint.id(), ALICE));
+        self.seed(&mut s, |t| give_role(t, B20TokenRole::Mint.id(), ALICE));
         let err = self
             .op(
                 &mut s,
@@ -267,7 +390,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
 
     pub fn golden_batch_mint_reverts_when_paused(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| give_role(t, B20TokenRole::Mint.id(), ALICE));
+        self.seed(&mut s, |t| give_role(t, B20TokenRole::Mint.id(), ALICE));
         self.op_privileged(
             &mut s,
             ADMIN,
@@ -303,7 +426,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
 
     pub fn golden_update_extra_metadata_set(&self, expected_root: B256) {
         let mut s = self.fresh();
-        seed(&mut s, |t| give_role(t, B20TokenRole::Metadata.id(), ALICE));
+        self.seed(&mut s, |t| give_role(t, B20TokenRole::Metadata.id(), ALICE));
         let out = self
             .op(
                 &mut s,
@@ -317,7 +440,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
             )
             .unwrap();
         assert!(out.is_empty());
-        read(&mut s, |t| assert_eq!(t.extra_metadata("category").unwrap(), "commodity"));
+        self.read(&mut s, |t| assert_eq!(t.extra_metadata("category").unwrap(), "commodity"));
         assert_eq!(
             *s.get_events(TOKEN).last().unwrap(),
             IB20Asset::ExtraMetadataUpdated { key: "category".into(), value: "commodity".into() }
@@ -328,7 +451,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
 
     pub fn golden_update_extra_metadata_reverts_empty_key(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| give_role(t, B20TokenRole::Metadata.id(), ALICE));
+        self.seed(&mut s, |t| give_role(t, B20TokenRole::Metadata.id(), ALICE));
         let err = self
             .op(
                 &mut s,
@@ -351,7 +474,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
 
     pub fn golden_announce_reverts_id_already_used(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| {
+        self.seed(&mut s, |t| {
             give_role(t, operator_role(), ALICE);
             t.mark_announcement_id_used("dup").unwrap();
         });
@@ -377,7 +500,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
 
     pub fn golden_announce_reverts_internal_call_malformed(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| give_role(t, operator_role(), ALICE));
+        self.seed(&mut s, |t| give_role(t, operator_role(), ALICE));
         let malformed = Bytes::from(vec![0x01u8, 0x02]);
         let err = self
             .op(
@@ -401,7 +524,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
 
     pub fn golden_announce_reverts_nested_announce(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| give_role(t, operator_role(), ALICE));
+        self.seed(&mut s, |t| give_role(t, operator_role(), ALICE));
         let nested = Bytes::from(
             IB20Asset::announceCall {
                 internalCalls: vec![],
@@ -430,7 +553,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
 
     pub fn golden_announce_reverts_internal_call_failed(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| give_role(t, operator_role(), ALICE));
+        self.seed(&mut s, |t| give_role(t, operator_role(), ALICE));
         // A valid selector whose business logic reverts (zero multiplier) => wrapped.
         let inner =
             Bytes::from(IB20Asset::updateMultiplierCall { newMultiplier: U256::ZERO }.abi_encode());
@@ -453,41 +576,9 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
 
     // seizeWithMemo (new at V2)
 
-    pub fn golden_seize_moves_balance_emits_transfer_memo_seized(&self, expected_root: B256) {
-        let mut s = self.fresh();
-        seed(&mut s, |t| {
-            fund(t, ALICE, u(100));
-            give_role(t, B20TokenRole::Seize.id(), ADMIN);
-            make_seizable(t);
-        });
-        let out = self
-            .op(
-                &mut s,
-                ADMIN,
-                seize_receiver_policy(BOB),
-                IB20::seizeWithMemoCall { from: ALICE, to: BOB, amount: u(40), memo: MEMO }
-                    .abi_encode(),
-            )
-            .unwrap();
-
-        assert!(out.is_empty(), "seizeWithMemo is a void admin op (no bool return)");
-        read(&mut s, |t| {
-            assert_eq!(t.balance_of(ALICE).unwrap(), u(60));
-            assert_eq!(t.balance_of(BOB).unwrap(), u(40));
-        });
-        let events = s.get_events(TOKEN);
-        assert_eq!(events[events.len() - 3].topics()[0], IB20::Transfer::SIGNATURE_HASH);
-        assert_eq!(events[events.len() - 2].topics()[0], IB20::Memo::SIGNATURE_HASH);
-        assert_eq!(
-            events[events.len() - 1],
-            IB20::Seized { caller: ADMIN, from: ALICE, to: BOB, amount: u(40) }.encode_log_data()
-        );
-        assert_root("seize", s, expected_root);
-    }
-
     pub fn golden_seize_reverts_zero_from(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| {
+        self.seed(&mut s, |t| {
             give_role(t, B20TokenRole::Seize.id(), ADMIN);
             // A non-default `SeizeExempt` treats the zero address as seizable; the `from != 0` guard
             // still rejects a zero-amount seize that would otherwise emit a mint-like Transfer(0x0,..).
@@ -524,13 +615,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
         s.set_caller(owner);
         s.set_timestamp(U256::ZERO);
         StorageCtx::enter(&mut s, |ctx| {
-            self.token(ctx, FakePolicyAccounting::new()).route(
-                ctx,
-                &calldata,
-                self.version,
-                true,
-                NoopPrecompileCallObserver,
-            )
+            self.variant.route(ctx, FakePolicyAccounting::new(), &calldata, true)
         })
         .expect("permit must succeed");
         assert_eq!(
@@ -542,7 +627,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
 
     pub fn golden_update_extra_metadata_remove(&self, expected_root: B256) {
         let mut s = self.fresh();
-        seed(&mut s, |t| {
+        self.seed(&mut s, |t| {
             give_role(t, B20TokenRole::Metadata.id(), ALICE);
             t.set_extra_metadata_value("category", "commodity".into()).unwrap();
         });
@@ -556,30 +641,30 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
             )
             .unwrap();
         assert!(out.is_empty());
-        read(&mut s, |t| assert_eq!(t.extra_metadata("category").unwrap(), ""));
+        self.read(&mut s, |t| assert_eq!(t.extra_metadata("category").unwrap(), ""));
         assert_root("update_extra_metadata_remove", s, expected_root);
     }
 
     pub fn golden_update_multiplier_emits_ui_multiplier_updated(&self, expected_root: B256) {
         let mut s = self.fresh();
-        seed(&mut s, |t| give_role(t, operator_role(), ALICE));
+        self.seed(&mut s, |t| give_role(t, operator_role(), ALICE));
         warp(&mut s, U256::ZERO);
         let out = self
             .op(
                 &mut s,
                 ALICE,
                 FakePolicyAccounting::new(),
-                IB20Asset::updateMultiplierCall { newMultiplier: TokenStorage::WAD * u(2) }
+                IB20Asset::updateMultiplierCall { newMultiplier: B20AssetStorage::WAD * u(2) }
                     .abi_encode(),
             )
             .unwrap();
         assert!(out.is_empty());
-        read(&mut s, |t| assert_eq!(t.multiplier().unwrap(), TokenStorage::WAD * u(2)));
+        self.read(&mut s, |t| assert_eq!(t.multiplier().unwrap(), B20AssetStorage::WAD * u(2)));
         assert_eq!(
             *s.get_events(TOKEN).last().unwrap(),
             IB20Asset::UIMultiplierUpdated {
-                oldMultiplier: TokenStorage::WAD,
-                newMultiplier: TokenStorage::WAD * u(2),
+                oldMultiplier: B20AssetStorage::WAD,
+                newMultiplier: B20AssetStorage::WAD * u(2),
                 effectiveAtTimestamp: U256::ZERO,
             }
             .encode_log_data()
@@ -594,7 +679,8 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
                 &mut s,
                 ALICE,
                 FakePolicyAccounting::new(),
-                IB20Asset::updateMultiplierCall { newMultiplier: TokenStorage::WAD }.abi_encode(),
+                IB20Asset::updateMultiplierCall { newMultiplier: B20AssetStorage::WAD }
+                    .abi_encode(),
             )
             .unwrap_err();
         assert_eq!(
@@ -611,14 +697,14 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
         expected_root: B256,
     ) {
         let mut s = self.fresh();
-        seed(&mut s, |t| give_role(t, operator_role(), ALICE));
+        self.seed(&mut s, |t| give_role(t, operator_role(), ALICE));
         warp(&mut s, u(1));
         self.op(
             &mut s,
             ALICE,
             FakePolicyAccounting::new(),
             IB20Asset::updateUIMultiplierCall {
-                newMultiplier: TokenStorage::WAD * u(3),
+                newMultiplier: B20AssetStorage::WAD * u(3),
                 effectiveAt: u(1_000),
             }
             .abi_encode(),
@@ -630,14 +716,14 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
                 &mut s,
                 ALICE,
                 FakePolicyAccounting::new(),
-                IB20Asset::updateMultiplierCall { newMultiplier: TokenStorage::WAD * u(5) }
+                IB20Asset::updateMultiplierCall { newMultiplier: B20AssetStorage::WAD * u(5) }
                     .abi_encode(),
             )
             .unwrap();
 
         assert!(out.is_empty());
-        read(&mut s, |t| {
-            assert_eq!(t.multiplier().unwrap(), TokenStorage::WAD * u(5));
+        self.read(&mut s, |t| {
+            assert_eq!(t.multiplier().unwrap(), B20AssetStorage::WAD * u(5));
             assert_eq!(t.pending_multiplier().unwrap(), 0);
             assert_eq!(t.pending_effective_at().unwrap(), 0);
         });
@@ -645,20 +731,21 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
         assert_eq!(
             events[events.len() - 3],
             IB20Asset::UIMultiplierUpdateCancelled {
-                cancelledMultiplier: TokenStorage::WAD * u(3),
+                cancelledMultiplier: B20AssetStorage::WAD * u(3),
                 cancelledEffectiveAt: u(1_000),
             }
             .encode_log_data()
         );
         assert_eq!(
             events[events.len() - 2],
-            IB20Asset::MultiplierUpdated { multiplier: TokenStorage::WAD * u(5) }.encode_log_data()
+            IB20Asset::MultiplierUpdated { multiplier: B20AssetStorage::WAD * u(5) }
+                .encode_log_data()
         );
         assert_eq!(
             events[events.len() - 1],
             IB20Asset::UIMultiplierUpdated {
-                oldMultiplier: TokenStorage::WAD,
-                newMultiplier: TokenStorage::WAD * u(5),
+                oldMultiplier: B20AssetStorage::WAD,
+                newMultiplier: B20AssetStorage::WAD * u(5),
                 effectiveAtTimestamp: u(1),
             }
             .encode_log_data()
@@ -670,9 +757,9 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
 
     pub fn golden_update_ui_multiplier_schedules_pending(&self, expected_root: B256) {
         let mut s = self.fresh();
-        seed(&mut s, |t| give_role(t, operator_role(), ALICE));
+        self.seed(&mut s, |t| give_role(t, operator_role(), ALICE));
         warp(&mut s, u(1));
-        let target = TokenStorage::WAD * u(3);
+        let target = B20AssetStorage::WAD * u(3);
         let effective_at = u(1_000);
 
         let out = self
@@ -689,15 +776,15 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
             .unwrap();
 
         assert!(out.is_empty());
-        read(&mut s, |t| {
-            assert_eq!(t.multiplier().unwrap(), TokenStorage::WAD);
+        self.read(&mut s, |t| {
+            assert_eq!(t.multiplier().unwrap(), B20AssetStorage::WAD);
             assert_eq!(t.pending_multiplier().unwrap(), target.to::<u128>());
             assert_eq!(t.pending_effective_at().unwrap(), effective_at.to::<u64>());
         });
         assert_eq!(
             *s.get_events(TOKEN).last().unwrap(),
             IB20Asset::UIMultiplierUpdated {
-                oldMultiplier: TokenStorage::WAD,
+                oldMultiplier: B20AssetStorage::WAD,
                 newMultiplier: target,
                 effectiveAtTimestamp: effective_at,
             }
@@ -708,9 +795,9 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
 
     pub fn golden_multiplier_lazily_flips_at_maturity(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| give_role(t, operator_role(), ALICE));
+        self.seed(&mut s, |t| give_role(t, operator_role(), ALICE));
         warp(&mut s, u(1));
-        let target = TokenStorage::WAD * u(3);
+        let target = B20AssetStorage::WAD * u(3);
         let effective_at = u(1_000);
         self.op(
             &mut s,
@@ -730,7 +817,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
                 IB20Asset::multiplierCall {}.abi_encode(),
             )
             .unwrap();
-        assert_eq!(before, Bytes::from(TokenStorage::WAD.abi_encode()));
+        assert_eq!(before, Bytes::from(B20AssetStorage::WAD.abi_encode()));
 
         warp(&mut s, effective_at);
         let after = self
@@ -756,7 +843,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
 
     pub fn golden_new_ui_multiplier_and_effective_at_reads(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| give_role(t, operator_role(), ALICE));
+        self.seed(&mut s, |t| give_role(t, operator_role(), ALICE));
         warp(&mut s, u(1));
 
         let no_pending = self
@@ -767,7 +854,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
                 IB20Asset::newUIMultiplierCall {}.abi_encode(),
             )
             .unwrap();
-        assert_eq!(no_pending, Bytes::from(TokenStorage::WAD.abi_encode()));
+        assert_eq!(no_pending, Bytes::from(B20AssetStorage::WAD.abi_encode()));
         let no_effective_at = self
             .op(
                 &mut s,
@@ -778,7 +865,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
             .unwrap();
         assert_eq!(no_effective_at, Bytes::from(U256::ZERO.abi_encode()));
 
-        let target = TokenStorage::WAD * u(3);
+        let target = B20AssetStorage::WAD * u(3);
         let effective_at = u(1_000);
         self.op(
             &mut s,
@@ -822,7 +909,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
 
     pub fn golden_balance_of_ui_and_total_supply_ui_scale_by_effective_multiplier(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| {
+        self.seed(&mut s, |t| {
             fund(t, ALICE, u(100));
             give_role(t, operator_role(), ADMIN);
         });
@@ -832,7 +919,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
             ADMIN,
             FakePolicyAccounting::new(),
             IB20Asset::updateUIMultiplierCall {
-                newMultiplier: TokenStorage::WAD * u(2),
+                newMultiplier: B20AssetStorage::WAD * u(2),
                 effectiveAt: u(1_000),
             }
             .abi_encode(),
@@ -873,7 +960,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
 
     pub fn golden_update_ui_multiplier_reverts_invalid_multiplier(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| give_role(t, operator_role(), ALICE));
+        self.seed(&mut s, |t| give_role(t, operator_role(), ALICE));
         warp(&mut s, u(1));
         let err = self
             .op(
@@ -892,7 +979,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
 
     pub fn golden_update_ui_multiplier_reverts_effective_at_in_past(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| give_role(t, operator_role(), ALICE));
+        self.seed(&mut s, |t| give_role(t, operator_role(), ALICE));
         warp(&mut s, u(1_000));
         let err = self
             .op(
@@ -900,7 +987,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
                 ALICE,
                 FakePolicyAccounting::new(),
                 IB20Asset::updateUIMultiplierCall {
-                    newMultiplier: TokenStorage::WAD * u(2),
+                    newMultiplier: B20AssetStorage::WAD * u(2),
                     effectiveAt: u(999),
                 }
                 .abi_encode(),
@@ -914,7 +1001,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
 
     pub fn golden_update_ui_multiplier_reverts_effective_at_too_far(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| give_role(t, operator_role(), ALICE));
+        self.seed(&mut s, |t| give_role(t, operator_role(), ALICE));
         warp(&mut s, u(1));
         let too_far = U256::from(u64::MAX) + U256::ONE;
         let err = self
@@ -923,7 +1010,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
                 ALICE,
                 FakePolicyAccounting::new(),
                 IB20Asset::updateUIMultiplierCall {
-                    newMultiplier: TokenStorage::WAD * u(2),
+                    newMultiplier: B20AssetStorage::WAD * u(2),
                     effectiveAt: too_far,
                 }
                 .abi_encode(),
@@ -937,14 +1024,14 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
 
     pub fn golden_update_ui_multiplier_reverts_schedule_overlap(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| give_role(t, operator_role(), ALICE));
+        self.seed(&mut s, |t| give_role(t, operator_role(), ALICE));
         warp(&mut s, u(1));
         self.op(
             &mut s,
             ALICE,
             FakePolicyAccounting::new(),
             IB20Asset::updateUIMultiplierCall {
-                newMultiplier: TokenStorage::WAD * u(2),
+                newMultiplier: B20AssetStorage::WAD * u(2),
                 effectiveAt: u(1_000),
             }
             .abi_encode(),
@@ -957,7 +1044,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
                 ALICE,
                 FakePolicyAccounting::new(),
                 IB20Asset::updateUIMultiplierCall {
-                    newMultiplier: TokenStorage::WAD * u(4),
+                    newMultiplier: B20AssetStorage::WAD * u(4),
                     effectiveAt: u(2_000),
                 }
                 .abi_encode(),
@@ -976,14 +1063,14 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
         expected_root: B256,
     ) {
         let mut s = self.fresh();
-        seed(&mut s, |t| give_role(t, operator_role(), ALICE));
+        self.seed(&mut s, |t| give_role(t, operator_role(), ALICE));
         warp(&mut s, u(1));
         self.op(
             &mut s,
             ALICE,
             FakePolicyAccounting::new(),
             IB20Asset::updateUIMultiplierCall {
-                newMultiplier: TokenStorage::WAD * u(2),
+                newMultiplier: B20AssetStorage::WAD * u(2),
                 effectiveAt: u(1_000),
             }
             .abi_encode(),
@@ -999,7 +1086,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
                 ALICE,
                 FakePolicyAccounting::new(),
                 IB20Asset::updateUIMultiplierCall {
-                    newMultiplier: TokenStorage::WAD * u(4),
+                    newMultiplier: B20AssetStorage::WAD * u(4),
                     effectiveAt: u(2_000),
                 }
                 .abi_encode(),
@@ -1007,16 +1094,16 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
             .unwrap();
 
         assert!(out.is_empty());
-        read(&mut s, |t| {
-            assert_eq!(t.multiplier().unwrap(), TokenStorage::WAD * u(2));
-            assert_eq!(t.pending_multiplier().unwrap(), (TokenStorage::WAD * u(4)).to::<u128>());
+        self.read(&mut s, |t| {
+            assert_eq!(t.multiplier().unwrap(), B20AssetStorage::WAD * u(2));
+            assert_eq!(t.pending_multiplier().unwrap(), (B20AssetStorage::WAD * u(4)).to::<u128>());
             assert_eq!(t.pending_effective_at().unwrap(), 2_000);
         });
         assert_eq!(
             *s.get_events(TOKEN).last().unwrap(),
             IB20Asset::UIMultiplierUpdated {
-                oldMultiplier: TokenStorage::WAD * u(2),
-                newMultiplier: TokenStorage::WAD * u(4),
+                oldMultiplier: B20AssetStorage::WAD * u(2),
+                newMultiplier: B20AssetStorage::WAD * u(4),
                 effectiveAtTimestamp: u(2_000),
             }
             .encode_log_data()
@@ -1032,7 +1119,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
                 ALICE,
                 FakePolicyAccounting::new(),
                 IB20Asset::updateUIMultiplierCall {
-                    newMultiplier: TokenStorage::WAD * u(2),
+                    newMultiplier: B20AssetStorage::WAD * u(2),
                     effectiveAt: u(1_000),
                 }
                 .abi_encode(),
@@ -1049,14 +1136,14 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
 
     pub fn golden_cancel_ui_multiplier_update(&self, expected_root: B256) {
         let mut s = self.fresh();
-        seed(&mut s, |t| give_role(t, operator_role(), ALICE));
+        self.seed(&mut s, |t| give_role(t, operator_role(), ALICE));
         warp(&mut s, u(1));
         self.op(
             &mut s,
             ALICE,
             FakePolicyAccounting::new(),
             IB20Asset::updateUIMultiplierCall {
-                newMultiplier: TokenStorage::WAD * u(2),
+                newMultiplier: B20AssetStorage::WAD * u(2),
                 effectiveAt: u(1_000),
             }
             .abi_encode(),
@@ -1073,15 +1160,15 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
             .unwrap();
 
         assert!(out.is_empty());
-        read(&mut s, |t| {
-            assert_eq!(t.multiplier().unwrap(), TokenStorage::WAD);
+        self.read(&mut s, |t| {
+            assert_eq!(t.multiplier().unwrap(), B20AssetStorage::WAD);
             assert_eq!(t.pending_multiplier().unwrap(), 0);
             assert_eq!(t.pending_effective_at().unwrap(), 0);
         });
         assert_eq!(
             *s.get_events(TOKEN).last().unwrap(),
             IB20Asset::UIMultiplierUpdateCancelled {
-                cancelledMultiplier: TokenStorage::WAD * u(2),
+                cancelledMultiplier: B20AssetStorage::WAD * u(2),
                 cancelledEffectiveAt: u(1_000),
             }
             .encode_log_data()
@@ -1091,7 +1178,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
 
     pub fn golden_cancel_ui_multiplier_update_reverts_when_none(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| give_role(t, operator_role(), ALICE));
+        self.seed(&mut s, |t| give_role(t, operator_role(), ALICE));
         let err = self
             .op(
                 &mut s,
@@ -1105,14 +1192,14 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
 
     pub fn golden_cancel_ui_multiplier_update_reverts_when_already_matured(&self) {
         let mut s = self.fresh();
-        seed(&mut s, |t| give_role(t, operator_role(), ALICE));
+        self.seed(&mut s, |t| give_role(t, operator_role(), ALICE));
         warp(&mut s, u(1));
         self.op(
             &mut s,
             ALICE,
             FakePolicyAccounting::new(),
             IB20Asset::updateUIMultiplierCall {
-                newMultiplier: TokenStorage::WAD * u(2),
+                newMultiplier: B20AssetStorage::WAD * u(2),
                 effectiveAt: u(1_000),
             }
             .abi_encode(),
@@ -1215,9 +1302,9 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
     pub fn golden_to_ui_amount_and_from_ui_amount_alias_conversions(&self) {
         // The ERC-8056 Conversion aliases behave exactly like toScaledBalance / toRawBalance.
         let mut s = self.fresh();
-        seed(&mut s, |t| {
+        self.seed(&mut s, |t| {
             fund(t, ALICE, u(100));
-            t.set_multiplier(TokenStorage::WAD * u(2)).unwrap();
+            t.set_multiplier(B20AssetStorage::WAD * u(2)).unwrap();
         });
         let ui = self
             .op(
@@ -1257,11 +1344,11 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
 
     pub fn golden_announce_emits_and_runs_internal_calls(&self, expected_root: B256) {
         let mut s = self.fresh();
-        seed(&mut s, |t| give_role(t, operator_role(), ALICE));
+        self.seed(&mut s, |t| give_role(t, operator_role(), ALICE));
         // The inner `updateMultiplier` call's `UIMultiplierUpdated` event carries `now`, so the
         // timestamp must be pinned for the root hash below to be deterministic.
         warp(&mut s, U256::ZERO);
-        let inner = IB20Asset::updateMultiplierCall { newMultiplier: TokenStorage::WAD * u(2) }
+        let inner = IB20Asset::updateMultiplierCall { newMultiplier: B20AssetStorage::WAD * u(2) }
             .abi_encode();
         let out = self
             .op(
@@ -1278,9 +1365,9 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
             )
             .unwrap();
         assert!(out.is_empty());
-        read(&mut s, |t| {
+        self.read(&mut s, |t| {
             assert!(t.is_announcement_id_used("2026-split").unwrap());
-            assert_eq!(t.multiplier().unwrap(), TokenStorage::WAD * u(2));
+            assert_eq!(t.multiplier().unwrap(), B20AssetStorage::WAD * u(2));
         });
         let events = s.get_events(TOKEN);
         // Announcement, then the inner updateMultiplier's MultiplierUpdated + UIMultiplierUpdated,
@@ -1359,7 +1446,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
                     |_t| {},
                     ADMIN,
                     FakePolicyAccounting::new(),
-                    IB20Asset::updateMultiplierCall { newMultiplier: TokenStorage::WAD * u(2) }
+                    IB20Asset::updateMultiplierCall { newMultiplier: B20AssetStorage::WAD * u(2) }
                         .abi_encode(),
                 ),
             ),
@@ -1370,7 +1457,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
                     ADMIN,
                     FakePolicyAccounting::new(),
                     IB20Asset::updateUIMultiplierCall {
-                        newMultiplier: TokenStorage::WAD * u(2),
+                        newMultiplier: B20AssetStorage::WAD * u(2),
                         effectiveAt: u(1_000),
                     }
                     .abi_encode(),
@@ -1381,7 +1468,7 @@ impl<L: for<'a> Logic<TokenStorage<'a>, FakePolicyAccounting>> Suite<L> {
                 self.gas(
                     |t| {
                         t.set_pending_and_effective_at(
-                            (TokenStorage::WAD * u(2)).to::<u128>(),
+                            (B20AssetStorage::WAD * u(2)).to::<u128>(),
                             1_000,
                         )
                         .unwrap();

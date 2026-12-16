@@ -764,35 +764,141 @@ impl<S: StablecoinAccounting, A: PolicyAccounting> Stablecoin<S, A> for Stableco
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_helpers;
+    use alloy_primitives::{Address, U256};
+    use base_precompile_storage::BasePrecompileError;
+
+    use super::super::tests::{TOKEN, token};
     use crate::{
-        StablecoinV3,
-        common::token_test_helpers::{self, Cases},
+        B20PolicyType, B20TokenRole, IB20, Stablecoin, StablecoinV3, Token, TokenAccounting,
+        common::test_utils::fixtures::{
+            ADMIN, ALICE, BOB, MEMO, check_domain, fund, grant, make_seizable, other_b20_address,
+        },
     };
-
-    const LOGIC: StablecoinV3 = StablecoinV3;
-    const SUITE: Cases<StablecoinV3, test_helpers::Tok> =
-        Cases { logic: LOGIC, token: test_helpers::token, address: test_helpers::TOKEN };
-
-    token_test_helpers::token_tests!(SUITE);
-    token_test_helpers::token_v2_plus_tests!(SUITE);
-    token_test_helpers::token_v3_tests!(SUITE);
-    token_test_helpers::seize_receiver_tests!(SUITE);
-    test_helpers::stablecoin_tests!(SUITE);
-    test_helpers::stablecoin_reverts_tests!(SUITE);
 
     #[test]
     fn domain_typehash_matches_eip712_domain_type() {
-        token_test_helpers::check_domain(super::DOMAIN_TYPEHASH, super::VERSION);
+        check_domain(super::DOMAIN_TYPEHASH, super::VERSION);
     }
 
     #[test]
-    fn seize_reverts_on_zero_receiver() {
-        SUITE.seize_reverts_on_zero_receiver();
+    fn transfer_reverts_on_token_receiver() {
+        let mut tok = token();
+        fund(&mut tok, ALICE, U256::from(10u64));
+
+        let err =
+            StablecoinV3.transfer(&mut tok, ALICE, TOKEN, U256::from(1u64), true).unwrap_err();
+
+        assert_eq!(err, BasePrecompileError::revert(IB20::InvalidReceiver { receiver: TOKEN }));
+        assert_eq!(tok.accounting().balance_of(ALICE).unwrap(), U256::from(10u64));
     }
 
     #[test]
-    fn paused_features_reports_active_set() {
-        SUITE.paused_features_reports_active_set();
+    fn transfer_allows_another_b20_receiver() {
+        let mut tok = token();
+        let receiver = other_b20_address();
+        fund(&mut tok, ALICE, U256::from(10u64));
+
+        StablecoinV3.transfer(&mut tok, ALICE, receiver, U256::from(1u64), true).unwrap();
+
+        assert_eq!(tok.accounting().balance_of(receiver).unwrap(), U256::ONE);
+    }
+
+    // Executor, then sender, then receiver. Each call allows the account the previous gate
+    // checks, so the next PolicyForbids names the next gate.
+    #[test]
+    fn transfer_policy_order_executor_then_sender_then_receiver() {
+        let mut tok = token();
+        fund(&mut tok, ALICE, U256::from(100));
+
+        // Counters 0 and 1 are reserved for ALWAYS_ALLOW / ALWAYS_BLOCK sentinels.
+        const EXECUTOR_POLICY: u64 = (1u64 << 56) | 3;
+        const SENDER_POLICY: u64 = (1u64 << 56) | 4;
+        const RECEIVER_POLICY: u64 = (1u64 << 56) | 5;
+
+        tok.accounting_mut()
+            .set_policy_id(B20PolicyType::TransferExecutor.id(), EXECUTOR_POLICY)
+            .unwrap();
+        tok.accounting_mut()
+            .set_policy_id(B20PolicyType::TransferSender.id(), SENDER_POLICY)
+            .unwrap();
+        tok.accounting_mut()
+            .set_policy_id(B20PolicyType::TransferReceiver.id(), RECEIVER_POLICY)
+            .unwrap();
+
+        let err = StablecoinV3.transfer(&mut tok, ALICE, BOB, U256::from(10), false).unwrap_err();
+        assert_eq!(
+            err,
+            BasePrecompileError::revert(IB20::PolicyForbids {
+                policyScope: B20PolicyType::TransferExecutor.id(),
+                policyId: EXECUTOR_POLICY,
+            })
+        );
+
+        tok.policy_storage_mut().allow(EXECUTOR_POLICY, ALICE);
+        let err = StablecoinV3.transfer(&mut tok, ALICE, BOB, U256::from(10), false).unwrap_err();
+        assert_eq!(
+            err,
+            BasePrecompileError::revert(IB20::PolicyForbids {
+                policyScope: B20PolicyType::TransferSender.id(),
+                policyId: SENDER_POLICY,
+            })
+        );
+
+        tok.policy_storage_mut().allow(SENDER_POLICY, ALICE);
+        let err = StablecoinV3.transfer(&mut tok, ALICE, BOB, U256::from(10), false).unwrap_err();
+        assert_eq!(
+            err,
+            BasePrecompileError::revert(IB20::PolicyForbids {
+                policyScope: B20PolicyType::TransferReceiver.id(),
+                policyId: RECEIVER_POLICY,
+            })
+        );
+    }
+
+    #[test]
+    fn transfer_from_reverts_on_token_receiver_before_allowance() {
+        let mut tok = token();
+        fund(&mut tok, ALICE, U256::from(10u64));
+
+        let err = StablecoinV3
+            .transfer_from(&mut tok, BOB, ALICE, TOKEN, U256::from(1u64), true)
+            .unwrap_err();
+
+        assert_eq!(err, BasePrecompileError::revert(IB20::InvalidReceiver { receiver: TOKEN }));
+    }
+
+    #[test]
+    fn mint_reverts_on_token_receiver() {
+        let mut tok = token();
+
+        let err = StablecoinV3.mint(&mut tok, ADMIN, TOKEN, U256::from(1u64), true).unwrap_err();
+
+        assert_eq!(err, BasePrecompileError::revert(IB20::InvalidReceiver { receiver: TOKEN }));
+        assert_eq!(tok.accounting().total_supply().unwrap(), U256::ZERO);
+    }
+
+    #[test]
+    fn seize_reverts_on_token_receiver_before_sender_validation() {
+        let mut tok = token();
+        grant(&mut tok, B20TokenRole::Seize.id(), ADMIN);
+
+        let err = StablecoinV3
+            .seize_with_memo(&mut tok, ADMIN, Address::ZERO, TOKEN, U256::from(1u64), MEMO)
+            .unwrap_err();
+
+        assert_eq!(err, BasePrecompileError::revert(IB20::InvalidReceiver { receiver: TOKEN }));
+    }
+
+    #[test]
+    fn seize_can_recover_a_balance_from_the_token_address() {
+        let mut tok = token();
+        fund(&mut tok, TOKEN, U256::from(10u64));
+        make_seizable(&mut tok);
+        grant(&mut tok, B20TokenRole::Seize.id(), ADMIN);
+
+        StablecoinV3.seize_with_memo(&mut tok, ADMIN, TOKEN, BOB, U256::from(10u64), MEMO).unwrap();
+
+        assert_eq!(tok.accounting().balance_of(TOKEN).unwrap(), U256::ZERO);
+        assert_eq!(tok.accounting().balance_of(BOB).unwrap(), U256::from(10u64));
     }
 }

@@ -797,70 +797,21 @@ impl<S: AssetAccounting, A: PolicyAccounting> Asset<S, A> for AssetV1 {
 
 #[cfg(test)]
 mod tests {
-    use alloc::{
-        string::{String, ToString},
-        vec,
-    };
+    use alloc::vec;
 
-    use alloy_primitives::{B256, U256, keccak256};
+    use alloy_primitives::U256;
     use alloy_sol_types::SolEvent;
-    use base_precompile_storage::{BasePrecompileError, Result};
-    use rstest::rstest;
+    use base_precompile_storage::BasePrecompileError;
 
-    use super::super::test_helpers::{self, Tok, token};
+    use super::super::tests::token;
     use crate::{
-        Asset, AssetAccounting, AssetV1, B20AssetStorage, B20TokenRole, IB20, IB20Asset, Token,
-        common::token_test_helpers::{self, ADMIN, ALICE, BOB, Cases, last_event_sig},
+        Asset, AssetAccounting, AssetV1, B20AssetStorage, IB20, IB20Asset, Token,
+        common::test_utils::fixtures::{ADMIN, check_domain, last_event_sig},
     };
-
-    const LOGIC: AssetV1 = AssetV1;
-    const SUITE: Cases<AssetV1, test_helpers::Tok> =
-        Cases { logic: LOGIC, token: test_helpers::token, address: test_helpers::TOKEN };
-
-    token_test_helpers::token_tests!(SUITE);
-    test_helpers::asset_tests!(SUITE);
 
     #[test]
     fn domain_typehash_matches_eip712_domain_type() {
-        token_test_helpers::check_domain(super::DOMAIN_TYPEHASH, super::VERSION);
-    }
-
-    // --- role identifiers ---
-
-    #[test]
-    fn operator_role_matches_solidity_hash() {
-        assert_eq!(AssetV1::OPERATOR_ROLE, keccak256("OPERATOR_ROLE"));
-    }
-
-    /// Unprivileged callers are rejected by the access-control gate, which names the role the
-    /// operation requires.
-    #[rstest]
-    #[case::mint(B20TokenRole::Mint.id(), |tok: &mut Tok| LOGIC.mint(tok, ALICE, BOB, U256::from(1u64), false))]
-    #[case::update_multiplier(AssetV1::OPERATOR_ROLE, |tok: &mut Tok| {
-        LOGIC.update_multiplier(tok, ALICE, B20AssetStorage::WAD, false)
-    })]
-    #[case::batch_mint(B20TokenRole::Mint.id(), |tok: &mut Tok| {
-        LOGIC.batch_mint(tok, ALICE, vec![BOB], vec![U256::from(1u64)], false)
-    })]
-    #[case::update_extra_metadata(B20TokenRole::Metadata.id(), |tok: &mut Tok| {
-        LOGIC.update_extra_metadata(tok, ALICE, "k".to_string(), "v".to_string(), false)
-    })]
-    #[case::begin_announce(AssetV1::OPERATOR_ROLE, |tok: &mut Tok| {
-        LOGIC.begin_announce(tok, ALICE, "id".to_string(), String::new(), String::new(), false)
-    })]
-    fn unprivileged_operations_require_role(
-        #[case] needed_role: B256,
-        #[case] op: fn(&mut Tok) -> Result<()>,
-    ) {
-        let mut tok = token();
-        let err = op(&mut tok).unwrap_err();
-        assert_eq!(
-            err,
-            BasePrecompileError::revert(IB20::AccessControlUnauthorizedAccount {
-                account: ALICE,
-                neededRole: needed_role,
-            })
-        );
+        check_domain(super::DOMAIN_TYPEHASH, super::VERSION);
     }
 
     /// `SEIZE` is Cobalt-only. The Beryl wire rejects it at decode; this pins the matching
@@ -870,21 +821,21 @@ mod tests {
         let mut tok = token();
         let expected = BasePrecompileError::enum_conversion_error();
         assert_eq!(
-            LOGIC.pause(&mut tok, ADMIN, vec![IB20::PausableFeature::SEIZE], true).unwrap_err(),
+            AssetV1.pause(&mut tok, ADMIN, vec![IB20::PausableFeature::SEIZE], true).unwrap_err(),
             expected
         );
         assert_eq!(
-            LOGIC.unpause(&mut tok, ADMIN, vec![IB20::PausableFeature::SEIZE], true).unwrap_err(),
+            AssetV1.unpause(&mut tok, ADMIN, vec![IB20::PausableFeature::SEIZE], true).unwrap_err(),
             expected
         );
-        assert_eq!(LOGIC.is_paused(&tok, IB20::PausableFeature::SEIZE).unwrap_err(), expected);
+        assert_eq!(AssetV1.is_paused(&tok, IB20::PausableFeature::SEIZE).unwrap_err(), expected);
     }
 
     #[test]
     fn update_multiplier_persists_and_emits() {
         let mut tok = token();
         let new_multiplier = B20AssetStorage::WAD * U256::from(3u64);
-        LOGIC.update_multiplier(&mut tok, ADMIN, new_multiplier, true).unwrap();
+        AssetV1.update_multiplier(&mut tok, ADMIN, new_multiplier, true).unwrap();
         assert_eq!(tok.accounting().multiplier().unwrap(), new_multiplier);
         assert_eq!(last_event_sig(&tok), IB20Asset::MultiplierUpdated::SIGNATURE_HASH);
     }

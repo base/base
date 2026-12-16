@@ -674,23 +674,15 @@ mod tests {
 
     use base_precompile_storage::BasePrecompileError;
 
-    use super::super::test_helpers::{self, token};
+    use super::super::tests::token;
     use crate::{
         IB20, Stablecoin, StablecoinV1,
-        common::token_test_helpers::{self, ADMIN, Cases},
+        common::test_utils::fixtures::{ADMIN, check_domain},
     };
-
-    const LOGIC: StablecoinV1 = StablecoinV1;
-    const SUITE: Cases<StablecoinV1, test_helpers::Tok> =
-        Cases { logic: LOGIC, token: test_helpers::token, address: test_helpers::TOKEN };
-
-    token_test_helpers::token_tests!(SUITE);
-    test_helpers::stablecoin_tests!(SUITE);
-    test_helpers::stablecoin_reverts_tests!(SUITE);
 
     #[test]
     fn domain_typehash_matches_eip712_domain_type() {
-        token_test_helpers::check_domain(super::DOMAIN_TYPEHASH, super::VERSION);
+        check_domain(super::DOMAIN_TYPEHASH, super::VERSION);
     }
 
     /// `SEIZE` is Cobalt-only. The Beryl wire rejects it at decode; this pins the matching
@@ -700,20 +692,27 @@ mod tests {
         let mut tok = token();
         let expected = BasePrecompileError::enum_conversion_error();
         assert_eq!(
-            LOGIC.pause(&mut tok, ADMIN, vec![IB20::PausableFeature::SEIZE], true).unwrap_err(),
+            StablecoinV1
+                .pause(&mut tok, ADMIN, vec![IB20::PausableFeature::SEIZE], true)
+                .unwrap_err(),
             expected
         );
         assert_eq!(
-            LOGIC.unpause(&mut tok, ADMIN, vec![IB20::PausableFeature::SEIZE], true).unwrap_err(),
+            StablecoinV1
+                .unpause(&mut tok, ADMIN, vec![IB20::PausableFeature::SEIZE], true)
+                .unwrap_err(),
             expected
         );
-        assert_eq!(LOGIC.is_paused(&tok, IB20::PausableFeature::SEIZE).unwrap_err(), expected);
+        assert_eq!(
+            StablecoinV1.is_paused(&tok, IB20::PausableFeature::SEIZE).unwrap_err(),
+            expected
+        );
     }
 
     #[test]
     fn paused_features_reports_active_set() {
         let mut tok = token();
-        LOGIC
+        StablecoinV1
             .pause(
                 &mut tok,
                 ADMIN,
@@ -721,7 +720,7 @@ mod tests {
                 true,
             )
             .unwrap();
-        assert_eq!(LOGIC.paused_features(&tok).unwrap().len(), 2);
-        assert!(LOGIC.is_paused(&tok, IB20::PausableFeature::BURN).unwrap());
+        assert_eq!(StablecoinV1.paused_features(&tok).unwrap().len(), 2);
+        assert!(StablecoinV1.is_paused(&tok, IB20::PausableFeature::BURN).unwrap());
     }
 }

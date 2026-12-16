@@ -13,7 +13,7 @@ use base_precompile_storage::HashMapStorageProvider;
 mod common;
 use common::{
     ALICE, CHAIN_ID,
-    policy::{ALLOWLIST_ID, OUTSIDER, Roots, Suite},
+    policy::{ALLOWLIST_ID, OUTSIDER, Suite, V1_ROOTS},
 };
 
 const ROOT_CREATE_COMPOSITE_UNION: B256 =
@@ -21,28 +21,7 @@ const ROOT_CREATE_COMPOSITE_UNION: B256 =
 const ROOT_UPDATE_COMPOSITE: B256 =
     b256!("fa1912098beb387418d4c28bf4d9cc499f0f2cf8a623e6d57a768bcf062c9094");
 
-const SUITE: Suite = Suite {
-    upgrade: BaseUpgrade::Denim,
-    roots: Roots {
-        create_allowlist: b256!("d3897ed8f0dd86ed6a036e2c1386e43d3a54adfc3cf79a05bdd69fbabcdf402f"),
-        create_blocklist: b256!("5ff0dab60b6daec34cbc6135f09097ddbbe31c6f662d4cdd9c6c4c7b5a589556"),
-        create_with_accounts: b256!(
-            "5d5964977121364f0c16ef145e1edcafe296cfed6e5a932506cb10a35fa969c1"
-        ),
-        create_with_accounts_blocklist: b256!(
-            "a7935cb41217a504a2ca9bd9517aebaaef9d54fe58f685bd569a590749f3d569"
-        ),
-        renounce_admin: b256!("5d31ed7e17637df947521d71d43d5d9b93e75b070e6ffeee6e442ac9a2ce0e5b"),
-        stage_finalize_admin: b256!(
-            "8af193788c98e688ce3bb069b241f1fea51bd8dc6d9aa95995bcd956071a111d"
-        ),
-        update_allowlist: b256!("ae7e56989c3a1dab0b1de0b272dad0381a62414917d9fd82541f35764087748e"),
-        update_allowlist_remove: b256!(
-            "26874cf1f9e3b7a06e33cc25b500e0fe8fc03c084bb2d6eee390e6adb5cb879d"
-        ),
-        update_blocklist: b256!("a7935cb41217a504a2ca9bd9517aebaaef9d54fe58f685bd569a590749f3d569"),
-    },
-};
+const SUITE: Suite = Suite { upgrade: BaseUpgrade::Denim, roots: V1_ROOTS };
 
 golden_tests!(policy, SUITE);
 golden_tests!(policy_v2_plus, SUITE);

@@ -747,86 +747,10 @@ impl<S: StablecoinAccounting, A: PolicyAccounting> Stablecoin<S, A> for Stableco
 
 #[cfg(test)]
 mod tests {
-    use alloy_primitives::{Address, U256};
-    use base_precompile_storage::{BasePrecompileError, Result};
-    use rstest::rstest;
-
-    use super::super::test_helpers::{self, Tok, token};
-    use crate::{
-        B20TokenRole, IB20, Stablecoin, StablecoinV2,
-        common::token_test_helpers::{
-            self, ADMIN, ALICE, BOB, Cases, MEMO, fund, grant, make_seizable,
-        },
-    };
-
-    const LOGIC: StablecoinV2 = StablecoinV2;
-    const SUITE: Cases<StablecoinV2, test_helpers::Tok> =
-        Cases { logic: LOGIC, token: test_helpers::token, address: test_helpers::TOKEN };
-
-    token_test_helpers::token_tests!(SUITE);
-    token_test_helpers::token_v2_plus_tests!(SUITE);
-    token_test_helpers::seize_receiver_tests!(SUITE);
-    test_helpers::stablecoin_tests!(SUITE);
+    use crate::common::test_utils::fixtures::check_domain;
 
     #[test]
     fn domain_typehash_matches_eip712_domain_type() {
-        token_test_helpers::check_domain(super::DOMAIN_TYPEHASH, super::VERSION);
-    }
-
-    #[rstest]
-    #[case::transfer_reverts_on_zero_receiver(
-        10,
-        |tok: &mut Tok| LOGIC.transfer(tok, ALICE, Address::ZERO, U256::from(1u64), true),
-        BasePrecompileError::revert(IB20::InvalidReceiver { receiver: Address::ZERO })
-    )]
-    #[case::transfer_reverts_on_insufficient_balance(
-        10,
-        |tok: &mut Tok| LOGIC.transfer(tok, ALICE, BOB, U256::from(50u64), true),
-        BasePrecompileError::revert(IB20::InsufficientBalance {
-            sender: ALICE,
-            balance: U256::from(10u64),
-            needed: U256::from(50u64),
-        })
-    )]
-    #[case::approve_reverts_on_zero_spender(
-        0,
-        |tok: &mut Tok| LOGIC.approve(tok, ALICE, Address::ZERO, U256::from(1u64)),
-        BasePrecompileError::revert(IB20::InvalidSpender { spender: Address::ZERO })
-    )]
-    #[case::burn_blocked_reverts_when_account_not_blocked(
-        100,
-        |tok: &mut Tok| LOGIC.burn_blocked(tok, ADMIN, ALICE, U256::from(1u64), true),
-        BasePrecompileError::revert(IB20::AccountNotBlocked { account: ALICE })
-    )]
-    #[case::seize_reverts_on_zero_receiver(
-        0,
-        |tok: &mut Tok| {
-            make_seizable(tok);
-            grant(tok, B20TokenRole::Seize.id(), ADMIN);
-            LOGIC.seize_with_memo(tok, ADMIN, ALICE, Address::ZERO, U256::from(1u64), MEMO)
-        },
-        BasePrecompileError::revert(IB20::InvalidReceiver { receiver: Address::ZERO })
-    )]
-    #[case::update_supply_cap_reverts_below_current_supply(
-        500,
-        |tok: &mut Tok| LOGIC.update_supply_cap(tok, ADMIN, U256::from(100u64), true),
-        BasePrecompileError::revert(IB20::InvalidSupplyCap {
-            currentSupply: U256::from(500u64),
-            proposedCap: U256::from(100u64),
-        })
-    )]
-    fn invalid_operation_reverts(
-        #[case] balance: u64,
-        #[case] operation: fn(&mut Tok) -> Result<()>,
-        #[case] expected_error: BasePrecompileError,
-    ) {
-        let mut token = token();
-        fund(&mut token, ALICE, U256::from(balance));
-        assert_eq!(operation(&mut token).unwrap_err(), expected_error);
-    }
-
-    #[test]
-    fn paused_features_reports_active_set() {
-        SUITE.paused_features_reports_active_set();
+        check_domain(super::DOMAIN_TYPEHASH, super::VERSION);
     }
 }
