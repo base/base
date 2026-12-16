@@ -1034,10 +1034,9 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
                                 .map(|tx| Bid::with_tip_backing(&tx.transaction, true))
                                 .chain(lane.run_bid)
                                 .reduce(Bid::min)
-                            && let Some(received) =
-                                Self::bottleneck_since(lane, remaining, prefix_bid, |tx| {
-                                    Bid::with_tip_backing(&tx.transaction, true)
-                                })
+                            && let Some(received) = Self::bottleneck_since(lane, remaining, |tx| {
+                                Bid::with_tip_backing(&tx.transaction, true)
+                            })
                         {
                             if let Some(orig) = self.lane_candidates.get(&id) {
                                 superseded_hashes.insert(orig.hash);
@@ -1072,13 +1071,12 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
                         })
                         .chain(lane.run_bid)
                         .reduce(Bid::min)
-                    && let Some(received) =
-                        Self::bottleneck_since(lane, remaining, prefix_bid, |tx| {
-                            Bid::with_tip_backing(
-                                &tx.transaction,
-                                tx.transaction.coinbase_tip_backed() || sender_backed,
-                            )
-                        })
+                    && let Some(received) = Self::bottleneck_since(lane, remaining, |tx| {
+                        Bid::with_tip_backing(
+                            &tx.transaction,
+                            tx.transaction.coinbase_tip_backed() || sender_backed,
+                        )
+                    })
                 {
                     let prefix_gapless = remaining <= lane.consecutive_pending_len();
                     let prev_key = self.eviction_key(prev_tx, prefix_bid, prefix_gapless, received);
@@ -1210,20 +1208,20 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         self.eviction_order.first(self.base_fee)
     }
 
-    /// The seniority a lane's eviction candidate dates from. The lane's
-    /// bottleneck bid — what its members plus the run in front of them pay —
-    /// became what it is when its last component minimum was set, so the
-    /// candidate dates from the receive time of the member whose arrival set
-    /// the final component: a lane whose cheap head arrived last dates from
-    /// the head, not from its older tail. A component held strictly cheaper
-    /// by the external run in front of the lane predates every member, so it
-    /// does not date the candidate; when the run holds every component
-    /// cheaper, the builder reaches the lane through its head, which dates
-    /// it. The candidate dates no earlier than its own tail, whatever its
-    /// members or the run predate. Every member bidding the complete
-    /// `bottleneck` (including the run's minima) must also win the builder's
-    /// arrival-time tie before the tail can be included. Use the latest such
-    /// arrival, without resetting seniority for partial ties.
+    /// The seniority a lane's eviction candidate dates from. The builder
+    /// reaches the tail only after every member in front of it, and a member
+    /// holding the minimum of the component that ranks the lane's bottleneck
+    /// bid — what its members plus the run in front of them pay — must first
+    /// win the builder's arrival-time tie at that bid. So each component
+    /// dates from the latest arrival among the members that hold its
+    /// minimum, and the candidate from the latest of the three: a lane whose
+    /// cheap head arrived last dates from the head, not from its older tail,
+    /// even when the head matches the tail on one component alone. A
+    /// component held strictly cheaper by the external run in front of the
+    /// lane predates every member, so it does not date the candidate; when
+    /// the run holds every component cheaper, the builder reaches the lane
+    /// through its head, which dates it. The candidate dates no earlier than
+    /// its own tail, whatever its members or the run predate.
     ///
     /// The dating is taken over the whole bid, not just the component that
     /// binds the candidate's eviction group, because that component changes
@@ -1240,45 +1238,40 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     fn bottleneck_since(
         lane: &NonceLane<T>,
         remaining: usize,
-        bottleneck: Bid,
         member_bid: impl Fn(&ValidPoolTransaction<T>) -> Bid,
     ) -> Option<Reverse<Instant>> {
         let members = lane.transactions.values().take(remaining);
         let head = members.clone().next()?;
         let head_bid = member_bid(head);
-        // When each component of the minimum was first reached, in receive
-        // order: the receive time of the member that set it, or first held it.
+        // When each component of the minimum was last bid: the latest receive
+        // time among the members that hold it.
         let mut min = head_bid;
         let mut setters = [Some(head.timestamp); 3];
         // The candidate arrives no earlier than its own tail, whatever the
         // lane's bottleneck predates: dating an old head's arrival would rank
         // a late tail senior to a standalone transaction of equal bid that
         // arrived between them.
-        let mut latest_match = None;
         let mut tail = head.timestamp;
         for member in members {
             tail = member.timestamp;
             let bid = member_bid(member);
-            if bid == bottleneck {
-                latest_match = latest_match.max(Some(member.timestamp));
-            }
             if bid.fee_cap < min.fee_cap {
                 min.fee_cap = bid.fee_cap;
                 setters[0] = Some(member.timestamp);
             } else if bid.fee_cap == min.fee_cap {
-                setters[0] = setters[0].map(|at| at.min(member.timestamp));
+                setters[0] = setters[0].map(|at| at.max(member.timestamp));
             }
             if bid.tip < min.tip {
                 min.tip = bid.tip;
                 setters[1] = Some(member.timestamp);
             } else if bid.tip == min.tip {
-                setters[1] = setters[1].map(|at| at.min(member.timestamp));
+                setters[1] = setters[1].map(|at| at.max(member.timestamp));
             }
             if bid.tip_fee_cap < min.tip_fee_cap {
                 min.tip_fee_cap = bid.tip_fee_cap;
                 setters[2] = Some(member.timestamp);
             } else if bid.tip_fee_cap == min.tip_fee_cap {
-                setters[2] = setters[2].map(|at| at.min(member.timestamp));
+                setters[2] = setters[2].map(|at| at.max(member.timestamp));
             }
         }
         // The run in front of the lane holds a component cheaper than every
@@ -1295,8 +1288,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
                 setters[2] = None;
             }
         }
-        let since =
-            setters.into_iter().flatten().chain(latest_match).max().unwrap_or(head.timestamp);
+        let since = setters.into_iter().flatten().max().unwrap_or(head.timestamp);
         Some(Reverse(since.max(tail)))
     }
 
@@ -1408,7 +1400,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
                 .values()
                 .next()
                 .is_some_and(|member| member.transaction.coinbase_tip_backed());
-            let received = Self::bottleneck_since(lane, usize::MAX, bid, |tx| {
+            let received = Self::bottleneck_since(lane, usize::MAX, |tx| {
                 Bid::with_tip_backing(&tx.transaction, backed)
             });
             if let Some(received) = received {
@@ -3740,10 +3732,11 @@ mod tests {
     #[rstest::rstest]
     #[case::identical_bid(100, 500, None, true)]
     #[case::higher_bid(200, 600, None, false)]
-    #[case::shared_cap_only(200, 500, None, false)]
-    #[case::shared_tip_only(100, 600, None, false)]
+    #[case::shared_cap_only(200, 500, None, true)]
+    #[case::shared_tip_only(100, 600, None, true)]
     #[case::split_minima(200, 300, None, true)]
-    #[case::run_sets_cap(100, 500, Some(300), false)]
+    #[case::run_sets_cap(100, 500, Some(300), true)]
+    #[case::run_holds_shared_cap(200, 500, Some(300), false)]
     #[case::run_matches_bid(100, 500, Some(500), true)]
     fn late_head_seniority_after_tail_eviction(
         #[case] head_tip: u128,
@@ -3773,6 +3766,8 @@ mod tests {
         );
         // A cheaper last nonce is evicted first, so the remaining prefix must
         // be ranked afresh against the standalone transaction's tip of 100.
+        // A head tying the tail on one component alone still dates the lane:
+        // which component ranks it changes with the base fee.
         let last = valid_pool_transaction_at(
             signed_channel_tx(&sender, key, first + 2, 50),
             now + std::time::Duration::from_secs(3),
@@ -3787,7 +3782,7 @@ mod tests {
     }
 
     #[test]
-    fn backed_head_matching_only_tip_and_fee_cap_keeps_tail_seniority() {
+    fn backed_head_matching_only_tip_and_fee_cap_dates_the_lane() {
         let mut pool = capped_pool(2);
         let sender = signer();
         let key = U256::from(1);
@@ -3798,19 +3793,74 @@ mod tests {
             signed_channel_tx_with_tip(&signer(), key, 0, 100, 500),
             now + std::time::Duration::from_secs(1),
         );
+        let tail_hash = *tail.hash();
         let other_hash = *other.hash();
         // Once backed, the head also tips 100 per gas, but that tip is not
-        // limited by the fee cap, unlike the tail's priority fee.
+        // limited by the fee cap, unlike the tail's priority fee. The builder
+        // still picks the earlier standalone before the head at that tip, so
+        // the lane dates from its head.
         let head = valid_pool_transaction_at(
             signed_coinbase_tip_tx(&sender, key, 0, 5_000_000, 0, 500),
             now + std::time::Duration::from_secs(2),
         );
+        let head_hash = *head.hash();
         pool.insert_validated(tail, 0).unwrap();
         pool.insert_validated(other, 0).unwrap();
         pool.insert_validated(head, 0).unwrap();
         pool.apply_balance_updates([(sender.address(), U256::MAX)]);
 
-        assert_eq!(evicted_hashes(&mut pool), [other_hash]);
+        let built: Vec<_> = pool
+            .best_transactions(BaseOrdering::coinbase_tip(), 0, false)
+            .map(|transaction| *transaction.hash())
+            .collect();
+        assert_eq!(built, [other_hash, head_hash, tail_hash]);
+        assert_eq!(evicted_hashes(&mut pool), [tail_hash]);
+    }
+
+    #[rstest::rstest]
+    #[case::one_more_wei_of_fee_cap(100, 501, 0)]
+    #[case::higher_tip_capped_by_the_base_fee(200, 500, 450)]
+    fn a_late_head_tying_its_tail_on_the_ranking_component_dates_the_lane(
+        #[case] head_tip: u128,
+        #[case] head_cap: u128,
+        #[case] base_fee: u64,
+    ) {
+        let mut pool = capped_pool(2);
+        pool.set_base_fee(base_fee);
+        let now = Instant::now();
+        let lane_signer = signer();
+        let key = U256::from(1);
+
+        // The late head differs from its older tail and from the standalone
+        // on a bid component the builder does not rank by at this base fee,
+        // and ties them on the one it does. The builder breaks that tie by
+        // arrival, so it picks the earlier standalone before the head, and
+        // the lane's tail is its last pick.
+        let tail = valid_pool_transaction_at(
+            signed_channel_tx_with_tip(&lane_signer, key, 1, 100, 500),
+            now,
+        );
+        let tail_hash = *tail.hash();
+        let standalone = valid_pool_transaction_at(
+            signed_channel_tx_with_tip(&signer(), key, 0, 100, 500),
+            now + std::time::Duration::from_secs(1),
+        );
+        let standalone_hash = *standalone.hash();
+        let head = valid_pool_transaction_at(
+            signed_channel_tx_with_tip(&lane_signer, key, 0, head_tip, head_cap),
+            now + std::time::Duration::from_secs(2),
+        );
+        let head_hash = *head.hash();
+        pool.insert_validated(tail, 0).unwrap();
+        pool.insert_validated(standalone, 0).unwrap();
+        pool.insert_validated(head, 0).unwrap();
+
+        let built: Vec<_> = pool
+            .best_transactions(BaseOrdering::coinbase_tip(), base_fee, false)
+            .map(|transaction| *transaction.hash())
+            .collect();
+        assert_eq!(built, [standalone_hash, head_hash, tail_hash]);
+        assert_eq!(evicted_hashes(&mut pool), [tail_hash]);
     }
 
     #[test]
