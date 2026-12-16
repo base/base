@@ -3594,6 +3594,8 @@ dependencies = [
  "base-common-genesis",
  "base-common-l1-fees",
  "base-common-precompiles",
+ "base-execution-base-tx",
+ "base-precompile-storage",
  "evm2",
  "revm",
 ]

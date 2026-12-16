@@ -349,13 +349,20 @@ fn base_tx_block_gas_reservation_includes_payer_auth() {
     // The block admits the 100k gas limit alone, but not once the payer-auth reservation is added.
     let mut executor = executor_with_block_gas_limit(BaseSpecId::new(BaseUpgrade::Cobalt), 105_000);
     let err = executor
-        .execute_transaction(&Recovered::new_unchecked(BaseTxEnvelope::Base(signed), SENDER))
+        .execute_transaction(&Recovered::new_unchecked(base_tx_envelope(signed), SENDER))
         .expect_err("payer-auth reservation pushes the Base tx over the block gas limit");
     assert!(format!("{err}").contains("more than the block's available gas"), "got: {err}");
 }
 
+/// The execution envelope of `signed`, carrying its EIP-2718 encoding.
+fn base_tx_envelope(signed: TxBaseSigned) -> BaseTxEnvelope {
+    use alloy_eips::Encodable2718;
+    let encoded = base_common_consensus::BaseTxEnvelope::Base(signed.clone()).encoded_2718();
+    BaseTxEnvelope::base_tx(signed, encoded.into())
+}
+
 #[test]
-fn rejects_base_tx_before_execution() {
+fn rejects_base_tx_transaction_before_everest() {
     let signed = TxBaseSigned::new(
         TxBase { gas_limit: 100_000, sender: Some(SENDER), ..Default::default() },
         Bytes::from(TxBaseConstants::K1_AUTHENTICATOR.to_vec()),
@@ -364,9 +371,9 @@ fn rejects_base_tx_before_execution() {
     let mut executor =
         executor_with_block_gas_limit(BaseSpecId::new(BaseUpgrade::Cobalt), 30_000_000);
     let err = executor
-        .execute_transaction(&Recovered::new_unchecked(BaseTxEnvelope::Base(signed), SENDER))
-        .expect_err("Base transaction execution is not supported by this engine");
-    assert!(format!("{err}").contains("Base transaction execution is not supported"), "got: {err}");
+        .execute_transaction(&Recovered::new_unchecked(base_tx_envelope(signed), SENDER))
+        .expect_err("Base transactions are not active before Everest");
+    assert!(format!("{err}").contains("not active before Everest"), "got: {err}");
     assert!(executor.receipts().is_empty(), "a rejected transaction has no receipt");
 }
 
