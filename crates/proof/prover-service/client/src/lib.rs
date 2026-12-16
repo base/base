@@ -8,6 +8,12 @@ pub use config::{
 mod error;
 pub use error::ProverServiceClientError;
 
+mod retry;
+pub use retry::retry;
+
+#[cfg(test)]
+pub mod test_utils;
+
 mod requester;
 pub use requester::{ProofRequesterClient, ProofRequesterProvider};
 

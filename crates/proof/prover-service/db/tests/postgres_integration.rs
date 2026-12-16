@@ -22,8 +22,8 @@ use base_prover_service_db::{
     CompleteClaimedProofJob, CreateProofRequest, CreateProofRequestError,
     CreateProofRequestOutcome, DeleteProofRequestOutcome, FailExpiredProofJobs, HeartbeatOutcome,
     HeartbeatProofJob, ProofJob, ProofJobStatus, ProofRequestPage, ProofRequestRepo, ProofStatus,
-    ProofType, RecordSessionOutcome, RetryOutcome, SessionStatus, SessionType, SubmitProofOutcome,
-    TeeKind, WorkerSessionUpsert, ZkVmKind,
+    RecordSessionOutcome, RetryOutcome, SessionStatus, SessionType, SubmitProofOutcome, TeeKind,
+    WorkerSessionUpsert, ZkVmKind,
 };
 use base_prover_service_protocol::{
     PROOF_REQUEST_CANCELLED_MESSAGE, ProofRequest as ProtocolProofRequest,
@@ -54,20 +54,43 @@ const TEST_ABANDON_COOLDOWN_BASE_SECONDS: u32 = 30;
 const COOLDOWN_TEST_MAX_ATTEMPTS: u32 = 5;
 
 /// Connect to the test database using `DATABASE_URL` env var.
-async fn test_pool() -> PgPool {
+async fn test_repo() -> (PgPool, ProofRequestRepo) {
     let url = std::env::var("DATABASE_URL")
         .unwrap_or_else(|_| "postgres://prover:prover@localhost:5433/prover".to_string());
 
-    PgPoolOptions::new()
+    let pool = PgPoolOptions::new()
         .max_connections(5)
         .acquire_timeout(Duration::from_secs(5))
         .connect(&url)
         .await
-        .expect("Failed to connect to test database — is Postgres running?")
+        .expect("Failed to connect to test database — is Postgres running?");
+    let repo = ProofRequestRepo::new(pool.clone());
+    (pool, repo)
 }
 
-const fn test_repo(pool: PgPool) -> ProofRequestRepo {
-    ProofRequestRepo::new(pool)
+async fn enqueue(repo: &ProofRequestRepo, request: CreateProofRequest) -> Uuid {
+    let outcome =
+        repo.create_for_worker_queue(request, TEST_MAX_PROOF_RETRIES, true).await.unwrap();
+    let CreateProofRequestOutcome::Created(id) = outcome else {
+        panic!("expected a new request, got {outcome:?}")
+    };
+    id
+}
+
+async fn claim_job_for(repo: &ProofRequestRepo, claim: ClaimProofJob) -> ProofJob {
+    repo.claim_next_proof_job(claim).await.unwrap().expect("expected an eligible job")
+}
+
+fn running_session(job: &ProofJob, backend_id: &str) -> WorkerSessionUpsert {
+    WorkerSessionUpsert {
+        session_id: job.session_id.clone(),
+        lock_id: job.lock_id.expect("claimed job has lock"),
+        worker_id: job.worker_id.clone().expect("claimed job has owner"),
+        session_type: SessionType::Stark,
+        backend_session_id: backend_id.to_owned(),
+        status: SessionStatus::Running,
+        error_message: None,
+    }
 }
 
 fn compressed_request() -> CreateProofRequest {
@@ -197,98 +220,30 @@ async fn insert_running_session(
 /// Create a request in RUNNING state with an associated proof session.
 /// Returns `(request_id, backend_session_id)`.
 async fn setup_running_request(pool: &PgPool, repo: &ProofRequestRepo) -> (Uuid, String) {
-    let id = repo.create(compressed_request()).await.unwrap();
+    let id = enqueue(repo, compressed_request()).await;
     set_request_state(pool, id, ProofStatus::Running, ProofJobStatus::Pending).await;
     let backend_id = format!("session-{}", Uuid::new_v4());
     insert_running_session(pool, id, SessionType::Stark, &backend_id).await;
     (id, backend_id)
 }
 
-// ============================================================
-// Basic CRUD tests
-// ============================================================
-
 #[tokio::test]
-#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
-async fn test_create_and_get_compressed() {
-    let pool = test_pool().await;
-    let repo = test_repo(pool);
-
-    let id = repo.create(compressed_request()).await.unwrap();
-    let req = repo.get(id).await.unwrap().expect("should find request");
-
-    assert_eq!(req.id, id);
-    assert_eq!(req.session_id, id.to_string());
-    assert_eq!(req.api_proof_type, ApiProofType::Compressed);
-    assert_eq!(req.zk_vm, Some(ZkVmKind::Sp1));
-    assert!(req.tee_kind.is_none());
-    serde_json::from_value::<ProtocolProofRequest>(req.request_payload.clone())
-        .expect("stored protocol request payload should deserialize");
-    assert_eq!(req.start_block_number, 100);
-    assert_eq!(req.number_of_blocks_to_prove, 5);
-    assert_eq!(req.sequence_window, Some(50));
-    assert_eq!(req.proof_type, Some(ProofType::OpSuccinctSp1ClusterCompressed));
-    assert_eq!(req.status, ProofStatus::Created);
-    assert!(req.stark_receipt.is_none());
-    assert!(req.snark_receipt.is_none());
-    assert!(req.error_message.is_none());
-    assert!(req.prover_address.is_none());
-    assert!(req.l1_head.is_none());
-    assert!(req.completed_at.is_none());
-    assert_eq!(req.retry_count, 0);
-}
-
-#[tokio::test]
-#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
-async fn test_create_and_get_snark() {
-    let pool = test_pool().await;
-    let repo = test_repo(pool);
-
-    let id = repo.create(snark_request()).await.unwrap();
-    let req = repo.get(id).await.unwrap().expect("should find request");
-
-    assert_eq!(req.start_block_number, 200);
-    assert_eq!(req.number_of_blocks_to_prove, 10);
-    assert_eq!(req.proof_type, Some(ProofType::OpSuccinctSp1ClusterSnarkPlonk));
-    assert_eq!(req.prover_address.as_deref(), Some("0x1234567890abcdef1234567890abcdef12345678"));
-    assert_eq!(
-        req.l1_head.as_deref(),
-        Some("0xabcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890")
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
-async fn test_create_with_session_id() {
-    let pool = test_pool().await;
-    let repo = test_repo(pool);
-
-    let explicit_id = Uuid::new_v4();
-    let mut req = compressed_request();
-    set_request_session_id(&mut req, explicit_id.to_string());
-
-    let id = repo.create(req).await.unwrap();
-    assert_eq!(id, explicit_id);
-
-    let fetched = repo.get(id).await.unwrap().expect("should find request");
-    assert_eq!(fetched.id, explicit_id);
-    assert_eq!(fetched.session_id, explicit_id.to_string());
-}
-
-#[tokio::test]
-#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+#[ignore = "requires migrated Postgres; run serially (see module docs)"]
 async fn test_create_with_uppercase_session_id_is_canonicalized() {
-    let pool = test_pool().await;
-    let repo = test_repo(pool);
+    let (_, repo) = test_repo().await;
 
     let explicit_id = Uuid::new_v4();
     let mut req = compressed_request();
     set_request_session_id(&mut req, explicit_id.to_string().to_uppercase());
 
-    let id = repo.create(req).await.unwrap();
+    let id = enqueue(&repo, req).await;
     assert_eq!(id, explicit_id);
 
-    let fetched = repo.get(id).await.unwrap().expect("should find request by UUID session ID");
+    let fetched = repo
+        .get_by_session_id(&id.to_string())
+        .await
+        .unwrap()
+        .expect("should find request by UUID session ID");
     assert_eq!(fetched.id, explicit_id);
     assert_eq!(fetched.session_id, explicit_id.to_string());
 
@@ -298,10 +253,9 @@ async fn test_create_with_uppercase_session_id_is_canonicalized() {
 }
 
 #[tokio::test]
-#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
-async fn test_legacy_rollout_request_without_protocol_storage_is_readable_and_replayable() {
-    let pool = test_pool().await;
-    let repo = test_repo(pool.clone());
+#[ignore = "requires migrated Postgres; run serially (see module docs)"]
+async fn test_legacy_request_requires_payload_but_can_omit_protocol_discriminators() {
+    let (pool, repo) = test_repo().await;
 
     let explicit_id = Uuid::new_v4();
     let mut req = compressed_request();
@@ -328,11 +282,26 @@ async fn test_legacy_rollout_request_without_protocol_storage_is_readable_and_re
     .await
     .unwrap();
 
-    let fetched = repo.get(explicit_id).await.unwrap().expect("should synthesize protocol fields");
+    // A missing payload cannot safely supply the proof interval. Only the API type, VM and session ID have fallbacks.
+    let error = repo.get_by_session_id(&explicit_id.to_string()).await.unwrap_err();
+    assert!(
+        matches!(error, sqlx::Error::Protocol(message) if message.contains("no request_payload"))
+    );
+    sqlx::query("UPDATE proof_requests SET request_payload = $1 WHERE id = $2")
+        .bind(serde_json::to_value(&req.request_payload).unwrap())
+        .bind(explicit_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let fetched = repo
+        .get_by_session_id(&explicit_id.to_string())
+        .await
+        .unwrap()
+        .expect("should synthesize protocol fields");
     assert_eq!(fetched.api_proof_type, ApiProofType::Compressed);
     assert_eq!(fetched.zk_vm, Some(ZkVmKind::Sp1));
     serde_json::from_value::<ProtocolProofRequest>(fetched.request_payload)
-        .expect("synthesized protocol request payload should deserialize");
+        .expect("stored protocol request payload should deserialize");
 
     let (proofs, _) = repo
         .list_with_offset(&[ProofStatus::Created], ProofRequestPage::try_new(10_000, 0).unwrap())
@@ -349,27 +318,16 @@ async fn test_legacy_rollout_request_without_protocol_storage_is_readable_and_re
     assert_eq!(outcome, CreateProofRequestOutcome::Replayed(explicit_id));
 }
 
-#[tokio::test]
-#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
-async fn test_get_nonexistent_returns_none() {
-    let pool = test_pool().await;
-    let repo = test_repo(pool);
-
-    let result = repo.get(Uuid::new_v4()).await.unwrap();
-    assert!(result.is_none());
-}
-
 // ============================================================
 // Proof session tests
 // ============================================================
 
 #[tokio::test]
-#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+#[ignore = "requires migrated Postgres; run serially (see module docs)"]
 async fn test_get_sessions_for_request() {
-    let pool = test_pool().await;
-    let repo = test_repo(pool.clone());
+    let (pool, repo) = test_repo().await;
 
-    let req_id = repo.create(snark_request()).await.unwrap();
+    let req_id = enqueue(&repo, snark_request()).await;
 
     insert_running_session(&pool, req_id, SessionType::Stark, &format!("stark-{}", Uuid::new_v4()))
         .await;
@@ -387,12 +345,11 @@ async fn test_get_sessions_for_request() {
 // ============================================================
 
 #[tokio::test]
-#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+#[ignore = "requires migrated Postgres; run serially (see module docs)"]
 async fn test_retry_or_fail_stuck_request_retries() {
-    let pool = test_pool().await;
-    let repo = test_repo(pool.clone());
+    let (pool, repo) = test_repo().await;
 
-    let id = repo.create(compressed_request()).await.unwrap();
+    let id = enqueue(&repo, compressed_request()).await;
     set_request_state(&pool, id, ProofStatus::Pending, ProofJobStatus::Pending).await;
     sqlx::query(
         r#"
@@ -419,7 +376,7 @@ async fn test_retry_or_fail_stuck_request_retries() {
     let outcome = repo.retry_or_fail_stuck_request(id, 3, "stuck in PENDING").await.unwrap();
     assert!(matches!(outcome, RetryOutcome::Retried));
 
-    let req = repo.get(id).await.unwrap().unwrap();
+    let req = repo.get_by_session_id(&id.to_string()).await.unwrap().unwrap();
     assert_eq!(req.status, ProofStatus::Created);
     assert_eq!(req.retry_count, 1);
     assert!(req.error_message.is_none());
@@ -432,12 +389,11 @@ async fn test_retry_or_fail_stuck_request_retries() {
 }
 
 #[tokio::test]
-#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+#[ignore = "requires migrated Postgres; run serially (see module docs)"]
 async fn test_retry_or_fail_stuck_request_retries_tee_request() {
-    let pool = test_pool().await;
-    let repo = test_repo(pool.clone());
+    let (pool, repo) = test_repo().await;
 
-    let id = repo.create(tee_request()).await.unwrap();
+    let id = enqueue(&repo, tee_request()).await;
     set_request_state(&pool, id, ProofStatus::Pending, ProofJobStatus::Pending).await;
 
     let stuck_requests = repo.get_stuck_requests(-1).await.unwrap();
@@ -449,19 +405,18 @@ async fn test_retry_or_fail_stuck_request_retries_tee_request() {
     let outcome = repo.retry_or_fail_stuck_request(id, 3, "stuck in PENDING").await.unwrap();
     assert!(matches!(outcome, RetryOutcome::Retried));
 
-    let req = repo.get(id).await.unwrap().unwrap();
+    let req = repo.get_by_session_id(&id.to_string()).await.unwrap().unwrap();
     assert_eq!(req.status, ProofStatus::Created);
     assert_eq!(req.retry_count, 1);
     assert!(req.proof_type.is_none());
 }
 
 #[tokio::test]
-#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+#[ignore = "requires migrated Postgres; run serially (see module docs)"]
 async fn test_retry_or_fail_stuck_request_exhausted() {
-    let pool = test_pool().await;
-    let repo = test_repo(pool.clone());
+    let (pool, repo) = test_repo().await;
 
-    let id = repo.create(compressed_request()).await.unwrap();
+    let id = enqueue(&repo, compressed_request()).await;
 
     // Retry 3 times: each cycle is claim → retry (resets to CREATED) → claim again
     for i in 0..3 {
@@ -482,17 +437,16 @@ async fn test_retry_or_fail_stuck_request_exhausted() {
     assert_eq!(job.job_status, ProofJobStatus::Failed);
     assert!(job.completed_at.is_some());
 
-    let req = repo.get(id).await.unwrap().unwrap();
+    let req = repo.get_by_session_id(&id.to_string()).await.unwrap().unwrap();
     assert_eq!(req.status, ProofStatus::Failed);
     assert!(req.error_message.as_deref().unwrap().contains("max retries exceeded"));
     assert!(req.completed_at.is_some());
 }
 
 #[tokio::test]
-#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+#[ignore = "requires migrated Postgres; run serially (see module docs)"]
 async fn test_retry_or_fail_stuck_request_wrong_state() {
-    let pool = test_pool().await;
-    let repo = test_repo(pool.clone());
+    let (pool, repo) = test_repo().await;
 
     let (id, _backend_id) = setup_running_request(&pool, &repo).await;
 
@@ -500,15 +454,14 @@ async fn test_retry_or_fail_stuck_request_wrong_state() {
     let outcome = repo.retry_or_fail_stuck_request(id, 3, "stuck").await.unwrap();
     assert!(matches!(outcome, RetryOutcome::Skipped));
 
-    let req = repo.get(id).await.unwrap().unwrap();
+    let req = repo.get_by_session_id(&id.to_string()).await.unwrap().unwrap();
     assert_eq!(req.status, ProofStatus::Running); // unchanged
 }
 
 #[tokio::test]
-#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+#[ignore = "requires migrated Postgres; run serially (see module docs)"]
 async fn test_get_stuck_requests_includes_migration_parked_running_request() {
-    let pool = test_pool().await;
-    let repo = test_repo(pool.clone());
+    let (pool, repo) = test_repo().await;
 
     let (id, _backend_id) = setup_running_request(&pool, &repo).await;
     sqlx::query(
@@ -528,10 +481,9 @@ async fn test_get_stuck_requests_includes_migration_parked_running_request() {
 }
 
 #[tokio::test]
-#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+#[ignore = "requires migrated Postgres; run serially (see module docs)"]
 async fn test_retry_or_fail_stuck_request_requeues_migration_parked_running_request() {
-    let pool = test_pool().await;
-    let repo = test_repo(pool.clone());
+    let (pool, repo) = test_repo().await;
 
     let (id, backend_id) = setup_running_request(&pool, &repo).await;
     sqlx::query(
@@ -547,7 +499,7 @@ async fn test_retry_or_fail_stuck_request_requeues_migration_parked_running_requ
 
     assert!(matches!(outcome, RetryOutcome::Retried));
 
-    let req = repo.get(id).await.unwrap().unwrap();
+    let req = repo.get_by_session_id(&id.to_string()).await.unwrap().unwrap();
     assert_eq!(req.status, ProofStatus::Created);
     assert_eq!(req.retry_count, 1);
     assert!(req.error_message.is_none());
@@ -598,10 +550,9 @@ async fn drive_to_failed(pool: &PgPool, id: Uuid, error_message: &str) {
 }
 
 #[tokio::test]
-#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+#[ignore = "requires migrated Postgres; run serially (see module docs)"]
 async fn test_create_for_worker_queue_creates_claimable_job() {
-    let pool = test_pool().await;
-    let repo = test_repo(pool);
+    let (_, repo) = test_repo().await;
 
     drain_claimable_compressed_jobs(&repo).await;
     let explicit_id = Uuid::new_v4();
@@ -611,19 +562,15 @@ async fn test_create_for_worker_queue_creates_claimable_job() {
     let outcome = repo.create_for_worker_queue(req, TEST_MAX_PROOF_RETRIES, true).await.unwrap();
     assert!(matches!(outcome, CreateProofRequestOutcome::Created(id) if id == explicit_id));
 
-    let job = repo
-        .claim_next_proof_job(compressed_claim("worker-queue-create", 3))
-        .await
-        .unwrap()
-        .expect("worker-created compressed job should be claimable");
+    let job = claim_job_for(&repo, compressed_claim("worker-queue-create", 3)).await;
     assert_eq!(job.id, explicit_id);
     assert_eq!(job.job_status, ProofJobStatus::Claimed);
 }
 
 #[tokio::test]
-#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+#[ignore = "requires migrated Postgres; run serially (see module docs)"]
 async fn test_create_for_worker_queue_accepts_tee_requests() {
-    let repo = test_repo(test_pool().await);
+    let (_, repo) = test_repo().await;
 
     drain_claimable_tee_jobs(&repo).await;
     let explicit_id = format!("tee-worker-queue-{}", Uuid::new_v4());
@@ -633,25 +580,22 @@ async fn test_create_for_worker_queue_accepts_tee_requests() {
     let outcome = repo.create_for_worker_queue(req, TEST_MAX_PROOF_RETRIES, true).await.unwrap();
     let id = outcome.id();
 
-    let row = repo.get(id).await.unwrap().expect("TEE request should be stored");
+    let row =
+        repo.get_by_session_id(&explicit_id).await.unwrap().expect("TEE request should be stored");
     assert_eq!(row.session_id, explicit_id);
     assert_eq!(row.api_proof_type, ApiProofType::Tee);
     assert!(row.proof_type.is_none());
 
-    let job = repo
-        .claim_next_proof_job(tee_claim("tee-worker-queue-create", 3))
-        .await
-        .unwrap()
-        .expect("worker-created TEE job should be claimable");
+    let job = claim_job_for(&repo, tee_claim("tee-worker-queue-create", 3)).await;
     assert_eq!(job.id, id);
     assert_eq!(job.job_status, ProofJobStatus::Claimed);
 }
 
 #[tokio::test]
-#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+#[ignore = "requires migrated Postgres; run serially (see module docs)"]
 async fn test_create_for_worker_queue_idempotent_for_legacy_null_backend() {
-    let pool = test_pool().await;
-    let repo = test_repo(pool.clone());
+    let (pool, repo) = test_repo().await;
+    drain_claimable_compressed_jobs(&repo).await;
 
     let explicit_id = Uuid::new_v4();
     let mut req = compressed_request();
@@ -668,19 +612,14 @@ async fn test_create_for_worker_queue_idempotent_for_legacy_null_backend() {
 
     assert!(matches!(first, CreateProofRequestOutcome::Created(id) if id == explicit_id));
     assert!(matches!(second, CreateProofRequestOutcome::Replayed(id) if id == explicit_id));
-    let claimed = repo
-        .claim_next_proof_job(compressed_claim("legacy-cluster-worker", 3))
-        .await
-        .unwrap()
-        .expect("legacy NULL backend should be claimable as cluster");
+    let claimed = claim_job_for(&repo, compressed_claim("legacy-cluster-worker", 3)).await;
     assert_eq!(claimed.id, explicit_id);
 }
 
 #[tokio::test]
-#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+#[ignore = "requires migrated Postgres; run serially (see module docs)"]
 async fn test_create_for_worker_queue_rejects_backend_collision() {
-    let pool = test_pool().await;
-    let repo = test_repo(pool);
+    let (_, repo) = test_repo().await;
 
     let explicit_id = Uuid::new_v4();
     let mut cluster = compressed_request_at_with_backend(100, ZkBackend::Cluster);
@@ -696,10 +635,9 @@ async fn test_create_for_worker_queue_rejects_backend_collision() {
 }
 
 #[tokio::test]
-#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+#[ignore = "requires migrated Postgres; run serially (see module docs)"]
 async fn test_create_for_worker_queue_requeues_failed_row() {
-    let pool = test_pool().await;
-    let repo = test_repo(pool.clone());
+    let (pool, repo) = test_repo().await;
 
     let explicit_id = Uuid::new_v4();
     let mut req = compressed_request();
@@ -723,7 +661,7 @@ async fn test_create_for_worker_queue_requeues_failed_row() {
     let second = repo.create_for_worker_queue(req, TEST_MAX_PROOF_RETRIES, true).await.unwrap();
     assert!(matches!(second, CreateProofRequestOutcome::Requeued(id) if id == explicit_id));
 
-    let after = repo.get(explicit_id).await.unwrap().unwrap();
+    let after = repo.get_by_session_id(&explicit_id.to_string()).await.unwrap().unwrap();
     assert_eq!(after.status, ProofStatus::Created);
     assert_eq!(after.retry_count, 1);
     assert!(after.error_message.is_none());
@@ -741,10 +679,9 @@ async fn test_create_for_worker_queue_requeues_failed_row() {
 }
 
 #[tokio::test]
-#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+#[ignore = "requires migrated Postgres; run serially (see module docs)"]
 async fn test_create_for_worker_queue_does_not_requeue_failed_row_without_approval() {
-    let pool = test_pool().await;
-    let repo = test_repo(pool.clone());
+    let (pool, repo) = test_repo().await;
 
     let explicit_id = Uuid::new_v4();
     let mut req = compressed_request();
@@ -761,7 +698,7 @@ async fn test_create_for_worker_queue_does_not_requeue_failed_row_without_approv
         CreateProofRequestOutcome::RetryNotAllowed(id) if id == explicit_id
     ));
 
-    let after = repo.get(explicit_id).await.unwrap().unwrap();
+    let after = repo.get_by_session_id(&explicit_id.to_string()).await.unwrap().unwrap();
     assert_eq!(after.status, ProofStatus::Failed);
     assert_eq!(after.retry_count, 0);
     assert_eq!(after.error_message.as_deref(), Some("transient backend error"));
@@ -769,10 +706,9 @@ async fn test_create_for_worker_queue_does_not_requeue_failed_row_without_approv
 }
 
 #[tokio::test]
-#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+#[ignore = "requires migrated Postgres; run serially (see module docs)"]
 async fn test_create_for_worker_queue_replays_succeeded_row() {
-    let pool = test_pool().await;
-    let repo = test_repo(pool.clone());
+    let (pool, repo) = test_repo().await;
 
     let explicit_id = Uuid::new_v4();
     let mut req = compressed_request();
@@ -794,7 +730,7 @@ async fn test_create_for_worker_queue_replays_succeeded_row() {
     let second = repo.create_for_worker_queue(req, TEST_MAX_PROOF_RETRIES, true).await.unwrap();
     assert!(matches!(second, CreateProofRequestOutcome::Replayed(id) if id == explicit_id));
 
-    let after = repo.get(explicit_id).await.unwrap().unwrap();
+    let after = repo.get_by_session_id(&explicit_id.to_string()).await.unwrap().unwrap();
     assert_eq!(after.status, ProofStatus::Succeeded);
     assert_eq!(after.retry_count, 0);
     assert!(after.result_payload.is_some());
@@ -802,10 +738,9 @@ async fn test_create_for_worker_queue_replays_succeeded_row() {
 }
 
 #[tokio::test]
-#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+#[ignore = "requires migrated Postgres; run serially (see module docs)"]
 async fn test_create_for_worker_queue_rejects_succeeded_row_with_new_l1_head() {
-    let pool = test_pool().await;
-    let repo = test_repo(pool.clone());
+    let (pool, repo) = test_repo().await;
 
     let explicit_id = Uuid::new_v4();
     let mut req = compressed_request_with_l1_head(
@@ -838,9 +773,9 @@ async fn test_create_for_worker_queue_rejects_succeeded_row_with_new_l1_head() {
 }
 
 #[tokio::test]
-#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+#[ignore = "requires migrated Postgres; run serially (see module docs)"]
 async fn test_cancel_proof_request_by_session_id_rejects_tee_and_dry_run() {
-    let repo = test_repo(test_pool().await);
+    let (_, repo) = test_repo().await;
 
     let cluster_session = Uuid::new_v4().to_string();
     let mut cluster = compressed_request_at_with_backend(100, ZkBackend::Cluster);
@@ -871,20 +806,16 @@ async fn test_cancel_proof_request_by_session_id_rejects_tee_and_dry_run() {
 }
 
 #[tokio::test]
-#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+#[ignore = "requires migrated Postgres; run serially (see module docs)"]
 async fn test_cancel_proof_request_blocks_replay_and_worker_session_writes() {
-    let repo = test_repo(test_pool().await);
+    let (_, repo) = test_repo().await;
     drain_claimable_compressed_jobs(&repo).await;
 
     let session_id = Uuid::new_v4().to_string();
     let mut request = compressed_request();
     set_request_session_id(&mut request, session_id.clone());
     repo.create_for_worker_queue(request.clone(), TEST_MAX_PROOF_RETRIES, true).await.unwrap();
-    let claim = repo
-        .claim_next_proof_job(compressed_claim("cancel-worker", 1))
-        .await
-        .unwrap()
-        .expect("compressed job should be claimed");
+    let claim = claim_job_for(&repo, compressed_claim("cancel-worker", 1)).await;
     assert_eq!(claim.session_id, session_id);
 
     assert!(matches!(
@@ -897,9 +828,9 @@ async fn test_cancel_proof_request_blocks_replay_and_worker_session_writes() {
         repo.create_for_worker_queue(request, TEST_MAX_PROOF_RETRIES, true).await.unwrap(),
         CreateProofRequestOutcome::Cancelled(_)
     ));
-    let job = repo.get_proof_job_by_session_id(&session_id).await.unwrap().unwrap();
-    assert_eq!(job.job_status, ProofJobStatus::Failed);
-    assert_eq!(job.error_message.as_deref(), Some(PROOF_REQUEST_CANCELLED_MESSAGE));
+    let row = repo.get_by_session_id(&session_id).await.unwrap().unwrap();
+    assert_eq!(row.status, ProofStatus::Failed);
+    assert_eq!(row.error_message.as_deref(), Some(PROOF_REQUEST_CANCELLED_MESSAGE));
 
     // The previous owner recording a backend session it submitted just before the cancel
     // is told the job was cancelled, so it can stop that backend proof.
@@ -919,10 +850,9 @@ async fn test_cancel_proof_request_blocks_replay_and_worker_session_writes() {
 }
 
 #[tokio::test]
-#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+#[ignore = "requires migrated Postgres; run serially (see module docs)"]
 async fn test_delete_proof_request_by_session_id_deletes_terminal_rows() {
-    let pool = test_pool().await;
-    let repo = test_repo(pool.clone());
+    let (pool, repo) = test_repo().await;
 
     for status in ["SUCCEEDED", "FAILED"] {
         let explicit_id = Uuid::new_v4();
@@ -954,7 +884,7 @@ async fn test_delete_proof_request_by_session_id_deletes_terminal_rows() {
         let outcome =
             repo.delete_proof_request_by_session_id(&explicit_id.to_string()).await.unwrap();
         assert_eq!(outcome, DeleteProofRequestOutcome::Deleted);
-        assert!(repo.get(explicit_id).await.unwrap().is_none());
+        assert!(repo.get_by_session_id(&explicit_id.to_string()).await.unwrap().is_none());
 
         let outbox_count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM proof_request_outbox WHERE proof_request_id = $1",
@@ -968,9 +898,9 @@ async fn test_delete_proof_request_by_session_id_deletes_terminal_rows() {
 }
 
 #[tokio::test]
-#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+#[ignore = "requires migrated Postgres; run serially (see module docs)"]
 async fn test_delete_proof_request_by_session_id_rejects_non_terminal_row() {
-    let repo = test_repo(test_pool().await);
+    let (_, repo) = test_repo().await;
 
     let explicit_id = Uuid::new_v4();
     let mut req = compressed_request();
@@ -981,33 +911,7 @@ async fn test_delete_proof_request_by_session_id_rejects_non_terminal_row() {
 
     let outcome = repo.delete_proof_request_by_session_id(&explicit_id.to_string()).await.unwrap();
     assert_eq!(outcome, DeleteProofRequestOutcome::NotCompleted(ProofStatus::Created));
-    assert!(repo.get(explicit_id).await.unwrap().is_some());
-}
-
-// ============================================================
-// Query tests
-// ============================================================
-
-#[tokio::test]
-#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
-async fn test_list_with_filter() {
-    let pool = test_pool().await;
-    let repo = test_repo(pool.clone());
-
-    let id1 = repo.create(compressed_request()).await.unwrap();
-    let (id2, _backend_id) = setup_running_request(&pool, &repo).await;
-
-    // List only CREATED
-    let created_list = repo.list(Some(ProofStatus::Created), 100).await.unwrap();
-    let has_id1 = created_list.iter().any(|r| r.id == id1);
-    let has_id2 = created_list.iter().any(|r| r.id == id2);
-    assert!(has_id1, "CREATED request should be in list");
-    assert!(!has_id2, "RUNNING request should not be in CREATED list");
-
-    // List all
-    let all_list = repo.list(None, 100).await.unwrap();
-    assert!(all_list.iter().any(|r| r.id == id1));
-    assert!(all_list.iter().any(|r| r.id == id2));
+    assert!(repo.get_by_session_id(&explicit_id.to_string()).await.unwrap().is_some());
 }
 
 // ============================================================
@@ -1148,24 +1052,19 @@ fn uppercase_uuid_session_id() -> (Uuid, String) {
 }
 
 #[tokio::test]
-#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+#[ignore = "requires migrated Postgres; run serially (see module docs)"]
 async fn test_claim_next_proof_job_claim_and_capabilities() {
-    let pool = test_pool().await;
-    let repo = test_repo(pool.clone());
+    let (_, repo) = test_repo().await;
 
     drain_claimable_tee_jobs(&repo).await;
-    let id = repo.create(tee_request()).await.unwrap();
+    let id = enqueue(&repo, tee_request()).await;
 
     // A worker advertising no matching capability claims nothing.
     let no_caps = claim_job("no-caps", ApiProofType::Tee, vec![], vec![], 3);
     assert!(repo.claim_next_proof_job(no_caps).await.unwrap().is_none());
 
     // A capable TEE worker claims the pending job and flips it to CLAIMED/RUNNING.
-    let job = repo
-        .claim_next_proof_job(tee_claim("worker-1", 3))
-        .await
-        .unwrap()
-        .expect("the pending TEE job should be claimed");
+    let job = claim_job_for(&repo, tee_claim("worker-1", 3)).await;
     assert_eq!(job.id, id);
     assert_eq!(job.api_proof_type, ApiProofType::Tee);
     assert_eq!(job.job_status, ProofJobStatus::Claimed);
@@ -1175,34 +1074,32 @@ async fn test_claim_next_proof_job_claim_and_capabilities() {
     assert!(job.lock_expires_at.is_some());
     assert!(job.claimed_at.is_some());
     assert!(job.last_heartbeat_at.is_some());
-    assert_eq!(repo.get(id).await.unwrap().unwrap().status, ProofStatus::Running);
+    assert_eq!(
+        repo.get_by_session_id(&id.to_string()).await.unwrap().unwrap().status,
+        ProofStatus::Running
+    );
 
     // The TEE queue is now drained, and a TEE worker never claims a ZK job.
-    repo.create(compressed_request()).await.unwrap();
+    enqueue(&repo, compressed_request()).await;
     assert!(repo.claim_next_proof_job(tee_claim("worker-2", 3)).await.unwrap().is_none());
 
     // An empty backend list defaults to cluster. Block-number ordering may surface a lower-block
     // pending ZK job from another test, so we only assert the proof type.
     let mut zk = claim_job("zk-worker", ApiProofType::Compressed, vec![], vec![ZkVmKind::Sp1], 3);
     zk.zk_backends.clear();
-    let job = repo
-        .claim_next_proof_job(zk)
-        .await
-        .unwrap()
-        .expect("a compressed job should be claimable by a ZK worker");
+    let job = claim_job_for(&repo, zk).await;
     assert_eq!(job.api_proof_type, ApiProofType::Compressed);
     assert_eq!(job.job_status, ProofJobStatus::Claimed);
 }
 
 #[tokio::test]
-#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+#[ignore = "requires migrated Postgres; run serially (see module docs)"]
 async fn test_claim_next_proof_job_concurrent_workers_never_double_claim() {
-    let pool = test_pool().await;
-    let repo_a = test_repo(pool.clone());
-    let repo_b = test_repo(pool.clone());
+    let (pool, repo_a) = test_repo().await;
+    let repo_b = ProofRequestRepo::new(pool.clone());
 
     drain_claimable_tee_jobs(&repo_a).await;
-    let id = repo_a.create(tee_request()).await.unwrap();
+    let id = enqueue(&repo_a, tee_request()).await;
 
     let (a, b) = tokio::join!(
         repo_a.claim_next_proof_job(tee_claim("worker-a", 3)),
@@ -1218,20 +1115,15 @@ async fn test_claim_next_proof_job_concurrent_workers_never_double_claim() {
 }
 
 #[tokio::test]
-#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+#[ignore = "requires migrated Postgres; run serially (see module docs)"]
 async fn test_claim_next_proof_job_orders_by_start_block_number() {
-    let pool = test_pool().await;
-    let repo = test_repo(pool);
+    let (_, repo) = test_repo().await;
 
     drain_claimable_compressed_jobs(&repo).await;
-    let high_block_id = repo.create(compressed_request_at(200)).await.unwrap();
-    let low_block_id = repo.create(compressed_request_at(100)).await.unwrap();
+    let high_block_id = enqueue(&repo, compressed_request_at(200)).await;
+    let low_block_id = enqueue(&repo, compressed_request_at(100)).await;
 
-    let job = repo
-        .claim_next_proof_job(compressed_claim("block-order-worker", 3))
-        .await
-        .unwrap()
-        .expect("a compressed job should be claimable");
+    let job = claim_job_for(&repo, compressed_claim("block-order-worker", 3)).await;
 
     assert_eq!(job.id, low_block_id);
     assert_ne!(job.id, high_block_id);
@@ -1239,29 +1131,20 @@ async fn test_claim_next_proof_job_orders_by_start_block_number() {
 }
 
 #[tokio::test]
-#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+#[ignore = "requires migrated Postgres; run serially (see module docs)"]
 async fn test_claim_next_proof_job_expired_lock_lifecycle() {
-    let pool = test_pool().await;
-    let repo = test_repo(pool.clone());
+    let (pool, repo) = test_repo().await;
 
     drain_claimable_tee_jobs(&repo).await;
-    let id = repo.create(tee_request()).await.unwrap();
+    let id = enqueue(&repo, tee_request()).await;
 
     // First claim, then expire the lock so it becomes reclaimable.
-    let first = repo
-        .claim_next_proof_job(tee_claim("worker-a", 2))
-        .await
-        .unwrap()
-        .expect("first claim should succeed");
+    let first = claim_job_for(&repo, tee_claim("worker-a", 2)).await;
     assert_eq!(first.attempt, 1);
     expire_lock(&pool, id).await;
 
     // Reclaim issues a fresh lock and increments the attempt (1 < max_attempts 2).
-    let second = repo
-        .claim_next_proof_job(tee_claim("worker-b", 2))
-        .await
-        .unwrap()
-        .expect("expired lock should be reclaimable");
+    let second = claim_job_for(&repo, tee_claim("worker-b", 2)).await;
     assert_eq!(second.id, id);
     assert_eq!(second.attempt, 2);
     assert_eq!(second.worker_id.as_deref(), Some("worker-b"));
@@ -1276,22 +1159,17 @@ async fn test_claim_next_proof_job_expired_lock_lifecycle() {
 }
 
 #[tokio::test]
-#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+#[ignore = "requires migrated Postgres; run serially (see module docs)"]
 async fn test_heartbeat_proof_job_guards_current_expired_and_reclaimed_locks() {
-    let pool = test_pool().await;
-    let repo = test_repo(pool.clone());
+    let (pool, repo) = test_repo().await;
 
     drain_claimable_tee_jobs(&repo).await;
     let (explicit_id, uppercase_session_id) = uppercase_uuid_session_id();
     let mut request = tee_request();
     set_request_session_id(&mut request, uppercase_session_id.clone());
-    let id = repo.create(request).await.unwrap();
+    let id = enqueue(&repo, request).await;
     assert_eq!(id, explicit_id);
-    let first = repo
-        .claim_next_proof_job(tee_claim("first-worker", 3))
-        .await
-        .unwrap()
-        .expect("first claim should succeed");
+    let first = claim_job_for(&repo, tee_claim("first-worker", 3)).await;
     assert_eq!(first.id, id);
     let first_lock = first.lock_id.expect("first claim has lock");
 
@@ -1342,11 +1220,7 @@ async fn test_heartbeat_proof_job_guards_current_expired_and_reclaimed_locks() {
         .unwrap();
     assert!(matches!(expired, HeartbeatOutcome::Expired(_)));
 
-    let second = repo
-        .claim_next_proof_job(tee_claim("second-worker", 3))
-        .await
-        .unwrap()
-        .expect("expired lock should be reclaimed");
+    let second = claim_job_for(&repo, tee_claim("second-worker", 3)).await;
     assert_ne!(second.lock_id, Some(first_lock));
 
     let stale = repo
@@ -1364,18 +1238,13 @@ async fn test_heartbeat_proof_job_guards_current_expired_and_reclaimed_locks() {
 }
 
 #[tokio::test]
-#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+#[ignore = "requires migrated Postgres; run serially (see module docs)"]
 async fn test_heartbeat_proof_job_renews_fully_before_claim_age() {
-    let pool = test_pool().await;
-    let repo = test_repo(pool.clone());
+    let (pool, repo) = test_repo().await;
 
     drain_claimable_tee_jobs(&repo).await;
-    let id = repo.create(tee_request()).await.unwrap();
-    let job = repo
-        .claim_next_proof_job(tee_claim("age-renew-worker", 2))
-        .await
-        .unwrap()
-        .expect("claim should succeed");
+    let id = enqueue(&repo, tee_request()).await;
+    let job = claim_job_for(&repo, tee_claim("age-renew-worker", 2)).await;
 
     // Ten seconds short of the maximum age, the lease still renews in full even though
     // the new expiry lands past the cap.
@@ -1392,18 +1261,13 @@ async fn test_heartbeat_proof_job_renews_fully_before_claim_age() {
 }
 
 #[tokio::test]
-#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+#[ignore = "requires migrated Postgres; run serially (see module docs)"]
 async fn test_heartbeat_proof_job_ends_claim_at_max_age() {
-    let pool = test_pool().await;
-    let repo = test_repo(pool.clone());
+    let (pool, repo) = test_repo().await;
 
     drain_claimable_tee_jobs(&repo).await;
-    let id = repo.create(tee_request()).await.unwrap();
-    let first = repo
-        .claim_next_proof_job(tee_claim("age-worker-a", 2))
-        .await
-        .unwrap()
-        .expect("first claim should succeed");
+    let id = enqueue(&repo, tee_request()).await;
+    let first = claim_job_for(&repo, tee_claim("age-worker-a", 2)).await;
     let outcome = heartbeat_short_claim_age(&repo, &first, "age-worker-a").await;
     let HeartbeatOutcome::Updated(renewed) = outcome else {
         panic!("heartbeat on a young claim should renew, got {outcome:?}");
@@ -1428,11 +1292,7 @@ async fn test_heartbeat_proof_job_ends_claim_at_max_age() {
     assert!(matches!(outcome, HeartbeatOutcome::ClaimAgeAlreadyExceeded(_)), "got {outcome:?}");
 
     // The job is reclaimable at once, and the new claim starts a fresh age.
-    let second = repo
-        .claim_next_proof_job(tee_claim("age-worker-b", 2))
-        .await
-        .unwrap()
-        .expect("a claim ended for age should be reclaimable");
+    let second = claim_job_for(&repo, tee_claim("age-worker-b", 2)).await;
     assert_eq!(second.id, id);
     assert_eq!(second.attempt, 2);
     assert_eq!(second.worker_id.as_deref(), Some("age-worker-b"));
@@ -1455,10 +1315,9 @@ async fn test_heartbeat_proof_job_ends_claim_at_max_age() {
 }
 
 #[tokio::test]
-#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+#[ignore = "requires migrated Postgres; run serially (see module docs)"]
 async fn test_heartbeat_proof_job_applies_claim_age_cap_by_proof_type() {
-    let pool = test_pool().await;
-    let repo = test_repo(pool.clone());
+    let (pool, repo) = test_repo().await;
 
     // Run once with only the TEE cap short and once with only the ZK cap short, so each
     // job type is shown to follow its own cap and ignore the other.
@@ -1471,18 +1330,10 @@ async fn test_heartbeat_proof_job_applies_claim_age_cap_by_proof_type() {
 
         drain_claimable_tee_jobs(&repo).await;
         drain_claimable_compressed_jobs(&repo).await;
-        let tee_id = repo.create(tee_request()).await.unwrap();
-        let zk_id = repo.create(compressed_request()).await.unwrap();
-        let tee_job = repo
-            .claim_next_proof_job(tee_claim("cap-tee-worker", 2))
-            .await
-            .unwrap()
-            .expect("TEE claim should succeed");
-        let zk_job = repo
-            .claim_next_proof_job(compressed_claim("cap-zk-worker", 2))
-            .await
-            .unwrap()
-            .expect("ZK claim should succeed");
+        let tee_id = enqueue(&repo, tee_request()).await;
+        let zk_id = enqueue(&repo, compressed_request()).await;
+        let tee_job = claim_job_for(&repo, tee_claim("cap-tee-worker", 2)).await;
+        let zk_job = claim_job_for(&repo, compressed_claim("cap-zk-worker", 2)).await;
         assert_eq!(tee_job.id, tee_id);
         assert_eq!(zk_job.id, zk_id);
 
@@ -1526,18 +1377,13 @@ async fn test_heartbeat_proof_job_applies_claim_age_cap_by_proof_type() {
 }
 
 #[tokio::test]
-#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+#[ignore = "requires migrated Postgres; run serially (see module docs)"]
 async fn test_heartbeat_proof_job_reports_lapsed_lease_as_expired() {
-    let pool = test_pool().await;
-    let repo = test_repo(pool.clone());
+    let (pool, repo) = test_repo().await;
 
     drain_claimable_tee_jobs(&repo).await;
-    let id = repo.create(tee_request()).await.unwrap();
-    let job = repo
-        .claim_next_proof_job(tee_claim("age-lapsed-worker", 2))
-        .await
-        .unwrap()
-        .expect("claim should succeed");
+    let id = enqueue(&repo, tee_request()).await;
+    let job = claim_job_for(&repo, tee_claim("age-lapsed-worker", 2)).await;
 
     // A lease that lapsed on a claim younger than the maximum age was missed, not aged out.
     expire_lock(&pool, id).await;
@@ -1552,34 +1398,21 @@ async fn test_heartbeat_proof_job_reports_lapsed_lease_as_expired() {
 }
 
 #[tokio::test]
-#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+#[ignore = "requires migrated Postgres; run serially (see module docs)"]
 async fn test_abandon_proof_job_requeues_then_terminally_fails_with_fencing() {
-    let pool = test_pool().await;
-    let repo = test_repo(pool);
+    let (_, repo) = test_repo().await;
 
     drain_claimable_compressed_jobs(&repo).await;
     let session_id = Uuid::new_v4().to_string();
     let mut request = compressed_request();
     set_request_session_id(&mut request, session_id.clone());
-    let id = repo.create(request).await.unwrap();
-    let first = repo
-        .claim_next_proof_job(compressed_claim("abandon-worker-a", 2))
-        .await
-        .unwrap()
-        .expect("first claim should succeed");
+    let id = enqueue(&repo, request).await;
+    let first = claim_job_for(&repo, compressed_claim("abandon-worker-a", 2)).await;
     let first_lock = first.lock_id.expect("first claim has lock");
 
-    repo.record_worker_proof_session(WorkerSessionUpsert {
-        session_id: session_id.clone(),
-        lock_id: first_lock,
-        worker_id: "abandon-worker-a".to_owned(),
-        session_type: SessionType::Stark,
-        backend_session_id: "abandon-backend-session".to_owned(),
-        status: SessionStatus::Running,
-        error_message: None,
-    })
-    .await
-    .unwrap();
+    repo.record_worker_proof_session(running_session(&first, "abandon-backend-session"))
+        .await
+        .unwrap();
 
     let stale = repo
         .abandon_proof_job(AbandonProofJob {
@@ -1619,11 +1452,7 @@ async fn test_abandon_proof_job_requeues_then_terminally_fails_with_fencing() {
         "abandon-backend-session"
     );
 
-    let second = repo
-        .claim_next_proof_job(compressed_claim("abandon-worker-b", 2))
-        .await
-        .unwrap()
-        .expect("abandoned job should be immediately reclaimable");
+    let second = claim_job_for(&repo, compressed_claim("abandon-worker-b", 2)).await;
     assert_eq!(second.id, id);
     assert_eq!(second.attempt, 2);
     let second_lock = second.lock_id.expect("second claim has lock");
@@ -1664,22 +1493,17 @@ async fn test_abandon_proof_job_requeues_then_terminally_fails_with_fencing() {
 }
 
 #[tokio::test]
-#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+#[ignore = "requires migrated Postgres; run serially (see module docs)"]
 async fn test_complete_claimed_proof_job_guards_and_stores_result() {
-    let pool = test_pool().await;
-    let repo = test_repo(pool);
+    let (_, repo) = test_repo().await;
 
     drain_claimable_compressed_jobs(&repo).await;
     let (explicit_id, uppercase_session_id) = uppercase_uuid_session_id();
     let mut request = compressed_request();
     set_request_session_id(&mut request, uppercase_session_id.clone());
-    let id = repo.create(request).await.unwrap();
+    let id = enqueue(&repo, request).await;
     assert_eq!(id, explicit_id);
-    let claimed = repo
-        .claim_next_proof_job(compressed_claim("submit-worker", 3))
-        .await
-        .unwrap()
-        .expect("compressed job should be claimed");
+    let claimed = claim_job_for(&repo, compressed_claim("submit-worker", 3)).await;
     assert_eq!(claimed.id, id);
     let lock_id = claimed.lock_id.expect("claimed job has lock");
 
@@ -1693,7 +1517,9 @@ async fn test_complete_claimed_proof_job_guards_and_stores_result() {
         .await
         .unwrap();
     assert!(matches!(stale, SubmitProofOutcome::StaleLock(_)));
-    assert!(repo.get(id).await.unwrap().unwrap().result_payload.is_none());
+    assert!(
+        repo.get_by_session_id(&id.to_string()).await.unwrap().unwrap().result_payload.is_none()
+    );
 
     let result = compressed_result(vec![0xca, 0xfe]);
     let submitted = repo
@@ -1711,7 +1537,7 @@ async fn test_complete_claimed_proof_job_guards_and_stores_result() {
     assert_eq!(completed.job_status, ProofJobStatus::Succeeded);
     assert!(completed.completed_at.is_some());
 
-    let req = repo.get(id).await.unwrap().unwrap();
+    let req = repo.get_by_session_id(&id.to_string()).await.unwrap().unwrap();
     assert_eq!(req.status, ProofStatus::Succeeded);
     assert_eq!(req.stark_receipt.as_deref(), Some(&[0xca, 0xfe][..]));
     assert!(req.snark_receipt.is_none());
@@ -1737,7 +1563,7 @@ async fn test_complete_claimed_proof_job_guards_and_stores_result() {
     };
     assert_eq!(replayed.job_status, ProofJobStatus::Succeeded);
     assert_eq!(
-        repo.get(id).await.unwrap().unwrap().stark_receipt.as_deref(),
+        repo.get_by_session_id(&id.to_string()).await.unwrap().unwrap().stark_receipt.as_deref(),
         Some(&[0xca, 0xfe][..])
     );
 
@@ -1753,7 +1579,7 @@ async fn test_complete_claimed_proof_job_guards_and_stores_result() {
         .unwrap();
     assert!(matches!(conflict, SubmitProofOutcome::ResultConflict { .. }));
     assert_eq!(
-        repo.get(id).await.unwrap().unwrap().stark_receipt.as_deref(),
+        repo.get_by_session_id(&id.to_string()).await.unwrap().unwrap().stark_receipt.as_deref(),
         Some(&[0xca, 0xfe][..])
     );
 
@@ -1769,28 +1595,23 @@ async fn test_complete_claimed_proof_job_guards_and_stores_result() {
         .unwrap();
     assert!(matches!(foreign, SubmitProofOutcome::Terminal(_)));
     assert_eq!(
-        repo.get(id).await.unwrap().unwrap().stark_receipt.as_deref(),
+        repo.get_by_session_id(&id.to_string()).await.unwrap().unwrap().stark_receipt.as_deref(),
         Some(&[0xca, 0xfe][..])
     );
 }
 
 #[tokio::test]
-#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+#[ignore = "requires migrated Postgres; run serially (see module docs)"]
 async fn test_delete_proof_requests_by_tee_signer() {
-    let pool = test_pool().await;
-    let repo = test_repo(pool);
+    let (_, repo) = test_repo().await;
     let signer = "0x1111111111111111111111111111111111111111";
     let other_signer = "0x2222222222222222222222222222222222222222";
 
     drain_claimable_tee_jobs(&repo).await;
     let mut ids = Vec::new();
     for submitted_signer in [signer, signer, other_signer] {
-        let id = repo.create(tee_request()).await.unwrap();
-        let claimed = repo
-            .claim_next_proof_job(tee_claim("batch-delete-worker", 3))
-            .await
-            .unwrap()
-            .expect("TEE job should be claimed");
+        let id = enqueue(&repo, tee_request()).await;
+        let claimed = claim_job_for(&repo, tee_claim("batch-delete-worker", 3)).await;
         assert_eq!(claimed.id, id);
         let outcome = repo
             .complete_claimed_proof_job(CompleteClaimedProofJob {
@@ -1820,11 +1641,12 @@ async fn test_delete_proof_requests_by_tee_signer() {
     }
 
     assert_eq!(repo.delete_proof_requests_by_tee_signer(signer).await.unwrap(), 2);
-    assert!(repo.get(ids[0]).await.unwrap().is_none());
-    assert!(repo.get(ids[1]).await.unwrap().is_none());
-    let result: ProtocolProofResult =
-        serde_json::from_value(repo.get(ids[2]).await.unwrap().unwrap().result_payload.unwrap())
-            .unwrap();
+    assert!(repo.get_by_session_id(&ids[0].to_string()).await.unwrap().is_none());
+    assert!(repo.get_by_session_id(&ids[1].to_string()).await.unwrap().is_none());
+    let result: ProtocolProofResult = serde_json::from_value(
+        repo.get_by_session_id(&ids[2].to_string()).await.unwrap().unwrap().result_payload.unwrap(),
+    )
+    .unwrap();
     let ProtocolProofResult::Tee(result) = result else { panic!("expected TEE proof") };
     assert_eq!(result.tee_signer, other_signer.parse::<Address>().unwrap());
 
@@ -1832,18 +1654,13 @@ async fn test_delete_proof_requests_by_tee_signer() {
 }
 
 #[tokio::test]
-#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+#[ignore = "requires migrated Postgres; run serially (see module docs)"]
 async fn test_complete_claimed_proof_job_rejects_mismatched_result() {
-    let pool = test_pool().await;
-    let repo = test_repo(pool);
+    let (_, repo) = test_repo().await;
 
     drain_claimable_compressed_jobs(&repo).await;
-    let id = repo.create(compressed_request()).await.unwrap();
-    let claimed = repo
-        .claim_next_proof_job(compressed_claim("mismatch-worker", 3))
-        .await
-        .unwrap()
-        .expect("compressed job should be claimed");
+    enqueue(&repo, compressed_request()).await;
+    let claimed = claim_job_for(&repo, compressed_claim("mismatch-worker", 3)).await;
     let lock_id = claimed.lock_id.expect("claimed job has lock");
 
     // Non-owners are rejected before result-type validation, so mismatched
@@ -1884,28 +1701,19 @@ async fn test_complete_claimed_proof_job_rejects_mismatched_result() {
     assert!(matches!(mismatch, SubmitProofOutcome::ResultMismatch { .. }));
 
     // The job is left untouched.
-    let job = repo
-        .get_proof_job_by_session_id(&claimed.session_id)
-        .await
-        .unwrap()
-        .expect("job still exists");
-    assert_eq!(job.job_status, ProofJobStatus::Claimed);
-    assert!(repo.get(id).await.unwrap().unwrap().result_payload.is_none());
+    let row = repo.get_by_session_id(&claimed.session_id).await.unwrap().unwrap();
+    assert_eq!(row.status, ProofStatus::Running);
+    assert!(row.result_payload.is_none());
 }
 
 #[tokio::test]
-#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+#[ignore = "requires migrated Postgres; run serially (see module docs)"]
 async fn test_fail_expired_proof_jobs_enforces_retry_exhaustion() {
-    let pool = test_pool().await;
-    let repo = test_repo(pool.clone());
+    let (pool, repo) = test_repo().await;
 
     drain_claimable_tee_jobs(&repo).await;
-    let id = repo.create(tee_request()).await.unwrap();
-    let first = repo
-        .claim_next_proof_job(tee_claim("retry-worker-a", 2))
-        .await
-        .unwrap()
-        .expect("first claim should succeed");
+    let id = enqueue(&repo, tee_request()).await;
+    let first = claim_job_for(&repo, tee_claim("retry-worker-a", 2)).await;
     expire_lock(&pool, id).await;
 
     let failed = repo
@@ -1918,11 +1726,7 @@ async fn test_fail_expired_proof_jobs_enforces_retry_exhaustion() {
         .unwrap();
     assert!(failed.iter().all(|job| job.id != id), "attempt 1 is still under the retry budget");
 
-    let second = repo
-        .claim_next_proof_job(tee_claim("retry-worker-b", 2))
-        .await
-        .unwrap()
-        .expect("second claim should succeed before exhaustion");
+    let second = claim_job_for(&repo, tee_claim("retry-worker-b", 2)).await;
     assert_eq!(second.id, id);
     assert_eq!(second.attempt, 2);
     assert_ne!(second.lock_id, first.lock_id);
@@ -1941,7 +1745,7 @@ async fn test_fail_expired_proof_jobs_enforces_retry_exhaustion() {
     assert!(job.completed_at.is_some());
     assert_eq!(job.error_message.as_deref(), Some("worker lock expired after retry budget"));
 
-    let req = repo.get(id).await.unwrap().unwrap();
+    let req = repo.get_by_session_id(&id.to_string()).await.unwrap().unwrap();
     assert_eq!(req.status, ProofStatus::Failed);
     assert_eq!(req.error_message.as_deref(), Some("worker lock expired after retry budget"));
     assert!(req.completed_at.is_some());
@@ -1961,24 +1765,19 @@ async fn test_fail_expired_proof_jobs_enforces_retry_exhaustion() {
 }
 
 #[tokio::test]
-#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+#[ignore = "requires migrated Postgres; run serially (see module docs)"]
 async fn test_fail_expired_proof_jobs_honors_batch_size() {
-    let pool = test_pool().await;
-    let repo = test_repo(pool.clone());
+    let (pool, repo) = test_repo().await;
 
     drain_claimable_tee_jobs(&repo).await;
     let ids = [
-        repo.create(tee_request()).await.unwrap(),
-        repo.create(tee_request()).await.unwrap(),
-        repo.create(tee_request()).await.unwrap(),
+        enqueue(&repo, tee_request()).await,
+        enqueue(&repo, tee_request()).await,
+        enqueue(&repo, tee_request()).await,
     ];
 
     for _ in ids {
-        let claimed = repo
-            .claim_next_proof_job(tee_claim("batch-reaper-worker", 1))
-            .await
-            .unwrap()
-            .expect("pending job should be claimed");
+        let claimed = claim_job_for(&repo, tee_claim("batch-reaper-worker", 1)).await;
         assert!(ids.contains(&claimed.id));
         expire_lock(&pool, claimed.id).await;
     }
@@ -2021,38 +1820,22 @@ async fn test_fail_expired_proof_jobs_honors_batch_size() {
 // ============================================================
 
 #[tokio::test]
-#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+#[ignore = "requires migrated Postgres; run serially (see module docs)"]
 async fn test_record_worker_proof_session_records_resumes_and_updates() {
-    let pool = test_pool().await;
-    let repo = test_repo(pool);
+    let (_, repo) = test_repo().await;
 
     drain_claimable_compressed_jobs(&repo).await;
-    let id = repo.create(compressed_request()).await.unwrap();
-    let claimed = repo
-        .claim_next_proof_job(compressed_claim("session-record-worker", 3))
-        .await
-        .unwrap()
-        .expect("compressed job should be claimed");
+    let id = enqueue(&repo, compressed_request()).await;
+    let claimed = claim_job_for(&repo, compressed_claim("session-record-worker", 3)).await;
     assert_eq!(claimed.id, id);
     let session_id = claimed.session_id.clone();
-    let lock_id = claimed.lock_id.expect("claimed job has lock");
     let backend_id = format!("cluster-proof-{}", Uuid::new_v4());
     let updated_backend_id = format!("cluster-proof-{}", Uuid::new_v4());
 
     assert!(repo.get_active_session(&session_id, SessionType::Stark).await.unwrap().is_none());
 
-    let recorded = repo
-        .record_worker_proof_session(WorkerSessionUpsert {
-            session_id: session_id.clone(),
-            lock_id,
-            worker_id: "session-record-worker".to_owned(),
-            session_type: SessionType::Stark,
-            backend_session_id: backend_id.clone(),
-            status: SessionStatus::Running,
-            error_message: None,
-        })
-        .await
-        .unwrap();
+    let recorded =
+        repo.record_worker_proof_session(running_session(&claimed, &backend_id)).await.unwrap();
     let RecordSessionOutcome::Recorded(session) = recorded else {
         panic!("record should succeed for the current lock holder");
     };
@@ -2068,15 +1851,7 @@ async fn test_record_worker_proof_session_records_resumes_and_updates() {
 
     // Re-recording updates the single active row in place rather than inserting a new one.
     let updated = repo
-        .record_worker_proof_session(WorkerSessionUpsert {
-            session_id: session_id.clone(),
-            lock_id,
-            worker_id: "session-record-worker".to_owned(),
-            session_type: SessionType::Stark,
-            backend_session_id: updated_backend_id.clone(),
-            status: SessionStatus::Running,
-            error_message: None,
-        })
+        .record_worker_proof_session(running_session(&claimed, &updated_backend_id))
         .await
         .unwrap();
     assert!(matches!(updated, RecordSessionOutcome::Recorded(_)));
@@ -2084,13 +1859,9 @@ async fn test_record_worker_proof_session_records_resumes_and_updates() {
     for status in [SessionStatus::Completed, SessionStatus::Failed] {
         let terminal_status = repo
             .record_worker_proof_session(WorkerSessionUpsert {
-                session_id: session_id.clone(),
-                lock_id,
-                worker_id: "session-record-worker".to_owned(),
-                session_type: SessionType::Stark,
-                backend_session_id: format!("cluster-proof-{}", Uuid::new_v4()),
                 status,
                 error_message: Some("terminal status should not be written".to_owned()),
+                ..running_session(&claimed, &format!("cluster-proof-{}", Uuid::new_v4()))
             })
             .await
             .unwrap();
@@ -2117,34 +1888,21 @@ async fn test_record_worker_proof_session_records_resumes_and_updates() {
 }
 
 #[tokio::test]
-#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+#[ignore = "requires migrated Postgres; run serially (see module docs)"]
 async fn test_record_worker_proof_session_preserves_terminal_backend_sessions() {
-    let pool = test_pool().await;
-    let repo = test_repo(pool.clone());
+    let (pool, repo) = test_repo().await;
 
     drain_claimable_compressed_jobs(&repo).await;
-    let id = repo.create(compressed_request()).await.unwrap();
-    let claimed = repo
-        .claim_next_proof_job(compressed_claim("session-terminal-backend-worker", 3))
-        .await
-        .unwrap()
-        .expect("compressed job should be claimed");
+    let id = enqueue(&repo, compressed_request()).await;
+    let claimed =
+        claim_job_for(&repo, compressed_claim("session-terminal-backend-worker", 3)).await;
     assert_eq!(claimed.id, id);
     let session_id = claimed.session_id.clone();
-    let lock_id = claimed.lock_id.expect("claimed job has lock");
     let terminal_backend_id = format!("cluster-proof-{}", Uuid::new_v4());
     let active_backend_id = format!("cluster-proof-{}", Uuid::new_v4());
 
     let recorded = repo
-        .record_worker_proof_session(WorkerSessionUpsert {
-            session_id: session_id.clone(),
-            lock_id,
-            worker_id: "session-terminal-backend-worker".to_owned(),
-            session_type: SessionType::Stark,
-            backend_session_id: terminal_backend_id.clone(),
-            status: SessionStatus::Running,
-            error_message: None,
-        })
+        .record_worker_proof_session(running_session(&claimed, &terminal_backend_id))
         .await
         .unwrap();
     assert!(matches!(recorded, RecordSessionOutcome::Recorded(_)));
@@ -2160,15 +1918,7 @@ async fn test_record_worker_proof_session_preserves_terminal_backend_sessions() 
     .unwrap();
 
     let retry = repo
-        .record_worker_proof_session(WorkerSessionUpsert {
-            session_id: session_id.clone(),
-            lock_id,
-            worker_id: "session-terminal-backend-worker".to_owned(),
-            session_type: SessionType::Stark,
-            backend_session_id: terminal_backend_id.clone(),
-            status: SessionStatus::Running,
-            error_message: None,
-        })
+        .record_worker_proof_session(running_session(&claimed, &terminal_backend_id))
         .await
         .unwrap();
     let RecordSessionOutcome::TerminalBackendSession(terminal) = retry else {
@@ -2179,29 +1929,13 @@ async fn test_record_worker_proof_session_preserves_terminal_backend_sessions() 
     assert!(repo.get_active_session(&session_id, SessionType::Stark).await.unwrap().is_none());
 
     let recorded = repo
-        .record_worker_proof_session(WorkerSessionUpsert {
-            session_id: session_id.clone(),
-            lock_id,
-            worker_id: "session-terminal-backend-worker".to_owned(),
-            session_type: SessionType::Stark,
-            backend_session_id: active_backend_id.clone(),
-            status: SessionStatus::Running,
-            error_message: None,
-        })
+        .record_worker_proof_session(running_session(&claimed, &active_backend_id))
         .await
         .unwrap();
     assert!(matches!(recorded, RecordSessionOutcome::Recorded(_)));
 
     let retry = repo
-        .record_worker_proof_session(WorkerSessionUpsert {
-            session_id: session_id.clone(),
-            lock_id,
-            worker_id: "session-terminal-backend-worker".to_owned(),
-            session_type: SessionType::Stark,
-            backend_session_id: terminal_backend_id.clone(),
-            status: SessionStatus::Running,
-            error_message: None,
-        })
+        .record_worker_proof_session(running_session(&claimed, &terminal_backend_id))
         .await
         .unwrap();
     assert!(matches!(retry, RecordSessionOutcome::TerminalBackendSession(_)));
@@ -2222,30 +1956,18 @@ async fn test_record_worker_proof_session_preserves_terminal_backend_sessions() 
 }
 
 #[tokio::test]
-#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+#[ignore = "requires migrated Postgres; run serially (see module docs)"]
 async fn test_record_worker_proof_session_guards_ownership() {
-    let pool = test_pool().await;
-    let repo = test_repo(pool.clone());
+    let (pool, repo) = test_repo().await;
 
     drain_claimable_compressed_jobs(&repo).await;
-    let id = repo.create(compressed_request()).await.unwrap();
-    let claimed = repo
-        .claim_next_proof_job(compressed_claim("session-guard-worker", 3))
-        .await
-        .unwrap()
-        .expect("compressed job should be claimed");
-    let session_id = claimed.session_id.clone();
-    let lock_id = claimed.lock_id.expect("claimed job has lock");
+    let id = enqueue(&repo, compressed_request()).await;
+    let claimed = claim_job_for(&repo, compressed_claim("session-guard-worker", 3)).await;
 
     let not_found = repo
         .record_worker_proof_session(WorkerSessionUpsert {
             session_id: Uuid::new_v4().to_string(),
-            lock_id,
-            worker_id: "session-guard-worker".to_owned(),
-            session_type: SessionType::Stark,
-            backend_session_id: "x".to_owned(),
-            status: SessionStatus::Running,
-            error_message: None,
+            ..running_session(&claimed, "x")
         })
         .await
         .unwrap();
@@ -2253,53 +1975,30 @@ async fn test_record_worker_proof_session_guards_ownership() {
 
     let stale = repo
         .record_worker_proof_session(WorkerSessionUpsert {
-            session_id: session_id.clone(),
             lock_id: Uuid::new_v4(),
-            worker_id: "session-guard-worker".to_owned(),
-            session_type: SessionType::Stark,
-            backend_session_id: "x".to_owned(),
-            status: SessionStatus::Running,
-            error_message: None,
+            ..running_session(&claimed, "x")
         })
         .await
         .unwrap();
     assert!(matches!(stale, RecordSessionOutcome::StaleLock));
 
     expire_lock(&pool, id).await;
-    let expired = repo
-        .record_worker_proof_session(WorkerSessionUpsert {
-            session_id,
-            lock_id,
-            worker_id: "session-guard-worker".to_owned(),
-            session_type: SessionType::Stark,
-            backend_session_id: "x".to_owned(),
-            status: SessionStatus::Running,
-            error_message: None,
-        })
-        .await
-        .unwrap();
+    let expired = repo.record_worker_proof_session(running_session(&claimed, "x")).await.unwrap();
     assert!(matches!(expired, RecordSessionOutcome::Expired));
 }
 
 #[tokio::test]
-#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+#[ignore = "requires migrated Postgres; run serially (see module docs)"]
 async fn test_record_worker_proof_session_rejects_not_claimed_and_terminal() {
-    let pool = test_pool().await;
-    let repo = test_repo(pool.clone());
+    let (pool, repo) = test_repo().await;
 
     drain_claimable_compressed_jobs(&repo).await;
 
     // Terminal: a job that exhausts its retry budget fails terminally and can no
     // longer accept a worker session write.
-    let terminal_id = repo.create(compressed_request()).await.unwrap();
-    let terminal_claim = repo
-        .claim_next_proof_job(compressed_claim("session-terminal-worker", 1))
-        .await
-        .unwrap()
-        .expect("compressed job should be claimed");
+    let terminal_id = enqueue(&repo, compressed_request()).await;
+    let terminal_claim = claim_job_for(&repo, compressed_claim("session-terminal-worker", 1)).await;
     assert_eq!(terminal_claim.id, terminal_id);
-    let terminal_session_id = terminal_claim.session_id.clone();
-    let terminal_lock = terminal_claim.lock_id.expect("claimed job has lock");
     expire_lock(&pool, terminal_id).await;
     let failed = repo
         .fail_expired_proof_jobs(FailExpiredProofJobs {
@@ -2311,32 +2010,16 @@ async fn test_record_worker_proof_session_rejects_not_claimed_and_terminal() {
         .unwrap();
     assert!(failed.iter().any(|job| job.id == terminal_id), "job should fail terminally");
 
-    let terminal = repo
-        .record_worker_proof_session(WorkerSessionUpsert {
-            session_id: terminal_session_id,
-            lock_id: terminal_lock,
-            worker_id: "session-terminal-worker".to_owned(),
-            session_type: SessionType::Stark,
-            backend_session_id: "x".to_owned(),
-            status: SessionStatus::Running,
-            error_message: None,
-        })
-        .await
-        .unwrap();
+    let terminal =
+        repo.record_worker_proof_session(running_session(&terminal_claim, "x")).await.unwrap();
     assert!(matches!(terminal, RecordSessionOutcome::Terminal));
 
     // NotClaimed: a job that has been released back to the pending pool (e.g.
     // after a reclaim) is no longer claimed, so the original holder's token is
     // rejected before the lock columns are even consulted.
-    let pending_id = repo.create(compressed_request()).await.unwrap();
-    let pending_claim = repo
-        .claim_next_proof_job(compressed_claim("session-pending-worker", 2))
-        .await
-        .unwrap()
-        .expect("compressed job should be claimed");
+    let pending_id = enqueue(&repo, compressed_request()).await;
+    let pending_claim = claim_job_for(&repo, compressed_claim("session-pending-worker", 2)).await;
     assert_eq!(pending_claim.id, pending_id);
-    let pending_session_id = pending_claim.session_id.clone();
-    let pending_lock = pending_claim.lock_id.expect("claimed job has lock");
     // Release the job back to PENDING and clear its lock, as a requeue would.
     sqlx::query(
         "UPDATE proof_requests
@@ -2348,18 +2031,8 @@ async fn test_record_worker_proof_session_rejects_not_claimed_and_terminal() {
     .await
     .expect("release to pending should succeed");
 
-    let not_claimed = repo
-        .record_worker_proof_session(WorkerSessionUpsert {
-            session_id: pending_session_id,
-            lock_id: pending_lock,
-            worker_id: "session-pending-worker".to_owned(),
-            session_type: SessionType::Stark,
-            backend_session_id: "x".to_owned(),
-            status: SessionStatus::Running,
-            error_message: None,
-        })
-        .await
-        .unwrap();
+    let not_claimed =
+        repo.record_worker_proof_session(running_session(&pending_claim, "x")).await.unwrap();
     assert!(matches!(not_claimed, RecordSessionOutcome::NotClaimed));
 }
 
@@ -2376,8 +2049,7 @@ fn unique_worker(prefix: &str) -> String {
 /// return the requeued job.
 async fn claim_and_abandon(repo: &ProofRequestRepo, claim: ClaimProofJob) -> ProofJob {
     let worker_id = claim.worker_id.clone();
-    let job =
-        repo.claim_next_proof_job(claim).await.unwrap().expect("a pending job should be claimed");
+    let job = claim_job_for(repo, claim).await;
     let outcome = repo
         .abandon_proof_job(AbandonProofJob {
             session_id: job.session_id.clone(),
@@ -2443,15 +2115,14 @@ async fn age_last_failure(pool: &PgPool, id: Uuid, seconds: i64) {
 }
 
 #[tokio::test]
-#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+#[ignore = "requires migrated Postgres; run serially (see module docs)"]
 async fn test_abandon_cooldown_skips_abandoning_worker_for_tee_job() {
-    let pool = test_pool().await;
-    let repo = test_repo(pool.clone());
+    let (pool, repo) = test_repo().await;
     let worker_a = unique_worker("tee-cooldown-a");
     let worker_b = unique_worker("tee-cooldown-b");
 
     drain_claimable_tee_jobs(&repo).await;
-    let id = repo.create(tee_request()).await.unwrap();
+    let id = enqueue(&repo, tee_request()).await;
     let requeued = claim_and_abandon(&repo, tee_claim(&worker_a, COOLDOWN_TEST_MAX_ATTEMPTS)).await;
     assert_eq!(requeued.id, id);
     assert_eq!(requeued.job_status, ProofJobStatus::Pending);
@@ -2473,25 +2144,20 @@ async fn test_abandon_cooldown_skips_abandoning_worker_for_tee_job() {
             .is_none(),
         "the abandoning worker must not re-claim the job during its cooldown"
     );
-    let reclaimed = repo
-        .claim_next_proof_job(tee_claim(&worker_b, COOLDOWN_TEST_MAX_ATTEMPTS))
-        .await
-        .unwrap()
-        .expect("another worker should claim the abandoned job immediately");
+    let reclaimed = claim_job_for(&repo, tee_claim(&worker_b, COOLDOWN_TEST_MAX_ATTEMPTS)).await;
     assert_eq!(reclaimed.id, id);
     assert_eq!(reclaimed.attempt, 2);
 }
 
 #[tokio::test]
-#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+#[ignore = "requires migrated Postgres; run serially (see module docs)"]
 async fn test_abandon_cooldown_skips_abandoning_worker_for_zk_job() {
-    let pool = test_pool().await;
-    let repo = test_repo(pool);
+    let (_, repo) = test_repo().await;
     let worker_a = unique_worker("zk-cooldown-a");
     let worker_b = unique_worker("zk-cooldown-b");
 
     drain_claimable_compressed_jobs(&repo).await;
-    let id = repo.create(compressed_request()).await.unwrap();
+    let id = enqueue(&repo, compressed_request()).await;
     let requeued =
         claim_and_abandon(&repo, compressed_claim(&worker_a, COOLDOWN_TEST_MAX_ATTEMPTS)).await;
     assert_eq!(requeued.id, id);
@@ -2503,23 +2169,19 @@ async fn test_abandon_cooldown_skips_abandoning_worker_for_zk_job() {
             .is_none(),
         "the abandoning worker must not re-claim the job during its cooldown"
     );
-    let reclaimed = repo
-        .claim_next_proof_job(compressed_claim(&worker_b, COOLDOWN_TEST_MAX_ATTEMPTS))
-        .await
-        .unwrap()
-        .expect("another worker should claim the abandoned job immediately");
+    let reclaimed =
+        claim_job_for(&repo, compressed_claim(&worker_b, COOLDOWN_TEST_MAX_ATTEMPTS)).await;
     assert_eq!(reclaimed.id, id);
 }
 
 #[tokio::test]
-#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+#[ignore = "requires migrated Postgres; run serially (see module docs)"]
 async fn test_abandon_cooldown_lets_same_worker_reclaim_after_it_elapses() {
-    let pool = test_pool().await;
-    let repo = test_repo(pool.clone());
+    let (pool, repo) = test_repo().await;
     let worker_a = unique_worker("tee-cooldown-elapsed");
 
     drain_claimable_tee_jobs(&repo).await;
-    let id = repo.create(tee_request()).await.unwrap();
+    let id = enqueue(&repo, tee_request()).await;
     claim_and_abandon(&repo, tee_claim(&worker_a, COOLDOWN_TEST_MAX_ATTEMPTS)).await;
     assert!(
         repo.claim_next_proof_job(tee_claim(&worker_a, COOLDOWN_TEST_MAX_ATTEMPTS))
@@ -2530,20 +2192,15 @@ async fn test_abandon_cooldown_lets_same_worker_reclaim_after_it_elapses() {
 
     // attempt = 1, so the cooldown is exactly the base.
     age_last_failure(&pool, id, i64::from(TEST_ABANDON_COOLDOWN_BASE_SECONDS) + 1).await;
-    let reclaimed = repo
-        .claim_next_proof_job(tee_claim(&worker_a, COOLDOWN_TEST_MAX_ATTEMPTS))
-        .await
-        .unwrap()
-        .expect("the abandoning worker should re-claim the job once the cooldown elapsed");
+    let reclaimed = claim_job_for(&repo, tee_claim(&worker_a, COOLDOWN_TEST_MAX_ATTEMPTS)).await;
     assert_eq!(reclaimed.id, id);
     assert_eq!(reclaimed.attempt, 2);
 }
 
 #[tokio::test]
-#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+#[ignore = "requires migrated Postgres; run serially (see module docs)"]
 async fn test_abandon_cooldown_doubles_with_attempt_and_is_capped() {
-    let pool = test_pool().await;
-    let repo = test_repo(pool.clone());
+    let (pool, repo) = test_repo().await;
     let worker_a = unique_worker("zk-cooldown-growth");
     let base = i64::from(TEST_ABANDON_COOLDOWN_BASE_SECONDS);
     let cap = i64::from(ClaimProofJob::MAX_ABANDON_COOLDOWN_SECONDS);
@@ -2551,7 +2208,7 @@ async fn test_abandon_cooldown_doubles_with_attempt_and_is_capped() {
     let margin = 5;
 
     drain_claimable_compressed_jobs(&repo).await;
-    let id = repo.create(compressed_request()).await.unwrap();
+    let id = enqueue(&repo, compressed_request()).await;
 
     // (attempt, expected cooldown in seconds). The last two exceed the cap. The
     // largest attempt checks the cooldown does not overflow; it stays one below
@@ -2580,67 +2237,53 @@ async fn test_abandon_cooldown_doubles_with_attempt_and_is_capped() {
 }
 
 #[tokio::test]
-#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+#[ignore = "requires migrated Postgres; run serially (see module docs)"]
 async fn test_abandon_cooldown_zero_base_disables_cooldown() {
-    let pool = test_pool().await;
-    let repo = test_repo(pool);
+    let (_, repo) = test_repo().await;
     let worker_a = unique_worker("tee-cooldown-disabled");
 
     drain_claimable_tee_jobs(&repo).await;
-    let id = repo.create(tee_request()).await.unwrap();
+    let id = enqueue(&repo, tee_request()).await;
     let disabled = |worker_id: &str| ClaimProofJob {
         abandon_cooldown_base_seconds: 0,
         ..tee_claim(worker_id, COOLDOWN_TEST_MAX_ATTEMPTS)
     };
     claim_and_abandon(&repo, disabled(&worker_a)).await;
 
-    let reclaimed = repo
-        .claim_next_proof_job(disabled(&worker_a))
-        .await
-        .unwrap()
-        .expect("with a zero base the abandoning worker re-claims immediately");
+    let reclaimed = claim_job_for(&repo, disabled(&worker_a)).await;
     assert_eq!(reclaimed.id, id);
 }
 
 #[tokio::test]
-#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+#[ignore = "requires migrated Postgres; run serially (see module docs)"]
 async fn test_abandon_cooldown_hands_abandoning_worker_the_next_job() {
-    let pool = test_pool().await;
-    let repo = test_repo(pool);
+    let (_, repo) = test_repo().await;
     let worker_a = unique_worker("zk-cooldown-next");
 
     drain_claimable_compressed_jobs(&repo).await;
-    let abandoned_id = repo.create(compressed_request_at(100)).await.unwrap();
+    let abandoned_id = enqueue(&repo, compressed_request_at(100)).await;
     claim_and_abandon(&repo, compressed_claim(&worker_a, COOLDOWN_TEST_MAX_ATTEMPTS)).await;
-    let fresh_id = repo.create(compressed_request_at(200)).await.unwrap();
+    let fresh_id = enqueue(&repo, compressed_request_at(200)).await;
 
     // The never-abandoned job is claimable by the same worker even though the
     // lower-block abandoned job is ahead of it in claim order.
-    let next = repo
-        .claim_next_proof_job(compressed_claim(&worker_a, COOLDOWN_TEST_MAX_ATTEMPTS))
-        .await
-        .unwrap()
-        .expect("the worker should get the next eligible job");
+    let next = claim_job_for(&repo, compressed_claim(&worker_a, COOLDOWN_TEST_MAX_ATTEMPTS)).await;
     assert_eq!(next.id, fresh_id);
     assert_ne!(next.id, abandoned_id);
 }
 
 #[tokio::test]
-#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+#[ignore = "requires migrated Postgres; run serially (see module docs)"]
 async fn test_abandon_cooldown_applies_to_expired_lease_reclaim() {
-    let pool = test_pool().await;
-    let repo = test_repo(pool.clone());
+    let (pool, repo) = test_repo().await;
     let worker_a = unique_worker("tee-cooldown-lease-a");
     let worker_b = unique_worker("tee-cooldown-lease-b");
     let worker_c = unique_worker("tee-cooldown-lease-c");
 
     drain_claimable_tee_jobs(&repo).await;
-    let id = repo.create(tee_request()).await.unwrap();
+    let id = enqueue(&repo, tee_request()).await;
     claim_and_abandon(&repo, tee_claim(&worker_a, COOLDOWN_TEST_MAX_ATTEMPTS)).await;
-    repo.claim_next_proof_job(tee_claim(&worker_b, COOLDOWN_TEST_MAX_ATTEMPTS))
-        .await
-        .unwrap()
-        .expect("another worker should claim the abandoned job");
+    claim_job_for(&repo, tee_claim(&worker_b, COOLDOWN_TEST_MAX_ATTEMPTS)).await;
     expire_lock(&pool, id).await;
 
     assert!(
@@ -2650,11 +2293,7 @@ async fn test_abandon_cooldown_applies_to_expired_lease_reclaim() {
             .is_none(),
         "the abandoning worker must not take over an expired lease during its cooldown"
     );
-    let reclaimed = repo
-        .claim_next_proof_job(tee_claim(&worker_c, COOLDOWN_TEST_MAX_ATTEMPTS))
-        .await
-        .unwrap()
-        .expect("another worker should reclaim the expired lease");
+    let reclaimed = claim_job_for(&repo, tee_claim(&worker_c, COOLDOWN_TEST_MAX_ATTEMPTS)).await;
     assert_eq!(reclaimed.id, id);
     assert_eq!(reclaimed.attempt, 3);
 }

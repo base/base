@@ -27,6 +27,12 @@ impl ProofRequestIdCollisionMessage {
 /// Type of proof requested from the prover service.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(
+    feature = "sqlx",
+    derive(sqlx::Type, strum::Display, strum::IntoStaticStr),
+    sqlx(type_name = "VARCHAR", rename_all = "snake_case"),
+    strum(serialize_all = "snake_case")
+)]
 pub enum ProofType {
     /// Compressed ZK proof.
     Compressed,
@@ -39,6 +45,12 @@ pub enum ProofType {
 /// Trusted execution environment implementation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(
+    feature = "sqlx",
+    derive(sqlx::Type, strum::Display, strum::IntoStaticStr),
+    sqlx(type_name = "VARCHAR", rename_all = "snake_case"),
+    strum(serialize_all = "snake_case")
+)]
 pub enum TeeKind {
     /// AWS Nitro Enclaves.
     AwsNitro,
@@ -47,6 +59,12 @@ pub enum TeeKind {
 /// ZK virtual machine implementation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(
+    feature = "sqlx",
+    derive(sqlx::Type, strum::Display, strum::IntoStaticStr),
+    sqlx(type_name = "VARCHAR", rename_all = "snake_case"),
+    strum(serialize_all = "snake_case")
+)]
 pub enum ZkVm {
     /// Succinct SP1.
     Sp1,
@@ -112,6 +130,12 @@ pub enum ProofStatus {
 /// Status of a worker-owned proof job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(
+    feature = "sqlx",
+    derive(sqlx::Type, strum::Display, strum::IntoStaticStr),
+    sqlx(type_name = "VARCHAR", rename_all = "SCREAMING_SNAKE_CASE"),
+    strum(serialize_all = "SCREAMING_SNAKE_CASE")
+)]
 pub enum ProofJobStatus {
     /// Proof job is pending and not currently claimed by a worker.
     Pending,
@@ -543,6 +567,12 @@ pub struct WorkerSubmitProofResponse {
 /// Kind of backend session tracked for a proof job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(
+    feature = "sqlx",
+    derive(sqlx::Type, strum::Display, strum::IntoStaticStr),
+    sqlx(type_name = "VARCHAR", rename_all = "SCREAMING_SNAKE_CASE"),
+    strum(serialize_all = "SCREAMING_SNAKE_CASE")
+)]
 pub enum SessionType {
     /// STARK proving session.
     Stark,
@@ -553,6 +583,12 @@ pub enum SessionType {
 /// Lifecycle state of a tracked backend session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(
+    feature = "sqlx",
+    derive(sqlx::Type, strum::Display, strum::IntoStaticStr),
+    sqlx(type_name = "VARCHAR", rename_all = "SCREAMING_SNAKE_CASE"),
+    strum(serialize_all = "SCREAMING_SNAKE_CASE")
+)]
 pub enum BackendSessionState {
     /// Reservation placeholder before the backend job has been submitted.
     Submitting,
@@ -562,6 +598,13 @@ pub enum BackendSessionState {
     Completed,
     /// Backend session failed.
     Failed,
+}
+
+impl BackendSessionState {
+    /// Whether this status represents a terminal backend session.
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Failed)
+    }
 }
 
 /// A backend session tracked in the prover service for a proof job.
