@@ -3,10 +3,12 @@
 use std::{
     collections::HashSet,
     convert::Infallible,
+    net::IpAddr,
     sync::{Arc, Mutex},
     task::{Context, Poll, Waker},
 };
 
+use ipnet::IpNet;
 use libp2p::{
     Multiaddr, PeerId,
     core::{Endpoint, transport::PortUse},
@@ -44,10 +46,13 @@ impl<G: ConnectionGate> GossipDriver<G> {
             // Gossipsub retries disconnected explicit peers even when blacklisted.
             behaviour.gossipsub.remove_explicit_peer(&id);
             behaviour.gossipsub.blacklist_peer(&id);
+            // Direct disconnect starts an irreversible close while the swarm still reports
+            // connected or dialing. An unblock before the next poll must be able to cancel it.
             behaviour.gate.pending_close.push(id);
             if let Some(waker) = behaviour.gate.waker.take() {
                 waker.wake();
             }
+            debug!(target: "gossip", peer_id = %id, "Blocked peer");
         }
     }
 
@@ -59,6 +64,7 @@ impl<G: ConnectionGate> GossipDriver<G> {
         }
         behaviour.gate.pending_close.retain(|peer| *peer != id);
         behaviour.gossipsub.remove_blacklisted_peer(&id);
+        debug!(target: "gossip", peer_id = %id, "Unblocked peer");
         // A rule may still cover the first configured address. Stop at the first usable one.
         for index in 0..self.trusted_peers.len() {
             let (peer, addr) = &self.trusted_peers[index];
@@ -66,6 +72,30 @@ impl<G: ConnectionGate> GossipDriver<G> {
                 break;
             }
         }
+    }
+
+    /// Deny an IP address and interrupt matching sockets.
+    pub fn block_addr(&mut self, ip: IpAddr) {
+        self.connection_gate.block_addr(ip);
+        debug!(target: "gossip", %ip, "Blocked IP address");
+    }
+
+    /// Lift an exact address rule without changing overlapping subnet rules.
+    pub fn unblock_addr(&mut self, ip: IpAddr) {
+        self.connection_gate.unblock_addr(ip);
+        debug!(target: "gossip", %ip, "Unblocked IP address");
+    }
+
+    /// Deny a subnet and interrupt matching sockets.
+    pub fn block_subnet(&mut self, subnet: IpNet) {
+        self.connection_gate.block_subnet(subnet);
+        debug!(target: "gossip", %subnet, "Blocked subnet");
+    }
+
+    /// Lift a subnet rule without changing overlapping address rules.
+    pub fn unblock_subnet(&mut self, subnet: IpNet) {
+        self.connection_gate.unblock_subnet(subnet);
+        debug!(target: "gossip", %subnet, "Unblocked subnet");
     }
 }
 

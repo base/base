@@ -248,12 +248,10 @@ impl ConnectionGate for ConnectionGater {
 
     fn block_addr(&mut self, ip: IpAddr) {
         SocketGate::lock(&self.sockets).block_addr(ip);
-        debug!(target: "gossip", ?ip, "Blocked ip address");
     }
 
     fn unblock_addr(&mut self, ip: IpAddr) {
         SocketGate::lock(&self.sockets).unblock_addr(ip);
-        debug!(target: "gossip", ?ip, "Unblocked ip address");
     }
 
     fn list_blocked_addrs(&self) -> Vec<IpAddr> {
@@ -262,12 +260,10 @@ impl ConnectionGate for ConnectionGater {
 
     fn block_subnet(&mut self, subnet: IpNet) {
         SocketGate::lock(&self.sockets).block_subnet(subnet);
-        debug!(target: "gossip", ?subnet, "Blocked subnet");
     }
 
     fn unblock_subnet(&mut self, subnet: IpNet) {
         SocketGate::lock(&self.sockets).unblock_subnet(subnet);
-        debug!(target: "gossip", ?subnet, "Unblocked subnet");
     }
 
     fn list_blocked_subnets(&self) -> Vec<IpNet> {

@@ -117,13 +117,13 @@ impl P2pRpcRequest {
             Self::BlockPeer { id } => gossip.block_peer(id),
             Self::UnblockPeer { id } => gossip.unblock_peer(id),
             Self::ListBlockedPeers(s) => Self::list_blocked_peers(s, gossip),
-            Self::BlockAddr { address } => gossip.connection_gate.block_addr(address),
-            Self::UnblockAddr { address } => gossip.connection_gate.unblock_addr(address),
+            Self::BlockAddr { address } => gossip.block_addr(address),
+            Self::UnblockAddr { address } => gossip.unblock_addr(address),
             Self::ListBlockedAddrs(s) => Self::list_blocked_addrs(s, gossip),
             Self::ProtectPeer { peer_id } => gossip.protect_peer(peer_id),
             Self::UnprotectPeer { peer_id } => gossip.unprotect_peer(peer_id),
-            Self::BlockSubnet { address } => gossip.connection_gate.block_subnet(address),
-            Self::UnblockSubnet { address } => gossip.connection_gate.unblock_subnet(address),
+            Self::BlockSubnet { address } => gossip.block_subnet(address),
+            Self::UnblockSubnet { address } => gossip.unblock_subnet(address),
             Self::ListBlockedSubnets(s) => Self::list_blocked_subnets(s, gossip),
         }
     }

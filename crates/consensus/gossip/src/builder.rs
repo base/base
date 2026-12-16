@@ -221,7 +221,7 @@ impl GossipDriverBuilder {
             max_identify_peerstore_peers, "Configured identify peerstore limit"
         );
         let gate = crate::ConnectionGater::new(self.gater_config.take().unwrap_or_default());
-        let mut behaviour = Behaviour::new_with_connection_limits(
+        let mut behaviour = Behaviour::new(
             keypair.public(),
             config,
             &[Box::new(handler.clone())],

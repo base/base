@@ -432,6 +432,7 @@ where
             }
             Err(e) => {
                 if let Some(reason) = Self::dial_block_reason(&e) {
+                    debug!(target: "gossip", %peer_id, %addr, reason, "Dial denied by block rule");
                     Metrics::record_block(Endpoint::Dialer, reason);
                 } else {
                     error!(target: "gossip", error = ?e, "Failed to connect to peer");
@@ -1048,7 +1049,7 @@ mod tests {
                 } => socket,
                 event = driver.next() => panic!("unexpected event before block: {event:?}"),
             };
-            driver.connection_gate.block_subnet("127.0.0.0/24".parse().unwrap());
+            driver.block_subnet("127.0.0.0/24".parse().unwrap());
             let event = driver.next().await.unwrap();
             assert!(matches!(event, SwarmEvent::OutgoingConnectionError { peer_id: Some(id), .. } if id == peer));
             driver.handle_event(event);
@@ -1125,9 +1126,9 @@ mod tests {
     async fn blocked_sources_leave_pending_slots_free(#[case] subnet: bool) {
         let mut driver = test_driver();
         if subnet {
-            driver.connection_gate.block_subnet("192.0.2.0/24".parse().unwrap());
+            driver.block_subnet("192.0.2.0/24".parse().unwrap());
         } else {
-            driver.connection_gate.block_addr("192.0.2.7".parse().unwrap());
+            driver.block_addr("192.0.2.7".parse().unwrap());
         }
         let local = "/ip4/127.0.0.1/tcp/9003".parse().unwrap();
         let blocked = "/ip4/192.0.2.7/tcp/1234".parse().unwrap();
@@ -1159,7 +1160,10 @@ mod tests {
     #[case::trusted(true)]
     #[case::manual(false)]
     #[tokio::test]
-    async fn consecutive_peer_rpcs_preserve_fresh_dial(#[case] trusted: bool) {
+    async fn consecutive_peer_rpcs_preserve_fresh_or_pending_dial(
+        #[case] trusted: bool,
+        #[values(false, true)] already_dialing: bool,
+    ) {
         tokio::time::timeout(Duration::from_secs(5), async {
             let mut local = test_driver();
             let mut remote = test_driver();
@@ -1168,9 +1172,12 @@ mod tests {
             if trusted {
                 // An earlier configured address can still be blocked at peer unblock.
                 let blocked = format!("/ip4/192.0.2.1/tcp/9003/p2p/{id}").parse().unwrap();
-                local.connection_gate.block_addr("192.0.2.1".parse().unwrap());
+                local.block_addr("192.0.2.1".parse().unwrap());
                 local.trusted_peers = vec![(id, blocked), (id, address.clone())];
                 local.protect_peer(id);
+            }
+            if already_dialing {
+                assert!(local.dial_multiaddr(address.clone()));
             }
             let disc =
                 Discv5Handler::new(Chain::base_mainnet().id(), tokio::sync::mpsc::channel(1).0);
@@ -1183,6 +1190,25 @@ mod tests {
                 !a.connection_gate.current_dials.contains_key(&id)
             })
             .await;
+            assert!(local.swarm.is_connected(&id));
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn consecutive_peer_rpcs_keep_established_trusted_connection() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut local = test_driver();
+            let mut remote = test_driver();
+            let id = *remote.local_peer_id();
+            let address = remote.start().await.unwrap().with(Protocol::P2p(id));
+            local.trusted_peers = vec![(id, address)];
+            local.init_trusted_peers();
+            drive_until(&mut local, &mut remote, |a, _| a.swarm.is_connected(&id)).await;
+            local.block_peer(id);
+            local.unblock_peer(id);
+            drive_for(&mut local, &mut remote, Duration::from_millis(150)).await;
             assert!(local.swarm.is_connected(&id));
         })
         .await
@@ -1277,7 +1303,7 @@ mod tests {
         #[cfg(feature = "metrics")]
         let _guard = metrics::set_default_local_recorder(&recorder);
         tokio::time::timeout(Duration::from_secs(5), async {
-            local.connection_gate.block_addr(ip);
+            local.block_addr(ip);
             local.dial_multiaddr(addr.clone());
             drive_until(&mut local, &mut remote, |a, _| !a.connection_gate.is_dialing(&id)).await;
             assert!(!local.swarm.is_connected(&id));
@@ -1290,7 +1316,7 @@ mod tests {
                 assert!(output.contains("base_node_dial_peer_error{type=\"blocked_address\"} 1"));
                 assert!(!output.contains("base_node_dial_peer 1"));
             }
-            local.connection_gate.unblock_addr(ip);
+            local.unblock_addr(ip);
             assert!(local.dial_multiaddr(addr.clone()));
             drive_until(&mut local, &mut remote, |a, _| a.swarm.is_connected(&id)).await;
             assert!(local.connection_gate.dial_threshold_reached(&addr));
@@ -1340,9 +1366,9 @@ mod tests {
             let net = "127.0.0.0/24".parse().unwrap();
             local.block_peer(id);
             if subnet {
-                local.connection_gate.block_subnet(net);
+                local.block_subnet(net);
             } else {
-                local.connection_gate.block_addr(ip);
+                local.block_addr(ip);
             }
             drive_until(&mut local, &mut remote, |a, b| {
                 !a.swarm.is_connected(&id) && !b.swarm.is_connected(&local_id)
@@ -1351,9 +1377,9 @@ mod tests {
             local.unblock_peer(id);
             assert!(!local.connection_gate.is_dialing(&id));
             if subnet {
-                local.connection_gate.unblock_subnet(net);
+                local.unblock_subnet(net);
             } else {
-                local.connection_gate.unblock_addr(ip);
+                local.unblock_addr(ip);
             }
             // Only the remote dials. No periodic trusted redial runs before or after admission.
             assert!(remote.dial_multiaddr(local_addr));
@@ -1385,7 +1411,7 @@ mod tests {
         driver.trusted_peers = vec![(id, address)];
         driver.protect_peer(id);
         let ip = "127.0.0.1".parse().unwrap();
-        driver.connection_gate.block_addr(ip);
+        driver.block_addr(ip);
         driver.block_peer(id);
         driver.unblock_peer(id);
         assert!(!driver.connection_gate.is_dialing(&id));
@@ -1396,7 +1422,7 @@ mod tests {
             }
         };
         assert_no_addressless_dial(&mut driver);
-        driver.connection_gate.unblock_addr(ip);
+        driver.unblock_addr(ip);
         driver.redial_trusted_peers();
         assert!(driver.connection_gate.is_dialing(&id));
         driver.redial_trusted_peers();
@@ -1423,9 +1449,9 @@ mod tests {
         driver.trusted_peers = vec![(peer, dns)];
         driver.protect_peer(peer);
         if subnet {
-            driver.connection_gate.block_subnet("::ffff:127.0.0.7/120".parse().unwrap());
+            driver.block_subnet("::ffff:127.0.0.7/120".parse().unwrap());
         } else {
-            driver.connection_gate.block_addr("127.0.0.1".parse().unwrap());
+            driver.block_addr("127.0.0.1".parse().unwrap());
         }
         let disc = Discv5Handler::new(Chain::base_mainnet().id(), tokio::sync::mpsc::channel(1).0);
         if unblock {
@@ -1468,6 +1494,43 @@ mod tests {
         let prefix = format!("base_node_gossipsub_connection{{type=\"{label}\"}} ");
         // The local recorder omits untouched series.
         output.lines().find_map(|line| line.strip_prefix(&prefix)).unwrap_or("0").parse().unwrap()
+    }
+
+    #[cfg(feature = "metrics")]
+    #[rstest::rstest]
+    #[case::all_blocked("/dns4/localhost/tcp/9004", "blocked_outbound")]
+    #[case::unsupported_transport("/ip4/127.0.0.2/udp/9004", "outgoing_error")]
+    #[tokio::test]
+    async fn swarm_classifies_multiple_transport_errors_once(
+        #[case] second: &str,
+        #[case] expected: &str,
+    ) {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let mut driver = test_driver();
+        driver.block_addr("127.0.0.1".parse().unwrap());
+        let opts = DialOpts::peer_id(PeerId::random())
+            .addresses(vec!["/dns4/localhost/tcp/9003".parse().unwrap(), second.parse().unwrap()])
+            .build();
+        driver.swarm.dial(opts).unwrap();
+        let event =
+            tokio::time::timeout(Duration::from_secs(5), driver.next()).await.unwrap().unwrap();
+        let SwarmEvent::OutgoingConnectionError { error: DialError::Transport(errors), .. } =
+            &event
+        else {
+            panic!("expected a transport failure, got {event:?}");
+        };
+        assert_eq!(errors.len(), 2);
+        for (addr, error) in errors {
+            let reason =
+                addr.iter().any(|p| matches!(p, Protocol::Dns4(_))).then_some("blocked_address");
+            assert_eq!(GatedTcp::block_reason(error), reason, "{addr}: {error:?}");
+        }
+        driver.handle_event(event);
+        let output = recorder.handle().render();
+        for label in ["blocked_outbound", "outgoing_error"] {
+            assert_eq!(connection_count(&output, label), u64::from(label == expected), "{output}");
+        }
     }
 
     #[cfg(feature = "metrics")]
@@ -1528,9 +1591,9 @@ mod tests {
         let mut remote = test_driver();
         let block = |driver: &mut GossipDriver<ConnectionGater>| {
             if subnet {
-                driver.connection_gate.block_subnet("127.0.0.0/24".parse().unwrap());
+                driver.block_subnet("127.0.0.0/24".parse().unwrap());
             } else {
-                driver.connection_gate.block_addr("::ffff:127.0.0.1".parse().unwrap());
+                driver.block_addr("::ffff:127.0.0.1".parse().unwrap());
             }
         };
         if !after_admission {
