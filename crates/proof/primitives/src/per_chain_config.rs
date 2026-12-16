@@ -11,12 +11,8 @@
 
 use alloc::vec::Vec;
 
-use alloy_chains::Chain;
-use alloy_eips::eip1898::BlockNumHash;
 use alloy_primitives::{Address, B256, U256, keccak256};
-use base_common_genesis::{
-    BaseUpgradeConfig, ChainGenesis, FeeConfig, RollupConfig, SystemConfig, UpgradeConfig,
-};
+use base_common_genesis::RollupConfig;
 
 const VERSION_0: u64 = 0;
 
@@ -201,72 +197,6 @@ impl PerChainConfig {
         self.genesis.l2.number = 0;
         self.genesis.system_config.overhead = B256::ZERO;
     }
-
-    /// Converts this per-chain configuration into a full [`RollupConfig`] with
-    /// default fork settings (all forks active at genesis).
-    #[must_use]
-    pub fn to_rollup_config(&self) -> RollupConfig {
-        let genesis_timestamp = self.genesis.l2_time;
-        RollupConfig {
-            l1_chain_id: 1,
-            l2_chain_id: Chain::from_id(self.chain_id.to::<u64>()),
-            genesis: self.to_chain_genesis(),
-            block_time: self.block_time,
-            max_sequencer_drift: 600,
-            seq_window_size: 3600,
-            channel_timeout: 300,
-            granite_channel_timeout: 300,
-            deposit_contract_address: self.deposit_contract_address,
-            l1_system_config_address: self.l1_system_config_address,
-            batch_inbox_address: Address::ZERO,
-            protocol_versions_address: Address::ZERO,
-            blobs_enabled_l1_timestamp: Some(0),
-            upgrades: UpgradeConfig {
-                regolith_time: Some(genesis_timestamp),
-                canyon_time: Some(genesis_timestamp),
-                delta_time: Some(genesis_timestamp),
-                ecotone_time: Some(genesis_timestamp),
-                fjord_time: Some(genesis_timestamp),
-                granite_time: Some(genesis_timestamp),
-                holocene_time: Some(genesis_timestamp),
-                pectra_blob_schedule_time: None,
-                isthmus_time: Some(genesis_timestamp),
-                jovian_time: Some(genesis_timestamp),
-                base: BaseUpgradeConfig {
-                    azul: Some(genesis_timestamp),
-                    beryl: None,
-                    cobalt: None,
-                    denim: None,
-                    everest: None,
-                    zenith: None,
-                },
-            },
-            chain_op_config: FeeConfig::base_mainnet(),
-        }
-    }
-
-    /// Convert to [`base_common_genesis::ChainGenesis`].
-    const fn to_chain_genesis(&self) -> ChainGenesis {
-        ChainGenesis {
-            l1: BlockNumHash { hash: self.genesis.l1.hash, number: self.genesis.l1.number },
-            l2: BlockNumHash { hash: self.genesis.l2.hash, number: self.genesis.l2.number },
-            l2_time: self.genesis.l2_time,
-            system_config: Some(SystemConfig {
-                batcher_address: self.genesis.system_config.batcher_addr,
-                overhead: U256::ZERO,
-                scalar: U256::from_be_bytes(self.genesis.system_config.scalar.0),
-                gas_limit: self.genesis.system_config.gas_limit,
-                base_fee_scalar: None,
-                blob_base_fee_scalar: None,
-                eip1559_denominator: None,
-                eip1559_elasticity: None,
-                operator_fee_scalar: None,
-                operator_fee_constant: None,
-                da_footprint_gas_scalar: None,
-                min_base_fee: None,
-            }),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -353,41 +283,6 @@ mod tests {
         assert_eq!(config.block_time, 1);
         assert_eq!(config.genesis.l2.number, 0);
         assert_eq!(config.genesis.system_config.overhead, B256::ZERO);
-    }
-
-    #[test]
-    fn test_to_rollup_config() {
-        let config = sample_config();
-        let rollup_config = config.to_rollup_config();
-        assert_eq!(rollup_config.l2_chain_id.id(), 8453);
-        assert_eq!(rollup_config.block_time, config.block_time);
-        assert_eq!(rollup_config.deposit_contract_address, config.deposit_contract_address);
-        assert_eq!(rollup_config.l1_system_config_address, config.l1_system_config_address);
-        assert_eq!(rollup_config.genesis.l1.hash, config.genesis.l1.hash);
-        assert_eq!(rollup_config.genesis.l2.hash, config.genesis.l2.hash);
-    }
-
-    #[test]
-    fn test_to_rollup_config_timing() {
-        let rollup_config = sample_config().to_rollup_config();
-        assert_eq!(rollup_config.max_sequencer_drift, 600);
-        assert_eq!(rollup_config.seq_window_size, 3600);
-        assert_eq!(rollup_config.channel_timeout, 300);
-    }
-
-    #[test]
-    fn test_to_rollup_config_forks_active_at_genesis() {
-        let rollup_config = sample_config().to_rollup_config();
-        let genesis_timestamp = rollup_config.genesis.l2_time;
-        assert_eq!(rollup_config.upgrades.canyon_time, Some(genesis_timestamp));
-        assert_eq!(rollup_config.upgrades.delta_time, Some(genesis_timestamp));
-        assert_eq!(rollup_config.upgrades.ecotone_time, Some(genesis_timestamp));
-        assert_eq!(rollup_config.upgrades.fjord_time, Some(genesis_timestamp));
-        assert_eq!(rollup_config.upgrades.granite_time, Some(genesis_timestamp));
-        assert_eq!(rollup_config.upgrades.holocene_time, Some(genesis_timestamp));
-        assert_eq!(rollup_config.upgrades.isthmus_time, Some(genesis_timestamp));
-        assert_eq!(rollup_config.upgrades.regolith_time, Some(genesis_timestamp));
-        assert_eq!(rollup_config.upgrades.base.azul, Some(genesis_timestamp));
     }
 
     #[cfg(feature = "serde")]

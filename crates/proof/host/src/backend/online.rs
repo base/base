@@ -292,7 +292,6 @@ mod tests {
                 l1_config: ChainConfig::default(),
                 enable_experimental_witness_endpoint: false,
             },
-            data_dir: None,
         }
     }
 

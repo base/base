@@ -17,7 +17,7 @@ vsock or NSM hardware.
 | Module | Description |
 |---|---|
 | `host` | `NitroHost` — wires shared worker discovery/submit onto the Nitro enclave pool |
-| `server` | `NitroProverServer` — JSON-RPC server (`prover_*`, `enclave_*`) |
+| `server` | `NitroProverServer` — JSON-RPC server (`enclave_*`) |
 | `pool` | `NitroEnclavePool` — reusable enclave selection, concurrency, and registration guard |
 | `proof_generator` | Claimed-job handler that proves via the enclave pool and submits through `base-proof-worker` |
 | `backend` | `NitroBackend` — `ProverBackend` impl dispatching to the enclave through `EnclaveClient` |
