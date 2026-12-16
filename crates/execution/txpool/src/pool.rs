@@ -223,7 +223,10 @@ impl DormancyClassifier {
         let context = PredicateContext { block_number: tip.number.saturating_add(1) };
         loop {
             let taken = pool.write().take_classification(tip, DORMANCY_CLASSIFICATION_CHUNK);
-            let Some(chunk) = taken.filter(|chunk| !chunk.is_empty()) else { break };
+            let Some(chunk) = taken else { break };
+            if chunk.is_empty() {
+                continue;
+            }
             let dormant = chunk
                 .iter()
                 .filter_map(|transaction| {

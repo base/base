@@ -1800,7 +1800,10 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             authority_ids: replaced.authority_ids.clone(),
         };
         let outcome = if let Some(replay_id) = restored.transaction.base_tx_replay_id() {
-            self.place_nonce_free(replay_id, restored, inserted)
+            let restored_hash = *restored.hash();
+            let outcome = self.place_nonce_free(replay_id, restored, inserted);
+            self.queue_for_classification(restored_hash);
+            outcome
         } else {
             let lane_id = (restored.sender(), self.lane_key(&restored.transaction)?);
             self.place_in_lane(lane_id, restored, cursor, inserted)
@@ -2402,24 +2405,23 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         }
     }
 
-    /// Takes at most `budget` queued transactions to classify against the
-    /// state of canonical block `canonical`, leaving the rest queued. `None`
-    /// unless `canonical` is the tip. Only pooled transactions that are not
-    /// dormant and could be are returned; the rest are dropped from the queue
-    /// without counting against `budget`, so an empty result means the queue
-    /// is empty.
+    /// Pops at most `budget` queued hashes to classify against the state of
+    /// canonical block `canonical`, leaving the rest queued. `None` unless
+    /// `canonical` is the tip and something is queued. Only pooled
+    /// transactions that are not dormant and could be are returned; the rest
+    /// are dropped but still count against `budget`, so one call stays
+    /// bounded even when most of the queue no longer qualifies.
     pub(crate) fn take_classification(
         &mut self,
         canonical: BlockNumHash,
         budget: usize,
     ) -> Option<Vec<Arc<ValidPoolTransaction<T>>>> {
-        if self.dormancy.tip != Some(canonical) {
+        if self.dormancy.tip != Some(canonical) || self.dormancy.queue.is_empty() {
             return None;
         }
         let mut candidates = Vec::new();
-        while candidates.len() < budget
-            && let Some(hash) = self.dormancy.queue.pop()
-        {
+        for _ in 0..budget {
+            let Some(hash) = self.dormancy.queue.pop() else { break };
             if let Some(transaction) = self.hashes.get(&hash).filter(|transaction| {
                 !self.dormancy.is_dormant(transaction.hash()) && self.slot_of(transaction).is_some()
             }) {
@@ -5097,6 +5099,20 @@ mod tests {
             assert_eq!(taken, admitted);
         }
 
+        #[test]
+        fn a_rolled_back_replacement_requeues_the_transaction_it_replaced() {
+            let (mut pool, _) = pool_with_tip();
+            let signer = signer();
+            let original = admit(&mut pool, &signer, 1_000);
+            let transaction = signed_nonce_free_tx(&signer, 10_000, 0, 2_000)
+                .with_validity_predicates(vec![slot_is_one()]);
+            let outcome = pool.insert_validated(valid_pool_transaction(transaction), 0).unwrap();
+
+            pool.roll_back_insert(&outcome, LaneCursor::at(0));
+
+            assert_eq!(pool.dormancy.queue.iter().copied().collect::<Vec<_>>(), vec![original]);
+        }
+
         #[rstest]
         #[case::removal(false)]
         #[case::replacement(true)]
@@ -5130,9 +5146,9 @@ mod tests {
         }
 
         /// A queued lane root left behind a gap, as a reorg leaves it, can no longer be dormant;
-        /// a take passes over it to the next queued transaction.
+        /// a take drops it, counting it against the take's budget so one take stays bounded.
         #[test]
-        fn a_take_skips_queued_transactions_that_can_no_longer_be_dormant() {
+        fn a_take_drops_queued_transactions_that_can_no_longer_be_dormant() {
             let (mut pool, tip) = pool_with_tip();
             let eligible = admit(&mut pool, &signer(), 1_000);
             let signer = signer();
@@ -5141,8 +5157,12 @@ mod tests {
             pool.insert_validated(valid_pool_transaction(root), 1).unwrap();
             pool.set_lane_cursor((signer.address(), U256::from(1)), LaneCursor::at(0));
 
-            let taken = pool.take_classification(tip, 1).unwrap();
-            assert_eq!(hashes(&taken), vec![eligible]);
+            let take = |pool: &mut TwoDNoncePool<_>| {
+                pool.take_classification(tip, 1).map(|taken| hashes(&taken))
+            };
+            assert_eq!(take(&mut pool), Some(vec![]));
+            assert_eq!(take(&mut pool), Some(vec![eligible]));
+            assert_eq!(take(&mut pool), None);
         }
     }
 }
