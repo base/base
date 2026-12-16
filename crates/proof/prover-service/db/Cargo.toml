@@ -9,7 +9,7 @@ repository.workspace = true
 
 [dependencies]
 # protocol
-base-prover-service-protocol.workspace = true
+base-prover-service-protocol = { workspace = true, features = ["sqlx"] }
 
 # database
 futures.workspace = true

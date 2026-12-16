@@ -1,9 +1,6 @@
-use std::convert::TryFrom;
-
 use base_prover_service_protocol::{
     ProofRequest as ProtocolProofRequest, ProofRequestKind as ProtocolProofRequestKind,
-    ProofResult as ProtocolProofResult, TeeKind as ProtocolTeeKind, ZkBackend, ZkRangeError,
-    ZkVm as ProtocolZkVm,
+    ProofResult as ProtocolProofResult, ZkBackend, ZkRangeError,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -38,88 +35,10 @@ pub enum ProofStatus {
     Failed,
 }
 
-/// Worker-owned job lifecycle status, distinct from requester [`ProofStatus`].
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    sqlx::Type,
-    strum::Display,
-    strum::IntoStaticStr,
-)]
-#[sqlx(type_name = "VARCHAR", rename_all = "SCREAMING_SNAKE_CASE")]
-#[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
-pub enum ProofJobStatus {
-    /// Job is claimable and not currently owned by any worker.
-    Pending,
-    /// Job is currently claimed by a worker under an unexpired lock.
-    Claimed,
-    /// Job completed successfully through the worker API.
-    Succeeded,
-    /// Job failed terminally.
-    Failed,
-}
-
-/// Status of an individual proof session (STARK or SNARK)
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    sqlx::Type,
-    strum::Display,
-    strum::IntoStaticStr,
-)]
-#[sqlx(type_name = "VARCHAR", rename_all = "SCREAMING_SNAKE_CASE")]
-#[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
-pub enum SessionStatus {
-    /// Reservation placeholder before the backend job has been submitted. The row holds a
-    /// synthetic `backend_session_id` so the partial unique index serializes concurrent
-    /// reservations; sync loops skip it because they only poll RUNNING rows.
-    Submitting,
-    /// Backend session is actively running.
-    Running,
-    /// Backend session completed successfully.
-    Completed,
-    /// Backend session failed.
-    Failed,
-}
-
-impl SessionStatus {
-    /// Whether this status represents a terminal backend session.
-    pub const fn is_terminal(&self) -> bool {
-        matches!(self, Self::Completed | Self::Failed)
-    }
-}
-
-/// Type of proof session
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    sqlx::Type,
-    strum::Display,
-    strum::IntoStaticStr,
-)]
-#[sqlx(type_name = "VARCHAR", rename_all = "SCREAMING_SNAKE_CASE")]
-#[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
-pub enum SessionType {
-    /// STARK proof session.
-    Stark,
-    /// SNARK proof session.
-    Snark,
-}
+pub use base_prover_service_protocol::{
+    BackendSessionState as SessionStatus, ProofJobStatus, ProofType as ApiProofType, SessionType,
+    TeeKind, ZkVm as ZkVmKind,
+};
 
 /// Outcome of attempting to retry or fail a stuck proof request.
 #[derive(Debug, Clone)]
@@ -248,19 +167,19 @@ pub enum CreateProofRequestValidationError {
     #[error("failed to serialize request_payload")]
     RequestPayloadSerialization,
     /// A backend proof type is required for the requested protocol proof type.
-    #[error("missing backend proof_type for {api_proof_type}")]
+    #[error("missing backend proof_type for {}", <&str>::from(*.api_proof_type))]
     MissingBackendProofType {
         /// Protocol proof type that needs a backend proof type.
         api_proof_type: ApiProofType,
     },
     /// A backend proof type was provided for a request that must not have one.
-    #[error("backend proof_type is not supported for {api_proof_type}")]
+    #[error("backend proof_type is not supported for {}", <&str>::from(*.api_proof_type))]
     UnexpectedBackendProofType {
         /// Protocol proof type that must not carry a backend proof type.
         api_proof_type: ApiProofType,
     },
     /// The backend proof type does not match the protocol proof type.
-    #[error("backend proof_type {proof_type} is invalid for {api_proof_type}")]
+    #[error("backend proof_type {proof_type} is invalid for {}", <&str>::from(*.api_proof_type))]
     BackendProofTypeMismatch {
         /// Protocol proof type requested by the API.
         api_proof_type: ApiProofType,
@@ -292,98 +211,6 @@ pub enum ProofType {
     OpSuccinctSp1ClusterCompressed,
     /// PLONK SNARK SP1 proof.
     OpSuccinctSp1ClusterSnarkPlonk,
-}
-
-impl ProofType {
-    /// Proto discriminant for `PROOF_TYPE_COMPRESSED`.
-    pub const PROTO_COMPRESSED: i32 = 3;
-    /// Proto discriminant for `PROOF_TYPE_SNARK_PLONK`.
-    pub const PROTO_SNARK_PLONK: i32 = 4;
-
-    /// Returns the proto wire value for this proof type.
-    pub const fn proto_i32(&self) -> i32 {
-        match self {
-            Self::OpSuccinctSp1ClusterCompressed => Self::PROTO_COMPRESSED,
-            Self::OpSuccinctSp1ClusterSnarkPlonk => Self::PROTO_SNARK_PLONK,
-        }
-    }
-}
-
-/// Convert from proto proof type integer to `ProofType`
-impl TryFrom<i32> for ProofType {
-    type Error = String;
-
-    fn try_from(value: i32) -> Result<Self, Self::Error> {
-        match value {
-            Self::PROTO_COMPRESSED => Ok(Self::OpSuccinctSp1ClusterCompressed),
-            Self::PROTO_SNARK_PLONK => Ok(Self::OpSuccinctSp1ClusterSnarkPlonk),
-            _ => Err(format!("Unknown proof type: {value}")),
-        }
-    }
-}
-
-/// Protocol-level proof type requested by API callers.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    sqlx::Type,
-    strum::Display,
-    strum::IntoStaticStr,
-)]
-#[sqlx(type_name = "VARCHAR", rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
-pub enum ApiProofType {
-    /// Compressed ZK proof.
-    Compressed,
-    /// PLONK SNARK proof.
-    SnarkPlonk,
-    /// Trusted execution environment proof.
-    Tee,
-}
-
-/// Protocol-level ZK virtual machine discriminator.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    sqlx::Type,
-    strum::Display,
-    strum::IntoStaticStr,
-)]
-#[sqlx(type_name = "VARCHAR", rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
-pub enum ZkVmKind {
-    /// Succinct SP1.
-    Sp1,
-}
-
-/// Protocol-level TEE implementation discriminator.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    sqlx::Type,
-    strum::Display,
-    strum::IntoStaticStr,
-)]
-#[sqlx(type_name = "VARCHAR", rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
-pub enum TeeKind {
-    /// AWS Nitro Enclaves.
-    AwsNitro,
 }
 
 /// A proof request record in the database
@@ -518,15 +345,15 @@ impl ProofJob {
         match result {
             ProtocolProofResult::Compressed(zk) => {
                 self.check_api_proof_type(ApiProofType::Compressed)?;
-                self.check_zk_vm(ZkVmKind::from(zk.zk_vm))?;
+                self.check_zk_vm(zk.zk_vm)?;
             }
             ProtocolProofResult::SnarkPlonk(snark) => {
                 self.check_api_proof_type(ApiProofType::SnarkPlonk)?;
-                self.check_zk_vm(ZkVmKind::from(snark.proof.zk_vm))?;
+                self.check_zk_vm(snark.proof.zk_vm)?;
             }
             ProtocolProofResult::Tee(tee) => {
                 self.check_api_proof_type(ApiProofType::Tee)?;
-                self.check_tee_kind(TeeKind::from(tee.tee_kind))?;
+                self.check_tee_kind(tee.tee_kind)?;
             }
         }
         Ok(())
@@ -537,8 +364,9 @@ impl ProofJob {
             Ok(())
         } else {
             Err(format!(
-                "submitted {expected} result but claimed job proof type is {}",
-                self.api_proof_type
+                "submitted {} result but claimed job proof type is {}",
+                <&str>::from(expected),
+                <&str>::from(self.api_proof_type)
             ))
         }
     }
@@ -546,10 +374,15 @@ impl ProofJob {
     fn check_zk_vm(&self, submitted: ZkVmKind) -> Result<(), String> {
         match self.zk_vm {
             Some(expected) if expected == submitted => Ok(()),
-            Some(expected) => {
-                Err(format!("submitted zk_vm {submitted} but claimed job zk_vm is {expected}"))
-            }
-            None => Err(format!("submitted zk_vm {submitted} but claimed job has no zk_vm")),
+            Some(expected) => Err(format!(
+                "submitted zk_vm {} but claimed job zk_vm is {}",
+                <&str>::from(submitted),
+                <&str>::from(expected)
+            )),
+            None => Err(format!(
+                "submitted zk_vm {} but claimed job has no zk_vm",
+                <&str>::from(submitted)
+            )),
         }
     }
 
@@ -557,9 +390,14 @@ impl ProofJob {
         match self.tee_kind {
             Some(expected) if expected == submitted => Ok(()),
             Some(expected) => Err(format!(
-                "submitted tee_kind {submitted} but claimed job tee_kind is {expected}"
+                "submitted tee_kind {} but claimed job tee_kind is {}",
+                <&str>::from(submitted),
+                <&str>::from(expected)
             )),
-            None => Err(format!("submitted tee_kind {submitted} but claimed job has no tee_kind")),
+            None => Err(format!(
+                "submitted tee_kind {} but claimed job has no tee_kind",
+                <&str>::from(submitted)
+            )),
         }
     }
 }
@@ -761,7 +599,7 @@ impl DerivedProofRequestFields {
                 proof.validate_range()?;
                 Ok(Self {
                     api_proof_type: ApiProofType::Compressed,
-                    zk_vm: Some(protocol_zk_vm(proof.zk_vm)),
+                    zk_vm: Some(proof.zk_vm),
                     tee_kind: None,
                     zk_backend: Some(proof.zk_backend),
                     proof_type: Some(ProofType::OpSuccinctSp1ClusterCompressed),
@@ -776,7 +614,7 @@ impl DerivedProofRequestFields {
                 request.proof.validate_range()?;
                 Ok(Self {
                     api_proof_type: ApiProofType::SnarkPlonk,
-                    zk_vm: Some(protocol_zk_vm(request.proof.zk_vm)),
+                    zk_vm: Some(request.proof.zk_vm),
                     tee_kind: None,
                     zk_backend: Some(request.proof.zk_backend),
                     proof_type: Some(ProofType::OpSuccinctSp1ClusterSnarkPlonk),
@@ -790,7 +628,7 @@ impl DerivedProofRequestFields {
             ProtocolProofRequestKind::Tee(request) => Ok(Self {
                 api_proof_type: ApiProofType::Tee,
                 zk_vm: None,
-                tee_kind: Some(protocol_tee_kind(request.tee_kind)),
+                tee_kind: Some(request.tee_kind),
                 zk_backend: None,
                 proof_type: None,
                 start_block_number: request.proof.claimed_l2_block_number,
@@ -800,18 +638,6 @@ impl DerivedProofRequestFields {
                 l1_head: Some(format!("{:#x}", request.proof.l1_head)),
             }),
         }
-    }
-}
-
-const fn protocol_zk_vm(zk_vm: ProtocolZkVm) -> ZkVmKind {
-    match zk_vm {
-        ProtocolZkVm::Sp1 => ZkVmKind::Sp1,
-    }
-}
-
-const fn protocol_tee_kind(tee_kind: ProtocolTeeKind) -> TeeKind {
-    match tee_kind {
-        ProtocolTeeKind::AwsNitro => TeeKind::AwsNitro,
     }
 }
 
@@ -1223,17 +1049,6 @@ mod tests {
         for snark in [false, true] {
             CreateProofRequest::new(range_request(u64::MAX - 20, 20, snark)).unwrap();
         }
-    }
-
-    #[test]
-    fn test_proof_type_try_from_proto() {
-        assert_eq!(ProofType::try_from(3).unwrap(), ProofType::OpSuccinctSp1ClusterCompressed);
-        assert_eq!(ProofType::try_from(4).unwrap(), ProofType::OpSuccinctSp1ClusterSnarkPlonk);
-
-        assert!(ProofType::try_from(0).is_err());
-        assert!(ProofType::try_from(1).is_err());
-        assert!(ProofType::try_from(2).is_err());
-        assert!(ProofType::try_from(5).is_err());
     }
 
     #[test]

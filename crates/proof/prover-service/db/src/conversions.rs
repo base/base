@@ -4,18 +4,13 @@
 //! responses through ad hoc field access.
 
 use base_prover_service_protocol::{
-    BackendSession as ProtocolBackendSession, BackendSessionState as ProtocolBackendSessionState,
-    ProofJob as ProtocolProofJob, ProofJobStatus as ProtocolProofJobStatus,
+    BackendSession as ProtocolBackendSession, ProofJob as ProtocolProofJob,
     ProofResult as ProtocolProofResult, ProofStatus as ProtocolProofStatus,
-    ProofSummary as ProtocolProofSummary, ProofType as ProtocolProofType,
-    SessionType as ProtocolSessionType, SnarkPlonkProofResult, TeeKind as ProtocolTeeKind,
-    ZkProofResult, ZkVm as ProtocolZkVm,
+    ProofSummary as ProtocolProofSummary, SnarkPlonkProofResult, ZkProofResult,
+    ZkVm as ProtocolZkVm,
 };
 
-use crate::{
-    ApiProofType, ProofJob, ProofJobStatus, ProofRequest, ProofRequestListItem, ProofSession,
-    ProofStatus, ProofType, SessionStatus, SessionType, TeeKind, ZkVmKind,
-};
+use crate::{ProofJob, ProofRequest, ProofRequestListItem, ProofSession, ProofStatus, ProofType};
 
 /// Errors raised while converting stored database state into protocol types.
 #[derive(Debug, thiserror::Error)]
@@ -38,80 +33,6 @@ pub enum ConversionError {
         #[source]
         source: serde_json::Error,
     },
-}
-
-impl From<ProtocolProofType> for ApiProofType {
-    fn from(proof_type: ProtocolProofType) -> Self {
-        match proof_type {
-            ProtocolProofType::Compressed => Self::Compressed,
-            ProtocolProofType::SnarkPlonk => Self::SnarkPlonk,
-            ProtocolProofType::Tee => Self::Tee,
-        }
-    }
-}
-
-impl From<ApiProofType> for ProtocolProofType {
-    fn from(proof_type: ApiProofType) -> Self {
-        match proof_type {
-            ApiProofType::Compressed => Self::Compressed,
-            ApiProofType::SnarkPlonk => Self::SnarkPlonk,
-            ApiProofType::Tee => Self::Tee,
-        }
-    }
-}
-
-impl From<ProtocolZkVm> for ZkVmKind {
-    fn from(zk_vm: ProtocolZkVm) -> Self {
-        match zk_vm {
-            ProtocolZkVm::Sp1 => Self::Sp1,
-        }
-    }
-}
-
-impl From<ZkVmKind> for ProtocolZkVm {
-    fn from(zk_vm: ZkVmKind) -> Self {
-        match zk_vm {
-            ZkVmKind::Sp1 => Self::Sp1,
-        }
-    }
-}
-
-impl From<ProtocolTeeKind> for TeeKind {
-    fn from(tee_kind: ProtocolTeeKind) -> Self {
-        match tee_kind {
-            ProtocolTeeKind::AwsNitro => Self::AwsNitro,
-        }
-    }
-}
-
-impl From<TeeKind> for ProtocolTeeKind {
-    fn from(tee_kind: TeeKind) -> Self {
-        match tee_kind {
-            TeeKind::AwsNitro => Self::AwsNitro,
-        }
-    }
-}
-
-impl From<ProofJobStatus> for ProtocolProofJobStatus {
-    fn from(status: ProofJobStatus) -> Self {
-        match status {
-            ProofJobStatus::Pending => Self::Pending,
-            ProofJobStatus::Claimed => Self::Claimed,
-            ProofJobStatus::Succeeded => Self::Succeeded,
-            ProofJobStatus::Failed => Self::Failed,
-        }
-    }
-}
-
-impl From<ProtocolProofJobStatus> for ProofJobStatus {
-    fn from(status: ProtocolProofJobStatus) -> Self {
-        match status {
-            ProtocolProofJobStatus::Pending => Self::Pending,
-            ProtocolProofJobStatus::Claimed => Self::Claimed,
-            ProtocolProofJobStatus::Succeeded => Self::Succeeded,
-            ProtocolProofJobStatus::Failed => Self::Failed,
-        }
-    }
 }
 
 impl From<ProofStatus> for ProtocolProofStatus {
@@ -138,49 +59,9 @@ impl ProofStatus {
     }
 }
 
-impl From<ProtocolSessionType> for SessionType {
-    fn from(session_type: ProtocolSessionType) -> Self {
-        match session_type {
-            ProtocolSessionType::Stark => Self::Stark,
-            ProtocolSessionType::Snark => Self::Snark,
-        }
-    }
-}
-
-impl From<SessionType> for ProtocolSessionType {
-    fn from(session_type: SessionType) -> Self {
-        match session_type {
-            SessionType::Stark => Self::Stark,
-            SessionType::Snark => Self::Snark,
-        }
-    }
-}
-
-impl From<ProtocolBackendSessionState> for SessionStatus {
-    fn from(state: ProtocolBackendSessionState) -> Self {
-        match state {
-            ProtocolBackendSessionState::Submitting => Self::Submitting,
-            ProtocolBackendSessionState::Running => Self::Running,
-            ProtocolBackendSessionState::Completed => Self::Completed,
-            ProtocolBackendSessionState::Failed => Self::Failed,
-        }
-    }
-}
-
-impl From<SessionStatus> for ProtocolBackendSessionState {
-    fn from(status: SessionStatus) -> Self {
-        match status {
-            SessionStatus::Submitting => Self::Submitting,
-            SessionStatus::Running => Self::Running,
-            SessionStatus::Completed => Self::Completed,
-            SessionStatus::Failed => Self::Failed,
-        }
-    }
-}
-
 impl From<ProofSession> for ProtocolBackendSession {
     fn from(session: ProofSession) -> Self {
-        Self { backend_session_id: session.backend_session_id, state: session.status.into() }
+        Self { backend_session_id: session.backend_session_id, state: session.status }
     }
 }
 
@@ -188,14 +69,14 @@ impl From<ProofRequestListItem> for ProtocolProofSummary {
     fn from(item: ProofRequestListItem) -> Self {
         Self {
             session_id: item.session_id,
-            proof_type: item.api_proof_type.into(),
+            proof_type: item.api_proof_type,
             status: item.status.into(),
             created_at: item.created_at,
             updated_at: item.updated_at,
             completed_at: item.completed_at,
             error_message: item.error_message,
-            tee_kind: item.tee_kind.map(Into::into),
-            zk_vm: item.zk_vm.map(Into::into),
+            tee_kind: item.tee_kind,
+            zk_vm: item.zk_vm,
         }
     }
 }
@@ -211,7 +92,7 @@ impl TryFrom<ProofJob> for ProtocolProofJob {
 
         Ok(Self {
             session_id,
-            status: job.job_status.into(),
+            status: job.job_status,
             request,
             attempt: u32::try_from(job.attempt).unwrap_or(0),
             lock_id: job.lock_id.map(|id| id.to_string()),
@@ -269,6 +150,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
+    use crate::{ApiProofType, ProofJobStatus, ZkVmKind};
 
     fn compressed_payload(session_id: &str) -> serde_json::Value {
         serde_json::to_value(ProtocolProofRequest {
@@ -342,36 +224,6 @@ mod tests {
     }
 
     #[test]
-    fn proof_type_round_trips() {
-        for proof_type in
-            [ProtocolProofType::Compressed, ProtocolProofType::SnarkPlonk, ProtocolProofType::Tee]
-        {
-            assert_eq!(ProtocolProofType::from(ApiProofType::from(proof_type)), proof_type);
-        }
-    }
-
-    #[test]
-    fn zk_vm_and_tee_kind_round_trip() {
-        assert_eq!(ProtocolZkVm::from(ZkVmKind::from(ProtocolZkVm::Sp1)), ProtocolZkVm::Sp1);
-        assert_eq!(
-            ProtocolTeeKind::from(TeeKind::from(ProtocolTeeKind::AwsNitro)),
-            ProtocolTeeKind::AwsNitro
-        );
-    }
-
-    #[test]
-    fn job_status_round_trips() {
-        for status in [
-            ProtocolProofJobStatus::Pending,
-            ProtocolProofJobStatus::Claimed,
-            ProtocolProofJobStatus::Succeeded,
-            ProtocolProofJobStatus::Failed,
-        ] {
-            assert_eq!(ProtocolProofJobStatus::from(ProofJobStatus::from(status)), status);
-        }
-    }
-
-    #[test]
     fn requester_status_collapses_pre_execution_states() {
         assert_eq!(ProtocolProofStatus::from(ProofStatus::Created), ProtocolProofStatus::Queued);
         assert_eq!(ProtocolProofStatus::from(ProofStatus::Pending), ProtocolProofStatus::Queued);
@@ -410,7 +262,7 @@ mod tests {
         let protocol = ProtocolProofJob::try_from(job).expect("job should convert");
 
         assert_eq!(protocol.session_id, "session-1");
-        assert_eq!(protocol.status, ProtocolProofJobStatus::Claimed);
+        assert_eq!(protocol.status, ProofJobStatus::Claimed);
         assert_eq!(protocol.attempt, 2);
         assert_eq!(protocol.worker_id.as_deref(), Some("worker-1"));
         assert_eq!(protocol.lock_id, lock_id.map(|id| id.to_string()));
