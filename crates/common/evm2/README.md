@@ -26,7 +26,8 @@ transaction registry and static handler hooks. This crate defines that family fo
 - **L1 fee parameters**: [`L1Block`] reads them from the `L1Block` predeploy into the block
   environment extension once per block, at the block's first non-deposit transaction (after the
   L1-info deposit has run), like the revm reference's `L1BlockInfo` cache. An EVM built with
-  [`BaseEvmExt::l1_fee_params_block`] already set to the block number uses the extension as given.
+  [`BaseEvmExt::l1_fee_params`] already holding the block number and the block environment's
+  parameters uses the extension as given.
 - **Block executor**: [`BaseBlockExecutor`] runs the EIP-4788 and EIP-2935 pre-execution
   calls, checks each transaction against the remaining block gas (reserving the payer's
   authentication gas for Base transactions), meters the Jovian DA footprint into

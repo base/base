@@ -67,11 +67,11 @@ const fn fee_accounts() -> [Address; 5] {
     ]
 }
 
-/// Marks the block environment's L1 fee parameters as already loaded for block 0, like the revm
-/// reference's preloaded `L1BlockInfo { l2_block: Some(0), .. }`, so execution prices fees from
+/// Marks `block`'s L1 fee parameters as already loaded for its number, like the revm reference's
+/// preloaded `L1BlockInfo { l2_block: Some(0), .. }`, so execution prices fees from
 /// them instead of reading the (empty) `L1Block` predeploy.
-fn preloaded_l1_fee_params() -> BaseEvmExt {
-    BaseEvmExt { l1_fee_params_block: Some(U256::ZERO), ..Default::default() }
+fn preloaded_l1_fee_params(block: &BlockEnv<BaseEvmTypes>) -> BaseEvmExt {
+    BaseEvmExt { l1_fee_params: Some((block.number, block.ext)), ..Default::default() }
 }
 
 /// The call a parity case makes: the code at `TARGET`, the calldata, and whether fees are charged.
@@ -169,7 +169,7 @@ fn build_evm2_for(
         db,
         Precompiles::base(spec.into()),
     )
-    .with_ext(preloaded_l1_fee_params())
+    .with_ext(preloaded_l1_fee_params(&block))
 }
 
 /// Runs `scenario` through evm2 at `upgrade` and captures the fee outcome.
@@ -351,7 +351,7 @@ fn balance_check_disabled_matches_revm() {
                 db,
                 Precompiles::base(spec.into()),
             )
-            .with_ext(preloaded_l1_fee_params());
+            .with_ext(preloaded_l1_fee_params(&block));
             let tx = TxEnvelope::Eip1559(TxEip1559 {
                 chain_id: CHAIN_ID,
                 gas_limit: GAS_LIMIT,

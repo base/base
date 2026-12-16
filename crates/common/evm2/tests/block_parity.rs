@@ -63,11 +63,11 @@ fn l1_fee_params() -> L1FeeParams {
     }
 }
 
-/// Marks the block environment's L1 fee parameters as already loaded for block 0, like the revm
-/// reference's preloaded `L1BlockInfo { l2_block: Some(0), .. }`, so execution prices fees from
+/// Marks `block`'s L1 fee parameters as already loaded for its number, like the revm reference's
+/// preloaded `L1BlockInfo { l2_block: Some(0), .. }`, so execution prices fees from
 /// them instead of reading the (empty) `L1Block` predeploy.
-fn preloaded_l1_fee_params() -> BaseEvmExt {
-    BaseEvmExt { l1_fee_params_block: Some(U256::ZERO), ..Default::default() }
+fn preloaded_l1_fee_params(block: &BlockEnv<BaseEvmTypes>) -> BaseEvmExt {
+    BaseEvmExt { l1_fee_params: Some((block.number, block.ext)), ..Default::default() }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -93,7 +93,7 @@ fn run_evm2(upgrade: BaseUpgrade) -> BlockOutcome {
     };
     let evm =
         Evm::new(spec, block, BaseEvmTypes::tx_registry(spec), db, Precompiles::base(spec.into()))
-            .with_ext(preloaded_l1_fee_params());
+            .with_ext(preloaded_l1_fee_params(&block));
     let mut executor = BaseBlockExecutor::new(evm, BaseBlockExecutionCtx::default());
 
     let deposit = BaseTxEnvelope::Deposit(TxDeposit {

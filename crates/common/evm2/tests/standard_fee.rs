@@ -81,7 +81,7 @@ fn build_evm2(upgrade: BaseUpgrade, balance: U256) -> Evm<'static, BaseEvmTypes>
         ..Default::default()
     };
     Evm::new(spec, block, BaseEvmTypes::tx_registry(spec), db, Precompiles::base(spec.into()))
-        .with_ext(preloaded_l1_fee_params())
+        .with_ext(preloaded_l1_fee_params(&block))
 }
 
 fn balance(evm: &mut Evm<'static, BaseEvmTypes>, addr: Address) -> U256 {
@@ -97,11 +97,11 @@ const fn operator_fee_active(upgrade: BaseUpgrade) -> bool {
     (upgrade as u8) >= (BaseUpgrade::Isthmus as u8)
 }
 
-/// Marks the block environment's L1 fee parameters as already loaded for block 0, like the revm
-/// reference's preloaded `L1BlockInfo { l2_block: Some(0), .. }`, so execution prices fees from
+/// Marks `block`'s L1 fee parameters as already loaded for its number, like the revm reference's
+/// preloaded `L1BlockInfo { l2_block: Some(0), .. }`, so execution prices fees from
 /// them instead of reading the (empty) `L1Block` predeploy.
-fn preloaded_l1_fee_params() -> BaseEvmExt {
-    BaseEvmExt { l1_fee_params_block: Some(U256::ZERO), ..Default::default() }
+fn preloaded_l1_fee_params(block: &BlockEnv<BaseEvmTypes>) -> BaseEvmExt {
+    BaseEvmExt { l1_fee_params: Some((block.number, block.ext)), ..Default::default() }
 }
 
 #[test]

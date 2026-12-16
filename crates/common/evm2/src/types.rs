@@ -56,12 +56,15 @@ pub struct BaseEvmExt {
     /// Operator fee charged upfront (on the gas limit) for the transaction currently executing;
     /// its unused portion is refunded at settlement.
     pub operator_fee: U256,
-    /// The L2 block number whose L1 fee parameters the block environment extension holds, or
-    /// `None` until [`L1Block::ensure_fee_params`](crate::L1Block::ensure_fee_params) loads them.
+    /// The L2 block number and the L1 fee parameters
+    /// [`L1Block::ensure_fee_params`](crate::L1Block::ensure_fee_params) loaded into the block
+    /// environment extension, or `None` until it does.
     ///
-    /// Mirrors the revm reference's `L1BlockInfo::l2_block` cache key: the parameters are read
-    /// from the `L1Block` predeploy once per block, at its first non-deposit transaction.
-    pub l1_fee_params_block: Option<U256>,
+    /// Like the revm reference's `L1BlockInfo`, the cache key and the values are kept together:
+    /// the parameters are read from the `L1Block` predeploy once per block, at its first
+    /// non-deposit transaction, and reused only while the block environment still holds them at
+    /// that number. Replacing the block environment, even at the same height, reloads them.
+    pub l1_fee_params: Option<(U256, L1FeeParams)>,
     /// The origin (`tx.origin`) of the transaction currently executing, read by the Base native
     /// precompiles: the caller of a standard transaction, the depositor of a deposit, or the
     /// resolved sender of a Base transaction.

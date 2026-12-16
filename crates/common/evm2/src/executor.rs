@@ -428,7 +428,7 @@ impl<'a, S: BaseBlockState> BaseBlockExecutor<'a, S> {
         let da_footprint = if spec.is_feature_enabled(BaseFeature::DaFootprint) && !is_deposit {
             // Read the fee parameters without caching them: `before_execution` loads them for the
             // block, and a transaction rejected before then must not pin them.
-            let params = if self.evm.ext().l1_fee_params_block == Some(self.evm.block().number) {
+            let params = if L1Block::fee_params_loaded(&self.evm) {
                 self.evm.block().ext
             } else {
                 L1Block::fetch_fee_params(&mut self.evm)?

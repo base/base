@@ -59,17 +59,22 @@ impl L1Block {
         }
     }
 
+    /// Returns whether the block environment extension holds the parameters
+    /// [`ensure_fee_params`](Self::ensure_fee_params) loaded for the current block.
+    pub fn fee_params_loaded(evm: &Evm<'_, BaseEvmTypes>) -> bool {
+        evm.ext().l1_fee_params == Some((evm.block().number, evm.block().ext))
+    }
+
     /// Loads the current block's L1 fee parameters into the block environment extension, unless
-    /// they were already loaded for this block number.
+    /// they are already loaded for this block.
     pub fn ensure_fee_params(evm: &mut Evm<'_, BaseEvmTypes>) -> HandlerResult<()> {
-        let number = evm.block().number;
-        if evm.ext().l1_fee_params_block == Some(number) {
+        if Self::fee_params_loaded(evm) {
             return Ok(());
         }
         let mut block = *evm.block();
         block.ext = Self::fetch_fee_params(evm)?;
         evm.set_block(block);
-        evm.ext_mut().l1_fee_params_block = Some(number);
+        evm.ext_mut().l1_fee_params = Some((block.number, block.ext));
         Ok(())
     }
 

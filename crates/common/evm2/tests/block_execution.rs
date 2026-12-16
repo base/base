@@ -42,11 +42,11 @@ fn balance(evm: &mut Evm<'static, BaseEvmTypes>, addr: Address) -> U256 {
     evm.state_mut().account_info_untracked(&addr).unwrap().map(|i| i.balance).unwrap_or_default()
 }
 
-/// Marks the block environment's L1 fee parameters as already loaded for block 0, like the revm
-/// reference's preloaded `L1BlockInfo { l2_block: Some(0), .. }`, so execution prices fees from
+/// Marks `block`'s L1 fee parameters as already loaded for its number, like the revm reference's
+/// preloaded `L1BlockInfo { l2_block: Some(0), .. }`, so execution prices fees from
 /// them instead of reading the (empty) `L1Block` predeploy.
-fn preloaded_l1_fee_params() -> BaseEvmExt {
-    BaseEvmExt { l1_fee_params_block: Some(U256::ZERO), ..Default::default() }
+fn preloaded_l1_fee_params(block: &BlockEnv<BaseEvmTypes>) -> BaseEvmExt {
+    BaseEvmExt { l1_fee_params: Some((block.number, block.ext)), ..Default::default() }
 }
 
 #[test]
@@ -69,7 +69,7 @@ fn executes_block_of_deposit_then_standard_tx() {
     };
     let evm =
         Evm::new(spec, block, BaseEvmTypes::tx_registry(spec), db, Precompiles::base(spec.into()))
-            .with_ext(preloaded_l1_fee_params());
+            .with_ext(preloaded_l1_fee_params(&block));
     let mut executor = BaseBlockExecutor::new(evm, BaseBlockExecutionCtx::default());
 
     // A deposit that mints to the sender, then a standard EIP-1559 transfer from the same sender.
@@ -212,7 +212,7 @@ fn jovian_executor(block_gas_limit: u64, da_scalar: u128) -> BaseBlockExecutor<'
     let spec = BaseSpecId::new(BaseUpgrade::Jovian);
     let evm =
         Evm::new(spec, block, BaseEvmTypes::tx_registry(spec), db, Precompiles::base(spec.into()))
-            .with_ext(preloaded_l1_fee_params());
+            .with_ext(preloaded_l1_fee_params(&block));
     BaseBlockExecutor::new(evm, BaseBlockExecutionCtx::default())
 }
 
@@ -265,7 +265,7 @@ fn da_footprint_rejection_does_not_cache_fee_params() {
         .execute_transaction(&jovian_transfer())
         .expect_err("a tx over the block DA footprint budget is rejected");
     assert!(format!("{err}").contains("DA footprint"), "got: {err}");
-    assert_eq!(executor.evm_mut().ext().l1_fee_params_block, None);
+    assert_eq!(executor.evm_mut().ext().l1_fee_params, None);
 }
 
 #[test]
@@ -415,4 +415,44 @@ fn simulation_prices_fees_from_da_fallback() {
     let expected = run(&real);
     assert!(expected.0.0.l1_fee > U256::ZERO, "the real envelope pays an L1 data fee");
     assert_eq!(run(&simulated), expected, "the fallback bytes must price the simulated tx");
+}
+
+/// An EVM reused with a fresh block env at the same height, as when a payload at that height is
+/// rebuilt, reloads the L1 fee parameters from the `L1Block` predeploy rather than pricing with
+/// the new env's empty extension.
+#[test]
+fn fresh_block_env_at_same_height_reloads_fee_params() {
+    let mut scalars = [0u8; 32];
+    scalars[L1Block::BASE_FEE_SCALAR_OFFSET..][..4].copy_from_slice(&1_000u32.to_be_bytes());
+    let mut db = InMemoryDB::default();
+    db.insert_account_info(
+        &SENDER,
+        evm2::AccountInfo { balance: U256::from(10u128.pow(18)), ..Default::default() },
+    );
+    for (slot, value) in [
+        (L1Block::L1_BASE_FEE_SLOT, U256::from(1_000_000_000u64)),
+        (L1Block::ECOTONE_L1_FEE_SCALARS_SLOT, U256::from_be_bytes(scalars)),
+    ] {
+        db.insert_account_storage(&Predeploys::L1_BLOCK_INFO, &slot, &value);
+    }
+    let spec = BaseSpecId::new(BaseUpgrade::Isthmus);
+    let block = BlockEnv::<BaseEvmTypes> { beneficiary: COINBASE, ..Default::default() };
+    let mut evm =
+        Evm::new(spec, block, BaseEvmTypes::tx_registry(spec), db, Precompiles::base(spec.into()));
+    let l1_fee = |evm: &mut Evm<'static, BaseEvmTypes>, nonce: u64| {
+        let tx = TxEnvelope::Eip1559(TxEip1559 {
+            chain_id: 1,
+            nonce,
+            gas_limit: 100_000,
+            max_fee_per_gas: 1_000,
+            to: TxKind::Call(TARGET),
+            ..Default::default()
+        });
+        let envelope = BaseTxEnvelope::standard(tx, Bytes::from(vec![0x02u8; 120]));
+        evm.transact(&Recovered::new_unchecked(envelope, SENDER)).unwrap().commit().ext.l1_fee
+    };
+    let first = l1_fee(&mut evm, 0);
+    assert!(first > U256::ZERO, "the predeploy's parameters price an L1 data fee");
+    evm.set_block(block);
+    assert_eq!(l1_fee(&mut evm, 1), first, "the fresh block env must reload the parameters");
 }
