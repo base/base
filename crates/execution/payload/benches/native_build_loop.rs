@@ -33,6 +33,8 @@
 //! the probe and new arrivals get 300 blocks (60 s at a simulated 200 ms cadence). `NATIVE_BLOCKS`
 //! may shorten the run. Admission (including fixture setup) and canonical maintenance are timed
 //! separately. Headers and mined hash lists model commits without calculating a state root.
+//! `probe_evicted=true` means higher bids displaced the probe before selection. The run ends
+//! after that row, just as it does when the probe commits or expires.
 //!
 //! `NATIVE_BLOCKS` runs pool mode from cold until the probe commits or the block count is reached,
 //! always with the production predicate budget, without a seed or burst.

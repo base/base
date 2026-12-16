@@ -137,7 +137,7 @@ pub(super) fn run(sizes: &str) {
     }
     if let Ok(arrivals) = std::env::var("NATIVE_ARRIVALS") {
         println!(
-            "size,arrivals,capped_slots,height,base_fee,residents,admit_us,snapshot_us,matched_us,ordinary_us,sealed_us,canonical_us,yielded,ordinary,probe_live"
+            "size,arrivals,capped_slots,height,base_fee,residents,admit_us,snapshot_us,matched_us,ordinary_us,sealed_us,canonical_us,yielded,ordinary,probe_live,probe_evicted"
         );
         for size in sizes.split(',') {
             runtime.block_on(canonical(size.parse().unwrap(), arrivals.parse().unwrap()));
@@ -235,18 +235,20 @@ async fn canonical(size: usize, arrivals: usize) {
         }
         let admitted = start.elapsed();
         let residents = pool.validity_pool_occupancy().0;
+        // Higher bids can evict the probe during admission, before selection or expiry.
+        let evicted = height > 1 && pool.get(probe.hash()).is_none();
         let BlockSample { sample, snapshot, sealed, canonical, ordinary, .. } = commit(
             &mut ctx,
             &pool,
             &mut db,
             height,
             mined_transactions,
-            Some((probe.sender(), *probe.hash())),
+            (!evicted).then_some((probe.sender(), *probe.hash())),
         );
         let live = pool.get(probe.hash()).is_some();
-        assert_eq!(live, sample.matched.is_none() && height < HORIZON);
+        assert_eq!(live, !evicted && sample.matched.is_none() && height < HORIZON);
         println!(
-            "{size},{arrivals},{capped},{height},{},{residents},{},{},{},{},{},{},{},{},{live}",
+            "{size},{arrivals},{capped},{height},{},{residents},{},{},{},{},{},{},{},{},{live},{evicted}",
             fee(height),
             admitted.as_micros(),
             snapshot.as_micros(),
