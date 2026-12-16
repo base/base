@@ -10,7 +10,7 @@ pub use error::{BasePrecompileError, DelegateCallNotAllowed, IntoPrecompileResul
 
 mod neutral;
 pub use neutral::{
-    AccountInfo, IntoEnginePrecompileResult, PrecompileError, PrecompileHalt, PrecompileOutput,
+    AccountInfo, Bytecode, CheckpointStack, PrecompileError, PrecompileHalt, PrecompileOutput,
     PrecompileResult, PrecompileStatus,
 };
 
@@ -22,9 +22,9 @@ pub use packing::{
 
 mod provider;
 pub use provider::{
-    ContractStorage, FromWord, Handler, Layout, LayoutCtx, Packable, PrecompileStorageProvider,
-    Storable, StorableType, StorageFeatures, StorageKey, StorageOps, sealed,
-    validate_loaded_code_presence,
+    ContractStorage, FromWord, Handler, KECCAK256_GAS, KECCAK256_WORD_GAS, Layout, LayoutCtx,
+    Packable, PrecompileStorageProvider, Storable, StorableType, StorageFeatures, StorageKey,
+    StorageOps, sealed, validate_loaded_code_presence,
 };
 
 mod registration;
@@ -37,6 +37,9 @@ mod types;
 pub use types::{
     ArrayHandler, BytesLikeHandler, HandlerCache, Mapping, MappingHandler, Slot, VecHandler,
 };
+
+mod revm_compat;
+pub use revm_compat::IntoRevmPrecompileResult;
 
 mod evm;
 pub use evm::EvmPrecompileStorageProvider;
