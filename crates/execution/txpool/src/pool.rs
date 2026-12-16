@@ -1235,19 +1235,37 @@ where
         })
     }
 
-    /// Makes room in a full pending sub-pool for an incoming transaction of `size` bytes by
-    /// evicting, with their descendants, transactions the latest block build could not fit,
-    /// lowest priority first. Otherwise reth discards its lowest bidder, which can be a
-    /// transaction the next block would include.
-    fn evict_block_limit_skips(&self, size: usize) {
+    /// Makes room in a full pending sub-pool for an arriving `transaction` by evicting, with their
+    /// descendants, transactions the latest block build could not fit, lowest priority first.
+    /// Otherwise reth discards its lowest bidder, which can be a transaction the next block would
+    /// include. Only an arrival that would become pending needs the room: one that is already
+    /// pooled, bids below the base fee or sits behind a nonce gap evicts nothing.
+    fn evict_block_limit_skips(&self, transaction: &T, state_nonce: u64) {
         let limit = &self.protocol_pool.config().pending_limit;
-        loop {
+        let full = || {
             let pool = self.protocol_pool.pool_size();
-            if !limit.is_exceeded(pool.pending + 1, pool.pending_size + size) {
-                return;
-            }
+            limit.is_exceeded(pool.pending + 1, pool.pending_size + transaction.size())
+        };
+        let (sender, nonce) = (transaction.sender(), transaction.nonce());
+        let becomes_pending = || {
+            !self.protocol_pool.contains(transaction.hash())
+                && transaction.max_fee_per_gas()
+                    >= u128::from(self.protocol_pool.block_info().pending_basefee)
+                && (nonce == state_nonce
+                    || self
+                        .protocol_pool
+                        .get_transaction_by_sender_and_nonce(sender, nonce - 1)
+                        .is_some())
+        };
+        if !full() || !becomes_pending() {
+            return;
+        }
+        loop {
             let Some(skipped) = self.block_limit_skips.lock().pop() else { return };
             self.remove_from_stores(vec![skipped], RemoveMode::WithDescendants);
+            if !full() {
+                return;
+            }
         }
     }
 
@@ -1268,9 +1286,11 @@ where
         // Reject stale validation before reth can replace the currently pooled transaction.
         self.ensure_protocol_classification_current(hash, &validated)?;
         self.ensure_base_tx_fits_block_gas_limit(hash, &validated)?;
+        if let TransactionValidationOutcome::Valid { transaction, state_nonce, .. } = &validated {
+            self.evict_block_limit_skips(transaction.transaction(), *state_nonce);
+        }
         let cross = match validated.as_valid_transaction() {
             Some(transaction) => {
-                self.evict_block_limit_skips(transaction.transaction().size());
                 self.cross_store_replacement(PoolStore::Protocol, transaction.transaction())?
             }
             None => None,
@@ -4347,6 +4367,9 @@ mod tests {
         assert!(matches!(add_err(&pool, newcomer(1)).await, PoolErrorKind::DiscardedOnInsert));
 
         pool.set_block_limit_skips(vec![best, head]);
+        // An arrival behind a nonce gap is queued, so it needs no pending room and evicts nothing.
+        add(&pool, bid(&funded_signer(&client), 1, 1)).await;
+        assert!(in_protocol_pool(&pool, head) && in_protocol_pool(&pool, best));
         let first = add(&pool, newcomer(1)).await;
         assert_gone(&pool, head);
         assert_gone(&pool, descendant);
