@@ -5,7 +5,7 @@ use alloy_primitives::{Address, U256};
 use base_common_consensus::Predeploys;
 use base_common_genesis::BaseFeature;
 use evm2::{
-    Evm, EvmFeatures, TxResult,
+    AnyError, Evm, EvmFeatures, TxResult,
     ethereum::{charge_upfront, default_settle_gas},
     handler::{GasSettlement, TxHandlerHooks},
     interpreter::Host,
@@ -22,6 +22,11 @@ use crate::{BaseEvmTypes, transaction::BaseTxEnvelope};
 /// [`Predeploys::BASE_FEE_VAULT`], operator fee → [`Predeploys::OPERATOR_FEE_VAULT`]); the
 /// coinbase priority fee and caller gas refund keep the default Ethereum behavior. Deposits are
 /// funded on L1 and exempt (and never routed through these hooks).
+///
+/// With [`EvmFeatures::BALANCE_CHECK`] off (simulation), [`EvmFeatures::BALANCE_TOP_UP`] must be
+/// off too, or the transaction fails: revm never tops the caller up, and these hooks apply its
+/// rule themselves, charging the fees from the caller's own balance and lifting it to at least
+/// `value` only when fees are charged.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BaseTxHandlerHooks;
 
@@ -117,6 +122,11 @@ impl TxHandlerHooks<BaseEvmTypes> for BaseTxHandlerHooks {
         // exact amounts collected here, without recomputing them.
         let l1_fee = Self::l1_fee(host, envelope);
         let operator_fee = Self::operator_fee(host, envelope, envelope.gas_limit());
+        if !host.feature(EvmFeatures::BALANCE_CHECK) && host.feature(EvmFeatures::BALANCE_TOP_UP) {
+            return Err(HandlerError::Fatal(AnyError::from(
+                "BALANCE_TOP_UP must be disabled with BALANCE_CHECK",
+            )));
+        }
         let ext = host.ext_mut();
         ext.l1_fee = l1_fee;
         ext.operator_fee = operator_fee;
@@ -129,9 +139,9 @@ impl TxHandlerHooks<BaseEvmTypes> for BaseTxHandlerHooks {
             caller,
             upfront_fee.saturating_add(l1_fee).saturating_add(operator_fee),
         )?;
-        // With balance checks disabled, revm keeps the caller able to send `value` after the
-        // charge (it is not consensus critical; simulation relies on it).
-        if !host.feature(EvmFeatures::BALANCE_CHECK) {
+        // With balance checks disabled and fees charged, revm keeps the caller able to send
+        // `value` after the charge (it is not consensus critical; simulation relies on it).
+        if host.feature(EvmFeatures::FEE_CHARGE) && !host.feature(EvmFeatures::BALANCE_CHECK) {
             let value = envelope.as_standard().map_or(U256::ZERO, |tx| tx.value());
             let mut account = host.state_mut().account(&caller)?;
             if account.balance() < value {

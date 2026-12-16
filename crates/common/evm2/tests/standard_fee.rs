@@ -15,7 +15,9 @@ use base_common_consensus::Predeploys;
 use base_common_evm2::{BaseEvmTypes, BaseSpecId, BaseTxEnvelope};
 use base_common_genesis::BaseUpgrade;
 use base_common_l1_fees::L1FeeParams;
-use evm2::{Evm, Precompiles, env::BlockEnv, ethereum::TxEnvelope, evm::InMemoryDB};
+use evm2::{
+    Evm, Precompiles, env::BlockEnv, ethereum::TxEnvelope, evm::InMemoryDB, registry::HandlerError,
+};
 
 const SENDER: Address = Address::repeat_byte(0x11);
 const TARGET: Address = Address::repeat_byte(0x22);
@@ -196,8 +198,19 @@ fn underfunded_caller_is_rejected_not_wrapped() {
     let balance_before = U256::from(GAS_LIMIT) * U256::from(MAX_FEE);
     let mut evm = build_evm2(BaseUpgrade::Isthmus, balance_before);
 
-    let rejected = evm.transact(&Recovered::new_unchecked(eip1559_envelope(), SENDER)).is_err();
-    assert!(rejected, "underfunded caller must be rejected, not charged");
+    let error = evm
+        .transact(&Recovered::new_unchecked(eip1559_envelope(), SENDER))
+        .map(|_| ())
+        .expect_err("underfunded caller must be rejected, not charged");
+    // The required amount is the max gas cost plus the L1 and operator fees.
+    let params = l1_fee_params();
+    let fees = params.calculate_tx_l1_cost(&enveloped(), BaseUpgrade::Isthmus)
+        + params.operator_fee_charge(&enveloped(), U256::from(GAS_LIMIT), BaseUpgrade::Isthmus);
+    assert!(
+        matches!(error, HandlerError::InsufficientFunds { fee, balance: got }
+            if fee == balance_before + fees && got == balance_before),
+        "got {error:?}",
+    );
     assert_eq!(
         balance(&mut evm, SENDER),
         balance_before,
