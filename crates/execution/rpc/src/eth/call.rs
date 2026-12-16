@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use alloy_consensus::BlockHeader;
+use alloy_eips::eip2930::AccessList;
 use alloy_evm::{
     env::BlockEnvironment,
     overrides::{OverrideBlockHashes, apply_block_overrides, apply_state_overrides},
@@ -18,7 +19,9 @@ use base_execution_consensus::calculate_receipt_root_no_memo;
 use base_execution_evm::{BaseNextBlockEnvAttributes, BasePendingForecast};
 use reth_chainspec::{ChainSpecProvider, EthChainSpec, EthereumHardforks};
 use reth_errors::RethError;
-use reth_evm::{ConfigureEvm, Evm, HaltReasonFor, execute::BlockBuilder};
+use reth_evm::{
+    ConfigureEvm, Evm, EvmEnvFor, HaltReasonFor, TransactionEnvMut, execute::BlockBuilder,
+};
 use reth_primitives_traits::{RecoveredBlock, SealedBlock, SealedHeader};
 use reth_revm::{database::StateProviderDatabase, db::State};
 use reth_rpc_convert::RpcTxReq;
@@ -35,7 +38,7 @@ use reth_rpc_eth_types::{
     simulate::{self, EthSimulateError},
 };
 use reth_storage_api::StateProvider;
-use reth_tasks::CancelOnDrop;
+use reth_tasks::{CancelOnDrop, cancel::is_cancelled};
 use revm::{
     Database,
     context::Block,
@@ -44,6 +47,7 @@ use revm::{
         result::{ExecutionResult, ResultAndState},
     },
 };
+use revm_inspectors::access_list::AccessListInspector;
 
 use crate::{
     BaseEthApi, BaseEthApiError, CommittedTransferInspector, EthTransfer, eth::RpcNodeCore,
@@ -93,6 +97,30 @@ fn split_transfer_logs<H>(
 
     result.block = RecoveredBlock::new_sealed(SealedBlock::seal_parts(header, body), senders);
     result
+}
+
+/// Maximum number of traced runs `eth_createAccessList` makes while waiting for the access list
+/// to stop changing. Each run that changes the list adds at least one storage slot or account, so
+/// the bound keeps a call whose accesses keep shifting with its gas from running unbounded.
+const MAX_ACCESS_LIST_RUNS: usize = 16;
+
+/// Returns the access list traced by `inspector` together with the entries of `listed`, the list
+/// that run had attached.
+///
+/// The inspector drops listed entries of the sender, recipient and precompiles even when the run
+/// reads their storage, so the listed slots are kept, like geth does. The list then only grows
+/// from run to run, and a run that adds nothing marks it stable.
+fn extend_access_list(inspector: AccessListInspector, listed: &AccessList) -> AccessList {
+    let kept: Vec<_> = listed
+        .iter()
+        .filter(|item| {
+            !item.storage_keys.is_empty() || !inspector.excluded().contains(&item.address)
+        })
+        .cloned()
+        .collect();
+    let mut items = inspector.into_access_list().0;
+    items.extend(kept);
+    AccessListInspector::new(AccessList(items)).into_access_list()
 }
 
 /// Rejects base fees that the execution environment cannot represent.
@@ -347,6 +375,60 @@ where
             state_override
         };
         self.create_access_list_with(evm_env, at, request, state_override).await
+    }
+
+    /// Traces the call with each candidate access list attached until the traced list stops
+    /// changing, like geth, so the returned list covers every account and slot the call accesses
+    /// once that list is attached, and `gasUsed` is the gas of that run.
+    async fn create_access_list_with(
+        &self,
+        evm_env: EvmEnvFor<Self::Evm>,
+        at: BlockId,
+        request: RpcTxReq<<Self::RpcConvert as RpcConvert>::Network>,
+        state_override: Option<StateOverride>,
+    ) -> Result<AccessListResult, Self::Error> {
+        let permit =
+            self.acquire_owned_blocking_io().await.map_err(|_| EthApiError::InternalEthError)?;
+        self.spawn_with_state_at_block(at, move |this, mut db| {
+            let _permit = permit;
+            let initial = request.as_ref().access_list.clone().unwrap_or_default();
+            let (evm_env, mut tx_env) = this.prepare_call_env(
+                evm_env,
+                request,
+                &mut db,
+                EvmOverrides::state(state_override),
+            )?;
+            let mut access_list = AccessListInspector::new(initial).into_access_list();
+            let mut evm = this.evm_config().evm_with_env_and_inspector(
+                &mut db,
+                evm_env,
+                AccessListInspector::default(),
+            );
+
+            for _ in 0..MAX_ACCESS_LIST_RUNS {
+                if is_cancelled() {
+                    return Err(EthApiError::InternalEthError.into());
+                }
+                tx_env.set_access_list(access_list.clone());
+                *evm.inspector_mut() = AccessListInspector::new(access_list.clone());
+                let result = evm.transact(tx_env.clone())?;
+                let traced = extend_access_list(core::mem::take(evm.inspector_mut()), &access_list);
+                if traced == access_list {
+                    let gas_used = result.result.tx_gas_used();
+                    let error =
+                        Self::Error::ensure_success(result.result).err().map(|e| e.to_string());
+                    return Ok(AccessListResult {
+                        access_list,
+                        gas_used: U256::from(gas_used),
+                        error,
+                    });
+                }
+                access_list = traced;
+            }
+
+            Err(BaseEthApiError::AccessListUnstable(MAX_ACCESS_LIST_RUNS))
+        })
+        .await
     }
 }
 
@@ -606,12 +688,12 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{sync::Arc, time::Duration};
 
     use alloy_consensus::Header;
     use base_common_chains::BaseUpgrade;
     use base_common_consensus::BasePrimitives;
-    use base_common_rpc_types::BaseRpcTypes;
+    use base_common_rpc_types::{BaseRpcTypes, BaseTransactionRequest};
     use base_execution_chainspec::BaseChainSpecBuilder;
     use base_execution_evm::BaseEvmConfig;
     use base_execution_txpool::BasePooledTransaction;
@@ -628,6 +710,7 @@ mod tests {
         primitives::{Address, AddressMap},
         state::{Account, AccountInfo, EvmStorageSlot, TransactionId},
     };
+    use tokio::time::timeout;
 
     use super::*;
     use crate::{
@@ -674,6 +757,57 @@ mod tests {
         .compute_state_root_for_eth_simulate(enabled)
         .build_inner();
         BaseEthApi::new(inner, None, U256::ZERO, base_time)
+    }
+
+    #[tokio::test]
+    async fn create_access_list_waits_for_one_blocking_io_permit() {
+        let api = test_api();
+        let semaphore = api.blocking_io_task_guard();
+        let capacity = semaphore.available_permits();
+        let mut held = semaphore.try_acquire_many(capacity.try_into().unwrap()).unwrap();
+        let env = api.evm_config().evm_env(&Header::default()).unwrap();
+        let request = BaseTransactionRequest::default().to(Address::with_last_byte(0xaa));
+        let call = api.create_access_list_with(env, BlockId::latest(), request, None);
+        tokio::pin!(call);
+        assert!(futures::poll!(&mut call).is_pending());
+
+        // Tokio assigns the released permit to the queued waiter before it is polled again.
+        drop(held.split(1).unwrap());
+        assert!(semaphore.try_acquire().is_err(), "access list did not queue for a permit");
+        let result = timeout(Duration::from_secs(5), call).await.unwrap().unwrap();
+        assert_eq!(result.error, None);
+        assert_eq!(semaphore.available_permits(), 1);
+    }
+
+    #[test]
+    fn cancelled_access_list_keeps_permit_until_worker_exits() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let api = test_api();
+            let semaphore = api.blocking_io_task_guard();
+            let capacity = semaphore.available_permits();
+            // Keep the worker queued so cancellation cannot race with completion.
+            let (release, wait) = tokio::sync::oneshot::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || wait.blocking_recv());
+            let env = api.evm_config().evm_env(&Header::default()).unwrap();
+            let mut call = Box::pin(api.create_access_list_with(
+                env,
+                BlockId::latest(),
+                Default::default(),
+                None,
+            ));
+            assert!(futures::poll!(&mut call).is_pending());
+            drop(call);
+            assert_eq!(semaphore.available_permits(), capacity - 1);
+            release.send(()).unwrap();
+            blocker.await.unwrap().unwrap();
+            let all = semaphore.acquire_many(capacity.try_into().unwrap());
+            let _permits = timeout(Duration::from_secs(5), all).await.unwrap().unwrap();
+        });
     }
 
     /// Checks call validation before state loading at both literal boundary values.

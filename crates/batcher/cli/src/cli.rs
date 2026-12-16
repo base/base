@@ -384,10 +384,12 @@ impl BatcherArgs {
                 Some(ShadowConfig { inbox, validator_rollup_rpc, validator_l2_rpc })
             }
             (false, None, None, None) => None,
-            _ => eyre::bail!(
-                "--shadow.enabled, --shadow.inbox, --shadow.validator-rollup-rpc and \
-                 --shadow.validator-l2-rpc must be set together"
-            ),
+            _ => {
+                return Err(eyre::eyre!(
+                    "--shadow.enabled, --shadow.inbox, --shadow.validator-rollup-rpc and \
+                     --shadow.validator-l2-rpc must be set together"
+                ));
+            }
         };
 
         let signer = SignerConfig::try_from(self.signer)?;

@@ -150,7 +150,8 @@ fn transaction(client: &Provider, index: u64) -> (BasePooledTransaction, WireTra
 fn setup(duplicates: usize) -> Input {
     let runtime = tokio::runtime::Builder::new_current_thread().build().expect("runtime");
     let (pool, client) = build_pool(&runtime);
-    let handler = BuilderApiImpl::new(pool.clone());
+    let handler = BuilderApiImpl::new(pool.clone())
+        .with_price_bumps(pool.protocol_pool().config().price_bumps);
 
     // Index 0 is the warm-up sender; the batch uses indices 1..=BATCH_SIZE.
     let (_, warm_up) = transaction(&client, 0);

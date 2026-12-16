@@ -9,7 +9,6 @@ use base_execution_trie::{
     BaseProofsStorage, BaseProofsStorageError, RethTrieStorageLayout, RocksdbProofsStorage,
     initialize::InitializationJob, live::LiveTrieCollector,
 };
-use derive_more::Constructor;
 use reth_chainspec::{ChainSpec, ChainSpecBuilder, EthereumHardfork, MAINNET, MIN_TRANSACTION_GAS};
 use reth_db::Database;
 use reth_db_common::init::init_genesis;
@@ -61,19 +60,34 @@ impl TxSpec {
 }
 
 /// Specification for a block in the test chain
-#[derive(Debug, Clone, Constructor)]
+#[derive(Debug, Clone)]
 struct BlockSpec {
     /// Transactions to include in this block
     txs: Vec<TxSpec>,
 }
 
+impl BlockSpec {
+    const fn new(txs: Vec<TxSpec>) -> Self {
+        Self { txs }
+    }
+}
+
 /// Configuration for a test scenario
-#[derive(Debug, Constructor)]
+#[derive(Debug)]
 struct TestScenario {
     /// Blocks to execute before running the initialization job
     blocks_before_initialization: Vec<BlockSpec>,
     /// Blocks to execute after initialization using the live collector
     blocks_after_initialization: Vec<BlockSpec>,
+}
+
+impl TestScenario {
+    const fn new(
+        blocks_before_initialization: Vec<BlockSpec>,
+        blocks_after_initialization: Vec<BlockSpec>,
+    ) -> Self {
+        Self { blocks_before_initialization, blocks_after_initialization }
+    }
 }
 
 /// Helper to create a chain spec with a genesis account funded

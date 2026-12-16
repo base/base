@@ -1,10 +1,11 @@
 use std::{
     marker::PhantomData,
     sync::{Arc, LazyLock},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
-use alloy_primitives::TxHash;
+use alloy_consensus::Transaction as _;
+use alloy_primitives::{Address, TxHash};
 use base_bundles::MeterBundleResponse;
 use base_observability_events::{
     TransactionEventProducer, TransactionEventType, transaction_event,
@@ -14,8 +15,10 @@ use jsonrpsee::{
     proc_macros::rpc,
     types::{ErrorCode, ErrorObjectOwned},
 };
+use moka::sync::Cache;
 use reth_transaction_pool::{
-    AddedTransactionOutcome, PoolResult, PoolTransaction, TransactionOrigin, TransactionPool,
+    AddedTransactionOutcome, PoolResult, PoolTransaction, PriceBumpConfig, TransactionOrigin,
+    TransactionPool,
     error::{PoolError, PoolErrorKind},
 };
 use serde_json::{Map, json};
@@ -23,7 +26,7 @@ use tracing::debug;
 
 use super::metrics::Metrics as BuilderApiMetrics;
 use crate::{
-    BasePooledTransaction, NoExtensions, PoolRejectionLabel, ValidatedTransaction,
+    BasePooledTransaction, BasePooledTx, NoExtensions, PoolRejectionLabel, ValidatedTransaction,
     ValidatedTransactionExtensions, ValiditySignatureMetrics, ValiditySignatureMode,
 };
 
@@ -41,6 +44,17 @@ static BUILDER_HOST: LazyLock<String> = LazyLock::new(|| {
 /// Equal to the forwarder's cap on an unlimited batch size; forwarders send larger batches as
 /// individual calls.
 pub const MAX_VALIDATED_INSERT_BATCH: usize = 1024;
+
+/// Maximum time a builder remembers a pool rejection across periodic mempool resends.
+///
+/// Without [`BuilderApiImpl::with_price_bumps`], replacements go through normal pool admission.
+/// Otherwise, the builder replays an underpriced replacement rejection only if the incumbent's
+/// hash still matches the recorded hash and the replacement still fails the configured price
+/// bump check. Otherwise, the builder retries admission on that resend without waiting for expiry.
+pub const REJECTED_INSERT_TTL: Duration = Duration::from_secs(30);
+
+/// Most rejected transactions a builder remembers; see [`REJECTED_INSERT_TTL`].
+pub const REJECTED_INSERT_CAPACITY: u64 = 50_000;
 
 /// Writes inbound `insertValidatedTransaction` metering into the builder cache.
 pub trait InsertMetering: core::fmt::Debug + Send + Sync + 'static {
@@ -88,6 +102,10 @@ pub struct BuilderApiImpl<P, E = NoExtensions> {
     max_extension_items: usize,
     validity_signature_mode: ValiditySignatureMode,
     metering_cache: Option<Arc<dyn InsertMetering>>,
+    price_bumps: Option<PriceBumpConfig>,
+    /// Recent pool rejections of extension-free transactions, with their metric label and, for an
+    /// underpriced replacement, the hash occupying the slot when the verdict was recorded.
+    rejected: Cache<TxHash, (&'static str, ErrorObjectOwned, Option<TxHash>)>,
     _extensions: PhantomData<E>,
 }
 
@@ -99,15 +117,8 @@ impl<P> BuilderApiImpl<P, NoExtensions> {
     /// constructor on the generic impl would leave `E` unconstrained at every
     /// call site (`E0282`), because type-parameter defaults do not participate
     /// in inference for associated-function calls.
-    pub const fn new(pool: P) -> Self {
-        Self {
-            pool,
-            accept_extensions: false,
-            max_extension_items: 0,
-            validity_signature_mode: ValiditySignatureMode::Off,
-            metering_cache: None,
-            _extensions: PhantomData,
-        }
+    pub fn new(pool: P) -> Self {
+        Self::with_extensions(pool, false, 0)
     }
 }
 
@@ -117,19 +128,28 @@ impl<P, E> BuilderApiImpl<P, E> {
     /// Non-empty extension payloads are rejected unless `accept_extensions` is
     /// explicitly enabled. Extension payloads validate `max_extension_items`
     /// according to their own item semantics.
-    pub const fn with_extensions(
-        pool: P,
-        accept_extensions: bool,
-        max_extension_items: usize,
-    ) -> Self {
+    pub fn with_extensions(pool: P, accept_extensions: bool, max_extension_items: usize) -> Self {
         Self {
             pool,
             accept_extensions,
             max_extension_items,
             validity_signature_mode: ValiditySignatureMode::Off,
             metering_cache: None,
+            price_bumps: None,
+            rejected: Cache::builder()
+                .max_capacity(REJECTED_INSERT_CAPACITY)
+                .time_to_live(REJECTED_INSERT_TTL)
+                .build(),
             _extensions: PhantomData,
         }
+    }
+
+    /// Enables replacement rejection caching with the pool's configured price bumps.
+    /// Without this policy, replacements always go through normal pool admission.
+    #[must_use]
+    pub const fn with_price_bumps(mut self, price_bumps: PriceBumpConfig) -> Self {
+        self.price_bumps = Some(price_bumps);
+        self
     }
 
     /// Sets the shared staged validity-signature rollout policy (default: off).
@@ -145,6 +165,21 @@ impl<P, E> BuilderApiImpl<P, E> {
         self.metering_cache = Some(cache);
         self
     }
+
+    /// Replaces the remembered-rejection bounds, so tests can observe expiry and eviction.
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_rejected_insert_limits(mut self, capacity: u64, ttl: Duration) -> Self {
+        self.rejected = Cache::builder().max_capacity(capacity).time_to_live(ttl).build();
+        self
+    }
+
+    /// Applies pending evictions to the remembered rejections, which the cache otherwise runs
+    /// lazily.
+    #[cfg(test)]
+    pub fn run_rejected_insert_maintenance(&self) {
+        self.rejected.run_pending_tasks();
+    }
 }
 
 #[async_trait::async_trait]
@@ -158,12 +193,16 @@ where
         let (origin, pool_tx, metering) = self.prepare_insert(tx)?;
         let (tx_hash, encoded_len) = (*pool_tx.hash(), pool_tx.encoded_length());
         if let Some(result) = self.already_pooled(tx_hash) {
-            return self.finish_insert(tx_hash, encoded_len, metering, result);
+            return self.finish_insert(tx_hash, origin, None, encoded_len, metering, result);
         }
+        if let Some(error) = self.recently_rejected(&pool_tx, origin) {
+            return Err(error);
+        }
+        let slot = Self::protocol_slot(&pool_tx);
         let start = Instant::now();
         let result = self.pool.add_transaction(origin, pool_tx).await;
         BuilderApiMetrics::insert_duration().record(start.elapsed().as_secs_f64());
-        self.finish_insert(tx_hash, encoded_len, metering, result)
+        self.finish_insert(tx_hash, origin, slot, encoded_len, metering, result)
     }
 
     async fn insert_validated_transactions(
@@ -180,11 +219,17 @@ where
                 Ok((origin, pool_tx, metering)) => {
                     let (tx_hash, encoded_len) = (*pool_tx.hash(), pool_tx.encoded_length());
                     if let Some(result) = self.already_pooled(tx_hash) {
-                        results[index] =
-                            self.finish_insert(tx_hash, encoded_len, metering, result).err();
+                        results[index] = self
+                            .finish_insert(tx_hash, origin, None, encoded_len, metering, result)
+                            .err();
                         continue;
                     }
-                    admitted.push((index, tx_hash, encoded_len, metering));
+                    if let Some(error) = self.recently_rejected(&pool_tx, origin) {
+                        results[index] = Some(error);
+                        continue;
+                    }
+                    let slot = Self::protocol_slot(&pool_tx);
+                    admitted.push((index, tx_hash, origin, slot, encoded_len, metering));
                     batch.push((origin, pool_tx));
                 }
                 Err(error) => results[index] = Some(error),
@@ -194,10 +239,12 @@ where
         let outcomes = self.pool.add_transactions_with_origins(batch).await;
         // Each transaction waited for the whole pool batch, as a single insert waits for its own.
         let elapsed = start.elapsed().as_secs_f64();
-        for ((index, tx_hash, encoded_len, metering), result) in admitted.into_iter().zip(outcomes)
+        for ((index, tx_hash, origin, slot, encoded_len, metering), result) in
+            admitted.into_iter().zip(outcomes)
         {
             BuilderApiMetrics::insert_duration().record(elapsed);
-            results[index] = self.finish_insert(tx_hash, encoded_len, metering, result).err();
+            results[index] =
+                self.finish_insert(tx_hash, origin, slot, encoded_len, metering, result).err();
         }
         Ok(results)
     }
@@ -219,12 +266,51 @@ where
             .contains(&tx_hash)
             .then(|| Err(PoolError::new(tx_hash, PoolErrorKind::AlreadyImported)))
     }
+
+    /// Returns the rejection the pool gave this transaction within the last
+    /// [`REJECTED_INSERT_TTL`], counting it as a rejection again.
+    ///
+    /// Remembered rejections are keyed by transaction hash, which does not cover extensions, so
+    /// only extension-free (`External`) inserts are answered from or recorded in them. An
+    /// underpriced replacement must still be underpriced against the recorded slot occupant.
+    fn recently_rejected(
+        &self,
+        pool_tx: &BasePooledTransaction,
+        origin: TransactionOrigin,
+    ) -> Option<ErrorObjectOwned> {
+        if origin != TransactionOrigin::External {
+            return None;
+        }
+        let (label, error, incumbent) = self.rejected.get(pool_tx.hash())?;
+        if let Some(incumbent) = incumbent {
+            // The slot can change between admission and recording the verdict, so even a
+            // matching hash is not proof that this transaction was priced against it.
+            let current =
+                self.pool.get_transaction_by_sender_and_nonce(pool_tx.sender(), pool_tx.nonce())?;
+            if *current.hash() != incumbent
+                || !current
+                    .transaction
+                    .is_replacement_underpriced(pool_tx, self.price_bumps.as_ref()?)
+            {
+                return None;
+            }
+        }
+        BuilderApiMetrics::txs_rejected(label).increment(1);
+        Some(error)
+    }
 }
 
 impl<P, E> BuilderApiImpl<P, E>
 where
+    P: TransactionPool<Transaction = BasePooledTransaction>,
     E: ValidatedTransactionExtensions<BasePooledTransaction>,
 {
+    /// Returns the protocol nonce slot `tx` would replace a transaction in, or `None` for a Base
+    /// sidecar transaction, which replaces within its nonce channel or replay slot instead.
+    fn protocol_slot(tx: &BasePooledTransaction) -> Option<(Address, u64)> {
+        (!tx.is_base_tx_sidecar_transaction()).then(|| (tx.sender(), tx.nonce()))
+    }
+
     /// Rejects a `base_insertValidatedTransactions` call carrying more than
     /// [`MAX_VALIDATED_INSERT_BATCH`] transactions, before any of them is processed.
     pub fn check_batch_size(len: usize) -> RpcResult<()> {
@@ -312,6 +398,23 @@ where
         Ok((origin, pool_tx, metering))
     }
 
+    /// Completes a real pool insert after a test has changed the sender's nonce slot.
+    #[cfg(test)]
+    pub fn finish_external_insert(
+        &self,
+        tx: &BasePooledTransaction,
+        result: PoolResult<AddedTransactionOutcome>,
+    ) -> RpcResult<()> {
+        self.finish_insert(
+            *tx.hash(),
+            TransactionOrigin::External,
+            Self::protocol_slot(tx),
+            tx.encoded_length(),
+            None,
+            result,
+        )
+    }
+
     /// Records the pool's verdict on one prepared transaction and maps it to the RPC result.
     ///
     /// A capacity discard ([`PoolErrorKind::DiscardedOnInsert`]) is counted in `txs_rejected` but
@@ -320,6 +423,8 @@ where
     fn finish_insert(
         &self,
         tx_hash: TxHash,
+        origin: TransactionOrigin,
+        slot: Option<(Address, u64)>,
         encoded_len: usize,
         metering: Option<MeterBundleResponse>,
         result: PoolResult<AddedTransactionOutcome>,
@@ -355,12 +460,35 @@ where
                     );
                 }
                 debug!(tx_hash = %tx_hash, error = %e, "pool rejected transaction");
-                BuilderApiMetrics::txs_rejected(PoolRejectionLabel::from_error(&e)).increment(1);
-                Err(ErrorObjectOwned::owned(
+                let label = PoolRejectionLabel::from_error(&e);
+                BuilderApiMetrics::txs_rejected(label).increment(1);
+                let error = ErrorObjectOwned::owned(
                     ErrorCode::InternalError.code(),
                     format!("pool rejected transaction: {e}"),
                     None::<()>,
-                ))
+                );
+                // Only verdicts that hold while the transaction in the sender's slot stays: an
+                // underpriced replacement, remembered with that incumbent, and a fee cap below
+                // the protocol floor. Validation errors are not remembered: mempool nodes run the
+                // same validation, so a lasting disagreement with them is rare, and many such
+                // errors depend on state or the head block (funds, nonces, fork activation, gas
+                // limit, failed reads). Neither are rejections that depend on what the pool
+                // holds, such as slot limits, nor internal errors, discards, or duplicates.
+                let incumbent = match e.kind {
+                    PoolErrorKind::ReplacementUnderpriced if self.price_bumps.is_some() => slot
+                        .and_then(|(sender, nonce)| {
+                            self.pool.get_transaction_by_sender_and_nonce(sender, nonce)
+                        })
+                        .map(|incumbent| Some(*incumbent.hash())),
+                    PoolErrorKind::FeeCapBelowMinimumProtocolFeeCap(_) => Some(None),
+                    _ => None,
+                };
+                if origin == TransactionOrigin::External
+                    && let Some(incumbent) = incumbent
+                {
+                    self.rejected.insert(tx_hash, (label, error.clone(), incumbent));
+                }
+                Err(error)
             }
         }
     }
@@ -414,17 +542,21 @@ mod tests {
 
     use alloy_consensus::{SignableTransaction, TxEip1559};
     use alloy_eips::eip2718::Encodable2718;
-    use alloy_primitives::{Address, Bytes, Signature, TxHash, TxKind, U256};
+    use alloy_primitives::{Address, Bytes, Signature, TxHash, TxKind, U256, keccak256};
     use alloy_signer::SignerSync;
     use alloy_signer_local::PrivateKeySigner;
     use base_bundles::MeterBundleResponse;
     use base_common_consensus::{BaseTransactionSigned, BaseTypedTransaction, TxDeposit};
-    use reth_transaction_pool::noop::NoopTransactionPool;
+    use reth_transaction_pool::{
+        error::{Eip7702PoolTransactionError, InvalidPoolTransactionError},
+        noop::NoopTransactionPool,
+    };
 
     use super::*;
     use crate::{
-        BasePooledTransaction, DEFAULT_MAX_VALIDITY_PREDICATES, NoExtensions, TransactionValidity,
-        ValidatedTransaction, ValidityAuthorization, ValidityOperator, ValidityPredicate,
+        BasePooledTransaction, BaseTxPoolError, DEFAULT_MAX_VALIDITY_PREDICATES, NoExtensions,
+        TransactionValidity, ValidatedTransaction, ValidityAuthorization, ValidityOperator,
+        ValidityPredicate,
     };
 
     fn signed_validity_transaction() -> ValidatedTransaction<TransactionValidity> {
@@ -914,6 +1046,49 @@ mod tests {
         assert_eq!(err.code(), ErrorCode::InternalError.code());
     }
 
+    /// A validation error is not remembered, whether it reflects a failed state read, what the
+    /// pool holds for the sender, or the head block, so both resends reach the pool. The no-op
+    /// pool answers each with an internal pool error, which is not remembered either.
+    #[rstest::rstest]
+    #[case::failed_state_read(InvalidPoolTransactionError::other(
+        BaseTxPoolError::TxBaseValidation { reason: "sender account read failed" }
+    ))]
+    #[case::delegated_in_flight_limit(InvalidPoolTransactionError::Eip7702(
+        Eip7702PoolTransactionError::InflightTxLimitReached
+    ))]
+    #[case::block_gas_limit(InvalidPoolTransactionError::ExceedsGasLimit(2, 1))]
+    #[tokio::test]
+    async fn validation_errors_are_not_replayed_to_resends(
+        #[case] earlier: InvalidPoolTransactionError,
+    ) {
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let handler = handler();
+        let (sender, raw) = create_eip1559_tx();
+        let hash = keccak256(&raw);
+        let tx = validated_transaction(sender, raw, NoExtensions {});
+        let result = Err(PoolError::new(hash, PoolErrorKind::InvalidTransaction(earlier)));
+        handler
+            .finish_insert(hash, TransactionOrigin::External, None, 0, None, result)
+            .unwrap_err();
+
+        handler.insert_validated_transaction(tx.clone()).await.unwrap_err();
+        handler.insert_validated_transaction(tx).await.unwrap_err();
+
+        let pool_inserts = snapshotter.snapshot().into_vec().into_iter().find_map(
+            |(key, _, _, value)| match value {
+                metrics_util::debugging::DebugValue::Histogram(samples)
+                    if key.key().name() == "txpool.builder_rpc.insert_duration" =>
+                {
+                    Some(samples.len())
+                }
+                _ => None,
+            },
+        );
+        assert_eq!(pool_inserts, Some(2));
+    }
+
     #[test]
     fn already_imported_matches_the_pool_error_display() {
         assert_eq!(ALREADY_IMPORTED, PoolErrorKind::AlreadyImported.to_string());
@@ -924,7 +1099,16 @@ mod tests {
     fn insert_rejections_are_classified_by_is_already_imported_rejection() {
         let handler = BuilderApiImpl::new(NoopTransactionPool::<BasePooledTransaction>::new());
         let hash = TxHash::repeat_byte(0x11);
-        let reject = |kind| handler.finish_insert(hash, 0, None, Err(PoolError::new(hash, kind)));
+        let reject = |kind| {
+            handler.finish_insert(
+                hash,
+                TransactionOrigin::External,
+                None,
+                0,
+                None,
+                Err(PoolError::new(hash, kind)),
+            )
+        };
 
         let duplicate = reject(PoolErrorKind::AlreadyImported).unwrap_err();
         assert!(is_already_imported_rejection(&duplicate), "{duplicate:?}");

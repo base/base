@@ -74,10 +74,10 @@ impl ChallengerProofAdapter {
         let receipt_bytes = match result {
             ProofResult::SnarkPlonk(result) => result.proof.proof,
             ProofResult::Compressed(_) => {
-                bail!("expected SNARK_PLONK proof result, got Compressed")
+                bail!("expected SNARK_PLONK proof result, got Compressed");
             }
             ProofResult::Tee(_) => {
-                bail!("expected SNARK_PLONK proof result, got Tee")
+                bail!("expected SNARK_PLONK proof result, got Tee");
             }
         };
 
@@ -90,10 +90,10 @@ impl ChallengerProofAdapter {
         let aggregate_proposal = match result {
             ProofResult::Tee(result) => result.aggregate_proposal,
             ProofResult::Compressed(_) => {
-                bail!("expected TEE proof result, got Compressed")
+                bail!("expected TEE proof result, got Compressed");
             }
             ProofResult::SnarkPlonk(_) => {
-                bail!("expected TEE proof result, got SnarkPlonk")
+                bail!("expected TEE proof result, got SnarkPlonk");
             }
         };
 

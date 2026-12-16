@@ -13,7 +13,6 @@ use base_consensus_rpc::{
 use base_consensus_safedb::SafeDBReader;
 use base_health::EthHealthCheckLayer;
 use base_upgrade_signal::UpgradeSignalRefresher;
-use derive_more::Constructor;
 use http::StatusCode;
 use jsonrpsee::{
     RpcModule,
@@ -28,7 +27,7 @@ use tower_http::timeout::TimeoutLayer;
 use crate::{ExecutionForwardingLayer, NodeActor, RpcActorError, actors::CancellableContext};
 
 /// An actor that handles the RPC server for the rollup node.
-#[derive(Constructor, Debug)]
+#[derive(Debug)]
 pub struct RpcActor<EngineRpcClient_, SequencerAdminApiClient_>
 where
     EngineRpcClient_: EngineRpcClient,
@@ -43,6 +42,32 @@ where
     upgrade_signal_refresher: Option<UpgradeSignalRefresher>,
     /// Public `base`-namespace RPC server, present when the upgrade signal is configured.
     base_rpc: Option<BaseRpc>,
+}
+
+impl<EngineRpcClient_, SequencerAdminApiClient_>
+    RpcActor<EngineRpcClient_, SequencerAdminApiClient_>
+where
+    EngineRpcClient_: EngineRpcClient,
+    SequencerAdminApiClient_: SequencerAdminAPIClient,
+{
+    /// Creates a new [`RpcActor`].
+    pub const fn new(
+        config: RpcBuilder,
+        engine_rpc_client: EngineRpcClient_,
+        sequencer_admin_rpc_client: Option<SequencerAdminApiClient_>,
+        safe_db_reader: Arc<dyn SafeDBReader>,
+        upgrade_signal_refresher: Option<UpgradeSignalRefresher>,
+        base_rpc: Option<BaseRpc>,
+    ) -> Self {
+        Self {
+            config,
+            engine_rpc_client,
+            sequencer_admin_rpc_client,
+            safe_db_reader,
+            upgrade_signal_refresher,
+            base_rpc,
+        }
+    }
 }
 
 /// The communication context used by the RPC actor.

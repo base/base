@@ -1,6 +1,6 @@
 //! Error types for the attributes builder.
 
-use alloc::string::String;
+use alloc::{boxed::Box, string::String};
 
 use alloy_eips::BlockNumHash;
 use alloy_primitives::B256;
@@ -16,8 +16,8 @@ pub enum BuilderError {
     #[error("Block mismatch. Expected {0:?}, got {1:?}")]
     BlockMismatch(BlockNumHash, BlockNumHash),
     /// Mismatched blocks for the start of an Epoch.
-    #[error("Block mismatch on epoch reset. Expected {0:?}, got {1:?}")]
-    BlockMismatchEpochReset(BlockNumHash, BlockNumHash, B256),
+    #[error("Block mismatch on epoch reset. Expected {:?}, got {:?}", .0.0, .0.1)]
+    BlockMismatchEpochReset(Box<(BlockNumHash, BlockNumHash, B256)>),
     /// [`SystemConfig`] update failed.
     ///
     /// [`SystemConfig`]: base_common_genesis::SystemConfig
@@ -25,9 +25,13 @@ pub enum BuilderError {
     SystemConfigUpdate,
     /// Broken time invariant between L2 and L1.
     #[error(
-        "Time invariant broken. L1 origin: {0:?} | Next L2 time: {1} | L1 block: {2:?} | L1 timestamp {3:?}"
+        "Time invariant broken. L1 origin: {:?} | Next L2 time: {} | L1 block: {:?} | L1 timestamp {:?}",
+        .0.0,
+        .0.1,
+        .0.2,
+        .0.3
     )]
-    BrokenTimeInvariant(BlockNumHash, u64, BlockNumHash, u64),
+    BrokenTimeInvariant(Box<(BlockNumHash, u64, BlockNumHash, u64)>),
     /// Attributes unavailable.
     #[error("Attributes unavailable")]
     AttributesUnavailable,

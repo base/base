@@ -134,7 +134,7 @@ impl Checkpoint {
             }
         }
 
-        bail!("no invalid intermediate root found for game {}", config.game_address)
+        bail!("no invalid intermediate root found for game {}", config.game_address);
     }
 
     /// Builds a checkpoint covering the game's full canonical range, unpatched.
@@ -544,7 +544,7 @@ impl AnvilPatch {
         bail!(
             "could not discover DisputeGameFactory _disputeGames mapping slot for game {}",
             game_address
-        )
+        );
     }
 
     fn game_uuid(game_type: u32, root_claim: B256, extra_data: &Bytes) -> B256 {

@@ -182,13 +182,13 @@ impl ZkBenchRunner {
         let compressed = match result {
             Some(ProofResult::Compressed(compressed)) => compressed,
             Some(ProofResult::SnarkPlonk(_)) => {
-                eyre::bail!("proof request {session_id} returned snark_plonk result")
+                eyre::bail!("proof request {session_id} returned snark_plonk result");
             }
             Some(ProofResult::Tee(_)) => {
-                eyre::bail!("proof request {session_id} returned tee result")
+                eyre::bail!("proof request {session_id} returned tee result");
             }
             None => {
-                eyre::bail!("proof request {session_id} succeeded without a result")
+                eyre::bail!("proof request {session_id} succeeded without a result");
             }
         };
 

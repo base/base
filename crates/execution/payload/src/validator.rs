@@ -6,16 +6,23 @@ use alloy_consensus::Block;
 use alloy_rpc_types_engine::PayloadError;
 use base_common_chains::Upgrades;
 use base_common_rpc_types_engine::{BasePayloadError, ExecutionData};
-use derive_more::{Constructor, Deref};
+use derive_more::Deref;
 use reth_payload_validator::{cancun, prague, shanghai};
 use reth_primitives_traits::{Block as _, SealedBlock, SignedTransaction};
 
 /// Execution payload validator.
-#[derive(Clone, Debug, Deref, Constructor)]
+#[derive(Clone, Debug, Deref)]
 pub struct BaseExecutionPayloadValidator<ChainSpec> {
     /// Chain spec to validate against.
     #[deref]
     inner: Arc<ChainSpec>,
+}
+
+impl<ChainSpec> BaseExecutionPayloadValidator<ChainSpec> {
+    /// Creates a new [`BaseExecutionPayloadValidator`].
+    pub const fn new(inner: Arc<ChainSpec>) -> Self {
+        Self { inner }
+    }
 }
 
 impl<ChainSpec> BaseExecutionPayloadValidator<ChainSpec>

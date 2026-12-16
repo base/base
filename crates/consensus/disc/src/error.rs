@@ -12,7 +12,7 @@ pub enum AdvertiseTcpPortError {
     MissingTcpPort(Multiaddr),
     /// Signing or encoding the updated ENR failed.
     #[error("failed to update the local ENR: {0}")]
-    UpdateEnr(#[from] discv5::enr::Error),
+    UpdateEnr(#[from] enr::Error),
 }
 
 /// An error that can occur when building the discovery service.

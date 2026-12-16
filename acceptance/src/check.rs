@@ -210,7 +210,7 @@ impl RpcObserver {
                         if actual == *expected {
                             Ok("chain identity matched".into())
                         } else {
-                            bail!("chain id mismatch: expected {expected}, observed {actual}")
+                            bail!("chain id mismatch: expected {expected}, observed {actual}");
                         }
                     }
                     Err(error) => {
@@ -431,7 +431,7 @@ impl RpcObserver {
                     });
                     bail!("node canonical hashes disagree at common height {low}");
                 }
-                common_hash = Some(historical.hash.clone());
+                common_hash = Some(historical.hash);
                 compared.push(comparison);
             }
             rounds += 1;
@@ -753,8 +753,8 @@ impl RpcObserver {
             let error = value.get("error");
             match (result, error) {
                 (Some(result), None) => Ok(result.clone()),
-                (None, Some(error)) => bail!("RPC {method} returned an error: {error}"),
-                _ => bail!("RPC response must contain exactly one of result or error"),
+                (None, Some(error)) => Err(eyre!("RPC {method} returned an error: {error}")),
+                _ => Err(eyre!("RPC response must contain exactly one of result or error")),
             }
         };
         tokio::time::timeout(limit, operation)
