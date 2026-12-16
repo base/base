@@ -18,6 +18,9 @@ use crate::{UpgradeGatedStorageFeatures, macros::base_precompile};
 pub struct B20StablecoinPrecompile;
 
 impl B20StablecoinPrecompile {
+    /// Static precompile identifier used by the dynamic lookup wrapper.
+    pub const ID: &'static str = "B20StablecoinToken";
+
     /// Observes and dispatches one call to the [`B20StablecoinToken`] at `token_address`, gated
     /// to the version active at `upgrade`.
     pub fn run<O>(
@@ -57,6 +60,26 @@ impl B20StablecoinPrecompile {
             alloc::format!("B20StablecoinToken@{token_address}"),
             storage_features: storage_features,
             |ctx, calldata| Self::run(ctx, calldata, token_address, upgrade, observer.clone())
+        )
+    }
+
+    /// Returns a reusable revm [`DynPrecompile`] that dispatches to [`B20StablecoinToken`] at each
+    /// invocation's `bytecode_address`, gated to the version active at `upgrade`.
+    #[cfg(feature = "revm")]
+    pub fn create_dynamic_precompile_with_observer<O>(
+        upgrade: BaseUpgrade,
+        observer: O,
+    ) -> DynPrecompile
+    where
+        O: PrecompileCallObserver,
+    {
+        let storage_features = UpgradeGatedStorageFeatures::from_upgrade(upgrade);
+        base_precompile!(
+            Self::ID,
+            storage_features: storage_features,
+            |ctx, calldata, token_address| {
+                Self::run(ctx, calldata, token_address, upgrade, observer.clone())
+            }
         )
     }
 }

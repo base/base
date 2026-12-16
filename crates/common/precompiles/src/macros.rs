@@ -32,6 +32,27 @@ macro_rules! base_precompile {
             },
         )
     }};
+    ($id:expr, storage_features: $storage_features:expr, |$ctx:ident, $calldata:ident, $addr:ident| $impl:expr $(,)?) => {{
+        ::alloy_evm::precompiles::DynPrecompile::new_stateful(
+            ::revm::precompile::PrecompileId::Custom($id.into()),
+            move |input| {
+                let $calldata: &[u8] = input.data;
+                let $addr = input.bytecode_address;
+
+                ::base_precompile_storage::IntoRevmPrecompileResult::into_revm(
+                    ::base_precompile_storage::StorageCtx::enter_direct_call(
+                        input.is_direct_call(),
+                        || ::base_precompile_storage::EvmPrecompileStorageProvider::new_with_storage_features(
+                            input,
+                            ::revm::context_interface::cfg::GasParams::default(),
+                            $storage_features,
+                        ),
+                        |$ctx| $impl,
+                    ),
+                )
+            },
+        )
+    }};
 }
 
 #[cfg(feature = "revm")]
@@ -90,6 +111,20 @@ macro_rules! reject_frozen_selector {
 }
 
 pub(crate) use reject_frozen_selector;
+
+/// Encodes a Solidity `bool` return value as a static 32-byte ABI word without heap allocation.
+macro_rules! encode_abi_bool {
+    ($value:expr) => {{
+        const ABI_TRUE: [u8; 32] = [
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 1,
+        ];
+        const ABI_FALSE: [u8; 32] = [0u8; 32];
+        ::alloy_primitives::Bytes::from_static(if $value { &ABI_TRUE } else { &ABI_FALSE })
+    }};
+}
+
+pub(crate) use encode_abi_bool;
 
 #[cfg(test)]
 mod tests {

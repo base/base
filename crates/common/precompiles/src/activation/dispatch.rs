@@ -77,7 +77,7 @@ impl ActivationRegistryStorage<'_> {
         match decode_precompile_call!(calldata, IActivationRegistry::IActivationRegistryCalls) {
             C::isActivated(call) => {
                 let activated = self.is_activated(call.feature)?;
-                Ok(IActivationRegistry::isActivatedCall::abi_encode_returns(&activated).into())
+                Ok(crate::macros::encode_abi_bool!(activated))
             }
             C::checkActivated(call) => {
                 self.ensure_activated(call.feature)?;

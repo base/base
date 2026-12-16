@@ -1,7 +1,11 @@
 //! Metrics observer for Beryl-native precompile calls.
 
+#[cfg(feature = "metrics")]
+use alloc::borrow::Cow;
 #[cfg(test)]
 use core::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(feature = "metrics")]
+use std::{cell::RefCell, collections::HashMap};
 
 #[cfg(feature = "metrics")]
 use base_common_precompiles::PrecompileCallStatus;
@@ -52,6 +56,37 @@ base_metrics::define_metrics! {
     internal_call_bytes: histogram,
 }
 
+#[cfg(feature = "metrics")]
+#[inline]
+fn record_cached_call_counter(
+    recorder_id: usize,
+    precompile: &'static str,
+    method: &'static str,
+    variant: &'static str,
+    status: &'static str,
+) {
+    type Key = (usize, &'static str, &'static str, &'static str, &'static str);
+    thread_local! {
+        static CACHE: RefCell<HashMap<Key, metrics::Counter>> = RefCell::new(HashMap::new());
+    }
+    CACHE.with(|cache| {
+        let key = (recorder_id, precompile, method, variant, status);
+        let mut map = cache.borrow_mut();
+        if let Some(counter) = map.get(&key) {
+            counter.increment(1);
+            return;
+        }
+        let counter = BerylPrecompileMetrics::calls_total(
+            precompile,
+            SharedString::const_str(method),
+            variant,
+            status,
+        );
+        counter.increment(1);
+        map.insert(key, counter);
+    });
+}
+
 #[cfg(test)]
 static RECORDED_CALLS: AtomicUsize = AtomicUsize::new(0);
 
@@ -80,24 +115,66 @@ impl PrecompileCallObserver for BerylPrecompileMetricsObserver {
 
         #[cfg(feature = "metrics")]
         {
-            let method: SharedString = call.method.clone().into_owned().into();
+            let mut recorder_id = 0usize;
+            metrics::with_recorder(|recorder| {
+                recorder_id = core::ptr::from_ref(recorder).cast::<()>() as usize;
+            });
+            if recorder_id == 0 {
+                return;
+            }
             let variant = call.variant_label();
             let status = outcome.status.as_label();
-
-            BerylPrecompileMetrics::calls_total(call.precompile, method.clone(), variant, status)
-                .increment(1);
-            if let Some(error) = outcome.error {
-                BerylPrecompileMetrics::errors_total(
+            if let Cow::Borrowed(method_str) = &call.method {
+                record_cached_call_counter(
+                    recorder_id,
+                    call.precompile,
+                    method_str,
+                    variant,
+                    status,
+                );
+                if let Some(error) = outcome.error {
+                    BerylPrecompileMetrics::errors_total(
+                        call.precompile,
+                        SharedString::const_str(method_str),
+                        variant,
+                        error.as_label(),
+                    )
+                    .increment(1);
+                }
+                if outcome.status == PrecompileCallStatus::Success && outcome.gas_used == 0 {
+                    BerylPrecompileMetrics::zero_gas_success_total(
+                        call.precompile,
+                        SharedString::const_str(method_str),
+                        variant,
+                    )
+                    .increment(1);
+                }
+            } else {
+                let method: SharedString = SharedString::from(call.method.clone().into_owned());
+                BerylPrecompileMetrics::calls_total(
                     call.precompile,
                     method.clone(),
                     variant,
-                    error.as_label(),
+                    status,
                 )
                 .increment(1);
-            }
-            if outcome.status == PrecompileCallStatus::Success && outcome.gas_used == 0 {
-                BerylPrecompileMetrics::zero_gas_success_total(call.precompile, method, variant)
+                if let Some(error) = outcome.error {
+                    BerylPrecompileMetrics::errors_total(
+                        call.precompile,
+                        method.clone(),
+                        variant,
+                        error.as_label(),
+                    )
                     .increment(1);
+                }
+                if outcome.status == PrecompileCallStatus::Success && outcome.gas_used == 0 {
+                    BerylPrecompileMetrics::zero_gas_success_total(
+                        call.precompile,
+                        method,
+                        variant,
+                    )
+                    .increment(1);
+                }
             }
         }
         #[cfg(not(feature = "metrics"))]
@@ -115,7 +192,10 @@ impl PrecompileCallObserver for BerylPrecompileMetricsObserver {
         #[cfg(feature = "metrics")]
         BerylPrecompileMetrics::batch_items(
             call.precompile,
-            call.method.clone().into_owned(),
+            match &call.method {
+                Cow::Borrowed(s) => SharedString::const_str(s),
+                Cow::Owned(s) => SharedString::from(s.clone()),
+            },
             call.variant_label(),
         )
         .record(count as f64);
@@ -126,7 +206,10 @@ impl PrecompileCallObserver for BerylPrecompileMetricsObserver {
     fn record_internal_calls(&self, call: &PrecompileCallMetric, calls: usize, bytes: usize) {
         #[cfg(feature = "metrics")]
         {
-            let method = call.method.clone().into_owned();
+            let method: SharedString = match &call.method {
+                Cow::Borrowed(s) => SharedString::const_str(s),
+                Cow::Owned(s) => SharedString::from(s.clone()),
+            };
             let variant = call.variant_label();
             BerylPrecompileMetrics::internal_calls(call.precompile, method.clone(), variant)
                 .record(calls as f64);

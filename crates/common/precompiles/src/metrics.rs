@@ -1,6 +1,6 @@
 //! Low-cardinality metadata for observing native precompile calls.
 
-use alloc::{borrow::Cow, string::ToString};
+use alloc::borrow::Cow;
 #[cfg(feature = "metrics")]
 use std::time::Instant;
 
@@ -509,10 +509,10 @@ impl PrecompileMetricLabels {
             return Self::unknown();
         };
         if let Some(method) = IB20Asset::IB20AssetCalls::name_by_selector(selector) {
-            return Cow::Owned(method.to_string());
+            return Cow::Borrowed(method);
         }
         if let Some(method) = IB20::IB20Calls::name_by_selector(selector) {
-            return Cow::Owned(method.to_string());
+            return Cow::Borrowed(method);
         }
         Self::unknown()
     }
@@ -532,10 +532,10 @@ impl PrecompileMetricLabels {
             return Self::unknown();
         };
         if let Some(method) = IB20Stablecoin::IB20StablecoinCalls::name_by_selector(selector) {
-            return Cow::Owned(method.to_string());
+            return Cow::Borrowed(method);
         }
         if let Some(method) = IB20::IB20Calls::name_by_selector(selector) {
-            return Cow::Owned(method.to_string());
+            return Cow::Borrowed(method);
         }
         Self::unknown()
     }
@@ -547,14 +547,14 @@ impl PrecompileMetricLabels {
 #[derive(Debug)]
 pub struct PrecompileCallTimer {
     #[cfg(feature = "metrics")]
-    start: Instant,
+    start: Option<Instant>,
 }
 
 impl PrecompileCallTimer {
     /// Starts a new call timer.
     #[cfg(feature = "metrics")]
     pub fn start() -> Self {
-        Self { start: Instant::now() }
+        Self { start: Some(Instant::now()) }
     }
 
     /// Starts a new no-op call timer.
@@ -563,10 +563,18 @@ impl PrecompileCallTimer {
         Self {}
     }
 
+    /// Creates a disabled timer that performs no clock reads.
+    pub const fn disabled() -> Self {
+        Self {
+            #[cfg(feature = "metrics")]
+            start: None,
+        }
+    }
+
     /// Returns elapsed wall-clock time in seconds when metrics timing is available.
     #[cfg(feature = "metrics")]
     pub fn elapsed_seconds(&self) -> Option<f64> {
-        Some(self.start.elapsed().as_secs_f64())
+        self.start.map(|start| start.elapsed().as_secs_f64())
     }
 
     /// Returns no elapsed wall-clock time when metrics timing is unavailable.
@@ -597,15 +605,14 @@ where
     O: crate::PrecompileCallObserver,
 {
     /// Starts a recorder for a precompile call.
-    #[cfg(feature = "metrics")]
+    #[inline]
     pub fn start(observer: O, call: PrecompileCallMetric) -> Self {
-        Self { observer, timer: PrecompileCallTimer::start(), call, error: None }
-    }
-
-    /// Starts a recorder for a precompile call.
-    #[cfg(not(feature = "metrics"))]
-    pub const fn start(observer: O, call: PrecompileCallMetric) -> Self {
-        Self { observer, timer: PrecompileCallTimer::start(), call, error: None }
+        let timer = if O::RECORDS_CALLS && O::RECORDS_DURATION {
+            PrecompileCallTimer::start()
+        } else {
+            PrecompileCallTimer::disabled()
+        };
+        Self { observer, timer, call, error: None }
     }
 
     /// Returns the current call metadata.
@@ -624,12 +631,19 @@ where
     }
 
     /// Records a Base precompile error before it is converted to a [`PrecompileResult`].
+    #[inline]
     pub fn record_base_error(&mut self, error: &BasePrecompileError) {
-        self.error = Some(PrecompileErrorKind::from_base_error(error));
+        if O::RECORDS_CALLS {
+            self.error = Some(PrecompileErrorKind::from_base_error(error));
+        }
     }
 
     /// Records the final result of the precompile call.
+    #[inline]
     pub fn record_result(&mut self, result: &PrecompileResult) {
+        if !O::RECORDS_CALLS {
+            return;
+        }
         let outcome =
             PrecompileCallOutcome::from_result(result, self.timer.elapsed_seconds(), self.error);
         self.observer.record_call(&self.call, &outcome);
@@ -931,6 +945,29 @@ mod tests {
                 IActivationRegistry::IActivationRegistryErrors::name_by_selector(selector)
                     .unwrap_or("<unnamed>"),
                 selector,
+            );
+        }
+    }
+
+    #[test]
+    fn b20_method_labels_are_borrowed_and_disabled_timer_reports_none() {
+        let transfer = IB20::transferCall {
+            to: alloy_primitives::Address::ZERO,
+            amount: alloy_primitives::U256::ZERO,
+        }
+        .abi_encode();
+        assert!(matches!(
+            PrecompileMetricLabels::b20_asset_method(&transfer),
+            alloc::borrow::Cow::Borrowed("transfer")
+        ));
+        assert!(matches!(
+            PrecompileMetricLabels::b20_stablecoin_method(&transfer),
+            alloc::borrow::Cow::Borrowed("transfer")
+        ));
+        assert_eq!(crate::PrecompileCallTimer::disabled().elapsed_seconds(), None);
+        const {
+            assert!(
+                !<crate::NoopPrecompileCallObserver as crate::PrecompileCallObserver>::RECORDS_CALLS
             );
         }
     }
