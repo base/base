@@ -100,8 +100,8 @@ impl ParkablePayloadTransactions for Counted {
         self.inner.promote(transaction_hash)
     }
 
-    fn wake_by_state(&mut self, state: &revm::state::EvmState) {
-        self.inner.wake_by_state(state);
+    fn wake_by_state(&mut self, state: &revm::state::EvmState) -> bool {
+        self.inner.wake_by_state(state)
     }
 
     fn discard_parked(&mut self, transaction_hash: TxHash) -> bool {
