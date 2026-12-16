@@ -3,10 +3,10 @@
 use std::{future::Future, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
-use base_proof_primitives::{ProofRequest as NitroProofRequest, ProofResult};
+use base_proof_primitives::ProofRequest as NitroProofRequest;
 use base_proof_worker::{
     ClaimLease, ClaimedProofJobHandler, ClaimedProofJobMetadata, ClaimedProofJobMetadataError,
-    DEFAULT_SUBMISSION_SHUTDOWN_GRACE, ProofSubmitter, ProofTaskController, WorkerHeartbeat,
+    ProofSubmitter, ProofTaskController, WorkerHeartbeat,
 };
 pub use base_proof_worker::{
     DEFAULT_WORKER_HEARTBEAT_INTERVAL as DEFAULT_PROOF_GENERATOR_HEARTBEAT_INTERVAL,
@@ -32,6 +32,12 @@ use crate::{
 /// A TEE proof is cheap to generate again, so a stuck delivery should free the job for another
 /// worker quickly.
 pub const NITRO_MAX_DELIVERY_LEASE_RENEWAL: Duration = Duration::from_secs(5 * 60);
+
+/// How long shutdown waits to return an unfinished Nitro job's claim to the prover service.
+///
+/// Without this bound a stalled `abandon_proof` call holds shutdown open for the client's full
+/// request timeout. If it expires, the claim is released when its lease runs out.
+pub const NITRO_SHUTDOWN_ABANDON_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Claimed prover-service job data needed to generate and submit a Nitro proof.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,41 +129,28 @@ where
             "starting nitro proof generation"
         );
 
-        let prove = self.pool.prove(request.proof.clone()).instrument(info_span!(
-            "nitro.prove",
-            session_id = %request.claim.session_id,
-            l2_block,
-        ));
-        self.prove_and_submit(request, prove).await
-    }
-
-    async fn prove_and_submit(
-        &self,
-        request: ProofGeneratorRequest,
-        prove: impl Future<Output = Result<ProofResult, NitroEnclavePoolError>>,
-    ) -> Result<(), ProofGeneratorError> {
-        let l2_block = request.proof.claimed_l2_block_number;
         let lease = ClaimLease::new(request.lock_expires_at);
-        let generated = self
-            .with_heartbeat_while_generating(&request, &lease, async {
-                let proof = tokio::select! {
-                    biased;
-                    () = self.shutdown.cancelled() => return Ok(None),
-                    result = prove => result?,
-                };
-                // At shutdown, stop renewing and move the wait into the final delivery budget.
-                let permit = tokio::select! {
-                    () = self.shutdown.cancelled() => None,
-                    permit = self.tasks.acquire_submission_permit() => Some(permit),
-                };
-                Ok(Some((proof, permit)))
-            })
-            .await
-            .and_then(|result| {
-                result.ok_or_else(|| ProofGeneratorError::Shutdown {
-                    session_id: request.claim.session_id.clone(),
-                })
-            });
+        // A proof finished after shutdown could not be submitted, so stop generating and give
+        // the claim back instead of holding it until the process is killed.
+        let generated = tokio::select! {
+            biased;
+            () = self.shutdown.cancelled() => Err(ProofGeneratorError::Shutdown {
+                session_id: request.claim.session_id.clone(),
+            }),
+            generated = self.with_heartbeat_while_generating(&request, &lease, async {
+                let proof = self
+                    .pool
+                    .prove(request.proof.clone())
+                    .instrument(info_span!(
+                        "nitro.prove",
+                        session_id = %request.claim.session_id,
+                        l2_block,
+                    ))
+                    .await?;
+                let permit = self.tasks.acquire_submission_permit().await;
+                Ok((proof, permit))
+            }) => generated,
+        };
         let generated = generated.inspect_err(|error| match error {
             ProofGeneratorError::Generate { source, .. } => {
                 warn!(
@@ -184,12 +177,25 @@ where
         let (proof, permit) = match generated {
             Ok(generated) => generated,
             Err(error) => {
-                if matches!(
-                    error,
-                    ProofGeneratorError::Generate { source: NitroEnclavePoolError::Prover(_), .. }
-                        | ProofGeneratorError::Shutdown { .. }
-                ) {
-                    self.abandon(&request, &error).await;
+                match error {
+                    ProofGeneratorError::Generate {
+                        source: NitroEnclavePoolError::Prover(_),
+                        ..
+                    } => self.abandon(&request, &error).await,
+                    ProofGeneratorError::Shutdown { .. } => {
+                        timeout(NITRO_SHUTDOWN_ABANDON_TIMEOUT, self.abandon(&request, &error))
+                            .await
+                            .unwrap_or_else(|_| {
+                                warn!(
+                                    session_id = %request.claim.session_id,
+                                    lock_id = %request.claim.lock_id,
+                                    worker_id = %request.claim.worker_id,
+                                    timeout = ?NITRO_SHUTDOWN_ABANDON_TIMEOUT,
+                                    "timed out abandoning nitro proof job during shutdown"
+                                );
+                            });
+                    }
+                    _ => {}
                 }
                 return Err(error);
             }
@@ -205,26 +211,6 @@ where
             session_id: request.claim.session_id.clone(),
             source,
         })?;
-
-        let Some(permit) = permit.filter(|_| !self.shutdown.is_cancelled()) else {
-            // Background submissions are cancelled. Share the drain window with them and
-            // leave time to release the claim if capacity or delivery stalls.
-            const ABANDON_BUDGET: Duration = Duration::from_secs(5);
-            let delivery = async {
-                let _permit = self.tasks.acquire_submission_permit().await;
-                self.submitter.client().submit_proof(submit_request).await
-            };
-            let error =
-                match timeout(DEFAULT_SUBMISSION_SHUTDOWN_GRACE - ABANDON_BUDGET, delivery).await {
-                    Ok(Ok(_)) => return Ok(()),
-                    Ok(Err(error)) => ProofGeneratorError::Delivery(error),
-                    Err(error) => ProofGeneratorError::DeliveryTimeout(error),
-                };
-            if timeout(ABANDON_BUDGET, self.abandon(&request, &error)).await.is_err() {
-                warn!(session_id = %request.claim.session_id, "timed out returning nitro proof claim");
-            }
-            return Err(error);
-        };
 
         self.tasks
             .spawn_submission_with_permit(
@@ -432,12 +418,6 @@ where
 /// Errors raised while generating and dispatching Nitro proof submissions.
 #[derive(Debug, Error)]
 pub enum ProofGeneratorError {
-    /// A completed proof could not be delivered during shutdown.
-    #[error("nitro proof delivery failed during shutdown: {0}")]
-    Delivery(#[source] ProverServiceClientError),
-    /// The final submission exceeded the shutdown grace period.
-    #[error("nitro proof delivery timed out during shutdown: {0}")]
-    DeliveryTimeout(#[source] tokio::time::error::Elapsed),
     /// Claim metadata was missing from the proof job.
     #[error(transparent)]
     Metadata(#[from] ClaimedProofJobMetadataError),
@@ -491,7 +471,6 @@ mod tests {
     use async_trait::async_trait;
     use base_common_genesis::RollupConfig;
     use base_proof_host::ProverConfig;
-    use base_proof_primitives::Proposal;
     use base_proof_tee_nitro_enclave::{EnclaveClient, Server as EnclaveServer};
     use base_proof_worker::ProofSubmitter;
     use base_prover_service_client::ProverServiceClientError;
@@ -502,7 +481,7 @@ mod tests {
         WorkerSubmitProofRequest, WorkerSubmitProofResponse,
     };
     use chrono::Utc;
-    use tokio::{sync::Notify, time::sleep};
+    use tokio::time::sleep;
 
     use super::*;
     use crate::{RegistrationChecker, test_utils::MockRegistry};
@@ -519,13 +498,12 @@ mod tests {
 
     #[derive(Debug, Default)]
     struct MockWorkerState {
-        submission_failure: Option<ProverServiceClientError>,
-        hang_submissions: Option<Arc<Notify>>,
         heartbeats: Vec<HeartbeatRequest>,
         heartbeat_failure: Option<MockHeartbeatFailure>,
         heartbeat_lock_expires_at: Option<DateTime<Utc>>,
         abandons: Vec<AbandonProofRequest>,
         abandon_failure: bool,
+        hang_abandons: bool,
         submissions: Vec<WorkerSubmitProofRequest>,
     }
 
@@ -618,12 +596,18 @@ mod tests {
             &self,
             request: AbandonProofRequest,
         ) -> Result<AbandonProofResponse, ProverServiceClientError> {
-            let mut state = self.state.lock().expect("mock state lock should not be poisoned");
-            state.abandons.push(request);
-            if state.abandon_failure {
-                return Err(ProverServiceClientError::MissingResult(
-                    "mock abandon failed".to_owned(),
-                ));
+            let hang = {
+                let mut state = self.state.lock().expect("mock state lock should not be poisoned");
+                state.abandons.push(request);
+                if state.abandon_failure {
+                    return Err(ProverServiceClientError::MissingResult(
+                        "mock abandon failed".to_owned(),
+                    ));
+                }
+                state.hang_abandons
+            };
+            if hang {
+                std::future::pending::<()>().await;
             }
             Ok(AbandonProofResponse {
                 job: proof_job(
@@ -640,18 +624,11 @@ mod tests {
             &self,
             request: WorkerSubmitProofRequest,
         ) -> Result<WorkerSubmitProofResponse, ProverServiceClientError> {
-            let hang = {
-                let mut state = self.state.lock().unwrap();
-                state.submissions.push(request.clone());
-                if let Some(error) = state.submission_failure.take() {
-                    return Err(error);
-                }
-                state.hang_submissions.clone()
-            };
-            if let Some(started) = hang {
-                started.notify_one();
-                return std::future::pending().await;
-            }
+            self.state
+                .lock()
+                .expect("mock state lock should not be poisoned")
+                .submissions
+                .push(request.clone());
 
             Ok(WorkerSubmitProofResponse {
                 job: proof_job(
@@ -1011,107 +988,6 @@ mod tests {
         assert!(client.submissions().is_empty());
     }
 
-    fn completed_proof() -> ProofResult {
-        ProofResult::Tee {
-            aggregate_proposal: Proposal {
-                output_root: B256::ZERO,
-                signature: Default::default(),
-                l1_origin_hash: B256::ZERO,
-                l1_origin_number: 9,
-                l2_block_number: 10,
-                prev_output_root: B256::ZERO,
-                config_hash: B256::ZERO,
-                schedule_id: B256::ZERO,
-            },
-            intermediate_roots: vec![B256::ZERO],
-            tee_signer: Address::ZERO,
-        }
-    }
-
-    async fn shutdown_with_completed_proof(
-        generator: &ProofGenerator<MockWorkerClient>,
-    ) -> Result<(), ProofGeneratorError> {
-        let delivery =
-            generator.prove_and_submit(claimed_tee_request(), async { Ok(completed_proof()) });
-        tokio::pin!(delivery);
-        tokio::select! {
-            biased;
-            result = &mut delivery => panic!("expected to wait for capacity: {result:?}"),
-            () = tokio::task::yield_now() => {}
-        }
-        generator.shutdown();
-        delivery.await
-    }
-
-    async fn deliver_when_capacity_returns(
-        client: &MockWorkerClient,
-    ) -> Result<(), ProofGeneratorError> {
-        let generator =
-            generator_with_heartbeat(client.clone(), ProofGeneratorHeartbeatConfig::default())
-                .with_max_pending_submissions(1);
-        let occupied = generator.tasks.acquire_submission_permit().await;
-        let (result, ()) = tokio::join!(shutdown_with_completed_proof(&generator), async {
-            generator.shutdown.cancelled().await;
-            drop(occupied);
-        });
-        result
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn shutdown_while_waiting_for_capacity_delivers_completed_proof() {
-        let client = MockWorkerClient::default();
-        deliver_when_capacity_returns(&client).await.unwrap();
-        assert!(client.abandons().is_empty());
-        assert_eq!(client.submissions().len(), 1);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn shutdown_returns_claim_when_final_delivery_fails() {
-        let client = MockWorkerClient::default();
-        client.state.lock().unwrap().submission_failure =
-            Some(ProverServiceClientError::Timeout("service unavailable".into()));
-        let result = deliver_when_capacity_returns(&client).await;
-        assert!(matches!(result, Err(ProofGeneratorError::Delivery(_))));
-        assert_eq!(client.submissions().len(), 1);
-        assert_eq!(client.abandons().len(), 1);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn shutdown_returns_claim_when_final_delivery_hangs() {
-        let client = MockWorkerClient::default();
-
-        client.state.lock().unwrap().hang_submissions = Some(Arc::new(Notify::new()));
-        let result = deliver_when_capacity_returns(&client).await;
-        assert!(matches!(result, Err(ProofGeneratorError::DeliveryTimeout(_))));
-        assert_eq!(client.submissions().len(), 1);
-        assert_eq!(client.abandons().len(), 1);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn shutdown_returns_waiting_claim_before_hanging_submission_finishes_draining() {
-        let client = MockWorkerClient::default();
-        let started = Arc::new(Notify::new());
-        client.state.lock().unwrap().hang_submissions = Some(Arc::clone(&started));
-        let generator =
-            generator_with_heartbeat(client.clone(), ProofGeneratorHeartbeatConfig::default())
-                .with_max_pending_submissions(1);
-        let mut earlier = claimed_tee_request();
-        earlier.claim.session_id = "earlier".into();
-        generator.prove_and_submit(earlier, async { Ok(completed_proof()) }).await.unwrap();
-        timeout(Duration::from_secs(1), started.notified()).await.unwrap();
-        assert_eq!(client.submissions().len(), 1);
-        let start = tokio::time::Instant::now();
-        let (result, ()) = tokio::join!(shutdown_with_completed_proof(&generator), async {
-            generator.shutdown.cancelled().await;
-            generator.join_shutdown().await;
-        });
-        assert!(matches!(result, Err(ProofGeneratorError::DeliveryTimeout(_))));
-        assert!(start.elapsed() <= DEFAULT_SUBMISSION_SHUTDOWN_GRACE);
-        assert_eq!(client.submissions().len(), 1);
-        assert_eq!(client.abandons().len(), 1);
-        assert_eq!(client.abandons()[0].session_id, TEST_SESSION_ID);
-    }
-
     #[tokio::test]
     async fn shutdown_stops_generation_and_abandons_claim() {
         let client = MockWorkerClient::default();
@@ -1128,6 +1004,24 @@ mod tests {
         assert_eq!(abandons[0].lock_id, TEST_LOCK_ID);
         assert_eq!(abandons[0].worker_id, TEST_WORKER_ID);
         assert!(abandons[0].error_message.contains("worker shut down"));
+        assert!(client.heartbeats().is_empty());
+        assert!(client.submissions().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_stops_waiting_for_stalled_abandon() {
+        let client = MockWorkerClient::default();
+        client.state.lock().expect("mock state lock should not be poisoned").hang_abandons = true;
+        let generator =
+            generator_with_heartbeat(client.clone(), ProofGeneratorHeartbeatConfig::default());
+
+        generator.shutdown();
+        let start = tokio::time::Instant::now();
+        let err = generator.generate_and_submit(claimed_tee_job()).await.unwrap_err();
+
+        assert!(matches!(err, ProofGeneratorError::Shutdown { .. }));
+        assert_eq!(start.elapsed(), NITRO_SHUTDOWN_ABANDON_TIMEOUT);
+        assert_eq!(client.abandons().len(), 1);
         assert!(client.heartbeats().is_empty());
         assert!(client.submissions().is_empty());
     }
