@@ -1,32 +1,5 @@
 //! Golden tests pinning Policy Registry **V2** behavior of the B-20 precompile.
-//!
-//! V2 is activated at Cobalt as a behavior-preserving copy of V1 (a scaffold seam for future
-//! Cobalt-era changes). Its logic and storage layout are identical to V1, so this suite pins its
-//! own roots to lock V2's behavior independently: a future edit that alters V2 must re-bless these
-//! roots. These goldens run production Cobalt storage features (see below) while the V1 suite runs
-//! Legacy, so a root matches V1's only when the op does not trigger Cobalt's dynamic tail cleanup;
-//! ops that write shrinking dynamic values (e.g. allow/block membership vecs) can legitimately
-//! diverge from V1's Legacy pin.
-//!
-//! Every op (policy creation, admin lifecycle, allow/block membership, and evaluation reads) is
-//! driven through the real `PolicyRegistryStorage` entry (version-resolver-gated `dispatch`,
-//! `BaseUpgrade::Cobalt` -> `PolicyVersion::V2`) over `HashMapStorageProvider` configured with
-//! `StorageFeatures::Cobalt` (the production storage config at Cobalt).
-//! Each case asserts:
-//!   1. exact returned ABI bytes (or the typed revert),
-//!   2. resulting registry state,
-//!   3. emitted events, and
-//!   4. a per-case keccak storage **hash** snapshot (the frozen-manifest baseline), scoped to the
-//!      registry address so it is independent of activation-registry scaffolding.
-//!
-//! Write ops require the `PolicyRegistry` activation feature; `fresh()` activates it. Read ops
-//! bypass activation. Custom policy IDs encode `(type << 56) | counter`, with the shared counter
-//! starting at 2 (built-ins `ALWAYS_ALLOW` = 0 and `ALWAYS_BLOCK` consume 0 and 1).
-//!
-//! ## Blessing storage hashes
-//! State-hash constants below are pinned. To (re)generate them after an intentional change, run:
-//! `BLESS_GOLDEN=1 cargo test -p base-common-precompiles --features test-utils \
-//!    --test b20_policy_v2_golden -- --nocapture` and copy the printed `GOLDEN_ROOT` values.
+//! See `common` for storage features and how to refresh intentional changes.
 
 use IPolicyRegistry::PolicyType;
 use alloy_primitives::{Address, B256, Bytes, LogData, U256, b256, keccak256};
@@ -41,15 +14,18 @@ use base_precompile_storage::{HashMapStorageProvider, StorageCtx};
 mod common;
 use common::{
     ACTIVATION_ADMIN, ADMIN, ALICE, BOB, CHAIN_ID, bless_or_assert_gas, bless_or_assert_root,
+    policy::{Suite, V1_ROOTS},
 };
+
+const SUITE: Suite = Suite { upgrade: BaseUpgrade::Cobalt, roots: V1_ROOTS };
+
+golden_tests!(policy, SUITE);
 
 // --- fixtures ---------------------------------------------------------------
 
 const ADMIN2: Address = Address::repeat_byte(0xA2);
 const OUTSIDER: Address = Address::repeat_byte(0x0F);
 
-/// First custom BLOCKLIST id in a fresh registry: `(0 << 56) | 2`.
-const BLOCKLIST_ID: u64 = 2;
 /// First custom ALLOWLIST id in a fresh registry: `(1 << 56) | 2`.
 const ALLOWLIST_ID: u64 = (1u64 << 56) | 2;
 
@@ -60,14 +36,6 @@ const ALLOWLIST_ID: u64 = (1u64 << 56) | 2;
 // so an op that triggers Cobalt dynamic tail cleanup can diverge from its V1 pin. Re-blessing
 // reflects the true Cobalt snapshot for each.
 
-const ROOT_CREATE_BLOCKLIST: B256 =
-    b256!("5ff0dab60b6daec34cbc6135f09097ddbbe31c6f662d4cdd9c6c4c7b5a589556");
-const ROOT_CREATE_ALLOWLIST: B256 =
-    b256!("d3897ed8f0dd86ed6a036e2c1386e43d3a54adfc3cf79a05bdd69fbabcdf402f");
-const ROOT_CREATE_WITH_ACCOUNTS: B256 =
-    b256!("5d5964977121364f0c16ef145e1edcafe296cfed6e5a932506cb10a35fa969c1");
-const ROOT_CREATE_WITH_ACCOUNTS_BLOCKLIST: B256 =
-    b256!("a7935cb41217a504a2ca9bd9517aebaaef9d54fe58f685bd569a590749f3d569");
 const ROOT_UPDATE_ALLOWLIST: B256 =
     b256!("ae7e56989c3a1dab0b1de0b272dad0381a62414917d9fd82541f35764087748e");
 const ROOT_UPDATE_ALLOWLIST_REMOVE: B256 =
@@ -194,20 +162,6 @@ fn resolver_maps_forks_to_versions() {
     assert_eq!(PolicyVersions::from_base_upgrade(BaseUpgrade::Cobalt), Some(PolicyVersion::V2));
 }
 
-#[test]
-fn dispatch_reverts_before_beryl() {
-    let mut s = fresh();
-    let calldata = IPolicyRegistry::isAuthorizedCall { policyId: 0, account: ALICE }.abi_encode();
-    s.set_caller(ALICE);
-    let (rev, bytes) = StorageCtx::enter(&mut s, |ctx| {
-        PolicyRegistryStorage::new(ctx).dispatch(ctx, &calldata, BaseUpgrade::Azul)
-    })
-    .map(|out| (out.is_revert(), out.bytes))
-    .expect("dispatch must not fatally error");
-    assert!(rev);
-    assert!(bytes.is_empty());
-}
-
 // ============================================================================
 // evaluation reads (isAuthorized / built-ins / empty policies)
 // ============================================================================
@@ -221,54 +175,6 @@ fn golden_is_authorized_builtins_and_malformed() {
     // Malformed id (type byte > INTERSECT) is unauthorized, never reverts. Type byte 2 is now
     // UNION, so use 4 to stay above the composite range.
     assert!(!is_authorized(&mut s, 4u64 << 56, ALICE));
-}
-
-#[test]
-fn golden_is_authorized_empty_policies() {
-    let mut s = fresh();
-    // Empty BLOCKLIST authorizes everyone; empty ALLOWLIST rejects everyone.
-    let block = create(&mut s, ADMIN, ADMIN, PolicyType::BLOCKLIST);
-    let allow = create(&mut s, ADMIN, ADMIN, PolicyType::ALLOWLIST);
-    assert!(is_authorized(&mut s, block, ALICE));
-    assert!(!is_authorized(&mut s, allow, ALICE));
-}
-
-#[test]
-fn golden_reads_for_nonexistent_and_builtins() {
-    let mut s = fresh();
-    // policyExists: false for unknown custom id, true for built-ins.
-    let (_, bytes) = call_policy(
-        &mut s,
-        OUTSIDER,
-        IPolicyRegistry::policyExistsCall { policyId: 999 }.abi_encode(),
-    );
-    assert_eq!(bytes, Bytes::from(IPolicyRegistry::policyExistsCall::abi_encode_returns(&false)));
-    let (_, bytes) = call_policy(
-        &mut s,
-        OUTSIDER,
-        IPolicyRegistry::policyExistsCall { policyId: PolicyRegistryStorage::ALWAYS_ALLOW_ID }
-            .abi_encode(),
-    );
-    assert_eq!(bytes, Bytes::from(IPolicyRegistry::policyExistsCall::abi_encode_returns(&true)));
-    // policyAdmin / pendingPolicyAdmin: zero for nonexistent, never revert.
-    let (_, bytes) = call_policy(
-        &mut s,
-        OUTSIDER,
-        IPolicyRegistry::policyAdminCall { policyId: 999 }.abi_encode(),
-    );
-    assert_eq!(
-        bytes,
-        Bytes::from(IPolicyRegistry::policyAdminCall::abi_encode_returns(&Address::ZERO))
-    );
-    let (_, bytes) = call_policy(
-        &mut s,
-        OUTSIDER,
-        IPolicyRegistry::pendingPolicyAdminCall { policyId: 999 }.abi_encode(),
-    );
-    assert_eq!(
-        bytes,
-        Bytes::from(IPolicyRegistry::pendingPolicyAdminCall::abi_encode_returns(&Address::ZERO))
-    );
 }
 
 // ============================================================================
@@ -293,87 +199,6 @@ fn golden_inverted_policy_id_selector_unknown_in_v2() {
 // ============================================================================
 // createPolicy
 // ============================================================================
-
-#[test]
-fn golden_create_blocklist() {
-    let mut s = fresh();
-    let (rev, bytes) = call_policy(
-        &mut s,
-        ADMIN,
-        IPolicyRegistry::createPolicyCall { admin: ADMIN, policyType: PolicyType::BLOCKLIST }
-            .abi_encode(),
-    );
-    assert!(!rev);
-    assert_eq!(
-        bytes,
-        Bytes::from(IPolicyRegistry::createPolicyCall::abi_encode_returns(&BLOCKLIST_ID))
-    );
-    let (_, exists) = call_policy(
-        &mut s,
-        OUTSIDER,
-        IPolicyRegistry::policyExistsCall { policyId: BLOCKLIST_ID }.abi_encode(),
-    );
-    assert_eq!(exists, Bytes::from(IPolicyRegistry::policyExistsCall::abi_encode_returns(&true)));
-    // createPolicy emits PolicyCreated then PolicyAdminUpdated (0 -> admin).
-    let events = s.get_events(registry());
-    assert_eq!(
-        events[events.len() - 2].topics()[0],
-        IPolicyRegistry::PolicyCreated::SIGNATURE_HASH
-    );
-    assert_eq!(
-        events[events.len() - 1].topics()[0],
-        IPolicyRegistry::PolicyAdminUpdated::SIGNATURE_HASH
-    );
-    assert_root("create_blocklist", s, ROOT_CREATE_BLOCKLIST);
-}
-
-#[test]
-fn golden_create_allowlist() {
-    let mut s = fresh();
-    let (rev, bytes) = call_policy(
-        &mut s,
-        ADMIN,
-        IPolicyRegistry::createPolicyCall { admin: ADMIN, policyType: PolicyType::ALLOWLIST }
-            .abi_encode(),
-    );
-    assert!(!rev);
-    assert_eq!(
-        bytes,
-        Bytes::from(IPolicyRegistry::createPolicyCall::abi_encode_returns(&ALLOWLIST_ID))
-    );
-    let (_, admin) = call_policy(
-        &mut s,
-        OUTSIDER,
-        IPolicyRegistry::policyAdminCall { policyId: ALLOWLIST_ID }.abi_encode(),
-    );
-    assert_eq!(admin, Bytes::from(IPolicyRegistry::policyAdminCall::abi_encode_returns(&ADMIN)));
-    let events = s.get_events(registry());
-    assert_eq!(
-        events[events.len() - 2].topics()[0],
-        IPolicyRegistry::PolicyCreated::SIGNATURE_HASH
-    );
-    assert_eq!(
-        events[events.len() - 1].topics()[0],
-        IPolicyRegistry::PolicyAdminUpdated::SIGNATURE_HASH
-    );
-    assert_root("create_allowlist", s, ROOT_CREATE_ALLOWLIST);
-}
-
-#[test]
-fn golden_create_reverts_zero_admin() {
-    let mut s = fresh();
-    let (rev, bytes) = call_policy(
-        &mut s,
-        ADMIN,
-        IPolicyRegistry::createPolicyCall {
-            admin: Address::ZERO,
-            policyType: PolicyType::BLOCKLIST,
-        }
-        .abi_encode(),
-    );
-    assert!(rev);
-    assert_eq!(bytes, Bytes::from(IPolicyRegistry::ZeroAddress {}.abi_encode()));
-}
 
 /// A composite discriminant (UNION/INTERSECT) decodes at V2 (the enum widened at Cobalt) and
 /// reaches the logic, which rejects it with `IncompatiblePolicyType` rather than a `Panic(0x21)`.
@@ -680,80 +505,6 @@ fn golden_min_max_composite_child_policies_read_before_activation() {
             &U256::from(4)
         ))
     );
-}
-
-#[test]
-fn golden_create_with_accounts() {
-    let mut s = fresh();
-    let (rev, bytes) = call_policy(
-        &mut s,
-        ADMIN,
-        IPolicyRegistry::createPolicyWithAccountsCall {
-            admin: ADMIN,
-            policyType: PolicyType::ALLOWLIST,
-            accounts: vec![ALICE, BOB],
-        }
-        .abi_encode(),
-    );
-    assert!(!rev);
-    let id = IPolicyRegistry::createPolicyWithAccountsCall::abi_decode_returns(&bytes).unwrap();
-    assert_eq!(id, ALLOWLIST_ID);
-    assert!(is_authorized(&mut s, id, ALICE));
-    assert!(is_authorized(&mut s, id, BOB));
-    assert!(!is_authorized(&mut s, id, OUTSIDER));
-    assert_eq!(
-        s.get_events(registry()).last().unwrap().topics()[0],
-        IPolicyRegistry::AllowlistUpdated::SIGNATURE_HASH
-    );
-    assert_root("create_with_accounts", s, ROOT_CREATE_WITH_ACCOUNTS);
-}
-
-#[test]
-fn golden_create_with_accounts_reverts_batch_too_large() {
-    let mut s = fresh();
-    let (rev, bytes) = call_policy(
-        &mut s,
-        ADMIN,
-        IPolicyRegistry::createPolicyWithAccountsCall {
-            admin: ADMIN,
-            policyType: PolicyType::ALLOWLIST,
-            accounts: vec![ALICE; 65],
-        }
-        .abi_encode(),
-    );
-    assert!(rev);
-    assert_eq!(
-        bytes,
-        Bytes::from(
-            IPolicyRegistry::BatchSizeTooLarge { maxBatchSize: U256::from(64) }.abi_encode()
-        )
-    );
-}
-
-#[test]
-fn golden_create_with_accounts_blocklist() {
-    let mut s = fresh();
-    let (rev, bytes) = call_policy(
-        &mut s,
-        ADMIN,
-        IPolicyRegistry::createPolicyWithAccountsCall {
-            admin: ADMIN,
-            policyType: PolicyType::BLOCKLIST,
-            accounts: vec![ALICE],
-        }
-        .abi_encode(),
-    );
-    assert!(!rev);
-    let id = IPolicyRegistry::createPolicyWithAccountsCall::abi_decode_returns(&bytes).unwrap();
-    assert_eq!(id, BLOCKLIST_ID);
-    // Blocked account rejected; everyone else authorized (empty-blocklist default).
-    assert!(!is_authorized(&mut s, id, ALICE));
-    assert!(is_authorized(&mut s, id, BOB));
-    assert_eq!(
-        s.get_events(registry()).last().unwrap().topics()[0],
-        IPolicyRegistry::BlocklistUpdated::SIGNATURE_HASH
-    );
-    assert_root("create_with_accounts_blocklist", s, ROOT_CREATE_WITH_ACCOUNTS_BLOCKLIST);
 }
 
 // ============================================================================
