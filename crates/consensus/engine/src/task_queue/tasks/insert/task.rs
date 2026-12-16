@@ -137,25 +137,6 @@ impl<EngineClient_: EngineClient> InsertTask<EngineClient_> {
         }
     }
 
-    /// Creates a new task to insert an unsafe payload and send insertion acknowledgement.
-    pub const fn unsafe_payload_with_result(
-        client: Arc<EngineClient_>,
-        rollup_config: Arc<RollupConfig>,
-        envelope: BaseExecutionPayloadEnvelope,
-        result_tx: mpsc::Sender<InsertTaskResult>,
-    ) -> Self {
-        Self {
-            client,
-            rollup_config,
-            envelope,
-            payload_safety: InsertPayloadSafety::Unsafe,
-            payload_policy: InsertPayloadPolicy::ExtendingOnly,
-            drop_invalid_payload: true,
-            result_tx: Some(result_tx),
-            local_self_built: false,
-        }
-    }
-
     /// Creates a new task to insert a locally self-built unsafe payload with acknowledgement.
     /// Attempts canonicalization via `FCU` first and falls back to `newPayload` + `FCU` if the
     /// block is not yet present in the EL's tree.
