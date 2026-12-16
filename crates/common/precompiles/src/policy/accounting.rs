@@ -49,6 +49,15 @@ pub trait PolicyAccounting {
     /// Reads the composite child-policy IDs stored for `policy_id` (empty if none).
     fn read_children(&self, policy_id: u64) -> Result<Vec<u64>>;
 
+    /// Reads up to 4 composite child-policy IDs into a stack array without heap allocation.
+    fn read_children_inline(&self, policy_id: u64) -> Result<([u64; 4], usize)> {
+        let vec = self.read_children(policy_id)?;
+        let mut buf = [0u64; 4];
+        let len = vec.len().min(4);
+        buf[..len].copy_from_slice(&vec[..len]);
+        Ok((buf, len))
+    }
+
     /// Replaces the composite child-policy set for `policy_id` in full.
     fn write_children(&mut self, policy_id: u64, child_policy_ids: &[u64]) -> Result<()>;
 }

@@ -82,21 +82,7 @@ impl StablecoinV2 {
         to: Address,
         amount: U256,
     ) -> Result<()> {
-        let from_balance = token.accounting().balance_of(from)?;
-        if from_balance < amount {
-            return Err(BasePrecompileError::revert(IB20::InsufficientBalance {
-                sender: from,
-                balance: from_balance,
-                needed: amount,
-            }));
-        }
-        let new_from_balance =
-            from_balance.checked_sub(amount).ok_or_else(BasePrecompileError::under_overflow)?;
-        token.accounting_mut().set_balance(from, new_from_balance)?;
-        let to_balance = token.accounting().balance_of(to)?;
-        let new_to_balance =
-            to_balance.checked_add(amount).ok_or_else(BasePrecompileError::under_overflow)?;
-        token.accounting_mut().set_balance(to, new_to_balance)?;
+        token.accounting_mut().move_balance(from, to, amount)?;
         token.accounting_mut().emit_event(IB20::Transfer { from, to, amount }.encode_log_data())
     }
 

@@ -503,7 +503,7 @@ fn gen_access_method(field: &AccessField, spec: &AccessSpec) -> syn::Result<Toke
     Ok(quote! {
         #[doc = #doc]
         pub fn #name(&self, #(#args),*) -> ::base_precompile_storage::Result<#value_ty> {
-            ::base_precompile_storage::Handler::read(#target)
+            ::base_precompile_storage::Handler::read(&#target)
         }
     })
 }
@@ -520,7 +520,7 @@ fn gen_mutate_method(field: &AccessField, spec: &AccessSpec) -> syn::Result<Toke
             #(#args,)*
             #value: #value_ty,
         ) -> ::base_precompile_storage::Result<()> {
-            ::base_precompile_storage::Handler::write(#target, #value)
+            ::base_precompile_storage::Handler::write(&mut #target, #value)
         }
     })
 }
@@ -551,22 +551,14 @@ fn method_args<'a>(
     keys.iter().zip(key_tys).map(|(key, ty)| quote! { #key: #ty })
 }
 
-fn access_target(field_name: &Ident, keys: &[Ident], mutator: bool) -> TokenStream {
+fn access_target(field_name: &Ident, keys: &[Ident], _mutator: bool) -> TokenStream {
     if keys.is_empty() {
-        return if mutator {
-            quote! { &mut self.#field_name }
-        } else {
-            quote! { &self.#field_name }
-        };
+        return quote! { self.#field_name };
     }
 
     let mut target = quote! { self.#field_name };
     for key in keys {
-        target = if mutator {
-            quote! { #target.at_mut(&#key) }
-        } else {
-            quote! { #target.at(&#key) }
-        };
+        target = quote! { #target.uncached_at(&#key) };
     }
     target
 }

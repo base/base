@@ -4,9 +4,9 @@ use alloc::string::String;
 
 use alloy_primitives::{Address, B256, FixedBytes, U256};
 use base_precompile_macros::Storable;
-use base_precompile_storage::{Mapping, Result, StorageOps, Word};
+use base_precompile_storage::{BasePrecompileError, Handler, Mapping, Result, StorageOps, Word};
 
-use crate::TransferPolicyIds;
+use crate::{IB20, TransferPolicyIds};
 
 /// Core B-20 storage rooted at the `base.b20` ERC-7201 namespace.
 #[derive(Debug, Clone, Storable)]
@@ -125,12 +125,38 @@ impl B20CoreStorageHandler<'_> {
             )?,
         })
     }
+
+    /// Debits `from` and credits `to` by `amount`, reusing each account's derived balance slot
+    /// across its read and write without touching `HandlerCache`.
+    ///
+    /// Preserves the exact SLOAD/SSTORE order (`from` read -> `from` write -> `to` read -> `to` write)
+    /// including for self-transfers (`from == to`).
+    #[inline]
+    pub fn move_balance(&self, from: Address, to: Address, amount: U256) -> Result<()> {
+        let mut from_slot = self.balances.uncached_at(&from);
+        let from_balance = from_slot.read()?;
+        if from_balance < amount {
+            return Err(BasePrecompileError::revert(IB20::InsufficientBalance {
+                sender: from,
+                balance: from_balance,
+                needed: amount,
+            }));
+        }
+        let new_from_balance =
+            from_balance.checked_sub(amount).ok_or_else(BasePrecompileError::under_overflow)?;
+        from_slot.write(new_from_balance)?;
+        let mut to_slot = if to == from { from_slot } else { self.balances.uncached_at(&to) };
+        let to_balance = to_slot.read()?;
+        let new_to_balance =
+            to_balance.checked_add(amount).ok_or_else(BasePrecompileError::under_overflow)?;
+        to_slot.write(new_to_balance)
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use alloy_primitives::{U256, uint};
-    use base_precompile_storage::StorableType;
+    use alloy_primitives::{U256, address, uint};
+    use base_precompile_storage::{HashMapStorageProvider, LayoutCtx, StorableType, StorageCtx};
 
     use super::__packing_b20_core_storage;
     use crate::B20CoreStorage;
@@ -174,5 +200,34 @@ mod tests {
         assert_eq!(__packing_b20_core_storage::SEIZE_RECEIVER_POLICY_ID_LOC.offset_bytes, 8);
         assert_eq!(__packing_b20_core_storage::SEIZE_RESERVED_LOC.offset_slots, 14);
         assert_eq!(__packing_b20_core_storage::SEIZE_RESERVED_LOC.offset_bytes, 16);
+    }
+
+    #[test]
+    fn move_balance_handles_transfer_self_transfer_and_insufficient_balance() {
+        let token = address!("0x1000000000000000000000000000000000000001");
+        let alice = address!("0xA000000000000000000000000000000000000001");
+        let bob = address!("0xB000000000000000000000000000000000000002");
+        let mut provider = HashMapStorageProvider::new(1);
+        StorageCtx::enter(&mut provider, |ctx| {
+            let mut core = <B20CoreStorage as StorableType>::handle(
+                <B20CoreStorage as StorableType>::STORAGE_NAMESPACE_ROOT,
+                LayoutCtx::FULL,
+                token,
+                ctx,
+            );
+            core.set_balance(alice, U256::from(100)).unwrap();
+            core.move_balance(alice, bob, U256::from(35)).unwrap();
+            assert_eq!(core.balance_of(alice).unwrap(), U256::from(65));
+            assert_eq!(core.balance_of(bob).unwrap(), U256::from(35));
+
+            // Self-transfer preserves balance.
+            core.move_balance(alice, alice, U256::from(20)).unwrap();
+            assert_eq!(core.balance_of(alice).unwrap(), U256::from(65));
+
+            // Insufficient balance reverts and leaves balances untouched.
+            assert!(core.move_balance(alice, bob, U256::from(66)).is_err());
+            assert_eq!(core.balance_of(alice).unwrap(), U256::from(65));
+            assert_eq!(core.balance_of(bob).unwrap(), U256::from(35));
+        });
     }
 }

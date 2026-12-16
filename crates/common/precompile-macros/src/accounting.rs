@@ -76,6 +76,15 @@ fn expand_token(input: DeriveInput) -> syn::Result<TokenStream> {
                 self.b20.set_balance(account, balance)
             }
 
+            fn move_balance(
+                &mut self,
+                from: ::alloy_primitives::Address,
+                to: ::alloy_primitives::Address,
+                amount: ::alloy_primitives::U256,
+            ) -> ::base_precompile_storage::Result<()> {
+                self.b20.move_balance(from, to, amount)
+            }
+
             fn allowance(
                 &self,
                 owner: ::alloy_primitives::Address,
@@ -375,9 +384,9 @@ fn expand_asset(input: DeriveInput) -> syn::Result<TokenStream> {
                 key: &str,
             ) -> ::base_precompile_storage::Result<::alloc::string::String> {
                 ::base_precompile_storage::Handler::read(
-                    self.asset
+                    &self.asset
                         .extra_metadata
-                        .at(&::alloc::string::String::from(key)),
+                        .uncached_at(&::alloc::string::String::from(key)),
                 )
             }
 
@@ -388,10 +397,12 @@ fn expand_asset(input: DeriveInput) -> syn::Result<TokenStream> {
             ) -> ::base_precompile_storage::Result<()> {
                 let key = ::alloc::string::String::from(key);
                 if value.is_empty() {
-                    ::base_precompile_storage::Handler::delete(self.asset.extra_metadata.at_mut(&key))
+                    ::base_precompile_storage::Handler::delete(
+                        &mut self.asset.extra_metadata.uncached_at(&key),
+                    )
                 } else {
                     ::base_precompile_storage::Handler::write(
-                        self.asset.extra_metadata.at_mut(&key),
+                        &mut self.asset.extra_metadata.uncached_at(&key),
                         value,
                     )
                 }
@@ -402,9 +413,9 @@ fn expand_asset(input: DeriveInput) -> syn::Result<TokenStream> {
                 id: &str,
             ) -> ::base_precompile_storage::Result<bool> {
                 ::base_precompile_storage::Handler::read(
-                    self.asset
+                    &self.asset
                         .used_announcement_ids
-                        .at(&::alloc::string::String::from(id)),
+                        .uncached_at(&::alloc::string::String::from(id)),
                 )
             }
 
@@ -413,9 +424,9 @@ fn expand_asset(input: DeriveInput) -> syn::Result<TokenStream> {
                 id: &str,
             ) -> ::base_precompile_storage::Result<()> {
                 ::base_precompile_storage::Handler::write(
-                    self.asset
+                    &mut self.asset
                         .used_announcement_ids
-                        .at_mut(&::alloc::string::String::from(id)),
+                        .uncached_at(&::alloc::string::String::from(id)),
                     true,
                 )
             }

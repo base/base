@@ -47,6 +47,15 @@ impl<'a, K, V: StorableType> MappingHandler<'a, K, V> {
         self.base_slot
     }
 
+    /// Returns an uncached handler for the given key on the stack without touching `HandlerCache`.
+    #[inline]
+    pub fn uncached_at(&self, key: &K) -> V::Handler<'a>
+    where
+        K: StorageKey,
+    {
+        V::handle(key.mapping_slot(self.base_slot), LayoutCtx::FULL, self.address, self.storage)
+    }
+
     /// Returns a handler for the given key (immutable access, cached).
     pub fn at(&self, key: &K) -> &V::Handler<'a>
     where
