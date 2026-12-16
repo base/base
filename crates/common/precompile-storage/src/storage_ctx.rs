@@ -329,18 +329,12 @@ pub struct CheckpointGuard<'a> {
 impl CheckpointGuard<'_> {
     /// Commits all state changes since the checkpoint.
     ///
-    /// Uses `borrow_mut` (panicking) intentionally: `commit` is an explicit
-    /// caller action, so a conflicting borrow here is a logic bug that should
-    /// surface loudly. Contrast with `drop` below, which uses `try_borrow_mut`
-    /// because `drop` may run during unwinding where a second panic would abort.
+    /// Panics if a newer checkpoint is still open.
     pub fn commit(mut self) {
         let checkpoint = self.checkpoint.take();
         if let Some(checkpoint) = checkpoint {
             self.storage.with_storage(|storage| {
-                #[cfg(any(test, feature = "test-utils"))]
-                storage.assert_latest_checkpoint(checkpoint);
-                #[cfg(not(any(test, feature = "test-utils")))]
-                let _ = checkpoint;
+                storage.assert_latest_checkpoint(&checkpoint);
                 storage.commit_latest_checkpoint();
             });
         }
@@ -350,12 +344,7 @@ impl CheckpointGuard<'_> {
 impl Drop for CheckpointGuard<'_> {
     fn drop(&mut self) {
         if let Some(cp) = self.checkpoint.take() {
-            match self.storage.storage.try_borrow_mut() {
-                Ok(mut guard) => guard.checkpoint_revert(cp),
-                Err(_) => tracing::warn!(
-                    "skipping checkpoint revert: RefCell already borrowed (likely during unwind)"
-                ),
-            }
+            self.storage.with_storage(|storage| storage.checkpoint_revert(cp));
         }
     }
 }
@@ -499,7 +488,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "out-of-order checkpoint commit (expected top of stack)")]
+    #[should_panic(expected = "stale or out-of-order checkpoint")]
     fn checkpoint_commit_rejects_non_lifo_order() {
         let mut storage = crate::hashmap::HashMapStorageProvider::new(1);
 

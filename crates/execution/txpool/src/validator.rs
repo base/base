@@ -23,8 +23,8 @@ use base_execution_base_tx::{
     TransactionAuthorizer, TxAuthError,
 };
 use base_precompile_storage::{
-    AccountInfo, BasePrecompileError, Bytecode, PrecompileStorageProvider, StorageCheckpoint,
-    StorageCtx, validate_loaded_code_presence,
+    AccountInfo, BasePrecompileError, Bytecode, CheckpointStack, PrecompileStorageProvider,
+    StorageCheckpoint, StorageCtx, validate_loaded_code_presence,
 };
 use parking_lot::RwLock;
 use reth_chainspec::{ChainSpecProvider, EthChainSpec};
@@ -104,6 +104,7 @@ const _: () = assert!(
 
 /// Read-only precompile storage adapter backed by a reth state provider.
 struct StateProviderPrecompileStorage<'a> {
+    checkpoints: CheckpointStack<()>,
     state: &'a dyn StateProvider,
     chain_id: u64,
     timestamp: u64,
@@ -111,7 +112,7 @@ struct StateProviderPrecompileStorage<'a> {
 
 impl<'a> StateProviderPrecompileStorage<'a> {
     fn new(state: &'a dyn StateProvider, chain_id: u64, timestamp: u64) -> Self {
-        Self { state, chain_id, timestamp }
+        Self { state, chain_id, timestamp, checkpoints: CheckpointStack::default() }
     }
 
     fn provider_error(error: impl core::fmt::Display) -> BasePrecompileError {
@@ -287,12 +288,20 @@ impl PrecompileStorageProvider for StateProviderPrecompileStorage<'_> {
     }
 
     fn checkpoint(&mut self) -> StorageCheckpoint {
-        StorageCheckpoint::new(0)
+        self.checkpoints.push(())
     }
 
-    fn commit_latest_checkpoint(&mut self) {}
+    fn commit_latest_checkpoint(&mut self) {
+        self.checkpoints.commit_latest();
+    }
 
-    fn checkpoint_revert(&mut self, _checkpoint: StorageCheckpoint) {}
+    fn assert_latest_checkpoint(&self, checkpoint: &StorageCheckpoint) {
+        self.checkpoints.assert_latest(checkpoint);
+    }
+
+    fn checkpoint_revert(&mut self, checkpoint: StorageCheckpoint) {
+        self.checkpoints.take(checkpoint);
+    }
 
     fn metered_keccak256(&mut self, data: &[u8]) -> Result<B256, BasePrecompileError> {
         Ok(alloy_primitives::keccak256(data))

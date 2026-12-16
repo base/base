@@ -363,10 +363,12 @@ impl PrecompileStorageProvider for EvmPrecompileStorageProvider<'_> {
         self.internals.checkpoint_commit();
     }
 
+    fn assert_latest_checkpoint(&self, checkpoint: &StorageCheckpoint) {
+        self.checkpoints.assert_latest(checkpoint);
+    }
+
     fn checkpoint_revert(&mut self, checkpoint: StorageCheckpoint) {
-        if let Some(checkpoint) = self.checkpoints.take(checkpoint) {
-            self.internals.checkpoint_revert(checkpoint);
-        }
+        self.internals.checkpoint_revert(self.checkpoints.take(checkpoint));
     }
 }
 
@@ -378,14 +380,18 @@ impl From<alloy_evm::EvmInternalsError> for BasePrecompileError {
 
 #[cfg(test)]
 mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
     use alloy_evm::{EvmInternals, eth::EthEvmContext, precompiles::PrecompileInput};
     use alloy_primitives::{Address, Bytes, U256};
     use revm::{
-        context_interface::cfg::GasParams, database::EmptyDB, primitives::hardfork::SpecId,
+        context_interface::{JournalTr, cfg::GasParams},
+        database::EmptyDB,
+        primitives::hardfork::SpecId,
     };
 
     use crate::{
-        BytesLikeHandler, Handler, StorageCtx,
+        BytesLikeHandler, Handler, JournalStorageProvider, StorageCtx,
         error::BasePrecompileError,
         hashmap::HashMapStorageProvider,
         neutral::Bytecode,
@@ -424,6 +430,65 @@ mod tests {
             gas_params,
             storage_features,
         )
+    }
+
+    fn check_nested_checkpoints(provider: &mut impl PrecompileStorageProvider) {
+        let addr = Address::repeat_byte(0x42);
+        let key = U256::from(7);
+        let outer = provider.checkpoint();
+        provider.tstore(addr, key, U256::ONE).unwrap();
+        let stale = provider.checkpoint();
+        provider.tstore(addr, key, U256::from(2)).unwrap();
+        provider.commit_latest_checkpoint();
+        assert_eq!(provider.tload_unmetered(addr, key).unwrap(), U256::from(2));
+
+        let inner = provider.checkpoint();
+        provider.tstore(addr, key, U256::from(3)).unwrap();
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| provider.assert_latest_checkpoint(&stale))).is_err()
+        );
+        assert!(catch_unwind(AssertUnwindSafe(|| provider.checkpoint_revert(stale))).is_err());
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| provider.assert_latest_checkpoint(&outer))).is_err()
+        );
+        assert_eq!(provider.tload_unmetered(addr, key).unwrap(), U256::from(3));
+        provider.checkpoint_revert(inner);
+        assert_eq!(provider.tload_unmetered(addr, key).unwrap(), U256::from(2));
+        provider.checkpoint_revert(outer);
+        assert_eq!(provider.tload_unmetered(addr, key).unwrap(), U256::ZERO);
+
+        let outer = provider.checkpoint();
+        let inner = provider.checkpoint();
+        assert!(catch_unwind(AssertUnwindSafe(|| provider.checkpoint_revert(outer))).is_err());
+        provider.checkpoint_revert(inner);
+        provider.commit_latest_checkpoint();
+        assert!(catch_unwind(AssertUnwindSafe(|| provider.commit_latest_checkpoint())).is_err());
+    }
+
+    #[test]
+    fn evm_checkpoints_preserve_parent_journal_depth() {
+        let mut ctx = EthEvmContext::new(EmptyDB::default(), SpecId::AMSTERDAM);
+        let parent = ctx.journaled_state.checkpoint();
+        check_nested_checkpoints(&mut make_evm_provider(
+            &mut ctx,
+            GasParams::default(),
+            100_000,
+            false,
+        ));
+        assert_eq!(ctx.journaled_state.depth(), 1);
+        ctx.journaled_state.checkpoint_revert(parent);
+    }
+
+    #[test]
+    fn journal_checkpoints_preserve_parent_journal_depth() {
+        let mut ctx = EthEvmContext::new(EmptyDB::default(), SpecId::AMSTERDAM);
+        let parent = ctx.journaled_state.checkpoint();
+        check_nested_checkpoints(&mut JournalStorageProvider::new(
+            EvmInternals::from_context(&mut ctx),
+            Address::ZERO,
+        ));
+        assert_eq!(ctx.journaled_state.depth(), 1);
+        ctx.journaled_state.checkpoint_revert(parent);
     }
 
     /// EIP-2200 stipend boundary: `remaining == call_stipend` (2300) must block.

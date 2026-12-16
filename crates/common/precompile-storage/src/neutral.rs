@@ -11,7 +11,7 @@
 //! engine's provider (`revm_compat` for revm) and are exact, field-for-field
 //! mirrors of the engine types.
 
-use alloc::{string::String, vec::Vec};
+use alloc::{string::String, sync::Arc, vec::Vec};
 use core::result;
 
 use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256, keccak256};
@@ -115,70 +115,58 @@ impl Bytecode {
     }
 }
 
-/// Handle to a provider checkpoint.
-///
-/// Checkpoints nest: they are committed or reverted most-recent first. A handle stays valid until
-/// its checkpoint, or an older one, is committed or reverted.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct StorageCheckpoint(usize);
-
-impl StorageCheckpoint {
-    /// Returns the handle for the checkpoint opened at nesting `depth` (zero for the outermost).
-    pub const fn new(depth: usize) -> Self {
-        Self(depth)
-    }
-
-    /// Returns the nesting depth of this checkpoint.
-    pub const fn depth(self) -> usize {
-        self.0
-    }
+/// Opaque handle valid only at the top of its originating provider's stack.
+#[derive(Debug)]
+pub struct StorageCheckpoint {
+    owner: Arc<()>,
+    id: u64,
 }
 
 /// Stack of engine journal checkpoints addressed by [`StorageCheckpoint`] handles.
 ///
 /// Lets engine-backed providers hand out neutral handles while keeping each engine's own
 /// checkpoint type internal.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct CheckpointStack<C> {
-    checkpoints: Vec<C>,
+    // Allocate an identity only for providers that actually open checkpoints.
+    owner: Option<Arc<()>>,
+    next_id: u64,
+    checkpoints: Vec<(u64, C)>,
 }
 
 impl<C> Default for CheckpointStack<C> {
     fn default() -> Self {
-        Self { checkpoints: Vec::new() }
+        Self { owner: None, next_id: 0, checkpoints: Vec::new() }
     }
 }
 
 impl<C> CheckpointStack<C> {
     /// Records an engine checkpoint and returns its handle.
     pub fn push(&mut self, checkpoint: C) -> StorageCheckpoint {
-        self.checkpoints.push(checkpoint);
-        StorageCheckpoint::new(self.checkpoints.len() - 1)
+        let id = self.next_id;
+        self.next_id = id.checked_add(1).expect("checkpoint ID exhausted");
+        self.checkpoints.push((id, checkpoint));
+        StorageCheckpoint { owner: self.owner.get_or_insert_default().clone(), id }
+    }
+
+    /// Panics if the handle is stale, foreign, or out of order.
+    pub fn assert_latest(&self, checkpoint: &StorageCheckpoint) {
+        assert!(
+            self.owner.as_ref().is_some_and(|owner| Arc::ptr_eq(owner, &checkpoint.owner))
+                && self.checkpoints.last().is_some_and(|(id, _)| *id == checkpoint.id),
+            "stale or out-of-order checkpoint"
+        );
     }
 
     /// Forgets the most recent checkpoint, keeping its changes.
     pub fn commit_latest(&mut self) {
-        self.checkpoints.pop();
+        self.checkpoints.pop().expect("no active checkpoint");
     }
 
-    /// Removes `checkpoint` and every newer checkpoint, returning the engine checkpoint to
-    /// revert to.
-    ///
-    /// Returns `None` for a stale handle, whose checkpoint or an older one was already released.
-    /// That is a caller bug: it panics in debug builds and logs an error in release builds,
-    /// because the engine journal is then left unrewound.
-    pub fn take(&mut self, checkpoint: StorageCheckpoint) -> Option<C> {
-        let open = self.checkpoints.len();
-        debug_assert!(checkpoint.depth() < open, "stale checkpoint handle");
-        if checkpoint.depth() >= open {
-            tracing::error!(
-                depth = checkpoint.depth(),
-                open,
-                "stale checkpoint handle, state not reverted"
-            );
-            return None;
-        }
-        self.checkpoints.drain(checkpoint.depth()..).next()
+    /// Removes exactly one checkpoint, validating the handle before changing the stack.
+    pub fn take(&mut self, checkpoint: StorageCheckpoint) -> C {
+        self.assert_latest(&checkpoint);
+        self.checkpoints.pop().expect("validated checkpoint").1
     }
 }
 
@@ -325,24 +313,20 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_stack_reverts_to_requested_depth() {
+    fn checkpoint_stack_reverts_in_reverse_order() {
         let mut stack = CheckpointStack::default();
         let outer = stack.push("outer");
         let inner = stack.push("inner");
-        assert_eq!(inner.depth(), 1);
-
-        assert_eq!(stack.take(outer), Some("outer"));
-        assert!(stack.checkpoints.is_empty());
+        assert_eq!(stack.take(inner), "inner");
+        assert_eq!(stack.take(outer), "outer");
     }
 
     #[test]
-    #[should_panic(expected = "stale checkpoint handle")]
-    fn checkpoint_stack_rejects_stale_handle() {
+    #[should_panic(expected = "stale or out-of-order checkpoint")]
+    fn checkpoint_stack_rejects_foreign_handle() {
         let mut stack = CheckpointStack::default();
-        let outer = stack.push("outer");
-        let inner = stack.push("inner");
-
-        stack.take(outer);
-        stack.take(inner);
+        let foreign = CheckpointStack::default().push(());
+        stack.push(());
+        stack.take(foreign);
     }
 }

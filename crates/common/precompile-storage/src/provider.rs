@@ -132,11 +132,9 @@ pub trait PrecompileStorageProvider {
     fn commit_latest_checkpoint(&mut self);
     /// Asserts that `checkpoint` is the most recently created active checkpoint.
     ///
-    /// Test providers use this hook to catch out-of-order guard commits before
-    /// [`Self::commit_latest_checkpoint`] resolves the wrong stack entry.
-    #[cfg(any(test, feature = "test-utils"))]
-    fn assert_latest_checkpoint(&self, _checkpoint: StorageCheckpoint) {}
-    /// Reverts all state changes back to the given checkpoint.
+    /// Guards validate before committing so an older guard cannot commit a newer entry.
+    fn assert_latest_checkpoint(&self, checkpoint: &StorageCheckpoint);
+    /// Reverts the top checkpoint. Panics on a stale, foreign, or out-of-order handle.
     fn checkpoint_revert(&mut self, checkpoint: StorageCheckpoint);
 
     /// Computes keccak256 and charges the appropriate gas.

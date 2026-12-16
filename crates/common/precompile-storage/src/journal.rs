@@ -252,10 +252,12 @@ impl PrecompileStorageProvider for JournalStorageProvider<'_> {
         self.internals.checkpoint_commit();
     }
 
+    fn assert_latest_checkpoint(&self, checkpoint: &StorageCheckpoint) {
+        self.checkpoints.assert_latest(checkpoint);
+    }
+
     fn checkpoint_revert(&mut self, checkpoint: StorageCheckpoint) {
-        if let Some(checkpoint) = self.checkpoints.take(checkpoint) {
-            self.internals.checkpoint_revert(checkpoint);
-        }
+        self.internals.checkpoint_revert(self.checkpoints.take(checkpoint));
     }
 
     fn metered_keccak256(&mut self, data: &[u8]) -> Result<B256> {

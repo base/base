@@ -4,7 +4,7 @@ use alloy_primitives::{Address, B256, LogData, U256};
 
 use crate::{
     error::BasePrecompileError,
-    neutral::{AccountInfo, Bytecode, StorageCheckpoint},
+    neutral::{AccountInfo, Bytecode, CheckpointStack, StorageCheckpoint},
     provider::{
         KECCAK256_GAS, KECCAK256_WORD_GAS, PrecompileStorageProvider, StorageFeatures,
         validate_loaded_code_presence,
@@ -32,7 +32,7 @@ pub struct HashMapStorageProvider {
     counter_sstore: u64,
     gas_deducted: u64,
     counter_keccak256: u64,
-    snapshots: Vec<Snapshot>,
+    snapshots: CheckpointStack<Snapshot>,
     state_gas_used: u64,
     gas_refunded: i64,
     storage_features: StorageFeatures,
@@ -65,7 +65,7 @@ impl HashMapStorageProvider {
             accounts: HashMap::new(),
             code: HashMap::new(),
             events: HashMap::new(),
-            snapshots: Vec::new(),
+            snapshots: CheckpointStack::default(),
             chain_id,
             #[allow(clippy::disallowed_methods)]
             timestamp: U256::from(
@@ -290,7 +290,6 @@ impl PrecompileStorageProvider for HashMapStorageProvider {
     }
 
     fn checkpoint(&mut self) -> StorageCheckpoint {
-        let idx = self.snapshots.len();
         self.snapshots.push(Snapshot {
             internals: self.internals.clone(),
             transient: self.transient.clone(),
@@ -299,39 +298,26 @@ impl PrecompileStorageProvider for HashMapStorageProvider {
             events: self.events.clone(),
             gas_refunded: self.gas_refunded,
             state_gas_used: self.state_gas_used,
-        });
-        StorageCheckpoint::new(idx)
+        })
     }
 
     fn commit_latest_checkpoint(&mut self) {
-        assert!(!self.snapshots.is_empty(), "checkpoint_commit called with no active checkpoint");
-        self.snapshots.pop();
+        self.snapshots.commit_latest();
     }
 
-    fn assert_latest_checkpoint(&self, checkpoint: StorageCheckpoint) {
-        assert!(!self.snapshots.is_empty(), "checkpoint_commit called with no active checkpoint");
-        assert_eq!(
-            checkpoint.depth(),
-            self.snapshots.len() - 1,
-            "out-of-order checkpoint commit (expected top of stack)"
-        );
+    fn assert_latest_checkpoint(&self, checkpoint: &StorageCheckpoint) {
+        self.snapshots.assert_latest(checkpoint);
     }
 
     fn checkpoint_revert(&mut self, checkpoint: StorageCheckpoint) {
-        assert_eq!(
-            checkpoint.depth(),
-            self.snapshots.len() - 1,
-            "out-of-order checkpoint revert (expected top of stack)"
-        );
-        if let Some(snapshot) = self.snapshots.drain(checkpoint.depth()..).next() {
-            self.internals = snapshot.internals;
-            self.transient = snapshot.transient;
-            self.accounts = snapshot.accounts;
-            self.code = snapshot.code;
-            self.events = snapshot.events;
-            self.gas_refunded = snapshot.gas_refunded;
-            self.state_gas_used = snapshot.state_gas_used;
-        }
+        let snapshot = self.snapshots.take(checkpoint);
+        self.internals = snapshot.internals;
+        self.transient = snapshot.transient;
+        self.accounts = snapshot.accounts;
+        self.code = snapshot.code;
+        self.events = snapshot.events;
+        self.gas_refunded = snapshot.gas_refunded;
+        self.state_gas_used = snapshot.state_gas_used;
     }
 }
 
@@ -660,13 +646,13 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "out-of-order checkpoint commit (expected top of stack)")]
+    #[should_panic(expected = "stale or out-of-order checkpoint")]
     fn assert_latest_checkpoint_rejects_out_of_order_checkpoint() {
         let mut p = HashMapStorageProvider::new(1);
         let outer = p.checkpoint();
         p.checkpoint();
 
-        p.assert_latest_checkpoint(outer);
+        p.assert_latest_checkpoint(&outer);
     }
 
     #[test]
