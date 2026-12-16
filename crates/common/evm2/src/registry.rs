@@ -3,7 +3,7 @@
 use alloy_primitives::U256;
 use base_common_consensus::{DEPOSIT_TX_TYPE_ID, TxDeposit};
 use evm2::{
-    Evm, SpecId, TxResult,
+    Evm, EvmFeatures, SpecId, TxResult,
     env::TxEnvExt,
     ethereum::{
         TxEnvelope, eip1559, eip2930, eip7702, execute_initial_frame, finalize_gas,
@@ -176,9 +176,14 @@ impl BaseEvmTypes {
     /// The nonce is bumped once here (mirroring the standard-transaction handlers; evm2 only
     /// bumps automatically for nested creates).
     pub fn prepare_deposit_sender(host: &mut Evm<'_, Self>, tx: &TxDeposit) -> HandlerResult<u64> {
+        // With balance checks disabled, revm lifts the depositor to at least `value`.
+        let balance_check = host.feature(EvmFeatures::BALANCE_CHECK);
         let mut account = host.state_mut().account(&tx.from)?;
         account.warm();
         account.add_balance(U256::from(tx.mint));
+        if !balance_check && account.balance() < tx.value {
+            account.set_balance(tx.value);
+        }
         let nonce = account.nonce();
         account.bump_nonce();
         Ok(nonce)

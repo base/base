@@ -62,9 +62,9 @@ impl BaseTxHandlerHooks {
     /// charged its whole balance instead of the transaction failing; this mirrors the revm
     /// reference, which rejects such a caller with `LackOfFundForMaxFee`.
     ///
-    /// A no-op for deposits (funded on L1 and exempt) and when fee charging or balance checks are
-    /// disabled (e.g. `eth_call` simulation), matching the conditions under which the sender
-    /// validation and `charge_upfront` themselves enforce balances.
+    /// With balance checks disabled (simulation) the caller only has to cover the L1 and operator
+    /// fees, as in revm. A no-op for deposits (funded on L1 and exempt) and when fee charging is
+    /// disabled.
     fn ensure_can_pay_fees(
         host: &mut Evm<'_, BaseEvmTypes>,
         envelope: &BaseTxEnvelope,
@@ -75,14 +75,18 @@ impl BaseTxHandlerHooks {
         let Some(tx) = envelope.as_standard() else {
             return Ok(());
         };
-        if !host.feature(EvmFeatures::FEE_CHARGE) || !host.feature(EvmFeatures::BALANCE_CHECK) {
+        if !host.feature(EvmFeatures::FEE_CHARGE) {
             return Ok(());
         }
-        let required = U256::from(tx.gas_limit())
-            .saturating_mul(U256::from(tx.max_fee_per_gas()))
-            .saturating_add(tx.value())
-            .saturating_add(l1_fee)
-            .saturating_add(operator_fee);
+        let fees = l1_fee.saturating_add(operator_fee);
+        let required = if host.feature(EvmFeatures::BALANCE_CHECK) {
+            U256::from(tx.gas_limit())
+                .saturating_mul(U256::from(tx.max_fee_per_gas()))
+                .saturating_add(tx.value())
+                .saturating_add(fees)
+        } else {
+            fees
+        };
         let balance = host.state_mut().account(&caller)?.balance();
         if balance < required {
             return Err(HandlerError::InsufficientFunds { fee: required, balance });
@@ -124,7 +128,17 @@ impl TxHandlerHooks<BaseEvmTypes> for BaseTxHandlerHooks {
             host,
             caller,
             upfront_fee.saturating_add(l1_fee).saturating_add(operator_fee),
-        )
+        )?;
+        // With balance checks disabled, revm keeps the caller able to send `value` after the
+        // charge (it is not consensus critical; simulation relies on it).
+        if !host.feature(EvmFeatures::BALANCE_CHECK) {
+            let value = envelope.as_standard().map_or(U256::ZERO, |tx| tx.value());
+            let mut account = host.state_mut().account(&caller)?;
+            if account.balance() < value {
+                account.set_balance(value);
+            }
+        }
+        Ok(())
     }
 
     fn settle_transaction(
