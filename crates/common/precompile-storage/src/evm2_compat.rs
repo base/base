@@ -81,6 +81,14 @@ mod tests {
     use super::*;
     use crate::PrecompileOutput;
 
+    /// The `BaseEvmTypes` extension is `()`, so the evm2 provider tests need it to report an
+    /// origin.
+    impl Evm2TxOrigin for () {
+        fn tx_origin(&self) -> Address {
+            Address::ZERO
+        }
+    }
+
     #[test]
     fn bytecode_round_trip_preserves_code_and_hash() {
         let delegate = address!("0x00000000000000000000000000000000000000dd");
@@ -111,6 +119,20 @@ mod tests {
         assert_eq!(result.bytes(), b"ok");
         assert_eq!(gas.spent(), 400);
         assert_eq!(gas.refunded(), 50);
+    }
+
+    #[test]
+    fn success_carries_state_gas_and_reservoir() {
+        let mut gas = GasTracker::new(1_000);
+        let mut output = PrecompileOutput::new(400, Bytes::new(), 70);
+        output.state_gas_used = 30;
+        output.state_gas_spilled = 20;
+
+        Ok(output).into_evm2(&mut gas).unwrap();
+
+        assert_eq!(gas.reservoir(), 70);
+        assert_eq!(gas.state_gas_spent(), 30);
+        assert_eq!(gas.state_gas_spilled(), 20);
     }
 
     #[test]

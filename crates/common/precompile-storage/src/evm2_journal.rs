@@ -183,10 +183,16 @@ impl<T: EvmTypes> PrecompileStorageProvider for Evm2JournalStorageProvider<'_, '
     }
 
     fn sstore(&mut self, address: Address, key: U256, value: U256) -> Result<()> {
-        // Writing only mutates storage; it deliberately does not touch nonce/balance/code. Code-less
+        // Writing only mutates storage; it deliberately does not change nonce/balance/code. Code-less
         // enshrined system accounts that hold persistent storage (e.g. the 2D `NonceManager`) are
-        // made EIP-161-non-empty out of band by the Everest transition's code stub.
+        // made EIP-161-non-empty out of band by the Everest transition's code stub. The write
+        // touches the account, as revm's sstore does; evm2's host sstore does not.
         self.load_account(address, false)?;
+        self.evm
+            .state_mut()
+            .account(&address)
+            .map_err(|error| Self::database_failure(&mut self.database_error, error))?
+            .touch();
         Host::<T>::sstore(self.evm, &address, &key, &value, false)
             .map(|_| ())
             .map_err(|error| Self::database_failure(&mut self.database_error, error))
@@ -274,17 +280,82 @@ impl<T: EvmTypes> PrecompileStorageProvider for Evm2JournalStorageProvider<'_, '
 
 #[cfg(test)]
 mod tests {
+    use alloy_consensus::transaction::Recovered;
+    use alloy_evm::{EvmInternals, eth::EthEvmContext};
     use alloy_primitives::Bytes;
     use evm2::{
-        BaseEvmTypes, Precompiles, SpecId, env::BlockEnv, evm::InMemoryDB, registry::TxRegistry,
+        BaseEvmTypes, Precompiles, SpecId,
+        env::BlockEnv,
+        ethereum::TxEnvelope,
+        evm::InMemoryDB,
+        registry::{TxRegistry, handler},
+    };
+    use revm::{
+        database::InMemoryDB as RevmDb, primitives::hardfork::SpecId as RevmSpecId,
+        state::AccountInfo as RevmAccountInfo,
     };
 
     use super::*;
+    use crate::JournalStorageProvider;
 
-    impl Evm2TxOrigin for () {
-        fn tx_origin(&self) -> Address {
-            Address::ZERO
-        }
+    /// An existing empty account (no nonce, balance or code) with one stored slot: the EIP-161
+    /// case where whether a write touches the account decides if it is cleared.
+    const ADDR: Address = Address::repeat_byte(0x42);
+    const SLOT: U256 = U256::from_limbs([1, 0, 0, 0]);
+
+    /// Runs `body` inside a transaction on an evm2 EVM holding `ADDR`, then reports whether the
+    /// finalized transaction touched `ADDR`.
+    fn evm2_touched(body: fn(&mut Evm<'_, BaseEvmTypes>)) -> bool {
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(&ADDR, evm2::AccountInfo::default());
+        db.insert_account_storage(&ADDR, &SLOT, &U256::from(5));
+        let registry = TxRegistry::new().with_handler(
+            0,
+            |tx: &TxEnvelope| Some(tx),
+            handler(
+                |_| Ok(()),
+                move |req, ()| {
+                    body(req.host);
+                    Ok(evm2::TxResult::<BaseEvmTypes>::default())
+                },
+            ),
+        );
+        let mut evm = Evm::<BaseEvmTypes>::new(
+            SpecId::OSAKA,
+            BlockEnv::<BaseEvmTypes>::default(),
+            registry,
+            db,
+            Precompiles::base(SpecId::OSAKA),
+        );
+        let tx = Recovered::new_unchecked(TxEnvelope::Legacy(Default::default()), Address::ZERO);
+        let executed = evm.transact(&tx).unwrap();
+        executed.changes().account_changes_for(&ADDR).is_some_and(|account| account.touched)
+    }
+
+    /// Runs `body` against the revm journal holding `ADDR` and reports whether it touched `ADDR`.
+    fn revm_touched(body: fn(EvmInternals<'_>)) -> bool {
+        let mut db = RevmDb::default();
+        db.insert_account_info(ADDR, RevmAccountInfo::default());
+        db.insert_account_storage(ADDR, SLOT, U256::from(5)).unwrap();
+        let mut ctx = EthEvmContext::new(db, RevmSpecId::OSAKA);
+        body(EvmInternals::from_context(&mut ctx));
+        ctx.journaled_state.inner.state.get(&ADDR).is_some_and(|account| account.is_touched())
+    }
+
+    #[test]
+    fn sstore_touches_the_account_like_revm() {
+        let revm = revm_touched(|internals| {
+            JournalStorageProvider::new(internals, Address::ZERO)
+                .sstore(ADDR, SLOT, U256::ZERO)
+                .unwrap();
+        });
+        let evm2 = evm2_touched(|evm| {
+            Evm2JournalStorageProvider::new(evm, Address::ZERO)
+                .sstore(ADDR, SLOT, U256::ZERO)
+                .unwrap();
+        });
+        assert!(revm);
+        assert_eq!(evm2, revm, "an sstore must touch its account, so EIP-161 clears it");
     }
 
     #[test]
@@ -296,11 +367,32 @@ mod tests {
             InMemoryDB::default(),
             Precompiles::base(SpecId::OSAKA),
         );
-        let address = Address::repeat_byte(0x42);
         Evm2JournalStorageProvider::new(&mut evm, Address::ZERO)
-            .set_code(address, Bytecode::new_legacy(Bytes::from_static(&[0x00])))
+            .set_code(ADDR, Bytecode::new_legacy(Bytes::from_static(&[0x00])))
             .unwrap();
-        let account = Host::<BaseEvmTypes>::load_account(&mut evm, &address, true, false).unwrap();
+        let account = Host::<BaseEvmTypes>::load_account(&mut evm, &ADDR, true, false).unwrap();
         assert!(!account.is_cold);
+    }
+
+    /// Nested checkpoints unwind in LIFO order: the inner revert drops only its own write, and
+    /// the outer commit keeps the rest.
+    #[test]
+    fn nested_checkpoints_revert_in_lifo_order() {
+        let mut evm = Evm::<BaseEvmTypes>::new(
+            SpecId::OSAKA,
+            BlockEnv::<BaseEvmTypes>::default(),
+            TxRegistry::new(),
+            InMemoryDB::default(),
+            Precompiles::base(SpecId::OSAKA),
+        );
+        let mut provider = Evm2JournalStorageProvider::new(&mut evm, Address::ZERO);
+        provider.checkpoint();
+        provider.sstore(ADDR, SLOT, U256::from(1)).unwrap();
+        provider.checkpoint();
+        provider.sstore(ADDR, SLOT, U256::from(2)).unwrap();
+        provider.checkpoint_revert();
+        assert_eq!(provider.sload(ADDR, SLOT).unwrap(), U256::from(1));
+        provider.checkpoint_commit();
+        assert_eq!(provider.sload(ADDR, SLOT).unwrap(), U256::from(1));
     }
 }

@@ -240,6 +240,9 @@ where
         }
         self.atomically(|this| {
             this.load_account(address, false)?;
+            // revm's sstore touches the account (EIP-161); evm2's host sstore does not. Inside
+            // `atomically`, an out-of-gas revert also undoes the touch.
+            this.evm.state_mut().account(&address).map_err(Self::host_failure)?.touch();
             let store = Host::<T>::sstore(this.evm, &address, &key, &value, false)
                 .map_err(Self::host_failure)?;
 
@@ -342,5 +345,121 @@ where
         let checkpoint = self.checkpoints.pop();
         let features = self.evm.version().features;
         self.evm.state_mut().rollback(checkpoint, features);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_consensus::transaction::Recovered;
+    use alloy_evm::{EvmInternals, eth::EthEvmContext, precompiles::PrecompileInput};
+    use evm2::{
+        BaseEvmTypes, Precompiles, SpecId, Version,
+        env::BlockEnv,
+        ethereum::TxEnvelope,
+        evm::InMemoryDB,
+        registry::{TxRegistry, handler},
+    };
+    use revm::{
+        context_interface::cfg::GasParams as RevmGasParams, database::InMemoryDB as RevmDb,
+        primitives::hardfork::SpecId as RevmSpecId, state::AccountInfo as RevmAccountInfo,
+    };
+
+    use super::*;
+    use crate::EvmPrecompileStorageProvider;
+
+    /// An existing empty account (no nonce, balance or code) with one stored slot: the EIP-161
+    /// case where whether a write touches the account decides if it is cleared.
+    const ADDR: Address = Address::repeat_byte(0x42);
+    const SLOT: U256 = U256::from_limbs([1, 0, 0, 0]);
+    const GAS: u64 = 100_000;
+
+    fn evm2_db() -> InMemoryDB {
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(&ADDR, evm2::AccountInfo::default());
+        db.insert_account_storage(&ADDR, &SLOT, &U256::from(5));
+        db
+    }
+
+    fn evm2(
+        db: InMemoryDB,
+        registry: TxRegistry<BaseEvmTypes, evm2::TxResult<BaseEvmTypes>>,
+    ) -> Evm<'static, BaseEvmTypes> {
+        Evm::new(
+            SpecId::OSAKA,
+            BlockEnv::<BaseEvmTypes>::default(),
+            registry,
+            db,
+            Precompiles::base(SpecId::OSAKA),
+        )
+    }
+
+    fn provider<'e, 'db>(
+        evm: &'e mut Evm<'db, BaseEvmTypes>,
+        gas_limit: u64,
+    ) -> Evm2PrecompileStorageProvider<'e, 'db, BaseEvmTypes> {
+        let message = Message::<BaseEvmTypes> { gas_limit, ..Default::default() };
+        Evm2PrecompileStorageProvider::new(
+            evm,
+            &message,
+            Version::base(SpecId::OSAKA).gas_params,
+            StorageFeatures::Legacy,
+        )
+    }
+
+    #[test]
+    fn sstore_touches_the_account_like_revm() {
+        let mut db = RevmDb::default();
+        db.insert_account_info(ADDR, RevmAccountInfo::default());
+        db.insert_account_storage(ADDR, SLOT, U256::from(5)).unwrap();
+        let mut ctx = EthEvmContext::new(db, RevmSpecId::OSAKA);
+        let input = PrecompileInput {
+            data: &[],
+            gas: GAS,
+            reservoir: 0,
+            caller: Address::ZERO,
+            value: U256::ZERO,
+            target_address: Address::ZERO,
+            is_static: false,
+            bytecode_address: Address::ZERO,
+            internals: EvmInternals::from_context(&mut ctx),
+        };
+        EvmPrecompileStorageProvider::new(input, RevmGasParams::new_spec(RevmSpecId::OSAKA))
+            .sstore(ADDR, SLOT, U256::ZERO)
+            .unwrap();
+        let revm = ctx.journaled_state.inner.state[&ADDR].is_touched();
+
+        let registry = TxRegistry::new().with_handler(
+            0,
+            |tx: &TxEnvelope| Some(tx),
+            handler(
+                |_| Ok(()),
+                |req, ()| {
+                    provider(req.host, GAS).sstore(ADDR, SLOT, U256::ZERO).unwrap();
+                    Ok(evm2::TxResult::<BaseEvmTypes>::default())
+                },
+            ),
+        );
+        let mut evm = evm2(evm2_db(), registry);
+        let tx = Recovered::new_unchecked(TxEnvelope::Legacy(Default::default()), Address::ZERO);
+        let executed = evm.transact(&tx).unwrap();
+        let evm2 = executed.changes().account_changes_for(&ADDR).is_some_and(|a| a.touched);
+
+        assert!(revm);
+        assert_eq!(evm2, revm, "an sstore must touch its account, so EIP-161 clears it");
+    }
+
+    /// An sstore that runs out of gas rolls back its write and the account and slot warming.
+    #[test]
+    fn out_of_gas_sstore_rolls_back_write_and_warmth() {
+        let mut evm = evm2(evm2_db(), TxRegistry::new());
+        // Past the 2,300 stipend sentry, but short of a cold slot write.
+        let result = provider(&mut evm, 3_000).sstore(ADDR, SLOT, U256::from(9));
+        assert!(matches!(result, Err(BasePrecompileError::OutOfGas)), "{result:?}");
+
+        let account = Host::<BaseEvmTypes>::load_account(&mut evm, &ADDR, false, false).unwrap();
+        assert!(account.is_cold, "the account warm must roll back");
+        let slot = Host::<BaseEvmTypes>::sload(&mut evm, &ADDR, &SLOT, false).unwrap();
+        assert!(slot.is_cold, "the slot warm must roll back");
+        assert_eq!(slot.value, U256::from(5), "the write must roll back");
     }
 }
