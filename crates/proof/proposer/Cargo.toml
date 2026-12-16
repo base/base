@@ -83,6 +83,8 @@ tokio = { workspace = true, features = ["test-util"] }
 metrics-util = { workspace = true, features = ["debugging"] }
 base-common-genesis = { workspace = true, features = ["serde"] }
 base-proof-primitives = { workspace = true, features = ["test-utils"] }
+base-proof-contracts = { workspace = true, features = ["test-utils"] }
+base-proof-submission = { workspace = true, features = ["test-utils"] }
 
 [features]
 metrics = [ "base-metrics/metrics", "base-tx-manager/metrics", "dep:metrics" ]

@@ -822,7 +822,7 @@ mod tests {
                 anchor_root: test_anchor_root(0),
                 anchor_game: Address::ZERO,
             });
-        let verifier = Arc::new(MockAggregateVerifier::default());
+        let verifier = Arc::new(MockAggregateVerifier::default().client());
         let intervals = test_fixed_interval_resolver(BLOCK_INTERVAL, BLOCK_INTERVAL);
         let proof_dispatcher = ProofDispatcher::new(
             Arc::clone(&proof_requester),

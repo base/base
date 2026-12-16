@@ -94,6 +94,8 @@ test-utils = [
 	"alloy-consensus",
 	"alloy-rpc-types-eth",
 	"async-trait",
+	"base-proof-contracts/test-utils",
+	"base-proof-primitives/test-utils",
 	"base-proof-submission/test-utils",
 	"base-protocol/test-utils",
 	"base-runtime/test-utils",

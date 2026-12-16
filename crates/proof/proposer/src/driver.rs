@@ -237,7 +237,7 @@ mod tests {
         let proof_requester: Arc<dyn base_prover_service_client::ProofRequesterProvider> =
             Arc::new(MockProofRequester::default());
         let verifier: Arc<dyn base_proof_contracts::AggregateVerifierClient> =
-            Arc::new(MockAggregateVerifier::default());
+            Arc::new(MockAggregateVerifier::default().client());
         let output_proposer: Arc<dyn crate::OutputProposer> =
             Arc::new(MockOutputProposer::default());
         let config = DriverConfig {

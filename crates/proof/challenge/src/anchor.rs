@@ -335,7 +335,6 @@ mod tests {
     use crate::test_utils::{
         MockAggregateVerifier, MockAnchorStateRegistry, MockDisputeGameFactory, MockGameState,
         MockL2Provider, MockTxManager, addr, build_test_header_and_account, mock_state,
-        receipt_with_status,
     };
 
     const ASR_ADDRESS: Address = Address::new([0xAA; 20]);
@@ -375,7 +374,7 @@ mod tests {
     }
 
     fn tx_success(tx_hash: B256) -> base_tx_manager::SendResponse {
-        Ok(receipt_with_status(true, tx_hash))
+        Ok(MockTxManager::receipt_with_status(true, tx_hash))
     }
 
     fn submitter(

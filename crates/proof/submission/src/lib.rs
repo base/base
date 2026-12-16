@@ -20,5 +20,5 @@ pub use snark_receipt::{SnarkReceiptDecodeError, SnarkReceiptEncoder};
 mod submitter;
 pub use submitter::AggregateProofSubmitter;
 
-#[cfg(any(all(test, feature = "snark-receipt"), feature = "test-utils"))]
+#[cfg(any(test, feature = "test-utils"))]
 pub mod test_utils;

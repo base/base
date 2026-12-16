@@ -456,7 +456,7 @@ mod tests {
                 max_safe_block: None,
             }),
             Arc::new(factory),
-            Arc::new(verifier),
+            Arc::new(verifier.client()),
             test_fixed_interval_resolver(TEST_BLOCK_INTERVAL, TEST_BLOCK_INTERVAL),
             &DriverConfig { game_type: TEST_GAME_TYPE, ..Default::default() },
         )
@@ -535,7 +535,7 @@ mod tests {
                 max_safe_block: None,
             }),
             Arc::new(MockDisputeGameFactory::with_uuid_game_responses([game_address])),
-            Arc::new(MockAggregateVerifier::default()),
+            Arc::new(MockAggregateVerifier::default().client()),
             test_fixed_interval_resolver(TEST_BLOCK_INTERVAL, 25),
             &DriverConfig {
                 game_type: TEST_GAME_TYPE,
@@ -806,7 +806,7 @@ mod tests {
                 max_safe_block: None,
             }),
             Arc::clone(&factory) as Arc<dyn DisputeGameFactoryClient>,
-            Arc::new(MockAggregateVerifier::default()),
+            Arc::new(MockAggregateVerifier::default().client()),
             test_fixed_interval_resolver(TEST_BLOCK_INTERVAL, TEST_BLOCK_INTERVAL),
             &DriverConfig { game_type: TEST_GAME_TYPE, ..Default::default() },
         );
@@ -842,7 +842,7 @@ mod tests {
                 max_safe_block: None,
             }),
             Arc::clone(&factory) as Arc<dyn DisputeGameFactoryClient>,
-            Arc::new(MockAggregateVerifier::default()),
+            Arc::new(MockAggregateVerifier::default().client()),
             test_fixed_interval_resolver(TEST_BLOCK_INTERVAL, TEST_BLOCK_INTERVAL),
             &DriverConfig { game_type: TEST_GAME_TYPE, ..Default::default() },
         );
@@ -879,7 +879,7 @@ mod tests {
                             max_safe_block: None,
                         }),
                         Arc::new(MockDisputeGameFactory::with_uuid_game_responses([existing])),
-                        Arc::new(MockAggregateVerifier::default()),
+                        Arc::new(MockAggregateVerifier::default().client()),
                         test_fixed_interval_resolver(TEST_BLOCK_INTERVAL, TEST_BLOCK_INTERVAL),
                         &DriverConfig { game_type: TEST_GAME_TYPE, ..Default::default() },
                     );

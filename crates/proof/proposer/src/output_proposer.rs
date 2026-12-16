@@ -203,76 +203,24 @@ impl<T: TxManager + 'static> OutputProposer for ProposalSubmitter<T> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
-    use alloy_consensus::{Eip658Value, Receipt, ReceiptEnvelope, ReceiptWithBloom};
-    use alloy_primitives::{Address, Bloom, U256};
-    use alloy_rpc_types_eth::TransactionReceipt;
-    use base_tx_manager::{SendHandle, SendResponse, TxManagerError};
+    use alloy_primitives::{Address, U256};
+    use base_proof_submission::test_utils::MockTxManager;
+    use base_tx_manager::{SendResponse, TxManagerError};
 
     use super::*;
     use crate::test_utils::{MockDisputeGameFactory, test_proposal};
 
-    fn receipt_with_status(success: bool) -> TransactionReceipt {
-        let inner = ReceiptEnvelope::Legacy(ReceiptWithBloom {
-            receipt: Receipt {
-                status: Eip658Value::Eip658(success),
-                cumulative_gas_used: 21_000,
-                logs: vec![],
-            },
-            logs_bloom: Bloom::ZERO,
-        });
-        TransactionReceipt {
-            inner,
-            transaction_hash: B256::ZERO,
-            transaction_index: Some(0),
-            block_hash: Some(B256::ZERO),
-            block_number: Some(1),
-            gas_used: 21_000,
-            effective_gas_price: 1_000_000_000,
-            blob_gas_used: None,
-            blob_gas_price: None,
-            from: Address::ZERO,
-            to: Some(Address::ZERO),
-            contract_address: None,
-        }
-    }
-
     fn test_submitter(response: SendResponse) -> ProposalSubmitter<MockTxManager> {
         let factory = Arc::new(MockDisputeGameFactory::default());
         *factory.init_bond.lock().unwrap() = U256::from(100_u64);
-        ProposalSubmitter::new(
-            MockTxManager { response, sent: Arc::new(Mutex::new(Vec::new())) },
-            factory,
-            Address::repeat_byte(0x01),
-            1,
-        )
-    }
-
-    #[derive(Debug)]
-    struct MockTxManager {
-        response: SendResponse,
-        sent: Arc<Mutex<Vec<TxCandidate>>>,
-    }
-
-    impl TxManager for MockTxManager {
-        async fn send(&self, candidate: TxCandidate) -> SendResponse {
-            self.sent.lock().unwrap().push(candidate);
-            self.response.clone()
-        }
-
-        async fn send_async(&self, _candidate: TxCandidate) -> SendHandle {
-            unimplemented!("not needed for these tests")
-        }
-
-        fn sender_address(&self) -> Address {
-            Address::ZERO
-        }
+        ProposalSubmitter::new(MockTxManager::new(response), factory, Address::repeat_byte(0x01), 1)
     }
 
     #[tokio::test]
     async fn propose_output_reverted() {
-        let submitter = test_submitter(Ok(receipt_with_status(false)));
+        let submitter = test_submitter(Ok(MockTxManager::receipt_with_status(false, B256::ZERO)));
         let err =
             submitter.propose_output(&test_proposal(200), Address::ZERO, &[]).await.unwrap_err();
         assert!(matches!(err, ProposerError::Submission(ProofSubmissionError::TxReverted(_))));
@@ -280,9 +228,9 @@ mod tests {
 
     #[tokio::test]
     async fn propose_output_asks_for_a_gas_estimate_margin() {
-        let submitter = test_submitter(Ok(receipt_with_status(true)));
+        let submitter = test_submitter(Ok(MockTxManager::receipt_with_status(true, B256::ZERO)));
         submitter.propose_output(&test_proposal(200), Address::ZERO, &[]).await.unwrap();
-        let sent = submitter.tx_manager.sent.lock().unwrap();
+        let sent = submitter.tx_manager.recorded_calls();
         assert_eq!(sent[0].gas_estimate_margin_percent, 20);
     }
 
@@ -306,9 +254,14 @@ mod tests {
     async fn propose_output_reads_init_bond_dynamically() {
         let factory = Arc::new(MockDisputeGameFactory::default());
         *factory.init_bond.lock().unwrap() = U256::from(100_u64);
-        let sent = Arc::new(Mutex::new(Vec::new()));
         let submitter = ProposalSubmitter::new(
-            MockTxManager { response: Ok(receipt_with_status(true)), sent: Arc::clone(&sent) },
+            MockTxManager::with_responses(vec![
+                Ok(MockTxManager::receipt_with_status(
+                    true,
+                    B256::ZERO
+                ));
+                2
+            ]),
             Arc::clone(&factory) as Arc<dyn DisputeGameFactoryClient>,
             Address::repeat_byte(0x01),
             1,
@@ -328,7 +281,8 @@ mod tests {
             .expect("second proposal should succeed");
         assert_eq!(second, ProposalOutcome::Submitted);
 
-        let sent_values: Vec<_> = sent.lock().unwrap().iter().map(|c| c.value).collect();
+        let sent_values: Vec<_> =
+            submitter.tx_manager.recorded_calls().iter().map(|c| c.value).collect();
         assert_eq!(sent_values, vec![U256::from(100_u64), U256::from(250_u64)]);
     }
 
@@ -336,9 +290,8 @@ mod tests {
     async fn propose_output_maps_init_bond_lookup_error_without_sending_tx() {
         let factory =
             Arc::new(MockDisputeGameFactory { init_bond_should_fail: true, ..Default::default() });
-        let sent = Arc::new(Mutex::new(Vec::new()));
         let submitter = ProposalSubmitter::new(
-            MockTxManager { response: Ok(receipt_with_status(true)), sent: Arc::clone(&sent) },
+            MockTxManager::with_responses(vec![]),
             factory,
             Address::repeat_byte(0x01),
             1,
@@ -351,6 +304,6 @@ mod tests {
             matches!(err, ProposerError::Contract(ref msg) if msg.contains("initBonds lookup failed")),
             "expected Contract initBonds lookup error, got {err:?}",
         );
-        assert!(sent.lock().unwrap().is_empty());
+        assert!(submitter.tx_manager.recorded_calls().is_empty());
     }
 }

@@ -15,9 +15,8 @@ use async_trait::async_trait;
 use base_common_genesis::RollupConfig;
 use base_optimism_rpc::{L1BlockId, L1BlockRef, L2BlockRef, OutputAtBlock, SyncStatus};
 use base_proof_contracts::{
-    AggregateVerifierClient, AnchorPreflight, AnchorRoot, AnchorSnapshot,
-    AnchorStateRegistryClient, ContractError, DisputeGameFactoryClient, GameAtIndex, GameInfo,
-    GameStatus,
+    AnchorRoot, AnchorSnapshot, AnchorStateRegistryClient, ContractError, DisputeGameFactoryClient,
+    GameAtIndex, MockAggregateVerifierClient,
 };
 use base_proof_primitives::{ProofRequest, Proposal};
 use base_proof_rpc::{
@@ -303,7 +302,7 @@ impl Default for MockAggregateVerifier {
 /// Builds an [`IntervalResolver`] backed by `verifier` and a default factory.
 pub fn test_interval_resolver(verifier: MockAggregateVerifier) -> Arc<IntervalResolver> {
     Arc::new(IntervalResolver::new(
-        Arc::new(verifier),
+        Arc::new(verifier.client()),
         Arc::new(MockDisputeGameFactory::default()),
         0,
     ))
@@ -323,95 +322,19 @@ pub fn test_fixed_interval_resolver(
     })
 }
 
-#[async_trait]
-impl AggregateVerifierClient for MockAggregateVerifier {
-    async fn game_info(&self, _: Address) -> Result<GameInfo, ContractError> {
-        unimplemented!("unused in proposer tests")
-    }
-    async fn game_type(&self, _: Address) -> Result<u32, ContractError> {
-        unimplemented!("unused in proposer tests")
-    }
-    async fn status(&self, _: Address) -> Result<GameStatus, ContractError> {
-        unimplemented!("unused in proposer tests")
-    }
-    async fn zk_prover(&self, _: Address) -> Result<Address, ContractError> {
-        unimplemented!("unused in proposer tests")
-    }
-    async fn tee_prover(&self, _: Address) -> Result<Address, ContractError> {
-        unimplemented!("unused in proposer tests")
-    }
-    async fn starting_block_number(&self, _: Address) -> Result<u64, ContractError> {
-        unimplemented!("unused in proposer tests")
-    }
-    async fn l1_head(&self, _: Address) -> Result<B256, ContractError> {
-        Ok(self.l1_head)
-    }
-    async fn read_block_interval(&self, _: Address) -> Result<u64, ContractError> {
-        unimplemented!("unused in proposer tests")
-    }
-    async fn read_intermediate_block_interval(&self, _: Address) -> Result<u64, ContractError> {
-        unimplemented!("unused in proposer tests")
-    }
-    async fn read_intervals_for_starting_block(
-        &self,
-        _: Address,
-        starting_block: u64,
-    ) -> Result<(u64, u64), ContractError> {
-        if starting_block < self.fast_activation_block {
-            Ok((self.block_interval, self.intermediate_block_interval))
-        } else {
-            Ok((self.fast_block_interval, self.fast_intermediate_block_interval))
-        }
-    }
-    async fn intermediate_output_roots(&self, _: Address) -> Result<Vec<B256>, ContractError> {
-        unimplemented!("unused in proposer tests")
-    }
-    async fn intermediate_output_root(&self, _: Address, _: u64) -> Result<B256, ContractError> {
-        unimplemented!("unused in proposer tests")
-    }
-    async fn countered_index(&self, _: Address) -> Result<u64, ContractError> {
-        unimplemented!("unused in proposer tests")
-    }
-    async fn game_over(&self, _: Address) -> Result<bool, ContractError> {
-        unimplemented!("unused in proposer tests")
-    }
-    async fn resolved_at(&self, _: Address) -> Result<u64, ContractError> {
-        unimplemented!("unused in proposer tests")
-    }
-    async fn bond_recipient(&self, _: Address) -> Result<Address, ContractError> {
-        unimplemented!("unused in proposer tests")
-    }
-    async fn bond_unlocked(&self, _: Address) -> Result<bool, ContractError> {
-        unimplemented!("unused in proposer tests")
-    }
-    async fn bond_claimed(&self, _: Address) -> Result<bool, ContractError> {
-        unimplemented!("unused in proposer tests")
-    }
-    async fn expected_resolution(&self, _: Address) -> Result<u64, ContractError> {
-        unimplemented!("unused in proposer tests")
-    }
-    async fn proof_count(&self, _: Address) -> Result<u8, ContractError> {
-        unimplemented!("unused in proposer tests")
-    }
-    async fn created_at(&self, _: Address) -> Result<u64, ContractError> {
-        unimplemented!("unused in proposer tests")
-    }
-    async fn delayed_weth(&self, _: Address) -> Result<Address, ContractError> {
-        unimplemented!("unused in proposer tests")
-    }
-    async fn anchor_state_registry(&self, _: Address) -> Result<Address, ContractError> {
-        unimplemented!("unused in proposer tests")
-    }
-    async fn is_game_finalized(&self, _: Address, _: Address) -> Result<bool, ContractError> {
-        unimplemented!("unused in proposer tests")
-    }
-
-    async fn anchor_preflight(
-        &self,
-        _: Address,
-        _: Address,
-    ) -> Result<AnchorPreflight, ContractError> {
-        unimplemented!("unused in proposer tests")
+impl MockAggregateVerifier {
+    /// Set only the calls used by the proposer; any other contract read fails the test.
+    pub fn client(self) -> MockAggregateVerifierClient {
+        let mut client = MockAggregateVerifierClient::new();
+        client.expect_l1_head().returning(move |_| Ok(self.l1_head));
+        client.expect_read_intervals_for_starting_block().returning(move |_, starting_block| {
+            if starting_block < self.fast_activation_block {
+                Ok((self.block_interval, self.intermediate_block_interval))
+            } else {
+                Ok((self.fast_block_interval, self.fast_intermediate_block_interval))
+            }
+        });
+        client
     }
 }
 

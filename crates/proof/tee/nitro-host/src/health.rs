@@ -109,8 +109,7 @@ mod tests {
         let result = HealthzApiServer::healthz(&rpc).await;
         assert!(result.is_ok());
 
-        registry.valid.store(false, Ordering::Relaxed);
-        registry.should_fail.store(true, Ordering::Relaxed);
+        registry.validity.lock().unwrap().reset(Err("mock RPC failure"));
 
         let result = HealthzApiServer::healthz(&rpc).await;
         assert!(result.is_ok());
@@ -119,7 +118,7 @@ mod tests {
     #[tokio::test]
     async fn healthz_errors_on_rpc_failure_before_latch() {
         let registry = MockRegistry::new(false);
-        registry.should_fail.store(true, Ordering::Relaxed);
+        registry.validity.lock().unwrap().reset(Err("mock RPC failure"));
         let (_checker, rpc) = test_healthz_with_mock(registry);
         let result = HealthzApiServer::healthz(&rpc).await;
         assert!(result.is_err());
