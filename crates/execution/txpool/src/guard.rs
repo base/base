@@ -195,6 +195,31 @@ impl MempoolGuard {
         self.records.keys().copied().collect()
     }
 
+    /// Returns the payer's tracked transactions when the payer's limits leave
+    /// no room for `admission`, and none while there is room. The pool checks
+    /// them against its stores, so a reservation whose transaction left
+    /// unobserved does not get `admission` rejected. A payer's transactions are
+    /// found through the balance watch each one places on its payer.
+    #[must_use]
+    pub fn payer_records_blocking(&self, admission: &Admission) -> Vec<TxHash> {
+        let count_full = self.payment_counts.get(&admission.payer) >= self.payment_limit(admission);
+        let balance_full = admission.payer_allowlisted
+            && self
+                .payer_books
+                .get(&admission.payer)
+                .is_some_and(|book| admission.max_cost > book.available());
+        if !count_full && !balance_full {
+            return Vec::new();
+        }
+        self.index
+            .watchers(&InvalidationKey::Balance(admission.payer))
+            .filter(|hash| {
+                self.records.get(*hash).is_some_and(|(record, _)| record.payer == admission.payer)
+            })
+            .copied()
+            .collect()
+    }
+
     /// Applies the payment admission checks and, on success, registers the
     /// transaction's watch set and charges the payer. A transaction already
     /// tracked is accepted idempotently.
@@ -799,6 +824,40 @@ mod tests {
 
         let changed = Admission { payer: addr(2), ..self_pay(1, sender, 10) };
         guard.insert_forced(changed);
+    }
+
+    #[test]
+    fn payer_records_blocking_lists_a_payers_records_only_once_its_limits_are_reached() {
+        let limits = GuardLimits { payment_limit: 2, ..GuardLimits::default() };
+        let mut guard = MempoolGuard::new(limits);
+        let (payer, other) = (addr(1), addr(2));
+        let paid_by = |h: u8, payer: Address| Admission {
+            watch_set: WatchSet::new().watch(InvalidationKey::Balance(payer)),
+            ..self_pay(h, payer, 10)
+        };
+        guard.try_admit(paid_by(1, payer)).unwrap();
+        guard.try_admit(paid_by(2, other)).unwrap();
+        assert!(guard.payer_records_blocking(&paid_by(3, payer)).is_empty(), "one slot is free");
+
+        guard.try_admit(paid_by(3, payer)).unwrap();
+        let mut blocking = guard.payer_records_blocking(&paid_by(4, payer));
+        blocking.sort_unstable();
+        assert_eq!(blocking, vec![hash(1), hash(3)]);
+        assert!(guard.payer_records_blocking(&paid_by(4, other)).is_empty());
+
+        // An allowlisted payer under its count limit is blocked by its balance.
+        let sponsor = addr(9);
+        let sponsored = |h: u8, cost: u64| Admission {
+            payer: sponsor,
+            payer_allowlisted: true,
+            payer_balance: U256::from(100u64),
+            max_cost: U256::from(cost),
+            watch_set: WatchSet::new().watch(InvalidationKey::Balance(sponsor)),
+            ..self_pay(h, addr(h), cost)
+        };
+        guard.try_admit(sponsored(5, 60)).unwrap();
+        assert!(guard.payer_records_blocking(&sponsored(6, 40)).is_empty(), "40 still fits");
+        assert_eq!(guard.payer_records_blocking(&sponsored(6, 41)), vec![hash(5)]);
     }
 
     #[test]

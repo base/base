@@ -970,10 +970,20 @@ where
         }
 
         // Recheck only stale candidates under admission serialization. The
-        // initial scan stays outside this critical section, while a
-        // reserved-before-insert transaction cannot be mistaken for an orphan.
+        // initial scan stays outside this critical section.
         let _admission_guard = self.protocol_admission_lock.lock();
-        let stale = self.untracked_in_every_store(stale);
+        self.release_orphans(stale);
+    }
+
+    /// Releases the guard records among `candidates` whose transaction no store
+    /// holds. Runs under `protocol_admission_lock`, so a reserved-before-insert
+    /// transaction cannot be mistaken for an orphan.
+    fn release_orphans(&self, candidates: Vec<TxHash>) {
+        debug_assert!(
+            self.protocol_admission_lock.is_locked(),
+            "orphan release must run under the admission lock"
+        );
+        let stale = self.untracked_in_every_store(candidates);
         if stale.is_empty() {
             return;
         }
@@ -981,6 +991,19 @@ where
         let released = stale.iter().filter(|hash| guard.release(hash)).count();
         drop(guard);
         GuardMetrics::record_reconcile_releases(released);
+    }
+
+    /// Releases the orphaned records of `admission`'s payer when its limits
+    /// would otherwise reject `admission`. reth evicts over capacity without
+    /// reporting the evicted transactions, and the rolling
+    /// [`Self::reconcile_guard`] sweep can take many blocks to reach their
+    /// records, so a payer at its limit is checked on demand. Runs under
+    /// `protocol_admission_lock` with no store lock held.
+    fn release_payer_orphans(&self, admission: &Admission) {
+        let blocking = self.guard.read().payer_records_blocking(admission);
+        if !blocking.is_empty() {
+            self.release_orphans(blocking);
+        }
     }
 
     /// Filters `hashes` down to those no store holds.
@@ -1106,8 +1129,7 @@ where
         replaced: Option<TxHash>,
         validated: &TransactionValidationOutcome<T>,
     ) -> PoolResult<bool> {
-        let mut guard = self.guard.write();
-        if guard.contains(&hash) {
+        if self.guard.read().contains(&hash) {
             return Ok(false);
         }
         let Some(admission) = validated
@@ -1116,6 +1138,8 @@ where
         else {
             return Ok(false);
         };
+        self.release_payer_orphans(&admission);
+        let mut guard = self.guard.write();
         if let Some(replaced) = replaced.filter(|replaced| guard.contains(replaced)) {
             // Rejecting here, before reth swaps the transactions, keeps the
             // replaced transaction pooled.
@@ -1429,6 +1453,10 @@ where
                     .limit_class()
                     .map(|class| class.classification_generation);
                 let admission = Self::admission_for(&validated.transaction);
+                // Before taking this store's lock: the check reads every store.
+                if let Some(admission) = &admission {
+                    self.release_payer_orphans(admission);
+                }
                 let lane_id = Self::lane_id_of(&validated.transaction);
                 let validity_predicates = validated.transaction.validity_conditions().len();
                 let sender = validated.sender();
@@ -3076,8 +3104,8 @@ mod tests {
     use super::*;
     use crate::{
         BaseL1BlockInfo, BaseOrdering, BasePooledTransaction, BuilderApiImpl, BuilderApiServer,
-        DEFAULT_MAX_VALIDITY_PREDICATES, DEFAULT_PAYMENT_LIMIT, LimitClass, NoExtensions,
-        TransactionValidity, ValidatedTransaction, ValidityOperator, ValidityPredicate, WatchSet,
+        DEFAULT_MAX_VALIDITY_PREDICATES, LimitClass, NoExtensions, TransactionValidity,
+        ValidatedTransaction, ValidityOperator, ValidityPredicate, WatchSet,
         is_already_imported_rejection,
     };
 
@@ -4554,17 +4582,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn guard_reconcile_frees_a_payer_slot_once_a_checked_record_is_orphaned() {
+    async fn guard_reconcile_releases_a_record_orphaned_after_it_was_checked() {
         let (pool, client) = build_integration_pool();
         let payer = funded_signer(&client);
-        let mut payer_hashes = Vec::new();
-        for sequence in 0..u64::from(DEFAULT_PAYMENT_LIMIT) {
-            payer_hashes.push(
-                add(&pool, self_paid_eoa_base_tx(&payer, U256::ZERO, sequence, 0, 1_000)).await,
-            );
-        }
+        let orphan = add(&pool, self_paid_eoa_base_tx(&payer, U256::ZERO, 0, 0, 1_000)).await;
         fill_live_records(&pool, &client, GUARD_RECONCILE_BATCH).await;
-        let records = GUARD_RECONCILE_BATCH + payer_hashes.len();
+        let records = GUARD_RECONCILE_BATCH + 1;
 
         // Finish one full pass so every record, including the payer's, has
         // been checked while still live.
@@ -4573,17 +4596,10 @@ mod tests {
         assert!(pool.reconcile_backlog.lock().is_empty());
         assert_eq!(pool.guard.read().len(), records);
 
-        // The protocol pool drops the payer's last transaction without the
-        // guard observing it, so the payer stays at its payment limit.
-        let orphan = *payer_hashes.last().unwrap();
+        // The protocol pool drops the transaction without the guard observing it.
         pool.protocol_pool.remove_transactions(vec![orphan]);
         assert!(pool.get(&orphan).is_none());
-        let next = self_paid_eoa_base_tx(&payer, U256::from(1), 0, 0, 1_000);
-        let error = pool
-            .add_transaction(TransactionOrigin::External, next.clone())
-            .await
-            .expect_err("the orphaned record still books the payer's slot");
-        assert!(error.to_string().contains("payment limit"), "{error}");
+        assert!(pool.guard.read().contains(&orphan));
 
         // The next pass spans two blocks driven by different handles, which
         // share one backlog.
@@ -4595,7 +4611,98 @@ mod tests {
 
         assert!(!pool.guard.read().contains(&orphan));
         assert_eq!(pool.guard.read().len(), records - 1);
-        add(&pool, next).await;
+    }
+
+    /// reth evicts over capacity without telling the guard, which leaves the
+    /// evicted transaction's reservation behind. Its payer must not be turned
+    /// away for it: the next submission, to any store, is admitted before a
+    /// canonical update runs, while payers of live transactions stay limited.
+    #[tokio::test]
+    async fn capacity_evicted_payer_reuses_its_slot_before_the_next_canonical_update() {
+        for store in [PoolStore::Protocol, PoolStore::Sidecar, PoolStore::Validity] {
+            let two_pending = PoolConfig {
+                pending_limit: SubPoolLimit::new(2, usize::MAX),
+                ..PoolConfig::default()
+            };
+            let (pool, client) = build_integration_pool_with_config(two_pending);
+            let pool =
+                pool.with_guard_limits(GuardLimits { payment_limit: 1, ..GuardLimits::default() });
+            let [evicted_payer, high_payer, mid_payer] =
+                std::array::from_fn(|_| funded_signer(&client));
+            let protocol_tx = |signer: &PrivateKeySigner, max_fee_per_gas: u128| {
+                self_paid_eoa_base_tx(signer, U256::ZERO, 0, 0, max_fee_per_gas)
+            };
+
+            let evicted = add(&pool, protocol_tx(&evicted_payer, 1_000)).await;
+            let high = add(&pool, protocol_tx(&high_payer, 3_000)).await;
+            let mid = add(&pool, protocol_tx(&mid_payer, 2_000)).await;
+            assert!(!in_protocol_pool(&pool, evicted), "{store:?}: reth evicts the lowest fee");
+            assert!(pool.get(&evicted).is_none(), "{store:?}: no store holds the evicted tx");
+            assert_store(&pool, high, PoolStore::Protocol);
+            assert_store(&pool, mid, PoolStore::Protocol);
+
+            // A payer whose only transaction is still pooled stays at its limit.
+            let error = pool
+                .add_transaction(
+                    TransactionOrigin::External,
+                    self_paid_eoa_base_tx(&high_payer, U256::from(1), 0, 0, 1_000),
+                )
+                .await
+                .expect_err("a live reservation keeps its payer at the limit");
+            assert!(error.to_string().contains("payment limit"), "{store:?}: {error}");
+            assert!(pool.guard.read().contains(&high) && pool.guard.read().contains(&mid));
+
+            let next = match store {
+                PoolStore::Protocol => protocol_tx(&evicted_payer, 5_000),
+                PoolStore::Sidecar => {
+                    self_paid_eoa_base_tx(&evicted_payer, U256::from(1), 0, 0, 5_000)
+                }
+                PoolStore::Validity => validity_base_tx(&evicted_payer, U256::from(1), 0, 5_000),
+            };
+            let reused = add(&pool, next).await;
+            assert_store(&pool, reused, store);
+            assert!(pool.guard.read().contains(&reused), "{store:?}");
+            assert!(!pool.guard.read().contains(&evicted), "{store:?}: the orphan is released");
+            assert!(pool.guard.read().contains(&high), "{store:?}: a live reservation is kept");
+        }
+    }
+
+    /// An allowlisted payer is also bounded by its balance. A reservation whose
+    /// transaction left the protocol pool unobserved must not make the payer
+    /// look unable to fund its next transaction.
+    #[tokio::test]
+    async fn orphaned_reservation_does_not_block_an_allowlisted_payers_balance() {
+        let payer = signer();
+        let (pool, client) = build_integration_pool_with_policies(PoolPolicies {
+            allowlisted_payers: vec![payer.address()],
+            ..PoolPolicies::default()
+        });
+        let [first_sender, second_sender, third_sender] =
+            std::array::from_fn(|_| funded_signer(&client));
+        let sponsored =
+            |sender: &PrivateKeySigner| sponsored_eoa_base_tx(sender, &payer, U256::ZERO, 1_000);
+        // The payer can fund one sponsored transaction, not two.
+        let max_cost = *sponsored(&first_sender).cost();
+        client.add_account(
+            payer.address(),
+            ExtendedAccount::new(0, max_cost * U256::from(3) / U256::from(2)),
+        );
+
+        let live = add(&pool, sponsored(&first_sender)).await;
+        let error = pool
+            .add_transaction(TransactionOrigin::External, sponsored(&second_sender))
+            .await
+            .expect_err("a live reservation uses up the payer's balance");
+        assert!(error.to_string().contains("cannot fund"), "{error}");
+        assert!(pool.guard.read().contains(&live));
+
+        pool.protocol_pool.remove_transactions(vec![live]);
+        assert!(pool.get(&live).is_none());
+        assert!(pool.guard.read().contains(&live));
+
+        let funded = add(&pool, sponsored(&third_sender)).await;
+        assert_store(&pool, funded, PoolStore::Protocol);
+        assert!(!pool.guard.read().contains(&live));
     }
 
     #[tokio::test]
