@@ -44,25 +44,12 @@ const LOGIC: StablecoinV1 = StablecoinV1;
 const ROOT_FRESH: B256 = b256!("7f52ac593dc5c5de5e040f65148db8c081010c85db757516d9eb2c19e8903951");
 const ROOT_TRANSFER_WITH_MEMO: B256 =
     b256!("8c9923a10e52e0dd795aed030a844bcff443ee66d4908caf897a525e1de4f867");
-const ROOT_TRANSFER_FROM_FINITE: B256 =
-    b256!("9f644119a7130cd4fabba18dae6980e4b9a48f5416819c1954e9e932e514e6e7");
-const ROOT_TRANSFER_FROM_INFINITE: B256 =
-    b256!("82e62dc5394bea0ebfe17dd63a093c52b4ceae8facf063b44ccc0597480cc49c");
 const ROOT_TRANSFER_FROM_WITH_MEMO: B256 =
     b256!("982762526afaf9b37c8bc0090352cb27d2150603791690d7344ea19ae7143269");
-const ROOT_APPROVE: B256 =
-    b256!("9837570caf42d864a0bac32087df15d3666a0de714567d951564b145b2b5a41e");
-const ROOT_MINT_PRIV: B256 =
-    b256!("749a0f706e60853de51cd87c7312c104b0783c731b39d34016be07f9c76c0c50");
-const ROOT_MINT_UNPRIV: B256 =
-    b256!("1d5cf40eb04aafe96b4a32c9734f58a94ee0eca0ddbffbc3d6ab9f45db9cc587");
 const ROOT_MINT_WITH_MEMO: B256 =
     b256!("aea0744daa897ae140dc5fdabbd66bd520815e87c75086f1caf5bd5d8db45455");
-const ROOT_BURN: B256 = b256!("e292d12852ea52c48bf7869feac153e12aff28fdc301d0c641fa3629d258dcef");
 const ROOT_BURN_WITH_MEMO: B256 =
     b256!("a261f181fb9c7b7143307339be3844de4584275bac4bc002a1cdbc2547757898");
-const ROOT_BURN_BLOCKED: B256 =
-    b256!("adc5a77aca0c7da11dd25ff69d2434badf8d0f035eacd2de7cdf5592efc31c2a");
 const ROOT_PAUSE: B256 = b256!("8fc4e227c8dcc72faebe02a2f0154ff0834d5a99cf472e15ea6e49d742c299ef");
 const ROOT_UNPAUSE: B256 =
     b256!("67f1ec70420578aafb490cdc86a5e450211342259aa79b0fb18944bffe3de1e8");
@@ -190,100 +177,6 @@ fn golden_transfer_with_memo_emits_transfer_then_memo() {
 // ============================================================================
 
 #[test]
-fn golden_transfer_from_finite_allowance_decrements() {
-    let mut s = fresh();
-    seed(&mut s, |t| {
-        fund(t, ALICE, u(100));
-        t.set_allowance(ALICE, BOB, u(40)).unwrap();
-    });
-    let out = op_privileged(
-        &mut s,
-        BOB,
-        FakePolicyAccounting::new(),
-        IB20::transferFromCall { from: ALICE, to: BOB, amount: u(30) }.abi_encode(),
-    )
-    .unwrap();
-
-    assert_eq!(out, ok_true());
-    read(&mut s, |t| {
-        assert_eq!(t.allowance(ALICE, BOB).unwrap(), u(10));
-        assert_eq!(t.balance_of(BOB).unwrap(), u(30));
-    });
-    assert_root("transfer_from_finite", s, ROOT_TRANSFER_FROM_FINITE);
-}
-
-#[test]
-fn golden_transfer_from_infinite_allowance_not_decremented() {
-    let mut s = fresh();
-    seed(&mut s, |t| {
-        fund(t, ALICE, u(100));
-        t.set_allowance(ALICE, BOB, U256::MAX).unwrap();
-    });
-    let out = op_privileged(
-        &mut s,
-        BOB,
-        FakePolicyAccounting::new(),
-        IB20::transferFromCall { from: ALICE, to: BOB, amount: u(30) }.abi_encode(),
-    )
-    .unwrap();
-
-    assert_eq!(out, ok_true());
-    read(&mut s, |t| assert_eq!(t.allowance(ALICE, BOB).unwrap(), U256::MAX));
-    assert_root("transfer_from_infinite", s, ROOT_TRANSFER_FROM_INFINITE);
-}
-
-#[test]
-fn golden_transfer_from_reverts_insufficient_allowance() {
-    let mut s = fresh();
-    seed(&mut s, |t| {
-        fund(t, ALICE, u(100));
-        t.set_allowance(ALICE, BOB, u(5)).unwrap();
-    });
-    let err = op_privileged(
-        &mut s,
-        BOB,
-        FakePolicyAccounting::new(),
-        IB20::transferFromCall { from: ALICE, to: BOB, amount: u(30) }.abi_encode(),
-    )
-    .unwrap_err();
-    assert_eq!(
-        err,
-        BasePrecompileError::revert(IB20::InsufficientAllowance {
-            spender: BOB,
-            allowance: u(5),
-            needed: u(30),
-        })
-    );
-}
-
-#[test]
-fn golden_transfer_from_unprivileged_enforces_executor_policy() {
-    let mut s = fresh();
-    seed(&mut s, |t| {
-        fund(t, ALICE, u(100));
-        t.set_allowance(ALICE, BOB, u(40)).unwrap();
-    });
-    seed(&mut s, |t| {
-        t.set_policy_id(B20PolicyType::TransferExecutor.id(), POLICY_ID).unwrap();
-    });
-    // BOB (executor, != from) is not authorized under the executor policy => forbidden.
-    let err = op(
-        &mut s,
-        BOB,
-        FakePolicyAccounting::new(),
-        IB20::transferFromCall { from: ALICE, to: CAROL, amount: u(10) }.abi_encode(),
-    )
-    .unwrap_err();
-    assert_eq!(
-        err,
-        BasePrecompileError::revert(IB20::PolicyForbids {
-            policyScope: B20PolicyType::TransferExecutor.id(),
-            policyId: POLICY_ID,
-        })
-    );
-}
-
-#[test]
 fn golden_transfer_from_with_memo() {
     let mut s = fresh();
     seed(&mut s, |t| {
@@ -307,111 +200,8 @@ fn golden_transfer_from_with_memo() {
 }
 
 // ============================================================================
-// approve
-// ============================================================================
-
-#[test]
-fn golden_approve_sets_allowance_and_emits() {
-    let mut s = fresh();
-    let out = op(
-        &mut s,
-        ALICE,
-        FakePolicyAccounting::new(),
-        IB20::approveCall { spender: BOB, amount: u(50) }.abi_encode(),
-    )
-    .unwrap();
-
-    assert_eq!(out, ok_true());
-    read(&mut s, |t| assert_eq!(t.allowance(ALICE, BOB).unwrap(), u(50)));
-    assert_eq!(last_topic0(&s), IB20::Approval::SIGNATURE_HASH);
-    assert_root("approve", s, ROOT_APPROVE);
-}
-
-#[test]
-fn golden_approve_reverts_zero_spender() {
-    let mut s = fresh();
-    let err = op(
-        &mut s,
-        ALICE,
-        FakePolicyAccounting::new(),
-        IB20::approveCall { spender: Address::ZERO, amount: u(1) }.abi_encode(),
-    )
-    .unwrap_err();
-    assert_eq!(err, BasePrecompileError::revert(IB20::InvalidSpender { spender: Address::ZERO }));
-}
-
-// ============================================================================
 // mint
 // ============================================================================
-
-#[test]
-fn golden_mint_privileged_still_enforces_receiver_policy() {
-    let mut s = fresh();
-    let mut policy = FakePolicyAccounting::new();
-    policy.allow(0, BOB); // MintReceiver enforced even when privileged
-    let out = op_privileged(
-        &mut s,
-        ADMIN,
-        policy,
-        IB20::mintCall { to: BOB, amount: u(100) }.abi_encode(),
-    )
-    .unwrap();
-
-    assert!(out.is_empty());
-    read(&mut s, |t| {
-        assert_eq!(t.balance_of(BOB).unwrap(), u(100));
-        assert_eq!(t.total_supply().unwrap(), u(100));
-    });
-    assert_eq!(last_topic0(&s), IB20::Transfer::SIGNATURE_HASH);
-    assert_root("mint_privileged", s, ROOT_MINT_PRIV);
-}
-
-#[test]
-fn golden_mint_unprivileged_requires_role_and_policy() {
-    let mut s = fresh();
-    // Missing MINT_ROLE => unauthorized.
-    let mut policy = FakePolicyAccounting::new();
-    policy.allow(0, BOB);
-    let err = op(&mut s, ALICE, policy, IB20::mintCall { to: BOB, amount: u(1) }.abi_encode())
-        .unwrap_err();
-    assert_eq!(
-        err,
-        BasePrecompileError::revert(IB20::AccessControlUnauthorizedAccount {
-            account: ALICE,
-            neededRole: B20TokenRole::Mint.id(),
-        })
-    );
-
-    // With MINT_ROLE + authorized receiver => succeeds.
-    seed(&mut s, |t| give_role(t, B20TokenRole::Mint.id(), ALICE));
-    let mut policy = FakePolicyAccounting::new();
-    policy.allow(0, BOB);
-    let out =
-        op(&mut s, ALICE, policy, IB20::mintCall { to: BOB, amount: u(75) }.abi_encode()).unwrap();
-
-    assert!(out.is_empty());
-    read(&mut s, |t| assert_eq!(t.balance_of(BOB).unwrap(), u(75)));
-    assert_root("mint_unprivileged", s, ROOT_MINT_UNPRIV);
-}
-
-#[test]
-fn golden_mint_reverts_over_supply_cap() {
-    let mut s = fresh();
-    seed(&mut s, |t| t.set_supply_cap(u(50)).unwrap());
-    let mut policy = FakePolicyAccounting::new();
-    policy.allow(0, BOB);
-    let err = op_privileged(
-        &mut s,
-        ADMIN,
-        policy,
-        IB20::mintCall { to: BOB, amount: u(100) }.abi_encode(),
-    )
-    .unwrap_err();
-    assert_eq!(
-        err,
-        BasePrecompileError::revert(IB20::SupplyCapExceeded { cap: u(50), attempted: u(100) })
-    );
-}
 
 #[test]
 fn golden_mint_with_memo() {
@@ -438,44 +228,6 @@ fn golden_mint_with_memo() {
 // ============================================================================
 
 #[test]
-fn golden_burn_requires_role_then_reduces_supply() {
-    let mut s = fresh();
-    seed(&mut s, |t| fund(t, ALICE, u(100)));
-
-    let err = op(
-        &mut s,
-        ALICE,
-        FakePolicyAccounting::new(),
-        IB20::burnCall { amount: u(1) }.abi_encode(),
-    )
-    .unwrap_err();
-    assert_eq!(
-        err,
-        BasePrecompileError::revert(IB20::AccessControlUnauthorizedAccount {
-            account: ALICE,
-            neededRole: B20TokenRole::Burn.id(),
-        })
-    );
-
-    seed(&mut s, |t| give_role(t, B20TokenRole::Burn.id(), ALICE));
-    let out = op(
-        &mut s,
-        ALICE,
-        FakePolicyAccounting::new(),
-        IB20::burnCall { amount: u(40) }.abi_encode(),
-    )
-    .unwrap();
-
-    assert!(out.is_empty());
-    read(&mut s, |t| {
-        assert_eq!(t.balance_of(ALICE).unwrap(), u(60));
-        assert_eq!(t.total_supply().unwrap(), u(60));
-    });
-    assert_eq!(last_topic0(&s), IB20::Transfer::SIGNATURE_HASH);
-    assert_root("burn", s, ROOT_BURN);
-}
-
-#[test]
 fn golden_burn_with_memo() {
     let mut s = fresh();
     seed(&mut s, |t| {
@@ -495,48 +247,6 @@ fn golden_burn_with_memo() {
     assert_eq!(events[events.len() - 2].topics()[0], IB20::Transfer::SIGNATURE_HASH);
     assert_eq!(events[events.len() - 1].topics()[0], IB20::Memo::SIGNATURE_HASH);
     assert_root("burn_with_memo", s, ROOT_BURN_WITH_MEMO);
-}
-
-#[test]
-fn golden_burn_blocked_destroys_from_blocked_account() {
-    let mut s = fresh();
-    seed(&mut s, |t| {
-        fund(t, ALICE, u(100));
-        // Configure a real transfer-sender policy that does not authorize ALICE => blocked.
-        t.set_policy_id(B20PolicyType::TransferSender.id(), POLICY_ID).unwrap();
-    });
-    // ALICE blocked; privileged skips the role check.
-    let out = op_privileged(
-        &mut s,
-        ADMIN,
-        FakePolicyAccounting::new(),
-        IB20::burnBlockedCall { from: ALICE, amount: u(40) }.abi_encode(),
-    )
-    .unwrap();
-
-    assert!(out.is_empty());
-    read(&mut s, |t| assert_eq!(t.balance_of(ALICE).unwrap(), u(60)));
-    assert_eq!(last_topic0(&s), IB20::BurnedBlocked::SIGNATURE_HASH);
-    assert_root("burn_blocked", s, ROOT_BURN_BLOCKED);
-}
-
-#[test]
-fn golden_burn_blocked_reverts_when_not_blocked() {
-    let mut s = fresh();
-    seed(&mut s, |t| {
-        fund(t, ALICE, u(100));
-        t.set_policy_id(B20PolicyType::TransferSender.id(), POLICY_ID).unwrap();
-    });
-    let mut policy = FakePolicyAccounting::new();
-    policy.allow(POLICY_ID, ALICE); // authorized => not blocked
-    let err = op_privileged(
-        &mut s,
-        ADMIN,
-        policy,
-        IB20::burnBlockedCall { from: ALICE, amount: u(1) }.abi_encode(),
-    )
-    .unwrap_err();
-    assert_eq!(err, BasePrecompileError::revert(IB20::AccountNotBlocked { account: ALICE }));
 }
 
 /// The seize common selectors (`seizeWithMemo` and the `SEIZE_ROLE` / `SEIZE_EXEMPT_POLICY` /
@@ -1267,117 +977,6 @@ fn dispatch_reverts_when_uninitialized() {
 // ============================================================================
 // additional branch coverage: unprivileged auth guards + revert edges
 // ============================================================================
-
-#[test]
-fn golden_transfer_reverts_zero_sender() {
-    let mut s = fresh();
-    // caller (the sender) is the zero address.
-    let err = op_privileged(
-        &mut s,
-        Address::ZERO,
-        FakePolicyAccounting::new(),
-        IB20::transferCall { to: BOB, amount: u(1) }.abi_encode(),
-    )
-    .unwrap_err();
-    assert_eq!(err, BasePrecompileError::revert(IB20::InvalidSender { sender: Address::ZERO }));
-}
-
-#[test]
-fn golden_transfer_from_reverts_zero_receiver() {
-    let mut s = fresh();
-    let err = op_privileged(
-        &mut s,
-        BOB,
-        FakePolicyAccounting::new(),
-        IB20::transferFromCall { from: ALICE, to: Address::ZERO, amount: u(1) }.abi_encode(),
-    )
-    .unwrap_err();
-    assert_eq!(err, BasePrecompileError::revert(IB20::InvalidReceiver { receiver: Address::ZERO }));
-}
-
-#[test]
-fn golden_transfer_from_reverts_zero_sender() {
-    let mut s = fresh();
-    let err = op_privileged(
-        &mut s,
-        BOB,
-        FakePolicyAccounting::new(),
-        IB20::transferFromCall { from: Address::ZERO, to: CAROL, amount: u(1) }.abi_encode(),
-    )
-    .unwrap_err();
-    assert_eq!(err, BasePrecompileError::revert(IB20::InvalidSender { sender: Address::ZERO }));
-}
-
-#[test]
-fn golden_approve_reverts_zero_approver() {
-    let mut s = fresh();
-    // caller (the approver) is the zero address.
-    let err = op(
-        &mut s,
-        Address::ZERO,
-        FakePolicyAccounting::new(),
-        IB20::approveCall { spender: BOB, amount: u(1) }.abi_encode(),
-    )
-    .unwrap_err();
-    assert_eq!(err, BasePrecompileError::revert(IB20::InvalidApprover { approver: Address::ZERO }));
-}
-
-#[test]
-fn golden_mint_reverts_zero_receiver() {
-    let mut s = fresh();
-    let err = op_privileged(
-        &mut s,
-        ADMIN,
-        FakePolicyAccounting::new(),
-        IB20::mintCall { to: Address::ZERO, amount: u(1) }.abi_encode(),
-    )
-    .unwrap_err();
-    assert_eq!(err, BasePrecompileError::revert(IB20::InvalidReceiver { receiver: Address::ZERO }));
-}
-
-#[test]
-fn golden_burn_reverts_insufficient_balance() {
-    let mut s = fresh();
-    seed(&mut s, |t| {
-        fund(t, ALICE, u(10));
-        give_role(t, B20TokenRole::Burn.id(), ALICE);
-    });
-    let err = op(
-        &mut s,
-        ALICE,
-        FakePolicyAccounting::new(),
-        IB20::burnCall { amount: u(50) }.abi_encode(),
-    )
-    .unwrap_err();
-    assert_eq!(
-        err,
-        BasePrecompileError::revert(IB20::InsufficientBalance {
-            sender: ALICE,
-            balance: u(10),
-            needed: u(50),
-        })
-    );
-}
-
-#[test]
-fn golden_burn_blocked_unprivileged_requires_role() {
-    let mut s = fresh();
-    seed(&mut s, |t| fund(t, ALICE, u(100)));
-    let err = op(
-        &mut s,
-        ALICE,
-        FakePolicyAccounting::new(),
-        IB20::burnBlockedCall { from: BOB, amount: u(1) }.abi_encode(),
-    )
-    .unwrap_err();
-    assert_eq!(
-        err,
-        BasePrecompileError::revert(IB20::AccessControlUnauthorizedAccount {
-            account: ALICE,
-            neededRole: B20TokenRole::BurnBlocked.id(),
-        })
-    );
-}
 
 #[test]
 fn golden_unpause_reverts_empty_feature_set() {

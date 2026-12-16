@@ -11,6 +11,7 @@
 //! binary name. Review the printed `GOLDEN_ROOT` values before updating its pins.
 #![allow(dead_code, unreachable_pub)]
 
+pub mod asset;
 mod registrations;
 pub mod stablecoin;
 pub mod token;
