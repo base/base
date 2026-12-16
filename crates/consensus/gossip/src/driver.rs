@@ -614,6 +614,14 @@ where
                 self.finish_dial(connection_id, false);
                 self.connection_gate.remove_dial(&peer_id);
 
+                // An address block may have deferred pinning at peer unblock. Gossipsub now
+                // knows the connection, so restoring trust cannot queue an addressless dial.
+                if self.trusted_peers.iter().any(|(id, _)| *id == peer_id)
+                    && !self.swarm.behaviour().blocked_peers().contains(&peer_id)
+                {
+                    self.behaviour_mut().gossipsub.add_explicit_peer(&peer_id);
+                }
+
                 let peer_count = self.swarm.connected_peers().count();
                 debug!(target: "gossip", peer_id = %peer_id, peer_count, "Connection established");
                 Metrics::gossipsub_connection("connected").increment(1.0);
@@ -1283,6 +1291,76 @@ mod tests {
         })
         .await
         .expect("unblocking must permit immediate redial without protection");
+    }
+
+    #[rstest::rstest]
+    #[case::trusted_address(true, false)]
+    #[case::trusted_subnet(true, true)]
+    #[case::protected_only(false, false)]
+    #[tokio::test]
+    async fn inbound_reconnect_before_redial_restores_only_configured_trust(
+        #[case] trusted: bool,
+        #[case] subnet: bool,
+    ) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut local = test_driver();
+            let mut remote = test_driver();
+            let id = *remote.local_peer_id();
+            let local_id = *local.local_peer_id();
+            let local_addr = local.start().await.unwrap().with(Protocol::P2p(local_id));
+            let remote_addr = remote.start().await.unwrap().with(Protocol::P2p(id));
+            remote.reuse_listener_port = false;
+            if trusted {
+                local.trusted_peers = vec![(id, remote_addr)];
+                local.init_trusted_peers();
+            } else {
+                local.protect_peer(id);
+                local.dial_multiaddr(remote_addr);
+            }
+            drive_until(&mut local, &mut remote, |a, b| {
+                a.swarm.is_connected(&id) && b.swarm.is_connected(&local_id)
+            })
+            .await;
+
+            let ip = "127.0.0.1".parse().unwrap();
+            let net = "127.0.0.0/24".parse().unwrap();
+            local.block_peer(id);
+            if subnet {
+                local.connection_gate.block_subnet(net);
+            } else {
+                local.connection_gate.block_addr(ip);
+            }
+            drive_until(&mut local, &mut remote, |a, b| {
+                !a.swarm.is_connected(&id) && !b.swarm.is_connected(&local_id)
+            })
+            .await;
+            local.unblock_peer(id);
+            assert!(!local.connection_gate.is_dialing(&id));
+            if subnet {
+                local.connection_gate.unblock_subnet(net);
+            } else {
+                local.connection_gate.unblock_addr(ip);
+            }
+            // Only the remote dials. No periodic trusted redial runs before or after admission.
+            assert!(remote.dial_multiaddr(local_addr));
+            let topic = local.handler.blocks_v4_topic.hash();
+            drive_until(&mut local, &mut remote, |a, _| {
+                a.swarm
+                    .behaviour()
+                    .gossipsub
+                    .all_peers()
+                    .any(|(p, topics)| p == &id && topics.contains(&&topic))
+            })
+            .await;
+            drive_for(&mut local, &mut remote, Duration::from_secs(3)).await;
+            assert!(local.swarm.is_connected(&id));
+            assert_eq!(
+                local.swarm.behaviour().gossipsub.mesh_peers(&topic).any(|p| p == &id),
+                !trusted
+            );
+        })
+        .await
+        .expect("inbound reconnect should exchange subscriptions");
     }
 
     #[tokio::test]
