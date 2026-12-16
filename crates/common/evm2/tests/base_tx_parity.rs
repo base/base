@@ -17,20 +17,21 @@ use alloy_consensus::transaction::Recovered;
 use alloy_eips::Encodable2718;
 use alloy_primitives::{Address, B256, Bytes, Log, U256, address, keccak256};
 use base_common_consensus::{
-    AccountChange, BaseTxEnvelope as ConsensusEnvelope, Call, Delegation, Predeploys, TxBase,
-    TxBaseConstants, TxBaseSigned,
+    AccountChange, BaseReceipt, BaseTxEnvelope as ConsensusEnvelope, Call, Delegation, Predeploys,
+    TxBase, TxBaseConstants, TxBaseSigned,
 };
 use base_common_evm::{
     BaseSpecId as RevmBaseSpecId, BaseTransaction, Builder, DefaultBase, MeteredGas,
-    TxBaseExecutionMode, TxBaseExecutor, TxBaseTransactionParts,
+    TxBaseCommittedPhases, TxBaseExecutionMode, TxBaseExecutor, TxBaseTransactionParts,
 };
 use base_common_evm2::{
-    BaseEvmTypes, BaseSpecId, BaseTxEnvelope, L1Block, TxBaseSimulation, TxBaseSimulationMode,
+    BaseBlockExecutionCtx, BaseBlockExecutor, BaseEvmTypes, BaseSpecId, BaseTxEnvelope, L1Block,
+    TxBaseSimulation, TxBaseSimulationMode,
 };
 use base_common_genesis::BaseUpgrade;
 use evm2::{
-    Evm, EvmFeatures, ExecutionConfig, Precompiles, Version, bytecode::Bytecode as Evm2Bytecode,
-    env::BlockEnv, evm::InMemoryDB,
+    Evm, EvmFeatures, ExecutionConfig, Version, bytecode::Bytecode as Evm2Bytecode, env::BlockEnv,
+    evm::InMemoryDB,
 };
 use k256::ecdsa::SigningKey;
 use revm::{
@@ -197,6 +198,8 @@ struct Outcome {
     success: bool,
     gas_used: u64,
     metered_gas_used: Option<u64>,
+    /// The phases an included transaction committed, which its receipt reports.
+    committed_phases: Option<u64>,
     output: Bytes,
     logs: Vec<Log>,
     accounts: BTreeMap<Address, AccountState>,
@@ -283,6 +286,8 @@ fn run_revm(case: &Case, mode: Mode, watched: &mut Watched) -> Option<Outcome> {
         (TxBaseExecutor::simulate(&mut evm), EvmState::default())
     };
     let metered_gas_used = MeteredGas::take().map(|metered| metered.gas_used);
+    let committed_phases = TxBaseCommittedPhases::take();
+    let committed_phases = matches!(mode, Mode::Verified { .. }).then_some(committed_phases);
     let result = result.map_err(|e| eprintln!("revm {}: {e:?}", case.name)).ok()?;
 
     for (address, account) in &state {
@@ -327,15 +332,16 @@ fn run_revm(case: &Case, mode: Mode, watched: &mut Watched) -> Option<Outcome> {
         success: result.is_success(),
         gas_used: result.tx_gas_used(),
         metered_gas_used,
+        committed_phases,
         output: result.output().cloned().unwrap_or_default(),
         logs: result.logs().to_vec(),
         accounts,
     })
 }
 
-/// Runs `case` in `mode` through evm2, reading back the `watched` accounts and slots.
-fn run_evm2(case: &Case, mode: Mode, watched: &Watched) -> Option<Outcome> {
-    let (signed, sender, payer) = case.signed();
+/// An evm2 instance with the same pre-state, block, and precompiles as the revm reference, with
+/// fee charging per `mode`.
+fn build_evm2(payer: Address, mode: Mode) -> Evm<'static, BaseEvmTypes> {
     let mut db = InMemoryDB::default();
     let (funded_address, funding) = funded(payer);
     db.insert_account_info(
@@ -360,15 +366,20 @@ fn run_evm2(case: &Case, mode: Mode, watched: &Watched) -> Option<Outcome> {
         beneficiary: COINBASE,
         ..Default::default()
     };
-    let mut evm = Evm::new_with_execution_config(
+    Evm::new_with_execution_config(
         ExecutionConfig::for_spec_and_version(spec, version),
         spec,
         block,
         BaseEvmTypes::tx_registry(spec),
         db,
-        Precompiles::base(spec.into()),
-    );
+        BaseEvmTypes::native_precompiles(spec, None),
+    )
+}
 
+/// Runs `case` in `mode` through evm2, reading back the `watched` accounts and slots.
+fn run_evm2(case: &Case, mode: Mode, watched: &Watched) -> Option<Outcome> {
+    let (signed, sender, payer) = case.signed();
+    let mut evm = build_evm2(payer, mode);
     let simulation = |mode| TxBaseSimulation { mode, unsigned_open_payer: None };
     let envelope = match mode {
         Mode::Verified { .. } => BaseTxEnvelope::base_tx(signed.clone(), encoded(&signed)),
@@ -407,6 +418,9 @@ fn run_evm2(case: &Case, mode: Mode, watched: &Watched) -> Option<Outcome> {
         success: result.status,
         gas_used: result.tx_gas_used(),
         metered_gas_used: result.ext.metered_gas_used,
+        committed_phases: matches!(mode, Mode::Verified { .. })
+            .then_some(result.ext.base_tx_committed_phases)
+            .flatten(),
         output: result.output,
         logs: result.logs,
         accounts,
@@ -423,7 +437,8 @@ fn base_tx_execution_matches_revm() {
     let cases = [
         Case::new("success", vec![vec![call(STOP)]]),
         Case::new("sponsored success", vec![vec![call(STOP)]]).sponsored(),
-        Case::new("phase revert", vec![vec![call(STOP)], vec![call(REVERT)]]),
+        // Phase 0's write and log survive; phase 1's write rolls back with its revert.
+        Case::new("phase revert", vec![vec![store(1), call(LOGGER)], vec![store(2), call(REVERT)]]),
         Case::new("halt", vec![vec![call(INVALID)]]),
         // The sponsored sender holds no ether, so the transfer fails in the frame (OutOfFunds).
         Case::new(
@@ -449,10 +464,49 @@ fn base_tx_execution_matches_revm() {
                 ])
                 .map(|address| (address, BTreeSet::new()))
                 .collect();
+            // Slot 0 of STORE also shows a simulation's writes rolling back.
+            watched.entry(STORE).or_default().insert(U256::ZERO);
             let revm = run_revm(case, mode, &mut watched);
             let evm2 = run_evm2(case, mode, &watched);
             assert!(revm.is_some(), "{} must execute on revm in {mode:?}", case.name);
             assert_eq!(evm2, revm, "{} diverged in {mode:?}", case.name);
         }
     }
+}
+
+/// `eth_simulateV1` passes a Base transaction with an empty envelope. With fee charging on, the
+/// block executor prices it from the fallback bytes exactly as the signed envelope, which
+/// [`base_tx_execution_matches_revm`] checks against revm, and as revm's block executor does. The
+/// committed transaction's receipt reports its committed phases.
+#[test]
+fn empty_envelope_is_priced_from_da_fallback() {
+    let case = Case::new("phase revert", vec![vec![call(STOP)], vec![call(REVERT)]]);
+    let (signed, sender, payer) = case.signed();
+    let run = |enveloped: Bytes| {
+        let evm = build_evm2(payer, Mode::Verified { fee_charge: true });
+        let mut executor = BaseBlockExecutor::new(evm, BaseBlockExecutionCtx::default());
+        let tx =
+            Recovered::new_unchecked(BaseTxEnvelope::base_tx(signed.clone(), enveloped), sender);
+        let executed = executor
+            .execute_transaction_without_commit_with_da_fallback(&tx, || encoded(&signed).to_vec())
+            .expect("tx executes");
+        let l1_fee = executed.result.result.ext.l1_fee;
+        executor.commit_transaction(executed).expect("tx commits");
+        let BaseReceipt::Base(receipt) = &executor.receipts()[0] else {
+            panic!("a Base transaction has a Base receipt");
+        };
+        let committed_phases = receipt.committed_phases;
+        let (mut evm, ..) = executor.finish();
+        let balances = [payer, Predeploys::L1_FEE_VAULT, Predeploys::OPERATOR_FEE_VAULT]
+            .map(|address| evm.read_account_info(&address).unwrap().unwrap_or_default().balance);
+        (l1_fee, committed_phases, balances)
+    };
+    let signed_envelope = run(encoded(&signed));
+    assert!(signed_envelope.0 > U256::ZERO, "the signed envelope pays an L1 data fee");
+    assert_eq!(signed_envelope.1, 1, "phase 0 commits and phase 1 reverts");
+    assert_eq!(
+        run(Bytes::new()),
+        signed_envelope,
+        "the fallback bytes must price the empty envelope"
+    );
 }

@@ -15,7 +15,7 @@ use evm2::{
 
 use crate::{
     BaseBlockState, BaseEvmTypes, BaseForkActivations, BaseTime, Canyon, Everest, IntrinsicGas,
-    L1Block, transaction::BaseTxEnvelope,
+    L1Block, TxBaseEnv, transaction::BaseTxEnvelope,
 };
 
 /// Error returned when a block's cumulative gas used would overflow `u64`.
@@ -355,7 +355,7 @@ impl<'a, S: BaseBlockState> BaseBlockExecutor<'a, S> {
     /// Checks `tx` against the block's remaining gas and DA footprint, then executes it without
     /// committing its state changes.
     ///
-    /// `eth_simulateV1` passes a standard transaction with an empty envelope. With fee charging on,
+    /// `eth_simulateV1` passes a non-deposit transaction with an empty envelope. With fee charging on,
     /// `da_fallback` supplies the EIP-2718 bytes that price its L1 data fee, operator fee, and
     /// Jovian DA footprint, as in revm. With fee charging off, the envelope stays empty so no fee
     /// is credited, and `da_fallback` only sizes the DA footprint.
@@ -372,20 +372,21 @@ impl<'a, S: BaseBlockState> BaseBlockExecutor<'a, S> {
             )));
         }
         let mut da_fallback = Some(da_fallback);
-        let priced;
-        let tx = match tx.inner() {
-            BaseTxEnvelope::Standard { tx: inner, enveloped }
-                if enveloped.is_empty() && self.evm.feature(EvmFeatures::FEE_CHARGE) =>
-            {
-                let bytes = da_fallback.take().map(|fallback| fallback()).unwrap_or_default();
-                priced = Recovered::new_unchecked(
-                    BaseTxEnvelope::Standard { tx: inner.clone(), enveloped: bytes.into() },
-                    tx.signer(),
-                );
-                &priced
-            }
-            _ => tx,
+        let fee_charge = self.evm.feature(EvmFeatures::FEE_CHARGE);
+        let mut fallback = || -> Bytes {
+            da_fallback.take().map(|fallback| fallback()).unwrap_or_default().into()
         };
+        let priced = match tx.inner() {
+            BaseTxEnvelope::Standard { tx, enveloped } if fee_charge && enveloped.is_empty() => {
+                Some(BaseTxEnvelope::Standard { tx: tx.clone(), enveloped: fallback() })
+            }
+            BaseTxEnvelope::Base(tx) if fee_charge && tx.enveloped.is_empty() => {
+                Some(BaseTxEnvelope::Base(TxBaseEnv { enveloped: fallback(), ..tx.clone() }))
+            }
+            _ => None,
+        }
+        .map(|envelope| Recovered::new_unchecked(envelope, tx.signer()));
+        let tx = priced.as_ref().unwrap_or(tx);
         let ty = tx.ty();
         let is_deposit = tx.is_deposit();
         let spec = self.evm.config_spec_id();
