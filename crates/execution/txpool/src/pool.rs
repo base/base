@@ -41,8 +41,8 @@ use tracing::{debug, warn};
 use crate::{
     Admission, BasePooledTx, BaseTransactionValidator, DormancyBuild, DormancyWake, FeeCaps,
     GuardLimits, GuardMetrics, InvalidationCause, InvalidationKey, LimitRejection, MempoolGuard,
-    ParkableBestTransactions, ParkableTransactionPool, ParkedBestTransactions, PoolStore,
-    StateDiffInvalidation, UnixMillis, ValidityPoolFullReason, ValidityPoolLimits,
+    ParkableBestTransactions, ParkableTransactionPool, ParkedBestTransactions, PendingPoolMetrics,
+    PoolStore, StateDiffInvalidation, UnixMillis, ValidityPoolFullReason, ValidityPoolLimits,
     ValidityPoolMetrics, WokenLane,
     best::{BridgedDescendants, MergeBestTransactions},
     two_d_nonce_pool::{
@@ -1262,7 +1262,8 @@ where
         }
         loop {
             let Some(skipped) = self.block_limit_skips.lock().pop() else { return };
-            self.remove_from_stores(vec![skipped], RemoveMode::WithDescendants);
+            let removed = self.remove_from_stores(vec![skipped], RemoveMode::WithDescendants);
+            PendingPoolMetrics::block_limit_skips_evicted().increment(removed.len() as u64);
             if !full() {
                 return;
             }

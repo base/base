@@ -120,6 +120,9 @@ mod validity_admission;
 pub use validity_admission::ValidityPoolFullReason;
 
 mod metrics;
-pub use metrics::{GuardMetrics, ValidatorMetrics, ValidityPoolMetrics, ValiditySignatureMetrics};
+pub use metrics::{
+    GuardMetrics, PendingPoolMetrics, ValidatorMetrics, ValidityPoolMetrics,
+    ValiditySignatureMetrics,
+};
 
 pub mod estimated_da_size;

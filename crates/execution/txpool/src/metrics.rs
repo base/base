@@ -151,6 +151,13 @@ impl ValidityPoolMetrics {
 }
 
 base_metrics::define_metrics! {
+    txpool.pending,
+    struct = PendingPoolMetrics,
+    #[describe("Transactions evicted from a full pending sub-pool, with their descendants, because the latest block build could not fit them")]
+    block_limit_skips_evicted: counter,
+}
+
+base_metrics::define_metrics! {
     txpool.validity_signature,
     struct = ValiditySignatureMetrics,
     #[describe("Validity sidecars rejected by signature policy or authorization at an admission boundary")]
