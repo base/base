@@ -547,8 +547,11 @@ impl<Txs> Builder<'_, Txs> {
                 best_txs,
                 dormancy.as_mut(),
             )?;
-            // Reported even when empty, so the pool forgets the previous build's skips.
-            record_block_limit_skips(std::mem::take(&mut info.block_limit_skips));
+            // A scan cut short saw only part of the pool, so it leaves the previous report in
+            // place. A complete scan reports even an empty list, which drops that report.
+            if cancelled.is_none() && !ctx.cancel.is_finalization_requested() {
+                record_block_limit_skips(std::mem::take(&mut info.block_limit_skips));
+            }
             let mut evicted = std::mem::take(&mut info.unpayable_validity_txs);
             if !evicted.is_empty() {
                 info!(
@@ -819,7 +822,8 @@ pub struct ExecutionInfo {
 }
 
 impl ExecutionInfo {
-    /// Lower bound, in bytes, on the encoded and estimated DA size of a plain transfer.
+    /// Lower bound, in bytes, on a plain transfer's encoded size, and the floor of every
+    /// transaction's estimated DA size.
     pub const MIN_TRANSFER_SIZE: u64 = 100;
 
     /// Create a new instance with allocated slots.

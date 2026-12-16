@@ -4318,14 +4318,26 @@ mod tests {
     /// Once a block build reports pooled transactions as not fitting the space it had left, the
     /// pool evicts those instead: lowest priority first, with their descendants, and only when
     /// an arrival needs the room, whatever that arrival bids.
+    #[rstest::rstest]
+    #[case::count_limit(true)]
+    #[case::size_limit(false)]
     #[tokio::test]
-    async fn full_pool_evicts_block_limit_skips_instead_of_a_fitting_transaction() {
-        let three_pending =
-            PoolConfig { pending_limit: SubPoolLimit::new(3, usize::MAX), ..PoolConfig::default() };
-        let (pool, client) = build_integration_pool_with_config(three_pending);
+    async fn full_pool_evicts_block_limit_skips_instead_of_a_fitting_transaction(
+        #[case] by_count: bool,
+    ) {
         let bid = |signer: &PrivateKeySigner, nonce, tip| {
             signed_1559_with_fees(signer, nonce, 5_000, tip)
         };
+        // Room for three transactions, by count or by their size in bytes.
+        let pending_limit = if by_count {
+            SubPoolLimit::new(3, usize::MAX)
+        } else {
+            SubPoolLimit::new(usize::MAX, 3 * bid(&signer(), 0, 1_000).size())
+        };
+        let (pool, client) = build_integration_pool_with_config(PoolConfig {
+            pending_limit,
+            ..PoolConfig::default()
+        });
         let (large, larger) = (funded_signer(&client), funded_signer(&client));
         let head = add(&pool, bid(&large, 0, 1_000)).await;
         let descendant = add(&pool, bid(&large, 1, 1_000)).await;
