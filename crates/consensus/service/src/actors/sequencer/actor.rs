@@ -567,7 +567,14 @@ where
                 }
 
                 if let Some(sealer) = self.sealer.take() {
-                    Metrics::sequencer_seal_pipeline_duration().record(sealer.started_at.elapsed());
+                    let seal_pipeline_dur = sealer.started_at.elapsed();
+                    Metrics::sequencer_seal_pipeline_duration().record(seal_pipeline_dur);
+                    if let Some((trigger, pre_seal_overhead)) =
+                        pipeline.pending_block_overhead.take()
+                    {
+                        Metrics::sequencer_block_overhead_seconds(trigger.as_str())
+                            .record(pre_seal_overhead + seal_pipeline_dur);
+                    }
                 }
 
                 if reconcile {
@@ -672,6 +679,9 @@ where
         match outcome {
             BuildOutcome::Ready(payload) => {
                 self.record_build_start(&payload);
+                pipeline.last_build_start_overhead = SystemTime::now()
+                    .duration_since(self.slot_start(&payload))
+                    .unwrap_or(Duration::ZERO);
                 let target =
                     self.block_seal_target(payload.block_number(), pipeline.last_seal_duration);
                 build_ticker.reset_l1_origin_retry_budget();
@@ -727,6 +737,8 @@ where
                     .record(request_offset);
                 pipeline.sealed_payload_id = Some(payload_id);
                 pipeline.last_seal_duration = dur;
+                pipeline.pending_block_overhead =
+                    Some((trigger, pipeline.last_build_start_overhead + dur));
                 self.sealer = Some(new_sealer);
                 let target = self.block_seal_target(
                     handle_block_number.saturating_add(1),
