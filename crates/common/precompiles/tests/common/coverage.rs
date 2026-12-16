@@ -358,3 +358,90 @@ macro_rules! token_v3 {
         };
     };
 }
+
+/// Check the asset extension selectors and the optional Denim batch recipient case.
+#[macro_export]
+macro_rules! asset_v2_plus {
+    ($($recipient:ident)?) => {
+        const _: fn(SC) = |ext| {
+            match ext {
+                // asset-specific reads
+                SC::OPERATOR_ROLE(_) | SC::WAD_PRECISION(_) => {
+                    common::covered(&[golden_read_operator_role_and_wad])
+                }
+                SC::multiplier(_)
+                | SC::toScaledBalance(_)
+                | SC::toRawBalance(_)
+                | SC::scaledBalanceOf(_) => common::covered(&[golden_read_multiplier_and_scaled_balances]),
+                // ERC-8056 Conversion extension aliases of toScaledBalance / toRawBalance.
+                SC::toUIAmount(_) | SC::fromUIAmount(_) => {
+                    common::covered(&[golden_to_ui_amount_and_from_ui_amount_alias_conversions])
+                }
+                SC::MAX_UI_MULTIPLIER(_) => {
+                    common::covered(&[golden_max_ui_multiplier_returns_uint128_max])
+                }
+                SC::isAnnouncementIdUsed(_) => common::covered(&[golden_read_is_announcement_id_used]),
+                SC::extraMetadata(_) => common::covered(&[golden_read_extra_metadata]),
+
+                // asset-specific mutations
+                SC::updateMultiplier(_) => common::covered(&[
+                    golden_update_multiplier_emits_ui_multiplier_updated,
+                    golden_update_multiplier_reverts_zero,
+                    golden_update_multiplier_unprivileged_requires_role,
+                    golden_update_multiplier_clears_live_pending_and_emits_cancellation,
+                ]),
+                SC::batchMint(_) => common::covered(&[
+                    golden_batch_mint,
+                    golden_batch_mint_reverts_length_mismatch,
+                    $($recipient,)?
+                    golden_batch_mint_reverts_empty,
+                    golden_batch_mint_reverts_when_paused,
+                    golden_batch_mint_unprivileged_requires_role,
+                ]),
+                SC::updateExtraMetadata(_) => common::covered(&[
+                    golden_update_extra_metadata_set,
+                    golden_update_extra_metadata_remove,
+                    golden_update_extra_metadata_reverts_empty_key,
+                    golden_update_extra_metadata_unprivileged_requires_role,
+                ]),
+                SC::announce(_) => common::covered(&[
+                    golden_announce_emits_and_runs_internal_calls,
+                    golden_announce_reverts_id_already_used,
+                    golden_announce_reverts_internal_call_malformed,
+                    golden_announce_reverts_nested_announce,
+                    golden_announce_reverts_internal_call_failed,
+                    golden_announce_unprivileged_requires_role,
+                ]),
+
+                // ERC-8056 scheduled-multiplier surface: introduced at V2 (Cobalt).
+                SC::uiMultiplier(_) => common::covered(&[golden_multiplier_lazily_flips_at_maturity]),
+                SC::newUIMultiplier(_) | SC::effectiveAt(_) => {
+                    common::covered(&[golden_new_ui_multiplier_and_effective_at_reads])
+                }
+                SC::balanceOfUI(_) | SC::totalSupplyUI(_) => common::covered(&[
+                    golden_balance_of_ui_and_total_supply_ui_scale_by_effective_multiplier,
+                ]),
+                SC::updateUIMultiplier(_) => common::covered(&[
+                    golden_update_ui_multiplier_schedules_pending,
+                    golden_update_ui_multiplier_reverts_invalid_multiplier,
+                    golden_update_ui_multiplier_reverts_effective_at_in_past,
+                    golden_update_ui_multiplier_reverts_effective_at_too_far,
+                    golden_update_ui_multiplier_reverts_schedule_overlap,
+                    golden_update_ui_multiplier_folds_matured_pending_before_rescheduling,
+                    golden_update_ui_multiplier_unprivileged_requires_role,
+                ]),
+                SC::cancelUIMultiplierUpdate(_) => common::covered(&[
+                    golden_cancel_ui_multiplier_update,
+                    golden_cancel_ui_multiplier_update_reverts_when_none,
+                    golden_cancel_ui_multiplier_update_reverts_when_already_matured,
+                    golden_cancel_ui_multiplier_update_unprivileged_requires_role,
+                ]),
+                SC::supportsInterface(_) => common::covered(&[
+                    golden_supports_interface_true_for_erc165_and_erc8056_ids,
+                    golden_supports_interface_false_for_unrelated_id,
+                    golden_supports_interface_true_for_conversion_extension_id,
+                ]),
+            }
+        };
+    };
+}

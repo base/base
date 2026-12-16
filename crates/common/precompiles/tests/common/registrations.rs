@@ -132,6 +132,25 @@ macro_rules! golden_tests {
             golden_seize_recovers_a_balance_from_token_source,
         );
     };
+    (asset, $suite:expr) => {
+        $crate::golden_tests!($suite;
+            golden_read_operator_role_and_wad,
+            golden_fresh_multiplier_slot_is_physical_zero,
+            golden_update_multiplier_reverts_zero,
+            golden_batch_mint_reverts_length_mismatch,
+            golden_batch_mint_reverts_empty,
+            golden_batch_mint_reverts_when_paused,
+            golden_batch_mint_unprivileged_requires_role,
+            golden_update_extra_metadata_reverts_empty_key,
+            golden_update_extra_metadata_unprivileged_requires_role,
+        );
+    };
+    (asset_v2_plus, $suite:expr) => {
+        $crate::golden_tests!($suite;
+            golden_seize_reverts_zero_from,
+            golden_permit_charges_recovery_gas,
+        );
+    };
     (stablecoin, $suite:expr) => {
         $crate::golden_tests!($suite;
             golden_read_currency,
