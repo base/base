@@ -5,7 +5,7 @@
 //! between target and actual fire is recorded to
 //! [`Metrics::sequencer_ticker_drift_seconds`]. Early fires record `0`.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant as StdInstant, SystemTime, UNIX_EPOCH};
 
 use tokio::time::{Instant, Interval};
 
@@ -18,6 +18,8 @@ use crate::Metrics;
 pub struct ScheduledTicker {
     interval: Interval,
     target: Option<SystemTime>,
+    deadline: Option<Instant>,
+    coarse_fired: bool,
     immediate_l1_origin_retries: u8,
 }
 
@@ -41,6 +43,8 @@ impl ScheduledTicker {
         Self {
             interval: tokio::time::interval(period),
             target: None,
+            deadline: None,
+            coarse_fired: false,
             immediate_l1_origin_retries: 0,
         }
     }
@@ -52,9 +56,21 @@ impl ScheduledTicker {
     /// fire time.
     pub fn reset_at(&mut self, target: SystemTime) {
         self.target = Some(target);
+        self.coarse_fired = false;
         match target.duration_since(SystemTime::now()) {
-            Ok(duration) => self.interval.reset_after(duration),
-            Err(_) => self.interval.reset_immediately(),
+            Ok(duration) => {
+                self.deadline = Some(Instant::now() + duration);
+                let coarse = duration.saturating_sub(PRECISION_WAKEUP_LEAD);
+                if coarse.is_zero() {
+                    self.interval.reset_immediately();
+                } else {
+                    self.interval.reset_after(coarse);
+                }
+            }
+            Err(_) => {
+                self.deadline = None;
+                self.interval.reset_immediately();
+            }
         }
     }
 
@@ -121,44 +137,56 @@ impl ScheduledTicker {
     /// [`Duration::ZERO`]. Ticks with no prior target (e.g. the very first
     /// tick after construction) record nothing.
     pub async fn tick(&mut self) -> Instant {
-        if let Some(target) = self.target {
-            // Cancellation-safe precision wakeup: never consume `self.target` until the target
-            // time is reached, so if another `select!` branch wins, the next poll resumes waiting
-            // for the exact same target and still records drift.
-            let now_sys = SystemTime::now();
-            if let Ok(remaining) = target.duration_since(now_sys) {
-                let mono_start = Instant::now();
-                if remaining > PRECISION_WAKEUP_LEAD {
-                    let coarse = remaining - PRECISION_WAKEUP_LEAD;
-                    tokio::time::sleep(coarse).await;
-                    let mono_elapsed = mono_start.elapsed();
-                    let sys_elapsed = SystemTime::now().duration_since(now_sys).unwrap_or_default();
-                    if mono_elapsed >= coarse && sys_elapsed < coarse / 2 {
-                        // Tokio paused/virtual clock in tests.
-                        tokio::time::sleep(PRECISION_WAKEUP_LEAD).await;
-                        self.target = None;
-                        self.interval.reset();
-                        let drift =
-                            SystemTime::now().duration_since(target).unwrap_or(Duration::ZERO);
-                        Metrics::sequencer_ticker_drift_seconds().record(drift);
-                        return Instant::now();
-                    }
+        if !self.coarse_fired {
+            let instant = self.interval.tick().await;
+            if self.deadline.is_none() {
+                if let Some(target) = self.target.take() {
+                    let drift = SystemTime::now().duration_since(target).unwrap_or(Duration::ZERO);
+                    Metrics::sequencer_ticker_drift_seconds().record(drift);
                 }
-                while let Ok(rem) = target.duration_since(SystemTime::now()) {
-                    if rem > Duration::from_micros(200) {
-                        tokio::task::yield_now().await;
-                    } else {
-                        std::hint::spin_loop();
-                    }
+                return instant;
+            }
+            self.coarse_fired = true;
+        }
+
+        if let Some(deadline) = self.deadline {
+            let mut tokio_anchor = Instant::now();
+            let mut std_anchor = StdInstant::now();
+            while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+                if rem > PRECISION_WAKEUP_LEAD {
+                    tokio::time::sleep_until(deadline - PRECISION_WAKEUP_LEAD).await;
+                    tokio_anchor = Instant::now();
+                    std_anchor = StdInstant::now();
+                    continue;
+                }
+                if rem > Duration::from_micros(200) {
+                    tokio::task::yield_now().await;
+                } else {
+                    std::hint::spin_loop();
+                }
+                // Under a paused Tokio virtual clock, `tokio::time::Instant::now()` does not
+                // advance while yielding/spinning; fall back to `sleep_until` immediately.
+                let now_tokio = Instant::now();
+                if now_tokio == tokio_anchor && std_anchor.elapsed() >= Duration::from_micros(50) {
+                    tokio::time::sleep_until(deadline).await;
+                    break;
+                }
+                if now_tokio != tokio_anchor {
+                    tokio_anchor = now_tokio;
+                    std_anchor = StdInstant::now();
                 }
             }
-            self.target = None;
-            self.interval.reset();
+        }
+
+        self.coarse_fired = false;
+        self.deadline = None;
+        self.interval.reset();
+        let now = Instant::now();
+        if let Some(target) = self.target.take() {
             let drift = SystemTime::now().duration_since(target).unwrap_or(Duration::ZERO);
             Metrics::sequencer_ticker_drift_seconds().record(drift);
-            return Instant::now();
         }
-        self.interval.tick().await
+        now
     }
 
     /// Returns the wall-clock target for the next tick.
@@ -171,6 +199,8 @@ impl ScheduledTicker {
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    use futures::FutureExt;
 
     use super::ScheduledTicker;
 
@@ -263,5 +293,22 @@ mod tests {
         ticker.tick().await;
         assert!(SystemTime::now() >= target);
         assert_eq!(ticker.target(), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn paused_clock_now_or_never_and_advance_across_coarse_and_tail() {
+        let mut ticker = ScheduledTicker::new(Duration::from_secs(2));
+        ticker.reset_at(SystemTime::now() + Duration::from_secs(10));
+        assert!(ticker.tick().now_or_never().is_none());
+        tokio::time::advance(Duration::from_secs(9)).await;
+        assert!(ticker.tick().now_or_never().is_none());
+        // Inside the 2ms lead (>200us remaining) and (<200us remaining): must not fire early or hang.
+        tokio::time::advance(Duration::from_millis(999)).await;
+        assert!(ticker.tick().now_or_never().is_none());
+        tokio::time::advance(Duration::from_micros(900)).await;
+        assert!(ticker.tick().now_or_never().is_none());
+        // Advancing past the deadline must fire immediately.
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(ticker.tick().now_or_never().is_some());
     }
 }
