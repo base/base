@@ -277,11 +277,16 @@ impl BootnodeP2PArgs {
         Ok(())
     }
 
-    /// Writes the snapshot to `--p2p.enr-output` when configured.
+    /// Writes the snapshot to `--p2p.enr-output` only if the record has a concrete IP.
     pub fn write_enr_output(&self, enr: &Enr) -> eyre::Result<()> {
         let Some(path) = &self.enr_output else {
             return Ok(());
         };
+        eyre::ensure!(
+            enr.ip4().is_some_and(|ip| !ip.is_unspecified())
+                || enr.ip6().is_some_and(|ip| !ip.is_unspecified()),
+            "Cannot write a bootnode ENR without a concrete IP."
+        );
 
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -533,6 +538,52 @@ mod tests {
             p2p.advertise_ip = Some("2001:db8::1".parse().unwrap());
             p2p.check_startup().unwrap();
             assert_eq!(p2p.local_enr(8453).unwrap().ip6(), Some("2001:db8::1".parse().unwrap()));
+        }
+    }
+
+    #[test]
+    fn invalid_export_preserves_snapshot_and_does_not_create_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("bootnode.key");
+        let output = dir.path().join("bootnode.enr");
+        fs::write(&output, "previous snapshot").unwrap();
+        let command = BootnodeEnr {
+            p2p: BootnodeP2PArgs {
+                priv_path: Some(key.clone()),
+                enr_output: Some(output.clone()),
+                ..Default::default()
+            },
+            l2_config: Default::default(),
+        };
+
+        assert!(command.run(ConsensusChainArgs::default()).is_err());
+        assert!(!key.exists());
+        assert_eq!(fs::read_to_string(output).unwrap(), "previous snapshot");
+    }
+
+    #[test]
+    fn writer_rejects_ipless_enr_even_with_a_configured_ip() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("bootnode.enr");
+        let args = BootnodeP2PArgs {
+            advertise_ip: Some(Ipv4Addr::LOCALHOST.into()),
+            enr_output: Some(output.clone()),
+            ..Default::default()
+        };
+        let key = enr::CombinedKey::generate_secp256k1();
+        let enr = Enr::builder().tcp4(9222).udp4(9223).build(&key).unwrap();
+
+        assert!(args.write_enr_output(&enr).is_err());
+        assert!(!output.exists());
+        fs::write(&output, "previous snapshot").unwrap();
+        let wildcard = Enr::builder()
+            .ip4(Ipv4Addr::UNSPECIFIED)
+            .ip6(std::net::Ipv6Addr::UNSPECIFIED)
+            .build(&key)
+            .unwrap();
+        for invalid in [enr, wildcard] {
+            assert!(args.write_enr_output(&invalid).is_err());
+            assert_eq!(fs::read_to_string(&output).unwrap(), "previous snapshot");
         }
     }
 

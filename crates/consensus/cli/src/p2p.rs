@@ -661,7 +661,9 @@ impl P2PArgs {
             discovery_listening_address.into(),
             self.static_ip().is_some(),
         );
-        if discovery_address.ip.is_unspecified() && BootNodes::from_chain_id(l2_chain_id).is_empty()
+        // Discovery uses the rollup chain, which a config file can override independently of --chain.
+        if discovery_address.ip.is_unspecified()
+            && BootNodes::from_chain_id(config.l2_chain_id.id()).is_empty()
         {
             warn!(
                 target: "p2p::config",
@@ -1316,7 +1318,9 @@ mod tests {
     #[case::wildcard_v4("0.0.0.0", None, None, None)]
     #[case::wildcard_v6("::", None, None, None)]
     #[case::specific("127.0.0.1", None, None, Some("127.0.0.1"))]
+    #[case::specific_v6("::1", None, None, Some("::1"))]
     #[case::static_ip("0.0.0.0", Some("192.0.2.1"), None, Some("192.0.2.1"))]
+    #[case::static_v6("::", Some("2001:db8::1"), None, Some("2001:db8::1"))]
     #[case::port_override("0.0.0.0", None, Some(9333), None)]
     #[tokio::test]
     async fn test_gossip_start_preserves_enr_address(
