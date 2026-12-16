@@ -19,8 +19,8 @@ use crate::{PredicateContext, ValidityConditions, ValidityOperator, ValidityPred
 pub const DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD: usize = 2;
 
 /// The number of distinct masks an ordered bucket indexes per comparison kind. Predicates with
-/// any further mask share one set that every write to the bucket's location wakes, so a write
-/// costs the same however many masks are parked.
+/// any further mask share one set that every write to the bucket's location wakes, so the groups a
+/// write walks do not grow with the number of parked masks.
 pub const MAX_ORDERED_BUCKET_MASKS: usize = 16;
 
 /// Location that currently blocks a parked validity predicate.
