@@ -12,7 +12,7 @@ use base_common_genesis::RollupConfig;
 use base_common_rpc_types_engine::{
     BaseExecutionPayload, BaseExecutionPayloadEnvelope, BaseExecutionPayloadSidecar,
 };
-use base_protocol::{BaseTimeUpdateTx, L2BlockInfo};
+use base_protocol::{BaseTimeUpdateTx, BlockInfo, L2BlockInfo};
 use tokio::sync::mpsc;
 
 use crate::{
@@ -91,6 +91,12 @@ pub struct InsertTask<EngineClient_: EngineClient> {
     drop_invalid_payload: bool,
     /// Optional response channel used by callers that need insertion acknowledgement.
     result_tx: Option<mpsc::Sender<InsertTaskResult>>,
+    /// Whether this payload was just sealed locally by this node's own execution engine.
+    /// When true, `execute_with_result` attempts `SynchronizeTask` (`FCU`) directly before
+    /// calling `engine_newPayload` (falling back to `newPayload` + `FCU` if the EL returns
+    /// `Syncing`), avoiding redundant re-validation of locally-built blocks already inserted
+    /// via `InsertExecutedBlock`.
+    local_self_built: bool,
 }
 
 impl<EngineClient_: EngineClient> InsertTask<EngineClient_> {
@@ -109,6 +115,7 @@ impl<EngineClient_: EngineClient> InsertTask<EngineClient_> {
             payload_policy: InsertPayloadPolicy::ExtendingOnly,
             drop_invalid_payload: false,
             result_tx: None,
+            local_self_built: false,
         }
     }
 
@@ -126,6 +133,7 @@ impl<EngineClient_: EngineClient> InsertTask<EngineClient_> {
             payload_policy: InsertPayloadPolicy::ExtendingOnly,
             drop_invalid_payload: true,
             result_tx: None,
+            local_self_built: false,
         }
     }
 
@@ -144,6 +152,28 @@ impl<EngineClient_: EngineClient> InsertTask<EngineClient_> {
             payload_policy: InsertPayloadPolicy::ExtendingOnly,
             drop_invalid_payload: true,
             result_tx: Some(result_tx),
+            local_self_built: false,
+        }
+    }
+
+    /// Creates a new task to insert a locally self-built unsafe payload with acknowledgement.
+    /// Attempts canonicalization via `FCU` first and falls back to `newPayload` + `FCU` if the
+    /// block is not yet present in the EL's tree.
+    pub const fn local_unsafe_payload_with_result(
+        client: Arc<EngineClient_>,
+        rollup_config: Arc<RollupConfig>,
+        envelope: BaseExecutionPayloadEnvelope,
+        result_tx: mpsc::Sender<InsertTaskResult>,
+    ) -> Self {
+        Self {
+            client,
+            rollup_config,
+            envelope,
+            payload_safety: InsertPayloadSafety::Unsafe,
+            payload_policy: InsertPayloadPolicy::ExtendingOnly,
+            drop_invalid_payload: true,
+            result_tx: Some(result_tx),
+            local_self_built: true,
         }
     }
 
@@ -161,6 +191,7 @@ impl<EngineClient_: EngineClient> InsertTask<EngineClient_> {
             payload_policy: InsertPayloadPolicy::Authoritative,
             drop_invalid_payload: false,
             result_tx: None,
+            local_self_built: false,
         }
     }
 
@@ -240,46 +271,122 @@ impl<EngineClient_: EngineClient> InsertTask<EngineClient_> {
         let time_start = Instant::now();
 
         // Form a block ref before insertion so stale unsafe payloads can be dropped before import.
+        // Locally self-built payloads were just sealed by our own EL, so we avoid cloning and
+        // re-decoding every transaction; external payloads preserve full `try_into_block` checks.
         let parent_beacon_block_root = self.envelope.parent_beacon_block_root.unwrap_or_default();
-        let execution_payload = self.envelope.execution_payload.clone();
-        let block: BaseBlock = match &execution_payload {
-            BaseExecutionPayload::V1(payload) => BaseExecutionPayload::V1(payload.clone())
-                .try_into_block()
-                .map_err(InsertTaskError::FromBlockError)?,
-            BaseExecutionPayload::V2(payload) => BaseExecutionPayload::V2(payload.clone())
-                .try_into_block()
-                .map_err(InsertTaskError::FromBlockError)?,
-            BaseExecutionPayload::V3(payload) => BaseExecutionPayload::V3(payload.clone())
-                .try_into_block_with_sidecar(&BaseExecutionPayloadSidecar::v3(
-                    CancunPayloadFields::new(parent_beacon_block_root, vec![]),
-                ))
-                .map_err(InsertTaskError::FromBlockError)?,
-            BaseExecutionPayload::V4(payload) => BaseExecutionPayload::V4(payload.clone())
-                .try_into_block_with_sidecar(&BaseExecutionPayloadSidecar::v4(
-                    CancunPayloadFields::new(parent_beacon_block_root, vec![]),
-                    PraguePayloadFields::new(EMPTY_REQUESTS_HASH),
-                ))
-                .map_err(InsertTaskError::FromBlockError)?,
+        let new_block_ref = if self.local_self_built {
+            let payload = &self.envelope.execution_payload;
+            let block_info = BlockInfo::new(
+                payload.block_hash(),
+                payload.block_number(),
+                payload.parent_hash(),
+                payload.timestamp(),
+            );
+            let block_ref = L2BlockInfo::from_block_info_and_raw_first_tx(
+                block_info,
+                payload.transactions().first(),
+                &self.rollup_config.genesis,
+            )
+            .map_err(InsertTaskError::L2BlockInfoConstruction)?;
+            if !self.is_unsafe_payload_applicable(state, &block_ref) {
+                return Ok(state.sync_state.unsafe_head());
+            }
+            BaseTimeUpdateTx::validate_raw_block_timestamp(
+                &self.rollup_config,
+                payload.transactions(),
+                block_info.number,
+                block_info.timestamp,
+            )?;
+            block_ref
+        } else {
+            let execution_payload = &self.envelope.execution_payload;
+            let block: BaseBlock = match execution_payload {
+                BaseExecutionPayload::V1(payload) => BaseExecutionPayload::V1(payload.clone())
+                    .try_into_block()
+                    .map_err(InsertTaskError::FromBlockError)?,
+                BaseExecutionPayload::V2(payload) => BaseExecutionPayload::V2(payload.clone())
+                    .try_into_block()
+                    .map_err(InsertTaskError::FromBlockError)?,
+                BaseExecutionPayload::V3(payload) => BaseExecutionPayload::V3(payload.clone())
+                    .try_into_block_with_sidecar(&BaseExecutionPayloadSidecar::v3(
+                        CancunPayloadFields::new(parent_beacon_block_root, vec![]),
+                    ))
+                    .map_err(InsertTaskError::FromBlockError)?,
+                BaseExecutionPayload::V4(payload) => BaseExecutionPayload::V4(payload.clone())
+                    .try_into_block_with_sidecar(&BaseExecutionPayloadSidecar::v4(
+                        CancunPayloadFields::new(parent_beacon_block_root, vec![]),
+                        PraguePayloadFields::new(EMPTY_REQUESTS_HASH),
+                    ))
+                    .map_err(InsertTaskError::FromBlockError)?,
+            };
+            let block_ref =
+                L2BlockInfo::from_block_and_genesis(&block, &self.rollup_config.genesis)
+                    .map_err(InsertTaskError::L2BlockInfoConstruction)?;
+            if !self.is_unsafe_payload_applicable(state, &block_ref) {
+                return Ok(state.sync_state.unsafe_head());
+            }
+            BaseTimeUpdateTx::validate_block_timestamp(
+                &self.rollup_config,
+                &block.body.transactions,
+                block.header.number,
+                block.header.timestamp,
+            )?;
+            block_ref
         };
 
-        let new_block_ref =
-            L2BlockInfo::from_block_and_genesis(&block, &self.rollup_config.genesis)
-                .map_err(InsertTaskError::L2BlockInfoConstruction)?;
+        let advances_safe_head = self.payload_safety.advances_safe_head();
+        let state_update = EngineSyncStateUpdate {
+            unsafe_head: Some(new_block_ref),
+            local_safe_head: advances_safe_head.then_some(new_block_ref),
+            safe_head: advances_safe_head.then_some(new_block_ref),
+            ..Default::default()
+        };
+        let make_sync_task = || {
+            if self.payload_policy.is_authoritative() {
+                SynchronizeTask::new_forced(
+                    Arc::clone(&self.client),
+                    Arc::clone(&self.rollup_config),
+                    state_update,
+                )
+            } else {
+                SynchronizeTask::new(
+                    Arc::clone(&self.client),
+                    Arc::clone(&self.rollup_config),
+                    state_update,
+                )
+            }
+        };
 
-        if !self.is_unsafe_payload_applicable(state, &new_block_ref) {
-            return Ok(state.sync_state.unsafe_head());
+        // Fast path for locally self-built payloads: our own EL already pre-inserted the executed
+        // block into its engine tree on `getPayload`, so FCU can canonicalize it directly without
+        // re-decoding and re-hashing every transaction in `newPayload`. If the EL returns Syncing
+        // (e.g. async race, eviction, or remote EL), fall back cleanly to `newPayload` + `FCU`.
+        if self.local_self_built {
+            make_sync_task().execute(state).await?;
+            if state.sync_state.unsafe_head() == new_block_ref {
+                let total_duration = time_start.elapsed();
+                info!(
+                    target: "engine",
+                    hash = %new_block_ref.block_info.hash,
+                    number = new_block_ref.block_info.number,
+                    payload_safety = self.payload_safety.as_label(),
+                    payload_policy = self.payload_policy.as_label(),
+                    total_duration = ?total_duration,
+                    "Inserted locally self-built payload via FCU fast path"
+                );
+                return Ok(new_block_ref);
+            }
+            debug!(
+                target: "engine",
+                hash = %new_block_ref.block_info.hash,
+                number = new_block_ref.block_info.number,
+                "Local self-built FCU fast path returned Syncing; falling back to newPayload"
+            );
         }
 
-        BaseTimeUpdateTx::validate_block_timestamp(
-            &self.rollup_config,
-            &block.body.transactions,
-            block.header.number,
-            block.header.timestamp,
-        )?;
-
-        // Insert the new payload.
+        // Insert the new payload (cloning only when `newPayload` is actually needed).
         let insert_time_start = Instant::now();
-        let response = match execution_payload {
+        let response = match self.envelope.execution_payload.clone() {
             BaseExecutionPayload::V1(payload) => {
                 let payload_input =
                     ExecutionPayloadInputV2 { execution_payload: payload, withdrawals: None };
@@ -319,28 +426,8 @@ impl<EngineClient_: EngineClient> InsertTask<EngineClient_> {
         }
         let insert_duration = insert_time_start.elapsed();
 
-        let advances_safe_head = self.payload_safety.advances_safe_head();
         // Send a FCU to canonicalize the imported block.
-        let state_update = EngineSyncStateUpdate {
-            unsafe_head: Some(new_block_ref),
-            local_safe_head: advances_safe_head.then_some(new_block_ref),
-            safe_head: advances_safe_head.then_some(new_block_ref),
-            ..Default::default()
-        };
-        let synchronize_task = if self.payload_policy.is_authoritative() {
-            SynchronizeTask::new_forced(
-                Arc::clone(&self.client),
-                Arc::clone(&self.rollup_config),
-                state_update,
-            )
-        } else {
-            SynchronizeTask::new(
-                Arc::clone(&self.client),
-                Arc::clone(&self.rollup_config),
-                state_update,
-            )
-        };
-        synchronize_task.execute(state).await?;
+        make_sync_task().execute(state).await?;
 
         if (self.result_tx.is_some() || self.payload_policy.is_authoritative())
             && state.sync_state.unsafe_head() != new_block_ref
@@ -985,5 +1072,61 @@ mod tests {
 
         assert!(matches!(result, Err(InsertTaskError::EmptyAuthoritativePayloads)));
         assert_eq!(engine.state(), &initial_state);
+    }
+
+    #[tokio::test]
+    async fn local_self_built_fast_path_skips_new_payload_when_fcu_returns_valid() {
+        let config = Arc::new(base_common_genesis::RollupConfig::default());
+        let envelope = BaseExecutionPayloadEnvelope {
+            parent_beacon_block_root: None,
+            execution_payload: bedrock_payload(1),
+        };
+        let mut state = TestEngineStateBuilder::new().build();
+        // Client configured ONLY with FCU=Valid (no new_payload response): if new_payload were
+        // called, the mock client would fail.
+        let client = Arc::new(
+            test_engine_client_builder()
+                .with_fork_choice_updated_v3_response(valid_forkchoice_updated())
+                .build(),
+        );
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let inserted = InsertTask::local_unsafe_payload_with_result(client, config, envelope, tx)
+            .execute_with_result(&mut state)
+            .await
+            .expect("local self-built fast path should canonicalize via FCU without newPayload");
+        assert_eq!(inserted.block_info.number, 1);
+        assert_eq!(state.sync_state.unsafe_head(), inserted);
+    }
+
+    #[tokio::test]
+    async fn local_self_built_fast_path_falls_back_to_new_payload_when_fcu_returns_syncing() {
+        let config = Arc::new(base_common_genesis::RollupConfig::default());
+        let envelope = BaseExecutionPayloadEnvelope {
+            parent_beacon_block_root: None,
+            execution_payload: bedrock_payload(1),
+        };
+        let mut state = TestEngineStateBuilder::new().build();
+        let syncing_fcu = ForkchoiceUpdated {
+            payload_status: PayloadStatus {
+                status: PayloadStatusEnum::Syncing,
+                latest_valid_hash: None,
+            },
+            payload_id: None,
+        };
+        let client = Arc::new(
+            test_engine_client_builder()
+                .with_fork_choice_updated_v3_response(syncing_fcu)
+                .with_new_payload_v2_response(valid_payload_status())
+                .build(),
+        );
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        // First FCU returns Syncing -> task must fall back to newPayload; second FCU still Syncing
+        // yields ForkchoiceUpdateDidNotApply, proving fallback ran without falsely advancing state.
+        let res =
+            InsertTask::local_unsafe_payload_with_result(Arc::clone(&client), config, envelope, tx)
+                .execute_with_result(&mut state)
+                .await;
+        assert!(matches!(res, Err(InsertTaskError::ForkchoiceUpdateDidNotApply)));
+        assert!(client.last_new_payload_v2().await.is_some(), "fallback must invoke new_payload");
     }
 }

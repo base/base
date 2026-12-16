@@ -418,7 +418,7 @@ where
         }
         let task = match result_tx {
             Some(result_tx) => {
-                EngineTask::Insert(Box::new(InsertTask::unsafe_payload_with_result(
+                EngineTask::Insert(Box::new(InsertTask::local_unsafe_payload_with_result(
                     Arc::clone(&self.client),
                     Arc::clone(&self.rollup),
                     envelope,
