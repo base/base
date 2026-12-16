@@ -666,37 +666,18 @@ impl<Txs> Builder<'_, Txs> {
             }
             // Not cached: a reorg can lower the sender's nonce and make the transaction valid again.
             if !info.nonce_too_low_txs.is_empty() {
-                // Only nonces the parent state already used are pruned. An earlier transaction in
-                // this build, such as an EIP-7702 authorization, can raise a sender's nonce in a
-                // block that never lands.
-                let transitions = builder.evm_mut().db_mut().transition_state.as_ref();
-                let stale: Vec<TxHash> = std::mem::take(&mut info.nonce_too_low_txs)
-                    .into_iter()
-                    .filter(|(_, sender, nonce)| {
-                        transitions.and_then(|state| state.transitions.get(sender)).is_none_or(
-                            |account| {
-                                account
-                                    .previous_info
-                                    .as_ref()
-                                    .is_some_and(|parent| parent.nonce > *nonce)
-                            },
-                        )
-                    })
-                    .map(|(hash, ..)| hash)
-                    .collect();
+                let stale = std::mem::take(&mut info.nonce_too_low_txs);
                 let count = stale.len();
-                if !stale.is_empty() {
-                    MeteringProvider::remove(
-                        ctx.builder_config.resource_metering.provider.as_ref(),
-                        &stale,
-                    );
-                    evict_nonce_too_low(stale);
-                    debug!(
-                        target: "payload_builder",
-                        count,
-                        "evicted nonce too low transactions from pool",
-                    );
-                }
+                MeteringProvider::remove(
+                    ctx.builder_config.resource_metering.provider.as_ref(),
+                    &stale,
+                );
+                evict_nonce_too_low(stale);
+                debug!(
+                    target: "payload_builder",
+                    count,
+                    "evicted nonce too low transactions from pool",
+                );
             }
             if cancelled.is_some() {
                 return Ok(BuildOutcomeKind::Cancelled);
@@ -917,14 +898,13 @@ pub struct ExecutionInfo {
     /// rise or a balance drop. They are removed from the pool so later builds do not retry them,
     /// but are not cached as rejected: once funded, the sender can resubmit.
     pub unpayable_validity_txs: Vec<TxHash>,
-    /// Hash, sender and nonce of standard protocol-nonce transactions whose nonce is below the
-    /// sender's nonce in this build. Those the parent state already passed are removed from the
-    /// pool but not cached, since a reorg can make them valid again.
+    /// Standard protocol-nonce transactions whose nonce the parent state already used. They are
+    /// removed from the pool but not cached, since a reorg can make them valid again.
     ///
     /// Validity and 2D-nonce transactions are skipped but never listed. A validity transaction
     /// can be the pool's only link to the sender's later standard transactions, which pruning it
     /// would leave queued; its block-number expiry removes it instead.
-    pub nonce_too_low_txs: Vec<(TxHash, Address, u64)>,
+    pub nonce_too_low_txs: Vec<TxHash>,
 }
 
 impl ExecutionInfo {
@@ -964,6 +944,29 @@ impl ExecutionInfo {
             self.unpayable_validity_txs.push(tx_hash);
         }
         holds_at_parent
+    }
+
+    /// Records a nonce-too-low transaction so the build removes it from the pool, when the parent
+    /// state already used its nonce: `transitions`, this block's changes so far, either did not
+    /// touch the sender or started from a parent nonce above `nonce`. An earlier transaction in
+    /// this block, such as an EIP-7702 authorization, can raise the sender's nonce in a block
+    /// that never lands, so its transaction is not recorded. Returns whether it was recorded.
+    pub fn record_nonce_too_low_tx(
+        &mut self,
+        tx_hash: TxHash,
+        sender: Address,
+        nonce: u64,
+        transitions: Option<&TransitionState>,
+    ) -> bool {
+        let used_at_parent = transitions.is_some_and(|state| {
+            state.transitions.get(&sender).is_none_or(|transition| {
+                transition.previous_info.as_ref().is_some_and(|parent| parent.nonce > nonce)
+            })
+        });
+        if used_at_parent {
+            self.nonce_too_low_txs.push(tx_hash);
+        }
+        used_at_parent
     }
 
     /// Returns true if the transaction would exceed the block limits:
@@ -1257,9 +1260,8 @@ where
     /// [`ExecutionInfo::permanently_rejected_txs`] for the payload job to remove from the
     /// pool and insert into [`crate::config::BaseBuilderConfig::rejection_cache`] after this scan.
     /// Later jobs sharing that cache skip the hash even if the pool has it again.
-    /// Nonce-too-low standard protocol-nonce transactions are recorded on
-    /// [`ExecutionInfo::nonce_too_low_txs`]; the payload job removes those whose nonce the parent
-    /// state already used.
+    /// Nonce-too-low standard protocol-nonce transactions whose nonce the parent state already
+    /// used are recorded on [`ExecutionInfo::nonce_too_low_txs`] for the payload job to remove.
     /// Nonce-lane descendants are skipped for this scan via `mark_invalid`.
     /// Block-scope excludes only skip the current iterator.
     ///
@@ -1776,7 +1778,12 @@ where
                     if error.is_nonce_too_low() {
                         trace!(target: "payload_builder", %error, ?tx, "skipping nonce too low transaction");
                         if PoolStore::of(&pooled.transaction) == PoolStore::Protocol {
-                            info.nonce_too_low_txs.push((tx_hash, tx.signer(), tx.nonce()));
+                            info.record_nonce_too_low_tx(
+                                tx_hash,
+                                tx.signer(),
+                                tx.nonce(),
+                                builder.evm_mut().db_mut().transition_state.as_ref(),
+                            );
                         }
                         if has_validity_predicates {
                             self.emit_validity_rejection(
@@ -4118,6 +4125,22 @@ mod tests {
         assert_eq!(included_tx_count(outcome), 2);
         assert!(rejected.is_empty());
         assert_eq!(evicted, vec![used_hash]);
+    }
+
+    #[test]
+    fn nonce_too_low_tx_is_recorded_only_with_transition_tracking() {
+        let sender = Address::repeat_byte(0xa5);
+        let mut info = ExecutionInfo::new();
+
+        // Without bundle tracking the build cannot tell an in-block nonce rise from a used
+        // parent nonce, so it keeps the transaction.
+        assert!(!info.record_nonce_too_low_tx(B256::repeat_byte(1), sender, 0, None));
+        assert!(info.nonce_too_low_txs.is_empty());
+
+        // Tracked and untouched in this block: the parent state used the nonce.
+        let untouched = TransitionState::default();
+        assert!(info.record_nonce_too_low_tx(B256::repeat_byte(2), sender, 0, Some(&untouched)));
+        assert_eq!(info.nonce_too_low_txs, vec![B256::repeat_byte(2)]);
     }
 
     #[test]
