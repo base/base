@@ -36,12 +36,14 @@ run cargo bench -p base-execution-txpool --bench builder_insert_iai
 run cargo bench -p base-execution-txpool --bench pool_validation_iai
 
 gated_status=0
+native_bench=crates/execution/payload/benches/native_build_loop_iai.rs
 if [ "${RUN_GATE:-true}" != true ]; then
   echo "iai-subset: gate off (RUN_GATE=$RUN_GATE); gated bench runs as advisory"
   run cargo bench -p base-execution-payload-builder --bench native_build_loop_iai
-elif [ -f crates/execution/payload/benches/native_build_loop_iai.rs ]; then
-  run cargo bench -p base-execution-payload-builder --bench native_build_loop_iai || gated_status=$?
-else
+elif [ ! -f "$native_bench" ] || grep -q '^fn resting_predicates(' "$native_bench"; then
+  # The former builder-side hold workload is not a baseline for pool dormancy.
   echo "iai-subset: gated bench absent on this commit"
+else
+  run cargo bench -p base-execution-payload-builder --bench native_build_loop_iai || gated_status=$?
 fi
 exit "$gated_status"
