@@ -9373,7 +9373,7 @@ mod tests {
             #[case] fee: u128,
             #[case] underpriced: bool,
         ) {
-            let (pool, client) = pool_dormancy_pool();
+            let (pool, client) = build_integration_pool();
             let signer = funded_signer(&client);
             let incumbent = gated(signed_1559_with_fees(&signer, 0, 1_000, 1_000), slot_is_one());
             let cost = *incumbent.cost();
@@ -9458,7 +9458,7 @@ mod tests {
         /// build had no room for is offered behind it again in the next.
         #[tokio::test]
         async fn a_stale_validity_head_bridges_its_standard_descendant_in_every_build() {
-            let (pool, client) = pool_dormancy_pool();
+            let (pool, client) = build_integration_pool();
             let signer = funded_signer(&client);
             // The canonical nonce moves to 1 while the validator's state still reads 0.
             commit_block(&pool, 1, vec![account_at(signer.address(), 1)], Vec::new());
