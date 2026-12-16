@@ -25,9 +25,6 @@ base_metrics::define_metrics! {
     #[describe("Total preimage accesses through the recording oracle")]
     preimage_accesses_total: counter,
 
-    #[describe("Offline backend key-not-found events")]
-    offline_misses_total: counter,
-
     #[describe("Currently in-flight proof requests")]
     in_flight_proofs: gauge,
 

@@ -16,7 +16,7 @@ use base_prover_service_protocol::{
 };
 use base_retry::{DEFAULT_UNBOUNDED_INITIAL_DELAY, DEFAULT_UNBOUNDED_MAX_DELAY, RetryConfig};
 use thiserror::Error;
-use tokio::{task::JoinHandle, time::sleep};
+use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
@@ -62,17 +62,6 @@ impl<Client> ProofSubmitter<Client> {
                 DEFAULT_UNBOUNDED_MAX_DELAY,
             ),
         }
-    }
-
-    /// Sets the retry backoff config.
-    pub const fn with_backoff_config(mut self, backoff: RetryConfig) -> Self {
-        self.backoff = backoff;
-        self
-    }
-
-    /// Returns the configured retry backoff.
-    pub const fn backoff_config(&self) -> RetryConfig {
-        self.backoff
     }
 
     /// Returns the underlying worker client.
@@ -123,51 +112,6 @@ where
                 Err(error)
             }
         }
-    }
-
-    /// Submits a generated proof through the worker API once.
-    pub async fn submit_once(
-        &self,
-        request: WorkerSubmitProofRequest,
-    ) -> Result<WorkerSubmitProofResponse, ProofSubmitterError> {
-        let session_id = request.session_id.clone();
-        let lock_id = request.lock_id.clone();
-        let worker_id = request.worker_id.clone();
-
-        match self.client.submit_proof(request).await {
-            Ok(response) => {
-                info!(
-                    session_id = %session_id,
-                    lock_id = %lock_id,
-                    worker_id = %worker_id,
-                    "proof submission delivered"
-                );
-                Ok(response)
-            }
-            Err(error) => {
-                warn!(
-                    session_id = %session_id,
-                    lock_id = %lock_id,
-                    worker_id = %worker_id,
-                    error = %error,
-                    "proof submission failed"
-                );
-                Err(ProofSubmitterError::Submit(error))
-            }
-        }
-    }
-
-    /// Submits a generated proof through the worker API until delivered or permanently rejected.
-    ///
-    /// This adds a long-lived delivery loop around the worker client's per-call retry budget. Each
-    /// delivery attempt delegates to the client once; concrete clients may perform bounded RPC
-    /// retries internally before returning a retryable error to this loop.
-    pub async fn submit_until_delivered(
-        &self,
-        request: WorkerSubmitProofRequest,
-    ) -> Result<WorkerSubmitProofResponse, ProofSubmitterError> {
-        let cancel = CancellationToken::new();
-        self.submit_until_delivered_or_cancelled(request, &cancel).await
     }
 
     /// Submits a generated proof until success or cooperative cancellation.
@@ -293,24 +237,6 @@ where
     }
 }
 
-impl<Client> ProofSubmitter<Client>
-where
-    Client: Clone + ProverWorkerProvider + 'static,
-{
-    /// Spawns proof submission as an async Tokio task.
-    #[must_use = "dropping the JoinHandle detaches the submission task"]
-    pub fn spawn_until_delivered(
-        &self,
-        request: WorkerSubmitProofRequest,
-        cancel: CancellationToken,
-    ) -> JoinHandle<Result<WorkerSubmitProofResponse, ProofSubmitterError>> {
-        let submitter = self.clone();
-        tokio::spawn(async move {
-            submitter.submit_until_delivered_or_cancelled(request, &cancel).await
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -335,6 +261,13 @@ mod tests {
         }
     }
 
+    fn test_submitter(
+        client: MockWorkerClient,
+        backoff: RetryConfig,
+    ) -> ProofSubmitter<MockWorkerClient> {
+        ProofSubmitter { client, backoff }
+    }
+
     fn submit_request() -> WorkerSubmitProofRequest {
         WorkerSubmitProofRequest {
             session_id: "session-1".to_owned(),
@@ -353,8 +286,10 @@ mod tests {
         let client = MockWorkerClient::compressed();
         let submitter = ProofSubmitter::new(client.clone());
 
-        let response =
-            submitter.submit_once(submit_request()).await.expect("submission should succeed");
+        let response = submitter
+            .submit_until_delivered_or_cancelled(submit_request(), &CancellationToken::new())
+            .await
+            .expect("submission should succeed");
 
         assert_eq!(response.job.status, ProofJobStatus::Succeeded);
         assert_eq!(client.submission_count(), 1);
@@ -368,10 +303,10 @@ mod tests {
     async fn submitter_retries_retryable_failures_until_delivered() {
         let client = MockWorkerClient::compressed()
             .with_submission_errors([retryable_error(), retryable_error()]);
-        let submitter = ProofSubmitter::new(client.clone()).with_backoff_config(fast_backoff());
+        let submitter = test_submitter(client.clone(), fast_backoff());
 
         let response = submitter
-            .submit_until_delivered(submit_request())
+            .submit_until_delivered_or_cancelled(submit_request(), &CancellationToken::new())
             .await
             .expect("retryable failures should eventually deliver");
 
@@ -382,9 +317,11 @@ mod tests {
     #[tokio::test]
     async fn submitter_stops_on_non_retryable_error() {
         let client = MockWorkerClient::compressed().with_submission_errors([non_retryable_error()]);
-        let submitter = ProofSubmitter::new(client.clone()).with_backoff_config(fast_backoff());
+        let submitter = test_submitter(client.clone(), fast_backoff());
 
-        let result = submitter.submit_until_delivered(submit_request()).await;
+        let result = submitter
+            .submit_until_delivered_or_cancelled(submit_request(), &CancellationToken::new())
+            .await;
 
         assert!(matches!(result, Err(ProofSubmitterError::Submit(_))));
         assert_eq!(client.submission_count(), 1);
@@ -406,7 +343,8 @@ mod tests {
     #[tokio::test]
     async fn submitter_stops_when_cancelled_during_retry_backoff() {
         let client = MockWorkerClient::compressed().with_submission_errors([retryable_error()]);
-        let submitter = ProofSubmitter::new(client.clone()).with_backoff_config(
+        let submitter = test_submitter(
+            client.clone(),
             RetryConfig::unbounded(Duration::from_secs(60), Duration::from_secs(60)),
         );
         let cancel = CancellationToken::new();
@@ -432,41 +370,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn spawned_submitter_delivers_successfully() {
-        let client = MockWorkerClient::compressed();
-        let submitter = ProofSubmitter::new(client.clone());
-
-        let handle = submitter.spawn_until_delivered(submit_request(), CancellationToken::new());
-        let response = handle
-            .await
-            .expect("submission task should not panic")
-            .expect("submission should eventually succeed");
-
-        assert_eq!(response.job.status, ProofJobStatus::Succeeded);
-        assert_eq!(client.submission_count(), 1);
-    }
-
-    #[tokio::test]
-    async fn spawned_submitter_stops_when_cancelled_before_submission() {
-        let client = MockWorkerClient::compressed();
-        let submitter = ProofSubmitter::new(client.clone());
-        let cancel = CancellationToken::new();
-        cancel.cancel();
-
-        let handle = submitter.spawn_until_delivered(submit_request(), cancel);
-        let result = timeout(Duration::from_secs(1), handle)
-            .await
-            .expect("cancelled submission task should finish")
-            .expect("submission task should not panic");
-
-        assert!(matches!(result, Err(ProofSubmitterError::Cancelled)));
-        assert_eq!(client.submission_count(), 0);
-    }
-
-    #[tokio::test]
     async fn task_controller_cancels_and_drains_spawned_submission() {
         let client = MockWorkerClient::compressed().with_submission_errors([retryable_error()]);
-        let submitter = ProofSubmitter::new(client.clone()).with_backoff_config(
+        let submitter = test_submitter(
+            client.clone(),
             RetryConfig::unbounded(Duration::from_secs(60), Duration::from_secs(60)),
         );
         let controller = ProofTaskController::new();
@@ -507,7 +414,8 @@ mod tests {
         // 2s, which spans many heartbeat intervals.
         let client = MockWorkerClient::compressed()
             .with_submission_errors([retryable_error(), retryable_error()]);
-        let submitter = ProofSubmitter::new(client.clone()).with_backoff_config(
+        let submitter = test_submitter(
+            client.clone(),
             RetryConfig::unbounded(Duration::from_secs(1), Duration::from_secs(1)),
         );
         let controller = ProofTaskController::new();
@@ -542,8 +450,8 @@ mod tests {
         let failing_attempts = RENEWAL_BUDGET.as_secs() / SUBMIT_BACKOFF.as_secs() * 2;
         let client = MockWorkerClient::compressed()
             .with_submission_errors((0..failing_attempts).map(|_| retryable_error()));
-        let submitter = ProofSubmitter::new(client.clone())
-            .with_backoff_config(RetryConfig::unbounded(SUBMIT_BACKOFF, SUBMIT_BACKOFF));
+        let submitter =
+            test_submitter(client.clone(), RetryConfig::unbounded(SUBMIT_BACKOFF, SUBMIT_BACKOFF));
         let controller = ProofTaskController::new().with_max_delivery_lease_renewal(RENEWAL_BUDGET);
         controller
             .spawn_submission(
@@ -571,7 +479,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn task_controller_stops_renewing_claim_when_submission_cancelled() {
         let client = MockWorkerClient::compressed().with_submission_errors([retryable_error()]);
-        let submitter = ProofSubmitter::new(client.clone()).with_backoff_config(
+        let submitter = test_submitter(
+            client.clone(),
             RetryConfig::unbounded(Duration::from_secs(60), Duration::from_secs(60)),
         );
         let controller = ProofTaskController::new();
@@ -605,10 +514,7 @@ mod tests {
     const LONG_DELIVERY_BACKOFF: Duration = Duration::from_secs(1);
 
     fn long_delivery_submitter(client: MockWorkerClient) -> ProofSubmitter<MockWorkerClient> {
-        ProofSubmitter::new(client).with_backoff_config(RetryConfig::unbounded(
-            LONG_DELIVERY_BACKOFF,
-            LONG_DELIVERY_BACKOFF,
-        ))
+        test_submitter(client, RetryConfig::unbounded(LONG_DELIVERY_BACKOFF, LONG_DELIVERY_BACKOFF))
     }
 
     #[tokio::test(start_paused = true)]
@@ -671,7 +577,8 @@ mod tests {
         const LONG_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 
         let client = MockWorkerClient::compressed().with_submission_errors([retryable_error()]);
-        let submitter = ProofSubmitter::new(client.clone()).with_backoff_config(
+        let submitter = test_submitter(
+            client.clone(),
             RetryConfig::unbounded(LONG_HEARTBEAT_INTERVAL, LONG_HEARTBEAT_INTERVAL),
         );
         let lease = ClaimLease::new(Some(

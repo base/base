@@ -16,7 +16,7 @@ use base_prover_service_protocol::{
 };
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore},
-    task::{JoinError, JoinHandle, JoinSet},
+    task::{JoinError, JoinSet},
     time::{Instant, sleep_until},
 };
 use tokio_util::sync::CancellationToken;
@@ -370,13 +370,6 @@ where
             worker_kind = self.config.claim_filter.log_label(),
             "job discovery stopped"
         );
-    }
-
-    /// Spawns the discovery loop as a Tokio task.
-    pub fn spawn_until_cancelled(self, cancel: CancellationToken) -> JoinHandle<()> {
-        tokio::spawn(async move {
-            self.run_until_cancelled(cancel).await;
-        })
     }
 
     /// Waits for generator capacity, then claims at most one proof job.

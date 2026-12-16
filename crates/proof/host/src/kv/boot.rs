@@ -4,25 +4,29 @@ use base_proof::{
     L2_CHAIN_ID_KEY, L2_CLAIM_BLOCK_NUMBER_KEY, L2_CLAIM_KEY, L2_OUTPUT_ROOT_KEY,
     L2_ROLLUP_CONFIG_KEY, L2_SCHEDULE_BLOCK_NUMBER_KEY, PROPOSER_KEY,
 };
-use base_proof_preimage::PreimageKey;
+use base_proof_preimage::{PreimageKey, PreimageKeyType};
 
-use crate::{HostConfig, KeyValueStore, Result};
+use crate::{HostConfig, KeyValueStore, MemoryKeyValueStore, Result};
 
-/// A read-only key-value store that serves boot parameters from [`HostConfig`].
+/// Serves immutable local boot parameters and caches fetched preimages separately.
 #[derive(Debug)]
 pub struct BootKeyValueStore {
     cfg: HostConfig,
+    cache: MemoryKeyValueStore,
 }
 
 impl BootKeyValueStore {
     /// Creates a new [`BootKeyValueStore`].
-    pub const fn new(cfg: HostConfig) -> Self {
-        Self { cfg }
+    pub fn new(cfg: HostConfig) -> Self {
+        Self { cfg, cache: MemoryKeyValueStore::new() }
     }
 }
 
 impl KeyValueStore for BootKeyValueStore {
     fn get(&self, key: B256) -> Option<Vec<u8>> {
+        if PreimageKeyType::try_from(key[0]).ok()? != PreimageKeyType::Local {
+            return self.cache.get(key);
+        }
         let preimage_key = PreimageKey::try_from(*key).ok()?;
         match preimage_key.key_value() {
             L1_HEAD_KEY => Some(self.cfg.request.l1_head.to_vec()),
@@ -47,7 +51,7 @@ impl KeyValueStore for BootKeyValueStore {
         }
     }
 
-    fn set(&mut self, _: B256, _: Vec<u8>) -> Result<()> {
-        Err(crate::HostError::Custom("BootKeyValueStore is read-only".into()))
+    fn set(&mut self, key: B256, value: Vec<u8>) -> Result<()> {
+        self.cache.set(key, value)
     }
 }

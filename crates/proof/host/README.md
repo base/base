@@ -6,10 +6,7 @@ Generic host-side infrastructure for the Base fault proof host.
 
 Manages the host side of the preimage oracle protocol for fault proof generation. The `Host`
 orchestrator runs the preimage oracle server, serving requests from FPVM client programs via
-`PreimageOracleServer`. Key-value stores (`MemoryKeyValueStore`, `DiskKeyValueStore`,
-`BootKeyValueStore`) cache preimages fetched from L1/L2 RPCs. Supports online mode (fetching
-data from live nodes) and offline mode (reading from a pre-populated store), and exposes
-`RecordingOracle` for capturing preimage access traces.
+`PreimageOracleServer`. The host serves local boot parameters from its configuration, caches RPC preimages in memory, and exposes `RecordingOracle` for capturing preimage access traces.
 
 ## Usage
 

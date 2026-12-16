@@ -5,18 +5,6 @@ use thiserror::Error;
 /// Errors that can occur during attestation parsing and verification.
 #[derive(Debug, Error)]
 pub enum VerifierError {
-    /// CBOR encoding or decoding failed.
-    #[error("CBOR error: {0}")]
-    Cbor(String),
-
-    /// `COSE_Sign1` envelope is malformed.
-    #[error("COSE format error: {0}")]
-    CoseFormat(String),
-
-    /// Attestation document is malformed or has invalid fields.
-    #[error("attestation format error: {0}")]
-    AttestationFormat(String),
-
     /// x509 certificate parsing failed.
     #[error("x509 parse error: {0}")]
     X509Parse(String),

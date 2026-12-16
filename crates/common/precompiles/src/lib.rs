@@ -7,34 +7,41 @@ extern crate alloc;
 
 mod macros;
 
+#[cfg(feature = "revm")]
 mod provider;
+#[cfg(feature = "revm")]
 pub use provider::BasePrecompiles;
 
+#[cfg(feature = "revm")]
 mod lookup;
+#[cfg(feature = "revm")]
 pub use lookup::{BerylLookup, BerylLookupWithObserver};
 
 mod spec;
 pub use spec::{BasePrecompileSpec, UpgradeGatedStorageFeatures};
 
 mod activation;
+#[cfg(feature = "revm")]
+pub use activation::ActivationRegistry;
 pub use activation::{
-    ActivationAdminConfig, ActivationFeature, ActivationRegistry, ActivationRegistryStorage,
-    IActivationRegistry,
+    ActivationAdminConfig, ActivationFeature, ActivationRegistryStorage, IActivationRegistry,
 };
 
 mod bn254_pair;
-pub use bn254_pair::{
-    GRANITE, GRANITE_MAX_INPUT_SIZE, JOVIAN, JOVIAN_MAX_INPUT_SIZE, run_pair_granite,
-    run_pair_jovian,
-};
+#[cfg(feature = "revm")]
+pub use bn254_pair::{GRANITE, JOVIAN, run_pair_granite, run_pair_jovian};
+pub use bn254_pair::{GRANITE_MAX_INPUT_SIZE, JOVIAN_MAX_INPUT_SIZE};
 
 mod bls12_381;
+#[cfg(feature = "revm")]
 pub use bls12_381::{
-    ISTHMUS_G1_MSM, ISTHMUS_G1_MSM_MAX_INPUT_SIZE, ISTHMUS_G2_MSM, ISTHMUS_G2_MSM_MAX_INPUT_SIZE,
-    ISTHMUS_PAIRING, ISTHMUS_PAIRING_MAX_INPUT_SIZE, JOVIAN_G1_MSM, JOVIAN_G1_MSM_MAX_INPUT_SIZE,
-    JOVIAN_G2_MSM, JOVIAN_G2_MSM_MAX_INPUT_SIZE, JOVIAN_PAIRING, JOVIAN_PAIRING_MAX_INPUT_SIZE,
+    ISTHMUS_G1_MSM, ISTHMUS_G2_MSM, ISTHMUS_PAIRING, JOVIAN_G1_MSM, JOVIAN_G2_MSM, JOVIAN_PAIRING,
     run_isthmus_g1_msm, run_isthmus_g2_msm, run_isthmus_pairing, run_jovian_g1_msm,
     run_jovian_g2_msm, run_jovian_pairing,
+};
+pub use bls12_381::{
+    ISTHMUS_G1_MSM_MAX_INPUT_SIZE, ISTHMUS_G2_MSM_MAX_INPUT_SIZE, ISTHMUS_PAIRING_MAX_INPUT_SIZE,
+    JOVIAN_G1_MSM_MAX_INPUT_SIZE, JOVIAN_G2_MSM_MAX_INPUT_SIZE, JOVIAN_PAIRING_MAX_INPUT_SIZE,
 };
 
 mod common;
@@ -75,21 +82,28 @@ pub use b20_stablecoin::{
 };
 
 mod b20_factory;
+#[cfg(feature = "revm")]
+pub use b20_factory::B20Factory;
 pub use b20_factory::{
-    B20Factory, B20FactoryStorage, B20Variant, CommonParams, Factory, FactoryAbi, FactoryV1,
-    FactoryVersion, FactoryVersions, IB20Factory, IB20FactoryV1, InitCalls, TokenCreateParams,
+    B20FactoryStorage, B20Variant, CommonParams, Factory, FactoryAbi, FactoryV1, FactoryVersion,
+    FactoryVersions, IB20Factory, IB20FactoryV1, InitCalls, TokenCreateParams,
 };
 
 mod policy;
+#[cfg(feature = "revm")]
+pub use policy::PolicyRegistryPrecompile;
 pub use policy::{
     IPolicyRegistry, IPolicyRegistryV1, IPolicyRegistryV2, IPolicyRegistryV3, PackedPolicy,
-    PolicyAbi, PolicyAccounting, PolicyRegistryLogic, PolicyRegistryPrecompile,
-    PolicyRegistryStorage, PolicyRegistryV1, PolicyRegistryV2, PolicyRegistryV3, PolicyVersion,
-    PolicyVersions,
+    PolicyAbi, PolicyAccounting, PolicyRegistryLogic, PolicyRegistryStorage, PolicyRegistryV1,
+    PolicyRegistryV2, PolicyRegistryV3, PolicyVersion, PolicyVersions,
 };
 
 mod tx_context;
-pub use tx_context::{ITransactionContext, TxContext, TxContextStorage};
+#[cfg(feature = "revm")]
+pub use tx_context::TxContext;
+pub use tx_context::{ITransactionContext, TxContextStorage};
 
 mod nonce;
-pub use nonce::{INonceManager, NonceManager, NonceManagerStorage};
+#[cfg(feature = "revm")]
+pub use nonce::NonceManager;
+pub use nonce::{INonceManager, NonceManagerStorage};
