@@ -1238,8 +1238,8 @@ where
     /// Makes room in a full pending sub-pool for an arriving `transaction` by evicting, with their
     /// descendants, transactions the latest block build could not fit, lowest priority first.
     /// Otherwise reth discards its lowest bidder, which can be a transaction the next block would
-    /// include. Only an arrival that would become pending needs the room: one that is already
-    /// pooled, bids below the base fee or does not follow a pending predecessor evicts nothing.
+    /// include. Only an arrival that would become pending needs the room: one that bids below
+    /// the base fee or does not follow a pending predecessor evicts nothing.
     fn evict_block_limit_skips(&self, transaction: &T, state_nonce: u64) {
         let limit = &self.protocol_pool.config().pending_limit;
         let full = || {
@@ -1248,9 +1248,8 @@ where
         };
         let (sender, nonce) = (transaction.sender(), transaction.nonce());
         let becomes_pending = || {
-            !self.protocol_pool.contains(transaction.hash())
-                && transaction.max_fee_per_gas()
-                    >= u128::from(self.protocol_pool.block_info().pending_basefee)
+            transaction.max_fee_per_gas()
+                >= u128::from(self.protocol_pool.block_info().pending_basefee)
                 && (nonce == state_nonce
                     || self
                         .protocol_pool
@@ -1287,9 +1286,6 @@ where
         // Reject stale validation before reth can replace the currently pooled transaction.
         self.ensure_protocol_classification_current(hash, &validated)?;
         self.ensure_base_tx_fits_block_gas_limit(hash, &validated)?;
-        if let TransactionValidationOutcome::Valid { transaction, state_nonce, .. } = &validated {
-            self.evict_block_limit_skips(transaction.transaction(), *state_nonce);
-        }
         let cross = match validated.as_valid_transaction() {
             Some(transaction) => {
                 self.cross_store_replacement(PoolStore::Protocol, transaction.transaction())?
@@ -1303,6 +1299,13 @@ where
         // tracked replacement bypasses this check and is reaccounted after the
         // protocol pool atomically accepts the fee bump.
         let pre_admitted = self.pre_admit_protocol_transaction(hash, replaced, &validated)?;
+        // A replacement takes its incumbent's slot, and evicting that incumbent first would let
+        // the arrival in without the replacement fee bump.
+        if replaced.is_none()
+            && let TransactionValidationOutcome::Valid { transaction, state_nonce, .. } = &validated
+        {
+            self.evict_block_limit_skips(transaction.transaction(), *state_nonce);
+        }
         // Capture the block-expiry bounds before `validated` is consumed below.
         let block_expiry_bound = Self::validity_block_expiry_bound(&validated);
         let result = match insert(validated) {
@@ -4375,6 +4378,10 @@ mod tests {
         add(&pool, signed_1559_with_fees(&parked, 0, 1_000, 0)).await;
         add(&pool, bid(&parked, 1, 1)).await;
         assert!(in_protocol_pool(&pool, head) && in_protocol_pool(&pool, best));
+        // Nor does a same-nonce arrival: it still owes its incumbent the replacement fee bump.
+        let underpriced = add_err(&pool, signed_1559_with_fees(&large, 0, 5_001, 1_000)).await;
+        assert!(matches!(underpriced, PoolErrorKind::ReplacementUnderpriced), "{underpriced:?}");
+        assert!(in_protocol_pool(&pool, head) && in_protocol_pool(&pool, descendant));
         let first = add(&pool, newcomer(1)).await;
         assert_gone(&pool, head);
         assert_gone(&pool, descendant);
