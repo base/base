@@ -46,7 +46,7 @@ mod base_tx;
 #[cfg(feature = "std")]
 pub use base_execution_base_tx::TxBaseOutcome;
 #[cfg(feature = "std")]
-pub use base_tx::TxBaseExecutor;
+pub use base_tx::{RevmCallHost, TxBaseExecutor};
 
 mod base_tx_committed_phases;
 pub use base_tx_committed_phases::TxBaseCommittedPhases;

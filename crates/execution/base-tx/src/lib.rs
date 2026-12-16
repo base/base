@@ -29,7 +29,10 @@ pub use pipeline::{
 };
 
 mod calls;
-pub use calls::{TxBaseCallFrame, TxBaseCallHost, TxBaseCalls, TxBaseCallsResult};
+pub use calls::{
+    TxBaseCallAccount, TxBaseCallFrame, TxBaseCallHost, TxBaseCallStatus, TxBaseCalls,
+    TxBaseCallsResult,
+};
 
 #[cfg(test)]
 pub mod test_utils;

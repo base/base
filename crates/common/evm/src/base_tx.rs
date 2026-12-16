@@ -2,16 +2,14 @@
 //!
 //! [`TxBaseExecutor`] runs the full Base transaction directly against the
 //! block-execution journal. The *pre-call* pipeline runs around (not inside) an
-//! EVM call frame: it authorizes the sender and payer, validates and advances
-//! the transaction's 2D nonce, charges the Base transaction intrinsic gas schedule,
-//! validates the fee caps, installs the transaction's delegation entry, and
-//! pre-charges the gas payer. It then publishes the [transaction context]
-//! (sender / payer / actor id) and dispatches the transaction's `calls` as real
-//! EVM call frames, settling the final fee and refunding unused gas afterwards.
+//! EVM call frame. It checks chain, time, nonce and authorization, applies the delegation
+//! and nonce effects, checks gas and fees, and publishes the [transaction context].
+//! The engine handles the protocol nonce bump and fee pre-charge before dispatching
+//! `calls` as EVM frames, then settles fees under the active billing rule.
 //!
 //! The pre-call pipeline, the phased call dispatch, and the settlement arithmetic
-//! are the engine-neutral [`TxBasePipeline`] and [`TxBaseCalls`] shared with the
-//! EVM2 engine; this module supplies the revm journal, frames, and fee routing.
+//! live in the engine-neutral [`TxBasePipeline`] and [`TxBaseCalls`]. This module
+//! supplies the revm journal, frames, and fee routing.
 //!
 //! Pre-call storage access goes through a gas-free [`JournalStorageProvider`], so
 //! the enshrined schedule is the single source of gas accounting for the pre-call
@@ -32,7 +30,8 @@
 //! Dispatching a call draws EIP-2929 account-access gas from the pool as a
 //! `CALL` would: the cold account access cost for a cold `call.to` or the warm
 //! access cost for a warm one, and the same again for the target of an EIP-7702
-//! delegation at `call.to`. The precompiles, the coinbase, the
+//! delegation at `call.to`. Intrinsic gas prepays the first target but not its
+//! delegate. The precompiles, the coinbase, the
 //! sender, the payer, and every account the pre-call pipeline touched start
 //! warm.
 //!
@@ -52,8 +51,8 @@ use alloy_evm::{Database as AlloyDatabase, EvmInternals};
 use alloy_primitives::{Address, Bytes, U256};
 use base_common_consensus::{Call, Predeploys, TxBaseSigned};
 use base_execution_base_tx::{
-    TxBaseBlockContext, TxBaseCallFrame, TxBaseCallHost, TxBaseCalls, TxBaseCallsResult,
-    TxBaseError, TxBaseFeeSplit, TxBaseOutcome, TxBasePipeline,
+    TxBaseBlockContext, TxBaseCallAccount, TxBaseCallFrame, TxBaseCallHost, TxBaseCallStatus,
+    TxBaseCalls, TxBaseCallsResult, TxBaseError, TxBaseFeeSplit, TxBaseOutcome, TxBasePipeline,
 };
 use base_precompile_storage::{JournalStorageProvider, StorageCtx};
 use revm::{
@@ -68,9 +67,7 @@ use revm::{
     inspector::{InspectorEvmTr, InspectorHandler, JournalExt},
     interpreter::{
         CallInput, CallInputs, CallOutcome, CallScheme, CallValue, FrameInput, Gas,
-        InstructionResult, InterpreterResult, SharedMemory,
-        gas::{COLD_ACCOUNT_ACCESS_COST, WARM_STORAGE_READ_COST},
-        interpreter::EthInterpreter,
+        InstructionResult, InterpreterResult, SharedMemory, interpreter::EthInterpreter,
         interpreter_action::FrameInit,
     },
     primitives::{KECCAK_EMPTY, hardfork::SpecId},
@@ -142,7 +139,7 @@ impl TxBaseExecutor {
         let ctx = evm.ctx_mut();
         let chain_id = ctx.cfg().chain_id();
 
-        // Unlike ordinary typed transactions, the 8130 path bypasses revm's
+        // Unlike ordinary typed transactions, the Base transaction path bypasses revm's
         // `validate_against_state_and_deduct_caller` (see the L1BlockInfo refresh
         // below), so it does not inherit that path's chain-id check.
         TxBasePipeline::check_chain_id(signed.tx(), chain_id).map_err(Self::tx_error)?;
@@ -152,7 +149,7 @@ impl TxBaseExecutor {
         // Everest. Every ingress path gates it, but a block delivered by the
         // Engine API or P2P reaches execution directly.
         if !spec.is_feature_enabled(BaseFeature::TxBase) {
-            return Err(Self::tx_error(TxBasePipeline::not_active_error()).into());
+            return Err(Self::tx_error(TxBasePipeline::not_active_error()));
         }
         let now =
             TxBasePipeline::block_timestamp(ctx.block().timestamp()).map_err(Self::tx_error)?;
@@ -334,12 +331,9 @@ impl TxBaseExecutor {
     /// [`Self::execute`] to measure gas, then reverts every journal write so no
     /// state is committed.
     ///
-    /// Unlike [`Self::execute`] it performs **no signature verification** and
-    /// **no fee settlement**: like `eth_call`/`eth_estimateGas` for every other
-    /// transaction type, estimation simulates from the request's `from` without a
-    /// signature (see [`TxBasePipeline::simulate_resolve`]). This entrypoint is
-    /// reachable only from the read-only RPC simulation path; block execution and
-    /// txpool admission always go through [`Self::execute`] with full verification.
+    /// Simulation trusts the request's `from` and does not settle fees. It still
+    /// attempts recovery for an open payer (see [`TxBasePipeline::simulate_resolve`]).
+    /// Only read-only RPC requests use this path. Block execution uses [`Self::execute`].
     ///
     /// In [`TxBaseExecutionMode::Call`] the calls run once at the
     /// transaction's gas limit and the reported gas is that run's metered gas.
@@ -385,25 +379,15 @@ impl TxBaseExecutor {
         let ctx = evm.ctx_mut();
         let spec = ctx.cfg().spec();
         if !spec.is_feature_enabled(BaseFeature::TxBase) {
-            return Err(Self::tx_error(TxBasePipeline::not_active_error()).into());
+            return Err(Self::tx_error(TxBasePipeline::not_active_error()));
         }
         let from = ctx.tx().base.caller;
-        let block = TxBaseBlockContext {
-            chain_id: ctx.cfg().chain_id(),
-            // Simulation never validates the window or the nonce-free replay ring.
-            now_ms: 0,
-            base_fee: u128::from(ctx.block().basefee()),
-            tx_gas_limit_cap: ctx.cfg().tx_gas_limit_cap(),
-            // Simulation never checks the payer's balance.
-            fee_charge: false,
-        };
         let encoded =
             ctx.tx().enveloped_tx().cloned().ok_or_else(|| {
                 BaseTransactionError::base_tx("missing enveloped transaction bytes")
             })?;
 
-        let outcome = match Self::simulate_resolve(ctx, &signed, from, &block, unsigned_open_payer)
-        {
+        let outcome = match Self::simulate_resolve(ctx, &signed, from, unsigned_open_payer) {
             Ok(outcome) => outcome,
             Err(err) => {
                 Self::discard_transaction_state(evm);
@@ -513,27 +497,10 @@ impl TxBaseExecutor {
         };
         let logs = evm.ctx_mut().journal_mut().take_logs();
 
-        // gas_limit = max(intrinsic + feasible_pool, sender_floor) + payer_auth_cost.
-        // The on-chain call pool at this limit is `gas_limit - intrinsic` (payer
-        // authentication is billed on top of the limit, not drawn from the pool),
-        // so it is at least `feasible_pool` — the verified-feasible amount — and
-        // the limit also covers the net charge (which never exceeds it). The
-        // EIP-7623 floor raises the returned limit for a data-heavy transaction so
-        // it is never rejected at admission (`gas_limit >= sender_floor`).
-        //
-        // Under gas-limit billing the declared limit is billed as-is and payer
-        // authentication is billed on top of it, so folding `payer_auth_cost`
-        // into the returned limit would charge it twice. The estimate is then the
-        // sender budget alone: a transaction submitted at `gas_limit = estimate`
-        // settles exactly `estimate + payer_auth_cost`, the reserved budget.
-        let sender_budget =
-            outcome.floored_sender_gas(outcome.sender_intrinsic.saturating_add(feasible_pool));
-        let estimate_gas =
-            if evm.ctx().cfg().spec().is_feature_enabled(BaseFeature::GasLimitBilling) {
-                sender_budget
-            } else {
-                sender_budget.saturating_add(outcome.payer_auth_cost)
-            };
+        let estimate_gas = outcome.estimate_gas(
+            feasible_pool,
+            evm.ctx().cfg().spec().is_feature_enabled(BaseFeature::GasLimitBilling),
+        );
         Self::end_inspection(
             evm,
             inspection,
@@ -652,7 +619,6 @@ impl TxBaseExecutor {
         ctx: &mut BaseContext<DB>,
         signed: &TxBaseSigned,
         sender: Address,
-        block: &TxBaseBlockContext,
         unsigned_open_payer: Option<Address>,
     ) -> Result<TxBaseOutcome, EVMError<DB::Error, BaseTransactionError>>
     where
@@ -665,15 +631,24 @@ impl TxBaseExecutor {
                 Journal: core::fmt::Debug,
             >,
     {
+        let base_fee = u128::from(ctx.block().basefee());
+        let cap = ctx.cfg().tx_gas_limit_cap();
         let internals = EvmInternals::from_context(ctx);
         let mut provider = JournalStorageProvider::new(internals, Address::ZERO);
         let outcome = StorageCtx::enter(&mut provider, |sctx| {
-            TxBasePipeline::simulate_resolve(sctx, signed, sender, block, unsigned_open_payer)
+            TxBasePipeline::simulate_resolve(
+                sctx,
+                signed,
+                sender,
+                base_fee,
+                cap,
+                unsigned_open_payer,
+            )
         });
         Self::finish_pre_call(&mut provider, outcome)
     }
 
-    /// Checks the validity window, then runs [`TxBasePipeline::authorize_and_apply`]
+    /// Runs [`TxBasePipeline::authorize_and_apply`]
     /// over a gas-free journal view. Storage writes land on the journal directly;
     /// the caller discards the transaction on error.
     fn authorize_and_apply<DB>(
@@ -691,7 +666,6 @@ impl TxBaseExecutor {
                 Journal: core::fmt::Debug,
             >,
     {
-        TxBasePipeline::check_validity_window(signed.tx(), block.now_ms).map_err(Self::tx_error)?;
         let internals = EvmInternals::from_context(ctx);
         let mut provider = JournalStorageProvider::new(internals, Address::ZERO);
         let outcome = StorageCtx::enter(&mut provider, |sctx| {
@@ -700,12 +674,8 @@ impl TxBaseExecutor {
         Self::finish_pre_call(&mut provider, outcome)
     }
 
-    /// Resolves the outcome of a storage-backed pre-call pipeline. A journal
-    /// database failure observed anywhere in the pipeline is fatal, even when the
-    /// pipeline stringified it into a transaction error or swallowed it: the
-    /// state it read cannot be trusted, and reporting it as an invalid
-    /// transaction would wrongly reject the block (or the transaction) instead of
-    /// failing the node.
+    /// Give the journal's first database error precedence even if a provider operation
+    /// recovered locally. A failed read makes the transaction state untrustworthy.
     fn finish_pre_call<E>(
         provider: &mut JournalStorageProvider<'_>,
         outcome: Result<TxBaseOutcome, TxBaseError>,
@@ -713,7 +683,7 @@ impl TxBaseExecutor {
         if let Some(error) = provider.take_database_error() {
             return Err(EVMError::Custom(error));
         }
-        outcome.map_err(|error| EVMError::Transaction(Self::tx_error(error)))
+        outcome.map_err(Self::tx_error)
     }
 
     /// Bumps the sender's protocol nonce (when the transaction uses the protocol
@@ -1027,12 +997,15 @@ impl TxBaseExecutor {
         Ok(billable_gas)
     }
 
-    /// Maps an engine-neutral Base transaction rejection onto the revm transaction error.
-    fn tx_error(error: TxBaseError) -> BaseTransactionError {
+    /// Keep fatal provider failures outside revm's transaction rejection path.
+    fn tx_error<E>(error: TxBaseError) -> EVMError<E, BaseTransactionError> {
         match error {
-            TxBaseError::Invalid(reason) => BaseTransactionError::base_tx(reason),
+            TxBaseError::FatalStorage(reason) => EVMError::Custom(reason),
+            TxBaseError::Invalid(reason) => {
+                EVMError::Transaction(BaseTransactionError::base_tx(reason))
+            }
             TxBaseError::PayerCannotPay { balance, required } => {
-                Self::payer_cannot_pay(balance, required)
+                EVMError::Transaction(Self::payer_cannot_pay(balance, required))
             }
         }
     }
@@ -1052,8 +1025,15 @@ impl TxBaseExecutor {
 }
 
 /// The revm journal and frame loop as the [`TxBaseCallHost`] of [`TxBaseCalls::execute`].
-struct RevmCallHost<'a, DB: AlloyDatabase, I, P> {
-    evm: &'a mut BaseEvm<DB, I, P>,
+pub struct RevmCallHost<'a, DB: AlloyDatabase, I, P> {
+    /// The EVM whose transaction journal and inspector drive the calls.
+    pub evm: &'a mut BaseEvm<DB, I, P>,
+}
+
+impl<DB: AlloyDatabase, I, P> core::fmt::Debug for RevmCallHost<'_, DB, I, P> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("RevmCallHost").field("inspect", &self.evm.inspect).finish_non_exhaustive()
+    }
 }
 
 impl<DB, I, P> TxBaseCallHost for RevmCallHost<'_, DB, I, P>
@@ -1089,42 +1069,19 @@ where
         self.evm.ctx_mut().journal_mut().checkpoint_commit();
     }
 
-    fn root_call_access_gas(
-        &mut self,
-        to: Address,
-        target_prepaid: bool,
-    ) -> Result<u64, Self::Error> {
-        let access_cost =
-            |is_cold: bool| if is_cold { COLD_ACCOUNT_ACCESS_COST } else { WARM_STORAGE_READ_COST };
+    fn load_call_account(&mut self, address: Address) -> Result<TxBaseCallAccount, Self::Error> {
         let journal = self.evm.ctx_mut().journal_mut();
-        let target = journal.load_account_with_code(to).map_err(EVMError::Database)?;
-        let mut gas = if target_prepaid { 0 } else { access_cost(target.is_cold) };
-        let delegate = target.data.info.code.as_ref().and_then(Bytecode::eip7702_address);
-        if let Some(delegate) = delegate {
-            let delegate = journal.load_account_with_code(delegate).map_err(EVMError::Database)?;
-            gas += access_cost(delegate.is_cold);
-        }
-        Ok(gas)
+        let account = journal.load_account_with_code(address).map_err(EVMError::Database)?;
+        Ok(TxBaseCallAccount {
+            is_cold: account.is_cold,
+            is_empty: account.data.is_empty(),
+            delegate: account.data.info.code.as_ref().and_then(Bytecode::eip7702_address),
+        })
     }
 
-    fn creates_account(
-        &mut self,
-        sender: Address,
-        to: Address,
-        value: U256,
-    ) -> Result<bool, Self::Error> {
-        if value.is_zero() || to == sender {
-            return Ok(false);
-        }
+    fn balance(&mut self, sender: Address) -> Result<U256, Self::Error> {
         let journal = self.evm.ctx_mut().journal_mut();
-        // `to` was already loaded (and its access charged) by
-        // `root_call_access_gas`, and `sender` is warm from the pre-call
-        // pipeline, so these loads warm nothing new.
-        if !journal.load_account(to).map_err(EVMError::Database)?.data.is_empty() {
-            return Ok(false);
-        }
-        let balance = journal.load_account(sender).map_err(EVMError::Database)?.data.info.balance;
-        Ok(balance >= value)
+        Ok(journal.load_account(sender).map_err(EVMError::Database)?.data.info.balance)
     }
 
     /// Dispatches the call as a top-level EVM call frame, reusing the Base
@@ -1134,26 +1091,20 @@ where
         &mut self,
         caller: Address,
         call: &Call,
+        code_address: Address,
         gas_limit: u64,
     ) -> Result<TxBaseCallFrame, Self::Error> {
         let evm = &mut *self.evm;
         let to = call.to;
-        // Resolve the bytecode at `to`, following an EIP-7702 delegation
-        // designator to its target (mirrors `create_init_frame`).
+        // The dispatcher already warmed and resolved this code. Keep `to` as the call context.
         let known_bytecode = {
             let journal = evm.ctx_mut().journal_mut();
-            let info = journal.load_account_with_code(to).map_err(EVMError::Database)?.info.clone();
-            match info.code.as_ref().and_then(Bytecode::eip7702_address) {
-                Some(delegated) => {
-                    let target = journal
-                        .load_account_with_code(delegated)
-                        .map_err(EVMError::Database)?
-                        .info
-                        .clone();
-                    (target.code_hash(), target.code.unwrap_or_default())
-                }
-                None => (info.code_hash(), info.code.unwrap_or_default()),
-            }
+            let info = journal
+                .load_account_with_code(code_address)
+                .map_err(EVMError::Database)?
+                .info
+                .clone();
+            (info.code_hash(), info.code.unwrap_or_default())
         };
 
         let frame_input = FrameInput::Call(Box::new(CallInputs {
@@ -1173,7 +1124,7 @@ where
             // directly-built top-level frame bypasses the `CALL` opcode gas site,
             // so no value surcharge or stipend applies: the value transfer is
             // priced by the intrinsic `TX_VALUE_COST`, and account access and
-            // creation by `root_call_access_gas` and `NEW_ACCOUNT_COST`.
+            // creation by `TxBaseCalls::execute`.
             value: CallValue::Transfer(call.value),
             scheme: CallScheme::Call,
             is_static: false,
@@ -1196,7 +1147,7 @@ where
             EVMError<DB::Error, BaseTransactionError>,
             EthFrame<EthInterpreter>,
         >::new();
-        let mut frame: FrameResult = if evm.inspect {
+        let frame: FrameResult = if evm.inspect {
             handler.inspect_run_exec_loop(evm, frame_init)?
         } else {
             handler.run_exec_loop(evm, frame_init)?
@@ -1210,16 +1161,17 @@ where
         // a deterministic call revert on this consensus-critical path.
         take_error::<EVMError<DB::Error, BaseTransactionError>, _>(evm.ctx_mut().error())?;
 
-        // An exceptional halt consumes all of the frame's gas, as it does for a
-        // nested frame and for the top frame of a normal transaction. A revert
-        // keeps its unused gas.
-        if frame.interpreter_result().result.is_halt() {
-            frame.gas_mut().spend_all();
-        }
-
+        let result = frame.interpreter_result().result;
+        let status = if result.is_halt() {
+            TxBaseCallStatus::Halt
+        } else if result.is_ok() {
+            TxBaseCallStatus::Success
+        } else {
+            TxBaseCallStatus::Revert
+        };
         let gas = frame.gas();
         Ok(TxBaseCallFrame {
-            success: frame.interpreter_result().result.is_ok(),
+            status,
             gas_spent: gas.total_gas_spent(),
             refund: gas.refunded(),
             output: frame.interpreter_result().output.clone(),
@@ -1227,7 +1179,7 @@ where
     }
 
     fn invalid(error: TxBaseError) -> Self::Error {
-        EVMError::Transaction(TxBaseExecutor::tx_error(error))
+        TxBaseExecutor::tx_error(error)
     }
 }
 
@@ -1256,6 +1208,7 @@ mod tests {
         database::InMemoryDB,
         database_interface::DBErrorMarker,
         inspector::NoOpInspector,
+        interpreter::gas::{COLD_ACCOUNT_ACCESS_COST, WARM_STORAGE_READ_COST},
         precompile::PrecompileOutput,
         state::{AccountInfo, EvmState},
     };
@@ -3193,6 +3146,38 @@ mod tests {
         let mut tx = base_tx();
         tx.nonce_key = U256::from(7);
         let signed = eoa_signed(tx, &key);
+
+        // Check both pipeline results before the adapter can consult the journal's
+        // database-error side channel. Inclusion wraps the read in NonceError; simulation
+        // reads the same slot directly to advance the channel.
+        for simulate in [false, true] {
+            let db = StorageFailDb { inner: InMemoryDB::default(), fail_storage_at: NONCE_MANAGER };
+            let mut ctx = Context::base().with_db(db);
+            let internals = EvmInternals::from_context(&mut ctx);
+            let mut provider = JournalStorageProvider::new(internals, Address::ZERO);
+            let block = TxBaseBlockContext {
+                chain_id: CHAIN_ID,
+                now_ms: NOW * 1000,
+                base_fee: BASE_FEE.into(),
+                tx_gas_limit_cap: u64::MAX,
+                fee_charge: true,
+            };
+            let result = StorageCtx::enter(&mut provider, |sctx| {
+                if simulate {
+                    TxBasePipeline::simulate_resolve(
+                        sctx,
+                        &signed,
+                        sender,
+                        block.base_fee,
+                        block.tx_gas_limit_cap,
+                        None,
+                    )
+                } else {
+                    TxBasePipeline::authorize_and_apply(sctx, &signed, &block)
+                }
+            });
+            assert!(matches!(result, Err(TxBaseError::FatalStorage(_))), "{result:?}");
+        }
 
         let mut db = InMemoryDB::default();
         db.insert_account_info(

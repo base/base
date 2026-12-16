@@ -11,6 +11,7 @@
 
 use alloy_primitives::{Address, Bytes, U256};
 use base_common_consensus::{Call, TxBaseSigned};
+use revm::interpreter::gas::{COLD_ACCOUNT_ACCESS_COST, WARM_STORAGE_READ_COST};
 
 use crate::{TxBaseError, TxBaseGasSchedule, TxBaseOutcome};
 
@@ -26,12 +27,41 @@ const POOL_SEARCH_MAX_ITERS: u32 = 16;
 /// `ESTIMATE_GAS_ERROR_RATIO`.
 const POOL_SEARCH_TOLERANCE_PER_MILLE: u64 = 15;
 
-/// The settled outcome of one top-level Base transaction call frame.
+/// Account facts observed while warming a root call target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TxBaseCallAccount {
+    /// Whether the account was cold before this load.
+    pub is_cold: bool,
+    /// Whether the account is empty under EIP-161.
+    pub is_empty: bool,
+    /// The immediate EIP-7702 target, without following it.
+    pub delegate: Option<Address>,
+}
+
+impl TxBaseCallAccount {
+    /// EIP-2929 cost of this access.
+    pub const fn access_cost(&self) -> u64 {
+        if self.is_cold { COLD_ACCOUNT_ACCESS_COST } else { WARM_STORAGE_READ_COST }
+    }
+}
+
+/// How a root frame terminated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxBaseCallStatus {
+    /// Keep the frame's changes and refund.
+    Success,
+    /// Roll back the phase, retaining unused gas.
+    Revert,
+    /// Roll back the phase and consume the entire frame budget.
+    Halt,
+}
+
+/// The outcome of one top-level Base transaction call frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TxBaseCallFrame {
-    /// Whether the frame succeeded (neither reverted nor halted).
-    pub success: bool,
-    /// Gas the frame consumed. A frame that halts exceptionally consumes its whole allotment.
+    /// The frame's termination status.
+    pub status: TxBaseCallStatus,
+    /// Gas the frame consumed. Ignored on exceptional halt.
     pub gas_spent: u64,
     /// The frame's signed SSTORE refund counter (only counted for successful frames).
     pub refund: i64,
@@ -56,38 +86,21 @@ pub trait TxBaseCallHost {
     /// transaction until it is committed.
     fn commit(&mut self, checkpoint: Self::Checkpoint);
 
-    /// EIP-2929 account-access gas for dispatching a root call to `to`, as the `CALL` opcode
-    /// would charge it: the cold account access cost if `to` is cold or the warm access cost if it
-    /// is warm, plus the same again for the delegation target if `to` carries an EIP-7702
-    /// delegation. Loading warms both accounts.
-    ///
-    /// `target_prepaid` is set for the transaction's first call, whose target access intrinsic
-    /// gas already charged (`IntrinsicGas::first_call`), so only its delegation target is
-    /// charged here.
-    fn root_call_access_gas(
-        &mut self,
-        to: Address,
-        target_prepaid: bool,
-    ) -> Result<u64, Self::Error>;
+    /// Load and warm one account and its code without charging gas or following delegations.
+    fn load_call_account(&mut self, address: Address) -> Result<TxBaseCallAccount, Self::Error>;
 
-    /// Whether a call moving `value` from `sender` to `to` creates `to`, so it owes
-    /// [`TxBaseGasSchedule::NEW_ACCOUNT_COST`]: `value` is non-zero, `to` is not `sender`, `to`
-    /// is empty (EIP-161), and `sender` can cover `value` (an unaffordable call fails its balance
-    /// check before the charge applies).
-    fn creates_account(
-        &mut self,
-        sender: Address,
-        to: Address,
-        value: U256,
-    ) -> Result<bool, Self::Error>;
+    /// Read the sender's current balance, including earlier calls in the phase.
+    fn balance(&mut self, sender: Address) -> Result<U256, Self::Error>;
 
     /// Dispatches `call` from `caller` as a top-level call frame with `gas_limit` and runs it to
     /// completion with `tx.origin == caller` and `msg.value == call.value`. The frame starts with
     /// empty memory; a `value` the caller cannot afford reverts the frame like any other `CALL`.
+    /// Run the code at `code_address` in `call.to`'s context, without further delegation.
     fn run_call(
         &mut self,
         caller: Address,
         call: &Call,
+        code_address: Address,
         gas_limit: u64,
     ) -> Result<TxBaseCallFrame, Self::Error>;
 
@@ -169,14 +182,24 @@ impl TxBaseCalls {
             let mut phase_failure: Option<Bytes> = None;
 
             for call in phase {
-                let access_gas = host.root_call_access_gas(call.to, first_call)?;
+                // Intrinsic gas prepays only the first target, never its delegate.
+                let target = host.load_call_account(call.to)?;
+                let mut access_gas = if first_call { 0 } else { target.access_cost() };
                 first_call = false;
+                if let Some(delegate) = target.delegate {
+                    access_gas += host.load_call_account(delegate)?.access_cost();
+                }
                 let Some(left) = remaining.checked_sub(access_gas) else {
                     phase_failure = Some(Bytes::new());
                     break;
                 };
                 remaining = left;
-                if host.creates_account(outcome.sender, call.to, call.value)? {
+                // An unaffordable transfer fails in the frame before it creates an account.
+                if !call.value.is_zero()
+                    && call.to != outcome.sender
+                    && target.is_empty
+                    && host.balance(outcome.sender)? >= call.value
+                {
                     let Some(left) = remaining.checked_sub(TxBaseGasSchedule::NEW_ACCOUNT_COST)
                     else {
                         phase_failure = Some(Bytes::new());
@@ -185,7 +208,17 @@ impl TxBaseCalls {
                     remaining = left;
                 }
 
-                let frame = host.run_call(outcome.sender, call, remaining)?;
+                let frame = host.run_call(
+                    outcome.sender,
+                    call,
+                    target.delegate.unwrap_or(call.to),
+                    remaining,
+                )?;
+                if frame.status == TxBaseCallStatus::Halt {
+                    remaining = 0;
+                    phase_failure = Some(frame.output);
+                    break;
+                }
                 // The frame is capped at `remaining`, so overspending violates an EVM
                 // invariant: a hard error rather than a silent clamp.
                 remaining = remaining.checked_sub(frame.gas_spent).ok_or_else(|| {
@@ -193,7 +226,7 @@ impl TxBaseCalls {
                         "Base transaction call consumed more gas than the phase pool contained",
                     ))
                 })?;
-                if frame.success {
+                if frame.status == TxBaseCallStatus::Success {
                     phase_refund = phase_refund.saturating_add(frame.refund);
                     last_output = frame.output;
                 } else {
@@ -330,27 +363,27 @@ mod tests {
             self.committed_phases += 1;
         }
 
-        fn root_call_access_gas(&mut self, _to: Address, _: bool) -> Result<u64, Self::Error> {
-            Ok(100)
+        fn load_call_account(&mut self, _: Address) -> Result<TxBaseCallAccount, Self::Error> {
+            Ok(TxBaseCallAccount { is_cold: false, is_empty: false, delegate: None })
         }
 
-        fn creates_account(
-            &mut self,
-            _: Address,
-            _: Address,
-            _: U256,
-        ) -> Result<bool, Self::Error> {
-            Ok(false)
+        fn balance(&mut self, _: Address) -> Result<U256, Self::Error> {
+            unreachable!("no value transfers")
         }
 
         fn run_call(
             &mut self,
             _caller: Address,
             call: &Call,
+            _code_address: Address,
             _gas_limit: u64,
         ) -> Result<TxBaseCallFrame, Self::Error> {
-            let success = Some(call.to) != self.reverting_target;
-            Ok(TxBaseCallFrame { success, gas_spent: 1_000, refund: 10, output: call.data.clone() })
+            let status = if Some(call.to) == self.reverting_target {
+                TxBaseCallStatus::Revert
+            } else {
+                TxBaseCallStatus::Success
+            };
+            Ok(TxBaseCallFrame { status, gas_spent: 1_000, refund: 10, output: call.data.clone() })
         }
 
         fn invalid(error: TxBaseError) -> Self::Error {
@@ -390,7 +423,7 @@ mod tests {
         assert!(result.reverted);
         assert_eq!(result.committed_phases, 1);
         // Phase 1 (1 call) and the reverting call of phase 2 were charged; phase 3 never ran.
-        assert_eq!(result.call_gas_spent, 2 * 1_100);
+        assert_eq!(result.call_gas_spent, 2_100);
         assert_eq!(result.refund, 10, "only the committed phase's refund counts");
         assert_eq!(result.output, Bytes::from(vec![2]));
         assert_eq!((host.committed_phases, host.reverted_phases), (1, 1));
@@ -399,9 +432,9 @@ mod tests {
     #[test]
     fn an_unaffordable_access_charge_fails_the_phase_without_burning_the_pool() {
         let mut host = ScriptedHost::default();
-        let tx = signed(vec![vec![call(1)]]);
-        let result = TxBaseCalls::execute(&mut host, &tx, &outcome(), 99).unwrap();
+        let tx = signed(vec![vec![call(1), call(2)]]);
+        let result = TxBaseCalls::execute(&mut host, &tx, &outcome(), 1_099).unwrap();
         assert!(result.reverted);
-        assert_eq!(result.call_gas_spent, 0);
+        assert_eq!(result.call_gas_spent, 1_000);
     }
 }

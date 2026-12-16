@@ -10,20 +10,22 @@ use core::fmt::Display;
 use alloy_primitives::{Address, B256, U256};
 use base_common_consensus::{TxBase, TxBaseConstants, TxBaseSigned};
 use base_common_precompiles::{NonceManagerStorage, TxContextStorage};
-use base_precompile_storage::StorageCtx;
+use base_precompile_storage::{BasePrecompileError, StorageCtx};
 
 use crate::{
-    FeeCheck, FeeError, IntrinsicGas, NonceMode, NonceValidator, ResolvedSender,
-    TransactionAuthorizer,
+    DelegationError, FeeCheck, FeeError, IntrinsicGas, NonceError, NonceMode, NonceValidator,
+    ResolvedSender, TransactionAuthorizer,
 };
 
 /// EIP-3529 maximum gas refund quotient: refunds are capped at `gas_used / 5`.
 /// Base is post-London, so this is constant across all live specs.
 const MAX_REFUND_QUOTIENT: u64 = 5;
 
-/// A rejected Base transaction: the transaction is invalid and must not be included.
+/// A pipeline failure. Only deterministic rejections establish transaction invalidity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TxBaseError {
+    /// Abort execution: a provider failure says nothing about transaction validity.
+    FatalStorage(String),
     /// The transaction fails a Base transaction validity rule.
     Invalid(String),
     /// The gas payer cannot cover the worst-case fee. Kept distinct so engines can report it as
@@ -44,9 +46,39 @@ impl TxBaseError {
     }
 }
 
+impl From<BasePrecompileError> for TxBaseError {
+    fn from(error: BasePrecompileError) -> Self {
+        match error {
+            BasePrecompileError::Fatal(reason) => Self::FatalStorage(reason),
+            error => Self::invalid(error),
+        }
+    }
+}
+
+impl From<NonceError> for TxBaseError {
+    fn from(error: NonceError) -> Self {
+        match error {
+            NonceError::Storage(BasePrecompileError::Fatal(reason)) => Self::FatalStorage(reason),
+            error => Self::invalid(error),
+        }
+    }
+}
+
+impl From<DelegationError> for TxBaseError {
+    fn from(error: DelegationError) -> Self {
+        match error {
+            DelegationError::Storage(BasePrecompileError::Fatal(reason)) => {
+                Self::FatalStorage(reason)
+            }
+            error => Self::invalid(error),
+        }
+    }
+}
+
 impl Display for TxBaseError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            Self::FatalStorage(reason) => write!(f, "fatal storage error: {reason}"),
             Self::Invalid(reason) => f.write_str(reason),
             Self::PayerCannotPay { balance, required } => {
                 write!(f, "payer balance {balance} cannot cover the worst-case fee {required}")
@@ -110,6 +142,15 @@ pub struct TxBaseOutcome {
 }
 
 impl TxBaseOutcome {
+    /// The submitted limit must cover the feasible call pool before refunds and the calldata
+    /// floor. Gas-limit billing charges payer authentication separately, so including it in
+    /// the submitted limit would charge it twice.
+    #[must_use]
+    pub const fn estimate_gas(&self, feasible_pool: u64, gas_limit_billing: bool) -> u64 {
+        let gross = self.sender_intrinsic.saturating_add(feasible_pool);
+        if gas_limit_billing { self.floored_sender_gas(gross) } else { self.metered_gas(gross) }
+    }
+
     /// Applies the EIP-7623 floor to the sender portion of metered gas.
     ///
     /// Every path that reports or charges sender gas goes through this, so the
@@ -150,10 +191,8 @@ impl TxBaseOutcome {
     /// ceiling. (Mainnet has no payer-auth concept, so this is a Base transaction-specific
     /// choice rather than literal mainnet parity.)
     ///
-    /// This is the **net consensus charge**. The read-only estimate uses the gross amount
-    /// instead — `sender_intrinsic + call_gas_spent + payer_auth` — because refunds are
-    /// credited after execution and are never available to the call pool during
-    /// execution, so the gas limit must cover the full gross spend.
+    /// This is the **net consensus charge**. [`Self::estimate_gas`] instead uses the
+    /// feasible call pool before refunds because refunds are only credited after execution.
     ///
     /// The EIP-7623 floor applies to the sender portion ([`Self::metered_gas`]):
     /// a data-heavy transaction whose `calls` execute cheaply still pays
@@ -257,14 +296,15 @@ impl TxBasePipeline {
     /// `sctx` directly; the caller MUST discard the transaction on error.
     ///
     /// `sctx` must be a gas-free journal view: the Base transaction schedule is the single
-    /// source of gas accounting for the pre-call work. The validity window is checked
-    /// separately by [`Self::check_validity_window`].
+    /// source of gas accounting for the pre-call work. Chain and time checks precede all reads.
     pub fn authorize_and_apply(
         sctx: StorageCtx<'_>,
         signed: &TxBaseSigned,
         block: &TxBaseBlockContext,
     ) -> Result<TxBaseOutcome, TxBaseError> {
         let tx = signed.tx();
+        Self::check_chain_id(tx, block.chain_id)?;
+        Self::check_validity_window(tx, block.now_ms)?;
         let nonce_key = tx.nonce_key;
         let gas_limit = tx.gas_limit;
         let max_fee = tx.max_fee_per_gas;
@@ -284,8 +324,7 @@ impl TxBasePipeline {
         //    single read.
         let resolved_sender = ResolvedSender::resolve(signed).map_err(TxBaseError::invalid)?;
         let sender = resolved_sender.account();
-        let protocol_nonce =
-            sctx.with_account_info(sender, |info| Ok(info.nonce)).map_err(TxBaseError::invalid)?;
+        let protocol_nonce = sctx.with_account_info(sender, |info| Ok(info.nonce))?;
         NonceValidator::validate(
             tx,
             sender,
@@ -293,8 +332,7 @@ impl TxBasePipeline {
             &NonceManagerStorage::new(sctx),
             NonceMode::Inclusion,
             block.now_ms,
-        )
-        .map_err(TxBaseError::invalid)?;
+        )?;
 
         // 2. Authenticate the sender and payer by secp256k1 recovery. This reads no
         //    state.
@@ -304,21 +342,23 @@ impl TxBasePipeline {
 
         // 3. Install the delegation indicator.
         if let Some(delegation) = &authorized.delegation {
-            delegation.install(sctx).map_err(TxBaseError::invalid)?;
+            delegation.install(sctx)?;
         }
 
         // 4. Advance the nonce validated in step 1. The protocol nonce (key 0) is
         //    bumped with the caller.
         let mut nonce_mgr = NonceManagerStorage::new(sctx);
         let bump_protocol_nonce = if nonce_key == TxBaseConstants::NONCE_KEY_MAX {
-            nonce_mgr
-                .check_and_mark_expiring_nonce(tx.replay_id(sender), valid_before, block.now_ms)
-                .map_err(TxBaseError::invalid)?;
+            nonce_mgr.check_and_mark_expiring_nonce(
+                tx.replay_id(sender),
+                valid_before,
+                block.now_ms,
+            )?;
             false
         } else if nonce_key == U256::ZERO {
             true
         } else {
-            nonce_mgr.increment_nonce(sender, nonce_key).map_err(TxBaseError::invalid)?;
+            nonce_mgr.increment_nonce(sender, nonce_key)?;
             false
         };
 
@@ -342,9 +382,7 @@ impl TxBasePipeline {
         FeeCheck::validate_fees(max_fee, max_priority, block.base_fee)
             .map_err(TxBaseError::invalid)?;
         if block.fee_charge {
-            let payer_balance = sctx
-                .with_account_info(payer, |info| Ok(info.balance))
-                .map_err(TxBaseError::invalid)?;
+            let payer_balance = sctx.with_account_info(payer, |info| Ok(info.balance))?;
             FeeCheck::validate_balance(
                 payer_balance,
                 gas_limit,
@@ -361,9 +399,7 @@ impl TxBasePipeline {
 
         // 7. Publish the transaction context (sender / payer / actor id) so it is
         //    readable by the `TxContext` precompile during `calls`.
-        TxContextStorage::new(sctx)
-            .set_context(sender, payer, Self::sender_actor_id(sender))
-            .map_err(TxBaseError::invalid)?;
+        TxContextStorage::new(sctx).set_context(sender, payer, Self::sender_actor_id(sender))?;
 
         Ok(TxBaseOutcome {
             sender,
@@ -381,16 +417,17 @@ impl TxBasePipeline {
 
     /// Resolves the [`TxBaseOutcome`] for read-only simulation (`eth_call` /
     /// `eth_estimateGas`): checks the auth shape, prices intrinsic gas and checks
-    /// it against the gas limit, then installs the delegation — no signature
-    /// recovery — and advances the nonce without validating it, so calls that
+    /// it against the gas limit, then installs the delegation without authenticating the
+    /// sender and advances the 2D nonce without validating it, so calls that
     /// read the Nonce Manager see the sequence they would on inclusion. The payer
     /// balance is not checked. Storage writes land on `sctx`; the caller reverts
-    /// them.
+    /// them. Simulation skips chain and time checks and only recovers an open payer.
     pub fn simulate_resolve(
         sctx: StorageCtx<'_>,
         signed: &TxBaseSigned,
         sender: Address,
-        block: &TxBaseBlockContext,
+        base_fee: u128,
+        tx_gas_limit_cap: u64,
         unsigned_open_payer: Option<Address>,
     ) -> Result<TxBaseOutcome, TxBaseError> {
         let tx = signed.tx();
@@ -398,7 +435,7 @@ impl TxBasePipeline {
         // per-transaction cap, so simulate at most the gas a real transaction could
         // carry.
         let payer_auth_cost = IntrinsicGas::payer_auth_cost_of(signed);
-        let gas_limit = tx.gas_limit.min(block.tx_gas_limit_cap.saturating_sub(payer_auth_cost));
+        let gas_limit = tx.gas_limit.min(tx_gas_limit_cap.saturating_sub(payer_auth_cost));
         let max_fee = tx.max_fee_per_gas;
         let max_priority = tx.max_priority_fee_per_gas;
         // Use the declared payer (sponsor) so the payer published to the
@@ -429,7 +466,7 @@ impl TxBasePipeline {
         if let Some(delegation) =
             TransactionAuthorizer::delegation(signed, sender).map_err(TxBaseError::invalid)?
         {
-            delegation.install(sctx).map_err(TxBaseError::invalid)?;
+            delegation.install(sctx)?;
         }
 
         // 3. Advance a 2D nonce channel after the delegation, as inclusion does.
@@ -437,15 +474,11 @@ impl TxBasePipeline {
         //    simulate; nonce-free replay ids are not readable from the EVM, so they
         //    are not recorded.
         if !tx.nonce_key.is_zero() && tx.nonce_key != TxBaseConstants::NONCE_KEY_MAX {
-            NonceManagerStorage::new(sctx)
-                .increment_nonce(sender, tx.nonce_key)
-                .map_err(TxBaseError::invalid)?;
+            NonceManagerStorage::new(sctx).increment_nonce(sender, tx.nonce_key)?;
         }
 
         // 4. Publish the transaction context for the `TxContext` precompile.
-        TxContextStorage::new(sctx)
-            .set_context(sender, payer, Self::sender_actor_id(sender))
-            .map_err(TxBaseError::invalid)?;
+        TxContextStorage::new(sctx).set_context(sender, payer, Self::sender_actor_id(sender))?;
 
         Ok(TxBaseOutcome {
             sender,
@@ -455,8 +488,8 @@ impl TxBasePipeline {
             sender_floor: intrinsic.sender_floor(),
             payer_auth_cost: intrinsic.payer_auth_cost,
             execution_gas_available,
-            effective: FeeCheck::effective_gas_price(max_fee, max_priority, block.base_fee),
-            base_fee: block.base_fee,
+            effective: FeeCheck::effective_gas_price(max_fee, max_priority, base_fee),
+            base_fee,
             bump_protocol_nonce: tx.nonce_key.is_zero(),
         })
     }
@@ -506,7 +539,82 @@ impl TxBasePipeline {
 
 #[cfg(test)]
 mod tests {
+    use alloy_primitives::Bytes;
+    use base_precompile_storage::HashMapStorageProvider;
+
     use super::*;
+    use crate::test_utils::{LOCAL, addr, key, sig, tx_with};
+
+    #[test]
+    fn inclusion_checks_chain_and_window_before_consuming_the_channel() {
+        let signer = key(1);
+        let sender = addr(&signer);
+        let channel = U256::from(7);
+        let tx = TxBase {
+            valid_after: 10,
+            valid_before: 11,
+            nonce_key: channel,
+            ..tx_with(None, None, vec![])
+        };
+        let auth = sig(&signer, tx.sender_signature_hash());
+        let signed = TxBaseSigned::new(tx, auth.into(), Bytes::new());
+        let mut storage = HashMapStorageProvider::new(LOCAL);
+        storage.set_balance(sender, U256::MAX);
+        StorageCtx::enter(&mut storage, |ctx| {
+            let apply = |chain_id, now_ms| {
+                TxBasePipeline::authorize_and_apply(
+                    ctx,
+                    &signed,
+                    &TxBaseBlockContext {
+                        chain_id,
+                        now_ms,
+                        base_fee: 1,
+                        tx_gas_limit_cap: 250_000,
+                        fee_charge: true,
+                    },
+                )
+            };
+            for (chain, now) in [(LOCAL + 1, 10_000), (LOCAL, 9_999), (LOCAL, 11_001)] {
+                assert!(matches!(apply(chain, now), Err(TxBaseError::Invalid(_))));
+                assert_eq!(NonceManagerStorage::new(ctx).get_nonce(sender, channel).unwrap(), 0);
+            }
+            let result = apply(LOCAL, 11_000).unwrap();
+            assert_eq!(result.payer, sender);
+            assert!(!result.bump_protocol_nonce);
+            assert_eq!(NonceManagerStorage::new(ctx).get_nonce(sender, channel).unwrap(), 1);
+            assert_eq!(TxContextStorage::new(ctx).sender().unwrap(), sender);
+        });
+    }
+
+    #[test]
+    fn simulation_caps_gas_and_advances_only_the_live_2d_channel_without_validation() {
+        let sender = Address::repeat_byte(7);
+        let channel = U256::from(3);
+        let mut storage = HashMapStorageProvider::new(LOCAL);
+        StorageCtx::enter(&mut storage, |ctx| {
+            for nonce_key in [channel, U256::ZERO, TxBaseConstants::NONCE_KEY_MAX] {
+                let tx = TxBase { nonce_key, nonce_sequence: 42, ..tx_with(None, None, vec![]) };
+                let signed = TxBaseSigned::new(tx, Bytes::new(), Bytes::new());
+                let result =
+                    TxBasePipeline::simulate_resolve(ctx, &signed, sender, 17, 100_000, None)
+                        .unwrap();
+                assert_eq!(result.gas_limit, 100_000);
+                assert_eq!(result.effective, 1_000_000_017);
+                assert_eq!(result.bump_protocol_nonce, nonce_key.is_zero());
+                assert_eq!(TxContextStorage::new(ctx).sender().unwrap(), sender);
+                assert_eq!(NonceManagerStorage::new(ctx).get_nonce(sender, channel).unwrap(), 1);
+            }
+        });
+    }
+
+    #[test]
+    fn estimate_includes_payer_auth_only_under_metered_billing() {
+        let outcome = outcome();
+        assert_eq!(outcome.estimate_gas(10_000, true), 130_000);
+        assert_eq!(outcome.estimate_gas(10_000, false), 135_000);
+        assert_eq!(outcome.estimate_gas(45_000, true), 145_000);
+        assert_eq!(outcome.estimate_gas(45_000, false), 150_000);
+    }
 
     fn outcome() -> TxBaseOutcome {
         TxBaseOutcome {

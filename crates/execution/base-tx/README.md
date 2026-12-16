@@ -142,26 +142,36 @@ supplies its journal (as a gas-free `StorageCtx` provider), its call frames
 
 ```mermaid
 flowchart TD
-    A[check chain id, Everest, validity window] --> B[TxBasePipeline::authorize_and_apply]
-    B -->|TxBaseError| X[reject: discard all writes]
-    B --> C[engine: bump protocol nonce, pre-charge payer worst-case fee]
+    A[engine: check Everest activation] --> B[TxBasePipeline::authorize_and_apply]
+    B -->|Invalid or PayerCannotPay| X[discard writes and reject transaction]
+    B -->|FatalStorage| Y[discard writes and abort execution]
+    B --> C[engine: bump protocol nonce if requested, pre-charge if fees enabled]
     C --> D[engine: warm precompiles, coinbase, sender, payer]
     D --> E[TxBaseCalls::execute: phases commit or revert in order]
-    E --> F[engine: settle billable gas, refund payer, credit vaults]
+    E --> F[engine: settle fees if enabled]
+    E -->|host error| Y
 ```
 
-- `authorize_and_apply` authorizes the sender/payer and account changes, installs created code
-  and delegations, validates and advances the 2D nonce (or records the nonce-free replay hash),
-  charges the Base transaction intrinsic schedule (a pure function of the signed transaction and its
-  sender), enforces the EIP-7825 cap, checks the fee caps and the payer balance (`TxBaseError::PayerCannotPay`), and publishes the `TxContext`.
-- `TxBaseCalls::execute` runs each phase under a checkpoint. A reverted or policy-blocked call
-  reverts its phase and skips every later phase; the gas already spent is still charged and the
-  transaction is included. `committed_phases` is the receipt's `committedPhases`.
-- `TxBaseOutcome::billable_gas` is the settled gas: sender-intrinsic plus call gas, less the
-  EIP-3529-capped signed refund, raised to the sender's EIP-7623 floor, plus payer
-  authentication. The first call's target access is already in intrinsic gas, so the call
-  loop charges only its delegation target.
-- Simulation (`eth_call` / `eth_estimateGas`) uses `TxBasePipeline::simulate_resolve` (no
-  signature verification, no nonce, no fee settlement) and, for estimation,
-  `TxBaseCalls::search_estimate_pool` to find the minimum call pool at which the calls succeed.
-  All simulated state is reverted.
+- `authorize_and_apply` checks the chain ID and millisecond validity window before reading
+  state. It validates the nonce, authenticates sender and payer, installs or clears the
+  delegation, then advances the 2D channel, records the nonce-free replay hash, or requests
+  a protocol nonce bump. It checks intrinsic gas, the calldata floor, EIP-7825 and fee caps,
+  checks the payer's balance when charging fees, and publishes `TxContext`. A fatal storage
+  failure does not establish transaction invalidity.
+- `TxBaseCalls::execute` checkpoints each phase. The host warms individual accounts and reports
+  their prior warmth, emptiness and delegation. The dispatcher follows one delegation, prices
+  EIP-2929 accesses (intrinsic gas prepays only the first call's target), and charges creation
+  only for an affordable nonzero transfer to a different, empty account. The engine executes
+  the transfer and frame. A revert, halt or insufficient dispatch gas rolls back the phase
+  and skips later phases. Gas spent still counts; a halt consumes the whole remaining pool.
+  `committed_phases` is the receipt's `committedPhases`.
+- `TxBaseOutcome::billable_gas` charges `gas_limit + payer_auth_cost` under gas-limit billing
+  (Everest onward). Under metered billing it subtracts the EIP-3529-capped refund from sender
+  intrinsic plus call gas, applies the EIP-7623 floor, then adds payer authentication.
+- `simulate_resolve` uses the supplied sender, checks auth shape and resolves an open payer
+  by recovery or the request's stand-in. It skips chain, window, nonce and payer balance
+  validation, caps the gas budget, applies the delegation and publishes `TxContext`. It advances
+  a 2D nonce or asks the engine to bump the protocol nonce, but records no nonce-free replay
+  hash. The engine reverts all simulation writes and settles no fees. For `eth_estimateGas`,
+  `search_estimate_pool` probes for a feasible pool and `TxBaseOutcome::estimate_gas` applies
+  the sender floor and adds payer authentication only under metered billing.
