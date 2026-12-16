@@ -143,6 +143,10 @@ macro_rules! golden_tests {
             golden_batch_mint_unprivileged_requires_role,
             golden_update_extra_metadata_reverts_empty_key,
             golden_update_extra_metadata_unprivileged_requires_role,
+            golden_announce_reverts_id_already_used,
+            golden_announce_reverts_internal_call_malformed,
+            golden_announce_reverts_nested_announce,
+            golden_announce_reverts_internal_call_failed,
         );
     };
     (asset_v2_plus, $suite:expr) => {
@@ -166,6 +170,8 @@ macro_rules! golden_tests {
             golden_supports_interface_true_for_conversion_extension_id,
             golden_to_ui_amount_and_from_ui_amount_alias_conversions,
             golden_max_ui_multiplier_returns_uint128_max,
+            golden_announce_unprivileged_requires_role,
+            golden_gas_footprints,
         );
     };
     (stablecoin, $suite:expr) => {
