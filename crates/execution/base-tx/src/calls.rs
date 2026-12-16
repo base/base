@@ -11,9 +11,8 @@
 
 use alloy_primitives::{Address, Bytes, U256};
 use base_common_consensus::{Call, TxBaseSigned};
-use revm::interpreter::gas::{COLD_ACCOUNT_ACCESS_COST, WARM_STORAGE_READ_COST};
 
-use crate::{TxBaseError, TxBaseGasSchedule, TxBaseOutcome};
+use crate::{TxBaseGasSchedule, TxBaseOutcome};
 
 /// Maximum number of bisection steps the gas-limit search runs before returning the tightest
 /// verified-feasible pool it has found. The [`POOL_SEARCH_TOLERANCE_PER_MILLE`] early exit
@@ -41,7 +40,11 @@ pub struct TxBaseCallAccount {
 impl TxBaseCallAccount {
     /// EIP-2929 cost of this access.
     pub const fn access_cost(&self) -> u64 {
-        if self.is_cold { COLD_ACCOUNT_ACCESS_COST } else { WARM_STORAGE_READ_COST }
+        if self.is_cold {
+            TxBaseGasSchedule::COLD_ACCOUNT_ACCESS
+        } else {
+            TxBaseGasSchedule::WARM_SLOAD
+        }
     }
 }
 
@@ -70,6 +73,8 @@ pub struct TxBaseCallFrame {
 }
 
 /// The state primitives an engine provides to dispatch Base transaction calls.
+/// A host error must leave the phase checkpoint revertible. After dispatch returns an error
+/// the engine must discard the whole transaction, including any previously committed phases.
 pub trait TxBaseCallHost {
     /// A journal position phases revert to.
     type Checkpoint;
@@ -106,8 +111,8 @@ pub trait TxBaseCallHost {
         gas_limit: u64,
     ) -> Result<TxBaseCallFrame, Self::Error>;
 
-    /// Wraps a transaction-level rejection into the engine error.
-    fn invalid(error: TxBaseError) -> Self::Error;
+    /// Report an engine invariant violation, never a deterministic transaction rejection.
+    fn fatal(reason: &'static str) -> Self::Error;
 }
 
 /// The result of dispatching a Base transaction's `calls`.
@@ -166,6 +171,9 @@ impl TxBaseCalls {
     ///
     /// `pool` is the gas available to the calls (`gas_limit - sender_intrinsic` for execution; the
     /// gas-limit search probes candidate pools).
+    ///
+    /// On `Err` the active phase has been reverted. The caller must discard the entire
+    /// transaction, including pre-call writes and earlier phases. Only `Ok` can be included.
     pub fn execute<H: TxBaseCallHost>(
         host: &mut H,
         signed: &TxBaseSigned,
@@ -181,74 +189,75 @@ impl TxBaseCalls {
         for phase in &signed.tx().calls {
             let checkpoint = host.checkpoint();
             let mut phase_refund: i64 = 0;
-            let mut phase_failure: Option<Bytes> = None;
-
-            for call in phase {
-                // Intrinsic gas prepays only the first target, never its delegate.
-                let target = host.load_call_account(call.to)?;
-                let mut access_gas = if first_call { 0 } else { target.access_cost() };
-                first_call = false;
-                if let Some(delegate) = target.delegate {
-                    access_gas += host.load_call_account(delegate)?.access_cost();
-                }
-                let Some(left) = remaining.checked_sub(access_gas) else {
-                    phase_failure = Some(Bytes::new());
-                    break;
-                };
-                remaining = left;
-                // An unaffordable transfer fails in the frame before it creates an account.
-                if !call.value.is_zero()
-                    && call.to != outcome.sender
-                    && target.is_empty
-                    && host.balance(outcome.sender)? >= call.value
-                {
-                    let Some(left) = remaining.checked_sub(TxBaseGasSchedule::NEW_ACCOUNT_COST)
-                    else {
-                        phase_failure = Some(Bytes::new());
-                        break;
+            let mut run_phase = || -> Result<Option<Bytes>, H::Error> {
+                for call in phase {
+                    // Intrinsic gas prepays only the first target, never its delegate.
+                    let target = host.load_call_account(call.to)?;
+                    let mut access_gas = if first_call { 0 } else { target.access_cost() };
+                    first_call = false;
+                    if let Some(delegate) = target.delegate {
+                        access_gas += host.load_call_account(delegate)?.access_cost();
+                    }
+                    let Some(left) = remaining.checked_sub(access_gas) else {
+                        return Ok(Some(Bytes::new()));
                     };
                     remaining = left;
-                }
+                    // An unaffordable transfer fails in the frame before it creates an account.
+                    if !call.value.is_zero()
+                        && call.to != outcome.sender
+                        && target.is_empty
+                        && host.balance(outcome.sender)? >= call.value
+                    {
+                        let Some(left) = remaining.checked_sub(TxBaseGasSchedule::NEW_ACCOUNT_COST)
+                        else {
+                            return Ok(Some(Bytes::new()));
+                        };
+                        remaining = left;
+                    }
 
-                let frame = host.run_call(
-                    outcome.sender,
-                    call,
-                    target.delegate.unwrap_or(call.to),
-                    remaining,
-                )?;
-                if frame.status == TxBaseCallStatus::Halt {
-                    remaining = 0;
-                    phase_failure = Some(frame.output);
-                    break;
+                    let frame = host.run_call(
+                        outcome.sender,
+                        call,
+                        target.delegate.unwrap_or(call.to),
+                        remaining,
+                    )?;
+                    if frame.status == TxBaseCallStatus::Halt {
+                        remaining = 0;
+                        return Ok(Some(frame.output));
+                    }
+                    // The frame is capped at `remaining`, so overspending violates an EVM
+                    // invariant: a hard error rather than a silent clamp.
+                    remaining = remaining.checked_sub(frame.gas_spent).ok_or_else(|| {
+                        H::fatal(
+                            "Base transaction call consumed more gas than the phase pool contained",
+                        )
+                    })?;
+                    if frame.status == TxBaseCallStatus::Success {
+                        phase_refund = phase_refund.saturating_add(frame.refund);
+                        last_output = frame.output;
+                    } else {
+                        return Ok(Some(frame.output));
+                    }
                 }
-                // The frame is capped at `remaining`, so overspending violates an EVM
-                // invariant: a hard error rather than a silent clamp.
-                remaining = remaining.checked_sub(frame.gas_spent).ok_or_else(|| {
-                    H::invalid(TxBaseError::invalid(
-                        "Base transaction call consumed more gas than the phase pool contained",
-                    ))
-                })?;
-                if frame.status == TxBaseCallStatus::Success {
-                    phase_refund = phase_refund.saturating_add(frame.refund);
-                    last_output = frame.output;
-                } else {
-                    phase_failure = Some(frame.output);
-                    break;
+                Ok(None)
+            };
+            match run_phase() {
+                Err(error) => {
+                    host.revert(checkpoint);
+                    return Err(error);
                 }
+                Ok(Some(output)) => {
+                    host.revert(checkpoint);
+                    return Ok(TxBaseCallsResult {
+                        call_gas_spent: pool.saturating_sub(remaining),
+                        refund,
+                        reverted: true,
+                        output,
+                        committed_phases,
+                    });
+                }
+                Ok(None) => host.commit(checkpoint),
             }
-
-            if let Some(output) = phase_failure {
-                host.revert(checkpoint);
-                return Ok(TxBaseCallsResult {
-                    call_gas_spent: pool.saturating_sub(remaining),
-                    refund,
-                    reverted: true,
-                    output,
-                    committed_phases,
-                });
-            }
-
-            host.commit(checkpoint);
             committed_phases += 1;
             refund = refund.saturating_add(phase_refund);
         }
@@ -351,6 +360,7 @@ mod tests {
     #[derive(Default)]
     struct ScriptedHost {
         accounts: HashMap<Address, TxBaseCallAccount>,
+        unavailable: Option<Address>,
         sender_balance: Option<U256>,
         failure: Option<(Address, TxBaseCallStatus)>,
         frames: Vec<(Address, Address, u64)>,
@@ -360,7 +370,7 @@ mod tests {
 
     impl TxBaseCallHost for ScriptedHost {
         type Checkpoint = ();
-        type Error = TxBaseError;
+        type Error = &'static str;
 
         fn checkpoint(&mut self) {}
 
@@ -376,6 +386,9 @@ mod tests {
             &mut self,
             address: Address,
         ) -> Result<TxBaseCallAccount, Self::Error> {
+            if self.unavailable == Some(address) {
+                return Err("account unavailable");
+            }
             let account = self.accounts.entry(address).or_insert(TxBaseCallAccount {
                 is_cold: false,
                 is_empty: false,
@@ -406,8 +419,8 @@ mod tests {
             Ok(TxBaseCallFrame { status, gas_spent: 1_000, refund: 10, output: call.data.clone() })
         }
 
-        fn invalid(error: TxBaseError) -> Self::Error {
-            error
+        fn fatal(reason: &'static str) -> Self::Error {
+            reason
         }
     }
 
@@ -501,13 +514,25 @@ mod tests {
     }
 
     #[test]
-    fn overspending_the_frame_budget_is_an_error_not_a_revert() {
+    fn host_error_reverts_the_active_phase_and_aborts_dispatch() {
+        let mut host = ScriptedHost { unavailable: Some(call(3).to), ..Default::default() };
+        let tx = signed(vec![vec![call(1)], vec![call(2), call(3)], vec![call(4)]]);
+        assert_eq!(
+            TxBaseCalls::execute(&mut host, &tx, &outcome(), 10_000),
+            Err("account unavailable")
+        );
+        assert_eq!((host.committed_phases, host.reverted_phases), (1, 1));
+        assert_eq!(host.frames.len(), 2);
+    }
+
+    #[test]
+    fn overspending_the_frame_budget_is_fatal_but_exact_spend_commits() {
         let mut host = ScriptedHost::default();
         let tx = signed(vec![vec![call(1)]]);
-        assert!(matches!(
-            TxBaseCalls::execute(&mut host, &tx, &outcome(), 999),
-            Err(TxBaseError::Invalid(_))
-        ));
+        TxBaseCalls::execute(&mut host, &tx, &outcome(), 999).unwrap_err();
+        assert_eq!((host.committed_phases, host.reverted_phases), (0, 1));
+        let result = TxBaseCalls::execute(&mut host, &tx, &outcome(), 1_000).unwrap();
+        assert_eq!(result.committed_phases, 1);
     }
 
     #[test]

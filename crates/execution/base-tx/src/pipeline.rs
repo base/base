@@ -297,6 +297,8 @@ impl TxBasePipeline {
     ///
     /// `sctx` must be a gas-free journal view: the Base transaction schedule is the single
     /// source of gas accounting for the pre-call work. Chain and time checks precede all reads.
+    /// The journal must still warm all accounts and persistent slots read or written in the
+    /// same EIP-2929 access set used by the calls. The engine also warms sender and payer.
     pub fn authorize_and_apply(
         sctx: StorageCtx<'_>,
         signed: &TxBaseSigned,
@@ -368,17 +370,17 @@ impl TxBasePipeline {
         // EIP-7825: the transaction may consume `gas_limit` plus the payer
         // authentication metered on top of it, and that total is bounded by the
         // per-transaction gas cap (from Azul).
-        if FeeCheck::max_chargeable_gas(gas_limit, intrinsic.payer_auth_cost)
-            > block.tx_gas_limit_cap
+        if gas_limit
+            .checked_add(intrinsic.payer_auth_cost)
+            .is_none_or(|total| total > block.tx_gas_limit_cap)
         {
             return Err(TxBaseError::invalid(
                 "transaction gas exceeds the EIP-7825 per-transaction cap",
             ));
         }
 
-        // 6. Fee caps and, when fees will be charged, the payer's balance. A fee-free execution
-        //    reads nothing from the payer here, matching `simulate_resolve`, so the payer's
-        //    warmth is the same on both paths.
+        // 6. Skip the balance check for fee-free execution. The engine warms the payer
+        //    before calls regardless of whether this step reads its balance.
         FeeCheck::validate_fees(max_fee, max_priority, block.base_fee)
             .map_err(TxBaseError::invalid)?;
         if block.fee_charge {
@@ -422,6 +424,9 @@ impl TxBasePipeline {
     /// read the Nonce Manager see the sequence they would on inclusion. The payer
     /// balance is not checked. Storage writes land on `sctx`; the caller reverts
     /// them. Simulation skips chain and time checks and only recovers an open payer.
+    /// A delegation still requires the protocol nonce. As in [`Self::authorize_and_apply`],
+    /// gas-free account and persistent slot accesses must warm the EIP-2929 access set
+    /// inherited by the calls and each estimation probe.
     pub fn simulate_resolve(
         sctx: StorageCtx<'_>,
         signed: &TxBaseSigned,
@@ -466,6 +471,7 @@ impl TxBasePipeline {
         if let Some(delegation) =
             TransactionAuthorizer::delegation(signed, sender).map_err(TxBaseError::invalid)?
         {
+            NonceValidator::validate_delegation(tx)?;
             delegation.install(sctx)?;
         }
 
@@ -540,10 +546,14 @@ impl TxBasePipeline {
 #[cfg(test)]
 mod tests {
     use alloy_primitives::Bytes;
+    use base_common_consensus::{AccountChange, Delegation};
     use base_precompile_storage::HashMapStorageProvider;
 
     use super::*;
-    use crate::test_utils::{LOCAL, addr, key, sig, tx_with};
+    use crate::{
+        TxBaseGasSchedule,
+        test_utils::{LOCAL, addr, key, sig, tx_with},
+    };
 
     #[test]
     fn delegation_storage_failure_preserves_fatal_reason_but_not_contract_reverts() {
@@ -592,6 +602,74 @@ mod tests {
             assert_eq!(NonceManagerStorage::new(ctx).get_nonce(sender, channel).unwrap(), 1);
             assert_eq!(TxContextStorage::new(ctx).sender().unwrap(), sender);
         });
+    }
+
+    #[test]
+    fn sponsored_gas_must_fit_even_when_the_cap_is_u64_max() {
+        let signer = key(1);
+        let payer = key(2);
+        let sender = addr(&signer);
+        for cap in [1 << 24, u64::MAX] {
+            let limit = cap - TxBaseGasSchedule::K1_AUTH_COST;
+            for gas_limit in [limit, limit + 1, u64::MAX] {
+                let tx = TxBase {
+                    gas_limit,
+                    ..tx_with(None, Some(TxBaseConstants::OPEN_PAYER), vec![])
+                };
+                let auth = sig(&signer, tx.sender_signature_hash());
+                let sponsor = sig(&payer, tx.payer_signature_hash(sender));
+                let signed = TxBaseSigned::new(tx, auth.into(), sponsor.into());
+                let block = TxBaseBlockContext {
+                    chain_id: LOCAL,
+                    now_ms: 0,
+                    base_fee: 1,
+                    tx_gas_limit_cap: cap,
+                    fee_charge: true,
+                };
+                let mut storage = HashMapStorageProvider::new(LOCAL);
+                storage.set_balance(addr(&payer), U256::MAX);
+                let result = StorageCtx::enter(&mut storage, |ctx| {
+                    TxBasePipeline::authorize_and_apply(ctx, &signed, &block)
+                });
+                if gas_limit == limit {
+                    assert_eq!(result.unwrap().max_chargeable_gas(), cap);
+                } else {
+                    assert!(matches!(result, Err(TxBaseError::Invalid(_))));
+                }
+                StorageCtx::enter(&mut HashMapStorageProvider::new(LOCAL), |ctx| {
+                    let simulated =
+                        TxBasePipeline::simulate_resolve(ctx, &signed, sender, 1, cap, None)
+                            .unwrap();
+                    assert_eq!(simulated.gas_limit, limit);
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn simulation_requires_protocol_nonce_before_installing_delegation() {
+        let sender = Address::repeat_byte(1);
+        let target = Address::repeat_byte(2);
+        for nonce_key in [U256::from(7), TxBaseConstants::NONCE_KEY_MAX, U256::ZERO] {
+            let change = AccountChange::Delegation(Delegation { target });
+            let tx = TxBase { nonce_key, nonce_sequence: 42, ..tx_with(None, None, vec![change]) };
+            let signed = TxBaseSigned::new(tx, Bytes::new(), Bytes::new());
+            let mut storage = HashMapStorageProvider::new(LOCAL);
+            let result = StorageCtx::enter(&mut storage, |ctx| {
+                TxBasePipeline::simulate_resolve(ctx, &signed, sender, 1, 250_000, None)
+            });
+            let delegate = storage
+                .get_account_info(sender)
+                .and_then(|info| info.code.as_ref())
+                .and_then(|code| code.eip7702_address());
+            if nonce_key.is_zero() {
+                assert!(result.unwrap().bump_protocol_nonce);
+                assert_eq!(delegate, Some(target));
+            } else {
+                assert!(matches!(result, Err(TxBaseError::Invalid(_))));
+                assert_eq!(delegate, None);
+            }
+        }
     }
 
     #[test]

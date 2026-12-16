@@ -140,6 +140,12 @@ Every execution engine runs a Base transaction through the same code; each engin
 supplies its journal (as a gas-free `StorageCtx` provider), its call frames
 (`TxBaseCallHost`), and its fee routing.
 
+Gas-free pre-call work still updates the transaction's EIP-2929 access set. In both inclusion
+and simulation, the journal must warm each account and persistent storage slot it reads or
+writes. Calls and estimation probes inherit that warmth. For example, `getNonce(sender, 7)`
+after advancing channel 7 pays 100 gas for the slot read, versus 2,100 for an untouched
+channel. The engine also warms sender and payer before calls even when fees are disabled.
+
 ```mermaid
 flowchart TD
     A[engine: check Everest activation] --> B[TxBasePipeline::authorize_and_apply]
@@ -164,13 +170,16 @@ flowchart TD
   only for an affordable nonzero transfer to a different, empty account. The engine executes
   the transfer and frame. A revert, halt or insufficient dispatch gas rolls back the phase
   and skips later phases. Gas spent still counts; a halt consumes the whole remaining pool.
-  `committed_phases` is the receipt's `committedPhases`.
+  `committed_phases` is the receipt's `committedPhases`. A host error, including a frame
+  reporting more gas than it received, instead aborts execution. The dispatcher reverts the
+  active phase and the engine must discard the entire transaction, including earlier phases.
 - `TxBaseOutcome::billable_gas` charges `gas_limit + payer_auth_cost` under gas-limit billing
   (Everest onward). Under metered billing it subtracts the EIP-3529-capped refund from sender
   intrinsic plus call gas, applies the EIP-7623 floor, then adds payer authentication.
 - `simulate_resolve` uses the supplied sender, checks auth shape and resolves an open payer
-  by recovery or the request's stand-in. It skips chain, window, nonce and payer balance
-  validation, caps the gas budget, applies the delegation and publishes `TxContext`. It advances
+  by recovery or the request's stand-in. It skips chain, window, nonce sequence and payer balance
+  validation but still requires the protocol nonce for a delegation. It caps the gas budget,
+  applies the delegation and publishes `TxContext`. It advances
   a 2D nonce or asks the engine to bump the protocol nonce, but records no nonce-free replay
   hash. The engine reverts all simulation writes and settles no fees. For `eth_estimateGas`,
   `search_estimate_pool` probes for a feasible pool and `TxBaseOutcome::estimate_gas` applies

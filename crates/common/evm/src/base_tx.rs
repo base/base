@@ -1178,8 +1178,8 @@ where
         })
     }
 
-    fn invalid(error: TxBaseError) -> Self::Error {
-        TxBaseExecutor::tx_error(error)
+    fn fatal(reason: &'static str) -> Self::Error {
+        EVMError::Custom(reason.into())
     }
 }
 
@@ -1198,7 +1198,9 @@ mod tests {
         AccountChange, BaseTxEnvelope, Call, Delegation, Predeploys, TxBase, TxBaseConstants,
         TxBaseSigned,
     };
-    use base_common_precompiles::{ITransactionContext, NonceManagerStorage, TxContextStorage};
+    use base_common_precompiles::{
+        INonceManager, ITransactionContext, NonceManagerStorage, TxContextStorage,
+    };
     use base_execution_base_tx::{IntrinsicGas, TxBaseGasSchedule};
     use k256::ecdsa::SigningKey;
     use revm::{
@@ -1659,6 +1661,59 @@ mod tests {
             outcome.result.logs().iter().all(|log| log.address != NonceManagerStorage::ADDRESS),
             "the protocol nonce increment must not add a receipt log"
         );
+    }
+
+    #[test]
+    fn pre_call_nonce_slot_stays_warm_for_inclusion_call_and_estimation() {
+        let key = signing_key(0x2b);
+        let sender = eoa_address(&key);
+        let measure = |read_key: u64| {
+            let data =
+                INonceManager::getNonceCall { account: sender, nonceKey: U256::from(read_key) }
+                    .abi_encode();
+            let tx = TxBase {
+                nonce_key: U256::from(7),
+                calls: vec![vec![
+                    Call { to: FLOOR_BURNER, value: U256::ZERO, data: Bytes::new() },
+                    Call { to: NonceManagerStorage::ADDRESS, value: U256::ZERO, data: data.into() },
+                ]],
+                ..base_tx()
+            };
+            let signed = eoa_signed(tx, &key);
+            let intrinsic = IntrinsicGas::compute(&signed, sender);
+            let mut evm =
+                evm_with_accounts(U256::MAX >> 1, sender, &[(FLOOR_BURNER, floor_burner_code())]);
+            // Reuse the EVM: neither simulation may persist its nonce increment or warmth.
+            [
+                TxBaseExecutionMode::Call,
+                TxBaseExecutionMode::Simulate,
+                TxBaseExecutionMode::Verified,
+            ]
+            .map(|mode| {
+                let mut request = into_base_tx(&signed);
+                if mode.is_simulate() {
+                    request.base.caller = sender;
+                    request.base_tx.as_mut().unwrap().mode = mode;
+                }
+                let result = evm.transact_raw(request).unwrap().result;
+                assert!(result.is_success(), "{mode:?}: {result:?}");
+                let nonce =
+                    INonceManager::getNonceCall::abi_decode_returns(result.output().unwrap())
+                        .unwrap();
+                assert_eq!(nonce, u64::from(read_key == 7));
+                let gas = if mode == TxBaseExecutionMode::Verified {
+                    MeteredGas::take().unwrap().gas_used
+                } else {
+                    result.tx_gas_used()
+                };
+                assert!(gas > intrinsic.sender_floor());
+                gas - intrinsic.sender_intrinsic()
+            })
+        };
+        // Warm precompile access and three calldata words. Mapping slot derivation is free.
+        let fixed = FLOOR_BURNER_CALL_GAS + 100 + 3 * 6;
+        assert_eq!(measure(7), [fixed + 100; 3]);
+        assert_eq!(measure(8), [fixed + 2_100; 3]);
     }
 
     /// A call that reads its own 2D nonce during simulation sees the
@@ -3090,8 +3145,12 @@ mod tests {
         let key = signing_key(0x77);
         let sender = eoa_address(&key);
 
+        let recipient = Address::repeat_byte(0xab);
         let mut tx = base_tx();
-        tx.calls = vec![vec![Call { to: target, value: U256::ZERO, data: Bytes::new() }]];
+        tx.calls = vec![
+            vec![Call { to: recipient, value: U256::from(1), data: Bytes::new() }],
+            vec![Call { to: target, value: U256::ZERO, data: Bytes::new() }],
+        ];
         let signed = eoa_signed(tx, &key);
 
         // Target code: PUSH1 0x00, SLOAD, STOP. The `SLOAD` forces a storage read
@@ -3132,6 +3191,12 @@ mod tests {
             matches!(err, EVMError::Database(_)),
             "DB failure during a call must surface as a fatal database error, got {err:?}",
         );
+        // The first phase committed locally. Its transfer and the protocol nonce bump
+        // must both be gone when the same EVM executes the next transaction.
+        let retry = eoa_signed(base_tx(), &key);
+        let next = evm.transact_raw(into_base_tx(&retry)).unwrap();
+        assert!(next.result.is_success());
+        assert!(next.state.get(&recipient).is_none_or(|account| account.info.balance.is_zero()));
     }
 
     #[test]
