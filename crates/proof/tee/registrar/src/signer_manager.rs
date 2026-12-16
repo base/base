@@ -643,10 +643,7 @@ where
             to: Some(self.registry_address),
             ..Default::default()
         };
-        for retry in 0..=self.max_tx_retries {
-            if cancel.is_cancelled() {
-                return Ok(());
-            }
+        self.retry_tx(signer, "deregistration", cancel, (), |_| async {
             // Once sent, let TxManager finish tracking the transaction even if the signer task is cancelled.
             let result = self.tx_manager.send(candidate.clone()).await;
             if let Ok(receipt) = &result
@@ -671,24 +668,12 @@ where
             }
             match result {
                 Ok(receipt) => {
-                    return Err(RegistrarError::ReceiptReverted {
-                        tx_hash: receipt.transaction_hash,
-                    });
+                    Err(RegistrarError::ReceiptReverted { tx_hash: receipt.transaction_hash })
                 }
-                Err(error) => {
-                    if !error.is_retryable() || retry == self.max_tx_retries {
-                        return Err(error.into());
-                    }
-                    if !self
-                        .sleep_before_retry(retry + 1, signer, "deregistration", &error, cancel)
-                        .await
-                    {
-                        return Ok(());
-                    }
-                }
+                Err(error) => Err(error.into()),
             }
-        }
-        unreachable!("bounded deregistration retry loop must return")
+        })
+        .await
     }
 
     async fn submit_revocation(
@@ -703,10 +688,7 @@ where
             to: Some(self.cert_manager.address()),
             ..Default::default()
         };
-        for retry in 0..=self.max_tx_retries {
-            if signer_cancel.is_cancelled() {
-                return Ok(());
-            }
+        self.retry_tx(signer, "revocation", signer_cancel, (), |_| async {
             self.ensure_attestation_fresh(signer, timestamp_ms)?;
             let result = self.tx_manager.send(candidate.clone()).await;
             let observed_revoked = signer_cancel
@@ -719,16 +701,14 @@ where
             }
             match result {
                 Ok(receipt) if receipt.inner.status() => {
-                    return Err(RegistrarError::InvalidAttestationProof(format!(
+                    Err(RegistrarError::InvalidAttestationProof(format!(
                         "revokeCert transaction {} succeeded without setting revocation state",
                         receipt.transaction_hash
-                    )));
+                    )))
                 }
                 Ok(receipt) => {
                     RegistrarMetrics::revoke_cert_reverted_total().increment(1);
-                    return Err(RegistrarError::ReceiptReverted {
-                        tx_hash: receipt.transaction_hash,
-                    });
+                    Err(RegistrarError::ReceiptReverted { tx_hash: receipt.transaction_hash })
                 }
                 Err(error) => {
                     if Self::cert_manager_authorization_error(&error).is_some() {
@@ -738,20 +718,11 @@ where
                             "CertManager revocation sender is not authorized"
                         );
                     }
-                    if !error.is_retryable() || retry == self.max_tx_retries {
-                        return Err(error.into());
-                    }
-                    let retry = retry + 1;
-                    if !self
-                        .sleep_before_retry(retry, signer, "revocation", &error, signer_cancel)
-                        .await
-                    {
-                        return Ok(());
-                    }
+                    Err(error.into())
                 }
             }
-        }
-        unreachable!("bounded revocation retry loop must return")
+        })
+        .await
     }
 
     fn cert_manager_authorization_error(
@@ -809,39 +780,21 @@ where
             ),
         };
         let candidate =
-            TxCandidate { tx_data, to: Some(self.cert_manager.address()), ..Default::default() };
+            &TxCandidate { tx_data, to: Some(self.cert_manager.address()), ..Default::default() };
 
-        for retry in 0..=self.max_tx_retries {
-            if signer_cancel.is_cancelled() {
-                return Ok(false);
-            }
+        self.retry_tx(signer, "certificate cache", signer_cancel, false, |retry| async move {
             self.ensure_attestation_fresh(signer, timestamp_ms)?;
             RegistrarMetrics::record_cache_tx(cert.kind, RegistrarMetrics::TX_OUTCOME_SUBMITTED);
-            let attempt = self.cache_tx_attempt(cert, &candidate, retry, signer_cancel).await;
+            let attempt = self.cache_tx_attempt(cert, candidate, retry, signer_cancel).await;
             RegistrarMetrics::record_cache_tx(cert.kind, attempt.outcome());
             match attempt {
-                CacheTxAttempt::Cached | CacheTxAttempt::ObservedCached => return Ok(true),
-                CacheTxAttempt::Cancelled => return Ok(false),
-                CacheTxAttempt::Reverted(error) | CacheTxAttempt::Failed(error) => {
-                    return Err(error);
-                }
-                CacheTxAttempt::Retry(error) => {
-                    if !self
-                        .sleep_before_retry(
-                            retry + 1,
-                            signer,
-                            "certificate cache",
-                            &error,
-                            signer_cancel,
-                        )
-                        .await
-                    {
-                        return Ok(false);
-                    }
-                }
+                CacheTxAttempt::Cached | CacheTxAttempt::ObservedCached => Ok(true),
+                CacheTxAttempt::Cancelled => Ok(false),
+                CacheTxAttempt::Reverted(error) | CacheTxAttempt::Failed(error) => Err(error),
+                CacheTxAttempt::Retry(error) => Err(error.into()),
             }
-        }
-        unreachable!("bounded certificate retry loop must return")
+        })
+        .await
     }
 
     /// Sends one certificate-cache transaction and classifies what it did onchain.
@@ -1003,7 +956,7 @@ where
         hints: &RegistrationHints,
         signer_cancel: &CancellationToken,
     ) -> Result<()> {
-        let candidate = TxCandidate {
+        let candidate = &TxCandidate {
             tx_data: encode_register_signer_calldata(
                 Bytes::copy_from_slice(&plan.attestation_tbs),
                 Bytes::copy_from_slice(&plan.signature),
@@ -1012,10 +965,7 @@ where
             to: Some(self.registry_address),
             ..Default::default()
         };
-        for retry in 0..=self.max_tx_retries {
-            if signer_cancel.is_cancelled() {
-                return Ok(());
-            }
+        self.retry_tx(signer, "registration", signer_cancel, (), |retry| async move {
             self.ensure_attestation_fresh(signer, plan.timestamp)?;
             let Some(registered) = signer_cancel
                 .run_until_cancelled(self.registry.is_registered_signer(signer))
@@ -1048,7 +998,7 @@ where
                         RegistrarMetrics::REGISTRATION_STAGE_TX_SUCCEEDED,
                     );
                     RegistrarMetrics::registrations_total().increment(1);
-                    return Ok(());
+                    Ok(())
                 }
                 Ok(receipt) => {
                     match self.observed_registered(signer, signer_cancel).await {
@@ -1058,9 +1008,7 @@ where
                     RegistrarMetrics::record_registration_stage(
                         RegistrarMetrics::REGISTRATION_STAGE_TX_REVERTED,
                     );
-                    return Err(RegistrarError::ReceiptReverted {
-                        tx_hash: receipt.transaction_hash,
-                    });
+                    Err(RegistrarError::ReceiptReverted { tx_hash: receipt.transaction_hash })
                 }
                 Err(error) => {
                     match self.observed_registered(signer, signer_cancel).await {
@@ -1081,20 +1029,14 @@ where
                         );
                         return Err(error.into());
                     }
-                    let retry = retry + 1;
                     RegistrarMetrics::record_registration_stage(
                         RegistrarMetrics::REGISTRATION_STAGE_TX_RETRY,
                     );
-                    if !self
-                        .sleep_before_retry(retry, signer, "registration", &error, signer_cancel)
-                        .await
-                    {
-                        return Ok(());
-                    }
+                    Err(error.into())
                 }
             }
-        }
-        unreachable!("bounded registration retry loop must return")
+        })
+        .await
     }
 
     async fn observed_registered(
@@ -1124,25 +1066,42 @@ where
         Some(registered)
     }
 
-    async fn sleep_before_retry(
+    /// Each attempt reconciles the receipt with operation-specific on-chain state before
+    /// returning a transaction error. Never interrupt tracking a transaction already sent.
+    async fn retry_tx<Output, F: Future<Output = Result<Output>>>(
         &self,
-        retry: u32,
         signer: Address,
         operation: &'static str,
-        error: &TxManagerError,
-        signer_cancel: &CancellationToken,
-    ) -> bool {
-        let delay = self.retry_delay(retry);
-        warn!(
-            error = %error,
-            signer = %signer,
-            operation,
-            retry,
-            max_retries = self.max_tx_retries,
-            delay = ?delay,
-            "transaction submission failed, retrying"
-        );
-        signer_cancel.run_until_cancelled(tokio::time::sleep(delay)).await.is_some()
+        cancel: &CancellationToken,
+        cancelled: Output,
+        attempt: impl Fn(u32) -> F,
+    ) -> Result<Output> {
+        let mut retry = 0;
+        while !cancel.is_cancelled() {
+            let error = match attempt(retry).await {
+                Err(RegistrarError::Transaction(error))
+                    if retry < self.max_tx_retries && error.is_retryable() =>
+                {
+                    error
+                }
+                result => return result,
+            };
+            retry += 1;
+            let delay = self.retry_delay(retry);
+            warn!(
+                error = %error,
+                signer = %signer,
+                operation,
+                retry,
+                max_retries = self.max_tx_retries,
+                delay = ?delay,
+                "transaction submission failed, retrying"
+            );
+            if cancel.run_until_cancelled(tokio::time::sleep(delay)).await.is_none() {
+                break;
+            }
+        }
+        Ok(cancelled)
     }
 
     /// Queries onchain signers and deregisters orphans.
