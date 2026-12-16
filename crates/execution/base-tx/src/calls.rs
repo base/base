@@ -96,6 +96,8 @@ pub trait TxBaseCallHost {
     /// completion with `tx.origin == caller` and `msg.value == call.value`. The frame starts with
     /// empty memory; a `value` the caller cannot afford reverts the frame like any other `CALL`.
     /// Run the code at `code_address` in `call.to`'s context, without further delegation.
+    /// Select precompiles by `call.to`, never by `code_address`: a delegation pointing to a
+    /// precompile executes empty bytecode rather than invoking that precompile.
     fn run_call(
         &mut self,
         caller: Address,
@@ -315,7 +317,11 @@ impl TxBaseCalls {
 
 #[cfg(test)]
 mod tests {
+    //! The scripted host shares account warmth across loads and records the resulting
+    //! frame inputs, so tests can check dispatch order and budgets across host methods.
+
     use core::convert::Infallible;
+    use std::collections::HashMap;
 
     use base_common_consensus::TxBase;
 
@@ -344,7 +350,10 @@ mod tests {
     /// Records the host interactions and scripts frame outcomes by call target.
     #[derive(Default)]
     struct ScriptedHost {
-        reverting_target: Option<Address>,
+        accounts: HashMap<Address, TxBaseCallAccount>,
+        sender_balance: Option<U256>,
+        failure: Option<(Address, TxBaseCallStatus)>,
+        frames: Vec<(Address, Address, u64)>,
         reverted_phases: u32,
         committed_phases: u32,
     }
@@ -363,25 +372,36 @@ mod tests {
             self.committed_phases += 1;
         }
 
-        fn load_call_account(&mut self, _: Address) -> Result<TxBaseCallAccount, Self::Error> {
-            Ok(TxBaseCallAccount { is_cold: false, is_empty: false, delegate: None })
+        fn load_call_account(
+            &mut self,
+            address: Address,
+        ) -> Result<TxBaseCallAccount, Self::Error> {
+            let account = self.accounts.entry(address).or_insert(TxBaseCallAccount {
+                is_cold: false,
+                is_empty: false,
+                delegate: None,
+            });
+            let prior = *account;
+            account.is_cold = false;
+            Ok(prior)
         }
 
-        fn balance(&mut self, _: Address) -> Result<U256, Self::Error> {
-            unreachable!("no value transfers")
+        fn balance(&mut self, sender: Address) -> Result<U256, Self::Error> {
+            assert_eq!(sender, Address::ZERO);
+            Ok(self.sender_balance.expect("unexpected balance read"))
         }
 
         fn run_call(
             &mut self,
             _caller: Address,
             call: &Call,
-            _code_address: Address,
-            _gas_limit: u64,
+            code_address: Address,
+            gas_limit: u64,
         ) -> Result<TxBaseCallFrame, Self::Error> {
-            let status = if Some(call.to) == self.reverting_target {
-                TxBaseCallStatus::Revert
-            } else {
-                TxBaseCallStatus::Success
+            self.frames.push((call.to, code_address, gas_limit));
+            let status = match self.failure {
+                Some((target, status)) if target == call.to => status,
+                _ => TxBaseCallStatus::Success,
             };
             Ok(TxBaseCallFrame { status, gas_spent: 1_000, refund: 10, output: call.data.clone() })
         }
@@ -415,9 +435,87 @@ mod tests {
     }
 
     #[test]
+    fn first_target_is_prepaid_but_its_immediate_delegate_is_charged_and_warmed() {
+        let mut host = ScriptedHost::default();
+        let target = call(1).to;
+        let delegate = call(2).to;
+        let other = call(3).to;
+        for (address, next) in [(target, Some(delegate)), (delegate, Some(other)), (other, None)] {
+            host.accounts.insert(
+                address,
+                TxBaseCallAccount { is_cold: true, is_empty: false, delegate: next },
+            );
+        }
+        let tx = signed(vec![vec![call(1), call(1), call(3)]]);
+        let result = TxBaseCalls::execute(&mut host, &tx, &outcome(), 10_000).unwrap();
+        // Cold delegate (2600), two warm accesses (200), then a still-cold target (2600).
+        // Each frame spends another 1000. Following a second hop would warm `other` early.
+        assert_eq!(
+            host.frames,
+            [(target, delegate, 7_400), (target, delegate, 6_200), (other, other, 2_600)]
+        );
+        assert_eq!(result.call_gas_spent, 8_400);
+    }
+
+    #[test]
+    fn only_an_affordable_transfer_to_a_distinct_empty_target_pays_for_creation() {
+        // No balance read is needed for zero value, self transfers or existing accounts.
+        for (to, empty, value, balance, budget) in [
+            (1, true, 0, None, 30_000),
+            (0, true, 5, None, 30_000),
+            (1, false, 5, None, 30_000),
+            (1, true, 5, Some(4), 30_000),
+            (1, true, 5, Some(5), 5_000),
+        ] {
+            let transfer = Call { value: U256::from(value), ..call(to) };
+            let target = transfer.to;
+            let mut host =
+                ScriptedHost { sender_balance: balance.map(U256::from), ..Default::default() };
+            host.accounts.insert(
+                target,
+                TxBaseCallAccount { is_cold: true, is_empty: empty, delegate: None },
+            );
+            let insufficient_funds = balance.is_some_and(|funds| funds < value);
+            if insufficient_funds {
+                host.failure = Some((target, TxBaseCallStatus::Revert));
+            }
+            let tx = signed(vec![vec![transfer]]);
+            let result = TxBaseCalls::execute(&mut host, &tx, &outcome(), 30_000).unwrap();
+            assert_eq!(host.frames, [(target, target, budget)]);
+            assert_eq!(result.reverted, insufficient_funds);
+        }
+    }
+
+    #[test]
+    fn halt_burns_the_pool_even_if_the_host_reports_less_gas_spent() {
+        let mut host = ScriptedHost {
+            failure: Some((call(2).to, TxBaseCallStatus::Halt)),
+            ..Default::default()
+        };
+        let tx = signed(vec![vec![call(1)], vec![call(2)], vec![call(3)]]);
+        let result = TxBaseCalls::execute(&mut host, &tx, &outcome(), 10_000).unwrap();
+        assert!(result.reverted);
+        assert_eq!(result.call_gas_spent, 10_000);
+        assert_eq!((result.committed_phases, result.refund), (1, 10));
+        assert_eq!(host.frames.len(), 2);
+    }
+
+    #[test]
+    fn overspending_the_frame_budget_is_an_error_not_a_revert() {
+        let mut host = ScriptedHost::default();
+        let tx = signed(vec![vec![call(1)]]);
+        assert!(matches!(
+            TxBaseCalls::execute(&mut host, &tx, &outcome(), 999),
+            Err(TxBaseError::Invalid(_))
+        ));
+    }
+
+    #[test]
     fn a_reverting_phase_skips_later_phases_and_keeps_its_gas() {
-        let mut host =
-            ScriptedHost { reverting_target: Some(Address::repeat_byte(2)), ..Default::default() };
+        let mut host = ScriptedHost {
+            failure: Some((call(2).to, TxBaseCallStatus::Revert)),
+            ..Default::default()
+        };
         let tx = signed(vec![vec![call(1)], vec![call(2), call(3)], vec![call(4)]]);
         let result = TxBaseCalls::execute(&mut host, &tx, &outcome(), 1_000_000).unwrap();
         assert!(result.reverted);

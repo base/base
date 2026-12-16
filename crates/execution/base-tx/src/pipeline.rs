@@ -546,6 +546,14 @@ mod tests {
     use crate::test_utils::{LOCAL, addr, key, sig, tx_with};
 
     #[test]
+    fn delegation_storage_failure_preserves_fatal_reason_but_not_contract_reverts() {
+        let fatal = DelegationError::Storage(BasePrecompileError::Fatal("missing code".into()));
+        assert_eq!(TxBaseError::from(fatal), TxBaseError::FatalStorage("missing code".into()));
+        let revert = DelegationError::Storage(BasePrecompileError::Revert(Bytes::new()));
+        assert!(matches!(TxBaseError::from(revert), TxBaseError::Invalid(_)));
+    }
+
+    #[test]
     fn inclusion_checks_chain_and_window_before_consuming_the_channel() {
         let signer = key(1);
         let sender = addr(&signer);

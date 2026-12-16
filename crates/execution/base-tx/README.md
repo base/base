@@ -10,7 +10,7 @@ This crate owns the reusable Base transaction validation pipeline:
 - transaction sender and payer authorization with the native secp256k1
   authenticator (`ResolvedSender`, `TransactionAuthorizer`),
 - the delegation account change (`DelegationEffect`),
-- 2D nonce validation (`NonceValidator`), and
+- 2D nonce validation (`NonceValidator`),
 - intrinsic gas accounting and fee/balance validation (`IntrinsicGas`,
   `TxBaseGasSchedule`, `FeeCheck`), and
 - the engine-neutral execution pipeline (`TxBasePipeline`, `TxBaseCalls`) invoked by execution
