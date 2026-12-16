@@ -385,7 +385,10 @@ pub enum ProofGeneratorError {
 
 #[cfg(test)]
 mod tests {
-    use std::{num::NonZeroU64, sync::Mutex, time::Duration};
+    use std::{
+        num::NonZeroU64,
+        time::{Duration, Instant},
+    };
 
     use alloy_genesis::ChainConfig;
     use alloy_primitives::{Address, B256};
@@ -538,16 +541,10 @@ mod tests {
         )
     }
 
-    async fn wait_for_heartbeats(client: &MockWorkerClient, count: usize) {
-        for _ in 0..50 {
-            if client.heartbeats().len() >= count {
-                return;
-            }
-
-            sleep(Duration::from_millis(1)).await;
-        }
-
-        panic!("expected at least {count} heartbeat(s)");
+    async fn wait_for_heartbeat(client: &MockWorkerClient) {
+        tokio::time::timeout(Duration::from_secs(2), client.wait_for_calls(1, 0))
+            .await
+            .expect("heartbeat starved");
     }
 
     #[test]
@@ -603,17 +600,19 @@ mod tests {
 
         let err = generator
             .with_heartbeat_while_generating(&request, &ClaimLease::default(), async {
-                std::thread::sleep(Duration::from_millis(50));
+                // Block the runtime until the dedicated thread reports a heartbeat. Its
+                // startup latency can exceed a fixed sleep on a busy test runner.
+                let start = Instant::now();
+                while client.heartbeats().is_empty() {
+                    assert!(start.elapsed() < Duration::from_secs(2), "heartbeat starved");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
                 Ok::<(), NitroEnclavePoolError>(())
             })
             .await
             .unwrap_err();
 
         assert!(matches!(err, ProofGeneratorError::Heartbeat { .. }));
-        assert!(
-            !client.heartbeats().is_empty(),
-            "heartbeat task should run independently of the busy generation task"
-        );
     }
 
     #[tokio::test]
@@ -632,7 +631,7 @@ mod tests {
                 .await
         });
 
-        wait_for_heartbeats(&client, 1).await;
+        wait_for_heartbeat(&client).await;
         handle.abort();
         assert!(handle.await.expect_err("generation task should be aborted").is_cancelled());
 
@@ -654,7 +653,7 @@ mod tests {
 
         generator
             .with_heartbeat_while_generating(&request, &lease, async {
-                wait_for_heartbeats(&client, 1).await;
+                wait_for_heartbeat(&client).await;
                 Ok::<(), NitroEnclavePoolError>(())
             })
             .await
@@ -687,17 +686,15 @@ mod tests {
     #[tokio::test]
     async fn heartbeat_failure_waits_for_in_flight_generation() {
         let client = MockWorkerClient::new(claimed_tee_job()).with_heartbeats([], Reply::Rejected);
-        let generator = generator_with_heartbeat_interval(client, Duration::from_millis(5));
+        let generator = generator_with_heartbeat_interval(client.clone(), Duration::from_millis(5));
         let request = claimed_tee_request();
-        let generation_finished = Arc::new(Mutex::new(false));
-        let generation_finished_for_task = Arc::clone(&generation_finished);
+        let mut generation_finished = false;
 
         let err = generator
-            .with_heartbeat_while_generating(&request, &ClaimLease::default(), async move {
+            .with_heartbeat_while_generating(&request, &ClaimLease::default(), async {
+                wait_for_heartbeat(&client).await;
                 sleep(Duration::from_millis(25)).await;
-                *generation_finished_for_task
-                    .lock()
-                    .expect("generation completion flag should not be poisoned") = true;
+                generation_finished = true;
                 Ok::<(), NitroEnclavePoolError>(())
             })
             .await
@@ -705,7 +702,7 @@ mod tests {
 
         assert!(matches!(err, ProofGeneratorError::Heartbeat { .. }));
         assert!(
-            *generation_finished.lock().expect("generation completion flag should not be poisoned"),
+            generation_finished,
             "heartbeat failure must not return until in-flight generation finishes"
         );
     }
