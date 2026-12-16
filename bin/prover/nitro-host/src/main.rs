@@ -3,6 +3,8 @@
 #![cfg_attr(docsrs, feature(doc_cfg, doc_auto_cfg))]
 #![cfg_attr(not(test), warn(unused_crate_dependencies))]
 
+// Depended on only to select the precompile backends this binary builds with.
+use base_common_evm as _;
 #[cfg(not(any(target_os = "linux", feature = "local")))]
 use base_common_chains as _;
 #[cfg(not(any(target_os = "linux", feature = "local")))]

@@ -57,7 +57,7 @@ no-std-proof:
 crate-deps:
     @{{justfile_directory()}}/etc/scripts/ci/check-crate-deps.sh
 
-# Checks the Nitro prover binaries resolve the node's revm-precompile backends
+# Checks the precompile backends the Nitro host and enclave binaries resolve
 nitro-precompile-features:
     @{{justfile_directory()}}/etc/scripts/ci/check-nitro-precompile-features.sh
 

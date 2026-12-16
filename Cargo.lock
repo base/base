@@ -5870,6 +5870,7 @@ name = "base-prover-nitro-enclave"
 version = "0.0.0"
 dependencies = [
  "base-proof-tee-nitro-enclave",
+ "c-kzg",
  "eyre",
  "tokio",
 ]
@@ -5881,6 +5882,7 @@ dependencies = [
  "alloy-primitives",
  "base-cli-utils",
  "base-common-chains",
+ "base-common-evm",
  "base-proof-host",
  "base-proof-tee-nitro-enclave",
  "base-proof-tee-nitro-host",

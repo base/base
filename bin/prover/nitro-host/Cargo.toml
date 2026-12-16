@@ -23,6 +23,9 @@ base-proof-tee-nitro-host = { workspace = true, features = ["metrics"] }
 base-prover-service-client.workspace = true
 base-proof-host = { workspace = true, features = ["metrics"] }
 base-proof-tee-nitro-enclave = { workspace = true, optional = true }
+# Re-execute blocks on the node's native precompile backends. Enabled here, on the binary,
+# so the host's backends are chosen independently of the enclave's.
+base-common-evm = { workspace = true, features = ["blst", "c-kzg", "portable", "secp256k1"] }
 
 # CLI / errors
 eyre.workspace = true
