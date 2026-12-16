@@ -450,8 +450,8 @@ where
             .build()
     }
 
-    /// Layers `forecast`'s `BaseTime` state beneath `overrides`.
-    pub fn forecast_overrides<DB: Database>(
+    /// Layers `forecast`'s pre-execution transition state beneath `overrides`.
+    pub fn forecast_overrides<DB: Database + core::fmt::Debug>(
         &self,
         forecast: Option<BasePendingForecast>,
         db: DB,
