@@ -518,15 +518,19 @@ impl AggregateVerifierContractClient {
         Self { provider }
     }
 
+    const fn contract(
+        &self,
+        address: Address,
+    ) -> IAggregateVerifier::IAggregateVerifierInstance<&RootProvider> {
+        IAggregateVerifier::new(address, &self.provider)
+    }
+
     /// Returns the TEE verifier used by a game.
     pub async fn tee_verifier_address(
         &self,
         game_address: Address,
     ) -> Result<Address, ContractError> {
-        let contract =
-            IAggregateVerifier::IAggregateVerifierInstance::new(game_address, &self.provider);
-
-        contract_call!(contract.TEE_VERIFIER().call(), "TEE_VERIFIER failed")
+        contract_call!(self.contract(game_address).TEE_VERIFIER().call(), "TEE_VERIFIER failed")
     }
 
     /// Returns the ZK verifier used by a game.
@@ -534,10 +538,7 @@ impl AggregateVerifierContractClient {
         &self,
         game_address: Address,
     ) -> Result<Address, ContractError> {
-        let contract =
-            IAggregateVerifier::IAggregateVerifierInstance::new(game_address, &self.provider);
-
-        contract_call!(contract.ZK_VERIFIER().call(), "ZK_VERIFIER failed")
+        contract_call!(self.contract(game_address).ZK_VERIFIER().call(), "ZK_VERIFIER failed")
     }
 
     /// Returns the SP1 aggregation program hash a game or implementation
@@ -546,18 +547,17 @@ impl AggregateVerifierContractClient {
     /// Reads through a CWIA clone as well as an implementation, since the getter
     /// is `immutable` and therefore lives in the implementation's code.
     pub async fn zk_aggregate_hash(&self, address: Address) -> Result<B256, ContractError> {
-        let contract = IAggregateVerifier::IAggregateVerifierInstance::new(address, &self.provider);
-
-        contract_call!(contract.ZK_AGGREGATE_HASH().call(), "ZK_AGGREGATE_HASH failed")
+        contract_call!(
+            self.contract(address).ZK_AGGREGATE_HASH().call(),
+            "ZK_AGGREGATE_HASH failed"
+        )
     }
 
     /// Returns the SP1 range program hash a game or implementation expects the
     /// aggregation program to commit. Reads through a CWIA clone, as
     /// [`Self::zk_aggregate_hash`] does.
     pub async fn zk_range_hash(&self, address: Address) -> Result<B256, ContractError> {
-        let contract = IAggregateVerifier::IAggregateVerifierInstance::new(address, &self.provider);
-
-        contract_call!(contract.ZK_RANGE_HASH().call(), "ZK_RANGE_HASH failed")
+        contract_call!(self.contract(address).ZK_RANGE_HASH().call(), "ZK_RANGE_HASH failed")
     }
 
     /// Returns whether a verifier has been nullified.
@@ -578,9 +578,8 @@ impl AggregateVerifierContractClient {
     /// Works through a game proxy too: `version()` is `pure`, so a CWIA clone reports the
     /// string of the implementation that governs it, not one of its own.
     async fn is_fork_aware(&self, verifier_address: Address) -> Result<bool, ContractError> {
-        let contract =
-            IAggregateVerifier::IAggregateVerifierInstance::new(verifier_address, &self.provider);
-        let version: String = contract_call!(contract.version().call(), "version failed")?;
+        let version: String =
+            contract_call!(self.contract(verifier_address).version().call(), "version failed")?;
         Ok(supports_fork_aware_intervals(&version))
     }
 }
@@ -588,8 +587,7 @@ impl AggregateVerifierContractClient {
 #[async_trait]
 impl AggregateVerifierClient for AggregateVerifierContractClient {
     async fn game_info(&self, game_address: Address) -> Result<GameInfo, ContractError> {
-        let contract =
-            IAggregateVerifier::IAggregateVerifierInstance::new(game_address, &self.provider);
+        let contract = self.contract(game_address);
 
         let (root_claim, l2_seq, parent_address) = futures::try_join!(
             async { contract_call!(contract.rootClaim().call(), "rootClaim failed") },
@@ -605,17 +603,11 @@ impl AggregateVerifierClient for AggregateVerifierContractClient {
     }
 
     async fn game_type(&self, game_address: Address) -> Result<u32, ContractError> {
-        let contract =
-            IAggregateVerifier::IAggregateVerifierInstance::new(game_address, &self.provider);
-
-        contract_call!(contract.gameType().call(), "gameType failed")
+        contract_call!(self.contract(game_address).gameType().call(), "gameType failed")
     }
 
     async fn status(&self, game_address: Address) -> Result<GameStatus, ContractError> {
-        let contract =
-            IAggregateVerifier::IAggregateVerifierInstance::new(game_address, &self.provider);
-
-        let raw: u8 = contract_call!(contract.status().call(), "status failed")?;
+        let raw: u8 = contract_call!(self.contract(game_address).status().call(), "status failed")?;
 
         GameStatus::try_from(raw).map_err(|unknown| {
             ContractError::validation(format!(
@@ -625,25 +617,18 @@ impl AggregateVerifierClient for AggregateVerifierContractClient {
     }
 
     async fn zk_prover(&self, game_address: Address) -> Result<Address, ContractError> {
-        let contract =
-            IAggregateVerifier::IAggregateVerifierInstance::new(game_address, &self.provider);
-
-        contract_call!(contract.zkProver().call(), "zkProver failed")
+        contract_call!(self.contract(game_address).zkProver().call(), "zkProver failed")
     }
 
     async fn tee_prover(&self, game_address: Address) -> Result<Address, ContractError> {
-        let contract =
-            IAggregateVerifier::IAggregateVerifierInstance::new(game_address, &self.provider);
-
-        contract_call!(contract.teeProver().call(), "teeProver failed")
+        contract_call!(self.contract(game_address).teeProver().call(), "teeProver failed")
     }
 
     async fn starting_block_number(&self, game_address: Address) -> Result<u64, ContractError> {
-        let contract =
-            IAggregateVerifier::IAggregateVerifierInstance::new(game_address, &self.provider);
-
-        let block_u256: U256 =
-            contract_call!(contract.startingBlockNumber().call(), "startingBlockNumber failed")?;
+        let block_u256: U256 = contract_call!(
+            self.contract(game_address).startingBlockNumber().call(),
+            "startingBlockNumber failed"
+        )?;
 
         block_u256
             .try_into()
@@ -651,17 +636,14 @@ impl AggregateVerifierClient for AggregateVerifierContractClient {
     }
 
     async fn l1_head(&self, game_address: Address) -> Result<B256, ContractError> {
-        let contract =
-            IAggregateVerifier::IAggregateVerifierInstance::new(game_address, &self.provider);
-
-        contract_call!(contract.l1Head().call(), "l1Head failed")
+        contract_call!(self.contract(game_address).l1Head().call(), "l1Head failed")
     }
 
     async fn read_block_interval(&self, impl_address: Address) -> Result<u64, ContractError> {
-        let contract =
-            IAggregateVerifier::IAggregateVerifierInstance::new(impl_address, &self.provider);
-        let interval_u256: U256 =
-            contract_call!(contract.BLOCK_INTERVAL().call(), "BLOCK_INTERVAL failed")?;
+        let interval_u256: U256 = contract_call!(
+            self.contract(impl_address).BLOCK_INTERVAL().call(),
+            "BLOCK_INTERVAL failed"
+        )?;
 
         let interval: u64 = interval_u256
             .try_into()
@@ -681,10 +663,8 @@ impl AggregateVerifierClient for AggregateVerifierContractClient {
         &self,
         impl_address: Address,
     ) -> Result<u64, ContractError> {
-        let contract =
-            IAggregateVerifier::IAggregateVerifierInstance::new(impl_address, &self.provider);
         let interval_u256: U256 = contract_call!(
-            contract.INTERMEDIATE_BLOCK_INTERVAL().call(),
+            self.contract(impl_address).INTERMEDIATE_BLOCK_INTERVAL().call(),
             "INTERMEDIATE_BLOCK_INTERVAL failed"
         )?;
 
@@ -704,8 +684,6 @@ impl AggregateVerifierClient for AggregateVerifierContractClient {
         verifier_address: Address,
         starting_block: u64,
     ) -> Result<(u64, u64), ContractError> {
-        let contract =
-            IAggregateVerifier::IAggregateVerifierInstance::new(verifier_address, &self.provider);
         if !self.is_fork_aware(verifier_address).await? {
             let (block_interval, intermediate_block_interval) = futures::try_join!(
                 self.read_block_interval(verifier_address),
@@ -720,7 +698,9 @@ impl AggregateVerifierClient for AggregateVerifierContractClient {
         }
 
         let result = contract_call!(
-            contract.intervalsForStartingBlock(U256::from(starting_block)).call(),
+            self.contract(verifier_address)
+                .intervalsForStartingBlock(U256::from(starting_block))
+                .call(),
             "intervalsForStartingBlock failed"
         )?;
 
@@ -754,11 +734,8 @@ impl AggregateVerifierClient for AggregateVerifierContractClient {
         &self,
         game_address: Address,
     ) -> Result<Vec<B256>, ContractError> {
-        let contract =
-            IAggregateVerifier::IAggregateVerifierInstance::new(game_address, &self.provider);
-
         let raw: Bytes = contract_call!(
-            contract.intermediateOutputRoots().call(),
+            self.contract(game_address).intermediateOutputRoots().call(),
             "intermediateOutputRoots failed"
         )?;
 
@@ -779,11 +756,8 @@ impl AggregateVerifierClient for AggregateVerifierContractClient {
         game_address: Address,
         index: u64,
     ) -> Result<B256, ContractError> {
-        let contract =
-            IAggregateVerifier::IAggregateVerifierInstance::new(game_address, &self.provider);
-
         let root = contract_call!(
-            contract.intermediateOutputRoot(U256::from(index)).call(),
+            self.contract(game_address).intermediateOutputRoot(U256::from(index)).call(),
             "intermediateOutputRoot failed"
         )?;
 
@@ -791,11 +765,8 @@ impl AggregateVerifierClient for AggregateVerifierContractClient {
     }
 
     async fn countered_index(&self, game_address: Address) -> Result<u64, ContractError> {
-        let contract =
-            IAggregateVerifier::IAggregateVerifierInstance::new(game_address, &self.provider);
-
         let value: U256 = contract_call!(
-            contract.counteredByIntermediateRootIndexPlusOne().call(),
+            self.contract(game_address).counteredByIntermediateRootIndexPlusOne().call(),
             "counteredByIntermediateRootIndexPlusOne failed"
         )?;
 
@@ -805,73 +776,49 @@ impl AggregateVerifierClient for AggregateVerifierContractClient {
     }
 
     async fn game_over(&self, game_address: Address) -> Result<bool, ContractError> {
-        let contract =
-            IAggregateVerifier::IAggregateVerifierInstance::new(game_address, &self.provider);
-
-        contract_call!(contract.gameOver().call(), "gameOver failed")
+        contract_call!(self.contract(game_address).gameOver().call(), "gameOver failed")
     }
 
     async fn resolved_at(&self, game_address: Address) -> Result<u64, ContractError> {
-        let contract =
-            IAggregateVerifier::IAggregateVerifierInstance::new(game_address, &self.provider);
-
-        contract_call!(contract.resolvedAt().call(), "resolvedAt failed")
+        contract_call!(self.contract(game_address).resolvedAt().call(), "resolvedAt failed")
     }
 
     async fn bond_recipient(&self, game_address: Address) -> Result<Address, ContractError> {
-        let contract =
-            IAggregateVerifier::IAggregateVerifierInstance::new(game_address, &self.provider);
-
-        contract_call!(contract.bondRecipient().call(), "bondRecipient failed")
+        contract_call!(self.contract(game_address).bondRecipient().call(), "bondRecipient failed")
     }
 
     async fn bond_unlocked(&self, game_address: Address) -> Result<bool, ContractError> {
-        let contract =
-            IAggregateVerifier::IAggregateVerifierInstance::new(game_address, &self.provider);
-
-        contract_call!(contract.bondUnlocked().call(), "bondUnlocked failed")
+        contract_call!(self.contract(game_address).bondUnlocked().call(), "bondUnlocked failed")
     }
 
     async fn bond_claimed(&self, game_address: Address) -> Result<bool, ContractError> {
-        let contract =
-            IAggregateVerifier::IAggregateVerifierInstance::new(game_address, &self.provider);
-
-        contract_call!(contract.bondClaimed().call(), "bondClaimed failed")
+        contract_call!(self.contract(game_address).bondClaimed().call(), "bondClaimed failed")
     }
 
     async fn expected_resolution(&self, game_address: Address) -> Result<u64, ContractError> {
-        let contract =
-            IAggregateVerifier::IAggregateVerifierInstance::new(game_address, &self.provider);
-
-        contract_call!(contract.expectedResolution().call(), "expectedResolution failed")
+        contract_call!(
+            self.contract(game_address).expectedResolution().call(),
+            "expectedResolution failed"
+        )
     }
 
     async fn proof_count(&self, game_address: Address) -> Result<u8, ContractError> {
-        let contract =
-            IAggregateVerifier::IAggregateVerifierInstance::new(game_address, &self.provider);
-
-        contract_call!(contract.proofCount().call(), "proofCount failed")
+        contract_call!(self.contract(game_address).proofCount().call(), "proofCount failed")
     }
 
     async fn created_at(&self, game_address: Address) -> Result<u64, ContractError> {
-        let contract =
-            IAggregateVerifier::IAggregateVerifierInstance::new(game_address, &self.provider);
-
-        contract_call!(contract.createdAt().call(), "createdAt failed")
+        contract_call!(self.contract(game_address).createdAt().call(), "createdAt failed")
     }
 
     async fn delayed_weth(&self, game_address: Address) -> Result<Address, ContractError> {
-        let contract =
-            IAggregateVerifier::IAggregateVerifierInstance::new(game_address, &self.provider);
-
-        contract_call!(contract.DELAYED_WETH().call(), "DELAYED_WETH failed")
+        contract_call!(self.contract(game_address).DELAYED_WETH().call(), "DELAYED_WETH failed")
     }
 
     async fn anchor_state_registry(&self, game_address: Address) -> Result<Address, ContractError> {
-        let contract =
-            IAggregateVerifier::IAggregateVerifierInstance::new(game_address, &self.provider);
-
-        contract_call!(contract.anchorStateRegistry().call(), "anchorStateRegistry failed")
+        contract_call!(
+            self.contract(game_address).anchorStateRegistry().call(),
+            "anchorStateRegistry failed"
+        )
     }
 
     async fn is_game_finalized(
