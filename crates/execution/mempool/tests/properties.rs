@@ -1204,20 +1204,29 @@ fn unaffordable_parked_charge_does_not_freeze_payer() {
 fn gap_filler_is_not_refused_while_its_parked_successor_makes_room_for_others() {
     let mut config = Config::default();
     config.regular.max_count = 3;
-    let (world, mut pool) = funded(config, &[ALICE, BOB, CAROL, DAVE], 1_000_000_000);
-    for tx in [paying(0, ALICE, 1, 5), paying(1, BOB, 0, 5), paying(2, CAROL, 0, 5)] {
-        assert_eq!(pool.admit(world.check(&tx)).0, Admission::Held);
-    }
+    let (world, _) = funded(config, &[ALICE, BOB, CAROL, DAVE], 1_000_000_000);
+    // The same full budget, built once per newcomer.
+    let full = || {
+        let mut pool = Pool::new(config, world.head, world.env);
+        for tx in [paying(0, ALICE, 1, 5), paying(1, BOB, 0, 5), paying(2, CAROL, 0, 5)] {
+            assert_eq!(pool.admit(world.check(&tx)).0, Admission::Held, "setup: tx {} held", tx.id);
+        }
+        pool
+    };
+
+    let cheaper = paying(4, DAVE, 0, 1);
+    assert_eq!(
+        full().admit(world.check(&cheaper)).0,
+        Admission::Held,
+        "setup: in this state, Dave's transfer paying 1 per gas gets room by evicting Alice's \
+         Parked nonce 1"
+    );
 
     let gap_filler = paying(3, ALICE, 0, 2);
-    let answer = pool.admit(world.check(&gap_filler)).0;
-    let cheaper = paying(4, DAVE, 0, 1);
-    let cheaper_answer = pool.admit(world.check(&cheaper)).0;
-    assert_eq!(cheaper_answer, Admission::Held);
     assert_eq!(
-        answer,
+        full().admit(world.check(&gap_filler)).0,
         Admission::Held,
-        "Alice's nonce 0 paying 2 per gas was refused, then Dave's transfer paying 1 per gas got \
-         the room by evicting Alice's Parked nonce 1"
+        "Alice's nonce 0 paying 2 per gas is refused room that Dave's transfer paying 1 per gas \
+         gets in the same state"
     );
 }
