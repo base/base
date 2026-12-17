@@ -89,7 +89,8 @@ async fn seal_one_block(denim: bool, no_tx_pool: bool) -> Result<()> {
         NodeConfig::new(chain_spec).with_network(network).with_rpc(rpc).with_unused_ports();
     // The next payload's parent header is read back from the database.
     node_config.engine.persistence_threshold = 0;
-    // reth enables parallel block access list execution by default; the runner must turn it off.
+    // Start with reth's parallel block access list execution on (`disabled = false`, reth's
+    // default), so the assertion after launch proves the runner turns it off.
     node_config.engine.bal_parallel_execution_disabled = false;
     let data_path = tempdir_path();
     node_config = node_config.with_datadir_args(DatadirArgs {
