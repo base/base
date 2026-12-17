@@ -27,7 +27,6 @@ use base_common_network::{Base, BaseEngineApi};
 use base_common_rpc_types_engine::BaseExecutionPayload;
 use base_consensus_engine::BaseEngineClient;
 use base_execution_chainspec::BaseChainSpec;
-use base_execution_txpool::ValiditySignatureMode;
 use base_node_core::args::{ProofsHistoryDbBackend, RollupArgs};
 use base_node_runner::BaseNodeExtension;
 use base_proofs_extension::ProofsHistoryExtension;
@@ -37,9 +36,9 @@ use serde::Serialize;
 use tracing::warn;
 
 use crate::{
-    ChainSpecSource, DevnetBlockInterval, ExportedBlock, InProcessClient, InProcessClientConfig,
-    InProcessNodeRuntime, LocalBenchmarkArgs, PrometheusBlockCollector, ProofsSummary,
-    RecordedReplay, ReplayManifest, ReplayProofsProbe, SnapshotBenchmarkArgs,
+    ChainSpecSource, ClientSubmission, DevnetBlockInterval, ExportedBlock, InProcessClient,
+    InProcessClientConfig, InProcessNodeRuntime, LocalBenchmarkArgs, PrometheusBlockCollector,
+    ProofsSummary, RecordedReplay, ReplayManifest, ReplayProofsProbe, SnapshotBenchmarkArgs,
     SnapshotBenchmarkReportConfig, SnapshotChainConfig, SnapshotL2Stack, VisualizerBlockMetrics,
     read_export_manifest, read_exported_blocks,
 };
@@ -305,6 +304,7 @@ impl ReplayBenchmarkArgs {
             datadir: Some(self.datadir.clone()),
             jwt_secret,
             builder_rpc_url: UNUSED_SEQUENCER_URL.to_string(),
+            submission: ClientSubmission::Proxy,
             builder_p2p_enode: UNREACHABLE_PEER_ENODE.to_string(),
             http_port: None,
             ws_port: None,
@@ -317,8 +317,6 @@ impl ReplayBenchmarkArgs {
                 block_interval.snapshot_persistence_backpressure_threshold(),
             ),
             state_root_task_compare_updates: !self.no_compare_updates,
-            tx_forwarding_config: None,
-            validity_signature_mode: ValiditySignatureMode::Off,
             upgrade_signal: None,
             extra_extensions: proofs_store
                 .into_iter()

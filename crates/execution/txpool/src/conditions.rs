@@ -3,8 +3,7 @@
 use std::{borrow::Cow, sync::OnceLock};
 
 use alloy_primitives::U256;
-
-use crate::{PredicateContext, ValidityOperator, ValidityPredicate};
+use base_mempool_rpc::{PredicateContext, ValidityOperator, ValidityPredicate};
 
 /// Inclusive timing bounds compiled once from a conjunction of predicates.
 ///
@@ -270,16 +269,16 @@ mod tests {
     use std::borrow::Cow;
 
     use alloy_primitives::{Address, U256};
-    use revm::database::InMemoryDB;
-
-    use super::{ValidityBounds, ValidityConditions};
-    use crate::{
+    use base_mempool_rpc::{
         PredicateContext, ValidityOperator,
         ValidityOperator::{
             Equal, GreaterThan, GreaterThanOrEqual, LessThan, LessThanOrEqual, NotEqual,
         },
         ValidityPredicate,
     };
+    use revm::database::InMemoryDB;
+
+    use super::{ValidityBounds, ValidityConditions};
 
     #[test]
     fn compiled_comparisons_cover_operators_and_full_width_boundaries() {

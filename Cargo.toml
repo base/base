@@ -211,6 +211,12 @@ base-execution-exex = { path = "crates/execution/exex" }
 base-execution-trie = { path = "crates/execution/trie" }
 base-txpool-rpc = { path = "crates/execution/txpool-rpc" }
 base-execution-txpool = { path = "crates/execution/txpool" }
+base-mempool = { path = "crates/execution/mempool" }
+base-mempool-check = { path = "crates/execution/mempool-check" }
+base-mempool-actor = { path = "crates/execution/mempool-actor" }
+base-mempool-reth = { path = "crates/execution/mempool-reth" }
+base-mempool-ingress = { path = "crates/execution/mempool-ingress" }
+base-mempool-rpc = { path = "crates/execution/mempool-rpc" }
 base-proofs-extension = { path = "crates/execution/proofs" }
 base-tx-forwarding = { path = "crates/execution/tx-forwarding" }
 base-shadow-indexer = { path = "crates/execution/shadow-indexer" }

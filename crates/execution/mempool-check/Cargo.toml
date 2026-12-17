@@ -1,0 +1,37 @@
+[package]
+name = "base-mempool-check"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "Turns a submitted transaction into what the Base mempool admits, by reading state at a head"
+
+[lints]
+workspace = true
+
+[dependencies]
+# ethereum
+alloy-eips.workspace = true
+alloy-consensus = { workspace = true, features = ["k256"] }
+alloy-sol-types = { workspace = true, features = ["std"] }
+alloy-primitives = { workspace = true, features = ["k256"] }
+
+# base
+base-mempool.workspace = true
+base-common-flz.workspace = true
+base-common-chains.workspace = true
+base-common-base-tx.workspace = true
+base-common-l1-fees.workspace = true
+base-execution-base-tx.workspace = true
+base-common-genesis = { workspace = true, features = ["std"] }
+base-common-evm = { workspace = true, features = ["std"] }
+base-common-consensus = { workspace = true, features = ["k256"] }
+
+# misc
+revm.workspace = true
+thiserror.workspace = true
+
+[features]
+test-utils = []

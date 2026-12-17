@@ -47,10 +47,8 @@ use alloy_signer::SignerSync;
 use alloy_signer_local::PrivateKeySigner;
 use base_common_chains::ChainConfig;
 use base_common_consensus::BaseTxEnvelope;
-use base_execution_txpool::{
-    BasePooledTransaction, ValidityOperator, ValidityPoolFullReason, ValidityPoolLimits,
-    ValidityPredicate,
-};
+use base_execution_txpool::{BasePooledTransaction, ValidityPoolFullReason, ValidityPoolLimits};
+use base_mempool_rpc::{ValidityOperator, ValidityPredicate};
 use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
 use reth_primitives_traits::InMemorySize;
 use reth_provider::test_utils::ExtendedAccount;

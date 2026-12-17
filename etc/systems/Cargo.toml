@@ -28,6 +28,8 @@ base-txpool-rpc.workspace = true
 base-tx-manager.workspace = true
 base-tx-forwarding.workspace = true
 base-execution-cli.workspace = true
+base-mempool-check.workspace = true
+base-mempool-ingress.workspace = true
 base-execution-base-tx-rpc-node.workspace = true
 base-txpool-tracing.workspace = true
 base-upgrade-signal.workspace = true
@@ -59,7 +61,6 @@ base-node-core.workspace = true
 reth-ethereum-forks.workspace = true
 reth-primitives-traits.workspace = true
 base-execution-rpc.workspace = true
-base-execution-txpool.workspace = true
 base-execution-chainspec.workspace = true
 reth-node-builder = { workspace = true, features = ["test-utils"] }
 
@@ -149,8 +150,10 @@ alloy-json-rpc.workspace = true
 base-common-base-tx = { workspace = true, features = ["std"] }
 
 # execution
+base-mempool-rpc.workspace = true
 base-shadow-indexer.workspace = true
 base-shadow-indexer-db.workspace = true
+base-execution-txpool.workspace = true
 
 # database
 sqlx = { workspace = true, features = ["runtime-tokio", "postgres", "chrono", "json", "migrate", "macros", "tls-rustls-ring"] }

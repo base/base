@@ -711,6 +711,7 @@ impl StandardBaseRethNode {
         // here rather than relying on install order.
         runner.install_ext::<TxPoolRpcExtension>(TxPoolRpcConfig {
             sequencer_rpc: args.rpc.rollup_args.sequencer.clone(),
+            ..Default::default()
         });
         runner.install_ext::<TxPoolExtension>(TxpoolConfig {
             tracing_enabled: args.rpc.enable_transaction_tracing

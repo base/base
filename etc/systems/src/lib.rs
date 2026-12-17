@@ -92,15 +92,15 @@ pub use l1::{
 
 mod l2;
 pub use l2::{
-    BuilderEngineSharingConfig, ChainSpecSource, ConsensusTask, InProcessBatcher,
+    BuilderEngineSharingConfig, ChainSpecSource, ClientSubmission, ConsensusTask, InProcessBatcher,
     InProcessBatcherConfig, InProcessBuilder, InProcessBuilderConfig, InProcessClient,
     InProcessClientConfig, InProcessConsensus, InProcessConsensusConfig, InProcessExecutionLaunch,
     InProcessExecutionNode, InProcessExecutionSettings, InProcessFollowConsensus,
     InProcessFollowConsensusConfig, InProcessNodeRuntime, InProcessStandaloneSequencer,
     InProcessStandaloneSequencerConfig, L2ClientConsensus, L2ClientConsensusMode,
-    L2ContainerConfig, L2Stack, L2StackConfig, ShadowSequencer, ShadowSequencerConfig,
-    ShadowSequencersConfig, SnapshotBoundary, SnapshotL2Stack, SnapshotL2StackConfig,
-    TestNodeRuntime,
+    L2ContainerConfig, L2Stack, L2StackConfig, L2Submission, ShadowSequencer,
+    ShadowSequencerConfig, ShadowSequencersConfig, SnapshotBoundary, SnapshotL2Stack,
+    SnapshotL2StackConfig, TestNodeRuntime,
 };
 
 mod network;

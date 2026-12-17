@@ -1,5 +1,5 @@
 use alloy_primitives::U256;
-use base_execution_txpool::{DEFAULT_MAX_VALIDITY_PREDICATES, ValidityOperator};
+use base_mempool_rpc::{DEFAULT_MAX_VALIDITY_PREDICATES, ValidityOperator};
 use serde::{Deserialize, Serialize};
 
 use super::{TxTypeConfig, parsing::parse_address};

@@ -16,8 +16,7 @@
 //!
 //! The validator reads an in-memory state provider, so state reads are cheaper than against a
 //! node's database and their share is a lower bound. The pool insert that follows validation,
-//! and the hop through `TransactionValidationTaskExecutor`, are not counted; `builder_insert_iai`
-//! counts both. No metrics recorder is installed, so metric updates cost only their no-op path.
+//! and the hop through `TransactionValidationTaskExecutor`, are not counted. No metrics recorder is installed, so metric updates cost only their no-op path.
 //! L1 block info comes from an Isthmus L1-attributes deposit, so the L1 data fee and operator
 //! fee are non-zero.
 //!

@@ -1,4 +1,5 @@
-//! Integration tests for the Builder RPC extension.
+//! Integration tests for the builder's RPC extensions with the mempool off: the replica RPC,
+//! the v1 builder insert that feeds the old pool, and the public validity ingress.
 
 use alloy_consensus::{SignableTransaction, TxEip1559};
 use alloy_eips::eip2718::Encodable2718;
@@ -7,13 +8,14 @@ use alloy_network::TransactionBuilder;
 use alloy_primitives::{Address, Bytes, Signature, TxHash, TxKind, U256};
 use alloy_rpc_client::RpcClient;
 use alloy_signer::SignerSync;
-use base_builder_core::{BuilderApiExtension, BuilderApiExtensionConfig};
+use base_builder_core::{ReplicaApiExtension, ReplicaApiExtensionArgs, ReplicaApiExtensionConfig};
 use base_common_consensus::{BaseTransactionSigned, BaseTypedTransaction, TxDeposit};
 use base_common_rpc_types::BaseTransactionRequest;
-use base_execution_txpool::{
-    BasePooledTransaction, DEFAULT_MAX_VALIDITY_PREDICATES, NoExtensions, TransactionValidity,
-    ValidatedTransaction, ValidityAuthorization, ValidityOperator, ValidityPredicate,
-    ValiditySignatureMode,
+use base_execution_txpool::{BasePooledTransaction, NoExtensions, ValidatedTransaction};
+use base_mempool_check::ValiditySignatureMode;
+use base_mempool_rpc::{
+    DEFAULT_MAX_VALIDITY_PREDICATES, InsertResponse, MempoolPage, ReplicaTx, TransactionValidity,
+    ValidityAuthorization, ValidityOperator, ValidityPredicate,
 };
 use base_node_runner::test_utils::TestHarness;
 use base_test_utils::Account;
@@ -23,10 +25,12 @@ use base_txpool_rpc::{
 };
 use reth_transaction_pool::PoolTransaction;
 
-/// Sets up a test harness with the `BuilderApiExtension` installed.
+/// Sets up a test harness with the `ReplicaApiExtension` installed and the mempool off, so it
+/// also serves the v1 builder insert.
 async fn setup(max_validity_predicates: usize) -> eyre::Result<(TestHarness, RpcClient)> {
-    let config = BuilderApiExtensionConfig::new(max_validity_predicates).with_noop_metering();
-    let harness = TestHarness::builder().with_ext::<BuilderApiExtension>(config).build().await?;
+    let config =
+        ReplicaApiExtensionArgs::from(ReplicaApiExtensionConfig::new(max_validity_predicates));
+    let harness = TestHarness::builder().with_ext::<ReplicaApiExtension>(config).build().await?;
     let client = harness.rpc_client()?;
     Ok((harness, client))
 }
@@ -49,16 +53,18 @@ fn create_deposit_tx() -> (Address, Bytes) {
     (sender, Bytes::from(encoded))
 }
 
-/// Sets up a test harness with builder insertion and public validity ingress.
+/// Sets up a test harness with the v1 builder insert (the mempool off) and the public validity
+/// ingress.
 async fn setup_with_validity_ingress(
     max_validity_predicates: usize,
     validity_signature_mode: ValiditySignatureMode,
 ) -> eyre::Result<(TestHarness, RpcClient)> {
-    let config = BuilderApiExtensionConfig::new(max_validity_predicates)
-        .with_validity_signature_mode(validity_signature_mode)
-        .with_noop_metering();
+    let config = ReplicaApiExtensionArgs::from(
+        ReplicaApiExtensionConfig::new(max_validity_predicates)
+            .with_validity_signature_mode(validity_signature_mode),
+    );
     let harness = TestHarness::builder()
-        .with_ext::<BuilderApiExtension>(config)
+        .with_ext::<ReplicaApiExtension>(config)
         .with_ext::<SendRawTransactionValidityExtension>(SendRawTransactionValidityConfig {
             max_validity_predicates,
             validity_signature_mode,
@@ -225,6 +231,27 @@ async fn test_validity_transactions_enforce_configured_limit() -> eyre::Result<(
     Ok(())
 }
 
+/// With the mempool off, the replica RPC refuses inserts and pages: there is no pool to
+/// answer them.
+#[tokio::test]
+async fn with_the_mempool_off_the_replica_rpc_refuses() -> eyre::Result<()> {
+    let (harness, client) = setup(DEFAULT_MAX_VALIDITY_PREDICATES).await?;
+    let tx = ReplicaTx {
+        sender: Account::Alice.address(),
+        raw: signed_eip1559_tx(harness.chain_id()),
+        validity: TransactionValidity::default(),
+    };
+    let insert = client
+        .request::<_, InsertResponse>("base_insertValidatedTransactionsV2", (vec![tx], false))
+        .await;
+    let page = client.request::<_, MempoolPage>("base_mempoolPage", (None::<TxHash>,)).await;
+    for error in [insert.unwrap_err(), page.unwrap_err()] {
+        let RpcError::ErrorResp(error) = error else { panic!("a JSON-RPC error, not {error}") };
+        assert_eq!(error.code, -32002, "{error}");
+    }
+    Ok(())
+}
+
 /// Verifies public validity ingress accepts a well-formed validity transaction.
 #[tokio::test]
 async fn test_send_raw_transaction_validity_accepted() -> eyre::Result<()> {
@@ -291,7 +318,8 @@ async fn test_send_raw_transaction_validity_enforces_configured_limit() -> eyre:
     Ok(())
 }
 
-/// Both real builder boundaries enforce their local staged signature policy.
+/// Both builder boundaries with the mempool off, the raw validity ingress and the v1 insert,
+/// enforce their local staged signature policy.
 #[rstest::rstest]
 #[case::raw_unsigned_off(false, ValiditySignatureMode::Off, false, false, true)]
 #[case::raw_signed_off(false, ValiditySignatureMode::Off, true, false, true)]

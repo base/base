@@ -35,11 +35,18 @@ reth-revm = { workspace = true, features = ["witness"] }
 # op-reth
 base-bundles.workspace = true
 base-metrics.workspace = true
+base-common-flz.workspace = true
 base-common-evm.workspace = true
 base-execution-evm.workspace = true
 base-execution-txpool.workspace = true
 base-execution-base-tx.workspace = true
 base-observability-events.workspace = true
+
+# mempool
+base-mempool-rpc.workspace = true
+base-mempool.workspace = true
+base-mempool-check.workspace = true
+base-mempool-actor.workspace = true
 
 # ethereum
 revm.workspace = true

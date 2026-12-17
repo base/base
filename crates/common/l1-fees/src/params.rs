@@ -84,10 +84,16 @@ impl L1FeeParams {
     /// DA-footprint gas scalar. Returns zero when no scalar is set (pre-Jovian or unconfigured).
     /// Mirrors the reference `jovian_da_footprint_estimation`.
     pub fn jovian_da_footprint(&self, input: &[u8]) -> u64 {
+        self.jovian_da_footprint_of_estimate(tx_estimated_size_fjord(input))
+    }
+
+    /// [`Self::jovian_da_footprint`] for an input whose [`tx_estimated_size_fjord`] is
+    /// `estimated_size`.
+    pub fn jovian_da_footprint_of_estimate(&self, estimated_size: u64) -> u64 {
         let Some(scalar) = self.da_footprint_gas_scalar else {
             return 0;
         };
-        U256::from(tx_estimated_size_fjord(input))
+        U256::from(estimated_size)
             .wrapping_div(U256::from(1_000_000u64))
             .saturating_mul(scalar)
             .saturating_to::<u64>()

@@ -135,9 +135,8 @@ impl<DB: Database> Database for PredicateReadRecorder<'_, DB> {
 #[cfg(test)]
 mod tests {
     use alloy_primitives::{Address, U256};
-    use base_execution_txpool::{
-        PredicateContext, ValidityConditions, ValidityOperator, ValidityPredicate,
-    };
+    use base_execution_txpool::ValidityConditions;
+    use base_mempool_rpc::{PredicateContext, ValidityOperator, ValidityPredicate};
     use reth_revm::State;
     use revm::{database::InMemoryDB, state::AccountInfo};
 

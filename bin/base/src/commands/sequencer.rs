@@ -1,10 +1,11 @@
 //! Integrated execution, builder, and consensus sequencer command.
 
-use std::sync::Arc;
+use std::sync::{Arc, atomic::AtomicBool};
 
 use base_builder_cli::Args as BuilderArgs;
 use base_builder_core::{
-    BuilderApiExtension, NativePayloadServiceBuilder, SequencerLeadershipProbe,
+    NativePayloadServiceBuilder, ReplicaApiExtension, ReplicaApiExtensionArgs,
+    SequencerLeadershipProbe,
 };
 use base_builder_metering::MeteringStoreExtension;
 use base_consensus_cli::{
@@ -70,9 +71,8 @@ impl SequencerCommand {
         // The consensus node runs in this process, so its own admin API answers whether this
         // sequencer is active unless a consensus URL is configured explicitly.
         let transaction_events = builder.transaction_events.clone();
-        let leadership_config = transaction_events
-            .leadership_config(consensus_config.rpc_flags.local_admin_url())
-            .filter(|_| transaction_events.enabled);
+        let leadership_config =
+            builder.leadership_config(consensus_config.rpc_flags.local_admin_url())?;
         if transaction_events.enabled && leadership_config.is_none() {
             // Journaling must not keep a sequencer from starting, but an ungated journal on a
             // standby repeats the leader's rows, so say so where the operator will see it.
@@ -92,13 +92,14 @@ impl SequencerCommand {
         let sequencer_rpc = rollup_args.sequencer.clone();
         let metering_provider: base_builder_core::SharedMeteringProvider =
             Arc::new(builder.build_metering_store());
-        let builder_api_config = builder.builder_api_config();
+        let replica_api_config = builder.replica_api_config();
         // This command builds its `BaseNodeRunner` directly, so it initializes the builder's
         // transaction event journal itself. The gate keeps the journal to the active sequencer.
         // A probed gate starts closed: execution serves RPC before the embedded consensus node
         // can answer, and a sequencer cannot be active before that, so an open gate would only
         // let every standby journal during startup.
         let transaction_event_gate = TransactionEventGate::new(leadership_config.is_none());
+        let leader = Arc::<AtomicBool>::default();
         GlobalTransactionEventWriter::init_gated(
             transaction_events.enabled.then(|| transaction_events.writer_config()),
             transaction_event_gate.clone(),
@@ -111,11 +112,18 @@ impl SequencerCommand {
         let da_config = builder_config.da_config.clone();
         let gas_limit_config = builder_config.gas_limit_config.clone();
         let manifest_precheck_enabled = builder_config.manifest_precheck_enabled;
+        let mempool = Arc::clone(&builder_config.mempool);
 
         CliRunner::try_default_runtime()?.run_command_until_exit(|ctx| async move {
             // Lives until the node stops; dropping it stops the leadership polling.
             let _leadership_probe = leadership_config
-                .map(|config| SequencerLeadershipProbe::spawn(config, transaction_event_gate))
+                .map(|config| {
+                    SequencerLeadershipProbe::spawn(
+                        config,
+                        transaction_event_gate,
+                        Arc::clone(&leader),
+                    )
+                })
                 .transpose()?;
             rollup_args
                 .upgrade_signal
@@ -141,14 +149,20 @@ impl SequencerCommand {
                 .with_manifest_precheck_enabled(manifest_precheck_enabled)
                 .with_service_builder(NativePayloadServiceBuilder::new(builder_config));
             runner.install_ext::<MeteringStoreExtension>(Arc::clone(&metering_provider));
-            runner.install_ext::<TxPoolRpcExtension>(TxPoolRpcConfig { sequencer_rpc });
-            runner.install_ext::<BuilderApiExtension>(
-                builder_api_config.with_metering_provider(metering_provider),
+            runner.install_ext::<TxPoolRpcExtension>(TxPoolRpcConfig {
+                sequencer_rpc,
+                mempool: Arc::clone(&mempool),
+            });
+            runner.install_ext::<ReplicaApiExtension>(
+                ReplicaApiExtensionArgs::from(replica_api_config)
+                    .with_metering_provider(metering_provider)
+                    .with_mempool(mempool)
+                    .with_leader(leader),
             );
             runner.install_ext::<SendRawTransactionValidityExtension>(
                 SendRawTransactionValidityConfig {
-                    max_validity_predicates: builder_api_config.max_validity_predicates,
-                    validity_signature_mode: builder_api_config.validity_signature_mode,
+                    max_validity_predicates: replica_api_config.max_validity_predicates,
+                    validity_signature_mode: replica_api_config.validity_signature_mode,
                     ..Default::default()
                 },
             );

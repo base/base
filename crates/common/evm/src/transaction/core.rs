@@ -3,12 +3,12 @@
 use alloc::vec;
 use core::cmp::min;
 
-use alloy_eips::Encodable2718;
+use alloy_eips::{Encodable2718, Typed2718};
 use alloy_evm::{FromRecoveredTx, FromTxWithEncoded, tx::IntoTxEnv};
 use base_common_consensus::{BaseTxEnvelope, TxDeposit};
 use revm::{
     context::TxEnv,
-    context_interface::transaction::Transaction,
+    context_interface::{either::Either, transaction::Transaction},
     handler::SystemCallTx,
     primitives::{Address, B256, Bytes, TxKind, U256},
 };
@@ -315,13 +315,40 @@ impl FromTxWithEncoded<BaseTxEnvelope> for BaseTransaction<TxEnv> {
                 deposit: Default::default(),
                 base_tx: None,
             },
-            BaseTxEnvelope::Eip7702(tx) => Self {
-                base: TxEnv::from_recovered_tx(tx.tx(), caller),
-                enveloped_tx: Some(encoded),
-                enveloped_tx_fastlz_size: None,
-                deposit: Default::default(),
-                base_tx: None,
-            },
+            BaseTxEnvelope::Eip7702(tx) => {
+                // The authorizations stay signed: the EVM recovers each authority only when
+                // it applies that authorization, after the transaction passed validation
+                // (nonce, balance, gas). `TxEnv::from_recovered_tx` would recover them all
+                // up front, a cost a transaction that then fails validation never pays for.
+                let inner = tx.tx();
+                let base = TxEnv {
+                    tx_type: inner.ty(),
+                    caller,
+                    gas_limit: inner.gas_limit,
+                    gas_price: inner.max_fee_per_gas,
+                    kind: TxKind::Call(inner.to),
+                    value: inner.value,
+                    data: inner.input.clone(),
+                    nonce: inner.nonce,
+                    chain_id: Some(inner.chain_id),
+                    gas_priority_fee: Some(inner.max_priority_fee_per_gas),
+                    access_list: inner.access_list.clone(),
+                    authorization_list: inner
+                        .authorization_list
+                        .iter()
+                        .cloned()
+                        .map(Either::Left)
+                        .collect(),
+                    ..Default::default()
+                };
+                Self {
+                    base,
+                    enveloped_tx: Some(encoded),
+                    enveloped_tx_fastlz_size: None,
+                    deposit: Default::default(),
+                    base_tx: None,
+                }
+            }
             BaseTxEnvelope::Base(signed) => {
                 // A Base transaction has no single call to project into a
                 // `TxEnv`. The `base` env is a placeholder carrying only the

@@ -1,0 +1,39 @@
+[package]
+name = "base-mempool-actor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "The Base mempool's actor: the single writer of the pool, following the chain"
+
+[lints]
+workspace = true
+
+[dependencies]
+# ethereum
+alloy-eips.workspace = true
+alloy-primitives.workspace = true
+
+# base
+base-metrics.workspace = true
+base-mempool.workspace = true
+base-mempool-check.workspace = true
+base-observability-events.workspace = true
+
+# misc
+metrics = { workspace = true, optional = true }
+chrono.workspace = true
+thiserror.workspace = true
+parking_lot.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+tracing = { workspace = true, features = ["std"] }
+
+[features]
+default = [ "metrics" ]
+metrics = [
+	"base-metrics/metrics",
+	"base-observability-events/metrics",
+	"dep:metrics",
+]

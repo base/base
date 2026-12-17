@@ -9,9 +9,10 @@ use alloy_primitives::{
     B256, TxHash,
     map::{B256Map, B256Set, HashMap},
 };
+use base_mempool_rpc::{ValidityOperator, ValidityPredicate};
 use revm::{database::TransitionState, state::EvmState};
 
-use crate::{ParkedPredicateIndex, ValidityOperator, ValidityPredicate, two_d_nonce_pool::LaneId};
+use crate::{ParkedPredicateIndex, two_d_nonce_pool::LaneId};
 
 /// The transactions a build left parked, each with the predicate it failed.
 pub type BuildParks = Vec<(TxHash, ValidityPredicate)>;
