@@ -23,7 +23,8 @@ pub enum TxValidationError {
 /// - The transaction's L1 gas cost is less than the account's balance
 ///
 /// Note: We don't need to check for EIP-4844 because bundle transactions are Recovered<BaseTxEnvelope>
-/// which only includes Legacy, Eip2930, Eip1559, Eip7702, and Deposit.
+/// which only includes Legacy, Eip2930, Eip1559, Eip7702, Deposit, and Base. `meter_bundle` does
+/// not call this for Base transactions, whose fees may fall on a separate payer.
 pub fn validate_tx<T: Transaction + Encodable2718>(
     account: Account,
     txn: &Recovered<T>,

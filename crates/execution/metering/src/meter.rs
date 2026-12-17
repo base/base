@@ -829,13 +829,20 @@ where
             } else {
                 false
             };
-            let account = account_infos
-                .get(&from)
-                .copied()
-                .ok_or_else(|| eyre!("Account not found for address: {from}"))?;
+            // A Base transaction's fees fall on its resolved payer, under fee rules this check does
+            // not model. The executor checks that payer against the state left by the earlier
+            // bundle transactions and rejects the bundle if it cannot pay.
+            if tx.inner().as_base_tx().is_none() {
+                let account = account_infos
+                    .get(&from)
+                    .copied()
+                    .ok_or_else(|| eyre!("Account not found for address: {from}"))?;
 
-            validate_tx(account, tx, &mut l1_block_info, spec)
-                .map_err(|e| eyre!("Transaction {tx_hash} validation failed: {e}"))?;
+                // Price this transaction's own L1 fee, not one cached for an earlier transaction.
+                l1_block_info.clear_tx_l1_cost();
+                validate_tx(account, tx, &mut l1_block_info, spec)
+                    .map_err(|e| eyre!("Transaction {tx_hash} validation failed: {e}"))?;
+            }
 
             let mut tx_succeeded = false;
             let mut state_effects = Vec::new();
@@ -920,25 +927,33 @@ where
 #[cfg(test)]
 mod tests {
     use alloy_consensus::transaction::Recovered;
-    use alloy_genesis::Genesis;
+    use alloy_genesis::{Genesis, GenesisAccount};
     use alloy_primitives::{Address, Bytes, keccak256, utils::Unit};
+    use alloy_signer::SignerSync;
+    use alloy_signer_local::PrivateKeySigner;
     use alloy_sol_types::{SolCall, SolValue};
     use base_bundles::{Bundle, ParsedBundle};
     use base_common_chains::ChainConfig;
-    use base_common_consensus::BaseTransactionSigned;
+    use base_common_consensus::{
+        BaseTransactionSigned, Predeploys, TxBase, TxBaseConstants, TxBaseSigned,
+    };
     use base_common_genesis::RuntimeUpgradeRegistry;
     use base_common_precompiles::{
         ActivationFeature, IActivationRegistry, IB20, IB20Factory, IB20Stablecoin, IPolicyRegistry,
     };
     use base_execution_chainspec::BaseChainSpecBuilder;
+    use base_node_core::BaseNode;
     use base_node_runner::test_utils::TestHarness;
     use base_test_utils::{
         Account, ContractFactory, DEVNET_CHAIN_ID, SimpleStorage, build_test_genesis,
         build_test_genesis_everest,
     };
     use eyre::Context;
-    use reth_chainspec::ForkCondition;
-    use reth_provider::StateProviderFactory;
+    use reth_chainspec::{EthChainSpec, ForkCondition};
+    use reth_db_common::init::init_genesis;
+    use reth_provider::{
+        StateProviderFactory, test_utils::create_test_provider_factory_with_node_types,
+    };
     use reth_transaction_pool::test_utils::TransactionBuilder;
     use revm::state::{Account as RevmAccount, EvmStorageSlot, TransactionId};
 
@@ -2427,5 +2442,311 @@ mod tests {
         );
 
         Ok(())
+    }
+
+    /// Max fee per gas of the type `0x79` test transactions, well above the block's base fee.
+    const BASE_TX_MAX_FEE: u128 = 1_000_000_000;
+    /// Gas limit of the type `0x79` test transactions.
+    const BASE_TX_GAS_LIMIT: u64 = 200_000;
+    /// ETH given to a payer within a bundle: far more than one sponsored transaction costs.
+    const PAYER_FUNDING: u128 = 1_000_000_000_000_000_000;
+
+    /// Signs a type `0x79` transaction from `sender` with no calls. With `payer`, it names the
+    /// payer address and carries an authorization signed by the paired key; otherwise the sender
+    /// pays its own gas.
+    fn base_tx(
+        sender: &PrivateKeySigner,
+        payer: Option<(Address, &PrivateKeySigner)>,
+    ) -> BaseTransactionSigned {
+        let tx = TxBase {
+            chain_id: DEVNET_CHAIN_ID,
+            sender: None,
+            nonce_key: U256::ZERO,
+            nonce_sequence: 0,
+            valid_after: 0,
+            valid_before: 0,
+            max_priority_fee_per_gas: 0,
+            max_fee_per_gas: BASE_TX_MAX_FEE,
+            gas_limit: BASE_TX_GAS_LIMIT,
+            account_changes: Vec::new(),
+            calls: Vec::new(),
+            metadata: Bytes::new(),
+            payer: payer.map(|(address, _)| address),
+        };
+        let sender_auth: Bytes =
+            sender.sign_hash_sync(&tx.sender_signature_hash()).unwrap().as_bytes().to_vec().into();
+        let payer_auth = payer.map_or_else(Bytes::new, |(_, key)| {
+            let signature = key.sign_hash_sync(&tx.payer_signature_hash(sender.address())).unwrap();
+            let mut auth = TxBaseConstants::K1_AUTHENTICATOR.to_vec();
+            auth.extend_from_slice(&signature.as_bytes());
+            auth.into()
+        });
+        BaseTransactionSigned::Base(TxBaseSigned::new(tx, sender_auth, payer_auth))
+    }
+
+    /// Signs a type `0x79` transaction from `sender` whose gas is sponsored by `payer`.
+    fn sponsored_tx(sender: &PrivateKeySigner, payer: &PrivateKeySigner) -> BaseTransactionSigned {
+        base_tx(sender, Some((payer.address(), payer)))
+    }
+
+    /// Signs a plain transfer of `value` wei from `from`.
+    fn transfer_tx(
+        from: &PrivateKeySigner,
+        nonce: u64,
+        to: Address,
+        value: u128,
+    ) -> BaseTransactionSigned {
+        TestSupport::sign(
+            TransactionBuilder::default()
+                .signer(from.to_bytes())
+                .chain_id(DEVNET_CHAIN_ID)
+                .nonce(nonce)
+                .to(to)
+                .value(value)
+                .gas_limit(21_000)
+                .max_fee_per_gas(MIN_BASEFEE as u128)
+                .max_priority_fee_per_gas(0),
+        )
+    }
+
+    /// Meters `txs` on the genesis state of `genesis`, read from a test database rather than a
+    /// running node.
+    fn meter_on_genesis(
+        genesis: Genesis,
+        txs: &[BaseTransactionSigned],
+        l1_block_info: L1BlockInfo,
+    ) -> eyre::Result<MeterBundleOutput> {
+        let chain_spec = Arc::new(BaseChainSpec::from_genesis(genesis));
+        let factory =
+            create_test_provider_factory_with_node_types::<BaseNode>(Arc::clone(&chain_spec));
+        init_genesis(&factory)?;
+        let bundle = Bundle { txs: txs.iter().map(TestSupport::encoded).collect() };
+        meter_bundle(MeterBundleInput {
+            state_provider: factory.latest()?,
+            header: SealedHeader::seal_slow(chain_spec.genesis_header().clone()),
+            chain_spec,
+            bundle: ParsedBundle::try_from(bundle).map_err(|e| eyre::eyre!(e))?,
+            l1_block_info,
+            metered_opcodes: Arc::new(MeteredOpcodes::default()),
+        })
+    }
+
+    #[test]
+    fn meter_bundle_accepts_a_sponsored_transaction_from_an_unfunded_sender() -> eyre::Result<()> {
+        // The sender holds no ETH; the funded payer covers all of the gas.
+        let sender = PrivateKeySigner::random();
+        let tx = sponsored_tx(&sender, &Account::Bob.signer());
+
+        let output = meter_on_genesis(build_test_genesis_everest(), &[tx], L1BlockInfo::default())?;
+
+        assert_eq!(output.results.len(), 1);
+        assert_eq!(output.results[0].from_address, sender.address());
+        Ok(())
+    }
+
+    #[test]
+    fn meter_bundle_accepts_a_sponsored_transaction_whose_payer_is_funded_earlier_in_the_bundle()
+    -> eyre::Result<()> {
+        // The payer starts empty and receives ETH from the bundle's first transaction.
+        let payer = PrivateKeySigner::random();
+        let txs = [
+            transfer_tx(&Account::Alice.signer(), 0, payer.address(), PAYER_FUNDING),
+            sponsored_tx(&PrivateKeySigner::random(), &payer),
+        ];
+
+        let output = meter_on_genesis(build_test_genesis_everest(), &txs, L1BlockInfo::default())?;
+
+        assert_eq!(output.results.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn meter_bundle_accepts_a_sponsored_transaction_whose_payer_also_sends_in_the_bundle()
+    -> eyre::Result<()> {
+        // The payer starts with exactly enough for its own transfer, so only the ETH it receives
+        // earlier in the bundle can cover the sponsored gas.
+        let payer = PrivateKeySigner::random();
+        let mut genesis = build_test_genesis_everest();
+        genesis.alloc.insert(
+            payer.address(),
+            GenesisAccount { balance: U256::from(21_000 * MIN_BASEFEE), ..Default::default() },
+        );
+        let txs = [
+            transfer_tx(&Account::Alice.signer(), 0, payer.address(), PAYER_FUNDING),
+            transfer_tx(&payer, 0, Address::random(), 0),
+            sponsored_tx(&PrivateKeySigner::random(), &payer),
+        ];
+
+        let output = meter_on_genesis(genesis, &txs, L1BlockInfo::default())?;
+
+        assert_eq!(output.results.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn meter_bundle_accepts_a_sponsored_transaction_whose_payer_is_funded_by_a_contract_call()
+    -> eyre::Result<()> {
+        // A contract forwards ETH to the empty payer in an internal call, not a top-level transfer.
+        let payer = PrivateKeySigner::random();
+        // PUSH0 x4 (return and argument areas), PUSH32 value, PUSH20 payer, GAS, CALL, STOP.
+        let mut code = vec![0x5f, 0x5f, 0x5f, 0x5f, 0x7f];
+        code.extend_from_slice(&U256::from(PAYER_FUNDING).to_be_bytes::<32>());
+        code.push(0x73);
+        code.extend_from_slice(payer.address().as_slice());
+        code.extend_from_slice(&[0x5a, 0xf1, 0x00]);
+        let forwarder = Address::random();
+        let mut genesis = build_test_genesis_everest();
+        genesis.alloc.insert(
+            forwarder,
+            GenesisAccount {
+                balance: U256::from(PAYER_FUNDING),
+                code: Some(code.into()),
+                ..Default::default()
+            },
+        );
+        let txs = [
+            create_call_tx(DEVNET_CHAIN_ID, 0, forwarder, Bytes::new(), 100_000),
+            sponsored_tx(&PrivateKeySigner::random(), &payer),
+        ];
+
+        let output = meter_on_genesis(genesis, &txs, L1BlockInfo::default())?;
+
+        assert_eq!(output.results.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn meter_bundle_accepts_a_self_paid_base_transaction_its_sender_can_fund() -> eyre::Result<()> {
+        // The same L1 fee parameters go to the L1 block contract, which execution reads, and to
+        // the pre-flight check, which the RPC fills from the parent block.
+        let l1_base_fee = U256::from(1_000_000_000u64);
+        let l1_blob_base_fee = U256::from(1_000_000_000u64);
+        let base_fee_scalar = 1_000_000u32;
+        let blob_base_fee_scalar = 1_000_000u32;
+        let mut scalars = [0u8; 32];
+        scalars[L1BlockInfo::BASE_FEE_SCALAR_OFFSET..L1BlockInfo::BASE_FEE_SCALAR_OFFSET + 4]
+            .copy_from_slice(&base_fee_scalar.to_be_bytes());
+        scalars[L1BlockInfo::BLOB_BASE_FEE_SCALAR_OFFSET
+            ..L1BlockInfo::BLOB_BASE_FEE_SCALAR_OFFSET + 4]
+            .copy_from_slice(&blob_base_fee_scalar.to_be_bytes());
+        let l1_block_info = L1BlockInfo {
+            l1_base_fee,
+            l1_base_fee_scalar: U256::from(base_fee_scalar),
+            l1_blob_base_fee: Some(l1_blob_base_fee),
+            l1_blob_base_fee_scalar: Some(U256::from(blob_base_fee_scalar)),
+            ..Default::default()
+        };
+
+        let sender = PrivateKeySigner::random();
+        let tx = base_tx(&sender, None);
+        let l1_fee = l1_block_info
+            .clone()
+            .calculate_tx_l1_cost(&TestSupport::encoded(&tx), BaseSpecId::new(BaseUpgrade::LATEST));
+        // Execution requires the gas budget at the max fee, and separately the gas at the
+        // block's lower base fee plus the L1 fee. The sender holds exactly the first, which is
+        // the larger, so it can pay but has nothing left over for the L1 fee on top.
+        let max_fee_budget = U256::from(BASE_TX_GAS_LIMIT) * U256::from(BASE_TX_MAX_FEE);
+        let prepay = U256::from(BASE_TX_GAS_LIMIT) * U256::from(MIN_BASEFEE) + l1_fee;
+        assert!(l1_fee > U256::ZERO && prepay < max_fee_budget, "fee parameters out of range");
+
+        let mut genesis = build_test_genesis_everest();
+        genesis
+            .alloc
+            .entry(Predeploys::L1_BLOCK_INFO)
+            .or_default()
+            .storage
+            .get_or_insert_default()
+            .extend([
+                (B256::from(L1BlockInfo::L1_BASE_FEE_SLOT), B256::from(l1_base_fee)),
+                (
+                    B256::from(L1BlockInfo::ECOTONE_L1_BLOB_BASE_FEE_SLOT),
+                    B256::from(l1_blob_base_fee),
+                ),
+                (B256::from(L1BlockInfo::ECOTONE_L1_FEE_SCALARS_SLOT), B256::from(scalars)),
+            ]);
+        genesis.alloc.insert(
+            sender.address(),
+            GenesisAccount { balance: max_fee_budget, ..Default::default() },
+        );
+
+        let output = meter_on_genesis(genesis, &[tx], l1_block_info)?;
+
+        assert_eq!(output.results.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn meter_bundle_rejects_a_sponsored_transaction_its_payer_cannot_fund() {
+        // The funded sender does not pay gas, so its balance must not let the transaction through.
+        let tx = sponsored_tx(&Account::Alice.signer(), &PrivateKeySigner::random());
+
+        let err = meter_on_genesis(build_test_genesis_everest(), &[tx], L1BlockInfo::default())
+            .expect_err("an unfunded payer cannot cover the gas");
+
+        assert!(err.to_string().contains("failed"), "expected a rejection, got {err}");
+    }
+
+    #[test]
+    fn meter_bundle_rejects_a_sponsorship_the_payer_did_not_sign() {
+        // A funded sender names a funded payer, but another key signed the authorization.
+        let forger = PrivateKeySigner::random();
+        let tx = base_tx(&Account::Alice.signer(), Some((Account::Bob.address(), &forger)));
+
+        let err = meter_on_genesis(build_test_genesis_everest(), &[tx], L1BlockInfo::default())
+            .expect_err("a forged payer authorization must not be metered");
+
+        assert!(err.to_string().contains("failed"), "expected a rejection, got {err}");
+    }
+
+    #[test]
+    fn meter_bundle_prices_each_transaction_l1_fee_separately() {
+        let l1_block_info = L1BlockInfo {
+            l1_base_fee: U256::from(1_000_000_000_000u64),
+            l1_base_fee_scalar: U256::from(1_000_000u64),
+            l1_blob_base_fee: Some(U256::from(1_000_000_000_000u64)),
+            l1_blob_base_fee_scalar: Some(U256::from(1_000_000u64)),
+            ..Default::default()
+        };
+
+        // A large, incompressible transaction from an account that can pay its execution cost
+        // but only half of its L1 fee, metered after a small transaction from a funded account.
+        let poor = PrivateKeySigner::random();
+        let calldata: Vec<u8> = (0..10_000).map(|_| rand::random::<u8>()).collect();
+        let small = create_call_tx(DEVNET_CHAIN_ID, 0, Address::random(), Bytes::new(), 21_000);
+        let large = TestSupport::sign(
+            TransactionBuilder::default()
+                .signer(poor.to_bytes())
+                .chain_id(DEVNET_CHAIN_ID)
+                .nonce(0)
+                .to(Address::random())
+                .gas_limit(1_000_000)
+                .max_fee_per_gas(MIN_BASEFEE as u128)
+                .max_priority_fee_per_gas(0)
+                .input(calldata),
+        );
+
+        let spec = BaseSpecId::new(BaseUpgrade::LATEST);
+        let small_l1_fee =
+            l1_block_info.clone().calculate_tx_l1_cost(&TestSupport::encoded(&small), spec);
+        let large_l1_fee =
+            l1_block_info.clone().calculate_tx_l1_cost(&TestSupport::encoded(&large), spec);
+        assert!(small_l1_fee * U256::from(2) < large_l1_fee, "fees must differ by a wide margin");
+        let execution_cost = U256::from(1_000_000u64) * U256::from(MIN_BASEFEE);
+
+        let mut genesis = build_test_genesis_everest();
+        genesis.alloc.insert(
+            poor.address(),
+            GenesisAccount {
+                balance: execution_cost + large_l1_fee / U256::from(2),
+                ..Default::default()
+            },
+        );
+
+        let err = meter_on_genesis(genesis, &[small, large], l1_block_info)
+            .expect_err("the large transaction's own L1 fee exceeds its sender's balance");
+        assert!(
+            err.to_string().contains("Insufficient funds for L1 gas"),
+            "expected an L1 fee validation error, got {err:?}"
+        );
     }
 }
