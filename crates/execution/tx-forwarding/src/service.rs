@@ -270,6 +270,7 @@ mod tests {
     use reth_rpc_layer::DecompressionLayer;
     use reth_tasks::{RuntimeBuilder, RuntimeConfig, TokioConfig};
     use reth_transaction_pool::noop::NoopTransactionPool;
+    use rstest::rstest;
     use serde_json::Value;
     use tokio::sync::oneshot;
 
@@ -317,10 +318,16 @@ mod tests {
     }
 
     /// Requests a caller pushes onto its own queue reach the destination, and shutdown drains what
-    /// is still queued rather than dropping it. Requests arrive zstd-compressed, and reth's request
-    /// decompression (`--http.decompression zstd`, on by default in Base nodes) reads them.
+    /// is still queued rather than dropping it. With zstd on, requests arrive compressed and reth's
+    /// request decompression (`--http.decompression zstd`, on by default in Base nodes) reads them.
+    #[rstest]
+    #[case::plain(false, None)]
+    #[case::zstd(true, Some("zstd"))]
     #[tokio::test]
-    async fn spawn_requests_delivers_from_a_caller_owned_queue() {
+    async fn spawn_requests_delivers_from_a_caller_owned_queue(
+        #[case] zstd: bool,
+        #[case] encoding: Option<&'static str>,
+    ) {
         let received = Arc::new(Mutex::new(Vec::new()));
         let mut module = RpcModule::new(Arc::clone(&received));
         module
@@ -361,7 +368,8 @@ mod tests {
         sender.send(insert(2)).await.unwrap();
         drop(sender);
 
-        let forwarding = TxForwardingService::new(TxForwardingConfig::new(vec![url.clone()]))
+        let config = TxForwardingConfig::new(vec![url.clone()]).with_zstd(zstd);
+        let forwarding = TxForwardingService::new(config)
             .spawn_requests(vec![(url, receiver)], &runtime)
             .expect("a reachable endpoint starts");
 
@@ -375,7 +383,7 @@ mod tests {
         assert_eq!(received.lock().unwrap().len(), 2, "both queued requests must be delivered");
         let encodings = encodings.lock().unwrap();
         assert!(!encodings.is_empty());
-        assert!(encodings.iter().all(|seen| seen.as_deref() == Some("zstd")), "{encodings:?}");
+        assert!(encodings.iter().all(|seen| seen.as_deref() == encoding), "{encodings:?}");
     }
 
     /// An idle reader (empty pool, free queue) must still notice cancellation, so shutdown is not

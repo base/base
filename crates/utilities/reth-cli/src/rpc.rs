@@ -2,8 +2,8 @@
 
 use reth_node_core::args::DefaultRpcServerArgs;
 
-/// Request encodings the HTTP RPC server decodes by default. Transaction forwarders always send
-/// zstd-compressed requests, so every Base node accepts them.
+/// Request encodings the HTTP RPC server decodes by default, so transaction forwarders can send
+/// zstd-compressed requests (`--tx-forwarding-zstd`) to any Base node.
 const HTTP_DECOMPRESSION: &str = "zstd";
 
 /// Reth RPC server default initialization for Base execution layer binaries.

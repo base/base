@@ -52,11 +52,12 @@ JSON-RPC batch of single calls. `--tx-forwarding-batched-insert` is deprecated a
 
 ## Request compression
 
-Forwarders always compress request bodies with zstd and send them with `Content-Encoding: zstd`.
-Base nodes decode them by default: the Base binaries default reth's `--http.decompression` to
-`zstd`. A builder must run a release with that default, or set the flag itself, before the
-mempool nodes forwarding to it are upgraded; an older builder rejects every compressed request
-with 400.
+With `--tx-forwarding-zstd`, forwarders compress request bodies with zstd and send them with
+`Content-Encoding: zstd`. Base nodes from this release on decode them by default: the Base
+binaries default reth's `--http.decompression` to `zstd`. A builder on an older release, or one
+started with a `--http.decompression` list without `zstd`, rejects every compressed request, so
+turn the flag on only once every builder it forwards to is upgraded. The flag is opt-in for this
+rollout and will be removed, with compression always on, in a later release.
 
 The level (1) and context reuse come from the `zstd_latency` bench on Base mainnet transactions:
 
@@ -116,6 +117,7 @@ than a logged skip, so a caller never silently forwards to fewer destinations th
 | `--tx-forwarding-max-rps` | u32 | 200 | Average RPC requests per second per forwarder; bursts allow up to twice as many in one second |
 | `--tx-forwarding-fifo-percent` | u8 | 20 | Percentage of picks taken oldest-first; the rest by highest tip (100 = pure FIFO) |
 | `--tx-forwarding-queue-capacity` | usize | 2x batch size | Per-builder queue capacity |
+| `--tx-forwarding-zstd` | bool | false | Zstd-compress forwarded requests; every builder must decode zstd |
 
 ## Usage
 

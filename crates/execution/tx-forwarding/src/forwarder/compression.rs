@@ -32,14 +32,24 @@ thread_local! {
 ///
 /// Every destination must decode zstd requests, which Base nodes do by default
 /// (`--http.decompression zstd`). A body that fails to compress is sent uncompressed.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct ZstdRequestLayer;
+#[derive(Debug, Clone, Copy)]
+pub struct ZstdRequestLayer {
+    enabled: bool,
+}
+
+impl ZstdRequestLayer {
+    /// Creates a layer that compresses request bodies when `enabled` and passes them through
+    /// unchanged otherwise.
+    pub const fn new(enabled: bool) -> Self {
+        Self { enabled }
+    }
+}
 
 impl<S> Layer<S> for ZstdRequestLayer {
     type Service = ZstdRequest<S>;
 
     fn layer(&self, inner: S) -> Self::Service {
-        ZstdRequest { inner }
+        ZstdRequest { inner, enabled: self.enabled }
     }
 }
 
@@ -47,6 +57,7 @@ impl<S> Layer<S> for ZstdRequestLayer {
 #[derive(Debug, Clone)]
 pub struct ZstdRequest<S> {
     inner: S,
+    enabled: bool,
 }
 
 impl<S> Service<HttpRequest> for ZstdRequest<S>
@@ -63,6 +74,9 @@ where
     }
 
     fn call(&mut self, request: HttpRequest) -> Self::Future {
+        if !self.enabled {
+            return Box::pin(self.inner.call(request));
+        }
         // Call the instance `poll_ready` drove ready, and leave a fresh clone in its place.
         let clone = self.inner.clone();
         let mut inner = std::mem::replace(&mut self.inner, clone);

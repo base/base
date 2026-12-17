@@ -40,6 +40,8 @@ pub(crate) struct ForwarderConfig {
     /// Send batches of inserts as one `base_insertValidatedTransactions` call. Always on in
     /// production; tests turn it off to exercise the JSON-RPC batch of single calls.
     pub(crate) batched_insert: bool,
+    /// Zstd-compress request bodies. The destination must decode `Content-Encoding: zstd`.
+    pub(crate) zstd: bool,
 }
 
 impl ForwarderConfig {
@@ -55,7 +57,9 @@ impl ForwarderConfig {
         HttpClientBuilder::default()
             .request_timeout(self.request_timeout)
             .max_request_size(self.max_request_size)
-            .set_http_middleware(tower::ServiceBuilder::new().layer(ZstdRequestLayer))
+            .set_http_middleware(
+                tower::ServiceBuilder::new().layer(ZstdRequestLayer::new(self.zstd)),
+            )
             .build(url.as_str())
     }
 }
@@ -70,6 +74,7 @@ impl Default for ForwarderConfig {
             retry_backoff: Duration::from_millis(100),
             request_timeout: Duration::from_secs(1),
             batched_insert: true,
+            zstd: false,
         }
     }
 }

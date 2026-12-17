@@ -610,6 +610,7 @@ mod tests {
             retry_backoff: Duration::ZERO,
             request_timeout: Duration::from_secs(1),
             batched_insert: false,
+            zstd: false,
         })
     }
 
