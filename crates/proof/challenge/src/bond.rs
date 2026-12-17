@@ -481,7 +481,10 @@ mod tests {
         io::{ErrorKind, Read, Write},
         net::TcpListener,
         pin::Pin,
-        sync::Arc,
+        sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering},
+        },
         thread,
     };
 
@@ -934,8 +937,6 @@ mod tests {
 
     #[tokio::test]
     async fn scan_refreshes_stale_queue_when_discovery_interval_elapses() {
-        use std::sync::atomic::{AtomicU64, Ordering};
-
         struct StepClock(Arc<AtomicU64>);
         impl Clock for StepClock {
             fn now(&self) -> Duration {
@@ -995,5 +996,67 @@ mod tests {
         // Fresh scan replaces the stale queue instead of submitting a stale resolve for addr(1).
         mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
         assert_eq!(tx_manager.recorded_calls().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_action_consumes_step_budget_and_advances_next_call() {
+        let claim_addr = claim_addr();
+        let resolve_state = game_state(Address::repeat_byte(0xDD), claim_addr, 0, false);
+        let unlock_state = game_state(claim_addr, Address::repeat_byte(0xDD), 100, false);
+        let withdraw_state = game_state(claim_addr, Address::repeat_byte(0xDD), 100, true);
+        let verifier = Arc::new(MockAggregateVerifier::new(HashMap::from([
+            (addr(0), resolve_state.clone()),
+            (addr(1), unlock_state),
+            (addr(2), withdraw_state),
+            (addr(3), resolve_state),
+        ])));
+        let factory = Arc::new(MockDisputeGameFactory::new(vec![
+            factory_game(0, 0),
+            factory_game(1, 0),
+            factory_game(2, 0),
+            factory_game(3, 0),
+        ]));
+        let (submitter, tx_manager) = bond_submitter(vec![
+            Ok(MockTxManager::receipt_with_status(false, B256::ZERO)),
+            Ok(MockTxManager::receipt_with_status(false, B256::ZERO)),
+            Ok(MockTxManager::receipt_with_status(true, B256::ZERO)),
+        ]);
+        let mut mgr = BondManager::new(
+            BondManagerConfig {
+                claim_addresses: vec![claim_addr],
+                l1_rpc_url: "http://localhost:8545".parse().unwrap(),
+                lookback: 1000,
+                discovery_interval: TEST_DISCOVERY_INTERVAL,
+                metrics_enabled: false,
+            },
+            factory,
+            Arc::new(MockL2Provider::default()),
+            fixed_clock(1_000),
+        );
+
+        // Call 1: failed Resolve for addr(0) consumes the step budget without trying addr(1).
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        assert_eq!(tx_manager.recorded_calls().len(), 1);
+        assert_eq!(tx_manager.recorded_calls()[0].to, Some(addr(0)));
+        assert!(verifier.delayed_weth_reads.lock().unwrap().is_empty());
+
+        // Remove addr(2) so try_withdraw_if_ready hits an RPC error on delayed_weth().
+        verifier.games.lock().unwrap().remove(&addr(2));
+
+        // Call 2: failed Unlock for addr(1) consumes the step budget without trying addr(2).
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        assert_eq!(tx_manager.recorded_calls().len(), 2);
+        assert_eq!(tx_manager.recorded_calls()[1].to, Some(addr(1)));
+        assert!(verifier.delayed_weth_reads.lock().unwrap().is_empty());
+
+        // Call 3: failed WithdrawIfReady for addr(2) consumes the step budget without trying addr(3).
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        assert_eq!(*verifier.delayed_weth_reads.lock().unwrap(), vec![addr(2)]);
+        assert_eq!(tx_manager.recorded_calls().len(), 2);
+
+        // Call 4: next call advances addr(3).
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        assert_eq!(tx_manager.recorded_calls().len(), 3);
+        assert_eq!(tx_manager.recorded_calls()[2].to, Some(addr(3)));
     }
 }
