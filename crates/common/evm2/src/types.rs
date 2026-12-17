@@ -1,8 +1,7 @@
 //! Base's EVM2 execution type family.
 
-use alloy_primitives::{Address, U256};
+use alloy_primitives::U256;
 use base_common_l1_fees::L1FeeParams;
-use base_precompile_storage::Evm2TxOrigin;
 use evm2::{BaseEvmConfigSelector, Evm, EvmTypesHost};
 
 use crate::{BaseSpecId, BaseTxEnvelope};
@@ -65,18 +64,8 @@ pub struct BaseEvmExt {
     /// non-deposit transaction, and reused only while the block environment still holds them at
     /// that number. Replacing the block environment, even at the same height, reloads them.
     pub l1_fee_params: Option<(U256, L1FeeParams)>,
-    /// The origin (`tx.origin`) of the transaction currently executing, read by the Base native
-    /// precompiles: the caller of a standard transaction, the depositor of a deposit, or the
-    /// resolved sender of a Base transaction.
-    pub tx_origin: Address,
     /// The `FastLZ` compressed size of the executing transaction's EIP-2718 bytes, when the
     /// block executor already computed it for the Jovian DA footprint. Taken by the L1 data fee
     /// so the hot path compresses each transaction once; cleared after every transaction.
     pub tx_fastlz_size: Option<u32>,
-}
-
-impl Evm2TxOrigin for BaseEvmExt {
-    fn tx_origin(&self) -> Address {
-        self.tx_origin
-    }
 }

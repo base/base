@@ -46,8 +46,7 @@ transaction registry and static handler hooks. This crate defines that family fo
   EIP-7825 per-transaction gas cap comes from the Osaka spec. `BaseEvmTypes::native_precompiles`
   layers the stateful native precompiles on top, gated like the revm `BasePrecompiles`: the B-20
   factory and tokens, the policy registry, and the activation registry from Beryl, and the
-  Base transaction `TxContext` and `NonceManager` from Cobalt. They read `tx.origin` from
-  [`BaseEvmExt::tx_origin`], which the deposit and standard transaction handlers set.
+  Base transaction `TxContext` and `NonceManager` from Cobalt.
 - **Base transaction primitives**: the [`NonceManager`] storage layout (untracked reads and increment)
   and the intrinsic-gas schedule re-exported from `base-common-base-tx`.
 

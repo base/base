@@ -8,7 +8,7 @@ use base_common_flz::flz_compress_len;
 use base_common_genesis::BaseFeature;
 use evm2::{
     BlockStateAccumulator, Evm, EvmFeatures, PendingState, SpecId, TxResultWithState,
-    evm::{BEACON_ROOTS_ADDRESS, HISTORY_STORAGE_ADDRESS, SYSTEM_ADDRESS, SystemTx},
+    evm::{BEACON_ROOTS_ADDRESS, HISTORY_STORAGE_ADDRESS, SystemTx},
     registry::{HandlerError, HandlerResult},
 };
 
@@ -290,9 +290,6 @@ impl<'a, S: BaseBlockState> BaseBlockExecutor<'a, S> {
     }
 
     fn system_call(&mut self, address: Address, data: Bytes) -> HandlerResult<()> {
-        // A system call's `tx.origin` is the system address, as in revm; the previous
-        // transaction's origin must not leak into it.
-        self.evm.ext_mut().tx_origin = SYSTEM_ADDRESS;
         let state = self.evm.system_call(SystemTx::new(address, data))?.detach().pending_state;
         self.block_state.commit(&mut self.evm, state);
         Ok(())
