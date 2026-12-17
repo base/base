@@ -1,36 +1,53 @@
 //! Golden tests pinning Policy Registry **V1** behavior of the B-20 precompile.
-//! See `common` for storage features and how to refresh intentional changes.
+//!
+//! `BaseUpgrade::Beryl` resolves to `PolicyVersion::V1` and runs Legacy storage features. These
+//! pins were authored against the shipped **v1.1.1** policy-registry implementation; the move to
+//! the versioned precompile structure (BOP-420) preserves behavior and still satisfies every pin.
+//!
+//! Write ops require the `PolicyRegistry` activation feature, which `SUITE.fresh()` activates.
+//! Read ops bypass activation. Custom policy IDs encode `(type << 56) | counter`, with the shared
+//! counter starting at 2. The invariants every shared case asserts live in `common::policy`.
+//!
+//! ## Blessing storage hashes
+//! The roots in `SUITE` and below are pinned. To regenerate them after an intentional change, run:
+//! `BLESS_GOLDEN=1 cargo test -p base-common-precompiles --features test-utils \
+//!    --test b20_policy_v1_golden -- --nocapture` and copy the printed `GOLDEN_ROOT` values.
 
 use IPolicyRegistry::PolicyType;
-use alloy_primitives::{Address, B256, Bytes, LogData, U256, b256, keccak256};
+use alloy_primitives::{Address, B256, Bytes, U256, b256};
 use alloy_sol_types::{SolCall, SolError, SolEvent, SolInterface};
 use base_common_genesis::BaseUpgrade;
 use base_common_precompiles::{
-    ActivationAdminConfig, ActivationFeature, ActivationRegistryStorage, IPolicyRegistry,
-    IPolicyRegistryV1, PolicyRegistryStorage, PolicyVersion, PolicyVersions,
+    IPolicyRegistry, IPolicyRegistryV1, PolicyRegistryStorage, PolicyVersion, PolicyVersions,
     UpgradeGatedStorageFeatures,
 };
 use base_precompile_storage::{HashMapStorageProvider, StorageCtx};
 
 mod common;
 use common::{
-    ACTIVATION_ADMIN, ADMIN, ALICE, BOB, CHAIN_ID, bless_or_assert_gas, bless_or_assert_root,
-    policy::{Suite, V1_ROOTS},
+    ADMIN, ALICE, BOB, CHAIN_ID, bless_or_assert_gas,
+    policy::{ALLOWLIST_ID, BLOCKLIST_ID, OUTSIDER, Roots, Suite, assert_root, registry},
 };
 
-const SUITE: Suite = Suite { upgrade: BaseUpgrade::Beryl, roots: V1_ROOTS };
+const SUITE: Suite = Suite {
+    upgrade: BaseUpgrade::Beryl,
+    roots: Roots {
+        create_allowlist: b256!("d3897ed8f0dd86ed6a036e2c1386e43d3a54adfc3cf79a05bdd69fbabcdf402f"),
+        create_blocklist: b256!("5ff0dab60b6daec34cbc6135f09097ddbbe31c6f662d4cdd9c6c4c7b5a589556"),
+        create_with_accounts: b256!(
+            "5d5964977121364f0c16ef145e1edcafe296cfed6e5a932506cb10a35fa969c1"
+        ),
+        create_with_accounts_blocklist: b256!(
+            "a7935cb41217a504a2ca9bd9517aebaaef9d54fe58f685bd569a590749f3d569"
+        ),
+    },
+};
 
-golden_tests!(policy, SUITE);
+policy_golden_tests!(shared, SUITE);
 
 // --- fixtures ---------------------------------------------------------------
 
 const ADMIN2: Address = Address::repeat_byte(0xA2);
-const OUTSIDER: Address = Address::repeat_byte(0x0F);
-
-/// First custom BLOCKLIST id in a fresh registry: `(0 << 56) | 2`.
-const BLOCKLIST_ID: u64 = 2;
-/// First custom ALLOWLIST id in a fresh registry: `(1 << 56) | 2`.
-const ALLOWLIST_ID: u64 = (1u64 << 56) | 2;
 
 // --- pinned storage hashes (bless with BLESS_GOLDEN=1; see module docs) --------
 
@@ -44,105 +61,6 @@ const ROOT_STAGE_FINALIZE_ADMIN: B256 =
     b256!("8af193788c98e688ce3bb069b241f1fea51bd8dc6d9aa95995bcd956071a111d");
 const ROOT_RENOUNCE_ADMIN: B256 =
     b256!("5d31ed7e17637df947521d71d43d5d9b93e75b070e6ffeee6e442ac9a2ce0e5b");
-
-// --- harness ----------------------------------------------------------------
-
-/// The policy registry precompile's singleton address.
-const fn registry() -> Address {
-    PolicyRegistryStorage::ADDRESS
-}
-
-/// Activates the `PolicyRegistry` feature so write ops are permitted.
-fn activate(storage: &mut HashMapStorageProvider) {
-    storage.set_caller(ACTIVATION_ADMIN);
-    StorageCtx::enter(storage, |ctx| {
-        ActivationRegistryStorage::new(ctx)
-            .activate(
-                ActivationFeature::PolicyRegistry.id(),
-                ActivationAdminConfig::static_fallback(Some(ACTIVATION_ADMIN)),
-            )
-            .unwrap();
-    });
-}
-
-/// A fresh provider with the policy registry activated.
-fn fresh() -> HashMapStorageProvider {
-    let mut storage = HashMapStorageProvider::new_with_storage_features(
-        CHAIN_ID,
-        UpgradeGatedStorageFeatures::from_upgrade(BaseUpgrade::Beryl),
-    );
-    activate(&mut storage);
-    storage
-}
-
-/// Drives one registry call through `dispatch`, returning `(is_revert, bytes)`.
-fn call_policy(
-    storage: &mut HashMapStorageProvider,
-    caller: Address,
-    calldata: Vec<u8>,
-) -> (bool, Bytes) {
-    storage.set_caller(caller);
-    StorageCtx::enter(storage, |ctx| {
-        PolicyRegistryStorage::new(ctx).dispatch(ctx, &calldata, BaseUpgrade::Beryl)
-    })
-    .map(|out| (out.is_revert(), out.bytes))
-    .expect("dispatch must not fatally error")
-}
-
-/// Creates a policy and returns its decoded id.
-fn create(
-    storage: &mut HashMapStorageProvider,
-    caller: Address,
-    admin: Address,
-    policy_type: PolicyType,
-) -> u64 {
-    let (rev, bytes) = call_policy(
-        storage,
-        caller,
-        IPolicyRegistry::createPolicyCall { admin, policyType: policy_type }.abi_encode(),
-    );
-    assert!(!rev, "createPolicy reverted");
-    IPolicyRegistry::createPolicyCall::abi_decode_returns(&bytes).unwrap()
-}
-
-/// Reads `isAuthorized(policy_id, account)`.
-fn is_authorized(storage: &mut HashMapStorageProvider, policy_id: u64, account: Address) -> bool {
-    let (rev, bytes) = call_policy(
-        storage,
-        OUTSIDER,
-        IPolicyRegistry::isAuthorizedCall { policyId: policy_id, account }.abi_encode(),
-    );
-    assert!(!rev);
-    IPolicyRegistry::isAuthorizedCall::abi_decode_returns(&bytes).unwrap()
-}
-
-/// Deterministic keccak hash of the per-case snapshot, scoped to the registry address: its emitted
-/// events (topics + data) followed by its sorted `(slot, value)` storage entries. Scoping excludes
-/// activation-registry scaffolding, so the pin captures only the registry's own effect.
-fn hash_state(storage: HashMapStorageProvider) -> B256 {
-    let mut buf = Vec::new();
-    let events: Vec<LogData> = storage.get_events(registry()).clone();
-    for log in &events {
-        for topic in log.topics() {
-            buf.extend_from_slice(topic.as_slice());
-        }
-        buf.extend_from_slice(&log.data);
-    }
-    let mut triples: Vec<(Address, U256, U256)> =
-        storage.into_storage().filter(|(a, _, _)| *a == registry()).collect();
-    triples.sort();
-    for (_addr, slot, value) in triples {
-        buf.extend_from_slice(&slot.to_be_bytes::<32>());
-        buf.extend_from_slice(&value.to_be_bytes::<32>());
-    }
-    keccak256(&buf)
-}
-
-/// Asserts the storage hash, or prints it under `BLESS_GOLDEN` for (re)pinning.
-#[track_caller]
-fn assert_root(label: &str, storage: HashMapStorageProvider, expected: B256) {
-    bless_or_assert_root(label, hash_state(storage), expected);
-}
 
 // ============================================================================
 // Version resolver
@@ -161,12 +79,12 @@ fn resolver_maps_forks_to_versions() {
 
 #[test]
 fn golden_is_authorized_builtins_and_malformed() {
-    let mut s = fresh();
+    let mut s = SUITE.fresh();
     // ALWAYS_ALLOW (0) authorizes everyone; ALWAYS_BLOCK rejects everyone.
-    assert!(is_authorized(&mut s, PolicyRegistryStorage::ALWAYS_ALLOW_ID, ALICE));
-    assert!(!is_authorized(&mut s, PolicyRegistryStorage::ALWAYS_BLOCK_ID, ALICE));
+    assert!(SUITE.is_authorized(&mut s, PolicyRegistryStorage::ALWAYS_ALLOW_ID, ALICE));
+    assert!(!SUITE.is_authorized(&mut s, PolicyRegistryStorage::ALWAYS_BLOCK_ID, ALICE));
     // Malformed id (type byte > 1) is unauthorized, never reverts.
-    assert!(!is_authorized(&mut s, 2u64 << 56, ALICE));
+    assert!(!SUITE.is_authorized(&mut s, 2u64 << 56, ALICE));
 }
 
 // ============================================================================
@@ -178,7 +96,7 @@ fn golden_create_composite_selector_unknown_in_v1() {
     // Composite policies are a V2 feature. The ABI is shared, but V1 predates these selectors,
     // so it must keep reverting with UnknownFunctionSelector (raw 4-byte selector) — the old
     // behavior — rather than routing them.
-    let mut storage = fresh();
+    let mut storage = SUITE.fresh();
     let calldata = IPolicyRegistry::createCompositePolicyCall {
         admin: ADMIN,
         policyType: PolicyType::UNION,
@@ -186,7 +104,7 @@ fn golden_create_composite_selector_unknown_in_v1() {
     }
     .abi_encode();
 
-    let (reverted, revert_data) = call_policy(&mut storage, ADMIN, calldata);
+    let (reverted, revert_data) = SUITE.call_policy(&mut storage, ADMIN, calldata);
 
     assert!(reverted, "createCompositePolicy is a V2 selector and must revert on V1");
     assert_eq!(
@@ -198,14 +116,14 @@ fn golden_create_composite_selector_unknown_in_v1() {
 
 #[test]
 fn golden_update_composite_selector_unknown_in_v1() {
-    let mut storage = fresh();
+    let mut storage = SUITE.fresh();
     let calldata = IPolicyRegistry::updateCompositeCall {
         policyId: BLOCKLIST_ID,
         childPolicyIds: vec![BLOCKLIST_ID, ALLOWLIST_ID],
     }
     .abi_encode();
 
-    let (reverted, revert_data) = call_policy(&mut storage, ADMIN, calldata);
+    let (reverted, revert_data) = SUITE.call_policy(&mut storage, ADMIN, calldata);
 
     assert!(reverted, "updateComposite is a V2 selector and must revert on V1");
     assert_eq!(
@@ -219,11 +137,11 @@ fn golden_update_composite_selector_unknown_in_v1() {
 fn golden_composite_child_ids_selector_unknown_in_v1() {
     // Views bypass the activation gate but NOT the wire gate: the selector is absent from the
     // frozen V1 surface, so Beryl must reject it as unknown rather than answering the read.
-    let mut storage = fresh();
+    let mut storage = SUITE.fresh();
     let calldata =
         IPolicyRegistry::compositePolicyChildIdsCall { policyId: BLOCKLIST_ID }.abi_encode();
 
-    let (reverted, revert_data) = call_policy(&mut storage, ADMIN, calldata);
+    let (reverted, revert_data) = SUITE.call_policy(&mut storage, ADMIN, calldata);
 
     assert!(reverted, "compositePolicyChildIds is a V2 selector and must revert on V1");
     assert_eq!(
@@ -235,10 +153,10 @@ fn golden_composite_child_ids_selector_unknown_in_v1() {
 
 #[test]
 fn golden_inverted_policy_id_selector_unknown_in_v1() {
-    let mut storage = fresh();
+    let mut storage = SUITE.fresh();
     let calldata = IPolicyRegistry::invertedPolicyIdCall { policyId: ALLOWLIST_ID }.abi_encode();
 
-    let (reverted, revert_data) = call_policy(&mut storage, ADMIN, calldata);
+    let (reverted, revert_data) = SUITE.call_policy(&mut storage, ADMIN, calldata);
 
     assert!(reverted, "invertedPolicyId is a V3 selector and must revert on V1");
     assert_eq!(
@@ -253,10 +171,10 @@ fn golden_min_max_composite_child_policies_selector_unknown_in_v1() {
     // MIN_COMPOSITE_CHILD_POLICIES/MAX_COMPOSITE_CHILD_POLICIES are V2-only getters — composite
     // policies do not exist at Beryl, so their selectors must stay unknown, same as the other
     // composite selectors above.
-    let mut storage = fresh();
+    let mut storage = SUITE.fresh();
     let min_calldata = IPolicyRegistry::MIN_COMPOSITE_CHILD_POLICIESCall {}.abi_encode();
 
-    let (min_reverted, min_revert_data) = call_policy(&mut storage, ADMIN, min_calldata);
+    let (min_reverted, min_revert_data) = SUITE.call_policy(&mut storage, ADMIN, min_calldata);
 
     assert!(min_reverted, "MIN_COMPOSITE_CHILD_POLICIES is a V2 selector and must revert on V1");
     assert_eq!(
@@ -267,7 +185,7 @@ fn golden_min_max_composite_child_policies_selector_unknown_in_v1() {
 
     let max_calldata = IPolicyRegistry::MAX_COMPOSITE_CHILD_POLICIESCall {}.abi_encode();
 
-    let (max_reverted, max_revert_data) = call_policy(&mut storage, ADMIN, max_calldata);
+    let (max_reverted, max_revert_data) = SUITE.call_policy(&mut storage, ADMIN, max_calldata);
 
     assert!(max_reverted, "MAX_COMPOSITE_CHILD_POLICIES is a V2 selector and must revert on V1");
     assert_eq!(
@@ -301,8 +219,8 @@ fn golden_create_policy_composite_type_is_abi_decode_failure_in_v1() {
         let calldata = IPolicyRegistry::createPolicyCall { admin: ADMIN, policyType: policy_type }
             .abi_encode();
 
-        let mut s = fresh();
-        let (rev, bytes) = call_policy(&mut s, ADMIN, calldata.clone());
+        let mut s = SUITE.fresh();
+        let (rev, bytes) = SUITE.call_policy(&mut s, ADMIN, calldata.clone());
 
         assert!(rev);
         assert_eq!(
@@ -329,8 +247,8 @@ fn golden_create_policy_with_accounts_composite_type_is_abi_decode_failure_in_v1
         }
         .abi_encode();
 
-        let mut s = fresh();
-        let (rev, bytes) = call_policy(&mut s, ADMIN, calldata.clone());
+        let mut s = SUITE.fresh();
+        let (rev, bytes) = SUITE.call_policy(&mut s, ADMIN, calldata.clone());
 
         assert!(rev);
         assert_eq!(
@@ -369,18 +287,18 @@ fn golden_create_policy_with_accounts_composite_type_is_abi_decode_failure_in_v1
 
 #[test]
 fn golden_update_allowlist() {
-    let mut s = fresh();
-    let id = create(&mut s, ADMIN, ADMIN, PolicyType::ALLOWLIST);
+    let mut s = SUITE.fresh();
+    let id = SUITE.create(&mut s, ADMIN, ADMIN, PolicyType::ALLOWLIST);
     // Add ALICE.
-    let (rev, _) = call_policy(
+    let (rev, _) = SUITE.call_policy(
         &mut s,
         ADMIN,
         IPolicyRegistry::updateAllowlistCall { policyId: id, allowed: true, accounts: vec![ALICE] }
             .abi_encode(),
     );
     assert!(!rev);
-    assert!(is_authorized(&mut s, id, ALICE));
-    assert!(!is_authorized(&mut s, id, BOB));
+    assert!(SUITE.is_authorized(&mut s, id, ALICE));
+    assert!(!SUITE.is_authorized(&mut s, id, BOB));
     assert_eq!(
         s.get_events(registry()).last().unwrap().topics()[0],
         IPolicyRegistry::AllowlistUpdated::SIGNATURE_HASH
@@ -390,18 +308,18 @@ fn golden_update_allowlist() {
 
 #[test]
 fn golden_update_allowlist_remove() {
-    let mut s = fresh();
-    let id = create(&mut s, ADMIN, ADMIN, PolicyType::ALLOWLIST);
+    let mut s = SUITE.fresh();
+    let id = SUITE.create(&mut s, ADMIN, ADMIN, PolicyType::ALLOWLIST);
     // Add then remove ALICE (exercises the membership-delete path).
-    let (rev, _) = call_policy(
+    let (rev, _) = SUITE.call_policy(
         &mut s,
         ADMIN,
         IPolicyRegistry::updateAllowlistCall { policyId: id, allowed: true, accounts: vec![ALICE] }
             .abi_encode(),
     );
     assert!(!rev, "setup: add ALICE to allowlist must succeed");
-    assert!(is_authorized(&mut s, id, ALICE));
-    let (rev, _) = call_policy(
+    assert!(SUITE.is_authorized(&mut s, id, ALICE));
+    let (rev, _) = SUITE.call_policy(
         &mut s,
         ADMIN,
         IPolicyRegistry::updateAllowlistCall {
@@ -412,15 +330,15 @@ fn golden_update_allowlist_remove() {
         .abi_encode(),
     );
     assert!(!rev);
-    assert!(!is_authorized(&mut s, id, ALICE));
+    assert!(!SUITE.is_authorized(&mut s, id, ALICE));
     assert_root("update_allowlist_remove", s, ROOT_UPDATE_ALLOWLIST_REMOVE);
 }
 
 #[test]
 fn golden_update_blocklist() {
-    let mut s = fresh();
-    let id = create(&mut s, ADMIN, ADMIN, PolicyType::BLOCKLIST);
-    let (rev, _) = call_policy(
+    let mut s = SUITE.fresh();
+    let id = SUITE.create(&mut s, ADMIN, ADMIN, PolicyType::BLOCKLIST);
+    let (rev, _) = SUITE.call_policy(
         &mut s,
         ADMIN,
         IPolicyRegistry::updateBlocklistCall { policyId: id, blocked: true, accounts: vec![ALICE] }
@@ -428,8 +346,8 @@ fn golden_update_blocklist() {
     );
     assert!(!rev);
     // Blocked account rejected; others still authorized (empty-blocklist default).
-    assert!(!is_authorized(&mut s, id, ALICE));
-    assert!(is_authorized(&mut s, id, BOB));
+    assert!(!SUITE.is_authorized(&mut s, id, ALICE));
+    assert!(SUITE.is_authorized(&mut s, id, BOB));
     assert_eq!(
         s.get_events(registry()).last().unwrap().topics()[0],
         IPolicyRegistry::BlocklistUpdated::SIGNATURE_HASH
@@ -439,9 +357,9 @@ fn golden_update_blocklist() {
 
 #[test]
 fn golden_update_allowlist_reverts_incompatible_type() {
-    let mut s = fresh();
-    let id = create(&mut s, ADMIN, ADMIN, PolicyType::BLOCKLIST);
-    let (rev, bytes) = call_policy(
+    let mut s = SUITE.fresh();
+    let id = SUITE.create(&mut s, ADMIN, ADMIN, PolicyType::BLOCKLIST);
+    let (rev, bytes) = SUITE.call_policy(
         &mut s,
         ADMIN,
         IPolicyRegistry::updateAllowlistCall { policyId: id, allowed: true, accounts: vec![ALICE] }
@@ -453,9 +371,9 @@ fn golden_update_allowlist_reverts_incompatible_type() {
 
 #[test]
 fn golden_update_blocklist_reverts_incompatible_type() {
-    let mut s = fresh();
-    let id = create(&mut s, ADMIN, ADMIN, PolicyType::ALLOWLIST);
-    let (rev, bytes) = call_policy(
+    let mut s = SUITE.fresh();
+    let id = SUITE.create(&mut s, ADMIN, ADMIN, PolicyType::ALLOWLIST);
+    let (rev, bytes) = SUITE.call_policy(
         &mut s,
         ADMIN,
         IPolicyRegistry::updateBlocklistCall { policyId: id, blocked: true, accounts: vec![ALICE] }
@@ -467,9 +385,9 @@ fn golden_update_blocklist_reverts_incompatible_type() {
 
 #[test]
 fn golden_update_allowlist_reverts_unauthorized() {
-    let mut s = fresh();
-    let id = create(&mut s, ADMIN, ADMIN, PolicyType::ALLOWLIST);
-    let (rev, bytes) = call_policy(
+    let mut s = SUITE.fresh();
+    let id = SUITE.create(&mut s, ADMIN, ADMIN, PolicyType::ALLOWLIST);
+    let (rev, bytes) = SUITE.call_policy(
         &mut s,
         OUTSIDER,
         IPolicyRegistry::updateAllowlistCall { policyId: id, allowed: true, accounts: vec![ALICE] }
@@ -481,10 +399,10 @@ fn golden_update_allowlist_reverts_unauthorized() {
 
 #[test]
 fn golden_update_allowlist_reverts_policy_not_found() {
-    let mut s = fresh();
+    let mut s = SUITE.fresh();
     // A well-formed ALLOWLIST id that was never created.
     let ghost = (1u64 << 56) | 42;
-    let (rev, bytes) = call_policy(
+    let (rev, bytes) = SUITE.call_policy(
         &mut s,
         ADMIN,
         IPolicyRegistry::updateAllowlistCall {
@@ -500,9 +418,9 @@ fn golden_update_allowlist_reverts_policy_not_found() {
 
 #[test]
 fn golden_update_blocklist_reverts_batch_too_large() {
-    let mut s = fresh();
-    let id = create(&mut s, ADMIN, ADMIN, PolicyType::BLOCKLIST);
-    let (rev, bytes) = call_policy(
+    let mut s = SUITE.fresh();
+    let id = SUITE.create(&mut s, ADMIN, ADMIN, PolicyType::BLOCKLIST);
+    let (rev, bytes) = SUITE.call_policy(
         &mut s,
         ADMIN,
         IPolicyRegistry::updateBlocklistCall {
@@ -527,16 +445,16 @@ fn golden_update_blocklist_reverts_batch_too_large() {
 
 #[test]
 fn golden_stage_and_finalize_update_admin() {
-    let mut s = fresh();
-    let id = create(&mut s, ADMIN, ADMIN, PolicyType::ALLOWLIST);
+    let mut s = SUITE.fresh();
+    let id = SUITE.create(&mut s, ADMIN, ADMIN, PolicyType::ALLOWLIST);
     // Stage ADMIN2 as pending.
-    let (rev, _) = call_policy(
+    let (rev, _) = SUITE.call_policy(
         &mut s,
         ADMIN,
         IPolicyRegistry::stageUpdateAdminCall { policyId: id, newAdmin: ADMIN2 }.abi_encode(),
     );
     assert!(!rev);
-    let (_, pending) = call_policy(
+    let (_, pending) = SUITE.call_policy(
         &mut s,
         OUTSIDER,
         IPolicyRegistry::pendingPolicyAdminCall { policyId: id }.abi_encode(),
@@ -550,13 +468,13 @@ fn golden_stage_and_finalize_update_admin() {
         IPolicyRegistry::PolicyAdminStaged::SIGNATURE_HASH
     );
     // Finalize by the pending admin.
-    let (rev, _) = call_policy(
+    let (rev, _) = SUITE.call_policy(
         &mut s,
         ADMIN2,
         IPolicyRegistry::finalizeUpdateAdminCall { policyId: id }.abi_encode(),
     );
     assert!(!rev);
-    let (_, admin) = call_policy(
+    let (_, admin) = SUITE.call_policy(
         &mut s,
         OUTSIDER,
         IPolicyRegistry::policyAdminCall { policyId: id }.abi_encode(),
@@ -571,9 +489,9 @@ fn golden_stage_and_finalize_update_admin() {
 
 #[test]
 fn golden_stage_update_admin_reverts_unauthorized() {
-    let mut s = fresh();
-    let id = create(&mut s, ADMIN, ADMIN, PolicyType::ALLOWLIST);
-    let (rev, bytes) = call_policy(
+    let mut s = SUITE.fresh();
+    let id = SUITE.create(&mut s, ADMIN, ADMIN, PolicyType::ALLOWLIST);
+    let (rev, bytes) = SUITE.call_policy(
         &mut s,
         OUTSIDER,
         IPolicyRegistry::stageUpdateAdminCall { policyId: id, newAdmin: ADMIN2 }.abi_encode(),
@@ -584,9 +502,9 @@ fn golden_stage_update_admin_reverts_unauthorized() {
 
 #[test]
 fn golden_finalize_reverts_no_pending() {
-    let mut s = fresh();
-    let id = create(&mut s, ADMIN, ADMIN, PolicyType::ALLOWLIST);
-    let (rev, bytes) = call_policy(
+    let mut s = SUITE.fresh();
+    let id = SUITE.create(&mut s, ADMIN, ADMIN, PolicyType::ALLOWLIST);
+    let (rev, bytes) = SUITE.call_policy(
         &mut s,
         ADMIN,
         IPolicyRegistry::finalizeUpdateAdminCall { policyId: id }.abi_encode(),
@@ -597,16 +515,16 @@ fn golden_finalize_reverts_no_pending() {
 
 #[test]
 fn golden_finalize_reverts_unauthorized() {
-    let mut s = fresh();
-    let id = create(&mut s, ADMIN, ADMIN, PolicyType::ALLOWLIST);
-    let (rev, _) = call_policy(
+    let mut s = SUITE.fresh();
+    let id = SUITE.create(&mut s, ADMIN, ADMIN, PolicyType::ALLOWLIST);
+    let (rev, _) = SUITE.call_policy(
         &mut s,
         ADMIN,
         IPolicyRegistry::stageUpdateAdminCall { policyId: id, newAdmin: ADMIN2 }.abi_encode(),
     );
     assert!(!rev, "setup: staging pending admin must succeed");
     // A caller who is neither admin nor the pending admin.
-    let (rev, bytes) = call_policy(
+    let (rev, bytes) = SUITE.call_policy(
         &mut s,
         OUTSIDER,
         IPolicyRegistry::finalizeUpdateAdminCall { policyId: id }.abi_encode(),
@@ -617,15 +535,15 @@ fn golden_finalize_reverts_unauthorized() {
 
 #[test]
 fn golden_renounce_admin() {
-    let mut s = fresh();
-    let id = create(&mut s, ADMIN, ADMIN, PolicyType::ALLOWLIST);
-    let (rev, _) = call_policy(
+    let mut s = SUITE.fresh();
+    let id = SUITE.create(&mut s, ADMIN, ADMIN, PolicyType::ALLOWLIST);
+    let (rev, _) = SUITE.call_policy(
         &mut s,
         ADMIN,
         IPolicyRegistry::renounceAdminCall { policyId: id }.abi_encode(),
     );
     assert!(!rev);
-    let (_, admin) = call_policy(
+    let (_, admin) = SUITE.call_policy(
         &mut s,
         OUTSIDER,
         IPolicyRegistry::policyAdminCall { policyId: id }.abi_encode(),
@@ -643,9 +561,9 @@ fn golden_renounce_admin() {
 
 #[test]
 fn golden_renounce_admin_reverts_unauthorized() {
-    let mut s = fresh();
-    let id = create(&mut s, ADMIN, ADMIN, PolicyType::ALLOWLIST);
-    let (rev, bytes) = call_policy(
+    let mut s = SUITE.fresh();
+    let id = SUITE.create(&mut s, ADMIN, ADMIN, PolicyType::ALLOWLIST);
+    let (rev, bytes) = SUITE.call_policy(
         &mut s,
         OUTSIDER,
         IPolicyRegistry::renounceAdminCall { policyId: id }.abi_encode(),
@@ -660,7 +578,7 @@ fn golden_renounce_admin_reverts_unauthorized() {
 
 #[test]
 fn golden_reverts_nonzero_value() {
-    let mut s = fresh();
+    let mut s = SUITE.fresh();
     let calldata = IPolicyRegistry::isAuthorizedCall { policyId: 0, account: ALICE }.abi_encode();
     s.set_caller(ALICE);
     s.set_call_value(U256::ONE);
@@ -680,7 +598,7 @@ fn golden_write_reverts_when_not_activated() {
         CHAIN_ID,
         UpgradeGatedStorageFeatures::from_upgrade(BaseUpgrade::Beryl),
     );
-    let (rev, _) = call_policy(
+    let (rev, _) = SUITE.call_policy(
         &mut s,
         ADMIN,
         IPolicyRegistry::createPolicyCall { admin: ADMIN, policyType: PolicyType::ALLOWLIST }
@@ -688,7 +606,7 @@ fn golden_write_reverts_when_not_activated() {
     );
     assert!(rev);
     // Reads bypass the activation gate.
-    let (rev, bytes) = call_policy(
+    let (rev, bytes) = SUITE.call_policy(
         &mut s,
         OUTSIDER,
         IPolicyRegistry::isAuthorizedCall { policyId: 0, account: ALICE }.abi_encode(),
@@ -707,7 +625,7 @@ fn gas(
     caller: Address,
     calldata: Vec<u8>,
 ) -> (u64, u64, u64) {
-    let mut s = fresh();
+    let mut s = SUITE.fresh();
     setup(&mut s);
     s.set_caller(caller);
     s.reset_counters();
@@ -738,7 +656,7 @@ fn golden_gas_footprints() {
             "update_allowlist",
             gas(
                 |s| {
-                    create(s, ADMIN, ADMIN, PolicyType::ALLOWLIST);
+                    SUITE.create(s, ADMIN, ADMIN, PolicyType::ALLOWLIST);
                 },
                 ADMIN,
                 IPolicyRegistry::updateAllowlistCall {
@@ -753,7 +671,7 @@ fn golden_gas_footprints() {
             "is_authorized",
             gas(
                 |s| {
-                    create(s, ADMIN, ADMIN, PolicyType::ALLOWLIST);
+                    SUITE.create(s, ADMIN, ADMIN, PolicyType::ALLOWLIST);
                 },
                 OUTSIDER,
                 IPolicyRegistry::isAuthorizedCall { policyId: allow_id, account: ALICE }

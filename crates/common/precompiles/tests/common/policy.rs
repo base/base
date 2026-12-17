@@ -1,5 +1,21 @@
-//! Policy registry cases run through the production dispatch path for the chosen upgrade.
-use alloy_primitives::{Address, B256, Bytes, LogData, U256, b256, keccak256};
+//! Policy registry golden cases shared by the V1, V2, and V3 Policy golden binaries.
+//!
+//! Every case drives the real `PolicyRegistryStorage::dispatch` entry for the suite's upgrade over
+//! a `HashMapStorageProvider` configured with that upgrade's production storage features. Each
+//! case asserts:
+//!   1. exact returned ABI bytes (or the typed revert),
+//!   2. resulting registry state,
+//!   3. emitted events, and
+//!   4. where pinned, a keccak storage hash of the registry's events and sorted storage, scoped to
+//!      the registry address so it is independent of activation-registry scaffolding.
+//!
+//! Write ops require the `PolicyRegistry` activation feature, which `Suite::fresh` activates. Read
+//! ops bypass activation. Custom policy IDs encode `(type << 56) | counter`, with the shared
+//! counter starting at 2 because the built-ins `ALWAYS_ALLOW` and `ALWAYS_BLOCK` take 0 and 1.
+//!
+//! Each binary pins its own `Roots` and registers these cases with `policy_golden_tests!`, so it
+//! keeps its original top-level test names.
+use alloy_primitives::{Address, B256, Bytes, LogData, U256, keccak256};
 use alloy_sol_types::{SolCall, SolError, SolEvent};
 use base_common_genesis::BaseUpgrade;
 use base_common_precompiles::{
@@ -15,21 +31,44 @@ pub struct Suite {
     pub roots: Roots,
 }
 
-const ADMIN2: Address = Address::repeat_byte(0xA2);
 pub const OUTSIDER: Address = Address::repeat_byte(0x0F);
+/// First custom BLOCKLIST id in a fresh registry: `(0 << 56) | 2`.
 pub const BLOCKLIST_ID: u64 = 2;
+/// First custom ALLOWLIST id in a fresh registry: `(1 << 56) | 2`.
 pub const ALLOWLIST_ID: u64 = (1u64 << 56) | 2;
 
+/// Storage hashes each binary pins for its own fork.
 pub struct Roots {
     pub create_allowlist: B256,
     pub create_blocklist: B256,
     pub create_with_accounts: B256,
     pub create_with_accounts_blocklist: B256,
-    pub renounce_admin: B256,
-    pub stage_finalize_admin: B256,
-    pub update_allowlist: B256,
-    pub update_allowlist_remove: B256,
-    pub update_blocklist: B256,
+}
+
+/// Registers shared Policy cases as top-level tests named after their `Suite` methods.
+#[macro_export]
+macro_rules! policy_golden_tests {
+    (shared, $suite:expr) => {
+        $crate::policy_golden_tests!($suite;
+            dispatch_reverts_before_beryl,
+            golden_is_authorized_empty_policies,
+            golden_reads_for_nonexistent_and_builtins,
+            golden_create_blocklist,
+            golden_create_allowlist,
+            golden_create_reverts_zero_admin,
+            golden_create_with_accounts,
+            golden_create_with_accounts_reverts_batch_too_large,
+            golden_create_with_accounts_blocklist,
+        );
+    };
+    ($suite:expr; $($case:ident),+ $(,)?) => {
+        $(
+            #[test]
+            fn $case() {
+                $suite.$case();
+            }
+        )+
+    };
 }
 
 /// The policy registry precompile's singleton address.
@@ -362,19 +401,3 @@ impl Suite {
         assert_root("create_with_accounts_blocklist", s, self.roots.create_with_accounts_blocklist);
     }
 }
-
-pub const V1_ROOTS: Roots = Roots {
-    create_allowlist: b256!("d3897ed8f0dd86ed6a036e2c1386e43d3a54adfc3cf79a05bdd69fbabcdf402f"),
-    create_blocklist: b256!("5ff0dab60b6daec34cbc6135f09097ddbbe31c6f662d4cdd9c6c4c7b5a589556"),
-    create_with_accounts: b256!("5d5964977121364f0c16ef145e1edcafe296cfed6e5a932506cb10a35fa969c1"),
-    create_with_accounts_blocklist: b256!(
-        "a7935cb41217a504a2ca9bd9517aebaaef9d54fe58f685bd569a590749f3d569"
-    ),
-    renounce_admin: b256!("5d31ed7e17637df947521d71d43d5d9b93e75b070e6ffeee6e442ac9a2ce0e5b"),
-    stage_finalize_admin: b256!("8af193788c98e688ce3bb069b241f1fea51bd8dc6d9aa95995bcd956071a111d"),
-    update_allowlist: b256!("ae7e56989c3a1dab0b1de0b272dad0381a62414917d9fd82541f35764087748e"),
-    update_allowlist_remove: b256!(
-        "26874cf1f9e3b7a06e33cc25b500e0fe8fc03c084bb2d6eee390e6adb5cb879d"
-    ),
-    update_blocklist: b256!("a7935cb41217a504a2ca9bd9517aebaaef9d54fe58f685bd569a590749f3d569"),
-};
