@@ -35,6 +35,28 @@ checks sender, payer, type and all statuses, then checks the hash at the
 reported block index. This verifies inclusion, not finality. After a timeout
 look up the printed hash before resubmitting.
 
+## Ethereum acceptance fixtures
+
+Run all 79 EIP-8141 `transaction_tests` from the public [Hegotá devnet v0.1.0 release](https://github.com/ethereum/execution-specs/releases/tag/tests-hegota-devnet%40v0.1.0):
+
+```sh
+etc/scripts/devnet/frames/acceptance.sh
+```
+
+The first run downloads the 1.86 GB release to `${XDG_CACHE_HOME:-$HOME/.cache}/base/`.
+Set `EEST_ARCHIVE` to an existing archive to avoid downloading it. The script checks
+the release SHA-256 before extracting just the frame tests. It requires Bash, curl,
+shasum, tar and the workspace Rust toolchain. No devnet or funded account is needed.
+
+These cases check canonical Base decoding and the pool's structural validation,
+including proof ordering, expiry, batching and gas caps. For valid cases the runner
+checks sender, transaction hash, intrinsic gas and byte-for-byte re-encoding.
+Of 23 structurally valid cases, 20 must convert to pooled transactions and the
+three blob-bearing hash vectors must not, because Base doesn't support blobs.
+For the 56 invalid cases the runner checks rejection, not the exact exception class.
+This does not execute contracts or verify proofs. Use `frames.py --send` above for
+live pool admission and block inclusion.
+
 ## References
 
 - `crates/common/consensus/tests/fixtures/eip8141.json` is unchanged from [ethereum/execution-specs,
