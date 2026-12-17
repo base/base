@@ -467,9 +467,6 @@ impl<EngineClient_: EngineClient> Engine<EngineClient_> {
     where
         CheckpointReader: ForkchoiceCheckpointReader + ?Sized,
     {
-        // Clear any outstanding tasks to prepare for the reset.
-        self.clear();
-
         let mut start = find_starting_forkchoice_with_checkpoint_reader(
             &config,
             client.as_ref(),
@@ -509,6 +506,10 @@ impl<EngineClient_: EngineClient> Engine<EngineClient_> {
                 }
             }
         }
+
+        // Drop tasks queued against the old forkchoice only once the reset has taken effect. A
+        // failed reset leaves them queued, because its caller may retry or carry on without one.
+        self.clear();
 
         // Broadcast the updated state so watch-channel subscribers (e.g. sync-status RPC)
         // see the new forkchoice immediately, without waiting for a task to pass through drain().
@@ -775,6 +776,27 @@ mod tests {
         engine.clear();
 
         assert_eq!(*queue_rx.borrow(), 0);
+    }
+
+    #[tokio::test]
+    async fn failed_reset_keeps_queued_tasks() {
+        let (state_tx, _) = watch::channel(EngineState::default());
+        let (queue_tx, queue_rx) = watch::channel(0usize);
+        // No latest block, so the starting forkchoice read fails with `BlockNotFound`.
+        let client = Arc::new(test_engine_client_builder().build());
+        let cfg = Arc::new(RollupConfig::default());
+        let mut engine = Engine::new(EngineState::default(), state_tx, queue_tx);
+        engine.enqueue(EngineTask::Seal(Box::new(SealTask::new(
+            Arc::clone(&client),
+            Arc::clone(&cfg),
+            PayloadId::new([1; 8]),
+            TestAttributesBuilder::new().build(),
+            InsertPayloadSafety::Unsafe,
+            None,
+        ))));
+
+        assert!(engine.reset(client, cfg).await.unwrap_err().is_transient());
+        assert_eq!(*queue_rx.borrow(), 1);
     }
 
     fn valid_fcu_with_payload(payload_id: PayloadId) -> ForkchoiceUpdated {
