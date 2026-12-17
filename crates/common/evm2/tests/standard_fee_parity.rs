@@ -18,11 +18,11 @@ use base_common_consensus::Predeploys;
 use base_common_evm::{
     BaseSpecId as RevmBaseSpecId, BaseTransaction, Builder, DefaultBase, L1BlockInfo,
 };
-use base_common_evm2::{BaseEvmTypes, BaseSpecId, BaseTxEnvelope};
+use base_common_evm2::{BaseEvmTypes, BaseSpecId, BaseTxEnvelope, BaseTxHandlerHooks};
 use base_common_genesis::BaseUpgrade;
 use base_common_l1_fees::L1FeeParams;
 use evm2::{
-    Evm, EvmFeatures, ExecutionConfig, Precompiles, Version, env::BlockEnv, ethereum::TxEnvelope,
+    Evm, ExecutionConfig, Precompiles, Version, env::BlockEnv, ethereum::TxEnvelope,
     evm::InMemoryDB, registry::HandlerError,
 };
 use revm::{
@@ -251,8 +251,7 @@ fn balance_check_disabled_matches_revm() {
         let evm2 = {
             let spec = BaseSpecId::new(BaseUpgrade::Isthmus);
             let mut version = Version::new(spec.into());
-            version.features.remove(EvmFeatures::BALANCE_CHECK);
-            version.features.remove(EvmFeatures::BALANCE_TOP_UP);
+            BaseTxHandlerHooks::disable_balance_check(&mut version);
             let mut db = InMemoryDB::default();
             db.insert_account_info(&SENDER, evm2::AccountInfo { balance, ..Default::default() });
             let block = BlockEnv::<BaseEvmTypes> {
@@ -281,7 +280,6 @@ fn balance_check_disabled_matches_revm() {
             let envelope = BaseTxEnvelope::standard(tx, enveloped());
             let status = evm
                 .transact(&Recovered::new_unchecked(envelope, SENDER))
-                .ok()
                 .map(|executed| executed.commit().status);
             status.map(|status| {
                 let [sender, target] = [SENDER, TARGET].map(|address| {
@@ -335,6 +333,16 @@ fn balance_check_disabled_matches_revm() {
                 (result.is_success(), sender, target)
             })
         };
-        assert_eq!(evm2, revm, "balance {balance}");
+        // A caller short of the fees is rejected; one that covers them executes like revm.
+        if balance < fees {
+            assert_eq!(
+                evm2,
+                Err(HandlerError::InsufficientFunds { fee: fees, balance }),
+                "balance {balance}"
+            );
+            assert_eq!(revm, None, "balance {balance}");
+        } else {
+            assert_eq!(evm2.ok(), revm, "balance {balance}");
+        }
     }
 }
