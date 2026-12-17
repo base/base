@@ -4,7 +4,7 @@ mod abi;
 pub use abi::{IPolicyRegistry, IPolicyRegistryV1, IPolicyRegistryV2, IPolicyRegistryV3};
 
 mod accounting;
-pub use accounting::PolicyAccounting;
+pub use accounting::{ChildPolicyIds, PolicyAccounting};
 
 mod dispatch;
 

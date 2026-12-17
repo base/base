@@ -2,7 +2,7 @@
 use alloc::string::String;
 
 use alloy_primitives::{Address, B256, LogData, U256};
-use base_precompile_storage::Result;
+use base_precompile_storage::{BasePrecompileError, Result};
 
 /// Maximum total supply for a B-20 token.
 pub const B20_MAX_SUPPLY_CAP: U256 = U256::from_limbs([u64::MAX, u64::MAX, 0, 0]);
@@ -54,6 +54,26 @@ pub trait TokenAccounting {
     fn balance_of(&self, account: Address) -> Result<U256>;
     /// Overwrites the token balance of `account`.
     fn set_balance(&mut self, account: Address, balance: U256) -> Result<()>;
+    /// Debits `from` and credits `to` by `amount`, reverting `InsufficientBalance` if `from`'s
+    /// balance is below `amount`. EVM-backed adapters override this to reuse each derived balance
+    /// slot across its read and write.
+    fn move_balance(&mut self, from: Address, to: Address, amount: U256) -> Result<()> {
+        let from_balance = self.balance_of(from)?;
+        if from_balance < amount {
+            return Err(BasePrecompileError::revert(crate::IB20::InsufficientBalance {
+                sender: from,
+                balance: from_balance,
+                needed: amount,
+            }));
+        }
+        let new_from_balance =
+            from_balance.checked_sub(amount).ok_or_else(BasePrecompileError::under_overflow)?;
+        self.set_balance(from, new_from_balance)?;
+        let to_balance = self.balance_of(to)?;
+        let new_to_balance =
+            to_balance.checked_add(amount).ok_or_else(BasePrecompileError::under_overflow)?;
+        self.set_balance(to, new_to_balance)
+    }
 
     // --- Allowances ---
 

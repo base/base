@@ -93,9 +93,9 @@ mod policy;
 #[cfg(feature = "revm")]
 pub use policy::PolicyRegistryPrecompile;
 pub use policy::{
-    IPolicyRegistry, IPolicyRegistryV1, IPolicyRegistryV2, IPolicyRegistryV3, PackedPolicy,
-    PolicyAbi, PolicyAccounting, PolicyRegistryLogic, PolicyRegistryStorage, PolicyRegistryV1,
-    PolicyRegistryV2, PolicyRegistryV3, PolicyVersion, PolicyVersions,
+    ChildPolicyIds, IPolicyRegistry, IPolicyRegistryV1, IPolicyRegistryV2, IPolicyRegistryV3,
+    PackedPolicy, PolicyAbi, PolicyAccounting, PolicyRegistryLogic, PolicyRegistryStorage,
+    PolicyRegistryV1, PolicyRegistryV2, PolicyRegistryV3, PolicyVersion, PolicyVersions,
 };
 
 mod tx_context;

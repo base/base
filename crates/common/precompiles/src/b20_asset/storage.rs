@@ -320,9 +320,9 @@ mod tests {
         let metadata_value = String::from("fund");
 
         StorageCtx::enter(&mut storage, |ctx| {
-            let mut token = B20AssetStorage::from_address(TOKEN, ctx);
-            token.asset.used_announcement_ids.at_mut(&announcement_id).write(true).unwrap();
-            token.asset.extra_metadata.at_mut(&metadata_key).write(metadata_value.clone()).unwrap();
+            let token = B20AssetStorage::from_address(TOKEN, ctx);
+            token.asset.used_announcement_ids.at(&announcement_id).write(true).unwrap();
+            token.asset.extra_metadata.at(&metadata_key).write(metadata_value.clone()).unwrap();
 
             let announcement_slot = ASSET_ROOT
                 + U256::from(
