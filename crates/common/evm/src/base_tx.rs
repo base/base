@@ -686,12 +686,20 @@ impl TxBaseExecutor {
         outcome.map_err(Self::tx_error)
     }
 
-    /// Bumps the sender's protocol nonce (when the transaction uses the protocol
-    /// nonce channel) and overwrites the placeholder `TxEnv` caller with the
+    /// Touches the sender, bumps its protocol nonce (when the transaction uses the
+    /// protocol nonce channel) and overwrites the placeholder `TxEnv` caller with the
     /// resolved sender so `tx.origin` (the `ORIGIN` opcode) reads correctly
     /// during `calls`. Runs for every executed transaction, whether or not fees
     /// are charged, and in [`Self::simulate`]: a simulation must still observe
     /// the nonce bump and the real origin.
+    ///
+    /// The journal commits only accounts marked touched. Other transaction types always
+    /// touch their sender by bumping its nonce and charging it the fee, but a sponsored
+    /// transaction on a 2D or nonce-free nonce does neither, and a call frame can change
+    /// the sender without touching it: a `SELFDESTRUCT` run by a delegated sender zeroes
+    /// its balance but touches only the beneficiary. Touching the sender here commits every
+    /// change to it and, as for any touched account, clears it at commit if it is empty
+    /// (EIP-161).
     fn consume_sender_nonce<DB>(
         ctx: &mut BaseContext<DB>,
         outcome: &TxBaseOutcome,
@@ -703,9 +711,10 @@ impl TxBaseExecutor {
     {
         ctx.tx.base.caller = outcome.sender;
 
+        let mut sender_acc =
+            ctx.journal_mut().load_account_mut(outcome.sender).map_err(EVMError::Database)?;
+        sender_acc.touch();
         if outcome.bump_protocol_nonce {
-            let mut sender_acc =
-                ctx.journal_mut().load_account_mut(outcome.sender).map_err(EVMError::Database)?;
             sender_acc.bump_nonce();
         }
         Ok(())
@@ -1204,7 +1213,7 @@ mod tests {
     use base_execution_base_tx::{IntrinsicGas, TxBaseGasSchedule};
     use k256::ecdsa::SigningKey;
     use revm::{
-        Database,
+        Database, DatabaseCommit,
         bytecode::Bytecode,
         context::{BlockEnv, CfgEnv, Context},
         database::InMemoryDB,
@@ -4209,5 +4218,66 @@ mod tests {
         let outcome = evm.transact_raw(call).expect("call simulation runs");
         assert!(outcome.result.is_success(), "expected success, got {:?}", outcome.result);
         assert_eq!(runs.load(Ordering::SeqCst), 1, "eth_call must execute the calls once");
+    }
+
+    /// A sponsored transaction never charges its sender, and off the protocol nonce it
+    /// does not bump the sender's nonce either. A call can still change the sender: here
+    /// the sender is delegated to code that self-destructs to a beneficiary, so a call to
+    /// the sender moves its whole balance. On every nonce channel the committed state
+    /// must hold the sender's debit as well as the beneficiary's credit.
+    #[test]
+    fn sponsored_transaction_commits_sender_selfdestruct_debit_on_every_nonce_channel() {
+        let key = signing_key(0xf1);
+        let sender = eoa_address(&key);
+        let payer_key = signing_key(0xf2);
+        let payer = eoa_address(&payer_key);
+        let destructor = address!("0x00000000000000000000000000000000000000f3");
+        let beneficiary = address!("0x00000000000000000000000000000000000000f4");
+        let balance = U256::from(10u64).pow(U256::from(18u64));
+
+        // `PUSH20 beneficiary; SELFDESTRUCT`
+        let mut code = vec![0x73];
+        code.extend_from_slice(beneficiary.as_slice());
+        code.push(0xff);
+
+        for nonce_key in [U256::ZERO, U256::from(1u64), TxBaseConstants::NONCE_KEY_MAX] {
+            let mut evm =
+                evm_with_accounts(balance, payer, &[(destructor, Bytes::from(code.clone()))]);
+            let delegation = Bytecode::new_eip7702(destructor);
+            evm.ctx_mut().journal_mut().db_mut().insert_account_info(
+                sender,
+                AccountInfo {
+                    balance,
+                    code_hash: delegation.hash_slow(),
+                    code: Some(delegation),
+                    ..Default::default()
+                },
+            );
+
+            let mut tx = TxBase {
+                nonce_key,
+                payer: Some(TxBaseConstants::OPEN_PAYER),
+                calls: vec![vec![Call { to: sender, value: U256::ZERO, data: Bytes::new() }]],
+                ..base_tx()
+            };
+            if nonce_key == TxBaseConstants::NONCE_KEY_MAX {
+                // A nonce-free transaction must expire within the replay window.
+                tx.valid_before = NOW + 10;
+            }
+            let sender_auth = eoa_sig(&key, tx.sender_signature_hash());
+            let payer_auth = eoa_sig(&payer_key, tx.payer_signature_hash(sender));
+            let signed = TxBaseSigned::new(tx, sender_auth, payer_auth);
+
+            let outcome = evm.transact_raw(into_base_tx(&signed)).expect("transaction executes");
+            assert!(outcome.result.is_success(), "nonce key {nonce_key}: {:?}", outcome.result);
+            let db = evm.ctx_mut().journal_mut().db_mut();
+            db.commit(outcome.state);
+
+            let balance_of = |db: &mut InMemoryDB, address| {
+                db.basic(address).unwrap().map_or(U256::ZERO, |info| info.balance)
+            };
+            assert_eq!(balance_of(db, sender), U256::ZERO, "nonce key {nonce_key}: sender debit");
+            assert_eq!(balance_of(db, beneficiary), balance, "nonce key {nonce_key}: credit");
+        }
     }
 }
