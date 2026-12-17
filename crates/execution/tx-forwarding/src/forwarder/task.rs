@@ -29,10 +29,19 @@ const INSERT_BATCH_METHOD: &str = "base_insertValidatedTransactions";
 
 const CALL_ENVELOPE_BYTES: usize = 64;
 
+/// Pre-serialized JSON-RPC params passed directly to `jsonrpsee` without re-serializing.
+struct RawRpcParams(Option<Box<RawValue>>);
+
+impl ToRpcParams for RawRpcParams {
+    fn to_rpc_params(self) -> Result<Option<Box<RawValue>>, serde_json::Error> {
+        Ok(self.0)
+    }
+}
+
 /// One request serialized once for both byte-size budgeting and RPC transmission.
 enum PreparedPayload {
     BatchedInsert(Box<RawValue>),
-    SingleCall(ArrayParams),
+    SingleCall(Option<Box<RawValue>>),
     SerializeError,
 }
 
@@ -66,21 +75,20 @@ impl PreparedRequest {
                 },
             );
         }
-        request.params().map_or_else(
+        request.params().and_then(ToRpcParams::to_rpc_params).map_or_else(
             |_| Self {
                 tx_hash,
                 method,
                 encoded_bytes: CALL_ENVELOPE_BYTES + method.len(),
                 payload: PreparedPayload::SerializeError,
             },
-            |params| {
-                let param_len =
-                    params.clone().to_rpc_params().ok().flatten().map_or(0, |raw| raw.get().len());
+            |raw| {
+                let param_len = raw.as_deref().map_or(0, |raw| raw.get().len());
                 Self {
                     tx_hash,
                     method,
                     encoded_bytes: CALL_ENVELOPE_BYTES + method.len() + param_len,
-                    payload: PreparedPayload::SingleCall(params),
+                    payload: PreparedPayload::SingleCall(raw),
                 }
             },
         )
@@ -548,14 +556,17 @@ impl<R: ForwardRequest> DestinationForwarder<R> {
     ) -> Result<BatchResponse<'_, ()>, ClientError> {
         let mut request = BatchRequestBuilder::new();
         for (raw, item) in raw_batch.iter().zip(prepared) {
-            let params = match &item.payload {
-                PreparedPayload::SingleCall(params) => params.clone(),
-                PreparedPayload::BatchedInsert(_) => {
-                    raw.params().map_err(ClientError::ParseError)?
+            match &item.payload {
+                PreparedPayload::SingleCall(params) => {
+                    request
+                        .insert(item.method, RawRpcParams(params.clone()))
+                        .expect("valid method name");
                 }
-                PreparedPayload::SerializeError => raw.params().map_err(ClientError::ParseError)?,
-            };
-            request.insert(item.method, params).expect("valid method name");
+                PreparedPayload::BatchedInsert(_) | PreparedPayload::SerializeError => {
+                    let params = raw.params().map_err(ClientError::ParseError)?;
+                    request.insert(item.method, params).expect("valid method name");
+                }
+            }
         }
         self.client.batch_request(request).await
     }

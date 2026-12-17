@@ -27,8 +27,9 @@ use tracing::debug;
 
 use super::metrics::Metrics as BuilderApiMetrics;
 use crate::{
-    BasePooledTransaction, BasePooledTx, NoExtensions, PoolRejectionLabel, ValidatedTransaction,
-    ValidatedTransactionExtensions, ValiditySignatureMetrics, ValiditySignatureMode,
+    BasePooledTransaction, BasePooledTx, BaseTxPoolError, LimitRejection, NoExtensions,
+    PoolRejectionLabel, ValidatedTransaction, ValidatedTransactionExtensions,
+    ValidityPoolFullReason, ValiditySignatureMetrics, ValiditySignatureMode,
 };
 
 /// Host name of this builder, part of the validated-insert event ID.
@@ -571,9 +572,26 @@ impl InsertRejectionClass {
             | PoolErrorKind::ExistingConflictingTransactionType(_, _) => {
                 Self::ReplacementUnderpriced
             }
-            PoolErrorKind::DiscardedOnInsert => Self::DiscardedOnInsert,
+            PoolErrorKind::DiscardedOnInsert | PoolErrorKind::SpammerExceededCapacity(_) => {
+                Self::DiscardedOnInsert
+            }
             PoolErrorKind::FeeCapBelowMinimumProtocolFeeCap(_) => Self::PermanentInvalid,
-            PoolErrorKind::SpammerExceededCapacity(_) | PoolErrorKind::Other(_) => Self::Transient,
+            PoolErrorKind::Other(source) => {
+                if source.downcast_ref::<ValidityPoolFullReason>().is_some() {
+                    return Self::DiscardedOnInsert;
+                }
+                if let Some(rejection) = source.downcast_ref::<LimitRejection>() {
+                    return match rejection {
+                        LimitRejection::PaymentLimit => Self::DiscardedOnInsert,
+                        LimitRejection::PayerBalance => Self::HeadDependentInvalid,
+                    };
+                }
+                match source.to_string().as_str() {
+                    "payer Base transaction payment limit reached" => Self::DiscardedOnInsert,
+                    "payer cannot fund another Base transaction" => Self::HeadDependentInvalid,
+                    _ => Self::Transient,
+                }
+            }
             PoolErrorKind::InvalidTransaction(invalid) => match invalid {
                 InvalidPoolTransactionError::MaxTxGasLimitExceeded(_, _)
                 | InvalidPoolTransactionError::ExceedsFeeCap { .. }
@@ -589,12 +607,19 @@ impl InsertRejectionClass {
                 InvalidPoolTransactionError::ExceedsGasLimit(_, _)
                 | InvalidPoolTransactionError::Overdraft { .. }
                 | InvalidPoolTransactionError::Eip7702(_) => Self::HeadDependentInvalid,
-                InvalidPoolTransactionError::Other(_) => Self::Transient,
+                InvalidPoolTransactionError::Other(error) => {
+                    match error.as_any().downcast_ref::<BaseTxPoolError>() {
+                        Some(
+                            BaseTxPoolError::DelegatedValidityTransaction
+                            | BaseTxPoolError::DaFootprintExceedsBlockGasLimit { .. },
+                        ) => Self::HeadDependentInvalid,
+                        _ => Self::Transient,
+                    }
+                }
                 InvalidPoolTransactionError::Consensus(consensus) => match consensus {
                     InvalidTransactionError::ChainIdMismatch
                     | InvalidTransactionError::OldLegacyChainId
                     | InvalidTransactionError::GasTooLow
-                    | InvalidTransactionError::GasTooHigh
                     | InvalidTransactionError::SignerAccountHasBytecode => Self::PermanentInvalid,
                     InvalidTransactionError::NonceNotConsistent { tx, state } if tx < state => {
                         Self::PermanentInvalid
@@ -632,6 +657,10 @@ impl InsertRejectionClass {
         }
         if msg.ends_with("transaction discarded outright due to pool size constraints")
             || msg.ends_with("discarded on insert")
+            || msg.contains("txpool is full:")
+            || msg.contains("being identified as a spammer")
+            || msg.contains("payer Base transaction payment limit reached")
+            || msg.contains("payer payment limit reached")
         {
             return Self::DiscardedOnInsert;
         }
@@ -653,6 +682,11 @@ impl InsertRejectionClass {
         if msg.contains("insufficient funds")
             || msg.contains("overdraws from account")
             || msg.contains("nonce is not consistent")
+            || msg.contains("exceeds block gas limit")
+            || msg.contains("gas too high")
+            || msg.contains("payer cannot fund another Base transaction")
+            || msg.contains("payer balance is insufficient for reservation")
+            || msg.contains("validity predicates are not allowed on EIP-7702")
         {
             return Self::HeadDependentInvalid;
         }
@@ -1304,6 +1338,65 @@ mod tests {
             InsertRejectionClass::HeadDependentInvalid
         );
         assert_eq!(
+            InsertRejectionClass::from_rpc_error(&reject(PoolErrorKind::SpammerExceededCapacity(
+                Address::ZERO
+            ))),
+            InsertRejectionClass::DiscardedOnInsert
+        );
+        assert_eq!(
+            InsertRejectionClass::from_rpc_error(&reject(PoolErrorKind::Other(Box::new(
+                ValidityPoolFullReason::InsufficientCapacity
+            )))),
+            InsertRejectionClass::DiscardedOnInsert
+        );
+        assert_eq!(
+            InsertRejectionClass::from_rpc_error(&reject(PoolErrorKind::Other(Box::new(
+                LimitRejection::PaymentLimit
+            )))),
+            InsertRejectionClass::DiscardedOnInsert
+        );
+        assert_eq!(
+            InsertRejectionClass::from_rpc_error(&reject(PoolErrorKind::Other(Box::new(
+                LimitRejection::PayerBalance
+            )))),
+            InsertRejectionClass::HeadDependentInvalid
+        );
+        assert_eq!(
+            InsertRejectionClass::from_rpc_error(&reject(PoolErrorKind::Other(Box::new(
+                std::io::Error::other("payer Base transaction payment limit reached")
+            )))),
+            InsertRejectionClass::DiscardedOnInsert
+        );
+        assert_eq!(
+            InsertRejectionClass::from_rpc_error(&reject(PoolErrorKind::Other(Box::new(
+                std::io::Error::other("payer cannot fund another Base transaction")
+            )))),
+            InsertRejectionClass::HeadDependentInvalid
+        );
+        assert_eq!(
+            InsertRejectionClass::from_rpc_error(&reject(PoolErrorKind::InvalidTransaction(
+                InvalidPoolTransactionError::other(BaseTxPoolError::DelegatedValidityTransaction)
+            ))),
+            InsertRejectionClass::HeadDependentInvalid
+        );
+        assert_eq!(
+            InsertRejectionClass::from_rpc_error(&reject(PoolErrorKind::InvalidTransaction(
+                InvalidPoolTransactionError::other(
+                    BaseTxPoolError::DaFootprintExceedsBlockGasLimit {
+                        transaction_da_footprint: 20_000_000,
+                        block_gas_limit: 10_000_000,
+                    }
+                )
+            ))),
+            InsertRejectionClass::HeadDependentInvalid
+        );
+        assert_eq!(
+            InsertRejectionClass::from_rpc_error(&reject(PoolErrorKind::InvalidTransaction(
+                InvalidPoolTransactionError::Consensus(InvalidTransactionError::GasTooHigh)
+            ))),
+            InsertRejectionClass::HeadDependentInvalid
+        );
+        assert_eq!(
             InsertRejectionClass::from_rpc_error(&reject(PoolErrorKind::InvalidTransaction(
                 InvalidPoolTransactionError::Consensus(InvalidTransactionError::TxTypeNotSupported)
             ))),
@@ -1335,6 +1428,22 @@ mod tests {
             PoolErrorKind::AlreadyImported,
             PoolErrorKind::ReplacementUnderpriced,
             PoolErrorKind::DiscardedOnInsert,
+            PoolErrorKind::SpammerExceededCapacity(Address::ZERO),
+            PoolErrorKind::Other(Box::new(ValidityPoolFullReason::InsufficientCapacity)),
+            PoolErrorKind::Other(Box::new(LimitRejection::PaymentLimit)),
+            PoolErrorKind::Other(Box::new(LimitRejection::PayerBalance)),
+            PoolErrorKind::InvalidTransaction(InvalidPoolTransactionError::other(
+                BaseTxPoolError::DelegatedValidityTransaction,
+            )),
+            PoolErrorKind::InvalidTransaction(InvalidPoolTransactionError::other(
+                BaseTxPoolError::DaFootprintExceedsBlockGasLimit {
+                    transaction_da_footprint: 20_000_000,
+                    block_gas_limit: 10_000_000,
+                },
+            )),
+            PoolErrorKind::InvalidTransaction(InvalidPoolTransactionError::Consensus(
+                InvalidTransactionError::GasTooHigh,
+            )),
             PoolErrorKind::FeeCapBelowMinimumProtocolFeeCap(1),
             PoolErrorKind::InvalidTransaction(InvalidPoolTransactionError::Consensus(
                 InvalidTransactionError::NonceNotConsistent { tx: 1, state: 2 },
