@@ -25,6 +25,9 @@ const INTERNAL_RESET_FIRST_RETRY_DELAY: Duration = Duration::from_millis(100);
 /// How long consecutive transient reset failures stay retryable. A miss that never clears,
 /// such as a gap in the execution client's data, then stops the node instead of stalling it.
 const TRANSIENT_RESET_BUDGET: Duration = Duration::from_secs(5 * 60);
+/// Longest pause between transient reset failures that still counts them as one run. Callers
+/// retry within 10 s, so a longer pause means the node recovered without another reset.
+const TRANSIENT_RESET_MAX_GAP: Duration = Duration::from_secs(60);
 
 /// Requires that the implementor handles engine requests via the provided channel.
 /// Note: this exists to facilitate unit testing rather than consolidate multiple implementations
@@ -83,8 +86,8 @@ where
     /// When set, engine resets are skipped and the bootstrapped L2 unsafe head is retained
     /// instead of consulting L1 (there is no L1-info deposit to reconstruct the safe head from).
     skip_reset: bool,
-    /// When the current run of consecutive transient reset failures began.
-    transient_reset_failures_since: Option<Instant>,
+    /// When the current run of consecutive transient reset failures began and last failed.
+    transient_reset_failures: Option<(Instant, Instant)>,
 }
 
 impl<EngineClient_, DerivationClient> EngineProcessor<EngineClient_, DerivationClient>
@@ -164,7 +167,7 @@ where
             el_sync_complete: false,
             engine,
             skip_reset: false,
-            transient_reset_failures_since: None,
+            transient_reset_failures: None,
             last_finalized_head_checkpointed: L2BlockInfo::default(),
             last_safe_head_checkpointed: L2BlockInfo::default(),
             last_safe_head_sent: L2BlockInfo::default(),
@@ -193,9 +196,14 @@ where
             .await;
         match &result {
             Err(error) if error.is_transient() => {
-                self.transient_reset_failures_since.get_or_insert_with(Instant::now);
+                let now = Instant::now();
+                let first = self
+                    .transient_reset_failures
+                    .filter(|(_, last)| now - *last <= TRANSIENT_RESET_MAX_GAP)
+                    .map_or(now, |(first, _)| first);
+                self.transient_reset_failures = Some((first, now));
             }
-            _ => self.transient_reset_failures_since = None,
+            _ => self.transient_reset_failures = None,
         }
         let l2_safe_head = result?;
 
@@ -208,8 +216,8 @@ where
     pub fn reset_error_response(&self, error: &EngineError) -> EngineClientError {
         let retryable = matches!(error, EngineError::EngineReset(reset) if reset.is_transient())
             && self
-                .transient_reset_failures_since
-                .is_some_and(|since| since.elapsed() < TRANSIENT_RESET_BUDGET);
+                .transient_reset_failures
+                .is_some_and(|(first, _)| first.elapsed() < TRANSIENT_RESET_BUDGET);
         if retryable {
             EngineClientError::TemporaryResetForkchoiceError(error.to_string())
         } else {
@@ -2266,7 +2274,8 @@ mod tests {
         assert_eq!(start.elapsed(), elapsed);
     }
 
-    /// A missing block that never returns must eventually stop the node instead of stalling it.
+    /// A missing block that never returns must eventually stop the node instead of stalling it,
+    /// but an old, isolated transient failure must not count against a new run.
     #[tokio::test(start_paused = true)]
     async fn persistent_transient_reset_failure_becomes_terminal() {
         let head = test_block_info(1);
@@ -2284,11 +2293,12 @@ mod tests {
             MockEngineDerivationClient::new(),
             engine,
         );
-        for (wait, transient) in [
-            (Duration::ZERO, true),
-            (Duration::from_secs(299), true),
-            (Duration::from_secs(1), false),
-        ] {
+        // A failure after a long quiet period starts a new run instead of ending the old one.
+        // Retries within the gap then exhaust the budget 5 minutes after that run began.
+        let mut waits = vec![(Duration::ZERO, true), (Duration::from_secs(10 * 60), true)];
+        waits.extend((0..29).map(|_| (Duration::from_secs(10), true)));
+        waits.extend([(Duration::from_secs(9), true), (Duration::from_secs(1), false)]);
+        for (wait, transient) in waits {
             tokio::time::advance(wait).await;
             let error = processor.reset_engine_state().await.unwrap_err();
             let response = processor.reset_error_response(&error);
