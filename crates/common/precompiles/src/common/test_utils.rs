@@ -477,3 +477,42 @@ impl AssetAccounting for InMemoryTokenAccounting {
         Ok(if self.decimals == 0 { B20AssetStorage::MIN_DECIMALS } else { self.decimals })
     }
 }
+
+#[cfg(test)]
+pub(crate) mod fixtures {
+
+    use alloy_primitives::{Address, B256, U256};
+
+    use crate::{InMemoryTokenAccounting, Token, TokenAccounting};
+
+    pub(crate) const ADMIN: Address = Address::repeat_byte(0xAD);
+    pub(crate) const ALICE: Address = Address::repeat_byte(0xA1);
+    pub(crate) const BOB: Address = Address::repeat_byte(0xB0);
+
+    /// Grants `role` to `account` and keeps the admin member-count consistent.
+    pub(crate) fn grant(
+        tok: &mut impl Token<Accounting = InMemoryTokenAccounting>,
+        role: B256,
+        account: Address,
+    ) {
+        tok.accounting_mut().set_role(role, account, true).unwrap();
+        let next = tok.accounting().role_member_count(role).unwrap() + U256::ONE;
+        tok.accounting_mut().set_role_member_count(role, next).unwrap();
+    }
+
+    /// Credits `account` with `amount` and grows total supply to match.
+    pub(crate) fn fund(
+        tok: &mut impl Token<Accounting = InMemoryTokenAccounting>,
+        account: Address,
+        amount: U256,
+    ) {
+        let bal = tok.accounting().balance_of(account).unwrap();
+        tok.accounting_mut().set_balance(account, bal + amount).unwrap();
+        let supply = tok.accounting().total_supply().unwrap();
+        tok.accounting_mut().set_total_supply(supply + amount).unwrap();
+    }
+
+    pub(crate) fn last_event_sig(tok: &impl Token<Accounting = InMemoryTokenAccounting>) -> B256 {
+        tok.accounting().events.last().unwrap().topics()[0]
+    }
+}
