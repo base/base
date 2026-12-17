@@ -7,16 +7,15 @@ use base_common_precompiles::{
 };
 
 use crate::{
-    env::BerylTestEnv,
-    test_helpers::{StaticcallCase, assert_staticcall_cases, word_from_address},
+    env::{BerylTestEnv, StaticcallCase},
+    test_helpers::word_from_address,
 };
 
 #[tokio::test]
 async fn stablecoin_creation_initializes_currency_and_factory_views() {
     let (mut env, token) = stablecoin_env().await;
 
-    assert_staticcall_cases(
-        &mut env,
+    env.assert_staticcall_cases(
         B20FactoryStorage::ADDRESS,
         vec![
             StaticcallCase::word(
@@ -43,8 +42,7 @@ async fn stablecoin_creation_initializes_currency_and_factory_views() {
     )
     .await;
 
-    assert_staticcall_cases(
-        &mut env,
+    env.assert_staticcall_cases(
         token,
         vec![
             StaticcallCase::string(
@@ -256,7 +254,7 @@ async fn stablecoin_creation_reverts_for_invalid_currency() {
     let block = env.build_block(vec![invalid_currency]).await;
 
     assert!(!env.user_tx_succeeded(&block, 0), "lowercase stablecoin currency must revert");
-    assert!(!env.sequencer.has_code(token), "invalid stablecoin creation must not deploy code");
+    assert!(!env.has_code(token), "invalid stablecoin creation must not deploy code");
     assert_eq!(
         env.b20_total_supply(token),
         U256::ZERO,

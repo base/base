@@ -1,7 +1,7 @@
 //! Shared test environment for Base Beryl action tests.
 
 use alloy_consensus::TxReceipt;
-use alloy_primitives::{Address, B256, Bytes, LogData, TxKind, U256, hex, uint};
+use alloy_primitives::{Address, B256, Bytes, LogData, TxKind, U256, hex, keccak256, uint};
 use alloy_sol_types::{SolCall, SolEvent, SolValue};
 use base_action_harness::{
     ActionL2Source, ActionTestHarness, Batcher, BatcherConfig, L1MinerConfig, L2Sequencer,
@@ -52,8 +52,9 @@ const PROBE_RETURN_HASH_SLOT: U256 = U256::from_limbs([3, 0, 0, 0]);
 /// Every block built through [`Self::build_block`] or [`Self::build_empty_block`] is recorded so
 /// [`Self::derive`] can replay the whole chain through the verifier.
 pub(crate) struct BerylTestEnv {
-    /// Sequencer used to build Beryl precompile blocks.
-    pub(crate) sequencer: L2Sequencer,
+    /// Sequencer used to build Beryl precompile blocks. Private so every block goes through
+    /// [`Self::build_block`] and is replayed by [`Self::derive`].
+    sequencer: L2Sequencer,
     harness: ActionTestHarness,
     batcher_cfg: BatcherConfig,
     node: TestRollupNode<VerifierPipeline>,
@@ -302,6 +303,11 @@ impl BerylTestEnv {
         self.build_block(Vec::new()).await
     }
 
+    /// Returns whether `address` has deployed code at the sequencer head.
+    pub(crate) fn has_code(&self, address: Address) -> bool {
+        self.sequencer.has_code(address)
+    }
+
     /// Creates and signs a test-account transaction.
     fn create_tx(&self, to: TxKind, input: Bytes, gas_limit: u64) -> BaseTxEnvelope {
         let account = self.sequencer.test_account();
@@ -400,7 +406,7 @@ impl BerylTestEnv {
     ) -> BaseBlock {
         let block = self.build_block(vec![create_tx]).await;
         assert!(self.user_tx_succeeded(&block, 0), "B-20 creation transaction must succeed");
-        assert!(self.sequencer.has_code(token), "B-20 token code must be deployed");
+        assert!(self.has_code(token), "B-20 token code must be deployed");
         self.assert_transfer_log(
             &block,
             0,
@@ -458,6 +464,61 @@ impl BerylTestEnv {
             ActivationRegistryStorage::ADDRESS,
             IActivationRegistry::setAdminCall { newAdmin: new_admin },
         )
+    }
+
+    /// Deploys one staticcall probe per case in one block, executes every case in the next block,
+    /// and asserts the full returndata payload of each.
+    pub(crate) async fn assert_staticcall_cases(
+        &mut self,
+        target: Address,
+        cases: Vec<StaticcallCase>,
+    ) {
+        let (probes, deployments): (Vec<_>, Vec<_>) =
+            cases.iter().map(|_| self.deploy_staticcall_probe_tx(target)).unzip();
+
+        let deploy_block = self.build_block(deployments).await;
+        for index in 0..cases.len() {
+            assert!(
+                self.user_tx_succeeded(&deploy_block, index),
+                "staticcall probe deployment {index} must succeed"
+            );
+        }
+
+        let calls = probes
+            .iter()
+            .zip(&cases)
+            .map(|(probe, case)| {
+                self.call_staticcall_probe_tx(*probe, Bytes::from(case.input.clone()))
+            })
+            .collect();
+        let call_block = self.build_block(calls).await;
+
+        for (index, (probe, case)) in probes.iter().zip(&cases).enumerate() {
+            assert!(
+                self.user_tx_succeeded(&call_block, index),
+                "{} probe transaction must succeed",
+                case.label
+            );
+            assert!(self.probe_call_succeeded(*probe), "{} staticcall must succeed", case.label);
+            assert_eq!(
+                self.probe_return_word(*probe),
+                case.expected_word,
+                "{} staticcall must return the expected first word",
+                case.label
+            );
+            assert_eq!(
+                self.probe_return_size(*probe),
+                U256::from(case.expected_returndata.len()),
+                "{} staticcall must return the expected byte length",
+                case.label
+            );
+            assert_eq!(
+                self.probe_return_hash(*probe),
+                keccak256(&case.expected_returndata),
+                "{} staticcall must return the expected ABI payload",
+                case.label
+            );
+        }
     }
 
     /// Reads the B-20 token's total supply from storage.
@@ -531,12 +592,12 @@ impl BerylTestEnv {
     }
 
     /// Reads the returned byte length from a staticcall probe's most recent call.
-    pub(crate) fn probe_return_size(&self, probe: Address) -> U256 {
+    fn probe_return_size(&self, probe: Address) -> U256 {
         self.sequencer.storage_at(probe, PROBE_RETURN_SIZE_SLOT)
     }
 
     /// Reads `keccak256(returndata)` from a staticcall probe's most recent call.
-    pub(crate) fn probe_return_hash(&self, probe: Address) -> B256 {
+    fn probe_return_hash(&self, probe: Address) -> B256 {
         B256::from(self.sequencer.storage_at(probe, PROBE_RETURN_HASH_SLOT).to_be_bytes::<32>())
     }
 
@@ -668,6 +729,43 @@ impl BerylTestEnv {
         init_code.extend_from_slice(&hex!("6041600c60003960416000f3"));
         init_code.extend_from_slice(&runtime);
         Bytes::from(init_code)
+    }
+}
+
+/// Expected output for a staticcall probe invocation.
+pub(crate) struct StaticcallCase {
+    label: &'static str,
+    input: Vec<u8>,
+    expected_word: U256,
+    expected_returndata: Vec<u8>,
+}
+
+impl StaticcallCase {
+    /// Creates a staticcall case from full expected ABI returndata.
+    pub(crate) fn returndata(
+        label: &'static str,
+        input: Vec<u8>,
+        expected_returndata: Vec<u8>,
+    ) -> Self {
+        let mut word = [0u8; 32];
+        let copied = expected_returndata.len().min(word.len());
+        word[..copied].copy_from_slice(&expected_returndata[..copied]);
+        Self { label, input, expected_word: U256::from_be_bytes(word), expected_returndata }
+    }
+
+    /// Creates a staticcall case for a single-word ABI value.
+    pub(crate) fn word(label: &'static str, input: Vec<u8>, expected_word: U256) -> Self {
+        Self::returndata(label, input, expected_word.abi_encode())
+    }
+
+    /// Creates a staticcall case for a `bytes32` ABI value.
+    pub(crate) fn bytes32(label: &'static str, input: Vec<u8>, expected: B256) -> Self {
+        Self::returndata(label, input, expected.abi_encode())
+    }
+
+    /// Creates a staticcall case for a dynamic string ABI value.
+    pub(crate) fn string(label: &'static str, input: Vec<u8>, expected: &str) -> Self {
+        Self::returndata(label, input, expected.to_string().abi_encode())
     }
 }
 

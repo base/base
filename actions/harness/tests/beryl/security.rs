@@ -5,8 +5,8 @@ use alloy_sol_types::{SolCall, SolEvent, SolValue};
 use base_common_precompiles::{B20FactoryStorage, B20TokenRole, IB20, IB20Asset, IB20Factory};
 
 use crate::{
-    env::BerylTestEnv,
-    test_helpers::{StaticcallCase, assert_staticcall_cases, word_from_address},
+    env::{BerylTestEnv, StaticcallCase},
+    test_helpers::word_from_address,
 };
 
 const WAD: U256 = U256::from_limbs([1_000_000_000_000_000_000, 0, 0, 0]);
@@ -23,8 +23,7 @@ const ANNOUNCEMENT_URI: &str = "ipfs://security-action";
 async fn security_creation_initializes_identifiers_and_factory_views() {
     let (mut env, token) = security_token_env().await;
 
-    assert_staticcall_cases(
-        &mut env,
+    env.assert_staticcall_cases(
         B20FactoryStorage::ADDRESS,
         vec![
             StaticcallCase::word(
@@ -51,8 +50,7 @@ async fn security_creation_initializes_identifiers_and_factory_views() {
     )
     .await;
 
-    assert_staticcall_cases(
-        &mut env,
+    env.assert_staticcall_cases(
         token,
         vec![
             StaticcallCase::string(
@@ -243,8 +241,7 @@ async fn security_mutations_update_state_and_emit_events() {
         CAROL_MINT_AMOUNT,
     );
 
-    assert_staticcall_cases(
-        &mut env,
+    env.assert_staticcall_cases(
         token,
         vec![
             StaticcallCase::word(
@@ -378,8 +375,7 @@ async fn security_mutations_revert_on_invalid_inputs() {
     env.assert_total_supply(token, BerylTestEnv::B20_INITIAL_SUPPLY);
     env.assert_balances(token, BerylTestEnv::B20_INITIAL_SUPPLY, 0, 0);
 
-    assert_staticcall_cases(
-        &mut env,
+    env.assert_staticcall_cases(
         token,
         vec![
             StaticcallCase::word(

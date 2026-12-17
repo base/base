@@ -7,10 +7,7 @@ use alloy_sol_types::{SolCall, SolEvent, SolValue};
 use base_action_harness::TEST_ACCOUNT_KEY;
 use base_common_precompiles::{B20_MAX_SUPPLY_CAP, B20TokenRole, IB20};
 
-use crate::{
-    env::BerylTestEnv,
-    test_helpers::{StaticcallCase, assert_staticcall_cases},
-};
+use crate::env::{BerylTestEnv, StaticcallCase};
 
 const PERMIT_TYPE: &[u8] =
     b"Permit(address owner,address spender,uint256 value,uint256 nonce,uint256 deadline)";
@@ -220,8 +217,7 @@ async fn b20_staticcall_abi_returns_storage_values() {
     assert!(env.user_tx_succeeded(&block, 1), "Alice approval transaction must succeed");
     assert!(env.user_tx_succeeded(&block, 2), "Bob transferFrom transaction must succeed");
 
-    assert_staticcall_cases(
-        &mut env,
+    env.assert_staticcall_cases(
         token,
         vec![
             StaticcallCase::word(
@@ -314,8 +310,7 @@ async fn b20_staticcall_abi_covers_all_read_methods() {
         salt: B256::ZERO,
         extensions: Vec::new(),
     };
-    assert_staticcall_cases(
-        &mut env,
+    env.assert_staticcall_cases(
         token,
         vec![
             StaticcallCase::string("name", IB20::nameCall {}.abi_encode(), BerylTestEnv::B20_NAME),
@@ -387,8 +382,7 @@ async fn b20_staticcall_abi_covers_all_read_methods() {
 async fn b20_role_lifecycle_updates_state_and_emits_events() {
     let (mut env, token) = b20_token_env().await;
 
-    assert_staticcall_cases(
-        &mut env,
+    env.assert_staticcall_cases(
         token,
         vec![
             StaticcallCase::bytes32(
@@ -436,8 +430,7 @@ async fn b20_role_lifecycle_updates_state_and_emits_events() {
         }
         .encode_log_data(),
     );
-    assert_staticcall_cases(
-        &mut env,
+    env.assert_staticcall_cases(
         token,
         vec![StaticcallCase::word(
             "hasRole(MINT_ROLE, bob)",
@@ -513,8 +506,7 @@ async fn b20_role_lifecycle_updates_state_and_emits_events() {
         token,
         IB20::LastAdminRenounced { previousAdmin: BerylTestEnv::alice() }.encode_log_data(),
     );
-    assert_staticcall_cases(
-        &mut env,
+    env.assert_staticcall_cases(
         token,
         vec![
             StaticcallCase::word(
@@ -725,8 +717,7 @@ async fn b20_extended_mutations_update_state_and_emit_events() {
     }
     env.assert_total_supply(token, initial + 20 + 30 - 2 - 3);
 
-    assert_staticcall_cases(
-        &mut env,
+    env.assert_staticcall_cases(
         token,
         vec![
             StaticcallCase::returndata(
@@ -776,8 +767,7 @@ async fn b20_permit_updates_allowance_and_nonce() {
     assert!(env.user_tx_succeeded(&block, 0), "permit() transaction must succeed");
     env.assert_approval_log(&block, 0, token, BerylTestEnv::alice(), BerylTestEnv::bob(), 123);
     env.assert_allowance(token, BerylTestEnv::alice(), BerylTestEnv::bob(), 123);
-    assert_staticcall_cases(
-        &mut env,
+    env.assert_staticcall_cases(
         token,
         vec![StaticcallCase::word(
             "nonces after permit",
@@ -818,8 +808,7 @@ async fn b20_permit_rejects_replay_expired_and_wrong_signature() {
         assert!(!env.user_tx_succeeded(&block, index), "invalid permit {index} must revert");
     }
     env.assert_allowance(token, BerylTestEnv::alice(), BerylTestEnv::bob(), 123);
-    assert_staticcall_cases(
-        &mut env,
+    env.assert_staticcall_cases(
         token,
         vec![StaticcallCase::word(
             "nonces after invalid permits",

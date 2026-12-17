@@ -5,8 +5,8 @@ use alloy_sol_types::{SolCall, SolEvent, SolValue};
 use base_common_precompiles::{B20FactoryStorage, B20Variant, IB20Factory};
 
 use crate::{
-    env::BerylTestEnv,
-    test_helpers::{StaticcallCase, assert_staticcall_cases, word_from_address},
+    env::{BerylTestEnv, StaticcallCase},
+    test_helpers::word_from_address,
 };
 
 #[tokio::test]
@@ -17,7 +17,7 @@ async fn beryl_enables_b20_factory_precompile() {
     let pre_beryl_create = env.create_b20_token_tx();
     env.build_block(vec![pre_beryl_create]).await;
 
-    assert!(!env.sequencer.has_code(token), "B-20 token code must not be deployed before Beryl");
+    assert!(!env.has_code(token), "B-20 token code must not be deployed before Beryl");
     assert_eq!(
         env.b20_total_supply(token),
         U256::ZERO,
@@ -104,8 +104,7 @@ async fn b20_factory_views_and_events_are_available_after_beryl_activation() {
         .encode_log_data(),
     );
 
-    assert_staticcall_cases(
-        &mut env,
+    env.assert_staticcall_cases(
         B20FactoryStorage::ADDRESS,
         vec![
             StaticcallCase::word(
@@ -209,11 +208,8 @@ async fn b20_factory_rejects_invalid_creation_parameters() {
     }
     let invalid_asset = B20Variant::Asset.compute_address(BerylTestEnv::alice(), salt).0;
     let invalid_stablecoin = B20Variant::Stablecoin.compute_address(BerylTestEnv::alice(), salt).0;
-    assert!(!env.sequencer.has_code(invalid_asset), "invalid asset creations must not deploy code");
-    assert!(
-        !env.sequencer.has_code(invalid_stablecoin),
-        "invalid stablecoin creation must not deploy code"
-    );
+    assert!(!env.has_code(invalid_asset), "invalid asset creations must not deploy code");
+    assert!(!env.has_code(invalid_stablecoin), "invalid stablecoin creation must not deploy code");
 
     let (probe, deploy_probe) = env.deploy_staticcall_probe_tx(B20FactoryStorage::ADDRESS);
     let block = env.build_block(vec![deploy_probe]).await;

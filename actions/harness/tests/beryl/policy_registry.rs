@@ -5,8 +5,8 @@ use alloy_sol_types::{SolCall, SolEvent};
 use base_common_precompiles::{IPolicyRegistry, PolicyRegistryStorage};
 
 use crate::{
-    env::BerylTestEnv,
-    test_helpers::{StaticcallCase, assert_staticcall_cases, word_from_address},
+    env::{BerylTestEnv, StaticcallCase},
+    test_helpers::word_from_address,
 };
 
 #[tokio::test]
@@ -19,7 +19,7 @@ async fn beryl_enables_policy_registry_singleton_precompile() {
     let pre_beryl_probe = env.call_staticcall_probe_tx(probe, policy_exists_call.clone());
     env.build_block(vec![deploy_probe, pre_beryl_probe]).await;
 
-    assert!(env.sequencer.has_code(probe), "probe contract must deploy before Beryl");
+    assert!(env.has_code(probe), "probe contract must deploy before Beryl");
     assert_ne!(
         env.probe_return_word(probe),
         U256::from(1),
@@ -139,8 +139,7 @@ async fn policy_registry_action_tests_cover_policy_lifecycle_and_views() {
         }
         .encode_log_data(),
     );
-    assert_staticcall_cases(
-        &mut env,
+    env.assert_staticcall_cases(
         registry,
         vec![
             StaticcallCase::word(
@@ -185,8 +184,7 @@ async fn policy_registry_action_tests_cover_policy_lifecycle_and_views() {
         }
         .encode_log_data(),
     );
-    assert_staticcall_cases(
-        &mut env,
+    env.assert_staticcall_cases(
         registry,
         vec![
             StaticcallCase::word(
@@ -232,8 +230,7 @@ async fn policy_registry_action_tests_cover_policy_lifecycle_and_views() {
         }
         .encode_log_data(),
     );
-    assert_staticcall_cases(
-        &mut env,
+    env.assert_staticcall_cases(
         registry,
         vec![StaticcallCase::word(
             "pendingPolicyAdmin(staged)",
@@ -259,8 +256,7 @@ async fn policy_registry_action_tests_cover_policy_lifecycle_and_views() {
         }
         .encode_log_data(),
     );
-    assert_staticcall_cases(
-        &mut env,
+    env.assert_staticcall_cases(
         registry,
         vec![StaticcallCase::word(
             "policyAdmin(after finalize)",
@@ -304,8 +300,7 @@ async fn policy_registry_action_tests_cover_policy_lifecycle_and_views() {
         }
         .encode_log_data(),
     );
-    assert_staticcall_cases(
-        &mut env,
+    env.assert_staticcall_cases(
         registry,
         vec![StaticcallCase::word(
             "isAuthorized(blocked member)",
@@ -342,8 +337,7 @@ async fn policy_registry_action_tests_cover_policy_lifecycle_and_views() {
         }
         .encode_log_data(),
     );
-    assert_staticcall_cases(
-        &mut env,
+    env.assert_staticcall_cases(
         registry,
         vec![StaticcallCase::word(
             "isAuthorized(unblocked member)",
@@ -373,8 +367,7 @@ async fn policy_registry_action_tests_cover_policy_lifecycle_and_views() {
         }
         .encode_log_data(),
     );
-    assert_staticcall_cases(
-        &mut env,
+    env.assert_staticcall_cases(
         registry,
         vec![StaticcallCase::word(
             "policyAdmin(after renounce)",
@@ -619,8 +612,7 @@ async fn policy_registry_renounced_policy_is_frozen() {
     );
 
     // Read-only views must still work correctly.
-    assert_staticcall_cases(
-        &mut env,
+    env.assert_staticcall_cases(
         registry,
         vec![
             StaticcallCase::word(
