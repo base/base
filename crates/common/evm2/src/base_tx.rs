@@ -14,8 +14,9 @@
 //! priority fee, the L1 data fee, and the operator fee are credited to their recipients.
 //!
 //! A read-only simulation ([`TxBaseSimulation`]) resolves the sender from the recovered signer
-//! without verifying any signature or touching the nonce, never charges or settles fees, and
-//! rolls every state change back while keeping the logs of the reported run.
+//! without verifying any signature or validating the nonce, and never charges or settles fees. As
+//! in revm, it advances the nonce as inclusion would, so the calls see the bumped nonce, then
+//! rolls every state change back, the nonce included, while keeping the logs of the reported run.
 
 use alloy_primitives::{Address, U256};
 use base_common_consensus::{Call, Predeploys};

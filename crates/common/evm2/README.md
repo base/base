@@ -59,8 +59,9 @@ transaction registry and static handler hooks. This crate defines that family fo
   ([`TxBaseEnv`]) carries the EIP-2718 bytes that price the L1 data fee and the DA footprint;
   intrinsic gas is priced from the signed transaction.
 - **Base transaction simulation** for RPC: an envelope built with `BaseTxEnvelope::base_tx_simulation`
-  runs the calls from the recovered signer without verifying signatures, touching the nonce, or
-  settling fees, and rolls all state back while keeping the logs. The block executor rejects it,
+  runs the calls from the recovered signer without verifying signatures, validating the nonce, or
+  settling fees. It advances the nonce as inclusion would, so the calls see the bump, then rolls
+  all state back, the nonce included, while keeping the logs. The block executor rejects it,
   so a simulation is never included.
   [`TxBaseSimulationMode::Call`] reports one run's metered gas (`eth_call`);
   [`TxBaseSimulationMode::Estimate`] reports the smallest gas limit at which the calls succeed
