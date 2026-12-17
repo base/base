@@ -89,7 +89,7 @@ impl TxBaseHandler {
         if !upgrade.is_feature_enabled(BaseFeature::TxBase) {
             return Err(Self::reject(TxBasePipeline::not_active_error()));
         }
-        host.ext_mut().tx_origin = signer;
+        host.tx_env_mut().origin = signer;
         let mut block = TxBaseBlockContext {
             chain_id: host.version().chain_id,
             now_ms: 0,
@@ -217,7 +217,7 @@ impl TxBaseHandler {
         host: &mut Evm<'_, BaseEvmTypes>,
         outcome: &TxBaseOutcome,
     ) -> HandlerResult<()> {
-        host.ext_mut().tx_origin = outcome.sender;
+        host.tx_env_mut().origin = outcome.sender;
         if outcome.bump_protocol_nonce {
             host.state_mut().account(&outcome.sender)?.bump_nonce();
         }
