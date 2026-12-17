@@ -573,6 +573,49 @@ impl Bid {
     fn tip_left(fee_cap: UnifiedTipPriority, base_fee: u64) -> UnifiedTipPriority {
         UnifiedTipPriority { tip: fee_cap.tip.saturating_sub(U256::from(base_fee)), ..fee_cap }
     }
+
+    /// The smallest integer priority fee per gas that outranks `displaced`
+    /// for a transaction carrying `predicates` validity predicates.
+    ///
+    /// A priority-fee bid has gas 1, so it ties `displaced` at the floor of
+    /// its per-gas bid; fewer predicates win that tie, otherwise the next wei
+    /// is needed. `None` when the fee exceeds `u128::MAX`.
+    fn minimum_priority_fee(displaced: UnifiedTipPriority, predicates: usize) -> Option<u128> {
+        let gas = U256::from(displaced.gas.max(1));
+        let floor = displaced.tip / gas;
+        let minimum = if UnifiedTipPriority::new(floor, 1, predicates) > displaced {
+            floor
+        } else {
+            floor.checked_add(U256::from(1))?
+        };
+        u128::try_from(minimum).ok()
+    }
+
+    /// The smallest coinbase tip that outranks `displaced` for a transaction
+    /// with `gas_limit` and `predicates` validity predicates.
+    ///
+    /// Ties `displaced` at the exact quotient of its per-gas bid over
+    /// `gas_limit`; fewer predicates win that tie, otherwise the next wei is
+    /// needed. `None` when the tip exceeds `U256::MAX`.
+    fn minimum_coinbase_tip(
+        displaced: UnifiedTipPriority,
+        gas_limit: u64,
+        predicates: usize,
+    ) -> Option<U256> {
+        let gas_limit = gas_limit.max(1);
+        let product: Uint<320, 5> = displaced.tip.widening_mul(U64::from(gas_limit));
+        let floor_320 = product / Uint::<320, 5>::from(displaced.gas.max(1));
+        let limbs = floor_320.as_limbs();
+        if limbs[4] != 0 {
+            return None;
+        }
+        let floor = U256::from_limbs([limbs[0], limbs[1], limbs[2], limbs[3]]);
+        if UnifiedTipPriority::new(floor, gas_limit, predicates) > displaced {
+            Some(floor)
+        } else {
+            floor.checked_add(U256::from(1))
+        }
+    }
 }
 
 /// Eviction rank of a candidate (a lane tail or a nonce-free transaction); the
@@ -1142,14 +1185,11 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             }
         }
 
+        let incoming_predicates = discarded.transaction.validity_conditions().len();
         let required_priority_fee = match displaced_exec_tip {
             Some(displaced) => {
-                let Some(min_wei) =
-                    (displaced.tip / U256::from(displaced.gas.max(1))).checked_add(U256::from(1))
+                let Some(min_wei) = Bid::minimum_priority_fee(displaced, incoming_predicates)
                 else {
-                    return ValidityPoolFullReason::InsufficientCapacity;
-                };
-                let Ok(min_wei) = u128::try_from(min_wei) else {
                     return ValidityPoolFullReason::InsufficientCapacity;
                 };
                 min_wei
@@ -1215,7 +1255,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
 
         if let Some(tip) = tx.coinbase_tip().filter(|_| discarded_would_be_backed) {
             let coinbase_priority =
-                UnifiedTipPriority::new(tip, tx.gas_limit(), tx.validity_conditions().len());
+                UnifiedTipPriority::new(tip, tx.gas_limit(), incoming_predicates);
             if fee_cap < base_fee_u128
                 && displaced_exec_tip.is_none_or(|displaced| coinbase_priority > displaced)
             {
@@ -1229,14 +1269,11 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
                 return ValidityPoolFullReason::InsufficientCapacity;
             };
             let gas_limit = tx.gas_limit();
-            let min_product: Uint<320, 5> = displaced.tip.widening_mul(U64::from(gas_limit.max(1)));
-            let min_tip_320 = (min_product / Uint::<320, 5>::from(displaced.gas.max(1)))
-                + Uint::<320, 5>::from(1u64);
-            let limbs = min_tip_320.as_limbs();
-            if limbs[4] != 0 {
+            let Some(min_coinbase_tip) =
+                Bid::minimum_coinbase_tip(displaced, gas_limit, incoming_predicates)
+            else {
                 return ValidityPoolFullReason::InsufficientCapacity;
-            }
-            let min_coinbase_tip = U256::from_limbs([limbs[0], limbs[1], limbs[2], limbs[3]]);
+            };
             return ValidityPoolFullReason::CoinbaseTipTooLow {
                 min_coinbase_tip,
                 gas_limit,
