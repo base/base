@@ -93,9 +93,6 @@ base-common-genesis.workspace = true
 axum = { workspace = true, features = ["tokio", "http1"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 
-[build-dependencies]
-base-execution-chainspec = { workspace = true, features = ["std"] }
-
 [[bench]]
 name = "proofs_download"
 harness = false
