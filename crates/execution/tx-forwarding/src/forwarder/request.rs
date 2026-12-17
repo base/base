@@ -1,5 +1,7 @@
 //! What a forwarder sends: one JSON-RPC call to one destination.
 
+use std::sync::{Arc, OnceLock};
+
 use alloy_primitives::TxHash;
 use base_execution_txpool::{NoExtensions, ValidatedTransaction};
 use jsonrpsee::core::params::ArrayParams;
@@ -44,6 +46,12 @@ pub trait ForwardRequest: Send + Sync + 'static {
     fn batched_insert(&self) -> Option<Result<Box<RawValue>, serde_json::Error>> {
         None
     }
+
+    /// Shared-ownership variant of [`Self::batched_insert`] so a single serialized JSON payload can
+    /// be fanned out across all destinations without copying the underlying string.
+    fn batched_insert_arc(&self) -> Option<Result<Arc<RawValue>, serde_json::Error>> {
+        self.batched_insert().map(|res| res.map(Arc::from))
+    }
 }
 
 /// A `base_insertValidatedTransaction` call.
@@ -79,6 +87,96 @@ where
 
     fn batched_insert(&self) -> Option<Result<Box<RawValue>, serde_json::Error>> {
         Some(serde_json::value::to_raw_value(&self.transaction))
+    }
+}
+
+/// Reference-counted [`InsertValidatedTransaction`] whose JSON representation is serialized once
+/// and shared across all forwarding destinations.
+#[derive(Debug)]
+pub struct SharedValidatedTransaction<E = NoExtensions> {
+    inner: Arc<SharedValidatedTransactionInner<E>>,
+}
+
+#[derive(Debug)]
+struct SharedValidatedTransactionInner<E> {
+    insert: InsertValidatedTransaction<E>,
+    raw_json: OnceLock<Result<Arc<RawValue>, String>>,
+}
+
+impl<E> Clone for SharedValidatedTransaction<E> {
+    fn clone(&self) -> Self {
+        Self { inner: Arc::clone(&self.inner) }
+    }
+}
+
+impl<E> SharedValidatedTransaction<E> {
+    /// Wraps an [`InsertValidatedTransaction`] for shared fan-out with lazy once-only JSON
+    /// serialization.
+    pub fn new(insert: InsertValidatedTransaction<E>) -> Self {
+        Self {
+            inner: Arc::new(SharedValidatedTransactionInner { insert, raw_json: OnceLock::new() }),
+        }
+    }
+
+    /// Wraps an [`InsertValidatedTransaction`] and eagerly serializes its JSON representation on
+    /// the calling blocking thread so async forwarders reuse the shared [`Arc<RawValue>`].
+    pub fn pre_serialized(insert: InsertValidatedTransaction<E>) -> Self
+    where
+        E: Serialize,
+    {
+        let raw_json = OnceLock::new();
+        let serialized = serde_json::value::to_raw_value(&insert.transaction)
+            .map(Arc::from)
+            .map_err(|err| err.to_string());
+        let _ = raw_json.set(serialized);
+        Self { inner: Arc::new(SharedValidatedTransactionInner { insert, raw_json }) }
+    }
+
+    /// Returns the forwarded transaction's hash.
+    pub fn tx_hash(&self) -> TxHash {
+        self.inner.insert.tx_hash
+    }
+}
+
+impl<E> ForwardRequest for SharedValidatedTransaction<E>
+where
+    E: Serialize + Send + Sync + 'static,
+{
+    fn method(&self) -> &'static str {
+        self.inner.insert.method()
+    }
+
+    fn params(&self) -> Result<ArrayParams, serde_json::Error> {
+        let mut params = ArrayParams::new();
+        match self.batched_insert_arc() {
+            Some(Ok(raw)) => {
+                params.insert(raw.as_ref())?;
+                Ok(params)
+            }
+            Some(Err(err)) => Err(err),
+            None => self.inner.insert.params(),
+        }
+    }
+
+    fn tx_hash(&self) -> Option<TxHash> {
+        Some(self.inner.insert.tx_hash)
+    }
+
+    fn batched_insert(&self) -> Option<Result<Box<RawValue>, serde_json::Error>> {
+        self.batched_insert_arc()
+            .map(|res| res.and_then(|arc| RawValue::from_string(arc.get().to_owned())))
+    }
+
+    fn batched_insert_arc(&self) -> Option<Result<Arc<RawValue>, serde_json::Error>> {
+        let cached = self.inner.raw_json.get_or_init(|| {
+            serde_json::value::to_raw_value(&self.inner.insert.transaction)
+                .map(Arc::from)
+                .map_err(|err| err.to_string())
+        });
+        Some(match cached {
+            Ok(raw) => Ok(Arc::clone(raw)),
+            Err(msg) => Err(serde::ser::Error::custom(msg)),
+        })
     }
 }
 

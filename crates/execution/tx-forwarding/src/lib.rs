@@ -13,7 +13,7 @@ mod extension;
 pub use extension::TxForwardingExtension;
 
 mod forwarder;
-pub use forwarder::{ForwardRequest, InsertValidatedTransaction};
+pub use forwarder::{ForwardRequest, InsertValidatedTransaction, SharedValidatedTransaction};
 
 mod reader;
 pub use reader::ReaderPool;

@@ -729,9 +729,9 @@ For non-sequencer nodes, transactions received in the mempool need to be forward
 for inclusion. This is handled by the reader/forwarder pipeline in the tx-forwarding crate.
 
 The
-[`DestinationReader`](https://github.com/base/base/blob/main/crates/execution/tx-forwarding/src/reader/task.rs)
-polls the transaction pool for new pending transactions and queues them through a bounded
-`tokio::mpsc` channel. The
+[`ForwardingHub`](../../crates/execution/tx-forwarding/src/reader/hub.rs)
+reads the transaction pool once for new pending transactions and fans them out to each destination's
+bounded `tokio::mpsc` channel. The
 [`DestinationForwarder`](https://github.com/base/base/blob/main/crates/execution/tx-forwarding/src/forwarder/task.rs)
 receives queued transactions and forwards them via a custom JSON-RPC method
 (`base_insertValidatedTransaction`, or one `base_insertValidatedTransactions` call per batch with
