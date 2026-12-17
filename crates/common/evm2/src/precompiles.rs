@@ -37,11 +37,11 @@ macro_rules! capped_precompile {
     ($(#[$attr:meta])* $name:ident, $max:expr, $halt:ident, $inner:path) => {
         $(#[$attr])*
         pub fn $name(
-            _evm: &mut Evm<'_, BaseEvmTypes>,
+            evm: &mut Evm<'_, BaseEvmTypes>,
             message: &Message<BaseEvmTypes>,
             gas: &mut GasTracker,
         ) -> PrecompileResult {
-            let input = message.input.as_ref();
+            let input = evm.message_input(message);
             if input.len() > $max {
                 return Err(PrecompileHalt::$halt.into());
             }
@@ -196,8 +196,8 @@ mod tests {
     /// The RIP-7212 secp256r1 `P256VERIFY` precompile address.
     const P256_ADDRESS: Address = address!("0x0000000000000000000000000000000000000100");
 
-    /// Builds a minimal EVM at `upgrade` (the capped precompile fns ignore the EVM, but their
-    /// signature requires one).
+    /// Builds a minimal EVM at `upgrade`, which the capped precompile fns read their input
+    /// through.
     fn evm(upgrade: BaseUpgrade) -> Evm<'static, BaseEvmTypes> {
         let spec = BaseSpecId::new(upgrade);
         Evm::new(
@@ -235,7 +235,10 @@ mod tests {
 
     /// Builds a message carrying `input` bytes, for driving a precompile.
     fn message(input: Vec<u8>) -> Message<BaseEvmTypes> {
-        Message::<BaseEvmTypes> { input: input.into(), ..Default::default() }
+        Message::<BaseEvmTypes> {
+            input: alloy_primitives::Bytes::from(input).into(),
+            ..Default::default()
+        }
     }
 
     #[test]

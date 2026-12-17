@@ -21,9 +21,12 @@ use base_common_evm::{
     BaseSpecId as RevmBaseSpecId, BaseTransaction, Builder, DefaultBase, L1BlockInfo,
 };
 // evm2 side.
-use base_common_evm2::{BaseEvmTypes, BaseSpecId, BaseTxEnvelope};
+use base_common_evm2::{BaseEvmTypes, BaseSpecId, BaseTxEnvelope, BaseTxHandlerHooks};
 use base_common_genesis::BaseUpgrade;
-use evm2::{Evm, Precompiles, bytecode::Bytecode as Evm2Bytecode, env::BlockEnv, evm::InMemoryDB};
+use evm2::{
+    Evm, ExecutionConfig, Precompiles, Version, bytecode::Bytecode as Evm2Bytecode, env::BlockEnv,
+    evm::InMemoryDB,
+};
 use revm::{
     ExecuteEvm,
     bytecode::Bytecode as RevmBytecode,
@@ -89,6 +92,11 @@ fn norm_code_hash(hash: B256) -> B256 {
 
 /// Executes `fixture` through the evm2 deposit handler at `upgrade` and captures its outcome.
 fn run_evm2(fixture: &Fixture, upgrade: BaseUpgrade) -> Outcome {
+    run_evm2_with(fixture, upgrade, true)
+}
+
+/// Executes `fixture` through evm2, optionally with balance checks disabled (simulation).
+fn run_evm2_with(fixture: &Fixture, upgrade: BaseUpgrade, balance_check: bool) -> Outcome {
     let mut db = InMemoryDB::default();
     for seed in &fixture.seed {
         let mut info =
@@ -99,7 +107,12 @@ fn run_evm2(fixture: &Fixture, upgrade: BaseUpgrade) -> Outcome {
         db.insert_account_info(&seed.address, info);
     }
     let spec = BaseSpecId::new(upgrade);
-    let mut evm = Evm::new(
+    let mut version = Version::new(spec.into());
+    if !balance_check {
+        BaseTxHandlerHooks::disable_balance_check(&mut version);
+    }
+    let mut evm = Evm::new_with_execution_config(
+        ExecutionConfig::for_spec_and_version(spec, version),
         spec,
         BlockEnv::<BaseEvmTypes>::default(),
         BaseEvmTypes::tx_registry(spec),
@@ -125,7 +138,7 @@ fn run_evm2(fixture: &Fixture, upgrade: BaseUpgrade) -> Outcome {
         let info = evm.state_mut().account_info_untracked(address).unwrap().unwrap_or_default();
         let mut storage = BTreeMap::new();
         for slot in slots {
-            let value = evm.state_mut().storage_slot(address, *slot, false).unwrap().current();
+            let value = evm.state_mut().storage_slot(address, *slot).unwrap().current();
             storage.insert(*slot, value);
         }
         accounts.insert(
@@ -149,6 +162,11 @@ fn run_evm2(fixture: &Fixture, upgrade: BaseUpgrade) -> Outcome {
 
 /// Executes `fixture` through the revm-based `base-common-evm` reference at `upgrade`.
 fn run_revm(fixture: &Fixture, upgrade: BaseUpgrade) -> Outcome {
+    run_revm_with(fixture, upgrade, true)
+}
+
+/// Executes `fixture` through revm, optionally with balance checks disabled (simulation).
+fn run_revm_with(fixture: &Fixture, upgrade: BaseUpgrade, balance_check: bool) -> Outcome {
     let mut db = RevmDb::default();
     for seed in &fixture.seed {
         let mut info =
@@ -166,7 +184,11 @@ fn run_revm(fixture: &Fixture, upgrade: BaseUpgrade) -> Outcome {
             operator_fee_constant: Some(U256::ZERO),
             ..Default::default()
         })
-        .with_cfg(CfgEnv::new_with_spec(RevmBaseSpecId::new(upgrade)));
+        .with_cfg({
+            let mut cfg = CfgEnv::new_with_spec(RevmBaseSpecId::new(upgrade));
+            cfg.disable_balance_check = !balance_check;
+            cfg
+        });
     let mut evm = ctx.build_base();
 
     let kind = match fixture.to {
@@ -276,6 +298,60 @@ fn parity_call_contract_with_sstore() {
         is_system: false,
         compare: vec![(SENDER, vec![]), (target, vec![U256::ZERO])],
     });
+}
+
+#[test]
+fn parity_deposit_sender_is_warm() {
+    // Runtime code: CALLER, EXTCODESIZE, POP, STOP. A cold sender would cost 2,500 extra gas.
+    let target = Address::repeat_byte(0x34);
+    assert_parity(Fixture {
+        seed: vec![Seed {
+            address: target,
+            balance: U256::ZERO,
+            nonce: 1,
+            code: vec![0x33, 0x3b, 0x50, 0x00],
+        }],
+        to: TxKind::Call(target),
+        mint: 1_000,
+        value: U256::ZERO,
+        gas_limit: 100_000,
+        input: vec![],
+        is_system: false,
+        compare: vec![(SENDER, vec![])],
+    });
+}
+
+/// With balance checks disabled (simulation), revm lifts the depositor to at least `value`, so
+/// an unfunded value transfer succeeds instead of failing. A deposit that then fails (a system
+/// transaction, too little intrinsic gas, or a halt) keeps only its mint and nonce bump, not the
+/// lift.
+#[test]
+fn parity_balance_check_disabled_lifts_depositor_to_value() {
+    let target = Address::repeat_byte(0x22);
+    let deposit = |is_system: bool, gas_limit: u64, code: Vec<u8>| Fixture {
+        seed: vec![Seed { address: target, balance: U256::ZERO, nonce: 0, code }],
+        to: TxKind::Call(target),
+        mint: 100,
+        value: U256::from(300),
+        gas_limit,
+        input: vec![],
+        is_system,
+        compare: vec![(SENDER, vec![]), (target, vec![])],
+    };
+    let fixtures = [
+        ("success", deposit(false, 100_000, vec![])),
+        ("system transaction", deposit(true, 100_000, vec![])),
+        ("below intrinsic gas", deposit(false, 1_000, vec![])),
+        // INVALID halts the frame.
+        ("halt", deposit(false, 100_000, vec![0xfe])),
+    ];
+    for (name, fixture) in &fixtures {
+        for upgrade in FORKS {
+            let evm2 = run_evm2_with(fixture, upgrade, false);
+            let revm = run_revm_with(fixture, upgrade, false);
+            assert_eq!(evm2, revm, "{name} deposit outcomes diverged at {upgrade:?}");
+        }
+    }
 }
 
 #[test]

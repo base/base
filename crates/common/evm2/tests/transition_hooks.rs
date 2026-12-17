@@ -95,7 +95,7 @@ fn db_with_valid_proxy() -> InMemoryDB {
     let proxy_code = Bytecode::new_raw(Bytes::from_static(&[0x60, 0x00]));
     db.insert_account_info(
         &Predeploys::BASE_TIME,
-        evm2::AccountInfo::new(U256::ZERO, 0, proxy_code.hash_slow(), proxy_code),
+        evm2::AccountInfo::new(U256::ZERO, 0, proxy_code.hash_slow(), Some(proxy_code)),
     );
     db.insert_account_storage(
         &Predeploys::BASE_TIME,
