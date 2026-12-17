@@ -34,10 +34,17 @@ impl EvmTypesHost for BaseEvmTypes {
 pub struct BaseTxResultExt {
     /// L1 data fee charged for this transaction (zero for deposits).
     pub l1_fee: U256,
+    /// For a Base transaction, the number of leading call phases that committed (the
+    /// receipt's `committedPhases`); `None` for every other transaction type.
+    pub base_tx_committed_phases: Option<u64>,
     /// The gas the transaction metered: what it is charged, and its receipt reports, without
-    /// gas-limit billing. Equal to the billed gas before the feature activates. `None` for deposits. Telemetry for the
+    /// gas-limit billing (for a Base transaction, payer authentication included). Equal to
+    /// the billed gas before the feature activates. `None` for deposits. Telemetry for the
     /// builder's transaction events; nothing on the consensus path reads it.
     pub metered_gas_used: Option<u64>,
+    /// For a Base transaction, the payer-authentication gas (`payer_auth_cost`) reserved and
+    /// billed on top of the sender's `gas_limit`; `None` for every other transaction type.
+    pub payer_auth_gas_reserved: Option<u64>,
 }
 
 /// EVM instance-wide extension state for Base transactions.

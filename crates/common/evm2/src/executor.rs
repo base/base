@@ -1,11 +1,12 @@
 //! Base block executor for EVM2.
 
-use alloy_consensus::{Eip658Value, Receipt, transaction::Recovered};
+use alloy_consensus::{Eip658Value, Receipt, Transaction, transaction::Recovered};
 use alloy_eips::{Encodable2718, eip2718::Typed2718};
 use alloy_primitives::{Address, B256, Bytes};
-use base_common_consensus::{BaseReceipt, DepositReceipt};
+use base_common_consensus::{BASE_TX_TYPE_ID, BaseReceipt, DepositReceipt, TxBaseReceipt};
 use base_common_flz::flz_compress_len;
 use base_common_genesis::BaseFeature;
+use base_execution_base_tx::TxBaseError;
 use evm2::{
     BlockStateAccumulator, Evm, EvmFeatures, PendingState, SpecId, TxResultWithState,
     evm::{BEACON_ROOTS_ADDRESS, HISTORY_STORAGE_ADDRESS, SystemTx},
@@ -14,7 +15,7 @@ use evm2::{
 
 use crate::{
     BaseBlockState, BaseEvmTypes, BaseForkActivations, BaseTime, Canyon, Everest, IntrinsicGas,
-    L1Block, transaction::BaseTxEnvelope,
+    L1Block, TxBaseEnv, transaction::BaseTxEnvelope,
 };
 
 /// Error returned when a block's cumulative gas used would overflow `u64`.
@@ -112,23 +113,6 @@ impl core::fmt::Display for DaFootprintAboveGasLimit {
 
 impl core::error::Error for DaFootprintAboveGasLimit {}
 
-/// Error returned for a Base transaction, whose enshrined execution path this engine does not
-/// implement yet.
-///
-/// The `0x79` receipt commits to the number of call phases that committed, which only the
-/// enshrined execution path can produce, so the transaction is rejected before execution rather
-/// than included with a receipt that disagrees with the reference executor.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TxBaseExecutionUnsupported;
-
-impl core::fmt::Display for TxBaseExecutionUnsupported {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("Base transaction execution is not supported by this engine")
-    }
-}
-
-impl core::error::Error for TxBaseExecutionUnsupported {}
-
 /// Block context that is not part of the EVM block environment: the inputs of the pre-execution
 /// system calls and the header fields block assembly copies through.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -198,6 +182,9 @@ impl BaseExecutedTx {
                 deposit_nonce: self.deposit_nonce,
                 deposit_receipt_version: is_canyon_active.then_some(1),
             })
+        } else if let Some(committed_phases) = result.ext.base_tx_committed_phases {
+            debug_assert_eq!(self.ty, BASE_TX_TYPE_ID);
+            BaseReceipt::Base(TxBaseReceipt::new(receipt, committed_phases))
         } else {
             match self.ty {
                 1 => BaseReceipt::Eip2930(receipt),
@@ -360,7 +347,7 @@ impl<'a, S: BaseBlockState> BaseBlockExecutor<'a, S> {
         tx: &Recovered<BaseTxEnvelope>,
     ) -> HandlerResult<BaseExecutedTx> {
         self.execute_transaction_without_commit_with_da_fallback(tx, || match tx.inner() {
-            BaseTxEnvelope::Base(tx) => tx.encoded_2718(),
+            BaseTxEnvelope::Base(tx) => tx.signed.encoded_2718(),
             BaseTxEnvelope::Standard { .. } | BaseTxEnvelope::Deposit(_) => Vec::new(),
         })
     }
@@ -368,7 +355,7 @@ impl<'a, S: BaseBlockState> BaseBlockExecutor<'a, S> {
     /// Checks `tx` against the block's remaining gas and DA footprint, then executes it without
     /// committing its state changes.
     ///
-    /// `eth_simulateV1` passes a standard transaction with an empty envelope. With fee charging on,
+    /// `eth_simulateV1` passes a non-deposit transaction with an empty envelope. With fee charging on,
     /// `da_fallback` supplies the EIP-2718 bytes that price its L1 data fee, operator fee, and
     /// Jovian DA footprint, as in revm. With fee charging off, the envelope stays empty so no fee
     /// is credited, and `da_fallback` only sizes the DA footprint.
@@ -377,21 +364,29 @@ impl<'a, S: BaseBlockState> BaseBlockExecutor<'a, S> {
         tx: &Recovered<BaseTxEnvelope>,
         da_fallback: impl FnOnce() -> Vec<u8>,
     ) -> HandlerResult<BaseExecutedTx> {
+        // A block includes what it executes, so it must never run an unverified read-only
+        // Base transaction simulation, which skips signature checks and fee settlement.
+        if tx.as_base_tx().is_some_and(|tx| tx.simulation.is_some()) {
+            return Err(HandlerError::external(TxBaseError::invalid(
+                "Base transaction simulation in block execution",
+            )));
+        }
         let mut da_fallback = Some(da_fallback);
-        let priced;
-        let tx = match tx.inner() {
-            BaseTxEnvelope::Standard { tx: inner, enveloped }
-                if enveloped.is_empty() && self.evm.feature(EvmFeatures::FEE_CHARGE) =>
-            {
-                let bytes = da_fallback.take().map(|fallback| fallback()).unwrap_or_default();
-                priced = Recovered::new_unchecked(
-                    BaseTxEnvelope::Standard { tx: inner.clone(), enveloped: bytes.into() },
-                    tx.signer(),
-                );
-                &priced
-            }
-            _ => tx,
+        let fee_charge = self.evm.feature(EvmFeatures::FEE_CHARGE);
+        let mut fallback = || -> Bytes {
+            da_fallback.take().map(|fallback| fallback()).unwrap_or_default().into()
         };
+        let priced = match tx.inner() {
+            BaseTxEnvelope::Standard { tx, enveloped } if fee_charge && enveloped.is_empty() => {
+                Some(BaseTxEnvelope::Standard { tx: tx.clone(), enveloped: fallback() })
+            }
+            BaseTxEnvelope::Base(tx) if fee_charge && tx.enveloped.is_empty() => {
+                Some(BaseTxEnvelope::Base(TxBaseEnv { enveloped: fallback(), ..tx.clone() }))
+            }
+            _ => None,
+        }
+        .map(|envelope| Recovered::new_unchecked(envelope, tx.signer()));
+        let tx = priced.as_ref().unwrap_or(tx);
         let ty = tx.ty();
         let is_deposit = tx.is_deposit();
         let spec = self.evm.config_spec_id();
@@ -402,7 +397,8 @@ impl<'a, S: BaseBlockState> BaseBlockExecutor<'a, S> {
         // deposits are exempt (the reference's `is_regolith || !is_deposit` guard).
         let mut reserved_gas = tx.gas_limit();
         if let Some(base_tx) = tx.as_base_tx() {
-            reserved_gas = reserved_gas.saturating_add(IntrinsicGas::payer_auth_cost_of(base_tx));
+            reserved_gas =
+                reserved_gas.saturating_add(IntrinsicGas::payer_auth_cost_of(&base_tx.signed));
         }
         let block_gas_limit = self.evm.block().gas_limit.saturating_to::<u64>();
         let block_available_gas = block_gas_limit.saturating_sub(self.gas_used);
@@ -412,11 +408,6 @@ impl<'a, S: BaseBlockState> BaseBlockExecutor<'a, S> {
                 transaction_gas_limit: reserved_gas,
                 block_available_gas,
             }));
-        }
-
-        // Reject before anything, such as the L1 fee parameter read below, touches block state.
-        if tx.as_base_tx().is_some() {
-            return Err(HandlerError::external(TxBaseExecutionUnsupported));
         }
 
         // From Jovian, each non-deposit transaction's DA footprint is metered against the block's

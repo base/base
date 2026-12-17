@@ -15,7 +15,7 @@ mod base_time;
 pub use base_time::{BaseTime, BaseTimeTransitionError};
 
 mod transaction;
-pub use transaction::BaseTxEnvelope;
+pub use transaction::{BaseTxEnvelope, TxBaseEnv, TxBaseSimulation, TxBaseSimulationMode};
 
 mod handler;
 pub use handler::BaseTxHandlerHooks;
@@ -29,8 +29,10 @@ mod executor;
 pub use executor::{
     BaseBlockExecutionCtx, BaseBlockExecutor, BaseExecutedTx, BlockExecutionResult,
     BlockGasLimitExceeded, CumulativeGasOverflow, DaFootprintAboveGasLimit, PreExecutionError,
-    TxBaseExecutionUnsupported,
 };
+
+mod base_tx;
+pub use base_tx::{Evm2CallHost, TxBaseHandler, TxBasePrepared, TxBaseSettlement};
 
 mod registry;
 

@@ -47,15 +47,33 @@ transaction registry and static handler hooks. This crate defines that family fo
   layers the stateful native precompiles on top, gated like the revm `BasePrecompiles`: the B-20
   factory and tokens, the policy registry, and the activation registry from Beryl, and the
   Base transaction `TxContext` and `NonceManager` from Cobalt.
+- **Base transactions** (type `0x79`, Everest onward): [`TxBaseHandler`] executes them
+  through the engine-neutral pipeline in `base-execution-base-tx` (shared with the revm
+  reference): sender/payer and account-change authorization, account creation, configuration
+  changes and delegation, the 2D nonce manager and the nonce-free replay ring with the
+  millisecond validity window, the Base transaction intrinsic gas schedule, a worst-case payer pre-charge
+  (gas, L1 data fee, operator fee), phased calls that commit or revert in order, and settlement
+  (refund cap, EIP-7623 floor, vault credits; under gas-limit billing, the reserved
+  `gas_limit + payer_auth_cost` budget). The receipt is an `TxBaseReceipt` carrying
+  `committedPhases`, reported through [`BaseTxResultExt::base_tx_committed_phases`]. The envelope
+  ([`TxBaseEnv`]) carries the EIP-2718 bytes that price the L1 data fee and the DA footprint;
+  intrinsic gas is priced from the signed transaction.
+- **Base transaction simulation** for RPC: an envelope built with `BaseTxEnvelope::base_tx_simulation`
+  runs the calls from the recovered signer without verifying signatures, validating the nonce, or
+  settling fees. It advances the nonce as inclusion would, so the calls see the bump, then rolls
+  all state back, the nonce included, while keeping the logs. The block executor rejects it,
+  so a simulation is never included.
+  [`TxBaseSimulationMode::Call`] reports one run's metered gas (`eth_call`);
+  [`TxBaseSimulationMode::Estimate`] reports the smallest gas limit at which the calls succeed
+  (`eth_estimateGas`). Execute it with `Evm::call_tx`.
 - **Base transaction primitives**: the [`NonceManager`] storage layout (untracked reads and increment)
   and the intrinsic-gas schedule re-exported from `base-common-base-tx`.
 
 ## Pending
 
-- **Base transactions** (type `0x79`): the block executor rejects them with
-  [`TxBaseExecutionUnsupported`] before execution, because only the enshrined execution path can
-  produce the `committedPhases` receipt. The executor already reserves the payer's
-  authentication gas for them.
+- **Base transaction tracing**: an inspector sees each Base transaction call as its own top-level frame, and
+  estimation probes are inspected too. The revm reference wraps the calls in one synthetic root
+  frame and hides the probes.
 
 ## Parity tests
 
