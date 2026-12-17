@@ -13,7 +13,6 @@ use crate::{BaseSpecId, BaseTxEnvelope};
 /// extension), and L1-fee result data ([`BaseTxResultExt`]) into EVM2's
 /// [`EvmTypesHost`]. The spec schedule is driven by the Base fork schedule
 /// ([`BaseSpecId`]), which maps each Base upgrade to the governing EVM2 spec.
-/// Not wired into the node.
 #[derive(Clone, Copy, Debug)]
 pub struct BaseEvmTypes;
 
@@ -35,6 +34,10 @@ impl EvmTypesHost for BaseEvmTypes {
 pub struct BaseTxResultExt {
     /// L1 data fee charged for this transaction (zero for deposits).
     pub l1_fee: U256,
+    /// The gas the transaction metered: what it is charged, and its receipt reports, without
+    /// gas-limit billing. Equal to the billed gas before the feature activates. `None` for deposits. Telemetry for the
+    /// builder's transaction events; nothing on the consensus path reads it.
+    pub metered_gas_used: Option<u64>,
 }
 
 /// EVM instance-wide extension state for Base transactions.
@@ -52,4 +55,17 @@ pub struct BaseEvmExt {
     /// Operator fee charged upfront (on the gas limit) for the transaction currently executing;
     /// its unused portion is refunded at settlement.
     pub operator_fee: U256,
+    /// The L2 block number and the L1 fee parameters
+    /// [`L1Block::ensure_fee_params`](crate::L1Block::ensure_fee_params) loaded into the block
+    /// environment extension, or `None` until it does.
+    ///
+    /// Like the revm reference's `L1BlockInfo`, the cache key and the values are kept together:
+    /// the parameters are read from the `L1Block` predeploy once per block, at its first
+    /// non-deposit transaction, and reused only while the block environment still holds them at
+    /// that number. Replacing the block environment, even at the same height, reloads them.
+    pub l1_fee_params: Option<(U256, L1FeeParams)>,
+    /// The `FastLZ` compressed size of the executing transaction's EIP-2718 bytes, when the
+    /// block executor already computed it for the Jovian DA footprint. Taken by the L1 data fee
+    /// so the hot path compresses each transaction once; cleared after every transaction.
+    pub tx_fastlz_size: Option<u32>,
 }
