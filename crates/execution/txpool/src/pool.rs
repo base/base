@@ -39,11 +39,11 @@ use tokio::{
 use tracing::{debug, warn};
 
 use crate::{
-    Admission, BasePooledTx, BaseTransactionValidator, DormancyBuild, DormancyWake, FeeCaps,
-    GuardLimits, GuardMetrics, InvalidationCause, InvalidationKey, LimitRejection, MempoolGuard,
-    ParkableBestTransactions, ParkableTransactionPool, ParkedBestTransactions, PoolStore,
-    StateDiffInvalidation, UnixMillis, ValidityPoolFullReason, ValidityPoolLimits,
-    ValidityPoolMetrics, WokenLane,
+    Admission, BasePooledTx, BaseTransactionValidator, BaseTxPoolError, DormancyBuild,
+    DormancyWake, FeeCaps, GuardLimits, GuardMetrics, InvalidationCause, InvalidationKey,
+    LimitRejection, MempoolGuard, ParkableBestTransactions, ParkableTransactionPool,
+    ParkedBestTransactions, PoolStore, StateDiffInvalidation, UnixMillis, ValidityPoolFullReason,
+    ValidityPoolLimits, ValidityPoolMetrics, WokenLane,
     best::{BridgedDescendants, MergeBestTransactions},
     two_d_nonce_pool::{
         Bid, InsertOutcome, LaneCursor, LaneId, LaneUpdate, SidecarLimits, TwoDNoncePool,
@@ -1456,6 +1456,18 @@ where
             // not finished, so this validation may predate the block.
             if admission_guard.contains(&hash) {
                 return Err(PoolError::new(hash, PoolErrorKind::AlreadyImported));
+            }
+            if let Some(bound) = block_expiry_bound
+                && self.block_expiry.read().is_expired(bound)
+            {
+                return Err(PoolError::new(
+                    hash,
+                    PoolErrorKind::InvalidTransaction(InvalidPoolTransactionError::other(
+                        BaseTxPoolError::TxBaseValidation {
+                            reason: "validity transaction block expiry passed before admission",
+                        },
+                    )),
+                ));
             }
             self.ensure_base_tx_fits_block_gas_limit(hash, &validated)?;
         }
@@ -3998,6 +4010,19 @@ mod tests {
         Arc::new(FixedBuilderHead(Some(BuilderBuildTarget::new(block_number, 2_000))))
     }
 
+    #[derive(Debug)]
+    struct FailingBuilderHead;
+
+    impl BuilderHead for FailingBuilderHead {
+        fn build_target(&self) -> Result<Option<BuilderBuildTarget>, BuilderHeadError> {
+            Err(BuilderHeadError::new("canonical head unavailable"))
+        }
+    }
+
+    fn failing_head() -> Arc<dyn BuilderHead> {
+        Arc::new(FailingBuilderHead)
+    }
+
     fn validity_handler(
         pool: &IntegrationPool,
     ) -> BuilderApiImpl<IntegrationPool, TransactionValidity> {
@@ -4076,6 +4101,119 @@ mod tests {
         assert!(error.message().contains("expired"), "unexpected error: {error}");
         assert!(in_validity_pool(&pool, victim_hash), "live victim must stay pooled");
         assert!(!in_validity_pool(&pool, attacker_hash), "stale attacker must not enter");
+        assert_eq!(pool.validity_pool_occupancy().0, 1);
+    }
+
+    /// A configured head source that reports no canonical head must fail closed on single insert.
+    #[tokio::test]
+    async fn rpc_insert_rejects_validity_transaction_when_configured_head_is_none() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let tx = signed_1559_with_fees(&signer, 0, 1_000, 0);
+        let hash = *tx.hash();
+        let handler = validity_handler(&pool).with_builder_head(Arc::new(FixedBuilderHead(None)));
+
+        let error = handler
+            .insert_validated_transaction(forwarded(&tx, expiry_predicates()))
+            .await
+            .expect_err("configured head returning None must fail closed");
+
+        assert_eq!(error.code(), jsonrpsee::types::ErrorCode::InternalError.code());
+        assert!(
+            error.message().contains("builder head is unavailable"),
+            "unexpected error: {error}"
+        );
+        assert!(!in_validity_pool(&pool, hash));
+    }
+
+    /// A configured head source that reports no canonical head must fail closed per batch entry.
+    #[tokio::test]
+    async fn rpc_batch_insert_rejects_validity_transaction_when_configured_head_is_none() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let tx = signed_1559_with_fees(&signer, 0, 1_000, 0);
+        let hash = *tx.hash();
+        let handler = validity_handler(&pool).with_builder_head(Arc::new(FixedBuilderHead(None)));
+
+        let results = handler
+            .insert_validated_transactions(vec![forwarded(&tx, expiry_predicates())])
+            .await
+            .unwrap();
+
+        assert_eq!(results.len(), 1);
+        let error = results[0].as_ref().expect("configured head returning None must fail closed");
+        assert_eq!(error.code(), jsonrpsee::types::ErrorCode::InternalError.code());
+        assert!(
+            error.message().contains("builder head is unavailable"),
+            "unexpected error: {error}"
+        );
+        assert!(!in_validity_pool(&pool, hash));
+    }
+
+    /// A head-resolution failure stays on each validity entry and ordinary entries still admit.
+    #[tokio::test]
+    async fn rpc_batch_head_error_is_per_entry_and_admits_ordinary_transaction() {
+        let (pool, client) = build_integration_pool();
+        let validity_signer = funded_signer(&client);
+        let ordinary_signer = funded_signer(&client);
+        let validity_tx = signed_1559_with_fees(&validity_signer, 0, 1_000, 0);
+        let ordinary_tx = signed_1559_with_fees(&ordinary_signer, 0, 1_000, 0);
+        let validity_hash = *validity_tx.hash();
+        let ordinary_hash = *ordinary_tx.hash();
+        let handler = validity_handler(&pool).with_builder_head(failing_head());
+
+        let results = handler
+            .insert_validated_transactions(vec![
+                forwarded(&validity_tx, expiry_predicates()),
+                forwarded(&ordinary_tx, Vec::new()),
+            ])
+            .await
+            .expect("head resolution failure must not fail the whole batch");
+
+        assert_eq!(results.len(), 2);
+        let error = results[0].as_ref().expect("validity entry must carry the head error");
+        assert_eq!(error.code(), jsonrpsee::types::ErrorCode::InternalError.code());
+        assert!(
+            error.message().contains("canonical head unavailable"),
+            "unexpected error: {error}"
+        );
+        assert!(results[1].is_none(), "ordinary entry must succeed");
+        assert!(!in_validity_pool(&pool, validity_hash));
+        assert!(pool.get(&ordinary_hash).is_some(), "ordinary transaction must be pooled");
+    }
+
+    /// A validated validity transaction delayed past the maintenance that drained its deadline
+    /// must not enter the pool or displace a live lower-ranked transaction.
+    #[tokio::test]
+    async fn delayed_validity_admission_rejects_bound_expired_by_maintenance() {
+        let (pool, client) = one_validity_slot_pool();
+        let victim_signer = funded_signer(&client);
+        let attacker_signer = funded_signer(&client);
+        let victim = validity_1559(&victim_signer, 0, 1_000);
+        let victim_hash = *victim.hash();
+        add(&pool, victim).await;
+        let attacker = signed_1559_with_fees(&attacker_signer, 0, 2_000, 2_000)
+            .with_validity_predicates(vec![validity_bound(10)]);
+        let attacker_hash = *attacker.hash();
+        let balance_epoch = pool.validity.pool.read().balance_epoch();
+        let stale =
+            pool.validator().validate_transaction(TransactionOrigin::External, attacker).await;
+        assert!(stale.is_valid());
+
+        // Canonical maintenance drains deadlines through block 10 before admission runs.
+        pool.expire_by_block(10);
+        let error = pool
+            .add_validated_lane_transaction(
+                PoolStore::Validity,
+                stale,
+                TransactionOrigin::External,
+                balance_epoch,
+            )
+            .expect_err("delayed expired validity insert must be rejected");
+
+        assert!(matches!(error.kind, PoolErrorKind::InvalidTransaction(_)), "{error:?}");
+        assert!(in_validity_pool(&pool, victim_hash), "live victim must stay pooled");
+        assert!(!in_validity_pool(&pool, attacker_hash), "expired attacker must not enter");
         assert_eq!(pool.validity_pool_occupancy().0, 1);
     }
 

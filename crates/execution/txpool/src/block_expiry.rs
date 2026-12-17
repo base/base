@@ -12,6 +12,8 @@ pub struct BlockExpiryIndex {
     by_block: BTreeMap<u64, HashSet<TxHash>>,
     /// Reverse map for replacement, inclusion and explicit removal.
     by_hash: HashMap<TxHash, u64>,
+    /// Highest block whose deadlines have been drained.
+    expired_through: Option<u64>,
 }
 
 impl BlockExpiryIndex {
@@ -41,6 +43,8 @@ impl BlockExpiryIndex {
 
     /// Removes deadlines at or before `committed_block`, since they cannot hold in the next block.
     pub fn drain_expired(&mut self, committed_block: u64) -> Vec<TxHash> {
+        self.expired_through =
+            Some(self.expired_through.map_or(committed_block, |prior| prior.max(committed_block)));
         let Some(next_block) = committed_block.checked_add(1) else {
             self.by_block.clear();
             return std::mem::take(&mut self.by_hash).into_keys().collect();
@@ -55,6 +59,12 @@ impl BlockExpiryIndex {
             }
         }
         expired
+    }
+
+    /// Returns whether `last_valid_block` has been reached by drained canonical progress.
+    #[must_use]
+    pub const fn is_expired(&self, last_valid_block: u64) -> bool {
+        matches!(self.expired_through, Some(committed) if last_valid_block <= committed)
     }
 
     /// Returns the number of tracked transactions.

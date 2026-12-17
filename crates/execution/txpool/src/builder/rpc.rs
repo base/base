@@ -100,7 +100,9 @@ impl BuilderHeadError {
 
 /// Source of the builder's own canonical head for validity block-bound checks.
 pub trait BuilderHead: core::fmt::Debug + Send + Sync + 'static {
-    /// Returns the builder's next block target, or `None` before genesis is committed.
+    /// Returns the builder's next block target, or `None` when it cannot be resolved yet.
+    ///
+    /// Callers must fail closed on `None` for validity-bearing inserts.
     fn build_target(&self) -> Result<Option<BuilderBuildTarget>, BuilderHeadError>;
 }
 
@@ -125,10 +127,8 @@ where
         let header = self
             .provider
             .latest_header()
-            .map_err(|error| BuilderHeadError::new(error.to_string()))?;
-        let Some(header) = header else {
-            return Ok(None);
-        };
+            .map_err(|error| BuilderHeadError::new(error.to_string()))?
+            .ok_or_else(|| BuilderHeadError::new("canonical head is unavailable"))?;
         let latest_timestamp = header.timestamp();
         let next_legacy_timestamp =
             latest_timestamp.saturating_add(LEGACY_BLOCK_INTERVAL_MILLIS / 1_000);
@@ -308,7 +308,7 @@ where
         let mut results = vec![None; txs.len()];
         let mut admitted = Vec::with_capacity(txs.len());
         let mut batch = Vec::with_capacity(txs.len());
-        let mut build_target: Option<Option<BuilderBuildTarget>> = None;
+        let mut build_target: Option<Result<BuilderBuildTarget, ErrorObjectOwned>> = None;
         for (index, tx) in txs.into_iter().enumerate() {
             match self.prepare_insert(tx) {
                 Ok((origin, pool_tx, metering)) => {
@@ -320,12 +320,19 @@ where
                         continue;
                     }
                     if !pool_tx.validity_conditions().is_empty() {
-                        let target = match build_target {
-                            Some(target) => target,
+                        let target = match &build_target {
+                            Some(target) => target.clone(),
                             None => {
-                                let target = self.resolve_builder_build_target()?;
-                                build_target = Some(target);
-                                target
+                                let resolved = self.resolve_builder_build_target();
+                                build_target = Some(resolved.clone());
+                                resolved
+                            }
+                        };
+                        let target = match target {
+                            Ok(target) => target,
+                            Err(error) => {
+                                results[index] = Some(error);
+                                continue;
                             }
                         };
                         if let Err(error) = Self::validate_block_expiry(&pool_tx, target) {
@@ -421,9 +428,9 @@ where
     }
 
     /// Revalidates a forwarded transaction's validity block bounds against the builder's own
-    /// next block target, so an already-expired bound cannot enter the pool or evict a live
-    /// transaction. A canonical head commit racing between this read and pool admission is
-    /// cleaned up by the pool's block-expiry index on commit.
+    /// next block target before pool admission. Pool admission rechecks the bound against the
+    /// latest drained canonical block under the admission lock, so a transaction expired by
+    /// maintenance is rejected before it can enter the pool or evict a pooled transaction.
     fn validate_validity_block_expiry(&self, pool_tx: &BasePooledTransaction) -> RpcResult<()> {
         if pool_tx.validity_conditions().is_empty() {
             return Ok(());
@@ -433,7 +440,7 @@ where
     }
 
     /// Returns the builder's next block target from its canonical head.
-    fn resolve_builder_build_target(&self) -> RpcResult<Option<BuilderBuildTarget>> {
+    fn resolve_builder_build_target(&self) -> RpcResult<BuilderBuildTarget> {
         let Some(head) = &self.builder_head else {
             return Err(ErrorObjectOwned::owned(
                 ErrorCode::InternalError.code(),
@@ -441,28 +448,30 @@ where
                 None::<()>,
             ));
         };
-        head.build_target().map_err(|error| {
+        let target = head.build_target().map_err(|error| {
             ErrorObjectOwned::owned(ErrorCode::InternalError.code(), error.to_string(), None::<()>)
+        })?;
+        target.ok_or_else(|| {
+            ErrorObjectOwned::owned(
+                ErrorCode::InternalError.code(),
+                "builder head is unavailable to validate validity block expiry",
+                None::<()>,
+            )
         })
     }
 
     /// Checks a validity-bearing transaction's block bounds against `target`.
     fn validate_block_expiry(
         pool_tx: &BasePooledTransaction,
-        target: Option<BuilderBuildTarget>,
+        target: BuilderBuildTarget,
     ) -> RpcResult<()> {
-        let validation = target.map_or_else(
-            || ValidityPredicate::validate_has_block_expiry(pool_tx.validity_predicates()),
-            |target| {
-                ValidityPredicate::validate_block_expiry_bounds(
-                    pool_tx.validity_predicates(),
-                    target.block_number,
-                    DEFAULT_MAX_VALIDITY_EXPIRY_SECS,
-                    target.block_interval_millis,
-                )
-            },
-        );
-        validation.map_err(|error| {
+        ValidityPredicate::validate_block_expiry_bounds(
+            pool_tx.validity_predicates(),
+            target.block_number,
+            DEFAULT_MAX_VALIDITY_EXPIRY_SECS,
+            target.block_interval_millis,
+        )
+        .map_err(|error| {
             debug!(error = ?error, "rejected validity transaction block expiry at builder insert");
             ErrorObjectOwned::owned(ErrorCode::InvalidParams.code(), error.to_string(), None::<()>)
         })
@@ -785,7 +794,8 @@ mod tests {
         assert_eq!(error.code(), ErrorCode::InternalError.code());
         assert!(error.message().contains("builder head is unavailable"));
 
-        let error = handler.insert_validated_transactions(vec![tx]).await.unwrap_err();
+        let results = handler.insert_validated_transactions(vec![tx]).await.unwrap();
+        let error = results[0].as_ref().expect("validity entry must fail closed");
         assert_eq!(error.code(), ErrorCode::InternalError.code());
         assert!(error.message().contains("builder head is unavailable"));
     }
