@@ -395,14 +395,16 @@ where
 #[cfg(test)]
 mod tests {
     use alloy_consensus::{SignableTransaction, TxEip1559, transaction::SignerRecoverable};
-    use alloy_eips::eip2718::Encodable2718;
+    use alloy_eips::{eip2718::Encodable2718, eip7825::MAX_TX_GAS_LIMIT_OSAKA};
     use alloy_primitives::{Address, TxKind, U256, bytes, hex::decode};
     use alloy_signer::SignerSync;
     use base_common_chains::ChainConfig;
     use base_common_consensus::{BasePrimitives, BaseTransactionSigned, BaseTxEnvelope, TxDeposit};
     use base_execution_chainspec::BaseChainSpec;
     use base_execution_evm::BaseEvmConfig;
-    use base_test_utils::Account;
+    use base_test_utils::{
+        Account, DEVNET_CHAIN_ID, build_test_genesis_azul, build_test_genesis_everest,
+    };
     use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
     use reth_transaction_pool::{
         TransactionOrigin, TransactionValidationOutcome, blobstore::InMemoryBlobStore,
@@ -423,6 +425,56 @@ mod tests {
         "000000000000000000000000d3f2c5afb2d76f5579f326b0cd7da5f5a4126c35",
         "00004e2000000000000001f4",
     );
+
+    #[tokio::test]
+    async fn everest_admission_prices_intrinsic_gas_and_caps_only_regular_gas_at_osaka_limit() {
+        let signer = Account::Alice.signer();
+        let sender = signer.address();
+        let recipient = Address::repeat_byte(0xee);
+        for (genesis, everest) in
+            [(build_test_genesis_azul(), false), (build_test_genesis_everest(), true)]
+        {
+            let chain_spec = Arc::new(BaseChainSpec::from_genesis(genesis));
+            let client = MockEthProvider::<BasePrimitives>::new()
+                .with_chain_spec(Arc::clone(&chain_spec))
+                .with_genesis_block();
+            client.add_account(sender, ExtendedAccount::new(0, U256::from(10u64.pow(18))));
+            let inner =
+                EthTransactionValidatorBuilder::new(client, BaseEvmConfig::base(chain_spec))
+                    .build(InMemoryBlobStore::default());
+            let validator =
+                BaseTransactionValidator::with_block_info(inner, BaseL1BlockInfo::default())
+                    .require_l1_data_gas_fee(false);
+            for (to, value, gas_limit, accepted) in [
+                (sender, 1u64, 12_000, everest),
+                (recipient, 0, 14_999, false),
+                (recipient, 0, 15_000, everest),
+                (recipient, 1, 15_000, false),
+                (recipient, 1, 21_000, true),
+                (recipient, 0, MAX_TX_GAS_LIMIT_OSAKA + 1, everest),
+            ] {
+                let tx = TxEip1559 {
+                    chain_id: DEVNET_CHAIN_ID,
+                    gas_limit,
+                    max_fee_per_gas: 1_000,
+                    to: TxKind::Call(to),
+                    value: U256::from(value),
+                    ..Default::default()
+                };
+                let signature = signer.sign_hash_sync(&tx.signature_hash()).unwrap();
+                let envelope = BaseTxEnvelope::Eip1559(tx.into_signed(signature));
+                let len = envelope.encode_2718_len();
+                let pooled: BasePooledTransaction =
+                    BasePooledTransaction::new(envelope.try_into_recovered().unwrap(), len);
+                let outcome = validator.validate_one(TransactionOrigin::External, pooled).await;
+                assert_eq!(
+                    outcome.is_valid(),
+                    accepted,
+                    "everest={everest}, to={to}, value={value}, gas_limit={gas_limit}: {outcome:?}"
+                );
+            }
+        }
+    }
 
     /// Regression test for `HackerOne` #74725.
     ///

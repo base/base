@@ -83,6 +83,8 @@ where
 
         Ok(BlockEnv::<BaseEvmTypes> {
             number: U256::from(parent_header.number + 1),
+            // Base slots follow L2 block numbers, including subsecond blocks.
+            slot_num: U256::from(parent_header.number + 1),
             beneficiary: payload_attrs.payload_attributes.suggested_fee_recipient,
             timestamp: U256::from(payload_attrs.payload_attributes.timestamp),
             gas_limit: U256::from(payload_attrs.gas_limit.ok_or(ExecutorError::MissingGasLimit)?),

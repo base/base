@@ -124,6 +124,7 @@ pub fn validate_block_post_execution<R: DepositReceiptExt>(
     receipt_root_bloom: Option<(B256, Bloom)>,
 ) -> Result<(), ConsensusError> {
     let timestamp = header.timestamp();
+    let amsterdam = chain_spec.is_everest_active_at_timestamp(timestamp);
     let trust_precomputed_receipt_root =
         should_trust_precomputed_receipt_root(&chain_spec, timestamp);
 
@@ -187,12 +188,15 @@ pub fn validate_block_post_execution<R: DepositReceiptExt>(
         }
     }
 
-    // Check if gas used matches the value set in header.
-    let cumulative_gas_used =
-        receipts.last().map(|receipt| receipt.cumulative_gas_used()).unwrap_or(0);
-    if header.gas_used() != cumulative_gas_used {
+    // Amsterdam meters block capacity separately from the gas billed in receipts.
+    let block_gas_used = if amsterdam {
+        result.gas_used
+    } else {
+        receipts.last().map(|receipt| receipt.cumulative_gas_used()).unwrap_or(0)
+    };
+    if header.gas_used() != block_gas_used {
         return Err(ConsensusError::BlockGasUsed {
-            gas: GotExpected { got: cumulative_gas_used, expected: header.gas_used() },
+            gas: GotExpected { got: block_gas_used, expected: header.gas_used() },
             gas_spent_by_tx: gas_spent_by_transactions(receipts),
         });
     }
@@ -642,6 +646,32 @@ mod tests {
 
         body.withdrawals.take();
         validate_body_against_header_base(&chainspec, &body, &header).unwrap_err();
+    }
+
+    #[test]
+    fn everest_validates_metered_block_gas_instead_of_billed_receipts() {
+        let mut chain = jovian_chainspec();
+        let activation = JOVIAN_TIMESTAMP + BLOCK_TIME_SECONDS;
+        chain.set_fork(BaseUpgrade::Everest, ForkCondition::Timestamp(activation));
+        let result = BlockExecutionResult::<BaseReceipt> {
+            receipts: vec![deposit_receipt()],
+            gas_used: 42_000,
+            ..Default::default()
+        };
+        for timestamp in [JOVIAN_TIMESTAMP, activation] {
+            let mut header = canonical_header(timestamp, &result.receipts);
+            header.blob_gas_used = Some(0);
+            let billed = header.gas_used;
+            for gas_used in [billed, result.gas_used] {
+                header.gas_used = gas_used;
+                let validation = validate_block_post_execution(&header, &chain, &result, None);
+                if (timestamp == activation) == (gas_used == result.gas_used) {
+                    validation.unwrap();
+                } else {
+                    assert!(matches!(validation, Err(ConsensusError::BlockGasUsed { .. })));
+                }
+            }
+        }
     }
 
     #[test]

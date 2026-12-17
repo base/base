@@ -338,6 +338,21 @@ mod tests {
     }
 
     #[test]
+    fn everest_enables_amsterdam_and_uses_l2_number_for_slot() {
+        let mut chain = BaseChainSpec::mainnet();
+        chain.set_fork(BaseUpgrade::Denim, reth_chainspec::ForkCondition::Timestamp(1));
+        chain.set_fork(BaseUpgrade::Everest, reth_chainspec::ForkCondition::Timestamp(10));
+        let config = BaseEvmConfig::base(Arc::new(chain));
+        for (timestamp, number) in [(9, 41), (10, 42), (10, 43)] {
+            let env = config.evm_env(&Header { timestamp, number, ..Default::default() }).unwrap();
+            assert_eq!(env.version.feature(evm2::EvmFeatures::EIP8037), timestamp >= 10);
+            if timestamp >= 10 {
+                assert_eq!(env.block.slot_num, U256::from(number));
+            }
+        }
+    }
+
+    #[test]
     fn test_fill_cfg_and_block_env() {
         // Create a default header
         let header = Header::default();

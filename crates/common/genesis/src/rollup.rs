@@ -163,6 +163,10 @@ impl EthereumHardforks for RollupConfig {
             self.upgrade_activation_timestamp(BaseUpgrade::Azul)
                 .map(ForkCondition::Timestamp)
                 .unwrap_or(ForkCondition::Never)
+        } else if fork == EthereumHardfork::Amsterdam {
+            self.upgrade_activation_timestamp(BaseUpgrade::Everest)
+                .map(ForkCondition::Timestamp)
+                .unwrap_or(ForkCondition::Never)
         } else {
             ForkCondition::Never
         }

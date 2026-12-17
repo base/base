@@ -104,7 +104,7 @@ use reth_node_core::version::{CLIENT_CODE, version_metadata};
 use reth_payload_builder::PayloadStore;
 use reth_rpc_engine_api::{EngineApi, EngineCapabilities};
 
-use crate::CLIENT_NAME;
+use crate::{BaseEngineForks, CLIENT_NAME};
 
 /// Builder for basic [`BaseEngineApi`] implementation.
 #[derive(Debug, Default, Clone)]
@@ -137,7 +137,7 @@ where
         <N::Types as NodeTypes>::Payload,
         N::Pool,
         EV::Validator,
-        <N::Types as NodeTypes>::ChainSpec,
+        BaseEngineForks<Arc<<N::Types as NodeTypes>::ChainSpec>>,
     >: base_common_network::BaseEngineApi + Send + Sync + 'static,
 {
     type EngineApi = BaseEngineApi<
@@ -145,7 +145,7 @@ where
         <N::Types as NodeTypes>::Payload,
         N::Pool,
         EV::Validator,
-        <N::Types as NodeTypes>::ChainSpec,
+        BaseEngineForks<Arc<<N::Types as NodeTypes>::ChainSpec>>,
     >;
 
     async fn build_engine_api(self, ctx: &AddOnsContext<'_, N>) -> eyre::Result<Self::EngineApi> {
@@ -158,7 +158,7 @@ where
         };
         let inner = EngineApi::new(
             ctx.node.provider().clone(),
-            Arc::clone(&ctx.config.chain),
+            Arc::new(BaseEngineForks(Arc::clone(&ctx.config.chain))),
             ctx.beacon_engine_handle.clone(),
             PayloadStore::new(ctx.node.payload_builder_handle().clone()),
             ctx.node.pool().clone(),

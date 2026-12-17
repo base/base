@@ -38,6 +38,8 @@ impl BaseEvmEnvBuilder {
         let version = Self::cfg_env(spec, header.timestamp, chain_spec);
         let block = BlockEnv::<BaseEvmTypes> {
             number: U256::from(header.number),
+            // Base slots follow L2 block numbers, including subsecond blocks.
+            slot_num: U256::from(header.number),
             beneficiary: header.beneficiary,
             timestamp: U256::from(header.timestamp),
             prevrandao: header.mix_hash.into(),

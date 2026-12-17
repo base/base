@@ -190,6 +190,8 @@ impl TxHandlerHooks<BaseEvmTypes> for BaseTxHandlerHooks {
         }
         // Everest bills the entire reservation, including the portion ordinarily refunded.
         if host.config_spec_id().is_feature_enabled(BaseFeature::GasLimitBilling) {
+            // Capacity uses pre-refund execution, not the amount billed to the sender.
+            result.ext.regular_gas = Some(result.execution_gas_spent());
             result.total_gas_spent = limit;
             result.refunded = 0;
         }

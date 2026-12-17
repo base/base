@@ -7,8 +7,8 @@ use base_common_chains::{BaseFeature, BaseUpgrade, Upgrades};
 use base_common_consensus::{BaseReceipt, BaseTransactionSigned, OpTxType};
 use base_common_evm::{L1BlockInfo, SimulationEncoding};
 use base_common_evm2::{
-    BaseBlockExecutionCtx, BaseBlockExecutor as NativeExecutor, BaseEvmTypes, BaseForkActivations,
-    BaseTxEnvelope, CumulativeGasOverflow, DaFootprintAboveGasLimit,
+    BaseBlockExecutionCtx, BaseBlockExecutor as NativeExecutor, BaseBlockGas, BaseEvmTypes,
+    BaseForkActivations, BaseTxEnvelope, DaFootprintAboveGasLimit,
 };
 use base_common_flz::{flz_compress_len, tx_estimated_size_fjord_from_fastlz_size};
 use evm2::{
@@ -63,6 +63,7 @@ pub struct BaseBlockExecutor<'a, R, S> {
     schedule: BaseForkSchedule<'a, S>,
     state: BlockState,
     output: BlockExecutionResult<BaseReceipt>,
+    gas: BaseBlockGas,
     hook: Option<Box<dyn FnMut(StateUpdate) + Send>>,
     fees_loaded: bool,
 }
@@ -85,6 +86,7 @@ impl<'a, R, S: Upgrades> BaseBlockExecutor<'a, R, S> {
             schedule: BaseForkSchedule(spec),
             state: BlockState::new(),
             output: Default::default(),
+            gas: BaseBlockGas::default(),
             hook: None,
             fees_loaded: false,
         }
@@ -150,20 +152,13 @@ impl<'a, R: BaseReceiptBuilder, S: Upgrades> BlockExecutor for BaseBlockExecutor
         &mut self,
         transaction_gas_limit: u64,
     ) -> Result<(), BlockExecutionError> {
-        let block_available_gas = self
-            .evm()
-            .block()
-            .gas_limit
-            .saturating_to::<u64>()
-            .saturating_sub(self.output.gas_used);
-        if transaction_gas_limit > block_available_gas {
-            return Err(BlockValidationError::TransactionGasLimitMoreThanAvailableBlockGas {
+        self.gas.validate(self.evm(), transaction_gas_limit).map_err(|err| {
+            BlockValidationError::TransactionGasLimitMoreThanAvailableBlockGas {
                 transaction_gas_limit,
-                block_available_gas,
+                block_available_gas: err.block_available_gas,
             }
-            .into());
-        }
-        Ok(())
+            .into()
+        })
     }
     fn execute_transaction_without_commit(
         &mut self,
@@ -244,12 +239,10 @@ impl<'a, R: BaseReceiptBuilder, S: Upgrades> BlockExecutor for BaseBlockExecutor
         &mut self,
         output: BaseTxResult,
     ) -> Result<GasOutput, BlockExecutionError> {
-        let used = output.result.result.tx_gas_used();
-        let cumulative_gas_used = self
-            .output
-            .gas_used
-            .checked_add(used)
-            .ok_or_else(|| BlockExecutionError::other(CumulativeGasOverflow))?;
+        let separate = self.evm().version().feature(EvmFeatures::EIP8037);
+        let gas =
+            self.gas.record(&output.result.result, separate).map_err(BlockExecutionError::other)?;
+        let cumulative_gas_used = self.gas.cumulative_gas_used();
         let hook = &mut self.hook;
         let result = commit_detached_transaction(
             self.inner.evm_mut(),
@@ -262,8 +255,7 @@ impl<'a, R: BaseReceiptBuilder, S: Upgrades> BlockExecutor for BaseBlockExecutor
             },
             output.result,
         );
-        let gas = GasOutput::new(used, result.state_gas_spent());
-        self.output.gas_used = cumulative_gas_used;
+        self.output.gas_used = self.gas.gas_used();
         self.output.blob_gas_used = self.output.blob_gas_used.saturating_add(output.footprint);
         let version = (output.ty == OpTxType::Deposit
             && self.active(BaseFeature::DepositReceiptVersion))

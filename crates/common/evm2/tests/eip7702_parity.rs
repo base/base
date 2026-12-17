@@ -12,7 +12,8 @@ const TARGET: Address = Address::repeat_byte(0x22);
 const AUTHORITY: Address = Address::repeat_byte(0x44);
 const DELEGATE: Address = Address::with_last_byte(1);
 const CHAIN_ID: u64 = 1;
-const GAS_LIMIT: u64 = 100_000;
+// Amsterdam also prices the creation of the authority account and delegation code.
+const GAS_LIMIT: u64 = 400_000;
 
 /// The observable outcome of an accepted set-code transaction.
 #[derive(Debug, PartialEq, Eq)]

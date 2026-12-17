@@ -88,8 +88,10 @@ async fn expired_position_predicate_emits_builder_expired() -> eyre::Result<()> 
     Ok(())
 }
 
-/// Metered gas of a plain value transfer.
+/// Metered gas of a zero-value call to a distinct account before Everest.
 const TRANSFER_GAS: u64 = 21_000;
+/// EIP-2780 charges the sender base plus a cold account access for this call.
+const EVEREST_TRANSFER_GAS: u64 = 15_000;
 /// A transfer declaring far more gas than it meters.
 const OVER_PROVISIONED_TRANSFER_GAS_LIMIT: u64 = 100_000;
 
@@ -174,7 +176,7 @@ async fn builder_accepted_reports_metered_gas_below_billed_gas_under_gas_limit_b
     .await?;
     assert_eq!(tx_gas_limit, OVER_PROVISIONED_TRANSFER_GAS_LIMIT);
     assert_eq!(gas_used, OVER_PROVISIONED_TRANSFER_GAS_LIMIT);
-    assert_eq!(metered_gas_used, TRANSFER_GAS);
+    assert_eq!(metered_gas_used, EVEREST_TRANSFER_GAS);
     Ok(())
 }
 

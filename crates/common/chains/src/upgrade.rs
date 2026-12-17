@@ -56,9 +56,8 @@ impl BaseUpgradeExt for BaseUpgrade {
             | Self::Holocene
             | Self::PectraBlobSchedule => SpecId::CANCUN,
             Self::Isthmus | Self::Jovian => SpecId::PRAGUE,
-            // Azul, Beryl, Cobalt, Denim, Everest, Zenith, and newer Base upgrades inherit the latest
-            // known Ethereum spec until explicitly mapped.
-            _ => SpecId::OSAKA,
+            Self::Azul | Self::Beryl | Self::Cobalt | Self::Denim => SpecId::OSAKA,
+            _ => SpecId::AMSTERDAM,
         }
     }
 
@@ -201,6 +200,7 @@ mod tests {
             (EthereumHardfork::Cancun.name(), BaseUpgrade::Ecotone),
             (EthereumHardfork::Prague.name(), BaseUpgrade::Isthmus),
             (EthereumHardfork::Osaka.name(), BaseUpgrade::Azul),
+            (EthereumHardfork::Amsterdam.name(), BaseUpgrade::Everest),
             (BaseUpgrade::Beryl.name(), BaseUpgrade::Beryl),
             ("v1", BaseUpgrade::Azul),
             ("v2", BaseUpgrade::Beryl),
@@ -237,8 +237,8 @@ mod tests {
             (BaseUpgrade::Beryl, SpecId::OSAKA),
             (BaseUpgrade::Cobalt, SpecId::OSAKA),
             (BaseUpgrade::Denim, SpecId::OSAKA),
-            (BaseUpgrade::Everest, SpecId::OSAKA),
-            (BaseUpgrade::Zenith, SpecId::OSAKA),
+            (BaseUpgrade::Everest, SpecId::AMSTERDAM),
+            (BaseUpgrade::Zenith, SpecId::AMSTERDAM),
         ];
 
         for (base_upgrade, eth_spec) in test_cases {

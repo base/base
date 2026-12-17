@@ -36,6 +36,9 @@ pub struct BaseTxResultExt {
     pub l1_fee: U256,
     /// Actual consumption before gas-limit billing, absent for failed deposits.
     pub metered_gas: Option<u64>,
+    /// Regular block gas when Base overrides the EVM total for receipt billing.
+    /// Otherwise use `TxResult::execution_gas_spent` directly.
+    pub regular_gas: Option<u64>,
 }
 
 /// EVM instance-wide extension state for Base transactions.

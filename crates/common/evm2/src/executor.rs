@@ -11,9 +11,10 @@ use alloy_primitives::{
 use base_common_consensus::{BaseReceiptEnvelope, DepositReceipt};
 use base_common_genesis::BaseFeature;
 use evm2::{
-    BlockStateAccumulator, DatabaseError, Evm, SpecId,
+    BlockStateAccumulator, DatabaseError, Evm, EvmFeatures, SpecId, TxResult,
     block::{
-        AccountUpdate, BlockState, StateUpdate, TransactionChanges, bundle_state::StorageSlot,
+        AccountUpdate, BlockState, GasOutput, StateUpdate, TransactionChanges,
+        bundle_state::StorageSlot,
     },
     evm::{
         BEACON_ROOTS_ADDRESS, HISTORY_STORAGE_ADDRESS, StateChangeSink, StateChangeSource, SystemTx,
@@ -70,7 +71,7 @@ impl core::error::Error for PreExecutionError {}
 pub struct BlockGasLimitExceeded {
     /// The transaction's gas limit.
     pub transaction_gas_limit: u64,
-    /// The block's remaining available gas (block gas limit minus cumulative gas used).
+    /// Remaining capacity in the dimension that rejected the transaction.
     pub block_available_gas: u64,
 }
 
@@ -125,13 +126,82 @@ pub struct BaseBlockExecutionCtx {
     pub parent_beacon_block_root: Option<B256>,
 }
 
+/// Receipt and capacity counters shared by native execution and detached Reth commits.
+#[derive(Debug, Default)]
+pub struct BaseBlockGas {
+    cumulative: u64,
+    regular: u64,
+    state: u64,
+}
+
+impl BaseBlockGas {
+    /// Header gas used. Before Amsterdam only the receipt counter drives capacity.
+    pub fn gas_used(&self) -> u64 {
+        self.regular.max(self.state)
+    }
+
+    /// Reserves regular gas up to the execution cap and the full limit for state.
+    /// The cumulative receipt total is not an additional Amsterdam capacity limit.
+    pub fn validate(
+        &self,
+        evm: &Evm<'_, BaseEvmTypes>,
+        transaction_gas_limit: u64,
+    ) -> Result<(), BlockGasLimitExceeded> {
+        let limit = evm.block().gas_limit.saturating_to::<u64>();
+        let regular = limit.saturating_sub(self.regular);
+        let state = limit.saturating_sub(self.state);
+        let (_, regular_cap) = evm.version().tx_gas_caps();
+        let block_available_gas = if transaction_gas_limit.min(regular_cap) > regular {
+            regular
+        } else if transaction_gas_limit > state {
+            state
+        } else {
+            return Ok(());
+        };
+        Err(BlockGasLimitExceeded { transaction_gas_limit, block_available_gas })
+    }
+
+    /// Records one committed transaction and returns its receipt and capacity deltas.
+    pub fn record(
+        &mut self,
+        result: &TxResult<BaseEvmTypes>,
+        separate: bool,
+    ) -> Result<GasOutput, CumulativeGasOverflow> {
+        let used = result.tx_gas_used();
+        // EIP-7778 counts regular gas before both refunds and Base billing.
+        let gas = if separate {
+            GasOutput::new_with_regular(
+                used,
+                result.ext.regular_gas.unwrap_or_else(|| result.execution_gas_spent()),
+                result.state_gas_spent(),
+            )
+        } else {
+            GasOutput::new(used, 0)
+        };
+        *self = Self {
+            cumulative: self.cumulative.checked_add(used).ok_or(CumulativeGasOverflow)?,
+            regular: self
+                .regular
+                .checked_add(gas.regular_gas_used())
+                .ok_or(CumulativeGasOverflow)?,
+            state: self.state.checked_add(gas.state_gas_used()).ok_or(CumulativeGasOverflow)?,
+        };
+        Ok(gas)
+    }
+
+    /// Running receipt total, independent of block capacity under EIP-8037.
+    pub const fn cumulative_gas_used(&self) -> u64 {
+        self.cumulative
+    }
+}
+
 /// The outcome of executing a block's transactions: one receipt per transaction (in order) and
 /// the total gas used.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BlockExecutionResult {
     /// The transaction receipts, in execution order.
     pub receipts: Vec<BaseReceiptEnvelope>,
-    /// The block's cumulative gas used (the last receipt's cumulative gas, or zero).
+    /// Header gas used, the larger of the regular and state totals from Amsterdam.
     pub gas_used: u64,
     /// The block's accumulated Jovian DA footprint (zero before Jovian). Surfaced in the block
     /// result as `blob_gas_used`, mirroring the reference.
@@ -152,7 +222,7 @@ pub struct BaseBlockExecutor<'a> {
     ctx: BaseBlockExecutionCtx,
     block_state: BlockStateAccumulator,
     receipts: Vec<BaseReceiptEnvelope>,
-    gas_used: u64,
+    gas: BaseBlockGas,
     da_footprint_used: u64,
 }
 
@@ -164,7 +234,7 @@ impl<'a> BaseBlockExecutor<'a> {
             ctx,
             block_state: BlockStateAccumulator::new(),
             receipts: Vec::new(),
-            gas_used: 0,
+            gas: BaseBlockGas::default(),
             da_footprint_used: 0,
         }
     }
@@ -316,17 +386,12 @@ impl<'a> BaseBlockExecutor<'a> {
         let signer = tx.signer();
 
         // Pre-Regolith deposits are exempt from the block gas limit check.
-        let reserved_gas = tx.gas_limit();
-        let block_gas_limit = self.evm.block().gas_limit.saturating_to::<u64>();
-        let block_available_gas = block_gas_limit.saturating_sub(self.gas_used);
-        let deposit_gas_accounting =
-            self.evm.config_spec_id().is_feature_enabled(BaseFeature::DepositGasAccounting);
-        if reserved_gas > block_available_gas && (deposit_gas_accounting || !is_deposit) {
-            return Err(HandlerError::external(BlockGasLimitExceeded {
-                transaction_gas_limit: reserved_gas,
-                block_available_gas,
-            }));
+        if !is_deposit
+            || self.evm.config_spec_id().is_feature_enabled(BaseFeature::DepositGasAccounting)
+        {
+            self.gas.validate(&self.evm, tx.gas_limit()).map_err(HandlerError::external)?;
         }
+        let block_gas_limit = self.evm.block().gas_limit.saturating_to::<u64>();
 
         // From Jovian, meter each non-deposit transaction's DA footprint against the block's DA
         // footprint budget (the block gas limit less what earlier transactions consumed). Deposits
@@ -367,18 +432,13 @@ impl<'a> BaseBlockExecutor<'a> {
             None
         };
 
+        let separate = self.evm.version().feature(EvmFeatures::EIP8037);
         let executed = self.evm.transact(tx)?;
         let result = executed.result();
         let success = result.status;
         let logs = result.logs.clone();
-        // Fail on overflow rather than silently saturating, which would corrupt this and every
-        // later receipt's cumulative gas. Practically unreachable given the block-gas pre-check
-        // above, but kept as a hard guard against a corrupted cumulative total.
-        self.gas_used = self
-            .gas_used
-            .checked_add(result.tx_gas_used())
-            .ok_or_else(|| HandlerError::external(CumulativeGasOverflow))?;
-        let cumulative_gas_used = self.gas_used;
+        self.gas.record(result, separate).map_err(HandlerError::external)?;
+        let cumulative_gas_used = self.gas.cumulative_gas_used();
         // Accumulate the DA footprint metered above (zero for deposits and before Jovian).
         self.da_footprint_used = self.da_footprint_used.saturating_add(tx_da_footprint);
         let _ = executed.commit_to(&mut self.block_state);
@@ -419,9 +479,33 @@ impl<'a> BaseBlockExecutor<'a> {
     pub fn finish(self) -> (Evm<'a, BaseEvmTypes>, BlockExecutionResult, BlockStateAccumulator) {
         let result = BlockExecutionResult {
             receipts: self.receipts,
-            gas_used: self.gas_used,
+            gas_used: self.gas.gas_used(),
             blob_gas_used: self.da_footprint_used,
         };
         (self.evm, result, self.block_state)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refunds_reduce_receipt_gas_but_not_amsterdam_capacity() {
+        let result = TxResult::<BaseEvmTypes> {
+            total_gas_spent: 50_000,
+            refunded: 10_000,
+            ..Default::default()
+        };
+        let mut legacy = BaseBlockGas::default();
+        legacy.record(&result, false).unwrap();
+        assert_eq!(legacy.cumulative_gas_used(), 40_000);
+        assert_eq!(legacy.gas_used(), 40_000);
+        let mut amsterdam = BaseBlockGas::default();
+        let delta = amsterdam.record(&result, true).unwrap();
+        assert_eq!(delta.tx_gas_used(), 40_000);
+        assert_eq!(delta.regular_gas_used(), 50_000);
+        assert_eq!(amsterdam.cumulative_gas_used(), 40_000);
+        assert_eq!(amsterdam.gas_used(), 50_000);
     }
 }

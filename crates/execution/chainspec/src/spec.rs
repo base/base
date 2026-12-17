@@ -215,6 +215,7 @@ impl BaseChainSpec {
             (BaseUpgrade::Beryl.boxed(), beryl_time),
             (BaseUpgrade::Cobalt.boxed(), cobalt_time),
             (BaseUpgrade::Denim.boxed(), denim_time),
+            (EthereumHardfork::Amsterdam.boxed(), everest_time),
             (BaseUpgrade::Everest.boxed(), everest_time),
             (BaseUpgrade::Zenith.boxed(), zenith_time),
         ];
@@ -1511,6 +1512,8 @@ mod tests {
         assert!(chain_spec.is_fork_active_at_timestamp(BaseUpgrade::Cobalt, 65));
         assert!(!chain_spec.is_fork_active_at_timestamp(BaseUpgrade::Denim, 899_999));
         assert!(chain_spec.is_fork_active_at_timestamp(BaseUpgrade::Denim, 900_000));
+        assert!(!chain_spec.is_fork_active_at_timestamp(EthereumHardfork::Amsterdam, 949_999));
+        assert!(chain_spec.is_fork_active_at_timestamp(EthereumHardfork::Amsterdam, 950_000));
         assert!(!chain_spec.is_fork_active_at_timestamp(BaseUpgrade::Everest, 949_999));
         assert!(chain_spec.is_fork_active_at_timestamp(BaseUpgrade::Everest, 950_000));
         assert!(!chain_spec.is_fork_active_at_timestamp(BaseUpgrade::Zenith, 999_999));

@@ -33,8 +33,8 @@ mod precompiles;
 
 mod executor;
 pub use executor::{
-    BaseBlockExecutionCtx, BaseBlockExecutor, BlockExecutionResult, BlockGasLimitExceeded,
-    CumulativeGasOverflow, DaFootprintAboveGasLimit, PreExecutionError,
+    BaseBlockExecutionCtx, BaseBlockExecutor, BaseBlockGas, BlockExecutionResult,
+    BlockGasLimitExceeded, CumulativeGasOverflow, DaFootprintAboveGasLimit, PreExecutionError,
 };
 
 mod registry;

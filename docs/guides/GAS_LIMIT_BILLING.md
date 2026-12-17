@@ -27,7 +27,7 @@ For every user transaction in a block where gas-limit billing is active:
 
 1. **Billable gas** `B = gas_limit`: the quantity billed and reserved by the builder.
 2. **Settlement.** The payer pays `B * effective_gas_price` plus the L1 data fee plus the operator fee on `B`. Unused gas is not reimbursed; EIP-3529 storage-clearing refunds, EIP-7702 authorization refunds, and stateful-precompile refunds do not reduce the fee. The EIP-7623 floor does not change the fee. Refund amounts depend on execution; applying them would make the final fee unknown when the builder orders transactions, defeating the design goal. The sequencer receives `B * priority_fee_per_gas`, the `BaseFeeVault` `B * basefee`, the `OperatorFeeVault` the operator fee on `B`. The L1 data fee is unchanged.
-3. **Receipts and header.** Receipt `gasUsed = B`; `cumulativeGasUsed` and header `gasUsed` add `B` per user transaction, so `gasUsed * effectiveGasPrice` is still the execution fee and receipts still sum to the header.
+3. **Receipts and header.** Receipt `gasUsed = B`; `cumulativeGasUsed` adds `B` per user transaction. The header instead uses Amsterdam block accounting: `max(sum(regular gas before refunds), sum(state gas))`.
 4. **Deposits** are unchanged: no L2 execution fee, metered `gasUsed`.
 5. **Unchanged:** ordering (`tip` per gas), validity rules, intrinsic gas, the EIP-7825 cap (16,777,216 gas, which already bounds `B`), the opcode gas schedule and out-of-gas semantics, L1 data fee, DA footprint, batching.
 
@@ -38,7 +38,7 @@ Execution is still metered internally; only what is settled and reported changes
 | Ranking key | `tip` per gas | `tip` per gas (unchanged) |
 | Sequencer revenue | `tip * gas_used`, known after execution | `tip * gas_limit`, known at admission |
 | Cost of outranking a transaction | `tip` on the gas you end up using | `tip` on every unit you declared |
-| Block fullness (header `gasUsed`) | metered sum; declared gas in a block can exceed `block_gas_limit` | reserved sum; user transactions' declared gas is at most `block_gas_limit` (deposits keep metered gas) |
+| Block fullness (header `gasUsed`) | metered sum | larger of regular and state gas totals; declared gas can exceed `block_gas_limit` |
 
 ## Alternatives considered
 
@@ -51,20 +51,20 @@ Execution is still metered internally; only what is settled and reported changes
 | Pool heuristics on `gas_limit / gas_used` | Gameable with fresh addresses; per-sender state on the hot path; changes no payment. |
 | Partial charge `gas_used + p * (gas_limit - gas_used)` | The gap shrinks by `1/p` but stays. |
 | Fee on `gas_limit`, `gasUsed` stays metered | Breaks `fee = gasUsed * effectiveGasPrice`, which every explorer and wallet computes. |
-| Header `gasUsed` from limits, receipts metered | Receipts no longer sum to the header. |
+| Header `gasUsed` from limits, receipts metered | Misstates both Amsterdam capacity and the execution fee. |
 | Bill deposits by limit too | Deposits pay no L2 fee and are not tip-ordered; nothing to fix. |
 
 ## Implementation
 
 `BaseFeature::GasLimitBilling` is a semantic feature in the hardfork feature registry ([`feature.rs`](../../crates/common/genesis/src/feature.rs)), registered under `BaseUpgrade::Everest`. Call sites check `spec.is_feature_enabled(BaseFeature::GasLimitBilling)`. Behavior is unchanged unless the feature is active. The [Base EVM2 handler](../../crates/common/evm2/src/handler.rs) applies this rule during settlement.
 
-**Standard transactions.** For fee-charged, non-deposit transactions at Everest, settlement must charge the full gas limit and discard the refund. Caller reimbursement, operator fees, beneficiary rewards, block accounting and receipts must all use that same billed amount. Fee-disabled calls stay metered so estimation still converges.
+**Standard transactions.** For fee-charged, non-deposit transactions at Everest, settlement must charge the full gas limit and discard the refund. Caller reimbursement, operator fees, beneficiary rewards and receipts must all use that same billed amount. Fee-disabled calls stay metered so estimation still converges.
 
-**Builder reservation** ([`builder.rs`](../../crates/execution/payload/src/builder.rs)). The payload builder already reserves `gas_limit` against the block gas budget before execution, so under the feature the reserved gas is also the billed gas and a transaction that does not fit on its declared limit is not executed. There is no separate per-transaction gas cap in the builder; the EIP-7825 cap bounds `B`.
+**Builder reservation** ([`builder.rs`](../../crates/execution/payload/src/builder.rs)). Amsterdam requires `min(gas_limit, regular_cap)` to fit remaining regular capacity and `gas_limit` to fit remaining state capacity. After execution only the resources consumed count against these budgets. The receipt sum is not a third limit.
 
 ## Effects
 
-Users pay `gas_limit * price` instead of `gas_used * price`. A transaction that halts exceptionally (out of gas, invalid opcode) already paid its whole limit; successful and reverted transactions both lose the unused-gas refund. Wallet padding becomes a visible cost. Receipts show `gasUsed == gasLimit`, so explorers display 100% utilisation and receipts no longer tell a sender how much of its limit was needed. Header `gasUsed` becomes reserved gas, so the base fee reacts to reserved demand and blocks hold at most `block_gas_limit` of declared user-transaction gas. The prover runs the same handler, so proofs follow once the feature is in the rollup config.
+Users pay `gas_limit * price` instead of `gas_used * price`. A transaction that halts exceptionally (out of gas, invalid opcode) already paid its whole limit; successful and reverted transactions both lose the unused-gas refund. Wallet padding becomes a visible cost. Receipts show `gasUsed == gasLimit`, so explorers display 100% utilisation and receipts no longer tell a sender how much of its limit was needed. Base fee adjustment uses the header’s metered capacity, not the sum of billed limits.
 
 | RPC | Behavior |
 |---|---|
@@ -72,7 +72,7 @@ Users pay `gas_limit * price` instead of `gas_used * price`. A transaction that 
 | `eth_simulateV1`, `validation=false` | Metered (`disable_fee_charge`, alongside the nonce and base-fee checks the mode already disables): a call without `gas` reports what it consumed, so later calls keep the block's remaining gas and the request-wide `--rpc.gascap` budget is not drained. `disable_fee_charge` also skips the L1 data fee and operator fee deductions, as `eth_call` does, so an unvalidated call no longer needs balance for them. The flag is set at every fork, so this also applies before Everest. This deliberately deviates from upstream reth's `simulate_v1`, which sets only `disable_nonce_check` and `disable_base_fee`; keep it when syncing the fork. |
 | `eth_simulateV1`, `validation=true` | Receipt-accurate: each call reports its gas limit, as it would when included. A call without `gas` therefore defaults to, and is accounted at, the block's remaining gas. The L1 data fee and operator fee are priced from the call's 2718 encoding with a full-width placeholder signature rather than at zero for the empty envelope reth passes; the operator fee is exact and the L1 data fee an estimate of the signed transaction's. |
 | `debug_trace*`, `trace_*` | Replays of included transactions run with fee charging on, so the transaction-level `gasUsed` is the billed gas `B` while call frames and per-opcode costs stay metered. `debug_traceCall` and `trace_call` run with `disable_fee_charge`, like `eth_call`, so they report metered gas. Summing per-opcode costs does not reproduce metered gas (intrinsic gas, refunds, and the EIP-7623 floor are not opcode costs); see recovering metered gas below. |
-| Receipts, blocks, `eth_feeHistory` | Report reserved gas. |
+| Receipts, blocks, `eth_feeHistory` | Receipts report billed gas; block fullness uses Amsterdam capacity. |
 
 **Recovering metered gas.** Fee-charge-disabled execution stays metered, so `eth_estimateGas` against the parent block's state returns an estimated sufficient limit for an included transaction, within the estimator's search tolerance. It runs in the parent block's environment and does not see earlier transactions in the same block, so it can differ from what the transaction needed at inclusion. That is the number a sender uses to size its next limit after an over-estimate, but it is not the metered `gasUsed`: it is gross of refunds and includes the 63/64 headroom nested calls need. `eth_call` returns only output. Separately, the builder's `BUILDER_ACCEPTED` event ([`builder.rs`](../../crates/execution/payload/src/builder.rs)) carries the metered gas of every included validity-predicate transaction alongside the billed gas, so before/after analysis does not require re-simulation: `data.gas_used` is the billed gas (`B`), `data.metered_gas_used` is the gas the transaction would have been billed without the feature (spent less the capped EIP-3529 refund, raised to the EIP-7623 floor). Under gas-limit billing `gas_used == tx_gas_limit`. Before activation `metered_gas_used == gas_used`. The handler records the metered value before applying gas-limit billing and passes it to the builder in the transaction result. Those events are internal telemetry: no receipt, header, state root, or RPC response changes. See [`docs/transaction-events/README.md`](../transaction-events/README.md) for the event contract.
 
@@ -81,7 +81,7 @@ Users pay `gas_limit * price` instead of `gas_used * price`. A transaction that 
 All execution paths must enforce the same accounting after activation while preserving pre-activation behavior:
 
 - The payer's fee debit equals `B * effectiveGasPrice + l1Fee + operatorFee(B)`; fee-vault and sequencer credits account for the full fee. Value transfers are separate: only committed transfers debit the sender.
-- Receipt `gasUsed` equals `B` for every billed transaction: the gas limit. Header `gasUsed` equals the sum of the receipts' `gasUsed` and agrees with the last receipt's `cumulativeGasUsed`.
+- Receipt `gasUsed` equals `B` for every billed transaction. The last `cumulativeGasUsed` includes these charges and metered deposits, and need not equal header `gasUsed`.
 - Builders refuse transactions whose reservation exceeds the remaining block gas, even when metered execution would fit. Validators reject payloads with inconsistent gas accounting.
 - EIP-3529 and EIP-7702 refunds and the EIP-7623 floor do not reduce the billed amount. Reverts and successful execution at the same reservation have the same billable gas.
 - Estimation remains metered.
@@ -107,7 +107,7 @@ No design decisions remain open.
 
 ## Risks
 
-Key risks are higher fees for padded limits, greater dependence on accurate estimation, searchers paying for inclusion-time uncertainty, a changed meaning of `gasUsed`, fewer transactions per block when reservations exceed consumption, and divergence from the OP Stack fee model. The EIP-7825 cap bounds the reservation, but the fee also depends on the transaction's effective gas price.
+Key risks are higher fees for padded limits, greater dependence on accurate estimation, searchers paying for inclusion-time uncertainty, a changed meaning of `gasUsed`, fewer transactions per block when reservations exceed consumption, and divergence from the OP Stack fee model. The EIP-7825 cap bounds regular gas, but the fee also depends on the transaction's effective gas price.
 
 ## Activation
 

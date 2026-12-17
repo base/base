@@ -15,7 +15,7 @@ use base_execution_payload_builder::{
     Attributes, BaseExecutionPayloadValidator, BasePayloadBuilderAttributes, BasePayloadTypes,
 };
 use base_protocol::{BaseTimeMetadataError, BaseTimeUpdateTx};
-use reth_chainspec::EthChainSpec;
+use reth_chainspec::{EthChainSpec, EthereumHardfork, EthereumHardforks, ForkCondition};
 use reth_consensus::ConsensusError;
 use reth_node_api::{
     BuiltPayload, EngineApiValidator, EngineTypes, InsertBlockErrorKind, NodePrimitives,
@@ -32,6 +32,20 @@ use reth_primitives_traits::{Block, RecoveredBlock, SealedBlock, SealedHeader, S
 use reth_provider::StateProvider;
 use reth_storage_api::{StateProviderBox, errors::ProviderResult};
 use reth_trie_common::{HashedPostState, KeyHasher};
+
+/// Engine wire format schedule. Everest adopts Amsterdam execution but does not
+/// add L1 slot numbers or block access lists to Base payloads.
+#[derive(Debug, Clone)]
+pub struct BaseEngineForks<T>(pub T);
+
+impl<T: EthereumHardforks> EthereumHardforks for BaseEngineForks<T> {
+    fn ethereum_fork_activation(&self, fork: EthereumHardfork) -> ForkCondition {
+        match fork {
+            EthereumHardfork::Amsterdam | EthereumHardfork::Bogota => ForkCondition::Never,
+            _ => self.0.ethereum_fork_activation(fork),
+        }
+    }
+}
 
 /// The types used in the Base beacon consensus engine.
 #[derive(Debug, Default, Clone, serde::Deserialize, serde::Serialize)]
@@ -294,7 +308,7 @@ where
             payload_or_attrs.withdrawals().is_some(),
         )?;
         validate_parent_beacon_block_root_presence(
-            self.chain_spec(),
+            &BaseEngineForks(self.chain_spec()),
             version,
             payload_or_attrs.message_validation_kind(),
             payload_or_attrs.timestamp(),
@@ -308,7 +322,7 @@ where
         attributes: &<Types as PayloadTypes>::PayloadAttributes,
     ) -> Result<(), EngineObjectValidationError> {
         validate_version_specific_fields(
-            self.chain_spec(),
+            &BaseEngineForks(self.chain_spec()),
             version,
             PayloadOrAttributes::<ExecutionData, Types::PayloadAttributes>::PayloadAttributes(
                 attributes,
@@ -505,6 +519,32 @@ mod tests {
             WithEncoded::from_2718_encodable(TxDeposit::default().seal_slow().into()),
             WithEncoded::from_2718_encodable(metadata.into()),
         ];
+    }
+
+    #[test]
+    fn everest_keeps_base_engine_payload_versions() {
+        let mut chain = BaseChainSpec::sepolia();
+        for fork in [BaseUpgrade::Denim, BaseUpgrade::Everest] {
+            chain.set_fork(fork, ForkCondition::Timestamp(DENIM_TIMESTAMP));
+        }
+        chain.set_fork(EthereumHardfork::Amsterdam, ForkCondition::Timestamp(DENIM_TIMESTAMP));
+        assert!(chain.is_amsterdam_active_at_timestamp(DENIM_TIMESTAMP));
+        let validator = validator_with_chain_spec(chain);
+        <BaseEngineValidator<_, _> as EngineApiValidator<BaseEngineTypes>>::ensure_well_formed_attributes(
+            &validator, EngineApiMessageVersion::V3, &denim_attributes(DENIM_TIMESTAMP),
+        ).unwrap();
+        for (version, kind) in [
+            (EngineApiMessageVersion::V4, MessageValidationKind::Payload),
+            (EngineApiMessageVersion::V5, MessageValidationKind::GetPayload),
+        ] {
+            reth_payload_primitives::validate_payload_timestamp(
+                BaseEngineForks(validator.chain_spec()),
+                version,
+                DENIM_TIMESTAMP,
+                kind,
+            )
+            .unwrap();
+        }
     }
 
     #[test]

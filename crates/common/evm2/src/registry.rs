@@ -9,7 +9,7 @@ use evm2::{
     ethereum::{
         TxEnvelope, eip1559, eip2930, eip7702, execute_initial_frame, finalize_gas,
         initial_gas_and_reservoir, intrinsic_and_floor_gas, legacy, prepare_initial_frame,
-        warm_base_accounts,
+        validate_execution_gas_limit_cap, warm_base_accounts,
     },
     evm::StateCheckpoint,
     handler::GasSettlement,
@@ -17,7 +17,9 @@ use evm2::{
     registry::{HandlerError, HandlerResult, TxRegistry, TxRequest, handler},
 };
 
-use crate::{BaseEvmTypes, BaseSpecId, BaseTxEnvelope, BaseTxHandlerHooks, MeteredGas};
+use crate::{
+    BaseEvmTypes, BaseSpecId, BaseTxEnvelope, BaseTxHandlerHooks, BaseTxResultExt, MeteredGas,
+};
 
 impl BaseEvmTypes {
     /// Builds the Base transaction registry for `spec`.
@@ -120,7 +122,10 @@ impl BaseEvmTypes {
         // intrinsic cost is settled as a failed deposit.
         let (intrinsic, floor_gas) =
             intrinsic_and_floor_gas(host.version(), tx.from, tx.to, &tx.input, 0, 0, tx.value);
-        if tx.gas_limit < intrinsic.max(floor_gas) {
+        if tx.gas_limit < intrinsic.max(floor_gas)
+            || validate_execution_gas_limit_cap(host.version(), tx.gas_limit, intrinsic, floor_gas)
+                .is_err()
+        {
             return Ok(Self::failed_deposit(host, start, tx));
         }
         let (execution_gas_limit, reservoir) =
@@ -216,6 +221,12 @@ impl BaseEvmTypes {
         TxResult::<Self> {
             status: false,
             total_gas_spent: tx.gas_limit,
+            // A failed deposit bills its entire limit but does not spend the state
+            // reservoir as regular gas. Rolled-back writes consume no state capacity.
+            ext: BaseTxResultExt {
+                regular_gas: Some(tx.gas_limit.min(host.version().tx_gas_caps().1)),
+                ..Default::default()
+            },
             stop: InstrStop::OutOfGas,
             ..Default::default()
         }

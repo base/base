@@ -104,7 +104,9 @@ fn fee_distribution_routes_each_fee_to_its_vault() {
         let result =
             evm.transact(&Recovered::new_unchecked(eip1559_envelope(), SENDER)).unwrap().commit();
         assert!(result.status, "standard tx succeeds at {upgrade:?}");
-        assert_eq!(result.ext.metered_gas, Some(21_000));
+        // EIP-2780: sender base plus cold destination access, no value transfer.
+        let metered = if upgrade == BaseUpgrade::Everest { 15_000 } else { 21_000 };
+        assert_eq!(result.ext.metered_gas, Some(metered));
         assert_eq!(
             result.tx_gas_used(),
             if upgrade == BaseUpgrade::Everest { GAS_LIMIT } else { 21_000 }
@@ -258,4 +260,26 @@ fn balance_top_up_without_balance_check_is_fatal() {
         .expect_err("BALANCE_TOP_UP without BALANCE_CHECK must be rejected");
     assert!(matches!(error, HandlerError::Fatal(_)), "got {error:?}");
     assert_eq!(balance(&mut evm, SENDER), balance_before, "the caller must not be charged");
+}
+
+#[test]
+fn everest_billing_preserves_new_account_state_gas() {
+    let mut evm = build_evm2(BaseUpgrade::Everest, U256::from(10u128.pow(18)));
+    let tx = TxEnvelope::Eip1559(TxEip1559 {
+        chain_id: CHAIN_ID,
+        gas_limit: 250_000,
+        max_fee_per_gas: MAX_FEE,
+        max_priority_fee_per_gas: PRIORITY_FEE,
+        to: TxKind::Call(TARGET),
+        value: U256::from(1),
+        ..Default::default()
+    });
+    let recovered = Recovered::new_unchecked(BaseTxEnvelope::standard(tx, enveloped()), SENDER);
+    let result = evm.transact(&recovered).unwrap().commit();
+    assert!(result.status);
+    assert_eq!(result.ext.metered_gas, Some(204_600));
+    assert_eq!(result.tx_gas_used(), 250_000);
+    assert_eq!(result.state_gas_spent(), 183_600);
+    assert_eq!(result.ext.regular_gas, Some(21_000));
+    assert_eq!(result.logs.len(), 1, "fee settlement is not an EVM transfer");
 }

@@ -16,12 +16,13 @@ const TRANSFER_GAS: u64 = 21_000;
 const CALL_GAS_LIMIT: u64 = 200_000;
 /// `PUSH1 1, PUSH1 0, SSTORE, STOP`: writes slot 0 so the call meters well above a transfer.
 const SSTORE_CODE: &str = "0x600160005500";
-/// Gas the probe meters when slot 0 is zero: intrinsic plus two `PUSH1` and a zero-to-nonzero
-/// `SSTORE` on a cold slot (20 000 + 2 100).
-const SSTORE_COLD_CALL_GAS: u64 = TRANSFER_GAS + 3 + 3 + 20_000 + 2_100;
-/// Gas the probe meters once slot 0 already holds 1: the `SSTORE` is a no-op (100) on a slot
-/// that is cold again, since access warmth does not carry across the block's transactions.
-const SSTORE_NOOP_CALL_GAS: u64 = TRANSFER_GAS + 3 + 3 + 2_100 + 100;
+/// Amsterdam: zero-value call, two PUSH1s, cold slot access and a storage write.
+const SSTORE_REGULAR: u64 = 15_000 + 3 + 3 + 2_100 + 10_000;
+/// EIP-8037 charges 64 bytes of new storage at the upstream rate.
+const SSTORE_STATE: u64 = 64 * 1_530;
+const SSTORE_COLD_CALL_GAS: u64 = SSTORE_REGULAR + SSTORE_STATE;
+/// The second transaction sees a cold but unchanged slot.
+const SSTORE_NOOP_CALL_GAS: u64 = 15_000 + 3 + 3 + 2_100;
 /// Upper bound on the binary-searched estimate of a call metering `SSTORE_COLD_CALL_GAS`:
 /// reth stops searching within `ESTIMATE_GAS_ERROR_RATIO` (1.5%) of the metered gas.
 const SSTORE_COLD_ESTIMATE_CEILING: u64 = SSTORE_COLD_CALL_GAS + SSTORE_COLD_CALL_GAS * 15 / 1000;
@@ -100,7 +101,7 @@ async fn unvalidated_simulation_reports_metered_gas_under_gas_limit_billing() ->
     // Both calls defaulted to the block's remaining gas yet report only what they metered.
     assert_eq!(gas_used(&calls[0]), SSTORE_COLD_CALL_GAS);
     assert_eq!(gas_used(&calls[1]), SSTORE_NOOP_CALL_GAS);
-    assert_eq!(gas_used(&response[0]), SSTORE_COLD_CALL_GAS + SSTORE_NOOP_CALL_GAS);
+    assert_eq!(gas_used(&response[0]), SSTORE_STATE.max(SSTORE_REGULAR + SSTORE_NOOP_CALL_GAS));
     Ok(())
 }
 
@@ -132,6 +133,6 @@ async fn validated_simulation_reports_the_gas_limit_under_gas_limit_billing() ->
         assert_eq!(call["status"], "0x1", "call must succeed: {call}");
         assert_eq!(gas_used(call), CALL_GAS_LIMIT, "validated calls are billed their limit");
     }
-    assert_eq!(gas_used(&response[0]), 2 * CALL_GAS_LIMIT);
+    assert_eq!(gas_used(&response[0]), SSTORE_STATE.max(SSTORE_REGULAR + SSTORE_NOOP_CALL_GAS));
     Ok(())
 }

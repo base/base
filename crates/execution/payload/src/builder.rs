@@ -33,7 +33,8 @@ use reth_basic_payload_builder::{
 };
 use reth_chainspec::{ChainSpecProvider, EthChainSpec};
 use reth_evm::{
-    BlockExecutorFor, CommitChanges, ConfigureEvm, Database, Evm as _, EvmEnv, OnStateHook,
+    BlockExecutorFor, CommitChanges, ConfigureEvm, Database, Evm as _, EvmEnv, GasOutput,
+    OnStateHook,
     database::StateProviderDatabase,
     execute::{
         BlockBuilder, BlockBuilderOutcome, BlockExecutionError, BlockExecutor, BlockValidationError,
@@ -805,8 +806,14 @@ pub struct ExecutedPayload<N: NodePrimitives> {
 pub struct ExecutionInfo {
     /// Committed transitions since the parent, when the executor supports state hooks.
     pub transitions: Option<Arc<Mutex<TransitionState>>>,
-    /// All gas used so far
+    /// Receipt gas, including the full billed limit under Everest.
     pub cumulative_gas_used: u64,
+    /// EIP-8037 per-transaction regular gas cap; absent before Amsterdam.
+    pub regular_gas_limit_cap: Option<u64>,
+    /// Regular gas consumed against the Amsterdam block limit.
+    pub cumulative_regular_gas_used: u64,
+    /// State gas consumed against the independent Amsterdam state limit.
+    pub cumulative_state_gas_used: u64,
     /// Estimated DA size
     pub cumulative_da_bytes_used: u64,
     /// Uncompressed (EIP-2718 encoded) bytes of the transactions included so far.
@@ -839,6 +846,9 @@ impl ExecutionInfo {
         Self {
             transitions: None,
             cumulative_gas_used: 0,
+            regular_gas_limit_cap: None,
+            cumulative_regular_gas_used: 0,
+            cumulative_state_gas_used: 0,
             cumulative_da_bytes_used: 0,
             cumulative_uncompressed_bytes: 0,
             total_fees: U256::ZERO,
@@ -896,6 +906,13 @@ impl ExecutionInfo {
         used_at_parent
     }
 
+    /// Account for a committed transaction without treating billed gas as Amsterdam capacity.
+    pub fn record_gas(&mut self, gas: GasOutput) {
+        self.cumulative_gas_used += gas.tx_gas_used();
+        self.cumulative_regular_gas_used += gas.regular_gas_used();
+        self.cumulative_state_gas_used += gas.state_gas_used();
+    }
+
     /// Returns true if the transaction would exceed the block limits:
     /// - block gas limit: ensures the transaction still fits into the block.
     /// - tx DA limit: if configured, ensures the tx does not exceed the maximum allowed DA limit
@@ -930,7 +947,14 @@ impl ExecutionInfo {
             }
         }
 
-        self.cumulative_gas_used.saturating_add(tx_reserved_gas) > block_gas_limit
+        if let Some(cap) = self.regular_gas_limit_cap {
+            // Only regular gas is capped: the entire reservation can be spent on state.
+            tx_reserved_gas.min(cap)
+                > block_gas_limit.saturating_sub(self.cumulative_regular_gas_used)
+                || tx_reserved_gas > block_gas_limit.saturating_sub(self.cumulative_state_gas_used)
+        } else {
+            self.cumulative_gas_used.saturating_add(tx_reserved_gas) > block_gas_limit
+        }
     }
 
     /// Returns true if adding a transaction of `tx_uncompressed_size` EIP-2718 encoded bytes
@@ -1146,7 +1170,7 @@ where
                 }
             };
 
-            info.cumulative_gas_used += gas_output.tx_gas_used();
+            info.record_gas(gas_output);
             // Sequencer transactions cannot be skipped, so they count toward the uncompressed
             // block size even when they alone exceed the limit.
             info.cumulative_uncompressed_bytes += tx_uncompressed_size;
@@ -1191,6 +1215,10 @@ where
         Builder: BlockBuilder<Primitives = Evm::Primitives>,
     {
         let gas_limit = builder.evm_env().block_env().gas_limit.saturating_to::<u64>();
+        info.regular_gas_limit_cap = builder
+            .evm_env()
+            .uses_separate_block_gas()
+            .then(|| builder.evm_env().regular_gas_limit_cap());
         // If a gas limit is configured, use that limit as target if it's smaller, otherwise use
         // the block's actual gas limit.
         let block_gas_limit = self
@@ -1622,7 +1650,7 @@ where
             // does; the event then reports `null` rather than a figure that would pass for a
             // transaction using its whole limit.
 
-            info.cumulative_gas_used += gas_output.tx_gas_used();
+            info.record_gas(gas_output);
             info.cumulative_da_bytes_used += tx_da_size;
             info.cumulative_uncompressed_bytes += tx_uncompressed_size;
             if let Some(usage) = pending_resource_usage {
@@ -1799,7 +1827,7 @@ mod tests {
     use reth_basic_payload_builder::{BuildOutcomeKind, PayloadConfig};
     use reth_chainspec::ChainSpec;
     use reth_ethereum_forks::ForkCondition;
-    use reth_evm::{Evm, database::StateProviderDatabase, execute::BlockBuilder};
+    use reth_evm::{Evm, GasOutput, database::StateProviderDatabase, execute::BlockBuilder};
     use reth_payload_builder::PayloadId;
     use reth_payload_util::{NoopPayloadTransactions, PayloadTransactions};
     use reth_primitives_traits::{SealedHeader, SignedTransaction, WithEncoded};
@@ -1881,6 +1909,31 @@ mod tests {
             panic!("no-tx-pool payload must freeze")
         };
         payload.block().state_root
+    }
+
+    #[test]
+    fn block_capacity_separates_amsterdam_gas_from_receipt_gas_and_da() {
+        let mut info = ExecutionInfo { regular_gas_limit_cap: Some(40_000), ..Default::default() };
+        info.record_gas(GasOutput::new_with_regular(80_000, 35_000, 20_000));
+        info.record_gas(GasOutput::new_with_regular(70_000, 25_000, 10_000));
+        assert_eq!(info.cumulative_gas_used, 150_000);
+        // Both dimensions fit exactly even though the billed sum already exceeds the limit.
+        assert!(!info.is_tx_over_limits(10, 100_000, Some(10), Some(10), 70_000, Some(10_000)));
+        assert!(info.is_tx_over_limits(10, 100_000, None, None, 70_001, None));
+        assert!(info.is_tx_over_limits(11, 100_000, None, None, 70_000, Some(10_000)));
+        assert!(info.is_tx_over_limits(11, 100_000, None, Some(10), 70_000, None));
+        assert!(info.is_tx_over_limits(11, 100_000, Some(10), None, 70_000, None));
+        info.record_gas(GasOutput::new_with_regular(12_000, 12_000, 0));
+        assert!(!info.is_tx_over_limits(0, 100_000, None, None, 28_000, None));
+        assert!(info.is_tx_over_limits(0, 100_000, None, None, 28_001, None));
+    }
+
+    #[test]
+    fn legacy_block_capacity_uses_receipt_gas() {
+        let mut info = ExecutionInfo::new();
+        info.record_gas(GasOutput::new(21_000, 0));
+        assert!(!info.is_tx_over_limits(0, 100_000, None, None, 79_000, None));
+        assert!(info.is_tx_over_limits(0, 100_000, None, None, 79_001, None));
     }
 
     #[test]

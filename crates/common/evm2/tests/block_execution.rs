@@ -304,3 +304,102 @@ fn exempts_pre_regolith_deposit_from_block_gas_limit() {
         .execute_transaction(&Recovered::new_unchecked(BaseTxEnvelope::Deposit(deposit), SENDER))
         .expect("pre-Regolith deposit is exempt from the block gas limit");
 }
+
+#[test]
+fn everest_reserves_against_both_dimensions_but_bills_receipts_separately() {
+    // A deposit funds a new recipient (120 bytes at 1,530 gas per byte). Its
+    // 21,000 regular gas is independent of the state reservation.
+    let mut executor =
+        executor_with_block_gas_limit(BaseSpecId::new(BaseUpgrade::Everest), 383_600);
+    let deposit = TxDeposit {
+        from: SENDER,
+        to: TxKind::Call(TARGET),
+        mint: 10,
+        value: U256::from(10),
+        gas_limit: 250_000,
+        ..Default::default()
+    };
+    executor
+        .execute_transaction(&Recovered::new_unchecked(BaseTxEnvelope::Deposit(deposit), SENDER))
+        .unwrap();
+    let standard = |gas_limit| {
+        let tx = TxEnvelope::Eip1559(TxEip1559 {
+            chain_id: 1,
+            nonce: 1,
+            gas_limit,
+            max_fee_per_gas: 1_000,
+            max_priority_fee_per_gas: 100,
+            to: TxKind::Call(TARGET),
+            ..Default::default()
+        });
+        Recovered::new_unchecked(BaseTxEnvelope::standard(tx, Bytes::from(vec![0x02; 120])), SENDER)
+    };
+    // State capacity binds. The next transfer is billed 200,000 but consumes
+    // only 15,000 regular gas; the receipt total may exceed the block limit.
+    executor.execute_transaction(&standard(200_001)).unwrap_err();
+    executor.execute_transaction(&standard(200_000)).unwrap();
+    let (_, result, _) = executor.finish();
+    let BaseReceiptEnvelope::Deposit(receipt) = &result.receipts[0] else {
+        panic!("missing deposit")
+    };
+    assert!(receipt.receipt.inner.status.coerce_status());
+    let logs = &receipt.receipt.inner.logs;
+    assert_eq!(logs.len(), 1, "only the EVM transfer is logged, not the L1 mint");
+    assert_eq!(
+        logs[0].topics(),
+        &[evm2::constants::EIP7708_TRANSFER_TOPIC, SENDER.into_word(), TARGET.into_word()]
+    );
+    assert_eq!(cumulative_gas(&result.receipts[0]), 204_600);
+    assert_eq!(cumulative_gas(&result.receipts[1]), 404_600);
+    assert_eq!(result.gas_used, 183_600);
+}
+
+#[test]
+fn everest_failed_deposit_consumes_limit_without_state_or_transfer_logs() {
+    let mut executor =
+        executor_with_block_gas_limit(BaseSpecId::new(BaseUpgrade::Everest), 100_000);
+    let deposit = TxDeposit {
+        from: SENDER,
+        to: TxKind::Call(TARGET),
+        value: U256::from(10),
+        gas_limit: 100_000, // insufficient for a new account
+        ..Default::default()
+    };
+    executor
+        .execute_transaction(&Recovered::new_unchecked(BaseTxEnvelope::Deposit(deposit), SENDER))
+        .unwrap();
+    let (mut evm, result, _) = executor.finish();
+    let BaseReceiptEnvelope::Deposit(receipt) = &result.receipts[0] else {
+        panic!("missing deposit")
+    };
+    assert!(!receipt.receipt.inner.status.coerce_status());
+    assert!(receipt.receipt.inner.logs.is_empty());
+    assert_eq!(balance(&mut evm, TARGET), U256::ZERO);
+    assert_eq!(cumulative_gas(&result.receipts[0]), 100_000);
+    assert_eq!(result.gas_used, 100_000);
+}
+
+#[test]
+fn everest_reserves_only_execution_cap_for_regular_gas() {
+    let spec = BaseSpecId::new(BaseUpgrade::Everest);
+    let cap = evm2::Version::base(spec.into()).tx_gas_limit_cap;
+    let mut executor = executor_with_block_gas_limit(spec, cap + 15_000);
+    let transfer = |nonce| {
+        let tx = TxEnvelope::Eip1559(TxEip1559 {
+            chain_id: 1,
+            nonce,
+            gas_limit: cap + 15_000,
+            max_fee_per_gas: 1_000,
+            max_priority_fee_per_gas: 100,
+            to: TxKind::Call(TARGET),
+            ..Default::default()
+        });
+        Recovered::new_unchecked(BaseTxEnvelope::standard(tx, Bytes::from(vec![0x02; 120])), SENDER)
+    };
+    executor.execute_transaction(&transfer(0)).unwrap();
+    executor.execute_transaction(&transfer(1)).unwrap();
+    executor.execute_transaction(&transfer(2)).unwrap_err();
+    let (_, result, _) = executor.finish();
+    assert_eq!(result.gas_used, 30_000);
+    assert_eq!(cumulative_gas(&result.receipts[1]), 2 * (cap + 15_000));
+}

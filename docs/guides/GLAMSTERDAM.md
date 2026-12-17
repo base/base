@@ -1,5 +1,15 @@
 # Glamsterdam
 
+Everest selects Ethereum’s Amsterdam EVM rules, the execution part of Glamsterdam. Denim retains Osaka. This mapping does not schedule Everest on any network.
+
+Base uses the L2 block number for `SLOTNUM`, so even two blocks with the same whole-second timestamp have distinct slots. Base keeps its own header and Engine API formats (`forkchoiceUpdatedV3`, `newPayloadV4`, `getPayloadV5`). This does not introduce Ethereum block access list propagation, beacon slot fields, or L1 system contracts.
+
+The executor and builder enforce separate regular and state gas budgets. Header gas is the greater of the two block totals, not the sum of receipt charges. [Gas-limit billing](GAS_LIMIT_BILLING.md) still applies to fee-paying transactions. Calldata and creation prices use the upstream EVM2 schedule for now; native Base precompile storage keeps its own prices.
+
+Run `cargo nextest run -p base-execution-evm --test everest` for the adapted upstream vectors. On a fresh `just devnet up everest` stack, check the fork boundary and run `etc/scripts/devnet/gas-limit-billing-settlement-check.sh http://127.0.0.1:7545` without other user traffic.
+
+The design below describes the wider upgrade, including work not yet activated.
+
 ## Contents
 
 - [TODOs](#todos)

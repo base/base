@@ -7,7 +7,7 @@
 # On an Everest devnet the sender is debited for the full declared limit: receipt
 # gasUsed == gasLimit, the balance delta equals
 # sum(value + gasUsed * effectiveGasPrice + l1Fee), eth_estimateGas still returns
-# the metered requirement, and each block's gasUsed counts the declared limits of
+# the metered requirement, and each block's gasUsed counts the regular gas of
 # its user transactions (deposits stay metered). It also prints what the same
 # transfers would have cost at metered gas: the cost multiplier padding now carries.
 #
@@ -51,7 +51,11 @@ head="$(cast block-number --rpc-url "$RPC")"
 if [ "$head" -lt "$EVEREST_BLOCK" ]; then
     echo "Everest (gas-limit billing) activates at block $EVEREST_BLOCK; head is $head."
     echo "Waiting for activation (set L2_BASE_EVEREST_BLOCK if the devnet uses another block)..."
-    while [ "$(cast block-number --rpc-url "$RPC")" -lt "$EVEREST_BLOCK" ]; do sleep 1; done
+    deadline=$((SECONDS + 180))
+    while [ "$(cast block-number --rpc-url "$RPC")" -lt "$EVEREST_BLOCK" ]; do
+        (( SECONDS < deadline )) || { echo "Everest activation timed out" >&2; exit 1; }
+        sleep 1
+    done
     echo "Everest active."
     echo ""
 fi
@@ -161,10 +165,14 @@ for number, b in sorted(blocks.items(), key=lambda kv: n(kv[0])):
     user_limits = sum(n(t.get("gas")) for t in txs if n(t.get("type")) != 0x7E)
     deposit_gas = sum(n(deposit_receipts.get(t["hash"], {}).get("gasUsed")) for t in txs if n(t.get("type")) == 0x7E)
     header = n(b.get("gasUsed"))
-    block_ok = header == user_limits + deposit_gas
+    # This isolated workload sends only transfers to a funded account. The recurring
+    # deposits update existing slots, so regular gas dominates state gas.
+    users = {t["hash"] for t in txs if n(t.get("type")) != 0x7E}
+    probes = {r["transactionHash"] for r in receipts if n(r["blockNumber"]) == n(number)}
+    block_ok = users == probes and header == len(probes) * estimate + deposit_gas
     blocks_ok &= block_ok
     print(f"  block {n(number)}: gasUsed={header} sum(user tx gas limits)={user_limits} deposit gasUsed={deposit_gas} txs={len(txs)}"
-          + ("  <- header counts the reserved capacity" if block_ok else "  <- MISMATCH (pre-Everest block?)"))
+          + ("  <- header counts metered capacity" if block_ok else "  <- MISMATCH (check for unrelated transactions)"))
 
 ok = all_limit and balance_ok and estimate_ok and blocks_ok and all(n(r["status"]) == 1 for r in receipts)
 print()
