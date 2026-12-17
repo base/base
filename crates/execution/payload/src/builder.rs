@@ -2816,16 +2816,8 @@ mod tests {
         );
         assert_eq!(included_tx_count(outcome), 2);
         assert!(evicted.is_empty());
-        let permanent_rejections = event_capture
-            .events()
-            .into_iter()
-            .filter(|event| {
-                event.tx_hash == Some(second_hash)
-                    && event.event_type == TransactionEventType::BuilderRejected
-            })
-            .map(|event| event.data["permanent"].clone())
-            .collect::<Vec<_>>();
-        assert_eq!(permanent_rejections, [serde_json::Value::Bool(false)]);
+        assert!(builder_rejections(&event_capture, second_hash).is_empty());
+        assert_eq!(builder_deferrals(&event_capture, second_hash), ["insufficient_funds"]);
     }
 
     fn builder_rejections(
@@ -2840,6 +2832,21 @@ mod tests {
                     && event.event_type == TransactionEventType::BuilderRejected
             })
             .map(|event| (event.data["rejection_reason"].clone(), event.data["permanent"].clone()))
+            .collect()
+    }
+
+    fn builder_deferrals(
+        event_capture: &TransactionEventCapture,
+        tx_hash: TxHash,
+    ) -> Vec<serde_json::Value> {
+        event_capture
+            .events()
+            .into_iter()
+            .filter(|event| {
+                event.tx_hash == Some(tx_hash)
+                    && event.event_type == TransactionEventType::BuilderDeferred
+            })
+            .map(|event| event.data["defer_reason"].clone())
             .collect()
     }
 
@@ -2919,10 +2926,8 @@ mod tests {
         );
 
         assert_eq!(included_tx_count(outcome), 0);
-        assert_eq!(
-            builder_rejections(&event_capture, gapped_hash),
-            [("invalid_transaction".into(), false.into())]
-        );
+        assert!(builder_rejections(&event_capture, gapped_hash).is_empty());
+        assert_eq!(builder_deferrals(&event_capture, gapped_hash), ["invalid_transaction"]);
     }
 
     /// The balance check reads the block's state, not the parent's: a candidate whose sender an
