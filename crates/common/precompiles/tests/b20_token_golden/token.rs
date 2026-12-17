@@ -1,5 +1,5 @@
 //! Shared token operations and cases. The variant module supplies its concrete storage,
-//! ABI router and logic trait. Each binary supplies the fork, implementation and pins.
+//! ABI router and logic trait. Each version module supplies the fork, metadata and pins.
 use alloy_primitives::{Address, B256, Bytes, U256};
 use alloy_sol_types::{SolCall, SolError, SolEvent, SolValue};
 use base_common_genesis::BaseUpgrade;
@@ -11,42 +11,50 @@ use base_precompile_storage::{
 };
 
 use crate::common::{
-    ADMIN, ALICE, BOB, CAROL, CHAIN_ID, MEMO, POLICY_ID, POLICY_ID_2, TOKEN, anvil_owner,
+    ADMIN, ALICE, BOB, CAROL, CHAIN_ID, MEMO, POLICY_ID, TOKEN, anvil_owner,
     assert_token_root as assert_root, fund, give_role, last_topic0, ok_true, signed_permit,
     storage_at, u,
 };
 
-/// Operations that need a concrete token holder or a variant-specific ABI router.
-pub trait TokenVariant: Copy {
+/// Operations that need a concrete token holder or a variant-specific ABI router. Each method
+/// takes the suite's `upgrade` and derives both the token version and the policy version from
+/// it, so privileged and unprivileged calls always route to the same versions.
+pub(crate) trait TokenVariant: Copy {
     type Storage<'a>: TokenAccounting;
     fn storage(ctx: StorageCtx<'_>) -> Self::Storage<'_>;
     fn fresh(upgrade: BaseUpgrade, name: &str, symbol: &str) -> HashMapStorageProvider;
-    fn resolve(self, upgrade: BaseUpgrade) -> Option<Self>;
+    /// Routes `calldata` through the token version active at `upgrade`. Before the token's
+    /// introduction fork no version is active, so the resolver-gated path reverts empty.
     fn route(
         self,
         ctx: StorageCtx<'_>,
+        upgrade: BaseUpgrade,
         policy: FakePolicyAccounting,
         calldata: &[u8],
         privileged: bool,
     ) -> Result<Bytes, BasePrecompileError>;
+    /// Dispatches `calldata` at fork `at` to the token configured for `upgrade`.
     fn dispatch(
         self,
         ctx: StorageCtx<'_>,
-        calldata: &[u8],
         upgrade: BaseUpgrade,
+        calldata: &[u8],
+        at: BaseUpgrade,
     ) -> PrecompileResult;
+    /// Like [`Self::dispatch`], with a no-op call observer.
     fn dispatch_with_observer(
         self,
         ctx: StorageCtx<'_>,
-        calldata: &[u8],
         upgrade: BaseUpgrade,
+        calldata: &[u8],
+        at: BaseUpgrade,
     ) -> PrecompileResult;
-    fn domain_separator(self, ctx: StorageCtx<'_>) -> B256;
+    fn domain_separator(self, ctx: StorageCtx<'_>, upgrade: BaseUpgrade) -> B256;
     fn grant_first_admin(self, ctx: StorageCtx<'_>, upgrade: BaseUpgrade);
 }
 
 #[derive(Debug)]
-pub struct Suite<V: TokenVariant> {
+pub(crate) struct Suite<V: TokenVariant> {
     pub variant: V,
     pub upgrade: BaseUpgrade,
     pub name: &'static str,
@@ -54,10 +62,8 @@ pub struct Suite<V: TokenVariant> {
     pub roots: Roots,
 }
 
-type GasFootprint = (&'static str, (u64, u64, u64));
-
 #[derive(Debug)]
-pub struct Roots {
+pub(crate) struct Roots {
     pub approve: B256,
     pub burn: B256,
     pub burn_blocked: B256,
@@ -70,7 +76,6 @@ pub struct Roots {
     pub mint_unpriv: B256,
     pub mint_with_memo: B256,
     pub pause: B256,
-    pub permit: B256,
     pub renounce_last_admin: B256,
     pub renounce_role: B256,
     pub revoke_role: B256,
@@ -89,27 +94,24 @@ pub struct Roots {
     pub update_symbol: B256,
 }
 
-/// Configures `from` as seizable (not authorized by `SeizeExempt`) and `to` as an authorized
-/// `SeizeReceiver`, using two distinct policy ids so the two scopes are independently exercised.
-pub fn make_seizable(token: &mut impl TokenAccounting) {
-    token.set_policy_id(B20PolicyType::SeizeExempt.id(), POLICY_ID).unwrap();
-    token.set_policy_id(B20PolicyType::SeizeReceiver.id(), POLICY_ID_2).unwrap();
-}
-
 impl<V: TokenVariant> Suite<V> {
-    pub fn fresh(&self) -> HashMapStorageProvider {
+    pub(crate) fn fresh(&self) -> HashMapStorageProvider {
         V::fresh(self.upgrade, self.name, self.symbol)
     }
 
     /// Mutates raw token storage through the accounting port (test setup only).
-    pub fn seed(&self, storage: &mut HashMapStorageProvider, f: impl FnOnce(&mut V::Storage<'_>)) {
+    pub(crate) fn seed(
+        &self,
+        storage: &mut HashMapStorageProvider,
+        f: impl FnOnce(&mut V::Storage<'_>),
+    ) {
         StorageCtx::enter(storage, |ctx| {
             f(&mut V::storage(ctx));
         });
     }
 
     /// Reads token state through the accounting port.
-    pub fn read<R>(
+    pub(crate) fn read<R>(
         &self,
         storage: &mut HashMapStorageProvider,
         f: impl FnOnce(&V::Storage<'_>) -> R,
@@ -118,7 +120,7 @@ impl<V: TokenVariant> Suite<V> {
     }
 
     /// Drives one op through the resolver-gated unprivileged path.
-    pub fn op(
+    pub(crate) fn op(
         &self,
         storage: &mut HashMapStorageProvider,
         caller: Address,
@@ -127,16 +129,12 @@ impl<V: TokenVariant> Suite<V> {
     ) -> Result<Bytes, BasePrecompileError> {
         storage.set_caller(caller);
         StorageCtx::enter(storage, |ctx| {
-            let version = self
-                .variant
-                .resolve(self.upgrade)
-                .expect("the suite's upgrade activates a version");
-            version.route(ctx, policy, &calldata, false)
+            self.variant.route(ctx, self.upgrade, policy, &calldata, false)
         })
     }
 
     /// Drives one op with factory-init privilege (guards skipped).
-    pub fn op_privileged(
+    pub(crate) fn op_privileged(
         &self,
         storage: &mut HashMapStorageProvider,
         caller: Address,
@@ -144,36 +142,19 @@ impl<V: TokenVariant> Suite<V> {
         calldata: Vec<u8>,
     ) -> Result<Bytes, BasePrecompileError> {
         storage.set_caller(caller);
-        StorageCtx::enter(storage, |ctx| self.variant.route(ctx, policy, &calldata, true))
-    }
-
-    /// Runs `calldata` privileged after `setup`, returning `(sload, sstore, keccak256)` counts.
-    pub fn gas(
-        &self,
-        setup: impl FnOnce(&mut V::Storage<'_>),
-        caller: Address,
-        policy: FakePolicyAccounting,
-        calldata: Vec<u8>,
-    ) -> (u64, u64, u64) {
-        let mut s = self.fresh();
-        self.seed(&mut s, setup);
-        // Pinned so multiplier-scheduling calldata (`effectiveAt` etc.) is never accidentally
-        // "in the past" relative to the provider's real wall-clock default timestamp.
-        s.set_timestamp(U256::ZERO);
-        s.reset_counters();
-        self.op_privileged(&mut s, caller, policy, calldata)
-            .expect("gas-footprint op must succeed");
-        (s.counter_sload(), s.counter_sstore(), s.counter_keccak256())
+        StorageCtx::enter(storage, |ctx| {
+            self.variant.route(ctx, self.upgrade, policy, &calldata, true)
+        })
     }
 
     /// The EIP-712 domain separator for the token at [`TOKEN`] on [`CHAIN_ID`].
-    pub fn domain_separator(&self, storage: &mut HashMapStorageProvider) -> B256 {
-        StorageCtx::enter(storage, |ctx| self.variant.domain_separator(ctx))
+    pub(crate) fn domain_separator(&self, storage: &mut HashMapStorageProvider) -> B256 {
+        StorageCtx::enter(storage, |ctx| self.variant.domain_separator(ctx, self.upgrade))
     }
 
     // transfer
 
-    pub fn golden_transfer_privileged(&self) {
+    pub(crate) fn golden_transfer_privileged(&self) {
         let mut s = self.fresh();
         self.seed(&mut s, |t| fund(t, ALICE, u(100)));
 
@@ -195,7 +176,7 @@ impl<V: TokenVariant> Suite<V> {
         assert_root("transfer_privileged", s, self.roots.transfer_priv);
     }
 
-    pub fn golden_transfer_unprivileged_allowed(&self) {
+    pub(crate) fn golden_transfer_unprivileged_allowed(&self) {
         let mut s = self.fresh();
         self.seed(&mut s, |t| {
             fund(t, ALICE, u(100));
@@ -218,7 +199,7 @@ impl<V: TokenVariant> Suite<V> {
         assert_root("transfer_unprivileged", s, self.roots.transfer_unpriv);
     }
 
-    pub fn golden_transfer_unprivileged_blocked_sender_reverts(&self) {
+    pub(crate) fn golden_transfer_unprivileged_blocked_sender_reverts(&self) {
         let mut s = self.fresh();
         self.seed(&mut s, |t| {
             fund(t, ALICE, u(100));
@@ -242,7 +223,7 @@ impl<V: TokenVariant> Suite<V> {
         );
     }
 
-    pub fn golden_transfer_reverts_zero_receiver(&self) {
+    pub(crate) fn golden_transfer_reverts_zero_receiver(&self) {
         let mut s = self.fresh();
         self.seed(&mut s, |t| fund(t, ALICE, u(10)));
         let err = self
@@ -259,7 +240,7 @@ impl<V: TokenVariant> Suite<V> {
         );
     }
 
-    pub fn golden_transfer_reverts_insufficient_balance(&self) {
+    pub(crate) fn golden_transfer_reverts_insufficient_balance(&self) {
         let mut s = self.fresh();
         self.seed(&mut s, |t| fund(t, ALICE, u(10)));
         let err = self
@@ -280,7 +261,7 @@ impl<V: TokenVariant> Suite<V> {
         );
     }
 
-    pub fn golden_transfer_reverts_when_paused(&self) {
+    pub(crate) fn golden_transfer_reverts_when_paused(&self) {
         let mut s = self.fresh();
         self.seed(&mut s, |t| fund(t, ALICE, u(10)));
         self.op_privileged(
@@ -308,7 +289,7 @@ impl<V: TokenVariant> Suite<V> {
 
     // transferFrom
 
-    pub fn golden_transfer_from_finite_allowance_decrements(&self) {
+    pub(crate) fn golden_transfer_from_finite_allowance_decrements(&self) {
         let mut s = self.fresh();
         self.seed(&mut s, |t| {
             fund(t, ALICE, u(100));
@@ -331,7 +312,7 @@ impl<V: TokenVariant> Suite<V> {
         assert_root("transfer_from_finite", s, self.roots.transfer_from_finite);
     }
 
-    pub fn golden_transfer_from_infinite_allowance_not_decremented(&self) {
+    pub(crate) fn golden_transfer_from_infinite_allowance_not_decremented(&self) {
         let mut s = self.fresh();
         self.seed(&mut s, |t| {
             fund(t, ALICE, u(100));
@@ -351,7 +332,7 @@ impl<V: TokenVariant> Suite<V> {
         assert_root("transfer_from_infinite", s, self.roots.transfer_from_infinite);
     }
 
-    pub fn golden_transfer_from_reverts_insufficient_allowance(&self) {
+    pub(crate) fn golden_transfer_from_reverts_insufficient_allowance(&self) {
         let mut s = self.fresh();
         self.seed(&mut s, |t| {
             fund(t, ALICE, u(100));
@@ -375,7 +356,7 @@ impl<V: TokenVariant> Suite<V> {
         );
     }
 
-    pub fn golden_transfer_from_unprivileged_enforces_executor_policy(&self) {
+    pub(crate) fn golden_transfer_from_unprivileged_enforces_executor_policy(&self) {
         let mut s = self.fresh();
         self.seed(&mut s, |t| {
             fund(t, ALICE, u(100));
@@ -404,7 +385,7 @@ impl<V: TokenVariant> Suite<V> {
 
     // approve
 
-    pub fn golden_approve_sets_allowance_and_emits(&self) {
+    pub(crate) fn golden_approve_sets_allowance_and_emits(&self) {
         let mut s = self.fresh();
         let out = self
             .op(
@@ -421,7 +402,7 @@ impl<V: TokenVariant> Suite<V> {
         assert_root("approve", s, self.roots.approve);
     }
 
-    pub fn golden_approve_reverts_zero_spender(&self) {
+    pub(crate) fn golden_approve_reverts_zero_spender(&self) {
         let mut s = self.fresh();
         let err = self
             .op(
@@ -439,7 +420,7 @@ impl<V: TokenVariant> Suite<V> {
 
     // mint
 
-    pub fn golden_mint_privileged_still_enforces_receiver_policy(&self) {
+    pub(crate) fn golden_mint_privileged_still_enforces_receiver_policy(&self) {
         let mut s = self.fresh();
         let mut policy = FakePolicyAccounting::new();
         policy.allow(0, BOB); // MintReceiver enforced even when privileged
@@ -461,7 +442,7 @@ impl<V: TokenVariant> Suite<V> {
         assert_root("mint_privileged", s, self.roots.mint_priv);
     }
 
-    pub fn golden_mint_unprivileged_requires_role_and_policy(&self) {
+    pub(crate) fn golden_mint_unprivileged_requires_role_and_policy(&self) {
         let mut s = self.fresh();
         // Missing MINT_ROLE => unauthorized.
         let mut policy = FakePolicyAccounting::new();
@@ -490,7 +471,7 @@ impl<V: TokenVariant> Suite<V> {
         assert_root("mint_unprivileged", s, self.roots.mint_unpriv);
     }
 
-    pub fn golden_mint_reverts_over_supply_cap(&self) {
+    pub(crate) fn golden_mint_reverts_over_supply_cap(&self) {
         let mut s = self.fresh();
         self.seed(&mut s, |t| t.set_supply_cap(u(50)).unwrap());
         let mut policy = FakePolicyAccounting::new();
@@ -511,7 +492,7 @@ impl<V: TokenVariant> Suite<V> {
 
     // burn / burnBlocked
 
-    pub fn golden_burn_requires_role_then_reduces_supply(&self) {
+    pub(crate) fn golden_burn_requires_role_then_reduces_supply(&self) {
         let mut s = self.fresh();
         self.seed(&mut s, |t| fund(t, ALICE, u(100)));
 
@@ -550,7 +531,7 @@ impl<V: TokenVariant> Suite<V> {
         assert_root("burn", s, self.roots.burn);
     }
 
-    pub fn golden_burn_blocked_destroys_from_blocked_account(&self) {
+    pub(crate) fn golden_burn_blocked_destroys_from_blocked_account(&self) {
         let mut s = self.fresh();
         self.seed(&mut s, |t| {
             fund(t, ALICE, u(100));
@@ -573,7 +554,7 @@ impl<V: TokenVariant> Suite<V> {
         assert_root("burn_blocked", s, self.roots.burn_blocked);
     }
 
-    pub fn golden_burn_blocked_reverts_when_not_blocked(&self) {
+    pub(crate) fn golden_burn_blocked_reverts_when_not_blocked(&self) {
         let mut s = self.fresh();
         self.seed(&mut s, |t| {
             fund(t, ALICE, u(100));
@@ -594,7 +575,7 @@ impl<V: TokenVariant> Suite<V> {
 
     // pause / unpause
 
-    pub fn golden_pause_sets_feature_bit(&self) {
+    pub(crate) fn golden_pause_sets_feature_bit(&self) {
         let mut s = self.fresh();
         let out = self
             .op_privileged(
@@ -610,7 +591,7 @@ impl<V: TokenVariant> Suite<V> {
         assert_root("pause", s, self.roots.pause);
     }
 
-    pub fn golden_unpause_clears_feature_bit(&self) {
+    pub(crate) fn golden_unpause_clears_feature_bit(&self) {
         let mut s = self.fresh();
         self.op_privileged(
             &mut s,
@@ -633,7 +614,7 @@ impl<V: TokenVariant> Suite<V> {
         assert_root("unpause", s, self.roots.unpause);
     }
 
-    pub fn golden_pause_reverts_empty_feature_set(&self) {
+    pub(crate) fn golden_pause_reverts_empty_feature_set(&self) {
         let mut s = self.fresh();
         let err = self
             .op_privileged(
@@ -646,7 +627,7 @@ impl<V: TokenVariant> Suite<V> {
         assert_eq!(err, BasePrecompileError::revert(IB20::EmptyFeatureSet {}));
     }
 
-    pub fn golden_pause_unprivileged_requires_role(&self) {
+    pub(crate) fn golden_pause_unprivileged_requires_role(&self) {
         let mut s = self.fresh();
         let err = self
             .op(
@@ -667,7 +648,7 @@ impl<V: TokenVariant> Suite<V> {
 
     // config / metadata
 
-    pub fn golden_update_supply_cap(&self) {
+    pub(crate) fn golden_update_supply_cap(&self) {
         let mut s = self.fresh();
         let out = self
             .op_privileged(
@@ -684,7 +665,7 @@ impl<V: TokenVariant> Suite<V> {
         assert_root("update_supply_cap", s, self.roots.update_supply_cap);
     }
 
-    pub fn golden_update_supply_cap_reverts_below_supply(&self) {
+    pub(crate) fn golden_update_supply_cap_reverts_below_supply(&self) {
         let mut s = self.fresh();
         self.seed(&mut s, |t| fund(t, ALICE, u(500)));
         let err = self
@@ -704,7 +685,7 @@ impl<V: TokenVariant> Suite<V> {
         );
     }
 
-    pub fn golden_update_name_emits_name_and_domain_changed(&self) {
+    pub(crate) fn golden_update_name_emits_name_and_domain_changed(&self) {
         let mut s = self.fresh();
         let out = self
             .op_privileged(
@@ -723,7 +704,7 @@ impl<V: TokenVariant> Suite<V> {
         assert_root("update_name", s, self.roots.update_name);
     }
 
-    pub fn golden_update_symbol(&self) {
+    pub(crate) fn golden_update_symbol(&self) {
         let mut s = self.fresh();
         let out = self
             .op_privileged(
@@ -740,7 +721,7 @@ impl<V: TokenVariant> Suite<V> {
         assert_root("update_symbol", s, self.roots.update_symbol);
     }
 
-    pub fn golden_update_contract_uri(&self) {
+    pub(crate) fn golden_update_contract_uri(&self) {
         let mut s = self.fresh();
         let out = self
             .op_privileged(
@@ -759,7 +740,7 @@ impl<V: TokenVariant> Suite<V> {
 
     // roles
 
-    pub fn golden_grant_role(&self) {
+    pub(crate) fn golden_grant_role(&self) {
         let mut s = self.fresh();
         let out = self
             .op_privileged(
@@ -776,7 +757,7 @@ impl<V: TokenVariant> Suite<V> {
         assert_root("grant_role", s, self.roots.grant_role);
     }
 
-    pub fn golden_revoke_role(&self) {
+    pub(crate) fn golden_revoke_role(&self) {
         let mut s = self.fresh();
         self.seed(&mut s, |t| give_role(t, B20TokenRole::Mint.id(), ALICE));
         let out = self
@@ -794,7 +775,7 @@ impl<V: TokenVariant> Suite<V> {
         assert_root("revoke_role", s, self.roots.revoke_role);
     }
 
-    pub fn golden_revoke_last_admin_rejected(&self) {
+    pub(crate) fn golden_revoke_last_admin_rejected(&self) {
         let mut s = self.fresh();
         self.seed(&mut s, |t| give_role(t, B20TokenRole::DefaultAdmin.id(), ADMIN));
         let err = self
@@ -809,7 +790,7 @@ impl<V: TokenVariant> Suite<V> {
         assert_eq!(err, BasePrecompileError::revert(IB20::LastAdminCannotRenounce {}));
     }
 
-    pub fn golden_renounce_role(&self) {
+    pub(crate) fn golden_renounce_role(&self) {
         let mut s = self.fresh();
         self.seed(&mut s, |t| give_role(t, B20TokenRole::Mint.id(), ALICE));
         let out = self
@@ -828,7 +809,7 @@ impl<V: TokenVariant> Suite<V> {
         assert_root("renounce_role", s, self.roots.renounce_role);
     }
 
-    pub fn golden_renounce_role_bad_confirmation(&self) {
+    pub(crate) fn golden_renounce_role_bad_confirmation(&self) {
         let mut s = self.fresh();
         self.seed(&mut s, |t| give_role(t, B20TokenRole::Mint.id(), ALICE));
         let err = self
@@ -843,7 +824,7 @@ impl<V: TokenVariant> Suite<V> {
         assert_eq!(err, BasePrecompileError::revert(IB20::AccessControlBadConfirmation {}));
     }
 
-    pub fn golden_renounce_last_admin(&self) {
+    pub(crate) fn golden_renounce_last_admin(&self) {
         let mut s = self.fresh();
         self.seed(&mut s, |t| give_role(t, B20TokenRole::DefaultAdmin.id(), ADMIN));
         let out = self
@@ -864,7 +845,7 @@ impl<V: TokenVariant> Suite<V> {
         assert_root("renounce_last_admin", s, self.roots.renounce_last_admin);
     }
 
-    pub fn golden_renounce_last_admin_reverts_when_not_sole(&self) {
+    pub(crate) fn golden_renounce_last_admin_reverts_when_not_sole(&self) {
         let mut s = self.fresh();
         self.seed(&mut s, |t| {
             give_role(t, B20TokenRole::DefaultAdmin.id(), ADMIN);
@@ -881,7 +862,7 @@ impl<V: TokenVariant> Suite<V> {
         assert_eq!(err, BasePrecompileError::revert(IB20::NotSoleAdmin {}));
     }
 
-    pub fn golden_set_role_admin(&self) {
+    pub(crate) fn golden_set_role_admin(&self) {
         let mut s = self.fresh();
         let out = self
             .op_privileged(
@@ -906,7 +887,7 @@ impl<V: TokenVariant> Suite<V> {
 
     // policy
 
-    pub fn golden_update_policy(&self) {
+    pub(crate) fn golden_update_policy(&self) {
         let mut s = self.fresh();
         let mut policy = FakePolicyAccounting::new();
         policy.create_existing_policy(7);
@@ -931,7 +912,7 @@ impl<V: TokenVariant> Suite<V> {
         assert_root("update_policy", s, self.roots.update_policy);
     }
 
-    pub fn golden_update_policy_reverts_missing_policy(&self) {
+    pub(crate) fn golden_update_policy_reverts_missing_policy(&self) {
         let mut s = self.fresh();
         let err = self
             .op_privileged(
@@ -950,7 +931,7 @@ impl<V: TokenVariant> Suite<V> {
 
     // permit
 
-    pub fn golden_permit_reverts_when_expired(&self) {
+    pub(crate) fn golden_permit_reverts_when_expired(&self) {
         let mut s = self.fresh();
         let owner = anvil_owner();
         let domain = self.domain_separator(&mut s);
@@ -961,7 +942,7 @@ impl<V: TokenVariant> Suite<V> {
         assert_eq!(err, BasePrecompileError::revert(IB20::ExpiredSignature { deadline: u(10) }));
     }
 
-    pub fn golden_read_policy_id_and_unsupported_scope(&self) {
+    pub(crate) fn golden_read_policy_id_and_unsupported_scope(&self) {
         let mut s = self.fresh();
         let ok = self
             .op(
@@ -988,7 +969,7 @@ impl<V: TokenVariant> Suite<V> {
         );
     }
 
-    pub fn golden_read_domain_separator(&self) {
+    pub(crate) fn golden_read_domain_separator(&self) {
         let mut s = self.fresh();
         let expected = self.domain_separator(&mut s);
         let out = self
@@ -1003,7 +984,7 @@ impl<V: TokenVariant> Suite<V> {
         assert_root("read_domain_separator", s, self.roots.fresh);
     }
 
-    pub fn golden_read_eip712_domain(&self) {
+    pub(crate) fn golden_read_eip712_domain(&self) {
         let mut s = self.fresh();
         let out = self
             .op(&mut s, ALICE, FakePolicyAccounting::new(), IB20::eip712DomainCall {}.abi_encode())
@@ -1018,7 +999,7 @@ impl<V: TokenVariant> Suite<V> {
 
     // direct + constant reads
 
-    pub fn golden_read_metadata_and_supply(&self) {
+    pub(crate) fn golden_read_metadata_and_supply(&self) {
         let mut s = self.fresh();
         let cases: Vec<(Vec<u8>, Bytes)> = vec![
             (IB20::nameCall {}.abi_encode(), Bytes::from(self.name.abi_encode())),
@@ -1052,7 +1033,7 @@ impl<V: TokenVariant> Suite<V> {
         assert_root("read_metadata", s, self.roots.fresh);
     }
 
-    pub fn golden_read_role_and_policy_constants(&self) {
+    pub(crate) fn golden_read_role_and_policy_constants(&self) {
         let mut s = self.fresh();
         let cases: Vec<(Vec<u8>, B256)> = vec![
             (IB20::DEFAULT_ADMIN_ROLECall {}.abi_encode(), B20TokenRole::DefaultAdmin.id()),
@@ -1082,24 +1063,24 @@ impl<V: TokenVariant> Suite<V> {
 
     // dispatch envelope (full path: nonpayable / uninitialized / pre-Beryl)
 
-    pub fn dispatch_rejects_nonzero_value(&self) {
+    pub(crate) fn dispatch_rejects_nonzero_value(&self) {
         let mut s = self.fresh();
         let calldata = IB20::balanceOfCall { account: ALICE }.abi_encode();
         s.set_call_value(U256::ONE);
         let out = StorageCtx::enter(&mut s, |ctx| {
-            self.variant.dispatch_with_observer(ctx, &calldata, self.upgrade)
+            self.variant.dispatch_with_observer(ctx, self.upgrade, &calldata, self.upgrade)
         })
         .expect("dispatch must not fatally error");
         assert!(out.is_revert());
         assert_eq!(out.bytes, Bytes::from(IB20::NonPayable {}.abi_encode()));
     }
 
-    pub fn dispatch_reverts_when_uninitialized(&self) {
+    pub(crate) fn dispatch_reverts_when_uninitialized(&self) {
         // No `self.fresh()` init and no marker bytecode => is_initialized is false.
         let mut s = storage_at(self.upgrade);
         let calldata = IB20::balanceOfCall { account: ALICE }.abi_encode();
         let out = StorageCtx::enter(&mut s, |ctx| {
-            self.variant.dispatch_with_observer(ctx, &calldata, self.upgrade)
+            self.variant.dispatch_with_observer(ctx, self.upgrade, &calldata, self.upgrade)
         })
         .expect("dispatch must not fatally error");
         assert!(out.is_revert());
@@ -1108,20 +1089,21 @@ impl<V: TokenVariant> Suite<V> {
 
     // dispatch harness wrappers (no-observer dispatch, version-resolver gating, factory bootstrap)
 
-    pub fn golden_dispatch_no_observer_wrapper_reverts_uninitialized(&self) {
+    pub(crate) fn golden_dispatch_no_observer_wrapper_reverts_uninitialized(&self) {
         // Exercises the no-observer `dispatch()` wrapper + the is_initialized=false gate.
         let mut s = storage_at(self.upgrade);
         s.set_caller(ALICE);
         let calldata = IB20::balanceOfCall { account: ALICE }.abi_encode();
-        let out =
-            StorageCtx::enter(&mut s, |ctx| self.variant.dispatch(ctx, &calldata, self.upgrade))
-                .expect("dispatch must not fatally error");
+        let out = StorageCtx::enter(&mut s, |ctx| {
+            self.variant.dispatch(ctx, self.upgrade, &calldata, self.upgrade)
+        })
+        .expect("dispatch must not fatally error");
         assert!(out.is_revert());
     }
 
     // additional branch coverage: unprivileged auth guards + revert edges
 
-    pub fn golden_transfer_reverts_zero_sender(&self) {
+    pub(crate) fn golden_transfer_reverts_zero_sender(&self) {
         let mut s = self.fresh();
         // caller (the sender) is the zero address.
         let err = self
@@ -1135,7 +1117,7 @@ impl<V: TokenVariant> Suite<V> {
         assert_eq!(err, BasePrecompileError::revert(IB20::InvalidSender { sender: Address::ZERO }));
     }
 
-    pub fn golden_transfer_from_reverts_zero_receiver(&self) {
+    pub(crate) fn golden_transfer_from_reverts_zero_receiver(&self) {
         let mut s = self.fresh();
         let err = self
             .op_privileged(
@@ -1152,7 +1134,7 @@ impl<V: TokenVariant> Suite<V> {
         );
     }
 
-    pub fn golden_transfer_from_reverts_zero_sender(&self) {
+    pub(crate) fn golden_transfer_from_reverts_zero_sender(&self) {
         let mut s = self.fresh();
         let err = self
             .op_privileged(
@@ -1166,7 +1148,7 @@ impl<V: TokenVariant> Suite<V> {
         assert_eq!(err, BasePrecompileError::revert(IB20::InvalidSender { sender: Address::ZERO }));
     }
 
-    pub fn golden_approve_reverts_zero_approver(&self) {
+    pub(crate) fn golden_approve_reverts_zero_approver(&self) {
         let mut s = self.fresh();
         // caller (the approver) is the zero address.
         let err = self
@@ -1183,7 +1165,7 @@ impl<V: TokenVariant> Suite<V> {
         );
     }
 
-    pub fn golden_mint_reverts_zero_receiver(&self) {
+    pub(crate) fn golden_mint_reverts_zero_receiver(&self) {
         let mut s = self.fresh();
         let err = self
             .op_privileged(
@@ -1199,7 +1181,7 @@ impl<V: TokenVariant> Suite<V> {
         );
     }
 
-    pub fn golden_burn_reverts_insufficient_balance(&self) {
+    pub(crate) fn golden_burn_reverts_insufficient_balance(&self) {
         let mut s = self.fresh();
         self.seed(&mut s, |t| {
             fund(t, ALICE, u(10));
@@ -1223,7 +1205,7 @@ impl<V: TokenVariant> Suite<V> {
         );
     }
 
-    pub fn golden_burn_blocked_unprivileged_requires_role(&self) {
+    pub(crate) fn golden_burn_blocked_unprivileged_requires_role(&self) {
         let mut s = self.fresh();
         self.seed(&mut s, |t| fund(t, ALICE, u(100)));
         let err = self
@@ -1243,7 +1225,7 @@ impl<V: TokenVariant> Suite<V> {
         );
     }
 
-    pub fn golden_unpause_reverts_empty_feature_set(&self) {
+    pub(crate) fn golden_unpause_reverts_empty_feature_set(&self) {
         let mut s = self.fresh();
         let err = self
             .op_privileged(
@@ -1256,7 +1238,7 @@ impl<V: TokenVariant> Suite<V> {
         assert_eq!(err, BasePrecompileError::revert(IB20::EmptyFeatureSet {}));
     }
 
-    pub fn golden_unpause_unprivileged_requires_role(&self) {
+    pub(crate) fn golden_unpause_unprivileged_requires_role(&self) {
         let mut s = self.fresh();
         let err = self
             .op(
@@ -1277,7 +1259,7 @@ impl<V: TokenVariant> Suite<V> {
 
     /// Asserts an unprivileged metadata/admin op reverts for a caller lacking `role`.
     #[track_caller]
-    pub fn assert_unprivileged_requires_role(&self, calldata: Vec<u8>, role: B256) {
+    pub(crate) fn assert_unprivileged_requires_role(&self, calldata: Vec<u8>, role: B256) {
         let mut s = self.fresh();
         let err = self.op(&mut s, ALICE, FakePolicyAccounting::new(), calldata).unwrap_err();
         assert_eq!(
@@ -1289,35 +1271,35 @@ impl<V: TokenVariant> Suite<V> {
         );
     }
 
-    pub fn golden_update_supply_cap_unprivileged_requires_role(&self) {
+    pub(crate) fn golden_update_supply_cap_unprivileged_requires_role(&self) {
         self.assert_unprivileged_requires_role(
             IB20::updateSupplyCapCall { newSupplyCap: u(1) }.abi_encode(),
             B20TokenRole::DefaultAdmin.id(),
         );
     }
 
-    pub fn golden_update_name_unprivileged_requires_role(&self) {
+    pub(crate) fn golden_update_name_unprivileged_requires_role(&self) {
         self.assert_unprivileged_requires_role(
             IB20::updateNameCall { newName: "x".into() }.abi_encode(),
             B20TokenRole::Metadata.id(),
         );
     }
 
-    pub fn golden_update_symbol_unprivileged_requires_role(&self) {
+    pub(crate) fn golden_update_symbol_unprivileged_requires_role(&self) {
         self.assert_unprivileged_requires_role(
             IB20::updateSymbolCall { newSymbol: "x".into() }.abi_encode(),
             B20TokenRole::Metadata.id(),
         );
     }
 
-    pub fn golden_update_contract_uri_unprivileged_requires_role(&self) {
+    pub(crate) fn golden_update_contract_uri_unprivileged_requires_role(&self) {
         self.assert_unprivileged_requires_role(
             IB20::updateContractURICall { newURI: "x".into() }.abi_encode(),
             B20TokenRole::Metadata.id(),
         );
     }
 
-    pub fn golden_update_policy_unprivileged_requires_role(&self) {
+    pub(crate) fn golden_update_policy_unprivileged_requires_role(&self) {
         self.assert_unprivileged_requires_role(
             IB20::updatePolicyCall {
                 policyScope: B20PolicyType::TransferSender.id(),
@@ -1328,7 +1310,7 @@ impl<V: TokenVariant> Suite<V> {
         );
     }
 
-    pub fn golden_grant_role_unprivileged_no_admin_reverts(&self) {
+    pub(crate) fn golden_grant_role_unprivileged_no_admin_reverts(&self) {
         // No admin exists yet → the admin-availability guard reverts.
         let mut s = self.fresh();
         let err = self
@@ -1348,7 +1330,7 @@ impl<V: TokenVariant> Suite<V> {
         );
     }
 
-    pub fn golden_grant_role_unprivileged_non_admin_caller_reverts(&self) {
+    pub(crate) fn golden_grant_role_unprivileged_non_admin_caller_reverts(&self) {
         // An admin exists, but ALICE is not the role's admin → the role check reverts.
         let mut s = self.fresh();
         self.seed(&mut s, |t| give_role(t, B20TokenRole::DefaultAdmin.id(), ADMIN));
@@ -1369,7 +1351,7 @@ impl<V: TokenVariant> Suite<V> {
         );
     }
 
-    pub fn golden_revoke_role_unprivileged_non_admin_caller_reverts(&self) {
+    pub(crate) fn golden_revoke_role_unprivileged_non_admin_caller_reverts(&self) {
         let mut s = self.fresh();
         self.seed(&mut s, |t| give_role(t, B20TokenRole::DefaultAdmin.id(), ADMIN));
         let err = self
@@ -1389,7 +1371,7 @@ impl<V: TokenVariant> Suite<V> {
         );
     }
 
-    pub fn golden_set_role_admin_unprivileged_non_admin_caller_reverts(&self) {
+    pub(crate) fn golden_set_role_admin_unprivileged_non_admin_caller_reverts(&self) {
         let mut s = self.fresh();
         self.seed(&mut s, |t| give_role(t, B20TokenRole::DefaultAdmin.id(), ADMIN));
         let err = self
@@ -1413,7 +1395,7 @@ impl<V: TokenVariant> Suite<V> {
         );
     }
 
-    pub fn golden_renounce_role_reverts_last_admin(&self) {
+    pub(crate) fn golden_renounce_role_reverts_last_admin(&self) {
         let mut s = self.fresh();
         self.seed(&mut s, |t| give_role(t, B20TokenRole::DefaultAdmin.id(), ADMIN));
         let err = self
@@ -1431,7 +1413,7 @@ impl<V: TokenVariant> Suite<V> {
         assert_eq!(err, BasePrecompileError::revert(IB20::LastAdminCannotRenounce {}));
     }
 
-    pub fn golden_grant_default_admin_bumps_member_count(&self) {
+    pub(crate) fn golden_grant_default_admin_bumps_member_count(&self) {
         let mut s = self.fresh();
         self.seed(&mut s, |t| give_role(t, B20TokenRole::DefaultAdmin.id(), ADMIN));
         let out = self
@@ -1453,7 +1435,7 @@ impl<V: TokenVariant> Suite<V> {
         assert_root("grant_default_admin", s, self.roots.grant_default_admin);
     }
 
-    pub fn golden_grant_role_idempotent_when_already_held(&self) {
+    pub(crate) fn golden_grant_role_idempotent_when_already_held(&self) {
         let mut s = self.fresh();
         self.seed(&mut s, |t| {
             give_role(t, B20TokenRole::DefaultAdmin.id(), ADMIN);
@@ -1475,7 +1457,7 @@ impl<V: TokenVariant> Suite<V> {
         assert_root("grant_idempotent", s, self.roots.grant_idempotent);
     }
 
-    pub fn golden_revoke_role_noop_when_not_held(&self) {
+    pub(crate) fn golden_revoke_role_noop_when_not_held(&self) {
         let mut s = self.fresh();
         // ALICE does not hold MINT_ROLE → revoke is a no-op; state stays at fresh.
         let out = self
@@ -1492,7 +1474,7 @@ impl<V: TokenVariant> Suite<V> {
         assert_root("revoke_noop", s, self.roots.fresh);
     }
 
-    pub fn golden_transfer_with_memo_emits_transfer_then_memo(&self) {
+    pub(crate) fn golden_transfer_with_memo_emits_transfer_then_memo(&self) {
         let mut s = self.fresh();
         self.seed(&mut s, |t| fund(t, ALICE, u(100)));
         let out = self
@@ -1511,7 +1493,7 @@ impl<V: TokenVariant> Suite<V> {
         assert_root("transfer_with_memo", s, self.roots.transfer_with_memo);
     }
 
-    pub fn golden_transfer_from_with_memo(&self) {
+    pub(crate) fn golden_transfer_from_with_memo(&self) {
         let mut s = self.fresh();
         self.seed(&mut s, |t| {
             fund(t, ALICE, u(100));
@@ -1539,7 +1521,7 @@ impl<V: TokenVariant> Suite<V> {
         assert_root("transfer_from_with_memo", s, self.roots.transfer_from_with_memo);
     }
 
-    pub fn golden_mint_with_memo(&self) {
+    pub(crate) fn golden_mint_with_memo(&self) {
         let mut s = self.fresh();
         let mut policy = FakePolicyAccounting::new();
         policy.allow(0, BOB);
@@ -1559,7 +1541,7 @@ impl<V: TokenVariant> Suite<V> {
         assert_root("mint_with_memo", s, self.roots.mint_with_memo);
     }
 
-    pub fn golden_burn_with_memo(&self) {
+    pub(crate) fn golden_burn_with_memo(&self) {
         let mut s = self.fresh();
         self.seed(&mut s, |t| {
             fund(t, ALICE, u(100));
@@ -1584,7 +1566,7 @@ impl<V: TokenVariant> Suite<V> {
     /// The seize common selectors (`seizeWithMemo` and the `SEIZE_ROLE` / `SEIZE_EXEMPT_POLICY` /
     /// `SEIZE_RECEIVER_POLICY` getters) were introduced at Cobalt. At V1 (Beryl) they are
     /// absent from the frozen common `IB20` surface, so `route` rejects them as `UnknownFunctionSelector`.
-    pub fn golden_seize_selectors_unknown_at_v1(&self) {
+    pub(crate) fn golden_seize_selectors_unknown_at_v1(&self) {
         let mut s = self.fresh();
         let calls: Vec<Vec<u8>> = vec![
             IB20::seizeWithMemoCall { from: ALICE, to: BOB, amount: u(1), memo: MEMO }.abi_encode(),
@@ -1603,7 +1585,7 @@ impl<V: TokenVariant> Suite<V> {
     /// / `SEIZE_RECEIVER_POLICY()` getter selectors are absent from V1, the scope *values* must also not
     /// leak through the common `updatePolicy` selector, which is dialable on V1: V1 rejects them with
     /// `UnsupportedPolicyType`, matching the base-std `v1.0.0` reference.
-    pub fn golden_update_policy_rejects_seize_scopes_at_v1(&self) {
+    pub(crate) fn golden_update_policy_rejects_seize_scopes_at_v1(&self) {
         for scope in [B20PolicyType::SeizeExempt.id(), B20PolicyType::SeizeReceiver.id()] {
             let mut s = self.fresh();
             let mut policy = FakePolicyAccounting::new();
@@ -1625,7 +1607,7 @@ impl<V: TokenVariant> Suite<V> {
 
     /// Companion to [`golden_update_policy_rejects_seize_scopes_at_v1`] on the read path: the common
     /// `policyId` selector is dialable on V1 but must reject the V2-only seize scopes.
-    pub fn golden_policy_id_rejects_seize_scopes_at_v1(&self) {
+    pub(crate) fn golden_policy_id_rejects_seize_scopes_at_v1(&self) {
         for scope in [B20PolicyType::SeizeExempt.id(), B20PolicyType::SeizeReceiver.id()] {
             let mut s = self.fresh();
             let err = self
@@ -1647,7 +1629,7 @@ impl<V: TokenVariant> Suite<V> {
     /// (Beryl) common wire the `PausableFeature` enum has only three members, so `pause`/`unpause`/
     /// `isPaused` carrying `SEIZE` fail to decode (`AbiDecodeFailed`) before any shared validation runs.
     /// Unlike the `bytes32` policy scope, the enum argument is range-checked by the wire decode itself.
-    pub fn golden_seize_pause_feature_unknown_at_v1(&self) {
+    pub(crate) fn golden_seize_pause_feature_unknown_at_v1(&self) {
         let calls: Vec<Vec<u8>> = vec![
             IB20::pauseCall { features: vec![IB20::PausableFeature::SEIZE] }.abi_encode(),
             IB20::unpauseCall { features: vec![IB20::PausableFeature::SEIZE] }.abi_encode(),
@@ -1669,7 +1651,7 @@ impl<V: TokenVariant> Suite<V> {
     /// V1 `permit` is deliberately UNMETERED (Beryl's gas schedule is frozen): it hashes with plain
     /// `keccak256` and recovers without a `deduct_gas` charge, so `gas_deducted()` stays `0`. The V2
     /// golden pins this at `3000`; that metered/unmetered contrast is the point of this pair.
-    pub fn golden_permit_charges_no_recovery_gas(&self) {
+    pub(crate) fn golden_permit_charges_no_recovery_gas(&self) {
         let mut s = self.fresh();
         let owner = anvil_owner();
         let calldata = signed_permit(
@@ -1684,7 +1666,7 @@ impl<V: TokenVariant> Suite<V> {
         s.set_caller(owner);
         s.set_timestamp(U256::ZERO);
         StorageCtx::enter(&mut s, |ctx| {
-            self.variant.route(ctx, FakePolicyAccounting::new(), &calldata, true)
+            self.variant.route(ctx, self.upgrade, FakePolicyAccounting::new(), &calldata, true)
         })
         .expect("permit must succeed");
         assert_eq!(s.gas_deducted(), 0, "V1 permit must not charge any recovery gas (unmetered)");
@@ -1692,7 +1674,7 @@ impl<V: TokenVariant> Suite<V> {
 
     // computed reads
 
-    pub fn golden_read_is_paused_and_paused_features(&self) {
+    pub(crate) fn golden_read_is_paused_and_paused_features(&self) {
         let mut s = self.fresh();
         self.op_privileged(
             &mut s,
@@ -1733,18 +1715,18 @@ impl<V: TokenVariant> Suite<V> {
         assert_eq!(features, Bytes::from(vec![IB20::PausableFeature::MINT].abi_encode()));
     }
 
-    pub fn dispatch_reverts_before_beryl(&self) {
+    pub(crate) fn dispatch_reverts_before_beryl(&self) {
         let mut s = self.fresh();
         let calldata = IB20::balanceOfCall { account: ALICE }.abi_encode();
         let out = StorageCtx::enter(&mut s, |ctx| {
-            self.variant.dispatch_with_observer(ctx, &calldata, BaseUpgrade::Azul)
+            self.variant.dispatch_with_observer(ctx, self.upgrade, &calldata, BaseUpgrade::Azul)
         })
         .expect("dispatch must not fatally error");
         assert!(out.is_revert());
         assert!(out.bytes.is_empty());
     }
 
-    pub fn golden_grant_role_unchecked_bootstraps_first_admin(&self, expected_root: B256) {
+    pub(crate) fn golden_grant_role_unchecked_bootstraps_first_admin(&self, expected_root: B256) {
         // The factory bootstrap path: grants DEFAULT_ADMIN with no caller-auth check.
         let mut s = self.fresh();
         s.set_caller(TOKEN);
@@ -1759,15 +1741,18 @@ impl<V: TokenVariant> Suite<V> {
         assert_root("grant_unchecked", s, expected_root);
     }
 
-    pub fn golden_inner_reverts_before_beryl(&self) {
+    pub(crate) fn golden_inner_reverts_before_beryl(&self) {
         // Exercises the version-resolution None branch (pre-introduction fork): before Beryl no
         // version is active, so the resolver-gated path reverts without routing.
         let mut s = self.fresh();
         let calldata = IB20::balanceOfCall { account: ALICE }.abi_encode();
         let err = StorageCtx::enter(&mut s, |ctx| {
-            self.variant.resolve(BaseUpgrade::Azul).map_or_else(
-                || Err(BasePrecompileError::Revert(Bytes::new())),
-                |version| version.route(ctx, FakePolicyAccounting::new(), &calldata, false),
+            self.variant.route(
+                ctx,
+                BaseUpgrade::Azul,
+                FakePolicyAccounting::new(),
+                &calldata,
+                false,
             )
         })
         .unwrap_err();
