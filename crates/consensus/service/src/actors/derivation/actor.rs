@@ -377,9 +377,15 @@ where
             // recover a signer for. Run the same check here and take the same fork-gated
             // recovery, so the safe chain matches the proof instead of the engine retrying
             // attributes the execution layer will never accept.
-            if attributes.attributes().recovered_transactions().all(|tx| tx.is_ok()) {
+            let Some((tx_index, error)) = attributes
+                .attributes()
+                .recovered_transactions()
+                .enumerate()
+                .find_map(|(i, tx)| tx.err().map(|e| (i, e)))
+            else {
                 break attributes;
-            }
+            };
+            let derived_from = attributes.derived_from.map(|block| block.number);
 
             if !self.pipeline.rollup_config().is_feature_active_cascading(
                 BaseFeature::DepositsOnlyOnInvalidPayload,
@@ -389,8 +395,12 @@ where
                 warn!(
                     target: "derivation",
                     block_number = attributes.block_number(),
+                    ?derived_from,
+                    tx_index,
+                    error = %error,
                     "Dropping derived attributes with an invalid transaction"
                 );
+                Metrics::derived_invalid_transaction_total("dropped").increment(1);
                 continue;
             }
 
@@ -399,8 +409,12 @@ where
             warn!(
                 target: "derivation",
                 block_number = attributes.block_number(),
+                ?derived_from,
+                tx_index,
+                error = %error,
                 "Derived attributes have an invalid transaction; flushing channel and building a deposit-only block"
             );
+            Metrics::derived_invalid_transaction_total("deposits_only").increment(1);
             self.pipeline.signal(Signal::FlushChannel).await?;
             break attributes.as_deposits_only();
         };
