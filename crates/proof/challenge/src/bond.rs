@@ -480,6 +480,7 @@ mod tests {
     };
 
     use alloy_primitives::B256;
+    use base_tx_manager::test_utils::MockTxManager;
     use futures::stream::BoxStream;
     #[cfg(feature = "metrics")]
     use metrics_util::{
@@ -489,9 +490,8 @@ mod tests {
 
     use super::*;
     use crate::test_utils::{
-        MockAggregateVerifier, MockDisputeGameFactory, MockL2Provider, MockTxManager,
-        TEST_DISCOVERY_INTERVAL, addr, build_test_header_and_account, factory_game, mock_state,
-        receipt_with_status,
+        MockAggregateVerifier, MockDisputeGameFactory, MockL2Provider, TEST_DISCOVERY_INTERVAL,
+        addr, build_test_header_and_account, factory_game, mock_state,
     };
 
     struct FixedClock {
@@ -658,7 +658,7 @@ mod tests {
         let state = game_state(Address::repeat_byte(0xDD), claim_addr, 0, false);
         let verifier = verifier(state);
         let (submitter, tx_manager) =
-            bond_submitter(vec![Ok(receipt_with_status(true, B256::ZERO))]);
+            bond_submitter(vec![Ok(MockTxManager::receipt_with_status(true, B256::ZERO))]);
         let mut mgr = manager(
             claim_addr,
             "http://localhost:8545".parse().unwrap(),
@@ -678,7 +678,8 @@ mod tests {
         let claim_addr = claim_addr();
         let state = game_state(Address::repeat_byte(0xDD), claim_addr, 0, false);
         let verifier = verifier(state);
-        let (submitter, _) = bond_submitter(vec![Ok(receipt_with_status(true, B256::ZERO))]);
+        let (submitter, _) =
+            bond_submitter(vec![Ok(MockTxManager::receipt_with_status(true, B256::ZERO))]);
         let mut mgr = manager(
             claim_addr,
             "http://localhost:8545".parse().unwrap(),
@@ -736,8 +737,8 @@ mod tests {
             fixed_clock(2_000_000_000),
         );
         let (submitter, tx_manager) = bond_submitter(vec![
-            Ok(receipt_with_status(true, B256::ZERO)),
-            Ok(receipt_with_status(true, B256::ZERO)),
+            Ok(MockTxManager::receipt_with_status(true, B256::ZERO)),
+            Ok(MockTxManager::receipt_with_status(true, B256::ZERO)),
         ]);
 
         let scan =
@@ -773,7 +774,7 @@ mod tests {
         let state = game_state(claim_addr, Address::ZERO, 2_000_000_000, false);
         let verifier = verifier(state);
         let (submitter, tx_manager) =
-            bond_submitter(vec![Ok(receipt_with_status(true, B256::ZERO))]);
+            bond_submitter(vec![Ok(MockTxManager::receipt_with_status(true, B256::ZERO))]);
         let mut mgr = manager(
             claim_addr,
             "http://localhost:8545".parse().unwrap(),
@@ -811,7 +812,7 @@ mod tests {
         let (rpc_url, handle) =
             delayed_weth_rpc(vec![u256(60), format!("{}{}", u256(1), u256(100))]);
         let (submitter, tx_manager) =
-            bond_submitter(vec![Ok(receipt_with_status(true, B256::ZERO))]);
+            bond_submitter(vec![Ok(MockTxManager::receipt_with_status(true, B256::ZERO))]);
         let mut mgr = manager(claim_addr, rpc_url, fixed_clock(160), false);
 
         mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();

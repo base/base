@@ -5273,6 +5273,7 @@ dependencies = [
  "async-trait",
  "futures",
  "httpmock",
+ "mockall",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
@@ -5445,7 +5446,6 @@ dependencies = [
 name = "base-proof-submission"
 version = "0.0.0"
 dependencies = [
- "alloy-consensus 2.5.0",
  "alloy-primitives",
  "alloy-rpc-types-eth 2.5.0",
  "base-proof-contracts",
@@ -5559,10 +5559,8 @@ dependencies = [
 name = "base-proof-tee-registrar"
 version = "0.0.0"
 dependencies = [
- "alloy-consensus 2.5.0",
  "alloy-primitives",
  "alloy-provider",
- "alloy-rpc-types-eth 2.5.0",
  "alloy-signer 2.5.0",
  "alloy-sol-types",
  "alloy-transport",

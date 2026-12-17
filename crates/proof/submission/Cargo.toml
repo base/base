@@ -31,9 +31,14 @@ thiserror.workspace = true
 
 [dev-dependencies]
 sp1-sdk.workspace = true
-alloy-consensus.workspace = true
+base-tx-manager = { workspace = true, features = ["test-utils"] }
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
 
 [features]
 snark-receipt = [ "dep:base-proof-primitives", "dep:bincode" ]
-test-utils = [ "snark-receipt" ]
+test-utils = [
+	"base-proof-contracts/test-utils",
+	"base-proof-primitives?/test-utils",
+	"base-tx-manager/test-utils",
+	"snark-receipt",
+]

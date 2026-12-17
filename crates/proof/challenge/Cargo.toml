@@ -86,6 +86,7 @@ tracing-subscriber.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 base-challenger = { path = ".", features = ["test-utils"] }
 metrics-util = { workspace = true, features = ["debugging"] }
+base-tx-manager = { workspace = true, features = ["test-utils"] }
 base-proof-submission = { workspace = true, features = ["test-utils"] }
 
 [features]
@@ -94,8 +95,11 @@ test-utils = [
 	"alloy-consensus",
 	"alloy-rpc-types-eth",
 	"async-trait",
+	"base-proof-contracts/test-utils",
+	"base-proof-primitives/test-utils",
 	"base-proof-submission/test-utils",
 	"base-protocol/test-utils",
 	"base-runtime/test-utils",
+	"base-tx-manager/test-utils",
 	"serde_json",
 ]

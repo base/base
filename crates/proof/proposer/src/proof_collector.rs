@@ -579,7 +579,7 @@ mod tests {
             rollup_client,
             output_proposer,
             Arc::new(MockDisputeGameFactory::default()),
-            Arc::new(MockAggregateVerifier::default()),
+            Arc::new(MockAggregateVerifier::default().client()),
         )
     }
 
@@ -735,7 +735,7 @@ mod tests {
             rollup_client,
             Arc::new(MockOutputProposer::default()),
             Arc::new(factory),
-            Arc::new(MockAggregateVerifier::default()),
+            Arc::new(MockAggregateVerifier::default().client()),
         );
         let mut current = recovered(100);
 
@@ -1019,7 +1019,7 @@ mod tests {
             Arc::new(DryRunProposer),
             Arc::<MockRollupClient>::clone(&rollup),
             Arc::new(MockDisputeGameFactory::default()),
-            Arc::new(MockAggregateVerifier::default()),
+            Arc::new(MockAggregateVerifier::default().client()),
             Arc::clone(&intervals),
             &DriverConfig { recovery_scan_concurrency: NonZeroUsize::MIN, ..Default::default() },
         );
@@ -1072,7 +1072,7 @@ mod tests {
                     Arc::new(DryRunProposer),
                     Arc::<MockRollupClient>::clone(&rollup),
                     Arc::new(MockDisputeGameFactory::default()),
-                    Arc::new(MockAggregateVerifier::default()),
+                    Arc::new(MockAggregateVerifier::default().client()),
                     Arc::clone(&intervals),
                     &DriverConfig {
                         recovery_scan_concurrency: NonZeroUsize::MIN,

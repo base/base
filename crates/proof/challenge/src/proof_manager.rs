@@ -455,7 +455,7 @@ mod tests {
         use base_proof_primitives::Proposal;
         use base_proof_submission::test_utils::SnarkReceiptFixture;
         use base_prover_service_protocol::{ProofResult, ProofStatus, TeeKind, TeeProofResult};
-        use base_tx_manager::TxManagerError;
+        use base_tx_manager::{TxManagerError, test_utils::MockTxManager};
         use metrics_util::{
             MetricKind,
             debugging::{DebugValue, DebuggingRecorder},
@@ -464,7 +464,7 @@ mod tests {
         use tracing_subscriber::{Layer, Registry, layer::Context, prelude::*};
 
         use super::*;
-        use crate::test_utils::{MockGameState, MockTxManager, MockZkProofState};
+        use crate::test_utils::{MockGameState, MockZkProofState};
 
         #[derive(Debug)]
         struct CapturedEvent {

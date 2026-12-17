@@ -353,6 +353,7 @@ impl TryFrom<u8> for GameStatus {
 }
 
 /// Async trait for querying `AggregateVerifier` game instances.
+#[cfg_attr(feature = "test-utils", mockall::automock)]
 #[async_trait]
 pub trait AggregateVerifierClient: Send + Sync {
     /// Queries game details from a game proxy address.

@@ -406,9 +406,8 @@ mod tests {
         },
     };
 
-    use alloy_primitives::B256;
-    use async_trait::async_trait;
-    use base_proof_contracts::{CertManagerContractClient, ContractError};
+    use base_proof_contracts::{CertManagerContractClient, MockTEEProverRegistryClient};
+    use base_tx_manager::test_utils::MockTxManager;
     use tokio::sync::Notify;
     use tokio_util::sync::CancellationToken;
     use url::Url;
@@ -418,9 +417,9 @@ mod tests {
         DEFAULT_MAX_TX_RETRIES, DEFAULT_TX_RETRY_DELAY_SECS, EnclaveEndpointClient,
         InstanceHealthStatus, RegistrarError, Result, SignerManagerConfig,
         test_utils::{
-            EP1, EP2, EP3, HARDHAT_KEY_0, HARDHAT_KEY_1, HARDHAT_KEY_2, NoopTxManager,
-            TEST_REGISTRY_ADDRESS, healthy_prover_instance, prover_instance,
-            public_key_from_private, signer_from_private_key,
+            EP1, EP2, EP3, HARDHAT_KEY_0, HARDHAT_KEY_1, HARDHAT_KEY_2, TEST_REGISTRY_ADDRESS,
+            healthy_prover_instance, prover_instance, public_key_from_private,
+            signer_from_private_key,
         },
     };
 
@@ -467,47 +466,18 @@ mod tests {
         }
     }
 
-    struct CountingRegistry {
+    fn counting_registry(
         reads: Arc<AtomicUsize>,
         cancel: CancellationToken,
-    }
-
-    #[async_trait]
-    impl TEEProverRegistryClient for CountingRegistry {
-        fn address(&self) -> Address {
-            TEST_REGISTRY_ADDRESS
-        }
-
-        async fn nitro_validator(&self) -> std::result::Result<Address, ContractError> {
-            unreachable!("empty discovery does not resolve the validator")
-        }
-
-        async fn is_valid_signer(
-            &self,
-            _signer: Address,
-        ) -> std::result::Result<bool, ContractError> {
-            unreachable!("empty discovery does not validate signers")
-        }
-
-        async fn is_registered_signer(
-            &self,
-            _signer: Address,
-        ) -> std::result::Result<bool, ContractError> {
-            unreachable!("empty discovery does not check individual signers")
-        }
-
-        async fn signer_image_hash(
-            &self,
-            _signer: Address,
-        ) -> std::result::Result<B256, ContractError> {
-            unreachable!("empty discovery does not read signer image hashes")
-        }
-
-        async fn get_registered_signers(&self) -> std::result::Result<Vec<Address>, ContractError> {
-            self.reads.fetch_add(1, Ordering::SeqCst);
-            self.cancel.cancel();
+    ) -> MockTEEProverRegistryClient {
+        let mut registry = MockTEEProverRegistryClient::new();
+        registry.expect_address().return_const(TEST_REGISTRY_ADDRESS);
+        registry.expect_get_registered_signers().returning(move || {
+            reads.fetch_add(1, Ordering::SeqCst);
+            cancel.cancel();
             Ok(vec![])
-        }
+        });
+        registry
     }
 
     #[derive(Clone, Debug, Default)]
@@ -586,7 +556,7 @@ mod tests {
     }
 
     type TestDriver =
-        RegistrationDriver<Vec<ProverInstance>, MockEnclaveEndpointClient, (), (), NoopTxManager>;
+        RegistrationDriver<Vec<ProverInstance>, MockEnclaveEndpointClient, (), (), MockTxManager>;
 
     const TEST_MAX_ATTESTATION_AGE: Duration = Duration::from_secs(3300);
 
@@ -598,12 +568,12 @@ mod tests {
         instances: D,
         signer_client: MockEnclaveEndpointClient,
         cancel: CancellationToken,
-    ) -> RegistrationDriver<D, MockEnclaveEndpointClient, (), (), NoopTxManager> {
+    ) -> RegistrationDriver<D, MockEnclaveEndpointClient, (), (), MockTxManager> {
         let signer_manager = Arc::new(
             SignerManager::new(
                 (),
                 (),
-                NoopTxManager,
+                MockTxManager::default(),
                 SignerManagerConfig {
                     registry_address: TEST_REGISTRY_ADDRESS,
                     max_concurrency: DEFAULT_MAX_CONCURRENCY,
@@ -650,9 +620,9 @@ mod tests {
             let reads = Arc::new(AtomicUsize::new(0));
             let failed = Arc::new(Notify::new());
             let manager = SignerManager::new(
-                CountingRegistry { reads: Arc::clone(&reads), cancel: cancel.clone() },
+                counting_registry(Arc::clone(&reads), cancel.clone()),
                 CertManagerContractClient::new(Address::ZERO, endpoint_url(EP1)),
-                NoopTxManager,
+                MockTxManager::default(),
                 SignerManagerConfig {
                     registry_address: TEST_REGISTRY_ADDRESS,
                     max_concurrency: DEFAULT_MAX_CONCURRENCY,
@@ -792,15 +762,15 @@ mod tests {
     ) -> RegistrationDriver<
         Vec<ProverInstance>,
         MockEnclaveEndpointClient,
-        CountingRegistry,
+        MockTEEProverRegistryClient,
         CertManagerContractClient,
-        NoopTxManager,
+        MockTxManager,
     > {
         let fixture = cycle_driver(vec![], MockEnclaveEndpointClient::default(), cancel.clone());
         let manager = SignerManager::new(
-            CountingRegistry { reads: Arc::new(AtomicUsize::new(0)), cancel },
+            counting_registry(Arc::new(AtomicUsize::new(0)), cancel),
             CertManagerContractClient::new(Address::ZERO, cert_manager_url),
-            NoopTxManager,
+            MockTxManager::default(),
             SignerManagerConfig {
                 registry_address: TEST_REGISTRY_ADDRESS,
                 max_concurrency: DEFAULT_MAX_CONCURRENCY,
@@ -1051,12 +1021,12 @@ mod tests {
             [(_, InstanceObservation::Resolved { registerable, .. })]
             if registerable.len() == 2
         ));
-        let nonce_a = SignerManager::<(), (), NoopTxManager>::attestation_nonce_for(
+        let nonce_a = SignerManager::<(), (), MockTxManager>::attestation_nonce_for(
             TEST_REGISTRY_ADDRESS,
             signer_a,
         )
         .to_vec();
-        let nonce_b = SignerManager::<(), (), NoopTxManager>::attestation_nonce_for(
+        let nonce_b = SignerManager::<(), (), MockTxManager>::attestation_nonce_for(
             TEST_REGISTRY_ADDRESS,
             signer_b,
         )
@@ -1178,9 +1148,9 @@ mod tests {
         // The orphan pass's registry read cancels the driver after one cycle.
         let cancel = CancellationToken::new();
         let manager = SignerManager::new(
-            CountingRegistry { reads: Arc::new(AtomicUsize::new(0)), cancel: cancel.clone() },
+            counting_registry(Arc::new(AtomicUsize::new(0)), cancel.clone()),
             CertManagerContractClient::new(Address::ZERO, endpoint_url(EP1)),
-            NoopTxManager,
+            MockTxManager::default(),
             SignerManagerConfig {
                 registry_address: TEST_REGISTRY_ADDRESS,
                 max_concurrency: DEFAULT_MAX_CONCURRENCY,

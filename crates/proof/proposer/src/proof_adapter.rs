@@ -238,7 +238,7 @@ mod tests {
                 Arc::new(DryRunProposer),
                 Arc::<MockRollupClient>::clone(&rollup_client),
                 Arc::new(MockDisputeGameFactory::default()),
-                Arc::new(MockAggregateVerifier::default()),
+                Arc::new(MockAggregateVerifier::default().client()),
                 Arc::clone(&intervals),
                 &DriverConfig { proposer_address, ..Default::default() },
             );

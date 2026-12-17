@@ -71,6 +71,12 @@ and disabled via `default-features = false` in the workspace dependency so non-b
 build `c-kzg`/`blst`). Without `kzg`, `BlobTxBuilder` is not exported and `SimpleTxManager::craft_tx` /
 `send` reject non-empty blob candidates with `TxManagerError::Unsupported`.
 
+### Test utilities
+
+- **`test_utils::MockTxManager`** *(requires feature `test-utils`)* — `TxManager` that returns
+  scripted `send` results in order and records each candidate, plus `receipt_with_status` for
+  receipt fixtures. Its default instance satisfies a `TxManager` bound in tests that never send.
+
 ### Config types
 
 - **`TxManagerConfig`** — validated runtime configuration with public fields.

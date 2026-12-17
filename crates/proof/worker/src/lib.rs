@@ -1,5 +1,8 @@
 #![doc = include_str!("../README.md")]
 
+#[cfg(any(test, feature = "test-utils"))]
+pub mod test_utils;
+
 mod claimed_job;
 pub use claimed_job::{
     ClaimedProofJobHandler, ClaimedProofJobMetadata, ClaimedProofJobMetadataError,

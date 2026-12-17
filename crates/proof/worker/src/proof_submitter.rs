@@ -239,185 +239,17 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        num::NonZeroU64,
-        sync::{Arc, Mutex},
-        time::Duration,
-    };
+    use std::time::Duration;
 
-    use async_trait::async_trait;
-    use base_prover_service_protocol::{
-        AbandonProofRequest, AbandonProofResponse, GetNextProofRequest, GetNextProofResponse,
-        GetProofSessionRequest, GetProofSessionResponse, ProofJob, ProofJobStatus, ProofRequest,
-        ProofRequestKind, ProofResult, RecordProofSessionRequest, RecordProofSessionResponse,
-        ZkBackend, ZkProofRequest, ZkProofResult, ZkVm,
-    };
+    use base_prover_service_protocol::{ProofJobStatus, ProofResult, ZkProofResult, ZkVm};
     use chrono::Utc;
-    use tokio::{
-        sync::Notify,
-        time::{Instant, timeout},
-    };
+    use tokio::time::{Instant, timeout};
 
     use super::*;
-    use crate::{ClaimLease, ProofTaskController, WorkerHeartbeatConfig};
-
-    #[derive(Clone, Debug)]
-    struct MockWorkerClient {
-        state: Arc<Mutex<MockWorkerState>>,
-        submission_notify: Arc<Notify>,
-        heartbeat_notify: Arc<Notify>,
-    }
-
-    #[derive(Debug)]
-    struct MockWorkerState {
-        failures: Vec<ProverServiceClientError>,
-        submissions: Vec<WorkerSubmitProofRequest>,
-        heartbeats: Vec<(Instant, HeartbeatRequest)>,
-        /// Errors returned by the next heartbeats, in order, before heartbeats succeed again.
-        heartbeat_failures: Vec<ProverServiceClientError>,
-        /// Lease granted by each successful heartbeat, reported as `lock_expires_at`.
-        heartbeat_lease: Option<Duration>,
-        /// Whether submissions never return, holding a delivery attempt in flight.
-        hang_submissions: bool,
-    }
-
-    impl MockWorkerClient {
-        fn new(failures: Vec<ProverServiceClientError>) -> Self {
-            Self {
-                state: Arc::new(Mutex::new(MockWorkerState {
-                    failures,
-                    submissions: Vec::new(),
-                    heartbeats: Vec::new(),
-                    heartbeat_failures: Vec::new(),
-                    heartbeat_lease: None,
-                    hang_submissions: false,
-                })),
-                submission_notify: Arc::new(Notify::new()),
-                heartbeat_notify: Arc::new(Notify::new()),
-            }
-        }
-
-        fn with_hanging_submissions(self) -> Self {
-            self.state.lock().expect("mock state poisoned").hang_submissions = true;
-            self
-        }
-
-        fn with_heartbeat_failures(self, failures: Vec<ProverServiceClientError>) -> Self {
-            self.state.lock().expect("mock state poisoned").heartbeat_failures = failures;
-            self
-        }
-
-        fn with_heartbeat_lease(self, lease: Duration) -> Self {
-            self.state.lock().expect("mock state poisoned").heartbeat_lease = Some(lease);
-            self
-        }
-
-        fn heartbeats(&self) -> Vec<HeartbeatRequest> {
-            let state = self.state.lock().expect("mock state poisoned");
-            state.heartbeats.iter().map(|(_, request)| request.clone()).collect()
-        }
-
-        fn heartbeat_times(&self) -> Vec<Instant> {
-            let state = self.state.lock().expect("mock state poisoned");
-            state.heartbeats.iter().map(|(sent_at, _)| *sent_at).collect()
-        }
-
-        fn submission_count(&self) -> usize {
-            self.state.lock().expect("mock state poisoned").submissions.len()
-        }
-
-        async fn wait_for_heartbeat_count(&self, count: usize) {
-            loop {
-                let notified = self.heartbeat_notify.notified();
-                if self.heartbeats().len() >= count {
-                    return;
-                }
-                notified.await;
-            }
-        }
-
-        async fn wait_for_submission_count(&self, count: usize) {
-            loop {
-                let notified = self.submission_notify.notified();
-                if self.submission_count() >= count {
-                    return;
-                }
-                notified.await;
-            }
-        }
-    }
-
-    #[async_trait]
-    impl ProverWorkerProvider for MockWorkerClient {
-        async fn get_next_proof(
-            &self,
-            _request: GetNextProofRequest,
-        ) -> Result<GetNextProofResponse, ProverServiceClientError> {
-            panic!("get_next_proof is not used by proof submitter tests")
-        }
-
-        async fn heartbeat(
-            &self,
-            request: HeartbeatRequest,
-        ) -> Result<HeartbeatResponse, ProverServiceClientError> {
-            let mut state = self.state.lock().expect("mock state poisoned");
-            state.heartbeats.push((Instant::now(), request));
-            self.heartbeat_notify.notify_waiters();
-            if !state.heartbeat_failures.is_empty() {
-                return Err(state.heartbeat_failures.remove(0));
-            }
-            let mut job = proof_job_for_submission(&submit_request());
-            job.lock_expires_at = state.heartbeat_lease.map(|lease| {
-                Utc::now() + chrono::Duration::from_std(lease).expect("lease fits chrono")
-            });
-            Ok(HeartbeatResponse { job })
-        }
-
-        async fn abandon_proof(
-            &self,
-            _request: AbandonProofRequest,
-        ) -> Result<AbandonProofResponse, ProverServiceClientError> {
-            panic!("abandon_proof is not used by proof submitter tests")
-        }
-
-        async fn submit_proof(
-            &self,
-            request: WorkerSubmitProofRequest,
-        ) -> Result<WorkerSubmitProofResponse, ProverServiceClientError> {
-            // `None` holds the submission in flight forever.
-            let result = {
-                let mut state = self.state.lock().expect("mock state poisoned");
-                state.submissions.push(request.clone());
-                self.submission_notify.notify_waiters();
-                if state.hang_submissions {
-                    None
-                } else if !state.failures.is_empty() {
-                    Some(Err(state.failures.remove(0)))
-                } else {
-                    Some(Ok(WorkerSubmitProofResponse { job: proof_job_for_submission(&request) }))
-                }
-            };
-
-            match result {
-                Some(result) => result,
-                None => std::future::pending().await,
-            }
-        }
-
-        async fn get_proof_session(
-            &self,
-            _request: GetProofSessionRequest,
-        ) -> Result<GetProofSessionResponse, ProverServiceClientError> {
-            panic!("get_proof_session is not used by proof submitter tests")
-        }
-
-        async fn record_proof_session(
-            &self,
-            _request: RecordProofSessionRequest,
-        ) -> Result<RecordProofSessionResponse, ProverServiceClientError> {
-            panic!("record_proof_session is not used by proof submitter tests")
-        }
-    }
+    use crate::{
+        ClaimLease, ProofTaskController, WorkerHeartbeatConfig,
+        test_utils::{HeartbeatReply, MockWorkerClient},
+    };
 
     fn retryable_error() -> ProverServiceClientError {
         ProverServiceClientError::Timeout("service unavailable".to_owned())
@@ -449,38 +281,9 @@ mod tests {
         }
     }
 
-    fn proof_job_for_submission(request: &WorkerSubmitProofRequest) -> ProofJob {
-        let now = Utc::now();
-        ProofJob {
-            session_id: request.session_id.clone(),
-            status: ProofJobStatus::Succeeded,
-            request: ProofRequest {
-                session_id: request.session_id.clone(),
-                request: ProofRequestKind::Compressed(ZkProofRequest {
-                    start_block_number: 1,
-                    number_of_blocks_to_prove: 1,
-                    sequence_window: None,
-                    l1_head: None,
-                    schedule_l2_block_number: None,
-                    intermediate_block_interval: NonZeroU64::MIN,
-                    zk_vm: ZkVm::Sp1,
-                    zk_backend: ZkBackend::Cluster,
-                }),
-            },
-            attempt: 1,
-            lock_id: Some(request.lock_id.clone()),
-            worker_id: Some(request.worker_id.clone()),
-            lock_expires_at: None,
-            created_at: now,
-            updated_at: now,
-            completed_at: Some(now),
-            error_message: None,
-        }
-    }
-
     #[tokio::test]
     async fn submitter_delivers_successfully() {
-        let client = MockWorkerClient::new(Vec::new());
+        let client = MockWorkerClient::compressed();
         let submitter = ProofSubmitter::new(client.clone());
 
         let response = submitter
@@ -498,7 +301,8 @@ mod tests {
 
     #[tokio::test]
     async fn submitter_retries_retryable_failures_until_delivered() {
-        let client = MockWorkerClient::new(vec![retryable_error(), retryable_error()]);
+        let client = MockWorkerClient::compressed()
+            .with_submission_errors([retryable_error(), retryable_error()]);
         let submitter = test_submitter(client.clone(), fast_backoff());
 
         let response = submitter
@@ -512,7 +316,7 @@ mod tests {
 
     #[tokio::test]
     async fn submitter_stops_on_non_retryable_error() {
-        let client = MockWorkerClient::new(vec![non_retryable_error()]);
+        let client = MockWorkerClient::compressed().with_submission_errors([non_retryable_error()]);
         let submitter = test_submitter(client.clone(), fast_backoff());
 
         let result = submitter
@@ -525,7 +329,7 @@ mod tests {
 
     #[tokio::test]
     async fn submitter_stops_when_cancelled_before_submission() {
-        let client = MockWorkerClient::new(Vec::new());
+        let client = MockWorkerClient::compressed();
         let submitter = ProofSubmitter::new(client.clone());
         let cancel = CancellationToken::new();
         cancel.cancel();
@@ -538,7 +342,7 @@ mod tests {
 
     #[tokio::test]
     async fn submitter_stops_when_cancelled_during_retry_backoff() {
-        let client = MockWorkerClient::new(vec![retryable_error()]);
+        let client = MockWorkerClient::compressed().with_submission_errors([retryable_error()]);
         let submitter = test_submitter(
             client.clone(),
             RetryConfig::unbounded(Duration::from_secs(60), Duration::from_secs(60)),
@@ -551,7 +355,7 @@ mod tests {
             async move { submitter.submit_until_delivered_or_cancelled(submit_request(), &cancel).await }
         });
 
-        timeout(Duration::from_secs(1), client.wait_for_submission_count(1))
+        timeout(Duration::from_secs(1), client.wait_for_submissions(1))
             .await
             .expect("first submission attempt should happen");
         cancel.cancel();
@@ -567,7 +371,7 @@ mod tests {
 
     #[tokio::test]
     async fn task_controller_cancels_and_drains_spawned_submission() {
-        let client = MockWorkerClient::new(vec![retryable_error()]);
+        let client = MockWorkerClient::compressed().with_submission_errors([retryable_error()]);
         let submitter = test_submitter(
             client.clone(),
             RetryConfig::unbounded(Duration::from_secs(60), Duration::from_secs(60)),
@@ -582,7 +386,7 @@ mod tests {
             )
             .await;
 
-        timeout(Duration::from_secs(1), client.wait_for_submission_count(1))
+        timeout(Duration::from_secs(1), client.wait_for_submissions(1))
             .await
             .expect("first submission attempt should happen");
         timeout(Duration::from_secs(1), controller.cancel_and_drain_submissions())
@@ -608,7 +412,8 @@ mod tests {
     async fn task_controller_renews_claim_until_delivered() {
         // Two retryable failures with at least 1s backoff each keep delivery running for at least
         // 2s, which spans many heartbeat intervals.
-        let client = MockWorkerClient::new(vec![retryable_error(), retryable_error()]);
+        let client = MockWorkerClient::compressed()
+            .with_submission_errors([retryable_error(), retryable_error()]);
         let submitter = test_submitter(
             client.clone(),
             RetryConfig::unbounded(Duration::from_secs(1), Duration::from_secs(1)),
@@ -643,8 +448,8 @@ mod tests {
         const RENEWAL_BUDGET: Duration = Duration::from_secs(5);
         const SUBMIT_BACKOFF: Duration = Duration::from_secs(1);
         let failing_attempts = RENEWAL_BUDGET.as_secs() / SUBMIT_BACKOFF.as_secs() * 2;
-        let client =
-            MockWorkerClient::new((0..failing_attempts).map(|_| retryable_error()).collect());
+        let client = MockWorkerClient::compressed()
+            .with_submission_errors((0..failing_attempts).map(|_| retryable_error()));
         let submitter =
             test_submitter(client.clone(), RetryConfig::unbounded(SUBMIT_BACKOFF, SUBMIT_BACKOFF));
         let controller = ProofTaskController::new().with_max_delivery_lease_renewal(RENEWAL_BUDGET);
@@ -657,7 +462,7 @@ mod tests {
             )
             .await;
 
-        client.wait_for_submission_count(1).await;
+        client.wait_for_submissions(1).await;
         sleep(RENEWAL_BUDGET + HEARTBEAT_INTERVAL).await;
         let renewals = client.heartbeats().len();
         assert!(renewals > 0, "expected heartbeats within the renewal budget");
@@ -673,7 +478,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn task_controller_stops_renewing_claim_when_submission_cancelled() {
-        let client = MockWorkerClient::new(vec![retryable_error()]);
+        let client = MockWorkerClient::compressed().with_submission_errors([retryable_error()]);
         let submitter = test_submitter(
             client.clone(),
             RetryConfig::unbounded(Duration::from_secs(60), Duration::from_secs(60)),
@@ -688,7 +493,7 @@ mod tests {
             )
             .await;
 
-        client.wait_for_submission_count(1).await;
+        client.wait_for_submissions(1).await;
         sleep(HEARTBEAT_INTERVAL * 5).await;
         assert!(!client.heartbeats().is_empty(), "expected heartbeats while delivery is retrying");
 
@@ -715,8 +520,12 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn delivery_heartbeats_outlast_retryable_failures() {
         let heartbeat_failures = TEST_MAX_CONSECUTIVE_HEARTBEAT_FAILURES as usize + 3;
-        let client = MockWorkerClient::new(vec![retryable_error(), retryable_error()])
-            .with_heartbeat_failures((0..heartbeat_failures).map(|_| retryable_error()).collect());
+        let client = MockWorkerClient::compressed()
+            .with_submission_errors([retryable_error(), retryable_error()])
+            .with_heartbeats(std::iter::repeat_n(
+                HeartbeatReply::FailRetryably,
+                heartbeat_failures,
+            ));
         let controller = ProofTaskController::new();
         controller
             .spawn_submission(
@@ -744,8 +553,9 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn delivery_heartbeats_stop_on_rejection_and_delivery_completes() {
-        let client = MockWorkerClient::new(vec![retryable_error(), retryable_error()])
-            .with_heartbeat_failures(vec![non_retryable_error()]);
+        let client = MockWorkerClient::compressed()
+            .with_submission_errors([retryable_error(), retryable_error()])
+            .with_heartbeats([HeartbeatReply::Rejected]);
         let controller = ProofTaskController::new();
         controller
             .spawn_submission(
@@ -766,7 +576,7 @@ mod tests {
         const CARRIED_LEASE: Duration = Duration::from_secs(1);
         const LONG_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 
-        let client = MockWorkerClient::new(vec![retryable_error()]);
+        let client = MockWorkerClient::compressed().with_submission_errors([retryable_error()]);
         let submitter = test_submitter(
             client.clone(),
             RetryConfig::unbounded(LONG_HEARTBEAT_INTERVAL, LONG_HEARTBEAT_INTERVAL),
@@ -804,8 +614,9 @@ mod tests {
 
         // Three retryable submission failures keep delivery running for three seconds, well past
         // the first heartbeat at half of the configured lock.
-        let client = MockWorkerClient::new((0..3).map(|_| retryable_error()).collect())
-            .with_heartbeat_lease(REPORTED_LEASE);
+        let client = MockWorkerClient::compressed()
+            .with_submission_errors((0..3).map(|_| retryable_error()))
+            .with_repeated_heartbeat(HeartbeatReply::Lease(REPORTED_LEASE));
         let controller = ProofTaskController::new();
         controller
             .spawn_submission(
@@ -834,7 +645,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn task_controller_stops_renewing_claim_when_cancelled_during_submit_attempt() {
-        let client = MockWorkerClient::new(Vec::new()).with_hanging_submissions();
+        let client = MockWorkerClient::compressed().with_hanging_submissions();
         let controller = ProofTaskController::new();
         controller
             .spawn_submission(
@@ -845,8 +656,8 @@ mod tests {
             )
             .await;
 
-        client.wait_for_submission_count(1).await;
-        client.wait_for_heartbeat_count(1).await;
+        client.wait_for_submissions(1).await;
+        client.wait_for_heartbeats(1).await;
         controller.cancel_submissions();
         let heartbeats = client.heartbeats().len();
 

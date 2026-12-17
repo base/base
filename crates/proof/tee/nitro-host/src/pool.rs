@@ -207,14 +207,13 @@ impl NitroEnclavePoolError {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
 
     use alloy_genesis::ChainConfig;
     use base_common_genesis::RollupConfig;
     use base_proof_tee_nitro_enclave::Server as EnclaveServer;
 
     use super::*;
-    use crate::test_utils::AddressBasedMockRegistry;
+    use crate::test_utils::MockRegistry;
 
     fn test_prover_config() -> ProverConfig {
         ProverConfig {
@@ -296,10 +295,10 @@ mod tests {
         let addr1 = signer_for(&t1).await;
         let addr2 = signer_for(&t2).await;
 
-        let mut map = HashMap::new();
-        map.insert(addr1, true);
-        map.insert(addr2, true);
-        let registry = AddressBasedMockRegistry::new(map);
+        let registry = MockRegistry::default();
+        for signer in [addr1, addr2] {
+            registry.set_signer_validity(signer, Ok(true));
+        }
 
         let checker = Arc::new(
             RegistrationChecker::new(vec![Arc::clone(&t1), Arc::clone(&t2)], registry).unwrap(),
@@ -349,7 +348,7 @@ mod tests {
         let s2 = Arc::new(EnclaveServer::new_local().unwrap());
         let t1 = Arc::new(EnclaveClient::in_process(s1));
         let t2 = Arc::new(EnclaveClient::in_process(s2));
-        let registry = AddressBasedMockRegistry::new(HashMap::new());
+        let registry = MockRegistry::default();
         let checker = Arc::new(
             RegistrationChecker::new(vec![Arc::clone(&t1), Arc::clone(&t2)], registry).unwrap(),
         );
@@ -372,7 +371,7 @@ mod tests {
         let s2 = Arc::new(EnclaveServer::new_local().unwrap());
         let t1 = Arc::new(EnclaveClient::in_process(s1));
         let t2 = Arc::new(EnclaveClient::in_process(s2));
-        let registry = AddressBasedMockRegistry::new(HashMap::new());
+        let registry = MockRegistry::default();
         let checker = Arc::new(
             RegistrationChecker::new(vec![Arc::clone(&t2), Arc::clone(&t1)], registry).unwrap(),
         );

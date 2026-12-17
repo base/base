@@ -61,3 +61,4 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-mu
 default = [ "kzg" ]
 kzg = [ "alloy-eips/kzg" ]
 metrics = [ "base-metrics/metrics", "dep:metrics" ]
+test-utils = [ "base-runtime/test-utils" ]
