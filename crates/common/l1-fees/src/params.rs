@@ -87,12 +87,13 @@ impl L1FeeParams {
         if self.da_footprint_gas_scalar.is_none() {
             return 0;
         }
-        self.jovian_da_footprint_from_fastlz_size(flz_compress_len(input))
+        self.jovian_da_footprint_from_fastlz_size(input, flz_compress_len(input))
     }
 
-    /// [`Self::jovian_da_footprint`] for an input whose `FastLZ` compressed size
+    /// [`Self::jovian_da_footprint`] for an `input` whose `FastLZ` compressed size
     /// ([`flz_compress_len`]) is already known, so it is not recomputed.
-    pub fn jovian_da_footprint_from_fastlz_size(&self, fastlz_size: u32) -> u64 {
+    pub fn jovian_da_footprint_from_fastlz_size(&self, input: &[u8], fastlz_size: u32) -> u64 {
+        debug_assert_eq!(fastlz_size, flz_compress_len(input), "stale FastLZ size");
         let Some(scalar) = self.da_footprint_gas_scalar else {
             return 0;
         };
@@ -264,25 +265,27 @@ mod tests {
 
     #[test]
     fn jovian_da_footprint_from_fastlz_size_zero_without_scalar() {
-        assert_eq!(params().jovian_da_footprint_from_fastlz_size(1_000), 0);
+        let input: [u8; 256] = core::array::from_fn(|i| i as u8);
+        assert_eq!(params().jovian_da_footprint_from_fastlz_size(&input, 264), 0);
     }
 
     #[test]
     fn jovian_da_footprint_from_fastlz_size_above_min_size() {
-        // Fjord estimate: 836_500 * size - 42_585_600, scaled by 1e6. Size 172 is the first above
-        // the 100-byte floor (101.2924 bytes); size 1_000 estimates 793.9144 bytes.
-        let p = L1FeeParams { da_footprint_gas_scalar: Some(U256::from(7)), ..Default::default() };
-        assert_eq!(p.jovian_da_footprint_from_fastlz_size(172), 101 * 7);
-        assert_eq!(p.jovian_da_footprint_from_fastlz_size(1_000), 793 * 7);
+        // Distinct bytes do not compress; these prefixes have FastLZ sizes 171, 172, and 264.
+        let input: [u8; 256] = core::array::from_fn(|i| i as u8);
+        let (at_171, at_172) = (&input[..165], &input[..166]);
 
-        // 256 distinct bytes do not compress, so the known-size path must match the input path.
-        let input: Vec<u8> = (0..=u8::MAX).collect();
-        let fastlz_size = flz_compress_len(&input);
-        assert!(fastlz_size >= 172);
-        assert_eq!(
-            p.jovian_da_footprint_from_fastlz_size(fastlz_size),
-            p.jovian_da_footprint(&input)
-        );
+        // Fjord estimate: 836_500 * size - 42_585_600, scaled by 1e6. Size 171 already exceeds the
+        // 100-byte floor (100.4559 bytes) but truncates to 100; 172 is the first size whose whole-byte
+        // estimate exceeds 100 (101.2924 bytes); 264 estimates 178.2504 bytes.
+        let p = L1FeeParams { da_footprint_gas_scalar: Some(U256::from(7)), ..Default::default() };
+        assert_eq!(p.jovian_da_footprint_from_fastlz_size(at_171, 171), 100 * 7);
+        assert_eq!(p.jovian_da_footprint_from_fastlz_size(at_172, 172), 101 * 7);
+        assert_eq!(p.jovian_da_footprint_from_fastlz_size(&input, 264), 178 * 7);
+        assert_eq!(p.jovian_da_footprint(&input), 178 * 7);
+
+        let max = L1FeeParams { da_footprint_gas_scalar: Some(U256::MAX), ..Default::default() };
+        assert_eq!(max.jovian_da_footprint_from_fastlz_size(at_172, 172), u64::MAX);
     }
 
     #[test]
