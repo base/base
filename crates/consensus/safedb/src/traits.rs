@@ -30,7 +30,8 @@ pub trait SafeHeadListener: Send + Sync + std::fmt::Debug {
     /// Removes entries for later or orphaned L2 blocks but keeps an existing entry for this
     /// exact block. Anchors the head at its epoch origin only when no later entry remains, so
     /// a known inclusion is never backdated. When the store can see canonical L1, it also
-    /// removes kept entries whose L1 block was reorged out.
+    /// removes kept entries whose L1 block was reorged out, and returns
+    /// [`SafeDBError::L1Unavailable`] without changes when it cannot check them.
     async fn safe_head_reset(&self, reset_safe_head: L2BlockInfo) -> Result<(), SafeDBError>;
 }
 

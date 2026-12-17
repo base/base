@@ -12,7 +12,8 @@ extern crate tracing;
 mod service;
 pub use service::{
     FollowNode, FollowNodeConfig, HEAD_STREAM_POLL_INTERVAL, L1Config, L1ConfigBuilder, NodeMode,
-    NodeOperatingMode, RollupNode, RollupNodeBuilder, ShutdownSignal, UpgradeSignalBuilderConfig,
+    NodeOperatingMode, RollupNode, RollupNodeBuilder, SafeDBL1Lookup, ShutdownSignal,
+    UpgradeSignalBuilderConfig,
 };
 
 mod follow;
