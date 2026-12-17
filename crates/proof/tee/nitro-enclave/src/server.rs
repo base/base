@@ -13,8 +13,9 @@ use base_proof_primitives::{PerChainConfig, ProofJournal, ProofResult, Proposal}
 use tracing::info;
 
 use crate::{
-    Ecdsa, NsmRng, NsmSession, ProofOracle, Signing,
+    Ecdsa, NsmRng, NsmSession, Signing,
     error::{NitroError, NsmError, Result},
+    oracle::ProofOracle,
 };
 
 /// Environment variable for setting the signer key in local mode.
@@ -147,14 +148,8 @@ impl Server {
         &self,
         preimages: impl IntoIterator<Item = (PreimageKey, Vec<u8>)>,
     ) -> Result<ProofResult> {
-        let oracle = ProofOracle::new(preimages)?;
-        let execution = self.execute(oracle.clone()).await;
-
-        // Trust-critical: derivation turns some failed reads into protocol outcomes, so the
-        // result is only valid if the witness served every read. This check also takes
-        // precedence over pipeline errors, which a missing preimage may have caused.
-        oracle.ensure_complete()?;
-        let (journal, l1_origin_number) = execution?;
+        let (journal, l1_origin_number) =
+            ProofOracle::run(preimages, |oracle| self.execute(oracle)).await?;
 
         let signature = Signing::sign(&self.signer_key, &journal.encode())?;
 

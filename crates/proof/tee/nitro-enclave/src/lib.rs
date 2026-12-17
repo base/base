@@ -4,7 +4,7 @@ mod error;
 pub use error::{CryptoError, NitroError, NsmError, ProposalError, Result};
 
 mod oracle;
-pub use oracle::{Oracle, ProofOracle};
+pub use oracle::Oracle;
 
 mod transport;
 pub use transport::{Frame, TransportError, TransportResult};

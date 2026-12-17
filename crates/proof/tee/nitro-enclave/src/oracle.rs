@@ -3,6 +3,7 @@
 use std::{
     collections::HashMap,
     fmt,
+    future::Future,
     sync::{Arc, OnceLock},
 };
 
@@ -79,7 +80,7 @@ impl WitnessOracle for Oracle {
 /// the batch stream then drops it. The host chooses which preimages the witness contains, so a
 /// recoverable miss would let it choose those outcomes. A missing non-local key therefore still
 /// returns [`PreimageOracleError::KeyNotFound`] to the reader, but the oracle records it, and
-/// [`Self::ensure_complete`] fails the proof so nothing is signed.
+/// [`Self::run`], the only way to use the oracle, fails the proof so nothing is signed.
 ///
 /// Missing local keys are not recorded. Local keys carry boot inputs rather than chain data, and
 /// `BootInfo::get_optional_local` relies on the error to apply defaults for optional boot fields.
@@ -87,21 +88,35 @@ impl WitnessOracle for Oracle {
 /// [`HintWriterClient`] and [`FlushableCache`] are no-ops because the enclave neither routes hints
 /// nor manages an external cache.
 #[derive(Clone)]
-pub struct ProofOracle {
+pub(crate) struct ProofOracle {
     preimages: Arc<HashMap<PreimageKey, Vec<u8>>>,
     missing: Arc<OnceLock<PreimageKey>>,
 }
 
 impl ProofOracle {
-    /// Construct a [`ProofOracle`] from an iterator of `(key, value)` pairs.
+    /// Run `program` against an oracle serving `preimages`, and return its output only if the
+    /// witness held every non-local preimage the program read.
     ///
-    /// Every preimage with a hash-based key type (Keccak256, Sha256) is verified
-    /// against its key before being accepted. Returns an error if any preimage
-    /// fails validation.
-    pub fn new(preimages: impl IntoIterator<Item = (PreimageKey, Vec<u8>)>) -> crate::Result<Self> {
-        let map: HashMap<PreimageKey, Vec<u8>> = preimages.into_iter().collect();
-        Self::check_preimages(&map)?;
-        Ok(Self { preimages: Arc::new(map), missing: Arc::new(OnceLock::new()) })
+    /// Every preimage with a hash-based key type (Keccak256, Sha256) is verified against its key
+    /// before the program runs. A missing preimage fails the run even when the program returns
+    /// `Ok`, and takes precedence over a program error, which the miss may have caused.
+    pub(crate) async fn run<T, F, Fut>(
+        preimages: impl IntoIterator<Item = (PreimageKey, Vec<u8>)>,
+        program: F,
+    ) -> crate::Result<T>
+    where
+        F: FnOnce(Self) -> Fut,
+        Fut: Future<Output = crate::Result<T>>,
+    {
+        let preimages: HashMap<PreimageKey, Vec<u8>> = preimages.into_iter().collect();
+        Self::check_preimages(&preimages)?;
+        let oracle = Self { preimages: Arc::new(preimages), missing: Arc::new(OnceLock::new()) };
+
+        let output = program(oracle.clone()).await;
+        if let Some(key) = oracle.missing.get() {
+            return Err(NitroError::MissingPreimage(*key));
+        }
+        output
     }
 
     /// Verify that a preimage's content matches its key for hash-based key types.
@@ -141,13 +156,6 @@ impl ProofOracle {
             Self::check_preimage(key, value)?;
         }
         Ok(())
-    }
-
-    /// Returns an error naming the first non-local key a reader asked for that the witness lacks.
-    ///
-    /// The proof result is only trustworthy if this returns `Ok` after the proof program ran.
-    pub fn ensure_complete(&self) -> crate::Result<()> {
-        self.missing.get().map_or(Ok(()), |key| Err(NitroError::MissingPreimage(*key)))
     }
 
     fn preimage(&self, key: PreimageKey) -> PreimageOracleResult<&[u8]> {
@@ -214,94 +222,113 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn new_roundtrip_local() {
-        let key = PreimageKey::new([1u8; 32], PreimageKeyType::Local);
-        let value = vec![0xAB; 128];
-
-        let oracle = ProofOracle::new(vec![(key, value.clone())]).unwrap();
-        assert_eq!(block_on(oracle.get(key)).unwrap(), value);
+    /// Runs a program that reads nothing, so only preimage validation can fail.
+    fn run_empty(preimages: Vec<(PreimageKey, Vec<u8>)>) -> crate::Result<()> {
+        block_on(ProofOracle::run(preimages, |_| async { Ok(()) }))
     }
 
     #[test]
-    fn new_accepts_valid_keccak256() {
+    fn run_serves_local_preimage() {
+        let key = PreimageKey::new([1u8; 32], PreimageKeyType::Local);
+        let value = vec![0xAB; 128];
+
+        let read = block_on(ProofOracle::run(vec![(key, value.clone())], |oracle| async move {
+            Ok(oracle.get(key).await.unwrap())
+        }));
+        assert_eq!(read.unwrap(), value);
+    }
+
+    #[test]
+    fn run_accepts_valid_keccak256() {
         let value = b"hello world";
         let digest = keccak256(value).0;
         let key = PreimageKey::new(digest, PreimageKeyType::Keccak256);
 
-        let oracle = ProofOracle::new(vec![(key, value.to_vec())]);
-        assert!(oracle.is_ok());
+        assert!(run_empty(vec![(key, value.to_vec())]).is_ok());
     }
 
     #[test]
-    fn new_accepts_valid_sha256() {
+    fn run_accepts_valid_sha256() {
         let value = b"hello world";
         let digest: [u8; 32] = sha2::Sha256::digest(value).into();
         let key = PreimageKey::new(digest, PreimageKeyType::Sha256);
 
-        let oracle = ProofOracle::new(vec![(key, value.to_vec())]);
-        assert!(oracle.is_ok());
+        assert!(run_empty(vec![(key, value.to_vec())]).is_ok());
     }
 
     #[test]
-    fn new_rejects_invalid_keccak256() {
+    fn run_rejects_invalid_keccak256() {
         let value = b"hello world";
         let wrong_key = PreimageKey::new([0xAA; 32], PreimageKeyType::Keccak256);
 
-        let result = ProofOracle::new(vec![(wrong_key, value.to_vec())]);
+        let result = run_empty(vec![(wrong_key, value.to_vec())]);
         assert!(matches!(result, Err(NitroError::InvalidPreimage(_))));
     }
 
     #[test]
-    fn new_rejects_invalid_sha256() {
+    fn run_rejects_invalid_sha256() {
         let value = b"hello world";
         let wrong_key = PreimageKey::new([0xBB; 32], PreimageKeyType::Sha256);
 
-        let result = ProofOracle::new(vec![(wrong_key, value.to_vec())]);
+        let result = run_empty(vec![(wrong_key, value.to_vec())]);
         assert!(matches!(result, Err(NitroError::InvalidPreimage(_))));
     }
 
     #[test]
-    fn new_accepts_local_without_hash_check() {
+    fn run_accepts_local_without_hash_check() {
         let key = PreimageKey::new([0xFF; 32], PreimageKeyType::Local);
         let value = vec![0xDE, 0xAD];
 
-        assert!(ProofOracle::new(vec![(key, value)]).is_ok());
+        assert!(run_empty(vec![(key, value)]).is_ok());
     }
 
     #[test]
-    fn new_accepts_global_generic_without_hash_check() {
+    fn run_accepts_global_generic_without_hash_check() {
         let key = PreimageKey::new([0xFF; 32], PreimageKeyType::GlobalGeneric);
         let value = vec![0xBE, 0xEF];
 
-        assert!(ProofOracle::new(vec![(key, value)]).is_ok());
+        assert!(run_empty(vec![(key, value)]).is_ok());
     }
 
     #[test]
     fn missing_local_key_remains_recoverable_for_optional_boot_fields() {
-        let oracle = ProofOracle::new([]).unwrap();
+        let result = block_on(ProofOracle::run([], |oracle| async move {
+            assert!(matches!(
+                oracle.get(PreimageKey::new_local(1)).await,
+                Err(PreimageOracleError::KeyNotFound)
+            ));
+            Ok(())
+        }));
 
-        assert!(matches!(
-            block_on(oracle.get(PreimageKey::new_local(1))),
-            Err(PreimageOracleError::KeyNotFound)
-        ));
-        oracle.ensure_complete().unwrap();
+        result.unwrap();
     }
 
     #[test]
-    fn missing_non_local_key_makes_witness_incomplete() {
-        let oracle = ProofOracle::new([]).unwrap();
+    fn missing_non_local_key_fails_run_that_recovered_from_it() {
         let first = PreimageKey::new_keccak256([0x22; 32]);
         let second = PreimageKey::new([0x33; 32], PreimageKeyType::Blob);
 
-        assert!(matches!(block_on(oracle.get(first)), Err(PreimageOracleError::KeyNotFound)));
-        assert!(matches!(
-            block_on(oracle.get_exact(second, &mut [0u8; 32])),
-            Err(PreimageOracleError::KeyNotFound)
-        ));
-        assert!(
-            matches!(oracle.ensure_complete(), Err(NitroError::MissingPreimage(key)) if key == first)
-        );
+        let result = block_on(ProofOracle::run([], |oracle| async move {
+            assert!(matches!(oracle.get(first).await, Err(PreimageOracleError::KeyNotFound)));
+            assert!(matches!(
+                oracle.get_exact(second, &mut [0u8; 32]).await,
+                Err(PreimageOracleError::KeyNotFound)
+            ));
+            Ok(())
+        }));
+
+        assert!(matches!(result, Err(NitroError::MissingPreimage(key)) if key == first));
+    }
+
+    #[test]
+    fn missing_non_local_key_takes_precedence_over_program_error() {
+        let key = PreimageKey::new_keccak256([0x22; 32]);
+
+        let result = block_on(ProofOracle::run([], |oracle| async move {
+            oracle.get(key).await.map_err(|e| NitroError::ProofPipeline(e.to_string()))
+        }));
+
+        assert!(matches!(result, Err(NitroError::MissingPreimage(missing)) if missing == key));
     }
 
     struct OverlappingSpanBatch {
@@ -381,45 +408,48 @@ mod tests {
             }
         }
 
-        fn check_prefix_through_proof_oracle(self) -> (BatchValidity, ProofOracle) {
-            let oracle = ProofOracle::new(self.witness).unwrap();
-            let config = Arc::new(self.config);
-            let mut provider = OracleL2ChainProvider::new(
-                self.safe_head.block_info.hash,
-                Arc::clone(&config),
-                Arc::new(oracle.clone()),
-            );
-            let validity = block_on(self.batch.check_batch_prefix(
-                &config,
-                &[self.l1_origin],
-                self.safe_head,
-                &self.l1_origin,
-                &mut provider,
-            ))
-            .0;
-            (validity, oracle)
+        /// Checks the batch prefix inside [`ProofOracle::run`], as the enclave's prove path
+        /// does. Returns the validity derivation decided and the result of the run.
+        fn check_prefix_through_proof_oracle(self) -> (BatchValidity, crate::Result<()>) {
+            let Self { witness, config, l1_origin, safe_head, batch, .. } = self;
+            let mut validity = None;
+            let decided = &mut validity;
+            let result = block_on(ProofOracle::run(witness, |oracle| async move {
+                let config = Arc::new(config);
+                let mut provider = OracleL2ChainProvider::new(
+                    safe_head.block_info.hash,
+                    Arc::clone(&config),
+                    Arc::new(oracle),
+                );
+                let (batch_validity, _) = batch
+                    .check_batch_prefix(&config, &[l1_origin], safe_head, &l1_origin, &mut provider)
+                    .await;
+                *decided = Some(batch_validity);
+                Ok(())
+            }));
+            (validity.unwrap(), result)
         }
     }
 
     #[test]
     fn complete_witness_accepts_overlapping_span_batch() {
-        let (validity, oracle) =
+        let (validity, result) =
             OverlappingSpanBatch::new(false).check_prefix_through_proof_oracle();
 
         assert_eq!(validity, BatchValidity::Accept);
-        oracle.ensure_complete().unwrap();
+        result.unwrap();
     }
 
     #[test]
     fn missing_witness_preimage_fails_proof_even_when_derivation_drops_the_batch() {
         let fixture = OverlappingSpanBatch::new(true);
         let parent_header_key = fixture.parent_header_key;
-        let (validity, oracle) = fixture.check_prefix_through_proof_oracle();
+        let (validity, result) = fixture.check_prefix_through_proof_oracle();
 
-        // Derivation swallows the miss and drops the span batch.
+        // Derivation swallows the miss, drops the span batch, and the program returns `Ok`.
         assert_eq!(validity, BatchValidity::Undecided);
         assert!(matches!(
-            oracle.ensure_complete(),
+            result,
             Err(NitroError::MissingPreimage(key)) if key == parent_header_key
         ));
     }
