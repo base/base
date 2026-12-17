@@ -797,46 +797,22 @@ impl<S: AssetAccounting, A: PolicyAccounting> Asset<S, A> for AssetV1 {
 
 #[cfg(test)]
 mod tests {
-    use alloc::{string::ToString, vec};
+    use alloc::vec;
 
-    use alloy_primitives::{Address, B256, U256, keccak256};
+    use alloy_primitives::U256;
     use alloy_sol_types::SolEvent;
     use base_precompile_storage::BasePrecompileError;
 
+    use super::super::tests::token;
     use crate::{
-        Asset, AssetAccounting, AssetV1, B20AssetStorage, B20AssetToken, FakePolicyAccounting,
-        IB20, IB20Asset, InMemoryTokenAccounting, PolicyVersion, Token,
+        Asset, AssetAccounting, AssetV1, B20AssetStorage, IB20, IB20Asset, Token,
+        common::test_utils::fixtures::{ADMIN, check_domain, last_event_sig},
     };
 
-    const TOKEN: Address = Address::repeat_byte(0x21);
-    const ADMIN: Address = Address::repeat_byte(0xAD);
-    const LOGIC: AssetV1 = AssetV1;
-
-    /// Accounting seeded with the asset metadata and WAD multiplier these tests assume.
-    fn accounting() -> InMemoryTokenAccounting {
-        let mut accounting = InMemoryTokenAccounting::new(TOKEN);
-        accounting.name = "Real World Asset".to_string();
-        accounting.symbol = "RWA".to_string();
-        accounting.decimals = 6;
-        accounting.multiplier = B20AssetStorage::WAD;
-        accounting
+    #[test]
+    fn domain_typehash_matches_eip712_domain_type() {
+        check_domain(super::DOMAIN_TYPEHASH, super::VERSION);
     }
-
-    type Tok = B20AssetToken<InMemoryTokenAccounting, FakePolicyAccounting>;
-
-    fn token() -> Tok {
-        B20AssetToken::with_storage_and_policy(
-            accounting(),
-            FakePolicyAccounting::with_caller(ADMIN),
-            PolicyVersion::V1,
-        )
-    }
-
-    fn last_event_sig(tok: &Tok) -> B256 {
-        tok.accounting().events.last().unwrap().topics()[0]
-    }
-
-    // --- pause ---
 
     /// `SEIZE` is Cobalt-only. The Beryl wire rejects it at decode; this pins the matching
     /// logic-layer allowlist so V1 does not accept it via direct logic calls either.
@@ -845,37 +821,22 @@ mod tests {
         let mut tok = token();
         let expected = BasePrecompileError::enum_conversion_error();
         assert_eq!(
-            LOGIC.pause(&mut tok, ADMIN, vec![IB20::PausableFeature::SEIZE], true).unwrap_err(),
+            AssetV1.pause(&mut tok, ADMIN, vec![IB20::PausableFeature::SEIZE], true).unwrap_err(),
             expected
         );
         assert_eq!(
-            LOGIC.unpause(&mut tok, ADMIN, vec![IB20::PausableFeature::SEIZE], true).unwrap_err(),
+            AssetV1.unpause(&mut tok, ADMIN, vec![IB20::PausableFeature::SEIZE], true).unwrap_err(),
             expected
         );
-        assert_eq!(LOGIC.is_paused(&tok, IB20::PausableFeature::SEIZE).unwrap_err(), expected);
+        assert_eq!(AssetV1.is_paused(&tok, IB20::PausableFeature::SEIZE).unwrap_err(), expected);
     }
-
-    // --- asset: multiplier ---
 
     #[test]
     fn update_multiplier_persists_and_emits() {
         let mut tok = token();
         let new_multiplier = B20AssetStorage::WAD * U256::from(3u64);
-        LOGIC.update_multiplier(&mut tok, ADMIN, new_multiplier, true).unwrap();
+        AssetV1.update_multiplier(&mut tok, ADMIN, new_multiplier, true).unwrap();
         assert_eq!(tok.accounting().multiplier().unwrap(), new_multiplier);
         assert_eq!(last_event_sig(&tok), IB20Asset::MultiplierUpdated::SIGNATURE_HASH);
-    }
-
-    // --- reads ---
-
-    /// Pins this version's frozen EIP-712 domain typehash to the exact type string it must hash.
-    /// The constant is duplicated per version so each fork's wire surface stays independently
-    /// frozen; without this check a typo in one copy would silently change that version's digest.
-    #[test]
-    fn domain_typehash_matches_eip712_domain_type() {
-        let domain_type =
-            b"EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)";
-        assert_eq!(super::DOMAIN_TYPEHASH, keccak256(domain_type));
-        assert_eq!(super::VERSION, b"1");
     }
 }
