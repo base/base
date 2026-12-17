@@ -1388,18 +1388,27 @@ async fn test_orphaned_l1_origin_resets_once_without_starting_block_build(
 }
 
 /// The selector keeps an orphaned origin as `current`, so a transiently failed orphan reset
-/// must be retried before the next build instead of building on that origin.
+/// must be retried before the next build instead of building on that origin. Once the head's
+/// origin changes, such as after an admin takeover, the stale reset is dropped instead.
+#[rstest]
+#[case::same_head(false)]
+#[case::head_changed(true)]
 #[tokio::test]
-async fn deferred_orphan_reset_is_retried_before_building() {
-    let unsafe_head = L2BlockInfo::default();
+async fn deferred_orphan_reset_is_retried_before_building(#[case] head_changed: bool) {
+    let first = L2BlockInfo::default();
+    let mut second = first;
+    if head_changed {
+        second.l1_origin.hash = B256::with_last_byte(9);
+    }
+    let mut heads = [first, second].into_iter();
     let mut client = MockSequencerEngineClient::new();
-    client.expect_get_unsafe_head().times(2).returning(move || Ok(unsafe_head));
+    client.expect_get_unsafe_head().times(2).returning(move || Ok(heads.next().unwrap()));
     let mut responses =
         [Err(EngineClientError::TemporaryResetForkchoiceError("503".into())), Ok(())].into_iter();
     client
         .expect_reset_engine_forkchoice()
         .with(mockall::predicate::eq(ResetReason::L1OriginOrphaned))
-        .times(2)
+        .times(if head_changed { 1 } else { 2 })
         .returning(move |_| responses.next().unwrap());
     client.expect_start_build_block().times(0);
 
@@ -1410,13 +1419,23 @@ async fn deferred_orphan_reset_is_retried_before_building() {
             next: B256::with_last_byte(2),
         })
     });
+    if head_changed {
+        origin_selector
+            .expect_next_l1_origin()
+            .times(1)
+            .return_once(|_| Err(L1OriginSelectorError::NotEnoughData(BlockInfo::default())));
+    }
 
     let mut actor = test_actor();
     actor.builder.origin_selector = origin_selector;
     actor.builder.engine_client = Arc::new(client);
 
-    for _ in 0..2 {
-        assert!(matches!(actor.builder.build(None).await.unwrap(), crate::BuildOutcome::Deferred));
+    assert!(matches!(actor.builder.build(None).await.unwrap(), crate::BuildOutcome::Deferred));
+    let outcome = actor.builder.build(None).await.unwrap();
+    if head_changed {
+        assert!(matches!(outcome, crate::BuildOutcome::AwaitingL1Origin), "{outcome:?}");
+    } else {
+        assert!(matches!(outcome, crate::BuildOutcome::Deferred), "{outcome:?}");
     }
 }
 

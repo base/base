@@ -186,6 +186,7 @@ where
 
         // Reset the engine, consulting the checkpoint reader if reth has pruned the labeled
         // safe / finalized block bodies (so the L1 info deposit cannot be reconstructed).
+        let started = Instant::now();
         let result = self
             .engine
             .reset_with_checkpoint_reader(
@@ -196,12 +197,14 @@ where
             .await;
         match &result {
             Err(error) if error.is_transient() => {
-                let now = Instant::now();
+                // Measure the gap from this attempt's start, so a slow RPC cannot split a run.
                 let first = self
                     .transient_reset_failures
-                    .filter(|(_, last)| now - *last <= TRANSIENT_RESET_MAX_GAP)
-                    .map_or(now, |(first, _)| first);
-                self.transient_reset_failures = Some((first, now));
+                    .filter(|(_, last)| {
+                        started.saturating_duration_since(*last) <= TRANSIENT_RESET_MAX_GAP
+                    })
+                    .map_or(started, |(first, _)| first);
+                self.transient_reset_failures = Some((first, Instant::now()));
             }
             _ => self.transient_reset_failures = None,
         }

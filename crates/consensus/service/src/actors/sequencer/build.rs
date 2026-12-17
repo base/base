@@ -10,6 +10,7 @@ use std::{
     time::{Instant, SystemTime},
 };
 
+use alloy_primitives::B256;
 use alloy_rpc_types_engine::PayloadId;
 use base_common_genesis::RollupConfig;
 use base_consensus_derive::{AttributesBuilder, PipelineErrorKind};
@@ -80,9 +81,10 @@ pub struct PayloadBuilder<A: AttributesBuilder, O: OriginSelector, E: SequencerE
     pub recovery_mode: RecoveryModeGuard,
     /// The rollup configuration.
     pub rollup_config: Arc<RollupConfig>,
-    /// An L1-origin reset that failed transiently. It is retried before any origin is chosen,
+    /// An L1-origin reset that failed transiently, keyed by the unsafe head's L1 origin hash.
+    /// While the head keeps that origin, the reset is retried before any origin is chosen,
     /// because the selector can still return the origin that triggered it.
-    pub pending_l1_origin_reset: Option<ResetReason>,
+    pub pending_l1_origin_reset: Option<(B256, ResetReason)>,
 }
 
 impl<A: AttributesBuilder, O: OriginSelector, E: SequencerEngineClient> PayloadBuilder<A, O, E> {
@@ -165,8 +167,11 @@ impl<A: AttributesBuilder, O: OriginSelector, E: SequencerEngineClient> PayloadB
         &mut self,
         unsafe_head: L2BlockInfo,
     ) -> Result<BuildOutcome<BlockInfo>, SequencerActorError> {
-        if let Some(reason) = self.pending_l1_origin_reset {
-            return self.reset_for_l1_origin(reason).await;
+        // A different origin means another reset or an admin takeover already moved the head.
+        if let Some((origin, reason)) = self.pending_l1_origin_reset.take()
+            && origin == unsafe_head.l1_origin.hash
+        {
+            return self.reset_for_l1_origin(unsafe_head, reason).await;
         }
         let l1_origin = match self.origin_selector.next_l1_origin(unsafe_head).await {
             Ok(l1_origin) => l1_origin,
@@ -176,7 +181,9 @@ impl<A: AttributesBuilder, O: OriginSelector, E: SequencerEngineClient> PayloadB
                     hash = %hash,
                     "L1 origin block not found (reorg or sync lag), triggering engine reset"
                 );
-                return self.reset_for_l1_origin(ResetReason::L1OriginUnavailable).await;
+                return self
+                    .reset_for_l1_origin(unsafe_head, ResetReason::L1OriginUnavailable)
+                    .await;
             }
             Err(err @ L1OriginSelectorError::NextL1OriginOrphaned { .. }) => {
                 warn!(
@@ -184,7 +191,7 @@ impl<A: AttributesBuilder, O: OriginSelector, E: SequencerEngineClient> PayloadB
                     ?err,
                     "Next L1 origin orphaned the accepted current origin, triggering engine reset"
                 );
-                return self.reset_for_l1_origin(ResetReason::L1OriginOrphaned).await;
+                return self.reset_for_l1_origin(unsafe_head, ResetReason::L1OriginOrphaned).await;
             }
             Err(err @ L1OriginSelectorError::NotEnoughData(_)) => {
                 warn!(
@@ -214,7 +221,7 @@ impl<A: AttributesBuilder, O: OriginSelector, E: SequencerEngineClient> PayloadB
                 unsafe_head_l1_origin = ?unsafe_head.l1_origin,
                 "Cannot build new L2 block on inconsistent L1 origin, resetting engine"
             );
-            return self.reset_for_l1_origin(ResetReason::L1OriginInconsistent).await;
+            return self.reset_for_l1_origin(unsafe_head, ResetReason::L1OriginInconsistent).await;
         }
 
         Ok(BuildOutcome::Ready(l1_origin))
@@ -224,13 +231,14 @@ impl<A: AttributesBuilder, O: OriginSelector, E: SequencerEngineClient> PayloadB
     /// and leaves the reset pending, so the next tick requests it again instead of building.
     async fn reset_for_l1_origin(
         &mut self,
+        unsafe_head: L2BlockInfo,
         reason: ResetReason,
     ) -> Result<BuildOutcome<BlockInfo>, SequencerActorError> {
         self.pending_l1_origin_reset = None;
         match self.engine_client.reset_engine_forkchoice(reason).await {
             Ok(()) => {}
             Err(EngineClientError::TemporaryResetForkchoiceError(error)) => {
-                self.pending_l1_origin_reset = Some(reason);
+                self.pending_l1_origin_reset = Some((unsafe_head.l1_origin.hash, reason));
                 warn!(target: "sequencer", %error, ?reason, "Transient engine reset failure, retrying on next tick");
             }
             Err(error) => return Err(error.into()),
