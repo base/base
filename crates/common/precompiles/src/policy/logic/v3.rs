@@ -753,6 +753,31 @@ mod tests {
     }
 
     #[test]
+    fn union_is_authorized_if_any_child_authorizes() {
+        let mut rt = initialized();
+        let a = create_allowlist(&mut rt);
+        let b = create_allowlist(&mut rt);
+        LOGIC.update_allowlist(&mut rt, a, true, vec![ALICE]).unwrap();
+        LOGIC.update_allowlist(&mut rt, b, true, vec![BOB]).unwrap();
+        let id = create_union(&mut rt, vec![a, b]);
+        assert!(LOGIC.is_authorized(&rt, id, ALICE).unwrap());
+        assert!(LOGIC.is_authorized(&rt, id, BOB).unwrap());
+        assert!(!LOGIC.is_authorized(&rt, id, NEW_ADMIN).unwrap());
+    }
+
+    #[test]
+    fn intersect_is_authorized_only_if_all_children_authorize() {
+        let mut rt = initialized();
+        let a = create_allowlist(&mut rt);
+        let b = create_allowlist(&mut rt);
+        LOGIC.update_allowlist(&mut rt, a, true, vec![ALICE, BOB]).unwrap();
+        LOGIC.update_allowlist(&mut rt, b, true, vec![ALICE]).unwrap();
+        let id = create_intersect(&mut rt, vec![a, b]);
+        assert!(LOGIC.is_authorized(&rt, id, ALICE).unwrap());
+        assert!(!LOGIC.is_authorized(&rt, id, BOB).unwrap());
+    }
+
+    #[test]
     fn composite_evaluates_children_live() {
         let mut rt = initialized();
         let a = create_allowlist(&mut rt);

@@ -95,22 +95,6 @@ mod tests {
         version.implementation().is_authorized(storage, policy_id, account).unwrap()
     }
 
-    fn create_union(version: PolicyVersion, rt: &mut Storage, children: Vec<u64>) -> u64 {
-        rt.set_caller(ADMIN);
-        version
-            .implementation()
-            .create_composite_policy(rt, ADMIN, PolicyType::UNION, children)
-            .unwrap()
-    }
-
-    fn create_intersect(version: PolicyVersion, rt: &mut Storage, children: Vec<u64>) -> u64 {
-        rt.set_caller(ADMIN);
-        version
-            .implementation()
-            .create_composite_policy(rt, ADMIN, PolicyType::INTERSECT, children)
-            .unwrap()
-    }
-
     // --- version matrix ---
 
     /// Runs each listed test once per version, as `<set>::<test>::version_<n>_PolicyVersion__<V>`.
@@ -202,8 +186,6 @@ mod tests {
             create_policy_zero_admin_precedes_incompatible_type,
             get_policy_admin_malformed_policy_id_returns_zero_address,
             pending_policy_admin_malformed_policy_id_returns_zero_address,
-            union_is_authorized_if_any_child_authorizes,
-            intersect_is_authorized_only_if_all_children_authorize,
         ],
     }
 
@@ -523,7 +505,7 @@ mod tests {
         logic.stage_update_admin(&mut rt, id, NEW_ADMIN).unwrap();
         rt.set_caller(ALICE);
         let err = logic.finalize_update_admin(&mut rt, id).unwrap_err();
-        assert!(matches!(err, BasePrecompileError::Revert(_)));
+        assert_eq!(err, BasePrecompileError::revert(IPolicyRegistry::Unauthorized {}));
     }
 
     fn builtin_policies_reject_admin_mutations(version: PolicyVersion) {
@@ -533,7 +515,7 @@ mod tests {
             [PolicyRegistryStorage::ALWAYS_ALLOW_ID, PolicyRegistryStorage::ALWAYS_BLOCK_ID]
         {
             let err = logic.stage_update_admin(&mut rt, policy_id, ALICE).unwrap_err();
-            assert!(matches!(err, BasePrecompileError::Revert(_)));
+            assert_eq!(err, BasePrecompileError::revert(IPolicyRegistry::Unauthorized {}));
         }
     }
 
@@ -649,8 +631,7 @@ mod tests {
         let mut rt = initialized(version);
         let id = create_blocklist(version, &mut rt);
         rt.set_caller(ALICE);
-        let member = if version == PolicyVersion::V1 { ALICE } else { BOB };
-        let err = logic.update_allowlist(&mut rt, id, true, vec![member]).unwrap_err();
+        let err = logic.update_allowlist(&mut rt, id, true, vec![BOB]).unwrap_err();
         assert_eq!(err, BasePrecompileError::revert(IPolicyRegistry::IncompatiblePolicyType {}));
     }
 
@@ -661,8 +642,7 @@ mod tests {
         let mut rt = initialized(version);
         let id = create_allowlist(version, &mut rt);
         rt.set_caller(ALICE);
-        let member = if version == PolicyVersion::V1 { ALICE } else { BOB };
-        let err = logic.update_blocklist(&mut rt, id, true, vec![member]).unwrap_err();
+        let err = logic.update_blocklist(&mut rt, id, true, vec![BOB]).unwrap_err();
         assert_eq!(err, BasePrecompileError::revert(IPolicyRegistry::IncompatiblePolicyType {}));
     }
 
@@ -726,32 +706,5 @@ mod tests {
         let rt = initialized(version);
         let malformed: u64 = (4u64 << 56) | 42;
         assert_eq!(logic.pending_policy_admin(&rt, malformed).unwrap(), Address::ZERO);
-    }
-
-    // --- composite policies (UNION / INTERSECT) ---
-
-    fn union_is_authorized_if_any_child_authorizes(version: PolicyVersion) {
-        let logic = version.implementation();
-        let mut rt = initialized(version);
-        let a = create_allowlist(version, &mut rt);
-        let b = create_allowlist(version, &mut rt);
-        logic.update_allowlist(&mut rt, a, true, vec![ALICE]).unwrap();
-        logic.update_allowlist(&mut rt, b, true, vec![BOB]).unwrap();
-        let id = create_union(version, &mut rt, vec![a, b]);
-        assert!(logic.is_authorized(&rt, id, ALICE).unwrap());
-        assert!(logic.is_authorized(&rt, id, BOB).unwrap());
-        assert!(!logic.is_authorized(&rt, id, NEW_ADMIN).unwrap());
-    }
-
-    fn intersect_is_authorized_only_if_all_children_authorize(version: PolicyVersion) {
-        let logic = version.implementation();
-        let mut rt = initialized(version);
-        let a = create_allowlist(version, &mut rt);
-        let b = create_allowlist(version, &mut rt);
-        logic.update_allowlist(&mut rt, a, true, vec![ALICE, BOB]).unwrap();
-        logic.update_allowlist(&mut rt, b, true, vec![ALICE]).unwrap();
-        let id = create_intersect(version, &mut rt, vec![a, b]);
-        assert!(logic.is_authorized(&rt, id, ALICE).unwrap());
-        assert!(!logic.is_authorized(&rt, id, BOB).unwrap());
     }
 }
