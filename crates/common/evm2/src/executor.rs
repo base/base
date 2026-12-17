@@ -430,20 +430,19 @@ impl<'a, S: BaseBlockState> BaseBlockExecutor<'a, S> {
             } else {
                 L1Block::fetch_fee_params(&mut self.evm)?
             };
-            let fastlz_size = tx.enveloped().filter(|bytes| !bytes.is_empty()).map_or_else(
+            let footprint = tx.enveloped().filter(|bytes| !bytes.is_empty()).map_or_else(
                 || {
-                    flz_compress_len(
-                        &da_fallback.take().map(|fallback| fallback()).unwrap_or_default(),
-                    )
+                    let fallback =
+                        da_fallback.take().map(|fallback| fallback()).unwrap_or_default();
+                    params.jovian_da_footprint(&fallback)
                 },
                 |enveloped| {
                     // Compressed once here and reused by the L1 data fee (`L1Block::tx_l1_fee`).
                     let size = flz_compress_len(enveloped);
                     fastlz = Some(size);
-                    size
+                    params.jovian_da_footprint_from_fastlz_size(enveloped, size)
                 },
             );
-            let footprint = params.jovian_da_footprint_from_fastlz_size(fastlz_size);
             let available = block_gas_limit.saturating_sub(self.da_footprint_used);
             if footprint > available {
                 return Err(HandlerError::external(DaFootprintAboveGasLimit {
