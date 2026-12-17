@@ -50,6 +50,33 @@ and answers with a result per transaction, so every destination builder must ser
 (base v1.5.1 or later). Batches over the method's limit, or that mix in other requests, go out as a
 JSON-RPC batch of single calls. `--tx-forwarding-batched-insert` is deprecated and ignored.
 
+## Request compression
+
+Forwarders compress request bodies with zstd whenever the builder accepts them. A builder
+accepts them when started with `--http.decompression zstd`, reth's request decompression.
+
+HTTP cannot tell a client in advance whether a server decodes compressed requests, so each
+forwarder sends `Content-Encoding: zstd` until its builder rejects a request. A builder without
+decompression answers 400, because the compressed bytes are not JSON, and one that decodes only
+other encodings answers 415. The forwarder then resends that request uncompressed and sends that
+builder plain requests for a minute before trying zstd again, so enabling decompression on a
+builder takes effect without restarting the mempool node. Against a builder that never decodes
+zstd, this costs one extra round trip a minute.
+
+The level (1) and context reuse come from the `zstd_latency` bench on Base mainnet transactions:
+
+- Batches shrink by about 80% and single-transaction requests by about 65%. Level 3 compresses no
+  better and costs about twice the CPU.
+- Building a zstd context costs several times more than compressing a single-transaction request,
+  so each thread keeps one context and reuses it for every request it sends.
+- With a reused context, compression and decompression add about 6 µs to a single-transaction
+  request and 0.1 to 0.2 ms to a 50 to 100 transaction batch, most of which a 5 Gbit/s link wins
+  back by sending fewer bytes.
+
+```sh
+cargo bench -p base-tx-forwarding --bench zstd_latency
+```
+
 ## Forwarding without the pool
 
 `TxForwardingService::spawn_requests` starts the same transport — batching, rate limiting, retries,

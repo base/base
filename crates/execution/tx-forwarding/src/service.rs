@@ -4,7 +4,6 @@ use std::{sync::Arc, time::Duration};
 
 use base_execution_txpool::{BasePooledTx, NoExtensions, ValidatedTransactionExtensions};
 use futures::{StreamExt, future::join_all, stream::FuturesUnordered};
-use jsonrpsee::http_client::HttpClientBuilder;
 use reth_tasks::TaskExecutor;
 use reth_transaction_pool::{PoolTransaction, TransactionPool};
 use tokio::{sync::mpsc, task::JoinHandle};
@@ -85,11 +84,7 @@ impl TxForwardingService {
         let mut forwarder_tasks = Vec::with_capacity(self.config.builder_urls.len());
 
         for builder_url in &self.config.builder_urls {
-            let client = match HttpClientBuilder::default()
-                .request_timeout(forwarder_config.request_timeout)
-                .max_request_size(forwarder_config.max_request_size)
-                .build(builder_url.as_str())
-            {
+            let client = match forwarder_config.client(builder_url) {
                 Ok(client) => client,
                 Err(err) => {
                     error!(
@@ -160,14 +155,9 @@ impl TxForwardingService {
         let mut forwarder_tasks = Vec::with_capacity(destinations.len());
 
         for (url, receiver) in destinations {
-            let client = HttpClientBuilder::default()
-                .request_timeout(forwarder_config.request_timeout)
-                .max_request_size(forwarder_config.max_request_size)
-                .build(url.as_str())
-                .map_err(|source| ForwardingSetupError::Client {
-                    url: url.clone(),
-                    source: Box::new(source),
-                })?;
+            let client = forwarder_config.client(&url).map_err(|source| {
+                ForwardingSetupError::Client { url: url.clone(), source: Box::new(source) }
+            })?;
 
             let forwarder = DestinationForwarder::new(
                 url.clone(),
@@ -276,9 +266,11 @@ mod tests {
 
     use alloy_primitives::{Address, B256, Bytes};
     use base_execution_txpool::{BasePooledTransaction, ValidatedTransaction};
-    use jsonrpsee::{RpcModule, server::Server};
+    use jsonrpsee::{RpcModule, core::TEN_MB_SIZE_BYTES, server::Server};
+    use reth_rpc_layer::DecompressionLayer;
     use reth_tasks::{RuntimeBuilder, RuntimeConfig, TokioConfig};
     use reth_transaction_pool::noop::NoopTransactionPool;
+    use rstest::rstest;
     use serde_json::Value;
     use tokio::sync::oneshot;
 
@@ -327,8 +319,20 @@ mod tests {
 
     /// Requests a caller pushes onto its own queue reach the destination, and shutdown drains what
     /// is still queued rather than dropping it.
+    ///
+    /// Requests go out zstd-compressed to a destination that runs reth's request decompression
+    /// with zstd (`--http.decompression zstd`). One without decompression rejects the first
+    /// compressed request with 400, and one decoding only other encodings with 415; either way that
+    /// request is resent uncompressed and later ones go out uncompressed.
+    #[rstest]
+    #[case::decodes_zstd(&["zstd"], None)]
+    #[case::no_decompression(&[], Some(None))]
+    #[case::decodes_gzip_only(&["gzip"], Some(None))]
     #[tokio::test]
-    async fn spawn_requests_delivers_from_a_caller_owned_queue() {
+    async fn spawn_requests_delivers_from_a_caller_owned_queue(
+        #[case] decompression: &'static [&'static str],
+        #[case] falls_back_to: Option<Option<String>>,
+    ) {
         let received = Arc::new(Mutex::new(Vec::new()));
         let mut module = RpcModule::new(Arc::clone(&received));
         module
@@ -346,7 +350,23 @@ mod tests {
                 Ok::<_, jsonrpsee::types::ErrorObjectOwned>(accepted)
             })
             .unwrap();
-        let server = Server::builder().build(SocketAddr::from(([127, 0, 0, 1], 0))).await.unwrap();
+        let encodings = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let recorded = Arc::clone(&encodings);
+        let middleware = tower::ServiceBuilder::new()
+            .map_request(move |request: jsonrpsee::server::HttpRequest| {
+                let encoding = request.headers().get(http::header::CONTENT_ENCODING);
+                recorded.lock().unwrap().push(encoding.map(|value| value.to_str().unwrap().into()));
+                request
+            })
+            .option_layer(
+                (!decompression.is_empty())
+                    .then(|| DecompressionLayer::new(decompression, TEN_MB_SIZE_BYTES as usize)),
+            );
+        let server = Server::builder()
+            .set_http_middleware(middleware)
+            .build(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
         let url: Url = format!("http://{}", server.local_addr().unwrap()).parse().unwrap();
         let _handle = server.start(module);
 
@@ -368,6 +388,11 @@ mod tests {
         assert_eq!(report.task_failures, 0);
         assert!(!report.timed_out);
         assert_eq!(received.lock().unwrap().len(), 2, "both queued requests must be delivered");
+        let encodings = encodings.lock().unwrap();
+        let zstd = Some("zstd".to_owned());
+        assert_eq!(encodings.first(), Some(&zstd), "the first request is compressed");
+        let last = falls_back_to.unwrap_or(zstd);
+        assert_eq!(encodings.last(), Some(&last), "{encodings:?}");
     }
 
     /// An idle reader (empty pool, free queue) must still notice cancellation, so shutdown is not

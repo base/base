@@ -15,14 +15,17 @@ use jsonrpsee::{
         params::{ArrayParams, BatchRequestBuilder},
         traits::ToRpcParams,
     },
-    http_client::HttpClient,
     types::{ErrorObject, ErrorObjectOwned},
 };
 use serde_json::{Map, json, value::RawValue};
 use tokio::{sync::mpsc, time};
 use tracing::{debug, error, info, trace};
 
-use super::{config::ForwarderConfig, metrics::ForwarderMetrics, request::ForwardRequest};
+use super::{
+    config::{ForwarderConfig, ForwardingClient},
+    metrics::ForwarderMetrics,
+    request::ForwardRequest,
+};
 
 /// Builder method that inserts a whole batch of validated transactions in one call.
 const INSERT_BATCH_METHOD: &str = "base_insertValidatedTransactions";
@@ -111,7 +114,7 @@ pub(crate) struct DestinationForwarder<R> {
     builder_url: url::Url,
     /// Pre-computed URL label shared cheaply across metric emissions.
     url_label: Arc<str>,
-    client: HttpClient,
+    client: ForwardingClient,
     receiver: mpsc::Receiver<R>,
     config: Arc<ForwarderConfig>,
     limiter: RateLimiter,
@@ -125,7 +128,7 @@ impl<R: ForwardRequest> DestinationForwarder<R> {
     /// Creates a new forwarder for a single builder endpoint.
     pub(crate) fn new(
         builder_url: url::Url,
-        client: HttpClient,
+        client: ForwardingClient,
         receiver: mpsc::Receiver<R>,
         config: Arc<ForwarderConfig>,
     ) -> Self {
@@ -525,9 +528,7 @@ mod tests {
 
     use alloy_primitives::{Address, B256, Bytes};
     use base_execution_txpool::{NoExtensions, ValidatedTransaction};
-    use jsonrpsee::{
-        RpcModule, core::TEN_MB_SIZE_BYTES, http_client::HttpClientBuilder, server::Server,
-    };
+    use jsonrpsee::{RpcModule, core::TEN_MB_SIZE_BYTES, server::Server};
     use serde::{Deserialize, Serialize};
     use serde_json::Value;
 
@@ -698,7 +699,7 @@ mod tests {
         receiver: mpsc::Receiver<R>,
         config: Arc<ForwarderConfig>,
     ) -> DestinationForwarder<R> {
-        let client = HttpClientBuilder::default().build(url.as_str()).unwrap();
+        let client = config.client(&url).unwrap();
         DestinationForwarder::new(url, client, receiver, config)
     }
 

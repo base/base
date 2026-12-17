@@ -1,8 +1,15 @@
 use std::time::Duration;
 
-use jsonrpsee::core::TEN_MB_SIZE_BYTES;
+use jsonrpsee::{
+    core::{ClientError, TEN_MB_SIZE_BYTES, middleware::layer::RpcLogger},
+    http_client::{HttpClient, HttpClientBuilder, RpcService, transport::HttpBackend},
+};
 
+use super::{ZstdRequest, ZstdRequestLayer};
 use crate::config::{DEFAULT_MAX_BATCH_SIZE, DEFAULT_MAX_RPS};
+
+/// HTTP client a forwarder sends with.
+pub type ForwardingClient = HttpClient<RpcLogger<RpcService<ZstdRequest<HttpBackend>>>>;
 
 /// Internal buffer cap used when RPC batch size is configured as unlimited.
 pub(crate) const UNLIMITED_BATCH_BUFFER_LIMIT: usize = 1024;
@@ -41,6 +48,17 @@ impl ForwarderConfig {
     /// An unlimited `max_batch_size` is still capped, so one flush cannot grow without bound.
     pub(crate) const fn batch_limit(&self) -> usize {
         if self.max_batch_size == 0 { UNLIMITED_BATCH_BUFFER_LIMIT } else { self.max_batch_size }
+    }
+
+    /// Builds the HTTP client for one destination.
+    pub(crate) fn client(&self, url: &url::Url) -> Result<ForwardingClient, ClientError> {
+        HttpClientBuilder::default()
+            .request_timeout(self.request_timeout)
+            .max_request_size(self.max_request_size)
+            .set_http_middleware(
+                tower::ServiceBuilder::new().layer(ZstdRequestLayer::new(url.as_str())),
+            )
+            .build(url.as_str())
     }
 }
 
