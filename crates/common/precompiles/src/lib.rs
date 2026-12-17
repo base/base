@@ -17,14 +17,18 @@ mod lookup;
 #[cfg(feature = "revm")]
 pub use lookup::{BerylLookup, BerylLookupWithObserver};
 
+#[cfg(feature = "evm2")]
+mod evm2_precompiles;
+#[cfg(feature = "evm2")]
+pub use evm2_precompiles::{BaseEvm2Precompiles, BaseNativePrecompile};
+
 mod spec;
 pub use spec::{BasePrecompileSpec, UpgradeGatedStorageFeatures};
 
 mod activation;
-#[cfg(feature = "revm")]
-pub use activation::ActivationRegistry;
 pub use activation::{
-    ActivationAdminConfig, ActivationFeature, ActivationRegistryStorage, IActivationRegistry,
+    ActivationAdminConfig, ActivationFeature, ActivationRegistry, ActivationRegistryStorage,
+    IActivationRegistry,
 };
 
 mod bn254_pair;
@@ -82,28 +86,21 @@ pub use b20_stablecoin::{
 };
 
 mod b20_factory;
-#[cfg(feature = "revm")]
-pub use b20_factory::B20Factory;
 pub use b20_factory::{
-    B20FactoryStorage, B20Variant, CommonParams, Factory, FactoryAbi, FactoryV1, FactoryVersion,
-    FactoryVersions, IB20Factory, IB20FactoryV1, InitCalls, TokenCreateParams,
+    B20Factory, B20FactoryStorage, B20Variant, CommonParams, Factory, FactoryAbi, FactoryV1,
+    FactoryVersion, FactoryVersions, IB20Factory, IB20FactoryV1, InitCalls, TokenCreateParams,
 };
 
 mod policy;
-#[cfg(feature = "revm")]
-pub use policy::PolicyRegistryPrecompile;
 pub use policy::{
     IPolicyRegistry, IPolicyRegistryV1, IPolicyRegistryV2, IPolicyRegistryV3, PackedPolicy,
-    PolicyAbi, PolicyAccounting, PolicyRegistryLogic, PolicyRegistryStorage, PolicyRegistryV1,
-    PolicyRegistryV2, PolicyRegistryV3, PolicyVersion, PolicyVersions,
+    PolicyAbi, PolicyAccounting, PolicyRegistryLogic, PolicyRegistryPrecompile,
+    PolicyRegistryStorage, PolicyRegistryV1, PolicyRegistryV2, PolicyRegistryV3, PolicyVersion,
+    PolicyVersions,
 };
 
 mod tx_context;
-#[cfg(feature = "revm")]
-pub use tx_context::TxContext;
-pub use tx_context::{ITransactionContext, TxContextStorage};
+pub use tx_context::{ITransactionContext, TxContext, TxContextStorage};
 
 mod nonce;
-#[cfg(feature = "revm")]
-pub use nonce::NonceManager;
-pub use nonce::{INonceManager, NonceManagerStorage};
+pub use nonce::{INonceManager, NonceManager, NonceManagerStorage};
