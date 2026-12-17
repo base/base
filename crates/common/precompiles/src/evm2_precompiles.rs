@@ -5,7 +5,7 @@ use alloc::{borrow::Cow, vec::Vec};
 use alloy_primitives::Address;
 use base_common_genesis::{BaseFeature, BaseUpgrade};
 use base_precompile_storage::{
-    Evm2PrecompileStorageProvider, Evm2TxOrigin, IntoEvm2PrecompileResult, StorageCtx,
+    Evm2PrecompileStorageProvider, IntoEvm2PrecompileResult, StorageCtx,
 };
 use evm2::{
     Evm, EvmTypes, PrecompileError, Precompiles, SpecId, Version,
@@ -179,10 +179,7 @@ impl<T: EvmTypes, O: PrecompileCallObserver> BaseEvm2Precompiles<T, O> {
         evm: &mut Evm<'_, T>,
         message: &Message<T>,
         gas: &mut GasTracker,
-    ) -> Result<PrecompileOutput, PrecompileError>
-    where
-        T::EvmExt: Evm2TxOrigin,
-    {
+    ) -> Result<PrecompileOutput, PrecompileError> {
         let upgrade = self.upgrade;
         let observer = self.observer.clone();
         let direct_call = message.is_direct_call();
@@ -249,7 +246,6 @@ impl<T: EvmTypes, O: PrecompileCallObserver> BaseEvm2Precompiles<T, O> {
 impl<T, O> PrecompileProvider<T> for BaseEvm2Precompiles<T, O>
 where
     T: EvmTypes,
-    T::EvmExt: Evm2TxOrigin,
     O: PrecompileCallObserver,
 {
     fn addresses(&self) -> Vec<Address> {
@@ -310,8 +306,8 @@ mod tests {
     use alloy_sol_types::SolError;
     use base_precompile_storage::DelegateCallNotAllowed;
     use evm2::{
-        BaseEvmConfigSelector, Evm, EvmTypesHost, Precompiles, SpecId, env::BlockEnv,
-        evm::InMemoryDB, interpreter::MessageKind, registry::TxRegistry,
+        BaseEvmTypes, Evm, Precompiles, SpecId, env::BlockEnv, evm::InMemoryDB,
+        interpreter::MessageKind, registry::TxRegistry,
     };
 
     use super::*;
@@ -319,46 +315,20 @@ mod tests {
     #[cfg(feature = "revm")]
     use crate::BasePrecompiles;
 
-    /// Minimal EVM types whose extension reports a transaction origin, as native precompiles need.
-    #[derive(Debug)]
-    struct TestTypes;
-
-    #[derive(Debug, Default)]
-    struct TestExt;
-
-    impl Evm2TxOrigin for TestExt {
-        fn tx_origin(&self) -> Address {
-            Address::ZERO
-        }
-    }
-
-    impl EvmTypesHost for TestTypes {
-        type ConfigSelector = BaseEvmConfigSelector;
-        type SpecId = SpecId;
-        type Tx = ();
-        type EvmExt = TestExt;
-        type MessageExt = ();
-        type MessageResultExt = ();
-        type TxEnvExt = ();
-        type TxResultExt = ();
-        type BlockEnvExt = ();
-        type Host<'a> = Evm<'a, Self>;
-    }
-
     /// A B-20 stablecoin token address (prefix `0xb2`, discriminant at byte 10).
     const STABLECOIN_TOKEN: Address = address!("0xb200000000000000000001aaaaaaaaaaaaaaaaaa");
 
-    fn evm() -> Evm<'static, TestTypes> {
-        Evm::<TestTypes>::new(
+    fn evm() -> Evm<'static, BaseEvmTypes> {
+        Evm::<BaseEvmTypes>::new(
             SpecId::OSAKA,
-            BlockEnv::<TestTypes>::default(),
+            BlockEnv::<BaseEvmTypes>::default(),
             TxRegistry::new(),
             InMemoryDB::default(),
             Precompiles::base(SpecId::OSAKA),
         )
     }
 
-    fn provider(upgrade: BaseUpgrade) -> BaseEvm2Precompiles<TestTypes> {
+    fn provider(upgrade: BaseUpgrade) -> BaseEvm2Precompiles<BaseEvmTypes> {
         BaseEvm2Precompiles::new(Precompiles::base(SpecId::OSAKA), upgrade)
     }
 
@@ -370,7 +340,7 @@ mod tests {
     #[cfg(feature = "revm")]
     fn native_ids(upgrade: BaseUpgrade) -> (NativeIds, NativeIds) {
         let statics: BTreeSet<_> =
-            Precompiles::<TestTypes>::base(SpecId::OSAKA).addresses().into_iter().collect();
+            Precompiles::<BaseEvmTypes>::base(SpecId::OSAKA).addresses().into_iter().collect();
         let evm2 = provider(upgrade)
             .precompile_ids()
             .into_iter()
@@ -440,7 +410,7 @@ mod tests {
 
         // Calling the address runs IDENTITY, which echoes its input.
         let input = Bytes::from_static(&[0xde, 0xad, 0xbe, 0xef]);
-        let message = Message::<TestTypes> {
+        let message = Message::<BaseEvmTypes> {
             call_target: TxContextStorage::ADDRESS,
             input: input.clone().into(),
             gas_limit: 100_000,
@@ -456,7 +426,7 @@ mod tests {
         let mut evm = evm();
         let mut provider = provider(BaseUpgrade::Cobalt);
         for target in [TxContextStorage::ADDRESS, STABLECOIN_TOKEN] {
-            let message = Message::<TestTypes> {
+            let message = Message::<BaseEvmTypes> {
                 kind: MessageKind::DelegateCall,
                 destination: Address::repeat_byte(0x11),
                 call_target: target,
