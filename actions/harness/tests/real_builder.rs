@@ -10,7 +10,6 @@ use base_action_harness::{
     ActionL2Source, ActionTestHarness, Batcher, BatcherConfig, BuilderBackedEngineClient,
     L1MinerConfig, L2Sequencer, SharedL1Chain, TestRollupConfigBuilder,
 };
-use base_batcher_encoder::{DaType, EncoderConfig};
 
 /// Build a harness + builder-backed sequencer anchored a few seconds ahead of wall-clock, so the
 /// block timestamps the sequencer derives stay within the pool's acceptance window.
@@ -19,10 +18,7 @@ use base_batcher_encoder::{DaType, EncoderConfig};
 /// rollup config (needed to batch produced blocks back to L1).
 async fn wall_clock_builder_sequencer()
 -> eyre::Result<(ActionTestHarness, L2Sequencer<BuilderBackedEngineClient>, BatcherConfig)> {
-    let batcher_cfg = BatcherConfig {
-        encoder: EncoderConfig { da_type: DaType::Calldata, ..EncoderConfig::default() },
-        ..BatcherConfig::default()
-    };
+    let batcher_cfg = BatcherConfig::calldata();
     let base_ts =
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 4;
     let l1_cfg = L1MinerConfig { genesis_timestamp: base_ts, ..L1MinerConfig::default() };
@@ -41,10 +37,7 @@ async fn wall_clock_builder_sequencer()
 /// top of the harness genesis and advances the unsafe head.
 #[tokio::test(flavor = "multi_thread")]
 async fn builder_backed_sequencer_produces_block_through_actor() -> eyre::Result<()> {
-    let batcher_cfg = BatcherConfig {
-        encoder: EncoderConfig { da_type: DaType::Calldata, ..EncoderConfig::default() },
-        ..BatcherConfig::default()
-    };
+    let batcher_cfg = BatcherConfig::calldata();
     // Jovian active at genesis: the builder emits Jovian payload attributes (min_base_fee).
     let rollup_cfg = TestRollupConfigBuilder::base_mainnet(&batcher_cfg)
         .through_isthmus()
@@ -72,10 +65,7 @@ async fn builder_backed_sequencer_produces_block_through_actor() -> eyre::Result
 /// test for a version mismatch that made builder-backed Azul/Beryl/Cobalt tests fail.
 #[tokio::test(flavor = "multi_thread")]
 async fn builder_backed_sequencer_produces_block_with_azul_active() -> eyre::Result<()> {
-    let batcher_cfg = BatcherConfig {
-        encoder: EncoderConfig { da_type: DaType::Calldata, ..EncoderConfig::default() },
-        ..BatcherConfig::default()
-    };
+    let batcher_cfg = BatcherConfig::calldata();
     let rollup_cfg = TestRollupConfigBuilder::base_mainnet(&batcher_cfg)
         .through_isthmus()
         .with_jovian_at(0)
@@ -129,10 +119,7 @@ async fn builder_backed_sequencer_selects_pool_transaction() -> eyre::Result<()>
 /// separately by `builder_backed_sequencer_selects_pool_transaction`.
 #[tokio::test(flavor = "multi_thread")]
 async fn builder_block_round_trips_through_derivation() -> eyre::Result<()> {
-    let batcher_cfg = BatcherConfig {
-        encoder: EncoderConfig { da_type: DaType::Calldata, ..EncoderConfig::default() },
-        ..BatcherConfig::default()
-    };
+    let batcher_cfg = BatcherConfig::calldata();
     let rollup_cfg = TestRollupConfigBuilder::base_mainnet(&batcher_cfg)
         .through_isthmus()
         .with_jovian_at(0)
