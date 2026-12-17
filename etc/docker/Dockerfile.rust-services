@@ -1,4 +1,5 @@
 # syntax=docker/dockerfile:1
+ARG RUNTIME_BASE=runtime-debian
 ARG RUST_VERSION=1.100.1
 ARG RUSTFLAGS="-C link-arg=-fuse-ld=lld"
 FROM public.ecr.aws/docker/library/rust:${RUST_VERSION}-trixie AS rust-builder-base
@@ -202,11 +203,22 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     cargo build --profile $PROFILE --package base-prover-zk-host --bin base-prover-zk-host && \
     cp /app/target/$([ "$PROFILE" = "dev" ] && echo debug || echo "$PROFILE")/base-prover-zk-host /app/base-prover-zk-host
 
-FROM public.ecr.aws/docker/library/debian:trixie-slim AS runtime-base
+FROM public.ecr.aws/docker/library/debian:trixie-slim AS runtime-debian
 RUN apt-get update && \
     apt-get install -y --no-install-recommends ca-certificates curl && \
     rm -rf /var/lib/apt/lists/*
 WORKDIR /app
+
+# Podman may bind-mount the CA bundle read-only during RUN, preventing
+# Debian's ca-certificates post-install script from replacing it.
+FROM public.ecr.aws/docker/library/debian:trixie-slim AS runtime-podman
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends curl && \
+    rm -rf /var/lib/apt/lists/*
+COPY --from=rust-builder-base /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+WORKDIR /app
+
+FROM ${RUNTIME_BASE} AS runtime-base
 
 FROM runtime-base AS base
 RUN apt-get update && \

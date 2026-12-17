@@ -11,7 +11,8 @@ case "$target" in
     if [[ $target == tx-observability ]]; then bash "$0" audit-archiver "$profile"; fi
     exit 0 ;;
   setup-devnet)
-    exec podman build --target "${DEVNET_SETUP_TARGET:-standard}" -t "${DEVNET_SETUP_IMAGE:-devnet-setup:local-v2}" -f etc/docker/Dockerfile.devnet . ;;
+    exec podman build --jobs=0 --target "${DEVNET_SETUP_TARGET:-standard}" \
+      -t "${DEVNET_SETUP_IMAGE:-devnet-setup:local-v2}" -f etc/docker/Dockerfile.devnet . ;;
   op-batcher|profiling-tools)
     tag=op-batcher
     if [[ $target == profiling-tools ]]; then tag=base-profiling-tools; fi
@@ -23,7 +24,7 @@ esac
 
 tag=base-$target
 package=$tag
-args=()
+args=(--build-arg RUNTIME_BASE=runtime-podman)
 case "$target" in
   base) tag=base; package='' ;; # Dockerfile defaults to the four compatibility binaries.
   unified) package=base ;;
