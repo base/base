@@ -19,9 +19,9 @@ down:
 
 # Prints container, contract, signer, L2-finality, and latest-game status
 status:
-    docker compose {{ _env }} {{ _anvil }} --profile nitro-local ps {{ _services }}
+    podman compose {{ _env }} {{ _anvil }} --profile nitro-local ps {{ _services }}
     @./etc/scripts/devnet/anvil-nitro-local.sh status
 
 # Tails proof node, prover-service, Nitro worker, and proposer logs
 logs:
-    docker compose {{ _env }} {{ _anvil }} --profile nitro-local logs --tail 50 -f {{ _services }}
+    podman compose {{ _env }} {{ _anvil }} --profile nitro-local logs --tail 50 -f {{ _services }}

@@ -51,7 +51,7 @@ jobs:
         run: |
           set -euo pipefail
           # Image pulls are network-bound; overlap them with the compile.
-          just devnet pull-images &
+          bash etc/scripts/ci/prepare-system-images.sh &
           pull_pid=$!
           just build::contracts
           # Build the fixture with the ci profile (as tests-ci does) so the

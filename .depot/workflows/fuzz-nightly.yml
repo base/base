@@ -67,7 +67,7 @@ jobs:
           echo "FUZZ_SEED=$SEED" >> "$GITHUB_ENV"
           echo "::notice::Fuzzing with seed $SEED (replay via workflow_dispatch input seed=$SEED)"
       - name: Pre-pull docker images
-        run: just devnet pull-images
+        run: bash etc/scripts/ci/prepare-system-images.sh
       - name: Build test contracts
         # base-test-utils embeds Foundry artifacts (contracts/out/*.json) at compile
         # time; they are gitignored build output, so generate them before building.

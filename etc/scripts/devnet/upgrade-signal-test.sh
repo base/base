@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# Regression checks using real filesystem permissions and Docker, with offline RPC/tool stubs.
+# Regression checks using real filesystem permissions and Podman, with offline RPC/tool stubs.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ "$(id -u)" == 0 ]]; then
-  echo "Run as a non-root user to exercise Docker-owned config permissions." >&2
+  echo "Run as a non-root user to exercise container-owned config permissions." >&2
   exit 1
 fi
 TEST_DIR="$(mktemp -d)"
-trap 'docker run --rm -v "$TEST_DIR:/test" alpine sh -c "rm -rf /test/*"; rmdir "$TEST_DIR"' EXIT
+trap 'podman run --rm -v "$TEST_DIR:/test" docker.io/library/alpine sh -c "rm -rf /test/*"; rmdir "$TEST_DIR"' EXIT
 mkdir -p "$TEST_DIR/bin" "$TEST_DIR/user configs"
 cat >"$TEST_DIR/bin/cargo" <<'EOF'
 #!/usr/bin/env bash
@@ -36,7 +36,7 @@ export UPGRADE_SIGNAL_ROLLUP_JSON="$TEST_DIR/rollup.json"
 printf '%s\n' '{"genesis":{"l2_time":123},"base":{"azul":0}}' >"$UPGRADE_SIGNAL_ROLLUP_JSON"
 
 # Match setup-devnet's root-owned directory and existing output file.
-docker run --rm -v "$TEST_DIR:/test" alpine sh -c '
+podman run --rm -v "$TEST_DIR:/test" docker.io/library/alpine sh -c '
   mkdir -p "/test/root configs"
   echo stale > "/test/root configs/upgrade-signal.env"
   chmod 755 "/test/root configs"
