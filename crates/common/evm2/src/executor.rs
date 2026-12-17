@@ -2,12 +2,20 @@
 
 use alloy_consensus::{Eip658Value, Receipt, transaction::Recovered};
 use alloy_eips::eip2718::Typed2718;
-use alloy_primitives::{B256, Bytes};
+use alloy_primitives::{
+    B256, Bytes,
+    map::{AddressMap, Entry},
+};
 use base_common_consensus::{BaseReceiptEnvelope, DepositReceipt};
 use base_common_genesis::BaseFeature;
 use evm2::{
-    BlockStateAccumulator, Evm, SpecId,
-    evm::{BEACON_ROOTS_ADDRESS, HISTORY_STORAGE_ADDRESS, SystemTx},
+    BlockStateAccumulator, DatabaseError, Evm, SpecId,
+    block::{
+        AccountUpdate, BlockState, StateUpdate, TransactionChanges, bundle_state::StorageSlot,
+    },
+    evm::{
+        BEACON_ROOTS_ADDRESS, HISTORY_STORAGE_ADDRESS, StateChangeSink, StateChangeSource, SystemTx,
+    },
     registry::{HandlerError, HandlerResult},
 };
 
@@ -251,6 +259,71 @@ impl<'a> BaseBlockExecutor<'a> {
             &mut self.evm,
             &mut self.block_state,
         )?;
+        Ok(())
+    }
+
+    /// Drains system calls and fork transitions into `state` before transaction execution.
+    ///
+    /// The EVM overlay already contains these writes. Only the block bundle and optional
+    /// state hook need them. A failed database read leaves the accumulator intact.
+    pub fn commit_pre_execution_changes(
+        &mut self,
+        state: &mut BlockState,
+        hook: Option<&mut dyn FnMut(StateUpdate)>,
+    ) -> Result<(), DatabaseError> {
+        let native = &self.block_state;
+        if native.is_empty() {
+            return Ok(());
+        }
+        let mut changes = TransactionChanges::default();
+        let Ok(()) = native.visit(&mut changes);
+        let mut accounts = AddressMap::default();
+        for (address, delta) in native.accounts() {
+            accounts.insert(
+                address,
+                AccountUpdate {
+                    address,
+                    original: delta.original.clone(),
+                    current: delta.current.clone(),
+                    created: delta.original.is_none() && delta.current.is_some(),
+                    wiped: false,
+                    storage: Default::default(),
+                },
+            );
+        }
+
+        // The accumulator omits unchanged headers. Without an account read, TransactionChanges
+        // would commit an empty header for a storage-only write (e.g. the Denim proxy link).
+        for address in native.storage_wipes().chain(native.storage().map(|(key, _)| key.address()))
+        {
+            if let Entry::Vacant(entry) = accounts.entry(address) {
+                let info = self.evm.state_mut().account_info_untracked(&address)?;
+                let Ok(()) = changes.account_read(address, info.as_ref());
+                entry.insert(AccountUpdate {
+                    address,
+                    original: info.clone(),
+                    current: info,
+                    created: false,
+                    wiped: false,
+                    storage: Default::default(),
+                });
+            }
+        }
+        state.commit(&changes);
+        if let Some(hook) = hook {
+            for address in native.storage_wipes() {
+                accounts.get_mut(&address).expect("wipe account").wiped = true;
+            }
+            for (key, slot) in native.storage() {
+                accounts
+                    .get_mut(&key.address())
+                    .expect("storage account")
+                    .storage
+                    .push((key.key(), StorageSlot::new_changed(slot.original, slot.current)));
+            }
+            hook(StateUpdate { accounts: accounts.into_values().collect() });
+        }
+        self.block_state = BlockStateAccumulator::new();
         Ok(())
     }
 
