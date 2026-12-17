@@ -249,6 +249,16 @@ pub struct BaseTransactionPool<
     /// entries are pruned before reth's pool update, so until that update
     /// finishes, a validation that predates the block must not re-admit them.
     protocol_admission_lock: Arc<Mutex<B256Set>>,
+    /// Gates lane admissions against reth's pending base-fee update. Maintenance
+    /// holds it from pre-syncing the lane stores through reth's update, and a
+    /// lane admission holds it from its final fee snapshot through eviction, so
+    /// eviction never ranks lanes against a fee update that overtook it.
+    protocol_fee_update_lock: Arc<Mutex<()>>,
+    /// Incremented after every reth fee/state publication made under
+    /// `protocol_fee_update_lock`. A validity admission snapshots both before
+    /// and after taking the lock and re-derives its cursor if an update landed
+    /// in between, even when the pending base fee itself did not change.
+    protocol_fee_update_generation: Arc<AtomicU64>,
     /// Guard records the rolling reconcile sweep has yet to check, refilled
     /// from the guard once drained.
     reconcile_backlog: Arc<Mutex<Vec<TxHash>>>,
@@ -259,6 +269,10 @@ pub struct BaseTransactionPool<
     validity_base_fee: Arc<AtomicU64>,
     #[cfg(test)]
     fee_update_pause: Arc<FeeUpdatePause>,
+    #[cfg(test)]
+    fee_sync_boundary_pause: Arc<FeeUpdatePause>,
+    #[cfg(test)]
+    fee_check_pause: Arc<FeeUpdatePause>,
 }
 
 impl<Client, S, Evm, T, O> fmt::Debug for BaseTransactionPool<Client, S, Evm, T, O>
@@ -293,10 +307,16 @@ where
             guard: Arc::clone(&self.guard),
             block_expiry: Arc::clone(&self.block_expiry),
             protocol_admission_lock: Arc::clone(&self.protocol_admission_lock),
+            protocol_fee_update_lock: Arc::clone(&self.protocol_fee_update_lock),
+            protocol_fee_update_generation: Arc::clone(&self.protocol_fee_update_generation),
             reconcile_backlog: Arc::clone(&self.reconcile_backlog),
             validity_base_fee: Arc::clone(&self.validity_base_fee),
             #[cfg(test)]
             fee_update_pause: Arc::clone(&self.fee_update_pause),
+            #[cfg(test)]
+            fee_sync_boundary_pause: Arc::clone(&self.fee_sync_boundary_pause),
+            #[cfg(test)]
+            fee_check_pause: Arc::clone(&self.fee_check_pause),
         }
     }
 }
@@ -345,10 +365,16 @@ where
             guard: Arc::new(RwLock::new(MempoolGuard::unlimited())),
             block_expiry: Arc::new(RwLock::new(crate::BlockExpiryIndex::new())),
             protocol_admission_lock: Arc::new(Mutex::new(B256Set::default())),
+            protocol_fee_update_lock: Arc::new(Mutex::new(())),
+            protocol_fee_update_generation: Arc::new(AtomicU64::new(0)),
             reconcile_backlog: Arc::default(),
             validity_base_fee: Arc::new(AtomicU64::new(initial_base_fee)),
             #[cfg(test)]
             fee_update_pause: Arc::default(),
+            #[cfg(test)]
+            fee_sync_boundary_pause: Arc::default(),
+            #[cfg(test)]
+            fee_check_pause: Arc::default(),
         };
         {
             let _admission_guard = pool.protocol_admission_lock.lock();
@@ -421,6 +447,22 @@ where
 
     #[cfg(not(test))]
     const fn pause_after_fee_update_for_test(&self) {}
+
+    #[cfg(test)]
+    fn pause_at_fee_sync_boundary_for_test(&self) {
+        self.fee_sync_boundary_pause.wait_if_armed();
+    }
+
+    #[cfg(not(test))]
+    const fn pause_at_fee_sync_boundary_for_test(&self) {}
+
+    #[cfg(test)]
+    fn pause_after_fee_check_for_test(&self) {
+        self.fee_check_pause.wait_if_armed();
+    }
+
+    #[cfg(not(test))]
+    const fn pause_after_fee_check_for_test(&self) {}
 
     /// The protocol-nonce validity lanes a fall in the pending base fee from
     /// `previous_base_fee` may have unblocked: those whose cursor sits at
@@ -1575,6 +1617,31 @@ where
         LaneCursor { state_nonce, next_nonce, run_bid }
     }
 
+    /// Computes the cross-store replacement and cursor for a validity
+    /// admission, looping until the pending base fee it observed matches reth's.
+    ///
+    /// Runs under `protocol_admission_lock`.
+    fn validity_admission_snapshot(
+        &self,
+        transaction: &ValidPoolTransaction<T>,
+        state_nonce: u64,
+    ) -> PoolResult<(Option<CrossStoreReplacement<T>>, LaneCursor, u64)> {
+        loop {
+            let pending_base_fee = self.reanchor_validity_lanes_for_pending_base_fee();
+            let cross =
+                self.cross_store_replacement(PoolStore::Validity, &transaction.transaction)?;
+            let cursor = self.insert_cursor(
+                PoolStore::Validity,
+                &transaction.transaction,
+                state_nonce,
+                cross.as_ref(),
+            );
+            if pending_base_fee == self.protocol_pool.block_info().pending_basefee {
+                return Ok((cross, cursor, pending_base_fee));
+            }
+        }
+    }
+
     /// Undoes a lane insertion that a post-insert check rejected: the
     /// transaction it replaced within the same store takes its slot back, and
     /// listeners see the newcomer discarded and the lane re-announced.
@@ -1642,21 +1709,29 @@ where
                     store == PoolStore::Validity && validated.transaction.pool_full_diagnosis();
                 // Look across stores before taking this store's lock: the
                 // sidecar is locked ahead of the validity pool everywhere.
-                let (cross, cursor) = if store == PoolStore::Validity {
-                    loop {
-                        let pending_base_fee = self.reanchor_validity_lanes_for_pending_base_fee();
-                        let cross = self.cross_store_replacement(store, &validated.transaction)?;
-                        let cursor = self.insert_cursor(
-                            store,
-                            &validated.transaction,
-                            state_nonce,
-                            cross.as_ref(),
-                        );
-                        if pending_base_fee == self.protocol_pool.block_info().pending_basefee {
-                            break (cross, cursor);
-                        }
+                //
+                // The fee-update lock is released only after reth has adopted
+                // its pending base fee and the lane stores have been pre-synced
+                // to it. Taking it here and re-deriving the validity snapshot if
+                // reth's fee moved while we waited keeps the fee groups, lane
+                // cursors and eviction ranking on one coherent fee snapshot.
+                let (cross, cursor, _fee_guard) = if store == PoolStore::Validity {
+                    let generation = self.protocol_fee_update_generation.load(Ordering::Acquire);
+                    let (mut cross, mut cursor, pending_base_fee) =
+                        self.validity_admission_snapshot(&validated, state_nonce)?;
+                    self.pause_after_fee_check_for_test();
+                    let fee_guard = self.protocol_fee_update_lock.lock();
+                    if generation != self.protocol_fee_update_generation.load(Ordering::Acquire)
+                        || pending_base_fee != self.protocol_pool.block_info().pending_basefee
+                    {
+                        let (fresh_cross, fresh_cursor, _) =
+                            self.validity_admission_snapshot(&validated, state_nonce)?;
+                        cross = fresh_cross;
+                        cursor = fresh_cursor;
                     }
+                    (cross, cursor, fee_guard)
                 } else {
+                    let fee_guard = self.protocol_fee_update_lock.lock();
                     let cross = self.cross_store_replacement(store, &validated.transaction)?;
                     let cursor = self.insert_cursor(
                         store,
@@ -1664,7 +1739,7 @@ where
                         state_nonce,
                         cross.as_ref(),
                     );
-                    (cross, cursor)
+                    (cross, cursor, fee_guard)
                 };
                 let generation = validated
                     .transaction
@@ -2899,11 +2974,16 @@ where
     type Block = <TransactionValidationTaskExecutor<BaseTransactionValidator<Client, T, Evm>> as TransactionValidator>::Block;
 
     fn set_block_info(&self, info: BlockInfo) {
-        {
+        let fee_guard = {
             let _admission_guard = self.protocol_admission_lock.lock();
+            let fee_guard = self.protocol_fee_update_lock.lock();
             self.sync_base_fee(info.pending_basefee);
-        }
+            fee_guard
+        };
+        self.pause_at_fee_sync_boundary_for_test();
         self.protocol_pool.set_block_info(info);
+        self.protocol_fee_update_generation.fetch_add(1, Ordering::AcqRel);
+        drop(fee_guard);
         self.pause_after_fee_update_for_test();
         let _admission_guard = self.protocol_admission_lock.lock();
         self.reanchor_validity_lanes_for_pending_base_fee();
@@ -2928,7 +3008,7 @@ where
         // admission could count when deciding what to evict. The hashes stay
         // fenced from admission until reth's update below has finished.
         let mut touched_lanes = Vec::new();
-        {
+        let fee_guard = {
             let mut mined_fence = self.protocol_admission_lock.lock();
             mined_fence.extend(mined_transactions.iter().copied());
             for store in self.lane_stores() {
@@ -2983,9 +3063,14 @@ where
             for hash in &mined_transactions {
                 block_expiry.remove(hash);
             }
+            let fee_guard = self.protocol_fee_update_lock.lock();
             self.sync_base_fee(update.pending_block_base_fee);
-        }
+            fee_guard
+        };
+        self.pause_at_fee_sync_boundary_for_test();
         self.protocol_pool.on_canonical_state_change(update);
+        self.protocol_fee_update_generation.fetch_add(1, Ordering::AcqRel);
+        drop(fee_guard);
         self.pause_after_fee_update_for_test();
         self.validity
             .pool
@@ -7610,6 +7695,76 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn validity_admission_reanchors_before_eviction_after_canonical_fee_drop() {
         validity_admission_during_paused_fee_drop(|pool| {
+            canonical_update(&pool, 1, Vec::new(), Vec::new(), PoolUpdateKind::Commit);
+        })
+        .await;
+    }
+
+    async fn validity_admission_during_fee_update_after_old_fee_check(
+        update: impl FnOnce(IntegrationPool) + Send + 'static,
+    ) {
+        let (pool, client) = build_integration_pool();
+        let pool = pool.with_validity_pool_limits(ValidityPoolLimits::inherit().with_max_txs(2));
+        let victim = funded_signer(&client);
+        let (_, victim_validity) =
+            parked_standard_run_with_validity_successor(&pool, &victim).await;
+        let honest = add(&pool, validity_1559(&funded_signer(&client), 0, 5_000)).await;
+        let newcomer = validity_1559_with_fees(&funded_signer(&client), 0, 3_500, 100);
+        let balance_epoch = pool.validity.pool.read().balance_epoch();
+        let validated =
+            pool.validator().validate_transaction(TransactionOrigin::External, newcomer).await;
+        assert!(validated.is_valid(), "the newcomer must validate before the race");
+
+        pool.fee_sync_boundary_pause.arm();
+        let updating = pool.clone();
+        let maintenance = std::thread::spawn(move || update(updating));
+        pool.fee_sync_boundary_pause.wait_until_reached();
+
+        pool.fee_check_pause.arm();
+        let admission = {
+            let pool = pool.clone();
+            std::thread::spawn(move || {
+                pool.add_validated_lane_transaction(
+                    PoolStore::Validity,
+                    validated,
+                    TransactionOrigin::External,
+                    balance_epoch,
+                )
+            })
+        };
+        pool.fee_check_pause.wait_until_reached();
+
+        pool.fee_sync_boundary_pause.release();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while pool.protocol_pool.block_info().pending_basefee >= 3_000 {
+            assert!(Instant::now() < deadline, "reth fee update did not finish");
+            std::thread::yield_now();
+        }
+        pool.fee_check_pause.release();
+        let result = admission.join().unwrap();
+        maintenance.join().unwrap();
+
+        match result {
+            Ok(outcome) => panic!("the lower-bidding newcomer must be discarded, got {outcome:?}"),
+            Err(error) => {
+                assert!(matches!(error.kind, PoolErrorKind::DiscardedOnInsert), "{error:?}");
+            }
+        }
+        assert_store(&pool, victim_validity, PoolStore::Validity);
+        assert_store(&pool, honest, PoolStore::Validity);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn validity_admission_rechecks_fee_when_reth_updates_after_block_info_fee_check() {
+        validity_admission_during_fee_update_after_old_fee_check(|pool| {
+            pool.set_block_info(BlockInfo { pending_basefee: 100, ..pool.block_info() });
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn validity_admission_rechecks_fee_when_reth_updates_after_canonical_fee_check() {
+        validity_admission_during_fee_update_after_old_fee_check(|pool| {
             canonical_update(&pool, 1, Vec::new(), Vec::new(), PoolUpdateKind::Commit);
         })
         .await;
