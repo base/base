@@ -31,7 +31,7 @@ use base_common_evm2::{
 use base_common_genesis::BaseUpgrade;
 use evm2::{
     Evm, EvmFeatures, ExecutionConfig, Version, bytecode::Bytecode as Evm2Bytecode, env::BlockEnv,
-    evm::InMemoryDB,
+    evm::InMemoryDB, registry::HandlerError,
 };
 use k256::ecdsa::SigningKey;
 use revm::{
@@ -342,12 +342,18 @@ fn run_revm(case: &Case, mode: Mode, watched: &mut Watched) -> Option<Outcome> {
 /// An evm2 instance with the same pre-state, block, and precompiles as the revm reference, with
 /// fee charging per `mode`.
 fn build_evm2(payer: Address, mode: Mode) -> Evm<'static, BaseEvmTypes> {
+    build_evm2_funded(&[funded(payer)], mode)
+}
+
+/// Like [`build_evm2`], with each of `funded` holding its balance.
+fn build_evm2_funded(funded: &[(Address, U256)], mode: Mode) -> Evm<'static, BaseEvmTypes> {
     let mut db = InMemoryDB::default();
-    let (funded_address, funding) = funded(payer);
-    db.insert_account_info(
-        &funded_address,
-        evm2::AccountInfo { balance: funding, ..Default::default() },
-    );
+    for (address, balance) in funded {
+        db.insert_account_info(
+            address,
+            evm2::AccountInfo { balance: *balance, ..Default::default() },
+        );
+    }
     for (address, code) in contracts() {
         let code = Some(Evm2Bytecode::new_legacy(code));
         db.insert_account_info(&address, evm2::AccountInfo { code, ..Default::default() });
@@ -509,4 +515,60 @@ fn empty_envelope_is_priced_from_da_fallback() {
         signed_envelope,
         "the fallback bytes must price the empty envelope"
     );
+}
+
+/// A transaction rejected after its pre-call writes leaves no trace, as revm's
+/// `discard_transaction_state` guarantees. The sponsored payer covers the pipeline's worst-case
+/// gas check but not the L1 and operator fees added by the pre-charge, so the transaction is
+/// rejected only after it installed its delegation and bumped the sender's nonce. The sender's
+/// next transaction must then see neither.
+#[test]
+fn rejected_tx_discards_pre_call_writes() {
+    let sender = eoa_address(&Case::sender_key());
+    let mut rejected = Case::new("unaffordable delegation", vec![vec![call(sender)]]).sponsored();
+    // Pricing at the max fee makes the pre-charge's gas part equal the pipeline's check.
+    rejected.tx.max_priority_fee_per_gas = 1_000_000_000;
+    rejected.tx.max_fee_per_gas = 2_000_000_000;
+    rejected.tx.account_changes = vec![AccountChange::Delegation(Delegation { target: LOGGER })];
+    let (signed, _, payer) = rejected.signed();
+    let envelope = || BaseTxEnvelope::base_tx(signed.clone(), encoded(&signed));
+    let mode = Mode::Verified { fee_charge: true };
+
+    // An unfunded payer fails the pipeline's balance check, which reports the worst-case gas.
+    let mut evm = build_evm2_funded(&[], mode);
+    let Err(HandlerError::InsufficientFunds { fee: required, .. }) =
+        evm.transact(&Recovered::new_unchecked(envelope(), sender)).map(|_| ())
+    else {
+        panic!("an unfunded payer fails the pipeline's balance check");
+    };
+
+    let sender_funds = U256::from(10u128.pow(18));
+    let mut evm = build_evm2_funded(&[(payer, required), (sender, sender_funds)], mode);
+    let error =
+        evm.transact(&Recovered::new_unchecked(envelope(), sender)).map(|_| ()).unwrap_err();
+    assert!(
+        matches!(error, HandlerError::InsufficientFunds { fee, balance } if fee > required && balance == required),
+        "the pre-charge must reject the transaction, got {error:?}",
+    );
+    let info = |evm: &mut Evm<'static, BaseEvmTypes>, address| {
+        evm.state_mut().account_info_untracked(&address).unwrap().unwrap_or_default()
+    };
+    let sender_info = info(&mut evm, sender);
+    assert_eq!(sender_info.nonce, 0, "the nonce bump is discarded");
+    assert_eq!(norm_code_hash(sender_info.code_hash), keccak256([]), "the delegation is discarded");
+    assert_eq!(info(&mut evm, payer).balance, required, "the payer is not charged");
+
+    // The sender's own transaction at the same nonce runs on untouched state: a leaked delegation
+    // would run LOGGER and emit a log.
+    let (next, ..) = Case::new("next", vec![vec![call(sender)]]).signed();
+    let result = evm
+        .transact(&Recovered::new_unchecked(
+            BaseTxEnvelope::base_tx(next.clone(), encoded(&next)),
+            sender,
+        ))
+        .expect("the next transaction is accepted at nonce 0")
+        .commit();
+    assert!(result.status);
+    assert!(result.logs.is_empty(), "the sender has no delegated code");
+    assert_eq!(info(&mut evm, sender).nonce, 1);
 }
