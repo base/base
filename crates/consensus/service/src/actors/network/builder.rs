@@ -51,6 +51,9 @@ impl From<NetworkConfig> for NetworkBuilder {
         .with_max_identify_peerstore_peers(config.max_identify_peerstore_peers)
         .with_trusted_peers(config.trusted_peers);
         builder.gossip = builder.gossip.with_reuse_listener_port(config.reuse_listener_port);
+        if config.discovery_disabled {
+            builder = builder.disable_discovery();
+        }
         builder
     }
 }
@@ -110,6 +113,11 @@ impl NetworkBuilder {
     /// Sets the interval at which to randomize discovery peers.
     pub fn with_discovery_randomize(self, randomize: Option<Duration>) -> Self {
         Self { discovery: self.discovery.with_discovery_randomize(randomize), ..self }
+    }
+
+    /// Disables discv5. Trusted peers are still dialed and inbound connections accepted.
+    pub fn disable_discovery(self) -> Self {
+        Self { discovery: self.discovery.disable_discovery(), ..self }
     }
 
     /// Sets the initial bootnodes to add to the bootstore.

@@ -62,6 +62,10 @@ pub struct Discv5Driver {
     pub interval: Duration,
     /// Whether to forward ENRs to the enr receiver on startup.
     pub forward: bool,
+    /// Whether to run the discv5 service. When `false`, [`Discv5Driver::start`] binds no UDP
+    /// socket, contacts no bootnodes and forwards no ENRs; handler requests are answered from
+    /// the local ENR and an empty routing table.
+    pub enabled: bool,
     /// The interval at which to store the ENRs in the bootstore.
     /// This is set to 60 seconds by default.
     pub store_interval: Duration,
@@ -94,6 +98,7 @@ impl Discv5Driver {
             bootnodes,
             interval,
             forward: true,
+            enabled: true,
             remove_interval: None,
             store_interval: Duration::from_secs(60),
             bootstore,
@@ -198,6 +203,47 @@ impl Discv5Driver {
         store
     }
 
+    /// Answers a [`HandlerRequest`] from the discv5 routing table.
+    fn handle_request(&self, request: HandlerRequest) {
+        match request {
+            HandlerRequest::PeerCount(tx) => {
+                let peers = self.disc.connected_peers();
+                if let Err(e) = tx.send(peers) {
+                    warn!(target: "discovery", error = ?e, "Failed to send peer count");
+                }
+            }
+            HandlerRequest::LocalEnr(tx) => {
+                let enr = self.disc.local_enr();
+                if let Err(e) = tx.send(enr) {
+                    warn!(target: "discovery", error = ?e, "Failed to send local enr");
+                }
+            }
+            HandlerRequest::TableEnrs(tx) => {
+                let enrs = self.disc.table_entries_enr();
+                if let Err(e) = tx.send(enrs) {
+                    warn!(target: "discovery", error = ?e, "Failed to send table enrs");
+                }
+            }
+            HandlerRequest::TableInfos(tx) => {
+                let infos = self.disc.table_entries();
+                if let Err(e) = tx.send(infos) {
+                    warn!(target: "discovery", error = ?e, "Failed to send table infos");
+                }
+            }
+            HandlerRequest::BanAddrs { addrs_to_ban, ban_duration } => {
+                for enr in self.disc.table_entries_enr() {
+                    let Some(multi_addr) = PeerUtils::enr_to_multiaddr(&enr) else {
+                        continue;
+                    };
+
+                    if addrs_to_ban.contains(&multi_addr) {
+                        self.disc.ban_node(&enr.node_id(), Some(ban_duration));
+                    }
+                }
+            }
+        }
+    }
+
     /// Spawns a new [`Discv5`] discovery service in a new tokio task.
     ///
     /// Returns a [`Discv5Handler`] to communicate with the spawned task.
@@ -205,6 +251,18 @@ impl Discv5Driver {
         let chain_id = self.chain_id;
         let (req_sender, mut req_recv) = channel::<HandlerRequest>(1024);
         let (enr_sender, enr_recv) = channel::<Enr>(1024);
+
+        if !self.enabled {
+            info!(target: "discovery", "Discv5 disabled, not discovering peers");
+            tokio::spawn(async move {
+                // Holding the sender keeps the ENR channel open, so gossip keeps running.
+                let _enr_sender = enr_sender;
+                while let Some(request) = req_recv.recv().await {
+                    self.handle_request(request);
+                }
+            });
+            return (Discv5Handler::new(chain_id, req_sender), enr_recv);
+        }
 
         tokio::spawn(async move {
             let remove = self.remove_interval.is_some();
@@ -222,8 +280,9 @@ impl Discv5Driver {
             trace!(target: "discovery", "Discv5 Initialized");
 
             // Step 2: Bootstrap the discovery table with bootnodes.
+            let bootnodes = std::mem::take(&mut self.bootnodes);
             let mut store =
-                Self::bootstrap_peers(self.bootstore, self.bootnodes, chain_id, &self.disc).await;
+                Self::bootstrap_peers(self.bootstore.take(), bootnodes, chain_id, &self.disc).await;
 
             let enrs = self.disc.table_entries_enr();
             info!(target: "discovery", count = enrs.len(), "Discv5 Started");
@@ -262,45 +321,7 @@ impl Discv5Driver {
                 tokio::select! {
                     msg = req_recv.recv() => {
                         match msg {
-                            Some(msg) => match msg {
-                                HandlerRequest::PeerCount(tx) => {
-                                    let peers = self.disc.connected_peers();
-                                    if let Err(e) = tx.send(peers) {
-                                        warn!(target: "discovery", error = ?e, "Failed to send peer count");
-                                    }
-                                }
-                                HandlerRequest::LocalEnr(tx) => {
-                                    let enr = self.disc.local_enr();
-                                    if let Err(e) = tx.send(enr) {
-                                        warn!(target: "discovery", error = ?e, "Failed to send local enr");
-                                    }
-                                }
-                                HandlerRequest::TableEnrs(tx) => {
-                                    let enrs = self.disc.table_entries_enr();
-                                    if let Err(e) = tx.send(enrs) {
-                                        warn!(target: "discovery", error = ?e, "Failed to send table enrs");
-                                    }
-                                },
-                                HandlerRequest::TableInfos(tx) => {
-                                    let infos = self.disc.table_entries();
-                                    if let Err(e) = tx.send(infos) {
-                                        warn!(target: "discovery", error = ?e, "Failed to send table infos");
-                                    }
-                                },
-                                HandlerRequest::BanAddrs{addrs_to_ban, ban_duration} => {
-                                    let enrs = self.disc.table_entries_enr();
-
-                                    for enr in enrs {
-                                        let Some(multi_addr) = PeerUtils::enr_to_multiaddr(&enr) else {
-                                            continue;
-                                        };
-
-                                        if addrs_to_ban.contains(&multi_addr) {
-                                            self.disc.ban_node(&enr.node_id(), Some(ban_duration));
-                                        }
-                                    }
-                                },
-                            }
+                            Some(msg) => self.handle_request(msg),
                             None => {
                                 info!(target: "discovery", "All discovery handlers dropped, stopping discovery driver");
                                 break;
@@ -487,6 +508,56 @@ mod tests {
         assert_eq!((enr.ip4(), enr.ip6(), enr.udp4(), enr.udp6()), (None, None, None, Some(9223)));
         driver.advertise_gossip_tcp_port(&"/ip6/::1/tcp/54321".parse().unwrap()).unwrap();
         assert_eq!(driver.disc.local_enr(), enr);
+    }
+
+    /// Chain ID with no built-in bootnodes, so only the configured bootnode is used.
+    const NO_BUILTIN_BOOTNODES_CHAIN_ID: u64 = 1_234_567;
+
+    /// Returns a builder that listens on a free loopback UDP port and has one valid bootnode.
+    fn discovery_with_bootnode() -> (Discv5Builder, SocketAddr, Enr) {
+        let listen = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .and_then(|socket| socket.local_addr())
+            .unwrap();
+        let CombinedKey::Secp256k1(key) = CombinedKey::generate_secp256k1() else { unreachable!() };
+        let CombinedKey::Secp256k1(bootnode_key) = CombinedKey::generate_secp256k1() else {
+            unreachable!()
+        };
+        let bootnode = LocalNode::new(bootnode_key, Ipv4Addr::LOCALHOST.into(), 9222, 9223)
+            .build_enr(NO_BUILTIN_BOOTNODES_CHAIN_ID)
+            .unwrap();
+        let builder = Discv5Driver::builder(
+            LocalNode::new(key, Ipv4Addr::LOCALHOST.into(), 9222, listen.port()),
+            NO_BUILTIN_BOOTNODES_CHAIN_ID,
+            ConfigBuilder::new(listen.into()).build(),
+        )
+        .with_bootnodes(BootNodes(vec![BootNode::Enr(bootnode.clone())]));
+        (builder, listen, bootnode)
+    }
+
+    #[tokio::test]
+    async fn enabled_discovery_binds_udp_and_forwards_bootnodes() {
+        let (builder, listen, bootnode) = discovery_with_bootnode();
+        let (_handler, mut enrs) = builder.build().unwrap().start();
+
+        let forwarded = tokio::time::timeout(Duration::from_secs(10), enrs.recv()).await.unwrap();
+        assert_eq!(forwarded, Some(bootnode));
+        assert!(std::net::UdpSocket::bind(listen).is_err(), "discv5 should own its UDP port");
+    }
+
+    #[tokio::test]
+    async fn disabled_discovery_binds_nothing_and_forwards_no_peers() {
+        let (builder, listen, _bootnode) = discovery_with_bootnode();
+        let driver = builder.disable_discovery().build().unwrap();
+        let local_enr = driver.disc.local_enr();
+        let (handler, mut enrs) = driver.start();
+
+        // Handler requests are still answered, from the local ENR and an empty table.
+        assert_eq!(handler.local_enr().await.unwrap(), local_enr);
+        assert_eq!(handler.peer_count().await.unwrap(), 0);
+        assert!(handler.table_enrs().await.unwrap().is_empty());
+        // The channel stays open, so the gossip loop keeps running, but no peer is forwarded.
+        assert!(matches!(enrs.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        std::net::UdpSocket::bind(listen).expect("discv5 must not bind its UDP port");
     }
 
     #[tokio::test]

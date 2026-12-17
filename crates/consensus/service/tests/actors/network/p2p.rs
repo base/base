@@ -131,3 +131,30 @@ async fn test_trusted_peers_bypass_connection_limits() -> anyhow::Result<()> {
 
     Ok(())
 }
+
+/// With discovery disabled, a node still dials its trusted peer and serves its local ENR, but
+/// never dials a bootnode that a discovery-enabled node with the same config reaches.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_disabled_discovery_dials_only_trusted_peers() -> anyhow::Result<()> {
+    let mut builder = TestNetworkBuilder::new();
+    let bootnode = builder.build(vec![]).await;
+    let trusted = builder.build(vec![]).await;
+    let bootnode_enr = bootnode.peer_enr().await?;
+
+    builder = builder
+        .without_discovery()
+        .with_trusted_peers(vec![trusted.listen_multiaddr().await?.parse()?]);
+    let isolated = builder.build(vec![bootnode_enr.clone()]).await;
+    let discovering = builder.build(vec![bootnode_enr]).await;
+
+    isolated.is_connected_to_with_retries(&trusted).await?;
+    // Once discovery has connected the other node to the bootnode, the isolated node had the
+    // same chance to do so.
+    discovering.is_connected_to_with_retries(&bootnode).await?;
+    isolated.peer_enr().await?;
+    let peers = isolated.peers().await?;
+    assert_eq!(peers.total_connected, 1);
+    assert!(isolated.is_connected_to(&bootnode).await.is_err());
+
+    Ok(())
+}

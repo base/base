@@ -23,6 +23,9 @@ pub struct NetworkConfig {
     pub discovery_interval: Duration,
     /// The interval to remove peers from the discovery service.
     pub discovery_randomize: Option<Duration>,
+    /// Whether discv5 is disabled. When set, the node dials only trusted peers and accepts
+    /// inbound connections; it neither runs discv5 nor dials discovered peers or bootnodes.
+    pub discovery_disabled: bool,
     /// The gossip address.
     pub gossip_address: libp2p::Multiaddr,
     /// Whether gossip dials may reuse the listener port. Enabled by default for NAT traversal.
@@ -91,6 +94,7 @@ impl NetworkConfig {
             discovery_address: discovery_listen,
             discovery_interval: Self::DEFAULT_DISCOVERY_INTERVAL,
             discovery_randomize: Self::DEFAULT_DISCOVERY_RANDOMIZE,
+            discovery_disabled: false,
             gossip_address,
             reuse_listener_port: true,
             unsafe_block_signer,

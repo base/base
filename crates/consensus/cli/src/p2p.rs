@@ -47,7 +47,8 @@ fn parse_nonzero_usize(arg: &str) -> Result<NonZeroUsize, String> {
 /// P2P CLI Flags
 #[derive(Parser, Clone, Debug, PartialEq, Eq)]
 pub struct P2PNetworkArgs {
-    /// Disable Discv5 (node discovery).
+    /// Disable Discv5 (node discovery). The node then connects only to `--p2p.trusted-peers` and
+    /// inbound peers; bootnodes and the bootstore are not used.
     #[arg(long = "p2p.no-discovery", default_value = "false", env = "BASE_NODE_P2P_NO_DISCOVERY")]
     pub no_discovery: bool,
     /// Read the hex-encoded 32-byte private key for the peer ID from this txt file.
@@ -662,7 +663,8 @@ impl P2PArgs {
             self.static_ip().is_some(),
         );
         // Discovery uses the rollup chain, which a config file can override independently of --chain.
-        if discovery_address.ip.is_unspecified()
+        if !self.no_discovery
+            && discovery_address.ip.is_unspecified()
             && BootNodes::from_chain_id(config.l2_chain_id.id()).is_empty()
         {
             warn!(
@@ -705,6 +707,7 @@ impl P2PArgs {
             discovery_interval: Duration::from_secs(self.discovery_interval),
             discovery_address,
             discovery_randomize: self.discovery_randomize.map(Duration::from_secs),
+            discovery_disabled: self.no_discovery,
             gossip_address,
             reuse_listener_port: true,
             keypair,
@@ -1424,6 +1427,25 @@ mod tests {
             .to_string();
 
         assert!(err.contains("Failed to parse bootnode 'enr:invalid'"));
+    }
+
+    #[rstest]
+    #[case::default(&[], false)]
+    #[case::no_discovery(&["--p2p.no-discovery"], true)]
+    #[tokio::test]
+    async fn test_p2p_config_wires_no_discovery(
+        #[case] flags: &[&str],
+        #[case] discovery_disabled: bool,
+    ) {
+        let args = MockCommand::parse_from(std::iter::once("test").chain(flags.iter().copied()));
+
+        let config = args
+            .p2p
+            .config(&RollupConfig::default(), 8453, None, L1_RPC_TIMEOUT, Some(Address::ZERO))
+            .await
+            .unwrap();
+
+        assert_eq!(config.discovery_disabled, discovery_disabled);
     }
 
     #[tokio::test]

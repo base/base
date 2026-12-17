@@ -338,6 +338,7 @@ mod tests {
             "/bootnodes/enr.txt",
             "--p2p.scoring",
             "Off",
+            "--p2p.no-discovery",
             "--l1.verifier-confs",
             "15",
             "-vvv",
@@ -353,6 +354,7 @@ mod tests {
         assert!(rpc.execution_chain.is_some());
         assert_eq!(rpc.consensus.rpc_flags.listen_port, 8549);
         assert_eq!(rpc.consensus.p2p_flags.network.listen_tcp_port, 8003);
+        assert!(rpc.consensus.p2p_flags.network.no_discovery);
     }
 
     #[test]
