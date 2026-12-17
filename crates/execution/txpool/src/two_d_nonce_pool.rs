@@ -289,6 +289,18 @@ pub(crate) const RECENT_CODE_CHANGE_BATCHES: usize = 8;
 /// earlier epochs fail closed.
 pub(crate) const MAX_RECENT_CODE_CHANGES: usize = 16_384;
 
+/// Epochs captured from a lane store before validating a transaction.
+///
+/// `code_epoch` is validity-only: only the validity pool advances it through
+/// account-code changes, while the sidecar store leaves it at zero.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ValidationSnapshot {
+    /// Store balance epoch at the start of validation.
+    pub(crate) balance_epoch: u64,
+    /// Store code-change epoch at the start of validation.
+    pub(crate) code_epoch: u64,
+}
+
 /// Running totals checked against [`SidecarLimits`], the sender ids held by
 /// live transactions, and each sender's summed `cost()` against its balance for
 /// coinbase tip backing.
@@ -309,7 +321,7 @@ pub(crate) struct SidecarUsage {
     balance_epoch: u64,
     /// Advanced by every batch that records changed account code, so a
     /// validation can be ordered against code changes it may not have seen.
-    pub(crate) code_epoch: u64,
+    code_epoch: u64,
     /// Each account whose code changed in a retained batch, and the epoch it
     /// last changed at. Pruned every [`RECENT_CODE_CHANGE_BATCHES`] epochs.
     recent_code_changes: HashMap<Address, u64>,
@@ -1591,10 +1603,13 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         self.remove_transactions(&hashes)
     }
 
-    /// Returns the current balance epoch. Read it before validating a
-    /// transaction and pass it to [`Self::record_validated_balance`].
-    pub(crate) const fn balance_epoch(&self) -> u64 {
-        self.usage.balance_epoch
+    /// Captures the balance and code-change epochs used to order a validation
+    /// against concurrent state changes.
+    pub(crate) const fn validation_snapshot(&self) -> ValidationSnapshot {
+        ValidationSnapshot {
+            balance_epoch: self.usage.balance_epoch,
+            code_epoch: self.usage.code_epoch,
+        }
     }
 
     /// Records a batch of current account balances, which back the coinbase
