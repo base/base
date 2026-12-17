@@ -62,6 +62,8 @@ const fn get_precompile_tracker_name(id: &PrecompileId) -> Option<&'static str> 
 pub struct Sp1CycleObserver;
 
 impl PrecompileCallObserver for Sp1CycleObserver {
+    const RECORDS_CALLS: bool = false;
+
     fn start(&self, label: &'static str) {
         let _ = label;
         #[cfg(target_os = "zkvm")]

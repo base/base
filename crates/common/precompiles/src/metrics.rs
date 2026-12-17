@@ -1,8 +1,6 @@
 //! Low-cardinality metadata for observing native precompile calls.
 
-use alloc::{borrow::Cow, string::ToString};
-#[cfg(feature = "metrics")]
-use std::time::Instant;
+use alloc::borrow::Cow;
 
 use alloy_primitives::Bytes;
 use alloy_sol_types::{SolCall, SolError};
@@ -96,7 +94,7 @@ impl PrecompileCallStatus {
 }
 
 /// Final outcome for one native precompile call.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrecompileCallOutcome {
     /// Terminal call status.
     pub status: PrecompileCallStatus,
@@ -106,38 +104,27 @@ pub struct PrecompileCallOutcome {
     pub state_gas_used: i64,
     /// Gas refunded by the precompile.
     pub gas_refunded: i64,
-    /// Total time spent in the precompile dispatch wrapper, in seconds.
-    pub duration_seconds: Option<f64>,
     /// Optional bounded error class.
     pub error: Option<PrecompileErrorKind>,
 }
 
 impl PrecompileCallOutcome {
     /// Creates a call outcome from a [`PrecompileResult`].
-    pub fn from_result(
-        result: &PrecompileResult,
-        duration_seconds: Option<f64>,
-        error: Option<PrecompileErrorKind>,
-    ) -> Self {
+    pub fn from_result(result: &PrecompileResult, error: Option<PrecompileErrorKind>) -> Self {
         match result {
-            Ok(output) => Self::from_output(output, duration_seconds, error),
+            Ok(output) => Self::from_output(output, error),
             Err(error) => Self {
                 status: PrecompileCallStatus::Fatal,
                 gas_used: 0,
                 state_gas_used: 0,
                 gas_refunded: 0,
-                duration_seconds,
                 error: Some(PrecompileErrorKind::from_precompile_error(error)),
             },
         }
     }
 
     /// Creates a call outcome from a successful, reverted, or halted precompile output.
-    pub fn from_output(
-        output: &PrecompileOutput,
-        duration_seconds: Option<f64>,
-        mut error: Option<PrecompileErrorKind>,
-    ) -> Self {
+    pub fn from_output(output: &PrecompileOutput, mut error: Option<PrecompileErrorKind>) -> Self {
         let status = if output.is_success() {
             PrecompileCallStatus::Success
         } else if output.is_revert() {
@@ -154,7 +141,6 @@ impl PrecompileCallOutcome {
             gas_used: output.gas_used,
             state_gas_used: output.state_gas_used,
             gas_refunded: output.gas_refunded,
-            duration_seconds,
             error,
         }
     }
@@ -509,10 +495,10 @@ impl PrecompileMetricLabels {
             return Self::unknown();
         };
         if let Some(method) = IB20Asset::IB20AssetCalls::name_by_selector(selector) {
-            return Cow::Owned(method.to_string());
+            return Cow::Borrowed(method);
         }
         if let Some(method) = IB20::IB20Calls::name_by_selector(selector) {
-            return Cow::Owned(method.to_string());
+            return Cow::Borrowed(method);
         }
         Self::unknown()
     }
@@ -532,47 +518,12 @@ impl PrecompileMetricLabels {
             return Self::unknown();
         };
         if let Some(method) = IB20Stablecoin::IB20StablecoinCalls::name_by_selector(selector) {
-            return Cow::Owned(method.to_string());
+            return Cow::Borrowed(method);
         }
         if let Some(method) = IB20::IB20Calls::name_by_selector(selector) {
-            return Cow::Owned(method.to_string());
+            return Cow::Borrowed(method);
         }
         Self::unknown()
-    }
-}
-
-/// Call timer used by precompile call recorders.
-///
-/// Wall-clock timing is gated on `metrics`. zkVM guests leave that feature off.
-#[derive(Debug)]
-pub struct PrecompileCallTimer {
-    #[cfg(feature = "metrics")]
-    start: Instant,
-}
-
-impl PrecompileCallTimer {
-    /// Starts a new call timer.
-    #[cfg(feature = "metrics")]
-    pub fn start() -> Self {
-        Self { start: Instant::now() }
-    }
-
-    /// Starts a new no-op call timer.
-    #[cfg(not(feature = "metrics"))]
-    pub const fn start() -> Self {
-        Self {}
-    }
-
-    /// Returns elapsed wall-clock time in seconds when metrics timing is available.
-    #[cfg(feature = "metrics")]
-    pub fn elapsed_seconds(&self) -> Option<f64> {
-        Some(self.start.elapsed().as_secs_f64())
-    }
-
-    /// Returns no elapsed wall-clock time when metrics timing is unavailable.
-    #[cfg(not(feature = "metrics"))]
-    pub const fn elapsed_seconds(&self) -> Option<f64> {
-        None
     }
 }
 
@@ -587,7 +538,6 @@ pub const CALLDATA_WORD_GAS: u64 = 6;
 #[derive(Debug)]
 pub struct PrecompileCallRecorder<O> {
     observer: O,
-    timer: PrecompileCallTimer,
     call: PrecompileCallMetric,
     error: Option<PrecompileErrorKind>,
 }
@@ -597,15 +547,9 @@ where
     O: crate::PrecompileCallObserver,
 {
     /// Starts a recorder for a precompile call.
-    #[cfg(feature = "metrics")]
-    pub fn start(observer: O, call: PrecompileCallMetric) -> Self {
-        Self { observer, timer: PrecompileCallTimer::start(), call, error: None }
-    }
-
-    /// Starts a recorder for a precompile call.
-    #[cfg(not(feature = "metrics"))]
+    #[inline]
     pub const fn start(observer: O, call: PrecompileCallMetric) -> Self {
-        Self { observer, timer: PrecompileCallTimer::start(), call, error: None }
+        Self { observer, call, error: None }
     }
 
     /// Returns the current call metadata.
@@ -624,14 +568,20 @@ where
     }
 
     /// Records a Base precompile error before it is converted to a [`PrecompileResult`].
+    #[inline]
     pub fn record_base_error(&mut self, error: &BasePrecompileError) {
-        self.error = Some(PrecompileErrorKind::from_base_error(error));
+        if O::RECORDS_CALLS {
+            self.error = Some(PrecompileErrorKind::from_base_error(error));
+        }
     }
 
     /// Records the final result of the precompile call.
+    #[inline]
     pub fn record_result(&mut self, result: &PrecompileResult) {
-        let outcome =
-            PrecompileCallOutcome::from_result(result, self.timer.elapsed_seconds(), self.error);
+        if !O::RECORDS_CALLS {
+            return;
+        }
+        let outcome = PrecompileCallOutcome::from_result(result, self.error);
         self.observer.record_call(&self.call, &outcome);
     }
 
@@ -685,19 +635,11 @@ mod tests {
     use alloy_sol_types::{SolCall, SolError, SolInterface};
     use base_precompile_storage::{BasePrecompileError, PrecompileError, PrecompileOutput};
 
-    #[cfg(not(feature = "metrics"))]
-    use crate::PrecompileCallTimer;
     use crate::{
         CALLDATA_WORD_GAS, IActivationRegistry, IB20, IB20Asset, IB20Factory, IPolicyRegistry,
         NoopPrecompileCallObserver, PrecompileCallRecorder, PrecompileCallStatus,
         PrecompileErrorKind, PrecompileMetricLabels, PrecompileSelector,
     };
-
-    #[cfg(not(feature = "metrics"))]
-    #[test]
-    fn call_timer_is_noop_without_metrics() {
-        assert_eq!(PrecompileCallTimer::start().elapsed_seconds(), None);
-    }
 
     #[test]
     fn b20_method_labels_strip_precompile_prefixes() {
@@ -931,6 +873,28 @@ mod tests {
                 IActivationRegistry::IActivationRegistryErrors::name_by_selector(selector)
                     .unwrap_or("<unnamed>"),
                 selector,
+            );
+        }
+    }
+
+    #[test]
+    fn b20_method_labels_are_borrowed() {
+        let transfer = IB20::transferCall {
+            to: alloy_primitives::Address::ZERO,
+            amount: alloy_primitives::U256::ZERO,
+        }
+        .abi_encode();
+        assert!(matches!(
+            PrecompileMetricLabels::b20_asset_method(&transfer),
+            alloc::borrow::Cow::Borrowed("transfer")
+        ));
+        assert!(matches!(
+            PrecompileMetricLabels::b20_stablecoin_method(&transfer),
+            alloc::borrow::Cow::Borrowed("transfer")
+        ));
+        const {
+            assert!(
+                !<crate::NoopPrecompileCallObserver as crate::PrecompileCallObserver>::RECORDS_CALLS
             );
         }
     }

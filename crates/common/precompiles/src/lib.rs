@@ -62,8 +62,8 @@ pub use observer::{EndGuard, NoopPrecompileCallObserver, PrecompileCallObserver}
 mod metrics;
 pub use metrics::{
     CALLDATA_WORD_GAS, PrecompileAuxiliaryMetrics, PrecompileCallMetric, PrecompileCallOutcome,
-    PrecompileCallRecorder, PrecompileCallStatus, PrecompileCallTimer, PrecompileErrorClassifier,
-    PrecompileErrorKind, PrecompileMetricLabels, PrecompileSelector,
+    PrecompileCallRecorder, PrecompileCallStatus, PrecompileErrorClassifier, PrecompileErrorKind,
+    PrecompileMetricLabels, PrecompileSelector,
 };
 
 mod b20_asset;

@@ -44,14 +44,12 @@ impl BerylLookup {
         O: PrecompileCallObserver,
     {
         match B20Variant::from_address(*address)? {
-            B20Variant::Stablecoin => {
-                Some(B20StablecoinPrecompile::create_precompile_with_observer(
-                    *address, upgrade, observer,
-                ))
+            B20Variant::Stablecoin => Some(
+                B20StablecoinPrecompile::create_dynamic_precompile_with_observer(upgrade, observer),
+            ),
+            B20Variant::Asset => {
+                Some(B20AssetPrecompile::create_dynamic_precompile_with_observer(upgrade, observer))
             }
-            B20Variant::Asset => Some(B20AssetPrecompile::create_precompile_with_observer(
-                *address, upgrade, observer,
-            )),
         }
     }
 }
@@ -74,7 +72,41 @@ impl<O> PrecompileLookup for BerylLookupWithObserver<O>
 where
     O: PrecompileCallObserver,
 {
+    #[inline]
     fn lookup(&self, address: &Address) -> Option<DynPrecompile> {
         BerylLookup::lookup_with_observer(address, self.upgrade, self.observer.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_evm::precompiles::{Precompile, PrecompileLookup};
+    use alloy_primitives::Address;
+    use base_common_genesis::BaseUpgrade;
+    use revm::precompile::PrecompileId;
+
+    use crate::{
+        B20AssetPrecompile, B20StablecoinPrecompile, B20Variant, BerylLookupWithObserver,
+        NoopPrecompileCallObserver,
+    };
+
+    #[test]
+    fn lookup_uses_static_precompile_ids() {
+        let lookup = BerylLookupWithObserver::new(NoopPrecompileCallObserver, BaseUpgrade::Denim);
+        let stable = B20Variant::Stablecoin
+            .compute_address_from_hash(alloy_primitives::B256::repeat_byte(0x11))
+            .0;
+        let asset = B20Variant::Asset
+            .compute_address_from_hash(alloy_primitives::B256::repeat_byte(0x22))
+            .0;
+        assert_eq!(
+            lookup.lookup(&stable).unwrap().precompile_id(),
+            &PrecompileId::Custom(B20StablecoinPrecompile::ID.into()),
+        );
+        assert_eq!(
+            lookup.lookup(&asset).unwrap().precompile_id(),
+            &PrecompileId::Custom(B20AssetPrecompile::ID.into()),
+        );
+        assert!(lookup.lookup(&Address::ZERO).is_none());
     }
 }
