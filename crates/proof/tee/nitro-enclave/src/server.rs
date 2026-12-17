@@ -13,7 +13,7 @@ use base_proof_primitives::{PerChainConfig, ProofJournal, ProofResult, Proposal}
 use tracing::info;
 
 use crate::{
-    Ecdsa, NsmRng, NsmSession, Oracle, Signing,
+    Ecdsa, NsmRng, NsmSession, ProofOracle, Signing,
     error::{NitroError, NsmError, Result},
 };
 
@@ -141,12 +141,43 @@ impl Server {
     /// Run the proof-client pipeline for the given preimages and sign one aggregate proposal
     /// covering the whole range, committing to the roots sampled at the game's intermediate
     /// block interval.
+    ///
+    /// Fails without signing if the pipeline read a non-local preimage the witness lacks.
     pub async fn prove(
         &self,
         preimages: impl IntoIterator<Item = (PreimageKey, Vec<u8>)>,
     ) -> Result<ProofResult> {
-        let oracle = Oracle::new(preimages)?;
+        let oracle = ProofOracle::new(preimages)?;
+        let execution = self.execute(oracle.clone()).await;
 
+        // Trust-critical: derivation turns some failed reads into protocol outcomes, so the
+        // result is only valid if the witness served every read. This check also takes
+        // precedence over pipeline errors, which a missing preimage may have caused.
+        oracle.ensure_complete()?;
+        let (journal, l1_origin_number) = execution?;
+
+        let signature = Signing::sign(&self.signer_key, &journal.encode())?;
+
+        let aggregate_proposal = Proposal {
+            output_root: journal.output_root,
+            signature: Bytes::from(signature.to_vec()),
+            l1_origin_hash: journal.l1_origin_hash,
+            l1_origin_number,
+            l2_block_number: journal.ending_l2_block,
+            prev_output_root: journal.prev_output_root,
+            config_hash: journal.config_hash,
+            schedule_id: journal.schedule_id,
+        };
+
+        Ok(ProofResult::Tee {
+            aggregate_proposal,
+            intermediate_roots: journal.intermediate_roots,
+            tee_signer: self.signer_address(),
+        })
+    }
+
+    /// Run the proof-client pipeline and return the journal to sign with the L1 head number.
+    async fn execute(&self, oracle: ProofOracle) -> Result<(ProofJournal, u64)> {
         let boot_info =
             BootInfo::load(&oracle).await.map_err(|e| NitroError::ProofPipeline(e.to_string()))?;
         let config_hash = config_hash_for_chain(boot_info.chain_id)?;
@@ -181,35 +212,22 @@ impl Server {
             starting_l2_block,
             output_root,
             ending_l2_block,
-            intermediate_roots: intermediate_roots.clone(),
+            intermediate_roots,
             config_hash,
             tee_image_hash: self.tee_image_hash,
             schedule_id: boot_info.schedule_id,
         };
-        let signature = Signing::sign(&self.signer_key, &journal.encode())?;
-
-        let aggregate_proposal = Proposal {
-            output_root,
-            signature: Bytes::from(signature.to_vec()),
-            l1_origin_hash: boot_info.l1_head,
-            l1_origin_number: boot_info.l1_head_number,
-            l2_block_number: ending_l2_block,
-            prev_output_root: boot_info.agreed_l2_output_root,
-            config_hash,
-            schedule_id: boot_info.schedule_id,
-        };
-
-        Ok(ProofResult::Tee {
-            aggregate_proposal,
-            intermediate_roots,
-            tee_signer: self.signer_address(),
-        })
+        Ok((journal, boot_info.l1_head_number))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use alloy_primitives::b256;
+    use alloy_primitives::{U256, b256};
+    use base_proof::{
+        INTERMEDIATE_BLOCK_INTERVAL_KEY, L1_HEAD_KEY, L2_CHAIN_ID_KEY, L2_CLAIM_BLOCK_NUMBER_KEY,
+        L2_CLAIM_KEY, L2_OUTPUT_ROOT_KEY, L2_ROLLUP_CONFIG_KEY,
+    };
 
     use super::*;
 
@@ -241,6 +259,31 @@ mod tests {
         let pk1 = server.signer_public_key();
         let pk2 = server.signer_public_key();
         assert_eq!(pk1, pk2);
+    }
+
+    #[tokio::test]
+    async fn prove_fails_without_signing_when_witness_lacks_a_preimage() {
+        let chain_config = ChainConfig::MAINNET;
+        let agreed_output_root = B256::repeat_byte(0x22);
+        let local = |key: U256, value: Vec<u8>| (PreimageKey::new_local(key.to()), value);
+        // Boot inputs only: the first chain-data read, the agreed output root preimage, misses.
+        let preimages = vec![
+            local(L1_HEAD_KEY, B256::repeat_byte(0x11).to_vec()),
+            local(L2_OUTPUT_ROOT_KEY, agreed_output_root.to_vec()),
+            local(L2_CLAIM_KEY, B256::repeat_byte(0x33).to_vec()),
+            local(L2_CLAIM_BLOCK_NUMBER_KEY, 100u64.to_be_bytes().to_vec()),
+            local(L2_CHAIN_ID_KEY, chain_config.chain_id.to_be_bytes().to_vec()),
+            local(L2_ROLLUP_CONFIG_KEY, serde_json::to_vec(&chain_config.rollup_config()).unwrap()),
+            local(INTERMEDIATE_BLOCK_INTERVAL_KEY, 30u64.to_be_bytes().to_vec()),
+        ];
+
+        let result = Server::new_local().unwrap().prove(preimages).await;
+
+        assert!(matches!(
+            result,
+            Err(NitroError::MissingPreimage(key))
+                if key == PreimageKey::new_keccak256(*agreed_output_root)
+        ));
     }
 
     #[test]
