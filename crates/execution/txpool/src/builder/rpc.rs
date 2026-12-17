@@ -428,9 +428,10 @@ where
     }
 
     /// Revalidates a forwarded transaction's validity block bounds against the builder's own
-    /// next block target before pool admission. Pool admission rechecks the bound against the
-    /// latest drained canonical block under the admission lock, so a transaction expired by
-    /// maintenance is rejected before it can enter the pool or evict a pooled transaction.
+    /// next block target before pool admission. Pool admission also rechecks the bound against
+    /// the live canonical head and the latest drained canonical block under the admission lock,
+    /// so a transaction expired by either is rejected before it can enter the pool or evict a
+    /// pooled transaction.
     fn validate_validity_block_expiry(&self, pool_tx: &BasePooledTransaction) -> RpcResult<()> {
         if pool_tx.validity_conditions().is_empty() {
             return Ok(());

@@ -1355,7 +1355,10 @@ where
         store: PoolStore,
         origin: TransactionOrigin,
         transaction: T,
-    ) -> PoolResult<AddedTransactionOutcome> {
+    ) -> PoolResult<AddedTransactionOutcome>
+    where
+        Client: StateProviderFactory,
+    {
         let balance_epoch = match self.lane_store(store) {
             Some(lane_store) => lane_store.pool.read().balance_epoch(),
             None => {
@@ -1441,7 +1444,10 @@ where
         validated: TransactionValidationOutcome<T>,
         origin: TransactionOrigin,
         balance_epoch: u64,
-    ) -> PoolResult<AddedTransactionOutcome> {
+    ) -> PoolResult<AddedTransactionOutcome>
+    where
+        Client: StateProviderFactory,
+    {
         // Capture the block-expiry bound before `validated` is consumed by the
         // match below, mirroring the protocol admission path. A transaction
         // carrying block-number validity predicates must be recorded in the
@@ -1457,17 +1463,33 @@ where
             if admission_guard.contains(&hash) {
                 return Err(PoolError::new(hash, PoolErrorKind::AlreadyImported));
             }
-            if let Some(bound) = block_expiry_bound
-                && self.block_expiry.read().is_expired(bound)
-            {
-                return Err(PoolError::new(
-                    hash,
-                    PoolErrorKind::InvalidTransaction(InvalidPoolTransactionError::other(
-                        BaseTxPoolError::TxBaseValidation {
-                            reason: "validity transaction block expiry passed before admission",
-                        },
-                    )),
-                ));
+            if let Some(bound) = block_expiry_bound {
+                let canonical_head = self
+                    .validator()
+                    .validator()
+                    .client()
+                    .best_block_number()
+                    .map_err(|error| {
+                        warn!(error = %error, "failed to read canonical head for validity expiry");
+                        PoolError::new(
+                            hash,
+                            PoolErrorKind::InvalidTransaction(InvalidPoolTransactionError::other(
+                                BaseTxPoolError::TxBaseValidation {
+                                    reason: "canonical head unavailable to validate validity block expiry",
+                                },
+                            )),
+                        )
+                    })?;
+                if self.block_expiry.read().is_expired(bound, canonical_head) {
+                    return Err(PoolError::new(
+                        hash,
+                        PoolErrorKind::InvalidTransaction(InvalidPoolTransactionError::other(
+                            BaseTxPoolError::TxBaseValidation {
+                                reason: "validity transaction block expiry passed before admission",
+                            },
+                        )),
+                    ));
+                }
             }
             self.ensure_base_tx_fits_block_gas_limit(hash, &validated)?;
         }
@@ -1930,7 +1952,7 @@ where
 
 impl<Client, S, Evm, T, O> TransactionPool for BaseTransactionPool<Client, S, Evm, T, O>
 where
-    Client: 'static,
+    Client: StateProviderFactory + 'static,
     Evm: 'static,
     BaseTransactionValidator<Client, T, Evm>: TransactionValidator<Transaction = T>,
     T: BasePooledTx + reth_transaction_pool::EthPoolTransaction + 'static,
@@ -2633,7 +2655,7 @@ where
 
 impl<Client, S, Evm, T, O> ParkableTransactionPool for BaseTransactionPool<Client, S, Evm, T, O>
 where
-    Client: 'static,
+    Client: StateProviderFactory + 'static,
     Evm: 'static,
     BaseTransactionValidator<Client, T, Evm>: TransactionValidator<Transaction = T>,
     T: BasePooledTx + reth_transaction_pool::EthPoolTransaction + 'static,
@@ -3209,7 +3231,7 @@ mod tests {
         InMemorySize, SealedBlock, transaction::error::InvalidTransactionError,
     };
     use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
-    use reth_storage_api::AccountReader;
+    use reth_storage_api::{AccountReader, BlockNumReader};
     use reth_tasks::Runtime;
     use reth_transaction_pool::{
         BatchTxProcessor, BatchTxRequest, CanonicalStateUpdate, PoolConfig, PoolUpdateKind,
@@ -4210,6 +4232,50 @@ mod tests {
                 balance_epoch,
             )
             .expect_err("delayed expired validity insert must be rejected");
+
+        assert!(matches!(error.kind, PoolErrorKind::InvalidTransaction(_)), "{error:?}");
+        assert!(in_validity_pool(&pool, victim_hash), "live victim must stay pooled");
+        assert!(!in_validity_pool(&pool, attacker_hash), "expired attacker must not enter");
+        assert_eq!(pool.validity_pool_occupancy().0, 1);
+    }
+
+    /// A transaction validated before the canonical head reaches its deadline is rejected at
+    /// admission even when block-expiry maintenance has not drained that deadline yet.
+    #[tokio::test]
+    async fn delayed_validity_admission_rejects_bound_expired_at_live_canonical_head() {
+        let (pool, client) = one_validity_slot_pool();
+        let victim_signer = funded_signer(&client);
+        let attacker_signer = funded_signer(&client);
+        let victim = validity_1559(&victim_signer, 0, 1_000);
+        let victim_hash = *victim.hash();
+        add(&pool, victim).await;
+        let attacker = signed_1559_with_fees(&attacker_signer, 0, 2_000, 2_000)
+            .with_validity_predicates(vec![validity_bound(10)]);
+        let attacker_hash = *attacker.hash();
+        let balance_epoch = pool.validity.pool.read().balance_epoch();
+        let stale =
+            pool.validator().validate_transaction(TransactionOrigin::External, attacker).await;
+        assert!(stale.is_valid());
+
+        // The canonical head advances through block 10 before maintenance drains expiry.
+        client.add_header(
+            B256::repeat_byte(0xA),
+            alloy_consensus::Header {
+                number: 10,
+                timestamp: INTEGRATION_POOL_NOW_SECS,
+                ..Default::default()
+            },
+        );
+        assert_eq!(client.best_block_number().unwrap(), 10);
+
+        let error = pool
+            .add_validated_lane_transaction(
+                PoolStore::Validity,
+                stale,
+                TransactionOrigin::External,
+                balance_epoch,
+            )
+            .expect_err("admission must reject a bound passed by the canonical head");
 
         assert!(matches!(error.kind, PoolErrorKind::InvalidTransaction(_)), "{error:?}");
         assert!(in_validity_pool(&pool, victim_hash), "live victim must stay pooled");
@@ -6924,11 +6990,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn flashblock_index_conditions_expire_at_the_next_block_commit() {
+    async fn flashblock_predicates_reject_at_admission_and_block_deadlines_expire_on_commit() {
         let (pool, client) = build_integration_pool();
         let signer = signer();
         fund(&client, signer.address());
-        let sidecar = self_paid_eoa_base_tx(&signer, U256::from(1), 0, 0, 1_000)
+        let flashblock = self_paid_eoa_base_tx(&signer, U256::from(1), 0, 0, 1_000)
             .with_validity_predicates(vec![
                 ValidityPredicate::BlockNumber {
                     op: ValidityOperator::LessThanOrEqual,
@@ -6939,6 +7005,19 @@ mod tests {
                     value: U256::from(1),
                 },
             ]);
+        let flashblock_hash = *flashblock.hash();
+        let error = pool
+            .add_transaction(TransactionOrigin::Local, flashblock)
+            .await
+            .expect_err("flashblock-index predicate is expired at admission");
+        assert!(matches!(error.kind, PoolErrorKind::InvalidTransaction(_)), "{error:?}");
+        assert!(!pool.guard.read().contains(&flashblock_hash));
+
+        let sidecar = self_paid_eoa_base_tx(&signer, U256::from(1), 0, 0, 1_000)
+            .with_validity_predicates(vec![ValidityPredicate::BlockNumber {
+                op: ValidityOperator::LessThanOrEqual,
+                value: U256::from(100),
+            }]);
         let sidecar_hash = *sidecar.hash();
         pool.add_transaction(TransactionOrigin::Local, sidecar).await.unwrap();
         let block_only = signed_1559(&signer, 0).with_validity_predicates(vec![
@@ -6950,14 +7029,14 @@ mod tests {
         let block_only_hash = *block_only.hash();
         pool.add_transaction(TransactionOrigin::Local, block_only).await.unwrap();
 
-        // A flashblock-index predicate that bypasses ingress never holds, so the next commit
-        // evicts it while a plain block deadline stays live.
+        // The plain block deadline stays live until its block commits.
         pool.expire_by_block(0);
-        assert!(pool.get(&sidecar_hash).is_none());
-        assert!(!pool.guard.read().contains(&sidecar_hash));
+        assert!(pool.get(&sidecar_hash).is_some());
         assert!(pool.get(&block_only_hash).is_some());
 
         pool.expire_by_block(100);
+        assert!(pool.get(&sidecar_hash).is_none());
+        assert!(!pool.guard.read().contains(&sidecar_hash));
         assert!(pool.get(&block_only_hash).is_none());
 
         // The freed channel slot admits the continuation.

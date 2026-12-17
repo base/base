@@ -61,10 +61,17 @@ impl BlockExpiryIndex {
         expired
     }
 
-    /// Returns whether `last_valid_block` has been reached by drained canonical progress.
+    /// Returns whether `last_valid_block` has been reached by canonical progress.
+    ///
+    /// Progress is the greater of the drained watermark and `canonical_head`, so an
+    /// expired deadline is rejected even before maintenance drains it.
     #[must_use]
-    pub const fn is_expired(&self, last_valid_block: u64) -> bool {
-        matches!(self.expired_through, Some(committed) if last_valid_block <= committed)
+    pub const fn is_expired(&self, last_valid_block: u64, canonical_head: u64) -> bool {
+        let progress = match self.expired_through {
+            Some(drained) if drained > canonical_head => drained,
+            _ => canonical_head,
+        };
+        last_valid_block <= progress
     }
 
     /// Returns the number of tracked transactions.
