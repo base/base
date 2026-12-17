@@ -8,34 +8,25 @@
 //!    with a ZK proof to refute the fraudulent challenge.
 //! 3. **Wrong ZK proposal** — `nullify()` with a ZK proof.
 
-use std::sync::Arc;
+use std::time::Instant;
 
 use alloy_primitives::{Address, B256, Bytes};
 use base_proof_contracts::{encode_challenge_calldata, encode_nullify_calldata};
 use base_tx_manager::{TxCandidate, TxManager};
-use tokio::{sync::Mutex, time::Instant};
-use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
 
 use crate::{ChallengeSubmitError, ChallengerMetrics, DisputeIntent};
 
-/// Submits dispute, bond, and anchor transactions to L1.
-///
-/// Clones share a FIFO async send mutex so [`TxManager::send`] remains
-/// single-flight across concurrent `Driver`, `AnchorUpdater`, and `BondManager`
-/// loops sharing one EOA. Keeping sends single-flight runs gas estimation before
-/// nonce allocation and avoids both concurrent `SendTimeout` nonce-reset
-/// collisions and pre-publish nonce-gap deadlocks.
-#[derive(Debug, Clone)]
+/// Submits dispute transactions (nullify or challenge) to game contracts on L1.
+#[derive(Debug)]
 pub struct ChallengeSubmitter<T> {
     tx_manager: T,
-    send_lock: Arc<Mutex<()>>,
 }
 
 impl<T: TxManager> ChallengeSubmitter<T> {
     /// Creates a new [`ChallengeSubmitter`] backed by the given transaction manager.
-    pub fn new(tx_manager: T) -> Self {
-        Self { tx_manager, send_lock: Arc::new(Mutex::new(())) }
+    pub const fn new(tx_manager: T) -> Self {
+        Self { tx_manager }
     }
 
     /// Returns the address that will submit transactions on-chain.
@@ -99,14 +90,13 @@ impl<T: TxManager> ChallengeSubmitter<T> {
             "sending tx candidate",
         );
 
-        let start = Instant::now();
-        let _send_guard = self.send_lock.lock().await;
         match intent {
             DisputeIntent::Nullify => ChallengerMetrics::nullify_tx_submitted_total().increment(1),
             DisputeIntent::Challenge => {
                 ChallengerMetrics::challenge_tx_submitted_total().increment(1)
             }
         }
+        let start = Instant::now();
         let result = self.tx_manager.send(candidate).await;
         let latency = start.elapsed();
 
@@ -137,40 +127,15 @@ impl<T: TxManager> ChallengeSubmitter<T> {
 
         Ok(tx_hash)
     }
-    /// Sends a bond or anchor maintenance transaction, returning `Ok(None)` if
-    /// `cancel` fires before the submitter send lock is acquired.
-    ///
-    /// `before_send` runs once the send lock is held and immediately before
-    /// [`TxManager::send`] starts, allowing callers to log and record their own
-    /// submission metrics without recording cancelled sends.
-    ///
-    /// Once the lock is acquired, [`TxManager::send`] runs to completion (or
-    /// until the shared [`TxManager`] is closed on shutdown) rather than being
-    /// dropped mid-flight, preventing orphaned or unbumped nonces from stranding
-    /// subsequent sends on the shared sender account.
+    /// Sends a bond or anchor maintenance transaction.
     pub async fn send_bond_tx(
         &self,
         game_address: Address,
         to: Address,
         calldata: Bytes,
-        cancel: &CancellationToken,
-        before_send: impl FnOnce(),
-    ) -> Result<Option<B256>, ChallengeSubmitError> {
-        if cancel.is_cancelled() {
-            return Ok(None);
-        }
-        let _send_guard = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Ok(None),
-            guard = self.send_lock.lock() => guard,
-        };
-        if cancel.is_cancelled() {
-            return Ok(None);
-        }
-
+    ) -> Result<B256, ChallengeSubmitError> {
         let candidate = TxCandidate { tx_data: calldata, to: Some(to), ..Default::default() };
 
-        before_send();
         info!(
             game = %game_address,
             to = %to,
@@ -188,7 +153,7 @@ impl<T: TxManager> ChallengeSubmitter<T> {
             return Err(ChallengeSubmitError::TxReverted { tx_hash });
         }
 
-        Ok(Some(tx_hash))
+        Ok(tx_hash)
     }
 }
 
@@ -210,7 +175,6 @@ mod tests {
     use base_tx_manager::{TxManagerError, test_utils::MockTxManager};
 
     use super::*;
-    use crate::test_utils::{GatedTxManager, poll_until_parked};
 
     #[tokio::test]
     async fn submit_dispute_success_returns_tx_hash() {
@@ -300,167 +264,6 @@ mod tests {
         assert!(
             matches!(err, ChallengeSubmitError::KnownRevert(KnownRevert::L1OriginTooOld)),
             "expected L1OriginTooOld, got {err:?}",
-        );
-    }
-
-    #[tokio::test]
-    async fn send_bond_tx_returns_none_when_cancelled_before_or_during_lock_wait() {
-        let bond_game = Address::repeat_byte(0x01);
-        let dispute_game = Address::repeat_byte(0x02);
-        let tx_hash = B256::repeat_byte(0xAA);
-        let started = Arc::new(tokio::sync::Notify::new());
-        let release = Arc::new(tokio::sync::Notify::new());
-        let mut tx_manager =
-            GatedTxManager::new(Some(dispute_game), Arc::clone(&started), Arc::clone(&release));
-        tx_manager.tx_hash = tx_hash;
-        let submitter = ChallengeSubmitter::new(tx_manager.clone());
-
-        let already_cancelled = CancellationToken::new();
-        already_cancelled.cancel();
-        let mut before_send_called = false;
-        let immediate = submitter
-            .send_bond_tx(
-                bond_game,
-                bond_game,
-                Bytes::from_static(&[0x01]),
-                &already_cancelled,
-                || before_send_called = true,
-            )
-            .await
-            .unwrap();
-        assert_eq!(immediate, None);
-        assert!(!before_send_called);
-
-        let dispute_submitter = submitter.clone();
-        let dispute_handle = tokio::spawn(async move {
-            dispute_submitter
-                .submit_dispute(
-                    dispute_game,
-                    Bytes::from_static(&[0x02]),
-                    0,
-                    B256::ZERO,
-                    DisputeIntent::Challenge,
-                )
-                .await
-        });
-        started.notified().await;
-
-        let cancel = CancellationToken::new();
-        let mut before_send_called = false;
-        {
-            let mut fut = std::pin::pin!(submitter.send_bond_tx(
-                bond_game,
-                bond_game,
-                Bytes::from_static(&[0x01]),
-                &cancel,
-                || before_send_called = true,
-            ));
-            poll_until_parked(fut.as_mut());
-            cancel.cancel();
-            assert_eq!(fut.await.unwrap(), None);
-        }
-        assert!(!before_send_called);
-
-        release.notify_one();
-        assert_eq!(dispute_handle.await.unwrap().unwrap(), tx_hash);
-        assert_eq!(
-            tx_manager.recorded_calls().into_iter().map(|c| c.to).collect::<Vec<_>>(),
-            vec![Some(dispute_game)],
-        );
-
-        let mut before_send_called = false;
-        let sent = submitter
-            .send_bond_tx(
-                bond_game,
-                bond_game,
-                Bytes::from_static(&[0x01]),
-                &CancellationToken::new(),
-                || before_send_called = true,
-            )
-            .await
-            .unwrap();
-        assert_eq!(sent, Some(tx_hash));
-        assert!(before_send_called);
-        assert_eq!(tx_manager.recorded_calls().len(), 2);
-    }
-
-    #[cfg(feature = "metrics")]
-    #[test]
-    fn dispute_latency_metric_includes_send_lock_wait() {
-        use std::time::Duration;
-
-        use metrics_util::{
-            MetricKind,
-            debugging::{DebugValue, DebuggingRecorder},
-        };
-
-        let bond_game = Address::repeat_byte(0x01);
-        let dispute_game = Address::repeat_byte(0x02);
-        let bond_started = Arc::new(tokio::sync::Notify::new());
-        let bond_release = Arc::new(tokio::sync::Notify::new());
-        let mut tx_manager = GatedTxManager::new(
-            Some(bond_game),
-            Arc::clone(&bond_started),
-            Arc::clone(&bond_release),
-        );
-        tx_manager.tx_hash = B256::repeat_byte(0xAA);
-        let submitter = ChallengeSubmitter::new(tx_manager);
-        let recorder = DebuggingRecorder::new();
-        let snapshotter = recorder.snapshotter();
-        let hold_duration = Duration::from_secs(5);
-
-        metrics::with_local_recorder(&recorder, || {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .start_paused(true)
-                .build()
-                .expect("test runtime must build")
-                .block_on(async {
-                    let bond_submitter = submitter.clone();
-                    let bond_handle = tokio::spawn(async move {
-                        bond_submitter
-                            .send_bond_tx(
-                                bond_game,
-                                bond_game,
-                                Bytes::from_static(&[0x01]),
-                                &CancellationToken::new(),
-                                || {},
-                            )
-                            .await
-                    });
-                    bond_started.notified().await;
-
-                    let mut dispute_fut = std::pin::pin!(submitter.submit_dispute(
-                        dispute_game,
-                        Bytes::from_static(&[0x02]),
-                        0,
-                        B256::ZERO,
-                        DisputeIntent::Challenge,
-                    ));
-                    poll_until_parked(dispute_fut.as_mut());
-
-                    tokio::time::advance(hold_duration).await;
-                    bond_release.notify_one();
-                    bond_handle.await.unwrap().unwrap();
-                    dispute_fut.await.unwrap();
-                });
-        });
-
-        let snapshot = snapshotter.snapshot().into_vec();
-        let recorded = snapshot.iter().find_map(|(key, _, _, value)| {
-            (key.kind() == MetricKind::Histogram
-                && key.key().name() == "base_challenger.challenge_tx_latency_seconds")
-                .then_some(value)
-        });
-        let Some(DebugValue::Histogram(samples)) = recorded else {
-            panic!("expected challenge_tx_latency_seconds histogram sample");
-        };
-        assert_eq!(samples.len(), 1);
-        assert!(
-            samples[0].into_inner() >= hold_duration.as_secs_f64(),
-            "latency sample {:?} should include send_lock wait of {:?}",
-            samples[0],
-            hold_duration,
         );
     }
 }

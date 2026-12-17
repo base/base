@@ -8,21 +8,20 @@ use std::{
 };
 
 use alloy_eips::BlockNumberOrTag;
-use alloy_primitives::{Address, B256, Bytes, U256};
-use async_trait::async_trait;
+use alloy_primitives::{Address, B256, Bytes};
 use base_challenger::{
-    BondManager, BondManagerConfig, ChallengeSubmitter, ChallengerProofAdapter,
+    AnchorUpdater, BondManager, BondManagerConfig, ChallengeSubmitter, ChallengerProofAdapter,
     DisputeProofManager, Driver, DriverComponents, GameScanner, OutputValidator,
     test_utils::{
-        DEFAULT_L1_HEAD, DEFAULT_TEE_PROVER, GatedTxManager, MockAggregateVerifier,
-        MockDisputeGameFactory, MockGameState, MockL1, MockL2Provider, MockZkProofProvider,
-        MockZkProofState, addr, build_test_header_and_account, factory_game, mock_anchor_registry,
-        poll_until_parked,
+        DEFAULT_L1_HEAD, DEFAULT_TEE_PROVER, MockAggregateVerifier, MockDisputeGameFactory,
+        MockGameState, MockL1, MockL2Provider, MockZkProofProvider, MockZkProofState,
+        TEST_DISCOVERY_INTERVAL, addr, build_test_header_and_account, factory_game,
+        mock_anchor_registry, mock_state,
     },
 };
 use base_proof_contracts::{
-    AggregateVerifierClient, ContractError, DisputeGameFactoryClient, DisputeKind, GameAtIndex,
-    GameStatus, decode_dispute_calldata, invalid_proof_selector,
+    AggregateVerifierClient, DisputeGameFactoryClient, DisputeKind, GameStatus,
+    decode_dispute_calldata, invalid_proof_selector,
 };
 use base_proof_primitives::Proposal;
 use base_proof_rpc::L1Provider;
@@ -122,6 +121,14 @@ fn test_driver_with_timeout(
         submitter,
         l1_provider,
         verifier_client: verifier as Arc<dyn AggregateVerifierClient>,
+        bond_manager: None,
+        anchor_updater: AnchorUpdater::new(
+            factory,
+            anchor_registry,
+            l2_provider as Arc<dyn base_proof_rpc::L2Provider>,
+            Address::repeat_byte(0xAA),
+            1,
+        ),
         poll_interval: Duration::from_millis(10),
         max_proof_duration,
         tee_submit_retry_limit: 3,
@@ -1168,188 +1175,67 @@ async fn test_step_zk_invalid_proof_ignores_game_without_reproving_or_resubmitti
 }
 
 #[tokio::test]
-async fn test_driver_scans_and_disputes_while_bond_claiming_is_blocked() {
-    let claim_addr = Address::repeat_byte(0xEE);
-    let bond_game = addr(0);
-    let invalid_game = addr(1);
-
-    let (l2, _, root_15, _root_20) = base_game_mocks();
-
-    let bond_state = MockGameState {
-        status: GameStatus::DefenderWins,
-        bond_recipient: claim_addr,
-        resolved_at: 2_000_000_000,
-        bond_unlocked: false,
-        ..game_state(10)
-    };
-    let invalid_state = MockGameState {
-        tee_prover: DEFAULT_TEE_PROVER,
-        intermediate_output_roots: vec![root_15, BOGUS_ROOT],
-        ..game_state(20)
-    };
-
-    let factory: Arc<dyn DisputeGameFactoryClient> =
-        Arc::new(MockDisputeGameFactory::new(vec![factory_game(0, 0), factory_game(1, 0)]));
-    let verifier = Arc::new(MockAggregateVerifier::new(HashMap::from([
-        (bond_game, bond_state),
-        (invalid_game, invalid_state),
-    ])));
-    let anchor_registry = mock_anchor_registry(Address::ZERO);
-
-    let bond_started = Arc::new(tokio::sync::Notify::new());
-    let bond_release = Arc::new(tokio::sync::Notify::new());
-    let mut tx_manager =
-        GatedTxManager::new(Some(bond_game), Arc::clone(&bond_started), Arc::clone(&bond_release));
-    tx_manager.tx_hash = DEFAULT_TX_HASH;
-    let submitter = ChallengeSubmitter::new(tx_manager.clone());
-    let cancel = CancellationToken::new();
-
-    let bond_manager = BondManager::new(
+async fn test_step_skips_bond_claiming_while_proof_is_pending_and_caps_one_tx_per_step() {
+    let claim_addr = Address::repeat_byte(0xAA);
+    let (l2, factory, verifier) = invalid_game_mocks();
+    let mut resolvable = mock_state(GameStatus::InProgress, claim_addr, 100);
+    resolvable.bond_recipient = Address::repeat_byte(0xDD);
+    resolvable.game_over = true;
+    verifier.update_game(addr(1), resolvable.clone());
+    verifier.update_game(addr(2), resolvable);
+    let bond_factory =
+        Arc::new(MockDisputeGameFactory::new(vec![factory_game(1, 0), factory_game(2, 0)]));
+    let zk = default_zk_prover();
+    let tx = MockTxManager::with_responses(vec![
+        Ok(MockTxManager::receipt_with_status(true, DEFAULT_TX_HASH)),
+        Ok(MockTxManager::receipt_with_status(true, B256::repeat_byte(0x01))),
+        Ok(MockTxManager::receipt_with_status(true, B256::repeat_byte(0x02))),
+    ]);
+    let mut driver = test_driver(
+        Arc::<MockDisputeGameFactory>::clone(&factory),
+        Arc::clone(&verifier),
+        Arc::clone(&l2),
+        Arc::<MockZkProofProvider>::clone(&zk),
+        tx.clone(),
+    );
+    driver.bond_manager = Some(BondManager::new(
         BondManagerConfig {
             claim_addresses: vec![claim_addr],
             l1_rpc_url: "http://localhost:8545".parse().unwrap(),
             lookback: 1000,
-            discovery_interval: Duration::from_secs(300),
-            retry_interval: Duration::from_secs(12),
+            discovery_interval: TEST_DISCOVERY_INTERVAL,
             metrics_enabled: false,
         },
-        Arc::clone(&factory),
-        Arc::clone(&l2) as Arc<dyn base_proof_rpc::L2Provider>,
+        bond_factory,
+        l2 as Arc<dyn base_proof_rpc::L2Provider>,
         TokioRuntime::new(),
-    );
-
-    let bond_handle = tokio::spawn(bond_manager.run(
-        Arc::clone(&verifier) as Arc<dyn AggregateVerifierClient>,
-        submitter.clone(),
-        cancel.child_token(),
     ));
 
-    // Wait until the bond loop is actively blocked inside its in-flight claimCredit transaction.
-    bond_started.notified().await;
-
-    let zk = succeeded_zk_prover();
-    let mut driver = Driver::new(DriverComponents {
-        scanner: GameScanner::new(
-            Arc::clone(&factory),
-            Arc::clone(&verifier) as Arc<dyn AggregateVerifierClient>,
-            Arc::clone(&anchor_registry),
-        ),
-        validator: OutputValidator::new(Arc::clone(&l2)),
-        proof_requester: Arc::clone(&zk),
-        submitter: submitter.clone(),
-        l1_provider: Arc::new(MockL1::failure("unused")),
-        verifier_client: Arc::clone(&verifier) as Arc<dyn AggregateVerifierClient>,
-        poll_interval: Duration::from_millis(10),
-        max_proof_duration: Duration::from_secs(4 * 60 * 60),
-        tee_submit_retry_limit: 3,
-        cancel: cancel.child_token(),
-    });
-
-    // While the bond transaction remains blocked, the driver still scans, validates, and queues
-    // proofs without waiting on BondManager.
+    // Step 1 discovers invalid game addr(0) and initiates a ZK proof; bond claiming must yield.
     driver.step().await.unwrap();
     assert_eq!(driver.proof_manager.pending_proofs_len(), 1);
+    assert!(tx.recorded_calls().is_empty());
 
-    // Submitting the dispute must contend on ChallengeSubmitter's send_lock behind the single
-    // in-flight bond tx rather than overlapping inside TxManager::send().
-    let mut step2 = std::pin::pin!(driver.step());
-    poll_until_parked(step2.as_mut());
-    assert_eq!(
-        zk.state.lock().unwrap().get_proof_log.len(),
-        1,
-        "driver must have polled the completed proof and parked inside submit_dispute on send_lock",
-    );
-    assert_eq!(tx_manager.in_flight(), 1);
-    assert_eq!(tx_manager.max_in_flight(), 1);
-    assert_eq!(
-        tx_manager.recorded_calls().len(),
-        1,
-        "dispute must stay queued behind the in-flight bond tx before release",
-    );
-
-    bond_release.notify_one();
-    step2.await.unwrap();
-
-    assert_eq!(
-        tx_manager.max_in_flight(),
-        1,
-        "ChallengeSubmitter must keep TxManager::send() single-flight across Driver and BondManager",
-    );
-
-    let dispute_targets: Vec<(Address, DisputeKind)> = tx_manager
-        .recorded_calls()
-        .into_iter()
-        .filter_map(|c| {
-            let to = c.to?;
-            let decoded = decode_dispute_calldata(&c.tx_data)?;
-            Some((to, decoded.kind))
-        })
-        .collect();
-    assert_eq!(dispute_targets, vec![(invalid_game, DisputeKind::Challenge)]);
-
-    cancel.cancel();
-    bond_handle.await.unwrap();
-}
-
-/// Wraps [`MockDisputeGameFactory`] so `game_count()` fails while keyed game lookups still work.
-#[derive(Debug)]
-struct GameCountFailingFactory(MockDisputeGameFactory);
-
-#[async_trait]
-impl DisputeGameFactoryClient for GameCountFailingFactory {
-    async fn game_count(&self) -> Result<u64, ContractError> {
-        Err(ContractError::Validation("simulated game_count RPC failure".to_string()))
-    }
-
-    async fn game_at_index(&self, index: u64) -> Result<GameAtIndex, ContractError> {
-        self.0.game_at_index(index).await
-    }
-
-    async fn init_bonds(&self, game_type: u32) -> Result<U256, ContractError> {
-        self.0.init_bonds(game_type).await
-    }
-
-    async fn game_impls(&self, game_type: u32) -> Result<Address, ContractError> {
-        self.0.game_impls(game_type).await
-    }
-
-    async fn games(
-        &self,
-        game_type: u32,
-        root_claim: B256,
-        extra_data: Bytes,
-    ) -> Result<Address, ContractError> {
-        self.0.games(game_type, root_claim, extra_data).await
-    }
-}
-
-#[tokio::test]
-async fn test_step_skips_scan_when_cancelled() {
-    let (l2, _, _, _) = base_game_mocks();
-    let factory: Arc<dyn DisputeGameFactoryClient> =
-        Arc::new(GameCountFailingFactory(MockDisputeGameFactory::new(vec![])));
-    let verifier = Arc::new(MockAggregateVerifier::new(HashMap::new()));
-    let anchor_registry = mock_anchor_registry(Address::ZERO);
-    let cancel = CancellationToken::new();
-    cancel.cancel();
-
-    // `GameCountFailingFactory` ensures `step()` fails if it still calls `scanner.scan()`.
-    let mut driver = Driver::new(DriverComponents {
-        scanner: GameScanner::new(
-            factory,
-            Arc::clone(&verifier) as Arc<dyn AggregateVerifierClient>,
-            anchor_registry,
-        ),
-        validator: OutputValidator::new(l2),
-        proof_requester: succeeded_zk_prover(),
-        submitter: ChallengeSubmitter::new(MockTxManager::with_responses(vec![])),
-        l1_provider: Arc::new(MockL1::failure("unused")),
-        verifier_client: verifier as Arc<dyn AggregateVerifierClient>,
-        poll_interval: Duration::from_millis(10),
-        max_proof_duration: Duration::from_secs(4 * 60 * 60),
-        tee_submit_retry_limit: 3,
-        cancel,
-    });
-
+    // Step 2 still has the pending proof; bond claiming stays skipped.
     driver.step().await.unwrap();
+    assert_eq!(driver.proof_manager.pending_proofs_len(), 1);
+    assert!(tx.recorded_calls().is_empty());
+
+    // Complete the dispute proof and clear the invalid game from the factory.
+    complete_zk_proof(&zk);
+    factory.games.lock().unwrap().clear();
+
+    // Step 3 submits the dispute (dropping pending proofs to 0) and advances at most one bond tx.
+    driver.step().await.unwrap();
+    assert_eq!(driver.proof_manager.pending_proofs_len(), 0);
+    let calls = tx.recorded_calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].to, Some(addr(0)));
+    assert_eq!(calls[1].to, Some(addr(1)));
+
+    // Step 4 drains the second queued bond tx.
+    driver.step().await.unwrap();
+    let calls = tx.recorded_calls();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[2].to, Some(addr(2)));
 }

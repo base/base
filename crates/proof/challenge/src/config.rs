@@ -154,13 +154,7 @@ mod tests {
         assert_eq!(config.game_type, 1);
         assert_eq!(config.metrics.port, 0);
         assert!(matches!(config.signing, SignerConfig::Local { .. }));
-        assert_eq!(
-            config.tx_manager,
-            TxManagerConfig {
-                tx_send_timeout: Duration::from_secs(600),
-                ..TxManagerConfig::default()
-            }
-        );
+        assert_eq!(config.tx_manager, TxManagerConfig::default());
     }
 
     #[test]

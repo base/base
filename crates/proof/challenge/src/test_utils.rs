@@ -2,13 +2,7 @@
 
 use std::{
     collections::HashMap,
-    future::Future,
-    pin::Pin,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    },
-    task::{Context, Wake, Waker},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -31,9 +25,6 @@ use base_prover_service_protocol::{
     DeleteProofRequest, GetProofRequest, GetProofResponse, ProofResult as ApiProofResult,
     ProofStatus, ProveBlockRangeRequest, ProveBlockRangeResponse, SnarkPlonkProofResult,
     ZkProofResult, ZkVm,
-};
-use base_tx_manager::{
-    SendHandle, SendResponse, TxCandidate, TxManager, TxManagerError, test_utils::MockTxManager,
 };
 
 /// Discovery interval used in tests (5 minutes).
@@ -246,10 +237,6 @@ pub struct MockAggregateVerifier {
     pub delayed_weth_reads: Mutex<Vec<Address>>,
     /// Addresses passed to the interval reads, used by tests that assert read counts.
     pub intermediate_block_interval_reads: Mutex<Vec<Address>>,
-    /// Addresses passed to `game_over`, used by tests that assert bond discovery progress.
-    pub game_over_reads: Mutex<Vec<Address>>,
-    /// Addresses passed to `bond_claimed`, used by tests that assert bond discovery progress.
-    pub bond_claimed_reads: Mutex<Vec<Address>>,
     /// `(block_interval, intermediate_block_interval)` returned for starting blocks
     /// below `fast_activation_block`.
     pub intervals: (u64, u64),
@@ -269,8 +256,6 @@ impl MockAggregateVerifier {
             status_reads: Mutex::new(Vec::new()),
             delayed_weth_reads: Mutex::new(Vec::new()),
             intermediate_block_interval_reads: Mutex::new(Vec::new()),
-            game_over_reads: Mutex::new(Vec::new()),
-            bond_claimed_reads: Mutex::new(Vec::new()),
             intervals: (10, 5),
             fast_activation_block: u64::MAX,
             fast_intervals: (10, 5),
@@ -428,7 +413,6 @@ impl AggregateVerifierClient for MockAggregateVerifier {
     }
 
     async fn game_over(&self, game_address: Address) -> Result<bool, ContractError> {
-        self.game_over_reads.lock().unwrap().push(game_address);
         self.get(game_address, |s| s.game_over)
     }
 
@@ -445,7 +429,6 @@ impl AggregateVerifierClient for MockAggregateVerifier {
     }
 
     async fn bond_claimed(&self, game_address: Address) -> Result<bool, ContractError> {
-        self.bond_claimed_reads.lock().unwrap().push(game_address);
         self.get(game_address, |s| s.bond_claimed)
     }
 
@@ -665,8 +648,6 @@ pub struct MockZkProofState {
     pub error_message: Option<String>,
     /// Every [`ProveBlockRangeRequest`] received by `prove_block_range`, in call order.
     pub prove_block_range_log: Vec<ProveBlockRangeRequest>,
-    /// Every session ID passed to `get_proof`, in call order.
-    pub get_proof_log: Vec<String>,
 }
 
 impl Default for MockZkProofState {
@@ -678,7 +659,6 @@ impl Default for MockZkProofState {
             omit_result_on_success: false,
             error_message: None,
             prove_block_range_log: Vec::new(),
-            get_proof_log: Vec::new(),
         }
     }
 }
@@ -696,13 +676,9 @@ impl ProofRequesterProvider for MockZkProofProvider {
 
     async fn get_proof(
         &self,
-        request: GetProofRequest,
+        _request: GetProofRequest,
     ) -> Result<GetProofResponse, ProverServiceClientError> {
-        let state = {
-            let mut guard = self.state.lock().unwrap();
-            guard.get_proof_log.push(request.session_id);
-            guard.clone()
-        };
+        let state = self.state.lock().unwrap().clone();
         let result = if state.proof_status == ProofStatus::Succeeded {
             if state.omit_result_on_success {
                 None
@@ -809,153 +785,6 @@ impl L1Provider for MockL1 {
     async fn get_balance(&self, _: Address) -> RpcResult<U256> {
         unimplemented!("tests only use header_by_hash")
     }
-}
-
-/// Mock [`TxManager`] that pauses matching [`TxManager::send`] calls behind a
-/// [`tokio::sync::Notify`] gate and tracks peak concurrency and mid-send drops.
-#[derive(Debug, Clone)]
-pub struct GatedTxManager {
-    /// When `Some`, only transactions targeting this address block on `release`.
-    /// When `None`, every transaction blocks on `release`.
-    pub block_target: Option<Address>,
-    /// Notified as soon as a matching [`TxManager::send`] enters the gate.
-    pub started: Arc<tokio::sync::Notify>,
-    /// Notified by the test to release a blocked [`TxManager::send`].
-    pub release: Arc<tokio::sync::Notify>,
-    /// Recorded transaction candidates submitted through [`TxManager::send`].
-    pub calls: Arc<Mutex<Vec<TxCandidate>>>,
-    /// Number of [`TxManager::send`] calls currently executing.
-    pub in_flight: Arc<AtomicUsize>,
-    /// Peak number of concurrent [`TxManager::send`] calls observed.
-    pub max_in_flight: Arc<AtomicUsize>,
-    /// Set to `true` if a gated [`TxManager::send`] future is dropped before `release` fires.
-    pub dropped_mid_send: Arc<AtomicBool>,
-    /// When `true`, [`TxManager::send`] returns [`TxManagerError::ChannelClosed`].
-    pub response_is_closed: bool,
-    /// Transaction hash returned on successful receipts.
-    pub tx_hash: B256,
-}
-
-impl GatedTxManager {
-    /// Creates a gated mock transaction manager with default receipt hash [`B256::ZERO`].
-    pub fn new(
-        block_target: Option<Address>,
-        started: Arc<tokio::sync::Notify>,
-        release: Arc<tokio::sync::Notify>,
-    ) -> Self {
-        Self {
-            block_target,
-            started,
-            release,
-            calls: Arc::new(Mutex::new(Vec::new())),
-            in_flight: Arc::new(AtomicUsize::new(0)),
-            max_in_flight: Arc::new(AtomicUsize::new(0)),
-            dropped_mid_send: Arc::new(AtomicBool::new(false)),
-            response_is_closed: false,
-            tx_hash: B256::ZERO,
-        }
-    }
-
-    /// Returns a snapshot of recorded transaction candidates.
-    pub fn recorded_calls(&self) -> Vec<TxCandidate> {
-        self.calls.lock().unwrap().clone()
-    }
-
-    /// Returns the number of currently executing [`TxManager::send`] calls.
-    pub fn in_flight(&self) -> usize {
-        self.in_flight.load(Ordering::SeqCst)
-    }
-
-    /// Returns the peak number of concurrent [`TxManager::send`] calls observed.
-    pub fn max_in_flight(&self) -> usize {
-        self.max_in_flight.load(Ordering::SeqCst)
-    }
-
-    /// Returns whether any gated [`TxManager::send`] future was dropped before completion.
-    pub fn dropped_mid_send(&self) -> bool {
-        self.dropped_mid_send.load(Ordering::SeqCst)
-    }
-}
-
-impl TxManager for GatedTxManager {
-    async fn send(&self, candidate: TxCandidate) -> SendResponse {
-        struct DropGuard {
-            completed: bool,
-            dropped: Arc<AtomicBool>,
-            in_flight: Arc<AtomicUsize>,
-        }
-        impl Drop for DropGuard {
-            fn drop(&mut self) {
-                self.in_flight.fetch_sub(1, Ordering::SeqCst);
-                if !self.completed {
-                    self.dropped.store(true, Ordering::SeqCst);
-                }
-            }
-        }
-
-        let active = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-        self.max_in_flight.fetch_max(active, Ordering::SeqCst);
-        let mut guard = DropGuard {
-            completed: false,
-            dropped: Arc::clone(&self.dropped_mid_send),
-            in_flight: Arc::clone(&self.in_flight),
-        };
-
-        let target = candidate.to;
-        self.calls.lock().unwrap().push(candidate);
-        if self.block_target.is_none() || target == self.block_target {
-            self.started.notify_one();
-            self.release.notified().await;
-        }
-        guard.completed = true;
-
-        if self.response_is_closed {
-            Err(TxManagerError::ChannelClosed)
-        } else {
-            Ok(MockTxManager::receipt_with_status(true, self.tx_hash))
-        }
-    }
-
-    async fn send_async(&self, _candidate: TxCandidate) -> SendHandle {
-        unimplemented!("not needed for these tests")
-    }
-
-    fn sender_address(&self) -> Address {
-        Address::ZERO
-    }
-}
-
-/// Polls `fut` until it parks on an external waiter (returning `Poll::Pending` without
-/// self-waking), panicking if it resolves or keeps self-waking indefinitely.
-pub fn poll_until_parked<F: Future>(mut fut: Pin<&mut F>) {
-    struct FlagWaker(AtomicBool);
-
-    impl Wake for FlagWaker {
-        fn wake(self: Arc<Self>) {
-            self.0.store(true, Ordering::SeqCst);
-        }
-
-        fn wake_by_ref(self: &Arc<Self>) {
-            self.0.store(true, Ordering::SeqCst);
-        }
-    }
-
-    let flag = Arc::new(FlagWaker(AtomicBool::new(false)));
-    let waker = Waker::from(Arc::clone(&flag));
-    let mut cx = Context::from_waker(&waker);
-
-    for _ in 0..1024 {
-        flag.0.store(false, Ordering::SeqCst);
-        assert!(
-            fut.as_mut().poll(&mut cx).is_pending(),
-            "future resolved instead of parking on external waiter",
-        );
-        if !flag.0.load(Ordering::SeqCst) {
-            return;
-        }
-    }
-
-    panic!("future kept self-waking without parking on external waiter");
 }
 
 /// Builds a consensus header and account proof response pair with a valid
