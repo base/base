@@ -42,9 +42,9 @@ use crate::{
     ParkableBestTransactions, ParkableTransactionPool, ParkedBestTransactions, PoolStore,
     StateDiffInvalidation, UnixMillis, ValidityPoolLimits, ValidityPoolMetrics,
     best::{BridgedDescendants, MergeBestTransactions},
+    code_change_history::CodeChangeHistory,
     two_d_nonce_pool::{
         Bid, InsertOutcome, LaneCursor, LaneId, LaneUpdate, SidecarLimits, TwoDNoncePool,
-        ValidationSnapshot,
     },
 };
 
@@ -106,12 +106,23 @@ impl AccountStateDiff {
     }
 }
 
+/// Store epochs captured before validating a lane transaction.
+#[derive(Clone, Copy, Debug)]
+struct ValidationSnapshot {
+    /// Store balance epoch at the start of validation.
+    balance_epoch: u64,
+    /// Validity store's code-change epoch; absent for the sidecar store.
+    code_epoch: Option<u64>,
+}
+
 /// A lane store ([`TwoDNoncePool`]) together with the listeners following its
-/// transactions. Lock order within a store is pool, then listeners, then the
-/// guard; across stores the sidecar is locked before the validity pool.
+/// transactions. Lock order within a store is pool, then code changes,
+/// listeners, then the guard; across stores the sidecar is locked before the
+/// validity pool.
 struct LaneStore<T: BasePooledTx> {
     pool: Arc<RwLock<TwoDNoncePool<T>>>,
     listeners: Arc<RwLock<SidecarListeners<T>>>,
+    code_changes: Option<Arc<RwLock<CodeChangeHistory>>>,
 }
 
 impl<T: BasePooledTx> LaneStore<T> {
@@ -119,13 +130,36 @@ impl<T: BasePooledTx> LaneStore<T> {
         Self {
             pool: Arc::new(RwLock::new(pool)),
             listeners: Arc::new(RwLock::new(SidecarListeners::default())),
+            code_changes: None,
         }
+    }
+
+    fn new_validity(pool: TwoDNoncePool<T>) -> Self {
+        Self {
+            code_changes: Some(Arc::new(RwLock::new(CodeChangeHistory::default()))),
+            ..Self::new(pool)
+        }
+    }
+
+    fn code_changes(&self) -> &RwLock<CodeChangeHistory> {
+        self.code_changes.as_deref().expect("only the validity lane store tracks code changes")
+    }
+
+    fn validation_snapshot(&self) -> ValidationSnapshot {
+        let pool = self.pool.read();
+        let balance_epoch = pool.balance_epoch();
+        let code_epoch = self.code_changes.as_ref().map(|history| history.read().epoch());
+        ValidationSnapshot { balance_epoch, code_epoch }
     }
 }
 
 impl<T: BasePooledTx> Clone for LaneStore<T> {
     fn clone(&self) -> Self {
-        Self { pool: Arc::clone(&self.pool), listeners: Arc::clone(&self.listeners) }
+        Self {
+            pool: Arc::clone(&self.pool),
+            listeners: Arc::clone(&self.listeners),
+            code_changes: self.code_changes.clone(),
+        }
     }
 }
 
@@ -255,7 +289,7 @@ where
             protocol_pool,
             ordering,
             sidecar: LaneStore::new(sidecar),
-            validity: LaneStore::new(validity),
+            validity: LaneStore::new_validity(validity),
             guard: Arc::new(RwLock::new(MempoolGuard::unlimited())),
             block_expiry: Arc::new(RwLock::new(crate::BlockExpiryIndex::new())),
             protocol_admission_lock: Arc::new(Mutex::new(())),
@@ -289,7 +323,12 @@ where
     /// Configures the validity pool's capacity. Call before sharing the pool.
     #[must_use]
     pub fn with_validity_pool_limits(self, limits: ValidityPoolLimits) -> Self {
-        *self.validity.pool.write() = Self::validity_pool(self.protocol_pool.config(), limits);
+        {
+            let mut validity = self.validity.pool.write();
+            let mut code_changes = self.validity.code_changes().write();
+            *validity = Self::validity_pool(self.protocol_pool.config(), limits);
+            *code_changes = CodeChangeHistory::default();
+        }
         self.sync_base_fee();
         self
     }
@@ -424,8 +463,9 @@ where
         // that was still pending then) loses them here. The same code-change
         // epoch rejects a validity admission validated before the change landed.
         let delegated = if diffs.iter().any(|diff| diff.code_changed) {
-            let mut validity = self.validity.pool.write();
-            validity.apply_code_changes(
+            let validity = self.validity.pool.write();
+            let mut code_changes = self.validity.code_changes().write();
+            code_changes.apply_code_changes(
                 diffs.iter().filter(|diff| diff.code_changed).map(|diff| diff.address),
             );
             diffs
@@ -472,13 +512,16 @@ where
         self.validator().validator().clear_limit_classes();
         // A code change may have gone unrecorded with the skipped updates, so
         // in-flight validity admissions must not trust their validation snapshot.
-        let mut validity = self.validity.pool.write();
-        validity.forget_code_changes();
-        let mut dropped = self.guard.write().invalidate_all();
-        // Ordinary validity transactions are not guard-tracked; take the whole
-        // validity pool so a lost code change cannot leave them delegated.
-        dropped.extend(validity.all_hashes());
-        drop(validity);
+        let dropped = {
+            let validity = self.validity.pool.write();
+            let mut code_changes = self.validity.code_changes().write();
+            code_changes.forget_code_changes();
+            let mut dropped = self.guard.write().invalidate_all();
+            // Ordinary validity transactions are not guard-tracked; take the whole
+            // validity pool so a lost code change cannot leave them delegated.
+            dropped.extend(validity.all_hashes());
+            dropped
+        };
         let removed = self.remove_from_stores(dropped, RemoveMode::Exact);
         GuardMetrics::record_bulk_invalidations(removed.len(), cause);
         removed
@@ -1242,7 +1285,7 @@ where
         transaction: T,
     ) -> PoolResult<AddedTransactionOutcome> {
         let snapshot = match self.lane_store(store) {
-            Some(lane_store) => lane_store.pool.read().validation_snapshot(),
+            Some(lane_store) => lane_store.validation_snapshot(),
             None => {
                 return Err(PoolError::other(
                     *transaction.hash(),
@@ -1374,11 +1417,11 @@ where
                 // A validity predicate is only admissible for a non-delegated
                 // sender. Recheck under the admission lock: validation ran
                 // without it, so the sender may have been delegated since.
-                if store == PoolStore::Validity
+                if let Some(code_epoch) = snapshot.code_epoch
                     && lane_store
-                        .pool
+                        .code_changes()
                         .read()
-                        .sender_code_changed_since(validated.sender(), snapshot.code_epoch)
+                        .sender_code_changed_since(validated.sender(), code_epoch)
                 {
                     return Err(PoolError::other(
                         hash,
@@ -2550,7 +2593,8 @@ where
             if reorg {
                 // A reorg can replace the code a validity admission validated
                 // against, so in-flight admissions must reject their snapshot.
-                self.validity.pool.write().forget_code_changes();
+                let _validity = self.validity.pool.write();
+                self.validity.code_changes().write().forget_code_changes();
             }
             let account_lanes = changed_nonces
                 .into_iter()
@@ -4480,7 +4524,7 @@ mod tests {
         let replacement_hash = *replacement.hash();
         let mut replacement_events =
             pool.sidecar.listeners.write().subscribe_hash(replacement_hash).0;
-        let snapshot = pool.sidecar.pool.read().validation_snapshot();
+        let snapshot = pool.sidecar.validation_snapshot();
         let validated =
             pool.validator().validate_transaction(TransactionOrigin::Local, replacement).await;
         pool.validator().validator().clear_limit_classes();
@@ -4513,7 +4557,7 @@ mod tests {
         let mut queued_events = pool.sidecar.listeners.write().subscribe_hash(queued_hash).0;
 
         let successor = self_paid_eoa_base_tx(&signer, U256::from(1), 2, 0, 1_000);
-        let snapshot = pool.sidecar.pool.read().validation_snapshot();
+        let snapshot = pool.sidecar.validation_snapshot();
         let validated = match pool
             .validator()
             .validate_transaction(TransactionOrigin::Local, successor)
@@ -4572,7 +4616,7 @@ mod tests {
         let mut queued_events = pool.sidecar.listeners.write().subscribe_hash(queued_hash).0;
 
         let successor = self_paid_eoa_base_tx(&lane_signer, U256::from(1), 2, 0, 1_000);
-        let snapshot = pool.sidecar.pool.read().validation_snapshot();
+        let snapshot = pool.sidecar.validation_snapshot();
         let validated = match pool
             .validator()
             .validate_transaction(TransactionOrigin::External, successor)
@@ -5379,7 +5423,7 @@ mod tests {
         balance: U256,
     ) {
         let sender = transaction.sender();
-        let snapshot = pool.sidecar.pool.read().validation_snapshot();
+        let snapshot = pool.sidecar.validation_snapshot();
         let validated =
             pool.validator().validate_transaction(TransactionOrigin::External, transaction).await;
         set_balance(pool, sender, balance);
@@ -7239,7 +7283,7 @@ mod tests {
         let signer = funded_signer(&client);
         let transaction = validity_1559(&signer, 0, 1_000);
         let hash = *transaction.hash();
-        let snapshot = pool.validity.pool.read().validation_snapshot();
+        let snapshot = pool.validity.validation_snapshot();
         let validated =
             pool.validator().validate_transaction(TransactionOrigin::External, transaction).await;
 
@@ -7271,7 +7315,7 @@ mod tests {
         let sender = funded_signer(&client);
         let transaction = validity_1559(&sender, 0, 1_000);
         let hash = *transaction.hash();
-        let snapshot = pool.validity.pool.read().validation_snapshot();
+        let snapshot = pool.validity.validation_snapshot();
         let validated =
             pool.validator().validate_transaction(TransactionOrigin::External, transaction).await;
 
@@ -7297,11 +7341,11 @@ mod tests {
         let sender = funded_signer(&client);
         let transaction = validity_1559(&sender, 0, 1_000);
         let hash = *transaction.hash();
-        let snapshot = pool.validity.pool.read().validation_snapshot();
+        let snapshot = pool.validity.validation_snapshot();
         let validated =
             pool.validator().validate_transaction(TransactionOrigin::External, transaction).await;
 
-        for _ in 0..=crate::two_d_nonce_pool::RECENT_CODE_CHANGE_BATCHES {
+        for _ in 0..=crate::code_change_history::RECENT_CODE_CHANGE_BATCHES {
             pool.apply_state_diff(&[AccountStateDiff {
                 address: Address::repeat_byte(0x42),
                 code_changed: true,
@@ -7328,7 +7372,7 @@ mod tests {
         let sender = funded_signer(&client);
         let transaction = validity_1559(&sender, 0, 1_000);
         let hash = *transaction.hash();
-        let snapshot = pool.validity.pool.read().validation_snapshot();
+        let snapshot = pool.validity.validation_snapshot();
         let validated =
             pool.validator().validate_transaction(TransactionOrigin::External, transaction).await;
 
@@ -7379,7 +7423,7 @@ mod tests {
         let committed_sender = funded_signer(&client);
         let committed = validity_1559(&committed_sender, 0, 1_000);
         let committed_hash = *committed.hash();
-        let snapshot = pool.validity.pool.read().validation_snapshot();
+        let snapshot = pool.validity.validation_snapshot();
         let validated =
             pool.validator().validate_transaction(TransactionOrigin::External, committed).await;
         canonical_update(&pool, 1, Vec::new(), Vec::new(), PoolUpdateKind::Commit);
@@ -7395,7 +7439,7 @@ mod tests {
         let reorged_sender = funded_signer(&client);
         let reorged = validity_1559(&reorged_sender, 0, 1_000);
         let reorged_hash = *reorged.hash();
-        let snapshot = pool.validity.pool.read().validation_snapshot();
+        let snapshot = pool.validity.validation_snapshot();
         let validated =
             pool.validator().validate_transaction(TransactionOrigin::External, reorged).await;
         canonical_update(&pool, 2, Vec::new(), Vec::new(), PoolUpdateKind::Reorg);

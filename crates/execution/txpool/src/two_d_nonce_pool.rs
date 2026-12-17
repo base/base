@@ -280,27 +280,6 @@ impl SidecarLimits {
     }
 }
 
-/// Number of code-change batches whose changed accounts stay recorded for
-/// ordering validity admissions against their validation snapshots.
-pub(crate) const RECENT_CODE_CHANGE_BATCHES: usize = 8;
-
-/// Hard cap on distinct accounts retained in the recent code-change history.
-/// Overflow drops the history and marks the batch epoch so validations from
-/// earlier epochs fail closed.
-pub(crate) const MAX_RECENT_CODE_CHANGES: usize = 16_384;
-
-/// Epochs captured from a lane store before validating a transaction.
-///
-/// `code_epoch` is validity-only: only the validity pool advances it through
-/// account-code changes, while the sidecar store leaves it at zero.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct ValidationSnapshot {
-    /// Store balance epoch at the start of validation.
-    pub(crate) balance_epoch: u64,
-    /// Store code-change epoch at the start of validation.
-    pub(crate) code_epoch: u64,
-}
-
 /// Running totals checked against [`SidecarLimits`], the sender ids held by
 /// live transactions, and each sender's summed `cost()` against its balance for
 /// coinbase tip backing.
@@ -319,15 +298,6 @@ struct SidecarUsage {
     /// Advanced by every batch of balance updates, so a balance read during
     /// validation can be ordered against them.
     balance_epoch: u64,
-    /// Advanced by every batch that records changed account code, so a
-    /// validation can be ordered against code changes it may not have seen.
-    code_epoch: u64,
-    /// Each account whose code changed in a retained batch, and the epoch it
-    /// last changed at. Pruned every [`RECENT_CODE_CHANGE_BATCHES`] epochs.
-    recent_code_changes: HashMap<Address, u64>,
-    /// Epoch of the latest code-change batch whose history overflowed the
-    /// entry cap, if any. Validations from earlier epochs fail closed.
-    code_change_overflow_epoch: Option<u64>,
     /// Each sender's live transactions, so a change in the sender's backing
     /// reaches them without scanning the pool.
     sender_hashes: HashMap<Address, HashSet<TxHash>>,
@@ -403,56 +373,6 @@ impl SidecarUsage {
             None => (None, self.balance_epoch),
         };
         self.sender_balances.insert(sender, recorded);
-    }
-
-    /// Records a batch of accounts whose code changed and advances the code
-    /// epoch. Pruning is batched so the map holds at most two windows; a hard
-    /// entry cap fails closed by dropping the history and recording the
-    /// overflow epoch.
-    fn apply_code_changes(&mut self, addresses: impl IntoIterator<Item = Address>) {
-        let mut addresses = addresses.into_iter().peekable();
-        if addresses.peek().is_none() {
-            return;
-        }
-        self.code_epoch += 1;
-        if self.code_epoch.is_multiple_of(RECENT_CODE_CHANGE_BATCHES as u64) {
-            let oldest_retained = self.code_epoch - RECENT_CODE_CHANGE_BATCHES as u64;
-            self.recent_code_changes.retain(|_, changed| *changed > oldest_retained);
-            self.recent_code_changes.shrink_to_fit();
-        }
-        for address in addresses {
-            if let Some(changed) = self.recent_code_changes.get_mut(&address) {
-                *changed = self.code_epoch;
-            } else if self.recent_code_changes.len() >= MAX_RECENT_CODE_CHANGES {
-                self.recent_code_changes.clear();
-                self.recent_code_changes.shrink_to_fit();
-                self.code_change_overflow_epoch = Some(self.code_epoch);
-                return;
-            } else {
-                self.recent_code_changes.insert(address, self.code_epoch);
-            }
-        }
-    }
-
-    /// Distrusts every validation in flight, for when a code change may have
-    /// gone unrecorded.
-    fn forget_code_changes(&mut self) {
-        self.code_epoch += RECENT_CODE_CHANGE_BATCHES as u64 + 1;
-        self.recent_code_changes.clear();
-        self.recent_code_changes.shrink_to_fit();
-        self.code_change_overflow_epoch = None;
-    }
-
-    /// Whether the code of `sender` changed after `epoch`, or whether changes
-    /// since then are no longer retained.
-    fn sender_code_changed_since(&self, sender: Address, epoch: u64) -> bool {
-        if self.code_epoch.saturating_sub(epoch) > RECENT_CODE_CHANGE_BATCHES as u64 {
-            return true;
-        }
-        if self.code_change_overflow_epoch.is_some_and(|overflowed| overflowed > epoch) {
-            return true;
-        }
-        self.recent_code_changes.get(&sender).is_some_and(|changed| *changed > epoch)
     }
 
     /// Whether `sender`'s balance covers the summed `cost()` of all its sidecar
@@ -1603,31 +1523,10 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         self.remove_transactions(&hashes)
     }
 
-    /// Captures the balance and code-change epochs used to order a validation
-    /// against concurrent state changes.
-    pub(crate) const fn validation_snapshot(&self) -> ValidationSnapshot {
-        ValidationSnapshot {
-            balance_epoch: self.usage.balance_epoch,
-            code_epoch: self.usage.code_epoch,
-        }
-    }
-
-    /// Records a batch of accounts whose code changed, advancing the
-    /// code-change epoch.
-    pub(crate) fn apply_code_changes(&mut self, addresses: impl IntoIterator<Item = Address>) {
-        self.usage.apply_code_changes(addresses);
-    }
-
-    /// Distrusts every validation in flight, for when a code change may have
-    /// gone unrecorded.
-    pub(crate) fn forget_code_changes(&mut self) {
-        self.usage.forget_code_changes();
-    }
-
-    /// Whether `sender`'s code changed after `epoch`, or whether changes since
-    /// then are no longer retained.
-    pub(crate) fn sender_code_changed_since(&self, sender: Address, epoch: u64) -> bool {
-        self.usage.sender_code_changed_since(sender, epoch)
+    /// Returns the current balance epoch. Read it before validating a
+    /// transaction and pass it to [`Self::record_validated_balance`].
+    pub(crate) const fn balance_epoch(&self) -> u64 {
+        self.usage.balance_epoch
     }
 
     /// Records a batch of current account balances, which back the coinbase
@@ -3630,70 +3529,5 @@ mod tests {
         pool.remove_transactions(&[hash]);
         assert!(pool.nonce_free_transaction(&replay_id).is_none());
         assert_eq!((pool.len(), pool.size()), (0, 0));
-    }
-
-    #[test]
-    fn code_changes_are_retained_for_a_bounded_window() {
-        let mut usage = SidecarUsage::default();
-        let sender = Address::repeat_byte(0x11);
-        let other = Address::repeat_byte(0x42);
-
-        usage.apply_code_changes([]);
-        assert_eq!(usage.code_epoch, 0, "an empty batch changes nothing");
-
-        usage.apply_code_changes([sender]);
-        assert_eq!(usage.code_epoch, 1);
-        assert!(usage.sender_code_changed_since(sender, 0));
-        assert!(!usage.sender_code_changed_since(other, 0));
-        assert!(
-            !usage.sender_code_changed_since(sender, 1),
-            "a change at the captured epoch was observed by that validation"
-        );
-
-        for i in 1..=(3 * RECENT_CODE_CHANGE_BATCHES) {
-            usage.apply_code_changes([Address::repeat_byte(i as u8)]);
-        }
-        assert!(usage.recent_code_changes.len() <= 2 * RECENT_CODE_CHANGE_BATCHES);
-        assert!(
-            usage.sender_code_changed_since(sender, 2),
-            "a validation older than the retained window is rejected conservatively"
-        );
-
-        let before_forget = usage.code_epoch;
-        usage.forget_code_changes();
-        assert!(usage.recent_code_changes.is_empty());
-        assert!(usage.sender_code_changed_since(other, before_forget));
-    }
-
-    #[test]
-    fn code_change_history_enforces_entry_cap_and_fails_closed() {
-        let mut usage = SidecarUsage::default();
-        let cap = MAX_RECENT_CODE_CHANGES;
-        let addresses = (0..=cap).map(|i| Address::from_word(B256::from(U256::from(i as u64 + 1))));
-        usage.apply_code_changes(addresses);
-
-        assert_eq!(usage.code_epoch, 1);
-        assert!(usage.recent_code_changes.is_empty(), "overflow drops the history");
-        assert!(usage.recent_code_changes.capacity() < cap, "capacity shrinks after overflow");
-        assert!(usage.sender_code_changed_since(Address::repeat_byte(0xEE), 0));
-        assert!(!usage.sender_code_changed_since(Address::repeat_byte(0xEE), 1));
-    }
-
-    #[test]
-    fn code_change_history_shrinks_capacity_after_retention_spike() {
-        let mut usage = SidecarUsage::default();
-        usage.apply_code_changes(
-            (0..MAX_RECENT_CODE_CHANGES)
-                .map(|i| Address::from_word(B256::from(U256::from(i as u64 + 1)))),
-        );
-        let peak_capacity = usage.recent_code_changes.capacity();
-        assert!(peak_capacity >= MAX_RECENT_CODE_CHANGES);
-
-        for _ in 0..(2 * RECENT_CODE_CHANGE_BATCHES) {
-            usage.apply_code_changes([Address::repeat_byte(0xF0)]);
-        }
-
-        assert!(usage.recent_code_changes.len() <= 1);
-        assert!(usage.recent_code_changes.capacity() < peak_capacity);
     }
 }
