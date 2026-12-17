@@ -46,6 +46,8 @@ use crate::{L1CanonicalHashes, SafeDBError, SafeDBReader, SafeHeadListener, Safe
 const SAFE_HEADS: TableDefinition<'_, u64, &[u8; 72]> = TableDefinition::new("safe_heads");
 
 /// A persistent safe head database backed by [redb].
+///
+/// Expects a single writer: resets read and then write in separate transactions.
 #[derive(Debug, Clone)]
 pub struct SafeDB {
     /// The underlying redb database.
@@ -89,10 +91,12 @@ impl SafeDB {
     /// Only entries the reset would keep are checked, from the reset origin up to the reset
     /// head. An L1 reorg replaces a suffix of the chain, so the check walks down from the
     /// highest kept entry and stops at the first canonical one; without a reorg that costs one
-    /// lookup. The reset origin itself is canonical, so its entry is compared without a lookup.
+    /// lookup. The reset origin itself is canonical, so its entry is compared first and without
+    /// a lookup; if it is orphaned, everything from the origin up is dropped. Once an entry
+    /// above the origin is dropped, the origin anchor is skipped so the head is not backdated.
     /// When a lookup fails, no kept entry above the origin can be trusted: all of them are
-    /// dropped and the origin anchor is skipped, so queries fall back to older history instead
-    /// of a guessed inclusion.
+    /// dropped and the anchor is skipped, so queries fall back to older history instead of a
+    /// guessed inclusion.
     async fn first_reorged_entry(
         &self,
         l1: &dyn L1CanonicalHashes,
@@ -125,14 +129,19 @@ impl SafeDB {
         .map_err(|e| SafeDBError::Database(format!("blocking task panicked: {e}")))?
         .map_err(|e| SafeDBError::Database(e.to_string()))?;
 
+        let mut above_origin = kept.as_slice();
+        if let Some(&(number, hash)) = kept.first()
+            && number == origin.number
+        {
+            if hash != origin.hash {
+                return Ok((Some(origin.number), true));
+            }
+            above_origin = &kept[1..];
+        }
+
         let mut reorged = None;
-        for &(number, hash) in kept.iter().rev() {
-            let canonical = if number == origin.number {
-                Ok(Some(origin.hash))
-            } else {
-                l1.canonical_l1_hash(number).await
-            };
-            match canonical {
+        for &(number, hash) in above_origin.iter().rev() {
+            match l1.canonical_l1_hash(number).await {
                 Ok(Some(canonical)) if canonical == hash => break,
                 Ok(_) => reorged = Some(number),
                 Err(error) => {
@@ -141,12 +150,13 @@ impl SafeDB {
                         l1_number = number,
                         "cannot verify safe head entries against L1, dropping them"
                     );
-                    let above_origin = kept.iter().find(|(number, _)| *number > origin.number);
-                    return Ok((above_origin.map(|(number, _)| *number), false));
+                    return Ok((above_origin.first().map(|(number, _)| *number), false));
                 }
             }
         }
-        Ok((reorged, true))
+        // A dropped entry above the origin may be the head's own inclusion, which is now
+        // unknown, so an origin anchor could backdate it.
+        Ok((reorged, reorged.is_none()))
     }
 
     /// Encodes an L1 hash, L2 hash, and L2 number into a 72-byte value.
@@ -768,5 +778,50 @@ mod tests {
             assert_eq!(resp.l1_block, block_info(0x95, 95).id());
             assert_eq!(resp.safe_head, earlier.block_info.id());
         }
+    }
+
+    /// When the reorged inclusion of the reset head is dropped, its new inclusion is unknown,
+    /// so anchoring at the epoch origin would backdate it, or overwrite the canonical record
+    /// at the origin itself.
+    #[tokio::test]
+    async fn dropped_reorged_inclusion_is_not_backdated_to_origin() {
+        for previous in [block_info(0x10, 100), block_info(0x09, 99)] {
+            let dir = tempfile::tempdir().unwrap();
+            let l1 = FakeL1::canonical(&[block_info(0x66, 106)]);
+            let db = SafeDB::open(dir.path().join("test.redb")).unwrap().with_l1(l1);
+            let earlier = l2_block_info(0x41, 41, 0x09, 99);
+            let head = l2_block_info(0x42, 42, 0x10, 100);
+            db.safe_head_updated(earlier, previous).await.unwrap();
+            db.safe_head_updated(head, block_info(0x06, 106)).await.unwrap();
+
+            db.safe_head_reset(head).await.unwrap();
+
+            for l1_number in [100, 106] {
+                let resp = db.safe_head_at_l1(l1_number).await.unwrap();
+                assert_eq!(resp.l1_block, previous.id(), "previous inclusion {}", previous.number);
+                assert_eq!(resp.safe_head, earlier.block_info.id());
+            }
+        }
+    }
+
+    /// The reset origin is canonical, so an orphaned record at its height is dropped even when
+    /// L1 lookups for the entries above it fail.
+    #[tokio::test]
+    async fn orphaned_origin_entry_is_dropped_without_l1() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = SafeDB::open(dir.path().join("test.redb"))
+            .unwrap()
+            .with_l1(Arc::new(FakeL1::default()));
+        let head = l2_block_info(0x42, 42, 0x10, 100);
+        db.safe_head_updated(l2_block_info(0x41, 41, 0x10, 100), block_info(0xAA, 100))
+            .await
+            .unwrap();
+        db.safe_head_updated(head, block_info(0x06, 106)).await.unwrap();
+
+        db.safe_head_reset(head).await.unwrap();
+
+        let at_106 = db.safe_head_at_l1(106).await.unwrap();
+        assert_eq!(at_106.l1_block, head.l1_origin);
+        assert_eq!(at_106.safe_head, head.block_info.id());
     }
 }
