@@ -3,9 +3,6 @@
 #![cfg_attr(docsrs, feature(doc_cfg, doc_auto_cfg))]
 #![cfg_attr(not(test), warn(unused_crate_dependencies))]
 
-mod action;
-pub use action::Action;
-
 mod conductor;
 pub use conductor::{ConductorState, TestConductor, TestConductorHandle};
 
@@ -34,14 +31,14 @@ pub use harness::ActionTestHarness;
 
 mod derivation_fixture;
 
+mod derivation_env;
+pub use derivation_env::DerivationEnv;
+
 mod batcher;
 pub use batcher::{
     Batcher, BatcherConfig, HarnessBlockSource, HarnessL1HeadSource, Inner, L1HeadItem,
     L1MinerTxManager, L1SignedSubmission, Pending, SharedL2Chain,
 };
-
-mod matrix;
-pub use matrix::{ForkMatrix, ForkSetter};
 
 mod test_rollup_config;
 pub use test_rollup_config::TestRollupConfigBuilder;
