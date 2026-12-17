@@ -4,10 +4,7 @@ use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use alloy_sol_types::{SolCall, SolEvent, SolValue};
 use base_common_precompiles::{B20FactoryStorage, B20TokenRole, IB20, IB20Asset, IB20Factory};
 
-use crate::{
-    env::{BerylTestEnv, StaticcallCase},
-    test_helpers::word_from_address,
-};
+use crate::env::{BerylTestEnv, StaticcallCase};
 
 const WAD: U256 = U256::from_limbs([1_000_000_000_000_000_000, 0, 0, 0]);
 const UPDATED_MULTIPLIER: U256 = U256::from_limbs([2_000_000_000_000_000_000, 0, 0, 0]);
@@ -34,7 +31,7 @@ async fn security_creation_initializes_identifiers_and_factory_views() {
                     salt: BerylTestEnv::b20_security_salt(),
                 }
                 .abi_encode(),
-                word_from_address(token),
+                BerylTestEnv::address_word(token),
             ),
             StaticcallCase::word(
                 "factory isB20(security)",

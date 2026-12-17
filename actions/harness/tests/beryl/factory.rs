@@ -4,10 +4,7 @@ use alloy_primitives::{Address, Bytes, U256};
 use alloy_sol_types::{SolCall, SolEvent, SolValue};
 use base_common_precompiles::{B20FactoryStorage, B20Variant, IB20Factory};
 
-use crate::{
-    env::{BerylTestEnv, StaticcallCase},
-    test_helpers::word_from_address,
-};
+use crate::env::{BerylTestEnv, StaticcallCase};
 
 #[tokio::test]
 async fn beryl_enables_b20_factory_precompile() {
@@ -18,11 +15,7 @@ async fn beryl_enables_b20_factory_precompile() {
     env.build_block(vec![pre_beryl_create]).await;
 
     assert!(!env.has_code(token), "B-20 token code must not be deployed before Beryl");
-    assert_eq!(
-        env.b20_total_supply(token),
-        U256::ZERO,
-        "B-20 total supply must remain unset before Beryl"
-    );
+    env.assert_total_supply(token, 0);
 
     env.build_empty_block().await;
     let activate_b20 = env.activate_feature_tx(BerylTestEnv::b20_asset_feature());
@@ -115,7 +108,7 @@ async fn b20_factory_views_and_events_are_available_after_beryl_activation() {
                     salt: BerylTestEnv::b20_token_salt(),
                 }
                 .abi_encode(),
-                word_from_address(token),
+                BerylTestEnv::address_word(token),
             ),
             StaticcallCase::word(
                 "isB20(created token)",

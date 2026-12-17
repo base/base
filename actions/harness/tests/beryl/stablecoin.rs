@@ -6,10 +6,7 @@ use base_common_precompiles::{
     B20_MAX_SUPPLY_CAP, B20FactoryStorage, B20TokenRole, IB20, IB20Factory, IB20Stablecoin,
 };
 
-use crate::{
-    env::{BerylTestEnv, StaticcallCase},
-    test_helpers::word_from_address,
-};
+use crate::env::{BerylTestEnv, StaticcallCase};
 
 #[tokio::test]
 async fn stablecoin_creation_initializes_currency_and_factory_views() {
@@ -26,7 +23,7 @@ async fn stablecoin_creation_initializes_currency_and_factory_views() {
                     salt: BerylTestEnv::b20_stablecoin_salt(),
                 }
                 .abi_encode(),
-                word_from_address(token),
+                BerylTestEnv::address_word(token),
             ),
             StaticcallCase::word(
                 "isB20(stablecoin)",
@@ -255,11 +252,7 @@ async fn stablecoin_creation_reverts_for_invalid_currency() {
 
     assert!(!env.user_tx_succeeded(&block, 0), "lowercase stablecoin currency must revert");
     assert!(!env.has_code(token), "invalid stablecoin creation must not deploy code");
-    assert_eq!(
-        env.b20_total_supply(token),
-        U256::ZERO,
-        "invalid stablecoin creation must not initialize supply"
-    );
+    env.assert_total_supply(token, 0);
 
     env.derive().await;
 }

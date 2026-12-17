@@ -5,7 +5,7 @@ use alloy_sol_types::{SolCall, SolEvent};
 use base_common_consensus::BaseBlock;
 use base_common_precompiles::{ActivationFeature, ActivationRegistryStorage, IActivationRegistry};
 
-use crate::{env::BerylTestEnv, test_helpers::word_from_address};
+use crate::env::BerylTestEnv;
 
 const FEATURE: B256 = ActivationFeature::B20Asset.id();
 
@@ -21,26 +21,31 @@ async fn beryl_enables_activation_registry_admin_and_feature_lifecycle() {
     assert!(env.user_tx_succeeded(&block, 0), "activation-registry probe must deploy");
     assert_ne!(
         env.probe_return_word(probe),
-        word_from_address(BerylTestEnv::alice()),
+        BerylTestEnv::address_word(BerylTestEnv::alice()),
         "activation registry admin must not be returned before Beryl"
     );
 
     env.build_empty_block().await;
 
     let post_beryl_admin = env.call_staticcall_probe_tx(probe, admin_call);
-    env.build_block(vec![post_beryl_admin]).await;
+    let block = env.build_block(vec![post_beryl_admin]).await;
+    assert!(env.user_tx_succeeded(&block, 0), "post-Beryl admin() probe transaction must succeed");
 
     assert!(env.probe_call_succeeded(probe), "admin() staticcall must succeed after Beryl");
     assert_eq!(
         env.probe_return_word(probe),
-        word_from_address(BerylTestEnv::alice()),
+        BerylTestEnv::address_word(BerylTestEnv::alice()),
         "admin() must return the harness activation admin"
     );
 
     let is_activated_call =
         Bytes::from(IActivationRegistry::isActivatedCall { feature: FEATURE }.abi_encode());
     let inactive_probe = env.call_staticcall_probe_tx(probe, is_activated_call.clone());
-    env.build_block(vec![inactive_probe]).await;
+    let block = env.build_block(vec![inactive_probe]).await;
+    assert!(
+        env.user_tx_succeeded(&block, 0),
+        "inactive isActivated() probe transaction must succeed"
+    );
 
     assert!(env.probe_call_succeeded(probe), "isActivated() staticcall must succeed");
     assert_eq!(env.probe_return_word(probe), U256::ZERO, "feature must start inactive");
@@ -57,7 +62,11 @@ async fn beryl_enables_activation_registry_admin_and_feature_lifecycle() {
     assert!(!env.user_tx_succeeded(&block, 0), "repeated activate(feature) must revert");
 
     let active_probe = env.call_staticcall_probe_tx(probe, is_activated_call);
-    env.build_block(vec![active_probe]).await;
+    let block = env.build_block(vec![active_probe]).await;
+    assert!(
+        env.user_tx_succeeded(&block, 0),
+        "active isActivated() probe transaction must succeed"
+    );
 
     assert!(env.probe_call_succeeded(probe), "isActivated() staticcall must succeed");
     assert_eq!(env.probe_return_word(probe), U256::ONE, "feature must be active");
@@ -120,11 +129,12 @@ async fn cobalt_enables_state_backed_activation_admin_rotation() {
 
     let admin_call = Bytes::from(IActivationRegistry::adminCall {}.abi_encode());
     let admin_probe = env.call_staticcall_probe_tx(probe, admin_call);
-    env.build_block(vec![admin_probe]).await;
+    let block = env.build_block(vec![admin_probe]).await;
+    assert!(env.user_tx_succeeded(&block, 0), "rotated admin() probe transaction must succeed");
     assert!(env.probe_call_succeeded(probe), "admin() staticcall must succeed after rotation");
     assert_eq!(
         env.probe_return_word(probe),
-        word_from_address(BerylTestEnv::bob()),
+        BerylTestEnv::address_word(BerylTestEnv::bob()),
         "admin() must return the state-backed activation admin"
     );
 

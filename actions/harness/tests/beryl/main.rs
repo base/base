@@ -8,4 +8,3 @@ mod factory;
 mod policy_registry;
 mod security;
 mod stablecoin;
-mod test_helpers;

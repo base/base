@@ -232,6 +232,11 @@ impl BerylTestEnv {
         (policy_type as u64) << 56 | counter
     }
 
+    /// ABI-encodes `address` as a returned word.
+    pub(crate) fn address_word(address: Address) -> U256 {
+        U256::from_be_slice(address.into_word().as_slice())
+    }
+
     /// Returns the deterministic salt used to create the B-20 token.
     pub(crate) const fn b20_token_salt() -> B256 {
         B256::repeat_byte(0x42)
@@ -522,7 +527,7 @@ impl BerylTestEnv {
     }
 
     /// Reads the B-20 token's total supply from storage.
-    pub(crate) fn b20_total_supply(&self, token: Address) -> U256 {
+    fn b20_total_supply(&self, token: Address) -> U256 {
         self.sequencer.storage_at(token, B20_TOTAL_SUPPLY_SLOT)
     }
 

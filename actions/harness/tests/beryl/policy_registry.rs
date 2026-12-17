@@ -4,10 +4,7 @@ use alloy_primitives::{Address, Bytes, U256};
 use alloy_sol_types::{SolCall, SolEvent};
 use base_common_precompiles::{IPolicyRegistry, PolicyRegistryStorage};
 
-use crate::{
-    env::{BerylTestEnv, StaticcallCase},
-    test_helpers::word_from_address,
-};
+use crate::env::{BerylTestEnv, StaticcallCase};
 
 #[tokio::test]
 async fn beryl_enables_policy_registry_singleton_precompile() {
@@ -37,7 +34,8 @@ async fn beryl_enables_policy_registry_singleton_precompile() {
 
     // Probe runs against the committed activated state.
     let post_beryl_probe = env.call_staticcall_probe_tx(probe, policy_exists_call.clone());
-    env.build_block(vec![post_beryl_probe]).await;
+    let block = env.build_block(vec![post_beryl_probe]).await;
+    assert!(env.user_tx_succeeded(&block, 0), "post-activation probe transaction must succeed");
 
     assert!(
         env.probe_call_succeeded(probe),
@@ -57,7 +55,8 @@ async fn beryl_enables_policy_registry_singleton_precompile() {
     // The probe's staticcall (view function) must succeed even while POLICY_REGISTRY is
     // deactivated.
     let probe_while_deactivated = env.call_staticcall_probe_tx(probe, policy_exists_call.clone());
-    env.build_block(vec![probe_while_deactivated]).await;
+    let block = env.build_block(vec![probe_while_deactivated]).await;
+    assert!(env.user_tx_succeeded(&block, 0), "probe transaction while deactivated must succeed");
 
     assert!(
         env.probe_call_succeeded(probe),
@@ -85,7 +84,8 @@ async fn beryl_enables_policy_registry_singleton_precompile() {
 
     // The probe's staticcall must succeed again after re-activation.
     let probe_after_reactivate = env.call_staticcall_probe_tx(probe, policy_exists_call);
-    env.build_block(vec![probe_after_reactivate]).await;
+    let block = env.build_block(vec![probe_after_reactivate]).await;
+    assert!(env.user_tx_succeeded(&block, 0), "post-reactivation probe transaction must succeed");
 
     assert!(
         env.probe_call_succeeded(probe),
@@ -150,7 +150,7 @@ async fn policy_registry_action_tests_cover_policy_lifecycle_and_views() {
             StaticcallCase::word(
                 "policyAdmin(allowlist)",
                 IPolicyRegistry::policyAdminCall { policyId: allowlist_id }.abi_encode(),
-                word_from_address(BerylTestEnv::alice()),
+                BerylTestEnv::address_word(BerylTestEnv::alice()),
             ),
             StaticcallCase::word(
                 "pendingPolicyAdmin(allowlist)",
@@ -235,7 +235,7 @@ async fn policy_registry_action_tests_cover_policy_lifecycle_and_views() {
         vec![StaticcallCase::word(
             "pendingPolicyAdmin(staged)",
             IPolicyRegistry::pendingPolicyAdminCall { policyId: allowlist_id }.abi_encode(),
-            word_from_address(BerylTestEnv::bob()),
+            BerylTestEnv::address_word(BerylTestEnv::bob()),
         )],
     )
     .await;
@@ -261,7 +261,7 @@ async fn policy_registry_action_tests_cover_policy_lifecycle_and_views() {
         vec![StaticcallCase::word(
             "policyAdmin(after finalize)",
             IPolicyRegistry::policyAdminCall { policyId: allowlist_id }.abi_encode(),
-            word_from_address(BerylTestEnv::bob()),
+            BerylTestEnv::address_word(BerylTestEnv::bob()),
         )],
     )
     .await;
