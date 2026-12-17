@@ -2306,9 +2306,9 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     /// Unlike the protocol pool, the sidecar never queues a transaction on its
     /// sender's balance, so a sender's coinbase tips rank its transactions only
     /// while its balance covers the summed `cost()` of all its sidecar
-    /// transactions. A tip its known balance cannot pay, even with only the
-    /// lane members in front of it included before it, would be skipped by
-    /// the builder on every build, so it is left out, with the rest of its lane
+    /// transactions. A tip its known balance cannot pay, even counting only
+    /// the tips of the lane members in front of it, would be skipped by the
+    /// builder on every build, so it is left out, with the rest of its lane
     /// behind it. Both are kept on the transactions as costs and balances
     /// change (see `refresh_tip_backing`), so the snapshot costs the pending
     /// lanes, not every transaction. With `skip_dormant`, as the build owning
@@ -2541,12 +2541,14 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     /// that moves, and reports the sender through
     /// [`Self::take_backing_changes`].
     ///
-    /// A lane member is included only after every member in front of it, so
-    /// its tip is payable while the known balance covers the summed `cost()`
-    /// of the lane up to and including it; a nonce-free transaction's, while
-    /// the balance covers its own. A backed sender's tips are all payable, and
-    /// an unknown balance rules none out: the builder checks the tip against
-    /// state.
+    /// A tip is unpayable only when the builder surely rejects it. The builder
+    /// requires the sender's balance to cover the tip, and the gas may cost
+    /// nothing at the block's base fee, so a nonce-free transaction's tip is
+    /// payable while the known balance covers it, and a lane member's while
+    /// the balance covers the summed tips of the lane up to and including it,
+    /// as the members in front of it pay theirs first. A backed sender's tips
+    /// are all payable, and an unknown balance rules none out: the builder
+    /// checks the tip against state.
     ///
     /// Called after each change to the sender's transactions or balance, so
     /// [`Self::best_transactions`] never has to walk the pool for it.
@@ -2566,7 +2568,10 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             .and_then(|(balance, _)| *balance)
             .filter(|_| !backed)
             .map(U512::from);
-        let covered = |cost: U512| balance.is_none_or(|balance| cost <= balance);
+        let covered = |tips: U512| balance.is_none_or(|balance| tips <= balance);
+        let tip = |transaction: &ValidPoolTransaction<T>| {
+            U512::from(transaction.transaction.coinbase_tip().unwrap_or_default())
+        };
         let set = |transaction: &ValidPoolTransaction<T>, payable: bool| {
             let payable = payable || transaction.transaction.coinbase_tip().is_none();
             let changed = transaction.transaction.coinbase_tip_backed() != backed
@@ -2580,7 +2585,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         for hash in self.usage.sender_hashes.get(&sender).into_iter().flatten() {
             if let Some(transaction) = self.hashes.get(hash) {
                 if let Some(replay_id) = transaction.transaction.base_tx_replay_id() {
-                    if set(transaction, covered(U512::from(*transaction.transaction.cost()))) {
+                    if set(transaction, covered(tip(transaction))) {
                         replay_ids.push(replay_id);
                     }
                 } else if let Some(nonce_key) = self.lane_key(&transaction.transaction) {
@@ -2589,13 +2594,13 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             }
         }
         lanes.retain(|lane_id| {
-            let mut cost = U512::ZERO;
+            let mut tips = U512::ZERO;
             let mut changed = false;
             for member in
                 self.lanes.get(lane_id).into_iter().flat_map(|lane| lane.transactions.values())
             {
-                cost += U512::from(*member.transaction.cost());
-                changed |= set(member, covered(cost));
+                tips += tip(member);
+                changed |= set(member, covered(tips));
             }
             changed
         });
@@ -4528,11 +4533,11 @@ mod tests {
         let mut pool = capped_pool(10);
         let tipper = signer();
         let channel = U256::from(1);
-        // A lane whose second member tips the coinbase, and a tipping nonce-free transaction.
+        // A lane whose last two members tip the coinbase, and a tipping nonce-free transaction.
         let lane = [
             signed_channel_tx_with_tip(&tipper, channel, 0, 10, 1_000),
             signed_coinbase_tip_tx(&tipper, channel, 1, 5_000_000, 2_000, 3_000),
-            signed_channel_tx_with_tip(&tipper, channel, 2, 10, 1_000),
+            signed_coinbase_tip_tx(&tipper, channel, 2, 5_000_000, 2_000, 3_000),
         ];
         let nonce_free = signed_coinbase_tip_tx(
             &tipper,
@@ -4542,8 +4547,6 @@ mod tests {
             2_000,
             3_000,
         );
-        let costs = lane.each_ref().map(|transaction| *transaction.cost());
-        let lane_cost = costs.iter().sum::<U256>();
         let other = signed_nonce_free_tx(&signer(), 1, 1, 1_000);
         let hashes: Vec<_> = lane
             .into_iter()
@@ -4568,14 +4571,22 @@ mod tests {
         assert!(!pool.usage.tip_backed(&tipper.address()));
         assert_eq!(offered(&pool), HashSet::from_iter(hashes.iter().copied()));
 
-        // Covering only the lane's head, the balance pays neither tip, and the
-        // member behind the lane's tip cannot execute before it.
-        pool.apply_balance_updates([(tipper.address(), costs[0])]);
+        // Short of any tip, the balance pays none, and the lane stops at its first.
+        pool.apply_balance_updates([(tipper.address(), U256::from(4_999_999))]);
         assert_eq!(offered(&pool), HashSet::from_iter([hashes[0], hashes[4]]));
 
-        // Short of backing every tip, a balance that pays each of them once
-        // the transactions in front of it are included offers them all.
-        pool.apply_balance_updates([(tipper.address(), lane_cost)]);
+        // Each tip comes off the balance, so one tip's worth pays the lane's
+        // first tip, not the one behind it, and the nonce-free transaction's.
+        pool.apply_balance_updates([(tipper.address(), U256::from(5_000_000))]);
+        assert_eq!(
+            offered(&pool),
+            HashSet::from_iter([hashes[0], hashes[1], hashes[3], hashes[4]])
+        );
+
+        // Far short of backing the tips with the gas at the fee cap, a balance
+        // that pays the lane's tips offers them all: the builder prices the
+        // gas at the block's base fee.
+        pool.apply_balance_updates([(tipper.address(), U256::from(10_000_000))]);
         assert!(!pool.usage.tip_backed(&tipper.address()));
         assert_eq!(offered(&pool), HashSet::from_iter(hashes));
     }

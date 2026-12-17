@@ -6670,6 +6670,22 @@ mod tests {
         assert_eq!(best_hashes(&pool), vec![honest_hash]);
     }
 
+    #[tokio::test]
+    async fn a_sidecar_tip_its_balance_pays_at_the_base_fee_is_offered() {
+        let (pool, client) = build_integration_pool();
+        assert_eq!(pool.block_info().pending_basefee, 0);
+        let sender = signer();
+        // The balance covers the gas at the fee cap but not the tip on top:
+        // the builder prices the gas at the base fee, and so can pay the tip.
+        client.add_account(sender.address(), ExtendedAccount::new(0, tipping_fees()));
+        let transaction = tipping_nonce_free_base_tx(&sender, 0, U256::from(1));
+        let hash = *transaction.hash();
+        pool.add_transaction(TransactionOrigin::External, transaction).await.unwrap();
+        assert!(*pool.get(&hash).unwrap().transaction.cost() > tipping_fees());
+
+        assert_eq!(best_hashes(&pool), vec![hash]);
+    }
+
     #[test]
     fn sidecar_balance_updates_are_payer_keyed_without_a_pool_scan() {
         let (pool, _) = build_integration_pool();
