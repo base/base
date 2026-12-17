@@ -3,7 +3,6 @@ use core::fmt;
 
 use alloy_consensus::{Eip658Value, Receipt};
 use alloy_eip7928::{BlockAccessIndex, BlockAccessList};
-use alloy_primitives::map::AddressMap;
 use base_common_chains::{BaseFeature, BaseUpgrade, Upgrades};
 use base_common_consensus::{BaseReceipt, BaseTransactionSigned, OpTxType};
 use base_common_evm::{L1BlockInfo, SimulationEncoding};
@@ -15,13 +14,12 @@ use base_common_flz::{flz_compress_len, tx_estimated_size_fjord_from_fastlz_size
 use evm2::{
     Evm, EvmFeatures, TxResultWithState,
     block::{
-        AccountUpdate, BlockState, TransactionChanges,
-        bundle_state::StorageSlot,
+        BlockState,
         ethereum::execution::{
             commit_detached_transaction, execute_transaction_without_commit, map_transaction_error,
         },
     },
-    evm::{Bal, StateChangeSink, StateChangeSource},
+    evm::Bal,
 };
 use reth_evm::{
     BlockExecutionError, BlockExecutionOutput, BlockExecutor, BlockTransactionResult,
@@ -138,62 +136,12 @@ impl<'a, R: BaseReceiptBuilder, S: Upgrades> BlockExecutor for BaseBlockExecutor
     fn apply_pre_execution_changes(&mut self) -> Result<(), BlockExecutionError> {
         self.inner.apply_pre_execution().map_err(BlockExecutionError::other)?;
         self.inner.apply_transition_hooks(&self.schedule).map_err(BlockExecutionError::other)?;
-        let native = core::mem::take(self.inner.block_state_mut());
-        if !native.is_empty() {
-            let mut changes = TransactionChanges::default();
-            native.visit(&mut changes).unwrap();
-            // The native accumulator elides unchanged account headers. TransactionChanges
-            // otherwise interprets storage-only updates as writes to an empty account.
-            let mut accounts = AddressMap::default();
-            for (address, delta) in native.accounts() {
-                accounts.insert(
-                    address,
-                    AccountUpdate {
-                        address,
-                        original: delta.original.clone(),
-                        current: delta.current.clone(),
-                        created: delta.original.is_none() && delta.current.is_some(),
-                        wiped: false,
-                        storage: Default::default(),
-                    },
-                );
-            }
-            for address in
-                native.storage_wipes().chain(native.storage().map(|(key, _)| key.address()))
-            {
-                if let alloy_primitives::map::Entry::Vacant(entry) = accounts.entry(address) {
-                    let info = self
-                        .evm_mut()
-                        .state_mut()
-                        .account_info_untracked(&address)
-                        .map_err(BlockExecutionError::other)?;
-                    let Ok(()) = changes.account_read(address, info.as_ref());
-                    entry.insert(AccountUpdate {
-                        address,
-                        original: info.clone(),
-                        current: info,
-                        created: false,
-                        wiped: false,
-                        storage: Default::default(),
-                    });
-                }
-            }
-            self.state.commit(&changes);
-            if let Some(hook) = &mut self.hook {
-                for address in native.storage_wipes() {
-                    accounts.get_mut(&address).expect("wipe account").wiped = true;
-                }
-                for (key, slot) in native.storage() {
-                    accounts
-                        .get_mut(&key.address())
-                        .expect("storage account")
-                        .storage
-                        .push((key.key(), StorageSlot::new_changed(slot.original, slot.current)));
-                }
-                hook(StateUpdate { accounts: accounts.into_values().collect() });
-            }
-        }
-        Ok(())
+        self.inner
+            .commit_pre_execution_changes(
+                &mut self.state,
+                self.hook.as_deref_mut().map(|hook| hook as &mut dyn FnMut(StateUpdate)),
+            )
+            .map_err(BlockExecutionError::other)
     }
     fn into_state(self) -> BundleState {
         self.state.into_bundle()

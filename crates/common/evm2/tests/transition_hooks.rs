@@ -11,7 +11,13 @@ use base_common_evm2::{
     BaseBlockExecutionCtx, BaseBlockExecutor, BaseEvmTypes, BaseSpecId, BaseTime,
 };
 use base_common_genesis::{BaseUpgrade, UpgradeConfig};
-use evm2::{Evm, Precompiles, bytecode::Bytecode, env::BlockEnv, evm::InMemoryDB};
+use evm2::{
+    Evm, Precompiles,
+    block::{BlockState, StateUpdate},
+    bytecode::Bytecode,
+    env::BlockEnv,
+    evm::InMemoryDB,
+};
 
 const CREATE2_DEPLOYER: Address = address!("0x13b0D85CcB8bf860b6b79AF3029fCA081AE9beF2");
 const IMPLEMENTATION_SLOT: U256 =
@@ -119,6 +125,35 @@ fn base_time_installs_and_links_implementation_on_denim() {
         slot(&mut evm, Predeploys::BASE_TIME, IMPLEMENTATION_SLOT),
         U256::from_be_slice(BaseTime::IMPLEMENTATION_ADDRESS.as_slice()),
     );
+}
+
+#[test]
+fn denim_storage_only_link_preserves_proxy_in_bundle_and_hook() {
+    let mut executor = executor(BaseUpgrade::Denim, 1000, db_with_valid_proxy());
+    let proxy = Predeploys::BASE_TIME;
+    let original_hash = code_hash(executor.evm_mut(), proxy);
+    let link = U256::from_be_slice(BaseTime::IMPLEMENTATION_ADDRESS.as_slice());
+    executor.apply_transition_hooks(&schedule(BaseUpgrade::Denim, 1000)).unwrap();
+    let mut state = BlockState::new();
+    let mut update = StateUpdate::default();
+    executor
+        .commit_pre_execution_changes(&mut state, Some(&mut |changes| update = changes))
+        .unwrap();
+
+    let bundle = state.into_bundle();
+    let account = bundle.account(&proxy).expect("proxy storage changed");
+    assert_eq!(account.info.as_ref().unwrap().code_hash, original_hash);
+    assert_eq!(account.storage[&IMPLEMENTATION_SLOT].present_value(), link);
+    let streamed = update.account(&proxy).expect("hook includes the proxy");
+    assert_eq!(streamed.original, streamed.current);
+    assert_eq!(streamed.current.as_ref().unwrap().code_hash, original_hash);
+    assert!(
+        streamed
+            .storage
+            .iter()
+            .any(|(key, slot)| *key == IMPLEMENTATION_SLOT && slot.present_value() == link)
+    );
+    assert!(executor.finish().2.is_empty());
 }
 
 #[test]

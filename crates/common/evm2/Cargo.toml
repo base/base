@@ -20,7 +20,7 @@ base-common-consensus.workspace = true
 base-common-precompiles = { workspace = true, features = ["evm2"] }
 
 # execution
-evm2.workspace = true
+evm2 = { workspace = true, features = ["block"] }
 reth-evm = { workspace = true, optional = true }
 
 # alloy
