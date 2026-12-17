@@ -304,6 +304,35 @@ where
         }
     }
 
+    /// The protocol-nonce validity lanes a fall in the pending base fee from
+    /// `previous_base_fee` may have unblocked: those whose cursor sits at
+    /// their state nonce with nothing pending, so a gap fronts their queued
+    /// members. Reth promotes a standard transaction parked below the base fee
+    /// without its account changing, so no other trigger re-checks the
+    /// validity lane behind it. Walks every queued validity transaction and
+    /// may name a lane once per queued member; the re-sync merges repeats.
+    pub fn lanes_unblocked_by_base_fee(
+        &self,
+        previous_base_fee: u64,
+    ) -> Vec<((Address, U256), Option<u64>)> {
+        if self.protocol_pool.block_info().pending_basefee >= previous_base_fee {
+            return Vec::new();
+        }
+        let validity = self.validity.pool.read();
+        validity
+            .queued_transactions_iter()
+            .filter_map(|transaction| Self::lane_id_of(&transaction.transaction))
+            .filter(|lane_id| {
+                lane_id.1.is_zero()
+                    && validity.lane_pending_end(lane_id).is_none()
+                    && validity
+                        .lane_cursor(lane_id)
+                        .is_some_and(|cursor| cursor.next_nonce == cursor.state_nonce)
+            })
+            .map(|lane_id| (lane_id, None))
+            .collect()
+    }
+
     /// Configures Base transaction admission limits. Call before sharing the pool.
     #[must_use]
     pub fn with_guard_limits(self, limits: GuardLimits) -> Self {
@@ -2730,11 +2759,17 @@ where
     type Block = <TransactionValidationTaskExecutor<BaseTransactionValidator<Client, T, Evm>> as TransactionValidator>::Block;
 
     fn set_block_info(&self, info: BlockInfo) {
+        let previous_base_fee = self.protocol_pool.block_info().pending_basefee;
         {
             let _admission_guard = self.protocol_admission_lock.lock();
             self.sync_base_fee(info.pending_basefee);
         }
         self.protocol_pool.set_block_info(info);
+        let _admission_guard = self.protocol_admission_lock.lock();
+        let lanes = self.lanes_unblocked_by_base_fee(previous_base_fee);
+        if !lanes.is_empty() {
+            self.sync_validity_lanes(lanes, false);
+        }
     }
 
     fn on_canonical_state_change(
@@ -2812,6 +2847,7 @@ where
             }
             self.sync_base_fee(update.pending_block_base_fee);
         }
+        let previous_base_fee = self.protocol_pool.block_info().pending_basefee;
         self.protocol_pool.on_canonical_state_change(update);
         self.validity
             .pool
@@ -2854,6 +2890,7 @@ where
             touched_lanes.extend(
                 self.validity.pool.read().lanes_ahead_of_state().keys().map(|lane| (*lane, None)),
             );
+            touched_lanes.extend(self.lanes_unblocked_by_base_fee(previous_base_fee));
             if reorg {
                 self.sync_validity_lanes(touched_lanes, false);
                 self.sync_validity_lanes(account_lanes, true);
@@ -7314,6 +7351,69 @@ mod tests {
 
         set_balance(&pool, signer.address(), U256::from(1_000_000_000_000_000_000u64));
         assert_eq!(best_hashes(&pool), vec![standard0, validity1]);
+    }
+
+    /// Adds a standard transaction that reth parks below a pending base fee of
+    /// 3,000 and a validity successor behind it, returning both hashes.
+    async fn parked_standard_run_with_validity_successor(
+        pool: &IntegrationPool,
+        signer: &PrivateKeySigner,
+    ) -> (TxHash, TxHash) {
+        pool.set_block_info(BlockInfo { pending_basefee: 3_000, ..pool.block_info() });
+        let standard0 = add(pool, signed_1559_with_fees(signer, 0, 2_000, 2_000)).await;
+        let validity1 = add(pool, validity_1559(signer, 1, 10_000)).await;
+        assert!(
+            is_queued(pool, standard0),
+            "reth parks the standard transaction below the base fee"
+        );
+        assert!(is_queued(pool, validity1), "the validity successor follows it");
+        (standard0, validity1)
+    }
+
+    #[tokio::test]
+    async fn base_fee_drop_in_a_canonical_update_promotes_validity_successors() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let (standard0, validity1) =
+            parked_standard_run_with_validity_successor(&pool, &signer).await;
+
+        // The update's pending base fee of zero promotes the standard transaction
+        // without changing the account.
+        canonical_update(&pool, 1, Vec::new(), Vec::new(), PoolUpdateKind::Commit);
+        assert!(is_pending(&pool, standard0));
+        assert!(is_pending(&pool, validity1), "the validity successor follows it");
+        assert_eq!(best_hashes(&pool), vec![standard0, validity1]);
+    }
+
+    #[tokio::test]
+    async fn base_fee_drop_in_block_info_promotes_validity_successors() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let (standard0, validity1) =
+            parked_standard_run_with_validity_successor(&pool, &signer).await;
+
+        pool.set_block_info(BlockInfo { pending_basefee: 100, ..pool.block_info() });
+        assert!(is_pending(&pool, standard0));
+        assert!(is_pending(&pool, validity1), "the validity successor follows it");
+        assert_eq!(best_hashes(&pool), vec![standard0, validity1]);
+    }
+
+    #[tokio::test]
+    async fn base_fee_drop_ranks_a_promoted_validity_successor_by_its_bid_for_eviction() {
+        let (pool, client) = build_integration_pool();
+        let pool = pool.with_validity_pool_limits(ValidityPoolLimits::inherit().with_max_txs(2));
+        let victim = funded_signer(&client);
+        let (_, victim_validity) =
+            parked_standard_run_with_validity_successor(&pool, &victim).await;
+        let honest = add(&pool, validity_1559(&funded_signer(&client), 0, 5_000)).await;
+        canonical_update(&pool, 1, Vec::new(), Vec::new(), PoolUpdateKind::Commit);
+
+        // The newcomer bids below every executable member of the full pool, so
+        // it is the one evicted.
+        let error = add_err(&pool, validity_1559(&funded_signer(&client), 0, 1_000)).await;
+        assert!(matches!(error, PoolErrorKind::DiscardedOnInsert), "{error:?}");
+        assert_store(&pool, victim_validity, PoolStore::Validity);
+        assert_store(&pool, honest, PoolStore::Validity);
     }
 
     #[tokio::test]
