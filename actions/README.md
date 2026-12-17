@@ -162,9 +162,11 @@ test can read the tx manager's queues right after.
 
 ## Writing a test
 
-Most derivation tests use one sequencer, one batcher, and one verifier.
-`DerivationEnv` builds that topology on an `ActionTestHarness` and exposes each
-actor as a public field. Tests with another topology build their actors from
+Most derivation tests use one sequencer and one verifier. `DerivationEnv`
+builds that topology on an `ActionTestHarness` and exposes each actor as a
+public field. `env.submit_l2_blocks` batches blocks into a new L1 block the
+verifier sees, and `env.create_batcher()` returns a batcher for tests that
+control individual frames. Tests with another topology build their actors from
 `env.harness`, or from an `ActionTestHarness` directly.
 
 ```rust

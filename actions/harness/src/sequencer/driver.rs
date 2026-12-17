@@ -4,7 +4,7 @@ use std::{
 };
 
 use alloy_genesis::ChainConfig;
-use alloy_primitives::{Address, B256, U256};
+use alloy_primitives::{Address, B256, Bytes, TxKind, U256};
 use alloy_signer_local::PrivateKeySigner;
 use base_common_consensus::{BaseBlock, BaseReceipt, BaseTxEnvelope};
 use base_common_genesis::RollupConfig;
@@ -154,6 +154,18 @@ impl<E: SequencerEngineBackend> L2Sequencer<E> {
     /// Build the next L2 block containing no user transactions.
     pub async fn build_empty_block(&mut self) -> BaseBlock {
         self.build_next_block_with_transactions(vec![]).await
+    }
+
+    /// Create and sign a transaction from the sequencer's test account.
+    pub fn create_tx(
+        &self,
+        to: TxKind,
+        input: Bytes,
+        value: U256,
+        gas_limit: u64,
+    ) -> BaseTxEnvelope {
+        let mut account = self.test_account.lock().expect("test account lock poisoned");
+        account.create_tx(self.rollup_config.l2_chain_id.id(), to, input, value, gas_limit)
     }
 
     /// Build the next L2 block with a single transaction.

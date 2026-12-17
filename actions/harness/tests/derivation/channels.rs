@@ -15,24 +15,25 @@ async fn multi_block_channel_assembles_across_l1_blocks() {
     let mut env = DerivationEnv::new(rollup_cfg, batcher_cfg);
 
     let block = env.sequencer.build_next_block_with_single_transaction().await;
-    env.batcher.push_block(block);
-    env.batcher.encode_only().await;
-    let frame_count = env.batcher.pending_count();
+    let batcher = env.create_batcher();
+    batcher.push_block(block);
+    batcher.encode_only().await;
+    let frame_count = batcher.pending_count();
     assert!(frame_count >= 2, "the block must span several frames");
 
     // L1 block 1 carries frame 0 only.
-    env.batcher.stage_n_submissions(&mut env.harness.l1, 1);
+    batcher.stage_n_submissions(&mut env.harness.l1, 1);
     env.harness.mine_and_push(&env.chain);
-    env.batcher.observe_l1_block(env.harness.l1.tip()).await;
+    batcher.observe_l1_block(env.harness.l1.tip()).await;
 
     env.verifier.initialize().await;
     env.verifier.run_until_idle().await;
     assert_eq!(env.verifier.l2_safe_number(), 0, "the channel is incomplete");
 
     // L1 block 2 carries the rest, well within the channel timeout.
-    env.batcher.stage_n_submissions(&mut env.harness.l1, frame_count - 1);
+    batcher.stage_n_submissions(&mut env.harness.l1, frame_count - 1);
     env.harness.mine_and_push(&env.chain);
-    env.batcher.observe_l1_block(env.harness.l1.tip()).await;
+    batcher.observe_l1_block(env.harness.l1.tip()).await;
 
     assert_eq!(env.verifier.run_until_idle().await, 1, "the complete channel derives the block");
     assert_eq!(env.verifier.l2_safe_number(), 1);

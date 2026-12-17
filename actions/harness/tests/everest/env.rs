@@ -2,8 +2,8 @@
 
 use alloy_primitives::{Bytes, U256};
 use alloy_signer::SignerSync;
-use base_action_harness::{BatcherConfig, DerivationEnv, TestRollupConfigBuilder};
-use base_common_consensus::{BaseTxEnvelope, Call, TxBase, TxBaseSigned};
+use base_action_harness::{BatcherConfig, DerivationEnv, L2Sequencer, TestRollupConfigBuilder};
+use base_common_consensus::{BaseBlock, BaseReceipt, BaseTxEnvelope, Call, TxBase, TxBaseSigned};
 use base_test_utils::Account;
 
 /// L2 timestamp where the Everest fork activates in these tests.
@@ -58,4 +58,35 @@ pub(crate) fn base_tx_user_tx(chain_id: u64, nonce_sequence: u64) -> BaseTxEnvel
     let signed = TxBaseSigned::new(tx, signature.as_bytes().to_vec().into(), Bytes::new());
 
     signed.into()
+}
+
+/// Returns the receipts of `block`, split into its leading deposits and its user transactions.
+pub(crate) fn receipts(
+    sequencer: &L2Sequencer,
+    block: &BaseBlock,
+) -> (Vec<BaseReceipt>, Vec<BaseReceipt>) {
+    let deposit_count = block
+        .body
+        .transactions
+        .iter()
+        .take_while(|tx| matches!(tx, BaseTxEnvelope::Deposit(_)))
+        .count();
+    let mut receipts = sequencer
+        .receipts_at(block.header.number)
+        .unwrap_or_else(|| panic!("receipts must exist for L2 block {}", block.header.number));
+    let user = receipts.split_off(deposit_count);
+    (receipts, user)
+}
+
+/// Returns the receipt of the user transaction at `user_tx_index` in `block`.
+pub(crate) fn user_tx_receipt(
+    sequencer: &L2Sequencer,
+    block: &BaseBlock,
+    user_tx_index: usize,
+) -> BaseReceipt {
+    receipts(sequencer, block)
+        .1
+        .into_iter()
+        .nth(user_tx_index)
+        .unwrap_or_else(|| panic!("user tx receipt {user_tx_index} must exist"))
 }

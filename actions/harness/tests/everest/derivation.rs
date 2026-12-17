@@ -51,7 +51,7 @@ async fn base_tx_batch_is_dropped_before_everest() {
         } else {
             env.sequencer.build_next_block_with_single_transaction().await
         };
-        env.batch_and_mine(block).await;
+        env.submit_l2_blocks([block]).await;
     }
 
     // Block 3's Base transaction batch is dropped and the slot is force-included as a

@@ -51,7 +51,7 @@ async fn holocene_derivation_crosses_activation_boundary() {
     // so user txs are valid in all blocks including block 3.
     for _ in 1..=4u64 {
         let block = env.sequencer.build_next_block_with_single_transaction().await;
-        env.batch_and_mine(block).await;
+        env.submit_l2_blocks([block]).await;
     }
 
     env.verifier.initialize().await;
@@ -88,17 +88,18 @@ async fn holocene_activation_flushes_buffered_pre_holocene_channel_data() {
 
     let block = env.sequencer.build_next_block_with_single_transaction().await;
 
-    env.batcher.push_block(block.clone());
-    env.batcher.encode_only().await;
+    let batcher = env.create_batcher();
+    batcher.push_block(block.clone());
+    batcher.encode_only().await;
     assert!(
-        env.batcher.pending_count() >= 2,
+        batcher.pending_count() >= 2,
         "test requires at least two frames; got {}",
-        env.batcher.pending_count()
+        batcher.pending_count()
     );
 
-    env.batcher.stage_n_submissions(&mut env.harness.l1, 1);
+    batcher.stage_n_submissions(&mut env.harness.l1, 1);
     env.harness.l1.mine_block();
-    env.batcher.observe_l1_block(env.harness.l1.tip()).await;
+    batcher.observe_l1_block(env.harness.l1.tip()).await;
     env.chain.push(env.harness.l1.tip().clone());
 
     env.verifier.initialize().await;
@@ -111,11 +112,11 @@ async fn holocene_activation_flushes_buffered_pre_holocene_channel_data() {
     assert_eq!(derived, 0, "activation block has no complete batch");
     assert_eq!(env.verifier.l2_safe_number(), 0);
 
-    let remaining = env.batcher.pending_count();
+    let remaining = batcher.pending_count();
     assert!(remaining > 0, "test requires post-Holocene remainder frames");
-    env.batcher.stage_n_submissions(&mut env.harness.l1, remaining);
+    batcher.stage_n_submissions(&mut env.harness.l1, remaining);
     env.harness.l1.mine_block();
-    env.batcher.observe_l1_block(env.harness.l1.tip()).await;
+    batcher.observe_l1_block(env.harness.l1.tip()).await;
     env.chain.push(env.harness.l1.tip().clone());
 
     let derived = env.verifier.run_until_idle().await;
@@ -234,9 +235,10 @@ async fn holocene_non_sequential_frame_pruned_channel_never_completes() {
     let block = env.sequencer.build_next_block_with_single_transaction().await;
 
     // Encode the block into frames without mining.
-    env.batcher.push_block(block);
-    env.batcher.encode_only().await;
-    let frame_count = env.batcher.pending_count();
+    let batcher = env.create_batcher();
+    batcher.push_block(block);
+    batcher.encode_only().await;
+    let frame_count = batcher.pending_count();
     assert!(
         frame_count >= 3,
         "need ≥3 frames to skip frame 1; got {frame_count} (decrease max_frame_size)"
@@ -245,11 +247,11 @@ async fn holocene_non_sequential_frame_pruned_channel_never_completes() {
     // Submit frame 0 and frame 2 in the same L1 block — skipping frame 1.
     // Under Holocene, FrameQueue::prune removes frame 2 because
     // frame 0.number + 1 != frame 2.number (0 + 1 = 1 ≠ 2).
-    env.batcher.stage_n_submissions(&mut env.harness.l1, 1); // frame 0
-    env.batcher.drop_n_submissions(1); // drop frame 1
-    env.batcher.stage_n_submissions(&mut env.harness.l1, 1); // frame 2 (non-sequential)
+    batcher.stage_n_submissions(&mut env.harness.l1, 1); // frame 0
+    batcher.drop_n_submissions(1); // drop frame 1
+    batcher.stage_n_submissions(&mut env.harness.l1, 1); // frame 2 (non-sequential)
     env.harness.l1.mine_block();
-    env.batcher.observe_l1_block(env.harness.l1.tip()).await;
+    batcher.observe_l1_block(env.harness.l1.tip()).await;
     env.chain.push(env.harness.l1.tip().clone()); // L1 block 1: frames 0 and 2
 
     env.verifier.initialize().await;
@@ -325,7 +327,7 @@ async fn holocene_new_channel_abandons_incomplete_old_channel() {
 
     // Encode channel A (block A) and channel B (block B) separately.
     // Each Batcher instance generates a distinct random channel ID.
-    let batcher_a = &env.batcher;
+    let batcher_a = env.create_batcher();
     batcher_a.push_block(block_a);
     batcher_a.encode_only().await;
 
@@ -421,17 +423,18 @@ async fn holocene_non_sequential_frame_pruned_then_recovery_succeeds() {
     let block = env.sequencer.build_next_block_with_single_transaction().await;
 
     // Encode the block into frames without mining.
-    env.batcher.push_block(block.clone());
-    env.batcher.encode_only().await;
-    let frame_count = env.batcher.pending_count();
+    let batcher = env.create_batcher();
+    batcher.push_block(block.clone());
+    batcher.encode_only().await;
+    let frame_count = batcher.pending_count();
     assert!(frame_count >= 3, "need ≥3 frames to skip frame 1; got {frame_count}");
 
     // Submit frame 0 and frame 2 in the same L1 block — skipping frame 1.
-    env.batcher.stage_n_submissions(&mut env.harness.l1, 1); // frame 0
-    env.batcher.drop_n_submissions(1); // drop frame 1
-    env.batcher.stage_n_submissions(&mut env.harness.l1, 1); // frame 2 (non-sequential)
+    batcher.stage_n_submissions(&mut env.harness.l1, 1); // frame 0
+    batcher.drop_n_submissions(1); // drop frame 1
+    batcher.stage_n_submissions(&mut env.harness.l1, 1); // frame 2 (non-sequential)
     env.harness.l1.mine_block();
-    env.batcher.observe_l1_block(env.harness.l1.tip()).await;
+    batcher.observe_l1_block(env.harness.l1.tip()).await;
     env.chain.push(env.harness.l1.tip().clone());
 
     env.verifier.initialize().await;

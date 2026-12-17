@@ -394,7 +394,7 @@ async fn isthmus_derivation_crosses_operator_fee_boundary() {
         if i == 4 {
             block4_hash = block.header.hash_slow();
         }
-        env.batch_and_mine(block).await;
+        env.submit_l2_blocks([block]).await;
     }
 
     // The Isthmus activation block (block 3) has upgrade deposit transactions
@@ -469,7 +469,7 @@ async fn jovian_non_empty_transition_batch_generates_deposit_only_block() {
         if i == 3 {
             jovian_block_hash = block.header.hash_slow();
         }
-        env.batch_and_mine(block).await;
+        env.submit_l2_blocks([block]).await;
     }
 
     // The verifier sees only L1 blocks 0–3 for now. Block 4 (which closes the

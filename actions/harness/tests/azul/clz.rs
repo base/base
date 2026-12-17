@@ -44,15 +44,19 @@ async fn azul_clz_op_code() {
     let contract_addr = TEST_ACCOUNT_ADDRESS.create(0);
 
     // ── Block 1 (ts=2, pre-fork): deploy CLZ probe contract ──────────
-    let deploy_tx =
-        env.create_tx(TxKind::Create, Bytes::from_static(&CLZ_INIT_CODE), U256::ZERO, 100_000);
+    let deploy_tx = env.sequencer.create_tx(
+        TxKind::Create,
+        Bytes::from_static(&CLZ_INIT_CODE),
+        U256::ZERO,
+        100_000,
+    );
     let block1 = env.sequencer.build_next_block_with_transactions(vec![deploy_tx]).await;
 
     // Verify the contract code was deployed.
     assert!(env.sequencer.has_code(contract_addr), "deployed contract must have non-empty code");
 
     // ── Block 2 (ts=4, pre-fork): call CLZ(1) — must abort ──────────
-    let call_pre = env.create_tx(
+    let call_pre = env.sequencer.create_tx(
         TxKind::Call(contract_addr),
         Bytes::from_static(&CLZ_INPUT_ONE),
         U256::ZERO,
@@ -68,7 +72,7 @@ async fn azul_clz_op_code() {
     );
 
     // ── Block 3 (ts=6, post-fork): call CLZ(1) — must succeed ───────
-    let call_one = env.create_tx(
+    let call_one = env.sequencer.create_tx(
         TxKind::Call(contract_addr),
         Bytes::from_static(&CLZ_INPUT_ONE),
         U256::ZERO,
@@ -91,7 +95,7 @@ async fn azul_clz_op_code() {
     }
 
     // ── Block 4 (ts=8, post-fork): call CLZ(0x8000…0) — result = 0 ──
-    let call_high = env.create_tx(
+    let call_high = env.sequencer.create_tx(
         TxKind::Call(contract_addr),
         Bytes::from_static(&CLZ_INPUT_HIGH_BIT),
         U256::ZERO,
@@ -113,5 +117,11 @@ async fn azul_clz_op_code() {
     }
 
     // ── Batch and derive all 4 blocks ────────────────────────────────
-    env.derive_blocks([block1, block2, block3, block4], 4, "Base V1").await;
+    env.verifier.initialize().await;
+    env.derive_blocks([block1, block2, block3, block4]).await;
+    assert_eq!(
+        env.verifier.l2_safe_number(),
+        4,
+        "all 4 L2 blocks must derive through the Base V1 boundary"
+    );
 }

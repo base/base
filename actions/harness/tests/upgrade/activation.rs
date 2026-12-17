@@ -1,9 +1,6 @@
 //! Action tests for upgrade activation gating and cascade semantics.
 
-use base_action_harness::{
-    ActionTestHarness, BatcherConfig, DerivationEnv, L1MinerConfig, SharedL1Chain,
-    TestRollupConfigBuilder,
-};
+use base_action_harness::{BatcherConfig, DerivationEnv, TestRollupConfigBuilder};
 use base_common_genesis::UpgradeConfig;
 
 // ---------------------------------------------------------------------------
@@ -263,27 +260,19 @@ async fn span_batch_rejected_before_delta() {
     let upgrades = UpgradeConfig { canyon_time: Some(0), ..Default::default() };
     let rollup_cfg =
         TestRollupConfigBuilder::base_mainnet(&span_cfg).with_upgrades(upgrades).build();
-    let mut h = ActionTestHarness::new(L1MinerConfig::default(), rollup_cfg);
+    let mut env = DerivationEnv::new(rollup_cfg, span_cfg);
 
-    let l1_chain = SharedL1Chain::from_blocks(h.l1.chain().to_vec());
-    let mut builder = h.create_l2_sequencer(l1_chain);
-
-    let blocks = [
-        builder.build_next_block_with_single_transaction().await,
-        builder.build_next_block_with_single_transaction().await,
-    ];
-    h.submit_span_batch_zlib_calldata(&span_cfg, &blocks, 0)
+    let blocks = env.sequencer.build_next_blocks_with_single_transactions(2).await;
+    env.harness
+        .submit_span_batch_zlib_calldata(&env.batcher_cfg, &blocks, 0)
         .expect("pre-Delta zlib Span fixture submission");
+    env.chain.push(env.harness.l1.tip().clone());
 
-    let (mut node, _chain) = h.create_test_rollup_node_from_sequencer(
-        &mut builder,
-        SharedL1Chain::from_blocks(h.l1.chain().to_vec()),
-    );
-    node.initialize().await;
-    node.run_until_idle().await;
+    env.verifier.initialize().await;
+    env.verifier.run_until_idle().await;
 
     assert_eq!(
-        node.l2_safe_number(),
+        env.verifier.l2_safe_number(),
         0,
         "no blocks should be derived: Span batch rejected before Delta"
     );
@@ -298,27 +287,19 @@ async fn span_batch_derives_after_delta() {
         UpgradeConfig { canyon_time: Some(0), delta_time: Some(0), ..Default::default() };
     let rollup_cfg =
         TestRollupConfigBuilder::base_mainnet(&span_cfg).with_upgrades(upgrades).build();
-    let mut h = ActionTestHarness::new(L1MinerConfig::default(), rollup_cfg);
+    let mut env = DerivationEnv::new(rollup_cfg, span_cfg);
 
-    let l1_chain = SharedL1Chain::from_blocks(h.l1.chain().to_vec());
-    let mut builder = h.create_l2_sequencer(l1_chain);
-
-    let blocks = [
-        builder.build_next_block_with_single_transaction().await,
-        builder.build_next_block_with_single_transaction().await,
-    ];
-    h.submit_span_batch_zlib_calldata(&span_cfg, &blocks, 0)
+    let blocks = env.sequencer.build_next_blocks_with_single_transactions(2).await;
+    env.harness
+        .submit_span_batch_zlib_calldata(&env.batcher_cfg, &blocks, 0)
         .expect("post-Delta zlib Span fixture submission");
+    env.chain.push(env.harness.l1.tip().clone());
 
-    let (mut node, _chain) = h.create_test_rollup_node_from_sequencer(
-        &mut builder,
-        SharedL1Chain::from_blocks(h.l1.chain().to_vec()),
-    );
-    node.initialize().await;
-    let derived = node.run_until_idle().await;
+    env.verifier.initialize().await;
+    let derived = env.verifier.run_until_idle().await;
 
     assert_eq!(derived, 2, "expected 2 L2 blocks derived from span batch");
-    assert_eq!(node.l2_safe_number(), 2, "safe head should advance to block 2");
+    assert_eq!(env.verifier.l2_safe_number(), 2, "safe head should advance to block 2");
 }
 
 /// Control test: with Fjord active, `SingleBatch` (the default encoding) derives
@@ -333,7 +314,7 @@ async fn single_batch_derives_with_fjord() {
 
     for _ in 0..2 {
         let block = env.sequencer.build_next_block_with_single_transaction().await;
-        env.batch_and_mine(block).await;
+        env.submit_l2_blocks([block]).await;
     }
 
     env.verifier.initialize().await;
@@ -383,7 +364,7 @@ async fn jovian_derivation_crosses_activation_boundary() {
             env.sequencer.build_next_block_with_single_transaction().await
         };
         block_hashes[i as usize] = block.header.hash_slow();
-        env.batch_and_mine(block).await;
+        env.submit_l2_blocks([block]).await;
     }
 
     // The Jovian activation block (block 3) has upgrade deposit transactions

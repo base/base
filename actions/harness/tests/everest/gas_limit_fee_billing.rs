@@ -7,7 +7,7 @@ use alloy_primitives::{Address, Bytes, TxKind, U256};
 use base_action_harness::DerivationEnv;
 use base_common_consensus::{BaseBlock, BaseReceipt};
 
-use crate::env::{EVEREST_ACTIVATION_TIMESTAMP, everest_env};
+use crate::env::{EVEREST_ACTIVATION_TIMESTAMP, everest_env, receipts};
 
 /// Gas limit of the transfers, far above the 21 000 a plain transfer consumes.
 const TRANSFER_GAS_LIMIT: u64 = 100_000;
@@ -16,8 +16,12 @@ const TRANSFER_GAS_USED: u64 = 21_000;
 
 /// Builds the next block with one over-provisioned transfer from the harness test account.
 async fn build_block_with_transfer(env: &mut DerivationEnv) -> BaseBlock {
-    let tx =
-        env.create_tx(TxKind::Call(Address::ZERO), Bytes::new(), U256::from(1), TRANSFER_GAS_LIMIT);
+    let tx = env.sequencer.create_tx(
+        TxKind::Call(Address::ZERO),
+        Bytes::new(),
+        U256::from(1),
+        TRANSFER_GAS_LIMIT,
+    );
     env.sequencer.build_next_block_with_transactions(vec![tx]).await
 }
 
@@ -51,7 +55,7 @@ async fn everest_bills_transfers_for_their_gas_limit_and_derives() {
         [(&pre_everest, TRANSFER_GAS_USED), (&everest, TRANSFER_GAS_LIMIT)]
     {
         let number = block.header.number;
-        let (deposits, user) = env.receipts(block);
+        let (deposits, user) = receipts(&env.sequencer, block);
         assert!(user.iter().all(TxReceipt::status), "block {number}: transfer must succeed");
         let (deposit_gas, user_gas) = gas_per_transaction(&deposits, &user);
         assert_eq!(
@@ -77,5 +81,11 @@ async fn everest_bills_transfers_for_their_gas_limit_and_derives() {
     }
 
     let everest_number = everest.header.number;
-    env.derive_blocks([pre_everest, everest], everest_number, "Everest").await;
+    env.verifier.initialize().await;
+    env.derive_blocks([pre_everest, everest]).await;
+    assert_eq!(
+        env.verifier.l2_safe_number(),
+        everest_number,
+        "all {everest_number} L2 blocks must derive through the Everest boundary"
+    );
 }

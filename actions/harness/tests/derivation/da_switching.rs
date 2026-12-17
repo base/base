@@ -17,7 +17,7 @@ async fn calldata_then_blob_batches_derive_in_order() {
     // Blocks 1-3: submit as calldata.
     for _ in 1..=3u64 {
         let block = env.sequencer.build_next_block_with_single_transaction().await;
-        env.batch_and_mine(block).await;
+        env.submit_l2_blocks([block]).await;
     }
 
     // Blocks 4-6: submit as blobs, from a second batcher that starts after block 3.

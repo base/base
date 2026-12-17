@@ -70,7 +70,7 @@ async fn multiple_l1_blocks_each_derive_one_l2_block() {
     // all three blocks (timestamps 2, 4, 6 s) stay in epoch 0 (genesis, ts=0).
     for _ in 1..=L2_BLOCK_COUNT {
         let block = env.sequencer.build_next_block_with_single_transaction().await;
-        env.batch_and_mine(block).await;
+        env.submit_l2_blocks([block]).await;
     }
     env.verifier.initialize().await;
 
@@ -104,8 +104,9 @@ async fn batch_in_orphaned_l1_block_is_not_derived() {
     // Encode L2 block 1 and mine L1 block 1 containing the batcher frame,
     // without showing L1 block 1 to the verifier.
     let block = env.sequencer.build_next_block_with_single_transaction().await;
-    env.batcher.push_block(block);
-    env.batcher.advance(&mut env.harness.l1).await;
+    let batcher = env.create_batcher();
+    batcher.push_block(block);
+    batcher.advance(&mut env.harness.l1).await;
 
     // Reorg L1 back to genesis; mine an empty replacement block 1'. The
     // verifier's chain only ever holds the post-reorg fork, so the orphaned
@@ -286,17 +287,18 @@ async fn orphaned_partial_channel_does_not_combine_with_canonical_remainder() {
     let mut env = DerivationEnv::new(rollup_cfg, batcher_cfg);
 
     let block = env.sequencer.build_next_block_with_single_transaction().await;
-    env.batcher.push_block(block);
-    env.batcher.encode_only().await;
+    let batcher = env.create_batcher();
+    batcher.push_block(block);
+    batcher.encode_only().await;
     assert!(
-        env.batcher.pending_count() >= 2,
+        batcher.pending_count() >= 2,
         "test requires at least two frames; got {}",
-        env.batcher.pending_count()
+        batcher.pending_count()
     );
 
-    env.batcher.stage_n_submissions(&mut env.harness.l1, 1);
+    batcher.stage_n_submissions(&mut env.harness.l1, 1);
     env.harness.l1.mine_block();
-    env.batcher.observe_l1_block(env.harness.l1.tip()).await;
+    batcher.observe_l1_block(env.harness.l1.tip()).await;
     env.chain.push(env.harness.l1.tip().clone());
 
     env.verifier.initialize().await;
@@ -307,11 +309,11 @@ async fn orphaned_partial_channel_does_not_combine_with_canonical_remainder() {
     env.harness.l1.reorg_to(0).expect("reorg to genesis");
     env.chain.truncate_to(0);
 
-    let remaining = env.batcher.pending_count();
+    let remaining = batcher.pending_count();
     assert!(remaining > 0, "test requires canonical remainder frames");
-    env.batcher.stage_n_submissions(&mut env.harness.l1, remaining);
+    batcher.stage_n_submissions(&mut env.harness.l1, remaining);
     env.harness.l1.mine_block();
-    env.batcher.observe_l1_block(env.harness.l1.tip()).await;
+    batcher.observe_l1_block(env.harness.l1.tip()).await;
     env.chain.push(env.harness.l1.tip().clone());
 
     env.verifier.act_reset(env.harness.l2_genesis()).await;
@@ -400,7 +402,7 @@ async fn reorg_flip_flop_empty_middle_fork() {
 
     // --- Fork A: mine A1 (batch for L2 block 1) and A2 (batch for L2 block 2). ---
     for block in [block1.clone(), block2.clone()] {
-        env.batch_and_mine(block).await;
+        env.submit_l2_blocks([block]).await;
     }
 
     env.verifier.initialize().await;
@@ -687,7 +689,7 @@ async fn batcher_key_rotation_accepts_new_batcher() {
 
     // --- L1 blocks 1-2: batcher A submits → L2 blocks 1-2 derived. ---
     for block in [block1, block2] {
-        env.batch_and_mine(block).await;
+        env.submit_l2_blocks([block]).await;
     }
 
     // --- L1 block 3: rotation log only, no batch. ---
@@ -769,7 +771,7 @@ async fn multi_l2_per_l1_epoch() {
 
     for _ in 1..=L2_COUNT {
         let block = env.sequencer.build_next_block_with_single_transaction().await;
-        env.batch_and_mine(block).await;
+        env.submit_l2_blocks([block]).await;
     }
 
     env.verifier.initialize().await;
@@ -880,7 +882,7 @@ async fn multi_epoch_sequence() {
 
     // Batch each L2 block into a separate L1 inclusion block.
     for block in blocks {
-        env.batch_and_mine(block).await;
+        env.submit_l2_blocks([block]).await;
     }
 
     env.verifier.initialize().await;
@@ -938,7 +940,7 @@ async fn deep_reorg_multi_block() {
 
     // Submit each block's batch individually and mine an L1 block for each.
     for block in &blocks {
-        env.batch_and_mine(block.clone()).await;
+        env.submit_l2_blocks([block.clone()]).await;
     }
     env.verifier.initialize().await;
 
@@ -1309,7 +1311,7 @@ async fn l2_finalized_advances_via_l1_finalized_signal() {
     let block2 = env.sequencer.build_next_block_with_single_transaction().await;
 
     for block in [block1, block2] {
-        env.batch_and_mine(block).await;
+        env.submit_l2_blocks([block]).await;
     }
 
     env.verifier.initialize().await;
@@ -1584,7 +1586,7 @@ async fn batcher_config_update_rolled_back_on_reorg() {
 
     // --- Phase 2: Derive blocks 1-2 with batcher A (L1 blocks 1-2). ---
     for block in [block1, block2] {
-        env.batch_and_mine(block).await;
+        env.submit_l2_blocks([block]).await;
     }
 
     // --- Phase 3: Rotate config (L1 block 3 — config update log only). ---
@@ -1677,8 +1679,9 @@ async fn out_of_order_singular_batches_reordered_by_batch_queue() {
 
     // L1 block 2: carry the batch for L2 block 1 (the expected-next batch).
     // Do NOT push block 2 yet — let the pipeline see only block 1 first.
-    env.batcher.push_block(block1);
-    env.batcher.advance(&mut env.harness.l1).await;
+    let batcher = env.create_batcher();
+    batcher.push_block(block1);
+    batcher.advance(&mut env.harness.l1).await;
 
     env.verifier.initialize().await;
 
@@ -1742,8 +1745,9 @@ async fn pipeline_idle_before_l1_signal_derives_after() {
     let mut env = DerivationEnv::new(rollup_cfg, batcher_cfg);
 
     let block1 = env.sequencer.build_next_block_with_single_transaction().await;
-    env.batcher.push_block(block1);
-    env.batcher.advance(&mut env.harness.l1).await;
+    let batcher = env.create_batcher();
+    batcher.push_block(block1);
+    batcher.advance(&mut env.harness.l1).await;
     // Do NOT push block 1 yet — initialize with chain having only genesis.
     env.verifier.initialize().await;
 
