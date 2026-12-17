@@ -425,7 +425,7 @@ where
         // epoch rejects a validity admission validated before the change landed.
         let delegated = if diffs.iter().any(|diff| diff.code_changed) {
             let mut validity = self.validity.pool.write();
-            validity.usage.apply_code_changes(
+            validity.apply_code_changes(
                 diffs.iter().filter(|diff| diff.code_changed).map(|diff| diff.address),
             );
             diffs
@@ -473,7 +473,7 @@ where
         // A code change may have gone unrecorded with the skipped updates, so
         // in-flight validity admissions must not trust their validation snapshot.
         let mut validity = self.validity.pool.write();
-        validity.usage.forget_code_changes();
+        validity.forget_code_changes();
         let mut dropped = self.guard.write().invalidate_all();
         // Ordinary validity transactions are not guard-tracked; take the whole
         // validity pool so a lost code change cannot leave them delegated.
@@ -1378,7 +1378,6 @@ where
                     && lane_store
                         .pool
                         .read()
-                        .usage
                         .sender_code_changed_since(validated.sender(), snapshot.code_epoch)
                 {
                     return Err(PoolError::other(
@@ -2551,7 +2550,7 @@ where
             if reorg {
                 // A reorg can replace the code a validity admission validated
                 // against, so in-flight admissions must reject their snapshot.
-                self.validity.pool.write().usage.forget_code_changes();
+                self.validity.pool.write().forget_code_changes();
             }
             let account_lanes = changed_nonces
                 .into_iter()

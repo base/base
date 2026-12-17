@@ -305,7 +305,7 @@ pub(crate) struct ValidationSnapshot {
 /// live transactions, and each sender's summed `cost()` against its balance for
 /// coinbase tip backing.
 #[derive(Debug, Default)]
-pub(crate) struct SidecarUsage {
+struct SidecarUsage {
     size: usize,
     per_sender: HashMap<Address, usize>,
     sender_ids: SidecarSenderIds,
@@ -409,7 +409,7 @@ impl SidecarUsage {
     /// epoch. Pruning is batched so the map holds at most two windows; a hard
     /// entry cap fails closed by dropping the history and recording the
     /// overflow epoch.
-    pub(crate) fn apply_code_changes(&mut self, addresses: impl IntoIterator<Item = Address>) {
+    fn apply_code_changes(&mut self, addresses: impl IntoIterator<Item = Address>) {
         let mut addresses = addresses.into_iter().peekable();
         if addresses.peek().is_none() {
             return;
@@ -436,7 +436,7 @@ impl SidecarUsage {
 
     /// Distrusts every validation in flight, for when a code change may have
     /// gone unrecorded.
-    pub(crate) fn forget_code_changes(&mut self) {
+    fn forget_code_changes(&mut self) {
         self.code_epoch += RECENT_CODE_CHANGE_BATCHES as u64 + 1;
         self.recent_code_changes.clear();
         self.recent_code_changes.shrink_to_fit();
@@ -445,7 +445,7 @@ impl SidecarUsage {
 
     /// Whether the code of `sender` changed after `epoch`, or whether changes
     /// since then are no longer retained.
-    pub(crate) fn sender_code_changed_since(&self, sender: Address, epoch: u64) -> bool {
+    fn sender_code_changed_since(&self, sender: Address, epoch: u64) -> bool {
         if self.code_epoch.saturating_sub(epoch) > RECENT_CODE_CHANGE_BATCHES as u64 {
             return true;
         }
@@ -697,7 +697,7 @@ pub(crate) struct TwoDNoncePool<T: BasePooledTx> {
     hashes: B256Map<Arc<ValidPoolTransaction<T>>>,
     price_bump_config: PriceBumpConfig,
     limits: SidecarLimits,
-    pub(crate) usage: SidecarUsage,
+    usage: SidecarUsage,
     /// Whether transactions sequenced on the account's protocol nonce (nonce
     /// key zero, including non-Base types) are stored in `(sender, 0)`
     /// lanes. The Base transaction sidecar rejects them; the validity pool accepts them.
@@ -1610,6 +1610,24 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             balance_epoch: self.usage.balance_epoch,
             code_epoch: self.usage.code_epoch,
         }
+    }
+
+    /// Records a batch of accounts whose code changed, advancing the
+    /// code-change epoch.
+    pub(crate) fn apply_code_changes(&mut self, addresses: impl IntoIterator<Item = Address>) {
+        self.usage.apply_code_changes(addresses);
+    }
+
+    /// Distrusts every validation in flight, for when a code change may have
+    /// gone unrecorded.
+    pub(crate) fn forget_code_changes(&mut self) {
+        self.usage.forget_code_changes();
+    }
+
+    /// Whether `sender`'s code changed after `epoch`, or whether changes since
+    /// then are no longer retained.
+    pub(crate) fn sender_code_changed_since(&self, sender: Address, epoch: u64) -> bool {
+        self.usage.sender_code_changed_since(sender, epoch)
     }
 
     /// Records a batch of current account balances, which back the coinbase
