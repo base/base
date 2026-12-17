@@ -56,7 +56,7 @@ pub use journal::JournalStorageProvider;
 #[cfg(feature = "evm2")]
 mod evm2_compat;
 #[cfg(feature = "evm2")]
-pub use evm2_compat::{Evm2TxOrigin, IntoEvm2PrecompileResult};
+pub use evm2_compat::IntoEvm2PrecompileResult;
 
 #[cfg(feature = "evm2")]
 mod evm2_provider;

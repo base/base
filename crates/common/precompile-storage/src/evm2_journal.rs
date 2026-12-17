@@ -25,7 +25,6 @@ use evm2::{
 
 use crate::{
     error::{BasePrecompileError, Result},
-    evm2_compat::Evm2TxOrigin,
     neutral::{AccountInfo, Bytecode, CheckpointStack},
     provider::{PrecompileStorageProvider, validate_loaded_code_presence},
 };
@@ -54,11 +53,7 @@ pub struct Evm2JournalStorageProvider<'e, 'db, T: EvmTypes> {
     checkpoints: CheckpointStack<StateCheckpoint>,
 }
 
-impl<'e, 'db, T> Evm2JournalStorageProvider<'e, 'db, T>
-where
-    T: EvmTypes,
-    T::EvmExt: Evm2TxOrigin,
-{
+impl<'e, 'db, T: EvmTypes> Evm2JournalStorageProvider<'e, 'db, T> {
     /// Builds a gas-free provider over `evm`, attributing storage access to `caller`. Block
     /// metadata and the transaction origin are snapshotted from the EVM.
     pub fn new(evm: &'e mut Evm<'db, T>, caller: Address) -> Self {
@@ -67,7 +62,7 @@ where
         let timestamp = block.timestamp;
         let beneficiary = block.beneficiary;
         let chain_id = evm.version().chain_id;
-        let origin = evm.ext().tx_origin();
+        let origin = evm.tx_env().origin;
         Self {
             evm,
             database_error: None,
@@ -185,16 +180,19 @@ impl<T: EvmTypes> PrecompileStorageProvider for Evm2JournalStorageProvider<'_, '
     fn sstore(&mut self, address: Address, key: U256, value: U256) -> Result<()> {
         // Writing only mutates storage; it deliberately does not change nonce/balance/code. Code-less
         // enshrined system accounts that hold persistent storage (e.g. the 2D `NonceManager`) are
-        // made EIP-161-non-empty out of band by the Everest transition's code stub. The write
-        // touches the account, as revm's sstore does; evm2's host sstore does not.
-        // Expects a non-empty target (enshrined accounts carry code stubs): evm2 finalizes a write
-        // to an absent account differently from revm.
+        // made EIP-161-non-empty out of band by the Everest transition's code stub. Materialize
+        // and touch the account so EIP-161 finalization clears an empty or absent target and its
+        // written slots, matching revm's sstore.
         self.load_account(address, false)?;
-        self.evm
-            .state_mut()
-            .account(&address)
-            .map_err(|error| Self::database_failure(&mut self.database_error, error))?
-            .touch();
+        {
+            let mut account = self
+                .evm
+                .state_mut()
+                .account(&address)
+                .map_err(|error| Self::database_failure(&mut self.database_error, error))?;
+            account.get_or_insert();
+            account.touch();
+        }
         Host::<T>::sstore(self.evm, &address, &key, &value, false)
             .map(|_| ())
             .map_err(|error| Self::database_failure(&mut self.database_error, error))
@@ -282,15 +280,18 @@ impl<T: EvmTypes> PrecompileStorageProvider for Evm2JournalStorageProvider<'_, '
 
 #[cfg(test)]
 mod tests {
+    use core::fmt;
+
     use alloy_consensus::transaction::Recovered;
     #[cfg(feature = "revm")]
     use alloy_evm::{EvmInternals, eth::EthEvmContext};
-    use alloy_primitives::Bytes;
+    use alloy_primitives::{Bytes, b256};
     use evm2::{
-        BaseEvmTypes, Precompiles, SpecId,
+        AccountInfo as Evm2AccountInfo, BaseEvmTypes, Precompiles, SpecId,
+        bytecode::Bytecode as Evm2Bytecode,
         env::BlockEnv,
         ethereum::TxEnvelope,
-        evm::InMemoryDB,
+        evm::{Database, Db, InMemoryDB},
         registry::{TxRegistry, handler},
     };
     #[cfg(feature = "revm")]
@@ -404,5 +405,196 @@ mod tests {
         assert_eq!(provider.sload(ADDR, SLOT).unwrap(), U256::from(1));
         provider.checkpoint_commit();
         assert_eq!(provider.sload(ADDR, SLOT).unwrap(), U256::from(1));
+    }
+
+    #[test]
+    fn origin_reads_tx_env_origin() {
+        let origin = Address::repeat_byte(0x99);
+        let mut evm = Evm::<BaseEvmTypes>::new(
+            SpecId::OSAKA,
+            BlockEnv::<BaseEvmTypes>::default(),
+            TxRegistry::new(),
+            InMemoryDB::default(),
+            Precompiles::base(SpecId::OSAKA),
+        );
+        evm.tx_env_mut().origin = origin;
+        assert_eq!(Evm2JournalStorageProvider::new(&mut evm, Address::ZERO).origin(), origin);
+    }
+
+    #[derive(Debug)]
+    struct CountingDbError(u32);
+
+    impl fmt::Display for CountingDbError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "db failure #{}", self.0)
+        }
+    }
+
+    impl core::error::Error for CountingDbError {}
+
+    #[derive(Default)]
+    struct FailingDb {
+        calls: u32,
+    }
+
+    impl FailingDb {
+        fn next_err(&mut self) -> CountingDbError {
+            self.calls += 1;
+            CountingDbError(self.calls)
+        }
+    }
+
+    impl Database for FailingDb {
+        type Error = CountingDbError;
+
+        fn get_account(
+            &mut self,
+            _address: &Address,
+        ) -> core::result::Result<Option<Evm2AccountInfo>, Self::Error> {
+            Err(self.next_err())
+        }
+
+        fn get_code_by_hash(
+            &mut self,
+            _code_hash: &B256,
+        ) -> core::result::Result<Evm2Bytecode, Self::Error> {
+            Err(self.next_err())
+        }
+
+        fn get_storage(
+            &mut self,
+            _address: &Address,
+            _key: &U256,
+        ) -> core::result::Result<U256, Self::Error> {
+            Err(self.next_err())
+        }
+
+        fn get_block_hash(&mut self, _number: &U256) -> core::result::Result<B256, Self::Error> {
+            Err(self.next_err())
+        }
+    }
+
+    #[test]
+    fn take_database_error_latches_first_failure_and_clears_on_take() {
+        let mut evm = Evm::<BaseEvmTypes>::new(
+            SpecId::OSAKA,
+            BlockEnv::<BaseEvmTypes>::default(),
+            TxRegistry::new(),
+            Db::new(FailingDb::default()),
+            Precompiles::base(SpecId::OSAKA),
+        );
+        let mut provider = Evm2JournalStorageProvider::new(&mut evm, Address::ZERO);
+        assert_eq!(provider.take_database_error(), None);
+
+        assert!(matches!(provider.sload(ADDR, SLOT), Err(BasePrecompileError::Fatal(_))));
+        assert!(matches!(
+            provider.sload(Address::repeat_byte(0x43), SLOT),
+            Err(BasePrecompileError::Fatal(_))
+        ));
+        assert_eq!(provider.take_database_error().as_deref(), Some("db failure #1"));
+        assert_eq!(provider.take_database_error(), None);
+
+        assert!(matches!(
+            provider.sload(Address::repeat_byte(0x44), SLOT),
+            Err(BasePrecompileError::Fatal(_))
+        ));
+        assert_eq!(provider.take_database_error().as_deref(), Some("db failure #3"));
+    }
+
+    #[test]
+    fn sload_warms_account_and_returns_stored_value() {
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(&ADDR, Evm2AccountInfo::default());
+        db.insert_account_storage(&ADDR, &SLOT, &U256::from(77));
+        let mut evm = Evm::<BaseEvmTypes>::new(
+            SpecId::OSAKA,
+            BlockEnv::<BaseEvmTypes>::default(),
+            TxRegistry::new(),
+            db,
+            Precompiles::base(SpecId::OSAKA),
+        );
+        let value =
+            Evm2JournalStorageProvider::new(&mut evm, Address::ZERO).sload(ADDR, SLOT).unwrap();
+        assert_eq!(value, U256::from(77));
+        let account = Host::<BaseEvmTypes>::load_account(&mut evm, &ADDR, false, false).unwrap();
+        assert!(!account.is_cold, "sload must warm the account");
+    }
+
+    #[test]
+    fn with_account_info_normalizes_zero_code_hash_to_keccak_empty() {
+        let mut evm = Evm::<BaseEvmTypes>::new(
+            SpecId::OSAKA,
+            BlockEnv::<BaseEvmTypes>::default(),
+            TxRegistry::new(),
+            InMemoryDB::default(),
+            Precompiles::base(SpecId::OSAKA),
+        );
+        let mut provider = Evm2JournalStorageProvider::new(&mut evm, Address::ZERO);
+        let mut seen = None;
+        provider
+            .with_account_info(ADDR, &mut |info| {
+                seen = Some(info.code_hash);
+            })
+            .unwrap();
+        assert_eq!(seen, Some(KECCAK256_EMPTY));
+        assert_eq!(provider.gas_used(), 0);
+    }
+
+    #[test]
+    fn transient_storage_events_and_keccak_are_gas_free() {
+        let mut evm = Evm::<BaseEvmTypes>::new(
+            SpecId::OSAKA,
+            BlockEnv::<BaseEvmTypes>::default(),
+            TxRegistry::new(),
+            InMemoryDB::default(),
+            Precompiles::base(SpecId::OSAKA),
+        );
+        let mut provider = Evm2JournalStorageProvider::new(&mut evm, Address::ZERO);
+
+        provider.tstore(ADDR, SLOT, U256::from(123)).unwrap();
+        assert_eq!(provider.tload(ADDR, SLOT).unwrap(), U256::from(123));
+        assert_eq!(provider.tload_unmetered(ADDR, SLOT).unwrap(), U256::from(123));
+
+        let event = LogData::new_unchecked(
+            alloc::vec![b256!(
+                "0x2222222222222222222222222222222222222222222222222222222222222222"
+            )],
+            Bytes::from_static(b"log"),
+        );
+        provider.emit_event(ADDR, event).unwrap();
+
+        assert_eq!(provider.metered_keccak256(b"hello").unwrap(), keccak256(b"hello"));
+        assert_eq!(provider.gas_used(), 0);
+        assert_eq!(provider.gas_limit(), u64::MAX);
+    }
+
+    /// An sstore to an absent account materializes and touches it so EIP-161 finalization wipes
+    /// the written slot instead of persisting orphan storage, matching revm.
+    #[test]
+    fn sstore_on_absent_account_does_not_persist_orphan_storage() {
+        let registry = TxRegistry::new().with_handler(
+            0,
+            |tx: &TxEnvelope| Some(tx),
+            handler(
+                |_| Ok(()),
+                move |req, ()| {
+                    Evm2JournalStorageProvider::new(req.host, Address::ZERO)
+                        .sstore(ADDR, SLOT, U256::from(99))
+                        .unwrap();
+                    Ok(evm2::TxResult::<BaseEvmTypes>::default())
+                },
+            ),
+        );
+        let mut evm = Evm::<BaseEvmTypes>::new(
+            SpecId::OSAKA,
+            BlockEnv::<BaseEvmTypes>::default(),
+            registry,
+            InMemoryDB::default(),
+            Precompiles::base(SpecId::OSAKA),
+        );
+        let tx = Recovered::new_unchecked(TxEnvelope::Legacy(Default::default()), Address::ZERO);
+        let _ = evm.transact(&tx).unwrap().commit();
+        let slot = Host::<BaseEvmTypes>::sload(&mut evm, &ADDR, &SLOT, false).unwrap();
+        assert_eq!(slot.value, U256::ZERO, "EIP-161 must wipe slots written to an absent account");
     }
 }

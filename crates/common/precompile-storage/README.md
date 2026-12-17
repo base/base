@@ -42,9 +42,6 @@ An engine's precompile frame rebuilds its gas tracker from the returned `Precomp
 `gas_used` above the limit, or an out-of-gas halt, consumes all call gas. A fatal error aborts
 execution.
 
-evm2 precompile dispatch does not see the transaction environment, so the EVM's instance
-extension must implement `Evm2TxOrigin` to supply `tx.origin`.
-
 ## Slot Derivation Rules
 
 ### Auto-allocation

@@ -18,7 +18,6 @@ use evm2::{
 
 use crate::{
     error::{BasePrecompileError, Result},
-    evm2_compat::Evm2TxOrigin,
     neutral::{AccountInfo, Bytecode, CheckpointStack},
     provider::{
         KECCAK256_GAS, KECCAK256_WORD_GAS, PrecompileStorageProvider, StorageFeatures,
@@ -49,11 +48,7 @@ pub struct Evm2PrecompileStorageProvider<'e, 'db, T: EvmTypes> {
     checkpoints: CheckpointStack<StateCheckpoint>,
 }
 
-impl<'e, 'db, T> Evm2PrecompileStorageProvider<'e, 'db, T>
-where
-    T: EvmTypes,
-    T::EvmExt: Evm2TxOrigin,
-{
+impl<'e, 'db, T: EvmTypes> Evm2PrecompileStorageProvider<'e, 'db, T> {
     /// Builds the provider for the precompile call described by `message`.
     ///
     /// `gas_params` drives all EIP-2929/2200/3529 cost calculations.
@@ -68,7 +63,7 @@ where
         let timestamp = block.timestamp;
         let beneficiary = block.beneficiary;
         let chain_id = evm.version().chain_id;
-        let origin = evm.ext().tx_origin();
+        let origin = evm.tx_env().origin;
 
         Self {
             evm,
@@ -240,11 +235,14 @@ where
         }
         self.atomically(|this| {
             this.load_account(address, false)?;
-            // revm's sstore touches the account (EIP-161); evm2's host sstore does not. Inside
-            // `atomically`, an out-of-gas revert also undoes the touch.
-            // Expects a non-empty target (enshrined accounts carry code stubs): evm2 finalizes a
-            // write to an absent account differently from revm.
-            this.evm.state_mut().account(&address).map_err(Self::host_failure)?.touch();
+            // revm's sstore materializes and touches the account (EIP-161); evm2's host sstore
+            // does neither. Inside `atomically`, an out-of-gas revert also undoes both.
+            {
+                let mut account =
+                    this.evm.state_mut().account(&address).map_err(Self::host_failure)?;
+                account.get_or_insert();
+                account.touch();
+            }
             let store = Host::<T>::sstore(this.evm, &address, &key, &value, false)
                 .map_err(Self::host_failure)?;
 
@@ -355,11 +353,13 @@ mod tests {
     use alloy_consensus::transaction::Recovered;
     #[cfg(feature = "revm")]
     use alloy_evm::{EvmInternals, eth::EthEvmContext, precompiles::PrecompileInput};
+    use alloy_primitives::{Bytes, b256, keccak256};
     use evm2::{
         BaseEvmTypes, Precompiles, SpecId, Version,
         env::BlockEnv,
         ethereum::TxEnvelope,
         evm::InMemoryDB,
+        interpreter::MessageKind,
         registry::{TxRegistry, handler},
     };
     #[cfg(feature = "revm")]
@@ -371,6 +371,7 @@ mod tests {
     use super::*;
     #[cfg(feature = "revm")]
     use crate::EvmPrecompileStorageProvider;
+    use crate::StorageCtx;
 
     /// An existing empty account (no nonce, balance or code) with one stored slot: the EIP-161
     /// case where whether a write touches the account decides if it is cleared.
@@ -402,7 +403,19 @@ mod tests {
         evm: &'e mut Evm<'db, BaseEvmTypes>,
         gas_limit: u64,
     ) -> Evm2PrecompileStorageProvider<'e, 'db, BaseEvmTypes> {
-        let message = Message::<BaseEvmTypes> { gas_limit, ..Default::default() };
+        provider_with_static(evm, gas_limit, false)
+    }
+
+    fn provider_with_static<'e, 'db>(
+        evm: &'e mut Evm<'db, BaseEvmTypes>,
+        gas_limit: u64,
+        is_static: bool,
+    ) -> Evm2PrecompileStorageProvider<'e, 'db, BaseEvmTypes> {
+        let message = Message::<BaseEvmTypes> {
+            gas_limit,
+            kind: if is_static { MessageKind::StaticCall } else { MessageKind::Call },
+            ..Default::default()
+        };
         Evm2PrecompileStorageProvider::new(
             evm,
             &message,
@@ -476,5 +489,208 @@ mod tests {
         assert!(slot.is_cold, "the slot warm must roll back");
         assert_eq!(slot.value, U256::from(5), "the write must roll back");
         assert!(!evm2_sstore_touched(3_000), "the touch must roll back");
+    }
+
+    #[test]
+    fn origin_reads_tx_env_origin() {
+        let origin = Address::repeat_byte(0x99);
+        let mut evm = evm2(InMemoryDB::default(), TxRegistry::new());
+        evm.tx_env_mut().origin = origin;
+        assert_eq!(provider(&mut evm, GAS).origin(), origin);
+    }
+
+    #[test]
+    fn sload_charges_cold_then_warm_and_oog_rolls_back_warming() {
+        let params = Version::base(SpecId::OSAKA).gas_params;
+        let warm = params.get(GasId::WarmStorageReadCost);
+        let cold = warm + params.get(GasId::ColdStorageAdditionalCost);
+
+        // OOG on cold sload rolls back both account and slot warming.
+        let mut evm = evm2(evm2_db(), TxRegistry::new());
+        assert_eq!(
+            provider(&mut evm, cold - 1).sload(ADDR, SLOT),
+            Err(BasePrecompileError::OutOfGas)
+        );
+        let account = Host::<BaseEvmTypes>::load_account(&mut evm, &ADDR, false, false).unwrap();
+        assert!(account.is_cold, "OOG sload must roll back account warming");
+        let slot = Host::<BaseEvmTypes>::sload(&mut evm, &ADDR, &SLOT, false).unwrap();
+        assert!(slot.is_cold, "OOG sload must roll back slot warming");
+
+        // Fresh EVM: cold read charges warm + cold, second read charges warm only.
+        let mut evm = evm2(evm2_db(), TxRegistry::new());
+        let mut p = provider(&mut evm, GAS);
+        assert_eq!(p.sload(ADDR, SLOT).unwrap(), U256::from(5));
+        assert_eq!(p.gas_used(), cold);
+        assert_eq!(p.sload(ADDR, SLOT).unwrap(), U256::from(5));
+        assert_eq!(p.gas_used(), cold + warm);
+    }
+
+    #[test]
+    fn sstore_static_precedes_stipend_and_clearing_records_refund() {
+        let params = Version::base(SpecId::OSAKA).gas_params;
+        let stipend = params.get(GasId::CallStipend);
+
+        // Static call takes precedence over the EIP-2200 CallStipend check and spends no gas.
+        let mut evm = evm2(evm2_db(), TxRegistry::new());
+        let mut static_p = provider_with_static(&mut evm, stipend, true);
+        assert_eq!(
+            static_p.sstore(ADDR, SLOT, U256::from(9)),
+            Err(BasePrecompileError::StaticCallViolation)
+        );
+        assert_eq!(static_p.gas_used(), 0);
+
+        // Non-static at exactly CallStipend halts out of gas before writing.
+        let mut low_p = provider(&mut evm, stipend);
+        assert_eq!(low_p.sstore(ADDR, SLOT, U256::from(9)), Err(BasePrecompileError::OutOfGas));
+        assert_eq!(low_p.gas_used(), 0);
+
+        // Clearing an existing non-zero slot records an EIP-3529 refund.
+        let mut p = provider(&mut evm, GAS);
+        p.sstore(ADDR, SLOT, U256::ZERO).unwrap();
+        assert!(p.gas_refunded() > 0, "clearing a pre-existing slot must record a refund");
+    }
+
+    #[test]
+    fn set_code_static_and_create_keccak_gas() {
+        let params = Version::base(SpecId::OSAKA).gas_params;
+        let code = Bytecode::new_legacy(Bytes::from_static(&[0x60, 0x00]));
+        let deposit_cost = params.get(GasId::CodeDepositCost) * code.len() as u64;
+        let create_and_hash = params.get(GasId::Create)
+            + KECCAK256_GAS
+            + KECCAK256_WORD_GAS * code.len().div_ceil(32) as u64;
+
+        // Static call rejects before spending gas.
+        let mut evm = evm2(InMemoryDB::default(), TxRegistry::new());
+        let mut static_p = provider_with_static(&mut evm, GAS, true);
+        assert_eq!(
+            static_p.set_code(ADDR, code.clone()),
+            Err(BasePrecompileError::StaticCallViolation)
+        );
+        assert_eq!(static_p.gas_used(), 0);
+
+        // Empty account pays deposit + CREATE + keccak.
+        let mut empty_evm = evm2(InMemoryDB::default(), TxRegistry::new());
+        let mut empty_p = provider(&mut empty_evm, GAS);
+        empty_p.set_code(ADDR, code.clone()).unwrap();
+        let empty_gas = empty_p.gas_used();
+        assert_eq!(empty_gas, deposit_cost + create_and_hash);
+
+        // Prefunded account (balance > 0, no code) pays the same as an empty account.
+        let mut prefunded_db = InMemoryDB::default();
+        prefunded_db.insert_account_info(
+            &ADDR,
+            evm2::AccountInfo { balance: U256::from(1), ..Default::default() },
+        );
+        let mut prefunded_evm = evm2(prefunded_db, TxRegistry::new());
+        let mut prefunded_p = provider(&mut prefunded_evm, GAS);
+        prefunded_p.set_code(ADDR, code).unwrap();
+        assert_eq!(prefunded_p.gas_used(), empty_gas);
+
+        // Account that already has code pays only the code deposit cost.
+        let mut coded_p = provider(&mut empty_evm, GAS);
+        coded_p.set_code(ADDR, Bytecode::new_legacy(Bytes::from_static(&[0x60, 0x01]))).unwrap();
+        assert_eq!(coded_p.gas_used(), deposit_cost);
+    }
+
+    #[test]
+    fn with_account_info_normalizes_zero_code_hash_to_keccak_empty() {
+        let params = Version::base(SpecId::OSAKA).gas_params;
+        let warm = params.get(GasId::WarmStorageReadCost);
+        let cold = warm + params.cold_account_additional_cost();
+
+        let mut evm = evm2(InMemoryDB::default(), TxRegistry::new());
+        let mut p = provider(&mut evm, GAS);
+        let mut seen_hash = None;
+        p.with_account_info(ADDR, &mut |info| {
+            seen_hash = Some(info.code_hash);
+        })
+        .unwrap();
+        assert_eq!(seen_hash, Some(KECCAK256_EMPTY));
+        assert_eq!(p.gas_used(), cold);
+
+        p.with_account_info(ADDR, &mut |_| {}).unwrap();
+        assert_eq!(p.gas_used(), cold + warm);
+    }
+
+    #[test]
+    fn with_account_code_rejects_missing_code_for_non_empty_hash() {
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(
+            &ADDR,
+            evm2::AccountInfo { code_hash: keccak256(b"missing"), ..Default::default() },
+        );
+        let mut evm = evm2(db, TxRegistry::new());
+        let result = provider(&mut evm, GAS).with_account_code(ADDR, &mut |_| {});
+        assert!(matches!(result, Err(BasePrecompileError::Fatal(_))), "{result:?}");
+    }
+
+    #[test]
+    fn emit_event_checks_static_and_charges_log_gas() {
+        let params = Version::base(SpecId::OSAKA).gas_params;
+        let event = LogData::new_unchecked(
+            alloc::vec![b256!(
+                "0x1111111111111111111111111111111111111111111111111111111111111111"
+            )],
+            Bytes::from_static(b"data"),
+        );
+        let expected_cost =
+            u64::from(LOG) + params.log_cost(event.topics().len() as u8, event.data.len());
+
+        let mut evm = evm2(InMemoryDB::default(), TxRegistry::new());
+        let mut static_p = provider_with_static(&mut evm, GAS, true);
+        assert_eq!(
+            static_p.emit_event(ADDR, event.clone()),
+            Err(BasePrecompileError::StaticCallViolation)
+        );
+        assert_eq!(static_p.gas_used(), 0);
+
+        assert_eq!(
+            provider(&mut evm, expected_cost - 1).emit_event(ADDR, event.clone()),
+            Err(BasePrecompileError::OutOfGas)
+        );
+
+        let mut p = provider(&mut evm, GAS);
+        p.emit_event(ADDR, event).unwrap();
+        assert_eq!(p.gas_used(), expected_cost);
+    }
+
+    /// An sstore to an absent account materializes and touches it so EIP-161 finalization wipes
+    /// the written slot instead of persisting orphan storage, matching revm.
+    #[test]
+    fn sstore_on_absent_account_does_not_persist_orphan_storage() {
+        let registry = TxRegistry::new().with_handler(
+            0,
+            |tx: &TxEnvelope| Some(tx),
+            handler(
+                |_| Ok(()),
+                move |req, ()| {
+                    provider(req.host, GAS).sstore(ADDR, SLOT, U256::from(99)).unwrap();
+                    Ok(evm2::TxResult::<BaseEvmTypes>::default())
+                },
+            ),
+        );
+        let mut evm = evm2(InMemoryDB::default(), registry);
+        let tx = Recovered::new_unchecked(TxEnvelope::Legacy(Default::default()), Address::ZERO);
+        let _ = evm.transact(&tx).unwrap().commit();
+        let slot = Host::<BaseEvmTypes>::sload(&mut evm, &ADDR, &SLOT, false).unwrap();
+        assert_eq!(slot.value, U256::ZERO, "EIP-161 must wipe slots written to an absent account");
+    }
+
+    #[test]
+    fn nested_checkpoints_and_storage_ctx_guard_unwind_in_lifo_order() {
+        let mut evm = evm2(InMemoryDB::default(), TxRegistry::new());
+        let mut p = provider(&mut evm, GAS);
+        StorageCtx::enter(&mut p, |ctx| {
+            let outer = ctx.checkpoint();
+            ctx.sstore(ADDR, SLOT, U256::from(1)).unwrap();
+            {
+                let _inner = ctx.checkpoint();
+                ctx.sstore(ADDR, SLOT, U256::from(2)).unwrap();
+                assert_eq!(ctx.sload(ADDR, SLOT).unwrap(), U256::from(2));
+            }
+            assert_eq!(ctx.sload(ADDR, SLOT).unwrap(), U256::from(1));
+            outer.commit();
+            assert_eq!(ctx.sload(ADDR, SLOT).unwrap(), U256::from(1));
+        });
     }
 }

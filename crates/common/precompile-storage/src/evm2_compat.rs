@@ -1,6 +1,5 @@
 //! Conversions between the engine-neutral precompile types and evm2.
 
-use alloy_primitives::Address;
 use evm2::{
     PrecompileError as Evm2PrecompileError, PrecompileHalt as Evm2PrecompileHalt,
     bytecode::Bytecode as Evm2Bytecode, interpreter::GasTracker,
@@ -25,16 +24,6 @@ impl From<Bytecode> for Evm2Bytecode {
             Bytecode::Eip7702(delegate) => Self::new_eip7702(delegate),
         }
     }
-}
-
-/// Supplies the executing transaction's origin (`tx.origin`) to native precompiles.
-///
-/// evm2 precompile dispatch receives only the frame message, not the transaction environment, so
-/// the EVM's instance extension (`EvmTypesHost::EvmExt`) carries the origin for the transaction
-/// currently executing.
-pub trait Evm2TxOrigin {
-    /// Returns the origin of the transaction currently executing.
-    fn tx_origin(&self) -> Address;
 }
 
 /// Converts a base [`PrecompileResult`] into the evm2 precompile result and frame gas.
@@ -80,14 +69,6 @@ mod tests {
 
     use super::*;
     use crate::PrecompileOutput;
-
-    /// The `BaseEvmTypes` extension is `()`, so the evm2 provider tests need it to report an
-    /// origin.
-    impl Evm2TxOrigin for () {
-        fn tx_origin(&self) -> Address {
-            Address::ZERO
-        }
-    }
 
     #[test]
     fn bytecode_round_trip_preserves_code_and_hash() {
