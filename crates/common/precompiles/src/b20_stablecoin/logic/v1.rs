@@ -676,57 +676,19 @@ mod tests {
     use alloy_sol_types::SolEvent;
     use base_precompile_storage::BasePrecompileError;
     use k256::ecdsa::SigningKey;
-    use rstest::{fixture, rstest};
 
+    use super::super::tests::token;
     use crate::{
-        B20StablecoinToken, FakePolicyAccounting, IB20, InMemoryTokenAccounting, PermitArgs,
-        PolicyVersion, Stablecoin, StablecoinV1, Token, TokenAccounting,
+        IB20, PermitArgs, Stablecoin, StablecoinV1, TestStablecoinToken, Token, TokenAccounting,
+        common::test_utils::fixtures::{ADMIN, ALICE, BOB, fund},
     };
 
-    const TOKEN: Address = Address::repeat_byte(0x22);
-    const ADMIN: Address = Address::repeat_byte(0xAD);
-    const ALICE: Address = Address::repeat_byte(0xA1);
-    const BOB: Address = Address::repeat_byte(0xB0);
     const CHAIN_ID: u64 = 8453;
     const LOGIC: StablecoinV1 = StablecoinV1;
 
     // Anvil/Hardhat account 0 — well-known test key, never used in production.
     const PRIVATE_KEY: [u8; 32] =
         alloy_primitives::hex!("ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80");
-
-    /// Accounting seeded with the stablecoin metadata these tests assume.
-    fn accounting() -> InMemoryTokenAccounting {
-        let mut accounting = InMemoryTokenAccounting::new(TOKEN);
-        accounting.name = "USD Coin".to_string();
-        accounting.symbol = "USDC".to_string();
-        accounting.currency = "USD".to_string();
-        accounting
-    }
-
-    type Tok = B20StablecoinToken<InMemoryTokenAccounting, FakePolicyAccounting>;
-
-    #[fixture]
-    fn token() -> Tok {
-        B20StablecoinToken::with_storage_and_policy(
-            accounting(),
-            FakePolicyAccounting::with_caller(ADMIN),
-            PolicyVersion::V1,
-        )
-    }
-
-    #[fixture]
-    fn funded_token(mut token: Tok) -> Tok {
-        fund(&mut token, ALICE, U256::from(100u64));
-        token
-    }
-
-    /// Credits `account` with `amount` and grows total supply to match.
-    fn fund(tok: &mut Tok, account: Address, amount: U256) {
-        let bal = tok.accounting().balance_of(account).unwrap();
-        tok.accounting_mut().set_balance(account, bal + amount).unwrap();
-        let supply = tok.accounting().total_supply().unwrap();
-        tok.accounting_mut().set_total_supply(supply + amount).unwrap();
-    }
 
     fn anvil_owner() -> Address {
         let key = SigningKey::from_slice(&PRIVATE_KEY).unwrap();
@@ -736,7 +698,7 @@ mod tests {
 
     /// Produces a validly-signed `PermitArgs` for the token's current domain and `owner` nonce.
     fn signed_permit(
-        tok: &Tok,
+        tok: &TestStablecoinToken,
         owner: Address,
         spender: Address,
         value: U256,
@@ -758,8 +720,9 @@ mod tests {
 
     // --- transfer ---
 
-    #[rstest]
-    fn transfer_reverts_on_zero_receiver(#[from(token)] mut tok: Tok) {
+    #[test]
+    fn transfer_reverts_on_zero_receiver() {
+        let mut tok = token();
         fund(&mut tok, ALICE, U256::from(10u64));
         let err =
             LOGIC.transfer(&mut tok, ALICE, Address::ZERO, U256::from(1u64), true).unwrap_err();
@@ -769,8 +732,9 @@ mod tests {
         );
     }
 
-    #[rstest]
-    fn transfer_reverts_on_insufficient_balance(#[from(token)] mut tok: Tok) {
+    #[test]
+    fn transfer_reverts_on_insufficient_balance() {
+        let mut tok = token();
         fund(&mut tok, ALICE, U256::from(10u64));
         let err = LOGIC.transfer(&mut tok, ALICE, BOB, U256::from(50u64), true).unwrap_err();
         assert_eq!(
@@ -785,8 +749,9 @@ mod tests {
 
     // --- approve ---
 
-    #[rstest]
-    fn approve_reverts_on_zero_spender(#[from(token)] mut tok: Tok) {
+    #[test]
+    fn approve_reverts_on_zero_spender() {
+        let mut tok = token();
         let err = LOGIC.approve(&mut tok, ALICE, Address::ZERO, U256::from(1u64)).unwrap_err();
         assert_eq!(
             err,
@@ -796,8 +761,10 @@ mod tests {
 
     // --- burn / burn_blocked ---
 
-    #[rstest]
-    fn burn_blocked_reverts_when_account_not_blocked(#[from(funded_token)] mut tok: Tok) {
+    #[test]
+    fn burn_blocked_reverts_when_account_not_blocked() {
+        let mut tok = token();
+        fund(&mut tok, ALICE, U256::from(100u64));
         // Default ALWAYS_ALLOW authorizes ALICE => not blocked.
         let err = LOGIC.burn_blocked(&mut tok, ADMIN, ALICE, U256::from(1u64), true).unwrap_err();
         assert_eq!(err, BasePrecompileError::revert(IB20::AccountNotBlocked { account: ALICE }));
@@ -807,8 +774,9 @@ mod tests {
 
     /// `SEIZE` is Cobalt-only. The Beryl wire rejects it at decode; this pins the matching
     /// logic-layer allowlist so V1 does not accept it via direct logic calls either.
-    #[rstest]
-    fn pause_unpause_and_is_paused_reject_seize(#[from(token)] mut tok: Tok) {
+    #[test]
+    fn pause_unpause_and_is_paused_reject_seize() {
+        let mut tok = token();
         let expected = BasePrecompileError::enum_conversion_error();
         assert_eq!(
             LOGIC.pause(&mut tok, ADMIN, vec![IB20::PausableFeature::SEIZE], true).unwrap_err(),
@@ -821,8 +789,9 @@ mod tests {
         assert_eq!(LOGIC.is_paused(&tok, IB20::PausableFeature::SEIZE).unwrap_err(), expected);
     }
 
-    #[rstest]
-    fn paused_features_reports_active_set(#[from(token)] mut tok: Tok) {
+    #[test]
+    fn paused_features_reports_active_set() {
+        let mut tok = token();
         LOGIC
             .pause(
                 &mut tok,
@@ -837,8 +806,9 @@ mod tests {
 
     // --- config / metadata ---
 
-    #[rstest]
-    fn update_supply_cap_reverts_below_current_supply(#[from(token)] mut tok: Tok) {
+    #[test]
+    fn update_supply_cap_reverts_below_current_supply() {
+        let mut tok = token();
         fund(&mut tok, ALICE, U256::from(500u64));
         let err = LOGIC.update_supply_cap(&mut tok, ADMIN, U256::from(100u64), true).unwrap_err();
         assert_eq!(
@@ -850,8 +820,9 @@ mod tests {
         );
     }
 
-    #[rstest]
-    fn update_name_emits_name_updated_and_domain_changed(#[from(token)] mut tok: Tok) {
+    #[test]
+    fn update_name_emits_name_updated_and_domain_changed() {
+        let mut tok = token();
         LOGIC.update_name(&mut tok, ADMIN, "New Name".to_string(), true).unwrap();
         assert_eq!(tok.accounting().name().unwrap(), "New Name");
         let events = &tok.accounting().events;
@@ -861,8 +832,9 @@ mod tests {
 
     // --- permit ---
 
-    #[rstest]
-    fn permit_sets_allowance_and_increments_nonce(#[from(token)] mut tok: Tok) {
+    #[test]
+    fn permit_sets_allowance_and_increments_nonce() {
+        let mut tok = token();
         let owner = anvil_owner();
         let args = signed_permit(&tok, owner, BOB, U256::from(500u64), U256::MAX);
         LOGIC.permit(&mut tok, CHAIN_ID, U256::ZERO, args).unwrap();
@@ -870,8 +842,9 @@ mod tests {
         assert_eq!(tok.accounting().nonce(owner).unwrap(), U256::ONE);
     }
 
-    #[rstest]
-    fn permit_reverts_when_expired(#[from(token)] mut tok: Tok) {
+    #[test]
+    fn permit_reverts_when_expired() {
+        let mut tok = token();
         let owner = anvil_owner();
         let args = signed_permit(&tok, owner, BOB, U256::from(1u64), U256::from(10u64));
         let err = LOGIC.permit(&mut tok, CHAIN_ID, U256::from(11u64), args).unwrap_err();
@@ -881,8 +854,9 @@ mod tests {
         );
     }
 
-    #[rstest]
-    fn permit_replay_is_rejected(#[from(token)] mut tok: Tok) {
+    #[test]
+    fn permit_replay_is_rejected() {
+        let mut tok = token();
         let owner = anvil_owner();
         let args = signed_permit(&tok, owner, BOB, U256::from(1u64), U256::MAX);
         LOGIC.permit(&mut tok, CHAIN_ID, U256::ZERO, args.clone()).unwrap();
@@ -892,8 +866,9 @@ mod tests {
 
     // --- reads ---
 
-    #[rstest]
-    fn domain_separator_is_deterministic_and_chain_specific(#[from(token)] tok: Tok) {
+    #[test]
+    fn domain_separator_is_deterministic_and_chain_specific() {
+        let tok = token();
         assert_eq!(
             LOGIC.domain_separator(&tok, CHAIN_ID).unwrap(),
             LOGIC.domain_separator(&tok, CHAIN_ID).unwrap()

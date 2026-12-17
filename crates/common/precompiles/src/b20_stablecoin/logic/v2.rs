@@ -753,18 +753,15 @@ mod tests {
     use alloy_sol_types::SolEvent;
     use base_precompile_storage::{BasePrecompileError, Result};
     use k256::ecdsa::SigningKey;
-    use rstest::{fixture, rstest};
+    use rstest::rstest;
 
+    use super::super::tests::token;
     use crate::{
-        B20PolicyType, B20StablecoinToken, B20TokenRole, FakePolicyAccounting, IB20,
-        InMemoryTokenAccounting, PermitArgs, PolicyRegistryStorage, PolicyVersion, Stablecoin,
-        StablecoinV2, Token, TokenAccounting,
+        B20PolicyType, B20TokenRole, IB20, PermitArgs, PolicyRegistryStorage, Stablecoin,
+        StablecoinV2, TestStablecoinToken, Token, TokenAccounting,
+        common::test_utils::fixtures::{ADMIN, ALICE, BOB, fund, grant},
     };
 
-    const TOKEN: Address = Address::repeat_byte(0x22);
-    const ADMIN: Address = Address::repeat_byte(0xAD);
-    const ALICE: Address = Address::repeat_byte(0xA1);
-    const BOB: Address = Address::repeat_byte(0xB0);
     const MEMO: B256 = B256::repeat_byte(0x77);
     const CHAIN_ID: u64 = 8453;
     const LOGIC: StablecoinV2 = StablecoinV2;
@@ -772,41 +769,6 @@ mod tests {
     // Anvil/Hardhat account 0 — well-known test key, never used in production.
     const PRIVATE_KEY: [u8; 32] =
         alloy_primitives::hex!("ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80");
-
-    /// Accounting seeded with the stablecoin metadata these tests assume.
-    fn accounting() -> InMemoryTokenAccounting {
-        let mut accounting = InMemoryTokenAccounting::new(TOKEN);
-        accounting.name = "USD Coin".to_string();
-        accounting.symbol = "USDC".to_string();
-        accounting.currency = "USD".to_string();
-        accounting
-    }
-
-    type Tok = B20StablecoinToken<InMemoryTokenAccounting, FakePolicyAccounting>;
-
-    #[fixture]
-    fn token() -> Tok {
-        B20StablecoinToken::with_storage_and_policy(
-            accounting(),
-            FakePolicyAccounting::with_caller(ADMIN),
-            PolicyVersion::V1,
-        )
-    }
-
-    /// Grants `role` to `account` and keeps the admin member-count consistent.
-    fn grant(tok: &mut Tok, role: B256, account: Address) {
-        tok.accounting_mut().set_role(role, account, true).unwrap();
-        let next = tok.accounting().role_member_count(role).unwrap() + U256::ONE;
-        tok.accounting_mut().set_role_member_count(role, next).unwrap();
-    }
-
-    /// Credits `account` with `amount` and grows total supply to match.
-    fn fund(tok: &mut Tok, account: Address, amount: U256) {
-        let bal = tok.accounting().balance_of(account).unwrap();
-        tok.accounting_mut().set_balance(account, bal + amount).unwrap();
-        let supply = tok.accounting().total_supply().unwrap();
-        tok.accounting_mut().set_total_supply(supply + amount).unwrap();
-    }
 
     fn anvil_owner() -> Address {
         let key = SigningKey::from_slice(&PRIVATE_KEY).unwrap();
@@ -816,7 +778,7 @@ mod tests {
 
     /// Produces a validly-signed `PermitArgs` for the token's current domain and `owner` nonce.
     fn signed_permit(
-        tok: &Tok,
+        tok: &TestStablecoinToken,
         owner: Address,
         spender: Address,
         value: U256,
@@ -841,12 +803,12 @@ mod tests {
     #[rstest]
     #[case::transfer_reverts_on_zero_receiver(
         10,
-        |tok: &mut Tok| LOGIC.transfer(tok, ALICE, Address::ZERO, U256::from(1u64), true),
+        |tok: &mut TestStablecoinToken| LOGIC.transfer(tok, ALICE, Address::ZERO, U256::from(1u64), true),
         BasePrecompileError::revert(IB20::InvalidReceiver { receiver: Address::ZERO })
     )]
     #[case::transfer_reverts_on_insufficient_balance(
         10,
-        |tok: &mut Tok| LOGIC.transfer(tok, ALICE, BOB, U256::from(50u64), true),
+        |tok: &mut TestStablecoinToken| LOGIC.transfer(tok, ALICE, BOB, U256::from(50u64), true),
         BasePrecompileError::revert(IB20::InsufficientBalance {
             sender: ALICE,
             balance: U256::from(10u64),
@@ -855,17 +817,17 @@ mod tests {
     )]
     #[case::approve_reverts_on_zero_spender(
         0,
-        |tok: &mut Tok| LOGIC.approve(tok, ALICE, Address::ZERO, U256::from(1u64)),
+        |tok: &mut TestStablecoinToken| LOGIC.approve(tok, ALICE, Address::ZERO, U256::from(1u64)),
         BasePrecompileError::revert(IB20::InvalidSpender { spender: Address::ZERO })
     )]
     #[case::burn_blocked_reverts_when_account_not_blocked(
         100,
-        |tok: &mut Tok| LOGIC.burn_blocked(tok, ADMIN, ALICE, U256::from(1u64), true),
+        |tok: &mut TestStablecoinToken| LOGIC.burn_blocked(tok, ADMIN, ALICE, U256::from(1u64), true),
         BasePrecompileError::revert(IB20::AccountNotBlocked { account: ALICE })
     )]
     #[case::seize_reverts_on_zero_receiver(
         0,
-        |tok: &mut Tok| {
+        |tok: &mut TestStablecoinToken| {
             make_seizable(tok);
             grant(tok, B20TokenRole::Seize.id(), ADMIN);
             LOGIC.seize_with_memo(tok, ADMIN, ALICE, Address::ZERO, U256::from(1u64), MEMO)
@@ -874,32 +836,32 @@ mod tests {
     )]
     #[case::update_supply_cap_reverts_below_current_supply(
         500,
-        |tok: &mut Tok| LOGIC.update_supply_cap(tok, ADMIN, U256::from(100u64), true),
+        |tok: &mut TestStablecoinToken| LOGIC.update_supply_cap(tok, ADMIN, U256::from(100u64), true),
         BasePrecompileError::revert(IB20::InvalidSupplyCap {
             currentSupply: U256::from(500u64),
             proposedCap: U256::from(100u64),
         })
     )]
     fn invalid_operation_reverts(
-        mut token: Tok,
         #[case] balance: u64,
-        #[case] operation: fn(&mut Tok) -> Result<()>,
+        #[case] operation: fn(&mut TestStablecoinToken) -> Result<()>,
         #[case] expected_error: BasePrecompileError,
     ) {
-        fund(&mut token, ALICE, U256::from(balance));
-        assert_eq!(operation(&mut token).unwrap_err(), expected_error);
+        let mut tok = token();
+        fund(&mut tok, ALICE, U256::from(balance));
+        assert_eq!(operation(&mut tok).unwrap_err(), expected_error);
     }
 
     // --- seize ---
 
     /// Points `SEIZE_EXEMPT_POLICY` at the always-block policy, making every account seizable.
-    fn make_seizable(tok: &mut Tok) {
+    fn make_seizable(tok: &mut TestStablecoinToken) {
         tok.accounting_mut()
             .set_policy_id(B20PolicyType::SeizeExempt.id(), PolicyRegistryStorage::ALWAYS_BLOCK_ID)
             .unwrap();
     }
 
-    fn event_sigs(tok: &Tok) -> Vec<B256> {
+    fn event_sigs(tok: &TestStablecoinToken) -> Vec<B256> {
         tok.accounting().events.iter().map(|e| e.topics()[0]).collect()
     }
 

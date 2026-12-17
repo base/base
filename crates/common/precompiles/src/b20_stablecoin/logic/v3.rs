@@ -771,16 +771,13 @@ mod tests {
     use base_precompile_storage::BasePrecompileError;
     use k256::ecdsa::SigningKey;
 
+    use super::super::tests::{TOKEN, token};
     use crate::{
-        B20PolicyType, B20StablecoinToken, B20TokenRole, B20Variant, FakePolicyAccounting, IB20,
-        InMemoryTokenAccounting, PermitArgs, PolicyRegistryStorage, PolicyVersion, Stablecoin,
-        StablecoinV3, Token, TokenAccounting,
+        B20PolicyType, B20TokenRole, B20Variant, IB20, PermitArgs, PolicyRegistryStorage,
+        Stablecoin, StablecoinV3, TestStablecoinToken, Token, TokenAccounting,
+        common::test_utils::fixtures::{ADMIN, ALICE, BOB, fund, grant},
     };
 
-    const TOKEN: Address = Address::repeat_byte(0x22);
-    const ADMIN: Address = Address::repeat_byte(0xAD);
-    const ALICE: Address = Address::repeat_byte(0xA1);
-    const BOB: Address = Address::repeat_byte(0xB0);
     const MEMO: B256 = B256::repeat_byte(0x77);
     const CHAIN_ID: u64 = 8453;
     const LOGIC: StablecoinV3 = StablecoinV3;
@@ -788,40 +785,6 @@ mod tests {
     // Anvil/Hardhat account 0 — well-known test key, never used in production.
     const PRIVATE_KEY: [u8; 32] =
         alloy_primitives::hex!("ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80");
-
-    /// Accounting seeded with the stablecoin metadata these tests assume.
-    fn accounting() -> InMemoryTokenAccounting {
-        let mut accounting = InMemoryTokenAccounting::new(TOKEN);
-        accounting.name = "USD Coin".to_string();
-        accounting.symbol = "USDC".to_string();
-        accounting.currency = "USD".to_string();
-        accounting
-    }
-
-    type Tok = B20StablecoinToken<InMemoryTokenAccounting, FakePolicyAccounting>;
-
-    fn token() -> Tok {
-        B20StablecoinToken::with_storage_and_policy(
-            accounting(),
-            FakePolicyAccounting::with_caller(ADMIN),
-            PolicyVersion::V1,
-        )
-    }
-
-    /// Grants `role` to `account` and keeps the admin member-count consistent.
-    fn grant(tok: &mut Tok, role: B256, account: Address) {
-        tok.accounting_mut().set_role(role, account, true).unwrap();
-        let next = tok.accounting().role_member_count(role).unwrap() + U256::ONE;
-        tok.accounting_mut().set_role_member_count(role, next).unwrap();
-    }
-
-    /// Credits `account` with `amount` and grows total supply to match.
-    fn fund(tok: &mut Tok, account: Address, amount: U256) {
-        let bal = tok.accounting().balance_of(account).unwrap();
-        tok.accounting_mut().set_balance(account, bal + amount).unwrap();
-        let supply = tok.accounting().total_supply().unwrap();
-        tok.accounting_mut().set_total_supply(supply + amount).unwrap();
-    }
 
     /// Returns a B-20 address other than [`TOKEN`].
     fn other_b20_address() -> Address {
@@ -836,7 +799,7 @@ mod tests {
 
     /// Produces a validly-signed `PermitArgs` for the token's current domain and `owner` nonce.
     fn signed_permit(
-        tok: &Tok,
+        tok: &TestStablecoinToken,
         owner: Address,
         spender: Address,
         value: U256,
@@ -1010,13 +973,13 @@ mod tests {
     // --- seize ---
 
     /// Points `SEIZE_EXEMPT_POLICY` at the always-block policy, making every account seizable.
-    fn make_seizable(tok: &mut Tok) {
+    fn make_seizable(tok: &mut TestStablecoinToken) {
         tok.accounting_mut()
             .set_policy_id(B20PolicyType::SeizeExempt.id(), PolicyRegistryStorage::ALWAYS_BLOCK_ID)
             .unwrap();
     }
 
-    fn event_sigs(tok: &Tok) -> Vec<B256> {
+    fn event_sigs(tok: &TestStablecoinToken) -> Vec<B256> {
         tok.accounting().events.iter().map(|e| e.topics()[0]).collect()
     }
 
