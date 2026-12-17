@@ -392,10 +392,8 @@ where
         } else {
             ResetRequestOutcome::Failed
         };
-        let response_payload = reset_res
-            .as_ref()
-            .map(|_| ())
-            .map_err(|e| EngineClientError::ResetForkchoiceError(e.to_string()));
+        let response_payload =
+            reset_res.as_ref().map(|_| ()).map_err(EngineClientError::from_reset_error);
         let reset_succeeded = reset_res.is_ok();
         if !responder.finish(reset_outcome, unsafe_after, response_payload).await {
             reset_res?;

@@ -170,10 +170,7 @@ impl<A: AttributesBuilder, O: OriginSelector, E: SequencerEngineClient> PayloadB
                     hash = %hash,
                     "L1 origin block not found (reorg or sync lag), triggering engine reset"
                 );
-                self.engine_client
-                    .reset_engine_forkchoice(ResetReason::L1OriginUnavailable)
-                    .await?;
-                return Ok(BuildOutcome::Deferred);
+                return self.reset_for_l1_origin(ResetReason::L1OriginUnavailable).await;
             }
             Err(err @ L1OriginSelectorError::NextL1OriginOrphaned { .. }) => {
                 warn!(
@@ -181,8 +178,7 @@ impl<A: AttributesBuilder, O: OriginSelector, E: SequencerEngineClient> PayloadB
                     ?err,
                     "Next L1 origin orphaned the accepted current origin, triggering engine reset"
                 );
-                self.engine_client.reset_engine_forkchoice(ResetReason::L1OriginOrphaned).await?;
-                return Ok(BuildOutcome::Deferred);
+                return self.reset_for_l1_origin(ResetReason::L1OriginOrphaned).await;
             }
             Err(err @ L1OriginSelectorError::NotEnoughData(_)) => {
                 warn!(
@@ -212,11 +208,26 @@ impl<A: AttributesBuilder, O: OriginSelector, E: SequencerEngineClient> PayloadB
                 unsafe_head_l1_origin = ?unsafe_head.l1_origin,
                 "Cannot build new L2 block on inconsistent L1 origin, resetting engine"
             );
-            self.engine_client.reset_engine_forkchoice(ResetReason::L1OriginInconsistent).await?;
-            return Ok(BuildOutcome::Deferred);
+            return self.reset_for_l1_origin(ResetReason::L1OriginInconsistent).await;
         }
 
         Ok(BuildOutcome::Ready(l1_origin))
+    }
+
+    /// Resets the engine away from an unusable L1 origin. A transient failure defers the build,
+    /// and the next tick finds the same origin and requests the reset again.
+    async fn reset_for_l1_origin(
+        &self,
+        reason: ResetReason,
+    ) -> Result<BuildOutcome<BlockInfo>, SequencerActorError> {
+        match self.engine_client.reset_engine_forkchoice(reason).await {
+            Ok(()) => {}
+            Err(EngineClientError::TemporaryResetForkchoiceError(error)) => {
+                warn!(target: "sequencer", %error, ?reason, "Transient engine reset failure, retrying on next tick");
+            }
+            Err(error) => return Err(error.into()),
+        }
+        Ok(BuildOutcome::Deferred)
     }
 
     /// Builds the `AttributesWithParent` for the next block.
