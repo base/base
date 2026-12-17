@@ -18,10 +18,10 @@ use base_precompile_storage::StorageKey;
 use base_test_utils::Account;
 
 /// L2 timestamp where the Beryl fork activates in these tests.
-pub(crate) const BERYL_ACTIVATION_TIMESTAMP: u64 = 4;
+const BERYL_ACTIVATION_TIMESTAMP: u64 = 4;
 
 /// L2 timestamp where the Cobalt fork activates in tests that opt into it.
-pub(crate) const COBALT_ACTIVATION_TIMESTAMP: u64 = 8;
+const COBALT_ACTIVATION_TIMESTAMP: u64 = 8;
 
 /// B-20 token storage slot for `total_supply`.
 const B20_TOTAL_SUPPLY_SLOT: U256 =
@@ -65,10 +65,10 @@ pub(crate) struct BerylTestEnv {
 
 impl BerylTestEnv {
     /// Gas limit used for B-20 precompile transactions.
-    pub(crate) const B20_GAS_LIMIT: u64 = 10_000_000;
+    const B20_GAS_LIMIT: u64 = 10_000_000;
 
     /// Gas limit used for B-20 staticcall probe transactions.
-    pub(crate) const B20_PROBE_GAS_LIMIT: u64 = 1_000_000;
+    const B20_PROBE_GAS_LIMIT: u64 = 1_000_000;
 
     /// Fixed decimals for the default B-20 token variant.
     pub(crate) const B20_DECIMALS: u8 = 6;
@@ -284,7 +284,7 @@ impl BerylTestEnv {
     }
 
     /// Init call that mints the initial supply to Alice.
-    pub(crate) fn mint_initial_supply_call() -> Bytes {
+    fn mint_initial_supply_call() -> Bytes {
         IB20::mintCall { to: Self::alice(), amount: U256::from(Self::B20_INITIAL_SUPPLY) }
             .abi_encode()
             .into()
@@ -303,7 +303,7 @@ impl BerylTestEnv {
     }
 
     /// Creates and signs a test-account transaction.
-    pub(crate) fn create_tx(&self, to: TxKind, input: Bytes, gas_limit: u64) -> BaseTxEnvelope {
+    fn create_tx(&self, to: TxKind, input: Bytes, gas_limit: u64) -> BaseTxEnvelope {
         let account = self.sequencer.test_account();
         let mut account = account.lock().expect("test account lock");
         account.create_tx(self.chain_id, to, input, U256::ZERO, gas_limit)
@@ -466,12 +466,12 @@ impl BerylTestEnv {
     }
 
     /// Reads a B-20 account balance from storage.
-    pub(crate) fn b20_balance(&self, token: Address, account: Address) -> U256 {
+    fn b20_balance(&self, token: Address, account: Address) -> U256 {
         self.sequencer.storage_at(token, account.mapping_slot(B20_BALANCES_SLOT))
     }
 
     /// Reads a B-20 allowance from storage.
-    pub(crate) fn b20_allowance(&self, token: Address, owner: Address, spender: Address) -> U256 {
+    fn b20_allowance(&self, token: Address, owner: Address, spender: Address) -> U256 {
         let slot = spender.mapping_slot(owner.mapping_slot(B20_ALLOWANCES_SLOT));
         self.sequencer.storage_at(token, slot)
     }
@@ -546,7 +546,7 @@ impl BerylTestEnv {
     }
 
     /// Returns the receipt for a non-deposit transaction in `block`.
-    pub(crate) fn user_tx_receipt(&self, block: &BaseBlock, user_tx_index: usize) -> BaseReceipt {
+    fn user_tx_receipt(&self, block: &BaseBlock, user_tx_index: usize) -> BaseReceipt {
         let deposit_count = block
             .body
             .transactions

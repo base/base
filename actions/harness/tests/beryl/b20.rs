@@ -384,7 +384,7 @@ async fn b20_staticcall_abi_covers_all_read_methods() {
 }
 
 #[tokio::test]
-async fn b20_role_lifecycle_updates_state_and_emit_events() {
+async fn b20_role_lifecycle_updates_state_and_emits_events() {
     let (mut env, token) = b20_token_env().await;
 
     assert_staticcall_cases(
