@@ -36,7 +36,7 @@ async fn single_l2_block_derived_from_batcher_frame() {
     // Build L2 block 1 using the L2Sequencer, which automatically computes
     // epoch_num=0 and epoch_hash from the L1 genesis block.
     let block = env.sequencer.build_next_block_with_single_transaction().await;
-    env.harness.submit_l2_blocks(&env.chain, env.batcher_cfg.clone(), [block]).await;
+    env.submit_l2_blocks([block]).await;
     env.verifier.initialize().await;
 
     // Step the pipeline until it is idle.
@@ -132,7 +132,7 @@ async fn reorg_reverts_derived_safe_head() {
 
     // Batch and mine L1 block 1, then derive L2 block 1.
     let block = env.sequencer.build_next_block_with_single_transaction().await;
-    env.harness.submit_l2_blocks(&env.chain, env.batcher_cfg.clone(), [block]).await;
+    env.submit_l2_blocks([block]).await;
     env.verifier.initialize().await;
     let derived = env.verifier.run_until_idle().await;
     assert_eq!(derived, 1, "L2 block 1 derived before reorg");
@@ -172,7 +172,7 @@ async fn non_genesis_reset_walkback_preserves_derivation_state() {
         env.sequencer.build_next_blocks_with_single_transactions(INITIAL_BLOCKS).await;
     assert_eq!(env.sequencer.head().l1_origin.number, 0, "blocks should stay in the genesis epoch");
 
-    env.harness.submit_l2_blocks(&env.chain, env.batcher_cfg.clone(), initial_blocks).await;
+    env.submit_l2_blocks(initial_blocks).await;
 
     env.verifier.initialize().await;
     let derived = env.verifier.run_until_idle().await;
@@ -188,7 +188,7 @@ async fn non_genesis_reset_walkback_preserves_derivation_state() {
     );
 
     let block_7 = env.sequencer.build_next_block_with_single_transaction().await;
-    env.harness.submit_l2_blocks(&env.chain, env.batcher_cfg.clone(), [block_7]).await;
+    env.submit_l2_blocks([block_7]).await;
     let derived = env.verifier.run_until_idle().await;
 
     assert_eq!(derived, 1, "node should continue deriving after non-genesis reset");
@@ -206,7 +206,7 @@ async fn reorg_and_resubmit_rederives_l2_block() {
 
     // --- Pre-reorg: derive L2 block 1 from L1 block 1. ---
     let block1 = env.sequencer.build_next_block_with_single_transaction().await;
-    env.harness.submit_l2_blocks(&env.chain, env.batcher_cfg.clone(), [block1.clone()]).await;
+    env.submit_l2_blocks([block1.clone()]).await;
 
     env.verifier.initialize().await;
     let derived = env.verifier.run_until_idle().await;
@@ -232,7 +232,7 @@ async fn reorg_and_resubmit_rederives_l2_block() {
     // --- Resubmit: re-encode block 1 in L1 block 2'. ---
     // The same block 1 (cloned) re-submitted with the same epoch info will be
     // accepted by the pipeline on the new fork.
-    env.harness.submit_l2_blocks(&env.chain, env.batcher_cfg.clone(), [block1]).await;
+    env.submit_l2_blocks([block1]).await;
 
     // Derive L2 block 1 from the resubmitted batch in L1 block 2'.
     let rederived = env.verifier.run_until_idle().await;
@@ -249,7 +249,7 @@ async fn traversal_detects_l1_reorg_before_manual_reset() {
     let mut env = DerivationEnv::new(rollup_cfg, batcher_cfg);
 
     let block_1 = env.sequencer.build_next_block_with_single_transaction().await;
-    env.harness.submit_l2_blocks(&env.chain, env.batcher_cfg.clone(), [block_1.clone()]).await;
+    env.submit_l2_blocks([block_1.clone()]).await;
 
     env.verifier.initialize().await;
     let derived = env.verifier.run_until_idle().await;
@@ -266,7 +266,7 @@ async fn traversal_detects_l1_reorg_before_manual_reset() {
     assert_eq!(env.verifier.l2_safe_number(), 1, "safe head should not move before reset");
 
     env.verifier.act_reset(env.harness.l2_genesis()).await;
-    env.harness.submit_l2_blocks(&env.chain, env.batcher_cfg.clone(), [block_1]).await;
+    env.submit_l2_blocks([block_1]).await;
     let derived = env.verifier.run_until_idle().await;
 
     assert_eq!(derived, 1, "resubmitted block should derive after manual reset");
@@ -341,7 +341,7 @@ async fn reorg_flip_flop() {
     let l2_genesis = env.harness.l2_genesis();
 
     // --- Phase 1: Fork A canonical (genesis → A1 with batch). ---
-    env.harness.submit_l2_blocks(&env.chain, env.batcher_cfg.clone(), [block1.clone()]).await;
+    env.submit_l2_blocks([block1.clone()]).await;
 
     env.verifier.initialize().await;
     let derived = env.verifier.run_until_idle().await;
@@ -351,7 +351,7 @@ async fn reorg_flip_flop() {
     // --- Phase 2: Fork B canonical (reorg A; mine B1 with the same batch). ---
     env.harness.l1.reorg_to(0).expect("reorg to fork B");
     env.chain.truncate_to(0);
-    env.harness.submit_l2_blocks(&env.chain, env.batcher_cfg.clone(), [block1.clone()]).await;
+    env.submit_l2_blocks([block1.clone()]).await;
 
     env.verifier.act_reset(l2_genesis).await;
     let derived = env.verifier.run_until_idle().await;
@@ -361,7 +361,7 @@ async fn reorg_flip_flop() {
     // --- Phase 3: Fork A' canonical (reorg B; mine A1' — same batch, new fork). ---
     env.harness.l1.reorg_to(0).expect("reorg to fork A'");
     env.chain.truncate_to(0);
-    env.harness.submit_l2_blocks(&env.chain, env.batcher_cfg.clone(), [block1]).await;
+    env.submit_l2_blocks([block1]).await;
 
     env.verifier.act_reset(l2_genesis).await;
     let derived = env.verifier.run_until_idle().await;
@@ -484,7 +484,7 @@ async fn batch_accepted_at_last_seq_window_block() {
 
     // Submit batch and mine L1 block 3 — the last valid inclusion block for
     // epoch 0 with seq_window_size = 4 (valid iff inclusion_block < 4).
-    env.harness.submit_l2_blocks(&env.chain, env.batcher_cfg.clone(), [block1]).await;
+    env.submit_l2_blocks([block1]).await;
 
     env.verifier.initialize().await;
 
@@ -532,7 +532,7 @@ async fn l1_deposit_included_in_derived_l2_block() {
     });
 
     // Submit the batcher frame into the same L1 block as the deposit log.
-    env.harness.submit_l2_blocks(&env.chain, env.batcher_cfg.clone(), [block1]).await;
+    env.submit_l2_blocks([block1]).await;
 
     env.verifier.initialize().await;
     let derived = env.verifier.run_until_idle().await;
@@ -631,7 +631,7 @@ async fn failed_receipt_deposit_log_is_ignored() {
     let blocks = env.sequencer.build_next_blocks_with_single_transactions(6).await;
     assert_eq!(env.sequencer.head().l1_origin.number, 1, "block 6 should enter L1 epoch 1");
 
-    env.harness.submit_l2_blocks(&env.chain, env.batcher_cfg.clone(), blocks).await;
+    env.submit_l2_blocks(blocks).await;
     env.verifier.initialize().await;
 
     let derived = env.verifier.run_until_idle().await;
@@ -709,7 +709,7 @@ async fn batcher_key_rotation_accepts_new_batcher() {
     assert_eq!(rotation_derived, 0, "rotation block contains no batch");
 
     // --- L1 block 4: batcher A submits for L2 block 3 — must be ignored. ---
-    env.harness.submit_l2_blocks(&env.chain, env.batcher_cfg.clone(), [block3.clone()]).await;
+    env.submit_l2_blocks([block3.clone()]).await;
 
     let derived_a = env.verifier.run_until_idle().await;
     assert_eq!(derived_a, 0, "batcher A frame must be ignored after key rotation");
@@ -747,7 +747,7 @@ async fn malformed_system_config_update_is_ignored() {
     let malformed_update_derived = env.verifier.run_until_idle().await;
     assert_eq!(malformed_update_derived, 0, "malformed config-only block has no batch");
 
-    env.harness.submit_l2_blocks(&env.chain, env.batcher_cfg.clone(), [block]).await;
+    env.submit_l2_blocks([block]).await;
     let derived = env.verifier.run_until_idle().await;
 
     assert_eq!(derived, 1, "original batcher must still be accepted after malformed update");
@@ -818,7 +818,7 @@ async fn batch_past_sequence_window_rejected() {
     env.harness.mine_and_push(&env.chain); // block 2 (no batch yet)
 
     // Submit batch in block 3 — past the window.
-    env.harness.submit_l2_blocks(&env.chain, env.batcher_cfg.clone(), [block1]).await;
+    env.submit_l2_blocks([block1]).await;
 
     env.verifier.initialize().await;
 
@@ -911,7 +911,7 @@ async fn same_epoch_multi_batch_one_l1_block() {
     let blocks = env.sequencer.build_next_blocks_with_single_transactions(3).await;
 
     // Encode all 3 blocks into one batcher submission (single channel) and mine.
-    env.harness.submit_l2_blocks(&env.chain, env.batcher_cfg.clone(), blocks).await;
+    env.submit_l2_blocks(blocks).await;
     env.verifier.initialize().await;
 
     let derived = env.verifier.run_until_idle().await;
@@ -1013,7 +1013,7 @@ async fn garbage_frame_data_ignored() {
     assert_eq!(env.verifier.l2_safe_number(), 0);
 
     // Now submit the real batch.
-    env.harness.submit_l2_blocks(&env.chain, env.batcher_cfg.clone(), [block]).await;
+    env.submit_l2_blocks([block]).await;
 
     let derived = env.verifier.run_until_idle().await;
     assert_eq!(derived, 1, "real frame after garbage must still be derived");
@@ -1093,14 +1093,14 @@ async fn gpo_params_change_does_not_disrupt_derivation() {
     let block2 = env.sequencer.build_next_block_with_single_transaction().await;
 
     // L1 block 1: batch for L2 block 1.
-    env.harness.submit_l2_blocks(&env.chain, env.batcher_cfg.clone(), [block1]).await;
+    env.submit_l2_blocks([block1]).await;
 
     // L1 block 2: gas-config update log only, no batch.
     env.harness.l1.enqueue_gas_config_update(l1_sys_cfg_addr, 2100, 1_000_000);
     env.harness.mine_and_push(&env.chain);
 
     // L1 block 3: batch for L2 block 2.
-    env.harness.submit_l2_blocks(&env.chain, env.batcher_cfg.clone(), [block2]).await;
+    env.submit_l2_blocks([block2]).await;
 
     env.verifier.initialize().await;
 
@@ -1131,14 +1131,14 @@ async fn gas_limit_change_does_not_disrupt_derivation() {
     let block2 = env.sequencer.build_next_block_with_single_transaction().await;
 
     // L1 block 1: batch for L2 block 1.
-    env.harness.submit_l2_blocks(&env.chain, env.batcher_cfg.clone(), [block1]).await;
+    env.submit_l2_blocks([block1]).await;
 
     // L1 block 2: gas-limit update log only.
     env.harness.l1.enqueue_gas_limit_update(l1_sys_cfg_addr, 60_000_000);
     env.harness.mine_and_push(&env.chain);
 
     // L1 block 3: batch for L2 block 2.
-    env.harness.submit_l2_blocks(&env.chain, env.batcher_cfg.clone(), [block2]).await;
+    env.submit_l2_blocks([block2]).await;
 
     env.verifier.initialize().await;
 
@@ -1226,7 +1226,7 @@ async fn garbage_payload_silently_ignored_then_valid_batch_derived(
     env.harness.mine_and_push(&env.chain);
 
     // L1 block 2: valid batch.
-    env.harness.submit_l2_blocks(&env.chain, env.batcher_cfg.clone(), [block]).await;
+    env.submit_l2_blocks([block]).await;
 
     env.verifier.initialize().await;
 
@@ -1509,7 +1509,7 @@ async fn single_l2_block_derived_from_blob() {
 
     // Build L2 block 1 and batch it in a blob.
     let block = env.sequencer.build_next_block_with_single_transaction().await;
-    env.harness.submit_l2_blocks(&env.chain, env.batcher_cfg.clone(), [block]).await;
+    env.submit_l2_blocks([block]).await;
 
     env.verifier.initialize().await;
     let derived = env.verifier.run_until_idle().await;
@@ -1531,7 +1531,7 @@ async fn multiple_l2_blocks_derived_from_blob() {
     let blocks = env.sequencer.build_next_blocks_with_single_transactions(L2_BLOCK_COUNT).await;
 
     // Encode all 3 blocks into a single blob channel and mine.
-    env.harness.submit_l2_blocks(&env.chain, env.batcher_cfg.clone(), blocks).await;
+    env.submit_l2_blocks(blocks).await;
 
     env.verifier.initialize().await;
     let derived = env.verifier.run_until_idle().await;
@@ -1604,7 +1604,7 @@ async fn batcher_config_update_rolled_back_on_reorg() {
     assert_eq!(rotation_derived, 0, "rotation block contains no batch");
 
     // --- Phase 4: Verify old batcher is now ignored (L1 block 4). ---
-    env.harness.submit_l2_blocks(&env.chain, env.batcher_cfg.clone(), [block3.clone()]).await;
+    env.submit_l2_blocks([block3.clone()]).await;
 
     let derived_a = env.verifier.run_until_idle().await;
     assert_eq!(derived_a, 0, "batcher A frame must be ignored after key rotation");
@@ -1673,17 +1673,12 @@ async fn out_of_order_singular_batches_reordered_by_batch_queue() {
     let block2 = env.sequencer.build_next_block_with_single_transaction().await;
 
     // L1 block 1: carry the batch for L2 block 2 (submitted out of order).
-    env.harness.submit_l2_blocks(&env.chain, env.batcher_cfg.clone(), [block2]).await;
+    env.submit_l2_blocks([block2]).await;
 
     // L1 block 2: carry the batch for L2 block 1 (the expected-next batch).
     // Do NOT push block 2 yet — let the pipeline see only block 1 first.
-    Batcher::new(
-        ActionL2Source::from_blocks([block1]),
-        &env.harness.rollup_config,
-        env.batcher_cfg.clone(),
-    )
-    .advance(&mut env.harness.l1)
-    .await;
+    env.batcher.push_block(block1);
+    env.batcher.advance(&mut env.harness.l1).await;
 
     env.verifier.initialize().await;
 
@@ -1802,7 +1797,7 @@ async fn pipeline_l1_origin_advance_observable_after_epoch_exhausted() {
     let blocks = env.sequencer.build_next_blocks_with_single_transactions(2).await;
 
     // L1 block 1: carries the channel for blocks 1 & 2.
-    env.harness.submit_l2_blocks(&env.chain, env.batcher_cfg.clone(), blocks).await;
+    env.submit_l2_blocks(blocks).await;
     env.harness.mine_and_push(&env.chain); // L1 block 2: empty — used only for origin advance
 
     env.verifier.initialize().await;
@@ -2000,7 +1995,7 @@ async fn large_l1_gaps_within_sequence_window() {
     }
 
     // Submit both batches together in L1 block 16 — still inside the window.
-    env.harness.submit_l2_blocks(&env.chain, env.batcher_cfg.clone(), blocks).await;
+    env.submit_l2_blocks(blocks).await;
 
     env.verifier.initialize().await;
 

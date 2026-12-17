@@ -120,7 +120,7 @@ async fn over_drift_empty_batches_are_dropped_when_a_next_origin_exists() {
         blocks.push(env.sequencer.build_empty_block().await);
     }
 
-    env.harness.submit_l2_blocks(&env.chain, env.batcher_cfg.clone(), blocks).await;
+    env.submit_l2_blocks(blocks).await;
 
     env.verifier.initialize().await;
     let total_derived = env.verifier.run_until_idle().await;

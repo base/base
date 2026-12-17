@@ -53,7 +53,7 @@ async fn span_batch_stops_at_denim_and_recovers_with_single_batches() {
     );
 
     let tail = blocks.into_iter().skip(2);
-    env.harness.submit_l2_blocks(&env.chain, env.batcher_cfg.clone(), tail).await;
+    env.submit_l2_blocks(tail).await;
 
     let recovered = env.verifier.run_until_idle().await;
     assert_eq!(recovered, 6, "the SingleBatch path must recover all post-Denim blocks");

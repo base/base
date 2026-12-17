@@ -125,7 +125,7 @@ async fn holocene_activation_flushes_buffered_pre_holocene_channel_data() {
     );
     assert_eq!(env.verifier.l2_safe_number(), 0);
 
-    env.harness.submit_l2_blocks(&env.chain, env.batcher_cfg.clone(), [block]).await;
+    env.submit_l2_blocks([block]).await;
 
     let derived = env.verifier.run_until_idle().await;
     assert_eq!(derived, 1, "fresh post-activation channel should recover derivation");
@@ -165,7 +165,7 @@ async fn holocene_reorg_backward_restores_pre_holocene_batch_buffering() {
     let block_1 = blocks.remove(0);
     let block_2 = blocks.remove(0);
 
-    env.harness.submit_l2_blocks(&env.chain, env.batcher_cfg.clone(), [block_2]).await;
+    env.submit_l2_blocks([block_2]).await;
     let (_, hit) = env
         .verifier
         .act_l2_pipeline_until(|r| matches!(r, StepResult::PreparedAttributes), 500)
@@ -174,7 +174,7 @@ async fn holocene_reorg_backward_restores_pre_holocene_batch_buffering() {
     assert!(!hit, "future batch should buffer without deriving before its parent");
     assert_eq!(env.verifier.l2_safe_number(), 0);
 
-    env.harness.submit_l2_blocks(&env.chain, env.batcher_cfg.clone(), [block_1]).await;
+    env.submit_l2_blocks([block_1]).await;
     let (_, hit) = env
         .verifier
         .act_l2_pipeline_until(|r| matches!(r, StepResult::PreparedAttributes), 500)
@@ -466,7 +466,7 @@ async fn holocene_non_sequential_frame_pruned_then_recovery_succeeds() {
     // -- Recovery: new Batcher (new channel ID) re-submits all frames in order.
     // `block` is the same L2 block 1 with the same transactions and timestamp;
     // the sequencer has not advanced since building it.
-    env.harness.submit_l2_blocks(&env.chain, env.batcher_cfg.clone(), [block]).await;
+    env.submit_l2_blocks([block]).await;
 
     env.verifier.run_until_idle().await;
 

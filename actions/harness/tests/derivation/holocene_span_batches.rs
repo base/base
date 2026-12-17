@@ -165,12 +165,12 @@ async fn post_holocene_future_singular_is_dropped_not_buffered() {
 
     env.verifier.initialize().await;
 
-    env.harness.submit_l2_blocks(&env.chain, env.batcher_cfg.clone(), [block_2.clone()]).await;
+    env.submit_l2_blocks([block_2.clone()]).await;
     let derived = env.verifier.run_until_idle().await;
     assert_eq!(derived, 0, "future post-Holocene singular batch should be dropped");
     assert_eq!(env.verifier.l2_safe_number(), 0, "safe head should remain at genesis");
 
-    env.harness.submit_l2_blocks(&env.chain, env.batcher_cfg.clone(), [block_1]).await;
+    env.submit_l2_blocks([block_1]).await;
     let derived = env.verifier.run_until_idle().await;
     assert_eq!(derived, 1, "only the expected next singular batch should derive");
     assert_eq!(
@@ -179,7 +179,7 @@ async fn post_holocene_future_singular_is_dropped_not_buffered() {
         "future singular batch must not have been buffered"
     );
 
-    env.harness.submit_l2_blocks(&env.chain, env.batcher_cfg.clone(), [block_2]).await;
+    env.submit_l2_blocks([block_2]).await;
     let derived = env.verifier.run_until_idle().await;
     assert_eq!(derived, 1, "resubmitted singular batch should derive after its parent is safe");
     assert_eq!(env.verifier.l2_safe_number(), 2, "safe head should advance after resubmission");
@@ -193,14 +193,14 @@ async fn post_holocene_past_singular_does_not_flush_channel() {
     let block_1 = blocks.remove(0);
     let block_2 = blocks.remove(0);
 
-    env.harness.submit_l2_blocks(&env.chain, env.batcher_cfg.clone(), [block_1.clone()]).await;
+    env.submit_l2_blocks([block_1.clone()]).await;
 
     env.verifier.initialize().await;
     let derived = env.verifier.run_until_idle().await;
     assert_eq!(derived, 1, "block 1 should derive before the stale replay");
     assert_eq!(env.verifier.l2_safe_number(), 1);
 
-    env.harness.submit_l2_blocks(&env.chain, env.batcher_cfg.clone(), [block_1, block_2]).await;
+    env.submit_l2_blocks([block_1, block_2]).await;
     let derived = env.verifier.run_until_idle().await;
 
     assert_eq!(derived, 1, "stale block 1 should be ignored and block 2 should still derive");
@@ -219,14 +219,14 @@ async fn pre_holocene_past_singular_does_not_poison_channel() {
     let block_1 = blocks.remove(0);
     let block_2 = blocks.remove(0);
 
-    env.harness.submit_l2_blocks(&env.chain, env.batcher_cfg.clone(), [block_1.clone()]).await;
+    env.submit_l2_blocks([block_1.clone()]).await;
 
     env.verifier.initialize().await;
     let derived = env.verifier.run_until_idle().await;
     assert_eq!(derived, 1, "block 1 should derive before the stale replay");
     assert_eq!(env.verifier.l2_safe_number(), 1);
 
-    env.harness.submit_l2_blocks(&env.chain, env.batcher_cfg.clone(), [block_1, block_2]).await;
+    env.submit_l2_blocks([block_1, block_2]).await;
     let derived = env.verifier.run_until_idle().await;
     assert_eq!(derived, 1, "stale block 1 should be ignored and block 2 should still derive");
     assert_eq!(env.verifier.l2_safe_number(), 2);
@@ -244,7 +244,7 @@ async fn mixed_singular_and_span_batches_derive_before_and_after_holocene() {
         let block_1 = blocks.remove(0);
         let block_2 = blocks.remove(0);
 
-        env.harness.submit_l2_blocks(&env.chain, env.batcher_cfg.clone(), [block_1]).await;
+        env.submit_l2_blocks([block_1]).await;
         submit_span_fixture(&mut env, &[block_2], 100);
 
         env.verifier.initialize().await;

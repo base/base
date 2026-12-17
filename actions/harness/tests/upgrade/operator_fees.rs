@@ -605,10 +605,10 @@ async fn operator_fee_config_update_propagates_to_l1_info() {
     let block6 = env.sequencer.build_next_block_with_single_transaction().await;
 
     // Batch all epoch-0 blocks into L1 block 2 (ts=24, one Batcher with all 5 blocks).
-    env.harness.submit_l2_blocks(&env.chain, env.batcher_cfg.clone(), epoch0_blocks).await;
+    env.submit_l2_blocks(epoch0_blocks).await;
 
     // Batch block 6 into L1 block 3 (ts=36).
-    env.harness.submit_l2_blocks(&env.chain, env.batcher_cfg.clone(), [block6]).await;
+    env.submit_l2_blocks([block6]).await;
 
     // The verifier sees all L1 blocks 0–3.
     env.verifier.initialize().await;

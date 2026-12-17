@@ -1,6 +1,7 @@
 use alloy_primitives::{Bytes, TxKind, U256};
 use base_common_consensus::{BaseBlock, BaseReceipt, BaseTxEnvelope};
 use base_common_genesis::RollupConfig;
+use base_protocol::BlockInfo;
 
 use crate::{
     ActionL2Source, ActionTestHarness, Batcher, BatcherConfig, L1MinerConfig, L2Sequencer,
@@ -45,6 +46,8 @@ impl DerivationEnv {
     /// Creates the actors on a fresh harness with a default [`L1MinerConfig`].
     ///
     /// `batcher_cfg` must use the batcher and inbox addresses `rollup_config` was built with.
+    /// Spawns the batcher's background `BatchDriver` task, so it must be called from within a
+    /// Tokio runtime.
     pub fn new(rollup_config: RollupConfig, batcher_cfg: BatcherConfig) -> Self {
         Self::from_harness(
             ActionTestHarness::new(L1MinerConfig::default(), rollup_config),
@@ -53,6 +56,9 @@ impl DerivationEnv {
     }
 
     /// Creates the actors on an existing harness, snapshotting its current L1 chain.
+    ///
+    /// Spawns the batcher's background `BatchDriver` task, so it must be called from within a
+    /// Tokio runtime.
     pub fn from_harness(harness: ActionTestHarness, batcher_cfg: BatcherConfig) -> Self {
         let mut sequencer =
             harness.create_l2_sequencer(SharedL1Chain::from_blocks(harness.l1.chain().to_vec()));
@@ -63,6 +69,15 @@ impl DerivationEnv {
         let batcher =
             Batcher::new(ActionL2Source::new(), &harness.rollup_config, batcher_cfg.clone());
         Self { harness, batcher_cfg, batcher, sequencer, verifier, chain }
+    }
+
+    /// Batches `blocks` with a fresh batcher built from [`batcher_cfg`](Self::batcher_cfg),
+    /// mines the L1 block carrying them, pushes it to [`chain`](Self::chain) and returns it.
+    pub async fn submit_l2_blocks(
+        &mut self,
+        blocks: impl IntoIterator<Item = BaseBlock>,
+    ) -> BlockInfo {
+        self.harness.submit_l2_blocks(&self.chain, self.batcher_cfg.clone(), blocks).await
     }
 
     /// Batches `block` with [`batcher`](Self::batcher), mines the L1 block carrying the batch

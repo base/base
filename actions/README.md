@@ -181,7 +181,7 @@ async fn example_action_test() {
 
     // Build real L2 blocks and batch them into one L1 block the verifier sees.
     let blocks = env.sequencer.build_next_blocks_with_single_transactions(3).await;
-    env.harness.submit_l2_blocks(&env.chain, env.batcher_cfg.clone(), blocks).await;
+    env.submit_l2_blocks(blocks).await;
 
     // Derivation reads them back.
     env.verifier.initialize().await;

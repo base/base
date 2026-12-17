@@ -31,7 +31,7 @@ async fn test_rollup_node_derives_batched_blocks() {
 
     let blocks = env.sequencer.build_next_blocks_with_single_transactions(L2_BLOCK_COUNT).await;
 
-    env.harness.submit_l2_blocks(&env.chain, env.batcher_cfg.clone(), blocks).await;
+    env.submit_l2_blocks(blocks).await;
     env.verifier.initialize().await;
     let derived = env.verifier.run_until_idle().await;
 
@@ -86,7 +86,7 @@ async fn test_rollup_node_gossip_then_derivation() {
     );
 
     // Batch and mine so the pipeline can derive.
-    env.harness.submit_l2_blocks(&env.chain, env.batcher_cfg.clone(), blocks).await;
+    env.submit_l2_blocks(blocks).await;
     let derived = env.verifier.run_until_idle().await;
 
     assert_eq!(derived, L2_BLOCK_COUNT as usize, "expected {L2_BLOCK_COUNT} blocks derived");
