@@ -424,52 +424,29 @@ impl<S: PolicyAccounting> PolicyRegistryLogic<S> for PolicyRegistryV1 {
 
 #[cfg(test)]
 mod tests {
-    use alloc::vec::Vec;
 
-    use alloy_primitives::{Address, U256, address};
+    use alloy_primitives::Address;
     use base_precompile_storage::BasePrecompileError;
 
+    use super::super::tests::{ADMIN, ALICE, initialized, many_accounts};
     use crate::{
-        FakePolicyAccounting, IPolicyRegistry::PolicyType, PolicyRegistryLogic, PolicyRegistryV1,
+        IPolicyRegistry::PolicyType, PolicyRegistryLogic, PolicyRegistryV1 as Registry,
+        PolicyVersion,
     };
 
-    const ADMIN: Address = address!("0x1000000000000000000000000000000000000001");
-    const ALICE: Address = address!("0xA000000000000000000000000000000000000001");
-    const LOGIC: PolicyRegistryV1 = PolicyRegistryV1;
-
-    type Storage = FakePolicyAccounting;
-
-    /// Bare storage (no built-ins seeded), caller = `ADMIN`.
-    fn bare() -> Storage {
-        FakePolicyAccounting::with_caller(ADMIN)
-    }
-
-    /// Storage with both built-in policies seeded and the counter at 2.
-    fn initialized() -> Storage {
-        let mut storage = bare();
-        LOGIC.ensure_initialized_and_get_counter(&mut storage).unwrap();
-        storage
-    }
-
-    fn many_accounts(count: usize) -> Vec<Address> {
-        (0..count).map(|i| Address::from_word(U256::from(i as u64 + 1).into())).collect()
-    }
-
-    // --- built-in IDs ---
+    const LOGIC: Registry = Registry;
 
     #[test]
     fn malformed_policy_id_is_authorized_returns_false() {
         let malformed: u64 = (2u64 << 56) | 42;
-        let rt = initialized();
+        let rt = initialized(PolicyVersion::V1);
         assert!(!LOGIC.is_authorized(&rt, malformed, ALICE).unwrap());
     }
 
-    // --- createPolicyWithAccounts ---
-
     #[test]
     fn create_policy_with_accounts_invalid_policy_type_precedes_batch_size_revert() {
-        let mut rt = initialized();
-        let accounts = many_accounts(PolicyRegistryV1::MAX_ACCOUNTS_PER_BATCH + 1);
+        let mut rt = initialized(PolicyVersion::V1);
+        let accounts = many_accounts(Registry::MAX_ACCOUNTS_PER_BATCH + 1);
         let err = LOGIC
             .create_policy_with_accounts(&mut rt, ADMIN, PolicyType::__Invalid, accounts)
             .unwrap_err();
@@ -482,25 +459,23 @@ mod tests {
     /// calldata can produce one, and the frozen answer must stay `enum_conversion_error`.
     #[test]
     fn create_policy_rejects_composite_types() {
-        let mut rt = initialized();
+        let mut rt = initialized(PolicyVersion::V1);
         for policy_type in [PolicyType::UNION, PolicyType::INTERSECT] {
             let err = LOGIC.create_policy(&mut rt, ADMIN, policy_type).unwrap_err();
             assert_eq!(err, BasePrecompileError::enum_conversion_error());
         }
     }
 
-    // --- read helpers for built-in / unknown / malformed IDs ---
-
     #[test]
     fn get_policy_admin_malformed_policy_id_returns_zero_address() {
-        let rt = initialized();
+        let rt = initialized(PolicyVersion::V1);
         let malformed: u64 = (2u64 << 56) | 42;
         assert_eq!(LOGIC.get_policy_admin(&rt, malformed).unwrap(), Address::ZERO);
     }
 
     #[test]
     fn pending_policy_admin_malformed_policy_id_returns_zero_address() {
-        let rt = initialized();
+        let rt = initialized(PolicyVersion::V1);
         let malformed: u64 = (2u64 << 56) | 42;
         assert_eq!(LOGIC.pending_policy_admin(&rt, malformed).unwrap(), Address::ZERO);
     }
