@@ -69,8 +69,7 @@ mod config;
 pub use config::{
     ANVIL_ACCOUNT_0, ANVIL_ACCOUNT_1, ANVIL_ACCOUNT_2, ANVIL_ACCOUNT_3, ANVIL_ACCOUNT_4,
     ANVIL_ACCOUNT_5, ANVIL_ACCOUNT_6, ANVIL_ACCOUNT_7, ANVIL_ACCOUNT_8, ANVIL_ACCOUNT_9, Account,
-    BATCHER, BUILDER, CHALLENGER, DEPLOYER, PROPOSER, SEQUENCER, TEST_MNEMONIC, anvil_addresses,
-    l1_beacon_config_yaml, l1_el_genesis, l1_el_genesis_json, l2_intent_toml,
+    BATCHER, BUILDER, CHALLENGER, DEPLOYER, PROPOSER, SEQUENCER, TEST_MNEMONIC, l2_intent_toml,
 };
 
 mod containers;
@@ -78,12 +77,6 @@ pub use containers::{L1_BEACON_HTTP_PORT, L1_BEACON_NAME, L1_RETH_NAME, L1_VALID
 
 mod deployer;
 pub use deployer::{DeployerContainer, DeploymentArtifacts, RoleAddresses};
-
-mod docker;
-pub use docker::{
-    cleanup_system_test_network, is_system_test_running, list_system_test_containers,
-    stop_system_test_containers,
-};
 
 mod devnet_cli;
 pub use devnet_cli::{DevnetCli, DevnetCommand, SharedL1Args, SnapshotArgs, SnapshotRuntime};
