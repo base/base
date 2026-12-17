@@ -87,9 +87,9 @@ mod tests {
     use base_precompile_storage::BasePrecompileError;
 
     use crate::{
-        AssetAccounting, AssetV1, AssetV2, AssetV3, AssetVersion, B20AssetStorage, B20AssetToken,
-        B20PolicyType, B20TokenRole, FakePolicyAccounting, IB20, IB20Asset,
-        InMemoryTokenAccounting, PolicyRegistryStorage, PolicyVersion, Token, TokenAccounting,
+        AssetAccounting, AssetVersion, B20AssetStorage, B20AssetToken, B20PolicyType, B20TokenRole,
+        FakePolicyAccounting, IB20, IB20Asset, InMemoryTokenAccounting, PolicyRegistryStorage,
+        PolicyVersion, Token, TokenAccounting,
         common::test_utils::fixtures::{
             ADMIN, ALICE, BOB, MEMO, fund, grant, last_event_sig, make_seizable,
         },
@@ -498,30 +498,14 @@ mod tests {
 
     // --- access control ---
 
-    // Keep the same seizable fixture for all Cobalt access-control cases.
-    fn token_without_roles(version: AssetVersion) -> Tok {
-        let mut tok = token();
-        if version == AssetVersion::V2 {
-            make_seizable(&mut tok);
-        }
-        tok
-    }
-
-    fn operator_role(version: AssetVersion) -> B256 {
-        match version {
-            AssetVersion::V1 => AssetV1::OPERATOR_ROLE,
-            AssetVersion::V2 => AssetV2::OPERATOR_ROLE,
-            AssetVersion::V3 => AssetV3::OPERATOR_ROLE,
-        }
-    }
-
     fn operator_role_matches_solidity_hash(version: AssetVersion) {
-        assert_eq!(operator_role(version), keccak256("OPERATOR_ROLE"));
+        let logic = version.implementation::<InMemoryTokenAccounting, FakePolicyAccounting>();
+        assert_eq!(logic.operator_role(), keccak256("OPERATOR_ROLE"));
     }
 
     fn mint_unprivileged_requires_mint_role(version: AssetVersion) {
         let logic = version.implementation();
-        let mut tok = token_without_roles(version);
+        let mut tok = token();
         let err = logic.mint(&mut tok, ALICE, BOB, U256::from(1u64), false).unwrap_err();
         assert_eq!(
             err,
@@ -534,21 +518,21 @@ mod tests {
 
     fn update_multiplier_requires_operator_role(version: AssetVersion) {
         let logic = version.implementation();
-        let mut tok = token_without_roles(version);
+        let mut tok = token();
         let err =
             logic.update_multiplier(&mut tok, ALICE, B20AssetStorage::WAD, false).unwrap_err();
         assert_eq!(
             err,
             BasePrecompileError::revert(IB20::AccessControlUnauthorizedAccount {
                 account: ALICE,
-                neededRole: operator_role(version),
+                neededRole: logic.operator_role(),
             })
         );
     }
 
     fn batch_mint_requires_mint_role(version: AssetVersion) {
         let logic = version.implementation();
-        let mut tok = token_without_roles(version);
+        let mut tok = token();
         let err = logic
             .batch_mint(&mut tok, ALICE, vec![BOB], vec![U256::from(1u64)], false)
             .unwrap_err();
@@ -563,7 +547,7 @@ mod tests {
 
     fn update_extra_metadata_requires_metadata_role(version: AssetVersion) {
         let logic = version.implementation();
-        let mut tok = token_without_roles(version);
+        let mut tok = token();
         let err = logic
             .update_extra_metadata(&mut tok, ALICE, "k".to_string(), "v".to_string(), false)
             .unwrap_err();
@@ -578,7 +562,7 @@ mod tests {
 
     fn begin_announce_requires_operator_role(version: AssetVersion) {
         let logic = version.implementation();
-        let mut tok = token_without_roles(version);
+        let mut tok = token();
         let err = logic
             .begin_announce(&mut tok, ALICE, "id".to_string(), String::new(), String::new(), false)
             .unwrap_err();
@@ -586,7 +570,7 @@ mod tests {
             err,
             BasePrecompileError::revert(IB20::AccessControlUnauthorizedAccount {
                 account: ALICE,
-                neededRole: operator_role(version),
+                neededRole: logic.operator_role(),
             })
         );
     }
