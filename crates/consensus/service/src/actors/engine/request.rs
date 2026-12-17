@@ -7,8 +7,6 @@ use opentelemetry::Context;
 use thiserror::Error;
 use tokio::sync::mpsc;
 
-use crate::EngineError;
-
 /// The result of an Engine client call.
 pub type EngineClientResult<T> = Result<T, EngineClientError>;
 
@@ -63,17 +61,6 @@ pub enum EngineClientError {
     /// A deferred safe or finalized forkchoice update failed during reconciliation.
     #[error("shadow reconciliation forkchoice update failed: {0}")]
     ShadowForkchoiceUpdate(String),
-}
-
-impl EngineClientError {
-    /// Preserve the engine's retry decision when formatting the response.
-    pub fn from_reset_error(error: &EngineError) -> Self {
-        if matches!(error, EngineError::EngineReset(reset) if reset.is_transient()) {
-            Self::TemporaryResetForkchoiceError(error.to_string())
-        } else {
-            Self::ResetForkchoiceError(error.to_string())
-        }
-    }
 }
 
 /// Inbound requests that the [`crate::EngineActor`] can process.

@@ -6,10 +6,11 @@ use alloy_transport::{
     TransportError,
     layers::{RateLimitRetryPolicy, RetryPolicy},
 };
+use alloy_transport_http::reqwest;
 
-/// Retries RPC failures that a later attempt can fix: rate limits, server and proxy 5xx
-/// responses other than 501, dropped backends, and connection, timeout, request, or body
-/// failures in the HTTP client.
+/// Retries RPC failures that a later attempt can fix: request timeouts, rate limits, server and
+/// proxy 5xx responses other than 501, dropped backends, and connection, timeout, request, or
+/// body failures in the HTTP client.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TransientRpcRetryPolicy;
 
@@ -20,7 +21,8 @@ impl RetryPolicy for TransientRpcRetryPolicy {
         };
         if let Some(http) = kind.as_http_error() {
             // Alloy treats any status >= 400 with Retry-After as retryable.
-            return http.status == 429 || ((500..600).contains(&http.status) && http.status != 501);
+            return matches!(http.status, 408 | 429)
+                || ((500..600).contains(&http.status) && http.status != 501);
         }
         RateLimitRetryPolicy::default().should_retry(error)
             || kind.is_backend_gone()
@@ -82,6 +84,7 @@ mod tests {
     #[rstest]
     #[case(400, false)]
     #[case(401, false)]
+    #[case(408, true)]
     #[case(429, true)]
     #[case(500, true)]
     #[case(501, false)]

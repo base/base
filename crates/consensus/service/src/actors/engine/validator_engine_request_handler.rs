@@ -230,7 +230,7 @@ where
                                     unsafe_before,
                                     self.processor.engine_state().sync_state.unsafe_head(),
                                 );
-                                let response = Err(EngineClientError::from_reset_error(&error));
+                                let response = Err(self.processor.reset_error_response(&error));
                                 if result_tx.send(response).await.is_err() {
                                     warn!(target: "engine", "Sending reset response failed");
                                     return Err(error);
