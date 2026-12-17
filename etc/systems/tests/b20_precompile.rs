@@ -11,6 +11,8 @@ mod balance;
 mod cobalt;
 mod common;
 
+use std::time::Duration;
+
 use alloy_network::ReceiptResponse;
 use alloy_primitives::{Address, B256, Bytes, LogData, U256};
 use alloy_provider::{Provider, RootProvider};
@@ -30,6 +32,8 @@ use eyre::{Result, WrapErr, ensure};
 
 /// Late enough that the funded accounts can send one transaction before Beryl activates.
 const BERYL_ACTIVATION_BLOCK: u64 = 8;
+/// Time the client node gets to derive the builder's head, matching the client sync smoke test.
+const CLIENT_SYNC_TIMEOUT: Duration = Duration::from_secs(60);
 const TOKEN_DECIMALS: u8 = 6;
 const INITIAL_SUPPLY: u64 = 1_000_000_000;
 const MEMBER_FUNDING_AMOUNT: u64 = 100_000_000;
@@ -309,7 +313,8 @@ async fn test_beryl_precompiles_end_to_end_with_client_sync() -> Result<()> {
     };
     assert_eq!(deployment.read_state(&b20).await?, expected);
     let client_provider = system.l2_client_provider()?;
-    wait_for_client_sync(&provider, &client_provider).await?;
+    let head = provider.get_block_number().await?;
+    client_provider.wait_for_convergence(&provider, head, CLIENT_SYNC_TIMEOUT).await?;
     assert_eq!(
         deployment.read_state(&client(&client_provider, &admin)).await?,
         expected,
@@ -375,7 +380,8 @@ async fn test_activation_admin_rotation_at_cobalt_with_client_sync() -> Result<(
     );
 
     let client_provider = system.l2_client_provider()?;
-    wait_for_client_sync(&provider, &client_provider).await?;
+    let head = provider.get_block_number().await?;
+    client_provider.wait_for_convergence(&provider, head, CLIENT_SYNC_TIMEOUT).await?;
     let client_b20 = client(&client_provider, &admin);
     assert_eq!(
         view(&client_b20, ActivationRegistryStorage::ADDRESS, IActivationRegistry::adminCall {})
@@ -469,23 +475,6 @@ async fn view<C: SolCall>(
 ) -> Result<C::Return> {
     let output = client.call(to, call).await?;
     C::abi_decode_returns(output.as_ref()).wrap_err("Failed to decode view call output")
-}
-
-/// Waits for the client node to reach the builder's head and checks both hold the same block,
-/// whose hash commits to the post-state root.
-async fn wait_for_client_sync(
-    builder: &RootProvider<Base>,
-    client: &RootProvider<Base>,
-) -> Result<()> {
-    let head = builder.get_block_number().await?;
-    common::wait_for_block(client, head).await?;
-    let builder_hash = builder.block_hash_at(head).await?;
-    let client_hash = client.block_hash_at(head).await?;
-    ensure!(
-        builder_hash.is_some() && builder_hash == client_hash,
-        "client node diverged from builder at block {head}"
-    );
-    Ok(())
 }
 
 fn assert_b20_created_log(
