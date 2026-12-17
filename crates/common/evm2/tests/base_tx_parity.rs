@@ -35,6 +35,7 @@ use evm2::{
 };
 use k256::ecdsa::SigningKey;
 use revm::{
+    Database as _, DatabaseCommit,
     context::{BlockEnv as RevmBlockEnv, CfgEnv, Context, TxEnv},
     context_interface::ContextTr,
     database::InMemoryDB as RevmDb,
@@ -293,38 +294,21 @@ fn run_revm(case: &Case, mode: Mode, watched: &mut Watched) -> Option<Outcome> {
     for (address, account) in &state {
         watched.entry(*address).or_default().extend(account.storage.keys().copied());
     }
-    let seeded = |address: Address| {
-        let mut info = AccountState { code_hash: keccak256([]), ..Default::default() };
-        if address == funded_address {
-            info.balance = funding;
-        }
-        if let Some((_, code)) = contracts().into_iter().find(|(a, _)| *a == address) {
-            info.code_hash = keccak256(&code);
-        }
-        info
-    };
+    let db = evm.ctx_mut().db_mut();
+    db.commit(state);
     let accounts = watched
         .iter()
         .map(|(address, slots)| {
-            let mut info = seeded(*address);
-            if let Some(account) = state.get(address) {
-                info.balance = account.info.balance;
-                info.nonce = account.info.nonce;
-                info.code_hash = norm_code_hash(account.info.code_hash);
-            }
-            for slot in slots {
-                let seed = l1_block_storage()
-                    .into_iter()
-                    .find(|(s, _)| *address == Predeploys::L1_BLOCK_INFO && s == slot)
-                    .map(|(_, value)| value)
-                    .unwrap_or_default();
-                let value = state
-                    .get(address)
-                    .and_then(|account| account.storage.get(slot))
-                    .map_or(seed, |value| value.present_value());
-                info.storage.insert(*slot, value);
-            }
-            (*address, info)
+            let info = db.basic(*address).unwrap().unwrap_or_default();
+            let storage =
+                slots.iter().map(|slot| (*slot, db.storage(*address, *slot).unwrap())).collect();
+            let state = AccountState {
+                balance: info.balance,
+                nonce: info.nonce,
+                code_hash: norm_code_hash(info.code_hash),
+                storage,
+            };
+            (*address, state)
         })
         .collect();
 
