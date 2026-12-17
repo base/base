@@ -10597,9 +10597,10 @@ mod tests {
         result.expect("the newcomer must be admitted");
     }
 
-    /// A canonical update publishes a lower pending base fee before reranking
-    /// the lane stores. A validity admission that interleaves in that window
-    /// must not evict with the stale fee groups.
+    /// Regression test for the fee-sync race: previously a canonical update
+    /// published a lower pending base fee before reranking the lane stores, so
+    /// a validity admission interleaving in that window could evict with stale
+    /// fee groups.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn canonical_base_fee_sync_serializes_validity_admission() {
         let (pool, client, victim, gapped) =
@@ -10669,8 +10670,8 @@ mod tests {
         assert_store(&pool, newcomer_hash, PoolStore::Validity);
     }
 
-    /// `set_block_info` shares the canonical update's fee publication and lane
-    /// reranking window, so it must also serialize validity admission.
+    /// Regression test for the same prior fee-sync window in `set_block_info`;
+    /// it must also serialize validity admission with the lane-store fee update.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn block_info_base_fee_sync_serializes_validity_admission() {
         let (pool, client, victim, gapped) =
