@@ -3,7 +3,7 @@
 use alloy_primitives::U256;
 use base_common_evm::{BaseSpecId, L1BlockInfo};
 use base_execution_txpool::BasePooledTx;
-use revm::Database;
+use evm2::evm::Database;
 use tracing::warn;
 
 /// Checks sender solvency with the current L1 fee parameters.
@@ -55,7 +55,7 @@ impl SenderAffordability {
         if self.l1_block_info.l2_block.is_none() {
             return false;
         }
-        let Ok(account) = db.basic(tx.sender()) else {
+        let Ok(account) = db.get_account(&tx.sender()) else {
             return false;
         };
         let account = account.unwrap_or_default();
@@ -94,12 +94,10 @@ mod tests {
     use base_common_consensus::BaseTxEnvelope;
     use base_common_evm::{BaseSpecId, L1BlockInfo};
     use base_execution_txpool::BasePooledTransaction;
-    use revm::{
-        Database,
-        database::InMemoryDB,
-        database_interface::DBErrorMarker,
-        primitives::KECCAK_EMPTY,
-        state::{AccountInfo, Bytecode},
+    use evm2::{
+        AccountInfo,
+        bytecode::Bytecode,
+        evm::{Database, InMemoryDB},
     };
 
     use super::SenderAffordability;
@@ -111,27 +109,25 @@ mod tests {
     #[error("test database read failed")]
     struct ReadError;
 
-    impl DBErrorMarker for ReadError {}
-
     #[derive(Debug, Default)]
     struct FailingDatabase;
 
     impl Database for FailingDatabase {
         type Error = ReadError;
 
-        fn basic(&mut self, _address: Address) -> Result<Option<AccountInfo>, Self::Error> {
+        fn get_account(&mut self, _address: &Address) -> Result<Option<AccountInfo>, Self::Error> {
             Err(ReadError)
         }
 
-        fn code_by_hash(&mut self, _code_hash: B256) -> Result<Bytecode, Self::Error> {
+        fn get_code_by_hash(&mut self, _code_hash: &B256) -> Result<Bytecode, Self::Error> {
             Err(ReadError)
         }
 
-        fn storage(&mut self, _address: Address, _index: U256) -> Result<U256, Self::Error> {
+        fn get_storage(&mut self, _address: &Address, _index: &U256) -> Result<U256, Self::Error> {
             Err(ReadError)
         }
 
-        fn block_hash(&mut self, _number: u64) -> Result<B256, Self::Error> {
+        fn get_block_hash(&mut self, _number: &U256) -> Result<B256, Self::Error> {
             Err(ReadError)
         }
     }
@@ -190,9 +186,10 @@ mod tests {
     const STANDARD_MAX_SPEND: u128 = 5_000_000 * 300_000_000 + 7;
 
     fn set_sender(db: &mut InMemoryDB, balance: U256, nonce: u64, code: Option<Bytecode>) {
-        let code_hash = code.as_ref().map_or(KECCAK_EMPTY, Bytecode::hash_slow);
+        let code_hash =
+            code.as_ref().map_or(alloy_primitives::KECCAK256_EMPTY, Bytecode::hash_slow);
         db.insert_account_info(
-            SENDER,
+            &SENDER,
             AccountInfo { balance, nonce, code_hash, code, ..Default::default() },
         );
     }

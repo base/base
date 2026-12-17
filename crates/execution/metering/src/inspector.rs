@@ -3,16 +3,10 @@
 use std::sync::Arc;
 
 use alloy_primitives::{Address, map::HashMap};
-use revm::{
-    Inspector,
-    context::ContextTr,
-    interpreter::{
-        CallInputs, CallOutcome, CallScheme, CreateInputs, CreateOutcome, CreateScheme,
-        Interpreter,
-        interpreter_types::{InputsTr, Jumps},
-    },
+use evm2::{
+    EvmTypesHost, Inspector, InspectorConfig,
+    interpreter::{Interpreter, Message, MessageResult, opcode::OpCode},
 };
-use revm_bytecode::opcode::{self, OpCode};
 
 use crate::meter::MeteredOpcodes;
 
@@ -40,11 +34,13 @@ struct OpcodeFrame {
     contract_address: Address,
     opcode: OpCode,
     gas_remaining: u64,
+    depth: u16,
+    child_gas: u64,
 }
 
 /// EVM inspector that tracks per-contract opcode gas usage and precompile call costs.
 ///
-/// Opcode gas is keyed by the current EVM target address (`interp.input.target_address()`), which
+/// Opcode gas is keyed by the current EVM target address (`interp.message().destination`), which
 /// is also the address used by storage opcodes. This keeps storage-related opcode costs separated
 /// by the contract whose storage context is being executed.
 ///
@@ -55,7 +51,7 @@ pub(crate) struct MeteringInspector {
     opcode_gas: HashMap<(Address, OpCode), OpcodeGasUsage>,
     precompile_gas: HashMap<Address, PrecompileGasUsage>,
     metered_opcodes: Arc<MeteredOpcodes>,
-    opcode_frame: Option<OpcodeFrame>,
+    opcode_frames: Vec<OpcodeFrame>,
 }
 
 impl MeteringInspector {
@@ -65,7 +61,7 @@ impl MeteringInspector {
             opcode_gas: HashMap::default(),
             precompile_gas: HashMap::default(),
             metered_opcodes,
-            opcode_frame: None,
+            opcode_frames: Vec::new(),
         }
     }
 
@@ -73,7 +69,7 @@ impl MeteringInspector {
     ///
     /// Call this after each transaction to get per-transaction opcode data.
     pub(crate) fn take_opcode_gas(&mut self) -> HashMap<(Address, OpCode), OpcodeGasUsage> {
-        self.opcode_frame = None;
+        self.opcode_frames.clear();
         std::mem::take(&mut self.opcode_gas)
     }
 
@@ -84,101 +80,71 @@ impl MeteringInspector {
         std::mem::take(&mut self.precompile_gas)
     }
 
-    /// Subtracts forwarded call/create gas so the parent opcode is charged only its own overhead.
-    ///
-    /// The parent opcode's `step_end` runs before revm refunds unused child-frame gas, so it sees
-    /// overhead plus the full forwarded frame gas limit. By `call_end`/`create_end`, the parent
-    /// opcode frame has already been popped, so subtract from the accumulated opcode entry.
-    fn subtract_forwarded_gas(
-        &mut self,
-        contract_address: Address,
-        opcode_value: u8,
-        gas_limit: u64,
-    ) {
-        let Some(opcode) = OpCode::new(opcode_value) else { return };
-        if !self.metered_opcodes.opcodes.contains(&opcode) {
-            return;
+    // EVM2 returns child gas before the parent step ends. Exclude only the direct
+    // child's spend; it already includes any deeper calls and creations.
+    fn record_child_gas(&mut self, depth: u16, spent: u64) {
+        if let Some(frame) = self.opcode_frames.last_mut()
+            && depth.checked_sub(1) == Some(frame.depth)
+        {
+            frame.child_gas = spent;
         }
-
-        let entry = self.opcode_gas.entry((contract_address, opcode)).or_default();
-        entry.gas_used = entry.gas_used.saturating_sub(gas_limit);
     }
 }
 
-impl<CTX> Inspector<CTX> for MeteringInspector
-where
-    CTX: ContextTr,
-{
-    fn step(&mut self, interp: &mut Interpreter, context: &mut CTX) {
-        let _ = context;
-
-        if self.metered_opcodes.opcodes.is_empty() {
-            return;
-        }
-
-        let Some(opcode) = OpCode::new(interp.bytecode.opcode()) else { return };
-        let contract_address = interp.input.target_address();
-        if !self.metered_opcodes.opcodes.contains(&opcode) {
-            return;
-        }
-
-        let entry = self.opcode_gas.entry((contract_address, opcode)).or_default();
-        entry.count = entry.count.saturating_add(1);
-        self.opcode_frame =
-            Some(OpcodeFrame { contract_address, opcode, gas_remaining: interp.gas.remaining() });
+impl<T: EvmTypesHost> Inspector<T> for MeteringInspector {
+    fn inspector_config(&self) -> InspectorConfig {
+        InspectorConfig::new()
+            .with_steps(self.metered_opcodes.opcodes.iter().map(|op| op.get()).collect())
     }
 
-    fn step_end(&mut self, interp: &mut Interpreter, context: &mut CTX) {
-        let _ = context;
+    fn step(&mut self, interp: &mut Interpreter<'_, '_, T>) {
+        let Some(opcode) = OpCode::new(interp.opcode()) else { return };
+        if self.metered_opcodes.opcodes.contains(&opcode) {
+            self.opcode_frames.push(OpcodeFrame {
+                depth: interp.message().depth,
+                child_gas: 0,
+                contract_address: interp.message().destination,
+                opcode,
+                gas_remaining: interp.gas().remaining(),
+            });
+        }
+    }
 
-        if let Some(frame) = self.opcode_frame.take() {
-            let gas_cost = frame.gas_remaining.saturating_sub(interp.gas.remaining());
+    fn step_end(&mut self, interp: &mut Interpreter<'_, '_, T>) {
+        if self.opcode_frames.last().is_some_and(|frame| frame.depth == interp.message().depth)
+            && let Some(frame) = self.opcode_frames.pop()
+        {
+            let cost = frame
+                .gas_remaining
+                .saturating_sub(interp.gas().remaining())
+                .saturating_sub(frame.child_gas);
             let entry = self.opcode_gas.entry((frame.contract_address, frame.opcode)).or_default();
-            entry.gas_used = entry.gas_used.saturating_add(gas_cost);
+            entry.count = entry.count.saturating_add(1);
+            entry.gas_used = entry.gas_used.saturating_add(cost);
         }
     }
 
-    fn call_end(&mut self, context: &mut CTX, inputs: &CallInputs, outcome: &mut CallOutcome) {
-        let _ = context;
-
-        let opcode = match inputs.scheme {
-            CallScheme::Call => opcode::CALL,
-            CallScheme::CallCode => opcode::CALLCODE,
-            CallScheme::DelegateCall => opcode::DELEGATECALL,
-            CallScheme::StaticCall => opcode::STATICCALL,
-        };
-        let contract_address = match inputs.scheme {
-            CallScheme::Call | CallScheme::StaticCall => inputs.caller,
-            CallScheme::CallCode | CallScheme::DelegateCall => inputs.target_address,
-        };
-        self.subtract_forwarded_gas(contract_address, opcode, inputs.gas_limit);
-
-        if !self.metered_opcodes.meters_any_precompile() {
-            return;
-        }
-
-        let target = inputs.bytecode_address;
+    fn call_end(
+        &mut self,
+        _interp: &mut Interpreter<'_, '_, T>,
+        message: &Message<T>,
+        result: &mut MessageResult<T>,
+    ) {
+        self.record_child_gas(message.depth, result.gas.spent());
+        let target = message.call_target;
         if self.metered_opcodes.meters_precompile(target) {
-            let gas_used = outcome.result.gas.total_gas_spent();
             let entry = self.precompile_gas.entry(target).or_default();
             entry.count = entry.count.saturating_add(1);
-            entry.gas_used = entry.gas_used.saturating_add(gas_used);
+            entry.gas_used = entry.gas_used.saturating_add(result.gas.spent());
         }
     }
 
     fn create_end(
         &mut self,
-        context: &mut CTX,
-        inputs: &CreateInputs,
-        _outcome: &mut CreateOutcome,
+        _interp: &mut Interpreter<'_, '_, T>,
+        message: &Message<T>,
+        result: &mut MessageResult<T>,
     ) {
-        let _ = context;
-
-        let opcode = match inputs.scheme() {
-            CreateScheme::Create => opcode::CREATE,
-            CreateScheme::Create2 { .. } => opcode::CREATE2,
-            CreateScheme::Custom { .. } => return,
-        };
-        self.subtract_forwarded_gas(inputs.caller(), opcode, inputs.gas_limit());
+        self.record_child_gas(message.depth, result.gas.spent());
     }
 }

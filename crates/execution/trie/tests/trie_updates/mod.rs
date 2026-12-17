@@ -2,11 +2,11 @@
 
 use alloy_primitives::{Address, keccak256};
 use base_execution_trie::{BaseProofsStorage, provider::BaseProofsStateProviderRef};
-use reth_provider::{HashedPostStateProvider, noop::NoopProvider};
-use reth_revm::{
-    db::{AccountStatus, BundleAccount, BundleState, states::StorageSlot},
-    state::AccountInfo,
+use evm2::{
+    block::bundle_state::{AccountStatus, BundleAccount, BundleState, StorageSlot},
+    evm::AccountInfo,
 };
+use reth_provider::{HashedPostStateProvider, noop::NoopProvider};
 use rstest::rstest;
 use serial_test::serial;
 

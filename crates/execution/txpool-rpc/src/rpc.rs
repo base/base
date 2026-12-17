@@ -16,14 +16,14 @@ use base_execution_txpool::{
 use base_observability_events::{
     TransactionEventProducer, TransactionEventType, transaction_event,
 };
-use jsonrpsee::{
-    core::{RpcResult, async_trait, client::ClientT},
-    http_client::{HttpClient, HttpClientBuilder},
+use jsonrpsee_core::{client::ClientT, rpc_params};
+use jsonrpsee_http_client::{HttpClient, HttpClientBuilder};
+use reth_chainspec::ChainSpecProvider;
+use reth_jsonrpsee::{
+    core::RpcResult,
     proc_macros::rpc,
-    rpc_params,
     types::{ErrorCode, ErrorObjectOwned},
 };
-use reth_chainspec::ChainSpecProvider;
 use reth_rpc_eth_types::EthApiError;
 use reth_storage_api::BlockReaderIdExt;
 use reth_transaction_pool::{
@@ -400,7 +400,6 @@ impl<Pool: TransactionPool + 'static> TransactionStatusApiImpl<Pool> {
     }
 }
 
-#[async_trait]
 impl<Pool: TransactionPool + 'static> TransactionStatusApiServer
     for TransactionStatusApiImpl<Pool>
 {
@@ -427,7 +426,6 @@ impl<Pool: TransactionPool + 'static> TransactionStatusApiServer
     }
 }
 
-#[async_trait]
 impl<Provider> SendRawTransactionValidityApiServer for SendRawTransactionValidityApiImpl<Provider>
 where
     Provider: BlockReaderIdExt + ChainSpecProvider<ChainSpec: Upgrades> + 'static,
@@ -566,7 +564,6 @@ impl<Pool: TransactionPool + 'static> AdminTxPoolApiImpl<Pool> {
     }
 }
 
-#[async_trait]
 impl<Pool: TransactionPool + 'static> AdminTxPoolApiServer for AdminTxPoolApiImpl<Pool> {
     async fn drop_sender_transactions(&self, sender: Address) -> RpcResult<Vec<TxHash>> {
         let removed = self.pool.remove_transactions_by_sender(sender);
@@ -613,11 +610,11 @@ mod tests {
     };
     use base_test_utils::build_test_genesis_everest;
     use httpmock::prelude::*;
-    use jsonrpsee::{
+    use reth_chainspec::ForkCondition;
+    use reth_jsonrpsee::{
         RpcModule,
         server::{Server, ServerConfig, ServerHandle},
     };
-    use reth_chainspec::ForkCondition;
     use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
     use reth_tasks::Runtime;
     use reth_transaction_pool::{
@@ -1559,7 +1556,7 @@ mod tests {
             let mut module = RpcModule::new(Arc::clone(&upstream));
             module.register_async_method(
                 "base_transactionStatus",
-                |params, upstream, _| async move {
+                |params, upstream| async move {
                     upstream.in_flight.fetch_add(1, Ordering::SeqCst);
                     let failing = params.one::<TxHash>()? == Self::FAILING_TX;
                     let gate = if failing { &upstream.release_failing } else { &upstream.release };
@@ -2050,7 +2047,7 @@ mod tests {
     /// Sends `base_sendRawTransactionValidity` for `raw` through `module` and returns the
     /// JSON-RPC response.
     async fn submit_validity(
-        module: &jsonrpsee::RpcModule<SendRawTransactionValidityApiImpl<IngressClient>>,
+        module: &reth_jsonrpsee::RpcModule<SendRawTransactionValidityApiImpl<IngressClient>>,
         raw: Bytes,
     ) -> serde_json::Value {
         let (raw, options) = validity_request(raw);
@@ -2062,7 +2059,7 @@ mod tests {
         }))
         .unwrap();
         let (response, _) = module.raw_json_request(&request, 1).await.unwrap();
-        serde_json::from_str(response.get()).unwrap()
+        serde_json::from_str(&response).unwrap()
     }
 
     /// Submits through `base_sendRawTransactionValidity`, backed by the shared insertion sender,

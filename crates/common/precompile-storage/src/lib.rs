@@ -38,14 +38,14 @@ pub use types::{
     ArrayHandler, BytesLikeHandler, HandlerCache, Mapping, MappingHandler, Slot, VecHandler,
 };
 
-#[cfg(feature = "revm")]
-mod revm_compat;
-#[cfg(feature = "revm")]
-pub use revm_compat::IntoRevmPrecompileResult;
+#[cfg(feature = "evm2")]
+mod evm_compat;
+#[cfg(feature = "evm2")]
+pub use evm_compat::IntoEvmPrecompileResult;
 
-#[cfg(feature = "revm")]
+#[cfg(feature = "evm2")]
 mod evm;
-#[cfg(feature = "revm")]
+#[cfg(feature = "evm2")]
 pub use evm::EvmPrecompileStorageProvider;
 
 #[cfg(any(test, feature = "test-utils"))]

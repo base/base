@@ -4,13 +4,13 @@ use std::sync::Arc;
 
 use alloy_primitives::{Address, TxHash};
 use base_execution_txpool::{BasePooledTx, ParkableBestTransactions};
+use evm2::TxStateChanges;
 pub use reth_payload_util::NoopPayloadTransactions;
 use reth_payload_util::PayloadTransactions;
 use reth_transaction_pool::{
     PoolTransaction, ValidPoolTransaction,
     error::{InvalidPoolTransactionError, PoolTransactionError},
 };
-use revm::state::EvmState;
 
 /// Indicates that the payload builder excluded a transaction from the current candidate iterator.
 #[derive(Debug, thiserror::Error)]
@@ -55,7 +55,7 @@ pub trait ParkablePayloadTransactions:
 
     /// Offers the dormant transactions a committed transaction's `state` may satisfy and returns
     /// whether it offered any. The default keeps no dormancy index and wakes nothing.
-    fn wake_by_state(&mut self, _state: &EvmState) -> bool {
+    fn wake_by_state(&mut self, _state: &TxStateChanges<'_>) -> bool {
         false
     }
 }
@@ -172,7 +172,7 @@ where
         )
     }
 
-    fn wake_by_state(&mut self, state: &EvmState) -> bool {
+    fn wake_by_state(&mut self, state: &TxStateChanges<'_>) -> bool {
         self.inner.wake_by_state(state)
     }
 }

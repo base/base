@@ -1,68 +1,31 @@
-#[cfg(feature = "revm")]
-use revm::precompile::{
-    Precompile, PrecompileHalt, PrecompileId, PrecompileOutput, PrecompileResult, bn254,
-    call_eth_precompile,
-};
-
 /// Max input size for the bn254 pair precompile after the Granite upgrade.
 pub const GRANITE_MAX_INPUT_SIZE: usize = 112687;
-#[cfg(feature = "revm")]
-/// Bn254 pair precompile with Granite input limits.
-pub const GRANITE: Precompile =
-    Precompile::new(PrecompileId::Bn254Pairing, bn254::pair::ADDRESS, run_pair_granite);
-
-#[cfg(feature = "revm")]
-/// Run the bn254 pair precompile with Granite input limit.
-pub fn run_pair_granite(input: &[u8], gas_limit: u64, reservoir: u64) -> PrecompileResult {
-    if input.len() > GRANITE_MAX_INPUT_SIZE {
-        return Ok(PrecompileOutput::halt(PrecompileHalt::Bn254PairLength, reservoir));
-    }
-    Ok(call_eth_precompile(
-        |i, g| {
-            bn254::run_pair(
-                i,
-                bn254::pair::ISTANBUL_PAIR_PER_POINT,
-                bn254::pair::ISTANBUL_PAIR_BASE,
-                g,
-            )
-        },
-        input,
-        gas_limit,
-        reservoir,
-    ))
-}
-
 /// Max input size for the bn254 pair precompile after the Jovian upgrade.
 pub const JOVIAN_MAX_INPUT_SIZE: usize = 81_984;
-#[cfg(feature = "revm")]
-/// Bn254 pair precompile with Jovian input limits.
-pub const JOVIAN: Precompile =
-    Precompile::new(PrecompileId::Bn254Pairing, bn254::pair::ADDRESS, run_pair_jovian);
-
-#[cfg(feature = "revm")]
-/// Run the bn254 pair precompile with Jovian input limit.
-pub fn run_pair_jovian(input: &[u8], gas_limit: u64, reservoir: u64) -> PrecompileResult {
-    if input.len() > JOVIAN_MAX_INPUT_SIZE {
-        return Ok(PrecompileOutput::halt(PrecompileHalt::Bn254PairLength, reservoir));
-    }
-    Ok(call_eth_precompile(
-        |i, g| {
-            bn254::run_pair(
-                i,
-                bn254::pair::ISTANBUL_PAIR_PER_POINT,
-                bn254::pair::ISTANBUL_PAIR_BASE,
-                g,
-            )
-        },
-        input,
-        gas_limit,
-        reservoir,
-    ))
-}
-
-#[cfg(all(test, feature = "revm"))]
+#[cfg(feature = "evm2")]
+crate::macros::capped!(
+    granite,
+    run_pair_granite,
+    8,
+    Bn254Pairing,
+    GRANITE_MAX_INPUT_SIZE,
+    Bn254PairLength,
+    evm2::precompiles::bn254::pair::run_istanbul
+);
+#[cfg(feature = "evm2")]
+crate::macros::capped!(
+    jovian,
+    run_pair_jovian,
+    8,
+    Bn254Pairing,
+    JOVIAN_MAX_INPUT_SIZE,
+    Bn254PairLength,
+    evm2::precompiles::bn254::pair::run_istanbul
+);
+#[cfg(all(test, feature = "evm2"))]
 mod tests {
-    use revm::{precompile::bn254, primitives::hex};
+    use alloy_primitives::hex;
+    use evm2::interpreter::GasTracker;
 
     use crate::{JOVIAN_MAX_INPUT_SIZE, run_pair_granite, run_pair_jovian};
 
@@ -87,8 +50,8 @@ mod tests {
         let expected =
             hex::decode("0000000000000000000000000000000000000000000000000000000000000001")
                 .unwrap();
-        let outcome = run_pair_granite(&input, 260_000, 0).unwrap();
-        assert_eq!(outcome.bytes, expected);
+        let outcome = run_pair_granite(&input, &mut GasTracker::new(260_000)).unwrap();
+        assert_eq!(outcome.bytes(), expected);
 
         // Invalid input length
         let bad_input = hex::decode(
@@ -99,20 +62,21 @@ mod tests {
       ",
         )
         .unwrap();
-        assert!(
-            matches!(run_pair_granite(&bad_input, 260_000, 0), Ok(o) if o.halt_reason().is_some())
-        );
+        assert!(matches!(
+            run_pair_granite(&bad_input, &mut GasTracker::new(260_000)),
+            Err(evm2::PrecompileError::Halt(_))
+        ));
 
-        // Valid input length shorter than 112687 - halts are wrapped in Ok
-        let at_gas_limit = vec![1u8; 586 * bn254::PAIR_ELEMENT_LEN];
-        let result = run_pair_granite(&at_gas_limit, 260_000, 0);
-        assert!(result.is_ok(), "halts are wrapped in Ok by call_eth_precompile");
+        // Valid input length shorter than 112687
+        let at_gas_limit = vec![1u8; 586 * 192];
+        let result = run_pair_granite(&at_gas_limit, &mut GasTracker::new(260_000));
+        assert!(matches!(result, Err(evm2::PrecompileError::Halt(evm2::PrecompileHalt::OutOfGas))));
 
         // Input length longer than 112687
-        let over_limit = vec![1u8; 587 * bn254::PAIR_ELEMENT_LEN];
+        let over_limit = vec![1u8; 587 * 192];
         assert!(matches!(
-            run_pair_granite(&over_limit, 260_000, 0),
-            Ok(o) if o.halt_reason().is_some()
+            run_pair_granite(&over_limit, &mut GasTracker::new(260_000)),
+            Err(evm2::PrecompileError::Halt(_))
         ));
     }
 
@@ -124,13 +88,16 @@ mod tests {
         const EXPECTED_OUTPUT: [u8; 32] =
             hex!("0000000000000000000000000000000000000000000000000000000000000001");
 
-        let res = run_pair_jovian(TEST_INPUT.as_ref(), u64::MAX, 0);
-        assert!(matches!(res, Ok(outcome) if **outcome.bytes == EXPECTED_OUTPUT));
+        let res = run_pair_jovian(TEST_INPUT.as_ref(), &mut GasTracker::new(u64::MAX));
+        assert!(matches!(res, Ok(outcome) if outcome.bytes() == EXPECTED_OUTPUT));
     }
 
     #[test]
     fn test_bn254_pair_jovian_bad_input_len() {
         let input = [0u8; JOVIAN_MAX_INPUT_SIZE + 1];
-        assert!(matches!(run_pair_jovian(&input, u64::MAX, 0), Ok(o) if o.halt_reason().is_some()));
+        assert!(matches!(
+            run_pair_jovian(&input, &mut GasTracker::new(u64::MAX)),
+            Err(evm2::PrecompileError::Halt(_))
+        ));
     }
 }

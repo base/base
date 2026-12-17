@@ -4,19 +4,19 @@ use alloc::vec::Vec;
 
 use alloy_consensus::{EMPTY_OMMER_ROOT_HASH, Header, Sealed};
 use alloy_eips::{Encodable2718, eip7685::EMPTY_REQUESTS_HASH};
-use alloy_evm::{EvmFactory, block::BlockExecutionResult};
 use alloy_primitives::{B256, Sealable, U256, logs_bloom};
 use alloy_trie::EMPTY_ROOT_HASH;
 use base_common_consensus::{BaseReceiptEnvelope, Predeploys};
+use base_common_evm2::{BaseEvmTypes, BlockExecutionResult};
 use base_common_genesis::{BaseFeature, RollupConfig};
 use base_common_rpc_types_engine::BasePayloadAttributes;
 use base_proof_mpt::{TrieHinter, ordered_trie_with_encoder};
 use base_protocol::OutputRoot;
-use revm::{context::BlockEnv, database::BundleState};
+use evm2::{block::BundleState, env::BlockEnv};
 
 use super::StatelessL2Builder;
 use crate::{
-    ExecutorError, ExecutorResult, TrieDBError, TrieDBProvider,
+    EvmFactory, ExecutorError, ExecutorResult, TrieDBError, TrieDBProvider,
     util::{encode_holocene_eip_1559_params, encode_jovian_eip_1559_params},
 };
 
@@ -32,8 +32,8 @@ where
         &mut self,
         attrs: &BasePayloadAttributes,
         parent_hash: B256,
-        block_env: &BlockEnv,
-        ex_result: &BlockExecutionResult<BaseReceiptEnvelope>,
+        block_env: &BlockEnv<BaseEvmTypes>,
+        ex_result: &BlockExecutionResult,
         bundle: BundleState,
     ) -> ExecutorResult<Sealed<Header>> {
         let timestamp = block_env.timestamp.saturating_to::<u64>();
@@ -116,7 +116,7 @@ where
             timestamp,
             mix_hash: attrs.payload_attributes.prev_randao,
             nonce: Default::default(),
-            base_fee_per_gas: Some(block_env.basefee),
+            base_fee_per_gas: Some(block_env.basefee.to::<u64>()),
             blob_gas_used,
             excess_blob_gas: excess_blob_gas.and_then(|x| x.try_into().ok()),
             parent_beacon_block_root: attrs.payload_attributes.parent_beacon_block_root,

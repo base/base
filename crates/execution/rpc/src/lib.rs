@@ -17,15 +17,12 @@ pub mod miner;
 pub mod sequencer;
 pub mod state;
 mod trace_middleware;
-pub use trace_middleware::{
-    InboundOtelContext, OtelHttpMiddleware, OtelHttpMiddlewareLayer, OtelRpcMiddleware,
-    OtelRpcMiddlewareLayer,
-};
+pub use trace_middleware::{OtelHttpMiddleware, OtelHttpMiddlewareLayer};
 pub mod witness;
 
-pub use config::{BaseEthConfigApiServer, BaseEthConfigHandler};
 #[cfg(feature = "client")]
-pub use engine::BaseEngineApiClient;
+pub use base_execution_rpc_client::{BaseEngineApiClient, IpcClient};
+pub use config::{BaseEthConfigApiServer, BaseEthConfigHandler};
 pub use engine::{BaseEngineApi, BaseEngineApiServer, ENGINE_CAPABILITIES};
 pub use error::{BaseEthApiError, BaseInvalidTransactionError, SequencerClientError};
 pub use eth::{

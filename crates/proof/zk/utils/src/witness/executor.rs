@@ -154,7 +154,11 @@ where
         P: Pipeline + SignalReceiver + Send + Sync + Debug,
     {
         // Install custom crypto provider for KZG point evaluation precompile
-        revm::precompile::install_crypto(CustomCrypto::default());
+        static INSTALLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        anyhow::ensure!(
+            *INSTALLED.get_or_init(|| evm2::install_crypto(CustomCrypto::default())),
+            "EVM2 crypto already initialized without the proof KZG provider"
+        );
 
         let boot_clone = boot.clone();
         let activation_admin_address = boot.activation_admin_address;

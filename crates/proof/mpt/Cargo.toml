@@ -17,7 +17,7 @@ workspace = true
 thiserror.workspace = true
 serde = { workspace = true, optional = true, features = ["derive", "alloc"] }
 
-# Revm + Alloy
+# Alloy
 alloy-rlp.workspace = true
 alloy-trie.workspace = true
 alloy-primitives = { workspace = true, features = ["rlp"] }

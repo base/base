@@ -56,22 +56,9 @@ Execution is still metered internally; only what is settled and reported changes
 
 ## Implementation
 
-`BaseFeature::GasLimitBilling` is a semantic feature in the hardfork feature registry ([`feature.rs`](../../crates/common/genesis/src/feature.rs)), registered under `BaseUpgrade::Everest`. Call sites check `spec.is_feature_enabled(BaseFeature::GasLimitBilling)`. Behavior is unchanged unless the feature is active. Everest executes on the revm-based [`crates/common/evm`](../../crates/common/evm/README.md), where the hook lives. The EVM2 port ([`crates/common/evm2`](../../crates/common/evm2/README.md)) lands after Everest and must reproduce the same settlement and reporting semantics when it becomes the executor.
+`BaseFeature::GasLimitBilling` is a semantic feature in the hardfork feature registry ([`feature.rs`](../../crates/common/genesis/src/feature.rs)), registered under `BaseUpgrade::Everest`. Call sites check `spec.is_feature_enabled(BaseFeature::GasLimitBilling)`. Behavior is unchanged unless the feature is active. The [Base EVM2 handler](../../crates/common/evm2/src/handler.rs) applies this rule during settlement.
 
-**Standard transactions** ([`handler.rs`](../../crates/common/evm/src/handler.rs)). One hook in `BaseHandler::post_execution`, between revm's refund step and the result gas:
-
-```rust
-if cfg.spec().is_feature_enabled(BaseFeature::GasLimitBilling)
-    && !cfg.is_fee_charge_disabled()
-    && ctx.tx().tx_type() != DEPOSIT_TRANSACTION_TYPE
-{
-    let gas = exec_result.gas_mut();
-    gas.spend_all();
-    gas.set_refund(0);
-}
-```
-
-Everything downstream (`ResultGas`, EIP-7623 floor, `reimburse_caller`, operator-fee refund, `reward_beneficiary`) then observes `gas_used == gas_limit`, so the block executor, the payload builder and receipts use the same accounting. A single settlement hook avoids duplicating fee logic across execution paths, which could otherwise produce inconsistent receipts roots between builders and validators. `eth_call`, `eth_estimateGas` and `eth_simulateV1` with `validation=false` run with `disable_fee_charge`, so they stay metered and estimation still converges.
+**Standard transactions.** For fee-charged, non-deposit transactions at Everest, settlement must charge the full gas limit and discard the refund. Caller reimbursement, operator fees, beneficiary rewards, block accounting and receipts must all use that same billed amount. Fee-disabled calls stay metered so estimation still converges.
 
 **Builder reservation** ([`builder.rs`](../../crates/execution/payload/src/builder.rs)). The payload builder already reserves `gas_limit` against the block gas budget before execution, so under the feature the reserved gas is also the billed gas and a transaction that does not fit on its declared limit is not executed. There is no separate per-transaction gas cap in the builder; the EIP-7825 cap bounds `B`.
 
@@ -87,7 +74,7 @@ Users pay `gas_limit * price` instead of `gas_used * price`. A transaction that 
 | `debug_trace*`, `trace_*` | Replays of included transactions run with fee charging on, so the transaction-level `gasUsed` is the billed gas `B` while call frames and per-opcode costs stay metered. `debug_traceCall` and `trace_call` run with `disable_fee_charge`, like `eth_call`, so they report metered gas. Summing per-opcode costs does not reproduce metered gas (intrinsic gas, refunds, and the EIP-7623 floor are not opcode costs); see recovering metered gas below. |
 | Receipts, blocks, `eth_feeHistory` | Report reserved gas. |
 
-**Recovering metered gas.** Fee-charge-disabled execution stays metered, so `eth_estimateGas` against the parent block's state returns an estimated sufficient limit for an included transaction, within the estimator's search tolerance. It runs in the parent block's environment and does not see earlier transactions in the same block, so it can differ from what the transaction needed at inclusion. That is the number a sender uses to size its next limit after an over-estimate, but it is not the metered `gasUsed`: it is gross of refunds and includes the 63/64 headroom nested calls need. `eth_call` returns only output. Separately, the builder's `BUILDER_ACCEPTED` event ([`builder.rs`](../../crates/execution/payload/src/builder.rs)) carries the metered gas of every included validity-predicate transaction alongside the billed gas, so before/after analysis does not require re-simulation: `data.gas_used` is the billed gas (`B`), `data.metered_gas_used` is the gas the transaction would have been billed without the feature (spent less the capped EIP-3529 refund, raised to the EIP-7623 floor). Under gas-limit billing `gas_used == tx_gas_limit`. Before activation `metered_gas_used == gas_used`. The handler records the metered value immediately before the hook discards it and hands it to the builder through [`MeteredGas`](../../crates/common/evm/src/metered_gas.rs), a per-transaction thread-local slot; nothing on the consensus path reads it. Those events are internal telemetry: no receipt, header, state root, or RPC response changes. See [`docs/transaction-events/README.md`](../transaction-events/README.md) for the event contract.
+**Recovering metered gas.** Fee-charge-disabled execution stays metered, so `eth_estimateGas` against the parent block's state returns an estimated sufficient limit for an included transaction, within the estimator's search tolerance. It runs in the parent block's environment and does not see earlier transactions in the same block, so it can differ from what the transaction needed at inclusion. That is the number a sender uses to size its next limit after an over-estimate, but it is not the metered `gasUsed`: it is gross of refunds and includes the 63/64 headroom nested calls need. `eth_call` returns only output. Separately, the builder's `BUILDER_ACCEPTED` event ([`builder.rs`](../../crates/execution/payload/src/builder.rs)) carries the metered gas of every included validity-predicate transaction alongside the billed gas, so before/after analysis does not require re-simulation: `data.gas_used` is the billed gas (`B`), `data.metered_gas_used` is the gas the transaction would have been billed without the feature (spent less the capped EIP-3529 refund, raised to the EIP-7623 floor). Under gas-limit billing `gas_used == tx_gas_limit`. Before activation `metered_gas_used == gas_used`. The handler records the metered value before applying gas-limit billing and passes it to the builder in the transaction result. Those events are internal telemetry: no receipt, header, state root, or RPC response changes. See [`docs/transaction-events/README.md`](../transaction-events/README.md) for the event contract.
 
 ## Design invariants
 

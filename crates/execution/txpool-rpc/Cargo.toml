@@ -12,6 +12,8 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+jsonrpsee-http-client = "0.26"
+jsonrpsee-core = { workspace = true, features = ["client"] }
 # workspace
 base-node-runner.workspace = true
 base-common-chains.workspace = true
@@ -33,7 +35,7 @@ alloy-rpc-types-eth.workspace = true
 alloy-primitives = { workspace = true, features = ["serde"] }
 
 # rpc
-jsonrpsee.workspace = true
+reth-jsonrpsee = { workspace = true, features = ["macros", "server"] }
 
 # misc
 serde.workspace = true

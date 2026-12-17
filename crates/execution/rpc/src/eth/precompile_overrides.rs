@@ -1,15 +1,18 @@
 //! Precompile dispatch for state overrides that replace an account's code.
 
-use alloy_evm::precompiles::PrecompilesMap;
 use alloy_primitives::{Address, map::AddressSet};
 use alloy_rpc_types_eth::state::StateOverride;
+use evm2::{
+    EvmTypes, Inspector, InspectorConfig,
+    interpreter::{Interpreter, Message, MessageResult},
+};
 
 /// Addresses whose code a request's state overrides replace.
 ///
 /// A `code` override on a precompile address replaces the precompile, as the execution-apis
 /// state override schema specifies. The override only writes the code into the call's database,
-/// while the EVM dispatches calls to its precompiles before loading account code, so the
-/// precompile has to be removed for the override code to run.
+/// but native dispatch takes precedence over the resolved account code. Mask only the
+/// native lookup, preserving the execution address and any precompile moves.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CodeOverriddenPrecompiles {
     /// Addresses with a `code` override.
@@ -28,36 +31,63 @@ impl CodeOverriddenPrecompiles {
         Self { addresses }
     }
 
-    /// Removes the precompiles at the collected addresses from `precompiles`, including those
-    /// resolved by its dynamic lookup.
-    ///
-    /// Apply this after `movePrecompileToAddress` moves, so a moved precompile is taken from the
-    /// native set before the source's code override masks it.
-    pub fn disable(self, precompiles: &mut PrecompilesMap) {
-        if self.addresses.is_empty() {
-            return;
+    /// Whether this request needs a dispatch override.
+    pub fn is_empty(&self) -> bool {
+        self.addresses.is_empty()
+    }
+
+    /// Selects a non-native dispatch key after all precompile moves have been applied.
+    /// EVM2 has already resolved the bytecode; only native dispatch reads `call_target`.
+    pub fn dispatch_target(
+        &self,
+        target: Address,
+        installed: impl Fn(&Address) -> bool,
+    ) -> Address {
+        if !self.addresses.contains(&target) || !installed(&target) {
+            return target;
         }
-        let installed: Vec<Address> = precompiles
-            .addresses()
-            .filter(|address| self.addresses.contains(*address))
-            .copied()
-            .collect();
-        for address in &installed {
-            precompiles.apply_precompile(address, |_| None);
+        let mut key = Address::ZERO;
+        while installed(&key) {
+            for byte in key.as_mut_slice().iter_mut().rev() {
+                *byte = byte.wrapping_add(1);
+                if *byte != 0 {
+                    break;
+                }
+            }
         }
-        let masked = self.addresses;
-        precompiles.map_precompile_lookup(move |address, previous| {
-            if masked.contains(address) { None } else { previous?.lookup(address) }
-        });
+        key
+    }
+}
+
+impl<T: EvmTypes> Inspector<T> for CodeOverriddenPrecompiles {
+    fn inspector_config(&self) -> InspectorConfig {
+        InspectorConfig::without_steps()
+    }
+
+    fn call(
+        &mut self,
+        interp: &mut Interpreter<'_, '_, T>,
+        message: &mut Message<T>,
+    ) -> Option<MessageResult<T>> {
+        let precompiles = interp.host().precompiles();
+        message.call_target =
+            self.dispatch_target(message.call_target, |addr| precompiles.contains(addr));
+        None
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use alloy_evm::precompiles::{DynPrecompile, PrecompileInput};
-    use alloy_primitives::{Bytes, address};
+    use alloy_consensus::{TxLegacy, transaction::Recovered};
+    use alloy_primitives::{Bytes, TxKind, address};
     use alloy_rpc_types_eth::state::AccountOverride;
-    use revm::precompile::{PrecompileOutput, Precompiles};
+    use evm2::{
+        AccountInfo, BaseEvmTypes, Evm, Precompiles, SpecId,
+        bytecode::Bytecode,
+        env::BlockEnvExt,
+        ethereum::{TxEnvelope, ethereum_tx_registry},
+        evm::InMemoryDB,
+    };
 
     use super::*;
 
@@ -67,16 +97,8 @@ mod tests {
     const DYNAMIC: Address = address!("0x00000000000000000000000000000000000000ab");
     const OTHER_DYNAMIC: Address = address!("0x00000000000000000000000000000000000000cd");
 
-    fn precompiles() -> PrecompilesMap {
-        let mut map = PrecompilesMap::from_static(Precompiles::berlin());
-        map.set_precompile_lookup(|address: &Address| {
-            [DYNAMIC, OTHER_DYNAMIC].contains(address).then(|| {
-                DynPrecompile::from(|input: PrecompileInput<'_>| {
-                    Ok(PrecompileOutput::new(0, Bytes::new(), input.reservoir))
-                })
-            })
-        });
-        map
+    fn installed(address: &Address) -> bool {
+        [ECRECOVER, SHA256, IDENTITY, DYNAMIC, OTHER_DYNAMIC].contains(address)
     }
 
     fn overrides(entries: impl IntoIterator<Item = (Address, AccountOverride)>) -> StateOverride {
@@ -88,21 +110,52 @@ mod tests {
     }
 
     #[test]
+    fn override_bytecode_executes_instead_of_identity() {
+        // Return the executing account's address rather than echoing the empty input.
+        let code = Bytes::from_static(&[0x30, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3]);
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(
+            &IDENTITY,
+            AccountInfo::default().with_code(Bytecode::new_raw(code.clone())),
+        );
+        let spec = SpecId::OSAKA;
+        let mut evm = Evm::<BaseEvmTypes>::new(
+            spec,
+            BlockEnvExt::default(),
+            ethereum_tx_registry(spec),
+            db,
+            Precompiles::base(spec),
+        );
+        let state =
+            overrides([(IDENTITY, AccountOverride { code: Some(code), ..Default::default() })]);
+        evm.set_inspector(CodeOverriddenPrecompiles::new(Some(&state)));
+        let tx = Recovered::new_unchecked(
+            TxEnvelope::Legacy(TxLegacy {
+                to: TxKind::Call(IDENTITY),
+                gas_limit: 100_000,
+                ..Default::default()
+            }),
+            Address::repeat_byte(0xaa),
+        );
+        let result = evm.transact(&tx).unwrap().detach().result;
+        assert!(result.status);
+        assert_eq!(result.output.as_ref(), IDENTITY.into_word().as_slice());
+    }
+
+    #[test]
     fn code_overrides_remove_only_their_precompiles() {
         let state = overrides([
             (IDENTITY, code(&[0x00])),
             (DYNAMIC, code(&[])),
             (SHA256, AccountOverride { balance: Some(Default::default()), ..Default::default() }),
         ]);
-        let mut map = precompiles();
-        CodeOverriddenPrecompiles::new(Some(&state)).disable(&mut map);
-
-        assert!(map.get(&IDENTITY).is_none(), "code override must replace the identity precompile");
-        assert!(map.get(&DYNAMIC).is_none(), "code override must replace a looked-up precompile");
-        assert!(!map.addresses().any(|address| *address == IDENTITY));
-        assert!(map.get(&SHA256).is_some(), "a balance-only override keeps the precompile");
-        assert!(map.get(&ECRECOVER).is_some(), "an address without overrides keeps the precompile");
-        assert!(map.get(&OTHER_DYNAMIC).is_some(), "other looked-up precompiles stay reachable");
+        let mask = CodeOverriddenPrecompiles::new(Some(&state));
+        for address in [IDENTITY, DYNAMIC] {
+            assert!(!installed(&mask.dispatch_target(address, installed)));
+        }
+        for address in [SHA256, ECRECOVER, OTHER_DYNAMIC] {
+            assert_eq!(mask.dispatch_target(address, installed), address);
+        }
     }
 
     #[test]
@@ -110,10 +163,9 @@ mod tests {
         let balance_only =
             overrides([(IDENTITY, AccountOverride { nonce: Some(1), ..Default::default() })]);
         for state in [None, Some(&balance_only)] {
-            let mut map = precompiles();
-            CodeOverriddenPrecompiles::new(state).disable(&mut map);
+            let mask = CodeOverriddenPrecompiles::new(state);
             for address in [ECRECOVER, SHA256, IDENTITY, DYNAMIC, OTHER_DYNAMIC] {
-                assert!(map.get(&address).is_some(), "{address} must remain a precompile");
+                assert_eq!(mask.dispatch_target(address, installed), address);
             }
         }
     }
@@ -121,15 +173,9 @@ mod tests {
     #[test]
     fn moved_precompile_survives_a_code_override_at_its_source() {
         let destination = address!("0x0000000000000000000000000000000000000100");
-        let mut map = precompiles();
-        map.move_precompiles([(IDENTITY, destination)]).unwrap();
-        CodeOverriddenPrecompiles::new(Some(&overrides([(IDENTITY, code(&[0x00]))])))
-            .disable(&mut map);
-
-        assert!(map.get(&IDENTITY).is_none());
-        assert!(
-            map.get(&destination).is_some(),
-            "the moved precompile must stay at its destination"
-        );
+        let mask = CodeOverriddenPrecompiles::new(Some(&overrides([(IDENTITY, code(&[0x00]))])));
+        let moved = |address: &Address| *address == destination;
+        assert_eq!(mask.dispatch_target(IDENTITY, moved), IDENTITY);
+        assert_eq!(mask.dispatch_target(destination, moved), destination);
     }
 }

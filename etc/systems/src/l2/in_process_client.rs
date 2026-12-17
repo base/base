@@ -5,6 +5,7 @@ use std::{
     sync::Arc,
 };
 
+use alloy_primitives::B256;
 use alloy_rpc_types_engine::JwtSecret;
 use base_execution_chainspec::BaseChainSpec;
 use base_execution_cli::{
@@ -22,7 +23,7 @@ use base_txpool_tracing::{TxPoolExtension, TxpoolConfig};
 use eyre::{Context, Result, eyre};
 use reth_db::{ClientVersion, mdbx::DatabaseArguments};
 use reth_node_builder::{Node, NodeBuilder};
-use reth_provider::providers::BlockchainProvider;
+use reth_provider::{StateProviderFactory, providers::BlockchainProvider};
 use url::Url;
 
 use super::{
@@ -93,6 +94,7 @@ pub struct InProcessClientConfig {
 /// In-process Base client node that syncs from a builder.
 pub struct InProcessClient {
     node: InProcessExecutionNode,
+    compare_updates: Option<Arc<dyn Fn(B256) -> Result<()> + Send + Sync>>,
     chain_spec: Arc<BaseChainSpec>,
 }
 
@@ -156,13 +158,12 @@ impl InProcessClient {
         let node_config = &mut launch.node_config;
         node_config.network.trusted_peers = vec![config.builder_p2p_enode.parse()?];
         node_config.rpc.auth_ipc = true;
-        node_config.rpc.auth_ipc_path = format!(
+        node_config.rpc.auth_ipc_path = Some(format!(
             "/tmp/reth_client_api_{}_{}_{:?}.ipc",
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
             std::process::id(),
             std::thread::current().id()
-        );
-        node_config.engine.state_root_task_compare_updates = config.state_root_task_compare_updates;
+        ));
 
         let db = launch.open_database(
             DatabaseArguments::new(ClientVersion::default())
@@ -191,7 +192,31 @@ impl InProcessClient {
             .launch()
             .await?;
 
-        Ok(Self { node: launch.finish(handle)?, chain_spec })
+        let compare_updates = config.state_root_task_compare_updates.then(|| {
+            let provider = handle.node.provider().clone();
+            Arc::new(move |hash: B256| -> Result<()> {
+                let state = provider.canonical_in_memory_state().state_by_hash(hash)
+                    .ok_or_else(|| eyre!("missing executed block {hash} for trie comparison"))?;
+                let block = state.block();
+                let parent = provider.state_by_block_hash(state.parent_hash())?;
+                let (root, updates) = parent.state_root_with_updates(block.hashed_state_ref().clone().into())?;
+                let expected = block.recovered_block().header().state_root;
+                let updates_match = &updates.into_sorted() == block.trie_updates_ref();
+                if root != expected || !updates_match {
+                    tracing::warn!(%hash, %root, %expected, updates_match, "serial trie comparison mismatch");
+                }
+                Ok(())
+            }) as Arc<dyn Fn(B256) -> Result<()> + Send + Sync>
+        });
+        Ok(Self { node: launch.finish(handle)?, chain_spec, compare_updates })
+    }
+
+    /// Check the executed block before forkchoice can persist and evict it.
+    pub async fn compare_trie_updates(&self, hash: B256) -> Result<()> {
+        if let Some(compare) = self.compare_updates.clone() {
+            tokio::task::spawn_blocking(move || compare(hash)).await??;
+        }
+        Ok(())
     }
 
     /// Returns the chain spec the node was started with, including any upgrade signal

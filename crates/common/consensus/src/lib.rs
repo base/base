@@ -13,9 +13,6 @@ extern crate alloc;
 /// The system transaction gas limit post-Regolith.
 pub const REGOLITH_SYSTEM_TX_GAS: u64 = 1_000_000;
 
-#[cfg(feature = "evm")]
-use revm as _;
-
 #[cfg(feature = "reth")]
 mod reth_compat;
 #[cfg(feature = "reth")]

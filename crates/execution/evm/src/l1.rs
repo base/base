@@ -308,7 +308,7 @@ fn base_spec_id(chain_spec: &impl Upgrades, timestamp: u64) -> BaseSpecId {
 /// An extension trait for [`L1BlockInfo`] that allows us to calculate the L1 cost of a transaction
 /// based off of the chain spec's activated upgrade.
 pub trait RethL1BlockInfo {
-    /// Forwards an L1 transaction calculation to revm and returns the gas cost.
+    /// Calculates the L1 data fee under the active upgrade.
     ///
     /// ### Takes
     /// - `chain_spec`: The chain spec for the node.
@@ -456,8 +456,6 @@ mod tests {
 
         // expected l1 block info verified against expected l1 fee for tx from the legacy
         // compatibility fixture's block scanner.
-        //
-        // https://github.com/bluealloy/revm/blob/fa5650ee8a4d802f4f3557014dd157adfb074460/crates/revm/src/optimism/l1block.rs#L414-L443
         let l1_base_fee = U256::from(1055991687);
         let l1_base_fee_scalar = U256::from(5227);
         let l1_blob_base_fee = Some(U256::from(1));

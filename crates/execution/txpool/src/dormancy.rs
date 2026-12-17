@@ -9,7 +9,7 @@ use alloy_primitives::{
     B256, TxHash,
     map::{B256Map, B256Set, HashMap},
 };
-use revm::{database::TransitionState, state::EvmState};
+use evm2::{TxStateChanges, block::bundle_state::TransitionState};
 
 use crate::{ParkedPredicateIndex, ValidityOperator, ValidityPredicate, validity_pool::LaneId};
 
@@ -167,7 +167,7 @@ impl Dormancy {
     }
 
     /// The dormant transactions a commit that wrote `state` may satisfy.
-    pub(crate) fn affected_by_state(&self, state: &EvmState) -> Vec<TxHash> {
+    pub(crate) fn affected_by_state(&self, state: &TxStateChanges<'_>) -> Vec<TxHash> {
         self.index.affected_by_state(state).affected_transactions
     }
 

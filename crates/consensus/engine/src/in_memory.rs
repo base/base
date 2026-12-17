@@ -4,7 +4,7 @@ use std::task::{Context, Poll};
 
 use alloy_json_rpc::{RequestPacket, Response, ResponsePacket, SerializedRequest};
 use alloy_transport::{TransportError, TransportErrorKind, TransportFut};
-use jsonrpsee::RpcModule;
+use reth_jsonrpsee::RpcModule;
 use tower::Service;
 
 /// An alloy transport that dispatches requests straight into an in-process [`RpcModule`].
@@ -36,7 +36,7 @@ impl InMemoryTransport {
                 .await
                 .map_err(TransportErrorKind::custom)?
                 .map_err(TransportErrorKind::custom)?;
-        serde_json::from_str(response.get()).map_err(TransportErrorKind::custom)
+        serde_json::from_str(&response).map_err(TransportErrorKind::custom)
     }
 }
 
@@ -73,7 +73,7 @@ impl Service<RequestPacket> for InMemoryTransport {
 #[cfg(test)]
 mod tests {
     use alloy_rpc_client::RpcClient;
-    use jsonrpsee::core::RpcResult;
+    use reth_jsonrpsee::core::RpcResult;
 
     use super::*;
 
@@ -84,9 +84,7 @@ mod tests {
     #[tokio::test]
     async fn handler_panic_is_a_transport_error() {
         let mut module = RpcModule::new(());
-        module
-            .register_async_method("test_panic", |_, _, _| async { panicking_handler() })
-            .unwrap();
+        module.register_async_method("test_panic", |_, _| async { panicking_handler() }).unwrap();
         let client = RpcClient::new(InMemoryTransport { module }, true);
 
         let result: Result<(), _> = client.request_noparams("test_panic").await;

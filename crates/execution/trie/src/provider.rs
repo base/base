@@ -2,16 +2,13 @@
 
 use std::fmt::Debug;
 
-use alloy_primitives::keccak256;
+use alloy_primitives::{Address, B256, BlockNumber, Bytes, StorageValue, keccak256};
+use evm2::block::BundleState;
 use parking_lot::{MappedMutexGuard, Mutex, MutexGuard};
 use reth_primitives_traits::{Account, Bytecode};
 use reth_provider::{
     AccountReader, BlockHashReader, BytecodeReader, HashedPostStateProvider, ProviderError,
     ProviderResult, StateProofProvider, StateProvider, StateRootProvider, StorageRootProvider,
-};
-use reth_revm::{
-    db::BundleState,
-    primitives::{Address, B256, Bytes, StorageValue, alloy_primitives::BlockNumber},
 };
 use reth_trie::{
     StateRoot, StorageRoot,
@@ -22,7 +19,7 @@ use reth_trie::{
 use reth_trie_common::{
     AccountProof, DecodedMultiProofV2, ExecutionWitnessMode, HashedPostState, HashedStorage,
     KeccakKeyHasher, MultiProof, MultiProofTargets, MultiProofTargetsV2, StorageMultiProof,
-    StorageProof, TrieInput, updates::TrieUpdates,
+    StorageProof, TrieInputSorted, updates::TrieUpdates,
 };
 
 use crate::{
@@ -137,10 +134,6 @@ impl<'a, Storage: BaseProofsStore + Clone> StateRootProvider
         Ok(StateRoot::overlay_root(self.storage, self.block_number, state)?)
     }
 
-    fn state_root_from_nodes(&self, input: TrieInput) -> ProviderResult<B256> {
-        Ok(StateRoot::overlay_root_from_nodes(self.storage, self.block_number, input)?)
-    }
-
     fn state_root_with_updates(
         &self,
         state: HashedPostState,
@@ -150,7 +143,7 @@ impl<'a, Storage: BaseProofsStore + Clone> StateRootProvider
 
     fn state_root_from_nodes_with_updates(
         &self,
-        input: TrieInput,
+        input: TrieInputSorted,
     ) -> ProviderResult<(B256, TrieUpdates)> {
         Ok(StateRoot::overlay_root_from_nodes_with_updates(self.storage, self.block_number, input)?)
     }
@@ -200,34 +193,24 @@ impl<'a, Storage: BaseProofsStore + Clone> StorageRootProvider
 impl<'a, Storage: BaseProofsStore + Clone> StateProofProvider
     for BaseProofsStateProviderRef<'a, Storage>
 {
-    fn proof(
-        &self,
-        input: TrieInput,
-        address: Address,
-        slots: &[B256],
-    ) -> ProviderResult<AccountProof> {
-        Proof::overlay_account_proof(self.storage, self.block_number, input, address, slots)
-            .map_err(ProviderError::from)
-    }
-
-    fn multiproof(
-        &self,
-        input: TrieInput,
-        targets: MultiProofTargets,
-    ) -> ProviderResult<MultiProof> {
-        Proof::overlay_multiproof(self.storage, self.block_number, input, targets)
-            .map_err(ProviderError::from)
+    fn proof(&self, address: Address, slots: &[B256]) -> ProviderResult<AccountProof> {
+        self.overlay_proof(TrieInputSorted::default(), address, slots)
     }
 
     fn witness(
         &self,
-        input: TrieInput,
         target: HashedPostState,
         mode: ExecutionWitnessMode,
     ) -> ProviderResult<Vec<Bytes>> {
-        TrieWitness::overlay_witness(self.storage, self.block_number, input, target, mode)
-            .map_err(ProviderError::from)
-            .map(|hm| hm.into_values().collect())
+        // Reth omits the root for empty canonical witnesses and orders nodes by bytes.
+        if mode.is_canonical() && target.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut values = self.overlay_witness(TrieInputSorted::default(), target, mode)?;
+        if mode.is_canonical() {
+            values.sort_unstable();
+        }
+        Ok(values)
     }
 
     fn multiproof_v2(
@@ -237,6 +220,46 @@ impl<'a, Storage: BaseProofsStore + Clone> StateProofProvider
     ) -> ProviderResult<DecodedMultiProofV2> {
         // The stored trie at `block_number` matches its hashed state, so masks are exact.
         Proof::multiproof_v2(self.storage, self.block_number, targets).map_err(ProviderError::from)
+    }
+}
+
+impl<Storage: BaseProofsStore + Clone> BaseProofsStateProviderRef<'_, Storage> {
+    /// Calculates a root using cached nodes without collecting updates.
+    pub fn state_root_from_nodes(&self, input: TrieInputSorted) -> ProviderResult<B256> {
+        Ok(StateRoot::overlay_root_from_nodes(self.storage, self.block_number, input)?)
+    }
+
+    /// Computes an account proof on top of sorted overlay state.
+    pub fn overlay_proof(
+        &self,
+        input: TrieInputSorted,
+        address: Address,
+        slots: &[B256],
+    ) -> ProviderResult<AccountProof> {
+        Proof::overlay_account_proof(self.storage, self.block_number, input, address, slots)
+            .map_err(ProviderError::from)
+    }
+
+    /// Computes a multiproof on top of sorted overlay state.
+    pub fn multiproof(
+        &self,
+        input: TrieInputSorted,
+        targets: MultiProofTargets,
+    ) -> ProviderResult<MultiProof> {
+        Proof::overlay_multiproof(self.storage, self.block_number, input, targets)
+            .map_err(ProviderError::from)
+    }
+
+    /// Builds an execution witness on top of sorted overlay state.
+    pub fn overlay_witness(
+        &self,
+        input: TrieInputSorted,
+        target: HashedPostState,
+        mode: ExecutionWitnessMode,
+    ) -> ProviderResult<Vec<Bytes>> {
+        TrieWitness::overlay_witness(self.storage, self.block_number, input, target, mode)
+            .map_err(ProviderError::from)
+            .map(|hm| hm.into_values().collect())
     }
 }
 

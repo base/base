@@ -19,7 +19,7 @@ use reth_trie::{
 use reth_trie_common::{
     AccountProof, DecodedMultiProofV2, ExecutionWitnessMode, HashedPostState,
     HashedPostStateSorted, HashedStorage, MultiProof, MultiProofTargets, MultiProofTargetsV2,
-    StorageMultiProof, StorageProof, TrieInput, updates::TrieUpdates,
+    StorageMultiProof, StorageProof, TrieInputSorted, updates::TrieUpdates,
 };
 
 use crate::{
@@ -50,11 +50,11 @@ where
 
 /// Extends [`Proof`] with operations specific for working with [`BaseProofsStorage`].
 pub trait DatabaseProof<'tx, S: BaseProofsStore + 'tx> {
-    /// Generates the state proof for target account based on [`TrieInput`].
+    /// Generates the state proof for target account based on [`TrieInputSorted`].
     fn overlay_account_proof(
         storage: &'tx BaseProofsStorage<S>,
         block_number: u64,
-        input: TrieInput,
+        input: TrieInputSorted,
         address: Address,
         slots: &[B256],
     ) -> Result<AccountProof, StateProofError>;
@@ -63,7 +63,7 @@ pub trait DatabaseProof<'tx, S: BaseProofsStore + 'tx> {
     fn overlay_multiproof(
         storage: &'tx BaseProofsStorage<S>,
         block_number: u64,
-        input: TrieInput,
+        input: TrieInputSorted,
         targets: MultiProofTargets,
     ) -> Result<MultiProof, StateProofError>;
 
@@ -86,12 +86,12 @@ where
     fn overlay_account_proof(
         storage: &'tx BaseProofsStorage<S>,
         block_number: u64,
-        input: TrieInput,
+        input: TrieInputSorted,
         address: Address,
         slots: &[B256],
     ) -> Result<AccountProof, StateProofError> {
-        let nodes_sorted = input.nodes.into_sorted();
-        let state_sorted = input.state.into_sorted();
+        let nodes_sorted = input.nodes;
+        let state_sorted = input.state;
         let tx = storage.ro_tx().map_err(Into::<DatabaseError>::into)?;
         let (trie_factory, hashed_factory) = from_tx(storage, &tx, block_number);
         Proof::new(
@@ -105,11 +105,11 @@ where
     fn overlay_multiproof(
         storage: &'tx BaseProofsStorage<S>,
         block_number: u64,
-        input: TrieInput,
+        input: TrieInputSorted,
         targets: MultiProofTargets,
     ) -> Result<MultiProof, StateProofError> {
-        let nodes_sorted = input.nodes.into_sorted();
-        let state_sorted = input.state.into_sorted();
+        let nodes_sorted = input.nodes;
+        let state_sorted = input.state;
         let tx = storage.ro_tx().map_err(Into::<DatabaseError>::into)?;
         let (trie_factory, hashed_factory) = from_tx(storage, &tx, block_number);
         Proof::new(
@@ -139,7 +139,7 @@ where
 
 /// Extends [`StorageProof`] with operations specific for working with [`BaseProofsStorage`].
 pub trait DatabaseStorageProof<'tx, S: BaseProofsStore + 'tx> {
-    /// Generates the storage proof for target slot based on [`TrieInput`].
+    /// Generates the storage proof for target slot based on [`TrieInputSorted`].
     fn overlay_storage_proof(
         storage: &'tx BaseProofsStorage<S>,
         block_number: u64,
@@ -148,7 +148,7 @@ pub trait DatabaseStorageProof<'tx, S: BaseProofsStore + 'tx> {
         storage: HashedStorage,
     ) -> Result<StorageProof, StateProofError>;
 
-    /// Generates the storage multiproof for target slots based on [`TrieInput`].
+    /// Generates the storage multiproof for target slots based on [`TrieInputSorted`].
     fn overlay_storage_multiproof(
         storage: &'tx BaseProofsStorage<S>,
         block_number: u64,
@@ -243,7 +243,7 @@ pub trait DatabaseStateRoot<'tx, S: BaseProofsStore + 'tx + Clone>: Sized {
     fn overlay_root_from_nodes(
         storage: &'tx BaseProofsStorage<S>,
         block_number: u64,
-        input: TrieInput,
+        input: TrieInputSorted,
     ) -> Result<B256, StateRootError>;
 
     /// Calculates the state root and trie updates for provided [`HashedPostState`] using
@@ -251,7 +251,7 @@ pub trait DatabaseStateRoot<'tx, S: BaseProofsStore + 'tx + Clone>: Sized {
     fn overlay_root_from_nodes_with_updates(
         storage: &'tx BaseProofsStorage<S>,
         block_number: u64,
-        input: TrieInput,
+        input: TrieInputSorted,
     ) -> Result<(B256, TrieUpdates), StateRootError>;
 }
 
@@ -300,10 +300,10 @@ where
     fn overlay_root_from_nodes(
         storage: &'tx BaseProofsStorage<S>,
         block_number: u64,
-        input: TrieInput,
+        input: TrieInputSorted,
     ) -> Result<B256, StateRootError> {
-        let state_sorted = input.state.into_sorted();
-        let nodes_sorted = input.nodes.into_sorted();
+        let state_sorted = input.state;
+        let nodes_sorted = input.nodes;
         let tx = storage.ro_tx().map_err(Into::<DatabaseError>::into)?;
         let (trie_factory, hashed_factory) = from_tx(storage, &tx, block_number);
         StateRoot::new(
@@ -317,10 +317,10 @@ where
     fn overlay_root_from_nodes_with_updates(
         storage: &'tx BaseProofsStorage<S>,
         block_number: u64,
-        input: TrieInput,
+        input: TrieInputSorted,
     ) -> Result<(B256, TrieUpdates), StateRootError> {
-        let state_sorted = input.state.into_sorted();
-        let nodes_sorted = input.nodes.into_sorted();
+        let state_sorted = input.state;
+        let nodes_sorted = input.nodes;
         let tx = storage.ro_tx().map_err(Into::<DatabaseError>::into)?;
         let (trie_factory, hashed_factory) = from_tx(storage, &tx, block_number);
         StateRoot::new(
@@ -375,11 +375,11 @@ where
 
 /// Extends [`TrieWitness`] with operations specific for working with [`BaseProofsStorage`].
 pub trait DatabaseTrieWitness<'tx, S: BaseProofsStore + 'tx + Clone> {
-    /// Generates the trie witness for the target state based on [`TrieInput`].
+    /// Generates the trie witness for the target state based on [`TrieInputSorted`].
     fn overlay_witness(
         storage: &'tx BaseProofsStorage<S>,
         block_number: u64,
-        input: TrieInput,
+        input: TrieInputSorted,
         target: HashedPostState,
         mode: ExecutionWitnessMode,
     ) -> Result<B256Map<Bytes>, TrieWitnessError>;
@@ -389,7 +389,7 @@ pub trait DatabaseTrieWitness<'tx, S: BaseProofsStore + 'tx + Clone> {
         storage: &'tx BaseProofsStorage<S>,
         tx: &'cursor <BaseProofsStorage<S> as BaseProofsStore>::Tx<'tx>,
         block_number: u64,
-        input: TrieInput,
+        input: TrieInputSorted,
         target: HashedPostState,
         mode: ExecutionWitnessMode,
     ) -> Result<B256Map<Bytes>, TrieWitnessError>
@@ -408,7 +408,7 @@ where
     fn overlay_witness(
         storage: &'tx BaseProofsStorage<S>,
         block_number: u64,
-        input: TrieInput,
+        input: TrieInputSorted,
         target: HashedPostState,
         mode: ExecutionWitnessMode,
     ) -> Result<B256Map<Bytes>, TrieWitnessError> {
@@ -423,15 +423,15 @@ where
         storage: &'tx BaseProofsStorage<S>,
         tx: &'cursor <BaseProofsStorage<S> as BaseProofsStore>::Tx<'tx>,
         block_number: u64,
-        input: TrieInput,
+        input: TrieInputSorted,
         target: HashedPostState,
         mode: ExecutionWitnessMode,
     ) -> Result<B256Map<Bytes>, TrieWitnessError>
     where
         'tx: 'cursor,
     {
-        let nodes_sorted = input.nodes.into_sorted();
-        let state_sorted = input.state.into_sorted();
+        let nodes_sorted = input.nodes;
+        let state_sorted = input.state;
         let (trie_factory, hashed_factory) = from_tx(storage, tx, block_number);
         // Every cursor below reads the same snapshot at the same block, so their results are
         // shared through one cache for the whole request.

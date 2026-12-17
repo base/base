@@ -40,7 +40,7 @@ use base_node_runner::{BaseNodeExtension, BaseRpcContext, NodeHooks, test_utils:
 use base_test_utils::{Account, DEVNET_CHAIN_ID, build_test_genesis};
 use base_tx_forwarding::{TxForwardingConfig, TxForwardingExtension};
 use eyre::Result;
-use jsonrpsee::RpcModule;
+use reth_jsonrpsee::RpcModule;
 use reth_transaction_pool::{TransactionListenerKind, TransactionPool};
 use tokio::time::{sleep, timeout};
 use url::Url;
@@ -105,7 +105,7 @@ impl BaseNodeExtension for BuilderProbe {
             let mut module = RpcModule::new((api, probes));
             module.register_async_method(
                 "base_insertValidatedTransaction",
-                |params, context, _| async move {
+                |params, context| async move {
                     let tx: ValidatedTransaction<TransactionValidity> = params.one()?;
                     let hash = keccak256(&tx.raw);
                     stamp(&context.1.builder_recv, hash);
@@ -116,7 +116,7 @@ impl BaseNodeExtension for BuilderProbe {
             )?;
             module.register_async_method(
                 "base_insertValidatedTransactions",
-                |params, context, _| async move {
+                |params, context| async move {
                     let txs: Vec<ValidatedTransaction<TransactionValidity>> = params.one()?;
                     let hashes: Vec<_> = txs.iter().map(|tx| keccak256(&tx.raw)).collect();
                     for hash in &hashes {

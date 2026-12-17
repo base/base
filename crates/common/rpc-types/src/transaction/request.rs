@@ -77,8 +77,7 @@ impl<'de> Deserialize<'de> for BaseTransactionRequest {
         }
 
         let wire = Wire::deserialize(deserializer)?;
-        // An incomplete or ambiguous sidecar is dropped, as `TransactionRequest`
-        // drops it.
+        // Match Alloy: ignore incomplete sidecars, but reject ambiguous proof formats.
         let sidecar =
             match (wire.blobs, wire.commitments, wire.proofs, wire.cell_proofs) {
                 (Some(Blobs(blobs)), Some(commitments), Some(proofs), None) => {
@@ -92,6 +91,11 @@ impl<'de> Deserialize<'de> for BaseTransactionRequest {
                     Some(BlobTransactionSidecarVariant::Eip7594(
                         BlobTransactionSidecarEip7594::new(blobs, commitments, cell_proofs),
                     ))
+                }
+                (_, _, Some(_), Some(_)) => {
+                    return Err(serde::de::Error::custom(
+                        "Both 'cellProofs' and 'proofs' cannot be present",
+                    ));
                 }
                 _ => None,
             };
@@ -536,12 +540,18 @@ mod tests {
             json!({ "blobs": [], "commitments": [] }),
             json!({ "blobs": [], "commitments": [], "proofs": [] }),
             json!({ "blobs": [], "commitments": [], "cellProofs": [] }),
-            json!({ "blobs": [], "commitments": [], "proofs": [], "cellProofs": [] }),
         ] {
             let expected: TransactionRequest = serde_json::from_value(body.clone()).unwrap();
             let request: BaseTransactionRequest = serde_json::from_value(body).unwrap();
             assert_eq!(request.inner, expected);
         }
+    }
+
+    #[test]
+    fn conflicting_sidecar_proofs_are_rejected() {
+        let body = json!({ "blobs": [], "commitments": [], "proofs": [], "cellProofs": [] });
+        assert!(serde_json::from_value::<TransactionRequest>(body.clone()).is_err());
+        assert!(serde_json::from_value::<BaseTransactionRequest>(body).is_err());
     }
 
     #[test]

@@ -13,6 +13,7 @@ workspace = true
 
 [dependencies]
 # workspace
+evm2.workspace = true
 base-bundles.workspace = true
 base-protocol.workspace = true
 base-node-runner.workspace = true
@@ -21,25 +22,20 @@ base-common-precompiles.workspace = true
 
 # reth
 reth-evm.workspace = true
-reth-revm.workspace = true
 reth-provider.workspace = true
 base-common-evm.workspace = true
+base-common-evm2.workspace = true
 base-execution-evm.workspace = true
 reth-primitives-traits.workspace = true
 base-execution-chainspec.workspace = true
 
-# revm
-revm.workspace = true
-revm-bytecode.workspace = true
-
 # alloy
-alloy-evm.workspace = true
 alloy-primitives.workspace = true
 alloy-eips = { workspace = true, features = ["std"] }
 alloy-consensus = { workspace = true, features = ["std"] }
 
 # rpc
-jsonrpsee.workspace = true
+reth-jsonrpsee = { workspace = true, features = ["macros", "server"] }
 
 # base-alloy
 base-common-consensus.workspace = true
@@ -63,10 +59,6 @@ reth-db-common.workspace = true
 reth-db = { workspace = true, features = ["test-utils"] }
 base-common-consensus = { workspace = true, features = ["reth"] }
 reth-transaction-pool = { workspace = true, features = ["test-utils"] }
-
-# revm
-revm.workspace = true
-revm-bytecode.workspace = true
 
 # alloy
 alloy-network.workspace = true

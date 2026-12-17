@@ -38,6 +38,7 @@ tokio = { workspace = true, features = ["sync", "rt", "time"] }
 jsonrpsee = { workspace = true, features = ["http-client"] }
 
 [dev-dependencies]
+reth-jsonrpsee = { workspace = true, features = ["server"] }
 # ethereum
 alloy-eips.workspace = true
 alloy-signer.workspace = true

@@ -7,6 +7,9 @@ extern crate alloc;
 #[macro_use]
 extern crate tracing;
 
+mod factory;
+pub use factory::EvmFactory;
+
 mod db;
 pub use db::{NoopTrieDBProvider, TrieDB, TrieDBProvider};
 

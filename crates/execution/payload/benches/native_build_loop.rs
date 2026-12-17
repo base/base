@@ -14,18 +14,16 @@ mod fixture;
 use std::{hint::black_box, time::Duration};
 
 use alloy_primitives::{B256, U256};
-use base_common_consensus::Predeploys;
 use base_execution_payload_builder::builder::ExecutionInfo;
 use base_observability_events::{
     GlobalTransactionEventWriter, TransactionEventProducer, TransactionEventWriterConfig,
 };
 use criterion::{Criterion, criterion_group, criterion_main};
+use evm2::evm::{CacheDB as State, InMemoryDB};
 use fixture::{
     Ctx, FILLER_PER_BLOCK, Pool, dormancy_pool, payload_context, populated_rejection_cache,
 };
 use reth_evm::execute::{BlockBuilder, BlockExecutor};
-use reth_revm::db::State;
-use revm::database::InMemoryDB;
 
 /// Consecutive blocks built per iteration.
 const BLOCKS: u64 = 10;
@@ -37,8 +35,7 @@ const REJECTED_COUNTS: [usize; 2] = [0, 10_000];
 
 /// Runs the selection loop for one block and returns the number of included transactions.
 fn run_block(ctx: &Ctx, pool: &Pool, db: &InMemoryDB, block: u64) -> usize {
-    let mut state = State::builder().with_database(db.clone()).with_bundle_update().build();
-    state.load_cache_account(Predeploys::L1_BLOCK_INFO).expect("in-memory load cannot fail");
+    let mut state = State::new(db.clone());
     let mut builder = ctx.block_builder(&mut state).expect("block builder");
     let mut info = ExecutionInfo::default();
     let (transactions, mut build) = pool.begin(block);

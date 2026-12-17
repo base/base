@@ -102,7 +102,7 @@ impl RecordedReplay {
         .wrap_err("failed to connect to the replay node's engine API")?;
         let baseline_hash = Self::head(&provider).await?;
         let mut result = RecordedReplayResult { baseline_hash, ..Default::default() };
-        result.error = Self::replay(&engine, store_dir, &mut result)
+        result.error = Self::replay(client, &engine, store_dir, &mut result)
             .await
             .err()
             .map(|error| format!("{error:#}"));
@@ -134,6 +134,7 @@ impl RecordedReplay {
     /// Sends each recorded message from the first payload built on the baseline head, stopping at
     /// the first call error or `INVALID` status.
     async fn replay(
+        client: &InProcessClient,
         engine: &RootProvider<Base>,
         store_dir: &Path,
         result: &mut RecordedReplayResult,
@@ -149,6 +150,7 @@ impl RecordedReplay {
             }
             let file = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
             let sent = Instant::now();
+            let is_payload = matches!(&message, RecordedEngineMessage::NewPayload { .. });
             let status = match message {
                 RecordedEngineMessage::ForkchoiceUpdated { state, payload_attrs } => {
                     result.expected_head = Some(state.head_block_hash);
@@ -174,6 +176,15 @@ impl RecordedReplay {
                 }
             }
             .wrap_err_with(|| format!("engine call failed for {file}"))?;
+            if is_payload && matches!(status.status, PayloadStatusEnum::Valid) {
+                client
+                    .compare_trie_updates(
+                        status
+                            .latest_valid_hash
+                            .ok_or_else(|| eyre::eyre!("valid payload missing hash"))?,
+                    )
+                    .await?;
+            }
             let invalid = matches!(status.status, PayloadStatusEnum::Invalid { .. });
             result.messages.push(RecordedMessageOutcome {
                 file,

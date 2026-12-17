@@ -6,13 +6,13 @@ use base_common_consensus::Predeploys;
 use base_common_genesis::BaseFeature;
 use evm2::{
     AnyError, Evm, EvmFeatures, TxResult, Version,
-    ethereum::{charge_upfront, default_settle_gas},
+    ethereum::{charge_upfront, finalize_gas},
     handler::{GasSettlement, TxHandlerHooks},
     interpreter::Host,
     registry::{HandlerError, HandlerResult},
 };
 
-use crate::{BaseEvmTypes, transaction::BaseTxEnvelope};
+use crate::{BaseEvmTypes, MeteredGas, transaction::BaseTxEnvelope};
 
 /// Base transaction handler hooks.
 ///
@@ -24,7 +24,7 @@ use crate::{BaseEvmTypes, transaction::BaseTxEnvelope};
 /// funded on L1 and exempt (and never routed through these hooks).
 ///
 /// With [`EvmFeatures::BALANCE_CHECK`] off (simulation), [`EvmFeatures::BALANCE_TOP_UP`] must be
-/// off too, or the transaction fails: revm never tops the caller up, and these hooks apply its
+/// off too, or the transaction fails: these hooks apply the Base simulation
 /// rule themselves, charging the fees from the caller's own balance and lifting it to at least
 /// `value` only when fees are charged. [`BaseTxHandlerHooks::disable_balance_check`] clears both.
 #[derive(Clone, Copy, Debug, Default)]
@@ -44,6 +44,14 @@ impl BaseTxHandlerHooks {
             return U256::ZERO;
         };
         let upgrade = host.config_spec_id().upgrade();
+        if upgrade.is_feature_enabled(BaseFeature::FastLzL1Fees)
+            && let Some(size) = envelope.fastlz_size()
+        {
+            return host
+                .block_env()
+                .ext
+                .calculate_tx_l1_cost_fjord_with_fastlz_size(enveloped, size);
+        }
         host.block_env().ext.calculate_tx_l1_cost(enveloped, upgrade)
     }
 
@@ -70,11 +78,10 @@ impl BaseTxHandlerHooks {
     /// The framework's `validate_sender_and_bump_nonce` already rejects a caller that cannot cover
     /// the gas cost and value, but it is unaware of the L1 and operator fees charged here, and
     /// [`charge_upfront`] saturates at zero. Without this guard an underfunded caller would be
-    /// charged its whole balance instead of the transaction failing; this mirrors the revm
-    /// reference, which rejects such a caller with `LackOfFundForMaxFee`.
+    /// charged its whole balance instead of the transaction failing; reject the transaction instead.
     ///
     /// With balance checks disabled (simulation) the caller only has to cover the L1 and operator
-    /// fees, as in revm. A no-op for deposits (funded on L1 and exempt) and when fee charging is
+    /// fees. A no-op for deposits (funded on L1 and exempt) and when fee charging is
     /// disabled.
     fn ensure_can_pay_fees(
         host: &mut Evm<'_, BaseEvmTypes>,
@@ -126,6 +133,10 @@ impl TxHandlerHooks<BaseEvmTypes> for BaseTxHandlerHooks {
         // Charge the upfront gas cost, the L1 data fee, and the operator fee (on the gas limit)
         // from the caller. Both fees are stashed for settlement so it charges/refunds against the
         // exact amounts collected here, without recomputing them.
+        MeteredGas::clear();
+        if !host.feature(EvmFeatures::FEE_CHARGE) {
+            return Ok(());
+        }
         let l1_fee = Self::l1_fee(host, envelope);
         let operator_fee = Self::operator_fee(host, envelope, envelope.gas_limit());
         if !host.feature(EvmFeatures::BALANCE_CHECK) && host.feature(EvmFeatures::BALANCE_TOP_UP) {
@@ -145,9 +156,9 @@ impl TxHandlerHooks<BaseEvmTypes> for BaseTxHandlerHooks {
             caller,
             upfront_fee.saturating_add(l1_fee).saturating_add(operator_fee),
         )?;
-        // With balance checks disabled and fees charged, revm keeps the caller able to send
+        // With balance checks disabled and fees charged, Base keeps the caller able to send
         // `value` after the charge (it is not consensus critical; simulation relies on it).
-        if host.feature(EvmFeatures::FEE_CHARGE) && !host.feature(EvmFeatures::BALANCE_CHECK) {
+        if !host.feature(EvmFeatures::BALANCE_CHECK) {
             let value = envelope.as_standard().map_or(U256::ZERO, |tx| tx.value());
             let mut account = host.state_mut().account(&caller)?;
             if account.balance() < value {
@@ -168,10 +179,24 @@ impl TxHandlerHooks<BaseEvmTypes> for BaseTxHandlerHooks {
         // The operator fee charged upfront (on the gas limit), stashed in before_execution.
         let operator_fee_charged = host.ext().operator_fee;
 
-        // Default settlement refunds the caller's unused gas and pays the coinbase the priority
-        // fee. The base fee is credited to its vault below (the OP-stack does not burn it).
-        let mut result = default_settle_gas(host, gas)?;
+        let limit = gas.gas_limit;
+        let price = gas.gas_price;
+        let mut result = finalize_gas(host, gas)?;
+        let metered = result.tx_gas_used();
+        result.ext.metered_gas = Some(metered);
+        MeteredGas::new(metered).set();
+        if !host.feature(EvmFeatures::FEE_CHARGE) {
+            return Ok(result);
+        }
+        // Everest bills the entire reservation, including the portion ordinarily refunded.
+        if host.config_spec_id().is_feature_enabled(BaseFeature::GasLimitBilling) {
+            result.total_gas_spent = limit;
+            result.refunded = 0;
+        }
         let gas_used = result.tx_gas_used();
+        let beneficiary = host.block().beneficiary;
+        Self::credit(host, caller, U256::from(limit.saturating_sub(gas_used)) * price)?;
+        Self::credit(host, beneficiary, U256::from(gas_used) * price.saturating_sub(basefee))?;
 
         // Refund the operator fee down from the amount charged (on the gas limit) to the gas
         // actually used; the net is credited to the operator-fee vault below.

@@ -24,6 +24,7 @@ use base_execution_txpool::{
     BasePooledTransaction, DormancyBuild, ParkableTransactionPool, ValidityOperator,
     ValidityPredicate,
 };
+use evm2::{AccountInfo, block::bundle_state::TransitionState, evm::InMemoryDB};
 use pool::BenchPool;
 use reth_basic_payload_builder::PayloadConfig;
 use reth_ethereum_forks::ForkCondition;
@@ -31,10 +32,6 @@ use reth_payload_builder::PayloadId;
 use reth_primitives_traits::{Recovered, SealedHeader};
 use reth_provider::test_utils::ExtendedAccount;
 use reth_transaction_pool::{BestTransactionsAttributes, TransactionOrigin, TransactionPool};
-use revm::{
-    database::{InMemoryDB, TransitionState},
-    state::AccountInfo,
-};
 
 pub(crate) struct Pool {
     pool: BenchPool,
@@ -96,7 +93,7 @@ pub(crate) fn dormancy_pool(gated: usize) -> (Pool, InMemoryDB) {
             let sender = address(SENDER_OFFSET + index);
             let balance = U256::from(u128::MAX);
             client.add_account(sender, ExtendedAccount::new(0, balance));
-            db.insert_account_info(sender, AccountInfo { balance, ..Default::default() });
+            db.insert_account_info(&sender, AccountInfo { balance, ..Default::default() });
             let tx = if index < gated {
                 transaction(
                     index,

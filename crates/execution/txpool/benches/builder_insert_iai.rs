@@ -54,7 +54,7 @@ use base_execution_txpool::{
 };
 use base_test_utils::build_test_genesis_everest;
 use iai_callgrind::{library_benchmark, library_benchmark_group, main};
-use jsonrpsee::types::ErrorObjectOwned;
+use reth_jsonrpsee::types::ErrorObjectOwned;
 use reth_primitives_traits::Recovered;
 use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
 use reth_transaction_pool::{

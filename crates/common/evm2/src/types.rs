@@ -13,7 +13,6 @@ use crate::{BaseSpecId, BaseTxEnvelope};
 /// extension), and L1-fee result data ([`BaseTxResultExt`]) into EVM2's
 /// [`EvmTypesHost`]. The spec schedule is driven by the Base fork schedule
 /// ([`BaseSpecId`]), which maps each Base upgrade to the governing EVM2 spec.
-/// Not wired into the node.
 #[derive(Clone, Copy, Debug)]
 pub struct BaseEvmTypes;
 
@@ -35,6 +34,8 @@ impl EvmTypesHost for BaseEvmTypes {
 pub struct BaseTxResultExt {
     /// L1 data fee charged for this transaction (zero for deposits).
     pub l1_fee: U256,
+    /// Actual consumption before gas-limit billing, absent for failed deposits.
+    pub metered_gas: Option<u64>,
 }
 
 /// EVM instance-wide extension state for Base transactions.

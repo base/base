@@ -1,11 +1,10 @@
 //! Entry point for the `PolicyRegistry` precompile.
 
-use alloy_evm::precompiles::{DynPrecompile, PrecompilesMap};
 use base_common_genesis::BaseUpgrade;
 
 use crate::{
-    NoopPrecompileCallObserver, PolicyRegistryStorage, PrecompileCallObserver,
-    UpgradeGatedStorageFeatures, macros::base_precompile,
+    DynPrecompile, NoopPrecompileCallObserver, PolicyRegistryStorage, PrecompileCallObserver,
+    PrecompilesMap, UpgradeGatedStorageFeatures, macros::base_precompile,
 };
 
 /// EVM entry point for the `PolicyRegistry` precompile.
@@ -18,14 +17,14 @@ impl PolicyRegistryPrecompile {
 
     /// Installs the `PolicyRegistryPrecompile` precompile, gated to the version active at
     /// `upgrade`.
-    pub fn install(precompiles: &mut PrecompilesMap, upgrade: BaseUpgrade) {
+    pub fn install<T: evm2::EvmTypes>(precompiles: &mut PrecompilesMap<T>, upgrade: BaseUpgrade) {
         Self::install_with_observer(precompiles, upgrade, NoopPrecompileCallObserver);
     }
 
     /// Installs the `PolicyRegistryPrecompile` precompile with an observer, gated to the
     /// version active at `upgrade`.
-    pub fn install_with_observer<O>(
-        precompiles: &mut PrecompilesMap,
+    pub fn install_with_observer<T: evm2::EvmTypes, O>(
+        precompiles: &mut PrecompilesMap<T>,
         upgrade: BaseUpgrade,
         observer: O,
     ) where
@@ -37,9 +36,12 @@ impl PolicyRegistryPrecompile {
         )));
     }
 
-    /// Creates the revm precompile wrapper for `PolicyRegistryPrecompile`, gated to the
+    /// Creates the evm2 precompile wrapper for `PolicyRegistryPrecompile`, gated to the
     /// version active at `upgrade`.
-    pub fn precompile_with_observer<O>(upgrade: BaseUpgrade, observer: O) -> DynPrecompile
+    pub fn precompile_with_observer<T: evm2::EvmTypes, O>(
+        upgrade: BaseUpgrade,
+        observer: O,
+    ) -> DynPrecompile<T>
     where
         O: PrecompileCallObserver,
     {

@@ -3,9 +3,7 @@
 //! Validates the Canyon create2-deployer and Denim `BaseTime`
 //! irregular state transitions applied by
 //! [`BaseBlockExecutor::apply_transition_hooks`]: their fork gating, the state they install, and
-//! their idempotency. Each hook's parity with the revm reference (`base-common-evm`'s
-//! `canyon`/`base_time` modules) is in the shape of the installed code/storage, asserted
-//! here against the same addresses and constants.
+//! their idempotency.
 
 use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256, address, b256, uint};
 use base_common_consensus::Predeploys;

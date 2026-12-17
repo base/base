@@ -6,42 +6,48 @@
 extern crate alloc;
 
 mod macros;
+#[cfg(feature = "evm2")]
+mod map;
+#[cfg(feature = "evm2")]
+pub use map::{DynPrecompile, NativeCall, PrecompileLookup, PrecompilesMap};
 
-#[cfg(feature = "revm")]
+#[cfg(feature = "evm2")]
 mod provider;
-#[cfg(feature = "revm")]
+#[cfg(feature = "evm2")]
 pub use provider::BasePrecompiles;
 
-#[cfg(feature = "revm")]
+#[cfg(feature = "evm2")]
 mod lookup;
-#[cfg(feature = "revm")]
+#[cfg(feature = "evm2")]
 pub use lookup::{BerylLookup, BerylLookupWithObserver};
 
 mod spec;
 pub use spec::{BasePrecompileSpec, UpgradeGatedStorageFeatures};
 
 mod activation;
-#[cfg(feature = "revm")]
+#[cfg(feature = "evm2")]
 pub use activation::ActivationRegistry;
 pub use activation::{
     ActivationAdminConfig, ActivationFeature, ActivationRegistryStorage, IActivationRegistry,
 };
 
 mod bn254_pair;
-#[cfg(feature = "revm")]
-pub use bn254_pair::{GRANITE, JOVIAN, run_pair_granite, run_pair_jovian};
 pub use bn254_pair::{GRANITE_MAX_INPUT_SIZE, JOVIAN_MAX_INPUT_SIZE};
+#[cfg(feature = "evm2")]
+pub use bn254_pair::{granite as GRANITE, jovian as JOVIAN, run_pair_granite, run_pair_jovian};
 
 mod bls12_381;
-#[cfg(feature = "revm")]
-pub use bls12_381::{
-    ISTHMUS_G1_MSM, ISTHMUS_G2_MSM, ISTHMUS_PAIRING, JOVIAN_G1_MSM, JOVIAN_G2_MSM, JOVIAN_PAIRING,
-    run_isthmus_g1_msm, run_isthmus_g2_msm, run_isthmus_pairing, run_jovian_g1_msm,
-    run_jovian_g2_msm, run_jovian_pairing,
-};
 pub use bls12_381::{
     ISTHMUS_G1_MSM_MAX_INPUT_SIZE, ISTHMUS_G2_MSM_MAX_INPUT_SIZE, ISTHMUS_PAIRING_MAX_INPUT_SIZE,
     JOVIAN_G1_MSM_MAX_INPUT_SIZE, JOVIAN_G2_MSM_MAX_INPUT_SIZE, JOVIAN_PAIRING_MAX_INPUT_SIZE,
+};
+#[cfg(feature = "evm2")]
+pub use bls12_381::{
+    isthmus_g1_msm as ISTHMUS_G1_MSM, isthmus_g2_msm as ISTHMUS_G2_MSM,
+    isthmus_pairing as ISTHMUS_PAIRING, jovian_g1_msm as JOVIAN_G1_MSM,
+    jovian_g2_msm as JOVIAN_G2_MSM, jovian_pairing as JOVIAN_PAIRING, run_isthmus_g1_msm,
+    run_isthmus_g2_msm, run_isthmus_pairing, run_jovian_g1_msm, run_jovian_g2_msm,
+    run_jovian_pairing,
 };
 
 mod common;
@@ -82,7 +88,7 @@ pub use b20_stablecoin::{
 };
 
 mod b20_factory;
-#[cfg(feature = "revm")]
+#[cfg(feature = "evm2")]
 pub use b20_factory::B20Factory;
 pub use b20_factory::{
     B20FactoryStorage, B20Variant, CommonParams, Factory, FactoryAbi, FactoryV1, FactoryVersion,
@@ -90,7 +96,7 @@ pub use b20_factory::{
 };
 
 mod policy;
-#[cfg(feature = "revm")]
+#[cfg(feature = "evm2")]
 pub use policy::PolicyRegistryPrecompile;
 pub use policy::{
     IPolicyRegistry, IPolicyRegistryV1, IPolicyRegistryV2, IPolicyRegistryV3, PackedPolicy,

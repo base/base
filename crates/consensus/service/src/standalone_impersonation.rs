@@ -13,14 +13,14 @@ use alloy_primitives::{Address, B256, Bytes, TxKind, U256, keccak256};
 use base_common_chains::BaseUpgradeExt;
 use base_common_consensus::TxDeposit;
 use base_common_genesis::BaseUpgrade;
-use jsonrpsee::{
+use evm2::{SpecId, constants::MAX_INITCODE_SIZE};
+use reth_jsonrpsee::{
     RpcModule,
     types::{
         ErrorObjectOwned,
         error::{CALL_EXECUTION_FAILED_CODE, INVALID_PARAMS_CODE},
     },
 };
-use revm_primitives::{eip3860::MAX_INITCODE_SIZE, hardfork::SpecId};
 use serde::Deserialize;
 
 /// Parameters of `dev_impersonateTransaction`.
@@ -162,7 +162,7 @@ impl StandaloneImpersonationQueue {
     pub fn into_rpc(self) -> RpcModule<Self> {
         let mut module = RpcModule::new(self);
         module
-            .register_method(Self::METHOD, |params, queue, _| {
+            .register_method(Self::METHOD, |params, queue| {
                 queue.submit(params.one()?).map_err(|error| {
                     let code = match error {
                         ImpersonationError::NotReady | ImpersonationError::QueueFull => {
@@ -202,7 +202,7 @@ impl StandaloneImpersonationQueue {
             TX_BASE_GAS.saturating_add(tokens.saturating_mul(CALLDATA_TOKEN_COST));
         if is_create {
             initial_gas = initial_gas.saturating_add(TX_CREATE_GAS);
-            if spec.is_enabled_in(SpecId::SHANGHAI) {
+            if spec.enables(SpecId::SHANGHAI) {
                 let initcode_words = (input.len() as u64).div_ceil(32);
                 initial_gas =
                     initial_gas.saturating_add(initcode_words.saturating_mul(INITCODE_WORD_COST));
@@ -211,7 +211,7 @@ impl StandaloneImpersonationQueue {
         if initial_gas > gas_limit {
             return Err(ImpersonationError::InitialGasTooLow { gas_limit, initial_gas });
         }
-        if spec.is_enabled_in(SpecId::PRAGUE) {
+        if spec.enables(SpecId::PRAGUE) {
             let gas_floor =
                 TX_BASE_GAS.saturating_add(tokens.saturating_mul(CALLDATA_FLOOR_TOKEN_COST));
             if gas_floor > gas_limit {
@@ -270,7 +270,7 @@ mod tests {
     use alloy_primitives::{Address, Bytes, TxKind, U256, keccak256};
     use base_common_chains::BaseUpgradeExt;
     use base_common_genesis::BaseUpgrade;
-    use revm::{context::TxEnv, handler::validation::validate_initial_tx_gas};
+    use evm2::{Version, ethereum::intrinsic_and_floor_gas};
 
     use super::{ImpersonationError, ImpersonationRequest, StandaloneImpersonationQueue};
 
@@ -311,53 +311,38 @@ mod tests {
     }
 
     #[test]
-    fn impersonation_gas_matches_revm_across_specs() {
+    fn impersonation_gas_matches_evm2_across_specs() {
         for upgrade in BaseUpgrade::EXECUTION_VARIANTS {
             let spec = upgrade.into_eth_spec();
             for is_create in [false, true] {
                 for input in [&[][..], &[0u8; 64][..], &[1u8; 65][..], &[0, 1, 2, 0, 3][..]] {
-                    let make_tx = |gas_limit| TxEnv {
-                        kind: if is_create { TxKind::Create } else { TxKind::Call(Address::ZERO) },
-                        data: Bytes::copy_from_slice(input),
-                        gas_limit,
-                        ..Default::default()
-                    };
-                    let expected = validate_initial_tx_gas(
-                        make_tx(u64::MAX),
-                        spec,
-                        false,
-                        false,
-                        u64::MAX,
-                        None,
-                    )
-                    .expect("u64::MAX gas limit should always pass");
-                    let initial_gas = expected.initial_total_gas();
+                    let (initial_gas, floor_gas) = intrinsic_and_floor_gas(
+                        Version::base(spec),
+                        Address::ZERO,
+                        if is_create { TxKind::Create } else { TxKind::Call(Address::ZERO) },
+                        &Bytes::copy_from_slice(input),
+                        0,
+                        0,
+                        U256::ZERO,
+                    );
                     let probes = [
                         0,
                         initial_gas.saturating_sub(1),
                         initial_gas,
                         initial_gas + 1,
-                        expected.floor_gas.saturating_sub(1),
-                        expected.floor_gas,
-                        expected.floor_gas + 1,
+                        floor_gas.saturating_sub(1),
+                        floor_gas,
+                        floor_gas + 1,
                     ];
                     for gas_limit in probes {
-                        let revm_ok = validate_initial_tx_gas(
-                            make_tx(gas_limit),
-                            spec,
-                            false,
-                            false,
-                            u64::MAX,
-                            None,
-                        )
-                        .is_ok();
+                        let evm2_ok = gas_limit >= initial_gas.max(floor_gas);
                         let local_ok = StandaloneImpersonationQueue::validate_gas(
                             input, is_create, gas_limit, spec,
                         )
                         .is_ok();
                         assert_eq!(
                             local_ok,
-                            revm_ok,
+                            evm2_ok,
                             "mismatch for {upgrade:?} create={is_create} len={} gas={gas_limit}",
                             input.len()
                         );

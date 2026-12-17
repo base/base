@@ -2,20 +2,16 @@
 
 use alloy_consensus::{BlockHeader, Header};
 use alloy_eips::{calc_next_block_base_fee, eip1559::BaseFeeParams};
-use alloy_evm::{EvmEnv, EvmFactory};
 use alloy_primitives::U256;
-use base_common_evm::{BaseFeature, BaseSpecId};
+use base_common_evm2::{BaseEvmTypes, BaseFeature, BaseSpecId};
 use base_common_genesis::RollupConfig;
 use base_common_rpc_types_engine::BasePayloadAttributes;
 use base_proof_mpt::TrieHinter;
-use revm::{
-    context::{BlockEnv, CfgEnv},
-    context_interface::block::BlobExcessGasAndPrice,
-};
+use evm2::env::BlockEnv;
 
 use super::StatelessL2Builder;
 use crate::{
-    ExecutorError, ExecutorResult, TrieDBProvider,
+    EvmFactory, ExecutorError, ExecutorResult, TrieDBProvider,
     util::{
         decode_holocene_eip_1559_params_block_header, decode_jovian_eip_1559_params_block_header,
     },
@@ -27,33 +23,6 @@ where
     H: TrieHinter,
     Evm: EvmFactory,
 {
-    /// Returns the active [`EvmEnv`] for the executor.
-    pub(crate) fn evm_env(
-        &self,
-        spec_id: BaseSpecId,
-        parent_header: &Header,
-        payload_attrs: &BasePayloadAttributes,
-        base_fee_params: &BaseFeeParams,
-        min_base_fee: u64,
-    ) -> ExecutorResult<EvmEnv<BaseSpecId>> {
-        let block_env = self.prepare_block_env(
-            spec_id,
-            parent_header,
-            payload_attrs,
-            base_fee_params,
-            min_base_fee,
-        )?;
-        let cfg_env = self.evm_cfg_env(payload_attrs.payload_attributes.timestamp);
-        Ok(EvmEnv::new(cfg_env, block_env))
-    }
-
-    /// Returns the active [`CfgEnv`] for the executor.
-    pub(crate) fn evm_cfg_env(&self, timestamp: u64) -> CfgEnv<BaseSpecId> {
-        CfgEnv::new()
-            .with_chain_id(self.config.l2_chain_id.id())
-            .with_spec_and_mainnet_gas_params(BaseSpecId::from_timestamp(self.config, timestamp))
-    }
-
     fn next_block_base_fee(
         &self,
         params: BaseFeeParams,
@@ -98,29 +67,28 @@ where
         payload_attrs: &BasePayloadAttributes,
         base_fee_params: &BaseFeeParams,
         min_base_fee: u64,
-    ) -> ExecutorResult<BlockEnv> {
+    ) -> ExecutorResult<BlockEnv<BaseEvmTypes>> {
         // Base L2 blocks do not have a blob fee market. The canonical sequencer EL
         // (`base-reth-node`) hardcodes `excess_blob_gas: 0, blob_gasprice: 1` for every
         // post-Ecotone block — per spec, BLOBBASEFEE always pushes 1 since L2 processes
         // no blobs. The proof executor must mirror that exactly; re-deriving the value
         // from the parent header via the EIP-4844 formula would diverge from canonical
         // state whenever `parent.blob_gas_used` is non-zero, breaking proof generation.
-        let blob_excess_gas_and_price = spec_id
-            .is_feature_enabled(BaseFeature::ConstantBlobBaseFee)
-            .then_some(BlobExcessGasAndPrice { excess_blob_gas: 0, blob_gasprice: 1 });
+        let blob_basefee =
+            U256::from(u64::from(spec_id.is_feature_enabled(BaseFeature::ConstantBlobBaseFee)));
 
         let next_block_base_fee = self
             .next_block_base_fee(*base_fee_params, parent_header, min_base_fee)
             .unwrap_or_default();
 
-        Ok(BlockEnv {
+        Ok(BlockEnv::<BaseEvmTypes> {
             number: U256::from(parent_header.number + 1),
             beneficiary: payload_attrs.payload_attributes.suggested_fee_recipient,
             timestamp: U256::from(payload_attrs.payload_attributes.timestamp),
-            gas_limit: payload_attrs.gas_limit.ok_or(ExecutorError::MissingGasLimit)?,
-            basefee: next_block_base_fee,
-            prevrandao: Some(payload_attrs.payload_attributes.prev_randao),
-            blob_excess_gas_and_price,
+            gas_limit: U256::from(payload_attrs.gas_limit.ok_or(ExecutorError::MissingGasLimit)?),
+            basefee: U256::from(next_block_base_fee),
+            prevrandao: payload_attrs.payload_attributes.prev_randao.into(),
+            blob_basefee,
             ..Default::default()
         })
     }
@@ -176,12 +144,12 @@ where
 mod tests {
     use alloy_consensus::Header;
     use alloy_eips::eip1559::BaseFeeParams;
-    use alloy_primitives::Sealable;
-    use base_common_evm::{BaseEvmFactory, BaseSpecId, BaseUpgrade};
-    use base_common_genesis::RollupConfig;
+    use alloy_primitives::{Sealable, U256};
+    use base_common_evm::BaseEvmFactory;
+    use base_common_evm2::BaseSpecId;
+    use base_common_genesis::{BaseUpgrade, RollupConfig};
     use base_common_rpc_types_engine::BasePayloadAttributes;
     use base_proof_mpt::NoopTrieHinter;
-    use revm::context_interface::block::BlobExcessGasAndPrice;
 
     use crate::{NoopTrieDBProvider, StatelessL2Builder};
 
@@ -234,8 +202,8 @@ mod tests {
             .expect("prepare_block_env");
 
         assert_eq!(
-            block_env.blob_excess_gas_and_price,
-            Some(BlobExcessGasAndPrice { excess_blob_gas: 0, blob_gasprice: 1 }),
+            block_env.blob_basefee,
+            U256::ONE,
             "proof executor must mirror sequencer EL: blob_gasprice is always 1 post-Ecotone"
         );
     }

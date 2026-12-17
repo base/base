@@ -9,7 +9,7 @@ use base_execution_payload_builder::{
     ResourceMeteringOperation, ResourceMeteringSchedule, ResourceSample,
 };
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
-use revm::state::{Account, EvmState, EvmStorageSlot, TransactionId};
+use evm2::{AccountInfo, PendingState};
 
 fn operation(name: &str, count_cost: u64) -> ResourceMeteringOperation {
     ResourceMeteringOperation { name: name.to_string(), gas_used_weight: 1, count_cost }
@@ -49,27 +49,20 @@ fn config(price_state_growth: bool) -> ResourceMeteringConfig {
 }
 
 /// Post-state of a token transfer: sender, token contract with written slots, and fee recipients.
-fn transfer_state() -> EvmState {
-    let mut state = EvmState::default();
+fn transfer_state() -> PendingState {
+    let mut state = PendingState::default();
     for index in 0..4u8 {
-        let mut account = Account::default();
-        account.mark_touch();
-        account.info.balance = U256::from(index + 1);
-        state.insert(Address::with_last_byte(index), account);
-    }
-    let mut token = Account::default();
-    token.mark_touch();
-    for (slot, original, present) in [(1u64, 0u64, 7u64), (2, 5, 3), (3, 4, 0), (4, 9, 9)] {
-        token.storage.insert(
-            U256::from(slot),
-            EvmStorageSlot::new_changed(
-                U256::from(original),
-                U256::from(present),
-                TransactionId::ZERO,
-            ),
+        state.insert_account(
+            Address::with_last_byte(index),
+            Some(AccountInfo::default()),
+            Some(AccountInfo::default().with_balance(U256::from(index + 1))),
         );
     }
-    state.insert(Address::repeat_byte(0x77), token);
+    let token = Address::repeat_byte(0x77);
+    state.insert_account(token, Some(AccountInfo::default()), Some(AccountInfo::default()));
+    for (slot, original, present) in [(1u64, 0u64, 7u64), (2, 5, 3), (3, 4, 0), (4, 9, 9)] {
+        state.insert_storage(token, U256::from(slot), U256::from(original), U256::from(present));
+    }
     state
 }
 
@@ -99,7 +92,7 @@ fn bench_check_executed_usage(c: &mut Criterion) {
                 black_box(config.check_executed_usage(
                     &TxHash::ZERO,
                     52_000,
-                    black_box(&state),
+                    black_box(&state.changes()),
                     Some(black_box(&simulated)),
                     &[],
                 ))

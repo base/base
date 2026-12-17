@@ -46,7 +46,7 @@ pub struct BaseDownloadCommand<C: ChainSpecParser> {
 
 impl<C: ChainSpecParser<ChainSpec = BaseChainSpec>> BaseDownloadCommand<C> {
     /// Executes the download command.
-    pub async fn execute<N>(self) -> Result<()> {
+    pub async fn execute<N: reth_node_api::NodeTypes>(self) -> Result<()> {
         let Self { inner, proofs } = self;
 
         let chain = inner

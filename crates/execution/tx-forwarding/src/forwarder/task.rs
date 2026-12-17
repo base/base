@@ -350,7 +350,7 @@ impl<R: ForwardRequest> DestinationForwarder<R> {
                                     error = %e,
                                     "batch item rejected",
                                 );
-                                if !is_already_imported_rejection(&e) {
+                                if !is_already_imported_rejection(e.message()) {
                                     self.report_failure(tx_hash);
                                 }
                                 err_count += 1;

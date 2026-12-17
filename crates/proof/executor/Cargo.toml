@@ -16,6 +16,11 @@ workspace = true
 normal = ["getrandom"]
 
 [dependencies]
+# Execution
+base-common-evm.workspace = true
+base-common-evm2.workspace = true
+evm2 = { workspace = true, features = ["block"] }
+
 # Workspace
 base-protocol.workspace = true
 base-proof-mpt.workspace = true
@@ -32,13 +37,6 @@ alloy-primitives = { workspace = true, features = ["rlp"] }
 base-common-consensus.workspace = true
 base-common-rpc-types-engine = { workspace = true, features = ["serde", "k256"] }
 
-# revm
-revm.workspace = true
-
-# alloy-evm
-alloy-evm.workspace = true
-base-common-evm.workspace = true
-
 # General
 tracing.workspace = true
 thiserror.workspace = true
@@ -54,7 +52,6 @@ alloy-rpc-types-engine.workspace = true
 std = [
 	"alloy-consensus/std",
 	"alloy-eips/std",
-	"alloy-evm/std",
 	"alloy-primitives/std",
 	"alloy-rlp/std",
 	"alloy-trie/std",
@@ -64,8 +61,8 @@ std = [
 	"base-common-rpc-types-engine/std",
 	"base-proof-mpt/std",
 	"base-protocol/std",
+	"evm2/std",
 	"getrandom/std",
-	"revm/std",
 	"thiserror/std",
 	"tracing/std",
 ]

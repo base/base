@@ -1,0 +1,25 @@
+[package]
+name = "base-execution-rpc-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+futures.workspace = true
+reth-ipc.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
+tokio-util = { workspace = true, features = ["codec"] }
+interprocess = { version = "2.4", features = ["tokio"] }
+reth-node-api.workspace = true
+base-common-rpc-types-engine.workspace = true
+
+alloy-eips.workspace = true
+alloy-primitives.workspace = true
+alloy-rpc-types-engine.workspace = true
+jsonrpsee = { workspace = true, features = ["macros", "client-core", "async-client"] }

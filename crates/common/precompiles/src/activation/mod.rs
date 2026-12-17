@@ -7,7 +7,7 @@ pub use storage::{ActivationAdminConfig, ActivationRegistryStorage};
 
 mod dispatch;
 
-#[cfg(feature = "revm")]
+#[cfg(feature = "evm2")]
 mod precompile;
-#[cfg(feature = "revm")]
+#[cfg(feature = "evm2")]
 pub use precompile::ActivationRegistry;

@@ -1,29 +1,14 @@
-//! Middleware for extracting and applying W3C trace context from inbound JSON-RPC HTTP requests.
-//!
-//! Flow:
-//!   HTTP layer: reads `traceparent`/`tracestate` headers → extracts [`opentelemetry::Context`] → inserts as
-//!               `InboundOtelContext` extension on the HTTP request
-//!   RPC layer:  reads `InboundOtelContext` from RPC request extensions → attaches as current
-//!               context so that `#[instrument]` spans on RPC handlers become children of the
-//!               caller's trace
+//! Propagate W3C trace context while polling the HTTP service, including JSON-RPC batches.
 
-use std::{
-    future::Future,
-    task::{Context as TaskContext, Poll},
-};
+use std::task::{Context as TaskContext, Poll};
 
 use http::{Request, Response};
-use jsonrpsee_core::middleware::{Batch, Notification, Request as RpcRequest, RpcServiceT};
 use opentelemetry::{
     Context, global,
-    trace::{FutureExt, TraceContextExt},
+    trace::{FutureExt, TraceContextExt, WithContext},
 };
 use opentelemetry_http::HeaderExtractor;
 use tower::{Layer, Service};
-
-/// Inbound [`opentelemetry::Context`] extracted from request headers.
-#[derive(Clone, Debug)]
-pub struct InboundOtelContext(pub Context);
 
 /// Tower layer that extracts W3C trace context from inbound HTTP headers.
 #[derive(Clone, Debug, Default)]
@@ -37,7 +22,7 @@ impl<S> Layer<S> for OtelHttpMiddlewareLayer {
     }
 }
 
-/// Tower service that stores extracted context in request extensions.
+/// Tower service that applies extracted context to the response future.
 #[derive(Clone, Debug)]
 pub struct OtelHttpMiddleware<S> {
     inner: S,
@@ -49,88 +34,18 @@ where
 {
     type Response = S::Response;
     type Error = S::Error;
-    type Future = S::Future;
+    type Future = WithContext<S::Future>;
 
     fn poll_ready(&mut self, cx: &mut TaskContext<'_>) -> Poll<Result<(), Self::Error>> {
         self.inner.poll_ready(cx)
     }
 
-    fn call(&mut self, mut req: Request<ReqBody>) -> Self::Future {
+    fn call(&mut self, req: Request<ReqBody>) -> Self::Future {
         let cx = global::get_text_map_propagator(|propagator| {
             propagator.extract(&HeaderExtractor(req.headers()))
         });
 
-        if cx.span().span_context().is_valid() {
-            req.extensions_mut().insert(InboundOtelContext(cx));
-        }
-
-        self.inner.call(req)
-    }
-}
-
-/// RPC middleware layer that attaches extracted inbound context.
-#[derive(Clone, Debug, Default)]
-pub struct OtelRpcMiddlewareLayer;
-
-impl<S> Layer<S> for OtelRpcMiddlewareLayer {
-    type Service = OtelRpcMiddleware<S>;
-
-    fn layer(&self, inner: S) -> Self::Service {
-        OtelRpcMiddleware { inner }
-    }
-}
-
-/// RPC middleware that sets parent [`opentelemetry::Context`] for method handling.
-#[derive(Clone, Debug)]
-pub struct OtelRpcMiddleware<S> {
-    inner: S,
-}
-
-impl<S> OtelRpcMiddleware<S> {
-    /// Awaits `fut` as a child of the inbound caller context, if one was extracted.
-    async fn in_inbound_context<F: Future>(cx: Option<InboundOtelContext>, fut: F) -> F::Output {
-        match cx {
-            Some(InboundOtelContext(parent_ctx)) => fut.with_context(parent_ctx).await,
-            None => fut.await,
-        }
-    }
-}
-
-impl<S> RpcServiceT for OtelRpcMiddleware<S>
-where
-    S: RpcServiceT + Send + Sync + Clone + 'static,
-{
-    type BatchResponse = S::BatchResponse;
-    type MethodResponse = S::MethodResponse;
-    type NotificationResponse = S::NotificationResponse;
-
-    fn call<'a>(
-        &self,
-        req: RpcRequest<'a>,
-    ) -> impl Future<Output = Self::MethodResponse> + Send + 'a {
-        let cx = req.extensions().get::<InboundOtelContext>().cloned();
-        let inner = self.inner.clone();
-
-        async move { Self::in_inbound_context(cx, inner.call(req)).await }
-    }
-
-    fn batch<'a>(
-        &self,
-        mut req: Batch<'a>,
-    ) -> impl Future<Output = Self::BatchResponse> + Send + 'a {
-        let cx = req.extensions().get::<InboundOtelContext>().cloned();
-        let inner = self.inner.clone();
-
-        async move { Self::in_inbound_context(cx, inner.batch(req)).await }
-    }
-
-    fn notification<'a>(
-        &self,
-        req: Notification<'a>,
-    ) -> impl Future<Output = Self::NotificationResponse> + Send + 'a {
-        let cx = req.extensions().get::<InboundOtelContext>().cloned();
-        let inner = self.inner.clone();
-
-        async move { Self::in_inbound_context(cx, inner.notification(req)).await }
+        let parent = if cx.span().span_context().is_valid() { cx } else { Context::current() };
+        self.inner.call(req).with_context(parent)
     }
 }

@@ -1,7 +1,7 @@
 //! Action tests that exercise [`TestRollupNode`] end-to-end.
 //!
 //! [`TestRollupNode`] composes the real 8-stage derivation pipeline with
-//! [`ActionEngineClient`] (real EVM execution via revm) and
+//! [`ActionEngineClient`] (real EVM execution via EVM2) and
 //! [`TestGossipTransport`] (in-memory P2P channel). These tests drive
 //! derivation through the node's own step loop and verify state-root
 //! correctness implicitly via the shared `block_hash_registry`.

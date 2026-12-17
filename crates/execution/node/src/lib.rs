@@ -35,5 +35,4 @@ pub use version::CLIENT_NAME;
 #[cfg(feature = "test-utils")]
 pub mod utils;
 
-use base_common_evm as _;
-use revm as _;
+use evm2 as _;

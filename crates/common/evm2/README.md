@@ -1,18 +1,10 @@
-# base-common-evm2
+# Base EVM2
 
-Scaffold for Base's [EVM2](https://github.com/alloy-rs/evm2) integration.
+This crate configures EVM2 for Base block execution. `BaseEvmTypes` selects the Base fork
+schedule, transaction registry, fee hooks and precompiles. `BaseBlockExecutor` applies system
+calls and irregular state transitions, commits transactions, and builds receipts.
 
-EVM2 replaces revm's trait-based composition with a single associated-type
-family, [`evm2::EvmTypesHost`], plus a transaction registry and static handler
-hooks. This crate anchors that family for Base as [`BaseEvmTypes`], currently
-mirroring the stock Ethereum configuration.
-
-Base-specific execution — deposits (via a
-`TxRegistry`), OP L1 fee settlement (via `TxHandlerHooks`), the Base spec
-schedule, and L1 block info (via `BlockEnvExt`) — is layered on here in
-follow-up work.
-
-This crate is intentionally **not** wired into the node. It exists so the type
-family and its (eventual) neutral precompile/state plumbing can be built and
-differentially tested against the revm engine before the upstream
-`alloy-evm`/`reth` EVM2 bridge lands.
+For standard transactions, supply the signed EIP-2718 bytes for L1 fee pricing. When executing
+against chain state, call `L1BlockInfo::refresh` after the L1 attributes deposit commits and
+before executing the first standard transaction. Simulations can supply fee parameters in the
+block environment directly. The `reth` feature enables Reth transaction conversion traits.

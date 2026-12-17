@@ -13,8 +13,7 @@ native precompiles that are installed into a dynamic `PrecompilesMap`.
 is not a `PrecompileProvider`; plug the installed `PrecompilesMap` into an EVM, not the selector
 type. `BasePrecompileSpec` is the small trait bound that lets downstream crates use their own spec
 wrapper as long as it converts to and from `BaseUpgrade`. Most EVM users should still go through
-the `BasePrecompiles` alias and builders in `base-common-evm`, because those are already wired to
-`BaseSpecId` and install the full map.
+`BaseEvmTypes::precompiles` in `base-common-evm2`, which selects the upgrade and installs the full map.
 
 The crate also exports the ABI types, storage adapters, entry points, and shared token traits for
 the native B-20 token system. Those exports cover the activation registry, policy registry, B-20
@@ -25,17 +24,17 @@ permit, and accounting helpers used by those precompiles.
 
 Native precompile logic (each `*Storage` dispatcher and the B-20 token `run` functions) is
 engine-neutral: it runs on a `base-precompile-storage` `StorageCtx`. Engine bindings, including the
-per-precompile entry types such as `NonceManager` and `B20Factory`, sit behind a cargo feature:
+per-precompile entry types such as `ActivationRegistry` and `B20Factory`, sit behind a cargo feature:
 
 | Feature | Entry point | Engine |
 | --- | --- | --- |
-| `revm` (default) | `BasePrecompiles::install*` builds an alloy-evm `PrecompilesMap` | revm |
+| `evm2` (default) | `BasePrecompiles::install*` builds a `PrecompilesMap<T>` | EVM2 |
 
 Native precompiles reject `DELEGATECALL`/`CALLCODE` with `DelegateCallNotAllowed` and zero gas, and
 price storage with the Osaka gas schedule whatever the active spec. B-20 token addresses are
 resolved on lookup, so they are neither listed among the precompile addresses nor pre-warmed. The
 fork-specific input-size limits (`GRANITE_MAX_INPUT_SIZE` and friends) are available without the
-`revm` feature.
+`evm2` feature.
 
 ## Behavior
 

@@ -91,15 +91,17 @@ mod tests {
     use base_execution_evm::BaseEvmConfig;
     use base_execution_payload_builder::BasePayloadTypes;
     use base_execution_txpool::BasePooledTransaction;
-    use reth_chain_state::{ExecutedBlock, NewCanonicalChain};
+    use reth_chain_state::{
+        CanonicalInMemoryStateWriter, ExecutedBlock, InMemoryState, NewCanonicalChain,
+    };
     use reth_execution_types::{BlockExecutionOutput, BlockExecutionResult};
     use reth_network_api::noop::NoopNetwork;
     use reth_node_api::{NodeTypes, NodeTypesWithDB, NodeTypesWithDBAdapter};
     use reth_primitives_traits::{RecoveredBlock, SealedBlock};
     use reth_provider::{
-        BlockWriter,
-        providers::BlockchainProvider,
-        test_utils::{MockNodeTypesWithDB, create_test_provider_factory_with_node_types},
+        BlockWriter, ProviderFactory,
+        providers::{BlockchainProvider, RocksDBBuilder, StaticFileProviderBuilder},
+        test_utils::MockNodeTypesWithDB,
     };
     use reth_rpc::{EthApi, EthFilter};
     use reth_rpc_convert::RpcConverter;
@@ -110,6 +112,7 @@ mod tests {
     };
     use reth_rpc_eth_types::{EthFilterConfig, builder::config::PendingBlockKind};
     use reth_storage_api::EmptyBodyStorage;
+    use reth_storage_overlay::OverlayManager;
     use reth_tasks::Runtime;
     use reth_transaction_pool::noop::NoopTransactionPool;
     use reth_trie_common::SortedTrieData;
@@ -245,14 +248,26 @@ mod tests {
         topic_two: B256,
     ) -> (
         TestProvider,
+        CanonicalInMemoryStateWriter<BasePrimitives>,
         Arc<BaseChainSpec>,
         ExecutedBlock<BasePrimitives>,
         ExecutedBlock<BasePrimitives>,
     ) {
         let chain_spec = Arc::new(BaseChainSpec::mainnet());
-        let factory = create_test_provider_factory_with_node_types::<TestBaseNodeTypes>(
+        let (state, writer) = InMemoryState::new();
+        let path = reth_db::test_utils::tempdir_path();
+        let files = path.join("static_files");
+        std::fs::create_dir_all(&files).unwrap();
+        let factory = ProviderFactory::<NodeTypesWithDBAdapter<TestBaseNodeTypes, _>>::new(
+            reth_db::test_utils::create_test_rw_db_with_datadir(&path),
             Arc::clone(&chain_spec),
-        );
+            StaticFileProviderBuilder::read_write(files).build().unwrap(),
+            RocksDBBuilder::new(path.join("rocksdb")).with_default_tables().build().unwrap(),
+            OverlayManager::new(state),
+            Runtime::test(),
+        )
+        .unwrap();
+        let state_writer = writer;
         let genesis = chain_spec.sealed_genesis_header();
         let genesis_block = RecoveredBlock::new_sealed(
             SealedBlock::from_sealed_parts(genesis.clone(), BlockBody::default()),
@@ -265,17 +280,16 @@ mod tests {
         let block_two =
             make_executed_block(2, block_one.recovered_block().hash(), emitter, topic_two);
 
-        let provider = BlockchainProvider::with_latest(
+        let mut in_memory =
+            CanonicalInMemoryStateWriter::new(factory.chain_info_headers().unwrap(), state_writer);
+        let provider = BlockchainProvider::with_canonical_in_memory_state(
             factory,
-            block_one.recovered_block().clone_sealed_header(),
-        )
-        .expect("provider should initialize");
-        let in_memory = provider.canonical_in_memory_state();
+            in_memory.canonical_in_memory_state().clone(),
+        );
         in_memory.update_chain(NewCanonicalChain::Commit { new: vec![block_one.clone()] });
-        in_memory.set_canonical_head(block_one.recovered_block().clone_sealed_header());
         in_memory.set_pending_block(block_two.clone());
 
-        (provider, chain_spec, block_one, block_two)
+        (provider, in_memory, chain_spec, block_one, block_two)
     }
 
     #[tokio::test]
@@ -284,7 +298,7 @@ mod tests {
         let topic_one = B256::with_last_byte(1);
         let topic_two = B256::with_last_byte(2);
 
-        let (provider, chain_spec, _, block_two) =
+        let (provider, mut in_memory, chain_spec, _, block_two) =
             setup_provider_with_canonical_and_pending(emitter, topic_one, topic_two);
         let (api, filter) =
             build_api_and_filter(provider.clone(), chain_spec, PendingBlockKind::Full);
@@ -307,9 +321,7 @@ mod tests {
         assert_eq!(logs, expected_pending_logs);
 
         // Once block 2 is promoted and no pending block is held, pending falls back to latest.
-        let in_memory = provider.canonical_in_memory_state();
         in_memory.update_chain(NewCanonicalChain::Commit { new: vec![block_two.clone()] });
-        in_memory.set_canonical_head(block_two.recovered_block().clone_sealed_header());
 
         let fallback = api.local_pending_block().await.unwrap().unwrap();
         assert_eq!(fallback.block.hash(), block_two_hash);
@@ -321,7 +333,7 @@ mod tests {
         let topic_one = B256::with_last_byte(1);
         let topic_two = B256::with_last_byte(2);
 
-        let (provider, chain_spec, block_one, _block_two) =
+        let (provider, _writer, chain_spec, block_one, _block_two) =
             setup_provider_with_canonical_and_pending(emitter, topic_one, topic_two);
         let (api, filter) = build_api_and_filter(provider, chain_spec, PendingBlockKind::None);
 

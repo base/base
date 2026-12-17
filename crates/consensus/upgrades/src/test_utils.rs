@@ -1,18 +1,11 @@
 //! Test utilities for the `base-consensus-upgrades` crate.
 
-use alloy_eips::Encodable2718;
-use alloy_primitives::{Address, B256, keccak256};
-use base_common_consensus::{OpTxType, TxDeposit};
-use base_common_evm::{BaseSpecId, BaseUpgrade, DefaultBase, DepositTransactionParts};
-use revm::{
-    Context, ExecuteCommitEvm, MainBuilder,
-    context::{
-        CfgEnv,
-        result::{ExecutionResult, Output},
-    },
-    database::{CacheDB, EmptyDB},
-    interpreter::Host,
-};
+use alloy_consensus::transaction::Recovered;
+use alloy_primitives::{Address, B256};
+use base_common_consensus::TxDeposit;
+use base_common_evm2::{BaseEvmTypes, BaseSpecId, BaseTxEnvelope};
+use base_common_genesis::BaseUpgrade;
+use evm2::{Evm, env::BlockEnv, evm::InMemoryDB};
 
 /// Runs an upgrade deposit transaction that deploys a contract in an in-memory EVM, and checks that
 /// the contract deploys to the expected address and with the expected codehash.
@@ -21,41 +14,24 @@ pub fn check_deployment_code(
     expected_address: Address,
     expected_code_hash: B256,
 ) {
-    let ctx = Context::base()
-        .with_cfg(CfgEnv::new_with_spec(BaseSpecId::new(BaseUpgrade::Jovian)))
-        .modify_tx_chained(|tx| {
-            // Deposit + Base metadata.
-            tx.deposit = DepositTransactionParts {
-                source_hash: deployment_tx.source_hash,
-                mint: Some(deployment_tx.mint),
-                is_system_transaction: deployment_tx.is_system_transaction,
-            };
-            tx.enveloped_tx = Some(deployment_tx.encoded_2718().into());
-
-            // Base meta
-            tx.base.tx_type = OpTxType::Deposit as u8;
-            tx.base.caller = deployment_tx.from;
-            tx.base.kind = deployment_tx.to;
-            tx.base.value = deployment_tx.value;
-            tx.base.gas_limit = deployment_tx.gas_limit;
-            tx.base.data = deployment_tx.input;
-        })
-        .with_db(CacheDB::<EmptyDB>::default());
-    let mut evm = ctx.build_mainnet();
-
-    let res = evm.replay_commit().expect("Failed to run deployment transaction");
-
-    let address = match res {
-        ExecutionResult::Success { output: Output::Create(_, Some(address)), .. } => {
-            assert_eq!(address, expected_address, "Contract deployed to an unexpected address");
-            address
-        }
-        ExecutionResult::Success { output: Output::Create(_, None), .. } => {
-            panic!("Contract deployed to the zero address");
-        }
-        res => panic!("Failed to deploy contract: {res:?}"),
-    };
-
-    let code = evm.load_account_code(address).expect("Account does not exist");
-    assert_eq!(keccak256(code.as_ref()), expected_code_hash);
+    let spec = BaseSpecId::new(BaseUpgrade::Jovian);
+    let mut evm = Evm::new(
+        spec,
+        BlockEnv::<BaseEvmTypes>::default(),
+        BaseEvmTypes::tx_registry(spec),
+        InMemoryDB::default(),
+        BaseEvmTypes::precompiles(spec),
+    );
+    let sender = deployment_tx.from;
+    let result = evm
+        .transact(&Recovered::new_unchecked(BaseTxEnvelope::Deposit(deployment_tx), sender))
+        .unwrap()
+        .commit();
+    assert_eq!(result.created_address, Some(expected_address));
+    let account = evm
+        .state_mut()
+        .account_info_untracked(&expected_address)
+        .unwrap()
+        .expect("Account does not exist");
+    assert_eq!(account.code_hash, expected_code_hash);
 }

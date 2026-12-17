@@ -9,11 +9,11 @@ use base_execution_trie::{
     BaseProofsBatchSession, BaseProofsBatchStateProviderRef, BaseProofsBatchStore, BaseProofsStore,
     BlockStateDiff, MdbxProofsStorage,
 };
-use reth_provider::{HashedPostStateProvider, noop::NoopProvider};
-use reth_revm::{
-    db::{AccountStatus, BundleAccount, BundleState},
-    state::AccountInfo,
+use evm2::{
+    block::bundle_state::{AccountStatus, BundleAccount, BundleState},
+    evm::AccountInfo,
 };
+use reth_provider::{HashedPostStateProvider, noop::NoopProvider};
 use reth_trie::{
     BranchNodeCompact, HashedPostState, HashedStorage, Nibbles,
     hashed_cursor::HashedCursor,

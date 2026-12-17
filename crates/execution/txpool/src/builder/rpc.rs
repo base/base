@@ -10,12 +10,13 @@ use base_bundles::MeterBundleResponse;
 use base_observability_events::{
     TransactionEventProducer, TransactionEventType, transaction_event,
 };
-use jsonrpsee::{
+use moka::sync::Cache;
+use reth_jsonrpsee as jsonrpsee;
+use reth_jsonrpsee::{
     core::RpcResult,
     proc_macros::rpc,
     types::{ErrorCode, ErrorObjectOwned},
 };
-use moka::sync::Cache;
 use reth_transaction_pool::{
     AddedTransactionOutcome, PoolResult, PoolTransaction, PriceBumpConfig, TransactionOrigin,
     TransactionPool,
@@ -182,7 +183,6 @@ impl<P, E> BuilderApiImpl<P, E> {
     }
 }
 
-#[async_trait::async_trait]
 impl<P, E> BuilderApiServer<E> for BuilderApiImpl<P, E>
 where
     P: TransactionPool<Transaction = BasePooledTransaction> + Send + Sync + 'static,
@@ -511,8 +511,8 @@ const ALREADY_IMPORTED: &str = "already imported";
 /// The insert RPC reports every pool rejection with the same code, so this matches the end of the
 /// message. Tests pin [`ALREADY_IMPORTED`] to the pool error's `Display` and run a real rejection
 /// through this check, so a change on either side fails them.
-pub fn is_already_imported_rejection(error: &ErrorObjectOwned) -> bool {
-    error.message().ends_with(ALREADY_IMPORTED)
+pub fn is_already_imported_rejection(message: &str) -> bool {
+    message.ends_with(ALREADY_IMPORTED)
 }
 
 impl<P, E> BuilderApiImpl<P, E> {
@@ -1118,8 +1118,8 @@ mod tests {
         };
 
         let duplicate = reject(PoolErrorKind::AlreadyImported).unwrap_err();
-        assert!(is_already_imported_rejection(&duplicate), "{duplicate:?}");
+        assert!(is_already_imported_rejection(duplicate.message()), "{duplicate:?}");
         let underpriced = reject(PoolErrorKind::ReplacementUnderpriced).unwrap_err();
-        assert!(!is_already_imported_rejection(&underpriced), "{underpriced:?}");
+        assert!(!is_already_imported_rejection(underpriced.message()), "{underpriced:?}");
     }
 }

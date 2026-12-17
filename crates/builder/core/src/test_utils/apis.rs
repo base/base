@@ -12,7 +12,7 @@ use jsonrpsee::{
 };
 use reth_node_api::{EngineTypes, PayloadTypes};
 use reth_payload_builder::PayloadId;
-use reth_rpc_layer::{AuthClientLayer, JwtSecret};
+use reth_rpc_layer::{JwtSecret, secret_to_bearer_header};
 use serde_json::Value;
 use tracing::{debug, info};
 
@@ -48,10 +48,10 @@ impl Protocol for Http {
             unreachable!();
         };
 
-        let secret_layer = AuthClientLayer::new(jwt);
-        let middleware = tower::ServiceBuilder::default().layer(secret_layer);
+        let mut headers = jsonrpsee::http_client::HeaderMap::new();
+        headers.insert("authorization", secret_to_bearer_header(&jwt));
         jsonrpsee::http_client::HttpClientBuilder::default()
-            .set_http_middleware(middleware)
+            .set_headers(headers)
             .build(url)
             .expect("Failed to create http client")
     }
@@ -68,10 +68,7 @@ impl Protocol for Ipc {
         let Address::Ipc(path) = address else {
             unreachable!();
         };
-        reth_ipc::client::IpcClientBuilder::default()
-            .build(&path)
-            .await
-            .expect("Failed to create ipc client")
+        base_execution_rpc::IpcClient::connect(&path).await.expect("Failed to create ipc client")
     }
 }
 

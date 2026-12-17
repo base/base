@@ -8,9 +8,9 @@ use alloy_eips::{
     eip7910::{EthConfig, EthForkConfig, SystemContract},
 };
 use base_common_chains::{BaseFeature, Upgrades};
-use jsonrpsee::{core::RpcResult, proc_macros::rpc};
 use reth_chainspec::{ChainSpecProvider, EthereumHardforks, Hardforks};
 use reth_evm::ConfigureEvm;
+use reth_jsonrpsee::{core::RpcResult, proc_macros::rpc};
 use reth_node_api::NodePrimitives;
 use reth_primitives_traits::header::HeaderMut;
 use reth_rpc_eth_api::helpers::config::{EthConfigApiServer, EthConfigHandler};
@@ -62,18 +62,11 @@ fn for_each_fork(config: &mut EthConfig, mut f: impl FnMut(&mut EthForkConfig)) 
     }
 }
 
-/// RPC endpoint support for Base's `eth_config` response.
-///
-/// Base does not currently support native blob transactions, so its `blobSchedule` should be
-/// reported as zeroed rather than inheriting synthetic Cancun/Prague/Osaka defaults from the
-/// upstream Ethereum handler.
-#[cfg_attr(not(feature = "client"), rpc(server, namespace = "eth"))]
-#[cfg_attr(feature = "client", rpc(server, client, namespace = "eth"))]
-pub trait BaseEthConfigApi {
-    /// Returns an object with data about recent and upcoming fork configurations.
-    #[method(name = "config")]
-    fn config(&self) -> RpcResult<EthConfig>;
-}
+#[cfg(feature = "client")]
+pub use base_execution_rpc_client::BaseEthConfigApiClient;
+
+include!("../../rpc-client/src/config_api.rs");
+define_config_api!(rpc(server, namespace = "eth"));
 
 /// Base-specific handler for the `eth_config` RPC endpoint.
 #[derive(Debug, Clone)]

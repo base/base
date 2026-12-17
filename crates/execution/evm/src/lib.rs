@@ -17,7 +17,13 @@ mod config;
 pub use config::{BaseEvmConfig, BaseExecutorProvider, BaseNextBlockEnvAttributes};
 
 mod env;
-pub use env::BaseEvmEnvBuilder;
+pub use env::{BaseEvmEnv, BaseEvmEnvBuilder};
+
+mod executor;
+pub use executor::*;
+
+mod factory;
+pub use factory::*;
 
 mod error;
 pub use error::{BaseBlockExecutionError, L1BlockInfoError};

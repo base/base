@@ -9,12 +9,12 @@ use alloy_primitives::{
     Address, B256, TxHash,
     map::{HashMap, hash_map::Entry},
 };
+use evm2::{TxStateChanges, block::bundle_state::TransitionState};
 use reth_transaction_pool::{
     BestTransactions, BestTransactionsAttributes, EthPoolTransaction, PoolTransaction,
     TransactionOrdering, TransactionPool, ValidPoolTransaction, error::InvalidPoolTransactionError,
     noop::NoopTransactionPool,
 };
-use revm::{database::TransitionState, state::EvmState};
 
 use crate::{
     BasePooledTx, BestTransactionPriority, DormancyBuild, UnifiedTipOrdering,
@@ -77,7 +77,7 @@ where
     /// Offers the dormant transactions a committed transaction's `state` may satisfy, each
     /// followed by the rest of its lane, and returns whether it offered any. The default keeps no
     /// dormancy index and wakes nothing.
-    fn wake_by_state(&mut self, _state: &EvmState) -> bool {
+    fn wake_by_state(&mut self, _state: &TxStateChanges<'_>) -> bool {
         false
     }
 }
@@ -86,7 +86,7 @@ where
 pub type WokenLane<T> = (Arc<ValidPoolTransaction<T>>, Vec<Arc<ValidPoolTransaction<T>>>);
 
 /// Wakes the dormant transactions a commit that wrote the given state may satisfy.
-pub type DormancyWake<T> = Box<dyn Fn(&EvmState) -> Vec<WokenLane<T>> + Send + Sync>;
+pub type DormancyWake<T> = Box<dyn Fn(&TxStateChanges<'_>) -> Vec<WokenLane<T>> + Send + Sync>;
 
 /// A transaction pool that can create lane-aware parkable best iterators.
 pub trait ParkableTransactionPool: TransactionPool
@@ -458,7 +458,7 @@ where
         }
     }
 
-    fn wake_by_state(&mut self, state: &EvmState) -> bool {
+    fn wake_by_state(&mut self, state: &TxStateChanges<'_>) -> bool {
         let Some(wake) = &self.wake else { return false };
         let woken = wake(state);
         let any = !woken.is_empty();

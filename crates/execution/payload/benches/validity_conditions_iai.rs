@@ -9,7 +9,7 @@
 //!   [`ValidityPredicateEvaluation::evaluate`]. That runs once per validity candidate in every
 //!   200 ms block after the Denim network upgrade, and again whenever a parked candidate is
 //!   rescanned, so it is on the per-candidate hot path (about 10^9 candidates a day; see
-//!   `docs/guides/HOT_PATH_PERFORMANCE_REVIEW.md`). The state is a fresh revm `State` over an
+//!   `docs/guides/HOT_PATH_PERFORMANCE_REVIEW.md`). The state is a fresh EVM2 `CacheDB` over an
 //!   in-memory database, so first reads load into the per-build cache as in a real build.
 //!   - `pass`: every candidate's predicates hold.
 //!   - `mixed`: one in eight candidates has passed its block expiry and two in eight fail their
@@ -42,9 +42,11 @@ use base_execution_payload_builder::{
 use base_execution_txpool::{
     PredicateContext, TransactionValidity, ValidityConditions, ValidityOperator, ValidityPredicate,
 };
+use evm2::{
+    AccountInfo,
+    evm::{CacheDB as State, InMemoryDB},
+};
 use iai_callgrind::{library_benchmark, library_benchmark_group, main};
-use reth_revm::db::State;
-use revm::{database::InMemoryDB, state::AccountInfo};
 
 /// Candidates per run, the size of the criterion bench's pool-scale set.
 const CANDIDATES: usize = 10_000;
@@ -131,13 +133,16 @@ impl Workload {
     fn database(self) -> InMemoryDB {
         let mut db = InMemoryDB::default();
         let info = AccountInfo { balance: U256::from(BALANCE), nonce: NONCE, ..Default::default() };
-        db.insert_account_info(WATCHED_CONTRACT, info.clone());
+        db.insert_account_info(&WATCHED_CONTRACT, info.clone());
         for index in 0..CANDIDATES {
             for position in 0..MAX_STATE_PREDICATES {
                 let location = index * MAX_STATE_PREDICATES + position;
-                db.insert_account_info(account(location), info.clone());
-                db.insert_account_storage(WATCHED_CONTRACT, slot(location), slot_value(location))
-                    .expect("in-memory insert");
+                db.insert_account_info(&account(location), info.clone());
+                db.insert_account_storage(
+                    &WATCHED_CONTRACT,
+                    &slot(location),
+                    &slot_value(location),
+                );
             }
         }
         db
@@ -189,7 +194,7 @@ type EvaluateInput = (Workload, Vec<ValidityConditions>, State<InMemoryDB>, Pred
 fn setup_evaluate(workload: Workload) -> EvaluateInput {
     let conditions =
         (0..CANDIDATES).map(|index| ValidityConditions::new(workload.batch(index))).collect();
-    let db = State::builder().with_database(workload.database()).with_bundle_update().build();
+    let db = State::new(workload.database());
     (workload, conditions, db, PredicateLoadTracker::default())
 }
 

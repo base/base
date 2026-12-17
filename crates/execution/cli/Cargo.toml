@@ -21,6 +21,7 @@ reth-network.workspace = true
 reth-tracing.workspace = true
 reth-provider.workspace = true
 reth-cli-util.workspace = true
+reth-node-api.workspace = true
 reth-node-core.workspace = true
 reth-chainspec.workspace = true
 reth-cli-runner.workspace = true
@@ -73,7 +74,7 @@ serde_json.workspace = true
 alloy-eips.workspace = true
 tokio-stream.workspace = true
 alloy-consensus.workspace = true
-jsonrpsee = { workspace = true, features = ["server"] }
+reth-jsonrpsee = { workspace = true, features = ["macros", "server"] }
 clap = { workspace = true, features = ["derive", "env"] }
 tokio = { workspace = true, features = ["macros", "time", "sync"] }
 reqwest = { workspace = true, default-features = true, features = ["json", "stream"] }
@@ -90,9 +91,6 @@ alloy-primitives.workspace = true
 base-common-genesis.workspace = true
 axum = { workspace = true, features = ["tokio", "http1"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
-
-[build-dependencies]
-base-execution-chainspec = { workspace = true, features = ["std"] }
 
 [[bench]]
 name = "proofs_download"

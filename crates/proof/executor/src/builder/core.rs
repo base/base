@@ -8,23 +8,16 @@ use alloc::{string::ToString, vec::Vec};
 use core::fmt::Debug;
 
 use alloy_consensus::{Header, Sealed, crypto::RecoveryError};
-use alloy_evm::{
-    EvmFactory, FromRecoveredTx, FromTxWithEncoded,
-    block::{BlockExecutionResult, BlockExecutor, BlockExecutorFactory},
-};
-use base_common_consensus::{BaseReceiptEnvelope, BaseTxEnvelope};
-use base_common_evm::{
-    AlloyReceiptBuilder, BaseBlockExecutionCtx, BaseBlockExecutorFactory, BaseSpecId, BaseTxEnv,
+use base_common_evm2::{
+    BaseBlockExecutionCtx, BaseBlockExecutor, BaseEvmTypes, BaseSpecId, BaseTxEnvelope,
+    BlockExecutionResult, L1BlockInfo,
 };
 use base_common_genesis::RollupConfig;
 use base_common_rpc_types_engine::BasePayloadAttributes;
 use base_proof_mpt::TrieHinter;
-use revm::{
-    context::BlockEnv,
-    database::{State, states::bundle_state::BundleRetention},
-};
+use evm2::{ExecutionConfig, Version, evm::Db, registry::HandlerError};
 
-use crate::{ExecutorError, ExecutorResult, TrieDB, TrieDBError, TrieDBProvider};
+use crate::{EvmFactory, ExecutorError, ExecutorResult, TrieDB, TrieDBError, TrieDBProvider};
 
 /// Stateless Base L2 block builder that derives state from trie proofs during execution.
 ///
@@ -49,16 +42,14 @@ where
     /// The trie database providing stateless access to L2 state via Merkle proofs.
     pub(crate) trie_db: TrieDB<P, H>,
     /// The block executor factory for creating Base execution environments.
-    pub(crate) factory: BaseBlockExecutorFactory<AlloyReceiptBuilder, RollupConfig, Evm>,
+    pub(crate) factory: Evm,
 }
 
 impl<'a, P, H, Evm> StatelessL2Builder<'a, P, H, Evm>
 where
     P: TrieDBProvider + Debug,
     H: TrieHinter + Debug,
-    Evm: EvmFactory<Spec = BaseSpecId, BlockEnv = BlockEnv> + 'static,
-    <Evm as EvmFactory>::Tx:
-        FromTxWithEncoded<BaseTxEnvelope> + FromRecoveredTx<BaseTxEnvelope> + BaseTxEnv,
+    Evm: EvmFactory,
 {
     /// Creates a new stateless L2 block builder instance.
     ///
@@ -79,12 +70,7 @@ where
         parent_header: Sealed<Header>,
     ) -> Self {
         let trie_db = TrieDB::new(parent_header, provider, hinter);
-        let factory = BaseBlockExecutorFactory::new(
-            AlloyReceiptBuilder::default(),
-            config.clone(),
-            evm_factory,
-        );
-        Self { config, trie_db, factory }
+        Self { config, trie_db, factory: evm_factory }
     }
 
     /// Builds and executes a new L2 block using the provided payload attributes.
@@ -109,14 +95,14 @@ where
             self.trie_db.parent_block_header(),
             attrs.payload_attributes.timestamp,
         )?;
-        let evm_env = self.evm_env(
-            BaseSpecId::from_timestamp(self.config, attrs.payload_attributes.timestamp),
+        let spec = BaseSpecId::from_timestamp(self.config, attrs.payload_attributes.timestamp);
+        let block_env = self.prepare_block_env(
+            spec,
             self.trie_db.parent_block_header(),
             &attrs,
             &base_fee_params,
             min_base_fee,
         )?;
-        let block_env = evm_env.block_env().clone();
         let parent_hash = self.trie_db.parent_block_header().seal();
 
         // Attempt to send a payload witness hint to the host. This hint instructs the host to
@@ -132,40 +118,58 @@ where
             target: "block_builder",
             block_number = %block_env.number,
             block_timestamp = %block_env.timestamp,
-            block_gas_limit = block_env.gas_limit,
+            block_gas_limit = %block_env.gas_limit,
             transactions = attrs.transactions.as_ref().map_or(0, |txs| txs.len()),
             "Beginning block building."
         );
 
         // Step 2. Create the executor, using the trie database.
-        let mut state =
-            State::builder().with_database(&mut self.trie_db).with_bundle_update().build();
-        let evm = self.factory.evm_factory().create_evm(&mut state, evm_env);
+        let mut version = Version::new(spec.into());
+        version.chain_id = self.config.l2_chain_id.id();
+        let evm = evm2::Evm::new_with_execution_config(
+            ExecutionConfig::for_spec_and_version(spec, version),
+            spec,
+            block_env,
+            BaseEvmTypes::tx_registry(spec),
+            Db::new(&mut self.trie_db),
+            self.factory.precompiles(spec),
+        );
         let ctx = BaseBlockExecutionCtx {
             parent_hash,
             parent_beacon_block_root: attrs.payload_attributes.parent_beacon_block_root,
             // This field is unused for individual block building jobs.
             extra_data: Default::default(),
         };
-        let executor = self.factory.create_executor(evm, ctx);
+        let mut executor = BaseBlockExecutor::new(evm, ctx);
 
         // Step 3. Execute the block containing the transactions within the payload attributes.
         let transactions = attrs
             .recovered_transactions_with_encoded()
             .collect::<Result<Vec<_>, RecoveryError>>()
             .map_err(ExecutorError::Recovery)?;
-        let ex_result = executor.execute_block(transactions.iter())?;
+        executor.apply_pre_execution()?;
+        executor.apply_transition_hooks(&self.config.upgrades)?;
+        let mut fees_loaded = false;
+        for encoded in transactions {
+            let (bytes, tx) = encoded.split();
+            let tx = tx.map(|tx| BaseTxEnvelope::from_encoded(&tx, bytes));
+            if !tx.is_deposit() && !fees_loaded {
+                L1BlockInfo::refresh(executor.evm_mut()).map_err(HandlerError::from)?;
+                fees_loaded = true;
+            }
+            executor.execute_transaction(&tx)?;
+        }
+        let (_, ex_result, changes) = executor.finish();
 
         info!(
             target: "block_builder",
             gas_used = ex_result.gas_used,
-            gas_limit = block_env.gas_limit,
+            gas_limit = %block_env.gas_limit,
             "Finished block building. Beginning sealing job."
         );
 
         // Step 4. Merge state transitions and seal the block.
-        state.merge_transitions(BundleRetention::Reverts);
-        let bundle = state.take_bundle();
+        let bundle = self.trie_db.bundle(&changes)?;
         let header = self.seal_block(&attrs, parent_hash, &block_env, &ex_result, bundle)?;
 
         info!(
@@ -191,13 +195,11 @@ pub struct BlockBuildingOutcome {
     /// The block header.
     pub header: Sealed<Header>,
     /// The block execution result.
-    pub execution_result: BlockExecutionResult<BaseReceiptEnvelope>,
+    pub execution_result: BlockExecutionResult,
 }
 
-impl From<(Sealed<Header>, BlockExecutionResult<BaseReceiptEnvelope>)> for BlockBuildingOutcome {
-    fn from(
-        (header, execution_result): (Sealed<Header>, BlockExecutionResult<BaseReceiptEnvelope>),
-    ) -> Self {
+impl From<(Sealed<Header>, BlockExecutionResult)> for BlockBuildingOutcome {
+    fn from((header, execution_result): (Sealed<Header>, BlockExecutionResult)) -> Self {
         Self { header, execution_result }
     }
 }

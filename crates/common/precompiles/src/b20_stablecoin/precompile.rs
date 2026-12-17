@@ -1,16 +1,16 @@
 //! Precompile entry point for the stablecoin B-20 variant.
 
-#[cfg(feature = "revm")]
-use alloy_evm::precompiles::DynPrecompile;
 use alloy_primitives::{Address, Bytes};
 use base_common_genesis::BaseUpgrade;
 use base_precompile_storage::{BasePrecompileError, PrecompileResult, StorageCtx};
 
+#[cfg(feature = "evm2")]
+use crate::DynPrecompile;
 use crate::{
     B20StablecoinStorage, B20StablecoinToken, PolicyRegistryStorage, PolicyVersions,
     PrecompileCallObserver,
 };
-#[cfg(feature = "revm")]
+#[cfg(feature = "evm2")]
 use crate::{UpgradeGatedStorageFeatures, macros::base_precompile};
 
 /// Entry point for the stablecoin B-20 variant.
@@ -41,14 +41,14 @@ impl B20StablecoinPrecompile {
         .dispatch_with_observer(ctx, calldata, upgrade, observer)
     }
 
-    /// Returns a revm [`DynPrecompile`] that observes and dispatches to [`B20StablecoinToken`]
+    /// Returns a evm2 [`DynPrecompile`] that observes and dispatches to [`B20StablecoinToken`]
     /// logic at `token_address`, gated to the version active at `upgrade`.
-    #[cfg(feature = "revm")]
-    pub fn create_precompile_with_observer<O>(
+    #[cfg(feature = "evm2")]
+    pub fn create_precompile_with_observer<T: evm2::EvmTypes, O>(
         token_address: Address,
         upgrade: BaseUpgrade,
         observer: O,
-    ) -> DynPrecompile
+    ) -> DynPrecompile<T>
     where
         O: PrecompileCallObserver,
     {

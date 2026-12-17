@@ -13,7 +13,7 @@ use reth_chainspec::{ChainSpec, ChainSpecBuilder, EthereumHardfork, MAINNET, MIN
 use reth_db::Database;
 use reth_db_common::init::init_genesis;
 use reth_ethereum_primitives::{Block, BlockBody, Receipt, Transaction, TransactionSigned};
-use reth_evm::{ConfigureEvm, execute::Executor};
+use reth_evm::{ConfigureEvm, database::StateProviderDatabase, execute::Executor};
 use reth_evm_ethereum::EthEvmConfig;
 use reth_node_api::{NodePrimitives, NodeTypesWithDB};
 use reth_primitives_traits::{Block as _, RecoveredBlock, crypto::secp256k1::sign_message};
@@ -24,8 +24,7 @@ use reth_provider::{
     providers::{BlockchainProvider, ProviderNodeTypes},
     test_utils::create_test_provider_factory_with_chain_spec,
 };
-use reth_revm::database::StateProviderDatabase;
-use secp256k1::{Keypair, Secp256k1};
+use secp256k1::Keypair;
 use tempfile::TempDir;
 
 /// Converts a secp256k1 public key to an Ethereum address.
@@ -36,7 +35,7 @@ fn public_key_to_address(pubkey: secp256k1::PublicKey) -> Address {
 
 /// Signs a transaction with the given keypair.
 fn sign_tx_with_key_pair(key_pair: Keypair, tx: Transaction) -> TransactionSigned {
-    let secret = B256::from_slice(&key_pair.secret_bytes());
+    let secret = B256::from_slice(&key_pair.to_secret_bytes());
     let sig = sign_message(secret, tx.signature_hash()).unwrap();
     tx.into_signed(sig).into()
 }
@@ -323,8 +322,7 @@ fn test_execute_and_store_block_updates() {
         Arc::new(RocksdbProofsStorage::new(dir.path()).expect("env")).into();
 
     // Create a keypair for signing transactions
-    let secp = Secp256k1::new();
-    let key_pair = Keypair::new(&secp, &mut rand_08::thread_rng());
+    let key_pair = Keypair::new(&mut secp256k1::rand::rng());
     let sender = public_key_to_address(key_pair.public_key());
 
     // Create chain spec with the sender address funded in genesis
@@ -355,8 +353,7 @@ fn test_execute_and_store_block_updates_missing_parent_block() {
     let storage: BaseProofsStorage<Arc<RocksdbProofsStorage>> =
         Arc::new(RocksdbProofsStorage::new(dir.path()).expect("env")).into();
 
-    let secp = Secp256k1::new();
-    let key_pair = Keypair::new(&secp, &mut rand_08::thread_rng());
+    let key_pair = Keypair::new(&mut secp256k1::rand::rng());
     let sender = public_key_to_address(key_pair.public_key());
 
     let chain_spec = chain_spec_with_address(sender);
@@ -409,8 +406,7 @@ fn test_execute_and_store_block_updates_state_root_mismatch() {
     let storage: BaseProofsStorage<Arc<RocksdbProofsStorage>> =
         Arc::new(RocksdbProofsStorage::new(dir.path()).expect("env")).into();
 
-    let secp = Secp256k1::new();
-    let key_pair = Keypair::new(&secp, &mut rand_08::thread_rng());
+    let key_pair = Keypair::new(&mut secp256k1::rand::rng());
     let sender = public_key_to_address(key_pair.public_key());
 
     let chain_spec = chain_spec_with_address(sender);
@@ -474,8 +470,7 @@ fn test_multiple_blocks_before_and_after_initialization() {
     let storage: BaseProofsStorage<Arc<RocksdbProofsStorage>> =
         Arc::new(RocksdbProofsStorage::new(dir.path()).expect("env")).into();
 
-    let secp = Secp256k1::new();
-    let key_pair = Keypair::new(&secp, &mut rand_08::thread_rng());
+    let key_pair = Keypair::new(&mut secp256k1::rand::rng());
     let sender = public_key_to_address(key_pair.public_key());
 
     let chain_spec = chain_spec_with_address(sender);
@@ -512,8 +507,7 @@ fn test_blocks_with_multiple_transactions() {
     let storage: BaseProofsStorage<Arc<RocksdbProofsStorage>> =
         Arc::new(RocksdbProofsStorage::new(dir.path()).expect("env")).into();
 
-    let secp = Secp256k1::new();
-    let key_pair = Keypair::new(&secp, &mut rand_08::thread_rng());
+    let key_pair = Keypair::new(&mut secp256k1::rand::rng());
     let sender = public_key_to_address(key_pair.public_key());
 
     let chain_spec = chain_spec_with_address(sender);

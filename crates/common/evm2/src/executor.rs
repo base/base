@@ -1,5 +1,7 @@
 //! Base block executor for EVM2.
 
+use alloc::vec::Vec;
+
 use alloy_consensus::{Eip658Value, Receipt, transaction::Recovered};
 use alloy_eips::eip2718::Typed2718;
 use alloy_primitives::{B256, Bytes};
@@ -103,8 +105,10 @@ impl core::fmt::Display for DaFootprintAboveGasLimit {
 impl core::error::Error for DaFootprintAboveGasLimit {}
 
 /// Block-boundary context for pre-execution system calls.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BaseBlockExecutionCtx {
+    /// Header extra data.
+    pub extra_data: Bytes,
     /// The parent block hash, stored by the EIP-2935 block-hashes contract (Prague onwards).
     pub parent_hash: B256,
     /// The parent beacon block root, stored by the EIP-4788 beacon-roots contract (Cancun
@@ -221,6 +225,11 @@ impl<'a> BaseBlockExecutor<'a> {
         Ok(())
     }
 
+    /// Returns the accepted state changes, including irregular transitions and system calls.
+    pub const fn block_state_mut(&mut self) -> &mut BlockStateAccumulator {
+        &mut self.block_state
+    }
+
     /// Returns the EVM.
     pub const fn evm(&self) -> &Evm<'a, BaseEvmTypes> {
         &self.evm
@@ -276,7 +285,9 @@ impl<'a> BaseBlockExecutor<'a> {
 
         // The deposit receipt records the depositor's nonce *before* the deposit executes (and
         // bumps it), read untracked so it does not perturb execution. Matches the reference.
-        let deposit_nonce = if is_deposit {
+        let deposit_nonce = if is_deposit
+            && self.evm.config_spec_id().is_feature_enabled(BaseFeature::DepositNonce)
+        {
             let nonce = self
                 .evm
                 .state_mut()

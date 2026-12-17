@@ -1,19 +1,16 @@
 use alloy_consensus::Header;
-use alloy_evm::EvmEnv;
+use alloy_eips::eip7825::MAX_TX_GAS_LIMIT_OSAKA;
 use alloy_primitives::U256;
 use base_common_chains::{BaseFeature, Upgrades};
-use base_common_evm::BaseSpecId;
-#[cfg(feature = "std")]
+use base_common_evm2::{BaseEvmTypes, BaseSpecId};
 use base_common_rpc_types_engine::ExecutionData;
+use evm2::{Version, env::BlockEnv};
 use reth_chainspec::EthChainSpec;
-use reth_primitives_traits::constants::MAX_TX_GAS_LIMIT_OSAKA;
-use revm::{
-    context::{BlockEnv, CfgEnv},
-    context_interface::block::BlobExcessGasAndPrice,
-    primitives::hardfork::SpecId,
-};
 
 use crate::BaseNextBlockEnvAttributes;
+
+/// Reth environment with Base fork identity and L1 fee data.
+pub type BaseEvmEnv = reth_evm_ethereum::EthEvmEnv<BaseEvmTypes>;
 
 /// Builds Base EVM environments from chain and payload metadata.
 #[derive(Debug, Clone, Copy, Default)]
@@ -21,112 +18,74 @@ use crate::BaseNextBlockEnvAttributes;
 pub struct BaseEvmEnvBuilder;
 
 impl BaseEvmEnvBuilder {
-    /// Builds a [`CfgEnv`] for a Base chain spec at `timestamp`.
+    /// Builds the EVM version for a Base chain spec at `timestamp`.
     pub fn cfg_env(
         spec: BaseSpecId,
         timestamp: u64,
         chain_spec: &(impl Upgrades + EthChainSpec),
-    ) -> CfgEnv<BaseSpecId> {
-        let mut cfg_env = CfgEnv::new()
-            .with_chain_id(chain_spec.chain().id())
-            .with_spec_and_mainnet_gas_params(spec);
-
+    ) -> Version {
+        let mut version = Version::new(spec.into());
+        version.chain_id = chain_spec.chain().id();
         if chain_spec.is_feature_active_at_timestamp(BaseFeature::TransactionGasLimitCap, timestamp)
         {
-            cfg_env.tx_gas_limit_cap = Some(MAX_TX_GAS_LIMIT_OSAKA);
+            version.tx_gas_limit_cap = MAX_TX_GAS_LIMIT_OSAKA;
         }
-
-        cfg_env
+        version
     }
-
-    /// Builds an [`EvmEnv`] for a block header using Base spec resolution.
-    pub fn evm_env(
-        header: &Header,
-        chain_spec: &(impl Upgrades + EthChainSpec),
-    ) -> EvmEnv<BaseSpecId> {
+    /// Builds the environment for a Base header. All Base blocks are post-merge.
+    pub fn evm_env(header: &Header, chain_spec: &(impl Upgrades + EthChainSpec)) -> BaseEvmEnv {
         let spec = BaseSpecId::from_header(chain_spec, header);
-        let cfg_env = Self::cfg_env(spec, header.timestamp, chain_spec);
-        let blob_excess_gas_and_price = Self::blob_excess_gas_and_price(spec);
-        let is_merge = spec.into_eth_spec() >= SpecId::MERGE;
-
-        let block_env = BlockEnv {
+        let version = Self::cfg_env(spec, header.timestamp, chain_spec);
+        let block = BlockEnv::<BaseEvmTypes> {
             number: U256::from(header.number),
             beneficiary: header.beneficiary,
             timestamp: U256::from(header.timestamp),
-            difficulty: if is_merge { U256::ZERO } else { header.difficulty },
-            prevrandao: if is_merge { Some(header.mix_hash) } else { None },
-            gas_limit: header.gas_limit,
-            basefee: header.base_fee_per_gas.unwrap_or_default(),
-            blob_excess_gas_and_price,
-            slot_num: 0,
+            prevrandao: header.mix_hash.into(),
+            gas_limit: U256::from(header.gas_limit),
+            basefee: U256::from(header.base_fee_per_gas.unwrap_or_default()),
+            blob_basefee: U256::from(u8::from(spec.is_feature_enabled(BaseFeature::BlobHeader))),
+            difficulty: U256::ZERO,
+            ..Default::default()
         };
-
-        EvmEnv { cfg_env, block_env }
+        BaseEvmEnv::new_with_version(spec, block, version)
     }
-
-    /// Builds an [`EvmEnv`] for the next block given a parent header.
+    /// Builds the environment for the next block given a parent header.
     pub fn next_evm_env(
         parent: &Header,
         attributes: &BaseNextBlockEnvAttributes,
         base_fee_per_gas: u64,
         chain_spec: &(impl Upgrades + EthChainSpec),
-    ) -> EvmEnv<BaseSpecId> {
-        let spec = BaseSpecId::from_timestamp(chain_spec, attributes.timestamp);
-        let cfg_env = Self::cfg_env(spec, attributes.timestamp, chain_spec);
-        let blob_excess_gas_and_price = Self::blob_excess_gas_and_price(spec);
-        let is_merge = spec.into_eth_spec() >= SpecId::MERGE;
-
-        let block_env = BlockEnv {
-            number: U256::from(parent.number.saturating_add(1)),
-            beneficiary: attributes.suggested_fee_recipient,
-            timestamp: U256::from(attributes.timestamp),
-            difficulty: if is_merge { U256::ZERO } else { parent.difficulty },
-            prevrandao: if is_merge { Some(attributes.prev_randao) } else { None },
-            gas_limit: attributes.gas_limit,
-            basefee: base_fee_per_gas,
-            blob_excess_gas_and_price,
-            slot_num: 0,
-        };
-
-        EvmEnv { cfg_env, block_env }
+    ) -> BaseEvmEnv {
+        Self::evm_env(
+            &Header {
+                number: parent.number.saturating_add(1),
+                beneficiary: attributes.suggested_fee_recipient,
+                timestamp: attributes.timestamp,
+                mix_hash: attributes.prev_randao,
+                gas_limit: attributes.gas_limit,
+                base_fee_per_gas: Some(base_fee_per_gas),
+                ..Default::default()
+            },
+            chain_spec,
+        )
     }
-
-    /// Builds an [`EvmEnv`] for engine payload execution.
-    #[cfg(feature = "std")]
+    /// Builds the environment for engine payload execution.
     pub fn payload_evm_env(
         payload: &ExecutionData,
         chain_spec: &(impl Upgrades + EthChainSpec),
-    ) -> EvmEnv<BaseSpecId> {
-        let timestamp = payload.payload.timestamp();
-        let block_number = payload.payload.block_number();
-        let spec = BaseSpecId::from_timestamp(chain_spec, timestamp);
-        let cfg_env = Self::cfg_env(spec, timestamp, chain_spec);
-        let blob_excess_gas_and_price = Self::blob_excess_gas_and_price(spec);
-        let is_merge = spec.into_eth_spec() >= SpecId::MERGE;
-
-        let block_env = BlockEnv {
-            number: U256::from(block_number),
-            beneficiary: payload.payload.as_v1().fee_recipient,
-            timestamp: U256::from(timestamp),
-            difficulty: if is_merge {
-                U256::ZERO
-            } else {
-                payload.payload.as_v1().prev_randao.into()
+    ) -> BaseEvmEnv {
+        let payload = payload.payload.as_v1();
+        Self::evm_env(
+            &Header {
+                number: payload.block_number,
+                beneficiary: payload.fee_recipient,
+                timestamp: payload.timestamp,
+                mix_hash: payload.prev_randao,
+                gas_limit: payload.gas_limit,
+                base_fee_per_gas: Some(payload.base_fee_per_gas.to()),
+                ..Default::default()
             },
-            prevrandao: is_merge.then(|| payload.payload.as_v1().prev_randao),
-            gas_limit: payload.payload.as_v1().gas_limit,
-            basefee: payload.payload.as_v1().base_fee_per_gas.to(),
-            blob_excess_gas_and_price,
-            slot_num: 0,
-        };
-
-        EvmEnv { cfg_env, block_env }
-    }
-
-    /// Returns the EIP-4844 blob gas values expected for a Base spec.
-    pub fn blob_excess_gas_and_price(spec: BaseSpecId) -> Option<BlobExcessGasAndPrice> {
-        spec.into_eth_spec()
-            .is_enabled_in(SpecId::CANCUN)
-            .then_some(BlobExcessGasAndPrice { excess_blob_gas: 0, blob_gasprice: 1 })
+            chain_spec,
+        )
     }
 }

@@ -2,10 +2,12 @@
 //!
 //! The Canyon and Denim block-boundary hooks apply *irregular* state changes — direct
 //! edits to account code and storage that are not the result of executing a transaction. This
-//! module provides the two pieces they share: [`BaseForkActivations`], the revm-free fork-schedule
+//! module provides the two pieces they share: [`BaseForkActivations`], the minimal fork-schedule
 //! input used to detect activation blocks, and [`IrregularStateChange`], which persists an edit
 //! into the EVM's accepted overlay and records it in the block-state delta in one step (the evm2
 //! analogue of the reference's `DatabaseCommit::commit`).
+
+use alloc::vec::Vec;
 
 use alloy_primitives::{Address, U256};
 use base_common_genesis::{BaseFeature, BaseUpgrade, UpgradeConfig};
@@ -18,11 +20,11 @@ use evm2::{
 
 use crate::BaseEvmTypes;
 
-/// A revm-free view of a Base fork schedule, sufficient for the block-boundary transition hooks to
+/// A minimal view of a Base fork schedule, sufficient for the block-boundary transition hooks to
 /// detect whether an upgrade is active at a given L2 timestamp.
 ///
 /// Implemented for [`UpgradeConfig`] (the genesis activation schedule) so callers can drive the
-/// hooks without pulling in `base-common-chains`/revm. Node integrations that hold a richer
+/// hooks without pulling in a full chain spec. Node integrations that hold a richer
 /// schedule type can implement this trait for it.
 pub trait BaseForkActivations {
     /// Returns whether `upgrade` is active at `timestamp`.

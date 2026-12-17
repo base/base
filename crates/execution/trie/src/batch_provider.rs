@@ -4,17 +4,14 @@
 use std::fmt::Debug;
 
 use alloy_primitives::{
-    keccak256,
+    Address, B256, BlockNumber, Bytes, StorageValue, keccak256,
     map::{B256Map, HashMap},
 };
+use evm2::block::BundleState;
 use reth_primitives_traits::{Account, Bytecode};
 use reth_provider::{
     AccountReader, BlockHashReader, BytecodeReader, HashedPostStateProvider, ProviderError,
     ProviderResult, StateProofProvider, StateProvider, StateRootProvider, StorageRootProvider,
-};
-use reth_revm::{
-    db::BundleState,
-    primitives::{Address, B256, Bytes, StorageValue, alloy_primitives::BlockNumber},
 };
 use reth_trie::{
     StateRoot, StorageRoot, TrieType,
@@ -28,7 +25,7 @@ use reth_trie::{
 use reth_trie_common::{
     AccountProof, DecodedMultiProofV2, ExecutionWitnessMode, HashedPostState,
     HashedPostStateSorted, HashedStorage, KeccakKeyHasher, MultiProof, MultiProofTargets,
-    MultiProofTargetsV2, StorageMultiProof, StorageProof, TrieInput, updates::TrieUpdates,
+    MultiProofTargetsV2, StorageMultiProof, StorageProof, TrieInputSorted, updates::TrieUpdates,
 };
 
 use crate::{
@@ -107,19 +104,6 @@ impl<S: BaseProofsBatchSession> StateRootProvider for BaseProofsBatchStateProvid
         .map_err(ProviderError::from)
     }
 
-    fn state_root_from_nodes(&self, input: TrieInput) -> ProviderResult<B256> {
-        let state_sorted = input.state.into_sorted();
-        let nodes_sorted = input.nodes.into_sorted();
-        let (trie_factory, hashed_factory) = self.factories();
-        StateRoot::new(
-            InMemoryTrieCursorFactory::new(trie_factory, &nodes_sorted),
-            HashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
-        )
-        .with_prefix_sets(input.prefix_sets.freeze())
-        .root()
-        .map_err(ProviderError::from)
-    }
-
     fn state_root_with_updates(
         &self,
         state: HashedPostState,
@@ -138,10 +122,10 @@ impl<S: BaseProofsBatchSession> StateRootProvider for BaseProofsBatchStateProvid
 
     fn state_root_from_nodes_with_updates(
         &self,
-        input: TrieInput,
+        input: TrieInputSorted,
     ) -> ProviderResult<(B256, TrieUpdates)> {
-        let state_sorted = input.state.into_sorted();
-        let nodes_sorted = input.nodes.into_sorted();
+        let state_sorted = input.state;
+        let nodes_sorted = input.nodes;
         let (trie_factory, hashed_factory) = self.factories();
         StateRoot::new(
             InMemoryTrieCursorFactory::new(trie_factory, &nodes_sorted),
@@ -219,59 +203,24 @@ impl<S: BaseProofsBatchSession> StorageRootProvider for BaseProofsBatchStateProv
 }
 
 impl<S: BaseProofsBatchSession> StateProofProvider for BaseProofsBatchStateProviderRef<'_, S> {
-    fn proof(
-        &self,
-        input: TrieInput,
-        address: Address,
-        slots: &[B256],
-    ) -> ProviderResult<AccountProof> {
-        let nodes_sorted = input.nodes.into_sorted();
-        let state_sorted = input.state.into_sorted();
-        let (trie_factory, hashed_factory) = self.factories();
-        proof::Proof::new(
-            InMemoryTrieCursorFactory::new(trie_factory, &nodes_sorted),
-            HashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
-        )
-        .with_prefix_sets_mut(input.prefix_sets)
-        .account_proof(address, slots)
-        .map_err(ProviderError::from)
-    }
-
-    fn multiproof(
-        &self,
-        input: TrieInput,
-        targets: MultiProofTargets,
-    ) -> ProviderResult<MultiProof> {
-        let nodes_sorted = input.nodes.into_sorted();
-        let state_sorted = input.state.into_sorted();
-        let (trie_factory, hashed_factory) = self.factories();
-        proof::Proof::new(
-            InMemoryTrieCursorFactory::new(trie_factory, &nodes_sorted),
-            HashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
-        )
-        .with_prefix_sets_mut(input.prefix_sets)
-        .multiproof(targets)
-        .map_err(ProviderError::from)
+    fn proof(&self, address: Address, slots: &[B256]) -> ProviderResult<AccountProof> {
+        self.overlay_proof(TrieInputSorted::default(), address, slots)
     }
 
     fn witness(
         &self,
-        input: TrieInput,
         target: HashedPostState,
-        _mode: ExecutionWitnessMode,
+        mode: ExecutionWitnessMode,
     ) -> ProviderResult<Vec<Bytes>> {
-        let nodes_sorted = input.nodes.into_sorted();
-        let state_sorted = input.state.into_sorted();
-        let (trie_factory, hashed_factory) = self.factories();
-        let result: B256Map<Bytes> = TrieWitness::new(
-            InMemoryTrieCursorFactory::new(trie_factory, &nodes_sorted),
-            HashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
-        )
-        .with_prefix_sets_mut(input.prefix_sets)
-        .always_include_root_node()
-        .compute(target)
-        .map_err(ProviderError::from)?;
-        Ok(result.into_values().collect())
+        // Reth omits the root for empty canonical witnesses and orders nodes by bytes.
+        if mode.is_canonical() && target.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut values = self.overlay_witness(TrieInputSorted::default(), target, mode)?;
+        if mode.is_canonical() {
+            values.sort_unstable();
+        }
+        Ok(values)
     }
 
     fn multiproof_v2(
@@ -289,6 +238,81 @@ impl<S: BaseProofsBatchSession> StateProofProvider for BaseProofsBatchStateProvi
         )
         .multiproof(targets)
         .map_err(ProviderError::from)
+    }
+}
+
+impl<S: BaseProofsBatchSession> BaseProofsBatchStateProviderRef<'_, S> {
+    /// Calculates a root using cached nodes without collecting updates.
+    pub fn state_root_from_nodes(&self, input: TrieInputSorted) -> ProviderResult<B256> {
+        let state_sorted = input.state;
+        let nodes_sorted = input.nodes;
+        let (trie_factory, hashed_factory) = self.factories();
+        StateRoot::new(
+            InMemoryTrieCursorFactory::new(trie_factory, &nodes_sorted),
+            HashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
+        )
+        .with_prefix_sets(input.prefix_sets.freeze())
+        .root()
+        .map_err(ProviderError::from)
+    }
+
+    /// Computes an account proof on top of sorted overlay state.
+    pub fn overlay_proof(
+        &self,
+        input: TrieInputSorted,
+        address: Address,
+        slots: &[B256],
+    ) -> ProviderResult<AccountProof> {
+        let nodes_sorted = input.nodes;
+        let state_sorted = input.state;
+        let (trie_factory, hashed_factory) = self.factories();
+        proof::Proof::new(
+            InMemoryTrieCursorFactory::new(trie_factory, &nodes_sorted),
+            HashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
+        )
+        .with_prefix_sets_mut(input.prefix_sets)
+        .account_proof(address, slots)
+        .map_err(ProviderError::from)
+    }
+
+    /// Computes a multiproof on top of sorted overlay state.
+    pub fn multiproof(
+        &self,
+        input: TrieInputSorted,
+        targets: MultiProofTargets,
+    ) -> ProviderResult<MultiProof> {
+        let nodes_sorted = input.nodes;
+        let state_sorted = input.state;
+        let (trie_factory, hashed_factory) = self.factories();
+        proof::Proof::new(
+            InMemoryTrieCursorFactory::new(trie_factory, &nodes_sorted),
+            HashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
+        )
+        .with_prefix_sets_mut(input.prefix_sets)
+        .multiproof(targets)
+        .map_err(ProviderError::from)
+    }
+
+    /// Builds an execution witness on top of sorted overlay state.
+    pub fn overlay_witness(
+        &self,
+        input: TrieInputSorted,
+        target: HashedPostState,
+        mode: ExecutionWitnessMode,
+    ) -> ProviderResult<Vec<Bytes>> {
+        let nodes_sorted = input.nodes;
+        let state_sorted = input.state;
+        let (trie_factory, hashed_factory) = self.factories();
+        let result: B256Map<Bytes> = TrieWitness::new(
+            InMemoryTrieCursorFactory::new(trie_factory, &nodes_sorted),
+            HashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
+        )
+        .with_prefix_sets_mut(input.prefix_sets)
+        .with_execution_witness_mode(mode)
+        .always_include_root_node()
+        .compute(target)
+        .map_err(ProviderError::from)?;
+        Ok(result.into_values().collect())
     }
 }
 

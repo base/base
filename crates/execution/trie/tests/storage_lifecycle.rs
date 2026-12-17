@@ -9,16 +9,16 @@ use base_execution_trie::{
     BaseProofsInitialStateStore, BaseProofsStorage, BlockStateDiff, MdbxProofsStorage,
     RocksdbProofsStorage, provider::BaseProofsStateProviderRef,
 };
+use evm2::{
+    block::bundle_state::{AccountStatus, BundleAccount, BundleState, StorageSlot},
+    evm::AccountInfo,
+};
 use reth_primitives_traits::Account;
 use reth_provider::{
     HashedPostStateProvider, StateProvider, StateRootProvider, noop::NoopProvider,
 };
-use reth_revm::{
-    db::{AccountStatus, BundleAccount, BundleState, states::StorageSlot},
-    state::AccountInfo,
-};
 use reth_trie_common::{
-    EMPTY_ROOT_HASH, TrieInput,
+    EMPTY_ROOT_HASH,
     root::{state_root_unhashed, storage_root_unhashed},
 };
 use tempfile::TempDir;
@@ -155,7 +155,7 @@ impl StorageLifecycle {
                 .map_or(U256::ZERO, |(_, value)| *value);
             assert_eq!(provider.storage(Self::ADDRESS, *slot).unwrap().unwrap_or_default(), value);
         }
-        let proof = provider.proof(TrieInput::default(), Self::ADDRESS, &slots).unwrap();
+        let proof = provider.proof(Self::ADDRESS, &slots).unwrap();
         proof
             .verify(root)
             .expect("persisted account and storage proofs must match the reference root");

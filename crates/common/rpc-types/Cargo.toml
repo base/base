@@ -33,9 +33,9 @@ serde_json = { workspace = true, features = ["alloc"] }
 serde = { workspace = true, features = ["derive", "alloc"] }
 
 # reth
-revm = { workspace = true, optional = true }
-alloy-evm = { workspace = true, optional = true }
-base-common-evm = { workspace = true, optional = true }
+evm2 = { workspace = true, optional = true }
+reth-evm = { workspace = true, optional = true }
+base-common-evm2 = { workspace = true, optional = true }
 reth-primitives-traits = { workspace = true, optional = true }
 reth-rpc-convert = { workspace = true, optional = true }
 
@@ -50,6 +50,7 @@ arbitrary = { workspace = true, features = ["derive"], optional = true }
 derive_more = { workspace = true, features = ["as_ref", "deref_mut", "try_from"] }
 
 [dev-dependencies]
+reth-evm-ethereum.workspace = true
 rand.workspace = true
 similar-asserts.workspace = true
 arbitrary = { workspace = true, features = ["derive"] }
@@ -62,16 +63,13 @@ default = [ "std" ]
 std = [
 	"alloy-consensus/std",
 	"alloy-eips/std",
-	"alloy-evm?/std",
 	"alloy-network-primitives/std",
 	"alloy-primitives/std",
 	"alloy-rpc-types-eth/std",
 	"alloy-serde/std",
 	"base-common-consensus/std",
-	"base-common-evm?/std",
 	"derive_more/std",
 	"reth-primitives-traits?/std",
-	"revm?/std",
 	"serde/std",
 	"serde_json/std",
 ]
@@ -84,7 +82,6 @@ arbitrary = [
 	"base-common-consensus/arbitrary",
 	"dep:arbitrary",
 	"reth-primitives-traits?/arbitrary",
-	"revm?/arbitrary",
 	"std",
 ]
 k256 = [ "alloy-rpc-types-eth/k256", "base-common-consensus/k256" ]
@@ -95,18 +92,16 @@ serde = [
 	"alloy-primitives/serde",
 	"alloy-rpc-types-eth/serde",
 	"base-common-consensus/serde",
-	"base-common-evm?/serde",
 	"reth-primitives-traits?/serde",
-	"revm?/serde",
 ]
 network = [ "dep:alloy-network" ]
 reth = [
-	"dep:alloy-evm",
+	"dep:evm2",
+	"dep:reth-evm",
 	"dep:alloy-signer",
-	"dep:base-common-evm",
+	"dep:base-common-evm2",
 	"dep:reth-primitives-traits",
 	"dep:reth-rpc-convert",
-	"dep:revm",
 	"network",
 	"std",
 ]

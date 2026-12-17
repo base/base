@@ -21,7 +21,6 @@ mod fixture;
 
 use std::{hint::black_box, time::Duration};
 
-use base_common_consensus::Predeploys;
 use base_execution_chainspec::BaseChainSpec;
 use base_execution_evm::BaseEvmConfig;
 use base_execution_payload_builder::builder::{BasePayloadBuilderCtx, ExecutionInfo};
@@ -29,8 +28,8 @@ use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use fixture::{
     Candidate, Candidates, TRANSFER_GAS, TX_GAS_LIMIT, candidate, context, funded_provider,
 };
-use reth_evm::execute::BlockBuilder;
-use reth_revm::{database::StateProviderDatabase, db::State, test_utils::StateProviderTest};
+use reth_evm::{database::StateProviderDatabase, execute::BlockBuilder};
+use reth_provider::test_utils::MockEthProvider as StateProviderTest;
 use reth_storage_api::StateProvider;
 
 /// Times one candidate scan over fresh state, returning its duration and the number of
@@ -40,11 +39,7 @@ fn scan(
     provider: &StateProviderTest,
     candidates: &[Candidate],
 ) -> (Duration, u64) {
-    let mut db = State::builder()
-        .with_database(StateProviderDatabase::new(provider.into_evm_state_provider()))
-        .with_bundle_update()
-        .build();
-    db.load_cache_account(Predeploys::L1_BLOCK_INFO).expect("L1 block info must load");
+    let mut db = StateProviderDatabase::new(provider.into_evm_state_provider());
     let mut builder = ctx.block_builder(&mut db).expect("block builder");
     builder.apply_pre_execution_changes().expect("pre-execution changes");
     let mut info: ExecutionInfo = ctx.execute_sequencer_transactions(&mut builder).expect("seq");

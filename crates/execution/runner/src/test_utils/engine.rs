@@ -14,7 +14,7 @@ use base_node_core::BaseEngineTypes;
 use eyre::Result;
 use jsonrpsee::core::client::SubscriptionClientT;
 use reth_node_builder::{EngineTypes, PayloadTypes};
-use reth_rpc_layer::{AuthClientLayer, JwtSecret};
+use reth_rpc_layer::{JwtSecret, secret_to_bearer_header};
 use reth_tracing::tracing::debug;
 use url::Url;
 
@@ -53,12 +53,12 @@ impl EngineProtocol for HttpEngine {
             unreachable!();
         };
 
-        let secret_layer = AuthClientLayer::new(jwt);
-        let middleware = tower::ServiceBuilder::default().layer(secret_layer);
+        let mut headers = jsonrpsee::http_client::HeaderMap::new();
+        headers.insert("authorization", secret_to_bearer_header(&jwt));
 
         jsonrpsee::http_client::HttpClientBuilder::default()
             .request_timeout(Duration::from_secs(10))
-            .set_http_middleware(middleware)
+            .set_headers(headers)
             .build(url)
             .expect("Failed to create http client")
     }
@@ -76,10 +76,7 @@ impl EngineProtocol for IpcEngine {
         let EngineAddress::Ipc(path) = address else {
             unreachable!();
         };
-        reth_ipc::client::IpcClientBuilder::default()
-            .build(&path)
-            .await
-            .expect("Failed to create ipc client")
+        base_execution_rpc::IpcClient::connect(&path).await.expect("Failed to create ipc client")
     }
 }
 

@@ -18,7 +18,7 @@ use std::{collections::HashMap, fmt, fs, path::Path};
 
 use alloy_primitives::{Address, TxHash};
 use base_bundles::{MeterBundleResponse, OpcodeGas};
-use revm::state::EvmState;
+use evm2::TxStateChanges;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -197,7 +197,7 @@ impl ResourceSample {
 
     /// Accounts whose balance, nonce, or code changed from the original info.
     ///
-    /// revm 42 `Account::is_changed()` compares `AccountInfo` only. Storage-only
+    /// Compare transaction-boundary account metadata only. Storage-only
     /// writes do not set it; those are [`Self::STATE_CHANGED_STORAGE_SLOT`],
     /// [`Self::STATE_NEW_STORAGE_SLOT`], and
     /// [`Self::STATE_CLEARED_STORAGE_SLOT`]. Touch without an info change is
@@ -232,7 +232,7 @@ impl ResourceSample {
     /// that `schedule` prices are added, since the others cannot change its usage.
     pub fn from_execution(
         gas_used: u64,
-        state: &EvmState,
+        state: &TxStateChanges<'_>,
         simulated: Option<&Self>,
         schedule: &ResourceMeteringSchedule,
     ) -> Self {
@@ -250,14 +250,14 @@ impl ResourceSample {
         let mut cleared_slots = 0;
         let mut touched_accounts = 0;
         let mut changed_accounts = 0;
-        for account in state.values() {
-            touched_accounts += u64::from(account.is_touched());
-            changed_accounts += u64::from(account.is_changed());
-            for slot in account.storage.values() {
-                let original_is_zero = slot.original_value().is_zero();
-                let present_is_zero = slot.present_value().is_zero();
+        for account in state.account_changes() {
+            touched_accounts += u64::from(account.touched);
+            changed_accounts += u64::from(account.original != account.current);
+            for (_, slot) in account.storage.changed_slots() {
+                let original_is_zero = slot.original.is_zero();
+                let present_is_zero = slot.current.is_zero();
                 new_slots += u64::from(original_is_zero && !present_is_zero);
-                changed_slots += u64::from(slot.is_changed());
+                changed_slots += 1;
                 cleared_slots += u64::from(!original_is_zero && present_is_zero);
             }
         }
@@ -805,7 +805,12 @@ impl ResourceMeteringSchedule {
 #[cfg(test)]
 mod tests {
     use alloy_primitives::{Address, U256};
-    use revm::state::{Account, EvmStorageSlot, TransactionId};
+    use evm2::{
+        AccountInfo, BaseEvmTypes, Evm, PendingState, Precompiles, SpecId,
+        bytecode::Bytecode,
+        ethereum::ethereum_tx_registry,
+        evm::{InMemoryDB, SystemTx},
+    };
 
     use super::*;
 
@@ -1108,31 +1113,47 @@ mod tests {
         assert!(!decision.should_exclude());
     }
 
-    fn state_with_slots(slots: &[(U256, U256, U256)]) -> EvmState {
-        state_with_account(Address::ZERO, Account::default(), slots)
-    }
-
-    fn state_with_account(
-        address: Address,
-        mut account: Account,
-        slots: &[(U256, U256, U256)],
-    ) -> EvmState {
-        for (key, original, present) in slots {
-            account.storage.insert(
-                *key,
-                EvmStorageSlot::new_changed(*original, *present, TransactionId::ZERO),
-            );
+    fn state_with_slots(slots: &[(U256, U256, U256)]) -> PendingState {
+        let mut state = PendingState::default();
+        state.insert_account(
+            Address::ZERO,
+            Some(AccountInfo::default()),
+            Some(AccountInfo::default()),
+        );
+        for &(key, original, present) in slots {
+            state.insert_storage(Address::ZERO, key, original, present);
         }
-        let mut state = EvmState::default();
-        state.insert(address, account);
         state
     }
 
-    fn operation_count(sample: &ResourceSample, name: &str) -> Option<u64> {
-        sample.operations.iter().find(|entry| entry.opcode == name).map(|entry| entry.count)
+    // Synthetic inserts carry no touch flag. Execute a system call to get a touched contract
+    // whose account metadata remains unchanged, then seed the requested storage transitions.
+    fn touched_state(slots: &[(U256, U256, U256)]) -> PendingState {
+        let address = Address::repeat_byte(0x77);
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(
+            &address,
+            AccountInfo::default().with_code(Bytecode::new_legacy(vec![0x00].into())),
+        );
+        let spec = SpecId::CANCUN;
+        let mut evm = Evm::<BaseEvmTypes>::new(
+            spec,
+            Default::default(),
+            ethereum_tx_registry(spec),
+            db,
+            Precompiles::base(spec),
+        );
+        let mut state = evm
+            .system_call(SystemTx::new(address, Default::default()))
+            .unwrap()
+            .detach()
+            .pending_state;
+        for &(key, original, present) in slots {
+            state.insert_storage(address, key, original, present);
+        }
+        state
     }
 
-    /// A compiled schedule that prices every executed post-state operation.
     fn state_effect_schedule() -> ResourceMeteringSchedule {
         let operations = ResourceSample::EXECUTED_STATE_OPERATIONS
             .iter()
@@ -1143,8 +1164,17 @@ mod tests {
             .unwrap()
     }
 
-    fn state_effect_count(state: &EvmState, name: &str) -> u64 {
-        let sample = ResourceSample::from_execution(21_000, state, None, &state_effect_schedule());
+    fn operation_count(sample: &ResourceSample, name: &str) -> Option<u64> {
+        sample.operations.iter().find(|entry| entry.opcode == name).map(|entry| entry.count)
+    }
+
+    fn state_effect_count(state: &PendingState, name: &str) -> u64 {
+        let sample = ResourceSample::from_execution(
+            21_000,
+            &state.changes(),
+            None,
+            &state_effect_schedule(),
+        );
         operation_count(&sample, name).unwrap_or_default()
     }
 
@@ -1163,7 +1193,7 @@ mod tests {
             (U256::from(1), U256::ZERO, U256::from(1)),
             (U256::from(2), U256::ZERO, U256::from(1)),
         ]);
-        let sample = ResourceSample::from_execution(21_000, &state, None, &compiled);
+        let sample = ResourceSample::from_execution(21_000, &state.changes(), None, &compiled);
         assert_eq!(
             compiled.evaluate(sample.gas_used, &sample.operations).unwrap(),
             ResourceMeteringUsage { values: vec![20] }
@@ -1191,48 +1221,36 @@ mod tests {
 
     #[test]
     fn ignores_loaded_but_unwritten_slots_and_accounts() {
-        let mut account = Account::default();
-        account
-            .storage
-            .insert(U256::from(1), EvmStorageSlot::new(U256::from(5), TransactionId::ZERO));
-        let mut state = EvmState::default();
-        state.insert(Address::ZERO, account);
-
+        let state = state_with_slots(&[(U256::ONE, U256::from(5), U256::from(5))]);
         assert_eq!(state_effect_count(&state, ResourceSample::STATE_NEW_STORAGE_SLOT), 0);
         assert_eq!(state_effect_count(&state, ResourceSample::STATE_CHANGED_STORAGE_SLOT), 0);
         assert_eq!(state_effect_count(&state, ResourceSample::STATE_CLEARED_STORAGE_SLOT), 0);
         assert_eq!(state_effect_count(&state, ResourceSample::STATE_TOUCHED_ACCOUNT), 0);
         assert_eq!(state_effect_count(&state, ResourceSample::STATE_CHANGED_ACCOUNT), 0);
-        let sample = ResourceSample::from_execution(21_000, &state, None, &state_effect_schedule());
+        let sample = ResourceSample::from_execution(
+            21_000,
+            &state.changes(),
+            None,
+            &state_effect_schedule(),
+        );
         assert!(sample.operations.is_empty());
     }
 
     #[test]
     fn counts_touched_and_changed_accounts_without_journal_loads() {
-        let mut loaded = Account::default();
-        loaded
-            .storage
-            .insert(U256::from(1), EvmStorageSlot::new(U256::from(5), TransactionId::ZERO));
-
-        let mut touched = Account::default();
-        touched.mark_touch();
-
-        let mut changed = Account::default();
-        changed.info.balance = U256::from(1);
-
-        let mut both = Account::default();
-        both.mark_touch();
-        both.info.nonce = 1;
-
-        let mut state = EvmState::default();
-        state.insert(Address::repeat_byte(0x01), loaded);
-        state.insert(Address::repeat_byte(0x02), touched);
-        state.insert(Address::repeat_byte(0x03), changed);
-        state.insert(Address::repeat_byte(0x04), both);
-
-        assert_eq!(state_effect_count(&state, ResourceSample::STATE_TOUCHED_ACCOUNT), 2);
-        assert_eq!(state_effect_count(&state, ResourceSample::STATE_CHANGED_ACCOUNT), 2);
-        assert_eq!(state.len(), 4);
+        let mut state = touched_state(&[]);
+        state.insert_account(
+            Address::repeat_byte(1),
+            Some(AccountInfo::default()),
+            Some(AccountInfo::default()),
+        );
+        state.insert_account(
+            Address::repeat_byte(2),
+            Some(AccountInfo::default()),
+            Some(AccountInfo::default().with_balance(U256::ONE)),
+        );
+        assert_eq!(state_effect_count(&state, ResourceSample::STATE_TOUCHED_ACCOUNT), 1);
+        assert_eq!(state_effect_count(&state, ResourceSample::STATE_CHANGED_ACCOUNT), 1);
     }
 
     #[test]
@@ -1246,19 +1264,13 @@ mod tests {
                 opcode_gas(ResourceSample::STATE_TOUCHED_ACCOUNT, 7, 0),
             ],
         };
-        let mut account = Account::default();
-        account.mark_touch();
-        let state = state_with_account(
-            Address::ZERO,
-            account,
-            &[
-                (U256::from(1), U256::ZERO, U256::from(1)),
-                (U256::from(2), U256::from(4), U256::ZERO),
-            ],
-        );
+        let state = touched_state(&[
+            (U256::from(1), U256::ZERO, U256::from(1)),
+            (U256::from(2), U256::from(4), U256::ZERO),
+        ]);
         let sample = ResourceSample::from_execution(
             21_000,
-            &state,
+            &state.changes(),
             Some(&simulated),
             &state_effect_schedule(),
         );
@@ -1293,7 +1305,7 @@ mod tests {
             (U256::from(5), U256::ZERO, U256::from(1)),
             (U256::from(6), U256::ZERO, U256::from(1)),
         ]);
-        let sample = ResourceSample::from_execution(21_000, &state, None, &compiled);
+        let sample = ResourceSample::from_execution(21_000, &state.changes(), None, &compiled);
         let decision = compiled.decide_sample(&sample, &[]);
         assert!(matches!(
             decision,
@@ -1538,19 +1550,18 @@ mod tests {
 
     #[test]
     fn mark_touch_and_storage_slot_changes_do_not_count_as_changed_account() {
-        let mut account = Account::default();
-        account.mark_touch();
-        let state = state_with_account(
-            Address::ZERO,
-            account,
-            &[(U256::from(1), U256::ZERO, U256::from(7))],
-        );
+        let state = touched_state(&[(U256::from(1), U256::ZERO, U256::from(7))]);
 
         assert_eq!(state_effect_count(&state, ResourceSample::STATE_TOUCHED_ACCOUNT), 1);
         assert_eq!(state_effect_count(&state, ResourceSample::STATE_CHANGED_STORAGE_SLOT), 1);
         assert_eq!(state_effect_count(&state, ResourceSample::STATE_CHANGED_ACCOUNT), 0);
 
-        let sample = ResourceSample::from_execution(21_000, &state, None, &state_effect_schedule());
+        let sample = ResourceSample::from_execution(
+            21_000,
+            &state.changes(),
+            None,
+            &state_effect_schedule(),
+        );
         assert_eq!(operation_count(&sample, ResourceSample::STATE_TOUCHED_ACCOUNT), Some(1));
         assert_eq!(operation_count(&sample, ResourceSample::STATE_CHANGED_STORAGE_SLOT), Some(1));
         assert!(operation_count(&sample, ResourceSample::STATE_CHANGED_ACCOUNT).is_none());
@@ -1565,16 +1576,10 @@ mod tests {
                 opcode_gas(ResourceSample::STATE_CHANGED_STORAGE_SLOT, 99, 0),
             ],
         };
-        let mut account = Account::default();
-        account.mark_touch();
-        let state = state_with_account(
-            Address::ZERO,
-            account,
-            &[(U256::from(1), U256::from(1), U256::from(2))],
-        );
+        let state = touched_state(&[(U256::from(1), U256::from(1), U256::from(2))]);
         let sample = ResourceSample::from_execution(
             21_000,
-            &state,
+            &state.changes(),
             Some(&simulated),
             &state_effect_schedule(),
         );

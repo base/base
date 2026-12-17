@@ -2,6 +2,7 @@
 
 use alloy_primitives::U256;
 use base_common_consensus::{DEPOSIT_TX_TYPE_ID, TxDeposit};
+use base_common_genesis::BaseFeature;
 use evm2::{
     Evm, EvmFeatures, SpecId, TxResult,
     env::TxEnvExt,
@@ -16,7 +17,7 @@ use evm2::{
     registry::{HandlerError, HandlerResult, TxRegistry, TxRequest, handler},
 };
 
-use crate::{BaseEvmTypes, BaseSpecId, BaseTxEnvelope, BaseTxHandlerHooks};
+use crate::{BaseEvmTypes, BaseSpecId, BaseTxEnvelope, BaseTxHandlerHooks, MeteredGas};
 
 impl BaseEvmTypes {
     /// Builds the Base transaction registry for `spec`.
@@ -60,7 +61,7 @@ impl BaseEvmTypes {
         // Type 3 (EIP-4844 blob transactions) is intentionally not registered:
         // Base rejects blob transactions, so no handler exists for them.
         // Set-code transactions activate with Prague (Isthmus on Base), matching upstream
-        // `ethereum_tx_registry` and the revm reference's `Eip7702NotSupported` rejection.
+        // `ethereum_tx_registry`.
         if SpecId::from(spec).enables(SpecId::PRAGUE) {
             registry.register(
                 4,
@@ -74,8 +75,7 @@ impl BaseEvmTypes {
         registry
     }
 
-    /// Executes a deposit transaction, mirroring the OP-stack deposit rules of the revm
-    /// execution path (`base-common-evm`), for which Base is always Regolith-active.
+    /// Executes a deposit transaction under the OP-stack deposit rules.
     ///
     /// The minted value is credited to the sender before execution and kept regardless of the
     /// outcome. System-transaction deposits are rejected (post-Regolith) and settled as failed
@@ -86,6 +86,7 @@ impl BaseEvmTypes {
     pub fn handle_deposit(
         req: TxRequest<'_, '_, Self, TxDeposit>,
     ) -> HandlerResult<TxResult<Self>> {
+        MeteredGas::clear();
         let host = req.host;
         let tx: &TxDeposit = *req.tx;
 
@@ -93,10 +94,8 @@ impl BaseEvmTypes {
         // deposit's contract-address derivation.
         let nonce = Self::prepare_deposit_sender(host, tx)?;
 
-        // A failed deposit keeps only the mint and nonce bump: revm's `catch_error` discards the
-        // transaction and re-applies just those. So the simulation-only lift to `value` (balance
-        // checks disabled, as in revm) comes after this checkpoint, which every failure rolls
-        // back to.
+        // A failed deposit keeps only the mint and nonce bump. The simulation-only balance
+        // adjustment must therefore follow this checkpoint.
         let start = host.state().checkpoint();
         if !host.feature(EvmFeatures::BALANCE_CHECK) {
             let mut account = host.state_mut().account(&tx.from)?;
@@ -105,8 +104,10 @@ impl BaseEvmTypes {
             }
         }
 
-        // System-transaction deposits are rejected post-Regolith (always active on Base).
-        if tx.is_system_transaction {
+        // System-transaction deposits are rejected post-Regolith.
+        if tx.is_system_transaction
+            && host.config_spec_id().is_feature_enabled(BaseFeature::DepositGasAccounting)
+        {
             return Ok(Self::failed_deposit(host, start, tx));
         }
 
@@ -117,19 +118,16 @@ impl BaseEvmTypes {
         // Meter the deposit like a standard transaction: charge intrinsic gas up front, then
         // run the call/create frame with the remaining gas. A deposit that cannot afford its
         // intrinsic cost is settled as a failed deposit.
-        let (intrinsic, _) =
+        let (intrinsic, floor_gas) =
             intrinsic_and_floor_gas(host.version(), tx.from, tx.to, &tx.input, 0, 0, tx.value);
-        if tx.gas_limit < intrinsic {
+        if tx.gas_limit < intrinsic.max(floor_gas) {
             return Ok(Self::failed_deposit(host, start, tx));
         }
         let (execution_gas_limit, reservoir) =
             initial_gas_and_reservoir(host.version(), tx.gas_limit, intrinsic, 0);
         let mut tx_gas =
             GasTracker::new_with_execution_gas_and_reservoir(execution_gas_limit, reservoir);
-        // Deposits cannot fail fatally per the OP-stack spec (the revm reference catches every
-        // transaction-level error in `catch_error` and returns a failed deposit); only database
-        // and unrecoverable execution (`Fatal`) errors propagate, and any other handler error
-        // settles as a failed deposit.
+        // Only database and fatal errors propagate. Transaction errors settle as failed deposits.
         let frame = match prepare_initial_frame(
             host,
             tx.from,
@@ -173,12 +171,17 @@ impl BaseEvmTypes {
                 caller: tx.from,
                 gas_price: U256::ZERO,
                 gas_limit: tx.gas_limit,
-                floor_gas: 0,
+                floor_gas,
                 initial_state_gas: 0,
                 result,
             },
         ) {
-            Ok(result) => Ok(result),
+            Ok(mut result) => {
+                let metered = result.tx_gas_used();
+                result.ext.metered_gas = Some(metered);
+                MeteredGas::new(metered).set();
+                Ok(result)
+            }
             Err(err @ (HandlerError::Database(_) | HandlerError::Fatal(_))) => Err(err),
             Err(_) => Ok(Self::failed_deposit(host, start, tx)),
         }
@@ -221,6 +224,8 @@ impl BaseEvmTypes {
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec;
+
     use alloy_consensus::transaction::Recovered;
     use alloy_primitives::{Address, Bytes, TxKind, U256};
     use base_common_genesis::BaseUpgrade;
@@ -377,7 +382,7 @@ mod tests {
     #[test]
     fn halted_call_deposit_rolls_back_value_transfer() {
         // Deploy `INVALID` at the target so a call to it halts *after* the value transfer,
-        // exercising that the transfer is unwound (relied on for parity with the revm reference).
+        // exercising that the transfer is unwound.
         let mut db = InMemoryDB::default();
         db.insert_account_info(
             &TARGET,

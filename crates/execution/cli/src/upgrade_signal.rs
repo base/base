@@ -10,10 +10,10 @@ use base_upgrade_signal::{
     UpgradeSignalMetricLayer, UpgradeSignalMetrics, UpgradeSignalMonitor, UpgradeSignalPollOutcome,
     UpgradeSignalRefresher, UpgradeSignalRuntimeApplier, UpgradeSignalSchedule,
 };
-use jsonrpsee::{RpcModule, core::RpcResult, types::ErrorObject};
 use reth_chainspec::{ChainHardforks, ChainSpec, EthChainSpec, ForkFilter, ForkId, Head};
 use reth_discv5::NetworkStackId;
 use reth_ethereum_forks::EnrForkIdEntry;
+use reth_jsonrpsee::{RpcModule, core::RpcResult, types::ErrorObject};
 use reth_network::{NetworkHandle, NetworkPrimitives};
 use reth_network_p2p::sync::NetworkSyncUpdater;
 use reth_provider::{BlockNumReader, HeaderProvider};
@@ -234,7 +234,7 @@ impl ExecutionUpgradeSignal {
         );
         let mut module = RpcModule::new(refresher);
         module
-            .register_async_method("admin_refreshUpgradeSignal", move |_, refresher, _| {
+            .register_async_method("admin_refreshUpgradeSignal", move |_, refresher| {
                 let filter_refresh = Arc::clone(&filter_refresh);
                 async move {
                     let result = Self::refresh_runtime_upgrade_signal(&refresher).await;

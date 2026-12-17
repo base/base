@@ -20,13 +20,112 @@ pub use change_set::*;
 pub use kv::*;
 use reth_db::{
     TableSet, TableType, TableViewer,
-    table::{DupSort, TableInfo},
+    table::{DupSort, Table, TableInfo},
     tables,
 };
 use reth_primitives_traits::Account;
 use reth_trie_common::{BranchNodeCompact, StoredNibbles};
 
-tables! {
+// Reth's tables! assigns a built-in table index. External MDBX tables must leave
+// Table::TABLE at None so the transaction resolves each DBI by its persisted name.
+macro_rules! proof_tables {
+    ($($(#[$attr:meta])* table $name:ident {
+        type Key = $key:ty;
+        type Value = $value:ty;
+        $(type SubKey = $subkey:ty;)?
+    })*) => {
+        $(
+            $(#[$attr])*
+            #[derive(Debug)]
+            pub enum $name {}
+
+            impl Table for $name {
+                const NAME: &'static str = stringify!($name);
+                const DUPSORT: bool = tables!(@bool $($subkey)?);
+                type Key = $key;
+                type Value = $value;
+            }
+
+            $(impl DupSort for $name {
+                type SubKey = $subkey;
+            })?
+        )*
+
+        /// Historical proof tables in schema order.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum Tables {
+            $(#[doc = stringify!($name)] $name,)*
+        }
+
+        impl Tables {
+            /// All historical proof tables.
+            pub const ALL: &'static [Self] = &[$(Self::$name,)*];
+            /// Number of historical proof tables.
+            pub const COUNT: usize = Self::ALL.len();
+
+            /// Persisted MDBX table name.
+            pub const fn name(&self) -> &'static str {
+                match self { $(Self::$name => $name::NAME,)* }
+            }
+
+            /// Whether the table uses duplicate keys.
+            pub const fn is_dupsort(&self) -> bool {
+                match self { $(Self::$name => $name::DUPSORT,)* }
+            }
+
+            /// MDBX table type.
+            pub const fn table_type(&self) -> TableType {
+                if self.is_dupsort() { TableType::DupSort } else { TableType::Table }
+            }
+
+            /// Dispatch a visitor to the corresponding typed table.
+            pub fn view<T: ?Sized + TableViewer<R>, R>(&self, visitor: &T) -> Result<R, T::Error> {
+                match self { $(Self::$name => tables!(@view $name visitor $($subkey)?),)* }
+            }
+        }
+
+        impl fmt::Display for Tables {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(self.name())
+            }
+        }
+
+        impl std::str::FromStr for Tables {
+            type Err = String;
+
+            fn from_str(s: &str) -> Result<Self, Self::Err> {
+                Self::ALL.iter().copied().find(|table| table.name() == s)
+                    .ok_or_else(|| format!("unknown table: {s:?}"))
+            }
+        }
+
+        impl TableInfo for Tables {
+            fn name(&self) -> &'static str { self.name() }
+            fn is_dupsort(&self) -> bool { self.is_dupsort() }
+        }
+
+        /// Dispatches a proof table to its compile-time marker type.
+        #[macro_export]
+        macro_rules! tables_to_generic {
+            ($table:expr, |$generic_name:ident| $e:expr) => {
+                match $table {
+                    $($crate::db::Tables::$name => {
+                        use $crate::db::$name as $generic_name;
+                        $e
+                    },)*
+                }
+            };
+        }
+
+        impl TableSet for Tables {
+            fn tables() -> Box<dyn Iterator<Item = Box<dyn TableInfo>>> {
+                Box::new(Self::ALL.iter().map(|table| Box::new(*table) as Box<dyn TableInfo>))
+            }
+        }
+    };
+}
+
+proof_tables! {
     /// Stores historical branch nodes for the account state trie.
     ///
     /// Each entry maps a compact-encoded trie path (`StoredNibbles`) to its versioned branch node.

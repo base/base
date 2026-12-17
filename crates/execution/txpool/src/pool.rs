@@ -11,6 +11,7 @@ use alloy_primitives::{
     Address, B256, TxHash, U256,
     map::{AddressSet, B256Set},
 };
+use evm2::{TxStateChanges, block::bundle_state::TransitionState};
 use futures::StreamExt;
 use parking_lot::{Mutex, RwLock, RwLockWriteGuard};
 use reth_eth_wire_types::HandleMempoolData;
@@ -28,7 +29,6 @@ use reth_transaction_pool::{
     error::{PoolError, PoolErrorKind},
     pool::{AddedTransactionState, QueuedReason, TransactionEvent},
 };
-use revm::{database::TransitionState, state::EvmState};
 use tokio::{
     spawn,
     sync::mpsc::{self, error::TrySendError},
@@ -1024,7 +1024,7 @@ where
     /// run and the standard transactions bridged behind it as the pool holds
     /// them now. Only a commit that may wake something takes the validity
     /// pool's write lock.
-    fn wake_dormant(&self, build: u64, state: &EvmState) -> Vec<WokenLane<T>> {
+    fn wake_dormant(&self, build: u64, state: &TxStateChanges<'_>) -> Vec<WokenLane<T>> {
         let affected = self.validity.pool.read().dormant_affected_by(state);
         if affected.is_empty() {
             return Vec::new();
@@ -1745,7 +1745,8 @@ where
         merged.no_updates();
         let wake = dormancy.map(|dormancy| {
             let (pool, build) = (self.clone(), dormancy.id());
-            Box::new(move |state: &EvmState| pool.wake_dormant(build, state)) as DormancyWake<T>
+            Box::new(move |state: &TxStateChanges<'_>| pool.wake_dormant(build, state))
+                as DormancyWake<T>
         });
         Box::new(
             ParkedBestTransactions::new(merged, self.ordering.clone(), base_fee)
@@ -2985,7 +2986,7 @@ mod tests {
                 PoolError::new(newcomer_hash, PoolErrorKind::DiscardedOnInsert)
             )
         );
-        assert!(is_already_imported_rejection(&duplicate), "{duplicate}");
+        assert!(is_already_imported_rejection(duplicate.message()), "{duplicate}");
         assert_store(&pool, incumbent_hash, store);
 
         let journal = |hash: TxHash| {
@@ -3640,7 +3641,7 @@ mod tests {
 
         // A standard transaction replacing validity nonce 1 leaves nonce 2 pending
         // behind the new standard run.
-        let standard1 = add(&pool, signed_1559_with_fees(&signer, 1, 1_100, 0)).await;
+        let standard1 = add(&pool, signed_1559_with_fees(&signer, 1, 1_100, 1_100)).await;
         assert_gone(&pool, validity1);
         assert!(is_pending(&pool, validity2));
         assert_eq!(best_hashes(&pool), vec![standard0, standard1, validity2]);
@@ -3698,7 +3699,7 @@ mod tests {
             signed_1559(&bridged, 1),
             validity_1559(&replaced, 0, 1_000),
             // Replaces the validity transaction before it only if admitted after it.
-            signed_1559_with_fees(&replaced, 0, 2_000, 0),
+            signed_1559_with_fees(&replaced, 0, 2_000, 1_100),
         ];
         let hashes: Vec<_> = batch.iter().map(|transaction| *transaction.hash()).collect();
 
@@ -4901,9 +4902,9 @@ mod tests {
     }
 
     mod dormancy {
-        use revm::{
-            database::{AccountStatus, TransitionAccount, states::StorageSlot},
-            state::{Account, AccountInfo, EvmStorageSlot},
+        use evm2::{
+            AccountInfo,
+            block::bundle_state::{AccountStatus, StorageSlot, TransitionAccount},
         };
         use rstest::rstest;
 
@@ -4982,14 +4983,15 @@ mod tests {
         }
 
         /// The state a commit leaves after moving `CONTRACT`'s `slot` to one.
-        fn slot_written(slot: U256) -> EvmState {
-            let mut account = Account::default();
-            account.storage.insert(
-                slot,
-                EvmStorageSlot::new_changed(U256::ZERO, U256::from(1), Default::default()),
+        fn slot_written(slot: U256) -> evm2::PendingState {
+            let mut state = evm2::PendingState::default();
+            state.insert_account(
+                CONTRACT,
+                Some(AccountInfo::default()),
+                Some(AccountInfo::default()),
             );
-            account.mark_touch();
-            EvmState::from_iter([(CONTRACT, account)])
+            state.insert_storage(CONTRACT, slot, U256::ZERO, U256::from(1));
+            state
         }
 
         #[tokio::test]
@@ -5064,9 +5066,9 @@ mod tests {
             let build = begin(&pool, 2);
             let mut best = snapshot(&pool, &build);
             assert!(commit_all(&mut best).is_empty());
-            best.wake_by_state(&slot_written(OTHER_SLOT));
+            best.wake_by_state(&slot_written(OTHER_SLOT).changes());
             assert!(commit_all(&mut best).is_empty());
-            best.wake_by_state(&slot_written(SLOT));
+            best.wake_by_state(&slot_written(SLOT).changes());
             assert_eq!(commit_all(&mut best), vec![parked]);
         }
 
@@ -5079,9 +5081,9 @@ mod tests {
             let build = begin(&pool, 2);
             let mut best = snapshot(&pool, &build);
 
-            assert!(!best.wake_by_state(&slot_written(OTHER_SLOT)));
+            assert!(!best.wake_by_state(&slot_written(OTHER_SLOT).changes()));
             assert!(commit_all(&mut best).is_empty(), "an unrelated write wakes nothing");
-            assert!(best.wake_by_state(&slot_written(SLOT)));
+            assert!(best.wake_by_state(&slot_written(SLOT).changes()));
             assert_eq!(commit_all(&mut best), vec![parked]);
         }
 
@@ -5099,7 +5101,7 @@ mod tests {
             let mut best = snapshot(&pool, &build);
 
             assert!(commit_all(&mut best).is_empty());
-            best.wake_by_state(&slot_written(SLOT));
+            best.wake_by_state(&slot_written(SLOT).changes());
             assert_eq!(commit_all(&mut best), vec![root, tail, bridged]);
         }
 
@@ -5154,7 +5156,7 @@ mod tests {
             let arrival =
                 if validity { validity_1559(&signer, 1, 1_000) } else { signed_1559(&signer, 1) };
             let arrival = add(&pool, arrival).await;
-            best.wake_by_state(&slot_written(SLOT));
+            best.wake_by_state(&slot_written(SLOT).changes());
             assert_eq!(commit_all(&mut best), vec![root, arrival]);
         }
 
@@ -5179,7 +5181,7 @@ mod tests {
             let mut best = snapshot(&pool, &build);
 
             canonical_update(&pool, 1, Vec::new(), Vec::new(), kind);
-            best.wake_by_state(&slot_written(SLOT));
+            best.wake_by_state(&slot_written(SLOT).changes());
             assert_eq!(commit_all(&mut best), vec![woken]);
 
             build.park(woken, slot_is_one());

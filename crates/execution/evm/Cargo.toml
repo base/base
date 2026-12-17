@@ -12,33 +12,36 @@ workspace = true
 
 [dependencies]
 # Reth
-reth-evm.workspace = true
 reth-chainspec.workspace = true
-reth-storage-errors.workspace = true
+reth-evm-ethereum.workspace = true
 reth-execution-types.workspace = true
 reth-execution-errors.workspace = true
 reth-primitives-traits.workspace = true
 
+reth-evm = { workspace = true, features = ["std"] }
 reth-errors = { workspace = true, optional = true }
 reth-rpc-eth-api = { workspace = true, optional = true }
 reth-rpc-eth-types = { workspace = true, optional = true }
+reth-storage-errors = { workspace = true, optional = true }
 
 # ethereum
-alloy-evm.workspace = true
 alloy-eips.workspace = true
+alloy-eip7928.workspace = true
 alloy-consensus.workspace = true
 alloy-primitives.workspace = true
+base-common-flz.workspace = true
 base-common-chains.workspace = true
 alloy-rpc-types-eth = { workspace = true, optional = true }
 base-common-evm = { workspace = true, features = ["std", "reth"] }
-base-common-consensus = { workspace = true, features = ["evm", "reth"] }
+base-common-consensus = { workspace = true, features = ["reth"] }
 base-common-rpc-types-engine = { workspace = true, features = ["reth"] }
 
 base-execution-chainspec.workspace = true
 base-execution-consensus.workspace = true
 
-# revm
-revm.workspace = true
+# EVM2
+evm2 = { workspace = true, features = ["block", "std"] }
+base-common-evm2 = { workspace = true, features = ["reth"] }
 
 # misc
 thiserror.workspace = true
@@ -54,7 +57,6 @@ base-common-genesis-json.workspace = true
 base-consensus-upgrades.workspace = true
 serde_json = { workspace = true, features = ["std"] }
 reth-evm = { workspace = true, features = ["test-utils"] }
-reth-revm = { workspace = true, features = ["test-utils"] }
 base-common-consensus = { workspace = true, features = ["arbitrary"] }
 
 [target.'cfg(unix)'.dev-dependencies]
@@ -74,7 +76,6 @@ metrics = [ "base-common-evm/metrics", "reth-evm/metrics" ]
 std = [
 	"alloy-consensus/std",
 	"alloy-eips/std",
-	"alloy-evm/std",
 	"alloy-genesis/std",
 	"alloy-primitives/std",
 	"alloy-rpc-types-eth?/std",
@@ -86,17 +87,17 @@ std = [
 	"base-execution-consensus/std",
 	"reth-chainspec/std",
 	"reth-evm/std",
+	"reth-evm-ethereum/std",
 	"reth-execution-errors/std",
 	"reth-execution-types/std",
 	"reth-primitives-traits/std",
-	"reth-revm/std",
 	"reth-storage-errors/std",
-	"revm/std",
+	"evm2/std",
 	"thiserror/std",
 ]
-portable = [ "base-common-evm/portable", "reth-revm/portable", "revm/portable" ]
+portable = [ "base-common-evm/portable" ]
 rpc = [
-	"alloy-evm/rpc",
+	"std",
 	"alloy-rpc-types-eth",
 	"reth-errors",
 	"reth-rpc-eth-api",

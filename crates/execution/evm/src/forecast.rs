@@ -4,12 +4,17 @@ use alloy_consensus::BlockHeader;
 use alloy_primitives::{B256, U256};
 use alloy_rpc_types_eth::{
     BlockId,
-    state::{AccountOverride, EvmOverrides, StateOverride},
+    state::{EvmOverrides, StateOverride},
 };
 use base_common_chains::{BaseFeature, Upgrades};
 use base_common_consensus::Predeploys;
-use base_common_evm::{BaseTime, BaseTimeTransitionError};
+use base_common_evm2::{BaseEvmTypes, BaseSpecId, BaseTime};
 use base_execution_chainspec::{BaseChainSpec, BaseChainSpecError};
+use evm2::{
+    Evm,
+    evm::{BlockStateAccumulator, Database, Db},
+    registry::HandlerError,
+};
 use reth_chainspec::ChainSpecProvider;
 use reth_errors::RethError;
 use reth_evm::{ConfigureEvm, EvmEnvFor};
@@ -18,13 +23,8 @@ use reth_rpc_eth_api::{
     helpers::{LoadState, SpawnBlocking},
 };
 use reth_rpc_eth_types::{PendingBlockEnv, PendingBlockEnvOrigin};
-use revm::{
-    Database,
-    database::{State, states::bundle_state::BundleRetention},
-    database_interface::bal::EvmDatabaseError,
-};
 
-use crate::BaseNextBlockEnvAttributes;
+use crate::{BaseForkSchedule, BaseNextBlockEnvAttributes};
 
 /// A pending successor block's scheduled timestamp and millisecond component.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,42 +97,46 @@ impl BasePendingForecast {
         chain_spec: &BaseChainSpec,
         db: DB,
         mut overrides: EvmOverrides,
-    ) -> Result<EvmOverrides, BaseTimeTransitionError<EvmDatabaseError<DB::Error>>> {
+    ) -> Result<EvmOverrides, HandlerError> {
         if !chain_spec.is_feature_active_at_timestamp(BaseFeature::SubsecondBlocks, self.timestamp)
         {
             return Ok(overrides);
         }
-        let mut state = State::builder().with_database(db).with_bundle_update().build();
-        BaseTime::ensure_predeploy(chain_spec, self.timestamp, &mut state)?;
-        let packed = state.storage(Predeploys::BASE_TIME, BaseTime::TIMESTAMP_MILLIS_PART_SLOT)?;
+        let spec = BaseSpecId::from_timestamp(chain_spec, self.timestamp);
+        let mut evm = Evm::new(
+            spec,
+            Default::default(),
+            BaseEvmTypes::tx_registry(spec),
+            Db::new(db),
+            BaseEvmTypes::precompiles(spec),
+        );
+        let mut changes = BlockStateAccumulator::new();
+        BaseTime::ensure_predeploy(
+            &BaseForkSchedule(chain_spec),
+            self.timestamp,
+            &mut evm,
+            &mut changes,
+        )?;
+        let packed = evm.state_mut().storage_slot_untracked(
+            &Predeploys::BASE_TIME,
+            &BaseTime::TIMESTAMP_MILLIS_PART_SLOT,
+        )?;
         let packed = (packed & !U256::from(u16::MAX)) | U256::from(self.timestamp_millis_part);
-        state.merge_transitions(BundleRetention::PlainState);
-
         let mut synthetic = StateOverride::default();
-        let bundle = state.take_bundle();
-        for (address, account) in bundle.state {
-            let account_override = AccountOverride {
-                code: account
-                    .info
-                    .and_then(|info| {
-                        info.code.or_else(|| bundle.contracts.get(&info.code_hash).cloned())
-                    })
-                    .map(|code| code.original_bytes()),
-                state_diff: Some(
-                    account
-                        .storage
-                        .into_iter()
-                        .map(|(slot, value)| {
-                            (
-                                B256::from(slot.to_be_bytes()),
-                                B256::from(value.present_value.to_be_bytes()),
-                            )
-                        })
-                        .collect(),
-                ),
-                ..Default::default()
-            };
-            synthetic.insert(address, account_override);
+        for (address, delta) in changes.accounts() {
+            if let Some(info) = &delta.current
+                && let Some((_, code)) = changes.code().find(|(hash, _)| **hash == info.code_hash)
+            {
+                synthetic.entry(address).or_default().code = Some(code.original_bytes());
+            }
+        }
+        for (key, delta) in changes.storage() {
+            synthetic
+                .entry(key.address())
+                .or_default()
+                .state_diff
+                .get_or_insert_default()
+                .insert(B256::from(key.key()), B256::from(delta.current));
         }
         synthetic
             .entry(Predeploys::BASE_TIME)
@@ -164,17 +168,17 @@ impl BasePendingForecast {
 #[cfg(test)]
 mod tests {
     use alloy_consensus::Header;
-    use alloy_evm::overrides::apply_state_overrides;
     use alloy_primitives::{Address, Bytes};
+    use alloy_rpc_types_eth::state::AccountOverride;
     use base_common_chains::BaseUpgrade;
+    use evm2::{AccountInfo, bytecode::Bytecode, evm::InMemoryDB};
     use reth_chainspec::{ForkCondition, Hardfork};
+    use reth_evm::BlockExecutor;
     use reth_primitives_traits::SealedHeader;
-    use revm::{
-        database::InMemoryDB,
-        state::{AccountInfo, Bytecode},
-    };
+    use reth_rpc_eth_types::cache::db::apply_state_overrides;
 
     use super::*;
+    use crate::{BaseBlockExecutor, BaseRethReceiptBuilder};
 
     const FORECAST: BasePendingForecast =
         BasePendingForecast { timestamp: 1, timestamp_millis_part: 400 };
@@ -191,8 +195,8 @@ mod tests {
     /// Returns a canonical `BaseTime` proxy with the given implementation link and slot 0.
     fn base_time_db(implementation: Option<Address>, packed: U256) -> InMemoryDB {
         let mut db = InMemoryDB::default();
-        let proxy = AccountInfo::from_bytecode(Bytecode::new_raw(BaseTime::proxy_bytecode()));
-        db.insert_account_info(Predeploys::BASE_TIME, proxy);
+        let proxy = AccountInfo::default().with_code(Bytecode::new_raw(BaseTime::proxy_bytecode()));
+        db.insert_account_info(&Predeploys::BASE_TIME, proxy);
         let admin = U256::from_be_slice(Predeploys::PROXY_ADMIN.as_slice());
         let link = implementation.map(|address| U256::from_be_slice(address.as_slice()));
         for (slot, value) in [
@@ -200,19 +204,19 @@ mod tests {
             (SLOT, packed),
             (BaseTime::IMPLEMENTATION_SLOT, link.unwrap_or_default()),
         ] {
-            db.insert_account_storage(Predeploys::BASE_TIME, slot, value).unwrap();
+            db.insert_account_storage(&Predeploys::BASE_TIME, &slot, &value);
         }
         db
     }
 
-    fn apply(db: &mut InMemoryDB, overrides: EvmOverrides) -> State<&mut InMemoryDB> {
-        let mut state = State::builder().with_database(db).build();
+    fn apply(db: &InMemoryDB, overrides: EvmOverrides) -> InMemoryDB {
+        let mut state = db.clone();
         apply_state_overrides(overrides.state.unwrap(), &mut state).unwrap();
         state
     }
 
-    fn link(state: &mut State<&mut InMemoryDB>) -> U256 {
-        state.storage(Predeploys::BASE_TIME, BaseTime::IMPLEMENTATION_SLOT).unwrap()
+    fn link(state: &mut InMemoryDB) -> U256 {
+        state.get_storage(&Predeploys::BASE_TIME, &BaseTime::IMPLEMENTATION_SLOT).unwrap()
     }
 
     #[test]
@@ -240,6 +244,33 @@ mod tests {
     }
 
     #[test]
+    fn denim_storage_only_transition_preserves_proxy_in_block_bundle() {
+        let chain = denim_spec(0);
+        let spec = BaseSpecId::from_timestamp(&chain, 0);
+        let mut db = base_time_db(None, U256::ZERO);
+        let evm = Evm::new(
+            spec,
+            Default::default(),
+            BaseEvmTypes::tx_registry(spec),
+            Db::new(&mut db),
+            BaseEvmTypes::precompiles(spec),
+        );
+        let ctx = base_common_evm2::BaseBlockExecutionCtx {
+            parent_beacon_block_root: Some(B256::ZERO),
+            ..Default::default()
+        };
+        let mut executor = BaseBlockExecutor::new(evm, ctx, &BaseRethReceiptBuilder, &chain);
+        executor.apply_pre_execution_changes().unwrap();
+        let bundle = executor.into_state();
+        let proxy = bundle.account(&Predeploys::BASE_TIME).unwrap();
+        assert_eq!(proxy.info.as_ref().unwrap().code_hash, BaseTime::PROXY_CODE_HASH);
+        assert_eq!(
+            proxy.storage[&BaseTime::IMPLEMENTATION_SLOT].present_value(),
+            U256::from_be_slice(BaseTime::IMPLEMENTATION_ADDRESS.as_slice())
+        );
+    }
+
+    #[test]
     fn state_overrides_apply_the_base_time_transition() {
         // An existing (governance-selected) link and the packed upper bits survive.
         let implementation = Address::repeat_byte(0x12);
@@ -247,24 +278,27 @@ mod tests {
         let mut db = base_time_db(Some(implementation), upper | U256::from(800));
         let overrides =
             FORECAST.state_overrides(&denim_spec(0), &mut db, EvmOverrides::default()).unwrap();
-        assert_eq!(db.storage(Predeploys::BASE_TIME, SLOT).unwrap(), upper | U256::from(800));
-        let mut state = apply(&mut db, overrides);
-        assert_eq!(state.storage(Predeploys::BASE_TIME, SLOT).unwrap(), upper | U256::from(400));
+        assert_eq!(db.get_storage(&Predeploys::BASE_TIME, &SLOT).unwrap(), upper | U256::from(800));
+        let mut state = apply(&db, overrides);
+        assert_eq!(
+            state.get_storage(&Predeploys::BASE_TIME, &SLOT).unwrap(),
+            upper | U256::from(400)
+        );
         assert_eq!(link(&mut state), U256::from_be_slice(implementation.as_slice()));
-        assert!(state.basic(BaseTime::IMPLEMENTATION_ADDRESS).unwrap().is_none());
+        assert!(state.get_account(&BaseTime::IMPLEMENTATION_ADDRESS).unwrap().is_none());
 
         // An unlinked proxy is linked to the canonical implementation.
         let mut db = base_time_db(None, U256::ZERO);
         let overrides =
             FORECAST.state_overrides(&denim_spec(0), &mut db, EvmOverrides::default()).unwrap();
-        let mut state = apply(&mut db, overrides);
-        assert_eq!(BaseTime::fetch_timestamp_millis_part(&mut state).unwrap(), 400);
+        let mut state = apply(&db, overrides);
+        assert_eq!(state.get_storage(&Predeploys::BASE_TIME, &SLOT).unwrap().to::<u16>(), 400);
         assert_eq!(
             link(&mut state),
             U256::from_be_slice(BaseTime::IMPLEMENTATION_ADDRESS.as_slice())
         );
         assert_eq!(
-            state.basic(BaseTime::IMPLEMENTATION_ADDRESS).unwrap().unwrap().code_hash,
+            state.get_account(&BaseTime::IMPLEMENTATION_ADDRESS).unwrap().unwrap().code_hash,
             BaseTime::IMPLEMENTATION_CODE_HASH
         );
 
@@ -289,8 +323,8 @@ mod tests {
             ..Default::default()
         };
         let overrides = FORECAST.state_overrides(&spec, &mut db, user(diff)).unwrap();
-        let mut state = apply(&mut db, overrides);
-        assert_eq!(BaseTime::fetch_timestamp_millis_part(&mut state).unwrap(), 300);
+        let mut state = apply(&db, overrides);
+        assert_eq!(state.get_storage(&Predeploys::BASE_TIME, &SLOT).unwrap().to::<u16>(), 300);
         assert_eq!(
             link(&mut state),
             U256::from_be_slice(BaseTime::IMPLEMENTATION_ADDRESS.as_slice())
@@ -308,7 +342,7 @@ mod tests {
         // Invalid user input stays invalid.
         let invalid = AccountOverride { state_diff: Some(Default::default()), ..full };
         let overrides = FORECAST.state_overrides(&spec, &mut db, user(invalid)).unwrap();
-        let mut state = State::builder().with_database(&mut db).build();
+        let mut state = db.clone();
         assert!(apply_state_overrides(overrides.state.unwrap(), &mut state).is_err());
     }
 }

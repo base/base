@@ -1,11 +1,10 @@
 //! Precompile entry point for the activation registry.
 
-use alloy_evm::precompiles::{DynPrecompile, PrecompilesMap};
 use base_common_genesis::BaseUpgrade;
 
 use crate::{
-    ActivationAdminConfig, ActivationRegistryStorage, NoopPrecompileCallObserver,
-    PrecompileCallObserver, UpgradeGatedStorageFeatures, macros::base_precompile,
+    ActivationAdminConfig, ActivationRegistryStorage, DynPrecompile, NoopPrecompileCallObserver,
+    PrecompileCallObserver, PrecompilesMap, UpgradeGatedStorageFeatures, macros::base_precompile,
 };
 
 /// Entry point for the activation registry precompile.
@@ -17,8 +16,8 @@ impl ActivationRegistry {
     pub const ID: &'static str = "ActivationRegistry";
 
     /// Installs the activation registry precompile with an explicit admin configuration.
-    pub fn install_with_config(
-        precompiles: &mut PrecompilesMap,
+    pub fn install_with_config<T: evm2::EvmTypes>(
+        precompiles: &mut PrecompilesMap<T>,
         admin_config: ActivationAdminConfig,
         upgrade: BaseUpgrade,
     ) {
@@ -26,8 +25,8 @@ impl ActivationRegistry {
     }
 
     /// Installs the activation registry precompile with an observer.
-    pub fn install_with_observer<O>(
-        precompiles: &mut PrecompilesMap,
+    pub fn install_with_observer<T: evm2::EvmTypes, O>(
+        precompiles: &mut PrecompilesMap<T>,
         admin_config: ActivationAdminConfig,
         upgrade: BaseUpgrade,
         observer: O,
@@ -40,12 +39,12 @@ impl ActivationRegistry {
         )));
     }
 
-    /// Creates the revm precompile wrapper for the activation registry with an observer.
-    pub fn precompile_with_observer<O>(
+    /// Creates the evm2 precompile wrapper for the activation registry with an observer.
+    pub fn precompile_with_observer<T: evm2::EvmTypes, O>(
         admin_config: ActivationAdminConfig,
         upgrade: BaseUpgrade,
         observer: O,
-    ) -> DynPrecompile
+    ) -> DynPrecompile<T>
     where
         O: PrecompileCallObserver,
     {
@@ -62,19 +61,20 @@ impl ActivationRegistry {
 
 #[cfg(test)]
 mod tests {
-    use alloy_evm::precompiles::PrecompilesMap;
     use alloy_primitives::Address;
     use base_common_genesis::BaseUpgrade;
-    use revm::precompile::Precompiles;
+    use evm2::Precompiles;
 
     use crate::{
         ActivationAdminConfig, ActivationRegistry, ActivationRegistryStorage,
-        NoopPrecompileCallObserver,
+        NoopPrecompileCallObserver, PrecompilesMap,
     };
 
     #[test]
     fn install_accepts_static_fallback_admin() {
-        let mut precompiles = PrecompilesMap::from_static(Precompiles::cancun());
+        let mut precompiles = PrecompilesMap::from_static(Precompiles::<evm2::BaseEvmTypes>::base(
+            evm2::SpecId::CANCUN,
+        ));
 
         ActivationRegistry::install_with_observer(
             &mut precompiles,

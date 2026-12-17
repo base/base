@@ -48,7 +48,7 @@ serde = { workspace = true, features = ["std"] }
 tracing = { workspace = true, features = ["std"] }
 thiserror = { workspace = true, features = ["std"] }
 serde_json = { workspace = true, features = ["std"] }
-jsonrpsee = { workspace = true, features = ["server"] }
+reth-jsonrpsee = { workspace = true, features = ["server"] }
 derive_more = { workspace = true, features = ["display", "deref", "from_str"] }
 
 # metrics

@@ -8,10 +8,9 @@ use base_common_consensus::BaseBlock;
 use base_execution_chainspec::BaseChainSpec;
 use base_execution_evm::{BaseEvmConfig, BaseNextBlockEnvAttributes};
 use eyre::{Result as EyreResult, eyre};
-use reth_evm::{ConfigureEvm, execute::BlockBuilder};
+use reth_evm::{ConfigureEvm, database::StateProviderDatabase, execute::BlockBuilder};
 use reth_primitives_traits::Block as BlockT;
 use reth_provider::{HeaderProvider, StateProvider, StateProviderFactory};
-use reth_revm::{database::StateProviderDatabase, db::State};
 
 use crate::types::{MeterBlockResponse, MeterBlockTransactions};
 
@@ -53,7 +52,6 @@ where
 
     // Create state database from parent state
     let state_db = StateProviderDatabase::new((&state_provider).into_evm_state_provider());
-    let mut db = State::builder().with_database(state_db).with_bundle_update().build();
 
     // Set up block attributes from the actual block header
     let attributes = BaseNextBlockEnvAttributes {
@@ -85,7 +83,8 @@ where
     let evm_start = Instant::now();
     {
         let evm_config = BaseEvmConfig::base(chain_spec);
-        let mut builder = evm_config.builder_for_next_block(&mut db, &parent_header, attributes)?;
+        let mut builder =
+            evm_config.builder_for_next_block(state_db, &parent_header, attributes)?;
 
         builder.apply_pre_execution_changes()?;
 

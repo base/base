@@ -2,16 +2,18 @@
 
 use std::{sync::Arc, time::Instant};
 
-use alloy_consensus::{BlockHeader, Transaction as _, transaction::Recovered};
+use alloy_consensus::{
+    BlockHeader, Transaction as _, constants::KECCAK_EMPTY, transaction::Recovered,
+};
 use alloy_eips::eip1898::BlockNumHash;
-use alloy_evm::block::TxResult as _;
 use alloy_primitives::{
     Address, B256, U256,
     map::{HashMap, HashSet},
 };
 use base_bundles::{BundleExtensions, BundleTxs, OpcodeGas, ParsedBundle, TransactionResult};
 use base_common_consensus::{BaseTxEnvelope, SystemAddresses};
-use base_common_evm::{BaseFeature, BaseSpecId, BaseUpgrade, L1BlockInfo};
+use base_common_evm::{BaseUpgrade, L1BlockInfo};
+use base_common_evm2::{BaseFeature, BaseSpecId};
 use base_common_genesis::{ChainGenesis, RollupConfig};
 use base_common_precompiles::{
     ActivationRegistryStorage, B20FactoryStorage, B20Variant, PolicyRegistryStorage,
@@ -19,15 +21,20 @@ use base_common_precompiles::{
 use base_execution_chainspec::BaseChainSpec;
 use base_execution_evm::{BaseEvmConfig, BaseNextBlockEnvAttributes};
 use base_protocol::BaseTimeUpdateTx;
-use eyre::{Result as EyreResult, eyre};
-use reth_evm::{ConfigureEvm, Evm as _, execute::BlockBuilder};
-use reth_primitives_traits::{Account, SealedHeader};
-use reth_revm::{
-    database::StateProviderDatabase, db::State, primitives::KECCAK_EMPTY,
-    revm::context_interface::cfg::GasParams,
+use evm2::{
+    Version,
+    ethereum::intrinsic_and_floor_gas,
+    evm::{CacheDB, Database, Db, PendingState},
+    interpreter::opcode::OpCode,
+    version::GasId,
 };
-use revm::{primitives::hardfork::SpecId, state::EvmState};
-use revm_bytecode::opcode::OpCode;
+use eyre::{Result as EyreResult, eyre};
+use reth_evm::{
+    ConfigureEvm, EvmEnv,
+    database::StateProviderDatabase,
+    execute::{BlockExecutor, BlockExecutorFactory, BlockTransactionResult},
+};
+use reth_primitives_traits::{Account, SealedHeader};
 
 use crate::{inspector::MeteringInspector, transaction::validate_tx};
 
@@ -130,13 +137,13 @@ pub enum PseudoOpcode {
     TxEffectEthTransferToExistingAccount,
     /// Successful top-level ETH self-transfer.
     TxEffectEthSelfTransfer,
-    /// Zero-to-nonzero storage transitions in post-tx `EvmState`.
+    /// Zero-to-nonzero storage transitions in post-tx `PendingState`.
     StateNewStorageSlot,
     /// Storage slots whose present value differs from the original value.
     StateChangedStorageSlot,
-    /// Nonzero-to-zero storage transitions in post-tx `EvmState`.
+    /// Nonzero-to-zero storage transitions in post-tx `PendingState`.
     StateClearedStorageSlot,
-    /// Accounts marked touched in post-tx `EvmState`.
+    /// Accounts marked touched in post-tx `PendingState`.
     StateTouchedAccount,
     /// Accounts whose balance, nonce, or code changed from the original info.
     StateChangedAccount,
@@ -293,7 +300,7 @@ const PSEUDO_OPCODES: &[PseudoOpcode] = &[
     PseudoOpcode::TxEffectEthTransferToNonexistentAccount,
     PseudoOpcode::TxEffectEthTransferToExistingAccount,
     PseudoOpcode::TxEffectEthSelfTransfer,
-    // Net post-state effects from post-tx `EvmState`. These are not opcodes.
+    // Net post-state effects from post-tx `PendingState`. These are not opcodes.
     PseudoOpcode::StateNewStorageSlot,
     PseudoOpcode::StateChangedStorageSlot,
     PseudoOpcode::StateClearedStorageSlot,
@@ -432,7 +439,7 @@ fn intrinsic_gas_entries<T: alloy_consensus::Transaction>(
     recipient_is_dead: bool,
     tx_succeeded: bool,
     metered: &MeteredOpcodes,
-    spec: BaseSpecId,
+    version: &Version,
 ) -> Vec<OpcodeGas> {
     if metered.pseudo_opcodes.is_empty() {
         return Vec::new();
@@ -440,16 +447,16 @@ fn intrinsic_gas_entries<T: alloy_consensus::Transaction>(
 
     let requested = |opcode: PseudoOpcode| metered.pseudo_opcodes.contains(&opcode);
     let mut entries = Vec::new();
-    let gas_params = GasParams::new_spec(spec.into());
+    let gas_params = &version.gas_params;
 
-    // EIP-2028/EIP-7623: revm's active token schedule is the source of truth for
+    // EIP-2028/EIP-7623: EVM2's active token schedule is the source of truth for
     // calldata pricing. In particular, do not hardcode the Istanbul non-zero
     // byte price because future schedules may change the multiplier.
     let zero_bytes = tx.input().iter().filter(|&&byte| byte == 0).count() as u64;
     let non_zero_bytes = tx.input().len() as u64 - zero_bytes;
-    let zero_byte_cost = gas_params.tx_token_cost();
+    let zero_byte_cost = gas_params.get(GasId::TxTokenCost);
     let non_zero_byte_cost =
-        zero_byte_cost.saturating_mul(gas_params.tx_token_non_zero_byte_multiplier());
+        zero_byte_cost.saturating_mul(gas_params.get(GasId::TxTokenNonZeroByteMultiplier));
     let calldata_zero_gas = zero_bytes.saturating_mul(zero_byte_cost);
     let calldata_non_zero_gas = non_zero_bytes.saturating_mul(non_zero_byte_cost);
 
@@ -457,10 +464,10 @@ fn intrinsic_gas_entries<T: alloy_consensus::Transaction>(
     // Pre-Amsterdam Base execution uses this legacy aggregate. The exact
     // EIP-2780 primitive names are registered above but are deliberately not
     // emitted until a Base execution schedule implements that decomposition.
-    let legacy_tx_base_gas = gas_params.tx_base_stipend();
-    let legacy_create_gas = if is_create { gas_params.tx_create_cost() } else { 0 };
+    let legacy_tx_base_gas = gas_params.get(GasId::TxBaseStipend);
+    let legacy_create_gas = if is_create { gas_params.get(GasId::TxCreateCost) } else { 0 };
     let initcode_words = if is_create { tx.input().len().div_ceil(32) as u64 } else { 0 };
-    let initcode_gas = if is_create { gas_params.tx_initcode_cost(tx.input().len()) } else { 0 };
+    let initcode_gas = initcode_words.saturating_mul(gas_params.get(GasId::TxInitcodeCost));
 
     // EIP-2930: these are prepaid access-list entries, not EIP-7928 BAL
     // observations. The active schedule can update their per-entry prices.
@@ -469,34 +476,24 @@ fn intrinsic_gas_entries<T: alloy_consensus::Transaction>(
         access_list.iter().map(|item| item.storage_keys.len() as u64).sum()
     });
     let access_list_address_gas =
-        access_list_addresses.saturating_mul(gas_params.tx_access_list_address_cost());
+        access_list_addresses.saturating_mul(gas_params.get(GasId::TxAccessListAddressCost));
     let access_list_storage_key_gas =
-        access_list_storage_keys.saturating_mul(gas_params.tx_access_list_storage_key_cost());
+        access_list_storage_keys.saturating_mul(gas_params.get(GasId::TxAccessListStorageKeyCost));
 
-    // EIP-7702: `tx_eip7702_per_empty_account_cost` includes the active
-    // regular/state portions, so it remains correct if the schedule changes.
+    // EVM2 computes authorization charges separately from calldata and access-list gas.
     let authorization_count = tx.authorization_count().unwrap_or_default();
-    let per_empty_account_cost = gas_params.tx_eip7702_per_empty_account_cost();
-    let authorization_gas = authorization_count.saturating_mul(per_empty_account_cost);
-
-    let eip2780 = spec.into_eth_spec().is_enabled_in(SpecId::AMSTERDAM).then(|| {
-        revm::context_interface::cfg::gas_params::Eip2780TxInfo {
-            value: tx.value(),
-            // Self-transfer: a `Call` whose recipient is the sender itself.
-            is_self_transfer: tx.kind().to() == Some(tx.signer_ref()),
-        }
-    });
-
-    let initial_gas = gas_params.initial_tx_gas(
+    let authorization_gas =
+        authorization_count.saturating_mul(gas_params.get(GasId::TxEip7702PerEmptyAccountCost));
+    let (intrinsic_gas, floor_gas) = intrinsic_and_floor_gas(
+        version,
+        tx.signer(),
+        tx.kind(),
         tx.input(),
-        is_create,
         access_list_addresses,
         access_list_storage_keys,
-        authorization_count,
-        eip2780,
+        tx.value(),
     );
-    let intrinsic_gas = initial_gas.initial_total_gas();
-    let floor_gas = initial_gas.floor_gas();
+    let intrinsic_gas = intrinsic_gas.saturating_add(authorization_gas);
 
     if requested(PseudoOpcode::IntrinsicTotal) {
         entries.push(OpcodeGas {
@@ -603,7 +600,7 @@ fn intrinsic_gas_entries<T: alloy_consensus::Transaction>(
     entries
 }
 
-fn state_effect_entries(state: &EvmState, metered: &MeteredOpcodes) -> Vec<OpcodeGas> {
+fn state_effect_entries(state: &PendingState, metered: &MeteredOpcodes) -> Vec<OpcodeGas> {
     if !metered.pseudo_opcodes.iter().any(|opcode| opcode.is_state_effect()) {
         return Vec::new();
     }
@@ -613,21 +610,18 @@ fn state_effect_entries(state: &EvmState, metered: &MeteredOpcodes) -> Vec<Opcod
     let mut cleared_slots = 0u64;
     let mut touched_accounts = 0u64;
     let mut changed_accounts = 0u64;
-    for account in state.values() {
-        if account.is_touched() {
+    for account in state.account_changes() {
+        if account.touched {
             touched_accounts = touched_accounts.saturating_add(1);
         }
-        if account.is_changed() {
+        if account.is_info_changed() {
             changed_accounts = changed_accounts.saturating_add(1);
         }
-        for slot in account.storage.values() {
-            if !slot.is_changed() {
-                continue;
-            }
+        for (_, slot) in account.storage.changed_slots() {
             changed_slots = changed_slots.saturating_add(1);
-            if slot.original_value().is_zero() {
+            if slot.original.is_zero() {
                 new_slots = new_slots.saturating_add(1);
-            } else if slot.present_value().is_zero() {
+            } else if slot.current.is_zero() {
                 cleared_slots = cleared_slots.saturating_add(1);
             }
         }
@@ -712,7 +706,7 @@ where
 
     // Create state database
     let state_db = StateProviderDatabase::new(state_provider.into_evm_state_provider());
-    let mut db = State::builder().with_database(state_db).with_bundle_update().build();
+    let mut db = CacheDB::new(Db::new(state_db));
 
     // Override sender nonces to match their first transaction's nonce and collect
     // account info for pre-flight validation.
@@ -723,16 +717,13 @@ where
 
     let mut account_infos: HashMap<Address, Account> = HashMap::default();
     for (&addr, &nonce) in &first_nonces {
-        let cache_account = db.load_cache_account(addr)?;
-        // Missing senders match reth's pool validator: `basic_account()?.unwrap_or_default()`.
-        let mut account = cache_account
-            .account
+        let cached = db.get_account(&addr)?;
+        let mut account = cached
             .as_ref()
-            .map(|account| Account {
-                nonce: account.info.nonce,
-                balance: account.info.balance,
-                bytecode_hash: (account.info.code_hash != KECCAK_EMPTY)
-                    .then_some(account.info.code_hash),
+            .map(|info| Account {
+                nonce: info.nonce,
+                balance: info.balance,
+                bytecode_hash: (info.code_hash != KECCAK_EMPTY).then_some(info.code_hash),
             })
             .unwrap_or_default();
         let max_nonce = account.nonce.saturating_add(MAX_NONCE_AHEAD);
@@ -746,8 +737,9 @@ where
             ));
         }
         account.nonce = nonce;
-        if let Some(ref mut cached) = cache_account.account {
-            cached.info.nonce = nonce;
+        if let Some(mut info) = cached {
+            info.nonce = nonce;
+            db.insert_account_info(&addr, info);
         }
         account_infos.insert(addr, account);
     }
@@ -775,17 +767,15 @@ where
     let total_start = Instant::now();
     {
         let evm_config = BaseEvmConfig::base(chain_spec);
-        let evm_env = evm_config.next_evm_env(header, &attributes)?;
-        let spec = evm_env.cfg_env.spec;
+        let mut evm_env = evm_config.next_evm_env(header, &attributes)?;
+        let spec = evm_env.spec_id();
+        let block = evm_env.block_env_mut();
+        block.basefee = block.basefee.min(U256::from(MIN_BASEFEE));
         let metered_opcodes = Arc::new(metered_opcodes.clone().for_spec(spec));
-        let inspector = MeteringInspector::new(Arc::clone(&metered_opcodes));
-        let evm = evm_config.evm_with_env_and_inspector(&mut db, evm_env, inspector);
+        let evm = evm_config.evm_with_env(db, evm_env.clone());
         let ctx = evm_config.context_for_next_block(header, attributes)?;
-        let mut builder = evm_config.create_block_builder(evm, header, ctx);
-
-        let block = &mut builder.evm_mut().block;
-        block.basefee = block.basefee.min(MIN_BASEFEE);
-        builder.apply_pre_execution_changes()?;
+        let mut executor = evm_config.block_executor_factory().create_executor(evm, ctx);
+        executor.apply_pre_execution_changes()?;
 
         if let Some(base_time) = base_time {
             let base_time_tx = Recovered::new_unchecked(
@@ -794,15 +784,9 @@ where
             );
             // Fail the request rather than meter against state that lacks the BaseTime update:
             // user transactions may read it, so results without it would be misleading.
-            builder
+            executor
                 .execute_transaction(base_time_tx)
                 .map_err(|e| eyre!("BaseTime update execution failed: {e}"))?;
-
-            // The deposit shares the inspector with the bundle; discard what it recorded so it
-            // is not attributed to the first user transaction.
-            let inspector = builder.evm_mut().inspector_mut();
-            inspector.take_opcode_gas();
-            inspector.take_precompile_gas();
         }
 
         // TX_EFFECT_ETH_* classifies top-level ETH transfers. Within a
@@ -834,24 +818,25 @@ where
                 .copied()
                 .ok_or_else(|| eyre!("Account not found for address: {from}"))?;
 
-            validate_tx(account, tx, &mut l1_block_info, spec)
-                .map_err(|e| eyre!("Transaction {tx_hash} validation failed: {e}"))?;
+            validate_tx(
+                account,
+                tx,
+                &mut l1_block_info,
+                base_common_evm::BaseSpecId::new(spec.upgrade()),
+            )
+            .map_err(|e| eyre!("Transaction {tx_hash} validation failed: {e}"))?;
 
-            let mut tx_succeeded = false;
-            let mut state_effects = Vec::new();
-            let gas_used = builder
-                .execute_transaction_with_result_closure(tx.clone(), |result| {
-                    let result_and_state = result.result();
-                    tx_succeeded = result_and_state.result.is_success();
-                    // Count net post-state even when the call reverts. Revm still
-                    // commits gas payment, nonce, and coinbase balance; rolled-back
-                    // storage writes are already absent from `EvmState`. Gating on
-                    // success would undercount committed account effects that resource
-                    // admission prices.
-                    state_effects = state_effect_entries(&result_and_state.state, &metered_opcodes);
-                })
-                .map_err(|e| eyre!("Transaction {tx_hash} execution failed: {e}"))?
-                .tx_gas_used();
+            let (mut inspector, output) = executor
+                .inspect_transaction_without_commit(
+                    tx.clone(),
+                    MeteringInspector::new(Arc::clone(&metered_opcodes)),
+                )
+                .map_err(|e| eyre!("Transaction {tx_hash} execution failed: {e}"))?;
+            let tx_succeeded = output.result().result.is_success();
+            // Even a revert commits gas payments and nonce changes, but not reverted writes.
+            let state_effects =
+                state_effect_entries(&output.result().pending_state, &metered_opcodes);
+            let gas_used = executor.commit_transaction(output)?.tx_gas_used();
             if tx_succeeded
                 && let Some(to) = to
                 && value > U256::ZERO
@@ -864,12 +849,16 @@ where
             total_gas_fees = total_gas_fees.saturating_add(gas_fees);
 
             // Extract per-transaction opcode and precompile gas, then reset for next tx.
-            let inspector = builder.evm_mut().inspector_mut();
             let opcode_data = inspector.take_opcode_gas();
             let precompile_data = inspector.take_precompile_gas();
 
-            let mut opcode_gas =
-                intrinsic_gas_entries(tx, recipient_is_dead, tx_succeeded, &metered_opcodes, spec);
+            let mut opcode_gas = intrinsic_gas_entries(
+                tx,
+                recipient_is_dead,
+                tx_succeeded,
+                &metered_opcodes,
+                evm_env.version(),
+            );
             opcode_gas.extend(state_effects);
             opcode_gas.extend(opcode_data.iter().filter(|(_, usage)| usage.count > 0).map(
                 |(&(contract_address, opcode), usage)| OpcodeGas {
@@ -940,7 +929,6 @@ mod tests {
     use reth_chainspec::ForkCondition;
     use reth_provider::StateProviderFactory;
     use reth_transaction_pool::test_utils::TransactionBuilder;
-    use revm::state::{Account as RevmAccount, EvmStorageSlot, TransactionId};
 
     use super::*;
     use crate::TestSupport;
@@ -1114,28 +1102,19 @@ mod tests {
 
     #[test]
     fn state_effect_entries_count_net_original_to_present() {
-        let mut account = RevmAccount::default();
-        account.mark_touch();
-        account.storage.insert(
-            U256::from(1),
-            EvmStorageSlot::new_changed(U256::ZERO, U256::from(7), TransactionId::ZERO),
-        );
-        account.storage.insert(
-            U256::from(2),
-            EvmStorageSlot::new_changed(U256::from(4), U256::ZERO, TransactionId::ZERO),
-        );
-        account
-            .storage
-            .insert(U256::from(3), EvmStorageSlot::new(U256::from(5), TransactionId::ZERO));
-        let mut state = EvmState::default();
-        state.insert(Address::ZERO, account);
+        let mut state = PendingState::default();
+        state.insert_account(Address::ZERO, Some(Default::default()), Some(Default::default()));
+        state.insert_storage(Address::ZERO, U256::from(1), U256::ZERO, U256::from(7));
+        state.insert_storage(Address::ZERO, U256::from(2), U256::from(4), U256::ZERO);
+        state.insert_storage(Address::ZERO, U256::from(3), U256::from(5), U256::from(5));
 
         let metered = MeteredOpcodes::parse(&state_effect_names()).unwrap();
         let entries = state_effect_entries(&state, &metered);
         assert_eq!(opcode_count(&entries, "STATE_NEW_STORAGE_SLOT"), Some(1));
         assert_eq!(opcode_count(&entries, "STATE_CHANGED_STORAGE_SLOT"), Some(2));
         assert_eq!(opcode_count(&entries, "STATE_CLEARED_STORAGE_SLOT"), Some(1));
-        assert_eq!(opcode_count(&entries, "STATE_TOUCHED_ACCOUNT"), Some(1));
+        // Synthetic pending state has no execution touch flags.
+        assert!(opcode_count(&entries, "STATE_TOUCHED_ACCOUNT").is_none());
         assert!(opcode_count(&entries, "STATE_CHANGED_ACCOUNT").is_none());
     }
 
@@ -2043,8 +2022,13 @@ mod tests {
 
         // Azul is Base's Osaka execution schedule. EIP-2780 is not active, so its
         // primitive names must not be populated with legacy gas values.
-        let entries =
-            intrinsic_gas_entries(&tx, false, true, &metered, BaseSpecId::new(BaseUpgrade::Azul));
+        let entries = intrinsic_gas_entries(
+            &tx,
+            false,
+            true,
+            &metered,
+            Version::base(BaseSpecId::new(BaseUpgrade::Azul).into()),
+        );
         assert!(entries.iter().any(|entry| entry.opcode == "INTRINSIC_LEGACY_TX_BASE_COST"));
         for name in [
             "INTRINSIC_TX_BASE_COST",

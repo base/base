@@ -6,17 +6,17 @@ use alloy_json_rpc::ErrorPayload;
 use alloy_primitives::Bytes;
 use alloy_rpc_types_eth::{BlockError, error::EthRpcErrorCode};
 use alloy_transport::{RpcError, TransportErrorKind};
-use base_common_evm::{BaseHaltReason, BaseTransactionError};
 use base_execution_evm::BaseBlockExecutionError;
-use jsonrpsee_types::error::INTERNAL_ERROR_CODE;
-use reth_evm::execute::ProviderError;
+use evm2::interpreter::InstrStop;
+use reth_errors::ProviderError;
+use reth_evm::BlockExecutionError;
+use reth_jsonrpsee_types::error::INTERNAL_ERROR_CODE;
 use reth_rpc_eth_api::{AsEthApiError, EthTxEnvError, TransactionConversionError};
 use reth_rpc_eth_types::{
     EthApiError,
     error::api::{FromEvmHalt, FromRevert},
 };
 use reth_rpc_server_types::result::{internal_rpc_err, rpc_err};
-use revm::context_interface::result::{EVMError, InvalidTransaction};
 
 /// Base-specific errors, that extend [`EthApiError`].
 #[derive(Debug, thiserror::Error)]
@@ -33,7 +33,7 @@ pub enum BaseEthApiError {
     /// Thrown when calculating L1 gas used
     #[error("failed to calculate l1 gas used")]
     L1BlockGasError,
-    /// Wrapper for [`revm_primitives::InvalidTransaction`](InvalidTransaction).
+    /// Base-specific transaction rejection.
     #[error(transparent)]
     InvalidTransaction(#[from] BaseInvalidTransactionError),
     /// Sequencer client error.
@@ -53,7 +53,7 @@ impl AsEthApiError for BaseEthApiError {
     }
 }
 
-impl From<BaseEthApiError> for jsonrpsee_types::error::ErrorObject<'static> {
+impl From<BaseEthApiError> for reth_jsonrpsee_types::error::ErrorObject<'static> {
     fn from(err: BaseEthApiError) -> Self {
         match err {
             BaseEthApiError::Eth(err) => err.into(),
@@ -81,7 +81,7 @@ pub enum BaseInvalidTransactionError {
     MissingEnvelopedTx,
 }
 
-impl From<BaseInvalidTransactionError> for jsonrpsee_types::error::ErrorObject<'static> {
+impl From<BaseInvalidTransactionError> for reth_jsonrpsee_types::error::ErrorObject<'static> {
     fn from(err: BaseInvalidTransactionError) -> Self {
         match err {
             BaseInvalidTransactionError::DepositSystemTxPostRegolith
@@ -89,21 +89,6 @@ impl From<BaseInvalidTransactionError> for jsonrpsee_types::error::ErrorObject<'
             | BaseInvalidTransactionError::MissingEnvelopedTx => {
                 rpc_err(EthRpcErrorCode::TransactionRejected.code(), err.to_string(), None)
             }
-        }
-    }
-}
-
-impl TryFrom<BaseTransactionError> for BaseInvalidTransactionError {
-    type Error = InvalidTransaction;
-
-    fn try_from(err: BaseTransactionError) -> Result<Self, Self::Error> {
-        match err {
-            BaseTransactionError::DepositSystemTxPostRegolith => {
-                Ok(Self::DepositSystemTxPostRegolith)
-            }
-            BaseTransactionError::HaltedDepositPostRegolith => Ok(Self::HaltedDepositPostRegolith),
-            BaseTransactionError::MissingEnvelopedTx => Ok(Self::MissingEnvelopedTx),
-            BaseTransactionError::Base(err) => Err(err),
         }
     }
 }
@@ -116,15 +101,15 @@ pub enum SequencerClientError {
     HttpError(#[from] RpcError<TransportErrorKind>),
 }
 
-impl From<SequencerClientError> for jsonrpsee_types::error::ErrorObject<'static> {
+impl From<SequencerClientError> for reth_jsonrpsee_types::error::ErrorObject<'static> {
     fn from(err: SequencerClientError) -> Self {
         match err {
             SequencerClientError::HttpError(RpcError::ErrorResp(ErrorPayload {
                 code,
                 message,
                 data,
-            })) => jsonrpsee_types::error::ErrorObject::owned(code as i32, message, data),
-            err => jsonrpsee_types::error::ErrorObject::owned(
+            })) => reth_jsonrpsee_types::error::ErrorObject::owned(code as i32, message, data),
+            err => reth_jsonrpsee_types::error::ErrorObject::owned(
                 INTERNAL_ERROR_CODE,
                 err.to_string(),
                 None::<String>,
@@ -133,32 +118,15 @@ impl From<SequencerClientError> for jsonrpsee_types::error::ErrorObject<'static>
     }
 }
 
-impl<T> From<EVMError<T, BaseTransactionError>> for BaseEthApiError
-where
-    T: Into<EthApiError>,
-{
-    fn from(error: EVMError<T, BaseTransactionError>) -> Self {
-        match error {
-            EVMError::Transaction(err) => match err.try_into() {
-                Ok(err) => Self::InvalidTransaction(err),
-                Err(err) => Self::Eth(EthApiError::InvalidTransaction(err.into())),
-            },
-            EVMError::Database(err) => Self::Eth(err.into()),
-            EVMError::Header(err) => Self::Eth(err.into()),
-            EVMError::Custom(err) => Self::Eth(EthApiError::EvmCustom(err)),
-            EVMError::CustomAny(err) => Self::Eth(EthApiError::EvmCustom(err.to_string())),
-        }
+impl From<BlockExecutionError> for BaseEthApiError {
+    fn from(err: BlockExecutionError) -> Self {
+        Self::Eth(err.into())
     }
 }
 
-impl FromEvmHalt<BaseHaltReason> for BaseEthApiError {
-    fn from_evm_halt(halt: BaseHaltReason, gas_limit: u64) -> Self {
-        match halt {
-            BaseHaltReason::FailedDeposit => {
-                BaseInvalidTransactionError::HaltedDepositPostRegolith.into()
-            }
-            BaseHaltReason::Base(halt) => EthApiError::from_evm_halt(halt, gas_limit).into(),
-        }
+impl FromEvmHalt<InstrStop> for BaseEthApiError {
+    fn from_evm_halt(halt: InstrStop, gas_limit: u64) -> Self {
+        EthApiError::from_evm_halt(halt, gas_limit).into()
     }
 }
 

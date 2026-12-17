@@ -1,7 +1,7 @@
 //! Reth version initialization utilities.
 
 use reth_node_core::version::{
-    RethCliVersionConsts, default_reth_version_metadata, try_init_version_metadata,
+    RethCliVersionConsts, try_init_version_metadata, unknown_version_metadata,
 };
 
 /// Reth version initialization for Base execution layer binaries.
@@ -18,7 +18,7 @@ impl Version {
     ///
     /// Panics if unable to initialize version metadata.
     pub fn init_reth(version: &'static str, pkg_name: &'static str) {
-        let default = default_reth_version_metadata();
+        let default = unknown_version_metadata();
         let client_version = format!("base/v{version}");
 
         try_init_version_metadata(RethCliVersionConsts {

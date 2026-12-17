@@ -32,7 +32,7 @@ use reth_provider::{
 };
 use reth_trie_common::{
     ExecutionWitnessMode, HashedPostState, HashedStorage, MultiProofTargets, MultiProofTargetsV2,
-    TrieInput,
+    TrieInputSorted,
 };
 use tempfile::TempDir;
 
@@ -160,7 +160,7 @@ fn proof_acquires_one_tx_per_call() {
     let (address, slots) = seed_layout().into_iter().next().expect("seed");
 
     assert_tx_acquisitions(&storage, 1, "proof", || {
-        provider.proof(TrieInput::default(), address, &slots).expect("proof");
+        provider.proof(address, &slots).expect("proof");
     });
 }
 
@@ -170,7 +170,7 @@ fn multiproof_acquires_one_tx_per_call() {
     let provider = BaseProofsStateProviderRef::new(Box::<NoopProvider>::default(), &storage, 0);
 
     assert_tx_acquisitions(&storage, 1, "multiproof", || {
-        provider.multiproof(TrieInput::default(), full_targets()).expect("multiproof");
+        provider.multiproof(TrieInputSorted::default(), full_targets()).expect("multiproof");
     });
 }
 
@@ -192,9 +192,24 @@ fn multiproof_v2_uses_one_snapshot_and_matches_account_proofs() {
     });
     let proof = proof.unwrap();
     for (address, slots) in seed_layout() {
-        let expected = provider.proof(TrieInput::default(), address, &slots).unwrap();
+        let expected = provider.proof(address, &slots).unwrap();
         assert_eq!(proof.account_proof(address, &slots).unwrap(), expected);
     }
+}
+
+#[test]
+fn canonical_witness_omits_empty_root_and_orders_nodes() {
+    let (_dir, storage) = setup();
+    let provider = BaseProofsStateProviderRef::new(Box::<NoopProvider>::default(), &storage, 0);
+    assert!(
+        provider
+            .witness(HashedPostState::default(), ExecutionWitnessMode::Canonical)
+            .unwrap()
+            .is_empty()
+    );
+    let nodes = provider.witness(full_post_state(), ExecutionWitnessMode::Canonical).unwrap();
+    assert!(!nodes.is_empty());
+    assert!(nodes.is_sorted());
 }
 
 #[test]
@@ -203,13 +218,7 @@ fn witness_acquires_one_tx_per_call() {
     let provider = BaseProofsStateProviderRef::new(Box::<NoopProvider>::default(), &storage, 0);
 
     assert_tx_acquisitions(&storage, 1, "witness", || {
-        provider
-            .witness(
-                TrieInput::from_state(full_post_state()),
-                full_post_state(),
-                ExecutionWitnessMode::default(),
-            )
-            .expect("witness");
+        provider.witness(full_post_state(), ExecutionWitnessMode::default()).expect("witness");
     });
 }
 
@@ -228,13 +237,15 @@ fn state_root_acquires_one_tx_per_call() {
 
     assert_tx_acquisitions(&storage, 1, "state_root_from_nodes", || {
         provider
-            .state_root_from_nodes(TrieInput::from_state(full_post_state()))
+            .state_root_from_nodes(TrieInputSorted::from_state(full_post_state().into_sorted()))
             .expect("state_root_from_nodes");
     });
 
     assert_tx_acquisitions(&storage, 1, "state_root_from_nodes_with_updates", || {
         provider
-            .state_root_from_nodes_with_updates(TrieInput::from_state(full_post_state()))
+            .state_root_from_nodes_with_updates(TrieInputSorted::from_state(
+                full_post_state().into_sorted(),
+            ))
             .expect("state_root_from_nodes_with_updates");
     });
 }
@@ -286,8 +297,8 @@ fn back_to_back_calls_acquire_one_tx_each() {
     let (address, slots) = seed_layout().into_iter().next().expect("seed");
 
     let before = storage.tx_acquisitions();
-    provider.proof(TrieInput::default(), address, &slots).expect("proof 1");
-    provider.proof(TrieInput::default(), address, &slots).expect("proof 2");
+    provider.proof(address, &slots).expect("proof 1");
+    provider.proof(address, &slots).expect("proof 2");
     let delta = storage.tx_acquisitions() - before;
     assert_eq!(delta, 2, "two proof calls should acquire exactly two transactions, got {delta}");
 }
@@ -313,7 +324,7 @@ fn concurrent_calls_acquire_one_tx_per_request() {
                         &storage,
                         0,
                     );
-                    provider.proof(TrieInput::default(), address, &slots).expect("proof")
+                    provider.proof(address, &slots).expect("proof")
                 })
             })
             .collect();

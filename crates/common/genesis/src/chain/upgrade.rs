@@ -61,7 +61,7 @@ hardfork!(
     ///
     /// This single enum spans two domains:
     /// - the **execution fork ladder** ([`BaseUpgrade::EXECUTION_VARIANTS`]) that maps onto the
-    ///   reth/revm hardfork schedule, and
+    ///   Reth/EVM2 hardfork schedule, and
     /// - the **contract-backed upgrade set** ([`BaseUpgrade::CONTRACT_VARIANTS`]) that is keyed by
     ///   the L1 upgrade-signal contract `hardforkId` strings and the genesis [`UpgradeConfig`]
     ///   timestamp fields.
@@ -134,7 +134,7 @@ impl BaseUpgrade {
 
     /// The execution fork ladder, in activation order.
     ///
-    /// These are the upgrades that participate in the reth/revm hardfork schedule. Excludes the
+    /// These are the upgrades that participate in the Reth/EVM2 hardfork schedule. Excludes the
     /// contract-only [`Delta`](Self::Delta) and [`PectraBlobSchedule`](Self::PectraBlobSchedule)
     /// upgrades, and [`Zenith`](Self::Zenith), which does not yet change EVM execution.
     pub const EXECUTION_VARIANTS: [Self; 14] = [

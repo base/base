@@ -1,80 +1,25 @@
-use alloy_evm::precompiles::PrecompilesMap;
 use alloy_primitives::Address;
 use base_common_chains::BaseUpgradeExt;
 use base_common_genesis::{BaseFeature, BaseUpgrade};
 use base_precompile_storage::StorageFeatures;
-use revm::{
-    handler::EthPrecompiles,
-    precompile::{self, Precompiles, bn254, modexp, secp256r1},
-    primitives::{OnceLock, hardfork::SpecId},
-};
+use evm2::{EvmTypes, Precompiles, SpecId, precompiles::P256VERIFY};
 
 use crate::{
     ActivationAdminConfig, ActivationRegistry, B20Factory, BasePrecompileSpec, BerylLookup,
-    NoopPrecompileCallObserver, PolicyRegistryPrecompile, PrecompileCallObserver,
+    NoopPrecompileCallObserver, PolicyRegistryPrecompile, PrecompileCallObserver, PrecompilesMap,
     UpgradeGatedStorageFeatures, bls12_381, bn254_pair,
 };
 
-/// Static Base precompile table for a [`BasePrecompileSpec`].
-///
-/// This type selects the fork's Ethereum-style precompiles. It is not a
-/// [`revm::handler::PrecompileProvider`]. Call [`Self::install`] or
-/// [`Self::install_with_observer`] to build the executable [`PrecompilesMap`].
+/// Fork selection and native precompile configuration for an EVM2 provider.
 #[derive(Debug, Clone)]
 pub struct BasePrecompiles<S = BaseUpgrade> {
-    /// Inner static Ethereum-style precompile table.
-    inner: EthPrecompiles,
-    /// Spec id of the precompile table.
     spec: S,
-    /// Activation registry admin address.
     activation_admin_address: Option<Address>,
 }
-
 impl<S: BasePrecompileSpec> BasePrecompiles<S> {
-    /// Create the static precompile table for the given spec.
-    ///
-    /// The returned value does not include Beryl or later dynamic precompiles.
-    /// Call [`Self::install`] before using the set for EVM execution.
-    #[inline]
-    pub fn new_with_spec(spec: S) -> Self {
-        let upgrade = spec.upgrade();
-        // Cache each resolved execution spec once. Feature selection and table cloning stay
-        // out of the per-EVM hot path, while each Base rule remains independently selected.
-        static INSTANCES: [OnceLock<Precompiles>; BaseUpgrade::VARIANTS.len()] =
-            [const { OnceLock::new() }; BaseUpgrade::VARIANTS.len()];
-        let precompiles = INSTANCES[upgrade as usize].get_or_init(|| {
-            let mut precompiles = Precompiles::new(Self::eth_spec(upgrade).into()).clone();
-            if upgrade.is_feature_enabled(BaseFeature::RepricedP256Precompile) {
-                precompiles.extend([secp256r1::P256VERIFY_OSAKA]);
-            } else if upgrade.is_feature_enabled(BaseFeature::Rip7212Precompile) {
-                precompiles.extend([secp256r1::P256VERIFY]);
-            }
-            if upgrade.is_feature_enabled(BaseFeature::TightBn254PairingInputLimit) {
-                precompiles.extend([bn254_pair::JOVIAN]);
-            } else if upgrade.is_feature_enabled(BaseFeature::Bn254PairingInputLimit) {
-                precompiles.extend([bn254_pair::GRANITE]);
-            }
-            if upgrade.is_feature_enabled(BaseFeature::TightBlsInputLimits) {
-                precompiles.extend([
-                    bls12_381::JOVIAN_G1_MSM,
-                    bls12_381::JOVIAN_G2_MSM,
-                    bls12_381::JOVIAN_PAIRING,
-                ]);
-            } else if upgrade.is_feature_enabled(BaseFeature::BlsInputLimits) {
-                precompiles.extend([
-                    bls12_381::ISTHMUS_G1_MSM,
-                    bls12_381::ISTHMUS_G2_MSM,
-                    bls12_381::ISTHMUS_PAIRING,
-                ]);
-            }
-            precompiles
-        });
-
-        Self {
-            inner: EthPrecompiles { precompiles, spec: SpecId::default() },
-            spec,
-            activation_admin_address: None,
-        }
+    /// Selects the upgrade without installing native precompiles.
+    pub const fn new_with_spec(spec: S) -> Self {
+        Self { spec, activation_admin_address: None }
     }
 
     /// Sets the activation registry admin address.
@@ -102,111 +47,44 @@ impl<S: BasePrecompileSpec> BasePrecompiles<S> {
         upgrade.into_eth_spec()
     }
 
-    /// Precompiles getter.
-    #[inline]
-    pub const fn precompiles(&self) -> &'static Precompiles {
-        self.inner.precompiles
+    /// Ethereum table with Base's fork-specific cryptographic precompiles.
+    pub fn precompiles<T: EvmTypes>(&self) -> Precompiles<T> {
+        let upgrade = self.spec.upgrade();
+        let mut stock = Precompiles::base(Self::eth_spec(upgrade));
+        if upgrade.is_feature_enabled(BaseFeature::Rip7212Precompile)
+            && !upgrade.is_feature_enabled(BaseFeature::RepricedP256Precompile)
+        {
+            stock.as_map_mut().insert(P256VERIFY());
+        }
+        if upgrade.is_feature_enabled(BaseFeature::TightBn254PairingInputLimit) {
+            stock.as_map_mut().insert(bn254_pair::jovian());
+        } else if upgrade.is_feature_enabled(BaseFeature::Bn254PairingInputLimit) {
+            stock.as_map_mut().insert(bn254_pair::granite());
+        }
+        if upgrade.is_feature_enabled(BaseFeature::TightBlsInputLimits) {
+            for p in [
+                bls12_381::jovian_g1_msm(),
+                bls12_381::jovian_g2_msm(),
+                bls12_381::jovian_pairing(),
+            ] {
+                stock.as_map_mut().insert(p);
+            }
+        } else if upgrade.is_feature_enabled(BaseFeature::BlsInputLimits) {
+            for p in [
+                bls12_381::isthmus_g1_msm(),
+                bls12_381::isthmus_g2_msm(),
+                bls12_381::isthmus_pairing(),
+            ] {
+                stock.as_map_mut().insert(p);
+            }
+        }
+        stock
     }
-
-    /// Returns precompiles for Fjord spec.
-    pub fn fjord() -> &'static Precompiles {
-        static INSTANCE: OnceLock<Precompiles> = OnceLock::new();
-        INSTANCE.get_or_init(|| {
-            let mut precompiles = Precompiles::cancun().clone();
-            // RIP-7212: secp256r1 P256verify
-            precompiles.extend([secp256r1::P256VERIFY]);
-            precompiles
-        })
-    }
-
-    /// Returns precompiles for Granite spec.
-    pub fn granite() -> &'static Precompiles {
-        static INSTANCE: OnceLock<Precompiles> = OnceLock::new();
-        INSTANCE.get_or_init(|| {
-            let mut precompiles = Self::fjord().clone();
-            // Restrict bn254Pairing input size
-            precompiles.extend([bn254_pair::GRANITE]);
-            precompiles
-        })
-    }
-
-    /// Returns precompiles for Isthmus spec.
-    pub fn isthmus() -> &'static Precompiles {
-        static INSTANCE: OnceLock<Precompiles> = OnceLock::new();
-        INSTANCE.get_or_init(|| {
-            let mut precompiles = Self::granite().clone();
-            // Prague bls12 precompiles
-            precompiles.extend(precompile::bls12_381::precompiles());
-            // Isthmus bls12 precompile modifications
-            precompiles.extend([
-                bls12_381::ISTHMUS_G1_MSM,
-                bls12_381::ISTHMUS_G2_MSM,
-                bls12_381::ISTHMUS_PAIRING,
-            ]);
-            precompiles
-        })
-    }
-
-    /// Returns precompiles for Jovian spec.
-    pub fn jovian() -> &'static Precompiles {
-        static INSTANCE: OnceLock<Precompiles> = OnceLock::new();
-        INSTANCE.get_or_init(|| {
-            let mut precompiles = Self::isthmus().clone();
-
-            let mut to_remove = Precompiles::default();
-            to_remove.extend([
-                bn254::pair::ISTANBUL,
-                bls12_381::ISTHMUS_G1_MSM,
-                bls12_381::ISTHMUS_G2_MSM,
-                bls12_381::ISTHMUS_PAIRING,
-            ]);
-
-            // Replace the 4 variable-input precompiles with Jovian versions (reduced limits)
-            precompiles.difference(&to_remove);
-
-            precompiles.extend([
-                bn254_pair::JOVIAN,
-                bls12_381::JOVIAN_G1_MSM,
-                bls12_381::JOVIAN_G2_MSM,
-                bls12_381::JOVIAN_PAIRING,
-            ]);
-
-            precompiles
-        })
-    }
-
-    /// Returns precompiles for the Base Azul spec.
-    pub fn azul() -> &'static Precompiles {
-        static INSTANCE: OnceLock<Precompiles> = OnceLock::new();
-        INSTANCE.get_or_init(|| {
-            let mut precompiles = Self::jovian().clone();
-
-            // Base Azul adopts Osaka pricing and bounds for MODEXP and P256VERIFY.
-            precompiles.extend([modexp::OSAKA, secp256r1::P256VERIFY_OSAKA]);
-
-            precompiles
-        })
-    }
-
-    /// Returns precompiles for the Base Beryl spec.
-    ///
-    /// Static precompiles are the same as Azul; Beryl adds dynamic precompiles at install time.
-    pub fn beryl() -> &'static Precompiles {
-        Self::azul()
-    }
-
-    /// Returns precompiles for the Base Cobalt spec.
-    ///
-    /// Cobalt shares Beryl's static precompiles and updates dynamic ones at install time.
-    pub fn cobalt() -> &'static Precompiles {
-        Self::beryl()
-    }
-
     /// Builds a [`PrecompilesMap`] with all Base precompiles for this spec installed.
     ///
     /// For Beryl and later, this also installs the dynamic token and registry precompiles.
     #[must_use = "install returns the PrecompilesMap containing all installed Base precompiles"]
-    pub fn install(self) -> PrecompilesMap {
+    pub fn install<T: EvmTypes>(self) -> PrecompilesMap<T> {
         self.install_with_observer(NoopPrecompileCallObserver)
     }
 
@@ -214,7 +92,7 @@ impl<S: BasePrecompileSpec> BasePrecompiles<S> {
     ///
     /// For Beryl and later, this also installs the dynamic token and registry precompiles.
     #[must_use = "install_with_observer returns the PrecompilesMap containing all installed Base precompiles"]
-    pub fn install_with_observer<O>(self, observer: O) -> PrecompilesMap
+    pub fn install_with_observer<T: EvmTypes, O>(self, observer: O) -> PrecompilesMap<T>
     where
         O: PrecompileCallObserver,
     {
@@ -268,9 +146,13 @@ mod tests {
     use alloy_primitives::{Address, B256, address};
     use base_common_genesis::BaseUpgrade;
     use base_precompile_storage::StorageFeatures;
-    use revm::{
-        precompile::{Precompiles, bls12_381_const, bn254, modexp, secp256r1},
-        primitives::eip7823,
+    use evm2::{
+        BaseEvmTypes, Evm, PrecompileError, Precompiles, SpecId,
+        ethereum::ethereum_tx_registry,
+        evm::{InMemoryDB, PrewarmSet},
+        interpreter::{GasTracker, Message},
+        precompile::PrecompileProvider,
+        precompiles::{Precompile, PrecompileResult, modexp, secp256r1},
     };
     use rstest::rstest;
 
@@ -289,7 +171,7 @@ mod tests {
 
     fn oversized_modexp_input() -> Vec<u8> {
         let mut input = Vec::with_capacity(96);
-        input.extend_from_slice(&encode_length(eip7823::INPUT_SIZE_LIMIT + 1));
+        input.extend_from_slice(&encode_length(MODEXP_LIMIT + 1));
         input.extend_from_slice(&encode_length(0));
         input.extend_from_slice(&encode_length(1));
         input
@@ -304,241 +186,105 @@ mod tests {
         input
     }
 
-    fn assert_precompile_accepts_input_len(
-        precompiles: &Precompiles,
-        address: Address,
-        input_len: usize,
-    ) {
-        let precompile = precompiles.get(&address).unwrap();
-        let input = vec![0u8; input_len];
-        assert!(
-            precompile.execute(&input, u64::MAX, 0).is_ok(),
-            "precompile {address} should succeed at max input size"
+    fn execute(p: Precompile, input: &[u8], limit: u64) -> (PrecompileResult, u64) {
+        let spec = SpecId::OSAKA;
+        let mut evm = Evm::<BaseEvmTypes>::new(
+            spec,
+            Default::default(),
+            ethereum_tx_registry(spec),
+            InMemoryDB::default(),
+            Precompiles::base(spec),
         );
+        let message = Message::<BaseEvmTypes> {
+            call_target: p.address(),
+            destination: p.address(),
+            input: alloy_primitives::Bytes::copy_from_slice(input).into(),
+            ..Default::default()
+        };
+        let mut gas = GasTracker::new(limit);
+        let output = (p.run())(&mut evm, &message, &mut gas);
+        (output, gas.spent())
     }
-
-    fn assert_jovian_input_limits_accept_max(spec: BaseUpgrade) {
-        let precompiles = BasePrecompiles::new_with_spec(spec);
-
-        assert_precompile_accepts_input_len(
-            precompiles.precompiles(),
-            bn254::pair::ADDRESS,
-            bn254_pair::JOVIAN_MAX_INPUT_SIZE,
-        );
-        assert_precompile_accepts_input_len(
-            precompiles.precompiles(),
-            bls12_381_const::G1_MSM_ADDRESS,
-            bls12_381::JOVIAN_G1_MSM_MAX_INPUT_SIZE,
-        );
-        assert_precompile_accepts_input_len(
-            precompiles.precompiles(),
-            bls12_381_const::G2_MSM_ADDRESS,
-            bls12_381::JOVIAN_G2_MSM_MAX_INPUT_SIZE,
-        );
-        assert_precompile_accepts_input_len(
-            precompiles.precompiles(),
-            bls12_381_const::PAIRING_ADDRESS,
-            bls12_381::JOVIAN_PAIRING_MAX_INPUT_SIZE,
-        );
-    }
-
-    fn assert_jovian_input_limits(spec: BaseUpgrade) {
-        let precompiles = BasePrecompiles::new_with_spec(spec);
-        let bn254_pair_precompile = precompiles.precompiles().get(&bn254::pair::ADDRESS).unwrap();
-
-        let mut bad_input_len = bn254_pair::JOVIAN_MAX_INPUT_SIZE + 1;
-        assert!(bad_input_len < bn254_pair::GRANITE_MAX_INPUT_SIZE);
-        let input = vec![0u8; bad_input_len];
-        assert!(matches!(
-            bn254_pair_precompile.execute(&input, u64::MAX, 0),
-            Ok(output) if output.halt_reason().is_some()
-        ));
-
-        let g1_msm = precompiles.precompiles().get(&bls12_381_const::G1_MSM_ADDRESS).unwrap();
-        bad_input_len = bls12_381::JOVIAN_G1_MSM_MAX_INPUT_SIZE + 1;
-        assert!(bad_input_len < bls12_381::ISTHMUS_G1_MSM_MAX_INPUT_SIZE);
-        let input = vec![0u8; bad_input_len];
-        assert!(matches!(
-            g1_msm.execute(&input, u64::MAX, 0),
-            Ok(output) if output.halt_reason().is_some()
-        ));
-
-        let g2_msm = precompiles.precompiles().get(&bls12_381_const::G2_MSM_ADDRESS).unwrap();
-        bad_input_len = bls12_381::JOVIAN_G2_MSM_MAX_INPUT_SIZE + 1;
-        assert!(bad_input_len < bls12_381::ISTHMUS_G2_MSM_MAX_INPUT_SIZE);
-        let input = vec![0u8; bad_input_len];
-        assert!(matches!(
-            g2_msm.execute(&input, u64::MAX, 0),
-            Ok(output) if output.halt_reason().is_some()
-        ));
-
-        let pairing = precompiles.precompiles().get(&bls12_381_const::PAIRING_ADDRESS).unwrap();
-        bad_input_len = bls12_381::JOVIAN_PAIRING_MAX_INPUT_SIZE + 1;
-        assert!(bad_input_len < bls12_381::ISTHMUS_PAIRING_MAX_INPUT_SIZE);
-        let input = vec![0u8; bad_input_len];
-        assert!(matches!(
-            pairing.execute(&input, u64::MAX, 0),
-            Ok(output) if output.halt_reason().is_some()
-        ));
-    }
-
     #[test]
-    fn test_get_jovian_precompile_at_max_input_len() {
-        assert_jovian_input_limits_accept_max(BaseUpgrade::Jovian);
-    }
-
-    #[test]
-    fn test_get_jovian_precompile_with_bad_input_len() {
-        assert_jovian_input_limits(BaseUpgrade::Jovian);
-    }
-
-    #[test]
-    fn test_get_azul_precompile_at_max_input_len() {
-        assert_jovian_input_limits_accept_max(BaseUpgrade::Azul);
-    }
-
-    #[test]
-    fn test_get_azul_precompile_with_bad_input_len() {
-        assert_jovian_input_limits(BaseUpgrade::Azul);
-    }
-
-    #[test]
-    fn test_get_azul_precompile_with_osaka_rules() {
-        let jovian_precompiles = BasePrecompiles::new_with_spec(BaseUpgrade::Jovian);
-        let azul_precompiles = BasePrecompiles::new_with_spec(BaseUpgrade::Azul);
-
-        let jovian_p256 =
-            jovian_precompiles.precompiles().get(secp256r1::P256VERIFY.address()).unwrap();
-        let azul_p256 =
-            azul_precompiles.precompiles().get(secp256r1::P256VERIFY_OSAKA.address()).unwrap();
-
-        assert!(matches!(
-            jovian_p256.execute(&[], 5_000, 0),
-            Ok(output) if output.gas_used == secp256r1::P256VERIFY_BASE_GAS_FEE
-        ));
-        assert!(
-            matches!(azul_p256.execute(&[], 5_000, 0), Ok(output) if output.halt_reason().is_some())
-        );
-
-        let jovian_modexp = jovian_precompiles.precompiles().get(modexp::BERLIN.address()).unwrap();
-        let azul_modexp = azul_precompiles.precompiles().get(modexp::OSAKA.address()).unwrap();
-        let oversized_input = oversized_modexp_input();
-
-        assert!(jovian_modexp.execute(&oversized_input, u64::MAX, 0).is_ok());
-        assert!(matches!(
-            azul_modexp.execute(&oversized_input, u64::MAX, 0),
-            Ok(output) if output.halt_reason().is_some()
-        ));
-    }
-
-    #[test]
-    fn test_cancun_precompiles_in_fjord() {
-        // additional to cancun, fjord has p256verify
-        assert_eq!(TestPrecompiles::fjord().difference(Precompiles::cancun()).len(), 1)
-    }
-
-    #[test]
-    fn test_cancun_precompiles_in_granite() {
-        // granite has p256verify (fjord)
-        // granite has modification of cancun's bn254 pair (doesn't count as new precompile)
-        assert_eq!(TestPrecompiles::granite().difference(Precompiles::cancun()).len(), 1)
-    }
-
-    #[test]
-    fn test_prague_precompiles_in_isthmus() {
-        let new_prague_precompiles = Precompiles::prague().difference(Precompiles::cancun());
-
-        // isthmus contains all precompiles that were new in prague, without modifications
-        assert!(new_prague_precompiles.difference(TestPrecompiles::isthmus()).is_empty())
-    }
-
-    #[test]
-    fn test_prague_precompiles_in_jovian() {
-        let new_prague_precompiles = Precompiles::prague().difference(Precompiles::cancun());
-
-        // jovian contains all precompiles that were new in prague, without modifications
-        assert!(new_prague_precompiles.difference(TestPrecompiles::jovian()).is_empty())
-    }
-
-    #[test]
-    fn test_isthmus_precompiles_in_jovian() {
-        let new_isthmus_precompiles = TestPrecompiles::isthmus().difference(Precompiles::cancun());
-
-        // jovian contains all precompiles that were new in isthmus, without modifications
-        assert!(new_isthmus_precompiles.difference(TestPrecompiles::jovian()).is_empty())
-    }
-
-    #[test]
-    fn test_default_precompiles_matches_latest() {
-        let latest = BasePrecompiles::new_with_spec(BaseUpgrade::LATEST).inner.precompiles;
-        let default = TestPrecompiles::default().inner.precompiles;
-        assert_eq!(latest.len(), default.len());
-
-        let intersection = default.intersection(latest);
-        assert_eq!(intersection.len(), latest.len())
-    }
-
-    #[test]
-    fn test_all_base_upgrades_have_precompile_sets() {
-        for upgrade in BaseUpgrade::VARIANTS {
-            let _ = BasePrecompiles::new_with_spec(*upgrade);
-        }
-    }
-
-    #[test]
-    fn feature_selected_precompiles_match_historical_execution() {
-        for &upgrade in BaseUpgrade::VARIANTS {
-            let historical = match upgrade {
-                BaseUpgrade::Bedrock
-                | BaseUpgrade::Regolith
-                | BaseUpgrade::Canyon
-                | BaseUpgrade::Delta
-                | BaseUpgrade::Ecotone => {
-                    Precompiles::new(TestPrecompiles::eth_spec(upgrade).into())
-                }
-                BaseUpgrade::Fjord => TestPrecompiles::fjord(),
-                BaseUpgrade::Granite | BaseUpgrade::Holocene | BaseUpgrade::PectraBlobSchedule => {
-                    TestPrecompiles::granite()
-                }
-                BaseUpgrade::Isthmus => TestPrecompiles::isthmus(),
-                BaseUpgrade::Jovian => TestPrecompiles::jovian(),
-                _ => TestPrecompiles::azul(),
-            };
-            let selected = TestPrecompiles::new_with_spec(upgrade);
-            assert_eq!(selected.precompiles().len(), historical.len());
-            for address in historical.addresses() {
-                let expected = historical.get(address).unwrap();
-                let actual = selected.precompiles().get(address).unwrap();
-                for input in [&[][..], &[0u8; 192][..]] {
-                    for gas in [0, 5_000, 1_000_000] {
-                        assert_eq!(
-                            actual.execute(input, gas, 0),
-                            expected.execute(input, gas, 0),
-                            "{upgrade:?} precompile {address} at gas {gas}"
-                        );
-                    }
-                }
+    fn jovian_limits_apply_through_azul() {
+        for upgrade in [BaseUpgrade::Jovian, BaseUpgrade::Azul] {
+            let stock = BasePrecompiles::new_with_spec(upgrade).precompiles::<BaseEvmTypes>();
+            for (last, limit) in [
+                (8, bn254_pair::JOVIAN_MAX_INPUT_SIZE),
+                (12, bls12_381::JOVIAN_G1_MSM_MAX_INPUT_SIZE),
+                (14, bls12_381::JOVIAN_G2_MSM_MAX_INPUT_SIZE),
+                (15, bls12_381::JOVIAN_PAIRING_MAX_INPUT_SIZE),
+            ] {
+                let p = stock.as_map().get(&Address::with_last_byte(last)).unwrap();
+                assert!(execute(p.clone(), &vec![0; limit], u64::MAX).0.is_ok());
+                assert!(matches!(
+                    execute(p, &vec![0; limit + 1], u64::MAX).0,
+                    Err(PrecompileError::Halt(_))
+                ));
             }
         }
     }
-
+    #[test]
+    fn azul_activates_osaka_pricing() {
+        for (upgrade, osaka) in [(BaseUpgrade::Jovian, false), (BaseUpgrade::Azul, true)] {
+            let stock = BasePrecompiles::new_with_spec(upgrade).precompiles::<BaseEvmTypes>();
+            let p = stock.as_map().get(&P256).unwrap();
+            assert_eq!(execute(p, &[], 5000).0.is_err(), osaka);
+            let p = stock.as_map().get(&Address::with_last_byte(5)).unwrap();
+            assert_eq!(execute(p, &oversized_modexp_input(), u64::MAX).0.is_err(), osaka);
+        }
+    }
+    const P256: Address = address!("0000000000000000000000000000000000000100");
+    #[test]
+    fn historical_precompile_sets() {
+        for &upgrade in BaseUpgrade::VARIANTS {
+            let stock = BasePrecompiles::new_with_spec(upgrade).precompiles::<BaseEvmTypes>();
+            let eth = Precompiles::<BaseEvmTypes>::base(BasePrecompiles::<BaseUpgrade>::eth_spec(
+                upgrade,
+            ));
+            assert!(eth.as_map().addresses().all(|addr| stock.as_map().contains(&addr)));
+            let p256 = !matches!(
+                upgrade,
+                BaseUpgrade::Bedrock
+                    | BaseUpgrade::Regolith
+                    | BaseUpgrade::Canyon
+                    | BaseUpgrade::Delta
+                    | BaseUpgrade::Ecotone
+            );
+            assert_eq!(stock.as_map().contains(&P256), p256);
+            assert_eq!(
+                stock.as_map().len(),
+                eth.as_map().len() + usize::from(p256 && !eth.as_map().contains(&P256))
+            );
+        }
+    }
+    #[test]
+    fn default_matches_latest() {
+        let latest =
+            BasePrecompiles::new_with_spec(BaseUpgrade::LATEST).precompiles::<BaseEvmTypes>();
+        let default = TestPrecompiles::default().precompiles::<BaseEvmTypes>();
+        assert_eq!(latest.as_map().len(), default.as_map().len());
+        assert!(latest.as_map().addresses().all(|addr| default.as_map().contains(&addr)));
+    }
+    const MODEXP_LIMIT: usize = 1024;
     #[test]
     fn test_modexp_eip7823_boundary() {
-        let input_ok = modexp_input(eip7823::INPUT_SIZE_LIMIT, 1, 1);
+        let input_ok = modexp_input(MODEXP_LIMIT, 1, 1);
         assert!(
-            modexp::osaka_run(&input_ok, u64::MAX).is_ok(),
+            modexp::run_osaka(&input_ok, &mut GasTracker::new(u64::MAX)).is_ok(),
             "base_len=1024 should not hit size limit"
         );
 
-        let input_too_large = modexp_input(eip7823::INPUT_SIZE_LIMIT + 1, 1, 1);
-        assert!(modexp::osaka_run(&input_too_large, u64::MAX).is_err());
+        let input_too_large = modexp_input(MODEXP_LIMIT + 1, 1, 1);
+        assert!(modexp::run_osaka(&input_too_large, &mut GasTracker::new(u64::MAX)).is_err());
     }
 
     #[test]
     fn test_modexp_eip7823_all_fields_at_limit() {
-        let limit = eip7823::INPUT_SIZE_LIMIT;
+        let limit = MODEXP_LIMIT;
         assert!(
-            modexp::osaka_run(&modexp_input(limit, limit, limit), u64::MAX).is_ok(),
+            modexp::run_osaka(&modexp_input(limit, limit, limit), &mut GasTracker::new(u64::MAX))
+                .is_ok(),
             "all fields at limit should not trigger size error"
         );
     }
@@ -546,45 +292,64 @@ mod tests {
     #[test]
     fn test_modexp_eip7883_min_gas_increase() {
         let input = modexp_input(2, 3, 5);
-        let berlin = modexp::berlin_run(&input, u64::MAX).unwrap();
-        let osaka = modexp::osaka_run(&input, u64::MAX).unwrap();
+        let mut berlin = GasTracker::new(u64::MAX);
+        modexp::run_berlin(&input, &mut berlin).unwrap();
+        let mut osaka = GasTracker::new(u64::MAX);
+        modexp::run_osaka(&input, &mut osaka).unwrap();
 
-        assert!(berlin.gas_used >= 200, "Berlin min gas is 200");
-        assert!(osaka.gas_used >= 500, "Osaka min gas is 500");
-        assert!(osaka.gas_used > berlin.gas_used, "Osaka gas should exceed Berlin gas");
+        assert!(berlin.spent() >= 200, "Berlin min gas is 200");
+        assert!(osaka.spent() >= 500, "Osaka min gas is 500");
+        assert!(osaka.spent() > berlin.spent(), "Osaka gas should exceed Berlin gas");
     }
 
     #[test]
     fn test_modexp_eip7883_larger_input_gas_increase() {
         let input = modexp_input(32, 32, 32);
-        let berlin = modexp::berlin_run(&input, u64::MAX).unwrap();
-        let osaka = modexp::osaka_run(&input, u64::MAX).unwrap();
-        assert!(osaka.gas_used > berlin.gas_used);
+        let mut berlin = GasTracker::new(u64::MAX);
+        modexp::run_berlin(&input, &mut berlin).unwrap();
+        let mut osaka = GasTracker::new(u64::MAX);
+        modexp::run_osaka(&input, &mut osaka).unwrap();
+        assert!(osaka.spent() > berlin.spent());
     }
 
     #[test]
     fn test_p256verify_osaka_exact_gas() {
-        assert!(matches!(
-            secp256r1::p256_verify_osaka(&[], 6_900),
-            Ok(output) if output.gas_used == 6_900
-        ));
-        assert!(secp256r1::p256_verify_osaka(&[], 6_899).is_err());
+        let mut osaka = GasTracker::new(6900);
+        secp256r1::run_osaka(&[], &mut osaka).unwrap();
+        assert_eq!(osaka.remaining(), 0);
+        assert!(secp256r1::run_osaka(&[], &mut GasTracker::new(6899)).is_err());
+        let mut original = GasTracker::new(6900);
+        secp256r1::run(&[], &mut original).unwrap();
+        assert_eq!(original.spent() * 2, osaka.spent());
     }
-
     #[test]
-    fn test_p256verify_gas_doubled() {
-        assert_eq!(
-            secp256r1::P256VERIFY_BASE_GAS_FEE_OSAKA,
-            secp256r1::P256VERIFY_BASE_GAS_FEE * 2
+    fn moves_are_atomic_and_preserve_fork_warmth() {
+        let mut provider =
+            BasePrecompiles::new_with_spec(BaseUpgrade::Beryl).install::<BaseEvmTypes>();
+        let source = B20FactoryStorage::ADDRESS;
+        let destination = Address::repeat_byte(0x42);
+        let id = provider.get(&source).unwrap();
+        assert!(
+            provider.move_precompiles(&[(source, destination), (destination, source)]).is_err()
         );
+        assert!(provider.contains(&source));
+        assert!(!provider.contains(&destination));
+        provider.move_precompiles(&[(source, destination)]).unwrap();
+        assert_eq!(provider.get(&destination), Some(id));
+        assert!(!provider.contains(&source));
+        let mut warm = PrewarmSet::new();
+        provider.warm_addresses(&mut warm);
+        assert!(warm.is_warm(&source));
+        assert!(!warm.is_warm(&destination));
     }
 
     #[test]
     fn install_preserves_base_precompile_set() {
-        let precompiles = BasePrecompiles::new_with_spec(BaseUpgrade::Jovian).install();
+        let precompiles =
+            BasePrecompiles::new_with_spec(BaseUpgrade::Jovian).install::<BaseEvmTypes>();
 
-        assert!(precompiles.get(&bn254::pair::ADDRESS).is_some());
-        assert!(precompiles.get(secp256r1::P256VERIFY.address()).is_some());
+        assert!(precompiles.get(&Address::with_last_byte(8)).is_some());
+        assert!(precompiles.get(&P256).is_some());
     }
 
     // Static table only. Factory, lookup, and registries
@@ -594,7 +359,8 @@ mod tests {
     #[case::cobalt(BaseUpgrade::Cobalt)]
     fn new_with_spec_omits_dynamic_precompiles(#[case] spec: BaseUpgrade) {
         let precompiles = BasePrecompiles::new_with_spec(spec);
-        let static_table = precompiles.precompiles();
+        let stock = precompiles.precompiles::<BaseEvmTypes>();
+        let static_table = stock.as_map();
         let (token, _) =
             B20Variant::Asset.compute_address(Address::repeat_byte(0x11), B256::repeat_byte(0x22));
 
@@ -609,7 +375,7 @@ mod tests {
     #[case::beryl(BaseUpgrade::Beryl, true)]
     #[case::cobalt(BaseUpgrade::Cobalt, true)]
     fn install_routes_b20_precompiles_by_fork(#[case] spec: BaseUpgrade, #[case] expected: bool) {
-        let precompiles = BasePrecompiles::new_with_spec(spec).install();
+        let precompiles = BasePrecompiles::new_with_spec(spec).install::<BaseEvmTypes>();
         let (token, _) =
             B20Variant::Asset.compute_address(Address::repeat_byte(0x11), B256::repeat_byte(0x22));
 
@@ -630,14 +396,16 @@ mod tests {
 
     #[test]
     fn activation_registry_is_not_installed_before_beryl() {
-        let precompiles = BasePrecompiles::new_with_spec(BaseUpgrade::Azul).install();
+        let precompiles =
+            BasePrecompiles::new_with_spec(BaseUpgrade::Azul).install::<BaseEvmTypes>();
 
         assert!(precompiles.get(&ActivationRegistryStorage::ADDRESS).is_none());
     }
 
     #[test]
     fn activation_registry_is_installed_at_beryl() {
-        let precompiles = BasePrecompiles::new_with_spec(BaseUpgrade::Beryl).install();
+        let precompiles =
+            BasePrecompiles::new_with_spec(BaseUpgrade::Beryl).install::<BaseEvmTypes>();
 
         assert!(precompiles.get(&ActivationRegistryStorage::ADDRESS).is_some());
     }
@@ -647,7 +415,7 @@ mod tests {
     #[case::denim(BaseUpgrade::Denim)]
     #[case::everest(BaseUpgrade::Everest)]
     fn former_nonce_and_transaction_context_addresses_are_unassigned(#[case] spec: BaseUpgrade) {
-        let precompiles = BasePrecompiles::new_with_spec(spec).install();
+        let precompiles = BasePrecompiles::new_with_spec(spec).install::<BaseEvmTypes>();
         assert!(precompiles.get(&address!("813000000000000000000000000000000000aa01")).is_none());
         assert!(precompiles.get(&address!("813000000000000000000000000000000000aa02")).is_none());
     }

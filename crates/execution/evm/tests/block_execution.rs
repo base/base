@@ -1,9 +1,9 @@
 //! Integration tests for Base block execution behavior.
 
-use std::{collections::HashMap, str::FromStr, sync::Arc};
+use std::{str::FromStr, sync::Arc};
 
 use alloy_consensus::{Block, BlockBody, Header, SignableTransaction, TxEip1559};
-use alloy_primitives::{Address, Signature, StorageKey, StorageValue, U256, address, b256, bytes};
+use alloy_primitives::{Address, Signature, StorageValue, U256, address, b256, bytes};
 use base_common_chains::BaseUpgrade;
 use base_common_consensus::{
     BaseReceipt, BaseTransactionSigned, Predeploys, SystemAddresses, TxDeposit,
@@ -12,11 +12,13 @@ use base_common_evm::BaseTime;
 use base_execution_chainspec::{BaseChainSpec, BaseChainSpecBuilder};
 use base_execution_evm::{BaseEvmConfig, BaseRethReceiptBuilder};
 use base_protocol::BaseTimeUpdateTx;
+use evm2::{AccountInfo, bytecode::Bytecode, evm::InMemoryDB};
 use reth_chainspec::{ForkCondition, MIN_TRANSACTION_GAS};
-use reth_evm::execute::{BasicBlockExecutor, Executor};
-use reth_primitives_traits::{Account, RecoveredBlock};
-use reth_revm::{database::StateProviderDatabase, test_utils::StateProviderTest};
-use reth_storage_api::StateProvider;
+use reth_evm::{
+    BlockExecutor, BlockExecutorFactory, CommitChanges, ConfigureEvm,
+    execute::{BasicBlockExecutor, Executor},
+};
+use reth_primitives_traits::{Recovered, RecoveredBlock};
 
 const BASE_TIME_READER: Address = address!("0x1000000000000000000000000000000000000000");
 const USER: Address = address!("0x1000000000000000000000000000000000000001");
@@ -24,28 +26,24 @@ const BLOCK_TIMESTAMP: u64 = 1_725;
 const PREVIOUS_MILLIS_PART: u16 = 200;
 const CURRENT_MILLIS_PART: u16 = 600;
 
-fn create_base_state_provider() -> StateProviderTest {
-    let mut db = StateProviderTest::default();
+fn create_base_state_provider() -> InMemoryDB {
+    let mut db = InMemoryDB::default();
 
-    let l1_block_contract_account = Account { balance: U256::ZERO, bytecode_hash: None, nonce: 1 };
-
-    let mut l1_block_storage = HashMap::default();
-    // base fee
-    l1_block_storage.insert(StorageKey::with_last_byte(1), StorageValue::from(1000000000));
-    // l1 fee overhead
-    l1_block_storage.insert(StorageKey::with_last_byte(5), StorageValue::from(188));
-    // l1 fee scalar
-    l1_block_storage.insert(StorageKey::with_last_byte(6), StorageValue::from(684000));
-    // l1 free scalars post ecotone
-    l1_block_storage.insert(
-        StorageKey::with_last_byte(3),
-        StorageValue::from_str(
-            "0x0000000000000000000000000000000000001db0000d27300000000000000005",
-        )
-        .unwrap(),
-    );
-
-    db.insert_account(Predeploys::L1_BLOCK_INFO, l1_block_contract_account, None, l1_block_storage);
+    db.insert_account_info(&Predeploys::L1_BLOCK_INFO, AccountInfo::default().with_nonce(1));
+    for (slot, value) in [
+        (1, StorageValue::from(1000000000)), // base fee
+        (5, StorageValue::from(188)),        // overhead
+        (6, StorageValue::from(684000)),     // scalar
+        (
+            3,
+            StorageValue::from_str(
+                "0x0000000000000000000000000000000000001db0000d27300000000000000005",
+            )
+            .unwrap(),
+        ), // Ecotone scalars
+    ] {
+        db.insert_account_storage(&Predeploys::L1_BLOCK_INFO, &U256::from(slot), &value);
+    }
 
     db
 }
@@ -56,37 +54,23 @@ fn evm_config(chain_spec: Arc<BaseChainSpec>) -> BaseEvmConfig {
 
 fn execute_same_block_base_time_read(getter_selector: [u8; 4]) -> U256 {
     let mut db = create_base_state_provider();
-    let mut base_time_storage = HashMap::default();
-    base_time_storage.insert(
-        StorageKey::from(BaseTime::ADMIN_SLOT.to_be_bytes::<32>()),
-        U256::from_be_slice(Predeploys::PROXY_ADMIN.as_slice()),
+    db.insert_account_info(
+        &Predeploys::BASE_TIME,
+        AccountInfo::default().with_code(Bytecode::new_raw(BaseTime::proxy_bytecode())),
     );
-    base_time_storage.insert(
-        StorageKey::from(BaseTime::TIMESTAMP_MILLIS_PART_SLOT.to_be_bytes::<32>()),
-        U256::from(PREVIOUS_MILLIS_PART),
+    db.insert_account_storage(
+        &Predeploys::BASE_TIME,
+        &BaseTime::ADMIN_SLOT,
+        &U256::from_be_slice(Predeploys::PROXY_ADMIN.as_slice()),
     );
-    db.insert_account(
-        Predeploys::BASE_TIME,
-        Account::default(),
-        Some(BaseTime::proxy_bytecode()),
-        base_time_storage,
+    db.insert_account_storage(
+        &Predeploys::BASE_TIME,
+        &BaseTime::TIMESTAMP_MILLIS_PART_SLOT,
+        &U256::from(PREVIOUS_MILLIS_PART),
     );
-    db.insert_account(
-        BASE_TIME_READER,
-        Account::default(),
-        // Forward the four-byte calldata to BaseTime and store its returned word in slot zero.
-        Some(bytes!(
-            "6004600060003760206000600460007342000000000000000000000000000000000000305afa5060005160005500"
-        )),
-        HashMap::default(),
-    );
-    db.insert_account(
-        USER,
-        Account { balance: U256::MAX, ..Default::default() },
-        None,
-        HashMap::default(),
-    );
-
+    // Forward the four-byte calldata to BaseTime and store its returned word in slot zero.
+    db.insert_account_info(&BASE_TIME_READER,AccountInfo::default().with_code(Bytecode::new_raw(bytes!("6004600060003760206000600460007342000000000000000000000000000000000000305afa5060005160005500"))));
+    db.insert_account_info(&USER, AccountInfo::default().with_balance(U256::MAX));
     let chain_spec = Arc::new(
         BaseChainSpecBuilder::base_mainnet()
             .cobalt_activated()
@@ -121,21 +105,18 @@ fn execute_same_block_base_time_read(getter_selector: [u8; 4]) -> U256 {
         parent_beacon_block_root: Some(Default::default()),
         ..Default::default()
     };
-    let output = BasicBlockExecutor::new(
-        evm_config(chain_spec),
-        StateProviderDatabase::new((&db).into_evm_state_provider()),
-    )
-    .execute(&RecoveredBlock::new_unhashed(
-        Block {
-            header,
-            body: BlockBody {
-                transactions: vec![l1_info_tx, base_time_tx, user_tx],
-                ..Default::default()
+    let output = BasicBlockExecutor::new(evm_config(chain_spec), db)
+        .execute(&RecoveredBlock::new_unhashed(
+            Block {
+                header,
+                body: BlockBody {
+                    transactions: vec![l1_info_tx, base_time_tx, user_tx],
+                    ..Default::default()
+                },
             },
-        },
-        vec![SystemAddresses::DEPOSITOR_ACCOUNT, SystemAddresses::DEPOSITOR_ACCOUNT, USER],
-    ))
-    .expect("BaseTime metadata and user reads should execute in order");
+            vec![SystemAddresses::DEPOSITOR_ACCOUNT, SystemAddresses::DEPOSITOR_ACCOUNT, USER],
+        ))
+        .expect("BaseTime metadata and user reads should execute in order");
 
     assert_eq!(output.receipts.len(), 3);
     assert_eq!(
@@ -175,8 +156,8 @@ fn base_deposit_fields_pre_canyon() {
     let mut db = create_base_state_provider();
 
     let addr = Address::ZERO;
-    let account = Account { balance: U256::MAX, ..Account::default() };
-    db.insert_account(addr, account, None, HashMap::default());
+    let account = AccountInfo::default().with_balance(U256::MAX);
+    db.insert_account_info(&addr, account);
 
     let chain_spec = Arc::new(BaseChainSpecBuilder::base_mainnet().regolith_activated().build());
 
@@ -199,14 +180,7 @@ fn base_deposit_fields_pre_canyon() {
     .into();
 
     let provider = evm_config(chain_spec);
-    let mut executor = BasicBlockExecutor::new(
-        provider,
-        StateProviderDatabase::new((&db).into_evm_state_provider()),
-    );
-
-    executor.with_state_mut(|state| {
-        state.load_cache_account(Predeploys::L1_BLOCK_INFO).unwrap();
-    });
+    let executor = BasicBlockExecutor::new(provider, db);
 
     let output = executor
         .execute(&RecoveredBlock::new_unhashed(
@@ -241,9 +215,9 @@ fn base_deposit_fields_post_canyon() {
 
     let mut db = create_base_state_provider();
     let addr = Address::ZERO;
-    let account = Account { balance: U256::MAX, ..Account::default() };
+    let account = AccountInfo::default().with_balance(U256::MAX);
 
-    db.insert_account(addr, account, None, HashMap::default());
+    db.insert_account_info(&addr, account);
 
     let chain_spec = Arc::new(BaseChainSpecBuilder::base_mainnet().canyon_activated().build());
 
@@ -266,14 +240,7 @@ fn base_deposit_fields_post_canyon() {
     .into();
 
     let provider = evm_config(chain_spec);
-    let mut executor = BasicBlockExecutor::new(
-        provider,
-        StateProviderDatabase::new((&db).into_evm_state_provider()),
-    );
-
-    executor.with_state_mut(|state| {
-        state.load_cache_account(Predeploys::L1_BLOCK_INFO).unwrap();
-    });
+    let executor = BasicBlockExecutor::new(provider, db);
 
     let output = executor
         .execute(&RecoveredBlock::new_unhashed(
@@ -293,4 +260,33 @@ fn base_deposit_fields_post_canyon() {
     let BaseReceipt::Deposit(deposit_receipt) = deposit_receipt else { panic!("expected deposit") };
     assert_eq!(deposit_receipt.deposit_receipt_version, Some(1));
     assert!(deposit_receipt.deposit_nonce.is_some());
+}
+
+#[test]
+fn discarded_deposit_does_not_advance_nonce_or_receipts() {
+    let config =
+        evm_config(Arc::new(BaseChainSpecBuilder::base_mainnet().canyon_activated().build()));
+    let header = Header { timestamp: 2, number: 1, gas_limit: 1_000_000, ..Default::default() };
+    let evm = config.evm_for_block(create_base_state_provider(), &header).unwrap();
+    let mut executor = config.block_executor_factory().create_executor(evm, Default::default());
+    executor.apply_pre_execution_changes().unwrap();
+    let deposit = BaseTransactionSigned::from(TxDeposit {
+        from: USER,
+        to: USER.into(),
+        gas_limit: MIN_TRANSACTION_GAS,
+        ..Default::default()
+    });
+    let tx = Recovered::new_unchecked(deposit, USER);
+    assert!(
+        executor
+            .execute_transaction_with_commit_condition(tx.clone(), |_, _| CommitChanges::No)
+            .unwrap()
+            .is_none()
+    );
+    assert!(executor.receipts().is_empty());
+    executor.execute_transaction(tx).unwrap();
+    let [BaseReceipt::Deposit(receipt)] = executor.receipts() else {
+        panic!("expected a single deposit")
+    };
+    assert_eq!(receipt.deposit_nonce, Some(0));
 }

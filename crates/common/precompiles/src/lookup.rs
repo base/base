@@ -1,12 +1,11 @@
 //! Dynamic lookup for Beryl-native precompiles.
 
-use alloy_evm::precompiles::{DynPrecompile, PrecompileLookup, PrecompilesMap};
 use alloy_primitives::Address;
 use base_common_genesis::BaseUpgrade;
 
 use crate::{
-    B20AssetPrecompile, B20StablecoinPrecompile, B20Variant, NoopPrecompileCallObserver,
-    PrecompileCallObserver,
+    B20AssetPrecompile, B20StablecoinPrecompile, B20Variant, DynPrecompile,
+    NoopPrecompileCallObserver, PrecompileCallObserver, PrecompileLookup, PrecompilesMap,
 };
 
 /// Dynamic precompile lookup installed for Beryl and later forks.
@@ -15,14 +14,14 @@ pub struct BerylLookup;
 
 impl BerylLookup {
     /// Installs the Beryl dynamic precompile lookup into `precompiles` for `upgrade`.
-    pub fn install(precompiles: &mut PrecompilesMap, upgrade: BaseUpgrade) {
+    pub fn install<T: evm2::EvmTypes>(precompiles: &mut PrecompilesMap<T>, upgrade: BaseUpgrade) {
         Self::install_with_observer(precompiles, upgrade, NoopPrecompileCallObserver);
     }
 
     /// Installs the Beryl dynamic precompile lookup with an observer into `precompiles` for
     /// `upgrade`.
-    pub fn install_with_observer<O>(
-        precompiles: &mut PrecompilesMap,
+    pub fn install_with_observer<T: evm2::EvmTypes, O>(
+        precompiles: &mut PrecompilesMap<T>,
         upgrade: BaseUpgrade,
         observer: O,
     ) where
@@ -35,11 +34,11 @@ impl BerylLookup {
     ///
     /// The active version is resolved inside the token's dispatcher from `upgrade`; the lookup
     /// only forwards the fork.
-    pub fn lookup_with_observer<O>(
+    pub fn lookup_with_observer<T: evm2::EvmTypes, O>(
         address: &Address,
         upgrade: BaseUpgrade,
         observer: O,
-    ) -> Option<DynPrecompile>
+    ) -> Option<DynPrecompile<T>>
     where
         O: PrecompileCallObserver,
     {
@@ -70,11 +69,11 @@ impl<O> BerylLookupWithObserver<O> {
     }
 }
 
-impl<O> PrecompileLookup for BerylLookupWithObserver<O>
+impl<T: evm2::EvmTypes, O> PrecompileLookup<T> for BerylLookupWithObserver<O>
 where
     O: PrecompileCallObserver,
 {
-    fn lookup(&self, address: &Address) -> Option<DynPrecompile> {
+    fn lookup(&self, address: &Address) -> Option<DynPrecompile<T>> {
         BerylLookup::lookup_with_observer(address, self.upgrade, self.observer.clone())
     }
 }

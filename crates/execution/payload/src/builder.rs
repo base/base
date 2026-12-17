@@ -1,22 +1,19 @@
 //! Base payload builder implementation.
 use std::{
+    any::Any,
     marker::PhantomData,
-    ops::DerefMut,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 use alloy_consensus::{BlockHeader, Transaction, Typed2718, transaction::TxHashRef};
-use alloy_evm::{
-    Evm as AlloyEvm,
-    block::{CommitChanges, TxResult},
-};
 use alloy_primitives::{Address, B256, TxHash, U256};
 use alloy_rpc_types_debug::ExecutionWitness;
 use alloy_rpc_types_engine::PayloadId;
 use base_common_chains::{BaseFeature, Upgrades};
 use base_common_consensus::{DEPOSIT_TX_TYPE_ID, Predeploys};
-use base_common_evm::{BaseSpecId, L1BlockInfo, MeteredGas};
+use base_common_evm::{BaseSpecId, L1BlockInfo};
+use base_common_evm2::{BaseEvmTypes, BaseTxResultExt};
 use base_common_rpc_types_engine::PayloadReady;
 use base_execution_txpool::{
     BasePooledTx, DormancyBuild, ParkableTransactionPool, PredicateContext,
@@ -25,16 +22,23 @@ use base_execution_txpool::{
 use base_observability_events::{
     TransactionEventProducer, TransactionEventType, transaction_event,
 };
+use evm2::{
+    block::bundle_state::TransitionState,
+    env::BlockEnv,
+    evm::{CacheDB, Db},
+};
 use reth_basic_payload_builder::{
     BuildArguments, BuildOutcome, BuildOutcomeKind, MissingPayloadBehaviour, PayloadBuilder,
     PayloadConfig, is_better_payload,
 };
 use reth_chainspec::{ChainSpecProvider, EthChainSpec};
 use reth_evm::{
-    BlockExecutorForEvm, ConfigureEvm, Database,
+    BlockExecutorFor, CommitChanges, ConfigureEvm, Database, Evm as _, EvmEnv, OnStateHook,
+    database::StateProviderDatabase,
     execute::{
         BlockBuilder, BlockBuilderOutcome, BlockExecutionError, BlockExecutor, BlockValidationError,
     },
+    witness::ExecutionWitnessRecord,
 };
 use reth_execution_types::BlockExecutionOutput;
 use reth_payload_builder_primitives::PayloadBuilderError;
@@ -43,7 +47,6 @@ use reth_payload_util::{NoopPayloadTransactions, PayloadTransactions};
 use reth_primitives_traits::{
     HeaderTy, NodePrimitives, SealedHeader, SealedHeaderFor, SignedTransaction, TxTy, WithEncoded,
 };
-use reth_revm::{database::StateProviderDatabase, db::State, witness::ExecutionWitnessRecord};
 use reth_storage_api::{BlockReader, StateProvider, StateProviderFactory, errors::ProviderError};
 use reth_tasks::CancelOnDrop;
 use reth_transaction_pool::{
@@ -51,20 +54,16 @@ use reth_transaction_pool::{
 };
 use reth_trie_common::ExecutionWitnessMode;
 use reth_trie_parallel::state_root_task::PayloadStateRootHandle;
-use revm::{
-    context::{Block, BlockEnv, result::InvalidTransaction},
-    database::TransitionState,
-};
 use tokio::sync::broadcast;
 use tracing::{debug, debug_span, info, instrument, trace, warn};
 
 use crate::{
     Attributes, BasePayloadBuilderAttributes, BuilderMetrics, InclusionTracker, MeteringProvider,
     ParkableBestPayloadTransactions, ParkablePayloadTransactions, ParkedPredicateIndex,
-    PayloadPrimitives, PredicateLoadTracker, PredicateReadRecorder, RejectionCacheMetrics,
-    SenderAffordability, StateChangeEffects, ValidityEvaluationCounters, ValidityEvaluationOutcome,
-    ValidityMetrics, ValidityPredicateEvaluation, config::BaseBuilderConfig,
-    error::BasePayloadBuilderError, payload::BaseBuiltPayload,
+    PayloadDatabase, PayloadPrimitives, PredicateLoadTracker, PredicateReadRecorder,
+    RejectionCacheMetrics, SenderAffordability, StateChangeEffects, ValidityEvaluationCounters,
+    ValidityEvaluationOutcome, ValidityMetrics, ValidityPredicateEvaluation,
+    config::BaseBuilderConfig, error::BasePayloadBuilderError, payload::BaseBuiltPayload,
 };
 
 macro_rules! emit_native_validity_event {
@@ -482,17 +481,52 @@ impl<Txs> Builder<'_, Txs> {
         let build_start = Instant::now();
         debug!(target: "payload_builder", id=%ctx.payload_id(), parent_header = ?ctx.parent().hash(), parent_number = ctx.parent().number(), "building new payload");
 
-        let mut db = State::builder().with_database(db).with_bundle_update().build();
-
-        // Load the L1 block contract into the database cache. If the L1 block contract is not
-        // pre-loaded the database will panic when trying to fetch the DA footprint gas
-        // scalar.
-        db.load_cache_account(Predeploys::L1_BLOCK_INFO).map_err(BlockExecutionError::other)?;
-
-        let mut builder = ctx.block_builder(&mut db)?;
-
-        if let Some(task) = state_root_handle.as_mut() {
-            builder.evm_mut().db_mut().set_state_hook(Some(Box::new(task.take_state_hook())));
+        let mut builder = ctx.block_builder(db)?;
+        // State hooks see only committed changes, including pre-block system calls. Keep the
+        // parent values for eviction checks and the changed slots for the initial dormancy scan.
+        let transitions = Arc::new(Mutex::new(TransitionState::default()));
+        let updates = Arc::clone(&transitions);
+        let record_slots = Arc::new(std::sync::atomic::AtomicBool::new(
+            ctx.is_one_shot_building_active() && !ctx.attributes().no_tx_pool(),
+        ));
+        let initial_scan = Arc::clone(&record_slots);
+        let mut root_hook = state_root_handle.as_mut().map(|task| task.take_state_hook());
+        let tracking = builder.set_state_hook(move |state| {
+            let include_storage = initial_scan.load(std::sync::atomic::Ordering::Relaxed);
+            let mut changes = updates.lock().expect("payload transitions");
+            for account in &state.accounts {
+                if !include_storage && account.original == account.current {
+                    continue;
+                }
+                let entry = changes.transitions.entry(account.address).or_insert_with(|| {
+                    evm2::block::bundle_state::TransitionAccount {
+                        previous_info: account.original.clone(),
+                        ..Default::default()
+                    }
+                });
+                entry.info = account.current.clone();
+                if !include_storage {
+                    continue;
+                }
+                if account.wiped {
+                    entry.storage.clear();
+                    entry.storage_was_destroyed = true;
+                }
+                for &(key, slot) in &account.storage {
+                    entry
+                        .storage
+                        .entry(key)
+                        .and_modify(|existing| existing.present_value = slot.present_value)
+                        .or_insert(slot);
+                }
+            }
+            drop(changes);
+            if let Some(hook) = &mut root_hook {
+                hook.on_state(state);
+            }
+        });
+        if !tracking {
+            state_root_handle = None;
         }
 
         // 1. apply pre-execution changes
@@ -503,6 +537,8 @@ impl<Txs> Builder<'_, Txs> {
 
         // 2. execute sequencer transactions
         let mut info = ctx.execute_sequencer_transactions(&mut builder)?;
+        record_slots.store(false, std::sync::atomic::Ordering::Relaxed);
+        info.transitions = tracking.then_some(transitions);
 
         // 3. if mem pool transactions are requested we execute them
         let mut dormancy = None;
@@ -514,11 +550,14 @@ impl<Txs> Builder<'_, Txs> {
                 dormancy = begin_dormancy(
                     ctx.parent().hash(),
                     ctx.parent().number().saturating_add(1),
-                    builder.evm_mut().db_mut().transition_state.as_ref(),
+                    info.transitions
+                        .as_ref()
+                        .map(|t| t.lock().expect("payload transitions"))
+                        .as_deref(),
                 );
             }
             let best_txs =
-                best(ctx.best_transaction_attributes(builder.evm_mut().block()), dormancy.as_ref());
+                best(ctx.best_transaction_attributes(builder.evm_env()), dormancy.as_ref());
             let cancelled = ctx.execute_best_transactions(
                 &mut info,
                 &mut builder,
@@ -582,10 +621,8 @@ impl<Txs> Builder<'_, Txs> {
         let execution_duration = build_start.elapsed();
 
         let block_num = ctx.parent().number().saturating_add(1);
-        let state_root = state_root_handle.and_then(|mut task| {
-            // Dropping the hook closes the update stream so the parallel task can finish.
-            builder.evm_mut().db_mut().set_state_hook(None);
-            match task.state_root() {
+        let resolve_root = || {
+            state_root_handle.and_then(|mut task| match task.state_root() {
                 Ok(outcome) => {
                     debug!(
                         target: "payload_builder",
@@ -605,16 +642,17 @@ impl<Txs> Builder<'_, Txs> {
                     );
                     None
                 }
-            }
-        });
+            })
+        };
         let BlockBuilderOutcome {
             execution_result,
+            execution_state,
             hashed_state,
             trie_updates,
             block,
             block_access_list,
         } = debug_span!("finish_payload", block_num)
-            .in_scope(|| builder.finish(state_provider, state_root))?;
+            .in_scope(|| builder.finish_with_state_root(state_provider, |_| Ok(resolve_root())))?;
 
         let sealed_block = Arc::new(block.sealed_block().clone());
         debug!(target: "payload_builder", id=%ctx.payload_id(), sealed_block_header = ?sealed_block.header(), "sealed built block");
@@ -623,7 +661,7 @@ impl<Txs> Builder<'_, Txs> {
         }
 
         let execution_outcome =
-            BlockExecutionOutput { state: db.take_bundle(), result: execution_result };
+            BlockExecutionOutput { state: execution_state, result: execution_result };
 
         // create the executed block data
         let executed: BuiltPayloadExecutedBlock<N> = BuiltPayloadExecutedBlock {
@@ -689,10 +727,9 @@ impl<Txs> Builder<'_, Txs> {
             return Err(PayloadBuilderError::other(BasePayloadBuilderError::Cancelled));
         }
 
-        let mut db = State::builder()
-            .with_database(StateProviderDatabase::new((&state_provider).into_evm_state_provider()))
-            .with_bundle_update()
-            .build();
+        let mut db = CacheDB::new(Db::new(StateProviderDatabase::new(
+            (&state_provider).into_evm_state_provider(),
+        )));
         let timestamp = ctx.attributes().timestamp();
         if !ctx
             .chain_spec
@@ -703,7 +740,7 @@ impl<Txs> Builder<'_, Txs> {
             ));
         }
         let mut builder = ctx.block_builder(&mut db)?;
-        let gas_limit = builder.evm().block().gas_limit();
+        let gas_limit = builder.evm_env().block_env().gas_limit.saturating_to::<u64>();
         let gas_cap = if gas_cap == 0 { u64::MAX } else { gas_cap.max(ctx.parent().gas_limit()) };
         if gas_limit > gas_cap
             && header_provider
@@ -715,12 +752,17 @@ impl<Txs> Builder<'_, Txs> {
                 gas_cap,
             }));
         }
-        let block_number =
-            builder.evm().block().number().try_into().expect("block_number must be < u64::MAX");
+        let block_number = builder
+            .evm_env()
+            .block_env()
+            .number
+            .try_into()
+            .expect("block_number must be < u64::MAX");
 
         builder.apply_pre_execution_changes()?;
         ctx.execute_sequencer_transactions(&mut builder)?;
-        builder.into_executor().apply_post_execution_changes()?;
+        let output = builder.into_executor().finish()?;
+        let codes = ExecutionWitnessRecord::commit_execution(&mut db, &output.state);
 
         if ctx.cancel.is_cancelled() {
             return Err(PayloadBuilderError::other(BasePayloadBuilderError::Cancelled));
@@ -732,16 +774,15 @@ impl<Txs> Builder<'_, Txs> {
         ) {
             // force load `L2ToL1MessagePasser.sol` so l2 withdrawals root can be computed even if
             // no l2 withdrawals in block
-            _ = db.load_cache_account(Predeploys::L2_TO_L1_MESSAGE_PASSER)?;
+            _ = db
+                .get_account(&Predeploys::L2_TO_L1_MESSAGE_PASSER)
+                .map_err(BlockExecutionError::other)?;
         }
 
         let mode = ExecutionWitnessMode::default();
-        let witness = ExecutionWitnessRecord::new(&db).into_execution_witness(
-            &state_provider,
-            &header_provider,
-            block_number,
-            mode,
-        )?;
+        let witness = ExecutionWitnessRecord::new(&db)
+            .with_canonical_codes(codes)
+            .into_execution_witness(&state_provider, &header_provider, block_number, mode)?;
         Ok(witness)
     }
 }
@@ -756,12 +797,14 @@ pub struct ExecutedPayload<N: NodePrimitives> {
     /// The transaction receipts.
     pub receipts: Vec<N::Receipt>,
     /// The block env used during execution.
-    pub block_env: BlockEnv,
+    pub block_env: BlockEnv<BaseEvmTypes>,
 }
 
 /// This acts as the container for executed transactions and its byproducts (receipts, gas used)
 #[derive(Default, Debug)]
 pub struct ExecutionInfo {
+    /// Committed transitions since the parent, when the executor supports state hooks.
+    pub transitions: Option<Arc<Mutex<TransitionState>>>,
     /// All gas used so far
     pub cumulative_gas_used: u64,
     /// Estimated DA size
@@ -794,6 +837,7 @@ impl ExecutionInfo {
     /// Create a new instance with allocated slots.
     pub fn new() -> Self {
         Self {
+            transitions: None,
             cumulative_gas_used: 0,
             cumulative_da_bytes_used: 0,
             cumulative_uncompressed_bytes: 0,
@@ -951,10 +995,13 @@ where
     }
 
     /// Returns the current fee settings for transactions from the mempool
-    pub fn best_transaction_attributes(&self, block_env: impl Block) -> BestTransactionsAttributes {
+    pub fn best_transaction_attributes(
+        &self,
+        block_env: &impl EvmEnv,
+    ) -> BestTransactionsAttributes {
         BestTransactionsAttributes::new(
-            block_env.basefee(),
-            block_env.blob_gasprice().map(|p| p as u64),
+            block_env.block_base_fee(),
+            Some(block_env.block_blob_base_fee()),
         )
     }
 
@@ -969,12 +1016,11 @@ where
     }
 
     /// Prepares a [`BlockBuilder`] for the next block.
-    pub fn block_builder<'a, DB: Database>(
+    pub fn block_builder<'a, DB: Database + 'a>(
         &'a self,
-        db: &'a mut State<DB>,
+        db: DB,
     ) -> Result<
-        impl BlockBuilder<Primitives = Evm::Primitives, Executor = BlockExecutorForEvm<'a, Evm, DB>>
-        + 'a,
+        impl BlockBuilder<Primitives = Evm::Primitives, Executor = BlockExecutorFor<'a, Evm>> + 'a,
         PayloadBuilderError,
     > {
         self.evm_config
@@ -1064,13 +1110,9 @@ where
             let tx_hash = *sequencer_tx.tx_hash();
             let gas_output = match builder.execute_transaction_with_commit_condition(
                 sequencer_tx.clone(),
-                |result| {
-                    let result_and_state = result.result();
-                    pending_resource_usage = resource_metering.unthrottled_usage(
-                        &tx_hash,
-                        result_and_state.result.tx_gas_used(),
-                        &result_and_state.state,
-                    );
+                |result, state| {
+                    pending_resource_usage =
+                        resource_metering.unthrottled_usage(&tx_hash, result.tx_gas_used(), &state);
                     CommitChanges::Yes
                 },
             ) {
@@ -1136,7 +1178,7 @@ where
     ///
     /// Returns `Ok(Some(()))` if the job was cancelled.
     #[instrument(skip_all, fields(phase = "mempool_txs"))]
-    pub fn execute_best_transactions<Builder, StateDb>(
+    pub fn execute_best_transactions<Builder>(
         &self,
         info: &mut ExecutionInfo,
         builder: &mut Builder,
@@ -1147,11 +1189,8 @@ where
     ) -> Result<Option<()>, PayloadBuilderError>
     where
         Builder: BlockBuilder<Primitives = Evm::Primitives>,
-        <<Builder::Executor as BlockExecutor>::Evm as AlloyEvm>::DB:
-            Database + DerefMut<Target = State<StateDb>>,
-        StateDb: Database,
     {
-        let gas_limit = builder.evm_mut().block().gas_limit();
+        let gas_limit = builder.evm_env().block_env().gas_limit.saturating_to::<u64>();
         // If a gas limit is configured, use that limit as target if it's smaller, otherwise use
         // the block's actual gas limit.
         let block_gas_limit = self
@@ -1162,9 +1201,9 @@ where
         let block_da_limit = self.builder_config.da_config.max_da_block_size();
         let tx_da_limit = self.builder_config.da_config.max_da_tx_size();
         let block_uncompressed_limit = self.builder_config.max_uncompressed_block_size;
-        let base_fee = builder.evm_mut().block().basefee();
+        let base_fee = builder.evm_env().block_base_fee();
         let block_number =
-            builder.evm_mut().block().number().try_into().expect("block number must fit in u64");
+            builder.evm_env().block_env().number.try_into().expect("block number must fit in u64");
         let predicate_context = PredicateContext { block_number };
         let owns_dormancy = dormancy.is_some();
         let mut predicate_index =
@@ -1179,8 +1218,9 @@ where
         let mut predicate_eval_cutoff_hit = false;
 
         let block_timestamp = self.attributes().timestamp();
+        let transitions = info.transitions.clone();
         let mut sender_affordability = SenderAffordability::load(
-            builder.evm_mut().db_mut(),
+            &mut PayloadDatabase(builder.evm_mut().state_db_mut()),
             block_number,
             BaseSpecId::from_timestamp(&*self.chain_spec, block_timestamp),
         );
@@ -1193,8 +1233,10 @@ where
             .chain_spec
             .is_feature_active_at_timestamp(BaseFeature::DaFootprint, self.attributes().timestamp())
             .then(|| {
-                L1BlockInfo::fetch_da_footprint_gas_scalar(builder.evm_mut().db_mut())
-                    .expect("DA footprint should always be available from the database post jovian")
+                L1BlockInfo::fetch_da_footprint_gas_scalar(&mut PayloadDatabase(
+                    builder.evm_mut().state_db_mut(),
+                ))
+                .expect("DA footprint should always be available from the database post jovian")
             });
         // Set when the job is cancelled mid-scan. The loop breaks instead of returning so the
         // per-build validity metrics below are still recorded for scans cut short.
@@ -1251,10 +1293,8 @@ where
                 validity_candidates_evaluated += 1;
                 let evaluation_start = Instant::now();
                 let evaluation = {
-                    let mut recorder = PredicateReadRecorder::new(
-                        builder.evm_mut().db_mut(),
-                        &mut predicate_loads,
-                    );
+                    let mut db = PayloadDatabase(builder.evm_mut().state_db_mut());
+                    let mut recorder = PredicateReadRecorder::new(&mut db, &mut predicate_loads);
                     ValidityPredicateEvaluation::evaluate(
                         tx.validity_conditions(),
                         &mut recorder,
@@ -1415,7 +1455,9 @@ where
                 continue;
             }
 
-            if sender_affordability.insolvent_sender(tx, builder.evm_mut().db_mut()) {
+            if sender_affordability
+                .insolvent_sender(tx, &mut PayloadDatabase(builder.evm_mut().state_db_mut()))
+            {
                 trace!(
                     target: "payload_builder",
                     tx_hash = ?tx.hash(),
@@ -1425,7 +1467,10 @@ where
                     && info.record_unpayable_validity_tx(
                         tx_hash,
                         tx.sender(),
-                        builder.evm_mut().db_mut().transition_state.as_ref(),
+                        transitions
+                            .as_ref()
+                            .map(|t| t.lock().expect("payload transitions"))
+                            .as_deref(),
                     );
                 if has_validity_predicates {
                     self.emit_validity_rejection(
@@ -1451,14 +1496,17 @@ where
             let mut state_change_effects = StateChangeEffects::default();
             let mut pending_resource_usage = None;
             let mut executed_decision = None;
+            let mut metered_gas = None;
             let gas_output = match builder.execute_transaction_with_commit_condition(
                 WithEncoded::new(tx_encoded, tx.clone()),
-                |result| {
-                    let result_and_state = result.result();
+                |result, state| {
+                    metered_gas = (&result.ext as &dyn Any)
+                        .downcast_ref::<BaseTxResultExt>()
+                        .and_then(|ext| ext.metered_gas);
                     let decision = resource_metering.check_executed_usage(
                         &tx_hash,
-                        result_and_state.result.tx_gas_used(),
-                        &result_and_state.state,
+                        result.tx_gas_used(),
+                        &state,
                         simulated.as_ref(),
                         &info.resource_metering_usage,
                     );
@@ -1469,12 +1517,10 @@ where
                         pending_resource_usage = decision.committed_usage();
                         let wake_start = Instant::now();
                         if !predicate_index.is_empty() {
-                            state_change_effects =
-                                predicate_index.affected_by_state(&result_and_state.state);
+                            state_change_effects = predicate_index.affected_by_state(&state);
                             predicate_bucket_wakeups += state_change_effects.woken_buckets as u64;
                         }
-                        let dormancy_woke =
-                            owns_dormancy && best_txs.wake_by_state(&result_and_state.state);
+                        let dormancy_woke = owns_dormancy && best_txs.wake_by_state(&state);
                         // A commit that wakes nothing is not charged, so plain commits and lock
                         // waits shared with the pool never spend the budget.
                         if !state_change_effects.affected_transactions.is_empty() || dormancy_woke {
@@ -1521,7 +1567,10 @@ where
                                 tx_hash,
                                 tx.signer(),
                                 tx.nonce(),
-                                builder.evm_mut().db_mut().transition_state.as_ref(),
+                                transitions
+                                    .as_ref()
+                                    .map(|t| t.lock().expect("payload transitions"))
+                                    .as_deref(),
                             );
                         }
                         if has_validity_predicates {
@@ -1541,12 +1590,15 @@ where
                             // later fee rise or balance drop can leave the sender short. Remove
                             // the transaction rather than retry it every build.
                             let unpayable = matches!(
-                                error.as_invalid_tx_err(),
-                                Some(InvalidTransaction::LackOfFundForMaxFee { .. })
+                                error.as_any().downcast_ref::<evm2::registry::HandlerError>(),
+                                Some(evm2::registry::HandlerError::InsufficientFunds { .. })
                             ) && info.record_unpayable_validity_tx(
                                 tx_hash,
                                 tx.signer(),
-                                builder.evm_mut().db_mut().transition_state.as_ref(),
+                                transitions
+                                    .as_ref()
+                                    .map(|t| t.lock().expect("payload transitions"))
+                                    .as_deref(),
                             );
                             self.emit_validity_rejection(
                                 tx_hash,
@@ -1569,7 +1621,6 @@ where
             // transaction never reached settlement, which an included user transaction always
             // does; the event then reports `null` rather than a figure that would pass for a
             // transaction using its whole limit.
-            let metered_gas = MeteredGas::take();
 
             info.cumulative_gas_used += gas_output.tx_gas_used();
             info.cumulative_da_bytes_used += tx_da_size;
@@ -1610,10 +1661,8 @@ where
                 };
                 let evaluation_start = Instant::now();
                 let evaluation = {
-                    let mut recorder = PredicateReadRecorder::new(
-                        builder.evm_mut().db_mut(),
-                        &mut predicate_loads,
-                    );
+                    let mut db = PayloadDatabase(builder.evm_mut().state_db_mut());
+                    let mut recorder = PredicateReadRecorder::new(&mut db, &mut predicate_loads);
                     ValidityPredicateEvaluation::evaluate(
                         parked_transaction.transaction.validity_conditions(),
                         &mut recorder,
@@ -1675,7 +1724,7 @@ where
                     {
                         "tx_gas_limit" => tx.gas_limit(),
                         "gas_used" => gas_used,
-                        "metered_gas_used" => metered_gas.map(|metered| metered.gas_used),
+                        "metered_gas_used" => metered_gas,
                     }
                 );
             }
@@ -1735,7 +1784,6 @@ mod tests {
         Header, Sealed, SignableTransaction, Transaction, TxEip1559, transaction::Recovered,
     };
     use alloy_eips::eip2718::Encodable2718;
-    use alloy_evm::Evm;
     use alloy_primitives::{Address, B256, Signature, StorageKey, TxHash, TxKind, U256};
     use base_bundles::{MeterBundleResponse, OpcodeGas, TransactionResult};
     use base_common_chains::{BaseUpgrade, ChainConfig};
@@ -1747,15 +1795,15 @@ mod tests {
         BasePooledTransaction, DormancyBuild, ValidityOperator, ValidityPredicate,
     };
     use base_observability_events::{TransactionEventCapture, TransactionEventType};
+    use evm2::{TxStateChanges, block::bundle_state::TransitionState};
     use reth_basic_payload_builder::{BuildOutcomeKind, PayloadConfig};
     use reth_chainspec::ChainSpec;
     use reth_ethereum_forks::ForkCondition;
-    use reth_evm::execute::BlockBuilder;
+    use reth_evm::{Evm, database::StateProviderDatabase, execute::BlockBuilder};
     use reth_payload_builder::PayloadId;
     use reth_payload_util::{NoopPayloadTransactions, PayloadTransactions};
-    use reth_primitives_traits::{Account, SealedHeader, SignedTransaction, WithEncoded};
+    use reth_primitives_traits::{SealedHeader, SignedTransaction, WithEncoded};
     use reth_provider::{noop::NoopProvider, test_utils::MockEthProvider};
-    use reth_revm::{database::StateProviderDatabase, db::State, test_utils::StateProviderTest};
     use reth_storage_api::StateProvider;
     use reth_tasks::CancelOnDrop;
     use reth_transaction_pool::{
@@ -1765,7 +1813,6 @@ mod tests {
     use reth_trie_parallel::state_root_task::{
         PayloadStateRootHandle, StateRootComputeOutcome, StateRootHandle, StateRootTaskCancelGuard,
     };
-    use revm::{Database, database::TransitionState, state::EvmState};
 
     #[cfg(feature = "metrics")]
     use super::{BasePayloadBuilder, PayloadReady, broadcast};
@@ -2013,25 +2060,23 @@ mod tests {
 
     /// A parent state with the `BaseTime` predeploy and `funded_senders` holding the maximum
     /// balance.
-    fn funded_provider(funded_senders: &[Address]) -> StateProviderTest {
-        let mut storage = HashMap::default();
+    fn funded_provider(funded_senders: &[Address]) -> MockEthProvider {
+        let mut storage = HashMap::<StorageKey, U256>::default();
         storage.insert(
             StorageKey::from(BaseTime::ADMIN_SLOT.to_be_bytes::<32>()),
             U256::from_be_slice(Predeploys::PROXY_ADMIN.as_slice()),
         );
-        let mut provider = StateProviderTest::default();
-        provider.insert_account(
+        let provider = MockEthProvider::default();
+        provider.add_account(
             Predeploys::BASE_TIME,
-            Account::default(),
-            Some(BaseTime::proxy_bytecode()),
-            storage,
+            reth_provider::test_utils::ExtendedAccount::new(0, U256::ZERO)
+                .with_bytecode(BaseTime::proxy_bytecode())
+                .extend_storage(storage),
         );
         for sender in funded_senders {
-            provider.insert_account(
+            provider.add_account(
                 *sender,
-                Account { balance: U256::MAX, ..Default::default() },
-                None,
-                HashMap::default(),
+                reth_provider::test_utils::ExtendedAccount::new(0, U256::MAX),
             );
         }
         provider
@@ -2198,8 +2243,8 @@ mod tests {
             self.parked.remove(&transaction_hash).is_some()
         }
 
-        fn wake_by_state(&mut self, state: &EvmState) -> bool {
-            self.wake_on.is_some_and(|account| state.contains_key(&account))
+        fn wake_by_state(&mut self, state: &TxStateChanges<'_>) -> bool {
+            self.wake_on.is_some_and(|account| state.account_changes_for(&account).is_some())
         }
     }
 
@@ -2352,7 +2397,7 @@ mod tests {
     /// Builds from `provider` and returns the outcome with the hashes passed to the pool eviction
     /// callback.
     fn build_recording_evictions<Txs>(
-        provider: &StateProviderTest,
+        provider: &MockEthProvider,
         ctx: BasePayloadBuilderCtx<BaseEvmConfig, BaseChainSpec>,
         transactions: Txs,
     ) -> (BuildOutcomeKind<crate::BaseBuiltPayload<BasePrimitives>>, Vec<TxHash>)
@@ -2386,14 +2431,12 @@ mod tests {
             let transaction = pool_transaction_to(0, Address::repeat_byte(0x4e), U256::ZERO)
                 .with_validity_predicates(block_one_predicate());
             let transaction_hash = *transaction.hash();
-            let mut provider = funded_provider(&[]);
-            provider.insert_account(
+            let provider = funded_provider(&[]);
+            provider.add_account(
                 transaction.sender(),
-                Account { balance, ..Default::default() },
-                None,
-                HashMap::default(),
+                reth_provider::test_utils::ExtendedAccount::new(0, balance),
             );
-            let mut l1_block_storage = HashMap::default();
+            let mut l1_block_storage = HashMap::<StorageKey, U256>::default();
             l1_block_storage.insert(
                 StorageKey::from(L1BlockInfo::L1_BASE_FEE_SLOT.to_be_bytes::<32>()),
                 l1_base_fee,
@@ -2403,11 +2446,10 @@ mod tests {
                 StorageKey::from(L1BlockInfo::ECOTONE_L1_FEE_SCALARS_SLOT.to_be_bytes::<32>()),
                 U256::from_limbs([0, 1 << 32, 0, 0]),
             );
-            provider.insert_account(
+            provider.add_account(
                 Predeploys::L1_BLOCK_INFO,
-                Account::default(),
-                None,
-                l1_block_storage,
+                reth_provider::test_utils::ExtendedAccount::new(0, U256::ZERO)
+                    .extend_storage(l1_block_storage),
             );
             let ctx = pool_payload_context(DENIM_TIMESTAMP);
             let rejection_cache = ctx.builder_config.rejection_cache.clone();
@@ -2452,12 +2494,10 @@ mod tests {
         // Fails EVM validation for a reason unrelated to funds, so it stays pooled.
         let nonce_gap = pool_transaction(7).with_validity_predicates(block_one_predicate());
         let unpayable_hashes = vec![*unpayable.hash()];
-        let mut provider = funded_provider(&[]);
-        provider.insert_account(
+        let provider = funded_provider(&[]);
+        provider.add_account(
             unpayable.sender(),
-            Account { balance: U256::from(10u64.pow(14)), ..Default::default() },
-            None,
-            HashMap::default(),
+            reth_provider::test_utils::ExtendedAccount::new(0, U256::from(10u64.pow(14))),
         );
 
         let (outcome, evicted) = build_recording_evictions(
@@ -2509,12 +2549,10 @@ mod tests {
         let first = from_sender(0, 2_000_000_000);
         let second = from_sender(1, 1).with_validity_predicates(block_one_predicate());
         let top_up = pool_transaction_to(0, sender, U256::from(10u64.pow(15)));
-        let mut provider = funded_provider(&[top_up.sender()]);
-        provider.insert_account(
+        let provider = funded_provider(&[top_up.sender()]);
+        provider.add_account(
             sender,
-            Account { balance: sender_balance, ..Default::default() },
-            None,
-            HashMap::default(),
+            reth_provider::test_utils::ExtendedAccount::new(0, sender_balance),
         );
 
         let second_hash = *second.hash();
@@ -2656,12 +2694,10 @@ mod tests {
             )
             .with_validity_predicates(block_one_predicate());
             let candidate_hash = *candidate.hash();
-            let mut provider = funded_provider(&[funding.sender()]);
-            provider.insert_account(
+            let provider = funded_provider(&[funding.sender()]);
+            provider.add_account(
                 CANDIDATE_SENDER,
-                Account { balance: U256::from(PARENT_BALANCE), ..Default::default() },
-                None,
-                HashMap::default(),
+                reth_provider::test_utils::ExtendedAccount::new(0, U256::from(PARENT_BALANCE)),
             );
             let (outcome, evicted) = build_recording_evictions(
                 &provider,
@@ -3266,19 +3302,17 @@ mod tests {
 
     /// A parent state where the sender of `pool_transaction(0)` has already used nonce 0 and
     /// `funded_senders` hold the maximum balance.
-    fn advanced_sender_provider(funded_senders: &[Address]) -> StateProviderTest {
-        let mut provider = funded_provider(funded_senders);
-        provider.insert_account(
+    fn advanced_sender_provider(funded_senders: &[Address]) -> MockEthProvider {
+        let provider = funded_provider(funded_senders);
+        provider.add_account(
             pool_transaction(0).sender(),
-            Account { nonce: 1, balance: U256::MAX, ..Default::default() },
-            None,
-            HashMap::default(),
+            reth_provider::test_utils::ExtendedAccount::new(1, U256::MAX),
         );
         provider
     }
 
     fn build_over_with_eviction(
-        provider: &StateProviderTest,
+        provider: &MockEthProvider,
         ctx: BasePayloadBuilderCtx<BaseEvmConfig, BaseChainSpec>,
         txs: Vec<BasePooledTransaction>,
     ) -> (BuildOutcomeKind<crate::BaseBuiltPayload<BasePrimitives>>, Vec<TxHash>, Vec<TxHash>) {
@@ -3377,12 +3411,10 @@ mod tests {
         let advanced = pool_transaction_from(advanced_sender, 1, U256::ZERO);
         let used = pool_transaction_from(advanced_sender, 0, U256::ZERO);
         let used_hash = *used.hash();
-        let mut provider = funded_provider(&[fresh_sender]);
-        provider.insert_account(
+        let provider = funded_provider(&[fresh_sender]);
+        provider.add_account(
             advanced_sender,
-            Account { nonce: 1, balance: U256::MAX, ..Default::default() },
-            None,
-            HashMap::default(),
+            reth_provider::test_utils::ExtendedAccount::new(1, U256::MAX),
         );
         let (outcome, rejected, evicted) = build_over_with_eviction(
             &provider,
@@ -3423,14 +3455,10 @@ mod tests {
         let stale_sender = Address::repeat_byte(0xa4);
         let stale_standard = pool_transaction_from(stale_sender, 0, U256::from(8));
         let stale_standard_hash = *stale_standard.hash();
-        let mut provider = funded_provider(&[]);
+        let provider = funded_provider(&[]);
         for sender in [lane_sender, stale_sender] {
-            provider.insert_account(
-                sender,
-                Account { nonce: 1, balance: U256::MAX, ..Default::default() },
-                None,
-                HashMap::default(),
-            );
+            provider
+                .add_account(sender, reth_provider::test_utils::ExtendedAccount::new(1, U256::MAX));
         }
         let (outcome, rejected, evicted) = build_over_with_eviction(
             &provider,
@@ -3704,24 +3732,22 @@ mod tests {
         }])
     }
 
-    fn test_state_provider() -> StateProviderTest {
-        let mut storage = HashMap::default();
+    fn test_state_provider() -> MockEthProvider {
+        let mut storage = HashMap::<StorageKey, U256>::default();
         storage.insert(
             StorageKey::from(BaseTime::ADMIN_SLOT.to_be_bytes::<32>()),
             U256::from_be_slice(Predeploys::PROXY_ADMIN.as_slice()),
         );
-        let mut provider = StateProviderTest::default();
-        provider.insert_account(
+        let provider = MockEthProvider::default();
+        provider.add_account(
             Predeploys::BASE_TIME,
-            Account::default(),
-            Some(BaseTime::proxy_bytecode()),
-            storage,
+            reth_provider::test_utils::ExtendedAccount::new(0, U256::ZERO)
+                .with_bytecode(BaseTime::proxy_bytecode())
+                .extend_storage(storage),
         );
-        provider.insert_account(
+        provider.add_account(
             pool_transaction(0).sender(),
-            Account { balance: U256::MAX, ..Default::default() },
-            None,
-            HashMap::default(),
+            reth_provider::test_utils::ExtendedAccount::new(0, U256::MAX),
         );
         provider
     }
@@ -3774,19 +3800,16 @@ mod tests {
             Arc::new(NoopMeteringProvider),
         );
         let provider = test_state_provider();
-        let mut db = State::builder()
-            .with_database(StateProviderDatabase::new((&provider).into_evm_state_provider()))
-            .with_bundle_update()
-            .build();
-        db.load_cache_account(Predeploys::L1_BLOCK_INFO).expect("L1 block info must load");
+        let mut db = StateProviderDatabase::new((&provider).into_evm_state_provider());
+
         let mut builder = ctx.block_builder(&mut db).expect("block builder");
         builder.apply_pre_execution_changes().expect("pre-execution changes");
         let mut info = ctx.execute_sequencer_transactions(&mut builder).expect("sequencer");
         let usage_before = info.resource_metering_usage.clone();
         let nonce_before = builder
             .evm_mut()
-            .db_mut()
-            .basic(sender)
+            .state_db_mut()
+            .get_account(&sender)
             .ok()
             .flatten()
             .map(|account| account.nonce)
@@ -3798,8 +3821,8 @@ mod tests {
             .expect("mempool scan");
         let nonce_after = builder
             .evm_mut()
-            .db_mut()
-            .basic(sender)
+            .state_db_mut()
+            .get_account(&sender)
             .ok()
             .flatten()
             .map(|account| account.nonce)
@@ -3849,16 +3872,11 @@ mod tests {
         let cached_address = Address::with_last_byte(0x11);
         let uncached_address = Address::with_last_byte(0x22);
 
-        let mut provider = reth_revm::test_utils::StateProviderTest::default();
+        let provider = MockEthProvider::default();
         for address in [cached_address, uncached_address] {
-            provider.insert_account(
+            provider.add_account(
                 address,
-                reth_primitives_traits::Account {
-                    balance: U256::from(FROM_PROVIDER),
-                    ..Default::default()
-                },
-                None,
-                HashMap::default(),
+                reth_provider::test_utils::ExtendedAccount::new(0, U256::from(FROM_PROVIDER)),
             );
         }
 

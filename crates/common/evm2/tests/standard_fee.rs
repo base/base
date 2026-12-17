@@ -1,11 +1,5 @@
 //! Standalone standard-transaction fee tests for `base-common-evm2`.
 //!
-//! Unlike [`standard_fee_parity`](standard_fee_parity.rs), these tests do not compare against the
-//! revm-based `base-common-evm` reference: they assert evm2's fee *routing* directly, computing the
-//! expected fees from the engine-neutral [`L1FeeParams`] (the fee-math source of truth, which has
-//! its own unit tests and survives the eventual removal of `base-common-evm`). They therefore keep
-//! standard-transaction fee coverage once the differential harness is deleted.
-//!
 //! Swept across Ecotone, Fjord, Isthmus, and Jovian to exercise each L1-cost branch (linear vs
 //! `FastLZ`) and the Isthmus/Jovian operator-fee formulas.
 
@@ -34,8 +28,13 @@ const OPERATOR_FEE_SCALAR: u64 = 2_000;
 const OPERATOR_FEE_CONSTANT: u64 = 7;
 // Ecotone (linear L1 cost), Fjord (FastLZ-estimated L1 cost), Isthmus (operator fee), and
 // Jovian (operator fee × multiplier) — exercising each distinct fee branch.
-const FORKS: [BaseUpgrade; 4] =
-    [BaseUpgrade::Ecotone, BaseUpgrade::Fjord, BaseUpgrade::Isthmus, BaseUpgrade::Jovian];
+const FORKS: [BaseUpgrade; 5] = [
+    BaseUpgrade::Ecotone,
+    BaseUpgrade::Fjord,
+    BaseUpgrade::Isthmus,
+    BaseUpgrade::Jovian,
+    BaseUpgrade::Everest,
+];
 
 /// Arbitrary EIP-2718-shaped bytes that drive the L1 data-fee byte count.
 fn enveloped() -> Bytes {
@@ -105,6 +104,11 @@ fn fee_distribution_routes_each_fee_to_its_vault() {
         let result =
             evm.transact(&Recovered::new_unchecked(eip1559_envelope(), SENDER)).unwrap().commit();
         assert!(result.status, "standard tx succeeds at {upgrade:?}");
+        assert_eq!(result.ext.metered_gas, Some(21_000));
+        assert_eq!(
+            result.tx_gas_used(),
+            if upgrade == BaseUpgrade::Everest { GAS_LIMIT } else { 21_000 }
+        );
         let gas_used = U256::from(result.tx_gas_used());
 
         // Expected fees, computed independently from the surviving L1FeeParams. This guards evm2's
@@ -221,7 +225,7 @@ fn underfunded_caller_is_rejected_not_wrapped() {
 
 #[test]
 fn balance_top_up_without_balance_check_is_fatal() {
-    // The hooks apply revm's simulation rule themselves, so a version that turns off the balance
+    // The hooks apply the simulation rule themselves, so a version that turns off the balance
     // check but leaves the top-up on would charge fees the caller never had: it fails instead.
     let balance_before = U256::from(10u128.pow(18));
     let mut db = InMemoryDB::default();

@@ -1,11 +1,5 @@
-use std::collections::BTreeMap;
-
 use alloy_consensus::{BlockHeader, Header, proofs::storage_root_unhashed};
 use alloy_eips::eip2930::AccessList;
-use alloy_evm::{
-    env::BlockEnvironment,
-    overrides::{OverrideBlockHashes, apply_block_overrides, apply_state_overrides},
-};
 use alloy_primitives::{B256, U256};
 use alloy_rpc_types_eth::{
     AccessListResult, BlockId, BlockOverrides,
@@ -17,13 +11,19 @@ use base_common_consensus::{BaseBlock, BasePrimitives, Predeploys};
 use base_execution_chainspec::BaseChainSpec;
 use base_execution_consensus::calculate_receipt_root_no_memo;
 use base_execution_evm::{BaseNextBlockEnvAttributes, BasePendingForecast};
+use evm2::{
+    TxResultExt,
+    evm::{AccountStorageCache, CacheDB, Db},
+};
+use evm2_inspectors::access_list::AccessListInspector;
 use reth_chainspec::{ChainSpecProvider, EthChainSpec, EthereumHardforks};
 use reth_errors::RethError;
 use reth_evm::{
-    ConfigureEvm, Evm, EvmEnvFor, HaltReasonFor, TransactionEnvMut, execute::BlockBuilder,
+    BundleState, ConfigureEvm, Database, Evm, EvmEnv, EvmEnvFor, EvmTypesFor, TransactionEnvMut,
+    TxResultWithStateFor, database::StateProviderDatabase,
 };
+use reth_execution_types::BundleSource;
 use reth_primitives_traits::{RecoveredBlock, SealedBlock, SealedHeader};
-use reth_revm::{database::StateProviderDatabase, db::State};
 use reth_rpc_convert::RpcTxReq;
 use reth_rpc_eth_api::{
     EthApiTypes, FromEvmError, RpcBlock, RpcConvert,
@@ -34,22 +34,13 @@ use reth_rpc_eth_api::{
 };
 use reth_rpc_eth_types::{
     EthApiError,
+    cache::db::{apply_block_overrides, apply_state_overrides_with_state},
     error::{AsEthApiError, FromEthApiError},
-    simulate::{self, EthSimulateError},
+    simulate::{self, EthSimulateError, SimulatedState},
 };
 use reth_storage_api::{BlockNumReader, StateProvider, StorageRootProvider};
 use reth_tasks::{CancelOnDrop, cancel::is_cancelled};
 use reth_trie_common::HashedStorage;
-use revm::{
-    Database,
-    context::Block,
-    context_interface::{
-        Cfg,
-        result::{ExecutionResult, ResultAndState},
-    },
-    database::states::CacheAccount,
-};
-use revm_inspectors::access_list::AccessListInspector;
 
 use crate::{
     BaseEthApi, BaseEthApiError, CodeOverriddenPrecompiles, CommittedTransferInspector,
@@ -65,12 +56,12 @@ use crate::{
 /// from receipts without the marked logs. Logs emitted by contract code are kept in both.
 fn split_transfer_logs<H>(
     mut result: reth_evm::execute::BlockBuilderOutcome<BasePrimitives>,
-    results: &mut [ExecutionResult<H>],
+    results: &mut [TxResultExt<H>],
     chain_spec: &BaseChainSpec,
 ) -> reth_evm::execute::BlockBuilderOutcome<BasePrimitives> {
     for call in results.iter_mut() {
-        if let ExecutionResult::Success { logs, .. } = call {
-            logs.iter_mut().for_each(EthTransfer::unmark_log);
+        if call.status {
+            call.logs.iter_mut().for_each(EthTransfer::unmark_log);
         }
     }
 
@@ -187,8 +178,8 @@ where
         let state_at = if block.is_pending() { block } else { parent.hash().into() };
         self.spawn_with_state_at_block(state_at, move |this, db| {
             let _permit = permit;
-            let state_provider = db.database.0.0;
-            let mut db = this.simulate_db(StateProviderDatabase::new(
+            let state_provider = db.db.into_inner().into_inner().0;
+            let (mut db, mut simulation_state) = this.simulate_db(StateProviderDatabase::new(
                 (&state_provider).into_evm_state_provider(),
             ));
             let mut parent = parent;
@@ -235,56 +226,87 @@ where
                     .map_err(Self::Error::from_eth_err)?;
 
                 // Always disable EIP-3607
-                evm_env.cfg_env.disable_eip3607 = true;
+                evm_env.version_mut().features.remove(evm2::EvmFeatures::EIP3607);
 
                 // EIP-7825's transaction gas cap is only active with Amsterdam's
-                // regular/state-gas accounting.
-                if !evm_env.cfg_env.is_amsterdam_eip8037_enabled() {
-                    evm_env.cfg_env.tx_gas_limit_cap = Some(u64::MAX);
+                // regular/state-gas accounting, and only in validation mode. Without
+                // validation the whole gas limit is execution gas.
+                if !validation || !evm_env.version().feature(evm2::EvmFeatures::EIP8037) {
+                    evm_env.version_mut().tx_gas_limit_cap = u64::MAX;
                 }
+                // The EIP-8037 total transaction gas cap applies in neither mode, see
+                // <https://github.com/ethereum/execution-apis/blob/main/docs-api/docs/ethsimulatev1-notes.mdx>.
+                evm_env.version_mut().tx_total_gas_cap = u64::MAX;
 
                 if !validation {
                     // If not explicitly required, we disable nonce check <https://github.com/paradigmxyz/reth/issues/16108>
-                    evm_env.cfg_env.disable_nonce_check = true;
-                    evm_env.cfg_env.disable_base_fee = true;
-                    // Like `eth_call`, an unvalidated simulation bills nothing, so gas-limit
-                    // billing (`BaseFeature::GasLimitBilling`) leaves `gasUsed` metered and a
-                    // call without `gas` does not consume the block's remaining gas or the
-                    // request-wide `--rpc.gascap` budget. `validation=true` keeps fee charging
-                    // on and reports what a receipt would.
-                    evm_env.cfg_env.disable_fee_charge = true;
-                    evm_env.block_env.inner_mut().basefee = 0;
+                    evm_env.version_mut().features.remove(evm2::EvmFeatures::NONCE_CHECK);
+                    evm_env.version_mut().features.remove(evm2::EvmFeatures::BASE_FEE_CHECK);
+                    // Base gas-limit billing only applies to validated simulations.
+                    evm_env.version_mut().features.remove(evm2::EvmFeatures::FEE_CHARGE);
+                    evm_env.block_env_mut().basefee = U256::ZERO;
+                    // The spec zeroes the blob base fee without validation, so a default
+                    // `maxFeePerBlobGas` of 0 passes the cap check and no blob fee is charged.
+                    evm_env.block_env_mut().blob_basefee = U256::ZERO;
                 }
 
                 // Set prevrandao to zero for simulated blocks by default,
                 // matching spec behavior where MixDigest is zero-initialized.
                 // If user provides an override, it will be applied by apply_block_overrides.
-                evm_env.block_env.inner_mut().prevrandao = Some(B256::ZERO);
+                evm_env.block_env_mut().prevrandao = U256::ZERO;
                 if !this
                     .provider()
                     .chain_spec()
-                    .is_paris_active_at_block(evm_env.block_env.number().saturating_to())
+                    .is_paris_active_at_block(evm_env.block_env().number.to())
                 {
-                    evm_env.block_env.inner_mut().difficulty = parent.difficulty();
+                    evm_env.block_env_mut().difficulty = parent.difficulty();
                 }
 
                 if let Some(block_overrides) = block_overrides {
                     // ensure we don't allow uncapped gas limit per block
                     if let Some(gas_limit_override) = block_overrides.gas_limit
-                        && gas_limit_override > evm_env.block_env.gas_limit()
+                        && gas_limit_override > evm_env.block_env().gas_limit.to::<u64>()
                         && gas_limit_override > this.call_gas_limit()
                     {
                         return Err(EthApiError::other(EthSimulateError::GasLimitReached).into());
                     }
-                    apply_block_overrides(block_overrides, &mut db, evm_env.block_env.inner_mut());
+                    apply_block_overrides(block_overrides, &mut db, &mut evm_env);
                 }
-                if let Some(ref state_overrides) = state_overrides {
-                    apply_state_overrides(state_overrides.clone(), &mut db)
+                if let Some(mut overrides) = state_overrides.clone() {
+                    // A state diff on an account made empty by its override starts a fresh
+                    // storage lifetime. Apply the replacement to both execution and root inputs.
+                    for (address, change) in &mut overrides {
+                        if change.state.is_some() || change.state_diff.is_none() {
+                            continue;
+                        }
+                        let info = db
+                            .get_account(address)
+                            .map_err(RethError::other)
+                            .map_err(Self::Error::from_eth_err)?
+                            .unwrap_or_default();
+                        if change.nonce.unwrap_or(info.nonce) == 0
+                            && change.balance.unwrap_or(info.balance).is_zero()
+                            && change
+                                .code
+                                .as_ref()
+                                .map_or_else(|| info.is_empty_code_hash(), |code| code.is_empty())
+                        {
+                            change.state = change.state_diff.take();
+                        }
+                    }
+                    let mut changes = simulation_state.as_ref().map(|_| BundleState::default());
+                    apply_state_overrides_with_state(overrides, &mut db, changes.as_mut())
                         .map_err(Self::Error::from_eth_err)?;
+                    if let Some(simulation_state) = simulation_state.as_mut()
+                        && let Some(changes) = changes
+                    {
+                        simulation_state
+                            .extend(&state_provider, &changes)
+                            .map_err(Self::Error::from_eth_err)?;
+                    }
                 }
 
-                let chain_id = evm_env.cfg_env.chain_id;
-
+                let chain_id = evm_env.chain_id();
                 let ctx = this
                     .evm_config()
                     .context_for_next_block(&parent, attributes)
@@ -297,62 +319,37 @@ where
                     )
                 };
 
-                let (result, results) = if trace_transfers {
-                    // record committed transfers as logs inside the evm so they are included in
-                    // the call results
-                    let inspector = CommittedTransferInspector::default();
-                    let evm =
-                        this.evm_config().evm_with_env_and_inspector(&mut db, evm_env, inspector);
-                    let mut builder = this.evm_config().create_block_builder(evm, &parent, ctx);
-
-                    if let Some(ref state_overrides) = state_overrides {
-                        simulate::apply_precompile_overrides(
-                            state_overrides,
-                            builder.evm_mut().precompiles_mut(),
-                        )
+                let mut evm = this.evm_config().evm_with_env(&mut db, evm_env.clone());
+                if let Some(overrides) = state_overrides.as_ref() {
+                    simulate::apply_precompile_overrides(overrides, &mut evm)
                         .map_err(|e| Self::Error::from_eth_err(EthApiError::other(e)))?;
-                    }
-                    CodeOverriddenPrecompiles::new(state_overrides.as_ref())
-                        .disable(builder.evm_mut().precompiles_mut());
+                }
+                let mask = CodeOverriddenPrecompiles::new(state_overrides.as_ref());
+                if trace_transfers || !mask.is_empty() {
+                    evm.set_inspector((
+                        mask,
+                        trace_transfers.then(CommittedTransferInspector::default),
+                    ));
+                }
+                let builder = this.evm_config().create_block_builder(evm, evm_env, &parent, ctx);
+                let (result, mut results) = simulate::execute_transactions(
+                    builder,
+                    &*state_provider,
+                    calls,
+                    &mut remaining_call_gas_limit,
+                    chain_id,
+                    simulation_state.as_mut(),
+                    this.converter(),
+                    |call, db| this.simulate_call_nonce(call, db),
+                )
+                .map_err(map_err)?;
 
-                    let (result, mut results) = simulate::execute_transactions(
-                        builder,
-                        &state_provider,
-                        calls,
-                        &mut remaining_call_gas_limit,
-                        chain_id,
-                        this.compute_state_root_for_eth_simulate(),
-                        this.converter(),
-                    )
-                    .map_err(map_err)?;
-
-                    (split_transfer_logs(result, &mut results, &chain_spec), results)
+                db.commit_source(&BundleSource(&result.execution_state));
+                let result = if trace_transfers {
+                    split_transfer_logs(result, &mut results, &chain_spec)
                 } else {
-                    let evm = this.evm_config().evm_with_env(&mut db, evm_env);
-                    let mut builder = this.evm_config().create_block_builder(evm, &parent, ctx);
-
-                    if let Some(ref state_overrides) = state_overrides {
-                        simulate::apply_precompile_overrides(
-                            state_overrides,
-                            builder.evm_mut().precompiles_mut(),
-                        )
-                        .map_err(|e| Self::Error::from_eth_err(EthApiError::other(e)))?;
-                    }
-                    CodeOverriddenPrecompiles::new(state_overrides.as_ref())
-                        .disable(builder.evm_mut().precompiles_mut());
-
-                    simulate::execute_transactions(
-                        builder,
-                        &state_provider,
-                        calls,
-                        &mut remaining_call_gas_limit,
-                        chain_id,
-                        this.compute_state_root_for_eth_simulate(),
-                        this.converter(),
-                    )
-                    .map_err(map_err)?
+                    result
                 };
-
                 let mut block = result.block;
                 if !this.compute_state_root_for_eth_simulate()
                     && chain_spec.is_feature_active_at_timestamp(
@@ -381,17 +378,18 @@ where
                 }
 
                 let simulated_header = block.clone_sealed_header();
-                db.override_block_hashes(BTreeMap::from([(
-                    simulated_header.number(),
-                    simulated_header.hash(),
-                )]));
+                db.insert_block_hash(
+                    &U256::from(simulated_header.number()),
+                    &simulated_header.hash(),
+                );
                 parent = simulated_header;
 
-                let block = simulate::build_simulated_block::<BaseEthApiError, Rpc>(
-                    block,
-                    results,
-                    return_full_transactions.into(),
-                    this.converter(),
+                let block = simulate::build_simulated_block::<
+                    BaseEthApiError,
+                    Rpc,
+                    EvmTypesFor<Self::Evm>,
+                >(
+                    block, results, return_full_transactions.into(), this.converter()
                 )?;
 
                 blocks.push(block);
@@ -444,24 +442,26 @@ where
                 EvmOverrides::state(state_override),
             )?;
             let mut access_list = AccessListInspector::new(initial).into_access_list();
-            let mut evm = this.evm_config().evm_with_env_and_inspector(
-                &mut db,
-                evm_env,
-                AccessListInspector::default(),
-            );
-
+            let chain_id = evm_env.chain_id();
+            let mut evm = this.evm_config().evm_with_env(&mut db, evm_env);
             for _ in 0..MAX_ACCESS_LIST_RUNS {
                 if is_cancelled() {
                     return Err(EthApiError::InternalEthError.into());
                 }
-                tx_env.set_access_list(access_list.clone());
-                *evm.inspector_mut() = AccessListInspector::new(access_list.clone());
-                let result = evm.transact(tx_env.clone())?;
-                let traced = extend_access_list(core::mem::take(evm.inspector_mut()), &access_list);
+                tx_env.inner_mut().set_access_list(access_list.clone());
+                let inspector = AccessListInspector::new(access_list.clone())
+                    .with_excluded_from_tx(tx_env.inner(), chain_id);
+                let (inspector, result) = evm
+                    .transact_with_inspector(&tx_env, inspector)
+                    .map_err(<BaseEthApiError as FromEvmError<N::Evm>>::from_evm_err)?;
+                let traced = extend_access_list(inspector, &access_list);
                 if traced == access_list {
                     let gas_used = result.result.tx_gas_used();
-                    let error =
-                        Self::Error::ensure_success(result.result).err().map(|e| e.to_string());
+                    let error = <BaseEthApiError as FromEvmError<N::Evm>>::ensure_success::<
+                        EvmTypesFor<Self::Evm>,
+                    >(result.result)
+                    .err()
+                    .map(|e| e.to_string());
                     return Ok(AccessListResult {
                         access_list,
                         gas_used: U256::from(gas_used),
@@ -488,11 +488,14 @@ where
     /// them, nothing reads it, and the withdrawals root would rehash every earlier block's storage
     /// writes in each block only to discard the result. Writes stay visible to later blocks
     /// through the state cache either way.
-    pub fn simulate_db<DB: Database>(&self, database: DB) -> State<DB> {
-        State::builder()
-            .with_database(database)
-            .with_bundle_update_if(self.inner.eth_api.compute_state_root_for_eth_simulate())
-            .build()
+    pub fn simulate_db<DB: Database>(
+        &self,
+        database: DB,
+    ) -> (CacheDB<Db<DB>>, Option<SimulatedState>) {
+        (
+            CacheDB::new(Db::new(database)),
+            self.inner.eth_api.compute_state_root_for_eth_simulate().then(SimulatedState::default),
+        )
     }
 
     /// Returns the `L2ToL1MessagePasser` storage root after a block simulated on `db` without
@@ -506,18 +509,16 @@ where
     /// block with a modified passer spends its cached slot count from `slots_left`.
     pub fn simulated_withdrawals_root<DB>(
         &self,
-        db: &State<DB>,
-        last_passer: &mut Option<CacheAccount>,
+        db: &CacheDB<DB>,
+        last_passer: &mut Option<AccountStorageCache>,
         slots_left: &mut usize,
         parent: &SealedHeader<Header>,
         state: &impl StorageRootProvider,
         depth: u64,
     ) -> Result<B256, EthApiError> {
         let passer = Predeploys::L2_TO_L1_MESSAGE_PASSER;
-        let changed =
-            db.cache.accounts.get(&passer).filter(|cached| !cached.status.is_not_modified());
-        let storage =
-            changed.and_then(|cached| cached.account.as_ref()).map(|account| &account.storage);
+        let changed = db.cache.storage.get(&passer);
+        let storage = changed.map(|cached| &cached.slots);
         *slots_left = slots_left
             .checked_sub(storage.map_or(0, |storage| storage.len()))
             .ok_or_else(|| EthApiError::other(EthSimulateError::GasLimitReached))?;
@@ -531,7 +532,7 @@ where
             return Ok(root);
         }
         *last_passer = changed.cloned();
-        if changed.is_some_and(|cached| cached.status.is_storage_known()) {
+        if changed.is_some_and(|cached| cached.wiped) {
             return Ok(storage_root_unhashed(
                 storage
                     .into_iter()
@@ -619,7 +620,7 @@ where
         request: RpcTxReq<<Self::RpcConvert as RpcConvert>::Network>,
         at: BlockId,
         overrides: EvmOverrides,
-    ) -> Result<ResultAndState<HaltReasonFor<Self::Evm>>, Self::Error> {
+    ) -> Result<TxResultWithStateFor<Self::Evm>, Self::Error> {
         ensure_base_fee_fits(overrides.block.as_deref())?;
         let permit =
             self.acquire_owned_blocking_io().await.map_err(|_| EthApiError::InternalEthError)?;
@@ -637,8 +638,11 @@ where
                 let (evm_env, tx_env) =
                     this.prepare_call_env(evm_env, request, &mut db, overrides)?;
                 let mut evm = this.evm_config().evm_with_env(&mut db, evm_env);
-                code_overrides.disable(evm.precompiles_mut());
-                evm.transact(tx_env).map_err(Self::Error::from_evm_err)
+                if !code_overrides.is_empty() {
+                    evm.set_inspector(code_overrides);
+                }
+                evm.transact(&tx_env)
+                    .map_err(<BaseEthApiError as FromEvmError<N::Evm>>::from_evm_err)
             })
             .await;
         drop(guard);
@@ -798,12 +802,14 @@ mod tests {
     use std::{sync::Arc, time::Duration};
 
     use alloy_consensus::Header;
+    use alloy_primitives::Address;
     use base_common_chains::BaseUpgrade;
     use base_common_consensus::BasePrimitives;
     use base_common_rpc_types::{BaseRpcTypes, BaseTransactionRequest};
     use base_execution_chainspec::BaseChainSpecBuilder;
     use base_execution_evm::BaseEvmConfig;
     use base_execution_txpool::BasePooledTransaction;
+    use evm2::evm::EmptyDB;
     use reth_chainspec::ForkCondition;
     use reth_network_api::noop::NoopNetwork;
     use reth_provider::test_utils::MockEthProvider;
@@ -811,12 +817,6 @@ mod tests {
     use reth_rpc_convert::RpcConverter;
     use reth_rpc_eth_api::node::RpcNodeCoreAdapter;
     use reth_transaction_pool::noop::NoopTransactionPool;
-    use revm::{
-        DatabaseCommit,
-        database::{EmptyDB, states::bundle_state::BundleRetention},
-        primitives::{Address, AddressMap},
-        state::{Account, AccountInfo, EvmStorageSlot, TransactionId},
-    };
     use tokio::time::timeout;
 
     use super::*;
@@ -1122,41 +1122,32 @@ mod tests {
         assert_eq!(timestamps, vec![100, 100, 100, 100]);
     }
 
-    /// Commits a write of `value` to `slot` of `address`, then closes the simulated block.
-    fn write_and_end_block(db: &mut State<EmptyDB>, address: Address, slot: U256, value: U256) {
-        db.load_cache_account(address).unwrap();
-        // A nonce keeps the touched account non-empty, so it is not cleared as empty.
-        let mut changed = Account::from(AccountInfo { nonce: 1, ..Default::default() });
-        changed.mark_touch();
-        changed
-            .storage
-            .insert(slot, EvmStorageSlot::new_changed(U256::ZERO, value, TransactionId::ZERO));
-        db.commit(AddressMap::from_iter([(address, changed)]));
-        db.merge_transitions(BundleRetention::Reverts);
-    }
-
     #[test]
-    fn simulate_db_skips_change_set_without_state_roots() {
-        let mut db = test_api().simulate_db(EmptyDB::default());
-        let address = Address::repeat_byte(0x42);
-        write_and_end_block(&mut db, address, U256::from(1), U256::from(0x2a));
-        write_and_end_block(&mut db, address, U256::from(2), U256::from(0x2b));
-
-        assert!(db.bundle_state.state.is_empty(), "no change set accumulates across blocks");
-        assert_eq!(db.storage(address, U256::from(1)).unwrap(), U256::from(0x2a));
-        assert_eq!(db.storage(address, U256::from(2)).unwrap(), U256::from(0x2b));
-    }
-
-    #[test]
-    fn simulate_db_keeps_change_set_with_state_roots() {
-        let mut db = test_api_with_state_roots(true).simulate_db(EmptyDB::default());
-        let address = Address::repeat_byte(0x42);
-        write_and_end_block(&mut db, address, U256::from(1), U256::from(0x2a));
-        write_and_end_block(&mut db, address, U256::from(2), U256::from(0x2b));
-
-        let storage =
-            &db.bundle_state.account(&address).expect("change set holds the account").storage;
-        assert_eq!(storage[&U256::from(1)].present_value, U256::from(0x2a));
-        assert_eq!(storage[&U256::from(2)].present_value, U256::from(0x2b));
+    fn simulation_retains_storage_across_blocks_and_only_tracks_roots_on_request() {
+        for enabled in [false, true] {
+            let (mut db, state) =
+                test_api_with_state_roots(enabled).simulate_db(EmptyDB::default());
+            let address = Address::repeat_byte(0x42);
+            for slot in 1..=2 {
+                let changes = BundleState::builder(1..=1)
+                    .state_address(address)
+                    .state_present_account_info(address, evm2::AccountInfo::default().with_nonce(1))
+                    .state_storage(
+                        address,
+                        [(U256::from(slot), (U256::ZERO, U256::from(slot + 41)))]
+                            .into_iter()
+                            .collect(),
+                    )
+                    .build();
+                db.commit_source(&BundleSource(&changes));
+            }
+            assert_eq!(state.is_some(), enabled);
+            for slot in 1..=2 {
+                assert_eq!(
+                    Database::get_storage(&mut db, &address, &U256::from(slot)).unwrap(),
+                    U256::from(slot + 41)
+                );
+            }
+        }
     }
 }

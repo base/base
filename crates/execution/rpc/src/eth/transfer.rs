@@ -7,7 +7,7 @@
 //! - A log is returned only for a transfer that commits. When the frame that made
 //!   the transfer reverts or fails — a callee reverting, a caller without
 //!   balance, a depth-limit hit — its transfer leaves no log, even if the
-//!   parent frame succeeds. revm invokes the `call`/`create` hooks before the
+//!   parent frame succeeds. EVM2 invokes the `call`/`create` hooks before the
 //!   frame takes its journal checkpoint, so a log journaled there survives the
 //!   frame's revert. The log is therefore journaled only after the frame's
 //!   checkpoint exists: when the frame's interpreter starts, or when the frame
@@ -23,15 +23,11 @@
 //!   spec form with [`EthTransfer::unmark_log`].
 
 use alloy_primitives::{Address, B256, Log, LogData, U256};
-use revm::{
-    Inspector,
-    context::JournalTr,
-    context_interface::ContextTr,
-    interpreter::{
-        CallInputs, CallOutcome, CreateInputs, CreateOutcome, CreateScheme, Interpreter,
-    },
+use evm2::{
+    EvmTypes, Inspector, InspectorConfig,
+    interpreter::{Interpreter, Message, MessageKind, MessageResult},
 };
-use revm_inspectors::transfer::{TRANSFER_EVENT_TOPIC, TRANSFER_LOG_EMITTER};
+use evm2_inspectors::transfer::{TRANSFER_EVENT_TOPIC, TRANSFER_LOG_EMITTER};
 
 /// Padding topic that brings a journaled transfer log to five topics. `LOG` opcodes emit at
 /// most four, so a five-topic log from the emitter can only come from this module.
@@ -106,78 +102,93 @@ pub struct CommittedTransferInspector {
     pending: Vec<Option<EthTransfer>>,
 }
 
-impl<CTX: ContextTr> Inspector<CTX> for CommittedTransferInspector {
-    fn initialize_interp(&mut self, _interp: &mut Interpreter, context: &mut CTX) {
+impl<T: EvmTypes> Inspector<T> for CommittedTransferInspector {
+    fn inspector_config(&self) -> InspectorConfig {
+        InspectorConfig::without_steps()
+    }
+
+    fn initialize_interp(&mut self, interp: &mut Interpreter<'_, '_, T>) {
         if let Some(transfer) = self.pending.last_mut().and_then(Option::take) {
-            context.journal_mut().log(transfer.marked_log());
+            interp.host().log(transfer.marked_log());
         }
     }
 
-    fn call(&mut self, _context: &mut CTX, inputs: &mut CallInputs) -> Option<CallOutcome> {
-        let transfer = inputs.transfer_value().filter(|value| !value.is_zero()).map(|value| {
-            EthTransfer { from: inputs.transfer_from(), to: inputs.transfer_to(), value }
-        });
-        self.pending.push(transfer);
+    fn call(
+        &mut self,
+        _interp: &mut Interpreter<'_, '_, T>,
+        message: &mut Message<T>,
+    ) -> Option<MessageResult<T>> {
+        self.pending.push(
+            (!message.value.is_zero()
+                && matches!(
+                    message.kind,
+                    MessageKind::Call | MessageKind::Create | MessageKind::Create2
+                ))
+            .then_some(EthTransfer {
+                from: message.caller,
+                to: message.destination,
+                value: message.value,
+            }),
+        );
         None
     }
 
-    fn call_end(&mut self, context: &mut CTX, _inputs: &CallInputs, outcome: &mut CallOutcome) {
+    fn call_end(
+        &mut self,
+        interp: &mut Interpreter<'_, '_, T>,
+        _message: &Message<T>,
+        result: &mut MessageResult<T>,
+    ) {
         if let Some(transfer) = self.pending.pop().flatten()
-            && outcome.result.is_ok()
+            && result.is_success()
         {
-            context.journal_mut().log(transfer.marked_log());
+            interp.host().log(transfer.marked_log());
         }
     }
 
-    fn create(&mut self, context: &mut CTX, inputs: &mut CreateInputs) -> Option<CreateOutcome> {
-        let value = inputs.value();
-        let transfer = if value.is_zero() || matches!(inputs.scheme(), CreateScheme::Custom { .. })
-        {
-            None
-        } else {
-            context.journal_mut().load_account(inputs.caller()).ok().map(|account| EthTransfer {
-                from: inputs.caller(),
-                to: inputs.created_address(account.data.info.nonce),
-                value,
-            })
-        };
-        self.pending.push(transfer);
-        None
+    fn create(
+        &mut self,
+        interp: &mut Interpreter<'_, '_, T>,
+        message: &mut Message<T>,
+    ) -> Option<MessageResult<T>> {
+        self.call(interp, message)
     }
 
     fn create_end(
         &mut self,
-        context: &mut CTX,
-        _inputs: &CreateInputs,
-        outcome: &mut CreateOutcome,
+        interp: &mut Interpreter<'_, '_, T>,
+        message: &Message<T>,
+        result: &mut MessageResult<T>,
     ) {
-        if let Some(transfer) = self.pending.pop().flatten()
-            && outcome.result.is_ok()
-        {
-            context.journal_mut().log(transfer.marked_log());
-        }
+        self.call_end(interp, message, result);
     }
 
-    fn selfdestruct(&mut self, contract: Address, target: Address, value: U256) {
-        // Stage the transfer until the frame ends successfully. With a zero balance or the
-        // contract itself as target, no ETH moves to another account, so there is no log.
-        if value.is_zero() || contract == target {
-            return;
+    fn selfdestruct(
+        &mut self,
+        contract: &Address,
+        target: &Address,
+        value: &U256,
+        _host: &mut T::Host<'_>,
+    ) {
+        if !value.is_zero() && contract != target {
+            self.pending
+                .last_mut()
+                .expect("selfdestruct runs inside an open frame")
+                .get_or_insert(EthTransfer { from: *contract, to: *target, value: *value });
         }
-        self.pending
-            .last_mut()
-            .expect("selfdestruct runs inside an open frame")
-            .get_or_insert(EthTransfer { from: contract, to: target, value });
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use alloy_primitives::{Bytes, address};
-    use revm::{
-        Context, InspectEvm, MainBuilder, MainContext, bytecode::Bytecode, context::TxEnv,
-        context_interface::result::ExecutionResult, database::InMemoryDB, primitives::TxKind,
-        state::AccountInfo,
+    use alloy_consensus::{TxLegacy, transaction::Recovered};
+    use alloy_primitives::{Bytes, TxKind, address};
+    use evm2::{
+        AccountInfo, BaseEvmTypes, Evm, Precompiles, SpecId,
+        bytecode::Bytecode,
+        env::BlockEnvExt,
+        ethereum::{TxEnvelope, ethereum_tx_registry},
+        evm::InMemoryDB,
     };
 
     use super::*;
@@ -219,33 +230,38 @@ mod tests {
 
         let mut db = InMemoryDB::default();
         db.insert_account_info(
-            CALLER,
+            &CALLER,
             AccountInfo { balance: U256::from(100), ..Default::default() },
         );
-        db.insert_account_info(PROBE, account(probe_code, 10));
-        db.insert_account_info(REVERTER, account(reverter_code, 10));
+        db.insert_account_info(&PROBE, account(probe_code, 10));
+        db.insert_account_info(&REVERTER, account(reverter_code, 10));
         // Sends 1 wei to the recipient and returns.
-        db.insert_account_info(FORWARDER, account(call_with_value(RECIPIENT, 1), 0));
+        db.insert_account_info(&FORWARDER, account(call_with_value(RECIPIENT, 1), 0));
 
-        let mut evm = Context::mainnet()
-            .with_db(db)
-            .build_mainnet_with_inspector(CommittedTransferInspector::default());
-        let tx = TxEnv::builder()
-            .caller(CALLER)
-            .kind(TxKind::Call(PROBE))
-            .value(U256::from(value))
-            .gas_limit(1_000_000)
-            .gas_price(0)
-            .build()
-            .unwrap();
-        match evm.inspect_tx(tx).unwrap().result {
-            ExecutionResult::Success { mut logs, .. } => {
-                assert!(logs.iter().all(EthTransfer::is_marked_log));
-                logs.iter_mut().for_each(EthTransfer::unmark_log);
-                logs
-            }
-            other => panic!("call did not succeed: {other:?}"),
-        }
+        let spec = SpecId::OSAKA;
+        let mut evm = Evm::<BaseEvmTypes>::new(
+            spec,
+            BlockEnvExt::default(),
+            ethereum_tx_registry(spec),
+            db,
+            Precompiles::base(spec),
+        );
+        evm.set_inspector(CommittedTransferInspector::default());
+        let tx = Recovered::new_unchecked(
+            TxEnvelope::Legacy(TxLegacy {
+                to: TxKind::Call(PROBE),
+                value: U256::from(value),
+                gas_limit: 1_000_000,
+                ..Default::default()
+            }),
+            CALLER,
+        );
+        let result = evm.transact(&tx).unwrap().detach().result;
+        assert!(result.status, "call did not succeed: {result:?}");
+        let mut logs = result.logs;
+        assert!(logs.iter().all(EthTransfer::is_marked_log));
+        logs.iter_mut().for_each(EthTransfer::unmark_log);
+        logs
     }
 
     fn transfer(from: Address, to: Address, value: u64) -> Log {

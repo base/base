@@ -46,7 +46,6 @@ metrics = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 c-kzg.workspace = true
-revm.workspace = true
 futures.workspace = true
 tracing.workspace = true
 hostname.workspace = true
@@ -55,9 +54,10 @@ async-trait.workspace = true
 derive_more.workspace = true
 parking_lot.workspace = true
 tokio-stream.workspace = true
+evm2 = { workspace = true, features = ["block"] }
 moka = { workspace = true, features = ["sync"] }
 tokio = { workspace = true, features = ["sync", "rt", "time"] }
-jsonrpsee = { workspace = true, features = ["http-client", "server", "macros"] }
+reth-jsonrpsee = { workspace = true, features = ["macros", "server"] }
 
 [dev-dependencies]
 rstest.workspace = true

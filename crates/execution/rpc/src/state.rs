@@ -5,7 +5,7 @@ use alloy_primitives::{B256, BlockNumber};
 use base_execution_trie::{
     BaseProofsStorage, BaseProofsStore, provider::BaseProofsStateProviderRef,
 };
-use jsonrpsee_types::error::ErrorObject;
+use reth_jsonrpsee_types::error::ErrorObject;
 use reth_provider::{BlockIdReader, BlockNumReader, ProviderError, ProviderResult, StateProvider};
 use reth_rpc_api::eth::helpers::FullEthApi;
 use reth_rpc_eth_types::EthApiError;

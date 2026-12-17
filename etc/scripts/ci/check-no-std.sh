@@ -13,7 +13,7 @@ no_std_packages=(
   base-common-rpc-types
   base-common-rpc-types-engine
 
-  # native precompile crates; --no-default-features also keeps them building without `revm`
+  # native precompile crates; --no-default-features also keeps them building without an execution engine
   base-precompile-storage
   base-common-precompiles
 

@@ -1,10 +1,18 @@
 //! Base transaction envelope for EVM2.
 
 use alloy_consensus::Transaction;
-use alloy_eips::eip2718::Typed2718;
-use alloy_primitives::Bytes;
-use base_common_consensus::TxDeposit;
+#[cfg(feature = "reth")]
+use alloy_consensus::transaction::Recovered;
+#[cfg(feature = "reth")]
+use alloy_eips::eip2718::WithEncoded;
+use alloy_eips::{
+    Encodable2718, eip2718::Typed2718, eip2930::AccessList, eip7702::SignedAuthorization,
+};
+use alloy_primitives::{B256, Bytes, ChainId, TxKind, U256};
+use base_common_consensus::{BaseTxEnvelope as ConsensusTx, TxDeposit};
 use evm2::ethereum::TxEnvelope;
+
+use crate::SimulationEncoding;
 
 /// The Base transaction envelope: a deposit or a standard Ethereum transaction.
 #[derive(Clone, Debug)]
@@ -16,22 +24,57 @@ pub enum BaseTxEnvelope {
         /// The decoded standard transaction.
         tx: TxEnvelope,
         /// The EIP-2718 encoded bytes the transaction was decoded from, as posted to L1. Used
-        /// to price the L1 data fee over the full transaction (matching the revm integration),
+        /// to price the L1 data fee over the full transaction,
         /// which `TxEnvelope` alone cannot reproduce.
         enveloped: Bytes,
+        /// Cached compressed length of the signed envelope, when supplied by the pool.
+        fastlz_size: Option<u32>,
     },
 }
 
 impl BaseTxEnvelope {
+    /// Converts a signed transaction, reusing the EIP-2718 bytes from the block or pool.
+    pub fn from_encoded(tx: &ConsensusTx, encoded: Bytes) -> Self {
+        let inner = match tx {
+            ConsensusTx::Legacy(tx) => TxEnvelope::Legacy(tx.tx().clone()),
+            ConsensusTx::Eip2930(tx) => TxEnvelope::Eip2930(tx.tx().clone()),
+            ConsensusTx::Eip1559(tx) => TxEnvelope::Eip1559(tx.tx().clone()),
+            ConsensusTx::Eip7702(tx) => TxEnvelope::from(tx.tx().clone()),
+            ConsensusTx::Deposit(tx) => return Self::Deposit(tx.inner().clone()),
+        };
+        Self::standard(
+            inner,
+            if encoded.is_empty() { tx.simulation_encoded_2718() } else { encoded },
+        )
+    }
+
+    /// Supplies the exact compressed length of the EIP-2718 bytes for fee pricing.
+    pub const fn set_fastlz_size(&mut self, size: u32) {
+        if let Self::Standard { fastlz_size, .. } = self {
+            *fastlz_size = Some(size);
+        }
+    }
+
+    /// Returns the cached `FastLZ` length if available.
+    pub const fn fastlz_size(&self) -> Option<u32> {
+        match self {
+            Self::Standard { fastlz_size, .. } => *fastlz_size,
+            Self::Deposit(_) => None,
+        }
+    }
+
+    /// Wraps an unsigned RPC request for simulation without L1 fee charging.
+    /// Fee-charged simulations use [`Self::from_encoded`] with an empty encoding instead.
+    pub const fn simulation(tx: TxEnvelope) -> Self {
+        Self::Standard { tx, enveloped: Bytes::new(), fastlz_size: None }
+    }
+
     /// Builds a standard-transaction envelope from a decoded transaction and its EIP-2718
     /// encoded bytes.
     pub fn standard(tx: TxEnvelope, enveloped: Bytes) -> Self {
-        // Empty enveloped bytes would make L1FeeParams::is_fee_exempt treat the transaction as
-        // fee-exempt, silently zeroing the L1 data fee and operator fee — a consensus-level fee
-        // miscalculation once this crate is wired into the node. This is an internal invariant that
-        // must always hold, so enforce it in every build (not just debug) with a runtime assert.
+        // Empty bytes would silently exempt a signed transaction from L1 and operator fees.
         assert!(!enveloped.is_empty(), "standard tx must carry non-empty enveloped bytes");
-        Self::Standard { tx, enveloped }
+        Self::Standard { tx, enveloped, fastlz_size: None }
     }
 
     /// Returns the deposit transaction, if this envelope is a deposit.
@@ -49,10 +92,7 @@ impl BaseTxEnvelope {
 
     /// Returns the transaction's gas limit.
     pub fn gas_limit(&self) -> u64 {
-        match self {
-            Self::Standard { tx, .. } => tx.gas_limit(),
-            Self::Deposit(tx) => tx.gas_limit,
-        }
+        Transaction::gas_limit(self)
     }
 
     /// Returns the standard Ethereum transaction, if this envelope is a standard transaction.
@@ -88,12 +128,193 @@ impl From<TxDeposit> for BaseTxEnvelope {
     }
 }
 
+impl From<&ConsensusTx> for BaseTxEnvelope {
+    fn from(tx: &ConsensusTx) -> Self {
+        if let ConsensusTx::Deposit(dep) = tx {
+            return Self::Deposit(dep.inner().clone());
+        }
+        Self::from_encoded(tx, tx.encoded_2718().into())
+    }
+}
+
+impl From<ConsensusTx> for BaseTxEnvelope {
+    fn from(tx: ConsensusTx) -> Self {
+        Self::from(&tx)
+    }
+}
+
+#[cfg(feature = "reth")]
+impl reth_evm::FromRecoveredTx<ConsensusTx> for BaseTxEnvelope {
+    fn from_recovered_tx(tx: Recovered<ConsensusTx>) -> Self {
+        Self::from(tx.inner())
+    }
+}
+
+#[cfg(feature = "reth")]
+impl reth_evm::FromTxWithEncoded<ConsensusTx> for BaseTxEnvelope {
+    fn from_tx_with_encoded(tx: WithEncoded<Recovered<ConsensusTx>>) -> Self {
+        let (encoded, tx) = tx.split();
+        Self::from_encoded(tx.inner(), encoded)
+    }
+}
+
+#[cfg(feature = "reth")]
+impl reth_evm::TransactionEnvMut for BaseTxEnvelope {
+    fn set_gas_limit(&mut self, gas_limit: u64) {
+        match self {
+            Self::Deposit(tx) => tx.gas_limit = gas_limit,
+            Self::Standard { tx, .. } => tx.set_gas_limit(gas_limit),
+        }
+    }
+
+    fn set_access_list(&mut self, access_list: AccessList) {
+        if let Self::Standard { tx, .. } = self {
+            tx.set_access_list(access_list)
+        }
+    }
+}
+
+impl Transaction for BaseTxEnvelope {
+    fn chain_id(&self) -> Option<ChainId> {
+        match self {
+            Self::Deposit(tx) => tx.chain_id(),
+            Self::Standard { tx, .. } => tx.chain_id(),
+        }
+    }
+
+    fn nonce(&self) -> u64 {
+        match self {
+            Self::Deposit(tx) => tx.nonce(),
+            Self::Standard { tx, .. } => tx.nonce(),
+        }
+    }
+
+    fn gas_limit(&self) -> u64 {
+        match self {
+            Self::Deposit(tx) => tx.gas_limit(),
+            Self::Standard { tx, .. } => tx.gas_limit(),
+        }
+    }
+
+    fn gas_price(&self) -> Option<u128> {
+        match self {
+            Self::Deposit(tx) => tx.gas_price(),
+            Self::Standard { tx, .. } => tx.gas_price(),
+        }
+    }
+
+    fn max_fee_per_gas(&self) -> u128 {
+        match self {
+            Self::Deposit(tx) => tx.max_fee_per_gas(),
+            Self::Standard { tx, .. } => tx.max_fee_per_gas(),
+        }
+    }
+
+    fn max_priority_fee_per_gas(&self) -> Option<u128> {
+        match self {
+            Self::Deposit(tx) => tx.max_priority_fee_per_gas(),
+            Self::Standard { tx, .. } => tx.max_priority_fee_per_gas(),
+        }
+    }
+
+    fn max_fee_per_blob_gas(&self) -> Option<u128> {
+        match self {
+            Self::Deposit(tx) => tx.max_fee_per_blob_gas(),
+            Self::Standard { tx, .. } => tx.max_fee_per_blob_gas(),
+        }
+    }
+
+    fn priority_fee_or_price(&self) -> u128 {
+        match self {
+            Self::Deposit(tx) => tx.priority_fee_or_price(),
+            Self::Standard { tx, .. } => tx.priority_fee_or_price(),
+        }
+    }
+
+    fn effective_gas_price(&self, base_fee: Option<u64>) -> u128 {
+        match self {
+            Self::Deposit(tx) => tx.effective_gas_price(base_fee),
+            Self::Standard { tx, .. } => tx.effective_gas_price(base_fee),
+        }
+    }
+
+    fn is_dynamic_fee(&self) -> bool {
+        match self {
+            Self::Deposit(tx) => tx.is_dynamic_fee(),
+            Self::Standard { tx, .. } => tx.is_dynamic_fee(),
+        }
+    }
+
+    fn kind(&self) -> TxKind {
+        match self {
+            Self::Deposit(tx) => tx.kind(),
+            Self::Standard { tx, .. } => tx.kind(),
+        }
+    }
+
+    fn is_create(&self) -> bool {
+        match self {
+            Self::Deposit(tx) => tx.is_create(),
+            Self::Standard { tx, .. } => tx.is_create(),
+        }
+    }
+
+    fn value(&self) -> U256 {
+        match self {
+            Self::Deposit(tx) => tx.value(),
+            Self::Standard { tx, .. } => tx.value(),
+        }
+    }
+
+    fn input(&self) -> &Bytes {
+        match self {
+            Self::Deposit(tx) => tx.input(),
+            Self::Standard { tx, .. } => tx.input(),
+        }
+    }
+
+    fn access_list(&self) -> Option<&AccessList> {
+        match self {
+            Self::Deposit(tx) => tx.access_list(),
+            Self::Standard { tx, .. } => tx.access_list(),
+        }
+    }
+
+    fn blob_versioned_hashes(&self) -> Option<&[B256]> {
+        match self {
+            Self::Deposit(tx) => tx.blob_versioned_hashes(),
+            Self::Standard { tx, .. } => tx.blob_versioned_hashes(),
+        }
+    }
+
+    fn authorization_list(&self) -> Option<&[SignedAuthorization]> {
+        match self {
+            Self::Deposit(tx) => tx.authorization_list(),
+            Self::Standard { tx, .. } => tx.authorization_list(),
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
-    use alloy_primitives::{Address, TxKind};
+    use alloy_consensus::{Signed, TxEip1559};
+    use alloy_primitives::{Address, Signature, TxKind};
     use base_common_consensus::DEPOSIT_TX_TYPE_ID;
 
     use super::*;
+
+    #[test]
+    fn signed_and_simulated_envelopes_use_distinct_pricing_bytes() {
+        let tx = ConsensusTx::Eip1559(Signed::new_unhashed(
+            TxEip1559::default(),
+            Signature::new(U256::ONE, U256::ONE, false),
+        ));
+        let encoded = Bytes::from(tx.encoded_2718());
+        let executable = BaseTxEnvelope::from(&tx);
+        assert_eq!(executable.enveloped(), Some(&encoded));
+        let simulated = BaseTxEnvelope::from_encoded(&tx, Bytes::new());
+        assert_eq!(simulated.enveloped(), Some(&tx.simulation_encoded_2718()));
+        assert!(simulated.enveloped().unwrap().len() > encoded.len());
+    }
 
     fn sample_deposit() -> TxDeposit {
         TxDeposit {

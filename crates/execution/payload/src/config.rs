@@ -8,12 +8,12 @@ use std::{
 };
 
 use alloy_primitives::TxHash;
+use evm2::TxStateChanges;
 use reth_engine_tree::tree::instrumented_state::{InstrumentedStateProvider, StateProviderStats};
 use reth_execution_cache::{
     CachedStateMetrics, CachedStateMetricsSource, CachedStateProvider, ExecutionCache,
 };
 use reth_storage_api::{EvmStateProvider, EvmStateProviderBox, StateProvider};
-use revm::state::EvmState;
 use tracing::{debug, warn};
 
 use crate::{
@@ -241,7 +241,7 @@ impl ResourceMeteringConfig {
         &self,
         tx_hash: &TxHash,
         gas_used: u64,
-        state: &EvmState,
+        state: &TxStateChanges<'_>,
         simulated: Option<&ResourceSample>,
         cumulative: &[u128],
     ) -> ResourceThrottlingDecision {
@@ -262,7 +262,7 @@ impl ResourceMeteringConfig {
         &self,
         tx_hash: &TxHash,
         gas_used: u64,
-        state: &EvmState,
+        state: &TxStateChanges<'_>,
     ) -> Option<ResourceMeteringUsage> {
         if !self.is_active() {
             return None;
@@ -288,7 +288,7 @@ impl ResourceMeteringConfig {
         &self,
         tx_hash: &TxHash,
         gas_used: u64,
-        state: &EvmState,
+        state: &TxStateChanges<'_>,
         cumulative: &mut Vec<u128>,
     ) {
         if let Some(usage) = self.unthrottled_usage(tx_hash, gas_used, state) {
@@ -506,7 +506,7 @@ mod tests {
 
     use alloy_primitives::TxHash;
     use base_bundles::{MeterBundleResponse, OpcodeGas, TransactionResult};
-    use revm::state::EvmState;
+    use evm2::TxStateChanges;
 
     use super::*;
     use crate::{ResourceMeteringDimension, ResourceMeteringOperation};
@@ -648,7 +648,7 @@ mod tests {
             )])))),
         };
         let usage = config
-            .unthrottled_usage(&tx_hash, 21_000, &EvmState::default())
+            .unthrottled_usage(&tx_hash, 21_000, &TxStateChanges::default())
             .expect("active config should produce usage");
         assert_eq!(usage.values, vec![21_000 + 30]);
     }
@@ -750,7 +750,7 @@ mod tests {
                 tx_hash, meter,
             )])))),
         };
-        assert!(config.unthrottled_usage(&tx_hash, u64::MAX, &EvmState::default()).is_none());
+        assert!(config.unthrottled_usage(&tx_hash, u64::MAX, &TxStateChanges::default()).is_none());
     }
 
     #[test]
@@ -761,7 +761,12 @@ mod tests {
             provider: Arc::new(NoopMeteringProvider),
         };
         let mut cumulative = vec![u128::MAX];
-        config.account_unthrottled(&TxHash::ZERO, 21_000, &EvmState::default(), &mut cumulative);
+        config.account_unthrottled(
+            &TxHash::ZERO,
+            21_000,
+            &TxStateChanges::default(),
+            &mut cumulative,
+        );
         assert_eq!(cumulative, vec![u128::MAX]);
     }
 

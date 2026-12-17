@@ -1,46 +1,41 @@
-use alloy_consensus::{Eip658Value, Receipt};
-use alloy_evm::eth::receipt_builder::ReceiptBuilderCtx;
-use base_common_consensus::{BaseReceipt, BaseTransactionSigned, OpTxType};
-use base_common_evm::BaseReceiptBuilder;
-use reth_evm::Evm;
+use alloy_consensus::Receipt;
+use base_common_consensus::{BaseReceipt, DepositReceipt, OpTxType};
 
-/// A builder that operates on Base primitive types, specifically [`BaseTransactionSigned`] and
-/// [`BaseReceipt`].
+/// Constructs Base receipts from execution outcomes, including fork-specific deposit metadata.
+pub trait BaseReceiptBuilder: core::fmt::Debug {
+    /// Wraps the transaction's receipt according to its envelope type.
+    fn build_receipt(
+        &self,
+        ty: OpTxType,
+        inner: Receipt,
+        deposit_nonce: Option<u64>,
+        deposit_receipt_version: Option<u64>,
+    ) -> BaseReceipt;
+}
+
+/// Receipt builder for the Base node.
 #[derive(Debug, Default, Clone, Copy)]
 #[non_exhaustive]
 pub struct BaseRethReceiptBuilder;
 
 impl BaseReceiptBuilder for BaseRethReceiptBuilder {
-    type Transaction = BaseTransactionSigned;
-    type Receipt = BaseReceipt;
-
-    fn build_receipt<'a, E: Evm>(
+    fn build_receipt(
         &self,
-        ctx: ReceiptBuilderCtx<'a, OpTxType, E>,
-    ) -> Result<Self::Receipt, Box<ReceiptBuilderCtx<'a, OpTxType, E>>> {
-        match ctx.tx_type {
-            OpTxType::Deposit => Err(Box::new(ctx)),
-            ty => {
-                let receipt = Receipt {
-                    // Success flag was added in `EIP-658: Embedding transaction status code in
-                    // receipts`.
-                    status: Eip658Value::Eip658(ctx.result.is_success()),
-                    cumulative_gas_used: ctx.cumulative_gas_used,
-                    logs: ctx.result.into_logs(),
-                };
-
-                Ok(match ty {
-                    OpTxType::Legacy => BaseReceipt::Legacy(receipt),
-                    OpTxType::Eip1559 => BaseReceipt::Eip1559(receipt),
-                    OpTxType::Eip2930 => BaseReceipt::Eip2930(receipt),
-                    OpTxType::Eip7702 => BaseReceipt::Eip7702(receipt),
-                    OpTxType::Deposit => unreachable!(),
-                })
-            }
+        ty: OpTxType,
+        inner: Receipt,
+        deposit_nonce: Option<u64>,
+        deposit_receipt_version: Option<u64>,
+    ) -> BaseReceipt {
+        match ty {
+            OpTxType::Legacy => BaseReceipt::Legacy(inner),
+            OpTxType::Eip1559 => BaseReceipt::Eip1559(inner),
+            OpTxType::Eip2930 => BaseReceipt::Eip2930(inner),
+            OpTxType::Eip7702 => BaseReceipt::Eip7702(inner),
+            OpTxType::Deposit => BaseReceipt::Deposit(DepositReceipt {
+                inner,
+                deposit_nonce,
+                deposit_receipt_version,
+            }),
         }
-    }
-
-    fn build_deposit_receipt(&self, inner: base_common_consensus::DepositReceipt) -> Self::Receipt {
-        BaseReceipt::Deposit(inner)
     }
 }

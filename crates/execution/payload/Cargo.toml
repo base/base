@@ -13,7 +13,6 @@ workspace = true
 
 [dependencies]
 # reth
-reth-evm.workspace = true
 reth-tasks.workspace = true
 reth-chainspec.workspace = true
 reth-storage-api.workspace = true
@@ -30,26 +29,26 @@ reth-payload-validator.workspace = true
 reth-payload-primitives.workspace = true
 reth-basic-payload-builder.workspace = true
 reth-payload-builder-primitives.workspace = true
-reth-revm = { workspace = true, features = ["witness"] }
+reth-evm = { workspace = true, features = ["witness"] }
 
 # op-reth
 base-bundles.workspace = true
 base-metrics.workspace = true
 base-common-evm.workspace = true
+base-common-evm2.workspace = true
 base-execution-evm.workspace = true
 base-execution-txpool.workspace = true
 base-observability-events.workspace = true
 
 # ethereum
-revm.workspace = true
 alloy-rlp.workspace = true
-alloy-evm.workspace = true
 alloy-eips.workspace = true
 alloy-consensus.workspace = true
 alloy-primitives.workspace = true
 base-common-chains.workspace = true
 alloy-rpc-types-debug.workspace = true
 alloy-rpc-types-engine.workspace = true
+evm2 = { workspace = true, features = ["block"] }
 base-common-consensus = { workspace = true, features = ["reth"] }
 base-common-rpc-types-engine = { workspace = true, features = ["serde", "reth"] }
 
@@ -70,7 +69,6 @@ crossbeam-channel.workspace = true
 reth-ethereum-forks.workspace = true
 base-execution-chainspec.workspace = true
 metrics-exporter-prometheus.workspace = true
-reth-revm = { workspace = true, features = ["test-utils"] }
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 reth-provider = { workspace = true, features = ["test-utils"] }
 base-observability-events = { workspace = true, features = ["test-utils"] }

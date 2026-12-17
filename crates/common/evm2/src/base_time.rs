@@ -6,7 +6,7 @@ use base_common_genesis::BaseFeature;
 use evm2::{
     AccountInfo, Evm,
     bytecode::Bytecode,
-    evm::BlockStateAccumulator,
+    evm::{BlockStateAccumulator, Database},
     registry::{HandlerError, HandlerResult},
 };
 
@@ -47,7 +47,10 @@ impl core::error::Error for BaseTimeTransitionError {}
 
 /// The Denim `BaseTime` predeploy transition.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct BaseTime;
+pub struct BaseTime {
+    /// Millisecond component written by the block-scoped metadata deposit.
+    pub timestamp_millis_part: u16,
+}
 
 impl BaseTime {
     /// The code-namespace address used by the canonical `BaseTime` proxy.
@@ -56,15 +59,40 @@ impl BaseTime {
     /// The expected hash of the canonical `BaseTime` runtime bytecode.
     pub const IMPLEMENTATION_CODE_HASH: B256 = BaseTimePredeploy::IMPLEMENTATION_CODE_HASH;
 
+    /// The expected hash of the canonical predeploy proxy runtime bytecode.
+    pub const PROXY_CODE_HASH: B256 = BaseTimePredeploy::PROXY_CODE_HASH;
+
     /// The EIP-1967 proxy implementation slot.
     pub const IMPLEMENTATION_SLOT: U256 = BaseTimePredeploy::IMPLEMENTATION_SLOT;
 
     /// The EIP-1967 proxy admin slot.
     pub const ADMIN_SLOT: U256 = BaseTimePredeploy::ADMIN_SLOT;
 
+    /// The selector of `setTimestampMillisPart(uint16)`.
+    pub const SET_TIMESTAMP_MILLIS_PART_SELECTOR: [u8; 4] =
+        BaseTimePredeploy::SET_TIMESTAMP_MILLIS_PART_SELECTOR;
+
+    /// The selector of `timestampMillisPart()`.
+    pub const TIMESTAMP_MILLIS_PART_SELECTOR: [u8; 4] =
+        BaseTimePredeploy::TIMESTAMP_MILLIS_PART_SELECTOR;
+
+    /// The selector of `timestampMs()`.
+    pub const TIMESTAMP_MS_SELECTOR: [u8; 4] = BaseTimePredeploy::TIMESTAMP_MS_SELECTOR;
+
+    /// The slot that stores the `timestamp_millis_part` value.
+    pub const TIMESTAMP_MILLIS_PART_SLOT: U256 = BaseTimePredeploy::TIMESTAMP_MILLIS_PART_SLOT;
+
+    /// Byte offset within the 32-byte storage slot of the packed `uint16` value.
+    pub const TIMESTAMP_MILLIS_PART_OFFSET: usize = BaseTimePredeploy::TIMESTAMP_MILLIS_PART_OFFSET;
+
     /// Returns the canonical `BaseTime` runtime bytecode from `base/contracts` commit `4848ec70`.
     pub fn implementation_bytecode() -> Bytes {
         BaseTimePredeploy::implementation_bytecode()
+    }
+
+    /// Returns the canonical predeploy proxy runtime from `base/contracts` commit `4848ec70`.
+    pub fn proxy_bytecode() -> Bytes {
+        BaseTimePredeploy::proxy_bytecode()
     }
 
     /// Installs the `BaseTime` implementation and links its existing proxy before transactions.
@@ -135,5 +163,27 @@ impl BaseTime {
         .apply(evm, block_state);
 
         Ok(())
+    }
+    /// Decodes the packed low `uint16` millisecond component from a storage word.
+    pub const fn decode_timestamp_millis_part(value: U256) -> u16 {
+        BaseTimePredeploy::decode_timestamp_millis_part(value)
+    }
+
+    /// Fetches the `timestamp_millis_part` directly from the `BaseTime` predeploy storage.
+    pub fn fetch_timestamp_millis_part<DB: Database>(db: &mut DB) -> Result<u16, DB::Error> {
+        let slot = db.get_storage(&Predeploys::BASE_TIME, &Self::TIMESTAMP_MILLIS_PART_SLOT)?;
+        Ok(Self::decode_timestamp_millis_part(slot))
+    }
+
+    /// Loads the current `BaseTime` state from the database.
+    pub fn try_fetch<DB: Database>(db: &mut DB) -> Result<Self, DB::Error> {
+        let _ = db.get_account(&Predeploys::BASE_TIME)?;
+
+        Ok(Self { timestamp_millis_part: Self::fetch_timestamp_millis_part(db)? })
+    }
+
+    /// Computes the full millisecond timestamp using the canonical block timestamp in seconds.
+    pub fn timestamp_ms(&self, block_timestamp: u64) -> u64 {
+        block_timestamp.wrapping_mul(1_000).wrapping_add(u64::from(self.timestamp_millis_part))
     }
 }

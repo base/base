@@ -1,40 +1,41 @@
 //! Runtime helpers for wrapping native precompile dispatch.
 
-/// Wraps a stateful native precompile body as a revm [`DynPrecompile`].
+/// Wraps a stateful native precompile body as an EVM2 [`DynPrecompile`].
 ///
 /// `storage_features:` is required — every caller must state the fork feature set
 /// the wrapper runs under, so a future feature-sensitive field cannot silently
 /// inherit `StorageFeatures::Legacy`. See [`crate::UpgradeGatedStorageFeatures::from_upgrade`].
 ///
-/// Native precompiles price storage with revm's default (Osaka) gas schedule, whatever the
+/// Native precompiles price storage with EVM2's default (Osaka) gas schedule, whatever the
 /// active spec.
 ///
-/// [`DynPrecompile`]: alloy_evm::precompiles::DynPrecompile
-#[cfg(feature = "revm")]
+/// [`DynPrecompile`]: crate::DynPrecompile
+#[cfg(feature = "evm2")]
 macro_rules! base_precompile {
     ($id:expr, storage_features: $storage_features:expr, |$ctx:ident, $calldata:ident| $impl:expr $(,)?) => {{
-        ::alloy_evm::precompiles::DynPrecompile::new_stateful(
-            ::revm::precompile::PrecompileId::Custom($id.into()),
-            move |input| {
-                let $calldata: &[u8] = input.data;
-
-                ::base_precompile_storage::IntoRevmPrecompileResult::into_revm(
-                    ::base_precompile_storage::StorageCtx::enter_direct_call(
-                        input.is_direct_call(),
-                        || ::base_precompile_storage::EvmPrecompileStorageProvider::new_with_storage_features(
-                            input,
-                            ::revm::context_interface::cfg::GasParams::default(),
-                            $storage_features,
-                        ),
-                        |$ctx| $impl,
+        $crate::DynPrecompile::new_stateful(
+            ::evm2::precompiles::PrecompileId::Custom($id.into()),
+            move |evm, message, gas| {
+                // Nested calls can borrow interpreter memory, so detach that input before
+                // lending the host mutably to the stateful native implementation.
+                let input = message.input.as_owned().cloned().unwrap_or_else(|| {
+                    ::alloy_primitives::Bytes::copy_from_slice(evm.message_input(message))
+                });
+                let $calldata: &[u8] = &input;
+                let result = ::base_precompile_storage::StorageCtx::enter_direct_call(
+                    message.is_direct_call(),
+                    || ::base_precompile_storage::EvmPrecompileStorageProvider::new_with_storage_features(
+                        evm, message, gas.remaining(), $storage_features,
                     ),
-                )
+                    |$ctx| $impl,
+                );
+                ::base_precompile_storage::IntoEvmPrecompileResult::into_evm(result, gas)
             },
         )
     }};
 }
 
-#[cfg(feature = "revm")]
+#[cfg(feature = "evm2")]
 pub(crate) use base_precompile;
 
 /// Decodes calldata into the requested ABI interface call or returns an unknown selector error.
@@ -90,6 +91,35 @@ macro_rules! reject_frozen_selector {
 }
 
 pub(crate) use reject_frozen_selector;
+
+/// Define a size-limited variant of an Ethereum cryptographic precompile.
+#[cfg(feature = "evm2")]
+macro_rules! capped {
+    ($name:ident,$run:ident,$address:literal,$id:ident,$max:ident,$error:ident,$inner:path) => {
+        /// Builds the fork-specific descriptor.
+        #[cfg(feature = "evm2")]
+        pub fn $name<T: evm2::EvmTypes>() -> evm2::precompiles::Precompile<T> {
+            evm2::precompiles::Precompile::new(
+                alloy_primitives::Address::with_last_byte($address),
+                evm2::precompiles::PrecompileId::$id,
+                |evm, message, gas| $run(evm.message_input(message), gas),
+            )
+        }
+        /// Runs the Ethereum precompile after enforcing the Base calldata limit.
+        #[cfg(feature = "evm2")]
+        pub fn $run(
+            input: &[u8],
+            gas: &mut evm2::interpreter::GasTracker,
+        ) -> evm2::precompiles::PrecompileResult {
+            if input.len() > $max {
+                return Err(evm2::PrecompileHalt::$error.into());
+            }
+            $inner(input, gas)
+        }
+    };
+}
+#[cfg(feature = "evm2")]
+pub(crate) use capped;
 
 #[cfg(test)]
 mod tests {

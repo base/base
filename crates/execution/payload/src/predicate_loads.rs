@@ -7,7 +7,7 @@
 //! deduplicated (distinct locations).
 //!
 //! It deliberately does **not** classify reads as cache hits vs disk misses.
-//! The read flows through several cache tiers (the per-build revm `State` cache,
+//! The read flows through several cache tiers (the per-build EVM2 `CacheDB` cache,
 //! reth's cross-block execution cache, then MDBX), and the only tier that
 //! cleanly represents "went to disk" is the execution-cache miss — which is not
 //! observable from here and is already measured, un-scoped, by reth's
@@ -24,10 +24,32 @@ use alloy_primitives::{
     Address, B256, U256,
     map::{AddressSet, HashSet},
 };
-use revm::{
-    Database,
-    state::{AccountInfo, Bytecode},
-};
+use evm2::{AccountInfo, bytecode::Bytecode, evm::Database};
+
+/// Typed view of the executor's accepted overlay for fee and predicate reads.
+pub struct PayloadDatabase<'a>(pub &'a mut dyn evm2::evm::DynDatabase);
+
+impl std::fmt::Debug for PayloadDatabase<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PayloadDatabase").finish_non_exhaustive()
+    }
+}
+
+impl Database for PayloadDatabase<'_> {
+    type Error = evm2::DatabaseError;
+    fn get_account(&mut self, address: &Address) -> Result<Option<AccountInfo>, Self::Error> {
+        self.0.get_account(address)
+    }
+    fn get_code_by_hash(&mut self, hash: &B256) -> Result<Bytecode, Self::Error> {
+        self.0.get_code_by_hash(hash)
+    }
+    fn get_storage(&mut self, address: &Address, key: &U256) -> Result<U256, Self::Error> {
+        self.0.get_storage(address, key)
+    }
+    fn get_block_hash(&mut self, number: &U256) -> Result<B256, Self::Error> {
+        self.0.get_block_hash(number)
+    }
+}
 
 /// Per-block accumulator for validity-predicate state loads.
 ///
@@ -113,22 +135,22 @@ impl<'a, DB> PredicateReadRecorder<'a, DB> {
 impl<DB: Database> Database for PredicateReadRecorder<'_, DB> {
     type Error = DB::Error;
 
-    fn basic(&mut self, address: Address) -> Result<Option<AccountInfo>, Self::Error> {
-        self.tracker.record_account(address);
-        self.database.basic(address)
+    fn get_account(&mut self, address: &Address) -> Result<Option<AccountInfo>, Self::Error> {
+        self.tracker.record_account(*address);
+        self.database.get_account(address)
     }
 
-    fn code_by_hash(&mut self, code_hash: B256) -> Result<Bytecode, Self::Error> {
-        self.database.code_by_hash(code_hash)
+    fn get_code_by_hash(&mut self, code_hash: &B256) -> Result<Bytecode, Self::Error> {
+        self.database.get_code_by_hash(code_hash)
     }
 
-    fn storage(&mut self, address: Address, index: U256) -> Result<U256, Self::Error> {
-        self.tracker.record_slot(address, index);
-        self.database.storage(address, index)
+    fn get_storage(&mut self, address: &Address, index: &U256) -> Result<U256, Self::Error> {
+        self.tracker.record_slot(*address, *index);
+        self.database.get_storage(address, index)
     }
 
-    fn block_hash(&mut self, number: u64) -> Result<B256, Self::Error> {
-        self.database.block_hash(number)
+    fn get_block_hash(&mut self, number: &U256) -> Result<B256, Self::Error> {
+        self.database.get_block_hash(number)
     }
 }
 
@@ -138,8 +160,10 @@ mod tests {
     use base_execution_txpool::{
         PredicateContext, ValidityConditions, ValidityOperator, ValidityPredicate,
     };
-    use reth_revm::State;
-    use revm::{database::InMemoryDB, state::AccountInfo};
+    use evm2::{
+        AccountInfo,
+        evm::{CacheDB as State, InMemoryDB},
+    };
 
     use super::{PredicateLoadTracker, PredicateReadRecorder};
     use crate::ValidityPredicateKey;
@@ -155,11 +179,11 @@ mod tests {
         let slot = U256::from(7);
         let mut db = InMemoryDB::default();
         db.insert_account_info(
-            address,
+            &address,
             AccountInfo { balance: U256::from(10), nonce: 2, ..Default::default() },
         );
-        db.insert_account_storage(address, slot, U256::from(3)).unwrap();
-        let state = State::builder().with_database(db).with_bundle_update().build();
+        db.insert_account_storage(&address, &slot, &U256::from(3));
+        let state = State::new(db);
         (state, address, slot)
     }
 

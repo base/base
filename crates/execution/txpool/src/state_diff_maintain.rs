@@ -2,9 +2,9 @@
 
 use alloy_consensus::constants::KECCAK_EMPTY;
 use alloy_primitives::U256;
+use evm2::block::bundle_state::BundleState;
 use futures::StreamExt;
 use reth_provider::CanonStateNotification;
-use revm::database::BundleState;
 use tokio_stream::wrappers::{BroadcastStream, errors::BroadcastStreamRecvError};
 use tracing::{debug, warn};
 
@@ -92,7 +92,7 @@ impl AccountStateDiff {
 #[cfg(test)]
 mod tests {
     use alloy_primitives::{Address, B256};
-    use revm::{database::BundleAccount, primitives::HashMap, state::AccountInfo};
+    use evm2::{AccountInfo, block::bundle_state::BundleAccount};
 
     use super::*;
 
@@ -105,12 +105,12 @@ mod tests {
             info: present,
             original_info: original,
             storage: Default::default(),
-            status: revm::database::AccountStatus::Changed,
+            status: evm2::block::bundle_state::AccountStatus::Changed,
         }
     }
 
     fn bundle(entries: Vec<(Address, BundleAccount)>) -> BundleState {
-        let mut state = HashMap::default();
+        let mut state = alloy_primitives::map::AddressMap::default();
         for (address, account) in entries {
             state.insert(address, account);
         }

@@ -14,14 +14,14 @@ use base_common_rpc_types::{
 use base_execution_evm::RethL1BlockInfo;
 use reth_chainspec::{ChainSpecProvider, EthChainSpec};
 use reth_node_api::{BlockBody, NodePrimitives};
-use reth_primitives_traits::{SealedBlock, SealedHeaderFor};
+use reth_primitives_traits::{RecoveredBlock, SealedHeaderFor};
 use reth_rpc_eth_api::{
     RpcConvert,
     helpers::LoadReceipt,
     transaction::{ConvertReceiptInput, ReceiptConverter},
 };
 use reth_rpc_eth_types::{EthApiError, receipt::build_receipt};
-use reth_storage_api::BlockReader;
+use reth_storage_api::{BlockReader, TransactionVariant};
 
 use super::BaseTimeCache;
 use crate::{BaseEthApi, BaseEthApiError, eth::RpcNodeCore};
@@ -85,16 +85,16 @@ where
 
         let block = self
             .provider
-            .block_by_number(block_number)?
+            .recovered_block(block_number.into(), TransactionVariant::WithHash)?
             .ok_or(EthApiError::HeaderNotFound(block_number.into()))?;
 
-        self.convert_receipts_with_block(inputs, &SealedBlock::new_unhashed(block))
+        self.convert_receipts_with_block(inputs, &block)
     }
 
     fn convert_receipts_with_block(
         &self,
         inputs: Vec<ConvertReceiptInput<'_, N>>,
-        block: &SealedBlock<N::Block>,
+        block: &RecoveredBlock<N::Block>,
     ) -> Result<Vec<Self::RpcReceipt>, Self::Error> {
         let block_timestamp_ms = self.base_time.insert_from_transactions(
             block.hash(),
@@ -454,7 +454,7 @@ mod tests {
 
         let receipt_meta = ReceiptFieldsBuilder::new(BLOCK_124665056_TIMESTAMP)
             .l1_block_info(&base_mainnet, &tx_1, &mut l1_block_info)
-            .expect("should parse revm l1 info")
+            .expect("should parse L1 info")
             .build();
 
         assert_eq!(
@@ -477,7 +477,7 @@ mod tests {
 
         let receipt_meta = ReceiptFieldsBuilder::new(BLOCK_124665056_TIMESTAMP)
             .l1_block_info(&BaseChainSpec::mainnet(), &tx_1, &mut l1_block_info)
-            .expect("should parse revm l1 info")
+            .expect("should parse L1 info")
             .build();
 
         let L1BlockInfo { operator_fee_scalar, operator_fee_constant, .. } =
@@ -501,7 +501,7 @@ mod tests {
 
         let receipt_meta = ReceiptFieldsBuilder::new(BLOCK_124665056_TIMESTAMP)
             .l1_block_info(&BaseChainSpec::mainnet(), &tx_1, &mut l1_block_info)
-            .expect("should parse revm l1 info")
+            .expect("should parse L1 info")
             .build();
 
         let L1BlockInfo { operator_fee_scalar, operator_fee_constant, .. } =
@@ -563,7 +563,7 @@ mod tests {
 
         let receipt_meta = ReceiptFieldsBuilder::new(1730216981)
             .l1_block_info(&BaseChainSpec::mainnet(), &tx_1, &mut l1_block_info)
-            .expect("should parse revm l1 info")
+            .expect("should parse L1 info")
             .build();
 
         assert_eq!(
@@ -610,7 +610,7 @@ mod tests {
 
         let receipt = ReceiptFieldsBuilder::new(ChainConfig::mainnet().jovian_timestamp)
             .l1_block_info(&upgrades, &tx, &mut l1_block_info)
-            .expect("should parse revm l1 info")
+            .expect("should parse L1 info")
             .build();
 
         assert_eq!(receipt.l1_block_info.da_footprint_gas_scalar, Some(DA_FOOTPRINT_GAS_SCALAR));

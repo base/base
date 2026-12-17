@@ -182,7 +182,7 @@ pub struct ReplayResult {
     /// The export manifest the replay verified against.
     pub manifest: ReplayManifest,
     /// Whether trie updates were checked against a serial computation on every block. The check
-    /// runs inside `newPayload`, so it adds to `newPayload` latency.
+    /// runs before forkchoice, so it adds to `newPayload` latency.
     pub compare_updates: bool,
     /// Paced or unpaced scheduling.
     pub mode: ReplayMode,
@@ -404,7 +404,14 @@ impl ReplayBenchmarkArgs {
         )
         .await?;
         let mut run = self
-            .replay_blocks(&engine, &manifest, safe, finalized, probe.as_ref().map(|p| &p.head))
+            .replay_blocks(
+                client,
+                &engine,
+                &manifest,
+                safe,
+                finalized,
+                probe.as_ref().map(|p| &p.head),
+            )
             .await;
         if let Some(divergence) =
             run.error.as_mut().and_then(|error| error.downcast_mut::<FirstDivergence>())
@@ -475,6 +482,7 @@ impl ReplayBenchmarkArgs {
     /// Inserts the exported blocks in order, stopping at the first failure.
     async fn replay_blocks(
         &self,
+        client: &InProcessClient,
         engine: &RootProvider<Base>,
         manifest: &ReplayManifest,
         safe: B256,
@@ -520,7 +528,7 @@ impl ReplayBenchmarkArgs {
                 } else {
                     None
                 };
-                blocks.push(Self::insert(engine, &block, safe, finalized, lag).await?);
+                blocks.push(Self::insert(client, engine, &block, safe, finalized, lag).await?);
                 if let Some(head) = head {
                     head.send_replace(block.number);
                 }
@@ -544,6 +552,7 @@ impl ReplayBenchmarkArgs {
 
     /// Inserts one block with `newPayload` and makes it canonical with a forkchoice update.
     async fn insert(
+        client: &InProcessClient,
         engine: &RootProvider<Base>,
         block: &ExportedBlock,
         safe: B256,
@@ -595,8 +604,9 @@ impl ReplayBenchmarkArgs {
             }
         }
         .wrap_err_with(|| format!("newPayload failed for block {}", block.number))?;
-        let new_payload = started.elapsed();
         Self::ensure_valid(&status, "newPayload", block)?;
+        client.compare_trie_updates(block.hash).await?;
+        let new_payload = started.elapsed();
 
         let started = Instant::now();
         let updated = engine

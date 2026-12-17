@@ -1,14 +1,11 @@
 //! Contains the `[L1BlockInfo]` type and its implementation.
+use alloy_primitives::{U256, uint};
 use base_common_consensus::Predeploys;
 use base_common_genesis::BaseFeature;
 use base_common_l1_fees::L1FeeParams;
-use revm::{
-    database_interface::Database,
-    interpreter::Gas,
-    primitives::{U256, uint},
-};
+use evm2::{DatabaseError, Evm, evm::Database};
 
-use crate::{BaseSpecId, transaction::BaseTxTr};
+use crate::{BaseEvmTypes, BaseSpecId, BaseTxEnvelope};
 
 /// L1 block info
 ///
@@ -95,31 +92,29 @@ impl L1BlockInfo {
 
     /// Fetch the DA footprint gas scalar from the database.
     pub fn fetch_da_footprint_gas_scalar<DB: Database>(db: &mut DB) -> Result<u16, DB::Error> {
-        let da_footprint_gas_scalar_slot = db
-            .storage(Predeploys::L1_BLOCK_INFO, Self::DA_FOOTPRINT_GAS_SCALAR_SLOT)?
-            .to_be_bytes::<32>();
+        Ok(Self::decode_da_scalar(
+            db.get_storage(&Predeploys::L1_BLOCK_INFO, &Self::DA_FOOTPRINT_GAS_SCALAR_SLOT)?,
+        ))
+    }
+
+    const fn decode_da_scalar(value: U256) -> u16 {
+        let da_footprint_gas_scalar_slot = value.to_be_bytes::<32>();
 
         // Extract the first 2 bytes directly as a u16 in big-endian format
         let bytes = [
             da_footprint_gas_scalar_slot[Self::DA_FOOTPRINT_GAS_SCALAR_OFFSET],
             da_footprint_gas_scalar_slot[Self::DA_FOOTPRINT_GAS_SCALAR_OFFSET + 1],
         ];
-        Ok(u16::from_be_bytes(bytes))
-    }
-
-    /// Try to fetch the L1 block info from the database, post-Jovian.
-    fn try_fetch_jovian<DB: Database>(&mut self, db: &mut DB) -> Result<(), DB::Error> {
-        self.da_footprint_gas_scalar = Some(Self::fetch_da_footprint_gas_scalar(db)?);
-
-        Ok(())
+        u16::from_be_bytes(bytes)
     }
 
     /// Try to fetch the L1 block info from the database, post-Isthmus.
-    fn try_fetch_isthmus<DB: Database>(&mut self, db: &mut DB) -> Result<(), DB::Error> {
+    fn try_fetch_isthmus<E>(
+        &mut self,
+        read: &mut impl FnMut(U256) -> Result<U256, E>,
+    ) -> Result<(), E> {
         // Post-isthmus L1 block info
-        let operator_fee_scalars = db
-            .storage(Predeploys::L1_BLOCK_INFO, Self::OPERATOR_FEE_SCALARS_SLOT)?
-            .to_be_bytes::<32>();
+        let operator_fee_scalars = read(Self::OPERATOR_FEE_SCALARS_SLOT)?.to_be_bytes::<32>();
 
         // The `operator_fee_scalar` is stored as a big endian u32 at
         // OPERATOR_FEE_SCALAR_OFFSET.
@@ -140,13 +135,13 @@ impl L1BlockInfo {
     }
 
     /// Try to fetch the L1 block info from the database, post-Ecotone.
-    fn try_fetch_ecotone<DB: Database>(&mut self, db: &mut DB) -> Result<(), DB::Error> {
-        self.l1_blob_base_fee =
-            Some(db.storage(Predeploys::L1_BLOCK_INFO, Self::ECOTONE_L1_BLOB_BASE_FEE_SLOT)?);
+    fn try_fetch_ecotone<E>(
+        &mut self,
+        read: &mut impl FnMut(U256) -> Result<U256, E>,
+    ) -> Result<(), E> {
+        self.l1_blob_base_fee = Some(read(Self::ECOTONE_L1_BLOB_BASE_FEE_SLOT)?);
 
-        let l1_fee_scalars = db
-            .storage(Predeploys::L1_BLOCK_INFO, Self::ECOTONE_L1_FEE_SCALARS_SLOT)?
-            .to_be_bytes::<32>();
+        let l1_fee_scalars = read(Self::ECOTONE_L1_FEE_SCALARS_SLOT)?.to_be_bytes::<32>();
 
         self.l1_base_fee_scalar = U256::from_be_slice(
             l1_fee_scalars[Self::BASE_FEE_SCALAR_OFFSET..Self::BASE_FEE_SCALAR_OFFSET + 4].as_ref(),
@@ -164,10 +159,8 @@ impl L1BlockInfo {
         self.empty_ecotone_scalars = l1_blob_base_fee.is_zero()
             && l1_fee_scalars[Self::BASE_FEE_SCALAR_OFFSET..Self::BLOB_BASE_FEE_SCALAR_OFFSET + 4]
                 == Self::EMPTY_SCALARS;
-        self.l1_fee_overhead = self
-            .empty_ecotone_scalars
-            .then(|| db.storage(Predeploys::L1_BLOCK_INFO, Self::L1_OVERHEAD_SLOT))
-            .transpose()?;
+        self.l1_fee_overhead =
+            self.empty_ecotone_scalars.then(|| read(Self::L1_OVERHEAD_SLOT)).transpose()?;
 
         Ok(())
     }
@@ -179,33 +172,51 @@ impl L1BlockInfo {
         spec_id: BaseSpecId,
     ) -> Result<Self, DB::Error> {
         // Ensure the L1 Block account is loaded into the cache.
-        let _ = db.basic(Predeploys::L1_BLOCK_INFO)?;
+        let _ = db.get_account(&Predeploys::L1_BLOCK_INFO)?;
+        Self::read(l2_block, spec_id, |slot| db.get_storage(&Predeploys::L1_BLOCK_INFO, &slot))
+    }
 
+    /// Loads the committed L1 attributes deposit's fee parameters into this block environment.
+    pub fn refresh(evm: &mut Evm<'_, BaseEvmTypes>) -> Result<(), DatabaseError> {
+        let mut block = *evm.block();
+        block.ext = Self::read(block.number, evm.config_spec_id(), |slot| {
+            evm.state_mut().storage_slot_untracked(&Predeploys::L1_BLOCK_INFO, &slot)
+        })?
+        .params();
+        evm.set_block(block);
+        Ok(())
+    }
+
+    fn read<E>(
+        l2_block: U256,
+        spec_id: BaseSpecId,
+        mut read: impl FnMut(U256) -> Result<U256, E>,
+    ) -> Result<Self, E> {
         let mut out = Self {
             l2_block: Some(l2_block),
-            l1_base_fee: db.storage(Predeploys::L1_BLOCK_INFO, Self::L1_BASE_FEE_SLOT)?,
+            l1_base_fee: read(Self::L1_BASE_FEE_SLOT)?,
             ..Default::default()
         };
 
         // Post-Ecotone
         if !spec_id.is_feature_enabled(BaseFeature::BlobAwareL1Fees) {
-            out.l1_base_fee_scalar = db.storage(Predeploys::L1_BLOCK_INFO, Self::L1_SCALAR_SLOT)?;
-            out.l1_fee_overhead =
-                Some(db.storage(Predeploys::L1_BLOCK_INFO, Self::L1_OVERHEAD_SLOT)?);
+            out.l1_base_fee_scalar = read(Self::L1_SCALAR_SLOT)?;
+            out.l1_fee_overhead = Some(read(Self::L1_OVERHEAD_SLOT)?);
 
             return Ok(out);
         }
 
-        out.try_fetch_ecotone(db)?;
+        out.try_fetch_ecotone(&mut read)?;
 
         // Post-Isthmus L1 block info
         if spec_id.is_feature_enabled(BaseFeature::OperatorFee) {
-            out.try_fetch_isthmus(db)?;
+            out.try_fetch_isthmus(&mut read)?;
         }
 
-        // Pre-Jovian
+        // Jovian and later
         if spec_id.is_feature_enabled(BaseFeature::DaFootprint) {
-            out.try_fetch_jovian(db)?;
+            out.da_footprint_gas_scalar =
+                Some(Self::decode_da_scalar(read(Self::DA_FOOTPRINT_GAS_SCALAR_SLOT)?));
         }
 
         Ok(out)
@@ -235,17 +246,14 @@ impl L1BlockInfo {
     /// Calculate the operator fee for executing this transaction.
     ///
     /// Introduced in isthmus. Prior to isthmus, the operator fee is always zero.
-    pub fn operator_fee_refund(&self, gas: &Gas, spec_id: BaseSpecId) -> U256 {
+    pub fn operator_fee_refund(&self, gas_limit: u64, gas_used: u64, spec_id: BaseSpecId) -> U256 {
         if !spec_id.is_feature_enabled(BaseFeature::OperatorFee) {
             return U256::ZERO;
         }
 
         let operator_cost_gas_limit =
-            self.operator_fee_charge_inner(U256::from(gas.limit()), spec_id);
-        let operator_cost_gas_used = self.operator_fee_charge_inner(
-            U256::from(gas.limit() - (gas.remaining() + gas.refunded() as u64)),
-            spec_id,
-        );
+            self.operator_fee_charge_inner(U256::from(gas_limit), spec_id);
+        let operator_cost_gas_used = self.operator_fee_charge_inner(U256::from(gas_used), spec_id);
 
         operator_cost_gas_limit.saturating_sub(operator_cost_gas_used)
     }
@@ -266,20 +274,16 @@ impl L1BlockInfo {
         self.tx_l1_cost = None;
     }
 
-    /// Calculate additional transaction cost with `BaseTxTr`.
+    /// Calculate additional transaction cost with `BaseTxEnvelope`.
     ///
     /// Internally calls [`L1BlockInfo::tx_cost`].
-    pub fn tx_cost_with_tx(&mut self, tx: impl BaseTxTr, spec: BaseSpecId) -> Option<U256> {
+    pub fn tx_cost_with_tx(&mut self, tx: &BaseTxEnvelope, spec: BaseSpecId) -> Option<U256> {
         // account for additional cost of l1 fee and operator fee
-        let enveloped_tx = tx.enveloped_tx()?;
+        let enveloped_tx = tx.enveloped()?;
         let gas_limit = U256::from(tx.gas_limit());
         // Fill the per-transaction L1 cost cache first so a FastLZ size the transaction already
         // carries is used instead of being recomputed by `tx_cost`.
-        self.calculate_tx_l1_cost_with_fastlz_size(
-            enveloped_tx,
-            tx.enveloped_tx_fastlz_size(),
-            spec,
-        );
+        self.calculate_tx_l1_cost_with_fastlz_size(enveloped_tx, tx.fastlz_size(), spec);
         Some(self.tx_cost(enveloped_tx, gas_limit, spec))
     }
 
@@ -334,7 +338,7 @@ impl L1BlockInfo {
     }
 
     /// Constructs the engine-neutral fee parameters from this block info.
-    fn params(&self) -> L1FeeParams {
+    pub fn params(&self) -> L1FeeParams {
         L1FeeParams {
             l1_base_fee: self.l1_base_fee,
             l1_fee_overhead: self.l1_fee_overhead,
@@ -366,13 +370,36 @@ impl L1BlockInfo {
 
 #[cfg(test)]
 mod tests {
-    use revm::{
-        context::TxEnv,
-        primitives::{Bytes, bytes, hex},
+    use alloy_primitives::{Bytes, bytes, hex};
+    use evm2::{
+        env::BlockEnv,
+        evm::{InMemoryDB, PendingState},
     };
 
     use super::*;
-    use crate::{BaseTransaction, BaseUpgrade};
+    use crate::BaseUpgrade;
+    #[test]
+    fn refresh_reads_deposit_overlay_before_backing_database() {
+        let spec = BaseSpecId::new(BaseUpgrade::Jovian);
+        let mut db = InMemoryDB::default();
+        let address = Predeploys::L1_BLOCK_INFO;
+        let info = evm2::AccountInfo { nonce: 1, ..Default::default() };
+        db.insert_account_info(&address, info.clone());
+        db.insert_account_storage(&address, &L1BlockInfo::L1_BASE_FEE_SLOT, &U256::ONE);
+        let mut evm = Evm::new(
+            spec,
+            BlockEnv::<BaseEvmTypes>::default(),
+            BaseEvmTypes::tx_registry(spec),
+            db,
+            BaseEvmTypes::precompiles(spec),
+        );
+        let mut changes = PendingState::default();
+        changes.insert_account(address, Some(info.clone()), Some(info));
+        changes.insert_storage(address, L1BlockInfo::L1_BASE_FEE_SLOT, U256::ONE, U256::from(42));
+        evm.state_mut().commit_source(&changes);
+        L1BlockInfo::refresh(&mut evm).unwrap();
+        assert_eq!(evm.block().ext.l1_base_fee, U256::from(42));
+    }
 
     #[test]
     fn test_data_gas_non_zero_bytes() {
@@ -649,11 +676,13 @@ mod tests {
         assert_eq!(l1_fee, expected_l1_fee);
 
         // A transaction carrying its precomputed FastLZ size is charged the same fee.
-        let mut tx = BaseTransaction::new(TxEnv::default());
-        tx.enveloped_tx = Some(Bytes::from_static(TX));
+        let mut tx = BaseTxEnvelope::standard(
+            evm2::ethereum::TxEnvelope::Legacy(Default::default()),
+            Bytes::from_static(TX),
+        );
         let fjord = BaseSpecId::new(BaseUpgrade::Fjord);
         assert_eq!(l1_block_info.clone().tx_cost_with_tx(&tx, fjord), Some(expected_l1_fee));
-        tx.enveloped_tx_fastlz_size = Some(base_common_flz::flz_compress_len(TX));
+        tx.set_fastlz_size(base_common_flz::flz_compress_len(TX));
         let mut l1_block_info = l1_block_info;
         assert_eq!(l1_block_info.tx_cost_with_tx(&tx, fjord), Some(expected_l1_fee));
     }
@@ -706,8 +735,6 @@ mod tests {
 
     #[test]
     fn test_operator_fee_refund() {
-        let gas = Gas::new(50000);
-
         let l1_block_info = L1BlockInfo {
             l1_base_fee: U256::from(1055991687),
             l1_base_fee_scalar: U256::from(5227),
@@ -717,7 +744,7 @@ mod tests {
         };
 
         let refunded =
-            l1_block_info.operator_fee_refund(&gas, BaseSpecId::new(BaseUpgrade::Isthmus));
+            l1_block_info.operator_fee_refund(50000, 0, BaseSpecId::new(BaseUpgrade::Isthmus));
 
         assert_eq!(refunded, U256::from(100))
     }

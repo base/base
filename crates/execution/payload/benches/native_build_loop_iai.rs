@@ -33,7 +33,6 @@ mod fixture;
 use std::{any::Any, cell::Cell, hint::black_box, rc::Rc, time::Duration};
 
 use alloy_primitives::{Address, B256, TxHash, U256};
-use base_common_consensus::Predeploys;
 use base_execution_payload_builder::{
     ParkableBestPayloadTransactions, ParkablePayloadTransactions, builder::ExecutionInfo,
 };
@@ -41,11 +40,11 @@ use base_execution_txpool::BasePooledTransaction;
 use base_observability_events::{
     GlobalTransactionEventWriter, TransactionEventProducer, TransactionEventWriterConfig,
 };
+use evm2::evm::CacheDB as State;
 use fixture::{FILLER_PER_BLOCK, dormancy_pool, payload_context, populated_rejection_cache};
 use iai_callgrind::{library_benchmark, library_benchmark_group, main};
 use reth_evm::execute::{BlockBuilder, BlockExecutor};
 use reth_payload_util::PayloadTransactions;
-use reth_revm::db::State;
 
 /// Consecutive blocks built per run.
 const BLOCKS: u64 = 5;
@@ -100,7 +99,7 @@ impl ParkablePayloadTransactions for Counted {
         self.inner.promote(transaction_hash)
     }
 
-    fn wake_by_state(&mut self, state: &revm::state::EvmState) -> bool {
+    fn wake_by_state(&mut self, state: &evm2::TxStateChanges<'_>) -> bool {
         self.inner.wake_by_state(state)
     }
 
@@ -148,12 +147,7 @@ fn setup() -> Blocks {
     let lifecycle = Rc::new(Lifecycle::default());
     let blocks: Vec<_> = (0..BLOCKS)
         .map(|_| {
-            let state = Box::leak(Box::new(
-                State::builder().with_database(db.clone()).with_bundle_update().build(),
-            ));
-            state
-                .load_cache_account(Predeploys::L1_BLOCK_INFO)
-                .expect("in-memory load cannot fail");
+            let state = Box::leak(Box::new(State::new(db.clone())));
             (ctx.block_builder(state).expect("block builder"), ExecutionInfo::default())
         })
         .collect();

@@ -12,8 +12,7 @@ use alloy_rpc_types_engine::{
 };
 use eyre::{OptionExt, Result, WrapErr, ensure};
 use jsonrpsee::{core::client::ClientT, http_client::HttpClientBuilder, rpc_params};
-use reth_rpc_layer::AuthClientLayer;
-use tower::ServiceBuilder;
+use reth_rpc_layer::secret_to_bearer_header;
 use url::Url;
 
 /// Description of a replacement branch installed through the Engine API.
@@ -88,11 +87,11 @@ impl L1ReorgDriver {
             "cannot replace an L1 branch below the finalized block"
         );
 
-        let auth_layer = AuthClientLayer::new(self.jwt_secret);
-        let middleware = ServiceBuilder::new().layer(auth_layer);
+        let mut headers = jsonrpsee::http_client::HeaderMap::new();
+        headers.insert("authorization", secret_to_bearer_header(&self.jwt_secret));
         let client = HttpClientBuilder::default()
             .request_timeout(Duration::from_secs(15))
-            .set_http_middleware(middleware)
+            .set_headers(headers)
             .build(self.engine_url.as_str())
             .wrap_err("Failed to build authenticated L1 Engine API client")?;
 

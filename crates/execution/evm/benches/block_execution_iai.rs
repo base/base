@@ -6,7 +6,7 @@
 //! [`BaseEvmConfig`], create the production `BaseBlockExecutor`, apply pre-execution changes,
 //! execute each transaction, and finish. Transactions arrive with their EVM environments
 //! already built, as the payload processor's conversion workers hand them over. The state is an
-//! in-memory database behind `reth_revm`'s `State`, configured as block import configures it,
+//! in-memory database behind EVM2’s overlay, configured as block import configures it,
 //! so database reads cost a hash-map lookup rather than a provider read.
 //!
 //! The block is described in `fixtures/mainnet_block.rs` (`MAINNET_MIX`): 387 transactions,
@@ -33,17 +33,16 @@ use std::hint::black_box;
 
 use alloy_consensus::TxReceipt;
 use base_common_consensus::BaseReceipt;
+use evm2::evm::InMemoryDB;
 use fixture::{BlockTx, MAINNET_MIX, MainnetBlock};
 use iai_callgrind::{library_benchmark, library_benchmark_group, main};
-use reth_execution_types::BlockExecutionResult;
-use reth_revm::State;
-use revm::database::InMemoryDB;
+use reth_execution_types::BlockExecutionOutput;
 
 /// A block ready to execute: the fixture, a fresh pre-state, and the converted transactions.
-type Input = (MainnetBlock, State<InMemoryDB>, Vec<BlockTx>);
+type Input = (MainnetBlock, InMemoryDB, Vec<BlockTx>);
 
 /// The execution result, plus the inputs that must drop outside the counted region.
-type Output = (BlockExecutionResult<BaseReceipt>, (MainnetBlock, State<InMemoryDB>));
+type Output = (BlockExecutionOutput<BaseReceipt>, (MainnetBlock, InMemoryDB));
 
 /// Outcome counts the workload fixes.
 #[derive(Debug, PartialEq, Eq)]

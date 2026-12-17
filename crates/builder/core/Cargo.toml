@@ -22,7 +22,6 @@ reth-db.workspace = true
 reth-cli.workspace = true
 reth-evm.workspace = true
 reth-trie.workspace = true
-reth-revm.workspace = true
 reth-tasks.workspace = true
 base-metrics.workspace = true
 reth-rpc-api.workspace = true
@@ -52,16 +51,11 @@ base-execution-chainspec.workspace = true
 base-execution-consensus.workspace = true
 reth-basic-payload-builder.workspace = true
 base-execution-payload-builder.workspace = true
-reth-ipc = { workspace = true, optional = true }
 reth-payload-builder-primitives.workspace = true
 reth-node-core = { workspace = true, features = ["otlp"] }
 base-execution-rpc = { workspace = true, features = ["client"] }
 
-# revm
-revm.workspace = true
-
 # alloy
-alloy-evm.workspace = true
 alloy-signer.workspace = true
 alloy-network.workspace = true
 alloy-provider.workspace = true
@@ -115,10 +109,8 @@ url.workspace = true
 hex.workspace = true
 k256.workspace = true
 rand.workspace = true
-sha3.workspace = true
 http.workspace = true
 eyre.workspace = true
-tower.workspace = true
 either.workspace = true
 chrono.workspace = true
 dashmap.workspace = true
@@ -150,7 +142,6 @@ base-txpool-rpc.workspace = true
 base-builder-core = { path = ".", features = ["test-utils"] }
 
 # reth
-reth-ipc.workspace = true
 reth-testing-utils.workspace = true
 reth-node-builder = { workspace = true, features = ["test-utils"] }
 
@@ -215,12 +206,10 @@ test-utils = [
 	"reth-engine-tree/test-utils",
 	"reth-evm/test-utils",
 	"reth-execution-cache/test-utils",
-	"reth-ipc",
 	"reth-node-builder/test-utils",
 	"reth-payload-builder/test-utils",
 	"reth-primitives-traits/test-utils",
 	"reth-provider/test-utils",
-	"reth-revm/test-utils",
 	"reth-tasks/test-utils",
 	"reth-transaction-pool/test-utils",
 	"reth-trie/test-utils",

@@ -6,9 +6,7 @@
 //!
 //! The enshrined precompile logic (b20, policy) is written
 //! against these types instead of naming an engine directly, so the same logic
-//! serves every execution engine. The per-engine conversions live next to each
-//! engine's provider (`revm_compat` for revm) and are exact, field-for-field
-//! mirrors of the engine types.
+//! serves every execution engine. The EVM2 conversions live in `evm_compat` alongside the journal provider.
 
 use alloc::{string::String, vec::Vec};
 use core::result;
@@ -183,7 +181,7 @@ pub enum PrecompileError {
 
 /// Rich precompile execution output with gas accounting and status support.
 ///
-/// Field-for-field mirror of `revm`'s `PrecompileOutput`, including the
+/// The native output carries execution gas, return data and the
 /// EIP-8037 state-gas accounting fields, so every engine rebuilds the same
 /// frame gas from it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

@@ -5,9 +5,11 @@ use std::{cell::Cell, hint::black_box, time::Duration};
 use alloy_consensus::Header;
 use alloy_primitives::{Address, B256, U256, map::HashMap};
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use evm2::AccountInfo;
 use reth_db_api::models::StorageSettings;
 use reth_db_common::init::init_genesis_with_settings;
 use reth_ethereum_primitives::Block;
+use reth_evm::BundleState;
 use reth_primitives_traits::RecoveredBlock;
 use reth_provider::{
     AccountReader, BlockHashReader, BlockWriter, DBProvider, DatabaseProviderFactory,
@@ -16,7 +18,6 @@ use reth_provider::{
     test_utils::{MockNodeTypesWithDB, create_test_provider_factory},
 };
 use reth_trie::{HashedPostState, KeccakKeyHasher};
-use revm::{database::BundleState, state::AccountInfo};
 
 const HISTORY_BLOCKS: u64 = 128;
 const ACCOUNT_COUNT: usize = 256;

@@ -1,40 +1,4 @@
-//! Handoff of a transaction's metered gas from the EVM to the caller of
-//! [`Evm::transact`], for builder telemetry under gas-limit billing.
-//!
-//! Gas-limit billing ([`BaseFeature::GasLimitBilling`]) bills a transaction for
-//! the gas it reserved, and every consensus surface (`ResultGas`, receipts, the
-//! header) then reports the reserved gas. The gas the transaction really
-//! consumed is still metered during execution but is discarded at settlement.
-//! [`MeteredGas`] preserves it, per transaction, for the builder's transaction
-//! events, which record it next to the billed gas so the data team can measure
-//! how limits relate to consumption without re-simulating every transaction.
-//!
-//! [`Evm::transact`] can only
-//! return a [`ResultAndState`], and reth's executor machinery is generic over
-//! `E: Evm` with no channel for extra per-transaction metadata, so the value is
-//! published through a thread-local slot whose lifetime is a single synchronous
-//! `transact` call. The handler ([`BaseHandler::post_execution`])
-//! [`set`]s it as part of executing the transaction, and the caller of
-//! `transact` [`take`]s it on the same thread as soon as the call returns, before
-//! executing anything else. Nothing on the consensus path reads the slot: the
-//! builder and the validator still compute identical receipts and headers.
-//!
-//! # Panic safety
-//!
-//! A panic between [`set`] and [`take`] could leave one transaction's value
-//! behind for the next transaction on the same thread. [`BaseHandler::validate_env`] calls
-//! [`clear`] first, so the slot only ever reflects the in-flight
-//! transaction, and [`take`] returns `None` for a transaction that never reached
-//! settlement, such as a deposit that failed and was included as a halt.
-//!
-//! [`Evm::transact`]: alloy_evm::Evm::transact
-//! [`ResultAndState`]: revm::context_interface::result::ResultAndState
-//! [`BaseFeature::GasLimitBilling`]: base_common_genesis::BaseFeature::GasLimitBilling
-//! [`BaseHandler::post_execution`]: revm::handler::Handler::post_execution
-//! [`BaseHandler::validate_env`]: revm::handler::Handler::validate_env
-//! [`set`]: MeteredGas::set
-//! [`take`]: MeteredGas::take
-//! [`clear`]: MeteredGas::clear
+//! Synchronous builder telemetry, recorded before gas-limit billing.
 
 #[cfg(feature = "std")]
 std::thread_local! {

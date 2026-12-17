@@ -13,6 +13,7 @@ use alloy_primitives::{
     Address, B256, TxHash, U256,
     map::{AddressMap, B256Map, HashMap, IndexSet},
 };
+use evm2::{TxStateChanges, block::bundle_state::TransitionState};
 use reth_primitives_traits::transaction::error::InvalidTransactionError;
 use reth_transaction_pool::{
     AddedTransactionOutcome, BestTransactions, LocalTransactionConfig, PoolConfig, PoolResult,
@@ -21,7 +22,6 @@ use reth_transaction_pool::{
     identifier::{SenderId, TransactionId},
     pool::{AddedTransactionState, QueuedReason},
 };
-use revm::{database::TransitionState, state::EvmState};
 
 use crate::{
     BasePooledTx, BestTransactionPriority, BuildParks, ValidityPoolFullReason, ValidityPoolMetrics,
@@ -1831,7 +1831,7 @@ impl<T: BasePooledTx> ValidityPool<T> {
     }
 
     /// The dormant transactions a commit that wrote `state` may satisfy.
-    pub(crate) fn dormant_affected_by(&self, state: &EvmState) -> Vec<TxHash> {
+    pub(crate) fn dormant_affected_by(&self, state: &TxStateChanges<'_>) -> Vec<TxHash> {
         if self.dormancy.is_empty() {
             return Vec::new();
         }

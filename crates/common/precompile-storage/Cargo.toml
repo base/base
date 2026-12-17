@@ -17,10 +17,9 @@ workspace = true
 # alloy
 alloy-primitives.workspace = true
 alloy-sol-types.workspace = true
-alloy-evm = { workspace = true, optional = true }
 
-# revm
-revm = { workspace = true, optional = true }
+# evm2
+evm2 = { workspace = true, optional = true }
 
 # base
 base-precompile-macros.workspace = true
@@ -40,15 +39,14 @@ name = "contract"
 required-features = ["test-utils"]
 
 [features]
-default = [ "revm", "std" ]
+default = [ "evm2", "std" ]
 std = [
-	"alloy-evm?/std",
 	"alloy-primitives/std",
 	"alloy-sol-types/std",
 	"derive_more/std",
-	"revm?/std",
+	"evm2?/std",
 	"thiserror/std",
 	"tracing/std",
 ]
-revm = [ "dep:alloy-evm", "dep:revm" ]
+evm2 = [ "dep:evm2" ]
 test-utils = [ "std" ]

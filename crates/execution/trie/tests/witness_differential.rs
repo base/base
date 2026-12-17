@@ -18,7 +18,7 @@ use reth_trie::{
     hashed_cursor::HashedPostStateCursorFactory, trie_cursor::InMemoryTrieCursorFactory,
     witness::TrieWitness,
 };
-use reth_trie_common::{ExecutionWitnessMode, HashedPostState, HashedStorage, TrieInput};
+use reth_trie_common::{ExecutionWitnessMode, HashedPostState, HashedStorage, TrieInputSorted};
 use tempfile::TempDir;
 
 /// Number of independent random histories checked per backend.
@@ -142,7 +142,7 @@ fn build_history<S>(
 fn reference_witness<S>(
     storage: &BaseProofsStorage<Arc<S>>,
     block_number: u64,
-    input: TrieInput,
+    input: TrieInputSorted,
     target: HashedPostState,
     mode: ExecutionWitnessMode,
 ) -> Result<B256Map<Bytes>, String>
@@ -152,8 +152,8 @@ where
     let tx = storage.ro_tx().expect("read tx");
     let trie_factory = BaseProofsTrieCursorFactory::new(storage, &tx, block_number);
     let hashed_factory = BaseProofsHashedAccountCursorFactory::new(storage, &tx, block_number);
-    let nodes_sorted = input.nodes.into_sorted();
-    let state_sorted = input.state.into_sorted();
+    let nodes_sorted = input.nodes;
+    let state_sorted = input.state;
     TrieWitness::new(
         InMemoryTrieCursorFactory::new(trie_factory, &nodes_sorted),
         HashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
@@ -180,9 +180,9 @@ where
             let block_number = rng.gen_range(0..=BLOCKS);
             let target = keys.random_state(&mut rng, 0.25);
             let input = if rng.gen_bool(0.5) {
-                TrieInput::default()
+                TrieInputSorted::default()
             } else {
-                TrieInput::from_state(keys.random_state(&mut rng, 0.1))
+                TrieInputSorted::from_state(keys.random_state(&mut rng, 0.1).into_sorted())
             };
             let mode = if rng.gen_bool(0.5) {
                 ExecutionWitnessMode::Legacy
