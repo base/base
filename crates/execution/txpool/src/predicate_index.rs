@@ -1121,6 +1121,42 @@ mod tests {
         );
     }
 
+    #[rstest]
+    fn wakes_follow_committed_account_state(#[values(1, 32)] threshold: usize) {
+        let address = Address::with_last_byte(1);
+        let hash = B256::with_last_byte(1);
+        let mut index = ParkedPredicateIndex::new(threshold);
+        index.park(hash, (), balance(address, ValidityOperator::Equal, 0));
+        let mut account = Account::default();
+        account.original_info_mut().balance = U256::ONE;
+        account.info.balance = U256::ONE;
+        account.mark_selfdestruct();
+        assert_eq!(
+            index
+                .affected_by_state(&EvmState::from_iter([(address, account)]))
+                .affected_transactions,
+            vec![hash],
+        );
+    }
+
+    #[rstest]
+    fn wakes_skip_unchanged_committed_account_state(#[values(1, 32)] threshold: usize) {
+        let address = Address::with_last_byte(1);
+        let mut index = ParkedPredicateIndex::new(threshold);
+        index.park(
+            B256::with_last_byte(1),
+            (),
+            balance(address, ValidityOperator::GreaterThanOrEqual, 1),
+        );
+        let mut account = Account::default();
+        account.info.balance = U256::from(5);
+        account.mark_selfdestruct();
+        assert_eq!(
+            index.affected_by_state(&EvmState::from_iter([(address, account)])),
+            StateChangeEffects::default(),
+        );
+    }
+
     #[test]
     fn flat_bucket_wakes_every_rider() {
         let address = Address::with_last_byte(1);
