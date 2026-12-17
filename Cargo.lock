@@ -5188,11 +5188,13 @@ dependencies = [
 name = "base-precompile-storage"
 version = "0.0.0"
 dependencies = [
+ "alloy-consensus 2.5.0",
  "alloy-evm",
  "alloy-primitives",
  "alloy-sol-types",
  "base-precompile-macros",
  "derive_more 2.1.1",
+ "evm2",
  "proptest",
  "revm",
  "rstest",
