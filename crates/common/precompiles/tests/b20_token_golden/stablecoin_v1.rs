@@ -1,5 +1,5 @@
 //! Golden tests pinning Stablecoin **V1** behavior of the B-20 precompile (BOP-425).
-//! See `common` for storage features and how to refresh intentional changes.
+//! See the crate docs for storage features and how to refresh intentional changes.
 
 use alloy_primitives::{Address, B256, Bytes, U256, b256};
 use alloy_sol_types::{SolCall, SolError, SolEvent, SolValue};
@@ -12,25 +12,61 @@ use base_common_precompiles::{
 };
 use base_precompile_storage::{BasePrecompileError, HashMapStorageProvider, StorageCtx};
 
-mod common;
-use common::{
-    ADMIN, ALICE, BOB, CAROL, CHAIN_ID, MEMO, POLICY_ID, TOKEN, allow0, anvil_owner,
-    assert_token_root as assert_root, bless_or_assert_gas, fund, give_role, last_topic0, ok_true,
-    signed_permit,
-    stablecoin::{StablecoinVariant, V1_ROOTS},
-    token::Suite,
-    u,
+use crate::{
+    common::{
+        ADMIN, ALICE, BOB, CAROL, CHAIN_ID, MEMO, POLICY_ID, TOKEN, allow0, anvil_owner,
+        assert_token_root as assert_root, bless_or_assert_gas, fund, give_role, last_topic0,
+        ok_true, signed_permit, u,
+    },
+    stablecoin::StablecoinVariant,
+    token::{Roots, Suite},
+};
+
+/// Stablecoin V1 storage roots at Beryl. After an intentional change, refresh them with
+/// `BLESS_GOLDEN=1 cargo test -p base-common-precompiles --features test-utils --test
+/// b20_token_golden stablecoin_v1 -- --nocapture` and review the printed `GOLDEN_ROOT` values.
+const ROOTS: Roots = Roots {
+    transfer_priv: b256!("55bdd0b008a5e28bd9dee4572766a7bce75b0147fb614c9b4874963fc18ef390"),
+    transfer_unpriv: b256!("dc5dfb01848c6061b25b98deee929c2bc9dd05191e1892186254aedef4445ace"),
 };
 
 const SUITE: Suite<StablecoinVariant> = Suite {
     upgrade: BaseUpgrade::Beryl,
-    variant: StablecoinVariant { version: StablecoinVersion::V1, policy: PolicyVersion::V1 },
+    variant: StablecoinVariant,
     name: "USD Coin",
     symbol: "USDC",
-    roots: V1_ROOTS,
+    roots: ROOTS,
 };
 
-golden_tests!(token, SUITE);
+#[test]
+fn golden_transfer_privileged() {
+    SUITE.golden_transfer_privileged();
+}
+
+#[test]
+fn golden_transfer_unprivileged_allowed() {
+    SUITE.golden_transfer_unprivileged_allowed();
+}
+
+#[test]
+fn golden_transfer_unprivileged_blocked_sender_reverts() {
+    SUITE.golden_transfer_unprivileged_blocked_sender_reverts();
+}
+
+#[test]
+fn golden_transfer_reverts_zero_receiver() {
+    SUITE.golden_transfer_reverts_zero_receiver();
+}
+
+#[test]
+fn golden_transfer_reverts_insufficient_balance() {
+    SUITE.golden_transfer_reverts_insufficient_balance();
+}
+
+#[test]
+fn golden_transfer_reverts_when_paused() {
+    SUITE.golden_transfer_reverts_when_paused();
+}
 
 // --- fixtures ---------------------------------------------------------------
 

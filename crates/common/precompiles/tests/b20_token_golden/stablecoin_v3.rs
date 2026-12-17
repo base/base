@@ -1,5 +1,5 @@
 //! Golden tests pinning Stablecoin **V3** behavior of the B-20 precompile.
-//! See `common` for storage features and how to refresh intentional changes.
+//! See the crate docs for storage features and how to refresh intentional changes.
 
 use alloy_primitives::{Address, B256, Bytes, U256, b256};
 use alloy_sol_types::{SolCall, SolError, SolEvent, SolValue};
@@ -12,26 +12,61 @@ use base_common_precompiles::{
 };
 use base_precompile_storage::{BasePrecompileError, HashMapStorageProvider, StorageCtx};
 
-mod common;
-use common::{
-    ADMIN, ALICE, BOB, CAROL, CHAIN_ID, MEMO, POLICY_ID, POLICY_ID_2, TOKEN, allow0, anvil_owner,
-    assert_token_root as assert_root, bless_or_assert_gas, fund, give_role, last_topic0, ok_true,
-    seize_receiver_policy, signed_permit,
-    stablecoin::{StablecoinVariant, V2_ROOTS},
-    storage_at,
-    token::Suite,
-    u,
+use crate::{
+    common::{
+        ADMIN, ALICE, BOB, CAROL, CHAIN_ID, MEMO, POLICY_ID, POLICY_ID_2, TOKEN, allow0,
+        anvil_owner, assert_token_root as assert_root, bless_or_assert_gas, fund, give_role,
+        last_topic0, ok_true, seize_receiver_policy, signed_permit, storage_at, u,
+    },
+    stablecoin::StablecoinVariant,
+    token::{Roots, Suite},
+};
+
+/// Stablecoin V3 storage roots at Denim. After an intentional change, refresh them with
+/// `BLESS_GOLDEN=1 cargo test -p base-common-precompiles --features test-utils --test
+/// b20_token_golden stablecoin_v3 -- --nocapture` and review the printed `GOLDEN_ROOT` values.
+const ROOTS: Roots = Roots {
+    transfer_priv: b256!("0ee1464bf7b842fec4fca6802f1fb3397087a99171c3da757d8aafa27322eda1"),
+    transfer_unpriv: b256!("94535be95a5043e812a723a89d80632b6455091c93049601afc5ead6b3237a65"),
 };
 
 const SUITE: Suite<StablecoinVariant> = Suite {
     upgrade: BaseUpgrade::Denim,
-    variant: StablecoinVariant { version: StablecoinVersion::V3, policy: PolicyVersion::V3 },
+    variant: StablecoinVariant,
     name: "Base Dollar",
     symbol: "bUSD",
-    roots: V2_ROOTS,
+    roots: ROOTS,
 };
 
-golden_tests!(token, SUITE);
+#[test]
+fn golden_transfer_privileged() {
+    SUITE.golden_transfer_privileged();
+}
+
+#[test]
+fn golden_transfer_unprivileged_allowed() {
+    SUITE.golden_transfer_unprivileged_allowed();
+}
+
+#[test]
+fn golden_transfer_unprivileged_blocked_sender_reverts() {
+    SUITE.golden_transfer_unprivileged_blocked_sender_reverts();
+}
+
+#[test]
+fn golden_transfer_reverts_zero_receiver() {
+    SUITE.golden_transfer_reverts_zero_receiver();
+}
+
+#[test]
+fn golden_transfer_reverts_insufficient_balance() {
+    SUITE.golden_transfer_reverts_insufficient_balance();
+}
+
+#[test]
+fn golden_transfer_reverts_when_paused() {
+    SUITE.golden_transfer_reverts_when_paused();
+}
 
 // --- fixtures ---------------------------------------------------------------
 
