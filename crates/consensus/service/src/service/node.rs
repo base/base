@@ -523,6 +523,7 @@ impl RollupNode {
                         origin_selector: delayed_origin_selector,
                         recovery_mode: recovery_mode.clone(),
                         rollup_config: Arc::clone(&self.config),
+                        pending_l1_origin_reset: None,
                     },
                     cancellation_token: cancellation.clone(),
                     conductor,

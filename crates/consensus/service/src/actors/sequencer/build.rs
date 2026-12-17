@@ -80,6 +80,9 @@ pub struct PayloadBuilder<A: AttributesBuilder, O: OriginSelector, E: SequencerE
     pub recovery_mode: RecoveryModeGuard,
     /// The rollup configuration.
     pub rollup_config: Arc<RollupConfig>,
+    /// An L1-origin reset that failed transiently. It is retried before any origin is chosen,
+    /// because the selector can still return the origin that triggered it.
+    pub pending_l1_origin_reset: Option<ResetReason>,
 }
 
 impl<A: AttributesBuilder, O: OriginSelector, E: SequencerEngineClient> PayloadBuilder<A, O, E> {
@@ -162,6 +165,9 @@ impl<A: AttributesBuilder, O: OriginSelector, E: SequencerEngineClient> PayloadB
         &mut self,
         unsafe_head: L2BlockInfo,
     ) -> Result<BuildOutcome<BlockInfo>, SequencerActorError> {
+        if let Some(reason) = self.pending_l1_origin_reset {
+            return self.reset_for_l1_origin(reason).await;
+        }
         let l1_origin = match self.origin_selector.next_l1_origin(unsafe_head).await {
             Ok(l1_origin) => l1_origin,
             Err(L1OriginSelectorError::OriginNotFound(hash)) => {
@@ -214,15 +220,17 @@ impl<A: AttributesBuilder, O: OriginSelector, E: SequencerEngineClient> PayloadB
         Ok(BuildOutcome::Ready(l1_origin))
     }
 
-    /// Resets the engine away from an unusable L1 origin. A transient failure defers the build,
-    /// and the next tick finds the same origin and requests the reset again.
+    /// Resets the engine away from an unusable L1 origin. A transient failure defers the build
+    /// and leaves the reset pending, so the next tick requests it again instead of building.
     async fn reset_for_l1_origin(
-        &self,
+        &mut self,
         reason: ResetReason,
     ) -> Result<BuildOutcome<BlockInfo>, SequencerActorError> {
+        self.pending_l1_origin_reset = None;
         match self.engine_client.reset_engine_forkchoice(reason).await {
             Ok(()) => {}
             Err(EngineClientError::TemporaryResetForkchoiceError(error)) => {
+                self.pending_l1_origin_reset = Some(reason);
                 warn!(target: "sequencer", %error, ?reason, "Transient engine reset failure, retrying on next tick");
             }
             Err(error) => return Err(error.into()),

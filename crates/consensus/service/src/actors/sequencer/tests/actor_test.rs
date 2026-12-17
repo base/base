@@ -1387,6 +1387,39 @@ async fn test_orphaned_l1_origin_resets_once_without_starting_block_build(
     assert!(matches!(actor.builder.build(None).await.unwrap(), crate::BuildOutcome::Deferred));
 }
 
+/// The selector keeps an orphaned origin as `current`, so a transiently failed orphan reset
+/// must be retried before the next build instead of building on that origin.
+#[tokio::test]
+async fn deferred_orphan_reset_is_retried_before_building() {
+    let unsafe_head = L2BlockInfo::default();
+    let mut client = MockSequencerEngineClient::new();
+    client.expect_get_unsafe_head().times(2).returning(move || Ok(unsafe_head));
+    let mut responses =
+        [Err(EngineClientError::TemporaryResetForkchoiceError("503".into())), Ok(())].into_iter();
+    client
+        .expect_reset_engine_forkchoice()
+        .with(mockall::predicate::eq(ResetReason::L1OriginOrphaned))
+        .times(2)
+        .returning(move |_| responses.next().unwrap());
+    client.expect_start_build_block().times(0);
+
+    let mut origin_selector = MockOriginSelector::new();
+    origin_selector.expect_next_l1_origin().times(1).return_once(|_| {
+        Err(L1OriginSelectorError::NextL1OriginOrphaned {
+            current: B256::with_last_byte(1),
+            next: B256::with_last_byte(2),
+        })
+    });
+
+    let mut actor = test_actor();
+    actor.builder.origin_selector = origin_selector;
+    actor.builder.engine_client = Arc::new(client);
+
+    for _ in 0..2 {
+        assert!(matches!(actor.builder.build(None).await.unwrap(), crate::BuildOutcome::Deferred));
+    }
+}
+
 #[tokio::test]
 async fn test_orphaned_l1_origin_propagates_engine_reset_failure() {
     let unsafe_head = L2BlockInfo::default();

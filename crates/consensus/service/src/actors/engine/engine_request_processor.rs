@@ -212,17 +212,21 @@ where
     }
 
     /// Converts a failed reset into the response for its caller. Transient failures stay
-    /// retryable until they have persisted for [`TRANSIENT_RESET_BUDGET`].
-    pub fn reset_error_response(&self, error: &EngineError) -> EngineClientError {
-        let retryable = matches!(error, EngineError::EngineReset(reset) if reset.is_transient())
-            && self
-                .transient_reset_failures
-                .is_some_and(|(first, _)| first.elapsed() < TRANSIENT_RESET_BUDGET);
-        if retryable {
-            EngineClientError::TemporaryResetForkchoiceError(error.to_string())
-        } else {
-            EngineClientError::ResetForkchoiceError(error.to_string())
+    /// retryable until they have persisted for [`TRANSIENT_RESET_BUDGET`]. Exhausting the
+    /// budget ends the run, so a caller that survives the terminal error, such as an admin
+    /// reset, does not make every later transient failure terminal.
+    pub fn reset_error_response(&mut self, error: &EngineError) -> EngineClientError {
+        if !matches!(error, EngineError::EngineReset(reset) if reset.is_transient()) {
+            return EngineClientError::ResetForkchoiceError(error.to_string());
         }
+        if self
+            .transient_reset_failures
+            .is_some_and(|(first, _)| first.elapsed() < TRANSIENT_RESET_BUDGET)
+        {
+            return EngineClientError::TemporaryResetForkchoiceError(error.to_string());
+        }
+        self.transient_reset_failures = None;
+        EngineClientError::ResetForkchoiceError(error.to_string())
     }
 
     /// Propagates a completed engine reset to derivation.
@@ -2297,7 +2301,12 @@ mod tests {
         // Retries within the gap then exhaust the budget 5 minutes after that run began.
         let mut waits = vec![(Duration::ZERO, true), (Duration::from_secs(10 * 60), true)];
         waits.extend((0..29).map(|_| (Duration::from_secs(10), true)));
-        waits.extend([(Duration::from_secs(9), true), (Duration::from_secs(1), false)]);
+        // The terminal answer ends the run, so a caller that survives it starts a fresh budget.
+        waits.extend([
+            (Duration::from_secs(9), true),
+            (Duration::from_secs(1), false),
+            (Duration::from_secs(1), true),
+        ]);
         for (wait, transient) in waits {
             tokio::time::advance(wait).await;
             let error = processor.reset_engine_state().await.unwrap_err();
