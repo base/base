@@ -86,7 +86,7 @@ mod tests {
     use crate::{
         B20PolicyType, B20StablecoinToken, B20TokenRole, FakePolicyAccounting, IB20,
         InMemoryTokenAccounting, PermitArgs, PolicyRegistryStorage, PolicyVersion,
-        StablecoinVersion, Token, TokenAccounting,
+        StablecoinVersion, TestStablecoinToken, Token, TokenAccounting,
         common::test_utils::fixtures::{
             ADMIN, ALICE, BOB, CHAIN_ID, MEMO, anvil_owner, event_sigs, fund, grant,
             last_event_sig, make_seizable, signed_permit,
@@ -104,9 +104,7 @@ mod tests {
         accounting
     }
 
-    type Tok = B20StablecoinToken<InMemoryTokenAccounting, FakePolicyAccounting>;
-
-    pub(super) fn token() -> Tok {
+    pub(super) fn token() -> TestStablecoinToken {
         B20StablecoinToken::with_storage_and_policy(
             accounting(),
             FakePolicyAccounting::with_caller(ADMIN),
@@ -156,38 +154,38 @@ mod tests {
         all: [
             transfer_moves_balance_and_emits_transfer,
             transfer_reverts_when_paused,
+            transfer_reverts_on_zero_receiver,
+            transfer_reverts_on_insufficient_balance,
+            transfer_unprivileged_enforces_transfer_policies,
             transfer_from_decrements_finite_allowance,
             transfer_from_infinite_allowance_is_not_decremented,
+            transfer_from_reverts_on_insufficient_allowance,
             approve_sets_allowance_and_emits,
-            mint_reverts_over_supply_cap,
-            burn_blocked_destroys_from_unauthorized_account,
+            approve_reverts_on_zero_spender,
             grant_role_privileged_grants_and_emits,
             revoke_last_admin_is_rejected,
             grant_role_unchecked_bumps_admin_count,
+            revoke_role_privileged_revokes_and_emits,
             update_policy_sets_new_id,
             policy_id_rejects_unsupported_scope,
+            update_policy_reverts_when_policy_missing,
             permit_sets_allowance_and_increments_nonce,
             permit_reverts_when_expired,
-            is_initialized_reflects_storage,
-            mint_unprivileged_requires_mint_role,
-            transfer_reverts_on_zero_receiver,
-            transfer_unprivileged_enforces_transfer_policies,
-            transfer_from_reverts_on_insufficient_allowance,
+            permit_replay_is_rejected,
+            domain_separator_is_deterministic_and_chain_specific,
             mint_privileged_increases_supply_and_balance,
+            mint_unprivileged_requires_mint_role,
+            mint_reverts_over_supply_cap,
             burn_requires_role_then_decreases_supply,
+            burn_blocked_destroys_from_unauthorized_account,
+            burn_blocked_reverts_when_account_not_blocked,
             pause_and_unpause_toggle_feature_bit,
             pause_reverts_on_empty_feature_set,
             update_supply_cap_sets_and_emits,
-            update_name_emits_name_updated_and_domain_changed,
-            revoke_role_privileged_revokes_and_emits,
-            update_policy_reverts_when_policy_missing,
-            permit_replay_is_rejected,
-            currency_reads_storage,
-            domain_separator_is_deterministic_and_chain_specific,
-            transfer_reverts_on_insufficient_balance,
-            approve_reverts_on_zero_spender,
-            burn_blocked_reverts_when_account_not_blocked,
             update_supply_cap_reverts_below_current_supply,
+            update_name_emits_name_updated_and_domain_changed,
+            currency_reads_storage,
+            is_initialized_reflects_storage,
         ],
         since_v2: [
             seize_ignores_receiver_policy_on_to,
@@ -208,6 +206,8 @@ mod tests {
             paused_features_reports_active_set,
         ],
     }
+
+    // --- seize ---
 
     fn seize_ignores_receiver_policy_on_to(version: StablecoinVersion) {
         let logic = version.implementation();
@@ -291,205 +291,6 @@ mod tests {
         );
     }
 
-    // --- transfer ---
-
-    fn transfer_moves_balance_and_emits_transfer(version: StablecoinVersion) {
-        let logic = version.implementation();
-        let mut tok = token();
-        fund(&mut tok, ALICE, U256::from(100u64));
-        logic.transfer(&mut tok, ALICE, BOB, U256::from(30u64), true).unwrap();
-        assert_eq!(tok.accounting().balance_of(ALICE).unwrap(), U256::from(70u64));
-        assert_eq!(tok.accounting().balance_of(BOB).unwrap(), U256::from(30u64));
-        assert_eq!(last_event_sig(&tok), IB20::Transfer::SIGNATURE_HASH);
-    }
-
-    fn transfer_reverts_when_paused(version: StablecoinVersion) {
-        let logic = version.implementation();
-        let mut tok = token();
-        fund(&mut tok, ALICE, U256::from(10u64));
-        logic.pause(&mut tok, ADMIN, vec![IB20::PausableFeature::TRANSFER], true).unwrap();
-        let err = logic.transfer(&mut tok, ALICE, BOB, U256::from(1u64), true).unwrap_err();
-        assert_eq!(
-            err,
-            BasePrecompileError::revert(IB20::ContractPaused {
-                feature: IB20::PausableFeature::TRANSFER,
-            })
-        );
-    }
-
-    // --- transfer_from ---
-
-    fn transfer_from_decrements_finite_allowance(version: StablecoinVersion) {
-        let logic = version.implementation();
-        let mut tok = token();
-        fund(&mut tok, ALICE, U256::from(100u64));
-        tok.accounting_mut().set_allowance(ALICE, BOB, U256::from(40u64)).unwrap();
-        logic.transfer_from(&mut tok, BOB, ALICE, BOB, U256::from(30u64), true).unwrap();
-        assert_eq!(tok.accounting().allowance(ALICE, BOB).unwrap(), U256::from(10u64));
-        assert_eq!(tok.accounting().balance_of(BOB).unwrap(), U256::from(30u64));
-    }
-
-    fn transfer_from_infinite_allowance_is_not_decremented(version: StablecoinVersion) {
-        let logic = version.implementation();
-        let mut tok = token();
-        fund(&mut tok, ALICE, U256::from(100u64));
-        tok.accounting_mut().set_allowance(ALICE, BOB, U256::MAX).unwrap();
-        logic.transfer_from(&mut tok, BOB, ALICE, BOB, U256::from(30u64), true).unwrap();
-        assert_eq!(tok.accounting().allowance(ALICE, BOB).unwrap(), U256::MAX);
-    }
-
-    // --- approve ---
-
-    fn approve_sets_allowance_and_emits(version: StablecoinVersion) {
-        let logic = version.implementation();
-        let mut tok = token();
-        logic.approve(&mut tok, ALICE, BOB, U256::from(50u64)).unwrap();
-        assert_eq!(tok.accounting().allowance(ALICE, BOB).unwrap(), U256::from(50u64));
-        assert_eq!(last_event_sig(&tok), IB20::Approval::SIGNATURE_HASH);
-    }
-
-    fn mint_reverts_over_supply_cap(version: StablecoinVersion) {
-        let logic = version.implementation();
-        let mut tok = token();
-        tok.accounting_mut().set_supply_cap(U256::from(50u64)).unwrap();
-        let err = logic.mint(&mut tok, ADMIN, BOB, U256::from(100u64), true).unwrap_err();
-        assert_eq!(
-            err,
-            BasePrecompileError::revert(IB20::SupplyCapExceeded {
-                cap: U256::from(50u64),
-                attempted: U256::from(100u64),
-            })
-        );
-    }
-
-    fn burn_blocked_destroys_from_unauthorized_account(version: StablecoinVersion) {
-        let logic = version.implementation();
-        let mut tok = token();
-        fund(&mut tok, ALICE, U256::from(100u64));
-        tok.accounting_mut()
-            .set_policy_id(
-                B20PolicyType::TransferSender.id(),
-                PolicyRegistryStorage::ALWAYS_BLOCK_ID,
-            )
-            .unwrap();
-        logic.burn_blocked(&mut tok, ADMIN, ALICE, U256::from(40u64), true).unwrap();
-        assert_eq!(tok.accounting().balance_of(ALICE).unwrap(), U256::from(60u64));
-        assert_eq!(last_event_sig(&tok), IB20::BurnedBlocked::SIGNATURE_HASH);
-    }
-
-    // --- roles ---
-
-    fn grant_role_privileged_grants_and_emits(version: StablecoinVersion) {
-        let logic = version.implementation();
-        let mut tok = token();
-        logic.grant_role(&mut tok, ADMIN, B20TokenRole::Mint.id(), ALICE, true).unwrap();
-        assert!(tok.accounting().has_role(B20TokenRole::Mint.id(), ALICE).unwrap());
-        assert_eq!(last_event_sig(&tok), IB20::RoleGranted::SIGNATURE_HASH);
-    }
-
-    fn revoke_last_admin_is_rejected(version: StablecoinVersion) {
-        let logic = version.implementation();
-        let mut tok = token();
-        grant(&mut tok, B20TokenRole::DefaultAdmin.id(), ADMIN);
-        let err = logic
-            .revoke_role(&mut tok, ADMIN, B20TokenRole::DefaultAdmin.id(), ADMIN, true)
-            .unwrap_err();
-        assert_eq!(err, BasePrecompileError::revert(IB20::LastAdminCannotRenounce {}));
-    }
-
-    fn grant_role_unchecked_bumps_admin_count(version: StablecoinVersion) {
-        let logic = version.implementation();
-        let mut tok = token();
-        logic
-            .grant_role_unchecked(&mut tok, B20TokenRole::DefaultAdmin.id(), ADMIN, TOKEN)
-            .unwrap();
-        assert!(tok.accounting().has_role(B20TokenRole::DefaultAdmin.id(), ADMIN).unwrap());
-        assert_eq!(
-            tok.accounting().role_member_count(B20TokenRole::DefaultAdmin.id()).unwrap(),
-            U256::ONE
-        );
-    }
-
-    // --- policy ---
-
-    fn update_policy_sets_new_id(version: StablecoinVersion) {
-        let logic = version.implementation();
-        let mut tok = token();
-        tok.policy_storage_mut().create_existing_policy(7);
-        logic.update_policy(&mut tok, ADMIN, B20PolicyType::TransferSender.id(), 7, true).unwrap();
-        assert_eq!(tok.accounting().policy_id(B20PolicyType::TransferSender.id()).unwrap(), 7);
-    }
-
-    fn policy_id_rejects_unsupported_scope(version: StablecoinVersion) {
-        let logic = version.implementation();
-        let tok = token();
-        let scope = B256::repeat_byte(0xEE);
-        let err = logic.policy_id(&tok, scope).unwrap_err();
-        assert_eq!(
-            err,
-            BasePrecompileError::revert(IB20::UnsupportedPolicyType { policyScope: scope })
-        );
-    }
-
-    // --- permit ---
-
-    fn permit_sets_allowance_and_increments_nonce(version: StablecoinVersion) {
-        let logic = version.implementation();
-        let mut tok = token();
-        let owner = anvil_owner();
-        let args = signed_permit(
-            &tok,
-            logic.domain_separator(&tok, CHAIN_ID).unwrap(),
-            owner,
-            BOB,
-            U256::from(500u64),
-            U256::MAX,
-        );
-        logic.permit(&mut tok, CHAIN_ID, U256::ZERO, args).unwrap();
-        assert_eq!(tok.accounting().allowance(owner, BOB).unwrap(), U256::from(500u64));
-        assert_eq!(tok.accounting().nonce(owner).unwrap(), U256::ONE);
-    }
-
-    fn permit_reverts_when_expired(version: StablecoinVersion) {
-        let logic = version.implementation();
-        let mut tok = token();
-        let owner = anvil_owner();
-        let args = signed_permit(
-            &tok,
-            logic.domain_separator(&tok, CHAIN_ID).unwrap(),
-            owner,
-            BOB,
-            U256::from(1u64),
-            U256::from(10u64),
-        );
-        let err = logic.permit(&mut tok, CHAIN_ID, U256::from(11u64), args).unwrap_err();
-        assert_eq!(
-            err,
-            BasePrecompileError::revert(IB20::ExpiredSignature { deadline: U256::from(10u64) })
-        );
-    }
-
-    fn is_initialized_reflects_storage(version: StablecoinVersion) {
-        let logic = version.implementation();
-        let mut tok = token();
-        assert!(logic.is_initialized(&tok).unwrap());
-        tok.accounting_mut().initialized = false;
-        assert!(!logic.is_initialized(&tok).unwrap());
-    }
-
-    fn mint_unprivileged_requires_mint_role(version: StablecoinVersion) {
-        let logic = version.implementation();
-        let mut tok = token();
-        let err = logic.mint(&mut tok, ALICE, BOB, U256::from(1u64), false).unwrap_err();
-        assert_eq!(
-            err,
-            BasePrecompileError::revert(IB20::AccessControlUnauthorizedAccount {
-                account: ALICE,
-                neededRole: B20TokenRole::Mint.id(),
-            })
-        );
-    }
-
     fn seize_reverts_on_zero_receiver(version: StablecoinVersion) {
         let logic = version.implementation();
         let mut tok = token();
@@ -498,18 +299,6 @@ mod tests {
         let err = logic
             .seize_with_memo(&mut tok, ADMIN, ALICE, Address::ZERO, U256::from(1u64), MEMO)
             .unwrap_err();
-        assert_eq!(
-            err,
-            BasePrecompileError::revert(IB20::InvalidReceiver { receiver: Address::ZERO })
-        );
-    }
-
-    fn transfer_reverts_on_zero_receiver(version: StablecoinVersion) {
-        let logic = version.implementation();
-        let mut tok = token();
-        fund(&mut tok, ALICE, U256::from(10u64));
-        let err =
-            logic.transfer(&mut tok, ALICE, Address::ZERO, U256::from(1u64), true).unwrap_err();
         assert_eq!(
             err,
             BasePrecompileError::revert(IB20::InvalidReceiver { receiver: Address::ZERO })
@@ -647,6 +436,274 @@ mod tests {
         );
     }
 
+    // --- transfer ---
+
+    fn transfer_moves_balance_and_emits_transfer(version: StablecoinVersion) {
+        let logic = version.implementation();
+        let mut tok = token();
+        fund(&mut tok, ALICE, U256::from(100u64));
+        logic.transfer(&mut tok, ALICE, BOB, U256::from(30u64), true).unwrap();
+        assert_eq!(tok.accounting().balance_of(ALICE).unwrap(), U256::from(70u64));
+        assert_eq!(tok.accounting().balance_of(BOB).unwrap(), U256::from(30u64));
+        assert_eq!(last_event_sig(&tok), IB20::Transfer::SIGNATURE_HASH);
+    }
+
+    fn transfer_reverts_when_paused(version: StablecoinVersion) {
+        let logic = version.implementation();
+        let mut tok = token();
+        fund(&mut tok, ALICE, U256::from(10u64));
+        logic.pause(&mut tok, ADMIN, vec![IB20::PausableFeature::TRANSFER], true).unwrap();
+        let err = logic.transfer(&mut tok, ALICE, BOB, U256::from(1u64), true).unwrap_err();
+        assert_eq!(
+            err,
+            BasePrecompileError::revert(IB20::ContractPaused {
+                feature: IB20::PausableFeature::TRANSFER,
+            })
+        );
+    }
+
+    fn transfer_reverts_on_zero_receiver(version: StablecoinVersion) {
+        let logic = version.implementation();
+        let mut tok = token();
+        fund(&mut tok, ALICE, U256::from(10u64));
+        let err =
+            logic.transfer(&mut tok, ALICE, Address::ZERO, U256::from(1u64), true).unwrap_err();
+        assert_eq!(
+            err,
+            BasePrecompileError::revert(IB20::InvalidReceiver { receiver: Address::ZERO })
+        );
+    }
+
+    fn transfer_reverts_on_insufficient_balance(version: StablecoinVersion) {
+        let logic = version.implementation();
+        let mut tok = token();
+        fund(&mut tok, ALICE, U256::from(10u64));
+        let err = logic.transfer(&mut tok, ALICE, BOB, U256::from(50u64), true).unwrap_err();
+        assert_eq!(
+            err,
+            BasePrecompileError::revert(IB20::InsufficientBalance {
+                sender: ALICE,
+                balance: U256::from(10u64),
+                needed: U256::from(50u64),
+            })
+        );
+    }
+
+    fn transfer_unprivileged_enforces_transfer_policies(version: StablecoinVersion) {
+        let logic = version.implementation();
+        let mut tok = token();
+        fund(&mut tok, ALICE, U256::from(100u64));
+        // ALLOWLIST with no members → sender/receiver policy checks revert.
+        const POLICY: u64 = (1u64 << 56) | 7;
+        tok.accounting_mut().set_policy_id(B20PolicyType::TransferSender.id(), POLICY).unwrap();
+        tok.accounting_mut().set_policy_id(B20PolicyType::TransferReceiver.id(), POLICY).unwrap();
+        tok.policy_storage_mut().create_existing_policy(POLICY);
+        assert!(logic.transfer(&mut tok, ALICE, BOB, U256::from(10u64), false).is_err());
+        // Authorize both parties → transfer succeeds through the guard path.
+        tok.policy_storage_mut().allow(POLICY, ALICE);
+        tok.policy_storage_mut().allow(POLICY, BOB);
+        logic.transfer(&mut tok, ALICE, BOB, U256::from(10u64), false).unwrap();
+        assert_eq!(tok.accounting().balance_of(BOB).unwrap(), U256::from(10u64));
+    }
+
+    // --- transfer_from ---
+
+    fn transfer_from_decrements_finite_allowance(version: StablecoinVersion) {
+        let logic = version.implementation();
+        let mut tok = token();
+        fund(&mut tok, ALICE, U256::from(100u64));
+        tok.accounting_mut().set_allowance(ALICE, BOB, U256::from(40u64)).unwrap();
+        logic.transfer_from(&mut tok, BOB, ALICE, BOB, U256::from(30u64), true).unwrap();
+        assert_eq!(tok.accounting().allowance(ALICE, BOB).unwrap(), U256::from(10u64));
+        assert_eq!(tok.accounting().balance_of(BOB).unwrap(), U256::from(30u64));
+    }
+
+    fn transfer_from_infinite_allowance_is_not_decremented(version: StablecoinVersion) {
+        let logic = version.implementation();
+        let mut tok = token();
+        fund(&mut tok, ALICE, U256::from(100u64));
+        tok.accounting_mut().set_allowance(ALICE, BOB, U256::MAX).unwrap();
+        logic.transfer_from(&mut tok, BOB, ALICE, BOB, U256::from(30u64), true).unwrap();
+        assert_eq!(tok.accounting().allowance(ALICE, BOB).unwrap(), U256::MAX);
+    }
+
+    fn transfer_from_reverts_on_insufficient_allowance(version: StablecoinVersion) {
+        let logic = version.implementation();
+        let mut tok = token();
+        fund(&mut tok, ALICE, U256::from(100u64));
+        tok.accounting_mut().set_allowance(ALICE, BOB, U256::from(5u64)).unwrap();
+        let err =
+            logic.transfer_from(&mut tok, BOB, ALICE, BOB, U256::from(30u64), true).unwrap_err();
+        assert_eq!(
+            err,
+            BasePrecompileError::revert(IB20::InsufficientAllowance {
+                spender: BOB,
+                allowance: U256::from(5u64),
+                needed: U256::from(30u64),
+            })
+        );
+    }
+
+    // --- approve ---
+
+    fn approve_sets_allowance_and_emits(version: StablecoinVersion) {
+        let logic = version.implementation();
+        let mut tok = token();
+        logic.approve(&mut tok, ALICE, BOB, U256::from(50u64)).unwrap();
+        assert_eq!(tok.accounting().allowance(ALICE, BOB).unwrap(), U256::from(50u64));
+        assert_eq!(last_event_sig(&tok), IB20::Approval::SIGNATURE_HASH);
+    }
+
+    fn approve_reverts_on_zero_spender(version: StablecoinVersion) {
+        let logic = version.implementation();
+        let mut tok = token();
+        let err = logic.approve(&mut tok, ALICE, Address::ZERO, U256::from(1u64)).unwrap_err();
+        assert_eq!(
+            err,
+            BasePrecompileError::revert(IB20::InvalidSpender { spender: Address::ZERO })
+        );
+    }
+
+    // --- roles ---
+
+    fn grant_role_privileged_grants_and_emits(version: StablecoinVersion) {
+        let logic = version.implementation();
+        let mut tok = token();
+        logic.grant_role(&mut tok, ADMIN, B20TokenRole::Mint.id(), ALICE, true).unwrap();
+        assert!(tok.accounting().has_role(B20TokenRole::Mint.id(), ALICE).unwrap());
+        assert_eq!(last_event_sig(&tok), IB20::RoleGranted::SIGNATURE_HASH);
+    }
+
+    fn revoke_last_admin_is_rejected(version: StablecoinVersion) {
+        let logic = version.implementation();
+        let mut tok = token();
+        grant(&mut tok, B20TokenRole::DefaultAdmin.id(), ADMIN);
+        let err = logic
+            .revoke_role(&mut tok, ADMIN, B20TokenRole::DefaultAdmin.id(), ADMIN, true)
+            .unwrap_err();
+        assert_eq!(err, BasePrecompileError::revert(IB20::LastAdminCannotRenounce {}));
+    }
+
+    fn grant_role_unchecked_bumps_admin_count(version: StablecoinVersion) {
+        let logic = version.implementation();
+        let mut tok = token();
+        logic
+            .grant_role_unchecked(&mut tok, B20TokenRole::DefaultAdmin.id(), ADMIN, TOKEN)
+            .unwrap();
+        assert!(tok.accounting().has_role(B20TokenRole::DefaultAdmin.id(), ADMIN).unwrap());
+        assert_eq!(
+            tok.accounting().role_member_count(B20TokenRole::DefaultAdmin.id()).unwrap(),
+            U256::ONE
+        );
+    }
+
+    fn revoke_role_privileged_revokes_and_emits(version: StablecoinVersion) {
+        let logic = version.implementation();
+        let mut tok = token();
+        grant(&mut tok, B20TokenRole::Mint.id(), ALICE);
+        logic.revoke_role(&mut tok, ADMIN, B20TokenRole::Mint.id(), ALICE, true).unwrap();
+        assert!(!tok.accounting().has_role(B20TokenRole::Mint.id(), ALICE).unwrap());
+        assert_eq!(last_event_sig(&tok), IB20::RoleRevoked::SIGNATURE_HASH);
+    }
+
+    // --- policy ---
+
+    fn update_policy_sets_new_id(version: StablecoinVersion) {
+        let logic = version.implementation();
+        let mut tok = token();
+        tok.policy_storage_mut().create_existing_policy(7);
+        logic.update_policy(&mut tok, ADMIN, B20PolicyType::TransferSender.id(), 7, true).unwrap();
+        assert_eq!(tok.accounting().policy_id(B20PolicyType::TransferSender.id()).unwrap(), 7);
+    }
+
+    fn policy_id_rejects_unsupported_scope(version: StablecoinVersion) {
+        let logic = version.implementation();
+        let tok = token();
+        let scope = B256::repeat_byte(0xEE);
+        let err = logic.policy_id(&tok, scope).unwrap_err();
+        assert_eq!(
+            err,
+            BasePrecompileError::revert(IB20::UnsupportedPolicyType { policyScope: scope })
+        );
+    }
+
+    fn update_policy_reverts_when_policy_missing(version: StablecoinVersion) {
+        let logic = version.implementation();
+        let mut tok = token();
+        let err = logic
+            .update_policy(&mut tok, ADMIN, B20PolicyType::TransferSender.id(), 99, true)
+            .unwrap_err();
+        assert_eq!(err, BasePrecompileError::revert(IB20::PolicyNotFound { policyId: 99 }));
+    }
+
+    // --- permit ---
+
+    fn permit_sets_allowance_and_increments_nonce(version: StablecoinVersion) {
+        let logic = version.implementation();
+        let mut tok = token();
+        let owner = anvil_owner();
+        let args = signed_permit(
+            &tok,
+            logic.domain_separator(&tok, CHAIN_ID).unwrap(),
+            owner,
+            BOB,
+            U256::from(500u64),
+            U256::MAX,
+        );
+        logic.permit(&mut tok, CHAIN_ID, U256::ZERO, args).unwrap();
+        assert_eq!(tok.accounting().allowance(owner, BOB).unwrap(), U256::from(500u64));
+        assert_eq!(tok.accounting().nonce(owner).unwrap(), U256::ONE);
+    }
+
+    fn permit_reverts_when_expired(version: StablecoinVersion) {
+        let logic = version.implementation();
+        let mut tok = token();
+        let owner = anvil_owner();
+        let args = signed_permit(
+            &tok,
+            logic.domain_separator(&tok, CHAIN_ID).unwrap(),
+            owner,
+            BOB,
+            U256::from(1u64),
+            U256::from(10u64),
+        );
+        let err = logic.permit(&mut tok, CHAIN_ID, U256::from(11u64), args).unwrap_err();
+        assert_eq!(
+            err,
+            BasePrecompileError::revert(IB20::ExpiredSignature { deadline: U256::from(10u64) })
+        );
+    }
+
+    fn permit_replay_is_rejected(version: StablecoinVersion) {
+        let logic = version.implementation();
+        let mut tok = token();
+        let owner = anvil_owner();
+        let args = signed_permit(
+            &tok,
+            logic.domain_separator(&tok, CHAIN_ID).unwrap(),
+            owner,
+            BOB,
+            U256::from(1u64),
+            U256::MAX,
+        );
+        logic.permit(&mut tok, CHAIN_ID, U256::ZERO, args.clone()).unwrap();
+        // Same (v, r, s): the nonce has advanced, so recovery no longer matches `owner`.
+        assert!(logic.permit(&mut tok, CHAIN_ID, U256::ZERO, args).is_err());
+    }
+
+    fn domain_separator_is_deterministic_and_chain_specific(version: StablecoinVersion) {
+        let logic = version.implementation();
+        let tok = token();
+        assert_eq!(
+            logic.domain_separator(&tok, CHAIN_ID).unwrap(),
+            logic.domain_separator(&tok, CHAIN_ID).unwrap()
+        );
+        assert_ne!(
+            logic.domain_separator(&tok, 1).unwrap(),
+            logic.domain_separator(&tok, 2).unwrap()
+        );
+    }
+
     fn permit_charges_metered_hashing_and_fixed_recovery(version: StablecoinVersion) {
         let logic = version.implementation();
         let mut tok = token();
@@ -705,40 +762,6 @@ mod tests {
         );
     }
 
-    fn transfer_unprivileged_enforces_transfer_policies(version: StablecoinVersion) {
-        let logic = version.implementation();
-        let mut tok = token();
-        fund(&mut tok, ALICE, U256::from(100u64));
-        // ALLOWLIST with no members → sender/receiver policy checks revert.
-        const POLICY: u64 = (1u64 << 56) | 7;
-        tok.accounting_mut().set_policy_id(B20PolicyType::TransferSender.id(), POLICY).unwrap();
-        tok.accounting_mut().set_policy_id(B20PolicyType::TransferReceiver.id(), POLICY).unwrap();
-        tok.policy_storage_mut().create_existing_policy(POLICY);
-        assert!(logic.transfer(&mut tok, ALICE, BOB, U256::from(10u64), false).is_err());
-        // Authorize both parties → transfer succeeds through the guard path.
-        tok.policy_storage_mut().allow(POLICY, ALICE);
-        tok.policy_storage_mut().allow(POLICY, BOB);
-        logic.transfer(&mut tok, ALICE, BOB, U256::from(10u64), false).unwrap();
-        assert_eq!(tok.accounting().balance_of(BOB).unwrap(), U256::from(10u64));
-    }
-
-    fn transfer_from_reverts_on_insufficient_allowance(version: StablecoinVersion) {
-        let logic = version.implementation();
-        let mut tok = token();
-        fund(&mut tok, ALICE, U256::from(100u64));
-        tok.accounting_mut().set_allowance(ALICE, BOB, U256::from(5u64)).unwrap();
-        let err =
-            logic.transfer_from(&mut tok, BOB, ALICE, BOB, U256::from(30u64), true).unwrap_err();
-        assert_eq!(
-            err,
-            BasePrecompileError::revert(IB20::InsufficientAllowance {
-                spender: BOB,
-                allowance: U256::from(5u64),
-                needed: U256::from(30u64),
-            })
-        );
-    }
-
     // --- mint ---
 
     fn mint_privileged_increases_supply_and_balance(version: StablecoinVersion) {
@@ -749,6 +772,33 @@ mod tests {
         assert_eq!(tok.accounting().balance_of(BOB).unwrap(), U256::from(100u64));
         assert_eq!(tok.accounting().total_supply().unwrap(), U256::from(100u64));
         assert_eq!(last_event_sig(&tok), IB20::Transfer::SIGNATURE_HASH);
+    }
+
+    fn mint_unprivileged_requires_mint_role(version: StablecoinVersion) {
+        let logic = version.implementation();
+        let mut tok = token();
+        let err = logic.mint(&mut tok, ALICE, BOB, U256::from(1u64), false).unwrap_err();
+        assert_eq!(
+            err,
+            BasePrecompileError::revert(IB20::AccessControlUnauthorizedAccount {
+                account: ALICE,
+                neededRole: B20TokenRole::Mint.id(),
+            })
+        );
+    }
+
+    fn mint_reverts_over_supply_cap(version: StablecoinVersion) {
+        let logic = version.implementation();
+        let mut tok = token();
+        tok.accounting_mut().set_supply_cap(U256::from(50u64)).unwrap();
+        let err = logic.mint(&mut tok, ADMIN, BOB, U256::from(100u64), true).unwrap_err();
+        assert_eq!(
+            err,
+            BasePrecompileError::revert(IB20::SupplyCapExceeded {
+                cap: U256::from(50u64),
+                attempted: U256::from(100u64),
+            })
+        );
     }
 
     // --- burn / burn_blocked ---
@@ -770,6 +820,30 @@ mod tests {
         assert_eq!(tok.accounting().balance_of(ALICE).unwrap(), U256::from(60u64));
         assert_eq!(tok.accounting().total_supply().unwrap(), U256::from(60u64));
         assert_eq!(last_event_sig(&tok), IB20::Transfer::SIGNATURE_HASH);
+    }
+
+    fn burn_blocked_destroys_from_unauthorized_account(version: StablecoinVersion) {
+        let logic = version.implementation();
+        let mut tok = token();
+        fund(&mut tok, ALICE, U256::from(100u64));
+        tok.accounting_mut()
+            .set_policy_id(
+                B20PolicyType::TransferSender.id(),
+                PolicyRegistryStorage::ALWAYS_BLOCK_ID,
+            )
+            .unwrap();
+        logic.burn_blocked(&mut tok, ADMIN, ALICE, U256::from(40u64), true).unwrap();
+        assert_eq!(tok.accounting().balance_of(ALICE).unwrap(), U256::from(60u64));
+        assert_eq!(last_event_sig(&tok), IB20::BurnedBlocked::SIGNATURE_HASH);
+    }
+
+    fn burn_blocked_reverts_when_account_not_blocked(version: StablecoinVersion) {
+        let logic = version.implementation();
+        let mut tok = token();
+        fund(&mut tok, ALICE, U256::from(100u64));
+        // Default ALWAYS_ALLOW authorizes ALICE => not blocked.
+        let err = logic.burn_blocked(&mut tok, ADMIN, ALICE, U256::from(1u64), true).unwrap_err();
+        assert_eq!(err, BasePrecompileError::revert(IB20::AccountNotBlocked { account: ALICE }));
     }
 
     // --- pause ---
@@ -801,6 +875,20 @@ mod tests {
         assert_eq!(last_event_sig(&tok), IB20::SupplyCapUpdated::SIGNATURE_HASH);
     }
 
+    fn update_supply_cap_reverts_below_current_supply(version: StablecoinVersion) {
+        let logic = version.implementation();
+        let mut tok = token();
+        fund(&mut tok, ALICE, U256::from(500u64));
+        let err = logic.update_supply_cap(&mut tok, ADMIN, U256::from(100u64), true).unwrap_err();
+        assert_eq!(
+            err,
+            BasePrecompileError::revert(IB20::InvalidSupplyCap {
+                currentSupply: U256::from(500u64),
+                proposedCap: U256::from(100u64),
+            })
+        );
+    }
+
     fn update_name_emits_name_updated_and_domain_changed(version: StablecoinVersion) {
         let logic = version.implementation();
         let mut tok = token();
@@ -811,41 +899,6 @@ mod tests {
         assert_eq!(events[events.len() - 1].topics()[0], IB20::EIP712DomainChanged::SIGNATURE_HASH);
     }
 
-    fn revoke_role_privileged_revokes_and_emits(version: StablecoinVersion) {
-        let logic = version.implementation();
-        let mut tok = token();
-        grant(&mut tok, B20TokenRole::Mint.id(), ALICE);
-        logic.revoke_role(&mut tok, ADMIN, B20TokenRole::Mint.id(), ALICE, true).unwrap();
-        assert!(!tok.accounting().has_role(B20TokenRole::Mint.id(), ALICE).unwrap());
-        assert_eq!(last_event_sig(&tok), IB20::RoleRevoked::SIGNATURE_HASH);
-    }
-
-    fn update_policy_reverts_when_policy_missing(version: StablecoinVersion) {
-        let logic = version.implementation();
-        let mut tok = token();
-        let err = logic
-            .update_policy(&mut tok, ADMIN, B20PolicyType::TransferSender.id(), 99, true)
-            .unwrap_err();
-        assert_eq!(err, BasePrecompileError::revert(IB20::PolicyNotFound { policyId: 99 }));
-    }
-
-    fn permit_replay_is_rejected(version: StablecoinVersion) {
-        let logic = version.implementation();
-        let mut tok = token();
-        let owner = anvil_owner();
-        let args = signed_permit(
-            &tok,
-            logic.domain_separator(&tok, CHAIN_ID).unwrap(),
-            owner,
-            BOB,
-            U256::from(1u64),
-            U256::MAX,
-        );
-        logic.permit(&mut tok, CHAIN_ID, U256::ZERO, args.clone()).unwrap();
-        // Same (v, r, s): the nonce has advanced, so recovery no longer matches `owner`.
-        assert!(logic.permit(&mut tok, CHAIN_ID, U256::ZERO, args).is_err());
-    }
-
     // --- reads ---
 
     fn currency_reads_storage(version: StablecoinVersion) {
@@ -854,17 +907,12 @@ mod tests {
         assert_eq!(logic.currency(&tok).unwrap(), "USD");
     }
 
-    fn domain_separator_is_deterministic_and_chain_specific(version: StablecoinVersion) {
+    fn is_initialized_reflects_storage(version: StablecoinVersion) {
         let logic = version.implementation();
-        let tok = token();
-        assert_eq!(
-            logic.domain_separator(&tok, CHAIN_ID).unwrap(),
-            logic.domain_separator(&tok, CHAIN_ID).unwrap()
-        );
-        assert_ne!(
-            logic.domain_separator(&tok, 1).unwrap(),
-            logic.domain_separator(&tok, 2).unwrap()
-        );
+        let mut tok = token();
+        assert!(logic.is_initialized(&tok).unwrap());
+        tok.accounting_mut().initialized = false;
+        assert!(!logic.is_initialized(&tok).unwrap());
     }
 
     fn paused_features_reports_active_set(version: StablecoinVersion) {
@@ -886,53 +934,5 @@ mod tests {
         assert_eq!(features.len(), 3);
         assert!(features.contains(&IB20::PausableFeature::SEIZE));
         assert!(logic.is_paused(&tok, IB20::PausableFeature::SEIZE).unwrap());
-    }
-
-    fn transfer_reverts_on_insufficient_balance(version: StablecoinVersion) {
-        let logic = version.implementation();
-        let mut tok = token();
-        fund(&mut tok, ALICE, U256::from(10u64));
-        let err = logic.transfer(&mut tok, ALICE, BOB, U256::from(50u64), true).unwrap_err();
-        assert_eq!(
-            err,
-            BasePrecompileError::revert(IB20::InsufficientBalance {
-                sender: ALICE,
-                balance: U256::from(10u64),
-                needed: U256::from(50u64),
-            })
-        );
-    }
-
-    fn approve_reverts_on_zero_spender(version: StablecoinVersion) {
-        let logic = version.implementation();
-        let mut tok = token();
-        let err = logic.approve(&mut tok, ALICE, Address::ZERO, U256::from(1u64)).unwrap_err();
-        assert_eq!(
-            err,
-            BasePrecompileError::revert(IB20::InvalidSpender { spender: Address::ZERO })
-        );
-    }
-
-    fn burn_blocked_reverts_when_account_not_blocked(version: StablecoinVersion) {
-        let logic = version.implementation();
-        let mut tok = token();
-        fund(&mut tok, ALICE, U256::from(100u64));
-        // Default ALWAYS_ALLOW authorizes ALICE => not blocked.
-        let err = logic.burn_blocked(&mut tok, ADMIN, ALICE, U256::from(1u64), true).unwrap_err();
-        assert_eq!(err, BasePrecompileError::revert(IB20::AccountNotBlocked { account: ALICE }));
-    }
-
-    fn update_supply_cap_reverts_below_current_supply(version: StablecoinVersion) {
-        let logic = version.implementation();
-        let mut tok = token();
-        fund(&mut tok, ALICE, U256::from(500u64));
-        let err = logic.update_supply_cap(&mut tok, ADMIN, U256::from(100u64), true).unwrap_err();
-        assert_eq!(
-            err,
-            BasePrecompileError::revert(IB20::InvalidSupplyCap {
-                currentSupply: U256::from(500u64),
-                proposedCap: U256::from(100u64),
-            })
-        );
     }
 }
