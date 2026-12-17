@@ -400,8 +400,9 @@ impl SidecarUsage {
     /// Moves the epoch past the retained window and records it, so validity
     /// admissions validated before this call are rejected. Recorded balances
     /// keep backing pooled transactions' tips until an update names their
-    /// sender. A validation from before this call can still replace a pooled
-    /// sender's recorded balance, but only with one read no earlier than it.
+    /// sender, but no longer rule a tip out (`refresh_tip_backing`). A
+    /// validation from before this call can still replace a pooled sender's
+    /// recorded balance, but only with one read no earlier than it.
     fn forget_balances(&mut self) {
         self.balance_epoch += RECENT_BALANCE_BATCHES as u64 + 1;
         self.balances_forgotten_at = self.balance_epoch;
@@ -2283,9 +2284,14 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
 
     /// Distrusts every validation in flight, for when balance updates may have
     /// been missed: their admissions are rejected. Recorded balances keep
-    /// backing pooled transactions' tips.
+    /// backing pooled transactions' tips, but no longer rule a tip out, so
+    /// every sender's tips are re-derived.
     pub(crate) fn forget_balances(&mut self) {
         self.usage.forget_balances();
+        let senders: Vec<_> = self.usage.sender_balances.keys().copied().collect();
+        for sender in senders {
+            self.refresh_tip_backing(sender);
+        }
     }
 
     /// Records the sender balance a validation read after observing balance
@@ -2548,7 +2554,8 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     /// the balance covers the summed tips of the lane up to and including it,
     /// as the members in front of it pay theirs first. A backed sender's tips
     /// are all payable, and an unknown balance rules none out: the builder
-    /// checks the tip against state.
+    /// checks the tip against state. Nor does a balance recorded before the
+    /// balances were last forgotten, which may have missed updates.
     ///
     /// Called after each change to the sender's transactions or balance, so
     /// [`Self::best_transactions`] never has to walk the pool for it.
@@ -2565,9 +2572,8 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             .usage
             .sender_balances
             .get(&sender)
-            .and_then(|(balance, _)| *balance)
-            .filter(|_| !backed)
-            .map(U512::from);
+            .filter(|(_, epoch)| !backed && *epoch >= self.usage.balances_forgotten_at)
+            .and_then(|(balance, _)| balance.map(U512::from));
         let covered = |tips: U512| balance.is_none_or(|balance| tips <= balance);
         let tip = |transaction: &ValidPoolTransaction<T>| {
             U512::from(transaction.transaction.coinbase_tip().unwrap_or_default())
@@ -4589,6 +4595,38 @@ mod tests {
         pool.apply_balance_updates([(tipper.address(), U256::from(10_000_000))]);
         assert!(!pool.usage.tip_backed(&tipper.address()));
         assert_eq!(offered(&pool), HashSet::from_iter(hashes));
+    }
+
+    #[test]
+    fn a_balance_recorded_before_balances_are_forgotten_rules_no_tip_out() {
+        let mut pool = capped_pool(10);
+        let tipper = signer();
+        let transaction = signed_coinbase_tip_tx(
+            &tipper,
+            TxBaseConstants::NONCE_KEY_MAX,
+            0,
+            5_000_000,
+            2_000,
+            3_000,
+        );
+        let hash = *transaction.hash();
+        pool.insert_validated(valid_pool_transaction(transaction), 0).unwrap();
+        let offered = |pool: &TwoDNoncePool<BasePooledTransaction>| {
+            pool.best_transactions(BaseOrdering::coinbase_tip(), 0, false)
+                .map(|transaction| *transaction.hash())
+                .collect::<Vec<_>>()
+        };
+        pool.apply_balance_updates([(tipper.address(), U256::ZERO)]);
+        assert!(offered(&pool).is_empty());
+
+        // The balance may have changed in the missed updates, and nothing may
+        // name the sender again: the builder checks the tip against state.
+        pool.forget_balances();
+        assert_eq!(offered(&pool), vec![hash]);
+
+        // A balance recorded since rules the tip out again.
+        pool.apply_balance_updates([(tipper.address(), U256::ZERO)]);
+        assert!(offered(&pool).is_empty());
     }
 
     #[test]
