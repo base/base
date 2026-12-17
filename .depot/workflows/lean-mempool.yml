@@ -1,0 +1,99 @@
+name: Lean mempool model
+# Proofs of the models of the mempool's pool, pool actor, builder's selection and ingress, the
+# differential tests of the Rust code against them, and the mutants that measure the tests' reach
+# (lean/mempool/check.sh). The differential tests are ignored in the workspace suite because they
+# need the models built, so this job runs them on every change that can reach them: the pool, the
+# actor, the check, the ingress and its wire types, the builder's selection, the EVM, the models,
+# their dependencies and the toolchain. It also runs the
+# property tests of the builder's selection against a full-state oracle and of the check against
+# the Base EVM, which the workspace suite runs too, so a change to any of them is measured here
+# as a whole.
+on:
+  pull_request:
+    paths:
+      # The tested crates and every workspace crate they depend on, dev-dependencies included
+      # (cargo metadata).
+      - "crates/common/base-tx/**"
+      - "crates/common/blobs/**"
+      - "crates/common/bundles/**"
+      - "crates/common/chains/**"
+      - "crates/common/consensus/**"
+      - "crates/common/evm/**"
+      - "crates/common/flz/**"
+      - "crates/common/genesis/**"
+      - "crates/common/genesis-json/**"
+      - "crates/common/l1-fees/**"
+      - "crates/common/network/**"
+      - "crates/common/observability-events/**"
+      - "crates/common/precompile-abi/**"
+      - "crates/common/precompile-macros/**"
+      - "crates/common/precompile-storage/**"
+      - "crates/common/precompiles/**"
+      - "crates/common/rpc-types/**"
+      - "crates/common/rpc-types-engine/**"
+      - "crates/consensus/protocol/**"
+      - "crates/consensus/upgrades/**"
+      - "crates/execution/base-tx/**"
+      - "crates/execution/chainspec/**"
+      - "crates/execution/consensus/**"
+      - "crates/execution/evm/**"
+      - "crates/execution/mempool/**"
+      - "crates/execution/mempool-actor/**"
+      - "crates/execution/mempool-check/**"
+      - "crates/execution/mempool-ingress/**"
+      - "crates/execution/mempool-rpc/**"
+      - "crates/execution/node/**"
+      - "crates/execution/payload/**"
+      - "crates/execution/rpc/**"
+      - "crates/execution/trie/**"
+      - "crates/execution/txpool/**"
+      - "crates/utilities/health/**"
+      - "crates/utilities/metrics/**"
+      - "crates/utilities/retry/**"
+      - "crates/utilities/test-utils/**"
+      - "crates/utilities/upgrade-signal/**"
+      - "crates/utilities/upgrade-signal-types/**"
+      - "lean/mempool/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".depot/actions/setup/**"
+      - ".depot/workflows/lean-mempool.yml"
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: always
+  RUSTC_WRAPPER: "sccache"
+  ELAN_VERSION: "v4.5.0"
+  ELAN_SHA256: "797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4"
+permissions:
+  contents: read
+jobs:
+  check:
+    name: Lean mempool model
+    runs-on: depot-ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@dc2769abcc0fcfbadfc1df54081c1608579ef6b2 # v2.22.2
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+      - uses: ./.depot/actions/setup
+        with:
+          just: "false"
+          native-deps: "true"
+      - name: Install elan
+        shell: bash
+        run: |
+          curl -sSfL -o elan.tar.gz "https://github.com/leanprover/elan/releases/download/${ELAN_VERSION}/elan-x86_64-unknown-linux-gnu.tar.gz"
+          echo "${ELAN_SHA256}  elan.tar.gz" | sha256sum -c -
+          tar -xzf elan.tar.gz && rm elan.tar.gz
+          ./elan-init -y --default-toolchain none
+          rm elan-init
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Check
+        run: ./lean/mempool/check.sh
