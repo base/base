@@ -6436,7 +6436,7 @@ mod tests {
             pool.add_transaction(TransactionOrigin::External, transaction).await.unwrap();
         }
         assert!(is_pending(&pool, backed_hash));
-        assert_eq!(best_hashes(&pool)[0], honest_hash, "over-committed tips rank by priority fee");
+        assert_eq!(best_hashes(&pool), vec![honest_hash], "over-committed tips are not offered");
     }
 
     #[tokio::test]
@@ -6456,7 +6456,7 @@ mod tests {
             pool.add_transaction(TransactionOrigin::External, transaction).await.unwrap();
         }
         assert!(is_pending(&pool, backed_hash));
-        assert_eq!(best_hashes(&pool)[0], honest_hash, "over-committed tips rank by priority fee");
+        assert_eq!(best_hashes(&pool), vec![honest_hash], "over-committed tips are not offered");
     }
 
     #[tokio::test]
@@ -6572,7 +6572,7 @@ mod tests {
         let outcome = pool.add_transaction(TransactionOrigin::External, replacement).await.unwrap();
         assert_eq!(outcome.hash, replacement_hash);
         assert!(is_pending(&pool, replacement_hash));
-        assert_eq!(best_hashes(&pool)[0], honest_hash, "an impossible tip must not rank");
+        assert_eq!(best_hashes(&pool), vec![honest_hash], "an impossible tip must not be offered");
     }
 
     #[tokio::test]
@@ -6587,7 +6587,7 @@ mod tests {
         pool.add_transaction(TransactionOrigin::External, removed).await.unwrap();
 
         assert_eq!(pool.remove_transactions(vec![removed_hash]).len(), 1);
-        assert_eq!(best_hashes(&pool)[0], honest_hash, "an impossible tip must not rank");
+        assert_eq!(best_hashes(&pool), vec![honest_hash], "an impossible tip must not be offered");
     }
 
     #[tokio::test]
@@ -6603,9 +6603,11 @@ mod tests {
 
         let second = tipping_channel_base_tx(&sender, Some(&payer), 1, tip);
         insert_after_balance_drop(&pool, second, U256::ZERO).await;
-        let best = best_hashes(&pool);
-        assert_eq!(best[0], honest_hash, "neither of the drained sender's tips may rank");
-        assert_eq!(best.len(), 3);
+        assert_eq!(
+            best_hashes(&pool),
+            vec![honest_hash],
+            "neither of the drained sender's tips may be offered"
+        );
     }
 
     #[tokio::test]
@@ -6619,7 +6621,42 @@ mod tests {
         let hash = *transaction.hash();
         pool.add_transaction(TransactionOrigin::External, transaction).await.unwrap();
         assert!(is_pending(&pool, hash), "the payer still funds the transaction");
-        assert_eq!(best_hashes(&pool)[0], honest_hash, "the payer does not back the sender's tip");
+        assert_eq!(
+            best_hashes(&pool),
+            vec![honest_hash],
+            "the payer does not back the sender's tip"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unpayable_sidecar_tip_is_not_offered_and_yields_its_slot() {
+        let mut config = PoolConfig::default();
+        config.pending_limit.max_txs = 1;
+        let (pool, client) = build_integration_pool_with_config(config);
+        let [attacker, honest] = std::array::from_fn(|_| signer());
+        fund(&client, attacker.address());
+        fund(&client, honest.address());
+
+        // Its priority fee outbids the honest transaction, but no balance can pay its tip.
+        let unpayable = tipping_base_tx_with_fees(
+            &attacker,
+            None,
+            TIPPING_NONCE_KEY,
+            0,
+            0,
+            U256::MAX,
+            (TIPPING_MAX_FEE_PER_GAS, TIPPING_MAX_FEE_PER_GAS),
+        );
+        let unpayable_hash = *unpayable.hash();
+        pool.add_transaction(TransactionOrigin::External, unpayable).await.unwrap();
+        assert!(pool.get(&unpayable_hash).is_some(), "the balance still covers the fees");
+        assert!(best_hashes(&pool).is_empty(), "the builder would skip it on every build");
+
+        let honest_tx = self_paid_eoa_base_tx(&honest, U256::from(1), 0, 0, 1_000);
+        let honest_hash = *honest_tx.hash();
+        pool.add_transaction(TransactionOrigin::External, honest_tx).await.unwrap();
+        assert!(pool.get(&unpayable_hash).is_none(), "the unpayable tip yields its slot");
+        assert_eq!(best_hashes(&pool), vec![honest_hash]);
     }
 
     #[test]
@@ -10307,8 +10344,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn validity_admission_byte_cap_keeps_max_displaced_tip_when_restored_backing_lowers_bid()
-    {
+    async fn validity_admission_byte_cap_evicts_unbacked_tips_before_the_restored_survivor() {
         let (pool, client) = build_integration_pool();
         let overcommitted = signer();
         let low_coinbase_tip = U256::from(50) * U256::from(TIPPING_GAS_LIMIT);
@@ -10317,8 +10353,8 @@ mod tests {
         let balance = U256::from(2) * tipping_fees() + low_coinbase_tip / U256::from(2);
         client.add_account(overcommitted.address(), ExtendedAccount::new(0, balance));
 
-        // While unbacked, both bid `max_priority_fee_per_gas = 100`; once one is evicted, the survivor's
-        // coinbase tip becomes backed and lowers its bid to `50` wei/gas.
+        // While unbacked, both bid nothing despite `max_priority_fee_per_gas = 100`; once one is
+        // evicted, the survivor's coinbase tip becomes backed and bids `50` wei/gas.
         let first = tipping_base_tx_with_fees(
             &overcommitted,
             None,
@@ -10381,23 +10417,23 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             pool_full_reason(&err),
-            ValidityPoolFullReason::PriorityFeeTooLow { min_priority_fee_per_gas: 101 }
+            ValidityPoolFullReason::PriorityFeeTooLow { min_priority_fee_per_gas: 51 }
         );
 
-        // 51 wei/gas (and even 100 wei/gas) loses on the first eviction before backing is restored.
-        let at_100 = signed_1559_with_fees(&challenger, 0, 50_000, 100)
+        // 50 wei/gas ties the re-ranked survivor and loses as the newer arrival.
+        let at_50 = signed_1559_with_fees(&challenger, 0, 50_000, 50)
             .with_validity_predicates(large_predicates.clone());
         assert!(
-            pool.add_transaction(TransactionOrigin::Private, at_100.with_pool_full_diagnosis())
+            pool.add_transaction(TransactionOrigin::Private, at_50.with_pool_full_diagnosis())
                 .await
                 .is_err()
         );
 
-        // 101 wei/gas beats the first 100-wei entry and the re-ranked 50-wei survivor.
-        let at_101 = signed_1559_with_fees(&challenger, 0, 50_000, 101)
+        // 51 wei/gas beats the unbacked entry, which bids nothing, and the re-ranked survivor.
+        let at_51 = signed_1559_with_fees(&challenger, 0, 50_000, 51)
             .with_validity_predicates(large_predicates);
-        let admitted_hash = *at_101.hash();
-        pool.add_transaction(TransactionOrigin::Private, at_101.with_pool_full_diagnosis())
+        let admitted_hash = *at_51.hash();
+        pool.add_transaction(TransactionOrigin::Private, at_51.with_pool_full_diagnosis())
             .await
             .unwrap();
         assert_store(&pool, admitted_hash, PoolStore::Validity);
