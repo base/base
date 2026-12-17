@@ -1,13 +1,15 @@
 //! State predicates carried by pooled transactions.
 
-use std::fmt;
+use std::{collections::HashMap, fmt};
 
 use alloy_primitives::{Address, Signature, U256};
 use reth_transaction_pool::ValidPoolTransaction;
 use revm::Database;
 use serde::{Deserializer, de};
 
-use crate::{BasePooledTransaction, ExtensionError, ValidatedTransactionExtensions};
+use crate::{
+    BasePooledTransaction, ExtensionError, ValidatedTransactionExtensions, ValidityBounds,
+};
 
 /// Default maximum number of experimental validity predicates carried by one transaction.
 pub const DEFAULT_MAX_VALIDITY_PREDICATES: usize = 64;
@@ -51,6 +53,13 @@ pub enum ValidityPredicateError {
     )]
     UnsupportedFlashblockIndex {
         /// Position of the offending predicate within the batch.
+        index: usize,
+    },
+    /// No possible value satisfies the comparisons on the same balance, nonce, masked slot, or
+    /// block number.
+    #[error("validity conditions for predicate at index {index} cannot be satisfied")]
+    UnsatisfiableConditions {
+        /// Position of a predicate in the unsatisfiable group.
         index: usize,
     },
     /// A block-number predicate's upper bound is already in the past.
@@ -264,8 +273,8 @@ impl ValidityPredicate {
 
     /// Validates a batch of predicates submitted at ingress.
     ///
-    /// Rejects an empty batch, a batch larger than `max`, and any predicate
-    /// whose parameters are internally inconsistent.
+    /// Rejects empty, oversized, or malformed batches, and contradictions on an individual
+    /// value. It does not consult current state or infer relationships between distinct values.
     pub fn validate_batch(predicates: &[Self], max: usize) -> Result<(), ValidityPredicateError> {
         if predicates.is_empty() {
             return Err(ValidityPredicateError::Empty);
@@ -273,8 +282,36 @@ impl ValidityPredicate {
         if predicates.len() > max {
             return Err(ValidityPredicateError::TooMany { count: predicates.len(), max });
         }
+        let mut groups = HashMap::new();
         for (index, predicate) in predicates.iter().enumerate() {
             predicate.validate_params(index)?;
+            let (address, slot, mask, op, value) = match *predicate {
+                Self::Balance { address, op, value } => (address, U256::ZERO, U256::MAX, op, value),
+                Self::Nonce { address, op, value } => {
+                    (address, U256::ZERO, U256::from(u64::MAX), op, value)
+                }
+                Self::Storage { address, slot, mask, op, value } => {
+                    (address, slot, mask, op, value)
+                }
+                Self::BlockNumber { op, value } => {
+                    (Address::ZERO, U256::ZERO, U256::from(u64::MAX), op, value)
+                }
+                Self::FlashblockIndex { .. } => continue,
+            };
+            groups
+                .entry((predicate.kind() as u8, address, slot, mask))
+                .or_insert_with(|| (index, ValidityBounds::default()))
+                .1
+                .insert(op, value);
+        }
+        if let Some(index) = groups
+            .into_iter()
+            .filter_map(|((.., mask), (index, bounds))| {
+                (!bounds.is_satisfiable_in(U256::ZERO, mask)).then_some(index)
+            })
+            .min()
+        {
+            return Err(ValidityPredicateError::UnsatisfiableConditions { index });
         }
         Ok(())
     }
@@ -320,6 +357,9 @@ impl ValidityPredicate {
     /// State predicates ([`Self::Balance`], [`Self::Nonce`], [`Self::Storage`])
     /// do not establish expiry.
     ///
+    /// The block predicates must also leave at least one possible block at or after
+    /// `current_block`.
+    ///
     /// A bound equal to `current_block` is deliberately accepted: the block
     /// being built can still include the transaction. `block_interval_millis`
     /// must be the active full-block cadence.
@@ -331,8 +371,10 @@ impl ValidityPredicate {
     ) -> Result<(), ValidityPredicateError> {
         let current = U256::from(current_block);
         let mut upper = None;
+        let mut block_bounds = ValidityBounds::default();
         for (index, predicate) in predicates.iter().enumerate() {
             let Self::BlockNumber { op, value } = predicate else { continue };
+            block_bounds.insert(*op, *value);
             // `< 0` can never hold because block numbers are non-negative, so it
             // has an effective upper bound of zero.
             let bound = match op {
@@ -362,6 +404,9 @@ impl ValidityPredicate {
                 maximum_block,
                 max_expiry_secs,
             });
+        }
+        if !block_bounds.is_satisfiable_in(current, U256::from(u64::MAX)) {
+            return Err(ValidityPredicateError::UnsatisfiableConditions { index });
         }
         Ok(())
     }
@@ -658,13 +703,13 @@ impl ValidatedTransactionExtensions<BasePooledTransaction> for TransactionValidi
     ///
     /// This is the builder RPC ingress path, distinct from the mempool node's
     /// `base_sendRawTransactionValidity`. The count bound is enforced separately
-    /// by [`Self::validate`]; here each predicate's parameters are re-checked as
-    /// defense-in-depth against a misbehaving upstream. Unlike the mempool
-    /// ingress, an empty predicate set is not rejected: the builder legitimately
-    /// receives ordinary transactions that carry no predicates.
+    /// by [`Self::validate`]; here the predicates are re-checked as defense-in-depth against
+    /// a misbehaving upstream. Unlike mempool ingress, the builder accepts empty batches to
+    /// support ordinary transactions that carry no predicates.
     fn apply(self, tx: BasePooledTransaction) -> Result<BasePooledTransaction, ExtensionError> {
-        for (index, predicate) in self.validity.iter().enumerate() {
-            predicate.validate_params(index).map_err(|e| ExtensionError(e.to_string()))?;
+        if !self.validity.is_empty() {
+            ValidityPredicate::validate_batch(&self.validity, self.validity.len())
+                .map_err(|e| ExtensionError(e.to_string()))?;
         }
         Ok(tx.with_validity(self))
     }
@@ -672,6 +717,7 @@ impl ValidatedTransactionExtensions<BasePooledTransaction> for TransactionValidi
 
 #[cfg(test)]
 mod tests {
+    use ValidityOperator::{Equal, GreaterThan, LessThan, NotEqual};
     use alloy_consensus::transaction::Recovered;
     use alloy_eips::eip2718::Encodable2718;
     use alloy_primitives::TxKind;
@@ -1325,6 +1371,25 @@ mod tests {
     }
 
     #[test]
+    fn apply_rejects_unsatisfiable_conditions() {
+        let signed: BaseTransactionSigned = TxDeposit::default().into();
+        let encoded_length = signed.encode_2718_len();
+        let transaction = BasePooledTransaction::new(
+            Recovered::new_unchecked(signed, Address::ZERO),
+            encoded_length,
+        );
+        let extension = TransactionValidity {
+            validity: vec![
+                block_number(ValidityOperator::GreaterThanOrEqual, 101),
+                block_number(ValidityOperator::LessThanOrEqual, 100),
+            ],
+            validity_signature: None,
+        };
+
+        assert!(extension.apply(transaction).is_err());
+    }
+
+    #[test]
     fn apply_accepts_empty_predicates() {
         let signed: BaseTransactionSigned = TxDeposit {
             source_hash: Default::default(),
@@ -1592,6 +1657,287 @@ mod tests {
                 maximum_block: 130,
                 max_expiry_secs: 60,
             })
+        );
+    }
+
+    #[test]
+    fn validate_batch_rejects_statically_impossible_comparisons() {
+        let impossible = [
+            ValidityPredicate::Balance { address: Address::ZERO, op: LessThan, value: U256::ZERO },
+            ValidityPredicate::Balance {
+                address: Address::ZERO,
+                op: GreaterThan,
+                value: U256::MAX,
+            },
+            ValidityPredicate::Nonce {
+                address: Address::ZERO,
+                op: Equal,
+                value: U256::from(u128::from(u64::MAX) + 1),
+            },
+            ValidityPredicate::Storage {
+                address: Address::ZERO,
+                slot: U256::ZERO,
+                mask: U256::ZERO,
+                op: NotEqual,
+                value: U256::ZERO,
+            },
+        ];
+
+        for predicate in impossible {
+            let predicates = [block_number(ValidityOperator::LessThanOrEqual, 105), predicate];
+            assert!(
+                ValidityPredicate::validate_batch(&predicates, DEFAULT_MAX_VALIDITY_PREDICATES)
+                    .is_err(),
+                "expected to reject {:?}",
+                predicates[1]
+            );
+        }
+    }
+
+    #[test]
+    fn validate_batch_rejects_conflicting_conditions_on_the_same_value() {
+        let predicates = [
+            block_number(ValidityOperator::LessThanOrEqual, 105),
+            ValidityPredicate::Balance {
+                address: Address::ZERO,
+                op: ValidityOperator::GreaterThanOrEqual,
+                value: U256::from(2),
+            },
+            ValidityPredicate::Balance {
+                address: Address::ZERO,
+                op: LessThan,
+                value: U256::from(2),
+            },
+        ];
+
+        assert!(
+            ValidityPredicate::validate_batch(&predicates, DEFAULT_MAX_VALIDITY_PREDICATES)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn validate_batch_checks_masked_storage_ranges() {
+        let storage = |op, value| ValidityPredicate::Storage {
+            address: Address::ZERO,
+            slot: U256::ZERO,
+            mask: U256::from(0b1010),
+            op,
+            value: U256::from(value),
+        };
+        let lower = storage(GreaterThan, 0b0010_u64);
+        let inclusive = storage(ValidityOperator::LessThanOrEqual, 0b1000_u64);
+        let exclusive = storage(LessThan, 0b1000_u64);
+
+        assert_eq!(
+            ValidityPredicate::validate_batch(
+                &[lower.clone(), inclusive],
+                DEFAULT_MAX_VALIDITY_PREDICATES,
+            ),
+            Ok(())
+        );
+        assert!(
+            ValidityPredicate::validate_batch(&[lower, exclusive], DEFAULT_MAX_VALIDITY_PREDICATES)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn validate_batch_accepts_conditions_that_can_be_met_now_or_later() {
+        let address = Address::repeat_byte(0x11);
+        let balance = ValidityPredicate::Balance {
+            address,
+            op: ValidityOperator::GreaterThanOrEqual,
+            value: U256::from(2),
+        };
+        let future_block = block_number(ValidityOperator::GreaterThanOrEqual, 105);
+        let expiry = block_number(ValidityOperator::LessThanOrEqual, 105);
+        let mut db = InMemoryDB::default();
+        let current = test_context();
+        let future = PredicateContext { block_number: 105 };
+
+        let available_now = [block_number(ValidityOperator::Equal, current.block_number)];
+        let available_later = [balance, future_block, expiry];
+        for predicates in [&available_now[..], &available_later[..]] {
+            assert_eq!(
+                ValidityPredicate::validate_batch(predicates, DEFAULT_MAX_VALIDITY_PREDICATES),
+                Ok(())
+            );
+            assert_eq!(
+                ValidityPredicate::validate_block_expiry_bounds(
+                    predicates,
+                    current.block_number,
+                    60,
+                    2_000,
+                ),
+                Ok(())
+            );
+        }
+
+        assert!(available_now.iter().all(|p| p.matches(&mut db, &current).unwrap()));
+        assert!(!available_later[0].matches(&mut db, &current).unwrap());
+        assert!(!available_later[1].matches(&mut db, &current).unwrap());
+        db.insert_account_info(
+            address,
+            AccountInfo { balance: U256::from(2), ..Default::default() },
+        );
+        assert!(available_later.iter().all(|p| p.matches(&mut db, &future).unwrap()));
+    }
+
+    #[test]
+    fn validate_block_expiry_bounds_rejects_when_remaining_blocks_are_excluded() {
+        let predicates = [
+            block_number(ValidityOperator::LessThanOrEqual, 101),
+            block_number(ValidityOperator::NotEqual, 100),
+            block_number(ValidityOperator::NotEqual, 101),
+        ];
+        assert_eq!(
+            ValidityPredicate::validate_block_expiry_bounds(&predicates[..2], 100, 60, 2_000),
+            Ok(())
+        );
+        assert!(
+            ValidityPredicate::validate_block_expiry_bounds(&predicates, 100, 60, 2_000).is_err()
+        );
+    }
+
+    #[test]
+    fn validate_batch_accepts_values_that_are_possible_but_unlikely() {
+        // Admission checks each value's own domain; it does not know which values are
+        // reachable on chain, so a balance above 2^255 is still possible here.
+        let predicates = [
+            block_number(LessThan, 250),
+            ValidityPredicate::Balance {
+                address: Address::repeat_byte(0xde),
+                op: GreaterThan,
+                value: U256::ONE << 255,
+            },
+        ];
+        assert_eq!(
+            ValidityPredicate::validate_batch(&predicates, DEFAULT_MAX_VALIDITY_PREDICATES),
+            Ok(())
+        );
+    }
+
+    fn masked_storage(op: ValidityOperator, value: u64) -> ValidityPredicate {
+        ValidityPredicate::Storage {
+            address: Address::ZERO,
+            slot: U256::ZERO,
+            mask: U256::from(0b1010),
+            op,
+            value: U256::from(value),
+        }
+    }
+
+    fn nonce(op: ValidityOperator, value: U256) -> ValidityPredicate {
+        ValidityPredicate::Nonce { address: Address::ZERO, op, value }
+    }
+
+    fn balance(op: ValidityOperator, value: U256) -> ValidityPredicate {
+        ValidityPredicate::Balance { address: Address::ZERO, op, value }
+    }
+
+    fn admits(predicates: &[ValidityPredicate]) -> bool {
+        ValidityPredicate::validate_batch(predicates, DEFAULT_MAX_VALIDITY_PREDICATES).is_ok()
+    }
+
+    #[test]
+    fn validate_batch_finds_the_only_masked_value_left_after_an_exclusion() {
+        // Mask 0b1010 allows 0, 2, 8 and 10; `> 2` and `!= 8` leave only 10.
+        let accepted = [
+            masked_storage(GreaterThan, 0b0010),
+            masked_storage(ValidityOperator::LessThanOrEqual, 0b1010),
+            masked_storage(NotEqual, 0b1000),
+        ];
+        assert!(admits(&accepted));
+
+        let rejected = [
+            masked_storage(GreaterThan, 0b0010),
+            masked_storage(ValidityOperator::LessThanOrEqual, 0b1000),
+            masked_storage(NotEqual, 0b1000),
+        ];
+        assert!(!admits(&rejected));
+    }
+
+    #[test]
+    fn validate_batch_handles_repeated_exclusions() {
+        let five = U256::from(5);
+        let six = U256::from(6);
+        let range = [
+            nonce(ValidityOperator::GreaterThanOrEqual, five),
+            nonce(ValidityOperator::LessThanOrEqual, six),
+        ];
+        let repeated =
+            [range[0].clone(), range[1].clone(), nonce(NotEqual, five), nonce(NotEqual, five)];
+        assert!(admits(&repeated));
+
+        let exhausted = [
+            range[0].clone(),
+            range[1].clone(),
+            nonce(NotEqual, five),
+            nonce(NotEqual, six),
+            nonce(NotEqual, five),
+        ];
+        assert!(!admits(&exhausted));
+    }
+
+    #[test]
+    fn validate_batch_accepts_domain_endpoints_and_rejects_values_past_them() {
+        let u64_max = U256::from(u64::MAX);
+        let accepted = [
+            balance(Equal, U256::MAX),
+            balance(ValidityOperator::GreaterThanOrEqual, U256::MAX),
+            balance(GreaterThan, U256::MAX - U256::ONE),
+            balance(ValidityOperator::LessThanOrEqual, U256::ZERO),
+            balance(LessThan, U256::ONE),
+            nonce(Equal, u64_max),
+            nonce(GreaterThan, u64_max - U256::ONE),
+            nonce(ValidityOperator::LessThanOrEqual, U256::ZERO),
+        ];
+        for predicate in accepted {
+            assert!(admits(std::slice::from_ref(&predicate)), "expected to admit {predicate:?}");
+        }
+
+        let rejected = [
+            vec![balance(GreaterThan, U256::MAX)],
+            vec![balance(LessThan, U256::ZERO)],
+            vec![balance(Equal, U256::MAX), balance(NotEqual, U256::MAX)],
+            vec![nonce(GreaterThan, u64_max)],
+            vec![nonce(ValidityOperator::GreaterThanOrEqual, u64_max + U256::ONE)],
+            vec![nonce(Equal, u64_max), nonce(NotEqual, u64_max)],
+        ];
+        for predicates in rejected {
+            assert!(!admits(&predicates), "expected to reject {predicates:?}");
+        }
+    }
+
+    #[test]
+    fn apply_checks_satisfiability_and_accepts_unconditioned_transactions() {
+        let apply = |validity: Vec<ValidityPredicate>| {
+            let signed: BaseTransactionSigned = TxDeposit::default().into();
+            let encoded_length = signed.encode_2718_len();
+            let transaction = BasePooledTransaction::new(
+                Recovered::new_unchecked(signed, Address::ZERO),
+                encoded_length,
+            );
+            TransactionValidity { validity, validity_signature: None }.apply(transaction)
+        };
+
+        assert!(apply(Vec::new()).is_ok());
+        assert!(
+            apply(vec![
+                masked_storage(GreaterThan, 0b0010),
+                masked_storage(ValidityOperator::LessThanOrEqual, 0b1010),
+                masked_storage(NotEqual, 0b1000),
+            ])
+            .is_ok()
+        );
+        assert!(
+            apply(vec![
+                masked_storage(GreaterThan, 0b0010),
+                masked_storage(ValidityOperator::LessThanOrEqual, 0b1000),
+                masked_storage(NotEqual, 0b1000),
+            ])
+            .is_err()
         );
     }
 

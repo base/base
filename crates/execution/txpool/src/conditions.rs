@@ -6,7 +6,7 @@ use alloy_primitives::U256;
 
 use crate::{PredicateContext, ValidityOperator, ValidityPredicate};
 
-/// Inclusive timing bounds compiled once from a conjunction of predicates.
+/// Inclusive bounds compiled from comparisons on the same value.
 ///
 /// `!=` cannot be represented by min/max bounds and remains an explicit exclusion.
 /// Strict comparisons at the ends of the U256 domain remain unsatisfiable rather
@@ -21,7 +21,7 @@ pub struct ValidityBounds {
 }
 
 impl ValidityBounds {
-    /// Adds one timing comparison to this conjunction.
+    /// Adds one comparison on this value to the conjunction.
     pub fn insert(&mut self, op: ValidityOperator, value: U256) {
         match op {
             ValidityOperator::LessThan => match value.checked_sub(U256::from(1)) {
@@ -54,6 +54,37 @@ impl ValidityBounds {
     /// Returns the tightest inclusive upper bound.
     pub const fn max(&self) -> Option<U256> {
         self.max
+    }
+
+    /// Whether any value at or above `minimum` whose bits are inside `mask` satisfies the bounds.
+    pub fn is_satisfiable_in(&self, minimum: U256, mask: U256) -> bool {
+        if self.below_zero || self.above_max {
+            return false;
+        }
+        let mut candidate = self.min.map_or(minimum, |min| min.max(minimum));
+        let maximum = self.max.map_or(mask, |max| max.min(mask));
+        while candidate <= maximum {
+            let forbidden = candidate & !mask;
+            if !forbidden.is_zero() {
+                // The highest forbidden bit must change from one to zero. Carry into the
+                // next allowed bit above it, leaving all lower allowed bits cleared.
+                let through_forbidden = U256::MAX >> forbidden.leading_zeros();
+                let Some(next) = (candidate | through_forbidden | !mask).checked_add(U256::ONE)
+                else {
+                    return false;
+                };
+                candidate = next & mask;
+                if candidate > maximum {
+                    return false;
+                }
+            }
+            if !self.excluded.contains(&candidate) {
+                return true;
+            }
+            let Some(next) = candidate.checked_add(U256::ONE) else { return false };
+            candidate = next;
+        }
+        false
     }
 
     /// Returns the first failed normalized comparison, without materializing predicates.
