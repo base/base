@@ -88,7 +88,7 @@ impl WitnessOracle for Oracle {
 /// [`HintWriterClient`] and [`FlushableCache`] are no-ops because the enclave neither routes hints
 /// nor manages an external cache.
 #[derive(Clone)]
-pub(crate) struct ProofOracle {
+pub struct ProofOracle {
     preimages: Arc<HashMap<PreimageKey, Vec<u8>>>,
     missing: Arc<OnceLock<PreimageKey>>,
 }
@@ -100,7 +100,7 @@ impl ProofOracle {
     /// Every preimage with a hash-based key type (Keccak256, Sha256) is verified against its key
     /// before the program runs. A missing preimage fails the run even when the program returns
     /// `Ok`, and takes precedence over a program error, which the miss may have caused.
-    pub(crate) async fn run<T, F, Fut>(
+    pub async fn run<T, F, Fut>(
         preimages: impl IntoIterator<Item = (PreimageKey, Vec<u8>)>,
         program: F,
     ) -> crate::Result<T>

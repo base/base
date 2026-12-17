@@ -13,9 +13,8 @@ use base_proof_primitives::{PerChainConfig, ProofJournal, ProofResult, Proposal}
 use tracing::info;
 
 use crate::{
-    Ecdsa, NsmRng, NsmSession, Signing,
+    Ecdsa, NsmRng, NsmSession, ProofOracle, Signing,
     error::{NitroError, NsmError, Result},
-    oracle::ProofOracle,
 };
 
 /// Environment variable for setting the signer key in local mode.
