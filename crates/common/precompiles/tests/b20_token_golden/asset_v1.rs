@@ -1,5 +1,5 @@
 //! Golden tests pinning Asset **V1** behavior of the B-20 precompile.
-//! See `common` for storage features and how to refresh intentional changes.
+//! See the crate docs for storage features and how to refresh intentional changes.
 
 use IB20::IB20Calls as C;
 use IB20Asset::IB20AssetCalls as SC;
@@ -8,17 +8,17 @@ use alloy_sol_types::{SolCall, SolEvent, SolInterface};
 use base_common_genesis::BaseUpgrade;
 use base_common_precompiles::{
     AssetAccounting, AssetVersion, AssetVersions as TokenVersions, B20AssetStorage as TokenStorage,
-    B20TokenRole, FakePolicyAccounting, IB20, IB20Asset, PolicyVersion,
+    B20TokenRole, FakePolicyAccounting, IB20, IB20Asset,
 };
 use base_precompile_storage::BasePrecompileError;
 
-mod common;
-use common::{
-    ADMIN, ALICE, BOB, CAROL, TOKEN, anvil_owner, assert_token_root as assert_root,
-    asset::{AssetVariant, V1_ROOTS, operator_role},
-    bless_or_assert_gas, give_role, signed_permit,
-    token::Suite,
-    u,
+use crate::{
+    asset::{AssetVariant, operator_role},
+    common::{
+        ADMIN, ALICE, BOB, CAROL, TOKEN, anvil_owner, assert_token_root as assert_root,
+        bless_or_assert_gas, give_role, signed_permit, u,
+    },
+    token::{Roots, Suite},
 };
 
 const ROOT_GRANT_UNCHECKED: B256 =
@@ -42,27 +42,528 @@ const ROOT_METADATA_REMOVE: B256 =
 const ROOT_ANNOUNCE: B256 =
     b256!("bc541cb4aecf8c93e8bc0b495eb7d1011c614fcb65704b848a961bb7207dcb83");
 
-const SUITE: Suite<AssetVariant> = Suite {
-    upgrade: BaseUpgrade::Beryl,
-    variant: AssetVariant { version: AssetVersion::V1, policy: PolicyVersion::V1 },
-    name: "Base Asset",
-    symbol: "bASSET",
-    roots: V1_ROOTS,
+/// Asset V1 storage roots at Beryl. After an intentional change, refresh them with
+/// `BLESS_GOLDEN=1 cargo test -p base-common-precompiles --features test-utils --test
+/// b20_token_golden asset_v1 -- --nocapture` and review the printed `GOLDEN_ROOT` values.
+const ROOTS: Roots = Roots {
+    approve: b256!("eb54df6e31bdfe6ff3b9c898e776c7a9aa6249604c421c247014bfe38c5320d5"),
+    burn: b256!("ade155c4138f7b71f96ace7ac3a5804c10e94c421d79331c790867ba79bf66c1"),
+    burn_blocked: b256!("5249765fc1a60e0cca911b0dfca10bcc7c4afd23e15b1b7dbc3d4e91bb9e4603"),
+    burn_with_memo: b256!("f2dc0e262f62cde4e299e8d2bba339f9cd2d28cc25607a327553d324db6e7596"),
+    fresh: b256!("e29cabf2f5d0e0eedebf4697b61ad93a4a24fa2d911d4004d641bb0b123fa091"),
+    grant_default_admin: b256!("e47421a3157f752161dd7daaa3a042639cb27e92a7d6045a0a541f014feb03ec"),
+    grant_idempotent: b256!("05e26defbbd563cd07319fe3155331476630d5ea43ff8da11ac2283c01253cb8"),
+    grant_role: b256!("db7327c728187786e000a33766fc33d14f6e990b40b467388e46bf92fe1270f4"),
+    mint_priv: b256!("9028416ca6edfb4e75add6f4f9a93b5bf19fe6a04d5b57c5a49ded3009cf3f39"),
+    mint_unpriv: b256!("3374c9af2e12ba5ec092f1c4f1f52142110af23ac420f0eb5153bc18b2788666"),
+    mint_with_memo: b256!("7d1fce256019cc70fd7f68fb4f6070aca3fb313f4a31ed99aa42acacc65affe8"),
+    pause: b256!("1c2af409faaa966d7e866226209ad6e34784c8f6b34771a5857f3592cdd269fa"),
+    permit: b256!("073a87de0e60125aeb9df668b6d9462d33559bd8696360dc0fc87ad062545803"),
+    renounce_last_admin: b256!("4e3aaeac81242cb1de6434972071d768a40283dc2b428b915125db89b5a35d5d"),
+    renounce_role: b256!("d51de5372be373c54b010cf92edd87a100b94142641b251e1cc0d3a38d35a50a"),
+    revoke_role: b256!("bae23d9d6012567505cb15687219c903a7f6264221ae1ce651b157f796116791"),
+    set_role_admin: b256!("8b9c7bb4b91bea8469409833f010f0e7d599bec804863b28f8d7c643d2e8f9ee"),
+    transfer_from_finite: b256!("826132aed4b216cb6157dfbe2eee15c5529b40c640532dc1edd39023d7bfe43e"),
+    transfer_from_infinite: b256!(
+        "c7c98558f1eefd845c4c8ae6994cfe27921f7e1f75b32a06b1042aea23eedbed"
+    ),
+    transfer_from_with_memo: b256!(
+        "d8a423aeeb838ccf840c3304426a44affa08f7e4c73dab6b6d0355ea9a93cb55"
+    ),
+    transfer_priv: b256!("8a8c95a5a46fd1968f924479897846bdd2a1cc88c8365741c782c47b0d3ffa81"),
+    transfer_unpriv: b256!("63c542ccf49f3be8d67a0e5fc4d1d0f6126e81157d1b1b53b969154ddf9a4f8b"),
+    transfer_with_memo: b256!("1373d29ddaf8cf795c185c179ccd72a3be6a518eaf6e909bc660f0d9c430faa2"),
+    unpause: b256!("6487edf62f45d0209b1d93e668a6d7b7879133062927908c2fd2addd0d7c649f"),
+    update_contract_uri: b256!("b9110c98a36b52516f37b6e7b2f1ca7bf45a7a69d882bd73fbd12307d0c24aa7"),
+    update_name: b256!("1d4993119f19447ea2738eafadf0dd6fd4d9843ebff11af78f6140c60522f3cd"),
+    update_policy: b256!("17c384f3c7009cde9c64520ca48e735f0e74ff44a1c20f5f835252ed5316d633"),
+    update_supply_cap: b256!("b7da26ed4139cc7f730792550ee8ce46e0c1d9d7fe480e580d6772ea5000d09b"),
+    update_symbol: b256!("5948dd0afd2cfe783d54fa684a0e79f74afb28ebf3a699868f0e43a607039b9d"),
 };
 
-golden_tests!(asset, SUITE);
-golden_tests!(SUITE;
-    golden_read_multiplier_and_scaled_balances(ROOT_MULTIPLIER_SCALED),
-    golden_read_is_announcement_id_used(ROOT_ANNOUNCE_ID_USED),
-    golden_read_extra_metadata(ROOT_EXTRA_METADATA_READ),
-    golden_batch_mint(ROOT_BATCH_MINT),
-    golden_update_extra_metadata_set(ROOT_METADATA_SET),
-);
-golden_tests!(token, SUITE);
-golden_tests!(token_v1, SUITE);
-golden_tests!(SUITE;
-    golden_grant_role_unchecked_bootstraps_first_admin(ROOT_GRANT_UNCHECKED),
-);
+const SUITE: Suite<AssetVariant> = Suite {
+    upgrade: BaseUpgrade::Beryl,
+    variant: AssetVariant,
+    name: "Base Asset",
+    symbol: "bASSET",
+    roots: ROOTS,
+};
+
+#[test]
+fn golden_read_operator_role_and_wad() {
+    SUITE.golden_read_operator_role_and_wad();
+}
+
+#[test]
+fn golden_fresh_multiplier_slot_is_physical_zero() {
+    SUITE.golden_fresh_multiplier_slot_is_physical_zero();
+}
+
+#[test]
+fn golden_update_multiplier_reverts_zero() {
+    SUITE.golden_update_multiplier_reverts_zero();
+}
+
+#[test]
+fn golden_batch_mint_reverts_length_mismatch() {
+    SUITE.golden_batch_mint_reverts_length_mismatch();
+}
+
+#[test]
+fn golden_batch_mint_reverts_empty() {
+    SUITE.golden_batch_mint_reverts_empty();
+}
+
+#[test]
+fn golden_batch_mint_reverts_when_paused() {
+    SUITE.golden_batch_mint_reverts_when_paused();
+}
+
+#[test]
+fn golden_batch_mint_unprivileged_requires_role() {
+    SUITE.golden_batch_mint_unprivileged_requires_role();
+}
+
+#[test]
+fn golden_update_extra_metadata_reverts_empty_key() {
+    SUITE.golden_update_extra_metadata_reverts_empty_key();
+}
+
+#[test]
+fn golden_update_extra_metadata_unprivileged_requires_role() {
+    SUITE.golden_update_extra_metadata_unprivileged_requires_role();
+}
+
+#[test]
+fn golden_announce_reverts_id_already_used() {
+    SUITE.golden_announce_reverts_id_already_used();
+}
+
+#[test]
+fn golden_announce_reverts_internal_call_malformed() {
+    SUITE.golden_announce_reverts_internal_call_malformed();
+}
+
+#[test]
+fn golden_announce_reverts_nested_announce() {
+    SUITE.golden_announce_reverts_nested_announce();
+}
+
+#[test]
+fn golden_announce_reverts_internal_call_failed() {
+    SUITE.golden_announce_reverts_internal_call_failed();
+}
+#[test]
+fn golden_read_multiplier_and_scaled_balances() {
+    SUITE.golden_read_multiplier_and_scaled_balances(ROOT_MULTIPLIER_SCALED);
+}
+
+#[test]
+fn golden_read_is_announcement_id_used() {
+    SUITE.golden_read_is_announcement_id_used(ROOT_ANNOUNCE_ID_USED);
+}
+
+#[test]
+fn golden_read_extra_metadata() {
+    SUITE.golden_read_extra_metadata(ROOT_EXTRA_METADATA_READ);
+}
+
+#[test]
+fn golden_batch_mint() {
+    SUITE.golden_batch_mint(ROOT_BATCH_MINT);
+}
+
+#[test]
+fn golden_update_extra_metadata_set() {
+    SUITE.golden_update_extra_metadata_set(ROOT_METADATA_SET);
+}
+#[test]
+fn golden_transfer_privileged() {
+    SUITE.golden_transfer_privileged();
+}
+
+#[test]
+fn golden_transfer_unprivileged_allowed() {
+    SUITE.golden_transfer_unprivileged_allowed();
+}
+
+#[test]
+fn golden_transfer_unprivileged_blocked_sender_reverts() {
+    SUITE.golden_transfer_unprivileged_blocked_sender_reverts();
+}
+
+#[test]
+fn golden_transfer_reverts_zero_receiver() {
+    SUITE.golden_transfer_reverts_zero_receiver();
+}
+
+#[test]
+fn golden_transfer_reverts_insufficient_balance() {
+    SUITE.golden_transfer_reverts_insufficient_balance();
+}
+
+#[test]
+fn golden_transfer_reverts_when_paused() {
+    SUITE.golden_transfer_reverts_when_paused();
+}
+
+#[test]
+fn golden_transfer_from_finite_allowance_decrements() {
+    SUITE.golden_transfer_from_finite_allowance_decrements();
+}
+
+#[test]
+fn golden_transfer_from_infinite_allowance_not_decremented() {
+    SUITE.golden_transfer_from_infinite_allowance_not_decremented();
+}
+
+#[test]
+fn golden_transfer_from_reverts_insufficient_allowance() {
+    SUITE.golden_transfer_from_reverts_insufficient_allowance();
+}
+
+#[test]
+fn golden_transfer_from_unprivileged_enforces_executor_policy() {
+    SUITE.golden_transfer_from_unprivileged_enforces_executor_policy();
+}
+
+#[test]
+fn golden_approve_sets_allowance_and_emits() {
+    SUITE.golden_approve_sets_allowance_and_emits();
+}
+
+#[test]
+fn golden_approve_reverts_zero_spender() {
+    SUITE.golden_approve_reverts_zero_spender();
+}
+
+#[test]
+fn golden_mint_privileged_still_enforces_receiver_policy() {
+    SUITE.golden_mint_privileged_still_enforces_receiver_policy();
+}
+
+#[test]
+fn golden_mint_unprivileged_requires_role_and_policy() {
+    SUITE.golden_mint_unprivileged_requires_role_and_policy();
+}
+
+#[test]
+fn golden_mint_reverts_over_supply_cap() {
+    SUITE.golden_mint_reverts_over_supply_cap();
+}
+
+#[test]
+fn golden_burn_requires_role_then_reduces_supply() {
+    SUITE.golden_burn_requires_role_then_reduces_supply();
+}
+
+#[test]
+fn golden_burn_blocked_destroys_from_blocked_account() {
+    SUITE.golden_burn_blocked_destroys_from_blocked_account();
+}
+
+#[test]
+fn golden_burn_blocked_reverts_when_not_blocked() {
+    SUITE.golden_burn_blocked_reverts_when_not_blocked();
+}
+
+#[test]
+fn golden_pause_sets_feature_bit() {
+    SUITE.golden_pause_sets_feature_bit();
+}
+
+#[test]
+fn golden_unpause_clears_feature_bit() {
+    SUITE.golden_unpause_clears_feature_bit();
+}
+
+#[test]
+fn golden_pause_reverts_empty_feature_set() {
+    SUITE.golden_pause_reverts_empty_feature_set();
+}
+
+#[test]
+fn golden_pause_unprivileged_requires_role() {
+    SUITE.golden_pause_unprivileged_requires_role();
+}
+
+#[test]
+fn golden_update_supply_cap() {
+    SUITE.golden_update_supply_cap();
+}
+
+#[test]
+fn golden_update_supply_cap_reverts_below_supply() {
+    SUITE.golden_update_supply_cap_reverts_below_supply();
+}
+
+#[test]
+fn golden_update_name_emits_name_and_domain_changed() {
+    SUITE.golden_update_name_emits_name_and_domain_changed();
+}
+
+#[test]
+fn golden_update_symbol() {
+    SUITE.golden_update_symbol();
+}
+
+#[test]
+fn golden_update_contract_uri() {
+    SUITE.golden_update_contract_uri();
+}
+
+#[test]
+fn golden_grant_role() {
+    SUITE.golden_grant_role();
+}
+
+#[test]
+fn golden_revoke_role() {
+    SUITE.golden_revoke_role();
+}
+
+#[test]
+fn golden_revoke_last_admin_rejected() {
+    SUITE.golden_revoke_last_admin_rejected();
+}
+
+#[test]
+fn golden_renounce_role() {
+    SUITE.golden_renounce_role();
+}
+
+#[test]
+fn golden_renounce_role_bad_confirmation() {
+    SUITE.golden_renounce_role_bad_confirmation();
+}
+
+#[test]
+fn golden_renounce_last_admin() {
+    SUITE.golden_renounce_last_admin();
+}
+
+#[test]
+fn golden_renounce_last_admin_reverts_when_not_sole() {
+    SUITE.golden_renounce_last_admin_reverts_when_not_sole();
+}
+
+#[test]
+fn golden_set_role_admin() {
+    SUITE.golden_set_role_admin();
+}
+
+#[test]
+fn golden_update_policy() {
+    SUITE.golden_update_policy();
+}
+
+#[test]
+fn golden_update_policy_reverts_missing_policy() {
+    SUITE.golden_update_policy_reverts_missing_policy();
+}
+
+#[test]
+fn golden_permit_sets_allowance_and_increments_nonce() {
+    SUITE.golden_permit_sets_allowance_and_increments_nonce();
+}
+
+#[test]
+fn golden_permit_reverts_when_expired() {
+    SUITE.golden_permit_reverts_when_expired();
+}
+
+#[test]
+fn golden_read_policy_id_and_unsupported_scope() {
+    SUITE.golden_read_policy_id_and_unsupported_scope();
+}
+
+#[test]
+fn golden_read_domain_separator() {
+    SUITE.golden_read_domain_separator();
+}
+
+#[test]
+fn golden_read_eip712_domain() {
+    SUITE.golden_read_eip712_domain();
+}
+
+#[test]
+fn golden_read_metadata_and_supply() {
+    SUITE.golden_read_metadata_and_supply();
+}
+
+#[test]
+fn golden_read_role_and_policy_constants() {
+    SUITE.golden_read_role_and_policy_constants();
+}
+
+#[test]
+fn dispatch_rejects_nonzero_value() {
+    SUITE.dispatch_rejects_nonzero_value();
+}
+
+#[test]
+fn dispatch_reverts_when_uninitialized() {
+    SUITE.dispatch_reverts_when_uninitialized();
+}
+
+#[test]
+fn golden_dispatch_no_observer_wrapper_reverts_uninitialized() {
+    SUITE.golden_dispatch_no_observer_wrapper_reverts_uninitialized();
+}
+
+#[test]
+fn golden_transfer_reverts_zero_sender() {
+    SUITE.golden_transfer_reverts_zero_sender();
+}
+
+#[test]
+fn golden_transfer_from_reverts_zero_receiver() {
+    SUITE.golden_transfer_from_reverts_zero_receiver();
+}
+
+#[test]
+fn golden_transfer_from_reverts_zero_sender() {
+    SUITE.golden_transfer_from_reverts_zero_sender();
+}
+
+#[test]
+fn golden_approve_reverts_zero_approver() {
+    SUITE.golden_approve_reverts_zero_approver();
+}
+
+#[test]
+fn golden_mint_reverts_zero_receiver() {
+    SUITE.golden_mint_reverts_zero_receiver();
+}
+
+#[test]
+fn golden_burn_reverts_insufficient_balance() {
+    SUITE.golden_burn_reverts_insufficient_balance();
+}
+
+#[test]
+fn golden_burn_blocked_unprivileged_requires_role() {
+    SUITE.golden_burn_blocked_unprivileged_requires_role();
+}
+
+#[test]
+fn golden_unpause_reverts_empty_feature_set() {
+    SUITE.golden_unpause_reverts_empty_feature_set();
+}
+
+#[test]
+fn golden_unpause_unprivileged_requires_role() {
+    SUITE.golden_unpause_unprivileged_requires_role();
+}
+
+#[test]
+fn golden_update_supply_cap_unprivileged_requires_role() {
+    SUITE.golden_update_supply_cap_unprivileged_requires_role();
+}
+
+#[test]
+fn golden_update_name_unprivileged_requires_role() {
+    SUITE.golden_update_name_unprivileged_requires_role();
+}
+
+#[test]
+fn golden_update_symbol_unprivileged_requires_role() {
+    SUITE.golden_update_symbol_unprivileged_requires_role();
+}
+
+#[test]
+fn golden_update_contract_uri_unprivileged_requires_role() {
+    SUITE.golden_update_contract_uri_unprivileged_requires_role();
+}
+
+#[test]
+fn golden_update_policy_unprivileged_requires_role() {
+    SUITE.golden_update_policy_unprivileged_requires_role();
+}
+
+#[test]
+fn golden_grant_role_unprivileged_no_admin_reverts() {
+    SUITE.golden_grant_role_unprivileged_no_admin_reverts();
+}
+
+#[test]
+fn golden_grant_role_unprivileged_non_admin_caller_reverts() {
+    SUITE.golden_grant_role_unprivileged_non_admin_caller_reverts();
+}
+
+#[test]
+fn golden_revoke_role_unprivileged_non_admin_caller_reverts() {
+    SUITE.golden_revoke_role_unprivileged_non_admin_caller_reverts();
+}
+
+#[test]
+fn golden_set_role_admin_unprivileged_non_admin_caller_reverts() {
+    SUITE.golden_set_role_admin_unprivileged_non_admin_caller_reverts();
+}
+
+#[test]
+fn golden_renounce_role_reverts_last_admin() {
+    SUITE.golden_renounce_role_reverts_last_admin();
+}
+
+#[test]
+fn golden_grant_default_admin_bumps_member_count() {
+    SUITE.golden_grant_default_admin_bumps_member_count();
+}
+
+#[test]
+fn golden_grant_role_idempotent_when_already_held() {
+    SUITE.golden_grant_role_idempotent_when_already_held();
+}
+
+#[test]
+fn golden_revoke_role_noop_when_not_held() {
+    SUITE.golden_revoke_role_noop_when_not_held();
+}
+#[test]
+fn golden_seize_selectors_unknown_at_v1() {
+    SUITE.golden_seize_selectors_unknown_at_v1();
+}
+
+#[test]
+fn golden_update_policy_rejects_seize_scopes_at_v1() {
+    SUITE.golden_update_policy_rejects_seize_scopes_at_v1();
+}
+
+#[test]
+fn golden_policy_id_rejects_seize_scopes_at_v1() {
+    SUITE.golden_policy_id_rejects_seize_scopes_at_v1();
+}
+
+#[test]
+fn golden_seize_pause_feature_unknown_at_v1() {
+    SUITE.golden_seize_pause_feature_unknown_at_v1();
+}
+
+#[test]
+fn golden_permit_charges_no_recovery_gas() {
+    SUITE.golden_permit_charges_no_recovery_gas();
+}
+
+#[test]
+fn golden_read_is_paused_and_paused_features() {
+    SUITE.golden_read_is_paused_and_paused_features();
+}
+
+#[test]
+fn dispatch_reverts_before_beryl() {
+    SUITE.dispatch_reverts_before_beryl();
+}
+
+#[test]
+fn golden_inner_reverts_before_beryl() {
+    SUITE.golden_inner_reverts_before_beryl();
+}
+#[test]
+fn golden_grant_role_unchecked_bootstraps_first_admin() {
+    SUITE.golden_grant_role_unchecked_bootstraps_first_admin(ROOT_GRANT_UNCHECKED);
+}
 
 // Version resolver
 
@@ -103,7 +604,10 @@ fn golden_v2_selectors_unknown_at_v1() {
     }
 }
 
-golden_tests!(SUITE; golden_transfer_with_memo_emits_transfer_then_memo);
+#[test]
+fn golden_transfer_with_memo_emits_transfer_then_memo() {
+    SUITE.golden_transfer_with_memo_emits_transfer_then_memo();
+}
 
 #[test]
 fn golden_transfer_from_with_memo_emits_transfer_then_memo() {
@@ -384,7 +888,7 @@ fn golden_gas_footprints() {
 const _: fn(C) = |call| {
     match call {
         // ERC-20 core
-        C::transfer(_) => common::covered(&[
+        C::transfer(_) => crate::coverage::covered(&[
             golden_transfer_privileged,
             golden_transfer_unprivileged_allowed,
             golden_transfer_unprivileged_blocked_sender_reverts,
@@ -393,7 +897,7 @@ const _: fn(C) = |call| {
             golden_transfer_reverts_when_paused,
             golden_transfer_reverts_zero_sender,
         ]),
-        C::transferFrom(_) => common::covered(&[
+        C::transferFrom(_) => crate::coverage::covered(&[
             golden_transfer_from_finite_allowance_decrements,
             golden_transfer_from_infinite_allowance_not_decremented,
             golden_transfer_from_reverts_insufficient_allowance,
@@ -401,32 +905,36 @@ const _: fn(C) = |call| {
             golden_transfer_from_reverts_zero_receiver,
             golden_transfer_from_reverts_zero_sender,
         ]),
-        C::approve(_) => common::covered(&[
+        C::approve(_) => crate::coverage::covered(&[
             golden_approve_sets_allowance_and_emits,
             golden_approve_reverts_zero_spender,
             golden_approve_reverts_zero_approver,
         ]),
         C::transferWithMemo(_) => {
-            common::covered(&[golden_transfer_with_memo_emits_transfer_then_memo])
+            crate::coverage::covered(&[golden_transfer_with_memo_emits_transfer_then_memo])
         }
         C::transferFromWithMemo(_) => {
-            common::covered(&[golden_transfer_from_with_memo_emits_transfer_then_memo])
+            crate::coverage::covered(&[golden_transfer_from_with_memo_emits_transfer_then_memo])
         }
-        C::mintWithMemo(_) => common::covered(&[golden_mint_with_memo_emits_transfer_then_memo]),
-        C::burnWithMemo(_) => common::covered(&[golden_burn_with_memo_emits_transfer_then_memo]),
+        C::mintWithMemo(_) => {
+            crate::coverage::covered(&[golden_mint_with_memo_emits_transfer_then_memo])
+        }
+        C::burnWithMemo(_) => {
+            crate::coverage::covered(&[golden_burn_with_memo_emits_transfer_then_memo])
+        }
 
         // mint / burn
-        C::mint(_) => common::covered(&[
+        C::mint(_) => crate::coverage::covered(&[
             golden_mint_privileged_still_enforces_receiver_policy,
             golden_mint_unprivileged_requires_role_and_policy,
             golden_mint_reverts_over_supply_cap,
             golden_mint_reverts_zero_receiver,
         ]),
-        C::burn(_) => common::covered(&[
+        C::burn(_) => crate::coverage::covered(&[
             golden_burn_requires_role_then_reduces_supply,
             golden_burn_reverts_insufficient_balance,
         ]),
-        C::burnBlocked(_) => common::covered(&[
+        C::burnBlocked(_) => crate::coverage::covered(&[
             golden_burn_blocked_destroys_from_blocked_account,
             golden_burn_blocked_reverts_when_not_blocked,
             golden_burn_blocked_unprivileged_requires_role,
@@ -434,86 +942,88 @@ const _: fn(C) = |call| {
         C::seizeWithMemo(_)
         | C::SEIZE_ROLE(_)
         | C::SEIZE_EXEMPT_POLICY(_)
-        | C::SEIZE_RECEIVER_POLICY(_) => common::covered(&[golden_seize_selectors_unknown_at_v1]),
+        | C::SEIZE_RECEIVER_POLICY(_) => {
+            crate::coverage::covered(&[golden_seize_selectors_unknown_at_v1])
+        }
 
         // pause / config / roles / policy / permit
-        C::pause(_) => common::covered(&[
+        C::pause(_) => crate::coverage::covered(&[
             golden_pause_sets_feature_bit,
             golden_pause_reverts_empty_feature_set,
             golden_pause_unprivileged_requires_role,
             golden_seize_pause_feature_unknown_at_v1,
         ]),
-        C::unpause(_) => common::covered(&[
+        C::unpause(_) => crate::coverage::covered(&[
             golden_unpause_clears_feature_bit,
             golden_unpause_reverts_empty_feature_set,
             golden_unpause_unprivileged_requires_role,
             golden_seize_pause_feature_unknown_at_v1,
         ]),
-        C::updateSupplyCap(_) => common::covered(&[
+        C::updateSupplyCap(_) => crate::coverage::covered(&[
             golden_update_supply_cap,
             golden_update_supply_cap_reverts_below_supply,
             golden_update_supply_cap_unprivileged_requires_role,
         ]),
-        C::updateName(_) => common::covered(&[
+        C::updateName(_) => crate::coverage::covered(&[
             golden_update_name_emits_name_and_domain_changed,
             golden_update_name_unprivileged_requires_role,
         ]),
-        C::updateSymbol(_) => common::covered(&[
+        C::updateSymbol(_) => crate::coverage::covered(&[
             golden_update_symbol,
             golden_update_symbol_unprivileged_requires_role,
         ]),
-        C::updateContractURI(_) => common::covered(&[
+        C::updateContractURI(_) => crate::coverage::covered(&[
             golden_update_contract_uri,
             golden_update_contract_uri_unprivileged_requires_role,
         ]),
-        C::grantRole(_) => common::covered(&[
+        C::grantRole(_) => crate::coverage::covered(&[
             golden_grant_role,
             golden_grant_role_unprivileged_no_admin_reverts,
             golden_grant_role_unprivileged_non_admin_caller_reverts,
             golden_grant_default_admin_bumps_member_count,
             golden_grant_role_idempotent_when_already_held,
         ]),
-        C::revokeRole(_) => common::covered(&[
+        C::revokeRole(_) => crate::coverage::covered(&[
             golden_revoke_role,
             golden_revoke_last_admin_rejected,
             golden_revoke_role_unprivileged_non_admin_caller_reverts,
             golden_revoke_role_noop_when_not_held,
         ]),
-        C::renounceRole(_) => common::covered(&[
+        C::renounceRole(_) => crate::coverage::covered(&[
             golden_renounce_role,
             golden_renounce_role_bad_confirmation,
             golden_renounce_role_reverts_last_admin,
         ]),
-        C::renounceLastAdmin(_) => common::covered(&[
+        C::renounceLastAdmin(_) => crate::coverage::covered(&[
             golden_renounce_last_admin,
             golden_renounce_last_admin_reverts_when_not_sole,
         ]),
-        C::setRoleAdmin(_) => common::covered(&[
+        C::setRoleAdmin(_) => crate::coverage::covered(&[
             golden_set_role_admin,
             golden_set_role_admin_unprivileged_non_admin_caller_reverts,
         ]),
-        C::updatePolicy(_) => common::covered(&[
+        C::updatePolicy(_) => crate::coverage::covered(&[
             golden_update_policy,
             golden_update_policy_reverts_missing_policy,
             golden_update_policy_unprivileged_requires_role,
             golden_update_policy_rejects_seize_scopes_at_v1,
         ]),
-        C::permit(_) => common::covered(&[
+        C::permit(_) => crate::coverage::covered(&[
             golden_permit_sets_allowance_and_increments_nonce,
             golden_permit_reverts_when_expired,
         ]),
 
         // computed reads
-        C::isPaused(_) | C::pausedFeatures(_) => common::covered(&[
+        C::isPaused(_) | C::pausedFeatures(_) => crate::coverage::covered(&[
             golden_read_is_paused_and_paused_features,
             golden_seize_pause_feature_unknown_at_v1,
         ]),
-        C::policyId(_) => common::covered(&[
+        C::policyId(_) => crate::coverage::covered(&[
             golden_read_policy_id_and_unsupported_scope,
             golden_policy_id_rejects_seize_scopes_at_v1,
         ]),
-        C::DOMAIN_SEPARATOR(_) => common::covered(&[golden_read_domain_separator]),
-        C::eip712Domain(_) => common::covered(&[golden_read_eip712_domain]),
+        C::DOMAIN_SEPARATOR(_) => crate::coverage::covered(&[golden_read_domain_separator]),
+        C::eip712Domain(_) => crate::coverage::covered(&[golden_read_eip712_domain]),
 
         // direct reads
         C::name(_)
@@ -526,7 +1036,7 @@ const _: fn(C) = |call| {
         | C::nonces(_)
         | C::contractURI(_)
         | C::hasRole(_)
-        | C::getRoleAdmin(_) => common::covered(&[golden_read_metadata_and_supply]),
+        | C::getRoleAdmin(_) => crate::coverage::covered(&[golden_read_metadata_and_supply]),
 
         // role / policy-id constants
         C::DEFAULT_ADMIN_ROLE(_)
@@ -539,7 +1049,9 @@ const _: fn(C) = |call| {
         | C::TRANSFER_SENDER_POLICY(_)
         | C::TRANSFER_RECEIVER_POLICY(_)
         | C::TRANSFER_EXECUTOR_POLICY(_)
-        | C::MINT_RECEIVER_POLICY(_) => common::covered(&[golden_read_role_and_policy_constants]),
+        | C::MINT_RECEIVER_POLICY(_) => {
+            crate::coverage::covered(&[golden_read_role_and_policy_constants])
+        }
     }
 };
 
@@ -547,35 +1059,39 @@ const _: fn(SC) = |ext| {
     match ext {
         // asset-specific reads
         SC::OPERATOR_ROLE(_) | SC::WAD_PRECISION(_) => {
-            common::covered(&[golden_read_operator_role_and_wad])
+            crate::coverage::covered(&[golden_read_operator_role_and_wad])
         }
         SC::multiplier(_)
         | SC::toScaledBalance(_)
         | SC::toRawBalance(_)
-        | SC::scaledBalanceOf(_) => common::covered(&[golden_read_multiplier_and_scaled_balances]),
-        SC::isAnnouncementIdUsed(_) => common::covered(&[golden_read_is_announcement_id_used]),
-        SC::extraMetadata(_) => common::covered(&[golden_read_extra_metadata]),
+        | SC::scaledBalanceOf(_) => {
+            crate::coverage::covered(&[golden_read_multiplier_and_scaled_balances])
+        }
+        SC::isAnnouncementIdUsed(_) => {
+            crate::coverage::covered(&[golden_read_is_announcement_id_used])
+        }
+        SC::extraMetadata(_) => crate::coverage::covered(&[golden_read_extra_metadata]),
 
         // asset-specific mutations
-        SC::updateMultiplier(_) => common::covered(&[
+        SC::updateMultiplier(_) => crate::coverage::covered(&[
             golden_update_multiplier,
             golden_update_multiplier_reverts_zero,
             golden_update_multiplier_unprivileged_requires_role,
         ]),
-        SC::batchMint(_) => common::covered(&[
+        SC::batchMint(_) => crate::coverage::covered(&[
             golden_batch_mint,
             golden_batch_mint_reverts_length_mismatch,
             golden_batch_mint_reverts_empty,
             golden_batch_mint_reverts_when_paused,
             golden_batch_mint_unprivileged_requires_role,
         ]),
-        SC::updateExtraMetadata(_) => common::covered(&[
+        SC::updateExtraMetadata(_) => crate::coverage::covered(&[
             golden_update_extra_metadata_set,
             golden_update_extra_metadata_remove,
             golden_update_extra_metadata_reverts_empty_key,
             golden_update_extra_metadata_unprivileged_requires_role,
         ]),
-        SC::announce(_) => common::covered(&[
+        SC::announce(_) => crate::coverage::covered(&[
             golden_announce_emits_and_runs_internal_calls,
             golden_announce_reverts_id_already_used,
             golden_announce_reverts_internal_call_malformed,
@@ -597,6 +1113,8 @@ const _: fn(SC) = |ext| {
         | SC::toUIAmount(_)
         | SC::fromUIAmount(_)
         | SC::MAX_UI_MULTIPLIER(_)
-        | SC::supportsInterface(_) => common::covered(&[golden_v2_selectors_unknown_at_v1]),
+        | SC::supportsInterface(_) => {
+            crate::coverage::covered(&[golden_v2_selectors_unknown_at_v1])
+        }
     }
 };

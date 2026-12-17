@@ -1,85 +1,47 @@
 //! Asset fixtures and variant-specific golden cases.
-use alloy_primitives::{Address, B256, Bytes, U256, b256, keccak256};
+use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use alloy_sol_types::{SolCall, SolEvent, SolValue};
 use base_common_genesis::BaseUpgrade;
 use base_common_precompiles::{
-    AssetAccounting, AssetVersion, AssetVersions, B20_MAX_SUPPLY_CAP, B20AssetInit,
-    B20AssetStorage, B20AssetToken, B20TokenRole, ERC165_INTERFACE_ID, ERC8056_INTERFACE_IDS,
-    FakePolicyAccounting, IB20, IB20Asset, NoopPrecompileCallObserver, PolicyVersion,
-    TokenAccounting,
+    AssetAccounting, AssetVersions, B20_MAX_SUPPLY_CAP, B20AssetInit, B20AssetStorage,
+    B20AssetToken, B20TokenRole, ERC165_INTERFACE_ID, ERC8056_INTERFACE_IDS, FakePolicyAccounting,
+    IB20, IB20Asset, NoopPrecompileCallObserver, PolicyVersions, TokenAccounting,
 };
 use base_precompile_storage::{
     BasePrecompileError, Handler, HashMapStorageProvider, PrecompileResult, StorageCtx,
 };
 
-use super::token::{Roots, Suite, TokenVariant, make_seizable};
+use super::token::{Suite, TokenVariant, make_seizable};
 use crate::common::{
     ADMIN, ALICE, BOB, CAROL, CHAIN_ID, MEMO, TOKEN, allow0, anvil_owner,
     assert_token_root as assert_root, bless_or_assert_gas, fund, give_role, seize_receiver_policy,
     signed_permit, storage_at, u,
 };
 
-pub const V1_ROOTS: Roots = Roots {
-    approve: b256!("eb54df6e31bdfe6ff3b9c898e776c7a9aa6249604c421c247014bfe38c5320d5"),
-    burn: b256!("ade155c4138f7b71f96ace7ac3a5804c10e94c421d79331c790867ba79bf66c1"),
-    burn_blocked: b256!("5249765fc1a60e0cca911b0dfca10bcc7c4afd23e15b1b7dbc3d4e91bb9e4603"),
-    burn_with_memo: b256!("f2dc0e262f62cde4e299e8d2bba339f9cd2d28cc25607a327553d324db6e7596"),
-    fresh: b256!("e29cabf2f5d0e0eedebf4697b61ad93a4a24fa2d911d4004d641bb0b123fa091"),
-    grant_default_admin: b256!("e47421a3157f752161dd7daaa3a042639cb27e92a7d6045a0a541f014feb03ec"),
-    grant_idempotent: b256!("05e26defbbd563cd07319fe3155331476630d5ea43ff8da11ac2283c01253cb8"),
-    grant_role: b256!("db7327c728187786e000a33766fc33d14f6e990b40b467388e46bf92fe1270f4"),
-    mint_priv: b256!("9028416ca6edfb4e75add6f4f9a93b5bf19fe6a04d5b57c5a49ded3009cf3f39"),
-    mint_unpriv: b256!("3374c9af2e12ba5ec092f1c4f1f52142110af23ac420f0eb5153bc18b2788666"),
-    mint_with_memo: b256!("7d1fce256019cc70fd7f68fb4f6070aca3fb313f4a31ed99aa42acacc65affe8"),
-    pause: b256!("1c2af409faaa966d7e866226209ad6e34784c8f6b34771a5857f3592cdd269fa"),
-    permit: b256!("073a87de0e60125aeb9df668b6d9462d33559bd8696360dc0fc87ad062545803"),
-    renounce_last_admin: b256!("4e3aaeac81242cb1de6434972071d768a40283dc2b428b915125db89b5a35d5d"),
-    renounce_role: b256!("d51de5372be373c54b010cf92edd87a100b94142641b251e1cc0d3a38d35a50a"),
-    revoke_role: b256!("bae23d9d6012567505cb15687219c903a7f6264221ae1ce651b157f796116791"),
-    set_role_admin: b256!("8b9c7bb4b91bea8469409833f010f0e7d599bec804863b28f8d7c643d2e8f9ee"),
-    transfer_from_finite: b256!("826132aed4b216cb6157dfbe2eee15c5529b40c640532dc1edd39023d7bfe43e"),
-    transfer_from_infinite: b256!(
-        "c7c98558f1eefd845c4c8ae6994cfe27921f7e1f75b32a06b1042aea23eedbed"
-    ),
-    transfer_from_with_memo: b256!(
-        "d8a423aeeb838ccf840c3304426a44affa08f7e4c73dab6b6d0355ea9a93cb55"
-    ),
-    transfer_priv: b256!("8a8c95a5a46fd1968f924479897846bdd2a1cc88c8365741c782c47b0d3ffa81"),
-    transfer_unpriv: b256!("63c542ccf49f3be8d67a0e5fc4d1d0f6126e81157d1b1b53b969154ddf9a4f8b"),
-    transfer_with_memo: b256!("1373d29ddaf8cf795c185c179ccd72a3be6a518eaf6e909bc660f0d9c430faa2"),
-    unpause: b256!("6487edf62f45d0209b1d93e668a6d7b7879133062927908c2fd2addd0d7c649f"),
-    update_contract_uri: b256!("b9110c98a36b52516f37b6e7b2f1ca7bf45a7a69d882bd73fbd12307d0c24aa7"),
-    update_name: b256!("1d4993119f19447ea2738eafadf0dd6fd4d9843ebff11af78f6140c60522f3cd"),
-    update_policy: b256!("17c384f3c7009cde9c64520ca48e735f0e74ff44a1c20f5f835252ed5316d633"),
-    update_supply_cap: b256!("b7da26ed4139cc7f730792550ee8ce46e0c1d9d7fe480e580d6772ea5000d09b"),
-    update_symbol: b256!("5948dd0afd2cfe783d54fa684a0e79f74afb28ebf3a699868f0e43a607039b9d"),
-};
-
 const DECIMALS: u8 = 6;
 
 /// The asset operator role id: `keccak256("OPERATOR_ROLE")` (V1 pins this equality).
-pub fn operator_role() -> B256 {
+pub(crate) fn operator_role() -> B256 {
     keccak256("OPERATOR_ROLE")
 }
 
 /// Advances the provider's block timestamp, for maturity/scheduling assertions.
-pub const fn warp(storage: &mut HashMapStorageProvider, ts: U256) {
+pub(crate) const fn warp(storage: &mut HashMapStorageProvider, ts: U256) {
     storage.set_timestamp(ts);
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct AssetVariant {
-    pub version: AssetVersion,
-    pub policy: PolicyVersion,
-}
+pub(crate) struct AssetVariant;
 
 impl AssetVariant {
     fn token<'a>(
-        self,
         ctx: StorageCtx<'a>,
+        upgrade: BaseUpgrade,
         policy: FakePolicyAccounting,
     ) -> B20AssetToken<B20AssetStorage<'a>, FakePolicyAccounting> {
-        B20AssetToken::with_storage_and_policy(Self::storage(ctx), policy, self.policy)
+        let policy_version = PolicyVersions::from_base_upgrade(upgrade)
+            .expect("the suite's upgrade activates a policy version");
+        B20AssetToken::with_storage_and_policy(Self::storage(ctx), policy, policy_version)
     }
 }
 
@@ -107,21 +69,21 @@ impl TokenVariant for AssetVariant {
         storage
     }
 
-    fn resolve(self, upgrade: BaseUpgrade) -> Option<Self> {
-        AssetVersions::from_base_upgrade(upgrade).map(|version| Self { version, ..self })
-    }
-
     fn route(
         self,
         ctx: StorageCtx<'_>,
+        upgrade: BaseUpgrade,
         policy: FakePolicyAccounting,
         calldata: &[u8],
         privileged: bool,
     ) -> Result<Bytes, BasePrecompileError> {
-        self.token(ctx, policy).route(
+        let Some(version) = AssetVersions::from_base_upgrade(upgrade) else {
+            return Err(BasePrecompileError::Revert(Bytes::new()));
+        };
+        Self::token(ctx, upgrade, policy).route(
             ctx,
             calldata,
-            self.version,
+            version,
             privileged,
             NoopPrecompileCallObserver,
         )
@@ -130,33 +92,37 @@ impl TokenVariant for AssetVariant {
     fn dispatch(
         self,
         ctx: StorageCtx<'_>,
-        calldata: &[u8],
         upgrade: BaseUpgrade,
+        calldata: &[u8],
+        at: BaseUpgrade,
     ) -> PrecompileResult {
-        self.token(ctx, FakePolicyAccounting::new()).dispatch(ctx, calldata, upgrade)
+        Self::token(ctx, upgrade, FakePolicyAccounting::new()).dispatch(ctx, calldata, at)
     }
 
     fn dispatch_with_observer(
         self,
         ctx: StorageCtx<'_>,
-        calldata: &[u8],
         upgrade: BaseUpgrade,
+        calldata: &[u8],
+        at: BaseUpgrade,
     ) -> PrecompileResult {
-        self.token(ctx, FakePolicyAccounting::new()).dispatch_with_observer(
+        Self::token(ctx, upgrade, FakePolicyAccounting::new()).dispatch_with_observer(
             ctx,
             calldata,
-            upgrade,
+            at,
             NoopPrecompileCallObserver,
         )
     }
 
-    fn domain_separator(self, ctx: StorageCtx<'_>) -> B256 {
-        let token = self.token(ctx, FakePolicyAccounting::new());
-        self.version.implementation().domain_separator(&token, CHAIN_ID).unwrap()
+    fn domain_separator(self, ctx: StorageCtx<'_>, upgrade: BaseUpgrade) -> B256 {
+        let token = Self::token(ctx, upgrade, FakePolicyAccounting::new());
+        let version = AssetVersions::from_base_upgrade(upgrade)
+            .expect("the suite's upgrade activates a token version");
+        version.implementation().domain_separator(&token, CHAIN_ID).unwrap()
     }
 
     fn grant_first_admin(self, ctx: StorageCtx<'_>, upgrade: BaseUpgrade) {
-        self.token(ctx, FakePolicyAccounting::new())
+        Self::token(ctx, upgrade, FakePolicyAccounting::new())
             .grant_role_unchecked(B20TokenRole::DefaultAdmin.id(), ADMIN, TOKEN, upgrade)
             .unwrap();
     }
@@ -165,7 +131,7 @@ impl TokenVariant for AssetVariant {
 impl Suite<AssetVariant> {
     // asset reads: OPERATOR_ROLE / WAD / multiplier / scaled balances / metadata
 
-    pub fn golden_read_operator_role_and_wad(&self) {
+    pub(crate) fn golden_read_operator_role_and_wad(&self) {
         let mut s = self.fresh();
         let role = self
             .op(
@@ -188,7 +154,7 @@ impl Suite<AssetVariant> {
         assert_root("read_operator_wad", s, self.roots.fresh);
     }
 
-    pub fn golden_read_multiplier_and_scaled_balances(&self, expected_root: B256) {
+    pub(crate) fn golden_read_multiplier_and_scaled_balances(&self, expected_root: B256) {
         let mut s = self.fresh();
         // A doubled multiplier exercises the `* multiplier / WAD` and `* WAD / multiplier` paths.
         self.seed(&mut s, |t| {
@@ -238,7 +204,7 @@ impl Suite<AssetVariant> {
         assert_root("read_multiplier_scaled", s, expected_root);
     }
 
-    pub fn golden_read_is_announcement_id_used(&self, expected_root: B256) {
+    pub(crate) fn golden_read_is_announcement_id_used(&self, expected_root: B256) {
         let mut s = self.fresh();
         let unused = self
             .op(
@@ -263,7 +229,7 @@ impl Suite<AssetVariant> {
         assert_root("read_announcement_id_used", s, expected_root);
     }
 
-    pub fn golden_read_extra_metadata(&self, expected_root: B256) {
+    pub(crate) fn golden_read_extra_metadata(&self, expected_root: B256) {
         let mut s = self.fresh();
         let empty = self
             .op(
@@ -292,7 +258,7 @@ impl Suite<AssetVariant> {
 
     // Guards `self.fresh()` against drifting back to a physical-WAD prestate: a factory-bootstrapped
     // token leaves the multiplier slot physically zero, and the getter normalizes it to WAD.
-    pub fn golden_fresh_multiplier_slot_is_physical_zero(&self) {
+    pub(crate) fn golden_fresh_multiplier_slot_is_physical_zero(&self) {
         let mut s = self.fresh();
         self.read(&mut s, |t| {
             assert_eq!(t.asset.multiplier.read().unwrap(), U256::ZERO); // raw slot
@@ -300,7 +266,7 @@ impl Suite<AssetVariant> {
         });
     }
 
-    pub fn golden_update_multiplier_reverts_zero(&self) {
+    pub(crate) fn golden_update_multiplier_reverts_zero(&self) {
         let mut s = self.fresh();
         self.seed(&mut s, |t| give_role(t, operator_role(), ALICE));
         let err = self
@@ -316,7 +282,7 @@ impl Suite<AssetVariant> {
 
     // batchMint
 
-    pub fn golden_batch_mint(&self, expected_root: B256) {
+    pub(crate) fn golden_batch_mint(&self, expected_root: B256) {
         let mut s = self.fresh();
         self.seed(&mut s, |t| give_role(t, B20TokenRole::Mint.id(), ALICE));
         let mut policy = FakePolicyAccounting::new();
@@ -343,7 +309,7 @@ impl Suite<AssetVariant> {
         assert_root("batch_mint", s, expected_root);
     }
 
-    pub fn golden_batch_mint_reverts_length_mismatch(&self) {
+    pub(crate) fn golden_batch_mint_reverts_length_mismatch(&self) {
         let mut s = self.fresh();
         self.seed(&mut s, |t| give_role(t, B20TokenRole::Mint.id(), ALICE));
         let err = self
@@ -364,7 +330,7 @@ impl Suite<AssetVariant> {
         );
     }
 
-    pub fn golden_batch_mint_reverts_empty(&self) {
+    pub(crate) fn golden_batch_mint_reverts_empty(&self) {
         let mut s = self.fresh();
         self.seed(&mut s, |t| give_role(t, B20TokenRole::Mint.id(), ALICE));
         let err = self
@@ -378,7 +344,7 @@ impl Suite<AssetVariant> {
         assert_eq!(err, BasePrecompileError::revert(IB20Asset::EmptyBatch {}));
     }
 
-    pub fn golden_batch_mint_reverts_when_paused(&self) {
+    pub(crate) fn golden_batch_mint_reverts_when_paused(&self) {
         let mut s = self.fresh();
         self.seed(&mut s, |t| give_role(t, B20TokenRole::Mint.id(), ALICE));
         self.op_privileged(
@@ -405,7 +371,7 @@ impl Suite<AssetVariant> {
         );
     }
 
-    pub fn golden_batch_mint_unprivileged_requires_role(&self) {
+    pub(crate) fn golden_batch_mint_unprivileged_requires_role(&self) {
         self.assert_unprivileged_requires_role(
             IB20Asset::batchMintCall { recipients: vec![BOB], amounts: vec![u(1)] }.abi_encode(),
             B20TokenRole::Mint.id(),
@@ -414,7 +380,7 @@ impl Suite<AssetVariant> {
 
     // updateExtraMetadata
 
-    pub fn golden_update_extra_metadata_set(&self, expected_root: B256) {
+    pub(crate) fn golden_update_extra_metadata_set(&self, expected_root: B256) {
         let mut s = self.fresh();
         self.seed(&mut s, |t| give_role(t, B20TokenRole::Metadata.id(), ALICE));
         let out = self
@@ -439,7 +405,7 @@ impl Suite<AssetVariant> {
         assert_root("update_extra_metadata_set", s, expected_root);
     }
 
-    pub fn golden_update_extra_metadata_reverts_empty_key(&self) {
+    pub(crate) fn golden_update_extra_metadata_reverts_empty_key(&self) {
         let mut s = self.fresh();
         self.seed(&mut s, |t| give_role(t, B20TokenRole::Metadata.id(), ALICE));
         let err = self
@@ -454,7 +420,7 @@ impl Suite<AssetVariant> {
         assert_eq!(err, BasePrecompileError::revert(IB20Asset::InvalidMetadataKey {}));
     }
 
-    pub fn golden_update_extra_metadata_unprivileged_requires_role(&self) {
+    pub(crate) fn golden_update_extra_metadata_unprivileged_requires_role(&self) {
         self.assert_unprivileged_requires_role(
             IB20Asset::updateExtraMetadataCall { key: "category".into(), value: "x".into() }
                 .abi_encode(),
@@ -462,7 +428,7 @@ impl Suite<AssetVariant> {
         );
     }
 
-    pub fn golden_announce_reverts_id_already_used(&self) {
+    pub(crate) fn golden_announce_reverts_id_already_used(&self) {
         let mut s = self.fresh();
         self.seed(&mut s, |t| {
             give_role(t, operator_role(), ALICE);
@@ -488,7 +454,7 @@ impl Suite<AssetVariant> {
         );
     }
 
-    pub fn golden_announce_reverts_internal_call_malformed(&self) {
+    pub(crate) fn golden_announce_reverts_internal_call_malformed(&self) {
         let mut s = self.fresh();
         self.seed(&mut s, |t| give_role(t, operator_role(), ALICE));
         let malformed = Bytes::from(vec![0x01u8, 0x02]);
@@ -512,7 +478,7 @@ impl Suite<AssetVariant> {
         );
     }
 
-    pub fn golden_announce_reverts_nested_announce(&self) {
+    pub(crate) fn golden_announce_reverts_nested_announce(&self) {
         let mut s = self.fresh();
         self.seed(&mut s, |t| give_role(t, operator_role(), ALICE));
         let nested = Bytes::from(
@@ -541,7 +507,7 @@ impl Suite<AssetVariant> {
         assert_eq!(err, BasePrecompileError::revert(IB20Asset::AnnouncementInProgress {}));
     }
 
-    pub fn golden_announce_reverts_internal_call_failed(&self) {
+    pub(crate) fn golden_announce_reverts_internal_call_failed(&self) {
         let mut s = self.fresh();
         self.seed(&mut s, |t| give_role(t, operator_role(), ALICE));
         // A valid selector whose business logic reverts (zero multiplier) => wrapped.
@@ -566,7 +532,7 @@ impl Suite<AssetVariant> {
 
     // seizeWithMemo (new at V2)
 
-    pub fn golden_seize_reverts_zero_from(&self) {
+    pub(crate) fn golden_seize_reverts_zero_from(&self) {
         let mut s = self.fresh();
         self.seed(&mut s, |t| {
             give_role(t, B20TokenRole::Seize.id(), ADMIN);
@@ -590,7 +556,7 @@ impl Suite<AssetVariant> {
     /// 3000) on the real provider. The `.route(...)` path bills no calldata gas — that lives in
     /// `dispatch_with_observer` — so the observed `gas_deducted()` is exactly the recovery charge. The
     /// V1 golden pins this at `0`; that metered/unmetered contrast is the point of this pair.
-    pub fn golden_permit_charges_recovery_gas(&self) {
+    pub(crate) fn golden_permit_charges_recovery_gas(&self) {
         let mut s = self.fresh();
         let owner = anvil_owner();
         let calldata = signed_permit(
@@ -605,7 +571,7 @@ impl Suite<AssetVariant> {
         s.set_caller(owner);
         s.set_timestamp(U256::ZERO);
         StorageCtx::enter(&mut s, |ctx| {
-            self.variant.route(ctx, FakePolicyAccounting::new(), &calldata, true)
+            self.variant.route(ctx, self.upgrade, FakePolicyAccounting::new(), &calldata, true)
         })
         .expect("permit must succeed");
         assert_eq!(
@@ -615,7 +581,7 @@ impl Suite<AssetVariant> {
         );
     }
 
-    pub fn golden_update_extra_metadata_remove(&self, expected_root: B256) {
+    pub(crate) fn golden_update_extra_metadata_remove(&self, expected_root: B256) {
         let mut s = self.fresh();
         self.seed(&mut s, |t| {
             give_role(t, B20TokenRole::Metadata.id(), ALICE);
@@ -635,7 +601,7 @@ impl Suite<AssetVariant> {
         assert_root("update_extra_metadata_remove", s, expected_root);
     }
 
-    pub fn golden_update_multiplier_emits_ui_multiplier_updated(&self, expected_root: B256) {
+    pub(crate) fn golden_update_multiplier_emits_ui_multiplier_updated(&self, expected_root: B256) {
         let mut s = self.fresh();
         self.seed(&mut s, |t| give_role(t, operator_role(), ALICE));
         warp(&mut s, U256::ZERO);
@@ -662,7 +628,7 @@ impl Suite<AssetVariant> {
         assert_root("update_multiplier_v2", s, expected_root);
     }
 
-    pub fn golden_update_multiplier_unprivileged_requires_role(&self) {
+    pub(crate) fn golden_update_multiplier_unprivileged_requires_role(&self) {
         let mut s = self.fresh();
         let err = self
             .op(
@@ -682,7 +648,7 @@ impl Suite<AssetVariant> {
         );
     }
 
-    pub fn golden_update_multiplier_clears_live_pending_and_emits_cancellation(
+    pub(crate) fn golden_update_multiplier_clears_live_pending_and_emits_cancellation(
         &self,
         expected_root: B256,
     ) {
@@ -745,7 +711,7 @@ impl Suite<AssetVariant> {
 
     // updateUIMultiplier / cancelUIMultiplierUpdate / lazy multiplier reads (new at V2)
 
-    pub fn golden_update_ui_multiplier_schedules_pending(&self, expected_root: B256) {
+    pub(crate) fn golden_update_ui_multiplier_schedules_pending(&self, expected_root: B256) {
         let mut s = self.fresh();
         self.seed(&mut s, |t| give_role(t, operator_role(), ALICE));
         warp(&mut s, u(1));
@@ -783,7 +749,7 @@ impl Suite<AssetVariant> {
         assert_root("update_ui_multiplier", s, expected_root);
     }
 
-    pub fn golden_multiplier_lazily_flips_at_maturity(&self) {
+    pub(crate) fn golden_multiplier_lazily_flips_at_maturity(&self) {
         let mut s = self.fresh();
         self.seed(&mut s, |t| give_role(t, operator_role(), ALICE));
         warp(&mut s, u(1));
@@ -831,7 +797,7 @@ impl Suite<AssetVariant> {
         assert_eq!(ui_alias, after);
     }
 
-    pub fn golden_new_ui_multiplier_and_effective_at_reads(&self) {
+    pub(crate) fn golden_new_ui_multiplier_and_effective_at_reads(&self) {
         let mut s = self.fresh();
         self.seed(&mut s, |t| give_role(t, operator_role(), ALICE));
         warp(&mut s, u(1));
@@ -897,7 +863,7 @@ impl Suite<AssetVariant> {
         assert_eq!(matured, Bytes::from(target.abi_encode()));
     }
 
-    pub fn golden_balance_of_ui_and_total_supply_ui_scale_by_effective_multiplier(&self) {
+    pub(crate) fn golden_balance_of_ui_and_total_supply_ui_scale_by_effective_multiplier(&self) {
         let mut s = self.fresh();
         self.seed(&mut s, |t| {
             fund(t, ALICE, u(100));
@@ -948,7 +914,7 @@ impl Suite<AssetVariant> {
         assert_eq!(supply_ui, Bytes::from(u(200).abi_encode()));
     }
 
-    pub fn golden_update_ui_multiplier_reverts_invalid_multiplier(&self) {
+    pub(crate) fn golden_update_ui_multiplier_reverts_invalid_multiplier(&self) {
         let mut s = self.fresh();
         self.seed(&mut s, |t| give_role(t, operator_role(), ALICE));
         warp(&mut s, u(1));
@@ -967,7 +933,7 @@ impl Suite<AssetVariant> {
         assert_eq!(err, BasePrecompileError::revert(IB20Asset::InvalidMultiplier {}));
     }
 
-    pub fn golden_update_ui_multiplier_reverts_effective_at_in_past(&self) {
+    pub(crate) fn golden_update_ui_multiplier_reverts_effective_at_in_past(&self) {
         let mut s = self.fresh();
         self.seed(&mut s, |t| give_role(t, operator_role(), ALICE));
         warp(&mut s, u(1_000));
@@ -989,7 +955,7 @@ impl Suite<AssetVariant> {
         );
     }
 
-    pub fn golden_update_ui_multiplier_reverts_effective_at_too_far(&self) {
+    pub(crate) fn golden_update_ui_multiplier_reverts_effective_at_too_far(&self) {
         let mut s = self.fresh();
         self.seed(&mut s, |t| give_role(t, operator_role(), ALICE));
         warp(&mut s, u(1));
@@ -1012,7 +978,7 @@ impl Suite<AssetVariant> {
         );
     }
 
-    pub fn golden_update_ui_multiplier_reverts_schedule_overlap(&self) {
+    pub(crate) fn golden_update_ui_multiplier_reverts_schedule_overlap(&self) {
         let mut s = self.fresh();
         self.seed(&mut s, |t| give_role(t, operator_role(), ALICE));
         warp(&mut s, u(1));
@@ -1048,7 +1014,7 @@ impl Suite<AssetVariant> {
         );
     }
 
-    pub fn golden_update_ui_multiplier_folds_matured_pending_before_rescheduling(
+    pub(crate) fn golden_update_ui_multiplier_folds_matured_pending_before_rescheduling(
         &self,
         expected_root: B256,
     ) {
@@ -1101,7 +1067,7 @@ impl Suite<AssetVariant> {
         assert_root("update_ui_multiplier_folds_matured", s, expected_root);
     }
 
-    pub fn golden_update_ui_multiplier_unprivileged_requires_role(&self) {
+    pub(crate) fn golden_update_ui_multiplier_unprivileged_requires_role(&self) {
         let mut s = self.fresh();
         let err = self
             .op(
@@ -1124,7 +1090,7 @@ impl Suite<AssetVariant> {
         );
     }
 
-    pub fn golden_cancel_ui_multiplier_update(&self, expected_root: B256) {
+    pub(crate) fn golden_cancel_ui_multiplier_update(&self, expected_root: B256) {
         let mut s = self.fresh();
         self.seed(&mut s, |t| give_role(t, operator_role(), ALICE));
         warp(&mut s, u(1));
@@ -1166,7 +1132,7 @@ impl Suite<AssetVariant> {
         assert_root("cancel_ui_multiplier_update", s, expected_root);
     }
 
-    pub fn golden_cancel_ui_multiplier_update_reverts_when_none(&self) {
+    pub(crate) fn golden_cancel_ui_multiplier_update_reverts_when_none(&self) {
         let mut s = self.fresh();
         self.seed(&mut s, |t| give_role(t, operator_role(), ALICE));
         let err = self
@@ -1180,7 +1146,7 @@ impl Suite<AssetVariant> {
         assert_eq!(err, BasePrecompileError::revert(IB20Asset::UIMultiplierUpdateDoesNotExist {}));
     }
 
-    pub fn golden_cancel_ui_multiplier_update_reverts_when_already_matured(&self) {
+    pub(crate) fn golden_cancel_ui_multiplier_update_reverts_when_already_matured(&self) {
         let mut s = self.fresh();
         self.seed(&mut s, |t| give_role(t, operator_role(), ALICE));
         warp(&mut s, u(1));
@@ -1208,7 +1174,7 @@ impl Suite<AssetVariant> {
         assert_eq!(err, BasePrecompileError::revert(IB20Asset::UIMultiplierUpdateDoesNotExist {}));
     }
 
-    pub fn golden_cancel_ui_multiplier_update_unprivileged_requires_role(&self) {
+    pub(crate) fn golden_cancel_ui_multiplier_update_unprivileged_requires_role(&self) {
         let mut s = self.fresh();
         let err = self
             .op(
@@ -1229,7 +1195,7 @@ impl Suite<AssetVariant> {
 
     // supportsInterface (ERC-165 / ERC-8056, new at V2)
 
-    pub fn golden_supports_interface_true_for_erc165_and_erc8056_ids(&self) {
+    pub(crate) fn golden_supports_interface_true_for_erc165_and_erc8056_ids(&self) {
         let mut s = self.fresh();
         for interface_id in
             core::iter::once(ERC165_INTERFACE_ID).chain(ERC8056_INTERFACE_IDS.iter().copied())
@@ -1250,7 +1216,7 @@ impl Suite<AssetVariant> {
         }
     }
 
-    pub fn golden_supports_interface_false_for_unrelated_id(&self) {
+    pub(crate) fn golden_supports_interface_false_for_unrelated_id(&self) {
         let mut s = self.fresh();
         let out = self
             .op(
@@ -1266,7 +1232,7 @@ impl Suite<AssetVariant> {
         assert_eq!(out, Bytes::from(false.abi_encode()));
     }
 
-    pub fn golden_supports_interface_true_for_conversion_extension_id(&self) {
+    pub(crate) fn golden_supports_interface_true_for_conversion_extension_id(&self) {
         // The ERC-8056 Conversion extension id (0x57854fc3) is advertised after the interface review.
         let mut s = self.fresh();
         let out = self
@@ -1289,7 +1255,7 @@ impl Suite<AssetVariant> {
     // setter bound.
     // ============================================================================
 
-    pub fn golden_to_ui_amount_and_from_ui_amount_alias_conversions(&self) {
+    pub(crate) fn golden_to_ui_amount_and_from_ui_amount_alias_conversions(&self) {
         // The ERC-8056 Conversion aliases behave exactly like toScaledBalance / toRawBalance.
         let mut s = self.fresh();
         self.seed(&mut s, |t| {
@@ -1317,7 +1283,7 @@ impl Suite<AssetVariant> {
         assert_eq!(raw, Bytes::from(u(100).abi_encode()));
     }
 
-    pub fn golden_max_ui_multiplier_returns_uint128_max(&self) {
+    pub(crate) fn golden_max_ui_multiplier_returns_uint128_max(&self) {
         let mut s = self.fresh();
         let out = self
             .op(
@@ -1332,7 +1298,7 @@ impl Suite<AssetVariant> {
 
     // announce (V2 semantics: inner updateMultiplier now emits UIMultiplierUpdated)
 
-    pub fn golden_announce_emits_and_runs_internal_calls(&self, expected_root: B256) {
+    pub(crate) fn golden_announce_emits_and_runs_internal_calls(&self, expected_root: B256) {
         let mut s = self.fresh();
         self.seed(&mut s, |t| give_role(t, operator_role(), ALICE));
         // The inner `updateMultiplier` call's `UIMultiplierUpdated` event carries `now`, so the
@@ -1387,7 +1353,7 @@ impl Suite<AssetVariant> {
         assert_root("announce_v2", s, expected_root);
     }
 
-    pub fn golden_announce_unprivileged_requires_role(&self) {
+    pub(crate) fn golden_announce_unprivileged_requires_role(&self) {
         let mut s = self.fresh();
         let err = self
             .op(
@@ -1412,7 +1378,7 @@ impl Suite<AssetVariant> {
         );
     }
 
-    pub fn golden_gas_footprints(&self) {
+    pub(crate) fn golden_gas_footprints(&self) {
         let mut actual = self.balance_gas();
         actual.push((
             "seize",
