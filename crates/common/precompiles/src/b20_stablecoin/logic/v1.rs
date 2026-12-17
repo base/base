@@ -670,107 +670,20 @@ impl<S: StablecoinAccounting, A: PolicyAccounting> Stablecoin<S, A> for Stableco
 
 #[cfg(test)]
 mod tests {
-    use alloc::{string::ToString, vec};
+    use alloc::vec;
 
-    use alloy_primitives::{Address, B256, U256, keccak256};
-    use alloy_sol_types::SolEvent;
     use base_precompile_storage::BasePrecompileError;
-    use k256::ecdsa::SigningKey;
 
     use super::super::tests::token;
     use crate::{
-        IB20, PermitArgs, Stablecoin, StablecoinV1, TestStablecoinToken, Token, TokenAccounting,
-        common::test_utils::fixtures::{ADMIN, ALICE, BOB, fund},
+        IB20, Stablecoin, StablecoinV1,
+        common::test_utils::fixtures::{ADMIN, check_domain},
     };
 
-    const CHAIN_ID: u64 = 8453;
-    const LOGIC: StablecoinV1 = StablecoinV1;
-
-    // Anvil/Hardhat account 0 — well-known test key, never used in production.
-    const PRIVATE_KEY: [u8; 32] =
-        alloy_primitives::hex!("ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80");
-
-    fn anvil_owner() -> Address {
-        let key = SigningKey::from_slice(&PRIVATE_KEY).unwrap();
-        let point = key.verifying_key().to_encoded_point(false);
-        Address::from_slice(&keccak256(&point.as_bytes()[1..])[12..])
-    }
-
-    /// Produces a validly-signed `PermitArgs` for the token's current domain and `owner` nonce.
-    fn signed_permit(
-        tok: &TestStablecoinToken,
-        owner: Address,
-        spender: Address,
-        value: U256,
-        deadline: U256,
-    ) -> PermitArgs {
-        let domain_sep = LOGIC.domain_separator(tok, CHAIN_ID).unwrap();
-        let nonce = tok.accounting().nonce(owner).unwrap();
-        let mut args =
-            PermitArgs { owner, spender, value, deadline, v: 0, r: B256::ZERO, s: B256::ZERO };
-        let signing_hash = args.signing_hash(domain_sep, nonce);
-        let key = SigningKey::from_slice(&PRIVATE_KEY).unwrap();
-        let (sig, recid) = key.sign_prehash_recoverable(signing_hash.as_slice()).unwrap();
-        let bytes = sig.to_bytes();
-        args.r = B256::from_slice(&bytes[..32]);
-        args.s = B256::from_slice(&bytes[32..]);
-        args.v = if recid.is_y_odd() { 28 } else { 27 };
-        args
-    }
-
-    // --- transfer ---
-
     #[test]
-    fn transfer_reverts_on_zero_receiver() {
-        let mut tok = token();
-        fund(&mut tok, ALICE, U256::from(10u64));
-        let err =
-            LOGIC.transfer(&mut tok, ALICE, Address::ZERO, U256::from(1u64), true).unwrap_err();
-        assert_eq!(
-            err,
-            BasePrecompileError::revert(IB20::InvalidReceiver { receiver: Address::ZERO })
-        );
+    fn domain_typehash_matches_eip712_domain_type() {
+        check_domain(super::DOMAIN_TYPEHASH, super::VERSION);
     }
-
-    #[test]
-    fn transfer_reverts_on_insufficient_balance() {
-        let mut tok = token();
-        fund(&mut tok, ALICE, U256::from(10u64));
-        let err = LOGIC.transfer(&mut tok, ALICE, BOB, U256::from(50u64), true).unwrap_err();
-        assert_eq!(
-            err,
-            BasePrecompileError::revert(IB20::InsufficientBalance {
-                sender: ALICE,
-                balance: U256::from(10u64),
-                needed: U256::from(50u64),
-            })
-        );
-    }
-
-    // --- approve ---
-
-    #[test]
-    fn approve_reverts_on_zero_spender() {
-        let mut tok = token();
-        let err = LOGIC.approve(&mut tok, ALICE, Address::ZERO, U256::from(1u64)).unwrap_err();
-        assert_eq!(
-            err,
-            BasePrecompileError::revert(IB20::InvalidSpender { spender: Address::ZERO })
-        );
-    }
-
-    // --- burn / burn_blocked ---
-
-    #[test]
-    fn burn_blocked_reverts_when_account_not_blocked() {
-        let mut tok = token();
-        fund(&mut tok, ALICE, U256::from(100u64));
-        // Default ALWAYS_ALLOW authorizes ALICE => not blocked.
-        let err = LOGIC.burn_blocked(&mut tok, ADMIN, ALICE, U256::from(1u64), true).unwrap_err();
-        assert_eq!(err, BasePrecompileError::revert(IB20::AccountNotBlocked { account: ALICE }));
-    }
-
-    // --- pause ---
 
     /// `SEIZE` is Cobalt-only. The Beryl wire rejects it at decode; this pins the matching
     /// logic-layer allowlist so V1 does not accept it via direct logic calls either.
@@ -779,20 +692,27 @@ mod tests {
         let mut tok = token();
         let expected = BasePrecompileError::enum_conversion_error();
         assert_eq!(
-            LOGIC.pause(&mut tok, ADMIN, vec![IB20::PausableFeature::SEIZE], true).unwrap_err(),
+            StablecoinV1
+                .pause(&mut tok, ADMIN, vec![IB20::PausableFeature::SEIZE], true)
+                .unwrap_err(),
             expected
         );
         assert_eq!(
-            LOGIC.unpause(&mut tok, ADMIN, vec![IB20::PausableFeature::SEIZE], true).unwrap_err(),
+            StablecoinV1
+                .unpause(&mut tok, ADMIN, vec![IB20::PausableFeature::SEIZE], true)
+                .unwrap_err(),
             expected
         );
-        assert_eq!(LOGIC.is_paused(&tok, IB20::PausableFeature::SEIZE).unwrap_err(), expected);
+        assert_eq!(
+            StablecoinV1.is_paused(&tok, IB20::PausableFeature::SEIZE).unwrap_err(),
+            expected
+        );
     }
 
     #[test]
     fn paused_features_reports_active_set() {
         let mut tok = token();
-        LOGIC
+        StablecoinV1
             .pause(
                 &mut tok,
                 ADMIN,
@@ -800,93 +720,7 @@ mod tests {
                 true,
             )
             .unwrap();
-        assert_eq!(LOGIC.paused_features(&tok).unwrap().len(), 2);
-        assert!(LOGIC.is_paused(&tok, IB20::PausableFeature::BURN).unwrap());
-    }
-
-    // --- config / metadata ---
-
-    #[test]
-    fn update_supply_cap_reverts_below_current_supply() {
-        let mut tok = token();
-        fund(&mut tok, ALICE, U256::from(500u64));
-        let err = LOGIC.update_supply_cap(&mut tok, ADMIN, U256::from(100u64), true).unwrap_err();
-        assert_eq!(
-            err,
-            BasePrecompileError::revert(IB20::InvalidSupplyCap {
-                currentSupply: U256::from(500u64),
-                proposedCap: U256::from(100u64),
-            })
-        );
-    }
-
-    #[test]
-    fn update_name_emits_name_updated_and_domain_changed() {
-        let mut tok = token();
-        LOGIC.update_name(&mut tok, ADMIN, "New Name".to_string(), true).unwrap();
-        assert_eq!(tok.accounting().name().unwrap(), "New Name");
-        let events = &tok.accounting().events;
-        assert_eq!(events[events.len() - 2].topics()[0], IB20::NameUpdated::SIGNATURE_HASH);
-        assert_eq!(events[events.len() - 1].topics()[0], IB20::EIP712DomainChanged::SIGNATURE_HASH);
-    }
-
-    // --- permit ---
-
-    #[test]
-    fn permit_sets_allowance_and_increments_nonce() {
-        let mut tok = token();
-        let owner = anvil_owner();
-        let args = signed_permit(&tok, owner, BOB, U256::from(500u64), U256::MAX);
-        LOGIC.permit(&mut tok, CHAIN_ID, U256::ZERO, args).unwrap();
-        assert_eq!(tok.accounting().allowance(owner, BOB).unwrap(), U256::from(500u64));
-        assert_eq!(tok.accounting().nonce(owner).unwrap(), U256::ONE);
-    }
-
-    #[test]
-    fn permit_reverts_when_expired() {
-        let mut tok = token();
-        let owner = anvil_owner();
-        let args = signed_permit(&tok, owner, BOB, U256::from(1u64), U256::from(10u64));
-        let err = LOGIC.permit(&mut tok, CHAIN_ID, U256::from(11u64), args).unwrap_err();
-        assert_eq!(
-            err,
-            BasePrecompileError::revert(IB20::ExpiredSignature { deadline: U256::from(10u64) })
-        );
-    }
-
-    #[test]
-    fn permit_replay_is_rejected() {
-        let mut tok = token();
-        let owner = anvil_owner();
-        let args = signed_permit(&tok, owner, BOB, U256::from(1u64), U256::MAX);
-        LOGIC.permit(&mut tok, CHAIN_ID, U256::ZERO, args.clone()).unwrap();
-        // Same (v, r, s): the nonce has advanced, so recovery no longer matches `owner`.
-        assert!(LOGIC.permit(&mut tok, CHAIN_ID, U256::ZERO, args).is_err());
-    }
-
-    // --- reads ---
-
-    #[test]
-    fn domain_separator_is_deterministic_and_chain_specific() {
-        let tok = token();
-        assert_eq!(
-            LOGIC.domain_separator(&tok, CHAIN_ID).unwrap(),
-            LOGIC.domain_separator(&tok, CHAIN_ID).unwrap()
-        );
-        assert_ne!(
-            LOGIC.domain_separator(&tok, 1).unwrap(),
-            LOGIC.domain_separator(&tok, 2).unwrap()
-        );
-    }
-
-    /// Pins this version's frozen EIP-712 domain typehash to the exact type string it must hash.
-    /// The constant is duplicated per version so each fork's wire surface stays independently
-    /// frozen; without this check a typo in one copy would silently change that version's digest.
-    #[test]
-    fn domain_typehash_matches_eip712_domain_type() {
-        let domain_type =
-            b"EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)";
-        assert_eq!(super::DOMAIN_TYPEHASH, keccak256(domain_type));
-        assert_eq!(super::VERSION, b"1");
+        assert_eq!(StablecoinV1.paused_features(&tok).unwrap().len(), 2);
+        assert!(StablecoinV1.is_paused(&tok, IB20::PausableFeature::BURN).unwrap());
     }
 }

@@ -480,14 +480,25 @@ impl AssetAccounting for InMemoryTokenAccounting {
 
 #[cfg(test)]
 pub(crate) mod fixtures {
+    use alloc::vec::Vec;
 
-    use alloy_primitives::{Address, B256, U256};
+    use alloy_primitives::{Address, B256, U256, keccak256};
+    use k256::ecdsa::SigningKey;
 
-    use crate::{InMemoryTokenAccounting, Token, TokenAccounting};
+    use crate::{
+        B20PolicyType, B20Variant, InMemoryTokenAccounting, PermitArgs, PolicyRegistryStorage,
+        Token, TokenAccounting,
+    };
 
     pub(crate) const ADMIN: Address = Address::repeat_byte(0xAD);
     pub(crate) const ALICE: Address = Address::repeat_byte(0xA1);
     pub(crate) const BOB: Address = Address::repeat_byte(0xB0);
+    pub(crate) const MEMO: B256 = B256::repeat_byte(0x77);
+    pub(crate) const CHAIN_ID: u64 = 8453;
+
+    // Anvil/Hardhat account 0 — well-known test key, never used in production.
+    const PRIVATE_KEY: [u8; 32] =
+        alloy_primitives::hex!("ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80");
 
     /// Grants `role` to `account` and keeps the admin member-count consistent.
     pub(crate) fn grant(
@@ -514,5 +525,61 @@ pub(crate) mod fixtures {
 
     pub(crate) fn last_event_sig(tok: &impl Token<Accounting = InMemoryTokenAccounting>) -> B256 {
         tok.accounting().events.last().unwrap().topics()[0]
+    }
+
+    pub(crate) fn anvil_owner() -> Address {
+        let key = SigningKey::from_slice(&PRIVATE_KEY).unwrap();
+        let point = key.verifying_key().to_encoded_point(false);
+        Address::from_slice(&keccak256(&point.as_bytes()[1..])[12..])
+    }
+
+    /// Pins this version's frozen EIP-712 domain typehash to the exact type string it must hash.
+    /// The constant is duplicated per version so each fork's wire surface stays independently
+    /// frozen; without this check a typo in one copy would silently change that version's digest.
+    pub(crate) fn check_domain(hash: B256, version: &[u8]) {
+        let domain_type =
+            b"EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)";
+        assert_eq!(hash, keccak256(domain_type));
+        assert_eq!(version, b"1");
+    }
+
+    // --- seize ---
+
+    /// Points `SEIZE_EXEMPT_POLICY` at the always-block policy, making every account seizable.
+    pub(crate) fn make_seizable(tok: &mut impl Token<Accounting = InMemoryTokenAccounting>) {
+        tok.accounting_mut()
+            .set_policy_id(B20PolicyType::SeizeExempt.id(), PolicyRegistryStorage::ALWAYS_BLOCK_ID)
+            .unwrap();
+    }
+
+    pub(crate) fn event_sigs(tok: &impl Token<Accounting = InMemoryTokenAccounting>) -> Vec<B256> {
+        tok.accounting().events.iter().map(|e| e.topics()[0]).collect()
+    }
+
+    /// Returns a B-20 address other than the fixture token.
+    pub(crate) fn other_b20_address() -> Address {
+        B20Variant::compute_address_for_discriminant(ALICE, u8::MAX, B256::repeat_byte(0x42)).0
+    }
+
+    /// Produces a validly-signed `PermitArgs` for the token's current domain and `owner` nonce.
+    pub(crate) fn signed_permit(
+        tok: &impl Token<Accounting = InMemoryTokenAccounting>,
+        domain_sep: B256,
+        owner: Address,
+        spender: Address,
+        value: U256,
+        deadline: U256,
+    ) -> PermitArgs {
+        let nonce = tok.accounting().nonce(owner).unwrap();
+        let mut args =
+            PermitArgs { owner, spender, value, deadline, v: 0, r: B256::ZERO, s: B256::ZERO };
+        let signing_hash = args.signing_hash(domain_sep, nonce);
+        let key = SigningKey::from_slice(&PRIVATE_KEY).unwrap();
+        let (sig, recid) = key.sign_prehash_recoverable(signing_hash.as_slice()).unwrap();
+        let bytes = sig.to_bytes();
+        args.r = B256::from_slice(&bytes[..32]);
+        args.s = B256::from_slice(&bytes[32..]);
+        args.v = if recid.is_y_odd() { 28 } else { 27 };
+        args
     }
 }
