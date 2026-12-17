@@ -509,14 +509,15 @@ impl SidecarSenderIds {
 /// `min(tip, tip_fee_cap - base_fee)`.
 ///
 /// A backed coinbase tip over the gas limit does not depend on the base fee, so
-/// it only sets `tip`. A tip its sender's balance does not back is never
-/// offered to the builder ([`TwoDNoncePool::best_transactions`]), so it bids
-/// nothing at any base fee and ranks with the candidates that cannot execute.
-/// A priority fee is capped by what the fee cap leaves over the base fee, so it
-/// sets both terms. A lane tail is included only after every member ahead of it
-/// and the run another store holds in front of them, so it bids the lowest of
-/// their bids ([`Self::min`]). Ranking by its own bid would let a lane whose
-/// head never pays outrank, and push out, lanes that do.
+/// it only sets `tip`. An unbacked tip bids the priority fee, but a tip its
+/// sender's balance cannot pay is never offered to the builder
+/// ([`TwoDNoncePool::best_transactions`]), so it bids nothing at any base fee
+/// and ranks with the candidates that cannot execute. A priority fee is capped
+/// by what the fee cap leaves over the base fee, so it sets both terms. A lane
+/// tail is included only after every member ahead of it and the run another
+/// store holds in front of them, so it bids the lowest of their bids
+/// ([`Self::min`]). Ranking by its own bid would let a lane whose head never
+/// pays outrank, and push out, lanes that do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Bid {
     /// The lowest fee cap: below it the candidate cannot be included.
@@ -535,14 +536,16 @@ impl Bid {
     fn with_tip_backing<T: BasePooledTx>(transaction: &T, tip_backed: bool) -> Self {
         let fee_cap = transaction.max_fee_per_gas();
         if let Some(tip) = transaction.coinbase_tip() {
-            if !tip_backed {
+            if tip_backed {
+                return Self {
+                    fee_cap,
+                    tip: UnifiedTipPriority::new(tip, transaction.gas_limit(), 0),
+                    tip_fee_cap: u128::MAX,
+                };
+            }
+            if !transaction.coinbase_tip_payable() {
                 return Self { fee_cap: 0, tip: UnifiedTipPriority::default(), tip_fee_cap: 0 };
             }
-            return Self {
-                fee_cap,
-                tip: UnifiedTipPriority::new(tip, transaction.gas_limit(), 0),
-                tip_fee_cap: u128::MAX,
-            };
         }
         // A legacy gas price has no priority fee: all it leaves over the base fee tips.
         let tip = transaction.max_priority_fee_per_gas().map_or(U256::MAX, U256::from);
@@ -607,8 +610,8 @@ impl EvictionKey {
 /// The [`EvictionOrder`] set a candidate sits in at a given base fee.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EvictionGroup {
-    /// Behind a nonce gap, with a fee cap below the base fee, or bidding an
-    /// unbacked coinbase tip (a zero fee cap): ranked by fee cap.
+    /// Behind a nonce gap, with a fee cap below the base fee, or bidding a
+    /// coinbase tip its sender cannot pay (a zero fee cap): ranked by fee cap.
     Unexecutable,
     /// Executable, bidding its base-fee-independent `tip`: ranked by it.
     Tip,
@@ -889,7 +892,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     /// Only lane tails and nonce-free transactions are candidates, so eviction
     /// never opens a nonce gap. Candidates that cannot execute (behind a nonce
     /// gap, with a fee cap below the pending base fee, or behind a coinbase
-    /// tip their sender's balance does not back) go first: they cost
+    /// tip their sender's balance cannot pay) go first: they cost
     /// nothing to hold, so ranking them by fee alone would let such spam push
     /// out executable transactions. Executable candidates go in the reverse of
     /// the order the builder picks them in. See [`EvictionKey`] for the full
@@ -2301,15 +2304,16 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     /// Returns a best-transactions iterator snapshot.
     ///
     /// Unlike the protocol pool, the sidecar never queues a transaction on its
-    /// sender's balance, so a transaction declaring a coinbase tip is offered,
-    /// ranked by that tip, only while its sender's balance covers the summed
-    /// `cost()` of all its sidecar transactions. Otherwise the builder would
-    /// skip it on every build without charging it, so it is left out, with
-    /// the rest of its lane behind it. That backing is kept on the transactions
-    /// as costs and balances change (see `refresh_tip_backing`), so the
-    /// snapshot costs the pending lanes, not every transaction. With
-    /// `skip_dormant`, as the build owning the dormancy index takes it, the
-    /// snapshot walks only the ready lanes and nonce-free transactions.
+    /// sender's balance, so a sender's coinbase tips rank its transactions only
+    /// while its balance covers the summed `cost()` of all its sidecar
+    /// transactions. A tip its known balance cannot pay, even with only the
+    /// lane members in front of it included before it, would be skipped by
+    /// the builder on every build, so it is left out, with the rest of its lane
+    /// behind it. Both are kept on the transactions as costs and balances
+    /// change (see `refresh_tip_backing`), so the snapshot costs the pending
+    /// lanes, not every transaction. With `skip_dormant`, as the build owning
+    /// the dormancy index takes it, the snapshot walks only the ready lanes and
+    /// nonce-free transactions.
     pub(crate) fn best_transactions<O>(
         &self,
         ordering: O,
@@ -2531,32 +2535,72 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         Some(transaction)
     }
 
-    /// Re-derives whether `sender`'s balance backs its coinbase tips and, when
-    /// that changed, records it on every live transaction of the sender and
-    /// re-ranks the sender's eviction candidates, whose bids it moves, and
-    /// reports the sender through [`Self::take_backing_changes`].
-    /// Called after each change to the sender's summed cost or balance, so
+    /// Re-derives whether `sender`'s balance backs its coinbase tips, and
+    /// which of its tips the balance can pay at all, records both on the
+    /// sender's live transactions, re-ranks the eviction candidates whose bids
+    /// that moves, and reports the sender through
+    /// [`Self::take_backing_changes`].
+    ///
+    /// A lane member is included only after every member in front of it, so
+    /// its tip is payable while the known balance covers the summed `cost()`
+    /// of the lane up to and including it; a nonce-free transaction's, while
+    /// the balance covers its own. A backed sender's tips are all payable, and
+    /// an unknown balance rules none out: the builder checks the tip against
+    /// state.
+    ///
+    /// Called after each change to the sender's transactions or balance, so
     /// [`Self::best_transactions`] never has to walk the pool for it.
     fn refresh_tip_backing(&mut self, sender: Address) {
         if !self.usage.per_sender.contains_key(&sender) {
             return;
         }
         let backed = self.usage.tip_backed(&sender);
-        if self.usage.applied_backing.insert(sender, backed) == Some(backed) {
+        let backing_changed = self.usage.applied_backing.insert(sender, backed) != Some(backed);
+        if backed && !backing_changed {
             return;
         }
-        self.usage.backing_changes.insert(sender);
+        let balance = self
+            .usage
+            .sender_balances
+            .get(&sender)
+            .and_then(|(balance, _)| *balance)
+            .filter(|_| !backed)
+            .map(U512::from);
+        let covered = |cost: U512| balance.is_none_or(|balance| cost <= balance);
+        let set = |transaction: &ValidPoolTransaction<T>, payable: bool| {
+            let payable = payable || transaction.transaction.coinbase_tip().is_none();
+            let changed = transaction.transaction.coinbase_tip_backed() != backed
+                || transaction.transaction.coinbase_tip_payable() != payable;
+            transaction.transaction.set_coinbase_tip_backed(backed);
+            transaction.transaction.set_coinbase_tip_payable(payable);
+            changed
+        };
         let mut lanes = HashSet::new();
         let mut replay_ids = Vec::new();
         for hash in self.usage.sender_hashes.get(&sender).into_iter().flatten() {
             if let Some(transaction) = self.hashes.get(hash) {
-                transaction.transaction.set_coinbase_tip_backed(backed);
                 if let Some(replay_id) = transaction.transaction.base_tx_replay_id() {
-                    replay_ids.push(replay_id);
+                    if set(transaction, covered(U512::from(*transaction.transaction.cost()))) {
+                        replay_ids.push(replay_id);
+                    }
                 } else if let Some(nonce_key) = self.lane_key(&transaction.transaction) {
                     lanes.insert((sender, nonce_key));
                 }
             }
+        }
+        lanes.retain(|lane_id| {
+            let mut cost = U512::ZERO;
+            let mut changed = false;
+            for member in
+                self.lanes.get(lane_id).into_iter().flat_map(|lane| lane.transactions.values())
+            {
+                cost += U512::from(*member.transaction.cost());
+                changed |= set(member, covered(cost));
+            }
+            changed
+        });
+        if backing_changed || !lanes.is_empty() || !replay_ids.is_empty() {
+            self.usage.backing_changes.insert(sender);
         }
         for lane_id in lanes {
             self.refresh_lane_indexes(lane_id);
@@ -2640,8 +2684,9 @@ where
         let mut snapshot =
             Vec::with_capacity(capacity(lanes.size_hint()) + capacity(nonce_free.size_hint()));
         snapshot.extend(lanes.filter_map(|(id, lane)| {
-            let mut pending =
-                lane.consecutive_pending_transactions().take_while(|tx| Self::offers(tx));
+            let mut pending = lane
+                .consecutive_pending_transactions()
+                .take_while(|tx| tx.transaction.coinbase_tip_payable());
             let head = Arc::clone(pending.next()?);
             let mut tail = Vec::with_capacity(lane.consecutive_pending_len() - 1);
             tail.extend(pending.cloned());
@@ -2653,12 +2698,14 @@ where
             .filter(|(_, lane)| !lane.tail.is_empty())
             .map(|(index, lane)| (lane.id, index))
             .collect();
-        snapshot.extend(nonce_free.filter(|transaction| Self::offers(transaction)).map(
-            |transaction| {
-                let id = (transaction.sender(), TxBaseConstants::NONCE_KEY_MAX);
-                LaneIterator::new(id, Arc::clone(transaction), Vec::new())
-            },
-        ));
+        snapshot.extend(
+            nonce_free.filter(|transaction| transaction.transaction.coinbase_tip_payable()).map(
+                |transaction| {
+                    let id = (transaction.sender(), TxBaseConstants::NONCE_KEY_MAX);
+                    LaneIterator::new(id, Arc::clone(transaction), Vec::new())
+                },
+            ),
+        );
         let candidates = BinaryHeap::from(
             snapshot
                 .iter()
@@ -2669,13 +2716,6 @@ where
                 .collect::<Vec<_>>(),
         );
         Self { lanes: snapshot, candidates, lane_indexes, protocol_nonce_lanes, ordering, base_fee }
-    }
-
-    /// Whether the builder can include `transaction`: a coinbase tip its
-    /// sender's balance does not back would be skipped on every build.
-    fn offers(transaction: &ValidPoolTransaction<T>) -> bool {
-        transaction.transaction.coinbase_tip_backed()
-            || transaction.transaction.coinbase_tip().is_none()
     }
 
     fn push_lane_head(&mut self, index: usize) {
@@ -4459,30 +4499,32 @@ mod tests {
     }
 
     #[test]
-    fn an_unbacked_coinbase_tip_is_evicted_before_any_paying_candidate() {
+    fn an_unpayable_coinbase_tip_is_evicted_before_any_paying_candidate() {
         let mut pool = capped_pool(1);
         pool.set_base_fee(10);
-        // Its priority fee of 2_000 does not count next to a tip no balance backs.
-        let unbacked = valid_pool_transaction(signed_coinbase_tip_tx(
-            &signer(),
+        let tipper = signer();
+        // Its priority fee of 2_000 does not count next to a tip no balance can pay.
+        let unpayable = valid_pool_transaction(signed_coinbase_tip_tx(
+            &tipper,
             U256::from(1),
             0,
             5_000_000,
             2_000,
             3_000,
         ));
-        let unbacked_hash = *unbacked.hash();
+        let unpayable_hash = *unpayable.hash();
         let paying = valid_pool_transaction(signed_nonce_free_tx(&signer(), 1, 1, 1_000));
         let paying_hash = *paying.hash();
-        pool.insert_validated(unbacked, 0).unwrap();
+        pool.insert_validated(unpayable, 0).unwrap();
         pool.insert_validated(paying, 0).unwrap();
+        pool.apply_balance_updates([(tipper.address(), U256::ZERO)]);
 
-        assert_eq!(evicted_hashes(&mut pool), vec![unbacked_hash]);
+        assert_eq!(evicted_hashes(&mut pool), vec![unpayable_hash]);
         assert!(pool.contains(&paying_hash));
     }
 
     #[test]
-    fn an_unbacked_coinbase_tip_is_offered_only_once_its_balance_backs_it() {
+    fn a_coinbase_tip_is_offered_while_its_balance_can_pay_it() {
         let mut pool = capped_pool(10);
         let tipper = signer();
         let channel = U256::from(1);
@@ -4500,27 +4542,41 @@ mod tests {
             2_000,
             3_000,
         );
+        let costs = lane.each_ref().map(|transaction| *transaction.cost());
+        let lane_cost = costs.iter().sum::<U256>();
         let other = signed_nonce_free_tx(&signer(), 1, 1, 1_000);
-        let mut cost = U256::ZERO;
-        let mut hashes = Vec::new();
-        for transaction in lane.into_iter().chain([nonce_free, other]) {
-            if transaction.sender() == tipper.address() {
-                cost += *transaction.cost();
-            }
-            hashes.push(*transaction.hash());
-            pool.insert_validated(valid_pool_transaction(transaction), 0).unwrap();
-        }
+        let hashes: Vec<_> = lane
+            .into_iter()
+            .chain([nonce_free, other])
+            .map(|transaction| {
+                let hash = *transaction.hash();
+                pool.insert_validated(valid_pool_transaction(transaction), 0).unwrap();
+                hash
+            })
+            .collect();
         let offered = |pool: &TwoDNoncePool<BasePooledTransaction>| {
             pool.best_transactions(BaseOrdering::coinbase_tip(), 0, false)
                 .map(|transaction| *transaction.hash())
                 .collect::<HashSet<_>>()
         };
 
-        // Neither tip nor the member behind the lane's is offered, only the
-        // lane's head and the other sender's transaction.
+        // A balance validated before the balances were forgotten is unknown,
+        // and rules nothing out: the builder checks the tips against state.
+        let validated_at = pool.balance_epoch();
+        pool.forget_balances();
+        pool.record_validated_balance(tipper.address(), U256::ZERO, validated_at);
+        assert!(!pool.usage.tip_backed(&tipper.address()));
+        assert_eq!(offered(&pool), HashSet::from_iter(hashes.iter().copied()));
+
+        // Covering only the lane's head, the balance pays neither tip, and the
+        // member behind the lane's tip cannot execute before it.
+        pool.apply_balance_updates([(tipper.address(), costs[0])]);
         assert_eq!(offered(&pool), HashSet::from_iter([hashes[0], hashes[4]]));
 
-        pool.apply_balance_updates([(tipper.address(), cost)]);
+        // Short of backing every tip, a balance that pays each of them once
+        // the transactions in front of it are included offers them all.
+        pool.apply_balance_updates([(tipper.address(), lane_cost)]);
+        assert!(!pool.usage.tip_backed(&tipper.address()));
         assert_eq!(offered(&pool), HashSet::from_iter(hashes));
     }
 

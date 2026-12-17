@@ -42,34 +42,52 @@ pub fn unix_time_millis() -> u128 {
 }
 
 /// Whether a pooled transaction's declared coinbase tip is backed by its
-/// sender's balance, and so may rank it.
+/// sender's balance, and so may rank it, and whether that balance can pay it
+/// at all, and so the transaction may be offered to the builder.
 ///
-/// Starts backed: the protocol pool backs tips through `cost()`, so only the
-/// Base transaction sidecar ever clears it. Cloning copies the current value.
+/// Starts backed and payable: the protocol pool backs tips through `cost()`,
+/// so only the Base transaction sidecar ever clears them. Cloning copies the
+/// current values.
 #[derive(Debug)]
-pub struct CoinbaseTipBacking(AtomicBool);
+pub struct CoinbaseTipBacking {
+    backed: AtomicBool,
+    payable: AtomicBool,
+}
 
 impl CoinbaseTipBacking {
     /// Returns whether the tip is backed.
     pub fn is_backed(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+        self.backed.load(Ordering::Relaxed)
     }
 
     /// Records whether the tip is backed.
     pub fn set(&self, backed: bool) {
-        self.0.store(backed, Ordering::Relaxed);
+        self.backed.store(backed, Ordering::Relaxed);
+    }
+
+    /// Returns whether the tip is payable.
+    pub fn is_payable(&self) -> bool {
+        self.payable.load(Ordering::Relaxed)
+    }
+
+    /// Records whether the tip is payable.
+    pub fn set_payable(&self, payable: bool) {
+        self.payable.store(payable, Ordering::Relaxed);
     }
 }
 
 impl Default for CoinbaseTipBacking {
     fn default() -> Self {
-        Self(AtomicBool::new(true))
+        Self { backed: AtomicBool::new(true), payable: AtomicBool::new(true) }
     }
 }
 
 impl Clone for CoinbaseTipBacking {
     fn clone(&self) -> Self {
-        Self(AtomicBool::new(self.is_backed()))
+        Self {
+            backed: AtomicBool::new(self.is_backed()),
+            payable: AtomicBool::new(self.is_payable()),
+        }
     }
 }
 
@@ -601,6 +619,20 @@ pub trait BasePooledTx: PoolTransaction + DataAvailabilitySized {
     /// Defaults to a no-op.
     fn set_coinbase_tip_backed(&self, _backed: bool) {}
 
+    /// Returns whether the sender's balance can pay [`Self::coinbase_tip`]
+    /// once the transactions it must follow are included, so the builder may
+    /// include it. Defaults to `true`.
+    ///
+    /// The Base transaction sidecar never queues a transaction on its sender's
+    /// balance, so it records here which tips it must not offer.
+    fn coinbase_tip_payable(&self) -> bool {
+        true
+    }
+
+    /// Records whether the sender's balance can pay [`Self::coinbase_tip`].
+    /// Defaults to a no-op.
+    fn set_coinbase_tip_payable(&self, _payable: bool) {}
+
     /// Returns the Base transaction `nonce_key` when this transaction belongs to a
     /// finite non-zero nonce channel handled by the 2D nonce pool.
     fn base_tx_nonce_channel_key(&self) -> Option<U256> {
@@ -750,6 +782,14 @@ where
 
     fn set_coinbase_tip_backed(&self, backed: bool) {
         self.coinbase_tip_backing.set(backed);
+    }
+
+    fn coinbase_tip_payable(&self) -> bool {
+        self.coinbase_tip_backing.is_payable()
+    }
+
+    fn set_coinbase_tip_payable(&self, payable: bool) {
+        self.coinbase_tip_backing.set_payable(payable);
     }
 
     fn metering(&self) -> Option<&MeterBundleResponse> {

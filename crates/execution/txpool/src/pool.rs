@@ -1805,7 +1805,8 @@ where
                 Instant::now(),
             )
         };
-        // A member admitted after the snapshot waits for the next build, as in every store.
+        // A member admitted after the snapshot waits for the next build, as in every store,
+        // and a tip its sender cannot pay stops the run, as in the sidecar's snapshot.
         let (protocol_pool, sidecar_store) = (self.protocol_pool.clone(), self.sidecar.clone());
         let read = move |lane_id: LaneId, nonce| {
             let (sender, nonce_key) = lane_id;
@@ -1814,7 +1815,10 @@ where
             } else {
                 sidecar_store.pool.read().lane_transaction(&lane_id, nonce)
             }
-            .filter(|transaction| transaction.timestamp <= snapshot_at)
+            .filter(|transaction| {
+                transaction.timestamp <= snapshot_at
+                    && transaction.transaction.coinbase_tip_payable()
+            })
         };
         // Reth hands back a boxed iterator of a private type, so it is boxed
         // once more as a `MergeSource`: one allocation per build.
@@ -1833,8 +1837,8 @@ where
     /// Wakes the dormant transactions a commit of build `build` that wrote
     /// `state` may satisfy, each followed by the rest of its lane's pending
     /// run and the standard transactions bridged behind it as the pool holds
-    /// them now. Only a commit that may wake something takes the validity
-    /// pool's write lock.
+    /// them now, up to the first coinbase tip its sender cannot pay. Only a
+    /// commit that may wake something takes the validity pool's write lock.
     fn wake_dormant(&self, build: u64, state: &EvmState) -> Vec<WokenLane<T>> {
         let affected = self.validity.pool.read().dormant_affected_by(state);
         if affected.is_empty() {
@@ -1851,8 +1855,9 @@ where
                 };
                 let validity_run = validity.pending_run_behind(&lane_id, &root)?;
                 let end = root.nonce().checked_add(1)?.checked_add(validity_run.len() as u64)?;
-                let standard_run =
-                    (end..).map_while(|nonce| self.standard_transaction(&sidecar, lane_id, nonce));
+                let standard_run = (end..)
+                    .map_while(|nonce| self.standard_transaction(&sidecar, lane_id, nonce))
+                    .take_while(|transaction| transaction.transaction.coinbase_tip_payable());
                 let run = validity_run.into_iter().chain(standard_run).collect();
                 Some((root, run))
             })
@@ -6436,7 +6441,13 @@ mod tests {
             pool.add_transaction(TransactionOrigin::External, transaction).await.unwrap();
         }
         assert!(is_pending(&pool, backed_hash));
-        assert_eq!(best_hashes(&pool), vec![honest_hash], "over-committed tips are not offered");
+        // The balance pays the lane's first tip, which ranks by its priority
+        // fee, but none behind it.
+        assert_eq!(
+            best_hashes(&pool),
+            vec![honest_hash, backed_hash],
+            "over-committed tips rank by priority fee"
+        );
     }
 
     #[tokio::test]
@@ -6456,7 +6467,7 @@ mod tests {
             pool.add_transaction(TransactionOrigin::External, transaction).await.unwrap();
         }
         assert!(is_pending(&pool, backed_hash));
-        assert_eq!(best_hashes(&pool), vec![honest_hash], "over-committed tips are not offered");
+        assert_eq!(best_hashes(&pool)[0], honest_hash, "over-committed tips rank by priority fee");
     }
 
     #[tokio::test]
@@ -8952,6 +8963,25 @@ mod tests {
         assert_eq!(best_hashes(&pool), vec![standard1, standard2]);
     }
 
+    /// A sidecar member whose coinbase tip its sender cannot pay stops the
+    /// standard run bridged behind a validity run, as it stops its lane in the
+    /// sidecar's own snapshot.
+    #[tokio::test]
+    async fn an_unpayable_sidecar_tip_stops_the_bridged_run() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        // Admitted before the validity transaction, they queue behind a gap in the sidecar.
+        let member1 =
+            add(&pool, self_paid_eoa_base_tx(&signer, TIPPING_NONCE_KEY, 1, 0, 1_000)).await;
+        add(&pool, tipping_channel_base_tx(&signer, None, 2, U256::MAX)).await;
+        add(&pool, self_paid_eoa_base_tx(&signer, TIPPING_NONCE_KEY, 3, 0, 1_000)).await;
+        let validity0 =
+            add(&pool, validity_base_tx(&signer, TIPPING_NONCE_KEY, 0, TIPPING_MAX_FEE_PER_GAS))
+                .await;
+
+        assert_eq!(best_hashes(&pool), vec![validity0, member1]);
+    }
+
     #[tokio::test]
     async fn channel_validity_successor_waits_for_the_sidecar_head() {
         let (pool, client) = build_integration_pool();
@@ -9487,6 +9517,37 @@ mod tests {
             assert!(commit_all(&mut best).is_empty());
             best.wake_by_state(&slot_written(SLOT));
             assert_eq!(commit_all(&mut best), vec![root, tail, bridged]);
+        }
+
+        /// A woken root's bridged standard run stops at a sidecar member whose
+        /// coinbase tip its sender cannot pay.
+        #[tokio::test]
+        async fn a_woken_lane_stops_at_an_unpayable_sidecar_tip() {
+            let (pool, client) = build_integration_pool();
+            let signer = funded_signer(&client);
+            let root = add(
+                &pool,
+                gated(
+                    self_paid_eoa_base_tx(&signer, TIPPING_NONCE_KEY, 0, 0, 1_000),
+                    slot_is_one(),
+                ),
+            )
+            .await;
+            let tail = add(
+                &pool,
+                validity_base_tx(&signer, TIPPING_NONCE_KEY, 1, TIPPING_MAX_FEE_PER_GAS),
+            )
+            .await;
+            let payable =
+                add(&pool, tipping_channel_base_tx(&signer, None, 2, U256::from(1))).await;
+            add(&pool, tipping_channel_base_tx(&signer, None, 3, U256::MAX)).await;
+            seal(&pool, 1, &[(root, slot_is_one())]);
+            let build = begin(&pool, 2);
+            let mut best = snapshot(&pool, &build);
+
+            assert!(commit_all(&mut best).is_empty());
+            best.wake_by_state(&slot_written(SLOT));
+            assert_eq!(commit_all(&mut best), vec![root, tail, payable]);
         }
 
         /// Admissions validated before a block can leave a validity transaction pending below
@@ -10344,7 +10405,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn validity_admission_byte_cap_evicts_unbacked_tips_before_the_restored_survivor() {
+    async fn validity_admission_byte_cap_keeps_max_displaced_tip_when_restored_backing_lowers_bid()
+    {
         let (pool, client) = build_integration_pool();
         let overcommitted = signer();
         let low_coinbase_tip = U256::from(50) * U256::from(TIPPING_GAS_LIMIT);
@@ -10353,8 +10415,8 @@ mod tests {
         let balance = U256::from(2) * tipping_fees() + low_coinbase_tip / U256::from(2);
         client.add_account(overcommitted.address(), ExtendedAccount::new(0, balance));
 
-        // While unbacked, both bid nothing despite `max_priority_fee_per_gas = 100`; once one is
-        // evicted, the survivor's coinbase tip becomes backed and bids `50` wei/gas.
+        // While unbacked, both bid `max_priority_fee_per_gas = 100`; once one is evicted, the survivor's
+        // coinbase tip becomes backed and lowers its bid to `50` wei/gas.
         let first = tipping_base_tx_with_fees(
             &overcommitted,
             None,
@@ -10417,23 +10479,23 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             pool_full_reason(&err),
-            ValidityPoolFullReason::PriorityFeeTooLow { min_priority_fee_per_gas: 51 }
+            ValidityPoolFullReason::PriorityFeeTooLow { min_priority_fee_per_gas: 101 }
         );
 
-        // 50 wei/gas ties the re-ranked survivor and loses as the newer arrival.
-        let at_50 = signed_1559_with_fees(&challenger, 0, 50_000, 50)
+        // 51 wei/gas (and even 100 wei/gas) loses on the first eviction before backing is restored.
+        let at_100 = signed_1559_with_fees(&challenger, 0, 50_000, 100)
             .with_validity_predicates(large_predicates.clone());
         assert!(
-            pool.add_transaction(TransactionOrigin::Private, at_50.with_pool_full_diagnosis())
+            pool.add_transaction(TransactionOrigin::Private, at_100.with_pool_full_diagnosis())
                 .await
                 .is_err()
         );
 
-        // 51 wei/gas beats the unbacked entry, which bids nothing, and the re-ranked survivor.
-        let at_51 = signed_1559_with_fees(&challenger, 0, 50_000, 51)
+        // 101 wei/gas beats the first 100-wei entry and the re-ranked 50-wei survivor.
+        let at_101 = signed_1559_with_fees(&challenger, 0, 50_000, 101)
             .with_validity_predicates(large_predicates);
-        let admitted_hash = *at_51.hash();
-        pool.add_transaction(TransactionOrigin::Private, at_51.with_pool_full_diagnosis())
+        let admitted_hash = *at_101.hash();
+        pool.add_transaction(TransactionOrigin::Private, at_101.with_pool_full_diagnosis())
             .await
             .unwrap();
         assert_store(&pool, admitted_hash, PoolStore::Validity);
