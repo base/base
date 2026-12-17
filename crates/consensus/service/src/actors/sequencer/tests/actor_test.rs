@@ -719,6 +719,45 @@ async fn test_conductor_managed_sequencer_rejects_start_on_mismatched_head() {
     actor_task.await.unwrap().unwrap();
 }
 
+#[rstest]
+#[case::retry(false)]
+#[case::cancel_during_wait(true)]
+#[tokio::test(start_paused = true)]
+async fn temporary_startup_reset_waits_one_block_before_retrying(#[case] cancel: bool) {
+    let mut actor = test_actor();
+    actor.rollup_config = Arc::new(RollupConfig { block_time: 2, ..Default::default() });
+    let token = actor.cancellation_token.clone();
+    let mut client = MockSequencerEngineClient::new();
+    client
+        .expect_reset_engine_forkchoice()
+        .with(mockall::predicate::eq(ResetReason::SequencerStartup))
+        .once()
+        .return_once(|_| Err(EngineClientError::TemporaryResetForkchoiceError("503".into())));
+    if !cancel {
+        client
+            .expect_reset_engine_forkchoice()
+            .with(mockall::predicate::eq(ResetReason::SequencerStartup))
+            .once()
+            .return_once(|_| Err(EngineClientError::ResetForkchoiceError("unsafe reset".into())));
+    }
+    actor.engine_client = Arc::new(client);
+    let start = tokio::time::Instant::now();
+    let task = tokio::spawn(actor.start(()));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!task.is_finished());
+    if cancel {
+        token.cancel();
+        task.await.unwrap().unwrap();
+        assert_eq!(start.elapsed(), Duration::from_secs(1));
+    } else {
+        assert!(matches!(
+            task.await.unwrap(),
+            Err(SequencerActorError::EngineError(EngineClientError::ResetForkchoiceError(_)))
+        ));
+        assert_eq!(start.elapsed(), Duration::from_secs(2));
+    }
+}
+
 /// Without a conductor, a sequencer started without `--sequencer.stopped` builds right away.
 #[tokio::test(start_paused = true)]
 async fn test_sequencer_without_conductor_boots_active() {
@@ -1316,8 +1355,13 @@ async fn shadow_funding_is_included_in_payload_attributes() {
     assert_eq!(deposit.mint, amount.to::<u128>());
 }
 
+#[rstest]
+#[case::reset(Ok(()))]
+#[case::transient_failure(Err(EngineClientError::TemporaryResetForkchoiceError("503".into())))]
 #[tokio::test]
-async fn test_orphaned_l1_origin_resets_once_without_starting_block_build() {
+async fn test_orphaned_l1_origin_resets_once_without_starting_block_build(
+    #[case] reset: Result<(), EngineClientError>,
+) {
     let unsafe_head = L2BlockInfo::default();
     let mut client = MockSequencerEngineClient::new();
     client.expect_get_unsafe_head().times(1).return_once(move || Ok(unsafe_head));
@@ -1325,7 +1369,7 @@ async fn test_orphaned_l1_origin_resets_once_without_starting_block_build() {
         .expect_reset_engine_forkchoice()
         .with(mockall::predicate::eq(ResetReason::L1OriginOrphaned))
         .times(1)
-        .return_once(|_| Ok(()));
+        .return_once(move |_| reset);
     client.expect_start_build_block().times(0);
 
     let mut origin_selector = MockOriginSelector::new();
@@ -1341,6 +1385,58 @@ async fn test_orphaned_l1_origin_resets_once_without_starting_block_build() {
     actor.builder.engine_client = Arc::new(client);
 
     assert!(matches!(actor.builder.build(None).await.unwrap(), crate::BuildOutcome::Deferred));
+}
+
+/// The selector keeps an orphaned origin as `current`, so a transiently failed orphan reset
+/// must be retried before the next build instead of building on that origin. Once the head's
+/// origin changes, such as after an admin takeover, the stale reset is dropped instead.
+#[rstest]
+#[case::same_head(false)]
+#[case::head_changed(true)]
+#[tokio::test]
+async fn deferred_orphan_reset_is_retried_before_building(#[case] head_changed: bool) {
+    let first = L2BlockInfo::default();
+    let mut second = first;
+    if head_changed {
+        second.l1_origin.hash = B256::with_last_byte(9);
+    }
+    let mut heads = [first, second].into_iter();
+    let mut client = MockSequencerEngineClient::new();
+    client.expect_get_unsafe_head().times(2).returning(move || Ok(heads.next().unwrap()));
+    let mut responses =
+        [Err(EngineClientError::TemporaryResetForkchoiceError("503".into())), Ok(())].into_iter();
+    client
+        .expect_reset_engine_forkchoice()
+        .with(mockall::predicate::eq(ResetReason::L1OriginOrphaned))
+        .times(if head_changed { 1 } else { 2 })
+        .returning(move |_| responses.next().unwrap());
+    client.expect_start_build_block().times(0);
+
+    let mut origin_selector = MockOriginSelector::new();
+    origin_selector.expect_next_l1_origin().times(1).return_once(|_| {
+        Err(L1OriginSelectorError::NextL1OriginOrphaned {
+            current: B256::with_last_byte(1),
+            next: B256::with_last_byte(2),
+        })
+    });
+    if head_changed {
+        origin_selector
+            .expect_next_l1_origin()
+            .times(1)
+            .return_once(|_| Err(L1OriginSelectorError::NotEnoughData(BlockInfo::default())));
+    }
+
+    let mut actor = test_actor();
+    actor.builder.origin_selector = origin_selector;
+    actor.builder.engine_client = Arc::new(client);
+
+    assert!(matches!(actor.builder.build(None).await.unwrap(), crate::BuildOutcome::Deferred));
+    let outcome = actor.builder.build(None).await.unwrap();
+    if head_changed {
+        assert!(matches!(outcome, crate::BuildOutcome::AwaitingL1Origin), "{outcome:?}");
+    } else {
+        assert!(matches!(outcome, crate::BuildOutcome::Deferred), "{outcome:?}");
+    }
 }
 
 #[tokio::test]

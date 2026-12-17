@@ -89,7 +89,7 @@ An engine reset blocks stepping until the pipeline accepts the reset head. If EL
 
 The first step that needs an engine reset requests it immediately. If replay requests another reset, the actor uses the same backoff even when the pipeline accepted the reset signal. Replaying earlier L1 origins can lead back to the same missing receipts. The actor clears this backoff when it produces attributes or yields to wait for more data.
 
-The actor checks for cancellation first, then handles inbound requests before a due retry so a newer reset can supersede it. If the engine advances the safe head during a temporary failure, the pipeline retries from that head at the original deadline. Engine reset requests from both steps and retries use the same backoff when the engine defers for EL sync. Other engine failures stop derivation.
+The actor checks for cancellation first, then handles inbound requests before a due retry so a newer reset can supersede it. If the engine advances the safe head during a temporary failure, the pipeline retries from that head at the original deadline. Engine reset requests from both steps and retries use the same backoff when the engine defers for EL sync or reports a transient forkchoice read failure (kept retryable by the engine for up to 5 minutes). Other engine failures stop derivation.
 
 An engine reset immediately truncates orphaned `SafeDB` entries through `safe_head_reset` before signaling the pipeline. The `derivation_pending_reset_attempts` gauge counts scheduled retries and returns to zero on success. If the engine confirms in-flight work after the pipeline reaches EOF, derivation resumes from the confirmed head.
 

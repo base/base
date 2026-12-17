@@ -236,6 +236,7 @@ where
     /// If EL sync or canonical catch-up is still in progress, the engine will defer the reset and
     /// return [`EngineClientError::ELSyncing`]. In that case we wait one block time and retry. This
     /// avoids aborting reth's in-progress EL sync and activating before canonical catch-up.
+    /// Regular sequencers use the same wait for transient forkchoice read failures.
     ///
     /// Admin API queries are serviced throughout — both during reset attempts and during the
     /// backoff sleep — so that control can reach the sequencer while EL sync is in progress.
@@ -278,6 +279,11 @@ where
                 Ok(()) => return Ok(()),
                 Err(EngineClientError::ELSyncing) => {
                     info!(target: "sequencer", "EL sync or canonical catch-up in progress; deferring initial engine reset");
+                }
+                Err(EngineClientError::TemporaryResetForkchoiceError(error))
+                    if self.mode == NodeOperatingMode::Sequencer =>
+                {
+                    warn!(target: "sequencer", %error, "Retrying initial engine reset after transient failure");
                 }
                 Err(err) => {
                     error!(target: "sequencer", error = ?err, "Failed to send reset request to engine");
@@ -1015,6 +1021,7 @@ mod tests {
                 origin_selector: MockOriginSelector::new(),
                 recovery_mode: recovery_mode.clone(),
                 rollup_config: Arc::clone(&config),
+                pending_l1_origin_reset: None,
             },
             cancellation_token: cancellation.clone(),
             conductor: None::<MockConductor>,
@@ -1169,6 +1176,7 @@ mod tests {
                 origin_selector,
                 recovery_mode: recovery_mode.clone(),
                 rollup_config: Arc::clone(&config),
+                pending_l1_origin_reset: None,
             },
             cancellation_token: cancellation.clone(),
             conductor: Some(conductor),

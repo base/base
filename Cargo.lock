@@ -4111,6 +4111,7 @@ dependencies = [
  "lru 0.18.5",
  "metrics",
  "reqwest 0.13.4",
+ "rstest",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

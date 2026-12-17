@@ -183,7 +183,10 @@ where
     async fn request_engine_reset(&mut self, reason: ResetReason) -> Result<(), DerivationError> {
         match self.engine_client.reset_engine_forkchoice(reason).await {
             Ok(()) => Ok(()),
-            Err(error @ EngineClientError::ELSyncing) => {
+            Err(
+                error @ (EngineClientError::ELSyncing
+                | EngineClientError::TemporaryResetForkchoiceError(_)),
+            ) => {
                 self.reset_recovery.schedule(DerivationResetRetry::Engine(reason), error);
                 Ok(())
             }
@@ -873,13 +876,14 @@ mod tests {
         task.await.unwrap().unwrap();
     }
 
+    #[rstest]
+    #[case::el_syncing(|| EngineClientError::ELSyncing)]
+    #[case::transient_read(|| EngineClientError::TemporaryResetForkchoiceError("503".into()))]
     #[tokio::test(start_paused = true)]
-    async fn reset_error_waits_for_fresh_engine_head() {
+    async fn reset_error_waits_for_fresh_engine_head(#[case] retryable: fn() -> EngineClientError) {
         let mut engine = MockDerivationEngineClient::new();
         let (requested, mut requests) = mpsc::unbounded_channel();
-        let mut responses =
-            [Err(EngineClientError::ELSyncing), Err(EngineClientError::ELSyncing), Ok(())]
-                .into_iter();
+        let mut responses = [Err(retryable()), Err(retryable()), Ok(())].into_iter();
         engine
             .expect_reset_engine_forkchoice()
             .with(eq(ResetReason::DerivationPipeline))
