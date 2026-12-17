@@ -38,14 +38,6 @@ pub struct LocalNode {
     _node_exit_future: NodeExitFuture,
     _node: Box<dyn Any + Sync + Send>,
     _runtime: Runtime,
-    _db_path: PathBuf,
-}
-
-impl Drop for LocalNode {
-    fn drop(&mut self) {
-        // Clean up the temporary database directory
-        let _ = std::fs::remove_dir_all(&self._db_path);
-    }
 }
 
 impl fmt::Debug for LocalNode {
@@ -60,12 +52,13 @@ impl fmt::Debug for LocalNode {
 
 impl LocalNode {
     /// Launch a new local node with the provided extensions and chain spec, and
-    /// `rpc_gas_cap` as its `--rpc.gascap` and `engine_api_store` as its
-    /// `--debug.engine-api-store` when set.
+    /// `rpc_gas_cap` as its `--rpc.gascap`, `eth_proof_window` as its `--rpc.eth-proof-window`
+    /// and `engine_api_store` as its `--debug.engine-api-store` when set.
     pub async fn new(
         extensions: Vec<Box<dyn BaseNodeExtension>>,
         chain_spec: Arc<BaseChainSpec>,
         rpc_gas_cap: Option<u64>,
+        eth_proof_window: Option<u64>,
         engine_api_store: Option<PathBuf>,
     ) -> Result<Self> {
         let exec = Runtime::test();
@@ -85,8 +78,15 @@ impl LocalNode {
         let mut rpc_args =
             RpcServerArgs::default().with_unused_ports().with_http().with_auth_ipc().with_ws();
         rpc_args.auth_ipc_path = unique_ipc_path;
+        // HTTP and WS share a port, so both serve the same modules; `debug` adds the
+        // `debug_executePayload` extension.
+        rpc_args.http_api = Some("eth,net,web3,debug".parse()?);
+        rpc_args.ws_api = rpc_args.http_api.clone();
         if let Some(rpc_gas_cap) = rpc_gas_cap {
             rpc_args.rpc_gas_cap = rpc_gas_cap;
+        }
+        if let Some(eth_proof_window) = eth_proof_window {
+            rpc_args.rpc_eth_proof_window = eth_proof_window;
         }
 
         let base_node = BaseNode::new(RollupArgs::default());
@@ -145,7 +145,6 @@ impl LocalNode {
             _node_exit_future: node_exit_future,
             _node: Box::new(node_handle),
             _runtime: exec,
-            _db_path: db_path,
         })
     }
 

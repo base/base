@@ -207,18 +207,16 @@ mod tests {
     use alloy_primitives::Address;
     use base_proof_contracts::l1_origin_too_old_selector;
     use base_proof_submission::KnownRevert;
-    use base_tx_manager::TxManagerError;
+    use base_tx_manager::{TxManagerError, test_utils::MockTxManager};
 
     use super::*;
-    use crate::test_utils::{
-        GatedTxManager, MockTxManager, poll_until_parked, receipt_with_status,
-    };
+    use crate::test_utils::{GatedTxManager, poll_until_parked};
 
     #[tokio::test]
     async fn submit_dispute_success_returns_tx_hash() {
         for intent in [DisputeIntent::Nullify, DisputeIntent::Challenge] {
             let tx_hash = B256::repeat_byte(0xAA);
-            let mock = MockTxManager::new(Ok(receipt_with_status(true, tx_hash)));
+            let mock = MockTxManager::new(Ok(MockTxManager::receipt_with_status(true, tx_hash)));
             let submitter = ChallengeSubmitter::new(mock);
 
             let result = submitter
@@ -238,7 +236,7 @@ mod tests {
     #[tokio::test]
     async fn submit_dispute_reverted_returns_error() {
         let tx_hash = B256::repeat_byte(0xBB);
-        let mock = MockTxManager::new(Ok(receipt_with_status(false, tx_hash)));
+        let mock = MockTxManager::new(Ok(MockTxManager::receipt_with_status(false, tx_hash)));
         let submitter = ChallengeSubmitter::new(mock);
 
         let result = submitter

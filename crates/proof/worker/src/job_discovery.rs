@@ -16,7 +16,7 @@ use base_prover_service_protocol::{
 };
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore},
-    task::{JoinError, JoinHandle, JoinSet},
+    task::{JoinError, JoinSet},
     time::{Instant, sleep_until},
 };
 use tokio_util::sync::CancellationToken;
@@ -372,13 +372,6 @@ where
         );
     }
 
-    /// Spawns the discovery loop as a Tokio task.
-    pub fn spawn_until_cancelled(self, cancel: CancellationToken) -> JoinHandle<()> {
-        tokio::spawn(async move {
-            self.run_until_cancelled(cancel).await;
-        })
-    }
-
     /// Waits for generator capacity, then claims at most one proof job.
     ///
     /// This can wait while all generator permits are in use; use a cancellable
@@ -491,111 +484,14 @@ mod tests {
 
     use async_trait::async_trait;
     use base_prover_service_protocol::{
-        AbandonProofRequest, AbandonProofResponse, GetNextProofResponse, GetProofSessionRequest,
-        GetProofSessionResponse, HeartbeatRequest, HeartbeatResponse, ProofJob, ProofJobStatus,
-        ProofRequest, ProofRequestKind, RecordProofSessionRequest, RecordProofSessionResponse,
-        SnarkPlonkProofRequest, WorkerSubmitProofRequest, WorkerSubmitProofResponse,
+        ProofJob, ProofJobStatus, ProofRequest, ProofRequestKind, SnarkPlonkProofRequest,
         ZkProofRequest,
     };
     use chrono::Utc;
     use tokio::time::timeout;
 
     use super::*;
-
-    #[derive(Clone, Debug)]
-    struct MockWorkerClient {
-        state: Arc<Mutex<MockWorkerState>>,
-    }
-
-    #[derive(Debug, Default)]
-    struct MockWorkerState {
-        get_next_requests: Vec<GetNextProofRequest>,
-        next_job: Option<ProofJob>,
-        failed_claims: Vec<ProofType>,
-    }
-
-    impl MockWorkerClient {
-        fn new(next_job: Option<ProofJob>) -> Self {
-            Self::with_failed_claims(next_job, Vec::new())
-        }
-
-        fn with_failed_claims(next_job: Option<ProofJob>, failed_claims: Vec<ProofType>) -> Self {
-            Self {
-                state: Arc::new(Mutex::new(MockWorkerState {
-                    get_next_requests: Vec::new(),
-                    next_job,
-                    failed_claims,
-                })),
-            }
-        }
-
-        fn get_next_requests(&self) -> Vec<GetNextProofRequest> {
-            self.state
-                .lock()
-                .expect("mock worker state lock should not be poisoned")
-                .get_next_requests
-                .clone()
-        }
-    }
-
-    #[async_trait]
-    impl ProverWorkerProvider for MockWorkerClient {
-        async fn get_next_proof(
-            &self,
-            request: GetNextProofRequest,
-        ) -> Result<GetNextProofResponse, ProverServiceClientError> {
-            let proof_type = request.proof_type;
-            let mut state =
-                self.state.lock().expect("mock worker state lock should not be poisoned");
-            state.get_next_requests.push(request);
-
-            if state.failed_claims.contains(&proof_type) {
-                return Err(ProverServiceClientError::Timeout(format!(
-                    "simulated {proof_type:?} claim failure"
-                )));
-            }
-
-            let job = state.next_job.as_ref().is_some_and(|job| job_proof_type(job) == proof_type);
-            let job = if job { state.next_job.take() } else { None };
-
-            Ok(GetNextProofResponse { job })
-        }
-
-        async fn heartbeat(
-            &self,
-            _request: HeartbeatRequest,
-        ) -> Result<HeartbeatResponse, ProverServiceClientError> {
-            panic!("heartbeat is not used by job discovery tests")
-        }
-
-        async fn abandon_proof(
-            &self,
-            _request: AbandonProofRequest,
-        ) -> Result<AbandonProofResponse, ProverServiceClientError> {
-            panic!("abandon_proof is not used by job discovery tests")
-        }
-
-        async fn submit_proof(
-            &self,
-            _request: WorkerSubmitProofRequest,
-        ) -> Result<WorkerSubmitProofResponse, ProverServiceClientError> {
-            panic!("submit_proof is not used by job discovery tests")
-        }
-
-        async fn get_proof_session(
-            &self,
-            _request: GetProofSessionRequest,
-        ) -> Result<GetProofSessionResponse, ProverServiceClientError> {
-            panic!("get_proof_session is not used by job discovery tests")
-        }
-
-        async fn record_proof_session(
-            &self,
-            _request: RecordProofSessionRequest,
-        ) -> Result<RecordProofSessionResponse, ProverServiceClientError> {
-            panic!("record_proof_session is not used by job discovery tests")
-        }
-    }
+    use crate::test_utils::MockDiscoveryClient;
 
     #[derive(Debug, Default)]
     struct MockGenerator {
@@ -663,14 +559,6 @@ mod tests {
         }
     }
 
-    fn job_proof_type(job: &ProofJob) -> ProofType {
-        match job.request.request {
-            ProofRequestKind::Compressed(_) => ProofType::Compressed,
-            ProofRequestKind::SnarkPlonk(_) => ProofType::SnarkPlonk,
-            ProofRequestKind::Tee(_) => ProofType::Tee,
-        }
-    }
-
     #[test]
     fn config_builds_zk_claim_requests() {
         let config = JobDiscoveryConfig::zk(
@@ -717,7 +605,7 @@ mod tests {
 
     #[tokio::test]
     async fn claim_once_returns_empty_when_no_job_is_available() {
-        let client = MockWorkerClient::new(None);
+        let client = MockDiscoveryClient::new(None, vec![]);
         let generator = Arc::new(MockGenerator { can_claim: true, ..Default::default() });
         let discovery = JobDiscovery::new(
             client.clone(),
@@ -736,7 +624,7 @@ mod tests {
 
     #[tokio::test]
     async fn claim_once_skips_claim_when_generator_is_not_ready() {
-        let client = MockWorkerClient::new(Some(compressed_job()));
+        let client = MockDiscoveryClient::new(Some(compressed_job()), vec![]);
         let discovery = JobDiscovery::new(
             client.clone(),
             Arc::new(MockGenerator::default()),
@@ -751,7 +639,7 @@ mod tests {
 
     #[tokio::test]
     async fn claim_once_returns_empty_when_generator_permits_are_closed() {
-        let client = MockWorkerClient::new(Some(compressed_job()));
+        let client = MockDiscoveryClient::new(Some(compressed_job()), vec![]);
         let discovery = JobDiscovery::new(
             client.clone(),
             Arc::new(MockGenerator { can_claim: true, ..Default::default() }),
@@ -767,7 +655,7 @@ mod tests {
 
     #[tokio::test]
     async fn claim_once_spawns_generator_task_when_job_is_available() {
-        let client = MockWorkerClient::new(Some(compressed_job()));
+        let client = MockDiscoveryClient::new(Some(compressed_job()), vec![]);
         let generator = Arc::new(MockGenerator { can_claim: true, ..Default::default() });
         let generated = Arc::clone(&generator.generated);
         let discovery = JobDiscovery::new(
@@ -790,7 +678,7 @@ mod tests {
 
     #[tokio::test]
     async fn claim_once_rotates_zk_claim_order() {
-        let client = MockWorkerClient::new(Some(snark_job()));
+        let client = MockDiscoveryClient::new(Some(snark_job()), vec![]);
         let generator = Arc::new(MockGenerator { can_claim: true, ..Default::default() });
         let generated = Arc::clone(&generator.generated);
         let discovery = JobDiscovery::new(
@@ -817,8 +705,7 @@ mod tests {
 
     #[tokio::test]
     async fn claim_once_returns_error_after_claim_failure_without_trying_next_type() {
-        let client =
-            MockWorkerClient::with_failed_claims(Some(snark_job()), vec![ProofType::Compressed]);
+        let client = MockDiscoveryClient::new(Some(snark_job()), vec![ProofType::Compressed]);
         let generator = Arc::new(MockGenerator { can_claim: true, ..Default::default() });
         let generated = Arc::clone(&generator.generated);
         let discovery = JobDiscovery::new(

@@ -5,6 +5,8 @@
 
 #[cfg(not(any(target_os = "linux", feature = "local")))]
 use base_common_chains as _;
+// Depended on only to select the precompile backends this binary builds with.
+use base_common_evm as _;
 #[cfg(not(any(target_os = "linux", feature = "local")))]
 use base_proof_host as _;
 #[cfg(not(any(target_os = "linux", feature = "local")))]

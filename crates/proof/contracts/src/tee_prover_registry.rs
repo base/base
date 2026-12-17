@@ -68,6 +68,7 @@ sol! {
 }
 
 /// Reads registration state from the on-chain `TEEProverRegistry`.
+#[cfg_attr(feature = "test-utils", mockall::automock)]
 #[async_trait]
 pub trait TEEProverRegistryClient: Send + Sync {
     /// Returns the Registry address this client is bound to.

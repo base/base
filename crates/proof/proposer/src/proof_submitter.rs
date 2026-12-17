@@ -1,6 +1,6 @@
 //! Validates a completed proof against fresh canonical roots and submits it to L1.
 
-use std::{sync::Arc, time::Duration};
+use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 
 use alloy_primitives::{Address, B256, Bytes};
 use base_proof_contracts::{AggregateVerifierClient, DisputeGameFactoryClient, game_lookup_key};
@@ -52,7 +52,7 @@ pub struct ProofSubmitter {
     verifier_client: Arc<dyn AggregateVerifierClient>,
     intervals: Arc<IntervalResolver>,
     game_type: u32,
-    output_fetch_concurrency: usize,
+    output_fetch_concurrency: NonZeroUsize,
 }
 
 impl std::fmt::Debug for ProofSubmitter {
@@ -161,7 +161,7 @@ impl ProofSubmitter {
                     }
                 }
             })
-            .buffered(self.output_fetch_concurrency.max(1))
+            .buffered(self.output_fetch_concurrency.get())
             .collect::<Vec<_>>()
             .await
             .into_iter()
@@ -456,7 +456,7 @@ mod tests {
                 max_safe_block: None,
             }),
             Arc::new(factory),
-            Arc::new(verifier),
+            Arc::new(verifier.client()),
             test_fixed_interval_resolver(TEST_BLOCK_INTERVAL, TEST_BLOCK_INTERVAL),
             &DriverConfig { game_type: TEST_GAME_TYPE, ..Default::default() },
         )
@@ -535,11 +535,11 @@ mod tests {
                 max_safe_block: None,
             }),
             Arc::new(MockDisputeGameFactory::with_uuid_game_responses([game_address])),
-            Arc::new(MockAggregateVerifier::default()),
+            Arc::new(MockAggregateVerifier::default().client()),
             test_fixed_interval_resolver(TEST_BLOCK_INTERVAL, 25),
             &DriverConfig {
                 game_type: TEST_GAME_TYPE,
-                recovery_scan_concurrency: 2,
+                recovery_scan_concurrency: NonZeroUsize::new(2).unwrap(),
                 ..Default::default()
             },
         );
@@ -806,7 +806,7 @@ mod tests {
                 max_safe_block: None,
             }),
             Arc::clone(&factory) as Arc<dyn DisputeGameFactoryClient>,
-            Arc::new(MockAggregateVerifier::default()),
+            Arc::new(MockAggregateVerifier::default().client()),
             test_fixed_interval_resolver(TEST_BLOCK_INTERVAL, TEST_BLOCK_INTERVAL),
             &DriverConfig { game_type: TEST_GAME_TYPE, ..Default::default() },
         );
@@ -842,7 +842,7 @@ mod tests {
                 max_safe_block: None,
             }),
             Arc::clone(&factory) as Arc<dyn DisputeGameFactoryClient>,
-            Arc::new(MockAggregateVerifier::default()),
+            Arc::new(MockAggregateVerifier::default().client()),
             test_fixed_interval_resolver(TEST_BLOCK_INTERVAL, TEST_BLOCK_INTERVAL),
             &DriverConfig { game_type: TEST_GAME_TYPE, ..Default::default() },
         );
@@ -879,7 +879,7 @@ mod tests {
                             max_safe_block: None,
                         }),
                         Arc::new(MockDisputeGameFactory::with_uuid_game_responses([existing])),
-                        Arc::new(MockAggregateVerifier::default()),
+                        Arc::new(MockAggregateVerifier::default().client()),
                         test_fixed_interval_resolver(TEST_BLOCK_INTERVAL, TEST_BLOCK_INTERVAL),
                         &DriverConfig { game_type: TEST_GAME_TYPE, ..Default::default() },
                     );

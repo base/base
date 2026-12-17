@@ -15,9 +15,9 @@ use base_challenger::{
     DisputeProofManager, Driver, DriverComponents, GameScanner, OutputValidator,
     test_utils::{
         DEFAULT_L1_HEAD, DEFAULT_TEE_PROVER, GatedTxManager, MockAggregateVerifier,
-        MockDisputeGameFactory, MockGameState, MockL1, MockL2Provider, MockTxManager,
-        MockZkProofProvider, MockZkProofState, addr, build_test_header_and_account, factory_game,
-        mock_anchor_registry, poll_until_parked, receipt_with_status,
+        MockDisputeGameFactory, MockGameState, MockL1, MockL2Provider, MockZkProofProvider,
+        MockZkProofState, addr, build_test_header_and_account, factory_game, mock_anchor_registry,
+        poll_until_parked,
     },
 };
 use base_proof_contracts::{
@@ -33,7 +33,7 @@ use base_prover_service_protocol::{
     ZkBackend, ZkProofRequest, ZkVm,
 };
 use base_runtime::TokioRuntime;
-use base_tx_manager::TxManagerError;
+use base_tx_manager::{TxManagerError, test_utils::MockTxManager};
 use rstest::rstest;
 use tokio_util::sync::CancellationToken;
 
@@ -147,7 +147,7 @@ fn default_zk_prover() -> Arc<MockZkProofProvider> {
 }
 
 fn default_tx_manager() -> MockTxManager {
-    MockTxManager::new(Ok(receipt_with_status(true, B256::repeat_byte(0xAA))))
+    MockTxManager::new(Ok(MockTxManager::receipt_with_status(true, B256::repeat_byte(0xAA))))
 }
 
 fn default_l2() -> Arc<MockL2Provider> {
@@ -465,7 +465,7 @@ async fn test_step_failed_submission_reuses_completed_proof() {
     let zk = succeeded_zk_prover();
     let tx = MockTxManager::with_responses(vec![
         Err(TxManagerError::NonceTooLow),
-        Ok(receipt_with_status(true, DEFAULT_TX_HASH)),
+        Ok(MockTxManager::receipt_with_status(true, DEFAULT_TX_HASH)),
     ]);
     let mut driver = test_driver(
         Arc::<MockDisputeGameFactory>::clone(&factory),
@@ -711,7 +711,7 @@ async fn test_step_tee_contract_revert_falls_back_to_zk() {
             reason: Some("unexpected contract revert".to_string()),
             data: None,
         }),
-        Ok(receipt_with_status(true, DEFAULT_TX_HASH)),
+        Ok(MockTxManager::receipt_with_status(true, DEFAULT_TX_HASH)),
     ]);
 
     let mut driver = test_driver_with_l1_provider(
@@ -1030,8 +1030,8 @@ async fn test_step_dual_proof_invalid_with_tee_provider_nullifies_tee_first() {
     let proof_requester = succeeded_tee_prover(aggregate_proposal);
 
     let tx_manager = MockTxManager::with_responses(vec![
-        Ok(receipt_with_status(true, DEFAULT_TX_HASH)),
-        Ok(receipt_with_status(true, DEFAULT_TX_HASH)),
+        Ok(MockTxManager::receipt_with_status(true, DEFAULT_TX_HASH)),
+        Ok(MockTxManager::receipt_with_status(true, DEFAULT_TX_HASH)),
     ]);
 
     let mut driver = test_driver_with_l1_provider(

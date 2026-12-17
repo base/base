@@ -6,7 +6,6 @@ use async_trait::async_trait;
 use base_common_genesis::{BaseFeature, RollupConfig};
 use base_common_rpc_types_engine::BaseExecutionPayloadEnvelope;
 use base_protocol::{AttributesWithParent, L2BlockInfo};
-use derive_more::Constructor;
 use tokio::sync::mpsc;
 
 use super::SealTaskError;
@@ -29,7 +28,7 @@ use crate::{
 ///
 /// [`InsertTask`]: crate::InsertTask
 /// [`InsertTaskError`]: crate::InsertTaskError
-#[derive(Debug, Clone, Constructor)]
+#[derive(Debug, Clone)]
 pub struct SealTask<EngineClient_: EngineClient> {
     /// The engine API client.
     pub engine: Arc<EngineClient_>,
@@ -48,6 +47,18 @@ pub struct SealTask<EngineClient_: EngineClient> {
 }
 
 impl<EngineClient_: EngineClient> SealTask<EngineClient_> {
+    /// Creates a new [`SealTask`].
+    pub const fn new(
+        engine: Arc<EngineClient_>,
+        cfg: Arc<RollupConfig>,
+        payload_id: PayloadId,
+        attributes: AttributesWithParent,
+        payload_safety: InsertPayloadSafety,
+        result_tx: Option<mpsc::Sender<Result<BaseExecutionPayloadEnvelope, SealTaskError>>>,
+    ) -> Self {
+        Self { engine, cfg, payload_id, attributes, payload_safety, result_tx }
+    }
+
     /// Inserts a payload into the engine with Holocene fallback support.
     ///
     /// This function handles:

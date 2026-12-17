@@ -5,8 +5,7 @@
 
 use alloy_primitives::Address;
 use base_common_consensus::TxBaseConstants;
-use base_precompile_storage::{BasePrecompileError, StorageCtx};
-use revm::state::Bytecode;
+use base_precompile_storage::{BasePrecompileError, Bytecode, StorageCtx};
 
 /// Reason a delegation entry is rejected.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -63,7 +62,10 @@ impl DelegationEffect {
     /// code cannot be read.
     pub fn check(&self, sctx: StorageCtx<'_>) -> Result<(), DelegationError> {
         let can_replace = sctx.with_account_code(self.account, |code| {
-            Ok(Self::can_replace_code(code.original_bytes().as_ref()))
+            Ok(match code {
+                Bytecode::Eip7702(_) => true,
+                Bytecode::Legacy(raw) => Self::can_replace_code(raw),
+            })
         })?;
         if !can_replace {
             return Err(DelegationError::NonDelegatableCode { account: self.account });
@@ -112,7 +114,7 @@ mod tests {
 
     #[test]
     fn install_rejects_ordinary_code_without_mutating_it() {
-        let ordinary = Bytecode::new_raw(Bytes::from_static(&[0x60, 0x00]));
+        let ordinary = Bytecode::new_legacy(Bytes::from_static(&[0x60, 0x00]));
         let mut storage = HashMapStorageProvider::new(1);
         storage.set_code(ACCOUNT, ordinary.clone()).unwrap();
 
@@ -120,10 +122,7 @@ mod tests {
         let error = StorageCtx::enter(&mut storage, |sctx| effect.install(sctx)).unwrap_err();
 
         assert_eq!(error, DelegationError::NonDelegatableCode { account: ACCOUNT });
-        assert_eq!(
-            storage.get_account_info(ACCOUNT).and_then(|info| info.code.as_ref()),
-            Some(&ordinary)
-        );
+        assert_eq!(storage.get_code(ACCOUNT), Some(&ordinary));
     }
 
     #[test]
@@ -131,7 +130,11 @@ mod tests {
         // Empty-code accounts and accounts already carrying a delegation may be
         // (re-)delegated: the only code-shape guard rejects ordinary bytecode.
         let target = Address::repeat_byte(0x44);
-        for existing in [None, Some(Bytecode::new_eip7702(Address::repeat_byte(0x11)))] {
+        for existing in [
+            None,
+            Some(Bytecode::new_eip7702(Address::repeat_byte(0x11))),
+            Some(Bytecode::new_legacy(Bytes::from_static(&[0xef, 0x01, 0x00]))),
+        ] {
             let mut storage = HashMapStorageProvider::new(1);
             if let Some(code) = existing {
                 storage.set_code(ACCOUNT, code).unwrap();
@@ -142,13 +145,7 @@ mod tests {
             })
             .unwrap();
 
-            assert_eq!(
-                storage
-                    .get_account_info(ACCOUNT)
-                    .and_then(|info| info.code.as_ref())
-                    .and_then(Bytecode::eip7702_address),
-                Some(target)
-            );
+            assert_eq!(storage.get_code(ACCOUNT).and_then(Bytecode::eip7702_address), Some(target));
         }
     }
 
@@ -162,11 +159,6 @@ mod tests {
         })
         .unwrap();
 
-        assert!(
-            storage
-                .get_account_info(ACCOUNT)
-                .and_then(|info| info.code.as_ref())
-                .is_some_and(Bytecode::is_empty)
-        );
+        assert!(storage.get_code(ACCOUNT).is_some_and(Bytecode::is_empty));
     }
 }

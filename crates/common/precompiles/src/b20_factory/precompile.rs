@@ -12,6 +12,9 @@ use crate::{
 pub struct B20Factory;
 
 impl B20Factory {
+    /// Precompile identifier reported to the execution engine.
+    pub const ID: &'static str = "B20Factory";
+
     /// Installs the `B20Factory` precompile with an observer, gated to the version active
     /// at `upgrade`.
     pub fn install_with_observer<O>(
@@ -27,7 +30,7 @@ impl B20Factory {
         )));
     }
 
-    /// Creates the EVM precompile wrapper for `B20Factory` with an observer, gated to the
+    /// Creates the revm precompile wrapper for `B20Factory` with an observer, gated to the
     /// version active at `upgrade`.
     pub fn precompile_with_observer<O>(upgrade: BaseUpgrade, observer: O) -> DynPrecompile
     where
@@ -35,12 +38,11 @@ impl B20Factory {
     {
         let storage_features = UpgradeGatedStorageFeatures::from_upgrade(upgrade);
         base_precompile!(
-            "B20Factory",
+            Self::ID,
             storage_features: storage_features,
-            |ctx, calldata| {
-            let observer = observer.clone();
-            B20FactoryStorage::new(ctx).dispatch_with_observer(ctx, calldata, upgrade, observer)
-            }
+            |ctx, calldata| B20FactoryStorage::new(ctx).dispatch_with_observer(
+                ctx, calldata, upgrade, observer.clone(),
+            )
         )
     }
 }

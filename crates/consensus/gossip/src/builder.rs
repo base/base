@@ -1,20 +1,17 @@
 //! A builder for the [`GossipDriver`].
 
-use std::{num::NonZeroUsize, time::Duration};
+use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 
 use alloy_primitives::Address;
 use base_common_genesis::RollupConfig;
 use base_consensus_peers::{PeerMonitoring, PeerScoreLevel};
-use libp2p::{
-    Multiaddr, SwarmBuilder, gossipsub::Config, identity::Keypair, noise::Config as NoiseConfig,
-    tcp::Config as TcpConfig, yamux::Config as YamuxConfig,
-};
+use libp2p::{Multiaddr, Swarm, gossipsub::Config, identity::Keypair, swarm};
 use tokio::sync::watch::{self};
 
 use crate::{
     Behaviour, BlockHandler, ConnectionLimitsConfig, DEFAULT_MAX_ESTABLISHED_CONNECTIONS,
-    DEFAULT_MAX_IDENTIFY_PEERSTORE_PEERS, GaterConfig, GossipDriver, GossipDriverBuilderError,
-    GossipDriverConfig, Handler,
+    DEFAULT_MAX_IDENTIFY_PEERSTORE_PEERS, GateBehaviour, GatedTcp, GaterConfig, GossipDriver,
+    GossipDriverBuilderError, GossipDriverConfig, Handler,
 };
 
 /// A builder for the [`GossipDriver`].
@@ -223,11 +220,13 @@ impl GossipDriverBuilder {
             target: "gossip",
             max_identify_peerstore_peers, "Configured identify peerstore limit"
         );
-        let mut behaviour = Behaviour::new_with_connection_limits(
+        let gate = crate::ConnectionGater::new(self.gater_config.take().unwrap_or_default());
+        let mut behaviour = Behaviour::new(
             keypair.public(),
             config,
             &[Box::new(handler.clone())],
             connection_limits_config,
+            GateBehaviour::new(Arc::clone(&gate.sockets)),
         )?;
 
         // If peer scoring is configured, set it on the behaviour.
@@ -247,29 +246,14 @@ impl GossipDriverBuilder {
             }
         }
 
-        // Build the swarm with DNS+TCP transport.
-        // Note: with_dns() must be called after with_tcp() to wrap TCP with DNS resolution.
+        let transport = GatedTcp::new(Arc::clone(&gate.sockets)).build_transport(&keypair)?;
         debug!(target: "gossip", peer_id = %keypair.public().to_peer_id(), "Building Swarm");
-        let swarm = SwarmBuilder::with_existing_identity(keypair)
-            .with_tokio()
-            .with_tcp(
-                TcpConfig::default().nodelay(true),
-                |i: &Keypair| {
-                    debug!(target: "gossip", peer_id = %i.public().to_peer_id(), "Noise Config");
-                    NoiseConfig::new(i)
-                },
-                YamuxConfig::default,
-            )
-            .map_err(|_| GossipDriverBuilderError::TcpError)?
-            .with_dns()
-            .map_err(|_| GossipDriverBuilderError::TcpError)?
-            .with_behaviour(|_| behaviour)
-            .map_err(|_| GossipDriverBuilderError::WithBehaviourError)?
-            .with_swarm_config(|c| c.with_idle_connection_timeout(timeout))
-            .build();
-
-        let gater_config = self.gater_config.take().unwrap_or_default();
-        let gate = crate::ConnectionGater::new(gater_config);
+        let swarm = Swarm::new(
+            transport,
+            behaviour,
+            keypair.public().to_peer_id(),
+            swarm::Config::with_tokio_executor().with_idle_connection_timeout(timeout),
+        );
 
         Ok((
             GossipDriver::new(

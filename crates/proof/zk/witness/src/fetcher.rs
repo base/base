@@ -446,7 +446,7 @@ impl OPSuccinctDataFetcher {
             enable_experimental_witness_endpoint: true,
         };
 
-        Ok(HostConfig { request, prover, data_dir: None })
+        Ok(HostConfig { request, prover })
     }
 
     /// Returns the storage root of the L2-to-L1 message passer at `header`.

@@ -10,8 +10,7 @@ use std::{
 use alloy_primitives::Address;
 use base_execution_trie::{MdbxProofsStorageOptions, RocksdbProofsStorageOptions};
 use base_execution_txpool::{
-    DEFAULT_ALLOWLISTED_PAYMENT_LIMIT, DEFAULT_PAYMENT_LIMIT, ValidityDormancyMode,
-    ValidityPoolLimits,
+    DEFAULT_ALLOWLISTED_PAYMENT_LIMIT, DEFAULT_PAYMENT_LIMIT, ValidityPoolLimits,
 };
 use base_upgrade_signal::{UpgradeSignalArgs, UpgradeSignalL1RpcArgs};
 use clap::{ArgAction, ValueEnum, builder::ArgPredicate};
@@ -266,6 +265,18 @@ pub struct ProofsHistoryRocksdbArgs {
         hide = true
     )]
     pub direct_io_for_flush_and_compaction: bool,
+
+    /// Maximum threads used to parallelize `RocksDB` prune delete collection.
+    ///
+    /// Defaults to `(available_parallelism / 4).clamp(1, 8)` when unset.
+    #[arg(
+        long = "proofs-history.rocksdb.prune-threads",
+        alias = "proofs.rocksdb.prune-threads",
+        value_name = "PROOFS_HISTORY_ROCKSDB_PRUNE_THREADS",
+        value_parser = clap::value_parser!(u32).range(1..),
+        hide = true
+    )]
+    pub prune_threads: Option<u32>,
 }
 
 impl Default for ProofsHistoryRocksdbArgs {
@@ -285,6 +296,7 @@ impl Default for ProofsHistoryRocksdbArgs {
             target_file_size_base_mib: DEFAULT_ROCKSDB_TARGET_FILE_SIZE_BASE_MIB,
             write_buffer_size_mib: DEFAULT_ROCKSDB_WRITE_BUFFER_SIZE_MIB,
             direct_io_for_flush_and_compaction: true,
+            prune_threads: None,
         }
     }
 }
@@ -324,6 +336,7 @@ impl ProofsHistoryRocksdbArgs {
             target_file_size_base: self.target_file_size_base_mib.saturating_mul(MIB),
             write_buffer_size: mib_to_usize(self.write_buffer_size_mib),
             use_direct_io_for_flush_and_compaction: self.direct_io_for_flush_and_compaction,
+            prune_threads: self.prune_threads.map(|threads| threads as usize),
         })
     }
 }
@@ -412,12 +425,6 @@ pub struct RollupArgs {
     /// pool. Defaults to `--txpool.max-account-slots`.
     #[arg(long = "rollup.validity-pool-max-account-slots")]
     pub validity_pool_max_account_slots: Option<usize>,
-
-    /// Where the native builder keeps the validity transactions it parked from one block to the
-    /// next: its own resting set (`resting`) or the validity pool's dormancy index (`pool`).
-    /// Only the native builder's own builds read it.
-    #[arg(long = "rollup.validity-dormancy", default_value_t = ValidityDormancyMode::Resting)]
-    pub validity_dormancy: ValidityDormancyMode,
 
     /// If true, initialize external-proofs exex to save and serve trie nodes to provide proofs
     /// faster.
@@ -551,7 +558,6 @@ impl Default for RollupArgs {
             validity_pool_max_count: None,
             validity_pool_max_size: None,
             validity_pool_max_account_slots: None,
-            validity_dormancy: ValidityDormancyMode::Resting,
             proofs_history: false,
             proofs_history_storage_path: None,
             proofs_history_db: ProofsHistoryDbBackend::default(),
@@ -640,16 +646,6 @@ mod tests {
     fn validity_pool_limits_default_to_inherit() {
         let args = CommandParser::<RollupArgs>::parse_from(["reth"]).args;
         assert_eq!(args.validity_pool_limits(), ValidityPoolLimits::inherit());
-    }
-
-    #[test]
-    fn validity_dormancy_defaults_to_resting_and_parses_pool() {
-        let args = CommandParser::<RollupArgs>::parse_from(["reth"]).args;
-        assert_eq!(args.validity_dormancy, ValidityDormancyMode::Resting);
-        let args =
-            CommandParser::<RollupArgs>::parse_from(["reth", "--rollup.validity-dormancy", "pool"])
-                .args;
-        assert_eq!(args.validity_dormancy, ValidityDormancyMode::Pool);
     }
 
     #[test]
@@ -897,6 +893,8 @@ mod tests {
             "128",
             "--proofs-history.rocksdb.direct-io-for-flush-and-compaction",
             "false",
+            "--proofs-history.rocksdb.prune-threads",
+            "16",
         ])
         .args;
 
@@ -914,6 +912,7 @@ mod tests {
         assert_eq!(options.target_file_size_base, 512 * MIB);
         assert_eq!(options.write_buffer_size, mib_to_usize(128));
         assert!(!options.use_direct_io_for_flush_and_compaction);
+        assert_eq!(options.prune_threads, Some(16));
     }
 
     #[test]

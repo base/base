@@ -221,6 +221,17 @@ hardcoded into the client. The bootnode responds to FINDNODE requests, giving th
 set of peers. From there, the new node performs several random lookups to fill its routing table,
 and within minutes it has a healthy set of diverse peers.
 
+`base-consensus bootnode-enr` and both live bootnodes (`base-consensus bootnode` and
+`base bootnode` with `--p2p.enr-output`) require a concrete IP for export. With only a wildcard
+address (`0.0.0.0` or `::`), they exit nonzero before printing an ENR or writing a snapshot.
+Without a file export, a live bootnode warns and starts, but peers cannot dial its initial ENR.
+
+To migrate, set `--p2p.advertise.ip` to an address peers can reach or bind `--p2p.listen.ip`
+to a specific reachable interface. Regenerate the ENR with the same key, chain and ports, then
+redistribute it. Discovery never refreshes the startup snapshot. A failed export leaves any old
+file in place, so check the exit status and clear stale snapshots before relying on a file-size
+healthcheck. The Docker devnet passes its fixed `L2_EL_BOOTNODE_ADVERTISE_IP` to both layers.
+
 The [`Discv5Driver`](https://github.com/base/base/blob/main/crates/consensus/disc/src/driver.rs)
 orchestrates the discovery process. When it starts, it goes through a clear sequence. First, it
 initializes the discv5 UDP service with exponential backoff retries (waiting progressively longer
@@ -540,10 +551,10 @@ and handling administrative RPC requests.
 
 The
 [`NetworkDriver`](https://github.com/base/base/blob/main/crates/consensus/service/src/actors/network/driver.rs)
-handles the startup sequence. It starts the gossip swarm first, gets back the actual listen address,
-optionally updates the local ENR with that address (so that other nodes discover the correct port),
-and then starts the discovery service. This ordering matters because the ENR needs to contain the
-real TCP port that gossip is listening on.
+starts the gossip swarm before discovery. If the ENR TCP port is zero, the driver fills it with
+the port gossip bound. It never copies the first listener IP into the ENR because a wildcard bind
+can report a loopback or private interface first. Without a concrete `--p2p.advertise.ip`, the ENR
+starts with the specific listen IP or, on a wildcard bind, no IP until discv5 learns one from peers.
 
 The `NetworkActor` communicates with the rest of the consensus node through `mpsc` channels bundled
 in a
@@ -575,6 +586,17 @@ addresses, `--p2p.advertise.ip` for NAT (Network Address Translation) scenarios 
 behind a router and its public IP address differs from its local IP, `--p2p.priv.path` for the
 node's secp256k1 private key, and the mesh parameters like `--p2p.gossip.mesh.d` for the target mesh
 size.
+
+With a wildcard listener and no concrete advertised IP, the node starts with no IP in its ENR.
+It warns only on chains without built-in bootnodes. An unspecified `--p2p.advertise.ip` behaves
+like an omitted value. A specific `--p2p.listen.ip` seeds the ENR and still allows updates.
+
+By default, discv5 0.12 needs at least 10 peers to report the same external IP and UDP port
+within two minutes, with a clear lead over competing addresses. It counts IPv4 and IPv6 votes
+separately. After changing the socket, discv5 checks for two incoming connections within five
+minutes. If that check fails, it removes that family's IP and UDP port and pauses voting for six
+hours. On small networks or behind NAT, set a reachable `--p2p.advertise.ip` to disable these
+updates and checks. Set the advertised ports too if your router remaps them.
 
 The startup flow in the CLI's `exec()` function loads the rollup configuration, parses the P2P
 arguments into a `NetworkConfig`, constructs a `NetworkBuilder` with both the gossip and discovery

@@ -2,6 +2,19 @@
 
 Unified Base node binary.
 
+## Sequencer upgrades: validity transaction dormancy
+
+The native sequencer now uses [pool dormancy](../../crates/execution/txpool/README.md#dormant-validity-transactions)
+without a flag. This binary rejects `--rollup.validity-dormancy` at startup,
+including both `pool` and `resting` values.
+
+Before a rolling upgrade, update the launcher to choose arguments for the binary
+it is about to start. Pass `--rollup.validity-dormancy=pool` only if that
+binary lists the option in `base sequencer --help`. Apply the same check on
+rollback: omitting the flag on older versions that support it selects their
+legacy resting mode. If launch arguments are static, version them with the binary
+and roll back both together.
+
 ## OTLP Tracing
 
 Unified commands, including `rpc`, `follow`, and `sequencer`, support the same

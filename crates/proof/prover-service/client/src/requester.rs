@@ -109,22 +109,18 @@ impl ProofRequesterClient {
             "proving block range"
         );
 
-        (|| {
-            let request = request.clone();
-
-            async move { Ok(self.inner.prove_block_range(request).await?) }
-        })
-        .retry(self.retry.to_backoff_builder())
-        .when(ProverServiceClientError::is_retryable)
-        .notify(|error, delay| {
-            warn!(
-                session_id = %request.proof.session_id,
-                backoff_ms = delay.as_millis(),
-                error_kind = error.kind(),
-                "prove block range failed; retrying"
-            );
-        })
-        .await
+        (|| async { Ok(self.inner.prove_block_range(request.clone()).await?) })
+            .retry(self.retry.to_backoff_builder())
+            .when(ProverServiceClientError::is_retryable)
+            .notify(|error, delay| {
+                warn!(
+                    session_id = %request.proof.session_id,
+                    backoff_ms = delay.as_millis(),
+                    error_kind = error.kind(),
+                    "prove block range failed; retrying"
+                );
+            })
+            .await
     }
 
     /// Return proof status and result data for a submitted proof request.
@@ -133,22 +129,18 @@ impl ProofRequesterClient {
         request: GetProofRequest,
     ) -> Result<GetProofResponse, ProverServiceClientError> {
         debug!(session_id = %request.session_id, "fetching proof");
-        (|| {
-            let request = request.clone();
-
-            async move { Ok(self.inner.get_proof(request).await?) }
-        })
-        .retry(self.retry.to_backoff_builder())
-        .when(ProverServiceClientError::is_retryable)
-        .notify(|error, delay| {
-            warn!(
-                session_id = %request.session_id,
-                backoff_ms = delay.as_millis(),
-                error_kind = error.kind(),
-                "get proof failed; retrying"
-            );
-        })
-        .await
+        (|| async { Ok(self.inner.get_proof(request.clone()).await?) })
+            .retry(self.retry.to_backoff_builder())
+            .when(ProverServiceClientError::is_retryable)
+            .notify(|error, delay| {
+                warn!(
+                    session_id = %request.session_id,
+                    backoff_ms = delay.as_millis(),
+                    error_kind = error.kind(),
+                    "get proof failed; retrying"
+                );
+            })
+            .await
     }
 
     /// Cancel a queued or running Cluster or Network proof request.
@@ -157,22 +149,18 @@ impl ProofRequesterClient {
         request: CancelProofRequest,
     ) -> Result<(), ProverServiceClientError> {
         debug!(session_id = %request.session_id, "cancelling proof");
-        (|| {
-            let request = request.clone();
-
-            async move { Ok(self.inner.cancel_proof_request(request).await?) }
-        })
-        .retry(self.retry.to_backoff_builder())
-        .when(ProverServiceClientError::is_retryable)
-        .notify(|error, delay| {
-            warn!(
-                session_id = %request.session_id,
-                backoff_ms = delay.as_millis(),
-                error_kind = error.kind(),
-                "cancel proof failed; retrying"
-            );
-        })
-        .await
+        (|| async { Ok(self.inner.cancel_proof_request(request.clone()).await?) })
+            .retry(self.retry.to_backoff_builder())
+            .when(ProverServiceClientError::is_retryable)
+            .notify(|error, delay| {
+                warn!(
+                    session_id = %request.session_id,
+                    backoff_ms = delay.as_millis(),
+                    error_kind = error.kind(),
+                    "cancel proof failed; retrying"
+                );
+            })
+            .await
     }
 
     /// Delete a completed proof request so the same session id can be retried.
@@ -181,22 +169,18 @@ impl ProofRequesterClient {
         request: DeleteProofRequest,
     ) -> Result<(), ProverServiceClientError> {
         debug!(session_id = %request.session_id, "deleting proof");
-        (|| {
-            let request = request.clone();
-
-            async move { Ok(self.inner.delete_proof_request(request).await?) }
-        })
-        .retry(self.retry.to_backoff_builder())
-        .when(ProverServiceClientError::is_retryable)
-        .notify(|error, delay| {
-            warn!(
-                session_id = %request.session_id,
-                backoff_ms = delay.as_millis(),
-                error_kind = error.kind(),
-                "delete proof failed; retrying"
-            );
-        })
-        .await
+        (|| async { Ok(self.inner.delete_proof_request(request.clone()).await?) })
+            .retry(self.retry.to_backoff_builder())
+            .when(ProverServiceClientError::is_retryable)
+            .notify(|error, delay| {
+                warn!(
+                    session_id = %request.session_id,
+                    backoff_ms = delay.as_millis(),
+                    error_kind = error.kind(),
+                    "delete proof failed; retrying"
+                );
+            })
+            .await
     }
 
     /// Delete completed TEE proof requests produced by one signer.
@@ -205,9 +189,7 @@ impl ProofRequesterClient {
         request: DeleteProofsByTeeSignerRequest,
     ) -> Result<u64, ProverServiceClientError> {
         debug!(tee_signer = %request.tee_signer, "deleting proofs by TEE signer");
-        // `request` is `Copy`, so each retry attempt gets its own copy via `async move`
-        // while the outer binding stays available for the `notify` closure below.
-        (|| async move { Ok(self.inner.delete_proofs_by_tee_signer(request).await?) })
+        (|| async { Ok(self.inner.delete_proofs_by_tee_signer(request).await?) })
             .retry(self.retry.to_backoff_builder())
             .when(ProverServiceClientError::is_retryable)
             .notify(|error, delay| {
@@ -232,7 +214,7 @@ impl ProofRequesterClient {
             status_filter = ?request.status_filter,
             "listing proofs"
         );
-        (|| async move { Ok(self.inner.list_proofs(request).await?) })
+        (|| async { Ok(self.inner.list_proofs(request).await?) })
             .retry(self.retry.to_backoff_builder())
             .when(ProverServiceClientError::is_retryable)
             .notify(|error, delay| {
@@ -290,13 +272,8 @@ impl ProofRequesterProvider for ProofRequesterClient {
 #[cfg(test)]
 mod tests {
     use std::{
-        collections::VecDeque,
-        net::SocketAddr,
         num::NonZeroU64,
-        sync::{
-            Arc, Mutex,
-            atomic::{AtomicU32, Ordering},
-        },
+        sync::{Arc, Mutex},
         time::Duration,
     };
 
@@ -310,35 +287,20 @@ mod tests {
     };
     use base_retry::RetryConfig;
     use chrono::Utc;
-    use jsonrpsee::{
-        core::{RpcResult, client::Error as JsonRpcClientError},
-        http_client::HttpClientBuilder,
-        server::{Server, ServerHandle},
-        types::{ErrorObjectOwned, error::ErrorCode},
-    };
+    use jsonrpsee::core::{RpcResult, client::Error as JsonRpcClientError};
 
     use super::{ProofRequesterClient, ProofRequesterProvider};
-    use crate::ProverServiceClientError;
+    use crate::{
+        ProverServiceClientError,
+        test_utils::{FAST_RETRY_CONFIG, RunningServer, Script, ScriptedOutcome},
+    };
 
-    /// Outcome script for a single requester call when the test wants to drive
-    /// retry behavior. The server returns the head of the queue per call.
-    #[derive(Clone, Copy, Debug)]
-    enum ScriptedOutcome {
-        Retryable,
-        Fatal,
-        Success,
-    }
-
-    #[derive(Clone, Debug)]
+    #[derive(Clone, Debug, Default)]
     struct MockRequesterApi {
         state: Arc<Mutex<MockRequesterState>>,
-        reject_get_proof: bool,
-        prove_script: Arc<Mutex<VecDeque<ScriptedOutcome>>>,
-        get_script: Arc<Mutex<VecDeque<ScriptedOutcome>>>,
-        delete_script: Arc<Mutex<VecDeque<ScriptedOutcome>>>,
-        prove_calls: Arc<AtomicU32>,
-        get_calls: Arc<AtomicU32>,
-        delete_calls: Arc<AtomicU32>,
+        prove_script: Script,
+        get_script: Script,
+        delete_script: Script,
     }
 
     #[derive(Debug, Default)]
@@ -351,138 +313,24 @@ mod tests {
         list_request: Option<ListProofsRequest>,
     }
 
-    #[derive(Debug)]
-    struct RunningRequesterServer {
-        client: ProofRequesterClient,
-        handle: ServerHandle,
-    }
-
-    impl MockRequesterApi {
-        fn new() -> Self {
-            Self {
-                state: Arc::new(Mutex::new(MockRequesterState::default())),
-                reject_get_proof: false,
-                prove_script: Arc::new(Mutex::new(VecDeque::new())),
-                get_script: Arc::new(Mutex::new(VecDeque::new())),
-                delete_script: Arc::new(Mutex::new(VecDeque::new())),
-                prove_calls: Arc::new(AtomicU32::new(0)),
-                get_calls: Arc::new(AtomicU32::new(0)),
-                delete_calls: Arc::new(AtomicU32::new(0)),
-            }
-        }
-
-        fn rejecting_get_proof() -> Self {
-            let mut api = Self::new();
-            api.reject_get_proof = true;
-            api
-        }
-
-        fn queue_prove_outcomes<I: IntoIterator<Item = ScriptedOutcome>>(&self, outcomes: I) {
-            self.prove_script.lock().expect("script lock").extend(outcomes);
-        }
-
-        fn queue_get_outcomes<I: IntoIterator<Item = ScriptedOutcome>>(&self, outcomes: I) {
-            self.get_script.lock().expect("script lock").extend(outcomes);
-        }
-
-        fn queue_delete_outcomes<I: IntoIterator<Item = ScriptedOutcome>>(&self, outcomes: I) {
-            self.delete_script.lock().expect("script lock").extend(outcomes);
-        }
-
-        fn prove_calls(&self) -> u32 {
-            self.prove_calls.load(Ordering::SeqCst)
-        }
-
-        fn get_calls(&self) -> u32 {
-            self.get_calls.load(Ordering::SeqCst)
-        }
-
-        fn delete_calls(&self) -> u32 {
-            self.delete_calls.load(Ordering::SeqCst)
-        }
-    }
-
-    impl RunningRequesterServer {
-        async fn spawn(api: MockRequesterApi) -> Self {
-            Self::spawn_with_retry(api, RetryConfig::default()).await
-        }
-
-        async fn spawn_with_retry(api: MockRequesterApi, retry: RetryConfig) -> Self {
-            let addr: SocketAddr = "127.0.0.1:0".parse().expect("test address should parse");
-            let server = Server::builder().build(addr).await.expect("server should bind");
-            let local_addr = server.local_addr().expect("server should have local address");
-            let handle = server.start(api.into_rpc());
-            let endpoint = format!("http://{local_addr}");
-            let inner = HttpClientBuilder::default().build(endpoint).expect("client should build");
-
-            Self { client: ProofRequesterClient::new(inner).with_retry_config(retry), handle }
-        }
-
-        async fn shutdown(self) {
-            self.handle.stop().expect("server should stop");
-            self.handle.stopped().await;
-        }
-    }
-
-    fn unavailable_error(message: impl Into<String>) -> ErrorObjectOwned {
-        ErrorObjectOwned::owned(
-            ProverServiceClientError::ERROR_UNAVAILABLE,
-            message.into(),
-            None::<()>,
-        )
-    }
-
-    fn invalid_params_error(message: impl Into<String>) -> ErrorObjectOwned {
-        ErrorObjectOwned::owned(ErrorCode::InvalidParams.code(), message.into(), None::<()>)
-    }
-
-    fn fast_retry_config() -> RetryConfig {
-        RetryConfig::new(3, Duration::from_millis(1), Duration::from_millis(1))
-    }
-
     #[async_trait]
     impl ProverRequesterApiServer for MockRequesterApi {
         async fn prove_block_range(
             &self,
             request: ProveBlockRangeRequest,
         ) -> RpcResult<ProveBlockRangeResponse> {
-            self.prove_calls.fetch_add(1, Ordering::SeqCst);
             self.state.lock().expect("state lock should not be poisoned").prove_request =
                 Some(request.clone());
 
-            let scripted = self.prove_script.lock().expect("script lock").pop_front();
-            match scripted {
-                Some(ScriptedOutcome::Retryable) => {
-                    Err(unavailable_error("scripted prove_block_range retryable failure"))
-                }
-                Some(ScriptedOutcome::Fatal) => {
-                    Err(invalid_params_error("scripted prove_block_range fatal failure"))
-                }
-                None | Some(ScriptedOutcome::Success) => {
-                    Ok(ProveBlockRangeResponse { session_id: request.proof.session_id })
-                }
-            }
+            self.prove_script.respond("prove_block_range")?;
+            Ok(ProveBlockRangeResponse { session_id: request.proof.session_id })
         }
 
         async fn get_proof(&self, request: GetProofRequest) -> RpcResult<GetProofResponse> {
-            self.get_calls.fetch_add(1, Ordering::SeqCst);
             self.state.lock().expect("state lock should not be poisoned").get_request =
                 Some(request.clone());
 
-            let scripted = self.get_script.lock().expect("script lock").pop_front();
-            if let Some(ScriptedOutcome::Fatal) = scripted {
-                return Err(invalid_params_error(format!(
-                    "session_id {} is invalid",
-                    request.session_id
-                )));
-            }
-
-            if self.reject_get_proof || matches!(scripted, Some(ScriptedOutcome::Retryable)) {
-                return Err(unavailable_error(format!(
-                    "session_id {} is temporarily unavailable",
-                    request.session_id
-                )));
-            }
+            self.get_script.respond(&request.session_id)?;
 
             Ok(GetProofResponse {
                 status: ProofStatus::Succeeded,
@@ -502,20 +350,10 @@ mod tests {
         }
 
         async fn delete_proof_request(&self, request: DeleteProofRequest) -> RpcResult<()> {
-            self.delete_calls.fetch_add(1, Ordering::SeqCst);
             self.state.lock().expect("state lock should not be poisoned").delete_request =
                 Some(request);
 
-            let scripted = self.delete_script.lock().expect("script lock").pop_front();
-            match scripted {
-                Some(ScriptedOutcome::Retryable) => {
-                    Err(unavailable_error("scripted delete_proof_request retryable failure"))
-                }
-                Some(ScriptedOutcome::Fatal) => {
-                    Err(invalid_params_error("scripted delete_proof_request fatal failure"))
-                }
-                None | Some(ScriptedOutcome::Success) => Ok(()),
-            }
+            self.delete_script.respond("delete_proof_request")
         }
 
         async fn delete_proofs_by_tee_signer(
@@ -567,8 +405,13 @@ mod tests {
 
     #[tokio::test]
     async fn requester_methods_round_trip_requests_and_responses() {
-        let api = MockRequesterApi::new();
-        let server = RunningRequesterServer::spawn(api.clone()).await;
+        let api = MockRequesterApi::default();
+        let server = RunningServer::spawn(
+            api.clone().into_rpc(),
+            ProofRequesterClient::connect,
+            RetryConfig::default(),
+        )
+        .await;
         let provider: &dyn ProofRequesterProvider = &server.client;
 
         let prove_request = sample_prove_request("session-prove");
@@ -635,12 +478,14 @@ mod tests {
 
     #[tokio::test]
     async fn requester_rpc_errors_preserve_call_context_and_retryability() {
-        let api = MockRequesterApi::rejecting_get_proof();
+        let api = MockRequesterApi::default();
+        api.get_script.set_fallback(ScriptedOutcome::Retryable);
         // Use a single explicit retry with 1ms delays so the test exercises the real
         // retry code path quickly. Call count is not asserted; this test only verifies
         // the final error variant, code, and retryability classification.
-        let server = RunningRequesterServer::spawn_with_retry(
-            api,
+        let server = RunningServer::spawn(
+            api.into_rpc(),
+            ProofRequesterClient::connect,
             RetryConfig::new(1, Duration::from_millis(1), Duration::from_millis(1)),
         )
         .await;
@@ -666,10 +511,12 @@ mod tests {
 
     #[tokio::test]
     async fn requester_retries_retryable_prove_block_range_until_success() {
-        let api = MockRequesterApi::new();
-        api.queue_prove_outcomes([ScriptedOutcome::Retryable, ScriptedOutcome::Success]);
+        let api = MockRequesterApi::default();
+        api.prove_script.queue([ScriptedOutcome::Retryable, ScriptedOutcome::Success]);
         let api_clone = api.clone();
-        let server = RunningRequesterServer::spawn_with_retry(api, fast_retry_config()).await;
+        let server =
+            RunningServer::spawn(api.into_rpc(), ProofRequesterClient::connect, FAST_RETRY_CONFIG)
+                .await;
 
         let response = server
             .client
@@ -678,21 +525,22 @@ mod tests {
             .expect("prove_block_range should succeed after retry");
 
         assert_eq!(response.session_id, "session-retry");
-        assert_eq!(api_clone.prove_calls(), 2);
+        assert_eq!(api_clone.prove_script.calls(), 2);
 
         server.shutdown().await;
     }
 
     #[tokio::test]
     async fn requester_propagates_final_error_when_retries_exhausted() {
-        let config = fast_retry_config();
-        let api = MockRequesterApi::new();
+        let config = FAST_RETRY_CONFIG;
+        let api = MockRequesterApi::default();
         // backon's `with_max_times(n)` allows `n` retries on top of the initial call,
         // so an exhausted run performs `max_attempts + 1` total calls.
         let total_calls = config.max_attempts.expect("fast retry config should be bounded") + 1;
-        api.queue_prove_outcomes((0..total_calls).map(|_| ScriptedOutcome::Retryable));
+        api.prove_script.queue((0..total_calls).map(|_| ScriptedOutcome::Retryable));
         let api_clone = api.clone();
-        let server = RunningRequesterServer::spawn_with_retry(api, config).await;
+        let server =
+            RunningServer::spawn(api.into_rpc(), ProofRequesterClient::connect, config).await;
 
         let err = server
             .client
@@ -701,17 +549,19 @@ mod tests {
             .expect_err("retries should be exhausted");
 
         assert!(err.is_retryable());
-        assert_eq!(api_clone.prove_calls(), total_calls);
+        assert_eq!(api_clone.prove_script.calls(), total_calls);
 
         server.shutdown().await;
     }
 
     #[tokio::test]
     async fn requester_does_not_retry_fatal_get_proof() {
-        let api = MockRequesterApi::new();
-        api.queue_get_outcomes([ScriptedOutcome::Fatal]);
+        let api = MockRequesterApi::default();
+        api.get_script.queue([ScriptedOutcome::Fatal]);
         let api_clone = api.clone();
-        let server = RunningRequesterServer::spawn_with_retry(api, fast_retry_config()).await;
+        let server =
+            RunningServer::spawn(api.into_rpc(), ProofRequesterClient::connect, FAST_RETRY_CONFIG)
+                .await;
 
         let err = server
             .client
@@ -720,17 +570,19 @@ mod tests {
             .expect_err("fatal error should not be retried");
 
         assert!(!err.is_retryable());
-        assert_eq!(api_clone.get_calls(), 1);
+        assert_eq!(api_clone.get_script.calls(), 1);
 
         server.shutdown().await;
     }
 
     #[tokio::test]
     async fn requester_retries_retryable_delete_until_success() {
-        let api = MockRequesterApi::new();
-        api.queue_delete_outcomes([ScriptedOutcome::Retryable, ScriptedOutcome::Success]);
+        let api = MockRequesterApi::default();
+        api.delete_script.queue([ScriptedOutcome::Retryable, ScriptedOutcome::Success]);
         let api_clone = api.clone();
-        let server = RunningRequesterServer::spawn_with_retry(api, fast_retry_config()).await;
+        let server =
+            RunningServer::spawn(api.into_rpc(), ProofRequesterClient::connect, FAST_RETRY_CONFIG)
+                .await;
 
         server
             .client
@@ -738,7 +590,7 @@ mod tests {
             .await
             .expect("delete_proof_request should succeed after retry");
 
-        assert_eq!(api_clone.delete_calls(), 2);
+        assert_eq!(api_clone.delete_script.calls(), 2);
 
         server.shutdown().await;
     }

@@ -12,7 +12,16 @@ use revm::{Database, database::TransitionState, state::EvmState};
 use crate::{PredicateContext, ValidityConditions, ValidityOperator, ValidityPredicate};
 
 /// The number of parked predicates at which a flat bucket becomes ordered by default.
-pub const DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD: usize = 32;
+///
+/// A flat bucket wakes every member on any write to its location, so the default orders state
+/// buckets once they hold a second member. A single flat member costs at most one wake per
+/// write, and keeps the common one-member bucket off the larger ordered representation.
+pub const DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD: usize = 2;
+
+/// The number of distinct masks an ordered bucket indexes per comparison kind. Predicates with
+/// any further mask share one set that every write to the bucket's location wakes, so the groups a
+/// write walks do not grow with the number of parked masks.
+pub const MAX_ORDERED_BUCKET_MASKS: usize = 16;
 
 /// Location that currently blocks a parked validity predicate.
 ///
@@ -104,7 +113,8 @@ impl ValidityPredicateEvaluation {
 ///
 /// Buckets start as compact hash sets. Once a state bucket reaches `ordered_threshold`, it is
 /// converted for the rest of the build into an ordered representation. The latter wakes only
-/// false predicates whose comparison can become true for the observed old/new state transition.
+/// false predicates whose comparison can become true for the observed old/new state transition,
+/// except predicates beyond [`MAX_ORDERED_BUCKET_MASKS`], which every write wakes.
 #[derive(Debug)]
 pub struct ParkedPredicateIndex<T> {
     blockers: HashMap<ValidityPredicateKey, PredicateBucket>,
@@ -132,6 +142,7 @@ struct OrderedPredicateBucket {
     equal: U256Map<U256Map<B256Set>>,
     not_equal: U256Map<B256Set>,
     never: B256Set,
+    overflow: B256Set,
     len: usize,
 }
 
@@ -181,28 +192,6 @@ impl<T> ParkedPredicateIndex<T> {
         self.transactions.get(&transaction_hash).map(|entry| &entry.transaction)
     }
 
-    /// Returns the predicate an indexed transaction is parked under.
-    pub fn predicate(&self, transaction_hash: TxHash) -> Option<&ValidityPredicate> {
-        self.transactions.get(&transaction_hash).map(|entry| &entry.predicate)
-    }
-
-    /// Returns an indexed transaction and the predicate it is parked under, with one lookup.
-    pub fn entry(&self, transaction_hash: TxHash) -> Option<(&T, &ValidityPredicate)> {
-        self.transactions.get(&transaction_hash).map(|entry| (&entry.transaction, &entry.predicate))
-    }
-
-    /// Returns a mutable indexed parked transaction.
-    pub fn transaction_mut(&mut self, transaction_hash: TxHash) -> Option<&mut T> {
-        self.transactions.get_mut(&transaction_hash).map(|entry| &mut entry.transaction)
-    }
-
-    /// Returns a mutable indexed transaction and the predicate it is parked under, with one lookup.
-    pub fn entry_mut(&mut self, transaction_hash: TxHash) -> Option<(&mut T, &ValidityPredicate)> {
-        self.transactions
-            .get_mut(&transaction_hash)
-            .map(|entry| (&mut entry.transaction, &entry.predicate))
-    }
-
     /// Returns each indexed transaction's hash with the predicate it is parked under.
     pub fn parked(&self) -> impl Iterator<Item = (TxHash, &ValidityPredicate)> + '_ {
         self.transactions.iter().map(|(hash, entry)| (*hash, &entry.predicate))
@@ -236,6 +225,9 @@ impl<T> ParkedPredicateIndex<T> {
         let mut effects = StateChangeEffects::default();
         for (address, account) in state {
             let destroyed = account.is_selfdestructed();
+            // An account created in this transaction had no storage before it, so destroying it
+            // cannot change a storage predicate. EIP-6780 only destroys such accounts.
+            let storage_destroyed = destroyed && !account.is_created();
             // Deleted accounts read as nonce zero, regardless of the retained account info.
             let new_nonce = if destroyed { 0 } else { account.info.nonce };
             self.wake_account(
@@ -246,12 +238,12 @@ impl<T> ParkedPredicateIndex<T> {
                     new_nonce,
                     old_balance: account.original_info().balance,
                     new_balance: account.info.balance,
-                    storage_destroyed: destroyed,
+                    storage_destroyed,
                 },
                 account
                     .storage
                     .iter()
-                    .filter(|(_, value)| value.is_changed())
+                    .filter(|(_, value)| !destroyed && value.is_changed())
                     .map(|(slot, value)| (*slot, value.original_value(), value.present_value())),
             );
         }
@@ -276,8 +268,10 @@ impl<T> ParkedPredicateIndex<T> {
                     new_nonce: new.map_or(0, |info| info.nonce),
                     old_balance: old.map_or(U256::ZERO, |info| info.balance),
                     new_balance: new.map_or(U256::ZERO, |info| info.balance),
-                    storage_destroyed: transition.storage_was_destroyed
-                        || transition.status.was_destroyed(),
+                    // Storage can exist only on an account that had code or a nonce before.
+                    storage_destroyed: (transition.storage_was_destroyed
+                        || transition.status.was_destroyed())
+                        && old.is_some_and(|info| !info.has_no_code_and_nonce()),
                 },
                 transition
                     .storage
@@ -292,29 +286,6 @@ impl<T> ParkedPredicateIndex<T> {
     /// Returns the number of indexed transactions.
     pub fn len(&self) -> usize {
         self.transactions.len()
-    }
-
-    /// Returns the transactions parked under `blocker`.
-    pub fn transactions_blocked_by(&self, blocker: ValidityPredicateKey) -> Vec<TxHash> {
-        let mut hashes = Vec::new();
-        if let Some(bucket) = self.blockers.get(&blocker) {
-            bucket.extend_all(&mut hashes);
-        }
-        hashes
-    }
-
-    /// Removes every entry for which `keep` returns `false` and returns how many were removed.
-    pub fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) -> usize {
-        let removed = self
-            .transactions
-            .iter()
-            .filter(|(_, entry)| !keep(&entry.transaction))
-            .map(|(hash, _)| *hash)
-            .collect::<Vec<_>>();
-        for hash in &removed {
-            self.remove(*hash);
-        }
-        removed.len()
     }
 
     /// Returns the number of distinct index buckets and the depth of the deepest one.
@@ -497,12 +468,18 @@ impl OrderedPredicateBucket {
         let Some((mask, kind)) = ordered_predicate(predicate) else { return };
         let hashes = match kind {
             OrderedPredicateKind::Threshold(value) => {
-                self.thresholds.entry(mask).or_default().entry(value).or_default()
+                match mask_group(&mut self.thresholds, mask) {
+                    Some(group) => group.entry(value).or_default(),
+                    None => &mut self.overflow,
+                }
             }
-            OrderedPredicateKind::Equal(value) => {
-                self.equal.entry(mask).or_default().entry(value).or_default()
+            OrderedPredicateKind::Equal(value) => match mask_group(&mut self.equal, mask) {
+                Some(group) => group.entry(value).or_default(),
+                None => &mut self.overflow,
+            },
+            OrderedPredicateKind::NotEqual => {
+                mask_group(&mut self.not_equal, mask).unwrap_or(&mut self.overflow)
             }
-            OrderedPredicateKind::NotEqual => self.not_equal.entry(mask).or_default(),
             OrderedPredicateKind::Never => &mut self.never,
         };
         self.len += usize::from(hashes.insert(hash));
@@ -519,7 +496,7 @@ impl OrderedPredicateBucket {
             }
             OrderedPredicateKind::NotEqual => remove_hash(&mut self.not_equal, mask, None, hash),
             OrderedPredicateKind::Never => self.never.remove(&hash),
-        };
+        } || self.overflow.remove(&hash);
         self.len -= usize::from(removed);
     }
 
@@ -530,12 +507,13 @@ impl OrderedPredicateBucket {
                 .flat_map(BTreeMap::values)
                 .chain(self.equal.values().flat_map(U256Map::values))
                 .chain(self.not_equal.values())
-                .chain(core::iter::once(&self.never))
+                .chain([&self.never, &self.overflow])
                 .flat_map(|hashes| hashes.iter().copied()),
         );
     }
 
     fn extend_affected(&self, old: U256, new: U256, target: &mut Vec<TxHash>) {
+        target.extend(self.overflow.iter().copied());
         for (mask, thresholds) in &self.thresholds {
             let old = old & *mask;
             let new = new & *mask;
@@ -581,6 +559,15 @@ fn ordered_predicate(predicate: &ValidityPredicate) -> Option<(U256, OrderedPred
         ValidityOperator::NotEqual => OrderedPredicateKind::NotEqual,
     };
     Some((mask, kind))
+}
+
+/// Returns the `mask` group, or `None` when it is absent and `groups` already holds
+/// [`MAX_ORDERED_BUCKET_MASKS`] masks.
+fn mask_group<M: Default>(groups: &mut U256Map<M>, mask: U256) -> Option<&mut M> {
+    if groups.len() >= MAX_ORDERED_BUCKET_MASKS && !groups.contains_key(&mask) {
+        return None;
+    }
+    Some(groups.entry(mask).or_default())
 }
 
 /// Removes `hash` from the `mask` group, pruning the group once it is empty, and returns whether
@@ -720,14 +707,16 @@ pub mod test_utils {
 mod tests {
     use alloy_primitives::{Address, B256, U256, map::B256Set};
     use revm::{
-        database::{AccountStatus, InMemoryDB, TransitionAccount, TransitionState},
+        database::{
+            AccountStatus, InMemoryDB, TransitionAccount, TransitionState, states::StorageSlot,
+        },
         state::{Account, AccountInfo, EvmState, EvmStorageSlot},
     };
     use rstest::rstest;
 
     use super::{
-        ParkedPredicateIndex, StateChangeEffects, ValidityPredicateEvaluation,
-        ValidityPredicateKey,
+        MAX_ORDERED_BUCKET_MASKS, ParkedPredicateIndex, StateChangeEffects,
+        ValidityPredicateEvaluation, ValidityPredicateKey,
         test_utils::{ReadError, RecordingDatabase},
     };
     use crate::{PredicateContext, ValidityConditions, ValidityOperator, ValidityPredicate};
@@ -1107,6 +1096,31 @@ mod tests {
         );
     }
 
+    #[rstest]
+    fn default_index_skips_writes_that_satisfy_no_parked_predicate(
+        #[values(2, 3, 16)] members: u8,
+    ) {
+        let address = Address::with_last_byte(1);
+        let mut index = ParkedPredicateIndex::default();
+        for byte in 0..members {
+            index.park(
+                B256::with_last_byte(byte),
+                (),
+                storage(address, U256::MAX, ValidityOperator::Equal, 3),
+            );
+        }
+        assert!(
+            index
+                .affected_by_state(&changed_storage(address, 1, 2))
+                .affected_transactions
+                .is_empty()
+        );
+        assert_eq!(
+            index.affected_by_state(&changed_storage(address, 2, 3)).affected_transactions.len(),
+            usize::from(members)
+        );
+    }
+
     #[test]
     fn flat_bucket_wakes_every_rider() {
         let address = Address::with_last_byte(1);
@@ -1232,6 +1246,35 @@ mod tests {
     }
 
     #[test]
+    fn ordered_bucket_wakes_predicates_beyond_the_mask_cap_on_every_write() {
+        let address = Address::with_last_byte(1);
+        let hashes: Vec<B256> =
+            (0..=MAX_ORDERED_BUCKET_MASKS as u8).map(B256::with_last_byte).collect();
+        let mut index = ParkedPredicateIndex::new(1);
+        // Each predicate waits for its own bit, so each has a distinct mask.
+        for (bit, hash) in hashes.iter().enumerate() {
+            let mask = 1 << bit;
+            index.park(
+                *hash,
+                (),
+                storage(address, U256::from(mask), ValidityOperator::Equal, mask),
+            );
+        }
+        let overflowed = hashes[MAX_ORDERED_BUCKET_MASKS];
+        let woken = |index: &ParkedPredicateIndex<()>, new: u64| {
+            B256Set::from_iter(
+                index.affected_by_state(&changed_storage(address, 0, new)).affected_transactions,
+            )
+        };
+
+        assert_eq!(woken(&index, 1 << 20), B256Set::from_iter([overflowed]));
+        assert_eq!(woken(&index, 1 << 3), B256Set::from_iter([hashes[3], overflowed]));
+        assert_eq!(index.remove(overflowed), Some(()));
+        assert!(woken(&index, 1 << 20).is_empty());
+        assert_eq!(index.bucket_stats(), (1, MAX_ORDERED_BUCKET_MASKS));
+    }
+
+    #[test]
     fn ordered_bucket_stats_track_park_reindex_and_remove() {
         let address = Address::with_last_byte(1);
         let other_address = Address::with_last_byte(2);
@@ -1277,30 +1320,46 @@ mod tests {
         assert_eq!(index.bucket_stats(), (0, 0));
     }
 
+    fn nonce_only() -> AccountInfo {
+        AccountInfo { nonce: 1, ..Default::default() }
+    }
+
+    /// A deployed contract that never sent a transaction keeps nonce zero but can hold storage.
+    fn code_only() -> AccountInfo {
+        AccountInfo { code_hash: B256::with_last_byte(1), ..Default::default() }
+    }
+
     #[rstest]
     #[case::state(None)]
-    #[case::destroyed_storage(Some((true, AccountStatus::Changed)))]
-    #[case::destroyed_status(Some((false, AccountStatus::Destroyed)))]
+    #[case::destroyed_storage(Some((true, AccountStatus::Changed, nonce_only())))]
+    #[case::destroyed_status(Some((false, AccountStatus::Destroyed, nonce_only())))]
+    #[case::destroyed_code_only(Some((false, AccountStatus::Destroyed, code_only())))]
+    #[case::destroyed_again(Some((false, AccountStatus::DestroyedAgain, nonce_only())))]
+    #[case::destroyed_changed(Some((true, AccountStatus::DestroyedChanged, nonce_only())))]
     fn destroyed_accounts_wake_only_their_own_storage_blockers(
         #[values(1, 32)] threshold: usize,
-        #[case] transition: Option<(bool, AccountStatus)>,
+        #[case] transition: Option<(bool, AccountStatus, AccountInfo)>,
     ) {
         let destroyed = Address::with_last_byte(1);
         let other = Address::with_last_byte(2);
         let hashes = |bytes: &[u8]| bytes.iter().copied().map(B256::with_last_byte).collect();
         let destroy = |index: &ParkedPredicateIndex<()>| -> B256Set {
-            let effects = match transition {
+            let effects = match &transition {
                 None => {
                     let mut account = Account::default();
                     account.mark_selfdestruct();
                     index.affected_by_state(&EvmState::from_iter([(destroyed, account)]))
                 }
-                Some((storage_was_destroyed, status)) => {
-                    index.affected_by_transitions(&TransitionState::single(
+                Some((storage_was_destroyed, status, previous_info)) => index
+                    .affected_by_transitions(&TransitionState::single(
                         destroyed,
-                        TransitionAccount { status, storage_was_destroyed, ..Default::default() },
-                    ))
-                }
+                        TransitionAccount {
+                            status: *status,
+                            storage_was_destroyed: *storage_was_destroyed,
+                            previous_info: Some(previous_info.clone()),
+                            ..Default::default()
+                        },
+                    )),
             };
             effects.affected_transactions.into_iter().collect()
         };
@@ -1322,7 +1381,93 @@ mod tests {
         index.remove(B256::with_last_byte(0));
         assert!(index.reindex(B256::with_last_byte(2), balance(other, ValidityOperator::Equal, 1)));
         assert_eq!(destroy(&index), hashes(&[1]));
-        index.retain(|_| false);
+        index.remove(B256::with_last_byte(1));
+        index.remove(B256::with_last_byte(3));
         assert!(index.storage_slots.is_empty());
+    }
+
+    #[rstest]
+    #[case::state(None)]
+    #[case::new_account(Some(None))]
+    #[case::funded_account(Some(Some(AccountInfo::from_balance(U256::from(1)))))]
+    fn accounts_created_and_destroyed_in_one_change_wake_no_storage_blockers(
+        #[values(1, 32)] threshold: usize,
+        #[case] previous_info: Option<Option<AccountInfo>>,
+    ) {
+        let address = Address::with_last_byte(1);
+        let mut index = ParkedPredicateIndex::new(threshold);
+        for slot in [0, 1] {
+            let predicate = ValidityPredicate::Storage {
+                address,
+                slot: U256::from(slot),
+                mask: U256::MAX,
+                op: ValidityOperator::GreaterThan,
+                value: U256::from(10),
+            };
+            index.park(B256::with_last_byte(slot), (), predicate);
+        }
+
+        let effects = previous_info.map_or_else(
+            || {
+                // The transaction wrote slot 0 before destroying the account it created.
+                let mut account = Account::default();
+                account.mark_created();
+                account.mark_selfdestruct();
+                account.storage.insert(
+                    U256::ZERO,
+                    EvmStorageSlot::new_changed(U256::ZERO, U256::from(11), Default::default()),
+                );
+                index.affected_by_state(&EvmState::from_iter([(address, account)]))
+            },
+            |previous_info| {
+                index.affected_by_transitions(&TransitionState::single(
+                    address,
+                    TransitionAccount {
+                        status: AccountStatus::Destroyed,
+                        storage_was_destroyed: true,
+                        previous_info,
+                        ..Default::default()
+                    },
+                ))
+            },
+        );
+        assert_eq!(effects, StateChangeEffects::default());
+    }
+
+    #[rstest]
+    #[case::new_account(None)]
+    #[case::funded_account(Some(AccountInfo::from_balance(U256::from(1))))]
+    fn recreated_accounts_wake_only_their_written_storage_blockers(
+        #[values(1, 32)] threshold: usize,
+        #[case] previous_info: Option<AccountInfo>,
+    ) {
+        let address = Address::with_last_byte(1);
+        let mut index = ParkedPredicateIndex::new(threshold);
+        for slot in [0, 1] {
+            let predicate = ValidityPredicate::Storage {
+                address,
+                slot: U256::from(slot),
+                mask: U256::MAX,
+                op: ValidityOperator::GreaterThan,
+                value: U256::from(10),
+            };
+            index.park(B256::with_last_byte(slot), (), predicate);
+        }
+
+        // Pre-execution destroyed the account, then re-created it and wrote slot 0.
+        let effects = index.affected_by_transitions(&TransitionState::single(
+            address,
+            TransitionAccount {
+                status: AccountStatus::DestroyedChanged,
+                storage_was_destroyed: true,
+                previous_info,
+                info: Some(AccountInfo { nonce: 1, ..Default::default() }),
+                storage: [(U256::ZERO, StorageSlot::new_changed(U256::ZERO, U256::from(11)))]
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            },
+        ));
+        assert_eq!(effects.affected_transactions, vec![B256::with_last_byte(0)]);
     }
 }

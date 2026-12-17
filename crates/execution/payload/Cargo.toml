@@ -57,7 +57,6 @@ base-common-rpc-types-engine = { workspace = true, features = ["serde", "reth"] 
 # misc
 serde.workspace = true
 tracing.workspace = true
-parking_lot.workspace = true
 thiserror.workspace = true
 serde_json.workspace = true
 derive_more.workspace = true
@@ -67,12 +66,14 @@ moka = { workspace = true, features = ["sync"] }
 
 [dev-dependencies]
 rstest.workspace = true
-reth-provider.workspace = true
+base-test-utils.workspace = true
 crossbeam-channel.workspace = true
 reth-ethereum-forks.workspace = true
 base-execution-chainspec.workspace = true
 metrics-exporter-prometheus.workspace = true
 reth-revm = { workspace = true, features = ["test-utils"] }
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+reth-provider = { workspace = true, features = ["test-utils"] }
 base-observability-events = { workspace = true, features = ["test-utils"] }
 criterion.workspace = true
 tempfile.workspace = true
@@ -108,14 +109,6 @@ harness = false
 
 [[bench]]
 name = "rejection_cache"
-harness = false
-
-[[bench]]
-name = "resting_carry"
-harness = false
-
-[[bench]]
-name = "native_resting_sweep"
 harness = false
 
 [features]

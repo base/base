@@ -47,7 +47,8 @@ alloy-rpc-types-engine.workspace = true
 alloy-chains = { workspace = true, features = ["std"] }
 
 # networking
-discv5 = { workspace = true, features = ["libp2p"] }
+discv5.workspace = true
+enr = { workspace = true, features = ["k256"] }
 reqwest = { workspace = true, default-features = true }
 libp2p = { workspace = true, features = ["secp256k1", "macros", "tokio", "tcp", "noise", "gossipsub", "ping", "yamux", "identify"] }
 
@@ -76,6 +77,7 @@ serde_json = { workspace = true, features = ["std"] }
 rstest.workspace = true
 httpmock.workspace = true
 tempfile.workspace = true
+metrics-exporter-prometheus.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
 [features]

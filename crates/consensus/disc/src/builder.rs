@@ -4,7 +4,8 @@ use std::net::IpAddr;
 
 use alloy_rlp::Encodable;
 use base_consensus_peers::{BaseEnr, BootNodes, BootStoreFile};
-use discv5::{Config, Discv5, Enr, enr::k256};
+use discv5::{Config, Discv5, Enr};
+use enr::k256;
 use tokio::time::Duration;
 
 use crate::{Discv5BuilderError, Discv5Driver};
@@ -15,9 +16,9 @@ pub struct LocalNode {
     /// The keypair to use for the local node. Should match the keypair used by the
     /// gossip service.
     pub signing_key: k256::ecdsa::SigningKey,
-    /// The IP address to advertise.
+    /// The IP address to advertise. An unspecified address selects only the port family.
     pub ip: IpAddr,
-    /// The TCP port to advertise.
+    /// The TCP port to advertise. Zero asks gossip to supply the bound port at startup.
     pub tcp_port: u16,
     /// Fallback UDP port.
     pub udp_port: u16,
@@ -51,19 +52,22 @@ impl LocalNode {
     /// broadcast to the other nodes in the network. See
     /// [the op-node implementation](https://github.com/ethereum-optimism/optimism/blob/174e55f0a1e73b49b80a561fd3fedd4fea5770c6/op-node/p2p/discovery.go#L61-L97)
     /// for the go equivalent.
-    pub fn build_enr(self, chain_id: u64) -> Result<Enr, discv5::enr::Error> {
+    pub fn build_enr(self, chain_id: u64) -> Result<Enr, enr::Error> {
         let base_enr = BaseEnr::from_chain_id(chain_id);
         let mut base_enr_data = Vec::new();
         base_enr.encode(&mut base_enr_data);
 
         let mut enr_builder = Enr::builder();
         enr_builder.add_value_rlp(BaseEnr::OPSTACK_ENR_KEY, base_enr_data.into());
+        if !self.ip.is_unspecified() {
+            enr_builder.ip(self.ip);
+        }
         match self.ip {
-            IpAddr::V4(addr) => {
-                enr_builder.ip4(addr).tcp4(self.tcp_port).udp4(self.udp_port);
+            IpAddr::V4(_) => {
+                enr_builder.tcp4(self.tcp_port).udp4(self.udp_port);
             }
-            IpAddr::V6(addr) => {
-                enr_builder.ip6(addr).tcp6(self.tcp_port).udp6(self.udp_port);
+            IpAddr::V6(_) => {
+                enr_builder.tcp6(self.tcp_port).udp6(self.udp_port);
             }
         }
 
@@ -174,12 +178,32 @@ impl Discv5Builder {
 
 #[cfg(test)]
 mod tests {
-    use std::net::{IpAddr, Ipv4Addr};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
     use base_consensus_peers::EnrValidation;
-    use discv5::{ConfigBuilder, ListenConfig, enr::CombinedKey};
+    use discv5::{ConfigBuilder, ListenConfig};
+    use enr::CombinedKey;
 
     use super::*;
+
+    #[test]
+    fn local_enr_omits_wildcards_but_keeps_the_port_family() {
+        let CombinedKey::Secp256k1(key) = CombinedKey::generate_secp256k1() else { unreachable!() };
+        for (ip, expected) in
+            [(Ipv4Addr::UNSPECIFIED, None), (Ipv4Addr::LOCALHOST, Some(Ipv4Addr::LOCALHOST))]
+        {
+            let enr = LocalNode::new(key.clone(), ip.into(), 9222, 9223).build_enr(10).unwrap();
+            assert_eq!((enr.ip4(), enr.tcp4(), enr.udp4()), (expected, Some(9222), Some(9223)));
+            assert_eq!((enr.ip6(), enr.tcp6(), enr.udp6()), (None, None, None));
+        }
+        for (ip, expected) in
+            [(Ipv6Addr::UNSPECIFIED, None), (Ipv6Addr::LOCALHOST, Some(Ipv6Addr::LOCALHOST))]
+        {
+            let enr = LocalNode::new(key.clone(), ip.into(), 9222, 9223).build_enr(10).unwrap();
+            assert_eq!((enr.ip6(), enr.tcp6(), enr.udp6()), (expected, Some(9222), Some(9223)));
+            assert_eq!((enr.ip4(), enr.tcp4(), enr.udp4()), (None, None, None));
+        }
+    }
 
     #[test]
     fn test_builds_valid_enr() {

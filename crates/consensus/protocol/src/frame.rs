@@ -352,7 +352,7 @@ mod tests {
         let mut encoded = frame.encode();
         let is_last_index = encoded.len() - 1;
 
-        for byte in [2, 0x80, 0xFF] {
+        for byte in 2..=u8::MAX {
             encoded[is_last_index] = byte;
             let err = Frame::decode(&encoded).unwrap_err();
             assert_eq!(err, FrameDecodingError::InvalidIsLast(byte));

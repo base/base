@@ -79,7 +79,7 @@ impl GuardMetrics {
         }
     }
 
-    /// Records stale admission records reclaimed by canonical reconciliation.
+    /// Records stale admission records reclaimed by reconciliation against the stores.
     pub fn record_reconcile_releases(count: usize) {
         if count > 0 {
             Self::invalidated("reconcile").increment(count as u64);

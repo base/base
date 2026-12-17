@@ -61,6 +61,7 @@ pub enum ConsensusCommands {
     Bootnode(Bootnode),
 
     /// Print the deterministic ENR for a consensus bootnode.
+    /// Requires a concrete `--p2p.advertise.ip` or `--p2p.listen.ip`.
     #[command(name = "bootnode-enr")]
     BootnodeEnr(BootnodeEnr),
 }

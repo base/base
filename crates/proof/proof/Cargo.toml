@@ -3,6 +3,8 @@ name = "base-proof"
 description = "Base Proof SDK"
 version.workspace = true
 edition.workspace = true
+# Compiled into the SP1 guest ELFs by SP1 rustc 1.96; see etc/just/succinct.just.
+rust-version = "1.96"
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
@@ -95,3 +97,6 @@ std = [
 ]
 # Base transactions without Tokio. Off in guests until Everest; do not pair with `metrics`.
 evm-std = [ "base-common-evm/std" ]
+# Builds blst, linked through c-kzg under `std`, in portable mode: it picks CPU instructions
+# at run time instead of probing the build machine's CPU.
+portable = [ "c-kzg?/portable" ]

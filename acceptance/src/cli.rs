@@ -392,7 +392,7 @@ impl CliRun {
                 return Ok(ancestor.into());
             }
         }
-        bail!("could not locate repository root")
+        bail!("could not locate repository root");
     }
 
     /// Reads the current Git revision and dirty state.

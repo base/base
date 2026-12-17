@@ -396,7 +396,7 @@ impl DevnetConfig {
         let DevnetL2State::Snapshot(snapshot) = &self.l2_state else { return Ok(()) };
 
         if self.l1_mode != DevnetL1Mode::None {
-            bail!("snapshot-backed L2 state requires L1-free mode")
+            bail!("snapshot-backed L2 state requires L1-free mode");
         }
         ensure!(
             snapshot.expected_chain_id == self.l2_chain_id,

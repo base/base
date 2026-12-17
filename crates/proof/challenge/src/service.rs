@@ -18,7 +18,7 @@ use base_proof_contracts::{
     AnchorStateRegistryContractClient, DisputeGameFactoryClient, DisputeGameFactoryContractClient,
     resolve_intervals,
 };
-use base_proof_rpc::{L1Client, L1ClientConfig, L1Provider, L2Client, L2ClientConfig, L2Provider};
+use base_proof_rpc::{L1Client, L1Provider, L2Client, L2Provider, RpcClientConfig};
 use base_prover_service_client::{ProofRequesterClient, ProverServiceClientConfig};
 use base_runtime::TokioRuntime;
 use base_tx_manager::{BaseTxMetrics, SimpleTxManager};
@@ -149,7 +149,7 @@ impl ChallengerService {
         let anchor_registry_client: Arc<dyn AnchorStateRegistryClient> =
             Arc::new(anchor_registry_client);
 
-        let l2_client = Arc::new(L2Client::new(L2ClientConfig::new(config.l2_eth_rpc.clone()))?);
+        let l2_client = Arc::new(L2Client::new(RpcClientConfig::new(config.l2_eth_rpc.clone()))?);
         info!(endpoint = %config.l2_eth_rpc, "L2 client initialized");
 
         let proof_requester_config = ProverServiceClientConfig::new(config.zk_rpc_url.to_string())
@@ -157,7 +157,7 @@ impl ChallengerService {
         let proof_requester = Arc::new(ProofRequesterClient::connect(&proof_requester_config)?);
         info!(endpoint = %config.zk_rpc_url, "Prover-service requester client initialized");
 
-        let l1_client = L1Client::new(L1ClientConfig::new(l1_rpc_url.clone()))
+        let l1_client = L1Client::new(RpcClientConfig::new(l1_rpc_url.clone()))
             .map_err(|e| eyre::eyre!("failed to create L1 client: {e}"))?;
         let l1_provider: Arc<dyn L1Provider> = Arc::new(l1_client);
 

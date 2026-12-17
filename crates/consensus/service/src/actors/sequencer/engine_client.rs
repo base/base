@@ -6,7 +6,6 @@ use async_trait::async_trait;
 use base_common_rpc_types_engine::BaseExecutionPayloadEnvelope;
 use base_consensus_engine::EngineState;
 use base_protocol::{AttributesWithParent, L2BlockInfo};
-use derive_more::Constructor;
 use tokio::sync::{mpsc, watch};
 
 use crate::{
@@ -142,7 +141,7 @@ impl<T: SequencerEngineClient> SequencerEngineClient for Arc<T> {
 
 /// Queue-based implementation of the [`SequencerEngineClient`] trait. This handles all
 /// channel-based communication.
-#[derive(Constructor, Debug)]
+#[derive(Debug)]
 pub struct QueuedSequencerEngineClient {
     /// A channel to use to send the `EngineActor` requests.
     pub engine_actor_request_tx: mpsc::Sender<EngineActorRequest>,
@@ -153,6 +152,15 @@ pub struct QueuedSequencerEngineClient {
 }
 
 impl QueuedSequencerEngineClient {
+    /// Creates a new [`QueuedSequencerEngineClient`].
+    pub const fn new(
+        engine_actor_request_tx: mpsc::Sender<EngineActorRequest>,
+        unsafe_head_rx: watch::Receiver<L2BlockInfo>,
+        engine_state_rx: watch::Receiver<EngineState>,
+    ) -> Self {
+        Self { engine_actor_request_tx, unsafe_head_rx, engine_state_rx }
+    }
+
     async fn send_reset(&self, origin: ResetOrigin, reason: ResetReason) -> EngineClientResult<()> {
         let (result_tx, mut result_rx) = mpsc::channel(1);
 

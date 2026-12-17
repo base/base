@@ -13,7 +13,10 @@
 
 use std::{net::SocketAddr, num::NonZeroU64, time::Duration};
 
-use base_prover_service::{ProverServiceServer, ServerConfig, WorkerApiConfig, WorkerQueueConfig};
+use base_prover_service::{
+    ProverServiceServer, ServerConfig, WORKER_CLAIMS_AGE_EXCEEDED, WorkerApiConfig,
+    WorkerQueueConfig,
+};
 use base_prover_service_db::{
     ApiProofType, ClaimProofJob, CreateProofRequest, DatabaseConfig, ProofRequestRepo,
     ProofStatus as DbProofStatus, ZkVmKind,
@@ -30,6 +33,11 @@ use jsonrpsee::{
     http_client::{HttpClient, HttpClientBuilder},
     server::{Server, ServerHandle},
 };
+use metrics_util::{
+    MetricKind,
+    debugging::{DebugValue, DebuggingRecorder},
+};
+use sqlx::PgPool;
 use uuid::Uuid;
 
 /// Proof request retry cap; must match prover `MAX_PROOF_RETRIES` default (`3`).
@@ -40,6 +48,10 @@ const ERROR_FAILED_PRECONDITION: i32 = -32017;
 /// Mirror of the server-side `NOT_FOUND` JSON-RPC error code.
 const ERROR_NOT_FOUND: i32 = -32004;
 
+/// ZK claim-age cap for the claim-age test (1 hour), equal to the server's default
+/// max lock duration so the config stays valid.
+const SHORT_MAX_ZK_CLAIM_AGE_SECONDS: u32 = 3600;
+
 /// Assert that a worker RPC error carries the expected non-retryable code.
 #[track_caller]
 fn assert_rpc_error_code(err: &ClientError, expected_code: i32) {
@@ -49,16 +61,17 @@ fn assert_rpc_error_code(err: &ClientError, expected_code: i32) {
     }
 }
 
-async fn test_repo() -> ProofRequestRepo {
+async fn test_pool() -> PgPool {
     let url = std::env::var("DATABASE_URL")
         .unwrap_or_else(|_| "postgres://prover:prover@localhost:5433/prover".to_string());
-    let pool =
-        DatabaseConfig { url, max_connections: 5, connection_timeout: Duration::from_secs(5) }
-            .init_pool()
-            .await
-            .expect("failed to connect to test database; is Postgres running?");
+    DatabaseConfig { url, max_connections: 5, connection_timeout: Duration::from_secs(5) }
+        .init_pool()
+        .await
+        .expect("failed to connect to test database; is Postgres running?")
+}
 
-    ProofRequestRepo::new(pool)
+async fn test_repo() -> ProofRequestRepo {
+    ProofRequestRepo::new(test_pool().await)
 }
 
 /// In-process JSON-RPC server serving both requester and worker APIs.
@@ -69,9 +82,13 @@ struct RunningServer {
 
 impl RunningServer {
     async fn spawn(repo: ProofRequestRepo) -> Self {
+        Self::spawn_with_worker_config(repo, WorkerApiConfig::default()).await
+    }
+
+    async fn spawn_with_worker_config(repo: ProofRequestRepo, worker: WorkerApiConfig) -> Self {
         let config = ServerConfig {
             max_proof_retries: TEST_MAX_PROOF_RETRIES,
-            worker: WorkerApiConfig::default(),
+            worker,
             worker_queue: WorkerQueueConfig::default(),
         };
         let server = ProverServiceServer::new(repo, config);
@@ -110,6 +127,7 @@ async fn drain_claimable_compressed_jobs(repo: &ProofRequestRepo) {
         zk_backends: vec![ZkBackend::Cluster],
         lock_duration_seconds: 3600,
         max_attempts: u32::MAX,
+        abandon_cooldown_base_seconds: WorkerQueueConfig::DEFAULT_ABANDON_COOLDOWN_BASE_SECONDS,
     };
 
     while repo
@@ -285,6 +303,111 @@ async fn worker_claim_heartbeat_submit_round_trip() {
     assert_eq!(stored.status, DbProofStatus::Succeeded);
     assert!(stored.result_payload.is_some(), "submitted result payload should be persisted");
     assert_eq!(stored.submitted_by_worker_id.as_deref(), Some("worker-e2e-reclaim"));
+
+    server.shutdown().await;
+}
+
+/// Sum of the claim-age-exceeded counter across all label sets in `recorder`.
+fn claim_age_exceeded_count(recorder: &DebuggingRecorder) -> u64 {
+    recorder
+        .snapshotter()
+        .snapshot()
+        .into_vec()
+        .into_iter()
+        .filter_map(|(key, _, _, value)| {
+            if key.kind() != MetricKind::Counter || key.key().name() != WORKER_CLAIMS_AGE_EXCEEDED {
+                return None;
+            }
+            match value {
+                DebugValue::Counter(value) => Some(value),
+                _ => None,
+            }
+        })
+        .sum()
+}
+
+// A current-thread runtime runs the server's request tasks on the test thread, so the
+// thread-local recorder below sees the handler's metrics without a process-global one.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL)"]
+async fn worker_heartbeat_past_max_claim_age_ends_claim() {
+    let recorder = DebuggingRecorder::new();
+    let _recorder_guard = metrics::set_default_local_recorder(&recorder);
+
+    let pool = test_pool().await;
+    let repo = ProofRequestRepo::new(pool.clone());
+    drain_claimable_compressed_jobs(&repo).await;
+
+    let session_id = Uuid::new_v4().to_string();
+    repo.create_for_worker_queue(compressed_request(&session_id, 20), TEST_MAX_PROOF_RETRIES, true)
+        .await
+        .expect("seeding the worker queue should succeed");
+
+    let defaults = WorkerApiConfig::default();
+    let worker = WorkerApiConfig::new(
+        defaults.default_lock_duration_seconds,
+        defaults.max_lock_duration_seconds,
+        defaults.max_tee_claim_age_seconds,
+        SHORT_MAX_ZK_CLAIM_AGE_SECONDS,
+    );
+    let server = RunningServer::spawn_with_worker_config(repo, worker).await;
+
+    let claimed = server
+        .client
+        .get_next_proof(worker_claim("worker-e2e-aged"))
+        .await
+        .expect("get_next_proof should succeed")
+        .job
+        .expect("a claimable compressed job should be returned");
+    assert_eq!(claimed.session_id, session_id);
+    let lock_id = claimed.lock_id.expect("a claimed job carries a lock id");
+
+    // Age the claim past the ZK cap while its lease is still live.
+    sqlx::query(
+        "UPDATE proof_requests \
+         SET claimed_at = NOW() - ($2)::double precision * INTERVAL '1 second' \
+         WHERE COALESCE(session_id, id::text) = $1",
+    )
+    .bind(&session_id)
+    .bind(2 * i64::from(SHORT_MAX_ZK_CLAIM_AGE_SECONDS))
+    .execute(&pool)
+    .await
+    .expect("backdating the claim should succeed");
+
+    // The first heartbeat ends the claim; the repeat reports the same non-retryable error.
+    for attempt in ["first", "repeat"] {
+        let err = server
+            .client
+            .heartbeat(HeartbeatRequest {
+                session_id: session_id.clone(),
+                lock_id: lock_id.clone(),
+                worker_id: "worker-e2e-aged".to_owned(),
+                lock_duration_seconds: 60,
+            })
+            .await
+            .expect_err("a heartbeat past the maximum claim age must be rejected");
+        assert_rpc_error_code(&err, ERROR_FAILED_PRECONDITION);
+        let ClientError::Call(call) = &err else {
+            unreachable!("assert_rpc_error_code accepts only call errors");
+        };
+        assert!(
+            call.message().contains("claim has exceeded its maximum age"),
+            "{attempt} heartbeat returned an unexpected message: {}",
+            call.message()
+        );
+    }
+    assert_eq!(claim_age_exceeded_count(&recorder), 1, "only the ending heartbeat counts");
+
+    let reclaimed = server
+        .client
+        .get_next_proof(worker_claim("worker-e2e-aged-reclaim"))
+        .await
+        .expect("get_next_proof should succeed")
+        .job
+        .expect("a claim ended for age should be reclaimable at once");
+    assert_eq!(reclaimed.session_id, session_id);
+    assert_eq!(reclaimed.worker_id.as_deref(), Some("worker-e2e-aged-reclaim"));
+    assert_ne!(reclaimed.lock_id.as_deref(), Some(lock_id.as_str()));
 
     server.shutdown().await;
 }

@@ -13,21 +13,18 @@ mod server;
 pub use server::PreimageServer;
 
 mod handler;
-pub use handler::{handle_hint, parse_blob_hint};
+pub use handler::{PAYLOAD_WITNESS_RPC_TIMEOUT, handle_hint, parse_blob_hint};
 
 mod kv;
-#[cfg(feature = "disk")]
-pub use kv::DiskKeyValueStore;
 pub use kv::{
-    BootKeyValueStore, KeyValueStore, MemoryKeyValueStore, SharedKeyValueStore, SplitKeyValueStore,
-    store_ordered_trie,
+    BootKeyValueStore, KeyValueStore, MemoryKeyValueStore, SharedKeyValueStore, store_ordered_trie,
 };
 
 mod recording;
 pub use recording::RecordingOracle;
 
 mod backend;
-pub use backend::{OfflineHostBackend, OnlineHostBackend};
+pub use backend::OnlineHostBackend;
 
 mod metrics;
 #[cfg(feature = "metrics")]
@@ -36,8 +33,3 @@ pub use metrics::{Metrics, NoopProofGuard};
 
 mod service;
 pub use service::{ProverError, ProverService};
-
-#[cfg(feature = "precompiles")]
-mod precompiles;
-#[cfg(feature = "precompiles")]
-pub use precompiles::execute;

@@ -30,11 +30,11 @@ base-balance-monitor.workspace = true
 # Proof
 base-proof-rpc.workspace = true
 base-optimism-rpc.workspace = true
+base-proof-primitives.workspace = true
 base-proof-contracts.workspace = true
 base-proof-submission.workspace = true
 base-prover-service-client.workspace = true
 base-prover-service-protocol.workspace = true
-base-proof-primitives = { workspace = true, features = ["rpc-client"] }
 
 # JSON-RPC
 jsonrpsee = { workspace = true, features = ["server"] }
@@ -72,6 +72,7 @@ base-health = { workspace = true, features = ["axum-server"] }
 # Misc
 url.workspace = true
 humantime.workspace = true
+derive_more = { workspace = true, features = ["debug"] }
 
 [dev-dependencies]
 mockall.workspace = true
@@ -80,7 +81,8 @@ alloy-consensus.workspace = true
 alloy-rpc-types-eth.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 metrics-util = { workspace = true, features = ["debugging"] }
-base-common-genesis = { workspace = true, features = ["serde"] }
+base-tx-manager = { workspace = true, features = ["test-utils"] }
+base-proof-contracts = { workspace = true, features = ["test-utils"] }
 base-proof-primitives = { workspace = true, features = ["test-utils"] }
 
 [features]

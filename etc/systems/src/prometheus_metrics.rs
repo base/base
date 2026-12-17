@@ -26,13 +26,6 @@ const VISUALIZER_METRICS: &[&str] = &[
     "reth_base_builder_predicate_bucket_wakeups_avg",
     "reth_base_builder_predicate_slots_loaded_total_avg",
     "reth_base_builder_predicate_slots_loaded_unique_avg",
-    "reth_base_builder_resting_predicate_carried_avg",
-    "reth_base_builder_resting_predicate_carried_parked_total",
-    "reth_base_builder_resting_predicate_carry_released_total_reason_block_number",
-    "reth_base_builder_resting_predicate_carry_released_total_reason_pre_block_state",
-    "reth_base_builder_resting_predicate_carry_released_total_reason_unseen",
-    "reth_base_builder_resting_predicate_carry_resets_total",
-    "reth_base_builder_resting_predicate_parked_total",
     "reth_base_builder_payload_transaction_simulation_duration_avg",
     "reth_base_builder_sequencer_tx_duration_avg",
     "reth_base_builder_state_root_calculation_duration_avg",
@@ -96,6 +89,7 @@ const VISUALIZER_METRICS: &[&str] = &[
     "reth_tree_root_sparse_trie_total_duration_histogram_avg",
     "reth_txpool_validity_admitted_outcome_added",
     "reth_txpool_validity_admitted_outcome_replaced",
+    "reth_txpool_validity_dormant_transactions",
 ];
 
 #[derive(Debug, Clone, Copy)]
@@ -486,10 +480,8 @@ reth_base_builder_validity_predicate_eval_duration_per_block_count 2
 # TYPE reth_base_builder_validity_predicate_evaluations_total counter
 reth_base_builder_validity_predicate_evaluations_total{outcome="matched"} 10
 reth_base_builder_validity_predicate_evaluations_total{outcome="not_satisfied"} 40
-# TYPE reth_base_builder_resting_predicate_parked_total counter
-reth_base_builder_resting_predicate_parked_total 100
-# TYPE reth_base_builder_resting_predicate_carry_released_total counter
-reth_base_builder_resting_predicate_carry_released_total{reason="pre_block_state"} 5
+# TYPE reth_txpool_validity_dormant_transactions gauge
+reth_txpool_validity_dormant_transactions 100
 "#,
         );
         let current = PrometheusSnapshot::parse(
@@ -499,13 +491,8 @@ reth_base_builder_validity_predicate_eval_duration_per_block_count 4
 # TYPE reth_base_builder_validity_predicate_evaluations_total counter
 reth_base_builder_validity_predicate_evaluations_total{outcome="matched"} 13
 reth_base_builder_validity_predicate_evaluations_total{outcome="not_satisfied"} 60
-# TYPE reth_base_builder_resting_predicate_parked_total counter
-reth_base_builder_resting_predicate_parked_total 180
-# TYPE reth_base_builder_resting_predicate_carry_released_total counter
-reth_base_builder_resting_predicate_carry_released_total{reason="pre_block_state"} 7
-# TYPE reth_base_builder_resting_predicate_carried histogram
-reth_base_builder_resting_predicate_carried_sum 90
-reth_base_builder_resting_predicate_carried_count 2
+# TYPE reth_txpool_validity_dormant_transactions gauge
+reth_txpool_validity_dormant_transactions 90
 "#,
         );
         let delta = current.delta(&previous);
@@ -513,12 +500,7 @@ reth_base_builder_resting_predicate_carried_count 2
             ("reth_base_builder_validity_predicate_eval_duration_per_block_avg", 0.15),
             ("reth_base_builder_validity_predicate_evaluations_total_outcome_matched", 3.0),
             ("reth_base_builder_validity_predicate_evaluations_total_outcome_not_satisfied", 20.0),
-            ("reth_base_builder_resting_predicate_parked_total", 80.0),
-            (
-                "reth_base_builder_resting_predicate_carry_released_total_reason_pre_block_state",
-                2.0,
-            ),
-            ("reth_base_builder_resting_predicate_carried_avg", 45.0),
+            ("reth_txpool_validity_dormant_transactions", 90.0),
         ];
         for (name, value) in expected {
             assert!(

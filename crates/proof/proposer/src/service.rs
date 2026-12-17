@@ -18,9 +18,7 @@ use base_proof_contracts::{
     AggregateVerifierClient, AggregateVerifierContractClient, AnchorStateRegistryClient,
     AnchorStateRegistryContractClient, DisputeGameFactoryClient, DisputeGameFactoryContractClient,
 };
-use base_proof_rpc::{
-    L1Client, L1ClientConfig, L2Client, L2ClientConfig, RollupClient, RollupClientConfig,
-};
+use base_proof_rpc::{L1Client, L2Client, RollupClient, RpcClientConfig};
 use base_prover_service_client::{
     ProofRequesterClient, ProofRequesterProvider, ProverServiceClientConfig,
 };
@@ -97,9 +95,15 @@ impl ProposerService {
         let health_handle = tokio::spawn(health_server.serve(Arc::clone(&ready), cancel.clone()));
 
         let (driver_handle, admin_server, balance_monitor_handle) =
-            match Self::start_components(config, cancel).await {
-                Ok(started) => started,
-                Err(err) => {
+            match cancel.run_until_cancelled(Self::start_components(config, cancel)).await {
+                Some(Ok(started)) => started,
+                None => {
+                    info!("Shutdown signal received during startup, aborting initialization");
+                    Self::log_health_shutdown_result(health_handle.await);
+                    info!("Service stopped");
+                    return Ok(());
+                }
+                Some(Err(err)) => {
                     cancel.cancel();
                     Self::log_health_shutdown_result(health_handle.await);
                     return Err(err);
@@ -132,28 +136,29 @@ impl ProposerService {
         cancel: &CancellationToken,
     ) -> Result<(Arc<dyn ProposerDriverControl>, Option<ServerHandle>, Option<JoinHandle<()>>)>
     {
-        let l1_config = L1ClientConfig::new(config.l1_eth_rpc.clone())
+        let l1_config = RpcClientConfig::new(config.l1_eth_rpc.clone())
             .with_timeout(config.rpc_timeout)
             .with_retry_config(config.retry)
             .with_skip_tls_verify(config.skip_tls_verify)
             .with_metrics_prefix("base_proposer");
         let l1_client = Arc::new(L1Client::new(l1_config)?);
-        info!(endpoint = %config.l1_eth_rpc, "L1 client initialized");
+        info!(endpoint = %config.l1_eth_rpc.origin().ascii_serialization(), "L1 client initialized");
 
-        let l2_config = L2ClientConfig::new(config.l2_eth_rpc.clone())
+        let l2_config = RpcClientConfig::new(config.l2_eth_rpc.clone())
             .with_timeout(config.rpc_timeout)
             .with_retry_config(config.retry)
             .with_skip_tls_verify(config.skip_tls_verify)
             .with_metrics_prefix("base_proposer");
         let l2_client = Arc::new(L2Client::new(l2_config)?);
-        info!(endpoint = %config.l2_eth_rpc, "L2 client initialized");
+        info!(endpoint = %config.l2_eth_rpc.origin().ascii_serialization(), "L2 client initialized");
 
-        let rollup_config = RollupClientConfig::new(config.rollup_rpc.clone())
+        let rollup_config = RpcClientConfig::new(config.rollup_rpc.clone())
             .with_timeout(config.rpc_timeout)
             .with_retry_config(config.retry)
-            .with_skip_tls_verify(config.skip_tls_verify);
+            .with_skip_tls_verify(config.skip_tls_verify)
+            .with_metrics_prefix("base_proposer");
         let rollup_client = Arc::new(RollupClient::new(rollup_config)?);
-        info!(endpoint = %config.rollup_rpc, "Rollup client initialized");
+        info!(endpoint = %config.rollup_rpc.origin().ascii_serialization(), "Rollup client initialized");
 
         let prover_service_config = ProverServiceClientConfig::new(config.prover_rpc.to_string())
             .with_request_timeout(config.rpc_timeout)
@@ -161,7 +166,10 @@ impl ProposerService {
         let proof_requester = ProofRequesterClient::connect(&prover_service_config)
             .wrap_err("failed to create prover-service requester client")?;
         let proof_requester: Arc<dyn ProofRequesterProvider> = Arc::new(proof_requester);
-        info!(endpoint = %config.prover_rpc, "Prover-service requester client initialized");
+        info!(
+            endpoint = %config.prover_rpc.origin().ascii_serialization(),
+            "Prover-service requester client initialized"
+        );
 
         let read_provider = l1_client.provider().clone();
         let anchor_registry: Arc<dyn AnchorStateRegistryClient> =
@@ -322,7 +330,6 @@ impl ProposerService {
         };
 
         if let Err(e) = driver_handle.start_proposer().await {
-            cancel.cancel();
             if let Some(admin_server) = admin_server {
                 let _ = admin_server.stop();
                 admin_server.stopped().await;
@@ -438,10 +445,12 @@ mod tests {
     };
 
     use base_health::HealthServer;
+    use clap::Parser;
+    use tokio::{net::TcpListener, sync::Notify};
     use tokio_util::sync::CancellationToken;
 
     use super::*;
-    use crate::driver::MockProposerDriverControl;
+    use crate::{cli::Cli, driver::MockProposerDriverControl};
 
     fn expect_stop_driver() -> MockProposerDriverControl {
         let mut driver = MockProposerDriverControl::new();
@@ -612,5 +621,71 @@ mod tests {
         .expect_err("health panic must fail the service");
         assert!(err.to_string().contains("health server task panicked"), "got: {err}");
         assert!(cancel.is_cancelled());
+    }
+
+    fn dry_run_test_config(l1_rpc: &str) -> ProposerConfig {
+        let cli = Cli::try_parse_from([
+            "proposer",
+            "--dry-run",
+            "--prover-rpc",
+            "http://127.0.0.1:1",
+            "--l1-eth-rpc",
+            l1_rpc,
+            "--l2-eth-rpc",
+            "http://127.0.0.1:1",
+            "--rollup-rpc",
+            "http://127.0.0.1:1",
+            "--anchor-state-registry-addr",
+            "0x1234567890123456789012345678901234567890",
+            "--dispute-game-factory-addr",
+            "0x2234567890123456789012345678901234567890",
+            "--game-type",
+            "1",
+            "--rpc-timeout",
+            "30s",
+            "--rpc-max-retries",
+            "0",
+        ])
+        .expect("parse test proposer CLI");
+        let mut config = ProposerConfig::from_cli(cli).expect("build test proposer config");
+        config.health_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        config
+    }
+
+    #[tokio::test]
+    async fn run_with_cancel_exits_cleanly_when_cancelled_during_startup_rpc() {
+        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .expect("bind stalled L1 listener");
+        let l1_addr = listener.local_addr().expect("stalled L1 addr");
+        let accepted = Arc::new(Notify::new());
+        let accepted_clone = Arc::clone(&accepted);
+        let listener_handle = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.expect("accept startup RPC connection");
+            accepted_clone.notify_one();
+            std::future::pending::<()>().await;
+        });
+
+        let config = dry_run_test_config(&format!("http://{l1_addr}"));
+        let cancel = CancellationToken::new();
+        let run_cancel = cancel.clone();
+        let run_handle =
+            tokio::spawn(
+                async move { ProposerService::run_with_cancel(config, &run_cancel).await },
+            );
+
+        tokio::time::timeout(Duration::from_secs(5), accepted.notified())
+            .await
+            .expect("startup RPC should connect to stalled L1 listener");
+        cancel.cancel();
+
+        let result = tokio::time::timeout(Duration::from_secs(2), run_handle)
+            .await
+            .expect("cancelled startup should return promptly before 30s RPC timeout")
+            .expect("service task should not panic");
+        assert!(result.is_ok(), "cancelled startup should return Ok: {result:?}");
+
+        listener_handle.abort();
+        let _ = listener_handle.await;
     }
 }

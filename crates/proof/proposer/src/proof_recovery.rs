@@ -1,6 +1,6 @@
 //! Recovers proposer onchain state from submitted dispute games.
 
-use std::sync::Arc;
+use std::{num::NonZeroUsize, sync::Arc};
 
 use alloy_primitives::{Address, Bytes};
 use base_optimism_rpc::SyncStatus;
@@ -21,7 +21,7 @@ pub struct ProofRecoveryConfig {
     /// Address used as the parent sentinel when the anchor has no game.
     pub anchor_state_registry_address: Address,
     /// Maximum number of concurrent rollup RPC calls during root fetching.
-    pub scan_concurrency: usize,
+    pub scan_concurrency: NonZeroUsize,
 }
 
 /// Cached result from the last successful recovery walk.
@@ -248,7 +248,7 @@ impl ProofRecovery {
                         .map(|out| out.output_root)
                         .map_err(ProposerError::Rpc)
                 })
-                .buffered(self.config.scan_concurrency)
+                .buffered(self.config.scan_concurrency.get())
                 .try_collect::<Vec<_>>()
                 .await
             {
@@ -333,8 +333,6 @@ mod tests {
     use alloy_primitives::{Address, B256};
     #[cfg(feature = "metrics")]
     use async_trait::async_trait;
-    #[cfg(feature = "metrics")]
-    use base_common_genesis::RollupConfig;
     #[cfg(feature = "metrics")]
     use base_optimism_rpc::{OutputAtBlock, SyncStatus};
     use base_proof_contracts::AnchorRoot;
@@ -480,7 +478,7 @@ mod tests {
             ProofRecoveryConfig {
                 game_type: TEST_GAME_TYPE,
                 anchor_state_registry_address: Address::ZERO,
-                scan_concurrency: 8,
+                scan_concurrency: crate::DriverConfig::DEFAULT_RECOVERY_SCAN_CONCURRENCY,
             },
             Arc::new(MockRollupClient {
                 sync_status: test_sync_status(finalized_head, B256::ZERO),
@@ -1061,9 +1059,6 @@ mod tests {
     #[cfg(feature = "metrics")]
     #[async_trait]
     impl RollupProvider for FailingSyncStatusRollup {
-        async fn rollup_config(&self) -> RpcResult<RollupConfig> {
-            unimplemented!()
-        }
         async fn sync_status(&self) -> RpcResult<SyncStatus> {
             Err(RpcError::Connection("mock sync_status failure".into()))
         }
@@ -1088,7 +1083,7 @@ mod tests {
                     ProofRecoveryConfig {
                         game_type: TEST_GAME_TYPE,
                         anchor_state_registry_address: Address::ZERO,
-                        scan_concurrency: 8,
+                        scan_concurrency: crate::DriverConfig::DEFAULT_RECOVERY_SCAN_CONCURRENCY,
                     },
                     Arc::new(FailingSyncStatusRollup),
                     Arc::new(MockAnchorStateRegistry {
@@ -1120,7 +1115,7 @@ mod tests {
                     ProofRecoveryConfig {
                         game_type: TEST_GAME_TYPE,
                         anchor_state_registry_address: Address::ZERO,
-                        scan_concurrency: 8,
+                        scan_concurrency: crate::DriverConfig::DEFAULT_RECOVERY_SCAN_CONCURRENCY,
                     },
                     Arc::new(MockRollupClient {
                         sync_status: test_sync_status(TEST_BLOCK_INTERVAL, B256::ZERO),

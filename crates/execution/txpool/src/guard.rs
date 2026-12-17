@@ -15,11 +15,11 @@
 
 use alloy_primitives::{
     Address, TxHash, U256,
-    map::{AddressMap, B256Map},
+    map::{AddressMap, AddressSet, B256Map},
 };
 
 use crate::{
-    InflightCounters, InvalidationIndex, InvalidationKey, PayerBook, UnixMillis, WatchSet,
+    FeeCaps, InflightCounters, InvalidationIndex, InvalidationKey, PayerBook, UnixMillis, WatchSet,
 };
 
 /// Default cap on inflight payments per count-limited payer account.
@@ -98,8 +98,8 @@ pub struct Admission {
     pub payer_balance: U256,
     /// The maximum cost this transaction can charge the payer.
     pub max_cost: U256,
-    /// Effective-tip priority used for balance-bounded eviction ordering.
-    pub priority: u128,
+    /// Declared fee caps that rank the transaction for balance-bounded eviction.
+    pub fee_caps: FeeCaps,
     /// The invalidation surfaces this transaction depends on.
     pub watch_set: WatchSet,
 }
@@ -128,6 +128,10 @@ pub struct MempoolGuard {
     payment_counts: InflightCounters,
     payer_books: AddressMap<PayerBook>,
     records: B256Map<(AdmissionRecord, WatchSet)>,
+    /// Payers whose records the pool checked against its stores since the last
+    /// canonical update; see [`Self::payer_records_blocking`]. Holds only
+    /// payers with a tracked transaction.
+    orphan_checked_payers: AddressSet,
     limits: GuardLimits,
 }
 
@@ -149,6 +153,7 @@ impl MempoolGuard {
             payment_counts: InflightCounters::new(),
             payer_books: AddressMap::default(),
             records: B256Map::default(),
+            orphan_checked_payers: AddressSet::default(),
             limits,
         }
     }
@@ -195,6 +200,75 @@ impl MempoolGuard {
         self.records.keys().copied().collect()
     }
 
+    /// Returns `payer`'s tracked transactions, found through the balance watch
+    /// each one places on its payer.
+    #[must_use]
+    pub fn payer_records(&self, payer: Address) -> Vec<TxHash> {
+        self.index
+            .watchers(&InvalidationKey::Balance(payer))
+            .filter(|hash| self.records.get(*hash).is_some_and(|(record, _)| record.payer == payer))
+            .copied()
+            .collect()
+    }
+
+    /// Returns the payer's tracked transactions when the payer's limits leave
+    /// no room for `admission`, and none while there is room. The pool checks
+    /// them against its stores, so a reservation whose transaction left
+    /// unobserved does not get `admission` rejected.
+    ///
+    /// Also returns none once the payer was checked
+    /// ([`Self::mark_payer_checked`]) since the last canonical update
+    /// ([`Self::reset_payer_checks`]). A payer that stays at its limit is then
+    /// rejected without its records being looked up again on every retry. The
+    /// check is remembered per canonical update rather than until the next
+    /// unobserved removal: a pool at capacity evicts on nearly every admission,
+    /// which is when retries at a limit are most frequent, so that would not
+    /// bound the lookups. A reservation orphaned after its payer was checked
+    /// therefore keeps counting until the first admission the payer's limits
+    /// would reject after the next canonical update.
+    #[must_use]
+    pub fn payer_records_blocking(&self, admission: &Admission) -> Vec<TxHash> {
+        let count_full = self.payment_counts.get(&admission.payer) >= self.payment_limit(admission);
+        let balance_full = admission.payer_allowlisted
+            && self
+                .payer_books
+                .get(&admission.payer)
+                .is_some_and(|book| admission.max_cost > book.available());
+        if (!count_full && !balance_full) || self.orphan_checked_payers.contains(&admission.payer) {
+            return Vec::new();
+        }
+        self.payer_records(admission.payer)
+    }
+
+    /// Records that every transaction still tracked for `payer` was found in a
+    /// store, so [`Self::payer_records_blocking`] skips the payer until
+    /// [`Self::reset_payer_checks`]. A payer without tracked transactions is
+    /// not remembered, and is forgotten when its last one is released.
+    pub fn mark_payer_checked(&mut self, payer: Address) {
+        if self.payment_counts.get(&payer) > 0 {
+            self.orphan_checked_payers.insert(payer);
+        }
+    }
+
+    /// Forgets every [`Self::mark_payer_checked`]. Called once per canonical
+    /// update, after which transactions may have left the stores unobserved.
+    pub fn reset_payer_checks(&mut self) {
+        self.orphan_checked_payers.clear();
+    }
+
+    /// Returns `payer`'s tracked transactions when its payer book reserves more
+    /// than `balance`, so that applying `balance` through
+    /// [`Self::on_balance_changed`] would evict, and none otherwise. The pool
+    /// checks them against its stores first, so a reservation whose transaction
+    /// left unobserved is released instead of a pooled transaction evicted.
+    #[must_use]
+    pub fn payer_records_exceeding(&self, payer: Address, balance: U256) -> Vec<TxHash> {
+        if self.payer_books.get(&payer).is_none_or(|book| book.reserved() <= balance) {
+            return Vec::new();
+        }
+        self.payer_records(payer)
+    }
+
     /// Applies the payment admission checks and, on success, registers the
     /// transaction's watch set and charges the payer. A transaction already
     /// tracked is accepted idempotently.
@@ -228,7 +302,7 @@ impl MempoolGuard {
                 .payer_books
                 .entry(admission.payer)
                 .or_insert_with(|| PayerBook::new(admission.payer_balance));
-            !book.try_reserve(admission.hash, admission.max_cost, admission.priority)
+            !book.try_reserve(admission.hash, admission.max_cost, admission.fee_caps)
         } {
             self.payment_counts.decrement(admission.payer);
             // A freshly created, now-empty payer book is pruned to avoid leaking
@@ -297,7 +371,7 @@ impl MempoolGuard {
             self.payer_books
                 .entry(admission.payer)
                 .or_insert_with(|| PayerBook::new(admission.payer_balance))
-                .try_reserve(admission.hash, admission.max_cost, admission.priority)
+                .try_reserve(admission.hash, admission.max_cost, admission.fee_caps)
         };
         // An allowlisted payer whose reservation didn't fit leaves a freshly
         // created, still-empty book behind — prune it so a payer that never
@@ -376,6 +450,9 @@ impl MempoolGuard {
             }
         }
         self.payment_counts.decrement(record.payer);
+        if !self.orphan_checked_payers.is_empty() && self.payment_counts.get(&record.payer) == 0 {
+            self.orphan_checked_payers.remove(&record.payer);
+        }
         self.index.remove(hash, &watch_set);
         true
     }
@@ -424,18 +501,24 @@ impl MempoolGuard {
 
     /// Re-evaluates a payer's balance against its sponsored transactions.
     ///
-    /// * Balance-bounded (allowlisted) payers evict from the low-priority end until
-    ///   `reserved ≤ balance` (an aggregate set constraint).
+    /// * Balance-bounded (allowlisted) payers evict in ascending effective tip
+    ///   at `base_fee` until `reserved ≤ balance` (an aggregate set
+    ///   constraint); see [`PayerBook::set_balance`].
     /// * Other payers (and self-paying senders) drop any individual
     ///   transaction whose max cost now exceeds the balance (per-transaction
     ///   threshold), matching standard EIP-1559 semantics.
     ///
     /// Returns the dropped hashes.
-    pub fn on_balance_changed(&mut self, account: Address, new_balance: U256) -> Vec<TxHash> {
+    pub fn on_balance_changed(
+        &mut self,
+        account: Address,
+        new_balance: U256,
+        base_fee: u64,
+    ) -> Vec<TxHash> {
         let mut dropped = Vec::new();
 
         if let Some(book) = self.payer_books.get_mut(&account) {
-            dropped.extend(book.set_balance(new_balance));
+            dropped.extend(book.set_balance(new_balance, base_fee));
         }
 
         // Per-transaction threshold for unbooked payers/self-pay. Collect
@@ -501,7 +584,7 @@ mod tests {
             payer_allowlisted: false,
             payer_balance: U256::from(1_000_000u64),
             max_cost: U256::from(max_cost),
-            priority: 1,
+            fee_caps: FeeCaps::default(),
             watch_set: WatchSet::new(),
         }
     }
@@ -563,7 +646,7 @@ mod tests {
         assert_eq!(guard.len(), 20);
 
         // A balance drop evicts from the book.
-        assert!(!guard.on_balance_changed(payer, U256::from(500u64)).is_empty());
+        assert!(!guard.on_balance_changed(payer, U256::from(500u64), 0).is_empty());
         for hash in guard.tracked_hashes() {
             assert!(guard.release(&hash));
         }
@@ -674,9 +757,9 @@ mod tests {
         assert!(guard.try_admit(adm).is_ok());
 
         // Balance still covers it: kept.
-        assert!(guard.on_balance_changed(account, U256::from(500u64)).is_empty());
+        assert!(guard.on_balance_changed(account, U256::from(500u64), 0).is_empty());
         // Balance drops below cost: dropped.
-        let dropped = guard.on_balance_changed(account, U256::from(499u64));
+        let dropped = guard.on_balance_changed(account, U256::from(499u64), 0);
         assert_eq!(dropped, vec![hash(1)]);
         assert!(guard.is_empty());
     }
@@ -693,7 +776,7 @@ mod tests {
         };
 
         assert!(guard.try_admit(admission).is_ok());
-        guard.on_balance_changed(watched, U256::from(499u64));
+        guard.on_balance_changed(watched, U256::from(499u64), 0);
     }
 
     #[test]
@@ -796,6 +879,113 @@ mod tests {
     }
 
     #[test]
+    fn payer_records_blocking_lists_a_payers_records_only_once_its_limits_are_reached() {
+        let limits = GuardLimits { payment_limit: 2, ..GuardLimits::default() };
+        let mut guard = MempoolGuard::new(limits);
+        let (payer, other) = (addr(1), addr(2));
+        let paid_by = |h: u8, payer: Address| Admission {
+            watch_set: WatchSet::new().watch(InvalidationKey::Balance(payer)),
+            ..self_pay(h, payer, 10)
+        };
+        guard.try_admit(paid_by(1, payer)).unwrap();
+        guard.try_admit(paid_by(2, other)).unwrap();
+        assert!(guard.payer_records_blocking(&paid_by(3, payer)).is_empty(), "one slot is free");
+
+        guard.try_admit(paid_by(3, payer)).unwrap();
+        let mut blocking = guard.payer_records_blocking(&paid_by(4, payer));
+        blocking.sort_unstable();
+        assert_eq!(blocking, vec![hash(1), hash(3)]);
+        assert!(guard.payer_records_blocking(&paid_by(4, other)).is_empty());
+
+        // An allowlisted payer under its count limit is blocked by its balance.
+        let sponsor = addr(9);
+        let sponsored = |h: u8, cost: u64| Admission {
+            payer: sponsor,
+            payer_allowlisted: true,
+            payer_balance: U256::from(100u64),
+            max_cost: U256::from(cost),
+            watch_set: WatchSet::new().watch(InvalidationKey::Balance(sponsor)),
+            ..self_pay(h, addr(h), cost)
+        };
+        guard.try_admit(sponsored(5, 60)).unwrap();
+        assert!(guard.payer_records_blocking(&sponsored(6, 40)).is_empty(), "40 still fits");
+        assert_eq!(guard.payer_records_blocking(&sponsored(6, 41)), vec![hash(5)]);
+    }
+
+    /// A checked payer is not listed again until the checks are reset, and is
+    /// forgotten once it has no transaction left.
+    #[test]
+    fn payer_records_blocking_skips_a_checked_payer_until_the_checks_are_reset() {
+        let limits = GuardLimits { payment_limit: 2, ..GuardLimits::default() };
+        let mut guard = MempoolGuard::new(limits);
+        let (payer, other) = (addr(1), addr(2));
+        let paid_by = |h: u8, payer: Address| Admission {
+            watch_set: WatchSet::new().watch(InvalidationKey::Balance(payer)),
+            ..self_pay(h, payer, 10)
+        };
+        for (h, payer) in [(1, payer), (2, payer), (3, other), (4, other)] {
+            guard.try_admit(paid_by(h, payer)).unwrap();
+        }
+        let blocking = |guard: &MempoolGuard, payer: Address| {
+            let mut blocking = guard.payer_records_blocking(&paid_by(9, payer));
+            blocking.sort_unstable();
+            blocking
+        };
+
+        guard.mark_payer_checked(payer);
+        assert!(blocking(&guard, payer).is_empty(), "checked this block");
+        assert_eq!(blocking(&guard, other), vec![hash(3), hash(4)], "another payer is not");
+        assert_eq!(guard.try_admit(paid_by(9, payer)), Err(LimitRejection::PaymentLimit));
+
+        guard.reset_payer_checks();
+        assert_eq!(blocking(&guard, payer), vec![hash(1), hash(2)]);
+
+        // Releasing the payer's last transaction forgets the check, so the
+        // transactions it is tracked for afterwards are listed.
+        guard.mark_payer_checked(payer);
+        assert!(guard.release(&hash(1)) && guard.release(&hash(2)));
+        guard.try_admit(paid_by(5, payer)).unwrap();
+        guard.try_admit(paid_by(6, payer)).unwrap();
+        assert_eq!(blocking(&guard, payer), vec![hash(5), hash(6)]);
+
+        // A payer checked while it has no transaction is not remembered either.
+        let idle = addr(3);
+        guard.mark_payer_checked(idle);
+        guard.try_admit(paid_by(7, idle)).unwrap();
+        guard.try_admit(paid_by(8, idle)).unwrap();
+        assert_eq!(blocking(&guard, idle), vec![hash(7), hash(8)]);
+    }
+
+    #[test]
+    fn payer_records_exceeding_lists_a_booked_payers_records_only_when_a_balance_would_evict() {
+        let mut guard = MempoolGuard::new(GuardLimits::default());
+        let (sponsor, unbooked) = (addr(9), addr(8));
+        let sponsored = |h: u8, cost: u64| Admission {
+            payer: sponsor,
+            payer_allowlisted: true,
+            payer_balance: U256::from(100u64),
+            max_cost: U256::from(cost),
+            watch_set: WatchSet::new().watch(InvalidationKey::Balance(sponsor)),
+            ..self_pay(h, addr(h), cost)
+        };
+        guard.try_admit(sponsored(1, 30)).unwrap();
+        guard.try_admit(sponsored(2, 40)).unwrap();
+        guard
+            .try_admit(Admission {
+                watch_set: WatchSet::new().watch(InvalidationKey::Balance(unbooked)),
+                ..self_pay(3, unbooked, 50)
+            })
+            .unwrap();
+
+        assert!(guard.payer_records_exceeding(sponsor, U256::from(70u64)).is_empty());
+        let mut exceeding = guard.payer_records_exceeding(sponsor, U256::from(69u64));
+        exceeding.sort_unstable();
+        assert_eq!(exceeding, vec![hash(1), hash(2)]);
+        // A payer without a book evicts per transaction, never for a sum.
+        assert!(guard.payer_records_exceeding(unbooked, U256::ZERO).is_empty());
+    }
+
+    #[test]
     fn insert_forced_allowlisted_replacement_tracks_in_book() {
         let mut guard = MempoolGuard::new(GuardLimits::default());
         let payer = addr(9);
@@ -815,7 +1005,7 @@ mod tests {
         guard.insert_forced(make(2, 70));
         assert!(guard.contains(&hash(2)));
         // A balance drop below the reservation still evicts it (book-tracked).
-        let dropped = guard.on_balance_changed(payer, U256::from(50u64));
+        let dropped = guard.on_balance_changed(payer, U256::from(50u64), 0);
         assert_eq!(dropped, vec![hash(2)]);
         assert!(guard.is_empty());
     }
@@ -848,7 +1038,7 @@ mod tests {
         assert_eq!(guard.try_admit(make(4, 10)), Err(LimitRejection::PaymentLimit));
 
         // The fallback record is evictable by the per-transaction threshold.
-        let dropped = guard.on_balance_changed(payer, U256::from(100u64));
+        let dropped = guard.on_balance_changed(payer, U256::from(100u64), 0);
         assert_eq!(dropped, vec![hash(2)]);
         guard.try_admit(make(5, 10)).unwrap();
     }
@@ -870,12 +1060,15 @@ mod tests {
         let mut guard = MempoolGuard::new(GuardLimits::default());
         let payer = addr(9);
 
-        let make = |h: u8, cost: u64, priority: u128| Admission {
+        let make = |h: u8, cost: u64, priority_fee: u128| Admission {
             payer,
             payer_allowlisted: true,
             payer_balance: U256::from(1_000u64),
             max_cost: U256::from(cost),
-            priority,
+            fee_caps: FeeCaps {
+                max_fee_per_gas: priority_fee,
+                max_priority_fee_per_gas: priority_fee,
+            },
             watch_set: WatchSet::new().watch(InvalidationKey::Balance(payer)),
             ..self_pay(h, addr(h + 1), cost)
         };
@@ -886,7 +1079,7 @@ mod tests {
 
         // Balance drops to 500: must shed until reserved ≤ 500, evicting the two
         // lowest-priority txs (prio 5 then 10).
-        let mut dropped = guard.on_balance_changed(payer, U256::from(500u64));
+        let mut dropped = guard.on_balance_changed(payer, U256::from(500u64), 0);
         dropped.sort();
         assert_eq!(dropped, vec![hash(1), hash(3)]);
         assert!(guard.contains(&hash(2)));

@@ -3,7 +3,6 @@
 use std::{
     collections::{BinaryHeap, VecDeque},
     sync::Arc,
-    time::{Duration, Instant},
 };
 
 use alloy_primitives::{
@@ -17,7 +16,10 @@ use reth_transaction_pool::{
 };
 use revm::{database::TransitionState, state::EvmState};
 
-use crate::{BasePooledTx, BestTransactionPriority, DormancyBuild, UnifiedTipOrdering};
+use crate::{
+    BasePooledTx, BestTransactionPriority, DormancyBuild, UnifiedTipOrdering,
+    best::MergeBestTransactions,
+};
 
 /// A sequential transaction lane whose members must execute in nonce order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -36,6 +38,8 @@ where
 {
     /// The lane has an unresolved head and buffers any descendants yielded by the source.
     Occupied(VecDeque<Arc<ValidPoolTransaction<T>>>),
+    /// The lane's head is held and none of its descendants has been pulled yet.
+    Held,
     /// The lane was terminally invalidated and is excluded for the remainder of the iterator.
     Invalid,
 }
@@ -78,8 +82,11 @@ where
     fn mark_committed(&mut self, transaction: &Arc<ValidPoolTransaction<T>>);
 
     /// Offers the dormant transactions a committed transaction's `state` may satisfy, each
-    /// followed by the rest of its lane. The default keeps no dormancy index and wakes nothing.
-    fn wake_by_state(&mut self, _state: &EvmState) {}
+    /// followed by the rest of its lane, and returns whether it offered any. The default keeps no
+    /// dormancy index and wakes nothing.
+    fn wake_by_state(&mut self, _state: &EvmState) -> bool {
+        false
+    }
 }
 
 /// A woken dormant transaction followed by the rest of its lane, in nonce order.
@@ -87,37 +94,6 @@ pub type WokenLane<T> = (Arc<ValidPoolTransaction<T>>, Vec<Arc<ValidPoolTransact
 
 /// Wakes the dormant transactions a commit that wrote the given state may satisfy.
 pub type DormancyWake<T> = Box<dyn Fn(&EvmState) -> Vec<WokenLane<T>> + Send + Sync>;
-
-/// Decides which validity candidates a parking iterator parks before yielding them.
-///
-/// The build loop parks a validity transaction once it finds one of its predicates unsatisfied,
-/// and the pool re-yields that transaction in every later iterator until a state change wakes it.
-/// A hold recognises such transactions at the source, so they are parked exactly as if the build
-/// loop had yielded and parked them, without the build loop seeing them: their lane stays
-/// occupied and [`ParkableBestTransactions::promote`] returns them to priority competition.
-pub trait BestTransactionsHold<T: PoolTransaction>: Send + Sync {
-    /// Returns whether `transaction` is parked instead of yielded. Called once per source candidate
-    /// that carries validity predicates and is not blocked by its lane.
-    fn hold(&mut self, transaction: &ValidPoolTransaction<T>) -> bool;
-
-    /// Records the time one `next` call spent from its first hold until it found a candidate,
-    /// which includes advancing past further held transactions. Calls that hold nothing record
-    /// nothing.
-    fn record_duration(&mut self, duration: Duration);
-
-    /// Returns whether the build driving the iterator has stopped selecting transactions.
-    ///
-    /// One `next` call can advance past many held transactions without returning to the build
-    /// loop, so the iterator checks this every [`HOLD_INTERRUPT_INTERVAL`] holds and returns
-    /// early once it is true. The default never interrupts.
-    fn is_interrupted(&self) -> bool {
-        false
-    }
-}
-
-/// Number of held transactions a parking iterator advances past between checks of
-/// [`BestTransactionsHold::is_interrupted`], so the check stays off the per-transaction path.
-pub const HOLD_INTERRUPT_INTERVAL: u32 = 256;
 
 /// A transaction pool that can create lane-aware parkable best iterators.
 pub trait ParkableTransactionPool: TransactionPool
@@ -135,14 +111,13 @@ where
     fn best_transactions_with_attributes_and_parking(
         &self,
         attributes: BestTransactionsAttributes,
-        hold: Option<Box<dyn BestTransactionsHold<Self::Transaction>>>,
         dormancy: Option<&DormancyBuild>,
     ) -> Box<dyn ParkableBestTransactions<Self::Transaction>>;
 
     /// Starts a build of block `block_number` on `parent` against the pool's dormancy index,
     /// after the build applied `pre_selection` writes such as system calls and deposits, and
-    /// before it takes its snapshot. `None` when the pool keeps no index, which the default never
-    /// does, or while another build owns it.
+    /// before it takes its snapshot. Returns `None` if the pool has no index or another build
+    /// owns it.
     fn begin_dormancy_build(
         &self,
         _parent: B256,
@@ -157,9 +132,7 @@ where
 ///
 /// The inner iterator remains responsible for nonce contiguity and source ordering. This adapter
 /// buffers descendants that the inner iterator unlocks while an earlier member of their lane is
-/// parked or waiting for an execution outcome, parks the candidates a
-/// [`BestTransactionsHold`] holds before they are yielded, and offers the dormant transactions a
-/// commit wakes.
+/// parked or waiting for an execution outcome, and offers dormant transactions a commit wakes.
 pub struct ParkedBestTransactions<T, I, O>
 where
     T: BasePooledTx,
@@ -174,7 +147,6 @@ where
     parked: HashMap<TxHash, (Arc<ValidPoolTransaction<T>>, Option<BestTransactionLane>)>,
     ready: HashMap<TxHash, (Arc<ValidPoolTransaction<T>>, Option<BestTransactionLane>)>,
     ready_heap: BinaryHeap<(BestTransactionPriority<O::PriorityValue>, TxHash)>,
-    hold: Option<Box<dyn BestTransactionsHold<T>>>,
     wake: Option<DormancyWake<T>>,
 }
 
@@ -189,7 +161,6 @@ where
             .field("lanes", &self.lanes.len())
             .field("parked", &self.parked.len())
             .field("ready", &self.ready.len())
-            .field("hold", &self.hold.is_some())
             .field("wake", &self.wake.is_some())
             .finish_non_exhaustive()
     }
@@ -212,15 +183,8 @@ where
             parked: HashMap::default(),
             ready: HashMap::default(),
             ready_heap: BinaryHeap::new(),
-            hold: None,
             wake: None,
         }
-    }
-
-    /// Parks the candidates `hold` holds before they are yielded.
-    pub fn with_hold(mut self, hold: Option<Box<dyn BestTransactionsHold<T>>>) -> Self {
-        self.hold = hold;
-        self
     }
 
     /// Offers the dormant transactions `wake` returns for each commit.
@@ -282,6 +246,10 @@ where
                     }
                     next
                 }
+                BestTransactionLaneState::Held => {
+                    entry.remove();
+                    return;
+                }
                 BestTransactionLaneState::Invalid => return,
             },
             Entry::Vacant(_) => return,
@@ -315,62 +283,37 @@ where
         })
     }
 
-    /// Pulls through blocked descendants and held candidates until the next source candidate is
-    /// lane-eligible.
+    /// Pulls through blocked descendants until the next source candidate is lane-eligible.
     ///
     /// Consuming occupied-lane descendants is the intentionally naive BASE-253 implementation:
     /// the source only exposes other lanes after these transactions are pulled and buffered. The
     /// `Invalid` arm is defensive because terminal invalidation is already forwarded to `inner`,
     /// whose [`BestTransactions`] contract excludes the invalid transaction's descendants.
     ///
-    /// Every [`HOLD_INTERRUPT_INTERVAL`] holds it stops early, without a source head, once the
-    /// hold reports its build interrupted. `next` then yields a promoted transaction or `None`,
-    /// and the build loop observes the same interruption and stops.
+    /// A held head's lane buffers only the head's direct successor, which is marked invalid in
+    /// `inner` so the source drops the rest of the lane instead of handing it over member by
+    /// member. The head can still commit with its successor in this build; later members wait for
+    /// the next one.
     pub fn fill_source_head(&mut self) {
-        let mut hold_start = None;
-        let mut held = 0_u32;
         while self.source_head.is_none() {
             let Some(transaction) = self.inner.next() else {
                 break;
             };
             let lane = BestTransactionLane::for_transaction(&transaction);
-            // One lookup serves both the lane check and occupying the lane of a held head.
-            let vacant_lane = match lane.map(|lane| self.lanes.entry(lane)) {
-                Some(Entry::Occupied(mut entry)) => match entry.get_mut() {
+            if let Some(state) = lane.and_then(|lane| self.lanes.get_mut(&lane)) {
+                match state {
                     BestTransactionLaneState::Invalid => continue,
-                    BestTransactionLaneState::Occupied(buffered) => {
-                        buffered.push_back(transaction);
-                        continue;
+                    BestTransactionLaneState::Occupied(buffered) => buffered.push_back(transaction),
+                    BestTransactionLaneState::Held => {
+                        let kind =
+                            MergeBestTransactions::<T, O>::predecessor_invalid(transaction.nonce());
+                        self.inner.mark_invalid(&transaction, kind);
+                        *state = BestTransactionLaneState::Occupied(VecDeque::from([transaction]));
                     }
-                },
-                Some(Entry::Vacant(vacant)) => Some(vacant),
-                None => None,
-            };
-            if let Some(hold) = self.hold.as_mut()
-                && !transaction.transaction.validity_conditions().is_empty()
-                && hold.hold(&transaction)
-            {
-                // The clock starts at the first hold, so candidates that hold nothing pay no
-                // timer read.
-                hold_start.get_or_insert_with(Instant::now);
-                // Parked as if yielded and parked: the lane is occupied so descendants are
-                // buffered until the held head is promoted and committed.
-                if let Some(vacant) = vacant_lane {
-                    vacant.insert(BestTransactionLaneState::Occupied(VecDeque::new()));
-                }
-                self.parked.insert(*transaction.hash(), (transaction, lane));
-                held += 1;
-                if held.is_multiple_of(HOLD_INTERRUPT_INTERVAL) && hold.is_interrupted() {
-                    break;
                 }
                 continue;
             }
             self.source_head = Some((transaction, lane));
-        }
-        if let Some(start) = hold_start
-            && let Some(hold) = self.hold.as_mut()
-        {
-            hold.record_duration(start.elapsed());
         }
     }
 
@@ -478,6 +421,12 @@ where
 {
     fn park(&mut self, transaction: &Arc<ValidPoolTransaction<T>>) {
         let lane = BestTransactionLane::for_transaction(transaction);
+        // A parked head with nothing buffered yet is held like one parked at the source.
+        if let Some(state) = lane.and_then(|lane| self.lanes.get_mut(&lane))
+            && matches!(state, BestTransactionLaneState::Occupied(buffered) if buffered.is_empty())
+        {
+            *state = BestTransactionLaneState::Held;
+        }
         self.parked.insert(*transaction.hash(), (Arc::clone(transaction), lane));
     }
 
@@ -516,11 +465,14 @@ where
         }
     }
 
-    fn wake_by_state(&mut self, state: &EvmState) {
-        let Some(wake) = &self.wake else { return };
-        for (transaction, run) in wake(state) {
+    fn wake_by_state(&mut self, state: &EvmState) -> bool {
+        let Some(wake) = &self.wake else { return false };
+        let woken = wake(state);
+        let any = !woken.is_empty();
+        for (transaction, run) in woken {
             self.inject(transaction, run);
         }
+        any
     }
 }
 
@@ -532,7 +484,6 @@ where
     fn best_transactions_with_attributes_and_parking(
         &self,
         attributes: BestTransactionsAttributes,
-        _hold: Option<Box<dyn BestTransactionsHold<Self::Transaction>>>,
         _dormancy: Option<&DormancyBuild>,
     ) -> Box<dyn ParkableBestTransactions<Self::Transaction>> {
         Box::new(ParkedBestTransactions::new(
@@ -555,21 +506,21 @@ mod tests {
     use base_common_consensus::{
         BasePooledTransaction as ConsensusPooledTransaction, TxBase, TxBaseConstants, TxBaseSigned,
     };
-    use parking_lot::Mutex;
     use reth_primitives_traits::Recovered;
     use reth_transaction_pool::{TransactionOrigin, identifier::TransactionId};
 
     use super::*;
-    use crate::{BaseOrdering, BasePooledTransaction, ValidityOperator, ValidityPredicate};
+    use crate::{BaseOrdering, BasePooledTransaction};
 
     #[derive(Debug)]
     struct StaticBestTransactions {
         transactions: VecDeque<Arc<ValidPoolTransaction<BasePooledTransaction>>>,
+        pulls: usize,
     }
 
     impl StaticBestTransactions {
         fn new(transactions: Vec<Arc<ValidPoolTransaction<BasePooledTransaction>>>) -> Self {
-            Self { transactions: transactions.into() }
+            Self { transactions: transactions.into(), pulls: 0 }
         }
     }
 
@@ -577,6 +528,7 @@ mod tests {
         type Item = Arc<ValidPoolTransaction<BasePooledTransaction>>;
 
         fn next(&mut self) -> Option<Self::Item> {
+            self.pulls += 1;
             self.transactions.pop_front()
         }
     }
@@ -600,16 +552,6 @@ mod tests {
         nonce: u64,
         priority_fee: u128,
     ) -> Arc<ValidPoolTransaction<BasePooledTransaction>> {
-        validity_transaction(signer, nonce_key, nonce, priority_fee, Vec::new())
-    }
-
-    fn validity_transaction(
-        signer: &PrivateKeySigner,
-        nonce_key: U256,
-        nonce: u64,
-        priority_fee: u128,
-        predicates: Vec<ValidityPredicate>,
-    ) -> Arc<ValidPoolTransaction<BasePooledTransaction>> {
         let tx = TxBase {
             chain_id: ChainConfig::mainnet().chain_id,
             sender: None,
@@ -632,8 +574,7 @@ mod tests {
         let transaction = BasePooledTransaction::new(
             Recovered::new_unchecked(pooled.into(), signer.address()),
             encoded_length,
-        )
-        .with_validity_predicates(predicates);
+        );
         Arc::new(ValidPoolTransaction {
             transaction_id: TransactionId::new(0u64.into(), nonce),
             transaction,
@@ -804,134 +745,71 @@ mod tests {
         assert!(best.next().is_none());
     }
 
-    /// Holds every validity transaction whose hash is in `held`, recording each check.
-    struct HashSetHold {
-        held: Vec<TxHash>,
-        checked: Vec<TxHash>,
-        durations: usize,
-    }
+    #[test]
+    fn parked_yielded_head_buffers_only_its_successor_before_other_lanes() {
+        let parked_signer = PrivateKeySigner::random();
+        let other_signer = PrivateKeySigner::random();
+        let head = transaction(&parked_signer, U256::ZERO, 0, 100);
+        let children: Vec<_> =
+            (1..=5).map(|nonce| transaction(&parked_signer, U256::ZERO, nonce, 90)).collect();
+        let other = transaction(&other_signer, U256::ZERO, 0, 50);
+        let mut source = vec![Arc::clone(&head)];
+        source.extend(children.iter().cloned());
+        source.push(Arc::clone(&other));
+        let mut best = ParkedBestTransactions::new(
+            StaticBestTransactions::new(source),
+            BaseOrdering::coinbase_tip(),
+            0,
+        );
 
-    impl BestTransactionsHold<BasePooledTransaction> for Arc<Mutex<HashSetHold>> {
-        fn hold(&mut self, transaction: &ValidPoolTransaction<BasePooledTransaction>) -> bool {
-            let mut hold = self.lock();
-            hold.checked.push(*transaction.hash());
-            hold.held.contains(transaction.hash())
-        }
+        assert_eq!(best.next().unwrap().hash(), head.hash());
+        best.park(&head);
+        // Reaching the other lane pulls only the parked head's successor.
+        assert_eq!(best.next().unwrap().hash(), other.hash());
+        assert_eq!(best.inner.pulls, 3);
+        best.mark_committed(&other);
 
-        fn record_duration(&mut self, _duration: Duration) {
-            self.lock().durations += 1;
-        }
-    }
-
-    fn balance_predicate() -> ValidityPredicate {
-        ValidityPredicate::Balance {
-            address: Address::repeat_byte(0xaa),
-            op: ValidityOperator::GreaterThanOrEqual,
-            value: U256::ONE,
-        }
+        assert!(best.promote(*head.hash()));
+        assert_eq!(best.next().unwrap().hash(), head.hash());
+        best.mark_committed(&head);
+        assert_eq!(best.next().unwrap().hash(), children[0].hash());
+        best.mark_committed(&children[0]);
+        assert!(best.next().is_none());
     }
 
     #[test]
-    fn held_transaction_is_parked_with_its_lane_until_promoted() {
+    fn parked_head_committed_before_its_successor_is_pulled_frees_its_lane() {
         let held_signer = PrivateKeySigner::random();
         let other_signer = PrivateKeySigner::random();
-        let held =
-            validity_transaction(&held_signer, U256::ZERO, 0, 100, vec![balance_predicate()]);
-        let child = transaction(&held_signer, U256::ZERO, 1, 90);
+        let late_signer = PrivateKeySigner::random();
+        let held = transaction(&held_signer, U256::ZERO, 0, 100);
         let other = transaction(&other_signer, U256::ZERO, 0, 50);
-        let hold = Arc::new(Mutex::new(HashSetHold {
-            held: vec![*held.hash()],
-            checked: Vec::new(),
-            durations: 0,
-        }));
-        let inner = StaticBestTransactions::new(vec![
-            Arc::clone(&held),
-            Arc::clone(&child),
-            Arc::clone(&other),
-        ]);
-        let mut best = ParkedBestTransactions::new(inner, BaseOrdering::coinbase_tip(), 0)
-            .with_hold(Some(Box::new(Arc::clone(&hold))));
+        let late = transaction(&late_signer, U256::ZERO, 0, 10);
+        let children: Vec<_> =
+            (1..=2).map(|nonce| transaction(&held_signer, U256::ZERO, nonce, 5)).collect();
+        let mut source = vec![Arc::clone(&held), Arc::clone(&other), Arc::clone(&late)];
+        source.extend(children.iter().cloned());
+        let mut best = ParkedBestTransactions::new(
+            StaticBestTransactions::new(source),
+            BaseOrdering::coinbase_tip(),
+            0,
+        );
+        assert_eq!(best.next().unwrap().hash(), held.hash());
+        best.park(&held);
 
-        // The held head and its descendant are not yielded; the other lane is.
         assert_eq!(best.next().unwrap().hash(), other.hash());
         best.mark_committed(&other);
-        assert!(best.next().is_none());
-        assert_eq!(hold.lock().checked, vec![*held.hash()], "plain transactions are not checked");
-        assert_eq!(hold.lock().durations, 1);
-
-        // Promotion returns the held head, and committing it releases its descendant.
+        // The promoted head outranks the waiting source head, so it commits before any of its
+        // descendants is pulled, and its whole lane then follows from the source.
         assert!(best.promote(*held.hash()));
         assert_eq!(best.next().unwrap().hash(), held.hash());
         best.mark_committed(&held);
-        assert_eq!(best.next().unwrap().hash(), child.hash());
-        assert!(best.next().is_none());
-    }
-
-    #[test]
-    fn unheld_validity_transaction_is_yielded_without_recording_hold_work() {
-        let signer = PrivateKeySigner::random();
-        let candidate =
-            validity_transaction(&signer, U256::ZERO, 0, 100, vec![balance_predicate()]);
-        let hold = Arc::new(Mutex::new(HashSetHold {
-            held: Vec::new(),
-            checked: Vec::new(),
-            durations: 0,
-        }));
-        let inner = StaticBestTransactions::new(vec![Arc::clone(&candidate)]);
-        let mut best = ParkedBestTransactions::new(inner, BaseOrdering::coinbase_tip(), 0)
-            .with_hold(Some(Box::new(Arc::clone(&hold))));
-
-        assert_eq!(best.next().unwrap().hash(), candidate.hash());
-        assert_eq!(hold.lock().checked, vec![*candidate.hash()]);
-        assert_eq!(hold.lock().durations, 0);
-    }
-
-    /// Holds every validity transaction until `interrupted` is cleared, counting holds.
-    struct InterruptibleHold {
-        interrupted: bool,
-        held: usize,
-    }
-
-    impl BestTransactionsHold<BasePooledTransaction> for Arc<Mutex<InterruptibleHold>> {
-        fn hold(&mut self, _transaction: &ValidPoolTransaction<BasePooledTransaction>) -> bool {
-            self.lock().held += 1;
-            true
-        }
-
-        fn record_duration(&mut self, _duration: Duration) {}
-
-        fn is_interrupted(&self) -> bool {
-            self.lock().interrupted
-        }
-    }
-
-    #[test]
-    fn interrupted_hold_stops_advancing_past_held_transactions() {
-        let held_count = 2 * HOLD_INTERRUPT_INTERVAL as usize + 1;
-        let mut transactions = (0..held_count)
-            .map(|_| {
-                let signer = PrivateKeySigner::random();
-                validity_transaction(&signer, U256::ZERO, 0, 100, vec![balance_predicate()])
-            })
-            .collect::<Vec<_>>();
-        let plain = transaction(&PrivateKeySigner::random(), U256::ZERO, 0, 50);
-        transactions.push(Arc::clone(&plain));
-        let hold = Arc::new(Mutex::new(InterruptibleHold { interrupted: true, held: 0 }));
-        let mut best = ParkedBestTransactions::new(
-            StaticBestTransactions::new(transactions),
-            BaseOrdering::coinbase_tip(),
-            0,
-        )
-        .with_hold(Some(Box::new(Arc::clone(&hold))));
-
-        // An interrupted build gets control back after one check interval of holds.
-        assert!(best.next().is_none());
-        assert_eq!(hold.lock().held, HOLD_INTERRUPT_INTERVAL as usize);
-
-        // Nothing is lost: an uninterrupted call resumes the walk where it stopped.
-        hold.lock().interrupted = false;
-        assert_eq!(best.next().unwrap().hash(), plain.hash());
-        assert_eq!(hold.lock().held, held_count);
-        assert_eq!(best.parked.len(), held_count);
+        let rest: Vec<_> = std::iter::from_fn(|| {
+            let transaction = best.next()?;
+            best.mark_committed(&transaction);
+            Some(*transaction.hash())
+        })
+        .collect();
+        assert_eq!(rest, vec![*late.hash(), *children[0].hash(), *children[1].hash()]);
     }
 }

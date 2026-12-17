@@ -33,12 +33,11 @@ use reth_rpc_server_types::{ToRpcResult, result::internal_rpc_err};
 use reth_tasks::{CancelOnDrop, Runtime};
 use reth_trie_common::ExecutionWitnessMode;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Semaphore, oneshot};
 
 use crate::{
     metrics::{DebugApiExtMetrics, DebugApis},
     state::BaseStateProviderFactory,
-    witness::MAX_CONCURRENT_PAYLOAD_EXECUTIONS,
+    witness::PayloadExecutionLimiter,
 };
 
 /// Version byte mixed into the payload ID derived for `debug_executePayload` attributes.
@@ -115,8 +114,7 @@ pub struct DebugApiExtInner<Eth: FullEthApi, Storage, Provider, EvmConfig, Attrs
     storage: BaseProofsStorage<Storage>,
     state_provider_factory: BaseStateProviderFactory<Eth, Storage>,
     evm_config: EvmConfig,
-    task_spawner: Runtime,
-    semaphore: Semaphore,
+    limiter: PayloadExecutionLimiter,
     _attrs: PhantomData<Attrs>,
 }
 
@@ -140,8 +138,7 @@ where
             state_provider_factory: BaseStateProviderFactory::new(eth_api.clone(), storage),
             eth_api,
             evm_config,
-            task_spawner,
-            semaphore: Semaphore::new(MAX_CONCURRENT_PAYLOAD_EXECUTIONS),
+            limiter: PayloadExecutionLimiter::new(task_spawner),
             _attrs: PhantomData,
         }
     }
@@ -195,54 +192,49 @@ where
         attributes: Attrs::RpcPayloadAttributes,
     ) -> RpcResult<ExecutionWitness> {
         DebugApiExtMetrics::record_operation_async(DebugApis::DebugExecutePayload, async {
-            let _permit = self.inner.semaphore.acquire().await;
-
             let parent_header = self.parent_header(parent_block_hash).to_rpc_result()?;
 
             // Cancels the blocking task if this future is dropped (e.g. the client disconnected).
             let cancel = CancelOnDrop::default();
             let task_cancel = cancel.clone();
-            let (tx, rx) = oneshot::channel();
             let this = Arc::clone(&self.inner);
             let eth_api = self.inner.eth_api.provider().clone();
-            self.inner.task_spawner.spawn_blocking_task(async move {
-                let result = async {
-                    let parent_hash = parent_header.hash();
-                    let attributes = Attrs::try_new(parent_hash, attributes, PAYLOAD_ID_VERSION)
-                        .map_err(PayloadBuilderError::other)?;
-                    let payload_id = attributes.payload_job_id();
+            let gas_cap = self.inner.eth_api.call_gas_limit();
+            let execution = async move {
+                let parent_hash = parent_header.hash();
+                let attributes = Attrs::try_new(parent_hash, attributes, PAYLOAD_ID_VERSION)
+                    .map_err(PayloadBuilderError::other)?;
+                let payload_id = attributes.payload_job_id();
 
-                    let config =
-                        PayloadConfig::new(Arc::new(parent_header), attributes, payload_id);
-                    let ctx = BasePayloadBuilderCtx {
-                        evm_config: this.evm_config.clone(),
-                        chain_spec: this.provider.chain_spec(),
-                        config,
-                        cancel: task_cancel,
-                        best_payload: Default::default(),
-                        builder_config: Default::default(),
-                    };
-
-                    let state_provider = this
-                        .state_provider_factory
-                        .state_provider(Some(BlockId::Hash(parent_hash.into())))
-                        .await
-                        .map_err(PayloadBuilderError::other)?;
-
-                    let builder = Builder::new(|_, _, _| {
-                        NoopPayloadTransactions::<BasePooledTransaction>::default()
-                    });
-
-                    builder
-                        .witness(state_provider, eth_api, &ctx)
-                        .map_err(PayloadBuilderError::other)
+                let config = PayloadConfig::new(Arc::new(parent_header), attributes, payload_id);
+                let ctx = BasePayloadBuilderCtx {
+                    evm_config: this.evm_config.clone(),
+                    chain_spec: this.provider.chain_spec(),
+                    config,
+                    cancel: task_cancel,
+                    best_payload: Default::default(),
+                    builder_config: Default::default(),
                 };
 
-                let _ = tx.send(result.await);
-            });
+                let state_provider = this
+                    .state_provider_factory
+                    .state_provider(Some(BlockId::Hash(parent_hash.into())))
+                    .await
+                    .map_err(PayloadBuilderError::other)?;
 
-            rx.await
-                .map_err(|err| internal_rpc_err(err.to_string()))?
+                let builder = Builder::new(|_, _| {
+                    NoopPayloadTransactions::<BasePooledTransaction>::default()
+                });
+
+                builder
+                    .witness(state_provider, eth_api, &ctx, gas_cap)
+                    .map_err(PayloadBuilderError::other)
+            };
+
+            self.inner
+                .limiter
+                .run(execution)
+                .await?
                 .map_err(|err| internal_rpc_err(err.to_string()))
         })
         .await
@@ -250,7 +242,7 @@ where
 
     async fn execution_witness(&self, block_id: BlockNumberOrTag) -> RpcResult<ExecutionWitness> {
         DebugApiExtMetrics::record_operation_async(DebugApis::DebugExecutionWitness, async {
-            let _permit = self.inner.semaphore.acquire().await;
+            let _permit = self.inner.limiter.acquire().await?;
 
             let block = self
                 .inner

@@ -5,12 +5,9 @@ use std::{net::IpAddr, num::TryFromIntError, sync::Arc};
 use alloy_primitives::map::{HashMap, HashSet};
 use base_consensus_disc::Discv5Handler;
 use base_consensus_peers::BaseEnr;
-use discv5::{
-    enr::{NodeId, k256::ecdsa},
-    multiaddr::Protocol,
-};
+use enr::{NodeId, k256::ecdsa};
 use ipnet::IpNet;
-use libp2p::{Multiaddr, PeerId, gossipsub::TopicHash};
+use libp2p::{Multiaddr, PeerId, gossipsub::TopicHash, multiaddr::Protocol};
 use tokio::sync::oneshot::Sender;
 
 use super::{Connectedness, Direction, PeerDump, PeerInfo, PeerScores, PeerStats};
@@ -111,17 +108,19 @@ impl P2pRpcRequest {
             Self::Peers { out, connected } => Self::handle_peers(out, connected, gossip, disc),
             Self::DisconnectPeer { peer_id } => Self::disconnect_peer(peer_id, gossip),
             Self::PeerStats(s) => Self::handle_peer_stats(s, gossip, disc),
-            Self::ConnectPeer { address } => gossip.dial_multiaddr(address),
-            Self::BlockPeer { id } => Self::block_peer(id, gossip),
-            Self::UnblockPeer { id } => Self::unblock_peer(id, gossip),
+            Self::ConnectPeer { address } => {
+                gossip.dial_multiaddr(address);
+            }
+            Self::BlockPeer { id } => gossip.block_peer(id),
+            Self::UnblockPeer { id } => gossip.unblock_peer(id),
             Self::ListBlockedPeers(s) => Self::list_blocked_peers(s, gossip),
-            Self::BlockAddr { address } => gossip.connection_gate.block_addr(address),
-            Self::UnblockAddr { address } => gossip.connection_gate.unblock_addr(address),
+            Self::BlockAddr { address } => gossip.block_addr(address),
+            Self::UnblockAddr { address } => gossip.unblock_addr(address),
             Self::ListBlockedAddrs(s) => Self::list_blocked_addrs(s, gossip),
             Self::ProtectPeer { peer_id } => gossip.protect_peer(peer_id),
             Self::UnprotectPeer { peer_id } => gossip.unprotect_peer(peer_id),
-            Self::BlockSubnet { address } => gossip.connection_gate.block_subnet(address),
-            Self::UnblockSubnet { address } => gossip.connection_gate.unblock_subnet(address),
+            Self::BlockSubnet { address } => gossip.block_subnet(address),
+            Self::UnblockSubnet { address } => gossip.unblock_subnet(address),
             Self::ListBlockedSubnets(s) => Self::list_blocked_subnets(s, gossip),
         }
     }
@@ -133,18 +132,8 @@ impl P2pRpcRequest {
         }
     }
 
-    fn block_peer<G: ConnectionGate>(id: PeerId, gossip: &mut GossipDriver<G>) {
-        gossip.connection_gate.block_peer(&id);
-        gossip.swarm.behaviour_mut().gossipsub.blacklist_peer(&id);
-    }
-
-    fn unblock_peer<G: ConnectionGate>(id: PeerId, gossip: &mut GossipDriver<G>) {
-        gossip.connection_gate.unblock_peer(&id);
-        gossip.swarm.behaviour_mut().gossipsub.remove_blacklisted_peer(&id);
-    }
-
     fn list_blocked_peers<G: ConnectionGate>(s: Sender<Vec<PeerId>>, gossip: &GossipDriver<G>) {
-        let blocked_peers = gossip.connection_gate.list_blocked_peers();
+        let blocked_peers = gossip.swarm.behaviour().blocked_peers().iter().copied().collect();
         if let Err(e) = s.send(blocked_peers) {
             warn!(target: "p2p::rpc", error = ?e, "Failed to send blocked peers through response channel");
         }
@@ -213,7 +202,7 @@ impl P2pRpcRequest {
         // Get connection gate information.
         let banned_subnets = gossip.connection_gate.list_blocked_subnets();
         let banned_ips = gossip.connection_gate.list_blocked_addrs();
-        let banned_peers = gossip.connection_gate.list_blocked_peers();
+        let banned_peers = gossip.swarm.behaviour().blocked_peers().clone();
         let protected_peers = gossip.connection_gate.list_protected_peers();
 
         // For each peer id, determine connectedness based on actual swarm connection state.
@@ -372,7 +361,7 @@ impl P2pRpcRequest {
 
                     let latency = pings.get(peer_id).map(|d| d.as_secs()).unwrap_or(0);
 
-                    let node_id = format!("{:?}", &id);
+                    let node_id = format!("{id:?}");
                     (
                         peer_id.to_string(),
                         PeerInfo {
@@ -425,7 +414,7 @@ impl P2pRpcRequest {
             if let Err(e) = sender.send(PeerDump {
                 total_connected,
                 peers: infos,
-                banned_peers: banned_peers.into_iter().map(|p| p.to_string()).collect(),
+                banned_peers: banned_peers.iter().map(ToString::to_string).collect(),
                 banned_ips,
                 banned_subnets,
             }) {
@@ -468,7 +457,7 @@ impl P2pRpcRequest {
 
             // Note: we need to use `Debug` impl here because the `Display` impl of
             // `NodeId` strips some part of the hex string and replaces it with "...".
-            let node_id = format!("{:?}", &enr.node_id());
+            let node_id = format!("{:?}", enr.node_id());
 
             // We need to add the local multiaddr to the list of known addresses.
             let peer_info = PeerInfo {
@@ -510,7 +499,7 @@ impl P2pRpcRequest {
         let gossip_network_info = gossip.swarm.network_info();
         let table_info = disc.peer_count();
 
-        let banned_peers = gossip.connection_gate.list_blocked_peers().len();
+        let banned_peers = gossip.swarm.behaviour().blocked_peers().len();
         let max_peer_count = gossip.connection_limits_config.max_established;
 
         let topics = gossip.swarm.behaviour().gossipsub.topics().collect::<HashSet<_>>();

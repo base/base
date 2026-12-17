@@ -3,6 +3,8 @@ name = "base-proof-primitives"
 description = "Shared primitive types and traits for the Base proof system"
 version.workspace = true
 edition.workspace = true
+# Compiled into the SP1 guest ELFs by SP1 rustc 1.96; see etc/just/succinct.just.
+rust-version = "1.96"
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
@@ -14,8 +16,6 @@ workspace = true
 # General
 thiserror.workspace = true
 async-trait.workspace = true
-alloy-eips = { workspace = true }
-alloy-chains = { workspace = true }
 alloy-primitives = { workspace = true }
 base-proof-preimage = { workspace = true }
 base-common-genesis = { workspace = true }
@@ -30,8 +30,6 @@ serde_json = { workspace = true, features = ["std"] }
 [features]
 default = []
 std = [
-	"alloy-chains/std",
-	"alloy-eips/std",
 	"alloy-primitives/std",
 	"base-common-genesis/std",
 	"base-proof-preimage/std",
@@ -39,8 +37,6 @@ std = [
 	"thiserror/std",
 ]
 serde = [
-	"alloy-chains/serde",
-	"alloy-eips/serde",
 	"alloy-primitives/serde",
 	"base-common-genesis/serde",
 	"base-proof-preimage/serde",
@@ -60,4 +56,4 @@ rpc-client = [
 	"serde",
 	"std",
 ]
-test-utils = []
+test-utils = [ "base-common-genesis/test-utils" ]

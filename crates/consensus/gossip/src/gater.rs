@@ -2,24 +2,16 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    net::{IpAddr, ToSocketAddrs},
+    net::IpAddr,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
 use ipnet::IpNet;
-use libp2p::{Multiaddr, PeerId};
+use libp2p::{Multiaddr, PeerId, multiaddr::Protocol};
 use tokio::time::Instant;
 
-use crate::{ConnectionError, ConnectionGate, DEFAULT_PENDING_DIAL_TIMEOUT, Metrics};
-
-/// Policy for connection checks when DNS resolution fails.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DnsResolutionFailure {
-    /// Allow the connection attempt to proceed.
-    Allow,
-    /// Reject the connection attempt.
-    Reject,
-}
+use crate::{ConnectionError, ConnectionGate, DEFAULT_PENDING_DIAL_TIMEOUT, Metrics, SocketGate};
 
 /// Dial information tracking for peer connection management.
 ///
@@ -80,7 +72,7 @@ impl Default for GaterConfig {
 /// A connection gate that regulates peer connections for the libp2p gossip swarm.
 ///
 /// An implementation of the [`ConnectionGate`] trait.
-#[derive(Default, Debug, Clone)]
+#[derive(Default, Debug)]
 pub struct ConnectionGater {
     /// The configuration for the connection gater.
     config: GaterConfig,
@@ -92,12 +84,8 @@ pub struct ConnectionGater {
     ///
     /// Protecting a peer prevents the peer from any redial thresholds or peer scoring.
     pub protected_peers: HashSet<PeerId>,
-    /// A set of blocked peer ids.
-    pub blocked_peers: HashSet<PeerId>,
-    /// A set of blocked ip addresses that cannot be dialed.
-    pub blocked_addrs: HashSet<IpAddr>,
-    /// A set of blocked subnets that cannot be connected to.
-    pub blocked_subnets: HashSet<IpNet>,
+    /// IP rules shared with the TCP transport.
+    pub sockets: Arc<Mutex<SocketGate>>,
 }
 
 impl ConnectionGater {
@@ -133,129 +121,26 @@ impl ConnectionGater {
     /// Gets the [`PeerId`] from a given [`Multiaddr`].
     pub fn peer_id_from_addr(addr: &Multiaddr) -> Option<PeerId> {
         addr.iter().find_map(|component| match component {
-            libp2p::multiaddr::Protocol::P2p(peer_id) => Some(peer_id),
+            Protocol::P2p(peer_id) => Some(peer_id),
             _ => None,
         })
     }
 
     /// Constructs the [`IpAddr`] from the given [`Multiaddr`].
     pub fn ip_from_addr(addr: &Multiaddr) -> Option<IpAddr> {
-        addr.iter().find_map(|component| match component {
-            libp2p::multiaddr::Protocol::Ip4(ip) => Some(IpAddr::V4(ip)),
-            libp2p::multiaddr::Protocol::Ip6(ip) => Some(IpAddr::V6(ip)),
-            _ => None,
-        })
-    }
-
-    /// Attempts to resolve a DNS-based [`Multiaddr`] to an [`IpAddr`].
-    ///
-    /// Returns:
-    /// - `None` if the multiaddr does not contain a DNS component (use [`Self::ip_from_addr`])
-    /// - `Some(Err(()))` if DNS resolution failed
-    /// - `Some(Ok(ip))` if DNS resolution succeeded
-    ///
-    /// Respects the DNS protocol type: `dns4` only returns `IPv4`, `dns6` only returns `IPv6`.
-    pub fn try_resolve_dns(addr: &Multiaddr) -> Option<Result<IpAddr, ()>> {
-        // Track which DNS protocol type was used
-        let (hostname, ipv4_only, ipv6_only) =
-            addr.iter().find_map(|component| match component {
-                libp2p::multiaddr::Protocol::Dns(h) | libp2p::multiaddr::Protocol::Dnsaddr(h) => {
-                    Some((h.to_string(), false, false))
-                }
-                libp2p::multiaddr::Protocol::Dns4(h) => Some((h.to_string(), true, false)),
-                libp2p::multiaddr::Protocol::Dns6(h) => Some((h.to_string(), false, true)),
+        // TCP consumes the last IP before the port, ignoring outer protocol prefixes.
+        addr.iter()
+            .filter_map(|component| match component {
+                Protocol::Ip4(ip) => Some(IpAddr::V4(ip)),
+                Protocol::Ip6(ip) => Some(ip.to_canonical()),
                 _ => None,
-            })?;
-
-        debug!(target: "p2p", %hostname, ipv4_only, ipv6_only, "Resolving DNS hostname");
-
-        let ip = match format!("{hostname}:0").to_socket_addrs() {
-            Ok(addrs) => {
-                // Filter addresses based on DNS protocol type
-                addrs.map(|socket_addr| socket_addr.ip()).find(|ip| {
-                    if ipv4_only {
-                        ip.is_ipv4()
-                    } else if ipv6_only {
-                        ip.is_ipv6()
-                    } else {
-                        true
-                    }
-                })
-            }
-            Err(e) => {
-                warn!(target: "p2p", %hostname, error = %e, "DNS resolution failed");
-                return Some(Err(()));
-            }
-        };
-
-        ip.map_or_else(
-            || {
-                warn!(target: "p2p", %hostname, "DNS resolution returned no matching addresses");
-                Some(Err(()))
-            },
-            |resolved_ip| {
-                debug!(target: "p2p", %hostname, %resolved_ip, "DNS resolution successful");
-                Some(Ok(resolved_ip))
-            },
-        )
+            })
+            .last()
     }
 
     /// Checks if a given [`IpAddr`] is within any of the `blocked_subnets`.
     pub fn check_ip_in_blocked_subnets(&self, ip_addr: &IpAddr) -> bool {
-        self.blocked_subnets.iter().any(|subnet| subnet.contains(ip_addr))
-    }
-
-    /// Gets the [`IpAddr`] used for blocklist checks from a given [`Multiaddr`].
-    ///
-    /// Returns `Ok(None)` when DNS resolution fails. Callers choose whether to allow or reject
-    /// unresolved DNS addresses based on the connection direction.
-    pub fn blocklist_ip_from_addr(addr: &Multiaddr) -> Result<Option<IpAddr>, ConnectionError> {
-        match Self::try_resolve_dns(addr) {
-            Some(Ok(ip)) => Ok(Some(ip)),
-            Some(Err(())) => Ok(None),
-            None => Self::ip_from_addr(addr)
-                .map(Some)
-                .ok_or_else(|| ConnectionError::InvalidIpAddress { addr: addr.clone() }),
-        }
-    }
-
-    /// Checks shared peer, address, and subnet blocklists for the given peer and address.
-    ///
-    /// Outbound checks allow unresolved DNS addresses so libp2p can handle resolution at the
-    /// transport layer. Inbound checks reject unresolved DNS addresses because listener endpoints
-    /// should have IP-based remote addresses.
-    pub fn can_connect(
-        &self,
-        peer_id: &PeerId,
-        addr: &Multiaddr,
-        dns_resolution_failure: DnsResolutionFailure,
-    ) -> Result<(), ConnectionError> {
-        if self.blocked_peers.contains(peer_id) {
-            return Err(ConnectionError::PeerBlocked { peer_id: *peer_id });
-        }
-
-        let Some(ip_addr) = Self::blocklist_ip_from_addr(addr)? else {
-            return match dns_resolution_failure {
-                DnsResolutionFailure::Allow => {
-                    debug!(target: "gossip", addr = ?addr, "DNS resolution failed, allowing connection");
-                    Ok(())
-                }
-                DnsResolutionFailure::Reject => {
-                    warn!(target: "gossip", addr = ?addr, "DNS resolution failed, rejecting connection");
-                    Err(ConnectionError::InvalidIpAddress { addr: addr.clone() })
-                }
-            };
-        };
-
-        if self.blocked_addrs.contains(&ip_addr) {
-            return Err(ConnectionError::AddressBlocked { ip: ip_addr });
-        }
-
-        if self.check_ip_in_blocked_subnets(&ip_addr) {
-            return Err(ConnectionError::SubnetBlocked { ip: ip_addr });
-        }
-
-        Ok(())
+        SocketGate::lock(&self.sockets).in_blocked_subnet(*ip_addr)
     }
 }
 
@@ -269,7 +154,7 @@ impl ConnectionGate for ConnectionGater {
         })?;
 
         // Cannot dial a peer that is already being dialed.
-        if self.current_dials.contains_key(&peer_id) {
+        if self.is_dialing(&peer_id) {
             debug!(target: "gossip", peer=?addr, "Already dialing peer, not dialing");
             Metrics::dial_peer_error("already_dialing").increment(1.0);
             return Err(ConnectionError::AlreadyDialing { peer_id });
@@ -286,57 +171,16 @@ impl ConnectionGate for ConnectionGater {
             return Err(ConnectionError::ThresholdReached { addr: addr.clone() });
         }
 
-        if let Err(error) = self.can_connect(&peer_id, addr, DnsResolutionFailure::Allow) {
-            match &error {
-                ConnectionError::PeerBlocked { .. } => {
-                    debug!(target: "gossip", peer=?addr, "Peer is blocked, not dialing");
-                    Metrics::dial_peer_error("blocked_peer").increment(1.0);
-                }
-                ConnectionError::InvalidIpAddress { .. } => {
-                    warn!(target: "p2p", peer=?addr, "Failed to extract IpAddr from Multiaddr");
-                }
-                ConnectionError::AddressBlocked { ip } => {
-                    debug!(target: "gossip", peer=?addr, ip = %ip, "Address is blocked, not dialing");
-                    Metrics::dial_peer_error("blocked_address").increment(1.0);
-                }
-                ConnectionError::SubnetBlocked { ip } => {
-                    debug!(target: "gossip", ip = %ip, "IP address is in a blocked subnet, not dialing");
-                    Metrics::dial_peer_error("blocked_subnet").increment(1.0);
-                }
-                _ => {}
-            }
-            return Err(error);
+        if let Some(ip) = Self::ip_from_addr(addr) {
+            return SocketGate::lock(&self.sockets).check(ip);
         }
-
-        Ok(())
-    }
-
-    fn can_connect_inbound(
-        &mut self,
-        peer_id: &PeerId,
-        addr: &Multiaddr,
-    ) -> Result<(), ConnectionError> {
-        if let Err(error) = self.can_connect(peer_id, addr, DnsResolutionFailure::Reject) {
-            match &error {
-                ConnectionError::PeerBlocked { .. } => {
-                    debug!(target: "gossip", peer = %peer_id, addr = ?addr, "Inbound peer is blocked");
-                    Metrics::inbound_connection_error("blocked_peer").increment(1.0);
-                }
-                ConnectionError::InvalidIpAddress { .. } => {
-                    warn!(target: "p2p", addr = ?addr, peer = %peer_id, "Failed to extract IpAddr from inbound Multiaddr");
-                    Metrics::inbound_connection_error("invalid_ip_address").increment(1.0);
-                }
-                ConnectionError::AddressBlocked { ip } => {
-                    debug!(target: "gossip", peer = %peer_id, ip = %ip, "Inbound address is blocked");
-                    Metrics::inbound_connection_error("blocked_address").increment(1.0);
-                }
-                ConnectionError::SubnetBlocked { ip } => {
-                    debug!(target: "gossip", peer = %peer_id, ip = %ip, "Inbound address is in a blocked subnet");
-                    Metrics::inbound_connection_error("blocked_subnet").increment(1.0);
-                }
-                _ => {}
-            }
-            return Err(error);
+        if !addr.iter().any(|p| {
+            matches!(
+                p,
+                Protocol::Dns(_) | Protocol::Dns4(_) | Protocol::Dns6(_) | Protocol::Dnsaddr(_)
+            )
+        }) {
+            return Err(ConnectionError::InvalidIpAddress { addr: addr.clone() });
         }
 
         Ok(())
@@ -378,6 +222,10 @@ impl ConnectionGate for ConnectionGater {
         self.current_dials.keys().copied().collect()
     }
 
+    fn is_dialing(&self, peer_id: &PeerId) -> bool {
+        self.current_dials.contains_key(peer_id)
+    }
+
     fn expired_pending_dials(&self) -> Vec<(PeerId, Duration)> {
         self.current_dials
             .iter()
@@ -398,46 +246,28 @@ impl ConnectionGate for ConnectionGater {
         !self.protected_peers.contains(&peer_id)
     }
 
-    fn block_peer(&mut self, peer_id: &PeerId) {
-        self.blocked_peers.insert(*peer_id);
-        debug!(target: "gossip", peer=?peer_id, "Blocked peer");
-    }
-
-    fn unblock_peer(&mut self, peer_id: &PeerId) {
-        self.blocked_peers.remove(peer_id);
-        debug!(target: "gossip", peer=?peer_id, "Unblocked peer");
-    }
-
-    fn list_blocked_peers(&self) -> Vec<PeerId> {
-        self.blocked_peers.iter().copied().collect()
-    }
-
     fn block_addr(&mut self, ip: IpAddr) {
-        self.blocked_addrs.insert(ip);
-        debug!(target: "gossip", ?ip, "Blocked ip address");
+        SocketGate::lock(&self.sockets).block_addr(ip);
     }
 
     fn unblock_addr(&mut self, ip: IpAddr) {
-        self.blocked_addrs.remove(&ip);
-        debug!(target: "gossip", ?ip, "Unblocked ip address");
+        SocketGate::lock(&self.sockets).unblock_addr(ip);
     }
 
     fn list_blocked_addrs(&self) -> Vec<IpAddr> {
-        self.blocked_addrs.iter().copied().collect()
+        SocketGate::lock(&self.sockets).addresses()
     }
 
     fn block_subnet(&mut self, subnet: IpNet) {
-        self.blocked_subnets.insert(subnet);
-        debug!(target: "gossip", ?subnet, "Blocked subnet");
+        SocketGate::lock(&self.sockets).block_subnet(subnet);
     }
 
     fn unblock_subnet(&mut self, subnet: IpNet) {
-        self.blocked_subnets.remove(&subnet);
-        debug!(target: "gossip", ?subnet, "Unblocked subnet");
+        SocketGate::lock(&self.sockets).unblock_subnet(subnet);
     }
 
     fn list_blocked_subnets(&self) -> Vec<IpNet> {
-        self.blocked_subnets.iter().copied().collect()
+        SocketGate::lock(&self.sockets).subnets()
     }
 
     fn protect_peer(&mut self, peer_id: PeerId) {
@@ -479,9 +309,9 @@ mod tests {
             dial_period: Duration::from_secs(60 * 60),
             ..GaterConfig::default()
         });
-        gater.blocked_subnets.insert("192.168.1.0/24".parse::<IpNet>().unwrap());
-        gater.blocked_subnets.insert("10.0.0.0/8".parse::<IpNet>().unwrap());
-        gater.blocked_subnets.insert("172.16.0.0/16".parse::<IpNet>().unwrap());
+        gater.block_subnet("192.168.1.0/24".parse().unwrap());
+        gater.block_subnet("10.0.0.0/8".parse().unwrap());
+        gater.block_subnet("172.16.0.0/16".parse().unwrap());
 
         // IP in blocked subnet
         assert!(gater.check_ip_in_blocked_subnets(&IpAddr::from_str("192.168.1.100").unwrap()));
@@ -521,48 +351,13 @@ mod tests {
     }
 
     #[test]
-    fn test_dns_multiaddr_detection() {
-        // Test DNS4 multiaddr (try_resolve_dns returns Some for DNS addresses)
-        let dns4_addr = Multiaddr::from_str(
-            "/dns4/example.com/tcp/9003/p2p/12D3KooWEyoppNCUx8Yx66oV9fJnriXwCcXwDDUA2kj6vnc6iDEp",
-        )
-        .unwrap();
-        assert!(ConnectionGater::try_resolve_dns(&dns4_addr).is_some());
-
-        // Test DNS6 multiaddr
-        let dns6_addr = Multiaddr::from_str(
-            "/dns6/example.com/tcp/9003/p2p/12D3KooWEyoppNCUx8Yx66oV9fJnriXwCcXwDDUA2kj6vnc6iDEp",
-        )
-        .unwrap();
-        assert!(ConnectionGater::try_resolve_dns(&dns6_addr).is_some());
-
-        // Test DNS multiaddr (generic)
-        let dns_addr = Multiaddr::from_str(
-            "/dns/example.com/tcp/9003/p2p/12D3KooWEyoppNCUx8Yx66oV9fJnriXwCcXwDDUA2kj6vnc6iDEp",
-        )
-        .unwrap();
-        assert!(ConnectionGater::try_resolve_dns(&dns_addr).is_some());
-
-        // Test dnsaddr multiaddr
-        let dnsaddr = Multiaddr::from_str(
-            "/dnsaddr/example.com/p2p/12D3KooWEyoppNCUx8Yx66oV9fJnriXwCcXwDDUA2kj6vnc6iDEp",
-        )
-        .unwrap();
-        assert!(ConnectionGater::try_resolve_dns(&dnsaddr).is_some());
-
-        // Test IP4 multiaddr (should NOT be detected as DNS - returns None)
-        let ip4_addr = Multiaddr::from_str(
-            "/ip4/127.0.0.1/tcp/9003/p2p/12D3KooWEyoppNCUx8Yx66oV9fJnriXwCcXwDDUA2kj6vnc6iDEp",
-        )
-        .unwrap();
-        assert!(ConnectionGater::try_resolve_dns(&ip4_addr).is_none());
-
-        // Test IP6 multiaddr (should NOT be detected as DNS - returns None)
-        let ip6_addr = Multiaddr::from_str(
-            "/ip6/::1/tcp/9003/p2p/12D3KooWEyoppNCUx8Yx66oV9fJnriXwCcXwDDUA2kj6vnc6iDEp",
-        )
-        .unwrap();
-        assert!(ConnectionGater::try_resolve_dns(&ip6_addr).is_none());
+    fn outbound_connections_defer_dns_to_the_transport() {
+        let mut gate = ConnectionGater::default();
+        let peer = PeerId::random();
+        for protocol in ["dns", "dns4", "dns6", "dnsaddr"] {
+            let addr = format!("/{protocol}/example.com/tcp/9003/p2p/{peer}").parse().unwrap();
+            assert!(gate.can_connect_outbound(&addr).is_ok());
+        }
     }
 
     #[test]
@@ -582,84 +377,50 @@ mod tests {
         )
         .unwrap();
         assert!(gater.can_connect_outbound(&real_world_dns).is_ok());
-
-        // DNS multiaddr with blocked peer should still be blocked
-        let peer_id = ConnectionGater::peer_id_from_addr(&dns4_addr).unwrap();
-        gater.block_peer(&peer_id);
-        assert!(gater.can_connect_outbound(&dns4_addr).is_err());
     }
 
     #[test]
-    fn test_dns_multiaddr_blocked_by_resolved_ip() {
-        let mut gater = ConnectionGater::new(GaterConfig::default());
-
-        let dns_localhost = Multiaddr::from_str(
-            "/dns4/localhost/tcp/9003/p2p/12D3KooWEyoppNCUx8Yx66oV9fJnriXwCcXwDDUA2kj6vnc6iDEp",
-        )
-        .unwrap();
-
-        assert!(gater.can_connect_outbound(&dns_localhost).is_ok());
-
-        gater.block_addr(IpAddr::from_str("127.0.0.1").unwrap());
-
-        let result = gater.can_connect_outbound(&dns_localhost);
-        assert!(matches!(result, Err(ConnectionError::AddressBlocked { .. })));
+    fn equivalent_subnets_share_one_block_and_unblock() {
+        let mut gate = ConnectionGater::default();
+        gate.block_subnet("::ffff:192.0.2.7/120".parse().unwrap());
+        gate.block_subnet("192.0.2.99/24".parse().unwrap());
+        assert_eq!(gate.list_blocked_subnets(), vec!["192.0.2.0/24".parse::<IpNet>().unwrap()]);
+        assert!(gate.check_ip_in_blocked_subnets(&"::ffff:192.0.2.255".parse().unwrap()));
+        assert!(!gate.check_ip_in_blocked_subnets(&"::ffff:192.0.3.0".parse().unwrap()));
+        gate.unblock_subnet("192.0.2.0/24".parse().unwrap());
+        assert!(gate.list_blocked_subnets().is_empty());
     }
 
     #[test]
-    fn test_dns_multiaddr_blocked_by_subnet() {
-        let mut gater = ConnectionGater::new(GaterConfig::default());
-
-        let dns_localhost = Multiaddr::from_str(
-            "/dns4/localhost/tcp/9003/p2p/12D3KooWEyoppNCUx8Yx66oV9fJnriXwCcXwDDUA2kj6vnc6iDEp",
-        )
-        .unwrap();
-
-        assert!(gater.can_connect_outbound(&dns_localhost).is_ok());
-
-        gater.block_subnet("127.0.0.0/8".parse().unwrap());
-
-        let result = gater.can_connect_outbound(&dns_localhost);
-        assert!(matches!(result, Err(ConnectionError::SubnetBlocked { .. })));
+    fn only_fully_mapped_prefixes_block_ipv4() {
+        let mut gate = ConnectionGater::default();
+        let ip = "203.0.113.1".parse().unwrap();
+        gate.block_subnet("::ffff:192.0.2.7/95".parse().unwrap());
+        gate.block_subnet("::/0".parse().unwrap());
+        assert!(!gate.check_ip_in_blocked_subnets(&ip));
+        gate.block_subnet("::ffff:192.0.2.7/96".parse().unwrap());
+        assert!(gate.check_ip_in_blocked_subnets(&ip));
     }
 
     #[test]
-    fn test_inbound_blocked_peer() {
-        let mut gater = ConnectionGater::new(GaterConfig::default());
-        let addr = Multiaddr::from_str("/ip4/127.0.0.1/tcp/9003").unwrap();
-        let peer_id: PeerId =
-            "12D3KooWEyoppNCUx8Yx66oV9fJnriXwCcXwDDUA2kj6vnc6iDEp".parse().unwrap();
-
-        gater.block_peer(&peer_id);
-
-        let result = gater.can_connect_inbound(&peer_id, &addr);
-        assert!(matches!(result, Err(ConnectionError::PeerBlocked { .. })));
-    }
-
-    #[test]
-    fn test_inbound_blocked_address() {
-        let mut gater = ConnectionGater::new(GaterConfig::default());
-        let addr = Multiaddr::from_str("/ip4/127.0.0.1/tcp/9003").unwrap();
-        let peer_id: PeerId =
-            "12D3KooWEyoppNCUx8Yx66oV9fJnriXwCcXwDDUA2kj6vnc6iDEp".parse().unwrap();
-
-        gater.block_addr(IpAddr::from_str("127.0.0.1").unwrap());
-
-        let result = gater.can_connect_inbound(&peer_id, &addr);
-        assert!(matches!(result, Err(ConnectionError::AddressBlocked { .. })));
-    }
-
-    #[test]
-    fn test_inbound_blocked_subnet() {
-        let mut gater = ConnectionGater::new(GaterConfig::default());
-        let addr = Multiaddr::from_str("/ip4/127.0.0.1/tcp/9003").unwrap();
-        let peer_id: PeerId =
-            "12D3KooWEyoppNCUx8Yx66oV9fJnriXwCcXwDDUA2kj6vnc6iDEp".parse().unwrap();
-
-        gater.block_subnet("127.0.0.0/8".parse().unwrap());
-
-        let result = gater.can_connect_inbound(&peer_id, &addr);
-        assert!(matches!(result, Err(ConnectionError::SubnetBlocked { .. })));
+    fn outbound_mapped_ipv4_matches_address_and_subnet_blocks() {
+        let mut gater = ConnectionGater::default();
+        let peer = PeerId::random();
+        let mapped = format!("/ip6/::ffff:192.0.2.7/tcp/9003/p2p/{peer}").parse().unwrap();
+        let ip = "192.0.2.7".parse().unwrap();
+        gater.block_addr(ip);
+        assert!(matches!(
+            gater.can_connect_outbound(&mapped),
+            Err(ConnectionError::AddressBlocked { .. })
+        ));
+        gater.unblock_addr("::ffff:192.0.2.7".parse().unwrap());
+        gater.block_subnet("192.0.2.0/24".parse().unwrap());
+        assert!(matches!(
+            gater.can_connect_outbound(&mapped),
+            Err(ConnectionError::SubnetBlocked { .. })
+        ));
+        gater.unblock_subnet("::ffff:192.0.2.0/120".parse().unwrap());
+        assert!(gater.can_connect_outbound(&mapped).is_ok());
     }
 
     #[test]

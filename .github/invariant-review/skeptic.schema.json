@@ -5,11 +5,11 @@
   "properties": {
     "verdicts": {
       "type": "array",
-      "maxItems": 5,
+      "maxItems": 15,
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["index", "verdict", "reason", "title", "file", "line", "summary", "resolve"],
+        "required": ["index", "verdict", "reason", "title", "file", "line", "summary", "open_question"],
         "properties": {
           "index": {
             "type": "integer",
@@ -35,7 +35,7 @@
           "summary": {
             "type": "string"
           },
-          "resolve": {
+          "open_question": {
             "type": "string"
           }
         }

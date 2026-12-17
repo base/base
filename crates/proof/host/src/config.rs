@@ -1,5 +1,3 @@
-use std::path::PathBuf;
-
 use alloy_genesis::ChainConfig;
 use alloy_provider::RootProvider;
 use base_common_genesis::RollupConfig;
@@ -51,6 +49,4 @@ pub struct HostConfig {
     pub request: ProofRequest,
     /// Static infrastructure config.
     pub prover: ProverConfig,
-    /// Data directory for preimage data storage. When set, enables offline mode.
-    pub data_dir: Option<PathBuf>,
 }

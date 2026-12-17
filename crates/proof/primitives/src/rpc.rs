@@ -16,27 +16,6 @@ compile_error!("this module requires the `rpc-server` or `rpc-client` feature");
 use jsonrpsee::core::RpcResult;
 use jsonrpsee::proc_macros::rpc;
 
-use crate::{ProofRequest, ProofResult};
-
-#[cfg_attr(
-    all(feature = "rpc-server", feature = "rpc-client"),
-    rpc(server, client, namespace = "prover")
-)]
-#[cfg_attr(
-    all(feature = "rpc-server", not(feature = "rpc-client")),
-    rpc(server, namespace = "prover")
-)]
-#[cfg_attr(
-    all(feature = "rpc-client", not(feature = "rpc-server")),
-    rpc(client, namespace = "prover")
-)]
-/// JSON-RPC interface shared by all proof backends.
-pub trait ProverApi {
-    /// Run the proof pipeline for a single request.
-    #[method(name = "prove")]
-    async fn prove(&self, request: ProofRequest) -> RpcResult<ProofResult>;
-}
-
 /// JSON-RPC interface for querying enclave signer information.
 #[cfg_attr(
     all(feature = "rpc-server", feature = "rpc-client"),

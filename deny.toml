@@ -89,6 +89,30 @@ skip = [
     "thiserror",
     "thiserror-impl",
 
+    # Remove these pins and the sigp/discv5 git allowance when Reth moves to discv5 0.12.
+    "discv5@0.10.4",
+    "enr@0.13.0",
+
+    # Discovery 0.12 uses newer networking/crypto versions than libp2p 0.56
+    # and other upstream crypto consumers.
+    "aead",
+    "aes",
+    "aes-gcm",
+    "cipher",
+    "ctr",
+    "curve25519-dalek",
+    "ed25519",
+    "ed25519-dalek",
+    "fiat-crypto",
+    "ghash",
+    "hkdf",
+    "inout",
+    "libp2p-identity",
+    "multiaddr",
+    "pkcs8",
+    "polyval",
+    "universal-hash",
+
     # Crypto/random crates - version differences from different crypto stacks
     "chacha20",
     "rand",

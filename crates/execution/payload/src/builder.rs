@@ -1,6 +1,7 @@
 //! Base payload builder implementation.
 use std::{
     marker::PhantomData,
+    ops::DerefMut,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -14,13 +15,13 @@ use alloy_primitives::{Address, B256, TxHash, U256};
 use alloy_rpc_types_debug::ExecutionWitness;
 use alloy_rpc_types_engine::PayloadId;
 use base_common_chains::{BaseFeature, Upgrades};
-use base_common_consensus::{BaseTransaction, DepositReceiptExt, Predeploys};
+use base_common_consensus::{DEPOSIT_TX_TYPE_ID, DepositReceiptExt, Predeploys};
 use base_common_evm::{BaseSpecId, BaseTime, L1BlockInfo, MeteredGas};
 use base_common_rpc_types_engine::PayloadReady;
 use base_execution_base_tx::IntrinsicGas;
 use base_execution_txpool::{
-    BasePooledTx, DormancyBuild, GuardMetrics, ParkableTransactionPool, PredicateContext,
-    UnixMillis, estimated_da_size::DataAvailabilitySized,
+    BasePooledTx, DormancyBuild, GuardMetrics, ParkableTransactionPool, PoolStore,
+    PredicateContext, UnixMillis, estimated_da_size::DataAvailabilitySized,
 };
 use base_observability_events::{
     TransactionEventProducer, TransactionEventType, transaction_event,
@@ -45,14 +46,14 @@ use reth_primitives_traits::{
 };
 use reth_revm::{database::StateProviderDatabase, db::State, witness::ExecutionWitnessRecord};
 use reth_storage_api::{BlockReader, StateProvider, StateProviderFactory, errors::ProviderError};
-use reth_tasks::{CancelOnDrop, Runtime};
+use reth_tasks::CancelOnDrop;
 use reth_transaction_pool::{
     BestTransactionsAttributes, PoolTransaction, TransactionPool, ValidPoolTransaction,
 };
 use reth_trie_common::ExecutionWitnessMode;
 use reth_trie_parallel::state_root_task::PayloadStateRootHandle;
 use revm::{
-    context::{Block, BlockEnv},
+    context::{Block, BlockEnv, result::InvalidTransaction},
     database::TransitionState,
 };
 use tokio::sync::broadcast;
@@ -60,12 +61,11 @@ use tracing::{debug, debug_span, info, instrument, trace, warn};
 
 use crate::{
     Attributes, BasePayloadBuilderAttributes, BuilderMetrics, CoinbaseTipAffordability,
-    HoldInterrupt, InclusionTracker, MeteringProvider, ParkableBestPayloadTransactions,
+    InclusionTracker, MeteringProvider, ParkableBestPayloadTransactions,
     ParkablePayloadTransactions, ParkedPredicateIndex, PayloadPrimitives, PredicateLoadTracker,
-    PredicateReadRecorder, RejectionCacheMetrics, RestingPredicateStore, SharedRestingPredicates,
-    StateChangeEffects, ValidityEvaluationCounters, ValidityEvaluationOutcome, ValidityMetrics,
-    ValidityPredicateEvaluation, config::BaseBuilderConfig, error::BasePayloadBuilderError,
-    payload::BaseBuiltPayload,
+    PredicateReadRecorder, RejectionCacheMetrics, StateChangeEffects, ValidityEvaluationCounters,
+    ValidityEvaluationOutcome, ValidityMetrics, ValidityPredicateEvaluation,
+    config::BaseBuilderConfig, error::BasePayloadBuilderError, payload::BaseBuiltPayload,
 };
 
 macro_rules! emit_native_validity_event {
@@ -117,8 +117,6 @@ pub struct BasePayloadBuilder<
     pub client: Client,
     /// Settings for the builder, e.g. DA settings.
     pub config: BaseBuilderConfig,
-    /// Validity transactions resting from the last block this builder finished.
-    pub resting_predicates: RestingPredicateStore,
     /// Optional, non-blocking notifications for frozen sequencer payloads.
     pub payload_ready: Option<broadcast::Sender<PayloadReady>>,
     /// Marker for the payload attributes type.
@@ -137,20 +135,11 @@ where
             pool: self.pool.clone(),
             client: self.client.clone(),
             config: self.config.clone(),
-            resting_predicates: self.resting_predicates.clone(),
             payload_ready: self.payload_ready.clone(),
             _pd: PhantomData,
         }
     }
 }
-
-/// Longest a native build waits for the previous block's resting sweep before starting with an
-/// empty set.
-///
-/// The native builder has no leeway: the sweep overlaps only the previous block's state root, and
-/// any wait comes out of a short block's selection time, where re-evaluating every validity
-/// transaction is cheaper than a long wait.
-const RESTING_SWEEP_WAIT_LIMIT: Duration = Duration::from_millis(25);
 
 impl<Pool, Client, Evm, Attrs> BasePayloadBuilder<Pool, Client, Evm, Attrs> {
     /// `BasePayloadBuilder` constructor.
@@ -161,33 +150,18 @@ impl<Pool, Client, Evm, Attrs> BasePayloadBuilder<Pool, Client, Evm, Attrs> {
     }
 
     /// Configures the builder with the given [`BaseBuilderConfig`].
-    pub fn with_builder_config(
+    pub const fn with_builder_config(
         pool: Pool,
         client: Client,
         evm_config: Evm,
         config: BaseBuilderConfig,
     ) -> Self {
-        Self {
-            pool,
-            client,
-            evm_config,
-            config,
-            resting_predicates: RestingPredicateStore::default(),
-            payload_ready: None,
-            _pd: PhantomData,
-        }
+        Self { pool, client, evm_config, config, payload_ready: None, _pd: PhantomData }
     }
 
     /// Publishes a hint after a sequencer build returns a final, frozen payload.
     pub fn with_payload_ready(mut self, sender: Option<broadcast::Sender<PayloadReady>>) -> Self {
         self.payload_ready = sender;
-        self
-    }
-
-    /// Runs end-of-block maintenance of the resting validity set, such as the unseen sweep, on
-    /// `executor` instead of inline.
-    pub fn with_task_executor(mut self, executor: Runtime) -> Self {
-        self.resting_predicates = RestingPredicateStore::new(executor);
         self
     }
 
@@ -230,14 +204,7 @@ where
     fn build_payload<'a, Txs>(
         &self,
         args: BuildArguments<Attrs, BaseBuiltPayload<N>>,
-        best: impl FnOnce(
-            BestTransactionsAttributes,
-            Option<&SharedRestingPredicates>,
-            Option<&DormancyBuild>,
-        ) -> Txs
-        + Send
-        + Sync
-        + 'a,
+        best: impl FnOnce(BestTransactionsAttributes, Option<&DormancyBuild>) -> Txs + Send + Sync + 'a,
         begin_dormancy: impl FnOnce(B256, u64, Option<&TransitionState>) -> Option<DormancyBuild> + 'a,
     ) -> Result<BuildOutcome<BaseBuiltPayload<N>>, PayloadBuilderError>
     where
@@ -266,11 +233,16 @@ where
         tracing::Span::current().record("parent_num", ctx.parent().number());
 
         let pool = self.pool.clone();
+        let stale_nonce_pool = self.pool.clone();
         let builder = Builder::new(best)
             .with_permanent_eviction(move |hashes| {
                 let _ = pool.remove_transactions(hashes);
             })
-            .with_resting_predicates(self.resting_predicates.clone())
+            // Pruned as mined: the nonce is already used, and an exact removal would park the
+            // sender's later transactions behind a nonce gap.
+            .with_nonce_too_low_eviction(move |hashes| {
+                let _ = stale_nonce_pool.prune_transactions(hashes);
+            })
             .with_dormancy(begin_dormancy);
 
         let state_provider = crate::BuilderStateProvider::new(
@@ -298,12 +270,14 @@ where
 
     /// Computes the witness for the payload.
     ///
-    /// Stops early with [`BasePayloadBuilderError::Cancelled`] once `cancel` is cancelled.
+    /// Stops early with [`BasePayloadBuilderError::Cancelled`] once `cancel` is cancelled. See
+    /// [`Builder::witness`] for how `gas_cap` bounds the block's gas limit.
     pub fn payload_witness(
         &self,
         parent: SealedHeader<N::BlockHeader>,
         attributes: Attrs::RpcPayloadAttributes,
         cancel: CancelOnDrop,
+        gas_cap: u64,
     ) -> Result<ExecutionWitness, PayloadBuilderError>
     where
         Attrs: Attributes,
@@ -324,9 +298,8 @@ where
 
         let state_provider = self.client.state_by_block_hash(ctx.parent().hash())?;
 
-        let builder =
-            Builder::new(|_, _, _| NoopPayloadTransactions::<Pool::Transaction>::default());
-        builder.witness(state_provider, &self.client, &ctx)
+        let builder = Builder::new(|_, _| NoopPayloadTransactions::<Pool::Transaction>::default());
+        builder.witness(state_provider, &self.client, &ctx, gas_cap)
     }
 }
 
@@ -352,15 +325,11 @@ where
         let no_tx_pool = args.config.attributes.no_tx_pool();
         let outcome = self.build_payload(
             args,
-            |attrs, resting, dormancy| {
+            |attrs, dormancy| {
                 // The pool snapshots every store here, so mid-build arrivals wait
                 // for the next block.
                 ParkableBestPayloadTransactions::new(
-                    self.pool.best_transactions_with_attributes_and_parking(
-                        attrs,
-                        resting.map(SharedRestingPredicates::iterator_hold),
-                        dormancy,
-                    ),
+                    self.pool.best_transactions_with_attributes_and_parking(attrs, dormancy),
                 )
             },
             |parent, block_number, pre_selection| {
@@ -400,7 +369,7 @@ where
         };
         self.build_payload(
             args,
-            |_, _, _| {
+            |_, _| {
                 NoopPayloadTransactions::<Arc<ValidPoolTransaction<Pool::Transaction>>>::default()
             },
             |_, _, _| None,
@@ -410,23 +379,9 @@ where
     }
 }
 
-/// Interrupts a pool iterator's walk past held resting transactions once its job is cancelled or
-/// asked to finalize, as the build loop checks before each candidate. Resting transactions are
-/// only held from Denim on, where the build loop honours finalization requests.
-fn job_interrupt(cancel: &Arc<CancelOnDrop>) -> HoldInterrupt {
-    let cancel = Arc::downgrade(cancel);
-    Arc::new(move || cancel.upgrade().is_none_or(|cancel| cancel.is_interrupted()))
-}
-
-/// Creates the candidate iterator of one build from the fee attributes, the resting set whose
-/// hold the iterator parks members with when the build carries resting transactions, and the
-/// build's [`DormancyBuild`] when it owns the validity pool's dormancy index instead.
-pub type BestTransactionsFactory<'a, Txs> = dyn FnOnce(
-        BestTransactionsAttributes,
-        Option<&SharedRestingPredicates>,
-        Option<&DormancyBuild>,
-    ) -> Txs
-    + 'a;
+/// Creates the candidate iterator from fee attributes and optional dormancy index ownership.
+pub type BestTransactionsFactory<'a, Txs> =
+    dyn FnOnce(BestTransactionsAttributes, Option<&DormancyBuild>) -> Txs + 'a;
 
 /// Starts a build against the validity pool's dormancy index from the parent's hash, the number of
 /// the block being built and the writes made before selection; see
@@ -454,11 +409,14 @@ pub struct Builder<'a, Txs> {
     /// Yields the best transaction to include if transactions from the mempool are allowed.
     #[debug(skip)]
     best: Box<BestTransactionsFactory<'a, Txs>>,
-    /// Permanently removes mempool transactions that exceeded a per-transaction resource limit.
+    /// Removes mempool transactions the build found it should not retry: those that exceeded a
+    /// per-transaction resource limit, and validity transactions their sender cannot pay for.
     #[debug(skip)]
     evict_permanently_rejected: Box<dyn FnOnce(Vec<TxHash>) + 'a>,
-    /// Carries resting validity transactions between builds; used from Denim on.
-    resting_predicates: Option<RestingPredicateStore>,
+    /// Removes standard protocol-nonce mempool transactions whose nonce is below the sender's
+    /// nonce.
+    #[debug(skip)]
+    evict_nonce_too_low: Box<dyn FnOnce(Vec<TxHash>) + 'a>,
     /// Starts the build against the validity pool's dormancy index; used from Denim on.
     #[debug(skip)]
     begin_dormancy: Box<BeginDormancyFn<'a>>,
@@ -467,40 +425,30 @@ pub struct Builder<'a, Txs> {
 impl<'a, Txs> Builder<'a, Txs> {
     /// Creates a new [`Builder`].
     pub fn new(
-        best: impl FnOnce(
-            BestTransactionsAttributes,
-            Option<&SharedRestingPredicates>,
-            Option<&DormancyBuild>,
-        ) -> Txs
-        + Send
-        + Sync
-        + 'a,
+        best: impl FnOnce(BestTransactionsAttributes, Option<&DormancyBuild>) -> Txs + Send + Sync + 'a,
     ) -> Self {
         Self {
             best: Box::new(best),
             evict_permanently_rejected: Box::new(|_| {}),
-            resting_predicates: None,
+            evict_nonce_too_low: Box::new(|_| {}),
             begin_dormancy: Box::new(|_, _, _| None),
         }
     }
 
-    /// Sets the callback used to permanently remove mempool transactions that exceeded a
-    /// per-transaction resource limit.
+    /// Sets the callback used to remove mempool transactions the build found it should not retry.
     pub fn with_permanent_eviction(mut self, evict: impl FnOnce(Vec<TxHash>) + 'a) -> Self {
         self.evict_permanently_rejected = Box::new(evict);
         self
     }
 
-    /// Sets the store that carries resting validity transactions from one finished block to the
-    /// next.
-    pub fn with_resting_predicates(mut self, store: RestingPredicateStore) -> Self {
-        self.resting_predicates = Some(store);
+    /// Sets the callback used to remove standard protocol-nonce mempool transactions whose nonce
+    /// is below the sender's nonce.
+    pub fn with_nonce_too_low_eviction(mut self, evict: impl FnOnce(Vec<TxHash>) + 'a) -> Self {
+        self.evict_nonce_too_low = Box::new(evict);
         self
     }
 
-    /// Sets the callback that starts the build against the validity pool's dormancy index. A
-    /// build it hands a [`DormancyBuild`] skips the pool's dormant transactions instead of
-    /// carrying its resting set, and seals its own parked transactions into the index.
+    /// Sets the callback that starts the build against the validity pool's dormancy index.
     pub fn with_dormancy(
         mut self,
         begin: impl FnOnce(B256, u64, Option<&TransitionState>) -> Option<DormancyBuild> + 'a,
@@ -531,11 +479,7 @@ impl<Txs> Builder<'_, Txs> {
         >,
         Attrs: Attributes<Transaction = N::SignedTx>,
     {
-        let Self { best, evict_permanently_rejected, resting_predicates, begin_dormancy } = self;
-        // The pool iterator's hold watches the job's cancellation through a weak reference. A
-        // dropped `CancelOnDrop` clone cancels the job, so only this owner, dropped with `ctx` when
-        // the build returns, keeps one.
-        let cancel_watch = Arc::new(ctx.cancel.clone());
+        let Self { best, evict_permanently_rejected, evict_nonce_too_low, begin_dormancy } = self;
         let build_start = Instant::now();
         debug!(target: "payload_builder", id=%ctx.payload_id(), parent_header = ?ctx.parent().hash(), parent_number = ctx.parent().number(), "building new payload");
 
@@ -562,12 +506,11 @@ impl<Txs> Builder<'_, Txs> {
         let mut info = ctx.execute_sequencer_transactions(&mut builder)?;
 
         // 3. if mem pool transactions are requested we execute them
-        let mut resting = None;
         let mut dormancy = None;
         if !ctx.attributes().no_tx_pool() {
             // Parked transactions stay dormant in the pool across blocks, from Denim on, when the
-            // pool runs dormancy and no other build owns its index. The transitions hold the
-            // system calls and deposits applied on top of the parent state.
+            // no other build owns the index. The transitions include system calls and deposits
+            // applied on top of the parent state.
             if ctx.is_one_shot_building_active() {
                 dormancy = begin_dormancy(
                     ctx.parent().hash(),
@@ -575,39 +518,22 @@ impl<Txs> Builder<'_, Txs> {
                     builder.evm_mut().db_mut().transition_state.as_ref(),
                 );
             }
-            // Otherwise resting transactions carry across blocks, from Denim on.
-            resting = resting_predicates
-                .as_ref()
-                .filter(|_| ctx.is_one_shot_building_active() && dormancy.is_none())
-                .map(|store| {
-                    let start = Instant::now();
-                    let mut resting = store.take(
-                        ctx.builder_config.predicate_bucket_ordered_threshold,
-                        RESTING_SWEEP_WAIT_LIMIT,
-                    );
-                    // The transitions hold the system calls and deposits applied on top of the
-                    // parent state.
-                    let carry_over = resting.begin_block(
-                        ctx.parent().hash(),
-                        ctx.parent().number().saturating_add(1),
-                        builder.evm_mut().db_mut().transition_state.as_ref(),
-                    );
-                    ValidityMetrics::record_resting_carry_over(&carry_over, start.elapsed());
-                    SharedRestingPredicates::new(resting)
-                        .with_interrupt(job_interrupt(&cancel_watch))
-                });
-            let best_txs = best(
-                ctx.best_transaction_attributes(builder.evm_mut().block()),
-                resting.as_ref(),
-                dormancy.as_ref(),
-            );
+            let best_txs =
+                best(ctx.best_transaction_attributes(builder.evm_mut().block()), dormancy.as_ref());
             let cancelled = ctx.execute_best_transactions(
                 &mut info,
                 &mut builder,
                 best_txs,
-                resting.as_ref(),
                 dormancy.as_mut(),
             )?;
+            let mut evicted = std::mem::take(&mut info.unpayable_validity_txs);
+            if !evicted.is_empty() {
+                info!(
+                    target: "payload_builder",
+                    count = evicted.len(),
+                    "evicting validity transactions their sender cannot pay for",
+                );
+            }
             if !info.permanently_rejected_txs.is_empty() {
                 let rejected = std::mem::take(&mut info.permanently_rejected_txs);
                 let count = rejected.len();
@@ -619,11 +545,29 @@ impl<Txs> Builder<'_, Txs> {
                     ctx.builder_config.resource_metering.provider.as_ref(),
                     &rejected,
                 );
-                evict_permanently_rejected(rejected);
+                evicted.extend(rejected);
                 info!(
                     target: "payload_builder",
                     count,
                     "evicted permanently rejected transactions from pool",
+                );
+            }
+            if !evicted.is_empty() {
+                evict_permanently_rejected(evicted);
+            }
+            // Not cached: a reorg can lower the sender's nonce and make the transaction valid again.
+            if !info.nonce_too_low_txs.is_empty() {
+                let stale = std::mem::take(&mut info.nonce_too_low_txs);
+                let count = stale.len();
+                MeteringProvider::remove(
+                    ctx.builder_config.resource_metering.provider.as_ref(),
+                    &stale,
+                );
+                evict_nonce_too_low(stale);
+                debug!(
+                    target: "payload_builder",
+                    count,
+                    "evicted nonce too low transactions from pool",
                 );
             }
             if cancelled.is_some() {
@@ -637,10 +581,6 @@ impl<Txs> Builder<'_, Txs> {
             }
         }
         let execution_duration = build_start.elapsed();
-        // Start the end-of-block sweep now so it overlaps the state root.
-        let resting = resting
-            .zip(resting_predicates.as_ref())
-            .map(|(resting, store)| store.finish(resting.take_predicates()));
 
         let block_num = ctx.parent().number().saturating_add(1);
         let state_root = state_root_handle.and_then(|mut task| {
@@ -679,9 +619,6 @@ impl<Txs> Builder<'_, Txs> {
 
         let sealed_block = Arc::new(block.sealed_block().clone());
         debug!(target: "payload_builder", id=%ctx.payload_id(), sealed_block_header = ?sealed_block.header(), "sealed built block");
-        if let (Some(resting), Some(store)) = (resting, resting_predicates) {
-            store.put(resting, sealed_block.hash());
-        }
         if let Some(dormancy) = dormancy {
             dormancy.seal(sealed_block.hash());
         }
@@ -726,11 +663,18 @@ impl<Txs> Builder<'_, Txs> {
     }
 
     /// Builds the payload and returns its [`ExecutionWitness`] based on the state after execution.
+    ///
+    /// Callers choose the block's gas limit and timestamp through the payload attributes, so the
+    /// work is bounded before execution: blocks above the parent's gas limit, `gas_cap` (zero
+    /// meaning uncapped) and the gas limit of the node's own block at that height are rejected,
+    /// and so are timestamps before deposit gas accounting, which is what makes forced deposits
+    /// count against the block gas limit.
     pub fn witness<Evm, ChainSpec, N, Attrs>(
         self,
         state_provider: impl StateProvider,
         header_provider: impl reth_storage_api::HeaderProvider,
         ctx: &BasePayloadBuilderCtx<Evm, ChainSpec, Attrs>,
+        gas_cap: u64,
     ) -> Result<ExecutionWitness, PayloadBuilderError>
     where
         Evm: ConfigureEvm<
@@ -750,7 +694,28 @@ impl<Txs> Builder<'_, Txs> {
             .with_database(StateProviderDatabase::new((&state_provider).into_evm_state_provider()))
             .with_bundle_update()
             .build();
+        let timestamp = ctx.attributes().timestamp();
+        if !ctx
+            .chain_spec
+            .is_feature_active_at_timestamp(BaseFeature::DepositGasAccounting, timestamp)
+        {
+            return Err(PayloadBuilderError::other(
+                BasePayloadBuilderError::DepositGasNotAccounted(timestamp),
+            ));
+        }
         let mut builder = ctx.block_builder(&mut db)?;
+        let gas_limit = builder.evm().block().gas_limit();
+        let gas_cap = if gas_cap == 0 { u64::MAX } else { gas_cap.max(ctx.parent().gas_limit()) };
+        if gas_limit > gas_cap
+            && header_provider
+                .header_by_number(ctx.parent().number().saturating_add(1))?
+                .is_none_or(|header| header.gas_limit() < gas_limit)
+        {
+            return Err(PayloadBuilderError::other(BasePayloadBuilderError::GasLimitExceedsCap {
+                gas_limit,
+                gas_cap,
+            }));
+        }
         let block_number =
             builder.evm().block().number().try_into().expect("block_number must be < u64::MAX");
 
@@ -813,6 +778,17 @@ pub struct ExecutionInfo {
     /// Transaction hashes that exceeded a per-transaction resource limit and should be
     /// permanently removed from the pool and recorded in the shared rejection cache.
     pub permanently_rejected_txs: Vec<TxHash>,
+    /// Self-paid validity transactions their sender cannot pay for, for example after an L1 fee
+    /// rise or a balance drop. They are removed from the pool so later builds do not retry them,
+    /// but are not cached as rejected: once funded, the sender can resubmit.
+    pub unpayable_validity_txs: Vec<TxHash>,
+    /// Standard protocol-nonce transactions whose nonce the parent state already used. They are
+    /// removed from the pool but not cached, since a reorg can make them valid again.
+    ///
+    /// Validity and 2D-nonce transactions are skipped but never listed. A validity transaction
+    /// can be the pool's only link to the sender's later standard transactions, which pruning it
+    /// would leave queued; its block-number expiry removes it instead.
+    pub nonce_too_low_txs: Vec<TxHash>,
 }
 
 impl ExecutionInfo {
@@ -826,7 +802,55 @@ impl ExecutionInfo {
             inclusion: InclusionTracker::default(),
             resource_metering_usage: Vec::new(),
             permanently_rejected_txs: Vec::new(),
+            unpayable_validity_txs: Vec::new(),
+            nonce_too_low_txs: Vec::new(),
         }
+    }
+
+    /// Records a self-paid validity transaction its sender cannot pay for, so the build removes
+    /// it from the pool, when the shortfall also holds before this block: `transitions`, this
+    /// block's changes so far, did not lower the sender's balance. A sender drawn down earlier in
+    /// this block, by its own transaction, one it sponsors, or its delegated code, may be short
+    /// only here if this block never lands, so its transaction is not recorded. Returns whether
+    /// it was recorded, which is the rejection's `permanent` flag.
+    pub fn record_unpayable_validity_tx(
+        &mut self,
+        tx_hash: TxHash,
+        sender: Address,
+        transitions: Option<&TransitionState>,
+    ) -> bool {
+        let holds_at_parent = transitions.is_some_and(|state| {
+            state.transitions.get(&sender).is_none_or(|transition| {
+                transition.current_balance() >= transition.previous_balance()
+            })
+        });
+        if holds_at_parent {
+            self.unpayable_validity_txs.push(tx_hash);
+        }
+        holds_at_parent
+    }
+
+    /// Records a nonce-too-low transaction so the build removes it from the pool, when the parent
+    /// state already used its nonce: `transitions`, this block's changes so far, either did not
+    /// touch the sender or started from a parent nonce above `nonce`. An earlier transaction in
+    /// this block, such as an EIP-7702 authorization, can raise the sender's nonce in a block
+    /// that never lands, so its transaction is not recorded. Returns whether it was recorded.
+    pub fn record_nonce_too_low_tx(
+        &mut self,
+        tx_hash: TxHash,
+        sender: Address,
+        nonce: u64,
+        transitions: Option<&TransitionState>,
+    ) -> bool {
+        let used_at_parent = transitions.is_some_and(|state| {
+            state.transitions.get(&sender).is_none_or(|transition| {
+                transition.previous_info.as_ref().is_some_and(|parent| parent.nonce > nonce)
+            })
+        });
+        if used_at_parent {
+            self.nonce_too_low_txs.push(tx_hash);
+        }
+        used_at_parent
     }
 
     /// Returns true if the transaction would exceed the block limits:
@@ -1120,6 +1144,8 @@ where
     /// [`ExecutionInfo::permanently_rejected_txs`] for the payload job to remove from the
     /// pool and insert into [`crate::config::BaseBuilderConfig::rejection_cache`] after this scan.
     /// Later jobs sharing that cache skip the hash even if the pool has it again.
+    /// Nonce-too-low standard protocol-nonce transactions whose nonce the parent state already
+    /// used are recorded on [`ExecutionInfo::nonce_too_low_txs`] for the payload job to remove.
     /// Nonce-lane descendants are skipped for this scan via `mark_invalid`.
     /// Block-scope excludes only skip the current iterator.
     ///
@@ -1129,19 +1155,20 @@ where
     ///
     /// Returns `Ok(Some(()))` if the job was cancelled.
     #[instrument(skip_all, fields(phase = "mempool_txs"))]
-    pub fn execute_best_transactions<Builder>(
+    pub fn execute_best_transactions<Builder, StateDb>(
         &self,
         info: &mut ExecutionInfo,
         builder: &mut Builder,
         mut best_txs: impl ParkablePayloadTransactions<
             Pooled: PoolTransaction<Consensus = TxTy<Evm::Primitives>> + BasePooledTx,
         >,
-        resting: Option<&SharedRestingPredicates>,
         dormancy: Option<&mut DormancyBuild>,
     ) -> Result<Option<()>, PayloadBuilderError>
     where
         Builder: BlockBuilder<Primitives = Evm::Primitives>,
-        <<Builder::Executor as BlockExecutor>::Evm as AlloyEvm>::DB: Database,
+        <<Builder::Executor as BlockExecutor>::Evm as AlloyEvm>::DB:
+            Database + DerefMut<Target = State<StateDb>>,
+        StateDb: Database,
     {
         let gas_limit = builder.evm_mut().block().gas_limit();
         // If a gas limit is configured, use that limit as target if it's smaller, otherwise use
@@ -1277,18 +1304,6 @@ where
                 };
                 *predicate_eval_duration.get_or_insert(Duration::ZERO) +=
                     evaluation_start.elapsed();
-                if let Some(resting) = resting {
-                    match &evaluation {
-                        Ok(ValidityPredicateEvaluation::Unsatisfied {
-                            predicate,
-                            expired: false,
-                            ..
-                        }) => resting.rest(tx_hash, predicate.clone()),
-                        _ => {
-                            resting.remove(tx_hash);
-                        }
-                    }
-                }
                 match evaluation {
                     Ok(ValidityPredicateEvaluation::Matched) => {
                         evaluation_counters.increment(ValidityEvaluationOutcome::Matched, 1);
@@ -1398,6 +1413,11 @@ where
             // it must be reserved against the block gas budget in addition to `gas_limit` (`0` for
             // non-Base / self-pay); see `IntrinsicGas::payer_auth_cost_of`.
             let tx_payer_auth = tx.as_base_tx().map_or(0, IntrinsicGas::payer_auth_cost_of);
+            // Only a self-paid shortfall is evicted: the sender is then the party that is short.
+            // A sponsor can be drained by other senders' transactions earlier in this block and
+            // topped up before the next one, so those are only skipped.
+            let evict_if_unpayable = has_validity_predicates
+                && tx.as_base_tx().is_none_or(|signed| signed.tx().payer.is_none());
 
             if coinbase_tip_affordability.unaffordable(
                 tx,
@@ -1409,13 +1429,27 @@ where
                     tx_hash = ?tx.hash(),
                     "skipping transaction unable to pay gas plus declared coinbase tip"
                 );
+                // Admission does not require the tip, and the pool holds a transaction whose
+                // sender covers the prepay but not the tip until it funds the tip, so only a
+                // prepay shortfall is evicted.
+                let evict = evict_if_unpayable
+                    && coinbase_tip_affordability.unaffordable_prepay(
+                        tx,
+                        tx_payer_auth,
+                        builder.evm_mut().db_mut(),
+                    )
+                    && info.record_unpayable_validity_tx(
+                        tx_hash,
+                        tx.sender(),
+                        builder.evm_mut().db_mut().transition_state.as_ref(),
+                    );
                 if has_validity_predicates {
                     self.emit_validity_rejection(
                         tx_hash,
                         validity_consideration_index,
                         "unaffordable_coinbase_tip",
                         "sender and gas payer cannot cover worst-case gas plus the declared coinbase tip",
-                        false,
+                        evict,
                     );
                 }
                 Self::skip_current(&mut best_txs, tx.sender(), tx.nonce(), replay_independent);
@@ -1489,11 +1523,8 @@ where
                 continue;
             }
 
-            let tx_encoded = tx.encoded_2718().into_owned();
-            let tx = tx.clone_into_consensus();
-
             // A sequencer's block should never contain blob or deposit transactions from the pool.
-            if tx.is_eip4844() || tx.is_deposit() {
+            if tx.is_eip4844() || tx.is_type(DEPOSIT_TX_TYPE_ID) {
                 if has_validity_predicates {
                     self.emit_validity_rejection(
                         tx_hash,
@@ -1503,9 +1534,37 @@ where
                         true,
                     );
                 }
-                Self::skip_current(&mut best_txs, tx.signer(), tx.nonce(), replay_independent);
+                Self::skip_current(&mut best_txs, tx.sender(), tx.nonce(), replay_independent);
                 continue;
             }
+
+            if coinbase_tip_affordability.insolvent_sender(tx, builder.evm_mut().db_mut()) {
+                trace!(
+                    target: "payload_builder",
+                    tx_hash = ?tx.hash(),
+                    "skipping transaction whose sender cannot cover its maximum cost"
+                );
+                let evict = evict_if_unpayable
+                    && info.record_unpayable_validity_tx(
+                        tx_hash,
+                        tx.sender(),
+                        builder.evm_mut().db_mut().transition_state.as_ref(),
+                    );
+                if has_validity_predicates {
+                    self.emit_validity_rejection(
+                        tx_hash,
+                        validity_consideration_index,
+                        "insufficient_funds",
+                        "sender cannot cover L1 fees plus gas at the fee cap and value",
+                        evict,
+                    );
+                }
+                Self::skip_current(&mut best_txs, tx.sender(), tx.nonce(), replay_independent);
+                continue;
+            }
+
+            let tx_encoded = tx.encoded_2718().into_owned();
+            let tx = tx.clone_into_consensus();
 
             if self.cancel.is_cancelled() {
                 cancelled = true;
@@ -1513,7 +1572,6 @@ where
             }
 
             let mut state_change_effects = StateChangeEffects::default();
-            let mut resting_woken = Vec::new();
             let mut pending_resource_usage = None;
             let mut executed_decision = None;
             let gas_output = match builder.execute_transaction_with_commit_condition(
@@ -1532,16 +1590,19 @@ where
                         CommitChanges::No
                     } else {
                         pending_resource_usage = decision.committed_usage();
+                        let wake_start = Instant::now();
                         if !predicate_index.is_empty() {
                             state_change_effects =
                                 predicate_index.affected_by_state(&result_and_state.state);
                             predicate_bucket_wakeups += state_change_effects.woken_buckets as u64;
                         }
-                        if let Some(resting) = resting {
-                            resting_woken = resting.wake_by_state(&result_and_state.state);
-                        }
-                        if owns_dormancy {
-                            best_txs.wake_by_state(&result_and_state.state);
+                        let dormancy_woke =
+                            owns_dormancy && best_txs.wake_by_state(&result_and_state.state);
+                        // A commit that wakes nothing is not charged, so plain commits and lock
+                        // waits shared with the pool never spend the budget.
+                        if !state_change_effects.affected_transactions.is_empty() || dormancy_woke {
+                            *predicate_eval_duration.get_or_insert(Duration::ZERO) +=
+                                wake_start.elapsed();
                         }
                         CommitChanges::Yes
                     }
@@ -1578,6 +1639,14 @@ where
                 })) => {
                     if error.is_nonce_too_low() {
                         trace!(target: "payload_builder", %error, ?tx, "skipping nonce too low transaction");
+                        if PoolStore::of(&pooled.transaction) == PoolStore::Protocol {
+                            info.record_nonce_too_low_tx(
+                                tx_hash,
+                                tx.signer(),
+                                tx.nonce(),
+                                builder.evm_mut().db_mut().transition_state.as_ref(),
+                            );
+                        }
                         if has_validity_predicates {
                             self.emit_validity_rejection(
                                 tx_hash,
@@ -1591,12 +1660,25 @@ where
                     } else {
                         trace!(target: "payload_builder", %error, ?tx, "skipping invalid transaction and its descendants");
                         if has_validity_predicates {
+                            // Admission prices the L1 and operator fees at the head it saw, so a
+                            // later fee rise or balance drop can leave the sender short. Remove
+                            // the transaction rather than retry it every build.
+                            let unpayable = evict_if_unpayable
+                                && matches!(
+                                    error.as_invalid_tx_err(),
+                                    Some(InvalidTransaction::LackOfFundForMaxFee { .. })
+                                )
+                                && info.record_unpayable_validity_tx(
+                                    tx_hash,
+                                    tx.signer(),
+                                    builder.evm_mut().db_mut().transition_state.as_ref(),
+                                );
                             self.emit_validity_rejection(
                                 tx_hash,
                                 validity_consideration_index,
                                 "invalid_transaction",
                                 "transaction failed EVM validation",
-                                false,
+                                unpayable,
                             );
                         }
                         Self::skip_current(
@@ -1631,12 +1713,6 @@ where
             }
 
             best_txs.mark_current_committed();
-            // Members the pool iterator held are parked in it; a commit that changed the state
-            // their predicate reads promotes them so the scan evaluates them at their priority
-            // position.
-            for woken in resting_woken {
-                best_txs.promote(woken);
-            }
             let predicates_need_rescan = !state_change_effects.affected_transactions.is_empty();
             let predicate_rescan_start = Instant::now();
             for (rescanned, parked_hash) in
@@ -1650,12 +1726,11 @@ where
                         ValidityEvaluationOutcome::RescanBudgetExhausted,
                         remaining as u64,
                     );
-                    // Their predicates may hold now, so they must not become dormant.
-                    if owns_dormancy {
-                        for parked_hash in &state_change_effects.affected_transactions[rescanned..]
-                        {
-                            predicate_index.remove(*parked_hash);
-                        }
+                    // They cannot be rescanned in this build. Dropping them keeps later commits
+                    // from waking them again and keeps them from becoming dormant although their
+                    // predicates may hold now.
+                    for parked_hash in &state_change_effects.affected_transactions[rescanned..] {
+                        predicate_index.remove(*parked_hash);
                     }
                     predicate_eval_cutoff_hit = true;
                     break;
@@ -1675,23 +1750,15 @@ where
                         &predicate_context,
                     )
                 };
-                *predicate_eval_duration.get_or_insert(Duration::ZERO) +=
-                    evaluation_start.elapsed();
                 match evaluation {
                     Ok(ValidityPredicateEvaluation::Matched) => {
                         evaluation_counters.increment(ValidityEvaluationOutcome::RescanMatched, 1);
                         predicate_index.remove(parked_hash);
-                        if let Some(resting) = resting {
-                            resting.remove(parked_hash);
-                        }
                         best_txs.promote(parked_hash);
                     }
                     Ok(ValidityPredicateEvaluation::Unsatisfied { predicate, .. }) => {
                         evaluation_counters
                             .increment(ValidityEvaluationOutcome::RescanNotSatisfied, 1);
-                        if let Some(resting) = resting {
-                            resting.rest(parked_hash, predicate.clone());
-                        }
                         predicate_index.reindex(parked_hash, predicate);
                     }
                     Err(error) => {
@@ -1704,12 +1771,11 @@ where
                             "failed to re-read validity predicate state"
                         );
                         predicate_index.remove(parked_hash);
-                        if let Some(resting) = resting {
-                            resting.remove(parked_hash);
-                        }
                         best_txs.discard_parked(parked_hash);
                     }
                 }
+                *predicate_eval_duration.get_or_insert(Duration::ZERO) +=
+                    evaluation_start.elapsed();
             }
             if predicates_need_rescan {
                 ValidityMetrics::validity_predicate_rescan_duration()
@@ -1780,14 +1846,6 @@ where
             predicate_bucket_wakeups,
             &predicate_index,
         );
-        if let Some(stats) = resting.map(SharedRestingPredicates::take_stats)
-            && stats.parked > 0
-        {
-            ValidityMetrics::resting_predicate_parked_total().increment(stats.parked);
-            ValidityMetrics::resting_predicate_carried_parked_total()
-                .increment(stats.carried_parked);
-            ValidityMetrics::record_resting_hold_duration(stats.duration);
-        }
         if let Some(dormancy) = dormancy {
             for (hash, predicate) in predicate_index.parked() {
                 dormancy.park(hash, predicate.clone());
@@ -1825,19 +1883,23 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    use alloy_consensus::{Header, SignableTransaction, Transaction, TxEip1559};
+    use alloy_consensus::{
+        Header, Sealed, SignableTransaction, Transaction, TxEip1559, transaction::Recovered,
+    };
     use alloy_eips::eip2718::Encodable2718;
     use alloy_evm::Evm;
-    use alloy_primitives::{Address, B256, Signature, StorageKey, TxHash, TxKind, U256};
+    use alloy_primitives::{Address, B256, Bytes, Signature, StorageKey, TxHash, TxKind, U256};
     use base_bundles::{MeterBundleResponse, OpcodeGas, TransactionResult};
-    use base_common_chains::BaseUpgrade;
-    use base_common_consensus::{BasePrimitives, BaseTxEnvelope, Predeploys};
-    use base_common_evm::BaseTime;
+    use base_common_chains::{BaseUpgrade, ChainConfig};
+    use base_common_consensus::{
+        BasePrimitives, BaseTxEnvelope, Call, Predeploys, TxBase, TxBaseSigned, TxDeposit,
+    };
+    use base_common_evm::{BaseTime, L1BlockInfo};
     use base_execution_chainspec::{BaseChainSpec, BaseChainSpecBuilder};
     use base_execution_evm::BaseEvmConfig;
     use base_execution_txpool::{
-        BasePooledTransaction, BasePooledTx, BestTransactionsHold, DormancyBuild, UnixMillis,
-        ValidityOperator, ValidityPredicate, WatchManifest,
+        BasePooledTransaction, BasePooledTx, DormancyBuild, UnixMillis, ValidityOperator,
+        ValidityPredicate, WatchManifest,
     };
     use base_observability_events::{TransactionEventCapture, TransactionEventType};
     use reth_basic_payload_builder::{BuildOutcomeKind, PayloadConfig};
@@ -1847,7 +1909,7 @@ mod tests {
     use reth_payload_builder::PayloadId;
     use reth_payload_util::{NoopPayloadTransactions, PayloadTransactions};
     use reth_primitives_traits::{Account, SealedHeader, SignedTransaction, WithEncoded};
-    use reth_provider::noop::NoopProvider;
+    use reth_provider::{noop::NoopProvider, test_utils::MockEthProvider};
     use reth_revm::{database::StateProviderDatabase, db::State, test_utils::StateProviderTest};
     use reth_storage_api::StateProvider;
     use reth_tasks::CancelOnDrop;
@@ -1858,18 +1920,15 @@ mod tests {
     use reth_trie_parallel::state_root_task::{
         PayloadStateRootHandle, StateRootComputeOutcome, StateRootHandle, StateRootTaskCancelGuard,
     };
-    use revm::{Database, database::TransitionState};
+    use revm::{Database, database::TransitionState, state::EvmState};
 
     #[cfg(feature = "metrics")]
     use super::{BasePayloadBuilder, PayloadReady, broadcast};
-    use super::{
-        BasePayloadBuilderCtx, Builder, ExecutionInfo, RESTING_SWEEP_WAIT_LIMIT, job_interrupt,
-    };
+    use super::{BasePayloadBuilderCtx, Builder, ExecutionInfo};
     use crate::{
-        BasePayloadBuilderAttributes, DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD, MeteringProvider,
-        NoopMeteringProvider, ParkablePayloadTransactions, ResourceMeteringConfig,
-        ResourceMeteringDimension, ResourceMeteringOperation, ResourceMeteringSchedule,
-        RestingPredicateStore, SharedMeteringProvider, SharedRestingPredicates,
+        BasePayloadBuilderAttributes, MeteringProvider, NoopMeteringProvider,
+        ParkablePayloadTransactions, ResourceMeteringConfig, ResourceMeteringDimension,
+        ResourceMeteringOperation, ResourceMeteringSchedule, SharedMeteringProvider,
         config::BaseBuilderConfig, payload::EthPayloadBuilderAttributes,
     };
 
@@ -1917,7 +1976,7 @@ mod tests {
             best_payload: None,
         };
         let provider = NoopProvider::default();
-        let builder = Builder::new(|_, _, _| NoopPayloadTransactions::<PooledCandidate>::default());
+        let builder = Builder::new(|_, _| NoopPayloadTransactions::<PooledCandidate>::default());
         let outcome = builder
             .build(
                 StateProviderDatabase::new((&provider).into_evm_state_provider()),
@@ -2113,7 +2172,7 @@ mod tests {
         Txs: ParkablePayloadTransactions<Pooled = BasePooledTransaction> + Send + Sync,
     {
         let provider = funded_provider(funded_senders);
-        Builder::new(|_, _, _| transactions)
+        Builder::new(|_, _| transactions)
             .build(
                 StateProviderDatabase::new((&provider).into_evm_state_provider()),
                 &provider,
@@ -2171,7 +2230,7 @@ mod tests {
         Txs: ParkablePayloadTransactions<Pooled = BasePooledTransaction> + Send + Sync,
     {
         let provider = funded_provider(funded_senders);
-        Builder::new(|_, _, _| transactions)
+        Builder::new(|_, _| transactions)
             .with_permanent_eviction(evict)
             .build(
                 StateProviderDatabase::new((&provider).into_evm_state_provider()),
@@ -2207,6 +2266,16 @@ mod tests {
         )
     }
 
+    /// A transfer attributed to `sender`, so several transactions can share one sender.
+    fn pool_transaction_from(sender: Address, nonce: u64, value: U256) -> BasePooledTransaction {
+        let transaction = pool_transaction_to(nonce, Address::repeat_byte(0x11), value);
+        let encoded_len = transaction.encoded_length();
+        BasePooledTransaction::new(
+            Recovered::new_unchecked(transaction.into_consensus().into_inner(), sender),
+            encoded_len,
+        )
+    }
+
     type PooledCandidate = Arc<ValidPoolTransaction<BasePooledTransaction>>;
 
     fn pooled_candidate(transaction: BasePooledTransaction) -> PooledCandidate {
@@ -2228,8 +2297,8 @@ mod tests {
         parked: HashMap<B256, PooledCandidate>,
         current: Option<PooledCandidate>,
         invalid: Arc<Mutex<Vec<(Address, u64)>>>,
-        /// Parks held candidates before yielding them, as the pool's parking iterator does.
-        hold: Option<Box<dyn BestTransactionsHold<BasePooledTransaction>>>,
+        /// Reports a dormancy wake for every commit that writes this account.
+        wake_on: Option<Address>,
     }
 
     impl TestParkableTransactions {
@@ -2248,16 +2317,13 @@ mod tests {
                 parked: HashMap::default(),
                 current: None,
                 invalid,
-                hold: None,
+                wake_on: None,
             }
         }
 
-        /// Parks the candidates `hold` holds before yielding them.
-        fn with_hold(
-            mut self,
-            hold: Option<Box<dyn BestTransactionsHold<BasePooledTransaction>>>,
-        ) -> Self {
-            self.hold = hold;
+        /// Reports a dormancy wake for every commit that writes `account`.
+        fn with_wake_on(mut self, account: Option<Address>) -> Self {
+            self.wake_on = account;
             self
         }
     }
@@ -2267,18 +2333,9 @@ mod tests {
 
         fn next(&mut self, _ctx: ()) -> Option<Self::Transaction> {
             assert!(self.current.is_none(), "current transaction was not lifecycle-managed");
-            loop {
-                let transaction = self.ready.pop_front().or_else(|| self.queued.pop_front())?;
-                if let Some(hold) = self.hold.as_mut()
-                    && !transaction.transaction.validity_conditions().is_empty()
-                    && hold.hold(&transaction)
-                {
-                    self.parked.insert(*transaction.hash(), transaction);
-                    continue;
-                }
-                self.current = Some(Arc::clone(&transaction));
-                return Some(transaction);
-            }
+            let transaction = self.ready.pop_front().or_else(|| self.queued.pop_front())?;
+            self.current = Some(Arc::clone(&transaction));
+            Some(transaction)
         }
 
         fn mark_invalid(&mut self, sender: Address, nonce: u64) {
@@ -2310,6 +2367,10 @@ mod tests {
 
         fn discard_parked(&mut self, transaction_hash: B256) -> bool {
             self.parked.remove(&transaction_hash).is_some()
+        }
+
+        fn wake_by_state(&mut self, state: &EvmState) -> bool {
+            self.wake_on.is_some_and(|account| state.contains_key(&account))
         }
     }
 
@@ -2459,6 +2520,389 @@ mod tests {
         );
     }
 
+    /// Builds from `provider` and returns the outcome with the hashes passed to the pool eviction
+    /// callback.
+    fn build_recording_evictions<Txs>(
+        provider: &StateProviderTest,
+        ctx: BasePayloadBuilderCtx<BaseEvmConfig, BaseChainSpec>,
+        transactions: Txs,
+    ) -> (BuildOutcomeKind<crate::BaseBuiltPayload<BasePrimitives>>, Vec<TxHash>)
+    where
+        Txs: ParkablePayloadTransactions<Pooled = BasePooledTransaction> + Send + Sync,
+    {
+        let mut evicted = Vec::new();
+        let outcome = Builder::new(|_, _| transactions)
+            .with_permanent_eviction(|hashes| evicted = hashes)
+            .build(
+                StateProviderDatabase::new((&provider).into_evm_state_provider()),
+                provider,
+                Some(state_root_handle()),
+                ctx,
+            )
+            .expect("payload must build");
+        (outcome, evicted)
+    }
+
+    /// A Base transaction from `sender` that tips the sequencer fee vault, with gas paid by
+    /// `payer` or, when `None`, by the sender.
+    fn tipped_base_transaction(sender: Address, payer: Option<Address>) -> BasePooledTransaction {
+        let tx = TxBase {
+            chain_id: 8_453,
+            gas_limit: 100_000,
+            max_fee_per_gas: 2_000_000_000,
+            // Test blocks have a zero base fee, so the priority fee makes the gas prepay non-zero.
+            max_priority_fee_per_gas: 1,
+            payer,
+            calls: vec![vec![Call {
+                to: Predeploys::SEQUENCER_FEE_VAULT,
+                value: U256::from(1_000),
+                data: Bytes::new(),
+            }]],
+            ..Default::default()
+        };
+        let envelope = BaseTxEnvelope::Base(TxBaseSigned::new(
+            tx,
+            Bytes::from(vec![0u8; 65]),
+            Bytes::from(vec![0u8; 65]),
+        ));
+        let encoded_len = envelope.encode_2718_len();
+        BasePooledTransaction::new(Recovered::new_unchecked(envelope, sender), encoded_len)
+    }
+
+    fn block_one_predicate() -> Vec<ValidityPredicate> {
+        vec![ValidityPredicate::BlockNumber { op: ValidityOperator::Equal, value: U256::ONE }]
+    }
+
+    #[test]
+    fn native_builder_evicts_validity_candidate_after_an_l1_fee_rise() {
+        // Covers the transaction's L2 gas (100k gas at 2 gwei) plus a margin that pays the L1 data
+        // fee at a 1 gwei L1 base fee but not at a 10^24 wei one.
+        let balance = U256::from(100_000u64 * 2_000_000_000 + 10u64.pow(14));
+        let build_with_l1_base_fee = |l1_base_fee: U256| {
+            // Event capture is process-global, so this hash must be unique across tests.
+            let transaction = pool_transaction_to(0, Address::repeat_byte(0x4e), U256::ZERO)
+                .with_validity_predicates(block_one_predicate());
+            let transaction_hash = *transaction.hash();
+            let mut provider = funded_provider(&[]);
+            provider.insert_account(
+                transaction.sender(),
+                Account { balance, ..Default::default() },
+                None,
+                HashMap::default(),
+            );
+            let mut l1_block_storage = HashMap::default();
+            l1_block_storage.insert(
+                StorageKey::from(L1BlockInfo::L1_BASE_FEE_SLOT.to_be_bytes::<32>()),
+                l1_base_fee,
+            );
+            // Base fee scalar 1 (bytes 16..20 of the slot), blob base fee scalar 0.
+            l1_block_storage.insert(
+                StorageKey::from(L1BlockInfo::ECOTONE_L1_FEE_SCALARS_SLOT.to_be_bytes::<32>()),
+                U256::from_limbs([0, 1 << 32, 0, 0]),
+            );
+            provider.insert_account(
+                Predeploys::L1_BLOCK_INFO,
+                Account::default(),
+                None,
+                l1_block_storage,
+            );
+            let ctx = pool_payload_context(DENIM_TIMESTAMP);
+            let rejection_cache = ctx.builder_config.rejection_cache.clone();
+            let event_capture = TransactionEventCapture::install();
+            let (outcome, evicted) = build_recording_evictions(
+                &provider,
+                ctx,
+                TestParkableTransactions::new(vec![transaction]),
+            );
+            let permanent_rejections = event_capture
+                .events()
+                .into_iter()
+                .filter(|event| {
+                    event.tx_hash == Some(transaction_hash)
+                        && event.event_type == TransactionEventType::BuilderRejected
+                })
+                .map(|event| event.data["permanent"].clone())
+                .collect::<Vec<_>>();
+            assert!(!rejection_cache.is_rejected(&transaction_hash));
+            (included_tx_count(outcome), evicted, permanent_rejections, transaction_hash)
+        };
+
+        let (included, evicted, rejections, _) = build_with_l1_base_fee(U256::from(10u64.pow(9)));
+        assert_eq!(included, 1);
+        assert!(evicted.is_empty());
+        assert!(rejections.is_empty());
+
+        // Same sender balance; only the L1 base fee rose. The sender can resubmit once funded,
+        // so the transaction leaves the pool without entering the rejection cache.
+        let (included, evicted, rejections, hash) =
+            build_with_l1_base_fee(U256::from(10u64.pow(12)) * U256::from(10u64.pow(12)));
+        assert_eq!(included, 0);
+        assert_eq!(evicted, vec![hash]);
+        assert_eq!(rejections, [serde_json::Value::Bool(true)]);
+    }
+
+    #[test]
+    fn native_builder_evicts_only_unpayable_validity_candidates() {
+        // The sender holds less than `gas_limit * max_fee_per_gas`, as after a balance drop.
+        let unpayable = pool_transaction_to(0, Address::repeat_byte(0x4f), U256::ZERO)
+            .with_validity_predicates(block_one_predicate());
+        // Fails EVM validation for a reason unrelated to funds, so it stays pooled.
+        let nonce_gap = pool_transaction(7).with_validity_predicates(block_one_predicate());
+        // Caught by the coinbase tip check before execution. The self-paid one is evicted. The
+        // sponsored one is only skipped: its unfunded gas payer may be topped up. The one whose
+        // sender covers the gas but not the tip is only skipped too, since admission does not
+        // require the tip and the pool holds it until the sender funds it.
+        let self_paid_tip = tipped_base_transaction(Address::repeat_byte(0x51), None)
+            .with_validity_predicates(block_one_predicate());
+        let sponsored_tip =
+            tipped_base_transaction(Address::repeat_byte(0x52), Some(Address::repeat_byte(0x53)))
+                .with_validity_predicates(block_one_predicate());
+        let tip_short = tipped_base_transaction(Address::repeat_byte(0x54), None)
+            .with_validity_predicates(block_one_predicate());
+        let unpayable_hashes = vec![*unpayable.hash(), *self_paid_tip.hash()];
+        let mut provider = funded_provider(&[sponsored_tip.sender()]);
+        // 100k gas at 1 wei covers the prepay; the 1,000 wei tip is not covered.
+        provider.insert_account(
+            tip_short.sender(),
+            Account { balance: U256::from(100_500), ..Default::default() },
+            None,
+            HashMap::default(),
+        );
+        provider.insert_account(
+            unpayable.sender(),
+            Account { balance: U256::from(10u64.pow(14)), ..Default::default() },
+            None,
+            HashMap::default(),
+        );
+
+        let (outcome, evicted) = build_recording_evictions(
+            &provider,
+            pool_payload_context(DENIM_TIMESTAMP),
+            TestParkableTransactions::new(vec![
+                unpayable,
+                nonce_gap,
+                self_paid_tip,
+                sponsored_tip,
+                tip_short,
+            ]),
+        );
+        assert_eq!(included_tx_count(outcome), 0);
+        assert_eq!(evicted, unpayable_hashes);
+
+        // The same shortfall on a transaction without validity predicates is only skipped.
+        let (outcome, evicted) = build_recording_evictions(
+            &provider,
+            pool_payload_context(DENIM_TIMESTAMP),
+            TestParkableTransactions::new(vec![pool_transaction_to(
+                0,
+                Address::repeat_byte(0x50),
+                U256::ZERO,
+            )]),
+        );
+        assert_eq!(included_tx_count(outcome), 0);
+        assert!(evicted.is_empty());
+    }
+
+    #[test]
+    fn native_builder_keeps_validity_candidate_its_sender_spent_for_earlier_in_the_block() {
+        // The balance covers either transaction's worst-case gas (100k gas at a 2 gwei fee cap).
+        // The first one pays its full fee cap for the gas it uses, which leaves too little for
+        // the second. Against the parent state the second is still payable. A transfer to the
+        // sender after the failure must not hide that the failure saw an in-block drain.
+        let sender = Address::repeat_byte(0x54);
+        let sender_balance = U256::from(100_000u64 * 2_000_000_000);
+        let from_sender = |nonce, max_priority_fee_per_gas| {
+            let envelope = BaseTxEnvelope::Eip1559(
+                TxEip1559 {
+                    chain_id: 8_453,
+                    nonce,
+                    gas_limit: 100_000,
+                    max_fee_per_gas: 2_000_000_000,
+                    max_priority_fee_per_gas,
+                    to: TxKind::Call(Address::repeat_byte(0x55)),
+                    ..Default::default()
+                }
+                .into_signed(Signature::test_signature()),
+            );
+            let encoded_len = envelope.encode_2718_len();
+            BasePooledTransaction::new(Recovered::new_unchecked(envelope, sender), encoded_len)
+        };
+        let first = from_sender(0, 2_000_000_000);
+        let second = from_sender(1, 1).with_validity_predicates(block_one_predicate());
+        let top_up = pool_transaction_to(0, sender, U256::from(10u64.pow(15)));
+        let mut provider = funded_provider(&[top_up.sender()]);
+        provider.insert_account(
+            sender,
+            Account { balance: sender_balance, ..Default::default() },
+            None,
+            HashMap::default(),
+        );
+
+        let second_hash = *second.hash();
+        let event_capture = TransactionEventCapture::install();
+        let (outcome, evicted) = build_recording_evictions(
+            &provider,
+            pool_payload_context(DENIM_TIMESTAMP),
+            TestParkableTransactions::new(vec![first, second, top_up]),
+        );
+        assert_eq!(included_tx_count(outcome), 2);
+        assert!(evicted.is_empty());
+        let permanent_rejections = event_capture
+            .events()
+            .into_iter()
+            .filter(|event| {
+                event.tx_hash == Some(second_hash)
+                    && event.event_type == TransactionEventType::BuilderRejected
+            })
+            .map(|event| event.data["permanent"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(permanent_rejections, [serde_json::Value::Bool(false)]);
+    }
+
+    fn builder_rejections(
+        event_capture: &TransactionEventCapture,
+        tx_hash: TxHash,
+    ) -> Vec<(serde_json::Value, serde_json::Value)> {
+        event_capture
+            .events()
+            .into_iter()
+            .filter(|event| {
+                event.tx_hash == Some(tx_hash)
+                    && event.event_type == TransactionEventType::BuilderRejected
+            })
+            .map(|event| (event.data["rejection_reason"].clone(), event.data["permanent"].clone()))
+            .collect()
+    }
+
+    /// A validity candidate whose sender cannot cover its maximum cost is rejected before execution
+    /// and evicted without entering the rejection cache, like an execution-time lack of funds. A
+    /// standard transaction from such a sender is only skipped.
+    #[test]
+    fn native_builder_evicts_insolvent_validity_sender_before_execution() {
+        let event_capture = TransactionEventCapture::install();
+        let insolvent = pool_transaction_to(0, Address::repeat_byte(0x54), U256::ZERO)
+            .with_validity_predicates(block_one_predicate());
+        let insolvent_hash = *insolvent.hash();
+        let standard = pool_transaction_to(0, Address::repeat_byte(0x5a), U256::ZERO);
+        let ctx = pool_payload_context(DENIM_TIMESTAMP);
+        let rejection_cache = ctx.builder_config.rejection_cache.clone();
+
+        let (outcome, evicted) = build_recording_evictions(
+            &funded_provider(&[]),
+            ctx,
+            TestParkableTransactions::new(vec![insolvent, standard]),
+        );
+
+        assert_eq!(included_tx_count(outcome), 0);
+        assert_eq!(
+            builder_rejections(&event_capture, insolvent_hash),
+            [("insufficient_funds".into(), true.into())]
+        );
+        assert_eq!(evicted, vec![insolvent_hash]);
+        assert!(!rejection_cache.is_rejected(&insolvent_hash));
+    }
+
+    /// Pool deposits are never built and are rejected permanently, even when their sender is
+    /// unfunded.
+    #[test]
+    fn native_builder_rejects_unfunded_pool_deposit_as_sequencer_transaction() {
+        let event_capture = TransactionEventCapture::install();
+        let sender = Address::repeat_byte(0x58);
+        let envelope = BaseTxEnvelope::Deposit(Sealed::new(TxDeposit {
+            from: sender,
+            to: TxKind::Call(Address::repeat_byte(0x59)),
+            value: U256::ONE,
+            gas_limit: 100_000,
+            ..Default::default()
+        }));
+        let encoded_len = envelope.encode_2718_len();
+        let deposit =
+            BasePooledTransaction::new(Recovered::new_unchecked(envelope, sender), encoded_len)
+                .with_validity_predicates(block_one_predicate());
+        let deposit_hash = *deposit.hash();
+
+        let outcome = build_parkable_pool_payload(
+            pool_payload_context(DENIM_TIMESTAMP),
+            TestParkableTransactions::new(vec![deposit]),
+            &[],
+        );
+
+        assert_eq!(included_tx_count(outcome), 0);
+        assert_eq!(
+            builder_rejections(&event_capture, deposit_hash),
+            [("sequencer_transaction".into(), true.into())]
+        );
+    }
+
+    /// Execution checks the nonce before the balance, so an unfunded candidate with a nonce gap
+    /// is left to execution and rejected on its nonce.
+    #[test]
+    fn native_builder_leaves_insolvent_nonce_gap_to_execution() {
+        let event_capture = TransactionEventCapture::install();
+        let gapped = pool_transaction_to(1, Address::repeat_byte(0x55), U256::ZERO)
+            .with_validity_predicates(block_one_predicate());
+        let gapped_hash = *gapped.hash();
+
+        let outcome = build_parkable_pool_payload(
+            pool_payload_context(DENIM_TIMESTAMP),
+            TestParkableTransactions::new(vec![gapped]),
+            &[],
+        );
+
+        assert_eq!(included_tx_count(outcome), 0);
+        assert_eq!(
+            builder_rejections(&event_capture, gapped_hash),
+            [("invalid_transaction".into(), false.into())]
+        );
+    }
+
+    /// The balance check reads the block's state, not the parent's: a candidate whose sender an
+    /// earlier transaction funds enough is included, and one it funds too little is evicted, as
+    /// its sender was short before the block too.
+    #[test]
+    fn native_builder_checks_sender_balance_against_in_block_state() {
+        const CANDIDATE_SENDER: Address = Address::repeat_byte(0x56);
+        // Gas at the fee cap is 100_000 * 2 gwei; the parent balance covers half of it.
+        const PARENT_BALANCE: u64 = 100_000_000_000_000;
+        let build = |top_up: u64| {
+            let event_capture = TransactionEventCapture::install();
+            let funding = pool_transaction_to(0, CANDIDATE_SENDER, U256::from(top_up));
+            let envelope = pool_transaction_to(0, Address::repeat_byte(0x57), U256::ZERO)
+                .clone_into_consensus()
+                .into_inner();
+            let encoded_len = envelope.encode_2718_len();
+            let candidate = BasePooledTransaction::new(
+                Recovered::new_unchecked(envelope, CANDIDATE_SENDER),
+                encoded_len,
+            )
+            .with_validity_predicates(block_one_predicate());
+            let candidate_hash = *candidate.hash();
+            let mut provider = funded_provider(&[funding.sender()]);
+            provider.insert_account(
+                CANDIDATE_SENDER,
+                Account { balance: U256::from(PARENT_BALANCE), ..Default::default() },
+                None,
+                HashMap::default(),
+            );
+            let (outcome, evicted) = build_recording_evictions(
+                &provider,
+                pool_payload_context(DENIM_TIMESTAMP),
+                TestParkableTransactions::new(vec![funding, candidate]),
+            );
+            (
+                included_tx_count(outcome),
+                evicted == [candidate_hash],
+                builder_rejections(&event_capture, candidate_hash),
+            )
+        };
+
+        assert_eq!(build(PARENT_BALANCE), (2, false, vec![]));
+        assert_eq!(
+            build(PARENT_BALANCE / 2),
+            (1, true, vec![("insufficient_funds".into(), true.into())])
+        );
+    }
+
     #[test]
     fn native_builder_expires_flashblock_index_predicates() {
         let event_capture = TransactionEventCapture::install();
@@ -2534,7 +2978,7 @@ mod tests {
                 base_time_storage,
             );
             let BuildOutcomeKind::Freeze(payload) =
-                Builder::new(|_, _, _| TestParkableTransactions::new(vec![transaction]))
+                Builder::new(|_, _| TestParkableTransactions::new(vec![transaction]))
                     .build(
                         StateProviderDatabase::new((&provider).into_evm_state_provider()),
                         &provider,
@@ -2621,209 +3065,7 @@ mod tests {
         assert_eq!(included_hashes, vec![trigger_hash, gated_hash]);
     }
 
-    /// A store holding a set finished as `tip` in which `transaction` rests under `predicate`.
-    fn resting_store(
-        tip: B256,
-        transaction: &BasePooledTransaction,
-        predicate: ValidityPredicate,
-    ) -> RestingPredicateStore {
-        let store = RestingPredicateStore::default();
-        let mut resting =
-            store.take(DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD, RESTING_SWEEP_WAIT_LIMIT);
-        resting.begin_block(B256::ZERO, 0, Some(&TransitionState::default()));
-        resting.rest(*transaction.hash(), predicate);
-        store.put(store.finish(resting), tip);
-        store
-    }
-
-    /// Builds one block at `timestamp`, returning the included hashes and the block hash.
-    fn build_carrying_resting_at(
-        timestamp: u64,
-        store: &RestingPredicateStore,
-        transactions: Vec<BasePooledTransaction>,
-    ) -> (Vec<TxHash>, B256) {
-        build_carrying_resting_with(pool_payload_context(timestamp), store, transactions)
-    }
-
-    /// Builds one block with `ctx`, returning the included hashes and the block hash.
-    fn build_carrying_resting_with(
-        ctx: BasePayloadBuilderCtx<BaseEvmConfig, BaseChainSpec>,
-        store: &RestingPredicateStore,
-        transactions: Vec<BasePooledTransaction>,
-    ) -> (Vec<TxHash>, B256) {
-        let funded_senders =
-            transactions.iter().map(|transaction| transaction.sender()).collect::<Vec<_>>();
-        let provider = funded_provider(&funded_senders);
-        let outcome = Builder::new(|_, resting, _| {
-            TestParkableTransactions::new(transactions)
-                .with_hold(resting.map(SharedRestingPredicates::iterator_hold))
-        })
-        .with_resting_predicates(store.clone())
-        .build(
-            StateProviderDatabase::new((&provider).into_evm_state_provider()),
-            &provider,
-            Some(state_root_handle()),
-            ctx,
-        )
-        .expect("payload must build");
-        let (BuildOutcomeKind::Better { payload } | BuildOutcomeKind::Freeze(payload)) = outcome
-        else {
-            panic!("expected a built payload, got {outcome:?}")
-        };
-        let included = payload.block().body().transactions.iter().map(|tx| tx.tx_hash()).collect();
-        (included, payload.block().hash())
-    }
-
-    /// Builds one Denim block, returning the included hashes and the block hash.
-    fn build_carrying_resting(
-        store: &RestingPredicateStore,
-        transactions: Vec<BasePooledTransaction>,
-    ) -> (Vec<TxHash>, B256) {
-        build_carrying_resting_at(DENIM_TIMESTAMP, store, transactions)
-    }
-
-    fn pool_parent_hash() -> B256 {
-        pool_payload_context(DENIM_TIMESTAMP).parent().hash()
-    }
-
-    /// The set records `gated` as resting although its predicate holds, so whether it is included
-    /// shows whether the build evaluated it.
-    #[test]
-    fn native_builder_skips_evaluating_carried_resting_transactions() {
-        let watched_address = Address::repeat_byte(0x47);
-        let holds = ValidityPredicate::Balance {
-            address: watched_address,
-            op: ValidityOperator::Equal,
-            value: U256::ZERO,
-        };
-        let gated = pool_transaction_to(0, Address::repeat_byte(0x58), U256::ZERO)
-            .with_validity_predicates(vec![holds.clone()]);
-        let gated_hash = *gated.hash();
-
-        let (included, _) =
-            build_carrying_resting(&RestingPredicateStore::default(), vec![gated.clone()]);
-        assert_eq!(included, [gated_hash], "an uncarried transaction is evaluated");
-
-        let store = resting_store(pool_parent_hash(), &gated, holds);
-        let (included, _) = build_carrying_resting(&store, vec![gated]);
-        assert!(included.is_empty(), "a carried resting transaction is held back");
-    }
-
-    /// A stale carried member that a concurrent build rejected stays excluded: held back while it
-    /// rests, and skipped by the rejection cache when it is not carried.
-    #[test]
-    fn native_builder_excludes_a_rejected_resting_transaction() {
-        let watched_address = Address::repeat_byte(0x4b);
-        let holds = ValidityPredicate::Balance {
-            address: watched_address,
-            op: ValidityOperator::Equal,
-            value: U256::ZERO,
-        };
-        let gated = pool_transaction_to(0, Address::repeat_byte(0x5c), U256::ZERO)
-            .with_validity_predicates(vec![holds.clone()]);
-
-        for carried in [false, true] {
-            let store = if carried {
-                resting_store(pool_parent_hash(), &gated, holds.clone())
-            } else {
-                RestingPredicateStore::default()
-            };
-            let ctx = pool_payload_context(DENIM_TIMESTAMP);
-            ctx.builder_config.rejection_cache.insert(*gated.hash());
-            let (included, _) = build_carrying_resting_with(ctx, &store, vec![gated.clone()]);
-            assert!(included.is_empty(), "carried {carried}");
-        }
-    }
-
-    #[test]
-    fn native_builder_discards_a_resting_set_finished_on_another_parent() {
-        let watched_address = Address::repeat_byte(0x48);
-        let holds = ValidityPredicate::Balance {
-            address: watched_address,
-            op: ValidityOperator::Equal,
-            value: U256::ZERO,
-        };
-        let gated = pool_transaction_to(0, Address::repeat_byte(0x59), U256::ZERO)
-            .with_validity_predicates(vec![holds.clone()]);
-        let gated_hash = *gated.hash();
-        let store = resting_store(B256::repeat_byte(0x99), &gated, holds);
-
-        let (included, _) = build_carrying_resting(&store, vec![gated]);
-
-        assert_eq!(included, [gated_hash]);
-    }
-
-    /// A commit that satisfies a carried predicate includes the transaction exactly where the
-    /// build without carried resting includes it.
-    #[test]
-    fn native_builder_includes_a_carried_resting_transaction_once_its_state_changes() {
-        let watched_address = Address::repeat_byte(0x49);
-        let blocker = ValidityPredicate::Balance {
-            address: watched_address,
-            op: ValidityOperator::Equal,
-            value: U256::ONE,
-        };
-        let gated = pool_transaction_to(0, Address::repeat_byte(0x5a), U256::ZERO)
-            .with_validity_predicates(vec![blocker.clone()]);
-        let trigger = pool_transaction_to(0, watched_address, U256::ONE);
-        let expected = vec![*trigger.hash(), *gated.hash()];
-
-        for carried in [false, true] {
-            let store = if carried {
-                resting_store(pool_parent_hash(), &gated, blocker.clone())
-            } else {
-                RestingPredicateStore::default()
-            };
-            let (included, _) =
-                build_carrying_resting(&store, vec![gated.clone(), trigger.clone()]);
-            assert_eq!(included, expected, "carried {carried}");
-        }
-    }
-
-    #[test]
-    fn native_builder_carries_unsatisfied_transactions_into_the_next_block() {
-        let watched_address = Address::repeat_byte(0x4a);
-        let blocker = ValidityPredicate::Balance {
-            address: watched_address,
-            op: ValidityOperator::Equal,
-            value: U256::ONE,
-        };
-        let gated = pool_transaction_to(0, Address::repeat_byte(0x5b), U256::ZERO)
-            .with_validity_predicates(vec![blocker]);
-        let store = RestingPredicateStore::default();
-
-        let (included, block_hash) = build_carrying_resting(&store, vec![gated.clone()]);
-
-        assert!(included.is_empty());
-        let mut resting =
-            store.take(DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD, RESTING_SWEEP_WAIT_LIMIT);
-        let carry_over = resting.begin_block(block_hash, 2, Some(&TransitionState::default()));
-        assert_eq!(carry_over.carried, 1);
-        assert!(resting.member(*gated.hash(), gated.validity_conditions()).is_some());
-    }
-
-    /// Resting transactions carry across blocks, which needs Denim.
-    #[test]
-    fn native_builder_ignores_the_resting_set_before_denim() {
-        let watched_address = Address::repeat_byte(0x4b);
-        let blocker = ValidityPredicate::Balance {
-            address: watched_address,
-            op: ValidityOperator::Equal,
-            value: U256::ONE,
-        };
-        let gated = pool_transaction_to(0, Address::repeat_byte(0x5c), U256::ZERO)
-            .with_validity_predicates(vec![blocker]);
-
-        let store = RestingPredicateStore::default();
-        build_carrying_resting_at(DENIM_TIMESTAMP - 1, &store, vec![gated]);
-        assert!(
-            store
-                .take(DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD, RESTING_SWEEP_WAIT_LIMIT)
-                .is_empty()
-        );
-    }
-
-    /// From Denim on, a native build the pool hands its dormancy index skips its resting set and
+    /// From Denim on, a native build that owns the dormancy index
     /// seals into the index the transactions still parked on a predicate when selection stopped:
     /// not one a commit woke but the exhausted evaluation budget left unchecked. Before Denim it
     /// never starts one.
@@ -2853,26 +3095,24 @@ mod tests {
         }
         let (parent, block_number) = (ctx.parent().hash(), ctx.parent().number + 1);
         let provider = funded_provider(&[gated.sender(), trigger.sender()]);
-        let store = RestingPredicateStore::default();
         let sealed = Arc::new(Mutex::new(Vec::new()));
         let record = Arc::clone(&sealed);
 
-        let outcome = Builder::new(|_, resting, _| {
-            TestParkableTransactions::new(vec![gated, trigger])
-                .with_hold(resting.map(SharedRestingPredicates::iterator_hold))
-        })
-        .with_resting_predicates(store.clone())
-        .with_dormancy(move |begun_on, number, pre_selection| {
-            assert_eq!((begun_on, number, pre_selection.is_some()), (parent, block_number, true));
-            Some(DormancyBuild::new(1, move |seal| record.lock().unwrap().extend(seal)))
-        })
-        .build(
-            StateProviderDatabase::new((&provider).into_evm_state_provider()),
-            &provider,
-            Some(state_root_handle()),
-            ctx,
-        )
-        .expect("payload must build");
+        let outcome = Builder::new(|_, _| TestParkableTransactions::new(vec![gated, trigger]))
+            .with_dormancy(move |begun_on, number, pre_selection| {
+                assert_eq!(
+                    (begun_on, number, pre_selection.is_some()),
+                    (parent, block_number, true)
+                );
+                Some(DormancyBuild::new(1, move |seal| record.lock().unwrap().extend(seal)))
+            })
+            .build(
+                StateProviderDatabase::new((&provider).into_evm_state_provider()),
+                &provider,
+                Some(state_root_handle()),
+                ctx,
+            )
+            .expect("payload must build");
 
         let (BuildOutcomeKind::Better { payload } | BuildOutcomeKind::Freeze(payload)) = outcome
         else {
@@ -2883,17 +3123,61 @@ mod tests {
             (payload.block().hash(), parks)
         });
         assert_eq!(*sealed.lock().unwrap(), Vec::from_iter(expected));
-        assert!(
-            store
-                .take(DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD, RESTING_SWEEP_WAIT_LIMIT)
-                .is_empty(),
-            "the resting set carries nothing"
-        );
     }
 
-    /// Builds a gated transaction, a predicate-matching transaction, and a trigger that wakes the
-    /// gated one, with a 1 ns evaluation budget. Returns the trigger hash and the included hashes.
-    fn build_with_exhausted_predicate_budget() -> (TxHash, Vec<TxHash>) {
+    /// A commit is charged to the predicate budget only when it wakes something. With a 1 ns budget
+    /// and no evaluation before it, a validity transaction after a plain commit is still evaluated
+    /// regardless of index ownership, but a dormancy wake defers it.
+    #[rstest::rstest]
+    #[case::non_owner_plain_commit(false, false, true)]
+    #[case::dormancy_plain_commit(true, false, true)]
+    #[case::dormancy_wake(true, true, false)]
+    fn native_builder_charges_only_commits_that_wake_something(
+        #[case] dormancy: bool,
+        #[case] wakes: bool,
+        #[case] evaluated: bool,
+    ) {
+        let matching =
+            pool_transaction(0).with_validity_predicates(vec![ValidityPredicate::BlockNumber {
+                op: ValidityOperator::Equal,
+                value: U256::ONE,
+            }]);
+        let written = Address::repeat_byte(0x61);
+        let plain = pool_transaction_to(0, written, U256::ONE);
+        let provider = funded_provider(&[matching.sender(), plain.sender()]);
+        let mut ctx = pool_payload_context(DENIM_TIMESTAMP);
+        ctx.builder_config.predicate_eval_hard_cutoff = Duration::from_nanos(1);
+        let transactions = vec![plain.clone(), matching.clone()];
+
+        let mut builder = Builder::new(move |_, _| {
+            TestParkableTransactions::new(transactions).with_wake_on(wakes.then_some(written))
+        });
+        if dormancy {
+            builder = builder.with_dormancy(|_, _, _| Some(DormancyBuild::new(1, |_| {})));
+        }
+        let outcome = builder
+            .build(
+                StateProviderDatabase::new((&provider).into_evm_state_provider()),
+                &provider,
+                Some(state_root_handle()),
+                ctx,
+            )
+            .expect("payload must build");
+
+        let (BuildOutcomeKind::Better { payload } | BuildOutcomeKind::Freeze(payload)) = outcome
+        else {
+            panic!("expected a built payload, got {outcome:?}")
+        };
+        let included = payload.block().body().transactions.iter().map(|tx| tx.tx_hash());
+        let expected =
+            if evaluated { vec![*plain.hash(), *matching.hash()] } else { vec![*plain.hash()] };
+        assert_eq!(included.collect::<Vec<_>>(), expected);
+    }
+
+    /// Builds a gated transaction, a predicate-matching transaction, and two triggers that each
+    /// change the gated one's watched balance, with a 1 ns evaluation budget. Returns the trigger
+    /// hashes and the included hashes.
+    fn build_with_exhausted_predicate_budget() -> ([TxHash; 2], Vec<TxHash>) {
         let watched_address = Address::repeat_byte(0x44);
         let gated = pool_transaction_to(0, Address::repeat_byte(0x55), U256::ZERO)
             .with_validity_predicates(vec![ValidityPredicate::Balance {
@@ -2907,14 +3191,16 @@ mod tests {
                 value: U256::ONE,
             }]);
         let trigger = pool_transaction_to(0, watched_address, U256::ONE);
-        let funded_senders = [gated.sender(), matching.sender(), trigger.sender()];
-        let trigger_hash = *trigger.hash();
+        let second_trigger = pool_transaction_to(0, watched_address, U256::from(2));
+        let funded_senders =
+            [gated.sender(), matching.sender(), trigger.sender(), second_trigger.sender()];
+        let trigger_hashes = [*trigger.hash(), *second_trigger.hash()];
         let mut ctx = pool_payload_context(DENIM_TIMESTAMP);
         ctx.builder_config.predicate_eval_hard_cutoff = Duration::from_nanos(1);
 
         let BuildOutcomeKind::Freeze(payload) = build_parkable_pool_payload(
             ctx,
-            TestParkableTransactions::new(vec![gated, matching, trigger]),
+            TestParkableTransactions::new(vec![gated, matching, trigger, second_trigger]),
             &funded_senders,
         ) else {
             panic!("Denim payload must freeze")
@@ -2927,13 +3213,13 @@ mod tests {
             .iter()
             .map(|transaction| transaction.tx_hash())
             .collect::<Vec<_>>();
-        (trigger_hash, included_hashes)
+        (trigger_hashes, included_hashes)
     }
 
     #[test]
     fn native_builder_bounds_initial_and_rescan_predicate_evaluation() {
-        let (trigger_hash, included_hashes) = build_with_exhausted_predicate_budget();
-        assert_eq!(included_hashes, vec![trigger_hash]);
+        let (trigger_hashes, included_hashes) = build_with_exhausted_predicate_budget();
+        assert_eq!(included_hashes, trigger_hashes);
     }
 
     #[cfg(feature = "metrics")]
@@ -2945,6 +3231,8 @@ mod tests {
         metrics::with_local_recorder(&recorder, build_with_exhausted_predicate_budget);
 
         let rendered = handle.render();
+        // Both triggers change the gated transaction's balance, but the first drops it from the
+        // index unchecked, so the second does not wake it again.
         for outcome in ["not_satisfied", "budget_exhausted", "rescan_budget_exhausted"] {
             assert!(
                 rendered.contains(&format!(
@@ -2954,23 +3242,6 @@ mod tests {
             );
         }
         assert!(!rendered.contains(r#"outcome="matched""#));
-    }
-
-    #[test]
-    fn job_interrupt_observes_the_job_without_cancelling_it() {
-        let cancel = CancelOnDrop::default();
-        let watch = Arc::new(cancel.clone());
-
-        let interrupt = job_interrupt(&watch);
-        assert!(!interrupt());
-        drop(interrupt);
-        assert!(!cancel.is_interrupted(), "dropping the hold's interrupt must not cancel the job");
-
-        let interrupt = job_interrupt(&watch);
-        cancel.request_finalization();
-        assert!(interrupt(), "a finalization request interrupts the walk");
-        drop(watch);
-        assert!(interrupt(), "a finished build interrupts the walk");
     }
 
     #[test]
@@ -2991,11 +3262,99 @@ mod tests {
         ctx.config.attributes.transactions = vec![sequencer_attribute_tx(&pool_transaction(0))];
         drop(ctx.cancel.clone());
 
-        let err =
-            Builder::new(|_, _, _| NoopPayloadTransactions::<BasePooledTransaction>::default())
-                .witness(test_state_provider(), NoopProvider::default(), &ctx)
-                .unwrap_err();
+        let err = Builder::new(|_, _| NoopPayloadTransactions::<BasePooledTransaction>::default())
+            .witness(test_state_provider(), NoopProvider::default(), &ctx, u64::MAX)
+            .unwrap_err();
         assert!(err.to_string().contains("cancelled"), "{err}");
+    }
+
+    #[test]
+    fn witness_bounds_caller_gas_limit() {
+        let mut ctx = pool_payload_context(ChainConfig::MAINNET.regolith_timestamp);
+        // With `no_tx_pool`, a nonce gap fails the block once it executes, so accepted requests
+        // surface as a nonce error instead of reaching witness generation, which the test
+        // provider lacks.
+        ctx.config.attributes.no_tx_pool = true;
+        ctx.config.attributes.transactions = vec![sequencer_attribute_tx(&pool_transaction(1))];
+        let witness = |ctx: &BasePayloadBuilderCtx<BaseEvmConfig, BaseChainSpec>,
+                       headers: &MockEthProvider<BasePrimitives>,
+                       gas_cap| {
+            Builder::new(|_, _| NoopPayloadTransactions::<BasePooledTransaction>::default())
+                .witness(test_state_provider(), headers.clone(), ctx, gas_cap)
+                .unwrap_err()
+                .to_string()
+        };
+        let headers = MockEthProvider::<BasePrimitives>::new();
+
+        // The parent's gas limit (30M) is always allowed, even above a smaller cap.
+        let err = witness(&ctx, &headers, 1);
+        assert!(err.contains("nonce"), "{err}");
+
+        ctx.config.attributes.gas_limit = Some(60_000_000);
+        let err = witness(&ctx, &headers, 59_999_999);
+        assert!(err.contains("block gas limit 60000000 exceeds the gas cap 59999999"), "{err}");
+        let err = witness(&ctx, &headers, 60_000_000);
+        assert!(err.contains("nonce"), "{err}");
+        // A zero cap is uncapped.
+        let err = witness(&ctx, &headers, 0);
+        assert!(err.contains("nonce"), "{err}");
+
+        // The gas limit of the node's own block at this height is allowed, as after a gas limit
+        // increase.
+        let child = Header { number: 1, gas_limit: 60_000_000, ..Default::default() };
+        headers.add_header(child.hash_slow(), child);
+        let err = witness(&ctx, &headers, 1);
+        assert!(err.contains("nonce"), "{err}");
+        ctx.config.attributes.gas_limit = Some(60_000_001);
+        let err = witness(&ctx, &headers, 1);
+        assert!(err.contains("block gas limit 60000001 exceeds the gas cap 30000000"), "{err}");
+    }
+
+    #[test]
+    fn witness_counts_forced_deposits_against_the_block_gas_limit() {
+        const BLOCK_GAS_LIMIT: u64 = 30_000_000;
+        let regolith = ChainConfig::MAINNET.regolith_timestamp;
+        let mut ctx = pool_payload_context(regolith - 1);
+        ctx.config.attributes.no_tx_pool = true;
+        ctx.config.attributes.gas_limit = Some(BLOCK_GAS_LIMIT);
+        let deposit = |gas_limit| {
+            let tx = BaseTxEnvelope::from(TxDeposit {
+                from: Address::repeat_byte(1),
+                to: TxKind::Call(Address::repeat_byte(2)),
+                gas_limit,
+                ..Default::default()
+            });
+            WithEncoded::new(tx.encoded_2718().into(), tx)
+        };
+        // Accepted blocks end at a nonce gap after the deposit, before witness generation, which
+        // the test provider lacks.
+        let witness = |ctx: &mut BasePayloadBuilderCtx<BaseEvmConfig, BaseChainSpec>,
+                       deposit_gas_limit| {
+            ctx.config.attributes.transactions =
+                vec![deposit(deposit_gas_limit), sequencer_attribute_tx(&pool_transaction(1))];
+            Builder::new(|_, _| NoopPayloadTransactions::<BasePooledTransaction>::default())
+                .witness(test_state_provider(), NoopProvider::default(), ctx, u64::MAX)
+                .unwrap_err()
+                .to_string()
+        };
+
+        // One second before Regolith, deposits would not count against the block gas limit.
+        let err = witness(&mut ctx, BLOCK_GAS_LIMIT + 1);
+        assert!(
+            err.contains(&format!("deposit gas is not accounted at timestamp {}", regolith - 1)),
+            "{err}"
+        );
+
+        ctx.config.attributes.payload_attributes.timestamp = regolith;
+        let err = witness(&mut ctx, BLOCK_GAS_LIMIT + 1);
+        assert!(
+            err.contains(
+                "transaction gas limit 30000001 is more than blocks available gas 30000000"
+            ),
+            "{err}"
+        );
+        let err = witness(&mut ctx, BLOCK_GAS_LIMIT);
+        assert!(err.contains("nonce"), "{err}");
     }
 
     #[derive(Debug)]
@@ -3004,6 +3363,13 @@ mod tests {
     impl MeteringProvider for MapProvider {
         fn get(&self, tx_hash: &TxHash) -> Option<Arc<MeterBundleResponse>> {
             self.0.lock().unwrap().get(tx_hash).cloned().map(Arc::new)
+        }
+
+        fn remove(&self, tx_hashes: &[TxHash]) {
+            let mut samples = self.0.lock().unwrap();
+            for tx_hash in tx_hashes {
+                samples.remove(tx_hash);
+            }
         }
     }
 
@@ -3167,6 +3533,185 @@ mod tests {
         assert_eq!(included_tx_count(outcome), 0);
         assert_eq!(*evicted.lock().unwrap(), vec![tx_hash]);
         assert_eq!(invalid.lock().unwrap().len(), 1);
+    }
+
+    /// A parent state where the sender of `pool_transaction(0)` has already used nonce 0 and
+    /// `funded_senders` hold the maximum balance.
+    fn advanced_sender_provider(funded_senders: &[Address]) -> StateProviderTest {
+        let mut provider = funded_provider(funded_senders);
+        provider.insert_account(
+            pool_transaction(0).sender(),
+            Account { nonce: 1, balance: U256::MAX, ..Default::default() },
+            None,
+            HashMap::default(),
+        );
+        provider
+    }
+
+    fn build_over_with_eviction(
+        provider: &StateProviderTest,
+        ctx: BasePayloadBuilderCtx<BaseEvmConfig, BaseChainSpec>,
+        txs: Vec<BasePooledTransaction>,
+    ) -> (BuildOutcomeKind<crate::BaseBuiltPayload<BasePrimitives>>, Vec<TxHash>, Vec<TxHash>) {
+        let rejected = Arc::new(Mutex::new(Vec::new()));
+        let stale = Arc::new(Mutex::new(Vec::new()));
+        let transactions =
+            TestParkableTransactions::recording(txs, Arc::new(Mutex::new(Vec::new())));
+        let outcome = Builder::new(|_, _| transactions)
+            .with_permanent_eviction({
+                let rejected = Arc::clone(&rejected);
+                move |hashes| rejected.lock().unwrap().extend(hashes)
+            })
+            .with_nonce_too_low_eviction({
+                let stale = Arc::clone(&stale);
+                move |hashes| stale.lock().unwrap().extend(hashes)
+            })
+            .build(
+                StateProviderDatabase::new(provider.into_evm_state_provider()),
+                provider,
+                Some(state_root_handle()),
+                ctx,
+            )
+            .expect("payload must build");
+        let rejected = rejected.lock().unwrap().clone();
+        let stale = stale.lock().unwrap().clone();
+        (outcome, rejected, stale)
+    }
+
+    #[test]
+    fn nonce_too_low_transaction_is_pruned_but_not_cached() {
+        let stale = pool_transaction(0);
+        let stale_hash = *stale.hash();
+        let valid = pool_transaction_to(0, Address::repeat_byte(0x22), U256::ZERO);
+        let provider = advanced_sender_provider(&[valid.sender()]);
+        let ctx = pool_payload_context(DENIM_TIMESTAMP - 1);
+        let cache = ctx.builder_config.rejection_cache.clone();
+        let (outcome, rejected, evicted) =
+            build_over_with_eviction(&provider, ctx, vec![stale, valid]);
+
+        // A valid transaction in the same build is included and not evicted.
+        assert_eq!(included_tx_count(outcome), 1);
+        assert_eq!(evicted, vec![stale_hash]);
+        assert!(rejected.is_empty());
+        assert!(!cache.is_rejected(&stale_hash));
+
+        // Once the sender is back at nonce 0, a later job sharing the cache includes it.
+        let mut ctx = pool_payload_context(DENIM_TIMESTAMP - 1);
+        ctx.builder_config.rejection_cache = cache;
+        let transactions = TestParkableTransactions::recording(
+            vec![pool_transaction(0)],
+            Arc::new(Mutex::new(Vec::new())),
+        );
+        let outcome = build_pool_payload_with(ctx, transactions, |_| {});
+        assert_eq!(included_tx_count(outcome), 1);
+    }
+
+    #[test]
+    fn nonce_and_resource_rejections_use_their_own_eviction_and_are_unmetered() {
+        let stale = pool_transaction(0);
+        let over_budget = pool_transaction(1);
+        let stale_hash = *stale.hash();
+        let over_budget_hash = *over_budget.hash();
+        // The stale sample fits the per-transaction budget, so that transaction reaches execution
+        // and fails the nonce check; the other sample exceeds it before execution.
+        let samples = Arc::new(MapProvider(Mutex::new(HashMap::from([
+            (stale_hash, meter_for(stale_hash, 50)),
+            (over_budget_hash, meter_for(over_budget_hash, 21_000)),
+        ]))));
+        let mut ctx = pool_payload_context(DENIM_TIMESTAMP - 1);
+        ctx.builder_config.resource_metering = metering_config(
+            cpu_schedule(1_000_000, Some(100), false),
+            Arc::clone(&samples) as SharedMeteringProvider,
+        );
+        let cache = ctx.builder_config.rejection_cache.clone();
+        let (outcome, rejected, evicted) =
+            build_over_with_eviction(&advanced_sender_provider(&[]), ctx, vec![stale, over_budget]);
+
+        assert_eq!(included_tx_count(outcome), 0);
+        assert_eq!(rejected, vec![over_budget_hash]);
+        assert_eq!(evicted, vec![stale_hash]);
+        assert!(samples.0.lock().unwrap().is_empty());
+        assert!(cache.is_rejected(&over_budget_hash));
+        assert!(!cache.is_rejected(&stale_hash));
+    }
+
+    #[test]
+    fn nonce_used_only_in_this_build_is_not_pruned() {
+        // The sender's nonce 0 is used by the first transaction in this build, so the second
+        // transaction at nonce 0 fails against the in-build state but not the parent state.
+        let fresh_sender = Address::repeat_byte(0xa1);
+        let first = pool_transaction_from(fresh_sender, 0, U256::ZERO);
+        let same_nonce = pool_transaction_from(fresh_sender, 0, U256::from(1));
+        // This sender's parent nonce is 1; its nonce-1 transaction runs first in this build, and
+        // its nonce-0 transaction was already used before it.
+        let advanced_sender = Address::repeat_byte(0xa2);
+        let advanced = pool_transaction_from(advanced_sender, 1, U256::ZERO);
+        let used = pool_transaction_from(advanced_sender, 0, U256::ZERO);
+        let used_hash = *used.hash();
+        let mut provider = funded_provider(&[fresh_sender]);
+        provider.insert_account(
+            advanced_sender,
+            Account { nonce: 1, balance: U256::MAX, ..Default::default() },
+            None,
+            HashMap::default(),
+        );
+        let (outcome, rejected, evicted) = build_over_with_eviction(
+            &provider,
+            pool_payload_context(DENIM_TIMESTAMP - 1),
+            vec![first, same_nonce, advanced, used],
+        );
+
+        assert_eq!(included_tx_count(outcome), 2);
+        assert!(rejected.is_empty());
+        assert_eq!(evicted, vec![used_hash]);
+    }
+
+    #[test]
+    fn nonce_too_low_tx_is_recorded_only_with_transition_tracking() {
+        let sender = Address::repeat_byte(0xa5);
+        let mut info = ExecutionInfo::new();
+
+        // Without bundle tracking the build cannot tell an in-block nonce rise from a used
+        // parent nonce, so it keeps the transaction.
+        assert!(!info.record_nonce_too_low_tx(B256::repeat_byte(1), sender, 0, None));
+        assert!(info.nonce_too_low_txs.is_empty());
+
+        // Tracked and untouched in this block: the parent state used the nonce.
+        let untouched = TransitionState::default();
+        assert!(info.record_nonce_too_low_tx(B256::repeat_byte(2), sender, 0, Some(&untouched)));
+        assert_eq!(info.nonce_too_low_txs, vec![B256::repeat_byte(2)]);
+    }
+
+    #[test]
+    fn nonce_too_low_validity_transaction_is_skipped_but_not_pruned() {
+        // The pool can hold this sender's nonce 1 as queued, reachable only behind the validity
+        // transaction at the used nonce 0. Pruning the validity transaction would strand it.
+        // The transfer values keep these hashes apart from other tests' transactions.
+        let lane_sender = Address::repeat_byte(0xa3);
+        let stale_validity = pool_transaction_from(lane_sender, 0, U256::from(7))
+            .with_validity_predicates(block_one_predicate());
+        let descendant = pool_transaction_from(lane_sender, 1, U256::from(7));
+        let stale_sender = Address::repeat_byte(0xa4);
+        let stale_standard = pool_transaction_from(stale_sender, 0, U256::from(8));
+        let stale_standard_hash = *stale_standard.hash();
+        let mut provider = funded_provider(&[]);
+        for sender in [lane_sender, stale_sender] {
+            provider.insert_account(
+                sender,
+                Account { nonce: 1, balance: U256::MAX, ..Default::default() },
+                None,
+                HashMap::default(),
+            );
+        }
+        let (outcome, rejected, evicted) = build_over_with_eviction(
+            &provider,
+            pool_payload_context(DENIM_TIMESTAMP),
+            vec![stale_validity, descendant, stale_standard],
+        );
+
+        assert_eq!(included_tx_count(outcome), 1);
+        assert!(rejected.is_empty());
+        assert_eq!(evicted, vec![stale_standard_hash]);
     }
 
     #[test]
@@ -3520,7 +4065,7 @@ mod tests {
 
         let invalid = Arc::new(Mutex::new(Vec::new()));
         let transactions = TestParkableTransactions::recording(vec![tx], invalid);
-        ctx.execute_best_transactions(&mut info, &mut builder, transactions, None, None)
+        ctx.execute_best_transactions(&mut info, &mut builder, transactions, None)
             .expect("mempool scan");
         let nonce_after = builder
             .evm_mut()

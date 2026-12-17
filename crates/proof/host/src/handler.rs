@@ -41,7 +41,8 @@ const PAYLOAD_WITNESS_PREFETCH_MAX_READY: usize = 16;
 const PAYLOAD_WITNESS_PREFETCH_MAX_SCHEDULED_BLOCKS: usize = 128;
 const PAYLOAD_WITNESS_PREFETCH_MAX_SCHEDULED_LOOKAHEADS: usize = 128;
 const PAYLOAD_WITNESS_PREFETCH_PREIMAGE_WRITE_BATCH_SIZE: usize = 1024;
-const PAYLOAD_WITNESS_RPC_TIMEOUT: Duration = Duration::from_secs(300);
+/// Deadline for a single `debug_executePayload` call.
+pub const PAYLOAD_WITNESS_RPC_TIMEOUT: Duration = Duration::from_secs(300);
 const L1_HEADER_PREFETCH_LOOKBEHIND_BLOCKS: u64 = 512;
 // Keep several lookbehind windows ready without retaining every header seen by a long proof. Raw
 // L1 headers are hundreds of bytes each, so this bounds cached header bytes to a few MiB.
@@ -1177,22 +1178,7 @@ async fn handle_hint_inner(
 
             let input_hash = keccak256(hint.data.as_ref());
 
-            #[cfg(feature = "precompiles")]
-            let result = {
-                let address = Address::from_slice(&hint.data.as_ref()[..20]);
-                let gas = u64::from_be_bytes(hint.data.as_ref()[20..28].try_into()?);
-                let input = hint.data[28..].to_vec();
-                crate::precompiles::execute(address, input, gas).map_or_else(
-                    |_| vec![0u8; 1],
-                    |raw_res: Vec<u8>| {
-                        let mut res = Vec::with_capacity(1 + raw_res.len());
-                        res.push(0x01);
-                        res.extend_from_slice(&raw_res);
-                        res
-                    },
-                )
-            };
-            #[cfg(not(feature = "precompiles"))]
+            // Keep the FPVM hint protocol: a zero status byte signals no accelerated result.
             let result = vec![0u8; 1];
 
             let mut kv_lock = kv.write().await;
@@ -1487,7 +1473,6 @@ mod tests {
                 l1_config: ChainConfig::default(),
                 enable_experimental_witness_endpoint: false,
             },
-            data_dir: None,
         }
     }
 

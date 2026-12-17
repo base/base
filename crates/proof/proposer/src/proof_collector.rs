@@ -523,7 +523,10 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::{num::NonZeroU64, sync::Arc};
+    use std::{
+        num::{NonZeroU64, NonZeroUsize},
+        sync::Arc,
+    };
 
     use alloy_primitives::{Address, B256};
     use base_proof_contracts::{
@@ -576,7 +579,7 @@ mod tests {
             rollup_client,
             output_proposer,
             Arc::new(MockDisputeGameFactory::default()),
-            Arc::new(MockAggregateVerifier::default()),
+            Arc::new(MockAggregateVerifier::default().client()),
         )
     }
 
@@ -594,7 +597,7 @@ mod tests {
             factory_client,
             verifier_client,
             Arc::clone(&intervals),
-            &DriverConfig { recovery_scan_concurrency: 1, ..Default::default() },
+            &DriverConfig { recovery_scan_concurrency: NonZeroUsize::MIN, ..Default::default() },
         );
 
         ProofCollector::new(
@@ -732,7 +735,7 @@ mod tests {
             rollup_client,
             Arc::new(MockOutputProposer::default()),
             Arc::new(factory),
-            Arc::new(MockAggregateVerifier::default()),
+            Arc::new(MockAggregateVerifier::default().client()),
         );
         let mut current = recovered(100);
 
@@ -1016,9 +1019,9 @@ mod tests {
             Arc::new(DryRunProposer),
             Arc::<MockRollupClient>::clone(&rollup),
             Arc::new(MockDisputeGameFactory::default()),
-            Arc::new(MockAggregateVerifier::default()),
+            Arc::new(MockAggregateVerifier::default().client()),
             Arc::clone(&intervals),
-            &DriverConfig { recovery_scan_concurrency: 1, ..Default::default() },
+            &DriverConfig { recovery_scan_concurrency: NonZeroUsize::MIN, ..Default::default() },
         );
         let collector = ProofCollector::new(
             Arc::clone(&requester) as Arc<dyn ProofRequesterProvider>,
@@ -1069,9 +1072,12 @@ mod tests {
                     Arc::new(DryRunProposer),
                     Arc::<MockRollupClient>::clone(&rollup),
                     Arc::new(MockDisputeGameFactory::default()),
-                    Arc::new(MockAggregateVerifier::default()),
+                    Arc::new(MockAggregateVerifier::default().client()),
                     Arc::clone(&intervals),
-                    &DriverConfig { recovery_scan_concurrency: 1, ..Default::default() },
+                    &DriverConfig {
+                        recovery_scan_concurrency: NonZeroUsize::MIN,
+                        ..Default::default()
+                    },
                 );
                 let collector = ProofCollector::new(
                     Arc::clone(&requester) as Arc<dyn ProofRequesterProvider>,

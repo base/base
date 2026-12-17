@@ -57,6 +57,10 @@ no-std-proof:
 crate-deps:
     @{{justfile_directory()}}/etc/scripts/ci/check-crate-deps.sh
 
+# Checks the precompile backends the Nitro host and enclave binaries resolve
+nitro-precompile-features:
+    @{{justfile_directory()}}/etc/scripts/ci/check-nitro-precompile-features.sh
+
 # Verifies git-based reth-* workspace deps match etc/upstream-pins/reth.toml
 reth-pin:
     python3 {{justfile_directory()}}/etc/scripts/local/pin-reth.py check

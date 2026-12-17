@@ -9,7 +9,7 @@ pub use per_chain_config::{
 };
 
 mod proof;
-pub use proof::{ProofBundle, ProofRequest, ProofResult};
+pub use proof::{ProofRequest, ProofResult};
 
 mod proposal;
 pub use proposal::{ECDSA_SIGNATURE_LENGTH, PROOF_JOURNAL_BASE_LENGTH, ProofJournal, Proposal};
@@ -23,6 +23,6 @@ pub use prover::ProverBackend;
 #[cfg(any(feature = "rpc-server", feature = "rpc-client"))]
 mod rpc;
 #[cfg(feature = "rpc-client")]
-pub use rpc::{EnclaveApiClient, ProverApiClient};
+pub use rpc::EnclaveApiClient;
 #[cfg(feature = "rpc-server")]
-pub use rpc::{EnclaveApiServer, ProverApiServer};
+pub use rpc::EnclaveApiServer;

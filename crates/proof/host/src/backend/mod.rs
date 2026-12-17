@@ -1,7 +1,4 @@
-//! Host backend implementations for offline and online proof generation.
-
-mod offline;
-pub use offline::OfflineHostBackend;
+//! Host backend implementations for online proof generation.
 
 mod online;
 pub use online::OnlineHostBackend;

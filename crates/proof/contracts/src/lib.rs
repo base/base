@@ -10,6 +10,8 @@
 mod macros;
 
 mod aggregate_verifier;
+#[cfg(feature = "test-utils")]
+pub use aggregate_verifier::MockAggregateVerifierClient;
 pub use aggregate_verifier::{
     AggregateVerifierClient, AggregateVerifierContractClient, DisputeCall, DisputeKind, GameInfo,
     GameStatus, already_proven_selector, decode_dispute_calldata, describe_revert,
@@ -36,6 +38,8 @@ pub use dispute_game_factory::{
 };
 
 mod tee_prover_registry;
+#[cfg(feature = "test-utils")]
+pub use tee_prover_registry::MockTEEProverRegistryClient;
 pub use tee_prover_registry::{
     ITEEProverRegistry, TEEProverRegistryClient, TEEProverRegistryContractClient,
     encode_register_signer_calldata,

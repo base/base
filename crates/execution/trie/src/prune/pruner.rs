@@ -6,7 +6,7 @@ use tokio::time::Instant;
 use tracing::{error, info, trace};
 
 use crate::{
-    BaseProofsStorage, BaseProofsStore,
+    BaseProofsStore,
     prune::{
         error::{BaseProofStoragePrunerResult, PrunerError, PrunerOutput},
         metrics::Metrics,
@@ -17,7 +17,7 @@ use crate::{
 #[derive(Debug)]
 pub struct BaseProofStoragePruner<P, H> {
     /// Database provider for the prune
-    provider: BaseProofsStorage<P>,
+    provider: P,
     /// Reader to fetch block hash by block number
     block_hash_reader: H,
     /// Keep at least these many recent blocks.
@@ -29,7 +29,7 @@ pub struct BaseProofStoragePruner<P, H> {
 impl<P, H> BaseProofStoragePruner<P, H> {
     /// Create a new pruner.
     pub const fn new(
-        provider: BaseProofsStorage<P>,
+        provider: P,
         block_hash_reader: H,
         retention_blocks: u64,
         prune_batch_size: u64,
@@ -246,14 +246,13 @@ mod tests {
                 use tempfile::TempDir;
 
                 use super::{super::*, MockBlockHashReader, b256, block};
-                use crate::{BlockStateDiff, $storage};
+                use crate::{BaseProofsStorage, BlockStateDiff, $storage};
 
                 #[tokio::test]
                 async fn run_inner_and_and_verify_updated_state() {
                     // --- env/store ---
                     let dir = TempDir::new().unwrap();
-                    let store: BaseProofsStorage<Arc<$storage>> =
-                        BaseProofsStorage::from(Arc::new($storage::new(dir.path()).expect("env")));
+                    let store = Arc::new($storage::new(dir.path()).expect("env"));
 
                     store.set_earliest_block_number(0, B256::ZERO).expect("set earliest");
 

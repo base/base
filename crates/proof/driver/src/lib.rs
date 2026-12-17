@@ -22,5 +22,8 @@ pub use core::Driver;
 mod cursor;
 pub use cursor::PipelineCursor;
 
+mod phase;
+pub use phase::{DriverPhase, DriverPhaseGuard, DriverPhaseHook};
+
 mod tip;
 pub use tip::TipCursor;

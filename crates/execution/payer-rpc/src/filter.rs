@@ -4,7 +4,7 @@ use std::str::FromStr;
 
 use alloy_primitives::{Address, hex};
 use base_common_consensus::TxBaseConstants;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, value::RawValue};
 use thiserror::Error;
 
 /// Rejects payer requests that should not be forwarded.
@@ -18,6 +18,15 @@ impl PayerRequestFilter {
     /// Maximum JSON size of a payer request, in bytes: a hex-encoded
     /// [`Self::MAX_TRANSACTION_BYTES`] payload plus 32 kibibytes for `context` and framing.
     pub const MAX_REQUEST_BYTES: usize = 2 * Self::MAX_TRANSACTION_BYTES + 32 * 1024;
+
+    /// Parses a payer request, rejecting one longer than [`Self::MAX_REQUEST_BYTES`] before
+    /// building a JSON tree from it, since the tree takes many times the request's size in memory.
+    pub fn parse(request: &RawValue) -> Result<Value, PayerRequestError> {
+        if request.get().len() > Self::MAX_REQUEST_BYTES {
+            return Err(PayerRequestError::TooLarge);
+        }
+        serde_json::from_str(request.get()).map_err(|_| PayerRequestError::Malformed)
+    }
 
     /// Checks a `payer_getTerms` body against `chain_id`.
     pub fn validate_get_terms(request: &Value, chain_id: u64) -> Result<(), PayerRequestError> {
@@ -65,10 +74,6 @@ impl PayerRequestFilter {
     }
 
     fn object(request: &Value) -> Result<&Map<String, Value>, PayerRequestError> {
-        let size = serde_json::to_vec(request).map(|bytes| bytes.len()).unwrap_or(usize::MAX);
-        if size > Self::MAX_REQUEST_BYTES {
-            return Err(PayerRequestError::TooLarge);
-        }
         request.as_object().ok_or(PayerRequestError::NotAnObject)
     }
 
@@ -115,6 +120,9 @@ pub enum PayerRequestError {
     /// The JSON body exceeds [`PayerRequestFilter::MAX_REQUEST_BYTES`].
     #[error("payer request exceeds the size limit")]
     TooLarge,
+    /// The JSON body cannot be parsed, such as one nested too deeply.
+    #[error("payer request could not be parsed")]
+    Malformed,
     /// The parameter is not a JSON object.
     #[error("payer request must be an object")]
     NotAnObject,

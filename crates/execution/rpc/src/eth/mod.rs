@@ -7,9 +7,14 @@ pub mod transaction;
 mod base_time;
 pub use base_time::BaseTimeCache;
 
+mod transfer;
+pub use transfer::{CommittedTransferInspector, EthTransfer, TRANSFER_LOG_MARKER};
+
 mod block;
 mod call;
 mod pending_block;
+mod precompile_overrides;
+pub use precompile_overrides::CodeOverriddenPrecompiles;
 mod pubsub;
 
 use std::{

@@ -9,12 +9,12 @@ Shared RPC client abstractions for Base L1, L2, and rollup node interactions.
 
 Provides async client traits and concrete Alloy-backed implementations for:
 
-- **`L1Client`**: Querying Ethereum L1 headers, receipts, balances, and contract state.
-- **`L2Client`**: Querying Base L2 blocks, headers, proofs, and chain config.
-- **`RollupClient`**: Querying rollup configuration and sync status from op-node.
+- **`L1Client`**: Querying Ethereum L1 headers and balances.
+- **`L2Client`**: Querying Base L2 headers and account proofs.
+- **`RollupClient`**: Querying output roots and sync status from op-node.
 
 Also provides a `MeteredCache` with hit/miss tracking, `RetryConfig` for exponential
-backoff, tag-aware latest/finalized block access, a shared `BaseBlock` alias, and an
+backoff, tag-aware latest/finalized block access, and an
 `RpcError` type for error handling. Rollup response types such as `L1BlockRef`,
 `L2BlockRef`, and `SyncStatus` are provided by `base-optimism-rpc`.
 
@@ -33,14 +33,11 @@ Instantiate the Alloy-backed clients to query L1, L2, and rollup nodes:
 
 ```rust,ignore
 use alloy_eips::BlockNumberOrTag;
-use base_proof_rpc::{
-    L1Client, L1ClientConfig, L1Provider, L2Client, L2ClientConfig, RollupClient,
-    RollupClientConfig,
-};
+use base_proof_rpc::{L1Client, L1Provider, L2Client, RollupClient, RpcClientConfig};
 
-let l1 = L1Client::new(L1ClientConfig::new(l1_url))?;
-let l2 = L2Client::new(L2ClientConfig::new(l2_url))?;
-let rollup = RollupClient::new(RollupClientConfig::new(rollup_url))?;
+let l1 = L1Client::new(RpcClientConfig::new(l1_url))?;
+let l2 = L2Client::new(RpcClientConfig::new(l2_url))?;
+let rollup = RollupClient::new(RpcClientConfig::new(rollup_url))?;
 
 let finalized_header = l1.header_by_number(BlockNumberOrTag::Finalized).await?;
 ```

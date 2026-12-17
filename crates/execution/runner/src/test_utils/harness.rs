@@ -48,6 +48,7 @@ pub struct TestHarnessBuilder {
     extensions: Vec<Box<dyn BaseNodeExtension>>,
     chain_spec: Option<Arc<BaseChainSpec>>,
     rpc_gas_cap: Option<u64>,
+    eth_proof_window: Option<u64>,
     engine_api_store: Option<PathBuf>,
 }
 
@@ -86,6 +87,13 @@ impl TestHarnessBuilder {
         self
     }
 
+    /// Set the node's `--rpc.eth-proof-window`, how many blocks below the head historical
+    /// proofs may reach. Defaults to reth's default of 0.
+    pub const fn with_eth_proof_window(mut self, eth_proof_window: u64) -> Self {
+        self.eth_proof_window = Some(eth_proof_window);
+        self
+    }
+
     /// Record every engine API message to `dir`, as `--debug.engine-api-store` does.
     pub fn with_engine_api_store(mut self, dir: PathBuf) -> Self {
         self.engine_api_store = Some(dir);
@@ -101,9 +109,14 @@ impl TestHarnessBuilder {
             Arc::new(BaseChainSpec::from_genesis(genesis))
         });
 
-        let node =
-            LocalNode::new(self.extensions, chain_spec, self.rpc_gas_cap, self.engine_api_store)
-                .await?;
+        let node = LocalNode::new(
+            self.extensions,
+            chain_spec,
+            self.rpc_gas_cap,
+            self.eth_proof_window,
+            self.engine_api_store,
+        )
+        .await?;
         let engine = node.engine_api()?;
 
         sleep(Duration::from_millis(NODE_STARTUP_DELAY_MS)).await;

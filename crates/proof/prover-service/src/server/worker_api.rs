@@ -86,15 +86,16 @@ impl ProverServiceServer {
     ) -> RpcResult<GetNextProofResponse> {
         let claim = ClaimProofJob {
             worker_id: request.worker_id,
-            api_proof_type: request.proof_type.into(),
-            tee_kinds: request.tee_kinds.into_iter().map(Into::into).collect(),
-            zk_vms: request.zk_vms.into_iter().map(Into::into).collect(),
+            api_proof_type: request.proof_type,
+            tee_kinds: request.tee_kinds,
+            zk_vms: request.zk_vms,
             zk_backends: request.zk_backends,
             lock_duration_seconds: resolve_lock_duration(
                 self.config.worker,
                 request.lock_duration_seconds,
             ),
             max_attempts: self.config.worker_queue.reclaim_attempts,
+            abandon_cooldown_base_seconds: self.config.worker_queue.abandon_cooldown_base_seconds,
         };
 
         let job = self
@@ -174,6 +175,8 @@ impl ProverServiceServer {
                     self.config.worker,
                     lock_duration_seconds,
                 ),
+                max_tee_claim_age_seconds: self.config.worker.max_tee_claim_age_seconds,
+                max_zk_claim_age_seconds: self.config.worker.max_zk_claim_age_seconds,
             })
             .await
             .map_err(|e| internal(format!("Database error: {e}")))?;
@@ -196,6 +199,26 @@ impl ProverServiceServer {
             HeartbeatOutcome::Expired(_) => {
                 Err(reject_ownership("heartbeat", &session_id, "lock has expired"))
             }
+            HeartbeatOutcome::ClaimAgeExceeded(job) => {
+                warn!(
+                    session_id = %session_id,
+                    worker_id = %job.worker_id.as_deref().unwrap_or("<unknown>"),
+                    attempt = job.attempt,
+                    claimed_at = ?job.claimed_at,
+                    proof_type = %job.api_proof_type,
+                    "worker proof job claim exceeded its maximum age"
+                );
+                metrics::record_claim_age_exceeded(&job);
+                Err(failed_precondition(format!(
+                    "heartbeat rejected for session_id {session_id}: claim has exceeded its maximum age"
+                )))
+            }
+            // The heartbeat that ended the claim already logged and counted it.
+            HeartbeatOutcome::ClaimAgeAlreadyExceeded(_) => Err(reject_ownership(
+                "heartbeat",
+                &session_id,
+                "claim has exceeded its maximum age",
+            )),
             HeartbeatOutcome::Terminal(job)
                 if job.error_message.as_deref() == Some(PROOF_REQUEST_CANCELLED_MESSAGE) =>
             {
@@ -418,7 +441,7 @@ impl ProverServiceServer {
 
         let session = self
             .repo
-            .get_active_session(&session_id, request.session_type.into())
+            .get_active_session(&session_id, request.session_type)
             .await
             .map_err(|e| internal(format!("Database error: {e}")))?;
 
@@ -460,9 +483,9 @@ impl ProverServiceServer {
                 session_id,
                 lock_id,
                 worker_id: request.worker_id.clone(),
-                session_type: request.session_type.into(),
+                session_type: request.session_type,
                 backend_session_id: request.backend_session_id,
-                status: request.state.into(),
+                status: request.state,
                 error_message: None,
             })
             .await

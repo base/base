@@ -8,14 +8,7 @@ use tokio::{
 };
 use tracing::{info, warn};
 
-use crate::{BaseProofsStorage, BaseProofsStore, prune::BaseProofStoragePruner};
-
-/// Maximum number of blocks pruned per storage commit.
-///
-/// Each batch commits separately, as one MDBX write transaction or one `RocksDB` write batch.
-/// Batching amortizes per-commit overhead, including synced writes, while bounding
-/// the number of blocks in each commit's write set.
-const PRUNE_BATCH_SIZE: u64 = 2000;
+use crate::{BaseProofsStore, prune::BaseProofStoragePruner};
 
 /// Periodic pruner task: constructs the pruner and runs it every interval.
 #[derive(Debug)]
@@ -32,13 +25,17 @@ where
 {
     /// Initialize a new [`BaseProofStoragePrunerTask`]
     pub const fn new(
-        provider: BaseProofsStorage<P>,
+        provider: P,
         hash_reader: H,
         retention_blocks: u64,
         task_run_interval: Duration,
     ) -> Self {
-        let pruner =
-            BaseProofStoragePruner::new(provider, hash_reader, retention_blocks, PRUNE_BATCH_SIZE);
+        let pruner = BaseProofStoragePruner::new(
+            provider,
+            hash_reader,
+            retention_blocks,
+            P::DEFAULT_PRUNE_BATCH_SIZE,
+        );
         Self { pruner, retention_blocks, task_run_interval }
     }
 

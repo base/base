@@ -5,14 +5,13 @@ use std::{
 
 use alloy_primitives::B256;
 
-/// Number of [`RecentlySent::was_recently_sent`] calls between pruning sweeps.
-const PRUNE_INTERVAL: u64 = 1000;
-
 /// One transaction accepted by a destination's queue.
 #[derive(Debug, Clone, Copy)]
 struct Entry {
     /// When the transaction was queued.
     sent: Instant,
+    /// When a lookup last found the transaction in the pool.
+    looked_up: Instant,
     /// Whether the transaction waits out the validity hold instead of the resend window.
     held: bool,
 }
@@ -26,32 +25,30 @@ struct Entry {
 /// destination keeps it parked until its block expiry. Only a failed forward, reported through
 /// [`Self::mark_failed`], puts it back on the standard schedule.
 ///
-/// Entries are kept for at least `resend_after` past their due time, so a transaction due for a
-/// resend can be told apart from one never sent. Older entries are pruned every
-/// [`PRUNE_INTERVAL`] lookups to bound memory, so one can outlive that until the next sweep.
+/// Each full read ends with [`Self::prune_expired`], which keeps every entry that read found, so a
+/// transaction due for a resend can be told apart from one never sent for as long as it stays
+/// pooled, however long reads take. An entry the read did not find is kept until `resend_after`
+/// past its due time.
 pub(super) struct RecentlySent {
     seen: HashMap<B256, Entry>,
     resend_after: Duration,
     validity_hold: Duration,
-    check_count: u64,
 }
 
 impl RecentlySent {
     /// Creates a new tracker.
     pub(super) fn new(resend_after: Duration, validity_hold: Duration) -> Self {
-        Self { seen: HashMap::new(), resend_after, validity_hold, check_count: 0 }
+        Self { seen: HashMap::new(), resend_after, validity_hold }
     }
 
-    /// Returns `true` if the hash was sent and is not yet due for a resend.
-    ///
-    /// Triggers a pruning sweep every [`PRUNE_INTERVAL`] calls.
+    /// Returns `true` if the hash was sent and is not yet due for a resend, and records the lookup.
     pub(super) fn was_recently_sent(&mut self, hash: &B256) -> bool {
-        self.check_count += 1;
-        if self.check_count.is_multiple_of(PRUNE_INTERVAL) {
-            self.prune_expired();
-        }
-
-        self.resend_due(hash).is_some_and(|due| Instant::now() < due)
+        let now = Instant::now();
+        let (resend_after, validity_hold) = (self.resend_after, self.validity_hold);
+        self.seen.get_mut(hash).is_some_and(|entry| {
+            entry.looked_up = now;
+            now < entry.sent + if entry.held { validity_hold } else { resend_after }
+        })
     }
 
     /// Returns when a transaction sent earlier is or was due for a resend, or `None` if it has no
@@ -69,7 +66,8 @@ impl RecentlySent {
     /// Records a hash as sent now. A validity transaction is held for the validity hold rather
     /// than resent after the standard window.
     pub(super) fn mark_sent(&mut self, hash: B256, is_validity: bool) {
-        self.seen.insert(hash, Entry { sent: Instant::now(), held: is_validity });
+        let now = Instant::now();
+        self.seen.insert(hash, Entry { sent: now, looked_up: now, held: is_validity });
     }
 
     /// Puts a transaction whose forward failed back on the standard resend schedule. Has no
@@ -95,12 +93,14 @@ impl RecentlySent {
         entry.sent + if entry.held { self.validity_hold } else { self.resend_after }
     }
 
-    fn prune_expired(&mut self) {
-        let now = Instant::now();
+    /// Drops entries neither looked up nor sent since `read_started` that are `resend_after` past
+    /// their due time at `now`. Called after each full read, which looks up every pooled
+    /// transaction.
+    pub(super) fn prune_expired(&mut self, read_started: Instant, now: Instant) {
         let (resend_after, validity_hold) = (self.resend_after, self.validity_hold);
         self.seen.retain(|_, entry| {
             let window = if entry.held { validity_hold } else { resend_after };
-            now < entry.sent + window + resend_after
+            entry.looked_up >= read_started || now < entry.sent + window + resend_after
         });
     }
 }
@@ -227,29 +227,43 @@ mod tests {
         assert_eq!(tracker.len(), 3);
     }
 
+    /// An entry a read did not find is pruned `resend_after` past its due time, for both the
+    /// standard window and the validity hold.
     #[test]
-    fn prune_removes_expired() {
-        let mut tracker = RecentlySent::new(Duration::from_millis(10), HOLD);
+    fn an_entry_a_read_did_not_find_is_pruned_resend_after_past_its_due_time() {
+        for (held, window) in [(false, WINDOW), (true, HOLD)] {
+            let mut tracker = RecentlySent::new(WINDOW, HOLD);
+            let hash = B256::random();
+            let before = Instant::now();
+            tracker.mark_sent(hash, held);
+            let after = Instant::now();
+            let read_started = after + Duration::from_nanos(1);
 
-        for _ in 0..5 {
-            tracker.mark_sent(B256::random(), false);
+            tracker.prune_expired(read_started, before + window + WINDOW - Duration::from_nanos(1));
+            assert!(tracker.was_sent(&hash), "kept just before the cutoff (held: {held})");
+            tracker.prune_expired(read_started, after + window + WINDOW);
+            assert!(!tracker.was_sent(&hash), "pruned at the cutoff (held: {held})");
         }
-        assert_eq!(tracker.len(), 5);
-
-        std::thread::sleep(Duration::from_millis(25));
-        tracker.prune_expired();
-
-        assert_eq!(tracker.len(), 0);
     }
 
+    /// A read keeps every entry it looked up or that was sent after it started, however long past
+    /// the cutoff, with its due time unchanged. A later read that finds neither drops both.
     #[test]
-    fn prune_keeps_held_entries() {
-        let mut tracker = RecentlySent::new(Duration::from_millis(10), HOLD);
-        tracker.mark_sent(B256::random(), true);
+    fn a_read_keeps_the_entries_it_finds() {
+        let mut tracker = RecentlySent::new(WINDOW, HOLD);
+        let (found, sent_during) = (B256::random(), B256::random());
+        tracker.mark_sent(found, false);
+        let due = tracker.resend_due(&found).unwrap();
+        let read_started = Instant::now();
+        tracker.was_recently_sent(&found);
+        tracker.mark_sent(sent_during, false);
 
-        std::thread::sleep(Duration::from_millis(25));
-        tracker.prune_expired();
+        let long_after = due + 100 * WINDOW;
+        tracker.prune_expired(read_started, long_after);
+        assert_eq!(tracker.resend_due(&found), Some(due), "kept, with its due time unchanged");
+        assert!(tracker.was_sent(&sent_during));
 
-        assert_eq!(tracker.len(), 1);
+        tracker.prune_expired(Instant::now() + Duration::from_nanos(1), long_after);
+        assert!(tracker.is_empty());
     }
 }

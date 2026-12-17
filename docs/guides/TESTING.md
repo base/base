@@ -18,7 +18,7 @@ This is the single command [CONTRIBUTING.md](../../CONTRIBUTING.md) asks every c
 It fixes formatting/clippy/zepter issues, then runs every check and the full unit test suite:
 
 ```
-fix → check::all (format, clippy, udeps, deny) → test → lychee → zepter → check::no-std → check::no-std-proof
+fix → check::all (format, clippy, udeps, deny) → test → lychee → zepter → check::no-std → check::no-std-proof → check::nitro-precompile-features
 ```
 
 If you only touched a few crates and want faster feedback, `just pr` runs the same checks but
@@ -138,6 +138,7 @@ Besides tests, `just ci` / `just pr` run several static checks:
 | Dependency bans/licenses | `cargo deny check bans --hide-inclusion-graph` | Enforces `deny.toml` (allowed licenses, banned crates, source restrictions) |
 | `no_std` | `etc/scripts/ci/check-no-std.sh` | Confirms `no_std` crates still compile without `std` |
 | `no_std` (proof) | `etc/scripts/ci/check-no-std-proof.sh` | Same, for bare-metal FPVM proof crates |
+| Nitro precompile features | `etc/scripts/ci/check-nitro-precompile-features.sh` | Confirms the Nitro host resolves the node's native precompile backends, the enclave resolves only `std`, and both build blst `portable` |
 | Feature flags | `zepter format features && zepter` | Validates Cargo feature propagation across the workspace |
 | Links | `lychee --config ./lychee.toml .` | Checks for dead links across the repo |
 

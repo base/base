@@ -309,6 +309,7 @@ where
     fn take_snapshot(&mut self) -> Option<Snapshot<P::Transaction>> {
         let mut txs_read: u64 = 0;
         let mut txs_ignored: u64 = 0;
+        let started = Instant::now();
 
         let base_fee = self.pool.block_info().pending_basefee;
         let ordering = UnifiedTipOrdering::<P::Transaction>::default();
@@ -340,6 +341,7 @@ where
             }
             lanes.push(tx, sequence, arrived, priority);
         }
+        self.recently_sent.prune_expired(started, Instant::now());
 
         if txs_read > 0 {
             Metrics::txs_read(Arc::clone(&self.url_label)).increment(txs_read);
@@ -1019,6 +1021,46 @@ mod tests {
         let mut lanes = reader.take_snapshot().unwrap();
 
         assert_eq!(lanes.pop(Lane::Priority).map(|tx| *tx.hash()), Some(*fresh.hash()));
+    }
+
+    /// A resend still pooled keeps ranking below fresh transactions when reads are further apart
+    /// than its entry would otherwise be kept, even if the read reaches it last.
+    #[test]
+    fn a_resend_ranks_below_fresh_transactions_however_far_apart_reads_are() {
+        const RESEND_AFTER: Duration = Duration::from_millis(50);
+        // Created first, so as a fresh transaction it would win every tie on age.
+        let resend = from_sender(0xaa, 0, 1);
+        // More fresh transactions than lookups between the timed sweeps a read used to run.
+        let mut txs: Vec<_> = (0..1_000).map(|nonce| from_sender(0xbb, nonce, 0)).collect();
+        txs.push(Arc::clone(&resend));
+        let total = txs.len();
+        let mut pool = MockReaderPool::new();
+        pool.expect_block_info().returning(BlockInfo::default);
+        pool.expect_best_transactions().returning(move || Box::new(txs.clone().into_iter()));
+        let (sender, _queue) = mpsc::channel(4);
+        let mut reader: DestinationReader<MockReaderPool> = DestinationReader::new(
+            pool,
+            ReaderConfig {
+                resend_after: RESEND_AFTER,
+                validity_hold: Duration::from_secs(60),
+                channel_capacity: 4,
+                poll_interval: ReaderConfig::POLL_INTERVAL,
+                fifo_percent: 0,
+            },
+            sender,
+            CancellationToken::new(),
+            "http://builder.test".parse().unwrap(),
+        );
+        reader.recently_sent.mark_sent(*resend.hash(), false);
+        reader.take_snapshot().unwrap();
+
+        std::thread::sleep(3 * RESEND_AFTER);
+        let mut lanes = reader.take_snapshot().unwrap();
+
+        let order: Vec<_> =
+            std::iter::from_fn(|| lanes.pop(Lane::Priority)).map(|tx| *tx.hash()).collect();
+        assert_eq!(order.len(), total);
+        assert_eq!(order.last(), Some(resend.hash()));
     }
 
     /// `tx` carrying a block-number validity predicate.

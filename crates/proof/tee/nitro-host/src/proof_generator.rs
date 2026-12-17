@@ -1,12 +1,12 @@
 //! Proof generation orchestration for claimed Nitro worker jobs.
 
-use std::{future::Future, sync::Arc};
+use std::{future::Future, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use base_proof_primitives::ProofRequest as NitroProofRequest;
 use base_proof_worker::{
-    ClaimedProofJobHandler, ClaimedProofJobMetadata, ClaimedProofJobMetadataError, ProofSubmitter,
-    ProofTaskController, WorkerHeartbeat,
+    ClaimLease, ClaimedProofJobHandler, ClaimedProofJobMetadata, ClaimedProofJobMetadataError,
+    ProofSubmitter, ProofTaskController, WorkerHeartbeat,
 };
 pub use base_proof_worker::{
     DEFAULT_WORKER_HEARTBEAT_INTERVAL as DEFAULT_PROOF_GENERATOR_HEARTBEAT_INTERVAL,
@@ -19,13 +19,25 @@ use base_prover_service_client::{ProverServiceClientError, ProverWorkerProvider}
 use base_prover_service_protocol::{AbandonProofRequest, ProofJob, ProofRequestKind, TeeKind};
 use chrono::{DateTime, Utc};
 use thiserror::Error;
-use tokio::task::JoinHandle;
+use tokio::{task::JoinHandle, time::timeout};
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, debug, info, info_span, warn};
 
 use crate::{
     NitroEnclavePool, NitroEnclavePoolError, ProofSubmitterRequest, ProofSubmitterRequestError,
 };
+
+/// How long a Nitro proof submission keeps renewing its claim while delivery retries.
+///
+/// A TEE proof is cheap to generate again, so a stuck delivery should free the job for another
+/// worker quickly.
+pub const NITRO_MAX_DELIVERY_LEASE_RENEWAL: Duration = Duration::from_secs(5 * 60);
+
+/// How long shutdown waits to return an unfinished Nitro job's claim to the prover service.
+///
+/// Without this bound a stalled `abandon_proof` call holds shutdown open for the client's full
+/// request timeout. If it expires, the claim is released when its lease runs out.
+pub const NITRO_SHUTDOWN_ABANDON_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Claimed prover-service job data needed to generate and submit a Nitro proof.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,7 +87,8 @@ impl<Client> ProofGenerator<Client> {
         Self {
             pool,
             submitter,
-            tasks: ProofTaskController::new(),
+            tasks: ProofTaskController::new()
+                .with_max_delivery_lease_renewal(NITRO_MAX_DELIVERY_LEASE_RENEWAL),
             heartbeat,
             shutdown: CancellationToken::new(),
         }
@@ -116,6 +129,7 @@ where
             "starting nitro proof generation"
         );
 
+        let lease = ClaimLease::new(request.lock_expires_at);
         // A proof finished after shutdown could not be submitted, so stop generating and give
         // the claim back instead of holding it until the process is killed.
         let generated = tokio::select! {
@@ -123,7 +137,7 @@ where
             () = self.shutdown.cancelled() => Err(ProofGeneratorError::Shutdown {
                 session_id: request.claim.session_id.clone(),
             }),
-            generated = self.with_heartbeat_while_generating(&request, async {
+            generated = self.with_heartbeat_while_generating(&request, &lease, async {
                 let proof = self
                     .pool
                     .prove(request.proof.clone())
@@ -163,12 +177,25 @@ where
         let (proof, permit) = match generated {
             Ok(generated) => generated,
             Err(error) => {
-                if matches!(
-                    error,
-                    ProofGeneratorError::Generate { source: NitroEnclavePoolError::Prover(_), .. }
-                        | ProofGeneratorError::Shutdown { .. }
-                ) {
-                    self.abandon(&request, &error).await;
+                match error {
+                    ProofGeneratorError::Generate {
+                        source: NitroEnclavePoolError::Prover(_),
+                        ..
+                    } => self.abandon(&request, &error).await,
+                    ProofGeneratorError::Shutdown { .. } => {
+                        timeout(NITRO_SHUTDOWN_ABANDON_TIMEOUT, self.abandon(&request, &error))
+                            .await
+                            .unwrap_or_else(|_| {
+                                warn!(
+                                    session_id = %request.claim.session_id,
+                                    lock_id = %request.claim.lock_id,
+                                    worker_id = %request.claim.worker_id,
+                                    timeout = ?NITRO_SHUTDOWN_ABANDON_TIMEOUT,
+                                    "timed out abandoning nitro proof job during shutdown"
+                                );
+                            });
+                    }
+                    _ => {}
                 }
                 return Err(error);
             }
@@ -185,7 +212,15 @@ where
             source,
         })?;
 
-        self.tasks.spawn_submission_with_permit(&self.submitter, submit_request, permit).await;
+        self.tasks
+            .spawn_submission_with_permit(
+                &self.submitter,
+                submit_request,
+                self.heartbeat,
+                lease,
+                permit,
+            )
+            .await;
 
         info!(
             session_id = %request.claim.session_id,
@@ -222,6 +257,7 @@ where
     async fn with_heartbeat_while_generating<Output, Generate>(
         &self,
         request: &ProofGeneratorRequest,
+        lease: &ClaimLease,
         generate: Generate,
     ) -> Result<Output, ProofGeneratorError>
     where
@@ -231,8 +267,11 @@ where
         let _heartbeat_cancel_guard = heartbeat_cancel.clone().drop_guard();
         // Heartbeats run on a dedicated blocking thread so a blocking `pool.prove`
         // future cannot starve lease renewals on the shared async runtime.
-        let mut heartbeat_failure =
-            self.spawn_heartbeat_until_failure(request.clone(), heartbeat_cancel.clone());
+        let mut heartbeat_failure = self.spawn_heartbeat_until_failure(
+            request.clone(),
+            lease.clone(),
+            heartbeat_cancel.clone(),
+        );
         tokio::pin!(generate);
 
         tokio::select! {
@@ -296,6 +335,7 @@ where
     fn spawn_heartbeat_until_failure(
         &self,
         request: ProofGeneratorRequest,
+        lease: ClaimLease,
         cancel: CancellationToken,
     ) -> JoinHandle<Option<ProverServiceClientError>> {
         let submitter = self.submitter.clone();
@@ -315,7 +355,7 @@ where
                         &submitter,
                         &request.claim,
                         heartbeat_config,
-                        request.lock_expires_at,
+                        &lease,
                     )
                     .instrument(span) => Some(source),
                     () = cancel.cancelled() => None,
@@ -424,22 +464,21 @@ pub enum ProofGeneratorError {
 
 #[cfg(test)]
 mod tests {
-    use std::{num::NonZeroU64, sync::Mutex, time::Duration};
+    use std::{
+        num::NonZeroU64,
+        time::{Duration, Instant},
+    };
 
     use alloy_genesis::ChainConfig;
     use alloy_primitives::{Address, B256};
-    use async_trait::async_trait;
     use base_common_genesis::RollupConfig;
     use base_proof_host::ProverConfig;
     use base_proof_tee_nitro_enclave::{EnclaveClient, Server as EnclaveServer};
-    use base_proof_worker::ProofSubmitter;
-    use base_prover_service_client::ProverServiceClientError;
-    use base_prover_service_protocol::{
-        AbandonProofResponse, GetNextProofRequest, GetNextProofResponse, GetProofSessionRequest,
-        GetProofSessionResponse, HeartbeatRequest, HeartbeatResponse, ProofJobStatus, ProofRequest,
-        RecordProofSessionRequest, RecordProofSessionResponse, TeeKind, TeeProofRequest,
-        WorkerSubmitProofRequest, WorkerSubmitProofResponse,
+    use base_proof_worker::{
+        ProofSubmitter,
+        test_utils::{HeartbeatReply, MockWorkerClient},
     };
+    use base_prover_service_protocol::{ProofJobStatus, ProofRequest, TeeKind, TeeProofRequest};
     use chrono::Utc;
     use tokio::time::sleep;
 
@@ -450,152 +489,6 @@ mod tests {
     const TEST_LOCK_ID: &str = "lock-1";
     const TEST_WORKER_ID: &str = "worker-1";
     const TEST_HEARTBEAT_LOCK_DURATION_SECONDS: u32 = 123;
-
-    #[derive(Clone, Debug, Default)]
-    struct MockWorkerClient {
-        state: Arc<Mutex<MockWorkerState>>,
-    }
-
-    #[derive(Debug, Default)]
-    struct MockWorkerState {
-        heartbeats: Vec<HeartbeatRequest>,
-        heartbeat_failure: Option<MockHeartbeatFailure>,
-        abandons: Vec<AbandonProofRequest>,
-        abandon_failure: bool,
-        submissions: Vec<WorkerSubmitProofRequest>,
-    }
-
-    #[derive(Debug, Clone, Copy)]
-    enum MockHeartbeatFailure {
-        NonRetryable,
-    }
-
-    impl MockWorkerClient {
-        fn with_heartbeat_failure(failure: MockHeartbeatFailure) -> Self {
-            Self {
-                state: Arc::new(Mutex::new(MockWorkerState {
-                    heartbeat_failure: Some(failure),
-                    ..Default::default()
-                })),
-            }
-        }
-
-        fn with_abandon_failure() -> Self {
-            Self {
-                state: Arc::new(Mutex::new(MockWorkerState {
-                    abandon_failure: true,
-                    ..Default::default()
-                })),
-            }
-        }
-
-        fn heartbeats(&self) -> Vec<HeartbeatRequest> {
-            self.state.lock().expect("mock state lock should not be poisoned").heartbeats.clone()
-        }
-
-        fn submissions(&self) -> Vec<WorkerSubmitProofRequest> {
-            self.state.lock().expect("mock state lock should not be poisoned").submissions.clone()
-        }
-
-        fn abandons(&self) -> Vec<AbandonProofRequest> {
-            self.state.lock().expect("mock state lock should not be poisoned").abandons.clone()
-        }
-    }
-
-    #[async_trait]
-    impl ProverWorkerProvider for MockWorkerClient {
-        async fn get_next_proof(
-            &self,
-            _request: GetNextProofRequest,
-        ) -> Result<GetNextProofResponse, ProverServiceClientError> {
-            panic!("get_next_proof is not used by proof generator tests")
-        }
-
-        async fn heartbeat(
-            &self,
-            request: HeartbeatRequest,
-        ) -> Result<HeartbeatResponse, ProverServiceClientError> {
-            let failure = {
-                let mut state = self.state.lock().expect("mock state lock should not be poisoned");
-                state.heartbeats.push(request.clone());
-                state.heartbeat_failure
-            };
-
-            match failure {
-                Some(MockHeartbeatFailure::NonRetryable) => {
-                    Err(ProverServiceClientError::WorkerLeaseRejected {
-                        message: "mock lease rejected".to_owned(),
-                    })
-                }
-                None => Ok(HeartbeatResponse {
-                    job: proof_job(
-                        request.session_id,
-                        ProofJobStatus::Claimed,
-                        Some(request.lock_id),
-                        Some(request.worker_id),
-                        PrimitiveRequestKind::Tee,
-                    ),
-                }),
-            }
-        }
-
-        async fn abandon_proof(
-            &self,
-            request: AbandonProofRequest,
-        ) -> Result<AbandonProofResponse, ProverServiceClientError> {
-            let mut state = self.state.lock().expect("mock state lock should not be poisoned");
-            state.abandons.push(request);
-            if state.abandon_failure {
-                return Err(ProverServiceClientError::MissingResult(
-                    "mock abandon failed".to_owned(),
-                ));
-            }
-            Ok(AbandonProofResponse {
-                job: proof_job(
-                    TEST_SESSION_ID,
-                    ProofJobStatus::Pending,
-                    None,
-                    None,
-                    PrimitiveRequestKind::Tee,
-                ),
-            })
-        }
-
-        async fn submit_proof(
-            &self,
-            request: WorkerSubmitProofRequest,
-        ) -> Result<WorkerSubmitProofResponse, ProverServiceClientError> {
-            self.state
-                .lock()
-                .expect("mock state lock should not be poisoned")
-                .submissions
-                .push(request.clone());
-
-            Ok(WorkerSubmitProofResponse {
-                job: proof_job(
-                    request.session_id,
-                    ProofJobStatus::Succeeded,
-                    Some(request.lock_id),
-                    Some(request.worker_id),
-                    PrimitiveRequestKind::Tee,
-                ),
-            })
-        }
-
-        async fn get_proof_session(
-            &self,
-            _request: GetProofSessionRequest,
-        ) -> Result<GetProofSessionResponse, ProverServiceClientError> {
-            panic!("get_proof_session is not used by proof generator tests")
-        }
-
-        async fn record_proof_session(
-            &self,
-            _request: RecordProofSessionRequest,
-        ) -> Result<RecordProofSessionResponse, ProverServiceClientError> {
-            panic!("record_proof_session is not used by proof generator tests")
-        }
-    }
 
     #[derive(Debug, Clone, Copy)]
     enum PrimitiveRequestKind {
@@ -727,16 +620,10 @@ mod tests {
         )
     }
 
-    async fn wait_for_heartbeats(client: &MockWorkerClient, count: usize) {
-        for _ in 0..50 {
-            if client.heartbeats().len() >= count {
-                return;
-            }
-
-            sleep(Duration::from_millis(1)).await;
-        }
-
-        panic!("expected at least {count} heartbeat(s)");
+    async fn wait_for_heartbeat(client: &MockWorkerClient) {
+        tokio::time::timeout(Duration::from_secs(2), client.wait_for_heartbeats(1))
+            .await
+            .expect("heartbeat starved");
     }
 
     #[test]
@@ -774,7 +661,7 @@ mod tests {
 
     #[tokio::test]
     async fn ready_to_claim_is_false_when_registration_has_no_valid_signer() {
-        let client = MockWorkerClient::default();
+        let client = MockWorkerClient::new(claimed_tee_job());
         let generator = ProofGenerator::new(
             Arc::new(test_pool_with_registry(MockRegistry::new(false))),
             ProofSubmitter::new(client),
@@ -786,28 +673,31 @@ mod tests {
 
     #[tokio::test]
     async fn heartbeat_failure_wins_after_generation_poll_blocks_runtime_thread() {
-        let client = MockWorkerClient::with_heartbeat_failure(MockHeartbeatFailure::NonRetryable);
+        let client = MockWorkerClient::new(claimed_tee_job())
+            .with_repeated_heartbeat(HeartbeatReply::Rejected);
         let generator = generator_with_heartbeat_interval(client.clone(), Duration::from_millis(5));
         let request = claimed_tee_request();
 
         let err = generator
-            .with_heartbeat_while_generating(&request, async {
-                std::thread::sleep(Duration::from_millis(50));
+            .with_heartbeat_while_generating(&request, &ClaimLease::default(), async {
+                // Block the runtime until the dedicated thread reports a heartbeat. Its
+                // startup latency can exceed a fixed sleep on a busy test runner.
+                let start = Instant::now();
+                while client.heartbeats().is_empty() {
+                    assert!(start.elapsed() < Duration::from_secs(2), "heartbeat starved");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
                 Ok::<(), NitroEnclavePoolError>(())
             })
             .await
             .unwrap_err();
 
         assert!(matches!(err, ProofGeneratorError::Heartbeat { .. }));
-        assert!(
-            !client.heartbeats().is_empty(),
-            "heartbeat task should run independently of the busy generation task"
-        );
     }
 
     #[tokio::test]
     async fn heartbeat_stops_when_generation_future_is_aborted() {
-        let client = MockWorkerClient::default();
+        let client = MockWorkerClient::new(claimed_tee_job());
         let generator = generator_with_heartbeat_interval(client.clone(), Duration::from_millis(5));
         let request = claimed_tee_request();
 
@@ -815,12 +705,13 @@ mod tests {
             generator
                 .with_heartbeat_while_generating(
                     &request,
+                    &ClaimLease::default(),
                     std::future::pending::<Result<(), NitroEnclavePoolError>>(),
                 )
                 .await
         });
 
-        wait_for_heartbeats(&client, 1).await;
+        wait_for_heartbeat(&client).await;
         handle.abort();
         assert!(handle.await.expect_err("generation task should be aborted").is_cancelled());
 
@@ -830,14 +721,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn generation_heartbeat_records_lease_expiry_for_delivery() {
+        const RENEWED_LEASE_SECONDS: i64 = 60;
+
+        let renewed_expiry = Utc::now() + chrono::Duration::seconds(RENEWED_LEASE_SECONDS);
+        let client = MockWorkerClient::new(claimed_tee_job())
+            .with_repeated_heartbeat(HeartbeatReply::Renew(Some(renewed_expiry)));
+        let generator = generator_with_heartbeat_interval(client.clone(), Duration::from_millis(5));
+        let request = claimed_tee_request();
+        let lease = ClaimLease::new(request.lock_expires_at);
+
+        generator
+            .with_heartbeat_while_generating(&request, &lease, async {
+                wait_for_heartbeat(&client).await;
+                Ok::<(), NitroEnclavePoolError>(())
+            })
+            .await
+            .expect("generation should succeed while heartbeats renew the claim");
+
+        assert!(!client.heartbeats().is_empty());
+        assert_eq!(lease.expires_at(), Some(renewed_expiry));
+    }
+
+    #[tokio::test]
     async fn short_generation_failure_does_not_heartbeat() {
-        let client = MockWorkerClient::default();
+        let client = MockWorkerClient::new(claimed_tee_job());
         let generator =
             generator_with_heartbeat_interval(client.clone(), Duration::from_millis(50));
         let request = claimed_tee_request();
 
         let err = generator
-            .with_heartbeat_while_generating(&request, async {
+            .with_heartbeat_while_generating(&request, &ClaimLease::default(), async {
                 tokio::task::yield_now().await;
                 Err::<(), NitroEnclavePoolError>(NitroEnclavePoolError::Busy)
             })
@@ -851,18 +765,17 @@ mod tests {
 
     #[tokio::test]
     async fn heartbeat_failure_waits_for_in_flight_generation() {
-        let client = MockWorkerClient::with_heartbeat_failure(MockHeartbeatFailure::NonRetryable);
-        let generator = generator_with_heartbeat_interval(client, Duration::from_millis(5));
+        let client = MockWorkerClient::new(claimed_tee_job())
+            .with_repeated_heartbeat(HeartbeatReply::Rejected);
+        let generator = generator_with_heartbeat_interval(client.clone(), Duration::from_millis(5));
         let request = claimed_tee_request();
-        let generation_finished = Arc::new(Mutex::new(false));
-        let generation_finished_for_task = Arc::clone(&generation_finished);
+        let mut generation_finished = false;
 
         let err = generator
-            .with_heartbeat_while_generating(&request, async move {
+            .with_heartbeat_while_generating(&request, &ClaimLease::default(), async {
+                wait_for_heartbeat(&client).await;
                 sleep(Duration::from_millis(25)).await;
-                *generation_finished_for_task
-                    .lock()
-                    .expect("generation completion flag should not be poisoned") = true;
+                generation_finished = true;
                 Ok::<(), NitroEnclavePoolError>(())
             })
             .await
@@ -870,14 +783,14 @@ mod tests {
 
         assert!(matches!(err, ProofGeneratorError::Heartbeat { .. }));
         assert!(
-            *generation_finished.lock().expect("generation completion flag should not be poisoned"),
+            generation_finished,
             "heartbeat failure must not return until in-flight generation finishes"
         );
     }
 
     #[tokio::test]
     async fn generate_failure_does_not_spawn_submitter() {
-        let client = MockWorkerClient::default();
+        let client = MockWorkerClient::new(claimed_tee_job());
         let generator =
             generator_with_heartbeat(client.clone(), ProofGeneratorHeartbeatConfig::default());
 
@@ -890,12 +803,12 @@ mod tests {
         assert_eq!(abandons[0].lock_id, TEST_LOCK_ID);
         assert_eq!(abandons[0].worker_id, TEST_WORKER_ID);
         assert!(abandons[0].error_message.contains("proof generation failed"));
-        assert!(client.submissions().is_empty());
+        assert_eq!(client.submission_count(), 0);
     }
 
     #[tokio::test]
     async fn abandon_failure_preserves_generation_error() {
-        let client = MockWorkerClient::with_abandon_failure();
+        let client = MockWorkerClient::new(claimed_tee_job()).with_abandon_failure();
         let generator =
             generator_with_heartbeat(client.clone(), ProofGeneratorHeartbeatConfig::default());
 
@@ -903,12 +816,12 @@ mod tests {
 
         assert!(matches!(err, ProofGeneratorError::Generate { .. }));
         assert_eq!(client.abandons().len(), 1);
-        assert!(client.submissions().is_empty());
+        assert_eq!(client.submission_count(), 0);
     }
 
     #[tokio::test]
     async fn shutdown_stops_generation_and_abandons_claim() {
-        let client = MockWorkerClient::default();
+        let client = MockWorkerClient::new(claimed_tee_job());
         let generator =
             generator_with_heartbeat(client.clone(), ProofGeneratorHeartbeatConfig::default());
 
@@ -923,6 +836,23 @@ mod tests {
         assert_eq!(abandons[0].worker_id, TEST_WORKER_ID);
         assert!(abandons[0].error_message.contains("worker shut down"));
         assert!(client.heartbeats().is_empty());
-        assert!(client.submissions().is_empty());
+        assert_eq!(client.submission_count(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_stops_waiting_for_stalled_abandon() {
+        let client = MockWorkerClient::new(claimed_tee_job()).with_hanging_abandons();
+        let generator =
+            generator_with_heartbeat(client.clone(), ProofGeneratorHeartbeatConfig::default());
+
+        generator.shutdown();
+        let start = tokio::time::Instant::now();
+        let err = generator.generate_and_submit(claimed_tee_job()).await.unwrap_err();
+
+        assert!(matches!(err, ProofGeneratorError::Shutdown { .. }));
+        assert_eq!(start.elapsed(), NITRO_SHUTDOWN_ABANDON_TIMEOUT);
+        assert_eq!(client.abandons().len(), 1);
+        assert!(client.heartbeats().is_empty());
+        assert_eq!(client.submission_count(), 0);
     }
 }

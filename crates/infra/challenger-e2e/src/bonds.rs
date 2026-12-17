@@ -82,7 +82,7 @@ impl BondStorage {
             "found no withdrawals[{owner}][{guy}] request with timestamp {timestamp} on DelayedWETH \
              {weth} in base slots 0..={}",
             Self::MAX_WITHDRAWALS_BASE_SLOT
-        )
+        );
     }
 
     /// Reads one storage word.

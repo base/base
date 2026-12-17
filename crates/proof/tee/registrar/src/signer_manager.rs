@@ -1210,7 +1210,7 @@ mod tests {
     use alloy_transport::TransportErrorKind;
     use async_trait::async_trait;
     use base_proof_contracts::{ContractError, ICertManager, VerifiedCert};
-    use base_tx_manager::{SendHandle, TxManagerError};
+    use base_tx_manager::{SendHandle, TxManagerError, test_utils::MockTxManager};
     use ciborium::value::Value;
     #[cfg(feature = "metrics")]
     use metrics_util::{
@@ -1224,7 +1224,6 @@ mod tests {
         test_utils::{
             CrlTestServer, EP1, HARDHAT_KEY_0, HARDHAT_KEY_1, TEST_REGISTRY_ADDRESS,
             healthy_prover_instance, public_key_from_private, signer_from_private_key,
-            stub_receipt_with_status,
         },
     };
 
@@ -1481,33 +1480,14 @@ mod tests {
             }
             Ok(state.revoked.contains(&cert_id))
         }
-
-        async fn owner(&self) -> std::result::Result<Address, ContractError> {
-            Ok(Address::ZERO)
-        }
-
-        async fn revoker(&self) -> std::result::Result<Address, ContractError> {
-            Ok(Address::ZERO)
-        }
-
-        async fn compute_cert_id(&self, cert: Bytes) -> std::result::Result<B256, ContractError> {
-            self.chain
-                .0
-                .lock()
-                .unwrap()
-                .specs
-                .get(cert.as_ref())
-                .map(|spec| spec.revocation_id)
-                .ok_or_else(|| ContractError::validation("unknown certificate"))
-        }
     }
 
     #[derive(Clone, Debug)]
-    struct MockTxManager {
+    struct ChainTxManager {
         chain: MockChain,
     }
 
-    impl TxManager for MockTxManager {
+    impl TxManager for ChainTxManager {
         async fn send(&self, candidate: TxCandidate) -> base_tx_manager::SendResponse {
             let outcome = {
                 let mut state = self.chain.0.lock().unwrap();
@@ -1517,7 +1497,7 @@ mod tests {
             match outcome {
                 MockTxOutcome::Success => {
                     self.chain.apply(&candidate);
-                    Ok(stub_receipt_with_status(true))
+                    Ok(MockTxManager::receipt_with_status(true, B256::ZERO))
                 }
                 MockTxOutcome::Error(error) => Err(error),
                 MockTxOutcome::ApplyThenError(error) => {
@@ -1526,7 +1506,7 @@ mod tests {
                 }
                 MockTxOutcome::ApplyThenRevert => {
                     self.chain.apply(&candidate);
-                    Ok(stub_receipt_with_status(false))
+                    Ok(MockTxManager::receipt_with_status(false, B256::ZERO))
                 }
             }
         }
@@ -1540,7 +1520,7 @@ mod tests {
         }
     }
 
-    type TestManager = SignerManager<MockRegistry, MockCertManager, MockTxManager>;
+    type TestManager = SignerManager<MockRegistry, MockCertManager, ChainTxManager>;
 
     fn verified_cert(kind: CertKind) -> VerifiedCert {
         VerifiedCert {
@@ -1626,7 +1606,7 @@ mod tests {
                 stall_get_registered: Arc::new(AtomicBool::new(false)),
             },
             MockCertManager { chain: chain.clone() },
-            MockTxManager { chain: chain.clone() },
+            ChainTxManager { chain: chain.clone() },
             SignerManagerConfig {
                 registry_address: TEST_REGISTRY_ADDRESS,
                 max_concurrency: DEFAULT_MAX_CONCURRENCY,

@@ -36,8 +36,8 @@ fn env_vars_use_custom_prefix() {
         );
         assert_eq!(
             arg.is_hide_env_values_set(),
-            long_name == "private-key",
-            "only the private key env value should be hidden from --help"
+            matches!(long_name, "private-key" | "signer-endpoint"),
+            "private-key and signer-endpoint env values should be hidden from --help"
         );
     }
 }
@@ -141,4 +141,28 @@ fn debug_redacts_private_key() {
         !debug_output.contains(TEST_KEY),
         "debug output should not contain the key, got: {debug_output}"
     );
+}
+
+#[test]
+fn debug_redacts_signer_endpoint_url() {
+    let cli = TestCli::try_parse_from([
+        "test",
+        "--signer-endpoint",
+        "https://user:pass@signer.example.com:8546/v2/secret-key?tok=abc",
+        "--signer-address",
+        TEST_ADDRESS,
+    ])
+    .unwrap();
+
+    let debug_output = format!("{:?}", cli.signer);
+    assert!(
+        debug_output.contains("https://signer.example.com:8546"),
+        "debug output should preserve origin, got: {debug_output}"
+    );
+    for secret in ["user", "pass", "secret-key", "tok=abc"] {
+        assert!(
+            !debug_output.contains(secret),
+            "debug output leaked secret {secret}: {debug_output}"
+        );
+    }
 }
