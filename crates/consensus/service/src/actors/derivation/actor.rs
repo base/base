@@ -7,7 +7,7 @@ use base_consensus_derive::{
     ActivationSignal, Pipeline, PipelineError, PipelineErrorKind, ResetError, ResetSignal, Signal,
     SignalReceiver, StepResult,
 };
-use base_consensus_safedb::SafeHeadListener;
+use base_consensus_safedb::{SafeDBError, SafeHeadListener};
 use base_protocol::{AttributesWithParent, BlockInfo, L2BlockInfo};
 use thiserror::Error;
 use tokio::{
@@ -193,9 +193,15 @@ where
     /// Engine heads without local attributes have no known inclusion block, so they go through
     /// the reset contract instead of guessing one.
     async fn record_safe_head(&mut self, head: L2BlockInfo) {
-        let result = match self.pending_derived_from.take() {
-            Some(inclusion) => self.safe_head_listener.safe_head_updated(head, inclusion).await,
-            None => self.safe_head_listener.safe_head_reset(head).await,
+        let record = match self.pending_derived_from.take() {
+            Some(inclusion) => self.safe_head_listener.safe_head_updated(head, inclusion),
+            None => self.safe_head_listener.safe_head_reset(head),
+        };
+        // A reset may wait on L1 lookups; shutdown must not wait for them.
+        let result = select! {
+            biased;
+            _ = self.cancellation_token.cancelled() => return,
+            result = record => result,
         };
         if let Err(e) = result {
             error!(target: "derivation", error = %e, "failed to record safe head");
@@ -205,6 +211,23 @@ where
     /// A reset invalidates queued work immediately, but only a successful reset can supply
     /// the cursor for the next step. A new engine signal supersedes any scheduled retry.
     async fn reset_pipeline(&mut self, reset: ResetSignal) -> Result<(), DerivationError> {
+        // The engine has already rewound. Remove orphaned entries before the pipeline can use
+        // this cursor. Each retry repeats this, so an unverifiable L1 delays the reset instead
+        // of leaving reorged entries in place.
+        let result = select! {
+            biased;
+            _ = self.cancellation_token.cancelled() => return Ok(()),
+            result = self.safe_head_listener.safe_head_reset(reset.l2_safe_head) => result,
+        };
+        match result {
+            Ok(()) => {}
+            Err(error @ SafeDBError::L1Unavailable(_)) => {
+                self.reset_recovery.schedule(DerivationResetRetry::Pipeline(reset), error);
+                return Ok(());
+            }
+            Err(error) => error!(target: "derivation", %error, "failed to reset safe head db"),
+        }
+
         match self.pipeline.signal(reset.signal()).await {
             Ok(()) => {
                 if !self.reset_recovery.from_step {
@@ -345,13 +368,6 @@ where
             DerivationActorRequest::ProcessEngineSignalRequest(signal) => {
                 if let Signal::Reset(reset) = *signal {
                     self.begin_reset()?;
-                    // The engine has already rewound. Remove orphaned entries even if
-                    // the pipeline needs to retry before it can use this cursor.
-                    if let Err(e) =
-                        self.safe_head_listener.safe_head_reset(reset.l2_safe_head).await
-                    {
-                        error!(target: "derivation", error = %e, "failed to reset safe head db");
-                    }
                     return self.reset_pipeline(reset).await;
                 }
                 match self.pipeline.signal(*signal).await {
@@ -883,6 +899,51 @@ mod tests {
         tx.send(ProcessEngineSyncCompletionRequest(Box::new(head.l2_safe_head))).await.unwrap();
         assert_eq!(state(&tx).await, DerivationState::AwaitingL1Data);
         assert_eq!(db.safe_head_at_l1(106).await.unwrap(), latest);
+        token.cancel();
+        task.await.unwrap().unwrap();
+    }
+
+    /// Answers the first L1 lookup with an error and later ones with a fixed hash.
+    #[derive(Debug, Default)]
+    struct FlakyL1 {
+        lookups: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl base_consensus_safedb::L1CanonicalHashes for FlakyL1 {
+        async fn canonical_l1_hash(
+            &self,
+            _: u64,
+        ) -> Result<Option<B256>, Box<dyn std::error::Error + Send + Sync>> {
+            if self.lookups.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+                return Err("L1 unavailable".into());
+            }
+            Ok(Some(B256::repeat_byte(1)))
+        }
+    }
+
+    /// An L1 outage during the `SafeDB` check holds the reset and retries it, instead of
+    /// deleting history or resuming derivation over unchecked entries.
+    #[tokio::test(start_paused = true)]
+    async fn unavailable_l1_retries_safedb_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let l1 = Arc::new(FlakyL1::default());
+        let db = SafeDB::open(dir.path().join("safe.db")).unwrap().with_l1(Arc::clone(&l1) as _);
+        let inclusion = BlockInfo { number: 106, hash: B256::repeat_byte(1), ..Default::default() };
+        let mut head = reset(42);
+        head.l2_safe_head.l1_origin.number = 100;
+        db.safe_head_updated(head.l2_safe_head, inclusion).await.unwrap();
+        let mut pipeline = MockPipeline::new();
+        pipeline.expect_signal_error().with(eq(head.signal())).once().returning(|_| None);
+        let (tx, token, task) = start(pipeline, MockDerivationEngineClient::new(), db.clone());
+
+        tx.send(ProcessEngineSignalRequest(Box::new(head.signal()))).await.unwrap();
+        assert_eq!(state(&tx).await, DerivationState::AwaitingSignalAndELSync);
+        advance(Duration::from_millis(100)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(state(&tx).await, DerivationState::AwaitingELSyncCompletion);
+        assert_eq!(l1.lookups.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert_eq!(db.safe_head_at_l1(106).await.unwrap().l1_block, inclusion.id());
         token.cancel();
         task.await.unwrap().unwrap();
     }

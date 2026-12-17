@@ -165,7 +165,7 @@ impl<EngineRpcClient_: EngineRpcClient + 'static> RollupNodeApiServer
                 "safe head tracking is disabled on this node",
                 None::<()>,
             ),
-            SafeDBError::Database(_) => {
+            SafeDBError::Database(_) | SafeDBError::L1Unavailable(_) => {
                 error!(target: "rpc", error = %e, "safedb query failed");
                 ErrorObject::from(ErrorCode::InternalError)
             }

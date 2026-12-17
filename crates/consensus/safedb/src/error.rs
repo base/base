@@ -9,6 +9,9 @@ pub enum SafeDBError {
     /// Safe head tracking is disabled on this node.
     #[error("safe head tracking is disabled")]
     Disabled,
+    /// Canonical L1 could not be checked, so a reset left the database unchanged.
+    #[error("canonical L1 unavailable: {0}")]
+    L1Unavailable(String),
     /// Database error.
     #[error("database error: {0}")]
     Database(String),

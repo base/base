@@ -8,8 +8,9 @@ use std::{
 
 use alloy_eips::BlockNumberOrTag;
 use alloy_genesis::ChainConfig as GenesisChainConfig;
-use alloy_primitives::Address;
-use alloy_provider::RootProvider;
+use alloy_primitives::{Address, B256};
+use alloy_provider::{Provider, RootProvider};
+use async_trait::async_trait;
 use base_common_chains::ChainConfig;
 use base_common_genesis::RollupConfig;
 use base_common_network::Base;
@@ -21,7 +22,9 @@ use base_consensus_providers::{
     OnlinePipeline,
 };
 use base_consensus_rpc::{AdminNetworkAccess, BaseRpc, RpcBuilder};
-use base_consensus_safedb::{DisabledSafeDB, SafeDB, SafeDBReader, SafeHeadListener};
+use base_consensus_safedb::{
+    DisabledSafeDB, L1CanonicalHashes, SafeDB, SafeDBReader, SafeHeadListener,
+};
 use base_protocol::L2BlockInfo;
 use base_upgrade_signal::{UpgradeSignalMetricLayer, UpgradeSignalMetrics};
 use tokio::sync::{broadcast, mpsc, watch};
@@ -62,6 +65,21 @@ impl<E: EngineClient + 'static> EngineRequestReceiver for ConfiguredEngineReceiv
 }
 /// Poll interval in seconds for the head block stream.
 pub const HEAD_STREAM_POLL_INTERVAL: u64 = 4;
+
+/// Reads canonical L1 block hashes from the L1 provider for [`SafeDB`] resets.
+#[derive(Debug)]
+pub struct SafeDBL1Lookup(pub RootProvider);
+
+#[async_trait]
+impl L1CanonicalHashes for SafeDBL1Lookup {
+    async fn canonical_l1_hash(
+        &self,
+        number: u64,
+    ) -> Result<Option<B256>, Box<dyn std::error::Error + Send + Sync>> {
+        let block = self.0.get_block_by_number(number.into()).await?;
+        Ok(block.map(|block| block.header.hash))
+    }
+}
 
 /// The configuration for the L1 chain.
 #[derive(Debug, Clone)]
@@ -342,7 +360,7 @@ impl RollupNode {
             let db = Arc::new(
                 SafeDB::open(path)
                     .map_err(|e| format!("failed to open safe head database: {e}"))?
-                    .with_l1(Arc::new(AlloyL1BlockFetcher(self.l1_config.engine_provider.clone()))),
+                    .with_l1(Arc::new(SafeDBL1Lookup(self.l1_config.engine_provider.clone()))),
             );
             (Arc::clone(&db) as Arc<dyn SafeHeadListener>, db as Arc<dyn SafeDBReader>)
         } else {
