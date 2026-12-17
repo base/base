@@ -149,16 +149,10 @@ impl BaseEvmTypes {
             chain_id: U256::from(host.version().chain_id),
             ..TxEnvExt::default()
         };
-        // As with prepare_initial_frame, only database and unrecoverable execution errors
-        // propagate; any other error settles as a failed deposit.
+        // `?` propagates every error here because `ExecutionError` has only the `Database` and
+        // `Fatal` variants, both of which must propagate.
         let result =
-            match execute_initial_frame(host, frame, &mut tx_gas, execution_gas_limit, reservoir)
-                .map_err(HandlerError::from)
-            {
-                Ok(result) => result,
-                Err(err @ (HandlerError::Database(_) | HandlerError::Fatal(_))) => return Err(err),
-                Err(_) => return Ok(Self::failed_deposit(host, start, tx)),
-            };
+            execute_initial_frame(host, frame, &mut tx_gas, execution_gas_limit, reservoir)?;
 
         // A halt has no L2 fee payer to refund, so it is charged the full gas limit. evm2 has
         // already rolled back the execution state; the mint and nonce bump are retained. A
