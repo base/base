@@ -7,6 +7,8 @@ use alloy_rpc_types_engine::{ForkchoiceUpdated, PayloadStatus, PayloadStatusEnum
 use base_consensus_derive::test_utils::{TestPipeline, TestPollingTraversal};
 use base_consensus_safedb::SafeHeadResponse;
 use base_protocol::{BlockInfo, L2BlockInfo};
+#[cfg(feature = "metrics")]
+use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 
 use super::{Driver, EngineClientCall, HarnessBuilder, ScriptedForkchoiceResponse};
 use crate::{DerivationState, EngineActorRequest, NodeMode};
@@ -430,6 +432,12 @@ async fn repeated_step_reorg_backs_off_engine_resets() {
 
 #[tokio::test(start_paused = true)]
 async fn critical_reset_failure_stops_derivation() {
+    #[cfg(feature = "metrics")]
+    let recorder = DebuggingRecorder::new();
+    #[cfg(feature = "metrics")]
+    let snapshotter = recorder.snapshotter();
+    #[cfg(feature = "metrics")]
+    let _guard = metrics::set_default_local_recorder(&recorder);
     let mut driver = Driver::new();
     // The batch stage cannot select its active stage without an L1 origin.
     let node_id = spawn_with_derived_block(
@@ -440,4 +448,15 @@ async fn critical_reset_failure_stops_derivation() {
     .await;
     driver.tick(200).await;
     assert!(driver.harness(node_id).derivation_request_sender().is_closed());
+    // A closed channel alone would also pass on an invalid transition or a send failure.
+    #[cfg(feature = "metrics")]
+    {
+        let critical = snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .find(|(key, ..)| key.key().name() == "base_node.derivation_critical_errors")
+            .map(|(.., value)| value);
+        assert_eq!(critical, Some(DebugValue::Counter(1)));
+    }
 }

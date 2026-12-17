@@ -483,6 +483,10 @@ mod tests {
         let resp = db.safe_head_at_l1(100).await.unwrap();
         assert_eq!(resp.safe_head.number, 1000);
         assert_eq!(resp.safe_head.hash, B256::from([0xAA; 32]));
+
+        let resp = db.safe_head_at_l1(200).await.unwrap();
+        assert_eq!(resp.l1_block, reset.l1_origin);
+        assert_eq!(resp.safe_head, reset.block_info.id());
     }
 
     /// Verify that a reset whose L1 origin falls in a **gap** between two stored
