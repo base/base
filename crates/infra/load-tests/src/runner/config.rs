@@ -144,8 +144,6 @@ pub struct TxConfig {
 pub enum TxType {
     /// Simple ETH transfer.
     Transfer,
-    /// EIP-8430 EOA self-pay ETH transfer (requires Everest activation).
-    Eip8430Transfer,
     /// Facilitator-paid real USDC EIP-3009 settlement.
     X402 {
         /// Snapshot signing state shared across calibration and measured generators.
@@ -219,8 +217,6 @@ pub enum TxType {
     },
     /// Uniswap V3 style swap.
     UniswapV3 {
-        /// Batch approval and swap in a native EIP-8430 envelope.
-        native: bool,
         /// Router contract address.
         router: Address,
         /// Input token address.
@@ -400,49 +396,6 @@ impl LoadConfig {
 
     /// Validates the configuration, returning an error if invalid.
     pub fn validate(&self) -> Result<()> {
-        let is_native = |tx_type: &TxType| {
-            matches!(tx_type, TxType::Eip8430Transfer | TxType::UniswapV3 { native: true, .. })
-        };
-        if self.validity_ratio > 0.0
-            && self.transactions.iter().any(|tx| tx.weight > 0 && is_native(&tx.tx_type))
-        {
-            return Err(BaselineError::Config(
-                "native EIP-8430 workloads cannot be combined with validity submission".into(),
-            ));
-        }
-        // The lead cohort always submits through the validity path.
-        if self.validity_priority_lead_payload.as_ref().is_some_and(is_native) {
-            return Err(BaselineError::Config(
-                "validity_priority_lead_payload cannot be a native EIP-8430 workload".into(),
-            ));
-        }
-        for tx in self.transactions.iter().filter(|tx| tx.weight > 0) {
-            if let TxType::UniswapV3 { native: true, router, token_in, token_out, .. } = &tx.tx_type
-            {
-                for other in self.transactions.iter().filter(|other| other.weight > 0) {
-                    let (other_router, other_in, other_out) = match &other.tx_type {
-                        TxType::UniswapV3 {
-                            native: false, router, token_in, token_out, ..
-                        }
-                        | TxType::AerodromeCl { router, token_in, token_out, .. } => {
-                            (router, token_in, token_out)
-                        }
-                        _ => continue,
-                    };
-                    // Both directions spend allowance, so either token can overlap.
-                    if router == other_router
-                        && [token_in, token_out]
-                            .iter()
-                            .any(|token| *token == other_in || *token == other_out)
-                    {
-                        return Err(BaselineError::Config(
-                            "native and ordinary swaps cannot share a router/token allowance"
-                                .into(),
-                        ));
-                    }
-                }
-            }
-        }
         if self.account_count == 0 {
             return Err(BaselineError::Config("account_count must be > 0".into()));
         }
@@ -654,9 +607,6 @@ mod tests {
 
         config.validity_priority_lead_ratio = 0.5;
         assert!(config.validate().is_ok());
-
-        config.validity_priority_lead_payload = Some(TxType::Eip8430Transfer);
-        assert!(config.validate().is_err(), "native envelopes cannot carry validity predicates");
     }
 
     #[test]

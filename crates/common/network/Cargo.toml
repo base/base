@@ -28,13 +28,11 @@ alloy-consensus = { workspace = true, features = ["std"] }
 alloy-rpc-types-engine = { workspace = true, features = ["serde", "std"] }
 
 # misc
-thiserror.workspace = true
 async-trait.workspace = true
 
 
 [dev-dependencies]
 rstest.workspace = true
-serde_json.workspace = true
 
 [features]
 std = [
@@ -44,7 +42,6 @@ std = [
 	"base-common-consensus/std",
 	"base-common-rpc-types-engine/std",
 	"base-common-rpc-types/std",
-	"thiserror/std",
 ]
 serde = [
 	"alloy-consensus/serde",

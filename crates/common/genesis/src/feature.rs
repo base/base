@@ -192,10 +192,6 @@ features! {
         ActivationRegistryRejectsValue,
         /// Read the activation administrator from storage, falling back to chain configuration.
         StatefulActivationAdmin,
-        /// Install the transaction-context precompile backed by transient storage.
-        TransactionContextPrecompile,
-        /// Install the native two-dimensional nonce manager precompile.
-        NonceManagerPrecompile,
     },
     Denim {
         /// Use the third B20 asset contract implementation.
@@ -215,12 +211,6 @@ features! {
         SingularBatchesOnly,
     },
     Everest {
-        /// Execute enshrined Base transactions.
-        TxBase,
-        /// Expose EIP-8430 payer resolution RPC methods.
-        Eip8430,
-        /// Plant a nonempty code stub on the native nonce manager to preserve its persistent state.
-        NativeNonceManager,
         /// Bill transactions for their full gas limit rather than only the gas they use.
         GasLimitBilling,
     },

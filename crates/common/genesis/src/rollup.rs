@@ -686,9 +686,7 @@ mod tests {
                 | BaseFeature::DynamicStorageTailCleanup
                 | BaseFeature::CompactAbiDecodeErrors
                 | BaseFeature::ActivationRegistryRejectsValue
-                | BaseFeature::StatefulActivationAdmin
-                | BaseFeature::TransactionContextPrecompile
-                | BaseFeature::NonceManagerPrecompile => BaseUpgrade::Cobalt,
+                | BaseFeature::StatefulActivationAdmin => BaseUpgrade::Cobalt,
                 BaseFeature::AssetPrecompileV3
                 | BaseFeature::StablecoinPrecompileV3
                 | BaseFeature::PolicyPrecompileV3
@@ -696,10 +694,7 @@ mod tests {
                 | BaseFeature::ExtendedSequencerDrift
                 | BaseFeature::OneShotPayloadBuilding
                 | BaseFeature::SingularBatchesOnly => BaseUpgrade::Denim,
-                BaseFeature::TxBase
-                | BaseFeature::Eip8430
-                | BaseFeature::NativeNonceManager
-                | BaseFeature::GasLimitBilling => BaseUpgrade::Everest,
+                BaseFeature::GasLimitBilling => BaseUpgrade::Everest,
             };
             assert_eq!(feature.activation_upgrade(), upgrade, "{feature:?}");
             let mut cfg = RollupConfig::default();

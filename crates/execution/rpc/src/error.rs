@@ -6,9 +6,7 @@ use alloy_json_rpc::ErrorPayload;
 use alloy_primitives::Bytes;
 use alloy_rpc_types_eth::{BlockError, error::EthRpcErrorCode};
 use alloy_transport::{RpcError, TransportErrorKind};
-use base_common_consensus::TxBaseCommittedPhasesError;
 use base_common_evm::{BaseHaltReason, BaseTransactionError};
-use base_common_rpc_types::BaseTxEnvError;
 use base_execution_evm::BaseBlockExecutionError;
 use jsonrpsee_types::error::INTERNAL_ERROR_CODE;
 use reth_evm::execute::ProviderError;
@@ -41,10 +39,6 @@ pub enum BaseEthApiError {
     /// Sequencer client error.
     #[error(transparent)]
     Sequencer(#[from] SequencerClientError),
-    /// A stored Base transaction receipt carries a committed phase count that violates the receipt
-    /// invariant.
-    #[error("invalid Base transaction receipt: {0}")]
-    TxBaseCommittedPhases(#[from] TxBaseCommittedPhasesError),
     /// `eth_createAccessList` traced the call this many times without the access list settling.
     #[error("access list did not stabilize after {0} traced runs")]
     AccessListUnstable(usize),
@@ -67,7 +61,6 @@ impl From<BaseEthApiError> for jsonrpsee_types::error::ErrorObject<'static> {
             BaseEthApiError::Evm(_)
             | BaseEthApiError::L1BlockFeeError
             | BaseEthApiError::L1BlockGasError
-            | BaseEthApiError::TxBaseCommittedPhases(_)
             | BaseEthApiError::AccessListUnstable(_) => internal_rpc_err(err.to_string()),
             BaseEthApiError::Sequencer(err) => err.into(),
         }
@@ -86,20 +79,6 @@ pub enum BaseInvalidTransactionError {
     /// The encoded transaction was missing during evm execution.
     #[error("missing enveloped transaction bytes")]
     MissingEnvelopedTx,
-    /// A Base transaction was submitted via
-    /// `eth_sendRawTransaction` before the Everest fork was active.
-    ///
-    /// The transaction type byte (`0x79`) is recognised by the consensus layer for
-    /// decoding/serialization purposes, but RPC admission is rejected until the
-    /// Everest fork is active. The txpool validator enforces the same fork gate for
-    /// transactions arriving over devp2p.
-    #[error("{}", base_common_consensus::BASE_TX_REJECTION_MSG)]
-    TxBaseNotAccepted,
-    /// A Base transaction was rejected during its
-    /// enshrined execution pipeline (authorization, nonce, intrinsic gas, fee, or
-    /// account-change apply). The string carries the underlying rejection reason.
-    #[error("Base transaction rejected: {0}")]
-    TxBaseRejected(String),
 }
 
 impl From<BaseInvalidTransactionError> for jsonrpsee_types::error::ErrorObject<'static> {
@@ -107,9 +86,7 @@ impl From<BaseInvalidTransactionError> for jsonrpsee_types::error::ErrorObject<'
         match err {
             BaseInvalidTransactionError::DepositSystemTxPostRegolith
             | BaseInvalidTransactionError::HaltedDepositPostRegolith
-            | BaseInvalidTransactionError::MissingEnvelopedTx
-            | BaseInvalidTransactionError::TxBaseNotAccepted
-            | BaseInvalidTransactionError::TxBaseRejected(_) => {
+            | BaseInvalidTransactionError::MissingEnvelopedTx => {
                 rpc_err(EthRpcErrorCode::TransactionRejected.code(), err.to_string(), None)
             }
         }
@@ -126,7 +103,6 @@ impl TryFrom<BaseTransactionError> for BaseInvalidTransactionError {
             }
             BaseTransactionError::HaltedDepositPostRegolith => Ok(Self::HaltedDepositPostRegolith),
             BaseTransactionError::MissingEnvelopedTx => Ok(Self::MissingEnvelopedTx),
-            BaseTransactionError::TxBase(reason) => Ok(Self::TxBaseRejected(reason)),
             BaseTransactionError::Base(err) => Err(err),
         }
     }
@@ -201,17 +177,6 @@ impl From<TransactionConversionError> for BaseEthApiError {
 impl From<EthTxEnvError> for BaseEthApiError {
     fn from(value: EthTxEnvError) -> Self {
         Self::Eth(EthApiError::from(value))
-    }
-}
-
-impl From<BaseTxEnvError> for BaseEthApiError {
-    fn from(value: BaseTxEnvError) -> Self {
-        match value {
-            BaseTxEnvError::Eth(error) => error.into(),
-            BaseTxEnvError::TxBaseUnsupported => {
-                Self::Eth(EthApiError::InvalidParams(value.to_string()))
-            }
-        }
     }
 }
 

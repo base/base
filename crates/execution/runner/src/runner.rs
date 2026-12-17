@@ -57,9 +57,6 @@ pub struct BaseNodeRunner<SB: PayloadServiceBuilder = DefaultPayloadServiceBuild
     da_config: Option<BaseDAConfig>,
     /// Shared gas-limit configuration for the node and payload builder.
     gas_limit_config: Option<GasLimitConfig>,
-    /// Whether to drop positively stale Base transactions using their
-    /// captured payer and expiry predicates before execution.
-    manifest_precheck_enabled: bool,
     /// Shared resource-metering configuration for the native payload builder.
     resource_metering: Option<ResourceMeteringConfig>,
     /// Shared rejection cache for permanently rejected transaction hashes.
@@ -77,7 +74,6 @@ impl BaseNodeRunner<DefaultPayloadServiceBuilder> {
             service_builder: DefaultPayloadServiceBuilder,
             da_config: None,
             gas_limit_config: None,
-            manifest_precheck_enabled: true,
             resource_metering: None,
             rejection_cache: None,
             started_callbacks: Vec::new(),
@@ -92,7 +88,6 @@ impl<SB: PayloadServiceBuilder> fmt::Debug for BaseNodeRunner<SB> {
             .field("extensions", &self.extensions.len())
             .field("da_config", &self.da_config)
             .field("gas_limit_config", &self.gas_limit_config)
-            .field("manifest_precheck_enabled", &self.manifest_precheck_enabled)
             .field("resource_metering", &self.resource_metering)
             .field("rejection_cache", &self.rejection_cache)
             .field("started_callbacks", &self.started_callbacks.len())
@@ -110,12 +105,6 @@ impl<SB: PayloadServiceBuilder> BaseNodeRunner<SB> {
     /// Sets the shared gas-limit configuration.
     pub fn with_gas_limit_config(mut self, gas_limit_config: GasLimitConfig) -> Self {
         self.gas_limit_config = Some(gas_limit_config);
-        self
-    }
-
-    /// Configures whether Base transaction payer and expiry manifests are checked before execution.
-    pub const fn with_manifest_precheck_enabled(mut self, enabled: bool) -> Self {
-        self.manifest_precheck_enabled = enabled;
         self
     }
 
@@ -139,7 +128,6 @@ impl<SB: PayloadServiceBuilder> BaseNodeRunner<SB> {
             service_builder: sb,
             da_config: self.da_config,
             gas_limit_config: self.gas_limit_config,
-            manifest_precheck_enabled: self.manifest_precheck_enabled,
             resource_metering: self.resource_metering,
             rejection_cache: self.rejection_cache,
             started_callbacks: self.started_callbacks,
@@ -191,7 +179,6 @@ impl<SB: PayloadServiceBuilder> BaseNodeRunner<SB> {
             service_builder,
             da_config,
             gas_limit_config,
-            manifest_precheck_enabled,
             resource_metering,
             rejection_cache,
             started_callbacks,
@@ -205,7 +192,6 @@ impl<SB: PayloadServiceBuilder> BaseNodeRunner<SB> {
         if let Some(gas_limit_config) = gas_limit_config {
             base_node = base_node.with_gas_limit_config(gas_limit_config);
         }
-        base_node = base_node.with_manifest_precheck_enabled(manifest_precheck_enabled);
         if let Some(resource_metering) = resource_metering {
             base_node = base_node.with_resource_metering(resource_metering);
         }
@@ -270,7 +256,6 @@ mod tests {
         let runner = BaseNodeRunner::new(RollupArgs::default())
             .with_da_config(da_config.clone())
             .with_gas_limit_config(gas_limit_config.clone())
-            .with_manifest_precheck_enabled(false)
             .with_resource_metering(ResourceMeteringConfig {
                 enabled: true,
                 ..ResourceMeteringConfig::default()
@@ -278,7 +263,6 @@ mod tests {
             .with_rejection_cache(RejectionCache::default())
             .with_service_builder(TestPayloadServiceBuilder);
 
-        assert!(!runner.manifest_precheck_enabled);
         let configured_da = runner.da_config.expect("DA config should be preserved");
         let configured_gas = runner.gas_limit_config.expect("gas-limit config should be preserved");
         let configured_metering =

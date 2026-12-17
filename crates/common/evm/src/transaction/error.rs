@@ -70,24 +70,6 @@ pub enum BaseTransactionError {
     /// Non-deposit transactions on Base must have `enveloped_tx` field set
     /// to properly calculate L1 costs.
     MissingEnvelopedTx,
-    /// A Base transaction was rejected during its
-    /// enshrined execution pipeline (authorization, nonce, intrinsic gas, fee,
-    /// or account-change apply). The string is the underlying rejection reason.
-    ///
-    /// As an [`EVMError::Transaction`] error this is cause for non-inclusion, so
-    /// the transaction's journal writes are reverted and it is not added to the
-    /// block.
-    TxBase(alloc::string::String),
-}
-
-impl BaseTransactionError {
-    /// Wraps a Base transaction pipeline rejection (any [`Display`] error from the
-    /// authorize / nonce / intrinsic-gas / fee / apply stages) as
-    /// [`BaseTransactionError::TxBase`]. Keeps the call sites a single
-    /// `.map_err(BaseTransactionError::base_tx)?`.
-    pub fn base_tx(reason: impl Display) -> Self {
-        Self::TxBase(alloc::string::ToString::to_string(&reason))
-    }
 }
 
 impl TransactionError for BaseTransactionError {}
@@ -107,9 +89,6 @@ impl Display for BaseTransactionError {
             }
             Self::MissingEnvelopedTx => {
                 write!(f, "missing enveloped transaction bytes for non-deposit transaction")
-            }
-            Self::TxBase(reason) => {
-                write!(f, "Base transaction rejected: {reason}")
             }
         }
     }
@@ -163,10 +142,6 @@ mod tests {
             BaseTransactionError::MissingEnvelopedTx.to_string(),
             "missing enveloped transaction bytes for non-deposit transaction"
         );
-        assert_eq!(
-            BaseTransactionError::base_tx("nonce too low").to_string(),
-            "Base transaction rejected: nonce too low"
-        );
     }
 
     #[cfg(feature = "serde")]
@@ -176,17 +151,5 @@ mod tests {
 
         let base_transaction_error: BaseTransactionError = serde_json::from_str(response).unwrap();
         assert_eq!(base_transaction_error, BaseTransactionError::DepositSystemTxPostRegolith);
-    }
-
-    #[cfg(feature = "serde")]
-    #[test]
-    fn test_serialize_json_base_tx_error() {
-        let error = BaseTransactionError::TxBase("payer balance too low".to_string());
-
-        let serialized = serde_json::to_string(&error).unwrap();
-        assert_eq!(serialized, r#"{"TxBase":"payer balance too low"}"#);
-
-        let round_trip: BaseTransactionError = serde_json::from_str(&serialized).unwrap();
-        assert_eq!(round_trip, error);
     }
 }

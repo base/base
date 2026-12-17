@@ -2,7 +2,7 @@
 
 use reth_transaction_pool::{PoolConfig, SubPoolLimit};
 
-use crate::two_d_nonce_pool::SidecarLimits;
+use crate::validity_pool::SidecarLimits;
 
 /// Operator-facing limits for the validity pool, the store that holds every
 /// transaction carrying validity predicates.

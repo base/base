@@ -168,10 +168,6 @@ impl<'a> StorageCtx<'a> {
     pub fn block_number(&self) -> u64 {
         self.with_storage(|s| s.block_number())
     }
-    /// Returns the transaction origin (`tx.origin`).
-    pub fn origin(&self) -> Address {
-        self.with_storage(|s| s.origin())
-    }
 
     /// Sets the bytecode at the given address.
     pub fn set_code(&self, address: Address, code: Bytecode) -> Result<()> {
@@ -186,13 +182,6 @@ impl<'a> StorageCtx<'a> {
     /// Performs a TLOAD (transient storage read).
     pub fn tload(&self, address: Address, key: U256) -> Result<U256> {
         self.try_with_storage(|s| s.tload(address, key))
-    }
-
-    /// Reads transient storage without exposing a TLOAD opcode charge.
-    ///
-    /// Use this only when the native operation applies its own gas schedule.
-    pub fn tload_unmetered(&self, address: Address, key: U256) -> Result<U256> {
-        self.try_with_storage(|s| s.tload_unmetered(address, key))
     }
 
     /// Performs an SSTORE (persistent storage write).

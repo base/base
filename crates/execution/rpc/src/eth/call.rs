@@ -550,7 +550,7 @@ where
     }
 
     /// Layers `forecast`'s pre-execution transition state beneath `overrides`.
-    pub fn forecast_overrides<DB: Database + core::fmt::Debug>(
+    pub fn forecast_overrides<DB: Database>(
         &self,
         forecast: Option<BasePendingForecast>,
         db: DB,
@@ -610,9 +610,8 @@ where
     /// Mirrors Reth's default with the scheduled pending forecast, and lets the request's `code`
     /// overrides replace precompiles.
     ///
-    /// Only the request's own overrides replace precompiles: the forecast plants the Everest
-    /// system-account stub at the nonce manager, which must stay a precompile as it does in the
-    /// next block. Tracing (`debug_traceCall`, `trace_call`) keeps Reth's default
+    /// Only the request's own overrides replace precompiles.
+    /// Tracing (`debug_traceCall`, `trace_call`) keeps Reth's default
     /// `spawn_with_call_at`, whose EVM is built by `Trace::inspect` without the request's
     /// overrides, so a traced call still dispatches to the native precompile.
     async fn transact_call_at(

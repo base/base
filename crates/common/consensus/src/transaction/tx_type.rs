@@ -9,16 +9,6 @@ use crate::transaction::envelope::OpTxType;
 /// Identifier for a deposit transaction
 pub const DEPOSIT_TX_TYPE_ID: u8 = 126; // 0x7E
 
-/// Identifier for a Base transaction.
-pub const BASE_TX_TYPE_ID: u8 = 121; // 0x79
-
-/// Canonical user-facing rejection message for Base transactions submitted before Everest.
-///
-/// Used by `base-execution-rpc` when a Base transaction is submitted before
-/// the Everest fork is active at the latest block timestamp.
-pub const BASE_TX_REJECTION_MSG: &str = "Base transactions are gated behind Everest; \
-     eth_sendRawTransaction does not accept transaction type 0x79 before Everest";
-
 #[allow(clippy::derivable_impls)]
 impl Default for OpTxType {
     fn default() -> Self {
@@ -34,24 +24,18 @@ impl Display for OpTxType {
             Self::Eip1559 => write!(f, "eip1559"),
             Self::Eip7702 => write!(f, "eip7702"),
             Self::Deposit => write!(f, "deposit"),
-            Self::Base => write!(f, "base"),
         }
     }
 }
 
 impl OpTxType {
     /// List of all variants.
-    pub const ALL: [Self; 6] =
-        [Self::Legacy, Self::Eip2930, Self::Eip1559, Self::Eip7702, Self::Base, Self::Deposit];
+    pub const ALL: [Self; 5] =
+        [Self::Legacy, Self::Eip2930, Self::Eip1559, Self::Eip7702, Self::Deposit];
 
     /// Returns `true` if the type is [`OpTxType::Deposit`].
     pub const fn is_deposit(&self) -> bool {
         matches!(self, Self::Deposit)
-    }
-
-    /// Returns `true` if the type is [`OpTxType::Base`].
-    pub const fn is_base_tx(&self) -> bool {
-        matches!(self, Self::Base)
     }
 }
 
@@ -69,6 +53,12 @@ mod tests {
     use alloy_rlp::{Decodable, Encodable};
 
     use super::*;
+
+    #[test]
+    fn rejects_unassigned_transaction_type() {
+        assert!(OpTxType::try_from(0x79_u8).is_err());
+        assert!(OpTxType::decode(&mut &[0x79][..]).is_err());
+    }
 
     #[test]
     fn tx_type_roundtrip() {

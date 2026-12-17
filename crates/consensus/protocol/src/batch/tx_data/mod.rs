@@ -14,6 +14,3 @@ pub use eip2930::SpanBatchEip2930TransactionData;
 
 mod eip7702;
 pub use eip7702::SpanBatchEip7702TransactionData;
-
-mod base_tx;
-pub use base_tx::SpanBatchTxBaseTransactionData;

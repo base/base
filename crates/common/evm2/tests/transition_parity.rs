@@ -1,16 +1,14 @@
 //! Differential parity harness for the transition-block hooks.
 //!
-//! Runs each Base transition hook (Canyon create2-deployer, Everest Base transaction system-account
-//! stub, Denim `BaseTime` predeploy) through the `base-common-evm2` executor and, on an equivalent
+//! Runs each Base transition hook (Canyon create2-deployer, Denim
+//! `BaseTime` predeploy) through the `base-common-evm2` executor and, on an equivalent
 //! database, through the revm-based `base-common-evm` reference function, asserting the two engines
 //! install byte-identical state (the affected account code hashes and, for `BaseTime`, the linked
 //! EIP-1967 implementation slot).
 
 use alloy_primitives::{Address, B256, Bytes, U256, address, uint};
 use base_common_consensus::Predeploys;
-use base_common_evm::{
-    BaseTime as RevmBaseTime, ensure_base_tx_system_accounts, ensure_create2_deployer,
-};
+use base_common_evm::{BaseTime as RevmBaseTime, ensure_create2_deployer};
 use base_common_evm2::{
     BaseBlockExecutionCtx, BaseBlockExecutor, BaseEvmTypes, BaseSpecId, BaseTime,
 };
@@ -23,7 +21,6 @@ use revm::{
 };
 
 const CREATE2_DEPLOYER: Address = address!("0x13b0D85CcB8bf860b6b79AF3029fCA081AE9beF2");
-const NONCE_MANAGER: Address = address!("0x813000000000000000000000000000000000aa01");
 const IMPLEMENTATION_SLOT: U256 =
     uint!(0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc_U256);
 const ADMIN_SLOT: U256 =
@@ -101,26 +98,6 @@ fn canyon_create2_deployer_matches_revm() {
 
     assert_ne!(evm2_hash, alloy_primitives::KECCAK256_EMPTY, "create2 deployer installed");
     assert_eq!(evm2_hash, revm_hash, "create2 deployer code hash diverged");
-}
-
-#[test]
-fn everest_system_account_stub_matches_revm() {
-    // evm2 (Canyon active-at-0 so it does not re-fire; only Everest does).
-    let mut schedule = evm2_schedule(BaseUpgrade::Everest);
-    schedule.set_activation_timestamp(BaseUpgrade::Canyon, 0);
-    let mut executor = evm2_executor(BaseUpgrade::Everest, evm2_db_with_valid_base_time_proxy());
-    executor.apply_transition_hooks(&schedule).expect("hooks apply");
-    let (mut evm, _, _) = executor.finish();
-    let evm2_hash = evm2_code_hash(&mut evm, NONCE_MANAGER);
-
-    // revm reference.
-    let mut db = RevmDb::default();
-    ensure_base_tx_system_accounts(revm_schedule(BaseUpgrade::Everest), ACTIVATION_TS, &mut db)
-        .expect("reference applies");
-    let revm_hash = revm_code_hash(&mut db, NONCE_MANAGER);
-
-    assert_ne!(evm2_hash, alloy_primitives::KECCAK256_EMPTY, "system-account stub installed");
-    assert_eq!(evm2_hash, revm_hash, "system-account stub code hash diverged");
 }
 
 #[test]

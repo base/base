@@ -11,10 +11,7 @@ use evm2::{
     registry::{HandlerError, HandlerResult},
 };
 
-use crate::{
-    BaseEvmTypes, BaseForkActivations, BaseTime, Canyon, Everest, IntrinsicGas,
-    transaction::BaseTxEnvelope,
-};
+use crate::{BaseEvmTypes, BaseForkActivations, BaseTime, Canyon, transaction::BaseTxEnvelope};
 
 /// Error returned when a block's cumulative gas used would overflow `u64`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,15 +56,9 @@ impl core::fmt::Display for PreExecutionError {
 impl core::error::Error for PreExecutionError {}
 
 /// Error returned when a transaction's reserved gas exceeds the block's remaining gas.
-///
-/// Mirrors the reference `BlockValidationError::TransactionGasLimitMoreThanAvailableBlockGas`: a
-/// transaction whose reserved gas is larger than the block's unused gas cannot be included. The
-/// reserved gas is the transaction's gas limit, plus — for a Base transaction — the payer's
-/// authentication gas ([`IntrinsicGas::payer_auth_cost_of`]), which is metered on top
-/// of the sender-signed gas limit (matching the reference `reserved_block_gas`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BlockGasLimitExceeded {
-    /// The transaction's reserved gas (gas limit, plus Base transaction payer-auth reservation).
+    /// The transaction's gas limit.
     pub transaction_gas_limit: u64,
     /// The block's remaining available gas (block gas limit minus cumulative gas used).
     pub block_available_gas: u64,
@@ -111,23 +102,6 @@ impl core::fmt::Display for DaFootprintAboveGasLimit {
 
 impl core::error::Error for DaFootprintAboveGasLimit {}
 
-/// Error returned for a Base transaction, whose enshrined execution path this engine does not
-/// implement yet.
-///
-/// The `0x79` receipt commits to the number of call phases that committed, which only the
-/// enshrined execution path can produce, so the transaction is rejected before execution rather
-/// than included with a receipt that disagrees with the reference executor.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TxBaseExecutionUnsupported;
-
-impl core::fmt::Display for TxBaseExecutionUnsupported {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("Base transaction execution is not supported by this engine")
-    }
-}
-
-impl core::error::Error for TxBaseExecutionUnsupported {}
-
 /// Block-boundary context for pre-execution system calls.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BaseBlockExecutionCtx {
@@ -156,11 +130,10 @@ pub struct BlockExecutionResult {
 /// the block's state delta.
 ///
 /// The flow is [`apply_pre_execution`](Self::apply_pre_execution) (block-boundary system calls),
-/// then [`apply_transition_hooks`](Self::apply_transition_hooks) (the Canyon/Denim/Everest
+/// then [`apply_transition_hooks`](Self::apply_transition_hooks) (the Canyon/Denim
 /// irregular state transitions), then [`execute_transaction`](Self::execute_transaction) per
 /// transaction (running it through the registry, building its receipt with running cumulative gas,
-/// and committing its state into a [`BlockStateAccumulator`]), then [`finish`](Self::finish). The
-/// Base transaction path and the Jovian DA-footprint checks are layered on in follow-up work.
+/// and committing its state into a [`BlockStateAccumulator`]), then [`finish`](Self::finish).
 #[derive(Debug)]
 pub struct BaseBlockExecutor<'a> {
     evm: Evm<'a, BaseEvmTypes>,
@@ -229,9 +202,9 @@ impl<'a> BaseBlockExecutor<'a> {
     }
 
     /// Applies the Base transition-block irregular state changes, in the reference order: the
-    /// Canyon create2-deployer force-deploy, the Denim `BaseTime` predeploy install, then the
-    /// Everest Base transaction system-account stub. Each is fork-gated on `chain_spec` at this
-    /// block's timestamp and commits its state into the block state. Must run after
+    /// Canyon create2-deployer force-deploy and the Denim `BaseTime` predeploy install.
+    /// Each is fork-gated at this block's timestamp and commits its changes to the block state.
+    /// Must run after
     /// [`apply_pre_execution`](Self::apply_pre_execution) and before any transactions.
     pub fn apply_transition_hooks(
         &mut self,
@@ -245,12 +218,6 @@ impl<'a> BaseBlockExecutor<'a> {
             &mut self.block_state,
         )?;
         BaseTime::ensure_predeploy(chain_spec, timestamp, &mut self.evm, &mut self.block_state)?;
-        Everest::ensure_base_tx_system_accounts(
-            chain_spec,
-            timestamp,
-            &mut self.evm,
-            &mut self.block_state,
-        )?;
         Ok(())
     }
 
@@ -271,15 +238,8 @@ impl<'a> BaseBlockExecutor<'a> {
         let is_deposit = tx.is_deposit();
         let signer = tx.signer();
 
-        // Reject a transaction whose reserved gas exceeds the block's remaining gas, before
-        // executing it. For a Base transaction the reservation adds the payer's
-        // authentication gas (metered on top of the sender-signed gas limit), matching the
-        // reference `reserved_block_gas`. Pre-Regolith deposits are exempt (matching the reference's
-        // `is_regolith || !is_deposit` guard); every other transaction is checked.
-        let mut reserved_gas = tx.gas_limit();
-        if let Some(signed) = tx.as_base_tx() {
-            reserved_gas = reserved_gas.saturating_add(IntrinsicGas::payer_auth_cost_of(signed));
-        }
+        // Pre-Regolith deposits are exempt from the block gas limit check.
+        let reserved_gas = tx.gas_limit();
         let block_gas_limit = self.evm.block().gas_limit.saturating_to::<u64>();
         let block_available_gas = block_gas_limit.saturating_sub(self.gas_used);
         let deposit_gas_accounting =
@@ -313,10 +273,6 @@ impl<'a> BaseBlockExecutor<'a> {
         } else {
             0
         };
-
-        if tx.as_base_tx().is_some() {
-            return Err(HandlerError::external(TxBaseExecutionUnsupported));
-        }
 
         // The deposit receipt records the depositor's nonce *before* the deposit executes (and
         // bumps it), read untracked so it does not perturb execution. Matches the reference.

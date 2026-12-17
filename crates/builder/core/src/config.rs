@@ -43,10 +43,6 @@ pub struct BuilderConfig {
     /// Transactions in this cache are skipped by the iterator without re-evaluation.
     pub rejection_cache: RejectionCache,
 
-    /// Whether to drop Base transactions whose captured payer and expiry
-    /// predicates are positively stale before executing them.
-    pub manifest_precheck_enabled: bool,
-
     /// Whether to record per-call state fetch latency for the build loop.
     ///
     /// Wraps the builder's state provider so account, storage, and code reads are timed and
@@ -66,7 +62,6 @@ impl BuilderConfig {
             da_config: self.da_config.clone(),
             gas_limit_config: self.gas_limit_config.clone(),
             max_uncompressed_block_size: self.max_uncompressed_block_size,
-            manifest_precheck_enabled: self.manifest_precheck_enabled,
             predicate_eval_hard_cutoff: self.predicate_eval_hard_cutoff,
             predicate_bucket_ordered_threshold: self.predicate_bucket_ordered_threshold,
             resource_metering: self.resource_metering.clone(),
@@ -95,7 +90,6 @@ impl core::fmt::Debug for BuilderConfig {
             .field("metering_provider", &self.metering_provider)
             .field("resource_metering", &self.resource_metering)
             .field("rejection_cache_size", &self.rejection_cache.entry_count())
-            .field("manifest_precheck_enabled", &self.manifest_precheck_enabled)
             .field("state_provider_metrics", &self.state_provider_metrics)
             .finish()
     }
@@ -116,7 +110,6 @@ impl Default for BuilderConfig {
                 ..ResourceMeteringConfig::default()
             },
             rejection_cache: RejectionCache::default(),
-            manifest_precheck_enabled: true,
             state_provider_metrics: false,
         }
     }
@@ -127,13 +120,6 @@ impl BuilderConfig {
     /// Creates a new [`BuilderConfig`] suitable for testing.
     pub fn for_tests() -> Self {
         Self::default()
-    }
-
-    /// Toggles the Base transaction manifest precheck.
-    #[must_use]
-    pub const fn with_manifest_precheck_enabled(mut self, enabled: bool) -> Self {
-        self.manifest_precheck_enabled = enabled;
-        self
     }
 
     /// Sets the validity-predicate work hard cutoff in milliseconds.

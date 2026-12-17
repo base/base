@@ -9,20 +9,15 @@ use std::{
     time::Duration,
 };
 
-use alloy_consensus::{BlockHeader, Typed2718};
 use alloy_primitives::{B256, BlockHash, Bytes};
 use alloy_rpc_types_eth::TransactionInfo;
-use base_common_chains::{BaseFeature, Upgrades};
-use base_common_consensus::{
-    BASE_TX_TYPE_ID, BaseTransaction, BaseTransactionInfo, DepositInfo, DepositReceiptExt,
-};
+use base_common_consensus::{BaseTransaction, BaseTransactionInfo, DepositInfo, DepositReceiptExt};
 use base_observability_events::{
     TransactionEventProducer, TransactionEventType, transaction_event,
 };
 use futures::StreamExt;
 use lru::LruCache;
 use reth_chain_state::CanonStateSubscriptions;
-use reth_chainspec::ChainSpecProvider;
 use reth_primitives_traits::{SignedTransaction, SignerRecoverable, WithEncoded};
 use reth_rpc_eth_api::{
     EthApiTypes as _, FromEthApiError, FromEvmError, RpcConvert, RpcNodeCore, RpcReceipt,
@@ -31,8 +26,7 @@ use reth_rpc_eth_api::{
 };
 use reth_rpc_eth_types::{EthApiError, TransactionSource, block::convert_transaction_receipt};
 use reth_storage_api::{
-    BlockReader, BlockReaderIdExt, ProviderTx, ReceiptProvider, TransactionsProvider,
-    errors::ProviderError,
+    BlockReader, ProviderTx, ReceiptProvider, TransactionsProvider, errors::ProviderError,
 };
 use reth_transaction_pool::{
     AddedTransactionOutcome, PoolTransaction, TransactionOrigin, TransactionPool,
@@ -40,12 +34,11 @@ use reth_transaction_pool::{
 use tracing::{debug, instrument, warn};
 
 use super::BaseTimeCache;
-use crate::{BaseEthApi, BaseEthApiError, BaseInvalidTransactionError};
+use crate::{BaseEthApi, BaseEthApiError};
 
 impl<N, Rpc> EthTransactions for BaseEthApi<N, Rpc>
 where
     N: RpcNodeCore,
-    N::Provider: BlockReaderIdExt + ChainSpecProvider<ChainSpec: Upgrades>,
     BaseEthApiError: FromEvmError<N::Evm>,
     Rpc: RpcConvert<Primitives = N::Primitives, Error = BaseEthApiError>,
 {
@@ -68,12 +61,6 @@ where
         tx: WithEncoded<<Self::Pool as TransactionPool>::Transaction>,
     ) -> Result<B256, Self::Error> {
         let (tx, pool_transaction) = tx.split();
-
-        if pool_transaction.consensus_ref().ty() == BASE_TX_TYPE_ID
-            && !self.is_base_tx_active_at_latest()?
-        {
-            return Err(BaseInvalidTransactionError::TxBaseNotAccepted.into());
-        }
 
         let tx_hash = *pool_transaction.hash();
         let _ = transaction_event!(
@@ -223,23 +210,6 @@ where
         }
 
         Ok(None)
-    }
-}
-
-impl<N, Rpc> BaseEthApi<N, Rpc>
-where
-    N: RpcNodeCore,
-    N::Provider: BlockReaderIdExt + ChainSpecProvider<ChainSpec: Upgrades>,
-    Rpc: RpcConvert<Primitives = N::Primitives, Error = BaseEthApiError>,
-{
-    fn is_base_tx_active_at_latest(&self) -> Result<bool, BaseEthApiError> {
-        let Some(header) = self.provider().latest_header()? else {
-            return Ok(false);
-        };
-        Ok(self
-            .provider()
-            .chain_spec()
-            .is_feature_active_at_timestamp(BaseFeature::TxBase, header.timestamp()))
     }
 }
 

@@ -8,7 +8,7 @@ use base_common_consensus::{BaseTxEnvelope, OpTxType};
 use crate::{
     SpanBatchEip1559TransactionData, SpanBatchEip2930TransactionData,
     SpanBatchEip7702TransactionData, SpanBatchError, SpanBatchLegacyTransactionData,
-    SpanBatchTxBaseTransactionData, SpanDecodingError,
+    SpanDecodingError,
 };
 
 /// The typed transaction data for a transaction within a span batch.
@@ -22,8 +22,6 @@ pub enum SpanBatchTransactionData {
     Eip1559(SpanBatchEip1559TransactionData),
     /// EIP-7702 transaction data.
     Eip7702(SpanBatchEip7702TransactionData),
-    /// Base transaction data.
-    Base(SpanBatchTxBaseTransactionData),
 }
 
 impl Encodable for SpanBatchTransactionData {
@@ -42,10 +40,6 @@ impl Encodable for SpanBatchTransactionData {
             }
             Self::Eip7702(data) => {
                 out.put_u8(OpTxType::Eip7702 as u8);
-                data.encode(out);
-            }
-            Self::Base(data) => {
-                out.put_u8(OpTxType::Base as u8);
                 data.encode(out);
             }
         }
@@ -106,31 +100,6 @@ impl TryFrom<&BaseTxEnvelope> for SpanBatchTransactionData {
                     authorization_list: s.authorization_list.clone(),
                 }))
             }
-            BaseTxEnvelope::Base(signed) => {
-                let tx = signed.tx();
-                Ok(Self::Base(SpanBatchTxBaseTransactionData {
-                    sender: tx.sender,
-                    nonce_key: tx.nonce_key,
-                    valid_after: tx.valid_after,
-                    valid_before: tx.valid_before,
-                    max_priority_fee_per_gas: tx.max_priority_fee_per_gas,
-                    max_fee_per_gas: tx.max_fee_per_gas,
-                    payer: tx.payer,
-                    account_changes: tx.account_changes.clone(),
-                    calls: tx.calls.clone(),
-                    metadata: tx.metadata.clone(),
-                    sender_authenticator: SpanBatchTxBaseTransactionData::split_auth(
-                        signed.sender_auth(),
-                        tx.sender.is_some(),
-                    )?
-                    .0,
-                    payer_authenticator: SpanBatchTxBaseTransactionData::split_auth(
-                        signed.payer_auth(),
-                        SpanBatchTxBaseTransactionData::named_payer(tx.payer),
-                    )?
-                    .0,
-                }))
-            }
             BaseTxEnvelope::Deposit(_) => {
                 Err(SpanBatchError::Decoding(SpanDecodingError::InvalidTransactionType))
             }
@@ -146,7 +115,6 @@ impl SpanBatchTransactionData {
             Self::Eip2930(_) => OpTxType::Eip2930,
             Self::Eip1559(_) => OpTxType::Eip1559,
             Self::Eip7702(_) => OpTxType::Eip7702,
-            Self::Base(_) => OpTxType::Base,
         }
     }
 
@@ -166,7 +134,6 @@ impl SpanBatchTransactionData {
             OpTxType::Eip7702 => {
                 Ok(Self::Eip7702(SpanBatchEip7702TransactionData::decode(&mut &b[1..])?))
             }
-            OpTxType::Base => Ok(Self::Base(SpanBatchTxBaseTransactionData::decode(&mut &b[1..])?)),
             _ => Err(alloy_rlp::Error::Custom("Invalid transaction type")),
         }
     }
@@ -204,11 +171,6 @@ impl SpanBatchTransactionData {
                     ));
                 };
                 BaseTxEnvelope::Eip7702(data.to_signed_tx(nonce, gas, addr, chain_id, signature)?)
-            }
-            // Base transactions are reconstructed through their dedicated path in
-            // `full_txs`, which supplies the auth proofs carried in the trailing column.
-            Self::Base(_) => {
-                return Err(SpanBatchError::Decoding(SpanDecodingError::InvalidTransactionType));
             }
         })
     }

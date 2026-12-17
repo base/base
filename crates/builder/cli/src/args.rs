@@ -219,16 +219,6 @@ pub struct Args {
     #[arg(long = "builder.rejection-cache-ttl-secs", default_value = "1800")]
     pub rejection_cache_ttl_secs: u64,
 
-    /// Whether to drop positively stale Base transactions using their
-    /// captured payer and expiry predicates before execution. Disable with
-    /// `--builder.base-tx-manifest-precheck=false`.
-    #[arg(
-        long = "builder.base-tx-manifest-precheck",
-        default_value_t = true,
-        action = clap::ArgAction::Set
-    )]
-    pub manifest_precheck_enabled: bool,
-
     /// Transaction event journal configuration
     #[command(flatten)]
     pub transaction_events: TransactionEventsArgs,
@@ -270,7 +260,6 @@ impl Default for Args {
             metering_store_ttl_secs: 30,
             rejection_cache_max_capacity: 100_000,
             rejection_cache_ttl_secs: 1800,
-            manifest_precheck_enabled: true,
             transaction_events: TransactionEventsArgs::default(),
             shadow_indexer: ShadowIndexerArgs::default(),
         }
@@ -331,7 +320,6 @@ impl Args {
                 self.rejection_cache_max_capacity,
                 Duration::from_secs(self.rejection_cache_ttl_secs),
             ),
-            manifest_precheck_enabled: self.manifest_precheck_enabled,
         })
     }
 }
@@ -402,8 +390,7 @@ mod tests {
     fn default_args_produce_valid_config() {
         let args = Args::default();
         assert_eq!(args.validity_max_predicates, DEFAULT_MAX_VALIDITY_PREDICATES);
-        let config = convert(args);
-        assert!(config.manifest_precheck_enabled);
+        convert(args);
     }
 
     #[test]
@@ -451,14 +438,6 @@ mod tests {
         assert_eq!(config.validity_signature_mode, expected);
     }
 
-    #[rstest]
-    #[case::enabled(true)]
-    #[case::disabled(false)]
-    fn manifest_precheck_flag_maps_to_config(#[case] enabled: bool) {
-        let args = Args { manifest_precheck_enabled: enabled, ..Default::default() };
-        assert_eq!(convert(args).manifest_precheck_enabled, enabled);
-    }
-
     #[test]
     fn max_uncompressed_block_size_flag_maps_to_config() {
         assert_eq!(convert(Args::default()).max_uncompressed_block_size, None);
@@ -468,13 +447,6 @@ mod tests {
         let config = convert(parsed.args);
         assert_eq!(config.max_uncompressed_block_size, Some(1_000));
         assert_eq!(config.payload_builder_config().max_uncompressed_block_size, Some(1_000));
-    }
-
-    #[test]
-    fn manifest_precheck_accepts_explicit_false() {
-        let parsed =
-            CommandParser::parse_from(["test", "--builder.base-tx-manifest-precheck=false"]);
-        assert!(!parsed.args.manifest_precheck_enabled);
     }
 
     #[test]

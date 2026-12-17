@@ -171,9 +171,6 @@ pub enum OracleProviderError {
     /// An active Zenith upgrade is not committed by the proof schedule ID.
     #[error("Active Zenith upgrade is not committed by the proof schedule ID")]
     UncommittedZenithUpgrade,
-    /// Everest is active within the proven range, but this build cannot execute Base transactions.
-    #[error("Active Everest upgrade requires Base transaction execution, which this build lacks")]
-    UnsupportedEverestUpgrade,
     /// A Beryl-enabled chain is missing a trusted activation registry admin address.
     ///
     /// This error occurs when proof boot data resolves a rollup config with Beryl scheduled but no

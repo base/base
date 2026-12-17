@@ -10,7 +10,7 @@ Native precompile logic is engine-neutral: it reads and writes state through
 
 | Feature | Provider | Engine |
 | --- | --- | --- |
-| `revm` | `EvmPrecompileStorageProvider` (metered), `JournalStorageProvider` (gas-free) | revm via alloy-evm `EvmInternals` |
+| `revm` | `EvmPrecompileStorageProvider` (metered) | revm via alloy-evm `EvmInternals` |
 | `test-utils` | `HashMapStorageProvider` | in-memory test double |
 
 Workspace dependents take the crate with `default-features = false`, so consumers that need an
@@ -29,7 +29,7 @@ Metered providers enforce the following gas rules:
   EIP-3529 refund for the gas schedule passed to the provider. An out-of-gas write is reverted.
 - `set_code` rejects static calls, charges the code deposit cost, and charges `CREATE` plus the
   code-hash Keccak cost when the account had no code (regardless of balance).
-- `tload`/`tstore` charge the warm read cost; `tload_unmetered` charges nothing.
+- `tload`/`tstore` charge the warm read cost.
 - `emit_event` charges `LOG` plus the per-topic and per-byte log cost.
 - State gas (EIP-8037) is drawn from regular gas; the provider reports no reservoir.
 

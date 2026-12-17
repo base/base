@@ -8,7 +8,6 @@ use base_execution_payload_builder::{
     config::{BaseDAConfig, GasLimitConfig, ResourceMeteringConfig},
 };
 use base_execution_rpc::eth::BaseEthApiBuilder;
-use base_execution_txpool::GuardLimits;
 use base_node_core::{
     BaseAddOns, BaseAddOnsBuilder, BaseConsensusBuilder, BaseEngineApiBuilder, BaseEngineTypes,
     BaseExecutorBuilder, BaseNetworkBuilder, BaseNodeComponentBuilder, BaseNodeTypes,
@@ -42,9 +41,6 @@ pub struct BaseNode {
     /// Used to control the gas limit of the blocks produced by the payload builder (configured by the
     /// batcher via the `miner_` api)
     pub gas_limit_config: GasLimitConfig,
-    /// Whether to drop positively stale Base transactions using their
-    /// captured payer and expiry predicates before execution.
-    pub manifest_precheck_enabled: bool,
     /// Resource metering by opcode for native payload admission.
     pub resource_metering: ResourceMeteringConfig,
     /// Shared, cross-job cache of permanently rejected transaction hashes.
@@ -66,7 +62,6 @@ impl BaseNode {
             args,
             da_config: BaseDAConfig::default(),
             gas_limit_config: GasLimitConfig::default(),
-            manifest_precheck_enabled: true,
             resource_metering: ResourceMeteringConfig::default(),
             rejection_cache: RejectionCache::default(),
             payload_ready: None,
@@ -82,12 +77,6 @@ impl BaseNode {
     /// Configure the gas limit configuration for the payload builder.
     pub fn with_gas_limit_config(mut self, gas_limit_config: GasLimitConfig) -> Self {
         self.gas_limit_config = gas_limit_config;
-        self
-    }
-
-    /// Configure whether Base transaction payer and expiry manifests are checked before execution.
-    pub const fn with_manifest_precheck_enabled(mut self, enabled: bool) -> Self {
-        self.manifest_precheck_enabled = enabled;
         self
     }
 
@@ -108,31 +97,19 @@ impl BaseNode {
     where
         Node: FullNodeTypes<Types: BaseNodeTypes>,
     {
-        let RollupArgs {
-            discovery_v4,
-            max_inflight_delegated_slots,
-            mempool_payer_limit,
-            mempool_allowlisted_payer_limit,
-            ..
-        } = self.args;
+        let RollupArgs { discovery_v4, max_inflight_delegated_slots, .. } = self.args;
         ComponentsBuilder::default()
             .node_types::<Node>()
             .pool(
                 BasePoolBuilder::default()
                     .with_max_inflight_delegated_slots(max_inflight_delegated_slots)
-                    .with_guard_limits(GuardLimits {
-                        payment_limit: mempool_payer_limit,
-                        allowlisted_payment_limit: mempool_allowlisted_payer_limit,
-                    })
-                    .with_validity_pool_limits(self.args.validity_pool_limits())
-                    .with_allowlisted_payers(self.args.mempool_allowlisted_payers.iter().copied()),
+                    .with_validity_pool_limits(self.args.validity_pool_limits()),
             )
             .executor(BaseExecutorBuilder::default())
             .payload(BasePayloadServiceBuilder::new(
                 BasePayloadBuilder::new()
                     .with_da_config(self.da_config.clone())
                     .with_gas_limit_config(self.gas_limit_config.clone())
-                    .with_manifest_precheck_enabled(self.manifest_precheck_enabled)
                     .with_resource_metering(self.resource_metering.clone())
                     .with_rejection_cache(self.rejection_cache.clone())
                     .with_payload_ready(self.payload_ready.clone()),

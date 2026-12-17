@@ -12,9 +12,6 @@ pub use builder::BaseTransactionBuilder;
 mod deposit;
 pub use deposit::{DEPOSIT_TRANSACTION_TYPE, DepositTransactionParts};
 
-mod base_tx;
-pub use base_tx::{BASE_TRANSACTION_TYPE, TxBaseExecutionMode, TxBaseTransactionParts};
-
 mod error;
 pub use error::{BaseTransactionError, BuildError};
 

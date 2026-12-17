@@ -601,7 +601,6 @@ impl LoadRunner {
                     tokens.insert(*token_out);
                 }
                 TxType::Transfer
-                | TxType::Eip8430Transfer
                 | TxType::X402 { .. }
                 | TxType::TokenMove { .. }
                 | TxType::Calldata { .. }
@@ -636,7 +635,6 @@ impl LoadRunner {
                     routers.insert(crate::workload::DISPERSE);
                 }
                 TxType::Transfer
-                | TxType::Eip8430Transfer
                 | TxType::X402 { .. }
                 | TxType::Calldata { .. }
                 | TxType::Erc20 { .. }

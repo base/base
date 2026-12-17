@@ -47,12 +47,10 @@ impl LaneMix {
 
 /// One snapshot's worth of forwardable transactions, indexed for both lanes.
 ///
-/// Built from a `best_transactions()` snapshot, which yields the transactions of each nonce
-/// sequence (a sender, or a sender and Base transaction nonce key) in nonce order and only after
-/// their predecessors. Only a sequence's earliest unpicked transaction (its head) is eligible in
+/// Built from a `best_transactions()` snapshot, which yields the transactions of each sender
+/// in nonce order. Only a sequence's earliest unpicked transaction (its head) is eligible in
 /// either lane, so neither lane forwards a transaction ahead of its predecessor and the builder
-/// never receives a nonce gap from this reader. Transactions without a sequence are always
-/// eligible.
+/// never receives a nonce gap from this reader.
 ///
 /// Every head sits in both heaps. Picking it from one leaves a stale entry in the other, which is
 /// skipped when it surfaces, so both lanes always see the same set of eligible transactions and
@@ -94,11 +92,11 @@ impl<T, P: Ord + Clone, K: Hash + Eq> LaneScheduler<T, P, K> {
     /// `arrived` orders the FIFO lane and `priority` orders the priority lane; ties in the
     /// priority lane go to the earlier arrival. A transaction with a `sequence` is held back until
     /// every earlier transaction pushed with the same sequence has been picked.
-    pub(super) fn push(&mut self, item: T, sequence: Option<K>, arrived: Instant, priority: P) {
+    pub(super) fn push(&mut self, item: T, sequence: K, arrived: Instant, priority: P) {
         let index = self.entries.len();
         self.entries.push(Entry { item: Some(item), arrived, priority, next_in_sequence: None });
         self.remaining += 1;
-        let previous = sequence.and_then(|sequence| self.last_of_sequence.insert(sequence, index));
+        let previous = self.last_of_sequence.insert(sequence, index);
         // A predecessor that was already picked no longer holds this transaction back.
         match previous.filter(|previous| self.entries[*previous].item.is_some()) {
             Some(previous) => self.entries[previous].next_in_sequence = Some(index),
@@ -141,10 +139,6 @@ mod tests {
 
     use super::*;
 
-    fn sequence(id: u8) -> Option<u8> {
-        Some(id)
-    }
-
     fn at(base: Instant, millis: u64) -> Instant {
         base + Duration::from_millis(millis)
     }
@@ -184,9 +178,9 @@ mod tests {
     fn priority_lane_sends_the_highest_bid_first_and_fifo_lane_the_oldest() {
         let base = Instant::now();
         let mut scheduler = LaneScheduler::new();
-        scheduler.push("old-cheap", sequence(1), at(base, 0), 1);
-        scheduler.push("new-rich", sequence(2), at(base, 10), 100);
-        scheduler.push("mid", sequence(3), at(base, 5), 50);
+        scheduler.push("old-cheap", 1, at(base, 0), 1);
+        scheduler.push("new-rich", 2, at(base, 10), 100);
+        scheduler.push("mid", 3, at(base, 5), 50);
 
         assert_eq!(scheduler.pop(Lane::Priority), Some("new-rich"));
         assert_eq!(scheduler.pop(Lane::Fifo), Some("old-cheap"));
@@ -199,8 +193,8 @@ mod tests {
     fn equal_bids_go_to_the_earlier_arrival() {
         let base = Instant::now();
         let mut scheduler = LaneScheduler::new();
-        scheduler.push("later", sequence(1), at(base, 10), 7);
-        scheduler.push("earlier", sequence(2), at(base, 0), 7);
+        scheduler.push("later", 1, at(base, 10), 7);
+        scheduler.push("earlier", 2, at(base, 0), 7);
 
         assert_eq!(scheduler.pop(Lane::Priority), Some("earlier"));
     }
@@ -211,10 +205,10 @@ mod tests {
     fn a_transaction_pushed_after_its_predecessor_was_picked_is_eligible() {
         let base = Instant::now();
         let mut scheduler = LaneScheduler::new();
-        scheduler.push("a0", sequence(0xa), at(base, 0), 1);
+        scheduler.push("a0", 0xa, at(base, 0), 1);
         assert_eq!(scheduler.pop(Lane::Fifo), Some("a0"));
 
-        scheduler.push("a1", sequence(0xa), at(base, 1), 1);
+        scheduler.push("a1", 0xa, at(base, 1), 1);
 
         assert_eq!(scheduler.pop(Lane::Priority), Some("a1"));
         assert!(scheduler.is_empty());
@@ -226,9 +220,9 @@ mod tests {
     fn a_sequence_is_never_forwarded_out_of_nonce_order() {
         let base = Instant::now();
         let mut scheduler = LaneScheduler::new();
-        scheduler.push("a0-cheap", sequence(0xa), at(base, 0), 1);
-        scheduler.push("a1-rich", sequence(0xa), at(base, 1), 1_000);
-        scheduler.push("b0", sequence(0xb), at(base, 2), 10);
+        scheduler.push("a0-cheap", 0xa, at(base, 0), 1);
+        scheduler.push("a1-rich", 0xa, at(base, 1), 1_000);
+        scheduler.push("b0", 0xb, at(base, 2), 10);
 
         assert_eq!(scheduler.pop(Lane::Priority), Some("b0"));
         assert_eq!(scheduler.pop(Lane::Priority), Some("a0-cheap"));
@@ -236,22 +230,10 @@ mod tests {
     }
 
     #[test]
-    fn transactions_without_a_sequence_are_never_held_back() {
-        let base = Instant::now();
-        let mut scheduler = LaneScheduler::<_, u64, u8>::new();
-        scheduler.push("cheap", None, at(base, 0), 1);
-        scheduler.push("rich", None, at(base, 1), 100);
-
-        assert_eq!(scheduler.pop(Lane::Priority), Some("rich"));
-        assert_eq!(scheduler.pop(Lane::Priority), Some("cheap"));
-        assert!(scheduler.is_empty());
-    }
-
-    #[test]
     fn a_transaction_picked_by_one_lane_is_not_sent_again_by_the_other() {
         let base = Instant::now();
         let mut scheduler = LaneScheduler::new();
-        scheduler.push("only", sequence(1), at(base, 0), 1);
+        scheduler.push("only", 1, at(base, 0), 1);
 
         assert_eq!(scheduler.pop(Lane::Fifo), Some("only"));
         assert_eq!(scheduler.pop(Lane::Priority), None);
@@ -266,10 +248,10 @@ mod tests {
         let spam = ["s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7"];
         for (i, name) in spam.iter().enumerate() {
             // Later spam bids slightly more, so the priority lane would never pick `s0`.
-            scheduler.push(*name, sequence(i as u8), at(base, i as u64), 1 + i as u64);
+            scheduler.push(*name, i as u8, at(base, i as u64), 1 + i as u64);
         }
-        scheduler.push("searcher-a", sequence(0xa0), at(base, 100), 500);
-        scheduler.push("searcher-b", sequence(0xb0), at(base, 101), 400);
+        scheduler.push("searcher-a", 0xa0, at(base, 100), 500);
+        scheduler.push("searcher-b", 0xb0, at(base, 101), 400);
         let mut mix = LaneMix::new(25);
 
         let order = drain(&mut scheduler, &mut mix);

@@ -18,7 +18,7 @@ pub use batch::{
     SpanBatchEip1559TransactionData, SpanBatchEip2930TransactionData,
     SpanBatchEip7702TransactionData, SpanBatchElement, SpanBatchError,
     SpanBatchLegacyTransactionData, SpanBatchPayload, SpanBatchPrefix, SpanBatchTransactionData,
-    SpanBatchTransactions, SpanBatchTxBaseTransactionData, SpanDecodingError,
+    SpanBatchTransactions, SpanDecodingError,
 };
 
 mod brotli;

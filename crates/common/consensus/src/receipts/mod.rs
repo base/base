@@ -8,9 +8,6 @@ pub use envelope::BaseReceiptEnvelope;
 mod deposit;
 pub use deposit::{DepositReceipt, DepositReceiptWithBloom};
 
-mod base_tx;
-pub use base_tx::{TxBaseCommittedPhasesError, TxBaseReceipt};
-
 mod receipt;
 pub use receipt::BaseReceipt;
 

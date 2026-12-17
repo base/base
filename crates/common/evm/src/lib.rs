@@ -21,9 +21,8 @@ pub use base_time::{BaseTime, BaseTimeTransitionError};
 
 mod transaction;
 pub use transaction::{
-    BASE_TRANSACTION_TYPE, BaseTransaction, BaseTransactionBuilder, BaseTransactionError, BaseTxTr,
-    BuildError, DEPOSIT_TRANSACTION_TYPE, DepositTransactionParts, TxBaseExecutionMode,
-    TxBaseTransactionParts,
+    BaseTransaction, BaseTransactionBuilder, BaseTransactionError, BaseTxTr, BuildError,
+    DEPOSIT_TRANSACTION_TYPE, DepositTransactionParts,
 };
 
 mod handler;
@@ -40,16 +39,6 @@ pub use api::{BaseContext, BaseContextTr, BaseError, Builder, DefaultBase};
 
 mod evm;
 pub use evm::BaseEvm;
-
-#[cfg(feature = "std")]
-mod base_tx;
-#[cfg(feature = "std")]
-pub use base_execution_base_tx::TxBaseOutcome;
-#[cfg(feature = "std")]
-pub use base_tx::{RevmCallHost, TxBaseExecutor};
-
-mod base_tx_committed_phases;
-pub use base_tx_committed_phases::TxBaseCommittedPhases;
 
 mod metered_gas;
 pub use metered_gas::MeteredGas;
@@ -68,9 +57,6 @@ pub use receipt_builder::{AlloyReceiptBuilder, BaseReceiptBuilder};
 
 mod canyon;
 pub use canyon::ensure_create2_deployer;
-
-mod everest;
-pub use everest::ensure_base_tx_system_accounts;
 
 mod executor;
 pub use executor::{

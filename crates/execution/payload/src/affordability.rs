@@ -1,28 +1,22 @@
-//! Build-time checks that a pool transaction's sender, and a declared Base
-//! transaction coinbase tip, can be paid.
+//! Build-time checks that a pool transaction's sender can cover its costs.
 
-use alloy_primitives::{Address, U256};
+use alloy_primitives::U256;
 use base_common_evm::{BaseSpecId, L1BlockInfo};
-use base_execution_base_tx::FeeCheck;
 use base_execution_txpool::BasePooledTx;
 use revm::Database;
 use tracing::warn;
 
-/// Whether a statically decoded coinbase tip can be paid after the payer's
-/// prepay, priced with the L1 fee parameters and base fee of the block being
-/// built.
+/// Checks sender solvency with the current L1 fee parameters.
 #[derive(Debug, Clone)]
-pub struct CoinbaseTipAffordability {
+pub struct SenderAffordability {
     l1_block_info: L1BlockInfo,
     spec: BaseSpecId,
-    base_fee: u128,
 }
 
-impl CoinbaseTipAffordability {
-    /// Creates a check pricing prepay with `l1_block_info` under `spec` at
-    /// `base_fee`.
-    pub const fn new(l1_block_info: L1BlockInfo, spec: BaseSpecId, base_fee: u128) -> Self {
-        Self { l1_block_info, spec, base_fee }
+impl SenderAffordability {
+    /// Creates a check with `l1_block_info` under `spec`.
+    pub const fn new(l1_block_info: L1BlockInfo, spec: BaseSpecId) -> Self {
+        Self { l1_block_info, spec }
     }
 
     /// Creates a check from the L1 block info in `db` for `block_number`.
@@ -30,136 +24,20 @@ impl CoinbaseTipAffordability {
     /// Must run after the block's L1 attributes deposit has executed. A failed
     /// read prices the L1 and operator fees at zero, so a transient DB error
     /// does not drop otherwise-valid candidates.
-    pub fn load<DB: Database>(
-        db: &mut DB,
-        block_number: u64,
-        spec: BaseSpecId,
-        base_fee: u128,
-    ) -> Self {
+    pub fn load<DB: Database>(db: &mut DB, block_number: u64, spec: BaseSpecId) -> Self {
         let l1_block_info = L1BlockInfo::try_fetch(db, U256::from(block_number), spec)
             .unwrap_or_else(|error| {
                 warn!(
                     target: "payload_builder",
                     error = %error,
-                    "failed to load L1 block info for coinbase tip affordability"
+                    "failed to load L1 block info for sender affordability"
                 );
                 L1BlockInfo::default()
             });
-        Self::new(l1_block_info, spec, base_fee)
+        Self::new(l1_block_info, spec)
     }
 
-    /// Returns what execution debits the payer before the calls run: the
-    /// chargeable gas at the effective gas price plus the L1 data fee and the
-    /// operator fee.
-    pub fn prepay(
-        &mut self,
-        encoded: &[u8],
-        gas_limit: u64,
-        payer_auth: u64,
-        max_fee: u128,
-        max_priority_fee: u128,
-    ) -> U256 {
-        let gas_price = FeeCheck::effective_gas_price(max_fee, max_priority_fee, self.base_fee);
-        let max_gas = FeeCheck::max_chargeable_gas(gas_limit, payer_auth);
-        self.l1_block_info.clear_tx_l1_cost();
-        let l1_cost = self.l1_block_info.calculate_tx_l1_cost(encoded, self.spec);
-        let operator_cost =
-            self.l1_block_info.operator_fee_charge(encoded, U256::from(max_gas), self.spec);
-        FeeCheck::max_fee_charge(gas_limit, payer_auth, gas_price)
-            .saturating_add(l1_cost)
-            .saturating_add(operator_cost)
-    }
-
-    /// Returns `true` when `payer` cannot cover `prepay` or `sender` cannot
-    /// then cover `tip` from the balances currently in `db`.
-    ///
-    /// A failed account read is treated as affordable so a transient DB error
-    /// does not drop an otherwise-valid candidate.
-    pub fn unaffordable_tip<DB: Database>(
-        sender: Address,
-        payer: Address,
-        prepay: U256,
-        tip: U256,
-        db: &mut DB,
-    ) -> bool {
-        let Ok(payer_info) = db.basic(payer) else {
-            return false;
-        };
-        let payer_balance = payer_info.map_or(U256::ZERO, |info| info.balance);
-        let sender_balance = if payer == sender {
-            payer_balance
-        } else {
-            let Ok(sender_info) = db.basic(sender) else {
-                return false;
-            };
-            sender_info.map_or(U256::ZERO, |info| info.balance)
-        };
-        FeeCheck::validate_gas_and_tip(payer_balance, sender_balance, payer == sender, prepay, tip)
-            .is_err()
-    }
-
-    /// Returns `true` when the transaction declares a static coinbase tip that
-    /// the sender and gas payer cannot cover together with the prepay.
-    ///
-    /// Transactions without a statically decoded tip are treated as affordable.
-    pub fn unaffordable<T, DB>(&mut self, tx: &T, payer_auth: u64, db: &mut DB) -> bool
-    where
-        T: BasePooledTx,
-        DB: Database,
-    {
-        let Some(signed) = tx.as_base_tx() else {
-            return false;
-        };
-        let Some(tip) = tx.coinbase_tip() else {
-            return false;
-        };
-        let sender = tx.sender();
-        // Admission already resolved the payer (recovering it in open payer
-        // mode), so reuse it rather than recovering the signature again for
-        // every build attempt. Without a classification, an open payer whose
-        // signature does not recover cannot be priced and is skipped.
-        let payer = match tx.limit_class() {
-            Some(class) => class.payer,
-            None => {
-                let Ok(payer) = signed.resolved_payer(sender) else {
-                    return true;
-                };
-                payer
-            }
-        };
-        let prepay = self.prepay(
-            &tx.encoded_2718(),
-            tx.gas_limit(),
-            payer_auth,
-            tx.max_fee_per_gas(),
-            tx.max_priority_fee_per_gas().unwrap_or_default(),
-        );
-        Self::unaffordable_tip(sender, payer, prepay, tip, db)
-    }
-
-    /// Returns `true` when the sender cannot cover the transaction's prepay alone, before any
-    /// coinbase tip, from the balance currently in `db`.
-    ///
-    /// Only meaningful for a self-paid transaction, whose sender is its gas payer. Admission
-    /// does not require the tip, so a sender that covers the prepay but not the tip is held
-    /// by the pool until it funds the tip. A failed account read is treated as affordable.
-    pub fn unaffordable_prepay<T, DB>(&mut self, tx: &T, payer_auth: u64, db: &mut DB) -> bool
-    where
-        T: BasePooledTx,
-        DB: Database,
-    {
-        let prepay = self.prepay(
-            &tx.encoded_2718(),
-            tx.gas_limit(),
-            payer_auth,
-            tx.max_fee_per_gas(),
-            tx.max_priority_fee_per_gas().unwrap_or_default(),
-        );
-        db.basic(tx.sender())
-            .is_ok_and(|info| info.map_or(U256::ZERO, |info| info.balance) < prepay)
-    }
-
-    /// Returns `true` when the sender of a non-Base transaction cannot pass the
+    /// Returns `true` when the sender of a transaction cannot pass the
     /// balance check execution runs before any code: the L1 data and operator
     /// fees, then the gas limit at the fee cap plus the value.
     ///
@@ -174,7 +52,7 @@ impl CoinbaseTipAffordability {
         T: BasePooledTx,
         DB: Database,
     {
-        if tx.as_base_tx().is_some() || self.l1_block_info.l2_block.is_none() {
+        if self.l1_block_info.l2_block.is_none() {
             return false;
         }
         let Ok(account) = db.basic(tx.sender()) else {
@@ -213,11 +91,9 @@ mod tests {
     use alloy_eips::eip2718::Encodable2718;
     use alloy_primitives::{Address, B256, Bytes, Signature, TxKind, U256};
     use base_common_chains::BaseUpgrade;
-    use base_common_consensus::{
-        BaseTxEnvelope, Call, Predeploys, TxBase, TxBaseConstants, TxBaseSigned,
-    };
+    use base_common_consensus::BaseTxEnvelope;
     use base_common_evm::{BaseSpecId, L1BlockInfo};
-    use base_execution_txpool::{BasePooledTransaction, BasePooledTx, LimitClass};
+    use base_execution_txpool::BasePooledTransaction;
     use revm::{
         Database,
         database::InMemoryDB,
@@ -226,17 +102,10 @@ mod tests {
         state::{AccountInfo, Bytecode},
     };
 
-    use super::CoinbaseTipAffordability;
+    use super::SenderAffordability;
 
     const SENDER: Address = Address::repeat_byte(0x11);
-    const PAYER: Address = Address::repeat_byte(0x22);
-    const TIP: U256 = U256::from_limbs([1_000, 0, 0, 0]);
-    const GAS_LIMIT: u64 = 21_000;
-    /// [`GAS_LIMIT`] gas at `2` wei.
-    const GAS_CHARGE: U256 = U256::from_limbs([42_000, 0, 0, 0]);
-    /// Equal to the test transactions' fee caps, so the effective gas price is
-    /// the fee cap.
-    const BASE_FEE: u128 = 2;
+    const RECIPIENT: Address = Address::repeat_byte(0x22);
 
     #[derive(Debug, thiserror::Error)]
     #[error("test database read failed")]
@@ -267,128 +136,11 @@ mod tests {
         }
     }
 
-    fn without_l1_fees() -> CoinbaseTipAffordability {
-        CoinbaseTipAffordability::new(
+    fn without_l1_fees() -> SenderAffordability {
+        SenderAffordability::new(
             L1BlockInfo { l2_block: Some(U256::ONE), ..Default::default() },
             BaseSpecId::new(BaseUpgrade::Isthmus),
-            BASE_FEE,
         )
-    }
-
-    fn fund(db: &mut InMemoryDB, address: Address, balance: u64) {
-        db.insert_account_info(
-            address,
-            AccountInfo { balance: U256::from(balance), ..Default::default() },
-        );
-    }
-
-    #[test]
-    fn missing_account_cannot_cover_gas_plus_tip() {
-        let mut db = InMemoryDB::default();
-        assert!(CoinbaseTipAffordability::unaffordable_tip(
-            SENDER, SENDER, GAS_CHARGE, TIP, &mut db
-        ));
-    }
-
-    #[test]
-    fn funded_self_pay_covers_gas_plus_tip() {
-        let mut db = InMemoryDB::default();
-        // gas = 21_000 * 2 = 42_000; tip = 1_000.
-        fund(&mut db, SENDER, 43_000);
-        assert!(!CoinbaseTipAffordability::unaffordable_tip(
-            SENDER, SENDER, GAS_CHARGE, TIP, &mut db
-        ));
-    }
-
-    #[test]
-    fn self_pay_short_one_wei_is_unaffordable() {
-        let mut db = InMemoryDB::default();
-        fund(&mut db, SENDER, 42_999);
-        assert!(CoinbaseTipAffordability::unaffordable_tip(
-            SENDER, SENDER, GAS_CHARGE, TIP, &mut db
-        ));
-    }
-
-    #[test]
-    fn sponsored_tip_needs_sender_balance() {
-        let mut db = InMemoryDB::default();
-        fund(&mut db, PAYER, 42_000);
-        fund(&mut db, SENDER, 999);
-        assert!(CoinbaseTipAffordability::unaffordable_tip(
-            SENDER, PAYER, GAS_CHARGE, TIP, &mut db
-        ));
-    }
-
-    #[test]
-    fn sponsored_gas_and_tip_are_affordable_when_split() {
-        let mut db = InMemoryDB::default();
-        fund(&mut db, PAYER, 42_000);
-        fund(&mut db, SENDER, 1_000);
-        assert!(!CoinbaseTipAffordability::unaffordable_tip(
-            SENDER, PAYER, GAS_CHARGE, TIP, &mut db
-        ));
-    }
-
-    /// An open-payer transaction tipping the fee vault, whose `payer_auth` is
-    /// 65 zero bytes (`v = 0`), which never recovers.
-    fn unrecoverable_open_payer_tip() -> BasePooledTransaction {
-        let tx = TxBase {
-            gas_limit: 21_000,
-            max_fee_per_gas: 2,
-            payer: Some(TxBaseConstants::OPEN_PAYER),
-            calls: vec![vec![Call {
-                to: Predeploys::SEQUENCER_FEE_VAULT,
-                value: TIP,
-                data: Bytes::new(),
-            }]],
-            ..Default::default()
-        };
-        let envelope = BaseTxEnvelope::Base(TxBaseSigned::new(
-            tx,
-            Bytes::from(vec![0u8; 65]),
-            Bytes::from(vec![0u8; 65]),
-        ));
-        let encoded_len = envelope.encode_2718_len();
-        BasePooledTransaction::new(Recovered::new_unchecked(envelope, SENDER), encoded_len)
-    }
-
-    /// Block building prices an open payer from the payer admission resolved,
-    /// without recovering `payer_auth` again. Without a classification the
-    /// payer must be recovered, and an unrecoverable one is skipped.
-    #[test]
-    fn open_payer_uses_the_admission_resolved_payer() {
-        let mut db = InMemoryDB::default();
-        fund(&mut db, PAYER, 42_000);
-        fund(&mut db, SENDER, 1_000);
-        let tx = unrecoverable_open_payer_tip();
-        assert!(
-            without_l1_fees().unaffordable(&tx, 0, &mut db),
-            "an unclassified open payer that does not recover is unaffordable"
-        );
-
-        tx.set_limit_class(LimitClass {
-            sender: SENDER,
-            payer: PAYER,
-            classification_generation: 0,
-            payer_allowlisted: false,
-            payer_balance: U256::from(42_000u64),
-            max_cost: U256::from(42_000u64),
-        });
-        assert!(
-            !without_l1_fees().unaffordable(&tx, 0, &mut db),
-            "the classified payer covers gas and the sender covers the tip"
-        );
-    }
-
-    #[test]
-    fn database_read_errors_fail_open() {
-        assert!(!CoinbaseTipAffordability::unaffordable_tip(
-            SENDER,
-            SENDER,
-            GAS_CHARGE,
-            TIP,
-            &mut FailingDatabase
-        ));
     }
 
     /// Non-zero L1 data and operator fee parameters.
@@ -403,99 +155,6 @@ mod tests {
             l2_block: Some(U256::ONE),
             ..Default::default()
         }
-    }
-
-    /// A self-paid transaction tipping the fee vault.
-    fn self_paid_tip(
-        max_fee_per_gas: u128,
-        max_priority_fee_per_gas: u128,
-    ) -> BasePooledTransaction {
-        let tx = TxBase {
-            gas_limit: GAS_LIMIT,
-            max_fee_per_gas,
-            max_priority_fee_per_gas,
-            calls: vec![vec![Call {
-                to: Predeploys::SEQUENCER_FEE_VAULT,
-                value: TIP,
-                data: Bytes::new(),
-            }]],
-            ..Default::default()
-        };
-        let envelope =
-            BaseTxEnvelope::Base(TxBaseSigned::new(tx, Bytes::from(vec![0u8; 65]), Bytes::new()));
-        let encoded_len = envelope.encode_2718_len();
-        BasePooledTransaction::new(Recovered::new_unchecked(envelope, SENDER), encoded_len)
-    }
-
-    /// Execution debits a self-paying sender the L1 data and operator fees
-    /// before the tip phase, so a balance of exactly gas plus the tip cannot
-    /// pay the tip, and the builder must skip the transaction.
-    #[test]
-    fn self_pay_must_cover_l1_and_operator_fees_before_the_tip() {
-        let spec = BaseSpecId::new(BaseUpgrade::Isthmus);
-        let tx = self_paid_tip(BASE_FEE, BASE_FEE);
-        let encoded = tx.encoded_2718();
-        let mut l1_block_info = l1_block_info_with_fees();
-        let l1_fee = l1_block_info.calculate_tx_l1_cost(encoded, spec);
-        let operator_fee = l1_block_info.operator_fee_charge(encoded, U256::from(GAS_LIMIT), spec);
-        assert!(!l1_fee.is_zero() && !operator_fee.is_zero(), "fixture must charge both fees");
-        let mut affordability =
-            CoinbaseTipAffordability::new(l1_block_info_with_fees(), spec, BASE_FEE);
-
-        let mut db = InMemoryDB::default();
-        let gas_plus_tip = GAS_CHARGE + TIP;
-        db.insert_account_info(SENDER, AccountInfo { balance: gas_plus_tip, ..Default::default() });
-        assert!(
-            affordability.unaffordable(&tx, 0, &mut db),
-            "gas plus the tip leaves nothing for the L1 and operator fees"
-        );
-
-        let full = gas_plus_tip + l1_fee + operator_fee;
-        db.insert_account_info(SENDER, AccountInfo { balance: full, ..Default::default() });
-        assert!(!affordability.unaffordable(&tx, 0, &mut db));
-        db.insert_account_info(
-            SENDER,
-            AccountInfo { balance: full - U256::from(1u64), ..Default::default() },
-        );
-        assert!(affordability.unaffordable(&tx, 0, &mut db));
-    }
-
-    /// Execution prepays gas at the block's effective gas price, so a sender
-    /// funded for that and the tip is affordable even below its fee cap.
-    #[test]
-    fn gas_is_priced_at_the_effective_gas_price() {
-        // min(max_fee = 10, base_fee + priority = 2 + 1) = 3 wei per gas.
-        let tx = self_paid_tip(10, 1);
-        let mut db = InMemoryDB::default();
-        let balance = U256::from(GAS_LIMIT * 3) + TIP;
-        db.insert_account_info(SENDER, AccountInfo { balance, ..Default::default() });
-        assert!(!without_l1_fees().unaffordable(&tx, 0, &mut db));
-        db.insert_account_info(
-            SENDER,
-            AccountInfo { balance: balance - U256::from(1u64), ..Default::default() },
-        );
-        assert!(without_l1_fees().unaffordable(&tx, 0, &mut db));
-    }
-
-    /// A self-paying sender that covers the prepay but not the tip is short only on the tip,
-    /// which admission does not require.
-    #[test]
-    fn tip_only_shortfall_still_covers_the_prepay() {
-        // min(max_fee = 10, base_fee + priority = 2 + 1) = 3 wei per gas.
-        let tx = self_paid_tip(10, 1);
-        let prepay = U256::from(GAS_LIMIT * 3);
-        let mut db = InMemoryDB::default();
-        db.insert_account_info(SENDER, AccountInfo { balance: prepay, ..Default::default() });
-        let mut affordability = without_l1_fees();
-        assert!(affordability.unaffordable(&tx, 0, &mut db));
-        assert!(!affordability.unaffordable_prepay(&tx, 0, &mut db));
-
-        db.insert_account_info(
-            SENDER,
-            AccountInfo { balance: prepay - U256::from(1u64), ..Default::default() },
-        );
-        assert!(affordability.unaffordable_prepay(&tx, 0, &mut db));
-        assert!(!affordability.unaffordable_prepay(&tx, 0, &mut FailingDatabase));
     }
 
     /// An EIP-1559 transfer from [`SENDER`] with `calldata_len` non-zero bytes
@@ -516,7 +175,7 @@ mod tests {
                 gas_limit: 5_000_000,
                 max_fee_per_gas,
                 max_priority_fee_per_gas: 5_000_000,
-                to: TxKind::Call(PAYER),
+                to: TxKind::Call(RECIPIENT),
                 value: U256::from(7u64),
                 input: Bytes::from(vec![0xab; calldata_len]),
                 ..Default::default()
@@ -549,8 +208,7 @@ mod tests {
             l1_block_info_with_fees().tx_cost(tx.encoded_2718(), U256::from(5_000_000u64), spec);
         assert!(!l1_fees.is_zero(), "fixture must charge L1 fees");
         let required = U256::from(STANDARD_MAX_SPEND) + l1_fees;
-        let mut affordability =
-            CoinbaseTipAffordability::new(l1_block_info_with_fees(), spec, BASE_FEE);
+        let mut affordability = SenderAffordability::new(l1_block_info_with_fees(), spec);
         let delegation = Some(Bytecode::new_eip7702(Address::repeat_byte(0x33)));
         let mut db = InMemoryDB::default();
 
@@ -578,11 +236,10 @@ mod tests {
     /// same read, so the check must not flag the sender on zero-priced fees.
     #[test]
     fn standard_check_leaves_unloaded_l1_block_info_to_execution() {
-        let mut affordability = CoinbaseTipAffordability::load(
+        let mut affordability = SenderAffordability::load(
             &mut FailingDatabase,
             1,
             BaseSpecId::new(BaseUpgrade::Isthmus),
-            BASE_FEE,
         );
         let mut db = InMemoryDB::default();
         assert!(!affordability.insolvent_sender(&standard_transfer(0, 0), &mut db));
@@ -590,19 +247,6 @@ mod tests {
             without_l1_fees().insolvent_sender(&standard_transfer(0, 0), &mut db),
             "the same unfunded sender is flagged once L1 block info is loaded"
         );
-    }
-
-    /// Base transactions are checked by `unaffordable`, which accounts for a
-    /// payer, so the sender-only check must not flag one.
-    #[test]
-    fn standard_check_skips_base_transactions() {
-        let mut db = InMemoryDB::default();
-        let mut affordability = without_l1_fees();
-        assert!(
-            affordability.insolvent_sender(&standard_transfer(0, 0), &mut db),
-            "an unfunded sender fails the check at its next nonce"
-        );
-        assert!(!affordability.insolvent_sender(&self_paid_tip(BASE_FEE, BASE_FEE), &mut db));
     }
 
     /// Execution reports a gas cost that overflows `u128` as an overflow, not
@@ -630,8 +274,7 @@ mod tests {
         let l1_fee = l1_block_info_with_fees().calculate_tx_l1_cost(tx.encoded_2718(), spec);
         assert!(!l1_fee.is_zero(), "fixture must charge an L1 fee");
         let required = U256::from(STANDARD_MAX_SPEND) + l1_fee;
-        let mut affordability =
-            CoinbaseTipAffordability::new(l1_block_info_with_fees(), spec, BASE_FEE);
+        let mut affordability = SenderAffordability::new(l1_block_info_with_fees(), spec);
         let mut db = InMemoryDB::default();
 
         set_sender(&mut db, required, 0, None);

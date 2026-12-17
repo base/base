@@ -1,14 +1,11 @@
 //! System tests for gas-limit fee billing, the Everest rule that charges a transaction for its
-//! reserved gas (`gas_limit`, or `gas_limit + payer_auth` for Base transactions) instead of the gas
-//! it consumed.
+//! gas limit instead of the gas it consumed.
 //!
 //! The same over-provisioned transfer is sent before and after the Everest activation on a real
 //! builder + validator stack. Before Everest the receipt and the sender's balance reflect the
 //! 21k gas a transfer uses; after it they reflect the 100k gas limit, every fee recipient is paid
 //! on the limit, `eth_estimateGas` still reports the metered requirement, and the validator agrees
-//! with the builder on every block. A sponsored Base transaction is then billed to its payer
-//! for the reserved `gas_limit + payer_auth` budget, and one sent at `gas_limit = eth_estimateGas`
-//! settles at the estimate plus payer authentication, which the estimate leaves out.
+//! with the builder on every block.
 
 mod common;
 
@@ -23,14 +20,12 @@ use alloy_rpc_types_eth::TransactionRequest;
 use alloy_signer::SignerSync;
 use alloy_signer_local::PrivateKeySigner;
 use alloy_sol_types::{SolCall, sol};
-use base_common_base_tx::IntrinsicGas;
-use base_common_consensus::{Call, Predeploys, TxBase, TxBaseConstants, TxBaseSigned};
+use base_common_consensus::Predeploys;
 use base_common_genesis::{BaseUpgrade, RollupConfig};
 use base_common_network::Base;
 use base_common_rpc_types::{BaseTransactionReceipt, BaseTransactionRequest};
 use base_system_tests::{
-    ANVIL_ACCOUNT_1, ANVIL_ACCOUNT_2, DEPLOYER, SystemTestProviderExt, SystemTestStack,
-    SystemTestStackBuilder,
+    ANVIL_ACCOUNT_1, DEPLOYER, SystemTestProviderExt, SystemTestStack, SystemTestStackBuilder,
 };
 use eyre::{OptionExt, Result, WrapErr, ensure};
 use tokio::time::{sleep, timeout};
@@ -40,25 +35,19 @@ use crate::common::{
     wait_for_block,
 };
 
-/// Cobalt activates where the other Everest system tests schedule it (`common/everest.rs`).
 const COBALT_ACTIVATION_BLOCK: u64 = 5;
 /// Everest, and with it gas-limit billing, activates late enough that the operator fee seeded on
 /// L1 normally reaches the L2 (about 15 blocks) before activation. The pre-Everest transfer does
 /// not wait for it: every settlement reads the operator fee live at its own block.
-/// The other Everest system tests activate it at block 7 (see `common/everest.rs`).
 const EVEREST_ACTIVATION_BLOCK: u64 = 40;
 /// A plain transfer needs 21k gas; the limit is deliberately ~5x that.
 const TRANSFER_GAS_USED: u64 = 21_000;
 const TX_GAS_LIMIT: u64 = 100_000;
-/// Declared limit of the sponsored Base transaction, far above what its single empty call
-/// needs so the limit, not the metered gas, is what settlement bills.
-const BASE_TX_GAS_LIMIT: u64 = 200_000;
 const TX_VALUE: U256 = U256::from_limbs([1, 0, 0, 0]);
 const RECIPIENT: Address = Address::repeat_byte(0xfe);
 const MAX_FEE_PER_GAS: u128 = 2_000_000_000;
 const MAX_PRIORITY_FEE_PER_GAS: u128 = 1_000_000;
 const RECEIPT_TIMEOUT: Duration = Duration::from_secs(60);
-const FUNDING_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long the L2 may take to reflect an L1 `SystemConfig` update in its `L1Block` predeploy.
 const SYSTEM_CONFIG_PROPAGATION_TIMEOUT: Duration = Duration::from_secs(60);
 /// Operator fee parameters seeded through the L1 `SystemConfig`. The devnet genesis leaves both
@@ -253,7 +242,7 @@ struct Settlement {
     l1_fee: u128,
     /// The operator fee parameters live at the inclusion block.
     operator_fee: OperatorFee,
-    /// Wei the fee payer transferred as value on top of the fees (zero when it only sponsors).
+    /// Wei the fee payer transferred as value on top of the fees.
     value_paid: U256,
     /// How much the fee payer's balance dropped, including `value_paid`.
     payer_paid: U256,
@@ -394,111 +383,6 @@ async fn everest_bills_transactions_for_their_gas_limit() -> Result<()> {
     Ok(())
 }
 
-/// From Everest a sponsored Base transaction bills its payer for the reserved budget,
-/// `gas_limit + payer_auth`, the sender pays nothing, and the validator agrees with the builder.
-#[tokio::test]
-async fn everest_bills_sponsored_base_tx_for_its_reserved_budget() -> Result<()> {
-    let system = EverestSystem::start().await?;
-    let builder = &system.builder;
-    let sender = PrivateKeySigner::from_bytes(&ANVIL_ACCOUNT_1.private_key)?;
-    let payer = PrivateKeySigner::from_bytes(&ANVIL_ACCOUNT_2.private_key)?;
-    builder.wait_for_balance(payer.address(), FUNDING_TIMEOUT).await?;
-    system.wait_for_operator_fee().await?;
-    system.wait_for_everest().await?;
-
-    let nonce_sequence = builder.get_transaction_count(sender.address()).await?;
-    let signed = sponsored_base_tx(&sender, &payer, nonce_sequence, BASE_TX_GAS_LIMIT)?;
-    let reserved_gas = BASE_TX_GAS_LIMIT + IntrinsicGas::payer_auth_cost_of(&signed);
-    assert!(reserved_gas > BASE_TX_GAS_LIMIT, "payer authentication must reserve gas");
-    let raw: Bytes = signed.encoded_2718().into();
-
-    let sender_before = builder.get_balance(sender.address()).await?;
-    let (settlement, receipt) = settle(builder, &raw, payer.address(), U256::ZERO)
-        .await
-        .wrap_err("sponsored Base transaction")?;
-    ensure!(
-        settlement.block_timestamp >= system.everest_timestamp,
-        "sponsored transaction landed at block {} before the Everest activation",
-        settlement.block_number
-    );
-    assert!(receipt.status(), "sponsored Base transaction must succeed");
-    assert_eq!(receipt.payer, Some(payer.address()), "receipt must name the sponsor as payer");
-    settlement.assert_consistent(reserved_gas);
-    assert_eq!(
-        settlement.operator_fee,
-        OperatorFee::SEEDED,
-        "the operator fee term must not be vacuous"
-    );
-    assert_block_gas_matches_receipts(builder, settlement.block_number, reserved_gas).await?;
-    let sender_after = builder
-        .get_balance(sender.address())
-        .block_id(BlockId::number(settlement.block_number))
-        .await?;
-    assert_eq!(sender_before, sender_after, "the sponsored sender must not pay anything");
-
-    system.assert_validator_agrees([settlement.block_number]).await?;
-    let client_receipt = system
-        .client
-        .get_transaction_receipt(settlement.tx_hash)
-        .await?
-        .ok_or_eyre("validator has no receipt for the sponsored transaction")?;
-    assert_eq!(client_receipt.gas_used(), reserved_gas);
-
-    // `eth_estimateGas` for a sponsored request returns the sender's budget only. The same call
-    // estimated as self-pay has the same sender budget: naming a payer adds only its 20 address
-    // bytes to the sender payload, far less than payer authentication, so an estimate that folded
-    // payer authentication in would exceed the self-pay estimate by at least `payer_auth`. Sent at
-    // `gas_limit = estimate`, the sponsored transaction succeeds and settles at `estimate +
-    // payer_auth`. The Base transaction RPC module is installed on the validator node, not the
-    // builder, so the estimates come from the client.
-    let estimate_request = |payer: Option<Address>| -> Result<BaseTransactionRequest> {
-        let mut request = serde_json::json!({
-            "from": sender.address(),
-            "calls": [[Call { to: RECIPIENT, value: U256::ZERO, data: Bytes::new() }]],
-            "maxFeePerGas": U256::from(MAX_FEE_PER_GAS),
-            "maxPriorityFeePerGas": U256::from(MAX_PRIORITY_FEE_PER_GAS),
-        });
-        if let Some(payer) = payer {
-            request["payer"] = serde_json::json!(payer);
-        }
-        Ok(serde_json::from_value(request)?)
-    };
-    let estimate = system
-        .client
-        .estimate_gas(estimate_request(Some(payer.address()))?)
-        .await
-        .wrap_err("sponsored eth_estimateGas")?;
-    let self_pay_estimate = system
-        .client
-        .estimate_gas(estimate_request(None)?)
-        .await
-        .wrap_err("self-pay eth_estimateGas")?;
-    ensure!(
-        estimate < BASE_TX_GAS_LIMIT,
-        "estimate {estimate} must be below the over-provisioned limit"
-    );
-    let signed = sponsored_base_tx(&sender, &payer, nonce_sequence + 1, estimate)?;
-    let payer_auth = IntrinsicGas::payer_auth_cost_of(&signed);
-    assert!(
-        estimate < self_pay_estimate + payer_auth,
-        "the sponsored estimate ({estimate}) must exclude payer authentication \
-         (self-pay estimate {self_pay_estimate}, payer authentication {payer_auth})"
-    );
-    let raw: Bytes = signed.encoded_2718().into();
-    let (settlement, receipt) = settle(builder, &raw, payer.address(), U256::ZERO)
-        .await
-        .wrap_err("sponsored Base transaction at the estimate")?;
-    assert!(receipt.status(), "a sponsored transaction sent at the estimate must succeed");
-    assert_eq!(
-        receipt.gas_used(),
-        estimate + payer_auth,
-        "settlement must add payer authentication to the estimate exactly once"
-    );
-    settlement.assert_consistent(estimate + payer_auth);
-
-    Ok(())
-}
-
 /// The block header's `gas_used` is the receipts' last `cumulative_gas_used`, and that cumulative
 /// sum is made of per-receipt `gas_used` values, so a receipt billed on reserved gas shows up in
 /// the header: a block's gas fullness is known from reserved gas alone.
@@ -553,39 +437,6 @@ async fn send_transfer(
     let (settlement, receipt) = settle(provider, &raw, signer.address(), TX_VALUE).await?;
     assert!(receipt.status(), "transfer must succeed");
     Ok(settlement)
-}
-
-/// A sponsored Base transaction: `sender` dispatches one empty call and `payer` covers the
-/// fees, authenticating over the payer digest with the secp256k1 (`K1`) authenticator. The
-/// transaction declares `gas_limit`.
-fn sponsored_base_tx(
-    sender: &PrivateKeySigner,
-    payer: &PrivateKeySigner,
-    nonce_sequence: u64,
-    gas_limit: u64,
-) -> Result<TxBaseSigned> {
-    let tx = TxBase {
-        chain_id: L2_CHAIN_ID,
-        sender: None,
-        nonce_key: U256::ZERO,
-        nonce_sequence,
-        valid_after: 0,
-        valid_before: 0,
-        max_priority_fee_per_gas: MAX_PRIORITY_FEE_PER_GAS,
-        max_fee_per_gas: MAX_FEE_PER_GAS,
-        gas_limit,
-        account_changes: Vec::new(),
-        calls: vec![vec![Call { to: RECIPIENT, value: U256::ZERO, data: Bytes::new() }]],
-        metadata: Bytes::new(),
-        payer: Some(payer.address()),
-    };
-    let sender_auth: Bytes = sender.sign_hash_sync(&tx.sender_signature_hash())?.as_bytes().into();
-    // Explicit payer auth is `authenticator(20) || data`; for K1 the data is the payer's 65-byte
-    // signature over the payer digest, which binds to the resolved sender.
-    let payer_signature = payer.sign_hash_sync(&tx.payer_signature_hash(sender.address()))?;
-    let mut payer_auth = TxBaseConstants::K1_AUTHENTICATOR.to_vec();
-    payer_auth.extend_from_slice(&payer_signature.as_bytes());
-    Ok(TxBaseSigned::new(tx, sender_auth, payer_auth.into()))
 }
 
 /// Submits `raw`, waits for its receipt, and reads how `payer` and the fee recipients settled it.

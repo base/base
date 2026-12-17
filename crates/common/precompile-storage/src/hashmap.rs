@@ -24,7 +24,6 @@ pub struct HashMapStorageProvider {
     timestamp: U256,
     beneficiary: Address,
     block_number: u64,
-    origin: Address,
     caller: Address,
     call_value: U256,
     is_static: bool,
@@ -76,7 +75,6 @@ impl HashMapStorageProvider {
             ),
             beneficiary: Address::ZERO,
             block_number: 0,
-            origin: Address::ZERO,
             caller: Address::ZERO,
             call_value: U256::ZERO,
             is_static: false,
@@ -115,10 +113,6 @@ impl PrecompileStorageProvider for HashMapStorageProvider {
 
     fn block_number(&self) -> u64 {
         self.block_number
-    }
-
-    fn origin(&self) -> Address {
-        self.origin
     }
 
     fn set_code(&mut self, address: Address, code: Bytecode) -> Result<(), BasePrecompileError> {
@@ -214,15 +208,6 @@ impl PrecompileStorageProvider for HashMapStorageProvider {
     }
 
     fn tload(&mut self, address: Address, key: U256) -> Result<U256, BasePrecompileError> {
-        Ok(self.transient.get(&(address, key)).copied().unwrap_or(U256::ZERO))
-    }
-
-    fn tload_unmetered(
-        &mut self,
-        address: Address,
-        key: U256,
-    ) -> Result<U256, BasePrecompileError> {
-        // Test backend: `tload` never deducts gas, so the raw read is unmetered.
         Ok(self.transient.get(&(address, key)).copied().unwrap_or(U256::ZERO))
     }
 
@@ -360,11 +345,6 @@ impl HashMapStorageProvider {
     /// Sets the native call value in wei (test-utils only).
     pub const fn set_call_value(&mut self, value: U256) {
         self.call_value = value;
-    }
-
-    /// Overrides the transaction origin (`tx.origin`) (test-utils only).
-    pub const fn set_origin(&mut self, origin: Address) {
-        self.origin = origin;
     }
 
     /// Sets whether the current call is static (test-utils only).

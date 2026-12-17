@@ -1,5 +1,4 @@
 use alloc::vec::Vec;
-use core::{fmt, marker::PhantomData};
 
 use alloy_consensus::{
     Sealed, SignableTransaction, Signed, TxEip1559, TxEip4844, TypedTransaction,
@@ -14,223 +13,22 @@ use alloy_network::TransactionBuilder;
 use alloy_network_primitives::TransactionBuilder7702;
 use alloy_primitives::{Address, B256, Bytes, ChainId, Signature, TxKind, U256};
 use alloy_rpc_types_eth::{AccessList, TransactionInput, TransactionRequest};
-use base_common_consensus::{
-    AccountChange, BASE_TX_TYPE_ID, BaseTxEnvelope, BaseTypedTransaction, Call, TxBaseConstants,
-    TxBasePayerSerde, TxDeposit,
-};
-use serde::{
-    Deserialize, Deserializer, Serialize,
-    de::{self, IgnoredAny, SeqAccess, Visitor},
-};
+use base_common_consensus::{BaseTxEnvelope, BaseTypedTransaction, TxDeposit};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::Transaction;
 
-/// Base transaction account-abstraction fields layered onto a standard
-/// [`TransactionRequest`] for the `eth_call` / `eth_estimateGas` AA path.
-///
-/// All fields are optional and absent for a plain (non-Base) request; their
-/// presence (via [`TxBaseRequestFields::is_some`]) marks a request as a
-/// Base transaction simulation. Authentication is never verified: the caller may pass
-/// the authentication blob it intends to sign (`K1_AUTHENTICATOR(20) || sig`
-/// for a named account, or a bare secp256k1 signature for the default EOA),
-/// and the estimate charges the fixed k1 authentication cost.
-///
-/// The sender account is [`sender`](Self::sender) or the standard `from`, which
-/// must agree when both are present; the `sender_auth` blob's form then selects
-/// the EOA vs named-account path (see
-/// [`crate::BaseTransactionRequest::to_base_tx_simulation_tx`]).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TxBaseRequestFields {
-    /// The 2D nonce channel key. Absent or zero is the protocol-nonce channel.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub nonce_key: Option<U256>,
-    /// Account changes applied before the calls: at most one delegation entry,
-    /// which simulation installs as inclusion would.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "TxBaseRequestFields::deserialize_account_changes"
-    )]
-    pub account_changes: Option<Vec<AccountChange>>,
-    /// The phased call batches dispatched by the sender account.
-    ///
-    /// Alternatively, a single call can be given as the standard top-level
-    /// `to` / `value` / `data`. Setting both `calls` and any of those is
-    /// rejected as ambiguous.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "TxBaseRequestFields::deserialize_calls"
-    )]
-    pub calls: Option<Vec<Vec<Call>>>,
-    /// Optional lower bound of the validity window, in Unix seconds or
-    /// milliseconds (the unit is detected from the magnitude; `0` or absent
-    /// means no lower bound). Checked as `block.timestamp * 1000 >=` the
-    /// bound in milliseconds.
-    #[serde(default, skip_serializing_if = "Option::is_none", with = "alloy_serde::quantity::opt")]
-    pub valid_after: Option<u64>,
-    /// Optional upper bound of the validity window, in Unix seconds or
-    /// milliseconds (the unit is detected from the magnitude; `0` or absent
-    /// means no expiry). Required (non-zero) for nonce-free transactions.
-    #[serde(default, skip_serializing_if = "Option::is_none", with = "alloy_serde::quantity::opt")]
-    pub valid_before: Option<u64>,
-    /// Opaque, non-executed transaction metadata.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub metadata: Option<Bytes>,
-    /// The Base transaction sender account the batch dispatches from — the wire-level
-    /// `sender` identity. Interchangeable with the standard `from`: the estimate
-    /// resolves the account as `sender` or `from`, and rejects a request where
-    /// both are present but disagree, or where neither is set, as
-    /// `INVALID_PARAMS`. A declared `sender` also selects the named-account
-    /// default when `sender_auth` is absent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sender: Option<Address>,
-    /// Raw sender authentication blob, never verified. Its form selects the
-    /// authentication path, mirroring the on-wire transaction:
-    ///
-    /// - A bare 65-byte secp256k1 signature prices the default-EOA path: the
-    ///   account authenticates with a k1 key, exactly as for a 1559 transaction.
-    /// - `K1_AUTHENTICATOR(20) || sig` prices the named-account path.
-    ///
-    /// An absent blob defaults by intent: a declared `sender` synthesizes a
-    /// k1-prefixed authorization; a `from`-only request synthesizes a bare
-    /// secp256k1 signature. You need not sign first.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sender_auth: Option<Bytes>,
-    /// Sponsoring payer account, or `"0x00"` for open payer mode. When set, the
-    /// estimate includes payer authentication gas (metered on top of the gas
-    /// limit, as in execution).
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        serialize_with = "TxBasePayerSerde::serialize",
-        deserialize_with = "TxBasePayerSerde::deserialize"
-    )]
-    pub payer: Option<Address>,
-    /// Raw payer authentication blob, used when a `payer` is declared.
-    ///
-    /// For a named payer this is `K1_AUTHENTICATOR(20) || sig`, and absent
-    /// defaults to a representative secp256k1 payer authorization. A supplied
-    /// blob that does not start with the k1 authenticator is rejected as
-    /// `INVALID_PARAMS`.
-    ///
-    /// In open payer mode this is the payer's raw 65-byte signature, from which
-    /// the payer is recovered. It is optional: before any payer has signed, an
-    /// absent (or unrecoverable) signature is priced as 65 bytes and the payer
-    /// is simulated as a fresh random address for each request, never as the
-    /// sender. Supply the payer's signature to price calls that depend on the
-    /// payer's own state.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub payer_auth: Option<Bytes>,
-}
-
-impl TxBaseRequestFields {
-    /// Whether any field that defines a Base transaction request is present.
-    pub const fn is_some(&self) -> bool {
-        self.nonce_key.is_some()
-            || self.account_changes.is_some()
-            || self.calls.is_some()
-            || self.valid_after.is_some()
-            || self.valid_before.is_some()
-            || self.metadata.is_some()
-            || self.sender.is_some()
-            || self.sender_auth.is_some()
-            || self.payer.is_some()
-            || self.payer_auth.is_some()
-    }
-
-    /// Deserializes `accountChanges`, rejecting more than
-    /// [`TxBaseConstants::MAX_ACCOUNT_CHANGES_PER_TX`] entries while decoding.
-    pub fn deserialize_account_changes<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Option<Vec<AccountChange>>, D::Error> {
-        Self::deserialize_bounded(
-            deserializer,
-            TxBaseConstants::MAX_ACCOUNT_CHANGES_PER_TX,
-            "accountChanges",
-        )
-    }
-
-    /// Deserializes `calls`, rejecting more than
-    /// [`TxBaseConstants::MAX_CALL_PHASES_PER_TX`] phases while decoding.
-    pub fn deserialize_calls<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Option<Vec<Vec<Call>>>, D::Error> {
-        Self::deserialize_bounded(deserializer, TxBaseConstants::MAX_CALL_PHASES_PER_TX, "calls")
-    }
-
-    /// Deserializes an optional list of at most `max` entries. The entry past
-    /// `max` is skipped without being built, so an oversized list fails before
-    /// it allocates more than `max` entries.
-    pub fn deserialize_bounded<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
-        deserializer: D,
-        max: usize,
-        field: &'static str,
-    ) -> Result<Option<Vec<T>>, D::Error> {
-        struct BoundedList<T> {
-            max: usize,
-            field: &'static str,
-            entry: PhantomData<T>,
-        }
-
-        impl<'de, T: Deserialize<'de>> Visitor<'de> for BoundedList<T> {
-            type Value = Option<Vec<T>>;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                write!(formatter, "`{}` with at most {} entries", self.field, self.max)
-            }
-
-            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(None)
-            }
-
-            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(None)
-            }
-
-            fn visit_some<D: Deserializer<'de>>(
-                self,
-                deserializer: D,
-            ) -> Result<Self::Value, D::Error> {
-                deserializer.deserialize_seq(self)
-            }
-
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                let mut entries = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(self.max));
-                while entries.len() < self.max {
-                    match seq.next_element()? {
-                        Some(entry) => entries.push(entry),
-                        None => return Ok(Some(entries)),
-                    }
-                }
-                if seq.next_element::<IgnoredAny>()?.is_some() {
-                    return Err(de::Error::invalid_length(self.max + 1, &self));
-                }
-                Ok(Some(entries))
-            }
-        }
-
-        deserializer.deserialize_option(BoundedList { max, field, entry: PhantomData })
-    }
-}
-
-/// Builder for [`BaseTypedTransaction`], with optional Base transaction simulation
-/// fields ([`TxBaseRequestFields`]) layered onto a standard
-/// [`TransactionRequest`]. A request with no Base transaction fields serializes and behaves
-/// exactly like the underlying [`TransactionRequest`].
+/// Builder for [`BaseTypedTransaction`].
 ///
 /// Deserialization is a single pass over the JSON object rather than
 /// `#[serde(flatten)]`, which would buffer the whole object before decoding
-/// either half. Every key decodes straight into its typed field, so a value of
-/// the wrong type fails at its first token, and keys neither half defines are
+/// the fields. Every key decodes straight into its typed field, so a value of
+/// the wrong type fails at its first token, and unknown keys are
 /// skipped without being buffered.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize)]
+#[serde(transparent)]
 pub struct BaseTransactionRequest {
-    #[serde(flatten)]
     inner: TransactionRequest,
-    #[serde(flatten)]
-    base_tx: TxBaseRequestFields,
 }
 
 impl<'de> Deserialize<'de> for BaseTransactionRequest {
@@ -242,7 +40,7 @@ impl<'de> Deserialize<'de> for BaseTransactionRequest {
             #[serde(deserialize_with = "alloy_eips::eip4844::deserialize_blobs")] Vec<Blob>,
         );
 
-        /// Every key of both halves, so unknown keys are skipped rather than
+        /// Every request key, so unknown keys are skipped rather than
         /// buffered. The [`TransactionRequest`] keys (including those of its
         /// flattened `input` and blob `sidecar`) use its own field types.
         #[derive(Deserialize)]
@@ -276,29 +74,6 @@ impl<'de> Deserialize<'de> for BaseTransactionRequest {
             proofs: Option<Vec<Bytes48>>,
             cell_proofs: Option<Vec<Bytes48>>,
             authorization_list: Option<Vec<SignedAuthorization>>,
-            #[serde(default)]
-            nonce_key: Option<U256>,
-            #[serde(
-                default,
-                deserialize_with = "TxBaseRequestFields::deserialize_account_changes"
-            )]
-            account_changes: Option<Vec<AccountChange>>,
-            #[serde(default, deserialize_with = "TxBaseRequestFields::deserialize_calls")]
-            calls: Option<Vec<Vec<Call>>>,
-            #[serde(default, with = "alloy_serde::quantity::opt")]
-            valid_after: Option<u64>,
-            #[serde(default, with = "alloy_serde::quantity::opt")]
-            valid_before: Option<u64>,
-            #[serde(default)]
-            metadata: Option<Bytes>,
-            #[serde(default)]
-            sender: Option<Address>,
-            #[serde(default)]
-            sender_auth: Option<Bytes>,
-            #[serde(default, deserialize_with = "TxBasePayerSerde::deserialize")]
-            payer: Option<Address>,
-            #[serde(default)]
-            payer_auth: Option<Bytes>,
         }
 
         let wire = Wire::deserialize(deserializer)?;
@@ -338,29 +113,7 @@ impl<'de> Deserialize<'de> for BaseTransactionRequest {
             sidecar,
             authorization_list: wire.authorization_list,
         };
-        let base_tx = TxBaseRequestFields {
-            nonce_key: wire.nonce_key,
-            account_changes: wire.account_changes,
-            calls: wire.calls,
-            valid_after: wire.valid_after,
-            valid_before: wire.valid_before,
-            metadata: wire.metadata,
-            sender: wire.sender,
-            sender_auth: wire.sender_auth,
-            payer: wire.payer,
-            payer_auth: wire.payer_auth,
-        };
-        Ok(Self { inner, base_tx })
-    }
-}
-
-impl BaseTransactionRequest {
-    /// The Base transaction simulation fields layered onto this request, if any are
-    /// present or the request declares `type: 0x79`. Returns `None` for a plain
-    /// (non-Base) transaction request.
-    pub fn as_base_tx(&self) -> Option<&TxBaseRequestFields> {
-        let declared = self.inner.transaction_type == Some(BASE_TX_TYPE_ID);
-        (declared || self.base_tx.is_some()).then_some(&self.base_tx)
+        Ok(Self { inner })
     }
 }
 
@@ -378,7 +131,7 @@ impl AsMut<TransactionRequest> for BaseTransactionRequest {
 
 impl From<TransactionRequest> for BaseTransactionRequest {
     fn from(inner: TransactionRequest) -> Self {
-        Self { inner, base_tx: TxBaseRequestFields::default() }
+        Self { inner }
     }
 }
 
@@ -463,18 +216,10 @@ impl BaseTransactionRequest {
     /// for more info.
     ///
     /// Note that EIP-4844 transactions are not supported on Base chains and will be converted into
-    /// EIP-1559 transactions. A Base transaction request is returned as an error: a typed
-    /// transaction cannot carry its fields.
+    /// EIP-1559 transactions.
     #[allow(clippy::result_large_err)]
     pub fn build_typed_tx(self) -> Result<BaseTypedTransaction, Self> {
-        if self.as_base_tx().is_some() {
-            return Err(self);
-        }
-        let Self { inner, base_tx } = self;
-        let tx = match inner.build_typed_tx() {
-            Ok(tx) => tx,
-            Err(inner) => return Err(Self { inner, base_tx }),
-        };
+        let tx = self.inner.build_typed_tx()?;
         match tx {
             TypedTransaction::Legacy(tx) => Ok(BaseTypedTransaction::Legacy(tx)),
             TypedTransaction::Eip1559(tx) => Ok(BaseTypedTransaction::Eip1559(tx)),
@@ -559,9 +304,6 @@ impl From<BaseTypedTransaction> for BaseTransactionRequest {
             BaseTypedTransaction::Eip2930(tx) => Into::<TransactionRequest>::into(tx).into(),
             BaseTypedTransaction::Eip1559(tx) => Into::<TransactionRequest>::into(tx).into(),
             BaseTypedTransaction::Eip7702(tx) => Into::<TransactionRequest>::into(tx).into(),
-            BaseTypedTransaction::Base(_) => unimplemented!(
-                "BaseTypedTransaction::Base cannot be projected onto BaseTransactionRequest; AA transactions have no single sender/recipient/value"
-            ),
             BaseTypedTransaction::Deposit(tx) => tx.into(),
         }
     }
@@ -574,9 +316,6 @@ impl From<BaseTxEnvelope> for BaseTransactionRequest {
             BaseTxEnvelope::Eip2930(tx) => tx.into(),
             BaseTxEnvelope::Eip1559(tx) => tx.into(),
             BaseTxEnvelope::Eip7702(tx) => tx.into(),
-            BaseTxEnvelope::Base(_) => unimplemented!(
-                "BaseTxEnvelope::Base cannot be projected onto BaseTransactionRequest; AA transactions have no single sender/recipient/value"
-            ),
             BaseTxEnvelope::Deposit(tx) => tx.into(),
         }
     }
@@ -708,7 +447,6 @@ mod tests {
         eip7594::{BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant},
     };
     use alloy_primitives::{B256, address};
-    use base_common_consensus::Delegation;
     use serde_json::json;
 
     use super::*;
@@ -716,8 +454,7 @@ mod tests {
     const SENDER: Address = address!("0x00000000000000000000000000000000000000a1");
 
     /// A request with every [`TransactionRequest`] field set (an exhaustive
-    /// literal, so a field added upstream fails to compile here) and every
-    /// Base transaction field set.
+    /// literal, so a field added upstream fails to compile here).
     fn full_request(sidecar: BlobTransactionSidecarVariant) -> BaseTransactionRequest {
         let inner = TransactionRequest {
             from: Some(SENDER),
@@ -735,30 +472,12 @@ mod tests {
                 address: Address::repeat_byte(0x03),
                 storage_keys: vec![B256::repeat_byte(0x04)],
             }])),
-            transaction_type: Some(BASE_TX_TYPE_ID),
+            transaction_type: Some(alloy_consensus::TxType::Eip4844 as u8),
             blob_versioned_hashes: Some(vec![B256::repeat_byte(0x05)]),
             sidecar: Some(sidecar),
             authorization_list: Some(Vec::new()),
         };
-        let base_tx = TxBaseRequestFields {
-            nonce_key: Some(U256::from(7)),
-            account_changes: Some(vec![AccountChange::Delegation(Delegation {
-                target: Address::repeat_byte(0x06),
-            })]),
-            calls: Some(vec![vec![Call {
-                to: Address::repeat_byte(0x07),
-                value: U256::from(8),
-                data: Bytes::from_static(&[0xcd]),
-            }]]),
-            valid_after: Some(9),
-            valid_before: Some(10),
-            metadata: Some(Bytes::from_static(&[0xef])),
-            sender: Some(SENDER),
-            sender_auth: Some(Bytes::from_static(&[0x01])),
-            payer: Some(Address::repeat_byte(0x08)),
-            payer_auth: Some(Bytes::from_static(&[0x02])),
-        };
-        BaseTransactionRequest { inner, base_tx }
+        BaseTransactionRequest { inner }
     }
 
     #[test]
@@ -780,60 +499,17 @@ mod tests {
         }
     }
 
-    /// A request built in code skips decoding, so the structural check run by
-    /// simulation is what bounds it.
-    #[cfg(feature = "base-tx")]
-    #[test]
-    fn oversized_calls_built_in_code_fail_the_structural_check() {
-        let mut request = BaseTransactionRequest::default();
-        request.base_tx.sender = Some(SENDER);
-        request.base_tx.calls = Some(vec![Vec::new(); TxBaseConstants::MAX_CALL_PHASES_PER_TX + 1]);
-        assert_eq!(
-            request.to_base_tx_simulation_tx(8453, 30_000_000).err(),
-            Some(crate::TxBaseSimulationRequestError::Structural(
-                base_common_consensus::TxBaseStructuralError::TooManyCallPhases
-            ))
-        );
-    }
-
     #[test]
     fn unknown_keys_are_ignored() {
         let request: BaseTransactionRequest = serde_json::from_value(json!({
-            "sender": SENDER,
+            "from": SENDER,
             "unknown": [[], [], {"nested": [1, 2, 3]}],
         }))
         .unwrap();
         assert_eq!(
             request,
-            serde_json::from_value::<BaseTransactionRequest>(json!({ "sender": SENDER })).unwrap()
+            serde_json::from_value::<BaseTransactionRequest>(json!({ "from": SENDER })).unwrap()
         );
-    }
-
-    #[test]
-    fn base_tx_lists_are_bounded_while_decoding() {
-        let decode = |calls: usize, account_changes: usize| {
-            let delegation = json!({ "type": "0x1", "target": Address::repeat_byte(0x06) });
-            serde_json::from_str::<BaseTransactionRequest>(
-                &json!({
-                    "sender": SENDER,
-                    "calls": vec![Vec::<Call>::new(); calls],
-                    "accountChanges": vec![delegation; account_changes],
-                })
-                .to_string(),
-            )
-        };
-        let max_calls = TxBaseConstants::MAX_CALL_PHASES_PER_TX;
-        let max_changes = TxBaseConstants::MAX_ACCOUNT_CHANGES_PER_TX;
-
-        let request = decode(max_calls, max_changes).unwrap();
-        let fields = request.as_base_tx().unwrap();
-        assert_eq!(fields.calls.as_ref().unwrap().len(), max_calls);
-        assert_eq!(fields.account_changes.as_ref().unwrap().len(), max_changes);
-
-        let error = decode(max_calls + 1, max_changes).unwrap_err().to_string();
-        assert!(error.contains("`calls` with at most 1024 entries"), "{error}");
-        let error = decode(max_calls, max_changes + 1).unwrap_err().to_string();
-        assert!(error.contains("`accountChanges` with at most 1 entries"), "{error}");
     }
 
     #[test]
@@ -905,56 +581,5 @@ mod tests {
             .join()
             .unwrap();
         assert!(request.inner.sidecar.is_some());
-    }
-
-    #[test]
-    fn plain_request_has_no_base_tx_fields() {
-        let json = r#"{"from":"0x0000000000000000000000000000000000000001","to":"0x0000000000000000000000000000000000000002","value":"0x1"}"#;
-        let req: BaseTransactionRequest = serde_json::from_str(json).unwrap();
-        assert!(req.as_base_tx().is_none(), "a plain request is not a Base transaction request");
-        assert_eq!(req.as_ref().value, Some(U256::from(1u64)));
-
-        // A plain request must not serialize any Base transaction keys.
-        let out = serde_json::to_string(&req).unwrap();
-        assert!(!out.contains("nonceKey"));
-        assert!(!out.contains("calls"));
-        assert!(!out.contains("accountChanges"));
-    }
-
-    #[test]
-    fn base_tx_fields_parse_alongside_the_base_request() {
-        let json = r#"{
-            "from":"0x0000000000000000000000000000000000000001",
-            "maxFeePerGas":"0x5",
-            "nonceKey":"0x2a",
-            "accountChanges":[],
-            "calls":[[{"to":"0x0000000000000000000000000000000000000003","data":"0x"}]]
-        }"#;
-        let req: BaseTransactionRequest = serde_json::from_str(json).unwrap();
-        let aa = req.as_base_tx().expect("request carries Base transaction fields");
-        assert_eq!(aa.nonce_key, Some(U256::from(0x2au64)));
-        assert_eq!(aa.account_changes.as_deref(), Some(&[][..]));
-        let calls = aa.calls.as_ref().expect("calls present");
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].len(), 1);
-        // The base fields still deserialize into the inner request.
-        assert_eq!(req.as_ref().max_fee_per_gas, Some(5));
-    }
-
-    #[test]
-    fn base_tx_type_alone_marks_request_as_base_tx() {
-        let json = r#"{"from":"0x0000000000000000000000000000000000000001","type":"0x79"}"#;
-        let req: BaseTransactionRequest = serde_json::from_str(json).unwrap();
-        assert!(req.as_base_tx().is_some(), "type 0x79 must route the request onto the AA path");
-    }
-
-    #[test]
-    fn base_tx_request_does_not_build_a_typed_tx() {
-        let json = r#"{"from":"0x0000000000000000000000000000000000000001","nonce":"0x0","gas":"0x5208","maxFeePerGas":"0x1","maxPriorityFeePerGas":"0x1","type":"0x79"}"#;
-        let req: BaseTransactionRequest = serde_json::from_str(json).unwrap();
-        assert!(
-            req.build_typed_tx().is_err(),
-            "a Base transaction request must not become a plain tx"
-        );
     }
 }

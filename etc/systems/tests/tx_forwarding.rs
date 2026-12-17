@@ -15,7 +15,6 @@ use alloy_provider::{Provider, RootProvider};
 use alloy_rpc_client::RpcClient;
 use alloy_signer::SignerSync;
 use alloy_signer_local::PrivateKeySigner;
-use base_common_consensus::{Call, TxBase, TxBaseSigned};
 use base_common_network::Base;
 use base_common_rpc_types::BaseTransactionRequest;
 use base_execution_txpool::{
@@ -67,7 +66,7 @@ fn block_expiry_bound(current_block: u64) -> ValidityPredicate {
 }
 
 /// Starts a separate mempool and builder pair using the native Denim payload builder with validity
-/// transport enabled on both nodes and Everest active for Base transactions.
+/// transport enabled on both nodes and Everest active.
 async fn start_validity_system() -> Result<SystemTestStack> {
     let system = SystemTestStackBuilder::new()
         .with_l1_chain_id(L1_CHAIN_ID)
@@ -116,37 +115,6 @@ fn create_signed_eip1559_tx(
     let raw_tx: Bytes = signed_tx.encoded_2718().into();
 
     Ok((sender, raw_tx, tx_hash))
-}
-
-/// Creates a signed, self-paying Base transaction and returns its raw bytes and hash.
-fn create_signed_base_tx(
-    signer: &PrivateKeySigner,
-    chain_id: u64,
-    nonce_sequence: u64,
-) -> Result<(Bytes, B256)> {
-    let tx = TxBase {
-        chain_id,
-        sender: None,
-        nonce_key: U256::ZERO,
-        nonce_sequence,
-        valid_after: 0,
-        valid_before: 0,
-        max_priority_fee_per_gas: 0,
-        max_fee_per_gas: 1_000_000_000,
-        gas_limit: 200_000,
-        account_changes: Vec::new(),
-        calls: vec![vec![Call {
-            to: Address::repeat_byte(0xde),
-            value: U256::ZERO,
-            data: Bytes::new(),
-        }]],
-        metadata: Bytes::new(),
-        payer: None,
-    };
-    let signature = signer.sign_hash_sync(&tx.sender_signature_hash())?;
-    let signed = TxBaseSigned::new(tx, signature.as_bytes().to_vec().into(), Bytes::new());
-    let tx_hash = *signed.hash();
-    Ok((signed.encoded_2718().into(), tx_hash))
 }
 
 /// User-signed predicates survive real forwarding and reach an enforcing builder's chain.
@@ -523,51 +491,6 @@ async fn test_validity_transaction_submitted_directly_to_builder_is_included() -
         recipient_balance_before + U256::from(1_000_000_000u64),
         "direct builder ingress must not alter the signed transaction's state transition"
     );
-
-    system.shutdown().await?;
-
-    Ok(())
-}
-
-/// Verifies an Everest Base transaction can carry validity predicates through forwarding and be
-/// included by the native Denim payload builder.
-#[tokio::test]
-async fn test_base_tx_validity_transaction_is_included_by_native_builder() -> Result<()> {
-    let system = start_validity_system().await?;
-    let builder_provider = system.l2_builder_provider()?;
-    let client_provider = system.l2_client_provider()?;
-    let signer = PrivateKeySigner::from_bytes(&ANVIL_ACCOUNT_1.private_key)?;
-    let sender = signer.address();
-    client_provider.wait_for_balance(sender, Duration::from_secs(15)).await?;
-
-    let nonce_sequence = client_provider.get_transaction_count(sender).await?;
-    let (raw_tx, expected_tx_hash) = create_signed_base_tx(&signer, L2_CHAIN_ID, nonce_sequence)?;
-    let current_block = client_provider.get_block_number().await?;
-    let rpc_client = RpcClient::builder().http(system.l2_client_rpc_url()?);
-    let tx_hash: B256 = rpc_client
-        .request(
-            "base_sendRawTransactionValidity",
-            (
-                raw_tx,
-                SendRawTransactionValidityOptions {
-                    validity: vec![
-                        ValidityPredicate::Balance {
-                            address: sender,
-                            op: ValidityOperator::GreaterThan,
-                            value: U256::ZERO,
-                        },
-                        block_expiry_bound(current_block),
-                    ],
-                    validity_signature: None,
-                },
-            ),
-        )
-        .await?;
-
-    assert_eq!(tx_hash, expected_tx_hash);
-    let receipt = builder_provider.wait_for_receipt(tx_hash, TX_RECEIPT_TIMEOUT).await?;
-    assert_eq!(receipt.inner.transaction_hash, tx_hash);
-    assert!(receipt.inner.inner.status());
 
     system.shutdown().await?;
 

@@ -1,7 +1,6 @@
 //! Transaction ordering strategies for the Base mempool.
 //!
-//! [`UnifiedTipOrdering`] ranks by tip-per-gas — an EIP-1559 priority fee, or a
-//! statically decoded Base transaction coinbase tip over `gas_limit` — and breaks ties
+//! [`UnifiedTipOrdering`] ranks by effective tip per gas and breaks ties
 //! in favor of fewer validity predicates. [`TimestampOrdering`] is FIFO.
 
 use std::{
@@ -11,7 +10,7 @@ use std::{
     time::Instant,
 };
 
-use alloy_primitives::{TxHash, U64, U256, Uint};
+use alloy_primitives::TxHash;
 use reth_transaction_pool::{PoolTransaction, Priority, TransactionOrdering, ValidPoolTransaction};
 
 use crate::{BasePooledTransaction, BasePooledTx, TimestampedTransaction};
@@ -90,81 +89,23 @@ impl<T> Default for BaseOrdering<T> {
 }
 
 /// Tip-per-gas bid with a fewer-predicates tiebreak.
-///
-/// The bid is the rational `tip / gas`. Standard transactions and Base
-/// transactions without a static coinbase tip use `effective_tip_per_gas` as
-/// `tip` and `gas = 1`. A statically decoded coinbase tip uses that amount as
-/// `tip` and the transaction `gas_limit` as `gas`.
-///
-/// Equality and ordering compare the bid by exact cross-multiplication, then fewer
-/// predicates, so the order is total for every `tip`. Distinct `(tip, gas)` pairs that
-/// represent the same ratio compare equal. A `gas` of `0` compares as `1`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct UnifiedTipPriority {
-    /// Numerator of the tip-per-gas bid.
-    pub tip: U256,
-    /// Denominator of the tip-per-gas bid (`gas_limit`, or `1` for a priority-fee bid).
-    pub gas: u64,
+    /// Effective priority fee per gas.
+    pub tip: u128,
     /// Fewer predicates rank higher (`Reverse` so `0` beats `1`).
     pub predicates: Reverse<u32>,
 }
 
 impl UnifiedTipPriority {
-    /// Builds a priority from a tip amount, gas denominator, and predicate count.
-    pub fn new(tip: U256, gas: u64, predicate_count: usize) -> Self {
-        Self {
-            tip,
-            gas: gas.max(1),
-            predicates: Reverse(u32::try_from(predicate_count).unwrap_or(u32::MAX)),
-        }
+    /// Builds a priority from the effective tip per gas and predicate count.
+    pub fn new(tip: u128, predicate_count: usize) -> Self {
+        Self { tip, predicates: Reverse(u32::try_from(predicate_count).unwrap_or(u32::MAX)) }
     }
 }
 
-impl Default for UnifiedTipPriority {
-    fn default() -> Self {
-        Self::new(U256::ZERO, 1, 0)
-    }
-}
-
-impl PartialEq for UnifiedTipPriority {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other) == Ordering::Equal
-    }
-}
-
-impl Eq for UnifiedTipPriority {}
-
-impl PartialOrd for UnifiedTipPriority {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for UnifiedTipPriority {
-    fn cmp(&self, other: &Self) -> Ordering {
-        // Priority-fee bids (gas 1) compare tips directly. Otherwise a U256 tip times a
-        // u64 gas always fits in 320 bits, so the cross-products are exact and never
-        // saturate; saturation would make equality non-transitive.
-        let bid = if self.gas <= 1 && other.gas <= 1 {
-            self.tip.cmp(&other.tip)
-        } else {
-            let product =
-                |tip: U256, gas: u64| -> Uint<320, 5> { tip.widening_mul(U64::from(gas.max(1))) };
-            product(self.tip, other.gas).cmp(&product(other.tip, self.gas))
-        };
-        bid.then_with(|| self.predicates.cmp(&other.predicates))
-    }
-}
-
-/// Unified tip-per-gas ordering for standard and Base transactions.
-///
-/// Uses [`BasePooledTx::coinbase_tip`] when the transaction is a statically-analyzable
-/// Base transaction coinbase tip; otherwise ranks by `effective_tip_per_gas`. Returns
-/// [`Priority::None`] when `max_fee_per_gas < base_fee`, including for a
-/// decoded coinbase tip. A tip only counts while
-/// [`BasePooledTx::coinbase_tip_backed`] holds. Same bid prefers fewer
-/// validity predicates, so standard transactions beat equally priced advanced
-/// transactions.
+/// Orders by effective tip per gas, preferring fewer validity predicates on ties.
+/// Returns [`Priority::None`] when the fee cap is below the base fee.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct UnifiedTipOrdering<T = BasePooledTransaction>(PhantomData<T>);
@@ -197,15 +138,7 @@ where
             return Priority::None;
         };
         let predicates = transaction.validity_conditions().len();
-        if let Some(tip) = transaction.coinbase_tip().filter(|_| transaction.coinbase_tip_backed())
-        {
-            return Priority::Value(UnifiedTipPriority::new(
-                tip,
-                transaction.gas_limit(),
-                predicates,
-            ));
-        }
-        Priority::Value(UnifiedTipPriority::new(U256::from(effective_tip), 1, predicates))
+        Priority::Value(UnifiedTipPriority::new(effective_tip, predicates))
     }
 }
 
@@ -308,20 +241,13 @@ where
 #[cfg(test)]
 mod tests {
     use alloy_eips::eip2718::Encodable2718;
-    use alloy_primitives::{Bytes, U256, U512};
-    use alloy_signer::SignerSync;
-    use alloy_signer_local::PrivateKeySigner;
-    use base_common_chains::ChainConfig;
-    use base_common_consensus::{
-        BasePooledTransaction as ConsensusPooledTransaction, BaseTransactionSigned, Call,
-        Predeploys, TxBase, TxBaseSigned,
-    };
+    use alloy_primitives::U256;
+    use base_common_consensus::BaseTransactionSigned;
     use base_test_utils::Account;
     use reth_primitives_traits::Recovered;
     use reth_transaction_pool::{
-        CoinbaseTipOrdering, PoolTransaction, TransactionOrdering, test_utils::TransactionBuilder,
+        CoinbaseTipOrdering, TransactionOrdering, test_utils::TransactionBuilder,
     };
-    use rstest::rstest;
 
     use super::*;
     use crate::{BasePooledTransaction, ValidityOperator, ValidityPredicate};
@@ -423,42 +349,6 @@ mod tests {
         let recovered = Recovered::new_unchecked(tx, alice.address());
         let len = recovered.encode_2718_len();
         BasePooledTransaction::new(recovered, len)
-    }
-
-    fn base_tx_pooled(
-        max_fee_per_gas: u128,
-        max_priority_fee_per_gas: u128,
-        gas_limit: u64,
-        coinbase_tip: Option<U256>,
-    ) -> BasePooledTransaction {
-        let signer = PrivateKeySigner::random();
-        let calls = coinbase_tip.map_or_else(Vec::new, |amount| {
-            vec![vec![Call {
-                to: Predeploys::SEQUENCER_FEE_VAULT,
-                value: amount,
-                data: Bytes::new(),
-            }]]
-        });
-        let tx = TxBase {
-            chain_id: ChainConfig::mainnet().chain_id,
-            sender: None,
-            nonce_key: U256::ZERO,
-            nonce_sequence: 0,
-            valid_after: 0,
-            valid_before: 0,
-            max_priority_fee_per_gas,
-            max_fee_per_gas,
-            gas_limit,
-            account_changes: Vec::new(),
-            calls,
-            metadata: Bytes::new(),
-            payer: None,
-        };
-        let signature = signer.sign_hash_sync(&tx.sender_signature_hash()).unwrap();
-        let signed =
-            TxBaseSigned::new(tx, Bytes::from(signature.as_bytes().to_vec()), Bytes::new());
-        let pooled = ConsensusPooledTransaction::Base(signed);
-        BasePooledTransaction::from_pooled(Recovered::new_unchecked(pooled, signer.address()))
     }
 
     fn block_number_predicate() -> ValidityPredicate {
@@ -597,23 +487,12 @@ mod tests {
     }
 
     #[test]
-    fn coinbase_tip_per_gas_competes_with_priority_fee() {
-        let ordering = UnifiedTipOrdering::<BasePooledTransaction>::default();
-        let standard = eip1559_pooled(1, 10, 2, 21_000);
-        let cheaper_at = base_tx_pooled(10, 0, 21_000, Some(U256::from(21_000)));
-        let richer_at = base_tx_pooled(10, 0, 21_000, Some(U256::from(63_000)));
-
-        assert!(ordering.priority(&standard, 0) > ordering.priority(&cheaper_at, 0));
-        assert!(ordering.priority(&richer_at, 0) > ordering.priority(&standard, 0));
-    }
-
-    #[test]
     fn fewer_predicates_win_equal_bid() {
         let ordering = UnifiedTipOrdering::<BasePooledTransaction>::default();
         let standard = eip1559_pooled(1, 10, 2, 21_000);
-        let one_predicate = base_tx_pooled(10, 0, 21_000, Some(U256::from(42_000)))
+        let one_predicate = eip1559_pooled(1, 10, 2, 21_000)
             .with_validity_predicates(vec![block_number_predicate()]);
-        let two_predicates = base_tx_pooled(10, 0, 21_000, Some(U256::from(42_000)))
+        let two_predicates = eip1559_pooled(1, 10, 2, 21_000)
             .with_validity_predicates(vec![block_number_predicate(), block_number_predicate()]);
 
         assert!(ordering.priority(&standard, 0) > ordering.priority(&one_predicate, 0));
@@ -621,153 +500,9 @@ mod tests {
     }
 
     #[test]
-    fn unbacked_coinbase_tip_preserves_submitted_predicate_tiebreak() {
-        let ordering = UnifiedTipOrdering::<BasePooledTransaction>::default();
-        let predicates = vec![block_number_predicate(), block_number_predicate()];
-        let transaction = base_tx_pooled(10, 2, 21_000, Some(U256::from(63_000)))
-            .with_validity_predicates(predicates.clone());
-        let same_fee_and_count =
-            eip1559_pooled(1, 10, 2, 21_000).with_validity_predicates(predicates);
-        let fewer_predicates = eip1559_pooled(2, 10, 2, 21_000)
-            .with_validity_predicates(vec![block_number_predicate()]);
-
-        assert!(ordering.priority(&transaction, 0) > ordering.priority(&fewer_predicates, 0));
-
-        transaction.set_coinbase_tip_backed(false);
-        let cloned = transaction.clone();
-        assert_eq!(
-            ordering.priority(&cloned, 0),
-            ordering.priority(&same_fee_and_count, 0),
-            "an unbacked tip must fall back to its fee bid without losing duplicate predicates"
-        );
-        assert!(ordering.priority(&fewer_predicates, 0) > ordering.priority(&cloned, 0));
-
-        transaction.set_coinbase_tip_backed(true);
-        assert!(ordering.priority(&transaction, 0) > ordering.priority(&fewer_predicates, 0));
-        assert_eq!(
-            ordering.priority(&cloned, 0),
-            ordering.priority(&same_fee_and_count, 0),
-            "backing is a per-clone snapshot even though compiled conditions are shared"
-        );
-    }
-
-    #[test]
-    fn base_tx_without_static_tip_uses_priority_fee() {
-        let ordering = UnifiedTipOrdering::<BasePooledTransaction>::default();
-        let standard = eip1559_pooled(1, 10, 3, 21_000);
-        let aa = base_tx_pooled(10, 3, 50_000, None);
-
-        assert_eq!(ordering.priority(&standard, 0), ordering.priority(&aa, 0));
-    }
-
-    #[test]
-    fn equivalent_ratios_compare_equal_before_predicate_tiebreak() {
-        assert_eq!(
-            UnifiedTipPriority::new(U256::from(3u64), 2, 0),
-            UnifiedTipPriority::new(U256::from(6u64), 4, 0),
-        );
-        assert!(
-            UnifiedTipPriority::new(U256::from(3u64), 2, 0)
-                > UnifiedTipPriority::new(U256::from(1u64), 1, 0)
-        );
-        assert!(
-            UnifiedTipPriority::new(U256::from(3u64), 2, 0)
-                > UnifiedTipPriority::new(U256::from(3u64), 2, 1)
-        );
-    }
-
-    #[test]
     fn below_base_fee_standard_tx_has_no_priority() {
         let ordering = UnifiedTipOrdering::<BasePooledTransaction>::default();
         let tx = eip1559_pooled(1, 10, 1, 21_000);
         assert_eq!(ordering.priority(&tx, 20), Priority::None);
-    }
-
-    #[test]
-    fn below_base_fee_coinbase_tip_has_no_priority() {
-        let ordering = UnifiedTipOrdering::<BasePooledTransaction>::default();
-        let tx = base_tx_pooled(10, 0, 21_000, Some(U256::from(42_000)));
-        assert_eq!(ordering.priority(&tx, 20), Priority::None);
-    }
-    /// Bids by struct literal, so `gas == 0` reaches `cmp` without `new`'s clamp.
-    fn bid(tip: U256, gas: u64) -> UnifiedTipPriority {
-        UnifiedTipPriority { tip, gas, predicates: Reverse(0) }
-    }
-
-    /// `(2^64 - 1) * LARGEST_UNSATURATED = 2^256 - 1`: one more wei of tip overflows 256 bits
-    /// against `u64::MAX` gas, where saturating cross-products used to tie.
-    fn largest_unsaturated() -> U256 {
-        (U256::from(1) << 192) + (U256::from(1) << 128) + (U256::from(1) << 64) + U256::from(1)
-    }
-
-    #[rstest]
-    #[case::gas_one_compares_tips(bid(U256::from(2), 1), bid(U256::from(1), 1), Ordering::Greater)]
-    #[case::gas_one_max_tips(bid(U256::MAX, 1), bid(U256::MAX - U256::from(1), 1), Ordering::Greater)]
-    #[case::gas_zero_as_one(bid(U256::from(5), 0), bid(U256::from(5), 1), Ordering::Equal)]
-    #[case::gas_zero_ratio(bid(U256::from(1), 0), bid(U256::from(2), 1), Ordering::Less)]
-    #[case::equal_ratio(bid(U256::from(3), 2), bid(U256::from(6), 4), Ordering::Equal)]
-    #[case::coinbase_tip_vs_priority_fee(
-        bid(U256::from(63_000), 21_000),
-        bid(U256::from(2), 1),
-        Ordering::Greater
-    )]
-    #[case::largest_unsaturated_product(
-        bid(largest_unsaturated(), 1),
-        bid(U256::MAX, u64::MAX),
-        Ordering::Equal
-    )]
-    #[case::saturating_product(
-        bid(largest_unsaturated() + U256::from(1), 1),
-        bid(U256::MAX, u64::MAX),
-        Ordering::Greater
-    )]
-    #[case::both_products_saturate(
-        bid(U256::MAX / U256::from(100_000) + U256::from(1), 200_000),
-        bid(U256::MAX / U256::from(200_000) + U256::from(1), 300_000),
-        Ordering::Greater
-    )]
-    fn compares_bids_exactly(
-        #[case] left: UnifiedTipPriority,
-        #[case] right: UnifiedTipPriority,
-        #[case] expected: Ordering,
-    ) {
-        assert_eq!(left.cmp(&right), expected);
-        assert_eq!(right.cmp(&left), expected.reverse());
-    }
-
-    /// Matching an exact rational oracle on every pair makes the order total (transitive and
-    /// antisymmetric) over these values, including products on both sides of 2^256.
-    #[test]
-    fn ordering_matches_exact_ratio_oracle() {
-        let exact = |l: &UnifiedTipPriority, r: &UnifiedTipPriority| {
-            let product = |tip: U256, gas: u64| U512::from(tip) * U512::from(gas.max(1));
-            product(l.tip, r.gas)
-                .cmp(&product(r.tip, l.gas))
-                .then_with(|| l.predicates.cmp(&r.predicates))
-        };
-        let tips = [
-            U256::ZERO,
-            U256::from(1),
-            U256::from(3),
-            U256::from(6),
-            U256::from(u128::MAX),
-            U256::from(1) << 192,
-            largest_unsaturated(),
-            largest_unsaturated() + U256::from(1),
-            U256::MAX / U256::from(200_000) + U256::from(1),
-            U256::MAX / U256::from(100_000) + U256::from(1),
-            U256::MAX,
-        ];
-        let gases = [0, 1, 2, 4, 21_000, 100_000, 200_000, 300_000, u64::MAX];
-        let priorities: Vec<_> = tips
-            .iter()
-            .flat_map(|&tip| gases.iter().map(move |&gas| bid(tip, gas)))
-            .flat_map(|p| [p, UnifiedTipPriority { predicates: Reverse(1), ..p }])
-            .collect();
-        for l in &priorities {
-            for r in &priorities {
-                assert_eq!(l.cmp(r), exact(l, r), "{l:?} vs {r:?}");
-            }
-        }
     }
 }

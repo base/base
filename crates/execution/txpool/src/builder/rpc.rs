@@ -26,7 +26,7 @@ use tracing::debug;
 
 use super::metrics::Metrics as BuilderApiMetrics;
 use crate::{
-    BasePooledTransaction, BasePooledTx, NoExtensions, PoolRejectionLabel, ValidatedTransaction,
+    BasePooledTransaction, NoExtensions, PoolRejectionLabel, ValidatedTransaction,
     ValidatedTransactionExtensions, ValiditySignatureMetrics, ValiditySignatureMode,
 };
 
@@ -193,12 +193,19 @@ where
         let (origin, pool_tx, metering) = self.prepare_insert(tx)?;
         let (tx_hash, encoded_len) = (*pool_tx.hash(), pool_tx.encoded_length());
         if let Some(result) = self.already_pooled(tx_hash) {
-            return self.finish_insert(tx_hash, origin, None, encoded_len, metering, result);
+            return self.finish_insert(
+                tx_hash,
+                origin,
+                (pool_tx.sender(), pool_tx.nonce()),
+                encoded_len,
+                metering,
+                result,
+            );
         }
         if let Some(error) = self.recently_rejected(&pool_tx, origin) {
             return Err(error);
         }
-        let slot = Self::protocol_slot(&pool_tx);
+        let slot = (pool_tx.sender(), pool_tx.nonce());
         let start = Instant::now();
         let result = self.pool.add_transaction(origin, pool_tx).await;
         BuilderApiMetrics::insert_duration().record(start.elapsed().as_secs_f64());
@@ -220,7 +227,14 @@ where
                     let (tx_hash, encoded_len) = (*pool_tx.hash(), pool_tx.encoded_length());
                     if let Some(result) = self.already_pooled(tx_hash) {
                         results[index] = self
-                            .finish_insert(tx_hash, origin, None, encoded_len, metering, result)
+                            .finish_insert(
+                                tx_hash,
+                                origin,
+                                (pool_tx.sender(), pool_tx.nonce()),
+                                encoded_len,
+                                metering,
+                                result,
+                            )
                             .err();
                         continue;
                     }
@@ -228,7 +242,7 @@ where
                         results[index] = Some(error);
                         continue;
                     }
-                    let slot = Self::protocol_slot(&pool_tx);
+                    let slot = (pool_tx.sender(), pool_tx.nonce());
                     admitted.push((index, tx_hash, origin, slot, encoded_len, metering));
                     batch.push((origin, pool_tx));
                 }
@@ -305,12 +319,6 @@ where
     P: TransactionPool<Transaction = BasePooledTransaction>,
     E: ValidatedTransactionExtensions<BasePooledTransaction>,
 {
-    /// Returns the protocol nonce slot `tx` would replace a transaction in, or `None` for a Base
-    /// sidecar transaction, which replaces within its nonce channel or replay slot instead.
-    fn protocol_slot(tx: &BasePooledTransaction) -> Option<(Address, u64)> {
-        (!tx.is_base_tx_sidecar_transaction()).then(|| (tx.sender(), tx.nonce()))
-    }
-
     /// Rejects a `base_insertValidatedTransactions` call carrying more than
     /// [`MAX_VALIDATED_INSERT_BATCH`] transactions, before any of them is processed.
     pub fn check_batch_size(len: usize) -> RpcResult<()> {
@@ -408,7 +416,7 @@ where
         self.finish_insert(
             *tx.hash(),
             TransactionOrigin::External,
-            Self::protocol_slot(tx),
+            (tx.sender(), tx.nonce()),
             tx.encoded_length(),
             None,
             result,
@@ -424,7 +432,7 @@ where
         &self,
         tx_hash: TxHash,
         origin: TransactionOrigin,
-        slot: Option<(Address, u64)>,
+        slot: (Address, u64),
         encoded_len: usize,
         metering: Option<MeterBundleResponse>,
         result: PoolResult<AddedTransactionOutcome>,
@@ -475,10 +483,9 @@ where
                 // limit, failed reads). Neither are rejections that depend on what the pool
                 // holds, such as slot limits, nor internal errors, discards, or duplicates.
                 let incumbent = match e.kind {
-                    PoolErrorKind::ReplacementUnderpriced if self.price_bumps.is_some() => slot
-                        .and_then(|(sender, nonce)| {
-                            self.pool.get_transaction_by_sender_and_nonce(sender, nonce)
-                        })
+                    PoolErrorKind::ReplacementUnderpriced if self.price_bumps.is_some() => self
+                        .pool
+                        .get_transaction_by_sender_and_nonce(slot.0, slot.1)
                         .map(|incumbent| Some(*incumbent.hash())),
                     PoolErrorKind::FeeCapBelowMinimumProtocolFeeCap(_) => Some(None),
                     _ => None,
@@ -1046,12 +1053,12 @@ mod tests {
         assert_eq!(err.code(), ErrorCode::InternalError.code());
     }
 
-    /// A validation error is not remembered, whether it reflects a failed state read, what the
+    /// A validation error is not remembered, whether it reflects sender delegation, what the
     /// pool holds for the sender, or the head block, so both resends reach the pool. The no-op
     /// pool answers each with an internal pool error, which is not remembered either.
     #[rstest::rstest]
-    #[case::failed_state_read(InvalidPoolTransactionError::other(
-        BaseTxPoolError::TxBaseValidation { reason: "sender account read failed" }
+    #[case::delegated_sender(InvalidPoolTransactionError::other(
+        BaseTxPoolError::DelegatedValidityTransaction
     ))]
     #[case::delegated_in_flight_limit(InvalidPoolTransactionError::Eip7702(
         Eip7702PoolTransactionError::InflightTxLimitReached
@@ -1070,7 +1077,7 @@ mod tests {
         let tx = validated_transaction(sender, raw, NoExtensions {});
         let result = Err(PoolError::new(hash, PoolErrorKind::InvalidTransaction(earlier)));
         handler
-            .finish_insert(hash, TransactionOrigin::External, None, 0, None, result)
+            .finish_insert(hash, TransactionOrigin::External, (sender, 0), 0, None, result)
             .unwrap_err();
 
         handler.insert_validated_transaction(tx.clone()).await.unwrap_err();
@@ -1103,7 +1110,7 @@ mod tests {
             handler.finish_insert(
                 hash,
                 TransactionOrigin::External,
-                None,
+                (Address::ZERO, 0),
                 0,
                 None,
                 Err(PoolError::new(hash, kind)),

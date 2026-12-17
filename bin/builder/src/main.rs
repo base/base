@@ -64,12 +64,10 @@ fn main() {
         let builder_config = builder_args.into_builder_config(Arc::clone(&metering_provider))?;
         let da_config = builder_config.da_config.clone();
         let gas_limit_config = builder_config.gas_limit_config.clone();
-        let manifest_precheck_enabled = builder_config.manifest_precheck_enabled;
 
         let mut runner = BaseNodeRunner::new(rollup_args.clone())
             .with_da_config(da_config)
             .with_gas_limit_config(gas_limit_config)
-            .with_manifest_precheck_enabled(manifest_precheck_enabled)
             .with_service_builder(NativePayloadServiceBuilder::new(builder_config));
         runner.install_ext::<MeteringStoreExtension>(Arc::clone(&metering_provider));
         runner.install_ext::<TxPoolRpcExtension>(TxPoolRpcConfig::default());

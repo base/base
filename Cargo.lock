@@ -3237,7 +3237,6 @@ dependencies = [
  "base-common-network",
  "base-common-rpc-types",
  "base-common-rpc-types-engine",
- "base-execution-base-tx",
  "base-execution-chainspec",
  "base-execution-consensus",
  "base-execution-evm",
@@ -3480,14 +3479,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "base-common-base-tx"
-version = "0.0.0"
-dependencies = [
- "alloy-primitives",
- "base-common-consensus",
-]
-
-[[package]]
 name = "base-common-blobs"
 version = "0.0.0"
 dependencies = [
@@ -3526,8 +3517,6 @@ dependencies = [
  "alloy-rlp",
  "alloy-rpc-types-eth 2.5.0",
  "alloy-serde 2.5.0",
- "alloy-signer 2.5.0",
- "alloy-signer-local 2.5.0",
  "arbitrary",
  "base-common-chains",
  "base-common-genesis",
@@ -3564,9 +3553,7 @@ dependencies = [
  "base-common-genesis",
  "base-common-l1-fees",
  "base-common-precompiles",
- "base-execution-base-tx",
  "base-metrics",
- "base-precompile-storage",
  "k256 0.13.4",
  "metrics",
  "reth-evm",
@@ -3574,7 +3561,6 @@ dependencies = [
  "rstest",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "thiserror 2.0.21",
 ]
 
@@ -3586,7 +3572,6 @@ dependencies = [
  "alloy-eips 2.5.0",
  "alloy-hardforks 0.4.11",
  "alloy-primitives",
- "base-common-base-tx",
  "base-common-chains",
  "base-common-consensus",
  "base-common-evm",
@@ -3660,8 +3645,6 @@ dependencies = [
  "base-common-rpc-types",
  "base-common-rpc-types-engine",
  "rstest",
- "serde_json",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -3671,7 +3654,6 @@ dependencies = [
  "alloy-evm",
  "alloy-primitives",
  "alloy-sol-types",
- "base-common-base-tx",
  "base-common-chains",
  "base-common-genesis",
  "base-precompile-abi",
@@ -3700,7 +3682,6 @@ dependencies = [
  "base-common-consensus",
  "base-common-evm",
  "derive_more 2.1.1",
- "k256 0.13.4",
  "rand 0.9.5",
  "reth-primitives-traits",
  "reth-rpc-convert",
@@ -3708,7 +3689,6 @@ dependencies = [
  "serde",
  "serde_json",
  "similar-asserts",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -4238,76 +4218,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "base-execution-base-tx"
-version = "0.0.0"
-dependencies = [
- "alloy-primitives",
- "base-common-base-tx",
- "base-common-consensus",
- "base-common-precompiles",
- "base-precompile-storage",
- "k256 0.13.4",
- "revm",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "base-execution-base-tx-rpc"
-version = "0.0.0"
-dependencies = [
- "alloy-consensus 2.5.0",
- "alloy-eips 2.5.0",
- "alloy-evm",
- "alloy-primitives",
- "alloy-rpc-types",
- "base-common-chains",
- "base-common-consensus",
- "base-common-evm",
- "base-common-precompiles",
- "base-common-rpc-types",
- "base-execution-base-tx",
- "base-execution-chainspec",
- "base-execution-evm",
- "jsonrpsee",
- "jsonrpsee-types",
- "reth-chainspec",
- "reth-errors",
- "reth-evm",
- "reth-provider",
- "reth-rpc-eth-api",
- "reth-rpc-eth-types",
- "reth-storage-api",
- "revm",
- "tracing",
-]
-
-[[package]]
-name = "base-execution-base-tx-rpc-node"
-version = "0.0.0"
-dependencies = [
- "alloy-eips 2.5.0",
- "alloy-genesis",
- "alloy-network 2.5.0",
- "alloy-primitives",
- "alloy-provider",
- "alloy-rpc-client",
- "alloy-signer 2.5.0",
- "base-common-consensus",
- "base-common-evm",
- "base-common-precompiles",
- "base-execution-base-tx-rpc",
- "base-execution-chainspec",
- "base-node-runner",
- "base-protocol",
- "base-test-utils",
- "eyre",
- "reth-rpc-eth-api",
- "serde_json",
- "tokio",
- "tracing",
-]
-
-[[package]]
 name = "base-execution-chainspec"
 version = "0.0.0"
 dependencies = [
@@ -4347,11 +4257,9 @@ dependencies = [
  "base-common-chains",
  "base-common-consensus",
  "base-common-genesis",
- "base-execution-base-tx-rpc-node",
  "base-execution-chainspec",
  "base-execution-consensus",
  "base-execution-evm",
- "base-execution-payer-rpc",
  "base-execution-payload-builder",
  "base-execution-trie",
  "base-metering",
@@ -4511,36 +4419,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "base-execution-payer-rpc"
-version = "0.0.0"
-dependencies = [
- "alloy-consensus 2.5.0",
- "alloy-eips 2.5.0",
- "alloy-genesis",
- "alloy-primitives",
- "alloy-signer 2.5.0",
- "alloy-signer-local 2.5.0",
- "base-common-chains",
- "base-common-consensus",
- "base-execution-base-tx-rpc",
- "base-execution-chainspec",
- "base-execution-rpc",
- "base-node-runner",
- "base-test-utils",
- "eyre",
- "httpmock",
- "jsonrpsee",
- "mockall",
- "reth-chainspec",
- "reth-provider",
- "reth-storage-api",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
-]
-
-[[package]]
 name = "base-execution-payload-builder"
 version = "0.0.0"
 dependencies = [
@@ -4556,7 +4434,6 @@ dependencies = [
  "base-common-consensus",
  "base-common-evm",
  "base-common-rpc-types-engine",
- "base-execution-base-tx",
  "base-execution-chainspec",
  "base-execution-evm",
  "base-execution-txpool",
@@ -4751,13 +4628,10 @@ dependencies = [
  "base-common-evm",
  "base-common-flz",
  "base-common-genesis",
- "base-common-precompiles",
- "base-execution-base-tx",
  "base-execution-chainspec",
  "base-execution-evm",
  "base-metrics",
  "base-observability-events",
- "base-precompile-storage",
  "base-test-utils",
  "c-kzg",
  "criterion",
@@ -4920,7 +4794,6 @@ dependencies = [
  "async-channel",
  "async-trait",
  "base-cli-utils",
- "base-common-consensus",
  "base-common-network",
  "base-common-precompiles",
  "base-execution-txpool",
@@ -5100,7 +4973,6 @@ dependencies = [
  "base-execution-chainspec",
  "base-execution-payload-builder",
  "base-execution-rpc",
- "base-execution-txpool",
  "base-node-core",
  "base-node-runner",
  "base-protocol",
@@ -6271,7 +6143,6 @@ dependencies = [
  "base-batcher-encoder",
  "base-batcher-service",
  "base-builder-core",
- "base-common-base-tx",
  "base-common-chains",
  "base-common-consensus",
  "base-common-genesis",
@@ -6288,7 +6159,6 @@ dependencies = [
  "base-consensus-providers",
  "base-consensus-rpc",
  "base-consensus-sources",
- "base-execution-base-tx-rpc-node",
  "base-execution-chainspec",
  "base-execution-cli",
  "base-execution-rpc",

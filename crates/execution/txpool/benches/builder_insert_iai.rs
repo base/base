@@ -50,8 +50,7 @@ use base_execution_chainspec::BaseChainSpec;
 use base_execution_evm::BaseEvmConfig;
 use base_execution_txpool::{
     BaseL1BlockInfo, BaseOrdering, BasePooledTransaction, BaseTransactionPool,
-    BaseTransactionValidator, BuilderApiImpl, BuilderApiServer, GuardLimits, NoExtensions,
-    ValidatedTransaction,
+    BaseTransactionValidator, BuilderApiImpl, BuilderApiServer, NoExtensions, ValidatedTransaction,
 };
 use base_test_utils::build_test_genesis_everest;
 use iai_callgrind::{library_benchmark, library_benchmark_group, main};
@@ -109,7 +108,7 @@ fn build_pool(runtime: &Runtime) -> (BenchPool, Provider) {
     runtime.spawn(validation_task.run());
     let ordering = BaseOrdering::default();
     let pool = Pool::new(validator, ordering.clone(), blob_store, PoolConfig::default());
-    (BaseTransactionPool::new(pool, ordering).with_guard_limits(GuardLimits::default()), client)
+    (BaseTransactionPool::new(pool, ordering), client)
 }
 
 /// The first transaction of a funded sender whose key is derived from `index`, as the pool and

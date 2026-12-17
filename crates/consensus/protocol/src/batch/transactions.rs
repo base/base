@@ -10,8 +10,8 @@ use alloy_rlp::{Buf, Decodable, Encodable};
 use base_common_consensus::{BaseTxEnvelope, OpTxType};
 
 use crate::{
-    SpanBatchBits, SpanBatchElement, SpanBatchError, SpanBatchTransactionData,
-    SpanBatchTxBaseTransactionData, SpanDecodingError, read_tx_data,
+    SpanBatchBits, SpanBatchElement, SpanBatchError, SpanBatchTransactionData, SpanDecodingError,
+    read_tx_data,
 };
 
 /// This struct contains the decoded information for transactions in a span batch.
@@ -37,9 +37,6 @@ pub struct SpanBatchTransactions {
     pub tx_types: Vec<OpTxType>,
     /// Total legacy transaction count in the span batch.
     pub legacy_tx_count: u64,
-    /// The Base transaction auth proofs, one `(sender_proof, payer_proof)` pair per
-    /// Base transaction in transaction order.
-    pub base_tx_auth_data: Vec<(Bytes, Bytes)>,
 }
 
 impl SpanBatchTransactions {
@@ -52,7 +49,6 @@ impl SpanBatchTransactions {
         self.encode_tx_nonces(w)?;
         self.encode_tx_gases(w)?;
         self.encode_protected_bits(w)?;
-        self.encode_base_tx_auth_data(w)?;
         Ok(())
     }
 
@@ -65,7 +61,6 @@ impl SpanBatchTransactions {
         self.decode_tx_nonces(r)?;
         self.decode_tx_gases(r)?;
         self.decode_protected_bits(r)?;
-        self.decode_base_tx_auth_data(r)?;
         Ok(())
     }
 
@@ -131,23 +126,6 @@ impl SpanBatchTransactions {
     pub fn encode_tx_data(&self, w: &mut dyn bytes::BufMut) -> Result<(), SpanBatchError> {
         for data in &self.tx_data {
             w.put_slice(data);
-        }
-        Ok(())
-    }
-
-    /// Encode the Base transaction auth proofs into a writer. Each bundle is the
-    /// uvarint-prefixed sender proof followed by the uvarint-prefixed payer proof.
-    pub fn encode_base_tx_auth_data(
-        &self,
-        w: &mut dyn bytes::BufMut,
-    ) -> Result<(), SpanBatchError> {
-        let mut buf = [0u8; 10];
-        for (sender_proof, payer_proof) in &self.base_tx_auth_data {
-            for proof in [sender_proof, payer_proof] {
-                let len = unsigned_varint::encode::u64(proof.len() as u64, &mut buf);
-                w.put_slice(len);
-                w.put_slice(proof);
-            }
         }
         Ok(())
     }
@@ -254,40 +232,6 @@ impl SpanBatchTransactions {
         Ok(())
     }
 
-    /// Decode the Base transaction auth proofs from a reader, reading one
-    /// `(sender_proof, payer_proof)` bundle for each Base transaction in
-    /// transaction order.
-    pub fn decode_base_tx_auth_data(&mut self, r: &mut &[u8]) -> Result<(), SpanBatchError> {
-        let mut auth_data = Vec::new();
-        for tx_type in &self.tx_types {
-            if !matches!(tx_type, OpTxType::Base) {
-                continue;
-            }
-            let sender_proof = Self::decode_base_tx_proof(r)?;
-            let payer_proof = Self::decode_base_tx_proof(r)?;
-            auth_data.push((sender_proof, payer_proof));
-        }
-        self.base_tx_auth_data = auth_data;
-        Ok(())
-    }
-
-    /// Decode a single uvarint-prefixed Base transaction auth proof from a reader.
-    fn decode_base_tx_proof(r: &mut &[u8]) -> Result<Bytes, SpanBatchError> {
-        let (n, remaining) = unsigned_varint::decode::u64(r)
-            .map_err(|_| SpanBatchError::Decoding(SpanDecodingError::InvalidAuthData))?;
-        *r = remaining;
-        if n > SpanBatchTxBaseTransactionData::MAX_AUTH_PROOF_BYTES {
-            return Err(SpanBatchError::TooBigSpanBatchSize);
-        }
-        let n = n as usize;
-        if r.len() < n {
-            return Err(SpanBatchError::Decoding(SpanDecodingError::InvalidTransactionData));
-        }
-        let proof = Bytes::copy_from_slice(&r[..n]);
-        r.advance(n);
-        Ok(proof)
-    }
-
     /// Returns the number of contract creation transactions in the span batch.
     pub fn contract_creation_count(&self) -> u64 {
         self.contract_creation_bits.as_ref().iter().map(|b| b.count_ones() as u64).sum()
@@ -298,7 +242,6 @@ impl SpanBatchTransactions {
         let mut txs = Vec::new();
         let mut to_idx = 0;
         let mut protected_bit_idx = 0;
-        let mut base_tx_idx = 0;
         for idx in 0..self.total_block_tx_count {
             let mut data = self.tx_data[idx as usize].as_slice();
             let tx = SpanBatchTransactionData::decode(&mut data)
@@ -326,22 +269,6 @@ impl SpanBatchTransactions {
             } else {
                 None
             };
-
-            // Base transactions are reassembled from the remainder and the auth proofs
-            // carried in the trailing column, then re-encoded directly.
-            if let SpanBatchTransactionData::Base(data) = &tx {
-                let (sender_proof, payer_proof) = self
-                    .base_tx_auth_data
-                    .get(base_tx_idx)
-                    .ok_or(SpanBatchError::Decoding(SpanDecodingError::InvalidTransactionData))?;
-                base_tx_idx += 1;
-                let signed =
-                    data.to_tx(chain_id, *nonce, *gas, sender_proof.clone(), payer_proof.clone());
-                let mut buf = Vec::new();
-                BaseTxEnvelope::Base(signed).encode_2718(&mut buf);
-                txs.push(buf);
-                continue;
-            }
 
             let sig = *self
                 .tx_sigs
@@ -412,31 +339,6 @@ impl SpanBatchTransactions {
                     }
                     (*sig, tx.to(), tx.nonce(), tx.gas_limit())
                 }
-                BaseTxEnvelope::Base(signed) => {
-                    let inner = signed.tx();
-                    if inner.chain_id != chain_id {
-                        return Err(SpanBatchError::Decoding(
-                            SpanDecodingError::InvalidTransactionData,
-                        ));
-                    }
-                    let sender_proof = SpanBatchTxBaseTransactionData::split_auth(
-                        signed.sender_auth(),
-                        inner.sender.is_some(),
-                    )?
-                    .1;
-                    let payer_proof = SpanBatchTxBaseTransactionData::split_auth(
-                        signed.payer_auth(),
-                        SpanBatchTxBaseTransactionData::named_payer(inner.payer),
-                    )?
-                    .1;
-                    self.base_tx_auth_data.push((sender_proof, payer_proof));
-                    (
-                        Signature::new(U256::ZERO, U256::ZERO, false),
-                        None,
-                        inner.nonce_sequence,
-                        inner.gas_limit,
-                    )
-                }
                 BaseTxEnvelope::Deposit(_) => {
                     return Err(SpanBatchError::Decoding(
                         SpanDecodingError::InvalidTransactionType,
@@ -470,15 +372,10 @@ impl SpanBatchTransactions {
 mod tests {
     use alloc::vec;
 
-    use alloy_consensus::{Signed, TxEip1559, TxEip2930, TxEip7702, TxEnvelope, TxLegacy};
+    use alloy_consensus::{Signed, TxEip1559, TxEip2930, TxEip7702, TxEnvelope};
     use alloy_primitives::{Signature, TxKind, address};
-    use base_common_consensus::{
-        AccountChange, Call, Delegation, TxBase, TxBaseConstants, TxBaseSigned,
-    };
 
     use super::*;
-
-    const BASE_TX_CHAIN_ID: u64 = 8453;
 
     /// Regression: truncated input to `decode_tx_sigs` must return an error, not panic.
     /// A dishonest batcher can craft a span batch with fewer bytes than the declared tx count
@@ -507,31 +404,6 @@ mod tests {
         assert_eq!(
             txs.decode_tx_tos(&mut truncated.as_ref()),
             Err(SpanBatchError::Decoding(SpanDecodingError::InvalidTransactionData))
-        );
-    }
-
-    /// Regression: a length-prefix uvarint that never terminates must error as
-    /// auth data, not as nonce data.
-    #[test]
-    fn test_decode_base_tx_proof_truncated_length_prefix() {
-        let mut buf: &[u8] = &[0xff, 0xff, 0xff];
-        assert_eq!(
-            SpanBatchTransactions::decode_base_tx_proof(&mut buf),
-            Err(SpanBatchError::Decoding(SpanDecodingError::InvalidAuthData))
-        );
-    }
-
-    /// Regression: a declared proof length above the byte cap fails fast before
-    /// any copy is attempted.
-    #[test]
-    fn test_decode_base_tx_proof_rejects_oversized_length() {
-        let oversized = SpanBatchTxBaseTransactionData::MAX_AUTH_PROOF_BYTES + 1;
-        let mut varint_buf = unsigned_varint::encode::u64_buffer();
-        let prefix = unsigned_varint::encode::u64(oversized, &mut varint_buf);
-        let mut buf: &[u8] = prefix;
-        assert_eq!(
-            SpanBatchTransactions::decode_base_tx_proof(&mut buf),
-            Err(SpanBatchError::TooBigSpanBatchSize)
         );
     }
 
@@ -583,226 +455,5 @@ mod tests {
         let result = span_batch_txs.add_txs(vec![Bytes::from(buf)], 1);
         assert_eq!(result, Ok(()));
         assert_eq!(span_batch_txs.total_block_tx_count, 1);
-    }
-
-    /// Encodes a Base transaction to its raw EIP-2718 form for round-trip inputs.
-    fn base_tx_raw(tx: TxBase, sender_auth: Bytes, payer_auth: Bytes) -> Bytes {
-        let mut buf = Vec::new();
-        BaseTxEnvelope::Base(TxBaseSigned::new(tx, sender_auth, payer_auth)).encode_2718(&mut buf);
-        Bytes::from(buf)
-    }
-
-    /// EOA self-pay Base transaction body; variants clone it and override individual fields.
-    fn base_tx_body() -> TxBase {
-        TxBase {
-            chain_id: BASE_TX_CHAIN_ID,
-            sender: None,
-            nonce_key: U256::ZERO,
-            nonce_sequence: 0,
-            valid_after: 0,
-            valid_before: 0,
-            max_priority_fee_per_gas: 0,
-            max_fee_per_gas: 0,
-            gas_limit: 21_000,
-            account_changes: vec![],
-            calls: vec![],
-            metadata: Bytes::new(),
-            payer: None,
-        }
-    }
-
-    /// Drives one `add_txs -> encode -> decode -> full_txs` cycle and asserts the
-    /// reconstructed raw transactions are identical to the inputs.
-    fn assert_span_batch_roundtrip(raws: Vec<Bytes>, chain_id: u64) {
-        let count = raws.len() as u64;
-        let mut batch = SpanBatchTransactions::default();
-        batch.add_txs(raws.clone(), chain_id).unwrap();
-        let mut buf = Vec::new();
-        batch.encode(&mut buf).unwrap();
-
-        let mut decoded =
-            SpanBatchTransactions { total_block_tx_count: count, ..Default::default() };
-        decoded.decode(&mut buf.as_slice()).unwrap();
-        let rebuilt: Vec<Bytes> =
-            decoded.full_txs(chain_id).unwrap().into_iter().map(Bytes::from).collect();
-
-        assert_eq!(rebuilt, raws);
-    }
-
-    #[test]
-    fn test_base_tx_span_batch_roundtrip() {
-        let sender = address!("00000000000000000000000000000000000000aa");
-        let payer = address!("00000000000000000000000000000000000000bb");
-
-        // EOA self-pay: no explicit sender/payer, so the whole sender_auth is the proof.
-        let eoa = {
-            let mut tx = base_tx_body();
-            tx.nonce_sequence = 7;
-            tx.max_priority_fee_per_gas = 1_000_000_000;
-            tx.max_fee_per_gas = 5_000_000_000;
-            tx.calls = vec![vec![Call {
-                to: address!("00000000000000000000000000000000000000dd"),
-                value: U256::ZERO,
-                data: bytes!("deadbeef"),
-            }]];
-            base_tx_raw(tx, Bytes::from_static(&[0xab; 65]), Bytes::new())
-        };
-
-        // Named sender and explicit payer: each auth is a 20-byte authenticator
-        // selector followed by a proof, which the codec splits across the remainder and
-        // the trailing auth column.
-        let named = {
-            let mut tx = base_tx_body();
-            tx.sender = Some(sender);
-            tx.payer = Some(payer);
-            tx.nonce_key = U256::from(0x1234u64);
-            tx.nonce_sequence = 3;
-            tx.valid_after = 1_900_000_000_000;
-            tx.valid_before = 1_900_000_100_000;
-            let mut sender_auth = sender.as_slice().to_vec();
-            sender_auth.extend_from_slice(&[0xcd; 32]);
-            let mut payer_auth = payer.as_slice().to_vec();
-            payer_auth.extend_from_slice(&[0xef; 16]);
-            base_tx_raw(tx, Bytes::from(sender_auth), Bytes::from(payer_auth))
-        };
-
-        // A delegation entry plus multi-phase calls and metadata.
-        let rich = {
-            let mut tx = base_tx_body();
-            tx.sender = Some(sender);
-            tx.nonce_sequence = 11;
-            tx.account_changes = vec![AccountChange::Delegation(Delegation {
-                target: address!("00000000000000000000000000000000000000ee"),
-            })];
-            tx.calls = vec![
-                vec![
-                    Call {
-                        to: address!("0000000000000000000000000000000000000001"),
-                        value: U256::ZERO,
-                        data: bytes!("11"),
-                    },
-                    Call {
-                        to: address!("0000000000000000000000000000000000000002"),
-                        value: U256::ZERO,
-                        data: bytes!("2222"),
-                    },
-                ],
-                vec![Call { to: Address::ZERO, value: U256::ZERO, data: Bytes::new() }],
-            ];
-            tx.metadata = bytes!("decafbad");
-            let mut sender_auth = sender.as_slice().to_vec();
-            sender_auth.extend_from_slice(&[0x99; 48]);
-            base_tx_raw(tx, Bytes::from(sender_auth), Bytes::new())
-        };
-
-        // Minimal body: empty auth, no account changes or calls.
-        let minimal = base_tx_raw(base_tx_body(), Bytes::new(), Bytes::new());
-
-        // Open payer: `payer` is the single byte 0x00 and `payer_auth` is a raw
-        // signature with no authenticator prefix.
-        let open_payer = {
-            let mut tx = base_tx_body();
-            tx.payer = Some(TxBaseConstants::OPEN_PAYER);
-            base_tx_raw(tx, Bytes::from_static(&[0xab; 65]), Bytes::from_static(&[0xcd; 65]))
-        };
-
-        // Nonce-free (`NONCE_KEY_MAX`) with a K1-authenticated sender and payer and a
-        // value-bearing call.
-        let nonce_free = {
-            let mut tx = base_tx_body();
-            tx.sender = Some(sender);
-            tx.payer = Some(payer);
-            tx.nonce_key = TxBaseConstants::NONCE_KEY_MAX;
-            tx.valid_before = 1_900_000_020_000;
-            tx.max_priority_fee_per_gas = 1_000_000;
-            tx.max_fee_per_gas = 2_000_000_000;
-            tx.gas_limit = 120_000;
-            tx.calls = vec![vec![Call {
-                to: address!("00000000000000000000000000000000000000dd"),
-                value: U256::from(1_000_000_000_000_000u64),
-                data: bytes!("a9059cbb"),
-            }]];
-            let mut sender_auth = TxBaseConstants::K1_AUTHENTICATOR.as_slice().to_vec();
-            sender_auth.extend_from_slice(&[0x5a; 65]);
-            let mut payer_auth = TxBaseConstants::K1_AUTHENTICATOR.as_slice().to_vec();
-            payer_auth.extend_from_slice(&[0xa5; 65]);
-            base_tx_raw(tx, Bytes::from(sender_auth), Bytes::from(payer_auth))
-        };
-
-        assert_span_batch_roundtrip(
-            vec![eoa, named, rich, minimal, open_payer, nonce_free],
-            BASE_TX_CHAIN_ID,
-        );
-    }
-
-    #[test]
-    fn test_span_batch_mixed_base_tx_roundtrip() {
-        let to = address!("0123456789012345678901234567890123456789");
-        let sig = Signature::test_signature();
-
-        let mut legacy = Vec::new();
-        TxEnvelope::Legacy(Signed::new_unchecked(
-            TxLegacy {
-                chain_id: Some(BASE_TX_CHAIN_ID),
-                nonce: 1,
-                gas_price: 1_000_000_000,
-                gas_limit: 21_000,
-                to: TxKind::Call(to),
-                value: U256::from(1u64),
-                input: bytes!("00"),
-            },
-            sig,
-            Default::default(),
-        ))
-        .encode_2718(&mut legacy);
-
-        let mut eip1559 = Vec::new();
-        TxEnvelope::Eip1559(Signed::new_unchecked(
-            TxEip1559 {
-                chain_id: BASE_TX_CHAIN_ID,
-                nonce: 2,
-                gas_limit: 50_000,
-                max_fee_per_gas: 5_000_000_000,
-                max_priority_fee_per_gas: 1_000_000_000,
-                to: TxKind::Call(to),
-                ..Default::default()
-            },
-            sig,
-            Default::default(),
-        ))
-        .encode_2718(&mut eip1559);
-
-        let mut eip7702 = Vec::new();
-        TxEnvelope::Eip7702(Signed::new_unchecked(
-            TxEip7702 {
-                to,
-                chain_id: BASE_TX_CHAIN_ID,
-                nonce: 3,
-                gas_limit: 60_000,
-                ..Default::default()
-            },
-            sig,
-            Default::default(),
-        ))
-        .encode_2718(&mut eip7702);
-
-        let aa_eoa = {
-            let mut tx = base_tx_body();
-            tx.nonce_sequence = 4;
-            base_tx_raw(tx, Bytes::from_static(&[0x01; 65]), Bytes::new())
-        };
-        let aa_named = {
-            let mut tx = base_tx_body();
-            tx.sender = Some(to);
-            tx.nonce_sequence = 5;
-            let mut sender_auth = to.as_slice().to_vec();
-            sender_auth.extend_from_slice(&[0x02; 16]);
-            base_tx_raw(tx, Bytes::from(sender_auth), Bytes::new())
-        };
-
-        assert_span_batch_roundtrip(
-            vec![Bytes::from(legacy), aa_eoa, Bytes::from(eip1559), aa_named, Bytes::from(eip7702)],
-            BASE_TX_CHAIN_ID,
-        );
     }
 }

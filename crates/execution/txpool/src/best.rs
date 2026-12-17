@@ -1,21 +1,17 @@
-//! Merged best-transaction iteration across the protocol pool, the Base transaction
-//! sidecar and the validity pool.
+//! Merged best-transaction iteration across the protocol and validity pools.
 
 use std::{
     collections::{BinaryHeap, VecDeque},
     sync::Arc,
 };
 
-use alloy_primitives::{
-    U256,
-    map::{HashMap, HashSet},
-};
+use alloy_primitives::map::{HashMap, HashSet};
 use reth_primitives_traits::transaction::error::InvalidTransactionError;
 use reth_transaction_pool::{
     BestTransactions, TransactionOrdering, ValidPoolTransaction, error::InvalidPoolTransactionError,
 };
 
-use crate::{BasePooledTx, BestTransactionPriority, PoolStore, two_d_nonce_pool::LaneId};
+use crate::{BasePooledTx, BestTransactionPriority, PoolStore, validity_pool::LaneId};
 
 /// A store's best-transactions iterator as the merge drives it.
 ///
@@ -172,8 +168,8 @@ enum Candidate {
 /// priority order under a single ordering.
 ///
 /// Each store yields a sender's transactions in nonce order, but a lane can
-/// straddle stores: a validity lane may continue a run the protocol pool or
-/// the sidecar holds the start of, and a standard store may hold queued
+/// straddle stores: a validity lane may continue a run the protocol pool
+/// starts, and the protocol pool may hold queued
 /// transactions right behind a validity run. The merge therefore releases a
 /// cross-store successor only once it has yielded the slot right before it,
 /// so the builder never sees nonce `n + 1` ahead of `n` however the two are
@@ -214,16 +210,15 @@ impl<T: BasePooledTx, O> MergeBestTransactions<T, O>
 where
     O: TransactionOrdering<Transaction = T>,
 {
-    /// Creates a merged iterator over the protocol pool, sidecar and validity
+    /// Creates a merged iterator over the protocol and validity
     /// pool iterators, in [`PoolStore::ALL`] order.
     pub(crate) fn new(
         protocol: BoxedBest<T>,
-        sidecar: BoxedBest<T>,
         validity: BoxedBest<T>,
         ordering: O,
         base_fee: u64,
     ) -> Self {
-        let sources = [protocol, sidecar, validity].map(|best| Source { best, head: None });
+        let sources = [protocol, validity].map(|best| Source { best, head: None });
         Self {
             sources,
             ordering,
@@ -238,7 +233,7 @@ where
     }
 
     /// Registers the validity lanes whose executable cursor sits past their
-    /// canonical anchor (see `TwoDNoncePool::lanes_ahead_of_state`), so their
+    /// canonical anchor (see `ValidityPool::lanes_ahead_of_state`), so their
     /// heads wait for the run in front of them to be yielded first.
     pub(crate) fn with_external_anchors(mut self, anchors: HashMap<LaneId, u64>) -> Self {
         self.external_anchors = anchors;
@@ -252,18 +247,12 @@ where
         self
     }
 
-    /// The nonce slot `transaction` occupies, with the protocol nonce as key
-    /// zero. Nonce-free transactions have no slot.
-    fn slot(transaction: &ValidPoolTransaction<T>) -> Option<(LaneId, u64)> {
-        if transaction.transaction.is_base_tx_nonce_free() {
-            return None;
-        }
-        let nonce_key = transaction.transaction.base_tx_nonce_channel_key().unwrap_or(U256::ZERO);
-        Some(((transaction.sender(), nonce_key), transaction.nonce()))
+    fn slot(transaction: &ValidPoolTransaction<T>) -> (LaneId, u64) {
+        (LaneId::Protocol(transaction.sender()), transaction.nonce())
     }
 
     fn in_lane(transaction: &ValidPoolTransaction<T>, lane_id: &LaneId) -> bool {
-        Self::slot(transaction).is_some_and(|(lane, _)| lane == *lane_id)
+        Self::slot(transaction).0 == *lane_id
     }
 
     /// The error a store is handed for a member whose lane predecessor was
@@ -306,17 +295,16 @@ where
         for index in 0..self.sources.len() {
             while self.sources[index].head.is_none() {
                 let Some(transaction) = self.sources[index].best.next() else { break };
-                if let Some((lane_id, nonce)) = Self::slot(&transaction) {
-                    if self.invalid_lanes.contains(&lane_id) {
-                        let kind = Self::predecessor_invalid(nonce);
-                        self.sources[index].best.mark_invalid(&transaction, kind);
-                        continue;
-                    }
-                    if index == PoolStore::Validity.index() && !self.released(lane_id, nonce) {
-                        self.deferred.push(lane_id, transaction);
-                        self.sources[index].best.hold_lane(&lane_id);
-                        continue;
-                    }
+                let (lane_id, nonce) = Self::slot(&transaction);
+                if self.invalid_lanes.contains(&lane_id) {
+                    let kind = Self::predecessor_invalid(nonce);
+                    self.sources[index].best.mark_invalid(&transaction, kind);
+                    continue;
+                }
+                if index == PoolStore::Validity.index() && !self.released(lane_id, nonce) {
+                    self.deferred.push(lane_id, transaction);
+                    self.sources[index].best.hold_lane(&lane_id);
+                    continue;
                 }
                 let priority = self.priority(&transaction);
                 self.sources[index].head = Some(Head { transaction, priority });
@@ -325,7 +313,7 @@ where
     }
 
     fn record_yielded(&mut self, transaction: &ValidPoolTransaction<T>) {
-        let Some((lane_id, nonce)) = Self::slot(transaction) else { return };
+        let (lane_id, nonce) = Self::slot(transaction);
         if self.straddles(&lane_id) {
             self.yielded.insert(lane_id, nonce);
         }
@@ -353,7 +341,7 @@ where
     fn pop_best(&mut self) -> Option<Arc<ValidPoolTransaction<T>>> {
         let mut best: Option<(Candidate, &BestTransactionPriority<O::PriorityValue>)> = None;
         // Ties go to the earlier candidate, so a protocol transaction wins over
-        // an equally ranked sidecar, validity, deferred or bridged one.
+        // an equally ranked validity, deferred or bridged one.
         let mut offer = |candidate, priority| {
             if best.is_none_or(|(_, current)| priority > current) {
                 best = Some((candidate, priority));
@@ -424,11 +412,7 @@ where
 {
     fn mark_invalid(&mut self, transaction: &Self::Item, kind: InvalidPoolTransactionError) {
         let owner = PoolStore::of(&transaction.transaction).index();
-        let Some((lane_id, _)) = Self::slot(transaction) else {
-            // A nonce-free transaction sequences nothing; only its own store hears of it.
-            self.sources[owner].best.mark_invalid(transaction, kind);
-            return;
-        };
+        let (lane_id, _) = Self::slot(transaction);
         // Nothing behind a dropped transaction can execute, whichever store
         // holds it: park the lane in its own store, drop and park the lane's
         // members buffered from or held for other stores, and refuse anything
@@ -471,15 +455,13 @@ mod tests {
         time::Instant,
     };
 
-    use alloy_consensus::{Transaction, transaction::Recovered};
+    use alloy_consensus::{SignableTransaction, Transaction, TxEip1559, transaction::Recovered};
     use alloy_eips::eip2718::Encodable2718;
-    use alloy_primitives::{Bytes, U256};
+    use alloy_primitives::U256;
     use alloy_signer::SignerSync;
     use alloy_signer_local::PrivateKeySigner;
     use base_common_chains::ChainConfig;
-    use base_common_consensus::{
-        BasePooledTransaction as ConsensusPooledTransaction, TxBase, TxBaseConstants, TxBaseSigned,
-    };
+    use base_common_consensus::BaseTxEnvelope;
     use reth_transaction_pool::{TransactionOrigin, identifier::TransactionId};
 
     use super::*;
@@ -511,15 +493,7 @@ mod tests {
 
     impl<T: BasePooledTx> BestTransactions for StaticBestTransactions<T> {
         fn mark_invalid(&mut self, transaction: &Self::Item, _kind: InvalidPoolTransactionError) {
-            let nonce_key = transaction.transaction.base_tx_nonce_channel_key();
-            self.transactions.retain(|candidate| {
-                if nonce_key.is_some() {
-                    candidate.sender() != transaction.sender()
-                        || candidate.transaction.base_tx_nonce_channel_key() != nonce_key
-                } else {
-                    candidate.sender() != transaction.sender()
-                }
-            });
+            self.transactions.retain(|candidate| candidate.sender() != transaction.sender());
         }
 
         fn no_updates(&mut self) {}
@@ -537,51 +511,33 @@ mod tests {
 
     fn signed_tx(
         signer: &PrivateKeySigner,
-        nonce_key: U256,
-        nonce_sequence: u64,
+        nonce: u64,
         max_priority_fee_per_gas: u128,
         max_fee_per_gas: u128,
     ) -> BasePooledTransaction {
-        signed_tx_with_received_at(
-            signer,
-            nonce_key,
-            nonce_sequence,
-            max_priority_fee_per_gas,
-            max_fee_per_gas,
-            0,
-        )
+        signed_tx_with_received_at(signer, nonce, max_priority_fee_per_gas, max_fee_per_gas, 0)
     }
 
     fn signed_tx_with_received_at(
         signer: &PrivateKeySigner,
-        nonce_key: U256,
-        nonce_sequence: u64,
+        nonce: u64,
         max_priority_fee_per_gas: u128,
         max_fee_per_gas: u128,
         received_at: u128,
     ) -> BasePooledTransaction {
-        let tx = TxBase {
+        let tx = TxEip1559 {
             chain_id: test_chain_id(),
-            sender: None,
-            nonce_key,
-            nonce_sequence,
-            valid_after: 0,
-            valid_before: 0,
+            nonce,
             max_priority_fee_per_gas,
             max_fee_per_gas,
             gas_limit: 50_000,
-            account_changes: Vec::new(),
-            calls: Vec::new(),
-            metadata: Bytes::new(),
-            payer: None,
+            ..Default::default()
         };
-        let signature = signer.sign_hash_sync(&tx.sender_signature_hash()).unwrap();
-        let signed =
-            TxBaseSigned::new(tx, Bytes::from(signature.as_bytes().to_vec()), Bytes::new());
-        let pooled = ConsensusPooledTransaction::Base(signed);
+        let signature = signer.sign_hash_sync(&tx.signature_hash()).unwrap();
+        let pooled = BaseTxEnvelope::Eip1559(tx.into_signed(signature));
         let encoded_length = pooled.encode_2718_len();
         BasePooledTransaction::new_with_received_at(
-            Recovered::new_unchecked(pooled.into(), signer.address()),
+            Recovered::new_unchecked(pooled, signer.address()),
             encoded_length,
             received_at,
         )
@@ -608,54 +564,17 @@ mod tests {
     }
 
     #[test]
-    fn prefers_higher_effective_tip_across_protocol_and_sidecar() {
-        let protocol = valid_pool_transaction(signed_tx(&signer(), U256::ZERO, 0, 1, 100));
-        let sidecar = valid_pool_transaction(signed_tx(&signer(), U256::from(1), 0, 50, 50));
-        let sidecar_hash = *sidecar.hash();
-
-        let mut merged = MergeBestTransactions::new(
-            Box::new(StaticBestTransactions::new(vec![protocol])),
-            Box::new(StaticBestTransactions::new(vec![sidecar])),
-            Box::new(StaticBestTransactions::new(Vec::new())),
-            BaseOrdering::coinbase_tip(),
-            10,
-        );
-
-        assert_eq!(merged.next().map(|transaction| *transaction.hash()), Some(sidecar_hash));
-    }
-
-    #[test]
-    fn skips_underpriced_sidecar_transactions_for_current_base_fee() {
-        let sidecar = valid_pool_transaction(signed_tx(&signer(), U256::from(7), 0, 5, 5));
-
-        let mut merged = MergeBestTransactions::new(
-            Box::new(StaticBestTransactions::new(Vec::new())),
-            Box::new(StaticBestTransactions::new(vec![sidecar])),
-            Box::new(StaticBestTransactions::new(Vec::new())),
-            BaseOrdering::coinbase_tip(),
-            10,
-        );
-
-        assert!(merged.next().is_none());
-    }
-
-    #[test]
-    fn respects_timestamp_ordering_across_protocol_and_sidecar() {
+    fn respects_timestamp_ordering_across_protocol_and_validity() {
         let older_protocol =
-            valid_pool_transaction(signed_tx_with_received_at(&signer(), U256::ZERO, 0, 1, 100, 1));
-        let newer_sidecar = valid_pool_transaction(signed_tx_with_received_at(
-            &signer(),
-            U256::from(9),
-            0,
-            50,
-            50,
-            2,
-        ));
+            valid_pool_transaction(signed_tx_with_received_at(&signer(), 0, 1, 100, 1));
+        let newer_validity = valid_pool_transaction(
+            signed_tx_with_received_at(&signer(), 0, 50, 50, 2)
+                .with_validity_predicates(expiry_predicates()),
+        );
 
         let mut merged = MergeBestTransactions::new(
             Box::new(StaticBestTransactions::new(vec![Arc::clone(&older_protocol)])),
-            Box::new(StaticBestTransactions::new(vec![newer_sidecar])),
-            Box::new(StaticBestTransactions::new(Vec::new())),
+            Box::new(StaticBestTransactions::new(vec![newer_validity])),
             BaseOrdering::timestamp(),
             10,
         );
@@ -667,53 +586,21 @@ mod tests {
     #[test]
     fn equal_priority_prefers_earlier_submission_timestamp() {
         let now = Instant::now();
-        let older_protocol =
-            valid_pool_transaction_at(signed_tx(&signer(), U256::ZERO, 0, 10, 100), now);
-        let newer_sidecar = valid_pool_transaction_at(
-            signed_tx(&signer(), U256::from(17), 0, 10, 100),
+        let older_protocol = valid_pool_transaction_at(signed_tx(&signer(), 0, 10, 100), now);
+        let newer_validity = valid_pool_transaction_at(
+            signed_tx(&signer(), 0, 10, 100),
             now + std::time::Duration::from_secs(1),
         );
         let older_hash = *older_protocol.hash();
 
         let mut merged = MergeBestTransactions::new(
             Box::new(StaticBestTransactions::new(vec![older_protocol])),
-            Box::new(StaticBestTransactions::new(vec![newer_sidecar])),
-            Box::new(StaticBestTransactions::new(Vec::new())),
+            Box::new(StaticBestTransactions::new(vec![newer_validity])),
             BaseOrdering::coinbase_tip(),
             10,
         );
 
         assert_eq!(merged.next().map(|transaction| *transaction.hash()), Some(older_hash));
-    }
-
-    #[test]
-    fn mark_invalid_clears_cached_protocol_transaction() {
-        let signer = signer();
-        let protocol = vec![
-            valid_pool_transaction(signed_tx(&signer, U256::ZERO, 0, 1_200, 1_200)),
-            valid_pool_transaction(signed_tx(&signer, U256::ZERO, 1, 900, 900)),
-        ];
-        let sidecar =
-            vec![valid_pool_transaction(signed_tx(&signer, U256::from(1), 0, 1_000, 1_000))];
-
-        let mut merged = MergeBestTransactions::new(
-            Box::new(StaticBestTransactions::new(protocol)),
-            Box::new(StaticBestTransactions::new(sidecar)),
-            Box::new(StaticBestTransactions::new(Vec::new())),
-            BaseOrdering::coinbase_tip(),
-            0,
-        );
-
-        let first = merged.next().expect("expected protocol transaction");
-        assert_eq!(first.transaction.base_tx_nonce_channel_key(), None);
-        assert_eq!(first.nonce(), 0);
-
-        let second = merged.next().expect("expected sidecar transaction");
-        assert_eq!(second.transaction.base_tx_nonce_channel_key(), Some(U256::from(1)));
-
-        merged.mark_invalid(&first, InvalidPoolTransactionError::Underpriced);
-
-        assert!(merged.next().is_none());
     }
 
     fn expiry_predicates() -> Vec<ValidityPredicate> {
@@ -723,7 +610,7 @@ mod tests {
         }]
     }
 
-    /// Bridged runs on nonce key zero served from `members`, given in nonce
+    /// Bridged protocol runs served from `members`, given in nonce
     /// order per lane, counting every read in `reads`.
     fn bridged_runs(
         members: Vec<Arc<ValidPoolTransaction<BasePooledTransaction>>>,
@@ -732,7 +619,7 @@ mod tests {
         let mut next = HashMap::default();
         let mut slots: HashMap<_, _> = HashMap::default();
         for member in members {
-            let lane_id = (member.sender(), U256::ZERO);
+            let lane_id = LaneId::Protocol(member.sender());
             next.entry(lane_id).or_insert_with(|| member.nonce());
             slots.insert((lane_id, member.nonce()), member);
         }
@@ -746,17 +633,14 @@ mod tests {
 
     #[test]
     fn merges_every_store_by_priority() {
-        let protocol = valid_pool_transaction(signed_tx(&signer(), U256::ZERO, 0, 100, 100));
-        let sidecar = valid_pool_transaction(signed_tx(&signer(), U256::from(1), 0, 300, 300));
+        let protocol = valid_pool_transaction(signed_tx(&signer(), 0, 100, 100));
         let validity = valid_pool_transaction(
-            signed_tx(&signer(), U256::ZERO, 0, 200, 200)
-                .with_validity_predicates(expiry_predicates()),
+            signed_tx(&signer(), 0, 200, 200).with_validity_predicates(expiry_predicates()),
         );
-        let expected = [*sidecar.hash(), *validity.hash(), *protocol.hash()];
+        let expected = [*validity.hash(), *protocol.hash()];
 
         let merged = MergeBestTransactions::new(
             Box::new(StaticBestTransactions::new(vec![protocol])),
-            Box::new(StaticBestTransactions::new(vec![sidecar])),
             Box::new(StaticBestTransactions::new(vec![validity])),
             BaseOrdering::coinbase_tip(),
             0,
@@ -768,17 +652,14 @@ mod tests {
 
     #[test]
     fn equal_priority_prefers_the_earlier_store() {
-        let protocol = valid_pool_transaction(signed_tx(&signer(), U256::ZERO, 0, 100, 100));
-        let sidecar = valid_pool_transaction(signed_tx(&signer(), U256::from(1), 0, 100, 100));
+        let protocol = valid_pool_transaction(signed_tx(&signer(), 0, 100, 100));
         let validity = valid_pool_transaction(
-            signed_tx(&signer(), U256::ZERO, 0, 100, 100)
-                .with_validity_predicates(expiry_predicates()),
+            signed_tx(&signer(), 0, 100, 100).with_validity_predicates(expiry_predicates()),
         );
-        let expected = [*protocol.hash(), *sidecar.hash(), *validity.hash()];
+        let expected = [*protocol.hash(), *validity.hash()];
 
         let merged = MergeBestTransactions::new(
             Box::new(StaticBestTransactions::new(vec![protocol])),
-            Box::new(StaticBestTransactions::new(vec![sidecar])),
             Box::new(StaticBestTransactions::new(vec![validity])),
             BaseOrdering::coinbase_tip(),
             0,
@@ -791,21 +672,20 @@ mod tests {
     #[test]
     fn validity_successor_waits_for_the_standard_predecessor_it_outbids() {
         let signer = signer();
-        let protocol = valid_pool_transaction(signed_tx(&signer, U256::ZERO, 0, 1, 1_000));
+        let protocol = valid_pool_transaction(signed_tx(&signer, 0, 1, 1_000));
         let validity: Vec<_> = [(1, 900), (2, 800)]
             .map(|(nonce, tip)| {
                 valid_pool_transaction(
-                    signed_tx(&signer, U256::ZERO, nonce, tip, 1_000)
+                    signed_tx(&signer, nonce, tip, 1_000)
                         .with_validity_predicates(expiry_predicates()),
                 )
             })
             .into();
         let expected = [*protocol.hash(), *validity[0].hash(), *validity[1].hash()];
-        let lane = (signer.address(), U256::ZERO);
+        let lane = LaneId::Protocol(signer.address());
         let build = |protocol, validity| {
             MergeBestTransactions::new(
                 Box::new(StaticBestTransactions::new(protocol)),
-                Box::new(StaticBestTransactions::new(Vec::new())),
                 Box::new(StaticBestTransactions::new(validity)),
                 BaseOrdering::coinbase_tip(),
                 0,
@@ -833,19 +713,16 @@ mod tests {
     fn a_waiting_validity_head_does_not_hold_back_other_validity_lanes() {
         let waiting = signer();
         let other = signer();
-        let protocol = valid_pool_transaction(signed_tx(&waiting, U256::ZERO, 0, 1, 1_000));
+        let protocol = valid_pool_transaction(signed_tx(&waiting, 0, 1, 1_000));
         let waiting_validity = valid_pool_transaction(
-            signed_tx(&waiting, U256::ZERO, 1, 900, 1_000)
-                .with_validity_predicates(expiry_predicates()),
+            signed_tx(&waiting, 1, 900, 1_000).with_validity_predicates(expiry_predicates()),
         );
         let other_validity = valid_pool_transaction(
-            signed_tx(&other, U256::ZERO, 0, 500, 1_000)
-                .with_validity_predicates(expiry_predicates()),
+            signed_tx(&other, 0, 500, 1_000).with_validity_predicates(expiry_predicates()),
         );
         let build = |protocol| {
             MergeBestTransactions::new(
                 Box::new(StaticBestTransactions::new(protocol)),
-                Box::new(StaticBestTransactions::new(Vec::new())),
                 Box::new(StaticBestTransactions::new(vec![
                     Arc::clone(&waiting_validity),
                     Arc::clone(&other_validity),
@@ -853,7 +730,7 @@ mod tests {
                 BaseOrdering::coinbase_tip(),
                 0,
             )
-            .with_external_anchors(HashMap::from_iter([((waiting.address(), U256::ZERO), 0)]))
+            .with_external_anchors(HashMap::from_iter([(LaneId::Protocol(waiting.address()), 0)]))
         };
 
         // The waiting head is set aside; the other lane and the predecessor
@@ -877,45 +754,17 @@ mod tests {
     }
 
     #[test]
-    fn channel_validity_successor_waits_for_the_sidecar_predecessor() {
-        let signer = signer();
-        let channel = U256::from(3);
-        let sidecar = valid_pool_transaction(signed_tx(&signer, channel, 0, 1, 1_000));
-        let validity = valid_pool_transaction(
-            signed_tx(&signer, channel, 1, 900, 1_000)
-                .with_validity_predicates(expiry_predicates()),
-        );
-        let expected = [*sidecar.hash(), *validity.hash()];
-
-        let merged = MergeBestTransactions::new(
-            Box::new(StaticBestTransactions::new(Vec::new())),
-            Box::new(StaticBestTransactions::new(vec![sidecar])),
-            Box::new(StaticBestTransactions::new(vec![validity])),
-            BaseOrdering::coinbase_tip(),
-            0,
-        )
-        .with_external_anchors(HashMap::from_iter([((signer.address(), channel), 0)]));
-
-        let order: Vec<_> = merged.map(|transaction| *transaction.hash()).collect();
-        assert_eq!(order, expected);
-    }
-
-    #[test]
     fn bridged_standard_descendants_follow_the_validity_run_they_wait_for() {
         let signer = signer();
         let validity = valid_pool_transaction(
-            signed_tx(&signer, U256::ZERO, 0, 1, 1_000)
-                .with_validity_predicates(expiry_predicates()),
+            signed_tx(&signer, 0, 1, 1_000).with_validity_predicates(expiry_predicates()),
         );
         let descendants: Vec<_> = [(1, 900), (2, 950)]
-            .map(|(nonce, tip)| {
-                valid_pool_transaction(signed_tx(&signer, U256::ZERO, nonce, tip, 1_000))
-            })
+            .map(|(nonce, tip)| valid_pool_transaction(signed_tx(&signer, nonce, tip, 1_000)))
             .into();
         let expected = [*validity.hash(), *descendants[0].hash(), *descendants[1].hash()];
         let build = |validity: Vec<_>| {
             MergeBestTransactions::new(
-                Box::new(StaticBestTransactions::new(Vec::new())),
                 Box::new(StaticBestTransactions::new(Vec::new())),
                 Box::new(StaticBestTransactions::new(validity)),
                 BaseOrdering::coinbase_tip(),
@@ -943,16 +792,14 @@ mod tests {
         const BASE_FEE: u64 = 100;
         let signer = signer();
         let validity = valid_pool_transaction(
-            signed_tx(&signer, U256::ZERO, 0, 1, 1_000)
-                .with_validity_predicates(expiry_predicates()),
+            signed_tx(&signer, 0, 1, 1_000).with_validity_predicates(expiry_predicates()),
         );
         // A deep run queued behind the validity head, priced below the base fee.
         let run: Vec<_> = (1..=100)
-            .map(|nonce| valid_pool_transaction(signed_tx(&signer, U256::ZERO, nonce, 1, 50)))
+            .map(|nonce| valid_pool_transaction(signed_tx(&signer, nonce, 1, 50)))
             .collect();
         let build = |validity: Vec<_>, reads: &Arc<AtomicUsize>| {
             MergeBestTransactions::new(
-                Box::new(StaticBestTransactions::new(Vec::new())),
                 Box::new(StaticBestTransactions::new(Vec::new())),
                 Box::new(StaticBestTransactions::new(validity)),
                 BaseOrdering::coinbase_tip(),
@@ -983,56 +830,27 @@ mod tests {
     }
 
     #[test]
-    fn marking_a_nonce_free_transaction_invalid_keeps_another_nonce_free_head() {
-        let nonce_free = |tip| {
-            valid_pool_transaction(signed_tx(
-                &signer(),
-                TxBaseConstants::NONCE_KEY_MAX,
-                0,
-                tip,
-                1_000,
-            ))
-        };
-        let (first, second) = (nonce_free(900), nonce_free(800));
-        assert!(first.transaction.is_base_tx_nonce_free());
-        let second_hash = *second.hash();
-        let mut merged = MergeBestTransactions::new(
-            Box::new(StaticBestTransactions::new(Vec::new())),
-            Box::new(StaticBestTransactions::new(vec![first, second])),
-            Box::new(StaticBestTransactions::new(Vec::new())),
-            BaseOrdering::coinbase_tip(),
-            0,
-        );
-        let head = merged.next().expect("first nonce-free transaction");
-        merged.mark_invalid(&head, InvalidPoolTransactionError::Underpriced);
-        assert_eq!(merged.next().map(|transaction| *transaction.hash()), Some(second_hash));
-    }
-
-    #[test]
     fn invalidating_a_validity_transaction_parks_its_lane_in_every_store() {
-        // Validity lane (A, 0) holds nonces 0 and 1; a static protocol source
+        // Sender A's validity lane holds nonces 0 and 1; a static protocol source
         // offers nonce 2 of the same lane and a transaction in another lane.
         let signer_a = signer();
         let other = PrivateKeySigner::random();
         let validity = vec![
             valid_pool_transaction(
-                signed_tx(&signer_a, U256::ZERO, 0, 500, 500)
-                    .with_validity_predicates(expiry_predicates()),
+                signed_tx(&signer_a, 0, 500, 500).with_validity_predicates(expiry_predicates()),
             ),
             valid_pool_transaction(
-                signed_tx(&signer_a, U256::ZERO, 1, 400, 400)
-                    .with_validity_predicates(expiry_predicates()),
+                signed_tx(&signer_a, 1, 400, 400).with_validity_predicates(expiry_predicates()),
             ),
         ];
         let protocol = vec![
-            valid_pool_transaction(signed_tx(&signer_a, U256::ZERO, 2, 100, 100)),
-            valid_pool_transaction(signed_tx(&other, U256::ZERO, 0, 50, 50)),
+            valid_pool_transaction(signed_tx(&signer_a, 2, 100, 100)),
+            valid_pool_transaction(signed_tx(&other, 0, 50, 50)),
         ];
         let other_hash = *protocol[1].hash();
 
         let mut merged = MergeBestTransactions::new(
             Box::new(StaticBestTransactions::new(protocol)),
-            Box::new(StaticBestTransactions::new(Vec::new())),
             Box::new(StaticBestTransactions::new(validity)),
             BaseOrdering::coinbase_tip(),
             0,
@@ -1060,28 +878,26 @@ mod tests {
             PrivateKeySigner::random(),
         );
         let protocol = vec![
-            valid_pool_transaction(signed_tx(&a, U256::ZERO, 0, 300, 300)),
-            valid_pool_transaction(signed_tx(&b, U256::ZERO, 0, 95, 95)),
-            valid_pool_transaction(signed_tx(&c, U256::ZERO, 0, 50, 50)),
+            valid_pool_transaction(signed_tx(&a, 0, 300, 300)),
+            valid_pool_transaction(signed_tx(&b, 0, 95, 95)),
+            valid_pool_transaction(signed_tx(&c, 0, 50, 50)),
         ];
         let validity = vec![
             valid_pool_transaction(
-                signed_tx(&d, U256::ZERO, 0, 200, 200)
-                    .with_validity_predicates(expiry_predicates()),
+                signed_tx(&d, 0, 200, 200).with_validity_predicates(expiry_predicates()),
             ),
             valid_pool_transaction(
-                signed_tx(&a, U256::ZERO, 1, 90, 90).with_validity_predicates(expiry_predicates()),
+                signed_tx(&a, 1, 90, 90).with_validity_predicates(expiry_predicates()),
             ),
             valid_pool_transaction(
-                signed_tx(&a, U256::ZERO, 2, 80, 80).with_validity_predicates(expiry_predicates()),
+                signed_tx(&a, 2, 80, 80).with_validity_predicates(expiry_predicates()),
             ),
         ];
         let (b0, c0, d0) = (*protocol[1].hash(), *protocol[2].hash(), *validity[0].hash());
-        let anchors = HashMap::from_iter([((a.address(), U256::ZERO), 0)]);
+        let anchors = HashMap::from_iter([(LaneId::Protocol(a.address()), 0)]);
 
         let mut merged = MergeBestTransactions::new(
             Box::new(StaticBestTransactions::new(protocol)),
-            Box::new(StaticBestTransactions::new(Vec::new())),
             Box::new(StaticBestTransactions::new(validity)),
             BaseOrdering::coinbase_tip(),
             0,
@@ -1109,17 +925,15 @@ mod tests {
         let (a, b, c) = (signer(), PrivateKeySigner::random(), PrivateKeySigner::random());
         let validity = vec![
             valid_pool_transaction(
-                signed_tx(&a, U256::ZERO, 0, 900, 900)
-                    .with_validity_predicates(expiry_predicates()),
+                signed_tx(&a, 0, 900, 900).with_validity_predicates(expiry_predicates()),
             ),
             valid_pool_transaction(
-                signed_tx(&b, U256::ZERO, 0, 800, 800)
-                    .with_validity_predicates(expiry_predicates()),
+                signed_tx(&b, 0, 800, 800).with_validity_predicates(expiry_predicates()),
             ),
         ];
-        let child_a = valid_pool_transaction(signed_tx(&a, U256::ZERO, 1, 10, 10));
-        let child_b = valid_pool_transaction(signed_tx(&b, U256::ZERO, 1, 30, 30));
-        let standard_c = valid_pool_transaction(signed_tx(&c, U256::ZERO, 0, 20, 20));
+        let child_a = valid_pool_transaction(signed_tx(&a, 1, 10, 10));
+        let child_b = valid_pool_transaction(signed_tx(&b, 1, 30, 30));
+        let standard_c = valid_pool_transaction(signed_tx(&c, 0, 20, 20));
         let expected = vec![
             *validity[0].hash(),
             *validity[1].hash(),
@@ -1131,7 +945,6 @@ mod tests {
 
         let merged = MergeBestTransactions::new(
             Box::new(StaticBestTransactions::new(vec![standard_c])),
-            Box::new(StaticBestTransactions::new(Vec::new())),
             Box::new(StaticBestTransactions::new(validity)),
             BaseOrdering::coinbase_tip(),
             0,

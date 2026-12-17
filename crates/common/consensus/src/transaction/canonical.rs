@@ -28,10 +28,7 @@ mod tests {
     use alloy_primitives::{Address, Bytes, Signature, U256};
 
     use super::*;
-    use crate::{
-        BaseTxEnvelope,
-        test_utils::{sample_deposit, sample_signed_base_tx},
-    };
+    use crate::{BaseTxEnvelope, test_utils::sample_deposit};
 
     fn canonical_transactions() -> Vec<BaseTxEnvelope> {
         let signature = Signature::test_signature();
@@ -89,7 +86,6 @@ mod tests {
             .into_signed(signature)
             .into(),
             sample_deposit().into(),
-            BaseTxEnvelope::Base(sample_signed_base_tx(false)),
         ]
     }
 

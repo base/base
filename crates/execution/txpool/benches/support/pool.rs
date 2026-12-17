@@ -8,7 +8,7 @@ use base_common_consensus::BasePrimitives;
 use base_execution_chainspec::BaseChainSpec;
 use base_execution_evm::BaseEvmConfig;
 use base_execution_txpool::{
-    BaseL1BlockInfo, BaseOrdering, BaseTransactionPool, BaseTransactionValidator, GuardLimits,
+    BaseL1BlockInfo, BaseOrdering, BaseTransactionPool, BaseTransactionValidator,
 };
 use base_test_utils::build_test_genesis_everest;
 use reth_provider::test_utils::MockEthProvider;
@@ -54,5 +54,5 @@ pub(crate) fn build_pool(queued_limit: usize) -> (BenchPool, Client) {
     };
     let ordering = BaseOrdering::default();
     let pool = Pool::new(validator, ordering.clone(), blob_store, config);
-    (BaseTransactionPool::new(pool, ordering).with_guard_limits(GuardLimits::default()), client)
+    (BaseTransactionPool::new(pool, ordering), client)
 }

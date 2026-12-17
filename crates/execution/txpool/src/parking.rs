@@ -6,7 +6,7 @@ use std::{
 };
 
 use alloy_primitives::{
-    Address, B256, TxHash, U256,
+    Address, B256, TxHash,
     map::{HashMap, hash_map::Entry},
 };
 use reth_transaction_pool::{
@@ -26,8 +26,6 @@ use crate::{
 pub struct BestTransactionLane {
     /// Transaction sender whose nonces define the lane.
     pub sender: Address,
-    /// Nonce channel key, with zero representing the protocol nonce lane.
-    pub nonce_key: U256,
 }
 
 /// Iteration-local state for a sequential transaction lane.
@@ -45,17 +43,12 @@ where
 }
 
 impl BestTransactionLane {
-    /// Returns the sequential lane for a transaction, or `None` for an independent nonce-free
-    /// Base transaction.
+    /// Returns the sender's protocol nonce lane.
     pub fn for_transaction<T>(transaction: &Arc<ValidPoolTransaction<T>>) -> Option<Self>
     where
         T: BasePooledTx,
     {
-        let nonce_key = transaction.transaction.base_tx_nonce_channel_key();
-        if nonce_key.is_none() && transaction.transaction.is_base_tx_nonce_free() {
-            return None;
-        }
-        Some(Self { sender: transaction.sender(), nonce_key: nonce_key.unwrap_or_default() })
+        Some(Self { sender: transaction.sender() })
     }
 }
 
@@ -498,14 +491,12 @@ where
 mod tests {
     use std::{collections::VecDeque, time::Instant};
 
+    use alloy_consensus::{SignableTransaction, TxEip1559};
     use alloy_eips::eip2718::Encodable2718;
-    use alloy_primitives::Bytes;
     use alloy_signer::SignerSync;
     use alloy_signer_local::PrivateKeySigner;
     use base_common_chains::ChainConfig;
-    use base_common_consensus::{
-        BasePooledTransaction as ConsensusPooledTransaction, TxBase, TxBaseConstants, TxBaseSigned,
-    };
+    use base_common_consensus::BaseTxEnvelope;
     use reth_primitives_traits::Recovered;
     use reth_transaction_pool::{TransactionOrigin, identifier::TransactionId};
 
@@ -536,9 +527,8 @@ mod tests {
     impl BestTransactions for StaticBestTransactions {
         fn mark_invalid(&mut self, transaction: &Self::Item, _kind: InvalidPoolTransactionError) {
             let lane = BestTransactionLane::for_transaction(transaction);
-            self.transactions.retain(|candidate| {
-                BestTransactionLane::for_transaction(candidate) != lane || lane.is_none()
-            });
+            self.transactions
+                .retain(|candidate| BestTransactionLane::for_transaction(candidate) != lane);
         }
 
         fn no_updates(&mut self) {}
@@ -548,31 +538,22 @@ mod tests {
 
     fn transaction(
         signer: &PrivateKeySigner,
-        nonce_key: U256,
         nonce: u64,
         priority_fee: u128,
     ) -> Arc<ValidPoolTransaction<BasePooledTransaction>> {
-        let tx = TxBase {
+        let tx = TxEip1559 {
             chain_id: ChainConfig::mainnet().chain_id,
-            sender: None,
-            nonce_key,
-            nonce_sequence: nonce,
-            valid_after: 0,
-            valid_before: u64::from(nonce_key == TxBaseConstants::NONCE_KEY_MAX),
+            nonce,
             max_priority_fee_per_gas: priority_fee,
             max_fee_per_gas: priority_fee + 10,
             gas_limit: 50_000,
-            account_changes: Vec::new(),
-            calls: Vec::new(),
-            metadata: Bytes::new(),
-            payer: None,
+            ..Default::default()
         };
-        let signature = signer.sign_hash_sync(&tx.sender_signature_hash()).unwrap();
-        let signed = TxBaseSigned::new(tx, Bytes::from(signature.as_bytes()), Bytes::new());
-        let pooled = ConsensusPooledTransaction::Base(signed);
+        let signature = signer.sign_hash_sync(&tx.signature_hash()).unwrap();
+        let pooled = BaseTxEnvelope::Eip1559(tx.into_signed(signature));
         let encoded_length = pooled.encode_2718_len();
         let transaction = BasePooledTransaction::new(
-            Recovered::new_unchecked(pooled.into(), signer.address()),
+            Recovered::new_unchecked(pooled, signer.address()),
             encoded_length,
         );
         Arc::new(ValidPoolTransaction {
@@ -590,10 +571,10 @@ mod tests {
         let parent_signer = PrivateKeySigner::random();
         let trigger_signer = PrivateKeySigner::random();
         let low_signer = PrivateKeySigner::random();
-        let parent = transaction(&parent_signer, U256::ZERO, 0, 100);
-        let child = transaction(&parent_signer, U256::ZERO, 1, 90);
-        let trigger = transaction(&trigger_signer, U256::ZERO, 0, 50);
-        let low = transaction(&low_signer, U256::ZERO, 0, 1);
+        let parent = transaction(&parent_signer, 0, 100);
+        let child = transaction(&parent_signer, 1, 90);
+        let trigger = transaction(&trigger_signer, 0, 50);
+        let low = transaction(&low_signer, 0, 1);
         let parent_hash = *parent.hash();
 
         let inner = StaticBestTransactions::new(vec![
@@ -617,43 +598,12 @@ mod tests {
     }
 
     #[test]
-    fn finite_channels_and_nonce_free_transactions_are_independent() {
-        let signer = PrivateKeySigner::random();
-        let channel_one = U256::from(1);
-        let channel_two = U256::from(2);
-        let parent = transaction(&signer, channel_one, 0, 100);
-        let child = transaction(&signer, channel_one, 1, 90);
-        let other_channel = transaction(&signer, channel_two, 0, 50);
-        let nonce_free = transaction(&signer, TxBaseConstants::NONCE_KEY_MAX, 0, 40);
-        let parent_hash = *parent.hash();
-
-        let inner = StaticBestTransactions::new(vec![
-            Arc::clone(&parent),
-            Arc::clone(&child),
-            Arc::clone(&other_channel),
-            Arc::clone(&nonce_free),
-        ]);
-        let mut best = ParkedBestTransactions::new(inner, BaseOrdering::coinbase_tip(), 0);
-
-        assert_eq!(best.next().unwrap().hash(), parent.hash());
-        best.park(&parent);
-        assert_eq!(best.next().unwrap().hash(), other_channel.hash());
-        best.mark_committed(&other_channel);
-        assert_eq!(best.next().unwrap().hash(), nonce_free.hash());
-        best.mark_committed(&nonce_free);
-        assert!(best.promote(parent_hash));
-        assert_eq!(best.next().unwrap().hash(), parent.hash());
-        best.mark_committed(&parent);
-        assert_eq!(best.next().unwrap().hash(), child.hash());
-    }
-
-    #[test]
     fn discarding_parked_head_excludes_its_lane_for_the_iteration() {
         let parent_signer = PrivateKeySigner::random();
         let other_signer = PrivateKeySigner::random();
-        let parent = transaction(&parent_signer, U256::ZERO, 0, 100);
-        let child = transaction(&parent_signer, U256::ZERO, 1, 90);
-        let other = transaction(&other_signer, U256::ZERO, 0, 1);
+        let parent = transaction(&parent_signer, 0, 100);
+        let child = transaction(&parent_signer, 1, 90);
+        let other = transaction(&other_signer, 0, 1);
         let parent_hash = *parent.hash();
         let inner =
             StaticBestTransactions::new(vec![Arc::clone(&parent), child, Arc::clone(&other)]);
@@ -669,7 +619,7 @@ mod tests {
     #[test]
     fn invalidating_lane_excludes_its_ready_transactions() {
         let signer = PrivateKeySigner::random();
-        let transaction = transaction(&signer, U256::from(1), 0, 100);
+        let transaction = transaction(&signer, 0, 100);
         let lane = BestTransactionLane::for_transaction(&transaction).unwrap();
         let inner = StaticBestTransactions::new(Vec::new());
         let mut best = ParkedBestTransactions::new(inner, BaseOrdering::coinbase_tip(), 0);
@@ -686,9 +636,9 @@ mod tests {
         let invalid_signer = PrivateKeySigner::random();
         let high_signer = PrivateKeySigner::random();
         let low_signer = PrivateKeySigner::random();
-        let invalid = transaction(&invalid_signer, U256::ZERO, 0, 100);
-        let high = transaction(&high_signer, U256::ZERO, 0, 90);
-        let low = transaction(&low_signer, U256::ZERO, 0, 10);
+        let invalid = transaction(&invalid_signer, 0, 100);
+        let high = transaction(&high_signer, 0, 90);
+        let low = transaction(&low_signer, 0, 10);
         let invalid_lane = BestTransactionLane::for_transaction(&invalid).unwrap();
         let inner = StaticBestTransactions::new(Vec::new());
         let mut best = ParkedBestTransactions::new(inner, BaseOrdering::coinbase_tip(), 0);
@@ -707,7 +657,7 @@ mod tests {
     #[test]
     fn discarding_parked_member_of_invalidated_lane_is_a_no_op() {
         let signer = PrivateKeySigner::random();
-        let parked = transaction(&signer, U256::from(1), 0, 100);
+        let parked = transaction(&signer, 0, 100);
         let lane = BestTransactionLane::for_transaction(&parked).unwrap();
         let inner = StaticBestTransactions::new(vec![Arc::clone(&parked)]);
         let mut best = ParkedBestTransactions::new(inner, BaseOrdering::coinbase_tip(), 0);
@@ -724,8 +674,8 @@ mod tests {
     fn invalidating_lane_discards_only_its_parked_transactions() {
         let invalid_signer = PrivateKeySigner::random();
         let other_signer = PrivateKeySigner::random();
-        let invalid_parked = transaction(&invalid_signer, U256::from(1), 0, 100);
-        let other_parked = transaction(&other_signer, U256::ZERO, 0, 90);
+        let invalid_parked = transaction(&invalid_signer, 0, 100);
+        let other_parked = transaction(&other_signer, 0, 90);
         let invalid_lane = BestTransactionLane::for_transaction(&invalid_parked).unwrap();
         let inner = StaticBestTransactions::new(vec![
             Arc::clone(&invalid_parked),
@@ -749,10 +699,10 @@ mod tests {
     fn parked_yielded_head_buffers_only_its_successor_before_other_lanes() {
         let parked_signer = PrivateKeySigner::random();
         let other_signer = PrivateKeySigner::random();
-        let head = transaction(&parked_signer, U256::ZERO, 0, 100);
+        let head = transaction(&parked_signer, 0, 100);
         let children: Vec<_> =
-            (1..=5).map(|nonce| transaction(&parked_signer, U256::ZERO, nonce, 90)).collect();
-        let other = transaction(&other_signer, U256::ZERO, 0, 50);
+            (1..=5).map(|nonce| transaction(&parked_signer, nonce, 90)).collect();
+        let other = transaction(&other_signer, 0, 50);
         let mut source = vec![Arc::clone(&head)];
         source.extend(children.iter().cloned());
         source.push(Arc::clone(&other));
@@ -782,11 +732,10 @@ mod tests {
         let held_signer = PrivateKeySigner::random();
         let other_signer = PrivateKeySigner::random();
         let late_signer = PrivateKeySigner::random();
-        let held = transaction(&held_signer, U256::ZERO, 0, 100);
-        let other = transaction(&other_signer, U256::ZERO, 0, 50);
-        let late = transaction(&late_signer, U256::ZERO, 0, 10);
-        let children: Vec<_> =
-            (1..=2).map(|nonce| transaction(&held_signer, U256::ZERO, nonce, 5)).collect();
+        let held = transaction(&held_signer, 0, 100);
+        let other = transaction(&other_signer, 0, 50);
+        let late = transaction(&late_signer, 0, 10);
+        let children: Vec<_> = (1..=2).map(|nonce| transaction(&held_signer, nonce, 5)).collect();
         let mut source = vec![Arc::clone(&held), Arc::clone(&other), Arc::clone(&late)];
         source.extend(children.iter().cloned());
         let mut best = ParkedBestTransactions::new(

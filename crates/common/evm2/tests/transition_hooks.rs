@@ -1,10 +1,10 @@
 //! Transition-block hook tests for `base-common-evm2`.
 //!
-//! Validates the Canyon create2-deployer, Denim `BaseTime`, and Everest Base transaction
-//! system-account irregular state transitions applied by
+//! Validates the Canyon create2-deployer and Denim `BaseTime`
+//! irregular state transitions applied by
 //! [`BaseBlockExecutor::apply_transition_hooks`]: their fork gating, the state they install, and
 //! their idempotency. Each hook's parity with the revm reference (`base-common-evm`'s
-//! `canyon`/`everest`/`base_time` modules) is in the shape of the installed code/storage, asserted
+//! `canyon`/`base_time` modules) is in the shape of the installed code/storage, asserted
 //! here against the same addresses and constants.
 
 use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256, address, b256, uint};
@@ -16,7 +16,6 @@ use base_common_genesis::{BaseUpgrade, UpgradeConfig};
 use evm2::{Evm, Precompiles, bytecode::Bytecode, env::BlockEnv, evm::InMemoryDB};
 
 const CREATE2_DEPLOYER: Address = address!("0x13b0D85CcB8bf860b6b79AF3029fCA081AE9beF2");
-const NONCE_MANAGER: Address = address!("0x813000000000000000000000000000000000aa01");
 const IMPLEMENTATION_SLOT: U256 =
     uint!(0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc_U256);
 const ADMIN_SLOT: U256 =
@@ -87,40 +86,6 @@ fn canyon_is_skipped_after_the_activation_block() {
         KECCAK256_EMPTY,
         "no force-deploy after activation block",
     );
-}
-
-#[test]
-fn everest_plants_stub_on_codeless_nonce_manager() {
-    let mut executor = executor(BaseUpgrade::Everest, 1000, db_with_valid_proxy());
-    executor.apply_transition_hooks(&schedule(BaseUpgrade::Everest, 1000)).expect("hooks apply");
-    let (mut evm, _, _) = executor.finish();
-
-    let stub_hash = Bytecode::new_legacy(Bytes::from_static(&[0xEF])).hash_slow();
-    assert_eq!(code_hash(&mut evm, NONCE_MANAGER), stub_hash, "the 0xEF stub is planted");
-    assert_ne!(stub_hash, KECCAK256_EMPTY);
-}
-
-#[test]
-fn everest_does_not_overwrite_existing_code() {
-    let real = Bytecode::new_raw(Bytes::from_static(&[0x60, 0x00]));
-    let real_hash = real.hash_slow();
-    let mut db = db_with_valid_proxy();
-    db.insert_account_info(&NONCE_MANAGER, evm2::AccountInfo::new(U256::ZERO, 0, real_hash, real));
-    let mut executor = executor(BaseUpgrade::Everest, 1000, db);
-    executor.apply_transition_hooks(&schedule(BaseUpgrade::Everest, 1000)).expect("hooks apply");
-    let (mut evm, _, _) = executor.finish();
-
-    assert_eq!(code_hash(&mut evm, NONCE_MANAGER), real_hash, "existing deployment preserved");
-}
-
-#[test]
-fn everest_is_skipped_before_activation() {
-    let mut executor = executor(BaseUpgrade::Isthmus, 1000, db_with_valid_proxy());
-    // Everest is scheduled far in the future; at ts=1000 it is inactive.
-    executor.apply_transition_hooks(&schedule(BaseUpgrade::Everest, 10_000)).expect("hooks apply");
-    let (mut evm, _, _) = executor.finish();
-
-    assert_eq!(code_hash(&mut evm, NONCE_MANAGER), KECCAK256_EMPTY, "no stub before Everest");
 }
 
 /// Seeds a valid `BaseTime` proxy (with code and the canonical admin) so the transition can link

@@ -8,7 +8,7 @@ use std::{
 };
 
 use alloy_consensus::BlockHeader;
-use alloy_primitives::{Address, B64, B256, Bytes, map::AddressSet};
+use alloy_primitives::{Address, B64, B256, Bytes};
 use alloy_rlp::encode;
 use base_common_chains::{BaseFeature, Upgrades};
 use base_common_consensus::{BasePrimitives, BaseTransaction, BaseTxEnvelope};
@@ -29,8 +29,8 @@ use base_execution_rpc::{
 };
 use base_execution_txpool::{
     BaseOrdering, BasePooledTransaction, BasePooledTx, BaseTransactionPool,
-    BaseTransactionValidator, GuardLimits, ParkableTransactionPool, TimestampedTransaction,
-    ValidityPoolLimits, maintain_state_diff_invalidation,
+    BaseTransactionValidator, ParkableTransactionPool, TimestampedTransaction, ValidityPoolLimits,
+    maintain_state_diff_invalidation,
 };
 use reth_chain_state::CanonStateSubscriptions;
 use reth_chainspec::{BaseFeeParams, ChainSpecProvider, EthChainSpec, Hardforks};
@@ -249,14 +249,8 @@ impl BaseNode {
     where
         Node: FullNodeTypes<Types: BaseNodeTypes>,
     {
-        let RollupArgs {
-            discovery_v4,
-            txpool_ordering,
-            max_inflight_delegated_slots,
-            mempool_payer_limit,
-            mempool_allowlisted_payer_limit,
-            ..
-        } = self.args;
+        let RollupArgs { discovery_v4, txpool_ordering, max_inflight_delegated_slots, .. } =
+            self.args;
         let ordering = match txpool_ordering {
             TxpoolOrdering::CoinbaseTip => BaseOrdering::coinbase_tip(),
             TxpoolOrdering::Timestamp => BaseOrdering::timestamp(),
@@ -268,12 +262,7 @@ impl BaseNode {
                 BasePoolBuilder::default()
                     .with_ordering(ordering)
                     .with_max_inflight_delegated_slots(max_inflight_delegated_slots)
-                    .with_guard_limits(GuardLimits {
-                        payment_limit: mempool_payer_limit,
-                        allowlisted_payment_limit: mempool_allowlisted_payer_limit,
-                    })
-                    .with_validity_pool_limits(self.args.validity_pool_limits())
-                    .with_allowlisted_payers(self.args.mempool_allowlisted_payers.iter().copied()),
+                    .with_validity_pool_limits(self.args.validity_pool_limits()),
             )
             .payload(BasePayloadServiceBuilder::new(
                 BasePayloadBuilder::new()
@@ -803,12 +792,8 @@ pub struct BasePoolBuilder<T = BasePooledTransaction> {
     pub ordering: BaseOrdering<T>,
     /// Maximum inflight EIP-7702 delegated account transactions per sender.
     pub max_inflight_delegated_slots: usize,
-    /// Per-account Base transaction admission caps.
-    pub guard_limits: GuardLimits,
     /// Capacity of the validity pool; unset fields copy the pending subpool limit.
     pub validity_pool_limits: ValidityPoolLimits,
-    /// Operator-allowlisted Base transaction payers.
-    pub allowlisted_payers: AddressSet,
     /// Marker for the pooled transaction type.
     _pd: core::marker::PhantomData<T>,
 }
@@ -818,9 +803,7 @@ impl<T> Default for BasePoolBuilder<T> {
         Self {
             ordering: BaseOrdering::default(),
             max_inflight_delegated_slots: 4,
-            guard_limits: GuardLimits::default(),
             validity_pool_limits: ValidityPoolLimits::inherit(),
-            allowlisted_payers: AddressSet::default(),
             _pd: Default::default(),
         }
     }
@@ -831,9 +814,7 @@ impl<T> Clone for BasePoolBuilder<T> {
         Self {
             ordering: self.ordering.clone(),
             max_inflight_delegated_slots: self.max_inflight_delegated_slots,
-            guard_limits: self.guard_limits,
             validity_pool_limits: self.validity_pool_limits,
-            allowlisted_payers: self.allowlisted_payers.clone(),
             _pd: core::marker::PhantomData,
         }
     }
@@ -852,23 +833,9 @@ impl<T> BasePoolBuilder<T> {
         self
     }
 
-    /// Sets the per-account Base transaction admission caps.
-    pub const fn with_guard_limits(mut self, guard_limits: GuardLimits) -> Self {
-        self.guard_limits = guard_limits;
-        self
-    }
-
     /// Sets the validity pool's capacity. Unset fields copy the pending subpool limit.
     pub const fn with_validity_pool_limits(mut self, limits: ValidityPoolLimits) -> Self {
         self.validity_pool_limits = limits;
-        self
-    }
-
-    /// Sets the operator-allowlisted Base transaction payers, limited to
-    /// [`GuardLimits::allowlisted_payment_limit`] inflight payments and bounded
-    /// by their balance.
-    pub fn with_allowlisted_payers(mut self, payers: impl IntoIterator<Item = Address>) -> Self {
-        self.allowlisted_payers = payers.into_iter().collect();
         self
     }
 }
@@ -886,14 +853,7 @@ where
         ctx: &BuilderContext<Node>,
         evm_config: Evm,
     ) -> eyre::Result<Self::Pool> {
-        let Self {
-            ordering,
-            max_inflight_delegated_slots,
-            guard_limits,
-            validity_pool_limits,
-            allowlisted_payers,
-            ..
-        } = self;
+        let Self { ordering, max_inflight_delegated_slots, validity_pool_limits, .. } = self;
 
         let blob_store = reth_node_builder::components::create_blob_store(ctx)?;
         let validator =
@@ -911,8 +871,6 @@ where
                         // In --dev mode we can't require gas fees because we're unable to decode
                         // the L1 block info
                         .require_l1_data_gas_fee(!ctx.config().dev.dev)
-                        .with_allowlisted_payers(allowlisted_payers.iter().copied())
-                        .with_max_tx_gas_limit(ctx.config().txpool.max_tx_gas_limit)
                 });
 
         let mut final_pool_config = ctx.pool_config();
@@ -924,9 +882,7 @@ where
             blob_store,
             final_pool_config.clone(),
         );
-        let allowlisted_payer_count = allowlisted_payers.len();
         let transaction_pool = BaseTransactionPool::new(transaction_pool, ordering)
-            .with_guard_limits(guard_limits)
             .with_validity_pool_limits(validity_pool_limits);
         spawn_maintenance_tasks(ctx, transaction_pool.clone(), &final_pool_config)?;
         let state_diff_events = BroadcastStream::new(ctx.provider().subscribe_to_canonical_state());
@@ -938,9 +894,6 @@ where
         info!(
             target: "reth::cli",
             max_inflight_delegated_slots = max_inflight_delegated_slots,
-            payer_limit = guard_limits.payment_limit,
-            allowlisted_payer_limit = guard_limits.allowlisted_payment_limit,
-            allowlisted_payers = allowlisted_payer_count,
             validity_pool_max_txs = validity_pool_limits
                 .max_txs
                 .unwrap_or(final_pool_config.pending_limit.max_txs),
@@ -964,9 +917,6 @@ pub struct BasePayloadBuilder {
     /// Gas limit configuration for the payload builder.
     /// This is used to configure gas limit related constraints for the payload builder.
     pub gas_limit_config: GasLimitConfig,
-    /// Whether to drop positively stale Base transactions using their
-    /// captured payer and expiry predicates before execution.
-    pub manifest_precheck_enabled: bool,
     /// Hard cutoff on cumulative validity-predicate work per payload build: evaluating predicates
     /// and waking validity transactions after a commit.
     pub predicate_eval_hard_cutoff: Duration,
@@ -985,7 +935,6 @@ impl Default for BasePayloadBuilder {
         Self {
             da_config: BaseDAConfig::default(),
             gas_limit_config: GasLimitConfig::default(),
-            manifest_precheck_enabled: true,
             predicate_eval_hard_cutoff: Duration::from_millis(10),
             predicate_bucket_ordered_threshold: DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD,
             resource_metering: ResourceMeteringConfig::default(),
@@ -1019,12 +968,6 @@ impl BasePayloadBuilder {
     /// Configure the gas limit configuration for the payload builder.
     pub fn with_gas_limit_config(mut self, gas_limit_config: GasLimitConfig) -> Self {
         self.gas_limit_config = gas_limit_config;
-        self
-    }
-
-    /// Configure whether Base transaction payer and expiry manifests are checked before execution.
-    pub const fn with_manifest_precheck_enabled(mut self, enabled: bool) -> Self {
-        self.manifest_precheck_enabled = enabled;
         self
     }
 
@@ -1096,7 +1039,6 @@ where
                     da_config: self.da_config,
                     gas_limit_config: self.gas_limit_config,
                     max_uncompressed_block_size: None,
-                    manifest_precheck_enabled: self.manifest_precheck_enabled,
                     predicate_eval_hard_cutoff: self.predicate_eval_hard_cutoff,
                     predicate_bucket_ordered_threshold: self.predicate_bucket_ordered_threshold,
                     resource_metering: self.resource_metering,
@@ -1381,14 +1323,6 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-
-    #[test]
-    fn payload_builder_preserves_manifest_precheck_setting() {
-        let builder = BasePayloadBuilder::new().with_manifest_precheck_enabled(false);
-
-        assert!(!builder.manifest_precheck_enabled);
-        assert!(BasePayloadBuilder::default().manifest_precheck_enabled);
-    }
 
     #[rstest]
     #[case::enabled(false, false, false, false)]

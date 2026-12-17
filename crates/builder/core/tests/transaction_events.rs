@@ -93,13 +93,13 @@ const TRANSFER_GAS: u64 = 21_000;
 /// A transfer declaring far more gas than it meters.
 const OVER_PROVISIONED_TRANSFER_GAS_LIMIT: u64 = 100_000;
 
-/// The `tx_gas_limit`, `gas_used`, `metered_gas_used` and `payer_auth_gas_reserved` fields of
+/// The `tx_gas_limit`, `gas_used` and `metered_gas_used` fields of
 /// the `BUILDER_ACCEPTED` event for an over-provisioned transfer included by a builder running
 /// `node_config`. The native builder journals accepted events only for validity-predicate
 /// transactions, so the transfer carries a predicate that is already satisfied.
 async fn accepted_transfer_gas(
     node_config: NodeConfig<BaseChainSpec>,
-) -> eyre::Result<(u64, u64, u64, serde_json::Value)> {
+) -> eyre::Result<(u64, u64, u64)> {
     let capture = TransactionEventCapture::install();
     let instance = validity_instance().with_node_config(node_config).build().await?;
     let driver = instance.driver().await?;
@@ -146,12 +146,7 @@ async fn accepted_transfer_gas(
         .expect("an included validity-predicate transaction emits BUILDER_ACCEPTED");
     let gas_field =
         |name: &str| accepted.data[name].as_u64().unwrap_or_else(|| panic!("{name} must be a u64"));
-    Ok((
-        gas_field("tx_gas_limit"),
-        gas_field("gas_used"),
-        gas_field("metered_gas_used"),
-        accepted.data["payer_auth_gas_reserved"].clone(),
-    ))
+    Ok((gas_field("tx_gas_limit"), gas_field("gas_used"), gas_field("metered_gas_used")))
 }
 
 /// Before gas-limit billing the accepted event's billed and metered gas are the same metered
@@ -159,12 +154,11 @@ async fn accepted_transfer_gas(
 #[tokio::test]
 async fn builder_accepted_reports_metered_gas_equal_to_billed_gas_before_gas_limit_billing()
 -> eyre::Result<()> {
-    let (tx_gas_limit, gas_used, metered_gas_used, payer_auth) =
+    let (tx_gas_limit, gas_used, metered_gas_used) =
         accepted_transfer_gas(default_node_config()).await?;
     assert_eq!(tx_gas_limit, OVER_PROVISIONED_TRANSFER_GAS_LIMIT);
     assert_eq!(gas_used, TRANSFER_GAS);
     assert_eq!(metered_gas_used, TRANSFER_GAS);
-    assert!(payer_auth.is_null(), "only Base transactions report payer_auth_gas_reserved");
     Ok(())
 }
 
@@ -174,14 +168,13 @@ async fn builder_accepted_reports_metered_gas_equal_to_billed_gas_before_gas_lim
 #[tokio::test]
 async fn builder_accepted_reports_metered_gas_below_billed_gas_under_gas_limit_billing()
 -> eyre::Result<()> {
-    let (tx_gas_limit, gas_used, metered_gas_used, payer_auth) = accepted_transfer_gas(
+    let (tx_gas_limit, gas_used, metered_gas_used) = accepted_transfer_gas(
         node_config_with_chain_spec(chain_spec_with_upgrade(BaseUpgrade::Everest)),
     )
     .await?;
     assert_eq!(tx_gas_limit, OVER_PROVISIONED_TRANSFER_GAS_LIMIT);
     assert_eq!(gas_used, OVER_PROVISIONED_TRANSFER_GAS_LIMIT);
     assert_eq!(metered_gas_used, TRANSFER_GAS);
-    assert!(payer_auth.is_null(), "only Base transactions report payer_auth_gas_reserved");
     Ok(())
 }
 

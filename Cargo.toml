@@ -170,7 +170,6 @@ base-common-blobs = { path = "crates/common/blobs", default-features = false }
 base-common-l1-fees = { path = "crates/common/l1-fees", default-features = false }
 base-common-genesis = { path = "crates/common/genesis", default-features = false }
 base-common-genesis-json = { path = "crates/common/genesis-json" }
-base-common-base-tx = { path = "crates/common/base-tx", default-features = false }
 base-common-consensus = { path = "crates/common/consensus", default-features = false }
 base-common-precompiles = { path = "crates/common/precompiles", default-features = false }
 base-precompile-storage = { path = "crates/common/precompile-storage", default-features = false }
@@ -218,11 +217,7 @@ base-execution-chainspec = { path = "crates/execution/chainspec" }
 base-execution-consensus = { path = "crates/execution/consensus" }
 base-txpool-tracing = { path = "crates/execution/txpool-tracing" }
 base-execution-payload-builder = { path = "crates/execution/payload" }
-base-execution-payer-rpc = { path = "crates/execution/payer-rpc" }
-base-execution-base-tx-rpc = { path = "crates/execution/base-tx-rpc" }
 base-shadow-indexer-db = { path = "crates/execution/shadow-indexer-db" }
-base-execution-base-tx-rpc-node = { path = "crates/execution/base-tx-rpc-node" }
-base-execution-base-tx = { path = "crates/execution/base-tx", default-features = false }
 
 # Infra
 base-acceptance = { path = "acceptance" }

@@ -268,9 +268,6 @@ pub enum TxTypeConfig {
     /// Simple ETH transfer.
     Transfer,
 
-    /// EIP-8430 EOA self-pay ETH transfer (requires Everest activation).
-    Eip8430Transfer,
-
     /// Facilitator-paid real USDC EIP-3009 settlement on a mainnet snapshot.
     X402,
 
@@ -361,9 +358,6 @@ pub enum TxTypeConfig {
     },
     /// Uniswap V3 style swap.
     UniswapV3 {
-        /// Batch an exact approval and swap in a native EIP-8430 envelope.
-        #[serde(default)]
-        native: bool,
         /// Router contract address.
         ///
         /// Required unless a harness flow auto-wires swap addresses.
@@ -484,7 +478,6 @@ impl TxTypeConfig {
             | Self::UniswapV3Liquidity(_) => true,
             Self::Storage { contract, .. } => contract.is_none(),
             Self::Transfer
-            | Self::Eip8430Transfer
             | Self::Calldata { .. }
             | Self::Erc20 { .. }
             | Self::DoubleCounter { .. }
@@ -858,7 +851,6 @@ impl TestConfig {
     fn convert_tx_type_config(&self, tx_type: &TxTypeConfig) -> Result<TxType> {
         let tx_type = match tx_type {
             TxTypeConfig::Transfer => TxType::Transfer,
-            TxTypeConfig::Eip8430Transfer => TxType::Eip8430Transfer,
             TxTypeConfig::X402 => {
                 if !self.real_token_setup.as_ref().is_some_and(|setup| setup.enabled) {
                     return Err(BaselineError::Config(
@@ -949,7 +941,6 @@ impl TestConfig {
             TxTypeConfig::B20 => TxType::B20,
             TxTypeConfig::Osaka { target } => TxType::Osaka { target: target.clone() },
             TxTypeConfig::UniswapV3 {
-                native,
                 router,
                 token_in,
                 token_out,
@@ -968,11 +959,6 @@ impl TestConfig {
                             "uniswap_v3 fee {fee} exceeds u24 max ({max_u24})"
                         )));
                     }
-                }
-                if *native && !via.is_empty() {
-                    return Err(BaselineError::Config(
-                        "uniswap_v3 via cannot be combined with native".into(),
-                    ));
                 }
                 validate_swap_amounts(*min_amount, *max_amount, "uniswap_v3")?;
                 let derive_reverse_amounts = reverse_amounts.is_some();
@@ -994,7 +980,6 @@ impl TestConfig {
                 let token_in = require_address(*token_in, "uniswap_v3 token_in")?;
                 let token_out = require_address(*token_out, "uniswap_v3 token_out")?;
                 TxType::UniswapV3 {
-                    native: *native,
                     router,
                     token_in,
                     token_out,
@@ -1691,8 +1676,6 @@ transactions:
 
         let err = uniswap_v3_reverse(&hop.replace("fee: 500", "fee: 16777216")).unwrap_err();
         assert!(err.to_string().contains("exceeds u24 max"), "{err}");
-        let err = uniswap_v3_reverse(&format!("{hop}    native: true\n")).unwrap_err();
-        assert!(err.to_string().contains("via cannot be combined with native"), "{err}");
     }
 
     #[test]

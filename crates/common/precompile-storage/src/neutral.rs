@@ -4,7 +4,7 @@
 //! precompile boundary: the precompile result/output/error/halt types and the
 //! `AccountInfo`/`Bytecode` state types read and written by native precompiles.
 //!
-//! The enshrined precompile logic (b20, policy, nonce, tx-context) is written
+//! The enshrined precompile logic (b20, policy) is written
 //! against these types instead of naming an engine directly, so the same logic
 //! serves every execution engine. The per-engine conversions live next to each
 //! engine's provider (`revm_compat` for revm) and are exact, field-for-field

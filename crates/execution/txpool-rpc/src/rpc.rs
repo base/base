@@ -2,11 +2,10 @@
 
 use std::sync::Arc;
 
-use alloy_consensus::{BlockHeader, Typed2718};
-use alloy_primitives::{Address, Bytes, Signature, TxHash, U64, U128, U256};
+use alloy_consensus::BlockHeader;
+use alloy_primitives::{Address, Bytes, Signature, TxHash, U64, U128};
 use alloy_rpc_types_eth::error::EthRpcErrorCode;
 use base_common_chains::{BaseFeature, Upgrades};
-use base_common_consensus::BASE_TX_TYPE_ID;
 use base_common_genesis::RollupConfig;
 use base_execution_rpc::SequencerClient;
 use base_execution_txpool::{
@@ -33,14 +32,6 @@ use reth_transaction_pool::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 use tracing::{debug, info, warn};
-
-/// Rejection message returned when a Base transaction validity transaction is
-/// submitted before the Everest hard fork is active at the latest block.
-///
-/// Base transaction validity transactions are fork-gated on Everest; other transaction types (e.g.
-/// EIP-1559) carry validity predicates without a fork gate.
-pub const VALIDITY_TX_PRE_EVEREST_RPC_ERROR: &str = "Base transaction validity transactions are gated behind \
-     the Everest hard fork; they are not accepted before Everest is active";
 
 /// Error returned for flashblock-index predicates, which no builder can satisfy.
 const FLASHBLOCK_INDEX_UNSUPPORTED_MESSAGE: &str =
@@ -158,19 +149,6 @@ pub enum ValidityPoolFullData {
         /// Effective priority fee per gas, in wei, needed above `base_fee_per_gas`.
         required_priority_fee_per_gas: U128,
     },
-    /// The transaction carries a backed coinbase payment whose per-gas value falls below the
-    /// pool's admission floor (`maxPriorityFeePerGas` is ignored while a backed coinbase tip is
-    /// present).
-    CoinbaseTipTooLow {
-        /// Minimum coinbase payment, in wei, required at `gas_limit`.
-        min_coinbase_tip: U256,
-        /// Transaction gas limit over which `min_coinbase_tip` is amortized.
-        gas_limit: U64,
-        /// Minimum `maxFeePerGas`, in wei, alongside that coinbase payment: the pending base fee.
-        min_max_fee_per_gas: U128,
-        /// Equivalent priority fee per gas, in wei, if submitted without a coinbase payment.
-        required_priority_fee_per_gas: U128,
-    },
     /// The sender already occupies `max_account_slots` slots in the validity pool.
     SenderSlotLimitReached {
         /// Configured per-sender transaction slot cap.
@@ -220,17 +198,6 @@ impl From<ValidityPoolFullReason> for ValidityPoolFullData {
             } => Self::FeeCapTooLow {
                 min_max_fee_per_gas: U128::from(min_max_fee_per_gas),
                 base_fee_per_gas: U64::from(base_fee_per_gas),
-                required_priority_fee_per_gas: U128::from(required_priority_fee_per_gas),
-            },
-            ValidityPoolFullReason::CoinbaseTipTooLow {
-                min_coinbase_tip,
-                gas_limit,
-                min_max_fee_per_gas,
-                required_priority_fee_per_gas,
-            } => Self::CoinbaseTipTooLow {
-                min_coinbase_tip,
-                gas_limit: U64::from(gas_limit),
-                min_max_fee_per_gas: U128::from(min_max_fee_per_gas),
                 required_priority_fee_per_gas: U128::from(required_priority_fee_per_gas),
             },
             ValidityPoolFullReason::SenderSlotLimitReached { max_account_slots, .. } => {
@@ -535,22 +502,6 @@ where
                 )
             })?;
 
-        // Base transaction validity transactions are fork-gated on Everest. Other
-        // transaction types (e.g. EIP-1559) carry validity predicates without a fork gate and are
-        // accepted before Everest activates.
-        let base_tx_active = latest.is_some_and(|(_, timestamp)| {
-            self.provider
-                .chain_spec()
-                .is_feature_active_at_timestamp(BaseFeature::TxBase, timestamp)
-        });
-        if transaction.ty() == BASE_TX_TYPE_ID && !base_tx_active {
-            return Err(ErrorObjectOwned::owned(
-                ErrorCode::InvalidParams.code(),
-                VALIDITY_TX_PRE_EVEREST_RPC_ERROR,
-                None::<()>,
-            ));
-        }
-
         let signed = options.validity_signature.is_some();
         let validity = ValidityAuthorization::validate_recovered(
             &transaction,
@@ -648,10 +599,7 @@ mod tests {
     use alloy_signer::SignerSync;
     use alloy_signer_local::PrivateKeySigner;
     use base_common_chains::ChainConfig;
-    use base_common_consensus::{
-        BaseBlock, BasePooledTransaction as ConsensusPooledTransaction, BasePrimitives, TxBase,
-        TxBaseSigned,
-    };
+    use base_common_consensus::{BaseBlock, BasePrimitives};
     use base_common_genesis::BaseUpgrade;
     use base_execution_chainspec::{BaseChainSpec, BaseChainSpecBuilder};
     use base_execution_evm::BaseEvmConfig;
@@ -811,28 +759,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn signed_validity_ingress_accepts_eoa_authenticated_base_tx() {
-        let signer = PrivateKeySigner::random();
-        let raw = signed_base_tx(&signer);
-        let tx: BasePooledTransaction =
-            BasePooledTransaction::recover_raw_transaction(&raw).unwrap();
-        let (_, mut options) = validity_request(raw.clone());
-        options.validity_signature = Some(
-            signer
-                .sign_hash_sync(&ValidityAuthorization::signing_hash(
-                    8453,
-                    *tx.hash(),
-                    &options.validity,
-                ))
-                .unwrap(),
-        );
-        let rpc = validity_rpc(everest_provider())
-            .with_validity_signature_mode(ValiditySignatureMode::Required);
-        let error = rpc.send_raw_transaction_validity(raw, options).await.unwrap_err();
-        assert_ne!(error.code(), ErrorCode::InvalidParams.code(), "{error}");
-    }
-
-    #[tokio::test]
     async fn signed_validity_ingress_default_off_accepts_signed_sidecars() {
         let (raw, mut options) = signed_validity_request(&PrivateKeySigner::random());
         let rpc = validity_rpc(everest_provider());
@@ -868,7 +794,7 @@ mod tests {
         mock.assert();
     }
 
-    /// Provider whose latest header sits after Everest activation, so the fork gate is open.
+    /// Provider whose latest header sits after Everest activation.
     fn everest_provider() -> MockEthProvider<BasePrimitives, Arc<BaseChainSpec>> {
         let mut genesis = build_test_genesis_everest();
         genesis.config.chain_id = ChainConfig::mainnet().chain_id;
@@ -877,7 +803,7 @@ mod tests {
             .with_genesis_block()
     }
 
-    /// Provider whose latest header predates Everest activation, so the fork gate is closed.
+    /// Provider whose latest header predates Everest activation.
     fn pre_everest_provider() -> MockEthProvider<BasePrimitives, Arc<BaseChainSpec>> {
         MockEthProvider::<BasePrimitives>::new()
             .with_chain_spec(Arc::new(
@@ -1057,34 +983,6 @@ mod tests {
         };
         let signature = signer.sign_hash_sync(&tx.signature_hash()).expect("test signer");
         tx.into_signed(signature).encoded_2718().into()
-    }
-
-    /// Builds a raw, EOA-recoverable Base transaction with a k1 sender authenticator.
-    fn signed_base_tx(signer: &PrivateKeySigner) -> Bytes {
-        let tx = TxBase {
-            chain_id: ChainConfig::mainnet().chain_id,
-            sender: None,
-            nonce_key: U256::ZERO,
-            nonce_sequence: 0,
-            valid_after: 0,
-            valid_before: 0,
-            max_priority_fee_per_gas: 0,
-            max_fee_per_gas: 1,
-            gas_limit: 50_000,
-            account_changes: Vec::new(),
-            calls: Vec::new(),
-            metadata: Bytes::new(),
-            payer: None,
-        };
-        let signature = signer.sign_hash_sync(&tx.sender_signature_hash()).expect("test signer");
-        // The EOA sender authenticator is a canonical 65-byte `r || s || v` blob with `v` in
-        // Electrum notation (`27`/`28`), which is what recovery requires.
-        let mut sender_auth = [0u8; 65];
-        sender_auth[..32].copy_from_slice(&signature.r().to_be_bytes::<32>());
-        sender_auth[32..64].copy_from_slice(&signature.s().to_be_bytes::<32>());
-        sender_auth[64] = 27 + u8::from(signature.v());
-        let signed = TxBaseSigned::new(tx, Bytes::from(sender_auth.to_vec()), Bytes::new());
-        ConsensusPooledTransaction::Base(signed).encoded_2718().into()
     }
 
     #[test]
@@ -1298,32 +1196,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn send_raw_transaction_validity_rejects_base_tx_before_everest() {
-        let signer = PrivateKeySigner::random();
-        let raw = signed_base_tx(&signer);
-        let rpc = SendRawTransactionValidityApiImpl::new(
-            pre_everest_provider(),
-            test_transaction_sender(),
-        );
-        let options = SendRawTransactionValidityOptions {
-            validity: all_predicate_variants(),
-            validity_signature: None,
-        };
-
-        let error = rpc
-            .send_raw_transaction_validity(raw, options)
-            .await
-            .expect_err("Base transaction validity transactions should be rejected before Everest");
-
-        assert_eq!(error.code(), ErrorCode::InvalidParams.code());
-        assert_eq!(error.message(), VALIDITY_TX_PRE_EVEREST_RPC_ERROR);
-    }
-
-    #[tokio::test]
     async fn send_raw_transaction_validity_accepts_eip1559_before_everest() {
-        // EIP-1559 validity transactions are not gated by Everest, so they clear the fork gate
-        // before Everest activates. The admission event fires only once
-        // the gate is cleared; the noop pool then rejects insertion.
         let capture = TransactionEventCapture::install();
         let signer = PrivateKeySigner::random();
         let raw = signed_eip1559(&signer, 0, 1);
@@ -1333,19 +1206,17 @@ mod tests {
             validity_signature: None,
         };
 
-        let error = rpc
-            .send_raw_transaction_validity(raw, options)
+        rpc.send_raw_transaction_validity(raw, options)
             .await
-            .expect_err("the noop pool rejects insertion after the fork gate is cleared");
+            .expect_err("the noop pool rejects insertion");
 
-        assert_ne!(error.message(), VALIDITY_TX_PRE_EVEREST_RPC_ERROR);
         assert!(
             capture
                 .events()
                 .iter()
                 .any(|event| event.event_type
                     == TransactionEventType::TxpoolSendRawTransactionValidity),
-            "admission event should fire once the Everest gate is cleared for EIP-1559"
+            "admission event should fire for EIP-1559"
         );
     }
 
@@ -2021,22 +1892,6 @@ mod tests {
             "minMaxFeePerGas": "0x9c5",
             "baseFeePerGas": "0x5dc",
             "requiredPriorityFeePerGas": "0x3e9",
-        }),
-    )]
-    #[case::coinbase_tip_too_low(
-        ValidityPoolFullReason::CoinbaseTipTooLow {
-            min_coinbase_tip: U256::from(5_000_001u64),
-            gas_limit: 50_000,
-            min_max_fee_per_gas: 1_500,
-            required_priority_fee_per_gas: 101,
-        },
-        "txpool is full: coinbase tip must be at least 5000001 wei for gas limit 50000, with max fee per gas of at least 1500 wei (or remove coinbase tip and set priority fee per gas to at least 101 wei)",
-        json!({
-            "reason": "coinbaseTipTooLow",
-            "minCoinbaseTip": "0x4c4b41",
-            "minMaxFeePerGas": "0x5dc",
-            "gasLimit": "0xc350",
-            "requiredPriorityFeePerGas": "0x65",
         }),
     )]
     #[case::sender_slot_limit_reached(

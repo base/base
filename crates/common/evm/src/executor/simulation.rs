@@ -22,7 +22,7 @@ const SIMULATION_SIGNATURE: Signature = Signature::new(
 /// simulation prices them from this encoding instead.
 pub trait SimulationEncoding {
     /// Returns the EIP-2718 encoding with [`SIMULATION_SIGNATURE`] in place of the signature, or
-    /// the plain encoding for unsigned variants (deposits and Base transactions).
+    /// the plain encoding for deposits.
     fn simulation_encoded_2718(&self) -> Bytes;
 }
 
@@ -33,7 +33,7 @@ impl SimulationEncoding for BaseTxEnvelope {
             Self::Eip2930(tx) => Signed::new_unhashed(tx.tx().clone(), SIMULATION_SIGNATURE).into(),
             Self::Eip1559(tx) => Signed::new_unhashed(tx.tx().clone(), SIMULATION_SIGNATURE).into(),
             Self::Eip7702(tx) => Signed::new_unhashed(tx.tx().clone(), SIMULATION_SIGNATURE).into(),
-            Self::Base(_) | Self::Deposit(_) => return self.encoded_2718().into(),
+            Self::Deposit(_) => return self.encoded_2718().into(),
         };
         priced.encoded_2718().into()
     }

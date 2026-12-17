@@ -208,13 +208,6 @@ impl SingleBatch {
             {
                 return BatchValidity::Drop(BatchDropReason::Eip7702PreIsthmus);
             }
-            // If Everest is not active yet and the transaction is a Base transaction, drop the
-            // batch.
-            if !cfg.is_feature_active_cascading(BaseFeature::TxBase, self.timestamp)
-                && tx.as_ref().first() == Some(&(OpTxType::Base as u8))
-            {
-                return BatchValidity::Drop(BatchDropReason::TxBasePreEverest);
-            }
         }
 
         BatchValidity::Accept
@@ -611,13 +604,6 @@ mod tests {
         }
     }
 
-    /// Minimal batch tx bytes whose leading 2718 type byte marks a Base
-    /// transaction. Batch validation keys the Everest gate on this type byte, so
-    /// a fully formed envelope is unnecessary here.
-    fn base_tx_bytes() -> Bytes {
-        Bytes::from(vec![OpTxType::Base as u8, 0x00])
-    }
-
     fn eip_7702_tx_bytes() -> Bytes {
         let envelope: TxEnvelope = eip_7702_tx().into_signed(Signature::test_signature()).into();
         envelope.encoded_2718().into()
@@ -632,18 +618,6 @@ mod tests {
             ..Default::default()
         };
         BaseTxEnvelope::Deposit(Sealed::new(tx)).encoded_2718().into()
-    }
-
-    fn cobalt_denim(everest: Option<u64>) -> UpgradeConfig {
-        UpgradeConfig {
-            base: BaseUpgradeConfig {
-                cobalt: Some(0),
-                denim: Some(0),
-                everest,
-                ..Default::default()
-            },
-            ..Default::default()
-        }
     }
 
     /// Checks a batch of the example transactions plus `extra` against a fresh safe head.
@@ -661,20 +635,6 @@ mod tests {
         vec![eip_7702_tx_bytes()],
         1,
         1,
-        BatchValidity::Accept
-    )]
-    #[case::base_tx_pre_everest(
-        cobalt_denim(None),
-        vec![base_tx_bytes()],
-        0,
-        0,
-        BatchValidity::Drop(BatchDropReason::TxBasePreEverest)
-    )]
-    #[case::base_tx_post_everest(
-        cobalt_denim(Some(0)),
-        vec![base_tx_bytes()],
-        0,
-        0,
         BatchValidity::Accept
     )]
     #[case::empty_tx(

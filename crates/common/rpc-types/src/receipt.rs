@@ -1,11 +1,8 @@
 //! Receipt types for RPC
 
-use alloc::vec::Vec;
-
 use alloy_consensus::{Receipt, ReceiptWithBloom, TxReceipt};
-use alloy_primitives::{Address, Bytes};
 use alloy_serde::OtherFields;
-use base_common_consensus::{BaseReceipt, BaseReceiptEnvelope, DepositReceipt, TxBaseReceipt};
+use base_common_consensus::{BaseReceipt, BaseReceiptEnvelope, DepositReceipt};
 use serde::{Deserialize, Serialize};
 
 use crate::BaseLogResponse;
@@ -22,51 +19,6 @@ pub struct BaseTransactionReceipt {
     /// L1 block info of the transaction.
     #[serde(flatten)]
     pub l1_block_info: L1BlockInfo,
-    /* ----------------------------------- Base transaction ----------------------------------- */
-    /// Gas payer address for Base transactions: the sender for self-pay, or the
-    /// specified payer for sponsored transactions.
-    ///
-    /// Always null for non-Base transactions.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub payer: Option<Address>,
-    /// Per-phase execution statuses for Base transactions.
-    ///
-    /// Each entry is `0x01` (success) or `0x00` (reverted); phases after a revert are
-    /// not executed and reported as `0x00`. `None` for non-Base transactions (the
-    /// field is omitted from the JSON); `Some([])` for a Base transaction whose
-    /// `calls` was empty, which must still surface as `"phaseStatuses": []`.
-    #[serde(default, skip_serializing_if = "Option::is_none", with = "phase_statuses_serde")]
-    pub phase_statuses: Option<Vec<u8>>,
-    /// Opaque transaction metadata for Base transactions, committed to by the sender
-    /// and payer signatures but otherwise uninterpreted by the protocol.
-    ///
-    /// Always null for non-Base transactions.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub metadata: Option<Bytes>,
-}
-
-/// Base-transaction-specific fields attached to a transaction receipt response.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TxBaseReceiptFields {
-    /// Resolved gas payer.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub payer: Option<Address>,
-    /// Per-phase execution statuses. Always serialized, as `[]` when `calls`
-    /// was empty, matching [`BaseTransactionReceipt`].
-    #[serde(default, with = "alloy_serde::quantity::vec")]
-    pub phase_statuses: Vec<u8>,
-    /// Opaque transaction metadata.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub metadata: Option<Bytes>,
-}
-
-impl TryFrom<TxBaseReceiptFields> for OtherFields {
-    type Error = serde_json::Error;
-
-    fn try_from(value: TxBaseReceiptFields) -> Result<Self, Self::Error> {
-        serde_json::to_value(value)?.try_into()
-    }
 }
 
 impl alloy_network_primitives::ReceiptResponse for BaseTransactionReceipt {
@@ -174,40 +126,6 @@ mod l1_fee_scalar_serde {
         }
 
         Ok(None)
-    }
-}
-
-/// Serde for the Base transaction `phaseStatuses` field.
-///
-/// Separates applicability from contents: `None` (a non-Base receipt) is
-/// omitted from the JSON via `skip_serializing_if`, while `Some(vec)` — including
-/// the empty vector for a Base transaction whose `calls` was empty — always
-/// serializes as a (possibly empty) array of `0x00`/`0x01` quantities.
-mod phase_statuses_serde {
-    use alloc::vec::Vec;
-
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    pub(super) fn serialize<S>(value: &Option<Vec<u8>>, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        match value {
-            Some(statuses) => {
-                alloy_serde::quantity::vec::serialize(statuses.as_slice(), serializer)
-            }
-            None => serializer.serialize_none(),
-        }
-    }
-
-    pub(super) fn deserialize<'de, D>(deserializer: D) -> Result<Option<Vec<u8>>, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        struct Wrapper(#[serde(with = "alloy_serde::quantity::vec")] Vec<u8>);
-
-        Ok(Option::<Wrapper>::deserialize(deserializer)?.map(|Wrapper(statuses)| statuses))
     }
 }
 
@@ -319,10 +237,6 @@ impl From<BaseTransactionReceipt> for BaseReceiptEnvelope {
             BaseReceipt::Eip7702(receipt) => {
                 Self::Eip7702(convert_standard_receipt(receipt, logs_bloom))
             }
-            BaseReceipt::Base(receipt) => Self::Base(
-                convert_standard_receipt(receipt.inner, logs_bloom)
-                    .map_receipt(|inner| TxBaseReceipt::new(inner, receipt.committed_phases)),
-            ),
             BaseReceipt::Deposit(receipt) => {
                 Self::Deposit(convert_standard_receipt(receipt.inner, logs_bloom).map_receipt(
                     |inner| DepositReceipt {
@@ -396,51 +310,6 @@ mod tests {
     }
 
     #[test]
-    fn phase_statuses_distinguishes_absent_from_empty() {
-        use alloc::{vec, vec::Vec};
-
-        // The base JSON carries no `phaseStatuses`, so a non-Base receipt
-        // deserializes to `None` and re-serializes with the field omitted.
-        let s = r#"{
-            "blockHash": "0x9e6a0fb7e22159d943d760608cc36a0fb596d1ab3c997146f5b7c55c8c718c67",
-            "blockNumber": "0x6cfef89",
-            "contractAddress": null,
-            "cumulativeGasUsed": "0xfa0d",
-            "effectiveGasPrice": "0x0",
-            "from": "0xdeaddeaddeaddeaddeaddeaddeaddeaddead0001",
-            "gasUsed": "0xfa0d",
-            "logs": [],
-            "logsBloom": "0x00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
-            "status": "0x1",
-            "to": "0x4200000000000000000000000000000000000015",
-            "transactionHash": "0xb7c74afdeb7c89fb9de2c312f49b38cb7a850ba36e064734c5223a477e83fdc9",
-            "transactionIndex": "0x0",
-            "type": "0x79",
-            "committedPhases": "0x0"
-        }"#;
-
-        let mut receipt: BaseTransactionReceipt = serde_json::from_str(s).unwrap();
-        assert_eq!(receipt.phase_statuses, None);
-        let json = serde_json::to_value(&receipt).unwrap();
-        assert!(json.get("phaseStatuses").is_none(), "absent statuses must omit the field");
-
-        // Applicable but empty (Base transaction with empty `calls`) must serialize as `[]`,
-        // distinguishable from the omitted field above, and round-trip back to `Some([])`.
-        receipt.phase_statuses = Some(Vec::new());
-        let json = serde_json::to_value(&receipt).unwrap();
-        assert_eq!(json["phaseStatuses"], json!([]));
-        let back: BaseTransactionReceipt = serde_json::from_value(json).unwrap();
-        assert_eq!(back.phase_statuses, Some(Vec::new()));
-
-        // Populated statuses serialize as an array of quantity bytes.
-        receipt.phase_statuses = Some(vec![0x01, 0x00]);
-        let json = serde_json::to_value(&receipt).unwrap();
-        assert_eq!(json["phaseStatuses"], json!(["0x1", "0x0"]));
-        let back: BaseTransactionReceipt = serde_json::from_value(json).unwrap();
-        assert_eq!(back.phase_statuses, Some(vec![0x01, 0x00]));
-    }
-
-    #[test]
     fn serialize_empty_base_chain_transaction_receipt_fields_struct() {
         let base_fields = TransactionReceiptFields::default();
 
@@ -480,26 +349,5 @@ mod tests {
 
         let base_fields: TransactionReceiptFields = serde_json::from_value(json).unwrap();
         assert_eq!(base_fields.l1_block_info.l1_fee_scalar, None);
-    }
-
-    #[test]
-    fn base_tx_receipt_fields_use_canonical_rpc_shape() {
-        let payer = Address::repeat_byte(0xaa);
-        let fields = TxBaseReceiptFields {
-            payer: Some(payer),
-            phase_statuses: vec![0x01, 0x00],
-            metadata: Some(Bytes::from_static(&[0xca, 0xfe])),
-        };
-        let json = serde_json::to_value(&fields).unwrap();
-
-        assert_eq!(json["payer"], serde_json::to_value(payer).unwrap());
-        assert_eq!(json["phaseStatuses"], json!(["0x1", "0x0"]));
-        assert_eq!(json["metadata"], "0xcafe");
-
-        let other = OtherFields::try_from(fields).unwrap();
-        assert_eq!(other.get("phaseStatuses"), Some(&json!(["0x1", "0x0"])));
-
-        let empty_calls = TxBaseReceiptFields { payer: Some(payer), ..Default::default() };
-        assert_eq!(serde_json::to_value(&empty_calls).unwrap()["phaseStatuses"], json!([]));
     }
 }

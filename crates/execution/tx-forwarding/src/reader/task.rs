@@ -5,14 +5,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use alloy_primitives::{Address, TxHash, U256};
+use alloy_primitives::{Address, TxHash};
 use base_execution_txpool::{
-    BasePooledTx, BestTransactionLane, NoExtensions, UnifiedTipOrdering, UnifiedTipPriority,
-    ValidatedTransaction, ValidatedTransactionExtensions,
+    BasePooledTx, NoExtensions, ValidatedTransaction, ValidatedTransactionExtensions,
 };
 use reth_transaction_pool::{
-    BlockInfo, PoolTransaction, Priority, TransactionListenerKind, TransactionOrdering,
-    TransactionPool, ValidPoolTransaction,
+    BlockInfo, CoinbaseTipOrdering, PoolTransaction, Priority, TransactionListenerKind,
+    TransactionOrdering, TransactionPool, ValidPoolTransaction,
 };
 use tokio::{sync::mpsc, time};
 use tokio_util::sync::CancellationToken;
@@ -26,8 +25,7 @@ use crate::forwarder::InsertValidatedTransaction;
 
 /// Pool transactions from one snapshot, ranked by the builder's tip ordering and sequenced by
 /// nonce lane.
-type Snapshot<T> =
-    LaneScheduler<Arc<ValidPoolTransaction<T>>, Priority<UnifiedTipPriority>, BestTransactionLane>;
+type Snapshot<T> = LaneScheduler<Arc<ValidPoolTransaction<T>>, Priority<u128>, Address>;
 
 /// The pool reads the forwarding reader makes.
 ///
@@ -137,7 +135,7 @@ pub(crate) struct DestinationReader<P: ReaderPool, E = NoExtensions> {
     /// Hashes whose forward to this destination failed, reported by its forwarder.
     failures: Option<mpsc::Receiver<TxHash>>,
     /// Highest nonce of each sequence added to the current lanes since the last full read.
-    queued: HashMap<BestTransactionLane, u64>,
+    queued: HashMap<Address, u64>,
     /// See [`Self::FULL_READ_INTERVAL`]; a field so tests can pin it.
     full_read_interval: Duration,
     lane_mix: LaneMix,
@@ -312,7 +310,7 @@ where
         let started = Instant::now();
 
         let base_fee = self.pool.block_info().pending_basefee;
-        let ordering = UnifiedTipOrdering::<P::Transaction>::default();
+        let ordering = CoinbaseTipOrdering::<P::Transaction>::default();
         let mut lanes = LaneScheduler::new();
         self.queued.clear();
         for tx in self.pool.best_transactions() {
@@ -327,7 +325,7 @@ where
                 continue;
             }
 
-            let sequence = BestTransactionLane::for_transaction(&tx);
+            let sequence = tx.sender();
             // A resend ranks below every fresh transaction in the priority lane. In the FIFO lane
             // it ages from when it became due rather than from its old pool timestamp, so it goes
             // after transactions that were already waiting then, and ahead of later arrivals. The
@@ -336,9 +334,7 @@ where
                 || (tx.timestamp, ordering.priority(&tx.transaction, base_fee)),
                 |due| (due, Priority::None),
             );
-            if let Some(sequence) = sequence {
-                self.queued.insert(sequence, tx.nonce());
-            }
+            self.queued.insert(sequence, tx.nonce());
             lanes.push(tx, sequence, arrived, priority);
         }
         self.recently_sent.prune_expired(started, Instant::now());
@@ -368,7 +364,7 @@ where
         announced: &mut Vec<TxHash>,
     ) {
         let base_fee = self.pool.block_info().pending_basefee;
-        let ordering = UnifiedTipOrdering::<P::Transaction>::default();
+        let ordering = CoinbaseTipOrdering::<P::Transaction>::default();
         let mut txs: Vec<_> = announced.drain(..).filter_map(|hash| self.pool.get(&hash)).collect();
         txs.sort_unstable_by_key(|tx| (tx.sender(), tx.nonce(), *tx.hash()));
         txs.dedup_by_key(|tx| *tx.hash());
@@ -376,13 +372,11 @@ where
             if self.recently_sent.was_recently_sent(tx.hash()) {
                 continue;
             }
-            let sequence = BestTransactionLane::for_transaction(&tx);
-            if let Some(sequence) = sequence {
-                if !self.in_nonce_order(&tx, sequence) {
-                    continue;
-                }
-                self.queued.insert(sequence, tx.nonce());
+            let sequence = tx.sender();
+            if !self.in_nonce_order(&tx, sequence) {
+                continue;
             }
+            self.queued.insert(sequence, tx.nonce());
             let arrived = tx.timestamp;
             let priority = ordering.priority(&tx.transaction, base_fee);
             lanes.push(tx, sequence, arrived, priority);
@@ -395,12 +389,11 @@ where
     /// It can if it replaces or directly follows the sequence's latest transaction in the lanes, or
     /// if its predecessor has been sent or is no longer pooled. It cannot if a later nonce of the
     /// sequence is already in the lanes, since it would be sent after it, or if its predecessor is
-    /// pooled but unsent, as when that announcement was dropped. Predecessors in Base transaction
-    /// keyed nonce lanes cannot be looked up, so those are left to the full read too.
+    /// pooled but unsent, as when that announcement was dropped.
     fn in_nonce_order(
         &self,
         tx: &Arc<ValidPoolTransaction<P::Transaction>>,
-        sequence: BestTransactionLane,
+        sequence: Address,
     ) -> bool {
         let nonce = tx.nonce();
         if let Some(&last) = self.queued.get(&sequence) {
@@ -412,11 +405,8 @@ where
             }
         }
         let Some(previous) = nonce.checked_sub(1) else { return true };
-        if sequence.nonce_key != U256::ZERO {
-            return false;
-        }
         self.pool
-            .get_transaction_by_sender_and_nonce(sequence.sender, previous)
+            .get_transaction_by_sender_and_nonce(sequence, previous)
             .is_none_or(|previous| self.recently_sent.was_sent(previous.hash()))
     }
 

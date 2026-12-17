@@ -24,19 +24,16 @@ pub use reth_compat::{BaseBlockBody, BasePrimitives, CompactTxDeposit, DepositRe
 mod receipts;
 pub use receipts::{
     BaseReceipt, BaseReceiptEnvelope, BaseTxReceipt, DepositReceipt, DepositReceiptWithBloom,
-    TxBaseCommittedPhasesError, TxBaseReceipt,
 };
 
 mod transaction;
-pub use transaction::{
-    AccountChange, BASE_TX_REJECTION_MSG, BASE_TX_TYPE_ID, BasePooledTransaction, BaseTransaction,
-    BaseTransactionInfo, BaseTxEnvelope, BaseTypedTransaction, Call, CoinbaseTip,
-    DEPOSIT_TX_TYPE_ID, Delegation, DepositInfo, DepositTransaction, OpTxType, TxBase,
-    TxBaseConstants, TxBaseSigned, TxBaseStaticError, TxBaseStructuralError, TxBaseStructure,
-    TxBaseTimestampError, TxDeposit, decode_2718_canonical,
-};
 #[cfg(feature = "serde")]
-pub use transaction::{TxBasePayerSerde, serde_deposit_tx_rpc};
+pub use transaction::serde_deposit_tx_rpc;
+pub use transaction::{
+    BasePooledTransaction, BaseTransaction, BaseTransactionInfo, BaseTxEnvelope,
+    BaseTypedTransaction, DEPOSIT_TX_TYPE_ID, DepositInfo, DepositTransaction, OpTxType, TxDeposit,
+    decode_2718_canonical,
+};
 
 mod extra;
 pub use extra::{EIP1559ParamEncoder, EIP1559ParamError, HoloceneExtraData, JovianExtraData};

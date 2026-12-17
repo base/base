@@ -100,7 +100,7 @@ Flashblock-index predicates still decode but are rejected at ingress: Base no lo
 builds flashblocks.
 `operator` is `<` = 0, `<=` = 1, `=` = 2, `!=` = 3, `>` = 4, `>=` = 5.
 Balance and nonce predicates use `account`; storage uses `account`, `slot`, and `mask`.
-Nonce predicates read the account's protocol nonce, not a Base transaction channel nonce.
+Nonce predicates read the account's protocol nonce.
 Unused fields are zero; omitted storage masks become `U256::MAX`.
 `ValidityPredicateKind` and `ValidityOperator` define these explicit wire IDs.
 All fields participate in each predicate's EIP-712 struct hash. Sort the typed
@@ -138,9 +138,8 @@ the same stable rejection reason in their `data` field.
 
 ### Validity pool
 
-`BaseTransactionPool` keeps three stores behind one `TransactionPool` surface:
-the reth `Pool` for standard transactions, the Base transaction sidecar for finite
-2D-nonce channels and nonce-free transactions, and a validity pool for every
+`BaseTransactionPool` keeps two stores behind one `TransactionPool` surface:
+the reth `Pool` for standard transactions and a validity pool for every
 transaction that carries validity predicates (conditional transactions), whatever
 its envelope type. Validity transactions rest in the pool until a predicate on hot
 state flips or their block deadline passes, so the validity pool has
@@ -150,28 +149,26 @@ user transactions out of reth's pending subpool, and reth's own eviction cannot
 drop pending validity transactions.
 
 Delegation and validity predicates do not mix. The validator rejects a
-transaction with validity predicates that is an EIP-7702 transaction, carries a
-Base transaction delegation entry, or comes from a delegated sender, and a state diff that
+transaction with validity predicates that is an EIP-7702 transaction or comes
+from a delegated sender, and a state diff that
 changes an account's code drops that account's validity transactions. The
 validity pool therefore never needs reth's in-flight limits for delegated
-accounts and pending authorizations, which apply only inside reth. A Base transaction
-delegation always uses the protocol nonce, so it lands in reth, which counts its
-sender as a pending authority, as for an EIP-7702 authorization.
+accounts and pending authorizations, which apply only inside reth.
 
-`PoolStore::of` picks the store. A nonce slot `(sender, nonce key, nonce)`, or a
-nonce-free replay id, is held by at most one store at a time: a newcomer bound for
+`PoolStore::of` picks the store. A nonce slot `(sender, nonce)` is held
+by at most one store at a time: a newcomer bound for
 another store replaces the incumbent under the usual price-bump rule and the
 incumbent's listeners see `Replaced`. Account semantics span the stores: a
-validity transaction right behind reth's or the sidecar's pending run is pending
+validity transaction right behind reth's pending run is pending
 (`LaneCursor::next_nonce` follows that run), while a standard transaction behind a
 pending validity transaction stays queued in reth until the nonce gap closes.
-`best_transactions` merges the three stores by priority but never yields a
+`best_transactions` merges the two stores by priority but never yields a
 sender's nonce `n + 1` before `n`: a validity head continuing a standard run waits
 until the merge has yielded the transaction before it, and standard transactions
 queued right behind a validity run are released by the merge once that run has
 been yielded, so a predicate-delayed transaction does not keep its descendants out
 of the same block. The lanes that straddle stores are indexed incrementally
-(`TwoDNoncePool::lanes_ahead_of_state`, `shared_lanes_pending_end`), so building
+(`ValidityPool::lanes_ahead_of_state`, `shared_lanes_pending_end`), so building
 the iterator costs those lanes plus each store's own snapshot, not the pool sizes;
 `benches/best_transactions.rs` measures it on a large pool.
 
@@ -209,10 +206,10 @@ inclusion; dormancy only decides what the build sees.
 
 - **One tip-scoped index.** The validity pool keeps one predicate index of dormant transactions,
   keyed by the state location that blocks each, and a tip: the last block this node sealed.
-  Every dormant transaction fails its predicate on top of the tip. Only a nonce-free transaction
-  or the root of a lane anchored at canonical state can be dormant.
+  Every dormant transaction fails its predicate on top of the tip. Only the root of a lane
+  anchored at canonical state can be dormant.
 - **Only the owning build skips them.** `begin_dormancy_build` hands at most one build at a time a
-  `DormancyBuild`. That build's snapshot leaves out dormant nonce-free transactions and every lane
+  `DormancyBuild`. That build's snapshot leaves out every lane
   whose root is dormant, with the rest of the lane, without walking them. It still walks the
   lanes that share a nonce space with a standard store, dormant ones included, to collect the
   standard transactions bridged behind them; that cost for mixed lanes is a known gap. Every other

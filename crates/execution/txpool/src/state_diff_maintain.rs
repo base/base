@@ -1,11 +1,7 @@
-//! Canonical-state-driven exact-match mempool invalidation feeder.
-//!
-//! Reth's stock pool maintenance forwards account nonce and balance updates but
-//! drops committed storage diffs. This task feeds complete canonical account
-//! deltas into the Base transaction invalidation index.
+//! Feeds canonical balance, nonce and code changes to the validity pool.
 
 use alloy_consensus::constants::KECCAK_EMPTY;
-use alloy_primitives::{B256, U256};
+use alloy_primitives::U256;
 use futures::StreamExt;
 use reth_provider::CanonStateNotification;
 use revm::database::BundleState;
@@ -14,44 +10,16 @@ use tracing::{debug, warn};
 
 use crate::AccountStateDiff;
 
-/// Why every guarded transaction was flushed in one shot. Both paths are
-/// fail-safe (the guard cannot prove any admission current), but they differ
-/// wildly in frequency, so they carry distinct metric labels.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InvalidationCause {
-    /// A canonical chain reorg. The committed segment omits state changes caused
-    /// solely by rolling back the reverted segment, so targeted invalidation is
-    /// not possible. Should effectively never happen on Base — a reorg signals
-    /// something has gone seriously wrong upstream, so this label is a strong
-    /// alerting signal.
-    Reorg,
-    /// A gap in the canonical-state feed (the broadcast stream lagged and
-    /// dropped notifications). Uncommon, but more likely than a [`Self::Reorg`],
-    /// and likewise a signal worth alerting on.
-    FeedGap,
-}
-
-impl InvalidationCause {
-    /// Low-cardinality static metric label.
-    #[must_use]
-    pub const fn as_label(self) -> &'static str {
-        match self {
-            Self::Reorg => "reorg",
-            Self::FeedGap => "feed_gap",
-        }
-    }
-}
-
-/// Applies canonical state diffs to a pool's Base transaction invalidation guard.
+/// Applies canonical state changes to the validity pool.
 pub trait StateDiffInvalidation: Clone + Send + Sync + 'static {
-    /// Invalidates guarded transactions affected by an executed state diff.
+    /// Invalidates validity transactions affected by an executed state diff.
     fn invalidate_from_state_diff(&self, diffs: &[AccountStateDiff]) -> usize;
 
-    /// Invalidates every guarded transaction, attributing the flush to `cause`.
-    fn invalidate_all_tracked(&self, cause: InvalidationCause) -> usize;
+    /// Distrust in-flight balance checks after a reorg or feed gap.
+    fn forget_balances(&self);
 }
 
-/// Feeds each canonical block's account and storage diff into the pool.
+/// Feeds each canonical block's account diff into the pool.
 pub async fn maintain_state_diff_invalidation<P, N>(
     pool: P,
     mut events: BroadcastStream<CanonStateNotification<N>>,
@@ -63,26 +31,16 @@ pub async fn maintain_state_diff_invalidation<P, N>(
         let notification = match events.next().await {
             Some(Ok(notification)) => notification,
             Some(Err(BroadcastStreamRecvError::Lagged(missed))) => {
-                let removed = pool.invalidate_all_tracked(InvalidationCause::FeedGap);
-                warn!(
-                    missed = missed,
-                    removed = removed,
-                    "canonical state stream lagged; invalidated all guarded transactions"
-                );
+                pool.forget_balances();
+                warn!(missed, "canonical state stream lagged; discarded cached balances");
                 continue;
             }
             None => break,
         };
 
         if matches!(&notification, CanonStateNotification::Reorg { .. }) {
-            // The committed segment omits state changes caused solely by rolling
-            // back the reverted segment. Correct targeted handling would need
-            // both key sets, so conservatively flush this exceptional path.
-            let removed = pool.invalidate_all_tracked(InvalidationCause::Reorg);
-            warn!(
-                removed = removed,
-                "canonical chain reorged; invalidated all guarded transactions"
-            );
+            pool.forget_balances();
+            warn!("canonical chain reorged; discarded cached balances");
             continue;
         }
 
@@ -96,7 +54,7 @@ pub async fn maintain_state_diff_invalidation<P, N>(
             debug!(
                 removed = removed,
                 accounts = diffs.len(),
-                "invalidated Base transactions from canonical state diff"
+                "invalidated validity transactions from canonical state diff"
             );
         }
     }
@@ -123,15 +81,8 @@ impl AccountStateDiff {
                 account.original_info.as_ref().map_or(KECCAK_EMPTY, |info| info.code_hash);
             let code_changed = new_code_hash != old_code_hash;
 
-            let changed_slots = account
-                .storage
-                .iter()
-                .filter(|(_, slot)| slot.is_changed())
-                .map(|(key, slot)| (B256::from(*key), slot.present_value))
-                .collect::<Vec<_>>();
-
-            if balance.is_some() || nonce.is_some() || code_changed || !changed_slots.is_empty() {
-                diffs.push(Self { address: *address, balance, nonce, code_changed, changed_slots });
+            if balance.is_some() || nonce.is_some() || code_changed {
+                diffs.push(Self { address: *address, balance, nonce, code_changed });
             }
         }
         diffs
@@ -140,12 +91,8 @@ impl AccountStateDiff {
 
 #[cfg(test)]
 mod tests {
-    use alloy_primitives::Address;
-    use revm::{
-        database::{BundleAccount, states::StorageSlot},
-        primitives::HashMap,
-        state::AccountInfo,
-    };
+    use alloy_primitives::{Address, B256};
+    use revm::{database::BundleAccount, primitives::HashMap, state::AccountInfo};
 
     use super::*;
 
@@ -153,21 +100,13 @@ mod tests {
         AccountInfo { balance: U256::from(balance), nonce, ..Default::default() }
     }
 
-    fn account(
-        original: Option<AccountInfo>,
-        present: Option<AccountInfo>,
-        slots: Vec<(U256, StorageSlot)>,
-    ) -> BundleAccount {
-        let mut account = BundleAccount {
+    fn account(original: Option<AccountInfo>, present: Option<AccountInfo>) -> BundleAccount {
+        BundleAccount {
             info: present,
             original_info: original,
             storage: Default::default(),
             status: revm::database::AccountStatus::Changed,
-        };
-        for (key, slot) in slots {
-            account.storage.insert(key, slot);
         }
-        account
     }
 
     fn bundle(entries: Vec<(Address, BundleAccount)>) -> BundleState {
@@ -179,37 +118,25 @@ mod tests {
     }
 
     #[test]
-    fn collects_balance_nonce_code_and_changed_slots() {
+    fn collects_balance_nonce_and_code() {
         let address = Address::repeat_byte(1);
         let mut original = info(100, 1);
         original.code_hash = B256::repeat_byte(2);
         let mut present = info(50, 2);
         present.code_hash = B256::repeat_byte(3);
-        let changed =
-            StorageSlot { previous_or_original_value: U256::ZERO, present_value: U256::from(1) };
-        let unchanged =
-            StorageSlot { previous_or_original_value: U256::from(2), present_value: U256::from(2) };
-        let bundle = bundle(vec![(
-            address,
-            account(
-                Some(original),
-                Some(present),
-                vec![(U256::from(4), changed), (U256::from(5), unchanged)],
-            ),
-        )]);
+        let bundle = bundle(vec![(address, account(Some(original), Some(present)))]);
 
         let diffs = AccountStateDiff::collect(&bundle);
         assert_eq!(diffs.len(), 1);
         assert_eq!(diffs[0].balance, Some(U256::from(50)));
         assert_eq!(diffs[0].nonce, Some(2));
         assert!(diffs[0].code_changed);
-        assert_eq!(diffs[0].changed_slots, vec![(B256::from(U256::from(4)), U256::from(1))]);
     }
 
     #[test]
     fn creating_account_without_code_is_not_a_code_change() {
         let address = Address::repeat_byte(1);
-        let bundle = bundle(vec![(address, account(None, Some(info(1, 0)), vec![]))]);
+        let bundle = bundle(vec![(address, account(None, Some(info(1, 0))))]);
         let diffs = AccountStateDiff::collect(&bundle);
         assert_eq!(diffs.len(), 1);
         assert_eq!(diffs[0].balance, Some(U256::from(1)));
@@ -221,7 +148,7 @@ mod tests {
         let address = Address::repeat_byte(1);
         let mut present = info(0, 0);
         present.code_hash = B256::repeat_byte(2);
-        let bundle = bundle(vec![(address, account(None, Some(present), vec![]))]);
+        let bundle = bundle(vec![(address, account(None, Some(present)))]);
         let diffs = AccountStateDiff::collect(&bundle);
         assert!(diffs[0].code_changed);
     }
@@ -231,7 +158,7 @@ mod tests {
         let address = Address::repeat_byte(1);
         let mut original = info(0, 1);
         original.code_hash = B256::repeat_byte(2);
-        let bundle = bundle(vec![(address, account(Some(original), None, vec![]))]);
+        let bundle = bundle(vec![(address, account(Some(original), None))]);
         let diffs = AccountStateDiff::collect(&bundle);
         assert!(diffs[0].code_changed);
     }
@@ -239,7 +166,7 @@ mod tests {
     #[test]
     fn self_destruct_sets_balance_to_zero() {
         let address = Address::repeat_byte(1);
-        let bundle = bundle(vec![(address, account(Some(info(100, 0)), None, vec![]))]);
+        let bundle = bundle(vec![(address, account(Some(info(100, 0)), None))]);
         let diffs = AccountStateDiff::collect(&bundle);
         assert_eq!(diffs[0].balance, Some(U256::ZERO));
     }

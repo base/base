@@ -8,21 +8,19 @@ use std::{
     time::{Duration, Instant},
 };
 
-use alloy_network::{EthereumWallet, ReceiptResponse, TransactionBuilder};
+use alloy_network::{EthereumWallet, TransactionBuilder};
 use alloy_primitives::{Address, B256, TxHash, U256};
 use alloy_provider::Provider;
 use alloy_signer_local::PrivateKeySigner;
-use base_common_consensus::TxBaseConstants;
 use rand::Rng;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, instrument};
 
 use super::{
     LoadConfig, LoadTestDisplay, LoadTestStage, SubmissionPipeline, TxType, ValidityRouter,
-    submission::{Fees, PreparedTransaction, SubmitCohort},
 };
 use crate::{
-    BaselineError, EIP8430_TRANSFER_GAS_LIMIT, Result,
+    BaselineError, Result,
     config::WorkloadConfig,
     metrics::{ConfigSummary, MetricsCollector, MetricsSummary},
     rpc::{
@@ -302,60 +300,25 @@ impl LoadRunner {
                     .with_chain_id(self.config.chain_id)
                     .with_max_fee_per_gas(max_fee)
                     .with_max_priority_fee_per_gas(priority_fee);
-                let (success, average) =
-                    if request.transaction_type == Some(TxBaseConstants::BASE_TX_TYPE) {
-                        let prepared = PreparedTransaction {
-                            native: true,
-                            from,
-                            to: request.to.and_then(|kind| kind.to().copied()),
-                            value: request.value.unwrap_or(U256::ZERO),
-                            data: request.input.input().cloned().unwrap_or_default(),
-                            gas_limit: request.gas.unwrap_or(EIP8430_TRANSFER_GAS_LIMIT),
-                            estimated_gas: 0,
-                            validity: Vec::new(),
-                            cohort: SubmitCohort::Plain,
-                        };
-                        let signed = SubmissionPipeline::sign_at_nonce(
-                            &account.signer,
-                            &prepared,
-                            self.config.chain_id,
-                            nonce,
-                            Fees { max_fee, priority_fee },
-                        )?;
-                        let receipt = submission
-                            .send_raw_transaction(&signed.raw)
-                            .await
-                            .rpc("submit native calibration transaction")?
-                            .with_timeout(Some(Duration::from_secs(60)))
-                            .get_receipt()
-                            .await
-                            .rpc("confirm native calibration transaction (requires Everest)")?;
-                        (
-                            receipt.status() && receipt.phase_statuses.as_deref() == Some(&[1]),
-                            receipt.gas_used(),
-                        )
-                    } else {
-                        let provider = create_wallet_provider(
-                            self.config.primary_submission_rpc().clone(),
-                            EthereumWallet::from(account.signer.clone()),
-                        );
-                        let receipt = provider
-                            .send_transaction(request)
-                            .await
-                            .rpc("submit calibration transaction")?
-                            .get_receipt()
-                            .await
-                            .rpc("confirm calibration transaction")?;
-                        (receipt.status(), receipt.gas_used)
-                    };
+                let provider = create_wallet_provider(
+                    self.config.primary_submission_rpc().clone(),
+                    EthereumWallet::from(account.signer.clone()),
+                );
+                let receipt = provider
+                    .send_transaction(request)
+                    .await
+                    .rpc("submit calibration transaction")?
+                    .get_receipt()
+                    .await
+                    .rpc("confirm calibration transaction")?;
                 // A revert arb reverts by design; its metered gas is still the right pacing input.
-                if !success && !matches!(tx_config.tx_type, TxType::RevertArb { .. }) {
+                if !receipt.status() && !matches!(tx_config.tx_type, TxType::RevertArb { .. }) {
                     return Err(BaselineError::Transaction(format!(
                         "calibration transaction type {type_index} ({:?}) reverted",
                         tx_config.tx_type
                     )));
                 }
-                variant_gas += u128::from(average) * u128::from(weight);
+                variant_gas += u128::from(receipt.gas_used) * u128::from(weight);
                 variant_weight += u128::from(weight);
             }
             if !measured {
@@ -872,7 +835,6 @@ mod tests {
             transactions: vec![TxConfig {
                 weight: 100,
                 tx_type: TxType::UniswapV3 {
-                    native: false,
                     router,
                     token_in: Address::repeat_byte(0x11),
                     token_out: Address::repeat_byte(0x22),

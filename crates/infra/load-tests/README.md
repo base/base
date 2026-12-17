@@ -192,46 +192,7 @@ delay is measured for logging but is no longer included in the JSON output.
 | `real-token-sepolia.yaml` | Base Sepolia | Uses predeployed WETH/USDC and the Uniswap V3 swap router; run with `just load-test real-token sepolia`; recover with `just load-test real-token-recover sepolia` |
 | `real-token-mainnet-snapshot.yaml` | Local/shadow Base mainnet snapshot | Wraps funded ETH into WETH, acquires USDC, then runs random-direction Uniswap V3 and Aerodrome CL swaps; run with `just load-test real-token mainnet-snapshot` |
 | `mainnet-mix-mainnet-snapshot.yaml` | `base-bench snapshot` on Base mainnet | Transaction mix and gas/s of a sampled mainnet week; regenerate with `etc/scripts/local/mainnet-mix.py`, whose docstring lists the mapping and its limits |
-| `mainnet-mix-eip8430-mainnet-snapshot.yaml` | Everest-active target | Opt-in synthetic variant with the 41/1000 ETH-transfer weight split into 21 regular and 20 native EIP-8430 transfers; not a measured native tx share. The sampling generator emits only the ordinary baseline |
-| `eip8430-transfer.yaml` | Everest-active target | Native EOA self-pay ETH transfers; protocol nonce lane, one call per transaction |
 | `zeronet.yaml` | Base Zeronet | Requires `FUNDER_KEY` |
-
-EIP-8430 examples require Everest activation and native transaction support on the target.
-
-`eip8430-swap-mainnet-snapshot.yaml` exercises app-style token swaps on an
-Everest-active local mainnet snapshot. The existing `uniswap_v3` workload accepts
-`native: true` (default: `false`): each native transaction contains one phase with
-an ERC20 approval for the exact input amount followed by the swap. It uses the
-existing random-direction amounts and real-token setup. The declared gas ceiling
-is 500,000; calibration measures the native batch receipt for pacing.
-
-Set `sender_count: 1` for a single actor, or `sender_count: 16` for actors
-contending on the same pool. All actors use the configured router and token pair.
-The existing setup wraps WETH, acquires the pair token and approves the router;
-the measured native batch still explicitly sets its exact allowance before each
-swap. Token inventories can run out during sustained random-direction traffic.
-These are synthetic load swaps with zero minimum output, not trading strategies.
-
-Native and ordinary swaps cannot share a router/token allowance in one run:
-native batches consume their exact approvals, while ordinary swaps rely on setup
-allowances. Configuration rejects overlapping positive-weight routes.
-
-Native swaps use `eth_sendRawTransaction` and cannot be combined with validity
-sidecars. They do not implement storage-predicate limit orders or timestamp
-windows. No contracts are deployed by this profile; use only a local snapshot
-with the configured contracts and test funds, never a public RPC.
-
-The transfer profiles (`eip8430-transfer.yaml` and the synthetic mainnet mix)
-have the following properties.
-They use the existing `TxBaseSigned` consensus implementation (type `0x79`), ECDSA EOA
-authentication, self-payment, and nonce key zero, sharing each sender's protocol nonce
-stream with ordinary transactions. Calibration submits the same native envelope as measured
-load and uses its receipt gas; the 200,000 gas limit is a ceiling, not a gas estimate.
-Fresh recipients are supported through `fresh_recipient_ratio`. Validity submission is
-not supported with native transfers. These examples do not exercise named-sender
-authentication, sponsored payers, nonce-free transactions, or multiple calls/phases.
-The synthetic mix retains the baseline gas/s target and stand-in limitations; its gas/tx
-must be measured again and must not be inferred from the original ordinary-transfer estimate.
 
 ### Contract Addresses
 
@@ -430,7 +391,7 @@ On `uniswap_v3`, `reverse_amounts: auto` instead derives the reverse range befor
     reverse_amounts: auto # USDC raw units at the pool price
 ```
 
-`via` on `uniswap_v3` routes each swap through intermediate tokens with `SwapRouter02` `exactInput`; each entry names a token and the fee of the pool that swaps into it, and `fee` stays the last pool's fee. Reverse swaps take the same pools backwards. Only the router pulls intermediate tokens, so senders need no extra balances or approvals. `reverse_amounts: auto` prices the range through every pool in turn. `via` cannot be combined with `native`, and the gas limit is 250,000 per pool. These Base mainnet routes end at USDC, so they work with the `real_token_setup` above:
+`via` on `uniswap_v3` routes each swap through intermediate tokens with `SwapRouter02` `exactInput`; each entry names a token and the fee of the pool that swaps into it, and `fee` stays the last pool's fee. Reverse swaps take the same pools backwards. Only the router pulls intermediate tokens, so senders need no extra balances or approvals. `reverse_amounts: auto` prices the range through every pool in turn. The gas limit is 250,000 per pool. These Base mainnet routes end at USDC, so they work with the `real_token_setup` above:
 
 ```yaml
   - weight: 100
@@ -579,8 +540,7 @@ validity:
 
 The `nonce` predicate compares the watched account's protocol nonce immediately
 before transaction execution, using the same operators and `address`, `op`, and
-`value` fields as `balance`. Absent accounts have nonce zero. It does not read
-Base transaction channel nonces; use a storage predicate for those. Like every validity
+`value` fields as `balance`. Absent accounts have nonce zero. Like every validity
 submission, nonce predicates must be paired with a `block_number` upper bound.
 
 Predicate addresses resolve per transaction: `sender` → the tx `from`,
@@ -648,8 +608,8 @@ transactions and the pacing estimate rises only as receipt corrections catch up.
 in included transactions after activation therefore comes from block space, not ordering.
 `priority_lead_payload` takes any transaction type that works without chain preparation and
 submits through the validity path; config validation rejects payloads that need preparation
-(B-20, swaps, x402, token moves, AA bundles, `storage` without an explicit contract) and native
-EIP-8430 payloads, since the lead cohort is never prepared.
+(B-20, swaps, x402, token moves, AA bundles, `storage` without an explicit contract),
+since the lead cohort is never prepared.
 
 `etc/scripts/devnet/gas-limit-billing-demo.sh` runs this profile twice on one devnet started with
 a late Everest block (before and after activation), snapshots the builder's predicate-budget and

@@ -79,14 +79,11 @@ base_metrics::define_metrics! {
     #[describe("Per-block EIP-1559 base-fee revenue in wei, segmented by flow")]
     #[label(flow)]
     base_fee_revenue_wei: histogram,
-    #[describe("Per-block Base transaction coinbase-tip revenue in wei, segmented by flow")]
-    #[label(flow)]
-    coinbase_tip_revenue_wei: histogram,
     #[describe(
         "Per-included-transaction tip per gas (the builder priority score), tagged by flow cohort and bid mechanism"
     )]
     #[label(name = "flow", default = ["standard", "validity"])]
-    #[label(name = "bid", default = ["coinbase_tip", "priority_fee"])]
+    #[label(name = "bid", default = ["priority_fee"])]
     tip_per_gas: histogram,
     #[describe(
         "Time to build one block from the transaction pool in the native payload builder in seconds"
@@ -248,8 +245,6 @@ impl BuilderMetrics {
         Self::priority_fee_revenue_wei(FLOW_VALIDITY).record(tracker.validity.priority_fees_f64());
         Self::base_fee_revenue_wei(FLOW_STANDARD).record(tracker.standard.base_fees_f64());
         Self::base_fee_revenue_wei(FLOW_VALIDITY).record(tracker.validity.base_fees_f64());
-        Self::coinbase_tip_revenue_wei(FLOW_STANDARD).record(tracker.standard.coinbase_tips_f64());
-        Self::coinbase_tip_revenue_wei(FLOW_VALIDITY).record(tracker.validity.coinbase_tips_f64());
     }
 
     /// Records the execution and total duration of one native payload build.
@@ -268,14 +263,9 @@ impl BuilderMetrics {
     }
 
     /// Records one included transaction's tip per gas by flow and bid mechanism.
-    pub fn record_tip_per_gas(
-        has_validity_predicates: bool,
-        has_coinbase_tip: bool,
-        tip_per_gas: f64,
-    ) {
+    pub fn record_tip_per_gas(has_validity_predicates: bool, tip_per_gas: f64) {
         let flow = if has_validity_predicates { FLOW_VALIDITY } else { FLOW_STANDARD };
-        let bid = if has_coinbase_tip { "coinbase_tip" } else { "priority_fee" };
-        Self::tip_per_gas(flow, bid).record(tip_per_gas);
+        Self::tip_per_gas(flow, "priority_fee").record(tip_per_gas);
     }
 }
 
@@ -401,17 +391,12 @@ mod tests {
 
         metrics::with_local_recorder(&recorder, || {
             // Standard EIP-1559: flow=standard, bid=priority_fee.
-            BuilderMetrics::record_tip_per_gas(false, false, 10.0);
-            BuilderMetrics::record_tip_per_gas(false, false, 30.0);
-            // Validity without a static tip: flow=validity, bid=priority_fee.
-            BuilderMetrics::record_tip_per_gas(true, false, 50.0);
-            // Base transaction with predicates and a static phase-0 tip.
-            BuilderMetrics::record_tip_per_gas(true, true, 80.0);
-            // Base transaction without predicates, but with a static phase-0 tip.
-            BuilderMetrics::record_tip_per_gas(false, true, 20.0);
-            // Base transaction without a statically-analyzable tip: bid=priority_fee.
-            BuilderMetrics::record_tip_per_gas(false, false, 5.0);
-            BuilderMetrics::record_tip_per_gas(true, false, 15.0);
+            BuilderMetrics::record_tip_per_gas(false, 10.0);
+            BuilderMetrics::record_tip_per_gas(false, 30.0);
+            // Validity transaction: flow=validity, bid=priority_fee.
+            BuilderMetrics::record_tip_per_gas(true, 50.0);
+            BuilderMetrics::record_tip_per_gas(false, 5.0);
+            BuilderMetrics::record_tip_per_gas(true, 15.0);
         });
 
         let rendered = handle.render();
@@ -420,10 +405,6 @@ mod tests {
             "base_builder_tip_per_gas_sum{flow=\"standard\",bid=\"priority_fee\"} 45",
             "base_builder_tip_per_gas_count{flow=\"validity\",bid=\"priority_fee\"} 2",
             "base_builder_tip_per_gas_sum{flow=\"validity\",bid=\"priority_fee\"} 65",
-            "base_builder_tip_per_gas_count{flow=\"validity\",bid=\"coinbase_tip\"} 1",
-            "base_builder_tip_per_gas_sum{flow=\"validity\",bid=\"coinbase_tip\"} 80",
-            "base_builder_tip_per_gas_count{flow=\"standard\",bid=\"coinbase_tip\"} 1",
-            "base_builder_tip_per_gas_sum{flow=\"standard\",bid=\"coinbase_tip\"} 20",
         ] {
             assert!(rendered.contains(expected), "expected `{expected}`, got: {rendered}");
         }
@@ -435,9 +416,9 @@ mod tests {
         let handle = recorder.handle();
 
         let mut tracker = InclusionTracker::default();
-        tracker.record(true, 21_000, 2, 10, U256::from(500));
-        tracker.record(false, 10_000, 4, 10, U256::ZERO);
-        tracker.record(true, 8_000, 9, 10, U256::ZERO);
+        tracker.record(true, 21_000, 2, 10);
+        tracker.record(false, 10_000, 4, 10);
+        tracker.record(true, 8_000, 9, 10);
 
         metrics::with_local_recorder(&recorder, || {
             BuilderMetrics::record_inclusion(&tracker);
@@ -453,8 +434,6 @@ mod tests {
             "base_builder_priority_fee_revenue_wei_sum{flow=\"validity\"} 114000",
             "base_builder_base_fee_revenue_wei_sum{flow=\"standard\"} 100000",
             "base_builder_base_fee_revenue_wei_sum{flow=\"validity\"} 290000",
-            "base_builder_coinbase_tip_revenue_wei_sum{flow=\"standard\"} 0",
-            "base_builder_coinbase_tip_revenue_wei_sum{flow=\"validity\"} 500",
         ] {
             assert!(rendered.contains(expected), "expected `{expected}`, got: {rendered}");
         }
@@ -475,7 +454,6 @@ mod tests {
             "tx_gas_used_per_block",
             "priority_fee_revenue_wei",
             "base_fee_revenue_wei",
-            "coinbase_tip_revenue_wei",
         ] {
             for flow in ["standard", "validity"] {
                 let expected = format!("base_builder_{metric}_count{{flow=\"{flow}\"}} 1");

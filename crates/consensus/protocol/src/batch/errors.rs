@@ -88,9 +88,6 @@ pub enum SpanDecodingError {
     /// Invalid transaction data
     #[error("Invalid transaction data")]
     InvalidTransactionData,
-    /// Invalid Base transaction authentication data
-    #[error("Invalid Base transaction auth data")]
-    InvalidAuthData,
     /// Invalid transaction signature
     #[error("Invalid transaction signature")]
     InvalidTransactionSignature,

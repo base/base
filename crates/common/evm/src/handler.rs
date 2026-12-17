@@ -471,7 +471,7 @@ mod tests {
     use alloy_primitives::uint;
     use alloy_sol_types::SolCall;
     use base_common_consensus::Predeploys;
-    use base_common_precompiles::{INonceManager, NonceManagerStorage};
+    use base_common_precompiles::{ActivationRegistryStorage, IActivationRegistry};
     use revm::{
         ExecuteEvm, InspectEvm,
         bytecode::Bytecode,
@@ -1217,10 +1217,6 @@ mod tests {
             .build_base();
         let outcome = evm.transact(tx).expect("transaction should execute");
         let metered = MeteredGas::take().expect("a settled transaction publishes its metered gas");
-        assert_eq!(
-            metered.payer_auth_gas_reserved, None,
-            "only Base transactions meter payer authentication"
-        );
 
         let balance = |address: Address| {
             outcome.state.get(&address).map(|account| account.info.balance).unwrap_or_default()
@@ -1375,14 +1371,8 @@ mod tests {
                 .base(
                     TxEnv::builder()
                         .caller(Address::repeat_byte(0x55))
-                        .kind(TxKind::Call(NonceManagerStorage::ADDRESS))
-                        .data(Bytes::from(
-                            INonceManager::getNonceCall {
-                                account: Address::repeat_byte(0x44),
-                                nonceKey: U256::from(1),
-                            }
-                            .abi_encode(),
-                        ))
+                        .kind(TxKind::Call(ActivationRegistryStorage::ADDRESS))
+                        .data(Bytes::from(IActivationRegistry::adminCall {}.abi_encode()))
                         .gas_limit(gas_limit)
                         .gas_price(0),
                 )
@@ -1394,13 +1384,10 @@ mod tests {
                 .build_base();
             let outcome = evm.transact(tx).expect("deposit must execute");
             assert!(outcome.result.is_success());
-            assert_eq!(
-                INonceManager::getNonceCall::abi_decode_returns(
-                    outcome.result.output().expect("precompile must return a nonce"),
-                )
-                .unwrap(),
-                0,
-            );
+            IActivationRegistry::adminCall::abi_decode_returns(
+                outcome.result.output().expect("precompile must return the admin"),
+            )
+            .unwrap();
             outcome.result.tx_gas_used()
         };
         assert_eq!(run(20_000_000), run(16_000_000));

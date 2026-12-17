@@ -1,14 +1,11 @@
 //! Shared test environment for Base Everest action tests.
 
-use alloy_primitives::{Bytes, U256};
-use alloy_signer::SignerSync;
 use base_action_harness::{
     ActionL2Source, ActionTestHarness, Batcher, BatcherConfig, L1MinerConfig, L2Sequencer,
     SharedL1Chain, TestRollupConfigBuilder, TestRollupNode, VerifierPipeline,
 };
 use base_batcher_encoder::{DaType, EncoderConfig};
-use base_common_consensus::{BaseBlock, BaseReceipt, BaseTxEnvelope, Call, TxBase, TxBaseSigned};
-use base_test_utils::Account;
+use base_common_consensus::{BaseBlock, BaseReceipt, BaseTxEnvelope};
 
 /// L2 timestamp where the Everest fork activates in these tests.
 pub(crate) const EVEREST_ACTIVATION_TIMESTAMP: u64 = 4;
@@ -56,12 +53,6 @@ impl EverestTestEnv {
         Self { sequencer, harness, batcher_cfg, node, chain, chain_id }
     }
 
-    /// Creates a signed EOA-path Base transaction bound to this
-    /// environment's chain, via the shared [`Self::base_tx_user_tx`] builder.
-    pub(crate) fn create_base_tx(&self, nonce_sequence: u64) -> BaseTxEnvelope {
-        Self::base_tx_user_tx(self.chain_id, nonce_sequence)
-    }
-
     /// Batches the supplied L2 blocks, derives each one, and asserts the final safe head.
     pub(crate) async fn derive_blocks<const N: usize>(
         &mut self,
@@ -104,55 +95,6 @@ impl EverestTestEnv {
             .unwrap_or_else(|| panic!("receipts must exist for L2 block {}", block.header.number));
         let user = receipts.split_off(deposit_count);
         (receipts, user)
-    }
-
-    /// Returns the receipt for a non-deposit transaction in `block`.
-    pub(crate) fn user_tx_receipt(&self, block: &BaseBlock, user_tx_index: usize) -> BaseReceipt {
-        self.receipts(block)
-            .1
-            .into_iter()
-            .nth(user_tx_index)
-            .unwrap_or_else(|| panic!("user tx receipt {user_tx_index} must exist"))
-    }
-
-    /// Builds a signed EOA-path Base transaction from Alice with a single
-    /// value-less call to Bob. The sender is recovered from the signature
-    /// (`sender: None`), and Alice self-pays (`payer: None`).
-    ///
-    /// Exposed as an associated function (no `self`) so derivation tests that
-    /// build their own harness can reuse it without constructing a full
-    /// [`EverestTestEnv`].
-    pub(crate) fn base_tx_user_tx(chain_id: u64, nonce_sequence: u64) -> BaseTxEnvelope {
-        let alice = Account::Alice;
-
-        let tx = TxBase {
-            chain_id,
-            sender: None,
-            nonce_key: U256::ZERO,
-            nonce_sequence,
-            valid_after: 0,
-            valid_before: 0,
-            max_priority_fee_per_gas: 0,
-            max_fee_per_gas: 1_000_000_000,
-            gas_limit: 200_000,
-            account_changes: Vec::new(),
-            calls: vec![vec![Call {
-                to: Account::Bob.address(),
-                value: U256::ZERO,
-                data: Bytes::new(),
-            }]],
-            metadata: Bytes::new(),
-            payer: None,
-        };
-
-        let signature = alice
-            .signer()
-            .sign_hash_sync(&tx.sender_signature_hash())
-            .expect("test transaction signing must succeed");
-
-        let signed = TxBaseSigned::new(tx, signature.as_bytes().to_vec().into(), Bytes::new());
-
-        signed.into()
     }
 }
 

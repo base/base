@@ -11,7 +11,7 @@ use alloy_primitives::{
 };
 use revm::{database::TransitionState, state::EvmState};
 
-use crate::{ParkedPredicateIndex, ValidityOperator, ValidityPredicate, two_d_nonce_pool::LaneId};
+use crate::{ParkedPredicateIndex, ValidityOperator, ValidityPredicate, validity_pool::LaneId};
 
 /// The transactions a build left parked, each with the predicate it failed.
 pub type BuildParks = Vec<(TxHash, ValidityPredicate)>;
@@ -77,8 +77,6 @@ impl std::fmt::Debug for DormancyBuild {
 pub(crate) enum DormantSlot {
     /// The root of a lane anchored at canonical state.
     Lane(LaneId),
-    /// A nonce-free transaction, by replay id.
-    NonceFree(B256),
 }
 
 /// The validity pool's dormancy index and the build lifecycle that scopes it to one tip; see the
@@ -131,9 +129,8 @@ impl Dormancy {
         if let Some(block) = release {
             self.block_releases.entry(block).or_default().insert(hash);
         }
-        if let DormantSlot::Lane(lane_id) = slot {
-            self.lanes.insert(lane_id, hash);
-        }
+        let DormantSlot::Lane(lane_id) = slot;
+        self.lanes.insert(lane_id, hash);
         self.index.park(hash, (), predicate);
         self.entries.insert(hash, (slot, release));
     }
@@ -141,9 +138,8 @@ impl Dormancy {
     /// Forgets `hash`, returning where it was dormant, or `None` when it was not.
     pub(crate) fn remove(&mut self, hash: TxHash) -> Option<DormantSlot> {
         let (slot, release) = self.entries.remove(&hash)?;
-        if let DormantSlot::Lane(lane_id) = slot {
-            self.lanes.remove(&lane_id);
-        }
+        let DormantSlot::Lane(lane_id) = slot;
+        self.lanes.remove(&lane_id);
         if let Some(block) = release
             && let Some(hashes) = self.block_releases.get_mut(&block)
         {

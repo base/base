@@ -8,7 +8,7 @@ use base_common_consensus::{BaseTransactionInfo, BaseTxEnvelope};
 use serde::{Deserialize, Serialize};
 
 mod request;
-pub use request::{BaseTransactionRequest, TxBaseRequestFields};
+pub use request::BaseTransactionRequest;
 
 /// Base transaction type
 #[derive(
@@ -212,7 +212,7 @@ mod tx_serde {
     use base_common_consensus::BaseTxEnvelope;
     use serde::{Deserialize, Serialize, de::Error};
 
-    use super::{Address, B256, BlockHash, Transaction};
+    use super::{Address, BlockHash, Transaction};
 
     /// Helper struct which will be flattened into the transaction and will only contain `from`
     /// field if inner [`BaseTxEnvelope`] did not consume it.
@@ -220,8 +220,6 @@ mod tx_serde {
     struct OptionalFields {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<Address>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        hash: Option<B256>,
         #[serde(
             default,
             rename = "gasPrice",
@@ -292,11 +290,6 @@ mod tx_serde {
             // if inner transaction is a deposit, then don't serialize `from` directly
             let from = if inner.as_deposit().is_some() { None } else { Some(inner.signer()) };
 
-            // The Base transaction consensus serde omits its cached hash so deserialization
-            // recomputes it. Add the canonical hash at the RPC layer without duplicating hashes for
-            // other types.
-            let hash = inner.as_base_tx().map(|tx| *tx.hash());
-
             // if inner transaction has its own `gasPrice` don't serialize it in this struct.
             let effective_gas_price = effective_gas_price.filter(|_| inner.gas_price().is_none());
 
@@ -308,7 +301,7 @@ mod tx_serde {
                 block_timestamp,
                 block_timestamp_ms,
                 deposit_receipt_version,
-                other: OptionalFields { hash, from, effective_gas_price, deposit_nonce },
+                other: OptionalFields { from, effective_gas_price, deposit_nonce },
             }
         }
     }
@@ -363,12 +356,6 @@ mod tx_serde {
 
 #[cfg(test)]
 mod tests {
-    use alloc::vec;
-
-    use alloy_eips::eip2718::Encodable2718;
-    use alloy_primitives::Bytes;
-    use base_common_consensus::{TxBase, TxBaseSigned};
-
     use super::*;
 
     #[test]
@@ -402,102 +389,5 @@ mod tests {
         let actual = serde_json::from_str::<serde_json::Value>(&serialized).unwrap();
         let expected = serde_json::from_str::<serde_json::Value>(rpc_tx).unwrap();
         similar_asserts::assert_eq!(actual, expected);
-    }
-
-    #[test]
-    fn can_serialize_base_tx() {
-        let tx_body = TxBase {
-            chain_id: 8453,
-            sender: Some(Address::with_last_byte(0x11)),
-            nonce_key: U256::from(0u64),
-            nonce_sequence: 7,
-            valid_after: 0,
-            valid_before: 0,
-            max_priority_fee_per_gas: 1_000_000_000,
-            max_fee_per_gas: 5_000_000_000,
-            gas_limit: 1_000_000,
-            account_changes: vec![],
-            calls: vec![],
-            metadata: Bytes::new(),
-            payer: None,
-        };
-        let sender_auth = Bytes::from_static(&[0xAB; 32]);
-        let payer_auth = Bytes::new();
-        let signed = TxBaseSigned::new(tx_body, sender_auth, payer_auth);
-        let canonical_hash = alloy_primitives::keccak256(signed.encoded_2718());
-        let envelope = BaseTxEnvelope::Base(signed);
-
-        // Wrap the envelope with its explicit sender directly rather than going
-        // through `try_into_recovered`, which pulls in secp256k1 signature
-        // recovery (the `k256` feature). This test only exercises serialization,
-        // and a Base transaction tx with an explicit `sender` recovers to exactly that
-        // address, so the unchecked wrapper is equivalent here and keeps the
-        // default-feature `cargo test` build working.
-        let recovered = Recovered::new_unchecked(envelope, Address::with_last_byte(0x11));
-        let tx_info = BaseTransactionInfo {
-            inner: alloy_rpc_types_eth::TransactionInfo {
-                hash: Some(canonical_hash),
-                block_hash: Some(B256::repeat_byte(0x01)),
-                block_number: Some(100),
-                block_timestamp: Some(1_700_000_000),
-                index: Some(0),
-                base_fee: Some(1_000_000_000),
-            },
-            deposit_meta: Default::default(),
-            block_timestamp_ms: Some(1_700_000_000_200),
-        };
-        let rpc_tx = Transaction::from_transaction(recovered, tx_info);
-
-        assert_eq!(rpc_tx.ty(), 0x79);
-        assert_eq!(rpc_tx.deposit_nonce, None);
-        assert_eq!(rpc_tx.deposit_receipt_version, None);
-        assert_eq!(rpc_tx.inner.inner.signer(), Address::with_last_byte(0x11));
-
-        let serialized = serde_json::to_string(&rpc_tx).expect("serialize Base transaction rpc tx");
-        let value: serde_json::Value = serde_json::from_str(&serialized).unwrap();
-
-        assert_eq!(value["type"], "0x79", "tx type byte exposed in RPC response");
-        assert_eq!(value["hash"], serde_json::to_value(canonical_hash).unwrap());
-        assert_eq!(value["from"], "0x0000000000000000000000000000000000000011");
-        assert_eq!(value["blockNumber"], "0x64");
-        assert_eq!(value["blockTimestampMs"], "0x18bcfe568c8");
-        assert_eq!(value["transactionIndex"], "0x0");
-
-        assert!(
-            value.get("tx").is_none(),
-            "Base transaction fields are flat, like any transaction"
-        );
-        assert_eq!(value["chainId"], "0x2105");
-        assert_eq!(value["nonceKey"], "0x0");
-        assert_eq!(value["nonce"], "0x7");
-        assert_eq!(value["gas"], "0xf4240");
-        assert_eq!(value["to"], serde_json::Value::Null);
-        assert_eq!(value["value"], "0x0");
-        assert_eq!(value["input"], "0x");
-        assert!(value["accountChanges"].is_array());
-        assert!(value["calls"].is_array());
-        assert_eq!(value["sender"], "0x0000000000000000000000000000000000000011");
-
-        assert_eq!(value["senderAuth"], format!("0x{}", "ab".repeat(32)));
-        assert_eq!(value["payerAuth"], "0x");
-
-        let mut untrusted_value = value.clone();
-        untrusted_value["hash"] = serde_json::to_value(B256::ZERO).unwrap();
-        let deserialized: Transaction = serde_json::from_value(untrusted_value).unwrap();
-        let reserialized = serde_json::to_value(deserialized).unwrap();
-        assert_eq!(
-            reserialized["hash"],
-            serde_json::to_value(canonical_hash).unwrap(),
-            "RPC deserialization recomputes the Base transaction hash from its payload"
-        );
-
-        assert!(value.get("sourceHash").is_none(), "no deposit-only fields leak");
-        assert!(value.get("depositReceiptVersion").is_none());
-        assert!(value.get("mint").is_none());
-
-        let mut transaction_without_millis = rpc_tx;
-        transaction_without_millis.block_timestamp_ms = None;
-        let value = serde_json::to_value(transaction_without_millis).unwrap();
-        assert!(value.get("blockTimestampMs").is_none());
     }
 }

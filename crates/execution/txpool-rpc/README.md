@@ -60,7 +60,6 @@ quantity. Fees are in wei.
 | --- | --- | --- |
 | `priorityFeeTooLow` | `minPriorityFeePerGas` | Resubmit with at least this `maxPriorityFeePerGas` and a `maxFeePerGas` that covers it above the base fee. |
 | `feeCapTooLow` | `minMaxFeePerGas`, `baseFeePerGas`, `requiredPriorityFeePerGas` | The priority fee is enough, but `maxFeePerGas` (or a legacy `gasPrice`) must reach `minMaxFeePerGas` to pay it at the pending base fee. |
-| `coinbaseTipTooLow` | `minCoinbaseTip`, `gasLimit`, `minMaxFeePerGas`, `requiredPriorityFeePerGas` | A Base transaction's coinbase payment is too small for its gas limit. Raise it to `minCoinbaseTip` with a `maxFeePerGas` of at least `minMaxFeePerGas`. |
 | `ancestorUnderpriced` | `ancestorPriorityFeePerGas`, `requiredPriorityFeePerGas` | An earlier pooled transaction from the same sender holds the whole lane below the floor. Replace that one. |
 | `ancestorFeeCapBelowBaseFee` | `ancestorMaxFeePerGas`, `baseFeePerGas` | An earlier pooled transaction from the same sender cannot pay the pending base fee. Replace that one. |
 | `nonceGap` | `expectedNonce`, `txNonce` | The transaction sits behind a missing nonce. Submit `expectedNonce` first. |

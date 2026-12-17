@@ -1,21 +1,18 @@
-//! Lane storage and iteration for transactions kept outside the protocol
-//! pool: the Base transaction sidecar (finite nonce channels and nonce-free
-//! transactions) and the validity pool, which also holds protocol-nonce lanes.
+//! Protocol nonce lanes and best-transaction iteration for the validity pool.
 
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet, BinaryHeap, HashSet},
-    ops::{Bound, Range},
+    ops::Bound,
     sync::Arc,
     time::Instant,
 };
 
 use alloy_eips::BlockNumHash;
 use alloy_primitives::{
-    Address, B256, TxHash, U64, U256, U512, Uint,
+    Address, B256, TxHash, U256,
     map::{AddressMap, B256Map, HashMap, IndexSet},
 };
-use base_common_consensus::TxBaseConstants;
 use reth_primitives_traits::transaction::error::InvalidTransactionError;
 use reth_transaction_pool::{
     AddedTransactionOutcome, BestTransactions, LocalTransactionConfig, PoolConfig, PoolResult,
@@ -27,14 +24,17 @@ use reth_transaction_pool::{
 use revm::{database::TransitionState, state::EvmState};
 
 use crate::{
-    BasePooledTx, BestTransactionPriority, BuildParks, UnifiedTipPriority, ValidityPoolFullReason,
-    ValidityPoolMetrics, ValidityPredicate,
+    BasePooledTx, BestTransactionPriority, BuildParks, ValidityPoolFullReason, ValidityPoolMetrics,
+    ValidityPredicate,
     best::MergeSource,
     dormancy::{Dormancy, DormantSlot},
 };
 
-/// A finite channel: `(sender, nonce_key)`.
-pub(crate) type LaneId = (Address, U256);
+/// The account whose protocol nonce sequences a lane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Ord, PartialOrd)]
+pub(crate) enum LaneId {
+    Protocol(Address),
+}
 
 /// Batches of balance updates kept so a validation that overlapped them still
 /// learns its sender's newer balance. About one batch lands per canonical
@@ -45,7 +45,7 @@ pub(crate) const RECENT_BALANCE_BATCHES: usize = 8;
 /// Where a lane's cursor stands relative to canonical state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LaneCursor {
-    /// The channel nonce as validation or canonical maintenance last observed it.
+    /// The account nonce as validation or canonical maintenance last observed it.
     pub state_nonce: u64,
     /// The first nonce this lane can execute. Equal to `state_nonce` unless
     /// another store holds the pending run from `state_nonce` up to here.
@@ -55,6 +55,7 @@ pub(crate) struct LaneCursor {
     pub run_bid: Option<Bid>,
 }
 
+#[cfg(test)]
 impl LaneCursor {
     /// A cursor sitting at the canonical nonce.
     pub(crate) const fn at(state_nonce: u64) -> Self {
@@ -245,7 +246,7 @@ impl<T: BasePooledTx> LaneUpdate<T> {
     }
 }
 
-/// Outcome returned after inserting into the 2D nonce sidecar.
+/// Outcome returned after inserting into the validity pool.
 #[derive(Debug)]
 pub(crate) struct InsertOutcome<T: BasePooledTx> {
     pub outcome: AddedTransactionOutcome,
@@ -257,7 +258,7 @@ pub(crate) struct InsertOutcome<T: BasePooledTx> {
     pub promoted: Vec<Arc<ValidPoolTransaction<T>>>,
 }
 
-/// Outcome returned after pruning mined transactions from the 2D nonce sidecar.
+/// Outcome returned after pruning mined transactions from the validity pool.
 #[derive(Debug)]
 pub(crate) struct PruneMinedOutcome<T: BasePooledTx> {
     pub removed: Vec<Arc<ValidPoolTransaction<T>>>,
@@ -265,12 +266,12 @@ pub(crate) struct PruneMinedOutcome<T: BasePooledTx> {
     pub lanes: LaneUpdate<T>,
 }
 
-/// Admission and capacity limits for the sidecar, mirroring the protocol pool.
+/// Admission and capacity limits for the validity pool, mirroring the protocol pool.
 #[derive(Debug, Clone)]
 pub(crate) struct SidecarLimits {
-    /// Count and byte caps across all sidecar transactions.
+    /// Count and byte caps across all validity transactions.
     pub capacity: SubPoolLimit,
-    /// Transactions one non-local sender may hold beyond its lane heads.
+    /// Transactions one non-local sender may hold beyond its lane head.
     pub max_account_slots: usize,
     /// Minimum `max_fee_per_gas` accepted, in wei.
     pub minimal_protocol_basefee: u64,
@@ -300,20 +301,14 @@ impl SidecarLimits {
     }
 }
 
-/// Running totals checked against [`SidecarLimits`], the sender ids held by
-/// live transactions, and each sender's summed `cost()` against its balance for
-/// coinbase tip backing.
+/// Admission counters, sender ids and balances for validation.
 #[derive(Debug, Default)]
 struct SidecarUsage {
     size: usize,
     per_sender: HashMap<Address, usize>,
     sender_ids: SidecarSenderIds,
-    /// Exact sum of each sender's `cost()`s. Fewer than 2^64 values below
-    /// 2^256 cannot overflow 512 bits, so additions and removals never saturate.
-    sender_costs: HashMap<Address, U512>,
     /// Each sender's balance, `None` when unknown, and the balance epoch it was
-    /// recorded at. Kept only for senders with sidecar transactions; an unknown
-    /// or missing balance backs nothing.
+    /// recorded at. Kept only for senders with validity transactions.
     sender_balances: HashMap<Address, (Option<U256>, u64)>,
     /// Advanced by every batch of balance updates, so a balance read during
     /// validation can be ordered against them.
@@ -327,15 +322,8 @@ struct SidecarUsage {
     /// observed an earlier epoch may have missed balance updates, so its
     /// admission is never trusted.
     balances_forgotten_at: u64,
-    /// Each sender's live transactions, so a change in the sender's backing
-    /// reaches them without scanning the pool.
+    /// Each sender's live transaction hashes.
     sender_hashes: HashMap<Address, HashSet<TxHash>>,
-    /// The backing last applied to each sender's transactions.
-    applied_backing: HashMap<Address, bool>,
-    /// Senders whose applied backing changed since
-    /// [`TwoDNoncePool::take_backing_changes`] last took them. A lane in
-    /// another store behind a sender's run ranks by that run's backed tips.
-    backing_changes: HashSet<Address>,
 }
 
 impl SidecarUsage {
@@ -343,17 +331,12 @@ impl SidecarUsage {
         self.size += transaction.transaction.size();
         let sender = transaction.sender();
         *self.per_sender.entry(sender).or_default() += 1;
-        *self.sender_costs.entry(sender).or_default() +=
-            U512::from(*transaction.transaction.cost());
         self.sender_hashes.entry(sender).or_default().insert(*transaction.hash());
     }
 
     fn remove<T: BasePooledTx>(&mut self, transaction: &ValidPoolTransaction<T>) {
         self.size = self.size.saturating_sub(transaction.transaction.size());
         let sender = transaction.sender();
-        if let Some(cost) = self.sender_costs.get_mut(&sender) {
-            *cost -= U512::from(*transaction.transaction.cost());
-        }
         if let Some(hashes) = self.sender_hashes.get_mut(&sender) {
             hashes.remove(transaction.hash());
         }
@@ -361,24 +344,14 @@ impl SidecarUsage {
             *count -= 1;
             if *count == 0 {
                 self.per_sender.remove(&sender);
-                self.sender_costs.remove(&sender);
                 self.sender_balances.remove(&sender);
                 self.sender_hashes.remove(&sender);
-                self.applied_backing.remove(&sender);
-                self.backing_changes.remove(&sender);
             }
         }
         self.sender_ids.release(transaction.sender_id());
-        for id in transaction.authority_ids.iter().flatten() {
-            self.sender_ids.release(*id);
-        }
     }
 
-    /// Returns the senders whose balance was recorded.
-    fn apply_balance_updates(
-        &mut self,
-        updates: impl IntoIterator<Item = (Address, U256)>,
-    ) -> Vec<Address> {
+    fn apply_balance_updates(&mut self, updates: impl IntoIterator<Item = (Address, U256)>) {
         self.balance_epoch += 1;
         // An entry older than the window never answers a lookup, so pruning
         // only bounds memory and can be batched.
@@ -386,22 +359,16 @@ impl SidecarUsage {
             let oldest_retained = self.balance_epoch - RECENT_BALANCE_BATCHES as u64;
             self.recent_balances.retain(|_, (_, epoch)| *epoch > oldest_retained);
         }
-        let mut recorded = Vec::new();
         for (sender, balance) in updates {
             self.recent_balances.insert(sender, (balance, self.balance_epoch));
             if self.per_sender.contains_key(&sender) {
                 self.sender_balances.insert(sender, (Some(balance), self.balance_epoch));
-                recorded.push(sender);
             }
         }
-        recorded
     }
 
     /// Moves the epoch past the retained window and records it, so validity
-    /// admissions validated before this call are rejected. Recorded balances
-    /// keep backing pooled transactions' tips until an update names their
-    /// sender. A validation from before this call can still replace a pooled
-    /// sender's recorded balance, but only with one read no earlier than it.
+    /// admissions validated before this call are rejected.
     fn forget_balances(&mut self) {
         self.balance_epoch += RECENT_BALANCE_BATCHES as u64 + 1;
         self.balances_forgotten_at = self.balance_epoch;
@@ -437,26 +404,16 @@ impl SidecarUsage {
         }
     }
 
-    /// Whether `sender`'s balance covers the summed `cost()` of all its sidecar
-    /// transactions, which then all rank by their coinbase tips.
-    fn tip_backed(&self, sender: &Address) -> bool {
-        let cost = self.sender_costs.get(sender).copied().unwrap_or_default();
-        self.sender_balances
-            .get(sender)
-            .and_then(|(balance, _)| *balance)
-            .is_some_and(|balance| cost <= U512::from(balance))
-    }
-
     fn sender_count(&self, sender: &Address) -> usize {
         self.per_sender.get(sender).copied().unwrap_or_default()
     }
 }
 
-/// Sender ids for sidecar transactions, counted by the live transactions that
-/// reference each address as their sender or payer.
+/// Sender ids for validity transactions, counted by the live transactions that
+/// reference each address as their sender.
 ///
 /// Reth's `SenderIdentifiers` never releases an id, so it would keep an entry
-/// for every address the sidecar has ever seen. Here an id is released with
+/// for every address the validity pool has ever seen. Here an id is released with
 /// its last reference, and a returning address gets a fresh id.
 #[derive(Debug, Default)]
 pub struct SidecarSenderIds {
@@ -506,11 +463,9 @@ impl SidecarSenderIds {
 
 /// What a candidate pays the block builder per gas, as [`crate::UnifiedTipOrdering`]
 /// ranks it: nothing at a base fee above `fee_cap`, otherwise
-/// `min(tip, tip_fee_cap - base_fee)`.
+/// `min(tip, fee_cap - base_fee)`.
 ///
-/// A backed coinbase tip over the gas limit does not depend on the base fee, so
-/// it only sets `tip`. A priority fee is capped by what the fee cap leaves over
-/// the base fee, so it sets both terms. A lane tail is included only after every
+/// A lane tail is included only after every
 /// member ahead of it and the run another store holds in front of them, so it
 /// bids the lowest of their bids ([`Self::min`]). Ranking by its own bid would
 /// let a lane whose head never pays outrank, and push out, lanes that do.
@@ -519,28 +474,14 @@ pub(crate) struct Bid {
     /// The lowest fee cap: below it the candidate cannot be included.
     fee_cap: u128,
     /// The lowest tip per gas that does not depend on the base fee.
-    tip: UnifiedTipPriority,
-    /// The lowest fee cap that caps a tip at what it leaves over the base fee.
-    tip_fee_cap: u128,
+    tip: u128,
 }
 
 impl Bid {
     pub(crate) fn of<T: BasePooledTx>(transaction: &T) -> Self {
-        Self::with_tip_backing(transaction, transaction.coinbase_tip_backed())
-    }
-
-    fn with_tip_backing<T: BasePooledTx>(transaction: &T, tip_backed: bool) -> Self {
         let fee_cap = transaction.max_fee_per_gas();
-        if let Some(tip) = transaction.coinbase_tip().filter(|_| tip_backed) {
-            return Self {
-                fee_cap,
-                tip: UnifiedTipPriority::new(tip, transaction.gas_limit(), 0),
-                tip_fee_cap: u128::MAX,
-            };
-        }
-        // A legacy gas price has no priority fee: all it leaves over the base fee tips.
-        let tip = transaction.max_priority_fee_per_gas().map_or(U256::MAX, U256::from);
-        Self { fee_cap, tip: UnifiedTipPriority::new(tip, 1, 0), tip_fee_cap: fee_cap }
+        let tip = transaction.max_priority_fee_per_gas().unwrap_or(u128::MAX);
+        Self { fee_cap, tip }
     }
 
     /// The bid of the last of a run of transactions, each included only after
@@ -553,20 +494,16 @@ impl Bid {
 
     /// The bid of a candidate that pays only once both bidders are included.
     fn min(self, other: Self) -> Self {
-        Self {
-            fee_cap: self.fee_cap.min(other.fee_cap),
-            tip: self.tip.min(other.tip),
-            tip_fee_cap: self.tip_fee_cap.min(other.tip_fee_cap),
-        }
+        Self { fee_cap: self.fee_cap.min(other.fee_cap), tip: self.tip.min(other.tip) }
     }
 
     /// What `fee_cap` leaves over `base_fee`, as a tip per gas.
-    fn tip_left(fee_cap: u128, base_fee: u64) -> UnifiedTipPriority {
-        UnifiedTipPriority::new(U256::from(fee_cap.saturating_sub(u128::from(base_fee))), 1, 0)
+    fn tip_left(fee_cap: u128, base_fee: u64) -> u128 {
+        fee_cap.saturating_sub(u128::from(base_fee))
     }
 }
 
-/// Eviction rank of a candidate (a lane tail or a nonce-free transaction); the
+/// Eviction rank of a lane tail; the
 /// smallest is evicted first: unexecutable before executable, then non-local
 /// before local, then the lowest fee cap when unexecutable or the lowest [`Bid`]
 /// at the pending base fee when executable (the candidate the builder picks
@@ -590,7 +527,7 @@ impl EvictionKey {
     fn group(&self, base_fee: u64) -> EvictionGroup {
         if !self.gapless || self.bid.fee_cap < u128::from(base_fee) {
             EvictionGroup::Unexecutable
-        } else if self.bid.tip <= Bid::tip_left(self.bid.tip_fee_cap, base_fee) {
+        } else if self.bid.tip <= Bid::tip_left(self.bid.fee_cap, base_fee) {
             EvictionGroup::Tip
         } else {
             EvictionGroup::FeeCap
@@ -605,69 +542,25 @@ enum EvictionGroup {
     Unexecutable,
     /// Executable, bidding its base-fee-independent `tip`: ranked by it.
     Tip,
-    /// Executable, bidding what `tip_fee_cap` leaves over the base fee: ranked
-    /// by `tip_fee_cap`.
+    /// Executable, bidding what `fee_cap` leaves over the base fee: ranked
+    /// by `fee_cap`.
     FeeCap,
 }
 
-/// A candidate [`SimulatedCandidates`] holds, as the set of its [`EvictionGroup`]
-/// orders it.
-#[derive(Debug, Clone, Copy)]
-enum SimulatedCandidate {
-    /// Ranked by fee cap, as [`EvictionOrder`] ranks its unexecutable set.
-    Unexecutable((bool, u128, Reverse<Instant>, TxHash)),
-    /// Ranked by the tip the candidate bids at the pending base fee.
-    Executable((bool, UnifiedTipPriority, Reverse<Instant>, TxHash)),
-}
-
-/// The candidates a simulated eviction walk exposes or re-ranks, which rank
-/// alongside the pool's own [`EvictionOrder`] without changing it.
+/// Newly exposed lane tails in the simulated eviction walk.
 #[derive(Debug, Default)]
 struct SimulatedCandidates {
     unexecutable: BTreeSet<(bool, u128, Reverse<Instant>, TxHash)>,
-    executable: BTreeSet<(bool, UnifiedTipPriority, Reverse<Instant>, TxHash)>,
-    /// Where each pushed transaction ranks, so re-ranking one replaces its
-    /// entry without scanning the sets.
-    ranked: HashMap<TxHash, SimulatedCandidate>,
+    executable: BTreeSet<(bool, u128, Reverse<Instant>, TxHash)>,
 }
 
 impl SimulatedCandidates {
-    /// Ranks `key` at `base_fee`, replacing any earlier ranking of the same
-    /// transaction.
     fn push(&mut self, key: &EvictionKey, base_fee: u64) {
-        let candidate = match key.group(base_fee) {
-            EvictionGroup::Unexecutable => SimulatedCandidate::Unexecutable((
-                key.local,
-                key.bid.fee_cap,
-                key.received,
-                key.hash,
-            )),
-            EvictionGroup::Tip => {
-                SimulatedCandidate::Executable((key.local, key.bid.tip, key.received, key.hash))
-            }
-            EvictionGroup::FeeCap => SimulatedCandidate::Executable((
-                key.local,
-                Bid::tip_left(key.bid.tip_fee_cap, base_fee),
-                key.received,
-                key.hash,
-            )),
-        };
-        match self.ranked.insert(key.hash, candidate) {
-            Some(SimulatedCandidate::Unexecutable(previous)) => {
-                self.unexecutable.remove(&previous);
-            }
-            Some(SimulatedCandidate::Executable(previous)) => {
-                self.executable.remove(&previous);
-            }
-            None => {}
-        }
-        match candidate {
-            SimulatedCandidate::Unexecutable(candidate) => {
-                self.unexecutable.insert(candidate);
-            }
-            SimulatedCandidate::Executable(candidate) => {
-                self.executable.insert(candidate);
-            }
+        if key.group(base_fee) == EvictionGroup::Unexecutable {
+            self.unexecutable.insert((key.local, key.bid.fee_cap, key.received, key.hash));
+        } else {
+            let tip = key.bid.tip.min(Bid::tip_left(key.bid.fee_cap, base_fee));
+            self.executable.insert((key.local, tip, key.received, key.hash));
         }
     }
 }
@@ -682,7 +575,7 @@ impl SimulatedCandidates {
 #[derive(Debug, Default)]
 struct EvictionOrder {
     unexecutable: BTreeSet<(bool, u128, Reverse<Instant>, TxHash)>,
-    by_tip: BTreeSet<(bool, UnifiedTipPriority, Reverse<Instant>, TxHash)>,
+    by_tip: BTreeSet<(bool, u128, Reverse<Instant>, TxHash)>,
     by_fee_cap: BTreeSet<(bool, u128, Reverse<Instant>, TxHash)>,
 }
 
@@ -696,7 +589,7 @@ impl EvictionOrder {
                 self.by_tip.insert((key.local, key.bid.tip, key.received, key.hash))
             }
             EvictionGroup::FeeCap => {
-                self.by_fee_cap.insert((key.local, key.bid.tip_fee_cap, key.received, key.hash))
+                self.by_fee_cap.insert((key.local, key.bid.fee_cap, key.received, key.hash))
             }
         };
     }
@@ -710,7 +603,7 @@ impl EvictionOrder {
                 self.by_tip.remove(&(key.local, key.bid.tip, key.received, key.hash))
             }
             EvictionGroup::FeeCap => {
-                self.by_fee_cap.remove(&(key.local, key.bid.tip_fee_cap, key.received, key.hash))
+                self.by_fee_cap.remove(&(key.local, key.bid.fee_cap, key.received, key.hash))
             }
         };
     }
@@ -725,38 +618,20 @@ impl EvictionOrder {
         });
         self.by_tip.first().copied().into_iter().chain(by_fee_cap).min().map(|(.., hash)| hash)
     }
-
-    #[cfg(test)]
-    fn is_empty(&self) -> bool {
-        self.unexecutable.is_empty() && self.by_tip.is_empty() && self.by_fee_cap.is_empty()
-    }
 }
 
-/// Base transaction sidecar for finite non-zero nonce channels and nonce-free transactions.
-///
-/// Finite channels are kept in ordered `(sender, nonce_key)` lanes. Nonce-free
-/// transactions have no sequencing relationship, so they are stored separately
-/// by replay id and compete independently in the best-transactions iterator.
+/// Validity pool with one protocol nonce lane per sender.
 #[derive(Debug)]
-pub(crate) struct TwoDNoncePool<T: BasePooledTx> {
+pub(crate) struct ValidityPool<T: BasePooledTx> {
     lanes: HashMap<LaneId, NonceLane<T>>,
-    nonce_free: B256Map<Arc<ValidPoolTransaction<T>>>,
     hashes: B256Map<Arc<ValidPoolTransaction<T>>>,
     price_bump_config: PriceBumpConfig,
     limits: SidecarLimits,
     usage: SidecarUsage,
-    /// Whether transactions sequenced on the account's protocol nonce (nonce
-    /// key zero, including non-Base types) are stored in `(sender, 0)`
-    /// lanes. The Base transaction sidecar rejects them; the validity pool accepts them.
-    protocol_nonce_lanes: bool,
-    /// Every eviction candidate. Kept in step with `lanes` and `nonce_free`
-    /// so eviction never scans the pool.
+    /// Lane tails indexed for eviction without scanning the pool.
     eviction_order: EvictionOrder,
     /// The key each lane's tail currently holds in `eviction_order`.
     lane_candidates: HashMap<LaneId, EvictionKey>,
-    /// The key each nonce-free transaction, by replay id, currently holds in
-    /// `eviction_order`.
-    nonce_free_candidates: B256Map<EvictionKey>,
     /// The pending block's base fee, which ranks the candidates in
     /// `eviction_order`. See [`Self::set_base_fee`].
     base_fee: u64,
@@ -772,30 +647,24 @@ pub(crate) struct TwoDNoncePool<T: BasePooledTx> {
     /// densely, where a hash set walks its whole table, which keeps its size after lanes go
     /// dormant.
     ready_lanes: IndexSet<LaneId>,
-    /// Replay ids of the nonce-free transactions that are not dormant.
-    ready_nonce_free: IndexSet<B256>,
     dormancy: Dormancy,
 }
 
-impl<T: BasePooledTx> TwoDNoncePool<T> {
-    /// Creates a new 2D nonce sidecar pool without admission limits.
+impl<T: BasePooledTx> ValidityPool<T> {
+    /// Creates a new validity pool without admission limits.
     pub(crate) fn new(price_bump_config: PriceBumpConfig) -> Self {
         Self {
             lanes: HashMap::default(),
-            nonce_free: B256Map::default(),
             hashes: B256Map::default(),
             price_bump_config,
             limits: SidecarLimits::unlimited(),
             usage: SidecarUsage::default(),
-            protocol_nonce_lanes: false,
             eviction_order: EvictionOrder::default(),
             lane_candidates: HashMap::default(),
-            nonce_free_candidates: B256Map::default(),
             base_fee: 0,
             ahead_of_state: HashMap::default(),
             shared_lanes: HashSet::default(),
             ready_lanes: IndexSet::default(),
-            ready_nonce_free: IndexSet::default(),
             dormancy: Dormancy::default(),
         }
     }
@@ -805,27 +674,6 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     pub(crate) fn with_limits(mut self, limits: SidecarLimits) -> Self {
         self.limits = limits;
         self
-    }
-
-    /// Also stores transactions sequenced on the account's protocol nonce, in
-    /// `(sender, 0)` lanes. Call before inserting.
-    #[must_use]
-    pub(crate) const fn with_protocol_nonce_lanes(mut self) -> Self {
-        self.protocol_nonce_lanes = true;
-        self
-    }
-
-    /// The nonce key of the lane `transaction` is sequenced in: its Base transaction
-    /// channel, or zero for a protocol-nonce transaction when this pool stores
-    /// those. `None` for nonce-free transactions and for protocol-nonce
-    /// transactions the pool does not accept.
-    fn lane_key(&self, transaction: &T) -> Option<U256> {
-        if transaction.is_base_tx_nonce_free() {
-            return None;
-        }
-        transaction
-            .base_tx_nonce_channel_key()
-            .or_else(|| self.protocol_nonce_lanes.then_some(U256::ZERO))
     }
 
     /// Returns the summed `size()` of every pooled transaction.
@@ -847,10 +695,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     /// the protocol floor, or a transaction from a non-local sender that already
     /// fills its slots. Replacements never add a slot.
     ///
-    /// Reth exempts an account's next nonce from the slot cap. A sender can open
-    /// any number of lanes, each with its own head, so only the head of a lane
-    /// already holding queued transactions is exempt; a head on a fresh lane
-    /// counts against the cap.
+    /// Exempt the account's next nonce when it fills a gap before queued transactions.
     fn ensure_admissible(
         &self,
         transaction: &ValidPoolTransaction<T>,
@@ -876,10 +721,10 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         Ok(())
     }
 
-    /// Evicts the lowest-priority transactions until the sidecar fits its
-    /// capacity, returning them so callers can release their guard slots.
+    /// Evicts the lowest-priority transactions until the validity pool fits its
+    /// capacity and returns the evicted transactions.
     ///
-    /// Only lane tails and nonce-free transactions are candidates, so eviction
+    /// Only lane tails are candidates, so eviction
     /// never opens a nonce gap. Candidates that cannot execute (behind a nonce
     /// gap, or with a fee cap below the pending base fee) go first: they cost
     /// nothing to hold, so ranking them by fee alone would let such spam push
@@ -906,22 +751,18 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         discarded: &ValidPoolTransaction<T>,
         cursor: LaneCursor,
     ) -> ValidityPoolFullReason {
-        let lane_id =
-            self.lane_key(&discarded.transaction).map(|nonce_key| (discarded.sender(), nonce_key));
-        if let Some(lane_id) = lane_id {
-            let (fully_pending, expected_nonce) =
-                self.lanes.get(&lane_id).map_or((true, cursor.next_nonce), |lane| {
-                    (lane.is_fully_pending(), lane.pending_end().unwrap_or(lane.next_nonce))
-                });
-            let tx_nonce = discarded.nonce();
-            if !fully_pending || tx_nonce != expected_nonce {
-                return ValidityPoolFullReason::NonceGap { expected_nonce, tx_nonce };
-            }
+        let lane_id = LaneId::Protocol(discarded.sender());
+        let (fully_pending, expected_nonce) =
+            self.lanes.get(&lane_id).map_or((true, cursor.next_nonce), |lane| {
+                (lane.is_fully_pending(), lane.pending_end().unwrap_or(lane.next_nonce))
+            });
+        let tx_nonce = discarded.nonce();
+        if !fully_pending || tx_nonce != expected_nonce {
+            return ValidityPoolFullReason::NonceGap { expected_nonce, tx_nonce };
         }
 
-        let initial_predecessor_bid =
-            lane_id.and_then(|id| self.lanes.get(&id).and_then(NonceLane::bid).or(cursor.run_bid));
-        if let Some(pred) = initial_predecessor_bid
+        let predecessor_bid = self.lanes.get(&lane_id).and_then(NonceLane::bid).or(cursor.run_bid);
+        if let Some(pred) = predecessor_bid
             && pred.fee_cap < u128::from(self.base_fee)
         {
             return ValidityPoolFullReason::AncestorFeeCapBelowBaseFee {
@@ -934,34 +775,23 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         let mut sim_size = self.usage.size + discarded.transaction.size();
         let inserted_is_local =
             self.limits.local_transactions.is_local(discarded.origin, &discarded.sender());
-        let own_lane_tail =
-            lane_id.and_then(|id| self.lane_candidates.get(&id).map(|key| key.hash));
+        let own_lane_tail = self.lane_candidates.get(&lane_id).map(|key| key.hash);
 
         let mut unexec_iter = self.eviction_order.unexecutable.iter().peekable();
         let mut tip_iter = self.eviction_order.by_tip.iter().peekable();
         let mut feecap_iter = self.eviction_order.by_fee_cap.iter().peekable();
         let mut extra = SimulatedCandidates::default();
         let mut lane_remaining: HashMap<LaneId, usize> = HashMap::default();
-        let mut evicted_hashes: HashSet<TxHash> = HashSet::default();
-        let mut sim_sender_costs: HashMap<Address, U512> = HashMap::default();
-        let mut flipped_backed_senders: HashSet<Address> = HashSet::default();
-        let mut superseded_hashes: HashSet<TxHash> = HashSet::default();
-        let mut displaced_exec_tip: Option<UnifiedTipPriority> = None;
+        let mut displaced_exec_tip: Option<u128> = None;
 
         while self.limits.capacity.is_exceeded(sim_len, sim_size) {
-            while unexec_iter.peek().is_some_and(|&&(.., hash)| {
-                Some(hash) == own_lane_tail || superseded_hashes.contains(&hash)
-            }) {
+            while unexec_iter.peek().is_some_and(|&&(.., hash)| Some(hash) == own_lane_tail) {
                 unexec_iter.next();
             }
-            while tip_iter.peek().is_some_and(|&&(.., hash)| {
-                Some(hash) == own_lane_tail || superseded_hashes.contains(&hash)
-            }) {
+            while tip_iter.peek().is_some_and(|&&(.., hash)| Some(hash) == own_lane_tail) {
                 tip_iter.next();
             }
-            while feecap_iter.peek().is_some_and(|&&(.., hash)| {
-                Some(hash) == own_lane_tail || superseded_hashes.contains(&hash)
-            }) {
+            while feecap_iter.peek().is_some_and(|&&(.., hash)| Some(hash) == own_lane_tail) {
                 feecap_iter.next();
             }
 
@@ -1017,114 +847,23 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             if !self.limits.capacity.is_exceeded(sim_len, sim_size) {
                 break;
             }
-            evicted_hashes.insert(next_hash);
-            let evicted_sender = evicted_tx.sender();
-            let evicted_lane_id =
-                self.lane_key(&evicted_tx.transaction).map(|nonce_key| (evicted_sender, nonce_key));
-            if let Some(evicted_lane_id) = evicted_lane_id
-                && let Some(lane) = self.lanes.get(&evicted_lane_id)
-            {
+            let evicted_lane_id = LaneId::Protocol(evicted_tx.sender());
+            if let Some(lane) = self.lanes.get(&evicted_lane_id) {
                 let remaining = lane_remaining
                     .entry(evicted_lane_id)
                     .or_insert_with(|| lane.transactions.len());
                 *remaining = remaining.saturating_sub(1);
-            }
-            let mut sender_just_flipped = false;
-            if self.usage.applied_backing.get(&evicted_sender) == Some(&false)
-                && !flipped_backed_senders.contains(&evicted_sender)
-            {
-                let cost_entry = sim_sender_costs.entry(evicted_sender).or_insert_with(|| {
-                    self.usage.sender_costs.get(&evicted_sender).copied().unwrap_or_default()
-                });
-                *cost_entry -= U512::from(*evicted_tx.transaction.cost());
-                if self
-                    .usage
-                    .sender_balances
-                    .get(&evicted_sender)
-                    .and_then(|(balance, _)| *balance)
-                    .is_some_and(|balance| *cost_entry <= U512::from(balance))
-                {
-                    flipped_backed_senders.insert(evicted_sender);
-                    sender_just_flipped = true;
-                    let mut touched_lanes: HashSet<LaneId> = HashSet::default();
-                    for &hash in self.usage.sender_hashes.get(&evicted_sender).into_iter().flatten()
-                    {
-                        if evicted_hashes.contains(&hash) {
-                            continue;
-                        }
-                        let Some(tx) = self.hashes.get(&hash) else { continue };
-                        if tx.transaction.base_tx_replay_id().is_some() {
-                            superseded_hashes.insert(hash);
-                            let key = self.eviction_key(
-                                tx,
-                                Bid::with_tip_backing(&tx.transaction, true),
-                                true,
-                                Reverse(tx.timestamp),
-                            );
-                            extra.push(&key, self.base_fee);
-                        } else if let Some(nonce_key) = self.lane_key(&tx.transaction) {
-                            let id = (evicted_sender, nonce_key);
-                            if Some(id) != lane_id {
-                                touched_lanes.insert(id);
-                            }
-                        }
-                    }
-                    for id in touched_lanes {
-                        let Some(lane) = self.lanes.get(&id) else { continue };
-                        let remaining =
-                            lane_remaining.get(&id).copied().unwrap_or(lane.transactions.len());
-                        if remaining > 0
-                            && let Some(tail) = lane.transactions.values().nth(remaining - 1)
-                            && let Some(prefix_bid) = lane
-                                .transactions
-                                .values()
-                                .take(remaining)
-                                .map(|tx| Bid::with_tip_backing(&tx.transaction, true))
-                                .chain(lane.run_bid)
-                                .reduce(Bid::min)
-                            && let Some(received) = Self::bottleneck_since(lane, remaining, |tx| {
-                                Bid::with_tip_backing(&tx.transaction, true)
-                            })
-                        {
-                            if let Some(orig) = self.lane_candidates.get(&id) {
-                                superseded_hashes.insert(orig.hash);
-                            }
-                            let gapless = remaining <= lane.consecutive_pending_len();
-                            let key = self.eviction_key(tail, prefix_bid, gapless, received);
-                            extra.push(&key, self.base_fee);
-                        }
-                    }
-                }
-            }
-            if !sender_just_flipped
-                && let Some(evicted_lane_id) = evicted_lane_id
-                && let Some(lane) = self.lanes.get(&evicted_lane_id)
-            {
-                let remaining = lane_remaining
-                    .get(&evicted_lane_id)
-                    .copied()
-                    .unwrap_or(lane.transactions.len());
-                let sender_backed = flipped_backed_senders.contains(&evicted_sender);
+                let remaining = *remaining;
                 if remaining > 0
                     && let Some(prev_tx) = lane.transactions.values().nth(remaining - 1)
                     && let Some(prefix_bid) = lane
                         .transactions
                         .values()
                         .take(remaining)
-                        .map(|tx| {
-                            Bid::with_tip_backing(
-                                &tx.transaction,
-                                tx.transaction.coinbase_tip_backed() || sender_backed,
-                            )
-                        })
+                        .map(|tx| Bid::of(&tx.transaction))
                         .chain(lane.run_bid)
                         .reduce(Bid::min)
-                    && let Some(received) = Self::bottleneck_since(lane, remaining, |tx| {
-                        Bid::with_tip_backing(
-                            &tx.transaction,
-                            tx.transaction.coinbase_tip_backed() || sender_backed,
-                        )
-                    })
+                    && let Some(received) = Self::bottleneck_since(lane, remaining)
                 {
                     let prefix_gapless = remaining <= lane.consecutive_pending_len();
                     let prev_key = self.eviction_key(prev_tx, prefix_bid, prefix_gapless, received);
@@ -1135,12 +874,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
 
         let required_priority_fee = match displaced_exec_tip {
             Some(displaced) => {
-                let Some(min_wei) =
-                    (displaced.tip / U256::from(displaced.gas.max(1))).checked_add(U256::from(1))
-                else {
-                    return ValidityPoolFullReason::InsufficientCapacity;
-                };
-                let Ok(min_wei) = u128::try_from(min_wei) else {
+                let Some(min_wei) = displaced.checked_add(1) else {
                     return ValidityPoolFullReason::InsufficientCapacity;
                 };
                 min_wei
@@ -1148,42 +882,13 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             None => 0,
         };
 
-        let discarded_sender = discarded.sender();
-        let discarded_would_be_backed = if self.usage.per_sender.contains_key(&discarded_sender) {
-            let rem_cost = sim_sender_costs.get(&discarded_sender).copied().unwrap_or_else(|| {
-                self.usage.sender_costs.get(&discarded_sender).copied().unwrap_or_default()
-            });
-            self.usage
-                .sender_balances
-                .get(&discarded_sender)
-                .and_then(|(balance, _)| *balance)
-                .is_some_and(|balance| {
-                    rem_cost + U512::from(*discarded.transaction.cost()) <= U512::from(balance)
-                })
-        } else {
-            discarded.transaction.coinbase_tip_backed()
-        };
-
-        let predecessor_bid = lane_id.and_then(|id| {
-            let lane_bid = self.lanes.get(&id).and_then(|lane| {
-                lane.transactions
-                    .values()
-                    .map(|tx| Bid::with_tip_backing(&tx.transaction, discarded_would_be_backed))
-                    .chain(lane.run_bid)
-                    .reduce(Bid::min)
-            });
-            lane_bid.or(cursor.run_bid)
-        });
         if let Some(pred) = predecessor_bid {
-            let pred_effective = pred.tip.min(Bid::tip_left(pred.tip_fee_cap, self.base_fee));
+            let pred_effective = pred.tip.min(Bid::tip_left(pred.fee_cap, self.base_fee));
             if let Some(displaced) = displaced_exec_tip
                 && pred_effective <= displaced
             {
-                let ancestor_wei =
-                    u128::try_from(pred_effective.tip / U256::from(pred_effective.gas.max(1)))
-                        .unwrap_or(u128::MAX);
                 return ValidityPoolFullReason::AncestorUnderpriced {
-                    ancestor_priority_fee_per_gas: ancestor_wei,
+                    ancestor_priority_fee_per_gas: pred_effective,
                     required_priority_fee_per_gas: required_priority_fee,
                 };
             }
@@ -1201,37 +906,6 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
                 min_max_fee_per_gas,
                 base_fee_per_gas: self.base_fee,
                 required_priority_fee_per_gas: 0,
-            };
-        }
-
-        if let Some(tip) = tx.coinbase_tip().filter(|_| discarded_would_be_backed) {
-            let coinbase_priority = UnifiedTipPriority::new(tip, tx.gas_limit(), 0);
-            if fee_cap < base_fee_u128
-                && displaced_exec_tip.is_none_or(|displaced| coinbase_priority > displaced)
-            {
-                return ValidityPoolFullReason::FeeCapTooLow {
-                    min_max_fee_per_gas: base_fee_u128,
-                    base_fee_per_gas: self.base_fee,
-                    required_priority_fee_per_gas: 0,
-                };
-            }
-            let Some(displaced) = displaced_exec_tip else {
-                return ValidityPoolFullReason::InsufficientCapacity;
-            };
-            let gas_limit = tx.gas_limit();
-            let min_product: Uint<320, 5> = displaced.tip.widening_mul(U64::from(gas_limit.max(1)));
-            let min_tip_320 = (min_product / Uint::<320, 5>::from(displaced.gas.max(1)))
-                + Uint::<320, 5>::from(1u64);
-            let limbs = min_tip_320.as_limbs();
-            if limbs[4] != 0 {
-                return ValidityPoolFullReason::InsufficientCapacity;
-            }
-            let min_coinbase_tip = U256::from_limbs([limbs[0], limbs[1], limbs[2], limbs[3]]);
-            return ValidityPoolFullReason::CoinbaseTipTooLow {
-                min_coinbase_tip,
-                gas_limit,
-                min_max_fee_per_gas: base_fee_u128,
-                required_priority_fee_per_gas: required_priority_fee,
             };
         }
 
@@ -1262,7 +936,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     /// bid — what its members plus the run in front of them pay — must first
     /// win the builder's arrival-time tie at that bid. So each component
     /// dates from the latest arrival among the members that hold its
-    /// minimum, and the candidate from the latest of the three: a lane whose
+    /// minimum, and the candidate from the latest of the two: a lane whose
     /// cheap head arrived last dates from the head, not from its older tail,
     /// even when the head matches the tail on one component alone. A
     /// component held strictly cheaper by the external run in front of the
@@ -1273,28 +947,19 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     ///
     /// The dating is taken over the whole bid, not just the component that
     /// binds the candidate's eviction group, because that component changes
-    /// with the base fee. Dating from the latest of the three minima can only
+    /// with the base fee. Dating from the latest of the two minima can only
     /// make a candidate younger than its binding component alone, and every
     /// member of a lane is the same sender, so the added youth is
     /// self-inflicted: it can never outrank another sender's earlier
     /// equal-bid transaction.
-    ///
-    /// `member_bid` supplies each member's bid; the caller passes the same
-    /// bid constructor it ranks by, so the candidate is dated at exactly the
-    /// bids it ranks at. Callers that take the run's cheaper components into
-    /// account fold them in on their side.
-    fn bottleneck_since(
-        lane: &NonceLane<T>,
-        remaining: usize,
-        member_bid: impl Fn(&ValidPoolTransaction<T>) -> Bid,
-    ) -> Option<Reverse<Instant>> {
+    fn bottleneck_since(lane: &NonceLane<T>, remaining: usize) -> Option<Reverse<Instant>> {
         let members = lane.transactions.values().take(remaining);
         let head = members.clone().next()?;
-        let head_bid = member_bid(head);
+        let head_bid = Bid::of(&head.transaction);
         // When each component of the minimum was last bid: the latest receive
         // time among the members that hold it.
         let mut min = head_bid;
-        let mut setters = [Some(head.timestamp); 3];
+        let mut setters = [Some(head.timestamp); 2];
         // The candidate arrives no earlier than its own tail, whatever the
         // lane's bottleneck predates: dating an old head's arrival would rank
         // a late tail senior to a standalone transaction of equal bid that
@@ -1302,7 +967,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         let mut tail = head.timestamp;
         for member in members {
             tail = member.timestamp;
-            let bid = member_bid(member);
+            let bid = Bid::of(&member.transaction);
             if bid.fee_cap < min.fee_cap {
                 min.fee_cap = bid.fee_cap;
                 setters[0] = Some(member.timestamp);
@@ -1315,12 +980,6 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             } else if bid.tip == min.tip {
                 setters[1] = setters[1].map(|at| at.max(member.timestamp));
             }
-            if bid.tip_fee_cap < min.tip_fee_cap {
-                min.tip_fee_cap = bid.tip_fee_cap;
-                setters[2] = Some(member.timestamp);
-            } else if bid.tip_fee_cap == min.tip_fee_cap {
-                setters[2] = setters[2].map(|at| at.max(member.timestamp));
-            }
         }
         // The run in front of the lane holds a component cheaper than every
         // member: that component predates the lane, so it does not date the
@@ -1331,9 +990,6 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             }
             if run.tip < min.tip {
                 setters[1] = None;
-            }
-            if run.tip_fee_cap < min.tip_fee_cap {
-                setters[2] = None;
             }
         }
         let since = setters.into_iter().flatten().max().unwrap_or(head.timestamp);
@@ -1376,30 +1032,12 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     /// [`EvictionGroup`] it changes. Scans the candidates once, re-sorting none.
     pub(crate) fn set_base_fee(&mut self, base_fee: u64) {
         let previous = std::mem::replace(&mut self.base_fee, base_fee);
-        for key in self.lane_candidates.values().chain(self.nonce_free_candidates.values()) {
+        for key in self.lane_candidates.values() {
             let (from, to) = (key.group(previous), key.group(base_fee));
             if from != to {
                 self.eviction_order.remove(key, from);
                 self.eviction_order.insert(key, to);
             }
-        }
-    }
-
-    /// Re-ranks the nonce-free transaction stored under `replay_id` after it
-    /// was inserted, replaced or removed, or its tip backing changed.
-    fn refresh_nonce_free_candidate(&mut self, replay_id: B256) {
-        if let Some(previous) = self.nonce_free_candidates.remove(&replay_id) {
-            self.remove_candidate(&previous);
-        }
-        if let Some(transaction) = self.nonce_free.get(&replay_id) {
-            let key = self.eviction_key(
-                transaction,
-                Bid::of(&transaction.transaction),
-                true,
-                Reverse(transaction.timestamp),
-            );
-            self.insert_candidate(&key);
-            self.nonce_free_candidates.insert(replay_id, key);
         }
     }
 
@@ -1441,16 +1079,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         if let Some((_, tail)) = lane.transactions.last_key_value()
             && let Some(bid) = lane.bid()
         {
-            // Backing is per sender, so every member of the lane shares the
-            // backing of its first member.
-            let backed = lane
-                .transactions
-                .values()
-                .next()
-                .is_some_and(|member| member.transaction.coinbase_tip_backed());
-            let received = Self::bottleneck_since(lane, usize::MAX, |tx| {
-                Bid::with_tip_backing(&tx.transaction, backed)
-            });
+            let received = Self::bottleneck_since(lane, usize::MAX);
             if let Some(received) = received {
                 let key = self.eviction_key(tail, bid, lane.is_fully_pending(), received);
                 self.insert_candidate(&key);
@@ -1459,17 +1088,16 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         }
     }
 
-    /// Returns true if the sidecar already contains the hash.
+    /// Returns true if the validity pool already contains the hash.
     pub(crate) fn contains(&self, hash: &TxHash) -> bool {
         self.hashes.contains_key(hash)
     }
 
     /// Returns the number of pending and queued transactions.
     pub(crate) fn pending_and_queued_txn_count(&self) -> (usize, usize) {
-        let (pending, queued) = self.lanes.values().fold((0, 0), |(pending, queued), lane| {
+        self.lanes.values().fold((0, 0), |(pending, queued), lane| {
             (pending + lane.consecutive_pending_len(), queued + lane.queued_len())
-        });
-        (pending + self.nonce_free.len(), queued)
+        })
     }
 
     /// Counts and byte sizes of the pending and queued sets, in one pass over
@@ -1487,22 +1115,15 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
                 }
             }
         }
-        for transaction in self.nonce_free.values() {
-            size.pending += 1;
-            size.pending_size += transaction.transaction.size();
-        }
         size.total = size.pending + size.queued;
         size
     }
 
-    /// Every pending transaction, lane runs first and nonce-free ones last.
+    /// Every pending transaction.
     pub(crate) fn pending_transactions_iter(
         &self,
     ) -> impl Iterator<Item = &Arc<ValidPoolTransaction<T>>> {
-        self.lanes
-            .values()
-            .flat_map(NonceLane::consecutive_pending_transactions)
-            .chain(self.nonce_free.values())
+        self.lanes.values().flat_map(NonceLane::consecutive_pending_transactions)
     }
 
     /// Every queued transaction.
@@ -1512,11 +1133,11 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         self.lanes.values().flat_map(NonceLane::queued_transactions)
     }
 
-    /// Every transaction, lane members first and nonce-free ones last.
+    /// Every transaction.
     pub(crate) fn all_transactions_iter(
         &self,
     ) -> impl Iterator<Item = &Arc<ValidPoolTransaction<T>>> {
-        self.lanes.values().flat_map(NonceLane::live_transactions).chain(self.nonce_free.values())
+        self.lanes.values().flat_map(NonceLane::live_transactions)
     }
 
     /// Returns all pending transactions.
@@ -1529,18 +1150,17 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         self.queued_transactions_iter().cloned().collect()
     }
 
-    /// Returns all transactions in the sidecar.
+    /// Returns all transactions in the validity pool.
     pub(crate) fn all_transactions(&self) -> Vec<Arc<ValidPoolTransaction<T>>> {
         self.all_transactions_iter().cloned().collect()
     }
 
-    /// Returns all transaction hashes in the sidecar.
+    /// Returns all transaction hashes in the validity pool.
     pub(crate) fn all_hashes(&self) -> Vec<TxHash> {
         let mut hashes = Vec::new();
         for lane in self.lanes.values() {
             hashes.extend(lane.live_transactions().map(|transaction| *transaction.hash()));
         }
-        hashes.extend(self.nonce_free.values().map(|transaction| *transaction.hash()));
         hashes
     }
 
@@ -1559,8 +1179,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     }
 
     /// Returns the hashes of the transactions whose sender's balance in
-    /// `balances` no longer covers their `cost()`. Base transactions are
-    /// skipped; the mempool guard tracks their payers' balances.
+    /// `balances` no longer covers their `cost()`.
     pub(crate) fn unaffordable_transactions(
         &self,
         balances: impl IntoIterator<Item = (Address, U256)>,
@@ -1569,10 +1188,9 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             .into_iter()
             .flat_map(|(sender, balance)| {
                 self.usage.sender_hashes.get(&sender).into_iter().flatten().filter(move |hash| {
-                    self.hashes.get(*hash).is_some_and(|transaction| {
-                        transaction.transaction.as_base_tx().is_none()
-                            && *transaction.transaction.cost() > balance
-                    })
+                    self.hashes
+                        .get(*hash)
+                        .is_some_and(|transaction| *transaction.transaction.cost() > balance)
                 })
             })
             .copied()
@@ -1596,41 +1214,17 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
                 .is_some_and(|available| cost <= available)
     }
 
-    /// Returns the lanes holding `sender`'s transactions, from the per-sender
-    /// index rather than a pool scan.
-    pub(crate) fn sender_lanes(&self, sender: &Address) -> HashSet<LaneId> {
-        self.usage
-            .sender_hashes
-            .get(sender)
-            .into_iter()
-            .flatten()
-            .filter_map(|hash| self.lane_key(&self.hashes.get(hash)?.transaction))
-            .map(|nonce_key| (*sender, nonce_key))
-            .collect()
-    }
-
-    /// Takes the senders whose coinbase tip backing changed since the last
-    /// call, so the owner can re-rank the lanes another store holds behind
-    /// their runs. A sender leaves the set with its last transaction.
-    pub(crate) fn take_backing_changes(&mut self) -> HashSet<Address> {
-        std::mem::take(&mut self.usage.backing_changes)
-    }
-
     /// Returns transactions for the given sender.
     pub(crate) fn transactions_by_sender(
         &self,
         sender: Address,
     ) -> Vec<Arc<ValidPoolTransaction<T>>> {
-        let mut transactions = Vec::new();
-        for ((lane_sender, _), lane) in &self.lanes {
-            if *lane_sender == sender {
-                transactions.extend(lane.live_transactions().cloned());
-            }
-        }
-        transactions.extend(
-            self.nonce_free.values().filter(|transaction| transaction.sender() == sender).cloned(),
-        );
-        transactions
+        self.lanes
+            .get(&LaneId::Protocol(sender))
+            .into_iter()
+            .flat_map(NonceLane::live_transactions)
+            .cloned()
+            .collect()
     }
 
     /// Returns pending transactions for the given sender.
@@ -1638,17 +1232,12 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         &self,
         sender: Address,
     ) -> Vec<Arc<ValidPoolTransaction<T>>> {
-        let mut transactions: Vec<_> = self
-            .lanes
-            .iter()
-            .filter(|((lane_sender, _), _)| *lane_sender == sender)
-            .flat_map(|(_, lane)| lane.consecutive_pending_transactions())
+        self.lanes
+            .get(&LaneId::Protocol(sender))
+            .into_iter()
+            .flat_map(NonceLane::consecutive_pending_transactions)
             .cloned()
-            .collect();
-        transactions.extend(
-            self.nonce_free.values().filter(|transaction| transaction.sender() == sender).cloned(),
-        );
-        transactions
+            .collect()
     }
 
     /// Returns queued transactions for the given sender.
@@ -1657,46 +1246,27 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         sender: Address,
     ) -> Vec<Arc<ValidPoolTransaction<T>>> {
         self.lanes
-            .iter()
-            .filter(|((lane_sender, _), _)| *lane_sender == sender)
-            .flat_map(|(_, lane)| lane.queued_transactions())
+            .get(&LaneId::Protocol(sender))
+            .into_iter()
+            .flat_map(NonceLane::queued_transactions)
             .cloned()
             .collect()
     }
 
-    /// Returns all senders present in the sidecar.
+    /// Returns all senders present in the validity pool.
     pub(crate) fn unique_senders(&self) -> HashSet<Address> {
-        self.lanes
-            .keys()
-            .map(|(sender, _)| *sender)
-            .chain(self.nonce_free.values().map(|transaction| transaction.sender()))
-            .collect()
+        self.lanes.keys().map(|LaneId::Protocol(sender)| *sender).collect()
     }
 
-    /// Assigns the transaction's sender id and, for a sponsored transaction,
-    /// its payer's authority id, each holding a reference until the transaction
-    /// leaves the sidecar.
-    ///
-    /// The payer is the one admission resolved. Ids already on the transaction
-    /// are replaced, so a re-inserted transaction never carries ids that were
-    /// released.
-    fn acquire_ids(&mut self, transaction: &mut ValidPoolTransaction<T>) {
+    /// Assigns a sender id for the lifetime of this transaction.
+    fn acquire_sender_id(&mut self, transaction: &mut ValidPoolTransaction<T>) {
         let sender = transaction.sender();
         let sender_id = self.usage.sender_ids.acquire(sender);
         transaction.transaction_id = TransactionId::new(sender_id, transaction.nonce());
-        transaction.authority_ids = transaction
-            .transaction
-            .limit_class()
-            .filter(|class| class.payer != sender)
-            .map(|class| vec![self.usage.sender_ids.acquire(class.payer)]);
+        transaction.authority_ids = None;
     }
 
     /// Inserts a validated transaction, anchoring its lane at `state_nonce`.
-    ///
-    /// Nonce-free transactions replace only another transaction with the same
-    /// replay id. Lane transactions retain their lane-local sequence
-    /// replacement semantics. The pool assigns the transaction's sender and
-    /// authority ids.
     #[cfg(test)]
     pub(crate) fn insert_validated(
         &mut self,
@@ -1722,26 +1292,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             return Err(PoolError::new(hash, PoolErrorKind::AlreadyImported));
         }
 
-        if let Some(replay_id) = transaction.transaction.base_tx_replay_id() {
-            self.ensure_admissible(&transaction, self.nonce_free.contains_key(&replay_id), false)?;
-            let replaced = if let Some(existing) = self.nonce_free.get(&replay_id) {
-                if existing.is_replacement_underpriced(&transaction, &self.price_bump_config) {
-                    return Err(PoolError::new(hash, PoolErrorKind::ReplacementUnderpriced));
-                }
-                Some(Arc::clone(existing))
-            } else {
-                None
-            };
-            before_place(self)?;
-            return Ok(self.place_nonce_free(replay_id, transaction, replaced));
-        }
-
-        let sender = transaction.sender();
-        let nonce_key = self.lane_key(&transaction.transaction).ok_or_else(|| {
-            PoolError::other(hash, "2D nonce pool only accepts channelized Base transactions")
-        })?;
-
-        let lane_id = (sender, nonce_key);
+        let lane_id = LaneId::Protocol(transaction.sender());
         let nonce = transaction.nonce();
         let existing_lane = self.lanes.get(&lane_id).filter(|lane| !lane.transactions.is_empty());
         let is_replacement =
@@ -1775,73 +1326,6 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         Ok(self.place_in_lane(lane_id, transaction, cursor, replaced))
     }
 
-    /// Undoes the insertion `outcome` reports, which a post-insert check
-    /// rejected, and returns the inserted transaction. The transaction it
-    /// replaced takes its slot back; lane changes from anchoring the cursor
-    /// stand.
-    pub(crate) fn roll_back_insert(
-        &mut self,
-        outcome: &InsertOutcome<T>,
-        cursor: LaneCursor,
-    ) -> Option<Arc<ValidPoolTransaction<T>>> {
-        let hash = outcome.outcome.hash;
-        let Some(replaced) = &outcome.replaced else {
-            return self.remove_hash(hash);
-        };
-        let inserted = self.hashes.get(&hash).cloned();
-        let restored = ValidPoolTransaction {
-            transaction_id: replaced.transaction_id,
-            transaction: replaced.transaction.clone(),
-            propagate: replaced.propagate,
-            timestamp: replaced.timestamp,
-            origin: replaced.origin,
-            authority_ids: replaced.authority_ids.clone(),
-        };
-        let outcome = if let Some(replay_id) = restored.transaction.base_tx_replay_id() {
-            self.place_nonce_free(replay_id, restored, inserted)
-        } else {
-            let lane_id = (restored.sender(), self.lane_key(&restored.transaction)?);
-            self.place_in_lane(lane_id, restored, cursor, inserted)
-        };
-        outcome.replaced
-    }
-
-    /// Puts an admitted nonce-free transaction under `replay_id`, in place of
-    /// `replaced`, the one holding it.
-    ///
-    /// The transaction is added to the usage totals before `replaced` leaves
-    /// them, so a sender whose only transaction is replaced keeps its known
-    /// balance.
-    fn place_nonce_free(
-        &mut self,
-        replay_id: B256,
-        mut transaction: ValidPoolTransaction<T>,
-        replaced: Option<Arc<ValidPoolTransaction<T>>>,
-    ) -> InsertOutcome<T> {
-        let hash = *transaction.hash();
-        self.acquire_ids(&mut transaction);
-        let transaction = Arc::new(transaction);
-        self.nonce_free.insert(replay_id, Arc::clone(&transaction));
-        self.ready_nonce_free.insert(replay_id);
-        self.usage.add(&transaction);
-        if let Some(existing) = &replaced {
-            self.hashes.remove(existing.hash());
-            self.usage.remove(existing);
-            self.dormancy.remove(*existing.hash());
-        }
-        let sender = transaction.sender();
-        transaction.transaction.set_coinbase_tip_backed(self.usage.tip_backed(&sender));
-        self.refresh_nonce_free_candidate(replay_id);
-        self.hashes.insert(hash, Arc::clone(&transaction));
-        self.refresh_tip_backing(sender);
-        InsertOutcome {
-            outcome: AddedTransactionOutcome { hash, state: AddedTransactionState::Pending },
-            replaced,
-            anchor: LaneUpdate::default(),
-            promoted: Vec::new(),
-        }
-    }
-
     /// Puts an admitted lane transaction in `lane_id`, anchored at `cursor`,
     /// in place of `replaced`, the one holding its nonce.
     ///
@@ -1857,11 +1341,11 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     ) -> InsertOutcome<T> {
         let hash = *transaction.hash();
         let nonce = transaction.nonce();
-        self.acquire_ids(&mut transaction);
+        self.acquire_sender_id(&mut transaction);
         let transaction = Arc::new(transaction);
 
         // Keep the lane anchored to the state view used by validation. This may
-        // move backward after a reorg lowers the on-chain channel nonce, allowing
+        // move backward after a reorg lowers the on-chain account nonce, allowing
         // now-valid transactions to be accepted instead of treating them as
         // already executed under the pre-reorg lane cursor.
         let anchor = self.set_lane_cursor(lane_id, cursor);
@@ -1894,9 +1378,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             .cloned()
             .collect();
 
-        transaction.transaction.set_coinbase_tip_backed(self.usage.tip_backed(&lane_id.0));
         self.refresh_lane_indexes(lane_id);
-        self.refresh_tip_backing(lane_id.0);
         InsertOutcome {
             outcome: AddedTransactionOutcome { hash, state },
             replaced,
@@ -1997,26 +1479,12 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             self.lanes.remove(&lane_id);
         }
         self.refresh_lane_indexes(lane_id);
-        if !update.discarded.is_empty() {
-            self.refresh_tip_backing(lane_id.0);
-        }
         update
     }
 
     /// Returns where `lane_id`'s cursor stands, or `None` when the lane is empty.
     pub(crate) fn lane_cursor(&self, lane_id: &LaneId) -> Option<LaneCursor> {
         self.lanes.get(lane_id).map(NonceLane::cursor)
-    }
-
-    /// Returns the nonce right after `lane_id`'s consecutive pending run, or
-    /// `None` when the lane has nothing pending.
-    pub(crate) fn lane_pending_end(&self, lane_id: &LaneId) -> Option<u64> {
-        self.lanes.get(lane_id).and_then(NonceLane::pending_end)
-    }
-
-    /// Returns the [`Bid`] of `lane_id`'s run over `nonces`.
-    pub(crate) fn lane_run_bid(&self, lane_id: &LaneId, nonces: Range<u64>) -> Option<Bid> {
-        Bid::of_run(self.lanes.get(lane_id)?.transactions.range(nonces).map(|(_, tx)| tx))
     }
 
     /// Returns the live transaction at `nonce` in `lane_id`.
@@ -2074,14 +1542,6 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         last
     }
 
-    /// Returns the nonce-free transaction stored under `replay_id`.
-    pub(crate) fn nonce_free_transaction(
-        &self,
-        replay_id: &B256,
-    ) -> Option<Arc<ValidPoolTransaction<T>>> {
-        self.nonce_free.get(replay_id).cloned()
-    }
-
     /// Lanes whose executable cursor sits past their canonical anchor, i.e.
     /// those relying on another store's pending run, with that anchor.
     pub(crate) const fn lanes_ahead_of_state(&self) -> &HashMap<LaneId, u64> {
@@ -2135,23 +1595,10 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     ) -> Vec<Arc<ValidPoolTransaction<T>>> {
         let mut removed = Vec::new();
         for hash in hashes {
-            if self
-                .hashes
-                .get(hash)
-                .is_some_and(|transaction| transaction.transaction.is_base_tx_nonce_free())
-            {
-                if let Some(transaction) = self.remove_hash(*hash) {
-                    removed.push(transaction);
-                }
-                continue;
-            }
             let Some(transaction) = self.hashes.get(hash) else {
                 continue;
             };
-            let Some(nonce_key) = self.lane_key(&transaction.transaction) else {
-                continue;
-            };
-            let lane_id = (transaction.sender(), nonce_key);
+            let lane_id = LaneId::Protocol(transaction.sender());
             let nonce = transaction.nonce();
             let Some(lane) = self.lanes.get(&lane_id) else {
                 continue;
@@ -2170,32 +1617,21 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     /// Prunes mined transactions and advances the matching lane heads.
     pub(crate) fn prune_mined(&mut self, hashes: &[TxHash]) -> PruneMinedOutcome<T> {
         let mut removed = Vec::new();
-        for hash in hashes {
-            if self
-                .hashes
-                .get(hash)
-                .is_some_and(|transaction| transaction.transaction.is_base_tx_nonce_free())
-                && let Some(transaction) = self.remove_hash(*hash)
-            {
-                removed.push(transaction);
-            }
-        }
         let mut ordered_hashes: Vec<_> = hashes
             .iter()
             .filter_map(|hash| {
                 let transaction = self.hashes.get(hash)?;
-                let nonce_key = self.lane_key(&transaction.transaction)?;
-                Some((transaction.sender(), nonce_key, transaction.nonce(), *hash))
+                Some((transaction.sender(), transaction.nonce(), *hash))
             })
             .collect();
         ordered_hashes.sort_unstable();
 
-        // Mined nonces are consecutive per channel even where this pool holds
+        // Mined nonces are consecutive per sender even where this pool holds
         // none of the intermediate hashes, so each lane resumes after its
         // highest mined nonce.
         let mut mined_heads: HashMap<LaneId, u64> = HashMap::default();
-        for (sender, nonce_key, nonce, _) in &ordered_hashes {
-            mined_heads.insert((*sender, *nonce_key), *nonce);
+        for (sender, nonce, _) in &ordered_hashes {
+            mined_heads.insert(LaneId::Protocol(*sender), *nonce);
         }
         let mined: HashSet<TxHash> = ordered_hashes.iter().map(|(.., hash)| *hash).collect();
         let mut lanes = LaneUpdate::default();
@@ -2221,26 +1657,6 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         PruneMinedOutcome { removed, lanes }
     }
 
-    /// Removes nonce-free transactions whose `valid_before` has passed at
-    /// `now_ms`, the block's exact millisecond time (see
-    /// `TxBase::is_expired_at`).
-    ///
-    /// Finite channels are unaffected; the guard's expiry index evicts them.
-    pub(crate) fn remove_expired_nonce_free(
-        &mut self,
-        now_ms: u64,
-    ) -> Vec<Arc<ValidPoolTransaction<T>>> {
-        let expired: Vec<TxHash> = self
-            .nonce_free
-            .values()
-            .filter_map(|transaction| {
-                let signed = transaction.transaction.as_base_tx()?;
-                signed.tx().is_expired_at(now_ms).then_some(*transaction.hash())
-            })
-            .collect();
-        self.remove_transactions(&expired)
-    }
-
     /// Removes all transactions for the given sender.
     pub(crate) fn remove_transactions_by_sender(
         &mut self,
@@ -2257,22 +1673,16 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         self.usage.balance_epoch
     }
 
-    /// Records a batch of current account balances, which back the coinbase
-    /// tips of the senders' sidecar transactions, and advances the balance
-    /// epoch. Every sender is kept in the recent batches, but only senders with
-    /// sidecar transactions get a recorded balance.
+    /// Records current account balances and advances the balance epoch.
     pub(crate) fn apply_balance_updates(
         &mut self,
         updates: impl IntoIterator<Item = (Address, U256)>,
     ) {
-        for sender in self.usage.apply_balance_updates(updates) {
-            self.refresh_tip_backing(sender);
-        }
+        self.usage.apply_balance_updates(updates);
     }
 
     /// Distrusts every validation in flight, for when balance updates may have
-    /// been missed: their admissions are rejected. Recorded balances keep
-    /// backing pooled transactions' tips.
+    /// been missed: their admissions are rejected.
     pub(crate) fn forget_balances(&mut self) {
         self.usage.forget_balances();
     }
@@ -2283,23 +1693,14 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     /// A balance recorded by a later update wins. A sender with no recorded
     /// balance takes the newest retained update since `epoch`, or the
     /// validation's balance when none names it; if updates since `epoch` are
-    /// no longer retained, its balance is unknown, and backs nothing, until the
+    /// no longer retained, its balance is unknown, until the
     /// next update or validation.
     pub(crate) fn record_validated_balance(&mut self, sender: Address, balance: U256, epoch: u64) {
         self.usage.record_validated_balance(sender, balance, epoch);
-        self.refresh_tip_backing(sender);
     }
 
     /// Returns a best-transactions iterator snapshot.
-    ///
-    /// Unlike the protocol pool, the sidecar never queues a transaction on its
-    /// sender's balance, so a sender's coinbase tips rank its transactions only
-    /// while its balance covers the summed `cost()` of all its sidecar
-    /// transactions. That backing is kept on the transactions as costs and
-    /// balances change (see `refresh_tip_backing`), so the snapshot costs the
-    /// pending lanes, not every transaction. With `skip_dormant`, as the build
-    /// owning the dormancy index takes it, the snapshot walks only the ready
-    /// lanes and nonce-free transactions.
+    /// With `skip_dormant`, the snapshot walks only ready lanes.
     pub(crate) fn best_transactions<O>(
         &self,
         ordering: O,
@@ -2312,16 +1713,12 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         if !skip_dormant {
             return BestTwoDTransactions::new(
                 self.lanes.iter().map(|(id, lane)| (*id, lane)),
-                self.nonce_free.values(),
-                self.protocol_nonce_lanes,
                 ordering,
                 base_fee,
             );
         }
         BestTwoDTransactions::new(
             self.ready_lanes.iter().filter_map(|id| Some((*id, self.lanes.get(id)?))),
-            self.ready_nonce_free.iter().filter_map(|replay_id| self.nonce_free.get(replay_id)),
-            self.protocol_nonce_lanes,
             ordering,
             base_fee,
         )
@@ -2361,7 +1758,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
 
     /// Ends build `build`, which sealed `block_hash`: the block becomes the
     /// tip, and each of `parked` that is still pooled with the predicate it
-    /// failed, as a nonce-free transaction or the root of a lane anchored at
+    /// failed, as the root of a lane anchored at
     /// canonical state, becomes dormant. What the build carried is discarded
     /// first when the index lost its tip mid-build. Ignored unless `build`
     /// owns the index.
@@ -2377,29 +1774,21 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         for (hash, predicate) in parked {
             let Some(slot) = self.dormant_slot(hash, &predicate) else { continue };
             self.dormancy.park(hash, slot, predicate);
-            match slot {
-                DormantSlot::Lane(lane_id) => self.refresh_lane_indexes(lane_id),
-                DormantSlot::NonceFree(replay_id) => {
-                    self.ready_nonce_free.swap_remove(&replay_id);
-                }
-            }
+            self.refresh_slot(slot);
         }
         ValidityPoolMetrics::dormant_transactions().set(self.dormancy.len() as f64);
     }
 
     /// Where `hash` would be dormant blocked on `predicate`: a pooled
-    /// nonce-free transaction or lane root anchored at canonical state, whose
+    /// lane root anchored at canonical state, whose
     /// conditions hold `predicate`. A hash readmitted with other predicates
-    /// does not qualify, because sidecar predicates are not covered by it.
+    /// does not qualify, because submitted predicates are not covered by it.
     fn dormant_slot(&self, hash: TxHash, predicate: &ValidityPredicate) -> Option<DormantSlot> {
         let transaction = self.hashes.get(&hash)?;
         if !transaction.transaction.validity_conditions().contains(predicate) {
             return None;
         }
-        if let Some(replay_id) = transaction.transaction.base_tx_replay_id() {
-            return Some(DormantSlot::NonceFree(replay_id));
-        }
-        let lane_id = (transaction.sender(), self.lane_key(&transaction.transaction)?);
+        let lane_id = LaneId::Protocol(transaction.sender());
         let root = self.lanes.get(&lane_id)?.anchored_root()?;
         (*root.hash() == hash).then_some(DormantSlot::Lane(lane_id))
     }
@@ -2435,7 +1824,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             return;
         }
         for slot in self.dormancy.take_slots() {
-            self.make_ready(slot);
+            self.refresh_slot(slot);
         }
         ValidityPoolMetrics::dormancy_discards().increment(1);
         ValidityPoolMetrics::dormant_transactions().set(0.0);
@@ -2476,38 +1865,19 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     /// Makes dormant `hash` ready, returning it, or `None` when it was not dormant.
     fn wake(&mut self, hash: TxHash) -> Option<Arc<ValidPoolTransaction<T>>> {
         let slot = self.dormancy.remove(hash)?;
-        self.make_ready(slot);
+        self.refresh_slot(slot);
         self.hashes.get(&hash).cloned()
     }
 
-    /// Puts what was dormant in `slot` back into snapshots.
-    fn make_ready(&mut self, slot: DormantSlot) {
-        match slot {
-            DormantSlot::Lane(lane_id) => self.refresh_lane_indexes(lane_id),
-            DormantSlot::NonceFree(replay_id) => {
-                if self.nonce_free.contains_key(&replay_id) {
-                    self.ready_nonce_free.insert(replay_id);
-                }
-            }
-        }
+    /// Updates snapshot eligibility after a dormancy change.
+    fn refresh_slot(&mut self, slot: DormantSlot) {
+        let DormantSlot::Lane(lane_id) = slot;
+        self.refresh_lane_indexes(lane_id);
     }
 
     fn remove_hash(&mut self, hash: TxHash) -> Option<Arc<ValidPoolTransaction<T>>> {
-        if let Some(transaction) = self.hashes.get(&hash)
-            && let Some(replay_id) = transaction.transaction.base_tx_replay_id()
-        {
-            let transaction = self.nonce_free.remove(&replay_id)?;
-            self.ready_nonce_free.swap_remove(&replay_id);
-            self.dormancy.remove(hash);
-            self.hashes.remove(&hash);
-            self.usage.remove(&transaction);
-            self.refresh_nonce_free_candidate(replay_id);
-            self.refresh_tip_backing(transaction.sender());
-            return Some(transaction);
-        }
         let transaction = self.hashes.get(&hash)?;
-        let nonce_key = self.lane_key(&transaction.transaction)?;
-        let lane_id = (transaction.sender(), nonce_key);
+        let lane_id = LaneId::Protocol(transaction.sender());
         let nonce = transaction.nonce();
         let transaction = self.lanes.get_mut(&lane_id)?.remove(nonce)?;
 
@@ -2517,50 +1887,11 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         self.hashes.remove(&hash);
         self.usage.remove(&transaction);
         self.refresh_lane_indexes(lane_id);
-        self.refresh_tip_backing(lane_id.0);
         Some(transaction)
-    }
-
-    /// Re-derives whether `sender`'s balance backs its coinbase tips and, when
-    /// that changed, records it on every live transaction of the sender and
-    /// re-ranks the sender's eviction candidates, whose bids it moves, and
-    /// reports the sender through [`Self::take_backing_changes`].
-    /// Called after each change to the sender's summed cost or balance, so
-    /// [`Self::best_transactions`] never has to walk the pool for it.
-    fn refresh_tip_backing(&mut self, sender: Address) {
-        if !self.usage.per_sender.contains_key(&sender) {
-            return;
-        }
-        let backed = self.usage.tip_backed(&sender);
-        if self.usage.applied_backing.insert(sender, backed) == Some(backed) {
-            return;
-        }
-        self.usage.backing_changes.insert(sender);
-        let mut lanes = HashSet::new();
-        let mut replay_ids = Vec::new();
-        for hash in self.usage.sender_hashes.get(&sender).into_iter().flatten() {
-            if let Some(transaction) = self.hashes.get(hash) {
-                transaction.transaction.set_coinbase_tip_backed(backed);
-                if let Some(replay_id) = transaction.transaction.base_tx_replay_id() {
-                    replay_ids.push(replay_id);
-                } else if let Some(nonce_key) = self.lane_key(&transaction.transaction) {
-                    lanes.insert((sender, nonce_key));
-                }
-            }
-        }
-        for lane_id in lanes {
-            self.refresh_lane_indexes(lane_id);
-        }
-        for replay_id in replay_ids {
-            self.refresh_nonce_free_candidate(replay_id);
-        }
     }
 }
 
-/// Snapshot iterator over the current best transactions of the Base transaction sidecar.
-///
-/// Each finite channel contributes its contiguous head and each nonce-free
-/// transaction contributes an independent one-item candidate.
+/// Snapshot iterator over the validity pool's pending runs.
 #[derive(Debug)]
 pub(crate) struct BestTwoDTransactions<T: BasePooledTx, O>
 where
@@ -2574,8 +1905,6 @@ where
     /// Only lanes with more than one member: invalidating or holding a lane
     /// after its single member was yielded has nothing left to act on.
     lane_indexes: HashMap<LaneId, usize>,
-    /// Mirrors the pool's protocol-nonce lane mode for lane lookups.
-    protocol_nonce_lanes: bool,
     ordering: O,
     base_fee: u64,
 }
@@ -2618,8 +1947,6 @@ where
 {
     fn new<'a>(
         lanes: impl Iterator<Item = (LaneId, &'a NonceLane<T>)>,
-        nonce_free: impl Iterator<Item = &'a Arc<ValidPoolTransaction<T>>>,
-        protocol_nonce_lanes: bool,
         ordering: O,
         base_fee: u64,
     ) -> Self
@@ -2627,8 +1954,7 @@ where
         T: 'a,
     {
         let capacity = |(lower, upper): (usize, Option<usize>)| upper.unwrap_or(lower);
-        let mut snapshot =
-            Vec::with_capacity(capacity(lanes.size_hint()) + capacity(nonce_free.size_hint()));
+        let mut snapshot = Vec::with_capacity(capacity(lanes.size_hint()));
         snapshot.extend(lanes.filter_map(|(id, lane)| {
             let mut pending = lane.consecutive_pending_transactions();
             let head = Arc::clone(pending.next()?);
@@ -2642,10 +1968,6 @@ where
             .filter(|(_, lane)| !lane.tail.is_empty())
             .map(|(index, lane)| (lane.id, index))
             .collect();
-        snapshot.extend(nonce_free.map(|transaction| {
-            let id = (transaction.sender(), TxBaseConstants::NONCE_KEY_MAX);
-            LaneIterator::new(id, Arc::clone(transaction), Vec::new())
-        }));
         let candidates = BinaryHeap::from(
             snapshot
                 .iter()
@@ -2655,7 +1977,7 @@ where
                 })
                 .collect::<Vec<_>>(),
         );
-        Self { lanes: snapshot, candidates, lane_indexes, protocol_nonce_lanes, ordering, base_fee }
+        Self { lanes: snapshot, candidates, lane_indexes, ordering, base_fee }
     }
 
     fn push_lane_head(&mut self, index: usize) {
@@ -2697,18 +2019,11 @@ where
     O: TransactionOrdering<Transaction = T>,
 {
     /// Parks the rest of `transaction`'s lane. Callers pass a transaction this
-    /// iterator yielded: a lane of one (every nonce-free transaction included)
+    /// iterator yielded: a lane of one
     /// has nothing left once yielded, so it is not indexed and this is a no-op.
     fn mark_invalid(&mut self, transaction: &Self::Item, _kind: InvalidPoolTransactionError) {
-        let Some(nonce_key) = transaction
-            .transaction
-            .base_tx_nonce_channel_key()
-            .or_else(|| self.protocol_nonce_lanes.then_some(U256::ZERO))
-            .filter(|_| !transaction.transaction.is_base_tx_nonce_free())
-        else {
-            return;
-        };
-        if let Some(index) = self.lane_indexes.get(&(transaction.sender(), nonce_key)).copied() {
+        if let Some(index) = self.lane_indexes.get(&LaneId::Protocol(transaction.sender())).copied()
+        {
             self.lanes[index].invalidated = true;
         }
     }
@@ -2746,25 +2061,18 @@ mod tests {
     };
 
     use alloy_consensus::{
-        SignableTransaction, Transaction, TxEip1559,
-        transaction::{Recovered, SignerRecoverable},
+        SignableTransaction, Transaction, TxEip1559, transaction::SignerRecoverable,
     };
     use alloy_eips::eip2718::Encodable2718;
-    use alloy_primitives::{Bytes, TxKind};
+    use alloy_primitives::TxKind;
     use alloy_signer::SignerSync;
     use alloy_signer_local::PrivateKeySigner;
     use base_common_chains::ChainConfig;
-    use base_common_consensus::{
-        BasePooledTransaction as ConsensusPooledTransaction, BaseTxEnvelope, Call, Predeploys,
-        TxBase, TxBaseSigned,
-    };
-    use reth_primitives_traits::InMemorySize;
-    use reth_transaction_pool::{PoolTransaction, PriceBumpConfig, Priority, TransactionOrigin};
+    use base_common_consensus::BaseTxEnvelope;
+    use reth_transaction_pool::{PriceBumpConfig, Priority, TransactionOrigin};
 
     use super::*;
-    use crate::{
-        BaseOrdering, BasePooledTransaction, LimitClass, ValidityOperator, ValidityPredicate,
-    };
+    use crate::{BaseOrdering, BasePooledTransaction, ValidityOperator, ValidityPredicate};
 
     #[derive(Clone, Debug, Default)]
     struct CountingOrdering {
@@ -2793,79 +2101,30 @@ mod tests {
         PrivateKeySigner::random()
     }
 
-    /// A channel transaction that tips its whole fee cap.
-    fn signed_channel_tx(
-        signer: &PrivateKeySigner,
-        nonce_key: U256,
-        nonce_sequence: u64,
-        max_fee_per_gas: u128,
-    ) -> BasePooledTransaction {
-        signed_channel_tx_with_tip(
-            signer,
-            nonce_key,
-            nonce_sequence,
-            max_fee_per_gas,
-            max_fee_per_gas,
-        )
+    fn signed_tx(signer: &PrivateKeySigner, nonce: u64, fee: u128) -> BasePooledTransaction {
+        signed_tx_with_tip(signer, nonce, fee, fee)
     }
 
-    fn signed_channel_tx_with_tip(
+    fn signed_tx_with_tip(
         signer: &PrivateKeySigner,
-        nonce_key: U256,
-        nonce_sequence: u64,
+        nonce: u64,
         max_priority_fee_per_gas: u128,
         max_fee_per_gas: u128,
     ) -> BasePooledTransaction {
-        signed_tx(signer, nonce_key, nonce_sequence, 0, max_priority_fee_per_gas, max_fee_per_gas)
-    }
-
-    fn signed_tx(
-        signer: &PrivateKeySigner,
-        nonce_key: U256,
-        nonce_sequence: u64,
-        valid_before: u64,
-        max_priority_fee_per_gas: u128,
-        max_fee_per_gas: u128,
-    ) -> BasePooledTransaction {
-        sign_tx(
-            signer,
-            TxBase {
-                chain_id: test_chain_id(),
-                nonce_key,
-                nonce_sequence,
-                valid_before,
-                max_priority_fee_per_gas,
-                max_fee_per_gas,
-                gas_limit: 50_000,
-                ..Default::default()
-            },
-        )
-    }
-
-    fn sign_tx(signer: &PrivateKeySigner, tx: TxBase) -> BasePooledTransaction {
-        let signature = signer.sign_hash_sync(&tx.sender_signature_hash()).unwrap();
-        let signed =
-            TxBaseSigned::new(tx, Bytes::from(signature.as_bytes().to_vec()), Bytes::new());
-        let pooled = ConsensusPooledTransaction::Base(signed);
-        BasePooledTransaction::from_pooled(Recovered::new_unchecked(pooled, signer.address()))
-    }
-
-    fn signed_nonce_free_tx(
-        signer: &PrivateKeySigner,
-        valid_before: u64,
-        max_priority_fee_per_gas: u128,
-        max_fee_per_gas: u128,
-    ) -> BasePooledTransaction {
-        signed_tx(
-            signer,
-            TxBaseConstants::NONCE_KEY_MAX,
-            0,
-            valid_before,
+        let tx = TxEip1559 {
+            chain_id: test_chain_id(),
+            nonce,
+            gas_limit: 50_000,
             max_priority_fee_per_gas,
             max_fee_per_gas,
-        )
+            to: TxKind::Call(Address::repeat_byte(0xEE)),
+            ..Default::default()
+        };
+        let signature = signer.sign_hash_sync(&tx.signature_hash()).unwrap();
+        let envelope = BaseTxEnvelope::Eip1559(tx.into_signed(signature));
+        let recovered = envelope.clone().try_into_recovered().unwrap();
+        BasePooledTransaction::new(recovered, envelope.encode_2718_len())
     }
-
     fn valid_pool_transaction(
         transaction: BasePooledTransaction,
     ) -> ValidPoolTransaction<BasePooledTransaction> {
@@ -2887,15 +2146,9 @@ mod tests {
     }
 
     fn best_transaction_priority_evaluations(lane_count: usize) -> usize {
-        let mut pool = TwoDNoncePool::new(PriceBumpConfig::default());
-        let signer = signer();
-        for nonce_key in 1..=lane_count {
-            let transaction = valid_pool_transaction(signed_channel_tx(
-                &signer,
-                U256::from(nonce_key),
-                0,
-                nonce_key as u128,
-            ));
+        let mut pool = ValidityPool::new(PriceBumpConfig::default());
+        for index in 1..=lane_count {
+            let transaction = valid_pool_transaction(signed_tx(&signer(), 0, index as u128));
             pool.insert_validated(transaction, 0).unwrap();
         }
 
@@ -2909,14 +2162,13 @@ mod tests {
 
     fn run_best_transactions_wall_clock(lane_count: usize) {
         let signer = signer();
-        let transaction =
-            Arc::new(valid_pool_transaction(signed_channel_tx(&signer, U256::from(1), 0, 1_000)));
+        let transaction = Arc::new(valid_pool_transaction(signed_tx(&signer, 0, 1_000)));
 
         let setup_started = Instant::now();
         let lanes: HashMap<LaneId, NonceLane<BasePooledTransaction>> = (1..=lane_count)
-            .map(|nonce_key| {
+            .map(|index| {
                 (
-                    (signer.address(), U256::from(nonce_key)),
+                    LaneId::Protocol(Address::left_padding_from(&index.to_be_bytes())),
                     NonceLane::new(
                         LaneCursor::at(0),
                         BTreeMap::from([(0, Arc::clone(&transaction))]),
@@ -2929,8 +2181,6 @@ mod tests {
         let snapshot_started = Instant::now();
         let best = BestTwoDTransactions::new(
             lanes.iter().map(|(id, lane)| (*id, lane)),
-            std::iter::empty(),
-            false,
             BaseOrdering::coinbase_tip(),
             0,
         );
@@ -2944,23 +2194,6 @@ mod tests {
             "{lane_count:>6} lanes: setup={setup_elapsed:?}, snapshot={snapshot_elapsed:?}, drain={drain_elapsed:?}"
         );
         assert_eq!(yielded, lane_count);
-    }
-
-    #[test]
-    fn channelized_transactions_with_same_sequence_can_coexist() {
-        let mut pool = TwoDNoncePool::new(PriceBumpConfig::default());
-        let signer = signer();
-
-        let first = valid_pool_transaction(signed_channel_tx(&signer, U256::from(1), 0, 1_000));
-        let second = valid_pool_transaction(signed_channel_tx(&signer, U256::from(2), 0, 1_000));
-
-        pool.insert_validated(first, 0).unwrap();
-        pool.insert_validated(second, 0).unwrap();
-
-        let (pending, queued) = pool.pending_and_queued_txn_count();
-        assert_eq!(pending, 2);
-        assert_eq!(queued, 0);
-        assert_eq!(pool.all_transactions().len(), 2);
     }
 
     #[test]
@@ -2994,41 +2227,21 @@ mod tests {
     }
 
     #[test]
-    fn nonce_free_transactions_coexist_and_replace_atomically_by_replay_id() {
-        let mut pool = TwoDNoncePool::new(PriceBumpConfig::default());
-        let signer = signer();
-        let first = valid_pool_transaction(signed_nonce_free_tx(&signer, 1, 0, 1_000));
-        let distinct = valid_pool_transaction(signed_nonce_free_tx(&signer, 2, 1, 1_000));
-        pool.insert_validated(first, 0).unwrap();
-        pool.insert_validated(distinct, 0).unwrap();
-        assert_eq!(pool.pending_and_queued_txn_count(), (2, 0));
-
-        let underpriced = valid_pool_transaction(signed_nonce_free_tx(&signer, 1, 0, 1_050));
-        assert!(matches!(
-            pool.insert_validated(underpriced, 0).unwrap_err().kind,
-            PoolErrorKind::ReplacementUnderpriced
-        ));
-        let replacement = valid_pool_transaction(signed_nonce_free_tx(&signer, 1, 0, 1_250));
-        assert!(pool.insert_validated(replacement, 0).unwrap().replaced.is_some());
-        assert_eq!(pool.pending_and_queued_txn_count(), (2, 0));
-    }
-
-    #[test]
-    fn validity_transaction_replacement_requires_the_price_bump() {
-        let mut pool = TwoDNoncePool::new(PriceBumpConfig::default());
+    fn validity_replacement_requires_a_strictly_higher_fee_cap() {
+        let mut pool = ValidityPool::new(PriceBumpConfig::default());
         let signer = signer();
         let predicate = ValidityPredicate::Balance {
             address: Address::ZERO,
             op: ValidityOperator::Equal,
             value: U256::ZERO,
         };
-        let original = signed_nonce_free_tx(&signer, 1, 10, 100)
+        let original = signed_tx_with_tip(&signer, 0, 10, 100)
             .with_validity_predicates(vec![predicate.clone()]);
         let original = valid_pool_transaction(original);
-        let underpriced = signed_nonce_free_tx(&signer, 1, 0, 101)
+        let underpriced = signed_tx_with_tip(&signer, 0, 11, 100)
             .with_validity_predicates(vec![predicate.clone()]);
         let replacement =
-            signed_nonce_free_tx(&signer, 1, 11, 110).with_validity_predicates(vec![predicate]);
+            signed_tx_with_tip(&signer, 0, 0, 101).with_validity_predicates(vec![predicate]);
 
         pool.insert_validated(original, 0).unwrap();
         assert!(matches!(
@@ -3044,102 +2257,13 @@ mod tests {
     }
 
     #[test]
-    fn nonce_free_removal_and_iteration_are_independent() {
-        let mut pool = TwoDNoncePool::new(PriceBumpConfig::default());
-        let signer = signer();
-        let high = valid_pool_transaction(signed_nonce_free_tx(&signer, 1, 20, 1_000));
-        let low = valid_pool_transaction(signed_nonce_free_tx(&signer, 2, 10, 1_000));
-        let high_hash = *high.hash();
-        let low_hash = *low.hash();
-        pool.insert_validated(high, 0).unwrap();
-        pool.insert_validated(low, 0).unwrap();
-
-        let mut best = pool.best_transactions(BaseOrdering::coinbase_tip(), 0, false);
-        let yielded = best.next().unwrap();
-        assert_eq!(*yielded.hash(), high_hash);
-        best.mark_invalid(&yielded, InvalidPoolTransactionError::Underpriced);
-        assert_eq!(best.next().map(|tx| *tx.hash()), Some(low_hash));
-
-        assert_eq!(pool.remove_transactions_and_descendants(&[high_hash]).len(), 1);
-        assert!(pool.get(&low_hash).is_some());
-        assert_eq!(pool.prune_mined(&[low_hash]).removed.len(), 1);
-        assert!(pool.all_transactions().is_empty());
-    }
-
-    #[test]
-    fn nonce_free_expiry_removes_due_transactions_and_keeps_future_entries() {
-        // Millisecond-scale bounds (>= TIMESTAMP_MS_THRESHOLD) so normalization
-        // is a no-op and `valid_before` is compared directly against the
-        // millisecond `now`.
-        const NOW_MS: u64 = 1_700_000_000_000;
-        let mut pool = TwoDNoncePool::new(PriceBumpConfig::default());
-        let signer = signer();
-        let due = valid_pool_transaction(signed_nonce_free_tx(&signer, NOW_MS, 20, 1_000));
-        let future = valid_pool_transaction(signed_nonce_free_tx(&signer, NOW_MS + 1, 10, 1_000));
-        let due_hash = *due.hash();
-        let future_hash = *future.hash();
-        pool.insert_validated(due, 0).unwrap();
-        pool.insert_validated(future, 0).unwrap();
-
-        let removed = pool.remove_expired_nonce_free(NOW_MS);
-
-        assert_eq!(removed.iter().map(|tx| *tx.hash()).collect::<Vec<_>>(), vec![due_hash]);
-        assert!(pool.get(&due_hash).is_none());
-        assert!(pool.get(&future_hash).is_some());
-        assert_eq!(pool.pending_and_queued_txn_count(), (1, 0));
-    }
-
-    #[test]
-    fn remove_by_sender_cleans_nonce_free_and_finite_channel_indexes() {
-        let mut pool = TwoDNoncePool::new(PriceBumpConfig::default());
-        let signer = signer();
-        let nonce_free = valid_pool_transaction(signed_nonce_free_tx(&signer, 10, 20, 1_000));
-        let channel = valid_pool_transaction(signed_channel_tx(&signer, U256::from(7), 0, 1_000));
-        let nonce_free_hash = *nonce_free.hash();
-        let channel_hash = *channel.hash();
-        pool.insert_validated(nonce_free, 0).unwrap();
-        pool.insert_validated(channel, 0).unwrap();
-
-        let removed = pool.remove_transactions_by_sender(signer.address());
-
-        assert_eq!(removed.len(), 2);
-        assert!(pool.get(&nonce_free_hash).is_none());
-        assert!(pool.get(&channel_hash).is_none());
-        assert!(pool.all_transactions().is_empty());
-        assert!(pool.unique_senders().is_empty());
-    }
-
-    #[test]
-    fn same_channel_sequence_replacement_is_lane_local() {
-        let mut pool = TwoDNoncePool::new(PriceBumpConfig::default());
-        let signer = signer();
-
-        let original = valid_pool_transaction(signed_channel_tx(&signer, U256::from(7), 0, 1_000));
-        let replacement =
-            valid_pool_transaction(signed_channel_tx(&signer, U256::from(7), 0, 1_250));
-        let original_hash = *original.hash();
-        let replacement_hash = *replacement.hash();
-
-        pool.insert_validated(original, 0).unwrap();
-        let outcome = pool.insert_validated(replacement, 0).unwrap();
-
-        assert_eq!(
-            outcome.replaced.as_ref().map(|transaction| *transaction.hash()),
-            Some(original_hash)
-        );
-        assert!(pool.get(&original_hash).is_none());
-        assert!(pool.get(&replacement_hash).is_some());
-        assert_eq!(pool.all_transactions().len(), 1);
-    }
-
-    #[test]
     fn pruning_mined_head_promotes_next_sequence_in_lane() {
-        let mut pool = TwoDNoncePool::new(PriceBumpConfig::default());
+        let mut pool = ValidityPool::new(PriceBumpConfig::default());
         let signer = signer();
 
-        let head = valid_pool_transaction(signed_channel_tx(&signer, U256::from(3), 0, 1_000));
+        let head = valid_pool_transaction(signed_tx(&signer, 0, 1_000));
         let head_hash = *head.hash();
-        let queued = valid_pool_transaction(signed_channel_tx(&signer, U256::from(3), 1, 900));
+        let queued = valid_pool_transaction(signed_tx(&signer, 1, 900));
         let queued_hash = *queued.hash();
 
         pool.insert_validated(head, 0).unwrap();
@@ -3172,18 +2296,16 @@ mod tests {
 
     #[test]
     fn higher_state_nonce_discards_transactions_below_the_cursor() {
-        let mut pool = TwoDNoncePool::new(PriceBumpConfig::default());
+        let mut pool = ValidityPool::new(PriceBumpConfig::default());
         let signer = signer();
-        let key = U256::from(4);
-        let stale: Vec<_> = (0..2)
-            .map(|nonce| valid_pool_transaction(signed_channel_tx(&signer, key, nonce, 1_000)))
-            .collect();
+        let stale: Vec<_> =
+            (0..2).map(|nonce| valid_pool_transaction(signed_tx(&signer, nonce, 1_000))).collect();
         let stale_hashes: Vec<_> = stale.iter().map(|transaction| *transaction.hash()).collect();
         for transaction in stale {
             pool.insert_validated(transaction, 0).unwrap();
         }
 
-        let next = valid_pool_transaction(signed_channel_tx(&signer, key, 2, 1_000));
+        let next = valid_pool_transaction(signed_tx(&signer, 2, 1_000));
         let outcome = pool.insert_validated(next, 2).unwrap();
 
         assert_eq!(hashes(&outcome.anchor.discarded), stale_hashes);
@@ -3193,25 +2315,23 @@ mod tests {
 
     #[test]
     fn rejected_insert_leaves_the_lane_cursor_unchanged() {
-        let mut pool = TwoDNoncePool::new(PriceBumpConfig::default());
+        let mut pool = ValidityPool::new(PriceBumpConfig::default());
         let signer = signer();
-        let key = U256::from(4);
-        let head = valid_pool_transaction(signed_channel_tx(&signer, key, 0, 1_000));
+        let head = valid_pool_transaction(signed_tx(&signer, 0, 1_000));
         let head_hash = *head.hash();
         pool.insert_validated(head, 0).unwrap();
 
-        let too_low = valid_pool_transaction(signed_channel_tx(&signer, key, 1, 1_000));
+        let too_low = valid_pool_transaction(signed_tx(&signer, 1, 1_000));
         assert!(pool.insert_validated(too_low, 2).is_err());
         assert!(pool.contains(&head_hash));
     }
 
     #[test]
     fn mined_nonce_past_a_gap_advances_the_cursor() {
-        let mut pool = TwoDNoncePool::new(PriceBumpConfig::default());
+        let mut pool = ValidityPool::new(PriceBumpConfig::default());
         let signer = signer();
-        let key = U256::from(5);
-        let [head, mined, next] = [0, 2, 3]
-            .map(|nonce| valid_pool_transaction(signed_channel_tx(&signer, key, nonce, 1_000)));
+        let [head, mined, next] =
+            [0, 2, 3].map(|nonce| valid_pool_transaction(signed_tx(&signer, nonce, 1_000)));
         let (head_hash, mined_hash, next_hash) = (*head.hash(), *mined.hash(), *next.hash());
         for transaction in [head, mined, next] {
             pool.insert_validated(transaction, 0).unwrap();
@@ -3227,11 +2347,10 @@ mod tests {
 
     #[test]
     fn mined_nonce_discards_a_different_hash_at_that_nonce() {
-        let mut pool = TwoDNoncePool::new(PriceBumpConfig::default());
+        let mut pool = ValidityPool::new(PriceBumpConfig::default());
         let signer = signer();
-        let key = U256::from(6);
-        let [mined, other, next, successor] = [0, 1, 2, 3]
-            .map(|nonce| valid_pool_transaction(signed_channel_tx(&signer, key, nonce, 1_000)));
+        let [mined, other, next, successor] =
+            [0, 1, 2, 3].map(|nonce| valid_pool_transaction(signed_tx(&signer, nonce, 1_000)));
         let (mined_hash, other_hash, next_hash) = (*mined.hash(), *other.hash(), *next.hash());
         for transaction in [mined, other, next, successor] {
             pool.insert_validated(transaction, 0).unwrap();
@@ -3247,20 +2366,18 @@ mod tests {
 
     #[test]
     fn lower_state_nonce_reports_transactions_left_behind_a_gap_as_queued() {
-        let mut pool = TwoDNoncePool::new(PriceBumpConfig::default());
+        let mut pool = ValidityPool::new(PriceBumpConfig::default());
         let signer = signer();
-        let key = U256::from(7);
-        let pending: Vec<_> = (2..4)
-            .map(|nonce| valid_pool_transaction(signed_channel_tx(&signer, key, nonce, 1_000)))
-            .collect();
+        let pending: Vec<_> =
+            (2..4).map(|nonce| valid_pool_transaction(signed_tx(&signer, nonce, 1_000))).collect();
         let pending_hashes: Vec<_> =
             pending.iter().map(|transaction| *transaction.hash()).collect();
         for transaction in pending {
             pool.insert_validated(transaction, 2).unwrap();
         }
 
-        // A reorg rewinds the channel to 1; nonce 1 is not pooled.
-        let later = valid_pool_transaction(signed_channel_tx(&signer, key, 5, 1_000));
+        // A reorg rewinds the lane to 1; nonce 1 is not pooled.
+        let later = valid_pool_transaction(signed_tx(&signer, 5, 1_000));
         let outcome = pool.insert_validated(later, 1).unwrap();
 
         assert_eq!(hashes(&outcome.anchor.queued), pending_hashes);
@@ -3270,13 +2387,13 @@ mod tests {
 
     #[test]
     fn contiguous_lane_counts_full_run_as_pending() {
-        let mut pool = TwoDNoncePool::new(PriceBumpConfig::default());
+        let mut pool = ValidityPool::new(PriceBumpConfig::default());
         let signer = signer();
 
-        let first = valid_pool_transaction(signed_channel_tx(&signer, U256::from(9), 0, 1_000));
-        let second = valid_pool_transaction(signed_channel_tx(&signer, U256::from(9), 1, 900));
-        let third = valid_pool_transaction(signed_channel_tx(&signer, U256::from(9), 2, 800));
-        let gap = valid_pool_transaction(signed_channel_tx(&signer, U256::from(9), 4, 700));
+        let first = valid_pool_transaction(signed_tx(&signer, 0, 1_000));
+        let second = valid_pool_transaction(signed_tx(&signer, 1, 900));
+        let third = valid_pool_transaction(signed_tx(&signer, 2, 800));
+        let gap = valid_pool_transaction(signed_tx(&signer, 4, 700));
 
         let first_hash = *first.hash();
         let second_hash = *second.hash();
@@ -3303,14 +2420,10 @@ mod tests {
     #[test]
     fn queued_transactions_ignore_stale_nonces_below_lane_head() {
         let signer = signer();
-        let stale =
-            Arc::new(valid_pool_transaction(signed_channel_tx(&signer, U256::from(15), 3, 1_000)));
-        let first_pending =
-            Arc::new(valid_pool_transaction(signed_channel_tx(&signer, U256::from(15), 5, 900)));
-        let second_pending =
-            Arc::new(valid_pool_transaction(signed_channel_tx(&signer, U256::from(15), 6, 800)));
-        let queued =
-            Arc::new(valid_pool_transaction(signed_channel_tx(&signer, U256::from(15), 10, 700)));
+        let stale = Arc::new(valid_pool_transaction(signed_tx(&signer, 3, 1_000)));
+        let first_pending = Arc::new(valid_pool_transaction(signed_tx(&signer, 5, 900)));
+        let second_pending = Arc::new(valid_pool_transaction(signed_tx(&signer, 6, 800)));
+        let queued = Arc::new(valid_pool_transaction(signed_tx(&signer, 10, 700)));
 
         let lane = NonceLane::new(
             LaneCursor::at(5),
@@ -3331,12 +2444,7 @@ mod tests {
     #[test]
     fn consecutive_pending_handles_u64_max_nonce_without_overflow() {
         let signer = signer();
-        let transaction = Arc::new(valid_pool_transaction(signed_channel_tx(
-            &signer,
-            U256::from(16),
-            u64::MAX,
-            1_000,
-        )));
+        let transaction = Arc::new(valid_pool_transaction(signed_tx(&signer, u64::MAX, 1_000)));
 
         let lane = NonceLane::new(
             LaneCursor::at(u64::MAX),
@@ -3355,15 +2463,12 @@ mod tests {
     #[test]
     fn all_transactions_and_hashes_skip_stale_entries_below_lane_head() {
         let signer = signer();
-        let stale =
-            Arc::new(valid_pool_transaction(signed_channel_tx(&signer, U256::from(23), 3, 1_000)));
-        let pending =
-            Arc::new(valid_pool_transaction(signed_channel_tx(&signer, U256::from(23), 5, 900)));
-        let queued =
-            Arc::new(valid_pool_transaction(signed_channel_tx(&signer, U256::from(23), 7, 800)));
-        let lane_id = (signer.address(), U256::from(23));
+        let stale = Arc::new(valid_pool_transaction(signed_tx(&signer, 3, 1_000)));
+        let pending = Arc::new(valid_pool_transaction(signed_tx(&signer, 5, 900)));
+        let queued = Arc::new(valid_pool_transaction(signed_tx(&signer, 7, 800)));
+        let lane_id = LaneId::Protocol(signer.address());
 
-        let mut pool = TwoDNoncePool::new(PriceBumpConfig::default());
+        let mut pool = ValidityPool::new(PriceBumpConfig::default());
         pool.hashes.insert(*stale.hash(), Arc::clone(&stale));
         pool.hashes.insert(*pending.hash(), Arc::clone(&pending));
         pool.hashes.insert(*queued.hash(), Arc::clone(&queued));
@@ -3398,13 +2503,8 @@ mod tests {
     #[test]
     fn best_transactions_snapshot_handles_u64_max_nonce_without_wrapping() {
         let signer = signer();
-        let transaction = Arc::new(valid_pool_transaction(signed_channel_tx(
-            &signer,
-            U256::from(17),
-            u64::MAX,
-            1_000,
-        )));
-        let lane_id = (signer.address(), U256::from(17));
+        let transaction = Arc::new(valid_pool_transaction(signed_tx(&signer, u64::MAX, 1_000)));
+        let lane_id = LaneId::Protocol(signer.address());
         let lanes: HashMap<_, _> = [(
             lane_id,
             NonceLane::new(
@@ -3417,8 +2517,6 @@ mod tests {
 
         let mut best = BestTwoDTransactions::new(
             lanes.iter().map(|(id, lane)| (*id, lane)),
-            std::iter::empty(),
-            false,
             BaseOrdering::coinbase_tip(),
             0,
         );
@@ -3428,12 +2526,11 @@ mod tests {
 
     #[test]
     fn insert_validated_classifies_u64_max_head_as_pending_without_overflow() {
-        let mut pool = TwoDNoncePool::new(PriceBumpConfig::default());
+        let mut pool = ValidityPool::new(PriceBumpConfig::default());
         let signer = signer();
-        let transaction =
-            valid_pool_transaction(signed_channel_tx(&signer, U256::from(18), u64::MAX, 1_000));
+        let transaction = valid_pool_transaction(signed_tx(&signer, u64::MAX, 1_000));
 
-        let lane_id = (signer.address(), U256::from(18));
+        let lane_id = LaneId::Protocol(signer.address());
         pool.lanes.insert(lane_id, NonceLane::new(LaneCursor::at(u64::MAX), BTreeMap::new()));
 
         let outcome = pool.insert_validated(transaction, u64::MAX).unwrap();
@@ -3443,16 +2540,11 @@ mod tests {
 
     #[test]
     fn prune_mined_does_not_wrap_lane_head_after_u64_max() {
-        let mut pool = TwoDNoncePool::new(PriceBumpConfig::default());
+        let mut pool = ValidityPool::new(PriceBumpConfig::default());
         let signer = signer();
-        let head = Arc::new(valid_pool_transaction(signed_channel_tx(
-            &signer,
-            U256::from(19),
-            u64::MAX,
-            1_000,
-        )));
+        let head = Arc::new(valid_pool_transaction(signed_tx(&signer, u64::MAX, 1_000)));
         let head_hash = *head.hash();
-        let lane_id = (signer.address(), U256::from(19));
+        let lane_id = LaneId::Protocol(signer.address());
 
         pool.hashes.insert(head_hash, Arc::clone(&head));
         pool.lanes.insert(
@@ -3470,12 +2562,12 @@ mod tests {
 
     #[test]
     fn gap_fill_reports_newly_promoted_transactions() {
-        let mut pool = TwoDNoncePool::new(PriceBumpConfig::default());
+        let mut pool = ValidityPool::new(PriceBumpConfig::default());
         let signer = signer();
 
-        let first = valid_pool_transaction(signed_channel_tx(&signer, U256::from(13), 0, 1_000));
-        let gap = valid_pool_transaction(signed_channel_tx(&signer, U256::from(13), 2, 800));
-        let middle = valid_pool_transaction(signed_channel_tx(&signer, U256::from(13), 1, 900));
+        let first = valid_pool_transaction(signed_tx(&signer, 0, 1_000));
+        let gap = valid_pool_transaction(signed_tx(&signer, 2, 800));
+        let middle = valid_pool_transaction(signed_tx(&signer, 1, 900));
         let gap_hash = *gap.hash();
 
         pool.insert_validated(first, 0).unwrap();
@@ -3491,16 +2583,16 @@ mod tests {
 
     #[test]
     fn pruning_mined_sorts_hashes_within_lane() {
-        let mut pool = TwoDNoncePool::new(PriceBumpConfig::default());
+        let mut pool = ValidityPool::new(PriceBumpConfig::default());
         let signer = signer();
 
-        let first = valid_pool_transaction(signed_channel_tx(&signer, U256::from(11), 0, 1_000));
+        let first = valid_pool_transaction(signed_tx(&signer, 0, 1_000));
         let first_hash = *first.hash();
-        let second = valid_pool_transaction(signed_channel_tx(&signer, U256::from(11), 1, 900));
+        let second = valid_pool_transaction(signed_tx(&signer, 1, 900));
         let second_hash = *second.hash();
-        let third = valid_pool_transaction(signed_channel_tx(&signer, U256::from(11), 2, 800));
+        let third = valid_pool_transaction(signed_tx(&signer, 2, 800));
         let third_hash = *third.hash();
-        let queued = valid_pool_transaction(signed_channel_tx(&signer, U256::from(11), 4, 700));
+        let queued = valid_pool_transaction(signed_tx(&signer, 4, 700));
 
         pool.insert_validated(first, 0).unwrap();
         pool.insert_validated(second, 0).unwrap();
@@ -3509,35 +2601,21 @@ mod tests {
 
         pool.prune_mined(&[third_hash, first_hash, second_hash]);
 
-        let replacement =
-            valid_pool_transaction(signed_channel_tx(&signer, U256::from(11), 2, 850));
+        let replacement = valid_pool_transaction(signed_tx(&signer, 2, 850));
         let error = pool.insert_validated(replacement, 3).unwrap_err();
         assert!(matches!(error.kind, PoolErrorKind::InvalidTransaction(_)));
     }
 
     #[test]
-    fn inserting_non_channelized_transaction_returns_error() {
-        let mut pool = TwoDNoncePool::new(PriceBumpConfig::default());
-        let signer = signer();
-        let non_channelized =
-            valid_pool_transaction(signed_channel_tx(&signer, U256::ZERO, 0, 1_000));
-
-        let error = pool.insert_validated(non_channelized, 0).unwrap_err();
-        assert!(matches!(error.kind, PoolErrorKind::Other(_)));
-    }
-
-    #[test]
     fn mark_invalid_only_invalidates_matching_lane() {
-        let mut pool = TwoDNoncePool::new(PriceBumpConfig::default());
+        let mut pool = ValidityPool::new(PriceBumpConfig::default());
         let signer = signer();
 
-        let first_lane_head =
-            valid_pool_transaction(signed_channel_tx(&signer, U256::from(21), 0, 1_000));
+        let first_lane_head = valid_pool_transaction(signed_tx(&signer, 0, 1_000));
         let first_lane_head_hash = *first_lane_head.hash();
-        let first_lane_next =
-            valid_pool_transaction(signed_channel_tx(&signer, U256::from(21), 1, 900));
+        let first_lane_next = valid_pool_transaction(signed_tx(&signer, 1, 900));
         let second_lane_head =
-            valid_pool_transaction(signed_channel_tx(&signer, U256::from(22), 0, 950));
+            valid_pool_transaction(signed_tx(&PrivateKeySigner::random(), 0, 950));
         let second_lane_head_hash = *second_lane_head.hash();
 
         pool.insert_validated(first_lane_head, 0).unwrap();
@@ -3559,14 +2637,8 @@ mod tests {
     #[test]
     fn a_queued_member_at_u64_max_counts_as_queued() {
         let signer = signer();
-        let head =
-            Arc::new(valid_pool_transaction(signed_channel_tx(&signer, U256::from(43), 0, 1_000)));
-        let last = Arc::new(valid_pool_transaction(signed_channel_tx(
-            &signer,
-            U256::from(43),
-            u64::MAX,
-            1_000,
-        )));
+        let head = Arc::new(valid_pool_transaction(signed_tx(&signer, 0, 1_000)));
+        let last = Arc::new(valid_pool_transaction(signed_tx(&signer, u64::MAX, 1_000)));
         let lane = NonceLane::new(
             LaneCursor::at(0),
             BTreeMap::from([(0, Arc::clone(&head)), (u64::MAX, Arc::clone(&last))]),
@@ -3582,15 +2654,13 @@ mod tests {
 
     #[test]
     fn a_held_lane_is_skipped_until_released() {
-        let mut pool = TwoDNoncePool::new(PriceBumpConfig::default());
+        let mut pool = ValidityPool::new(PriceBumpConfig::default());
         let signer = signer();
-        let held_lane = (signer.address(), U256::from(41));
+        let held_lane = LaneId::Protocol(signer.address());
         let rich: Vec<_> = (0..3)
-            .map(|sequence| {
-                valid_pool_transaction(signed_channel_tx(&signer, U256::from(41), sequence, 1_000))
-            })
+            .map(|sequence| valid_pool_transaction(signed_tx(&signer, sequence, 1_000)))
             .collect();
-        let poor = valid_pool_transaction(signed_channel_tx(&signer, U256::from(42), 0, 100));
+        let poor = valid_pool_transaction(signed_tx(&PrivateKeySigner::random(), 0, 100));
         let rich_hashes: Vec<_> = rich.iter().map(|tx| *tx.hash()).collect();
         let poor_hash = *poor.hash();
         for transaction in rich {
@@ -3614,14 +2684,13 @@ mod tests {
     }
 
     #[test]
-    fn best_transactions_uses_effective_tip_across_sidecar_lanes() {
-        let mut pool = TwoDNoncePool::new(PriceBumpConfig::default());
+    fn best_transactions_uses_effective_tip_across_validity_lanes() {
+        let mut pool = ValidityPool::new(PriceBumpConfig::default());
         let signer = signer();
 
-        let low_tip_high_cap =
-            valid_pool_transaction(signed_channel_tx_with_tip(&signer, U256::from(31), 0, 1, 100));
+        let low_tip_high_cap = valid_pool_transaction(signed_tx_with_tip(&signer, 0, 1, 100));
         let high_tip_lower_cap =
-            valid_pool_transaction(signed_channel_tx_with_tip(&signer, U256::from(32), 0, 50, 50));
+            valid_pool_transaction(signed_tx_with_tip(&PrivateKeySigner::random(), 0, 50, 50));
         let high_tip_hash = *high_tip_lower_cap.hash();
 
         pool.insert_validated(low_tip_high_cap, 0).unwrap();
@@ -3632,18 +2701,15 @@ mod tests {
     }
 
     #[test]
-    fn equal_priority_prefers_earlier_submission_timestamp_across_sidecar_lanes() {
-        let mut pool = TwoDNoncePool::new(PriceBumpConfig::default());
+    fn equal_priority_prefers_earlier_submission_timestamp_across_validity_lanes() {
+        let mut pool = ValidityPool::new(PriceBumpConfig::default());
         let signer = signer();
         let now = Instant::now();
 
-        let older = valid_pool_transaction_at(
-            signed_channel_tx_with_tip(&signer, U256::from(41), 0, 10, 100),
-            now,
-        );
+        let older = valid_pool_transaction_at(signed_tx_with_tip(&signer, 0, 10, 100), now);
         let older_hash = *older.hash();
         let newer = valid_pool_transaction_at(
-            signed_channel_tx_with_tip(&signer, U256::from(42), 0, 10, 100),
+            signed_tx_with_tip(&PrivateKeySigner::random(), 0, 10, 100),
             now + std::time::Duration::from_secs(1),
         );
 
@@ -3655,63 +2721,56 @@ mod tests {
     }
 
     #[test]
-    fn sender_slot_cap_counts_fresh_lane_heads() {
-        let mut pool = TwoDNoncePool::new(PriceBumpConfig::default())
+    fn sender_slot_cap_allows_gap_filling_heads_and_replacements() {
+        let mut pool = ValidityPool::new(PriceBumpConfig::default())
             .with_limits(SidecarLimits { max_account_slots: 2, ..SidecarLimits::unlimited() });
         let signer = signer();
-        for nonce_key in 1..=2 {
-            let queued = signed_channel_tx(&signer, U256::from(nonce_key), 1, 1_000);
+        for nonce in 1..=2 {
+            let queued = signed_tx(&signer, nonce, 1_000);
             pool.insert_validated(valid_pool_transaction(queued), 0).unwrap();
         }
 
-        let over_cap = signed_channel_tx(&signer, U256::from(3), 1, 1_000);
+        let over_cap = signed_tx(&signer, 3, 1_000);
         let error = pool.insert_validated(valid_pool_transaction(over_cap), 0).unwrap_err();
         assert!(matches!(error.kind, PoolErrorKind::SpammerExceededCapacity(_)));
-        let fresh_lane_head = signed_channel_tx(&signer, U256::from(3), 0, 1_000);
-        let error = pool.insert_validated(valid_pool_transaction(fresh_lane_head), 0).unwrap_err();
-        assert!(matches!(error.kind, PoolErrorKind::SpammerExceededCapacity(_)));
-
-        let gap_filling_head = signed_channel_tx(&signer, U256::from(1), 0, 1_000);
+        let gap_filling_head = signed_tx(&signer, 0, 1_000);
         pool.insert_validated(valid_pool_transaction(gap_filling_head), 0).unwrap();
-        let replacement = signed_channel_tx(&signer, U256::from(1), 1, 2_000);
+        let replacement = signed_tx(&signer, 1, 2_000);
         let outcome = pool.insert_validated(valid_pool_transaction(replacement), 0).unwrap();
         assert!(outcome.replaced.is_some());
     }
 
     #[test]
     fn slots_are_released_when_a_cursor_advance_discards_transactions() {
-        let mut pool = TwoDNoncePool::new(PriceBumpConfig::default())
+        let mut pool = ValidityPool::new(PriceBumpConfig::default())
             .with_limits(SidecarLimits { max_account_slots: 2, ..SidecarLimits::unlimited() });
         let signer = signer();
-        let nonce_key = U256::from(1);
         for sequence in 0..2 {
-            let transaction = signed_channel_tx(&signer, nonce_key, sequence, 1_000);
+            let transaction = signed_tx(&signer, sequence, 1_000);
             pool.insert_validated(valid_pool_transaction(transaction), 0).unwrap();
         }
 
-        let update = pool.advance_lane_nonce((signer.address(), nonce_key), 2);
+        let update = pool.advance_lane_nonce(LaneId::Protocol(signer.address()), 2);
         assert_eq!(update.discarded.len(), 2);
 
         for sequence in 2..4 {
-            let transaction = signed_channel_tx(&signer, nonce_key, sequence, 1_000);
+            let transaction = signed_tx(&signer, sequence, 1_000);
             pool.insert_validated(valid_pool_transaction(transaction), 2).unwrap();
         }
     }
 
     #[test]
     fn eviction_ranks_a_lane_by_its_cheapest_member_and_takes_its_tail() {
-        let mut pool = TwoDNoncePool::new(PriceBumpConfig::default()).with_limits(SidecarLimits {
+        let mut pool = ValidityPool::new(PriceBumpConfig::default()).with_limits(SidecarLimits {
             capacity: SubPoolLimit::new(2, usize::MAX),
             ..SidecarLimits::unlimited()
         });
         let lane_signer = signer();
-        let cheap_head =
-            valid_pool_transaction(signed_channel_tx(&lane_signer, U256::from(1), 0, 50));
+        let cheap_head = valid_pool_transaction(signed_tx(&lane_signer, 0, 50));
         let cheap_head_hash = *cheap_head.hash();
-        let rich_tail =
-            valid_pool_transaction(signed_channel_tx(&lane_signer, U256::from(1), 1, 5_000));
+        let rich_tail = valid_pool_transaction(signed_tx(&lane_signer, 1, 5_000));
         let rich_tail_hash = *rich_tail.hash();
-        let other = valid_pool_transaction(signed_channel_tx(&signer(), U256::from(1), 0, 1_000));
+        let other = valid_pool_transaction(signed_tx(&signer(), 0, 1_000));
         let other_hash = *other.hash();
         pool.insert_validated(cheap_head, 0).unwrap();
         pool.insert_validated(rich_tail, 0).unwrap();
@@ -3728,7 +2787,7 @@ mod tests {
 
     #[test]
     fn a_lanes_eviction_seniority_dates_from_its_bottleneck_bid() {
-        let mut pool = TwoDNoncePool::new(PriceBumpConfig::default()).with_limits(SidecarLimits {
+        let mut pool = ValidityPool::new(PriceBumpConfig::default()).with_limits(SidecarLimits {
             capacity: SubPoolLimit::new(2, usize::MAX),
             ..SidecarLimits::unlimited()
         });
@@ -3739,18 +2798,15 @@ mod tests {
         // next; the lane's low-bid head, which gates the tail, arrives last.
         // The builder picks the standalone before the lane's tail, so the
         // lane, whose bottleneck bid is the newest, must evict its tail first.
-        let rich_tail = valid_pool_transaction_at(
-            signed_channel_tx(&lane_signer, U256::from(1), 1, 5_000),
-            now,
-        );
+        let rich_tail = valid_pool_transaction_at(signed_tx(&lane_signer, 1, 5_000), now);
         let rich_tail_hash = *rich_tail.hash();
         let honest = valid_pool_transaction_at(
-            signed_channel_tx(&signer(), U256::from(1), 0, 100),
+            signed_tx(&signer(), 0, 100),
             now + std::time::Duration::from_secs(1),
         );
         let honest_hash = *honest.hash();
         let cheap_head = valid_pool_transaction_at(
-            signed_channel_tx(&lane_signer, U256::from(1), 0, 100),
+            signed_tx(&lane_signer, 0, 100),
             now + std::time::Duration::from_secs(2),
         );
         let cheap_head_hash = *cheap_head.hash();
@@ -3768,7 +2824,7 @@ mod tests {
 
     #[test]
     fn a_lane_whose_tail_holds_its_own_bottleneck_keeps_the_tails_seniority() {
-        let mut pool = TwoDNoncePool::new(PriceBumpConfig::default()).with_limits(SidecarLimits {
+        let mut pool = ValidityPool::new(PriceBumpConfig::default()).with_limits(SidecarLimits {
             capacity: SubPoolLimit::new(2, usize::MAX),
             ..SidecarLimits::unlimited()
         });
@@ -3779,18 +2835,15 @@ mod tests {
         // before the equally cheap standalone candidate. The lane dates from
         // when its bottleneck bid arrived — with the tail — so it outranks the
         // newer standalone and survives the capacity eviction.
-        let head = valid_pool_transaction_at(
-            signed_channel_tx(&lane_signer, U256::from(1), 0, 5_000),
-            now,
-        );
+        let head = valid_pool_transaction_at(signed_tx(&lane_signer, 0, 5_000), now);
         let head_hash = *head.hash();
         let tail = valid_pool_transaction_at(
-            signed_channel_tx(&lane_signer, U256::from(1), 1, 100),
+            signed_tx(&lane_signer, 1, 100),
             now + std::time::Duration::from_secs(1),
         );
         let tail_hash = *tail.hash();
         let other = valid_pool_transaction_at(
-            signed_channel_tx(&signer(), U256::from(1), 0, 100),
+            signed_tx(&signer(), 0, 100),
             now + std::time::Duration::from_secs(2),
         );
         let other_hash = *other.hash();
@@ -3824,21 +2877,16 @@ mod tests {
         let mut pool = capped_pool(2);
         let now = Instant::now();
         let sender = signer();
-        let key = U256::from(1);
-        let run_bid =
-            run_cap.map(|cap| Bid::of(&signed_channel_tx_with_tip(&sender, key, 0, 100, cap)));
+        let run_bid = run_cap.map(|cap| Bid::of(&signed_tx_with_tip(&sender, 0, 100, cap)));
         let first = u64::from(run_bid.is_some());
         let cursor = LaneCursor { state_nonce: 0, next_nonce: first, run_bid };
-        let tail = valid_pool_transaction_at(
-            signed_channel_tx_with_tip(&sender, key, first + 1, 100, 500),
-            now,
-        );
+        let tail = valid_pool_transaction_at(signed_tx_with_tip(&sender, first + 1, 100, 500), now);
         let other = valid_pool_transaction_at(
-            signed_channel_tx_with_tip(&signer(), key, 0, 100, 500),
+            signed_tx_with_tip(&signer(), 0, 100, 500),
             now + std::time::Duration::from_secs(1),
         );
         let head = valid_pool_transaction_at(
-            signed_channel_tx_with_tip(&sender, key, first, head_tip, head_cap),
+            signed_tx_with_tip(&sender, first, head_tip, head_cap),
             now + std::time::Duration::from_secs(2),
         );
         // A cheaper last nonce is evicted first, so the remaining prefix must
@@ -3846,7 +2894,7 @@ mod tests {
         // A head tying the tail on one component alone still dates the lane:
         // which component ranks it changes with the base fee.
         let last = valid_pool_transaction_at(
-            signed_channel_tx(&sender, key, first + 2, 50),
+            signed_tx(&sender, first + 2, 50),
             now + std::time::Duration::from_secs(3),
         );
         let expected = [*last.hash(), if evict_lane { *tail.hash() } else { *other.hash() }];
@@ -3856,42 +2904,6 @@ mod tests {
         pool.insert_validated_at(last, cursor, |_| Ok(())).unwrap();
 
         assert_eq!(evicted_hashes(&mut pool), expected);
-    }
-
-    #[test]
-    fn backed_head_matching_only_tip_and_fee_cap_dates_the_lane() {
-        let mut pool = capped_pool(2);
-        let sender = signer();
-        let key = U256::from(1);
-        let now = Instant::now();
-        let tail =
-            valid_pool_transaction_at(signed_channel_tx_with_tip(&sender, key, 1, 100, 500), now);
-        let other = valid_pool_transaction_at(
-            signed_channel_tx_with_tip(&signer(), key, 0, 100, 500),
-            now + std::time::Duration::from_secs(1),
-        );
-        let tail_hash = *tail.hash();
-        let other_hash = *other.hash();
-        // Once backed, the head also tips 100 per gas, but that tip is not
-        // limited by the fee cap, unlike the tail's priority fee. The builder
-        // still picks the earlier standalone before the head at that tip, so
-        // the lane dates from its head.
-        let head = valid_pool_transaction_at(
-            signed_coinbase_tip_tx(&sender, key, 0, 5_000_000, 0, 500),
-            now + std::time::Duration::from_secs(2),
-        );
-        let head_hash = *head.hash();
-        pool.insert_validated(tail, 0).unwrap();
-        pool.insert_validated(other, 0).unwrap();
-        pool.insert_validated(head, 0).unwrap();
-        pool.apply_balance_updates([(sender.address(), U256::MAX)]);
-
-        let built: Vec<_> = pool
-            .best_transactions(BaseOrdering::coinbase_tip(), 0, false)
-            .map(|transaction| *transaction.hash())
-            .collect();
-        assert_eq!(built, [other_hash, head_hash, tail_hash]);
-        assert_eq!(evicted_hashes(&mut pool), [tail_hash]);
     }
 
     #[rstest::rstest]
@@ -3906,25 +2918,21 @@ mod tests {
         pool.set_base_fee(base_fee);
         let now = Instant::now();
         let lane_signer = signer();
-        let key = U256::from(1);
 
         // The late head differs from its older tail and from the standalone
         // on a bid component the builder does not rank by at this base fee,
         // and ties them on the one it does. The builder breaks that tie by
         // arrival, so it picks the earlier standalone before the head, and
         // the lane's tail is its last pick.
-        let tail = valid_pool_transaction_at(
-            signed_channel_tx_with_tip(&lane_signer, key, 1, 100, 500),
-            now,
-        );
+        let tail = valid_pool_transaction_at(signed_tx_with_tip(&lane_signer, 1, 100, 500), now);
         let tail_hash = *tail.hash();
         let standalone = valid_pool_transaction_at(
-            signed_channel_tx_with_tip(&signer(), key, 0, 100, 500),
+            signed_tx_with_tip(&signer(), 0, 100, 500),
             now + std::time::Duration::from_secs(1),
         );
         let standalone_hash = *standalone.hash();
         let head = valid_pool_transaction_at(
-            signed_channel_tx_with_tip(&lane_signer, key, 0, head_tip, head_cap),
+            signed_tx_with_tip(&lane_signer, 0, head_tip, head_cap),
             now + std::time::Duration::from_secs(2),
         );
         let head_hash = *head.hash();
@@ -3942,7 +2950,7 @@ mod tests {
 
     #[test]
     fn a_late_equal_bid_tail_never_outranks_an_earlier_standalone() {
-        let mut pool = TwoDNoncePool::new(PriceBumpConfig::default()).with_limits(SidecarLimits {
+        let mut pool = ValidityPool::new(PriceBumpConfig::default()).with_limits(SidecarLimits {
             capacity: SubPoolLimit::new(2, usize::MAX),
             ..SidecarLimits::unlimited()
         });
@@ -3953,16 +2961,15 @@ mod tests {
         // tail of that same bid all arrive in that order. Dating the lane from
         // the head would rank its tail senior to the standalone, which arrived
         // before it; the tail is the newest equal-bid candidate and evicts.
-        let cheap_head =
-            valid_pool_transaction_at(signed_channel_tx(&lane_signer, U256::from(1), 0, 100), now);
+        let cheap_head = valid_pool_transaction_at(signed_tx(&lane_signer, 0, 100), now);
         let cheap_head_hash = *cheap_head.hash();
         let standalone = valid_pool_transaction_at(
-            signed_channel_tx(&signer(), U256::from(1), 0, 100),
+            signed_tx(&signer(), 0, 100),
             now + std::time::Duration::from_secs(1),
         );
         let standalone_hash = *standalone.hash();
         let equal_bid_tail = valid_pool_transaction_at(
-            signed_channel_tx(&lane_signer, U256::from(1), 1, 100),
+            signed_tx(&lane_signer, 1, 100),
             now + std::time::Duration::from_secs(2),
         );
         let equal_bid_tail_hash = *equal_bid_tail.hash();
@@ -3979,26 +2986,21 @@ mod tests {
     }
 
     #[test]
-    fn full_sidecar_of_queued_spam_still_admits_a_cheaper_pending_head() {
-        let mut pool = TwoDNoncePool::new(PriceBumpConfig::default()).with_limits(SidecarLimits {
+    fn full_validity_pool_of_queued_spam_still_admits_a_cheaper_pending_head() {
+        let mut pool = ValidityPool::new(PriceBumpConfig::default()).with_limits(SidecarLimits {
             capacity: SubPoolLimit::new(2, usize::MAX),
             ..SidecarLimits::unlimited()
         });
         let spam: Vec<_> = (0..2)
             .map(|_| {
-                let gapped = valid_pool_transaction(signed_channel_tx(
-                    &signer(),
-                    U256::from(1),
-                    1,
-                    1_000_000,
-                ));
+                let gapped = valid_pool_transaction(signed_tx(&signer(), 1, 1_000_000));
                 let hash = *gapped.hash();
                 pool.insert_validated(gapped, 0).unwrap();
                 hash
             })
             .collect();
         assert_eq!(pool.pending_and_queued_txn_count(), (0, 2));
-        let honest = valid_pool_transaction(signed_channel_tx(&signer(), U256::from(1), 0, 100));
+        let honest = valid_pool_transaction(signed_tx(&signer(), 0, 100));
         let honest_hash = *honest.hash();
         pool.insert_validated(honest, 0).unwrap();
 
@@ -4010,14 +3012,14 @@ mod tests {
         assert!(pool.contains(&honest_hash), "the pending head survives");
     }
 
-    fn capped_pool(capacity: usize) -> TwoDNoncePool<BasePooledTransaction> {
-        TwoDNoncePool::new(PriceBumpConfig::default()).with_limits(SidecarLimits {
+    fn capped_pool(capacity: usize) -> ValidityPool<BasePooledTransaction> {
+        ValidityPool::new(PriceBumpConfig::default()).with_limits(SidecarLimits {
             capacity: SubPoolLimit::new(capacity, usize::MAX),
             ..SidecarLimits::unlimited()
         })
     }
 
-    fn evicted_hashes(pool: &mut TwoDNoncePool<BasePooledTransaction>) -> Vec<TxHash> {
+    fn evicted_hashes(pool: &mut ValidityPool<BasePooledTransaction>) -> Vec<TxHash> {
         pool.evict_over_capacity().iter().map(|transaction| *transaction.hash()).collect()
     }
 
@@ -4025,18 +3027,14 @@ mod tests {
     fn filling_a_gap_ranks_the_lane_tail_as_pending() {
         let mut pool = capped_pool(2);
         let lane_signer = signer();
-        let gapped =
-            valid_pool_transaction(signed_channel_tx(&lane_signer, U256::from(1), 1, 1_000_000));
+        let gapped = valid_pool_transaction(signed_tx(&lane_signer, 1, 1_000_000));
         let gapped_hash = *gapped.hash();
-        let cheap = valid_pool_transaction(signed_channel_tx(&signer(), U256::from(1), 0, 100));
+        let cheap = valid_pool_transaction(signed_tx(&signer(), 0, 100));
         let cheap_hash = *cheap.hash();
         pool.insert_validated(gapped, 0).unwrap();
         pool.insert_validated(cheap, 0).unwrap();
-        pool.insert_validated(
-            valid_pool_transaction(signed_channel_tx(&lane_signer, U256::from(1), 0, 2_000)),
-            0,
-        )
-        .unwrap();
+        pool.insert_validated(valid_pool_transaction(signed_tx(&lane_signer, 0, 2_000)), 0)
+            .unwrap();
 
         assert_eq!(evicted_hashes(&mut pool), vec![cheap_hash]);
         assert!(pool.contains(&gapped_hash));
@@ -4046,19 +3044,14 @@ mod tests {
     fn moving_a_cursor_behind_a_gap_ranks_the_lane_tail_as_queued() {
         let mut pool = capped_pool(2);
         let lane_signer = signer();
-        let rich =
-            valid_pool_transaction(signed_channel_tx(&lane_signer, U256::from(1), 5, 1_000_000));
+        let rich = valid_pool_transaction(signed_tx(&lane_signer, 5, 1_000_000));
         let rich_hash = *rich.hash();
         pool.insert_validated(rich, 5).unwrap();
-        pool.set_lane_nonce((lane_signer.address(), U256::from(1)), 4);
-        let cheap = valid_pool_transaction(signed_channel_tx(&signer(), U256::from(1), 0, 100));
+        pool.set_lane_nonce(LaneId::Protocol(lane_signer.address()), 4);
+        let cheap = valid_pool_transaction(signed_tx(&signer(), 0, 100));
         let cheap_hash = *cheap.hash();
         pool.insert_validated(cheap, 0).unwrap();
-        pool.insert_validated(
-            valid_pool_transaction(signed_channel_tx(&signer(), U256::from(1), 0, 200)),
-            0,
-        )
-        .unwrap();
+        pool.insert_validated(valid_pool_transaction(signed_tx(&signer(), 0, 200)), 0).unwrap();
 
         assert_eq!(evicted_hashes(&mut pool), vec![rich_hash]);
         assert!(pool.contains(&cheap_hash));
@@ -4068,9 +3061,9 @@ mod tests {
     fn evicting_a_lane_tail_exposes_the_next_one() {
         let mut pool = capped_pool(0);
         let lane_signer = signer();
-        let head = valid_pool_transaction(signed_channel_tx(&lane_signer, U256::from(1), 0, 100));
+        let head = valid_pool_transaction(signed_tx(&lane_signer, 0, 100));
         let head_hash = *head.hash();
-        let tail = valid_pool_transaction(signed_channel_tx(&lane_signer, U256::from(1), 1, 100));
+        let tail = valid_pool_transaction(signed_tx(&lane_signer, 1, 100));
         let tail_hash = *tail.hash();
         pool.insert_validated(head, 0).unwrap();
         pool.insert_validated(tail, 0).unwrap();
@@ -4087,8 +3080,7 @@ mod tests {
         for _ in 0..2 {
             let attacker = signer();
             for (nonce, fee) in [(0, FEE_FLOOR), (1, 1_000_000)] {
-                let transaction =
-                    valid_pool_transaction(signed_channel_tx(&attacker, U256::from(1), nonce, fee));
+                let transaction = valid_pool_transaction(signed_tx(&attacker, nonce, fee));
                 spam.push(*transaction.hash());
                 pool.insert_validated(transaction, 0).unwrap();
             }
@@ -4096,8 +3088,7 @@ mod tests {
 
         let mut honest = Vec::new();
         for _ in 0..4 {
-            let transaction =
-                valid_pool_transaction(signed_channel_tx(&signer(), U256::from(1), 0, 1_000));
+            let transaction = valid_pool_transaction(signed_tx(&signer(), 0, 1_000));
             honest.push(*transaction.hash());
             pool.insert_validated(transaction, 0).unwrap();
             for evicted in evicted_hashes(&mut pool) {
@@ -4110,54 +3101,14 @@ mod tests {
     }
 
     #[test]
-    fn large_descendants_behind_an_unexecutable_head_are_evicted_first() {
-        let attacker = signer();
-        let spam: Vec<_> = (0..4)
-            .map(|nonce| {
-                let (fee, metadata) =
-                    if nonce == 0 { (7, Bytes::new()) } else { (1_000_000, vec![0; 4_096].into()) };
-                valid_pool_transaction(sign_tx(
-                    &attacker,
-                    TxBase {
-                        chain_id: test_chain_id(),
-                        nonce_key: U256::from(1),
-                        nonce_sequence: nonce,
-                        max_priority_fee_per_gas: fee,
-                        max_fee_per_gas: fee,
-                        gas_limit: 50_000,
-                        metadata,
-                        ..Default::default()
-                    },
-                ))
-            })
-            .collect();
-        let spam_size: usize = spam.iter().map(|transaction| transaction.transaction.size()).sum();
-        let tail_hash = *spam[3].hash();
-        let mut pool = TwoDNoncePool::new(PriceBumpConfig::default()).with_limits(SidecarLimits {
-            capacity: SubPoolLimit::new(usize::MAX, spam_size),
-            ..SidecarLimits::unlimited()
-        });
-        for transaction in spam {
-            pool.insert_validated(transaction, 0).unwrap();
-        }
-        let honest = valid_pool_transaction(signed_channel_tx(&signer(), U256::from(1), 0, 1_000));
-        let honest_hash = *honest.hash();
-        pool.insert_validated(honest, 0).unwrap();
-
-        assert_eq!(evicted_hashes(&mut pool), vec![tail_hash]);
-        assert!(pool.contains(&honest_hash));
-    }
-
-    #[test]
     fn lanes_below_the_base_fee_rank_with_gapped_lanes() {
         let mut pool = capped_pool(2);
         pool.set_base_fee(1_000);
-        let underpriced =
-            valid_pool_transaction(signed_channel_tx(&signer(), U256::from(1), 0, 500));
+        let underpriced = valid_pool_transaction(signed_tx(&signer(), 0, 500));
         let underpriced_hash = *underpriced.hash();
-        let gapped = valid_pool_transaction(signed_channel_tx(&signer(), U256::from(1), 1, 2_000));
+        let gapped = valid_pool_transaction(signed_tx(&signer(), 1, 2_000));
         let gapped_hash = *gapped.hash();
-        let honest = valid_pool_transaction(signed_channel_tx(&signer(), U256::from(1), 0, 1_000));
+        let honest = valid_pool_transaction(signed_tx(&signer(), 0, 1_000));
         let honest_hash = *honest.hash();
         for transaction in [underpriced, gapped, honest] {
             pool.insert_validated(transaction, 0).unwrap();
@@ -4168,105 +3119,12 @@ mod tests {
     }
 
     #[test]
-    fn base_fee_changes_re_rank_lanes_and_nonce_free_transactions() {
-        let mut pool = capped_pool(0);
-        let lane = valid_pool_transaction(signed_channel_tx(&signer(), U256::from(1), 0, 500));
-        let lane_hash = *lane.hash();
-        let gapped = valid_pool_transaction(signed_channel_tx(&signer(), U256::from(1), 1, 2_000));
-        let gapped_hash = *gapped.hash();
-        let nonce_free = valid_pool_transaction(signed_nonce_free_tx(&signer(), 1, 0, 600));
-        let nonce_free_hash = *nonce_free.hash();
-        for transaction in [lane, gapped, nonce_free] {
-            pool.insert_validated(transaction, 0).unwrap();
-        }
-
-        // Both cheap candidates drop below the base fee, then only the lane stays there.
-        pool.set_base_fee(1_000);
-        pool.set_base_fee(550);
-
-        assert_eq!(evicted_hashes(&mut pool), vec![lane_hash, gapped_hash, nonce_free_hash]);
-        assert!(pool.eviction_order.is_empty());
-    }
-
-    #[test]
-    fn nonce_free_eviction_follows_replacement_and_removal() {
-        let mut pool = capped_pool(0);
-        let signer = signer();
-        let replaced = valid_pool_transaction(signed_nonce_free_tx(&signer, 1, 100, 100));
-        let replacement = valid_pool_transaction(signed_nonce_free_tx(&signer, 1, 5_000, 5_000));
-        let replacement_hash = *replacement.hash();
-        let removed = valid_pool_transaction(signed_nonce_free_tx(&signer, 2, 200, 200));
-        let removed_hash = *removed.hash();
-        let cheapest = valid_pool_transaction(signed_nonce_free_tx(&signer, 3, 300, 300));
-        let cheapest_hash = *cheapest.hash();
-        let richest = valid_pool_transaction(signed_nonce_free_tx(&signer, 4, 9_000, 9_000));
-        let richest_hash = *richest.hash();
-        for transaction in [replaced, replacement, removed, cheapest, richest] {
-            pool.insert_validated(transaction, 0).unwrap();
-        }
-        assert_eq!(pool.remove_transactions(&[removed_hash]).len(), 1);
-
-        assert_eq!(evicted_hashes(&mut pool), vec![cheapest_hash, replacement_hash, richest_hash]);
-    }
-
-    #[test]
-    fn nonce_free_replacement_after_a_base_fee_change_leaves_no_stale_candidate() {
-        let mut pool = capped_pool(0);
-        let signer = signer();
-        let replaced = valid_pool_transaction(signed_nonce_free_tx(&signer, 1, 0, 600));
-        let underpriced = valid_pool_transaction(signed_nonce_free_tx(&signer, 2, 0, 800));
-        let underpriced_hash = *underpriced.hash();
-        pool.insert_validated(replaced, 0).unwrap();
-        pool.insert_validated(underpriced, 0).unwrap();
-
-        // The replaced transaction drops below the base fee before it is replaced.
-        pool.set_base_fee(1_000);
-        let replacement = valid_pool_transaction(signed_nonce_free_tx(&signer, 1, 5_000, 5_000));
-        let replacement_hash = *replacement.hash();
-        pool.insert_validated(replacement, 0).unwrap();
-
-        assert_eq!(evicted_hashes(&mut pool), vec![underpriced_hash, replacement_hash]);
-        assert!(pool.eviction_order.is_empty() && pool.nonce_free_candidates.is_empty());
-    }
-
-    /// A transaction that pays `coinbase_tip` to the fee vault.
-    fn signed_coinbase_tip_tx(
-        signer: &PrivateKeySigner,
-        nonce_key: U256,
-        nonce_sequence: u64,
-        coinbase_tip: u64,
-        max_priority_fee_per_gas: u128,
-        max_fee_per_gas: u128,
-    ) -> BasePooledTransaction {
-        sign_tx(
-            signer,
-            TxBase {
-                chain_id: test_chain_id(),
-                nonce_key,
-                nonce_sequence,
-                valid_before: 1,
-                max_priority_fee_per_gas,
-                max_fee_per_gas,
-                gas_limit: 50_000,
-                calls: vec![vec![Call {
-                    to: Predeploys::SEQUENCER_FEE_VAULT,
-                    value: U256::from(coinbase_tip),
-                    data: Bytes::new(),
-                }]],
-                ..Default::default()
-            },
-        )
-    }
-
-    #[test]
     fn executable_candidates_are_evicted_by_tip_not_fee_cap() {
         let mut pool = capped_pool(1);
         pool.set_base_fee(10);
-        let inflated_cap =
-            valid_pool_transaction(signed_channel_tx_with_tip(&signer(), U256::from(1), 0, 0, 100));
+        let inflated_cap = valid_pool_transaction(signed_tx_with_tip(&signer(), 0, 0, 100));
         let inflated_cap_hash = *inflated_cap.hash();
-        let tipping =
-            valid_pool_transaction(signed_channel_tx_with_tip(&signer(), U256::from(1), 0, 1, 50));
+        let tipping = valid_pool_transaction(signed_tx_with_tip(&signer(), 0, 1, 50));
         let tipping_hash = *tipping.hash();
         pool.insert_validated(inflated_cap, 0).unwrap();
         pool.insert_validated(tipping, 0).unwrap();
@@ -4279,9 +3137,9 @@ mod tests {
     fn a_priority_fee_ranks_by_what_the_fee_cap_leaves_over_the_base_fee() {
         let mut pool = capped_pool(1);
         pool.set_base_fee(10);
-        let thin_cap = valid_pool_transaction(signed_nonce_free_tx(&signer(), 1, 1_000, 11));
+        let thin_cap = valid_pool_transaction(signed_tx_with_tip(&signer(), 0, 1_000, 11));
         let thin_cap_hash = *thin_cap.hash();
-        let tipping = valid_pool_transaction(signed_nonce_free_tx(&signer(), 1, 5, 100));
+        let tipping = valid_pool_transaction(signed_tx_with_tip(&signer(), 0, 5, 100));
         let tipping_hash = *tipping.hash();
         pool.insert_validated(thin_cap, 0).unwrap();
         pool.insert_validated(tipping, 0).unwrap();
@@ -4293,9 +3151,9 @@ mod tests {
     #[test]
     fn a_base_fee_change_can_flip_the_eviction_order() {
         let mut pool = capped_pool(0);
-        let high_cap = valid_pool_transaction(signed_nonce_free_tx(&signer(), 1, 2, 100));
+        let high_cap = valid_pool_transaction(signed_tx_with_tip(&signer(), 0, 2, 100));
         let high_cap_hash = *high_cap.hash();
-        let low_cap = valid_pool_transaction(signed_nonce_free_tx(&signer(), 1, 5, 12));
+        let low_cap = valid_pool_transaction(signed_tx_with_tip(&signer(), 0, 5, 12));
         let low_cap_hash = *low_cap.hash();
         pool.insert_validated(high_cap, 0).unwrap();
         pool.insert_validated(low_cap, 0).unwrap();
@@ -4308,382 +3166,14 @@ mod tests {
     }
 
     #[test]
-    fn a_coinbase_tip_ranks_a_candidate_only_while_its_balance_backs_it() {
-        let mut pool = capped_pool(1);
-        let tipper = signer();
-        // 100 per gas once backed, nothing before.
-        let coinbase = valid_pool_transaction(signed_coinbase_tip_tx(
-            &tipper,
-            TxBaseConstants::NONCE_KEY_MAX,
-            0,
-            5_000_000,
-            0,
-            1_000,
-        ));
-        let coinbase_hash = *coinbase.hash();
-        let cost = *coinbase.transaction.cost();
-        let priority = valid_pool_transaction(signed_nonce_free_tx(&signer(), 1, 10, 1_000));
-        let priority_hash = *priority.hash();
-        pool.insert_validated(coinbase, 0).unwrap();
-        pool.insert_validated(priority, 0).unwrap();
-        assert_eq!(pool.eviction_candidate(), Some(coinbase_hash));
-
-        pool.apply_balance_updates([(tipper.address(), cost)]);
-
-        assert_eq!(evicted_hashes(&mut pool), vec![priority_hash]);
-        assert!(pool.contains(&coinbase_hash));
-    }
-
-    #[test]
-    fn replacing_a_senders_only_transaction_keeps_its_known_balance() {
-        let mut pool = capped_pool(1);
-        let tipper = signer();
-        // Same replay id: 100 per gas from the coinbase tip once backed, plus
-        // a priority fee of 0, then 10.
-        let original = valid_pool_transaction(signed_coinbase_tip_tx(
-            &tipper,
-            TxBaseConstants::NONCE_KEY_MAX,
-            0,
-            5_000_000,
-            0,
-            1_000,
-        ));
-        let replacement = valid_pool_transaction(signed_coinbase_tip_tx(
-            &tipper,
-            TxBaseConstants::NONCE_KEY_MAX,
-            0,
-            5_000_000,
-            10,
-            1_250,
-        ));
-        let replacement_hash = *replacement.hash();
-        let balance = *replacement.transaction.cost();
-        let priority = valid_pool_transaction(signed_nonce_free_tx(&signer(), 1, 50, 1_000));
-        let priority_hash = *priority.hash();
-        pool.insert_validated(original, 0).unwrap();
-        pool.apply_balance_updates([(tipper.address(), balance)]);
-
-        // A balance update lands while the replacement is being validated.
-        let balance_epoch = pool.balance_epoch();
-        pool.apply_balance_updates([(tipper.address(), balance)]);
-        assert!(pool.insert_validated(replacement, 0).unwrap().replaced.is_some());
-        pool.record_validated_balance(tipper.address(), balance, balance_epoch);
-        pool.insert_validated(priority, 0).unwrap();
-
-        assert_eq!(evicted_hashes(&mut pool), vec![priority_hash]);
-        assert!(pool.contains(&replacement_hash));
-    }
-
-    #[test]
-    fn rolling_back_a_replacement_keeps_the_senders_known_balance() {
-        for nonce_key in [TxBaseConstants::NONCE_KEY_MAX, U256::from(1)] {
-            let mut pool = capped_pool(1);
-            let tipper = signer();
-            // Same slot: 100 per gas from the coinbase tip once backed, plus a
-            // priority fee of 0, then 10.
-            let original = valid_pool_transaction(signed_coinbase_tip_tx(
-                &tipper, nonce_key, 0, 5_000_000, 0, 1_000,
-            ));
-            let original_hash = *original.hash();
-            let replacement = valid_pool_transaction(signed_coinbase_tip_tx(
-                &tipper, nonce_key, 0, 5_000_000, 10, 1_250,
-            ));
-            let replacement_hash = *replacement.hash();
-            let balance = *replacement.transaction.cost();
-            let priority = valid_pool_transaction(signed_nonce_free_tx(&signer(), 1, 50, 1_000));
-            let priority_hash = *priority.hash();
-            pool.insert_validated(original, 0).unwrap();
-            pool.apply_balance_updates([(tipper.address(), balance)]);
-
-            // A balance update lands while the replacement is being validated,
-            // and a post-insert check then rejects the replacement.
-            let balance_epoch = pool.balance_epoch();
-            pool.apply_balance_updates([(tipper.address(), balance)]);
-            let outcome = pool.insert_validated(replacement, 0).unwrap();
-            pool.record_validated_balance(tipper.address(), balance, balance_epoch);
-            let removed = pool.roll_back_insert(&outcome, LaneCursor::at(0));
-            pool.insert_validated(priority, 0).unwrap();
-
-            assert_eq!(removed.map(|removed| *removed.hash()), Some(replacement_hash));
-            assert_eq!(evicted_hashes(&mut pool), vec![priority_hash]);
-            assert!(pool.contains(&original_hash));
-            assert!(!pool.contains(&replacement_hash));
-        }
-    }
-
-    #[test]
-    fn a_lane_is_re_ranked_when_its_coinbase_tip_backing_changes() {
-        let mut pool = capped_pool(2);
-        let tipper = signer();
-        let channel = U256::from(1);
-        // 100 per gas once backed, nothing before; the member behind it tips 50.
-        let head = valid_pool_transaction(signed_coinbase_tip_tx(
-            &tipper, channel, 0, 5_000_000, 0, 1_000,
-        ));
-        let tail =
-            valid_pool_transaction(signed_channel_tx_with_tip(&tipper, channel, 1, 50, 1_000));
-        let lane_hashes = [*head.hash(), *tail.hash()];
-        let cost = *head.transaction.cost() + *tail.transaction.cost();
-        let priority = valid_pool_transaction(signed_nonce_free_tx(&signer(), 1, 10, 1_000));
-        let priority_hash = *priority.hash();
-        pool.insert_validated(head, 0).unwrap();
-        pool.insert_validated(tail, 0).unwrap();
-        pool.insert_validated(priority, 0).unwrap();
-        assert_eq!(pool.eviction_candidate(), Some(lane_hashes[1]));
-
-        // The lane now bids 50, its tail's tip, the lowest of its members.
-        pool.apply_balance_updates([(tipper.address(), cost)]);
-
-        assert_eq!(evicted_hashes(&mut pool), vec![priority_hash]);
-        assert!(lane_hashes.iter().all(|hash| pool.contains(hash)));
-    }
-
-    #[test]
-    fn eviction_order_is_the_reverse_of_the_build_order() {
-        let tipper = signer();
-        let now = Instant::now();
-        let transactions: Vec<_> = [
-            (0, 0, 100),
-            (0, 1, 50),
-            (0, 1_000, 12),
-            (0, 5, 13),
-            (0, 3, 1_000),
-            (0, 7, 20),
-            (2_500_000, 0, 30),
-        ]
-        .into_iter()
-        .enumerate()
-        .map(|(index, (coinbase_tip, priority_fee, fee_cap))| {
-            let transaction = if coinbase_tip == 0 {
-                signed_nonce_free_tx(&signer(), 1, priority_fee, fee_cap)
-            } else {
-                signed_coinbase_tip_tx(
-                    &tipper,
-                    TxBaseConstants::NONCE_KEY_MAX,
-                    0,
-                    coinbase_tip,
-                    priority_fee,
-                    fee_cap,
-                )
-            };
-            (transaction, now + std::time::Duration::from_secs(index as u64))
-        })
-        .collect();
-
-        for base_fee in [0, 10, 11, 15, 25] {
-            let executable: HashSet<TxHash> = transactions
-                .iter()
-                .filter(|(transaction, _)| transaction.max_fee_per_gas() >= u128::from(base_fee))
-                .map(|(transaction, _)| *transaction.hash())
-                .collect();
-            let mut pool = capped_pool(usize::MAX);
-            pool.set_base_fee(base_fee);
-            for (transaction, received) in &transactions {
-                pool.insert_validated(valid_pool_transaction_at(transaction.clone(), *received), 0)
-                    .unwrap();
-            }
-            pool.apply_balance_updates([(tipper.address(), U256::MAX)]);
-            let mut built: Vec<_> = pool
-                .best_transactions(BaseOrdering::coinbase_tip(), base_fee, false)
-                .map(|transaction| *transaction.hash())
-                .filter(|hash| executable.contains(hash))
-                .collect();
-            built.reverse();
-
-            pool.limits.capacity = SubPoolLimit::new(0, usize::MAX);
-            let mut evicted = evicted_hashes(&mut pool);
-            evicted.retain(|hash| executable.contains(hash));
-
-            assert_eq!(evicted, built, "base fee {base_fee}");
-        }
-    }
-
-    fn sponsored_by(
-        transaction: BasePooledTransaction,
-        payer: Address,
-    ) -> ValidPoolTransaction<BasePooledTransaction> {
-        transaction.set_limit_class(LimitClass {
-            sender: transaction.sender(),
-            payer,
-            classification_generation: 0,
-            payer_allowlisted: false,
-            payer_balance: U256::MAX,
-            max_cost: U256::ZERO,
-        });
-        valid_pool_transaction(transaction)
-    }
-
-    #[test]
-    fn sender_ids_are_released_when_transactions_are_removed_or_mined() {
-        const NOW_MS: u64 = 1_700_000_000_000;
-        let mut pool = TwoDNoncePool::new(PriceBumpConfig::default());
-        let [removed, mined, expired] = std::array::from_fn(|_| signer());
-        let payer = Address::repeat_byte(0xA5);
-        pool.insert_validated(
-            sponsored_by(signed_channel_tx(&removed, U256::from(1), 0, 1_000), payer),
-            0,
-        )
-        .unwrap();
-        let mined_tx = valid_pool_transaction(signed_channel_tx(&mined, U256::from(2), 0, 1_000));
-        let mined_hash = *mined_tx.hash();
-        pool.insert_validated(mined_tx, 0).unwrap();
-        pool.insert_validated(
-            valid_pool_transaction(signed_nonce_free_tx(&expired, NOW_MS, 0, 1_000)),
-            0,
-        )
-        .unwrap();
-        assert_eq!(pool.usage.sender_ids.len(), 4, "three senders and one payer");
-
-        pool.remove_transactions_by_sender(removed.address());
-        assert_eq!(pool.usage.sender_ids.len(), 2, "the sender and its payer are released");
-        pool.prune_mined(&[mined_hash]);
-        pool.remove_expired_nonce_free(NOW_MS);
-
-        assert!(pool.all_transactions().is_empty());
-        assert_eq!(pool.usage.sender_ids.len(), 0);
-    }
-
-    #[test]
-    fn sender_ids_are_released_when_transactions_are_replaced_or_evicted() {
-        let mut pool = TwoDNoncePool::new(PriceBumpConfig::default()).with_limits(SidecarLimits {
-            capacity: SubPoolLimit::new(1, usize::MAX),
-            ..SidecarLimits::unlimited()
-        });
-        let [sender, evicted] = std::array::from_fn(|_| signer());
-        let [first_payer, second_payer] = [Address::repeat_byte(0xA1), Address::repeat_byte(0xA2)];
-        pool.insert_validated(
-            sponsored_by(signed_channel_tx(&sender, U256::from(1), 0, 1_000), first_payer),
-            0,
-        )
-        .unwrap();
-        pool.insert_validated(
-            sponsored_by(signed_channel_tx(&sender, U256::from(1), 0, 2_000), second_payer),
-            0,
-        )
-        .unwrap();
-        assert_eq!(pool.usage.sender_ids.len(), 2, "the replaced transaction's payer is released");
-
-        let underpriced = signed_channel_tx(&evicted, U256::from(1), 0, 1);
-        pool.insert_validated(valid_pool_transaction(underpriced), 0).unwrap();
-        pool.evict_over_capacity();
-        assert_eq!(pool.usage.sender_ids.len(), 2, "the evicted sender is released");
-
-        pool.set_lane_nonce((sender.address(), U256::from(1)), 1);
-        assert!(pool.all_transactions().is_empty());
-        assert_eq!(
-            pool.usage.sender_ids.len(),
-            0,
-            "a transaction below the lane cursor is released"
-        );
-    }
-
-    #[test]
-    fn removal_releases_sender_ids_and_tip_backing_together() {
-        let mut pool = TwoDNoncePool::new(PriceBumpConfig::default());
-        let sender = signer();
-        let payer = Address::repeat_byte(0xA5);
-        let self_paid = valid_pool_transaction(signed_channel_tx(&sender, U256::from(1), 0, 1_000));
-        let self_paid_hash = *self_paid.hash();
-        let self_paid_cost = *self_paid.transaction.cost();
-        pool.insert_validated(self_paid, 0).unwrap();
-        let sponsored = sponsored_by(signed_channel_tx(&sender, U256::from(2), 0, 1_000), payer);
-        let sponsored_hash = *sponsored.hash();
-        pool.insert_validated(sponsored, 0).unwrap();
-        pool.apply_balance_updates([(sender.address(), self_paid_cost - U256::from(1))]);
-        assert!(!pool.usage.tip_backed(&sender.address()));
-
-        pool.remove_transactions(&[self_paid_hash]);
-        assert!(pool.usage.tip_backed(&sender.address()), "the removed cost is released");
-        assert_eq!(pool.usage.sender_ids.len(), 2, "the sponsored transaction keeps both ids");
-
-        pool.remove_transactions(&[sponsored_hash]);
-        assert_eq!(pool.usage.sender_ids.len(), 0);
-        let returning = valid_pool_transaction(signed_channel_tx(&sender, U256::from(1), 0, 1_000));
-        pool.insert_validated(returning, 0).unwrap();
-        assert!(
-            !pool.usage.tip_backed(&sender.address()),
-            "a returning sender does not inherit its released balance"
-        );
-    }
-
-    #[test]
-    fn rejected_insert_allocates_no_sender_id() {
-        let mut pool = TwoDNoncePool::new(PriceBumpConfig::default());
-        let [existing, rejected] = std::array::from_fn(|_| signer());
-        pool.insert_validated(
-            valid_pool_transaction(signed_channel_tx(&existing, U256::from(1), 0, 1_000)),
-            0,
-        )
-        .unwrap();
-
-        let below_cursor = signed_channel_tx(&rejected, U256::from(1), 0, 1_000);
-        assert!(pool.insert_validated(valid_pool_transaction(below_cursor), 1).is_err());
-        let underpriced = signed_channel_tx(&existing, U256::from(1), 0, 1_001);
-        assert!(pool.insert_validated(valid_pool_transaction(underpriced), 0).is_err());
-
-        assert_eq!(pool.usage.sender_ids.len(), 1);
-    }
-
-    fn signed_1559(signer: &PrivateKeySigner, nonce: u64, max_fee: u128) -> BasePooledTransaction {
-        let tx = TxEip1559 {
-            chain_id: test_chain_id(),
-            nonce,
-            gas_limit: 50_000,
-            max_fee_per_gas: max_fee,
-            max_priority_fee_per_gas: 0,
-            to: TxKind::Call(Address::repeat_byte(0xEE)),
-            value: U256::ZERO,
-            access_list: Default::default(),
-            input: Bytes::new(),
-        };
-        let signature = signer.sign_hash_sync(&tx.signature_hash()).unwrap();
-        let envelope = BaseTxEnvelope::Eip1559(tx.into_signed(signature));
-        let recovered = envelope.clone().try_into_recovered().unwrap();
-        BasePooledTransaction::new(recovered, envelope.encode_2718_len())
-    }
-
-    fn protocol_lane_pool() -> TwoDNoncePool<BasePooledTransaction> {
-        TwoDNoncePool::new(PriceBumpConfig::default()).with_protocol_nonce_lanes()
-    }
-
-    #[test]
-    fn protocol_nonce_transactions_need_protocol_lanes() {
-        let signer = signer();
-        let mut channel_only = TwoDNoncePool::new(PriceBumpConfig::default());
-        let rejected = valid_pool_transaction(signed_1559(&signer, 0, 1_000));
-        let rejected_hash = *rejected.hash();
-        let error = channel_only.insert_validated(rejected, 0).unwrap_err();
-        assert_eq!(error.hash, rejected_hash);
-        assert_eq!(channel_only.len(), 0);
-
-        // EIP-1559 and key-0 Base transactions share the sender's lane 0.
-        let mut pool = protocol_lane_pool();
-        let eip1559 = valid_pool_transaction(signed_1559(&signer, 0, 1_000));
-        let key0 = valid_pool_transaction(signed_channel_tx(&signer, U256::ZERO, 1, 1_000));
-        let (eip1559_hash, key0_hash) = (*eip1559.hash(), *key0.hash());
-        pool.insert_validated(eip1559, 0).unwrap();
-        pool.insert_validated(key0, 0).unwrap();
-        let lane = (signer.address(), U256::ZERO);
-        assert_eq!(pool.lane_cursor(&lane), Some(LaneCursor::at(0)));
-        assert_eq!(hashes(&pool.pending_transactions()), vec![eip1559_hash, key0_hash]);
-        assert_eq!(pool.lane_pending_end(&lane), Some(2));
-        assert_eq!(
-            pool.highest_consecutive_from(&lane, 0).map(|transaction| *transaction.hash()),
-            Some(key0_hash)
-        );
-        assert_eq!(pool.len(), 2);
-        assert!(pool.size() > 0);
-    }
-
-    #[test]
     fn a_cursor_ahead_of_state_makes_the_run_behind_it_executable() {
         let signer = signer();
-        let lane = (signer.address(), U256::ZERO);
-        let mut pool = protocol_lane_pool();
-        let run_bid = Some(Bid::of(&signed_1559(&signer, 1, 1_000)));
+        let lane = LaneId::Protocol(signer.address());
+        let mut pool = ValidityPool::new(PriceBumpConfig::default());
+        let run_bid = Some(Bid::of(&signed_tx_with_tip(&signer, 1, 0, 1_000)));
         let cursor = LaneCursor { state_nonce: 0, next_nonce: 2, run_bid };
 
-        let behind = valid_pool_transaction(signed_1559(&signer, 1, 1_000));
+        let behind = valid_pool_transaction(signed_tx_with_tip(&signer, 1, 0, 1_000));
         let error = pool.insert_validated_at(behind, cursor, |_| Ok(())).unwrap_err();
         assert!(
             matches!(
@@ -4696,7 +3186,7 @@ mod tests {
         );
         assert!(pool.lane_cursor(&lane).is_none(), "a rejected insert creates no lane");
 
-        let head = valid_pool_transaction(signed_1559(&signer, 2, 1_000));
+        let head = valid_pool_transaction(signed_tx_with_tip(&signer, 2, 0, 1_000));
         let head_hash = *head.hash();
         let outcome = pool.insert_validated_at(head, cursor, |_| Ok(())).unwrap();
         assert!(matches!(outcome.outcome.state, AddedTransactionState::Pending));
@@ -4714,12 +3204,12 @@ mod tests {
     #[test]
     fn set_lane_cursor_moves_the_executable_cursor_in_both_directions() {
         let signer = signer();
-        let lane = (signer.address(), U256::ZERO);
-        let mut pool = protocol_lane_pool();
-        let run_bid = Some(Bid::of(&signed_1559(&signer, 1, 1_000)));
+        let lane = LaneId::Protocol(signer.address());
+        let mut pool = ValidityPool::new(PriceBumpConfig::default());
+        let run_bid = Some(Bid::of(&signed_tx_with_tip(&signer, 1, 0, 1_000)));
         let ahead = LaneCursor { state_nonce: 0, next_nonce: 2, run_bid };
-        let [second, third] =
-            [2, 3].map(|nonce| valid_pool_transaction(signed_1559(&signer, nonce, 1_000)));
+        let [second, third] = [2, 3]
+            .map(|nonce| valid_pool_transaction(signed_tx_with_tip(&signer, nonce, 0, 1_000)));
         let (second_hash, third_hash) = (*second.hash(), *third.hash());
         pool.insert_validated_at(second, ahead, |_| Ok(())).unwrap();
         pool.insert_validated_at(third, ahead, |_| Ok(())).unwrap();
@@ -4762,22 +3252,6 @@ mod tests {
         assert_eq!(hashes(&update.discarded), vec![third_hash]);
         assert!(pool.lane_cursor(&lane).is_none());
         assert_eq!(pool.len(), 0);
-    }
-
-    #[test]
-    fn nonce_free_transactions_are_found_by_replay_id() {
-        let signer = signer();
-        let mut pool = protocol_lane_pool();
-        let transaction = valid_pool_transaction(signed_nonce_free_tx(&signer, 10_000, 0, 1_000));
-        let replay_id = transaction.transaction.base_tx_replay_id().unwrap();
-        let hash = *transaction.hash();
-        pool.insert_validated(transaction, 0).unwrap();
-
-        assert_eq!(pool.nonce_free_transaction(&replay_id).map(|tx| *tx.hash()), Some(hash));
-        assert!(pool.lanes_ahead_of_state().is_empty(), "nonce-free transactions have no lane");
-        pool.remove_transactions(&[hash]);
-        assert!(pool.nonce_free_transaction(&replay_id).is_none());
-        assert_eq!((pool.len(), pool.size()), (0, 0));
     }
 
     #[test]

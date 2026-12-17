@@ -26,8 +26,7 @@ use base_execution_chainspec::BaseChainSpec;
 use base_execution_evm::BaseEvmConfig;
 use base_execution_txpool::{
     BaseL1BlockInfo, BaseOrdering, BasePooledTransaction, BaseTransactionPool,
-    BaseTransactionValidator, BuilderApiImpl, BuilderApiServer, GuardLimits, NoExtensions,
-    ValidatedTransaction,
+    BaseTransactionValidator, BuilderApiImpl, BuilderApiServer, NoExtensions, ValidatedTransaction,
 };
 use base_test_utils::build_test_genesis_everest;
 use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
@@ -73,7 +72,7 @@ fn build_pool() -> (BenchPool, Provider) {
         });
     let ordering = BaseOrdering::default();
     let pool = Pool::new(validator, ordering.clone(), blob_store, PoolConfig::default());
-    (BaseTransactionPool::new(pool, ordering).with_guard_limits(GuardLimits::default()), client)
+    (BaseTransactionPool::new(pool, ordering), client)
 }
 
 /// A funded sender's first transaction, as the pool and the wire carry it.

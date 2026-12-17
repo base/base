@@ -11,7 +11,6 @@ mod base;
 pub use base::Base;
 
 mod builder;
-pub use builder::TxBaseBuildError;
 
 mod engine;
 pub use engine::{BaseEngineApi, SharedEngineApi};

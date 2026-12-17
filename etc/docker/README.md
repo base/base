@@ -21,12 +21,9 @@ RC and final releases apply the same version tag to every image. Published image
 
 `Dockerfile.devnet` builds a utility image containing genesis generation tools (`eth-genesis-state-generator`, `eth2-val-tools`, `op-deployer`) and setup scripts. This image bootstraps L1 and L2 chain configurations for local development.
 
-`Dockerfile.op-batcher` builds Go op-batcher from the `base/optimism` tag
-`op-batcher/v1.16.5-basetx.2` at commit
-[`9b04c800`](https://github.com/base/optimism/commit/9b04c8002b4b73dc33dbf5926065c83be7e4be62):
-`op-batcher/v1.16.5`, the Base mainnet infrastructure source pin, plus support for
-the Base transaction type `0x79`. It rejects span batch mode, so it only posts
-singular batches. The `devnet` and `tx-observability`
+`Dockerfile.op-batcher` builds Go `op-batcher/v1.16.5` at commit
+[`abe047af`](https://github.com/ethereum-optimism/optimism/commit/abe047afc995e0e22abf5ea9b157e267e907d494),
+matching the Base mainnet infrastructure source pin. The `devnet` and `tx-observability`
 Bake groups build it as `op-batcher:local`; it runs as the canonical batcher.
 The Rust `base batcher` (the `base batcher` subcommand of `base:local`) runs
 alongside it in shadow mode; no separate Rust batcher image is needed.
@@ -115,10 +112,6 @@ validator's HTTP RPC, `L2_SHADOW_HTTP_PORT`). Prometheus scrapes both batchers
 under the `batcher` job (`op-batcher:6060`, `base-batcher:6061`) and the shadow
 validator under `l2_shadow_validator`. The Anvil variant inherits all three
 services.
-
-**Base transaction note:** both batchers support the Base transaction type
-`0x79`, so the canonical chain and the shadow validator both derive past blocks
-containing one.
 
 `docker-compose.prover.yml` is a separate standalone stack that runs the prover
 trio (Postgres, `base-prover-service`, `base-prover-zk-host`) against
@@ -215,13 +208,10 @@ Denim at block 25. Builder selection and block cadence change at Denim. Native
 payload building supports balance,
 storage, and block-number predicates; `flashblock_index` predicates are rejected.
 
-Everest enables Base transactions and gas-limit fee billing, which bills
-every non-deposit transaction for its reserved gas (see `crates/common/evm/README.md`): receipts
-report `gasUsed` equal to the gas limit, or to `gas_limit + payer_auth_cost` for Base transactions, while
-`eth_estimateGas` keeps returning the metered need. For a sponsored Base transaction request the estimate
-is the sender's budget only: settlement adds payer authentication on top. Everest mode additionally
-activates Everest at
-block 100:
+Everest enables gas-limit billing for non-deposit transactions (see
+`crates/common/evm/README.md`). Receipts report `gasUsed` equal to the gas
+limit, while `eth_estimateGas` keeps returning the metered need. Everest mode
+activates Everest at block 100:
 
 ```bash
 just devnet up everest

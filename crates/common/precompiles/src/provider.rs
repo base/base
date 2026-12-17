@@ -11,8 +11,8 @@ use revm::{
 
 use crate::{
     ActivationAdminConfig, ActivationRegistry, B20Factory, BasePrecompileSpec, BerylLookup,
-    NonceManager, NoopPrecompileCallObserver, PolicyRegistryPrecompile, PrecompileCallObserver,
-    TxContext, UpgradeGatedStorageFeatures, bls12_381, bn254_pair,
+    NoopPrecompileCallObserver, PolicyRegistryPrecompile, PrecompileCallObserver,
+    UpgradeGatedStorageFeatures, bls12_381, bn254_pair,
 };
 
 /// Static Base precompile table for a [`BasePrecompileSpec`].
@@ -197,7 +197,7 @@ impl<S: BasePrecompileSpec> BasePrecompiles<S> {
 
     /// Returns precompiles for the Base Cobalt spec.
     ///
-    /// Static precompiles are the same as Beryl; Cobalt adds dynamic precompiles at install time.
+    /// Cobalt shares Beryl's static precompiles and updates dynamic ones at install time.
     pub fn cobalt() -> &'static Precompiles {
         Self::beryl()
     }
@@ -251,12 +251,6 @@ impl<S: BasePrecompileSpec> BasePrecompiles<S> {
                 observer,
             );
         }
-        if self.spec.upgrade().is_feature_enabled(BaseFeature::TransactionContextPrecompile) {
-            TxContext::install(&mut precompiles, self.spec.upgrade());
-        }
-        if self.spec.upgrade().is_feature_enabled(BaseFeature::NonceManagerPrecompile) {
-            NonceManager::install(&mut precompiles, self.spec.upgrade());
-        }
         precompiles
     }
 }
@@ -271,7 +265,7 @@ impl<S: BasePrecompileSpec> Default for BasePrecompiles<S> {
 mod tests {
     use std::vec;
 
-    use alloy_primitives::{Address, B256};
+    use alloy_primitives::{Address, B256, address};
     use base_common_genesis::BaseUpgrade;
     use base_precompile_storage::StorageFeatures;
     use revm::{
@@ -282,7 +276,7 @@ mod tests {
 
     use crate::{
         ActivationRegistryStorage, B20FactoryStorage, B20Variant, BasePrecompiles,
-        NonceManagerStorage, PolicyRegistryStorage, TxContextStorage, bls12_381, bn254_pair,
+        PolicyRegistryStorage, bls12_381, bn254_pair,
     };
 
     type TestPrecompiles = BasePrecompiles<BaseUpgrade>;
@@ -593,7 +587,7 @@ mod tests {
         assert!(precompiles.get(secp256r1::P256VERIFY.address()).is_some());
     }
 
-    // Static table only. Factory, lookup, registries, nonce manager, and tx context
+    // Static table only. Factory, lookup, and registries
     // are registered later by install() / install_with_observer().
     #[rstest]
     #[case::beryl(BaseUpgrade::Beryl)]
@@ -608,8 +602,6 @@ mod tests {
         assert!(static_table.get(&token).is_none());
         assert!(static_table.get(&PolicyRegistryStorage::ADDRESS).is_none());
         assert!(static_table.get(&ActivationRegistryStorage::ADDRESS).is_none());
-        assert!(static_table.get(&TxContextStorage::ADDRESS).is_none());
-        assert!(static_table.get(&NonceManagerStorage::ADDRESS).is_none());
     }
 
     #[rstest]
@@ -651,22 +643,12 @@ mod tests {
     }
 
     #[rstest]
-    #[case::azul(BaseUpgrade::Azul, false)]
-    #[case::beryl(BaseUpgrade::Beryl, false)]
-    #[case::cobalt(BaseUpgrade::Cobalt, true)]
-    fn tx_context_is_installed_at_cobalt(#[case] spec: BaseUpgrade, #[case] expected: bool) {
+    #[case::cobalt(BaseUpgrade::Cobalt)]
+    #[case::denim(BaseUpgrade::Denim)]
+    #[case::everest(BaseUpgrade::Everest)]
+    fn former_nonce_and_transaction_context_addresses_are_unassigned(#[case] spec: BaseUpgrade) {
         let precompiles = BasePrecompiles::new_with_spec(spec).install();
-
-        assert_eq!(precompiles.get(&TxContextStorage::ADDRESS).is_some(), expected);
-    }
-
-    #[rstest]
-    #[case::azul(BaseUpgrade::Azul, false)]
-    #[case::beryl(BaseUpgrade::Beryl, false)]
-    #[case::cobalt(BaseUpgrade::Cobalt, true)]
-    fn nonce_manager_is_installed_at_cobalt(#[case] spec: BaseUpgrade, #[case] expected: bool) {
-        let precompiles = BasePrecompiles::new_with_spec(spec).install();
-
-        assert_eq!(precompiles.get(&NonceManagerStorage::ADDRESS).is_some(), expected);
+        assert!(precompiles.get(&address!("813000000000000000000000000000000000aa01")).is_none());
+        assert!(precompiles.get(&address!("813000000000000000000000000000000000aa02")).is_none());
     }
 }

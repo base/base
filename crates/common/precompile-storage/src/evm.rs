@@ -41,7 +41,6 @@ pub struct EvmPrecompileStorageProvider<'a> {
     timestamp: U256,
     chain_id: u64,
     beneficiary: Address,
-    origin: Address,
     state_gas_used: u64,
     storage_features: StorageFeatures,
     checkpoints: CheckpointStack<JournalCheckpoint>,
@@ -68,7 +67,6 @@ impl<'a> EvmPrecompileStorageProvider<'a> {
         let timestamp = internals.block_env().timestamp();
         let chain_id = internals.chain_id();
         let beneficiary = internals.block_env().beneficiary();
-        let origin = internals.tx_origin();
 
         Self {
             internals,
@@ -81,7 +79,6 @@ impl<'a> EvmPrecompileStorageProvider<'a> {
             timestamp,
             chain_id,
             beneficiary,
-            origin,
             state_gas_used: 0,
             storage_features,
             checkpoints: CheckpointStack::default(),
@@ -104,10 +101,6 @@ impl PrecompileStorageProvider for EvmPrecompileStorageProvider<'_> {
 
     fn block_number(&self) -> u64 {
         self.block_number
-    }
-
-    fn origin(&self) -> Address {
-        self.origin
     }
 
     fn set_code(&mut self, address: Address, code: Bytecode) -> Result<()> {
@@ -231,10 +224,6 @@ impl PrecompileStorageProvider for EvmPrecompileStorageProvider<'_> {
 
     fn tload(&mut self, address: Address, key: U256) -> Result<U256> {
         self.deduct_gas(self.gas_params.warm_storage_read_cost())?;
-        Ok(self.internals.tload(address, key))
-    }
-
-    fn tload_unmetered(&mut self, address: Address, key: U256) -> Result<U256> {
         Ok(self.internals.tload(address, key))
     }
 
@@ -387,7 +376,7 @@ mod tests {
     };
 
     use crate::{
-        BytesLikeHandler, Handler, JournalStorageProvider, StorageCtx,
+        BytesLikeHandler, Handler, StorageCtx,
         error::BasePrecompileError,
         hashmap::HashMapStorageProvider,
         neutral::Bytecode,
@@ -446,7 +435,7 @@ mod tests {
                         Ok(())
                     })
                     .unwrap();
-                    assert_eq!(ctx.tload_unmetered(addr, key).unwrap(), U256::from(5));
+                    assert_eq!(ctx.tload(addr, key).unwrap(), U256::from(5));
                     return;
                 }
                 let inner = ctx.checkpoint();
@@ -459,7 +448,7 @@ mod tests {
                     "sibling" => {
                         drop(inner);
                         let sibling = ctx.checkpoint();
-                        assert_eq!(ctx.tload_unmetered(addr, key).unwrap(), U256::from(11));
+                        assert_eq!(ctx.tload(addr, key).unwrap(), U256::from(11));
                         ctx.tstore(addr, key, U256::from(33)).unwrap();
                         drop(sibling);
                         outer.commit();
@@ -478,7 +467,7 @@ mod tests {
                 }
             });
         }));
-        let value = provider.tload_unmetered(addr, key).unwrap();
+        let value = provider.tload(addr, key).unwrap();
         let committed = matches!(case, "nested" | "sibling");
         assert_eq!(value, U256::from(if committed { 11 } else { 5 }), "{case}");
         if committed || matches!(case, "borrowed" | "exit") {
@@ -503,24 +492,13 @@ mod tests {
             "borrowed_unwind"
         )]
         case: &str,
-        #[values(true, false)] metered: bool,
     ) {
         let mut ctx = EthEvmContext::new(EmptyDB::default(), SpecId::AMSTERDAM);
         let parent = ctx.journaled_state.checkpoint();
-        if metered {
-            check_guard_cleanup(
-                &mut make_evm_provider(&mut ctx, GasParams::default(), 100_000, false),
-                case,
-            );
-        } else {
-            check_guard_cleanup(
-                &mut JournalStorageProvider::new(
-                    EvmInternals::from_context(&mut ctx),
-                    Address::ZERO,
-                ),
-                case,
-            );
-        }
+        check_guard_cleanup(
+            &mut make_evm_provider(&mut ctx, GasParams::default(), 100_000, false),
+            case,
+        );
         assert_eq!(ctx.journaled_state.depth(), 1);
         ctx.journaled_state.checkpoint_revert(parent);
     }
@@ -533,15 +511,15 @@ mod tests {
         provider.checkpoint();
         provider.tstore(addr, key, U256::from(2)).unwrap();
         provider.checkpoint_commit();
-        assert_eq!(provider.tload_unmetered(addr, key).unwrap(), U256::from(2));
+        assert_eq!(provider.tload(addr, key).unwrap(), U256::from(2));
 
         provider.checkpoint();
         provider.tstore(addr, key, U256::from(3)).unwrap();
-        assert_eq!(provider.tload_unmetered(addr, key).unwrap(), U256::from(3));
+        assert_eq!(provider.tload(addr, key).unwrap(), U256::from(3));
         provider.checkpoint_revert();
-        assert_eq!(provider.tload_unmetered(addr, key).unwrap(), U256::from(2));
+        assert_eq!(provider.tload(addr, key).unwrap(), U256::from(2));
         provider.checkpoint_revert();
-        assert_eq!(provider.tload_unmetered(addr, key).unwrap(), U256::ZERO);
+        assert_eq!(provider.tload(addr, key).unwrap(), U256::ZERO);
 
         assert!(catch_unwind(AssertUnwindSafe(|| provider.checkpoint_commit())).is_err());
         assert!(catch_unwind(AssertUnwindSafe(|| provider.checkpoint_revert())).is_err());
@@ -556,18 +534,6 @@ mod tests {
             GasParams::default(),
             100_000,
             false,
-        ));
-        assert_eq!(ctx.journaled_state.depth(), 1);
-        ctx.journaled_state.checkpoint_revert(parent);
-    }
-
-    #[test]
-    fn journal_checkpoints_preserve_parent_journal_depth() {
-        let mut ctx = EthEvmContext::new(EmptyDB::default(), SpecId::AMSTERDAM);
-        let parent = ctx.journaled_state.checkpoint();
-        check_nested_checkpoints(&mut JournalStorageProvider::new(
-            EvmInternals::from_context(&mut ctx),
-            Address::ZERO,
         ));
         assert_eq!(ctx.journaled_state.depth(), 1);
         ctx.journaled_state.checkpoint_revert(parent);
@@ -653,14 +619,11 @@ mod tests {
     }
 
     #[test]
-    fn unmetered_tload_does_not_expose_opcode_gas() {
+    fn tload_charges_warm_read_cost() {
         let gas_params = GasParams::new_spec(SpecId::AMSTERDAM);
         let warm_read_cost = gas_params.warm_storage_read_cost();
         let mut ctx = EthEvmContext::new(EmptyDB::default(), SpecId::AMSTERDAM);
         let mut provider = make_evm_provider(&mut ctx, gas_params, 1_000_000, false);
-
-        assert_eq!(provider.tload_unmetered(Address::ZERO, U256::ZERO).unwrap(), U256::ZERO);
-        assert_eq!(provider.gas_used(), 0);
 
         assert_eq!(provider.tload(Address::ZERO, U256::ZERO).unwrap(), U256::ZERO);
         assert_eq!(provider.gas_used(), warm_read_cost);

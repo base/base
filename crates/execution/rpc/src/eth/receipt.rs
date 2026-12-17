@@ -4,7 +4,6 @@ use std::fmt::Debug;
 
 use alloy_consensus::{BlockHeader, Receipt, ReceiptWithBloom, TxReceipt};
 use alloy_eips::eip2718::Encodable2718;
-use alloy_primitives::Address;
 use alloy_rpc_types_eth::{Log, TransactionReceipt};
 use base_common_chains::{BaseFeature, Upgrades};
 use base_common_consensus::{BaseReceipt, BaseTransaction};
@@ -294,14 +293,6 @@ pub struct BaseReceiptBuilder {
     pub core_receipt: TransactionReceipt<ReceiptWithBloom<BaseReceipt<BaseLogResponse>>>,
     /// Additional Base receipt fields.
     pub receipt_fields: TransactionReceiptFields,
-    /// Base transaction gas payer (sender for self-pay, specified payer for sponsored). `None` for
-    /// non-Base transactions.
-    pub payer: Option<Address>,
-    /// Base transaction per-phase execution statuses. `None` for non-Base transactions;
-    /// `Some` (possibly empty) for Base transactions.
-    pub phase_statuses: Option<Vec<u8>>,
-    /// Base transaction opaque transaction metadata. `None` for non-Base transactions.
-    pub metadata: Option<alloy_primitives::Bytes>,
 }
 
 impl BaseReceiptBuilder {
@@ -316,42 +307,6 @@ impl BaseReceiptBuilder {
     {
         let timestamp = input.meta.timestamp;
         let tx_signed = *input.tx.inner();
-
-        // Base transaction RPC-only fields, derived before `input` is consumed below. The payer is
-        // the sender for self-pay, the named payer for sponsored transactions, or the
-        // recovered signer in open payer mode; the per-phase statuses are expanded at RPC from
-        // the receipt's committed phase count.
-        // Recovery of an included open-payer transaction succeeds, since
-        // inclusion required it. If it somehow does not, omit the payer rather
-        // than report an address that did not pay.
-        let payer = tx_signed.as_base_tx().and_then(|signed| {
-            signed
-                .resolved_payer(input.tx.signer())
-                .inspect_err(|error| {
-                    tracing::error!(
-                        error = %error,
-                        "open payer recovery failed while building a Base transaction receipt; omitting the payer"
-                    );
-                })
-                .ok()
-        });
-        // Omit empty metadata rather than serializing it as `"0x"`. Empty
-        // `phase_statuses` is still serialized as `[]` on Base transaction receipts;
-        // only metadata is skipped when empty.
-        let metadata = tx_signed
-            .as_base_tx()
-            .map(|signed| signed.tx().metadata.clone())
-            .filter(|metadata| !metadata.is_empty());
-        // `Some` (possibly empty) marks a Base transaction receipt so an empty-`calls`
-        // transaction still surfaces `"phaseStatuses": []`; `None` omits the field
-        // entirely for non-Base receipts.
-        // A stored count that violates the receipt invariant is rejected rather than served.
-        let phase_statuses = match (&input.receipt, tx_signed.as_base_tx()) {
-            (BaseReceipt::Base(receipt), Some(signed)) => {
-                Some(receipt.phase_statuses(signed.tx().calls.len())?)
-            }
-            _ => None,
-        };
 
         let mut core_receipt = build_receipt(input, None, |receipt, next_log_index, meta| {
             let map_logs = move |receipt: alloy_consensus::Receipt| {
@@ -368,15 +323,9 @@ impl BaseReceiptBuilder {
                 BaseReceipt::Eip1559(receipt) => BaseReceipt::Eip1559(map_logs(receipt)),
                 BaseReceipt::Eip7702(receipt) => BaseReceipt::Eip7702(map_logs(receipt)),
                 BaseReceipt::Deposit(receipt) => BaseReceipt::Deposit(receipt.map_inner(map_logs)),
-                BaseReceipt::Base(receipt) => BaseReceipt::Base(receipt.map_inner(map_logs)),
             };
             mapped_receipt.into_with_bloom()
         });
-        // A Base transaction has no single recipient; its calls are in
-        // `calls`. Report `to: null`, not the zero address its `kind` carries.
-        if tx_signed.as_base_tx().is_some() {
-            core_receipt.to = None;
-        }
         // `build_receipt` derives a creation address from `tx.nonce()`, which is always zero
         // for a deposit. A creating deposit deploys at the sender's nonce before execution,
         // which the receipt stores as its deposit nonce from Regolith on.
@@ -407,7 +356,7 @@ impl BaseReceiptBuilder {
             .l1_block_info(chain_spec, tx_signed, l1_block_info)?
             .build();
 
-        Ok(Self { core_receipt, receipt_fields, payer, phase_statuses, metadata })
+        Ok(Self { core_receipt, receipt_fields })
     }
 
     /// Builds [`BaseTransactionReceipt`] by combining core L1 receipt fields and additional Base
@@ -416,9 +365,6 @@ impl BaseReceiptBuilder {
         BaseTransactionReceipt {
             inner: self.core_receipt,
             l1_block_info: self.receipt_fields.l1_block_info,
-            payer: self.payer,
-            phase_statuses: self.phase_statuses,
-            metadata: self.metadata,
         }
     }
 }
@@ -432,8 +378,8 @@ mod tests {
     use alloy_primitives::{Address, Bytes, Signature, TxKind, U256, hex};
     use base_common_chains::ChainConfig;
     use base_common_consensus::{
-        BasePrimitives, BaseTransactionSigned, BaseTxEnvelope, BaseTypedTransaction, Call,
-        DepositReceipt, TxBase, TxBaseCommittedPhasesError, TxBaseReceipt, TxBaseSigned, TxDeposit,
+        BasePrimitives, BaseTransactionSigned, BaseTxEnvelope, BaseTypedTransaction,
+        DepositReceipt, TxDeposit,
     };
     use base_execution_chainspec::BaseChainSpec;
     use reth_primitives_traits::Recovered;
@@ -767,55 +713,5 @@ mod tests {
         .build();
 
         assert_eq!(receipt.inner.contract_address, Some(from.create(deposit_nonce)));
-    }
-
-    /// Builds the RPC receipt for a two-phase Base transaction whose stored
-    /// receipt has the given status and committed phase count.
-    fn two_phase_base_tx_receipt(
-        status: bool,
-        committed_phases: u64,
-    ) -> Result<BaseReceiptBuilder, BaseEthApiError> {
-        let call =
-            Call { to: Address::with_last_byte(0xc1), value: U256::ZERO, data: Bytes::new() };
-        let tx = BaseTxEnvelope::Base(TxBaseSigned::new(
-            TxBase { calls: vec![vec![call.clone()], vec![call]], ..Default::default() },
-            Bytes::new(),
-            Bytes::new(),
-        ));
-        BaseReceiptBuilder::new(
-            &BaseChainSpec::mainnet(),
-            ConvertReceiptInput::<BasePrimitives> {
-                tx: Recovered::new_unchecked(&tx, Address::with_last_byte(0x22)),
-                receipt: BaseReceipt::Base(TxBaseReceipt::new(
-                    Receipt {
-                        status: Eip658Value::Eip658(status),
-                        cumulative_gas_used: 100,
-                        logs: vec![],
-                    },
-                    committed_phases,
-                )),
-                gas_used: 100,
-                next_log_index: 0,
-                meta: TransactionMeta::default(),
-            },
-            &mut base_common_evm::L1BlockInfo::default(),
-        )
-    }
-
-    #[test]
-    fn base_tx_receipt_serves_phase_statuses_from_committed_count() {
-        let receipt = two_phase_base_tx_receipt(false, 1).unwrap();
-        assert_eq!(receipt.phase_statuses, Some(vec![0x01, 0x00]));
-    }
-
-    #[test]
-    fn base_tx_receipt_rejects_inconsistent_committed_count() {
-        let err = two_phase_base_tx_receipt(true, 1).unwrap_err();
-        assert!(matches!(
-            err,
-            BaseEthApiError::TxBaseCommittedPhases(TxBaseCommittedPhasesError::StatusMismatch {
-                status: true
-            })
-        ));
     }
 }

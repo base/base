@@ -20,21 +20,12 @@ mod log;
 pub use log::BaseLogResponse;
 
 mod receipt;
-pub use receipt::{
-    BaseTransactionReceipt, L1BlockInfo, TransactionReceiptFields, TxBaseReceiptFields,
-};
-
-#[cfg(feature = "base-tx")]
-mod base_tx;
-#[cfg(feature = "base-tx")]
-pub use base_tx::{BASE_TX_PRE_EVEREST_RPC_ERROR, TxBaseNonce, TxBaseSimulationRequestError};
+pub use receipt::{BaseTransactionReceipt, L1BlockInfo, TransactionReceiptFields};
 
 mod transaction;
-pub use transaction::{
-    BaseTransactionFields, BaseTransactionRequest, Transaction, TxBaseRequestFields,
-};
+pub use transaction::{BaseTransactionFields, BaseTransactionRequest, Transaction};
 
 #[cfg(feature = "reth")]
 mod reth;
 #[cfg(feature = "reth")]
-pub use reth::{BaseRpcTypes, BaseTxEnvError};
+pub use reth::BaseRpcTypes;

@@ -95,8 +95,6 @@ std = [
 	"thiserror/std",
 	"tracing/std",
 ]
-# Base transactions without Tokio. Off in guests until Everest; do not pair with `metrics`.
-evm-std = [ "base-common-evm/std" ]
 # Builds blst, linked through c-kzg under `std`, in portable mode: it picks CPU instructions
 # at run time instead of probing the build machine's CPU.
 portable = [ "c-kzg?/portable" ]

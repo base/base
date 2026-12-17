@@ -34,9 +34,6 @@ pub struct BaseBuilderConfig {
     /// Sequencer transactions always count toward the total; pool transactions that would push
     /// the block over the limit are skipped for this block.
     pub max_uncompressed_block_size: Option<u64>,
-    /// Whether to drop positively stale Base transactions using their
-    /// captured payer and expiry predicates before execution.
-    pub manifest_precheck_enabled: bool,
     /// Hard cutoff on cumulative validity-predicate work per payload build: evaluating predicates,
     /// waking parked, resting and dormant transactions after each commit, and parking them again.
     pub predicate_eval_hard_cutoff: Duration,
@@ -66,7 +63,6 @@ impl Default for BaseBuilderConfig {
             da_config: BaseDAConfig::default(),
             gas_limit_config: GasLimitConfig::default(),
             max_uncompressed_block_size: None,
-            manifest_precheck_enabled: true,
             predicate_eval_hard_cutoff: Duration::from_millis(10),
             predicate_bucket_ordered_threshold: DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD,
             resource_metering: ResourceMeteringConfig::default(),
@@ -78,16 +74,11 @@ impl Default for BaseBuilderConfig {
 
 impl BaseBuilderConfig {
     /// Creates a new Base payload builder configuration.
-    pub fn new(
-        da_config: BaseDAConfig,
-        gas_limit_config: GasLimitConfig,
-        manifest_precheck_enabled: bool,
-    ) -> Self {
+    pub fn new(da_config: BaseDAConfig, gas_limit_config: GasLimitConfig) -> Self {
         Self {
             da_config,
             gas_limit_config,
             max_uncompressed_block_size: None,
-            manifest_precheck_enabled,
             predicate_eval_hard_cutoff: Duration::from_millis(10),
             predicate_bucket_ordered_threshold: DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD,
             resource_metering: ResourceMeteringConfig::default(),
@@ -537,13 +528,6 @@ mod tests {
     fn test_da_constrained() {
         let config = BaseBuilderConfig::default();
         assert!(config.constrained_da_config().is_none());
-    }
-
-    #[test]
-    fn new_preserves_manifest_precheck_setting() {
-        let config =
-            BaseBuilderConfig::new(BaseDAConfig::default(), GasLimitConfig::default(), false);
-        assert!(!config.manifest_precheck_enabled);
     }
 
     #[test]

@@ -8,9 +8,6 @@ pub use spec::BaseSpecId;
 mod canyon;
 pub use canyon::Canyon;
 
-mod everest;
-pub use everest::Everest;
-
 mod base_time;
 pub use base_time::{BaseTime, BaseTimeTransitionError};
 
@@ -25,15 +22,10 @@ mod precompiles;
 mod executor;
 pub use executor::{
     BaseBlockExecutionCtx, BaseBlockExecutor, BlockExecutionResult, BlockGasLimitExceeded,
-    CumulativeGasOverflow, DaFootprintAboveGasLimit, PreExecutionError, TxBaseExecutionUnsupported,
+    CumulativeGasOverflow, DaFootprintAboveGasLimit, PreExecutionError,
 };
 
 mod registry;
-
-pub use base_common_base_tx::{IntrinsicGas, TxBaseGasSchedule};
-
-mod nonce_manager;
-pub use nonce_manager::{NonceManager, NonceOverflow};
 
 mod transition;
 pub use transition::{BaseForkActivations, IrregularStateChange};

@@ -292,7 +292,6 @@ mod tests {
             (BaseFeature::DaFootprint, BaseUpgrade::Jovian),
             (BaseFeature::DynamicStorageTailCleanup, BaseUpgrade::Cobalt),
             (BaseFeature::SubsecondBlocks, BaseUpgrade::Denim),
-            (BaseFeature::TxBase, BaseUpgrade::Everest),
             (BaseFeature::GasLimitBilling, BaseUpgrade::Everest),
         ];
         for upgrade in BaseUpgrade::EXECUTION_VARIANTS.into_iter().chain([

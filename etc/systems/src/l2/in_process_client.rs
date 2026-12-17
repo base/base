@@ -6,7 +6,6 @@ use std::{
 };
 
 use alloy_rpc_types_engine::JwtSecret;
-use base_execution_base_tx_rpc_node::TxBaseRpcExtension;
 use base_execution_chainspec::BaseChainSpec;
 use base_execution_cli::{
     ExecutionUpgradeSignal, ExecutionUpgradeSignalConfig, ExecutionUpgradeSignalRuntimeExtension,
@@ -264,10 +263,6 @@ impl InProcessClient {
                 signal_config.clone(),
             )));
         }
-
-        // Base transaction `eth_getTransactionCount`, `eth_estimateGas` and `eth_call` overrides,
-        // as the standard node installs them. Plain requests pass through to the default handlers.
-        extensions.push(Box::new(TxBaseRpcExtension::from_config(())));
 
         extensions
     }

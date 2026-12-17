@@ -2,15 +2,12 @@
 
 use alloy_consensus::Header;
 use alloy_genesis::ChainConfig;
-use alloy_primitives::{Address, B256, Bytes, TxKind, U256, address, bytes, hex};
+use alloy_primitives::{Address, B256, TxKind, U256, address, bytes, hex};
 use base_common_genesis::{
     BaseUpgradeConfig, ChainGenesis, RollupConfig, SystemConfig, UpgradeConfig,
 };
 
-use crate::{
-    AccountChange, Call, Delegation, L1BlockInfoBedrock, L1BlockInfoEcotone, L1BlockInfoIsthmus,
-    L1BlockInfoTx, TxBase, TxBaseSigned, TxDeposit,
-};
+use crate::{L1BlockInfoBedrock, L1BlockInfoEcotone, L1BlockInfoIsthmus, L1BlockInfoTx, TxDeposit};
 
 pub(crate) const RAW_BEDROCK_INFO_TX: [u8; L1BlockInfoBedrock::L1_INFO_TX_LEN] = hex!(
     "015d8eb9000000000000000000000000000000000000000000000000000000000117c4eb0000000000000000000000000000000000000000000000000000000065280377000000000000000000000000000000000000000000000000000000026d05d953392012032675be9f94aae5ab442de73c5f4fb1bf30fa7dd0d2442239899a40fc00000000000000000000000000000000000000000000000000000000000000040000000000000000000000006887246668a3b87f54deb3b94ba47a6f63f3298500000000000000000000000000000000000000000000000000000000000000bc00000000000000000000000000000000000000000000000000000000000a6fe0"
@@ -34,33 +31,6 @@ pub(crate) fn sample_deposit() -> TxDeposit {
         is_system_transaction: true,
         input: bytes!("05"),
     }
-}
-
-/// A signed Base transaction, self-paying or sponsored by `0xcc`.
-pub(crate) fn sample_signed_base_tx(payer_present: bool) -> TxBaseSigned {
-    let tx = TxBase {
-        chain_id: 8453,
-        sender: Some(address!("0x00000000000000000000000000000000000000aa")),
-        nonce_key: U256::from(7u64),
-        nonce_sequence: 3,
-        max_priority_fee_per_gas: 1_000_000_000,
-        max_fee_per_gas: 5_000_000_000,
-        gas_limit: 250_000,
-        account_changes: vec![AccountChange::Delegation(Delegation { target: Address::ZERO })],
-        calls: vec![vec![Call {
-            to: address!("0x00000000000000000000000000000000000000bb"),
-            value: U256::ZERO,
-            data: bytes!("01020304"),
-        }]],
-        metadata: bytes!("c0ffee"),
-        payer: payer_present.then(|| address!("0x00000000000000000000000000000000000000cc")),
-        ..Default::default()
-    };
-    TxBaseSigned::new(
-        tx,
-        bytes!("deadbeef"),
-        if payer_present { bytes!("cafebabe") } else { Bytes::new() },
-    )
 }
 
 /// Rollup config where Denim activates at `14`, with 2 second blocks from an `l2_time` of `10`.

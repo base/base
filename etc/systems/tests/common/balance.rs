@@ -8,7 +8,7 @@ use base_common_network::Base;
 use base_system_tests::SystemTestProviderExt;
 use eyre::Result;
 
-/// Receipt wait used by B-20, registry, and Base transaction tests.
+/// Receipt wait used by B-20 and registry tests.
 pub(crate) const TX_RECEIPT_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Polls until `address` has a non-zero ETH balance on the L2.

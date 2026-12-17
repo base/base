@@ -93,7 +93,6 @@ impl WorkloadGenerator {
     pub fn payload_for(tx_type: &TxType, b20_run_salt: Option<B256>) -> Arc<dyn Payload> {
         match tx_type {
             TxType::Transfer => Arc::new(TransferPayload::default()),
-            TxType::Eip8430Transfer => Arc::new(super::Eip8430TransferPayload),
             TxType::Calldata { max_size, repeat_count } => {
                 Arc::new(CalldataPayload::new(*max_size).with_repeat_count(*repeat_count))
             }
@@ -128,7 +127,6 @@ impl WorkloadGenerator {
             )),
             TxType::Osaka { target } => Arc::new(OsakaPayload::new(target.clone())),
             TxType::UniswapV3 {
-                native,
                 router,
                 token_in,
                 token_out,
@@ -149,7 +147,6 @@ impl WorkloadGenerator {
                     *max_amount,
                     Some((*reverse_min_amount, *reverse_max_amount)),
                 )
-                .with_native(*native)
                 .with_via(via),
             ),
             TxType::AerodromeCl {
@@ -290,7 +287,6 @@ mod tests {
             TxConfig {
                 weight: 1,
                 tx_type: TxType::UniswapV3 {
-                    native: false,
                     router: Address::repeat_byte(0x20),
                     token_in: Address::repeat_byte(0x21),
                     token_out: Address::repeat_byte(0x22),

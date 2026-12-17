@@ -1,6 +1,6 @@
 # Execution Invariants
 
-These rules define which L2 blocks Base accepts, how it accounts for gas and ETH, and how it executes deposits, ordinary signed transactions, and native Base transactions.
+These rules define which L2 blocks Base accepts, how it accounts for gas and ETH, and how it executes deposits and ordinary signed transactions.
 
 ## Block validity
 
@@ -16,7 +16,7 @@ These rules define which L2 blocks Base accepts, how it accounts for gas and ETH
 
 ## Gas, data availability, and fees
 
-10. **Gas limits**: Block gas used must not exceed the block gas limit. Each transaction subject to reservation must fit its gas limit and any separately charged payer-authentication gas within the remaining block gas. An included non-deposit transaction must cover its intrinsic gas from its gas limit, and its full reservation must fit any active per-transaction cap. Deposits are exempt from that cap.
+10. **Gas limits**: Block gas used must not exceed the block gas limit. Each transaction subject to reservation must fit its gas limit within the remaining block gas. An included non-deposit transaction must cover its intrinsic gas from its gas limit, and its full reservation must fit any active per-transaction cap. Deposits are exempt from that cap.
 11. **Data-availability footprint**: When footprint accounting is active, the sum of transaction footprints must not exceed the block gas limit. This budget is separate from execution gas, and deposits consume no footprint.
 12. **Block resource totals**: Header gas used must equal the final receipt's cumulative gas used, or zero if there are no receipts. When footprint accounting is active, the header must record the total footprint of the included transactions.
 13. **Base fee**: The child's base fee must be the fee prescribed for that block by the active fee rules and the validated parent header. Neither the producer nor the child's transactions can set it.
@@ -34,14 +34,3 @@ These rules define which L2 blocks Base accepts, how it accounts for gas and ETH
 ## Ordinary signed transactions
 
 21. **Sender authorization and replay**: An ordinary signed transaction must use its recovered sender's current nonce and, if chain-bound, the executing chain's ID. The sender funds its fees and top-level value. Inclusion consumes the nonce and charges fees even if the top-level call or contract creation fails. On failure, that execution's state changes and value transfer roll back.
-
-## Native Base transactions
-
-22. **Authorization domains**: Sender signatures, payer signatures, and nonce-free replay identifiers use distinct domains. Each required signature binds the transaction body and its chain ID. That ID must match the executing chain.
-23. **Sender and payer authentication**: A native transaction must authenticate its sender under the canonical signature rules. Self-pay mode forbids a payer signature. Sponsored mode requires a canonical payer signature bound to the resolved sender, even if both accounts are the same. The signer must match the named payer or, in open sponsorship, is the payer to charge.
-24. **Call authority and payment**: Every top-level call uses the authenticated sender as caller and transaction origin and takes its value from that sender. The authenticated payer funds execution, L1 data, and applicable operator fees. Sponsorship grants no authority to act as the payer.
-25. **Validity windows**: Inclusion uses consensus block time, with signed time bounds normalized to milliseconds. A set lower bound is inclusive. A sequenced transaction remains eligible at its upper bound. A nonce-free transaction requires an expiry strictly after block time and no farther away than the permitted horizon.
-26. **Sequenced replay protection**: A sequenced transaction must use the next unused sequence on the sender's chosen channel. Inclusion consumes that sequence before calls run, even if a call later fails. An exhausted channel cannot accept another transaction.
-27. **Nonce-free replay protection**: Along one chain history, a nonce-free intent may be included at most once before expiry. Its identity binds the chain, resolved sender, signed time bounds, account changes, calls, metadata, and payer selection. Changing signatures, gas limit, or fee caps alone does not create a new intent. Accepting another intent must not shorten existing replay protection.
-28. **Sender-bound code delegation**: A delegation change may set or clear only the authenticated sender's delegation. It must consume that sender's protocol nonce and must not overwrite ordinary contract code.
-29. **Call phases and receipts**: Phases and their listed calls execute in signed order. If a listed call fails or lacks gas to start, its whole phase rolls back and later phases do not run. Earlier committed phases, delegation changes, replay protection, and fee settlement survive. The receipt reports success exactly when every phase commits. It records the committed phase count and preserves the logs of those phases in order, with none from discarded phases.
