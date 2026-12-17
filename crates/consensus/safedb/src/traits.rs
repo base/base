@@ -1,5 +1,6 @@
 //! Traits for the safe head database.
 
+use alloy_primitives::B256;
 use async_trait::async_trait;
 use base_protocol::{BlockInfo, L2BlockInfo};
 
@@ -28,7 +29,8 @@ pub trait SafeHeadListener: Send + Sync + std::fmt::Debug {
     ///
     /// Removes entries for later or orphaned L2 blocks but keeps an existing entry for this
     /// exact block. Anchors the head at its epoch origin only when no later entry remains, so
-    /// a known inclusion is never backdated.
+    /// a known inclusion is never backdated. When the store can see canonical L1, it also
+    /// removes kept entries whose L1 block was reorged out.
     async fn safe_head_reset(&self, reset_safe_head: L2BlockInfo) -> Result<(), SafeDBError>;
 }
 
@@ -37,4 +39,15 @@ pub trait SafeHeadListener: Send + Sync + std::fmt::Debug {
 pub trait SafeDBReader: Send + Sync + std::fmt::Debug {
     /// Returns the safe head at or before the given L1 block number.
     async fn safe_head_at_l1(&self, l1_block_num: u64) -> Result<SafeHeadResponse, SafeDBError>;
+}
+
+/// Canonical L1 block hashes by number, so a reset can drop entries from a reorged L1 branch.
+#[async_trait]
+pub trait L1CanonicalHashes: Send + Sync + std::fmt::Debug {
+    /// Returns the canonical L1 block hash at `number`, or `None` when the chain has no block
+    /// there.
+    async fn canonical_l1_hash(
+        &self,
+        number: u64,
+    ) -> Result<Option<B256>, Box<dyn std::error::Error + Send + Sync>>;
 }

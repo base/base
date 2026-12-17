@@ -341,7 +341,8 @@ impl RollupNode {
         ) = if let Some(path) = &self.safedb_path {
             let db = Arc::new(
                 SafeDB::open(path)
-                    .map_err(|e| format!("failed to open safe head database: {e}"))?,
+                    .map_err(|e| format!("failed to open safe head database: {e}"))?
+                    .with_l1(Arc::new(AlloyL1BlockFetcher(self.l1_config.engine_provider.clone()))),
             );
             (Arc::clone(&db) as Arc<dyn SafeHeadListener>, db as Arc<dyn SafeDBReader>)
         } else {

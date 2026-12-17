@@ -40,7 +40,7 @@ use async_trait::async_trait;
 use base_protocol::{BlockInfo, L2BlockInfo};
 use redb::{Database, ReadableTable, TableDefinition};
 
-use crate::{SafeDBError, SafeDBReader, SafeHeadListener, SafeHeadResponse};
+use crate::{L1CanonicalHashes, SafeDBError, SafeDBReader, SafeHeadListener, SafeHeadResponse};
 
 /// Table mapping L1 block number to (L1 hash || L2 hash || L2 number).
 const SAFE_HEADS: TableDefinition<'_, u64, &[u8; 72]> = TableDefinition::new("safe_heads");
@@ -50,6 +50,8 @@ const SAFE_HEADS: TableDefinition<'_, u64, &[u8; 72]> = TableDefinition::new("sa
 pub struct SafeDB {
     /// The underlying redb database.
     db: Arc<Database>,
+    /// Canonical L1 source for dropping reorged entries on reset.
+    l1: Option<Arc<dyn L1CanonicalHashes>>,
 }
 
 impl SafeDB {
@@ -70,7 +72,81 @@ impl SafeDB {
         txn.open_table(SAFE_HEADS).map_err(|e| SafeDBError::Database(e.to_string()))?;
         txn.commit().map_err(|e| SafeDBError::Database(e.to_string()))?;
 
-        Ok(Self { db: Arc::new(db) })
+        Ok(Self { db: Arc::new(db), l1: None })
+    }
+
+    /// Checks entries kept by a reset against canonical L1 and drops those from a reorged
+    /// branch. Without it, a reset can keep an entry whose L1 inclusion block was reorged out
+    /// while the epoch origin stayed canonical.
+    pub fn with_l1(mut self, l1: Arc<dyn L1CanonicalHashes>) -> Self {
+        self.l1 = Some(l1);
+        self
+    }
+
+    /// Returns the first key a reset must drop because its L1 block is no longer canonical,
+    /// and whether the reset may still anchor at the epoch origin.
+    ///
+    /// Only entries the reset would keep are checked, from the reset origin up to the reset
+    /// head. An L1 reorg replaces a suffix of the chain, so the check walks down from the
+    /// highest kept entry and stops at the first canonical one; without a reorg that costs one
+    /// lookup. The reset origin itself is canonical, so its entry is compared without a lookup.
+    /// When a lookup fails, no kept entry above the origin can be trusted: all of them are
+    /// dropped and the origin anchor is skipped, so queries fall back to older history instead
+    /// of a guessed inclusion.
+    async fn first_reorged_entry(
+        &self,
+        l1: &dyn L1CanonicalHashes,
+        reset: L2BlockInfo,
+    ) -> Result<(Option<u64>, bool), SafeDBError> {
+        let db = Arc::clone(&self.db);
+        let origin = reset.l1_origin;
+        let head = reset.block_info;
+        let kept = tokio::task::spawn_blocking(
+            move || -> Result<Vec<(u64, B256)>, Box<dyn Error + Send + Sync>> {
+                let txn = db.begin_read()?;
+                let table = txn.open_table(SAFE_HEADS)?;
+                let mut kept = Vec::new();
+                for entry in table.range(origin.number..)? {
+                    let entry = entry?;
+                    let (l1_hash, l2_hash, l2_number) = Self::decode_value(entry.1.value());
+                    if l2_number > head.number || (l2_number == head.number && l2_hash != head.hash)
+                    {
+                        break;
+                    }
+                    kept.push((entry.0.value(), l1_hash));
+                    if l2_number == head.number {
+                        break;
+                    }
+                }
+                Ok(kept)
+            },
+        )
+        .await
+        .map_err(|e| SafeDBError::Database(format!("blocking task panicked: {e}")))?
+        .map_err(|e| SafeDBError::Database(e.to_string()))?;
+
+        let mut reorged = None;
+        for &(number, hash) in kept.iter().rev() {
+            let canonical = if number == origin.number {
+                Ok(Some(origin.hash))
+            } else {
+                l1.canonical_l1_hash(number).await
+            };
+            match canonical {
+                Ok(Some(canonical)) if canonical == hash => break,
+                Ok(_) => reorged = Some(number),
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error,
+                        l1_number = number,
+                        "cannot verify safe head entries against L1, dropping them"
+                    );
+                    let above_origin = kept.iter().find(|(number, _)| *number > origin.number);
+                    return Ok((above_origin.map(|(number, _)| *number), false));
+                }
+            }
+        }
+        Ok((reorged, true))
     }
 
     /// Encodes an L1 hash, L2 hash, and L2 number into a 72-byte value.
@@ -140,12 +216,21 @@ impl SafeHeadListener for SafeDB {
     }
 
     async fn safe_head_reset(&self, reset_safe_head: L2BlockInfo) -> Result<(), SafeDBError> {
+        // The derivation actor is the only writer, so nothing changes between this read and
+        // the write below.
+        let (reorged_from, can_anchor) = match &self.l1 {
+            Some(l1) => self.first_reorged_entry(l1.as_ref(), reset_safe_head).await?,
+            None => (None, true),
+        };
         let db = Arc::clone(&self.db);
 
         tokio::task::spawn_blocking(move || -> Result<(), Box<dyn Error + Send + Sync>> {
             let txn = db.begin_write()?;
             let (entries_deleted, anchored) = {
                 let mut table = txn.open_table(SAFE_HEADS)?;
+                if let Some(key) = reorged_from {
+                    table.retain_in((Included(key), Unbounded), |_, _| false)?;
+                }
 
                 // Forward-scan from reset_origin to find the first entry whose L2 number
                 // is >= the reset target. Stops at the boundary without materialising the
@@ -189,10 +274,10 @@ impl SafeHeadListener for SafeDB {
                     .next()
                     .transpose()?
                     .map(|(key, _)| key.value());
-                let anchored = later.is_none();
+                let anchored = later.is_none() && can_anchor;
                 if let Some(later_l1) = later {
                     tracing::debug!(later_l1, "keeping later inclusion instead of origin anchor");
-                } else {
+                } else if anchored {
                     let value = Self::encode_value(
                         reset_safe_head.l1_origin.hash,
                         reset_safe_head.block_info.hash,
@@ -209,7 +294,8 @@ impl SafeHeadListener for SafeDB {
                 l2_number = reset_safe_head.block_info.number,
                 l2_hash = %reset_safe_head.block_info.hash,
                 entries_deleted,
-                was_noop = entries_deleted == 0 && !anchored,
+                reorged_from,
+                was_noop = entries_deleted == 0 && !anchored && reorged_from.is_none(),
                 "reset safe head",
             );
 
@@ -256,12 +342,43 @@ impl SafeDBReader for SafeDB {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        collections::HashMap,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
     use alloy_eips::BlockNumHash;
     use alloy_primitives::B256;
     use base_protocol::{BlockInfo, L2BlockInfo};
 
     use super::*;
     use crate::DisabledSafeDB;
+
+    /// Canonical L1 hashes by number. Without hashes, every lookup fails.
+    #[derive(Debug, Default)]
+    struct FakeL1 {
+        hashes: Option<HashMap<u64, B256>>,
+        lookups: AtomicUsize,
+    }
+
+    impl FakeL1 {
+        fn canonical(blocks: &[BlockInfo]) -> Arc<Self> {
+            let hashes = blocks.iter().map(|block| (block.number, block.hash)).collect();
+            Arc::new(Self { hashes: Some(hashes), ..Default::default() })
+        }
+    }
+
+    #[async_trait]
+    impl L1CanonicalHashes for FakeL1 {
+        async fn canonical_l1_hash(
+            &self,
+            number: u64,
+        ) -> Result<Option<B256>, Box<dyn Error + Send + Sync>> {
+            self.lookups.fetch_add(1, Ordering::Relaxed);
+            let hashes = self.hashes.as_ref().ok_or("L1 unavailable")?;
+            Ok(hashes.get(&number).copied())
+        }
+    }
 
     /// Helper to create a [`BlockInfo`] for testing.
     fn block_info(hash: u8, number: u64) -> BlockInfo {
@@ -570,5 +687,86 @@ mod tests {
 
         let err = disabled.safe_head_at_l1(100).await.unwrap_err();
         assert!(matches!(err, SafeDBError::Disabled));
+    }
+
+    /// An L1 reorg orphans inclusion block 106 of L2 block 42 but keeps epoch origin 100, so
+    /// the engine resets to the same head. Live and after a restart, 106 must not keep
+    /// reporting the orphaned inclusion, even once the next safe block lands at L1 107.
+    #[tokio::test]
+    async fn same_head_reset_drops_reorged_inclusion() {
+        for restart in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("test.redb");
+            let db = SafeDB::open(&path).unwrap();
+            let head = l2_block_info(0x42, 42, 0x10, 100);
+            db.safe_head_updated(l2_block_info(0x41, 41, 0x10, 100), block_info(0x03, 103))
+                .await
+                .unwrap();
+            db.safe_head_updated(head, block_info(0x06, 106)).await.unwrap();
+
+            let l1 = FakeL1::canonical(&[block_info(0x03, 103), block_info(0x66, 106)]);
+            let db = if restart {
+                drop(db);
+                SafeDB::open(&path).unwrap().with_l1(l1)
+            } else {
+                db.with_l1(l1)
+            };
+            db.safe_head_reset(head).await.unwrap();
+
+            let previous = BlockNumHash { number: 41, hash: B256::from([0x41; 32]) };
+            assert_eq!(db.safe_head_at_l1(106).await.unwrap().safe_head, previous);
+            db.safe_head_updated(l2_block_info(0x43, 43, 0x10, 100), block_info(0x07, 107))
+                .await
+                .unwrap();
+            let at_106 = db.safe_head_at_l1(106).await.unwrap();
+            assert_eq!(at_106.l1_block, block_info(0x03, 103).id());
+            assert_eq!(at_106.safe_head, previous);
+        }
+    }
+
+    /// A routine restart resets to the same head with a canonical inclusion. The record stays,
+    /// and checking it costs one lookup.
+    #[tokio::test]
+    async fn canonical_inclusion_survives_reset_with_one_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let inclusions = [block_info(0x05, 105), block_info(0x06, 106)];
+        let l1 = FakeL1::canonical(&inclusions);
+        let db = SafeDB::open(dir.path().join("test.redb")).unwrap().with_l1(Arc::clone(&l1) as _);
+        let head = l2_block_info(0x42, 42, 0x10, 100);
+        db.safe_head_updated(l2_block_info(0x41, 41, 0x10, 100), inclusions[0]).await.unwrap();
+        db.safe_head_updated(head, inclusions[1]).await.unwrap();
+
+        db.safe_head_reset(head).await.unwrap();
+
+        let at_106 = db.safe_head_at_l1(106).await.unwrap();
+        assert_eq!(at_106.l1_block, inclusions[1].id());
+        assert_eq!(at_106.safe_head, head.block_info.id());
+        assert!(matches!(db.safe_head_at_l1(100).await, Err(SafeDBError::NotFound)));
+        assert_eq!(l1.lookups.load(Ordering::Relaxed), 1);
+    }
+
+    /// Entries that cannot be checked against L1 are dropped without an origin anchor, so
+    /// queries fall back to the last record at or before the origin.
+    #[tokio::test]
+    async fn unverifiable_entries_fall_back_to_earlier_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = SafeDB::open(dir.path().join("test.redb"))
+            .unwrap()
+            .with_l1(Arc::new(FakeL1::default()));
+        let earlier = l2_block_info(0x40, 40, 0x09, 90);
+        let head = l2_block_info(0x42, 42, 0x10, 100);
+        db.safe_head_updated(earlier, block_info(0x95, 95)).await.unwrap();
+        db.safe_head_updated(l2_block_info(0x41, 41, 0x10, 100), block_info(0x03, 103))
+            .await
+            .unwrap();
+        db.safe_head_updated(head, block_info(0x06, 106)).await.unwrap();
+
+        db.safe_head_reset(head).await.unwrap();
+
+        for l1_number in [100, 106] {
+            let resp = db.safe_head_at_l1(l1_number).await.unwrap();
+            assert_eq!(resp.l1_block, block_info(0x95, 95).id());
+            assert_eq!(resp.safe_head, earlier.block_info.id());
+        }
     }
 }

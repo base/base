@@ -12,7 +12,7 @@ pub use base_consensus_rpc_types::SafeHeadResponse;
 pub use error::SafeDBError;
 
 mod traits;
-pub use traits::{SafeDBReader, SafeHeadListener};
+pub use traits::{L1CanonicalHashes, SafeDBReader, SafeHeadListener};
 
 mod disabled;
 pub use disabled::DisabledSafeDB;

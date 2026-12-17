@@ -10,6 +10,7 @@ which L2 safe head was derived from each L1 block. The RPC layer queries this st
 
 - **`SafeHeadListener`** — write interface called by the derivation actor on safe head updates and reorgs.
 - **`SafeDBReader`** — read interface called by the RPC layer to query historical safe heads.
+- **`L1CanonicalHashes`** — canonical L1 hash lookup that lets a reset drop entries from a reorged L1 branch.
 - **`SafeDB`** — redb-backed implementation of both traits.
 - **`DisabledSafeDB`** — no-op implementation for when safe head tracking is disabled.
 
