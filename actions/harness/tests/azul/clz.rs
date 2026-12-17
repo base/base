@@ -1,8 +1,9 @@
 //! CLZ opcode activation test across the Base Azul boundary.
 
 use alloy_primitives::{Bytes, TxKind, U256, hex};
+use base_action_harness::TEST_ACCOUNT_ADDRESS;
 
-use crate::env::AzulTestEnv;
+use crate::env::azul_env;
 
 /// CLZ probe-contract init code.
 ///
@@ -39,8 +40,8 @@ const CLZ_EXPECTED_GAS_DELTA: u64 = 12;
 
 #[tokio::test]
 async fn azul_clz_op_code() {
-    let mut env = AzulTestEnv::new();
-    let contract_addr = env.first_contract_address();
+    let mut env = azul_env();
+    let contract_addr = TEST_ACCOUNT_ADDRESS.create(0);
 
     // ── Block 1 (ts=2, pre-fork): deploy CLZ probe contract ──────────
     let deploy_tx =
@@ -112,5 +113,5 @@ async fn azul_clz_op_code() {
     }
 
     // ── Batch and derive all 4 blocks ────────────────────────────────
-    env.derive_blocks([(block1, 1), (block2, 2), (block3, 3), (block4, 4)], 4, "Base V1").await;
+    env.derive_blocks([block1, block2, block3, block4], 4, "Base V1").await;
 }

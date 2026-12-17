@@ -3,7 +3,6 @@
 use base_action_harness::{
     ActionTestHarness, BatcherConfig, L1MinerConfig, SharedL1Chain, TestRollupConfigBuilder,
 };
-use base_batcher_encoder::{DaType, EncoderConfig};
 use base_common_genesis::UpgradeConfig;
 use base_protocol::L1BlockInfoTx;
 
@@ -103,10 +102,7 @@ async fn ecotone_l1_info_format_transitions_at_activation() {
 /// where `NonEmptyTransitionBlock` *does* fire.
 #[tokio::test]
 async fn ecotone_activation_block_user_txs_accepted_at_batch_layer() {
-    let batcher_cfg = BatcherConfig {
-        encoder: EncoderConfig { da_type: DaType::Calldata, ..EncoderConfig::default() },
-        ..BatcherConfig::default()
-    };
+    let batcher_cfg = BatcherConfig::calldata();
 
     // Canyon and Delta active at genesis; Ecotone at ts=6 (block 3).
     let ecotone_time = 6u64;
@@ -185,10 +181,7 @@ async fn ecotone_activation_block_user_txs_accepted_at_batch_layer() {
 /// All 4 L2 blocks must be derived.
 #[tokio::test]
 async fn ecotone_derivation_crosses_activation_boundary() {
-    let batcher_cfg = BatcherConfig {
-        encoder: EncoderConfig { da_type: DaType::Calldata, ..EncoderConfig::default() },
-        ..BatcherConfig::default()
-    };
+    let batcher_cfg = BatcherConfig::calldata();
 
     // All forks through Delta active at genesis so that Ecotone activates alone at ts=6.
     let ecotone_time = 6u64;

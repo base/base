@@ -1,10 +1,8 @@
 //! Action tests for the Holocene upgrade activation and Holocene-specific protocol changes.
 
 use base_action_harness::{
-    ActionL2Source, ActionTestHarness, Batcher, BatcherConfig, L1MinerConfig, SharedL1Chain,
-    TestRollupConfigBuilder,
+    ActionL2Source, Batcher, BatcherConfig, DerivationEnv, TestRollupConfigBuilder,
 };
-use base_batcher_encoder::{DaType, EncoderConfig};
 use base_common_genesis::UpgradeConfig;
 use base_consensus_derive::StepResult;
 
@@ -31,10 +29,7 @@ use base_consensus_derive::StepResult;
 /// [`ChannelAssembler`]: base_consensus_derive::stages::ChannelAssembler
 #[tokio::test]
 async fn holocene_derivation_crosses_activation_boundary() {
-    let batcher_cfg = BatcherConfig {
-        encoder: EncoderConfig { da_type: DaType::Calldata, ..EncoderConfig::default() },
-        ..BatcherConfig::default()
-    };
+    let batcher_cfg = BatcherConfig::calldata();
 
     // All forks through Granite at genesis; Holocene at ts=6 (block 3).
     // Fjord is needed so the batcher's brotli compression is accepted.
@@ -50,31 +45,21 @@ async fn holocene_derivation_crosses_activation_boundary() {
     };
     let rollup_cfg =
         TestRollupConfigBuilder::base_mainnet(&batcher_cfg).with_upgrades(upgrades).build();
-    let mut h = ActionTestHarness::new(L1MinerConfig::default(), rollup_cfg);
-
-    let l1_chain = SharedL1Chain::from_blocks(h.l1.chain().to_vec());
-    let mut builder = h.create_l2_sequencer(l1_chain);
-
-    let (mut node, chain) = h.create_test_rollup_node_from_sequencer(
-        &mut builder,
-        SharedL1Chain::from_blocks(h.l1.chain().to_vec()),
-    );
+    let mut env = DerivationEnv::new(rollup_cfg, batcher_cfg);
 
     // Build and submit 4 L2 blocks; no upgrade-tx constraint at Holocene,
     // so user txs are valid in all blocks including block 3.
-    let batcher = Batcher::new(ActionL2Source::new(), &h.rollup_config, batcher_cfg.clone());
     for _ in 1..=4u64 {
-        batcher.push_block(builder.build_next_block_with_single_transaction().await);
-        batcher.advance(&mut h.l1).await;
-        chain.push(h.l1.tip().clone());
+        let block = env.sequencer.build_next_block_with_single_transaction().await;
+        env.batch_and_mine(block).await;
     }
 
-    node.initialize().await;
+    env.verifier.initialize().await;
 
-    let total_derived = node.run_until_idle().await;
+    let total_derived = env.verifier.run_until_idle().await;
     assert_eq!(total_derived, 4, "all 4 L2 blocks must be derived");
     assert_eq!(
-        node.l2_safe_number(),
+        env.verifier.l2_safe_number(),
         4,
         "all 4 L2 blocks must derive through the Holocene boundary"
     );
@@ -85,14 +70,8 @@ async fn holocene_derivation_crosses_activation_boundary() {
 /// activation.
 #[tokio::test]
 async fn holocene_activation_flushes_buffered_pre_holocene_channel_data() {
-    let batcher_cfg = BatcherConfig {
-        encoder: EncoderConfig {
-            max_frame_size: 80,
-            da_type: DaType::Calldata,
-            ..EncoderConfig::default()
-        },
-        ..BatcherConfig::default()
-    };
+    let mut batcher_cfg = BatcherConfig::calldata();
+    batcher_cfg.encoder.max_frame_size = 80;
     let rollup_cfg = TestRollupConfigBuilder::base_mainnet(&batcher_cfg)
         .with_upgrades(UpgradeConfig {
             canyon_time: Some(0),
@@ -105,74 +84,59 @@ async fn holocene_activation_flushes_buffered_pre_holocene_channel_data() {
         })
         .with_channel_timeout(10)
         .build();
-    let mut h = ActionTestHarness::new(L1MinerConfig::default(), rollup_cfg);
+    let mut env = DerivationEnv::new(rollup_cfg, batcher_cfg);
 
-    let l1_chain = SharedL1Chain::from_blocks(h.l1.chain().to_vec());
-    let mut sequencer = h.create_l2_sequencer(l1_chain);
-    let block = sequencer.build_next_block_with_single_transaction().await;
+    let block = env.sequencer.build_next_block_with_single_transaction().await;
 
-    let mut source = ActionL2Source::new();
-    source.push(block.clone());
-    let batcher = Batcher::new(source, &h.rollup_config, batcher_cfg.clone());
-    batcher.encode_only().await;
+    env.batcher.push_block(block.clone());
+    env.batcher.encode_only().await;
     assert!(
-        batcher.pending_count() >= 2,
+        env.batcher.pending_count() >= 2,
         "test requires at least two frames; got {}",
-        batcher.pending_count()
+        env.batcher.pending_count()
     );
 
-    let (mut node, chain) = h.create_test_rollup_node_from_sequencer(
-        &mut sequencer,
-        SharedL1Chain::from_blocks(h.l1.chain().to_vec()),
-    );
+    env.batcher.stage_n_submissions(&mut env.harness.l1, 1);
+    env.harness.l1.mine_block();
+    env.batcher.observe_l1_block(env.harness.l1.tip()).await;
+    env.chain.push(env.harness.l1.tip().clone());
 
-    batcher.stage_n_submissions(&mut h.l1, 1);
-    h.l1.mine_block();
-    batcher.observe_l1_block(h.l1.tip()).await;
-    chain.push(h.l1.tip().clone());
-
-    node.initialize().await;
-    let derived = node.run_until_idle().await;
+    env.verifier.initialize().await;
+    let derived = env.verifier.run_until_idle().await;
     assert_eq!(derived, 0, "pre-Holocene frame 0 alone must not derive");
-    assert_eq!(node.l2_safe_number(), 0);
+    assert_eq!(env.verifier.l2_safe_number(), 0);
 
-    h.mine_and_push(&chain);
-    let derived = node.run_until_idle().await;
+    env.harness.mine_and_push(&env.chain);
+    let derived = env.verifier.run_until_idle().await;
     assert_eq!(derived, 0, "activation block has no complete batch");
-    assert_eq!(node.l2_safe_number(), 0);
+    assert_eq!(env.verifier.l2_safe_number(), 0);
 
-    let remaining = batcher.pending_count();
+    let remaining = env.batcher.pending_count();
     assert!(remaining > 0, "test requires post-Holocene remainder frames");
-    batcher.stage_n_submissions(&mut h.l1, remaining);
-    h.l1.mine_block();
-    batcher.observe_l1_block(h.l1.tip()).await;
-    chain.push(h.l1.tip().clone());
+    env.batcher.stage_n_submissions(&mut env.harness.l1, remaining);
+    env.harness.l1.mine_block();
+    env.batcher.observe_l1_block(env.harness.l1.tip()).await;
+    env.chain.push(env.harness.l1.tip().clone());
 
-    let derived = node.run_until_idle().await;
+    let derived = env.verifier.run_until_idle().await;
     assert_eq!(
         derived, 0,
         "post-activation remainder must not combine with pre-activation frame 0"
     );
-    assert_eq!(node.l2_safe_number(), 0);
+    assert_eq!(env.verifier.l2_safe_number(), 0);
 
-    let mut recovery_source = ActionL2Source::new();
-    recovery_source.push(block);
-    Batcher::new(recovery_source, &h.rollup_config, batcher_cfg.clone()).advance(&mut h.l1).await;
-    chain.push(h.l1.tip().clone());
+    env.harness.submit_l2_blocks(&env.chain, env.batcher_cfg.clone(), [block]).await;
 
-    let derived = node.run_until_idle().await;
+    let derived = env.verifier.run_until_idle().await;
     assert_eq!(derived, 1, "fresh post-activation channel should recover derivation");
-    assert_eq!(node.l2_safe_number(), 1);
+    assert_eq!(env.verifier.l2_safe_number(), 1);
 }
 
 /// After reorging from a post-Holocene L1 origin back before Holocene,
 /// derivation must use pre-Holocene future-batch buffering again.
 #[tokio::test]
 async fn holocene_reorg_backward_restores_pre_holocene_batch_buffering() {
-    let batcher_cfg = BatcherConfig {
-        encoder: EncoderConfig { da_type: DaType::Calldata, ..EncoderConfig::default() },
-        ..BatcherConfig::default()
-    };
+    let batcher_cfg = BatcherConfig::calldata();
     let rollup_cfg = TestRollupConfigBuilder::base_mainnet(&batcher_cfg)
         .with_upgrades(UpgradeConfig {
             canyon_time: Some(0),
@@ -184,52 +148,48 @@ async fn holocene_reorg_backward_restores_pre_holocene_batch_buffering() {
             ..Default::default()
         })
         .build();
-    let mut h = ActionTestHarness::new(L1MinerConfig::default(), rollup_cfg);
-
-    let l1_chain = SharedL1Chain::from_blocks(h.l1.chain().to_vec());
-    let mut sequencer = h.create_l2_sequencer(l1_chain);
-    let (mut node, chain) = h.create_test_rollup_node_from_sequencer(
-        &mut sequencer,
-        SharedL1Chain::from_blocks(h.l1.chain().to_vec()),
-    );
-    node.initialize().await;
+    let mut env = DerivationEnv::new(rollup_cfg, batcher_cfg);
+    env.verifier.initialize().await;
 
     for _ in 0..4 {
-        h.mine_and_push(&chain);
+        env.harness.mine_and_push(&env.chain);
     }
-    let derived = node.run_until_idle().await;
+    let derived = env.verifier.run_until_idle().await;
     assert_eq!(derived, 0, "empty pre/post-Holocene L1 blocks should not derive L2");
 
-    h.l1.reorg_to(0).expect("reorg to genesis");
-    chain.truncate_to(0);
-    node.act_reset(h.l2_genesis()).await;
+    env.harness.l1.reorg_to(0).expect("reorg to genesis");
+    env.chain.truncate_to(0);
+    env.verifier.act_reset(env.harness.l2_genesis()).await;
 
-    let mut blocks = sequencer.build_next_blocks_with_single_transactions(2).await;
+    let mut blocks = env.sequencer.build_next_blocks_with_single_transactions(2).await;
     let block_1 = blocks.remove(0);
     let block_2 = blocks.remove(0);
 
-    h.submit_l2_blocks(&chain, batcher_cfg.clone(), vec![block_2]).await;
-    let (_, hit) = node
+    env.harness.submit_l2_blocks(&env.chain, env.batcher_cfg.clone(), [block_2]).await;
+    let (_, hit) = env
+        .verifier
         .act_l2_pipeline_until(|r| matches!(r, StepResult::PreparedAttributes), 500)
         .await
         .expect("future pre-Holocene batch should not error");
     assert!(!hit, "future batch should buffer without deriving before its parent");
-    assert_eq!(node.l2_safe_number(), 0);
+    assert_eq!(env.verifier.l2_safe_number(), 0);
 
-    h.submit_l2_blocks(&chain, batcher_cfg, vec![block_1]).await;
-    let (_, hit) = node
+    env.harness.submit_l2_blocks(&env.chain, env.batcher_cfg.clone(), [block_1]).await;
+    let (_, hit) = env
+        .verifier
         .act_l2_pipeline_until(|r| matches!(r, StepResult::PreparedAttributes), 500)
         .await
         .expect("expected block 1 after parent batch arrives");
     assert!(hit, "block 1 should derive after its batch arrives");
-    assert_eq!(node.l2_safe_number(), 1);
+    assert_eq!(env.verifier.l2_safe_number(), 1);
 
-    let (_, hit) = node
+    let (_, hit) = env
+        .verifier
         .act_l2_pipeline_until(|r| matches!(r, StepResult::PreparedAttributes), 500)
         .await
         .expect("expected buffered block 2 after block 1");
     assert!(hit, "buffered block 2 should derive after block 1 is safe");
-    assert_eq!(node.l2_safe_number(), 2);
+    assert_eq!(env.verifier.l2_safe_number(), 2);
 }
 
 // ---------------------------------------------------------------------------
@@ -255,14 +215,8 @@ async fn holocene_reorg_backward_restores_pre_holocene_batch_buffering() {
 /// [`ChannelBank`]: base_consensus_derive::stages::ChannelBank
 #[tokio::test]
 async fn holocene_non_sequential_frame_pruned_channel_never_completes() {
-    let batcher_cfg = BatcherConfig {
-        encoder: EncoderConfig {
-            max_frame_size: 80,
-            da_type: DaType::Calldata,
-            ..EncoderConfig::default()
-        },
-        ..BatcherConfig::default()
-    };
+    let mut batcher_cfg = BatcherConfig::calldata();
+    batcher_cfg.encoder.max_frame_size = 80;
     let rollup_cfg = TestRollupConfigBuilder::base_mainnet(&batcher_cfg)
         .with_upgrades(UpgradeConfig {
             canyon_time: Some(0),
@@ -275,45 +229,36 @@ async fn holocene_non_sequential_frame_pruned_channel_never_completes() {
         })
         .with_channel_timeout(10) // generous timeout so the channel doesn't expire naturally
         .build();
-    let mut h = ActionTestHarness::new(L1MinerConfig::default(), rollup_cfg);
+    let mut env = DerivationEnv::new(rollup_cfg, batcher_cfg);
 
-    let l1_chain = SharedL1Chain::from_blocks(h.l1.chain().to_vec());
-    let mut sequencer = h.create_l2_sequencer(l1_chain);
-    let block = sequencer.build_next_block_with_single_transaction().await;
+    let block = env.sequencer.build_next_block_with_single_transaction().await;
 
     // Encode the block into frames without mining.
-    let mut source = ActionL2Source::new();
-    source.push(block);
-    let batcher = Batcher::new(source, &h.rollup_config, batcher_cfg.clone());
-    batcher.encode_only().await;
-    let frame_count = batcher.pending_count();
+    env.batcher.push_block(block);
+    env.batcher.encode_only().await;
+    let frame_count = env.batcher.pending_count();
     assert!(
         frame_count >= 3,
         "need ≥3 frames to skip frame 1; got {frame_count} (decrease max_frame_size)"
     );
 
-    let (mut node, chain) = h.create_test_rollup_node_from_sequencer(
-        &mut sequencer,
-        SharedL1Chain::from_blocks(h.l1.chain().to_vec()),
-    );
-
     // Submit frame 0 and frame 2 in the same L1 block — skipping frame 1.
     // Under Holocene, FrameQueue::prune removes frame 2 because
     // frame 0.number + 1 != frame 2.number (0 + 1 = 1 ≠ 2).
-    batcher.stage_n_submissions(&mut h.l1, 1); // frame 0
-    batcher.drop_n_submissions(1); // drop frame 1
-    batcher.stage_n_submissions(&mut h.l1, 1); // frame 2 (non-sequential)
-    h.l1.mine_block();
-    batcher.observe_l1_block(h.l1.tip()).await;
-    chain.push(h.l1.tip().clone()); // L1 block 1: frames 0 and 2
+    env.batcher.stage_n_submissions(&mut env.harness.l1, 1); // frame 0
+    env.batcher.drop_n_submissions(1); // drop frame 1
+    env.batcher.stage_n_submissions(&mut env.harness.l1, 1); // frame 2 (non-sequential)
+    env.harness.l1.mine_block();
+    env.batcher.observe_l1_block(env.harness.l1.tip()).await;
+    env.chain.push(env.harness.l1.tip().clone()); // L1 block 1: frames 0 and 2
 
-    node.initialize().await;
-    node.run_until_idle().await;
+    env.verifier.initialize().await;
+    env.verifier.run_until_idle().await;
 
     // Frame 2 is pruned by FrameQueue — channel 0 only has frame 0.
     // Channel is incomplete; safe head stays at genesis.
     assert_eq!(
-        node.l2_safe_number(),
+        env.verifier.l2_safe_number(),
         0,
         "channel with missing frame 1 must never complete under Holocene"
     );
@@ -321,14 +266,14 @@ async fn holocene_non_sequential_frame_pruned_channel_never_completes() {
     // Mine additional empty L1 blocks past the channel timeout to confirm
     // the channel is permanently abandoned (not just waiting for more frames).
     for _ in 0..12 {
-        h.mine_and_push(&chain);
+        env.harness.mine_and_push(&env.chain);
     }
-    for _ in 2..=h.l1.latest_number() {
-        node.run_until_idle().await;
+    for _ in 2..=env.harness.l1.latest_number() {
+        env.verifier.run_until_idle().await;
     }
 
     assert_eq!(
-        node.l2_safe_number(),
+        env.verifier.l2_safe_number(),
         0,
         "safe head must remain at genesis: non-sequential frame was pruned, channel never completed"
     );
@@ -359,14 +304,8 @@ async fn holocene_non_sequential_frame_pruned_channel_never_completes() {
 /// [`FrameQueue::prune`]: base_consensus_derive::stages::FrameQueue::prune
 #[tokio::test]
 async fn holocene_new_channel_abandons_incomplete_old_channel() {
-    let batcher_cfg = BatcherConfig {
-        encoder: EncoderConfig {
-            max_frame_size: 80,
-            da_type: DaType::Calldata,
-            ..EncoderConfig::default()
-        },
-        ..BatcherConfig::default()
-    };
+    let mut batcher_cfg = BatcherConfig::calldata();
+    batcher_cfg.encoder.max_frame_size = 80;
     let rollup_cfg = TestRollupConfigBuilder::base_mainnet(&batcher_cfg)
         .with_upgrades(UpgradeConfig {
             canyon_time: Some(0),
@@ -379,47 +318,40 @@ async fn holocene_new_channel_abandons_incomplete_old_channel() {
         })
         .with_channel_timeout(10)
         .build();
-    let mut h = ActionTestHarness::new(L1MinerConfig::default(), rollup_cfg);
+    let mut env = DerivationEnv::new(rollup_cfg, batcher_cfg);
 
-    let l1_chain = SharedL1Chain::from_blocks(h.l1.chain().to_vec());
-    let mut sequencer = h.create_l2_sequencer(l1_chain);
-
-    let block_a = sequencer.build_next_block_with_single_transaction().await;
-    let block_b = sequencer.build_next_block_with_single_transaction().await;
+    let block_a = env.sequencer.build_next_block_with_single_transaction().await;
+    let block_b = env.sequencer.build_next_block_with_single_transaction().await;
 
     // Encode channel A (block A) and channel B (block B) separately.
     // Each Batcher instance generates a distinct random channel ID.
-    let mut source_a = ActionL2Source::new();
-    source_a.push(block_a);
-    let batcher_a = Batcher::new(source_a, &h.rollup_config, batcher_cfg.clone());
+    let batcher_a = &env.batcher;
+    batcher_a.push_block(block_a);
     batcher_a.encode_only().await;
 
-    let mut source_b = ActionL2Source::new();
-    source_b.push(block_b);
-    let batcher_b = Batcher::new(source_b, &h.rollup_config, batcher_cfg.clone());
+    let batcher_b = Batcher::new(
+        ActionL2Source::from_blocks([block_b]),
+        &env.harness.rollup_config,
+        env.batcher_cfg.clone(),
+    );
     batcher_b.encode_only().await;
 
     let n_a = batcher_a.pending_count();
     let n_b = batcher_b.pending_count();
     assert!(n_a >= 2, "channel A needs ≥2 frames; got {n_a}");
 
-    let (mut node, chain) = h.create_test_rollup_node_from_sequencer(
-        &mut sequencer,
-        SharedL1Chain::from_blocks(h.l1.chain().to_vec()),
-    );
-
     // L1 block 1: only frame 0 of channel A (channel is incomplete).
-    batcher_a.stage_n_submissions(&mut h.l1, 1); // frame 0 of channel A
-    h.l1.mine_block();
-    batcher_a.observe_l1_block(h.l1.tip()).await;
-    chain.push(h.l1.tip().clone()); // L1 block 1: frame 0 of channel A
+    batcher_a.stage_n_submissions(&mut env.harness.l1, 1); // frame 0 of channel A
+    env.harness.l1.mine_block();
+    batcher_a.observe_l1_block(env.harness.l1.tip()).await;
+    env.chain.push(env.harness.l1.tip().clone()); // L1 block 1: frame 0 of channel A
 
-    node.initialize().await;
-    node.run_until_idle().await;
+    env.verifier.initialize().await;
+    env.verifier.run_until_idle().await;
 
     // Channel A is open but incomplete — safe head stays at genesis.
     assert_eq!(
-        node.l2_safe_number(),
+        env.verifier.l2_safe_number(),
         0,
         "channel A only has frame 0; safe head must stay at genesis"
     );
@@ -429,13 +361,13 @@ async fn holocene_new_channel_abandons_incomplete_old_channel() {
     // channel B's frame 0 arrives (different ID, B is not last), the queue
     // drains all of channel A's frames. Channel B assembles and derives.
     for _ in 0..n_b {
-        batcher_b.stage_n_submissions(&mut h.l1, 1);
+        batcher_b.stage_n_submissions(&mut env.harness.l1, 1);
     }
-    h.l1.mine_block();
-    batcher_b.observe_l1_block(h.l1.tip()).await;
-    chain.push(h.l1.tip().clone()); // L1 block 2: all frames of channel B
+    env.harness.l1.mine_block();
+    batcher_b.observe_l1_block(env.harness.l1.tip()).await;
+    env.chain.push(env.harness.l1.tip().clone()); // L1 block 2: all frames of channel B
 
-    node.run_until_idle().await;
+    env.verifier.run_until_idle().await;
 
     // Channel A was abandoned (Holocene pruning). Channel B derived block B.
     // Block A was never derived since channel A was discarded.
@@ -447,7 +379,7 @@ async fn holocene_new_channel_abandons_incomplete_old_channel() {
     // block 2 is a future batch from the perspective of the batch queue
     // (expected_timestamp = genesis + block_time = 2, but block B is ts=4).
     assert_eq!(
-        node.l2_safe_number(),
+        env.verifier.l2_safe_number(),
         0,
         "channel A was abandoned; block A (L2 block 1) never derived; \
          block B (L2 block 2) is a future batch and cannot be emitted"
@@ -470,14 +402,8 @@ async fn holocene_new_channel_abandons_incomplete_old_channel() {
 /// [`Batcher`]: base_action_harness::Batcher
 #[tokio::test]
 async fn holocene_non_sequential_frame_pruned_then_recovery_succeeds() {
-    let batcher_cfg = BatcherConfig {
-        encoder: EncoderConfig {
-            max_frame_size: 80,
-            da_type: DaType::Calldata,
-            ..EncoderConfig::default()
-        },
-        ..BatcherConfig::default()
-    };
+    let mut batcher_cfg = BatcherConfig::calldata();
+    batcher_cfg.encoder.max_frame_size = 80;
     let rollup_cfg = TestRollupConfigBuilder::base_mainnet(&batcher_cfg)
         .with_upgrades(UpgradeConfig {
             canyon_time: Some(0),
@@ -490,39 +416,30 @@ async fn holocene_non_sequential_frame_pruned_then_recovery_succeeds() {
         })
         .with_channel_timeout(10)
         .build();
-    let mut h = ActionTestHarness::new(L1MinerConfig::default(), rollup_cfg);
+    let mut env = DerivationEnv::new(rollup_cfg, batcher_cfg);
 
-    let l1_chain = SharedL1Chain::from_blocks(h.l1.chain().to_vec());
-    let mut sequencer = h.create_l2_sequencer(l1_chain);
-    let block = sequencer.build_next_block_with_single_transaction().await;
+    let block = env.sequencer.build_next_block_with_single_transaction().await;
 
     // Encode the block into frames without mining.
-    let mut source = ActionL2Source::new();
-    source.push(block.clone());
-    let batcher = Batcher::new(source, &h.rollup_config, batcher_cfg.clone());
-    batcher.encode_only().await;
-    let frame_count = batcher.pending_count();
+    env.batcher.push_block(block.clone());
+    env.batcher.encode_only().await;
+    let frame_count = env.batcher.pending_count();
     assert!(frame_count >= 3, "need ≥3 frames to skip frame 1; got {frame_count}");
 
-    let (mut node, chain) = h.create_test_rollup_node_from_sequencer(
-        &mut sequencer,
-        SharedL1Chain::from_blocks(h.l1.chain().to_vec()),
-    );
-
     // Submit frame 0 and frame 2 in the same L1 block — skipping frame 1.
-    batcher.stage_n_submissions(&mut h.l1, 1); // frame 0
-    batcher.drop_n_submissions(1); // drop frame 1
-    batcher.stage_n_submissions(&mut h.l1, 1); // frame 2 (non-sequential)
-    h.l1.mine_block();
-    batcher.observe_l1_block(h.l1.tip()).await;
-    chain.push(h.l1.tip().clone());
+    env.batcher.stage_n_submissions(&mut env.harness.l1, 1); // frame 0
+    env.batcher.drop_n_submissions(1); // drop frame 1
+    env.batcher.stage_n_submissions(&mut env.harness.l1, 1); // frame 2 (non-sequential)
+    env.harness.l1.mine_block();
+    env.batcher.observe_l1_block(env.harness.l1.tip()).await;
+    env.chain.push(env.harness.l1.tip().clone());
 
-    node.initialize().await;
-    node.run_until_idle().await;
+    env.verifier.initialize().await;
+    env.verifier.run_until_idle().await;
 
     // Channel is broken — safe head stays at genesis.
     assert_eq!(
-        node.l2_safe_number(),
+        env.verifier.l2_safe_number(),
         0,
         "channel with missing frame 1 must never complete under Holocene"
     );
@@ -535,31 +452,26 @@ async fn holocene_non_sequential_frame_pruned_then_recovery_succeeds() {
     // ChannelAssembler unconditionally replacing its active channel when a new
     // channel's frame 0 arrives (regardless of timeout state).
     for _ in 0..5 {
-        h.mine_and_push(&chain);
+        env.harness.mine_and_push(&env.chain);
     }
-    for _ in 2..=h.l1.latest_number() {
-        node.run_until_idle().await;
+    for _ in 2..=env.harness.l1.latest_number() {
+        env.verifier.run_until_idle().await;
     }
     assert_eq!(
-        node.l2_safe_number(),
+        env.verifier.l2_safe_number(),
         0,
         "safe head must remain at genesis: broken channel was pruned, no recovery submitted yet"
     );
 
     // -- Recovery: new Batcher (new channel ID) re-submits all frames in order.
-    // `block` was cloned into `source` above (line 372), so the original value
-    // is still valid here — same L2 block 1 with the same transactions and
-    // timestamp. The sequencer has not advanced since build_next_block_with_single_transaction().
-    let mut recovery_source = ActionL2Source::new();
-    recovery_source.push(block);
-    let batcher2 = Batcher::new(recovery_source, &h.rollup_config, batcher_cfg.clone());
-    batcher2.advance(&mut h.l1).await;
-    chain.push(h.l1.tip().clone());
+    // `block` is the same L2 block 1 with the same transactions and timestamp;
+    // the sequencer has not advanced since building it.
+    env.harness.submit_l2_blocks(&env.chain, env.batcher_cfg.clone(), [block]).await;
 
-    node.run_until_idle().await;
+    env.verifier.run_until_idle().await;
 
     assert_eq!(
-        node.l2_safe_number(),
+        env.verifier.l2_safe_number(),
         1,
         "safe head must advance to 1 after clean recovery submission"
     );

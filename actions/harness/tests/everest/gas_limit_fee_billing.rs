@@ -4,9 +4,10 @@
 
 use alloy_consensus::{BlockHeader, Transaction, TxReceipt};
 use alloy_primitives::{Address, Bytes, TxKind, U256};
+use base_action_harness::DerivationEnv;
 use base_common_consensus::{BaseBlock, BaseReceipt};
 
-use crate::env::{EVEREST_ACTIVATION_TIMESTAMP, EverestTestEnv};
+use crate::env::{EVEREST_ACTIVATION_TIMESTAMP, everest_env};
 
 /// Gas limit of the transfers, far above the 21 000 a plain transfer consumes.
 const TRANSFER_GAS_LIMIT: u64 = 100_000;
@@ -14,18 +15,9 @@ const TRANSFER_GAS_LIMIT: u64 = 100_000;
 const TRANSFER_GAS_USED: u64 = 21_000;
 
 /// Builds the next block with one over-provisioned transfer from the harness test account.
-async fn build_block_with_transfer(env: &mut EverestTestEnv) -> BaseBlock {
-    let tx = {
-        let account = env.sequencer.test_account();
-        let mut account = account.lock().expect("test account lock");
-        account.create_tx(
-            env.chain_id,
-            TxKind::Call(Address::ZERO),
-            Bytes::new(),
-            U256::from(1),
-            TRANSFER_GAS_LIMIT,
-        )
-    };
+async fn build_block_with_transfer(env: &mut DerivationEnv) -> BaseBlock {
+    let tx =
+        env.create_tx(TxKind::Call(Address::ZERO), Bytes::new(), U256::from(1), TRANSFER_GAS_LIMIT);
     env.sequencer.build_next_block_with_transactions(vec![tx]).await
 }
 
@@ -48,7 +40,7 @@ fn gas_per_transaction(deposits: &[BaseReceipt], user: &[BaseReceipt]) -> (Vec<u
 /// metered gas, and the verifier re-derives both blocks.
 #[tokio::test]
 async fn everest_bills_transfers_for_their_gas_limit_and_derives() {
-    let mut env = EverestTestEnv::new();
+    let mut env = everest_env();
 
     let pre_everest = build_block_with_transfer(&mut env).await;
     assert!(pre_everest.header.timestamp() < EVEREST_ACTIVATION_TIMESTAMP);
@@ -84,11 +76,6 @@ async fn everest_bills_transfers_for_their_gas_limit_and_derives() {
         );
     }
 
-    let pre_everest_number = pre_everest.header.number;
     let everest_number = everest.header.number;
-    env.derive_blocks(
-        [(pre_everest, pre_everest_number), (everest, everest_number)],
-        everest_number,
-    )
-    .await;
+    env.derive_blocks([pre_everest, everest], everest_number, "Everest").await;
 }

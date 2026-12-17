@@ -10,11 +10,7 @@
 //! [`ActionEngineClient`]: base_action_harness::ActionEngineClient
 //! [`TestGossipTransport`]: base_action_harness::TestGossipTransport
 
-use base_action_harness::{
-    ActionL2Source, ActionTestHarness, Batcher, BatcherConfig, L1MinerConfig, SharedL1Chain,
-    TestRollupConfigBuilder,
-};
-use base_batcher_encoder::{DaType, EncoderConfig};
+use base_action_harness::{BatcherConfig, DerivationEnv, TestRollupConfigBuilder};
 
 /// [`TestRollupNode`] derives L2 blocks produced by the sequencer from
 /// calldata batches using real EVM execution.
@@ -29,31 +25,19 @@ use base_batcher_encoder::{DaType, EncoderConfig};
 async fn test_rollup_node_derives_batched_blocks() {
     const L2_BLOCK_COUNT: u64 = 3;
 
-    let batcher_cfg = BatcherConfig {
-        encoder: EncoderConfig { da_type: DaType::Calldata, ..EncoderConfig::default() },
-        ..BatcherConfig::default()
-    };
+    let batcher_cfg = BatcherConfig::calldata();
     let rollup_cfg = TestRollupConfigBuilder::base_mainnet(&batcher_cfg).build();
-    let mut h = ActionTestHarness::new(L1MinerConfig::default(), rollup_cfg);
+    let mut env = DerivationEnv::new(rollup_cfg, batcher_cfg);
 
-    let chain = SharedL1Chain::from_blocks(h.l1.chain().to_vec());
-    let mut sequencer = h.create_l2_sequencer(chain.clone());
-    let transport = h.create_supervised_p2p(&mut sequencer);
-    let mut node = h.create_test_rollup_node(&sequencer, chain.clone(), transport);
+    let blocks = env.sequencer.build_next_blocks_with_single_transactions(L2_BLOCK_COUNT).await;
 
-    let mut source = ActionL2Source::new();
-    for _ in 0..L2_BLOCK_COUNT {
-        source.push(sequencer.build_next_block_with_single_transaction().await);
-    }
-
-    Batcher::new(source, &h.rollup_config, batcher_cfg).advance(&mut h.l1).await;
-    chain.push(h.l1.tip().clone());
-    node.initialize().await;
-    let derived = node.run_until_idle().await;
+    env.harness.submit_l2_blocks(&env.chain, env.batcher_cfg.clone(), blocks).await;
+    env.verifier.initialize().await;
+    let derived = env.verifier.run_until_idle().await;
 
     assert_eq!(derived, L2_BLOCK_COUNT as usize, "expected {L2_BLOCK_COUNT} blocks derived");
     assert_eq!(
-        node.l2_safe_number(),
+        env.verifier.l2_safe_number(),
         L2_BLOCK_COUNT,
         "safe head should be at block {L2_BLOCK_COUNT}"
     );
@@ -74,47 +58,42 @@ async fn test_rollup_node_derives_batched_blocks() {
 async fn test_rollup_node_gossip_then_derivation() {
     const L2_BLOCK_COUNT: u64 = 5;
 
-    let batcher_cfg = BatcherConfig {
-        encoder: EncoderConfig { da_type: DaType::Calldata, ..EncoderConfig::default() },
-        ..BatcherConfig::default()
-    };
+    let batcher_cfg = BatcherConfig::calldata();
     let rollup_cfg = TestRollupConfigBuilder::base_mainnet(&batcher_cfg).build();
-    let mut h = ActionTestHarness::new(L1MinerConfig::default(), rollup_cfg);
-
-    let chain = SharedL1Chain::from_blocks(h.l1.chain().to_vec());
-    let mut sequencer = h.create_l2_sequencer(chain.clone());
-    let transport = h.create_supervised_p2p(&mut sequencer);
-    let mut node = h.create_test_rollup_node(&sequencer, chain.clone(), transport);
+    let mut env = DerivationEnv::new(rollup_cfg, batcher_cfg);
 
     // Build blocks and gossip each one before any L1 batching.
-    let mut source = ActionL2Source::new();
+    let mut blocks = Vec::new();
     for _ in 0..L2_BLOCK_COUNT {
-        let block = sequencer.build_next_block_with_single_transaction().await;
-        sequencer.broadcast_unsafe_block(&block);
-        source.push(block);
+        let block = env.sequencer.build_next_block_with_single_transaction().await;
+        env.sequencer.broadcast_unsafe_block(&block);
+        blocks.push(block);
     }
 
     // Initialize then step once to drain the gossip channel; unsafe_head should be at 5.
-    node.initialize().await;
-    node.run_until_idle().await;
+    env.verifier.initialize().await;
+    env.verifier.run_until_idle().await;
 
     assert_eq!(
-        node.l2_unsafe_number(),
+        env.verifier.l2_unsafe_number(),
         L2_BLOCK_COUNT,
         "unsafe_head should be at {L2_BLOCK_COUNT} after gossip drain"
     );
-    assert_eq!(node.l2_safe_number(), 0, "safe_head must stay at genesis before batches land");
+    assert_eq!(
+        env.verifier.l2_safe_number(),
+        0,
+        "safe_head must stay at genesis before batches land"
+    );
 
     // Batch and mine so the pipeline can derive.
-    Batcher::new(source, &h.rollup_config, batcher_cfg).advance(&mut h.l1).await;
-    chain.push(h.l1.tip().clone());
-    let derived = node.run_until_idle().await;
+    env.harness.submit_l2_blocks(&env.chain, env.batcher_cfg.clone(), blocks).await;
+    let derived = env.verifier.run_until_idle().await;
 
     assert_eq!(derived, L2_BLOCK_COUNT as usize, "expected {L2_BLOCK_COUNT} blocks derived");
-    assert_eq!(node.l2_safe_number(), L2_BLOCK_COUNT, "safe_head should have caught up");
+    assert_eq!(env.verifier.l2_safe_number(), L2_BLOCK_COUNT, "safe_head should have caught up");
     assert_eq!(
-        node.l2_unsafe_number(),
-        node.l2_safe_number(),
+        env.verifier.l2_unsafe_number(),
+        env.verifier.l2_safe_number(),
         "unsafe_head and safe_head should be equal after safe chain caught up"
     );
 }
@@ -129,30 +108,25 @@ async fn test_rollup_node_gossip_then_derivation() {
 async fn test_rollup_node_out_of_order_gossip_dropped() {
     let batcher_cfg = BatcherConfig::default();
     let rollup_cfg = TestRollupConfigBuilder::base_mainnet(&batcher_cfg).build();
-    let h = ActionTestHarness::new(L1MinerConfig::default(), rollup_cfg);
+    let mut env = DerivationEnv::new(rollup_cfg, batcher_cfg);
 
-    let chain = SharedL1Chain::from_blocks(h.l1.chain().to_vec());
-    let mut sequencer = h.create_l2_sequencer(chain.clone());
-    let transport = h.create_supervised_p2p(&mut sequencer);
-    let mut node = h.create_test_rollup_node(&sequencer, chain, transport);
-
-    let block1 = sequencer.build_next_block_with_single_transaction().await;
-    let _block2 = sequencer.build_next_block_with_single_transaction().await;
-    let block3 = sequencer.build_next_block_with_single_transaction().await;
+    let block1 = env.sequencer.build_next_block_with_single_transaction().await;
+    let _block2 = env.sequencer.build_next_block_with_single_transaction().await;
+    let block3 = env.sequencer.build_next_block_with_single_transaction().await;
 
     // Inject block 3 first — gap-jump, must be dropped.
-    sequencer.broadcast_unsafe_block(&block3);
-    node.initialize().await;
-    assert_eq!(node.l2_unsafe_number(), 0, "gap-jump block 3 must be dropped");
+    env.sequencer.broadcast_unsafe_block(&block3);
+    env.verifier.initialize().await;
+    assert_eq!(env.verifier.l2_unsafe_number(), 0, "gap-jump block 3 must be dropped");
 
     // Inject block 1 — sequential, must advance.
-    sequencer.broadcast_unsafe_block(&block1);
+    env.sequencer.broadcast_unsafe_block(&block1);
     // step() calls drain_gossip() internally.
-    node.step().await;
-    assert_eq!(node.l2_unsafe_number(), 1, "block 1 should advance unsafe_head to 1");
+    env.verifier.step().await;
+    assert_eq!(env.verifier.l2_unsafe_number(), 1, "block 1 should advance unsafe_head to 1");
 
     // Inject block 3 again — still a gap (unsafe_head=1, next expected=2).
-    sequencer.broadcast_unsafe_block(&block3);
-    node.step().await;
-    assert_eq!(node.l2_unsafe_number(), 1, "block 3 must be dropped when unsafe_head=1");
+    env.sequencer.broadcast_unsafe_block(&block3);
+    env.verifier.step().await;
+    assert_eq!(env.verifier.l2_unsafe_number(), 1, "block 3 must be dropped when unsafe_head=1");
 }

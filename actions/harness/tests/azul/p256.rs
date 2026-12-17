@@ -1,8 +1,9 @@
 //! P256VERIFY precompile gas cost test across the Base Azul boundary.
 
 use alloy_primitives::{Bytes, TxKind, U256, hex};
+use base_action_harness::TEST_ACCOUNT_ADDRESS;
 
-use crate::env::AzulTestEnv;
+use crate::env::azul_env;
 
 /// P256VERIFY probe-contract init code (12 bytes init + 34 bytes runtime).
 ///
@@ -30,8 +31,8 @@ const P256_SENTINEL_SLOT: U256 = U256::from_limbs([2, 0, 0, 0]);
 /// P256VERIFY gas cost doubles after Base Azul (3,450 → 6,900).
 #[tokio::test]
 async fn azul_p256_verify_gas_cost_increase() {
-    let mut env = AzulTestEnv::new();
-    let contract_addr = env.first_contract_address();
+    let mut env = azul_env();
+    let contract_addr = TEST_ACCOUNT_ADDRESS.create(0);
 
     // ── Block 1 (ts=2, pre-fork): deploy P256VERIFY probe contract ───
     let deploy_tx =
@@ -77,5 +78,5 @@ async fn azul_p256_verify_gas_cost_increase() {
     );
 
     // ── Batch and derive ─────────────────────────────────────────────
-    env.derive_blocks([(block1, 1), (block2, 2), (block3, 3)], 3, "Base Azul").await;
+    env.derive_blocks([block1, block2, block3], 3, "Base Azul").await;
 }

@@ -1,10 +1,9 @@
 //! Action tests for upgrade activation gating and cascade semantics.
 
 use base_action_harness::{
-    ActionL2Source, ActionTestHarness, Batcher, BatcherConfig, L1MinerConfig, SharedL1Chain,
+    ActionTestHarness, BatcherConfig, DerivationEnv, L1MinerConfig, SharedL1Chain,
     TestRollupConfigBuilder,
 };
-use base_batcher_encoder::{DaType, EncoderConfig};
 use base_common_genesis::UpgradeConfig;
 
 // ---------------------------------------------------------------------------
@@ -260,19 +259,14 @@ fn base_azul_is_standalone_from_jovian() {
 /// The net result: zero L2 blocks derived, pipeline returns `Ok(0)`.
 #[tokio::test]
 async fn span_batch_rejected_before_delta() {
-    let batcher_cfg = BatcherConfig::default();
+    let span_cfg = BatcherConfig::calldata();
     let upgrades = UpgradeConfig { canyon_time: Some(0), ..Default::default() };
     let rollup_cfg =
-        TestRollupConfigBuilder::base_mainnet(&batcher_cfg).with_upgrades(upgrades).build();
+        TestRollupConfigBuilder::base_mainnet(&span_cfg).with_upgrades(upgrades).build();
     let mut h = ActionTestHarness::new(L1MinerConfig::default(), rollup_cfg);
 
     let l1_chain = SharedL1Chain::from_blocks(h.l1.chain().to_vec());
     let mut builder = h.create_l2_sequencer(l1_chain);
-
-    let span_cfg = BatcherConfig {
-        encoder: EncoderConfig { da_type: DaType::Calldata, ..EncoderConfig::default() },
-        ..batcher_cfg.clone()
-    };
 
     let blocks = [
         builder.build_next_block_with_single_transaction().await,
@@ -299,20 +293,15 @@ async fn span_batch_rejected_before_delta() {
 /// batch derives successfully.
 #[tokio::test]
 async fn span_batch_derives_after_delta() {
-    let batcher_cfg = BatcherConfig::default();
+    let span_cfg = BatcherConfig::calldata();
     let upgrades =
         UpgradeConfig { canyon_time: Some(0), delta_time: Some(0), ..Default::default() };
     let rollup_cfg =
-        TestRollupConfigBuilder::base_mainnet(&batcher_cfg).with_upgrades(upgrades).build();
+        TestRollupConfigBuilder::base_mainnet(&span_cfg).with_upgrades(upgrades).build();
     let mut h = ActionTestHarness::new(L1MinerConfig::default(), rollup_cfg);
 
     let l1_chain = SharedL1Chain::from_blocks(h.l1.chain().to_vec());
     let mut builder = h.create_l2_sequencer(l1_chain);
-
-    let span_cfg = BatcherConfig {
-        encoder: EncoderConfig { da_type: DaType::Calldata, ..EncoderConfig::default() },
-        ..batcher_cfg.clone()
-    };
 
     let blocks = [
         builder.build_next_block_with_single_transaction().await,
@@ -336,33 +325,22 @@ async fn span_batch_derives_after_delta() {
 /// one L2 block per L1 block, regardless of span batch gating.
 #[tokio::test]
 async fn single_batch_derives_with_fjord() {
-    let batcher_cfg = BatcherConfig {
-        encoder: EncoderConfig { da_type: DaType::Calldata, ..EncoderConfig::default() },
-        ..BatcherConfig::default()
-    };
+    let batcher_cfg = BatcherConfig::calldata();
     let upgrades = UpgradeConfig { fjord_time: Some(0), ..Default::default() };
     let rollup_cfg =
         TestRollupConfigBuilder::base_mainnet(&batcher_cfg).with_upgrades(upgrades).build();
-    let mut h = ActionTestHarness::new(L1MinerConfig::default(), rollup_cfg);
+    let mut env = DerivationEnv::new(rollup_cfg, batcher_cfg);
 
-    let l1_chain = SharedL1Chain::from_blocks(h.l1.chain().to_vec());
-    let mut builder = h.create_l2_sequencer(l1_chain);
-
-    let batcher = Batcher::new(ActionL2Source::new(), &h.rollup_config, batcher_cfg.clone());
     for _ in 0..2 {
-        batcher.push_block(builder.build_next_block_with_single_transaction().await);
-        batcher.advance(&mut h.l1).await;
+        let block = env.sequencer.build_next_block_with_single_transaction().await;
+        env.batch_and_mine(block).await;
     }
 
-    let (mut node, _chain) = h.create_test_rollup_node_from_sequencer(
-        &mut builder,
-        SharedL1Chain::from_blocks(h.l1.chain().to_vec()),
-    );
-    node.initialize().await;
+    env.verifier.initialize().await;
 
-    let total_derived = node.run_until_idle().await;
+    let total_derived = env.verifier.run_until_idle().await;
     assert_eq!(total_derived, 2, "both L2 blocks must be derived");
-    assert_eq!(node.l2_safe_number(), 2, "safe head should advance to block 2");
+    assert_eq!(env.verifier.l2_safe_number(), 2, "safe head should advance to block 2");
 }
 
 /// Derivation must succeed across the Jovian activation boundary.
@@ -381,10 +359,7 @@ async fn single_batch_derives_with_fjord() {
 /// attribute set.
 #[tokio::test]
 async fn jovian_derivation_crosses_activation_boundary() {
-    let batcher_cfg = BatcherConfig {
-        encoder: EncoderConfig { da_type: DaType::Calldata, ..EncoderConfig::default() },
-        ..BatcherConfig::default()
-    };
+    let batcher_cfg = BatcherConfig::calldata();
 
     // All forks through Isthmus active from genesis so that at ts=6 only
     // Jovian is "new". With block_time=2 and L2 genesis at ts=0:
@@ -397,43 +372,34 @@ async fn jovian_derivation_crosses_activation_boundary() {
         .through_isthmus()
         .with_jovian_at(jovian_time)
         .build();
-    let mut h = ActionTestHarness::new(L1MinerConfig::default(), rollup_cfg);
-
-    let l1_chain = SharedL1Chain::from_blocks(h.l1.chain().to_vec());
-    let mut builder = h.create_l2_sequencer(l1_chain);
+    let mut env = DerivationEnv::new(rollup_cfg, batcher_cfg);
 
     let mut block_hashes = [Default::default(); 5];
-    let batcher = Batcher::new(ActionL2Source::new(), &h.rollup_config, batcher_cfg.clone());
     for i in 1..=4u64 {
         let block = if i == 3 {
             // First Jovian block: must contain no user transactions.
-            builder.build_empty_block().await
+            env.sequencer.build_empty_block().await
         } else {
-            builder.build_next_block_with_single_transaction().await
+            env.sequencer.build_next_block_with_single_transaction().await
         };
         block_hashes[i as usize] = block.header.hash_slow();
-        batcher.push_block(block);
-        batcher.advance(&mut h.l1).await;
+        env.batch_and_mine(block).await;
     }
 
-    let (mut node, _chain) = h.create_test_rollup_node_from_sequencer(
-        &mut builder,
-        SharedL1Chain::from_blocks(h.l1.chain().to_vec()),
-    );
     // The Jovian activation block (block 3) has upgrade deposit transactions
     // injected by the derivation pipeline that the sequencer did not execute.
     // These contract deployments change the EVM state root, causing a permanent
     // EVM state divergence from the sequencer for all subsequent blocks. Clear
     // the sequencer-registered state roots for blocks 3 and 4 so the node
     // skips state-root validation for them.
-    node.register_block_hash(3, block_hashes[3]);
-    node.register_block_hash(4, block_hashes[4]);
-    node.initialize().await;
+    env.verifier.register_block_hash(3, block_hashes[3]);
+    env.verifier.register_block_hash(4, block_hashes[4]);
+    env.verifier.initialize().await;
 
-    let total_derived = node.run_until_idle().await;
+    let total_derived = env.verifier.run_until_idle().await;
     assert_eq!(total_derived, 4, "all 4 L2 blocks must be derived");
     assert_eq!(
-        node.l2_safe_number(),
+        env.verifier.l2_safe_number(),
         4,
         "safe head should advance past the Jovian activation boundary"
     );

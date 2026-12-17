@@ -1,8 +1,9 @@
 //! MODEXP precompile tests across the Base Azul boundary.
 
 use alloy_primitives::{Bytes, TxKind, U256, hex};
+use base_action_harness::TEST_ACCOUNT_ADDRESS;
 
-use crate::env::AzulTestEnv;
+use crate::env::azul_env;
 
 // ─── MODEXP probe contract ──────────────────────────────────────────
 //
@@ -71,8 +72,8 @@ impl ModexpInput {
 /// Pre-fork the oversized call succeeds; post-fork it fails.
 #[tokio::test]
 async fn azul_modexp_upper_bound() {
-    let mut env = AzulTestEnv::new();
-    let contract_addr = env.first_contract_address();
+    let mut env = azul_env();
+    let contract_addr = TEST_ACCOUNT_ADDRESS.create(0);
 
     // ── Block 1 (ts=2, pre-fork): deploy MODEXP probe contract ──────
     let deploy_tx =
@@ -121,14 +122,14 @@ async fn azul_modexp_upper_bound() {
     }
 
     // ── Batch and derive ─────────────────────────────────────────────
-    env.derive_blocks([(block1, 1), (block2, 2), (block3, 3)], 3, "Base Azul").await;
+    env.derive_blocks([block1, block2, block3], 3, "Base Azul").await;
 }
 
 /// EIP-7883: MODEXP gas cost increases after Base Azul (min 200→500, general cost tripled).
 #[tokio::test]
 async fn azul_modexp_gas_cost_increase() {
-    let mut env = AzulTestEnv::new();
-    let contract_addr = env.first_contract_address();
+    let mut env = azul_env();
+    let contract_addr = TEST_ACCOUNT_ADDRESS.create(0);
 
     // ── Block 1 (ts=2, pre-fork): deploy MODEXP probe contract ──────
     let deploy_tx =
@@ -179,5 +180,5 @@ async fn azul_modexp_gas_cost_increase() {
     );
 
     // ── Batch and derive ─────────────────────────────────────────────
-    env.derive_blocks([(block1, 1), (block2, 2), (block3, 3)], 3, "Base V1").await;
+    env.derive_blocks([block1, block2, block3], 3, "Base V1").await;
 }
