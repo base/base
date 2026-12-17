@@ -99,7 +99,9 @@ impl ProofOracle {
     ///
     /// Every preimage with a hash-based key type (Keccak256, Sha256) is verified against its key
     /// before the program runs. A missing preimage fails the run even when the program returns
-    /// `Ok`, and takes precedence over a program error, which the miss may have caused.
+    /// `Ok`, and takes precedence over a program error, which the miss may have caused. The run
+    /// also fails if the program lets a clone of the oracle outlive it, since reads through that
+    /// clone would escape the check.
     pub async fn run<T, F, Fut>(
         preimages: impl IntoIterator<Item = (PreimageKey, Vec<u8>)>,
         program: F,
@@ -113,8 +115,11 @@ impl ProofOracle {
         let oracle = Self { preimages: Arc::new(preimages), missing: Arc::new(OnceLock::new()) };
 
         let output = program(oracle.clone()).await;
-        if let Some(key) = oracle.missing.get() {
-            return Err(NitroError::MissingPreimage(*key));
+        let missing = Arc::try_unwrap(oracle.missing).map_err(|_| {
+            NitroError::Internal("proof oracle still has outstanding references".into())
+        })?;
+        if let Some(key) = missing.into_inner() {
+            return Err(NitroError::MissingPreimage(key));
         }
         output
     }
@@ -329,6 +334,13 @@ mod tests {
         }));
 
         assert!(matches!(result, Err(NitroError::MissingPreimage(missing)) if missing == key));
+    }
+
+    #[test]
+    fn oracle_outliving_the_program_fails_run() {
+        let result = block_on(ProofOracle::run([], |oracle| async move { Ok(oracle) }));
+
+        assert!(matches!(result, Err(NitroError::Internal(_))));
     }
 
     struct OverlappingSpanBatch {
