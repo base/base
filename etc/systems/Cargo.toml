@@ -125,7 +125,7 @@ tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
 serde_json = { workspace = true, features = ["std", "raw_value"] }
 serde = { workspace = true, features = ["derive", "std"] }
 testcontainers-modules = { workspace = true, features = ["postgres"] }
-testcontainers = { workspace = true, features = ["blocking", "host-port-exposure"] }
+testcontainers = { workspace = true, features = ["blocking"] }
 sqlx = { workspace = true, features = ["runtime-tokio", "postgres", "migrate", "macros", "tls-rustls-ring"] }
 
 [features]
@@ -147,9 +147,6 @@ alloy-json-rpc.workspace = true
 
 # base-alloy
 base-common-base-tx = { workspace = true, features = ["std"] }
-
-# proof
-base-optimism-rpc.workspace = true
 
 # execution
 base-shadow-indexer.workspace = true

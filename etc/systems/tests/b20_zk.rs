@@ -5,8 +5,6 @@ mod balance;
 #[path = "common/cobalt.rs"]
 mod cobalt;
 mod common;
-#[path = "common/zk_dry_run.rs"]
-mod zk_dry_run;
 
 use alloy_network::ReceiptResponse;
 use alloy_primitives::{B256, U256};
@@ -15,10 +13,9 @@ use alloy_signer_local::PrivateKeySigner;
 use base_common_network::Base;
 use base_common_precompiles::{ActivationFeature, B20Variant, IB20};
 use base_common_rpc_types::BaseTransactionReceipt;
-use base_optimism_rpc::OptimismRollupProviderExt;
 use base_system_tests::{
     ANVIL_ACCOUNT_5, ANVIL_ACCOUNT_6, B20PrecompileClient, InProcessProverService, InProcessZkHost,
-    SystemTestStackBuilder,
+    SystemTestStackBuilder, ZkDryRun, ZkDryRunConfig,
 };
 use eyre::{Result, WrapErr, ensure};
 
@@ -44,22 +41,22 @@ async fn b20_block_dry_run_proves() -> Result<()> {
     let receipt = send_b20_transfer(&provider).await?;
     let block_number = receipt.block_number().expect("mined B-20 transfer must have a block");
 
-    let rollup_provider =
-        RootProvider::<Base>::new_http(system.l2_stack().builder_consensus_rpc_url());
-    zk_dry_run::wait_for_safe_l2(&rollup_provider, block_number).await?;
+    let zk =
+        ZkDryRun::new(&system.l2_stack().builder_consensus_rpc_url(), ZkDryRunConfig::default())?;
+    let l1_head = zk.wait_for_safe_l2(block_number, &()).await?;
 
     let service = InProcessProverService::start().await?;
     let _host = InProcessZkHost::start(&system, service.url()).await?;
 
-    // Pin rollup `head_l1`; local L1 finality lags the batches that made this block safe.
-    let l1_head = rollup_provider.optimism_sync_status().await?.head_l1.hash;
-    let stats = zk_dry_run::prove_block_range_with_dry_run_stats(
-        service.url().clone(),
-        block_number,
-        l1_head,
-        "b20-zk-dry-run",
-    )
-    .await?;
+    let stats = zk
+        .prove_block_range(
+            service.url(),
+            block_number..=block_number,
+            l1_head,
+            "b20-zk-dry-run",
+            &(),
+        )
+        .await?;
     ensure!(
         stats.total_instruction_cycles > 0,
         "dry-run of a B-20 block must report non-zero instruction cycles"

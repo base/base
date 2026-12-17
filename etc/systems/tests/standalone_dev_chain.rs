@@ -16,7 +16,7 @@ use alloy_eips::{
 use alloy_genesis::GenesisAccount;
 use alloy_network::{ReceiptResponse, TransactionBuilder};
 use alloy_primitives::{Address, B256, Bytes, U256};
-use alloy_provider::{Network, Provider, RootProvider, transport::TransportResult};
+use alloy_provider::{Provider, RootProvider, transport::TransportResult};
 use alloy_rpc_types_engine::{ForkchoiceState, JwtSecret};
 use alloy_signer::SignerSync;
 use alloy_signer_local::PrivateKeySigner;
@@ -40,6 +40,7 @@ use base_node_runner::{
 use base_protocol::{BaseTimeUpdateTx, BlockInfo, L1BlockInfoTx, L2BlockInfo};
 use base_system_tests::{
     ANVIL_ACCOUNT_1, InProcessBuilder, InProcessBuilderConfig, InProcessNodeRuntime,
+    SystemTestProviderExt,
 };
 use eyre::{OptionExt, Result};
 use reth_ethereum_forks::ForkCondition;
@@ -51,6 +52,8 @@ use url::Url;
 
 const SNAPSHOT_AGE: Duration = Duration::from_secs(3 * 24 * 60 * 60);
 const LEGACY_BLOCK_TIME: u64 = 2;
+/// Wait for blocks and receipts on the local dev chain.
+const TIMEOUT: Duration = Duration::from_secs(20);
 const BOUNDARY_NUMBER: u64 = 8;
 /// Contract that stores its first calldata word in slot 0 only when called by [`OWNER`].
 const GUARDED: Address = Address::repeat_byte(0xc0);
@@ -356,9 +359,9 @@ async fn standalone_dev_chain_extends_and_resumes_denim_head() -> Result<()> {
         (halted, false),
         (created, true),
     ] {
-        assert_eq!(receipt(&provider, hash).await?.status(), success);
+        assert_eq!(provider.wait_for_receipt(hash, TIMEOUT).await?.status(), success);
     }
-    wait_for_block(&provider, provider.get_block_number().await? + 2).await?;
+    provider.wait_for_block(provider.get_block_number().await? + 2, TIMEOUT).await?;
     assert!(failed_build.load(Ordering::SeqCst), "build did not fail with pending deposits");
     assert!(lost_ack.load(Ordering::SeqCst), "insertion acknowledgment was not lost");
     assert!(queue.select(u64::MAX).is_empty());
@@ -392,7 +395,7 @@ async fn standalone_dev_chain_extends_and_resumes_denim_head() -> Result<()> {
     let head = provider.get_block_number().await?;
     let token = CancellationToken::new();
     let second = start(canonical.clone(), token.clone());
-    wait_for_block(&provider, head + 3).await?;
+    provider.wait_for_block(head + 3, TIMEOUT).await?;
     token.cancel();
     second.await??;
     let next = block(&provider, head + 1).await?;
@@ -432,28 +435,13 @@ async fn send_transaction(provider: &RootProvider<Base>, chain_id: u64) -> Resul
     let signature = signer.sign_hash_sync(&transaction.signature_hash())?;
     let raw: Bytes = transaction.into_signed(signature).encoded_2718().into();
     let hash = *provider.send_raw_transaction(&raw).await?.tx_hash();
-    let receipt = receipt(provider, hash).await?;
+    let receipt = provider.wait_for_receipt(hash, TIMEOUT).await?;
     assert!(receipt.status());
     receipt.block_number().ok_or_eyre("receipt missing block number")
 }
 
 async fn impersonate(provider: &RootProvider<Base>, request: Value) -> TransportResult<B256> {
     provider.raw_request(StandaloneImpersonationQueue::METHOD.into(), (request,)).await
-}
-
-async fn receipt(
-    provider: &RootProvider<Base>,
-    hash: B256,
-) -> Result<<Base as Network>::ReceiptResponse> {
-    timeout(Duration::from_secs(20), async {
-        loop {
-            if let Some(receipt) = provider.get_transaction_receipt(hash).await? {
-                return Ok(receipt);
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await?
 }
 
 async fn block(provider: &RootProvider<Base>, number: u64) -> Result<BaseBlock> {
@@ -465,14 +453,4 @@ async fn block(provider: &RootProvider<Base>, number: u64) -> Result<BaseBlock> 
         .map_header(|header| header.into_inner())
         .into_consensus()
         .map_transactions(|transaction| transaction.inner.inner.into_inner()))
-}
-
-async fn wait_for_block(provider: &RootProvider<Base>, number: u64) -> Result<()> {
-    timeout(Duration::from_secs(20), async {
-        while provider.get_block_number().await? < number {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        Ok(())
-    })
-    .await?
 }

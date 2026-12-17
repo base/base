@@ -6298,7 +6298,6 @@ dependencies = [
  "base-load-tests",
  "base-node-core",
  "base-node-runner",
- "base-optimism-rpc",
  "base-proof-zk-backend",
  "base-proof-zk-host",
  "base-proofs-extension",

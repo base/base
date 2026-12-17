@@ -1,8 +1,7 @@
 //! In-process Base client node for system tests.
 
-use std::{any::Any, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{ops::Deref, path::PathBuf, sync::Arc};
 
-use alloy_primitives::hex::ToHexExt;
 use alloy_rpc_types_engine::JwtSecret;
 use base_execution_base_tx_rpc_node::TxBaseRpcExtension;
 use base_execution_chainspec::BaseChainSpec;
@@ -19,21 +18,14 @@ use base_txpool_rpc::{
 };
 use base_txpool_tracing::{TxPoolExtension, TxpoolConfig};
 use eyre::{Context, Result, eyre};
-use reth_db::{ClientVersion, DatabaseEnv, init_db, mdbx::DatabaseArguments};
-use reth_node_builder::{Node, NodeBuilder, NodeConfig, NodeHandle};
-use reth_node_core::{
-    args::{DatadirArgs, DiscoveryArgs, MetricArgs, NetworkArgs, RpcServerArgs},
-    dirs::{DataDirPath, MaybePlatformPath},
-    exit::NodeExitFuture,
-};
+use reth_db::{ClientVersion, mdbx::DatabaseArguments};
+use reth_node_builder::{Node, NodeBuilder};
 use reth_provider::providers::BlockchainProvider;
-use reth_tasks::{Runtime, RuntimeBuilder, TokioConfig};
-use tempfile::TempDir;
-use tracing::warn;
-use url::Url;
 
-use super::InProcessNodeRuntime;
-use crate::PortPool;
+use super::{
+    InProcessExecutionLaunch, InProcessExecutionNode, InProcessExecutionSettings,
+    InProcessNodeRuntime,
+};
 
 /// Source for the chain spec used to start an in-process client node.
 #[derive(Debug, Clone)]
@@ -96,33 +88,32 @@ pub struct InProcessClientConfig {
 }
 
 /// In-process Base client node that syncs from a builder.
+///
+/// Shared execution-node accessors such as [`InProcessExecutionNode::rpc_url`] are available
+/// through [`Deref`].
 pub struct InProcessClient {
-    http_api_addr: SocketAddr,
-    ws_api_addr: SocketAddr,
-    engine_addr: SocketAddr,
-    metrics_addr: SocketAddr,
+    node: InProcessExecutionNode,
     chain_spec: Arc<BaseChainSpec>,
-    _node_exit_future: NodeExitFuture,
-    _node: Box<dyn Any + Sync + Send>,
-    _runtime: Runtime,
-    data_dir: PathBuf,
-    _temp_dir: Option<TempDir>,
-    // Retain claims through explicit shutdown and drop them after the runtime on plain drop.
-    _ports: PortPool,
 }
 
 impl std::fmt::Debug for InProcessClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("InProcessClient")
-            .field("http_api_addr", &self.http_api_addr)
-            .field("ws_api_addr", &self.ws_api_addr)
-            .field("engine_addr", &self.engine_addr)
-            .field("metrics_addr", &self.metrics_addr)
-            .finish_non_exhaustive()
+        f.debug_struct("InProcessClient").field("node", &self.node).finish_non_exhaustive()
+    }
+}
+
+impl Deref for InProcessClient {
+    type Target = InProcessExecutionNode;
+
+    fn deref(&self) -> &Self::Target {
+        &self.node
     }
 }
 
 impl InProcessClient {
+    /// MDBX map size limit for a fresh client database.
+    pub const TEST_DB_MAX_SIZE: usize = 100 * 1024 * 1024;
+
     /// Starts an in-process client node with the provided configuration.
     pub async fn start(config: InProcessClientConfig) -> Result<Self> {
         eyre::ensure!(
@@ -130,16 +121,6 @@ impl InProcessClient {
                 || matches!(&config.chain_spec, ChainSpecSource::GenesisJson(_)),
             "upgrade_signal requires GenesisJson chain spec source"
         );
-
-        let (data_dir, temp_dir) = Self::prepare_datadir(config.datadir.clone())?;
-        let mut ports = PortPool::default();
-        let runtime = RuntimeBuilder::new(
-            config
-                .runtime
-                .config()
-                .with_tokio(TokioConfig::existing_handle(tokio::runtime::Handle::current())),
-        )
-        .build()?;
 
         let chain_spec = match &config.chain_spec {
             ChainSpecSource::Parsed(chain_spec) => Arc::clone(chain_spec),
@@ -166,102 +147,44 @@ impl InProcessClient {
             }
         };
 
-        let mut network_config = NetworkArgs {
-            discovery: DiscoveryArgs { disable_discovery: true, ..DiscoveryArgs::default() },
-            trusted_peers: vec![config.builder_p2p_enode.parse()?],
-            ..NetworkArgs::default()
-        };
-        if let Some(port) = config.p2p_port {
-            network_config.port = port;
-        }
-
-        std::fs::create_dir_all(&data_dir).wrap_err("Failed to create client datadir")?;
-        let jwt_path = data_dir.join("jwt.hex");
-        std::fs::write(&jwt_path, config.jwt_secret.as_bytes().encode_hex().as_bytes())
-            .wrap_err("Failed to write JWT secret")?;
-
-        let unique_ipc_path = format!(
+        let mut launch = InProcessExecutionLaunch::new(InProcessExecutionSettings {
+            role: "client",
+            runtime: config.runtime,
+            chain_spec: Arc::clone(&chain_spec),
+            datadir: config.datadir.clone(),
+            jwt_secret: config.jwt_secret,
+            http_port: config.http_port,
+            ws_port: config.ws_port,
+            auth_port: config.auth_port,
+            p2p_port: config.p2p_port,
+            metrics_port: config.metrics_port,
+            persistence_threshold: config.persistence_threshold,
+            persistence_backpressure_threshold: config.persistence_backpressure_threshold,
+        })?;
+        let node_config = &mut launch.node_config;
+        node_config.network.trusted_peers = vec![config.builder_p2p_enode.parse()?];
+        node_config.rpc.auth_ipc = true;
+        node_config.rpc.auth_ipc_path = format!(
             "/tmp/reth_client_api_{}_{}_{:?}.ipc",
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
             std::process::id(),
             std::thread::current().id()
         );
+        node_config.engine.state_root_task_compare_updates = config.state_root_task_compare_updates;
 
-        let mut rpc_args =
-            if config.http_port.is_some() || config.ws_port.is_some() || config.auth_port.is_some()
-            {
-                RpcServerArgs::default().with_http().with_auth_ipc().with_ws()
-            } else {
-                RpcServerArgs::default().with_unused_ports().with_http().with_auth_ipc().with_ws()
-            };
-        rpc_args.auth_ipc_path = unique_ipc_path;
-        rpc_args.auth_jwtsecret = Some(jwt_path);
-        rpc_args.rpc_eth_proof_window = 1_209_600;
-        if let Some(port) = config.http_port {
-            rpc_args.http_port = port;
-        }
-        if let Some(port) = config.ws_port {
-            rpc_args.ws_port = port;
-        }
-        if let Some(port) = config.auth_port {
-            rpc_args.auth_port = port;
-        }
+        let db = launch.open_database(
+            DatabaseArguments::new(ClientVersion::default())
+                .with_geometry_max_size(Some(Self::TEST_DB_MAX_SIZE)),
+        )?;
 
         // Configure rollup args with sequencer URL
         let rollup_args =
             RollupArgs { sequencer: Some(config.builder_rpc_url.clone()), ..Default::default() };
+        let base_node = BaseNode::new(rollup_args);
 
-        let base_node = BaseNode::new(rollup_args.clone());
-
-        let mut node_config = NodeConfig::new(Arc::clone(&chain_spec))
-            .with_network(network_config)
-            .with_rpc(rpc_args);
-        if config.datadir.is_some() {
-            node_config.debug.startup_sync_state_idle = true;
-        }
-        // In-process system-test datadirs are disposable and may be restored from snapshots.
-        // Never reinsert a transaction journal captured in the source snapshot or write a new
-        // journal that can contaminate a later benchmark clone.
-        node_config.txpool.disable_transactions_backup = true;
-        node_config.txpool.transactions_backup_path = None;
-        let metrics_addr = SocketAddr::new(
-            std::net::Ipv4Addr::LOCALHOST.into(),
-            config.metrics_port.unwrap_or_else(|| ports.claim()),
-        );
-        node_config.metrics = MetricArgs { prometheus: Some(metrics_addr), ..Default::default() };
-        if config.http_port.is_none()
-            && config.ws_port.is_none()
-            && config.auth_port.is_none()
-            && config.p2p_port.is_none()
-        {
-            node_config = node_config.with_unused_ports();
-        }
-        config.runtime.bound_engine_memory(&mut node_config);
-        if let Some(persistence_threshold) = config.persistence_threshold {
-            node_config.engine.persistence_threshold = persistence_threshold;
-        }
-        if let Some(persistence_backpressure_threshold) = config.persistence_backpressure_threshold
-        {
-            node_config.engine.persistence_backpressure_threshold =
-                Some(persistence_backpressure_threshold);
-        }
-        node_config.engine.state_root_task_compare_updates = config.state_root_task_compare_updates;
-
-        let datadir_path = MaybePlatformPath::<DataDirPath>::from(data_dir.clone());
-        node_config = node_config
-            .with_datadir_args(DatadirArgs { datadir: datadir_path, ..Default::default() });
-
-        let db_path = node_config.datadir().db();
-        let db = if config.datadir.is_some() {
-            init_db(db_path, node_config.db.database_args())
-                .wrap_err("Failed to open client database")?
-        } else {
-            Self::create_test_database(&db_path)?
-        };
-
-        let builder = NodeBuilder::new(node_config.clone())
+        let builder = NodeBuilder::new(launch.node_config.clone())
             .with_database(db)
-            .with_launch_context(runtime.clone())
+            .with_launch_context(launch.runtime.clone())
             .with_types_and_provider::<BaseNode, BlockchainProvider<_>>()
             .with_components(base_node.components())
             .with_add_ons(base_node.add_ons())
@@ -269,38 +192,14 @@ impl InProcessClient {
 
         let mut extensions = Self::build_extensions(&config);
         extensions.extend(config.extra_extensions);
-        let NodeHandle { node: node_handle, node_exit_future } = extensions
+        let handle = extensions
             .into_iter()
             .fold(NodeHooks::new(), |b, ext| ext.apply(b))
             .apply_to(builder)
             .launch()
             .await?;
 
-        let http_api_addr = node_handle
-            .rpc_server_handle()
-            .http_local_addr()
-            .ok_or_else(|| eyre!("HTTP RPC server failed to bind to address"))?;
-
-        let ws_api_addr = node_handle
-            .rpc_server_handle()
-            .ws_local_addr()
-            .ok_or_else(|| eyre!("Failed to get websocket api address"))?;
-
-        let engine_addr = node_handle.auth_server_handle().local_addr();
-
-        Ok(Self {
-            http_api_addr,
-            ws_api_addr,
-            engine_addr,
-            metrics_addr,
-            chain_spec,
-            _node_exit_future: node_exit_future,
-            _node: Box::new(node_handle),
-            _runtime: runtime,
-            data_dir,
-            _temp_dir: temp_dir,
-            _ports: ports,
-        })
+        Ok(Self { node: launch.finish(handle)?, chain_spec })
     }
 
     /// Returns the chain spec the node was started with, including any upgrade signal
@@ -309,89 +208,9 @@ impl InProcessClient {
         &self.chain_spec
     }
 
-    fn prepare_datadir(datadir: Option<PathBuf>) -> Result<(PathBuf, Option<TempDir>)> {
-        if let Some(path) = datadir {
-            eyre::ensure!(path.is_dir(), "caller-owned client datadir does not exist");
-            eyre::ensure!(
-                path.join("db/mdbx.dat").is_file(),
-                "caller-owned client datadir does not contain an existing database"
-            );
-            return Ok((path, None));
-        }
-
-        let temp_dir = TempDir::new().wrap_err("Failed to create temporary client datadir")?;
-        let path = temp_dir.path().into();
-        Ok((path, Some(temp_dir)))
-    }
-
-    /// Returns the HTTP RPC URL for the client.
-    pub fn rpc_url(&self) -> Result<Url> {
-        let url = Url::parse(&format!("http://{}", self.http_api_addr))
-            .map_err(|e| eyre!("Failed to build HTTP URL: {}", e))?;
-        Ok(url)
-    }
-
-    /// Returns the WebSocket URL for the client.
-    pub fn ws_url(&self) -> Result<Url> {
-        let url = Url::parse(&format!("ws://{}", self.ws_api_addr))
-            .map_err(|e| eyre!("Failed to build WebSocket URL: {}", e))?;
-        Ok(url)
-    }
-
-    /// Returns the Engine API URL (localhost).
-    pub fn engine_url(&self) -> Result<Url> {
-        Url::parse(&format!("http://{}", self.engine_addr))
-            .map_err(|e| eyre!("Failed to build Engine URL: {}", e))
-    }
-
-    /// Returns the Prometheus metrics URL.
-    pub fn metrics_url(&self) -> Result<Url> {
-        Url::parse(&format!("http://{}/metrics", self.metrics_addr))
-            .map_err(|e| eyre!("Failed to build metrics URL: {}", e))
-    }
-
-    /// Returns the execution datadir used by this client.
-    pub fn datadir(&self) -> &std::path::Path {
-        &self.data_dir
-    }
-
     /// Requests graceful node shutdown before releasing the private runtime.
     pub async fn shutdown(self) -> Result<()> {
-        let shutdown = self
-            ._runtime
-            .initiate_graceful_shutdown()
-            .map_err(|_| eyre!("client runtime shutdown channel closed"))?;
-        shutdown.ignore_guard().await;
-        match tokio::time::timeout(Duration::from_secs(60), self._node_exit_future).await {
-            Ok(result) => result?,
-            Err(error) => {
-                warn!(error = %error, "forcing client runtime shutdown after graceful timeout");
-            }
-        }
-        drop(self._node);
-        let runtime = self._runtime;
-        tokio::task::spawn_blocking(move || drop(runtime))
-            .await
-            .wrap_err("failed to release client runtime")?;
-        Ok(())
-    }
-
-    /// Returns the Engine API URL for Docker containers using testcontainers host port exposure.
-    pub fn host_engine_url(&self) -> String {
-        format!("http://{}:{}", crate::host::host_address(), self.engine_addr.port())
-    }
-
-    /// Returns the engine port for host port exposure.
-    pub const fn engine_port(&self) -> u16 {
-        self.engine_addr.port()
-    }
-
-    /// Creates a test database with a 100 MB map size.
-    fn create_test_database(path: &std::path::Path) -> Result<DatabaseEnv> {
-        std::fs::create_dir_all(path).wrap_err("Failed to create client database directory")?;
-        let args = DatabaseArguments::new(ClientVersion::default())
-            .with_geometry_max_size(Some(100 * 1024 * 1024));
-        init_db(path, args).wrap_err("Failed to create test database")
+        self.node.shutdown().await
     }
 
     /// Builds the client node's built-in extensions.
@@ -433,22 +252,5 @@ impl InProcessClient {
         extensions.push(Box::new(TxBaseRpcExtension::from_config(())));
 
         extensions
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use tempfile::TempDir;
-
-    use super::InProcessClient;
-
-    #[test]
-    fn rejects_empty_caller_owned_datadir() {
-        let datadir = TempDir::new().unwrap();
-
-        let error = InProcessClient::prepare_datadir(Some(datadir.path().to_path_buf()))
-            .expect_err("empty caller-owned datadir should be rejected");
-
-        assert!(error.to_string().contains("does not contain an existing database"));
     }
 }

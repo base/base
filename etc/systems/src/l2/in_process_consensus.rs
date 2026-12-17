@@ -120,33 +120,13 @@ impl InProcessConsensus {
         let mut rollup_config = config.rollup_config;
         let l1_chain_config = config.l1_chain_config;
 
-        // Mirror the standalone consensus CLI: apply the fail-closed startup policy (see
-        // `read_startup_schedule`) and apply the schedule to the rollup config before the node
-        // starts. A distant unsupportable upgrade yields `None` (start with an alarm); an imminent
-        // one aborts startup.
-        if let Some(signal_config) = &config.upgrade_signal
-            && signal_config.mode.applies_at_startup()
-        {
-            let reader = signal_config.reader(config.l1_rpc_url.clone())?;
-            let schedule = signal_config
-                .read_startup_schedule(
-                    &reader,
-                    "system test consensus startup",
-                    &[UpgradeSignalMetricLayer::Consensus],
-                    UpgradeSignalDefaults::STARTUP_SCHEDULE_RETRY_INTERVAL,
-                )
-                .await
-                .wrap_err("Failed to read upgrade signal schedule at startup")?;
-            if let Some(schedule) = schedule {
-                UpgradeSignalRuntimeApplier::apply_schedule_to_sink(
-                    rollup_config.l2_chain_id.id(),
-                    &schedule,
-                    &mut rollup_config,
-                )
-                .unwrap_or_else(|never| match never {})
-                .log("rollup config");
-            }
-        }
+        Self::apply_startup_upgrade_signal(
+            config.upgrade_signal.as_ref(),
+            &config.l1_rpc_url,
+            &mut rollup_config,
+            "system test consensus startup",
+        )
+        .await?;
 
         let mut ports = PortPool::default();
         let rpc_port = config.rpc_port.unwrap_or_else(|| ports.claim());
@@ -267,35 +247,64 @@ impl InProcessConsensus {
 
         let mode = config.mode;
         let cancellation = CancellationToken::new();
-        let (startup_tx, startup_rx) = tokio::sync::oneshot::channel();
-        let task = ConsensusTask::spawn(cancellation.clone(), async move {
-            // Retain claims through graceful cleanup or forced cancellation of the service.
-            let _ports = ports;
-            let _checkpoint_dir = checkpoint_dir;
-            info!(mode = %mode, rpc_port, "starting in-process consensus node");
-            if let Err(e) = node.start_with_cancellation(cancellation).await {
-                let _ = startup_tx.send(Err(eyre::eyre!("consensus node failed: {e}")));
-                return;
-            }
-            let _ = startup_tx.send(Ok(()));
-        });
-
-        // Wait for either an early startup failure or RPC readiness.
-        tokio::select! {
-            result = startup_rx => {
-                result.wrap_err("startup channel closed")?
-                      .wrap_err("consensus node failed during startup")?;
-            }
-            result = wait_for_rpc(rpc_addr, "consensus RPC") => {
-                result?;
-            }
-        }
+        let task = ConsensusTask::spawn_until_rpc_ready(
+            cancellation.clone(),
+            rpc_addr,
+            "consensus RPC",
+            async move {
+                // Retain claims through graceful cleanup or forced cancellation of the service.
+                let _ports = ports;
+                let _checkpoint_dir = checkpoint_dir;
+                info!(mode = %mode, rpc_port, "starting in-process consensus node");
+                node.start_with_cancellation(cancellation)
+                    .await
+                    .map_err(|e| eyre::eyre!("consensus node failed: {e}"))
+            },
+        )
+        .await?;
 
         let rpc_client = HttpClientBuilder::default()
             .build(format!("http://{rpc_addr}"))
             .wrap_err("Failed to build RPC client")?;
 
         Ok(Self { rpc_addr, rpc_client, p2p_tcp_port, peer_id, _task: task })
+    }
+
+    /// Applies the L1 upgrade signal schedule to `rollup_config` when its mode applies at startup.
+    ///
+    /// Mirrors the standalone consensus CLI's fail-closed startup policy (see
+    /// `read_startup_schedule`): a distant unsupportable upgrade yields no schedule and the node
+    /// starts with an alarm, while an imminent one aborts startup.
+    pub async fn apply_startup_upgrade_signal(
+        upgrade_signal: Option<&UpgradeSignalConfig>,
+        l1_rpc_url: &Url,
+        rollup_config: &mut RollupConfig,
+        context: &'static str,
+    ) -> Result<()> {
+        let Some(signal_config) = upgrade_signal.filter(|config| config.mode.applies_at_startup())
+        else {
+            return Ok(());
+        };
+        let reader = signal_config.reader(l1_rpc_url.clone())?;
+        let schedule = signal_config
+            .read_startup_schedule(
+                &reader,
+                context,
+                &[UpgradeSignalMetricLayer::Consensus],
+                UpgradeSignalDefaults::STARTUP_SCHEDULE_RETRY_INTERVAL,
+            )
+            .await
+            .wrap_err("Failed to read upgrade signal schedule at startup")?;
+        if let Some(schedule) = schedule {
+            UpgradeSignalRuntimeApplier::apply_schedule_to_sink(
+                rollup_config.l2_chain_id.id(),
+                &schedule,
+                rollup_config,
+            )
+            .unwrap_or_else(|never| match never {})
+            .log("rollup config");
+        }
+        Ok(())
     }
 
     /// Connects this node to a peer at the given libp2p multiaddr via the `opp2p_connectPeer` RPC.
@@ -374,24 +383,9 @@ impl InProcessConsensus {
             .expect("valid RPC URL")
     }
 
-    /// Returns the RPC URL reachable from Docker containers on the host.
-    pub fn host_rpc_url(&self) -> String {
-        format!("http://{}:{}", crate::host::host_address(), self.rpc_addr.port())
-    }
-
     /// Returns the P2P multiaddr including the peer ID.
     pub fn p2p_addr(&self) -> String {
         format!("/ip4/127.0.0.1/tcp/{}/p2p/{}", self.p2p_tcp_port, self.peer_id)
-    }
-
-    /// Returns the RPC port.
-    pub const fn rpc_port(&self) -> u16 {
-        self.rpc_addr.port()
-    }
-
-    /// Returns the P2P TCP port.
-    pub const fn p2p_tcp_port(&self) -> u16 {
-        self.p2p_tcp_port
     }
 
     /// Returns the libp2p peer ID string.
@@ -411,32 +405,4 @@ fn extract_signing_key(
     let secret_bytes = secp_keypair.secret().to_bytes();
     enr::k256::ecdsa::SigningKey::from_bytes(&secret_bytes.into())
         .wrap_err("Failed to create signing key from keypair bytes")
-}
-
-/// Polls the RPC endpoint until it responds or times out.
-pub(super) async fn wait_for_rpc(addr: SocketAddr, description: &str) -> Result<()> {
-    let url = format!("http://{}:{}", addr.ip(), addr.port());
-    let client = reqwest::Client::new();
-
-    let mut last_err = None;
-    for i in 0..60 {
-        match client.get(&url).send().await {
-            Ok(_) => {
-                info!(attempts = i + 1, description = %description, "RPC endpoint is ready");
-                return Ok(());
-            }
-            Err(e) => {
-                last_err = Some(e);
-                sleep(Duration::from_millis(500)).await;
-            }
-        }
-    }
-
-    let Some(last_err) = last_err else {
-        return Err(eyre::eyre!(
-            "{description} at {url} did not become ready within 30s: no readiness attempts were made"
-        ));
-    };
-
-    Err(eyre::eyre!("{description} at {url} did not become ready within 30s: {last_err}"))
 }

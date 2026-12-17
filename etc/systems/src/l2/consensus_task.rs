@@ -1,10 +1,11 @@
 //! Bounded cancellation for in-process consensus services, including startup.
 
-use std::{future::Future, time::Duration};
+use std::{future::Future, net::SocketAddr, time::Duration};
 
-use tokio::task::JoinHandle;
+use eyre::{Result, WrapErr, eyre};
+use tokio::{sync::oneshot, task::JoinHandle, time::sleep};
 use tokio_util::sync::{CancellationToken, DropGuard};
-use tracing::warn;
+use tracing::{info, warn};
 
 /// Owns a consensus service that must stop even if it does not observe cancellation.
 ///
@@ -40,6 +41,57 @@ impl ConsensusTask {
             // Drop the service here even when it is stuck in setup or ignores cancellation.
         });
         Self { handle, cancel_on_drop }
+    }
+
+    /// Spawns `service` and waits until its RPC endpoint at `rpc_addr` answers.
+    ///
+    /// Fails early with the service's error if it stops with one before the RPC is ready. A
+    /// service that exits cleanly during startup leaves the RPC wait to time out.
+    pub async fn spawn_until_rpc_ready(
+        cancellation: CancellationToken,
+        rpc_addr: SocketAddr,
+        description: &str,
+        service: impl Future<Output = Result<()>> + Send + 'static,
+    ) -> Result<Self> {
+        let (startup_tx, startup_rx) = oneshot::channel();
+        let task = Self::spawn(cancellation, async move {
+            if let Err(error) = service.await {
+                let _ = startup_tx.send(error);
+            }
+        });
+
+        tokio::select! {
+            Ok(error) = startup_rx => {
+                Err(error).wrap_err_with(|| format!("{description} failed during startup"))
+            }
+            result = Self::wait_for_rpc(rpc_addr, description) => result.map(|()| task),
+        }
+    }
+
+    /// Polls the RPC endpoint at `addr` until it responds, for up to 30 seconds.
+    pub async fn wait_for_rpc(addr: SocketAddr, description: &str) -> Result<()> {
+        const ATTEMPTS: u32 = 60;
+        const POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+        let url = format!("http://{addr}");
+        let client = reqwest::Client::new();
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let error = match client.get(&url).send().await {
+                Ok(_) => {
+                    info!(attempts = attempt, description = %description, "RPC endpoint is ready");
+                    return Ok(());
+                }
+                Err(error) => error,
+            };
+            if attempt == ATTEMPTS {
+                return Err(eyre!(
+                    "{description} at {url} did not become ready within 30s: {error}"
+                ));
+            }
+            sleep(POLL_INTERVAL).await;
+        }
     }
 
     /// Requests cancellation and waits until the service future and its resources are dropped.

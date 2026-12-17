@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use alloy_primitives::Address;
 use base_prover_service_protocol::{ExecutionStats, ProofStatus};
+use base_system_tests::ZkDryRunProgress;
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 
 use super::{CycleReport, OperationReport};
@@ -103,31 +104,9 @@ impl BenchDisplay {
         self.txs.finish_with_message("workload transactions included");
     }
 
-    /// Updates safe L2 wait progress.
-    pub fn safe_l2_progress(&self, safe_block: u64, target_block: u64) {
-        self.header.set_message("waiting for safe L2");
-        self.safe_l2.set_message(format!("safe L2 {safe_block} / target {target_block}"));
-    }
-
     /// Marks the safe L2 wait complete.
     pub fn safe_l2_done(&self, block_number: u64) {
         self.safe_l2.finish_with_message(format!("safe L2 reached block {block_number}"));
-    }
-
-    /// Records that a proof request has been accepted.
-    pub fn proof_requested(&self, session_id: &str, start_block: u64, blocks: u64) {
-        self.header.set_message("dry-run proof in progress");
-        self.proof.set_message(format!(
-            "session {session_id}   range start {start_block}   blocks {blocks}",
-        ));
-    }
-
-    /// Updates proof polling progress.
-    pub fn proof_progress(&self, status: &ProofStatus, elapsed: Duration) {
-        self.proof.set_message(format!(
-            "status {status:?}   elapsed {}",
-            CycleReport::fmt_duration(elapsed)
-        ));
     }
 
     /// Marks proof polling complete.
@@ -140,6 +119,27 @@ impl BenchDisplay {
             "{} complete in {}",
             self.benchmark_name,
             CycleReport::fmt_duration(self.started_at.elapsed()),
+        ));
+    }
+}
+
+impl ZkDryRunProgress for BenchDisplay {
+    fn safe_l2_progress(&self, safe_block: u64, target_block: u64) {
+        self.header.set_message("waiting for safe L2");
+        self.safe_l2.set_message(format!("safe L2 {safe_block} / target {target_block}"));
+    }
+
+    fn proof_requested(&self, session_id: &str, start_block: u64, blocks: u64) {
+        self.header.set_message("dry-run proof in progress");
+        self.proof.set_message(format!(
+            "session {session_id}   range start {start_block}   blocks {blocks}",
+        ));
+    }
+
+    fn proof_progress(&self, status: &ProofStatus, elapsed: Duration) {
+        self.proof.set_message(format!(
+            "status {status:?}   elapsed {}",
+            CycleReport::fmt_duration(elapsed)
         ));
     }
 }

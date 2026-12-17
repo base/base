@@ -18,8 +18,8 @@ use base_consensus_node::{
 use base_consensus_providers::L1RpcProvider;
 use base_consensus_rpc::RpcBuilder;
 use base_upgrade_signal::{
-    UpgradeSignalConfig, UpgradeSignalDefaults, UpgradeSignalMetricLayer, UpgradeSignalMonitor,
-    UpgradeSignalPollOutcome, UpgradeSignalRefresher, UpgradeSignalRuntimeApplier,
+    UpgradeSignalConfig, UpgradeSignalMetricLayer, UpgradeSignalMonitor, UpgradeSignalPollOutcome,
+    UpgradeSignalRefresher,
 };
 use eyre::{Result, WrapErr};
 use tokio::{
@@ -30,7 +30,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
 use url::Url;
 
-use super::{ConsensusTask, in_process_consensus::wait_for_rpc};
+use super::{ConsensusTask, InProcessConsensus};
 use crate::PortPool;
 
 /// Configuration for starting an in-process follow-mode consensus node.
@@ -80,30 +80,14 @@ impl InProcessFollowConsensus {
         let mut rollup_config = config.rollup_config;
         let l2_chain_id = rollup_config.l2_chain_id.id();
         let l1_rpc_url = config.l1_rpc_url.clone();
-        let upgrade_signal = config.upgrade_signal.clone();
-        if let Some(signal_config) = &upgrade_signal
-            && signal_config.mode.applies_at_startup()
-        {
-            let reader = signal_config.reader(l1_rpc_url.clone())?;
-            let schedule = signal_config
-                .read_startup_schedule(
-                    &reader,
-                    "system test follow consensus startup",
-                    &[UpgradeSignalMetricLayer::Consensus],
-                    UpgradeSignalDefaults::STARTUP_SCHEDULE_RETRY_INTERVAL,
-                )
-                .await
-                .wrap_err("Failed to read upgrade signal schedule at follow consensus startup")?;
-            if let Some(schedule) = schedule {
-                UpgradeSignalRuntimeApplier::apply_schedule_to_sink(
-                    l2_chain_id,
-                    &schedule,
-                    &mut rollup_config,
-                )
-                .unwrap_or_else(|never| match never {})
-                .log("follow rollup config");
-            }
-        }
+        let upgrade_signal = config.upgrade_signal;
+        InProcessConsensus::apply_startup_upgrade_signal(
+            upgrade_signal.as_ref(),
+            &l1_rpc_url,
+            &mut rollup_config,
+            "system test follow consensus startup",
+        )
+        .await?;
 
         let rollup_config = Arc::new(rollup_config);
         let mut ports = PortPool::default();
@@ -154,24 +138,19 @@ impl InProcessFollowConsensus {
 
         let cancellation = CancellationToken::new();
         let node_cancellation = cancellation.clone();
-        let (startup_tx, startup_rx) = tokio::sync::oneshot::channel();
-        let task = ConsensusTask::spawn(cancellation.clone(), async move {
-            let _ports = ports;
-            info!(rpc_port = rpc_port, "starting in-process follow consensus node");
-            if let Err(e) = node.start_with_cancellation(node_cancellation).await {
-                let _ = startup_tx.send(eyre::eyre!("follow consensus node failed: {e}"));
-            }
-        });
-
-        tokio::select! {
-            result = startup_rx => {
-                let error = result.wrap_err("startup channel closed")?;
-                return Err(error).wrap_err("follow consensus node failed during startup");
-            }
-            result = wait_for_rpc(rpc_addr, "follow consensus RPC") => {
-                result?;
-            }
-        }
+        let task = ConsensusTask::spawn_until_rpc_ready(
+            cancellation.clone(),
+            rpc_addr,
+            "follow consensus RPC",
+            async move {
+                let _ports = ports;
+                info!(rpc_port = rpc_port, "starting in-process follow consensus node");
+                node.start_with_cancellation(node_cancellation)
+                    .await
+                    .map_err(|e| eyre::eyre!("follow consensus node failed: {e}"))
+            },
+        )
+        .await?;
 
         // Spawn the live monitor only after the node is up, so no error path above has to
         // clean it up.
@@ -237,11 +216,6 @@ impl InProcessFollowConsensus {
     pub fn rpc_url(&self) -> Url {
         Url::parse(&format!("http://{}:{}", self.rpc_addr.ip(), self.rpc_addr.port()))
             .expect("valid RPC URL")
-    }
-
-    /// Returns the RPC port.
-    pub const fn rpc_port(&self) -> u16 {
-        self.rpc_addr.port()
     }
 
     /// Returns the rollup configuration used by the follow node.
