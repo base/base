@@ -1415,16 +1415,30 @@ where
 
     /// Undoes a lane insertion that a post-insert check rejected: the
     /// transaction it replaced within the same store takes its slot back, and
-    /// listeners see the newcomer discarded and the lane re-announced.
+    /// listeners see the newcomer discarded and the lane re-announced. A
+    /// replacement across stores cut the lane short at the incumbent, which
+    /// stays pooled in its own store, so `uncut` moves the lane back behind it.
     fn roll_back_lane_insert(
         pool: &mut TwoDNoncePool<T>,
         listeners: &mut SidecarListeners<T>,
+        guard: &mut MempoolGuard,
         outcome: &InsertOutcome<T>,
         cursor: LaneCursor,
+        uncut: Option<(LaneId, LaneCursor)>,
     ) {
         let removed = pool.roll_back_insert(outcome, cursor);
         listeners.on_discarded(removed.as_slice());
         listeners.on_lane_moved(&outcome.anchor);
+        if outcome.replaced.is_none()
+            && let Some((lane_id, uncut)) = uncut
+        {
+            let update = pool.set_lane_cursor(lane_id, uncut);
+            for transaction in &update.discarded {
+                guard.release(transaction.hash());
+            }
+            listeners.on_discarded(&update.discarded);
+            listeners.on_lane_moved(&update);
+        }
     }
 
     /// Inserts a validated transaction into the lane store `store`.
@@ -1493,6 +1507,11 @@ where
                     self.release_payer_orphans(admission);
                 }
                 let lane_id = Self::lane_id_of(&validated.transaction);
+                // Where the lane goes back to if this cross-store replacement is
+                // refused after it cut the lane.
+                let uncut = cross.as_ref().and(lane_id).map(|lane_id| {
+                    (lane_id, self.insert_cursor(store, &validated.transaction, state_nonce, None))
+                });
                 let validity_predicates = validated.transaction.validity_conditions().len();
                 let sender = validated.sender();
                 // A balance update during validation is invisible to the state-diff
@@ -1573,7 +1592,14 @@ where
                     None
                 };
                 if let Some(error) = rejection {
-                    Self::roll_back_lane_insert(&mut pool, &mut listeners, &outcome, cursor);
+                    Self::roll_back_lane_insert(
+                        &mut pool,
+                        &mut listeners,
+                        &mut guard,
+                        &outcome,
+                        cursor,
+                        uncut,
+                    );
                     return Err(error);
                 }
                 // An incumbent from another store stays pooled there until the
@@ -1603,8 +1629,10 @@ where
                             Self::roll_back_lane_insert(
                                 &mut pool,
                                 &mut listeners,
+                                &mut guard,
                                 &outcome,
                                 cursor,
+                                uncut,
                             );
                             return Err(Self::limit_rejection_error(hash, rejection));
                         }
@@ -7374,6 +7402,54 @@ mod tests {
         assert!(is_queued(&pool, standard1));
         assert!(is_queued(&pool, validity2));
         assert_eq!(best_hashes(&pool), vec![validity0, standard1]);
+    }
+
+    #[tokio::test]
+    async fn a_refused_cross_store_replacement_leaves_the_validity_lane_as_it_was() {
+        const CAP: u32 = 2;
+        let (pool, client) = build_integration_pool();
+        let pool =
+            pool.with_guard_limits(GuardLimits { payment_limit: CAP, ..GuardLimits::default() });
+        let payer = funded_signer(&client);
+        for key in 1..=u64::from(CAP) {
+            let account = funded_signer(&client);
+            add(&pool, sponsored_eoa_base_tx(&account, &payer, U256::from(key), 1_000)).await;
+        }
+        let signer = funded_signer(&client);
+        let lane = (signer.address(), U256::ZERO);
+        let standard0 = add(&pool, signed_1559_with_fees(&signer, 0, 1_000, 1_000)).await;
+        let validity1 = add(&pool, validity_1559(&signer, 1, 1_000)).await;
+        let cursor = pool.validity.pool.read().lane_cursor(&lane);
+        assert!(is_pending(&pool, validity1));
+
+        // A validity fee bump of standard nonce 0 enters the validity lane, then
+        // the guard refuses it because its payer has no payment slot left.
+        let bump = TxBase {
+            chain_id: test_chain_id(),
+            sender: None,
+            nonce_key: U256::ZERO,
+            nonce_sequence: 0,
+            valid_after: 0,
+            valid_before: 0,
+            max_priority_fee_per_gas: 2_000,
+            max_fee_per_gas: 2_000,
+            gas_limit: 1_000_000,
+            account_changes: Vec::new(),
+            calls: Vec::new(),
+            metadata: Bytes::new(),
+            payer: Some(payer.address()),
+        };
+        let bump = sign_sponsored_base_tx(&signer, &payer, bump)
+            .with_validity_predicates(expiry_predicates());
+        let bump_hash = *bump.hash();
+        let error = pool.add_transaction(TransactionOrigin::External, bump).await.unwrap_err();
+        assert!(error.to_string().contains("payer Base transaction payment limit"), "{error}");
+
+        assert_gone(&pool, bump_hash);
+        assert_store(&pool, standard0, PoolStore::Protocol);
+        assert_eq!(pool.validity.pool.read().lane_cursor(&lane), cursor);
+        assert!(is_pending(&pool, validity1));
+        assert!(best_hashes(&pool).contains(&validity1));
     }
 
     #[tokio::test]
