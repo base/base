@@ -11,7 +11,6 @@ mod balance;
 mod cobalt;
 mod common;
 
-use alloy_eips::BlockNumberOrTag;
 use alloy_network::ReceiptResponse;
 use alloy_primitives::{Address, B256, Bytes, LogData, U256};
 use alloy_provider::{Provider, RootProvider};
@@ -25,9 +24,9 @@ use base_common_precompiles::{
 use base_common_rpc_types::BaseTransactionReceipt;
 use base_system_tests::{
     ANVIL_ACCOUNT_5, ANVIL_ACCOUNT_6, ANVIL_ACCOUNT_7, Account, B20PrecompileClient,
-    SystemTestStackBuilder,
+    SystemTestProviderExt, SystemTestStackBuilder,
 };
-use eyre::{OptionExt, Result, WrapErr, ensure};
+use eyre::{Result, WrapErr, ensure};
 
 /// Late enough that the funded accounts can send one transaction before Beryl activates.
 const BERYL_ACTIVATION_BLOCK: u64 = 8;
@@ -59,7 +58,6 @@ async fn test_beryl_precompiles_end_to_end_with_client_sync() -> Result<()> {
     let member = signer(&ANVIL_ACCOUNT_7)?;
     let recipient = ANVIL_ACCOUNT_6.address;
     balance::wait_for_balance(&provider, admin.address()).await?;
-    balance::wait_for_balance(&provider, member.address()).await?;
     let b20 = client(&provider, &admin);
     let member_b20 = client(&provider, &member);
 
@@ -89,9 +87,11 @@ async fn test_beryl_precompiles_end_to_end_with_client_sync() -> Result<()> {
         "pre-Beryl createB20 landed at or after Beryl: {:?}",
         pre_beryl.block_number()
     );
+    assert!(pre_beryl.status(), "pre-Beryl createB20 must succeed as a no-op");
     assert!(pre_beryl.inner.logs().is_empty(), "pre-Beryl createB20 must not emit logs");
     assert!(provider.get_code_at(asset).await?.is_empty(), "pre-Beryl createB20 deployed code");
     common::wait_for_block(&provider, BERYL_ACTIVATION_BLOCK + 1).await?;
+    balance::wait_for_balance(&provider, member.address()).await?;
 
     // Activation registry: only the configured admin activates features, and `setAdmin` stays
     // disabled until Cobalt.
@@ -212,7 +212,8 @@ async fn test_beryl_precompiles_end_to_end_with_client_sync() -> Result<()> {
         STABLECOIN_NAME,
         STABLECOIN_SYMBOL,
         IB20Factory::B20StablecoinEventParams {
-            version: B20Variant::Stablecoin.supported_version(),
+            // Frozen by `FactoryV1`, independent of the stablecoin creation version.
+            version: 1,
             currency: STABLECOIN_CURRENCY.to_string(),
         }
         .abi_encode()
@@ -478,18 +479,13 @@ async fn wait_for_client_sync(
 ) -> Result<()> {
     let head = builder.get_block_number().await?;
     common::wait_for_block(client, head).await?;
-    let builder_hash = block_hash(builder, head).await?;
-    let client_hash = block_hash(client, head).await?;
-    ensure!(builder_hash == client_hash, "client node diverged from builder at block {head}");
+    let builder_hash = builder.block_hash_at(head).await?;
+    let client_hash = client.block_hash_at(head).await?;
+    ensure!(
+        builder_hash.is_some() && builder_hash == client_hash,
+        "client node diverged from builder at block {head}"
+    );
     Ok(())
-}
-
-async fn block_hash(provider: &RootProvider<Base>, number: u64) -> Result<B256> {
-    let block = provider
-        .get_block_by_number(BlockNumberOrTag::Number(number))
-        .await?
-        .ok_or_eyre("block missing")?;
-    Ok(block.header.hash)
 }
 
 fn assert_b20_created_log(
