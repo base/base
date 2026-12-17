@@ -170,8 +170,11 @@ impl<SB: PayloadServiceBuilder> BaseNodeRunner<SB> {
 
     /// Applies all Base-specific wiring to the supplied builder and returns a launched node
     /// handle without waiting for shutdown.
-    pub async fn launch(self, builder: BaseNodeBuilder) -> Result<LaunchedBaseNode> {
+    pub async fn launch(self, mut builder: BaseNodeBuilder) -> Result<LaunchedBaseNode> {
         info!(target: "base-runner", "starting custom Base node");
+        // Base does not use block access lists, and reth's parallel BAL executor skips Base's
+        // execution rules, so it stays off whatever `--engine.disable-bal-parallel-execution` says.
+        builder.config_mut().engine.bal_parallel_execution_disabled = true;
         let node_config = builder.config();
         let config_path =
             node_config.config.clone().unwrap_or_else(|| node_config.datadir().config());
