@@ -45,17 +45,27 @@ thread_local! {
 /// [`ZSTD_RETRY_INTERVAL`] before compression is tried again. A Base node decodes zstd requests
 /// when started with `--http.decompression zstd`.
 ///
+/// A compressed request that gets no answer within the layer's attempt timeout is treated the same
+/// way. Reth decompresses at most a few request bodies at once across the whole node, and a request
+/// waits for its turn without a deadline; plain requests skip that wait. So when decompression on
+/// the destination is saturated or stalled, the request is resent plain within the rest of the
+/// client's request timeout, rather than timing out and being retried compressed into the same
+/// queue.
+///
 /// Build one layer per destination: the negotiated state is shared by every service it creates.
 #[derive(Debug, Clone)]
 pub struct ZstdRequestLayer {
     destination: Arc<str>,
+    attempt_timeout: Duration,
     plain_until: Arc<Mutex<Option<Instant>>>,
 }
 
 impl ZstdRequestLayer {
-    /// Creates a layer for requests to `destination`, which names it in logs.
-    pub fn new(destination: impl Into<Arc<str>>) -> Self {
-        Self { destination: destination.into(), plain_until: Arc::default() }
+    /// Creates a layer for requests to `destination`, which names it in logs. A compressed request
+    /// unanswered after `attempt_timeout` is resent plain; keep it well inside the client's request
+    /// timeout so the plain resend fits in what is left.
+    pub fn new(destination: impl Into<Arc<str>>, attempt_timeout: Duration) -> Self {
+        Self { destination: destination.into(), attempt_timeout, plain_until: Arc::default() }
     }
 
     /// Whether to compress the next request: unless the destination rejected one within the last
@@ -73,14 +83,16 @@ impl ZstdRequestLayer {
         }
     }
 
-    fn fall_back(&self, status: StatusCode) {
+    /// Sends plain requests for the next [`ZSTD_RETRY_INTERVAL`]. `reason` is the rejecting
+    /// status, or `timeout`.
+    fn fall_back(&self, reason: &str) {
         *self.plain_until.lock().unwrap_or_else(|poison| poison.into_inner()) =
             Some(Instant::now() + ZSTD_RETRY_INTERVAL);
         info!(
             destination = %self.destination,
-            status = %status,
+            reason = %reason,
             retry_after = ?ZSTD_RETRY_INTERVAL,
-            "destination rejected a zstd request, sending uncompressed",
+            "destination did not accept a zstd request, sending uncompressed",
         );
     }
 }
@@ -142,15 +154,62 @@ where
 
             let mut compressed_parts = parts.clone();
             compressed_parts.headers.insert(CONTENT_ENCODING, HeaderValue::from_static("zstd"));
-            let response =
-                inner.call(HttpRequest::from_parts(compressed_parts, compressed.into())).await?;
-            let status = response.status();
-            if status != StatusCode::BAD_REQUEST && status != StatusCode::UNSUPPORTED_MEDIA_TYPE {
-                return Ok(response);
+            let attempt = inner.call(HttpRequest::from_parts(compressed_parts, compressed.into()));
+            match tokio::time::timeout(layer.attempt_timeout, attempt).await {
+                Ok(Ok(response))
+                    if response.status() == StatusCode::BAD_REQUEST
+                        || response.status() == StatusCode::UNSUPPORTED_MEDIA_TYPE =>
+                {
+                    layer.fall_back(response.status().as_str());
+                }
+                Ok(result) => return result,
+                Err(_) => layer.fall_back("timeout"),
             }
-            layer.fall_back(status);
             std::future::poll_fn(|cx| inner.poll_ready(cx)).await?;
             inner.call(plain(parts)).await
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::pending;
+
+    use jsonrpsee::http_client::HttpResponse;
+    use tower::{ServiceExt, service_fn};
+
+    use super::*;
+
+    fn request() -> HttpRequest {
+        HttpRequest::post("http://builder.test").body(HttpBody::from(r#"{"id":1}"#)).unwrap()
+    }
+
+    /// A destination whose decompression is stalled never answers a compressed request. The
+    /// request must still be delivered, plain, inside the client's timeout, and later requests
+    /// must skip the stalled queue instead of each waiting out the attempt timeout.
+    #[tokio::test(start_paused = true)]
+    async fn an_unanswered_compressed_request_is_resent_plain() {
+        let encodings = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&encodings);
+        let destination = service_fn(move |request: HttpRequest| {
+            let compressed = request.headers().contains_key(CONTENT_ENCODING);
+            recorded.lock().unwrap().push(compressed);
+            async move {
+                if compressed {
+                    pending::<()>().await;
+                }
+                Ok::<_, TransportError>(HttpResponse::new(HttpBody::from("{}")))
+            }
+        });
+        let attempt_timeout = Duration::from_millis(500);
+        let service = ZstdRequestLayer::new("builder", attempt_timeout).layer(destination);
+
+        let started = tokio::time::Instant::now();
+        let response = service.clone().oneshot(request()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(started.elapsed(), attempt_timeout);
+        service.oneshot(request()).await.unwrap();
+
+        assert_eq!(*encodings.lock().unwrap(), [true, false, false]);
     }
 }

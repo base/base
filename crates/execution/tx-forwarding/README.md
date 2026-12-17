@@ -63,6 +63,12 @@ builder plain requests for a minute before trying zstd again, so enabling decomp
 builder takes effect without restarting the mempool node. Against a builder that never decodes
 zstd, this costs one extra round trip a minute.
 
+A compressed request with no answer within half the request timeout falls back the same way.
+Reth decompresses only a few request bodies at a time across the whole node, and compressed
+requests queue for a turn with no deadline, while plain requests skip that queue. So a builder
+with saturated or stalled decompression gets the batch plain within the remaining timeout,
+rather than every retry timing out compressed in the same queue.
+
 The level (1) and context reuse come from the `zstd_latency` bench on Base mainnet transactions:
 
 - Batches shrink by about 80% and single-transaction requests by about 65%. Level 3 compresses no

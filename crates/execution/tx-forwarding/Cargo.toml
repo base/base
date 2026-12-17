@@ -69,7 +69,7 @@ rstest.workspace = true
 mockall.workspace = true
 tower = { workspace = true, features = ["util"] }
 serde = { workspace = true, features = ["derive"] }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 jsonrpsee = { workspace = true, features = ["server"] }
 
 [[bench]]
