@@ -212,7 +212,8 @@ fn wait_until(within: Duration, condition: impl Fn() -> bool) -> bool {
 /// The actor is busy (here, on a block read the test holds) when the builder asks
 /// for a build. Today `Mempool::build` waits for the actor with no bound (`Mailbox::build`'s
 /// `answer.recv()`), so the payload job blocks for as long as the actor is busy. Intended: the
-/// build gives up within a block interval (2 s) and returns `None`: no pool transactions.
+/// build gives up within a block interval (2 s) and returns `None`: no pool transactions. The test
+/// waits 3 s, so a fix that times out at the block interval does not race it.
 #[test]
 fn a_build_returns_within_a_block_interval_while_the_actor_is_busy() {
     let (sender, _) = signed_transfer(0);
@@ -235,7 +236,7 @@ fn a_build_returns_within_a_block_interval_while_the_actor_is_busy() {
         thread::spawn(move || answer.send(mempool.build(genesis, attributes).is_some()).unwrap())
     };
     let started = Instant::now();
-    let built = answered.recv_timeout(Duration::from_secs(2));
+    let built = answered.recv_timeout(Duration::from_secs(3));
     let waited = started.elapsed();
     mempool.stop();
     chain.open(Read::Block, next);

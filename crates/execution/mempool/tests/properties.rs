@@ -1092,7 +1092,7 @@ fn admit_all(txs: &[TestTx]) -> (BTreeSet<u64>, BTreeSet<u64>) {
     (pooled, ready)
 }
 
-/// Up to four transactions per sender, nonces from 0 without a gap, with distinct payments so no
+/// Up to three transactions per sender, nonces from 0 without a gap, with distinct payments so no
 /// tie needs arrival order. Gaps would trip the own-lane shield already found
 /// (`gap_filler_is_not_refused_while_its_parked_successor_makes_room_for_others`).
 fn slot_set() -> impl Strategy<Value = Vec<TestTx>> {
@@ -1104,8 +1104,9 @@ fn slot_set() -> impl Strategy<Value = Vec<TestTx>> {
                 for (nonce, (fee, size)) in lane.into_iter().enumerate() {
                     let id = txs.len() as u64;
                     let mut tx = TestTx::new(id, ADDRESSES[sender], nonce as u64);
-                    // Distinct payments: the low digit of the priority fee is the id.
-                    tx.max_priority_fee_per_gas = u128::from(fee) * 10 + u128::from(id);
+                    // Distinct payments: the priority fee modulo 16 is the id, and ids stay below
+                    // 12 (four senders, three transactions each).
+                    tx.max_priority_fee_per_gas = u128::from(fee) * 16 + u128::from(id);
                     tx.max_fee_per_gas = base_fee + tx.max_priority_fee_per_gas;
                     tx.size = size;
                     txs.push(tx);
