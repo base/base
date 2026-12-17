@@ -63,7 +63,7 @@ using the order from `cargo run --quiet -p base-upgrade-signal --bin contract_up
 
 `Dockerfile.nitro-enclave` remains separate because it has a different toolchain and runtime requirements.
 
-## Local devnet with Podman
+## Docker Compose
 
 The `docker-compose.yml` orchestrates a complete local devnet environment with both L1 and L2 chains. It spins up:
 
@@ -122,11 +122,7 @@ see the `just prover` recipes and
 
 ## Usage
 
-Install Podman and a Compose provider for `podman compose`. On macOS, start the Podman machine first. `just devnet up` uses `podman build` for the setup, Base and op-batcher images, then `podman compose up --no-build`. It does not require Buildx or a Docker daemon. Release builds and Depot system-test image preparation are separate.
-
-For profiling, set `PODMAN_SOCKET` to the Podman API socket on the engine host if it differs from `/run/podman/podman.sock` (for example, `$XDG_RUNTIME_DIR/podman/podman.sock` on rootless Linux).
-
-Use the Justfile recipes:
+`just devnet up` builds the setup, Base and op-batcher images with `podman build`, then starts them with `docker compose up --no-build`. Point the Docker CLI at the same Podman socket so Compose can see the locally built images.
 
 ```bash
 just devnet up-single # Start a fresh single-sequencer devnet (stops existing, clears data, rebuilds)
@@ -165,7 +161,7 @@ no-Nitro contracts before any L2 node starts. These contracts bypass hardware
 attestation, while the workers run the Nitro enclave proving code in-process.
 The Base nodes and proof verifier therefore use the same real `ProtocolVersions`
 contract from genesis; this path does not deploy the normal devnet's mock
-upgrade-signal contract. Podman Compose then starts a proofs-history execution
+upgrade-signal contract. Docker Compose then starts a proofs-history execution
 node with a follow-mode consensus node, a fresh prover database, prover-service,
 two registered Nitro workers in local mode, and the proposer. Inspect or stop it
 with:
@@ -287,7 +283,7 @@ ignore the upgrade filter. In `metrics-only` mode, observing a schedule does not
 apply it.
 
 Validate the dashboard queries and edge cases without starting a devnet (requires
-Python 3 and Podman):
+Python 3 and Docker):
 
 ```bash
 python3 etc/scripts/devnet/grafana/test-dynamic-upgrades.py
@@ -301,8 +297,8 @@ To build a specific Rust service image directly:
 just devnet build-image base release
 ```
 
-Plain `podman build` still works if you prefer it:
+Plain `docker build` still works if you prefer it:
 
 ```bash
-podman build -t base -f etc/docker/Dockerfile.rust-services --target base .
+docker build -t base -f etc/docker/Dockerfile.rust-services --target base .
 ```

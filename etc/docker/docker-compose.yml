@@ -782,7 +782,7 @@ services:
     pid: host
     volumes:
       - ../scripts/devnet/alloy.config:/etc/alloy/config.alloy:ro
-      - ${PODMAN_SOCKET:-/run/podman/podman.sock}:/var/run/docker.sock
+      - /var/run/docker.sock:/var/run/docker.sock
     command:
       - run
       - --server.http.listen-addr=0.0.0.0:12345

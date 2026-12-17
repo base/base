@@ -74,7 +74,7 @@ jobs:
         run: just build::contracts
 
       - name: Pre-pull devnet images
-        run: bash etc/scripts/ci/prepare-system-images.sh
+        run: just devnet pull-images
 
       - name: Build base-bench
         run: cargo build --locked --release -p base-system-tests --bin base-bench

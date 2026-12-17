@@ -27,7 +27,7 @@ up-anvil-nitro-local: down-anvil _build-setup-image (build-image "devnet" "dev")
     l1_rpc_url="http://l1-el:${L1_HTTP_PORT}"
     export L1_CONTAINER_BEACON_URL="$l1_rpc_url"
     export L1_SLOT_DURATION_OVERRIDE="${L1_SLOT_DURATION_OVERRIDE:-12}"
-    compose_cmd=(podman compose {{ _env }} {{ _anvil }})
+    compose_cmd=(docker compose {{ _env }} {{ _anvil }})
 
     mkdir -p .devnet/l2/configs
     "${compose_cmd[@]}" up -d --no-build --remove-orphans setup-devnet l1-el
@@ -54,8 +54,8 @@ up-anvil-nitro-local: down-anvil _build-setup-image (build-image "devnet" "dev")
 
 # Stops the single-Anvil L1 devnet, proof workers, and all of their data
 down-anvil:
-    podman compose {{ _env }} {{ _anvil }} --profile profiling --profile nitro-local down
-    [ ! -d .devnet ] || podman run --rm -v "$(pwd)/.devnet:/devnet" docker.io/library/alpine sh -c 'rm -rf /devnet/*'
+    -docker compose {{ _env }} {{ _anvil }} --profile profiling --profile nitro-local down
+    -[ ! -d .devnet ] || docker run --rm -v "$(pwd)/.devnet:/devnet" alpine sh -c 'rm -rf /devnet/*'
 
 # Builds the latest Base-Anvil default branch used by the local Nitro devnet
 build-anvil-image source='https://github.com/base/base-anvil.git':
@@ -90,7 +90,7 @@ profiling name='':
     just --justfile {{ source_file() }} _build-setup-image
     just --justfile {{ source_file() }} build-image "devnet" "profiling"
     just --justfile {{ source_file() }} _build-profiling-tools-image
-    podman compose {{ _env }} {{ _ha }} --profile profiling up -d --no-build
+    docker compose {{ _env }} {{ _ha }} --profile profiling up -d --no-build
     mkdir -p "$run_dir"
     date -u +%Y-%m-%dT%H:%M:%SZ > "$run_dir/started-at"
     git rev-parse HEAD > "$run_dir/git-revision"
@@ -125,7 +125,7 @@ profiling-report run='' service='': _build-profiling-tools-image
     profile_from="$(cat "$run_dir/started-at")"
     profile_to="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
-    podman compose {{ _env }} {{ _ha }} --profile profiling --profile profiling-tools run \
+    docker compose {{ _env }} {{ _ha }} --profile profiling --profile profiling-tools run \
       --rm --no-deps --user "$(id -u):$(id -g)" \
       -e PROFILE_RUN_ID="$run_id" \
       -e PROFILE_FROM="$profile_from" \
@@ -149,14 +149,14 @@ profiling-diff baseline comparison service kind='cpu': _build-profiling-tools-im
         exit 1
       }
     done
-    podman compose {{ _env }} {{ _ha }} --profile profiling --profile profiling-tools run \
+    docker compose {{ _env }} {{ _ha }} --profile profiling --profile profiling-tools run \
       --rm --no-deps --user "$(id -u):$(id -g)" \
       profiling-tools diff "$baseline" "$comparison" "$service" "$kind"
 
 # Stops devnet and deletes all data
 down:
-    podman compose {{ _env }} {{ _ha }} --profile profiling down
-    [ ! -d .devnet ] || podman run --rm -v "$(pwd)/.devnet:/devnet" docker.io/library/alpine sh -c 'rm -rf /devnet/*'
+    -docker compose {{ _env }} {{ _ha }} --profile profiling down
+    -[ ! -d .devnet ] || docker run --rm -v "$(pwd)/.devnet:/devnet" alpine sh -c 'rm -rf /devnet/*'
 
 # Shows devnet block numbers and sync status
 status:
@@ -168,7 +168,7 @@ peer-status:
 
 # Shows devnet container status
 ps *services:
-    podman compose {{ _env }} {{ _ha }} ps {{ services }}
+    docker compose {{ _env }} {{ _ha }} ps {{ services }}
 
 # Shows funded test accounts with live balances and nonces
 accounts:
@@ -195,11 +195,11 @@ tx-observability-smoke:
 
 # Stream logs from devnet containers (optionally specify container names)
 logs *containers:
-    podman compose {{ _env }} {{ _ha }} logs -f {{ containers }}
+    docker compose {{ _env }} {{ _ha }} logs -f {{ containers }}
 
 # Stream logs from the primary unified sequencer
 sequencer-logs:
-    podman compose {{ _env }} {{ _ha }} logs -f base-builder
+    docker compose {{ _env }} {{ _ha }} logs -f base-builder
 
 # Follow the active raft leader's unified sequencer logs, switching automatically on failover
 follow-leader:
@@ -216,31 +216,32 @@ conductor:
 # Stops devnet+tx-observability, deletes data, and starts fresh with full observability stack
 tx-observability: tx-observability-down _build-setup-image (build-image "tx-observability" "dev")
     mkdir -p .devnet
-    podman compose {{ _env }} {{ _base }} -f etc/docker/docker-compose.tx-observability.yml up -d --no-build
+    docker compose {{ _env }} {{ _base }} -f etc/docker/docker-compose.tx-observability.yml up -d --no-build
 
 # Stops devnet+tx-observability and deletes all data
 tx-observability-down:
-    podman compose {{ _env }} {{ _base }} -f etc/docker/docker-compose.tx-observability.yml down
-    [ ! -d .devnet ] || podman run --rm -v "$(pwd)/.devnet:/devnet" docker.io/library/alpine sh -c 'rm -rf /devnet/*'
+    -docker compose {{ _env }} {{ _base }} -f etc/docker/docker-compose.tx-observability.yml down
+    -[ ! -d .devnet ] || docker run --rm -v "$(pwd)/.devnet:/devnet" alpine sh -c 'rm -rf /devnet/*'
 
 # Stream logs from devnet+tx-observability containers (optionally specify container names)
 tx-observability-logs *containers:
-    podman compose {{ _env }} {{ _base }} -f etc/docker/docker-compose.tx-observability.yml logs -f {{ containers }}
+    docker compose {{ _env }} {{ _base }} -f etc/docker/docker-compose.tx-observability.yml logs -f {{ containers }}
 
 # Builds one of the shared Rust service images (default: base)
 build-image target='base' profile='dev':
     bash etc/scripts/devnet/build-image.sh {{ quote(target) }} {{ quote(profile) }}
 
-# Prepares local Podman images needed for system tests
-pull-images: _build-setup-image
-    podman pull ghcr.io/paradigmxyz/reth:v2.5.2
-    podman pull docker.io/sigp/lighthouse:v8.2.2
+# Prepares Docker images needed for system tests
+pull-images:
+    docker build --load -t devnet-setup:local-v2 -f etc/docker/Dockerfile.devnet .
+    docker pull ghcr.io/paradigmxyz/reth:v2.5.2
+    docker pull sigp/lighthouse:v8.2.2
 
 # Reth's unoptimized node launch overflows the 2 MiB stack libtest gives each test thread,
 # which SIGSEGVs on Linux. Do not move to nextest.toml `[env]`; nextest silently drops it.
 system_test_min_stack := "33554432"
 
-# Runs system tests (requires a Docker-compatible API socket)
+# Runs system tests (requires Docker)
 tests: _install-nextest _build-contracts
     RUST_MIN_STACK={{ system_test_min_stack }} cargo nextest run -p base-system-tests
 
@@ -317,7 +318,7 @@ _up-devnet compose_profile mode:
     just --justfile {{ source_file() }} down
     just --justfile {{ source_file() }} _build-setup-image
     just --justfile {{ source_file() }} build-image "devnet" "dev"
-    podman compose {{ _env }} "${compose_files[@]}" up -d --no-build --remove-orphans
+    docker compose {{ _env }} "${compose_files[@]}" up -d --no-build --remove-orphans
 
 [private]
 _build-contracts:

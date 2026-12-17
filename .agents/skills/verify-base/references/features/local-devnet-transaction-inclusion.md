@@ -4,7 +4,7 @@ Start the local devnet, send an ETH transfer directly to the sequencer, and conf
 
 ## Before starting
 
-Use Podman with a Compose provider, `just`, and Foundry's `cast`. Startup and shutdown delete `.devnet` data; use a disposable devnet and check for conflicting containers/ports first. Never stop unrelated services. The devnet publishes ports on all interfaces, so use an isolated development machine.
+Use Docker, `just`, and Foundry's `cast`. Startup and shutdown delete `.devnet` data; use a disposable devnet and check for conflicting containers/ports first. Never stop unrelated services. The devnet publishes ports on all interfaces, so use an isolated development machine.
 
 Use only the public test accounts in `etc/docker/devnet-env` against the local devnet. That file and `etc/docker/Justfile` are the source of truth for accounts, ports, and commands.
 

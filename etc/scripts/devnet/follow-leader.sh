@@ -88,13 +88,13 @@ while true; do
     echo ""
 
     CURRENT_LEADER="$LEADER_IDX"
-    podman logs -f --tail=50 "$LEADER_NODE" &
+    docker logs -f --tail=50 "$LEADER_NODE" &
     LOG_PID=$!
   fi
 
   sleep "$POLL_INTERVAL"
 
-  # Check if podman logs exited unexpectedly (container stopped, etc.)
+  # Check if docker logs exited unexpectedly (container stopped, etc.)
   if [ -n "$LOG_PID" ] && ! kill -0 "$LOG_PID" 2>/dev/null; then
     LOG_PID=""
     CURRENT_LEADER=""

@@ -50,7 +50,7 @@ usage() {
 Usage: anvil-nitro-local.sh <bootstrap|status>
 
 Bootstraps or inspects the local Nitro proof stack whose long-running services
-are managed by Podman Compose.
+are managed by Docker Compose.
 
 Use `just anvil-nitro-local up` to build and start the complete stack.
 EOF
@@ -181,7 +181,7 @@ genesis_output_root() {
     echo "ERROR: generated L2 genesis not found: $L2_GENESIS" >&2
     exit 1
   fi
-  root=$(podman run --rm \
+  root=$(docker run --rm \
     -v "$L2_CONFIG_DIR:/config:ro" \
     base:local ./base reth genesis-output-root --chain /config/genesis.json)
   if ! [[ "$root" =~ ^0x[0-9a-fA-F]{64}$ ]]; then
@@ -366,7 +366,7 @@ register_signer() {
 }
 
 cmd_bootstrap() {
-  require_tools cast forge jq git just podman cargo curl
+  require_tools cast forge jq git just docker cargo curl
   rm -rf "$STATE_DIR"
   mkdir -p "$STATE_DIR"
 

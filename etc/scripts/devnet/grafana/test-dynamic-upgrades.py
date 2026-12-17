@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check the dashboard's actual PromQL with the devnet's Prometheus image.
 
-Run with Python 3 and Podman; no running devnet or Python dependencies required.
+Run with Python 3 and Docker; no running devnet or Python dependencies required.
 Temporary JSON documents are also valid YAML input for promtool.
 """
 
@@ -162,7 +162,7 @@ def main():
         (directory / "tests.json").write_text(json.dumps({
             "rule_files": ["rules.json"], "evaluation_interval": "1m", "tests": tests,
         }))
-        command = ["podman", "run", "--rm", "--network", "none", "--entrypoint", "promtool",
+        command = ["docker", "run", "--rm", "--network", "none", "--entrypoint", "promtool",
                    "--volume", f"{directory}:/tests:ro", "--workdir", "/tests", image]
         subprocess.run(command + ["check", "rules", "rules.json"], check=True)
         subprocess.run(command + ["test", "rules", "tests.json"], check=True)
