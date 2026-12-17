@@ -71,8 +71,8 @@ impl BaseNativePrecompile {
             Self::ActivationRegistry => ActivationRegistry::ID,
             Self::TxContext => TxContext::ID,
             Self::NonceManager => NonceManager::ID,
-            Self::B20Token(B20Variant::Stablecoin) => "B20StablecoinToken",
-            Self::B20Token(B20Variant::Asset) => "B20AssetToken",
+            Self::B20Token(B20Variant::Stablecoin) => B20StablecoinPrecompile::ID,
+            Self::B20Token(B20Variant::Asset) => B20AssetPrecompile::ID,
         }
     }
 }
@@ -299,24 +299,34 @@ where
 mod tests {
     #[cfg(feature = "revm")]
     use std::collections::BTreeSet;
+    use std::sync::{Arc, Mutex};
 
     #[cfg(feature = "revm")]
     use alloy_evm::precompiles::Precompile as _;
-    use alloy_primitives::{Bytes, address};
-    use alloy_sol_types::SolError;
+    use alloy_primitives::{Bytes, U256, address};
+    use alloy_sol_types::{SolCall, SolError};
     use base_precompile_storage::DelegateCallNotAllowed;
     use evm2::{
-        BaseEvmTypes, Evm, Precompiles, SpecId, env::BlockEnv, evm::InMemoryDB,
-        interpreter::MessageKind, registry::TxRegistry,
+        BaseEvmTypes, Evm, PrecompileHalt, Precompiles, SpecId,
+        bytecode::Bytecode,
+        env::BlockEnv,
+        evm::{AccountInfo, InMemoryDB, SystemTx},
+        interpreter::MessageKind,
+        registry::TxRegistry,
     };
 
     use super::*;
-    use crate::B20Variant;
     #[cfg(feature = "revm")]
     use crate::BasePrecompiles;
+    use crate::{
+        ActivationFeature, B20Variant, IActivationRegistry, IB20, IB20Factory, INonceManager,
+        IPolicyRegistry, ITransactionContext, PrecompileCallMetric, PrecompileCallOutcome,
+    };
 
     /// A B-20 stablecoin token address (prefix `0xb2`, discriminant at byte 10).
     const STABLECOIN_TOKEN: Address = address!("0xb200000000000000000001aaaaaaaaaaaaaaaaaa");
+    /// A B-20 asset token address (prefix `0xb2`, discriminant `0x00` at byte 10).
+    const ASSET_TOKEN: Address = address!("0xb200000000000000000000bbbbbbbbbbbbbbbbbb");
 
     fn evm() -> Evm<'static, BaseEvmTypes> {
         Evm::<BaseEvmTypes>::new(
@@ -443,5 +453,285 @@ mod tests {
             assert_eq!(gas.spent(), 0, "{target}: the rejection is free");
         }
         assert_eq!(B20Variant::from_address(STABLECOIN_TOKEN), Some(B20Variant::Stablecoin));
+    }
+
+    #[derive(Debug, Clone, Default)]
+    struct RecordingObserver {
+        calls: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl PrecompileCallObserver for RecordingObserver {
+        fn record_call(&self, call: &PrecompileCallMetric, _outcome: &PrecompileCallOutcome) {
+            self.calls.lock().unwrap().push(call.precompile);
+        }
+    }
+
+    fn direct_call<O: PrecompileCallObserver>(
+        provider: &mut BaseEvm2Precompiles<BaseEvmTypes, O>,
+        evm: &mut Evm<'_, BaseEvmTypes>,
+        sender: Address,
+        target: Address,
+        input: Vec<u8>,
+        gas_limit: u64,
+    ) -> (Result<PrecompileOutput, PrecompileError>, u64) {
+        let message = Message::<BaseEvmTypes> {
+            kind: MessageKind::Call,
+            caller: sender,
+            destination: target,
+            call_target: target,
+            input: Bytes::from(input).into(),
+            gas_limit,
+            ..Default::default()
+        };
+        let mut gas = GasTracker::new(gas_limit);
+        let result = provider.execute(evm, &message, &mut gas).expect("native precompile");
+        (result, gas.spent())
+    }
+
+    /// Minimal contract that forwards its calldata to `target` via `CALL` (producing a nested
+    /// `MessageInput::Borrowed` frame) and returns or reverts with the callee's return data.
+    fn forwarder_bytecode(target: Address) -> Bytes {
+        let mut code = Vec::with_capacity(48);
+        // Copy calldata to memory[0..calldatasize].
+        code.extend_from_slice(&[0x36, 0x5f, 0x5f, 0x37]);
+        // CALL(gas, target, value=0, argsOffset=0, argsSize=calldatasize, retOffset=0, retSize=0)
+        code.extend_from_slice(&[0x5f, 0x5f, 0x36, 0x5f, 0x5f, 0x73]);
+        code.extend_from_slice(target.as_slice());
+        code.extend_from_slice(&[0x5a, 0xf1]);
+        // Copy returndata to memory[0..returndatasize].
+        code.extend_from_slice(&[0x3d, 0x5f, 0x5f, 0x3e]);
+        // If call failed, jump to REVERT at PC 43 (0x2b); otherwise RETURN.
+        code.extend_from_slice(&[0x15, 0x60, 0x2b, 0x57, 0x3d, 0x5f, 0xf3]);
+        // JUMPDEST; RETURNDATASIZE; PUSH0; REVERT
+        code.extend_from_slice(&[0x5b, 0x3d, 0x5f, 0xfd]);
+        Bytes::from(code)
+    }
+
+    #[test]
+    fn direct_call_dispatches_all_native_precompiles_and_charges_gas() {
+        assert_eq!(B20Variant::from_address(ASSET_TOKEN), Some(B20Variant::Asset));
+        let mut db = InMemoryDB::default();
+        let stub =
+            AccountInfo::default().with_code(Bytecode::new_legacy(Bytes::from_static(&[0xfe])));
+        db.insert_account_info(&STABLECOIN_TOKEN, stub.clone());
+        db.insert_account_info(&ASSET_TOKEN, stub);
+        let mut evm = Evm::<BaseEvmTypes>::new(
+            SpecId::OSAKA,
+            BlockEnv::<BaseEvmTypes>::default(),
+            TxRegistry::new(),
+            db,
+            Precompiles::base(SpecId::OSAKA),
+        );
+        let mut provider = provider(BaseUpgrade::Cobalt);
+        let sender = Address::repeat_byte(0x11);
+
+        // 1. B20Factory
+        let (res, spent) = direct_call(
+            &mut provider,
+            &mut evm,
+            sender,
+            B20FactoryStorage::ADDRESS,
+            IB20Factory::isB20Call { token: STABLECOIN_TOKEN }.abi_encode(),
+            100_000,
+        );
+        let out = res.expect("B20Factory::isB20");
+        assert!(IB20Factory::isB20Call::abi_decode_returns(out.bytes()).unwrap());
+        assert!(spent > 0, "B20Factory must charge gas");
+
+        // 2. PolicyRegistry
+        let (res, spent) = direct_call(
+            &mut provider,
+            &mut evm,
+            sender,
+            PolicyRegistryStorage::ADDRESS,
+            IPolicyRegistry::policyExistsCall { policyId: 1 }.abi_encode(),
+            100_000,
+        );
+        let out = res.expect("PolicyRegistry::policyExists");
+        assert!(!IPolicyRegistry::policyExistsCall::abi_decode_returns(out.bytes()).unwrap());
+        assert!(spent > 0, "PolicyRegistry must charge gas");
+
+        // 3. ActivationRegistry
+        let (res, spent) = direct_call(
+            &mut provider,
+            &mut evm,
+            sender,
+            ActivationRegistryStorage::ADDRESS,
+            IActivationRegistry::isActivatedCall { feature: ActivationFeature::B20Asset.id() }
+                .abi_encode(),
+            100_000,
+        );
+        let out = res.expect("ActivationRegistry::isActivated");
+        assert!(!IActivationRegistry::isActivatedCall::abi_decode_returns(out.bytes()).unwrap());
+        assert!(spent > 0, "ActivationRegistry must charge gas");
+
+        // 4. TxContext (falls back to ambient tx.origin when no Base tx context is set)
+        let (res, spent) = direct_call(
+            &mut provider,
+            &mut evm,
+            sender,
+            TxContextStorage::ADDRESS,
+            ITransactionContext::getTransactionSenderCall {}.abi_encode(),
+            100_000,
+        );
+        let out = res.expect("TxContext::getTransactionSender");
+        assert_eq!(
+            ITransactionContext::getTransactionSenderCall::abi_decode_returns(out.bytes()).unwrap(),
+            Address::ZERO
+        );
+        assert!(spent > 0, "TxContext must charge gas");
+
+        // 5. NonceManager
+        let (res, spent) = direct_call(
+            &mut provider,
+            &mut evm,
+            sender,
+            NonceManagerStorage::ADDRESS,
+            INonceManager::getNonceCall { account: sender, nonceKey: U256::from(1) }.abi_encode(),
+            100_000,
+        );
+        let out = res.expect("NonceManager::getNonce");
+        assert_eq!(INonceManager::getNonceCall::abi_decode_returns(out.bytes()).unwrap(), 0);
+        assert!(spent > 0, "NonceManager must charge gas");
+
+        // 6. B20Token (Stablecoin)
+        let (res, spent) = direct_call(
+            &mut provider,
+            &mut evm,
+            sender,
+            STABLECOIN_TOKEN,
+            IB20::totalSupplyCall {}.abi_encode(),
+            100_000,
+        );
+        let out = res.expect("B20Stablecoin::totalSupply");
+        assert_eq!(IB20::totalSupplyCall::abi_decode_returns(out.bytes()).unwrap(), U256::ZERO);
+        assert!(spent > 0, "B20Stablecoin must charge gas");
+
+        // 7. B20Token (Asset)
+        let (res, spent) = direct_call(
+            &mut provider,
+            &mut evm,
+            sender,
+            ASSET_TOKEN,
+            IB20::totalSupplyCall {}.abi_encode(),
+            100_000,
+        );
+        let out = res.expect("B20Asset::totalSupply");
+        assert_eq!(IB20::totalSupplyCall::abi_decode_returns(out.bytes()).unwrap(), U256::ZERO);
+        assert!(spent > 0, "B20Asset must charge gas");
+
+        // Insufficient gas surfaces as OutOfGas via `into_evm2`.
+        let (res, spent) = direct_call(
+            &mut provider,
+            &mut evm,
+            sender,
+            B20FactoryStorage::ADDRESS,
+            IB20Factory::isB20Call { token: STABLECOIN_TOKEN }.abi_encode(),
+            1,
+        );
+        assert!(
+            matches!(res, Err(PrecompileError::Halt(PrecompileHalt::OutOfGas))),
+            "expected OutOfGas, got {res:?}"
+        );
+        assert_eq!(spent, 1);
+    }
+
+    #[test]
+    fn nested_evm_call_frame_extracts_borrowed_input() {
+        let forwarder = Address::repeat_byte(0x55);
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(
+            &forwarder,
+            AccountInfo::default()
+                .with_code(Bytecode::new_legacy(forwarder_bytecode(B20FactoryStorage::ADDRESS))),
+        );
+        let mut evm = Evm::<BaseEvmTypes>::new(
+            SpecId::OSAKA,
+            BlockEnv::<BaseEvmTypes>::default(),
+            TxRegistry::new(),
+            db,
+            provider(BaseUpgrade::Cobalt),
+        );
+
+        let calldata = Bytes::from(IB20Factory::isB20Call { token: STABLECOIN_TOKEN }.abi_encode());
+        let executed = evm
+            .system_call(SystemTx::new(forwarder, calldata))
+            .expect("nested call must not hit DB error");
+        let result = executed.result();
+        assert!(result.is_success(), "nested call failed: {result:?}");
+        assert!(IB20Factory::isB20Call::abi_decode_returns(&result.output).unwrap());
+        assert!(result.tx_gas_used() > 0);
+    }
+
+    #[test]
+    fn observer_receives_native_precompile_calls() {
+        let observer = RecordingObserver::default();
+        let mut provider = provider(BaseUpgrade::Cobalt).with_observer(observer.clone());
+        let mut evm = evm();
+        let sender = Address::repeat_byte(0x11);
+
+        let (res, _) = direct_call(
+            &mut provider,
+            &mut evm,
+            sender,
+            B20FactoryStorage::ADDRESS,
+            IB20Factory::isB20Call { token: STABLECOIN_TOKEN }.abi_encode(),
+            100_000,
+        );
+        res.expect("B20Factory::isB20");
+
+        let (res, _) = direct_call(
+            &mut provider,
+            &mut evm,
+            sender,
+            PolicyRegistryStorage::ADDRESS,
+            IPolicyRegistry::policyExistsCall { policyId: 1 }.abi_encode(),
+            100_000,
+        );
+        res.expect("PolicyRegistry::policyExists");
+
+        let recorded = observer.calls.lock().unwrap().clone();
+        assert_eq!(recorded, ["factory", "policy"]);
+    }
+
+    #[test]
+    fn activation_admin_address_controls_beryl_activation() {
+        let admin = Address::repeat_byte(0xaa);
+        let non_admin = Address::repeat_byte(0xbb);
+        let feature = ActivationFeature::B20Asset.id();
+        let mut provider = provider(BaseUpgrade::Beryl).with_activation_admin_address(Some(admin));
+        let mut evm = evm();
+
+        let (res, _) = direct_call(
+            &mut provider,
+            &mut evm,
+            non_admin,
+            ActivationRegistryStorage::ADDRESS,
+            IActivationRegistry::activateCall { feature }.abi_encode(),
+            100_000,
+        );
+        assert!(matches!(res, Err(PrecompileError::Revert(_))), "non-admin must revert: {res:?}");
+
+        let (res, spent) = direct_call(
+            &mut provider,
+            &mut evm,
+            admin,
+            ActivationRegistryStorage::ADDRESS,
+            IActivationRegistry::activateCall { feature }.abi_encode(),
+            100_000,
+        );
+        res.expect("configured admin must activate");
+        assert!(spent > 0);
+
+        let (res, _) = direct_call(
+            &mut provider,
+            &mut evm,
+            non_admin,
+            ActivationRegistryStorage::ADDRESS,
+            IActivationRegistry::isActivatedCall { feature }.abi_encode(),
+            100_000,
+        );
+        let out = res.expect("isActivated");
+        assert!(IActivationRegistry::isActivatedCall::abi_decode_returns(out.bytes()).unwrap());
     }
 }
