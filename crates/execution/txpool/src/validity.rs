@@ -284,8 +284,10 @@ impl ValidityPredicate {
     /// Upper-bound operators (`<`, `<=`, and `=`) establish a finite last
     /// satisfiable block. Lower bounds and `!=` leave future blocks
     /// satisfiable and therefore do not provide the required expiry.
-    pub fn validate_has_block_expiry(predicates: &[Self]) -> Result<(), ValidityPredicateError> {
-        if predicates.iter().any(|predicate| {
+    pub fn validate_has_block_expiry<'a>(
+        predicates: impl IntoIterator<Item = &'a Self>,
+    ) -> Result<(), ValidityPredicateError> {
+        if predicates.into_iter().any(|predicate| {
             matches!(
                 predicate,
                 Self::BlockNumber {
@@ -323,15 +325,15 @@ impl ValidityPredicate {
     /// A bound equal to `current_block` is deliberately accepted: the block
     /// being built can still include the transaction. `block_interval_millis`
     /// must be the active full-block cadence.
-    pub fn validate_block_expiry_bounds(
-        predicates: &[Self],
+    pub fn validate_block_expiry_bounds<'a>(
+        predicates: impl IntoIterator<Item = &'a Self>,
         current_block: u64,
         max_expiry_secs: u64,
         block_interval_millis: u64,
     ) -> Result<(), ValidityPredicateError> {
         let current = U256::from(current_block);
         let mut upper = None;
-        for (index, predicate) in predicates.iter().enumerate() {
+        for (index, predicate) in predicates.into_iter().enumerate() {
             let Self::BlockNumber { op, value } = predicate else { continue };
             // `< 0` can never hold because block numbers are non-negative, so it
             // has an effective upper bound of zero.

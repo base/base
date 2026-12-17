@@ -5,6 +5,7 @@ use alloy_eips::eip2718::Encodable2718;
 use alloy_json_rpc::RpcError;
 use alloy_network::TransactionBuilder;
 use alloy_primitives::{Address, Bytes, Signature, TxHash, TxKind, U256};
+use alloy_provider::Provider;
 use alloy_rpc_client::RpcClient;
 use alloy_signer::SignerSync;
 use base_builder_core::{BuilderApiExtension, BuilderApiExtensionConfig};
@@ -180,17 +181,24 @@ async fn test_insert_invalid_tx_fails() -> eyre::Result<()> {
 #[tokio::test]
 async fn test_validity_transactions_accepted() -> eyre::Result<()> {
     let (harness, client) = setup(DEFAULT_MAX_VALIDITY_PREDICATES).await?;
+    let validity_expiry = harness.provider().get_block_number().await? + 1;
     let (sender, raw) = create_eip1559_tx(harness.chain_id());
     let tx = ValidatedTransaction {
         sender,
         raw,
         metering: None,
         extensions: TransactionValidity {
-            validity: vec![ValidityPredicate::Balance {
-                address: Account::Alice.address(),
-                op: ValidityOperator::Equal,
-                value: U256::ZERO,
-            }],
+            validity: vec![
+                ValidityPredicate::BlockNumber {
+                    op: ValidityOperator::LessThanOrEqual,
+                    value: U256::from(validity_expiry),
+                },
+                ValidityPredicate::Balance {
+                    address: Account::Alice.address(),
+                    op: ValidityOperator::Equal,
+                    value: U256::ZERO,
+                },
+            ],
             validity_signature: None,
         },
     };
@@ -382,5 +390,71 @@ async fn signed_predicates_at_both_builder_endpoints(
             serde_json::from_str(error.data.expect("signature rejection reason").get())?;
         assert_eq!(reason, if sign { "invalid" } else { "missing" });
     }
+    Ok(())
+}
+
+/// Builds a forwarded validity transaction with a `block_number` upper bound.
+fn forwarded_validity_tx(
+    chain_id: u64,
+    last_valid_block: u64,
+) -> ValidatedTransaction<TransactionValidity> {
+    ValidatedTransaction {
+        sender: Account::Alice.address(),
+        raw: signed_eip1559_tx(chain_id),
+        metering: None,
+        extensions: TransactionValidity {
+            validity: vec![ValidityPredicate::BlockNumber {
+                op: ValidityOperator::LessThanOrEqual,
+                value: U256::from(last_valid_block),
+            }],
+            validity_signature: None,
+        },
+    }
+}
+
+/// The builder revalidates a forwarded validity transaction's block-number upper bound
+/// against its own head, not the forwarding node's head.
+#[tokio::test]
+async fn forwarded_validity_expired_at_builder_head_is_rejected() -> eyre::Result<()> {
+    let (harness, client) = setup(DEFAULT_MAX_VALIDITY_PREDICATES).await?;
+    harness.advance_chain(2).await?;
+    let latest = harness.provider().get_block_number().await?;
+    let tx = forwarded_validity_tx(harness.chain_id(), latest);
+
+    let result: Result<(), _> = client.request("base_insertValidatedTransaction", (tx,)).await;
+
+    let error = result.expect_err("a bound already built at the builder head must be rejected");
+    assert!(error.to_string().contains("expired"), "unexpected error: {error}");
+    Ok(())
+}
+
+/// Both batch and single builder inserts enforce the same destination-head expiry check.
+#[tokio::test]
+async fn forwarded_validity_batch_rejects_expired_at_builder_head() -> eyre::Result<()> {
+    let (harness, client) = setup(DEFAULT_MAX_VALIDITY_PREDICATES).await?;
+    harness.advance_chain(2).await?;
+    let latest = harness.provider().get_block_number().await?;
+    let tx = forwarded_validity_tx(harness.chain_id(), latest);
+
+    let results: Vec<Option<serde_json::Value>> =
+        client.request("base_insertValidatedTransactions", (vec![tx],)).await?;
+
+    assert_eq!(results.len(), 1);
+    let error = results[0].as_ref().expect("the expired entry must be rejected");
+    assert!(error.to_string().contains("expired"), "unexpected batch entry error: {error}");
+    Ok(())
+}
+
+/// A bound equal to the builder's current build target is still includeable.
+#[tokio::test]
+async fn forwarded_validity_at_builder_build_target_is_accepted() -> eyre::Result<()> {
+    let (harness, client) = setup(DEFAULT_MAX_VALIDITY_PREDICATES).await?;
+    harness.advance_chain(2).await?;
+    let build_target = harness.provider().get_block_number().await? + 1;
+    let tx = forwarded_validity_tx(harness.chain_id(), build_target);
+
+    let result: Result<(), _> = client.request("base_insertValidatedTransaction", (tx,)).await;
+
+    assert!(result.is_ok(), "bound at the build target must be accepted: {result:?}");
     Ok(())
 }

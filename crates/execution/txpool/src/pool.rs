@@ -3212,9 +3212,10 @@ mod tests {
     use super::*;
     use crate::{
         BaseL1BlockInfo, BaseOrdering, BasePooledTransaction, BuilderApiImpl, BuilderApiServer,
-        DEFAULT_MAX_VALIDITY_PREDICATES, LimitClass, NoExtensions, TransactionValidity,
-        ValidatedTransaction, ValidityOperator, ValidityPredicate, WatchSet,
-        is_already_imported_rejection, two_d_nonce_pool::RECENT_BALANCE_BATCHES,
+        BuilderBuildTarget, BuilderHead, BuilderHeadError, DEFAULT_MAX_VALIDITY_PREDICATES,
+        LimitClass, NoExtensions, TransactionValidity, ValidatedTransaction, ValidityOperator,
+        ValidityPredicate, WatchSet, is_already_imported_rejection,
+        two_d_nonce_pool::RECENT_BALANCE_BATCHES,
     };
 
     fn test_chain_id() -> u64 {
@@ -3984,11 +3985,98 @@ mod tests {
         }
     }
 
+    #[derive(Debug)]
+    struct FixedBuilderHead(Option<BuilderBuildTarget>);
+
+    impl BuilderHead for FixedBuilderHead {
+        fn build_target(&self) -> Result<Option<BuilderBuildTarget>, BuilderHeadError> {
+            Ok(self.0)
+        }
+    }
+
+    fn fixed_head(block_number: u64) -> Arc<dyn BuilderHead> {
+        Arc::new(FixedBuilderHead(Some(BuilderBuildTarget::new(block_number, 2_000))))
+    }
+
     fn validity_handler(
         pool: &IntegrationPool,
     ) -> BuilderApiImpl<IntegrationPool, TransactionValidity> {
         BuilderApiImpl::with_extensions(pool.clone(), true, DEFAULT_MAX_VALIDITY_PREDICATES)
             .with_price_bumps(pool.protocol_pool().config().price_bumps)
+            .with_builder_head(fixed_head(VALIDITY_EXPIRY_BLOCK))
+    }
+
+    /// Builds the builder RPC handler with a fixed builder head.
+    fn validity_handler_at_head(
+        pool: &IntegrationPool,
+        current_block: u64,
+    ) -> BuilderApiImpl<IntegrationPool, TransactionValidity> {
+        validity_handler(pool).with_builder_head(fixed_head(current_block))
+    }
+
+    fn validity_bound(block: u64) -> ValidityPredicate {
+        ValidityPredicate::BlockNumber {
+            op: ValidityOperator::LessThanOrEqual,
+            value: U256::from(block),
+        }
+    }
+
+    fn one_validity_slot_pool()
+    -> (IntegrationPool, MockEthProvider<BasePrimitives, Arc<BaseChainSpec>>) {
+        let one_pending =
+            PoolConfig { pending_limit: SubPoolLimit::new(1, usize::MAX), ..PoolConfig::default() };
+        build_integration_pool_with_config(one_pending)
+    }
+
+    /// A stale forwarded validity transaction is rejected against the builder's own head and
+    /// cannot evict a live lower-ranked transaction from the full validity pool.
+    #[tokio::test]
+    async fn rpc_insert_rejects_validity_expired_at_builder_head() {
+        let (pool, client) = one_validity_slot_pool();
+        let victim_signer = funded_signer(&client);
+        let attacker_signer = funded_signer(&client);
+        let victim = validity_1559(&victim_signer, 0, 1_000);
+        let victim_hash = *victim.hash();
+        add(&pool, victim).await;
+        let attacker = signed_1559_with_fees(&attacker_signer, 0, 2_000, 2_000);
+        let attacker_hash = *attacker.hash();
+        let handler = validity_handler_at_head(&pool, 100);
+
+        let rejected = handler
+            .insert_validated_transaction(forwarded(&attacker, vec![validity_bound(99)]))
+            .await;
+
+        let error = rejected.expect_err("stale validity transaction must be rejected");
+        assert!(error.message().contains("expired"), "unexpected error: {error}");
+        assert!(in_validity_pool(&pool, victim_hash), "live victim must stay pooled");
+        assert!(!in_validity_pool(&pool, attacker_hash), "stale attacker must not enter");
+        assert_eq!(pool.validity_pool_occupancy().0, 1);
+    }
+
+    /// The batch builder insert applies the same destination-head expiry check before eviction.
+    #[tokio::test]
+    async fn rpc_batch_insert_rejects_validity_expired_at_builder_head() {
+        let (pool, client) = one_validity_slot_pool();
+        let victim_signer = funded_signer(&client);
+        let attacker_signer = funded_signer(&client);
+        let victim = validity_1559(&victim_signer, 0, 1_000);
+        let victim_hash = *victim.hash();
+        add(&pool, victim).await;
+        let attacker = signed_1559_with_fees(&attacker_signer, 0, 2_000, 2_000);
+        let attacker_hash = *attacker.hash();
+        let handler = validity_handler_at_head(&pool, 100);
+
+        let results = handler
+            .insert_validated_transactions(vec![forwarded(&attacker, vec![validity_bound(99)])])
+            .await
+            .unwrap();
+
+        assert_eq!(results.len(), 1);
+        let error = results[0].as_ref().expect("stale batch entry must be rejected");
+        assert!(error.message().contains("expired"), "unexpected error: {error}");
+        assert!(in_validity_pool(&pool, victim_hash), "live victim must stay pooled");
+        assert!(!in_validity_pool(&pool, attacker_hash), "stale attacker must not enter");
+        assert_eq!(pool.validity_pool_occupancy().0, 1);
     }
 
     /// A remembered rejection expires a fixed time after the pool gave it, however often a resend
@@ -4320,7 +4408,8 @@ mod tests {
             pool.clone(),
             true,
             DEFAULT_MAX_VALIDITY_PREDICATES,
-        );
+        )
+        .with_builder_head(fixed_head(VALIDITY_EXPIRY_BLOCK));
 
         assert_eq!(handler.insert_validated_transaction(wire(incumbent.clone())).await, Ok(()));
         let discarded = handler.insert_validated_transaction(wire(newcomer)).await.unwrap_err();

@@ -67,7 +67,10 @@ while continuing to accept unsigned predicates. Migrate wallets and load clients
 signing, observe signed/unsigned admission counters, then switch the fleet to `required`.
 At raw ingress, `required` rejects any non-empty predicate batch without valid sender
 authorization. Builder insertion checks signature presence only and trusts the forwarder
-to have verified it. Plain transactions need no extra signature.
+to have verified it. It also revalidates forwarded block-number validity bounds
+against the builder's own next block target using the default 60-second expiry
+window, rejecting already-built or over-window bounds before pool admission.
+Plain transactions need no extra signature.
 Query nodes proxy sidecars unchanged and leave policy to the upstream sequencer.
 
 **Off and optional verification modes are compatibility stages, not sandwich protection.**

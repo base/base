@@ -4,9 +4,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use alloy_consensus::Transaction as _;
+use alloy_consensus::{BlockHeader, Transaction as _};
 use alloy_primitives::{Address, TxHash};
 use base_bundles::MeterBundleResponse;
+use base_common_chains::{BaseFeature, Upgrades};
+use base_common_genesis::RollupConfig;
 use base_observability_events::{
     TransactionEventProducer, TransactionEventType, transaction_event,
 };
@@ -16,6 +18,8 @@ use jsonrpsee::{
     types::{ErrorCode, ErrorObjectOwned},
 };
 use moka::sync::Cache;
+use reth_chainspec::ChainSpecProvider;
+use reth_storage_api::BlockReaderIdExt;
 use reth_transaction_pool::{
     AddedTransactionOutcome, PoolResult, PoolTransaction, PriceBumpConfig, TransactionOrigin,
     TransactionPool,
@@ -26,8 +30,9 @@ use tracing::debug;
 
 use super::metrics::Metrics as BuilderApiMetrics;
 use crate::{
-    BasePooledTransaction, BasePooledTx, NoExtensions, PoolRejectionLabel, ValidatedTransaction,
-    ValidatedTransactionExtensions, ValiditySignatureMetrics, ValiditySignatureMode,
+    BasePooledTransaction, BasePooledTx, DEFAULT_MAX_VALIDITY_EXPIRY_SECS, NoExtensions,
+    PoolRejectionLabel, ValidatedTransaction, ValidatedTransactionExtensions, ValidityPredicate,
+    ValiditySignatureMetrics, ValiditySignatureMode,
 };
 
 /// Host name of this builder, part of the validated-insert event ID.
@@ -38,6 +43,9 @@ use crate::{
 static BUILDER_HOST: LazyLock<String> = LazyLock::new(|| {
     hostname::get().ok().and_then(|name| name.into_string().ok()).unwrap_or_default()
 });
+
+/// Legacy full-block cadence used before Denim activates.
+const LEGACY_BLOCK_INTERVAL_MILLIS: u64 = 2_000;
 
 /// Most transactions one `base_insertValidatedTransactions` call may carry.
 ///
@@ -60,6 +68,82 @@ pub const REJECTED_INSERT_CAPACITY: u64 = 50_000;
 pub trait InsertMetering: core::fmt::Debug + Send + Sync + 'static {
     /// Stores metering for `tx_hash`.
     fn insert_metering(&self, tx_hash: TxHash, metering: MeterBundleResponse);
+}
+
+/// Builder-local build target and block cadence used to revalidate validity block bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuilderBuildTarget {
+    /// Block number the builder's next block would carry.
+    pub block_number: u64,
+    /// Active full-block interval, in milliseconds.
+    pub block_interval_millis: u64,
+}
+
+impl BuilderBuildTarget {
+    /// Creates a build target for the next block at `block_interval_millis`.
+    pub const fn new(block_number: u64, block_interval_millis: u64) -> Self {
+        Self { block_number, block_interval_millis }
+    }
+}
+
+/// Error returned when the builder head cannot be resolved.
+#[derive(Debug, thiserror::Error)]
+#[error("failed to resolve builder head: {0}")]
+pub struct BuilderHeadError(String);
+
+impl BuilderHeadError {
+    /// Creates a builder head resolution error from `message`.
+    pub fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+}
+
+/// Source of the builder's own canonical head for validity block-bound checks.
+pub trait BuilderHead: core::fmt::Debug + Send + Sync + 'static {
+    /// Returns the builder's next block target, or `None` before genesis is committed.
+    fn build_target(&self) -> Result<Option<BuilderBuildTarget>, BuilderHeadError>;
+}
+
+/// [`BuilderHead`] backed by the node's canonical header provider.
+#[derive(Debug, Clone)]
+pub struct CanonicalBuilderHead<P> {
+    provider: P,
+}
+
+impl<P> CanonicalBuilderHead<P> {
+    /// Creates a builder head reading the latest canonical header from `provider`.
+    pub const fn new(provider: P) -> Self {
+        Self { provider }
+    }
+}
+
+impl<P> BuilderHead for CanonicalBuilderHead<P>
+where
+    P: BlockReaderIdExt + ChainSpecProvider<ChainSpec: Upgrades> + Send + Sync + 'static,
+{
+    fn build_target(&self) -> Result<Option<BuilderBuildTarget>, BuilderHeadError> {
+        let header = self
+            .provider
+            .latest_header()
+            .map_err(|error| BuilderHeadError::new(error.to_string()))?;
+        let Some(header) = header else {
+            return Ok(None);
+        };
+        let latest_timestamp = header.timestamp();
+        let next_legacy_timestamp =
+            latest_timestamp.saturating_add(LEGACY_BLOCK_INTERVAL_MILLIS / 1_000);
+        let chain_spec = self.provider.chain_spec();
+        let block_interval_millis = if chain_spec
+            .is_feature_active_at_timestamp(BaseFeature::SubsecondBlocks, latest_timestamp)
+            || chain_spec
+                .is_feature_active_at_timestamp(BaseFeature::SubsecondBlocks, next_legacy_timestamp)
+        {
+            RollupConfig::NATIVE_SUBSECOND_BLOCK_INTERVAL_MILLIS
+        } else {
+            LEGACY_BLOCK_INTERVAL_MILLIS
+        };
+        Ok(Some(BuilderBuildTarget::new(header.number().saturating_add(1), block_interval_millis)))
+    }
 }
 
 /// RPC interface for submitting pre-validated transactions to a block builder.
@@ -101,6 +185,7 @@ pub struct BuilderApiImpl<P, E = NoExtensions> {
     accept_extensions: bool,
     max_extension_items: usize,
     validity_signature_mode: ValiditySignatureMode,
+    builder_head: Option<Arc<dyn BuilderHead>>,
     metering_cache: Option<Arc<dyn InsertMetering>>,
     price_bumps: Option<PriceBumpConfig>,
     /// Recent pool rejections of extension-free transactions, with their metric label and, for an
@@ -134,6 +219,7 @@ impl<P, E> BuilderApiImpl<P, E> {
             accept_extensions,
             max_extension_items,
             validity_signature_mode: ValiditySignatureMode::Off,
+            builder_head: None,
             metering_cache: None,
             price_bumps: None,
             rejected: Cache::builder()
@@ -156,6 +242,13 @@ impl<P, E> BuilderApiImpl<P, E> {
     #[must_use]
     pub const fn with_validity_signature_mode(mut self, mode: ValiditySignatureMode) -> Self {
         self.validity_signature_mode = mode;
+        self
+    }
+
+    /// Sets the builder-local head that revalidates forwarded block-number validity bounds.
+    #[must_use]
+    pub fn with_builder_head(mut self, head: Arc<dyn BuilderHead>) -> Self {
+        self.builder_head = Some(head);
         self
     }
 
@@ -195,6 +288,7 @@ where
         if let Some(result) = self.already_pooled(tx_hash) {
             return self.finish_insert(tx_hash, origin, None, encoded_len, metering, result);
         }
+        self.validate_validity_block_expiry(&pool_tx)?;
         if let Some(error) = self.recently_rejected(&pool_tx, origin) {
             return Err(error);
         }
@@ -214,6 +308,7 @@ where
         let mut results = vec![None; txs.len()];
         let mut admitted = Vec::with_capacity(txs.len());
         let mut batch = Vec::with_capacity(txs.len());
+        let mut build_target: Option<Option<BuilderBuildTarget>> = None;
         for (index, tx) in txs.into_iter().enumerate() {
             match self.prepare_insert(tx) {
                 Ok((origin, pool_tx, metering)) => {
@@ -223,6 +318,20 @@ where
                             .finish_insert(tx_hash, origin, None, encoded_len, metering, result)
                             .err();
                         continue;
+                    }
+                    if !pool_tx.validity_conditions().is_empty() {
+                        let target = match build_target {
+                            Some(target) => target,
+                            None => {
+                                let target = self.resolve_builder_build_target()?;
+                                build_target = Some(target);
+                                target
+                            }
+                        };
+                        if let Err(error) = Self::validate_block_expiry(&pool_tx, target) {
+                            results[index] = Some(error);
+                            continue;
+                        }
                     }
                     if let Some(error) = self.recently_rejected(&pool_tx, origin) {
                         results[index] = Some(error);
@@ -309,6 +418,54 @@ where
     /// sidecar transaction, which replaces within its nonce channel or replay slot instead.
     fn protocol_slot(tx: &BasePooledTransaction) -> Option<(Address, u64)> {
         (!tx.is_base_tx_sidecar_transaction()).then(|| (tx.sender(), tx.nonce()))
+    }
+
+    /// Revalidates a forwarded transaction's validity block bounds against the builder's own
+    /// next block target, so an already-expired bound cannot enter the pool or evict a live
+    /// transaction. A canonical head commit racing between this read and pool admission is
+    /// cleaned up by the pool's block-expiry index on commit.
+    fn validate_validity_block_expiry(&self, pool_tx: &BasePooledTransaction) -> RpcResult<()> {
+        if pool_tx.validity_conditions().is_empty() {
+            return Ok(());
+        }
+        let target = self.resolve_builder_build_target()?;
+        Self::validate_block_expiry(pool_tx, target)
+    }
+
+    /// Returns the builder's next block target from its canonical head.
+    fn resolve_builder_build_target(&self) -> RpcResult<Option<BuilderBuildTarget>> {
+        let Some(head) = &self.builder_head else {
+            return Err(ErrorObjectOwned::owned(
+                ErrorCode::InternalError.code(),
+                "builder head is unavailable to validate validity block expiry",
+                None::<()>,
+            ));
+        };
+        head.build_target().map_err(|error| {
+            ErrorObjectOwned::owned(ErrorCode::InternalError.code(), error.to_string(), None::<()>)
+        })
+    }
+
+    /// Checks a validity-bearing transaction's block bounds against `target`.
+    fn validate_block_expiry(
+        pool_tx: &BasePooledTransaction,
+        target: Option<BuilderBuildTarget>,
+    ) -> RpcResult<()> {
+        let validation = target.map_or_else(
+            || ValidityPredicate::validate_has_block_expiry(pool_tx.validity_predicates()),
+            |target| {
+                ValidityPredicate::validate_block_expiry_bounds(
+                    pool_tx.validity_predicates(),
+                    target.block_number,
+                    DEFAULT_MAX_VALIDITY_EXPIRY_SECS,
+                    target.block_interval_millis,
+                )
+            },
+        );
+        validation.map_err(|error| {
+            debug!(error = ?error, "rejected validity transaction block expiry at builder insert");
+            ErrorObjectOwned::owned(ErrorCode::InvalidParams.code(), error.to_string(), None::<()>)
+        })
     }
 
     /// Rejects a `base_insertValidatedTransactions` call carrying more than
@@ -559,6 +716,19 @@ mod tests {
         ValidityPredicate,
     };
 
+    #[derive(Debug)]
+    struct FixedBuilderHead(Option<BuilderBuildTarget>);
+
+    impl BuilderHead for FixedBuilderHead {
+        fn build_target(&self) -> Result<Option<BuilderBuildTarget>, BuilderHeadError> {
+            Ok(self.0)
+        }
+    }
+
+    fn fixed_head(block_number: u64) -> Arc<dyn BuilderHead> {
+        Arc::new(FixedBuilderHead(Some(BuilderBuildTarget::new(block_number, 2_000))))
+    }
+
     fn signed_validity_transaction() -> ValidatedTransaction<TransactionValidity> {
         let signer = PrivateKeySigner::random();
         let tx = TxEip1559 { chain_id: 8453, gas_limit: 21_000, ..Default::default() };
@@ -602,13 +772,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn signed_validity_builder_enforces_flag_and_preserves_ordinary_transactions() {
+    async fn validity_insert_fails_closed_without_builder_head() {
         let handler = BuilderApiImpl::<_, TransactionValidity>::with_extensions(
             NoopTransactionPool::<BasePooledTransaction>::new(),
             true,
             DEFAULT_MAX_VALIDITY_PREDICATES,
         )
         .with_validity_signature_mode(ValiditySignatureMode::Required);
+        let tx = signed_validity_transaction();
+
+        let error = handler.insert_validated_transaction(tx.clone()).await.unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InternalError.code());
+        assert!(error.message().contains("builder head is unavailable"));
+
+        let error = handler.insert_validated_transactions(vec![tx]).await.unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InternalError.code());
+        assert!(error.message().contains("builder head is unavailable"));
+    }
+
+    #[tokio::test]
+    async fn signed_validity_builder_enforces_flag_and_preserves_ordinary_transactions() {
+        let handler = BuilderApiImpl::<_, TransactionValidity>::with_extensions(
+            NoopTransactionPool::<BasePooledTransaction>::new(),
+            true,
+            DEFAULT_MAX_VALIDITY_PREDICATES,
+        )
+        .with_validity_signature_mode(ValiditySignatureMode::Required)
+        .with_builder_head(fixed_head(1));
         let tx = signed_validity_transaction();
         let error = handler.insert_validated_transaction(tx.clone()).await.unwrap_err();
         assert!(
@@ -640,7 +830,8 @@ mod tests {
             true,
             DEFAULT_MAX_VALIDITY_PREDICATES,
         )
-        .with_validity_signature_mode(mode);
+        .with_validity_signature_mode(mode)
+        .with_builder_head(fixed_head(1));
         let mut tx = signed_validity_transaction();
         match altered_field {
             "predicates" => tx.extensions.validity.push(ValidityPredicate::Balance {
@@ -680,7 +871,8 @@ mod tests {
             true,
             DEFAULT_MAX_VALIDITY_PREDICATES,
         )
-        .with_validity_signature_mode(mode);
+        .with_validity_signature_mode(mode)
+        .with_builder_head(fixed_head(1));
         let mut tx = signed_validity_transaction();
         match reason {
             "missing" => tx.extensions.validity_signature = None,
