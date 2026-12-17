@@ -627,77 +627,111 @@ fn check_order(h: &Harness) -> Result<(), TestCaseError> {
     Ok(())
 }
 
-/// Why a pooled transaction that charges an account cannot run in the next block.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Blocker {
-    BelowBaseFee,
-    Predecessor,
-    Condition,
-    Funds,
-}
-
 /// A Parked transaction that could run next is Ready: its lane predecessors are Ready, its max
 /// fee covers the base fee, its conditions hold, and every account it charges covers it on top of
 /// every Ready transaction charging that account.
 ///
-/// Excluded: a stranding explained by a below-base-fee, predecessor-blocked or condition-waiting
-/// charge on the same account (a known finding: funding counts every charge without a nonce gap,
-/// whether or not it can run), or by a charge that itself waits on funds (a found bug,
-/// `unaffordable_parked_charge_does_not_freeze_payer`).
+/// Excluded: a stranding explained by a charge on the same account from a transaction that cannot
+/// run, which funding still counts (known findings, and the found bugs
+/// `unaffordable_parked_charge_does_not_freeze_payer` and
+/// `sponsee_short_on_its_own_balance_does_not_freeze_payer`). A transaction cannot run when it is
+/// below the base fee, a lane predecessor is not Ready, a condition fails, or it waits on funds
+/// that some account it charges cannot cover on top of that account's Ready charges and the
+/// charges of transactions that cannot run, to a fixed point. Two transactions that could each run
+/// never excuse each other.
 fn check_no_stranding(h: &Harness) -> Result<(), TestCaseError> {
     let world = &h.world;
     let env = &world.env;
     let pooled = h.pooled();
     let status = |tx: &TestTx| h.pool.get(&tx.hash()).unwrap().status;
-    for tx in &pooled {
-        if status(tx) == Status::Ready
-            || !contiguous(tx, &pooled, world)
-            || predecessors(tx, &pooled).iter().any(|p| status(p) != Status::Ready)
+    let ready_cost = |account: Address| -> U256 {
+        pooled
+            .iter()
+            .filter(|other| status(other) == Status::Ready && charged(other).contains(&account))
+            .map(|other| cost(other, account, &env.prices))
+            .sum()
+    };
+    let parked: Vec<&TestTx> = pooled
+        .iter()
+        .filter(|tx| status(tx) == Status::Parked && contiguous(tx, &pooled, world))
+        .collect();
+    let statically_blocked = |tx: &TestTx| {
+        predecessors(tx, &pooled).iter().any(|p| status(p) != Status::Ready)
             || tx.max_fee_per_gas < u128::from(env.base_fee_per_gas)
             || !conditions_hold(tx, world)
-        {
-            continue;
-        }
-        let mut blockers = BTreeSet::new();
-        let mut fits = true;
-        for account in charged(tx) {
-            let charging = pooled.iter().filter(|other| charged(other).contains(&account));
-            let ready: U256 = charging
-                .clone()
-                .filter(|other| status(other) == Status::Ready)
-                .map(|other| cost(other, account, &env.prices))
-                .sum();
-            fits &= ready + cost(tx, account, &env.prices) <= world.account(account).balance;
-            for other in charging.filter(|other| {
-                status(other) == Status::Parked
-                    && other.id != tx.id
-                    && contiguous(other, &pooled, world)
-            }) {
-                blockers.insert(if other.max_fee_per_gas < u128::from(env.base_fee_per_gas) {
-                    Blocker::BelowBaseFee
-                } else if predecessors(other, &pooled).iter().any(|p| status(p) != Status::Ready) {
-                    Blocker::Predecessor
-                } else if !conditions_hold(other, world) {
-                    Blocker::Condition
-                } else {
-                    Blocker::Funds
-                });
+    };
+    // Transactions that cannot run, to a fixed point.
+    let mut blocked: BTreeSet<u64> =
+        parked.iter().filter(|tx| statically_blocked(tx)).map(|tx| tx.id).collect();
+    loop {
+        let before = blocked.len();
+        for tx in &parked {
+            if blocked.contains(&tx.id)
+                || !h.pool.get(&tx.hash()).unwrap().waits.contains(base_mempool::Wait::Funds)
+            {
+                continue;
+            }
+            let short = charged(tx).into_iter().any(|account| {
+                let held: U256 = parked
+                    .iter()
+                    .filter(|other| {
+                        blocked.contains(&other.id) && charged(other).contains(&account)
+                    })
+                    .map(|other| cost(other, account, &env.prices))
+                    .sum();
+                ready_cost(account) + held + cost(tx, account, &env.prices)
+                    > world.account(account).balance
+            });
+            if short {
+                blocked.insert(tx.id);
             }
         }
-        if !fits
-            || blockers.contains(&Blocker::BelowBaseFee)
-            || blockers.contains(&Blocker::Predecessor)
-            || blockers.contains(&Blocker::Condition)
-            || blockers.contains(&Blocker::Funds)
-        {
+        if blocked.len() == before {
+            break;
+        }
+    }
+    for tx in &parked {
+        if statically_blocked(tx) {
             continue;
         }
+        let excused = charged(tx).into_iter().any(|account| {
+            ready_cost(account) + cost(tx, account, &env.prices) > world.account(account).balance
+                || parked.iter().any(|other| {
+                    other.id != tx.id
+                        && blocked.contains(&other.id)
+                        && charged(other).contains(&account)
+                })
+        });
+        if excused {
+            continue;
+        }
+        // Every pooled transaction charging one of `tx`'s accounts, with every account it charges:
+        // (account, balance, Ready cost, its cost).
+        let charges: Vec<_> = pooled
+            .iter()
+            .map(|other| {
+                let info = h.pool.get(&other.hash()).unwrap();
+                let accounts: Vec<_> = charged(other)
+                    .into_iter()
+                    .map(|account| {
+                        (
+                            account,
+                            world.account(account).balance,
+                            ready_cost(account),
+                            cost(other, account, &env.prices),
+                        )
+                    })
+                    .collect();
+                (other.id, other.sender, other.nonce, info.status, info.waits, accounts)
+            })
+            .collect();
         prop_assert!(
             false,
-            "tx {} could run next but is Parked ({:?}); Parked charges on its accounts: {:?}",
+            "tx {} could run next but is Parked ({:?}); charges (id, sender, nonce, status, waits, \
+             [(account, balance, Ready cost, cost)]) {:?}",
             tx.id,
             h.pool.get(&tx.hash()).unwrap().waits,
-            blockers
+            charges
         );
     }
     Ok(())
@@ -1229,5 +1263,36 @@ fn gap_filler_is_not_refused_while_its_parked_successor_makes_room_for_others() 
         Admission::Held,
         "Alice's nonce 0 paying 2 per gas is refused room that Dave's transfer paying 1 per gas \
          gets in the same state"
+    );
+}
+
+/// Alice sends a transfer the sponsor pays (420k wei of fees), with a coinbase tip Alice pays
+/// herself. A block then drains Alice's balance, so her transfer waits on funds: Alice cannot pay
+/// her own tip. Bob then sends a transfer the sponsor pays, costing 630k wei, which the sponsor's
+/// 1M covers alone. Today Bob's transfer waits on funds too: Alice's transfer cannot run, yet its
+/// 420k charge still counts against the sponsor ahead of Bob's. Bob's transfer should be Ready.
+#[test]
+fn sponsee_short_on_its_own_balance_does_not_freeze_payer() {
+    let (mut world, mut pool) = funded(Config::default(), &[SPONSOR, ALICE], 1_000_000);
+    let mut alice = TestTx::new(0, ALICE, 0);
+    alice.max_fee_per_gas = 20;
+    alice.payer = Some(SPONSOR);
+    alice.coinbase_tip = U256::from(1_000u64);
+    assert_eq!(pool.admit(world.check(&alice)).0, Admission::Held, "setup: Alice's tx held");
+    let drained = AccountState { balance: U256::ZERO, ..world.account(ALICE) };
+    let block = world.extend(Edits { accounts: vec![(ALICE, drained)], ..Default::default() });
+    pool.extend(&block, world.env);
+    let info = pool.get(&alice.hash()).expect("setup: Alice's tx still pooled");
+    assert!(info.waits.contains(base_mempool::Wait::Funds), "setup: Alice's tx waits on funds");
+
+    let mut bob = TestTx::new(1, BOB, 0);
+    bob.max_fee_per_gas = 30;
+    bob.payer = Some(SPONSOR);
+    assert_eq!(pool.admit(world.check(&bob)).0, Admission::Held, "setup: Bob's tx held");
+    assert_eq!(
+        pool.get(&bob.hash()).unwrap().status,
+        Status::Ready,
+        "Bob's 630k sponsored transfer waits on the sponsor's 1M balance, held by Alice's 420k \
+         sponsored transfer that cannot run because Alice cannot pay her own tip"
     );
 }
