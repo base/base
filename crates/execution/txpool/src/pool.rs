@@ -424,7 +424,7 @@ where
         // epoch rejects a validity admission validated before the change landed.
         let delegated = if diffs.iter().any(|diff| diff.code_changed) {
             let mut validity = self.validity.pool.write();
-            validity.apply_code_changes(
+            validity.usage.apply_code_changes(
                 diffs.iter().filter(|diff| diff.code_changed).map(|diff| diff.address),
             );
             diffs
@@ -455,8 +455,13 @@ where
         removed
     }
 
-    /// Clears every guarded transaction, attributing the flush to `cause` for
-    /// metrics. Used for the two fail-safe bulk paths (reorg and feed gap).
+    /// Clears every guarded transaction and flushes the entire validity pool,
+    /// attributing the flush to `cause` for metrics. Used for the two fail-safe
+    /// bulk paths (reorg and feed gap).
+    ///
+    /// Ordinary EIP-1559 validity transactions have no Base transaction
+    /// admission record and so are not guard-tracked; they still depend on the
+    /// sender's canonical code and must not survive a bulk state-feed gap.
     pub fn invalidate_all_tracked_transactions(
         &self,
         cause: InvalidationCause,
@@ -466,8 +471,13 @@ where
         self.validator().validator().clear_limit_classes();
         // A code change may have gone unrecorded with the skipped updates, so
         // in-flight validity admissions must not trust their validation snapshot.
-        self.validity.pool.write().forget_code_changes();
-        let dropped = self.guard.write().invalidate_all();
+        let mut validity = self.validity.pool.write();
+        validity.usage.forget_code_changes();
+        let mut dropped = self.guard.write().invalidate_all();
+        // Ordinary validity transactions are not guard-tracked; take the whole
+        // validity pool so a lost code change cannot leave them delegated.
+        dropped.extend(validity.all_hashes());
+        drop(validity);
         let removed = self.remove_from_stores(dropped, RemoveMode::Exact);
         GuardMetrics::record_bulk_invalidations(removed.len(), cause);
         removed
@@ -1233,7 +1243,7 @@ where
         let (balance_epoch, code_epoch) = match self.lane_store(store) {
             Some(lane_store) => {
                 let pool = lane_store.pool.read();
-                (pool.balance_epoch(), pool.code_epoch())
+                (pool.balance_epoch(), pool.usage.code_epoch)
             }
             None => {
                 return Err(PoolError::other(
@@ -1371,6 +1381,7 @@ where
                     && lane_store
                         .pool
                         .read()
+                        .usage
                         .sender_code_changed_since(validated.sender(), code_epoch)
                 {
                     return Err(PoolError::other(
@@ -2543,7 +2554,7 @@ where
             if reorg {
                 // A reorg can replace the code a validity admission validated
                 // against, so in-flight admissions must reject their snapshot.
-                self.validity.pool.write().forget_code_changes();
+                self.validity.pool.write().usage.forget_code_changes();
             }
             let account_lanes = changed_nonces
                 .into_iter()
@@ -4474,7 +4485,7 @@ mod tests {
         let mut replacement_events =
             pool.sidecar.listeners.write().subscribe_hash(replacement_hash).0;
         let balance_epoch = pool.sidecar.pool.read().balance_epoch();
-        let code_epoch = pool.sidecar.pool.read().code_epoch();
+        let code_epoch = pool.sidecar.pool.read().usage.code_epoch;
         let validated =
             pool.validator().validate_transaction(TransactionOrigin::Local, replacement).await;
         pool.validator().validator().clear_limit_classes();
@@ -4509,7 +4520,7 @@ mod tests {
 
         let successor = self_paid_eoa_base_tx(&signer, U256::from(1), 2, 0, 1_000);
         let balance_epoch = pool.sidecar.pool.read().balance_epoch();
-        let code_epoch = pool.sidecar.pool.read().code_epoch();
+        let code_epoch = pool.sidecar.pool.read().usage.code_epoch;
         let validated = match pool
             .validator()
             .validate_transaction(TransactionOrigin::Local, successor)
@@ -4570,7 +4581,7 @@ mod tests {
 
         let successor = self_paid_eoa_base_tx(&lane_signer, U256::from(1), 2, 0, 1_000);
         let balance_epoch = pool.sidecar.pool.read().balance_epoch();
-        let code_epoch = pool.sidecar.pool.read().code_epoch();
+        let code_epoch = pool.sidecar.pool.read().usage.code_epoch;
         let validated = match pool
             .validator()
             .validate_transaction(TransactionOrigin::External, successor)
@@ -5379,7 +5390,7 @@ mod tests {
     ) {
         let sender = transaction.sender();
         let balance_epoch = pool.sidecar.pool.read().balance_epoch();
-        let code_epoch = pool.sidecar.pool.read().code_epoch();
+        let code_epoch = pool.sidecar.pool.read().usage.code_epoch;
         let validated =
             pool.validator().validate_transaction(TransactionOrigin::External, transaction).await;
         set_balance(pool, sender, balance);
@@ -7241,7 +7252,7 @@ mod tests {
         let transaction = validity_1559(&signer, 0, 1_000);
         let hash = *transaction.hash();
         let balance_epoch = pool.validity.pool.read().balance_epoch();
-        let code_epoch = pool.validity.pool.read().code_epoch();
+        let code_epoch = pool.validity.pool.read().usage.code_epoch;
         let validated =
             pool.validator().validate_transaction(TransactionOrigin::External, transaction).await;
 
@@ -7275,7 +7286,7 @@ mod tests {
         let transaction = validity_1559(&sender, 0, 1_000);
         let hash = *transaction.hash();
         let balance_epoch = pool.validity.pool.read().balance_epoch();
-        let code_epoch = pool.validity.pool.read().code_epoch();
+        let code_epoch = pool.validity.pool.read().usage.code_epoch;
         let validated =
             pool.validator().validate_transaction(TransactionOrigin::External, transaction).await;
 
@@ -7303,7 +7314,7 @@ mod tests {
         let transaction = validity_1559(&sender, 0, 1_000);
         let hash = *transaction.hash();
         let balance_epoch = pool.validity.pool.read().balance_epoch();
-        let code_epoch = pool.validity.pool.read().code_epoch();
+        let code_epoch = pool.validity.pool.read().usage.code_epoch;
         let validated =
             pool.validator().validate_transaction(TransactionOrigin::External, transaction).await;
 
@@ -7336,7 +7347,7 @@ mod tests {
         let transaction = validity_1559(&sender, 0, 1_000);
         let hash = *transaction.hash();
         let balance_epoch = pool.validity.pool.read().balance_epoch();
-        let code_epoch = pool.validity.pool.read().code_epoch();
+        let code_epoch = pool.validity.pool.read().usage.code_epoch;
         let validated =
             pool.validator().validate_transaction(TransactionOrigin::External, transaction).await;
 
@@ -7354,5 +7365,31 @@ mod tests {
         assert!(error.to_string().contains("sender code may have changed during validation"));
         assert_gone(&pool, hash);
         assert_eq!(pool.validity_pool_occupancy().0, 0);
+    }
+
+    async fn assert_exceptional_invalidation_flushes_validity_tx(cause: InvalidationCause) {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let validity = add(&pool, validity_1559(&signer, 0, 1_000)).await;
+        assert_store(&pool, validity, PoolStore::Validity);
+        assert!(
+            !pool.guard.read().contains(&validity),
+            "ordinary validity transactions are untracked"
+        );
+        delegate(&client, &signer);
+        let removed = pool.invalidate_all_tracked_transactions(cause);
+        assert_eq!(removed.iter().map(|tx| *tx.hash()).collect::<Vec<_>>(), vec![validity]);
+        assert_gone(&pool, validity);
+        assert_eq!(pool.validity_pool_occupancy().0, 0);
+    }
+
+    #[tokio::test]
+    async fn a_feed_gap_flushes_ordinary_validity_transactions() {
+        assert_exceptional_invalidation_flushes_validity_tx(InvalidationCause::FeedGap).await;
+    }
+
+    #[tokio::test]
+    async fn a_reorg_flushes_ordinary_validity_transactions() {
+        assert_exceptional_invalidation_flushes_validity_tx(InvalidationCause::Reorg).await;
     }
 }
