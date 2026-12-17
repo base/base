@@ -270,7 +270,6 @@ mod tests {
     use reth_rpc_layer::DecompressionLayer;
     use reth_tasks::{RuntimeBuilder, RuntimeConfig, TokioConfig};
     use reth_transaction_pool::noop::NoopTransactionPool;
-    use rstest::rstest;
     use serde_json::Value;
     use tokio::sync::oneshot;
 
@@ -318,21 +317,10 @@ mod tests {
     }
 
     /// Requests a caller pushes onto its own queue reach the destination, and shutdown drains what
-    /// is still queued rather than dropping it.
-    ///
-    /// Requests go out zstd-compressed to a destination that runs reth's request decompression
-    /// with zstd (`--http.decompression zstd`). One without decompression rejects the first
-    /// compressed request with 400, and one decoding only other encodings with 415; either way that
-    /// request is resent uncompressed and later ones go out uncompressed.
-    #[rstest]
-    #[case::decodes_zstd(&["zstd"], None)]
-    #[case::no_decompression(&[], Some(None))]
-    #[case::decodes_gzip_only(&["gzip"], Some(None))]
+    /// is still queued rather than dropping it. Requests arrive zstd-compressed, and reth's request
+    /// decompression (`--http.decompression zstd`, on by default in Base nodes) reads them.
     #[tokio::test]
-    async fn spawn_requests_delivers_from_a_caller_owned_queue(
-        #[case] decompression: &'static [&'static str],
-        #[case] falls_back_to: Option<Option<String>>,
-    ) {
+    async fn spawn_requests_delivers_from_a_caller_owned_queue() {
         let received = Arc::new(Mutex::new(Vec::new()));
         let mut module = RpcModule::new(Arc::clone(&received));
         module
@@ -358,10 +346,7 @@ mod tests {
                 recorded.lock().unwrap().push(encoding.map(|value| value.to_str().unwrap().into()));
                 request
             })
-            .option_layer(
-                (!decompression.is_empty())
-                    .then(|| DecompressionLayer::new(decompression, TEN_MB_SIZE_BYTES as usize)),
-            );
+            .layer(DecompressionLayer::new(&["zstd"], TEN_MB_SIZE_BYTES as usize));
         let server = Server::builder()
             .set_http_middleware(middleware)
             .build(SocketAddr::from(([127, 0, 0, 1], 0)))
@@ -389,10 +374,8 @@ mod tests {
         assert!(!report.timed_out);
         assert_eq!(received.lock().unwrap().len(), 2, "both queued requests must be delivered");
         let encodings = encodings.lock().unwrap();
-        let zstd = Some("zstd".to_owned());
-        assert_eq!(encodings.first(), Some(&zstd), "the first request is compressed");
-        let last = falls_back_to.unwrap_or(zstd);
-        assert_eq!(encodings.last(), Some(&last), "{encodings:?}");
+        assert!(!encodings.is_empty());
+        assert!(encodings.iter().all(|seen| seen.as_deref() == Some("zstd")), "{encodings:?}");
     }
 
     /// An idle reader (empty pool, free queue) must still notice cancellation, so shutdown is not

@@ -55,10 +55,7 @@ impl ForwarderConfig {
         HttpClientBuilder::default()
             .request_timeout(self.request_timeout)
             .max_request_size(self.max_request_size)
-            .set_http_middleware(
-                tower::ServiceBuilder::new()
-                    .layer(ZstdRequestLayer::new(url.as_str(), self.request_timeout / 2)),
-            )
+            .set_http_middleware(tower::ServiceBuilder::new().layer(ZstdRequestLayer))
             .build(url.as_str())
     }
 }

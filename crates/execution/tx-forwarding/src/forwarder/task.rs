@@ -529,8 +529,13 @@ mod tests {
     use alloy_primitives::{Address, B256, Bytes};
     use base_execution_txpool::{NoExtensions, ValidatedTransaction};
     use jsonrpsee::{RpcModule, core::TEN_MB_SIZE_BYTES, server::Server};
+    use reth_rpc_layer::DecompressionLayer;
     use serde::{Deserialize, Serialize};
     use serde_json::Value;
+    use tower::{
+        ServiceBuilder,
+        layer::util::{Identity, Stack},
+    };
 
     use super::{
         super::{config::UNLIMITED_BATCH_BUFFER_LIMIT, request::InsertValidatedTransaction},
@@ -619,6 +624,11 @@ mod tests {
     /// Records `(method, params)` for every call, in arrival order.
     type Calls = Arc<Mutex<Vec<(String, Value)>>>;
 
+    /// Request decompression as a Base node serves it, so forwarded zstd bodies decode.
+    fn decompression() -> ServiceBuilder<Stack<DecompressionLayer, Identity>> {
+        ServiceBuilder::new().layer(DecompressionLayer::new(&["zstd"], TEN_MB_SIZE_BYTES as usize))
+    }
+
     async fn rpc_server() -> (url::Url, Calls, jsonrpsee::server::ServerHandle) {
         let received: Calls = Arc::new(Mutex::new(Vec::new()));
         let mut module = RpcModule::new(Arc::clone(&received));
@@ -631,7 +641,11 @@ mod tests {
                 })
                 .unwrap();
         }
-        let server = Server::builder().build(SocketAddr::from(([127, 0, 0, 1], 0))).await.unwrap();
+        let server = Server::builder()
+            .set_http_middleware(decompression())
+            .build(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
         let address = server.local_addr().unwrap();
         let handle = server.start(module);
         (url::Url::parse(&format!("http://{address}")).unwrap(), received, handle)
@@ -666,7 +680,11 @@ mod tests {
                 )
             })
             .unwrap();
-        let server = Server::builder().build(SocketAddr::from(([127, 0, 0, 1], 0))).await.unwrap();
+        let server = Server::builder()
+            .set_http_middleware(decompression())
+            .build(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
         let address = server.local_addr().unwrap();
         let handle = server.start(module);
         (url::Url::parse(&format!("http://{address}")).unwrap(), received, handle)
@@ -1058,7 +1076,11 @@ mod tests {
                 Err(ErrorObjectOwned::owned(-32603, message, None::<()>))
             })
             .unwrap();
-        let server = Server::builder().build(SocketAddr::from(([127, 0, 0, 1], 0))).await.unwrap();
+        let server = Server::builder()
+            .set_http_middleware(decompression())
+            .build(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
         let address = server.local_addr().unwrap();
         (url::Url::parse(&format!("http://{address}")).unwrap(), server.start(module))
     }

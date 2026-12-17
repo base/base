@@ -52,22 +52,11 @@ JSON-RPC batch of single calls. `--tx-forwarding-batched-insert` is deprecated a
 
 ## Request compression
 
-Forwarders compress request bodies with zstd whenever the builder accepts them. A builder
-accepts them when started with `--http.decompression zstd`, reth's request decompression.
-
-HTTP cannot tell a client in advance whether a server decodes compressed requests, so each
-forwarder sends `Content-Encoding: zstd` until its builder rejects a request. A builder without
-decompression answers 400, because the compressed bytes are not JSON, and one that decodes only
-other encodings answers 415. The forwarder then resends that request uncompressed and sends that
-builder plain requests for a minute before trying zstd again, so enabling decompression on a
-builder takes effect without restarting the mempool node. Against a builder that never decodes
-zstd, this costs one extra round trip a minute.
-
-A compressed request with no answer within half the request timeout falls back the same way.
-Reth decompresses only a few request bodies at a time across the whole node, and compressed
-requests queue for a turn with no deadline, while plain requests skip that queue. So a builder
-with saturated or stalled decompression gets the batch plain within the remaining timeout,
-rather than every retry timing out compressed in the same queue.
+Forwarders always compress request bodies with zstd and send them with `Content-Encoding: zstd`.
+Base nodes decode them by default: the Base binaries default reth's `--http.decompression` to
+`zstd`. A builder must run a release with that default, or set the flag itself, before the
+mempool nodes forwarding to it are upgraded; an older builder rejects every compressed request
+with 400.
 
 The level (1) and context reuse come from the `zstd_latency` bench on Base mainnet transactions:
 

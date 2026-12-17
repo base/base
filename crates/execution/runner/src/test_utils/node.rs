@@ -82,6 +82,9 @@ impl LocalNode {
         // `debug_executePayload` extension.
         rpc_args.http_api = Some("eth,net,web3,debug".parse()?);
         rpc_args.ws_api = rpc_args.http_api.clone();
+        // Base binaries decode zstd request bodies by default (`base_reth_cli::init_rpc!`), and
+        // transaction forwarders always send them.
+        rpc_args.http_decompression_algorithms = Some(vec!["zstd".to_owned()]);
         if let Some(rpc_gas_cap) = rpc_gas_cap {
             rpc_args.rpc_gas_cap = rpc_gas_cap;
         }

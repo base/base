@@ -15,7 +15,7 @@ pub use extension::TxForwardingExtension;
 mod forwarder;
 pub use forwarder::{
     FORWARDING_ZSTD_LEVEL, ForwardRequest, ForwardingClient, InsertValidatedTransaction,
-    ZSTD_RETRY_INTERVAL, ZstdRequest, ZstdRequestLayer,
+    ZstdRequest, ZstdRequestLayer,
 };
 
 mod reader;

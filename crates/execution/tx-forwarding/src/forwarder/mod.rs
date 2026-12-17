@@ -1,7 +1,7 @@
 //! Transaction forwarder for a remote RPC destination.
 
 mod compression;
-pub use compression::{FORWARDING_ZSTD_LEVEL, ZSTD_RETRY_INTERVAL, ZstdRequest, ZstdRequestLayer};
+pub use compression::{FORWARDING_ZSTD_LEVEL, ZstdRequest, ZstdRequestLayer};
 
 mod config;
 pub(super) use config::ForwarderConfig;
