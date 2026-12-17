@@ -438,12 +438,8 @@ async fn reorg_flip_flop_empty_middle_fork() {
     // --- Fork C: reorg to genesis; resubmit both batches; re-derive both blocks. ---
     env.harness.l1.reorg_to(0).expect("reorg to fork C");
     env.chain.truncate_to(0);
-    let batcher_c =
-        Batcher::new(ActionL2Source::new(), &env.harness.rollup_config, env.batcher_cfg.clone());
     for block in [block1, block2] {
-        batcher_c.push_block(block);
-        batcher_c.advance(&mut env.harness.l1).await;
-        env.chain.push(env.harness.l1.tip().clone());
+        env.submit_l2_blocks([block]).await;
     }
 
     env.verifier.act_reset(l2_genesis).await;
@@ -960,12 +956,8 @@ async fn deep_reorg_multi_block() {
     assert_eq!(env.verifier.l2_safe_number(), 0, "safe head reverted to genesis");
 
     // Re-submit all 5 batches on the new fork.
-    let resubmit_batcher =
-        Batcher::new(ActionL2Source::new(), &env.harness.rollup_config, env.batcher_cfg.clone());
     for block in &blocks {
-        resubmit_batcher.push_block(block.clone());
-        resubmit_batcher.advance(&mut env.harness.l1).await;
-        env.chain.push(env.harness.l1.tip().clone());
+        env.submit_l2_blocks([block.clone()]).await;
     }
 
     // Drive derivation on the new fork.
@@ -1629,12 +1621,8 @@ async fn batcher_config_update_rolled_back_on_reorg() {
     //     also with batcher A (no config update log). ---
     // Re-submit the same L2 blocks that were derived pre-reorg, plus block 3.
     let resubmit_blocks = [block1_clone, block2_clone, block3];
-    let resubmit_batcher =
-        Batcher::new(ActionL2Source::new(), &env.harness.rollup_config, env.batcher_cfg.clone());
     for block in resubmit_blocks {
-        resubmit_batcher.push_block(block);
-        resubmit_batcher.advance(&mut env.harness.l1).await;
-        env.chain.push(env.harness.l1.tip().clone());
+        env.submit_l2_blocks([block]).await;
     }
 
     // Drive derivation through L1 blocks 1', 2', 3' on the new fork.
