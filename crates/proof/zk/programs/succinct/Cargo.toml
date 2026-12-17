@@ -17,7 +17,6 @@ version = "0.0.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
-homepage = "https://github.com/base/base"
 repository = "https://github.com/base/base"
 
 [workspace.lints.rust]

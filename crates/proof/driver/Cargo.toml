@@ -6,7 +6,6 @@ edition.workspace = true
 rust-version = "1.96"
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 version.workspace = true
 
 [lints]

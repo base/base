@@ -5,7 +5,6 @@ description = "Discovery service for Base"
 
 edition.workspace = true
 license.workspace = true
-homepage.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
