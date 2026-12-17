@@ -263,6 +263,29 @@ mod tests {
     }
 
     #[test]
+    fn jovian_da_footprint_from_fastlz_size_zero_without_scalar() {
+        assert_eq!(params().jovian_da_footprint_from_fastlz_size(1_000), 0);
+    }
+
+    #[test]
+    fn jovian_da_footprint_from_fastlz_size_above_min_size() {
+        // Fjord estimate: 836_500 * size - 42_585_600, scaled by 1e6. Size 172 is the first above
+        // the 100-byte floor (101.2924 bytes); size 1_000 estimates 793.9144 bytes.
+        let p = L1FeeParams { da_footprint_gas_scalar: Some(U256::from(7)), ..Default::default() };
+        assert_eq!(p.jovian_da_footprint_from_fastlz_size(172), 101 * 7);
+        assert_eq!(p.jovian_da_footprint_from_fastlz_size(1_000), 793 * 7);
+
+        // 256 distinct bytes do not compress, so the known-size path must match the input path.
+        let input: Vec<u8> = (0..=u8::MAX).collect();
+        let fastlz_size = flz_compress_len(&input);
+        assert!(fastlz_size >= 172);
+        assert_eq!(
+            p.jovian_da_footprint_from_fastlz_size(fastlz_size),
+            p.jovian_da_footprint(&input)
+        );
+    }
+
+    #[test]
     fn deposit_and_empty_are_fee_exempt() {
         let p = params();
         assert_eq!(p.calculate_tx_l1_cost(&[], BaseUpgrade::Ecotone), U256::ZERO);
