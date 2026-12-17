@@ -16,7 +16,8 @@ use base_common_evm2::{BaseEvmTypes, BaseSpecId, BaseTxEnvelope};
 use base_common_genesis::BaseUpgrade;
 use base_common_l1_fees::L1FeeParams;
 use evm2::{
-    Evm, Precompiles, env::BlockEnv, ethereum::TxEnvelope, evm::InMemoryDB, registry::HandlerError,
+    Evm, EvmFeatures, ExecutionConfig, Precompiles, Version, env::BlockEnv, ethereum::TxEnvelope,
+    evm::InMemoryDB, registry::HandlerError,
 };
 
 const SENDER: Address = Address::repeat_byte(0x11);
@@ -216,4 +217,41 @@ fn underfunded_caller_is_rejected_not_wrapped() {
         balance_before,
         "a rejected tx must leave the caller balance untouched",
     );
+}
+
+#[test]
+fn balance_top_up_without_balance_check_is_fatal() {
+    // The hooks apply revm's simulation rule themselves, so a version that turns off the balance
+    // check but leaves the top-up on would charge fees the caller never had: it fails instead.
+    let balance_before = U256::from(10u128.pow(18));
+    let mut db = InMemoryDB::default();
+    db.insert_account_info(
+        &SENDER,
+        evm2::AccountInfo { balance: balance_before, ..Default::default() },
+    );
+    let spec = BaseSpecId::new(BaseUpgrade::Isthmus);
+    let mut version = Version::new(spec.into());
+    version.features.remove(EvmFeatures::BALANCE_CHECK);
+    assert!(version.features.contains(EvmFeatures::BALANCE_TOP_UP));
+    let block = BlockEnv::<BaseEvmTypes> {
+        beneficiary: COINBASE,
+        basefee: U256::from(BASEFEE),
+        ext: l1_fee_params(),
+        ..Default::default()
+    };
+    let mut evm = Evm::new_with_execution_config(
+        ExecutionConfig::for_spec_and_version(spec, version),
+        spec,
+        block,
+        BaseEvmTypes::tx_registry(spec),
+        db,
+        Precompiles::base(spec.into()),
+    );
+
+    let error = evm
+        .transact(&Recovered::new_unchecked(eip1559_envelope(), SENDER))
+        .map(|_| ())
+        .expect_err("BALANCE_TOP_UP without BALANCE_CHECK must be rejected");
+    assert!(matches!(error, HandlerError::Fatal(_)), "got {error:?}");
+    assert_eq!(balance(&mut evm, SENDER), balance_before, "the caller must not be charged");
 }

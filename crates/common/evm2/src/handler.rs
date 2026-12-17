@@ -5,7 +5,7 @@ use alloy_primitives::{Address, U256};
 use base_common_consensus::Predeploys;
 use base_common_genesis::BaseFeature;
 use evm2::{
-    AnyError, Evm, EvmFeatures, TxResult,
+    AnyError, Evm, EvmFeatures, TxResult, Version,
     ethereum::{charge_upfront, default_settle_gas},
     handler::{GasSettlement, TxHandlerHooks},
     interpreter::Host,
@@ -26,11 +26,17 @@ use crate::{BaseEvmTypes, transaction::BaseTxEnvelope};
 /// With [`EvmFeatures::BALANCE_CHECK`] off (simulation), [`EvmFeatures::BALANCE_TOP_UP`] must be
 /// off too, or the transaction fails: revm never tops the caller up, and these hooks apply its
 /// rule themselves, charging the fees from the caller's own balance and lifting it to at least
-/// `value` only when fees are charged.
+/// `value` only when fees are charged. [`BaseTxHandlerHooks::disable_balance_check`] clears both.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BaseTxHandlerHooks;
 
 impl BaseTxHandlerHooks {
+    /// Turns off balance checks for simulation, clearing [`EvmFeatures::BALANCE_CHECK`] and
+    /// [`EvmFeatures::BALANCE_TOP_UP`] together as these hooks require.
+    pub fn disable_balance_check(version: &mut Version) {
+        version.features.remove(EvmFeatures::BALANCE_CHECK | EvmFeatures::BALANCE_TOP_UP);
+    }
+
     /// Returns the L1 data fee for `envelope` at the active Base upgrade, priced over the full
     /// EIP-2718 transaction. Deposits are funded on L1 and exempt (zero).
     fn l1_fee(host: &mut Evm<'_, BaseEvmTypes>, envelope: &BaseTxEnvelope) -> U256 {
