@@ -18,10 +18,13 @@ use base_common_consensus::Predeploys;
 use base_common_evm::{
     BaseSpecId as RevmBaseSpecId, BaseTransaction, Builder, DefaultBase, L1BlockInfo,
 };
-use base_common_evm2::{BaseEvmTypes, BaseSpecId, BaseTxEnvelope};
+use base_common_evm2::{BaseEvmTypes, BaseSpecId, BaseTxEnvelope, BaseTxHandlerHooks};
 use base_common_genesis::BaseUpgrade;
 use base_common_l1_fees::L1FeeParams;
-use evm2::{Evm, Precompiles, env::BlockEnv, ethereum::TxEnvelope, evm::InMemoryDB};
+use evm2::{
+    Evm, ExecutionConfig, Precompiles, Version, env::BlockEnv, ethereum::TxEnvelope,
+    evm::InMemoryDB, registry::HandlerError,
+};
 use revm::{
     ExecuteEvm,
     context::{BlockEnv as RevmBlockEnv, CfgEnv, Context, TxEnv},
@@ -203,8 +206,19 @@ fn underfunded_caller_is_rejected_not_wrapped() {
     let balance = U256::from(GAS_LIMIT) * U256::from(MAX_FEE);
     let mut evm = build_evm2(BaseUpgrade::Isthmus, balance);
 
-    let rejected = evm.transact(&Recovered::new_unchecked(eip1559_envelope(), SENDER)).is_err();
-    assert!(rejected, "underfunded caller must be rejected, not charged");
+    let error = evm
+        .transact(&Recovered::new_unchecked(eip1559_envelope(), SENDER))
+        .map(|_| ())
+        .expect_err("underfunded caller must be rejected, not charged");
+    // The required amount is the max gas cost plus the L1 and operator fees.
+    let params = l1_fee_params();
+    let fees = params.calculate_tx_l1_cost(&enveloped(), BaseUpgrade::Isthmus)
+        + params.operator_fee_charge(&enveloped(), U256::from(GAS_LIMIT), BaseUpgrade::Isthmus);
+    assert!(
+        matches!(error, HandlerError::InsufficientFunds { fee, balance: got }
+            if fee == balance + fees && got == balance),
+        "got {error:?}",
+    );
 
     // The rejected transaction must not have touched the caller's balance (in particular, it must
     // not have wrapped to a spurious value).
@@ -215,4 +229,120 @@ fn underfunded_caller_is_rejected_not_wrapped() {
         .map(|info| info.balance)
         .unwrap_or_default();
     assert_eq!(balance_after, balance, "rejected tx must leave the caller balance untouched");
+}
+
+/// With balance checks disabled (simulation) and fees charged, the caller must still cover the L1
+/// and operator fees from its own balance, then pays what gas it can and is lifted to at least
+/// `value`, as in revm. The max fee is
+/// high enough that the fees sit below the max upfront cost, so a top-up to that cost would hide
+/// an unaffordable fee.
+#[test]
+fn balance_check_disabled_matches_revm() {
+    let value = U256::from(1_000_000);
+    let max_fee = 10_000_000;
+    let params = l1_fee_params();
+    let fees = params.calculate_tx_l1_cost(&enveloped(), BaseUpgrade::Isthmus)
+        + params.operator_fee_charge(&enveloped(), U256::from(GAS_LIMIT), BaseUpgrade::Isthmus);
+    let gas_cost = U256::from(GAS_LIMIT) * U256::from(u128::from(BASEFEE) + PRIORITY_FEE);
+    assert!(fees < U256::from(GAS_LIMIT) * U256::from(max_fee), "fees must be below max upfront");
+    // Empty, short of the fees, exactly the fees, and the fees plus more than the gas.
+    let balances = [U256::ZERO, fees / U256::from(2), fees, fees + gas_cost * U256::from(2)];
+    for balance in balances {
+        let evm2 = {
+            let spec = BaseSpecId::new(BaseUpgrade::Isthmus);
+            let mut version = Version::new(spec.into());
+            BaseTxHandlerHooks::disable_balance_check(&mut version);
+            let mut db = InMemoryDB::default();
+            db.insert_account_info(&SENDER, evm2::AccountInfo { balance, ..Default::default() });
+            let block = BlockEnv::<BaseEvmTypes> {
+                beneficiary: COINBASE,
+                basefee: U256::from(BASEFEE),
+                ext: params,
+                ..Default::default()
+            };
+            let mut evm = Evm::new_with_execution_config(
+                ExecutionConfig::for_spec_and_version(spec, version),
+                spec,
+                block,
+                BaseEvmTypes::tx_registry(spec),
+                db,
+                Precompiles::base(spec.into()),
+            );
+            let tx = TxEnvelope::Eip1559(TxEip1559 {
+                chain_id: CHAIN_ID,
+                gas_limit: GAS_LIMIT,
+                max_fee_per_gas: max_fee,
+                max_priority_fee_per_gas: PRIORITY_FEE,
+                to: TxKind::Call(TARGET),
+                value,
+                ..Default::default()
+            });
+            let envelope = BaseTxEnvelope::standard(tx, enveloped());
+            let status = evm
+                .transact(&Recovered::new_unchecked(envelope, SENDER))
+                .map(|executed| executed.commit().status);
+            status.map(|status| {
+                let [sender, target] = [SENDER, TARGET].map(|address| {
+                    evm.state_mut()
+                        .account_info_untracked(&address)
+                        .unwrap()
+                        .map(|info| info.balance)
+                        .unwrap_or_default()
+                });
+                (status, sender, target)
+            })
+        };
+        let revm = {
+            let mut db = RevmDb::default();
+            db.insert_account_info(SENDER, RevmAccountInfo { balance, ..Default::default() });
+            let mut cfg = CfgEnv::new_with_spec(RevmBaseSpecId::new(BaseUpgrade::Isthmus));
+            cfg.disable_balance_check = true;
+            let mut evm = Context::base()
+                .with_db(db)
+                .with_chain(L1BlockInfo {
+                    l2_block: Some(U256::ZERO),
+                    l1_base_fee: params.l1_base_fee,
+                    l1_base_fee_scalar: params.l1_base_fee_scalar,
+                    operator_fee_scalar: params.operator_fee_scalar,
+                    operator_fee_constant: params.operator_fee_constant,
+                    ..Default::default()
+                })
+                .with_block(RevmBlockEnv {
+                    basefee: BASEFEE,
+                    beneficiary: COINBASE,
+                    ..Default::default()
+                })
+                .with_cfg(cfg)
+                .build_base();
+            let tx = BaseTransaction::builder()
+                .base(
+                    TxEnv::builder()
+                        .caller(SENDER)
+                        .chain_id(Some(CHAIN_ID))
+                        .kind(TxKind::Call(TARGET))
+                        .gas_limit(GAS_LIMIT)
+                        .max_fee_per_gas(max_fee)
+                        .gas_priority_fee(Some(PRIORITY_FEE))
+                        .value(value),
+                )
+                .enveloped_tx(Some(enveloped()))
+                .build_fill();
+            evm.transact(tx).ok().map(|ResultAndState { result, state }| {
+                let [sender, target] = [SENDER, TARGET]
+                    .map(|address| state.get(&address).map(|a| a.info.balance).unwrap_or_default());
+                (result.is_success(), sender, target)
+            })
+        };
+        // A caller short of the fees is rejected; one that covers them executes like revm.
+        if balance < fees {
+            assert_eq!(
+                evm2,
+                Err(HandlerError::InsufficientFunds { fee: fees, balance }),
+                "balance {balance}"
+            );
+            assert_eq!(revm, None, "balance {balance}");
+        } else {
+            assert_eq!(evm2.ok(), revm, "balance {balance}");
+        }
+    }
 }

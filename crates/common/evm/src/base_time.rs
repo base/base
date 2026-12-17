@@ -329,7 +329,7 @@ mod tests {
             .expect("BaseTime implementation must be present in the BAL");
         assert_eq!(implementation.code_changes.len(), 1);
         assert_eq!(
-            keccak256(&implementation.code_changes[0].new_code),
+            keccak256(implementation.code_changes[0].new_code()),
             BaseTime::IMPLEMENTATION_CODE_HASH
         );
     }

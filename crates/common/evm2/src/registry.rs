@@ -3,16 +3,17 @@
 use alloy_primitives::U256;
 use base_common_consensus::{DEPOSIT_TX_TYPE_ID, TxDeposit};
 use evm2::{
-    Evm, SpecId, TxResult,
+    Evm, EvmFeatures, SpecId, TxResult,
     env::TxEnvExt,
     ethereum::{
         TxEnvelope, eip1559, eip2930, eip7702, execute_initial_frame, finalize_gas,
-        initial_gas_and_reservoir, intrinsic_gas, legacy, prepare_initial_frame,
+        initial_gas_and_reservoir, intrinsic_and_floor_gas, legacy, prepare_initial_frame,
         warm_base_accounts,
     },
+    evm::StateCheckpoint,
     handler::GasSettlement,
     interpreter::{GasTracker, InstrStop},
-    registry::{HandlerError, HandlerResult, TxRegistry, TxRequest},
+    registry::{HandlerError, HandlerResult, TxRegistry, TxRequest, handler},
 };
 
 use crate::{BaseEvmTypes, BaseSpecId, BaseTxEnvelope, BaseTxHandlerHooks};
@@ -30,22 +31,31 @@ impl BaseEvmTypes {
         let mut registry = TxRegistry::new().with_handler(
             DEPOSIT_TX_TYPE_ID,
             BaseTxEnvelope::as_deposit,
-            Self::handle_deposit,
+            handler(|_| Ok(()), |req, ()| Self::handle_deposit(req)),
         );
         registry.register(
             0,
             |tx: &BaseTxEnvelope| tx.as_standard().and_then(TxEnvelope::as_legacy),
-            legacy::handle_with_hooks::<Self, BaseTxHandlerHooks>,
+            handler(
+                legacy::prepare_with_hooks::<Self, BaseTxHandlerHooks>,
+                legacy::execute_prepared::<Self, BaseTxHandlerHooks>,
+            ),
         );
         registry.register(
             1,
             |tx: &BaseTxEnvelope| tx.as_standard().and_then(TxEnvelope::as_eip2930),
-            eip2930::handle_with_hooks::<Self, BaseTxHandlerHooks>,
+            handler(
+                eip2930::prepare_with_hooks::<Self, BaseTxHandlerHooks>,
+                eip2930::execute_prepared::<Self, BaseTxHandlerHooks>,
+            ),
         );
         registry.register(
             2,
             |tx: &BaseTxEnvelope| tx.as_standard().and_then(TxEnvelope::as_eip1559),
-            eip1559::handle_with_hooks::<Self, BaseTxHandlerHooks>,
+            handler(
+                eip1559::prepare_with_hooks::<Self, BaseTxHandlerHooks>,
+                eip1559::execute_prepared::<Self, BaseTxHandlerHooks>,
+            ),
         );
         // Type 3 (EIP-4844 blob transactions) is intentionally not registered:
         // Base rejects blob transactions, so no handler exists for them.
@@ -55,7 +65,10 @@ impl BaseEvmTypes {
             registry.register(
                 4,
                 |tx: &BaseTxEnvelope| tx.as_standard().and_then(TxEnvelope::as_eip7702),
-                eip7702::handle_with_hooks::<Self, BaseTxHandlerHooks>,
+                handler(
+                    eip7702::prepare_with_hooks::<Self, BaseTxHandlerHooks>,
+                    eip7702::execute_prepared::<Self, BaseTxHandlerHooks>,
+                ),
             );
         }
         registry
@@ -80,31 +93,43 @@ impl BaseEvmTypes {
         // deposit's contract-address derivation.
         let nonce = Self::prepare_deposit_sender(host, tx)?;
 
-        // System-transaction deposits are rejected post-Regolith (always active on Base).
-        if tx.is_system_transaction {
-            return Ok(Self::failed_deposit(tx));
+        // A failed deposit keeps only the mint and nonce bump: revm's `catch_error` discards the
+        // transaction and re-applies just those. So the simulation-only lift to `value` (balance
+        // checks disabled, as in revm) comes after this checkpoint, which every failure rolls
+        // back to.
+        let start = host.state().checkpoint();
+        if !host.feature(EvmFeatures::BALANCE_CHECK) {
+            let mut account = host.state_mut().account(&tx.from)?;
+            if account.balance() < tx.value {
+                account.set_balance(tx.value);
+            }
         }
 
-        // Pre-warm the sender, destination, coinbase, and precompiles, matching the standard
-        // transaction handlers so warm/cold (EIP-2929) access gas agrees with the reference.
-        warm_base_accounts(host, tx.from, tx.to);
+        // System-transaction deposits are rejected post-Regolith (always active on Base).
+        if tx.is_system_transaction {
+            return Ok(Self::failed_deposit(host, start, tx));
+        }
+
+        // `prepare_deposit_sender` already warmed the sender. Warm the destination, coinbase,
+        // and precompiles to match the standard handlers' EIP-2929 access costs.
+        warm_base_accounts(host, tx.to);
 
         // Meter the deposit like a standard transaction: charge intrinsic gas up front, then
         // run the call/create frame with the remaining gas. A deposit that cannot afford its
         // intrinsic cost is settled as a failed deposit.
-        let intrinsic = intrinsic_gas(host.version(), tx.from, tx.to, &tx.input, 0, 0, tx.value);
+        let (intrinsic, _) =
+            intrinsic_and_floor_gas(host.version(), tx.from, tx.to, &tx.input, 0, 0, tx.value);
         if tx.gas_limit < intrinsic {
-            return Ok(Self::failed_deposit(tx));
+            return Ok(Self::failed_deposit(host, start, tx));
         }
         let (execution_gas_limit, reservoir) =
             initial_gas_and_reservoir(host.version(), tx.gas_limit, intrinsic, 0);
         let mut tx_gas =
             GasTracker::new_with_execution_gas_and_reservoir(execution_gas_limit, reservoir);
         // Deposits cannot fail fatally per the OP-stack spec (the revm reference catches every
-        // transaction-level error in `catch_error` and returns a failed deposit); only a database
-        // error is genuinely fatal. `prepare_initial_frame` only produces `Fatal` errors today,
-        // but matching on the variant future-proofs against evm2 introducing typed frame errors:
-        // a `Fatal` propagates, anything else settles as a failed deposit.
+        // transaction-level error in `catch_error` and returns a failed deposit); only database
+        // and unrecoverable execution (`Fatal`) errors propagate, and any other handler error
+        // settles as a failed deposit.
         let frame = match prepare_initial_frame(
             host,
             tx.from,
@@ -115,23 +140,19 @@ impl BaseEvmTypes {
             &mut tx_gas,
         ) {
             Ok(frame) => frame,
-            Err(err @ HandlerError::Fatal(_)) => return Err(err),
-            Err(_) => return Ok(Self::failed_deposit(tx)),
+            Err(err @ (HandlerError::Database(_) | HandlerError::Fatal(_))) => return Err(err),
+            Err(_) => return Ok(Self::failed_deposit(host, start, tx)),
         };
-        let tx_env = TxEnvExt {
+        *host.tx_env_mut() = TxEnvExt {
             origin: tx.from,
             gas_price: U256::ZERO,
             chain_id: U256::from(host.version().chain_id),
             ..TxEnvExt::default()
         };
-        let result = execute_initial_frame(
-            host,
-            &tx_env,
-            frame,
-            &mut tx_gas,
-            execution_gas_limit,
-            reservoir,
-        );
+        // `?` propagates every error here because `ExecutionError` has only the `Database` and
+        // `Fatal` variants, both of which must propagate.
+        let result =
+            execute_initial_frame(host, frame, &mut tx_gas, execution_gas_limit, reservoir)?;
 
         // A halt has no L2 fee payer to refund, so it is charged the full gas limit. evm2 has
         // already rolled back the execution state; the mint and nonce bump are retained. A
@@ -139,14 +160,13 @@ impl BaseEvmTypes {
         // OP-stack charges it the full gas limit, but evm2 classifies the stop as a revert. At
         // depth 0 this stop can only come from the initial transfer.
         if result.stop.is_halt() || result.stop == InstrStop::OutOfFunds {
-            return Ok(Self::failed_deposit(tx));
+            return Ok(Self::failed_deposit(host, start, tx));
         }
 
         // Success or revert: finalize gas like a standard transaction, but skip the fee charge
-        // and beneficiary reward (deposits are funded on L1). As with prepare_initial_frame, a
-        // database error propagates as fatal while any other error settles as a failed deposit —
-        // deposits never fail fatally per the OP-stack spec. finalize_gas only surfaces `Fatal`
-        // errors today; the match makes the invariant explicit and future-proofs it.
+        // and beneficiary reward (deposits are funded on L1). As with prepare_initial_frame, only
+        // database and unrecoverable execution errors propagate; any other error settles as a
+        // failed deposit.
         match finalize_gas(
             host,
             GasSettlement {
@@ -155,13 +175,12 @@ impl BaseEvmTypes {
                 gas_limit: tx.gas_limit,
                 floor_gas: 0,
                 initial_state_gas: 0,
-                state_refund: 0,
                 result,
             },
         ) {
             Ok(result) => Ok(result),
-            Err(err @ HandlerError::Fatal(_)) => Err(err),
-            Err(_) => Ok(Self::failed_deposit(tx)),
+            Err(err @ (HandlerError::Database(_) | HandlerError::Fatal(_))) => Err(err),
+            Err(_) => Ok(Self::failed_deposit(host, start, tx)),
         }
     }
 
@@ -172,21 +191,25 @@ impl BaseEvmTypes {
     /// The nonce is bumped once here (mirroring the standard-transaction handlers; evm2 only
     /// bumps automatically for nested creates).
     pub fn prepare_deposit_sender(host: &mut Evm<'_, Self>, tx: &TxDeposit) -> HandlerResult<u64> {
-        let mut account = host.state_mut().account(&tx.from, false).map_err(HandlerError::Fatal)?;
+        let mut account = host.state_mut().account(&tx.from)?;
+        account.warm();
         account.add_balance(U256::from(tx.mint));
         let nonce = account.nonce();
         account.bump_nonce();
         Ok(nonce)
     }
 
-    /// Builds the result for a failed deposit: status `false`, the full gas limit charged, and
-    /// no output.
-    ///
-    /// The sender's mint and nonce bump are applied by
-    /// [`prepare_deposit_sender`](Self::prepare_deposit_sender) and any execution state has
-    /// already been rolled back, so only the result is assembled here. The halt reason is
-    /// reported uniformly as [`InstrStop::OutOfGas`] since the full gas limit is consumed.
-    pub fn failed_deposit(tx: &TxDeposit) -> TxResult<Self> {
+    /// Rolls the deposit back to `start`, keeping only the mint and nonce bump applied by
+    /// [`prepare_deposit_sender`](Self::prepare_deposit_sender), and builds the result for a
+    /// failed deposit: status `false`, the full gas limit charged, and no output. The halt reason
+    /// is reported uniformly as [`InstrStop::OutOfGas`] since the full gas limit is consumed.
+    pub fn failed_deposit(
+        host: &mut Evm<'_, Self>,
+        start: StateCheckpoint,
+        tx: &TxDeposit,
+    ) -> TxResult<Self> {
+        let features = host.version().features;
+        host.state_mut().rollback(start, features);
         TxResult::<Self> {
             status: false,
             total_gas_spent: tx.gas_limit,
@@ -385,8 +408,8 @@ mod tests {
 
     #[test]
     fn deposit_warms_the_coinbase_once_eip3651_is_active() {
-        // The deposit handler pre-warms its base set (sender, destination, coinbase, precompiles)
-        // via `warm_base_accounts`, which — like the standard handlers — warms the coinbase only
+        // The deposit handler pre-warms the destination, coinbase, and precompiles via
+        // `warm_base_accounts` (the sender in `prepare_deposit_sender`), which warms the coinbase only
         // once EIP-3651 is active. The deposit path bypasses the framework's normal tx-setup
         // warming, so nothing else warms the coinbase here: a contract that EXTCODESIZE's the
         // coinbase pays cold gas (2600) before EIP-3651 and warm gas (100) after. The 2500-gas
