@@ -3,7 +3,6 @@ version = "0.0.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
-homepage = "https://github.com/base/base"
 repository = "https://github.com/base/base"
 exclude = [".github/"]
 
