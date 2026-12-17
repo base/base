@@ -21,11 +21,11 @@ use base_common_evm::{
     BaseSpecId as RevmBaseSpecId, BaseTransaction, Builder, DefaultBase, L1BlockInfo,
 };
 // evm2 side.
-use base_common_evm2::{BaseEvmTypes, BaseSpecId, BaseTxEnvelope};
+use base_common_evm2::{BaseEvmTypes, BaseSpecId, BaseTxEnvelope, BaseTxHandlerHooks};
 use base_common_genesis::BaseUpgrade;
 use evm2::{
-    Evm, EvmFeatures, ExecutionConfig, Precompiles, Version, bytecode::Bytecode as Evm2Bytecode,
-    env::BlockEnv, evm::InMemoryDB,
+    Evm, ExecutionConfig, Precompiles, Version, bytecode::Bytecode as Evm2Bytecode, env::BlockEnv,
+    evm::InMemoryDB,
 };
 use revm::{
     ExecuteEvm,
@@ -108,7 +108,9 @@ fn run_evm2_with(fixture: &Fixture, upgrade: BaseUpgrade, balance_check: bool) -
     }
     let spec = BaseSpecId::new(upgrade);
     let mut version = Version::new(spec.into());
-    version.features.set(EvmFeatures::BALANCE_CHECK, balance_check);
+    if !balance_check {
+        BaseTxHandlerHooks::disable_balance_check(&mut version);
+    }
     let mut evm = Evm::new_with_execution_config(
         ExecutionConfig::for_spec_and_version(spec, version),
         spec,
