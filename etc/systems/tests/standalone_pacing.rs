@@ -21,7 +21,7 @@ use base_node_runner::test_utils::{L1_BLOCK_INFO_DEPOSIT_TX, load_chain_spec};
 use base_protocol::{BaseTimeUpdateTx, BlockInfo, L1BlockInfoTx, L2BlockInfo, L2BlockMetadata};
 use base_system_tests::{
     InProcessBuilder, InProcessBuilderConfig, InProcessNodeRuntime, InProcessStandaloneSequencer,
-    InProcessStandaloneSequencerConfig, SystemTestProviderExt,
+    InProcessStandaloneSequencerConfig,
 };
 use eyre::{OptionExt, Result};
 use reth_ethereum_forks::ForkCondition;
@@ -30,8 +30,6 @@ use url::Url;
 
 const SNAPSHOT_AGE: Duration = Duration::from_secs(3 * 24 * 60 * 60);
 const LEGACY_BLOCK_TIME: u64 = 2;
-/// Wait for blocks and receipts on the local dev chain.
-const TIMEOUT: Duration = Duration::from_secs(20);
 const DENIM_BLOCKS_PER_SECOND: u64 = 5;
 
 /// Extends a three-day-old pre-Denim head through Denim activation and a restart.
@@ -193,7 +191,7 @@ async fn standalone_sequencer_paces_historical_denim_activation() -> Result<()> 
     })
     .await?;
     let last = 2 + DENIM_BLOCKS_PER_SECOND + 1;
-    provider.wait_for_block(last, TIMEOUT).await?;
+    wait_for_block(&provider, last).await?;
     // One legacy interval to the first Denim block, then six 200ms slots, less the seal lead.
     assert!(started.elapsed() >= Duration::from_millis(3_000), "blocks were not paced");
     paced.shutdown().await;
@@ -233,7 +231,7 @@ async fn standalone_sequencer_paces_historical_denim_activation() -> Result<()> 
         schedule_delay: SystemTime::now().duration_since(head_time)?,
     })
     .await?;
-    provider.wait_for_block(head_number + 5, TIMEOUT).await?;
+    wait_for_block(&provider, head_number + 5).await?;
     assert!(started.elapsed() >= Duration::from_millis(800), "restart caught up on downtime");
     resumed.shutdown().await;
     let next = block(&provider, head_number + 1).await?;
@@ -262,4 +260,14 @@ async fn block(provider: &RootProvider<Base>, number: u64) -> Result<BaseBlock> 
         .map_header(|header| header.into_inner())
         .into_consensus()
         .map_transactions(|transaction| transaction.inner.inner.into_inner()))
+}
+
+async fn wait_for_block(provider: &RootProvider<Base>, number: u64) -> Result<()> {
+    timeout(Duration::from_secs(20), async {
+        while provider.get_block_number().await? < number {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Ok(())
+    })
+    .await?
 }

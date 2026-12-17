@@ -2,7 +2,7 @@
 
 use std::{future::Future, net::SocketAddr, time::Duration};
 
-use eyre::{Result, WrapErr, eyre};
+use eyre::{Result, eyre};
 use tokio::{sync::oneshot, task::JoinHandle, time::sleep};
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::{info, warn};
@@ -45,8 +45,8 @@ impl ConsensusTask {
 
     /// Spawns `service` and waits until its RPC endpoint at `rpc_addr` answers.
     ///
-    /// Fails early with the service's error if it stops with one before the RPC is ready. A
-    /// service that exits cleanly during startup leaves the RPC wait to time out.
+    /// Fails immediately if the service stops before the RPC is ready, whether it returns an
+    /// error, exits cleanly, or panics.
     pub async fn spawn_until_rpc_ready(
         cancellation: CancellationToken,
         rpc_addr: SocketAddr,
@@ -55,15 +55,15 @@ impl ConsensusTask {
     ) -> Result<Self> {
         let (startup_tx, startup_rx) = oneshot::channel();
         let task = Self::spawn(cancellation, async move {
-            if let Err(error) = service.await {
-                let _ = startup_tx.send(error);
-            }
+            let _ = startup_tx.send(service.await);
         });
 
         tokio::select! {
-            Ok(error) = startup_rx => {
-                Err(error).wrap_err_with(|| format!("{description} failed during startup"))
-            }
+            result = startup_rx => Err(match result {
+                Ok(Err(error)) => error.wrap_err(format!("{description} failed during startup")),
+                Ok(Ok(())) => eyre!("{description} exited before its RPC became ready"),
+                Err(_) => eyre!("{description} stopped before its RPC became ready"),
+            }),
             result = Self::wait_for_rpc(rpc_addr, description) => result.map(|()| task),
         }
     }
@@ -103,11 +103,57 @@ impl ConsensusTask {
 
 #[cfg(test)]
 mod tests {
-    use std::future::pending;
-
-    use tokio::sync::oneshot;
+    use std::{
+        future::pending,
+        net::{Ipv4Addr, TcpListener},
+    };
 
     use super::*;
+
+    /// Returns a loopback address with nothing listening, so the RPC wait cannot succeed.
+    fn closed_rpc_addr() -> SocketAddr {
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap()
+    }
+
+    fn panicking_service() -> Result<()> {
+        panic!("service panicked during startup")
+    }
+
+    #[tokio::test]
+    async fn startup_fails_fast_when_service_exits_cleanly() {
+        let error = tokio::time::timeout(
+            Duration::from_secs(2),
+            ConsensusTask::spawn_until_rpc_ready(
+                CancellationToken::new(),
+                closed_rpc_addr(),
+                "test RPC",
+                async { Ok(()) },
+            ),
+        )
+        .await
+        .expect("clean early exit must not wait for the RPC timeout")
+        .expect_err("clean early exit must fail startup");
+
+        assert!(error.to_string().contains("exited before its RPC became ready"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn startup_fails_fast_when_service_panics() {
+        let error = tokio::time::timeout(
+            Duration::from_secs(2),
+            ConsensusTask::spawn_until_rpc_ready(
+                CancellationToken::new(),
+                closed_rpc_addr(),
+                "test RPC",
+                async { panicking_service() },
+            ),
+        )
+        .await
+        .expect("panic must not wait for the RPC timeout")
+        .expect_err("panic must fail startup");
+
+        assert!(error.to_string().contains("stopped before its RPC became ready"), "{error}");
+    }
 
     #[tokio::test]
     async fn shutdown_allows_cooperative_cleanup() {

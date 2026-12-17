@@ -1,6 +1,9 @@
 //! In-process Base client node for system tests.
 
-use std::{ops::Deref, path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use alloy_rpc_types_engine::JwtSecret;
 use base_execution_base_tx_rpc_node::TxBaseRpcExtension;
@@ -21,6 +24,7 @@ use eyre::{Context, Result, eyre};
 use reth_db::{ClientVersion, mdbx::DatabaseArguments};
 use reth_node_builder::{Node, NodeBuilder};
 use reth_provider::providers::BlockchainProvider;
+use url::Url;
 
 use super::{
     InProcessExecutionLaunch, InProcessExecutionNode, InProcessExecutionSettings,
@@ -88,9 +92,6 @@ pub struct InProcessClientConfig {
 }
 
 /// In-process Base client node that syncs from a builder.
-///
-/// Shared execution-node accessors such as [`InProcessExecutionNode::rpc_url`] are available
-/// through [`Deref`].
 pub struct InProcessClient {
     node: InProcessExecutionNode,
     chain_spec: Arc<BaseChainSpec>,
@@ -99,14 +100,6 @@ pub struct InProcessClient {
 impl std::fmt::Debug for InProcessClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("InProcessClient").field("node", &self.node).finish_non_exhaustive()
-    }
-}
-
-impl Deref for InProcessClient {
-    type Target = InProcessExecutionNode;
-
-    fn deref(&self) -> &Self::Target {
-        &self.node
     }
 }
 
@@ -206,6 +199,31 @@ impl InProcessClient {
     /// schedule applied at startup.
     pub const fn chain_spec(&self) -> &Arc<BaseChainSpec> {
         &self.chain_spec
+    }
+
+    /// Returns the HTTP RPC URL (`localhost:actual_port`).
+    pub fn rpc_url(&self) -> Result<Url> {
+        self.node.rpc_url()
+    }
+
+    /// Returns the WebSocket URL.
+    pub fn ws_url(&self) -> Result<Url> {
+        self.node.ws_url()
+    }
+
+    /// Returns the Engine API URL.
+    pub fn engine_url(&self) -> Result<Url> {
+        self.node.engine_url()
+    }
+
+    /// Returns the Prometheus metrics URL.
+    pub fn metrics_url(&self) -> Result<Url> {
+        self.node.metrics_url()
+    }
+
+    /// Returns the execution datadir used by this node.
+    pub fn datadir(&self) -> &Path {
+        self.node.datadir()
     }
 
     /// Requests graceful node shutdown before releasing the private runtime.

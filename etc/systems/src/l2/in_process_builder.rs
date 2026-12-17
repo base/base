@@ -4,7 +4,10 @@
 //! current process instead of using Docker containers. This enables faster test execution
 //! and easier debugging.
 
-use std::{ops::Deref, path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use alloy_rpc_types_engine::JwtSecret;
 use base_builder_core::{BuilderConfig, NativePayloadServiceBuilder};
@@ -22,6 +25,7 @@ use reth_db::{
     mdbx::{DatabaseArguments, GIGABYTE, KILOBYTE, MaxReadTransactionDuration},
 };
 use reth_node_builder::NodeBuilder;
+use url::Url;
 
 use super::{
     InProcessExecutionLaunch, InProcessExecutionNode, InProcessExecutionSettings,
@@ -85,8 +89,6 @@ impl InProcessBuilderConfig {
 /// An in-process builder node.
 ///
 /// This spawns a real builder node within the current process, binding to dynamic ports.
-/// Shared execution-node accessors such as [`InProcessExecutionNode::rpc_url`] are available
-/// through [`Deref`].
 pub struct InProcessBuilder {
     /// Provider sharing the running execution node's database and canonical in-memory state.
     pub provider: BaseProvider,
@@ -100,14 +102,6 @@ impl std::fmt::Debug for InProcessBuilder {
             .field("node", &self.node)
             .field("p2p_port", &self.p2p_port)
             .finish_non_exhaustive()
-    }
-}
-
-impl Deref for InProcessBuilder {
-    type Target = InProcessExecutionNode;
-
-    fn deref(&self) -> &Self::Target {
-        &self.node
     }
 }
 
@@ -238,6 +232,31 @@ impl InProcessBuilder {
     /// Returns the P2P enode URL with actual bound port.
     pub fn p2p_enode(&self) -> String {
         format!("enode://{BUILDER_ENODE_ID}@127.0.0.1:{}", self.p2p_port)
+    }
+
+    /// Returns the HTTP RPC URL (`localhost:actual_port`).
+    pub fn rpc_url(&self) -> Result<Url> {
+        self.node.rpc_url()
+    }
+
+    /// Returns the WebSocket URL.
+    pub fn ws_url(&self) -> Result<Url> {
+        self.node.ws_url()
+    }
+
+    /// Returns the Engine API URL.
+    pub fn engine_url(&self) -> Result<Url> {
+        self.node.engine_url()
+    }
+
+    /// Returns the Prometheus metrics URL.
+    pub fn metrics_url(&self) -> Result<Url> {
+        self.node.metrics_url()
+    }
+
+    /// Returns the execution datadir used by this node.
+    pub fn datadir(&self) -> &Path {
+        self.node.datadir()
     }
 
     /// Requests graceful node shutdown before releasing the private runtime.

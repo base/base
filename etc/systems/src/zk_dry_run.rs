@@ -95,8 +95,10 @@ impl ZkDryRun {
                 let status = self.rollup.sync_status().await?;
                 progress.safe_l2_progress(status.safe_l2.block_info.number, block_number);
                 if status.safe_l2.block_info.number >= block_number {
-                    self.rollup.output_at_block(BlockNumberOrTag::Number(block_number)).await?;
-                    return Ok::<_, eyre::Error>(status.head_l1.hash);
+                    // The output's sync status is sampled after the block is safe and output-backed.
+                    let output =
+                        self.rollup.output_at_block(BlockNumberOrTag::Number(block_number)).await?;
+                    return Ok::<_, eyre::Error>(output.sync_status.head_l1.hash);
                 }
                 sleep(self.config.safe_l2_poll_interval).await;
             }
@@ -105,7 +107,12 @@ impl ZkDryRun {
         if let Ok(result) = wait {
             return result;
         }
-        let status = self.rollup.sync_status().await?;
+        let status = self.rollup.sync_status().await.wrap_err_with(|| {
+            format!(
+                "timed out waiting for block {block_number} to become safe; also failed to fetch \
+                 last sync status"
+            )
+        })?;
         Err(eyre!(
             "timed out waiting for block {block_number} to become safe (safe_l2={}, unsafe_l2={})",
             status.safe_l2.block_info.number,

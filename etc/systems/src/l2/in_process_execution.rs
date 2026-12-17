@@ -166,9 +166,6 @@ impl InProcessExecutionLaunch {
         if let Some(threshold) = settings.persistence_backpressure_threshold {
             node_config.engine.persistence_backpressure_threshold = Some(threshold);
         }
-        if !fixed_rpc_port && settings.p2p_port.is_none() {
-            node_config = node_config.with_unused_ports();
-        }
 
         Ok(Self { node_config, runtime, role, data_dir, temp_dir, metrics_addr, ports })
     }
