@@ -1,4 +1,4 @@
-//! Configuration and genesis generation for system test infrastructure.
+//! Test account and L2 intent configuration for system test infrastructure.
 
 mod accounts;
 pub use accounts::{
