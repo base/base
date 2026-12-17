@@ -12,6 +12,11 @@ pub use consensus_task::ConsensusTask;
 mod in_process_batcher;
 pub use in_process_batcher::{InProcessBatcher, InProcessBatcherConfig};
 
+mod in_process_execution;
+pub use in_process_execution::{
+    InProcessExecutionLaunch, InProcessExecutionNode, InProcessExecutionSettings,
+};
+
 mod in_process_builder;
 pub use in_process_builder::{InProcessBuilder, InProcessBuilderConfig};
 

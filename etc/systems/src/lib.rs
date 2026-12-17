@@ -81,9 +81,6 @@ pub use deployer::{DeployerContainer, DeploymentArtifacts, RoleAddresses};
 mod devnet_cli;
 pub use devnet_cli::{DevnetCli, DevnetCommand, SharedL1Args, SnapshotArgs, SnapshotRuntime};
 
-mod host;
-pub use host::{host_address, with_host_port_if_needed};
-
 mod images;
 pub use images::{OP_DEPLOYER_IMAGE, RETH_IMAGE};
 
@@ -97,7 +94,8 @@ mod l2;
 pub use l2::{
     BuilderEngineSharingConfig, ChainSpecSource, ConsensusTask, InProcessBatcher,
     InProcessBatcherConfig, InProcessBuilder, InProcessBuilderConfig, InProcessClient,
-    InProcessClientConfig, InProcessConsensus, InProcessConsensusConfig, InProcessFollowConsensus,
+    InProcessClientConfig, InProcessConsensus, InProcessConsensusConfig, InProcessExecutionLaunch,
+    InProcessExecutionNode, InProcessExecutionSettings, InProcessFollowConsensus,
     InProcessFollowConsensusConfig, InProcessNodeRuntime, InProcessStandaloneSequencer,
     InProcessStandaloneSequencerConfig, L2ClientConsensus, L2ClientConsensusMode,
     L2ContainerConfig, L2Stack, L2StackConfig, ShadowSequencer, ShadowSequencerConfig,
@@ -118,7 +116,7 @@ mod prometheus_metrics;
 pub use prometheus_metrics::{PrometheusBlockCollector, PrometheusSnapshot};
 
 mod rpc;
-pub use rpc::{SystemTestProviderExt, SystemTestRpcClient};
+pub use rpc::SystemTestProviderExt;
 
 mod setup;
 pub use setup::{
@@ -149,6 +147,9 @@ pub use upgrade_signal::{MockProtocolVersionsClient, UpgradeSignalStackOptions};
 
 mod urls;
 pub use urls::SystemTestUrls;
+
+mod zk_dry_run;
+pub use zk_dry_run::{ZkDryRun, ZkDryRunConfig, ZkDryRunProgress};
 
 mod zk_host;
 pub use zk_host::InProcessZkHost;

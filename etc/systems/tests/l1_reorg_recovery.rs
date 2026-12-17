@@ -8,11 +8,11 @@ use alloy_primitives::B256;
 use alloy_provider::{Provider, RootProvider};
 use base_common_genesis::RollupConfig;
 use base_common_network::Base;
+use base_consensus_rpc::RollupNodeApiClient;
 use base_protocol::{L2BlockInfo, SyncStatus};
-use base_system_tests::{
-    L1ReorgDriver, L1RpcProxy, SystemTestProviderExt, SystemTestRpcClient, SystemTestStackBuilder,
-};
+use base_system_tests::{L1ReorgDriver, L1RpcProxy, SystemTestProviderExt, SystemTestStackBuilder};
 use eyre::{OptionExt, Result, WrapErr, ensure};
+use jsonrpsee::http_client::{HttpClient, HttpClientBuilder};
 use tokio::time::{sleep, timeout};
 
 const L1_CHAIN_ID: u64 = 1337;
@@ -35,21 +35,16 @@ async fn sequencer_recovers_from_l1_outage_and_deep_reorg() -> Result<()> {
         .with_l1_fault_injection()
         .build()
         .await?;
-    let urls = system.urls().await?;
-    let rpc = SystemTestRpcClient::new(
-        &urls.l1_rpc,
-        &urls.l2_builder_rpc,
-        &urls.l2_client_rpc,
-        &urls.l2_builder_consensus_rpc,
-        &urls.l2_client_consensus_rpc,
-    )?;
+    let rollup = HttpClientBuilder::default()
+        .build(system.l2_stack().builder_consensus_rpc_url().as_str())
+        .wrap_err("Failed to build builder consensus RPC client")?;
     let l1_provider = system.l1_provider().await?;
     let builder = system.l2_builder_provider()?;
     let client = system.l2_client_provider()?;
     let rollup_config: RollupConfig =
         serde_json::from_str(&system.l2_deployment().read_rollup_config()?)?;
 
-    wait_for_reorgable_origin(&rpc, &l1_provider).await?;
+    wait_for_reorgable_origin(&rollup, &l1_provider).await?;
     let proxy = system.l1_rpc_proxy().ok_or_eyre("L1 fault proxy was not configured")?;
     let l1_head_before_outage = l1_provider.get_block_number().await?;
     proxy.disable();
@@ -58,14 +53,14 @@ async fn sequencer_recovers_from_l1_outage_and_deep_reorg() -> Result<()> {
     let settling_height = builder.get_block_number().await? + 2;
     builder.wait_for_block(settling_height, ORIGIN_TIMEOUT).await?;
     let outage_start = builder.get_block_number().await?;
-    let cached_origin = rpc.l2_builder_sync_status().await?.unsafe_l2.l1_origin;
+    let cached_origin = rollup.sync_status().await?.unsafe_l2.l1_origin;
     let old_l2_tip = builder.wait_for_block(outage_start + OUTAGE_BLOCKS, ORIGIN_TIMEOUT).await?;
     ensure!(
         l1_provider.get_block_number().await? > l1_head_before_outage,
         "L1 did not advance while its RPC was unavailable to L2 services"
     );
     ensure!(
-        rpc.l2_builder_sync_status().await?.unsafe_l2.l1_origin == cached_origin,
+        rollup.sync_status().await?.unsafe_l2.l1_origin == cached_origin,
         "sequencer did not continue on one cached L1 origin throughout the outage"
     );
     client.wait_for_block(old_l2_tip, ORIGIN_TIMEOUT).await?;
@@ -140,7 +135,7 @@ async fn sequencer_recovers_from_l1_outage_and_deep_reorg() -> Result<()> {
     let rebuilt_tip =
         builder.wait_for_block(old_l2_tip + RECOVERY_BLOCKS, RECOVERY_TIMEOUT).await?;
     wait_for_replacement_origin(
-        &rpc,
+        &rollup,
         common_ancestor_number,
         cached_origin.number,
         &replacement.replacement_hashes,
@@ -164,12 +159,12 @@ async fn wait_for_rejected_request(proxy: &L1RpcProxy) -> Result<()> {
 }
 
 async fn wait_for_reorgable_origin(
-    rpc: &SystemTestRpcClient,
+    rollup: &HttpClient,
     l1_provider: &RootProvider<Ethereum>,
 ) -> Result<SyncStatus> {
     timeout(ORIGIN_TIMEOUT, async {
         loop {
-            let status = rpc.l2_builder_sync_status().await?;
+            let status = rollup.sync_status().await?;
             let Some(safe) = l1_provider.get_block_by_number(BlockNumberOrTag::Safe).await? else {
                 sleep(POLL_INTERVAL).await;
                 continue;
@@ -205,14 +200,14 @@ async fn wait_for_changed_block(
 }
 
 async fn wait_for_replacement_origin(
-    rpc: &SystemTestRpcClient,
+    rollup: &HttpClient,
     common_ancestor_number: u64,
     minimum_origin_number: u64,
     replacement_hashes: &[B256],
 ) -> Result<()> {
     timeout(RECOVERY_TIMEOUT, async {
         loop {
-            let origin = rpc.l2_builder_sync_status().await?.unsafe_l2.l1_origin;
+            let origin = rollup.sync_status().await?.unsafe_l2.l1_origin;
             if origin.number >= minimum_origin_number
                 && replacement_contains_origin(common_ancestor_number, replacement_hashes, origin)
             {

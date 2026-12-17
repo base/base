@@ -12,13 +12,18 @@
 use std::time::Duration;
 
 use alloy_primitives::{Address, B256, U256};
+use alloy_provider::RootProvider;
 use alloy_signer_local::PrivateKeySigner;
 use alloy_sol_types::{SolCall, SolInterface};
+use base_common_network::Base;
 use base_common_precompiles::{
     ActivationFeature, ActivationRegistryStorage, B20TokenRole, B20Variant, IActivationRegistry,
     IB20,
 };
-use base_system_tests::{ANVIL_ACCOUNT_5, ANVIL_ACCOUNT_6, ANVIL_ACCOUNT_7, B20PrecompileClient};
+use base_system_tests::{
+    ANVIL_ACCOUNT_5, ANVIL_ACCOUNT_6, ANVIL_ACCOUNT_7, B20PrecompileClient, SystemTestProviderExt,
+    ZkDryRun, ZkDryRunConfig,
+};
 use clap::Parser;
 use eyre::{Result, WrapErr};
 use tokio::runtime::Runtime;
@@ -26,9 +31,7 @@ use url::Url;
 
 pub mod common;
 
-use common::{
-    BenchDisplay, BenchProvider, CycleReport, OperationReport, ZkProofBench, ZkProofBenchConfig,
-};
+use common::{BenchDisplay, CycleReport, OperationReport};
 
 const WORKLOAD_TXS: u64 = 10;
 const INITIAL_SUPPLY: u64 = 1_000_000;
@@ -69,7 +72,7 @@ pub struct B20ZkProvingConfig {
     /// Local benchmark L2 chain ID.
     #[arg(long, default_value_t = 84538453)]
     pub l2_chain_id: u64,
-    /// Polling interval in milliseconds for block, receipt, and account funding waits.
+    /// Polling interval in milliseconds for safe L2 and token bytecode waits.
     #[arg(long = "block-poll-interval-ms", default_value = "500", value_parser = parse_duration_millis)]
     pub block_poll_interval: Duration,
     /// Transaction receipt timeout in seconds.
@@ -120,21 +123,25 @@ impl B20ZkProvingBench {
         let display = BenchDisplay::new("B-20 zk dry-run benchmark", WORKLOAD_TXS);
 
         display.setup_message("setup connecting to benchmark RPCs");
-        let l2_provider = BenchProvider::connect_base(config.l2_rpc_url.clone());
-        let rollup_provider = BenchProvider::connect_base(config.rollup_rpc_url.clone());
+        let l2_provider = RootProvider::<Base>::new_http(config.l2_rpc_url.clone());
+        let zk = ZkDryRun::new(
+            &config.rollup_rpc_url,
+            ZkDryRunConfig {
+                safe_l2_timeout: config.safe_l2_timeout,
+                safe_l2_poll_interval: config.block_poll_interval,
+                proof_timeout: config.proof_timeout,
+                proof_poll_interval: config.proof_poll_interval,
+            },
+        )?;
 
         let admin = PrivateKeySigner::from_bytes(&ANVIL_ACCOUNT_5.private_key)
             .wrap_err("failed to parse benchmark admin private key")?;
         let spender = PrivateKeySigner::from_bytes(&ANVIL_ACCOUNT_7.private_key)
             .wrap_err("failed to parse benchmark spender private key")?;
         display.setup_message("setup waiting for funded benchmark accounts");
-        BenchProvider::wait_for_balances(
-            &l2_provider,
-            [admin.address(), spender.address()],
-            config.block_poll_interval,
-            config.account_funding_timeout,
-        )
-        .await?;
+        for account in [admin.address(), spender.address()] {
+            l2_provider.wait_for_balance(account, config.account_funding_timeout).await?;
+        }
 
         let b20 = B20PrecompileClient::new(&l2_provider, &admin, config.l2_chain_id)
             .with_receipt_timeout(config.tx_receipt_timeout);
@@ -162,20 +169,17 @@ impl B20ZkProvingBench {
         .await?;
         display.txs_done();
         let (first_block, last_block) = OperationReport::block_range(&reports)?;
-        let stats = ZkProofBench::prove_safe_block_range_with_dry_run_stats(
-            &rollup_provider,
-            config.zk_prover_url.clone(),
-            first_block,
-            last_block,
-            ZkProofBenchConfig {
-                safe_l2_timeout: config.safe_l2_timeout,
-                safe_l2_poll_interval: config.block_poll_interval,
-                proof_timeout: config.proof_timeout,
-                proof_poll_interval: config.proof_poll_interval,
-            },
-            &display,
-        )
-        .await?;
+        let l1_head = zk.wait_for_safe_l2(last_block, &display).await?;
+        display.safe_l2_done(last_block);
+        let stats = zk
+            .prove_block_range(
+                &config.zk_prover_url,
+                first_block..=last_block,
+                l1_head,
+                "b20-zk-proving",
+                &display,
+            )
+            .await?;
         display.proof_done(&stats);
 
         CycleReport::print_summary(

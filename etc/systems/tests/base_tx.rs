@@ -5,8 +5,6 @@ mod balance;
 mod common;
 #[path = "common/everest.rs"]
 mod everest;
-#[path = "common/zk_dry_run.rs"]
-mod zk_dry_run;
 
 use alloy_consensus::Typed2718;
 use alloy_eips::eip2718::Encodable2718;
@@ -18,10 +16,9 @@ use alloy_signer_local::PrivateKeySigner;
 use base_common_consensus::{TxBase, TxBaseSigned};
 use base_common_network::Base;
 use base_common_rpc_types::BaseTransactionReceipt;
-use base_optimism_rpc::OptimismRollupProviderExt;
 use base_system_tests::{
     ANVIL_ACCOUNT_1, InProcessProverService, InProcessZkHost, SystemTestProviderExt,
-    SystemTestStackBuilder,
+    SystemTestStackBuilder, ZkDryRun, ZkDryRunConfig,
 };
 use eyre::{Result, WrapErr, ensure};
 
@@ -68,22 +65,22 @@ async fn base_tx_block_dry_run_proves() -> Result<()> {
     let (_tx_hash, receipt) = send_minimal_base_tx(&provider).await?;
     let block_number = receipt.block_number().expect("mined Base transaction must have a block");
 
-    let rollup_provider =
-        RootProvider::<Base>::new_http(system.l2_stack().builder_consensus_rpc_url());
-    zk_dry_run::wait_for_safe_l2(&rollup_provider, block_number).await?;
+    let zk =
+        ZkDryRun::new(&system.l2_stack().builder_consensus_rpc_url(), ZkDryRunConfig::default())?;
+    let l1_head = zk.wait_for_safe_l2(block_number, &()).await?;
 
     let service = InProcessProverService::start().await?;
     let _host = InProcessZkHost::start(&system, service.url()).await?;
 
-    // Pin rollup `head_l1`; local L1 finality lags the batches that made this block safe.
-    let l1_head = rollup_provider.optimism_sync_status().await?.head_l1.hash;
-    let stats = zk_dry_run::prove_block_range_with_dry_run_stats(
-        service.url().clone(),
-        block_number,
-        l1_head,
-        "base-tx-zk-dry-run",
-    )
-    .await?;
+    let stats = zk
+        .prove_block_range(
+            service.url(),
+            block_number..=block_number,
+            l1_head,
+            "base-tx-zk-dry-run",
+            &(),
+        )
+        .await?;
     ensure!(
         stats.total_instruction_cycles > 0,
         "dry-run of a Base transaction block must report non-zero instruction cycles"

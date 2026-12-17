@@ -24,7 +24,7 @@ use super::{
     InProcessNodeRuntime, InProcessStandaloneSequencer, InProcessStandaloneSequencerConfig,
     L2ContainerConfig, SnapshotBoundary,
 };
-use crate::{DevnetBlockInterval, DevnetSnapshotConfig};
+use crate::{DevnetBlockInterval, DevnetSnapshotConfig, SystemTestProviderExt};
 
 const SNAPSHOT_STARTUP_LEAD: Duration = Duration::from_secs(30);
 const SNAPSHOT_EL_READY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -211,8 +211,9 @@ impl SnapshotL2Stack {
             .number
             .checked_add(2)
             .ok_or_else(|| eyre::eyre!("snapshot boundary block number overflow"))?;
+        let builder_provider = RootProvider::<Base>::new_http(builder.rpc_url()?);
         tokio::select! {
-            result = Self::wait_for_block(builder.rpc_url()?, target, SNAPSHOT_ADVANCE_TIMEOUT) => {
+            result = builder_provider.wait_for_block(target, SNAPSHOT_ADVANCE_TIMEOUT) => {
                 result.wrap_err("snapshot builder did not produce two descendants")?;
             }
             error = standalone_consensus.next_error() => {
@@ -262,9 +263,11 @@ impl SnapshotL2Stack {
     pub async fn wait_for_validator(&self) -> Result<()> {
         let target =
             RootProvider::<Base>::new_http(self.builder.rpc_url()?).get_block_number().await?;
-        Self::wait_for_block(self.client()?.rpc_url()?, target, Duration::from_secs(30))
+        RootProvider::<Base>::new_http(self.client()?.rpc_url()?)
+            .wait_for_block(target, Duration::from_secs(30))
             .await
-            .wrap_err("snapshot validator did not catch up to the sequencer")
+            .wrap_err("snapshot validator did not catch up to the sequencer")?;
+        Ok(())
     }
 
     /// Anchors the deterministic local block schedule at the first post-snapshot block.
@@ -408,22 +411,6 @@ impl SnapshotL2Stack {
             "snapshot builder startup exhausted the {}s schedule lead; retry or increase the lead",
             SNAPSHOT_STARTUP_LEAD.as_secs()
         );
-        Ok(())
-    }
-
-    async fn wait_for_block(rpc_url: Url, target: u64, timeout: Duration) -> Result<()> {
-        let provider = RootProvider::<Base>::new_http(rpc_url);
-        tokio::time::timeout(timeout, async {
-            loop {
-                let block_number = provider.get_block_number().await?;
-                if block_number >= target {
-                    return Ok::<_, eyre::Report>(());
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        })
-        .await
-        .wrap_err("timed out waiting for snapshot chain advancement")??;
         Ok(())
     }
 

@@ -2,13 +2,11 @@
 
 use std::time::Duration;
 
-use alloy_primitives::{Address, U256};
-use alloy_provider::{Provider, RootProvider};
+use alloy_primitives::Address;
+use alloy_provider::RootProvider;
 use base_common_network::Base;
-use eyre::{Result, WrapErr};
-use tokio::time::{sleep, timeout};
-
-const BLOCK_POLL_INTERVAL: Duration = Duration::from_millis(500);
+use base_system_tests::SystemTestProviderExt;
+use eyre::Result;
 
 /// Receipt wait used by B-20, registry, and Base transaction tests.
 pub(crate) const TX_RECEIPT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -18,15 +16,5 @@ pub(crate) async fn wait_for_balance(
     provider: &RootProvider<Base>,
     address: Address,
 ) -> Result<()> {
-    timeout(Duration::from_secs(15), async {
-        loop {
-            let balance = provider.get_balance(address).await?;
-            if balance > U256::ZERO {
-                return Ok::<_, eyre::Error>(());
-            }
-            sleep(BLOCK_POLL_INTERVAL).await;
-        }
-    })
-    .await
-    .wrap_err("Timed out waiting for funded system test account")?
+    provider.wait_for_balance(address, Duration::from_secs(15)).await
 }
