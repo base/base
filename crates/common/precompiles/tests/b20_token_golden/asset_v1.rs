@@ -1,5 +1,5 @@
 //! Golden tests pinning Asset **V1** behavior of the B-20 precompile.
-//! See `common` for storage features and how to refresh intentional changes.
+//! See the crate docs for storage features and how to refresh intentional changes.
 
 use alloy_primitives::{B256, Bytes, U256, b256};
 use alloy_sol_types::{SolCall, SolError, SolEvent, SolInterface, SolValue};
@@ -11,25 +11,165 @@ use base_common_precompiles::{
 };
 use base_precompile_storage::{BasePrecompileError, Handler, HashMapStorageProvider, StorageCtx};
 
-mod common;
-use common::{
-    ADMIN, ALICE, BOB, CAROL, CHAIN_ID, MEMO, POLICY_ID, TOKEN, allow0, anvil_owner,
-    assert_token_root as assert_root,
-    asset::{AssetVariant, V1_ROOTS, operator_role},
-    bless_or_assert_gas, fund, give_role, last_topic0, ok_true, signed_permit, storage_at,
-    token::Suite,
-    u,
+use crate::{
+    asset::{AssetVariant, operator_role},
+    common::{
+        ADMIN, ALICE, BOB, CAROL, CHAIN_ID, MEMO, POLICY_ID, TOKEN, allow0, anvil_owner,
+        assert_token_root as assert_root, bless_or_assert_gas, fund, give_role, last_topic0,
+        ok_true, signed_permit, storage_at, u,
+    },
+    token::{Roots, Suite},
+};
+
+/// Asset V1 storage roots at Beryl. After an intentional change, refresh them with
+/// `BLESS_GOLDEN=1 cargo test -p base-common-precompiles --features test-utils --test
+/// b20_token_golden asset_v1 -- --nocapture` and review the printed `GOLDEN_ROOT` values.
+const ROOTS: Roots = Roots {
+    approve: b256!("eb54df6e31bdfe6ff3b9c898e776c7a9aa6249604c421c247014bfe38c5320d5"),
+    burn: b256!("ade155c4138f7b71f96ace7ac3a5804c10e94c421d79331c790867ba79bf66c1"),
+    burn_blocked: b256!("5249765fc1a60e0cca911b0dfca10bcc7c4afd23e15b1b7dbc3d4e91bb9e4603"),
+    mint_priv: b256!("9028416ca6edfb4e75add6f4f9a93b5bf19fe6a04d5b57c5a49ded3009cf3f39"),
+    mint_unpriv: b256!("3374c9af2e12ba5ec092f1c4f1f52142110af23ac420f0eb5153bc18b2788666"),
+    transfer_from_finite: b256!("826132aed4b216cb6157dfbe2eee15c5529b40c640532dc1edd39023d7bfe43e"),
+    transfer_from_infinite: b256!(
+        "c7c98558f1eefd845c4c8ae6994cfe27921f7e1f75b32a06b1042aea23eedbed"
+    ),
+    transfer_priv: b256!("8a8c95a5a46fd1968f924479897846bdd2a1cc88c8365741c782c47b0d3ffa81"),
+    transfer_unpriv: b256!("63c542ccf49f3be8d67a0e5fc4d1d0f6126e81157d1b1b53b969154ddf9a4f8b"),
 };
 
 const SUITE: Suite<AssetVariant> = Suite {
     upgrade: BaseUpgrade::Beryl,
-    variant: AssetVariant { version: AssetVersion::V1, policy: PolicyVersion::V1 },
+    variant: AssetVariant,
     name: "Base Asset",
     symbol: "bASSET",
-    roots: V1_ROOTS,
+    roots: ROOTS,
 };
 
-golden_tests!(token, SUITE);
+#[test]
+fn golden_transfer_privileged() {
+    SUITE.golden_transfer_privileged();
+}
+
+#[test]
+fn golden_transfer_unprivileged_allowed() {
+    SUITE.golden_transfer_unprivileged_allowed();
+}
+
+#[test]
+fn golden_transfer_unprivileged_blocked_sender_reverts() {
+    SUITE.golden_transfer_unprivileged_blocked_sender_reverts();
+}
+
+#[test]
+fn golden_transfer_reverts_zero_receiver() {
+    SUITE.golden_transfer_reverts_zero_receiver();
+}
+
+#[test]
+fn golden_transfer_reverts_insufficient_balance() {
+    SUITE.golden_transfer_reverts_insufficient_balance();
+}
+
+#[test]
+fn golden_transfer_reverts_when_paused() {
+    SUITE.golden_transfer_reverts_when_paused();
+}
+
+#[test]
+fn golden_transfer_from_finite_allowance_decrements() {
+    SUITE.golden_transfer_from_finite_allowance_decrements();
+}
+
+#[test]
+fn golden_transfer_from_infinite_allowance_not_decremented() {
+    SUITE.golden_transfer_from_infinite_allowance_not_decremented();
+}
+
+#[test]
+fn golden_transfer_from_reverts_insufficient_allowance() {
+    SUITE.golden_transfer_from_reverts_insufficient_allowance();
+}
+
+#[test]
+fn golden_transfer_from_unprivileged_enforces_executor_policy() {
+    SUITE.golden_transfer_from_unprivileged_enforces_executor_policy();
+}
+
+#[test]
+fn golden_approve_sets_allowance_and_emits() {
+    SUITE.golden_approve_sets_allowance_and_emits();
+}
+
+#[test]
+fn golden_approve_reverts_zero_spender() {
+    SUITE.golden_approve_reverts_zero_spender();
+}
+
+#[test]
+fn golden_mint_privileged_still_enforces_receiver_policy() {
+    SUITE.golden_mint_privileged_still_enforces_receiver_policy();
+}
+
+#[test]
+fn golden_mint_unprivileged_requires_role_and_policy() {
+    SUITE.golden_mint_unprivileged_requires_role_and_policy();
+}
+
+#[test]
+fn golden_mint_reverts_over_supply_cap() {
+    SUITE.golden_mint_reverts_over_supply_cap();
+}
+
+#[test]
+fn golden_burn_requires_role_then_reduces_supply() {
+    SUITE.golden_burn_requires_role_then_reduces_supply();
+}
+
+#[test]
+fn golden_burn_blocked_destroys_from_blocked_account() {
+    SUITE.golden_burn_blocked_destroys_from_blocked_account();
+}
+
+#[test]
+fn golden_burn_blocked_reverts_when_not_blocked() {
+    SUITE.golden_burn_blocked_reverts_when_not_blocked();
+}
+
+#[test]
+fn golden_transfer_reverts_zero_sender() {
+    SUITE.golden_transfer_reverts_zero_sender();
+}
+
+#[test]
+fn golden_transfer_from_reverts_zero_receiver() {
+    SUITE.golden_transfer_from_reverts_zero_receiver();
+}
+
+#[test]
+fn golden_transfer_from_reverts_zero_sender() {
+    SUITE.golden_transfer_from_reverts_zero_sender();
+}
+
+#[test]
+fn golden_approve_reverts_zero_approver() {
+    SUITE.golden_approve_reverts_zero_approver();
+}
+
+#[test]
+fn golden_mint_reverts_zero_receiver() {
+    SUITE.golden_mint_reverts_zero_receiver();
+}
+
+#[test]
+fn golden_burn_reverts_insufficient_balance() {
+    SUITE.golden_burn_reverts_insufficient_balance();
+}
+
+#[test]
+fn golden_burn_blocked_unprivileged_requires_role() {
+    SUITE.golden_burn_blocked_unprivileged_requires_role();
+}
 
 // --- fixtures ---------------------------------------------------------------
 

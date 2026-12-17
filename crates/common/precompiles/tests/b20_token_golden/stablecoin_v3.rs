@@ -1,5 +1,5 @@
-//! Golden tests pinning Stablecoin **V2** behavior of the B-20 precompile (Cobalt).
-//! See `common` for storage features and how to refresh intentional changes.
+//! Golden tests pinning Stablecoin **V3** behavior of the B-20 precompile.
+//! See the crate docs for storage features and how to refresh intentional changes.
 
 use alloy_primitives::{Address, B256, Bytes, U256, b256};
 use alloy_sol_types::{SolCall, SolError, SolEvent, SolValue};
@@ -7,45 +7,184 @@ use base_common_genesis::BaseUpgrade;
 use base_common_precompiles::{
     B20_MAX_SUPPLY_CAP, B20PolicyType, B20StablecoinInit, B20StablecoinStorage, B20StablecoinToken,
     B20TokenRole, FakePolicyAccounting, IB20, IB20Stablecoin, NoopPrecompileCallObserver,
-    PolicyVersion, Stablecoin, StablecoinV2, StablecoinVersion, StablecoinVersions,
+    PolicyVersion, Stablecoin, StablecoinV3, StablecoinVersion, StablecoinVersions,
     TokenAccounting,
 };
 use base_precompile_storage::{BasePrecompileError, HashMapStorageProvider, StorageCtx};
 
-mod common;
-use common::{
-    ADMIN, ALICE, BOB, CAROL, CHAIN_ID, MEMO, POLICY_ID, POLICY_ID_2, TOKEN, allow0, anvil_owner,
-    assert_token_root as assert_root, bless_or_assert_gas, fund, give_role, last_topic0, ok_true,
-    seize_receiver_policy, signed_permit,
-    stablecoin::{StablecoinVariant, V2_ROOTS},
-    storage_at,
-    token::Suite,
-    u,
+use crate::{
+    common::{
+        ADMIN, ALICE, BOB, CAROL, CHAIN_ID, MEMO, POLICY_ID, POLICY_ID_2, TOKEN, allow0,
+        anvil_owner, assert_token_root as assert_root, bless_or_assert_gas, fund, give_role,
+        last_topic0, ok_true, seize_receiver_policy, signed_permit, storage_at, u,
+    },
+    stablecoin::StablecoinVariant,
+    token::{Roots, Suite},
+};
+
+/// Stablecoin V3 storage roots at Denim. After an intentional change, refresh them with
+/// `BLESS_GOLDEN=1 cargo test -p base-common-precompiles --features test-utils --test
+/// b20_token_golden stablecoin_v3 -- --nocapture` and review the printed `GOLDEN_ROOT` values.
+const ROOTS: Roots = Roots {
+    approve: b256!("c53db8b6c550d1dd55943584f5e0beaaac8553368beeb3c56243498d6fb1cbe7"),
+    burn: b256!("dbafa7df680e7c0f9314a08d133d92467c39e90d3000f020f6a0887f69dceaaa"),
+    burn_blocked: b256!("8c0903882ce06f44f39f712095e04fe4043dee99ff9a0ea7dd4d29f59bdb92dc"),
+    mint_priv: b256!("e3ff114e985b47774ef4291604546e2ebd1f0d208b3e58dd054232767760ffaf"),
+    mint_unpriv: b256!("e6764fa78f04eb3cc3f64658600a11353e6d8a7822f6219fb5f7817eb4349c28"),
+    transfer_from_finite: b256!("2924377d5e2d504195dfd71a19563ba6a390af8fe58e2a1950aa8baed03703c5"),
+    transfer_from_infinite: b256!(
+        "2ad40ca237386a1e6fb2ca314b7eba660d58b8f97724c385c42c2eb9676713a7"
+    ),
+    transfer_priv: b256!("0ee1464bf7b842fec4fca6802f1fb3397087a99171c3da757d8aafa27322eda1"),
+    transfer_unpriv: b256!("94535be95a5043e812a723a89d80632b6455091c93049601afc5ead6b3237a65"),
 };
 
 const SUITE: Suite<StablecoinVariant> = Suite {
-    upgrade: BaseUpgrade::Cobalt,
-    variant: StablecoinVariant { version: StablecoinVersion::V2, policy: PolicyVersion::V2 },
+    upgrade: BaseUpgrade::Denim,
+    variant: StablecoinVariant,
     name: "Base Dollar",
     symbol: "bUSD",
-    roots: V2_ROOTS,
+    roots: ROOTS,
 };
 
-golden_tests!(token, SUITE);
+#[test]
+fn golden_transfer_privileged() {
+    SUITE.golden_transfer_privileged();
+}
+
+#[test]
+fn golden_transfer_unprivileged_allowed() {
+    SUITE.golden_transfer_unprivileged_allowed();
+}
+
+#[test]
+fn golden_transfer_unprivileged_blocked_sender_reverts() {
+    SUITE.golden_transfer_unprivileged_blocked_sender_reverts();
+}
+
+#[test]
+fn golden_transfer_reverts_zero_receiver() {
+    SUITE.golden_transfer_reverts_zero_receiver();
+}
+
+#[test]
+fn golden_transfer_reverts_insufficient_balance() {
+    SUITE.golden_transfer_reverts_insufficient_balance();
+}
+
+#[test]
+fn golden_transfer_reverts_when_paused() {
+    SUITE.golden_transfer_reverts_when_paused();
+}
+
+#[test]
+fn golden_transfer_from_finite_allowance_decrements() {
+    SUITE.golden_transfer_from_finite_allowance_decrements();
+}
+
+#[test]
+fn golden_transfer_from_infinite_allowance_not_decremented() {
+    SUITE.golden_transfer_from_infinite_allowance_not_decremented();
+}
+
+#[test]
+fn golden_transfer_from_reverts_insufficient_allowance() {
+    SUITE.golden_transfer_from_reverts_insufficient_allowance();
+}
+
+#[test]
+fn golden_transfer_from_unprivileged_enforces_executor_policy() {
+    SUITE.golden_transfer_from_unprivileged_enforces_executor_policy();
+}
+
+#[test]
+fn golden_approve_sets_allowance_and_emits() {
+    SUITE.golden_approve_sets_allowance_and_emits();
+}
+
+#[test]
+fn golden_approve_reverts_zero_spender() {
+    SUITE.golden_approve_reverts_zero_spender();
+}
+
+#[test]
+fn golden_mint_privileged_still_enforces_receiver_policy() {
+    SUITE.golden_mint_privileged_still_enforces_receiver_policy();
+}
+
+#[test]
+fn golden_mint_unprivileged_requires_role_and_policy() {
+    SUITE.golden_mint_unprivileged_requires_role_and_policy();
+}
+
+#[test]
+fn golden_mint_reverts_over_supply_cap() {
+    SUITE.golden_mint_reverts_over_supply_cap();
+}
+
+#[test]
+fn golden_burn_requires_role_then_reduces_supply() {
+    SUITE.golden_burn_requires_role_then_reduces_supply();
+}
+
+#[test]
+fn golden_burn_blocked_destroys_from_blocked_account() {
+    SUITE.golden_burn_blocked_destroys_from_blocked_account();
+}
+
+#[test]
+fn golden_burn_blocked_reverts_when_not_blocked() {
+    SUITE.golden_burn_blocked_reverts_when_not_blocked();
+}
+
+#[test]
+fn golden_transfer_reverts_zero_sender() {
+    SUITE.golden_transfer_reverts_zero_sender();
+}
+
+#[test]
+fn golden_transfer_from_reverts_zero_receiver() {
+    SUITE.golden_transfer_from_reverts_zero_receiver();
+}
+
+#[test]
+fn golden_transfer_from_reverts_zero_sender() {
+    SUITE.golden_transfer_from_reverts_zero_sender();
+}
+
+#[test]
+fn golden_approve_reverts_zero_approver() {
+    SUITE.golden_approve_reverts_zero_approver();
+}
+
+#[test]
+fn golden_mint_reverts_zero_receiver() {
+    SUITE.golden_mint_reverts_zero_receiver();
+}
+
+#[test]
+fn golden_burn_reverts_insufficient_balance() {
+    SUITE.golden_burn_reverts_insufficient_balance();
+}
+
+#[test]
+fn golden_burn_blocked_unprivileged_requires_role() {
+    SUITE.golden_burn_blocked_unprivileged_requires_role();
+}
 
 // --- fixtures ---------------------------------------------------------------
 
 const NAME: &str = "Base Dollar";
 const SYMBOL: &str = "bUSD";
 const CURRENCY: &str = "USD";
-const LOGIC: StablecoinV2 = StablecoinV2;
+const LOGIC: StablecoinV3 = StablecoinV3;
 
 // --- pinned storage hashes (bless with BLESS_GOLDEN=1; see module docs) --------
 //
-// These ops carry V1's unmodified body at V2 and storage is append-only, so their snapshots track
-// V1's — but pinned independently here: these goldens run `StorageFeatures::Cobalt` while the V1
-// suite runs Legacy, so an op that triggers Cobalt dynamic tail cleanup (name/symbol/contract-URI)
-// can diverge from its V1 pin. Re-blessing reflects the true Cobalt snapshot for each.
+// V3 is a behavior- and layout-preserving copy of V2, so these track V2's roots — but pinned
+// independently here: these goldens run `StorageFeatures::Cobalt` (inherited at Denim) while the
+// V1 suite runs Legacy, so an op that triggers Cobalt dynamic tail cleanup (name/symbol/contract-URI)
+// can diverge from its V1 pin. Re-blessing reflects the true Denim snapshot for each.
 
 const ROOT_FRESH: B256 = b256!("bf580eac849e894561daeeecac9e412373430ad50b65434c0dca29025b00fdd7");
 const ROOT_TRANSFER_WITH_MEMO: B256 =
@@ -96,7 +235,7 @@ const ROOT_SEIZE: B256 = b256!("9314f58649ea21b77a277a7ac8a0cd455286315bd0454fd7
 
 /// Fresh provider with an initialized `Base Dollar` stablecoin at [`TOKEN`].
 fn fresh() -> HashMapStorageProvider {
-    let mut storage = storage_at(BaseUpgrade::Cobalt);
+    let mut storage = storage_at(BaseUpgrade::Denim);
     StorageCtx::enter(&mut storage, |ctx| {
         let mut token = B20StablecoinStorage::from_address(TOKEN, ctx);
         token
@@ -115,9 +254,9 @@ crate::token_golden_harness! {
     storage: B20StablecoinStorage,
     token: B20StablecoinToken,
     versions: StablecoinVersions,
-    version: StablecoinVersion::V2,
-    upgrade: BaseUpgrade::Cobalt,
-    policy: PolicyVersion::V2,
+    version: StablecoinVersion::V3,
+    upgrade: BaseUpgrade::Denim,
+    policy: PolicyVersion::V3,
 }
 crate::unprivileged_revert_gas_harness!(B20StablecoinStorage);
 
@@ -127,7 +266,7 @@ fn domain_separator(storage: &mut HashMapStorageProvider) -> B256 {
         let token = B20StablecoinToken::with_storage_and_policy(
             B20StablecoinStorage::from_address(TOKEN, ctx),
             FakePolicyAccounting::new(),
-            PolicyVersion::V2,
+            PolicyVersion::V3,
         );
         LOGIC.domain_separator(&token, CHAIN_ID).unwrap()
     })
@@ -159,10 +298,10 @@ fn assert_unprivileged_requires_role(calldata: Vec<u8>, role: B256) {
 // ============================================================================
 
 #[test]
-fn resolver_activates_v2_at_cobalt() {
+fn resolver_activates_v3_from_denim() {
     assert_eq!(
-        StablecoinVersions::from_base_upgrade(BaseUpgrade::Cobalt),
-        Some(StablecoinVersion::V2)
+        StablecoinVersions::from_base_upgrade(BaseUpgrade::Denim),
+        Some(StablecoinVersion::V3)
     );
 }
 
@@ -175,12 +314,12 @@ fn dispatch_rejects_nonzero_value() {
         B20StablecoinToken::with_storage_and_policy(
             B20StablecoinStorage::from_address(TOKEN, ctx),
             FakePolicyAccounting::new(),
-            PolicyVersion::V2,
+            PolicyVersion::V3,
         )
         .dispatch_with_observer(
             ctx,
             &calldata,
-            BaseUpgrade::Cobalt,
+            BaseUpgrade::Denim,
             NoopPrecompileCallObserver,
         )
     })
@@ -191,18 +330,18 @@ fn dispatch_rejects_nonzero_value() {
 
 #[test]
 fn dispatch_reverts_when_uninitialized() {
-    let mut s = storage_at(BaseUpgrade::Cobalt);
+    let mut s = storage_at(BaseUpgrade::Denim);
     let calldata = IB20::balanceOfCall { account: ALICE }.abi_encode();
     let out = StorageCtx::enter(&mut s, |ctx| {
         B20StablecoinToken::with_storage_and_policy(
             B20StablecoinStorage::from_address(TOKEN, ctx),
             FakePolicyAccounting::new(),
-            PolicyVersion::V2,
+            PolicyVersion::V3,
         )
         .dispatch_with_observer(
             ctx,
             &calldata,
-            BaseUpgrade::Cobalt,
+            BaseUpgrade::Denim,
             NoopPrecompileCallObserver,
         )
     })
@@ -214,24 +353,62 @@ fn dispatch_reverts_when_uninitialized() {
 #[test]
 fn golden_dispatch_no_observer_wrapper_reverts_uninitialized() {
     // Exercises the no-observer `dispatch()` wrapper + the is_initialized=false gate.
-    let mut s = storage_at(BaseUpgrade::Cobalt);
+    let mut s = storage_at(BaseUpgrade::Denim);
     s.set_caller(ALICE);
     let calldata = IB20::balanceOfCall { account: ALICE }.abi_encode();
     let out = StorageCtx::enter(&mut s, |ctx| {
         B20StablecoinToken::with_storage_and_policy(
             B20StablecoinStorage::from_address(TOKEN, ctx),
             FakePolicyAccounting::new(),
-            PolicyVersion::V2,
+            PolicyVersion::V3,
         )
-        .dispatch(ctx, &calldata, BaseUpgrade::Cobalt)
+        .dispatch(ctx, &calldata, BaseUpgrade::Denim)
     })
     .expect("dispatch must not fatally error");
     assert!(out.is_revert());
 }
 
 // ============================================================================
-// transfer (behavior-preserving: V1 roots reused)
+// transfer
 // ============================================================================
+
+#[test]
+fn golden_transfer_unprivileged_enforces_executor_policy() {
+    let mut s = fresh();
+    seed(&mut s, |t| {
+        fund(t, ALICE, u(100));
+        t.set_policy_id(B20PolicyType::TransferExecutor.id(), POLICY_ID).unwrap();
+    });
+    let err = op(
+        &mut s,
+        ALICE,
+        FakePolicyAccounting::new(),
+        IB20::transferCall { to: BOB, amount: u(10) }.abi_encode(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        err,
+        BasePrecompileError::revert(IB20::PolicyForbids {
+            policyScope: B20PolicyType::TransferExecutor.id(),
+            policyId: POLICY_ID,
+        })
+    );
+}
+
+#[test]
+fn golden_transfer_reverts_token_receiver() {
+    let mut s = fresh();
+    seed(&mut s, |t| fund(t, ALICE, u(10)));
+    let err = op_privileged(
+        &mut s,
+        ALICE,
+        FakePolicyAccounting::new(),
+        IB20::transferCall { to: TOKEN, amount: u(1) }.abi_encode(),
+    )
+    .unwrap_err();
+    assert_eq!(err, BasePrecompileError::revert(IB20::InvalidReceiver { receiver: TOKEN }));
+    read(&mut s, |t| assert_eq!(t.balance_of(ALICE).unwrap(), u(10)));
+}
 
 #[test]
 fn golden_transfer_with_memo_emits_transfer_then_memo() {
@@ -252,9 +429,56 @@ fn golden_transfer_with_memo_emits_transfer_then_memo() {
     assert_root("transfer_with_memo", s, ROOT_TRANSFER_WITH_MEMO);
 }
 
+#[test]
+fn golden_transfer_with_memo_unprivileged_enforces_executor_policy() {
+    let mut s = fresh();
+    seed(&mut s, |t| {
+        fund(t, ALICE, u(100));
+        t.set_policy_id(B20PolicyType::TransferExecutor.id(), POLICY_ID).unwrap();
+    });
+    let err = op(
+        &mut s,
+        ALICE,
+        FakePolicyAccounting::new(),
+        IB20::transferWithMemoCall { to: BOB, amount: u(10), memo: MEMO }.abi_encode(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        err,
+        BasePrecompileError::revert(IB20::PolicyForbids {
+            policyScope: B20PolicyType::TransferExecutor.id(),
+            policyId: POLICY_ID,
+        })
+    );
+}
+
 // ============================================================================
-// transferFrom (behavior-preserving: V1 roots reused)
+// transferFrom
 // ============================================================================
+
+#[test]
+fn golden_transfer_from_self_unprivileged_enforces_executor_policy() {
+    let mut s = fresh();
+    seed(&mut s, |t| {
+        fund(t, ALICE, u(100));
+        t.set_allowance(ALICE, ALICE, u(10)).unwrap();
+        t.set_policy_id(B20PolicyType::TransferExecutor.id(), POLICY_ID).unwrap();
+    });
+    let err = op(
+        &mut s,
+        ALICE,
+        FakePolicyAccounting::new(),
+        IB20::transferFromCall { from: ALICE, to: BOB, amount: u(10) }.abi_encode(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        err,
+        BasePrecompileError::revert(IB20::PolicyForbids {
+            policyScope: B20PolicyType::TransferExecutor.id(),
+            policyId: POLICY_ID,
+        })
+    );
+}
 
 #[test]
 fn golden_transfer_from_with_memo() {
@@ -279,9 +503,60 @@ fn golden_transfer_from_with_memo() {
     assert_root("transfer_from_with_memo", s, ROOT_TRANSFER_FROM_WITH_MEMO);
 }
 
+#[test]
+fn golden_transfer_from_with_memo_self_unprivileged_enforces_executor_policy() {
+    let mut s = fresh();
+    seed(&mut s, |t| {
+        fund(t, ALICE, u(100));
+        t.set_allowance(ALICE, ALICE, u(10)).unwrap();
+        t.set_policy_id(B20PolicyType::TransferExecutor.id(), POLICY_ID).unwrap();
+    });
+    let err = op(
+        &mut s,
+        ALICE,
+        FakePolicyAccounting::new(),
+        IB20::transferFromWithMemoCall { from: ALICE, to: BOB, amount: u(10), memo: MEMO }
+            .abi_encode(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        err,
+        BasePrecompileError::revert(IB20::PolicyForbids {
+            policyScope: B20PolicyType::TransferExecutor.id(),
+            policyId: POLICY_ID,
+        })
+    );
+}
+
+#[test]
+fn golden_transfer_from_reverts_token_receiver_before_sender_validation() {
+    let mut s = fresh();
+    let err = op_privileged(
+        &mut s,
+        BOB,
+        FakePolicyAccounting::new(),
+        IB20::transferFromCall { from: Address::ZERO, to: TOKEN, amount: u(1) }.abi_encode(),
+    )
+    .unwrap_err();
+    assert_eq!(err, BasePrecompileError::revert(IB20::InvalidReceiver { receiver: TOKEN }));
+}
+
 // ============================================================================
 // mint (behavior-preserving: V1 roots reused)
 // ============================================================================
+
+#[test]
+fn golden_mint_reverts_token_receiver() {
+    let mut s = fresh();
+    let err = op_privileged(
+        &mut s,
+        ADMIN,
+        FakePolicyAccounting::new(),
+        IB20::mintCall { to: TOKEN, amount: u(1) }.abi_encode(),
+    )
+    .unwrap_err();
+    assert_eq!(err, BasePrecompileError::revert(IB20::InvalidReceiver { receiver: TOKEN }));
+}
 
 #[test]
 fn golden_mint_with_memo() {
@@ -405,6 +680,42 @@ fn golden_seize_reverts_zero_receiver() {
     )
     .unwrap_err();
     assert_eq!(err, BasePrecompileError::revert(IB20::InvalidReceiver { receiver: Address::ZERO }));
+}
+
+#[test]
+fn golden_seize_reverts_token_receiver_before_sender_validation() {
+    let mut s = fresh();
+    seed(&mut s, |t| give_role(t, B20TokenRole::Seize.id(), ADMIN));
+    let err = op(
+        &mut s,
+        ADMIN,
+        FakePolicyAccounting::new(),
+        IB20::seizeWithMemoCall { from: Address::ZERO, to: TOKEN, amount: u(1), memo: MEMO }
+            .abi_encode(),
+    )
+    .unwrap_err();
+    assert_eq!(err, BasePrecompileError::revert(IB20::InvalidReceiver { receiver: TOKEN }));
+}
+
+#[test]
+fn golden_seize_recovers_a_balance_from_token_source() {
+    let mut s = fresh();
+    seed(&mut s, |t| {
+        fund(t, TOKEN, u(10));
+        give_role(t, B20TokenRole::Seize.id(), ADMIN);
+        make_seizable(t);
+    });
+    op(
+        &mut s,
+        ADMIN,
+        seize_receiver_policy(BOB),
+        IB20::seizeWithMemoCall { from: TOKEN, to: BOB, amount: u(10), memo: MEMO }.abi_encode(),
+    )
+    .unwrap();
+    read(&mut s, |t| {
+        assert_eq!(t.balance_of(TOKEN).unwrap(), U256::ZERO);
+        assert_eq!(t.balance_of(BOB).unwrap(), u(10));
+    });
 }
 
 #[test]
@@ -1197,9 +1508,9 @@ fn golden_permit_charges_recovery_gas() {
         B20StablecoinToken::with_storage_and_policy(
             B20StablecoinStorage::from_address(TOKEN, ctx),
             FakePolicyAccounting::new(),
-            PolicyVersion::V2,
+            PolicyVersion::V3,
         )
-        .route(ctx, &calldata, StablecoinVersion::V2, true, NoopPrecompileCallObserver)
+        .route(ctx, &calldata, StablecoinVersion::V3, true, NoopPrecompileCallObserver)
     })
     .expect("permit must succeed");
     assert_eq!(s.gas_deducted(), 3000, "V2 permit must charge the fixed ECRECOVER-equivalent cost");
@@ -1759,7 +2070,9 @@ fn v2_op_coverage_checklist(call: IB20::IB20Calls, ext: IB20Stablecoin::IB20Stab
             golden_transfer_privileged,
             golden_transfer_unprivileged_allowed,
             golden_transfer_unprivileged_blocked_sender_reverts,
+            golden_transfer_unprivileged_enforces_executor_policy,
             golden_transfer_reverts_zero_receiver,
+            golden_transfer_reverts_token_receiver,
             golden_transfer_unprivileged_zero_receiver_storage_access,
             golden_transfer_reverts_insufficient_balance,
             golden_transfer_reverts_when_paused,
@@ -1770,7 +2083,9 @@ fn v2_op_coverage_checklist(call: IB20::IB20Calls, ext: IB20Stablecoin::IB20Stab
             golden_transfer_from_infinite_allowance_not_decremented,
             golden_transfer_from_reverts_insufficient_allowance,
             golden_transfer_from_unprivileged_enforces_executor_policy,
+            golden_transfer_from_self_unprivileged_enforces_executor_policy,
             golden_transfer_from_reverts_zero_receiver,
+            golden_transfer_from_reverts_token_receiver_before_sender_validation,
             golden_transfer_from_reverts_zero_sender,
         ]),
         C::approve(_) => covered(&[
@@ -1778,8 +2093,14 @@ fn v2_op_coverage_checklist(call: IB20::IB20Calls, ext: IB20Stablecoin::IB20Stab
             golden_approve_reverts_zero_spender,
             golden_approve_reverts_zero_approver,
         ]),
-        C::transferWithMemo(_) => covered(&[golden_transfer_with_memo_emits_transfer_then_memo]),
-        C::transferFromWithMemo(_) => covered(&[golden_transfer_from_with_memo]),
+        C::transferWithMemo(_) => covered(&[
+            golden_transfer_with_memo_emits_transfer_then_memo,
+            golden_transfer_with_memo_unprivileged_enforces_executor_policy,
+        ]),
+        C::transferFromWithMemo(_) => covered(&[
+            golden_transfer_from_with_memo,
+            golden_transfer_from_with_memo_self_unprivileged_enforces_executor_policy,
+        ]),
 
         // mint / burn
         C::mint(_) => covered(&[
@@ -1787,6 +2108,7 @@ fn v2_op_coverage_checklist(call: IB20::IB20Calls, ext: IB20Stablecoin::IB20Stab
             golden_mint_unprivileged_requires_role_and_policy,
             golden_mint_reverts_over_supply_cap,
             golden_mint_reverts_zero_receiver,
+            golden_mint_reverts_token_receiver,
         ]),
         C::mintWithMemo(_) => covered(&[golden_mint_with_memo]),
         C::burn(_) => covered(&[
@@ -1805,6 +2127,8 @@ fn v2_op_coverage_checklist(call: IB20::IB20Calls, ext: IB20Stablecoin::IB20Stab
             golden_seize_moves_balance_emits_transfer_memo_seized,
             golden_seize_reverts_missing_role,
             golden_seize_reverts_zero_receiver,
+            golden_seize_reverts_token_receiver_before_sender_validation,
+            golden_seize_recovers_a_balance_from_token_source,
             golden_seize_reverts_account_not_seizable,
             golden_seize_reverts_insufficient_balance,
             golden_seize_reverts_when_paused,
