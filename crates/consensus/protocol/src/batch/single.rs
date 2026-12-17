@@ -202,6 +202,11 @@ impl SingleBatch {
             if tx.as_ref().first() == Some(&(OpTxType::Deposit as u8)) {
                 return BatchValidity::Drop(BatchDropReason::DepositTransaction);
             }
+            if tx.first() == Some(&(OpTxType::Eip8141 as u8))
+                && !cfg.is_zenith_active(self.timestamp)
+            {
+                return BatchValidity::Drop(BatchDropReason::Eip8141PreZenith);
+            }
             // If isthmus is not active yet and the transaction is a 7702, drop the batch.
             if !cfg.is_feature_active_cascading(BaseFeature::Eip7702, self.timestamp)
                 && tx.as_ref().first() == Some(&(OpTxType::Eip7702 as u8))
@@ -623,6 +628,15 @@ mod tests {
     /// Checks a batch of the example transactions plus `extra` against a fresh safe head.
     #[rstest]
     #[case::full_txs(UpgradeConfig::default(), vec![], 1, 1, BatchValidity::Accept)]
+    #[case::eip8141_pre_zenith(
+        UpgradeConfig { base: BaseUpgradeConfig { zenith: Some(2), ..Default::default() }, ..Default::default() },
+        vec![Bytes::from(vec![OpTxType::Eip8141 as u8])], 1, 1,
+        BatchValidity::Drop(BatchDropReason::Eip8141PreZenith)
+    )]
+    #[case::eip8141_at_zenith(
+        UpgradeConfig { jovian_time: Some(0), base: BaseUpgradeConfig { zenith: Some(1), ..Default::default() }, ..Default::default() },
+        vec![Bytes::from(vec![OpTxType::Eip8141 as u8])], 1, 1, BatchValidity::Accept
+    )]
     #[case::eip7702_pre_isthmus(
         UpgradeConfig::default(),
         vec![eip_7702_tx_bytes()],

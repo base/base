@@ -208,8 +208,7 @@ Denim at block 25. Builder selection and block cadence change at Denim. Native
 payload building supports balance,
 storage, and block-number predicates; `flashblock_index` predicates are rejected.
 
-Everest enables gas-limit billing for non-deposit transactions (see
-`crates/common/evm/README.md`). Receipts report `gasUsed` equal to the gas
+Everest enables [Amsterdam execution](../../docs/guides/GLAMSTERDAM.md) and gas-limit billing for non-deposit transactions. Receipts report `gasUsed` equal to the gas
 limit, while `eth_estimateGas` keeps returning the metered need. Everest mode
 activates Everest at block 100:
 
@@ -229,7 +228,7 @@ separate Anvil/Nitro recipe and other devnet modes are unchanged.
 Everest leaves builder resource metering off by default. To opt in, run
 `L2_BUILDER_ENABLE_RESOURCE_METERING=true just devnet up everest`.
 
-Zenith is the permanently unscheduled, genesis-only gate for future hardfork feature testing.
+Zenith is the genesis-only gate for experimental [EIP-8141 frame transactions](../scripts/devnet/frames/README.md). It is unscheduled on mainnet and Sepolia.
 Zenith mode additionally activates Everest and Zenith at block 100:
 
 ```bash

@@ -25,7 +25,8 @@ use crate::forwarder::InsertValidatedTransaction;
 
 /// Pool transactions from one snapshot, ranked by the builder's tip ordering and sequenced by
 /// nonce lane.
-type Snapshot<T> = LaneScheduler<Arc<ValidPoolTransaction<T>>, Priority<u128>, Address>;
+type Snapshot<T> =
+    LaneScheduler<Arc<ValidPoolTransaction<T>>, Priority<alloy_primitives::U256>, Address>;
 
 /// The pool reads the forwarding reader makes.
 ///

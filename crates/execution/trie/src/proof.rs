@@ -1,25 +1,16 @@
 //! Provides proof operation implementations for [`BaseProofsStorage`].
 
-use alloy_primitives::{
-    Address, B256, Bytes, keccak256,
-    map::{B256Map, HashMap},
-};
+use alloy_primitives::{Address, B256, Bytes, keccak256, map::B256Map};
 use rayon::{iter::ParallelIterator, slice::ParallelSlice};
 use reth_db::DatabaseError;
 use reth_execution_errors::{StateProofError, StateRootError, StorageRootError, TrieWitnessError};
 use reth_trie::{
-    StateRoot, StorageRoot, TrieType,
-    hashed_cursor::HashedPostStateCursorFactory,
-    metrics::TrieRootMetrics,
-    proof::{self, Proof},
-    proof_v2::MultiProofCalculator,
-    trie_cursor::InMemoryTrieCursorFactory,
-    witness::TrieWitness,
+    StateRoot, StorageRoot, hashed_cursor::HashedPostStateCursorFactory,
+    proof_v2::MultiProofCalculator, trie_cursor::InMemoryTrieCursorFactory, witness::TrieWitness,
 };
 use reth_trie_common::{
-    AccountProof, DecodedMultiProofV2, ExecutionWitnessMode, HashedPostState,
-    HashedPostStateSorted, HashedStorage, MultiProof, MultiProofTargets, MultiProofTargetsV2,
-    StorageMultiProof, StorageProof, TrieInputSorted, updates::TrieUpdates,
+    AccountProof, DecodedMultiProofV2, ExecutionWitnessMode, HashedPostState, HashedStorage,
+    MultiProofTargetsV2, StorageMultiProof, StorageProof, TrieInputSorted, updates::TrieUpdates,
 };
 
 use crate::{
@@ -48,7 +39,7 @@ where
     )
 }
 
-/// Extends [`Proof`] with operations specific for working with [`BaseProofsStorage`].
+/// Extends [`MultiProofCalculator`] with operations specific for working with [`BaseProofsStorage`].
 pub trait DatabaseProof<'tx, S: BaseProofsStore + 'tx> {
     /// Generates the state proof for target account based on [`TrieInputSorted`].
     fn overlay_account_proof(
@@ -59,13 +50,13 @@ pub trait DatabaseProof<'tx, S: BaseProofsStore + 'tx> {
         slots: &[B256],
     ) -> Result<AccountProof, StateProofError>;
 
-    /// Generates the state [`MultiProof`] for target hashed account and storage keys.
+    /// Generates the state [`DecodedMultiProofV2`] for target hashed account and storage keys.
     fn overlay_multiproof(
         storage: &'tx BaseProofsStorage<S>,
         block_number: u64,
         input: TrieInputSorted,
-        targets: MultiProofTargets,
-    ) -> Result<MultiProof, StateProofError>;
+        targets: MultiProofTargetsV2,
+    ) -> Result<DecodedMultiProofV2, StateProofError>;
 
     /// Generates a decoded V2 multiproof for hashed account and storage targets.
     fn multiproof_v2(
@@ -76,7 +67,8 @@ pub trait DatabaseProof<'tx, S: BaseProofsStore + 'tx> {
 }
 
 impl<'tx, S> DatabaseProof<'tx, S>
-    for Proof<
+    for MultiProofCalculator<
+        'tx,
         BaseProofsTrieCursorFactory<'tx, 'tx, S>,
         BaseProofsHashedAccountCursorFactory<'tx, 'tx, S>,
     >
@@ -94,11 +86,12 @@ where
         let state_sorted = input.state;
         let tx = storage.ro_tx().map_err(Into::<DatabaseError>::into)?;
         let (trie_factory, hashed_factory) = from_tx(storage, &tx, block_number);
-        Proof::new(
+        MultiProofCalculator::new(
             InMemoryTrieCursorFactory::new(trie_factory, &nodes_sorted),
             HashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
+            input.prefix_sets.freeze(),
+            Default::default(),
         )
-        .with_prefix_sets_mut(input.prefix_sets)
         .account_proof(address, slots)
     }
 
@@ -106,17 +99,18 @@ where
         storage: &'tx BaseProofsStorage<S>,
         block_number: u64,
         input: TrieInputSorted,
-        targets: MultiProofTargets,
-    ) -> Result<MultiProof, StateProofError> {
+        targets: MultiProofTargetsV2,
+    ) -> Result<DecodedMultiProofV2, StateProofError> {
         let nodes_sorted = input.nodes;
         let state_sorted = input.state;
         let tx = storage.ro_tx().map_err(Into::<DatabaseError>::into)?;
         let (trie_factory, hashed_factory) = from_tx(storage, &tx, block_number);
-        Proof::new(
+        MultiProofCalculator::new(
             InMemoryTrieCursorFactory::new(trie_factory, &nodes_sorted),
             HashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
+            input.prefix_sets.freeze(),
+            Default::default(),
         )
-        .with_prefix_sets_mut(input.prefix_sets)
         .multiproof(targets)
     }
 
@@ -137,7 +131,7 @@ where
     }
 }
 
-/// Extends [`StorageProof`] with operations specific for working with [`BaseProofsStorage`].
+/// Extends [`MultiProofCalculator`] with operations specific for working with [`BaseProofsStorage`].
 pub trait DatabaseStorageProof<'tx, S: BaseProofsStore + 'tx> {
     /// Generates the storage proof for target slot based on [`TrieInputSorted`].
     fn overlay_storage_proof(
@@ -159,7 +153,8 @@ pub trait DatabaseStorageProof<'tx, S: BaseProofsStore + 'tx> {
 }
 
 impl<'tx, S> DatabaseStorageProof<'tx, S>
-    for proof::StorageProof<
+    for MultiProofCalculator<
+        'tx,
         BaseProofsTrieCursorFactory<'tx, 'tx, S>,
         BaseProofsHashedAccountCursorFactory<'tx, 'tx, S>,
     >
@@ -173,21 +168,14 @@ where
         slot: B256,
         hashed_storage: HashedStorage,
     ) -> Result<StorageProof, StateProofError> {
-        let hashed_address = keccak256(address);
-        let prefix_set = hashed_storage.construct_prefix_set();
-        let state_sorted = HashedPostStateSorted::new(
-            Default::default(),
-            HashMap::from_iter([(hashed_address, hashed_storage.into_sorted())]),
-        );
-        let tx = storage.ro_tx().map_err(Into::<DatabaseError>::into)?;
-        let (trie_factory, hashed_factory) = from_tx(storage, &tx, block_number);
-        proof::StorageProof::new(
-            trie_factory,
-            HashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
+        Ok(Self::overlay_storage_multiproof(
+            storage,
+            block_number,
             address,
-        )
-        .with_prefix_set_mut(prefix_set)
-        .storage_proof(slot)
+            &[slot],
+            hashed_storage,
+        )?
+        .storage_proof(slot)?)
     }
 
     fn overlay_storage_multiproof(
@@ -198,21 +186,18 @@ where
         hashed_storage: HashedStorage,
     ) -> Result<StorageMultiProof, StateProofError> {
         let hashed_address = keccak256(address);
-        let targets = slots.iter().map(keccak256).collect();
-        let prefix_set = hashed_storage.construct_prefix_set();
-        let state_sorted = HashedPostStateSorted::new(
-            Default::default(),
-            HashMap::from_iter([(hashed_address, hashed_storage.into_sorted())]),
+        let input = TrieInputSorted::from_state(
+            HashedPostState::from_hashed_storage(hashed_address, hashed_storage).into_sorted(),
         );
         let tx = storage.ro_tx().map_err(Into::<DatabaseError>::into)?;
         let (trie_factory, hashed_factory) = from_tx(storage, &tx, block_number);
-        proof::StorageProof::new(
-            trie_factory,
-            HashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
-            address,
+        MultiProofCalculator::new(
+            InMemoryTrieCursorFactory::new(trie_factory, &input.nodes),
+            HashedPostStateCursorFactory::new(hashed_factory, &input.state),
+            input.prefix_sets.freeze(),
+            Default::default(),
         )
-        .with_prefix_set_mut(prefix_set)
-        .storage_multiproof(targets)
+        .storage_multiproof(hashed_address, slots.iter().map(keccak256))
     }
 }
 
@@ -367,7 +352,6 @@ where
             HashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
             address,
             prefix_set,
-            TrieRootMetrics::new(TrieType::Custom("base_historical_proofs_storage")),
         )
         .root()
     }
@@ -448,17 +432,21 @@ where
         // and any error resurfaces from the witness itself. Each job proves a contiguous run of
         // sorted accounts so the trie paths they share are walked once per job.
         tracing::info_span!("witness_prewarm").in_scope(|| {
-            let mut accounts = target.multi_proof_targets().into_iter().collect::<Vec<_>>();
-            accounts.sort_unstable_by_key(|(hashed_address, _)| *hashed_address);
+            let mut accounts =
+                target.accounts.keys().chain(target.storages.keys()).copied().collect::<Vec<_>>();
+            accounts.sort_unstable();
+            accounts.dedup();
             let jobs = PREWARM_JOBS_PER_THREAD * rayon::current_num_threads();
             accounts.par_chunks(accounts.len().div_ceil(jobs).max(1)).for_each(|chunk| {
                 let mut targets = MultiProofTargetsV2::default();
-                for (hashed_address, slots) in chunk {
+                for hashed_address in chunk {
                     targets.account_targets.push((*hashed_address).into());
-                    if !slots.is_empty() {
+                    if let Some(storage) =
+                        target.storages.get(hashed_address).filter(|s| !s.storage.is_empty())
+                    {
                         targets.storage_targets.insert(
                             *hashed_address,
-                            slots.iter().copied().map(Into::into).collect(),
+                            storage.storage.keys().copied().map(Into::into).collect(),
                         );
                     }
                 }

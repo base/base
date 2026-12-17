@@ -1,7 +1,7 @@
 //! Verifies that the production overlay paths acquire exactly one MDBX
 //! read-only transaction per request.
 //!
-//! Each `Proof::overlay_*`, `TrieWitness::overlay_witness`, `StateRoot::overlay_*`,
+//! Each `MultiProofCalculator::overlay_*`, `TrieWitness::overlay_witness`, `StateRoot::overlay_*`,
 //! and `StorageRoot::overlay_root` call must acquire its own transaction at entry
 //! and reuse it across every internal cursor open. Acquiring more than one tx
 //! per request reintroduces the libmdbx `lck_rdt_lock` mutex contention that
@@ -17,10 +17,7 @@
 use std::sync::Arc;
 
 use alloy_eips::BlockNumHash;
-use alloy_primitives::{
-    Address, B256, U256, keccak256,
-    map::{B256Map, B256Set},
-};
+use alloy_primitives::{Address, B256, U256, keccak256};
 use base_execution_trie::{
     BaseProofsInitialStateStore, BaseProofsStorage, MdbxProofsStorage,
     provider::BaseProofsStateProviderRef,
@@ -31,8 +28,7 @@ use reth_provider::{
     noop::NoopProvider,
 };
 use reth_trie_common::{
-    ExecutionWitnessMode, HashedPostState, HashedStorage, MultiProofTargets, MultiProofTargetsV2,
-    TrieInputSorted,
+    ExecutionWitnessMode, HashedPostState, HashedStorage, MultiProofTargetsV2, TrieInputSorted,
 };
 use tempfile::TempDir;
 
@@ -98,16 +94,19 @@ fn setup() -> (TempDir, BaseProofsStorage<Arc<MdbxProofsStorage>>) {
     (dir, BaseProofsStorage::from(mdbx))
 }
 
-/// Builds [`MultiProofTargets`] covering every seeded account and slot so the
+/// Builds [`MultiProofTargetsV2`] covering every seeded account and slot so the
 /// overlay paths that take targets actually walk both account and storage
 /// tries multiple times per request.
-fn full_targets() -> MultiProofTargets {
-    let mut targets = B256Map::default();
+fn full_targets() -> MultiProofTargetsV2 {
+    let mut targets = MultiProofTargetsV2::default();
     for (address, slots) in seed_layout() {
-        let hashed_slots: B256Set = slots.iter().map(keccak256).collect();
-        targets.insert(keccak256(address), hashed_slots);
+        let hashed_address = keccak256(address);
+        targets.account_targets.push(hashed_address.into());
+        targets
+            .storage_targets
+            .insert(hashed_address, slots.iter().map(|slot| keccak256(slot).into()).collect());
     }
-    MultiProofTargets::from_iter(targets)
+    targets
 }
 
 /// Builds a [`HashedPostState`] referencing every seeded account and slot.
@@ -178,14 +177,7 @@ fn multiproof_acquires_one_tx_per_call() {
 fn multiproof_v2_uses_one_snapshot_and_matches_account_proofs() {
     let (_dir, storage) = setup();
     let provider = BaseProofsStateProviderRef::new(Box::<NoopProvider>::default(), &storage, 0);
-    let mut targets = MultiProofTargetsV2::default();
-    for (address, slots) in seed_layout() {
-        let hashed_address = keccak256(address);
-        targets.account_targets.push(hashed_address.into());
-        targets
-            .storage_targets
-            .insert(hashed_address, slots.iter().map(|slot| keccak256(slot).into()).collect());
-    }
+    let targets = full_targets();
     let mut proof = None;
     assert_tx_acquisitions(&storage, 1, "multiproof_v2", || {
         proof = Some(provider.multiproof_v2(targets, false).expect("multiproof_v2"));

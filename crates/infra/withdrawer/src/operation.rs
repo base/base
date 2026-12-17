@@ -1674,7 +1674,10 @@ mod tests {
                     assert_eq!(call.outputIndex, U256::ZERO);
                 }
                 assert_eq!(
-                    tx.signature().recover_address_from_prehash(&tx.signature_hash()).unwrap(),
+                    tx.signature()
+                        .expect("signed withdrawal")
+                        .recover_address_from_prehash(&tx.signature_hash())
+                        .unwrap(),
                     alloy_signer_local::PrivateKeySigner::from_bytes(&B256::repeat_byte(1))
                         .unwrap()
                         .address()

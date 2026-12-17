@@ -4,7 +4,7 @@ use core::convert::Infallible;
 
 use alloy_consensus::{SignableTransaction, error::ValueError, transaction::Recovered};
 use alloy_network::TxSigner;
-use alloy_primitives::Address;
+use alloy_primitives::{Address, Sealable};
 use alloy_signer::Signature;
 use base_common_consensus::{BaseTransactionInfo, BaseTxEnvelope};
 use base_common_evm2::BaseTxEnvelope as ExecutionTx;
@@ -85,6 +85,10 @@ impl TryIntoSimTx<BaseTxEnvelope> for BaseTransactionRequest {
             .build_typed_tx()
             .map_err(|request| ValueError::new(request, "Required fields missing"))?;
 
+        if let base_common_consensus::BaseTypedTransaction::Eip8141(frame) = tx {
+            return Ok(BaseTxEnvelope::Eip8141(frame.seal_slow()));
+        }
+
         // Create an empty signature for the transaction.
         let signature = Signature::new(Default::default(), Default::default(), false);
 
@@ -97,6 +101,19 @@ impl SignableTxRequest<BaseTxEnvelope> for BaseTransactionRequest {
         self,
         signer: impl TxSigner<Signature> + Send,
     ) -> Result<BaseTxEnvelope, SignTxRequestError> {
+        if self.as_ref().preferred_type().is_eip8141() {
+            // Reth signs proof placeholders rather than adding an outer signature.
+            let signed: alloy_consensus::EthereumTxEnvelope<alloy_consensus::TxEip4844> =
+                Into::<alloy_rpc_types_eth::TransactionRequest>::into(self)
+                    .try_build_and_sign(signer)
+                    .await?;
+            return match signed {
+                alloy_consensus::EthereumTxEnvelope::Eip8141(frame) => {
+                    Ok(BaseTxEnvelope::Eip8141(frame))
+                }
+                _ => Err(SignTxRequestError::InvalidTransactionRequest),
+            };
+        }
         let mut tx =
             self.build_typed_tx().map_err(|_| SignTxRequestError::InvalidTransactionRequest)?;
 

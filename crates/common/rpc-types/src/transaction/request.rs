@@ -12,7 +12,7 @@ use alloy_eips::{
 use alloy_network::TransactionBuilder;
 use alloy_network_primitives::TransactionBuilder7702;
 use alloy_primitives::{Address, B256, Bytes, ChainId, Signature, TxKind, U256};
-use alloy_rpc_types_eth::{AccessList, TransactionInput, TransactionRequest};
+use alloy_rpc_types_eth::{AccessList, FrameRequest, TransactionInput, TransactionRequest};
 use base_common_consensus::{BaseTxEnvelope, BaseTypedTransaction, TxDeposit};
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -52,8 +52,10 @@ impl<'de> Deserialize<'de> for BaseTransactionRequest {
             gas_price: Option<u128>,
             #[serde(default, with = "alloy_serde::quantity::opt")]
             max_fee_per_gas: Option<u128>,
-            #[serde(default, with = "alloy_serde::quantity::opt")]
-            max_priority_fee_per_gas: Option<u128>,
+            max_priority_fee_per_gas: Option<U256>,
+            nonce_keys: Option<Vec<U256>>,
+            frames: Option<Vec<FrameRequest>>,
+            max_fee: Option<U256>,
             #[serde(default, with = "alloy_serde::quantity::opt")]
             max_fee_per_blob_gas: Option<u128>,
             #[serde(default, with = "alloy_serde::quantity::opt")]
@@ -77,6 +79,18 @@ impl<'de> Deserialize<'de> for BaseTransactionRequest {
         }
 
         let wire = Wire::deserialize(deserializer)?;
+        let eip8141_priority_fee =
+            wire.max_priority_fee_per_gas.filter(|fee| *fee > U256::from(u128::MAX));
+        if eip8141_priority_fee.is_some()
+            && wire.transaction_type != Some(alloy_consensus::TxType::Eip8141 as u8)
+            && wire.max_fee.is_none()
+            && wire.frames.is_none()
+            && wire.nonce_keys.is_none()
+        {
+            return Err(serde::de::Error::custom(
+                "maxPriorityFeePerGas exceeds u128 for an ordinary transaction",
+            ));
+        }
         // Match Alloy: ignore incomplete sidecars, but reject ambiguous proof formats.
         let sidecar =
             match (wire.blobs, wire.commitments, wire.proofs, wire.cell_proofs) {
@@ -104,7 +118,13 @@ impl<'de> Deserialize<'de> for BaseTransactionRequest {
             to: wire.to,
             gas_price: wire.gas_price,
             max_fee_per_gas: wire.max_fee_per_gas,
-            max_priority_fee_per_gas: wire.max_priority_fee_per_gas,
+            max_priority_fee_per_gas: wire
+                .max_priority_fee_per_gas
+                .and_then(|fee| fee.try_into().ok()),
+            nonce_keys: wire.nonce_keys,
+            frames: wire.frames,
+            max_fee: wire.max_fee,
+            eip8141_priority_fee,
             max_fee_per_blob_gas: wire.max_fee_per_blob_gas,
             gas: wire.gas,
             value: wire.value,
@@ -242,6 +262,7 @@ impl BaseTransactionRequest {
                     input: tx.input,
                 }))
             }
+            TypedTransaction::Eip8141(tx) => Ok(BaseTypedTransaction::Eip8141(tx)),
             TypedTransaction::Eip7702(tx) => Ok(BaseTypedTransaction::Eip7702(tx)),
         }
     }
@@ -308,6 +329,7 @@ impl From<BaseTypedTransaction> for BaseTransactionRequest {
             BaseTypedTransaction::Eip2930(tx) => Into::<TransactionRequest>::into(tx).into(),
             BaseTypedTransaction::Eip1559(tx) => Into::<TransactionRequest>::into(tx).into(),
             BaseTypedTransaction::Eip7702(tx) => Into::<TransactionRequest>::into(tx).into(),
+            BaseTypedTransaction::Eip8141(tx) => Into::<TransactionRequest>::into(tx).into(),
             BaseTypedTransaction::Deposit(tx) => tx.into(),
         }
     }
@@ -320,6 +342,7 @@ impl From<BaseTxEnvelope> for BaseTransactionRequest {
             BaseTxEnvelope::Eip2930(tx) => tx.into(),
             BaseTxEnvelope::Eip1559(tx) => tx.into(),
             BaseTxEnvelope::Eip7702(tx) => tx.into(),
+            BaseTxEnvelope::Eip8141(tx) => Into::<TransactionRequest>::into(tx.into_inner()).into(),
             BaseTxEnvelope::Deposit(tx) => tx.into(),
         }
     }
@@ -480,6 +503,10 @@ mod tests {
             blob_versioned_hashes: Some(vec![B256::repeat_byte(0x05)]),
             sidecar: Some(sidecar),
             authorization_list: Some(Vec::new()),
+            nonce_keys: None,
+            frames: None,
+            max_fee: None,
+            eip8141_priority_fee: None,
         };
         BaseTransactionRequest { inner }
     }
@@ -501,6 +528,29 @@ mod tests {
             let json = serde_json::to_string(&request).unwrap();
             assert_eq!(serde_json::from_str::<BaseTransactionRequest>(&json).unwrap(), request);
         }
+    }
+
+    #[test]
+    fn frame_request_preserves_full_width_fees() {
+        let mut request = BaseTransactionRequest::default().from(SENDER).nonce(0).chain_id(8453);
+        request.inner.frames = Some(vec![alloy_eips::eip8141::Frame::default().into()]);
+        request.inner.nonce_keys = Some(Vec::new());
+        request.inner.max_fee = Some(U256::MAX);
+        request.inner.eip8141_priority_fee = Some(U256::MAX);
+        let json = serde_json::to_value(&request).unwrap();
+        let decoded: BaseTransactionRequest = serde_json::from_value(json).unwrap();
+        assert_eq!(decoded, request);
+        let BaseTypedTransaction::Eip8141(tx) = decoded.build_typed_tx().unwrap() else {
+            panic!("expected frame transaction")
+        };
+        assert_eq!(tx.sender, SENDER);
+        assert_eq!(tx.fees.max_priority_fee_per_gas, U256::MAX);
+        assert!(
+            serde_json::from_value::<BaseTransactionRequest>(
+                json!({"maxPriorityFeePerGas": U256::MAX})
+            )
+            .is_err()
+        );
     }
 
     #[test]

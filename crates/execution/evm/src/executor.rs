@@ -1,7 +1,7 @@
 use alloc::{boxed::Box, sync::Arc};
 use core::fmt;
 
-use alloy_consensus::{Eip658Value, Receipt};
+use alloy_consensus::{Eip658Value, Receipt, Transaction};
 use alloy_eip7928::{BlockAccessIndex, BlockAccessList};
 use base_common_chains::{BaseFeature, BaseUpgrade, Upgrades};
 use base_common_consensus::{BaseReceipt, BaseTransactionSigned, OpTxType};
@@ -19,6 +19,7 @@ use evm2::{
             commit_detached_transaction, execute_transaction_without_commit, map_transaction_error,
         },
     },
+    ethereum::eip8141::FrameGas,
     evm::Bal,
 };
 use reth_evm::{
@@ -171,7 +172,18 @@ impl<'a, R: BaseReceiptBuilder, S: Upgrades> BlockExecutor for BaseBlockExecutor
             ));
         }
         let deposit = env.is_deposit();
-        if !deposit || self.active(BaseFeature::DepositGasAccounting) {
+        if let Some(frame) =
+            env.frame_transaction().filter(|_| self.evm().version().feature(EvmFeatures::EIP8141))
+        {
+            let gas = FrameGas::calculate(frame, self.evm().version())
+                .map_err(|err| map_transaction_error(err, tx.tx().tx_hash()))?;
+            self.gas.validate_frame(self.evm(), gas).map_err(|err| {
+                BlockValidationError::TransactionGasLimitMoreThanAvailableBlockGas {
+                    transaction_gas_limit: err.transaction_gas_limit,
+                    block_available_gas: err.block_available_gas,
+                }
+            })?;
+        } else if !deposit || self.active(BaseFeature::DepositGasAccounting) {
             self.validate_transaction_gas_limit(env.gas_limit())?;
         }
         if !deposit && !self.fees_loaded {
@@ -257,6 +269,13 @@ impl<'a, R: BaseReceiptBuilder, S: Upgrades> BlockExecutor for BaseBlockExecutor
         );
         self.output.gas_used = self.gas.gas_used();
         self.output.blob_gas_used = self.output.blob_gas_used.saturating_add(output.footprint);
+        if output.ty == OpTxType::Eip8141 {
+            let frame = result.frame.expect("frame handler produces native receipt data");
+            self.output
+                .receipts
+                .push(BaseReceipt::Eip8141(frame.into_receipt(cumulative_gas_used).into()));
+            return Ok(gas);
+        }
         let version = (output.ty == OpTxType::Deposit
             && self.active(BaseFeature::DepositReceiptVersion))
         .then_some(1);

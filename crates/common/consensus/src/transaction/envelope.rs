@@ -1,6 +1,8 @@
+#[cfg(feature = "k256")]
+use alloy_consensus::transaction::SignerRecoverable;
 use alloy_consensus::{
     Extended, InMemorySize, Sealable, Sealed, SignableTransaction, Signed, TransactionEnvelope,
-    TxEip1559, TxEip2930, TxEip7702, TxEnvelope, TxLegacy,
+    TxEip1559, TxEip2930, TxEip7702, TxEip8141, TxEnvelope, TxLegacy,
     error::ValueError,
     transaction::{TransactionInfo, TxHashRef},
 };
@@ -36,6 +38,9 @@ pub enum BaseTxEnvelope {
     /// A [`TxEip7702`] tagged with type 4.
     #[envelope(ty = 4)]
     Eip7702(Signed<TxEip7702>),
+    /// A frame transaction with an explicit sender and no outer signature.
+    #[envelope(ty = 6)]
+    Eip8141(Sealed<TxEip8141>),
     /// A [`TxDeposit`] tagged with type 0x7E.
     #[envelope(ty = 126)]
     #[serde(serialize_with = "crate::serde_deposit_tx_rpc")]
@@ -139,6 +144,7 @@ impl From<Signed<BaseTypedTransaction>> for BaseTxEnvelope {
                 let tx = Signed::new_unchecked(tx_eip7702, sig, hash);
                 Self::Eip7702(tx)
             }
+            BaseTypedTransaction::Eip8141(tx) => Self::Eip8141(Sealed::new_unchecked(tx, hash)),
             BaseTypedTransaction::Deposit(tx) => Self::Deposit(Sealed::new_unchecked(tx, hash)),
         }
     }
@@ -185,6 +191,7 @@ impl From<BaseTxEnvelope> for alloy_rpc_types_eth::TransactionRequest {
             BaseTxEnvelope::Eip2930(tx) => tx.into_parts().0.into(),
             BaseTxEnvelope::Eip1559(tx) => tx.into_parts().0.into(),
             BaseTxEnvelope::Eip7702(tx) => tx.into_parts().0.into(),
+            BaseTxEnvelope::Eip8141(tx) => tx.into_inner().into(),
             BaseTxEnvelope::Deposit(tx) => tx.into_inner().into(),
             BaseTxEnvelope::Legacy(tx) => tx.into_parts().0.into(),
         }
@@ -245,6 +252,19 @@ impl BaseTxEnvelope {
         transaction.into_signed(signature).into()
     }
 
+    /// Returns true for EIP-8141 frame transactions.
+    pub const fn is_eip8141(&self) -> bool {
+        matches!(self, Self::Eip8141(_))
+    }
+
+    /// Returns the frame transaction, if present.
+    pub const fn as_eip8141(&self) -> Option<&Sealed<TxEip8141>> {
+        match self {
+            Self::Eip8141(tx) => Some(tx),
+            _ => None,
+        }
+    }
+
     /// Returns true if the transaction is a legacy transaction.
     #[inline]
     pub const fn is_legacy(&self) -> bool {
@@ -275,13 +295,19 @@ impl BaseTxEnvelope {
     /// Attempts to convert the envelope into the pooled variant.
     ///
     /// Returns an error if the envelope's variant is incompatible with the pooled format:
-    /// [`TxDeposit`].
+    /// [`TxDeposit`] or a frame transaction with blobs.
     pub fn try_into_pooled(self) -> Result<BasePooledTransaction, ValueError<Self>> {
         match self {
             Self::Legacy(tx) => Ok(tx.into()),
             Self::Eip2930(tx) => Ok(tx.into()),
             Self::Eip1559(tx) => Ok(tx.into()),
             Self::Eip7702(tx) => Ok(tx.into()),
+            Self::Eip8141(tx) if tx.blob_versioned_hashes.is_empty() => {
+                Ok(BasePooledTransaction::Eip8141(tx))
+            }
+            tx @ Self::Eip8141(_) => {
+                Err(ValueError::new_static(tx, "Base does not support blob frame transactions"))
+            }
             Self::Deposit(tx) => {
                 Err(ValueError::new(tx.into(), "Deposit transactions cannot be pooled"))
             }
@@ -291,7 +317,7 @@ impl BaseTxEnvelope {
     /// Attempts to convert the envelope into the ethereum pooled variant.
     ///
     /// Returns an error if the envelope's variant is incompatible with the pooled format:
-    /// [`TxDeposit`].
+    /// [`TxDeposit`] or a frame transaction with blobs.
     pub fn try_into_eth_pooled(
         self,
     ) -> Result<alloy_consensus::transaction::PooledTransaction, ValueError<Self>> {
@@ -307,6 +333,7 @@ impl BaseTxEnvelope {
             Self::Eip2930(tx) => Ok(tx.into()),
             Self::Eip1559(tx) => Ok(tx.into()),
             Self::Eip7702(tx) => Ok(tx.into()),
+            Self::Eip8141(tx) => Ok(TxEnvelope::Eip8141(tx)),
             tx @ Self::Deposit(_) => Err(ValueError::new(
                 tx,
                 "Deposit transactions cannot be converted to ethereum transaction",
@@ -333,36 +360,38 @@ impl BaseTxEnvelope {
     /// Attempts to convert an ethereum [`TxEnvelope`] into the L2 variant.
     ///
     /// Returns the given envelope as error if [`BaseTxEnvelope`] doesn't support the variant
-    /// (EIP-4844)
+    /// (EIP-4844 or a frame transaction with blobs)
     #[allow(clippy::result_large_err)]
     pub fn try_from_eth_envelope(tx: TxEnvelope) -> Result<Self, TxEnvelope> {
         match tx {
             TxEnvelope::Legacy(tx) => Ok(tx.into()),
             TxEnvelope::Eip2930(tx) => Ok(tx.into()),
             TxEnvelope::Eip1559(tx) => Ok(tx.into()),
-            tx @ TxEnvelope::Eip4844(_) => Err(tx),
             TxEnvelope::Eip7702(tx) => Ok(tx.into()),
+            TxEnvelope::Eip8141(tx) if tx.blob_versioned_hashes.is_empty() => Ok(Self::Eip8141(tx)),
+            tx @ (TxEnvelope::Eip4844(_) | TxEnvelope::Eip8141(_)) => Err(tx),
         }
     }
 
-    /// Returns mutable access to the input bytes.
+    /// Returns mutable access to the input bytes, or `None` for frame transactions.
     ///
     /// Caution: modifying this will cause side-effects on the hash.
     #[doc(hidden)]
-    pub const fn input_mut(&mut self) -> &mut Bytes {
-        match self {
+    pub const fn input_mut(&mut self) -> Option<&mut Bytes> {
+        Some(match self {
+            Self::Eip8141(_) => return None,
             Self::Eip1559(tx) => &mut tx.tx_mut().input,
             Self::Eip2930(tx) => &mut tx.tx_mut().input,
             Self::Legacy(tx) => &mut tx.tx_mut().input,
             Self::Eip7702(tx) => &mut tx.tx_mut().input,
             Self::Deposit(tx) => &mut tx.inner_mut().input,
-        }
+        })
     }
 
     /// Attempts to convert an ethereum [`TxEnvelope`] into the L2 variant.
     ///
     /// Returns the given envelope as error if [`BaseTxEnvelope`] doesn't support the variant
-    /// (EIP-4844)
+    /// (EIP-4844 or a frame transaction with blobs)
     #[cfg(feature = "alloy-compat")]
     #[allow(clippy::result_large_err)]
     pub fn try_from_any_envelope(
@@ -424,14 +453,14 @@ impl BaseTxEnvelope {
 
     /// Return the reference to signature.
     ///
-    /// Returns `None` if this is a deposit variant.
+    /// Returns `None` for deposits and frame transactions.
     pub const fn signature(&self) -> Option<&Signature> {
         match self {
             Self::Legacy(tx) => Some(tx.signature()),
             Self::Eip2930(tx) => Some(tx.signature()),
             Self::Eip1559(tx) => Some(tx.signature()),
             Self::Eip7702(tx) => Some(tx.signature()),
-            Self::Deposit(_) => None,
+            Self::Deposit(_) | Self::Eip8141(_) => None,
         }
     }
 
@@ -442,6 +471,7 @@ impl BaseTxEnvelope {
             Self::Eip2930(_) => OpTxType::Eip2930,
             Self::Eip1559(_) => OpTxType::Eip1559,
             Self::Eip7702(_) => OpTxType::Eip7702,
+            Self::Eip8141(_) => OpTxType::Eip8141,
             Self::Deposit(_) => OpTxType::Deposit,
         }
     }
@@ -453,6 +483,7 @@ impl BaseTxEnvelope {
             Self::Eip1559(tx) => tx.hash(),
             Self::Eip2930(tx) => tx.hash(),
             Self::Eip7702(tx) => tx.hash(),
+            Self::Eip8141(tx) => tx.hash_ref(),
             Self::Deposit(tx) => tx.hash_ref(),
         }
     }
@@ -469,6 +500,7 @@ impl BaseTxEnvelope {
             Self::Eip2930(t) => t.eip2718_encoded_length(),
             Self::Eip1559(t) => t.eip2718_encoded_length(),
             Self::Eip7702(t) => t.eip2718_encoded_length(),
+            Self::Eip8141(t) => t.encode_2718_len(),
             Self::Deposit(t) => t.eip2718_encoded_length(),
         }
     }
@@ -481,49 +513,39 @@ impl TxHashRef for BaseTxEnvelope {
 }
 
 #[cfg(feature = "k256")]
-impl alloy_consensus::transaction::SignerRecoverable for BaseTxEnvelope {
+impl SignerRecoverable for BaseTxEnvelope {
     fn recover_signer(
         &self,
     ) -> Result<alloy_primitives::Address, alloy_consensus::crypto::RecoveryError> {
-        let signature_hash = match self {
-            Self::Legacy(tx) => tx.signature_hash(),
-            Self::Eip2930(tx) => tx.signature_hash(),
-            Self::Eip1559(tx) => tx.signature_hash(),
-            Self::Eip7702(tx) => tx.signature_hash(),
-            // The Deposit transaction does not have a signature. Directly return the
-            // `from` address.
-            Self::Deposit(tx) => return Ok(tx.from),
-        };
-        let signature = match self {
-            Self::Legacy(tx) => tx.signature(),
-            Self::Eip2930(tx) => tx.signature(),
-            Self::Eip1559(tx) => tx.signature(),
-            Self::Eip7702(tx) => tx.signature(),
-            Self::Deposit(_) => unreachable!("Deposit transactions should not be handled here"),
-        };
-        alloy_consensus::crypto::secp256k1::recover_signer(signature, signature_hash)
+        match self {
+            Self::Legacy(tx) => SignerRecoverable::recover_signer(tx),
+            Self::Eip2930(tx) => SignerRecoverable::recover_signer(tx),
+            Self::Eip1559(tx) => SignerRecoverable::recover_signer(tx),
+            Self::Eip7702(tx) => SignerRecoverable::recover_signer(tx),
+            Self::Eip8141(tx) => tx
+                .blob_versioned_hashes
+                .is_empty()
+                .then_some(tx.sender)
+                .ok_or_else(alloy_consensus::crypto::RecoveryError::new),
+            Self::Deposit(tx) => Ok(tx.from),
+        }
     }
 
     fn recover_signer_unchecked(
         &self,
     ) -> Result<alloy_primitives::Address, alloy_consensus::crypto::RecoveryError> {
-        let signature_hash = match self {
-            Self::Legacy(tx) => tx.signature_hash(),
-            Self::Eip2930(tx) => tx.signature_hash(),
-            Self::Eip1559(tx) => tx.signature_hash(),
-            Self::Eip7702(tx) => tx.signature_hash(),
-            // The Deposit transaction does not have a signature. Directly return the
-            // `from` address.
-            Self::Deposit(tx) => return Ok(tx.from),
-        };
-        let signature = match self {
-            Self::Legacy(tx) => tx.signature(),
-            Self::Eip2930(tx) => tx.signature(),
-            Self::Eip1559(tx) => tx.signature(),
-            Self::Eip7702(tx) => tx.signature(),
-            Self::Deposit(_) => unreachable!("Deposit transactions should not be handled here"),
-        };
-        alloy_consensus::crypto::secp256k1::recover_signer_unchecked(signature, signature_hash)
+        match self {
+            Self::Legacy(tx) => tx.recover_signer_unchecked(),
+            Self::Eip2930(tx) => tx.recover_signer_unchecked(),
+            Self::Eip1559(tx) => tx.recover_signer_unchecked(),
+            Self::Eip7702(tx) => tx.recover_signer_unchecked(),
+            Self::Eip8141(tx) => tx
+                .blob_versioned_hashes
+                .is_empty()
+                .then_some(tx.sender)
+                .ok_or_else(alloy_consensus::crypto::RecoveryError::new),
+            Self::Deposit(tx) => Ok(tx.from),
+        }
     }
 
     fn recover_unchecked_with_buf(
@@ -531,18 +553,15 @@ impl alloy_consensus::transaction::SignerRecoverable for BaseTxEnvelope {
         buf: &mut alloc::vec::Vec<u8>,
     ) -> Result<alloy_primitives::Address, alloy_consensus::crypto::RecoveryError> {
         match self {
-            Self::Legacy(tx) => {
-                alloy_consensus::transaction::SignerRecoverable::recover_unchecked_with_buf(tx, buf)
-            }
-            Self::Eip2930(tx) => {
-                alloy_consensus::transaction::SignerRecoverable::recover_unchecked_with_buf(tx, buf)
-            }
-            Self::Eip1559(tx) => {
-                alloy_consensus::transaction::SignerRecoverable::recover_unchecked_with_buf(tx, buf)
-            }
-            Self::Eip7702(tx) => {
-                alloy_consensus::transaction::SignerRecoverable::recover_unchecked_with_buf(tx, buf)
-            }
+            Self::Legacy(tx) => tx.recover_unchecked_with_buf(buf),
+            Self::Eip2930(tx) => tx.recover_unchecked_with_buf(buf),
+            Self::Eip1559(tx) => tx.recover_unchecked_with_buf(buf),
+            Self::Eip7702(tx) => tx.recover_unchecked_with_buf(buf),
+            Self::Eip8141(tx) => tx
+                .blob_versioned_hashes
+                .is_empty()
+                .then_some(tx.sender)
+                .ok_or_else(alloy_consensus::crypto::RecoveryError::new),
             Self::Deposit(tx) => Ok(tx.from),
         }
     }
@@ -553,7 +572,7 @@ impl alloy_consensus::transaction::SignerRecoverable for BaseTxEnvelope {
 pub(super) mod serde_bincode_compat {
     use alloy_consensus::{
         Sealed, Signed,
-        transaction::serde_bincode_compat::{TxEip1559, TxEip2930, TxEip7702, TxLegacy},
+        transaction::serde_bincode_compat::{TxEip1559, TxEip2930, TxEip7702, TxEip8141, TxLegacy},
     };
     use alloy_primitives::{B256, Signature};
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -599,6 +618,8 @@ pub(super) mod serde_bincode_compat {
             /// Borrowed deposit transaction data.
             transaction: TxDeposit<'a>,
         },
+        /// Frame transaction with no outer signature.
+        Eip8141(TxEip8141<'a>),
     }
 
     impl<'a> From<&'a super::BaseTxEnvelope> for BaseTxEnvelope<'a> {
@@ -620,6 +641,7 @@ pub(super) mod serde_bincode_compat {
                     signature: *signed_7702.signature(),
                     transaction: signed_7702.tx().into(),
                 },
+                super::BaseTxEnvelope::Eip8141(tx) => Self::Eip8141(tx.inner().into()),
                 super::BaseTxEnvelope::Deposit(sealed_deposit) => Self::Deposit {
                     hash: sealed_deposit.seal(),
                     transaction: sealed_deposit.inner().into(),
@@ -643,6 +665,7 @@ pub(super) mod serde_bincode_compat {
                 BaseTxEnvelope::Eip7702 { signature, transaction } => {
                     Self::Eip7702(Signed::new_unhashed(transaction.into(), signature))
                 }
+                BaseTxEnvelope::Eip8141(tx) => Self::Eip8141(Sealed::new(tx.into())),
                 BaseTxEnvelope::Deposit { hash, transaction } => {
                     Self::Deposit(Sealed::new_unchecked(transaction.into(), hash))
                 }
@@ -715,6 +738,7 @@ impl InMemorySize for BaseTxEnvelope {
             Self::Eip2930(tx) => tx.size(),
             Self::Eip1559(tx) => tx.size(),
             Self::Eip7702(tx) => tx.size(),
+            Self::Eip8141(tx) => tx.inner().size(),
             Self::Deposit(tx) => tx.size(),
         }
     }
@@ -725,10 +749,90 @@ mod tests {
     use alloc::vec;
 
     use alloy_consensus::{SignableTransaction, Transaction};
+    use alloy_eips::eip8141::Frame;
     use alloy_primitives::{Address, Bytes, Signature, TxKind, U256, hex};
+    #[cfg(feature = "reth")]
+    use reth_codecs::Compact;
 
     use super::*;
     use crate::test_utils::sample_deposit;
+
+    /// ethereum/execution-specs f3ca78c8393dc172aa26a4bce905dd209c48f240,
+    /// `tests/bogota/eip8141_frame_transactions/transaction_hash_vectors.json`.
+    #[test]
+    fn upstream_frame_hash_vectors() {
+        let cases: alloc::vec::Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("../../tests/fixtures/eip8141.json")).unwrap();
+        for case in cases {
+            let raw = hex::decode(case["rawTransaction"].as_str().unwrap()).unwrap();
+            let envelope = crate::decode_2718_canonical::<BaseTxEnvelope>(&raw).unwrap();
+            let frame = envelope.as_eip8141().unwrap();
+            assert_eq!(
+                frame.signature_hash(),
+                case["sigHash"].as_str().unwrap().parse::<B256>().unwrap()
+            );
+            assert_eq!(
+                envelope.tx_hash(),
+                case["txHash"].as_str().unwrap().parse::<B256>().unwrap()
+            );
+            assert_eq!(envelope.encoded_2718(), raw);
+            #[cfg(feature = "reth")]
+            {
+                let mut bytes = vec![];
+                let len = envelope.to_compact(&mut bytes);
+                let (decoded, rest) = BaseTxEnvelope::from_compact(&bytes, len);
+                assert!(rest.is_empty());
+                assert_eq!(decoded.encoded_2718(), raw);
+                assert_eq!(decoded.tx_hash(), envelope.tx_hash());
+            }
+        }
+    }
+
+    #[test]
+    fn frame_roundtrip_preserves_identity_without_outer_signature() {
+        let sender = Address::repeat_byte(0x42);
+        let tx = TxEip8141 { sender, frames: vec![Frame::default()], ..Default::default() };
+        let encoded = tx.encoded_2718();
+        let envelope = crate::decode_2718_canonical::<BaseTxEnvelope>(&encoded).unwrap();
+        assert_eq!(envelope.tx_type(), OpTxType::Eip8141);
+        assert_eq!(envelope.tx_hash(), tx.tx_hash());
+        assert_eq!(envelope.trie_hash(), alloy_primitives::keccak256(&encoded));
+        assert!(envelope.signature().is_none());
+        let pooled = envelope.clone().try_into_pooled().unwrap();
+        assert_eq!(pooled.encoded_2718(), encoded);
+        assert_eq!(pooled.signature_hash(), tx.signature_hash());
+        assert!(pooled.signature().is_none());
+        assert_eq!(BaseTxEnvelope::try_from(pooled.clone().into_envelope()).unwrap(), envelope);
+        #[cfg(feature = "k256")]
+        {
+            assert_eq!(envelope.recover_signer().unwrap(), sender);
+            assert_eq!(pooled.recover_signer_unchecked().unwrap(), sender);
+            assert_eq!(pooled.recover_unchecked_with_buf(&mut vec![]).unwrap(), sender);
+        }
+        #[cfg(feature = "reth")]
+        {
+            let mut buf = vec![];
+            let len = envelope.to_compact(&mut buf);
+            let (decoded, rest) = BaseTxEnvelope::from_compact(&buf, len);
+            assert!(rest.is_empty());
+            assert_eq!(decoded, envelope);
+        }
+    }
+
+    #[test]
+    fn blob_frame_is_not_supported_on_base() {
+        let tx = TxEip8141 {
+            frames: vec![Frame::default()],
+            blob_versioned_hashes: vec![B256::repeat_byte(1)],
+            ..Default::default()
+        }
+        .seal_slow();
+        assert!(BaseTxEnvelope::try_from(TxEnvelope::Eip8141(tx.clone())).is_err());
+        let envelope = BaseTxEnvelope::Eip8141(tx);
+        #[cfg(feature = "k256")]
+        assert!(envelope.recover_signer().is_err());
+        assert!(envelope.try_into_pooled().is_err());
+    }
 
     #[test]
     fn test_tx_gas_limit() {

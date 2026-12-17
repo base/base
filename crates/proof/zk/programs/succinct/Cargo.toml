@@ -44,7 +44,7 @@ sp1-lib = { version = "=6.10.0", features = ["verify"] }
 sp1-zkvm = { version = "=6.10.0", features = ["verify"] }
 
 # alloy (must match root Cargo.toml versions)
-alloy-consensus = { version = "2.0.5", default-features = false }
+alloy-consensus = { version = "=2.8.0", default-features = false }
 alloy-sol-types = { version = "1.6.0", default-features = false }
 alloy-primitives = { version = "1.6.0", default-features = false }
 
@@ -79,3 +79,20 @@ k256 = { git = "https://github.com/sp1-patches/elliptic-curves", tag = "patch-k2
 substrate-bn = { git = "https://github.com/sp1-patches/bn", tag = "patch-0.6.0-sp1-6.10.0-substrate-bn" }
 sha2 = { git = "https://github.com/sp1-patches/RustCrypto-hashes", package = "sha2", tag = "patch-sha2-0.10.9-sp1-6.10.0" }
 sha3 = { git = "https://github.com/sp1-patches/RustCrypto-hashes", package = "sha3", tag = "patch-sha3-0.10.8-sp1-6.10.0" }
+
+# Match the Hegota devnet patches in Reth.
+alloy-eips = { git = "https://github.com/Rimeeeeee/alloy", rev = "d5c05b5ad6db86a38604eff0a8d9728b2ef75411" }
+alloy-serde = { git = "https://github.com/Rimeeeeee/alloy", rev = "d5c05b5ad6db86a38604eff0a8d9728b2ef75411" }
+alloy-eip7928 = { git = "https://github.com/Rimeeeeee/eips", rev = "dc2aebc693a67edd80999ce21ef22b5667625330" }
+alloy-eip8141 = { git = "https://github.com/Rimeeeeee/eips", rev = "dc2aebc693a67edd80999ce21ef22b5667625330" }
+alloy-genesis = { git = "https://github.com/Rimeeeeee/alloy", rev = "d5c05b5ad6db86a38604eff0a8d9728b2ef75411" }
+reth-codecs = { git = "https://github.com/Rimeeeeee/reth-core", rev = "6aa587c7f23c44e9b3130dbc574617a0fd15a9f8" }
+alloy-consensus = { git = "https://github.com/Rimeeeeee/alloy", rev = "d5c05b5ad6db86a38604eff0a8d9728b2ef75411" }
+alloy-tx-macros = { git = "https://github.com/Rimeeeeee/alloy", rev = "d5c05b5ad6db86a38604eff0a8d9728b2ef75411" }
+alloy-consensus-any = { git = "https://github.com/Rimeeeeee/alloy", rev = "d5c05b5ad6db86a38604eff0a8d9728b2ef75411" }
+alloy-rpc-types-eth = { git = "https://github.com/Rimeeeeee/alloy", rev = "d5c05b5ad6db86a38604eff0a8d9728b2ef75411" }
+reth-codecs-derive = { git = "https://github.com/Rimeeeeee/reth-core", rev = "6aa587c7f23c44e9b3130dbc574617a0fd15a9f8" }
+alloy-rpc-types-engine = { git = "https://github.com/Rimeeeeee/alloy", rev = "d5c05b5ad6db86a38604eff0a8d9728b2ef75411" }
+alloy-network-primitives = { git = "https://github.com/Rimeeeeee/alloy", rev = "d5c05b5ad6db86a38604eff0a8d9728b2ef75411" }
+reth-zstd-compressors = { git = "https://github.com/Rimeeeeee/reth-core", rev = "6aa587c7f23c44e9b3130dbc574617a0fd15a9f8" }
+reth-primitives-traits = { git = "https://github.com/Rimeeeeee/reth-core", rev = "6aa587c7f23c44e9b3130dbc574617a0fd15a9f8" }

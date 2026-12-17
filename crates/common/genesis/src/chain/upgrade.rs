@@ -136,8 +136,8 @@ impl BaseUpgrade {
     ///
     /// These are the upgrades that participate in the Reth/EVM2 hardfork schedule. Excludes the
     /// contract-only [`Delta`](Self::Delta) and [`PectraBlobSchedule`](Self::PectraBlobSchedule)
-    /// upgrades, and [`Zenith`](Self::Zenith), which does not yet change EVM execution.
-    pub const EXECUTION_VARIANTS: [Self; 14] = [
+    /// upgrades. Zenith is execution-only and remains genesis-configurable.
+    pub const EXECUTION_VARIANTS: [Self; 15] = [
         Self::Bedrock,
         Self::Regolith,
         Self::Canyon,
@@ -152,6 +152,7 @@ impl BaseUpgrade {
         Self::Cobalt,
         Self::Denim,
         Self::Everest,
+        Self::Zenith,
     ];
 
     /// The contract-backed upgrade set, in activation order.
@@ -215,7 +216,8 @@ impl BaseUpgrade {
             Self::Cobalt => 11,
             Self::Denim => 12,
             Self::Everest => 13,
-            Self::Delta | Self::PectraBlobSchedule | Self::Zenith => return None,
+            Self::Zenith => 14,
+            Self::Delta | Self::PectraBlobSchedule => return None,
         })
     }
 
@@ -254,6 +256,7 @@ impl BaseUpgrade {
             Self::Isthmus => Some(EthereumHardfork::Prague),
             Self::Azul => Some(EthereumHardfork::Osaka),
             Self::Everest => Some(EthereumHardfork::Amsterdam),
+            Self::Zenith => Some(EthereumHardfork::Bogota),
             _ => None,
         }
     }
@@ -266,6 +269,7 @@ impl BaseUpgrade {
             EthereumHardfork::Prague => Some(Self::Isthmus),
             EthereumHardfork::Osaka => Some(Self::Azul),
             EthereumHardfork::Amsterdam => Some(Self::Everest),
+            EthereumHardfork::Bogota => Some(Self::Zenith),
             _ => None,
         }
     }

@@ -1,8 +1,8 @@
 //! Base transaction envelope for EVM2.
 
-use alloy_consensus::Transaction;
 #[cfg(feature = "reth")]
 use alloy_consensus::transaction::Recovered;
+use alloy_consensus::{Transaction, TxEip8141};
 #[cfg(feature = "reth")]
 use alloy_eips::eip2718::WithEncoded;
 use alloy_eips::{
@@ -40,6 +40,7 @@ impl BaseTxEnvelope {
             ConsensusTx::Eip2930(tx) => TxEnvelope::Eip2930(tx.tx().clone()),
             ConsensusTx::Eip1559(tx) => TxEnvelope::Eip1559(tx.tx().clone()),
             ConsensusTx::Eip7702(tx) => TxEnvelope::from(tx.tx().clone()),
+            ConsensusTx::Eip8141(tx) => TxEnvelope::Eip8141(tx.inner().clone()),
             ConsensusTx::Deposit(tx) => return Self::Deposit(tx.inner().clone()),
         };
         Self::standard(
@@ -175,6 +176,45 @@ impl reth_evm::TransactionEnvMut for BaseTxEnvelope {
 }
 
 impl Transaction for BaseTxEnvelope {
+    fn frame_transaction(&self) -> Option<&TxEip8141> {
+        self.as_standard()?.as_eip8141()
+    }
+
+    fn max_fee_per_gas_u256(&self) -> U256 {
+        match self {
+            Self::Deposit(tx) => tx.max_fee_per_gas_u256(),
+            Self::Standard { tx, .. } => tx.max_fee_per_gas_u256(),
+        }
+    }
+
+    fn max_priority_fee_per_gas_u256(&self) -> Option<U256> {
+        match self {
+            Self::Deposit(tx) => tx.max_priority_fee_per_gas_u256(),
+            Self::Standard { tx, .. } => tx.max_priority_fee_per_gas_u256(),
+        }
+    }
+
+    fn max_fee_per_blob_gas_u256(&self) -> Option<U256> {
+        match self {
+            Self::Deposit(tx) => tx.max_fee_per_blob_gas_u256(),
+            Self::Standard { tx, .. } => tx.max_fee_per_blob_gas_u256(),
+        }
+    }
+
+    fn priority_fee_or_price_u256(&self) -> U256 {
+        match self {
+            Self::Deposit(tx) => tx.priority_fee_or_price_u256(),
+            Self::Standard { tx, .. } => tx.priority_fee_or_price_u256(),
+        }
+    }
+
+    fn effective_gas_price_u256(&self, base_fee: Option<u64>) -> U256 {
+        match self {
+            Self::Deposit(tx) => tx.effective_gas_price_u256(base_fee),
+            Self::Standard { tx, .. } => tx.effective_gas_price_u256(base_fee),
+        }
+    }
+
     fn chain_id(&self) -> Option<ChainId> {
         match self {
             Self::Deposit(tx) => tx.chain_id(),

@@ -1303,6 +1303,10 @@ where
         transactions
     }
 
+    fn max_tx_input_bytes(&self) -> usize {
+        self.protocol_pool.max_tx_input_bytes()
+    }
+
     fn get_pooled_transaction_elements(
         &self,
         tx_hashes: Vec<TxHash>,
@@ -1821,6 +1825,10 @@ where
     fn set_block_info(&self, info: BlockInfo) {
         self.protocol_pool.set_block_info(info);
         self.sync_base_fee();
+    }
+
+    async fn revalidate_frame_transactions(&self) {
+        self.protocol_pool.revalidate_frame_transactions().await;
     }
 
     fn on_canonical_state_change(
@@ -2365,7 +2373,7 @@ mod tests {
         let tx = TxEip1559 {
             chain_id: test_chain_id(),
             nonce,
-            gas_limit: if input.is_empty() { 50_000 } else { 100_000 },
+            gas_limit: 50_000 + 64 * input.len() as u64,
             max_fee_per_gas,
             max_priority_fee_per_gas,
             to: TxKind::Call(Address::repeat_byte(0xEE)),
@@ -5839,7 +5847,7 @@ mod tests {
         let (pool, client) = build_integration_pool();
         let pool = pool.with_validity_pool_limits(ValidityPoolLimits::inherit().with_max_txs(1));
         let incumbent = add(&pool, validity_1559(&funded_signer(&client), 0, 10_000)).await;
-        let (processor, sender) = BatchTxProcessor::new(pool.clone(), 8);
+        let (processor, sender) = BatchTxProcessor::new(pool.clone(), 8, Default::default());
         tokio::spawn(processor);
 
         // One batch holds a diagnosed and an undiagnosed rejection: each keeps its own error.
@@ -5931,7 +5939,7 @@ mod tests {
         /// Lowest tip a resident pays.
         const MIN_RESIDENT_TIP: u128 = 100_000;
         /// Gas limit of every generated transaction: enough for the largest challenger.
-        const GAS_LIMIT: u64 = 50_000;
+        const GAS_LIMIT: u64 = 50_000 + 64 * 2_000;
         /// Balance that backs every transaction a sender can pool.
         const AMPLE_BALANCE: u64 = 1_000_000_000_000_000_000;
 

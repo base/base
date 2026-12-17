@@ -39,6 +39,7 @@ impl BaseEvmTypes {
 mod tests {
     use alloc::{vec, vec::Vec};
 
+    use alloy_eips::eip8141::{LEANSPHINCS_VERIFIER, SECP256K1_VERIFIER};
     use alloy_primitives::address;
     use base_common_genesis::BaseUpgrade;
     use base_common_precompiles::{
@@ -75,6 +76,17 @@ mod tests {
             InMemoryDB::default(),
             Precompiles::base(spec.into()),
         )
+    }
+
+    #[test]
+    fn protocol_verifiers_are_not_callable_precompiles() {
+        // Bogota dispatches these inside PROOF frames only, never via the warm CALL table.
+        for upgrade in [BaseUpgrade::Everest, BaseUpgrade::Zenith] {
+            let precompiles = BaseEvmTypes::precompiles(BaseSpecId::new(upgrade));
+            for address in [SECP256K1_VERIFIER, LEANSPHINCS_VERIFIER] {
+                assert!(!precompiles.contains(&address));
+            }
+        }
     }
 
     #[test]

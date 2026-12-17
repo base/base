@@ -7,7 +7,7 @@ use alloy_consensus::Transaction;
 use alloy_eips::eip2718::Encodable2718;
 use alloy_primitives::{Address, Bytes, Signature, U256, bytes};
 use alloy_rlp::{Buf, Decodable, Encodable};
-use base_common_consensus::{BaseTxEnvelope, OpTxType};
+use base_common_consensus::{BaseTxEnvelope, OpTxType, decode_2718_canonical};
 
 use crate::{
     SpanBatchBits, SpanBatchElement, SpanBatchError, SpanBatchTransactionData, SpanDecodingError,
@@ -294,8 +294,16 @@ impl SpanBatchTransactions {
         let offset = self.total_block_tx_count;
 
         for i in 0..total_block_tx_count {
-            let tx_enveloped = BaseTxEnvelope::decode(&mut txs[i as usize].as_ref())
-                .map_err(|_| SpanBatchError::Decoding(SpanDecodingError::InvalidTransactionData))?;
+            let raw = &txs[i as usize];
+            let tx_enveloped = if raw.first() == Some(&(OpTxType::Eip8141 as u8)) {
+                decode_2718_canonical::<BaseTxEnvelope>(raw).map_err(|_| {
+                    SpanBatchError::Decoding(SpanDecodingError::InvalidTransactionData)
+                })?
+            } else {
+                BaseTxEnvelope::decode(&mut raw.as_ref()).map_err(|_| {
+                    SpanBatchError::Decoding(SpanDecodingError::InvalidTransactionData)
+                })?
+            };
             let span_batch_tx = SpanBatchTransactionData::try_from(&tx_enveloped)?;
             let tx_type = tx_enveloped.tx_type();
 
@@ -338,6 +346,15 @@ impl SpanBatchTransactions {
                         ));
                     }
                     (*sig, tx.to(), tx.nonce(), tx.gas_limit())
+                }
+                BaseTxEnvelope::Eip8141(tx) => {
+                    if tx.chain_id != chain_id {
+                        return Err(SpanBatchError::Decoding(
+                            SpanDecodingError::InvalidTransactionData,
+                        ));
+                    }
+                    // Frame authorization lives in the frames, not an outer signature.
+                    (Signature::new(U256::ZERO, U256::ZERO, false), None, tx.nonce, tx.gas_limit())
                 }
                 BaseTxEnvelope::Deposit(_) => {
                     return Err(SpanBatchError::Decoding(

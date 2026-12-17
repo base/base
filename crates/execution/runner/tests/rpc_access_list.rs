@@ -14,27 +14,24 @@ use serde_json::{Value, json};
 /// Gas limit of every probe call.
 const CALL_GAS_LIMIT: u64 = 100_000;
 
-/// Reads slot 0, then reads slot 1 only if less than 75 695 gas is left (`0x0127af`).
-///
-/// Without an access list 76 893 gas is left at the check, so only slot 0 is read. With slot 0
-/// listed the intrinsic gas grows by 4 300 (2 400 for the account, 1 900 for the slot) while
-/// the read gets 2 000 cheaper, leaving 74 593 gas, so slot 1 is read as well.
-const GAS_GATED_SECOND_READ: &str = "0x600054505a620127af11600e57005b6001545000";
+/// Amsterdam prices a zero-value call at 15k and adds 64 gas per access-list byte.
+const CALL_BASE: u64 = 15_000;
+const LIST_ADDRESS: u64 = 2_900 + 20 * 64;
+const LIST_SLOT: u64 = 2_000 + 32 * 64;
 
-/// Gas a call to [`GAS_GATED_SECOND_READ`] meters with slots 0 and 1 listed: 21 000 base,
-/// 2 400 for the account and 1 900 per slot, then two warm reads (100 each) and 32 gas of other
-/// opcodes along the branch.
-const GAS_GATED_SECOND_READ_LISTED_GAS: u64 = 21_000 + 2_400 + 2 * 1_900 + 2 * 100 + 32;
+/// Read slot 1 only below 80,000 gas: listing slot 0 drops the gas remaining
+/// after its read from 82,893 to 76,665 despite the warm read discount.
+const GAS_GATED_SECOND_READ: &str = "0x600054505a6201388011600e57005b6001545000";
 
-/// Reads slot 0 only if more than 77 000 gas is left (`0x012cc8`).
-///
-/// Without an access list 78 998 gas is left at the check, so slot 0 is read. With slot 0 listed
-/// the intrinsic gas grows by 4 300, leaving 74 698 gas, so slot 0 is no longer read.
+/// Both slots listed, two warm reads and 32 gas of other opcodes.
+const GAS_GATED_SECOND_READ_LISTED_GAS: u64 =
+    CALL_BASE + LIST_ADDRESS + 2 * LIST_SLOT + 2 * 100 + 32;
+
+/// Read slot 0 only above 77,000 gas: attaching the list drops gas from 84,998 to 76,770.
 const GAS_GATED_READ: &str = "0x5a62012cc810600a57005b6000545000";
 
-/// Gas a call to [`GAS_GATED_READ`] meters with slot 0 listed: 21 000 base, 2 400 for the
-/// account, 1 900 for the slot and 21 gas of opcodes on the path that skips the read.
-const GAS_GATED_READ_LISTED_GAS: u64 = 21_000 + 2_400 + 1_900 + 21;
+/// The listed path skips the read and spends 21 gas on other opcodes.
+const GAS_GATED_READ_LISTED_GAS: u64 = CALL_BASE + LIST_ADDRESS + LIST_SLOT + 21;
 
 async fn everest_harness() -> eyre::Result<TestHarness> {
     TestHarness::builder()

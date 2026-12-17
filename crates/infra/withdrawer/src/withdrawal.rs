@@ -141,7 +141,7 @@ impl Withdrawal {
     /// Extracts all message passer withdrawals in receipt log order, including deposit receipts.
     pub fn from_receipt(receipt: &BaseTransactionReceipt) -> Result<Vec<Self>, WithdrawalError> {
         let mut withdrawals = Vec::new();
-        for log in &receipt.inner.inner.receipt.as_receipt().logs {
+        for log in alloy_consensus::TxReceipt::logs(&receipt.inner.inner.receipt) {
             if log.address() != Predeploys::L2_TO_L1_MESSAGE_PASSER
                 || log.topics().first() != Some(&MessagePassed::SIGNATURE_HASH)
             {

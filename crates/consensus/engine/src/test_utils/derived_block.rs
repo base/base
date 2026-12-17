@@ -26,7 +26,7 @@ pub const fn rpc_transaction(tx: BaseTxEnvelope, block_number: u64) -> BaseTrans
             block_hash: None,
             block_number: Some(block_number),
             block_timestamp: None,
-            effective_gas_price: Some(0),
+            effective_gas_price: Some(alloy_primitives::U256::ZERO),
             transaction_index: Some(0),
         },
         block_timestamp_ms: None,

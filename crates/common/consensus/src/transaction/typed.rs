@@ -1,9 +1,10 @@
 use alloy_consensus::{
-    InMemorySize, SignableTransaction, Signed, TxEip1559, TxEip2930, TxEip7702, TxLegacy,
-    Typed2718, TypedTransaction, error::ValueError, transaction::RlpEcdsaEncodableTx,
+    InMemorySize, SignableTransaction, Signed, TxEip1559, TxEip2930, TxEip7702, TxEip8141,
+    TxLegacy, Typed2718, TypedTransaction, error::ValueError, transaction::RlpEcdsaEncodableTx,
 };
 use alloy_eips::Encodable2718;
 use alloy_primitives::{B256, ChainId, Signature, TxHash, bytes::BufMut};
+use alloy_rlp::{Encodable, Header};
 
 pub use crate::transaction::envelope::BaseTypedTransaction;
 use crate::{BaseTxEnvelope, OpTxType, TxDeposit};
@@ -32,6 +33,12 @@ impl From<TxEip7702> for BaseTypedTransaction {
     }
 }
 
+impl From<TxEip8141> for BaseTypedTransaction {
+    fn from(tx: TxEip8141) -> Self {
+        Self::Eip8141(tx)
+    }
+}
+
 impl From<TxDeposit> for BaseTypedTransaction {
     fn from(tx: TxDeposit) -> Self {
         Self::Deposit(tx)
@@ -45,6 +52,7 @@ impl From<BaseTxEnvelope> for BaseTypedTransaction {
             BaseTxEnvelope::Eip2930(tx) => Self::Eip2930(tx.strip_signature()),
             BaseTxEnvelope::Eip1559(tx) => Self::Eip1559(tx.strip_signature()),
             BaseTxEnvelope::Eip7702(tx) => Self::Eip7702(tx.strip_signature()),
+            BaseTxEnvelope::Eip8141(tx) => Self::Eip8141(tx.into_inner()),
             BaseTxEnvelope::Deposit(tx) => Self::Deposit(tx.into_inner()),
         }
     }
@@ -58,6 +66,7 @@ impl From<BaseTypedTransaction> for alloy_rpc_types_eth::TransactionRequest {
             BaseTypedTransaction::Eip2930(tx) => tx.into(),
             BaseTypedTransaction::Eip1559(tx) => tx.into(),
             BaseTypedTransaction::Eip7702(tx) => tx.into(),
+            BaseTypedTransaction::Eip8141(tx) => tx.into(),
             BaseTypedTransaction::Deposit(tx) => tx.into(),
         }
     }
@@ -71,6 +80,7 @@ impl BaseTypedTransaction {
             Self::Eip2930(_) => OpTxType::Eip2930,
             Self::Eip1559(_) => OpTxType::Eip1559,
             Self::Eip7702(_) => OpTxType::Eip7702,
+            Self::Eip8141(_) => OpTxType::Eip8141,
             Self::Deposit(_) => OpTxType::Deposit,
         }
     }
@@ -84,6 +94,7 @@ impl BaseTypedTransaction {
             Self::Eip2930(tx) => Some(tx.signature_hash()),
             Self::Eip1559(tx) => Some(tx.signature_hash()),
             Self::Eip7702(tx) => Some(tx.signature_hash()),
+            Self::Eip8141(tx) => Some(tx.signature_hash()),
             Self::Deposit(_) => None,
         }
     }
@@ -127,20 +138,21 @@ impl BaseTypedTransaction {
 
     /// Calculate the transaction hash for the given signature.
     ///
-    /// Note: Returns the regular tx hash if this is a deposit variant
+    /// Note: Returns the regular tx hash for deposits and frame transactions
     pub fn tx_hash(&self, signature: &Signature) -> TxHash {
         match self {
             Self::Legacy(tx) => tx.tx_hash(signature),
             Self::Eip2930(tx) => tx.tx_hash(signature),
             Self::Eip1559(tx) => tx.tx_hash(signature),
             Self::Eip7702(tx) => tx.tx_hash(signature),
+            Self::Eip8141(tx) => tx.tx_hash(),
             Self::Deposit(tx) => tx.tx_hash(),
         }
     }
 
     /// Convenience function to convert this typed transaction into an [`BaseTxEnvelope`].
     ///
-    /// Note: If this is a [`BaseTypedTransaction::Deposit`] variant, the signature will be ignored.
+    /// Note: For deposits and frame transactions, the signature will be ignored.
     pub fn into_envelope(self, signature: Signature) -> BaseTxEnvelope {
         self.into_signed(signature).into()
     }
@@ -155,6 +167,7 @@ impl BaseTypedTransaction {
             Self::Eip2930(tx) => Ok(tx.into()),
             Self::Eip1559(tx) => Ok(tx.into()),
             Self::Eip7702(tx) => Ok(tx.into()),
+            Self::Eip8141(tx) => Ok(tx.into()),
             tx @ Self::Deposit(_) => Err(ValueError::new(
                 tx,
                 "Deposit transactions cannot be converted to ethereum transaction",
@@ -164,12 +177,32 @@ impl BaseTypedTransaction {
 }
 
 impl RlpEcdsaEncodableTx for BaseTypedTransaction {
+    // The ECDSA defaults append v/r/s even when a frame has no outer signature.
+    fn rlp_header_signed(&self, signature: &Signature) -> Header {
+        if let Self::Eip8141(tx) = self {
+            return tx.rlp_header();
+        }
+        let payload_length =
+            self.rlp_encoded_fields_length() + signature.rlp_rs_len() + signature.v().length();
+        Header { list: true, payload_length }
+    }
+
+    fn rlp_encode_signed(&self, signature: &Signature, out: &mut dyn BufMut) {
+        if let Self::Eip8141(tx) = self {
+            return tx.rlp_encode(out);
+        }
+        self.rlp_header_signed(signature).encode(out);
+        self.rlp_encode_fields(out);
+        signature.write_rlp_vrs(out, signature.v());
+    }
+
     fn rlp_encoded_fields_length(&self) -> usize {
         match self {
             Self::Legacy(tx) => tx.rlp_encoded_fields_length(),
             Self::Eip2930(tx) => tx.rlp_encoded_fields_length(),
             Self::Eip1559(tx) => tx.rlp_encoded_fields_length(),
             Self::Eip7702(tx) => tx.rlp_encoded_fields_length(),
+            Self::Eip8141(tx) => tx.rlp_encoded_fields_length(),
             Self::Deposit(tx) => tx.rlp_encoded_fields_length(),
         }
     }
@@ -180,6 +213,7 @@ impl RlpEcdsaEncodableTx for BaseTypedTransaction {
             Self::Eip2930(tx) => tx.rlp_encode_fields(out),
             Self::Eip1559(tx) => tx.rlp_encode_fields(out),
             Self::Eip7702(tx) => tx.rlp_encode_fields(out),
+            Self::Eip8141(tx) => tx.rlp_encode_fields(out),
             Self::Deposit(tx) => tx.rlp_encode_fields(out),
         }
     }
@@ -190,6 +224,7 @@ impl RlpEcdsaEncodableTx for BaseTypedTransaction {
             Self::Eip2930(tx) => tx.eip2718_encode_with_type(signature, tx.ty(), out),
             Self::Eip1559(tx) => tx.eip2718_encode_with_type(signature, tx.ty(), out),
             Self::Eip7702(tx) => tx.eip2718_encode_with_type(signature, tx.ty(), out),
+            Self::Eip8141(tx) => tx.encode_2718(out),
             Self::Deposit(tx) => tx.encode_2718(out),
         }
     }
@@ -200,6 +235,7 @@ impl RlpEcdsaEncodableTx for BaseTypedTransaction {
             Self::Eip2930(tx) => tx.eip2718_encode(signature, out),
             Self::Eip1559(tx) => tx.eip2718_encode(signature, out),
             Self::Eip7702(tx) => tx.eip2718_encode(signature, out),
+            Self::Eip8141(tx) => tx.encode_2718(out),
             Self::Deposit(tx) => tx.encode_2718(out),
         }
     }
@@ -210,6 +246,7 @@ impl RlpEcdsaEncodableTx for BaseTypedTransaction {
             Self::Eip2930(tx) => tx.network_encode_with_type(signature, tx.ty(), out),
             Self::Eip1559(tx) => tx.network_encode_with_type(signature, tx.ty(), out),
             Self::Eip7702(tx) => tx.network_encode_with_type(signature, tx.ty(), out),
+            Self::Eip8141(tx) => tx.network_encode(out),
             Self::Deposit(tx) => tx.network_encode(out),
         }
     }
@@ -220,6 +257,7 @@ impl RlpEcdsaEncodableTx for BaseTypedTransaction {
             Self::Eip2930(tx) => tx.network_encode(signature, out),
             Self::Eip1559(tx) => tx.network_encode(signature, out),
             Self::Eip7702(tx) => tx.network_encode(signature, out),
+            Self::Eip8141(tx) => tx.network_encode(out),
             Self::Deposit(tx) => tx.network_encode(out),
         }
     }
@@ -230,6 +268,7 @@ impl RlpEcdsaEncodableTx for BaseTypedTransaction {
             Self::Eip2930(tx) => tx.tx_hash_with_type(signature, tx.ty()),
             Self::Eip1559(tx) => tx.tx_hash_with_type(signature, tx.ty()),
             Self::Eip7702(tx) => tx.tx_hash_with_type(signature, tx.ty()),
+            Self::Eip8141(tx) => tx.tx_hash(),
             Self::Deposit(tx) => tx.tx_hash(),
         }
     }
@@ -240,6 +279,7 @@ impl RlpEcdsaEncodableTx for BaseTypedTransaction {
             Self::Eip2930(tx) => tx.tx_hash(signature),
             Self::Eip1559(tx) => tx.tx_hash(signature),
             Self::Eip7702(tx) => tx.tx_hash(signature),
+            Self::Eip8141(tx) => tx.tx_hash(),
             Self::Deposit(tx) => tx.tx_hash(),
         }
     }
@@ -252,6 +292,7 @@ impl SignableTransaction<Signature> for BaseTypedTransaction {
             Self::Eip2930(tx) => tx.set_chain_id(chain_id),
             Self::Eip1559(tx) => tx.set_chain_id(chain_id),
             Self::Eip7702(tx) => tx.set_chain_id(chain_id),
+            Self::Eip8141(tx) => tx.chain_id = chain_id,
             Self::Deposit(_) => {}
         }
     }
@@ -262,6 +303,7 @@ impl SignableTransaction<Signature> for BaseTypedTransaction {
             Self::Eip2930(tx) => tx.encode_for_signing(out),
             Self::Eip1559(tx) => tx.encode_for_signing(out),
             Self::Eip7702(tx) => tx.encode_for_signing(out),
+            Self::Eip8141(tx) => tx.encode_for_signing(out),
             Self::Deposit(_) => {}
         }
     }
@@ -272,6 +314,7 @@ impl SignableTransaction<Signature> for BaseTypedTransaction {
             Self::Eip2930(tx) => tx.payload_len_for_signature(),
             Self::Eip1559(tx) => tx.payload_len_for_signature(),
             Self::Eip7702(tx) => tx.payload_len_for_signature(),
+            Self::Eip8141(tx) => tx.payload_len_for_signature(),
             Self::Deposit(_) => 0,
         }
     }
@@ -292,6 +335,7 @@ impl InMemorySize for BaseTypedTransaction {
             Self::Eip2930(tx) => tx.size(),
             Self::Eip1559(tx) => tx.size(),
             Self::Eip7702(tx) => tx.size(),
+            Self::Eip8141(tx) => tx.size(),
             Self::Deposit(tx) => tx.size(),
         }
     }

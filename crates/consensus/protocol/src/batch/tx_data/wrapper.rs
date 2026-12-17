@@ -1,7 +1,7 @@
 //! This module contains the top level span batch transaction data type.
 
-use alloy_consensus::Transaction;
-use alloy_primitives::{Address, Signature, U256};
+use alloy_consensus::{Transaction, TxEip8141};
+use alloy_primitives::{Address, Sealed, Signature, U256};
 use alloy_rlp::{Bytes, Decodable, Encodable};
 use base_common_consensus::{BaseTxEnvelope, OpTxType};
 
@@ -22,6 +22,9 @@ pub enum SpanBatchTransactionData {
     Eip1559(SpanBatchEip1559TransactionData),
     /// EIP-7702 transaction data.
     Eip7702(SpanBatchEip7702TransactionData),
+    /// Full devnet-0 frame transaction body: neither calldata nor a single gas limit
+    /// can represent the ordered frames and their independent gas budgets.
+    Eip8141(TxEip8141),
 }
 
 impl Encodable for SpanBatchTransactionData {
@@ -36,6 +39,10 @@ impl Encodable for SpanBatchTransactionData {
             }
             Self::Eip1559(data) => {
                 out.put_u8(OpTxType::Eip1559 as u8);
+                data.encode(out);
+            }
+            Self::Eip8141(data) => {
+                out.put_u8(OpTxType::Eip8141 as u8);
                 data.encode(out);
             }
             Self::Eip7702(data) => {
@@ -100,6 +107,7 @@ impl TryFrom<&BaseTxEnvelope> for SpanBatchTransactionData {
                     authorization_list: s.authorization_list.clone(),
                 }))
             }
+            BaseTxEnvelope::Eip8141(tx) => Ok(Self::Eip8141(tx.inner().clone())),
             BaseTxEnvelope::Deposit(_) => {
                 Err(SpanBatchError::Decoding(SpanDecodingError::InvalidTransactionType))
             }
@@ -114,6 +122,7 @@ impl SpanBatchTransactionData {
             Self::Legacy(_) => OpTxType::Legacy,
             Self::Eip2930(_) => OpTxType::Eip2930,
             Self::Eip1559(_) => OpTxType::Eip1559,
+            Self::Eip8141(_) => OpTxType::Eip8141,
             Self::Eip7702(_) => OpTxType::Eip7702,
         }
     }
@@ -131,6 +140,7 @@ impl SpanBatchTransactionData {
             OpTxType::Eip1559 => {
                 Ok(Self::Eip1559(SpanBatchEip1559TransactionData::decode(&mut &b[1..])?))
             }
+            OpTxType::Eip8141 => Ok(Self::Eip8141(alloy_rlp::decode_exact(&b[1..])?)),
             OpTxType::Eip7702 => {
                 Ok(Self::Eip7702(SpanBatchEip7702TransactionData::decode(&mut &b[1..])?))
             }
@@ -150,6 +160,21 @@ impl SpanBatchTransactionData {
         is_protected: bool,
     ) -> Result<BaseTxEnvelope, SpanBatchError> {
         Ok(match self {
+            Self::Eip8141(data) => {
+                // Span columns are positional. Require the unique unsigned, no-recipient
+                // representation and reject conflicting copies of the transaction fields.
+                if data.chain_id != chain_id
+                    || data.nonce != nonce
+                    || data.gas_limit() != gas
+                    || to.is_some()
+                    || signature != Signature::new(U256::ZERO, U256::ZERO, false)
+                {
+                    return Err(SpanBatchError::Decoding(
+                        SpanDecodingError::InvalidTransactionData,
+                    ));
+                }
+                BaseTxEnvelope::Eip8141(Sealed::new(data.clone()))
+            }
             Self::Legacy(data) => BaseTxEnvelope::Legacy(data.to_signed_tx(
                 nonce,
                 gas,

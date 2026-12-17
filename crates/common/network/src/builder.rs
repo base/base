@@ -6,6 +6,10 @@ use base_common_rpc_types::BaseTransactionRequest;
 use crate::Base;
 
 impl NetworkTransactionBuilder<Base> for BaseTransactionRequest {
+    fn should_fill_gas(&self) -> bool {
+        self.as_ref().should_fill_gas()
+    }
+
     fn complete_type(&self, ty: OpTxType) -> Result<(), Vec<&'static str>> {
         match ty {
             OpTxType::Deposit => Err(vec!["not implemented for deposit tx"]),
@@ -30,6 +34,7 @@ impl NetworkTransactionBuilder<Base> for BaseTransactionRequest {
             TxType::Eip1559 | TxType::Eip4844 => OpTxType::Eip1559,
             TxType::Eip2930 => OpTxType::Eip2930,
             TxType::Eip7702 => OpTxType::Eip7702,
+            TxType::Eip8141 => OpTxType::Eip8141,
             TxType::Legacy => OpTxType::Legacy,
         }
     }
@@ -44,14 +49,19 @@ impl NetworkTransactionBuilder<Base> for BaseTransactionRequest {
     }
 
     fn build_unsigned(self) -> BuildResult<BaseTypedTransaction, Base> {
-        if let Err((tx_type, missing)) = self.as_ref().missing_keys() {
-            let tx_type = OpTxType::try_from(tx_type as u8).map_err(|e| {
-                TransactionBuilderError::<Base>::custom(e).into_unbuilt(self.clone())
-            })?;
-            return Err(TransactionBuilderError::InvalidTransactionRequest(tx_type, missing)
-                .into_unbuilt(self));
-        }
-        Ok(self.build_typed_tx().expect("checked by missing_keys"))
+        self.build_typed_tx().map_err(|request| {
+            let (tx_type, missing) = request.as_ref().missing_keys().err().unwrap_or_else(|| {
+                (
+                    request.as_ref().preferred_type(),
+                    vec!["frame sidecars are not supported on Base"],
+                )
+            });
+            match OpTxType::try_from(tx_type as u8) {
+                Ok(ty) => TransactionBuilderError::<Base>::InvalidTransactionRequest(ty, missing),
+                Err(err) => TransactionBuilderError::<Base>::custom(err),
+            }
+            .into_unbuilt(request)
+        })
     }
 
     async fn build<W: alloy_network::NetworkWallet<Base>>(
@@ -87,6 +97,7 @@ mod tests {
     #[case::eip2930(OpTxType::Eip2930)]
     #[case::eip1559(OpTxType::Eip1559)]
     #[case::eip7702(OpTxType::Eip7702)]
+    #[case::eip8141(OpTxType::Eip8141)]
     fn complete_type_delegates_for_eth_types(#[case] ty: OpTxType) {
         let req = BaseTransactionRequest::default();
         // Should not panic — returns Ok or missing-fields Err from the inner request.

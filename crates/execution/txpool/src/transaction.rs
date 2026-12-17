@@ -5,7 +5,7 @@ use std::{
 };
 
 use alloy_consensus::{
-    BlobTransactionValidationError, Transaction, Typed2718, transaction::Recovered,
+    BlobTransactionValidationError, Transaction, TxEip8141, Typed2718, transaction::Recovered,
 };
 use alloy_eips::{
     eip2718::{Eip2718Result, Encodable2718, WithEncoded},
@@ -13,14 +13,14 @@ use alloy_eips::{
     eip7594::BlobTransactionSidecarVariant,
     eip7702::SignedAuthorization,
 };
-use alloy_primitives::{Address, B256, Bytes, Signature, TxHash, TxKind, U256};
+use alloy_primitives::{Address, B256, Bytes, Signature, TxHash, TxKind, U256, U512};
 use base_bundles::MeterBundleResponse;
 use base_common_consensus::BaseTransactionSigned;
 use c_kzg::KzgSettings;
 use reth_primitives_traits::{InMemorySize, SignedTransaction};
 use reth_transaction_pool::{
     EthBlobTransactionSidecar, EthPoolTransaction, EthPooledTransaction, PoolTransaction,
-    PriceBumpConfig,
+    PriceBumpConfig, TxEip8141ValidationError, validate::FrameValidation,
 };
 
 use crate::estimated_da_size::DataAvailabilitySized;
@@ -238,11 +238,51 @@ where
     type Consensus = BaseTransactionSigned;
     type Pooled = Pooled;
 
+    fn pooled_into_consensus(tx: Self::Pooled) -> Self::Consensus {
+        tx.into()
+    }
+
+    fn frame_validation(&self) -> Option<&Arc<FrameValidation>> {
+        self.inner.frame_validation.as_ref()
+    }
+
+    fn set_frame_validation(&mut self, metadata: Arc<FrameValidation>) -> Result<(), &'static str> {
+        let frame = self.frame_transaction().ok_or("not a frame transaction")?;
+        if metadata.sender != self.sender()
+            || metadata.sender != frame.sender
+            || metadata.sender_nonce != frame.nonce
+            || metadata.max_cost != frame.fees.max_fee
+        {
+            return Err("frame validation metadata does not match the signed transaction");
+        }
+        self.cost = metadata.max_cost;
+        self.inner.frame_validation = Some(metadata);
+        Ok(())
+    }
+
     fn is_replacement_underpriced(
         &self,
         replacement: &Self,
         price_bumps: &PriceBumpConfig,
     ) -> bool {
+        if self.is_eip8141() || replacement.is_eip8141() {
+            // Reth's frame comparator is private. Compare both the full budget and tip
+            // without narrowing, including replacements across transaction types.
+            let budget = |tx: &Self| {
+                tx.frame_transaction()
+                    .map_or_else(|| tx.cost.saturating_sub(tx.value()), |frame| frame.fees.max_fee)
+            };
+            let underpriced = |old: U256, new: U256| {
+                U512::from(new) * U512::from(100)
+                    < U512::from(old)
+                        * (U512::from(100) + U512::from(price_bumps.default_price_bump))
+            };
+            return underpriced(budget(self), budget(replacement))
+                || underpriced(
+                    self.priority_fee_or_price_u256(),
+                    replacement.priority_fee_or_price_u256(),
+                );
+        }
         if !self.validity_conditions().is_empty() && !replacement.validity_conditions().is_empty() {
             return replacement.max_fee_per_gas() <= self.max_fee_per_gas();
         }
@@ -325,6 +365,22 @@ where
     Cons: alloy_consensus::Transaction,
     Pooled: Debug + Send + Sync + 'static,
 {
+    fn frame_transaction(&self) -> Option<&TxEip8141> {
+        self.inner.frame_transaction()
+    }
+
+    fn max_fee_per_gas_u256(&self) -> U256 {
+        self.inner.max_fee_per_gas_u256()
+    }
+
+    fn max_priority_fee_per_gas_u256(&self) -> Option<U256> {
+        self.inner.max_priority_fee_per_gas_u256()
+    }
+
+    fn priority_fee_or_price_u256(&self) -> U256 {
+        self.inner.priority_fee_or_price_u256()
+    }
+
     fn chain_id(&self) -> Option<u64> {
         self.inner.chain_id()
     }
@@ -400,6 +456,13 @@ where
     Pooled: SignedTransaction + TryFrom<BaseTransactionSigned>,
     <Pooled as TryFrom<BaseTransactionSigned>>::Error: core::error::Error,
 {
+    fn validate_eip8141_structure(&self) -> Result<(), TxEip8141ValidationError> {
+        if let Some(frame) = self.frame_transaction() {
+            frame.validate()?;
+        }
+        Ok(())
+    }
+
     fn take_blob(&mut self) -> EthBlobTransactionSidecar {
         EthBlobTransactionSidecar::None
     }
@@ -515,9 +578,14 @@ where
 mod tests {
     use std::sync::Arc;
 
-    use alloy_consensus::{SignableTransaction, TxEip1559, TxLegacy, transaction::Recovered};
-    use alloy_eips::eip2718::Encodable2718;
-    use alloy_primitives::{Address, Bytes, Signature, TxKind, U256};
+    use alloy_consensus::{
+        SignableTransaction, Transaction, TxEip1559, TxEip8141, TxLegacy, transaction::Recovered,
+    };
+    use alloy_eips::{
+        eip2718::Encodable2718,
+        eip8141::{Frame, FrameLimits, FrameMode, TransactionFees},
+    };
+    use alloy_primitives::{Address, B256, Bytes, Sealable, Signature, TxKind, U256, bytes};
     use alloy_signer::SignerSync;
     use alloy_signer_local::PrivateKeySigner;
     use base_bundles::{MeterBundleResponse, OpcodeGas, TransactionResult};
@@ -528,8 +596,9 @@ mod tests {
     };
     use base_execution_chainspec::BaseChainSpec;
     use base_execution_evm::BaseEvmConfig;
+    use base_test_utils::{DEVNET_CHAIN_ID, build_test_genesis_everest};
     use reth_primitives_traits::InMemorySize;
-    use reth_provider::test_utils::MockEthProvider;
+    use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
     use reth_transaction_pool::{
         PoolTransaction, PriceBumpConfig, TransactionOrigin, TransactionValidationOutcome,
         blobstore::InMemoryBlobStore, validate::EthTransactionValidatorBuilder,
@@ -591,6 +660,87 @@ mod tests {
         let signature = signer.sign_hash_sync(&tx.signature_hash()).unwrap();
         let pooled = ConsensusPooledTransaction::Eip1559(tx.into_signed(signature));
         BasePooledTransaction::from_pooled(Recovered::new_unchecked(pooled, signer.address()))
+    }
+
+    fn pooled_frame(budget: U256, tip: U256, blobs: Vec<B256>) -> BasePooledTransaction {
+        let sender = Address::repeat_byte(0x41);
+        let tx = TxEip8141 {
+            chain_id: DEVNET_CHAIN_ID,
+            sender,
+            nonce_keys: Some(vec![]),
+            frames: vec![Frame {
+                mode: FrameMode::Verify,
+                flags: 3,
+                limits: FrameLimits { execution: 50_000, state: 0 },
+                ..Default::default()
+            }],
+            fees: TransactionFees { max_fee: budget, max_priority_fee_per_gas: tip },
+            blob_versioned_hashes: blobs,
+            ..Default::default()
+        };
+        let envelope = BaseTransactionSigned::Eip8141(tx.seal_slow());
+        let len = envelope.encode_2718_len();
+        BasePooledTransaction::new(Recovered::new_unchecked(envelope, sender), len)
+    }
+
+    #[test]
+    fn frame_replacement_bumps_signed_budget_and_full_width_tip() {
+        let unit = U256::from(u128::MAX);
+        let frame = |budget: u64, tip: u64| {
+            pooled_frame(unit * U256::from(budget), unit * U256::from(tip), vec![])
+        };
+        let original = frame(100, 10);
+        let bumps = PriceBumpConfig::default();
+        assert_eq!(original.max_priority_fee_per_gas_u256(), Some(unit * U256::from(10)));
+        assert!(original.is_replacement_underpriced(&frame(109, 11), &bumps));
+        assert!(original.is_replacement_underpriced(&frame(110, 10), &bumps));
+        assert!(!original.is_replacement_underpriced(&frame(110, 11), &bumps));
+    }
+
+    #[tokio::test]
+    async fn public_frame_admission_requires_zenith_and_reserves_signed_budget() {
+        let budget = U256::from(1_000_000_000_000_000_000u64);
+        for active in [false, true] {
+            let mut genesis = build_test_genesis_everest();
+            if active {
+                genesis.config.extra_fields.get_mut("base").unwrap()["zenith"] =
+                    serde_json::json!(0);
+            }
+            let spec = Arc::new(BaseChainSpec::from_genesis(genesis));
+            let provider = MockEthProvider::<BasePrimitives>::new()
+                .with_chain_spec(Arc::clone(&spec))
+                .with_genesis_block();
+            let tx = pooled_frame(budget, U256::ZERO, vec![]);
+            // Native VERIFY code approves both execution and payment.
+            provider.add_account(
+                tx.sender(),
+                ExtendedAccount::new(0, budget).with_bytecode(bytes!("60035f5faa00")),
+            );
+            let inner = EthTransactionValidatorBuilder::new(provider, BaseEvmConfig::base(spec))
+                .no_eip4844()
+                .build(InMemoryBlobStore::default())
+                .with_frame_validation();
+            // Simulate admission before the pool receives the canonical head notification.
+            let validator = BaseTransactionValidator::with_block_info(inner, Default::default());
+            let blob = pooled_frame(budget, U256::ZERO, vec![B256::repeat_byte(1)]);
+            assert!(matches!(
+                validator.validate_one(TransactionOrigin::External, blob).await,
+                TransactionValidationOutcome::Invalid(..)
+            ));
+            let outcome = validator.validate_one(TransactionOrigin::External, tx).await;
+            if !active {
+                assert!(matches!(outcome, TransactionValidationOutcome::Invalid(..)));
+                continue;
+            }
+            let TransactionValidationOutcome::Valid { transaction, .. } = outcome else {
+                panic!("native frame simulation failed: {outcome:?}");
+            };
+            let admitted = transaction.transaction();
+            let metadata = admitted.frame_validation().unwrap();
+            assert_eq!(metadata.payer, admitted.sender());
+            assert_eq!(metadata.max_cost, budget);
+            assert_eq!(*admitted.cost(), budget);
+        }
     }
 
     #[tokio::test]

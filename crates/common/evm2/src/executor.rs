@@ -2,8 +2,8 @@
 
 use alloc::vec::Vec;
 
-use alloy_consensus::{Eip658Value, Receipt, transaction::Recovered};
-use alloy_eips::eip2718::Typed2718;
+use alloy_consensus::{Eip658Value, Receipt, Transaction, transaction::Recovered};
+use alloy_eips::eip2718::{EIP8141_TX_TYPE_ID, Typed2718};
 use alloy_primitives::{
     B256, Bytes,
     map::{AddressMap, Entry},
@@ -16,6 +16,7 @@ use evm2::{
         AccountUpdate, BlockState, GasOutput, StateUpdate, TransactionChanges,
         bundle_state::StorageSlot,
     },
+    ethereum::eip8141::FrameGas,
     evm::{
         BEACON_ROOTS_ADDRESS, HISTORY_STORAGE_ADDRESS, StateChangeSink, StateChangeSource, SystemTx,
     },
@@ -159,6 +160,24 @@ impl BaseBlockGas {
             return Ok(());
         };
         Err(BlockGasLimitExceeded { transaction_gas_limit, block_available_gas })
+    }
+
+    /// Frame reservations are independent; their sum need not fit either dimension.
+    pub fn validate_frame(
+        &self,
+        evm: &Evm<'_, BaseEvmTypes>,
+        gas: FrameGas,
+    ) -> Result<(), BlockGasLimitExceeded> {
+        let limit = evm.block().gas_limit.saturating_to::<u64>();
+        for (transaction_gas_limit, used) in
+            [(gas.execution, self.regular), (gas.state, self.state)]
+        {
+            let block_available_gas = limit.saturating_sub(used);
+            if transaction_gas_limit > block_available_gas {
+                return Err(BlockGasLimitExceeded { transaction_gas_limit, block_available_gas });
+            }
+        }
+        Ok(())
     }
 
     /// Records one committed transaction and returns its receipt and capacity deltas.
@@ -386,7 +405,12 @@ impl<'a> BaseBlockExecutor<'a> {
         let signer = tx.signer();
 
         // Pre-Regolith deposits are exempt from the block gas limit check.
-        if !is_deposit
+        if let Some(frame) =
+            tx.frame_transaction().filter(|_| self.evm.version().feature(EvmFeatures::EIP8141))
+        {
+            let gas = FrameGas::calculate(frame, self.evm.version())?;
+            self.gas.validate_frame(&self.evm, gas).map_err(HandlerError::external)?;
+        } else if !is_deposit
             || self.evm.config_spec_id().is_feature_enabled(BaseFeature::DepositGasAccounting)
         {
             self.gas.validate(&self.evm, tx.gas_limit()).map_err(HandlerError::external)?;
@@ -435,15 +459,23 @@ impl<'a> BaseBlockExecutor<'a> {
         let separate = self.evm.version().feature(EvmFeatures::EIP8037);
         let executed = self.evm.transact(tx)?;
         let result = executed.result();
-        let success = result.status;
-        let logs = result.logs.clone();
         self.gas.record(result, separate).map_err(HandlerError::external)?;
         let cumulative_gas_used = self.gas.cumulative_gas_used();
         // Accumulate the DA footprint metered above (zero for deposits and before Jovian).
         self.da_footprint_used = self.da_footprint_used.saturating_add(tx_da_footprint);
-        let _ = executed.commit_to(&mut self.block_state);
+        let result = executed.commit_to(&mut self.block_state);
+        if ty == EIP8141_TX_TYPE_ID {
+            let frame = result.frame.expect("frame handler produces native receipt data");
+            self.receipts
+                .push(BaseReceiptEnvelope::Eip8141(frame.into_receipt(cumulative_gas_used).into()));
+            return Ok(());
+        }
 
-        let receipt = Receipt { status: Eip658Value::Eip658(success), cumulative_gas_used, logs };
+        let receipt = Receipt {
+            status: Eip658Value::Eip658(result.status),
+            cumulative_gas_used,
+            logs: result.logs,
+        };
         let envelope = if is_deposit {
             // The deposit receipt version is set once Canyon is active.
             let deposit_receipt_version = self

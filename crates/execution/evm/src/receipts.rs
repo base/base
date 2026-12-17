@@ -31,6 +31,7 @@ impl BaseReceiptBuilder for BaseRethReceiptBuilder {
             OpTxType::Eip1559 => BaseReceipt::Eip1559(inner),
             OpTxType::Eip2930 => BaseReceipt::Eip2930(inner),
             OpTxType::Eip7702 => BaseReceipt::Eip7702(inner),
+            OpTxType::Eip8141 => unreachable!("frame receipts require the native frame result"),
             OpTxType::Deposit => BaseReceipt::Deposit(DepositReceipt {
                 inner,
                 deposit_nonce,

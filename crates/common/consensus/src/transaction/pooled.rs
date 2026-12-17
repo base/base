@@ -3,14 +3,16 @@
 
 use core::hash::Hash;
 
+#[cfg(feature = "k256")]
+use alloy_consensus::transaction::SignerRecoverable;
 use alloy_consensus::{
-    Extended, InMemorySize, SignableTransaction, Signed, TransactionEnvelope, TxEip7702,
+    Extended, InMemorySize, SignableTransaction, Signed, TransactionEnvelope, TxEip7702, TxEip8141,
     TxEnvelope,
     error::ValueError,
     transaction::{TxEip1559, TxEip2930, TxHashRef, TxLegacy},
 };
 use alloy_eips::eip2718::Encodable2718;
-use alloy_primitives::{B256, Signature, TxHash, bytes};
+use alloy_primitives::{B256, Sealed, Signature, TxHash, bytes};
 
 use crate::BaseTxEnvelope;
 
@@ -35,6 +37,9 @@ pub enum BasePooledTransaction {
     /// A [`TxEip7702`] transaction tagged with type 4.
     #[envelope(ty = 4)]
     Eip7702(Signed<TxEip7702>),
+    /// A frame transaction with an explicit sender and no outer signature.
+    #[envelope(ty = 6)]
+    Eip8141(Sealed<TxEip8141>),
 }
 
 impl BasePooledTransaction {
@@ -46,6 +51,7 @@ impl BasePooledTransaction {
             Self::Eip2930(tx) => tx.signature_hash(),
             Self::Eip1559(tx) => tx.signature_hash(),
             Self::Eip7702(tx) => tx.signature_hash(),
+            Self::Eip8141(tx) => tx.signature_hash(),
         }
     }
 
@@ -56,16 +62,18 @@ impl BasePooledTransaction {
             Self::Eip2930(tx) => tx.hash(),
             Self::Eip1559(tx) => tx.hash(),
             Self::Eip7702(tx) => tx.hash(),
+            Self::Eip8141(tx) => tx.hash_ref(),
         }
     }
 
-    /// Returns the signature of the transaction.
-    pub const fn signature(&self) -> &Signature {
+    /// Returns the outer signature, or `None` for frame transactions.
+    pub const fn signature(&self) -> Option<&Signature> {
         match self {
-            Self::Legacy(tx) => tx.signature(),
-            Self::Eip2930(tx) => tx.signature(),
-            Self::Eip1559(tx) => tx.signature(),
-            Self::Eip7702(tx) => tx.signature(),
+            Self::Legacy(tx) => Some(tx.signature()),
+            Self::Eip2930(tx) => Some(tx.signature()),
+            Self::Eip1559(tx) => Some(tx.signature()),
+            Self::Eip7702(tx) => Some(tx.signature()),
+            Self::Eip8141(_) => None,
         }
     }
 
@@ -77,6 +85,7 @@ impl BasePooledTransaction {
             Self::Eip2930(tx) => tx.tx().encode_for_signing(out),
             Self::Eip1559(tx) => tx.tx().encode_for_signing(out),
             Self::Eip7702(tx) => tx.tx().encode_for_signing(out),
+            Self::Eip8141(tx) => tx.encode_for_signing(out),
         }
     }
 
@@ -87,6 +96,7 @@ impl BasePooledTransaction {
             Self::Eip2930(tx) => tx.into(),
             Self::Eip1559(tx) => tx.into(),
             Self::Eip7702(tx) => tx.into(),
+            Self::Eip8141(tx) => TxEnvelope::Eip8141(tx),
         }
     }
 
@@ -97,6 +107,20 @@ impl BasePooledTransaction {
             Self::Eip2930(tx) => tx.into(),
             Self::Eip1559(tx) => tx.into(),
             Self::Eip7702(tx) => tx.into(),
+            Self::Eip8141(tx) => BaseTxEnvelope::Eip8141(tx),
+        }
+    }
+
+    /// Returns true for EIP-8141 frame transactions.
+    pub const fn is_eip8141(&self) -> bool {
+        matches!(self, Self::Eip8141(_))
+    }
+
+    /// Returns the frame transaction, if present.
+    pub const fn as_eip8141(&self) -> Option<&Sealed<TxEip8141>> {
+        match self {
+            Self::Eip8141(tx) => Some(tx),
+            _ => None,
         }
     }
 
@@ -164,6 +188,10 @@ impl From<BasePooledTransaction> for alloy_consensus::transaction::PooledTransac
             BasePooledTransaction::Eip2930(tx) => tx.into(),
             BasePooledTransaction::Eip1559(tx) => tx.into(),
             BasePooledTransaction::Eip7702(tx) => tx.into(),
+            BasePooledTransaction::Eip8141(tx) => {
+                let (tx, hash) = tx.into_parts();
+                Self::Eip8141(Sealed::new_unchecked(tx.into(), hash))
+            }
         }
     }
 }
@@ -175,22 +203,37 @@ impl TxHashRef for BasePooledTransaction {
 }
 
 #[cfg(feature = "k256")]
-impl alloy_consensus::transaction::SignerRecoverable for BasePooledTransaction {
+impl SignerRecoverable for BasePooledTransaction {
     fn recover_signer(
         &self,
     ) -> Result<alloy_primitives::Address, alloy_consensus::crypto::RecoveryError> {
-        let signature_hash = self.signature_hash();
-        alloy_consensus::crypto::secp256k1::recover_signer(self.signature(), signature_hash)
+        match self {
+            Self::Legacy(tx) => SignerRecoverable::recover_signer(tx),
+            Self::Eip2930(tx) => SignerRecoverable::recover_signer(tx),
+            Self::Eip1559(tx) => SignerRecoverable::recover_signer(tx),
+            Self::Eip7702(tx) => SignerRecoverable::recover_signer(tx),
+            Self::Eip8141(tx) => tx
+                .blob_versioned_hashes
+                .is_empty()
+                .then_some(tx.sender)
+                .ok_or_else(alloy_consensus::crypto::RecoveryError::new),
+        }
     }
 
     fn recover_signer_unchecked(
         &self,
     ) -> Result<alloy_primitives::Address, alloy_consensus::crypto::RecoveryError> {
-        let signature_hash = self.signature_hash();
-        alloy_consensus::crypto::secp256k1::recover_signer_unchecked(
-            self.signature(),
-            signature_hash,
-        )
+        match self {
+            Self::Legacy(tx) => tx.recover_signer_unchecked(),
+            Self::Eip2930(tx) => tx.recover_signer_unchecked(),
+            Self::Eip1559(tx) => tx.recover_signer_unchecked(),
+            Self::Eip7702(tx) => tx.recover_signer_unchecked(),
+            Self::Eip8141(tx) => tx
+                .blob_versioned_hashes
+                .is_empty()
+                .then_some(tx.sender)
+                .ok_or_else(alloy_consensus::crypto::RecoveryError::new),
+        }
     }
 
     fn recover_unchecked_with_buf(
@@ -198,18 +241,15 @@ impl alloy_consensus::transaction::SignerRecoverable for BasePooledTransaction {
         buf: &mut alloc::vec::Vec<u8>,
     ) -> Result<alloy_primitives::Address, alloy_consensus::crypto::RecoveryError> {
         match self {
-            Self::Legacy(tx) => {
-                alloy_consensus::transaction::SignerRecoverable::recover_unchecked_with_buf(tx, buf)
-            }
-            Self::Eip2930(tx) => {
-                alloy_consensus::transaction::SignerRecoverable::recover_unchecked_with_buf(tx, buf)
-            }
-            Self::Eip1559(tx) => {
-                alloy_consensus::transaction::SignerRecoverable::recover_unchecked_with_buf(tx, buf)
-            }
-            Self::Eip7702(tx) => {
-                alloy_consensus::transaction::SignerRecoverable::recover_unchecked_with_buf(tx, buf)
-            }
+            Self::Legacy(tx) => tx.recover_unchecked_with_buf(buf),
+            Self::Eip2930(tx) => tx.recover_unchecked_with_buf(buf),
+            Self::Eip1559(tx) => tx.recover_unchecked_with_buf(buf),
+            Self::Eip7702(tx) => tx.recover_unchecked_with_buf(buf),
+            Self::Eip8141(tx) => tx
+                .blob_versioned_hashes
+                .is_empty()
+                .then_some(tx.sender)
+                .ok_or_else(alloy_consensus::crypto::RecoveryError::new),
         }
     }
 }
@@ -258,6 +298,7 @@ impl InMemorySize for BasePooledTransaction {
             Self::Eip2930(tx) => tx.size(),
             Self::Eip1559(tx) => tx.size(),
             Self::Eip7702(tx) => tx.size(),
+            Self::Eip8141(tx) => tx.inner().size(),
         }
     }
 }

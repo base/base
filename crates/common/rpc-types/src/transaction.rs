@@ -40,13 +40,15 @@ impl Transaction {
             // For deposits, we must always set the `gasPrice` field to 0 in rpc
             // deposit tx don't have a gas price field, but serde of `Transaction` will take care of
             // it
-            0
+            U256::ZERO
         } else {
             base_fee
                 .map(|base_fee| {
-                    tx.effective_tip_per_gas(base_fee).unwrap_or_default() + base_fee as u128
+                    tx.effective_tip_per_gas_u256(base_fee)
+                        .unwrap_or_default()
+                        .saturating_add(U256::from(base_fee))
                 })
-                .unwrap_or_else(|| tx.max_fee_per_gas())
+                .unwrap_or_else(|| tx.max_fee_per_gas_u256())
         };
 
         Self {
@@ -72,6 +74,34 @@ impl Typed2718 for Transaction {
 }
 
 impl TransactionTrait for Transaction {
+    fn frame_transaction(&self) -> Option<&alloy_consensus::TxEip8141> {
+        self.inner.frame_transaction()
+    }
+
+    fn max_fee_per_gas_u256(&self) -> U256 {
+        self.inner.max_fee_per_gas_u256()
+    }
+
+    fn max_priority_fee_per_gas_u256(&self) -> Option<U256> {
+        self.inner.max_priority_fee_per_gas_u256()
+    }
+
+    fn max_fee_per_blob_gas_u256(&self) -> Option<U256> {
+        self.inner.max_fee_per_blob_gas_u256()
+    }
+
+    fn priority_fee_or_price_u256(&self) -> U256 {
+        self.inner.priority_fee_or_price_u256()
+    }
+
+    fn effective_gas_price_u256(&self, base_fee: Option<u64>) -> U256 {
+        self.inner.effective_gas_price_u256(base_fee)
+    }
+
+    fn effective_tip_per_gas_u256(&self, base_fee: u64) -> Option<U256> {
+        self.inner.effective_tip_per_gas_u256(base_fee)
+    }
+
     fn chain_id(&self) -> Option<ChainId> {
         self.inner.chain_id()
     }
@@ -212,7 +242,7 @@ mod tx_serde {
     use base_common_consensus::BaseTxEnvelope;
     use serde::{Deserialize, Serialize, de::Error};
 
-    use super::{Address, BlockHash, Transaction};
+    use super::{Address, BlockHash, Transaction, U256};
 
     /// Helper struct which will be flattened into the transaction and will only contain `from`
     /// field if inner [`BaseTxEnvelope`] did not consume it.
@@ -220,13 +250,8 @@ mod tx_serde {
     struct OptionalFields {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<Address>,
-        #[serde(
-            default,
-            rename = "gasPrice",
-            skip_serializing_if = "Option::is_none",
-            with = "alloy_serde::quantity::opt"
-        )]
-        effective_gas_price: Option<u128>,
+        #[serde(default, rename = "gasPrice", skip_serializing_if = "Option::is_none")]
+        effective_gas_price: Option<U256>,
         #[serde(
             default,
             rename = "nonce",
@@ -287,8 +312,12 @@ mod tx_serde {
                 deposit_nonce,
             } = value;
 
-            // if inner transaction is a deposit, then don't serialize `from` directly
-            let from = if inner.as_deposit().is_some() { None } else { Some(inner.signer()) };
+            // Deposits and frames carry their own `from`.
+            let from = if inner.as_deposit().is_some() || inner.frame_transaction().is_some() {
+                None
+            } else {
+                Some(inner.signer())
+            };
 
             // if inner transaction has its own `gasPrice` don't serialize it in this struct.
             let effective_gas_price = effective_gas_price.filter(|_| inner.gas_price().is_none());
@@ -329,13 +358,15 @@ mod tx_serde {
                 inner
                     .as_deposit()
                     .map(|v| v.from)
+                    .or_else(|| inner.frame_transaction().map(|tx| tx.sender))
                     .ok_or_else(|| serde_json::Error::custom("missing `from` field"))?
             };
 
             // Only serialize deposit_nonce if inner transaction is deposit to avoid duplicated keys
             let deposit_nonce = other.deposit_nonce.filter(|_| inner.is_deposit());
 
-            let effective_gas_price = other.effective_gas_price.or_else(|| inner.gas_price());
+            let effective_gas_price =
+                other.effective_gas_price.or_else(|| inner.gas_price().map(U256::from));
 
             Ok(Self {
                 inner: alloy_rpc_types_eth::Transaction {
@@ -356,7 +387,27 @@ mod tx_serde {
 
 #[cfg(test)]
 mod tests {
+    use alloy_consensus::TxEip8141;
+    use alloy_eips::eip8141::Frame;
+    use alloy_primitives::Sealable;
+
     use super::*;
+
+    #[test]
+    fn frame_response_has_one_sender_and_full_width_gas_price() {
+        let sender = Address::repeat_byte(1);
+        let mut frame = TxEip8141 { sender, frames: vec![Frame::default()], ..Default::default() };
+        frame.fees.max_fee = U256::MAX;
+        frame.fees.max_priority_fee_per_gas = U256::MAX;
+        let tx = Transaction::from_transaction(
+            Recovered::new_unchecked(BaseTxEnvelope::Eip8141(frame.seal_slow()), sender),
+            BaseTransactionInfo::default(),
+        );
+        assert!(tx.inner.effective_gas_price.unwrap() > U256::from(u128::MAX));
+        let encoded = serde_json::to_string(&tx).unwrap();
+        assert_eq!(encoded.matches("\"from\"").count(), 1);
+        assert_eq!(serde_json::from_str::<Transaction>(&encoded).unwrap(), tx);
+    }
 
     #[test]
     fn can_deserialize_deposit() {
@@ -371,7 +422,7 @@ mod tests {
         };
         assert_eq!(tx.inner.inner.signer(), inner.from);
         assert_eq!(tx.deposit_nonce, Some(22211221));
-        assert_eq!(tx.inner.effective_gas_price, Some(0));
+        assert_eq!(tx.inner.effective_gas_price, Some(U256::ZERO));
 
         let deserialized = serde_json::to_value(&tx).unwrap();
         let expected = serde_json::from_str::<serde_json::Value>(rpc_tx).unwrap();

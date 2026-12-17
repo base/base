@@ -1,8 +1,8 @@
 //! Receipt types for RPC
 
-use alloy_consensus::{Receipt, ReceiptWithBloom, TxReceipt};
+use alloy_consensus::{ReceiptWithBloom, TxReceipt};
 use alloy_serde::OtherFields;
-use base_common_consensus::{BaseReceipt, BaseReceiptEnvelope, DepositReceipt};
+use base_common_consensus::{BaseReceipt, BaseReceiptEnvelope};
 use serde::{Deserialize, Serialize};
 
 use crate::BaseLogResponse;
@@ -13,12 +13,26 @@ use crate::BaseLogResponse;
 #[doc(alias = "BaseTxReceipt")]
 pub struct BaseTransactionReceipt {
     /// Regular eth transaction receipt including deposit receipts
-    #[serde(flatten)]
+    #[serde(flatten, serialize_with = "serialize_receipt")]
     pub inner:
         alloy_rpc_types_eth::TransactionReceipt<ReceiptWithBloom<BaseReceipt<BaseLogResponse>>>,
     /// L1 block info of the transaction.
     #[serde(flatten)]
     pub l1_block_info: L1BlockInfo,
+}
+
+// The frame envelope already emits `logsBloom` alongside the nested frame receipts.
+fn serialize_receipt<S: serde::Serializer>(
+    receipt: &alloy_rpc_types_eth::TransactionReceipt<
+        ReceiptWithBloom<BaseReceipt<BaseLogResponse>>,
+    >,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    if matches!(receipt.inner.receipt, BaseReceipt::Eip8141(_)) {
+        receipt.clone().map_inner(|inner| inner.receipt).serialize(serializer)
+    } else {
+        receipt.serialize(serializer)
+    }
 }
 
 impl alloy_network_primitives::ReceiptResponse for BaseTransactionReceipt {
@@ -50,7 +64,7 @@ impl alloy_network_primitives::ReceiptResponse for BaseTransactionReceipt {
         self.inner.gas_used
     }
 
-    fn effective_gas_price(&self) -> u128 {
+    fn effective_gas_price(&self) -> alloy_primitives::U256 {
         self.inner.effective_gas_price
     }
 
@@ -204,49 +218,7 @@ impl Eq for L1BlockInfo {}
 
 impl From<BaseTransactionReceipt> for BaseReceiptEnvelope {
     fn from(value: BaseTransactionReceipt) -> Self {
-        let ReceiptWithBloom { logs_bloom, receipt } = value.inner.inner;
-
-        /// Helper function to convert the inner logs within a [`ReceiptWithBloom`] from RPC to
-        /// consensus types.
-        #[inline(always)]
-        fn convert_standard_receipt(
-            receipt: Receipt<BaseLogResponse>,
-            logs_bloom: alloy_primitives::Bloom,
-        ) -> ReceiptWithBloom<Receipt<alloy_primitives::Log>> {
-            let consensus_logs = receipt.logs.into_iter().map(|log| log.inner.inner).collect();
-            ReceiptWithBloom {
-                receipt: Receipt {
-                    status: receipt.status,
-                    cumulative_gas_used: receipt.cumulative_gas_used,
-                    logs: consensus_logs,
-                },
-                logs_bloom,
-            }
-        }
-
-        match receipt {
-            BaseReceipt::Legacy(receipt) => {
-                Self::Legacy(convert_standard_receipt(receipt, logs_bloom))
-            }
-            BaseReceipt::Eip2930(receipt) => {
-                Self::Eip2930(convert_standard_receipt(receipt, logs_bloom))
-            }
-            BaseReceipt::Eip1559(receipt) => {
-                Self::Eip1559(convert_standard_receipt(receipt, logs_bloom))
-            }
-            BaseReceipt::Eip7702(receipt) => {
-                Self::Eip7702(convert_standard_receipt(receipt, logs_bloom))
-            }
-            BaseReceipt::Deposit(receipt) => {
-                Self::Deposit(convert_standard_receipt(receipt.inner, logs_bloom).map_receipt(
-                    |inner| DepositReceipt {
-                        inner,
-                        deposit_nonce: receipt.deposit_nonce,
-                        deposit_receipt_version: receipt.deposit_receipt_version,
-                    },
-                ))
-            }
-        }
+        value.inner.inner.map_receipt(|receipt| receipt.map_logs(|log| log.inner.inner)).into()
     }
 }
 
@@ -254,9 +226,34 @@ impl From<BaseTransactionReceipt> for BaseReceiptEnvelope {
 mod tests {
     use alloc::string::ToString;
 
+    use alloy_primitives::{Address, B256, Bloom, U256};
     use serde_json::{Value, json};
 
     use super::*;
+
+    #[test]
+    fn frame_receipt_preserves_nested_status_and_logs() {
+        let log = BaseLogResponse { block_timestamp_ms: Some(1234), ..Default::default() };
+        let receipt: BaseTransactionReceipt = serde_json::from_value(json!({
+            "type": "0x6", "transactionHash": B256::ZERO, "from": Address::ZERO,
+            "effectiveGasPrice": U256::MAX, "gasUsed": "0x3", "cumulativeGasUsed": "0x3",
+            "payer": Address::ZERO, "logsBloom": Bloom::ZERO,
+            "frameReceipts": [
+                {"status": "0x1", "gasUsed": "0x3", "executionGasUsed": "0x2", "stateGasUsed": "0x1", "logs": [log]},
+                {"status": "0x2", "gasUsed": "0x0", "executionGasUsed": "0x0", "stateGasUsed": "0x0", "logs": []}
+            ]
+        })).unwrap();
+        let encoded = serde_json::to_string(&receipt).unwrap();
+        assert_eq!(encoded.matches("\"logsBloom\"").count(), 1);
+        let json: Value = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(json["effectiveGasPrice"], json!(U256::MAX));
+        assert_eq!(json["frameReceipts"][1]["status"], "0x2");
+        assert_eq!(json["logs"], json["frameReceipts"][0]["logs"]);
+        assert_eq!(json["logs"][0]["blockTimestampMs"], "0x4d2");
+        let consensus = BaseReceiptEnvelope::from(receipt);
+        assert_eq!(consensus.as_eip8141().unwrap().frame_receipts.len(), 2);
+        assert_eq!(consensus.logs().len(), 1);
+    }
 
     // <https://github.com/alloy-rs/op-alloy/issues/18>
     #[test]

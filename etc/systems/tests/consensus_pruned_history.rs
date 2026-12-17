@@ -343,7 +343,7 @@ fn l1_info_rpc_transaction(block_number: u64) -> BaseTransaction {
             block_hash: None,
             block_number: Some(block_number),
             block_timestamp: None,
-            effective_gas_price: Some(0),
+            effective_gas_price: Some(alloy_primitives::U256::ZERO),
             transaction_index: Some(0),
         },
         deposit_nonce: None,

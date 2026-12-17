@@ -57,7 +57,8 @@ impl BaseUpgradeExt for BaseUpgrade {
             | Self::PectraBlobSchedule => SpecId::CANCUN,
             Self::Isthmus | Self::Jovian => SpecId::PRAGUE,
             Self::Azul | Self::Beryl | Self::Cobalt | Self::Denim => SpecId::OSAKA,
-            _ => SpecId::AMSTERDAM,
+            Self::Everest => SpecId::AMSTERDAM,
+            _ => SpecId::BOGOTA,
         }
     }
 
@@ -238,7 +239,7 @@ mod tests {
             (BaseUpgrade::Cobalt, SpecId::OSAKA),
             (BaseUpgrade::Denim, SpecId::OSAKA),
             (BaseUpgrade::Everest, SpecId::AMSTERDAM),
-            (BaseUpgrade::Zenith, SpecId::AMSTERDAM),
+            (BaseUpgrade::Zenith, SpecId::BOGOTA),
         ];
 
         for (base_upgrade, eth_spec) in test_cases {
@@ -280,18 +281,22 @@ mod tests {
         assert!(BaseUpgrade::Everest.is_contract_backed());
         assert!(BaseUpgrade::Everest.is_execution());
         assert_eq!(BaseUpgrade::from_contract_fork_name("everest"), Some(BaseUpgrade::Everest));
-        assert_eq!(BaseUpgrade::EXECUTION_VARIANTS.last(), Some(&BaseUpgrade::Everest));
+        assert!(BaseUpgrade::EXECUTION_VARIANTS.ends_with(&[
+            BaseUpgrade::Denim,
+            BaseUpgrade::Everest,
+            BaseUpgrade::Zenith
+        ]));
         assert_eq!(BaseUpgrade::CONTRACT_VARIANTS.last(), Some(&BaseUpgrade::Everest));
     }
 
     #[test]
     fn zenith_is_genesis_only_not_l1_signal_backed() {
         // Zenith activates via genesis config only: it is not contract-backed, not signalable
-        // via the L1 contract, and absent from both the contract-backed and execution sets.
+        // via the L1 contract, but is part of the execution ladder.
         assert!(!BaseUpgrade::Zenith.is_contract_backed());
         assert_eq!(BaseUpgrade::from_contract_fork_name("zenith"), None);
         assert!(!BaseUpgrade::CONTRACT_VARIANTS.contains(&BaseUpgrade::Zenith));
-        assert!(!BaseUpgrade::EXECUTION_VARIANTS.contains(&BaseUpgrade::Zenith));
+        assert!(BaseUpgrade::EXECUTION_VARIANTS.contains(&BaseUpgrade::Zenith));
     }
 
     #[test]

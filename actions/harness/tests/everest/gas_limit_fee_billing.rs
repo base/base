@@ -1,5 +1,5 @@
 //! Gas-limit fee billing across the Everest boundary: the production payload builder bills a
-//! transaction for its declared `gas_limit` from Everest, the block accounts for that gas, and the
+//! transaction for its declared `gas_limit` from Everest, the header tracks metered gas, and the
 //! verifier re-derives the same blocks.
 
 use alloy_consensus::{BlockHeader, Transaction, TxReceipt};
@@ -44,7 +44,7 @@ fn gas_per_transaction(deposits: &[BaseReceipt], user: &[BaseReceipt]) -> (Vec<u
 }
 
 /// Before Everest a transfer with a 100k gas limit is accounted at the 21k it consumes; from
-/// Everest it is accounted at the full 100k, the block's `gas_used` follows, deposits keep their
+/// Everest it is accounted at the full 100k, the header still counts 21k, deposits keep their
 /// metered gas, and the verifier re-derives both blocks.
 #[tokio::test]
 async fn everest_bills_transfers_for_their_gas_limit_and_derives() {
@@ -79,8 +79,8 @@ async fn everest_bills_transfers_for_their_gas_limit_and_derives() {
         }
         assert_eq!(
             block.header.gas_used(),
-            user.last().expect("one user receipt").cumulative_gas_used(),
-            "block {number}: header gas_used must equal the receipts' cumulative gas"
+            deposit_gas.iter().sum::<u64>() + TRANSFER_GAS_USED,
+            "block {number}: header must count metered gas, not billed gas"
         );
     }
 

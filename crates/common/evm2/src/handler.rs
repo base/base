@@ -6,10 +6,14 @@ use base_common_consensus::Predeploys;
 use base_common_genesis::BaseFeature;
 use evm2::{
     AnyError, Evm, EvmFeatures, TxResult, Version,
-    ethereum::{charge_upfront, finalize_gas},
+    ethereum::{
+        charge_upfront,
+        eip8141::{FrameGas, PreparedFrameTx},
+        finalize_gas,
+    },
     handler::{GasSettlement, TxHandlerHooks},
     interpreter::Host,
-    registry::{HandlerError, HandlerResult},
+    registry::{FrameTransactionError, HandlerError, HandlerResult},
 };
 
 use crate::{BaseEvmTypes, MeteredGas, transaction::BaseTxEnvelope};
@@ -124,6 +128,83 @@ impl BaseTxHandlerHooks {
 }
 
 impl TxHandlerHooks<BaseEvmTypes> for BaseTxHandlerHooks {
+    fn before_frame_execution(
+        host: &mut Evm<'_, BaseEvmTypes>,
+        envelope: &BaseTxEnvelope,
+        _prepared: &PreparedFrameTx,
+    ) -> HandlerResult<()> {
+        MeteredGas::clear();
+        let tx = envelope.frame_transaction().expect("frame handler requires a frame payload");
+        if !tx.blob_versioned_hashes.is_empty() {
+            return Err(HandlerError::TooManyBlobs {
+                have: tx.blob_versioned_hashes.len(),
+                max: 0,
+            });
+        }
+        if !host.feature(EvmFeatures::FEE_CHARGE) {
+            return Ok(());
+        }
+        // PreparedFrameTx keeps its gas reservation private. Use the same active schedule,
+        // not the fixed wire gas limit. APPROVE escrows only the native maximum cost.
+        let maximum = FrameGas::calculate(tx, host.version())?.maximum;
+        let gas = U256::from(maximum);
+        let budget = tx.fees.max_fee;
+        let base = host.block_env().basefee.saturating_mul(gas).min(budget);
+        let tip = tx.fees.max_priority_fee_per_gas.saturating_mul(gas).min(budget - base);
+        let l1_fee = Self::l1_fee(host, envelope);
+        let operator_fee = Self::operator_fee(host, envelope, maximum);
+        let required = (base + tip)
+            .checked_add(l1_fee)
+            .and_then(|v| v.checked_add(operator_fee))
+            .ok_or(FrameTransactionError::PaymentOverflow)?;
+        if required > budget {
+            return Err(HandlerError::FrameFeeBudgetTooLow { required, got: budget });
+        }
+        let ext = host.ext_mut();
+        ext.frame_maximum = maximum;
+        ext.l1_fee = l1_fee;
+        ext.operator_fee = operator_fee;
+        Ok(())
+    }
+
+    fn settle_frame_transaction(
+        host: &mut Evm<'_, BaseEvmTypes>,
+        _envelope: &BaseTxEnvelope,
+        _prepared: &PreparedFrameTx,
+        mut result: TxResult<BaseEvmTypes>,
+    ) -> HandlerResult<TxResult<BaseEvmTypes>> {
+        let metered = result.tx_gas_used();
+        result.ext.metered_gas = Some(metered);
+        if host.feature(EvmFeatures::FEE_CHARGE) {
+            let frame = result.frame.as_ref().ok_or(FrameTransactionError::MissingPayer)?;
+            let fees = *host.ext();
+            // Everest consumes the entire native escrow. Only the Base extras remain due,
+            // from the approved payer after rollback handling and before any credits.
+            let extra = fees.l1_fee + fees.operator_fee;
+            let balance = host.state_mut().account(&frame.payer)?.balance();
+            if balance < extra {
+                return Err(HandlerError::InsufficientFunds { fee: extra, balance });
+            }
+            charge_upfront(host, frame.payer, extra)?;
+            let base = host
+                .block_env()
+                .basefee
+                .saturating_mul(U256::from(fees.frame_maximum))
+                .min(frame.precharge);
+            let beneficiary = host.block().beneficiary;
+            Self::credit(host, beneficiary, frame.precharge - base)?;
+            Self::credit(host, Predeploys::BASE_FEE_VAULT, base)?;
+            Self::credit(host, Predeploys::L1_FEE_VAULT, fees.l1_fee)?;
+            Self::credit(host, Predeploys::OPERATOR_FEE_VAULT, fees.operator_fee)?;
+            result.ext.l1_fee = fees.l1_fee;
+            result.ext.regular_gas = Some(result.execution_gas_spent());
+            result.total_gas_spent = fees.frame_maximum;
+            result.refunded = 0;
+        }
+        MeteredGas::new(metered).set();
+        Ok(result)
+    }
+
     fn before_execution(
         host: &mut Evm<'_, BaseEvmTypes>,
         envelope: &BaseTxEnvelope,

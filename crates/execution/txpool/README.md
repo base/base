@@ -9,6 +9,20 @@ Extends Reth's transaction pool with Base-specific validation and ordering for t
 `BaseOrdering` and `TimestampOrdering` provide customizable transaction prioritization strategies.
 Also includes a `BuilderApiImpl` for builder-specific pool management.
 
+### Zenith frame transactions (EIP-8141)
+
+Construct the Ethereum validator with `with_frame_validation()` on the Base provider and EVM
+before wrapping it in `BaseTransactionValidator::new`. Run Reth's canonical maintenance on
+`BaseTransactionPool`: every head revalidates frames because L1 and operator fees can change
+independently of the execution base fee. If the validation prefix and the cached fee inputs
+refer to different heads, admission reads the L1 attributes from the exact block used for
+the prefix. Missing fee inputs are an error, not a reason to use fees from another block.
+
+Only non-blob public or local frames without validity predicates enter the protocol pool.
+Reth simulates the validation prefix against the canonical head and reserves the signed
+budget against the approved payer. The native escrow plus Base fees must fit that budget;
+execution still checks the payer's balance at settlement.
+
 ### Pluggable builder wire format
 
 `ValidatedTransaction<E>` is the payload of `base_insertValidatedTransaction`, the endpoint mempool

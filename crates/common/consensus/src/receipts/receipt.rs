@@ -4,10 +4,14 @@ use alloc::vec::Vec;
 use core::fmt::Debug;
 
 use alloy_consensus::{
-    Eip658Value, Eip2718DecodableReceipt, Eip2718EncodableReceipt, InMemorySize, Receipt,
-    ReceiptWithBloom, RlpDecodableReceipt, RlpEncodableReceipt, TxReceipt, Typed2718,
+    Eip658Value, Eip2718DecodableReceipt, Eip2718EncodableReceipt, FrameReceiptEnvelope,
+    InMemorySize, Receipt, ReceiptWithBloom, RlpDecodableReceipt, RlpEncodableReceipt, TxReceipt,
+    Typed2718,
 };
-use alloy_eips::eip2718::{Eip2718Error, Eip2718Result, IsTyped2718};
+use alloy_eips::{
+    eip2718::{Eip2718Error, Eip2718Result, IsTyped2718},
+    eip8141::FrameReceiptPayload,
+};
 use alloy_primitives::{Bloom, Log};
 use alloy_rlp::{Buf, BufMut, Decodable, Encodable, Header};
 
@@ -19,8 +23,21 @@ use crate::{BaseReceiptEnvelope, OpTxType};
 /// Receipt containing result of transaction execution.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
-#[cfg_attr(feature = "serde", serde(tag = "type"))]
+#[cfg_attr(
+    feature = "arbitrary",
+    derive(arbitrary::Arbitrary),
+    arbitrary(bound = "T: arbitrary::Arbitrary<'arbitrary> + Clone")
+)]
+#[cfg_attr(
+    feature = "serde",
+    serde(
+        tag = "type",
+        bound(
+            serialize = "T: serde::Serialize + AsRef<Log>",
+            deserialize = "T: serde::Deserialize<'de> + Clone"
+        )
+    )
+)]
 pub enum BaseReceipt<T = Log> {
     /// Legacy receipt
     #[cfg_attr(feature = "serde", serde(rename = "0x0", alias = "0x00"))]
@@ -34,6 +51,9 @@ pub enum BaseReceipt<T = Log> {
     /// EIP-7702 receipt
     #[cfg_attr(feature = "serde", serde(rename = "0x4", alias = "0x04"))]
     Eip7702(Receipt<T>),
+    /// EIP-8141 frame receipt
+    #[cfg_attr(feature = "serde", serde(rename = "0x6", alias = "0x06"))]
+    Eip8141(FrameReceiptEnvelope<T>),
     /// Deposit receipt
     #[cfg_attr(feature = "serde", serde(rename = "0x7e", alias = "0x7E"))]
     Deposit(DepositReceipt<T>),
@@ -47,39 +67,69 @@ impl<T> BaseReceipt<T> {
             Self::Eip2930(_) => OpTxType::Eip2930,
             Self::Eip1559(_) => OpTxType::Eip1559,
             Self::Eip7702(_) => OpTxType::Eip7702,
+            Self::Eip8141(_) => OpTxType::Eip8141,
             Self::Deposit(_) => OpTxType::Deposit,
         }
     }
 
+    /// Returns the frame payload for EIP-8141 receipts.
+    pub const fn as_eip8141(&self) -> Option<&FrameReceiptPayload<T>> {
+        match self {
+            Self::Eip8141(frame) => Some(frame.payload()),
+            _ => None,
+        }
+    }
+
+    /// Updates cumulative gas without modifying the individual frames.
+    pub const fn set_cumulative_gas_used(&mut self, gas: u64) {
+        match self {
+            Self::Eip8141(frame) => frame.set_cumulative_gas_used(gas),
+            _ => self.as_receipt_mut().cumulative_gas_used = gas,
+        }
+    }
+
     /// Returns inner [`Receipt`].
+    ///
+    /// # Panics
+    /// Panics for EIP-8141, which has no standard receipt.
     pub const fn as_receipt(&self) -> &Receipt<T> {
         match self {
             Self::Legacy(receipt)
             | Self::Eip2930(receipt)
             | Self::Eip1559(receipt)
             | Self::Eip7702(receipt) => receipt,
+            Self::Eip8141(_) => panic!("frame receipts have no standard receipt"),
             Self::Deposit(receipt) => &receipt.inner,
         }
     }
 
     /// Returns a mutable reference to the inner [`Receipt`].
+    ///
+    /// # Panics
+    /// Panics for EIP-8141, which has no standard receipt.
     pub const fn as_receipt_mut(&mut self) -> &mut Receipt<T> {
         match self {
             Self::Legacy(receipt)
             | Self::Eip2930(receipt)
             | Self::Eip1559(receipt)
             | Self::Eip7702(receipt) => receipt,
+            Self::Eip8141(_) => panic!("frame receipts have no standard receipt"),
             Self::Deposit(receipt) => &mut receipt.inner,
         }
     }
 
-    /// Consumes this and returns the inner [`Receipt`].
+    /// Projects into a standard [`Receipt`], discarding payer and per-frame metadata.
     pub fn into_receipt(self) -> Receipt<T> {
         match self {
             Self::Legacy(receipt)
             | Self::Eip2930(receipt)
             | Self::Eip1559(receipt)
             | Self::Eip7702(receipt) => receipt,
+            Self::Eip8141(frame) => Receipt {
+                status: frame.status().into(),
+                cumulative_gas_used: frame.payload().cumulative_gas_used,
+                logs: frame.into_parts().1,
+            },
             Self::Deposit(receipt) => receipt.inner,
         }
     }
@@ -87,12 +137,13 @@ impl<T> BaseReceipt<T> {
     /// Converts the receipt's log type by applying a function to each log.
     ///
     /// Returns the receipt with the new log type
-    pub fn map_logs<U>(self, f: impl FnMut(T) -> U) -> BaseReceipt<U> {
+    pub fn map_logs<U: Clone>(self, f: impl FnMut(T) -> U) -> BaseReceipt<U> {
         match self {
             Self::Legacy(receipt) => BaseReceipt::Legacy(receipt.map_logs(f)),
             Self::Eip2930(receipt) => BaseReceipt::Eip2930(receipt.map_logs(f)),
             Self::Eip1559(receipt) => BaseReceipt::Eip1559(receipt.map_logs(f)),
             Self::Eip7702(receipt) => BaseReceipt::Eip7702(receipt.map_logs(f)),
+            Self::Eip8141(frame) => BaseReceipt::Eip8141(frame.map_logs(f)),
             Self::Deposit(receipt) => BaseReceipt::Deposit(receipt.map_logs(f)),
         }
     }
@@ -107,6 +158,12 @@ impl<T> BaseReceipt<T> {
             | Self::Eip2930(receipt)
             | Self::Eip1559(receipt)
             | Self::Eip7702(receipt) => receipt.rlp_encoded_fields_length_with_bloom(bloom),
+            Self::Eip8141(frame) => {
+                let payload = frame.payload();
+                payload.cumulative_gas_used.length()
+                    + payload.payer.length()
+                    + payload.frame_receipts.length()
+            }
             Self::Deposit(receipt) => receipt.rlp_encoded_fields_length_with_bloom(bloom),
         }
     }
@@ -121,6 +178,12 @@ impl<T> BaseReceipt<T> {
             | Self::Eip2930(receipt)
             | Self::Eip1559(receipt)
             | Self::Eip7702(receipt) => receipt.rlp_encode_fields_with_bloom(bloom, out),
+            Self::Eip8141(frame) => {
+                let payload = frame.payload();
+                payload.cumulative_gas_used.encode(out);
+                payload.payer.encode(out);
+                payload.frame_receipts.encode(out);
+            }
             Self::Deposit(receipt) => receipt.rlp_encode_fields_with_bloom(bloom, out),
         }
     }
@@ -148,7 +211,7 @@ impl<T> BaseReceipt<T> {
         tx_type: OpTxType,
     ) -> alloy_rlp::Result<ReceiptWithBloom<Self>>
     where
-        T: Decodable,
+        T: Decodable + Clone + AsRef<Log>,
     {
         match tx_type {
             OpTxType::Legacy => {
@@ -170,6 +233,12 @@ impl<T> BaseReceipt<T> {
                 let ReceiptWithBloom { receipt, logs_bloom } =
                     RlpDecodableReceipt::rlp_decode_with_bloom(buf)?;
                 Ok(ReceiptWithBloom { receipt: Self::Eip7702(receipt), logs_bloom })
+            }
+            OpTxType::Eip8141 => {
+                let frame = FrameReceiptEnvelope::<T>::decode(buf)?;
+                let logs_bloom =
+                    alloy_primitives::logs_bloom(frame.logs().iter().map(AsRef::as_ref));
+                Ok(ReceiptWithBloom { receipt: Self::Eip8141(frame), logs_bloom })
             }
             OpTxType::Deposit => {
                 let ReceiptWithBloom { receipt, logs_bloom } =
@@ -194,6 +263,7 @@ impl<T> BaseReceipt<T> {
                 receipt.cumulative_gas_used.encode(out);
                 receipt.logs.encode(out);
             }
+            Self::Eip8141(_) => self.rlp_encode_fields(&Bloom::ZERO, out),
             Self::Deposit(receipt) => {
                 receipt.inner.status.encode(out);
                 receipt.inner.cumulative_gas_used.encode(out);
@@ -223,6 +293,7 @@ impl<T> BaseReceipt<T> {
                         + receipt.cumulative_gas_used.length()
                         + receipt.logs.length()
                 }
+                Self::Eip8141(_) => self.rlp_encoded_fields_length(&Bloom::ZERO),
                 Self::Deposit(receipt) => {
                     receipt.inner.status.length()
                         + receipt.inner.cumulative_gas_used.length()
@@ -236,9 +307,17 @@ impl<T> BaseReceipt<T> {
     /// RLP-decodes the receipt from the provided buffer without bloom.
     pub fn rlp_decode_fields_without_bloom(buf: &mut &[u8]) -> alloy_rlp::Result<Self>
     where
-        T: Decodable,
+        T: Decodable + Clone,
     {
         let tx_type = OpTxType::decode(buf)?;
+        if tx_type == OpTxType::Eip8141 {
+            let payload = FrameReceiptPayload {
+                cumulative_gas_used: Decodable::decode(buf)?,
+                payer: Decodable::decode(buf)?,
+                frame_receipts: Decodable::decode(buf)?,
+            };
+            return Ok(Self::Eip8141(payload.into()));
+        }
         let status = Decodable::decode(buf)?;
         let cumulative_gas_used = Decodable::decode(buf)?;
         let logs = Decodable::decode(buf)?;
@@ -259,6 +338,7 @@ impl<T> BaseReceipt<T> {
             OpTxType::Eip2930 => Ok(Self::Eip2930(Receipt { status, cumulative_gas_used, logs })),
             OpTxType::Eip1559 => Ok(Self::Eip1559(Receipt { status, cumulative_gas_used, logs })),
             OpTxType::Eip7702 => Ok(Self::Eip7702(Receipt { status, cumulative_gas_used, logs })),
+            OpTxType::Eip8141 => unreachable!("frame payload decoded separately"),
             OpTxType::Deposit => Ok(Self::Deposit(DepositReceipt {
                 inner: Receipt { status, cumulative_gas_used, logs },
                 deposit_nonce,
@@ -282,7 +362,7 @@ impl<T: Encodable> Eip2718EncodableReceipt for BaseReceipt<T> {
     }
 }
 
-impl<T: Decodable> Eip2718DecodableReceipt for BaseReceipt<T> {
+impl<T: Decodable + Clone + AsRef<Log>> Eip2718DecodableReceipt for BaseReceipt<T> {
     fn typed_decode_with_bloom(ty: u8, buf: &mut &[u8]) -> Eip2718Result<ReceiptWithBloom<Self>> {
         let tx_type = OpTxType::try_from(ty).map_err(|_| Eip2718Error::UnexpectedType(ty))?;
         Ok(Self::rlp_decode_inner(buf, tx_type)?)
@@ -316,7 +396,7 @@ impl<T: Encodable> RlpEncodableReceipt for BaseReceipt<T> {
     }
 }
 
-impl<T: Decodable> RlpDecodableReceipt for BaseReceipt<T> {
+impl<T: Decodable + Clone + AsRef<Log>> RlpDecodableReceipt for BaseReceipt<T> {
     fn rlp_decode_with_bloom(buf: &mut &[u8]) -> alloy_rlp::Result<ReceiptWithBloom<Self>> {
         let header_buf = &mut &**buf;
         let header = Header::decode(header_buf)?;
@@ -352,7 +432,7 @@ impl<T: Encodable + Send + Sync> Encodable for BaseReceipt<T> {
     }
 }
 
-impl<T: Decodable> Decodable for BaseReceipt<T> {
+impl<T: Decodable + Clone> Decodable for BaseReceipt<T> {
     fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
         let header = Header::decode(buf)?;
         if !header.list {
@@ -379,23 +459,38 @@ impl<T: Send + Sync + Clone + Debug + Eq + AsRef<Log>> TxReceipt for BaseReceipt
     type Log = T;
 
     fn status_or_post_state(&self) -> Eip658Value {
-        self.as_receipt().status_or_post_state()
+        match self {
+            Self::Eip8141(frame) => frame.status_or_post_state(),
+            _ => self.as_receipt().status_or_post_state(),
+        }
     }
 
     fn status(&self) -> bool {
-        self.as_receipt().status()
+        match self {
+            Self::Eip8141(frame) => frame.status(),
+            _ => self.as_receipt().status(),
+        }
     }
 
     fn bloom(&self) -> Bloom {
-        self.as_receipt().bloom()
+        match self {
+            Self::Eip8141(frame) => frame.bloom(),
+            _ => self.as_receipt().bloom(),
+        }
     }
 
     fn cumulative_gas_used(&self) -> u64 {
-        self.as_receipt().cumulative_gas_used()
+        match self {
+            Self::Eip8141(frame) => frame.cumulative_gas_used(),
+            _ => self.as_receipt().cumulative_gas_used(),
+        }
     }
 
     fn logs(&self) -> &[Self::Log] {
-        self.as_receipt().logs()
+        match self {
+            Self::Eip8141(frame) => frame.logs(),
+            _ => self.as_receipt().logs(),
+        }
     }
 
     fn into_logs(self) -> Vec<Self::Log> {
@@ -404,6 +499,7 @@ impl<T: Send + Sync + Clone + Debug + Eq + AsRef<Log>> TxReceipt for BaseReceipt
             | Self::Eip2930(receipt)
             | Self::Eip1559(receipt)
             | Self::Eip7702(receipt) => receipt.logs,
+            Self::Eip8141(frame) => frame.into_parts().1,
             Self::Deposit(receipt) => receipt.inner.logs,
         }
     }
@@ -444,6 +540,7 @@ impl From<super::BaseReceiptEnvelope> for BaseReceipt {
             super::BaseReceiptEnvelope::Eip2930(receipt) => Self::Eip2930(receipt.receipt),
             super::BaseReceiptEnvelope::Eip1559(receipt) => Self::Eip1559(receipt.receipt),
             super::BaseReceiptEnvelope::Eip7702(receipt) => Self::Eip7702(receipt.receipt),
+            super::BaseReceiptEnvelope::Eip8141(frame) => Self::Eip8141(frame),
             super::BaseReceiptEnvelope::Deposit(receipt) => Self::Deposit(DepositReceipt {
                 deposit_nonce: receipt.receipt.deposit_nonce,
                 deposit_receipt_version: receipt.receipt.deposit_receipt_version,
@@ -467,6 +564,7 @@ impl From<ReceiptWithBloom<BaseReceipt>> for BaseReceiptEnvelope {
             BaseReceipt::Eip7702(receipt) => {
                 Self::Eip7702(ReceiptWithBloom { receipt, logs_bloom })
             }
+            BaseReceipt::Eip8141(frame) => Self::Eip8141(frame),
             BaseReceipt::Deposit(receipt) => {
                 Self::Deposit(ReceiptWithBloom { receipt, logs_bloom })
             }
@@ -477,6 +575,9 @@ impl From<ReceiptWithBloom<BaseReceipt>> for BaseReceiptEnvelope {
 /// Bincode-compatible serde implementations for opreceipt type.
 #[cfg(all(feature = "serde", feature = "serde-bincode-compat"))]
 pub(super) mod serde_bincode_compat {
+    use alloc::borrow::Cow;
+
+    use alloy_eips::eip8141::FrameReceiptPayload;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use serde_with::{DeserializeAs, SerializeAs};
 
@@ -507,6 +608,8 @@ pub(super) mod serde_bincode_compat {
         Eip7702(alloy_consensus::serde_bincode_compat::Receipt<'a, alloy_primitives::Log>),
         /// Deposit receipt
         Deposit(crate::serde_bincode_compat::DepositReceipt<'a, alloy_primitives::Log>),
+        /// EIP-8141 payload. Appended to preserve existing bincode discriminants.
+        Eip8141(Cow<'a, FrameReceiptPayload>),
     }
 
     impl<'a> From<&'a super::BaseReceipt> for BaseReceipt<'a> {
@@ -516,6 +619,7 @@ pub(super) mod serde_bincode_compat {
                 super::BaseReceipt::Eip2930(receipt) => Self::Eip2930(receipt.into()),
                 super::BaseReceipt::Eip1559(receipt) => Self::Eip1559(receipt.into()),
                 super::BaseReceipt::Eip7702(receipt) => Self::Eip7702(receipt.into()),
+                super::BaseReceipt::Eip8141(frame) => Self::Eip8141(Cow::Borrowed(frame.payload())),
                 super::BaseReceipt::Deposit(receipt) => Self::Deposit(receipt.into()),
             }
         }
@@ -528,6 +632,7 @@ pub(super) mod serde_bincode_compat {
                 BaseReceipt::Eip2930(receipt) => Self::Eip2930(receipt.into()),
                 BaseReceipt::Eip1559(receipt) => Self::Eip1559(receipt.into()),
                 BaseReceipt::Eip7702(receipt) => Self::Eip7702(receipt.into()),
+                BaseReceipt::Eip8141(payload) => Self::Eip8141(payload.into_owned().into()),
                 BaseReceipt::Deposit(receipt) => Self::Deposit(receipt.into()),
             }
         }
@@ -574,9 +679,11 @@ pub(super) mod serde_bincode_compat {
             let mut data = Data {
                 receipt: BaseReceipt::arbitrary(&mut arbitrary::Unstructured::new(&bytes)).unwrap(),
             };
-            let success = data.receipt.as_receipt_mut().status.coerce_status();
-            // // ensure we don't have an invalid poststate variant
-            data.receipt.as_receipt_mut().status = success.into();
+            if data.receipt.as_eip8141().is_none() {
+                let success = data.receipt.as_receipt_mut().status.coerce_status();
+                // ensure we don't have an invalid poststate variant
+                data.receipt.as_receipt_mut().status = success.into();
+            }
 
             let encoded = bincode::serde::encode_to_vec(&data, bincode::config::legacy()).unwrap();
             let (decoded, _) =
@@ -589,6 +696,7 @@ pub(super) mod serde_bincode_compat {
 
 impl<T> InMemorySize for BaseReceipt<T>
 where
+    T: InMemorySize,
     Receipt<T>: InMemorySize,
     DepositReceipt<T>: InMemorySize,
 {
@@ -598,6 +706,19 @@ where
             | Self::Eip2930(receipt)
             | Self::Eip1559(receipt)
             | Self::Eip7702(receipt) => receipt.size(),
+            Self::Eip8141(frame) => {
+                core::mem::size_of_val(frame)
+                    + frame.logs().iter().map(InMemorySize::size).sum::<usize>()
+                    + frame
+                        .payload()
+                        .frame_receipts
+                        .iter()
+                        .map(|entry| {
+                            core::mem::size_of_val(entry)
+                                + entry.logs.iter().map(InMemorySize::size).sum::<usize>()
+                        })
+                        .sum::<usize>()
+            }
             Self::Deposit(receipt) => receipt.size(),
         }
     }
@@ -607,11 +728,102 @@ where
 mod tests {
     use alloc::vec;
 
-    use alloy_eips::Encodable2718;
+    use alloy_eips::{
+        Decodable2718, Encodable2718,
+        eip8141::{FrameGasUsed, FrameReceipt, FrameStatus},
+    };
     use alloy_primitives::{address, b256, bytes, hex_literal::hex};
     use alloy_rlp::Encodable;
 
     use super::*;
+
+    fn frame_receipt() -> FrameReceiptEnvelope {
+        FrameReceiptPayload {
+            cumulative_gas_used: 42_000,
+            payer: address!("0000000000000000000000000000000000000011"),
+            frame_receipts: vec![
+                FrameReceipt {
+                    status: FrameStatus::Success,
+                    gas_used: FrameGasUsed { execution: 21_000, state: 11 },
+                    logs: vec![Log::new_unchecked(
+                        address!("0000000000000000000000000000000000000022"),
+                        vec![],
+                        bytes!("8141"),
+                    )],
+                },
+                FrameReceipt { status: FrameStatus::SkippedAtomicBatch, ..Default::default() },
+            ],
+        }
+        .into()
+    }
+
+    #[test]
+    fn frame_receipt_matches_alloy() {
+        let frame = frame_receipt();
+        let upstream = alloy_consensus::ReceiptEnvelope::Eip8141(frame.clone());
+        let envelope = BaseReceiptEnvelope::Eip8141(frame.clone());
+        let receipt = BaseReceipt::from(envelope.clone());
+        assert!(!receipt.status());
+        assert_eq!(receipt.logs(), frame.logs());
+        assert_eq!(receipt.bloom(), upstream.bloom());
+        assert!(envelope.as_receipt().is_none());
+        assert_eq!(envelope.encoded_2718(), upstream.encoded_2718());
+        assert_eq!(envelope.encode_2718_len(), upstream.encoded_2718().len());
+        assert_eq!(
+            BaseReceiptEnvelope::decode_2718(&mut upstream.encoded_2718().as_slice()).unwrap(),
+            envelope
+        );
+        let with_bloom = receipt.clone().into_with_bloom();
+        let network = alloy_rlp::encode(&upstream);
+        assert_eq!(alloy_rlp::encode(&with_bloom), network);
+        assert_eq!(
+            alloy_rlp::decode_exact::<ReceiptWithBloom<BaseReceipt>>(&network).unwrap(),
+            with_bloom
+        );
+        assert_eq!(BaseReceiptEnvelope::from(with_bloom), envelope);
+
+        // eth/69 and eth/70 use a flat [type, cumulativeGasUsed, payer, frameReceipts] list.
+        let flat = alloy_rlp::encode(&receipt);
+        let mut fields = Header::decode_bytes(&mut flat.as_slice(), true).unwrap();
+        assert_eq!(u8::decode(&mut fields).unwrap(), 6);
+        assert_eq!(u64::decode(&mut fields).unwrap(), 42_000);
+        assert_eq!(alloy_primitives::Address::decode(&mut fields).unwrap(), frame.payload().payer);
+        assert_eq!(
+            Vec::<FrameReceipt>::decode(&mut fields).unwrap(),
+            frame.payload().frame_receipts
+        );
+        assert!(fields.is_empty());
+        assert_eq!(alloy_rlp::decode_exact::<BaseReceipt>(&flat).unwrap(), receipt);
+    }
+
+    #[cfg(all(feature = "serde", feature = "serde-bincode-compat"))]
+    #[test]
+    fn frame_bincode_roundtrip() {
+        let receipt = BaseReceipt::Eip8141(frame_receipt());
+        let wire = serde_bincode_compat::BaseReceipt::from(&receipt);
+        let config = bincode::config::legacy();
+        let bytes = bincode::serde::encode_to_vec(&wire, config).unwrap();
+        let (decoded, _) = bincode::serde::decode_from_slice::<
+            serde_bincode_compat::BaseReceipt<'_>,
+            _,
+        >(&bytes, config)
+        .unwrap();
+        assert_eq!(BaseReceipt::from(decoded), receipt);
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn frame_json_matches_alloy() {
+        let frame = frame_receipt();
+        let upstream = alloy_consensus::ReceiptEnvelope::Eip8141(frame.clone());
+        let expected = serde_json::to_value(upstream).unwrap();
+        let receipt = BaseReceipt::Eip8141(frame.clone());
+        let envelope = BaseReceiptEnvelope::Eip8141(frame);
+        assert_eq!(serde_json::to_value(&receipt).unwrap(), expected);
+        assert_eq!(serde_json::to_value(&envelope).unwrap(), expected);
+        assert_eq!(serde_json::from_value::<BaseReceipt>(expected.clone()).unwrap(), receipt);
+        assert_eq!(serde_json::from_value::<BaseReceiptEnvelope>(expected).unwrap(), envelope);
+    }
 
     // Test vector from: https://eips.ethereum.org/EIPS/eip-2481
     #[test]

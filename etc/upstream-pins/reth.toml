@@ -7,8 +7,9 @@
 # To return to an official Reth tag, edit this file and run `just pin-reth`.
 
 repository = "https://github.com/paradigmxyz/reth"
-reference = "v2.12.1"
-rev = "749867fecaafa39bdc1b176976df0cee2c8f8f37"
+# hegota-devnet-0
+reference = "329a28b3620de04077a5ef87f14cdd3956866603"
+rev = "329a28b3620de04077a5ef87f14cdd3956866603"
 
 [upstream_base]
 tag = "v2.12.1"

@@ -2,7 +2,7 @@
 
 use std::fmt::Debug;
 
-use alloy_consensus::{BlockHeader, Receipt, ReceiptWithBloom, TxReceipt};
+use alloy_consensus::{BlockHeader, ReceiptWithBloom, TxReceipt};
 use alloy_eips::eip2718::Encodable2718;
 use alloy_rpc_types_eth::{Log, TransactionReceipt};
 use base_common_chains::{BaseFeature, Upgrades};
@@ -124,12 +124,13 @@ where
             // new transaction input has changed, since otherwise the L1 cost wouldn't.
             l1_block_info.clear_tx_l1_cost();
 
-            let mut receipt =
-                BaseReceiptBuilder::new(&self.provider.chain_spec(), input, &mut l1_block_info)?
-                    .build();
-            for log in &mut receipt.inner.inner.receipt.as_receipt_mut().logs {
-                log.block_timestamp_ms = block_timestamp_ms;
-            }
+            let receipt = BaseReceiptBuilder::new_with_timestamp(
+                &self.provider.chain_spec(),
+                input,
+                &mut l1_block_info,
+                block_timestamp_ms,
+            )?
+            .build();
             receipts.push(receipt);
         }
 
@@ -305,26 +306,43 @@ impl BaseReceiptBuilder {
     where
         N: NodePrimitives<SignedTx: BaseTransaction, Receipt = BaseReceipt>,
     {
+        Self::new_with_timestamp(chain_spec, input, l1_block_info, None)
+    }
+
+    /// Attach sub-second timestamps before frame logs are flattened.
+    pub fn new_with_timestamp<N>(
+        chain_spec: &impl Upgrades,
+        input: ConvertReceiptInput<'_, N>,
+        l1_block_info: &mut base_common_evm::L1BlockInfo,
+        block_timestamp_ms: Option<u64>,
+    ) -> Result<Self, BaseEthApiError>
+    where
+        N: NodePrimitives<SignedTx: BaseTransaction, Receipt = BaseReceipt>,
+    {
         let timestamp = input.meta.timestamp;
         let tx_signed = *input.tx.inner();
 
         let mut core_receipt = build_receipt(input, None, |receipt, next_log_index, meta| {
-            let map_logs = move |receipt: alloy_consensus::Receipt| {
-                let Receipt { status, cumulative_gas_used, logs } = receipt;
-                let logs = Log::collect_for_receipt(next_log_index, meta, logs)
-                    .into_iter()
-                    .map(BaseLogResponse::from)
-                    .collect();
-                Receipt { status, cumulative_gas_used, logs }
-            };
-            let mapped_receipt: BaseReceipt<BaseLogResponse> = match receipt {
-                BaseReceipt::Legacy(receipt) => BaseReceipt::Legacy(map_logs(receipt)),
-                BaseReceipt::Eip2930(receipt) => BaseReceipt::Eip2930(map_logs(receipt)),
-                BaseReceipt::Eip1559(receipt) => BaseReceipt::Eip1559(map_logs(receipt)),
-                BaseReceipt::Eip7702(receipt) => BaseReceipt::Eip7702(map_logs(receipt)),
-                BaseReceipt::Deposit(receipt) => BaseReceipt::Deposit(receipt.map_inner(map_logs)),
-            };
-            mapped_receipt.into_with_bloom()
+            let mut index = next_log_index;
+            receipt
+                .map_logs(|inner| {
+                    let log_index = index;
+                    index += 1;
+                    BaseLogResponse {
+                        inner: Log {
+                            inner,
+                            block_hash: Some(meta.block_hash),
+                            block_number: Some(meta.block_number),
+                            block_timestamp: Some(meta.timestamp),
+                            transaction_hash: Some(meta.tx_hash),
+                            transaction_index: Some(meta.index),
+                            log_index: Some(log_index as u64),
+                            removed: false,
+                        },
+                        block_timestamp_ms,
+                    }
+                })
+                .into_with_bloom()
         });
         // `build_receipt` derives a creation address from `tx.nonce()`, which is always zero
         // for a deposit. A creating deposit deploys at the sender's nonce before execution,
@@ -372,7 +390,7 @@ impl BaseReceiptBuilder {
 #[cfg(test)]
 mod tests {
     use alloy_consensus::{
-        Block, BlockBody, Eip658Value, Sealed, TxEip7702, transaction::TransactionMeta,
+        Block, BlockBody, Eip658Value, Receipt, Sealed, TxEip7702, transaction::TransactionMeta,
     };
     use alloy_eips::eip2718::Decodable2718;
     use alloy_primitives::{Address, Bytes, Signature, TxKind, U256, hex};

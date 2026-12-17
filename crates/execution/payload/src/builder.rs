@@ -25,6 +25,7 @@ use base_observability_events::{
 use evm2::{
     block::bundle_state::TransitionState,
     env::BlockEnv,
+    ethereum::eip8141::FrameGas,
     evm::{CacheDB, Db},
 };
 use reth_basic_payload_builder::{
@@ -907,7 +908,7 @@ impl ExecutionInfo {
     }
 
     /// Account for a committed transaction without treating billed gas as Amsterdam capacity.
-    pub fn record_gas(&mut self, gas: GasOutput) {
+    pub const fn record_gas(&mut self, gas: GasOutput) {
         self.cumulative_gas_used += gas.tx_gas_used();
         self.cumulative_regular_gas_used += gas.regular_gas_used();
         self.cumulative_state_gas_used += gas.state_gas_used();
@@ -947,14 +948,16 @@ impl ExecutionInfo {
             }
         }
 
-        if let Some(cap) = self.regular_gas_limit_cap {
-            // Only regular gas is capped: the entire reservation can be spent on state.
-            tx_reserved_gas.min(cap)
-                > block_gas_limit.saturating_sub(self.cumulative_regular_gas_used)
-                || tx_reserved_gas > block_gas_limit.saturating_sub(self.cumulative_state_gas_used)
-        } else {
-            self.cumulative_gas_used.saturating_add(tx_reserved_gas) > block_gas_limit
-        }
+        self.regular_gas_limit_cap.map_or_else(
+            || self.cumulative_gas_used.saturating_add(tx_reserved_gas) > block_gas_limit,
+            |cap| {
+                // Only regular gas is capped: the entire reservation can be spent on state.
+                tx_reserved_gas.min(cap)
+                    > block_gas_limit.saturating_sub(self.cumulative_regular_gas_used)
+                    || tx_reserved_gas
+                        > block_gas_limit.saturating_sub(self.cumulative_state_gas_used)
+            },
+        )
     }
 
     /// Returns true if adding a transaction of `tx_uncompressed_size` EIP-2718 encoded bytes
@@ -1430,14 +1433,27 @@ where
             }
 
             // Checked before cloning the candidate: in a full block most candidates stop here.
-            if info.is_tx_over_limits(
-                tx_da_size,
-                block_gas_limit,
-                tx_da_limit,
-                block_da_limit,
-                tx.gas_limit(),
-                da_footprint_gas_scalar,
-            ) {
+            // Frames sign separate gas budgets, unlike a standard transaction where
+            // the whole limit is available for state. Keep the common DA check below.
+            let frame = tx.frame_transaction();
+            let frame_over_limit = frame.is_some_and(|tx| {
+                !FrameGas::calculate(tx, builder.evm_env().version()).is_ok_and(|gas| {
+                    gas.execution
+                        <= block_gas_limit.saturating_sub(info.cumulative_regular_gas_used)
+                        && gas.state
+                            <= block_gas_limit.saturating_sub(info.cumulative_state_gas_used)
+                })
+            });
+            if frame_over_limit
+                || info.is_tx_over_limits(
+                    tx_da_size,
+                    block_gas_limit,
+                    tx_da_limit,
+                    block_da_limit,
+                    if frame.is_some() { 0 } else { tx.gas_limit() },
+                    da_footprint_gas_scalar,
+                )
+            {
                 // we can't fit this transaction into the block, so we need to mark it as
                 // invalid which also removes all dependent transaction from
                 // the iterator before we can continue

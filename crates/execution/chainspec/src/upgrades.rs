@@ -11,7 +11,7 @@ pub trait ChainUpgradesExt {
     ///
     /// Pre-Bedrock Ethereum upgrades are set to block 0. Paired Ethereum upgrades
     /// use their Base counterpart's timestamp:
-    /// Shanghai=Canyon, Cancun=Ecotone, Prague=Isthmus, Osaka=Azul, Amsterdam=Everest.
+    /// Shanghai=Canyon, Cancun=Ecotone, Prague=Isthmus, Osaka=Azul, Amsterdam=Everest, Bogota=Zenith.
     fn to_chain_upgrades(&self) -> ChainHardforks;
 }
 
@@ -94,6 +94,11 @@ impl ChainUpgradesExt for ChainUpgrades {
             forks.push((BaseUpgrade::Everest.boxed(), everest));
         }
 
+        let zenith = self[BaseUpgrade::Zenith];
+        if !matches!(zenith, ForkCondition::Never) {
+            forks.push((EthereumHardfork::Bogota.boxed(), zenith));
+            forks.push((BaseUpgrade::Zenith.boxed(), zenith));
+        }
         ChainHardforks::new(forks)
     }
 }

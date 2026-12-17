@@ -51,6 +51,8 @@ pub struct BaseTxResultExt {
 /// over the transaction.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BaseEvmExt {
+    /// Combined execution and state reservation for the current frame transaction.
+    pub frame_maximum: u64,
     /// L1 data fee charged for the transaction currently executing.
     pub l1_fee: U256,
     /// Operator fee charged upfront (on the gas limit) for the transaction currently executing;

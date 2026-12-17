@@ -19,7 +19,7 @@
 #   GAS_LIMIT  declared gas limit per transaction        (default 1000000)
 #   SENDER_KEY private key of the funded devnet sender   (default ANVIL_ACCOUNT_3_KEY)
 #
-# Requires Foundry's `cast`, `jq`, and `python3`.
+# Requires Foundry's `cast`, `jq`, `python3`, and the local debug RPC.
 set -euo pipefail
 
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
@@ -90,18 +90,23 @@ BAL_AFTER="$(cast balance "$FROM" --rpc-url "$RPC")"
 # Block gasUsed, the declared limits of the user transactions, and the metered gas of the
 # deposits in each touched block (deposits are not priced by gas limit).
 blocks="{}"
-deposit_receipts="{}"
+deposit_remaining="{}"
 for number in $(jq -r '[.[].blockNumber] | unique | .[]' <<<"$receipts"); do
     number="$(cast to-dec "$number")"
     block="$(cast block "$number" --full --rpc-url "$RPC" --json | unwrap)"
     blocks="$(jq -c --arg n "$number" --argjson b "$block" '. + {($n): $b}' <<<"$blocks")"
     for hash in $(jq -r '.transactions[] | select(.type == "0x7e") | .hash' <<<"$block"); do
-        receipt="$(cast receipt "$hash" --rpc-url "$RPC" --json | unwrap)"
-        deposit_receipts="$(jq -c --arg h "$hash" --argjson r "$receipt" '. + {($h): $r}' <<<"$deposit_receipts")"
+        # EIP-7778 counts gas before refunds. The recurring deposits terminate
+        # with a top-level RETURN or STOP, so trace the gas left at that point.
+        remaining="$(cast rpc --rpc-url "$RPC" debug_traceTransaction "$hash" \
+            '{"disableStack":true,"disableStorage":true}' | jq -e '
+                .structLogs[-1] | select(.depth == 1 and (.op == "RETURN" or .op == "STOP"))
+                | .gas - .gasCost')"
+        deposit_remaining="$(jq -c --arg h "$hash" --argjson gas "$remaining" '. + {($h): $gas}' <<<"$deposit_remaining")"
     done
 done
 
-RECEIPTS="$receipts" BLOCKS="$blocks" DEPOSIT_RECEIPTS="$deposit_receipts" python3 - "$BAL_BEFORE" "$BAL_AFTER" "$ESTIMATE" "$GAS_LIMIT" "$VALUE_WEI" <<'PY'
+RECEIPTS="$receipts" BLOCKS="$blocks" DEPOSIT_REMAINING="$deposit_remaining" python3 - "$BAL_BEFORE" "$BAL_AFTER" "$ESTIMATE" "$GAS_LIMIT" "$VALUE_WEI" <<'PY'
 import json, os, sys
 
 def n(x):
@@ -115,7 +120,7 @@ def n(x):
 bal_before, bal_after, estimate, gas_limit, value = (n(a) for a in sys.argv[1:6])
 receipts = json.loads(os.environ["RECEIPTS"])
 blocks = json.loads(os.environ["BLOCKS"])
-deposit_receipts = json.loads(os.environ["DEPOSIT_RECEIPTS"])
+deposit_remaining = json.loads(os.environ["DEPOSIT_REMAINING"])
 
 # Operator fee (Isthmus onward) on the billed gas, from the receipt's L1Block parameters:
 # Jovian prices it as gas * scalar * 100 + constant (OPERATOR_FEE_JOVIAN_MULTIPLIER).
@@ -163,7 +168,7 @@ for number, b in sorted(blocks.items(), key=lambda kv: n(kv[0])):
     txs = [t for t in b.get("transactions", []) if isinstance(t, dict)]
     # Deposits (type 0x7e) are not priced by gas limit and keep metered gas.
     user_limits = sum(n(t.get("gas")) for t in txs if n(t.get("type")) != 0x7E)
-    deposit_gas = sum(n(deposit_receipts.get(t["hash"], {}).get("gasUsed")) for t in txs if n(t.get("type")) == 0x7E)
+    deposit_gas = sum(n(t["gas"]) - deposit_remaining[t["hash"]] for t in txs if n(t.get("type")) == 0x7E)
     header = n(b.get("gasUsed"))
     # This isolated workload sends only transfers to a funded account. The recurring
     # deposits update existing slots, so regular gas dominates state gas.
@@ -171,7 +176,7 @@ for number, b in sorted(blocks.items(), key=lambda kv: n(kv[0])):
     probes = {r["transactionHash"] for r in receipts if n(r["blockNumber"]) == n(number)}
     block_ok = users == probes and header == len(probes) * estimate + deposit_gas
     blocks_ok &= block_ok
-    print(f"  block {n(number)}: gasUsed={header} sum(user tx gas limits)={user_limits} deposit gasUsed={deposit_gas} txs={len(txs)}"
+    print(f"  block {n(number)}: gasUsed={header} sum(user tx gas limits)={user_limits} deposit pre-refund gas={deposit_gas} txs={len(txs)}"
           + ("  <- header counts metered capacity" if block_ok else "  <- MISMATCH (check for unrelated transactions)"))
 
 ok = all_limit and balance_ok and estimate_ok and blocks_ok and all(n(r["status"]) == 1 for r in receipts)

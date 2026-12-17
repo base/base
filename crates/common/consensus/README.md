@@ -13,6 +13,15 @@ the Base protocol.
 For consensus types that are not modified by Base, the `alloy-consensus` types should be used
 instead.
 
+## Frame transactions
+
+The Hegotá devnet-0 format uses EIP-2718 type `0x06` with RLP, an explicit sender,
+and proofs inside frames rather than an outer signature. Decoding does not authorize
+the sender. Zenith gates execution and pool admission; blob frames are unsupported.
+The transaction ID commits to the signing digest and witness, while the transaction
+trie commits to the encoded bytes. Read `TxReceipt::logs()` for flattened logs or
+`as_eip8141()` for the payer and per-frame outcomes.
+
 ## Usage
 
 Add the dependency to your `Cargo.toml`:

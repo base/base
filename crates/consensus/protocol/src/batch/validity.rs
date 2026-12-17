@@ -44,6 +44,8 @@ pub enum BatchDropReason {
     DepositTransaction,
     /// EIP-7702 transaction included before Isthmus activation.
     Eip7702PreIsthmus,
+    /// EIP-8141 transaction included before Zenith activation.
+    Eip8141PreZenith,
     /// Non-empty batch in Jovian transition block.
     NonEmptyTransitionBlock,
 
@@ -99,6 +101,7 @@ impl core::fmt::Display for BatchDropReason {
             }
             Self::EmptyTransaction => write!(f, "batch contains empty transaction"),
             Self::DepositTransaction => write!(f, "batch contains deposit transaction"),
+            Self::Eip8141PreZenith => write!(f, "EIP-8141 transaction before Zenith activation"),
             Self::Eip7702PreIsthmus => write!(f, "EIP-7702 transaction before Isthmus activation"),
             Self::NonEmptyTransitionBlock => write!(f, "non-empty batch in transition block"),
             Self::SpanBatchPreDelta => write!(f, "span batch received before Delta upgrade"),

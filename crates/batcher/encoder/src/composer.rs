@@ -62,11 +62,15 @@ impl BatchComposer {
 
 #[cfg(test)]
 mod tests {
-    use alloy_consensus::{BlockBody, Header, SignableTransaction, TxLegacy};
-    use alloy_eips::eip2718::Encodable2718;
+    use alloy_consensus::{BlockBody, Header, SignableTransaction, TxEip8141, TxLegacy};
+    use alloy_eips::{
+        eip2718::Encodable2718,
+        eip8141::{Frame, FrameLimits, FrameMode, TransactionFees},
+    };
     use alloy_primitives::{Address, B256, Bytes, Sealed, Signature, U256};
     use base_common_consensus::{BaseBlock, BaseTxEnvelope, TxDeposit};
-    use base_protocol::{L1BlockInfoBedrock, L1BlockInfoTx};
+    use base_common_genesis::RollupConfig;
+    use base_protocol::{Batch, L1BlockInfoBedrock, L1BlockInfoTx, SpanBatch};
     use rstest::rstest;
 
     use super::{BatchComposeError, BatchComposer};
@@ -118,6 +122,62 @@ mod tests {
         let block = make_block(vec![valid_deposit_tx(), user_tx]);
         let batch = BatchComposer::block_to_single_batch(&block).unwrap();
         assert_eq!(batch.transactions, vec![expected]);
+    }
+
+    #[test]
+    fn frame_transaction_round_trips_through_single_and_span_batches() {
+        let cfg = RollupConfig::default();
+        let chain_id = cfg.l2_chain_id.id();
+        let tx = TxEip8141 {
+            chain_id,
+            nonce: 37,
+            sender: Address::repeat_byte(0x42),
+            frames: vec![
+                Frame {
+                    mode: FrameMode::Verify,
+                    limits: FrameLimits { execution: 50_000, state: 0 },
+                    data: Bytes::from_static(b"verify"),
+                    ..Default::default()
+                },
+                Frame {
+                    mode: FrameMode::Sender,
+                    limits: FrameLimits { execution: 20_000, state: 10_000 },
+                    value: U256::from(7),
+                    data: Bytes::from_static(b"transfer"),
+                    ..Default::default()
+                },
+            ],
+            fees: TransactionFees {
+                max_fee: U256::from(1) << 160,
+                max_priority_fee_per_gas: U256::from(3),
+            },
+            ..Default::default()
+        };
+        let expected = vec![Bytes::from(tx.encoded_2718())];
+        let block = make_block(vec![valid_deposit_tx(), BaseTxEnvelope::Eip8141(Sealed::new(tx))]);
+        let single = BatchComposer::block_to_single_batch(&block).unwrap();
+        let mut buf = Vec::new();
+        Batch::Single(single).encode(&mut buf).unwrap();
+        let Batch::Single(decoded) = Batch::decode(&mut buf.as_slice(), &cfg).unwrap() else {
+            panic!("expected singular batch")
+        };
+        assert_eq!(decoded.transactions, expected);
+
+        let mut span = SpanBatch { chain_id, ..Default::default() };
+        span.append_singular_batch(decoded, 0).unwrap();
+        assert!(span.txs.full_txs(chain_id ^ 1).is_err());
+        let mut inconsistent = span.txs.clone();
+        inconsistent.tx_sigs[0] = Signature::test_signature();
+        assert!(inconsistent.full_txs(chain_id).is_err());
+        inconsistent.tx_sigs[0] = span.txs.tx_sigs[0];
+        inconsistent.tx_gases[0] += 1;
+        assert!(inconsistent.full_txs(chain_id).is_err());
+        buf.clear();
+        Batch::Span(span).encode(&mut buf).unwrap();
+        let Batch::Span(decoded) = Batch::decode(&mut buf.as_slice(), &cfg).unwrap() else {
+            panic!("expected span batch")
+        };
+        assert_eq!(decoded.batches[0].transactions, expected);
     }
 
     /// The batch takes its parent hash and timestamp from the block header, and its epoch from

@@ -398,7 +398,7 @@ mod tests {
             block_hash: None,
             block_number: Some(1),
             block_timestamp: None,
-            effective_gas_price: Some(1),
+            effective_gas_price: Some(alloy_primitives::U256::ONE),
             transaction_index: Some(0),
         };
         let block: alloy_rpc_types_eth::Block<base_common_rpc_types::Transaction> =

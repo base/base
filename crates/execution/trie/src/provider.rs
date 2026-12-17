@@ -11,15 +11,13 @@ use reth_provider::{
     ProviderResult, StateProofProvider, StateProvider, StateRootProvider, StorageRootProvider,
 };
 use reth_trie::{
-    StateRoot, StorageRoot,
-    hashed_cursor::zero_destroyed_account_storage,
-    proof::{self, Proof},
-    witness::TrieWitness,
+    StateRoot, StorageRoot, hashed_cursor::zero_destroyed_account_storage,
+    proof_v2::MultiProofCalculator, witness::TrieWitness,
 };
 use reth_trie_common::{
     AccountProof, DecodedMultiProofV2, ExecutionWitnessMode, HashedPostState, HashedStorage,
-    KeccakKeyHasher, MultiProof, MultiProofTargets, MultiProofTargetsV2, StorageMultiProof,
-    StorageProof, TrieInputSorted, updates::TrieUpdates,
+    KeccakKeyHasher, MultiProofTargetsV2, StorageMultiProof, StorageProof, TrieInputSorted,
+    updates::TrieUpdates,
 };
 
 use crate::{
@@ -163,7 +161,7 @@ impl<'a, Storage: BaseProofsStore + Clone> StorageRootProvider
         slot: B256,
         storage: HashedStorage,
     ) -> ProviderResult<StorageProof> {
-        proof::StorageProof::overlay_storage_proof(
+        MultiProofCalculator::overlay_storage_proof(
             self.storage,
             self.block_number,
             address,
@@ -179,7 +177,7 @@ impl<'a, Storage: BaseProofsStore + Clone> StorageRootProvider
         slots: &[B256],
         storage: HashedStorage,
     ) -> ProviderResult<StorageMultiProof> {
-        proof::StorageProof::overlay_storage_multiproof(
+        MultiProofCalculator::overlay_storage_multiproof(
             self.storage,
             self.block_number,
             address,
@@ -219,7 +217,8 @@ impl<'a, Storage: BaseProofsStore + Clone> StateProofProvider
         _requires_masks: bool,
     ) -> ProviderResult<DecodedMultiProofV2> {
         // The stored trie at `block_number` matches its hashed state, so masks are exact.
-        Proof::multiproof_v2(self.storage, self.block_number, targets).map_err(ProviderError::from)
+        MultiProofCalculator::multiproof_v2(self.storage, self.block_number, targets)
+            .map_err(ProviderError::from)
     }
 }
 
@@ -236,17 +235,23 @@ impl<Storage: BaseProofsStore + Clone> BaseProofsStateProviderRef<'_, Storage> {
         address: Address,
         slots: &[B256],
     ) -> ProviderResult<AccountProof> {
-        Proof::overlay_account_proof(self.storage, self.block_number, input, address, slots)
-            .map_err(ProviderError::from)
+        MultiProofCalculator::overlay_account_proof(
+            self.storage,
+            self.block_number,
+            input,
+            address,
+            slots,
+        )
+        .map_err(ProviderError::from)
     }
 
     /// Computes a multiproof on top of sorted overlay state.
     pub fn multiproof(
         &self,
         input: TrieInputSorted,
-        targets: MultiProofTargets,
-    ) -> ProviderResult<MultiProof> {
-        Proof::overlay_multiproof(self.storage, self.block_number, input, targets)
+        targets: MultiProofTargetsV2,
+    ) -> ProviderResult<DecodedMultiProofV2> {
+        MultiProofCalculator::overlay_multiproof(self.storage, self.block_number, input, targets)
             .map_err(ProviderError::from)
     }
 

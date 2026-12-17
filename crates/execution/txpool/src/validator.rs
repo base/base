@@ -8,23 +8,24 @@ use std::{
 };
 
 use alloy_consensus::{BlockHeader, Transaction, constants::KECCAK_EMPTY};
-use alloy_primitives::U256;
-use base_common_chains::{BaseFeature, Upgrades};
+use alloy_primitives::{B256, Sealable, U256};
+use base_common_chains::{BaseFeature, BaseUpgrade, Upgrades};
 use base_common_evm::{BaseSpecId, L1BlockInfo};
 use base_common_genesis::DaFootprintGasScalarUpdate;
+use evm2::ethereum::eip8141::FrameGas;
 use parking_lot::RwLock;
 use reth_chainspec::ChainSpecProvider;
-use reth_evm::ConfigureEvm;
+use reth_evm::{ConfigureEvm, EvmEnv};
 use reth_primitives_traits::{
-    Block, BlockBody, BlockTy, GotExpected, SealedBlock,
+    Block, BlockBody, BlockTy, GotExpected, HeaderTy, SealedBlock,
     transaction::error::InvalidTransactionError,
 };
 use reth_storage_api::{AccountInfoReader, BlockReaderIdExt, StateProviderFactory};
 use reth_transaction_pool::{
     EthPoolTransaction, EthTransactionValidator, TransactionOrigin, TransactionValidationOutcome,
     TransactionValidator,
-    error::{InvalidPoolTransactionError, PoolTransactionError},
-    validate::ValidTransaction,
+    error::{Eip8141PoolTransactionError, InvalidPoolTransactionError, PoolTransactionError},
+    validate::{FrameValidationContext, ValidTransaction},
 };
 
 use crate::{BasePooledTx, ValidatorMetrics};
@@ -63,6 +64,8 @@ impl PoolTransactionError for BaseTxPoolError {
 pub struct BaseL1BlockInfo {
     /// The current L1 block info.
     l1_block_info: RwLock<L1BlockInfo>,
+    /// Fee inputs pinned to the same head as the native validation prefix.
+    frame_fees: RwLock<Option<(B256, FrameValidationContext, L1BlockInfo)>>,
     /// Current block timestamp.
     timestamp: AtomicU64,
 }
@@ -121,7 +124,10 @@ impl<Client, Tx, Evm> BaseTransactionValidator<Client, Tx, Evm> {
 
 impl<Client, Tx, Evm> BaseTransactionValidator<Client, Tx, Evm>
 where
-    Client: ChainSpecProvider<ChainSpec: Upgrades> + StateProviderFactory + BlockReaderIdExt + Sync,
+    Client: ChainSpecProvider<ChainSpec: Upgrades>
+        + StateProviderFactory
+        + BlockReaderIdExt<Header = HeaderTy<Evm::Primitives>>
+        + Sync,
     Tx: EthPoolTransaction + BasePooledTx,
     Evm: ConfigureEvm,
 {
@@ -139,6 +145,7 @@ where
             } else {
                 this.update_l1_block_info(block.header(), block.body().transactions());
             }
+            this.update_frame_fees(block.header(), block.header().hash_slow());
         }
 
         this
@@ -175,6 +182,47 @@ where
         {
             *self.block_info.l1_block_info.write() = l1_block_info;
         }
+    }
+
+    fn frame_context(&self, header: &HeaderTy<Evm::Primitives>) -> Option<FrameValidationContext> {
+        if !self
+            .chain_spec()
+            .fork_condition(BaseUpgrade::Zenith)
+            .active_at_timestamp(header.timestamp())
+        {
+            return None;
+        }
+        let env = self.inner.evm_config().evm_env(header).ok()?;
+        Some(FrameValidationContext {
+            version: *env.version(),
+            base_fee: env.block_env().basefee,
+            blob_fee: env.block_env().blob_basefee,
+        })
+    }
+
+    fn update_frame_fees(&self, header: &HeaderTy<Evm::Primitives>, hash: B256) {
+        *self.block_info.frame_fees.write() = self
+            .frame_context(header)
+            .map(|context| (hash, context, self.block_info.l1_block_info.read().clone()));
+    }
+
+    fn frame_fees_at(&self, head: B256) -> Option<(L1BlockInfo, FrameValidationContext)> {
+        if let Some((hash, context, info)) = self.block_info.frame_fees.read().as_ref()
+            && *hash == head
+        {
+            return Some((info.clone(), *context));
+        }
+        // Reth reads the latest header independently of pool head notifications.
+        // On a race, price the prefix's exact block without replacing the shared cache.
+        let block = self.client().block_by_hash(head).ok()??;
+        let context = self.frame_context(block.header())?;
+        let info = if block.header().number() == 0 {
+            L1BlockInfo::default()
+        } else {
+            base_execution_evm::extract_l1_info_from_tx(block.body().transactions().first()?)
+                .ok()?
+        };
+        Some((info, context))
     }
 
     /// Validates a single transaction.
@@ -219,7 +267,20 @@ where
         transaction: Tx,
         state: &mut Option<Box<dyn AccountInfoReader + Send>>,
     ) -> TransactionValidationOutcome<Tx> {
-        if transaction.is_eip4844() {
+        // Only the protocol pool tracks frame reservations. Private admission bypasses
+        // Reth's prefix simulation and validity transactions use a separate store.
+        if transaction.is_eip4844()
+            || (transaction.is_eip8141()
+                && (!self
+                    .chain_spec()
+                    .fork_condition(BaseUpgrade::Zenith)
+                    .active_at_timestamp(self.block_timestamp())
+                    || transaction
+                        .frame_transaction()
+                        .is_none_or(|frame| !frame.blob_versioned_hashes.is_empty())
+                    || origin.is_private()
+                    || !transaction.validity_conditions().is_empty()))
+        {
             return TransactionValidationOutcome::Invalid(
                 transaction,
                 InvalidTransactionError::TxTypeNotSupported.into(),
@@ -227,6 +288,15 @@ where
         }
 
         let outcome = self.inner.validate_one_with_state(origin, transaction, state);
+        if let TransactionValidationOutcome::Valid { transaction: valid, .. } = &outcome
+            && valid.transaction().is_eip8141()
+            && valid.transaction().frame_validation().is_none()
+        {
+            return TransactionValidationOutcome::Error(
+                *valid.transaction().hash(),
+                Box::new(Eip8141PoolTransactionError::PublicMempoolValidationUnavailable),
+            );
+        }
         self.apply_base_checks(Self::reject_delegated_validity(outcome))
     }
 
@@ -260,6 +330,18 @@ where
         }
     }
 
+    fn frame_budget_covers_fees(
+        budget: U256,
+        tip: U256,
+        gas: U256,
+        base_fee: U256,
+        extras: U256,
+    ) -> bool {
+        gas.checked_mul(base_fee)
+            .and_then(|base| budget.checked_sub(base))
+            .is_some_and(|remaining| remaining.saturating_sub(gas.saturating_mul(tip)) >= extras)
+    }
+
     /// Performs the necessary Base-specific checks on top of the regular eth outcome: the DA
     /// footprint limit and that `balance` covers the transaction's
     /// cost plus its L1 data and operator fees.
@@ -281,7 +363,18 @@ where
             authorities,
         } = outcome
         {
-            let mut l1_block_info = self.block_info.l1_block_info.read().clone();
+            let tx = valid_tx.transaction();
+            let (mut l1_block_info, frame_context) = if let Some(metadata) = tx.frame_validation() {
+                let Some((l1, context)) = self.frame_fees_at(metadata.head_hash) else {
+                    return TransactionValidationOutcome::Error(
+                        *tx.hash(),
+                        Box::new(std::io::Error::other("frame validation fee inputs unavailable")),
+                    );
+                };
+                (l1, Some(context))
+            } else {
+                (self.block_info.l1_block_info.read().clone(), None)
+            };
 
             // Check to ensure tx doesn't exceed the DA footprint limit
             if self
@@ -313,6 +406,41 @@ where
             // Must mirror the execution-side cost in `BaseHandler` (L1 data fee + operator fee
             // post-Isthmus); otherwise operator-fee-underfunded txs get admitted but never execute.
             let spec_id = BaseSpecId::from_timestamp(self.chain_spec(), self.block_timestamp());
+            if let (Some(frame), Some(context)) = (tx.frame_transaction(), frame_context) {
+                // Reth reserves the entire signed budget against the approved payer.
+                // Native escrow takes the requested tip up to that budget; Base fees
+                // must fit in what remains, not be charged separately to the sender.
+                let affordable =
+                    FrameGas::calculate(frame, &context.version).ok().is_some_and(|limits| {
+                        let gas = U256::from(limits.maximum);
+                        let extras = l1_block_info.tx_cost(&encoded, gas, spec_id);
+                        Self::frame_budget_covers_fees(
+                            frame.fees.max_fee,
+                            frame.fees.max_priority_fee_per_gas,
+                            gas,
+                            context.base_fee,
+                            extras,
+                        )
+                    });
+                drop(encoded);
+                if !affordable {
+                    return TransactionValidationOutcome::Invalid(
+                        valid_tx.into_transaction(),
+                        Eip8141PoolTransactionError::PublicMempoolPolicy(
+                            "signed frame budget does not cover Base fees",
+                        )
+                        .into(),
+                    );
+                }
+                return TransactionValidationOutcome::Valid {
+                    balance,
+                    state_nonce,
+                    transaction: valid_tx,
+                    propagate,
+                    bytecode_hash,
+                    authorities,
+                };
+            }
             let cost_addition = l1_block_info.tx_cost(
                 &encoded,
                 U256::from(valid_tx.transaction().gas_limit()),
@@ -356,7 +484,10 @@ where
 
 impl<Client, Tx, Evm> TransactionValidator for BaseTransactionValidator<Client, Tx, Evm>
 where
-    Client: ChainSpecProvider<ChainSpec: Upgrades> + StateProviderFactory + BlockReaderIdExt + Sync,
+    Client: ChainSpecProvider<ChainSpec: Upgrades>
+        + StateProviderFactory
+        + BlockReaderIdExt<Header = HeaderTy<Evm::Primitives>>
+        + Sync,
     Tx: EthPoolTransaction + BasePooledTx,
     Evm: ConfigureEvm,
 {
@@ -386,9 +517,16 @@ where
         outcomes
     }
 
+    fn max_tx_input_bytes(&self) -> usize {
+        self.inner.max_tx_input_bytes()
+    }
+
     fn on_new_head_block(&self, new_tip_block: &SealedBlock<Self::Block>) {
         self.inner.on_new_head_block(new_tip_block);
         self.update_l1_block_info(new_tip_block.header(), new_tip_block.body().transactions());
+        self.update_frame_fees(new_tip_block.header(), new_tip_block.hash());
+        // Keep the default frame_validation_context (None): L1/operator fees can
+        // change even when Reth's execution rules and base fees are unchanged.
     }
 }
 

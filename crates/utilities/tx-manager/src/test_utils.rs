@@ -56,7 +56,7 @@ impl MockTxManager {
             block_hash: Some(B256::ZERO),
             block_number: Some(1),
             gas_used: 21_000,
-            effective_gas_price: 1_000_000_000,
+            effective_gas_price: alloy_primitives::U256::from_limbs([1_000_000_000, 0, 0, 0]),
             blob_gas_used: None,
             blob_gas_price: None,
             from: Address::ZERO,

@@ -4,15 +4,26 @@
 //! [`BaseBlockExecutor`] and asserts the receipts (types, status, cumulative gas, deposit
 //! nonce/version) and post-block state.
 
-use alloy_consensus::{TxEip1559, transaction::Recovered};
-use alloy_primitives::{Address, Bytes, TxKind, U256};
+use alloy_consensus::{TxEip1559, TxEip8141, transaction::Recovered};
+use alloy_eips::{
+    Encodable2718,
+    eip8141::{ApprovalScope, Frame, FrameLimits, FrameMode, FrameStatus, TransactionFees},
+};
+use alloy_primitives::{Address, B256, Bytes, TxKind, U256};
 use base_common_consensus::{BaseReceiptEnvelope, Predeploys, TxDeposit};
 use base_common_evm2::{
     BaseBlockExecutionCtx, BaseBlockExecutor, BaseEvmTypes, BaseSpecId, BaseTxEnvelope,
 };
 use base_common_genesis::BaseUpgrade;
 use base_common_l1_fees::L1FeeParams;
-use evm2::{Evm, Precompiles, env::BlockEnv, ethereum::TxEnvelope, evm::InMemoryDB};
+use evm2::{
+    AccountInfo, Evm, Precompiles,
+    bytecode::Bytecode,
+    env::BlockEnv,
+    ethereum::{TxEnvelope, eip8141::FrameGas},
+    evm::InMemoryDB,
+    registry::HandlerError,
+};
 
 const SENDER: Address = Address::repeat_byte(0x11);
 const TARGET: Address = Address::repeat_byte(0x22);
@@ -21,6 +32,7 @@ const COINBASE: Address = Address::repeat_byte(0x33);
 const fn cumulative_gas(receipt: &BaseReceiptEnvelope) -> u64 {
     match receipt {
         BaseReceiptEnvelope::Deposit(r) => r.receipt.inner.cumulative_gas_used,
+        BaseReceiptEnvelope::Eip8141(r) => r.payload().cumulative_gas_used,
         BaseReceiptEnvelope::Legacy(r)
         | BaseReceiptEnvelope::Eip2930(r)
         | BaseReceiptEnvelope::Eip1559(r)
@@ -402,4 +414,128 @@ fn everest_reserves_only_execution_cap_for_regular_gas() {
     let (_, result, _) = executor.finish();
     assert_eq!(result.gas_used, 30_000);
     assert_eq!(cumulative_gas(&result.receipts[1]), 2 * (cap + 15_000));
+}
+
+// Separate APPROVE scopes: sender authorizes execution and TARGET sponsors payment.
+fn sponsored_frame(max_fee: U256) -> TxEip8141 {
+    let verify = |target: Address, scope: ApprovalScope| Frame {
+        mode: FrameMode::Verify,
+        target: target.into(),
+        flags: scope as u8,
+        limits: FrameLimits { execution: 100_000, state: 300_000 },
+        ..Default::default()
+    };
+    TxEip8141 {
+        chain_id: 1,
+        sender: SENDER,
+        frames: vec![
+            verify(SENDER, ApprovalScope::Execution),
+            verify(TARGET, ApprovalScope::Payment),
+        ],
+        fees: TransactionFees { max_fee, max_priority_fee_per_gas: U256::ONE },
+        ..Default::default()
+    }
+}
+
+fn frame_env(tx: TxEip8141) -> Recovered<BaseTxEnvelope> {
+    let encoded = tx.encoded_2718().into();
+    Recovered::new_unchecked(BaseTxEnvelope::standard(TxEnvelope::Eip8141(tx), encoded), SENDER)
+}
+
+fn zenith(payer_balance: U256) -> Evm<'static, BaseEvmTypes> {
+    let spec = BaseSpecId::new(BaseUpgrade::Zenith);
+    let mut db = InMemoryDB::default();
+    for (address, scope, balance) in [
+        (SENDER, ApprovalScope::Execution, U256::ZERO),
+        (TARGET, ApprovalScope::Payment, payer_balance),
+    ] {
+        let code = Bytecode::new_legacy(Bytes::from(vec![0x60, scope as u8, 0x5f, 0x5f, 0xaa]));
+        db.insert_account_info(
+            &address,
+            AccountInfo::default().with_balance(balance).with_code(code),
+        );
+    }
+    let block = BlockEnv::<BaseEvmTypes> {
+        beneficiary: COINBASE,
+        basefee: U256::ONE,
+        // Each dimension fits but the combined fee reservation exceeds this limit.
+        gas_limit: U256::from(600_000),
+        ext: L1FeeParams {
+            l1_base_fee: U256::from(1_000_000),
+            l1_base_fee_scalar: U256::from(1_000),
+            operator_fee_constant: Some(U256::from(7)),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    Evm::new(spec, block, BaseEvmTypes::tx_registry(spec), db, BaseEvmTypes::precompiles(spec))
+}
+
+#[test]
+fn zenith_bills_the_approved_payer_and_preserves_frame_receipts() {
+    let initial = U256::from(1_000_000_000);
+    let mut evm = zenith(initial);
+    let tx = sponsored_frame(initial);
+    let maximum = FrameGas::calculate(&tx, evm.version()).unwrap().maximum;
+    let env = frame_env(tx);
+    assert_eq!(evm.validate_frame_prefix(&env, 2).unwrap().payer, TARGET);
+    let mut executor = BaseBlockExecutor::new(evm, BaseBlockExecutionCtx::default());
+    executor.execute_transaction(&env).unwrap();
+    let (mut evm, output, _) = executor.finish();
+    let receipt = output.receipts[0].as_eip8141().unwrap();
+    assert_eq!(receipt.payer, TARGET);
+    assert_eq!(receipt.cumulative_gas_used, maximum);
+    assert!(output.gas_used < maximum);
+    assert_eq!(receipt.frame_receipts.len(), 2);
+    assert!(receipt.frame_receipts.iter().all(|r| r.status == FrameStatus::Success));
+    assert_eq!(nonce(&mut evm, SENDER), 1);
+    assert_eq!(balance(&mut evm, SENDER), U256::ZERO);
+    let l1 = balance(&mut evm, Predeploys::L1_FEE_VAULT);
+    assert!(l1 > U256::ZERO);
+    assert_eq!(balance(&mut evm, Predeploys::OPERATOR_FEE_VAULT), U256::from(7));
+    assert_eq!(balance(&mut evm, Predeploys::BASE_FEE_VAULT), U256::from(maximum));
+    assert_eq!(balance(&mut evm, COINBASE), U256::from(maximum));
+    assert_eq!(balance(&mut evm, TARGET), initial - U256::from(2 * maximum + 7) - l1);
+}
+
+#[test]
+fn frame_extras_must_fit_both_signed_budget_and_remaining_payer_balance() {
+    let tx = sponsored_frame(U256::from(1_000_000_000));
+    let maximum = FrameGas::calculate(&tx, zenith(U256::ZERO).version()).unwrap().maximum;
+    let escrow = U256::from(2 * maximum);
+    let mut evm = zenith(escrow);
+    assert!(matches!(
+        evm.transact(&frame_env(sponsored_frame(escrow))),
+        Err(HandlerError::FrameFeeBudgetTooLow { .. })
+    ));
+    assert!(matches!(evm.transact(&frame_env(tx)), Err(HandlerError::InsufficientFunds { .. })));
+    assert_eq!(nonce(&mut evm, SENDER), 0);
+    assert_eq!(balance(&mut evm, TARGET), escrow);
+    assert_eq!(balance(&mut evm, COINBASE), U256::ZERO);
+}
+
+#[test]
+fn frame_blob_hashes_are_rejected_even_with_valid_version() {
+    let mut evm = zenith(U256::from(1_000_000_000));
+    let mut tx = sponsored_frame(U256::MAX);
+    tx.blob_versioned_hashes.push(B256::repeat_byte(1));
+    assert!(matches!(
+        evm.transact(&frame_env(tx)),
+        Err(HandlerError::TooManyBlobs { have: 1, max: 0 })
+    ));
+}
+
+#[test]
+fn everest_rejects_frames_even_when_submitted_outside_the_pool() {
+    let mut executor =
+        executor_with_block_gas_limit(BaseSpecId::new(BaseUpgrade::Everest), 2_000_000);
+    let tx = frame_env(sponsored_frame(U256::from(1_000_000_000)));
+    assert!(matches!(
+        executor.execute_transaction(&tx),
+        Err(HandlerError::UnsupportedTransactionType(6))
+    ));
+    let (mut evm, output, _) = executor.finish();
+    assert!(output.receipts.is_empty());
+    assert_eq!(output.gas_used, 0);
+    assert_eq!(nonce(&mut evm, SENDER), 0);
 }

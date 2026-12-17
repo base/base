@@ -2,10 +2,11 @@
 
 use alloc::vec::Vec;
 
-use alloy_consensus::{Eip658Value, Receipt, ReceiptWithBloom, TxReceipt};
+use alloy_consensus::{Eip658Value, FrameReceiptEnvelope, Receipt, ReceiptWithBloom, TxReceipt};
 use alloy_eips::{
     Typed2718,
     eip2718::{Decodable2718, Eip2718Error, Eip2718Result, Encodable2718, IsTyped2718},
+    eip8141::FrameReceiptPayload,
 };
 use alloy_primitives::{Bloom, Log, logs_bloom};
 use alloy_rlp::{BufMut, Decodable, Encodable, length_of_length};
@@ -44,6 +45,9 @@ pub enum BaseReceiptEnvelope {
     /// [EIP-7702]: https://eips.ethereum.org/EIPS/eip-7702
     #[cfg_attr(feature = "serde", serde(rename = "0x4", alias = "0x04"))]
     Eip7702(ReceiptWithBloom<Receipt<Log>>),
+    /// EIP-8141 frame receipt, without a consensus bloom.
+    #[cfg_attr(feature = "serde", serde(rename = "0x6", alias = "0x06"))]
+    Eip8141(FrameReceiptEnvelope<Log>),
     /// Receipt envelope with type flag 126, containing a [deposit] receipt.
     ///
     /// [deposit]: https://specs.base.org/protocol/bridging/deposits
@@ -53,6 +57,9 @@ pub enum BaseReceiptEnvelope {
 
 impl BaseReceiptEnvelope {
     /// Creates a new [`BaseReceiptEnvelope`] from the given parts.
+    ///
+    /// # Panics
+    /// Panics for EIP-8141, which requires a frame payload.
     pub fn from_parts<'a>(
         status: bool,
         cumulative_gas_used: u64,
@@ -78,6 +85,7 @@ impl BaseReceiptEnvelope {
             OpTxType::Eip7702 => {
                 Self::Eip7702(ReceiptWithBloom { receipt: inner_receipt, logs_bloom })
             }
+            OpTxType::Eip8141 => panic!("frame receipts require a frame payload"),
             OpTxType::Deposit => {
                 let inner = DepositReceiptWithBloom {
                     receipt: DepositReceipt {
@@ -101,42 +109,64 @@ impl BaseReceiptEnvelope {
             Self::Eip2930(_) => OpTxType::Eip2930,
             Self::Eip1559(_) => OpTxType::Eip1559,
             Self::Eip7702(_) => OpTxType::Eip7702,
+            Self::Eip8141(_) => OpTxType::Eip8141,
             Self::Deposit(_) => OpTxType::Deposit,
         }
     }
 
     /// Return true if the transaction was successful.
-    pub const fn is_success(&self) -> bool {
+    pub fn is_success(&self) -> bool {
         self.status()
     }
 
     /// Returns the success status of the receipt's transaction.
-    pub const fn status(&self) -> bool {
-        self.as_receipt().unwrap().status.coerce_status()
+    pub fn status(&self) -> bool {
+        match self {
+            Self::Eip8141(frame) => frame.status(),
+            _ => self.as_receipt().unwrap().status.coerce_status(),
+        }
     }
 
     /// Returns the cumulative gas used at this receipt.
     pub const fn cumulative_gas_used(&self) -> u64 {
-        self.as_receipt().unwrap().cumulative_gas_used
+        match self {
+            Self::Eip8141(frame) => frame.payload().cumulative_gas_used,
+            _ => self.as_receipt().unwrap().cumulative_gas_used,
+        }
     }
 
-    /// Return the receipt logs.
+    /// Return the receipt logs in execution order.
     pub fn logs(&self) -> &[Log] {
-        &self.as_receipt().unwrap().logs
+        match self {
+            Self::Eip8141(frame) => frame.logs(),
+            _ => &self.as_receipt().unwrap().logs,
+        }
     }
 
     /// Consumes the type and returns the logs.
     pub fn into_logs(self) -> Vec<Log> {
-        self.into_receipt().logs
+        match self {
+            Self::Eip8141(frame) => frame.into_logs(),
+            _ => self.into_receipt().logs,
+        }
     }
 
-    /// Return the receipt's bloom.
-    pub const fn logs_bloom(&self) -> &Bloom {
+    /// Return the receipt's bloom, computing it for frame receipts.
+    pub fn logs_bloom(&self) -> Bloom {
         match self {
             Self::Legacy(t) | Self::Eip2930(t) | Self::Eip1559(t) | Self::Eip7702(t) => {
-                &t.logs_bloom
+                t.logs_bloom
             }
-            Self::Deposit(t) => &t.logs_bloom,
+            Self::Deposit(t) => t.logs_bloom,
+            Self::Eip8141(frame) => frame.bloom(),
+        }
+    }
+
+    /// Returns the frame payload for EIP-8141 receipts.
+    pub const fn as_eip8141(&self) -> Option<&FrameReceiptPayload<Log>> {
+        match self {
+            Self::Eip8141(frame) => Some(frame.payload()),
+            _ => None,
         }
     }
 
@@ -166,21 +196,26 @@ impl BaseReceiptEnvelope {
         }
     }
 
-    /// Consumes the type and returns the underlying [`Receipt`].
+    /// Projects into a standard [`Receipt`], discarding payer and per-frame metadata.
     pub fn into_receipt(self) -> Receipt<Log> {
         match self {
             Self::Legacy(t) | Self::Eip2930(t) | Self::Eip1559(t) | Self::Eip7702(t) => t.receipt,
+            Self::Eip8141(frame) => Receipt {
+                status: frame.status().into(),
+                cumulative_gas_used: frame.payload().cumulative_gas_used,
+                logs: frame.into_logs(),
+            },
             Self::Deposit(t) => t.receipt.into_inner(),
         }
     }
 
-    /// Return the inner receipt. Currently this is infallible, however, future
-    /// receipt types may be added.
+    /// Return the inner receipt, or `None` for frame receipts.
     pub const fn as_receipt(&self) -> Option<&Receipt<Log>> {
         match self {
             Self::Legacy(t) | Self::Eip2930(t) | Self::Eip1559(t) | Self::Eip7702(t) => {
                 Some(&t.receipt)
             }
+            Self::Eip8141(_) => None,
             Self::Deposit(t) => Some(&t.receipt.inner),
         }
     }
@@ -191,6 +226,7 @@ impl BaseReceiptEnvelope {
     pub fn inner_length(&self) -> usize {
         match self {
             Self::Legacy(t) | Self::Eip2930(t) | Self::Eip1559(t) | Self::Eip7702(t) => t.length(),
+            Self::Eip8141(t) => t.length(),
             Self::Deposit(t) => t.length(),
         }
     }
@@ -209,30 +245,33 @@ impl TxReceipt for BaseReceiptEnvelope {
     type Log = Log;
 
     fn status_or_post_state(&self) -> Eip658Value {
-        self.as_receipt().unwrap().status
+        match self {
+            Self::Eip8141(frame) => frame.status().into(),
+            _ => self.as_receipt().unwrap().status,
+        }
     }
 
     fn status(&self) -> bool {
-        self.as_receipt().unwrap().status.coerce_status()
+        self.status()
     }
 
     /// Return the receipt's bloom.
     fn bloom(&self) -> Bloom {
-        *self.logs_bloom()
+        self.logs_bloom()
     }
 
     fn bloom_cheap(&self) -> Option<Bloom> {
-        Some(self.bloom())
+        (!matches!(self, Self::Eip8141(_))).then(|| self.bloom())
     }
 
     /// Returns the cumulative gas used at this receipt.
     fn cumulative_gas_used(&self) -> u64 {
-        self.as_receipt().unwrap().cumulative_gas_used
+        self.cumulative_gas_used()
     }
 
     /// Return the receipt logs.
     fn logs(&self) -> &[Log] {
-        &self.as_receipt().unwrap().logs
+        self.logs()
     }
 }
 
@@ -259,14 +298,7 @@ impl Decodable for BaseReceiptEnvelope {
 
 impl Typed2718 for BaseReceiptEnvelope {
     fn ty(&self) -> u8 {
-        let ty = match self {
-            Self::Legacy(_) => OpTxType::Legacy,
-            Self::Eip2930(_) => OpTxType::Eip2930,
-            Self::Eip1559(_) => OpTxType::Eip1559,
-            Self::Eip7702(_) => OpTxType::Eip7702,
-            Self::Deposit(_) => OpTxType::Deposit,
-        };
-        ty as u8
+        self.tx_type() as u8
     }
 }
 
@@ -287,6 +319,7 @@ impl Encodable2718 for BaseReceiptEnvelope {
             Some(ty) => out.put_u8(ty),
         }
         match self {
+            Self::Eip8141(t) => t.encode(out),
             Self::Deposit(t) => t.encode(out),
             Self::Legacy(t) | Self::Eip2930(t) | Self::Eip1559(t) | Self::Eip7702(t) => {
                 t.encode(out)
@@ -305,6 +338,7 @@ impl Decodable2718 for BaseReceiptEnvelope {
             OpTxType::Eip1559 => Ok(Self::Eip1559(Decodable::decode(buf)?)),
             OpTxType::Eip7702 => Ok(Self::Eip7702(Decodable::decode(buf)?)),
             OpTxType::Eip2930 => Ok(Self::Eip2930(Decodable::decode(buf)?)),
+            OpTxType::Eip8141 => Ok(Self::Eip8141(Decodable::decode(buf)?)),
             OpTxType::Deposit => Ok(Self::Deposit(Decodable::decode(buf)?)),
         }
     }
@@ -329,11 +363,12 @@ impl From<BaseReceiptEnvelope> for Receipt<Log> {
 #[cfg(all(test, feature = "arbitrary"))]
 impl<'a> arbitrary::Arbitrary<'a> for BaseReceiptEnvelope {
     fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
-        match u.int_in_range(0..=4)? {
+        match u.int_in_range(0..=5)? {
             0 => Ok(Self::Legacy(ReceiptWithBloom::arbitrary(u)?)),
             1 => Ok(Self::Eip2930(ReceiptWithBloom::arbitrary(u)?)),
             2 => Ok(Self::Eip1559(ReceiptWithBloom::arbitrary(u)?)),
             3 => Ok(Self::Eip7702(ReceiptWithBloom::arbitrary(u)?)),
+            4 => Ok(Self::Eip8141(FrameReceiptEnvelope::arbitrary(u)?)),
             _ => Ok(Self::Deposit(DepositReceiptWithBloom::arbitrary(u)?)),
         }
     }

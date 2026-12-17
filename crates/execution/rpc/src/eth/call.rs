@@ -1,4 +1,4 @@
-use alloy_consensus::{BlockHeader, Header, proofs::storage_root_unhashed};
+use alloy_consensus::{BlockHeader, Header, TxReceipt, proofs::storage_root_unhashed};
 use alloy_eips::eip2930::AccessList;
 use alloy_primitives::{B256, U256};
 use alloy_rpc_types_eth::{
@@ -7,7 +7,7 @@ use alloy_rpc_types_eth::{
     state::{EvmOverrides, StateOverride},
 };
 use base_common_chains::{BaseFeature, Upgrades};
-use base_common_consensus::{BaseBlock, BasePrimitives, Predeploys};
+use base_common_consensus::{BaseBlock, BasePrimitives, BaseReceipt, Predeploys};
 use base_execution_chainspec::BaseChainSpec;
 use base_execution_consensus::calculate_receipt_root_no_memo;
 use base_execution_evm::{BaseNextBlockEnvAttributes, BasePendingForecast};
@@ -69,7 +69,7 @@ fn split_transfer_logs<H>(
         .execution_result
         .receipts
         .iter()
-        .any(|receipt| receipt.as_receipt().logs.iter().any(EthTransfer::is_marked_log));
+        .any(|receipt| receipt.logs().iter().any(EthTransfer::is_marked_log));
     if !has_transfer_logs {
         return result;
     }
@@ -77,7 +77,15 @@ fn split_transfer_logs<H>(
     // Receipts without the transfer logs, for the header fields below.
     let mut stripped_receipts = result.execution_result.receipts.clone();
     for receipt in &mut stripped_receipts {
-        receipt.as_receipt_mut().logs.retain(|log| !EthTransfer::is_marked_log(log));
+        if let BaseReceipt::Eip8141(frame) = receipt {
+            let mut payload = frame.payload().clone();
+            for nested in &mut payload.frame_receipts {
+                nested.logs.retain(|log| !EthTransfer::is_marked_log(log));
+            }
+            *frame = payload.into();
+        } else {
+            receipt.as_receipt_mut().logs.retain(|log| !EthTransfer::is_marked_log(log));
+        }
     }
 
     let timestamp = result.block.header().timestamp();
@@ -86,7 +94,7 @@ fn split_transfer_logs<H>(
     header.receipts_root =
         calculate_receipt_root_no_memo(&stripped_receipts, chain_spec, timestamp);
     header.logs_bloom = alloy_primitives::logs_bloom(
-        stripped_receipts.iter().flat_map(|receipt| receipt.as_receipt().logs.iter()),
+        stripped_receipts.iter().flat_map(|receipt| receipt.logs().iter()),
     );
 
     result.block = RecoveredBlock::new_sealed(SealedBlock::seal_parts(header, body), senders);

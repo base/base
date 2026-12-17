@@ -574,7 +574,7 @@ impl BlockWatcher {
                         tx_hash: receipt.transaction_hash(),
                         block_number: receipt.block_number().unwrap_or(block_number),
                         gas_used: receipt.gas_used(),
-                        effective_gas_price: receipt.effective_gas_price(),
+                        effective_gas_price: receipt.effective_gas_price().saturating_to(),
                         success: receipt.status(),
                     })
                     .collect();

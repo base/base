@@ -3,10 +3,7 @@
 
 use std::fmt::Debug;
 
-use alloy_primitives::{
-    Address, B256, BlockNumber, Bytes, StorageValue, keccak256,
-    map::{B256Map, HashMap},
-};
+use alloy_primitives::{Address, B256, BlockNumber, Bytes, StorageValue, keccak256, map::B256Map};
 use evm2::block::BundleState;
 use reth_primitives_traits::{Account, Bytecode};
 use reth_provider::{
@@ -14,18 +11,16 @@ use reth_provider::{
     ProviderResult, StateProofProvider, StateProvider, StateRootProvider, StorageRootProvider,
 };
 use reth_trie::{
-    StateRoot, StorageRoot, TrieType,
+    StateRoot, StorageRoot,
     hashed_cursor::{HashedCursor, HashedPostStateCursorFactory, zero_destroyed_account_storage},
-    metrics::TrieRootMetrics,
-    proof,
     proof_v2::MultiProofCalculator,
     trie_cursor::InMemoryTrieCursorFactory,
     witness::TrieWitness,
 };
 use reth_trie_common::{
-    AccountProof, DecodedMultiProofV2, ExecutionWitnessMode, HashedPostState,
-    HashedPostStateSorted, HashedStorage, KeccakKeyHasher, MultiProof, MultiProofTargets,
-    MultiProofTargetsV2, StorageMultiProof, StorageProof, TrieInputSorted, updates::TrieUpdates,
+    AccountProof, DecodedMultiProofV2, ExecutionWitnessMode, HashedPostState, HashedStorage,
+    KeccakKeyHasher, MultiProofTargetsV2, StorageMultiProof, StorageProof, TrieInputSorted,
+    updates::TrieUpdates,
 };
 
 use crate::{
@@ -148,7 +143,6 @@ impl<S: BaseProofsBatchSession> StorageRootProvider for BaseProofsBatchStateProv
             HashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
             address,
             prefix_set,
-            TrieRootMetrics::new(TrieType::Custom("base_historical_proofs_storage_batch")),
         )
         .root()
         .map_err(|err| ProviderError::Database(err.into()))
@@ -160,21 +154,9 @@ impl<S: BaseProofsBatchSession> StorageRootProvider for BaseProofsBatchStateProv
         slot: B256,
         hashed_storage: HashedStorage,
     ) -> ProviderResult<StorageProof> {
-        let hashed_address = keccak256(address);
-        let prefix_set = hashed_storage.construct_prefix_set();
-        let state_sorted = HashedPostStateSorted::new(
-            Default::default(),
-            HashMap::from_iter([(hashed_address, hashed_storage.into_sorted())]),
-        );
-        let (trie_factory, hashed_factory) = self.factories();
-        proof::StorageProof::new(
-            trie_factory,
-            HashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
-            address,
-        )
-        .with_prefix_set_mut(prefix_set)
-        .storage_proof(slot)
-        .map_err(ProviderError::from)
+        self.storage_multiproof(address, &[slot], hashed_storage)?
+            .storage_proof(slot)
+            .map_err(ProviderError::from)
     }
 
     fn storage_multiproof(
@@ -184,20 +166,17 @@ impl<S: BaseProofsBatchSession> StorageRootProvider for BaseProofsBatchStateProv
         hashed_storage: HashedStorage,
     ) -> ProviderResult<StorageMultiProof> {
         let hashed_address = keccak256(address);
-        let targets = slots.iter().map(keccak256).collect();
-        let prefix_set = hashed_storage.construct_prefix_set();
-        let state_sorted = HashedPostStateSorted::new(
-            Default::default(),
-            HashMap::from_iter([(hashed_address, hashed_storage.into_sorted())]),
+        let input = TrieInputSorted::from_state(
+            HashedPostState::from_hashed_storage(hashed_address, hashed_storage).into_sorted(),
         );
         let (trie_factory, hashed_factory) = self.factories();
-        proof::StorageProof::new(
-            trie_factory,
-            HashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
-            address,
+        MultiProofCalculator::new(
+            InMemoryTrieCursorFactory::new(trie_factory, &input.nodes),
+            HashedPostStateCursorFactory::new(hashed_factory, &input.state),
+            input.prefix_sets.freeze(),
+            Default::default(),
         )
-        .with_prefix_set_mut(prefix_set)
-        .storage_multiproof(targets)
+        .storage_multiproof(hashed_address, slots.iter().map(keccak256))
         .map_err(ProviderError::from)
     }
 }
@@ -266,11 +245,12 @@ impl<S: BaseProofsBatchSession> BaseProofsBatchStateProviderRef<'_, S> {
         let nodes_sorted = input.nodes;
         let state_sorted = input.state;
         let (trie_factory, hashed_factory) = self.factories();
-        proof::Proof::new(
+        MultiProofCalculator::new(
             InMemoryTrieCursorFactory::new(trie_factory, &nodes_sorted),
             HashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
+            input.prefix_sets.freeze(),
+            Default::default(),
         )
-        .with_prefix_sets_mut(input.prefix_sets)
         .account_proof(address, slots)
         .map_err(ProviderError::from)
     }
@@ -279,16 +259,17 @@ impl<S: BaseProofsBatchSession> BaseProofsBatchStateProviderRef<'_, S> {
     pub fn multiproof(
         &self,
         input: TrieInputSorted,
-        targets: MultiProofTargets,
-    ) -> ProviderResult<MultiProof> {
+        targets: MultiProofTargetsV2,
+    ) -> ProviderResult<DecodedMultiProofV2> {
         let nodes_sorted = input.nodes;
         let state_sorted = input.state;
         let (trie_factory, hashed_factory) = self.factories();
-        proof::Proof::new(
+        MultiProofCalculator::new(
             InMemoryTrieCursorFactory::new(trie_factory, &nodes_sorted),
             HashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
+            input.prefix_sets.freeze(),
+            Default::default(),
         )
-        .with_prefix_sets_mut(input.prefix_sets)
         .multiproof(targets)
         .map_err(ProviderError::from)
     }

@@ -1,141 +1,94 @@
-//! P2P subcommands, overriding the upstream bootnode with a discv5 NAT fix.
+//! Base bootnode plus upstream P2P commands, including their download retry policy.
 
 use std::sync::Arc;
 
-use alloy_eips::BlockHashOrNumber;
-use backon::Retryable;
 use base_execution_chainspec::BaseChainSpec;
-use clap::{Parser, Subcommand};
-use reth_cli_commands::{
-    common::CliNodeTypes,
-    p2p::{DownloadArgs, enode, rlpx},
-};
-use reth_cli_util::hash_or_num_value_parser;
-use reth_network::{BlockDownloaderProvider, NetworkHandle};
-use reth_network_p2p::bodies::client::BodiesClient;
-use reth_node_core::utils::get_single_header;
+use clap::{ArgMatches, Args, FromArgMatches};
+use reth_cli_commands::{common::CliNodeTypes, p2p};
+
+use crate::chainspec::BaseChainSpecParser;
 
 pub mod bootnode;
 
 /// P2P debugging utilities.
-#[derive(Debug, Parser)]
-pub struct Command {
-    #[command(subcommand)]
-    command: Subcommands,
+#[derive(Debug)]
+pub enum Command {
+    /// Discovery-only bootnode using Base's protocol identity and NAT handling.
+    Bootnode(Box<bootnode::Command>),
+    /// All other commands use Reth's native parser and implementation.
+    Upstream(Box<p2p::Command<BaseChainSpecParser>>),
+}
+
+impl Args for Command {
+    fn augment_args(cmd: clap::Command) -> clap::Command {
+        p2p::Command::<BaseChainSpecParser>::augment_args(cmd).mut_subcommand("bootnode", |_| {
+            bootnode::Command::augment_args(clap::Command::new("bootnode"))
+        })
+    }
+
+    fn augment_args_for_update(cmd: clap::Command) -> clap::Command {
+        p2p::Command::<BaseChainSpecParser>::augment_args_for_update(cmd)
+            .mut_subcommand("bootnode", |_| {
+                bootnode::Command::augment_args_for_update(clap::Command::new("bootnode"))
+            })
+    }
+}
+
+impl FromArgMatches for Command {
+    fn from_arg_matches(matches: &ArgMatches) -> Result<Self, clap::Error> {
+        if let Some(args) = matches.subcommand_matches("bootnode") {
+            return bootnode::Command::from_arg_matches(args).map(Box::new).map(Self::Bootnode);
+        }
+        p2p::Command::from_arg_matches(matches).map(Box::new).map(Self::Upstream)
+    }
+
+    fn update_from_arg_matches(&mut self, matches: &ArgMatches) -> Result<(), clap::Error> {
+        match (self, matches.subcommand_matches("bootnode")) {
+            (Self::Bootnode(cmd), Some(args)) => cmd.update_from_arg_matches(args),
+            (Self::Upstream(cmd), None) => cmd.update_from_arg_matches(matches),
+            (cmd, _) => {
+                *cmd = Self::from_arg_matches(matches)?;
+                Ok(())
+            }
+        }
+    }
 }
 
 impl Command {
-    /// Execute the p2p command.
-    pub async fn execute<N>(self) -> eyre::Result<()>
-    where
-        N: CliNodeTypes<ChainSpec = BaseChainSpec>,
-        NetworkHandle<N::NetworkPrimitives>: BlockDownloaderProvider,
-    {
-        match self.command {
-            Subcommands::Header { args, id } => {
-                let handle = args.launch_network::<N>().await?;
-                let fetch_client = handle.fetch_client().await?;
-                let backoff = args.backoff();
-
-                let header = (move || get_single_header(fetch_client.clone(), id))
-                    .retry(backoff)
-                    .notify(|err, _| {
-                        tracing::warn!(target: "reth::cli", error = %err, "Error requesting header. Retrying...")
-                    })
-                    .await?;
-                tracing::info!(target: "reth::cli", ?header, "Successfully downloaded header");
-            }
-            Subcommands::Body { args, id } => {
-                let handle = args.launch_network::<N>().await?;
-                let fetch_client = handle.fetch_client().await?;
-                let backoff = args.backoff();
-
-                let hash = match id {
-                    BlockHashOrNumber::Hash(hash) => hash,
-                    BlockHashOrNumber::Number(number) => {
-                        tracing::info!(target: "reth::cli", "Block number provided. Downloading header first...");
-                        let client = fetch_client.clone();
-                        let header = (move || {
-                            get_single_header(
-                                client.clone(),
-                                BlockHashOrNumber::Number(number),
-                            )
-                        })
-                        .retry(backoff)
-                        .notify(|err, _| {
-                            tracing::warn!(target: "reth::cli", error = %err, "Error requesting header. Retrying...")
-                        })
-                        .await?;
-                        header.hash()
-                    }
-                };
-
-                let (_, result) = (move || {
-                    let client = fetch_client.clone();
-                    client.get_block_bodies(vec![hash])
-                })
-                .retry(backoff)
-                .notify(|err, _| {
-                    tracing::warn!(target: "reth::cli", error = %err, "Error requesting block. Retrying...")
-                })
-                .await?
-                .split();
-
-                if result.len() != 1 {
-                    eyre::bail!(
-                        "Invalid number of bodies received. Expected: 1. Received: {}",
-                        result.len()
-                    );
-                }
-                let body = result.into_iter().next().unwrap();
-                tracing::info!(target: "reth::cli", ?body, "Successfully downloaded body");
-            }
-            Subcommands::Rlpx(command) => {
-                command.execute().await?;
-            }
-            Subcommands::Bootnode(command) => {
-                command.execute().await?;
-            }
-            Subcommands::Enode(command) => {
-                command.execute()?;
-            }
+    /// Execute the selected P2P command.
+    pub async fn execute<N: CliNodeTypes<ChainSpec = BaseChainSpec>>(self) -> eyre::Result<()> {
+        match self {
+            Self::Bootnode(command) => command.execute().await,
+            Self::Upstream(command) => command.execute::<N>().await,
         }
-
-        Ok(())
     }
 
-    /// Returns the chain spec if one is embedded in the active subcommand.
-    ///
-    /// Header and Body delegate chain parsing internally to [`DownloadArgs`] whose `chain`
-    /// field is private, so we return `None` for those. Only the log-directory path suffix
-    /// uses this value, so the impact is cosmetic.
-    pub const fn chain_spec(&self) -> Option<&Arc<BaseChainSpec>> {
-        None
+    /// Returns the chain spec embedded in a download command.
+    pub fn chain_spec(&self) -> Option<&Arc<BaseChainSpec>> {
+        match self {
+            Self::Bootnode(_) => None,
+            Self::Upstream(command) => command.chain_spec(),
+        }
     }
 }
 
-#[derive(Subcommand, Debug)]
-enum Subcommands {
-    /// Download a block header by number or hash.
-    Header {
-        #[command(flatten)]
-        args: DownloadArgs<crate::chainspec::BaseChainSpecParser>,
-        /// Block number or hash to fetch.
-        #[arg(value_parser = hash_or_num_value_parser)]
-        id: BlockHashOrNumber,
-    },
-    /// Download a block body by number or hash.
-    Body {
-        #[command(flatten)]
-        args: DownloadArgs<crate::chainspec::BaseChainSpecParser>,
-        /// Block number or hash to fetch.
-        #[arg(value_parser = hash_or_num_value_parser)]
-        id: BlockHashOrNumber,
-    },
-    /// `RLPx` utilities.
-    Rlpx(rlpx::Command),
-    /// Start a discovery-only bootnode.
-    Bootnode(bootnode::Command),
-    /// Print the enode identifier of this node.
-    Enode(enode::Command),
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base_bootnode_and_reth_download_options_coexist() {
+        let parser = Command::augment_args(clap::Command::new("p2p"));
+        let args = parser
+            .clone()
+            .try_get_matches_from(["p2p", "bootnode", "--v5", "--v5-addr", "127.0.0.1:9123"])
+            .unwrap();
+        let Command::Bootnode(cmd) = Command::from_arg_matches(&args).unwrap() else {
+            panic!("expected Base bootnode");
+        };
+        assert!(cmd.v5);
+        assert_eq!(cmd.v5_addr.port(), 9123);
+        let args = parser.try_get_matches_from(["p2p", "header", "--retries", "2", "1"]).unwrap();
+        assert!(Command::from_arg_matches(&args).unwrap().chain_spec().is_some());
+    }
 }

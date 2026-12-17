@@ -168,7 +168,11 @@ impl TxSigner<Signature> for RemoteSigner {
         let hash = tx.signature_hash();
         Self::verify_envelope_content(&envelope, &hash).map_err(alloy_signer::Error::other)?;
 
-        let signature = *envelope.signature();
+        let signature = *envelope.signature().ok_or_else(|| {
+            alloy_signer::Error::other(RemoteSignerError::Decode(
+                "missing transaction signature".into(),
+            ))
+        })?;
         self.verify_signature(&signature, &hash).map_err(alloy_signer::Error::other)?;
 
         Ok(signature)

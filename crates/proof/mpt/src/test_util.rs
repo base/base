@@ -2,8 +2,8 @@
 
 use alloc::{collections::BTreeMap, vec::Vec};
 
-use alloy_consensus::{Receipt, ReceiptEnvelope, ReceiptWithBloom, TxEnvelope, TxType};
-use alloy_primitives::{B256, Bytes, Log, keccak256};
+use alloy_consensus::{ReceiptEnvelope, TxEnvelope};
+use alloy_primitives::{B256, Bytes, keccak256};
 use alloy_provider::{Provider, ProviderBuilder, network::eip2718::Encodable2718};
 use alloy_rlp::Decodable;
 use alloy_rpc_types::{BlockId, BlockNumberOrTag, BlockTransactions};
@@ -36,33 +36,8 @@ pub(crate) async fn get_live_derivable_receipts_list()
         .map_err(|_| TestTrieProviderError("Missing receipts"))?
         .ok_or(TestTrieProviderError("Missing receipts"))?;
 
-    let consensus_receipts = receipts
-        .into_iter()
-        .map(|r| {
-            let rpc_receipt = r.inner.as_receipt_with_bloom().expect("Infallible");
-            let consensus_receipt = ReceiptWithBloom::new(
-                Receipt {
-                    status: rpc_receipt.receipt.status,
-                    cumulative_gas_used: rpc_receipt.receipt.cumulative_gas_used,
-                    logs: rpc_receipt
-                        .receipt
-                        .logs
-                        .iter()
-                        .map(|l| Log { address: l.address(), data: l.data().clone() })
-                        .collect(),
-                },
-                rpc_receipt.logs_bloom,
-            );
-
-            match r.transaction_type() {
-                TxType::Legacy => ReceiptEnvelope::Legacy(consensus_receipt),
-                TxType::Eip2930 => ReceiptEnvelope::Eip2930(consensus_receipt),
-                TxType::Eip1559 => ReceiptEnvelope::Eip1559(consensus_receipt),
-                TxType::Eip4844 => ReceiptEnvelope::Eip4844(consensus_receipt),
-                TxType::Eip7702 => ReceiptEnvelope::Eip7702(consensus_receipt),
-            }
-        })
-        .collect::<Vec<_>>();
+    let consensus_receipts =
+        receipts.into_iter().map(|r| r.inner.into_primitives_receipt()).collect::<Vec<_>>();
 
     // Compute the derivable list
     let mut list =

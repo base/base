@@ -490,6 +490,11 @@ impl SpanBatch {
                     return BatchValidity::Drop(BatchDropReason::DepositTransaction);
                 }
 
+                if tx.first() == Some(&(OpTxType::Eip8141 as u8))
+                    && !cfg.is_zenith_active(batch.timestamp)
+                {
+                    return BatchValidity::Drop(BatchDropReason::Eip8141PreZenith);
+                }
                 // If isthmus is not active yet and the transaction is a 7702, drop the batch.
                 if !cfg.is_feature_active_cascading(BaseFeature::Eip7702, batch.timestamp)
                     && tx.as_ref().first() == Some(&(OpTxType::Eip7702 as u8))
@@ -1485,6 +1490,10 @@ mod tests {
             Level::WARN,
             &["sequencers may not embed any deposits into batch data, but found tx that has one, tx_index: 0"][..],
         ))
+    )]
+    #[case::eip8141_pre_zenith(
+        scenario_with_tx(UpgradeConfig { delta_time: Some(0), ..Default::default() }, &[OpTxType::Eip8141 as u8]),
+        BatchValidity::Drop(BatchDropReason::Eip8141PreZenith), None
     )]
     #[case::eip7702_pre_isthmus(
         scenario_with_tx(UpgradeConfig { delta_time: Some(0), ..Default::default() }, &[alloy_consensus::TxType::Eip7702 as u8]),

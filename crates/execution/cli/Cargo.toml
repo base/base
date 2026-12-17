@@ -64,13 +64,11 @@ zstd.workspace = true
 eyre.workspace = true
 rayon.workspace = true
 blake3.workspace = true
-backon.workspace = true
 futures.workspace = true
 tracing.workspace = true
 humantime.workspace = true
 secp256k1.workspace = true
 serde_json.workspace = true
-alloy-eips.workspace = true
 tokio-stream.workspace = true
 alloy-consensus.workspace = true
 reth-jsonrpsee = { workspace = true, features = ["macros", "server"] }
@@ -124,7 +122,6 @@ dev = [
 
 serde = [
 	"alloy-consensus/serde",
-	"alloy-eips/serde",
 	"base-common-chains/serde",
 	"base-common-consensus/serde",
 	"base-execution-chainspec/serde",

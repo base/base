@@ -235,7 +235,7 @@ struct Settlement {
     block_number: u64,
     block_timestamp: u64,
     gas_used: u64,
-    effective_gas_price: u128,
+    effective_gas_price: U256,
     /// The inclusion block's base fee, read from its header.
     base_fee_per_gas: u128,
     /// The L1 data fee the receipt reports.
@@ -272,7 +272,7 @@ impl Settlement {
         let base_fee = U256::from(self.base_fee_per_gas);
         assert_eq!(
             self.effective_gas_price,
-            self.base_fee_per_gas + MAX_PRIORITY_FEE_PER_GAS,
+            U256::from(self.base_fee_per_gas + MAX_PRIORITY_FEE_PER_GAS),
             "the fee cap must not truncate the priority fee in this fixture"
         );
         assert_eq!(self.gas_used, billed_gas, "receipt must report the billed gas");
@@ -304,7 +304,7 @@ impl Settlement {
         assert_eq!(
             self.payer_paid,
             self.value_paid
-                + gas * U256::from(self.effective_gas_price)
+                + gas * self.effective_gas_price
                 + U256::from(self.l1_fee)
                 + self.operator_fee_vault_received,
             "payer must pay value + billed_gas * effective_gas_price + L1 fee + operator fee"
@@ -333,8 +333,8 @@ async fn everest_bills_transactions_for_their_gas_limit() -> Result<()> {
     );
     before.assert_consistent(TRANSFER_GAS_USED);
 
-    // After Everest: the identical transfer is charged for its full 100k gas limit. The receipt,
-    // the block and every fee recipient agree on that quantity.
+    // After Everest: the identical transfer is charged for its full 100k gas limit. The receipt
+    // and every fee recipient agree on that quantity, but the header excludes padding.
     system.wait_for_operator_fee().await?;
     system.wait_for_everest().await?;
     let after = send_transfer(builder, &signer).await.wrap_err("post-Everest transfer")?;
@@ -356,7 +356,7 @@ async fn everest_bills_transactions_for_their_gas_limit() -> Result<()> {
         after.execution_fee_paid() > before.execution_fee_paid(),
         "the over-provisioned transfer must cost more in execution fees under gas-limit billing"
     );
-    assert_block_gas_matches_receipts(builder, after.block_number, TX_GAS_LIMIT).await?;
+    assert_block_gas_excludes_padding(builder, after.block_number, TX_GAS_LIMIT).await?;
 
     // Gas estimation is a simulation that bills nothing, so it still converges on the metered
     // requirement rather than on the request's gas limit.
@@ -383,10 +383,9 @@ async fn everest_bills_transactions_for_their_gas_limit() -> Result<()> {
     Ok(())
 }
 
-/// The block header's `gas_used` is the receipts' last `cumulative_gas_used`, and that cumulative
-/// sum is made of per-receipt `gas_used` values, so a receipt billed on reserved gas shows up in
-/// the header: a block's gas fullness is known from reserved gas alone.
-async fn assert_block_gas_matches_receipts(
+/// Only the probe and recurring deposits are present. Regular gas dominates, so the
+/// header counts the metered transfer, not its padded bill.
+async fn assert_block_gas_excludes_padding(
     provider: &RootProvider<Base>,
     block_number: u64,
     billed_gas: u64,
@@ -400,12 +399,17 @@ async fn assert_block_gas_matches_receipts(
         .await?
         .ok_or_eyre("block receipts missing")?;
     let summed: u64 = receipts.iter().map(|receipt| receipt.gas_used()).sum();
-    assert_eq!(block.header.gas_used, summed, "header gas_used must be the sum of receipts");
+    // EIP-7778 counts the L1 deposit before refunds. Its receipt reports the net
+    // charge, so EIP-3529 bounds the gross cost to at most 5/4 of that charge.
+    let net_deposit = summed - billed_gas;
+    let gross_deposit = block.header.gas_used - TRANSFER_GAS_USED;
+    assert!((net_deposit..=net_deposit * 5 / 4).contains(&gross_deposit));
+    assert!(block.header.gas_used < summed, "header must exclude transfer padding");
     assert!(
         receipts.iter().any(|receipt| receipt.gas_used() == billed_gas),
         "the post-Everest block must carry a receipt billed at {billed_gas} gas"
     );
-    assert!(block.header.gas_used >= billed_gas);
+    assert_eq!(receipts.last().unwrap().cumulative_gas_used(), summed);
     Ok(())
 }
 

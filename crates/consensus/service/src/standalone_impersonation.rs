@@ -13,7 +13,7 @@ use alloy_primitives::{Address, B256, Bytes, TxKind, U256, keccak256};
 use base_common_chains::BaseUpgradeExt;
 use base_common_consensus::TxDeposit;
 use base_common_genesis::BaseUpgrade;
-use evm2::{SpecId, constants::MAX_INITCODE_SIZE};
+use evm2::{SpecId, Version, constants::MAX_INITCODE_SIZE, ethereum::intrinsic_and_floor_gas};
 use reth_jsonrpsee::{
     RpcModule,
     types::{
@@ -112,7 +112,7 @@ impl StandaloneImpersonationQueue {
             });
         }
         let to = request.to.map_or(TxKind::Create, TxKind::Call);
-        Self::validate_gas(request.input.as_ref(), to.is_create(), request.gas, spec)?;
+        Self::validate_gas(&request, spec)?;
         if state.pending.len() >= Self::MAX_PENDING {
             return Err(ImpersonationError::QueueFull);
         }
@@ -177,46 +177,26 @@ impl StandaloneImpersonationQueue {
         module
     }
 
-    /// Validates intrinsic and EIP-7623 floor gas for a deposit impersonation transaction.
-    ///
-    /// Impersonation requests carry no access list or EIP-7702 authorization list, and all Base
-    /// upgrades map to `SpecId::MERGE` or later (Istanbul calldata cost + EIP-3860 from Shanghai +
-    /// EIP-7623 floor gas from Prague).
+    /// Match deposit execution, including Amsterdam self-call and value pricing.
     pub fn validate_gas(
-        input: &[u8],
-        is_create: bool,
-        gas_limit: u64,
+        request: &ImpersonationRequest,
         spec: SpecId,
     ) -> Result<(), ImpersonationError> {
-        const TX_BASE_GAS: u64 = 21_000;
-        const TX_CREATE_GAS: u64 = 32_000;
-        const CALLDATA_TOKEN_COST: u64 = 4;
-        const CALLDATA_FLOOR_TOKEN_COST: u64 = 10;
-        const INITCODE_WORD_COST: u64 = 2;
-
-        let zero_bytes = input.iter().filter(|&&b| b == 0).count() as u64;
-        let non_zero_bytes = (input.len() as u64).saturating_sub(zero_bytes);
-        let tokens = zero_bytes.saturating_add(non_zero_bytes.saturating_mul(4));
-
-        let mut initial_gas =
-            TX_BASE_GAS.saturating_add(tokens.saturating_mul(CALLDATA_TOKEN_COST));
-        if is_create {
-            initial_gas = initial_gas.saturating_add(TX_CREATE_GAS);
-            if spec.enables(SpecId::SHANGHAI) {
-                let initcode_words = (input.len() as u64).div_ceil(32);
-                initial_gas =
-                    initial_gas.saturating_add(initcode_words.saturating_mul(INITCODE_WORD_COST));
-            }
-        }
+        let gas_limit = request.gas;
+        let (initial_gas, gas_floor) = intrinsic_and_floor_gas(
+            Version::base(spec),
+            request.from,
+            request.to.into(),
+            &request.input,
+            0,
+            0,
+            request.value,
+        );
         if initial_gas > gas_limit {
             return Err(ImpersonationError::InitialGasTooLow { gas_limit, initial_gas });
         }
-        if spec.enables(SpecId::PRAGUE) {
-            let gas_floor =
-                TX_BASE_GAS.saturating_add(tokens.saturating_mul(CALLDATA_FLOOR_TOKEN_COST));
-            if gas_floor > gas_limit {
-                return Err(ImpersonationError::FloorGasTooLow { gas_limit, gas_floor });
-            }
+        if gas_floor > gas_limit {
+            return Err(ImpersonationError::FloorGasTooLow { gas_limit, gas_floor });
         }
         Ok(())
     }
@@ -311,6 +291,30 @@ mod tests {
     }
 
     #[test]
+    fn everest_impersonation_prices_target_and_value() {
+        let queue = StandaloneImpersonationQueue::default();
+        queue.activate(100_000, BaseUpgrade::Everest);
+        for (to, value, minimum) in [
+            (Address::ZERO, U256::ZERO, 12_000),
+            (Address::repeat_byte(1), U256::ZERO, 15_000),
+            (Address::repeat_byte(1), U256::ONE, 21_000),
+        ] {
+            let request = ImpersonationRequest {
+                from: Address::ZERO,
+                to: Some(to),
+                input: Bytes::new(),
+                gas: minimum,
+                value,
+                mint: 0,
+            };
+            assert!(
+                queue.submit(ImpersonationRequest { gas: minimum - 1, ..request.clone() }).is_err()
+            );
+            queue.submit(request).unwrap();
+        }
+    }
+
+    #[test]
     fn impersonation_gas_matches_evm2_across_specs() {
         for upgrade in BaseUpgrade::EXECUTION_VARIANTS {
             let spec = upgrade.into_eth_spec();
@@ -336,10 +340,18 @@ mod tests {
                     ];
                     for gas_limit in probes {
                         let evm2_ok = gas_limit >= initial_gas.max(floor_gas);
-                        let local_ok = StandaloneImpersonationQueue::validate_gas(
-                            input, is_create, gas_limit, spec,
-                        )
-                        .is_ok();
+                        let queue = StandaloneImpersonationQueue::default();
+                        queue.activate(u64::MAX, upgrade);
+                        let local_ok = queue
+                            .submit(ImpersonationRequest {
+                                from: Address::ZERO,
+                                to: (!is_create).then_some(Address::ZERO),
+                                input: Bytes::copy_from_slice(input),
+                                gas: gas_limit,
+                                value: U256::ZERO,
+                                mint: 0,
+                            })
+                            .is_ok();
                         assert_eq!(
                             local_ok,
                             evm2_ok,

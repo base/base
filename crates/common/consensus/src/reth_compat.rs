@@ -7,9 +7,10 @@
 use alloc::{borrow::Cow, vec::Vec};
 
 use alloy_consensus::{
-    Header, Receipt, Sealed, Signed, TxEip1559, TxEip2930, TxEip7702, TxLegacy, TxReceipt,
-    constants::EIP7702_TX_TYPE_ID,
+    FrameReceiptEnvelope, Header, Receipt, Sealed, Signed, TxEip1559, TxEip2930, TxEip7702,
+    TxEip8141, TxLegacy, TxReceipt, constants::EIP7702_TX_TYPE_ID,
 };
+use alloy_eips::eip8141::FRAME_TX_TYPE;
 use alloy_primitives::{Address, B256, Bytes, Signature, TxKind, U256};
 use bytes::{Buf, BufMut};
 use reth_codecs::{
@@ -108,6 +109,10 @@ impl Compact for OpTxType {
                 buf.put_u8(EIP7702_TX_TYPE_ID);
                 COMPACT_EXTENDED_IDENTIFIER_FLAG
             }
+            Self::Eip8141 => {
+                buf.put_u8(FRAME_TX_TYPE);
+                COMPACT_EXTENDED_IDENTIFIER_FLAG
+            }
             Self::Deposit => {
                 buf.put_u8(DEPOSIT_TX_TYPE_ID);
                 COMPACT_EXTENDED_IDENTIFIER_FLAG
@@ -125,6 +130,7 @@ impl Compact for OpTxType {
                     let extended_identifier = buf.get_u8();
                     match extended_identifier {
                         EIP7702_TX_TYPE_ID => Self::Eip7702,
+                        FRAME_TX_TYPE => Self::Eip8141,
                         DEPOSIT_TX_TYPE_ID => Self::Deposit,
                         _ => panic!("Unsupported OpTxType identifier: {extended_identifier}"),
                     }
@@ -151,6 +157,7 @@ impl Compact for BaseTypedTransaction {
             Self::Eip2930(tx) => tx.to_compact(out),
             Self::Eip1559(tx) => tx.to_compact(out),
             Self::Eip7702(tx) => tx.to_compact(out),
+            Self::Eip8141(tx) => tx.to_compact(out),
             Self::Deposit(tx) => tx.to_compact(out),
         };
         identifier
@@ -174,6 +181,10 @@ impl Compact for BaseTypedTransaction {
             OpTxType::Eip7702 => {
                 let (tx, buf) = Compact::from_compact(buf, buf.len());
                 (Self::Eip7702(tx), buf)
+            }
+            OpTxType::Eip8141 => {
+                let (tx, buf) = TxEip8141::from_compact(buf, buf.len());
+                (Self::Eip8141(tx), buf)
             }
             OpTxType::Deposit => {
                 let (tx, buf) = Compact::from_compact(buf, buf.len());
@@ -201,6 +212,9 @@ impl reth_codecs::alloy::transaction::ToTxCompact for BaseTxEnvelope {
             }
             Self::Eip7702(tx) => {
                 tx.tx().to_compact(buf);
+            }
+            Self::Eip8141(tx) => {
+                tx.inner().to_compact(buf);
             }
             Self::Deposit(tx) => {
                 tx.to_compact(buf);
@@ -234,6 +248,10 @@ impl reth_codecs::alloy::transaction::FromTxCompact for BaseTxEnvelope {
                 let tx = Signed::new_unhashed(tx, signature);
                 (Self::Eip7702(tx), buf)
             }
+            OpTxType::Eip8141 => {
+                let (tx, buf) = TxEip8141::from_compact(buf, buf.len());
+                (Self::Eip8141(Sealed::new(tx)), buf)
+            }
             OpTxType::Deposit => {
                 let (tx, buf) = TxDeposit::from_compact(buf, buf.len());
                 let tx = Sealed::new(tx);
@@ -247,17 +265,14 @@ impl reth_codecs::alloy::transaction::FromTxCompact for BaseTxEnvelope {
 // Envelope – BaseTxEnvelope
 // ---------------------------------------------------------------------------
 
-/// Placeholder signature used for transaction types without an ECDSA signature.
+/// Preserve the historical deposit database encoding. Frames use the unsigned codec.
 const PLACEHOLDER_SIGNATURE: Signature = Signature::new(U256::ZERO, U256::ZERO, false);
 
 impl reth_codecs::alloy::transaction::Envelope for BaseTxEnvelope {
-    fn signature(&self) -> &Signature {
+    fn signature(&self) -> Option<&Signature> {
         match self {
-            Self::Legacy(tx) => tx.signature(),
-            Self::Eip2930(tx) => tx.signature(),
-            Self::Eip1559(tx) => tx.signature(),
-            Self::Eip7702(tx) => tx.signature(),
-            Self::Deposit(_) => &PLACEHOLDER_SIGNATURE,
+            Self::Deposit(_) => Some(&PLACEHOLDER_SIGNATURE),
+            _ => Self::signature(self),
         }
     }
 
@@ -343,6 +358,7 @@ impl From<CompactBaseReceipt<'_>> for BaseReceipt {
             OpTxType::Eip2930 => Self::Eip2930(inner),
             OpTxType::Eip1559 => Self::Eip1559(inner),
             OpTxType::Eip7702 => Self::Eip7702(inner),
+            OpTxType::Eip8141 => unreachable!("frame receipts use a separate compact encoding"),
             OpTxType::Deposit => {
                 Self::Deposit(DepositReceipt { inner, deposit_nonce, deposit_receipt_version })
             }
@@ -355,10 +371,19 @@ impl Compact for BaseReceipt {
     where
         B: BufMut + AsMut<[u8]>,
     {
-        CompactBaseReceipt::from(self).to_compact(buf)
+        match self {
+            Self::Eip8141(frame) => frame.to_compact(buf),
+            _ => CompactBaseReceipt::from(self).to_compact(buf),
+        }
     }
 
     fn from_compact(buf: &[u8], len: usize) -> (Self, &[u8]) {
+        // Reth's 0xff marker cannot occur in CompactBaseReceipt: bits 3..=6 of the
+        // first flag byte encode the byte length of a u64 gas count (at most 8, never 15).
+        if buf.first() == Some(&0xff) {
+            let (frame, rest) = FrameReceiptEnvelope::from_compact(buf, len);
+            return (Self::Eip8141(frame), rest);
+        }
         let (receipt, buf) = CompactBaseReceipt::from_compact(buf, len);
         (receipt.into(), buf)
     }
@@ -445,4 +470,62 @@ impl reth_primitives_traits::NodePrimitives for BasePrimitives {
     type BlockBody = BaseBlockBody;
     type SignedTx = BaseTxEnvelope;
     type Receipt = BaseReceipt;
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
+
+    use alloy_eips::eip8141::{FrameGasUsed, FrameReceipt, FrameReceiptPayload, FrameStatus};
+    use alloy_primitives::Log;
+
+    use super::*;
+
+    #[test]
+    fn compact_frame_receipt_preserves_payload_and_remainder() {
+        let payload = FrameReceiptPayload {
+            cumulative_gas_used: 42_000,
+            payer: Address::repeat_byte(0x11),
+            frame_receipts: vec![
+                FrameReceipt {
+                    status: FrameStatus::Success,
+                    gas_used: FrameGasUsed { execution: 21_000, state: 123 },
+                    logs: vec![Log::default()],
+                },
+                FrameReceipt { status: FrameStatus::SkippedAtomicBatch, ..Default::default() },
+            ],
+        };
+        let receipt = BaseReceipt::Eip8141(payload.into());
+        let mut bytes = Vec::new();
+        let len = receipt.to_compact(&mut bytes);
+        assert_eq!(&bytes[..2], &[0xff, FRAME_TX_TYPE]);
+        bytes.push(0xaa);
+        let (decoded, rest) = BaseReceipt::from_compact(&bytes, len);
+        assert_eq!(decoded, receipt);
+        assert_eq!(rest, &[0xaa]);
+    }
+
+    #[test]
+    fn compact_historical_receipt_bytes() {
+        let legacy = BaseReceipt::Legacy(Receipt {
+            status: true.into(),
+            cumulative_gas_used: 21_000,
+            logs: vec![],
+        });
+        let deposit = BaseReceipt::Deposit(DepositReceipt {
+            inner: Receipt { status: true.into(), cumulative_gas_used: 1, logs: vec![] },
+            deposit_nonce: Some(7),
+            deposit_receipt_version: Some(1),
+        });
+        for (receipt, bytes) in
+            [(legacy, &[0x14, 0, 0x52, 0x08, 0][..]), (deposit, &[0x8f, 1, 0x7e, 1, 0, 1, 7, 1, 1])]
+        {
+            let mut encoded = Vec::new();
+            receipt.to_compact(&mut encoded);
+            assert_eq!(encoded, bytes);
+            let (decoded, rest) = BaseReceipt::from_compact(bytes, bytes.len());
+            assert_eq!(decoded, receipt);
+            assert!(rest.is_empty());
+        }
+    }
 }

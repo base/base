@@ -27,7 +27,8 @@ use reth_jsonrpsee::{
 use reth_rpc_eth_types::EthApiError;
 use reth_storage_api::BlockReaderIdExt;
 use reth_transaction_pool::{
-    BatchTxRequest, PoolTransaction, TransactionOrigin, TransactionPool, error::PoolError,
+    BatchTxRequest, BatchTxSender, PoolTransaction, TransactionOrigin, TransactionPool,
+    error::PoolError,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
@@ -255,16 +256,14 @@ pub struct SendRawTransactionValidityApiImpl<Provider> {
     validity_signature_mode: ValiditySignatureMode,
     pool_full_diagnosis: bool,
     sequencer_client: Option<SequencerClient>,
-    transaction_sender: tokio::sync::mpsc::UnboundedSender<BatchTxRequest<BasePooledTransaction>>,
+    transaction_sender: BatchTxSender<BasePooledTransaction>,
 }
 
 impl<Provider> SendRawTransactionValidityApiImpl<Provider> {
     /// Creates a validity transaction ingress backed by the shared pool sender and default limits.
     pub const fn new(
         provider: Provider,
-        transaction_sender: tokio::sync::mpsc::UnboundedSender<
-            BatchTxRequest<BasePooledTransaction>,
-        >,
+        transaction_sender: BatchTxSender<BasePooledTransaction>,
     ) -> Self {
         Self::with_validity_limits(
             provider,
@@ -278,9 +277,7 @@ impl<Provider> SendRawTransactionValidityApiImpl<Provider> {
     pub const fn with_max_validity_predicates(
         provider: Provider,
         max_validity_predicates: usize,
-        transaction_sender: tokio::sync::mpsc::UnboundedSender<
-            BatchTxRequest<BasePooledTransaction>,
-        >,
+        transaction_sender: BatchTxSender<BasePooledTransaction>,
     ) -> Self {
         Self::with_validity_limits(
             provider,
@@ -295,9 +292,7 @@ impl<Provider> SendRawTransactionValidityApiImpl<Provider> {
         provider: Provider,
         max_validity_predicates: usize,
         max_validity_expiry_secs: u64,
-        transaction_sender: tokio::sync::mpsc::UnboundedSender<
-            BatchTxRequest<BasePooledTransaction>,
-        >,
+        transaction_sender: BatchTxSender<BasePooledTransaction>,
     ) -> Self {
         Self {
             provider,
@@ -541,7 +536,7 @@ where
         let (response_tx, response_rx) = tokio::sync::oneshot::channel();
         self.transaction_sender
             .send(BatchTxRequest::new(TransactionOrigin::Private, transaction, response_tx))
-            .map_err(|_| ErrorObjectOwned::from(EthApiError::BatchTxSendError))?;
+            .map_err(EthApiError::from)?;
         response_rx
             .await
             .map_err(|error| ErrorObjectOwned::from(EthApiError::from(error)))?
@@ -710,7 +705,7 @@ mod tests {
                 value: U256::ZERO,
             });
         }
-        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (processor, sender) = BatchTxProcessor::new(validity_pool(), 1, Default::default());
         let rpc = SendRawTransactionValidityApiImpl::new(everest_provider(), sender)
             .with_validity_signature_mode(mode);
         let response = rpc.send_raw_transaction_validity(raw, options);
@@ -722,16 +717,17 @@ mod tests {
                 serde_json::from_str::<String>(error.data().unwrap().get()).unwrap(),
                 reason
             );
-            assert!(matches!(
-                receiver.try_recv(),
-                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
-            ));
         } else {
-            let queued = tokio::select! {
-                result = &mut response => panic!("valid sidecar failed before pool submission: {result:?}"),
-                request = receiver.recv() => request.expect("valid sidecar should be submitted to the pool"),
-            };
-            drop(queued);
+            // Successful authorization submits to the pool and waits for its response.
+            // The processor has not been polled yet, so this must still be pending.
+            assert!(
+                std::future::poll_fn(|cx| std::task::Poll::Ready(
+                    std::future::Future::poll(response.as_mut(), cx).is_pending()
+                ))
+                .await
+            );
+            drop(processor);
+            response.await.expect_err("pool shutdown must fail the pending submission");
         }
         let snapshot = snapshotter.snapshot().into_vec();
         let expected_name = if reason.is_some() {
@@ -813,9 +809,8 @@ mod tests {
         NoopTransactionPool::<BasePooledTransaction>::new()
     }
 
-    fn test_transaction_sender()
-    -> tokio::sync::mpsc::UnboundedSender<BatchTxRequest<BasePooledTransaction>> {
-        tokio::sync::mpsc::unbounded_channel().0
+    fn test_transaction_sender() -> BatchTxSender<BasePooledTransaction> {
+        BatchTxProcessor::new(validity_pool(), 1, Default::default()).1
     }
 
     fn validity_rpc<Provider>(provider: Provider) -> SendRawTransactionValidityApiImpl<Provider>
@@ -823,7 +818,7 @@ mod tests {
         Provider: BlockReaderIdExt + ChainSpecProvider<ChainSpec: Upgrades> + 'static,
     {
         let (processor, transaction_sender) =
-            reth_transaction_pool::BatchTxProcessor::new(validity_pool(), 1);
+            reth_transaction_pool::BatchTxProcessor::new(validity_pool(), 1, Default::default());
         tokio::spawn(processor);
         SendRawTransactionValidityApiImpl::new(provider, transaction_sender)
     }
@@ -2068,7 +2063,8 @@ mod tests {
     /// one, admits the same submitter.
     async fn reject_at_full_validity_pool(pool_full_diagnosis: bool) -> serde_json::Value {
         let (pool, client) = single_slot_validity_pool();
-        let (processor, transaction_sender) = BatchTxProcessor::new(pool.clone(), 8);
+        let (processor, transaction_sender) =
+            BatchTxProcessor::new(pool.clone(), 8, Default::default());
         tokio::spawn(processor);
         let module = SendRawTransactionValidityApiServer::into_rpc(
             SendRawTransactionValidityApiImpl::new(client.clone(), transaction_sender)

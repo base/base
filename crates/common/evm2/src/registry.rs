@@ -1,5 +1,6 @@
 //! Base transaction registry.
 
+use alloy_eips::eip2718::EIP8141_TX_TYPE_ID;
 use alloy_primitives::U256;
 use base_common_consensus::{DEPOSIT_TX_TYPE_ID, TxDeposit};
 use base_common_genesis::BaseFeature;
@@ -7,9 +8,9 @@ use evm2::{
     Evm, EvmFeatures, SpecId, TxResult,
     env::TxEnvExt,
     ethereum::{
-        TxEnvelope, eip1559, eip2930, eip7702, execute_initial_frame, finalize_gas,
-        initial_gas_and_reservoir, intrinsic_and_floor_gas, legacy, prepare_initial_frame,
-        validate_execution_gas_limit_cap, warm_base_accounts,
+        TxEnvelope, eip1559, eip2930, eip7702, eip8141::FrameHandler, execute_initial_frame,
+        finalize_gas, initial_gas_and_reservoir, intrinsic_and_floor_gas, legacy,
+        prepare_initial_frame, validate_execution_gas_limit_cap, warm_base_accounts,
     },
     evm::StateCheckpoint,
     handler::GasSettlement,
@@ -26,7 +27,7 @@ impl BaseEvmTypes {
     ///
     /// Registers the deposit handler (type `0x7e`) and the standard Ethereum
     /// transaction handlers (legacy/2930/1559, plus 7702 once `spec` enables
-    /// Prague; EIP-4844 blob transactions are unsupported on Base and
+    /// Prague and 8141 at Zenith; EIP-4844 blob transactions are unsupported on Base and
     /// intentionally omitted), the latter wired with [`BaseTxHandlerHooks`] so
     /// non-deposit transactions run the L1 fee settlement path. Unregistered
     /// types are rejected with [`HandlerError::UnsupportedTransactionType`].
@@ -72,6 +73,14 @@ impl BaseEvmTypes {
                     eip7702::prepare_with_hooks::<Self, BaseTxHandlerHooks>,
                     eip7702::execute_prepared::<Self, BaseTxHandlerHooks>,
                 ),
+            );
+        }
+        // The native handler also supports prefix validation and protocol proof verifiers.
+        if spec.upgrade() == base_common_genesis::BaseUpgrade::Zenith {
+            registry.register(
+                EIP8141_TX_TYPE_ID,
+                |tx: &BaseTxEnvelope| tx.as_standard().and_then(TxEnvelope::as_eip8141),
+                FrameHandler::<BaseTxHandlerHooks>::new(),
             );
         }
         registry
@@ -300,8 +309,11 @@ mod tests {
             BaseUpgrade::PectraBlobSchedule,
             BaseUpgrade::Isthmus,
             BaseUpgrade::Azul,
+            BaseUpgrade::Everest,
+            BaseUpgrade::Zenith,
         ] {
             let registry = BaseEvmTypes::tx_registry(BaseSpecId::new(upgrade));
+            assert_eq!(registry.contains(EIP8141_TX_TYPE_ID), upgrade == BaseUpgrade::Zenith);
             assert!(registry.contains(DEPOSIT_TX_TYPE_ID), "deposit handler must be registered");
             for ty in [0, 1, 2] {
                 assert!(registry.contains(ty), "standard handler {ty} must be registered");

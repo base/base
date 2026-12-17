@@ -217,6 +217,7 @@ impl BaseChainSpec {
             (BaseUpgrade::Denim.boxed(), denim_time),
             (EthereumHardfork::Amsterdam.boxed(), everest_time),
             (BaseUpgrade::Everest.boxed(), everest_time),
+            (EthereumHardfork::Bogota.boxed(), zenith_time),
             (BaseUpgrade::Zenith.boxed(), zenith_time),
         ];
 
@@ -527,6 +528,9 @@ impl BaseChainSpec {
         hardfork_id: BaseUpgrade,
         condition: ForkCondition,
     ) -> Result<bool, BaseChainSpecError> {
+        if hardfork_id == BaseUpgrade::Zenith {
+            return Ok(false);
+        }
         let mut hardforks = self.inner.hardforks.clone();
         if !Self::set_hardfork_activation_condition_for(&mut hardforks, hardfork_id, condition) {
             return Ok(false);
@@ -1136,6 +1140,7 @@ mod tests {
             assert_eq!(spec.fork(BaseUpgrade::Everest), ForkCondition::Never);
             assert!(!spec.is_fork_active_at_timestamp(BaseUpgrade::Everest, u64::MAX));
             assert_eq!(spec.fork(BaseUpgrade::Zenith), ForkCondition::Never);
+            assert_eq!(spec.fork(EthereumHardfork::Bogota), ForkCondition::Never);
             assert!(!spec.is_fork_active_at_timestamp(BaseUpgrade::Zenith, 0));
             assert!(!spec.is_fork_active_at_timestamp(BaseUpgrade::Zenith, u64::MAX));
         }
@@ -1516,6 +1521,8 @@ mod tests {
         assert!(chain_spec.is_fork_active_at_timestamp(EthereumHardfork::Amsterdam, 950_000));
         assert!(!chain_spec.is_fork_active_at_timestamp(BaseUpgrade::Everest, 949_999));
         assert!(chain_spec.is_fork_active_at_timestamp(BaseUpgrade::Everest, 950_000));
+        assert!(!chain_spec.is_fork_active_at_timestamp(EthereumHardfork::Bogota, 999_999));
+        assert!(chain_spec.is_fork_active_at_timestamp(EthereumHardfork::Bogota, 1_000_000));
         assert!(!chain_spec.is_fork_active_at_timestamp(BaseUpgrade::Zenith, 999_999));
         assert!(chain_spec.is_fork_active_at_timestamp(BaseUpgrade::Zenith, 1_000_000));
     }

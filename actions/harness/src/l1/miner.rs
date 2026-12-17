@@ -788,7 +788,7 @@ impl L1Miner {
                     block_hash: Some(block_hash),
                     block_number: Some(block_number),
                     gas_used,
-                    effective_gas_price: 1_000_000_000,
+                    effective_gas_price: alloy_primitives::U256::from(1_000_000_000u64),
                     blob_gas_used: tx.blob_gas_used(),
                     blob_gas_price: tx.blob_gas_used().map(|_| 1_000_000_000),
                     from: tx.recover_signer().unwrap_or_default(),
