@@ -625,7 +625,7 @@ mod tests {
     /// Records `(method, params)` for every call, in arrival order.
     type Calls = Arc<Mutex<Vec<(String, Value)>>>;
 
-    /// Request decompression as a Base node serves it, so forwarded zstd bodies decode.
+    /// Request decompression as `base-builder` serves it, so forwarded zstd bodies decode.
     fn decompression() -> ServiceBuilder<Stack<DecompressionLayer, Identity>> {
         ServiceBuilder::new().layer(DecompressionLayer::new(&["zstd"], TEN_MB_SIZE_BYTES as usize))
     }

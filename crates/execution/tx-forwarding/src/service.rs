@@ -319,7 +319,8 @@ mod tests {
 
     /// Requests a caller pushes onto its own queue reach the destination, and shutdown drains what
     /// is still queued rather than dropping it. With zstd on, requests arrive compressed and reth's
-    /// request decompression (`--http.decompression zstd`, on by default in Base nodes) reads them.
+    /// request decompression (`--http.decompression zstd`, the default for `base-builder`) reads
+    /// them.
     #[rstest]
     #[case::plain(false, None)]
     #[case::zstd(true, Some("zstd"))]

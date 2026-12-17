@@ -53,10 +53,11 @@ JSON-RPC batch of single calls. `--tx-forwarding-batched-insert` is deprecated a
 ## Request compression
 
 With `--tx-forwarding-zstd`, forwarders compress request bodies with zstd and send them with
-`Content-Encoding: zstd`. Base nodes from this release on decode them by default: the Base
-binaries default reth's `--http.decompression` to `zstd`. A builder on an older release, or one
-started with a `--http.decompression` list without `zstd`, rejects every compressed request, so
-turn the flag on only once every builder it forwards to is upgraded. The flag is opt-in for this
+`Content-Encoding: zstd`. `base-builder` from this release on decodes them by default, by
+defaulting reth's `--http.decompression` to `zstd`. Any other destination, such as `base
+sequencer`, needs `--http.decompression zstd` set explicitly. A destination that doesn't decode
+zstd rejects every compressed request, so turn the flag on only once every destination it
+forwards to decodes zstd. The flag is opt-in for this
 rollout and will be removed, with compression always on, in a later release.
 
 The level (1) and context reuse come from the `zstd_latency` bench on Base mainnet transactions:

@@ -59,7 +59,7 @@ impl MockBuilder {
         release: Option<Arc<Notify>>,
         gate: Option<Arc<Semaphore>>,
     ) -> Result<Self> {
-        // Request decompression as a Base node serves it, so forwarded zstd bodies decode.
+        // Request decompression as `base-builder` serves it, so forwarded zstd bodies decode.
         let server = ServerBuilder::default()
             .set_http_middleware(
                 tower::ServiceBuilder::new()
