@@ -5,7 +5,7 @@ use std::{sync::Arc, time::Duration};
 use alloy_consensus::SignableTransaction;
 use alloy_eips::eip2718::Encodable2718;
 use alloy_network::TransactionBuilder;
-use alloy_primitives::{Bytes, TxHash, U256, keccak256};
+use alloy_primitives::{Bytes, TxHash, U64, U256, keccak256};
 use alloy_provider::Provider;
 use alloy_signer::SignerSync;
 use base_common_rpc_types::BaseTransactionRequest;
@@ -282,6 +282,108 @@ async fn forwards_validity_to_every_builder(
     drop(harness);
     first.shutdown().await?;
     second.shutdown().await?;
+    Ok(())
+}
+
+/// Hashes of the transactions in an RPC response, at any depth.
+fn hashes(value: &serde_json::Value) -> Vec<TxHash> {
+    match value {
+        serde_json::Value::Array(items) => items.iter().flat_map(hashes).collect(),
+        serde_json::Value::Object(fields) => fields.get("hash").map_or_else(
+            || fields.values().flat_map(hashes).collect(),
+            |hash| vec![serde_json::from_value(hash.clone()).expect("hash field")],
+        ),
+        _ => Vec::new(),
+    }
+}
+
+/// A forwarding node still forwards a private validity transaction with its predicates, but
+/// leaves it out of the RPC methods that enumerate its pool, which would return it without them.
+#[tokio::test]
+async fn private_validity_transaction_is_left_out_of_pool_enumeration() -> Result<()> {
+    let (forwarded_tx, mut forwarded_rx) = mpsc::unbounded_channel();
+    let builder = MockBuilder::spawn(forwarded_tx, None, None, None).await?;
+    let chain_spec = Arc::new(BaseChainSpec::from_genesis(build_test_genesis()));
+    let harness =
+        TestHarness::builder()
+            .with_ext::<SendRawTransactionValidityExtension>(
+                SendRawTransactionValidityConfig::default(),
+            )
+            .with_ext::<TxForwardingExtension>(TxForwardingConfig::new(vec![builder.url.clone()]))
+            .with_chain_spec(chain_spec)
+            .build()
+            .await?;
+    let client = harness.rpc_client()?;
+    let (alice, bob) = (Account::Alice.address(), Account::Bob.address());
+
+    let private_raw = signed_eip1559_transaction();
+    let validity = vec![ValidityPredicate::BlockNumber {
+        op: ValidityOperator::LessThanOrEqual,
+        value: U256::from(31),
+    }];
+    let private: TxHash = client
+        .request(
+            "base_sendRawTransactionValidity",
+            (
+                private_raw.clone(),
+                SendRawTransactionValidityOptions {
+                    validity: validity.clone(),
+                    validity_signature: None,
+                },
+            ),
+        )
+        .await?;
+    let public = *harness
+        .provider()
+        .send_raw_transaction(&signed_transfer(Account::Bob, 0, 1_000_000_000, 0))
+        .await?
+        .tx_hash();
+
+    let mut forwarded = Vec::new();
+    while forwarded.len() < 2 {
+        forwarded.push(
+            timeout(WAIT_TIMEOUT, forwarded_rx.recv())
+                .await
+                .wrap_err("transaction was not forwarded")?
+                .ok_or_else(|| eyre::eyre!("builder channel closed"))?,
+        );
+    }
+    let private_forwarded = forwarded
+        .iter()
+        .find(|transaction| transaction.raw == private_raw)
+        .ok_or_else(|| eyre::eyre!("private validity transaction was not forwarded"))?;
+    assert_eq!(private_forwarded.extensions.validity, validity);
+
+    // The node holds the transaction: reads by hash still find it.
+    let by_hash: serde_json::Value = client.request("eth_getTransactionByHash", (private,)).await?;
+    assert_eq!(hashes(&by_hash), vec![private]);
+
+    let pending: serde_json::Value = client.request("eth_pendingTransactions", ()).await?;
+    assert_eq!(hashes(&pending), vec![public]);
+    let content: serde_json::Value = client.request("txpool_content", ()).await?;
+    assert_eq!(hashes(&content), vec![public]);
+    let content_from: serde_json::Value = client.request("txpool_contentFrom", (alice,)).await?;
+    assert!(hashes(&content_from).is_empty());
+    let content_from: serde_json::Value = client.request("txpool_contentFrom", (bob,)).await?;
+    assert_eq!(hashes(&content_from), vec![public]);
+    let inspect: serde_json::Value = client.request("txpool_inspect", ()).await?;
+    let senders = inspect["pending"]
+        .as_object()
+        .into_iter()
+        .chain(inspect["queued"].as_object())
+        .flat_map(|by_sender| by_sender.keys())
+        .map(|sender| sender.parse())
+        .collect::<Result<Vec<alloy_primitives::Address>, _>>()?;
+    assert_eq!(senders, vec![bob]);
+    let by_nonce: serde_json::Value =
+        client.request("eth_getTransactionBySenderAndNonce", (alice, U64::ZERO)).await?;
+    assert!(by_nonce.is_null());
+    let by_nonce: serde_json::Value =
+        client.request("eth_getTransactionBySenderAndNonce", (bob, U64::ZERO)).await?;
+    assert_eq!(hashes(&by_nonce), vec![public]);
+
+    drop(harness);
+    builder.shutdown().await?;
     Ok(())
 }
 

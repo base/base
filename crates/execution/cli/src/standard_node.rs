@@ -707,6 +707,8 @@ impl StandardBaseRethNode {
         //     and eth_call.
         //   - ProofsHistoryExtension: registers eth_getProof variants (disjoint from
         //     the above, so it can sit anywhere in the chain).
+        //   - BaseAddOns, outside this chain: owns eth_pendingTransactions,
+        //     eth_getTransactionBySenderAndNonce and the txpool_* methods.
         // New extensions touching the same RPC methods MUST coordinate ownership
         // here rather than relying on install order.
         runner.install_ext::<TxPoolRpcExtension>(TxPoolRpcConfig {
