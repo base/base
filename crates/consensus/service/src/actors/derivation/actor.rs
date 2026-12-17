@@ -397,7 +397,7 @@ where
                     block_number = attributes.block_number(),
                     ?derived_from,
                     tx_index,
-                    error = %error,
+                    error = ?error,
                     "Dropping derived attributes with an invalid transaction"
                 );
                 Metrics::derived_invalid_transaction_total("dropped").increment(1);
@@ -411,7 +411,7 @@ where
                 block_number = attributes.block_number(),
                 ?derived_from,
                 tx_index,
-                error = %error,
+                error = ?error,
                 "Derived attributes have an invalid transaction; flushing channel and building a deposit-only block"
             );
             Metrics::derived_invalid_transaction_total("deposits_only").increment(1);
