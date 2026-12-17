@@ -127,8 +127,6 @@ impl TxBaseHandler {
         // Everest implies Denim, so the block's millisecond part is already in `BaseTime`.
         block.now_ms = BaseTime::timestamp_ms(host, now)?;
         L1Block::ensure_fee_params(host)?;
-        TxBasePipeline::check_validity_window(tx.signed.tx(), block.now_ms)
-            .map_err(Self::reject)?;
         let outcome = Self::run_pre_call(host, |sctx| {
             TxBasePipeline::authorize_and_apply(sctx, &tx.signed, &block)
         })?;
