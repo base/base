@@ -714,10 +714,14 @@ where
     let state_db = StateProviderDatabase::new(state_provider.into_evm_state_provider());
     let mut db = State::builder().with_database(state_db).with_bundle_update().build();
 
-    // Override sender nonces to match their first transaction's nonce and collect
-    // account info for pre-flight validation.
+    // Override sender nonces to match their first protocol-nonce transaction and collect
+    // account info for pre-flight validation. Base transactions on non-zero nonce keys use
+    // independent nonce channels, so they must not set the sender's protocol nonce.
     let mut first_nonces: HashMap<Address, u64> = HashMap::default();
     for tx in bundle.transactions() {
+        if tx.inner().as_base_tx().is_some_and(|base_tx| !base_tx.tx().nonce_key.is_zero()) {
+            continue;
+        }
         first_nonces.entry(tx.signer()).or_insert_with(|| tx.nonce());
     }
 
@@ -938,6 +942,7 @@ mod tests {
     use base_common_genesis::RuntimeUpgradeRegistry;
     use base_common_precompiles::{
         ActivationFeature, IActivationRegistry, IB20, IB20Factory, IB20Stablecoin, IPolicyRegistry,
+        NonceManagerStorage,
     };
     use base_execution_chainspec::BaseChainSpecBuilder;
     use base_node_core::BaseNode;
@@ -2456,13 +2461,25 @@ mod tests {
         sender: &PrivateKeySigner,
         payer: Option<(Address, &PrivateKeySigner)>,
     ) -> BaseTransactionSigned {
+        base_tx_with_nonce(sender, payer, U256::ZERO, 0, 0)
+    }
+
+    /// Signs a type `0x79` transaction from `sender` with the given nonce channel fields and no
+    /// calls.
+    fn base_tx_with_nonce(
+        sender: &PrivateKeySigner,
+        payer: Option<(Address, &PrivateKeySigner)>,
+        nonce_key: U256,
+        nonce_sequence: u64,
+        valid_before: u64,
+    ) -> BaseTransactionSigned {
         let tx = TxBase {
             chain_id: DEVNET_CHAIN_ID,
             sender: None,
-            nonce_key: U256::ZERO,
-            nonce_sequence: 0,
+            nonce_key,
+            nonce_sequence,
             valid_after: 0,
-            valid_before: 0,
+            valid_before,
             max_priority_fee_per_gas: 0,
             max_fee_per_gas: BASE_TX_MAX_FEE,
             gas_limit: BASE_TX_GAS_LIMIT,
@@ -2743,5 +2760,51 @@ mod tests {
             err.to_string().contains("Insufficient funds for L1 gas"),
             "expected an L1 fee validation error, got {err:?}"
         );
+    }
+
+    #[test]
+    fn meter_bundle_accepts_nonce_free_base_tx_before_legacy_tx() -> eyre::Result<()> {
+        let sender = PrivateKeySigner::random();
+        let base = base_tx_with_nonce(&sender, None, TxBaseConstants::NONCE_KEY_MAX, 0, 10);
+        let legacy = transfer_tx(&sender, 2, Address::random(), 1);
+
+        let mut genesis = build_test_genesis_everest();
+        genesis.alloc.insert(
+            sender.address(),
+            GenesisAccount { balance: U256::from(PAYER_FUNDING), ..Default::default() },
+        );
+
+        let output = meter_on_genesis(genesis, &[base, legacy], L1BlockInfo::default())?;
+
+        assert_eq!(output.results.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn meter_bundle_accepts_base_tx_with_high_2d_nonce_sequence() -> eyre::Result<()> {
+        let sender = PrivateKeySigner::random();
+        let nonce_key = U256::from(7u64);
+        let nonce_sequence = MAX_NONCE_AHEAD + 1;
+        let tx = base_tx_with_nonce(&sender, None, nonce_key, nonce_sequence, 0);
+
+        let mut genesis = build_test_genesis_everest();
+        genesis.alloc.insert(
+            sender.address(),
+            GenesisAccount { balance: U256::from(PAYER_FUNDING), ..Default::default() },
+        );
+        let nonce_slot =
+            NonceManagerStorage::nonce_slot(sender.address(), nonce_key).expect("2D nonce slot");
+        // Non-empty so the seeded storage survives EIP-161 state clearing.
+        let nonce_manager = genesis.alloc.entry(NonceManagerStorage::ADDRESS).or_default();
+        nonce_manager.nonce = Some(1);
+        nonce_manager
+            .storage
+            .get_or_insert_default()
+            .insert(B256::from(nonce_slot), B256::from(U256::from(nonce_sequence)));
+
+        let output = meter_on_genesis(genesis, &[tx], L1BlockInfo::default())?;
+
+        assert_eq!(output.results.len(), 1);
+        Ok(())
     }
 }
