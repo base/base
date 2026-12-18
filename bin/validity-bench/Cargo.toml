@@ -1,0 +1,41 @@
+[package]
+name = "base-validity-bench-bin"
+description = "End-to-end payload build latency benchmark for the Base validity transaction pool"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "validity-bench"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+# workspace
+base-validity-bench.workspace = true
+
+# reth
+base-reth-cli.workspace = true
+reth-cli-util.workspace = true
+
+# async
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+
+# cli
+clap.workspace = true
+
+# misc
+eyre.workspace = true
+
+[features]
+default = [ "asm-keccak", "jemalloc", "keccak-cache-global" ]
+asm-keccak = [ "base-validity-bench/asm-keccak" ]
+keccak-cache-global = [
+	"base-reth-cli/keccak-cache-global",
+	"base-validity-bench/keccak-cache-global",
+]
+jemalloc = [ "base-validity-bench/jemalloc", "reth-cli-util/jemalloc" ]
