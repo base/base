@@ -393,7 +393,6 @@ where
     /// member. The head can still commit with its successor in this build; later members wait for
     /// the next one.
     pub fn fill_source_head(&mut self) {
-        let mut work = ValidityWorkTimer::new(&self.validity_budget);
         if self.validity_budget.is_exhausted()
             && self.source_head.as_ref().is_some_and(|(transaction, _)| {
                 !transaction.transaction.validity_conditions().is_empty()
@@ -403,14 +402,18 @@ where
         }
         loop {
             while self.source_head.is_none() {
+                let mut work = (!self.validity_budget.is_exhausted())
+                    .then(|| ValidityWorkTimer::new(&self.validity_budget));
                 let Some(transaction) = self.inner.next() else {
                     break;
                 };
                 let is_validity = !transaction.transaction.validity_conditions().is_empty();
-                if !work.step(&self.validity_budget) {
-                    self.validity_budget.disable();
-                }
                 if is_validity {
+                    if !self.validity_budget.is_exhausted()
+                        && let Some(timer) = work.as_mut()
+                    {
+                        timer.charge(&self.validity_budget);
+                    }
                     if self.validity_budget.is_exhausted() {
                         continue;
                     }
@@ -433,13 +436,15 @@ where
                             self.inner.mark_invalid(&transaction, kind);
                             *state =
                                 BestTransactionLaneState::Occupied(VecDeque::from([transaction]));
+                            if let Some(timer) = work.as_mut() {
+                                timer.charge(&self.validity_budget);
+                            }
                         }
                     }
                     continue;
                 }
                 self.source_head = Some((transaction, lane));
             }
-            work.charge(&self.validity_budget);
             if self.validity_budget.is_exhausted() {
                 self.validity_budget.disable();
                 if self.source_head.as_ref().is_some_and(|(transaction, _)| {
@@ -1190,6 +1195,26 @@ mod tests {
         );
         assert!(budget.is_exhausted(), "slow iterator work charges the budget");
         assert!(best.next().is_none(), "validity stays withheld after budget exhaustion");
+    }
+
+    #[test]
+    fn slow_standard_inner_iterator_does_not_charge_validity_budget() {
+        let standard_signer = PrivateKeySigner::random();
+        let standard = transaction(&standard_signer, U256::ZERO, 0, 1);
+        let budget = ValidityBudget::shared(Duration::from_millis(1));
+        let inner = StaticBestTransactions::delayed(
+            vec![Arc::clone(&standard)],
+            Duration::from_millis(5),
+        );
+        let mut best = ParkedBestTransactions::new(inner, BaseOrdering::coinbase_tip(), 0)
+            .with_validity_budget(Arc::clone(&budget));
+
+        assert_eq!(best.next().unwrap().hash(), standard.hash());
+        assert!(
+            !budget.is_exhausted(),
+            "standard-only iteration must not spend the validity budget"
+        );
+        assert!(best.next().is_none());
     }
 
     #[test]

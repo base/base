@@ -62,7 +62,8 @@ pub struct ValidityBudget {
 
 impl ValidityBudget {
     /// Creates a budget that exhausts after `cutoff` of accumulated validity
-    /// work or any per-unit cap.
+    /// work or any per-unit cap. A zero cutoff starts exhausted, so no validity
+    /// work runs in the build.
     pub const fn new(cutoff: Duration) -> Self {
         Self {
             cutoff,
@@ -72,7 +73,7 @@ impl ValidityBudget {
             keys_and_masks: AtomicU32::new(0),
             roots_woken: AtomicU32::new(0),
             new_parks: AtomicU32::new(0),
-            exhausted: AtomicBool::new(false),
+            exhausted: AtomicBool::new(cutoff.is_zero()),
             disabled: AtomicBool::new(false),
         }
     }
@@ -250,6 +251,13 @@ mod tests {
         budget.charge_work(Duration::from_millis(6));
         assert!(budget.is_exhausted());
         assert_eq!(budget.spent(), Duration::from_millis(10));
+    }
+
+    #[test]
+    fn zero_cutoff_starts_exhausted() {
+        let budget = ValidityBudget::new(Duration::ZERO);
+        assert!(budget.is_exhausted());
+        assert!(!budget.charge_candidate_pop());
     }
 
     #[test]

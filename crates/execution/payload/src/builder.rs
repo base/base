@@ -103,9 +103,6 @@ macro_rules! emit_native_validity_event {
     };
 }
 
-/// Longest a build waits for the validity store's snapshot read lock, unbenchmarked.
-const VALIDITY_POOL_LOCK_WAIT_LIMIT: Duration = Duration::from_millis(2);
-
 /// Base payload builder
 #[derive(Debug)]
 pub struct BasePayloadBuilder<
@@ -351,7 +348,7 @@ where
                     self.pool.best_transactions_with_attributes_and_parking(
                         attrs,
                         dormancy,
-                        VALIDITY_POOL_LOCK_WAIT_LIMIT.min(validity_budget.lock_acquire_cap()),
+                        validity_budget.lock_acquire_cap(),
                         Arc::clone(validity_budget),
                     ),
                 )

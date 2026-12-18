@@ -19,6 +19,7 @@ use reth_transaction_pool::{
 use crate::{
     BasePooledTx, BestTransactionPriority, DEFAULT_VALIDITY_BUDGET_CUTOFF, PoolStore,
     ValidityBudget, ValidityBudgetHandle, two_d_nonce_pool::LaneId,
+    validity_budget::ValidityWorkTimer,
 };
 
 /// A store's best-transactions iterator as the merge drives it.
@@ -359,7 +360,17 @@ where
                 if index == validity_index && self.validity_budget.is_exhausted() {
                     break;
                 }
-                let Some(transaction) = self.sources[index].best.next() else { break };
+                let mut work = (index == validity_index)
+                    .then(|| ValidityWorkTimer::new(&self.validity_budget));
+                let Some(transaction) = self.sources[index].best.next() else {
+                    if let Some(timer) = work.as_mut() {
+                        timer.charge(&self.validity_budget);
+                    }
+                    break;
+                };
+                if let Some(timer) = work.as_mut() {
+                    timer.charge(&self.validity_budget);
+                }
                 if index == validity_index && self.validity_budget.is_exhausted() {
                     break;
                 }
@@ -380,6 +391,9 @@ where
                         }
                         self.deferred.push(lane_id, transaction);
                         self.sources[index].best.hold_lane(&lane_id);
+                        if let Some(timer) = work.as_mut() {
+                            timer.charge(&self.validity_budget);
+                        }
                         continue;
                     }
                 }

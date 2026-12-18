@@ -1861,31 +1861,35 @@ where
         let protocol = self.protocol_pool.best_transactions_with_attributes(attributes);
         let sidecar = self.sidecar.pool.read();
         let sidecar_best = sidecar.best_transactions(self.ordering.clone(), base_fee, false);
-        let (validity_best, anchors, bridged_next, snapshot_at) =
-            self.validity.pool.try_read_for(validity_lock_wait).map_or_else(
-                || {
-                    let empty: Box<dyn BestTransactions<Item = Arc<ValidPoolTransaction<T>>>> =
-                        Box::new(std::iter::empty());
-                    (
-                        Box::new(empty) as Box<dyn MergeSource<T>>,
-                        alloy_primitives::map::HashMap::default(),
-                        alloy_primitives::map::HashMap::default(),
-                        Instant::now(),
-                    )
-                },
-                |validity| {
-                    (
-                        Box::new(
-                            validity
-                                .best_transactions(self.ordering.clone(), base_fee, skip_dormant)
-                                .with_validity_budget(Arc::clone(&validity_budget)),
-                        ) as Box<dyn MergeSource<T>>,
-                        validity.lanes_ahead_of_state().clone(),
-                        validity.shared_lanes_pending_end(skip_dormant).collect(),
-                        Instant::now(),
-                    )
-                },
-            );
+        let validity_snapshot = if validity_budget.is_exhausted() {
+            None
+        } else {
+            self.validity.pool.try_read_for(validity_lock_wait)
+        };
+        let (validity_best, anchors, bridged_next, snapshot_at) = validity_snapshot.map_or_else(
+            || {
+                let empty: Box<dyn BestTransactions<Item = Arc<ValidPoolTransaction<T>>>> =
+                    Box::new(std::iter::empty());
+                (
+                    Box::new(empty) as Box<dyn MergeSource<T>>,
+                    alloy_primitives::map::HashMap::default(),
+                    alloy_primitives::map::HashMap::default(),
+                    Instant::now(),
+                )
+            },
+            |validity| {
+                (
+                    Box::new(
+                        validity
+                            .best_transactions(self.ordering.clone(), base_fee, skip_dormant)
+                            .with_validity_budget(Arc::clone(&validity_budget)),
+                    ) as Box<dyn MergeSource<T>>,
+                    validity.lanes_ahead_of_state().clone(),
+                    validity.shared_lanes_pending_end(skip_dormant).collect(),
+                    Instant::now(),
+                )
+            },
+        );
         drop(sidecar);
         MergeBestTransactions::new(
             Box::new(protocol),
@@ -1948,12 +1952,13 @@ where
             budget.charge_work(start.elapsed());
             return Vec::new();
         }
-        // The woken roots are ready now, so a later build offers them if these locks are busy;
-        // this build only waits so long for the lanes behind them.
+        // If either lock is busy past the cap, mark the wake missed so the build's index is
+        // discarded rather than keeping dormant entries it may have satisfied.
         let lock_wait = budget.lock_acquire_cap();
-        let (Some(sidecar), Some(validity)) =
-            (self.sidecar.pool.try_read_for(lock_wait), self.validity.pool.try_read_for(lock_wait))
-        else {
+        let sidecar = self.sidecar.pool.try_read_for(lock_wait);
+        let validity = self.validity.pool.try_read_for(lock_wait);
+        let (Some(sidecar), Some(validity)) = (sidecar, validity) else {
+            missed.store(true, Ordering::Relaxed);
             budget.charge_work(start.elapsed());
             return Vec::new();
         };
@@ -8846,8 +8851,7 @@ mod tests {
         let signers: [_; 2] = std::array::from_fn(|_| funded_signer(&client));
         let standard = add(&pool, signed_1559_with_fees(&signers[0], 0, 1_000, 1)).await;
         let validity = add(&pool, validity_1559(&signers[1], 0, 1_000)).await;
-        let budget = ValidityBudget::shared(Duration::from_millis(10));
-        budget.exhaust();
+        let budget = ValidityBudget::shared(Duration::ZERO);
         let yielded: HashSet<_> = pool
             .best_transactions_with_attributes_and_parking(
                 BestTransactionsAttributes::new(0, None),
@@ -10019,8 +10023,8 @@ mod tests {
             let parked = add(&pool, gated(signed_1559(&signer, 0), blocker.clone())).await;
             seal(&pool, 1, &[(parked, blocker)]);
 
-            let spent = build_budget();
-            spent.exhaust();
+            let spent = ValidityBudget::new(Duration::ZERO);
+            assert!(spent.is_exhausted());
             let build = pool.begin_dormancy_build(block_hash(1), 2, Some(&pre_selection), &spent);
             let build = build.expect("no other build owns the index");
             assert!(!offered(&pool, &build).contains(&parked), "the spent build wakes nothing");
