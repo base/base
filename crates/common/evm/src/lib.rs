@@ -30,9 +30,8 @@ mod handler;
 pub use handler::{BaseHandler, IsTxError};
 
 mod precompiles;
-pub use precompiles::BasePrecompiles;
-
 pub use base_common_precompiles::BerylPrecompileMetricsObserver;
+pub use precompiles::BasePrecompiles;
 
 mod api;
 pub use api::{BaseContext, BaseContextTr, BaseError, Builder, DefaultBase};

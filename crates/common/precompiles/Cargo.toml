@@ -128,9 +128,4 @@ test-utils = [
 	"std",
 ]
 # Node-only wall-clock call timing and Prometheus metrics. Leave off in zkVM guests.
-metrics = [
-	"base-metrics/metrics",
-	"dep:base-metrics",
-	"dep:metrics",
-	"std",
-]
+metrics = [ "base-metrics/metrics", "dep:base-metrics", "dep:metrics", "std" ]
