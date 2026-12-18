@@ -1,19 +1,16 @@
-//! [`PrecompileProvider`] for FPVM-accelerated rollup precompiles.
+//! EVM2 precompiles with proof guest cycle tracking.
 
-use alloc::string::String;
+use alloc::vec::Vec;
 
-use alloy_evm::precompiles::PrecompilesMap;
-#[cfg(target_os = "zkvm")]
-use alloy_evm::precompiles::{DynPrecompile, Precompile};
 use alloy_primitives::Address;
-use base_common_evm::{BasePrecompiles, BaseSpecId};
-use base_common_precompiles::PrecompileCallObserver;
-#[cfg(any(test, target_os = "zkvm"))]
-use revm::precompile::PrecompileId;
-use revm::{
-    context::{Cfg, ContextTr},
-    handler::PrecompileProvider,
-    interpreter::{CallInputs, InterpreterResult},
+use base_common_evm2::{BaseEvmTypes, BaseSpecId};
+use base_common_precompiles::{BaseEvm2Precompiles, PrecompileCallObserver};
+use evm2::{
+    Evm, PrecompileError,
+    evm::PrewarmSet,
+    interpreter::{GasTracker, Message},
+    precompile::{PrecompileOutput, PrecompileProvider},
+    precompiles::{MovePrecompileError, PrecompileId},
 };
 
 mod custom;
@@ -75,239 +72,168 @@ impl PrecompileCallObserver for Sp1CycleObserver {
     }
 }
 
-/// The ZKVM-cycle-tracking precompiles.
-#[derive(Debug)]
+/// Base precompiles with guest cycle accounting for accelerated cryptography.
 pub struct BaseZkvmPrecompiles {
-    /// The installed Base precompile map, with ZKVM-specific wrappers layered on top.
-    inner: PrecompilesMap,
-    /// The [`BaseSpecId`] of the precompiles.
+    inner: BaseEvm2Precompiles<BaseEvmTypes, Sp1CycleObserver>,
     spec: BaseSpecId,
-    /// Activation registry admin address.
-    activation_admin_address: Option<Address>,
+    #[cfg(target_os = "zkvm")]
+    trackers: Vec<(Address, PrecompileId)>,
+}
+
+impl core::fmt::Debug for BaseZkvmPrecompiles {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("BaseZkvmPrecompiles").field("spec", &self.spec).finish_non_exhaustive()
+    }
 }
 
 impl BaseZkvmPrecompiles {
-    /// Create a new precompile provider with the given [`BaseSpecId`].
-    #[inline]
+    /// Installs the active fork's precompiles.
     pub fn new_with_spec(spec: BaseSpecId) -> Self {
         Self::new_with_spec_and_activation_admin_address(spec, None)
     }
 
-    /// Create a new precompile provider with the given [`BaseSpecId`] and activation admin.
-    #[inline]
+    /// Installs Base-native operation tracking and accelerated cryptography tracking.
     pub fn new_with_spec_and_activation_admin_address(
         spec: BaseSpecId,
-        activation_admin_address: Option<Address>,
+        admin: Option<Address>,
     ) -> Self {
-        let inner = Self::installed_precompiles(spec, activation_admin_address);
-
-        Self { inner, spec, activation_admin_address }
+        let inner = BaseEvmTypes::native_precompiles_with_observer(spec, admin, Sp1CycleObserver);
+        Self {
+            #[cfg(target_os = "zkvm")]
+            trackers: inner.precompile_ids(),
+            inner,
+            spec,
+        }
     }
 
-    /// Rebuilds this provider with `activation_admin_address`.
-    #[inline]
-    pub fn with_activation_admin_address(self, activation_admin_address: Option<Address>) -> Self {
-        Self::new_with_spec_and_activation_admin_address(self.spec, activation_admin_address)
+    /// Rebuilds the provider for the configured registry admin.
+    pub fn with_activation_admin_address(self, admin: Option<Address>) -> Self {
+        Self::new_with_spec_and_activation_admin_address(self.spec, admin)
     }
-
-    fn installed_precompiles(
-        spec: BaseSpecId,
-        activation_admin_address: Option<Address>,
-    ) -> PrecompilesMap {
-        let mut precompiles = BasePrecompiles::new_with_spec(spec)
-            .with_activation_admin_address(activation_admin_address)
-            .install_with_observer(Sp1CycleObserver);
-        Self::install_cycle_trackers(&mut precompiles);
-        precompiles
-    }
-
-    #[cfg(target_os = "zkvm")]
-    fn install_cycle_trackers(precompiles: &mut PrecompilesMap) {
-        precompiles.map_cacheable_precompiles(|_, precompile| {
-            let id = precompile.precompile_id().clone();
-            if let Some(tracker_name) = get_precompile_tracker_name(&id) {
-                DynPrecompile::new(id, move |input| {
-                    println!("cycle-tracker-report-start: precompile-{}", tracker_name);
-                    let result = precompile.call(input);
-                    println!("cycle-tracker-report-end: precompile-{}", tracker_name);
-                    result
-                })
-            } else {
-                precompile
-            }
-        });
-    }
-
-    #[cfg(not(target_os = "zkvm"))]
-    const fn install_cycle_trackers(_precompiles: &mut PrecompilesMap) {}
 }
 
-impl<CTX> PrecompileProvider<CTX> for BaseZkvmPrecompiles
-where
-    CTX: ContextTr<Cfg: Cfg<Spec = BaseSpecId>>,
-    PrecompilesMap: PrecompileProvider<CTX, Output = InterpreterResult>,
-{
-    type Output = InterpreterResult;
-
-    #[inline]
-    fn set_spec(&mut self, spec: <CTX::Cfg as Cfg>::Spec) -> bool {
-        if spec == self.spec {
-            return false;
-        }
-        *self =
-            Self::new_with_spec_and_activation_admin_address(spec, self.activation_admin_address);
-        true
+impl PrecompileProvider<BaseEvmTypes> for BaseZkvmPrecompiles {
+    fn addresses(&self) -> Vec<Address> {
+        self.inner.addresses()
     }
 
-    #[inline]
-    fn run(
-        &mut self,
-        context: &mut CTX,
-        inputs: &CallInputs,
-    ) -> Result<Option<Self::Output>, String> {
-        <PrecompilesMap as PrecompileProvider<CTX>>::run(&mut self.inner, context, inputs)
+    fn warm_addresses(&self, warm: &mut PrewarmSet) {
+        self.inner.warm_addresses(warm);
     }
 
-    #[inline]
-    fn warm_addresses(&self) -> &revm::primitives::AddressSet {
-        <PrecompilesMap as PrecompileProvider<CTX>>::warm_addresses(&self.inner)
+    fn precompile_ids(&self) -> Vec<(Address, PrecompileId)> {
+        self.inner.precompile_ids()
     }
 
-    #[inline]
     fn contains(&self, address: &Address) -> bool {
-        self.inner.get(address).is_some()
+        self.inner.contains(address)
+    }
+
+    fn move_precompiles(
+        &mut self,
+        moves: &[(Address, Address)],
+    ) -> Result<(), MovePrecompileError> {
+        self.inner.move_precompiles(moves)?;
+        #[cfg(target_os = "zkvm")]
+        {
+            self.trackers = self.inner.precompile_ids();
+        }
+        Ok(())
+    }
+
+    fn execute(
+        &mut self,
+        evm: &mut Evm<'_, BaseEvmTypes>,
+        message: &Message<BaseEvmTypes>,
+        gas: &mut GasTracker,
+    ) -> Option<Result<PrecompileOutput, PrecompileError>> {
+        #[cfg(target_os = "zkvm")]
+        let tracker = self
+            .trackers
+            .iter()
+            .find(|(address, _)| *address == message.call_target)
+            .and_then(|(_, id)| get_precompile_tracker_name(id));
+        #[cfg(target_os = "zkvm")]
+        if let Some(name) = tracker {
+            println!("cycle-tracker-report-start: precompile-{name}");
+        }
+        let result = self.inner.execute(evm, message, gas);
+        #[cfg(target_os = "zkvm")]
+        if let Some(name) = tracker {
+            println!("cycle-tracker-report-end: precompile-{name}");
+        }
+        result
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use alloc::vec::Vec;
-
-    use alloy_evm::precompiles::PrecompilesMap;
-    use alloy_primitives::{B256, Bytes, U256};
-    use base_common_evm::{BaseContext, BaseUpgrade, DefaultBase as _};
+    use alloy_primitives::{B256, Bytes, address};
+    use base_common_genesis::BaseUpgrade;
     use base_common_precompiles::{
         ActivationRegistryStorage, B20FactoryStorage, B20Variant, PolicyRegistryStorage,
     };
-    use revm::{
-        Context,
-        database::EmptyDB,
-        handler::PrecompileProvider,
-        interpreter::{CallInput, CallScheme, CallValue, InstructionResult},
-    };
-    use revm_precompile::secp256r1;
+    use evm2::{env::BlockEnv, evm::InMemoryDB};
 
     use super::*;
 
-    type TestContext = BaseContext<EmptyDB>;
+    const SHA256: Address = address!("0000000000000000000000000000000000000002");
 
-    /// Creates a [`CallInputs`] with `bytecode_address` set to the given address
-    /// and `target_address` set to zero, simulating a DELEGATECALL scenario.
-    fn create_call_inputs(address: Address, input: Bytes, gas_limit: u64) -> CallInputs {
-        CallInputs {
-            input: CallInput::Bytes(input),
-            gas_limit,
-            bytecode_address: address,
-            target_address: Address::ZERO, // Simulates DELEGATECALL context
-            caller: Address::ZERO,
-            value: CallValue::Transfer(U256::ZERO),
-            scheme: CallScheme::Call,
-            is_static: false,
-            return_memory_offset: 0..0,
-            known_bytecode: Default::default(),
-            reservoir: 0,
-            charged_new_account_state_gas: false,
-        }
+    fn run(
+        upgrade: BaseUpgrade,
+        target: Address,
+        input: Bytes,
+        gas: u64,
+    ) -> Option<Result<PrecompileOutput, PrecompileError>> {
+        let spec = BaseSpecId::new(upgrade);
+        let mut evm = Evm::new(
+            spec,
+            BlockEnv::<BaseEvmTypes>::default(),
+            BaseEvmTypes::tx_registry(spec),
+            InMemoryDB::default(),
+            BaseEvmTypes::precompiles(spec),
+        );
+        let message = Message::<BaseEvmTypes> {
+            call_target: target,
+            destination: Address::ZERO,
+            input: input.into(),
+            ..Default::default()
+        };
+        BaseZkvmPrecompiles::new_with_spec(spec).execute(
+            &mut evm,
+            &message,
+            &mut GasTracker::new(gas),
+        )
     }
 
-    fn create_test_context() -> TestContext {
-        Context::base().with_db(EmptyDB::new())
-    }
-
-    // ===== Precompile Provider Functional Tests =====
-
-    /// Test that precompiles are looked up by `bytecode_address`, not `target_address`.
-    /// This is critical for DELEGATECALL scenarios where these addresses differ.
     #[test]
-    fn test_precompile_lookup_uses_bytecode_address() {
-        let mut ctx = create_test_context();
-        let mut precompiles =
-            BaseZkvmPrecompiles::new_with_spec(BaseSpecId::new(BaseUpgrade::Bedrock));
-
-        // SHA256 precompile at address 0x02
-        let sha256_addr = revm::precompile::u64_to_address(2);
-
-        // Create inputs where bytecode_address != target_address (DELEGATECALL scenario)
-        let call_inputs = create_call_inputs(sha256_addr, Bytes::from_static(b"test"), u64::MAX);
-
-        // Verify target_address is different from bytecode_address
-        assert_ne!(call_inputs.bytecode_address, call_inputs.target_address);
-
-        // Should find the precompile via bytecode_address
-        let result = precompiles.run(&mut ctx, &call_inputs).unwrap();
-        assert!(result.is_some(), "Precompile should be found via bytecode_address");
-
-        let interpreter_result = result.unwrap();
-        assert_eq!(interpreter_result.result, InstructionResult::Return);
-        assert!(!interpreter_result.output.is_empty());
+    fn test_precompile_lookup_uses_call_target() {
+        let output = run(BaseUpgrade::Bedrock, SHA256, Bytes::from_static(b"test"), u64::MAX)
+            .unwrap()
+            .unwrap();
+        assert_eq!(output.bytes().len(), 32);
     }
 
-    /// Test that a non-existent precompile returns None.
     #[test]
     fn test_run_nonexistent_precompile() {
-        let mut ctx = create_test_context();
-        let mut precompiles =
-            BaseZkvmPrecompiles::new_with_spec(BaseSpecId::new(BaseUpgrade::Bedrock));
-
-        let fake_addr = Address::from_slice(&[0xFFu8; 20]);
-        let call_inputs = create_call_inputs(fake_addr, Bytes::new(), u64::MAX);
-
-        let result = precompiles.run(&mut ctx, &call_inputs).unwrap();
-        assert!(result.is_none());
+        assert!(
+            run(BaseUpgrade::Bedrock, Address::repeat_byte(0xff), Bytes::new(), u64::MAX).is_none()
+        );
     }
 
-    /// Test out-of-gas handling for precompiles.
     #[test]
     fn test_run_out_of_gas() {
-        let mut ctx = create_test_context();
-        let mut precompiles =
-            BaseZkvmPrecompiles::new_with_spec(BaseSpecId::new(BaseUpgrade::Bedrock));
-
-        let sha256_addr = revm::precompile::u64_to_address(2);
-        let call_inputs = create_call_inputs(sha256_addr, Bytes::from_static(b"test"), 0);
-
-        let result = precompiles.run(&mut ctx, &call_inputs).unwrap();
-        assert!(result.is_some());
-
-        let interpreter_result = result.unwrap();
-        assert_eq!(interpreter_result.result, InstructionResult::PrecompileOOG);
+        assert!(
+            run(BaseUpgrade::Bedrock, SHA256, Bytes::from_static(b"test"), 0)
+                .unwrap()
+                .unwrap_err()
+                .is_oog()
+        );
     }
 
-    /// Test `SharedBuffer` input handling.
     #[test]
-    fn test_run_with_shared_buffer_empty() {
-        let mut ctx = create_test_context();
-        let mut precompiles =
-            BaseZkvmPrecompiles::new_with_spec(BaseSpecId::new(BaseUpgrade::Bedrock));
-
-        let sha256_addr = revm::precompile::u64_to_address(2);
-        let call_inputs = CallInputs {
-            input: CallInput::SharedBuffer(0..0),
-            gas_limit: u64::MAX,
-            bytecode_address: sha256_addr,
-            target_address: Address::ZERO,
-            caller: Address::ZERO,
-            value: CallValue::Transfer(U256::ZERO),
-            scheme: CallScheme::Call,
-            is_static: false,
-            return_memory_offset: 0..0,
-            known_bytecode: Default::default(),
-            reservoir: 0,
-            charged_new_account_state_gas: false,
-        };
-
-        let result = precompiles.run(&mut ctx, &call_inputs).unwrap();
-        assert!(result.is_some());
+    fn test_run_empty_input() {
+        assert!(run(BaseUpgrade::Bedrock, SHA256, Bytes::new(), u64::MAX).unwrap().is_ok());
     }
 
     // ===== Cycle Tracker Name Tests =====
@@ -372,48 +298,11 @@ mod tests {
     #[test]
     fn test_zkvm_precompiles_match_base_evm_precompiles() {
         for spec in BaseUpgrade::VARIANTS.iter().copied().map(BaseSpecId::new) {
-            let base_precompiles = BasePrecompiles::new_with_spec(spec).install();
-            let zkvm_precompiles = BaseZkvmPrecompiles::new_with_spec(spec);
-
-            let base_addresses: Vec<_> =
-                <PrecompilesMap as PrecompileProvider<TestContext>>::warm_addresses(
-                    &base_precompiles,
-                )
-                .iter()
-                .copied()
-                .collect();
-            let zkvm_addresses: Vec<_> =
-                <BaseZkvmPrecompiles as PrecompileProvider<TestContext>>::warm_addresses(
-                    &zkvm_precompiles,
-                )
-                .iter()
-                .copied()
-                .collect();
-
-            assert_eq!(
-                zkvm_addresses.len(),
-                base_addresses.len(),
-                "ZKVM and Base EVM precompile counts must match for {spec:?}",
-            );
-
-            for address in &base_addresses {
-                assert!(
-                    <BaseZkvmPrecompiles as PrecompileProvider<TestContext>>::contains(
-                        &zkvm_precompiles,
-                        address,
-                    ),
-                    "ZKVM precompiles missing Base EVM precompile {address:?} for {spec:?}",
-                );
-            }
-
-            for address in &zkvm_addresses {
-                assert!(
-                    <PrecompilesMap as PrecompileProvider<TestContext>>::contains(
-                        &base_precompiles,
-                        address,
-                    ),
-                    "ZKVM precompiles contain non-Base EVM precompile {address:?} for {spec:?}",
-                );
+            let base = BaseEvmTypes::native_precompiles(spec, None);
+            let guest = BaseZkvmPrecompiles::new_with_spec(spec);
+            assert_eq!(base.addresses().len(), guest.addresses().len());
+            for address in base.addresses() {
+                assert!(guest.contains(&address), "missing {address} at {spec:?}");
             }
         }
     }
@@ -439,20 +328,17 @@ mod tests {
             (BaseUpgrade::Zenith, true),
         ] {
             let spec = BaseSpecId::new(upgrade);
-            let base_precompiles = BasePrecompiles::new_with_spec(spec).install();
+            let base_precompiles = BaseEvmTypes::native_precompiles(spec, None);
             let zkvm_precompiles = BaseZkvmPrecompiles::new_with_spec(spec);
 
             for address in installed_addresses {
                 assert_eq!(
-                    base_precompiles.get(&address).is_some(),
+                    base_precompiles.contains(&address),
                     expected,
                     "Base EVM install state changed for {address:?} at {upgrade:?}",
                 );
                 assert_eq!(
-                    <BaseZkvmPrecompiles as PrecompileProvider<TestContext>>::contains(
-                        &zkvm_precompiles,
-                        &address,
-                    ),
+                    zkvm_precompiles.contains(&address),
                     expected,
                     "ZKVM install state diverged for {address:?} at {upgrade:?}",
                 );
@@ -462,26 +348,8 @@ mod tests {
 
     #[test]
     fn test_azul_uses_osaka_p256verify() {
-        let p256_addr = *secp256r1::P256VERIFY.address();
-
-        let jovian_set = BasePrecompiles::new_with_spec(BaseSpecId::new(BaseUpgrade::Jovian));
-        let azul_set = BasePrecompiles::new_with_spec(BaseSpecId::new(BaseUpgrade::Azul));
-
-        let jovian_p256 =
-            jovian_set.precompiles().get(&p256_addr).expect("JOVIAN must have P256VERIFY");
-        let azul_p256 = azul_set.precompiles().get(&p256_addr).expect("AZUL must have P256VERIFY");
-
-        // Legacy P256VERIFY costs 3,450 gas. With 5,000 gas it should succeed.
-        assert!(
-            jovian_p256.execute(&[], 5_000, 0).is_ok(),
-            "JOVIAN P256VERIFY must succeed with 5,000 gas (legacy pricing, 3,450 base fee)",
-        );
-
-        // Osaka P256VERIFY costs 6,900 gas. With 5,000 gas it must fail with OOG.
-        let azul_result = azul_p256.execute(&[], 5_000, 0);
-        assert!(
-            matches!(&azul_result, Ok(output) if output.halt_reason().is_some()),
-            "AZUL P256VERIFY must fail with 5,000 gas (Osaka pricing, 6,900 base fee)",
-        );
+        let p256 = address!("0000000000000000000000000000000000000100");
+        assert!(run(BaseUpgrade::Jovian, p256, Bytes::new(), 5_000).unwrap().is_ok());
+        assert!(run(BaseUpgrade::Azul, p256, Bytes::new(), 5_000).unwrap().unwrap_err().is_oog());
     }
 }

@@ -2,13 +2,13 @@ use std::sync::Arc;
 
 use alloy_provider::{Network, RootProvider};
 use base_common_chains::ChainConfig;
-use base_common_evm::BaseEvmFactory;
 use base_common_genesis::RollupConfig;
 use base_common_network::Base;
 use base_consensus_providers::{OnlineBeaconClient, OnlineBlobProvider};
 use base_optimism_rpc::OptimismRollupProviderExt;
 use base_proof::HintType;
 use base_proof_client::{FaultProofProgramError, Prologue};
+use base_proof_executor::BaseEvmFactory;
 use base_proof_preimage::{
     BidirectionalChannel, Channel, HintReader, HintWriter, OracleReader, OracleServer,
     WitnessOracle,

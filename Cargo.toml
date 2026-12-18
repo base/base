@@ -298,7 +298,6 @@ base-upgrade-signal-types = { path = "crates/utilities/upgrade-signal-types" }
 
 # revm
 revm = { version = "43.0.3", default-features = false }
-revm-precompile = { version = "43.0.3", default-features = false }
 revm-primitives = { version = "43.0.0", default-features = false }
 
 # evm2

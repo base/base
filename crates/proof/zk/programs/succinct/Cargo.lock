@@ -195,24 +195,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "alloy-evm"
-version = "0.39.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b6bd5f7e5ce9858bac99275e3f548c3b63bb3e5806da0142dc0b2f518d3ec4a"
-dependencies = [
- "alloy-consensus",
- "alloy-eips",
- "alloy-hardforks",
- "alloy-primitives",
- "alloy-sol-types",
- "auto_impl",
- "derive_more",
- "revm",
- "thiserror",
- "tracing",
-]
-
-[[package]]
 name = "alloy-genesis"
 version = "2.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -661,7 +643,6 @@ version = "0.0.0"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
- "alloy-evm",
  "alloy-genesis",
  "alloy-primitives",
  "alloy-rlp",
@@ -677,22 +658,20 @@ dependencies = [
 ]
 
 [[package]]
-name = "base-common-evm"
+name = "base-common-evm2"
 version = "0.0.0"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
- "alloy-evm",
  "alloy-primitives",
- "auto_impl",
- "base-common-chains",
+ "base-common-base-tx",
  "base-common-consensus",
  "base-common-flz",
  "base-common-genesis",
  "base-common-l1-fees",
  "base-common-precompiles",
- "revm",
- "thiserror",
+ "base-precompile-storage",
+ "evm2",
 ]
 
 [[package]]
@@ -729,16 +708,14 @@ dependencies = [
 name = "base-common-precompiles"
 version = "0.0.0"
 dependencies = [
- "alloy-evm",
  "alloy-primitives",
  "alloy-sol-types",
  "base-common-base-tx",
- "base-common-chains",
  "base-common-genesis",
  "base-precompile-abi",
  "base-precompile-macros",
  "base-precompile-storage",
- "revm",
+ "evm2",
 ]
 
 [[package]]
@@ -814,12 +791,11 @@ dependencies = [
 name = "base-precompile-storage"
 version = "0.0.0"
 dependencies = [
- "alloy-evm",
  "alloy-primitives",
  "alloy-sol-types",
  "base-precompile-macros",
  "derive_more",
- "revm",
+ "evm2",
  "thiserror",
  "tracing",
 ]
@@ -830,7 +806,6 @@ version = "0.0.0"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
- "alloy-evm",
  "alloy-genesis",
  "alloy-primitives",
  "alloy-rlp",
@@ -840,7 +815,6 @@ dependencies = [
  "async-trait",
  "base-common-chains",
  "base-common-consensus",
- "base-common-evm",
  "base-common-genesis",
  "base-common-rpc-types-engine",
  "base-consensus-derive",
@@ -881,18 +855,17 @@ version = "0.0.0"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
- "alloy-evm",
  "alloy-primitives",
  "alloy-rlp",
  "alloy-trie",
  "base-common-consensus",
- "base-common-evm",
+ "base-common-evm2",
  "base-common-genesis",
  "base-common-rpc-types-engine",
  "base-proof-mpt",
  "base-protocol",
+ "evm2",
  "getrandom 0.2.17",
- "revm",
  "thiserror",
  "tracing",
 ]
@@ -950,13 +923,12 @@ version = "0.0.0"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
- "alloy-evm",
  "alloy-genesis",
  "alloy-primitives",
  "alloy-sol-types",
  "anyhow",
  "async-trait",
- "base-common-evm",
+ "base-common-evm2",
  "base-common-genesis",
  "base-common-precompiles",
  "base-consensus-derive",
@@ -967,9 +939,8 @@ dependencies = [
  "base-proof-primitives",
  "base-protocol",
  "cfg-if",
+ "evm2",
  "kzg-rs",
- "revm",
- "revm-precompile",
  "rkyv",
  "serde",
  "serde_json",

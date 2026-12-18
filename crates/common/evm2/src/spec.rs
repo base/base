@@ -3,6 +3,8 @@
 use base_common_genesis::{BaseFeature, BaseUpgrade};
 use evm2::SpecId;
 
+use crate::BaseForkActivations;
+
 /// A Base fork identifier for EVM2 execution.
 ///
 /// Wraps a Base network [`BaseUpgrade`] and maps it — via [`From<BaseSpecId>`] for [`SpecId`] —
@@ -27,6 +29,22 @@ impl BaseSpecId {
     /// Whether this spec includes a behavior, using the execution upgrade ordering.
     pub const fn is_feature_enabled(self, feature: BaseFeature) -> bool {
         self.0.is_feature_enabled(feature)
+    }
+
+    /// Resolves the active [`BaseSpecId`] at `timestamp` from a fork schedule.
+    pub fn from_timestamp(activations: &impl BaseForkActivations, timestamp: u64) -> Self {
+        if activations.is_active_at_timestamp(BaseUpgrade::Zenith, timestamp) {
+            return Self(BaseUpgrade::Zenith);
+        }
+        let upgrade = BaseUpgrade::EXECUTION_VARIANTS
+            .into_iter()
+            .rev()
+            .find(|&upgrade| {
+                upgrade == BaseUpgrade::Bedrock
+                    || activations.is_active_at_timestamp(upgrade, timestamp)
+            })
+            .unwrap_or(BaseUpgrade::Bedrock);
+        Self(upgrade)
     }
 }
 

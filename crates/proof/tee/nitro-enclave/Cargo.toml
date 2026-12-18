@@ -12,8 +12,8 @@ workspace = true
 
 [dependencies]
 # base
-base-common-evm.workspace = true
 base-common-chains.workspace = true
+base-proof-executor.workspace = true
 base-proof = { workspace = true, features = ["std"] }
 base-proof-client = { workspace = true, features = ["std"] }
 base-proof-preimage = { workspace = true, features = ["serde"] }

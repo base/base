@@ -1,21 +1,13 @@
-//! [`EvmFactory`] implementation for the EVM in the ZKVM environment.
+//! Guest execution precompile selection.
 
-use alloy_evm::{Database, EvmEnv, EvmFactory};
 use alloy_primitives::Address;
-use base_common_evm::{
-    BaseContext, BaseEvm, BaseHaltReason, BaseSpecId, BaseTransaction, BaseTransactionError,
-    Builder, DefaultBase,
-};
-use revm::{
-    Context, Inspector,
-    context::{BlockEnv, DBErrorMarker, TxEnv},
-    context_interface::result::EVMError,
-    inspector::NoOpInspector,
-};
+use base_common_evm2::{BaseEvmTypes, BaseSpecId};
+use base_proof_executor::EvmFactory;
+use evm2::precompile::PrecompileProvider;
 
 use super::BaseZkvmPrecompiles;
 
-/// Factory producing [`BaseEvm`]s with ZKVM-accelerated precompile overrides enabled.
+/// Factory producing Base EVMs with ZKVM-accelerated precompile overrides enabled.
 #[derive(Debug, Clone, Copy)]
 pub struct ZkvmBaseEvmFactory {
     /// Activation registry admin address.
@@ -43,47 +35,10 @@ impl Default for ZkvmBaseEvmFactory {
 }
 
 impl EvmFactory for ZkvmBaseEvmFactory {
-    type Evm<DB: Database, I: Inspector<BaseContext<DB>>> = BaseEvm<DB, I, BaseZkvmPrecompiles>;
-    type Context<DB: Database> = BaseContext<DB>;
-    type Tx = BaseTransaction<TxEnv>;
-    type Error<DBError: DBErrorMarker> = EVMError<DBError, BaseTransactionError>;
-    type HaltReason = BaseHaltReason;
-    type Spec = BaseSpecId;
-    type BlockEnv = BlockEnv;
-    type Precompiles = BaseZkvmPrecompiles;
-
-    fn create_evm<DB: Database>(
-        &self,
-        db: DB,
-        input: EvmEnv<BaseSpecId>,
-    ) -> Self::Evm<DB, NoOpInspector> {
-        let spec_id = input.cfg_env.spec;
-        let precompiles = BaseZkvmPrecompiles::new_with_spec_and_activation_admin_address(
-            spec_id,
+    fn precompiles(&self, spec: BaseSpecId) -> impl PrecompileProvider<BaseEvmTypes> {
+        BaseZkvmPrecompiles::new_with_spec_and_activation_admin_address(
+            spec,
             self.activation_admin_address,
-        );
-        Context::base()
-            .with_db(db)
-            .with_block(input.block_env)
-            .with_cfg(input.cfg_env)
-            .build_with_inspector_and_precompiles(NoOpInspector {}, precompiles)
-    }
-
-    fn create_evm_with_inspector<DB: Database, I: Inspector<Self::Context<DB>>>(
-        &self,
-        db: DB,
-        input: EvmEnv<BaseSpecId>,
-        inspector: I,
-    ) -> Self::Evm<DB, I> {
-        let spec_id = input.cfg_env.spec;
-        let precompiles = BaseZkvmPrecompiles::new_with_spec_and_activation_admin_address(
-            spec_id,
-            self.activation_admin_address,
-        );
-        Context::base()
-            .with_db(db)
-            .with_block(input.block_env)
-            .with_cfg(input.cfg_env)
-            .build_with_inspector_and_precompiles(inspector, precompiles)
+        )
     }
 }
