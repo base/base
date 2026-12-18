@@ -21,8 +21,7 @@ RC and final releases apply the same version tag to every image. Published image
 
 `Dockerfile.devnet` builds a utility image containing genesis generation tools (`eth-genesis-state-generator`, `eth2-val-tools`, `op-deployer`) and setup scripts. This image bootstraps L1 and L2 chain configurations for local development.
 
-The devnet uses the `base batcher` subcommand of `base:local`. The standalone
-`op-batcher` image target is not part of the devnet build.
+The devnet uses the `base batcher` subcommand of `base:local`.
 
 The setup image uses the interface-versioned tag `devnet-setup:local-v2`. System
 tests automatically build it when absent, so a cached legacy `devnet-setup:local`

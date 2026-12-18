@@ -166,12 +166,6 @@ target "audit-archiver" {
   tags = ["audit-archiver:local"]
 }
 
-target "op-batcher" {
-  context = "."
-  dockerfile = "etc/docker/Dockerfile.op-batcher"
-  tags = ["op-batcher:local"]
-}
-
 target "sidecrush" {
   inherits = ["_rust-service-common"]
   target = "sidecrush"

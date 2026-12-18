@@ -2566,7 +2566,7 @@
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
-      "description": "Blocks waiting in either batcher implementation, op-batcher channels held in memory, and base-batcher frames ready for submission. Channels and frames are implementation-specific and are shown separately. A sawtooth is normal as channels close and submit; sustained growth without submissions indicates backpressure.",
+      "description": "Pending L2 blocks and frames ready for L1 submission. Sustained growth without submissions indicates backpressure.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -2621,7 +2621,7 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "op-batcher channels"
+              "options": "Pending frames"
             },
             "properties": [
               {
@@ -2665,7 +2665,7 @@
             "uid": "PBFA97CFB590B2093"
           },
           "editorMode": "code",
-          "expr": "max(op_batcher_default_pending_blocks_count{job=\"batcher\",stage=\"added\"}) or max(batcher_pending_blocks{job=\"batcher\"})",
+          "expr": "max(batcher_pending_blocks{job=\"batcher\"})",
           "legendFormat": "Pending blocks",
           "range": true,
           "refId": "A"
@@ -2676,21 +2676,10 @@
             "uid": "PBFA97CFB590B2093"
           },
           "editorMode": "code",
-          "expr": "max(op_batcher_default_channel_queue_length{job=\"batcher\"})",
-          "legendFormat": "op-batcher channels",
+          "expr": "max(batcher_pending_frames{job=\"batcher\"})",
+          "legendFormat": "Pending frames",
           "range": true,
           "refId": "B"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "PBFA97CFB590B2093"
-          },
-          "editorMode": "code",
-          "expr": "max(batcher_pending_frames{job=\"batcher\"})",
-          "legendFormat": "base-batcher pending frames",
-          "range": true,
-          "refId": "C"
         }
       ],
       "title": "Batcher Backlog",
@@ -2701,7 +2690,7 @@
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
-      "description": "L1 submission outcomes per second, shown separately for op-batcher stages and base-batcher outcomes. Submitted and successful or confirmed transactions should track; failed outcomes identify publication instability.",
+      "description": "L1 submissions per second by outcome. Compare submitted and confirmed rates and watch for failed submissions.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -2785,21 +2774,10 @@
             "uid": "PBFA97CFB590B2093"
           },
           "editorMode": "code",
-          "expr": "sum by(stage) (rate(op_batcher_default_batcher_tx_total{job=\"batcher\"}[$__rate_interval]))",
-          "legendFormat": "op-batcher {{stage}}",
+          "expr": "sum by(outcome) (rate(batcher_submission_total{job=\"batcher\"}[$__rate_interval]))",
+          "legendFormat": "{{outcome}}",
           "range": true,
           "refId": "A"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "PBFA97CFB590B2093"
-          },
-          "editorMode": "code",
-          "expr": "sum by(outcome) (rate(batcher_submission_total{job=\"batcher\"}[$__rate_interval]))",
-          "legendFormat": "base-batcher {{outcome}}",
-          "range": true,
-          "refId": "B"
         }
       ],
       "title": "L1 Submission Outcomes",
@@ -2810,7 +2788,7 @@
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
-      "description": "Raw channel input and compressed output bytes per second from either batcher implementation, plus base-batcher L1 DA bytes submitted. The relative lines make compression and publication flow visible.",
+      "description": "Raw channel input, compressed output and data submitted to L1 in bytes per second.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -2878,7 +2856,7 @@
             "uid": "PBFA97CFB590B2093"
           },
           "editorMode": "code",
-          "expr": "sum(rate(op_batcher_default_input_bytes_total{job=\"batcher\"}[$__rate_interval])) or sum(rate(batcher_input_bytes_total{job=\"batcher\"}[$__rate_interval]))",
+          "expr": "sum(rate(batcher_input_bytes_total{job=\"batcher\"}[$__rate_interval]))",
           "legendFormat": "Raw input",
           "range": true,
           "refId": "A"
@@ -2889,7 +2867,7 @@
             "uid": "PBFA97CFB590B2093"
           },
           "editorMode": "code",
-          "expr": "sum(rate(op_batcher_default_output_bytes_total{job=\"batcher\"}[$__rate_interval])) or sum(rate(batcher_output_bytes_total{job=\"batcher\"}[$__rate_interval]))",
+          "expr": "sum(rate(batcher_output_bytes_total{job=\"batcher\"}[$__rate_interval]))",
           "legendFormat": "Compressed output",
           "range": true,
           "refId": "B"
@@ -2901,7 +2879,7 @@
           },
           "editorMode": "code",
           "expr": "sum(rate(batcher_da_bytes_submitted_total{job=\"batcher\"}[$__rate_interval]))",
-          "legendFormat": "base-batcher submitted to L1",
+          "legendFormat": "Submitted to L1",
           "range": true,
           "refId": "C"
         }
@@ -2997,7 +2975,7 @@
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
-      "description": "Channel compression ratio from op-batcher histograms or base-batcher summary quantiles. Lower output/input ratios mean stronger compression; the fallback keeps the incompatible metric representations separate.",
+      "description": "Median and 99th percentile of compressed channel bytes divided by input bytes. Lower ratios mean stronger compression.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -3067,7 +3045,7 @@
             "uid": "PBFA97CFB590B2093"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.5, sum by(le) (rate(op_batcher_default_channel_compr_ratio_bucket{job=\"batcher\"}[$__rate_interval]))) or max(batcher_channel_compression_ratio{job=\"batcher\",quantile=\"0.5\"})",
+          "expr": "histogram_quantile(0.5, sum by (le) (rate(batcher_channel_compression_ratio_bucket{job=\"batcher\"}[$__rate_interval])))",
           "legendFormat": "p50",
           "range": true,
           "refId": "A"
@@ -3078,7 +3056,7 @@
             "uid": "PBFA97CFB590B2093"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.99, sum by(le) (rate(op_batcher_default_channel_compr_ratio_bucket{job=\"batcher\"}[$__rate_interval]))) or max(batcher_channel_compression_ratio{job=\"batcher\",quantile=\"0.99\"})",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(batcher_channel_compression_ratio_bucket{job=\"batcher\"}[$__rate_interval])))",
           "legendFormat": "p99",
           "range": true,
           "refId": "B"
@@ -3145,7 +3123,7 @@
             "uid": "PBFA97CFB590B2093"
           },
           "editorMode": "code",
-          "expr": "min(op_batcher_default_balance{job=\"batcher\"}) or min(batcher_balance{job=\"batcher\"})",
+          "expr": "min(batcher_balance{job=\"batcher\"})",
           "legendFormat": "Batcher",
           "range": true,
           "refId": "A"
