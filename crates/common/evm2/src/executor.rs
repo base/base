@@ -245,7 +245,9 @@ impl<'a> BaseBlockExecutor<'a> {
     /// a database, fatal, pre-execution, transition-hook, or internal executor error.
     pub fn is_tx_validation_error(error: &HandlerError) -> bool {
         match error {
-            HandlerError::Database(_) | HandlerError::Fatal(_) => false,
+            HandlerError::Database(_)
+            | HandlerError::Fatal(_)
+            | HandlerError::WrongTransactionType { .. } => false,
             HandlerError::External(_) => {
                 if error.external_ref::<BlockGasLimitExceeded>().is_some()
                     || error.external_ref::<DaFootprintAboveGasLimit>().is_some()
@@ -558,6 +560,9 @@ mod tests {
             base_execution_base_tx::TxBaseError::invalid("bad payer signature"),
         )));
 
+        assert!(!BaseBlockExecutor::is_tx_validation_error(&HandlerError::WrongTransactionType {
+            expected: 2,
+        }));
         assert!(!BaseBlockExecutor::is_tx_validation_error(&HandlerError::external(
             PreExecutionError::MissingParentBeaconBlockRoot
         )));
