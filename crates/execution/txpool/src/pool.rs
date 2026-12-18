@@ -47,12 +47,11 @@ use tokio::{
 use tracing::{debug, warn};
 
 use crate::{
-    Admission, BasePooledTx, BaseTransactionValidator, BuildParks, DEFAULT_VALIDITY_BUDGET_CUTOFF,
-    DormancyBuild, DormancyWake, FeeCaps, GuardLimits, GuardMetrics, InvalidationCause,
-    InvalidationKey, LimitRejection, MempoolGuard, ParkableBestTransactions,
-    ParkableTransactionPool, ParkedBestTransactions, PoolStore, StateDiffInvalidation, UnixMillis,
-    ValidityBudget, ValidityBudgetHandle, ValidityPoolFullReason, ValidityPoolLimits,
-    ValidityPoolMetrics, WokenLane,
+    Admission, BasePooledTx, BaseTransactionValidator, BuildParks, DormancyBuild, DormancyWake,
+    FeeCaps, GuardLimits, GuardMetrics, InvalidationCause, InvalidationKey, LimitRejection,
+    MempoolGuard, ParkableBestTransactions, ParkableTransactionPool, ParkedBestTransactions,
+    PoolStore, StateDiffInvalidation, UnixMillis, ValidityBudget, ValidityBudgetHandle,
+    ValidityPoolFullReason, ValidityPoolLimits, ValidityPoolMetrics, WokenLane,
     best::{BridgedDescendants, MergeBestTransactions, MergeSource},
     two_d_nonce_pool::{
         Bid, InsertOutcome, LaneCursor, LaneId, LaneUpdate, SidecarLimits, TwoDNoncePool,
@@ -2894,16 +2893,16 @@ where
         // The lock wait, deferred finishes and wakes count against the build's budget, as commit
         // wakes do.
         let start = Instant::now();
-        let started = match self.validity.pool.try_write_for(budget.lock_acquire_cap()) {
-            Some(mut validity) => {
-                drain_pending_dormancy_finishes(&mut validity, &self.dormancy_finishes, budget);
-                validity.begin_build(parent, block_number, pre_selection, budget)
-            }
-            None => {
+        let started = self.validity.pool.try_write_for(budget.lock_acquire_cap()).map_or_else(
+            || {
                 ValidityPoolMetrics::lock_timeouts("build_start").increment(1);
                 None
-            }
-        };
+            },
+            |mut validity| {
+                drain_pending_dormancy_finishes(&mut validity, &self.dormancy_finishes, budget);
+                validity.begin_build(parent, block_number, pre_selection, budget)
+            },
+        );
         budget.charge_work(start.elapsed());
         let (build, missed) = started?;
         let pool = Arc::clone(&self.validity.pool);
@@ -3476,8 +3475,8 @@ mod tests {
     use super::*;
     use crate::{
         BaseL1BlockInfo, BaseOrdering, BasePooledTransaction, BuilderApiImpl, BuilderApiServer,
-        DEFAULT_MAX_VALIDITY_PREDICATES, LimitClass, NoExtensions, TransactionValidity,
-        ValidatedTransaction, ValidityOperator, ValidityPredicate, WatchSet,
+        DEFAULT_MAX_VALIDITY_PREDICATES, DEFAULT_VALIDITY_BUDGET_CUTOFF, LimitClass, NoExtensions,
+        TransactionValidity, ValidatedTransaction, ValidityOperator, ValidityPredicate, WatchSet,
         is_already_imported_rejection, two_d_nonce_pool::RECENT_BALANCE_BATCHES,
     };
 
