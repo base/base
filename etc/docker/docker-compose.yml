@@ -62,7 +62,15 @@ services:
       - OUTPUT_DIR=/output
       - SHARED_DIR=/output
       - L1_DATA_DIR=/data
-    entrypoint: ["/usr/local/bin/op-deployer"]
+    entrypoint:
+      - /bin/sh
+      - -eu
+      - -c
+      - |
+        /usr/local/bin/op-deployer
+        if [ -f /output/cl/config.yaml ] && ! grep -q '^BLOB_SCHEDULE:' /output/cl/config.yaml; then
+          printf '\nBLOB_SCHEDULE:\n  - EPOCH: 0\n    MAX_BLOBS_PER_BLOCK: 21\n' >> /output/cl/config.yaml
+        fi
 
   l1-el:
     image: ghcr.io/paradigmxyz/reth:v2.5.2
@@ -82,6 +90,8 @@ services:
     command:
       - node
       - --chain=/genesis/el/genesis.json
+      # Match BPO2 protocol max (target 14, max 21); setup-devnet sets Lighthouse Fulu BLOB_SCHEDULE to 21.
+      - --builder.max-blobs=21
       - --datadir=/data
       - --color=never
       - --http
@@ -299,6 +309,7 @@ services:
       - --rollup.discovery.v4
       - --metrics=0.0.0.0:${L2_BUILDER_METRICS_PORT}
       - --builder.predicate-eval-hard-cutoff-ms=${L2_BUILDER_PREDICATE_EVAL_HARD_CUTOFF_MS:-10}
+      - --txpool.additional-validation-tasks=7
       - --txpool.nolocals
       - --rollup.txpool-max-inflight-delegated-slots=32768
       - --txpool.pending-max-count=200000
@@ -365,6 +376,7 @@ services:
         condition: service_healthy
     environment:
       - BASE_BATCHER_SEQUENCER_URLS=http://base-builder:${L2_BUILDER_CL_RPC_PORT}
+      - BASE_BATCHER_MAX_PENDING_TRANSACTIONS=${BASE_BATCHER_MAX_PENDING_TRANSACTIONS:-8}
     command:
       - batcher
       - --l1-rpc-url=http://l1-el:${L1_HTTP_PORT}

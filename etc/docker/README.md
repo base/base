@@ -194,10 +194,13 @@ Everest leaves builder resource metering off by default. To opt in, run
 `L2_BUILDER_ENABLE_RESOURCE_METERING=true just devnet up everest`.
 
 Zenith is the genesis-only gate for experimental [EIP-8141 frame transactions](../scripts/devnet/frames/README.md). It is unscheduled on mainnet and Sepolia.
-Zenith mode additionally activates Everest and Zenith at block 100:
+`just devnet up` and `just devnet up-single` use Zenith mode by default, activating
+Everest and Zenith at block 100. The local batcher automatically aggregates eligible
+[leanSPHINCS frame signatures](../../FRAMES_DESIGN.md). To use the previous schedule
+without Everest or Zenith, pass `default` explicitly:
 
 ```bash
-just devnet up zenith
+just devnet up default
 ```
 
 `just devnet up` preinstalls a local L1 `MockProtocolVersions` contract in genesis, writes

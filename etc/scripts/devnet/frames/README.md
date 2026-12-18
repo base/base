@@ -62,14 +62,63 @@ The public Anvil account 5 deploys the test account with 1 test ETH. All keys
 are public fixtures; never fund them on a public network. Pass `--account 0x...`
 to reuse a deployment on the same chain. The script checks its runtime bytecode.
 
-The type `0x06` transaction uses a PROOF frame targeting `0x81a3`, with a
-36-byte public key and a 5,646-byte leanSPHINCS signature over the signing hash
-padded with four zero bytes. The account's VERIFY frame requires `HASCLAIM`
-for this verifier, the pinned public key hash and `TXPARAM(8)` before approving
-execution and payment. The SEND frame makes a zero-value call to account 6.
-The script checks rejection of a corrupted signature and a different signing
-key, then checks the valid receipt, sender, payer and block inclusion. This
-uses the native signature verifier, not an aggregate proof or DA compression.
+The canonical type `0x06` PROOF frame targets `0x81a3` and contains only
+`keccak256(pk) || zero[32]`. The script sends the 36-byte key and 5,646-byte
+signature separately in the `PQS1` RPC envelope. The account requires
+`HASCLAIM` for its pinned key and `TXPARAM(8)` before approving payment and
+execution. Run `python3 -B etc/scripts/devnet/frames/aggregate.py` to test two
+accounts and check [aggregate publication and safe derivation](../../../../FRAMES_DESIGN.md).
+
+On the [peerless devnet](../../../tools/frame-aggregation/README.md#l1-only-devnet), test both wallet formats together:
+
+```sh
+python3 -Bu etc/scripts/devnet/frames/aggregate.py --mixed --backfill --save .devnet/pq.json
+```
+
+The second account requires `[PQ(A), ECDSA, PQ(B)]`. Its `PQS2` envelope
+carries two records in frame order. The batcher proves three PQ claims across
+the two accounts. The isolated validator checks the aggregate before optional
+sidecar import. ECDSA stays inline.
+
+## Compact PQ load sweep
+
+On a fresh [peerless devnet](../../../tools/frame-aggregation/README.md#l1-only-devnet)
+with Zenith active, use an optimized batcher and run:
+
+```sh
+cargo build --release --locked -p base-common-evm2 --example lean_sphincs_frame
+python3 -Bu etc/scripts/devnet/frames/pq_load.py 10 20 40
+```
+
+Each rate uses 12 public fixture accounts, pre-signs outside the measurement
+window, paces submissions for 60 seconds, and allows up to 120 seconds for
+safe derivation. It compares all successful receipts against the isolated
+validator before moving on. Check safe lag during the window too: eventually
+draining a burst does not prove sustainable throughput. The batcher logs
+`encoded leanVM aggregate` with `count`, `blocks` and `proof_bytes` per channel.
+
+Use a release batcher for timing, not the default debug build. For a standalone
+batcher, build with `cargo build --locked --release -p base-batcher-bin`
+and match the devnet's `--max-pending-transactions=8`. Set
+`BASE_BATCHER_MAX_PENDING_TRANSACTIONS=1` in Compose for a serial control.
+The local L1 builder is capped at 21 blobs (matching the BPO2 protocol max, target 14, with Lighthouse's Fulu `BLOB_SCHEDULE` set to 21). Compare
+`submission confirmed on L1` with `verified leanVM aggregate` on the validator:
+proof generation alone does not establish publication or safe replay.
+
+For the [zero-retry admission benchmark](../../../../FRAMES_PERFORMANCE.md), run
+from the repository root on the same isolated devnet with the release signer.
+Capture the batcher log with `base_batcher_encoder=debug` for channel sizes:
+
+```sh
+python3 -Bu etc/scripts/devnet/frames/pq_benchmark.py --deploy 160 \
+  --rates 40 80 100 200 --duration 30 --workers 64 --log .devnet/batcher.log
+```
+
+Omit `--deploy` to reuse `.devnet/pq-accounts.json` on the same chain.
+The script appends results to `.devnet/pq-results.json`. Inspect rejections,
+timeouts and receipt mismatches separately. The wall-clock rate includes drain;
+it is not a measurement of sustained safe throughput. Blob counts cover all
+batcher submissions in the measurement window. Omit `--log` if unavailable.
 
 ## Ethereum acceptance fixtures
 

@@ -13,11 +13,11 @@ default:
     @just --justfile {{source_file()}} --list
 
 # Stops devnet, deletes data, and starts fresh (3-node HA conductor cluster)
-up mode='default':
+up mode='zenith':
     just --justfile {{ source_file() }} _up-devnet "ha" {{ quote(mode) }}
 
 # Stops devnet, deletes data, and starts fresh with a single sequencer (no conductor)
-up-single mode='default':
+up-single mode='zenith':
     just --justfile {{ source_file() }} _up-devnet "base" {{ quote(mode) }}
 
 # Starts the single-Anvil L1 devnet and its two-worker local Nitro proof stack

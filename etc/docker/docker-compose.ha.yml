@@ -112,6 +112,7 @@ services:
       - --bootnodes=${L2_EL_BOOTNODE_ENODE}
       - --rollup.discovery.v4
       - --metrics=0.0.0.0:${L2_SEQ1_METRICS_PORT}
+      - --txpool.additional-validation-tasks=7
       - --txpool.nolocals
       - --rollup.txpool-max-inflight-delegated-slots=32768
       - --txpool.pending-max-count=200000
@@ -214,6 +215,7 @@ services:
       - --bootnodes=${L2_EL_BOOTNODE_ENODE}
       - --rollup.discovery.v4
       - --metrics=0.0.0.0:${L2_SEQ2_METRICS_PORT}
+      - --txpool.additional-validation-tasks=7
       - --txpool.nolocals
       - --rollup.txpool-max-inflight-delegated-slots=32768
       - --txpool.pending-max-count=200000

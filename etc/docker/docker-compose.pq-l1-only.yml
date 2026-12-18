@@ -1,0 +1,19 @@
+# The validator shares a network only with L1. In particular it cannot dial
+# either L2 bootnode, the sequencer, or a separate RPC replica for block bodies.
+services:
+  l1-el:
+    networks: [default, pq-replay]
+  l1-cl:
+    networks: [default, pq-replay]
+  base-client:
+    environment:
+      BASE_DEVNET_L1_ONLY: "1"
+    networks: !override
+      pq-replay:
+        ipv4_address: 172.31.0.21
+
+networks:
+  pq-replay:
+    ipam:
+      config:
+        - subnet: 172.31.0.0/24
