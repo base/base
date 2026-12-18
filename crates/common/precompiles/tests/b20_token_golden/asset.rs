@@ -14,7 +14,8 @@ use base_precompile_storage::{
 use super::token::{Suite, TokenVariant, make_seizable};
 use crate::common::{
     ADMIN, ALICE, BOB, CAROL, CHAIN_ID, MEMO, TOKEN, allow0, anvil_owner,
-    assert_token_root as assert_root, fund, give_role, signed_permit, storage_at, u,
+    assert_token_root as assert_root, bless_or_assert_gas, fund, give_role, seize_receiver_policy,
+    signed_permit, storage_at, u,
 };
 
 const DECIMALS: u8 = 6;
@@ -253,6 +254,8 @@ impl Suite<AssetVariant> {
         assert_root("read_extra_metadata", s, expected_root);
     }
 
+    // updateMultiplier
+
     // Guards `self.fresh()` against drifting back to a physical-WAD prestate: a factory-bootstrapped
     // token leaves the multiplier slot physically zero, and the getter normalizes it to WAD.
     pub(crate) fn golden_fresh_multiplier_slot_is_physical_zero(&self) {
@@ -423,6 +426,108 @@ impl Suite<AssetVariant> {
                 .abi_encode(),
             B20TokenRole::Metadata.id(),
         );
+    }
+
+    pub(crate) fn golden_announce_reverts_id_already_used(&self) {
+        let mut s = self.fresh();
+        self.seed(&mut s, |t| {
+            give_role(t, operator_role(), ALICE);
+            t.mark_announcement_id_used("dup").unwrap();
+        });
+        let err = self
+            .op(
+                &mut s,
+                ALICE,
+                FakePolicyAccounting::new(),
+                IB20Asset::announceCall {
+                    internalCalls: vec![],
+                    id: "dup".into(),
+                    description: String::new(),
+                    uri: String::new(),
+                }
+                .abi_encode(),
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            BasePrecompileError::revert(IB20Asset::AnnouncementIdAlreadyUsed { id: "dup".into() })
+        );
+    }
+
+    pub(crate) fn golden_announce_reverts_internal_call_malformed(&self) {
+        let mut s = self.fresh();
+        self.seed(&mut s, |t| give_role(t, operator_role(), ALICE));
+        let malformed = Bytes::from(vec![0x01u8, 0x02]);
+        let err = self
+            .op(
+                &mut s,
+                ALICE,
+                FakePolicyAccounting::new(),
+                IB20Asset::announceCall {
+                    internalCalls: vec![malformed.clone()],
+                    id: "x".into(),
+                    description: String::new(),
+                    uri: String::new(),
+                }
+                .abi_encode(),
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            BasePrecompileError::revert(IB20Asset::InternalCallMalformed { call: malformed })
+        );
+    }
+
+    pub(crate) fn golden_announce_reverts_nested_announce(&self) {
+        let mut s = self.fresh();
+        self.seed(&mut s, |t| give_role(t, operator_role(), ALICE));
+        let nested = Bytes::from(
+            IB20Asset::announceCall {
+                internalCalls: vec![],
+                id: "inner".into(),
+                description: String::new(),
+                uri: String::new(),
+            }
+            .abi_encode(),
+        );
+        let err = self
+            .op(
+                &mut s,
+                ALICE,
+                FakePolicyAccounting::new(),
+                IB20Asset::announceCall {
+                    internalCalls: vec![nested],
+                    id: "outer".into(),
+                    description: String::new(),
+                    uri: String::new(),
+                }
+                .abi_encode(),
+            )
+            .unwrap_err();
+        assert_eq!(err, BasePrecompileError::revert(IB20Asset::AnnouncementInProgress {}));
+    }
+
+    pub(crate) fn golden_announce_reverts_internal_call_failed(&self) {
+        let mut s = self.fresh();
+        self.seed(&mut s, |t| give_role(t, operator_role(), ALICE));
+        // A valid selector whose business logic reverts (zero multiplier) => wrapped.
+        let inner =
+            Bytes::from(IB20Asset::updateMultiplierCall { newMultiplier: U256::ZERO }.abi_encode());
+        let err = self
+            .op(
+                &mut s,
+                ALICE,
+                FakePolicyAccounting::new(),
+                IB20Asset::announceCall {
+                    internalCalls: vec![inner.clone()],
+                    id: "x".into(),
+                    description: String::new(),
+                    uri: String::new(),
+                }
+                .abi_encode(),
+            )
+            .unwrap_err();
+        assert_eq!(err, BasePrecompileError::revert(IB20Asset::InternalCallFailed { call: inner }));
     }
 
     // seizeWithMemo (new at V2)
@@ -1189,5 +1294,238 @@ impl Suite<AssetVariant> {
             )
             .unwrap();
         assert_eq!(out, Bytes::from(U256::from(u128::MAX).abi_encode()));
+    }
+
+    // announce (V2 semantics: inner updateMultiplier now emits UIMultiplierUpdated)
+
+    pub(crate) fn golden_announce_emits_and_runs_internal_calls(&self, expected_root: B256) {
+        let mut s = self.fresh();
+        self.seed(&mut s, |t| give_role(t, operator_role(), ALICE));
+        // The inner `updateMultiplier` call's `UIMultiplierUpdated` event carries `now`, so the
+        // timestamp must be pinned for the root hash below to be deterministic.
+        warp(&mut s, U256::ZERO);
+        let inner = IB20Asset::updateMultiplierCall { newMultiplier: B20AssetStorage::WAD * u(2) }
+            .abi_encode();
+        let out = self
+            .op(
+                &mut s,
+                ALICE,
+                FakePolicyAccounting::new(),
+                IB20Asset::announceCall {
+                    internalCalls: vec![Bytes::from(inner)],
+                    id: "2026-split".into(),
+                    description: "2:1 split".into(),
+                    uri: "ipfs://split".into(),
+                }
+                .abi_encode(),
+            )
+            .unwrap();
+        assert!(out.is_empty());
+        self.read(&mut s, |t| {
+            assert!(t.is_announcement_id_used("2026-split").unwrap());
+            assert_eq!(t.multiplier().unwrap(), B20AssetStorage::WAD * u(2));
+        });
+        let events = s.get_events(TOKEN);
+        // Announcement, then the inner updateMultiplier's MultiplierUpdated + UIMultiplierUpdated,
+        // then EndAnnouncement.
+        assert_eq!(
+            events[events.len() - 4],
+            IB20Asset::Announcement {
+                caller: ALICE,
+                id: "2026-split".into(),
+                description: "2:1 split".into(),
+                uri: "ipfs://split".into(),
+            }
+            .encode_log_data()
+        );
+        assert_eq!(
+            events[events.len() - 3].topics()[0],
+            IB20Asset::MultiplierUpdated::SIGNATURE_HASH
+        );
+        assert_eq!(
+            events[events.len() - 2].topics()[0],
+            IB20Asset::UIMultiplierUpdated::SIGNATURE_HASH
+        );
+        assert_eq!(
+            *events.last().unwrap(),
+            IB20Asset::EndAnnouncement { id: "2026-split".into() }.encode_log_data()
+        );
+        assert_root("announce_v2", s, expected_root);
+    }
+
+    pub(crate) fn golden_announce_unprivileged_requires_role(&self) {
+        let mut s = self.fresh();
+        let err = self
+            .op(
+                &mut s,
+                ALICE,
+                FakePolicyAccounting::new(),
+                IB20Asset::announceCall {
+                    internalCalls: vec![],
+                    id: "x".into(),
+                    description: String::new(),
+                    uri: String::new(),
+                }
+                .abi_encode(),
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            BasePrecompileError::revert(IB20::AccessControlUnauthorizedAccount {
+                account: ALICE,
+                neededRole: operator_role(),
+            })
+        );
+    }
+
+    pub(crate) fn golden_gas_footprints(&self) {
+        let mut actual = self.balance_gas();
+        actual.push((
+            "seize",
+            self.gas(
+                |t| {
+                    fund(t, ALICE, u(100));
+                    give_role(t, B20TokenRole::Seize.id(), ADMIN);
+                    make_seizable(t);
+                },
+                ADMIN,
+                seize_receiver_policy(BOB),
+                IB20::seizeWithMemoCall { from: ALICE, to: BOB, amount: u(40), memo: MEMO }
+                    .abi_encode(),
+            ),
+        ));
+        actual.extend(self.config_gas());
+        actual.extend([
+            (
+                "update_multiplier",
+                self.gas(
+                    |_t| {},
+                    ADMIN,
+                    FakePolicyAccounting::new(),
+                    IB20Asset::updateMultiplierCall { newMultiplier: B20AssetStorage::WAD * u(2) }
+                        .abi_encode(),
+                ),
+            ),
+            (
+                "update_ui_multiplier",
+                self.gas(
+                    |_t| {},
+                    ADMIN,
+                    FakePolicyAccounting::new(),
+                    IB20Asset::updateUIMultiplierCall {
+                        newMultiplier: B20AssetStorage::WAD * u(2),
+                        effectiveAt: u(1_000),
+                    }
+                    .abi_encode(),
+                ),
+            ),
+            (
+                "cancel_ui_multiplier_update",
+                self.gas(
+                    |t| {
+                        t.set_pending_and_effective_at(
+                            (B20AssetStorage::WAD * u(2)).to::<u128>(),
+                            1_000,
+                        )
+                        .unwrap();
+                    },
+                    ADMIN,
+                    FakePolicyAccounting::new(),
+                    IB20Asset::cancelUIMultiplierUpdateCall {}.abi_encode(),
+                ),
+            ),
+            (
+                "batch_mint",
+                self.gas(
+                    |_t| {},
+                    ADMIN,
+                    {
+                        let mut p = FakePolicyAccounting::new();
+                        p.allow(0, BOB);
+                        p.allow(0, CAROL);
+                        p
+                    },
+                    IB20Asset::batchMintCall {
+                        recipients: vec![BOB, CAROL],
+                        amounts: vec![u(30), u(70)],
+                    }
+                    .abi_encode(),
+                ),
+            ),
+            (
+                "announce",
+                self.gas(
+                    |_t| {},
+                    ADMIN,
+                    FakePolicyAccounting::new(),
+                    IB20Asset::announceCall {
+                        internalCalls: vec![],
+                        id: "gas".into(),
+                        description: String::new(),
+                        uri: String::new(),
+                    }
+                    .abi_encode(),
+                ),
+            ),
+            (
+                "update_extra_metadata",
+                self.gas(
+                    |_t| {},
+                    ADMIN,
+                    FakePolicyAccounting::new(),
+                    IB20Asset::updateExtraMetadataCall {
+                        key: "category".into(),
+                        value: "commodity".into(),
+                    }
+                    .abi_encode(),
+                ),
+            ),
+            (
+                "permit",
+                self.gas(
+                    |_t| {},
+                    anvil_owner(),
+                    FakePolicyAccounting::new(),
+                    signed_permit(
+                        self.domain_separator(&mut self.fresh()),
+                        U256::ZERO,
+                        anvil_owner(),
+                        BOB,
+                        u(500),
+                        U256::MAX,
+                    )
+                    .abi_encode(),
+                ),
+            ),
+        ]);
+
+        let expected: &[(&str, (u64, u64, u64))] = &[
+            ("transfer", (3, 2, 0)),
+            ("transfer_from", (4, 3, 0)),
+            ("approve", (0, 1, 0)),
+            ("mint", (5, 2, 0)),
+            ("burn", (4, 2, 0)),
+            ("burn_blocked", (4, 2, 0)),
+            ("seize", (6, 2, 0)),
+            ("pause", (1, 1, 0)),
+            ("unpause", (1, 1, 0)),
+            ("update_supply_cap", (2, 1, 0)),
+            ("update_name", (1, 1, 0)),
+            ("update_symbol", (1, 1, 0)),
+            ("update_contract_uri", (1, 1, 0)),
+            ("grant_role", (1, 1, 0)),
+            ("revoke_role", (1, 1, 0)),
+            ("set_role_admin", (1, 1, 0)),
+            ("update_policy", (2, 1, 0)),
+            ("update_multiplier", (4, 1, 0)),
+            ("update_ui_multiplier", (3, 1, 0)),
+            ("cancel_ui_multiplier_update", (3, 1, 0)),
+            ("batch_mint", (11, 4, 0)),
+            ("announce", (1, 1, 0)),
+            ("update_extra_metadata", (1, 1, 0)),
+            ("permit", (3, 2, 5)),
+        ];
+
+        bless_or_assert_gas(&actual, expected);
     }
 }
