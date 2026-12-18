@@ -12,14 +12,14 @@ use base_common_genesis::{BaseFeature, BaseUpgrade, RollupConfig, SystemConfig};
 use base_common_network::Base;
 use base_consensus_node::StandalonePrefund;
 use base_execution_chainspec::BaseChainSpec;
-use base_execution_txpool::ValiditySignatureMode;
+use base_mempool_check::ValiditySignatureMode;
 use eyre::{Result, WrapErr, ensure};
 use reth_ethereum_forks::ForkCondition;
 use reth_primitives_traits::SealedHeader;
 use url::Url;
 
 use super::{
-    ChainSpecSource, InProcessBuilder, InProcessBuilderConfig, InProcessClient,
+    ChainSpecSource, ClientSubmission, InProcessBuilder, InProcessBuilderConfig, InProcessClient,
     InProcessClientConfig, InProcessFollowConsensus, InProcessFollowConsensusConfig,
     InProcessNodeRuntime, InProcessStandaloneSequencer, InProcessStandaloneSequencerConfig,
     L2ContainerConfig, SnapshotBoundary,
@@ -94,6 +94,7 @@ impl SnapshotL2Stack {
             metrics_port: None,
             extra_extensions: Vec::new(),
             validity_signature_mode: ValiditySignatureMode::Off,
+            mempool: false,
             persistence_threshold: Some(0),
             persistence_backpressure_threshold: Some(
                 block_interval.snapshot_persistence_backpressure_threshold(),
@@ -145,6 +146,7 @@ impl SnapshotL2Stack {
             datadir: Some(datadir),
             jwt_secret,
             builder_rpc_url,
+            submission: ClientSubmission::Proxy,
             builder_p2p_enode: builder.p2p_enode(),
             http_port: container.and_then(|value| value.client_http_port),
             ws_port: container.and_then(|value| value.client_ws_port),
@@ -156,10 +158,8 @@ impl SnapshotL2Stack {
                 block_interval.snapshot_persistence_backpressure_threshold(),
             ),
             state_root_task_compare_updates: false,
-            tx_forwarding_config: None,
             upgrade_signal: None,
             extra_extensions: Vec::new(),
-            validity_signature_mode: ValiditySignatureMode::Off,
         });
         let client = match client_config {
             Some(client_config) => Some(

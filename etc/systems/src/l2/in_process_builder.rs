@@ -6,19 +6,25 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, atomic::AtomicBool},
 };
 
 use alloy_rpc_types_engine::JwtSecret;
-use base_builder_core::{BuilderConfig, NativePayloadServiceBuilder};
-use base_execution_chainspec::BaseChainSpec;
-use base_execution_txpool::{
-    BasePooledTransaction, BuilderApiImpl, BuilderApiServer, DEFAULT_MAX_VALIDITY_PREDICATES,
-    ValiditySignatureMode,
+use base_builder_core::{
+    BuilderConfig, MempoolFlag, NativePayloadServiceBuilder, ReplicaApiExtension,
+    ReplicaApiExtensionArgs, ReplicaApiExtensionConfig,
 };
-use base_node_core::{args::RollupArgs, node::BasePoolBuilder};
-use base_node_runner::{BaseNode, BaseNodeExtension, BaseProvider, FromExtensionConfig, NodeHooks};
-use base_txpool_rpc::{SendRawTransactionValidityConfig, SendRawTransactionValidityExtension};
+use base_execution_chainspec::BaseChainSpec;
+use base_mempool_check::ValiditySignatureMode;
+use base_node_core::args::RollupArgs;
+use base_node_runner::{
+    BaseNode, BaseNodeExtension, BaseProvider, FromExtensionConfig, NodeHooks,
+    PayloadServiceBuilder,
+};
+use base_txpool_rpc::{
+    SendRawTransactionValidityConfig, SendRawTransactionValidityExtension, TxPoolRpcConfig,
+    TxPoolRpcExtension,
+};
 use eyre::{Result, WrapErr};
 use reth_db::{
     ClientVersion,
@@ -58,6 +64,9 @@ pub struct InProcessBuilderConfig {
     pub metrics_port: Option<u16>,
     /// Staged signature policy used by both validity-bearing RPC endpoints.
     pub validity_signature_mode: ValiditySignatureMode,
+    /// Runs the new mempool `on`: it builds the blocks, the node's own pool is closed, and the
+    /// replica RPC takes what an ingress sends. This builder is the only sequencer, so it leads.
+    pub mempool: bool,
     /// Additional node extensions installed after the builder's built-in RPC wiring.
     ///
     /// Lets downstream consumers layer their own [`BaseNodeExtension`] onto the standard
@@ -160,7 +169,9 @@ impl InProcessBuilder {
                 .with_growth_step(Some(4 * KILOBYTE)),
         )?;
 
-        let builder_config = BuilderConfig { ..Default::default() };
+        let mempool_flag = if config.mempool { MempoolFlag::On } else { MempoolFlag::Off };
+        let builder_config = BuilderConfig::default().with_mempool_flag(mempool_flag);
+        let mempool = Arc::clone(&builder_config.mempool);
         let da_config = builder_config.da_config.clone();
         let gas_limit_config = builder_config.gas_limit_config.clone();
 
@@ -178,28 +189,27 @@ impl InProcessBuilder {
             .with_gas_limit_config(gas_limit_config)
             .build();
 
+        let hooks = Box::new(TxPoolRpcExtension::from_config(TxPoolRpcConfig {
+            mempool: Arc::clone(&mempool),
+            ..Default::default()
+        }))
+        .apply(NodeHooks::new());
         let hooks = Box::new(SendRawTransactionValidityExtension::from_config(
             SendRawTransactionValidityConfig {
                 validity_signature_mode: config.validity_signature_mode,
                 ..Default::default()
             },
         ))
-        .apply(NodeHooks::new());
-        // Reth's `extend_rpc_modules` is a single-slot hook that silently replaces whatever was
-        // registered before it, and `NodeHooks::apply_to` claims that slot for every extension
-        // RPC module. Registering the builder API here instead keeps both in one closure.
-        let hooks = hooks.add_rpc_module(move |ctx| {
-            let api =
-                BuilderApiImpl::<_, base_execution_txpool::TransactionValidity>::with_extensions(
-                    ctx.pool().clone(),
-                    true,
-                    DEFAULT_MAX_VALIDITY_PREDICATES,
-                )
-                .with_price_bumps(ctx.pool().protocol_pool().config().price_bumps)
-                .with_validity_signature_mode(config.validity_signature_mode);
-            ctx.modules.merge_configured(api.into_rpc())?;
-            Ok(())
-        });
+        .apply(hooks);
+        // The replica RPC, as on a production builder: with the new mempool off, it also serves
+        // the v1 builder insert, which feeds the node's own pool.
+        let replica_api = ReplicaApiExtensionArgs::from(
+            ReplicaApiExtensionConfig::default()
+                .with_validity_signature_mode(config.validity_signature_mode),
+        )
+        .with_mempool(mempool)
+        .with_leader(Arc::new(AtomicBool::new(true)));
+        let hooks = Box::new(ReplicaApiExtension::from_config(replica_api)).apply(hooks);
 
         let node_builder = NodeBuilder::new(launch.node_config.clone())
             .with_database(db)
@@ -212,11 +222,11 @@ impl InProcessBuilder {
             .fold(hooks, |hooks, ext| ext.apply(hooks))
             .apply_to(
                 node_builder
+                    // The production builder's components: with the new mempool on, the
+                    // node's own pool is closed.
                     .with_components(
-                        base_node
-                            .components()
-                            .pool(BasePoolBuilder::<BasePooledTransaction>::default())
-                            .payload(NativePayloadServiceBuilder::new(builder_config)),
+                        NativePayloadServiceBuilder::new(builder_config)
+                            .build_components(&base_node),
                     )
                     .with_add_ons(addons)
                     .on_component_initialized(move |_ctx| Ok(())),

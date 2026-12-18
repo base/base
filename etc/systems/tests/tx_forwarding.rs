@@ -1,4 +1,5 @@
-//! System tests for the transaction forwarding pipeline.
+//! System tests for the transaction forwarding pipeline, the old-pool path that serves while
+//! the builder's new mempool is `off`.
 //!
 //! These tests verify that transactions can be forwarded from mempool nodes
 //! to builder nodes via the `base_insertValidatedTransaction` RPC endpoint, and

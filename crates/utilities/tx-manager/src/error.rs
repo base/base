@@ -179,8 +179,7 @@ pub enum TxManagerError {
     #[error("transaction already known")]
     AlreadyKnown,
 
-    /// A publish got no JSON-RPC answer, because it timed out or failed in transport
-    /// after the request may have reached the node.
+    /// Publication is uncertain: the reply was lost or the ingress got no leader decision.
     ///
     /// The transaction may be in the mempool, so its nonce must not be reused. The send
     /// loop follows it as published, and this variant only reaches direct callers of
@@ -364,14 +363,14 @@ impl RpcErrorClassifier {
         TxManagerError::Rpc(payload.message.to_string())
     }
 
-    /// Returns `true` when `error` means that a request got no JSON-RPC answer although
-    /// it may have reached the node: a transport failure other than a failed connection,
-    /// or a gateway that lost the upstream answer (HTTP 502 or 504).
-    ///
-    /// A JSON-RPC answer, an invalid response, a failed connection, and any other HTTP
-    /// status, such as 429 or 503, mean that the node did not take the request.
+    /// The node may hold the transaction despite a lost reply or an explicit unknown outcome.
     #[must_use]
     pub fn is_unanswered(error: &TransportError) -> bool {
+        if let Some(payload) = error.as_error_resp() {
+            // Other RPCs use the same code for resource unavailability.
+            return payload.code == -32002
+                && matches!(payload.try_data_as::<serde_json::Value>(), Some(Ok(data)) if data["status"] == "unknown");
+        }
         let RpcError::Transport(kind) = error else {
             return false;
         };

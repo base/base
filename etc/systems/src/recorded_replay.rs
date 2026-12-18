@@ -241,12 +241,12 @@ mod tests {
     use alloy_primitives::Bytes;
     use alloy_rpc_types_engine::JwtSecret;
     use base_execution_chainspec::BaseChainSpec;
-    use base_execution_txpool::ValiditySignatureMode;
     use base_node_runner::test_utils::{TestHarness, load_chain_spec};
 
     use super::RecordedReplay;
     use crate::{
-        ChainSpecSource, InProcessClient, InProcessClientConfig, InProcessNodeRuntime,
+        ChainSpecSource, ClientSubmission, InProcessClient, InProcessClientConfig,
+        InProcessNodeRuntime,
         replay_cli::{UNREACHABLE_PEER_ENODE, UNUSED_SEQUENCER_URL},
     };
 
@@ -294,6 +294,7 @@ mod tests {
             datadir: None,
             jwt_secret,
             builder_rpc_url: UNUSED_SEQUENCER_URL.to_string(),
+            submission: ClientSubmission::Proxy,
             builder_p2p_enode: UNREACHABLE_PEER_ENODE.to_string(),
             http_port: None,
             ws_port: None,
@@ -304,8 +305,6 @@ mod tests {
             persistence_backpressure_threshold: None,
             // Matches the replay CLI default.
             state_root_task_compare_updates: true,
-            tx_forwarding_config: None,
-            validity_signature_mode: ValiditySignatureMode::Off,
             upgrade_signal: None,
             extra_extensions: Vec::new(),
         })

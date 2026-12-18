@@ -21,7 +21,9 @@ mod in_process_builder;
 pub use in_process_builder::{InProcessBuilder, InProcessBuilderConfig};
 
 mod in_process_client;
-pub use in_process_client::{ChainSpecSource, InProcessClient, InProcessClientConfig};
+pub use in_process_client::{
+    ChainSpecSource, ClientSubmission, InProcessClient, InProcessClientConfig,
+};
 
 mod in_process_consensus;
 pub use in_process_consensus::{InProcessConsensus, InProcessConsensusConfig};
@@ -45,5 +47,6 @@ pub use shadow_sequencer::{ShadowSequencer, ShadowSequencerConfig};
 
 mod stack;
 pub use stack::{
-    L2ClientConsensus, L2ClientConsensusMode, L2Stack, L2StackConfig, ShadowSequencersConfig,
+    L2ClientConsensus, L2ClientConsensusMode, L2Stack, L2StackConfig, L2Submission,
+    ShadowSequencersConfig,
 };

@@ -30,14 +30,18 @@ use reth_node_core::{
 };
 use reth_provider::providers::BlockchainProvider;
 use reth_tasks::{Runtime, RuntimeBuilder, RuntimeConfig};
-use reth_transaction_pool::{AllTransactionsEvents, TransactionPool};
+use reth_transaction_pool::{
+    AddedTransactionOutcome, AllTransactionsEvents, PoolResult, PoolSize, TransactionOrigin,
+    TransactionPool,
+};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use crate::{
     BuilderConfig, NativePayloadServiceBuilder, SharedMeteringProvider,
     test_utils::{
-        EngineApi, Ipc, TransactionPoolObserver, create_test_db_env, driver::ChainDriver,
+        EngineApi, Ipc, TEST_DB_MAX_SIZE, TransactionPoolObserver, create_test_db_env,
+        driver::ChainDriver,
     },
 };
 
@@ -91,6 +95,16 @@ impl<P: core::fmt::Debug> core::fmt::Debug for PoolHandle<P> {
 pub trait ExternalTransactionPool: Send + Sync + core::fmt::Debug {
     /// Submits a pooled transaction as if it arrived from an external peer.
     async fn add_external_transaction(&self, tx: BasePooledTransaction) -> eyre::Result<()>;
+
+    /// Submits a batch of pooled transactions as if they arrived from an external peer, the
+    /// pool's one batch entry: one result each, in order.
+    async fn add_external_transactions(
+        &self,
+        txs: Vec<BasePooledTransaction>,
+    ) -> Vec<PoolResult<AddedTransactionOutcome>>;
+
+    /// The number and size of the pooled transactions, by subpool.
+    fn pool_size(&self) -> PoolSize;
 }
 
 #[async_trait]
@@ -103,6 +117,17 @@ where
             .await
             .map(|_| ())
             .map_err(|err| eyre::eyre!("pool rejected transaction: {err}"))
+    }
+
+    async fn add_external_transactions(
+        &self,
+        txs: Vec<BasePooledTransaction>,
+    ) -> Vec<PoolResult<AddedTransactionOutcome>> {
+        TransactionPool::add_transactions(&self.pool, TransactionOrigin::External, txs).await
+    }
+
+    fn pool_size(&self) -> PoolSize {
+        TransactionPool::pool_size(&self.pool)
     }
 }
 
@@ -121,6 +146,7 @@ where
 pub struct LocalInstanceBuilder {
     builder_config: BuilderConfig,
     node_config: NodeConfig<BaseChainSpec>,
+    db_max_size: usize,
     #[debug("{}", extensions.len())]
     extensions: Vec<Box<dyn BaseNodeExtension>>,
 }
@@ -129,15 +155,29 @@ impl LocalInstanceBuilder {
     /// Creates a new builder with the given builder configuration, the default node configuration,
     /// and no extensions.
     pub fn new(builder_config: BuilderConfig) -> Self {
-        Self { builder_config, node_config: default_node_config(), extensions: Vec::new() }
+        Self {
+            builder_config,
+            node_config: default_node_config(),
+            db_max_size: TEST_DB_MAX_SIZE,
+            extensions: Vec::new(),
+        }
     }
 }
 
 impl LocalInstanceBuilder {
-    /// Overrides the Reth node configuration.
+    /// Overrides the Reth node configuration, removing the temporary directories of the one it
+    /// replaces.
     #[must_use]
     pub fn with_node_config(mut self, node_config: NodeConfig<BaseChainSpec>) -> Self {
-        self.node_config = node_config;
+        remove_node_dirs(&std::mem::replace(&mut self.node_config, node_config));
+        self
+    }
+
+    /// Lets the node's database grow up to `max_size` bytes instead of [`TEST_DB_MAX_SIZE`], for
+    /// tests that build many full blocks.
+    #[must_use]
+    pub const fn with_db_max_size(mut self, max_size: usize) -> Self {
+        self.db_max_size = max_size;
         self
     }
 
@@ -161,8 +201,13 @@ impl LocalInstanceBuilder {
     /// This method does not prefund any accounts, so before sending any transactions make sure that
     /// sender accounts are funded.
     pub async fn build(self) -> eyre::Result<LocalInstance> {
-        Box::pin(LocalInstance::launch(self.builder_config, self.node_config, self.extensions))
-            .await
+        let launch = LocalInstance::launch(
+            self.builder_config,
+            self.node_config,
+            self.db_max_size,
+            self.extensions,
+        );
+        Box::pin(launch).await
     }
 }
 
@@ -197,6 +242,7 @@ impl LocalInstance {
     async fn launch(
         builder_config: BuilderConfig,
         node_config: NodeConfig<BaseChainSpec>,
+        db_max_size: usize,
         extensions: Vec<Box<dyn BaseNodeExtension>>,
     ) -> eyre::Result<Self> {
         clear_otel_env_vars();
@@ -221,7 +267,7 @@ impl LocalInstance {
 
         // The node types fix the database to the concrete `DatabaseEnv`, so the test database must
         // be a bare `DatabaseEnv` (not a `TempDatabase`) for the extension hook types to line up.
-        let (db, db_dir) = create_test_db_env(node_config.clone())?;
+        let (db, db_dir) = create_test_db_env(node_config.clone(), db_max_size)?;
 
         let builder = NodeBuilder::<_, BaseChainSpec>::new(node_config.clone())
             .with_database(db)
@@ -342,12 +388,7 @@ impl Drop for LocalInstance {
             if let Err(panic) = shutdown.join() {
                 std::panic::resume_unwind(panic);
             }
-            if let Err(e) = std::fs::remove_dir_all(self.node_config().datadir().to_string()) {
-                eprintln!(
-                    "Warning: failed to remove temporary data directory {}: {e}",
-                    self.node_config().datadir()
-                );
-            }
+            remove_node_dirs(&self.node_config);
             if let Err(e) = std::fs::remove_dir_all(&self.db_dir) {
                 eprintln!(
                     "Warning: failed to remove temporary database directory {}: {e}",
@@ -355,6 +396,23 @@ impl Drop for LocalInstance {
                 );
             }
         }
+    }
+}
+
+/// Removes the temporary directories and sockets [`default_node_config`] made for `config`.
+fn remove_node_dirs(config: &NodeConfig<BaseChainSpec>) {
+    let datadir = PathBuf::from(config.datadir.datadir.to_string());
+    let dirs = [config.datadir.rocksdb_path.clone(), config.datadir.pprof_dumps_path.clone()];
+    for dir in dirs.into_iter().flatten().chain([datadir]) {
+        if let Err(e) = std::fs::remove_dir_all(&dir)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("Warning: failed to remove temporary directory {}: {e}", dir.display());
+        }
+    }
+    for socket in [&config.rpc.ipcpath, &config.rpc.auth_ipc_path] {
+        // A socket exists only while a node listens on it.
+        drop(std::fs::remove_file(socket));
     }
 }
 

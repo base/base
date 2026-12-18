@@ -109,8 +109,9 @@ impl ChannelNonceReader {
         TxBaseNonce::override_for_slot(state_overrides, address, slot)
     }
 
-    /// Decodes a Solidity-packed `u64` (the channel nonce) from the low 64
-    /// bits of an EVM storage slot, returning it widened to [`U256`].
+    /// Decodes the `u64` channel nonce from an EVM storage slot, saturating a
+    /// word above `u64::MAX` as execution refuses it, and returns it widened to
+    /// [`U256`].
     ///
     /// Widening to `U256` matches the return type of
     /// [`EthState::transaction_count`] so all three `nonce_key` branches of
@@ -163,12 +164,12 @@ mod tests {
     }
 
     #[test]
-    fn decode_ignores_high_bits() {
-        // A correctly-packed u64 only uses the low 8 bytes. Bits above bit 64
-        // are not part of the channel-nonce value; the decoder should ignore
-        // them so a malformed slot can't pollute the result.
+    fn decode_saturates_high_bits() {
+        // Execution refuses a channel word above `u64::MAX`, so no transaction
+        // on that channel can be included: the decoder saturates instead of
+        // reporting the low bits as a usable nonce.
         let slot_value = (U256::from(1u64) << 200) | U256::from(7u64);
-        assert_eq!(ChannelNonceReader::decode_channel_nonce(slot_value), U256::from(7u64));
+        assert_eq!(ChannelNonceReader::decode_channel_nonce(slot_value), U256::from(u64::MAX));
     }
 
     #[test]

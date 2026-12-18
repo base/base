@@ -5,8 +5,10 @@ use std::{
 };
 
 use alloy_consensus::Transaction as _;
-use alloy_primitives::{Address, TxHash};
+use alloy_primitives::{Address, Signature, TxHash};
 use base_bundles::MeterBundleResponse;
+use base_mempool_check::ValiditySignatureMode;
+use base_mempool_rpc::{ValidityAuthorizationError, ValiditySignatureMetrics};
 use base_observability_events::{
     TransactionEventProducer, TransactionEventType, transaction_event,
 };
@@ -27,7 +29,7 @@ use tracing::debug;
 use super::metrics::Metrics as BuilderApiMetrics;
 use crate::{
     BasePooledTransaction, BasePooledTx, NoExtensions, PoolRejectionLabel, ValidatedTransaction,
-    ValidatedTransactionExtensions, ValiditySignatureMetrics, ValiditySignatureMode,
+    ValidatedTransactionExtensions,
 };
 
 /// Host name of this builder, part of the validated-insert event ID.
@@ -373,16 +375,19 @@ where
         })?;
         // Every extension implementation must obey this builder's local rollout policy.
         let has_validity_predicates = !pool_tx.validity_conditions().is_empty();
-        self.validity_signature_mode
-            .check(has_validity_predicates, pool_tx.validity_signature().as_ref())
-            .map_err(|error| {
-                ValiditySignatureMetrics::rejected("builder", error.as_label()).increment(1);
-                ErrorObjectOwned::owned(
-                    ErrorCode::InvalidParams.code(),
-                    error.to_string(),
-                    Some(error.as_label()),
-                )
-            })?;
+        Self::check_signature_presence(
+            self.validity_signature_mode,
+            has_validity_predicates,
+            pool_tx.validity_signature().as_ref(),
+        )
+        .map_err(|error| {
+            ValiditySignatureMetrics::rejected("builder", error.as_label()).increment(1);
+            ErrorObjectOwned::owned(
+                ErrorCode::InvalidParams.code(),
+                error.to_string(),
+                Some(error.as_label()),
+            )
+        })?;
         if has_validity_predicates {
             ValiditySignatureMetrics::accepted(
                 "builder",
@@ -509,6 +514,24 @@ pub fn is_already_imported_rejection(error: &ErrorObjectOwned) -> bool {
 }
 
 impl<P, E> BuilderApiImpl<P, E> {
+    /// Checks sidecar shape and signature presence against `mode`, without cryptographic
+    /// verification: a trusted builder insert relies on the forwarding node's raw ingress to
+    /// verify the signature.
+    pub const fn check_signature_presence(
+        mode: ValiditySignatureMode,
+        has_predicates: bool,
+        signature: Option<&Signature>,
+    ) -> Result<(), ValidityAuthorizationError> {
+        match (mode, has_predicates, signature.is_some()) {
+            (ValiditySignatureMode::Off, _, _) => Ok(()),
+            (_, false, true) => Err(ValidityAuthorizationError::UnexpectedSignature),
+            (ValiditySignatureMode::Required, true, false) => {
+                Err(ValidityAuthorizationError::MissingSignature)
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Emits a validated-insert event, calling `data` for its fields only when an event writer is
     /// configured. Every forwarded transaction reaches here, most of them as rejected duplicates,
     /// and builders with transaction events disabled have no writer.
@@ -547,6 +570,7 @@ mod tests {
     use alloy_signer_local::PrivateKeySigner;
     use base_bundles::MeterBundleResponse;
     use base_common_consensus::{BaseTransactionSigned, BaseTypedTransaction, TxDeposit};
+    use base_mempool_rpc::ValidityAuthorization;
     use reth_transaction_pool::{
         error::{Eip7702PoolTransactionError, InvalidPoolTransactionError},
         noop::NoopTransactionPool,
@@ -555,8 +579,7 @@ mod tests {
     use super::*;
     use crate::{
         BasePooledTransaction, BaseTxPoolError, DEFAULT_MAX_VALIDITY_PREDICATES, NoExtensions,
-        TransactionValidity, ValidatedTransaction, ValidityAuthorization, ValidityOperator,
-        ValidityPredicate,
+        TransactionValidity, ValidatedTransaction, ValidityOperator, ValidityPredicate,
     };
 
     fn signed_validity_transaction() -> ValidatedTransaction<TransactionValidity> {

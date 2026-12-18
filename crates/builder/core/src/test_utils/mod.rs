@@ -8,11 +8,12 @@ mod txs;
 mod utils;
 
 use alloy_network::TxSignerSync;
-use alloy_primitives::B256;
+use alloy_primitives::{B256, U256};
 use alloy_signer_local::PrivateKeySigner;
 pub use apis::*;
 use base_common_consensus::{BaseTransactionSigned, BaseTypedTransaction};
 use base_execution_chainspec::BaseChainSpec;
+use base_mempool_rpc::{ValidityOperator, ValidityPredicate};
 pub use driver::*;
 pub use external::*;
 pub use instance::*;
@@ -43,6 +44,19 @@ pub fn generate_signer_from_seed(seed: &str) -> PrivateKeySigner {
     let hash = hasher.finalize();
     PrivateKeySigner::from_bytes(&B256::from_slice(&hash))
         .expect("Failed to create signer from seed")
+}
+
+/// The most blocks a validity transaction may live on the test chain: its blocks are two
+/// seconds apart, and a block-number upper bound may be at most 60 seconds ahead.
+pub const VALIDITY_EXPIRY_BLOCKS: u64 = 30;
+
+/// The block-number upper bound every validity transaction carries, as far after `head` as
+/// the check allows.
+pub fn validity_expiry(head: u64) -> ValidityPredicate {
+    ValidityPredicate::BlockNumber {
+        op: ValidityOperator::LessThanOrEqual,
+        value: U256::from(head + VALIDITY_EXPIRY_BLOCKS),
+    }
 }
 
 /// Sets up a test instance with the default test builder configuration.

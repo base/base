@@ -21,7 +21,7 @@ use alloy_signer_local::PrivateKeySigner;
 #[cfg(feature = "upgrade-signal")]
 use base_common_genesis::{BaseUpgrade, RollupConfig, RuntimeUpgradeRegistry, UpgradeActivation};
 use base_common_network::Base;
-use base_execution_txpool::ValiditySignatureMode;
+use base_mempool_check::ValiditySignatureMode;
 use base_node_runner::BaseNodeExtension;
 use base_tx_forwarding::TxForwardingConfig;
 #[cfg(feature = "upgrade-signal")]
@@ -36,8 +36,8 @@ use crate::{
     BATCHER, BUILDER, DEPLOYER, DeployerContainer, RoleAddresses, SEQUENCER, SharedL1Runtime,
     l1::{L1ContainerConfig, L1Execution, L1RpcProxy, L1Stack, L1StackConfig},
     l2::{
-        L2ClientConsensusMode, L2ContainerConfig, L2Stack, L2StackConfig, ShadowSequencersConfig,
-        SnapshotL2Stack, SnapshotL2StackConfig,
+        L2ClientConsensusMode, L2ContainerConfig, L2Stack, L2StackConfig, L2Submission,
+        ShadowSequencersConfig, SnapshotL2Stack, SnapshotL2StackConfig,
     },
     setup::{L1GenesisOutput, L2DeploymentOutput, SetupContainer},
     system_config::{DevnetConfig, DevnetL1Mode, DevnetL2State},
@@ -395,7 +395,7 @@ pub struct SystemTestStackBuilder {
     base_everest_activation_block: Option<u64>,
     base_zenith_activation_block: Option<u64>,
     output_dir: Option<PathBuf>,
-    tx_forwarding_config: Option<TxForwardingConfig>,
+    submission: L2Submission,
     validity_signature_mode: ValiditySignatureMode,
     verifier_l1_confs: u64,
     force_batch_submission: bool,
@@ -523,11 +523,19 @@ impl SystemTestStackBuilder {
         self
     }
 
-    /// Enables transaction forwarding on the client node.
-    /// When enabled, the client will forward transactions to the builder via
-    /// the `base_insertValidatedTransaction` RPC endpoint.
+    /// Runs the builder's mempool `on` with an ingress in front of it: the client proxies the
+    /// transactions it is sent to the ingress, which sends them to the builder's mempool.
+    /// Replaces [`Self::with_tx_forwarding`].
+    pub fn with_ingress(mut self) -> Self {
+        self.submission = L2Submission::Ingress;
+        self
+    }
+
+    /// Keeps the builder's mempool `off` and has the client forward the transactions it is sent
+    /// to the builder's v1 `base_insertValidatedTransactions`, the old-pool path. Empty
+    /// `builder_urls` are set to the builder's RPC. Replaces [`Self::with_ingress`].
     pub fn with_tx_forwarding(mut self, config: TxForwardingConfig) -> Self {
-        self.tx_forwarding_config = Some(config);
+        self.submission = L2Submission::Forwarding(config);
         self
     }
 
@@ -600,7 +608,7 @@ impl SystemTestStackBuilder {
         self
     }
 
-    /// Sets the same staged validity signature policy on forwarding ingress and the builder.
+    /// Sets the same staged validity signature policy on the ingress and the builder.
     pub const fn with_validity_signature_mode(mut self, mode: ValiditySignatureMode) -> Self {
         self.validity_signature_mode = mode;
         self
@@ -927,7 +935,7 @@ impl SystemTestStackBuilder {
             l1_beacon_url: l1_stack.beacon_url().await?,
             l1_slot_duration: slot_duration,
             container_config: l2_container_config,
-            tx_forwarding_config: self.tx_forwarding_config,
+            submission: self.submission,
             validity_signature_mode: self.validity_signature_mode,
             verifier_l1_confs: self.verifier_l1_confs,
             force_batch_submission: self.force_batch_submission,

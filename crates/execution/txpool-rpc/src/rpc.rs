@@ -3,16 +3,20 @@
 use std::sync::Arc;
 
 use alloy_consensus::{BlockHeader, Typed2718};
-use alloy_primitives::{Address, Bytes, Signature, TxHash, U64, U128, U256};
+use alloy_primitives::{Address, Bytes, TxHash, U64, U128, U256};
 use alloy_rpc_types_eth::error::EthRpcErrorCode;
 use base_common_chains::{BaseFeature, Upgrades};
 use base_common_consensus::BASE_TX_TYPE_ID;
 use base_common_genesis::RollupConfig;
 use base_execution_rpc::SequencerClient;
 use base_execution_txpool::{
-    BasePooledTransaction, DEFAULT_MAX_VALIDITY_EXPIRY_SECS, DEFAULT_MAX_VALIDITY_PREDICATES,
-    TransactionValidity, ValidityAuthorization, ValidityPoolFullReason, ValidityPredicate,
-    ValiditySignatureMetrics, ValiditySignatureMode, deserialize_bounded_predicates,
+    BasePooledTransaction, DEFAULT_MAX_VALIDITY_EXPIRY_SECS, ValidityExpiry, ValidityPoolFullReason,
+};
+use base_mempool_check::{Head, ValiditySignatureMode};
+pub use base_mempool_rpc::SendRawTransactionValidityOptions;
+use base_mempool_rpc::{
+    DEFAULT_MAX_VALIDITY_PREDICATES, TransactionValidity, ValidityAuthorization, ValidityPredicate,
+    ValiditySignatureMetrics,
 };
 use base_observability_events::{
     TransactionEventProducer, TransactionEventType, transaction_event,
@@ -46,9 +50,6 @@ pub const VALIDITY_TX_PRE_EVEREST_RPC_ERROR: &str = "Base transaction validity t
 const FLASHBLOCK_INDEX_UNSUPPORTED_MESSAGE: &str =
     "flashblock_index predicates are not supported: Base no longer builds flashblocks";
 
-/// Legacy full-block cadence used before Denim activates.
-const LEGACY_BLOCK_INTERVAL_MILLIS: u64 = 2_000;
-
 /// Maximum in-flight `base_transactionStatus` requests forwarded to the sequencer.
 ///
 /// The forwarding client opens a new upstream connection for every concurrent request that
@@ -70,24 +71,6 @@ pub enum Status {
 pub struct TransactionStatusResponse {
     /// The status of the queried transaction.
     pub status: Status,
-}
-
-/// Options for `base_sendRawTransactionValidity` accompanying the raw transaction.
-///
-/// Unknown fields are rejected so a caller cannot pad the request body with
-/// irrelevant data, and `validity` is deserialized with a bounded visitor that
-/// aborts once the batch exceeds [`DEFAULT_MAX_VALIDITY_PREDICATES`], capping the
-/// allocation before the count is enforced by
-/// [`ValidityPredicate::validate_batch`].
-#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug)]
-#[serde(deny_unknown_fields)]
-pub struct SendRawTransactionValidityOptions {
-    /// Experimental predicates transported to builders alongside the transaction.
-    #[serde(deserialize_with = "deserialize_bounded_predicates")]
-    pub validity: Vec<ValidityPredicate>,
-    /// EIP-712 signature authorizing these predicates for the signed transaction hash.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub validity_signature: Option<Signature>,
 }
 
 /// RPC API for transaction status
@@ -391,7 +374,7 @@ where
         // is pre-Denim. Check both its parent timestamp and the next legacy block timestamp so
         // the transition block counts as a subsecond block.
         let next_legacy_timestamp =
-            latest_timestamp.saturating_add(LEGACY_BLOCK_INTERVAL_MILLIS.saturating_div(1_000));
+            latest_timestamp.saturating_add(Head::LEGACY_BLOCK_INTERVAL_MS.saturating_div(1_000));
         let chain_spec = self.provider.chain_spec();
         chain_spec.is_feature_active_at_timestamp(BaseFeature::SubsecondBlocks, latest_timestamp)
             || chain_spec
@@ -403,7 +386,7 @@ where
         if self.builds_subsecond_blocks(latest_timestamp) {
             RollupConfig::NATIVE_SUBSECOND_BLOCK_INTERVAL_MILLIS
         } else {
-            LEGACY_BLOCK_INTERVAL_MILLIS
+            Head::LEGACY_BLOCK_INTERVAL_MS
         }
     }
 }
@@ -507,24 +490,26 @@ where
         // wall-clock window. This validates the submission without injecting or rewriting a
         // predicate.
         let expiry_validation = match latest {
-            Some((latest_block, latest_timestamp)) => {
-                ValidityPredicate::validate_block_expiry_bounds(
-                    &options.validity,
-                    latest_block.saturating_add(1),
-                    self.max_validity_expiry_secs,
-                    self.block_interval_millis(latest_timestamp),
-                )
-            }
+            Some((latest_block, latest_timestamp)) => ValidityExpiry::validate_block_expiry_bounds(
+                &options.validity,
+                latest_block.saturating_add(1),
+                self.max_validity_expiry_secs,
+                self.block_interval_millis(latest_timestamp),
+            ),
             // Before genesis is committed there is no build target from which to measure the
             // window, but a finite expiry is still mandatory.
-            None => ValidityPredicate::validate_has_block_expiry(&options.validity),
+            None => ValidityExpiry::validate_has_block_expiry(&options.validity),
         };
         expiry_validation.map_err(|error| {
-            // The returned message omits the local head; keep it in the log for diagnosing
+            // The returned message omits the local head. Keep it in the log for diagnosing
             // ingress latency.
             debug!(error = ?error, "rejected validity transaction block expiry");
             ErrorObjectOwned::owned(ErrorCode::InvalidParams.code(), error.to_string(), None::<()>)
         })?;
+        let validity = TransactionValidity {
+            validity: options.validity,
+            validity_signature: options.validity_signature,
+        };
 
         let transaction =
             BasePooledTransaction::recover_raw_transaction(tx.as_ref()).map_err(|error| {
@@ -551,13 +536,10 @@ where
             ));
         }
 
-        let signed = options.validity_signature.is_some();
+        let signed = validity.validity_signature.is_some();
         let validity = ValidityAuthorization::validate_recovered(
-            &transaction,
-            TransactionValidity {
-                validity: options.validity,
-                validity_signature: options.validity_signature,
-            },
+            transaction.transaction(),
+            validity,
             self.validity_signature_mode,
         )
         .map_err(|error| {
@@ -761,7 +743,7 @@ mod tests {
         if tamper {
             options.validity.push(ValidityPredicate::Balance {
                 address: Address::ZERO,
-                op: base_execution_txpool::ValidityOperator::Equal,
+                op: base_mempool_rpc::ValidityOperator::Equal,
                 value: U256::ZERO,
             });
         }
@@ -914,11 +896,11 @@ mod tests {
                         address: Address::repeat_byte(0xab),
                         slot: U256::from(1),
                         mask: U256::MAX,
-                        op: base_execution_txpool::ValidityOperator::Equal,
+                        op: base_mempool_rpc::ValidityOperator::Equal,
                         value: U256::from(0x789),
                     },
                     ValidityPredicate::BlockNumber {
-                        op: base_execution_txpool::ValidityOperator::LessThanOrEqual,
+                        op: base_mempool_rpc::ValidityOperator::LessThanOrEqual,
                         value: U256::from(31),
                     },
                 ],
@@ -932,23 +914,23 @@ mod tests {
         vec![
             ValidityPredicate::Balance {
                 address: Address::repeat_byte(0x11),
-                op: base_execution_txpool::ValidityOperator::GreaterThanOrEqual,
+                op: base_mempool_rpc::ValidityOperator::GreaterThanOrEqual,
                 value: U256::from(1),
             },
             ValidityPredicate::Nonce {
                 address: Address::repeat_byte(0x11),
-                op: base_execution_txpool::ValidityOperator::GreaterThanOrEqual,
+                op: base_mempool_rpc::ValidityOperator::GreaterThanOrEqual,
                 value: U256::from(1),
             },
             ValidityPredicate::Storage {
                 address: Address::repeat_byte(0xab),
                 slot: U256::from(1),
                 mask: U256::MAX,
-                op: base_execution_txpool::ValidityOperator::Equal,
+                op: base_mempool_rpc::ValidityOperator::Equal,
                 value: U256::from(0x789),
             },
             ValidityPredicate::BlockNumber {
-                op: base_execution_txpool::ValidityOperator::LessThan,
+                op: base_mempool_rpc::ValidityOperator::LessThan,
                 value: U256::from(32),
             },
         ]
@@ -960,7 +942,7 @@ mod tests {
             pre_everest_provider(),
             test_transaction_sender(),
         );
-        assert_eq!(legacy.block_interval_millis(0), LEGACY_BLOCK_INTERVAL_MILLIS);
+        assert_eq!(legacy.block_interval_millis(0), Head::LEGACY_BLOCK_INTERVAL_MS);
 
         let denim_provider = MockEthProvider::<BasePrimitives>::new()
             .with_chain_spec(Arc::new(
@@ -995,7 +977,7 @@ mod tests {
         let signer = PrivateKeySigner::random();
         let (raw, mut options) = validity_request(signed_eip1559(&signer, 0, 1));
         options.validity.push(ValidityPredicate::FlashblockIndex {
-            op: base_execution_txpool::ValidityOperator::GreaterThanOrEqual,
+            op: base_mempool_rpc::ValidityOperator::GreaterThanOrEqual,
             value: U256::from(1),
         });
         (raw, options)
@@ -1036,7 +1018,7 @@ mod tests {
         let error = rpc
             .send_raw_transaction_validity(raw, options)
             .await
-            .expect_err("a forwarding node should reject flashblock-index predicates");
+            .expect_err("the raw ingress rejects flashblock-index predicates");
 
         assert_eq!(error.code(), ErrorCode::InvalidParams.code());
         assert_eq!(error.message(), FLASHBLOCK_INDEX_UNSUPPORTED_MESSAGE);
@@ -1127,7 +1109,7 @@ mod tests {
             options.validity,
             vec![ValidityPredicate::Balance {
                 address: Address::repeat_byte(0x11),
-                op: base_execution_txpool::ValidityOperator::GreaterThanOrEqual,
+                op: base_mempool_rpc::ValidityOperator::GreaterThanOrEqual,
                 value: U256::from(1),
             }]
         );
@@ -1406,7 +1388,7 @@ mod tests {
             SendRawTransactionValidityApiImpl::new(everest_provider(), test_transaction_sender());
         let (raw, mut options) = validity_request(Bytes::from_static(&[0x02]));
         options.validity = vec![ValidityPredicate::BlockNumber {
-            op: base_execution_txpool::ValidityOperator::GreaterThanOrEqual,
+            op: base_mempool_rpc::ValidityOperator::GreaterThanOrEqual,
             value: U256::ZERO,
         }];
 
@@ -1434,7 +1416,7 @@ mod tests {
         let rpc = SendRawTransactionValidityApiImpl::new(provider, test_transaction_sender());
         let (raw, mut options) = validity_request(Bytes::from_static(&[0x02]));
         options.validity = vec![ValidityPredicate::BlockNumber {
-            op: base_execution_txpool::ValidityOperator::LessThanOrEqual,
+            op: base_mempool_rpc::ValidityOperator::LessThanOrEqual,
             value: U256::from(132),
         }];
 
@@ -1464,7 +1446,7 @@ mod tests {
             address: Address::repeat_byte(0xab),
             slot: U256::from(1),
             mask: U256::from(0xff),
-            op: base_execution_txpool::ValidityOperator::Equal,
+            op: base_mempool_rpc::ValidityOperator::Equal,
             value: U256::from(0x1ff),
         }];
 
@@ -1544,7 +1526,7 @@ mod tests {
             SendRawTransactionValidityApiImpl::new(everest_provider(), test_transaction_sender());
         let (raw, mut options) = validity_request(Bytes::from_static(&[0x02]));
         options.validity = vec![ValidityPredicate::BlockNumber {
-            op: base_execution_txpool::ValidityOperator::LessThanOrEqual,
+            op: base_mempool_rpc::ValidityOperator::LessThanOrEqual,
             value: U256::ZERO,
         }];
 
@@ -1572,7 +1554,7 @@ mod tests {
         let rpc = SendRawTransactionValidityApiImpl::new(provider, test_transaction_sender());
         let (raw, mut options) = validity_request(Bytes::from_static(&[0x02]));
         options.validity = vec![ValidityPredicate::BlockNumber {
-            op: base_execution_txpool::ValidityOperator::LessThan,
+            op: base_mempool_rpc::ValidityOperator::LessThan,
             value: U256::from(101),
         }];
 
@@ -1609,7 +1591,7 @@ mod tests {
         let mut options =
             SendRawTransactionValidityOptions { validity: vec![], validity_signature: None };
         options.validity = vec![ValidityPredicate::BlockNumber {
-            op: base_execution_txpool::ValidityOperator::Equal,
+            op: base_mempool_rpc::ValidityOperator::Equal,
             value: U256::from(101),
         }];
 

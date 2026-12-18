@@ -94,10 +94,16 @@ impl L1FeeParams {
     /// ([`flz_compress_len`]) is already known, so it is not recomputed.
     pub fn jovian_da_footprint_from_fastlz_size(&self, input: &[u8], fastlz_size: u32) -> u64 {
         debug_assert_eq!(fastlz_size, flz_compress_len(input), "stale FastLZ size");
+        self.jovian_da_footprint_of_estimate(tx_estimated_size_fjord_from_fastlz_size(fastlz_size))
+    }
+
+    /// [`Self::jovian_da_footprint`] for an input whose [`tx_estimated_size_fjord`] is
+    /// `estimated_size`.
+    pub fn jovian_da_footprint_of_estimate(&self, estimated_size: u64) -> u64 {
         let Some(scalar) = self.da_footprint_gas_scalar else {
             return 0;
         };
-        U256::from(tx_estimated_size_fjord_from_fastlz_size(fastlz_size))
+        U256::from(estimated_size)
             .wrapping_div(U256::from(1_000_000u64))
             .saturating_mul(scalar)
             .saturating_to::<u64>()

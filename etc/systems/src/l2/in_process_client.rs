@@ -11,7 +11,7 @@ use base_execution_chainspec::BaseChainSpec;
 use base_execution_cli::{
     ExecutionUpgradeSignal, ExecutionUpgradeSignalConfig, ExecutionUpgradeSignalRuntimeExtension,
 };
-use base_execution_txpool::ValiditySignatureMode;
+use base_mempool_check::ValiditySignatureMode;
 use base_node_core::args::RollupArgs;
 use base_node_runner::{BaseNode, BaseNodeExtension, FromExtensionConfig, NodeHooks};
 use base_tx_forwarding::{TxForwardingConfig, TxForwardingExtension};
@@ -40,6 +40,23 @@ pub enum ChainSpecSource {
     Parsed(Arc<BaseChainSpec>),
 }
 
+/// How the client hands the transactions it is sent to the builder.
+#[derive(Debug, Clone, Default)]
+pub enum ClientSubmission {
+    /// Proxies validity transactions to `builder_rpc_url`, as a query node does.
+    #[default]
+    Proxy,
+    /// Admits them to its own pool and forwards them to the builder's v1 insert
+    /// (`base_insertValidatedTransactions`), the old-pool path that serves while the builder's
+    /// new mempool is `off`.
+    Forwarding {
+        /// Where and how the client forwards.
+        config: TxForwardingConfig,
+        /// Staged signature policy at the client's local validity ingress.
+        validity_signature_mode: ValiditySignatureMode,
+    },
+}
+
 /// Configuration for starting an in-process client node.
 #[derive(Debug)]
 pub struct InProcessClientConfig {
@@ -51,8 +68,11 @@ pub struct InProcessClientConfig {
     pub datadir: Option<PathBuf>,
     /// JWT secret for Engine API authentication.
     pub jwt_secret: JwtSecret,
-    /// Builder HTTP RPC URL for rollup.sequencer.
+    /// The sequencer URL the client proxies submissions to: the builder's HTTP RPC, or the
+    /// ingress in front of it.
     pub builder_rpc_url: String,
+    /// How the client hands the transactions it is sent to the builder.
+    pub submission: ClientSubmission,
     /// Builder P2P enode for trusted-peers.
     pub builder_p2p_enode: String,
     /// Optional fixed HTTP RPC port (uses random if None).
@@ -72,11 +92,6 @@ pub struct InProcessClientConfig {
     /// Check the state root task's trie updates against a serial computation on every block,
     /// logging any difference.
     pub state_root_task_compare_updates: bool,
-    /// Optional transaction forwarding configuration.
-    /// When set, the client will forward transactions to builder RPC endpoints.
-    pub tx_forwarding_config: Option<TxForwardingConfig>,
-    /// Staged signature policy at local validity ingress before forwarding.
-    pub validity_signature_mode: ValiditySignatureMode,
     /// Optional L1 upgrade signal configuration.
     ///
     /// When the mode applies at startup, the schedule is read from L1 and applied to the chain
@@ -236,8 +251,10 @@ impl InProcessClient {
         let mut extensions: Vec<Box<dyn BaseNodeExtension>> = Vec::new();
 
         // TxPool RPC extension (management + status APIs)
-        let txpool_rpc_config =
-            TxPoolRpcConfig { sequencer_rpc: Some(config.builder_rpc_url.clone()) };
+        let txpool_rpc_config = TxPoolRpcConfig {
+            sequencer_rpc: Some(config.builder_rpc_url.clone()),
+            ..Default::default()
+        };
         extensions.push(Box::new(TxPoolRpcExtension::from_config(txpool_rpc_config)));
 
         // TxPool tracing extension (tracing disabled for client)
@@ -245,17 +262,26 @@ impl InProcessClient {
             TxpoolConfig { tracing_enabled: false, transaction_event_node_role: None };
         extensions.push(Box::new(TxPoolExtension::new(txpool_config)));
 
-        // TxForwarding extension (optional - forwards txs to builder RPC)
-        if let Some(ref tx_fwd_config) = config.tx_forwarding_config {
-            if tx_fwd_config.enabled && !tx_fwd_config.builder_urls.is_empty() {
+        match &config.submission {
+            // Validity transactions are proxied to the sequencer, as `base rpc` does.
+            ClientSubmission::Proxy => {
                 extensions.push(Box::new(SendRawTransactionValidityExtension::from_config(
                     SendRawTransactionValidityConfig {
-                        validity_signature_mode: config.validity_signature_mode,
+                        sequencer_url: Some(config.builder_rpc_url.clone()),
                         ..Default::default()
                     },
                 )));
             }
-            extensions.push(Box::new(TxForwardingExtension::from_config(tx_fwd_config.clone())));
+            // Forwarders admit validity transactions locally, then forward them to the builder.
+            ClientSubmission::Forwarding { config: forwarding, validity_signature_mode } => {
+                extensions.push(Box::new(SendRawTransactionValidityExtension::from_config(
+                    SendRawTransactionValidityConfig {
+                        validity_signature_mode: *validity_signature_mode,
+                        ..Default::default()
+                    },
+                )));
+                extensions.push(Box::new(TxForwardingExtension::from_config(forwarding.clone())));
+            }
         }
 
         // Upgrade signal runtime extension (optional - live L1 schedule polling)

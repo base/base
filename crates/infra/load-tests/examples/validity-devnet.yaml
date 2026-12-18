@@ -12,10 +12,7 @@
 #   cargo run -p base-load-tester-bin --bin base-load-tester -- \
 #     crates/infra/load-tests/examples/validity-devnet.yaml
 #
-# For predicates to be ENFORCED (not merely transported), the target devnet must run:
-#   - ingress/mempool node: --enable-tx-forwarding with a --builder-rpc-urls
-#     endpoint targeting the builder
-# Without transaction forwarding to the builder, validity txs are not enforced.
+# Predicates are enforced by the builder, so submission goes straight to it.
 
 # HTTP submission endpoints. Batches are distributed across all configured URLs.
 transaction_submission_rpcs:

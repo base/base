@@ -4,11 +4,13 @@ use base_execution_rpc::SequencerClient;
 pub use base_execution_txpool::{
     DEFAULT_MAX_VALIDITY_EXPIRY_SECS, DEFAULT_MAX_VALIDITY_PREDICATES, ValiditySignatureMode,
 };
+use base_mempool_actor::{MempoolMode, SharedMempool};
 use base_node_runner::{BaseNodeExtension, BaseRpcContext, FromExtensionConfig, NodeHooks};
 use reth_rpc_server_types::RethRpcModule;
 
 use crate::{
-    AdminTxPoolApiImpl, AdminTxPoolApiServer, SendRawTransactionValidityApiImpl,
+    AdminTxPoolApiImpl, AdminTxPoolApiServer, MempoolAdmin, MempoolClearTxpoolApiServer,
+    MempoolEthApiServer, MempoolReads, SendRawTransactionValidityApiImpl,
     SendRawTransactionValidityApiServer, TransactionStatusApiImpl, TransactionStatusApiServer,
 };
 
@@ -16,11 +18,19 @@ use crate::{
 #[derive(Debug, Clone, Default)]
 pub struct TxPoolRpcConfig {
     /// Sequencer RPC endpoint for transaction status proxying.
-    /// If None, queries the local transaction pool.
+    /// If None, queries the local transaction pool. Ignored when the mempool runs `on`: the
+    /// status then comes from it.
     pub sequencer_rpc: Option<String>,
+    /// The node's mempool. When it runs `on`, the node's own pool is closed, so the pending
+    /// reads (`eth_getTransactionCount` at `pending`, `eth_getTransactionByHash` and
+    /// `base_transactionStatus`) come from it instead, and the admin pool operations
+    /// (`admin_dropTransaction`, `admin_dropSenderTransactions` and `admin_clearTxpool`) act on
+    /// it, on the transports that serve the admin module.
+    pub mempool: SharedMempool,
 }
 
-/// Extension that registers the `TxPool` RPC modules (`AdminTxPoolApi` and `TransactionStatusApi`).
+/// Extension that registers the `TxPool` RPC modules (`AdminTxPoolApi` and `TransactionStatusApi`),
+/// and the mempool's pending reads and admin pool operations when it runs `on`.
 #[derive(Debug)]
 pub struct TxPoolRpcExtension {
     config: TxPoolRpcConfig,
@@ -28,18 +38,38 @@ pub struct TxPoolRpcExtension {
 
 impl BaseNodeExtension for TxPoolRpcExtension {
     fn apply(self: Box<Self>, builder: NodeHooks) -> NodeHooks {
-        let sequencer_rpc = self.config.sequencer_rpc;
+        let config = self.config;
 
         builder.add_rpc_module(move |ctx: &mut BaseRpcContext<'_>| {
-            // Register Base transaction pool APIs.
-            let status_api = TransactionStatusApiImpl::new(sequencer_rpc, ctx.pool().clone())
-                .expect("Failed to create transaction status API");
-            ctx.modules.merge_configured(TransactionStatusApiServer::into_rpc(status_api))?;
-
-            // Register AdminTxPoolApi
-            let admin_txpool_api = AdminTxPoolApiImpl::new(ctx.pool().clone());
-            ctx.modules
-                .merge_if_module_configured(RethRpcModule::Admin, admin_txpool_api.into_rpc())?;
+            // The payload service set the mode before the RPC modules are built.
+            if let Some(MempoolMode::On(mempool)) = config.mempool.get() {
+                let reads = MempoolReads::new(ctx.registry.eth_api().clone(), mempool.clone());
+                ctx.modules
+                    .merge_configured(TransactionStatusApiServer::into_rpc(reads.clone()))?;
+                // Overrides reth's methods on every transport.
+                ctx.modules.replace_configured(MempoolEthApiServer::into_rpc(reads))?;
+                let admin = MempoolAdmin::new(mempool.clone());
+                ctx.modules.merge_if_module_configured(
+                    RethRpcModule::Admin,
+                    AdminTxPoolApiServer::into_rpc(admin.clone()),
+                )?;
+                // Overrides reth's, which clears the node's closed pool, only where the admin
+                // module is served.
+                ctx.modules.add_or_replace_if_module_configured(
+                    RethRpcModule::Admin,
+                    MempoolClearTxpoolApiServer::into_rpc(admin),
+                )?;
+            } else {
+                let status_api =
+                    TransactionStatusApiImpl::new(config.sequencer_rpc, ctx.pool().clone())
+                        .expect("Failed to create transaction status API");
+                ctx.modules.merge_configured(TransactionStatusApiServer::into_rpc(status_api))?;
+                let admin_txpool_api = AdminTxPoolApiImpl::new(ctx.pool().clone());
+                ctx.modules.merge_if_module_configured(
+                    RethRpcModule::Admin,
+                    admin_txpool_api.into_rpc(),
+                )?;
+            }
 
             Ok(())
         })

@@ -14,7 +14,7 @@ mod metrics;
 pub use metrics::BuilderMetrics;
 
 mod leadership;
-pub use leadership::{SequencerLeadershipConfig, SequencerLeadershipProbe};
+pub use leadership::{LeaderBitWriter, SequencerLeadershipConfig, SequencerLeadershipProbe};
 
 mod traits;
 pub use base_execution_payload_builder::{
@@ -23,13 +23,15 @@ pub use base_execution_payload_builder::{
 };
 pub use traits::{NodeBounds, PoolBounds};
 
+mod mempool;
+pub use mempool::{MempoolFlag, MempoolReloader};
+
 mod service;
 pub use service::NativePayloadServiceBuilder;
 
 mod extension;
 pub use extension::{
-    BuilderApiExtension, BuilderApiExtensionArgs, BuilderApiExtensionConfig,
-    DEFAULT_MAX_VALIDITY_PREDICATES, InsertMeteringAdapter, ValiditySignatureMode,
+    InsertMeteringAdapter, ReplicaApiExtension, ReplicaApiExtensionArgs, ReplicaApiExtensionConfig,
 };
 
 /// Shared test infrastructure: local node instances, chain drivers, transaction builders, and pool observers.

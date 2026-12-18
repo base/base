@@ -1468,7 +1468,7 @@ where
     /// Other JSON-RPC error answers are forwarded to [`SendState::process_send_error`]
     /// for state tracking.
     ///
-    /// A publish that gets no JSON-RPC answer (see [`TxManagerError::NoAnswer`]) may
+    /// A publish without an admission decision (see [`TxManagerError::NoAnswer`]) may
     /// still have reached the node, so it is recorded as a publish too, which keeps the
     /// nonce of the send from being reused.
     ///
@@ -1493,8 +1493,8 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`TxManagerError::NoAnswer`] when the publish timed out or failed in
-    /// transport after the request may have reached the node (see
+    /// Returns [`TxManagerError::NoAnswer`] when the node may hold the transaction but
+    /// the caller received no admission decision (see
     /// [`RpcErrorClassifier::is_unanswered`]), and the classified error on any other
     /// publication failure.
     pub async fn publish_tx(
@@ -2321,7 +2321,7 @@ mod tests {
         server.await.unwrap();
     }
 
-    /// How the HTTP server of [`publish_tx_without_a_json_rpc_answer`] treats the publish.
+    /// How the HTTP server of [`publish_tx_without_a_decision`] treats the publish.
     #[derive(Debug, Clone, Copy)]
     enum PublishFate {
         /// The server reads the request and closes the connection.
@@ -2330,23 +2330,32 @@ mod tests {
         NeverAnswered,
         /// The server answers with this HTTP status and no JSON-RPC body.
         Status(&'static str),
+        /// A JSON-RPC error on a successful HTTP response.
+        RpcError(&'static str),
         /// The server stops listening, so the connection is refused.
         ConnectionRefused,
     }
 
-    /// A publish without a JSON-RPC answer that may have reached the node, because the
-    /// connection closed, the network timeout expired or a gateway lost the answer, is
-    /// recorded as a publish, so the send keeps its nonce and the mempool deadline no
-    /// longer applies. A refused connection or an HTTP refusal never reached the node: it
-    /// is a plain RPC error.
+    /// An uncertain publication keeps the nonce and disables the mempool deadline.
     #[rstest]
     #[case::connection_closed(PublishFate::ConnectionClosed, true)]
     #[case::timed_out(PublishFate::NeverAnswered, true)]
+    #[case::unknown(PublishFate::RpcError(r#"{"code":-32002,"message":"no verdict","data":{"status":"unknown","reason":"timeout"}}"#), true)]
+    #[case::unrelated_resource_error(
+        PublishFate::RpcError(r#"{"code":-32002,"message":"resource unavailable"}"#),
+        false
+    )]
+    #[case::different_code(
+        PublishFate::RpcError(
+            r#"{"code":-32000,"message":"server error","data":{"status":"unknown"}}"#
+        ),
+        false
+    )]
     #[case::gateway_timeout(PublishFate::Status("504 Gateway Timeout"), true)]
     #[case::unavailable(PublishFate::Status("503 Service Unavailable"), false)]
     #[case::connection_refused(PublishFate::ConnectionRefused, false)]
     #[tokio::test]
-    async fn publish_tx_without_a_json_rpc_answer(
+    async fn publish_tx_without_a_decision(
         #[case] fate: PublishFate,
         #[case] may_have_reached_the_node: bool,
     ) {
@@ -2362,6 +2371,10 @@ mod tests {
             let (mut stream, _) = listener.accept().await.unwrap();
             read_http_request(&mut stream).await;
             match fate {
+                PublishFate::RpcError(error) => {
+                    let body = format!(r#"{{"jsonrpc":"2.0","id":1,"error":{error}}}"#);
+                    write_http_response(&mut stream, "200 OK", &body).await;
+                }
                 PublishFate::NeverAnswered => std::future::pending::<()>().await,
                 PublishFate::Status(status) => write_http_response(&mut stream, status, "").await,
                 PublishFate::ConnectionClosed | PublishFate::ConnectionRefused => {}
@@ -2388,7 +2401,7 @@ mod tests {
             assert!(send_state.has_published());
             assert_eq!(send_state.critical_error_at(Duration::from_secs(1)), None);
         } else {
-            assert_eq!(result, Err(TxManagerError::Rpc("transport request failed".into())));
+            assert!(matches!(result, Err(TxManagerError::Rpc(_))));
             assert!(!send_state.has_published());
             assert_eq!(
                 send_state.critical_error_at(Duration::from_secs(1)),

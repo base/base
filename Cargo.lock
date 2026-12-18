@@ -2879,6 +2879,8 @@ dependencies = [
  "base-docs",
  "base-execution-chainspec",
  "base-execution-cli",
+ "base-mempool-check",
+ "base-mempool-ingress",
  "base-node-core",
  "base-node-runner",
  "base-observability-events",
@@ -3195,6 +3197,8 @@ dependencies = [
  "base-builder-metering",
  "base-bundles",
  "base-execution-cli",
+ "base-mempool-check",
+ "base-mempool-rpc",
  "base-node-core",
  "base-observability-events",
  "clap",
@@ -3245,6 +3249,12 @@ dependencies = [
  "base-execution-rpc",
  "base-execution-trie",
  "base-execution-txpool",
+ "base-mempool",
+ "base-mempool-actor",
+ "base-mempool-check",
+ "base-mempool-ingress",
+ "base-mempool-reth",
+ "base-mempool-rpc",
  "base-metrics",
  "base-node-core",
  "base-node-runner",
@@ -3289,6 +3299,7 @@ dependencies = [
  "reth-node-api",
  "reth-node-builder",
  "reth-node-core",
+ "reth-node-metrics",
  "reth-payload-builder",
  "reth-payload-builder-primitives",
  "reth-payload-primitives",
@@ -4566,6 +4577,10 @@ dependencies = [
  "base-execution-chainspec",
  "base-execution-evm",
  "base-execution-txpool",
+ "base-mempool",
+ "base-mempool-actor",
+ "base-mempool-check",
+ "base-mempool-rpc",
  "base-metrics",
  "base-observability-events",
  "base-test-utils",
@@ -4749,7 +4764,6 @@ dependencies = [
  "alloy-primitives",
  "alloy-signer 2.5.0",
  "alloy-signer-local 2.5.0",
- "alloy-sol-types",
  "async-trait",
  "base-bundles",
  "base-common-chains",
@@ -4761,6 +4775,8 @@ dependencies = [
  "base-execution-base-tx",
  "base-execution-chainspec",
  "base-execution-evm",
+ "base-mempool-check",
+ "base-mempool-rpc",
  "base-metrics",
  "base-observability-events",
  "base-precompile-storage",
@@ -4929,7 +4945,7 @@ dependencies = [
  "base-common-consensus",
  "base-common-network",
  "base-common-precompiles",
- "base-execution-txpool",
+ "base-mempool-rpc",
  "eyre",
  "futures",
  "httpmock",
@@ -4950,6 +4966,132 @@ dependencies = [
  "tracing-indicatif",
  "tracing-subscriber",
  "url",
+]
+
+[[package]]
+name = "base-mempool"
+version = "0.0.0"
+dependencies = [
+ "alloy-eips 2.5.0",
+ "alloy-primitives",
+ "proptest",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "base-mempool-actor"
+version = "0.0.0"
+dependencies = [
+ "alloy-eips 2.5.0",
+ "alloy-primitives",
+ "base-mempool",
+ "base-mempool-check",
+ "base-metrics",
+ "base-observability-events",
+ "chrono",
+ "metrics",
+ "parking_lot",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "base-mempool-check"
+version = "0.0.0"
+dependencies = [
+ "alloy-consensus 2.5.0",
+ "alloy-eips 2.5.0",
+ "alloy-primitives",
+ "alloy-sol-types",
+ "base-common-base-tx",
+ "base-common-chains",
+ "base-common-consensus",
+ "base-common-evm",
+ "base-common-flz",
+ "base-common-genesis",
+ "base-common-l1-fees",
+ "base-execution-base-tx",
+ "base-mempool",
+ "revm",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "base-mempool-ingress"
+version = "0.0.0"
+dependencies = [
+ "alloy-primitives",
+ "base-health",
+ "base-mempool-check",
+ "base-mempool-rpc",
+ "base-metrics",
+ "base-observability-events",
+ "eyre",
+ "jsonrpsee",
+ "metrics",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tower 0.5.3",
+ "tracing",
+ "url",
+]
+
+[[package]]
+name = "base-mempool-reth"
+version = "0.0.0"
+dependencies = [
+ "alloy-consensus 2.5.0",
+ "alloy-eips 2.5.0",
+ "alloy-primitives",
+ "base-common-chains",
+ "base-common-consensus",
+ "base-common-evm",
+ "base-common-genesis",
+ "base-execution-chainspec",
+ "base-execution-evm",
+ "base-mempool",
+ "base-mempool-actor",
+ "base-mempool-check",
+ "futures",
+ "reth-chain-state",
+ "reth-chainspec",
+ "reth-primitives-traits",
+ "reth-provider",
+ "reth-storage-api",
+ "reth-tasks",
+ "revm",
+ "thiserror 2.0.21",
+ "tokio-stream",
+ "tracing",
+]
+
+[[package]]
+name = "base-mempool-rpc"
+version = "0.0.0"
+dependencies = [
+ "alloy-consensus 2.5.0",
+ "alloy-primitives",
+ "alloy-signer 2.5.0",
+ "alloy-signer-local 2.5.0",
+ "async-trait",
+ "base-common-consensus",
+ "base-mempool",
+ "base-mempool-actor",
+ "base-mempool-check",
+ "base-metrics",
+ "base-observability-events",
+ "hostname",
+ "jsonrpsee",
+ "metrics",
+ "revm",
+ "rstest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -6305,6 +6447,9 @@ dependencies = [
  "base-execution-rpc",
  "base-execution-txpool",
  "base-load-tests",
+ "base-mempool-check",
+ "base-mempool-ingress",
+ "base-mempool-rpc",
  "base-node-core",
  "base-node-runner",
  "base-proof-zk-backend",
@@ -6527,10 +6672,15 @@ dependencies = [
  "base-common-chains",
  "base-common-consensus",
  "base-common-genesis",
+ "base-common-rpc-types",
+ "base-execution-base-tx-rpc",
  "base-execution-chainspec",
  "base-execution-evm",
  "base-execution-rpc",
  "base-execution-txpool",
+ "base-mempool-actor",
+ "base-mempool-check",
+ "base-mempool-rpc",
  "base-node-runner",
  "base-observability-events",
  "base-test-utils",
@@ -6541,6 +6691,7 @@ dependencies = [
  "metrics-util",
  "reth-chainspec",
  "reth-provider",
+ "reth-rpc-eth-api",
  "reth-rpc-eth-types",
  "reth-rpc-server-types",
  "reth-storage-api",
