@@ -175,7 +175,9 @@ impl SpanBatchTransactions {
     /// Decode the transaction signatures from a reader (excluding `v` field).
     pub fn decode_tx_sigs(&mut self, r: &mut &[u8]) -> Result<(), SpanBatchError> {
         let y_parity_bits = SpanBatchBits::decode(r, self.total_block_tx_count as usize)?;
-        let mut sigs = Vec::with_capacity(self.total_block_tx_count as usize);
+        // Reserve no more signatures than the remaining input can hold, so a truncated batch
+        // that declares many transactions cannot force a large allocation before it fails.
+        let mut sigs = Vec::with_capacity((self.total_block_tx_count as usize).min(r.len() / 64));
         for i in 0..self.total_block_tx_count {
             let y_parity = y_parity_bits.get_bit(i as usize).expect("same length");
             if r.len() < 64 {
@@ -192,7 +194,8 @@ impl SpanBatchTransactions {
 
     /// Decode the transaction nonces from a reader.
     pub fn decode_tx_nonces(&mut self, r: &mut &[u8]) -> Result<(), SpanBatchError> {
-        let mut nonces = Vec::with_capacity(self.total_block_tx_count as usize);
+        // Each nonce is a uvarint of at least one byte.
+        let mut nonces = Vec::with_capacity((self.total_block_tx_count as usize).min(r.len()));
         for _ in 0..self.total_block_tx_count {
             let (nonce, remaining) = unsigned_varint::decode::u64(r)
                 .map_err(|_| SpanBatchError::Decoding(SpanDecodingError::TxNonces))?;
@@ -205,7 +208,8 @@ impl SpanBatchTransactions {
 
     /// Decode the transaction gas limits from a reader.
     pub fn decode_tx_gases(&mut self, r: &mut &[u8]) -> Result<(), SpanBatchError> {
-        let mut gases = Vec::with_capacity(self.total_block_tx_count as usize);
+        // Each gas limit is a uvarint of at least one byte.
+        let mut gases = Vec::with_capacity((self.total_block_tx_count as usize).min(r.len()));
         for _ in 0..self.total_block_tx_count {
             let (gas, remaining) = unsigned_varint::decode::u64(r)
                 .map_err(|_| SpanBatchError::Decoding(SpanDecodingError::TxNonces))?;
@@ -218,9 +222,9 @@ impl SpanBatchTransactions {
 
     /// Decode the `to` addresses of the transactions from a reader.
     pub fn decode_tx_tos(&mut self, r: &mut &[u8]) -> Result<(), SpanBatchError> {
-        let mut tos = Vec::with_capacity(self.total_block_tx_count as usize);
-        let contract_creation_count = self.contract_creation_count();
-        for _ in 0..(self.total_block_tx_count - contract_creation_count) {
+        let to_count = self.total_block_tx_count - self.contract_creation_count();
+        let mut tos = Vec::with_capacity((to_count as usize).min(r.len() / 20));
+        for _ in 0..to_count {
             if r.len() < 20 {
                 return Err(SpanBatchError::Decoding(SpanDecodingError::InvalidTransactionData));
             }
