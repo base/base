@@ -10,7 +10,7 @@ use std::{
 
 use alloy_primitives::{
     Address, B256, TxHash, U256,
-    map::{HashMap, hash_map::Entry},
+    map::{HashMap, HashSet, hash_map::Entry},
 };
 use reth_transaction_pool::{
     BestTransactions, BestTransactionsAttributes, EthPoolTransaction, PoolTransaction,
@@ -95,11 +95,37 @@ where
     fn limit_gas(&mut self, _gas: u64) {}
 }
 
-/// A woken dormant transaction followed by the rest of its lane, in nonce order.
-pub type WokenLane<T> = (Arc<ValidPoolTransaction<T>>, Vec<Arc<ValidPoolTransaction<T>>>);
+/// The dormant transactions a commit that wrote the given state may satisfy: nonce-free
+/// transactions and lane roots. Reading them leaves the pool unchanged.
+pub type DormancyWake<T> =
+    Box<dyn Fn(&EvmState) -> Vec<Arc<ValidPoolTransaction<T>>> + Send + Sync>;
 
-/// Wakes the dormant transactions a commit that wrote the given state may satisfy.
-pub type DormancyWake<T> = Box<dyn Fn(&EvmState) -> Vec<WokenLane<T>> + Send + Sync>;
+/// The rest of a woken root's lane as the pool holds it now, in nonce order, or `None` when the
+/// root no longer heads its lane and is not offered.
+pub type WokenRun<T> = Box<
+    dyn Fn(&Arc<ValidPoolTransaction<T>>) -> Option<Vec<Arc<ValidPoolTransaction<T>>>>
+        + Send
+        + Sync,
+>;
+
+/// How a build offers dormant transactions that may hold again: those the pool already found
+/// woken when the build started, a commit wake, and the lookup of each one's lane.
+pub struct DormancyWakes<T: PoolTransaction> {
+    /// Dormant transactions woken before the build started, which it offers from the start.
+    pub pending: Vec<Arc<ValidPoolTransaction<T>>>,
+    /// Finds the dormant transactions each commit may satisfy.
+    pub wake: DormancyWake<T>,
+    /// Reads a woken root's lane once the build reaches it.
+    pub run: WokenRun<T>,
+}
+
+impl<T: PoolTransaction> std::fmt::Debug for DormancyWakes<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DormancyWakes")
+            .field("pending", &self.pending.len())
+            .finish_non_exhaustive()
+    }
+}
 
 /// A transaction pool that can create lane-aware parkable best iterators.
 pub trait ParkableTransactionPool: TransactionPool
@@ -154,6 +180,13 @@ where
     ready: HashMap<TxHash, (Arc<ValidPoolTransaction<T>>, Option<BestTransactionLane>)>,
     ready_heap: BinaryHeap<(BestTransactionPriority<O::PriorityValue>, TxHash)>,
     wake: Option<DormancyWake<T>>,
+    run: Option<WokenRun<T>>,
+    /// Woken dormant roots by priority. A root moves into the ready set with its lane only
+    /// once it is the best candidate, so a wake costs a priority per root, not its lane.
+    woken: BinaryHeap<(BestTransactionPriority<O::PriorityValue>, usize)>,
+    woken_roots: Vec<Arc<ValidPoolTransaction<T>>>,
+    /// Roots offered so far, so a root woken twice is offered once.
+    woken_seen: HashSet<TxHash>,
     /// The block's remaining gas, shared with the sources that skip what cannot fit.
     gas_left: Option<Arc<AtomicU64>>,
 }
@@ -192,6 +225,10 @@ where
             ready: HashMap::default(),
             ready_heap: BinaryHeap::new(),
             wake: None,
+            run: None,
+            woken: BinaryHeap::new(),
+            woken_roots: Vec::new(),
+            woken_seen: HashSet::default(),
             gas_left: None,
         }
     }
@@ -203,10 +240,36 @@ where
         self
     }
 
-    /// Offers the dormant transactions `wake` returns for each commit.
-    pub fn with_dormancy_wake(mut self, wake: Option<DormancyWake<T>>) -> Self {
-        self.wake = wake;
+    /// Offers the dormant transactions `wakes` holds and those each commit wakes.
+    pub fn with_dormancy_wakes(mut self, wakes: Option<DormancyWakes<T>>) -> Self {
+        if let Some(wakes) = wakes {
+            self.wake = Some(wakes.wake);
+            self.run = Some(wakes.run);
+            self.offer_woken(wakes.pending);
+        }
         self
+    }
+
+    /// Adds woken dormant roots, each once, to the woken heap.
+    fn offer_woken(&mut self, roots: Vec<Arc<ValidPoolTransaction<T>>>) {
+        for root in roots {
+            if !self.woken_seen.insert(*root.hash()) {
+                continue;
+            }
+            let priority = self.priority(&root);
+            self.woken.push((priority, self.woken_roots.len()));
+            self.woken_roots.push(root);
+        }
+    }
+
+    /// Moves the best woken root, with its lane as the pool holds it now, into the ready set.
+    fn release_woken(&mut self) {
+        let Some((_, index)) = self.woken.pop() else { return };
+        let root = Arc::clone(&self.woken_roots[index]);
+        let run = self.run.as_ref().map_or_else(|| Some(Vec::new()), |run| run(&root));
+        if let Some(run) = run {
+            self.inject(root, run);
+        }
     }
 
     /// Offers a transaction the source never yielded, followed in its lane by `run`, as if it had
@@ -389,6 +452,18 @@ where
     fn next(&mut self) -> Option<Self::Item> {
         self.fill_source_head();
 
+        // A woken root joins the ready set once nothing else outranks it.
+        while let Some(woken) = self.woken.peek().map(|(priority, _)| priority.clone()) {
+            let source = self.source_head.as_ref().map(|(source, _)| self.priority(source));
+            let ready = self.ready_priority().cloned();
+            if source.is_some_and(|source| source > woken)
+                || ready.is_some_and(|ready| ready > woken)
+            {
+                break;
+            }
+            self.release_woken();
+        }
+
         let ready_priority = self.ready_priority().cloned();
         let source_priority = self.source_head.as_ref().map(|(source, _)| self.priority(source));
         let take_ready = match (source_priority, ready_priority) {
@@ -491,9 +566,7 @@ where
         let Some(wake) = &self.wake else { return false };
         let woken = wake(state);
         let any = !woken.is_empty();
-        for (transaction, run) in woken {
-            self.inject(transaction, run);
-        }
+        self.offer_woken(woken);
         any
     }
 }
@@ -833,5 +906,59 @@ mod tests {
         })
         .collect();
         assert_eq!(rest, vec![*late.hash(), *children[0].hash(), *children[1].hash()]);
+    }
+
+    /// Woken dormant roots join the build in exact priority order among the source's candidates:
+    /// those woken before the build and those a commit wakes, each with the lane behind it read
+    /// only once it is reached, and a root woken twice offered once.
+    #[test]
+    fn woken_roots_interleave_with_the_source_by_priority() {
+        let source_signer = PrivateKeySigner::random();
+        let high = transaction(&source_signer, U256::from(1), 0, 90);
+        let low = transaction(&PrivateKeySigner::random(), U256::from(1), 0, 10);
+        let pending_signer = PrivateKeySigner::random();
+        let pending = transaction(&pending_signer, U256::from(1), 0, 70);
+        let pending_tail = transaction(&pending_signer, U256::from(1), 1, 5);
+        let woken = transaction(&PrivateKeySigner::random(), U256::from(1), 0, 50);
+        let stale = transaction(&PrivateKeySigner::random(), U256::from(1), 0, 60);
+
+        let runs_read = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reads = Arc::clone(&runs_read);
+        let (tail, stale_hash, woken_root) =
+            (Arc::clone(&pending_tail), *stale.hash(), Arc::clone(&woken));
+        let wakes = DormancyWakes {
+            pending: vec![Arc::clone(&pending), Arc::clone(&stale)],
+            wake: Box::new(move |_: &EvmState| {
+                vec![Arc::clone(&woken_root), Arc::clone(&woken_root)]
+            }),
+            run: Box::new(move |root: &Arc<ValidPoolTransaction<BasePooledTransaction>>| {
+                reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                // The stale root no longer heads its lane.
+                (*root.hash() != stale_hash).then(|| {
+                    if root.sender() == tail.sender() {
+                        vec![Arc::clone(&tail)]
+                    } else {
+                        Vec::new()
+                    }
+                })
+            }),
+        };
+        let inner = StaticBestTransactions::new(vec![Arc::clone(&high), Arc::clone(&low)]);
+        let mut best = ParkedBestTransactions::new(inner, BaseOrdering::coinbase_tip(), 0)
+            .with_dormancy_wakes(Some(wakes));
+
+        let next = |best: &mut ParkedBestTransactions<_, _, _>| {
+            let transaction = best.next().expect("a candidate is left");
+            best.mark_committed(&transaction);
+            *transaction.hash()
+        };
+        assert_eq!(next(&mut best), *high.hash());
+        assert_eq!(runs_read.load(std::sync::atomic::Ordering::Relaxed), 0, "no lane read yet");
+        assert_eq!(next(&mut best), *pending.hash());
+        assert!(best.wake_by_state(&EvmState::default()));
+        assert_eq!(next(&mut best), *woken.hash(), "the stale root at 60 is skipped");
+        assert_eq!(next(&mut best), *low.hash());
+        assert_eq!(next(&mut best), *pending_tail.hash());
+        assert!(best.next().is_none(), "the twice-woken root is offered once");
     }
 }

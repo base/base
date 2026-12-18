@@ -47,11 +47,11 @@ use tracing::{debug, warn};
 
 use crate::{
     Admission, BasePooledTx, BaseTransactionValidator, DormancyAdvance, DormancyBuild,
-    DormancyWake, FeeCaps, GuardLimits, GuardMetrics, InvalidationCause, InvalidationKey,
-    LimitRejection, MempoolGuard, ParkableBestTransactions, ParkableTransactionPool,
-    ParkedBestTransactions, PoolStore, PredicateContext, StateDiffInvalidation, UnixMillis,
-    ValidityPoolFullReason, ValidityPoolLimits, ValidityPoolMetrics, ValidityPredicateEvaluation,
-    WokenLane,
+    DormancyWake, DormancyWakes, FeeCaps, GuardLimits, GuardMetrics, InvalidationCause,
+    InvalidationKey, LimitRejection, MempoolGuard, ParkableBestTransactions,
+    ParkableTransactionPool, ParkedBestTransactions, PoolStore, PredicateContext,
+    StateDiffInvalidation, UnixMillis, ValidityPoolFullReason, ValidityPoolLimits,
+    ValidityPoolMetrics, ValidityPredicateEvaluation, WokenRun,
     best::{BridgedDescendants, MergeBestTransactions},
     two_d_nonce_pool::{
         Bid, InsertOutcome, LaneCursor, LaneId, LaneUpdate, SidecarLimits, TwoDNoncePool,
@@ -1899,33 +1899,22 @@ where
         moved.notify_all();
     }
 
-    /// Wakes the dormant transactions a commit of build `build` that wrote
-    /// `state` may satisfy, each followed by the rest of its lane's pending
-    /// run and the standard transactions bridged behind it as the pool holds
-    /// them now. Only a commit that may wake something takes the validity
-    /// pool's write lock.
-    fn wake_dormant(&self, build: u64, state: &EvmState) -> Vec<WokenLane<T>> {
-        let affected = self.validity.pool.read().dormant_affected_by(state);
-        if affected.is_empty() {
-            return Vec::new();
-        }
-        let woken = self.validity.pool.write().wake_for_commit(build, &affected);
+    /// The rest of woken `root`'s lane as the pool holds it now: its validity pending run and the
+    /// standard transactions bridged behind it, or `None` when `root` no longer heads its lane.
+    fn woken_run(
+        &self,
+        root: &Arc<ValidPoolTransaction<T>>,
+    ) -> Option<Vec<Arc<ValidPoolTransaction<T>>>> {
+        let Some(lane_id) = Self::lane_id_of(&root.transaction) else {
+            return Some(Vec::new());
+        };
         let sidecar = self.sidecar.pool.read();
         let validity = self.validity.pool.read();
-        woken
-            .into_iter()
-            .filter_map(|root| {
-                let Some(lane_id) = Self::lane_id_of(&root.transaction) else {
-                    return Some((root, Vec::new()));
-                };
-                let validity_run = validity.pending_run_behind(&lane_id, &root)?;
-                let end = root.nonce().checked_add(1)?.checked_add(validity_run.len() as u64)?;
-                let standard_run =
-                    (end..).map_while(|nonce| self.standard_transaction(&sidecar, lane_id, nonce));
-                let run = validity_run.into_iter().chain(standard_run).collect();
-                Some((root, run))
-            })
-            .collect()
+        let validity_run = validity.pending_run_behind(&lane_id, root)?;
+        let end = root.nonce().checked_add(1)?.checked_add(validity_run.len() as u64)?;
+        let standard_run =
+            (end..).map_while(|nonce| self.standard_transaction(&sidecar, lane_id, nonce));
+        Some(validity_run.into_iter().chain(standard_run).collect())
     }
 
     /// The transaction the standard store owning `lane_id` holds at `nonce`,
@@ -2715,13 +2704,21 @@ where
         // mid-build waits for the next build instead of joining this one, unless
         // it follows a dormant transaction a commit wakes.
         merged.no_updates();
-        let wake = dormancy.map(|dormancy| {
-            let (pool, build) = (self.clone(), dormancy.id());
-            Box::new(move |state: &EvmState| pool.wake_dormant(build, state)) as DormancyWake<T>
+        let wakes = dormancy.map(|dormancy| {
+            let build = dormancy.id();
+            let (wake_pool, run_pool) = (self.clone(), self.clone());
+            DormancyWakes {
+                pending: self.validity.pool.read().pending_wakes(),
+                wake: Box::new(move |state: &EvmState| {
+                    wake_pool.validity.pool.read().woken_by_commit(build, state)
+                }) as DormancyWake<T>,
+                run: Box::new(move |root: &Arc<ValidPoolTransaction<T>>| run_pool.woken_run(root))
+                    as WokenRun<T>,
+            }
         });
         Box::new(
             ParkedBestTransactions::new(merged, self.ordering.clone(), base_fee)
-                .with_dormancy_wake(wake)
+                .with_dormancy_wakes(wakes)
                 .with_gas_left(gas_left),
         )
     }
@@ -2794,6 +2791,11 @@ pub const VALIDITY_CLASSIFIER_THREADS: usize = 6;
 /// the validity pool's write lock, so rounds stay short.
 pub const VALIDITY_CLASSIFIER_BATCH: usize = 4_096;
 
+/// Pending dormancy wakes the validity classifier makes ready per round, under the validity
+/// pool's write lock. Each costs a few microseconds, so a round holds the lock for a few
+/// milliseconds.
+pub const VALIDITY_WAKE_BATCH: usize = 2_048;
+
 /// How long the validity classifier sleeps when there is nothing to classify.
 pub const VALIDITY_CLASSIFIER_IDLE: Duration = Duration::from_millis(1);
 
@@ -2855,8 +2857,12 @@ where
         workers: &rayon::ThreadPool,
         max: usize,
     ) -> usize {
+        let drained = validity.write().drain_pending_wakes(VALIDITY_WAKE_BATCH);
         let batch = validity.read().classification_batch(max);
         let Some(batch) = batch else {
+            if drained > 0 {
+                return drained;
+            }
             let adopt = validity.read().classification().is_some_and(|c| c.unknown_len() > 0);
             if adopt && let Ok(head) = client.chain_info() {
                 validity
@@ -2894,7 +2900,7 @@ where
                 .collect()
         });
         validity.write().merge_classification(batch.generation, results);
-        count
+        count + drained
     }
 }
 
@@ -9743,9 +9749,10 @@ mod tests {
             assert_eq!(commit_all(&mut best), vec![root, arrival]);
         }
 
-        /// The canonical chain moving the tip while a build owns the index applies its wakes; the
+        /// The canonical chain moving the tip while a build owns the index applies its wakes. The
         /// build's seal then leaves its own parks ready, since they failed on a block the tip no
-        /// longer follows, and keeps what stayed dormant across the move.
+        /// longer follows. What the build only woke stays dormant: the canonical chain never wrote
+        /// what it read, so it still fails on the new tip.
         #[tokio::test]
         async fn an_advance_mid_build_keeps_the_index_and_drops_the_builds_parks() {
             let (pool, client) = build_integration_pool();
@@ -9758,8 +9765,12 @@ mod tests {
             let carried = add(&pool, gated(signed_1559(&funded_signer(&client), 0), later.clone()));
             let carried = carried.await;
             seal(&pool, 1, &[(woken, slot_is_one()), (carried, later)]);
+            // Ready when the build starts, and found failing by it.
+            let parked = gated(signed_1559(&funded_signer(&client), 0), slot_is_one());
+            let parked = add(&pool, parked).await;
             let mut build = begin(&pool, 2);
             let mut best = snapshot(&pool, &build);
+            assert_eq!(best.next().map(|transaction| *transaction.hash()), Some(parked));
 
             // Another node's block 2 on the tip becomes canonical, writing nothing watched.
             let foreign = BlockNumHash::new(2, B256::repeat_byte(0xf2));
@@ -9767,10 +9778,12 @@ mod tests {
             best.wake_by_state(&slot_written(SLOT));
             assert_eq!(commit_all(&mut best), vec![woken]);
 
+            build.park(parked, slot_is_one());
             build.park(woken, slot_is_one());
             build.seal(block_hash(2), Vec::new());
             let next = offered(&pool, &begin_on(&pool, foreign.hash, 3));
-            assert!(next.contains(&woken), "the build's own park failed off the tip");
+            assert!(next.contains(&parked), "the build's own park failed off the tip");
+            assert!(!next.contains(&woken), "the canonical chain never wrote its slot");
             assert!(!next.contains(&carried), "what stayed dormant across the move");
         }
 

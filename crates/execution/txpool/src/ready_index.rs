@@ -6,19 +6,18 @@
 //! maps; a snapshot clones their roots, and the build walks them lazily, so it only touches the
 //! transactions it actually considers.
 //!
-//! Priorities depend on the block's base fee, which changes between builds, so the maps are keyed
-//! by base-fee-independent upper bounds of [`UnifiedTipOrdering`](crate::UnifiedTipOrdering)
-//! priorities instead:
+//! Priorities depend on the block's base fee, so each head is placed by the pool's base fee in
+//! one of two tiers of [`UnifiedTipOrdering`](crate::UnifiedTipOrdering) priority:
 //!
-//! - **Uncapped**: a head whose priority fee fits under its fee cap at the pool's base fee, or a
-//!   backed coinbase tip, keyed by that bid. Its priority at any base fee is at most the bid.
-//! - **Capped**: every other head, keyed by its fee cap. Its priority at base fee `b` is at most
-//!   `max_fee - b`, so the order of fee caps is the order of the bounds at every base fee.
+//! - **Uncapped**: a head whose priority fee fits under its fee cap at the base fee, or a backed
+//!   coinbase tip that can pay it, keyed by that bid, which is its priority.
+//! - **Capped**: every other head, keyed by its fee cap. Its priority is `max_fee - base_fee`, so
+//!   the order of fee caps is the order of priorities, and a fee cap below the base fee has none.
 //!
-//! [`ReadyIndexBest`] merges both maps by bound and takes a head only once its real priority at
-//! the build's base fee is at least every remaining bound, so it yields exactly the order a
-//! full snapshot sorted by real priority would. Keying each head by its tier at the pool's base
-//! fee keeps the bounds tight, so few heads are taken out of order.
+//! A change of the pool's base fee moves only the heads whose tier it changes, which an index by
+//! the base fee at which each head switches finds directly. [`ReadyIndexBest`] merges the maps by
+//! key at that base fee, which yields exactly the order a full snapshot sorted by priority would;
+//! a build at any other base fee takes the full snapshot instead.
 //!
 //! Each tier is further split by the head's gas limit into [`GAS_BUCKETS`]. A build tells the
 //! walk how much gas its block has left; a bucket whose smallest gas limit exceeds that holds
@@ -26,7 +25,7 @@
 
 use std::{
     cmp::Reverse,
-    collections::BinaryHeap,
+    collections::{BTreeSet, BinaryHeap},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering as AtomicOrdering},
@@ -35,7 +34,7 @@ use std::{
 };
 
 use alloy_primitives::{
-    B256, TxHash, U256,
+    Address, B256, TxHash, U256,
     map::{HashMap, HashSet},
 };
 use imbl::OrdMap;
@@ -75,7 +74,7 @@ pub(crate) const fn gas_bucket(gas_limit: u64) -> usize {
 }
 
 /// What a ready entry stands for: a lane's pending run, or one nonce-free transaction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ReadyId {
     /// A lane, by `(sender, nonce key)`.
     Lane(LaneId),
@@ -128,31 +127,48 @@ enum Placement {
 }
 
 impl Placement {
+    /// The highest base fee at which `head` is uncapped: its priority at any base fee up to this
+    /// one is its bid, and above it the base fee caps it or it cannot pay. `None` when the base
+    /// fee always caps it.
+    fn threshold<T: BasePooledTx>(head: &ValidPoolTransaction<T>) -> Option<u128> {
+        let transaction = &head.transaction;
+        let max_fee = transaction.max_fee_per_gas();
+        if transaction.coinbase_tip().is_some() && transaction.coinbase_tip_backed() {
+            return Some(max_fee);
+        }
+        // Without a separate priority fee the whole margin above the base fee is the tip, which
+        // the base fee therefore always caps.
+        max_fee.checked_sub(transaction.max_priority_fee_per_gas()?)
+    }
+
     /// The placement of a head at the pool's `base_fee`, mirroring
-    /// [`UnifiedTipOrdering`](crate::UnifiedTipOrdering).
+    /// [`UnifiedTipOrdering`](crate::UnifiedTipOrdering): uncapped, keyed by its bid, up to its
+    /// threshold, and capped, keyed by its fee cap, above it. A capped head's key orders its
+    /// priority `max_fee - base_fee` exactly, and one whose fee cap is below the base fee has none.
     fn of<T: BasePooledTx>(head: &ValidPoolTransaction<T>, base_fee: u64) -> Self {
         let transaction = &head.transaction;
         let predicates = transaction.validity_conditions().len();
         let timestamp = Reverse(head.timestamp);
         let hash = *head.hash();
-        if let Some(tip) = transaction.coinbase_tip().filter(|_| transaction.coinbase_tip_backed())
-        {
-            let bid = UnifiedTipPriority::new(tip, transaction.gas_limit(), predicates);
+        if Self::threshold(head).is_some_and(|threshold| u128::from(base_fee) <= threshold) {
+            let priority_fee = || {
+                UnifiedTipPriority::new(
+                    U256::from(transaction.max_priority_fee_per_gas().unwrap_or_default()),
+                    1,
+                    predicates,
+                )
+            };
+            let bid = transaction
+                .coinbase_tip()
+                .filter(|_| transaction.coinbase_tip_backed())
+                .map_or_else(priority_fee, |tip| {
+                    UnifiedTipPriority::new(tip, transaction.gas_limit(), predicates)
+                });
             return Self::Uncapped(UncappedKey { bid, timestamp, hash });
         }
         let max_fee = transaction.max_fee_per_gas();
-        // Without a separate priority fee the whole margin above the base fee is the tip, which
-        // the base fee therefore always caps.
-        let priority_fee = transaction.max_priority_fee_per_gas().unwrap_or(u128::MAX);
-        let uncapped =
-            max_fee.checked_sub(u128::from(base_fee)).is_some_and(|margin| priority_fee <= margin);
-        if uncapped {
-            let bid = UnifiedTipPriority::new(U256::from(priority_fee), 1, predicates);
-            Self::Uncapped(UncappedKey { bid, timestamp, hash })
-        } else {
-            let predicates = Reverse(u32::try_from(predicates).unwrap_or(u32::MAX));
-            Self::Capped(CappedKey { max_fee, predicates, timestamp, hash })
-        }
+        let predicates = Reverse(u32::try_from(predicates).unwrap_or(u32::MAX));
+        Self::Capped(CappedKey { max_fee, predicates, timestamp, hash })
     }
 }
 
@@ -162,6 +178,7 @@ struct Indexed<T: BasePooledTx> {
     run: Arc<ReadyRun<T>>,
     placement: Placement,
     bucket: usize,
+    threshold: Option<u128>,
 }
 
 type Uncapped<T> = OrdMap<UncappedKey, Arc<ReadyRun<T>>>;
@@ -173,6 +190,10 @@ pub struct ReadyIndex<T: BasePooledTx> {
     uncapped: Vec<Uncapped<T>>,
     capped: Vec<Capped<T>>,
     entries: HashMap<ReadyId, Indexed<T>>,
+    /// Uncapped entries by threshold, to cap those a rising base fee passes.
+    uncapped_thresholds: BTreeSet<(u128, ReadyId)>,
+    /// Capped entries with a threshold, to uncap those a falling base fee reaches.
+    capped_thresholds: BTreeSet<(u128, ReadyId)>,
     base_fee: u64,
 }
 
@@ -182,6 +203,8 @@ impl<T: BasePooledTx> Default for ReadyIndex<T> {
             uncapped: vec![OrdMap::new(); GAS_BUCKETS.len()],
             capped: vec![OrdMap::new(); GAS_BUCKETS.len()],
             entries: HashMap::default(),
+            uncapped_thresholds: BTreeSet::new(),
+            capped_thresholds: BTreeSet::new(),
             base_fee: 0,
         }
     }
@@ -206,10 +229,38 @@ impl<T: BasePooledTx> ReadyIndex<T> {
         self.entries.is_empty()
     }
 
-    /// Records the pool's base fee, which places runs indexed from now on. Runs placed at an
-    /// earlier one stay where they are: their keys remain upper bounds, only looser.
-    pub const fn set_base_fee(&mut self, base_fee: u64) {
-        self.base_fee = base_fee;
+    /// The base fee the index places its runs at; a walk at another one cannot use it.
+    pub const fn base_fee(&self) -> u64 {
+        self.base_fee
+    }
+
+    /// Re-places the runs whose tier changes at the pool's new `base_fee`: those a rise caps and
+    /// those a fall uncaps. Each run crosses at most once per direction of change.
+    pub fn set_base_fee(&mut self, base_fee: u64) {
+        let previous = std::mem::replace(&mut self.base_fee, base_fee);
+        let base_fee = u128::from(base_fee);
+        let crossing: Vec<ReadyId> = if base_fee > u128::from(previous) {
+            self.uncapped_thresholds
+                .range(..(base_fee, ReadyId::Lane((Address::ZERO, U256::ZERO))))
+                .map(|(_, id)| *id)
+                .collect()
+        } else {
+            self.capped_thresholds
+                .range((base_fee, ReadyId::Lane((Address::ZERO, U256::ZERO)))..)
+                .map(|(_, id)| *id)
+                .collect()
+        };
+        for id in crossing {
+            if let Some(indexed) = self.entries.get(&id) {
+                let run = ReadyRun {
+                    id,
+                    head: Arc::clone(&indexed.run.head),
+                    tail: indexed.run.tail.clone(),
+                };
+                self.remove(&id);
+                self.set(run);
+            }
+        }
     }
 
     /// Makes `run` the ready run of its id, replacing what the id held, unless that already is the
@@ -217,6 +268,7 @@ impl<T: BasePooledTx> ReadyIndex<T> {
     pub fn set(&mut self, run: ReadyRun<T>) {
         let placement = Placement::of(&run.head, self.base_fee);
         let bucket = gas_bucket(run.head.transaction.gas_limit());
+        let threshold = Placement::threshold(&run.head);
         if let Some(existing) = self.entries.get(&run.id)
             && existing.run.same_members(&run)
             && existing.placement == placement
@@ -228,19 +280,39 @@ impl<T: BasePooledTx> ReadyIndex<T> {
         self.remove(&id);
         let run = Arc::new(run);
         match &placement {
-            Placement::Uncapped(key) => self.uncapped[bucket].insert(key.clone(), Arc::clone(&run)),
-            Placement::Capped(key) => self.capped[bucket].insert(key.clone(), Arc::clone(&run)),
-        };
-        self.entries.insert(id, Indexed { run, placement, bucket });
+            Placement::Uncapped(key) => {
+                self.uncapped[bucket].insert(key.clone(), Arc::clone(&run));
+                if let Some(threshold) = threshold {
+                    self.uncapped_thresholds.insert((threshold, id));
+                }
+            }
+            Placement::Capped(key) => {
+                self.capped[bucket].insert(key.clone(), Arc::clone(&run));
+                if let Some(threshold) = threshold {
+                    self.capped_thresholds.insert((threshold, id));
+                }
+            }
+        }
+        self.entries.insert(id, Indexed { run, placement, bucket, threshold });
     }
 
     /// Removes the ready run of `id`, if any.
     pub fn remove(&mut self, id: &ReadyId) {
         let Some(indexed) = self.entries.remove(id) else { return };
         match indexed.placement {
-            Placement::Uncapped(key) => self.uncapped[indexed.bucket].remove(&key),
-            Placement::Capped(key) => self.capped[indexed.bucket].remove(&key),
-        };
+            Placement::Uncapped(key) => {
+                self.uncapped[indexed.bucket].remove(&key);
+                if let Some(threshold) = indexed.threshold {
+                    self.uncapped_thresholds.remove(&(threshold, *id));
+                }
+            }
+            Placement::Capped(key) => {
+                self.capped[indexed.bucket].remove(&key);
+                if let Some(threshold) = indexed.threshold {
+                    self.capped_thresholds.remove(&(threshold, *id));
+                }
+            }
+        }
     }
 
     /// Whether `id` holds exactly the members of `run`.

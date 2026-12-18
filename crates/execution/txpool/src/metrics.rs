@@ -119,6 +119,8 @@ base_metrics::define_metrics! {
     #[describe("Builds that started off the dormancy tip and waited for the canonical feed to move it there, labeled by whether it did in time")]
     #[label(name = "outcome", default = ["caught_up", "timed_out"])]
     dormancy_tip_waits: counter,
+    #[describe("Dormant validity transactions woken and waiting for the classifier to make them ready; the owning build offers them meanwhile")]
+    dormancy_pending_wakes: gauge,
 }
 
 impl ValidityPoolMetrics {

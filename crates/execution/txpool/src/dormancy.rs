@@ -130,6 +130,10 @@ pub(crate) struct Dormancy {
     not_equal_heights: B256Set,
     /// The parent of the block the owning build builds.
     pub build_parent: Option<B256>,
+    /// Dormant transactions that may hold again and wait to be made ready, oldest first. They
+    /// stay in the index, and the owning build offers them, until a drain makes them ready;
+    /// entries no longer in the index are skipped.
+    pub pending: Vec<TxHash>,
     /// The last block this node sealed; `None` before a seal and after a discard.
     pub tip: Option<BlockNumHash>,
     /// The build that owns the index.
@@ -162,6 +166,8 @@ impl Dormancy {
         predicate: ValidityPredicate,
         height: u64,
     ) {
+        // Parked again under a new predicate, as a build re-parks a woken transaction.
+        self.remove(hash);
         let release = match &predicate {
             ValidityPredicate::BlockNumber { op: ValidityOperator::NotEqual, .. } => {
                 Some(height.saturating_add(1))
@@ -212,6 +218,7 @@ impl Dormancy {
         self.index = ParkedPredicateIndex::default();
         self.block_releases.clear();
         self.not_equal_heights.clear();
+        self.pending.clear();
         self.lanes.clear();
         self.entries.drain().map(|(_, (slot, _))| slot).collect()
     }
@@ -235,6 +242,16 @@ impl Dormancy {
             affected.extend(self.not_equal_heights.iter().copied());
         }
         affected
+    }
+
+    /// The dormant transactions moving between two states that differ by `writes` may satisfy.
+    pub(crate) fn affected_by_writes(&self, writes: &[AccountWrite]) -> Vec<TxHash> {
+        self.index.affected_by_writes(writes).affected_transactions
+    }
+
+    /// Whether `hash` is in the index.
+    pub(crate) fn contains(&self, hash: &TxHash) -> bool {
+        self.entries.contains_key(hash)
     }
 
     /// The dormant transactions the writes `transitions` hold may satisfy.
