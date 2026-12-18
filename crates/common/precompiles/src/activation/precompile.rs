@@ -1,8 +1,11 @@
 //! Precompile entry point for the activation registry.
 
+#[cfg(feature = "revm")]
 use alloy_evm::precompiles::{DynPrecompile, PrecompilesMap};
+#[cfg(feature = "revm")]
 use base_common_genesis::BaseUpgrade;
 
+#[cfg(feature = "revm")]
 use crate::{
     ActivationAdminConfig, ActivationRegistryStorage, NoopPrecompileCallObserver,
     PrecompileCallObserver, UpgradeGatedStorageFeatures, macros::base_precompile,
@@ -15,7 +18,10 @@ pub struct ActivationRegistry;
 impl ActivationRegistry {
     /// Precompile identifier reported to the execution engine.
     pub const ID: &'static str = "ActivationRegistry";
+}
 
+#[cfg(feature = "revm")]
+impl ActivationRegistry {
     /// Installs the activation registry precompile with an explicit admin configuration.
     pub fn install_with_config(
         precompiles: &mut PrecompilesMap,
@@ -60,7 +66,7 @@ impl ActivationRegistry {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "revm"))]
 mod tests {
     use alloy_evm::precompiles::PrecompilesMap;
     use alloy_primitives::Address;

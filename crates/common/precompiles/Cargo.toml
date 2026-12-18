@@ -6,7 +6,6 @@ edition.workspace = true
 # Compiled into the SP1 guest ELFs by SP1 rustc 1.96; see etc/just/succinct.just.
 rust-version = "1.96"
 license.workspace = true
-homepage.workspace = true
 repository.workspace = true
 exclude.workspace = true
 
@@ -29,6 +28,9 @@ base-common-chains = { workspace = true, optional = true }
 
 # revm
 revm = { workspace = true, optional = true }
+
+# evm2
+evm2 = { workspace = true, optional = true }
 
 [dev-dependencies]
 rstest.workspace = true
@@ -92,6 +94,7 @@ std = [
 	"base-common-genesis/std",
 	"base-precompile-abi/std",
 	"base-precompile-storage/std",
+	"evm2?/std",
 	"revm?/std",
 ]
 revm = [
@@ -100,6 +103,7 @@ revm = [
 	"dep:base-common-chains",
 	"dep:revm",
 ]
+evm2 = [ "base-precompile-storage/evm2", "dep:evm2" ]
 bn = [ "revm?/bn" ]
 blst = [ "revm?/blst" ]
 c-kzg = [ "revm?/c-kzg" ]

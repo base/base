@@ -91,8 +91,10 @@ fn canyon_create2_deployer_matches_revm() {
     // evm2.
     let mut executor = evm2_executor(BaseUpgrade::Canyon, InMemoryDB::default());
     executor.apply_transition_hooks(&evm2_schedule(BaseUpgrade::Canyon)).expect("hooks apply");
-    let (mut evm, _, _) = executor.finish();
+    let (mut evm, _, block_state) = executor.finish();
     let evm2_hash = evm2_code_hash(&mut evm, CREATE2_DEPLOYER);
+    // The installed code reaches the block's state delta, so the node's bundle carries it.
+    assert!(block_state.code().any(|(hash, code)| *hash == evm2_hash && !code.is_empty()));
 
     // revm reference.
     let mut db = RevmDb::default();
@@ -111,8 +113,10 @@ fn everest_system_account_stub_matches_revm() {
     schedule.set_activation_timestamp(BaseUpgrade::Canyon, 0);
     let mut executor = evm2_executor(BaseUpgrade::Everest, evm2_db_with_valid_base_time_proxy());
     executor.apply_transition_hooks(&schedule).expect("hooks apply");
-    let (mut evm, _, _) = executor.finish();
+    let (mut evm, _, block_state) = executor.finish();
     let evm2_hash = evm2_code_hash(&mut evm, NONCE_MANAGER);
+    // The installed code reaches the block's state delta, so the node's bundle carries it.
+    assert!(block_state.code().any(|(hash, code)| *hash == evm2_hash && !code.is_empty()));
 
     // revm reference.
     let mut db = RevmDb::default();
@@ -129,8 +133,10 @@ fn base_time_predeploy_matches_revm() {
     // evm2 side: seed a valid proxy, then run the hooks.
     let mut executor = evm2_executor(BaseUpgrade::Denim, evm2_db_with_valid_base_time_proxy());
     executor.apply_transition_hooks(&evm2_schedule(BaseUpgrade::Denim)).expect("hooks apply");
-    let (mut evm, _, _) = executor.finish();
+    let (mut evm, _, block_state) = executor.finish();
     let evm2_impl_hash = evm2_code_hash(&mut evm, BaseTime::IMPLEMENTATION_ADDRESS);
+    // The installed code reaches the block's state delta, so the node's bundle carries it.
+    assert!(block_state.code().any(|(hash, code)| *hash == evm2_impl_hash && !code.is_empty()));
     let evm2_slot = evm
         .state_mut()
         .storage_slot_untracked(&Predeploys::BASE_TIME, &IMPLEMENTATION_SLOT)

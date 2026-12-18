@@ -11,6 +11,7 @@ Native precompile logic is engine-neutral: it reads and writes state through
 | Feature | Provider | Engine |
 | --- | --- | --- |
 | `revm` | `EvmPrecompileStorageProvider` (metered), `JournalStorageProvider` (gas-free) | revm via alloy-evm `EvmInternals` |
+| `evm2` | `Evm2PrecompileStorageProvider` (metered), `Evm2JournalStorageProvider` (gas-free) | evm2 `Evm` host |
 | `test-utils` | `HashMapStorageProvider` | in-memory test double |
 
 Workspace dependents take the crate with `default-features = false`, so consumers that need an

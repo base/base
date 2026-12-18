@@ -8,7 +8,5 @@ pub use storage::NonceManagerStorage;
 
 mod dispatch;
 
-#[cfg(feature = "revm")]
 mod precompile;
-#[cfg(feature = "revm")]
 pub use precompile::NonceManager;

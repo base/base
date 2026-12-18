@@ -17,6 +17,7 @@ use alloy_rpc_types_engine::PayloadId;
 use base_common_chains::{BaseFeature, Upgrades};
 use base_common_consensus::{DEPOSIT_TX_TYPE_ID, DepositReceiptExt, Predeploys};
 use base_common_evm::{BaseSpecId, BaseTime, L1BlockInfo, MeteredGas};
+use base_common_flz::tx_estimated_size_fjord_bytes;
 use base_common_rpc_types_engine::PayloadReady;
 use base_execution_base_tx::IntrinsicGas;
 use base_execution_txpool::{
@@ -808,7 +809,8 @@ pub struct ExecutedPayload<N: NodePrimitives> {
 pub struct ExecutionInfo {
     /// All gas used so far
     pub cumulative_gas_used: u64,
-    /// Estimated DA size
+    /// Estimated DA size of the non-deposit transactions included so far. Deposits are exempt,
+    /// as in the block executor's DA footprint.
     pub cumulative_da_bytes_used: u64,
     /// Uncompressed (EIP-2718 encoded) bytes of the transactions included so far.
     pub cumulative_uncompressed_bytes: u64,
@@ -1166,6 +1168,12 @@ where
             }
 
             let tx_uncompressed_size = sequencer_tx.encoded_bytes().len() as u64;
+            // Deposits are exempt from the DA footprint, as in the block executor.
+            let tx_da_size = if sequencer_tx.value().is_type(DEPOSIT_TX_TYPE_ID) {
+                0
+            } else {
+                tx_estimated_size_fjord_bytes(sequencer_tx.encoded_bytes())
+            };
 
             // Convert the transaction to a [RecoveredTx]. This is
             // purely for the purposes of utilizing the `evm_config.tx_env`` function.
@@ -1220,8 +1228,9 @@ where
             };
 
             info.cumulative_gas_used += gas_output.tx_gas_used();
-            // Sequencer transactions cannot be skipped, so they count toward the uncompressed
-            // block size even when they alone exceed the limit.
+            // Sequencer transactions cannot be skipped, so they count toward the DA and
+            // uncompressed block sizes even when they alone exceed the limits.
+            info.cumulative_da_bytes_used += tx_da_size;
             info.cumulative_uncompressed_bytes += tx_uncompressed_size;
             if let Some(usage) = pending_resource_usage {
                 resource_metering.apply_accounted_usage(
@@ -1960,7 +1969,9 @@ mod tests {
     };
     use alloy_eips::eip2718::Encodable2718;
     use alloy_evm::Evm;
-    use alloy_primitives::{Address, B256, Bytes, Signature, StorageKey, TxHash, TxKind, U256};
+    use alloy_primitives::{
+        Address, B64, B256, Bytes, Signature, StorageKey, TxHash, TxKind, U256,
+    };
     use base_bundles::{MeterBundleResponse, OpcodeGas, TransactionResult};
     use base_common_chains::{BaseUpgrade, ChainConfig};
     use base_common_consensus::{
@@ -2121,6 +2132,74 @@ mod tests {
         assert_eq!(build(Some(3 * tx_size), true), 3);
         // A sequencer transaction over the limit is still included, and no pool transaction fits.
         assert_eq!(build(Some(tx_size - 1), true), 1);
+    }
+
+    /// Non-deposit sequencer transactions count toward the DA footprint the block executor
+    /// enforces, and deposits do not, so a pool transaction that would overflow the footprint is
+    /// left out instead of failing the build.
+    #[test]
+    fn native_builder_counts_non_deposit_sequencer_transactions_against_da_footprint() {
+        const DA_FOOTPRINT_GAS_SCALAR: u16 = 4_000;
+        const BLOCK_GAS_LIMIT: u64 = 1_000_000;
+
+        // Distinct recipients give each transaction its own recovered sender at nonce zero.
+        let transactions: Vec<_> =
+            (1..=3).map(|i| pool_transaction_to(0, Address::repeat_byte(i), U256::ZERO)).collect();
+        let senders: Vec<_> = transactions.iter().map(|tx| tx.sender()).collect();
+        // Each transfer is below the minimum DA size, so its footprint is two fifths of the block
+        // gas limit and the block fits two of them.
+        assert_eq!(transactions[0].estimated_compressed_size(), 100);
+        let (sequencer, pool) = transactions.split_first().expect("three transactions");
+        let deposit = BaseTxEnvelope::Deposit(Sealed::new(TxDeposit {
+            from: Address::repeat_byte(0x58),
+            to: TxKind::Call(Address::repeat_byte(0x59)),
+            gas_limit: 100_000,
+            ..Default::default()
+        }));
+        let deposit = WithEncoded::new(deposit.encoded_2718().into(), deposit);
+        let build = |sequencer_tx: WithEncoded<BaseTxEnvelope>| {
+            let mut ctx = pool_payload_context(DENIM_TIMESTAMP);
+            let chain_spec = Arc::new(
+                BaseChainSpecBuilder::base_mainnet()
+                    .with_fork(BaseUpgrade::Jovian, ForkCondition::Timestamp(0))
+                    .with_fork(BaseUpgrade::Denim, ForkCondition::Timestamp(DENIM_TIMESTAMP))
+                    .build(),
+            );
+            ctx.evm_config = BaseEvmConfig::<_, BasePrimitives>::base(Arc::clone(&chain_spec));
+            ctx.chain_spec = chain_spec;
+            ctx.config.attributes.gas_limit = Some(BLOCK_GAS_LIMIT);
+            ctx.config.attributes.eip_1559_params = Some(B64::ZERO);
+            ctx.config.attributes.min_base_fee = Some(0);
+            ctx.config.attributes.transactions = vec![sequencer_tx];
+            let mut provider = funded_provider(&senders);
+            let mut scalars = [0u8; 32];
+            scalars[L1BlockInfo::DA_FOOTPRINT_GAS_SCALAR_OFFSET..][..2]
+                .copy_from_slice(&DA_FOOTPRINT_GAS_SCALAR.to_be_bytes());
+            provider.insert_account(
+                Predeploys::L1_BLOCK_INFO,
+                Account::default(),
+                None,
+                HashMap::from_iter([(
+                    StorageKey::from(L1BlockInfo::DA_FOOTPRINT_GAS_SCALAR_SLOT.to_be_bytes::<32>()),
+                    U256::from_be_bytes(scalars),
+                )]),
+            );
+            let outcome = Builder::new(|_, _| TestParkableTransactions::new(pool.to_vec()))
+                .build(
+                    StateProviderDatabase::new((&provider).into_evm_state_provider()),
+                    &provider,
+                    Some(state_root_handle()),
+                    ctx,
+                )
+                .expect("payload must build");
+            included_tx_count(outcome)
+        };
+
+        // The sequencer transaction takes one of the two footprint slots, leaving room for one
+        // pool transaction.
+        assert_eq!(build(sequencer_attribute_tx(sequencer)), 2);
+        // A deposit takes none, so both pool transactions fit.
+        assert_eq!(build(deposit), 3);
     }
 
     #[test]
