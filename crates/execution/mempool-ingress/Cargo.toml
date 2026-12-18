@@ -34,6 +34,12 @@ tracing = { workspace = true, features = ["std"] }
 serde_json = { workspace = true, features = ["std", "raw_value"] }
 tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
 
+[dev-dependencies]
+alloy-eips.workspace = true
+alloy-signer.workspace = true
+alloy-consensus.workspace = true
+alloy-signer-local.workspace = true
+
 [features]
 default = [ "metrics" ]
 metrics = [

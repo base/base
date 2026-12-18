@@ -4771,10 +4771,12 @@ dependencies = [
  "base-common-evm",
  "base-common-flz",
  "base-common-genesis",
+ "base-common-l1-fees",
  "base-common-precompiles",
  "base-execution-base-tx",
  "base-execution-chainspec",
  "base-execution-evm",
+ "base-mempool",
  "base-mempool-check",
  "base-mempool-rpc",
  "base-metrics",
@@ -4792,6 +4794,7 @@ dependencies = [
  "metrics-util",
  "moka",
  "parking_lot",
+ "proptest",
  "reth-chainspec",
  "reth-eth-wire-types",
  "reth-evm",
@@ -4982,8 +4985,13 @@ dependencies = [
 name = "base-mempool-actor"
 version = "0.0.0"
 dependencies = [
+ "alloy-consensus 2.5.0",
  "alloy-eips 2.5.0",
  "alloy-primitives",
+ "alloy-signer 2.5.0",
+ "alloy-signer-local 2.5.0",
+ "base-common-genesis",
+ "base-common-l1-fees",
  "base-mempool",
  "base-mempool-check",
  "base-metrics",
@@ -5021,7 +5029,11 @@ dependencies = [
 name = "base-mempool-ingress"
 version = "0.0.0"
 dependencies = [
+ "alloy-consensus 2.5.0",
+ "alloy-eips 2.5.0",
  "alloy-primitives",
+ "alloy-signer 2.5.0",
+ "alloy-signer-local 2.5.0",
  "base-health",
  "base-mempool-check",
  "base-mempool-rpc",
@@ -5072,11 +5084,14 @@ name = "base-mempool-rpc"
 version = "0.0.0"
 dependencies = [
  "alloy-consensus 2.5.0",
+ "alloy-eips 2.5.0",
  "alloy-primitives",
  "alloy-signer 2.5.0",
  "alloy-signer-local 2.5.0",
  "async-trait",
  "base-common-consensus",
+ "base-common-genesis",
+ "base-common-l1-fees",
  "base-mempool",
  "base-mempool-actor",
  "base-mempool-check",
