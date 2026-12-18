@@ -1,4 +1,5 @@
 use std::{
+    collections::VecDeque,
     any::Any,
     sync::{
         Arc,
@@ -59,13 +60,30 @@ impl PoolTransactionError for BaseTxPoolError {
     }
 }
 
+/// Cached Base-specific fee inputs pinned to an L2 head for EIP-8141 frame validation.
+#[derive(Debug, Clone)]
+pub struct CachedFrameFees {
+    /// Block hash of the L2 head.
+    pub hash: B256,
+    /// Block number of the L2 head.
+    pub number: u64,
+    /// Reth frame validation context for this head.
+    pub context: FrameValidationContext,
+    /// L1 fee parameters extracted from the head's L1 attributes deposit.
+    pub l1_block_info: L1BlockInfo,
+    /// Whether the Base DA footprint feature is active at this head.
+    pub da_footprint_active: bool,
+    /// Active Base EVM spec ID at this head.
+    pub spec_id: BaseSpecId,
+}
+
 /// Tracks additional infos for the current block.
 #[derive(Debug, Default)]
 pub struct BaseL1BlockInfo {
     /// The current L1 block info.
     l1_block_info: RwLock<L1BlockInfo>,
-    /// Fee inputs pinned to the same head as the native validation prefix.
-    frame_fees: RwLock<Option<(B256, FrameValidationContext, L1BlockInfo)>>,
+    /// Recent head fee inputs pinned to the same head as the native validation prefix.
+    frame_fees: RwLock<VecDeque<CachedFrameFees>>,
     /// Current block timestamp.
     timestamp: AtomicU64,
 }
@@ -200,28 +218,83 @@ where
         })
     }
 
+    fn record_frame_fees(
+        &self,
+        hash: B256,
+        number: u64,
+        context: FrameValidationContext,
+        info: L1BlockInfo,
+        da_footprint_active: bool,
+        spec_id: BaseSpecId,
+    ) {
+        const MAX_CACHED_HEADS: usize = 8;
+        let mut cache = self.block_info.frame_fees.write();
+        if let Some(pos) = cache.iter().position(|entry| entry.hash == hash) {
+            cache.remove(pos);
+        }
+        cache.push_front(CachedFrameFees {
+            hash,
+            number,
+            context,
+            l1_block_info: info,
+            da_footprint_active,
+            spec_id,
+        });
+        while cache.len() > MAX_CACHED_HEADS {
+            cache.pop_back();
+        }
+    }
+
     fn update_frame_fees(&self, header: &HeaderTy<Evm::Primitives>, hash: B256) {
-        *self.block_info.frame_fees.write() = self
-            .frame_context(header)
-            .map(|context| (hash, context, self.block_info.l1_block_info.read().clone()));
+        if let Some(context) = self.frame_context(header) {
+            let timestamp = header.timestamp();
+            let da_footprint_active = self
+                .chain_spec()
+                .is_feature_active_at_timestamp(BaseFeature::DaFootprint, timestamp);
+            let spec_id = BaseSpecId::from_timestamp(self.chain_spec().as_ref(), timestamp);
+            let info = self.block_info.l1_block_info.read().clone();
+            self.record_frame_fees(hash, header.number(), context, info, da_footprint_active, spec_id);
+        }
     }
 
     fn frame_fees_at(&self, head: B256) -> Option<(L1BlockInfo, FrameValidationContext)> {
-        if let Some((hash, context, info)) = self.block_info.frame_fees.read().as_ref()
-            && *hash == head
+        if let Some(entry) =
+            self.block_info.frame_fees.read().iter().find(|entry| entry.hash == head)
         {
-            return Some((info.clone(), *context));
+            return Some((entry.l1_block_info.clone(), entry.context));
         }
         // Reth reads the latest header independently of pool head notifications.
-        // On a race, price the prefix's exact block without replacing the shared cache.
+        // Cache the resolved head in the bounded ring so concurrent validations at the same
+        // tip avoid redundant block reads without disturbing the canonical tip entry.
         let block = self.client().block_by_hash(head).ok()??;
-        let context = self.frame_context(block.header())?;
-        let info = if block.header().number() == 0 {
+        let header = block.header();
+        let context = self.frame_context(header)?;
+        let info = if header.number() == 0 {
             L1BlockInfo::default()
         } else {
             base_execution_evm::extract_l1_info_from_tx(block.body().transactions().first()?)
                 .ok()?
         };
+        let timestamp = header.timestamp();
+        let da_footprint_active = self
+            .chain_spec()
+            .is_feature_active_at_timestamp(BaseFeature::DaFootprint, timestamp);
+        let spec_id = BaseSpecId::from_timestamp(self.chain_spec().as_ref(), timestamp);
+        let mut cache = self.block_info.frame_fees.write();
+        if !cache.iter().any(|entry| entry.hash == head) {
+            const MAX_CACHED_HEADS: usize = 8;
+            cache.push_back(CachedFrameFees {
+                hash: head,
+                number: header.number(),
+                context,
+                l1_block_info: info.clone(),
+                da_footprint_active,
+                spec_id,
+            });
+            while cache.len() > MAX_CACHED_HEADS {
+                cache.pop_back();
+            }
+        }
         Some((info, context))
     }
 
@@ -521,12 +594,44 @@ where
         self.inner.max_tx_input_bytes()
     }
 
+    fn frame_validation_context(
+        &self,
+        new_tip_block: &SealedBlock<Self::Block>,
+    ) -> Option<FrameValidationContext> {
+        let header = new_tip_block.header();
+        let new_context = self.frame_context(header)?;
+        let new_l1 = if header.number() == 0 {
+            L1BlockInfo::default()
+        } else {
+            base_execution_evm::extract_l1_info_from_tx(
+                new_tip_block.body().transactions().first()?,
+            )
+            .ok()?
+        };
+        let timestamp = header.timestamp();
+        let new_da =
+            self.chain_spec().is_feature_active_at_timestamp(BaseFeature::DaFootprint, timestamp);
+        let new_spec = BaseSpecId::from_timestamp(self.chain_spec().as_ref(), timestamp);
+        let cache = self.block_info.frame_fees.read();
+        let prev = cache.front()?;
+        // Skip full revalidation only when Base-specific L1/operator fees, DA footprint gating,
+        // and fork rules are identical to the previous tip; Reth still revalidates any frame
+        // affected by state changes, timestamps, or base/blob fee movements.
+        if new_l1 == prev.l1_block_info
+            && new_da == prev.da_footprint_active
+            && new_spec == prev.spec_id
+            && new_context.version == prev.context.version
+        {
+            Some(new_context)
+        } else {
+            None
+        }
+    }
+
     fn on_new_head_block(&self, new_tip_block: &SealedBlock<Self::Block>) {
         self.inner.on_new_head_block(new_tip_block);
         self.update_l1_block_info(new_tip_block.header(), new_tip_block.body().transactions());
         self.update_frame_fees(new_tip_block.header(), new_tip_block.hash());
-        // Keep the default frame_validation_context (None): L1/operator fees can
-        // change even when Reth's execution rules and base fees are unchanged.
     }
 }
 
@@ -722,5 +827,78 @@ mod tests {
                 "expected operator-fee-underfunded tx to be rejected at admission, got {other:?}"
             ),
         }
+    }
+
+    #[test]
+    fn frame_validation_context_reuses_when_l1_fees_unchanged_and_revalidates_on_change() {
+        let mut genesis = build_test_genesis_everest();
+        genesis
+            .config
+            .extra_fields
+            .insert_value(
+                "base".to_string(),
+                serde_json::json!({ "v1": 0, "everest": 0, "zenith": 0 }),
+            )
+            .unwrap();
+        let chain_spec = Arc::new(BaseChainSpec::from_genesis(genesis));
+        let client = MockEthProvider::<BasePrimitives>::new()
+            .with_chain_spec(Arc::clone(&chain_spec))
+            .with_genesis_block();
+        let inner = EthTransactionValidatorBuilder::new(client, BaseEvmConfig::base(chain_spec))
+            .build::<BasePooledTransaction, _>(InMemoryBlobStore::default());
+        let validator =
+            BaseTransactionValidator::with_block_info(inner, BaseL1BlockInfo::default());
+
+        let isthmus_a = decode(ISTHMUS_L1_INFO_DATA_HEX).expect("valid hex");
+        let mut isthmus_b = isthmus_a.clone();
+        // Mutate operator_fee_constant (last byte) to simulate an L1/operator fee change.
+        *isthmus_b.last_mut().unwrap() ^= 0x01;
+
+        let make_block = |number: u64, l1_data: Vec<u8>| {
+            let header = alloy_consensus::Header {
+                number,
+                timestamp: 100 + number,
+                base_fee_per_gas: Some(1_000_000),
+                ..Default::default()
+            };
+            let l1_tx: BaseTransactionSigned = TxDeposit {
+                source_hash: Default::default(),
+                from: Address::ZERO,
+                to: TxKind::Create,
+                mint: 0,
+                value: U256::ZERO,
+                gas_limit: 0,
+                is_system_transaction: false,
+                input: l1_data.into(),
+            }
+            .into();
+            SealedBlock::seal_slow(base_common_consensus::BaseBlock {
+                header,
+                body: alloy_consensus::BlockBody {
+                    transactions: vec![l1_tx],
+                    ..Default::default()
+                },
+            })
+        };
+
+        let blk1 = make_block(1, isthmus_a.clone());
+        // Before any head has been observed, frame_validation_context falls back to full revalidation.
+        assert!(validator.frame_validation_context(&blk1).is_none());
+        validator.on_new_head_block(&blk1);
+
+        // Same L1/operator fees on block 2: unaffected frames can reuse their cached proof.
+        let blk2 = make_block(2, isthmus_a);
+        assert!(validator.frame_validation_context(&blk2).is_some());
+        validator.on_new_head_block(&blk2);
+
+        // Changed L1/operator fees on block 3: force full revalidation.
+        let blk3 = make_block(3, isthmus_b);
+        assert!(validator.frame_validation_context(&blk3).is_none());
+
+        // Head-transition race: pricing blk3 before on_new_head_block(&blk3) runs caches blk3
+        // without displacing blk2 as the canonical front entry used by frame_validation_context.
+        validator.client().add_block(blk3.hash(), blk3.clone().into_block());
+        assert!(validator.frame_fees_at(blk3.hash()).is_some());
+        assert!(validator.frame_validation_context(&blk3).is_none());
     }
 }
