@@ -700,6 +700,11 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         self.hashes.len()
     }
 
+    /// Returns whether the pool holds no transactions.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.hashes.is_empty()
+    }
+
     /// Rejects a new transaction the protocol pool would refuse: a fee cap below
     /// the protocol floor, or a transaction from a non-local sender that already
     /// fills its slots. Replacements never add a slot.

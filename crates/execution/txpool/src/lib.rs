@@ -107,6 +107,16 @@ mod validity_limits;
 pub use validity_limits::ValidityPoolLimits;
 
 mod metrics;
-pub use metrics::{GuardMetrics, ValidatorMetrics, ValidityPoolMetrics, ValiditySignatureMetrics};
+pub use metrics::{
+    GuardMetrics, ValidatorMetrics, ValidityGuardMetrics, ValidityPoolMetrics,
+    ValiditySignatureMetrics,
+};
+
+mod readmission;
+pub use readmission::{
+    FastSettleOutcome, MAX_ABANDONED, MAX_CONTIGUOUS_HEADERS, MAX_MINED_BLOCKS, MAX_MINED_ENTRIES,
+    MAX_PENDING_MINED_RACE, MAX_SETTLE_LOOKUPS_PER_UPDATE, MAX_TIER2_UNMINED, MAX_UNVERIFIED_JUMP,
+    Tier, ValidityReadmissionGuard,
+};
 
 pub mod estimated_da_size;

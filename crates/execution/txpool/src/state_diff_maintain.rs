@@ -4,14 +4,20 @@
 //! drops committed storage diffs. This task feeds complete canonical account
 //! deltas into the Base transaction invalidation index.
 
-use alloy_primitives::{B256, U256};
+use alloy_consensus::{BlockHeader, transaction::TxHashRef};
+use alloy_primitives::{B256, TxHash, U256};
 use futures::StreamExt;
+use reth_primitives_traits::BlockBody;
 use reth_provider::CanonStateNotification;
 use revm::database::BundleState;
 use tokio_stream::wrappers::{BroadcastStream, errors::BroadcastStreamRecvError};
 use tracing::{debug, warn};
 
 use crate::AccountStateDiff;
+
+/// Commits deeper than this are fed exact mined validity hashes so a deep
+/// canonical update cannot become a blind spot for the readmission guard.
+const DEEP_COMMIT_BLOCKS: usize = 64;
 
 /// Why every guarded transaction and the validity pool were flushed in one
 /// shot. Both paths are fail-safe (the guard cannot prove any admission
@@ -50,6 +56,23 @@ pub trait StateDiffInvalidation: Clone + Send + Sync + 'static {
     /// Invalidates every guarded transaction and the validity pool, attributing
     /// the flush to `cause`.
     fn invalidate_all_tracked(&self, cause: InvalidationCause) -> usize;
+
+    /// Whether a deep commit has any validity hash or guard entry to reconcile.
+    fn deep_feed_active(&self) -> bool {
+        false
+    }
+
+    /// Records the transaction hashes of one block in a deep canonical commit.
+    fn record_deep_commit_mined<'a>(
+        &self,
+        _block_number: u64,
+        _block_hash: B256,
+        _tx_hashes: impl Iterator<Item = &'a TxHash>,
+    ) {
+    }
+
+    /// Advances the guard tip after a deep canonical commit.
+    fn note_deep_commit_tip(&self, _block_number: u64, _block_hash: B256) {}
 }
 
 /// Feeds each canonical block's account and storage diff into the pool.
@@ -88,6 +111,15 @@ pub async fn maintain_state_diff_invalidation<P, N>(
         }
 
         let committed = notification.committed();
+        if committed.len() > DEEP_COMMIT_BLOCKS && pool.deep_feed_active() {
+            for (&number, block) in committed.blocks() {
+                let tx_hashes =
+                    block.body().transactions_iter().map(|transaction| transaction.tx_hash());
+                pool.record_deep_commit_mined(number, block.hash(), tx_hashes);
+            }
+            let tip = committed.tip();
+            pool.note_deep_commit_tip(tip.header().number(), tip.hash());
+        }
         let diffs = AccountStateDiff::collect(&committed.execution_outcome().bundle);
         if diffs.is_empty() {
             continue;
