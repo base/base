@@ -1,14 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Checks which crypto backends the Nitro prover binaries build `revm-precompile` with.
+# Checks which crypto backends the Nitro prover binaries build `evm2` with.
 #
-# `revm-precompile` selects its backends (libsecp256k1, blst, c-kzg) by cargo feature; without
+# `evm2` selects its backends (libsecp256k1, blst, c-kzg) by cargo feature; without
 # one it falls back to a slower pure-Rust implementation. Each binary enables its own:
 #
 # - The Nitro host re-executes blocks to collect the witness and is not trusted, so it must
-#   resolve every native backend in NATIVE_BACKENDS (`base-reth-node` now executes on `evm2`
-#   and no longer links `revm-precompile`).
+#   resolve every native backend in NATIVE_BACKENDS.
 # - The enclave holds the signing key and keeps the pure-Rust fallbacks, so it may resolve
 #   only the features in ENCLAVE_ALLOWED_FEATURES. Enabling anything else there is a
 #   deliberate change to the enclave's trusted code: set it in
@@ -27,13 +26,13 @@ HOST_TARGET=x86_64-unknown-linux-gnu
 ENCLAVE_PACKAGE=base-prover-nitro-enclave
 ENCLAVE_TARGET=x86_64-unknown-linux-musl
 NODE_PACKAGE=base-reth-node
-# The native backends the Nitro host is expected to resolve on `revm-precompile`.
+# The native backends the Nitro host is expected to resolve on `evm2`.
 NATIVE_BACKENDS=(blst c-kzg secp256k1)
 # The native backends the execution node is expected to resolve on `evm2`.
 NODE_EVM2_BACKENDS=(blst c-kzg p256-aws-lc-rs secp256k1)
-# The only `revm-precompile` features the enclave may resolve. An allowlist, so a backend
+# The only `evm2` features the enclave may resolve. An allowlist, so a backend
 # this check has never heard of fails it too.
-ENCLAVE_ALLOWED_FEATURES=(std)
+ENCLAVE_ALLOWED_FEATURES=(account-ext arbitrary block map-foldhash map-hashbrown parse portable serde std)
 
 failures=()
 
@@ -62,21 +61,21 @@ on_one_line() {
   printf '%s\n' "$1" | tr '\n' ' ' | sed 's/ $//'
 }
 
-host_features=$(resolved_features "$HOST_PACKAGE" "$HOST_TARGET" revm-precompile)
-enclave_features=$(resolved_features "$ENCLAVE_PACKAGE" "$ENCLAVE_TARGET" revm-precompile)
+host_features=$(resolved_features "$HOST_PACKAGE" "$HOST_TARGET" evm2)
+enclave_features=$(resolved_features "$ENCLAVE_PACKAGE" "$ENCLAVE_TARGET" evm2)
 node_evm2_features=$(resolved_features "$NODE_PACKAGE" "$HOST_TARGET" evm2)
 host_blst_features=$(resolved_features "$HOST_PACKAGE" "$HOST_TARGET" blst)
 enclave_blst_features=$(resolved_features "$ENCLAVE_PACKAGE" "$ENCLAVE_TARGET" blst)
 
-echo "$HOST_PACKAGE revm-precompile features: $(on_one_line "$host_features")"
-echo "$ENCLAVE_PACKAGE revm-precompile features: $(on_one_line "$enclave_features")"
+echo "$HOST_PACKAGE evm2 features: $(on_one_line "$host_features")"
+echo "$ENCLAVE_PACKAGE evm2 features: $(on_one_line "$enclave_features")"
 echo "$NODE_PACKAGE evm2 features: $(on_one_line "$node_evm2_features")"
 echo "$HOST_PACKAGE blst features: $(on_one_line "$host_blst_features")"
 echo "$ENCLAVE_PACKAGE blst features: $(on_one_line "$enclave_blst_features")"
 
 for backend in "${NATIVE_BACKENDS[@]}"; do
   if ! has_feature "$host_features" "$backend"; then
-    failures+=("$HOST_PACKAGE is missing revm-precompile '$backend'; enable it on base-common-evm in bin/prover/nitro-host/Cargo.toml.")
+    failures+=("$HOST_PACKAGE is missing evm2 '$backend'; enable it on base-common-evm2 in bin/prover/nitro-host/Cargo.toml.")
   fi
 done
 
@@ -89,12 +88,12 @@ done
 enclave_allowed=$(printf '%s\n' "${ENCLAVE_ALLOWED_FEATURES[@]}")
 while IFS= read -r feature; do
   if [ -n "$feature" ] && ! has_feature "$enclave_allowed" "$feature"; then
-    failures+=("$ENCLAVE_PACKAGE resolves revm-precompile '$feature', which is not in ENCLAVE_ALLOWED_FEATURES; the enclave must keep the pure-Rust precompiles unless this check is changed on purpose.")
+    failures+=("$ENCLAVE_PACKAGE resolves evm2 '$feature', which is not in ENCLAVE_ALLOWED_FEATURES; the enclave must keep the pure-Rust precompiles unless this check is changed on purpose.")
   fi
 done <<< "$enclave_features"
 
 if ! has_feature "$host_blst_features" portable; then
-  failures+=("$HOST_PACKAGE builds blst without 'portable'; enable it on base-common-evm in bin/prover/nitro-host/Cargo.toml.")
+  failures+=("$HOST_PACKAGE builds blst without 'portable'; enable it on base-common-evm2 in bin/prover/nitro-host/Cargo.toml.")
 fi
 
 if ! has_feature "$enclave_blst_features" portable; then

@@ -1,7 +1,7 @@
 //! Custom crypto provider for KZG proof verification.
 
+use evm2::{Crypto, PrecompileHalt};
 use kzg_rs::{Bytes32, Bytes48, KzgProof, KzgSettings};
-use revm::precompile::{Crypto, PrecompileHalt};
 
 /// Custom cryptography provider using kzg-rs for KZG proof verification.
 #[derive(Debug)]

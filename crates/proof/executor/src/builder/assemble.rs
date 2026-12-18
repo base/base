@@ -2,21 +2,21 @@
 
 use alloc::vec::Vec;
 
-use alloy_consensus::{EMPTY_OMMER_ROOT_HASH, Header, Sealed};
+use alloy_consensus::{EMPTY_OMMER_ROOT_HASH, Header, Sealed, TxReceipt};
 use alloy_eips::{Encodable2718, eip7685::EMPTY_REQUESTS_HASH};
-use alloy_evm::{EvmFactory, block::BlockExecutionResult};
 use alloy_primitives::{B256, Sealable, U256, logs_bloom};
 use alloy_trie::EMPTY_ROOT_HASH;
-use base_common_consensus::{BaseReceiptEnvelope, Predeploys};
+use base_common_consensus::{BaseReceipt, Predeploys};
+use base_common_evm2::{BaseEvmTypes, BlockExecutionResult};
 use base_common_genesis::{BaseFeature, RollupConfig};
 use base_common_rpc_types_engine::BasePayloadAttributes;
 use base_proof_mpt::{TrieHinter, ordered_trie_with_encoder};
 use base_protocol::OutputRoot;
-use revm::{context::BlockEnv, database::BundleState};
+use evm2::{block::BundleState, env::BlockEnv};
 
 use super::StatelessL2Builder;
 use crate::{
-    ExecutorError, ExecutorResult, TrieDBError, TrieDBProvider,
+    EvmFactory, ExecutorError, ExecutorResult, TrieDBError, TrieDBProvider,
     util::{encode_holocene_eip_1559_params, encode_jovian_eip_1559_params},
 };
 
@@ -32,8 +32,8 @@ where
         &mut self,
         attrs: &BasePayloadAttributes,
         parent_hash: B256,
-        block_env: &BlockEnv,
-        ex_result: &BlockExecutionResult<BaseReceiptEnvelope>,
+        block_env: &BlockEnv<BaseEvmTypes>,
+        ex_result: &BlockExecutionResult,
         bundle: BundleState,
     ) -> ExecutorResult<Sealed<Header>> {
         let timestamp = block_env.timestamp.saturating_to::<u64>();
@@ -116,7 +116,7 @@ where
             timestamp,
             mix_hash: attrs.payload_attributes.prev_randao,
             nonce: Default::default(),
-            base_fee_per_gas: Some(block_env.basefee),
+            base_fee_per_gas: Some(block_env.basefee.to::<u64>()),
             blob_gas_used,
             excess_blob_gas: excess_blob_gas.and_then(|x| x.try_into().ok()),
             parent_beacon_block_root: attrs.payload_attributes.parent_beacon_block_root,
@@ -181,7 +181,7 @@ where
 
 /// Computes the receipts root from the given set of receipts.
 pub fn compute_receipts_root(
-    receipts: &[BaseReceiptEnvelope],
+    receipts: &[BaseReceipt],
     config: &RollupConfig,
     timestamp: u64,
 ) -> B256 {
@@ -196,20 +196,23 @@ pub fn compute_receipts_root(
             .iter()
             .cloned()
             .map(|receipt| match receipt {
-                BaseReceiptEnvelope::Deposit(mut deposit_receipt) => {
-                    deposit_receipt.receipt.deposit_nonce = None;
-                    BaseReceiptEnvelope::Deposit(deposit_receipt)
+                BaseReceipt::Deposit(mut deposit_receipt) => {
+                    deposit_receipt.deposit_nonce = None;
+                    BaseReceipt::Deposit(deposit_receipt)
                 }
                 _ => receipt,
             })
             .collect::<Vec<_>>();
 
         ordered_trie_with_encoder(receipts.as_ref(), |receipt, mut buf| {
-            receipt.encode_2718(&mut buf)
+            receipt.with_bloom_ref().encode_2718(&mut buf)
         })
         .root()
     } else {
-        ordered_trie_with_encoder(receipts, |receipt, mut buf| receipt.encode_2718(&mut buf)).root()
+        ordered_trie_with_encoder(receipts, |receipt, mut buf| {
+            receipt.with_bloom_ref().encode_2718(&mut buf)
+        })
+        .root()
     }
 }
 
@@ -219,11 +222,10 @@ mod tests {
 
     use alloy_primitives::{Address, keccak256};
     use alloy_trie::{KECCAK_EMPTY, TrieAccount};
-    use base_common_evm::BaseEvmFactory;
     use base_proof_mpt::NoopTrieHinter;
 
     use super::*;
-    use crate::PreimageProvider;
+    use crate::{BaseEvmFactory, PreimageProvider};
 
     // Computing the output root after the block's state root is sealed reads the message passer
     // account from a path no execution read opened. The builder goes on to build the next block,

@@ -37,8 +37,8 @@ time instead of probing the build machine. The enclave binary does so through
 this crate's `portable` feature, which keeps the enclave image reproducible.
 
 `just check::nitro-precompile-features` fails if the host stops resolving a
-backend the node resolves, if the enclave resolves any `revm-precompile`
-feature other than `std`, or if either binary stops building blst `portable`.
+backend the node resolves, if the enclave selects native EVM2 precompile
+backends, or if either binary stops building blst `portable`.
 
 ## License
 
