@@ -21,6 +21,9 @@ alloy-evm = { workspace = true, optional = true }
 # revm
 revm = { workspace = true, optional = true }
 
+# evm2
+evm2 = { workspace = true, optional = true }
+
 # base
 base-precompile-macros.workspace = true
 
@@ -32,6 +35,7 @@ derive_more = { workspace = true, features = ["from", "try_into"] }
 [dev-dependencies]
 rstest.workspace = true
 proptest.workspace = true
+alloy-consensus.workspace = true
 alloy-primitives = { workspace = true, features = ["rand"] }
 
 [[test]]
@@ -45,9 +49,11 @@ std = [
 	"alloy-primitives/std",
 	"alloy-sol-types/std",
 	"derive_more/std",
+	"evm2?/std",
 	"revm?/std",
 	"thiserror/std",
 	"tracing/std",
 ]
 revm = [ "dep:alloy-evm", "dep:revm" ]
+evm2 = [ "dep:evm2" ]
 test-utils = [ "std" ]

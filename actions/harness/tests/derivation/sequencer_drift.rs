@@ -1,20 +1,16 @@
 //! Action tests for batches past `max_sequencer_drift`.
 
 use base_action_harness::{
-    ActionL2Source, ActionTestHarness, Batcher, BatcherConfig, L1MinerConfig, SharedL1Chain,
-    TestRollupConfigBuilder,
+    ActionL2Source, ActionTestHarness, Batcher, BatcherConfig, DerivationEnv, L1MinerConfig,
+    SharedL1Chain, TestRollupConfigBuilder,
 };
-use base_batcher_encoder::{DaType, EncoderConfig};
 
 /// Past `max_sequencer_drift`, derivation drops the batches with user transactions and,
 /// once epoch 0's sequencing window closes, fills their slots with deposit-only blocks.
 #[tokio::test]
 async fn over_drift_batches_with_transactions_become_deposit_only_once_the_window_closes() {
     let l1_cfg = L1MinerConfig { block_time: 4, ..Default::default() };
-    let batcher_cfg = BatcherConfig {
-        encoder: EncoderConfig { da_type: DaType::Calldata, ..EncoderConfig::default() },
-        ..BatcherConfig::default()
-    };
+    let batcher_cfg = BatcherConfig::calldata();
     let rollup_cfg = TestRollupConfigBuilder::base_mainnet(&batcher_cfg)
         .with_block_time(300)
         // Small sequence window so the pipeline generates deposit-only blocks for the
@@ -104,10 +100,7 @@ async fn over_drift_batches_with_transactions_become_deposit_only_once_the_windo
 #[tokio::test]
 async fn over_drift_empty_batches_are_dropped_when_a_next_origin_exists() {
     let l1_cfg = L1MinerConfig { block_time: 4, ..Default::default() };
-    let batcher_cfg = BatcherConfig {
-        encoder: EncoderConfig { da_type: DaType::Calldata, ..EncoderConfig::default() },
-        ..BatcherConfig::default()
-    };
+    let batcher_cfg = BatcherConfig::calldata();
     let rollup_cfg =
         TestRollupConfigBuilder::base_mainnet(&batcher_cfg).with_block_time(300).build();
     let mut h = ActionTestHarness::new(l1_cfg, rollup_cfg);
@@ -115,34 +108,23 @@ async fn over_drift_empty_batches_are_dropped_when_a_next_origin_exists() {
     // Mine 1 L1 block so epoch 1 exists, but pin sequencer to epoch 0.
     h.mine_l1_blocks(1);
 
-    let l1_chain = SharedL1Chain::from_blocks(h.l1.chain().to_vec());
-    let mut sequencer = h.create_l2_sequencer(l1_chain);
-    let l1_genesis = h.l1.block_info_at(0);
-    sequencer.pin_l1_origin(l1_genesis);
-
-    let (mut node, chain) = h.create_test_rollup_node_from_sequencer(
-        &mut sequencer,
-        SharedL1Chain::from_blocks(h.l1.chain().to_vec()),
-    );
+    let mut env = DerivationEnv::from_harness(h, batcher_cfg);
+    let l1_genesis = env.harness.l1.block_info_at(0);
+    env.sequencer.pin_l1_origin(l1_genesis);
 
     // Build 6 normal blocks (within drift, ts=300..1800) + 2 empty blocks
     // (over drift, ts=2100, 2400). block_time=300 s, max_drift=1800 s.
-    let mut source = ActionL2Source::new();
-    for _ in 1u64..=6 {
-        source.push(sequencer.build_next_block_with_single_transaction().await);
-    }
+    let mut blocks = env.sequencer.build_next_blocks_with_single_transactions(6).await;
     // Empty blocks past the drift boundary, still on epoch 0 although L1 block 1 exists.
     for _ in 7u64..=8 {
-        source.push(sequencer.build_empty_block().await);
+        blocks.push(env.sequencer.build_empty_block().await);
     }
 
-    let batcher = Batcher::new(source, &h.rollup_config, batcher_cfg);
-    batcher.advance(&mut h.l1).await;
-    chain.push(h.l1.tip().clone());
+    env.submit_l2_blocks(blocks).await;
 
-    node.initialize().await;
-    let total_derived = node.run_until_idle().await;
+    env.verifier.initialize().await;
+    let total_derived = env.verifier.run_until_idle().await;
 
     assert_eq!(total_derived, 6, "the over-drift batches are dropped");
-    assert_eq!(node.l2_safe_number(), 6);
+    assert_eq!(env.verifier.l2_safe_number(), 6);
 }

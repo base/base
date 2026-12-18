@@ -6945,6 +6945,22 @@ mod tests {
         }]
     }
 
+    /// Expiry plus `extra` satisfiable storage predicates, so a transaction's
+    /// validity predicate count can differ from another's.
+    fn expiry_predicates_with_extra(extra: u64) -> Vec<ValidityPredicate> {
+        let mut predicates = expiry_predicates();
+        for slot in 0..extra {
+            predicates.push(ValidityPredicate::Storage {
+                address: Address::repeat_byte(0xab),
+                slot: U256::from(slot),
+                mask: U256::MAX,
+                op: ValidityOperator::Equal,
+                value: U256::ZERO,
+            });
+        }
+        predicates
+    }
+
     /// Tips its whole fee cap, so a full store evicts the lowest fee cap first.
     fn validity_1559(
         signer: &PrivateKeySigner,
@@ -10298,6 +10314,274 @@ mod tests {
         .unwrap();
         assert_gone(&pool, incumbent);
         assert_store(&pool, winning_hash, PoolStore::Validity);
+    }
+
+    #[tokio::test]
+    async fn validity_admission_priority_fee_floor_honors_fewer_predicates_at_equal_tip() {
+        let (pool, client) = build_integration_pool();
+        let pool = pool.with_validity_pool_limits(ValidityPoolLimits::inherit().with_max_txs(1));
+        let resident_signer = funded_signer(&client);
+        let resident = add(
+            &pool,
+            signed_1559_with_fees(&resident_signer, 0, 100, 5)
+                .with_validity_predicates(expiry_predicates_with_extra(1)),
+        )
+        .await;
+
+        let challenger = funded_signer(&client);
+        let err = pool
+            .add_transaction(
+                TransactionOrigin::Private,
+                signed_1559_with_fees(&challenger, 0, 100, 4)
+                    .with_validity_predicates(expiry_predicates())
+                    .with_pool_full_diagnosis(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            pool_full_reason(&err),
+            ValidityPoolFullReason::PriorityFeeTooLow { min_priority_fee_per_gas: 5 }
+        );
+        assert_store(&pool, resident, PoolStore::Validity);
+
+        let at_floor = signed_1559_with_fees(&challenger, 0, 100, 5)
+            .with_validity_predicates(expiry_predicates());
+        let admitted = *at_floor.hash();
+        pool.add_transaction(TransactionOrigin::Private, at_floor.with_pool_full_diagnosis())
+            .await
+            .unwrap();
+        assert_gone(&pool, resident);
+        assert_store(&pool, admitted, PoolStore::Validity);
+    }
+
+    #[tokio::test]
+    async fn validity_admission_fee_cap_floor_honors_fewer_predicates_at_equal_bid() {
+        let (pool, client) = build_integration_pool();
+        let pool = pool.with_validity_pool_limits(ValidityPoolLimits::inherit().with_max_txs(1));
+        let block = SealedBlock::seal_slow(BaseBlock {
+            header: alloy_consensus::Header {
+                number: 1,
+                gas_limit: pool.block_info().block_gas_limit,
+                timestamp: INTEGRATION_POOL_NOW_SECS + 2,
+                ..Default::default()
+            },
+            body: Default::default(),
+        });
+        pool.on_canonical_state_change(CanonicalStateUpdate {
+            new_tip: &block,
+            pending_block_base_fee: 10,
+            pending_block_blob_fee: None,
+            changed_accounts: Vec::new(),
+            mined_transactions: Vec::new(),
+            update_kind: PoolUpdateKind::Commit,
+        });
+        let resident_signer = funded_signer(&client);
+        // Above the 10 wei/gas base fee, the resident's 15 wei/gas fee cap leaves
+        // 5 wei/gas for its tip, capping what it actually bids.
+        let resident = add(
+            &pool,
+            signed_1559_with_fees(&resident_signer, 0, 15, 14)
+                .with_validity_predicates(expiry_predicates_with_extra(1)),
+        )
+        .await;
+
+        let challenger = funded_signer(&client);
+        let below_floor = signed_1559_with_fees(&challenger, 0, 14, 5)
+            .with_validity_predicates(expiry_predicates())
+            .with_pool_full_diagnosis();
+        let err = pool.add_transaction(TransactionOrigin::Private, below_floor).await.unwrap_err();
+        assert_eq!(
+            pool_full_reason(&err),
+            ValidityPoolFullReason::FeeCapTooLow {
+                min_max_fee_per_gas: 15,
+                base_fee_per_gas: 10,
+                required_priority_fee_per_gas: 5,
+            }
+        );
+        assert_store(&pool, resident, PoolStore::Validity);
+
+        let at_floor = signed_1559_with_fees(&challenger, 0, 15, 5)
+            .with_validity_predicates(expiry_predicates());
+        let admitted = *at_floor.hash();
+        pool.add_transaction(TransactionOrigin::Private, at_floor.with_pool_full_diagnosis())
+            .await
+            .unwrap();
+        assert_gone(&pool, resident);
+        assert_store(&pool, admitted, PoolStore::Validity);
+    }
+
+    #[tokio::test]
+    async fn validity_admission_coinbase_tip_floor_honors_fewer_predicates_at_equal_bid() {
+        let (pool, client) = build_integration_pool();
+        let pool = pool.with_validity_pool_limits(ValidityPoolLimits::inherit().with_max_txs(1));
+        let resident_signer = funded_signer(&client);
+        let resident = add(
+            &pool,
+            signed_1559_with_fees(&resident_signer, 0, 1_000, 100)
+                .with_validity_predicates(expiry_predicates_with_extra(1)),
+        )
+        .await;
+
+        let challenger = funded_signer(&client);
+        let min_tip = U256::from(100) * U256::from(TIPPING_GAS_LIMIT);
+        let low_coinbase = tipping_eoa_base_tx(&challenger, None, 0, min_tip / U256::from(2))
+            .with_validity_predicates(expiry_predicates())
+            .with_pool_full_diagnosis();
+        let err = pool.add_transaction(TransactionOrigin::Private, low_coinbase).await.unwrap_err();
+        assert_eq!(
+            pool_full_reason(&err),
+            ValidityPoolFullReason::CoinbaseTipTooLow {
+                min_coinbase_tip: min_tip,
+                gas_limit: TIPPING_GAS_LIMIT,
+                min_max_fee_per_gas: 0,
+                required_priority_fee_per_gas: 100,
+            }
+        );
+        assert_store(&pool, resident, PoolStore::Validity);
+
+        let below = tipping_eoa_base_tx(&challenger, None, 0, min_tip - U256::from(1))
+            .with_validity_predicates(expiry_predicates());
+        let err = pool
+            .add_transaction(TransactionOrigin::Private, below.with_pool_full_diagnosis())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            pool_full_reason(&err),
+            ValidityPoolFullReason::CoinbaseTipTooLow {
+                min_coinbase_tip: min_tip,
+                gas_limit: TIPPING_GAS_LIMIT,
+                min_max_fee_per_gas: 0,
+                required_priority_fee_per_gas: 100,
+            }
+        );
+        assert_store(&pool, resident, PoolStore::Validity);
+
+        let at_floor = tipping_eoa_base_tx(&challenger, None, 0, min_tip)
+            .with_validity_predicates(expiry_predicates());
+        let admitted = *at_floor.hash();
+        pool.add_transaction(TransactionOrigin::Private, at_floor.with_pool_full_diagnosis())
+            .await
+            .unwrap();
+        assert_gone(&pool, resident);
+        assert_store(&pool, admitted, PoolStore::Validity);
+    }
+
+    #[tokio::test]
+    async fn validity_admission_priority_fee_floor_honors_fewer_predicates_against_coinbase_bid() {
+        let (pool, client) = build_integration_pool();
+        let pool = pool.with_validity_pool_limits(ValidityPoolLimits::inherit().with_max_txs(1));
+        let resident_signer = funded_signer(&client);
+        let resident = add(
+            &pool,
+            tipping_eoa_base_tx(
+                &resident_signer,
+                None,
+                0,
+                U256::from(100) * U256::from(TIPPING_GAS_LIMIT),
+            )
+            .with_validity_predicates(expiry_predicates_with_extra(1)),
+        )
+        .await;
+
+        let challenger = funded_signer(&client);
+        let under_floor = signed_1559_with_fees(&challenger, 0, 1_000, 99)
+            .with_validity_predicates(expiry_predicates())
+            .with_pool_full_diagnosis();
+        let err = pool.add_transaction(TransactionOrigin::Private, under_floor).await.unwrap_err();
+        assert_eq!(
+            pool_full_reason(&err),
+            ValidityPoolFullReason::PriorityFeeTooLow { min_priority_fee_per_gas: 100 }
+        );
+        assert_store(&pool, resident, PoolStore::Validity);
+
+        let at_floor = signed_1559_with_fees(&challenger, 0, 1_000, 100)
+            .with_validity_predicates(expiry_predicates());
+        let admitted = *at_floor.hash();
+        pool.add_transaction(TransactionOrigin::Private, at_floor.with_pool_full_diagnosis())
+            .await
+            .unwrap();
+        assert_gone(&pool, resident);
+        assert_store(&pool, admitted, PoolStore::Validity);
+    }
+
+    #[tokio::test]
+    async fn validity_admission_ancestor_underpriced_reports_tie_aware_floor() {
+        let (pool, client) = build_integration_pool();
+        let pool = pool.with_validity_pool_limits(ValidityPoolLimits::inherit().with_max_txs(2));
+        let chained = funded_signer(&client);
+        let rival = funded_signer(&client);
+        let ancestor = add(
+            &pool,
+            signed_1559_with_fees(&chained, 0, 3_000, 3_000)
+                .with_validity_predicates(expiry_predicates()),
+        )
+        .await;
+        let blocker = add(
+            &pool,
+            signed_1559_with_fees(&rival, 0, 5_000, 5_000)
+                .with_validity_predicates(expiry_predicates_with_extra(1)),
+        )
+        .await;
+
+        let err = pool
+            .add_transaction(
+                TransactionOrigin::Private,
+                signed_1559_with_fees(&chained, 1, 100_000, 100_000)
+                    .with_validity_predicates(expiry_predicates())
+                    .with_pool_full_diagnosis(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            pool_full_reason(&err),
+            ValidityPoolFullReason::AncestorUnderpriced {
+                ancestor_priority_fee_per_gas: 3_000,
+                required_priority_fee_per_gas: 5_000,
+            }
+        );
+        assert_store(&pool, ancestor, PoolStore::Validity);
+        assert_store(&pool, blocker, PoolStore::Validity);
+    }
+
+    #[tokio::test]
+    async fn validity_admission_ancestor_tie_breaks_by_predicates_before_rejecting() {
+        let (pool, client) = build_integration_pool();
+        let pool = pool.with_validity_pool_limits(ValidityPoolLimits::inherit().with_max_txs(2));
+        let chained = funded_signer(&client);
+        let rival = funded_signer(&client);
+        let ancestor = add(
+            &pool,
+            signed_1559_with_fees(&chained, 0, 5_000, 5_000)
+                .with_validity_predicates(expiry_predicates()),
+        )
+        .await;
+        let rival_hash = add(
+            &pool,
+            signed_1559_with_fees(&rival, 0, 5_000, 5_000)
+                .with_validity_predicates(expiry_predicates_with_extra(1)),
+        )
+        .await;
+
+        let under_floor = signed_1559_with_fees(&chained, 1, 5_000, 4_000)
+            .with_validity_predicates(expiry_predicates())
+            .with_pool_full_diagnosis();
+        let err = pool.add_transaction(TransactionOrigin::Private, under_floor).await.unwrap_err();
+        assert_eq!(
+            pool_full_reason(&err),
+            ValidityPoolFullReason::PriorityFeeTooLow { min_priority_fee_per_gas: 5_000 }
+        );
+        assert_store(&pool, ancestor, PoolStore::Validity);
+        assert_store(&pool, rival_hash, PoolStore::Validity);
+
+        let at_floor = signed_1559_with_fees(&chained, 1, 5_000, 5_000)
+            .with_validity_predicates(expiry_predicates());
+        let admitted = *at_floor.hash();
+        pool.add_transaction(TransactionOrigin::Private, at_floor.with_pool_full_diagnosis())
+            .await
+            .unwrap();
+        assert_gone(&pool, rival_hash);
+        assert_store(&pool, ancestor, PoolStore::Validity);
+        assert_store(&pool, admitted, PoolStore::Validity);
     }
 
     #[tokio::test]

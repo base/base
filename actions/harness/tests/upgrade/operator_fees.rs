@@ -2,11 +2,38 @@
 
 use alloy_primitives::Address;
 use base_action_harness::{
-    ActionL2Source, ActionTestHarness, Batcher, BatcherConfig, ForkMatrix, L1MinerConfig,
-    SharedL1Chain, TestRollupConfigBuilder,
+    ActionTestHarness, BatcherConfig, DerivationEnv, L1MinerConfig, SharedL1Chain,
+    TestRollupConfigBuilder,
 };
-use base_batcher_encoder::{DaType, EncoderConfig};
+use base_common_genesis::UpgradeConfig;
 use base_protocol::L1BlockInfoTx;
+
+/// Returns cumulative upgrade schedules from Granite through Jovian, in activation order.
+///
+/// Every schedule activates Regolith through Fjord at genesis, plus one more fork than the
+/// schedule before it. The `pectra-blob-schedule` patch sits between Holocene and Isthmus.
+fn cumulative_upgrades() -> Vec<(&'static str, UpgradeConfig)> {
+    let fjord = UpgradeConfig {
+        regolith_time: Some(0),
+        canyon_time: Some(0),
+        delta_time: Some(0),
+        ecotone_time: Some(0),
+        fjord_time: Some(0),
+        ..Default::default()
+    };
+    let granite = UpgradeConfig { granite_time: Some(0), ..fjord };
+    let holocene = UpgradeConfig { holocene_time: Some(0), ..granite };
+    let pectra_blob_schedule = UpgradeConfig { pectra_blob_schedule_time: Some(0), ..holocene };
+    let isthmus = UpgradeConfig { isthmus_time: Some(0), ..pectra_blob_schedule };
+    let jovian = UpgradeConfig { jovian_time: Some(0), ..isthmus };
+    vec![
+        ("granite", granite),
+        ("holocene", holocene),
+        ("pectra-blob-schedule", pectra_blob_schedule),
+        ("isthmus", isthmus),
+        ("jovian", jovian),
+    ]
+}
 
 // ---------------------------------------------------------------------------
 // Section 1: L1 info format and operator fee encoding
@@ -27,44 +54,39 @@ use base_protocol::L1BlockInfoTx;
 /// `operator_fee_constant` fields are absent from the calldata; the accessors
 /// on [`L1BlockInfoTx`] return zero for pre-Isthmus variants.
 ///
-/// This assertion holds for every post-Granite pre-Isthmus fork. Running the
-/// same test across Granite, Holocene, and the pectra-blob-schedule patch keeps
-/// the invariant covered as later forks are added to the harness matrix.
+/// This assertion holds for every post-Granite pre-Isthmus fork, so the test
+/// runs across Granite, Holocene, and the pectra-blob-schedule patch.
 #[tokio::test]
 async fn operator_fee_not_encoded_before_isthmus() {
     let batcher_cfg = BatcherConfig::default();
-    ForkMatrix::pre_isthmus()
-        .run_async(|fork_name, upgrades| {
-            let batcher_cfg = batcher_cfg.clone();
-            async move {
-                let rollup_cfg = TestRollupConfigBuilder::base_mainnet(&batcher_cfg)
-                    .with_upgrades(upgrades)
-                    .build();
-                let h = ActionTestHarness::new(L1MinerConfig::default(), rollup_cfg);
-                let l1_chain = SharedL1Chain::from_blocks(h.l1.chain().to_vec());
-                let mut builder = h.create_l2_sequencer(l1_chain);
+    for (fork_name, upgrades) in
+        cumulative_upgrades().into_iter().filter(|(_, u)| u.isthmus_time.is_none())
+    {
+        let rollup_cfg =
+            TestRollupConfigBuilder::base_mainnet(&batcher_cfg).with_upgrades(upgrades).build();
+        let h = ActionTestHarness::new(L1MinerConfig::default(), rollup_cfg);
+        let l1_chain = SharedL1Chain::from_blocks(h.l1.chain().to_vec());
+        let mut builder = h.create_l2_sequencer(l1_chain);
 
-                // Build one block and verify it uses the Ecotone format with zero operator fees.
-                let block = builder.build_next_block_with_single_transaction().await;
-                let l1_info = ActionTestHarness::l1_info_from_block(&block);
+        // Build one block and verify it uses the Ecotone format with zero operator fees.
+        let block = builder.build_next_block_with_single_transaction().await;
+        let l1_info = ActionTestHarness::l1_info_from_block(&block);
 
-                assert!(
-                    matches!(l1_info, L1BlockInfoTx::Ecotone(_)),
-                    "{fork_name}: pre-Isthmus L1 info must use Ecotone format, got {l1_info:?}"
-                );
-                assert_eq!(
-                    l1_info.operator_fee_scalar(),
-                    0,
-                    "{fork_name}: operator_fee_scalar must be zero before Isthmus"
-                );
-                assert_eq!(
-                    l1_info.operator_fee_constant(),
-                    0,
-                    "{fork_name}: operator_fee_constant must be zero before Isthmus"
-                );
-            }
-        })
-        .await;
+        assert!(
+            matches!(l1_info, L1BlockInfoTx::Ecotone(_)),
+            "{fork_name}: pre-Isthmus L1 info must use Ecotone format, got {l1_info:?}"
+        );
+        assert_eq!(
+            l1_info.operator_fee_scalar(),
+            0,
+            "{fork_name}: operator_fee_scalar must be zero before Isthmus"
+        );
+        assert_eq!(
+            l1_info.operator_fee_constant(),
+            0,
+            "{fork_name}: operator_fee_constant must be zero before Isthmus"
+        );
+    }
 }
 
 /// From Isthmus onward, L2 blocks carry the active upgrade's L1 info format
@@ -77,55 +99,51 @@ async fn operator_fee_not_encoded_before_isthmus() {
 /// for every positive timestamp — no sequencer-built block is treated as the
 /// transition block. Every block (ts ≥ 2) uses the full active upgrade format.
 ///
-/// The matrix keeps the same invariant covered across both reachable post-Isthmus
-/// forks: Isthmus itself and Jovian.
+/// The test covers the same invariant across both reachable post-Isthmus forks:
+/// Isthmus itself and Jovian.
 #[tokio::test]
 async fn operator_fee_encoded_in_l1_info_from_isthmus_onward() {
     const OPERATOR_FEE_SCALAR: u32 = 2_000;
     const OPERATOR_FEE_CONSTANT: u64 = 500;
 
     let batcher_cfg = BatcherConfig::default();
-    ForkMatrix::from_isthmus()
-        .run_async(|fork_name, upgrades| {
-            let batcher_cfg = batcher_cfg.clone();
-            async move {
-                let mut rollup_cfg = TestRollupConfigBuilder::base_mainnet(&batcher_cfg)
-                    .with_upgrades(upgrades)
-                    .build();
-                let sys_cfg = rollup_cfg.genesis.system_config.as_mut().unwrap();
-                sys_cfg.operator_fee_scalar = Some(OPERATOR_FEE_SCALAR);
-                sys_cfg.operator_fee_constant = Some(OPERATOR_FEE_CONSTANT);
+    for (fork_name, upgrades) in
+        cumulative_upgrades().into_iter().filter(|(_, u)| u.isthmus_time.is_some())
+    {
+        let mut rollup_cfg =
+            TestRollupConfigBuilder::base_mainnet(&batcher_cfg).with_upgrades(upgrades).build();
+        let sys_cfg = rollup_cfg.genesis.system_config.as_mut().unwrap();
+        sys_cfg.operator_fee_scalar = Some(OPERATOR_FEE_SCALAR);
+        sys_cfg.operator_fee_constant = Some(OPERATOR_FEE_CONSTANT);
 
-                let h = ActionTestHarness::new(L1MinerConfig::default(), rollup_cfg);
-                let l1_chain = SharedL1Chain::from_blocks(h.l1.chain().to_vec());
-                let mut builder = h.create_l2_sequencer(l1_chain);
+        let h = ActionTestHarness::new(L1MinerConfig::default(), rollup_cfg);
+        let l1_chain = SharedL1Chain::from_blocks(h.l1.chain().to_vec());
+        let mut builder = h.create_l2_sequencer(l1_chain);
 
-                // Build one block and verify it uses the active post-Isthmus format with
-                // the configured operator fee params.
-                let block = builder.build_next_block_with_single_transaction().await;
-                let l1_info = ActionTestHarness::l1_info_from_block(&block);
+        // Build one block and verify it uses the active post-Isthmus format with
+        // the configured operator fee params.
+        let block = builder.build_next_block_with_single_transaction().await;
+        let l1_info = ActionTestHarness::l1_info_from_block(&block);
 
-                let expected_format = matches!(
-                    (fork_name, &l1_info),
-                    ("isthmus", L1BlockInfoTx::Isthmus(_)) | ("jovian", L1BlockInfoTx::Jovian(_))
-                );
-                assert!(
-                    expected_format,
-                    "{fork_name}: post-Isthmus L1 info must use the active upgrade format, got {l1_info:?}"
-                );
-                assert_eq!(
-                    l1_info.operator_fee_scalar(),
-                    OPERATOR_FEE_SCALAR,
-                    "{fork_name}: operator_fee_scalar must match the system config"
-                );
-                assert_eq!(
-                    l1_info.operator_fee_constant(),
-                    OPERATOR_FEE_CONSTANT,
-                    "{fork_name}: operator_fee_constant must match the system config"
-                );
-            }
-        })
-        .await;
+        let expected_format = matches!(
+            (fork_name, &l1_info),
+            ("isthmus", L1BlockInfoTx::Isthmus(_)) | ("jovian", L1BlockInfoTx::Jovian(_))
+        );
+        assert!(
+            expected_format,
+            "{fork_name}: post-Isthmus L1 info must use the active upgrade format, got {l1_info:?}"
+        );
+        assert_eq!(
+            l1_info.operator_fee_scalar(),
+            OPERATOR_FEE_SCALAR,
+            "{fork_name}: operator_fee_scalar must match the system config"
+        );
+        assert_eq!(
+            l1_info.operator_fee_constant(),
+            OPERATOR_FEE_CONSTANT,
+            "{fork_name}: operator_fee_constant must match the system config"
+        );
+    }
 }
 
 /// The L1 info format transitions from `Ecotone` to `Isthmus` across three
@@ -353,7 +371,7 @@ async fn isthmus_derivation_crosses_operator_fee_boundary() {
     const OPERATOR_FEE_SCALAR: u32 = 1_200;
     const OPERATOR_FEE_CONSTANT: u64 = 400;
 
-    let batcher_cfg = BatcherConfig::default();
+    let batcher_cfg = BatcherConfig::calldata();
     let isthmus_time = 6u64;
     let mut rollup_cfg = TestRollupConfigBuilder::base_mainnet(&batcher_cfg)
         .through_holocene()
@@ -363,35 +381,22 @@ async fn isthmus_derivation_crosses_operator_fee_boundary() {
     sys_cfg.operator_fee_scalar = Some(OPERATOR_FEE_SCALAR);
     sys_cfg.operator_fee_constant = Some(OPERATOR_FEE_CONSTANT);
 
-    let batcher_cfg = BatcherConfig {
-        encoder: EncoderConfig { da_type: DaType::Calldata, ..EncoderConfig::default() },
-        ..batcher_cfg
-    };
-    let mut h = ActionTestHarness::new(L1MinerConfig::default(), rollup_cfg);
-
-    let l1_chain = SharedL1Chain::from_blocks(h.l1.chain().to_vec());
-    let mut builder = h.create_l2_sequencer(l1_chain);
+    let mut env = DerivationEnv::new(rollup_cfg, batcher_cfg);
 
     let mut isthmus_block_hash = Default::default();
     let mut block4_hash = Default::default();
-    let batcher = Batcher::new(ActionL2Source::new(), &h.rollup_config, batcher_cfg.clone());
     for i in 1..=4u64 {
         // All blocks carry user transactions — Isthmus allows user txs at transition.
-        let block = builder.build_next_block_with_single_transaction().await;
+        let block = env.sequencer.build_next_block_with_single_transaction().await;
         if i == 3 {
             isthmus_block_hash = block.header.hash_slow();
         }
         if i == 4 {
             block4_hash = block.header.hash_slow();
         }
-        batcher.push_block(block);
-        batcher.advance(&mut h.l1).await;
+        env.submit_l2_blocks([block]).await;
     }
 
-    let (mut node, _chain) = h.create_test_rollup_node_from_sequencer(
-        &mut builder,
-        SharedL1Chain::from_blocks(h.l1.chain().to_vec()),
-    );
     // The Isthmus activation block (block 3) has upgrade deposit transactions
     // injected by the derivation pipeline that the sequencer did not execute.
     // These contract deployments change the EVM state root, so we clear the
@@ -400,14 +405,14 @@ async fn isthmus_derivation_crosses_operator_fee_boundary() {
     // derived starting from the pipeline's block 3 state (which includes the
     // Isthmus upgrade contracts), while the sequencer computed it from its own
     // block 3 state (without those contracts).
-    node.register_block_hash(3, isthmus_block_hash);
-    node.register_block_hash(4, block4_hash);
-    node.initialize().await;
+    env.verifier.register_block_hash(3, isthmus_block_hash);
+    env.verifier.register_block_hash(4, block4_hash);
+    env.verifier.initialize().await;
 
-    let total_derived = node.run_until_idle().await;
+    let total_derived = env.verifier.run_until_idle().await;
     assert_eq!(total_derived, 4, "all 4 L2 blocks must be derived");
     assert_eq!(
-        node.l2_safe_number(),
+        env.verifier.l2_safe_number(),
         4,
         "safe head must reach block 4 after crossing the Isthmus operator fee boundary"
     );
@@ -442,7 +447,7 @@ async fn isthmus_derivation_crosses_operator_fee_boundary() {
 /// [`derived_user_tx_counts`]: base_action_harness::TestRollupNode::derived_user_tx_counts
 #[tokio::test]
 async fn jovian_non_empty_transition_batch_generates_deposit_only_block() {
-    let batcher_cfg = BatcherConfig::default();
+    let batcher_cfg = BatcherConfig::calldata();
     let jovian_time = 6u64;
     let mut rollup_cfg = TestRollupConfigBuilder::base_mainnet(&batcher_cfg)
         .through_isthmus()
@@ -453,68 +458,56 @@ async fn jovian_non_empty_transition_batch_generates_deposit_only_block() {
     // fires and a deposit-only block is generated for any pending L2 slot.
     rollup_cfg.seq_window_size = 4;
 
-    let batcher_cfg = BatcherConfig {
-        encoder: EncoderConfig { da_type: DaType::Calldata, ..EncoderConfig::default() },
-        ..batcher_cfg
-    };
-    let mut h = ActionTestHarness::new(L1MinerConfig::default(), rollup_cfg);
-    let l1_chain = SharedL1Chain::from_blocks(h.l1.chain().to_vec());
-    let mut builder = h.create_l2_sequencer(l1_chain);
+    let mut env = DerivationEnv::new(rollup_cfg, batcher_cfg);
 
     // Build three L2 blocks — each with 1 user transaction (the sequencer default).
     // Block 3 (ts=6) is the first Jovian block. The batch validator will drop the
     // non-empty batch for that slot with NonEmptyTransitionBlock.
     let mut jovian_block_hash = Default::default();
-    let batcher = Batcher::new(ActionL2Source::new(), &h.rollup_config, batcher_cfg.clone());
     for i in 1u64..=3 {
-        let block = builder.build_next_block_with_single_transaction().await;
+        let block = env.sequencer.build_next_block_with_single_transaction().await;
         if i == 3 {
             jovian_block_hash = block.header.hash_slow();
         }
-        batcher.push_block(block);
-        batcher.advance(&mut h.l1).await;
+        env.submit_l2_blocks([block]).await;
     }
 
-    // Create the node with only L1 blocks 0–3 visible. Block 4 (which closes
-    // the epoch-0 seq window) is pushed to the shared chain after verifying the
+    // The verifier sees only L1 blocks 0–3 for now. Block 4 (which closes the
+    // epoch-0 seq window) is pushed to the shared chain after verifying the
     // intermediate state, so the first run_until_idle cannot see it yet.
-    let (mut node, chain) = h.create_test_rollup_node_from_sequencer(
-        &mut builder,
-        SharedL1Chain::from_blocks(h.l1.chain().to_vec()),
-    );
+    //
     // The first Jovian block (block 3) is force-included as a deposit-only block by
     // the pipeline (the non-empty batch is dropped). The derived block has different
     // transactions than the sequencer's version, producing a different state root.
     // Clear the sequencer's registered state root for block 3 to skip validation.
-    node.register_block_hash(3, jovian_block_hash);
-    node.initialize().await;
+    env.verifier.register_block_hash(3, jovian_block_hash);
+    env.verifier.initialize().await;
 
     // Signal L1 blocks 1–3. Blocks 1–2 are derived from their valid batches.
     // Block 3's batch is dropped (NonEmptyTransitionBlock) and the pipeline
     // stalls waiting for more L1 data (the seq window has not yet closed).
-    node.run_until_idle().await;
+    env.verifier.run_until_idle().await;
     assert_eq!(
-        node.l2_safe_number(),
+        env.verifier.l2_safe_number(),
         2,
         "only blocks 1–2 derived from valid batches; block 3 pending (batch dropped)"
     );
 
     // Mine L1 block 4 (no batch) and make it visible. This closes the epoch-0
     // sequencing window (0 + seq_window_size 4 = 4), triggering force-inclusion.
-    h.l1.mine_block();
-    chain.push(h.l1.tip().clone());
+    env.harness.mine_and_push(&env.chain);
 
     // Signal L1 block 4. The epoch-0 window is now closed, so the pipeline
     // force-includes L2 slot 3 as a deposit-only block.
-    node.run_until_idle().await;
+    env.verifier.run_until_idle().await;
 
     assert!(
-        node.l2_safe_number() >= 3,
+        env.verifier.l2_safe_number() >= 3,
         "safe head must advance past block 3 after force-inclusion"
     );
 
     // Verify per-block user tx counts via the node's tracking field.
-    let counts = node.derived_user_tx_counts();
+    let counts = env.verifier.derived_user_tx_counts();
     let find = |n: u64| counts.iter().find(|(bn, _)| *bn == n).map(|(_, c)| *c);
 
     assert_eq!(find(1), Some(1), "block 1: batch accepted, 1 user tx");
@@ -583,7 +576,7 @@ async fn operator_fee_config_update_propagates_to_l1_info() {
     const NEW_CONSTANT: u64 = 700;
 
     let l1_sys_cfg_addr = Address::repeat_byte(0xCC);
-    let batcher_cfg = BatcherConfig::default();
+    let batcher_cfg = BatcherConfig::calldata();
     let mut rollup_cfg =
         TestRollupConfigBuilder::base_mainnet(&batcher_cfg).through_isthmus().build();
     rollup_cfg.l1_system_config_address = l1_sys_cfg_addr;
@@ -603,56 +596,30 @@ async fn operator_fee_config_update_propagates_to_l1_info() {
 
     // Snapshot the chain (blocks 0 and 1) before building L2 blocks. The sequencer
     // needs L1 block 1 in its chain to advance the epoch at L2 block 6.
-    let l1_chain = SharedL1Chain::from_blocks(h.l1.chain().to_vec());
-    let mut sequencer = h.create_l2_sequencer(l1_chain);
+    let mut env = DerivationEnv::from_harness(h, batcher_cfg);
 
     // L2 blocks 1–5 (ts=2,4,6,8,10): epoch 0, OLD config.
-    let mut epoch0_blocks: Vec<base_common_consensus::BaseBlock> = Vec::new();
-    for _ in 0..5 {
-        let block = sequencer.build_next_block_with_single_transaction().await;
-        epoch0_blocks.push(block);
-    }
+    let epoch0_blocks = env.sequencer.build_next_blocks_with_single_transactions(5).await;
 
     // L2 block 6 (ts=12): epoch 1, epoch change — NEW config from L1 block 1's receipts.
-    let block6 = sequencer.build_next_block_with_single_transaction().await;
+    let block6 = env.sequencer.build_next_block_with_single_transaction().await;
 
-    let batcher_cfg = BatcherConfig {
-        encoder: EncoderConfig { da_type: DaType::Calldata, ..batcher_cfg.encoder.clone() },
-        ..batcher_cfg
-    };
+    // Batch all epoch-0 blocks into L1 block 2 (ts=24, one Batcher with all 5 blocks).
+    env.submit_l2_blocks(epoch0_blocks).await;
 
-    // Batch all epoch-0 blocks into L1 block 2 (one Batcher with all 5 blocks).
-    {
-        let mut source = ActionL2Source::new();
-        for block in epoch0_blocks {
-            source.push(block);
-        }
-        let batcher = Batcher::new(source, &h.rollup_config, batcher_cfg.clone());
-        batcher.advance(&mut h.l1).await; // L1 block 2, ts=24
-    }
+    // Batch block 6 into L1 block 3 (ts=36).
+    env.submit_l2_blocks([block6]).await;
 
-    // Batch block 6 into L1 block 3.
-    {
-        let mut source = ActionL2Source::new();
-        source.push(block6);
-        let batcher = Batcher::new(source, &h.rollup_config, batcher_cfg.clone());
-        batcher.advance(&mut h.l1).await; // L1 block 3, ts=36
-    }
-
-    // Node snapshot includes all L1 blocks 0–3.
-    let (mut node, _chain) = h.create_test_rollup_node_from_sequencer(
-        &mut sequencer,
-        SharedL1Chain::from_blocks(h.l1.chain().to_vec()),
-    );
-    node.initialize().await;
+    // The verifier sees all L1 blocks 0–3.
+    env.verifier.initialize().await;
 
     for _ in 1u64..=3 {
-        node.run_until_idle().await;
+        env.verifier.run_until_idle().await;
     }
 
-    assert_eq!(node.l2_safe_number(), 6, "all 6 L2 blocks must be derived");
+    assert_eq!(env.verifier.l2_safe_number(), 6, "all 6 L2 blocks must be derived");
 
-    let infos = node.derived_l1_info_txs();
+    let infos = env.verifier.derived_l1_info_txs();
     let find = |n: u64| infos.iter().find(|(bn, _)| *bn == n).map(|(_, tx)| tx);
 
     // Blocks 1–5 (epoch 0, no receipt update) carry OLD fee params.

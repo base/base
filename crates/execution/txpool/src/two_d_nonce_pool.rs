@@ -518,15 +518,18 @@ impl SidecarSenderIds {
 /// tail is included only after every member ahead of it and the run another
 /// store holds in front of them, so it bids the lowest of their bids
 /// ([`Self::min`]). Ranking by its own bid would let a lane whose head never
-/// pays outrank, and push out, lanes that do.
+/// pays outrank, and push out, lanes that do. Equal bids rank by validity
+/// predicate count, fewer higher, as the builder does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Bid {
     /// The lowest fee cap: below it the candidate cannot be included.
     fee_cap: u128,
     /// The lowest tip per gas that does not depend on the base fee.
     tip: UnifiedTipPriority,
-    /// The lowest fee cap that caps a tip at what it leaves over the base fee.
-    tip_fee_cap: u128,
+    /// The lowest fee cap that caps a tip at what it leaves over the base fee,
+    /// held as a per-gas bid (`gas` 1) so it carries the validity predicate
+    /// count that breaks a tie at it.
+    tip_fee_cap: UnifiedTipPriority,
     /// Whether every bidder's sender can pay its coinbase tip. When one cannot,
     /// the other terms are zero, so ranking needs no check of its own, but
     /// [`TwoDNoncePool::diagnose_discard`] reports it rather than a zero fee.
@@ -540,30 +543,27 @@ impl Bid {
 
     fn with_tip_backing<T: BasePooledTx>(transaction: &T, tip_backed: bool) -> Self {
         let fee_cap = transaction.max_fee_per_gas();
+        let predicates = transaction.validity_conditions().len();
         if let Some(tip) = transaction.coinbase_tip() {
             if tip_backed {
                 return Self {
                     fee_cap,
-                    tip: UnifiedTipPriority::new(tip, transaction.gas_limit(), 0),
-                    tip_fee_cap: u128::MAX,
+                    tip: UnifiedTipPriority::new(tip, transaction.gas_limit(), predicates),
+                    tip_fee_cap: UnifiedTipPriority::new(U256::from(u128::MAX), 1, predicates),
                     tip_payable: true,
                 };
             }
             if !transaction.coinbase_tip_payable() {
-                return Self {
-                    fee_cap: 0,
-                    tip: UnifiedTipPriority::default(),
-                    tip_fee_cap: 0,
-                    tip_payable: false,
-                };
+                let nothing = UnifiedTipPriority::new(U256::ZERO, 1, predicates);
+                return Self { fee_cap: 0, tip: nothing, tip_fee_cap: nothing, tip_payable: false };
             }
         }
         // A legacy gas price has no priority fee: all it leaves over the base fee tips.
         let tip = transaction.max_priority_fee_per_gas().map_or(U256::MAX, U256::from);
         Self {
             fee_cap,
-            tip: UnifiedTipPriority::new(tip, 1, 0),
-            tip_fee_cap: fee_cap,
+            tip: UnifiedTipPriority::new(tip, 1, predicates),
+            tip_fee_cap: UnifiedTipPriority::new(U256::from(fee_cap), 1, predicates),
             tip_payable: true,
         }
     }
@@ -586,9 +586,53 @@ impl Bid {
         }
     }
 
-    /// What `fee_cap` leaves over `base_fee`, as a tip per gas.
-    fn tip_left(fee_cap: u128, base_fee: u64) -> UnifiedTipPriority {
-        UnifiedTipPriority::new(U256::from(fee_cap.saturating_sub(u128::from(base_fee))), 1, 0)
+    /// What a fee cap leaves over `base_fee`, as a tip per gas with the fee
+    /// cap's predicate count.
+    fn tip_left(fee_cap: UnifiedTipPriority, base_fee: u64) -> UnifiedTipPriority {
+        UnifiedTipPriority { tip: fee_cap.tip.saturating_sub(U256::from(base_fee)), ..fee_cap }
+    }
+
+    /// The smallest integer priority fee per gas that outranks `displaced`
+    /// for a transaction carrying `predicates` validity predicates.
+    ///
+    /// A priority-fee bid has gas 1, so it ties `displaced` at the floor of
+    /// its per-gas bid; fewer predicates win that tie, otherwise the next wei
+    /// is needed. `None` when the fee exceeds `u128::MAX`.
+    fn minimum_priority_fee(displaced: UnifiedTipPriority, predicates: usize) -> Option<u128> {
+        let gas = U256::from(displaced.gas.max(1));
+        let floor = displaced.tip / gas;
+        let minimum = if UnifiedTipPriority::new(floor, 1, predicates) > displaced {
+            floor
+        } else {
+            floor.checked_add(U256::from(1))?
+        };
+        u128::try_from(minimum).ok()
+    }
+
+    /// The smallest coinbase tip that outranks `displaced` for a transaction
+    /// with `gas_limit` and `predicates` validity predicates.
+    ///
+    /// Ties `displaced` at the exact quotient of its per-gas bid over
+    /// `gas_limit`; fewer predicates win that tie, otherwise the next wei is
+    /// needed. `None` when the tip exceeds `U256::MAX`.
+    fn minimum_coinbase_tip(
+        displaced: UnifiedTipPriority,
+        gas_limit: u64,
+        predicates: usize,
+    ) -> Option<U256> {
+        let gas_limit = gas_limit.max(1);
+        let product: Uint<320, 5> = displaced.tip.widening_mul(U64::from(gas_limit));
+        let floor_320 = product / Uint::<320, 5>::from(displaced.gas.max(1));
+        let limbs = floor_320.as_limbs();
+        if limbs[4] != 0 {
+            return None;
+        }
+        let floor = U256::from_limbs([limbs[0], limbs[1], limbs[2], limbs[3]]);
+        if UnifiedTipPriority::new(floor, gas_limit, predicates) > displaced {
+            Some(floor)
+        } else {
+            floor.checked_add(U256::from(1))
+        }
     }
 }
 
@@ -710,7 +754,7 @@ impl SimulatedCandidates {
 struct EvictionOrder {
     unexecutable: BTreeSet<(bool, u128, Reverse<Instant>, TxHash)>,
     by_tip: BTreeSet<(bool, UnifiedTipPriority, Reverse<Instant>, TxHash)>,
-    by_fee_cap: BTreeSet<(bool, u128, Reverse<Instant>, TxHash)>,
+    by_fee_cap: BTreeSet<(bool, UnifiedTipPriority, Reverse<Instant>, TxHash)>,
 }
 
 impl EvictionOrder {
@@ -1168,14 +1212,11 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             }
         }
 
+        let incoming_predicates = discarded.transaction.validity_conditions().len();
         let required_priority_fee = match displaced_exec_tip {
             Some(displaced) => {
-                let Some(min_wei) =
-                    (displaced.tip / U256::from(displaced.gas.max(1))).checked_add(U256::from(1))
+                let Some(min_wei) = Bid::minimum_priority_fee(displaced, incoming_predicates)
                 else {
-                    return ValidityPoolFullReason::InsufficientCapacity;
-                };
-                let Ok(min_wei) = u128::try_from(min_wei) else {
                     return ValidityPoolFullReason::InsufficientCapacity;
                 };
                 min_wei
@@ -1240,7 +1281,8 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         }
 
         if let Some(tip) = tx.coinbase_tip().filter(|_| discarded_would_be_backed) {
-            let coinbase_priority = UnifiedTipPriority::new(tip, tx.gas_limit(), 0);
+            let coinbase_priority =
+                UnifiedTipPriority::new(tip, tx.gas_limit(), incoming_predicates);
             if fee_cap < base_fee_u128
                 && displaced_exec_tip.is_none_or(|displaced| coinbase_priority > displaced)
             {
@@ -1254,14 +1296,11 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
                 return ValidityPoolFullReason::InsufficientCapacity;
             };
             let gas_limit = tx.gas_limit();
-            let min_product: Uint<320, 5> = displaced.tip.widening_mul(U64::from(gas_limit.max(1)));
-            let min_tip_320 = (min_product / Uint::<320, 5>::from(displaced.gas.max(1)))
-                + Uint::<320, 5>::from(1u64);
-            let limbs = min_tip_320.as_limbs();
-            if limbs[4] != 0 {
+            let Some(min_coinbase_tip) =
+                Bid::minimum_coinbase_tip(displaced, gas_limit, incoming_predicates)
+            else {
                 return ValidityPoolFullReason::InsufficientCapacity;
-            }
-            let min_coinbase_tip = U256::from_limbs([limbs[0], limbs[1], limbs[2], limbs[3]]);
+            };
             return ValidityPoolFullReason::CoinbaseTipTooLow {
                 min_coinbase_tip,
                 gas_limit,
@@ -2836,7 +2875,7 @@ where
 mod tests {
     use std::{
         sync::atomic::{AtomicUsize, Ordering},
-        time::Instant,
+        time::{Duration, Instant},
     };
 
     use alloy_consensus::{
@@ -4382,6 +4421,79 @@ mod tests {
 
         assert_eq!(evicted_hashes(&mut pool), vec![thin_cap_hash]);
         assert!(pool.contains(&tipping_hash));
+    }
+
+    #[test]
+    fn at_an_equal_tip_eviction_drops_the_candidate_with_more_predicates() {
+        let (mut pool, more, fewer) = equal_bids_with_more_predicates_first(5, 100);
+
+        assert_eq!(evicted_hashes(&mut pool), vec![more]);
+        assert!(pool.contains(&fewer));
+    }
+
+    #[test]
+    fn at_an_equal_fee_cap_eviction_drops_the_candidate_with_more_predicates() {
+        let (mut pool, more, fewer) = equal_bids_with_more_predicates_first(100, 15);
+
+        assert_eq!(evicted_hashes(&mut pool), vec![more]);
+        assert!(pool.contains(&fewer));
+    }
+
+    /// Eviction ranks by the default ordering's bid whatever ordering the
+    /// builder runs: under the FIFO timestamp ordering the builder picks the
+    /// older candidate first, yet at an equal bid eviction still drops it.
+    #[test]
+    fn eviction_breaks_equal_bids_by_predicates_under_timestamp_ordering_too() {
+        let (mut pool, more, fewer) = equal_bids_with_more_predicates_first(5, 100);
+
+        let picked: Vec<_> = pool
+            .best_transactions(BaseOrdering::timestamp(), 10, false)
+            .map(|tx| *tx.hash())
+            .collect();
+        assert_eq!(picked, vec![more, fewer]);
+        assert_eq!(evicted_hashes(&mut pool), vec![more]);
+    }
+
+    /// A capacity-1 pool at base fee 10 holding two validity transactions at
+    /// the same bid, with predicates that can all hold: one with two predicates
+    /// received first, then one with one predicate. Returns the pool and their
+    /// hashes, the two-predicate one first. A 5-of-100 bid ranks by its tip and
+    /// a 100-of-15 bid by what its fee cap leaves over the base fee.
+    fn equal_bids_with_more_predicates_first(
+        max_priority_fee_per_gas: u128,
+        max_fee_per_gas: u128,
+    ) -> (TwoDNoncePool<BasePooledTransaction>, TxHash, TxHash) {
+        let mut pool = capped_pool(1);
+        pool.set_base_fee(10);
+        let empty_balance = |address: Address| ValidityPredicate::Balance {
+            address,
+            op: ValidityOperator::Equal,
+            value: U256::ZERO,
+        };
+        let candidate =
+            |predicates: Vec<ValidityPredicate>, received_at: u128, timestamp: Instant| {
+                let signed =
+                    signed_nonce_free_tx(&signer(), 1, max_priority_fee_per_gas, max_fee_per_gas);
+                let transaction = BasePooledTransaction::new_with_received_at(
+                    signed.clone_into_consensus(),
+                    signed.encoded_length(),
+                    received_at,
+                )
+                .with_validity_predicates(predicates);
+                valid_pool_transaction_at(transaction, timestamp)
+            };
+        let received = Instant::now();
+        let more = candidate(
+            vec![empty_balance(Address::ZERO), empty_balance(Address::with_last_byte(1))],
+            1_000,
+            received,
+        );
+        let fewer =
+            candidate(vec![empty_balance(Address::ZERO)], 2_000, received + Duration::from_secs(1));
+        let (more_hash, fewer_hash) = (*more.hash(), *fewer.hash());
+        pool.insert_validated(more, 0).unwrap();
+        pool.insert_validated(fewer, 0).unwrap();
+        (pool, more_hash, fewer_hash)
     }
 
     #[test]

@@ -1,6 +1,6 @@
 [package]
 name = "base-common-evm2"
-description = "Base EVM2 execution type family (scaffold)"
+description = "Base execution engine on EVM2"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,10 +13,14 @@ workspace = true
 
 [dependencies]
 # base
+base-common-flz.workspace = true
 base-common-genesis.workspace = true
 base-common-base-tx.workspace = true
 base-common-l1-fees.workspace = true
 base-common-consensus.workspace = true
+base-execution-base-tx.workspace = true
+base-precompile-storage = { workspace = true, default-features = false, features = ["evm2", "std"] }
+base-common-precompiles = { workspace = true, default-features = false, features = ["evm2", "std"] }
 
 # evm2
 evm2 = { workspace = true, features = ["std"] }
@@ -30,14 +34,15 @@ alloy-primitives.workspace = true
 # base — the revm execution path, for the differential parity harnesses. The other base, evm2,
 # and alloy crates the tests use are already in [dependencies]; Cargo unifies features across both
 # sections, so only the dev-only crates are listed here.
-base-common-evm = { workspace = true, features = ["blst", "c-kzg", "optional_balance_check", "portable", "secp256k1", "std"] }
-# base — the revm precompile set, as the source of truth for the precompile-cap parity test.
-base-common-precompiles.workspace = true
-# base — the revm transition hooks + fork schedule, for the transition-parity harness.
+# base-common-chains: the revm transition hooks + fork schedule, for the transition-parity harness.
 base-common-chains.workspace = true
+base-common-evm = { workspace = true, features = ["blst", "c-kzg", "optional_balance_check", "optional_fee_charge", "portable", "secp256k1", "std"] }
 
 # alloy — ForkCondition, to build the revm-side fork schedule in the transition-parity harness.
 alloy-hardforks.workspace = true
 
 # revm
 revm = { workspace = true, features = ["std"] }
+
+# k256 — signs the transactions in the Base transaction parity harness.
+k256 = { workspace = true, features = ["ecdsa"] }

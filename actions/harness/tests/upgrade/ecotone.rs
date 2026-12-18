@@ -1,9 +1,9 @@
 //! Action tests for the Ecotone upgrade activation boundary.
 
 use base_action_harness::{
-    ActionTestHarness, BatcherConfig, L1MinerConfig, SharedL1Chain, TestRollupConfigBuilder,
+    ActionTestHarness, BatcherConfig, DerivationEnv, L1MinerConfig, SharedL1Chain,
+    TestRollupConfigBuilder,
 };
-use base_batcher_encoder::{DaType, EncoderConfig};
 use base_common_genesis::UpgradeConfig;
 use base_protocol::L1BlockInfoTx;
 
@@ -103,10 +103,7 @@ async fn ecotone_l1_info_format_transitions_at_activation() {
 /// where `NonEmptyTransitionBlock` *does* fire.
 #[tokio::test]
 async fn ecotone_activation_block_user_txs_accepted_at_batch_layer() {
-    let batcher_cfg = BatcherConfig {
-        encoder: EncoderConfig { da_type: DaType::Calldata, ..EncoderConfig::default() },
-        ..BatcherConfig::default()
-    };
+    let batcher_cfg = BatcherConfig::calldata();
 
     // Canyon and Delta active at genesis; Ecotone at ts=6 (block 3).
     let ecotone_time = 6u64;
@@ -118,50 +115,49 @@ async fn ecotone_activation_block_user_txs_accepted_at_batch_layer() {
     };
     let rollup_cfg =
         TestRollupConfigBuilder::base_mainnet(&batcher_cfg).with_upgrades(upgrades).build();
-    let mut h = ActionTestHarness::new(L1MinerConfig::default(), rollup_cfg);
-
-    let l1_chain = SharedL1Chain::from_blocks(h.l1.chain().to_vec());
-    let mut builder = h.create_l2_sequencer(l1_chain);
+    let mut env = DerivationEnv::new(rollup_cfg, batcher_cfg);
 
     // Blocks 1 and 2: pre-Ecotone, user txs OK.
     for nonce in 0..2 {
-        let block = builder.build_next_block_with_single_transaction().await;
-        h.submit_single_batch_zlib_calldata(&batcher_cfg, &block, nonce)
+        let block = env.sequencer.build_next_block_with_single_transaction().await;
+        env.harness
+            .submit_single_batch_zlib_calldata(&env.batcher_cfg, &block, nonce)
             .expect("valid pre-Ecotone zlib batch");
+        env.chain.push(env.harness.l1.tip().clone());
     }
 
     // Block 3 at ts=6 (first Ecotone): build WITH a user tx. Unlike Jovian,
     // Ecotone has no NonEmptyTransitionBlock batch check, so this batch is
     // accepted and block 3 is NOT deposit-only.
-    let block3_with_user_tx = builder.build_next_block_with_single_transaction().await;
+    let block3_with_user_tx = env.sequencer.build_next_block_with_single_transaction().await;
     assert_eq!(
         block3_with_user_tx.header.timestamp, ecotone_time,
         "block 3 must land exactly at ecotone_time"
     );
-    h.submit_single_batch_zlib_calldata(&batcher_cfg, &block3_with_user_tx, 2)
+    env.harness
+        .submit_single_batch_zlib_calldata(&env.batcher_cfg, &block3_with_user_tx, 2)
         .expect("valid Ecotone activation zlib batch");
+    env.chain.push(env.harness.l1.tip().clone());
 
     // Block 4: post-Ecotone, user txs OK.
-    let block4 = builder.build_next_block_with_single_transaction().await;
-    h.submit_single_batch_zlib_calldata(&batcher_cfg, &block4, 3)
+    let block4 = env.sequencer.build_next_block_with_single_transaction().await;
+    env.harness
+        .submit_single_batch_zlib_calldata(&env.batcher_cfg, &block4, 3)
         .expect("valid post-Ecotone zlib batch");
+    env.chain.push(env.harness.l1.tip().clone());
 
-    let (mut node, _chain) = h.create_test_rollup_node_from_sequencer(
-        &mut builder,
-        SharedL1Chain::from_blocks(h.l1.chain().to_vec()),
-    );
-    node.initialize().await;
+    env.verifier.initialize().await;
 
     // Drive derivation through all 4 L1 blocks.
     for _ in 1..=4u64 {
-        node.run_until_idle().await;
+        env.verifier.run_until_idle().await;
     }
 
     // Ecotone has no NonEmptyTransitionBlock batch check, so block 3's batch
     // (with user txs) is accepted. All 4 blocks must derive: block 3 is NOT
     // deposit-only, unlike the Jovian transition block.
     assert_eq!(
-        node.l2_safe_number(),
+        env.verifier.l2_safe_number(),
         4,
         "safe head must reach block 4; Ecotone has no batch-level empty-block enforcement"
     );
@@ -185,10 +181,7 @@ async fn ecotone_activation_block_user_txs_accepted_at_batch_layer() {
 /// All 4 L2 blocks must be derived.
 #[tokio::test]
 async fn ecotone_derivation_crosses_activation_boundary() {
-    let batcher_cfg = BatcherConfig {
-        encoder: EncoderConfig { da_type: DaType::Calldata, ..EncoderConfig::default() },
-        ..BatcherConfig::default()
-    };
+    let batcher_cfg = BatcherConfig::calldata();
 
     // All forks through Delta active at genesis so that Ecotone activates alone at ts=6.
     let ecotone_time = 6u64;
@@ -200,34 +193,29 @@ async fn ecotone_derivation_crosses_activation_boundary() {
     };
     let rollup_cfg =
         TestRollupConfigBuilder::base_mainnet(&batcher_cfg).with_upgrades(upgrades).build();
-    let mut h = ActionTestHarness::new(L1MinerConfig::default(), rollup_cfg);
-
-    let l1_chain = SharedL1Chain::from_blocks(h.l1.chain().to_vec());
-    let mut builder = h.create_l2_sequencer(l1_chain);
+    let mut env = DerivationEnv::new(rollup_cfg, batcher_cfg);
 
     // Build and submit 4 L2 blocks individually (one batch per L1 block).
     for i in 1..=4u64 {
         let block = if i == 3 {
             // First Ecotone block: must be deposit-only (no user txs) because
             // the pipeline prepends the Ecotone upgrade transactions here.
-            builder.build_empty_block().await
+            env.sequencer.build_empty_block().await
         } else {
-            builder.build_next_block_with_single_transaction().await
+            env.sequencer.build_next_block_with_single_transaction().await
         };
-        h.submit_single_batch_zlib_calldata(&batcher_cfg, &block, i - 1)
+        env.harness
+            .submit_single_batch_zlib_calldata(&env.batcher_cfg, &block, i - 1)
             .expect("valid zlib batch across Ecotone activation");
+        env.chain.push(env.harness.l1.tip().clone());
     }
 
-    let (mut node, _chain) = h.create_test_rollup_node_from_sequencer(
-        &mut builder,
-        SharedL1Chain::from_blocks(h.l1.chain().to_vec()),
-    );
-    node.initialize().await;
+    env.verifier.initialize().await;
 
-    let total_derived = node.run_until_idle().await;
+    let total_derived = env.verifier.run_until_idle().await;
     assert_eq!(total_derived, 4, "all 4 L2 blocks must be derived");
     assert_eq!(
-        node.l2_safe_number(),
+        env.verifier.l2_safe_number(),
         4,
         "derivation must succeed through the Ecotone activation boundary"
     );

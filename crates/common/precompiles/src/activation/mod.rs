@@ -7,7 +7,5 @@ pub use storage::{ActivationAdminConfig, ActivationRegistryStorage};
 
 mod dispatch;
 
-#[cfg(feature = "revm")]
 mod precompile;
-#[cfg(feature = "revm")]
 pub use precompile::ActivationRegistry;

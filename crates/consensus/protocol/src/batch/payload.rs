@@ -70,9 +70,9 @@ impl SpanBatchPayload {
 
     /// Decode block transaction counts from a reader.
     pub fn decode_block_tx_counts(&mut self, r: &mut &[u8]) -> Result<(), SpanBatchError> {
-        // Initially allocate the vec with the block count, to reduce re-allocations in the first
-        // few blocks.
-        let mut block_tx_counts = Vec::with_capacity(self.block_count as usize);
+        // Each count is a uvarint of at least one byte, so the remaining input bounds how many
+        // can follow.
+        let mut block_tx_counts = Vec::with_capacity((self.block_count as usize).min(r.len()));
 
         for _ in 0..self.block_count {
             let (block_tx_count, remaining) = unsigned_varint::decode::u64(r)

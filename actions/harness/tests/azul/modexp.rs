@@ -1,8 +1,9 @@
 //! MODEXP precompile tests across the Base Azul boundary.
 
 use alloy_primitives::{Bytes, TxKind, U256, hex};
+use base_action_harness::TEST_ACCOUNT_ADDRESS;
 
-use crate::env::AzulTestEnv;
+use crate::env::azul_env;
 
 // ─── MODEXP probe contract ──────────────────────────────────────────
 //
@@ -71,12 +72,16 @@ impl ModexpInput {
 /// Pre-fork the oversized call succeeds; post-fork it fails.
 #[tokio::test]
 async fn azul_modexp_upper_bound() {
-    let mut env = AzulTestEnv::new();
-    let contract_addr = env.first_contract_address();
+    let mut env = azul_env();
+    let contract_addr = TEST_ACCOUNT_ADDRESS.create(0);
 
     // ── Block 1 (ts=2, pre-fork): deploy MODEXP probe contract ──────
-    let deploy_tx =
-        env.create_tx(TxKind::Create, Bytes::from_static(&MODEXP_INIT_CODE), U256::ZERO, 100_000);
+    let deploy_tx = env.sequencer.create_tx(
+        TxKind::Create,
+        Bytes::from_static(&MODEXP_INIT_CODE),
+        U256::ZERO,
+        100_000,
+    );
     let block1 = env.sequencer.build_next_block_with_transactions(vec![deploy_tx]).await;
 
     assert!(env.sequencer.has_code(contract_addr), "deployed contract must have non-empty code");
@@ -85,7 +90,7 @@ async fn azul_modexp_upper_bound() {
     let oversized_input = ModexpInput::build(&vec![0u8; 1025], &[], &[2]);
 
     // ── Block 2 (ts=4, pre-fork): call MODEXP with oversized input ───
-    let call_pre = env.create_tx(
+    let call_pre = env.sequencer.create_tx(
         TxKind::Call(contract_addr),
         Bytes::from(oversized_input.clone()),
         U256::ZERO,
@@ -102,7 +107,7 @@ async fn azul_modexp_upper_bound() {
     }
 
     // ── Block 3 (ts=6, post-fork): call MODEXP with oversized input ──
-    let call_post = env.create_tx(
+    let call_post = env.sequencer.create_tx(
         TxKind::Call(contract_addr),
         Bytes::from(oversized_input),
         U256::ZERO,
@@ -121,18 +126,28 @@ async fn azul_modexp_upper_bound() {
     }
 
     // ── Batch and derive ─────────────────────────────────────────────
-    env.derive_blocks([(block1, 1), (block2, 2), (block3, 3)], 3, "Base Azul").await;
+    env.verifier.initialize().await;
+    env.derive_blocks([block1, block2, block3]).await;
+    assert_eq!(
+        env.verifier.l2_safe_number(),
+        3,
+        "all 3 L2 blocks must derive through the Base Azul boundary"
+    );
 }
 
 /// EIP-7883: MODEXP gas cost increases after Base Azul (min 200→500, general cost tripled).
 #[tokio::test]
 async fn azul_modexp_gas_cost_increase() {
-    let mut env = AzulTestEnv::new();
-    let contract_addr = env.first_contract_address();
+    let mut env = azul_env();
+    let contract_addr = TEST_ACCOUNT_ADDRESS.create(0);
 
     // ── Block 1 (ts=2, pre-fork): deploy MODEXP probe contract ──────
-    let deploy_tx =
-        env.create_tx(TxKind::Create, Bytes::from_static(&MODEXP_INIT_CODE), U256::ZERO, 100_000);
+    let deploy_tx = env.sequencer.create_tx(
+        TxKind::Create,
+        Bytes::from_static(&MODEXP_INIT_CODE),
+        U256::ZERO,
+        100_000,
+    );
     let block1 = env.sequencer.build_next_block_with_transactions(vec![deploy_tx]).await;
 
     assert!(env.sequencer.has_code(contract_addr), "deployed contract must have non-empty code");
@@ -141,7 +156,7 @@ async fn azul_modexp_gas_cost_increase() {
     let small_input = ModexpInput::build(&[2], &[3], &[5]);
 
     // ── Block 2 (ts=4, pre-fork): call MODEXP ────────────────────────
-    let call_pre = env.create_tx(
+    let call_pre = env.sequencer.create_tx(
         TxKind::Call(contract_addr),
         Bytes::from(small_input.clone()),
         U256::ZERO,
@@ -159,8 +174,12 @@ async fn azul_modexp_gas_cost_increase() {
     }
 
     // ── Block 3 (ts=6, post-fork): call MODEXP with same input ───────
-    let call_post =
-        env.create_tx(TxKind::Call(contract_addr), Bytes::from(small_input), U256::ZERO, 100_000);
+    let call_post = env.sequencer.create_tx(
+        TxKind::Call(contract_addr),
+        Bytes::from(small_input),
+        U256::ZERO,
+        100_000,
+    );
     let block3 = env.sequencer.build_next_block_with_transactions(vec![call_post]).await;
 
     let gas_delta_post;
@@ -179,5 +198,11 @@ async fn azul_modexp_gas_cost_increase() {
     );
 
     // ── Batch and derive ─────────────────────────────────────────────
-    env.derive_blocks([(block1, 1), (block2, 2), (block3, 3)], 3, "Base V1").await;
+    env.verifier.initialize().await;
+    env.derive_blocks([block1, block2, block3]).await;
+    assert_eq!(
+        env.verifier.l2_safe_number(),
+        3,
+        "all 3 L2 blocks must derive through the Base V1 boundary"
+    );
 }
