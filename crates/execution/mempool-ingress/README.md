@@ -88,6 +88,10 @@ answering as leader can supply user verdicts or become the read target, never a 
 - Any failure drops the batch: a replica that cannot be reached, a timeout (5 s), an error answer,
   an HTTP status other than success, a request over the client's limit. So does a transaction
   that would overflow the outbox. The replica's next batch then carries `gap: true`, and the replica reloads the other replicas' pools.
+- A starting ingress sends `gap: true` in its first call to each replica, as it cannot know what
+  the ingress it replaces lost: a failed batch, a gap not delivered yet, an outbox not drained.
+  The replica coalesces the asks of every ingress that starts, and rests for its reload cooldown
+  after each reload, so a gap reported meanwhile waits for the cooldown to end.
 - `stop` drains: the server finishes the calls in flight, then each replica gets what its outbox
   still holds, within 5 s.
 

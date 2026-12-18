@@ -82,8 +82,8 @@ pub enum SubmittedPredicate {
 /// validity ingress with the mempool off, so a wallet reads the same refusal either way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ValidityError {
-    /// A storage mask that is empty or not one run of whole bytes.
-    #[error("storage predicate at index {index} does not mask one run of whole bytes")]
+    /// A storage mask that is empty or neither a single bit nor a run of whole bytes.
+    #[error("storage predicate at index {index} must select one bit or a run of whole bytes")]
     SplitMask {
         /// Position of the predicate.
         index: usize,
@@ -236,8 +236,7 @@ impl SubmittedPredicate {
 
     /// The predicate as the pool reads it. `index` is its position, for errors.
     ///
-    /// A storage mask must be one run of bits: the pool compares a field as one unsigned
-    /// number.
+    /// A storage mask selects a flag or a run of whole bytes.
     pub fn pool_predicate(&self, index: usize) -> Result<Predicate, ValidityError> {
         Ok(match *self {
             Self::Balance { address, op, value } => {

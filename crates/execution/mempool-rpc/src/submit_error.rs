@@ -154,7 +154,7 @@ pub enum RefusalData {
         /// The maximum.
         max: usize,
     },
-    /// A storage predicate whose mask is not one run of whole bytes.
+    /// A storage predicate whose mask is neither a single bit nor a run of whole bytes.
     SplitStorageMask {
         /// Position of the predicate.
         index: usize,

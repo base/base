@@ -103,9 +103,11 @@ impl<T: Conditional> Pool<T> {
                 if account.state.code_hash != value.code_hash {
                     code_changed.push(id);
                 }
+                let old_balance = account.state.balance;
                 account.state = value;
                 if balance_changed {
                     self.touch_account(id);
+                    self.touch_affordability(id, old_balance);
                 }
                 if nonce_moved && let Some(&lane) = self.lane_ids.get(&LaneKey::Nonce(*address)) {
                     moved_lanes.push(lane);
@@ -238,10 +240,23 @@ impl<T: Conditional> Pool<T> {
         let old = self.env;
         self.env = env;
         if old.prices != env.prices {
+            // A charge whose cost crosses its account's balance changes what its lane reserves.
+            let mut crossed = Vec::new();
             for entry in self.entries.values_mut() {
+                let mut crosses = false;
                 for index in 0..entry.charges.len() {
-                    entry.charges[index].cost = entry.cost(index, &env.prices);
+                    let cost = entry.cost(index, &env.prices);
+                    let live = &mut entry.charges[index];
+                    let balance = self.accounts[live.account].state.balance;
+                    crosses |= (live.cost <= balance) != (cost <= balance);
+                    live.cost = cost;
                 }
+                if crosses {
+                    crossed.push(entry.lane);
+                }
+            }
+            for lane in crossed {
+                self.touch_lane(lane);
             }
             let accounts: Vec<AccountIdx> = self.accounts.ids().collect();
             for id in accounts {

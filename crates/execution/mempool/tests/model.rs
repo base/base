@@ -252,7 +252,7 @@ fn derive(txs: &[ModelTx], world: &World) -> Derived {
         LaneOf::Nonce(sender) => Some(world.account(*sender).nonce),
         LaneOf::OneTimeId(_) => None,
     };
-    // Whether no nonce gap is ahead of it in its lane: only those count toward funding.
+    // Whether no nonce gap is ahead of it in its lane: only those can wait for funds.
     let mut contiguous = vec![false; n];
     for (lane, members) in &lanes {
         let next_nonce = next_nonce(lane);
@@ -279,14 +279,33 @@ fn derive(txs: &[ModelTx], world: &World) -> Derived {
             by_account.entry(account).or_default().push(i);
         }
     }
+    // Whether its charges hold balance ahead of later ones: it is contiguous, and every member of
+    // its lane up to it meets the fixed block conditions and has each charge covered by its account alone.
+    let prices = &world.env.prices;
+    let mut reserves = vec![false; n];
+    for members in lanes.values() {
+        let mut runnable = true;
+        for &i in members {
+            runnable &= txs[i].checks().iter().all(|check| {
+                check.holds(world)
+                    || matches!(check, Check::Predicate(p) if p.subject().key().is_state())
+            }) && accounts(&txs[i].tx)
+                .into_iter()
+                .all(|account| cost(&txs[i].tx, account, prices) <= world.account(account).balance);
+            reserves[i] = contiguous[i] && runnable;
+        }
+    }
     for (account, mut members) in by_account {
         members.sort_by_key(|i| (terms[*i].2, txs[*i].nonce()));
         let balance = world.account(account).balance;
         let mut sum = U256::ZERO;
         for i in members.into_iter().filter(|i| contiguous[*i]) {
-            sum = sum.saturating_add(cost(&txs[i].tx, account, &world.env.prices));
-            if sum > balance {
+            let cost = cost(&txs[i].tx, account, prices);
+            if sum.saturating_add(cost) > balance {
                 waits[i].insert(Wait::Funds);
+            }
+            if reserves[i] {
+                sum = sum.saturating_add(cost);
             }
         }
     }
@@ -478,8 +497,9 @@ impl Model {
                 (0..self.txs.len()).filter(|i| in_budget(*i)).collect();
             candidates.sort_by_key(|i| current.standing[*i]);
             // Every entry looked at counts toward the scan: each candidate, and every later
-            // member of a victim's lane, freed already or not. A victim whose suffix does not
-            // fit the scan left is passed over.
+            // member of a victim's lane not freed already. A victim whose suffix does not fit
+            // the scan left is passed over. A Ready newcomer may take its own lane's later
+            // transactions, never its earlier ones.
             let mut scan = self.config.max_eviction_scan;
             let mut made_room = false;
             // Stopped by an entry that does not rank below the newcomer, the refusal names the
@@ -497,11 +517,15 @@ impl Model {
                     }
                     break;
                 }
-                if frees(&victims, i) || self.txs[i].lane() == newcomer.lane() {
+                let own = self.txs[i].lane() == newcomer.lane();
+                let later = self.txs[i].nonce() > newcomer.nonce();
+                if frees(&victims, i) || (own && !(standing.0 && later)) {
                     continue;
                 }
-                let suffix = self.txs.iter().filter(|other| {
-                    other.lane() == self.txs[i].lane() && other.nonce() > self.txs[i].nonce()
+                let suffix = (0..self.txs.len()).filter(|j| {
+                    self.txs[*j].lane() == self.txs[i].lane()
+                        && self.txs[*j].nonce() > self.txs[i].nonce()
+                        && !frees(&victims, *j)
                 });
                 let Some(left) = scan.checked_sub(suffix.count()) else { continue };
                 scan = left;
@@ -1185,10 +1209,13 @@ proptest! {
     }
 }
 
-/// A lane suffix counts toward the eviction scan. The newcomer, Ready on sender 3's empty
-/// nonce, needs pool room in a full regular budget. Sender 2's Parked nonce 1 is evicted with its
-/// validity successor, which is not enough, and the next candidate, sender 2's Ready nonce 0,
-/// would bring a suffix of three, more than the scan of six has left: it is passed over.
+/// A lane suffix counts toward the eviction scan once. The newcomer, Ready on sender 3's empty
+/// nonce 0, needs pool room in a full regular budget; the scan is six. It takes its own Parked
+/// nonce 2 (scan left 5), then sender 2's Parked nonce 1 with its validity successor (left 3),
+/// then its own nonce 1, whose suffix was freed already (left 2), then sender 2's Ready nonce 0,
+/// whose two later transactions were freed already (left 1), which makes room. Counting freed
+/// members again, nonce 0 would bring three and be passed over; skipping its own lane, the
+/// newcomer would be refused at sender 1's Ready transactions.
 #[test]
 fn eviction_scan_counts_lane_suffixes() {
     let admit = |sender,
@@ -1223,7 +1250,7 @@ fn eviction_scan_counts_lane_suffixes() {
         admit(2, 3, 1, 0, 0, 50, vec![(0, Op::Lt, 1)]),
         admit(1, 0, 11, 1, 0, 213, Vec::new()),
         admit(3, 3, 1, 0, 21_000, 273, Vec::new()),
-        admit(3, 0, 10, 0, 21_000, 196, Vec::new()),
+        admit(3, 0, 10, 0, 21_000, 600, Vec::new()),
     ])
     .unwrap();
 }

@@ -1,6 +1,6 @@
 //! Admission: every decision is taken before anything is written.
 
-use core::cmp::Reverse;
+use core::{cmp::Reverse, ops::Range};
 use std::sync::Arc;
 
 use alloy_primitives::{Address, TxHash, U256, map::HashSet};
@@ -261,6 +261,8 @@ impl<T: Conditional> Pool<T> {
 
         let funded = facts.charges().iter().enumerate().all(|(index, charge)| {
             // An account no pooled transaction charges pays for this one: admission checked it.
+            // Otherwise it comes last in funding order, behind every reservation but those of its
+            // own lane's later transactions, which come after it.
             let Some(account) = self.account(charge.account) else { return true };
             let cost = facts.cost(index, &self.env.prices);
             let before = account
@@ -269,7 +271,7 @@ impl<T: Conditional> Pool<T> {
                 .filter(|(id, _)| !room.frees(*id))
                 .filter(|(id, _)| {
                     let other = &self.entries[*id];
-                    other.contiguous && !(Some(other.lane) == lane && other.nonce > nonce)
+                    other.reserves && !(Some(other.lane) == lane && other.nonce > nonce)
                 })
                 .fold(U256::ZERO, |sum, (id, index)| {
                     sum.saturating_add(self.entries[*id].charges[*index as usize].cost)
@@ -285,17 +287,11 @@ impl<T: Conditional> Pool<T> {
         }
     }
 
-    /// Picks victims until the newcomer's budget has pool room, from the bottom of that budget's
-    /// order: Parked first, then Ready, each strictly below the newcomer and outside its lane. Each
-    /// pick takes the victim's whole lane suffix, whatever the budget of its members, so it can
-    /// also remove Ready transactions and transactions of the other budget, each ranked below the
-    /// victim. Every entry looked at, and every suffix taken, counts toward
-    /// [`Config::max_eviction_scan`](crate::Config::max_eviction_scan), so a refusal costs at most
-    /// that many steps. A victim whose suffix does not fit the scan left is passed over.
-    ///
-    /// A refusal at the first entry that does not rank below the newcomer names one above that
-    /// entry's rank as a lower bound on the coinbase payment per gas: no lower payment could have
-    /// made pool room, a higher one may still not.
+    /// Picks lower-ranked transactions in the same budget, worst first. A Ready newcomer can
+    /// displace its successors, never a predecessor. Each pick also removes the rest of its lane
+    /// across both budgets. Charge each candidate examined and each additional suffix member
+    /// against `max_eviction_scan`. Skip a suffix that does not fit the remaining scan.
+    /// If rank stops the scan, the next rank is a lower bound, not a guarantee of admission.
     fn make_room(
         &self,
         facts: &Facts,
@@ -324,6 +320,7 @@ impl<T: Conditional> Pool<T> {
         let full = |min_coinbase_payment_per_gas| {
             Err(PoolRefusal::PoolFull { min_coinbase_payment_per_gas })
         };
+        let nonce = facts.replay_slot().nonce();
         let mut scan = self.config.max_eviction_scan;
         let candidates =
             self.order.worst(budget, Status::Parked).chain(self.order.worst(budget, Status::Ready));
@@ -343,7 +340,6 @@ impl<T: Conditional> Pool<T> {
                     return full(None);
                 }
                 let needed = other.rank + 1;
-                let nonce = facts.replay_slot().nonce();
                 let ceiling = lane.and_then(|lane| {
                     let txs = &self.lanes[lane].txs;
                     let before = txs.partition_point(|other| self.entries[*other].nonce < nonce);
@@ -357,12 +353,15 @@ impl<T: Conditional> Pool<T> {
                     ceiling.is_none_or(|ceiling| ceiling >= needed).then(|| needed.unsigned_abs()),
                 );
             }
-            if room.frees(id) || Some(entry.lane) == lane {
+            let own = Some(entry.lane) == lane;
+            if room.frees(id) || (own && !(standing.ready && entry.nonce > nonce)) {
                 continue;
             }
             // A suffix the scan left cannot take is passed over: a long lane, its other budget's
             // members included, must not shield the cheaper victims behind it.
-            let Some(left) = scan.checked_sub(self.lane_suffix(id).len() - 1) else { continue };
+            let Some(left) = scan.checked_sub(self.fresh_suffix(id, room).len() - 1) else {
+                continue;
+            };
             scan = left;
             let freed = room.victims.len();
             self.evict(id, room);
@@ -378,18 +377,31 @@ impl<T: Conditional> Pool<T> {
     /// opens a gap. Each of them stands below `id`: lane terms are prefix minimums and the
     /// Ready set is a prefix.
     fn evict(&self, id: EntryId, room: &mut PoolRoom) {
-        for other in self.lane_suffix(id) {
+        let txs = &self.lanes[self.entries[id].lane].txs;
+        let fresh = self.fresh_suffix(id, room);
+        for other in txs.range(fresh.clone()) {
             if room.freed.insert(*other) {
                 room.victims.push(*other);
             }
         }
+        debug_assert!(
+            txs.range(fresh.start..).all(|other| room.frees(*other)),
+            "eviction left a gap"
+        );
     }
 
-    /// `id` and every later transaction of its lane, found by binary search on the nonce.
-    fn lane_suffix(&self, id: EntryId) -> impl ExactSizeIterator<Item = &EntryId> {
-        let entry = &self.entries[id];
-        let txs = &self.lanes[entry.lane].txs;
-        let start = txs.partition_point(|other| self.entries[*other].nonce < entry.nonce);
-        txs.range(start..)
+    /// Positions in its lane of `id`, which `room` does not free, and of every later transaction
+    /// up to the first one `room` frees, found by binary search on the nonce and on being freed.
+    /// Past that, `room` frees the rest of the lane: every pick takes a whole lane suffix, and the
+    /// replaced transaction holds the newcomer's nonce, below any victim of its lane (a Ready
+    /// newcomer's earlier transactions are Ready, and only later ones are picked). So this is
+    /// what evicting `id` adds to the victims.
+    fn fresh_suffix(&self, id: EntryId, room: &PoolRoom) -> Range<usize> {
+        let nonce = self.entries[id].nonce;
+        let txs = &self.lanes[self.entries[id].lane].txs;
+        let start = txs.partition_point(|other| self.entries[*other].nonce < nonce);
+        let end =
+            txs.partition_point(|other| self.entries[*other].nonce < nonce || !room.frees(*other));
+        start..end
     }
 }

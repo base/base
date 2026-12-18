@@ -28,23 +28,38 @@ impl<T: Conditional> Pool<T> {
         }
     }
 
-    /// Prefix minimums of the rank terms and prefix maximum of arrival, along the lane, and
-    /// whether a nonce gap is ahead of each transaction. A change of either changes the funding
-    /// of the transaction's accounts.
+    /// Prefix minimums of the rank terms and prefix maximum of arrival, along the lane, whether a
+    /// nonce gap is ahead of each transaction, and whether it reserves its charges
+    /// (`Entry::reserves`). A change of any of them changes the funding of the
+    /// transaction's accounts. Reads each charge's account balance, so a balance or price move
+    /// that crosses a charge's cost touches its lane ([`Pool::touch_affordability`]).
     fn derive_terms(&mut self, lane: LaneIdx) {
         let Some(state) = self.lanes.get(lane) else { return };
         let next_nonce = self.lane_next_nonce(state);
         let mut prefix: Option<Terms> = None;
+        // Whether every member so far meets the block conditions and has each charge covered by its
+        // account alone.
+        let mut runnable = true;
         let mut moved_accounts = Vec::new();
         for (index, id) in state.txs.iter().enumerate() {
             let entry = &mut self.entries[*id];
             let own = Terms::own(&entry.fees, entry.seq);
             let terms = prefix.map_or(own, |prefix| prefix.then(own));
             let contiguous = Lane::in_order(next_nonce, index, entry.nonce);
-            if entry.contiguous != contiguous || entry.terms.arrival != terms.arrival {
+            runnable &= entry.meets_block_conditions()
+                && entry
+                    .charges
+                    .iter()
+                    .all(|live| live.cost <= self.accounts[live.account].state.balance);
+            let reserves = contiguous && runnable;
+            if entry.contiguous != contiguous
+                || entry.reserves != reserves
+                || entry.terms.arrival != terms.arrival
+            {
                 moved_accounts.extend(entry.charges.iter().map(|live| live.account));
             }
             entry.contiguous = contiguous;
+            entry.reserves = reserves;
             entry.terms = terms;
             prefix = Some(terms);
         }
@@ -53,12 +68,9 @@ impl<T: Conditional> Pool<T> {
         }
     }
 
-    /// Walks the charges on one account in funding order (arrival, then nonce) and marks the
-    /// ones its balance no longer covers. Every pooled charge with no nonce gap ahead of it in
-    /// its lane counts, Ready or Parked, so the rule has no fixed point to solve. A charge behind
-    /// a gap cannot execute, so it neither counts nor waits for funds: a payer's balance is not
-    /// held by a transaction that cannot run. Admission still refuses a transaction an account
-    /// cannot pay for alone.
+    /// Check each charge against the balance left by earlier reservations. Whether a charge
+    /// reserves funds depends only on its lane and account balances, never on another funding
+    /// pass. Transactions behind a nonce gap neither reserve nor wait for funds.
     fn fund(&mut self, account: AccountIdx) {
         let Some(state) = self.accounts.get_mut(account) else { return };
         state.dirty = false;
@@ -73,10 +85,11 @@ impl<T: Conditional> Pool<T> {
         for &(id, index) in &self.accounts[account].charged {
             let entry = &mut self.entries[id];
             let live = &mut entry.charges[index as usize];
-            let short = entry.contiguous && {
-                sum = sum.saturating_add(live.cost);
-                sum > balance
-            };
+            let with_charge = sum.saturating_add(live.cost);
+            let short = entry.contiguous && with_charge > balance;
+            if entry.reserves {
+                sum = with_charge;
+            }
             if live.short != short {
                 live.short = short;
                 changed.push(id);
@@ -118,7 +131,7 @@ impl<T: Conditional> Pool<T> {
         let followed = wakeable.is_some()
             && state.txs.get(ready + 1).is_some_and(|id| {
                 let entry = &self.entries[*id];
-                entry.contiguous && entry.can_follow()
+                entry.can_follow()
             });
         if followed {
             self.followed.insert(lane);

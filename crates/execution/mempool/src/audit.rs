@@ -104,13 +104,15 @@ impl<T: Conditional> Pool<T> {
                     Lane::in_order(self.lane_next_nonce(lane), position, entry.nonce)
                 });
                 ensure!(entry.contiguous == contiguous, "gap ahead of {id:?}");
-                if contiguous {
-                    sum = sum.saturating_add(live.cost);
-                }
+                // Whether it reserves is checked along its lane below.
                 ensure!(
-                    live.short == (contiguous && sum > account.state.balance),
+                    live.short
+                        == (contiguous && sum.saturating_add(live.cost) > account.state.balance),
                     "funding of {id:?}"
                 );
+                if entry.reserves {
+                    sum = sum.saturating_add(live.cost);
+                }
             }
         }
         ensure!(self.account_ids.len() == self.accounts.len(), "account index size");
@@ -132,6 +134,7 @@ impl<T: Conditional> Pool<T> {
             let mut prefix: Option<Terms> = None;
             let mut ready = 0;
             let mut blocked = false;
+            let mut runnable = true;
             for (position, id) in lane.txs.iter().enumerate() {
                 let entry = &self.entries[*id];
                 ensure!(entry.lane == index, "lane back-reference of {id:?}");
@@ -141,6 +144,17 @@ impl<T: Conditional> Pool<T> {
                 let own = Terms::own(&entry.fees, entry.seq);
                 let terms = prefix.map_or(own, |prefix| prefix.then(own));
                 ensure!(entry.terms == terms, "terms of {id:?}");
+                runnable &= entry
+                    .tx
+                    .conditions(entry.fees.max_fee_per_gas)
+                    .enumerate()
+                    .all(|(i, c)| c.key.is_state() || !entry.unmet.contains(i))
+                    && entry
+                        .charges
+                        .iter()
+                        .all(|live| live.cost <= self.accounts[live.account].state.balance);
+                let reserves = Lane::in_order(next_nonce, position, entry.nonce) && runnable;
+                ensure!(entry.reserves == reserves, "reservation of {id:?}");
                 prefix = Some(terms);
                 blocked |=
                     !Lane::in_order(next_nonce, position, entry.nonce) || !entry.waits().is_empty();
