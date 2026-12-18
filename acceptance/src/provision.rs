@@ -172,7 +172,6 @@ impl Provisioner {
                 "base-builder" => Some(7545),
                 "base-client" => Some(8545),
                 "base-rpc" => Some(8645),
-                "base-shadow-validator" => Some(8845),
                 _ => None,
             };
             overlay.push_str(&format!("  {}:\n    ports: !override", serde_json::to_string(name)?));
@@ -194,7 +193,6 @@ impl Provisioner {
             ("builder", "base-builder", "7545"),
             ("validator", "base-client", "8545"),
             ("rpc", "base-rpc", "8645"),
-            ("shadow", "base-shadow-validator", "8845"),
         ] {
             let address = self.compose(&["port", service, port], Duration::from_secs(10)).await?;
             endpoints.insert(role.into(), format!("http://{}", address.trim()));
@@ -504,7 +502,7 @@ impl Provisioner {
 
     /// Host endpoints of the canonical single-sequencer topology.
     pub fn default_endpoints() -> EndpointMap {
-        [("l1", 4545), ("builder", 7545), ("validator", 8545), ("rpc", 8645), ("shadow", 8845)]
+        [("l1", 4545), ("builder", 7545), ("validator", 8545), ("rpc", 8645)]
             .into_iter()
             .map(|(role, port)| (role.into(), format!("http://127.0.0.1:{port}")))
             .collect()

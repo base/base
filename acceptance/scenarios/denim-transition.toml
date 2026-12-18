@@ -1,6 +1,6 @@
 schema_version = 1
 id = "denim-transition"
-description = "Production, validator and shadow validator agreement across Denim"
+description = "Builder and validator agreement across Denim"
 timeout = "20m"
 
 [devnet.l2.forks]
@@ -34,22 +34,20 @@ max_lag_blocks = 5
 timeout = "90s"
 start = { after_fork = "denim", chain = "l2" }
 
-# The shadow validator derives its safe chain only from the base batcher's batches. Advancing
-# 300 blocks takes its safe head past Denim block 150. Its safe head stays put for the 15
-# verifier confirmations, about 5.5 minutes, then catches up at the Denim block rate. The
-# builder derives without those confirmations, so its safe head leads by about 1500 Denim blocks.
+# Check canonical derivation past Denim block 150. Allow for the validator's
+# 15 L1 confirmations; the builder derives without this delay.
 [[checks]]
-id = "post-denim-shadow-safe-progress"
+id = "post-denim-safe-progress"
 kind = "safe_head_progress"
-endpoint = "shadow"
+endpoint = "validator"
 minimum_blocks = 300
 timeout = "8m"
 start = { after_fork = "denim", chain = "l2" }
 
 [[checks]]
-id = "post-denim-shadow-convergence"
+id = "post-denim-safe-convergence"
 kind = "heads_converge"
-endpoints = ["builder", "shadow"]
+endpoints = ["builder", "validator"]
 head = "safe"
 max_lag_blocks = 3000
 timeout = "3m"
