@@ -177,7 +177,7 @@ impl TxHandlerHooks<BaseEvmTypes> for BaseTxHandlerHooks {
         // Gas-limit billing: a non-deposit transaction is billed, and reported, for the whole
         // `gas_limit` it reserved. Spending the remaining gas and dropping the refund counter
         // before settlement makes every fee, refund and receipt path below observe
-        // `gas_used == gas_limit`, matching the revm reference's `BaseHandler::refund`.
+        // `gas_used == gas_limit`.
         // Fee-charge-disabled simulation (`eth_call`, `eth_estimateGas`) keeps metered gas so
         // estimation still finds the gas a call needs.
         let bill_gas_limit =

@@ -9,8 +9,7 @@ transaction registry and static handler hooks. This crate defines that family fo
 
 ## Implemented
 
-- **Fork schedule**: [`BaseSpecId`] wraps a `BaseUpgrade` and maps it to the EVM2 spec,
-  matching the revm mapping.
+- **Fork schedule**: [`BaseSpecId`] wraps a `BaseUpgrade` and maps it to the EVM2 spec.
 - **Deposit transactions** (type `0x7e`): the mint is credited and kept whatever the outcome,
   system transactions are rejected (Regolith rules), halts are charged the full gas limit, and
   no L2 fees are charged.
@@ -22,7 +21,7 @@ transaction registry and static handler hooks. This crate defines that family fo
   `eth_estimateGas`).
 - **L1 fee parameters**: [`L1Block`] reads them from the `L1Block` predeploy into the block
   environment extension once per block, at the block's first non-deposit transaction (after the
-  L1-info deposit has run), like the revm reference's `L1BlockInfo` cache. An EVM built with
+  L1-info deposit has run). An EVM built with
   [`BaseEvmExt::l1_fee_params`] already holding the block number and the block environment's
   parameters uses the extension as given.
 - **Block executor**: [`BaseBlockExecutor`] runs the EIP-4788 and EIP-2935 pre-execution
@@ -41,12 +40,11 @@ transaction registry and static handler hooks. This crate defines that family fo
 - **Precompiles**: Fjord `P256VERIFY`, the Granite and Jovian bn254 pairing input caps, and the
   Isthmus and Jovian BLS12-381 input caps, all selected by `BaseEvmTypes::precompiles`. Azul's
   EIP-7825 per-transaction gas cap comes from the Osaka spec. `BaseEvmTypes::native_precompiles`
-  layers the stateful native precompiles on top, gated like the revm `BasePrecompiles`: the B-20
+  layers the stateful native precompiles on top: the B-20
   factory and tokens, the policy registry, and the activation registry from Beryl, and the
   Base transaction `TxContext` and `NonceManager` from Cobalt.
 - **Base transactions** (type `0x79`, Everest onward): [`TxBaseHandler`] executes them
-  through the engine-neutral pipeline in `base-execution-base-tx` (shared with the revm
-  reference): sender/payer and account-change authorization, account creation, configuration
+  through the engine-neutral pipeline in `base-execution-base-tx`: sender/payer and account-change authorization, account creation, configuration
   changes and delegation, the 2D nonce manager and the nonce-free replay ring with the
   millisecond validity window, the Base transaction intrinsic gas schedule, a worst-case payer pre-charge
   (gas, L1 data fee, operator fee), phased calls that commit or revert in order, and settlement

@@ -6,7 +6,7 @@ pub const JOVIAN_MAX_INPUT_SIZE: usize = 81_984;
 
 #[cfg(feature = "evm2")]
 crate::macros::capped!(
-    granite,
+    granite_bn254_pair,
     run_pair_granite,
     8,
     Bn254Pairing,
@@ -17,7 +17,7 @@ crate::macros::capped!(
 
 #[cfg(feature = "evm2")]
 crate::macros::capped!(
-    jovian,
+    jovian_bn254_pair,
     run_pair_jovian,
     8,
     Bn254Pairing,
