@@ -28,10 +28,11 @@ impl From<Bytecode> for Evm2Bytecode {
 
 /// Converts a base [`PrecompileResult`] into the evm2 precompile result and frame gas.
 ///
-/// Rebuilds `gas` from the output exactly as revm's precompile frame does: `gas_used` is spent from
-/// the call gas limit, the refund and state-gas counters are copied, and the reservoir becomes
+/// Updates `gas` in place from the output: `gas_used` is deducted from `gas.remaining()` (so any
+/// gas pre-spent before the provider ran is preserved), the refund and state-gas counters are
+/// accumulated, and the reservoir becomes
 /// [`PrecompileOutput::reservoir`](crate::PrecompileOutput::reservoir). Spending more than the
-/// limit, or halting out of gas, consumes all call gas.
+/// remaining gas, or halting out of gas, consumes all call gas.
 pub trait IntoEvm2PrecompileResult {
     /// Converts a base precompile result into the evm2 precompile result, updating `gas`.
     fn into_evm2(self, gas: &mut GasTracker) -> Evm2PrecompileResult;
@@ -42,13 +43,12 @@ impl IntoEvm2PrecompileResult for PrecompileResult {
         let output =
             self.map_err(|PrecompileError::Fatal(message)| Evm2PrecompileError::from(message))?;
 
-        let gas_limit = gas.limit();
-        *gas = GasTracker::new_used_gas(gas_limit, output.gas_used, output.reservoir);
-        gas.set_refunded(output.gas_refunded);
+        gas.set_reservoir(output.reservoir);
+        gas.record_refund(output.gas_refunded);
         gas.add_state_gas_spent(output.state_gas_used);
         gas.add_state_gas_spilled(output.state_gas_spilled);
 
-        if output.gas_used > gas_limit {
+        if gas.try_spend(output.gas_used).is_err() {
             gas.spend_all();
             return Err(Evm2PrecompileHalt::OutOfGas.into());
         }
@@ -159,5 +159,22 @@ mod tests {
         let result = Err(PrecompileError::Fatal("db".into())).into_evm2(&mut gas).unwrap_err();
 
         assert!(result.is_fatal());
+    }
+
+    #[test]
+    fn pre_spent_gas_is_preserved_and_bounds_overspend() {
+        let mut gas = GasTracker::new(1_000);
+        gas.try_spend(100).unwrap();
+
+        Ok(PrecompileOutput::new(200, Bytes::from_static(b"ok"), 0)).into_evm2(&mut gas).unwrap();
+        assert_eq!(gas.remaining(), 700);
+        assert_eq!(gas.spent(), 300);
+
+        // Exceeding remaining gas (even when <= original limit) halts out of gas.
+        let mut gas = GasTracker::new(1_000);
+        gas.try_spend(100).unwrap();
+        let err = Ok(PrecompileOutput::new(901, Bytes::new(), 0)).into_evm2(&mut gas).unwrap_err();
+        assert!(err.is_oog());
+        assert_eq!(gas.remaining(), 0);
     }
 }

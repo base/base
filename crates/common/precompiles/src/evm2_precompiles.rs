@@ -199,7 +199,8 @@ impl<T: EvmTypes, O: PrecompileCallObserver> BaseEvm2Precompiles<T, O> {
                 Evm2PrecompileStorageProvider::new(
                     evm,
                     message,
-                    Version::base(Self::NATIVE_GAS_SPEC).gas_params,
+                    gas.remaining(),
+                    &Version::base(Self::NATIVE_GAS_SPEC).gas_params,
                     UpgradeGatedStorageFeatures::from_upgrade(upgrade),
                 )
             },

@@ -36,7 +36,7 @@ pub struct Evm2PrecompileStorageProvider<'e, 'db, T: EvmTypes> {
     caller: Address,
     call_value: U256,
     gas: GasTracker,
-    gas_params: GasParams,
+    gas_params: &'static GasParams,
     is_static: bool,
     block_number: u64,
     timestamp: U256,
@@ -51,11 +51,14 @@ pub struct Evm2PrecompileStorageProvider<'e, 'db, T: EvmTypes> {
 impl<'e, 'db, T: EvmTypes> Evm2PrecompileStorageProvider<'e, 'db, T> {
     /// Builds the provider for the precompile call described by `message`.
     ///
-    /// `gas_params` drives all EIP-2929/2200/3529 cost calculations.
+    /// Pass `gas.remaining()` from the precompile frame's [`GasTracker`] as `gas_limit` so any
+    /// gas already spent on the frame is accounted for. `gas_params` drives all EIP-2929/2200/3529
+    /// cost calculations.
     pub fn new(
         evm: &'e mut Evm<'db, T>,
         message: &Message<T>,
-        gas_params: GasParams,
+        gas_limit: u64,
+        gas_params: &'static GasParams,
         storage_features: StorageFeatures,
     ) -> Self {
         let block = evm.block();
@@ -69,7 +72,7 @@ impl<'e, 'db, T: EvmTypes> Evm2PrecompileStorageProvider<'e, 'db, T> {
             evm,
             caller: message.caller,
             call_value: message.value,
-            gas: GasTracker::new(message.gas_limit),
+            gas: GasTracker::new(gas_limit),
             gas_params,
             is_static: message.is_static(),
             block_number,
@@ -419,7 +422,8 @@ mod tests {
         Evm2PrecompileStorageProvider::new(
             evm,
             &message,
-            Version::base(SpecId::OSAKA).gas_params,
+            gas_limit,
+            &Version::base(SpecId::OSAKA).gas_params,
             StorageFeatures::Legacy,
         )
     }
@@ -692,5 +696,54 @@ mod tests {
             outer.commit();
             assert_eq!(ctx.sload(ADDR, SLOT).unwrap(), U256::from(1));
         });
+    }
+
+    /// The provider uses the explicit `gas_limit` (the frame's `gas.remaining()`) rather than
+    /// `message.gas_limit`, so gas pre-spent on the frame is respected.
+    #[test]
+    fn provider_uses_explicit_gas_limit_over_message_gas_limit() {
+        let mut evm = evm2(InMemoryDB::default(), TxRegistry::new());
+        let message = Message::<BaseEvmTypes> { gas_limit: GAS, ..Default::default() };
+        let mut p = Evm2PrecompileStorageProvider::new(
+            &mut evm,
+            &message,
+            50,
+            &Version::base(SpecId::OSAKA).gas_params,
+            StorageFeatures::Legacy,
+        );
+        assert_eq!(p.gas_limit(), 50);
+        assert_eq!(p.deduct_gas(51), Err(BasePrecompileError::OutOfGas));
+        p.deduct_gas(50).unwrap();
+        assert_eq!(p.gas_used(), 50);
+    }
+
+    /// `set_code` touches its target account for both non-empty and empty bytecode (guaranteed by
+    /// evm2's `set_code_slow`), so EIP-161 clears an empty account when empty code is written.
+    #[test]
+    fn set_code_touches_the_account() {
+        for bytecode in [
+            Bytecode::new_legacy(Bytes::from_static(&[0x60, 0x00])),
+            Bytecode::new_legacy(Bytes::new()),
+        ] {
+            let registry = TxRegistry::new().with_handler(
+                0,
+                |tx: &TxEnvelope| Some(tx),
+                handler(
+                    |_| Ok(()),
+                    move |req, ()| {
+                        provider(req.host, GAS).set_code(ADDR, bytecode.clone()).unwrap();
+                        Ok(evm2::TxResult::<BaseEvmTypes>::default())
+                    },
+                ),
+            );
+            let mut evm = evm2(evm2_db(), registry);
+            let tx =
+                Recovered::new_unchecked(TxEnvelope::Legacy(Default::default()), Address::ZERO);
+            let executed = evm.transact(&tx).unwrap();
+            assert!(
+                executed.changes().account_changes_for(&ADDR).is_some_and(|a| a.touched),
+                "set_code must touch the account"
+            );
+        }
     }
 }
