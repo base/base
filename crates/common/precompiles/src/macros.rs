@@ -3,12 +3,12 @@
 /// Define a size-limited variant of an Ethereum cryptographic precompile.
 #[cfg(feature = "evm2")]
 macro_rules! capped {
-    ($name:ident, $run:ident, $address:literal, $id:ident, $max:ident, $error:ident, $inner:path) => {
+    ($name:ident, $run:ident, $address:expr, $id:ident, $max:ident, $error:ident, $inner:path) => {
         /// Builds the fork-specific precompile descriptor.
         #[cfg(feature = "evm2")]
         pub fn $name<T: evm2::EvmTypes>() -> evm2::precompiles::Precompile<T> {
             evm2::precompiles::Precompile::new(
-                alloy_primitives::Address::with_last_byte($address),
+                $address,
                 evm2::precompiles::PrecompileId::$id,
                 |evm, message, gas| $run(evm.message_input(message), gas),
             )

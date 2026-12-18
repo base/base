@@ -1,3 +1,12 @@
+use alloy_primitives::Address;
+
+/// Address of the Ethereum BLS12-381 G1 MSM precompile (`0x0c`).
+pub const BLS12_G1_MSM_ADDRESS: Address = Address::with_last_byte(0x0c);
+/// Address of the Ethereum BLS12-381 G2 MSM precompile (`0x0e`).
+pub const BLS12_G2_MSM_ADDRESS: Address = Address::with_last_byte(0x0e);
+/// Address of the Ethereum BLS12-381 pairing precompile (`0x0f`).
+pub const BLS12_PAIRING_ADDRESS: Address = Address::with_last_byte(0x0f);
+
 /// Max input size for the BLS12-381 G1 MSM precompile after the Isthmus upgrade.
 pub const ISTHMUS_G1_MSM_MAX_INPUT_SIZE: usize = 513760;
 /// Max input size for the BLS12-381 G1 MSM precompile after the Jovian upgrade.
@@ -17,7 +26,7 @@ pub const JOVIAN_PAIRING_MAX_INPUT_SIZE: usize = 156_672;
 crate::macros::capped!(
     isthmus_g1_msm,
     run_isthmus_g1_msm,
-    12,
+    BLS12_G1_MSM_ADDRESS,
     Bls12G1Msm,
     ISTHMUS_G1_MSM_MAX_INPUT_SIZE,
     Bls12381G1MsmInputLength,
@@ -28,7 +37,7 @@ crate::macros::capped!(
 crate::macros::capped!(
     isthmus_g2_msm,
     run_isthmus_g2_msm,
-    14,
+    BLS12_G2_MSM_ADDRESS,
     Bls12G2Msm,
     ISTHMUS_G2_MSM_MAX_INPUT_SIZE,
     Bls12381G2MsmInputLength,
@@ -39,7 +48,7 @@ crate::macros::capped!(
 crate::macros::capped!(
     isthmus_pairing,
     run_isthmus_pairing,
-    15,
+    BLS12_PAIRING_ADDRESS,
     Bls12Pairing,
     ISTHMUS_PAIRING_MAX_INPUT_SIZE,
     Bls12381PairingInputLength,
@@ -50,7 +59,7 @@ crate::macros::capped!(
 crate::macros::capped!(
     jovian_g1_msm,
     run_jovian_g1_msm,
-    12,
+    BLS12_G1_MSM_ADDRESS,
     Bls12G1Msm,
     JOVIAN_G1_MSM_MAX_INPUT_SIZE,
     Bls12381G1MsmInputLength,
@@ -61,7 +70,7 @@ crate::macros::capped!(
 crate::macros::capped!(
     jovian_g2_msm,
     run_jovian_g2_msm,
-    14,
+    BLS12_G2_MSM_ADDRESS,
     Bls12G2Msm,
     JOVIAN_G2_MSM_MAX_INPUT_SIZE,
     Bls12381G2MsmInputLength,
@@ -72,7 +81,7 @@ crate::macros::capped!(
 crate::macros::capped!(
     jovian_pairing,
     run_jovian_pairing,
-    15,
+    BLS12_PAIRING_ADDRESS,
     Bls12Pairing,
     JOVIAN_PAIRING_MAX_INPUT_SIZE,
     Bls12381PairingInputLength,

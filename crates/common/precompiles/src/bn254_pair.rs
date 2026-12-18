@@ -1,3 +1,8 @@
+use alloy_primitives::Address;
+
+/// Address of the Ethereum BN254 pairing precompile (`0x08`).
+pub const BN254_PAIR_ADDRESS: Address = Address::with_last_byte(0x08);
+
 /// Max input size for the bn254 pair precompile after the Granite upgrade.
 pub const GRANITE_MAX_INPUT_SIZE: usize = 112687;
 
@@ -8,7 +13,7 @@ pub const JOVIAN_MAX_INPUT_SIZE: usize = 81_984;
 crate::macros::capped!(
     granite_bn254_pair,
     run_pair_granite,
-    8,
+    BN254_PAIR_ADDRESS,
     Bn254Pairing,
     GRANITE_MAX_INPUT_SIZE,
     Bn254PairLength,
@@ -19,7 +24,7 @@ crate::macros::capped!(
 crate::macros::capped!(
     jovian_bn254_pair,
     run_pair_jovian,
-    8,
+    BN254_PAIR_ADDRESS,
     Bn254Pairing,
     JOVIAN_MAX_INPUT_SIZE,
     Bn254PairLength,
