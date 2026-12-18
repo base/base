@@ -21,8 +21,9 @@ use base_common_flz::tx_estimated_size_fjord_bytes;
 use base_common_rpc_types_engine::PayloadReady;
 use base_execution_base_tx::{IntrinsicGas, TxBaseGasSchedule};
 use base_execution_txpool::{
-    BasePooledTx, DormancyBuild, GuardMetrics, ParkableTransactionPool, PoolStore,
-    PredicateContext, UnixMillis, estimated_da_size::DataAvailabilitySized,
+    BasePooledTx, Classification, DormancyAdvance, DormancyBuild, GuardMetrics,
+    ParkableTransactionPool, PoolStore, PredicateContext, UnixMillis,
+    estimated_da_size::DataAvailabilitySized,
 };
 use base_observability_events::{
     TransactionEventProducer, TransactionEventType, transaction_event,
@@ -620,12 +621,16 @@ impl<Txs> Builder<'_, Txs> {
 
         let sealed_block = Arc::new(block.sealed_block().clone());
         debug!(target: "payload_builder", id=%ctx.payload_id(), sealed_block_header = ?sealed_block.header(), "sealed built block");
+        let bundle = db.take_bundle();
         if let Some(dormancy) = dormancy {
-            dormancy.seal(sealed_block.hash());
+            // The block's net changes on its parent move the validity pool's tip past it.
+            let writes =
+                DormancyAdvance::committed(ctx.parent().hash(), sealed_block.num_hash(), &bundle)
+                    .writes;
+            dormancy.seal(sealed_block.hash(), writes);
         }
 
-        let execution_outcome =
-            BlockExecutionOutput { state: db.take_bundle(), result: execution_result };
+        let execution_outcome = BlockExecutionOutput { state: bundle, result: execution_result };
 
         // create the executed block data
         let executed: BuiltPayloadExecutedBlock<N> = BuiltPayloadExecutedBlock {
@@ -1195,6 +1200,12 @@ where
             builder.evm_mut().block().number().try_into().expect("block number must fit in u64");
         let predicate_context = PredicateContext { block_number };
         let owns_dormancy = dormancy.is_some();
+        // Transactions the pool classified as satisfying their conditions on this build's parent,
+        // at its height, from this generation on.
+        let classification_generation = dormancy
+            .as_ref()
+            .map(|dormancy| dormancy.generation())
+            .filter(|generation| *generation != 0);
         let mut predicate_index =
             ParkedPredicateIndex::new(self.builder_config.predicate_bucket_ordered_threshold);
         let mut predicate_loads = PredicateLoadTracker::default();
@@ -1299,7 +1310,75 @@ where
                 validity_consideration_index += 1;
             }
 
+            let tx_da_size = tx.estimated_da_size();
+            let tx_uncompressed_size = tx.encoded_length() as u64;
+
+            // Base transactions meter payer authentication gas on top of the declared gas limit, so
+            // it must be reserved against the block gas budget in addition to `gas_limit` (`0` for
+            // non-Base / self-pay); see `IntrinsicGas::payer_auth_cost_of`.
+            let tx_payer_auth = tx.as_base_tx().map_or(0, IntrinsicGas::payer_auth_cost_of);
+
+            // Checked first: in a full block most candidates stop here, so they neither evaluate
+            // validity predicates nor read state. Whether a candidate fits does not depend on its
+            // predicates or funds, so this only changes which reason a skipped one is reported with.
+            if info.is_tx_over_limits(
+                tx_da_size,
+                block_gas_limit,
+                tx_da_limit,
+                block_da_limit,
+                tx.gas_limit().saturating_add(tx_payer_auth),
+                da_footprint_gas_scalar,
+            ) {
+                // we can't fit this transaction into the block, so we need to mark it as
+                // invalid which also removes all dependent transaction from
+                // the iterator before we can continue
+                if has_validity_predicates {
+                    self.emit_validity_rejection(
+                        tx_hash,
+                        validity_consideration_index,
+                        "block_limits_exceeded",
+                        "transaction does not fit the remaining block gas or DA budget",
+                        false,
+                    );
+                }
+                Self::skip_current(&mut best_txs, tx.sender(), tx.nonce(), replay_independent);
+                continue;
+            }
+
+            if info.is_tx_over_uncompressed_limit(tx_uncompressed_size, block_uncompressed_limit) {
+                if has_validity_predicates {
+                    self.emit_validity_rejection(
+                        tx_hash,
+                        validity_consideration_index,
+                        "block_uncompressed_size_exceeded",
+                        "transaction does not fit the remaining uncompressed block size budget",
+                        false,
+                    );
+                }
+                Self::skip_current(&mut best_txs, tx.sender(), tx.nonce(), replay_independent);
+                continue;
+            }
+
+            // A classified candidate needs no evaluation unless the block wrote something its
+            // conditions read, so it neither spends nor waits for the evaluation budget.
+            let classified = has_validity_predicates
+                && classification_generation.is_some_and(|generation| {
+                    tx.validity_classification().is_some_and(|marker| {
+                        let since = marker.eligible_since();
+                        since != 0 && since <= generation
+                    })
+                })
+                && builder.evm_mut().db_mut().transition_state.as_ref().is_some_and(
+                    |transitions| {
+                        !Classification::written_in(tx.validity_conditions(), transitions)
+                    },
+                );
+            if classified {
+                evaluation_counters.increment(ValidityEvaluationOutcome::Classified, 1);
+            }
+
             if has_validity_predicates
+                && !classified
                 && predicate_eval_duration.is_some_and(|duration| {
                     duration >= self.builder_config.predicate_eval_hard_cutoff
                 })
@@ -1316,7 +1395,7 @@ where
                 continue;
             }
 
-            if has_validity_predicates {
+            if has_validity_predicates && !classified {
                 validity_candidates_evaluated += 1;
                 let evaluation_start = Instant::now();
                 let evaluation = {
@@ -1434,13 +1513,6 @@ where
                 continue;
             }
 
-            let tx_da_size = tx.estimated_da_size();
-            let tx_uncompressed_size = tx.encoded_length() as u64;
-
-            // Base transactions meter payer authentication gas on top of the declared gas limit, so
-            // it must be reserved against the block gas budget in addition to `gas_limit` (`0` for
-            // non-Base / self-pay); see `IntrinsicGas::payer_auth_cost_of`.
-            let tx_payer_auth = tx.as_base_tx().map_or(0, IntrinsicGas::payer_auth_cost_of);
             // Only a self-paid shortfall is evicted: the sender is then the party that is short.
             // A sponsor can be drained by other senders' transactions earlier in this block and
             // topped up before the next one, so those are only skipped.
@@ -1506,45 +1578,6 @@ where
                         "resource_metering_excluded",
                         "simulated resource usage exceeds the resource metering budget",
                         admission.is_permanent(),
-                    );
-                }
-                Self::skip_current(&mut best_txs, tx.sender(), tx.nonce(), replay_independent);
-                continue;
-            }
-
-            // Checked before cloning the candidate: in a full block most candidates stop here.
-            if info.is_tx_over_limits(
-                tx_da_size,
-                block_gas_limit,
-                tx_da_limit,
-                block_da_limit,
-                tx.gas_limit().saturating_add(tx_payer_auth),
-                da_footprint_gas_scalar,
-            ) {
-                // we can't fit this transaction into the block, so we need to mark it as
-                // invalid which also removes all dependent transaction from
-                // the iterator before we can continue
-                if has_validity_predicates {
-                    self.emit_validity_rejection(
-                        tx_hash,
-                        validity_consideration_index,
-                        "block_limits_exceeded",
-                        "transaction does not fit the remaining block gas or DA budget",
-                        false,
-                    );
-                }
-                Self::skip_current(&mut best_txs, tx.sender(), tx.nonce(), replay_independent);
-                continue;
-            }
-
-            if info.is_tx_over_uncompressed_limit(tx_uncompressed_size, block_uncompressed_limit) {
-                if has_validity_predicates {
-                    self.emit_validity_rejection(
-                        tx_hash,
-                        validity_consideration_index,
-                        "block_uncompressed_size_exceeded",
-                        "transaction does not fit the remaining uncompressed block size budget",
-                        false,
                     );
                 }
                 Self::skip_current(&mut best_txs, tx.sender(), tx.nonce(), replay_independent);
@@ -3211,7 +3244,12 @@ mod tests {
                     (begun_on, number, pre_selection.is_some()),
                     (parent, block_number, true)
                 );
-                Some(DormancyBuild::new(1, move |seal| record.lock().unwrap().extend(seal)))
+                Some(DormancyBuild::new(1, 0, move |seal| {
+                    record
+                        .lock()
+                        .unwrap()
+                        .extend(seal.map(|sealed| (sealed.block_hash, sealed.parked)))
+                }))
             })
             .build(
                 StateProviderDatabase::new((&provider).into_evm_state_provider()),
@@ -3230,6 +3268,70 @@ mod tests {
             (payload.block().hash(), parks)
         });
         assert_eq!(*sealed.lock().unwrap(), Vec::from_iter(expected));
+    }
+
+    /// A transaction the pool classified as satisfying its conditions on the build's parent is
+    /// taken without evaluating them, unless the block wrote a location they read before it was
+    /// reached; then it is evaluated on the block's state, where the earlier transfer has funded
+    /// the watched account and the condition fails.
+    #[rstest::rstest]
+    #[case::unwritten(Address::repeat_byte(0x63), true, "classified")]
+    #[case::written_earlier_in_the_block(Address::repeat_byte(0x62), false, "not_satisfied")]
+    fn native_builder_relies_on_classification_only_for_unwritten_conditions(
+        #[case] transfer_to: Address,
+        #[case] included: bool,
+        #[case] evaluation: &str,
+    ) {
+        let watched = Address::repeat_byte(0x62);
+        let classified = pool_transaction(0).with_validity_predicates(vec![
+            ValidityPredicate::BlockNumber {
+                op: ValidityOperator::LessThanOrEqual,
+                value: U256::from(10),
+            },
+            ValidityPredicate::Balance {
+                address: watched,
+                op: ValidityOperator::Equal,
+                value: U256::ZERO,
+            },
+        ]);
+        let transfer = pool_transaction_to(0, transfer_to, U256::ONE);
+        let provider = funded_provider(&[classified.sender(), transfer.sender()]);
+        let classified_hash = *classified.hash();
+        // Cloning resets the classification, so it is set on the instance the build sees.
+        classified
+            .validity_classification()
+            .expect("pooled transactions carry one")
+            .set_eligible_since(1);
+        let transactions = vec![transfer, classified];
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+
+        let outcome = metrics::with_local_recorder(&recorder, || {
+            Builder::new(move |_, _| TestParkableTransactions::new(transactions))
+                .with_dormancy(|_, _, _| Some(DormancyBuild::new(1, 1, |_| {})))
+                .build(
+                    StateProviderDatabase::new((&provider).into_evm_state_provider()),
+                    &provider,
+                    Some(state_root_handle()),
+                    pool_payload_context(DENIM_TIMESTAMP),
+                )
+                .expect("payload must build")
+        });
+
+        let (BuildOutcomeKind::Better { payload } | BuildOutcomeKind::Freeze(payload)) = outcome
+        else {
+            panic!("expected a built payload, got {outcome:?}")
+        };
+        let hashes: Vec<_> =
+            payload.block().body().transactions.iter().map(|tx| tx.tx_hash()).collect();
+        assert_eq!(hashes.contains(&classified_hash), included);
+        let rendered = handle.render();
+        assert!(
+            rendered.contains(&format!(
+                r#"validity_predicate_evaluations_total{{outcome="{evaluation}"}} 1"#
+            )),
+            "{evaluation} missing from:\n{rendered}"
+        );
     }
 
     /// A commit is charged to the predicate budget only when it wakes something. With a 1 ns budget
@@ -3260,7 +3362,7 @@ mod tests {
             TestParkableTransactions::new(transactions).with_wake_on(wakes.then_some(written))
         });
         if dormancy {
-            builder = builder.with_dormancy(|_, _, _| Some(DormancyBuild::new(1, |_| {})));
+            builder = builder.with_dormancy(|_, _, _| Some(DormancyBuild::new(1, 0, |_| {})));
         }
         let outcome = builder
             .build(

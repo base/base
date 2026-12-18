@@ -61,7 +61,10 @@ pub use predicate_index::{
 };
 
 mod dormancy;
-pub use dormancy::{BuildParks, DormancyBuild};
+pub use dormancy::{BuildParks, DormancyBuild, SealedBuild};
+
+mod classification;
+pub use classification::{CLASSIFICATION_HISTORY, Classification, WrittenKeys};
 
 mod dormancy_advance;
 pub use dormancy_advance::{AccountWrite, DormancyAdvance};
@@ -72,7 +75,7 @@ pub use block_expiry::BlockExpiryIndex;
 mod transaction;
 pub use transaction::{
     BasePooledTransaction, BasePooledTx, CoinbaseTipBacking, TimestampedTransaction,
-    unix_time_millis,
+    ValidityClassification, unix_time_millis,
 };
 
 mod ordering;
@@ -88,7 +91,10 @@ pub use parking::{
 };
 
 mod pool;
-pub use pool::{AccountStateDiff, BaseTransactionPool, DORMANCY_TIP_WAIT};
+pub use pool::{
+    AccountStateDiff, BaseTransactionPool, DORMANCY_TIP_WAIT, VALIDITY_CLASSIFIER_BATCH,
+    VALIDITY_CLASSIFIER_IDLE, VALIDITY_CLASSIFIER_THREADS,
+};
 
 mod state_diff_maintain;
 pub use state_diff_maintain::{

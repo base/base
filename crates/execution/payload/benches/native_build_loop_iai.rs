@@ -174,7 +174,7 @@ fn setup() -> Blocks {
                 .expect("in-memory execution cannot fail"),
             );
             included += builder.executor().receipts().len();
-            build.seal(B256::from(U256::from(block)));
+            build.seal(B256::from(U256::from(block)), Vec::new());
             finished.push((builder, info));
         }
         let totals = BlockTotals {

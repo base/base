@@ -19,6 +19,7 @@ alloy-primitives = { workspace = true, features = ["k256", "map-foldhash", "map-
 
 # reth
 reth-evm.workspace = true
+reth-revm.workspace = true
 reth-node-api.workspace = true
 reth-provider.workspace = true
 reth-chainspec.workspace = true
@@ -55,6 +56,7 @@ hostname.workspace = true
 thiserror.workspace = true
 async-trait.workspace = true
 derive_more.workspace = true
+rayon.workspace = true
 parking_lot.workspace = true
 tokio-stream.workspace = true
 moka = { workspace = true, features = ["sync"] }

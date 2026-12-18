@@ -27,8 +27,9 @@ use reth_transaction_pool::{
 use revm::{database::TransitionState, state::EvmState};
 
 use crate::{
-    BasePooledTx, BestTransactionPriority, BuildParks, DormancyAdvance, UnifiedTipPriority,
-    ValidityPoolFullReason, ValidityPoolMetrics, ValidityPredicate,
+    AccountWrite, BasePooledTx, BestTransactionPriority, Classification, DormancyAdvance,
+    SealedBuild, UnifiedTipPriority, ValidityConditions, ValidityPoolFullReason,
+    ValidityPoolMetrics, ValidityPredicate, ValidityPredicateEvaluation,
     best::MergeSource,
     dormancy::{Dormancy, DormantSlot},
 };
@@ -827,7 +828,30 @@ pub(crate) struct TwoDNoncePool<T: BasePooledTx> {
     /// Replay ids of the nonce-free transactions that are not dormant.
     ready_nonce_free: IndexSet<B256>,
     dormancy: Dormancy,
+    /// What is known about each ready root on the dormancy tip; `None` unless enabled with
+    /// [`Self::with_classification`].
+    classification: Option<Classification>,
+    /// The ready root of each lane, as classification tracks it.
+    classified_lanes: HashMap<LaneId, Arc<ValidPoolTransaction<T>>>,
+    /// The ready nonce-free transactions, by replay id, as classification tracks them.
+    classified_nonce_free: B256Map<Arc<ValidPoolTransaction<T>>>,
 }
+
+/// A batch of unclassified transactions for the classifier, with the tip and generation it is
+/// classified against.
+#[derive(Debug)]
+pub(crate) struct ClassificationBatch<T: BasePooledTx> {
+    /// The dormancy tip whose state the batch is evaluated on.
+    pub tip: BlockNumHash,
+    /// The classification generation of that tip.
+    pub generation: u64,
+    /// The transactions to classify.
+    pub transactions: Vec<Arc<ValidPoolTransaction<T>>>,
+}
+
+/// What the classifier found for one transaction; `None` when its state could not be read.
+pub(crate) type ClassificationResult<T> =
+    (Arc<ValidPoolTransaction<T>>, Option<ValidityPredicateEvaluation>);
 
 impl<T: BasePooledTx> TwoDNoncePool<T> {
     /// Creates a new 2D nonce sidecar pool without admission limits.
@@ -849,6 +873,9 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             ready_lanes: IndexSet::default(),
             ready_nonce_free: IndexSet::default(),
             dormancy: Dormancy::default(),
+            classification: None,
+            classified_lanes: HashMap::default(),
+            classified_nonce_free: B256Map::default(),
         }
     }
 
@@ -856,6 +883,14 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     #[must_use]
     pub(crate) fn with_limits(mut self, limits: SidecarLimits) -> Self {
         self.limits = limits;
+        self
+    }
+
+    /// Classifies every ready root on the dormancy tip; see [`Classification`]. Call before
+    /// inserting.
+    #[must_use]
+    pub(crate) fn with_classification(mut self) -> Self {
+        self.classification = Some(Classification::default());
         self
     }
 
@@ -1468,6 +1503,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             if let Some(root) = dormant_root {
                 self.dormancy.remove(root);
             }
+            self.sync_lane_classification(lane_id);
             return;
         };
         let dormant = dormant_root
@@ -1504,6 +1540,206 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
                 self.lane_candidates.insert(lane_id, key);
             }
         }
+        self.sync_lane_classification(lane_id);
+    }
+
+    /// Tracks the root `lane_id` offers to snapshots for classification: a ready lane's root
+    /// anchored at canonical state. A new root is queued for the classifier; one that stopped
+    /// being the ready root is forgotten.
+    fn sync_lane_classification(&mut self, lane_id: LaneId) {
+        if self.classification.is_none() {
+            return;
+        }
+        let root = self
+            .ready_lanes
+            .contains(&lane_id)
+            .then(|| self.lanes.get(&lane_id).and_then(NonceLane::anchored_root).cloned())
+            .flatten();
+        let current = self.classified_lanes.get(&lane_id);
+        if current.map(Arc::as_ptr) == root.as_ref().map(Arc::as_ptr) {
+            return;
+        }
+        if let Some(previous) = self.classified_lanes.remove(&lane_id) {
+            self.forget_classification(&previous);
+        }
+        if let Some(root) = root {
+            self.track_classification(&root);
+            self.classified_lanes.insert(lane_id, root);
+        }
+    }
+
+    /// Tracks the nonce-free transaction under `replay_id` for classification while it is ready.
+    fn sync_nonce_free_classification(&mut self, replay_id: B256) {
+        if self.classification.is_none() {
+            return;
+        }
+        let ready = self
+            .ready_nonce_free
+            .contains(&replay_id)
+            .then(|| self.nonce_free.get(&replay_id).cloned())
+            .flatten();
+        let current = self.classified_nonce_free.get(&replay_id);
+        if current.map(Arc::as_ptr) == ready.as_ref().map(Arc::as_ptr) {
+            return;
+        }
+        if let Some(previous) = self.classified_nonce_free.remove(&replay_id) {
+            self.forget_classification(&previous);
+        }
+        if let Some(ready) = ready {
+            self.track_classification(&ready);
+            self.classified_nonce_free.insert(replay_id, ready);
+        }
+    }
+
+    fn track_classification(&mut self, transaction: &Arc<ValidPoolTransaction<T>>) {
+        if let Some(classification) = self.classification.as_mut() {
+            classification.enqueue(*transaction.hash());
+        }
+    }
+
+    fn forget_classification(&mut self, transaction: &Arc<ValidPoolTransaction<T>>) {
+        if let Some(classification) = self.classification.as_mut() {
+            classification
+                .forget(*transaction.hash(), transaction.transaction.validity_conditions());
+        }
+        if let Some(marker) = transaction.transaction.validity_classification() {
+            marker.set_eligible_since(0);
+        }
+    }
+
+    /// The tracked ready root with `hash`, if classification tracks one.
+    fn classified(&self, hash: &TxHash) -> Option<&Arc<ValidPoolTransaction<T>>> {
+        let transaction = self.hashes.get(hash)?;
+        let tracked = match transaction.transaction.base_tx_replay_id() {
+            Some(replay_id) => self.classified_nonce_free.get(&replay_id),
+            None => {
+                let lane_id = (transaction.sender(), self.lane_key(&transaction.transaction)?);
+                self.classified_lanes.get(&lane_id)
+            }
+        }?;
+        Arc::ptr_eq(tracked, transaction).then_some(tracked)
+    }
+
+    /// Demotes eligible `hashes` back to unknown after a tip move may have changed them.
+    fn demote(&mut self, hashes: Vec<TxHash>) {
+        for hash in hashes {
+            let Some(transaction) = self.classified(&hash).cloned() else {
+                if let Some(classification) = self.classification.as_mut() {
+                    classification.forget(hash, ValidityConditions::empty());
+                }
+                continue;
+            };
+            self.forget_classification(&transaction);
+            self.track_classification(&transaction);
+        }
+    }
+
+    /// Records a tip move that changed `writes` for classification, moving the next build's
+    /// height from `old_height` to `new_height`.
+    fn classify_tip_move(&mut self, writes: &[AccountWrite], old_height: u64, new_height: u64) {
+        let Some(classification) = self.classification.as_mut() else { return };
+        let demoted = classification.on_tip_move(writes, old_height, new_height);
+        self.demote(demoted);
+    }
+
+    /// Up to `max` transactions waiting for the classifier, or `None` when there are none, no tip
+    /// is known, or a build owns the index.
+    pub(crate) fn classification_batch(&self, max: usize) -> Option<ClassificationBatch<T>> {
+        let classification = self.classification.as_ref()?;
+        let tip = self.dormancy.tip?;
+        if self.dormancy.owner.is_some() || classification.unknown_len() == 0 {
+            return None;
+        }
+        let transactions = classification
+            .batch(max)
+            .iter()
+            .filter_map(|hash| self.hashes.get(hash).cloned())
+            .collect();
+        Some(ClassificationBatch { tip, generation: classification.generation(), transactions })
+    }
+
+    /// Applies classifier `results` computed on generation `generation`. A result that may no
+    /// longer hold on the tip leaves its transaction queued; dormant results wait while a build
+    /// owns the index, since that build's writes are not yet part of the tip.
+    pub(crate) fn merge_classification(
+        &mut self,
+        generation: u64,
+        results: Vec<ClassificationResult<T>>,
+    ) {
+        let Some(tip) = self.dormancy.tip else { return };
+        let height = tip.number.saturating_add(1);
+        for (transaction, evaluation) in results {
+            let hash = *transaction.hash();
+            if !self.classified(&hash).is_some_and(|tracked| Arc::ptr_eq(tracked, &transaction)) {
+                continue;
+            }
+            let conditions = transaction.transaction.validity_conditions();
+            let Some(classification) = self.classification.as_mut() else { return };
+            if classification.is_stale(generation, Classification::keys(conditions)) {
+                continue;
+            }
+            // A height change since the batch is fine for state reads; the bounds are rechecked
+            // at the current height.
+            let block_unsatisfied = conditions.block().first_unsatisfied(U256::from(height));
+            match evaluation {
+                Some(ValidityPredicateEvaluation::Matched) if block_unsatisfied.is_none() => {
+                    classification.mark_eligible(hash, conditions, height);
+                    if let Some(marker) = transaction.transaction.validity_classification() {
+                        marker.set_eligible_since(classification.generation());
+                    }
+                }
+                Some(ValidityPredicateEvaluation::Unsatisfied {
+                    predicate,
+                    expired: false,
+                    ..
+                }) if self.dormancy.owner.is_none()
+                    && (block_unsatisfied.is_none()
+                        || matches!(predicate, ValidityPredicate::BlockNumber { .. })) =>
+                {
+                    let predicate = match block_unsatisfied {
+                        Some((op, value)) => ValidityPredicate::BlockNumber { op, value },
+                        None => predicate,
+                    };
+                    let Some(slot) = self.dormant_slot(hash, &predicate) else { continue };
+                    self.dormancy.park(hash, slot, predicate, height);
+                    match slot {
+                        DormantSlot::Lane(lane_id) => self.refresh_lane_indexes(lane_id),
+                        DormantSlot::NonceFree(replay_id) => {
+                            self.ready_nonce_free.swap_remove(&replay_id);
+                            self.sync_nonce_free_classification(replay_id);
+                        }
+                    }
+                }
+                Some(ValidityPredicateEvaluation::Unsatisfied { expired: true, .. }) | None => {
+                    // Expired or unreadable: left ready for the builder, which skips it, and not
+                    // classified again until it changes.
+                    classification.forget(hash, conditions);
+                }
+                // Changed since the batch or waiting for the build: classified again.
+                Some(_) => {}
+            }
+        }
+        ValidityPoolMetrics::dormant_transactions().set(self.dormancy.len() as f64);
+    }
+
+    /// Adopts `tip` as the dormancy tip when there is none, no build owns the index and nothing
+    /// is dormant, so the classifier can work on a fresh pool before its first build.
+    pub(crate) fn adopt_dormancy_tip(&mut self, tip: BlockNumHash) {
+        if self.dormancy.tip.is_some() || self.dormancy.owner.is_some() || !self.dormancy.is_empty()
+        {
+            return;
+        }
+        self.dormancy.tip = Some(tip);
+        self.dormancy.height = tip.number;
+        if let Some(classification) = self.classification.as_mut() {
+            let demoted = classification.discard();
+            self.demote(demoted);
+        }
+    }
+
+    /// The classification of the pool, when enabled.
+    pub(crate) const fn classification(&self) -> Option<&Classification> {
+        self.classification.as_ref()
     }
 
     /// Returns true if the sidecar already contains the hash.
@@ -1876,6 +2112,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             self.usage.remove(existing);
             self.dormancy.remove(*existing.hash());
         }
+        self.sync_nonce_free_classification(replay_id);
         let sender = transaction.sender();
         transaction.transaction.set_coinbase_tip_backed(self.usage.tip_backed(&sender));
         self.refresh_nonce_free_candidate(replay_id);
@@ -2385,7 +2622,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         parent: B256,
         block_number: u64,
         pre_selection: Option<&TransitionState>,
-    ) -> Option<u64> {
+    ) -> Option<(u64, u64)> {
         if self.dormancy.owner.is_some() {
             return None;
         }
@@ -2404,7 +2641,8 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         self.dormancy.owner = Some(self.dormancy.builds);
         self.dormancy.height = block_number;
         self.dormancy.build_parent = Some(parent);
-        self.dormancy.owner
+        let generation = self.classification.as_ref().map_or(0, Classification::generation);
+        Some((self.dormancy.builds, generation))
     }
 
     /// Whether a build on `parent` can keep the dormancy index: `parent` is its tip, or there is no
@@ -2436,6 +2674,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             self.wake(hash);
         }
         self.dormancy.tip = Some(advance.to);
+        self.classify_tip_move(&advance.writes, tip.number + 1, advance.to.number + 1);
         ValidityPoolMetrics::dormant_transactions().set(self.dormancy.len() as f64);
         true
     }
@@ -2446,7 +2685,8 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     /// canonical state, becomes dormant. What the build carried is discarded
     /// first when the index lost its tip mid-build. Ignored unless `build`
     /// owns the index.
-    pub(crate) fn seal_build(&mut self, build: u64, block_hash: B256, parked: BuildParks) {
+    pub(crate) fn seal_build(&mut self, build: u64, sealed: SealedBuild) {
+        let SealedBuild { block_hash, parked, writes } = sealed;
         if self.dormancy.owner != Some(build) {
             return;
         }
@@ -2462,14 +2702,18 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             Some(_) => {}
             None => self.discard_dormancy(),
         }
+        let old_height = self.dormancy.tip.map_or(self.dormancy.height, |tip| tip.number + 1);
         self.dormancy.tip = Some(BlockNumHash::new(self.dormancy.height, block_hash));
+        self.classify_tip_move(&writes, old_height, self.dormancy.height + 1);
         for (hash, predicate) in parked {
             let Some(slot) = self.dormant_slot(hash, &predicate) else { continue };
-            self.dormancy.park(hash, slot, predicate);
+            let height = self.dormancy.height;
+            self.dormancy.park(hash, slot, predicate, height);
             match slot {
                 DormantSlot::Lane(lane_id) => self.refresh_lane_indexes(lane_id),
                 DormantSlot::NonceFree(replay_id) => {
                     self.ready_nonce_free.swap_remove(&replay_id);
+                    self.sync_nonce_free_classification(replay_id);
                 }
             }
         }
@@ -2508,6 +2752,10 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     /// to wake them, so its seal or abandonment empties the index.
     fn discard_dormancy(&mut self) {
         self.dormancy.tip = None;
+        if let Some(classification) = self.classification.as_mut() {
+            let demoted = classification.discard();
+            self.demote(demoted);
+        }
         if self.dormancy.owner.is_some() || self.dormancy.is_empty() {
             return;
         }
@@ -2565,6 +2813,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
                 if self.nonce_free.contains_key(&replay_id) {
                     self.ready_nonce_free.insert(replay_id);
                 }
+                self.sync_nonce_free_classification(replay_id);
             }
         }
     }
@@ -2575,6 +2824,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         {
             let transaction = self.nonce_free.remove(&replay_id)?;
             self.ready_nonce_free.swap_remove(&replay_id);
+            self.sync_nonce_free_classification(replay_id);
             self.dormancy.remove(hash);
             self.hashes.remove(&hash);
             self.usage.remove(&transaction);

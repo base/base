@@ -12,31 +12,55 @@ use alloy_primitives::{
 use revm::{database::TransitionState, state::EvmState};
 
 use crate::{
-    DormancyAdvance, ParkedPredicateIndex, ValidityOperator, ValidityPredicate,
+    AccountWrite, DormancyAdvance, ParkedPredicateIndex, ValidityOperator, ValidityPredicate,
     two_d_nonce_pool::LaneId,
 };
 
 /// The transactions a build left parked, each with the predicate it failed.
 pub type BuildParks = Vec<(TxHash, ValidityPredicate)>;
 
-/// Ends a [`DormancyBuild`]: with the sealed block's hash and the build's parks, or `None` when the
-/// build ends unsealed.
-type FinishBuild = Box<dyn FnOnce(Option<(B256, BuildParks)>) + Send>;
+/// How a build that sealed ends its [`DormancyBuild`]: the sealed block's hash, the build's
+/// parks, and every account change the block made on its parent.
+#[derive(Debug)]
+pub struct SealedBuild {
+    /// The sealed block's hash.
+    pub block_hash: B256,
+    /// The transactions still parked when selection stopped, with the predicate each failed.
+    pub parked: BuildParks,
+    /// Every account change the block made on its parent.
+    pub writes: Vec<AccountWrite>,
+}
+
+/// Ends a [`DormancyBuild`]: with what the sealed build left, or `None` when the build ends
+/// unsealed.
+type FinishBuild = Box<dyn FnOnce(Option<SealedBuild>) + Send>;
 
 /// One build's ownership of the validity pool's dormancy index, from
 /// `ParkableTransactionPool::begin_dormancy_build` until [`Self::seal`]. Dropping it unsealed, as a
 /// cancelled or failed build does, discards the index.
 pub struct DormancyBuild {
     id: u64,
+    generation: u64,
     parked: BuildParks,
     finish: Option<FinishBuild>,
 }
 
 impl DormancyBuild {
-    /// Build `id`'s ownership; `finish` receives the sealed block's hash with the build's parks, or
-    /// `None` when the build is dropped unsealed.
-    pub fn new(id: u64, finish: impl FnOnce(Option<(B256, BuildParks)>) + Send + 'static) -> Self {
-        Self { id, parked: Vec::new(), finish: Some(Box::new(finish)) }
+    /// Build `id`'s ownership on a tip of classification `generation`; `finish` receives what the
+    /// build left when it seals, or `None` when it is dropped unsealed.
+    pub fn new(
+        id: u64,
+        generation: u64,
+        finish: impl FnOnce(Option<SealedBuild>) + Send + 'static,
+    ) -> Self {
+        Self { id, generation, parked: Vec::new(), finish: Some(Box::new(finish)) }
+    }
+
+    /// The classification generation of the tip the build starts on. A transaction whose
+    /// [`crate::ValidityClassification`] holds from this generation or earlier satisfies its
+    /// validity conditions on the build's parent, at the build's height.
+    pub const fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// The build's id in the pool that started it.
@@ -49,11 +73,16 @@ impl DormancyBuild {
         self.parked.push((hash, predicate));
     }
 
-    /// Records that the build sealed `block_hash`, which becomes the tip of the index, and makes
-    /// its parks dormant on top of it.
-    pub fn seal(mut self, block_hash: B256) {
+    /// Records that the build sealed `block_hash`, which made `writes` on its parent. The block
+    /// becomes the tip of the index, the build's parks become dormant on top of it, and
+    /// classifications the writes may change are dropped.
+    pub fn seal(mut self, block_hash: B256, writes: Vec<AccountWrite>) {
         if let Some(finish) = self.finish.take() {
-            finish(Some((block_hash, std::mem::take(&mut self.parked))));
+            finish(Some(SealedBuild {
+                block_hash,
+                parked: std::mem::take(&mut self.parked),
+                writes,
+            }));
         }
     }
 }
@@ -124,12 +153,18 @@ impl Dormancy {
         self.lanes.get(lane_id).copied()
     }
 
-    /// Indexes `hash`, dormant in `slot`, under `predicate`, which the build of block
-    /// [`Self::height`] found failing.
-    pub(crate) fn park(&mut self, hash: TxHash, slot: DormantSlot, predicate: ValidityPredicate) {
+    /// Indexes `hash`, dormant in `slot`, under `predicate`, which was found failing at block
+    /// `height`.
+    pub(crate) fn park(
+        &mut self,
+        hash: TxHash,
+        slot: DormantSlot,
+        predicate: ValidityPredicate,
+        height: u64,
+    ) {
         let release = match &predicate {
             ValidityPredicate::BlockNumber { op: ValidityOperator::NotEqual, .. } => {
-                Some(self.height.saturating_add(1))
+                Some(height.saturating_add(1))
             }
             ValidityPredicate::BlockNumber { op: ValidityOperator::GreaterThan, value } => {
                 Some(value.saturating_to::<u64>().saturating_add(1))
