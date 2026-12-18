@@ -314,8 +314,6 @@ structure Entry where
   tx : Tx
   /-- Arrival order. -/
   seq : Nat
-  /-- A build woke it and its conditions failed, a false wake, since it was last Ready. -/
-  falseWake : Bool := false
   deriving Repr
 
 namespace Entry
@@ -423,11 +421,12 @@ def standing (es : List Entry) (w : World) (e : Entry) : Standing :=
   ⟨ready es w e, rank es w.env.baseFeePerGas e, arrival es e, e.nonce⟩
 
 /-- The condition `e` is filed under for waking, if it is its lane's first Parked transaction,
-in order, waiting only on conditions of predicates on state keys, and with no false wake. -/
+in order, and waiting only on conditions of predicates on state keys. It reads the pool and the
+state alone: no earlier build's outcome. -/
 def wakeable (es : List Entry) (w : World) (e : Entry) : Option Condition :=
   if ready es w e || !contiguous es w e then none
   else if !(laneOf es e).all (fun u => !decide (u.nonce < e.nonce) || ready es w u) then none
-  else if e.falseWake || waits es w e != ⟨false, false, true⟩ then none
+  else if waits es w e != ⟨false, false, true⟩ then none
   else
     let unmet := (live w e).filter (fun (_, _, h) => !h)
     if unmet.all (fun (p, k, _) => k == .predicate && p.key.isState) then unmet.head?.map (·.1)
@@ -577,7 +576,7 @@ end Ctx
 
 /-- The newcomer's standing in the pool it would join: without the transaction it replaces. -/
 def newcomerStanding (p : Pool) (w : World) (t : Tx) : Standing :=
-  let n : Entry := ⟨t, p.nextSeq, false⟩
+  let n : Entry := ⟨t, p.nextSeq⟩
   let rest := match p.txs.find? (fun e => sameReplaySlot e.tx t) with
     | some r => p.txs.filter (fun e => e.hash != r.hash)
     | none => p.txs
@@ -635,7 +634,7 @@ def admit (c : Config) (w : World) (p : Pool) (t : Tx) (stale : Bool) :
   match x.room with
   | .error r => refuse (.refused r)
   | .ok vs =>
-    let txs := p.txs.filter (fun e => !x.freed vs e.hash) ++ [⟨t, p.nextSeq, false⟩]
+    let txs := p.txs.filter (fun e => !x.freed vs e.hash) ++ [⟨t, p.nextSeq⟩]
     (.held, ⟨txs, p.nextSeq + 1⟩,
       vs.map (·, Removal.evicted) ++ (replaced.map (·.hash, Removal.replaced)).toList)
 
@@ -673,16 +672,10 @@ inductive Input where
   /-- Extend or rewind to the state `w`, with the transactions and one-time ids it included. -/
   | step (w : World) (extend : Bool) (included oneTimeIds : List Nat)
   | env (e : Env)
-  | falseWake (hash : Nat)
   | reject (hash : Nat)
   /-- Drop every transaction and start again at the state `w`, which may not follow the pool's
   blocks. -/
   | resync (w : World)
-
-/-- A Ready transaction no longer counts its false wake. -/
-def State.settle (s : State) : State :=
-  { s with pool := { s.pool with txs := s.pool.txs.map (fun e =>
-      { e with falseWake := e.falseWake && !ready s.pool.txs s.world e }) } }
 
 def State.withTxs (s : State) (txs : List Entry) : State :=
   { s with pool := { s.pool with txs } }
@@ -691,22 +684,17 @@ def State.withTxs (s : State) (txs : List Entry) : State :=
 def State.apply (s : State) : Input → State × Option Admission × Removed
   | .admit t stale =>
     let (a, p, r) := admit s.config s.world s.pool t stale
-    (State.settle { s with pool := p }, some a, r)
+    ({ s with pool := p }, some a, r)
   | .step w extend included oneTimeIds =>
     let (txs, r) := step s.world w extend included oneTimeIds s.pool.txs
-    (State.settle { s with world := w, pool := { s.pool with txs } }, none, r)
+    ({ s with world := w, pool := { s.pool with txs } }, none, r)
   | .env e =>
     let w := { s.world with env := e }
     let (txs, r) := envStage s.world.env w s.pool.txs
-    (State.settle { s with world := w, pool := { s.pool with txs } }, none, r)
-  | .falseWake h =>
-    let txs := s.pool.txs.map (fun e =>
-      if e.hash == h && !ready s.pool.txs s.world e then { e with falseWake := true }
-      else e)
-    ((s.withTxs txs).settle, none, [])
+    ({ s with world := w, pool := { s.pool with txs } }, none, r)
   | .reject h =>
     let (txs, r) := removeWhere s.pool.txs (fun e => if e.hash == h then some .rejected else none)
-    ((s.withTxs txs).settle, none, r)
+    (s.withTxs txs, none, r)
   | .resync w => ({ s with world := w, pool := {} }, none, s.pool.txs.map (·.hash, .resync))
 
 end Mempool

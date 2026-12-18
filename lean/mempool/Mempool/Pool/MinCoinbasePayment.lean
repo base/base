@@ -215,12 +215,6 @@ theorem admit_seq (c : Config) (w : World) (p : Pool) (t : Tx) (stale : Bool) (h
     | split
     | dsimp only)
 
-theorem settle_seq (s : State) (h : SeqInv s.pool) : SeqInv s.settle.pool := by
-  intro e he
-  simp only [State.settle, List.mem_map] at he
-  obtain ⟨u, hu, rfl⟩ := he
-  exact h u hu
-
 /-- Every pooled transaction arrived before the next one, after any inputs. -/
 theorem run_seq (c : Config) (w : World) (inputs : List Input) :
     SeqInv (inputs.foldl (fun (s : State) i => (s.apply i).1) { config := c, world := w }).pool := by
@@ -233,15 +227,10 @@ theorem run_seq (c : Config) (w : World) (inputs : List Input) :
     have sub : ∀ txs : List Entry, txs.Sublist s.pool.txs →
         SeqInv { s.pool with txs } := fun txs hs e he => h e (hs.subset he)
     cases i with
-    | admit t stale => exact settle_seq _ (admit_seq _ _ _ _ _ h)
-    | step w ext inc on => exact settle_seq _ (sub _ (step_sublist _ _ _ _ _ _))
-    | env e => exact settle_seq _ (sub _ (envStage_sublist _ _ _))
-    | falseWake hash =>
-      refine settle_seq _ (fun e he => ?_)
-      simp only [State.withTxs, List.mem_map] at he
-      obtain ⟨u, hu, rfl⟩ := he
-      split <;> exact h u hu
-    | reject hash => exact settle_seq _ (sub _ (removeWhere_sublist _ _))
+    | admit t stale => exact admit_seq _ _ _ _ _ h
+    | step w ext inc on => exact sub _ (step_sublist _ _ _ _ _ _)
+    | env e => exact sub _ (envStage_sublist _ _ _)
+    | reject hash => exact sub _ (removeWhere_sublist _ _)
     | resync w => intro e he; simp [State.apply] at he
 
 theorem foldl_min_attained {α : Type} (f : α → Nat) (x : Nat) (L : List α) :
@@ -370,7 +359,7 @@ theorem pool_full_minCoinbasePaymentPerGas {c : Config} {w : World} {p : Pool} {
       accounts := by simp [admitCtx, Tx.accounts, hsender, hpayer]
       validity := hval, poolSize := hsize, ready := hready }
   obtain ⟨r, hr⟩ := htwin.room (Ctx.Wf.minCoinbasePaymentPerGas_nonneg (x := admitCtx c w p t)
-    (n := ⟨t, p.nextSeq, false⟩) (admitCtx_wf hinv) rfl admitCtx_sN hbase)
+    (n := ⟨t, p.nextSeq⟩) (admitCtx_wf hinv) rfl admitCtx_sN hbase)
     hrank (arrival_lt_newcomer hseq) (admit_poolFull hfull)
   intro hheld
   rcases admit_held hheld with ⟨e, he, hh⟩ | ⟨vs, hvs⟩

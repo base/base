@@ -79,49 +79,30 @@ theorem fresh_of_sub {s s' : State} (h : Fresh s) (hw : s'.world = s.world)
   rw [hw, ← htx]
   exact h e' he'
 
-theorem settle_sub (s : State) : ∀ e ∈ s.settle.pool.txs, ∃ e' ∈ s.pool.txs, e'.tx = e.tx := by
-  intro e he
-  simp only [State.settle, List.mem_map] at he
-  obtain ⟨e', he', rfl⟩ := he
-  exact ⟨e', he', rfl⟩
-
-theorem fresh_settle {s : State} (h : Fresh s) : Fresh s.settle :=
-  fresh_of_sub h rfl (settle_sub s)
-
 /-- Every input keeps the pool fresh, whatever the chain state it carries. -/
 theorem apply_fresh (s : State) (i : Input) (h : Fresh s) : Fresh (s.apply i).1 := by
   cases i with
   | admit t stale =>
-    apply fresh_settle
     intro e he
     rcases admit_fresh s.config s.world s.pool t stale e he with he | ⟨htx, hc, hx⟩
     · exact h e he
     · rw [htx]; exact ⟨hc, hx⟩
   | step w ext inc on =>
-    apply fresh_settle
     exact step_fresh _ _ _ _ _ _
   | env env =>
-    apply fresh_settle
     intro e he
     obtain ⟨hes, hexp⟩ := envStage_fresh _ _ _ e he
     refine ⟨?_, hexp⟩
     show replaySlotConsumed { s.world with env } e.tx = false
     rw [replaySlotConsumed_env]
     exact (h e hes).1
-  | falseWake hash =>
-    apply fresh_settle
-    refine fresh_of_sub h rfl (fun e he => ?_)
-    simp only [State.withTxs, List.mem_map] at he
-    obtain ⟨e', he', rfl⟩ := he
-    exact ⟨e', he', by split <;> rfl⟩
   | reject hash =>
-    apply fresh_settle
     refine fresh_of_sub h rfl (fun e he => ⟨e, ?_, rfl⟩)
     exact (removeWhere_sublist _ _).subset he
   | resync w => intro e he; simp [State.apply] at he
 
 /-- **The pool stays fresh.** From an empty pool, after any sequence of admissions, blocks,
-rewinds, environments, false wakes, rejections and resyncs, no pooled transaction has a consumed account
+rewinds, environments, rejections and resyncs, no pooled transaction has a consumed account
 nonce or nonce channel position, and none has an expired condition. -/
 theorem run_fresh (c : Config) (w : World) (inputs : List Input) :
     Fresh (inputs.foldl (fun s i => (s.apply i).1) { config := c, world := w }) := by

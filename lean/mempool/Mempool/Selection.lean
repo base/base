@@ -5,7 +5,8 @@ import Mempool.Actor
 
 A pure model of `MempoolSelection` (`crates/execution/payload/src/mempool.rs`): the Ready
 transactions of a build's view in the pool's order, merged with the Parked transactions the
-block's own writes wake, each at its standing. It follows the Rust code line for line:
+block's own writes wake, each at its standing. This model covers initial offers and skips.
+`Selection.Eligibility` and `Selection.Lane` separately model predicate checks and nonce order:
 
 - `pop` takes a woken transaction first only when it stands strictly above the next Ready one,
   and drops a candidate of a skipped lane lazily, Ready or woken.

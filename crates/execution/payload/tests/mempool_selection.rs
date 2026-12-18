@@ -12,7 +12,7 @@
 //!
 //! After every step the test checks that the selection pops what the oracle pops, that its
 //! conditions read the block's state as the full state does, that a lane comes out in nonce order
-//! with every transaction before a woken one popped first, and that `explains_evm_failure` marks
+//! with earlier nonces popped first or consumed by writes, and that `explains_evm_failure` marks
 //! every funds or nonce failure an earlier write of the block caused as explained, and no other.
 //! Transactions submitted after the view are never woken. Each case draws the block's base fee
 //! from two values, so woken standings cross from the squeezed band of the rank to the flat band.
@@ -24,6 +24,24 @@
 //! `explains_evm_failure` and `conditions_hold` question the selection gets, and the test
 //! compares each answer. That test is ignored by default because it needs the model built: run
 //! `lean/mempool/check.sh`.
+//!
+//! The same cases also run in repark mode (`repark_matches_*`), where the harness does what the
+//! builder does with a candidate whose conditions a write of the block falsified: it reparks it on
+//! the selection's `first_unmet` condition, and it reports every transaction it includes to
+//! `MempoolSelection::advance`. The oracle then rescans, on each pop, every transaction submitted
+//! before the view, with no queue of its own and whatever its standing at the parent: each pop must
+//! be the best of every one whose conditions hold on the full state, whose nonce matches its
+//! lane's committed nonce and that was funded and paid the base fee at the parent. Its first unmet
+//! condition must be the full state's, a candidate comes up again only after a write met the
+//! condition it was reparked on, and once the selection is empty nothing is left eligible. A
+//! transaction behind a Parked head becomes eligible when a write reaches its nonce and its
+//! conditions hold, even when another account consumed its predecessors' nonces. With
+//! the Lean model, the independent spec of `Mempool/Selection/Eligibility.lean` gets every write
+//! and every check of the same trace and predicts each check's answer and rearmed condition, that
+//! no check is stale, and that nothing is left available. `rearming_case` is a fixed trace of
+//! the same harness where lane heads fail, rearm and fail again on another condition while the
+//! transactions behind them wait, and `dormant_case` one where the transactions behind a Parked
+//! lane head have their conditions met before the head is woken, or only after it is in.
 
 use std::{
     cmp::Reverse,
@@ -33,6 +51,7 @@ use std::{
     num::NonZeroUsize,
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::{Arc, OnceLock},
+    time::Duration,
 };
 
 use alloy_consensus::{SignableTransaction, TxEip1559, TxEnvelope};
@@ -110,7 +129,7 @@ fn signer(sender: usize) -> PrivateKeySigner {
 
 fn sender(index: usize) -> Address {
     static ADDRESSES: OnceLock<Vec<Address>> = OnceLock::new();
-    ADDRESSES.get_or_init(|| (0..SENDERS).map(|sender| signer(sender).address()).collect())[index]
+    ADDRESSES.get_or_init(|| (0..2 * SENDERS).map(|i| signer(i).address()).collect())[index]
 }
 
 /// Every transaction a case may submit, by sender, nonce and fee, signed once per test binary.
@@ -145,8 +164,14 @@ fn raw(sender: usize, nonce: u64, fee: usize) -> &'static Bytes {
     &corpus()[(sender * NONCES as usize + nonce as usize) * FEES.len() + fee]
 }
 
+// First-offer traces have no inclusion feedback. Probe nonce failures on accounts without
+// candidates so these writes cannot consume a lane outside the first-offer model.
+fn nonce_subject(index: usize, repark: bool) -> Address {
+    sender(if repark { index } else { SENDERS + index })
+}
+
 /// The keys a write may move.
-fn write_key(index: usize) -> Key {
+fn write_key(index: usize, repark: bool) -> Key {
     let storage = |address, slot| Key::Storage(StorageSlot { address, slot });
     match index {
         0..4 => storage(CONTRACT, U256::from(index)),
@@ -155,7 +180,7 @@ fn write_key(index: usize) -> Key {
         6 => Key::Balance(DOOMED),
         7 => storage(DOOMED, U256::ZERO),
         8..12 => Key::Balance(sender(index - 8)),
-        12..16 => Key::Nonce(sender(index - 12)),
+        12..16 => Key::Nonce(nonce_subject(index - 12, repark)),
         16..20 => storage(Predeploys::L1_BLOCK_INFO, L1_FEE_SLOTS[index - 16]),
         _ => storage(Predeploys::L1_BLOCK_INFO, L1_OTHER_SLOT),
     }
@@ -339,7 +364,7 @@ struct TxSpec {
 /// What the builder does with a candidate whose conditions hold: the failures it asks the
 /// selection to explain first (error kind, sender, payer), then whether the EVM fails it, and
 /// otherwise its writes (key, value) and whether it creates and destroys [`DOOMED`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct StepSpec {
     probes: Vec<(usize, usize, usize)>,
     fails: bool,
@@ -449,6 +474,9 @@ struct Tx {
     nonce: u64,
     standing: Standing,
     conditions: Vec<(usize, Condition)>,
+    /// Whether its sender could pay its max fee and its max fee covered the base fee, at the
+    /// parent: every pooled transaction of these cases is.
+    admissible: bool,
 }
 
 /// The oracle: the whole state, every pooled transaction, and the selection's contract computed
@@ -468,6 +496,14 @@ struct Oracle {
     /// Every write since the last drain, with the value it moved its key from: the calls of
     /// `MempoolSelection::wake` its writes make, which the Lean model gets.
     writes: Vec<(Key, U256, U256)>,
+    /// Repark mode: every transaction submitted before the view, by lane and nonce.
+    candidates: Vec<Tx>,
+    /// Repark mode: each reparked transaction's condition, and whether a write met it since.
+    reparked: HashMap<TxHash, (Condition, bool)>,
+    /// Repark mode: every transaction checked at least once.
+    checked: HashSet<TxHash>,
+    /// Only non-account lanes advance by inclusion. Account nonces live in `world`.
+    next_nonce: HashMap<LaneKey, u64>,
 }
 
 impl Oracle {
@@ -480,6 +516,9 @@ impl Oracle {
         }
         self.written.insert(key);
         self.world.0.insert(key, new);
+        for (condition, rearmed) in self.reparked.values_mut() {
+            *rearmed |= condition.key == key && condition.holds(new);
+        }
         for (tx, waits_on) in &self.wakeable {
             if waits_on.key == key
                 && !waits_on.holds(old)
@@ -512,12 +551,35 @@ impl Oracle {
         }
     }
 
-    /// Whether every condition of `tx` on a state key holds on the whole state.
-    fn conditions_hold(&self, tx: &Tx) -> bool {
+    /// The first condition of `tx` on a state key that fails on the whole state, in its order.
+    fn first_unmet(&self, tx: &Tx) -> Option<Condition> {
         tx.conditions
             .iter()
-            .filter(|(_, condition)| condition.key.is_state())
-            .all(|(_, condition)| condition.holds(self.world.get(condition.key)))
+            .map(|(_, condition)| *condition)
+            .filter(|condition| condition.key.is_state())
+            .find(|condition| !condition.holds(self.world.get(condition.key)))
+    }
+
+    /// Whether every condition of `tx` on a state key holds on the whole state.
+    fn conditions_hold(&self, tx: &Tx) -> bool {
+        self.first_unmet(tx).is_none()
+    }
+
+    /// Repark mode: committed writes can consume several nonces, even in another lane.
+    fn lane_ready(&self, tx: &Tx) -> bool {
+        let nonce = match tx.lane {
+            LaneKey::Nonce(address) => self.world.get(Key::Nonce(address)).to::<u64>(),
+            _ => self.next_nonce.get(&tx.lane).copied().unwrap_or_default(),
+        };
+        !self.skipped.contains(&tx.lane) && nonce == tx.nonce
+    }
+
+    /// Repark mode: the transactions a pop may pass now, by a scan of every transaction submitted
+    /// before the view, whatever it waited on at the parent.
+    fn eligible(&self) -> impl Iterator<Item = &Tx> {
+        self.candidates
+            .iter()
+            .filter(move |tx| tx.admissible && self.lane_ready(tx) && self.conditions_hold(tx))
     }
 
     /// Whether a write of the block moved the value of `key` away from the parent's.
@@ -583,8 +645,8 @@ fn lean_address(address: Address) -> u64 {
         CONTRACT => 12,
         address if address == Predeploys::L1_BLOCK_INFO => 13,
         address => {
-            1 + (0..SENDERS).find(|&index| sender(index) == address).expect("a known account")
-                as u64
+            let mut accounts = 0..2 * SENDERS;
+            1 + accounts.find(|&i| sender(i) == address).expect("a known account") as u64
         }
     }
 }
@@ -662,11 +724,11 @@ struct AccountWrites {
     slots: Vec<(U256, U256)>,
 }
 
-fn group(world: &World, writes: &[(usize, u64)]) -> HashMap<Address, AccountWrites> {
+fn group(world: &World, writes: &[(usize, u64)], repark: bool) -> HashMap<Address, AccountWrites> {
     let mut accounts: HashMap<Address, AccountWrites> = HashMap::new();
     for &(index, value) in writes {
         let value = U256::from(value);
-        match write_key(index) {
+        match write_key(index, repark) {
             Key::Balance(address) => accounts.entry(address).or_default().balance = Some(value),
             key @ Key::Nonce(address) => {
                 accounts.entry(address).or_default().nonce = Some(world.get(key) + value)
@@ -683,11 +745,12 @@ fn group(world: &World, writes: &[(usize, u64)]) -> HashMap<Address, AccountWrit
 }
 
 /// Runs one case: the selection and the oracle, side by side, and the Lean model with them when
-/// there is one.
-fn run(case: Case, mut lean: Option<Lean>) -> Result<(), TestCaseError> {
+/// there is one. In repark mode a candidate whose conditions fail is reparked, not skipped, and
+/// the Lean model is the eligibility spec. Returns how many candidates were checked again.
+fn run(case: Case, repark: bool, mut lean: Option<Lean>) -> Result<usize, TestCaseError> {
     let mut parent = World::default();
     for (slot, value) in case.storage.iter().enumerate() {
-        parent.0.insert(write_key(slot), U256::from(*value));
+        parent.0.insert(write_key(slot, repark), U256::from(*value));
     }
     parent.0.insert(Key::Balance(TARGET), U256::from(case.target_balance));
     parent.0.insert(Key::Balance(DOOMED), U256::from(case.doomed_balance));
@@ -771,6 +834,9 @@ fn run(case: Case, mut lean: Option<Lean>) -> Result<(), TestCaseError> {
             nonce: Reverse(nonce),
         };
         let conditions: Vec<(usize, Condition)> = record.tx.predicate_conditions().collect();
+        let max_fee = FEES[case.lanes[index][nonce as usize].fee].1;
+        let admissible = max_fee >= u128::from(case.base_fee_per_gas)
+            && parent.get(Key::Balance(sender(index))) >= U256::from(u128::from(GAS) * max_fee);
         txs.insert(
             (index, nonce),
             Tx {
@@ -781,6 +847,7 @@ fn run(case: Case, mut lean: Option<Lean>) -> Result<(), TestCaseError> {
                 nonce,
                 standing,
                 conditions,
+                admissible,
             },
         );
     }
@@ -840,6 +907,9 @@ fn run(case: Case, mut lean: Option<Lean>) -> Result<(), TestCaseError> {
         prop_assert!(!candidate.is_woken());
     }
     let ready = VecDeque::from(ready);
+    let mut candidates: Vec<Tx> =
+        txs.iter().filter(|((index, _), _)| early(*index)).map(|(_, tx)| tx.clone()).collect();
+    candidates.sort_by_key(|tx| (lean_lane(tx.lane), tx.nonce));
 
     // A late record a build's write flips is dropped at the first flip, never woken, however
     // often the write moves its key back and forth. At the table's own sequence it wakes.
@@ -881,9 +951,34 @@ fn run(case: Case, mut lean: Option<Lean>) -> Result<(), TestCaseError> {
         woken: Vec::new(),
         skipped: HashSet::new(),
         writes: Vec::new(),
+        reparked: HashMap::new(),
+        checked: HashSet::new(),
+        next_nonce: HashMap::new(),
+        candidates,
     };
     let by_id: HashMap<u64, Tx> = txs.values().map(|tx| (tx.id, tx.clone())).collect();
-    if let Some(lean) = &mut lean {
+    let by_hash: HashMap<TxHash, Tx> = txs.values().map(|tx| (tx.hash, tx.clone())).collect();
+    if let Some(lean) = lean.as_mut().filter(|_| repark) {
+        let values: Vec<Value> = parent
+            .0
+            .iter()
+            .map(|(key, value)| json!([lean_key(*key), value.to_string()]))
+            .collect();
+        let conds: Vec<Value> = txs
+            .values()
+            .map(|tx| {
+                let conditions: Vec<Value> = tx
+                    .conditions
+                    .iter()
+                    .filter(|(_, condition)| condition.key.is_state())
+                    .map(|(_, condition)| lean_condition(*condition))
+                    .collect();
+                json!([tx.id, conditions])
+            })
+            .collect();
+        lean.send(&json!({ "op": "eligibility", "values": values, "conds": conds }));
+    }
+    if let Some(lean) = lean.as_mut().filter(|_| !repark) {
         let ready: Vec<Value> = oracle
             .ready
             .iter()
@@ -929,11 +1024,11 @@ fn run(case: Case, mut lean: Option<Lean>) -> Result<(), TestCaseError> {
             "records": records,
         }));
     }
-    let mut selection = MempoolSelection::new(&mempool, view);
+    let mut selection = MempoolSelection::new(&mempool, view, Duration::MAX);
 
     // The system calls and deposits, before the pool transactions.
     let mut transitions = TransitionState::default();
-    for (address, writes) in group(&oracle.world, &case.system_writes) {
+    for (address, writes) in group(&oracle.world, &case.system_writes, repark) {
         let before = oracle.world.info(address);
         let mut after = before.clone();
         after.balance = writes.balance.unwrap_or(before.balance);
@@ -969,99 +1064,208 @@ fn run(case: Case, mut lean: Option<Lean>) -> Result<(), TestCaseError> {
         lean.wake(&mut oracle);
     }
 
+    let empty_step = StepSpec::default();
     let mut steps = case.steps.iter();
     let mut popped: HashMap<LaneKey, Vec<u64>> = HashMap::new();
+    let mut rechecks = 0;
     loop {
-        let expected = oracle.pop();
-        let actual = selection.pop();
-        if let Some(lean) = &mut lean {
-            let popped = &lean.send(&json!({ "msg": "pop" }))["pop"];
-            let model = (!popped.is_null()).then(|| {
-                let tx = &by_id[&popped[0].as_u64().unwrap()];
-                let rank: i128 = popped[2].as_str().unwrap().parse().unwrap();
-                let standing = Standing {
-                    ready: true,
-                    rank,
-                    arrival: Reverse(popped[3].as_u64().unwrap()),
-                    nonce: Reverse(popped[4].as_u64().unwrap()),
-                };
-                (tx.hash, popped[1].as_bool().unwrap(), standing)
-            });
-            let real = actual
-                .as_ref()
-                .map(|candidate| (candidate.tx.hash(), candidate.is_woken(), candidate.standing));
-            prop_assert_eq!(real, model, "the selection and the Lean model popped apart");
-        }
-        let (tx, woken) = match (expected, actual) {
-            (None, None) => break,
-            (Some((tx, woken)), Some(candidate)) => {
-                prop_assert_eq!(candidate.tx.hash(), tx.hash);
-                prop_assert_eq!(candidate.standing, tx.standing);
-                prop_assert_eq!(candidate.lane, tx.lane);
-                prop_assert_eq!(candidate.is_woken(), woken);
-                let conditions: Vec<(Condition, bool)> =
-                    candidate.tx.state_conditions(candidate.unmet).collect();
-                let holds = selection
-                    .conditions_hold(conditions.iter().copied(), &mut oracle.world.clone())
-                    .unwrap();
-                prop_assert_eq!(holds, oracle.conditions_hold(&tx), "conditions of {}", tx.hash);
+        let tx = if repark {
+            let Some(candidate) = selection.pop() else {
+                // Nothing the full state makes eligible is left behind.
+                let left: Vec<TxHash> = oracle.eligible().map(|tx| tx.hash).collect();
+                prop_assert!(left.is_empty(), "the selection ended with {:?} eligible", left);
                 if let Some(lean) = &mut lean {
-                    let model: Vec<Value> = conditions
+                    let lane_ready: Vec<u64> = oracle
+                        .candidates
                         .iter()
-                        .map(|(condition, at_parent)| {
-                            let mut model = lean_condition(*condition);
-                            model["at_parent"] = json!(at_parent);
-                            model
-                        })
+                        .filter(|tx| tx.admissible && oracle.lane_ready(tx))
+                        .map(|tx| tx.id)
                         .collect();
-                    let values: Vec<Value> = conditions
-                        .iter()
-                        .map(|(condition, _)| {
-                            json!([
-                                lean_key(condition.key),
-                                oracle.world.get(condition.key).to_string()
-                            ])
-                        })
-                        .collect();
-                    let answer = lean.send(&json!({
-                        "msg": "holds",
-                        "conditions": model,
-                        "values": values,
-                    }));
-                    prop_assert_eq!(answer["holds"].as_bool(), Some(holds), "conditions in Lean");
+                    let answer = lean.send(&json!({ "msg": "pending", "hashes": lane_ready }));
+                    prop_assert_eq!(&answer["pending"], &json!([]), "left available in Lean");
                 }
-                (tx, woken)
+                break;
+            };
+            let tx = by_hash[&candidate.tx.hash()].clone();
+            prop_assert!(
+                oracle.candidates.iter().any(|held| held.hash == tx.hash),
+                "{} popped, not submitted before the view",
+                tx.hash
+            );
+            prop_assert!(oracle.lane_ready(&tx), "{} popped out of its lane's order", tx.hash);
+            prop_assert_eq!(candidate.standing, tx.standing);
+            prop_assert_eq!(candidate.lane, tx.lane);
+            // What the view held comes out Ready, and a lane head Parked at the parent woken once
+            // a write met its condition. One behind a Parked head may come out either way.
+            let at_view = oracle.ready.iter().any(|ready| ready.hash == tx.hash);
+            let parked_head = oracle.wakeable.iter().any(|(head, _)| head.hash == tx.hash);
+            if at_view {
+                prop_assert!(!candidate.is_woken(), "{} of the view popped as woken", tx.hash);
+            } else if parked_head {
+                prop_assert!(candidate.is_woken(), "Parked {} popped as Ready", tx.hash);
+                prop_assert!(
+                    oracle.woken.iter().any(|woken| woken.hash == tx.hash),
+                    "Parked {} popped before a write met its condition",
+                    tx.hash
+                );
             }
-            (expected, actual) => {
+            let recheck = !oracle.checked.insert(tx.hash);
+            if recheck {
+                let rearmed = oracle.reparked.remove(&tx.hash).is_some_and(|(_, rearmed)| rearmed);
+                prop_assert!(rearmed, "{} checked again, no write met its condition", tx.hash);
+                rechecks += 1;
+            }
+            if let Some(above) = oracle.eligible().find(|other| other.standing > tx.standing) {
                 return Err(TestCaseError::fail(format!(
-                    "oracle popped {:?}, selection {:?}",
-                    expected.map(|(tx, _)| tx.hash),
-                    actual.map(|candidate| candidate.tx.hash())
+                    "{} popped below eligible {}",
+                    tx.hash, above.hash
                 )));
             }
+            let conditions: Vec<(Condition, bool)> =
+                candidate.tx.state_conditions(candidate.unmet).collect();
+            let unmet = selection
+                .first_unmet(conditions.iter().copied(), &mut oracle.world.clone())
+                .unwrap();
+            prop_assert_eq!(unmet, oracle.first_unmet(&tx), "first unmet of {}", tx.hash);
+            if let Some(lean) = &mut lean {
+                let answer = lean.send(&json!({ "msg": "select", "hash": tx.id }));
+                // A transaction behind a Parked head was never watched before its first check,
+                // so only a check of one the view held, a woken head, or a recheck can be stale.
+                if recheck || at_view || parked_head {
+                    prop_assert_eq!(
+                        answer["was_queued"].as_bool(),
+                        Some(true),
+                        "stale {}",
+                        tx.hash
+                    );
+                }
+                prop_assert_eq!(
+                    answer["picked"].as_bool(),
+                    Some(unmet.is_none()),
+                    "check of {} in Lean",
+                    tx.hash
+                );
+                let blocker = unmet.and_then(|unmet| {
+                    conditions.iter().position(|(condition, _)| *condition == unmet)
+                });
+                prop_assert_eq!(
+                    answer["blocker"].as_u64(),
+                    blocker.map(|index| index as u64),
+                    "blocker of {} in Lean",
+                    tx.hash
+                );
+            }
+            if let Some(condition) = unmet {
+                selection.repark(candidate, condition);
+                oracle.reparked.insert(tx.hash, (condition, false));
+                continue;
+            }
+            popped.entry(tx.lane).or_default().push(tx.nonce);
+            tx
+        } else {
+            let expected = oracle.pop();
+            let actual = selection.pop();
+            if let Some(lean) = &mut lean {
+                let popped = &lean.send(&json!({ "msg": "pop" }))["pop"];
+                let model = (!popped.is_null()).then(|| {
+                    let tx = &by_id[&popped[0].as_u64().unwrap()];
+                    let rank: i128 = popped[2].as_str().unwrap().parse().unwrap();
+                    let standing = Standing {
+                        ready: true,
+                        rank,
+                        arrival: Reverse(popped[3].as_u64().unwrap()),
+                        nonce: Reverse(popped[4].as_u64().unwrap()),
+                    };
+                    (tx.hash, popped[1].as_bool().unwrap(), standing)
+                });
+                let real = actual.as_ref().map(|candidate| {
+                    (candidate.tx.hash(), candidate.is_woken(), candidate.standing)
+                });
+                prop_assert_eq!(real, model, "the selection and the Lean model popped apart");
+            }
+            let (tx, woken) = match (expected, actual) {
+                (None, None) => break,
+                (Some((tx, woken)), Some(candidate)) => {
+                    prop_assert_eq!(candidate.tx.hash(), tx.hash);
+                    prop_assert_eq!(candidate.standing, tx.standing);
+                    prop_assert_eq!(candidate.lane, tx.lane);
+                    prop_assert_eq!(candidate.is_woken(), woken);
+                    let conditions: Vec<(Condition, bool)> =
+                        candidate.tx.state_conditions(candidate.unmet).collect();
+                    let holds = selection
+                        .conditions_hold(conditions.iter().copied(), &mut oracle.world.clone())
+                        .unwrap();
+                    prop_assert_eq!(
+                        holds,
+                        oracle.conditions_hold(&tx),
+                        "conditions of {}",
+                        tx.hash
+                    );
+                    if let Some(lean) = &mut lean {
+                        let model: Vec<Value> = conditions
+                            .iter()
+                            .map(|(condition, at_parent)| {
+                                let mut model = lean_condition(*condition);
+                                model["at_parent"] = json!(at_parent);
+                                model
+                            })
+                            .collect();
+                        let values: Vec<Value> = conditions
+                            .iter()
+                            .map(|(condition, _)| {
+                                json!([
+                                    lean_key(condition.key),
+                                    oracle.world.get(condition.key).to_string()
+                                ])
+                            })
+                            .collect();
+                        let answer = lean.send(&json!({
+                            "msg": "holds",
+                            "conditions": model,
+                            "values": values,
+                        }));
+                        prop_assert_eq!(
+                            answer["holds"].as_bool(),
+                            Some(holds),
+                            "conditions in Lean"
+                        );
+                    }
+                    (tx, woken)
+                }
+                (expected, actual) => {
+                    return Err(TestCaseError::fail(format!(
+                        "oracle popped {:?}, selection {:?}",
+                        expected.map(|(tx, _)| tx.hash),
+                        actual.map(|candidate| candidate.tx.hash())
+                    )));
+                }
+            };
+
+            // A lane comes out in nonce order, and a woken transaction after every transaction
+            // before it in its lane: they were all Ready at the parent.
+            let lane = popped.entry(tx.lane).or_default();
+            prop_assert!(lane.last().is_none_or(|last| *last < tx.nonce));
+            if woken {
+                prop_assert_eq!(lane.len() as u64, tx.nonce, "woken before its lane");
+            }
+            lane.push(tx.nonce);
+
+            if !oracle.conditions_hold(&tx) {
+                skip(&mut selection, &mut oracle, lean.as_mut(), tx.lane);
+                continue;
+            }
+            tx
         };
-
-        // A lane comes out in nonce order, and a woken transaction after every transaction before
-        // it in its lane: they were all Ready at the parent.
-        let lane = popped.entry(tx.lane).or_default();
-        prop_assert!(lane.last().is_none_or(|last| *last < tx.nonce));
-        if woken {
-            prop_assert_eq!(lane.len() as u64, tx.nonce, "woken before its lane");
-        }
-        lane.push(tx.nonce);
-
-        if !oracle.conditions_hold(&tx) {
-            skip(&mut selection, &mut oracle, lean.as_mut(), tx.lane);
-            continue;
-        }
-        let Some(step) = steps.next() else { continue };
+        // Even after the scripted writes run out, inclusion commits a sender nonce.
+        let step = steps.next().unwrap_or(&empty_step);
         for &(kind, sender_index, payer_index) in &step.probes {
-            let sender = sender(sender_index);
+            let sender =
+                if kind == 1 { nonce_subject(sender_index, repark) } else { sender(sender_index) };
             let payer = if payer_index == SENDERS { TARGET } else { self::sender(payer_index) };
             let error = failure(kind);
             let explained =
                 selection.explains_evm_failure(&error as &dyn InvalidTxError, sender, payer);
-            if let Some(lean) = &mut lean {
+            if let Some(lean) = lean.as_mut().filter(|_| !repark) {
                 let answer = lean.send(&json!({
                     "msg": "explains",
                     "kind": kind.min(2),
@@ -1105,9 +1309,14 @@ fn run(case: Case, mut lean: Option<Lean>) -> Result<(), TestCaseError> {
 
         // The transaction's state, as revm returns it: each account with its values before the
         // transaction, and its slots with their original values.
-        let accounts = group(&oracle.world, &step.writes);
+        let mut accounts = group(&oracle.world, &step.writes, repark);
+        if repark && let LaneKey::Nonce(address) = tx.lane {
+            // A scripted authorization can move the nonce further than the inclusion alone.
+            let nonce = &mut accounts.entry(address).or_default().nonce;
+            *nonce = Some(nonce.unwrap_or_default().max(U256::from(tx.nonce + 1)));
+        }
         let doomed_fresh = oracle.world.get(Key::Nonce(DOOMED)).is_zero()
-            && oracle.world.get(write_key(7)).is_zero();
+            && oracle.world.get(write_key(7, repark)).is_zero();
         let mut state = EvmState::default();
         let mut wrote = Vec::new();
         for (address, writes) in accounts {
@@ -1144,7 +1353,7 @@ fn run(case: Case, mut lean: Option<Lean>) -> Result<(), TestCaseError> {
             wrote.extend([
                 (Key::Balance(DOOMED), U256::ZERO),
                 (Key::Nonce(DOOMED), U256::ZERO),
-                (write_key(7), U256::ZERO),
+                (write_key(7, repark), U256::ZERO),
             ]);
         }
         selection.wake_by_state(&state);
@@ -1154,13 +1363,19 @@ fn run(case: Case, mut lean: Option<Lean>) -> Result<(), TestCaseError> {
         if let Some(lean) = &mut lean {
             lean.wake(&mut oracle);
         }
+        if repark {
+            selection.advance(tx.lane, tx.nonce);
+            if !matches!(tx.lane, LaneKey::Nonce(_)) {
+                oracle.next_nonce.insert(tx.lane, tx.nonce + 1);
+            }
+        }
     }
 
     // Nothing that arrived after the view was woken: the oracle never wakes it, and every pop
     // matched.
     prop_assert!(!case.late || !popped.contains_key(&LaneKey::Nonce(sender(LATE))));
     running.stop();
-    Ok(())
+    Ok(rechecks)
 }
 
 /// Leaves `lane` out of the block, in the selection, the oracle and the Lean model.
@@ -1177,18 +1392,132 @@ fn skip(
     }
 }
 
+/// Two lane heads the system writes block, on the hot slot and another: lane 0's head fails on
+/// slot 0, is rearmed by lane 1's write and fails on slot 1, is rearmed and fails on slot 0
+/// again, and passes on the third write, while lane 2's head waits on slot 2. The transactions
+/// behind both heads must wait for them, and come before lane 1's lower ones once they pass.
+fn rearming_case() -> Case {
+    let tx = |fee, predicates| TxSpec { fee, predicates };
+    let step = |writes| StepSpec { probes: Vec::new(), fails: false, writes, destroy: false };
+    Case {
+        storage: [0, 1, 0, 0],
+        target_balance: 0,
+        doomed_balance: 0,
+        lanes: vec![
+            vec![tx(2, vec![(0, Op::Eq, 0), (1, Op::Eq, 1)]), tx(2, Vec::new())],
+            vec![tx(0, Vec::new()); 3],
+            vec![tx(1, vec![(2, Op::Eq, 0)]), tx(1, Vec::new())],
+            Vec::new(),
+        ],
+        order: vec![0, 0, 1, 1, 1, 2, 2],
+        late: false,
+        base_fee_per_gas: BASE_FEES[0],
+        system_writes: vec![(0, 1), (1, 0), (2, 1)],
+        steps: vec![step(vec![(0, 0)]), step(vec![(1, 1), (0, 1)]), step(vec![(0, 0), (2, 0)])],
+    }
+}
+
+/// Lane 0's head is checked again three times and lane 2's once.
+const REARMING_RECHECKS: usize = 4;
+
+/// Lane 0's head waits on slot 0, Parked at the parent, with two transactions behind it: the first
+/// waits on slots 1 and 2, the second on nothing. Slot 1 is met while the head still sleeps, then
+/// slot 0 wakes the head, which goes in with slot 2 unmet, and slot 2 is met only after. Both
+/// transactions behind the head must go in once their conditions hold, though no write met slot 1
+/// after the head went in, and the last two go in after the steps run out.
+fn dormant_case() -> Case {
+    let tx = |fee, predicates| TxSpec { fee, predicates };
+    let step = |writes| StepSpec { probes: Vec::new(), fails: false, writes, destroy: false };
+    Case {
+        storage: [0; SLOTS as usize],
+        target_balance: 0,
+        doomed_balance: 0,
+        lanes: vec![
+            vec![
+                tx(2, vec![(0, Op::Eq, 1)]),
+                tx(1, vec![(1, Op::Eq, 1), (2, Op::Eq, 1)]),
+                tx(2, Vec::new()),
+            ],
+            vec![tx(0, Vec::new()); 3],
+            Vec::new(),
+            Vec::new(),
+        ],
+        order: vec![0, 0, 0, 1, 1, 1],
+        late: false,
+        base_fee_per_gas: BASE_FEES[0],
+        system_writes: Vec::new(),
+        steps: vec![step(vec![(1, 1)]), step(vec![(0, 1)]), step(Vec::new()), step(vec![(2, 1)])],
+    }
+}
+
+/// A system write consumes the Parked head without waking it. Its successor must be
+/// offered at nonce one, repark on slot one, then release nonce two on inclusion.
+#[test]
+fn system_nonce_jump_releases_dormant_successor() {
+    let mut case = dormant_case();
+    case.system_writes = vec![(12, 1), (2, 1)];
+    assert_eq!(run(case, true, None).unwrap(), 1);
+}
+
+/// Lane one consumes the reparked head and its first held successor. The remaining
+/// successor reparks on slot three. Meeting the old head's conditions must not wake it.
+#[test]
+fn nonce_jump_consumes_reparked_and_held_candidates() {
+    let mut case = rearming_case();
+    case.lanes[0].push(TxSpec { fee: 2, predicates: vec![(3, Op::Eq, 0)] });
+    case.order.push(0);
+    case.system_writes.push((3, 1));
+    case.steps[0].writes = vec![(12, 2)];
+    case.steps[1].writes = vec![(0, 0), (1, 1)];
+    case.steps[2].writes = vec![(3, 0)];
+    assert_eq!(run(case, true, None).unwrap(), 1);
+}
+
 proptest! {
     // 256 cases, or `PROPTEST_CASES`.
     #![proptest_config(ProptestConfig::default())]
 
     #[test]
     fn selection_matches_full_state_oracle(case in case()) {
-        run(case, None)?;
+        run(case, false, None)?;
     }
 
     #[test]
     #[ignore = "needs the Lean model: run lean/mempool/check.sh"]
     fn selection_matches_lean_model(case in case()) {
-        run(case, Some(Lean::spawn()))?;
+        run(case, false, Some(Lean::spawn()))?;
     }
+
+    #[test]
+    fn repark_matches_full_state_scan(case in case()) {
+        run(case, true, None)?;
+    }
+
+    #[test]
+    #[ignore = "needs the Lean model: run lean/mempool/check.sh"]
+    fn repark_matches_lean_eligibility(case in case()) {
+        run(case, true, Some(Lean::spawn()))?;
+    }
+}
+
+#[test]
+fn rearming_matches_full_state_scan() {
+    assert_eq!(run(rearming_case(), true, None).unwrap(), REARMING_RECHECKS);
+}
+
+#[test]
+#[ignore = "needs the Lean model: run lean/mempool/check.sh"]
+fn rearming_matches_lean_eligibility() {
+    assert_eq!(run(rearming_case(), true, Some(Lean::spawn())).unwrap(), REARMING_RECHECKS);
+}
+
+#[test]
+fn dormant_successors_match_full_state_scan() {
+    run(dormant_case(), true, None).unwrap();
+}
+
+#[test]
+#[ignore = "needs the Lean model: run lean/mempool/check.sh"]
+fn dormant_successors_match_lean_eligibility() {
+    run(dormant_case(), true, Some(Lean::spawn())).unwrap();
 }

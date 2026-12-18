@@ -5,14 +5,19 @@ transaction is either Ready for the next block or Parked with its reasons.
 
 ## Overview
 
-Seven methods change the pool: `admit` a checked transaction; `extend` or `rewind` across a
-block; `set_env` for the next block; `reject` a transaction the builder rejected; `false_wake`
-for a woken transaction whose conditions did not hold in a build; and `resync` at a block that
-does not follow the pool's blocks. Each returns exactly what it produced. None does I/O, reads a
+Six methods change the pool: `admit` a checked transaction; `extend` or `rewind` across a
+block; `set_env` for the next block; `reject` a transaction the builder rejected; and `resync`
+at a block that does not follow the pool's blocks. Each returns exactly what it produced. None
+does I/O, reads a
 clock or takes a lock, so the pool is a deterministic function of the inputs it applied. The
 actor that owns it, the check that builds `Checked` transactions, and the reth adapter live
 elsewhere. A build reads the Ready transactions best first with their standing (`Pool::ready`),
 and the Parked ones its own writes can make Ready (`Wakeable`, reported in `Effects::wake`).
+Behind such a wakeable transaction, the build also gets the transactions of its lane that a
+block including it could include next (`Pool::successors`): those that follow it with no nonce
+gap and wait on nothing, or only on conditions on state, each funded behind the ones before it.
+The pool keeps the set of lanes that have them up to date as it derives readiness, so a build
+reads only those lanes.
 
 A transaction reaches the pool reduced to `Facts`: its replay slot, what inclusion consumes
 (`ReplaySlot`), the accounts it names and what each pays (`Accounts`), its fees, and the budget
@@ -85,7 +90,7 @@ admits the same bytes.
 `Pool::audit` recomputes every derived value (lane prefixes, terms, funding sums, waits, order
 positions, condition truths, budget usage) from the stored transactions and reports the first
 mismatch. `tests/lean_model.rs` drives the pool and the Lean model in `lean/mempool` through
-random admissions, blocks, rewinds, environment changes, rejections, false wakes and rechecks, and
+random admissions, blocks, rewinds, environment changes, rejections and rechecks, and
 compares every answer and the full state after each step, then runs `Pool::audit`. It needs the
 model built, so it is ignored by default: `lean/mempool/check.sh` builds the model and runs it,
 and the `lean-mempool` CI job runs that script on changes to the pool, the model, the

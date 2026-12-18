@@ -50,6 +50,7 @@ Funding counts only the charges of transactions with no nonce gap ahead of them 
   for a recheck. A build's wakes are consistent with its view: after any messages, a transaction
   a wake of that build returns has its earlier lane members in the view, up to replacements on
   the same replay slot, each standing above it. A view lists its Ready transactions best first,
+  the actor indexes a Parked lane head waiting only on state predicates (`wake_eligible`),
   the ring holds between one and 65 blocks, the included transactions it keeps hold at most
   `retainCap` bytes (`ring_retained_bounded`), a report from a build on a parent the pool left
   changes nothing, and a batch checked at a head the pool left goes back to the check queue
@@ -88,11 +89,28 @@ table's fast path) and rechecked batches. The actor splits rechecks into jobs of
 The model allows any outstanding job to finish next. The proofs cover message order at the actor,
 not thread scheduling or progress of the workers.
 
-`Mempool/Selection.lean` models `MempoolSelection` (`crates/execution/payload/src/mempool.rs`):
-the view's Ready transactions merged with the woken ones by standing, at the
-block's base fee, lanes skipped lazily, each key's records copied on its first write and
-consumed as they wake, and the keys written read by `explains_evm_failure` and
-`conditions_hold`. The EVM is left out: a write is a key with its old and new values.
+`Mempool/Selection.lean` models the initial merge of Ready transactions and records woken
+from the pool's index. Each record leaves that index at most once per build. A predicate that
+fails at selection can put the transaction back on a different condition inside the build.
+The first-offer model does not cover those retries.
+
+`Mempool/Selection/Eligibility.lean` checks the retry policy against a full scan. A candidate
+waits on one failing condition. Once it changes to true, the next check starts over and either
+accepts the candidate or records the first condition that still fails. For any sequence of
+writes and checks, the answers match evaluating all predicates, regardless of their order
+(`answers_eq_oracle`, `answers_perm`). If all conditions hold the candidate cannot still be
+blocked (`available`). A new build starting with any sound index answers as a fresh scan would
+(`rebuild_indep`). Only retained transaction effects count, and no check observes half a batch
+(`Commit.run_exact`, `Commit.excluded_inert`).
+
+`Mempool/Selection/Lane.lean` independently models one account lane. Inclusions are strictly
+ordered but can have gaps (`lane_order`). Only an eligible head with a kept verdict is included
+(`inclusion_iff`); its commit increments the nonce even on a kept revert. Another transaction
+can raise the nonce by one or more, e.g. via EIP-7702 authorizations, even if the head is never
+offered and its conditions stay false. Only that external batch takes effect, without including
+any superseded candidate (`external_effect`). The new head is checked against the resulting
+values (`next_available`, `external_jump`). Rejection does not advance the lane (`rejected_inert`).
+Verdicts and committed effects are inputs. This proves neither Rust correspondence nor heap progress.
 
 `Mempool/Ingress.lean` models the ingress one step at a time: each replica's outbox bounded in
 bytes, its batches split as `ReplicaTask::batch` splits them (at most `MAX_BATCH_TXS` items, and
@@ -129,12 +147,16 @@ not `Refused`, when the actor cannot decide. Its `check_queue_fairness_and_purge
 checks the queue against a model of its own: submissions and rechecks in order, a submission and
 a recheck in turn while both wait, the submissions of callers that stopped waiting dropped by the
 next submission, and nothing after `stop`.
+
 `crates/execution/payload/tests/mempool_selection.rs` runs its oracle cases through the
 selection model too (`selection_matches_lean_model`): the model gets the view, the block's base
 fee (one of two, so woken standings cross between the flat and squeezed bands), and the actor's wake records, those of a
 lane submitted after the view included, set past the view's sequence. Then it gets every write,
 skip and pop, and every `explains_evm_failure` and `conditions_hold` question, and the test
-compares each answer with the real selection's.
+compares each answer with the real selection's. A second set of traces exercises retries in
+Rust. It checks each predicate decision against Lean and compares the next executable transaction
+with a full scan, including predecessor constraints. These tests run without a time cutoff.
+
 `crates/execution/mempool-ingress/tests/lean_ingress.rs` starts an ingress on mock replicas,
 JSON-RPC servers that hand every call to the test and answer what it scripts, and drives it and
 the ingress model through random runs of signed submissions, refusals by the check, answers (as
@@ -150,10 +172,9 @@ cover a failed ping that carries the gap flag and a submission whose wait times 
 
 ## Mutants
 
-`mutants-pool.sh` (30 mutants of `Mempool/Pool.lean`), `mutants-actor.sh` (13 mutants of
+`mutants-pool.sh` (30 mutants of `Mempool/Pool.lean`), `mutants-actor.sh` (14 mutants of
 `Mempool/Actor.lean`), `mutants-selection.sh` (6 mutants of `Mempool/Selection.lean`) and
-`mutants-ingress.sh` (6 mutants of `Mempool/Ingress.lean`) each change one rule of a model, 55 in
-all, of which the tests kill 49 and the proofs 37. Every mutant must still build as a model. A
+`mutants-ingress.sh` (6 mutants of `Mempool/Ingress.lean`) each change one rule of a model. Every mutant must still build as a model. A
 `test` mutant must be told apart from the Rust code by the random cases of its differential test,
 a `proof` mutant must break a proof, and a `both` mutant must do both, so the reach of the tests
 and of the proofs stays measured. `mutants-lib.sh` builds each Rust test binary once, gives each

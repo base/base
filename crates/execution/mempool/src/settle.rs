@@ -88,8 +88,9 @@ impl<T: Conditional> Pool<T> {
         }
     }
 
-    /// The Ready prefix of a lane, its wakeable transaction, and every member's status and
-    /// place in the order. The wake record changes only when the wakeable transaction, its
+    /// The Ready prefix of a lane, its wakeable transaction, whether a transaction can follow
+    /// that one ([`Pool::successors`]), and every member's status and place in the order. The
+    /// wake record changes only when the wakeable transaction, its
     /// terms or its unmet conditions do, so a flip that leaves them as they were costs the index
     /// nothing.
     fn derive_readiness(&mut self, lane: LaneIdx, fx: &mut Effects<T>) {
@@ -114,6 +115,16 @@ impl<T: Conditional> Pool<T> {
             .map(|id| &self.entries[*id])
             .filter(|entry| Lane::in_order(next_nonce, ready, entry.nonce))
             .and_then(|entry| Some((entry, entry.waits_only_on()?)));
+        let followed = wakeable.is_some()
+            && state.txs.get(ready + 1).is_some_and(|id| {
+                let entry = &self.entries[*id];
+                entry.contiguous && entry.can_follow()
+            });
+        if followed {
+            self.followed.insert(lane);
+        } else if state.wakeable.is_some() {
+            self.followed.remove(&lane);
+        }
         let record = wakeable.map(|(entry, unmet)| (entry.hash, entry.terms, unmet));
         if state.wakeable != record {
             if let Some((old, ..)) = state.wakeable
@@ -130,7 +141,6 @@ impl<T: Conditional> Pool<T> {
         for (index, id) in state.txs.iter().enumerate() {
             let status = if index < ready { Status::Ready } else { Status::Parked };
             let entry = &mut self.entries[*id];
-            entry.false_wake &= status == Status::Parked;
             let place = self.order.place(entry.budget, status, entry.terms, entry.nonce, *id);
             if entry.place != place {
                 self.order.remove(entry.place);

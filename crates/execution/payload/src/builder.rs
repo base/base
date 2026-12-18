@@ -23,7 +23,7 @@ use base_execution_txpool::{
     BasePooledTx, DormancyBuild, GuardMetrics, ParkableTransactionPool, PoolStore, UnixMillis,
     estimated_da_size::DataAvailabilitySized,
 };
-use base_mempool_actor::MempoolMode;
+use base_mempool_actor::{MempoolMode, Report};
 use base_mempool_rpc::PredicateContext;
 use base_observability_events::{
     TransactionEventProducer, TransactionEventType, transaction_event,
@@ -659,6 +659,13 @@ impl<Txs> Builder<'_, Txs> {
             block_access_list,
         } = debug_span!("finish_payload", block_num)
             .in_scope(|| builder.finish(state_provider, state_root))?;
+        // Sent only once the build completed, so a cancelled, aborted or failed build reports
+        // nothing: that includes a job cancelled while the block was being finished.
+        if let MempoolMode::On(pool) = &mempool
+            && !ctx.cancel.is_cancelled()
+        {
+            pool.report(std::mem::take(&mut info.mempool_report));
+        }
 
         let sealed_block = Arc::new(block.sealed_block().clone());
         debug!(target: "payload_builder", id=%ctx.payload_id(), sealed_block_header = ?sealed_block.header(), "sealed built block");
@@ -832,6 +839,9 @@ pub struct ExecutionInfo {
     /// can be the pool's only link to the sender's later standard transactions, which pruning it
     /// would leave queued; its block-number expiry removes it instead.
     pub nonce_too_low_txs: Vec<TxHash>,
+    /// What a build from the new mempool did not include, for the pool once the build completes:
+    /// a cancelled or aborted build sends nothing.
+    pub mempool_report: Report,
 }
 
 impl ExecutionInfo {
@@ -847,6 +857,7 @@ impl ExecutionInfo {
             permanently_rejected_txs: Vec::new(),
             unpayable_validity_txs: Vec::new(),
             nonce_too_low_txs: Vec::new(),
+            mempool_report: Report::default(),
         }
     }
 

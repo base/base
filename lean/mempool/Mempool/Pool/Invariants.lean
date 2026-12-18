@@ -416,7 +416,7 @@ theorem held_inv (x : Ctx) (vs : List Nat) (n : Nat) (h : TxInv x.c (x.es.map En
     (hrep : x.replaced = (x.es.find? (fun e => sameReplaySlot e.tx x.t)).map (fun e : Entry => e.hash))
     (hfits : x.fits vs = true)
     (hacct : ∀ a ∈ x.t.accounts, (x.charging a vs).length + 1 ≤ x.c.maxAccount) :
-    TxInv x.c ((x.es.filter (fun e : Entry => !x.freed vs e.hash) ++ [(⟨x.t, n, false⟩ : Entry)]).map
+TxInv x.c ((x.es.filter (fun e : Entry => !x.freed vs e.hash) ++ [(⟨x.t, n⟩ : Entry)]).map
       Entry.tx) := by
   obtain ⟨hnodup, hpair, hbud, hcap⟩ := h
   have hsub : ((x.es.filter (fun e => !x.freed vs e.hash)).map Entry.tx).Sublist
@@ -490,12 +490,12 @@ theorem held_inv (x : Ctx) (vs : List Nat) (n : Nat) (h : TxInv x.c (x.es.map En
         = (x.charging a vs).length := rfl
     by_cases ha : a ∈ x.t.accounts
     · have := hacct a ha
-      have hn : ([(⟨x.t, n, false⟩ : Entry)].map Entry.tx).filter (·.accounts.contains a) = [x.t] := by
+      have hn : ([(⟨x.t, n⟩ : Entry)].map Entry.tx).filter (·.accounts.contains a) = [x.t] := by
         simp [ha]
       rw [hn]
       simp only [Function.comp_def, List.length_singleton] at hleft ⊢
       omega
-    · have hn : ([(⟨x.t, n, false⟩ : Entry)].map Entry.tx).filter (·.accounts.contains a) = [] := by
+    · have hn : ([(⟨x.t, n⟩ : Entry)].map Entry.tx).filter (·.accounts.contains a) = [] := by
         simp [ha]
       rw [hn]
       have h1 : (x.charging a vs).length ≤ (x.es.filter (fun e => e.tx.accounts.contains a)).length :=
@@ -535,8 +535,6 @@ theorem step_sublist (old new : World) (ext : Bool) (inc on : List Nat) (es : Li
   simp only [step, removeWhere]
   exact (envStage_sublist _ _ _).trans (List.filter_sublist.trans List.filter_sublist)
 
-theorem settle_txs (s : State) : s.settle.pool.txs.map Entry.tx = s.pool.txs.map Entry.tx := by
-  simp [State.settle, List.map_map, Function.comp]
 
 /-- Every input keeps the invariant, whatever the chain state it carries. -/
 theorem apply_inv (s : State) (i : Input) (h : Inv s) : Inv (s.apply i).1 := by
@@ -544,39 +542,22 @@ theorem apply_inv (s : State) (i : Input) (h : Inv s) : Inv (s.apply i).1 := by
   cases i with
   | admit t stale =>
     simp only [State.apply]
-    rw [settle_txs]
     exact admit_inv _ _ _ _ _ h
   | step w ext inc on =>
     simp only [State.apply]
-    rw [settle_txs]
     exact h.sublist ((step_sublist _ _ _ _ _ _).map _)
   | env e =>
     simp only [State.apply]
-    rw [settle_txs]
     exact h.sublist ((envStage_sublist _ _ _).map _)
-  | falseWake hash =>
-    simp only [State.apply, State.withTxs]
-    rw [settle_txs]
-    have : (s.pool.txs.map (fun e =>
-        if (e.hash == hash && !ready s.pool.txs s.world e) = true then
-          { e with falseWake := true } else e)).map Entry.tx = s.pool.txs.map Entry.tx := by
-      rw [List.map_map]
-      apply List.map_congr_left
-      intro e _
-      simp only [Function.comp]
-      split <;> rfl
-    rw [this]
-    exact h
   | reject hash =>
     simp only [State.apply, State.withTxs]
-    rw [settle_txs]
     exact h.sublist ((removeWhere_sublist _ _).map _)
   | resync w =>
     simp only [State.apply]
     exact ⟨by simp, by simp, fun v => by simp, fun a => by simp⟩
 
 /-- **One transaction per replay slot, budgets within limits.** From an empty pool, any sequence
-of admissions, blocks, rewinds, environments, false wakes, rejections and resyncs keeps every
+of admissions, blocks, rewinds, environments, rejections and resyncs keeps every
 replay slot held at most once, hashes unique, every budget within its count and byte limits,
 and every account charged by at most `maxAccount` transactions. -/
 theorem run_inv (c : Config) (w : World) (inputs : List Input) :

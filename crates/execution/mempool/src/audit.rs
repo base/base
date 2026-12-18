@@ -32,7 +32,6 @@ impl<T: Conditional> Pool<T> {
             let used = &mut usage[entry.budget.index()];
             used.count += 1;
             used.bytes += entry.size as usize;
-            ensure!(!entry.false_wake || entry.status() == Status::Parked, "false wake of {id:?}");
 
             let mut unmet = Unmet::default();
             for (index, condition) in entry.tx.conditions(entry.fees.max_fee_per_gas).enumerate() {
@@ -116,6 +115,7 @@ impl<T: Conditional> Pool<T> {
         }
         ensure!(self.account_ids.len() == self.accounts.len(), "account index size");
 
+        let mut followed_lanes = 0;
         for (index, lane) in self.lanes.iter() {
             ensure!(self.lane_ids.get(&lane.key) == Some(&index), "lane index");
             ensure!(!lane.txs.is_empty(), "empty lane");
@@ -157,7 +157,15 @@ impl<T: Conditional> Pool<T> {
                 .filter(|entry| Lane::in_order(next_nonce, ready, entry.nonce))
                 .and_then(|entry| Some((entry.hash, entry.terms, entry.waits_only_on()?)));
             ensure!(lane.wakeable == record, "wakeable of lane");
+            let followed = record.is_some()
+                && lane.txs.get(ready + 1).is_some_and(|id| {
+                    let entry = &self.entries[*id];
+                    Lane::in_order(next_nonce, ready + 1, entry.nonce) && entry.can_follow()
+                });
+            ensure!(self.followed.contains(&index) == followed, "followed lane");
+            followed_lanes += usize::from(followed);
         }
+        ensure!(self.followed.len() == followed_lanes, "followed lane set size");
         ensure!(self.lane_ids.len() == self.lanes.len(), "lane index size");
         ensure!(self.order.len() == self.entries.len(), "order size");
         ensure!(self.order.thresholds_len() == self.entries.len(), "threshold index size");

@@ -12,5 +12,7 @@ import Mempool.Actor
 import Mempool.Actor.Proofs
 import Mempool.Selection
 import Mempool.Selection.Proofs
+import Mempool.Selection.Eligibility
+import Mempool.Selection.Lane
 import Mempool.Ingress
 import Mempool.Ingress.Proofs

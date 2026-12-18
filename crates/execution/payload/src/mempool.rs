@@ -2,9 +2,10 @@
 //! merged with the Parked transactions the block's own writes make Ready.
 
 use std::{
-    collections::{BinaryHeap, HashSet},
+    collections::{BinaryHeap, HashSet, VecDeque},
     iter::Peekable,
     sync::Arc,
+    time::{Duration, Instant},
     vec,
 };
 
@@ -13,15 +14,14 @@ use alloy_evm::{
     Evm as AlloyEvm, InvalidTxError,
     block::{CommitChanges, TxResult},
 };
-use alloy_primitives::{Address, B256, U256, map::HashMap};
+use alloy_primitives::{Address, B256, TxHash, U256, map::HashMap};
 use base_common_chains::{BaseFeature, Upgrades};
 use base_common_consensus::{BasePooledTransaction, CoinbaseTip, DepositReceiptExt, Predeploys};
 use base_common_evm::{BaseSpecId, BaseTime, L1BlockInfo, MeteredGas};
 use base_common_flz::tx_estimated_size_fjord_bytes;
 use base_execution_base_tx::{IntrinsicGas, TxBaseGasSchedule};
-use base_mempool::{Condition, Conditional, Key, LaneKey, Standing, StorageSlot, Wakeable};
+use base_mempool::{Condition, Conditional, Key, LaneKey, Standing, StorageSlot, Thresholds};
 use base_mempool_actor::{BuildAttributes, BuildView, Candidate, KeyWakeables, Mempool, Report};
-use base_mempool_check::PooledTx;
 use reth_evm::{
     ConfigureEvm, Database,
     execute::{BlockBuilder, BlockExecutionError, BlockExecutor, BlockValidationError},
@@ -38,23 +38,50 @@ use tracing::{info, instrument, trace, warn};
 
 use crate::{
     Attributes, BuilderMetrics, CoinbaseTipAffordability, PayloadPrimitives, RejectionCacheMetrics,
+    ValidityMetrics,
     builder::{BasePayloadBuilderCtx, ExecutionInfo},
 };
 
+/// A lane held behind a candidate whose predicate failed in this block.
+#[derive(Debug, Default)]
+pub struct WaitingLane {
+    /// Only this candidate can leave the lane next.
+    next: TxHash,
+    /// The slot and condition to remove if a nonce write consumes the waiting candidate.
+    reparked: Option<(usize, Condition)>,
+    /// Candidates encountered while waiting, in nonce order.
+    behind: VecDeque<Candidate>,
+}
+
 /// One block's pick from the mempool: the Ready transactions at the parent in the pool's order,
-/// and the Parked ones the block's writes make Ready, each at its standing. A woken transaction
-/// ranks below the transactions before it in its lane, so it comes after them, and a backrun
-/// lands right after the write it waits for.
+/// and candidates woken by the block's writes, each at its standing. A woken transaction
+/// ranks below the transactions before it in its lane, so it comes after them.
 ///
 /// A lane skipped in the block stays out: its later transactions would fail on the nonce.
 ///
 /// The selection takes a copy of a key's wakeables on its first write to the key and visits each
 /// wakeable record at most once: it wakes it or, if set after the view, drops it. So each write
 /// costs the active fields filed under its key, and the block's waking work is bounded by that
-/// plus one visit per wakeable record, however often its writes move a key. A woken transaction
-/// whose condition a later write falsified before it came up is a false wake: it is skipped, and
-/// is not woken again until it has been Ready at a head. Nothing behind it in its lane is in the
-/// selection, so skipping its lane costs nothing.
+/// plus one visit per record from the pool. Local retries share the evaluation budget.
+///
+/// A candidate whose conditions do not hold when it comes up, Ready or woken, is reparked
+/// ([`Self::repark`]): it waits, in this selection only, on its first failing condition, and a
+/// later write that makes that condition true brings it back at its standing. The candidates of
+/// its lane that come up meanwhile are held in order and released one at a time, each once the
+/// preceding nonce is consumed. The pool keeps nothing of a reparked candidate.
+///
+/// An account's nonce lane moves on the block's committed writes to the account's nonce, never
+/// on a report of inclusion: each write consumes every candidate of the lane below the new
+/// nonce, whether the lane's own transaction or another one's authorization made it, and
+/// releases the one at the new nonce, held or Parked behind a wakeable transaction at the
+/// parent ([`BuildView::successors`](base_mempool_actor::BuildView::successors)). A consumed
+/// candidate never executes: one held or reparked is dropped, and one that comes up later is
+/// passed over. A nonce channel or a one-time id moves only on inclusion ([`Self::advance`]).
+///
+/// Each write that scans what waits on its key, Parked or reparked, counts against the predicate
+/// evaluation budget whether or not it wakes anything, the key's first copy included, with the
+/// evaluations the builder charges ([`Self::charge_eval`]). A write to a key nothing waits on is
+/// not timed. After cutoff, writes still mark changed keys and advance account nonces.
 ///
 /// A candidate's conditions are read from state only on the keys the block wrote, hits in the
 /// block's cache; every other condition keeps its truth at the parent. So a build reads no state
@@ -67,76 +94,284 @@ pub struct MempoolSelection<'a> {
     /// The block's base fee, from the view's environment: woken transactions rank by it.
     base_fee_per_gas: u64,
     ready: Peekable<vec::IntoIter<Candidate>>,
-    woken: BinaryHeap<(Standing, usize)>,
-    wakeables: Vec<Arc<Wakeable<PooledTx>>>,
+    /// The Parked transactions that can follow a woken transaction of their lane, by lane and
+    /// nonce: each is queued once its lane's next nonce reaches it.
+    successors: HashMap<(LaneKey, u64), Candidate>,
+    /// The candidates out of the Ready order that are queued or reparked, each in one slot until
+    /// it is taken. `free` lists the empty slots, so there are never more slots than such
+    /// candidates at once.
+    held: Vec<Option<Candidate>>,
+    free: Vec<usize>,
+    /// The slots of the queued candidates, by standing.
+    queued: BinaryHeap<(Standing, usize)>,
     /// Every key the block changed so far, with what is left of its wakeables.
     by_key: HashMap<Key, KeyWakeables>,
+    /// The reparked candidates, by the one condition each waits on, with their slot.
+    reparked: HashMap<Key, Thresholds<(usize, Condition)>>,
+    waiting: HashMap<LaneKey, WaitingLane>,
     skipped: HashSet<LaneKey>,
+    /// The account nonces the block's committed writes set: a candidate of an account's lane
+    /// below its account's is consumed.
+    nonces: HashMap<Address, u64>,
+    /// The predicate evaluation budget, and what is spent of it: unset until something is
+    /// charged, so the first evaluation runs whatever the budget if nothing was woken before.
+    eval_budget: Duration,
+    eval_spent: Option<Duration>,
 }
 
 impl<'a> MempoolSelection<'a> {
-    /// The pick from `view`, waking from `mempool`.
-    pub fn new(mempool: &'a Mempool, view: BuildView) -> Self {
+    /// The pick from `view`, waking from `mempool`, with `eval_budget` for predicate work.
+    pub fn new(mempool: &'a Mempool, view: BuildView, eval_budget: Duration) -> Self {
         Self {
             mempool,
             parent: view.parent.hash,
             seq: view.seq,
             base_fee_per_gas: view.env.base_fee_per_gas,
             ready: view.txs.into_iter().peekable(),
-            woken: BinaryHeap::new(),
-            wakeables: Vec::new(),
+            successors: view.successors,
+            held: Vec::new(),
+            free: Vec::new(),
+            queued: BinaryHeap::new(),
             by_key: HashMap::default(),
+            reparked: HashMap::default(),
+            waiting: HashMap::default(),
             skipped: HashSet::new(),
+            nonces: HashMap::default(),
+            eval_budget,
+            eval_spent: None,
         }
     }
 
-    /// The best transaction left that is not in a lane skipped in the block.
+    /// The best transaction left that is not in a lane skipped in the block, nor consumed by a
+    /// write to its account's nonce, nor behind a reparked transaction of its lane.
     pub fn pop(&mut self) -> Option<Candidate> {
         loop {
-            let woken_first = match (self.ready.peek(), self.woken.peek()) {
+            let queued_first = match (self.ready.peek(), self.queued.peek()) {
                 (_, None) => false,
                 (None, Some(_)) => true,
                 (Some(ready), Some((standing, _))) => *standing > ready.standing,
             };
-            let candidate = if woken_first {
-                let (standing, index) = self.woken.pop()?;
-                let woken = &self.wakeables[index];
-                Candidate {
-                    tx: Arc::clone(&woken.tx),
-                    standing,
-                    lane: woken.lane,
-                    unmet: woken.unmet,
-                }
+            let candidate = if queued_first {
+                let (_, slot) = self.queued.pop()?;
+                self.free.push(slot);
+                self.held[slot].take().expect("a queued candidate comes up once")
             } else {
                 self.ready.next()?
             };
-            if !self.skipped.contains(&candidate.lane) {
-                return Some(candidate);
+            if self.skipped.contains(&candidate.lane) {
+                continue;
             }
+            if !self.nonces.is_empty()
+                && let LaneKey::Nonce(address) = candidate.lane
+                && self
+                    .nonces
+                    .get(&address)
+                    .is_some_and(|nonce| candidate.standing.nonce.0 < *nonce)
+            {
+                continue;
+            }
+            if !self.waiting.is_empty()
+                && let Some(waiting) = self.waiting.get_mut(&candidate.lane)
+                && waiting.next != candidate.tx.hash()
+            {
+                waiting.behind.push_back(candidate);
+                continue;
+            }
+            return Some(candidate);
         }
+    }
+
+    /// Advances past the last candidate, at `nonce` in `lane`, once the block included it: queues
+    /// the next candidate of its lane. An account's nonce lane already moved on the write to its
+    /// nonce ([`Self::wake`]), so this only moves a nonce channel or a one-time id.
+    pub fn advance(&mut self, lane: LaneKey, nonce: u64) {
+        if matches!(lane, LaneKey::Nonce(_)) {
+            return;
+        }
+        if !self.waiting.is_empty() {
+            self.release(lane);
+        }
+        self.follow(lane, nonce.saturating_add(1));
     }
 
     /// Leaves `lane` out of the block.
     pub fn skip(&mut self, lane: LaneKey) {
         self.skipped.insert(lane);
+        if !self.waiting.is_empty() {
+            self.waiting.remove(&lane);
+        }
     }
 
-    /// Queues the Parked transactions a write to `key`, from `old` to `new`, may make Ready.
+    /// Parks `candidate`, which came up last and whose `condition` does not hold on the block's
+    /// state so far, until a write of the block makes `condition` true; it then comes up again at
+    /// its standing. Its lane waits for it meanwhile. Only that condition is filed: if another one
+    /// fails when it comes up again, it is reparked on that one.
+    pub fn repark(&mut self, candidate: Candidate, condition: Condition) {
+        let lane = candidate.lane;
+        let hash = candidate.tx.hash();
+        let slot = self.hold(candidate);
+        let waiting = self.waiting.entry(lane).or_default();
+        waiting.next = hash;
+        waiting.reparked = Some((slot, condition));
+        self.reparked.entry(condition.key).or_default().insert(condition, (slot, condition));
+    }
+
+    /// Adds `elapsed` of predicate work to what is spent of the budget.
+    pub fn charge_eval(&mut self, elapsed: Duration) {
+        *self.eval_spent.get_or_insert(Duration::ZERO) += elapsed;
+    }
+
+    /// The predicate work charged so far, if any.
+    pub const fn eval_spent(&self) -> Option<Duration> {
+        self.eval_spent
+    }
+
+    /// Whether the predicate evaluation budget is spent.
+    pub fn eval_budget_spent(&self) -> bool {
+        self.eval_spent.is_some_and(|spent| spent >= self.eval_budget)
+    }
+
+    /// Puts `candidate` in a free slot, or in a new one if none is free.
+    fn hold(&mut self, candidate: Candidate) -> usize {
+        if let Some(slot) = self.free.pop() {
+            self.held[slot] = Some(candidate);
+            slot
+        } else {
+            self.held.push(Some(candidate));
+            self.held.len() - 1
+        }
+    }
+
+    /// The candidate taken last in waiting `lane` was consumed: queues the one held behind it, or
+    /// ends the wait if there is none.
+    fn release(&mut self, lane: LaneKey) {
+        let Some(waiting) = self.waiting.get_mut(&lane) else {
+            return;
+        };
+        let Some(candidate) = waiting.behind.pop_front() else {
+            self.waiting.remove(&lane);
+            return;
+        };
+        waiting.next = candidate.tx.hash();
+        self.queue(candidate);
+    }
+
+    /// Queues the Parked transaction at `nonce` in `lane`, if the view has one.
+    fn follow(&mut self, lane: LaneKey, nonce: u64) {
+        if !self.successors.is_empty()
+            && let Some(candidate) = self.successors.remove(&(lane, nonce))
+        {
+            self.queue(candidate);
+        }
+    }
+
+    /// Holds `candidate` and queues it at its standing.
+    fn queue(&mut self, candidate: Candidate) {
+        let standing = candidate.standing;
+        let slot = self.hold(candidate);
+        self.queued.push((standing, slot));
+    }
+
+    /// A committed write moved `address`'s nonce up to `nonce`: every candidate of its lane below
+    /// it is consumed. Drops the lane's reparked candidate and those held behind it below `nonce`,
+    /// and queues the one at `nonce`. While the lane waits, its account nonce is that of the
+    /// candidate that may come up, the lowest of the lane left: the block included every one
+    /// before it and none after. So any such write consumes that candidate, by its inclusion or by
+    /// another transaction's authorization; if it was queued, [`Self::pop`] passes it over.
+    fn consume(&mut self, address: Address, nonce: u64) {
+        self.nonces.insert(address, nonce);
+        let lane = LaneKey::Nonce(address);
+        if !self.waiting.is_empty()
+            && let Some(WaitingLane { reparked, behind, .. }) = self.waiting.get_mut(&lane)
+        {
+            let reparked = reparked.take();
+            while behind.front().is_some_and(|held| held.standing.nonce.0 < nonce) {
+                behind.pop_front();
+            }
+            if let Some(reference) = reparked {
+                let (slot, condition) = reference;
+                if let Some(thresholds) = self.reparked.get_mut(&condition.key) {
+                    thresholds.remove(condition, reference);
+                    if thresholds.is_empty() {
+                        self.reparked.remove(&condition.key);
+                    }
+                }
+                self.held[slot] = None;
+                self.free.push(slot);
+            }
+            self.release(lane);
+        }
+        self.follow(lane, nonce);
+    }
+
+    /// Queues the Parked transactions a write to `key`, from `old` to `new`, may make Ready, and
+    /// the reparked ones whose condition it makes true, charging the scan of what waits on `key`
+    /// to the budget. Once the budget is spent, it only records that the block wrote `key`. A
+    /// write that raises an account's nonce moves its lane whatever the budget
+    /// ([`Self::consume`]).
     pub fn wake(&mut self, key: Key, old: U256, new: U256) {
         if old == new {
             return;
         }
+        if let Key::Nonce(address) = key
+            && new > old
+        {
+            self.consume(address, new.saturating_to());
+        }
+        if self.eval_budget_spent() {
+            self.by_key.entry(key).or_default();
+            return;
+        }
         let (mempool, parent, seq) = (self.mempool, self.parent, self.seq);
-        let wakeables =
-            self.by_key.entry(key).or_insert_with(|| mempool.wakeables(key, parent, seq));
-        for woken in wakeables.wake(old, new) {
-            let standing = woken.standing(self.base_fee_per_gas);
+        // Only the first write to a key copies its wakeables; the copy's cost, timed only for a
+        // key something waits on, is charged with the scan below.
+        let mut copy_cost = Duration::ZERO;
+        let wakeables = self.by_key.entry(key).or_insert_with(|| {
+            let wakeables = mempool.wakeables(key, parent, seq);
+            copy_cost = wakeables.copy_cost();
+            wakeables
+        });
+        let rewakes = !self.reparked.is_empty() && self.reparked.contains_key(&key);
+        if wakeables.is_empty() && !rewakes {
+            if !copy_cost.is_zero() {
+                self.charge_eval(copy_cost);
+            }
+            return;
+        }
+        let start = Instant::now();
+        let woken = wakeables.wake(old, new);
+        for woken in woken {
             if self.skipped.contains(&woken.lane) {
                 continue;
             }
-            self.woken.push((standing, self.wakeables.len()));
-            self.wakeables.push(woken);
+            let standing = woken.standing(self.base_fee_per_gas);
+            self.queue(Candidate {
+                tx: Arc::clone(&woken.tx),
+                standing,
+                lane: woken.lane,
+                unmet: woken.unmet,
+            });
         }
+        if rewakes && let Some(thresholds) = self.reparked.get_mut(&key) {
+            let mut flipped = Vec::new();
+            thresholds.flips(old, new, &mut flipped);
+            for reference in flipped {
+                let (slot, condition) = reference;
+                if condition.holds(new) {
+                    thresholds.remove(condition, reference);
+                    let held = self.held[slot].as_ref().expect("a reparked candidate is held");
+                    self.queued.push((held.standing, slot));
+                    if let Some(waiting) = self.waiting.get_mut(&held.lane) {
+                        waiting.reparked = None;
+                    }
+                }
+            }
+            if thresholds.is_empty() {
+                self.reparked.remove(&key);
+            }
+        }
+        // A scan is charged whether or not it wakes anything: the work is the same.
+        self.charge_eval(copy_cost + start.elapsed());
     }
 
     /// Wakes from the writes of one transaction. revm loads each account and slot afresh for
@@ -212,13 +447,23 @@ impl<'a> MempoolSelection<'a> {
     }
 
     /// Whether every condition in `conditions`, each with its truth at the parent, holds on the
-    /// block's state so far. Only a condition on a key the block wrote is read from `db`; the
-    /// others keep their truth at the parent.
+    /// block's state so far: see [`Self::first_unmet`].
     pub fn conditions_hold<DB: Database>(
         &self,
         conditions: impl IntoIterator<Item = (Condition, bool)>,
         db: &mut DB,
     ) -> Result<bool, DB::Error> {
+        Ok(self.first_unmet(conditions, db)?.is_none())
+    }
+
+    /// The first condition in `conditions`, each with its truth at the parent, that does not hold
+    /// on the block's state so far, if any. Only a condition on a key the block wrote is read from
+    /// `db`; the others keep their truth at the parent.
+    pub fn first_unmet<DB: Database>(
+        &self,
+        conditions: impl IntoIterator<Item = (Condition, bool)>,
+        db: &mut DB,
+    ) -> Result<Option<Condition>, DB::Error> {
         for (condition, at_parent) in conditions {
             let holds = if self.by_key.contains_key(&condition.key) {
                 let value = match condition.key {
@@ -237,10 +482,10 @@ impl<'a> MempoolSelection<'a> {
                 at_parent
             };
             if !holds {
-                return Ok(false);
+                return Ok(Some(condition));
             }
         }
-        Ok(true)
+        Ok(None)
     }
 }
 
@@ -287,11 +532,20 @@ where
     /// on a key nothing in the block wrote keeps its truth at the parent, so these writes must all
     /// be in it.
     ///
-    /// A skipped transaction takes the rest of its lane with it. One whose condition a write of
-    /// this block falsified is skipped silently, or reported as a false wake if it was woken. One
-    /// the EVM fails, Ready or woken, is skipped if a write of this block explains the failure,
-    /// and rejected otherwise. The build sends its false wakes and rejections to the pool in one
-    /// report, before it returns, so the pool files the report at this parent.
+    /// A skipped transaction takes the rest of its lane with it. One whose conditions do not hold
+    /// on the block's state, Ready or woken, is reparked until a later write of the block meets
+    /// the first that fails, and its lane waits for it. One whose account nonce a committed write
+    /// of the block consumed, such as another transaction's EIP-7702 authorization, never
+    /// executes, and the rest of its lane follows from the new nonce. One the EVM fails, Ready or
+    /// woken, is
+    /// skipped if a write of this block explains the failure, and rejected otherwise. The
+    /// rejections go to [`ExecutionInfo::mempool_report`], which the caller sends to the pool
+    /// only once the build completes, so a cancelled or aborted build reports nothing.
+    ///
+    /// Scanning the transactions that wait on a written key and evaluating state predicates count
+    /// against the predicate evaluation budget. Once it is spent, the transactions with state
+    /// predicates left are deferred to a later block unevaluated, their lanes with them; one whose
+    /// predicates are all on the block number has nothing to evaluate and is not deferred.
     ///
     /// Returns `Ok(Some(()))` if the job was cancelled.
     #[instrument(skip_all, fields(phase = "mempool_txs"))]
@@ -335,7 +589,8 @@ where
         let Some(view) = mempool.build(parent, attributes) else {
             return Ok(None);
         };
-        let mut selection = MempoolSelection::new(mempool, view);
+        let mut selection =
+            MempoolSelection::new(mempool, view, self.builder_config.predicate_eval_hard_cutoff);
         selection.wake_by_transitions(system_writes);
 
         let mut affordability = CoinbaseTipAffordability::load(
@@ -361,6 +616,8 @@ where
         let resource_metering = &self.builder_config.resource_metering;
         let mut resource_throttled = 0u64;
         let mut validity_index = 0u64;
+        let mut validity_evaluated = 0u64;
+        let mut validity_deferred = 0u64;
         let mut cancelled = false;
         let mut report = Report { parent, ..Report::default() };
 
@@ -401,23 +658,37 @@ where
                 selection.skip(lane);
                 continue;
             }
-            match selection.conditions_hold(
-                pooled.state_conditions(candidate.unmet),
-                builder.evm_mut().db_mut(),
-            ) {
-                Ok(true) => {}
-                Ok(false) => {
-                    trace!(target: "payload_builder", tx_hash = %tx_hash, "skipping transaction whose condition this block falsified");
-                    // A woken one is not woken again until it has been Ready at a head, so no
-                    // build evaluates it again on writes alone. One whose conditions held but
-                    // did not fit is woken again: a later block may have block room for it.
-                    if candidate.is_woken() {
-                        report.false_wakes.push(tx_hash);
-                    }
-                    selection.skip(lane);
+            // Only state predicates are evaluated here: the view offers a transaction only when
+            // its predicates on the block's environment hold.
+            let evaluates =
+                index.is_some() && pooled.state_conditions(candidate.unmet).next().is_some();
+            if evaluates && selection.eval_budget_spent() {
+                trace!(target: "payload_builder", tx_hash = %tx_hash, "deferring validity-gated transaction: predicate evaluation budget exhausted");
+                validity_deferred += 1;
+                selection.skip(lane);
+                continue;
+            }
+            if index.is_some() {
+                validity_evaluated += 1;
+            }
+            let evaluation_start = evaluates.then(Instant::now);
+            let charge = |selection: &mut MempoolSelection<'_>| {
+                if let Some(start) = evaluation_start {
+                    selection.charge_eval(start.elapsed());
+                }
+            };
+            match selection
+                .first_unmet(pooled.state_conditions(candidate.unmet), builder.evm_mut().db_mut())
+            {
+                Ok(None) => charge(&mut selection),
+                Ok(Some(condition)) => {
+                    trace!(target: "payload_builder", tx_hash = %tx_hash, "reparking transaction whose conditions do not hold");
+                    selection.repark(candidate, condition);
+                    charge(&mut selection);
                     continue;
                 }
                 Err(error) => {
+                    charge(&mut selection);
                     warn!(target: "payload_builder", tx_hash = %tx_hash, error = ?error, "failed to read validity predicate state");
                     if let Some(index) = index {
                         self.emit_validity_skip(
@@ -562,7 +833,10 @@ where
                 },
             );
             let gas_output = match outcome {
-                Ok(Some(gas_output)) => gas_output,
+                Ok(Some(gas_output)) => {
+                    selection.advance(lane, candidate.standing.nonce.0);
+                    gas_output
+                }
                 Ok(None) => {
                     resource_throttled += 1;
                     let permanent =
@@ -670,7 +944,15 @@ where
             }
         }
 
-        mempool.report(report);
+        info.mempool_report = report;
+        if let Some(spent) = selection.eval_spent() {
+            ValidityMetrics::record_predicate_eval_duration(spent);
+        }
+        ValidityMetrics::record_predicate_evaluation_coverage(
+            validity_evaluated,
+            validity_deferred,
+            validity_deferred > 0 || selection.eval_budget_spent(),
+        );
         if resource_throttled > 0 {
             info!(
                 target: "payload_builder",

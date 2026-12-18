@@ -2,6 +2,7 @@
 
 use std::{collections::VecDeque, slice, sync::Arc};
 
+use alloy_primitives::map::HashMap;
 use base_mempool::{
     Admission, Alert, AuditError, Config, Effects, Env, Pool, PoolRefusal, Removal, Status, Unmet,
 };
@@ -106,9 +107,9 @@ impl Actor {
     }
 
     /// Answers a build: moves the pool to the parent, sets the block's environment (the
-    /// builder's timestamp and base fee over the parent's), and hands over the Ready transactions. A parent
-    /// the node no longer holds gets no answer, so the block carries no pool transactions, and
-    /// the pool stays where it is.
+    /// builder's timestamp and base fee over the parent's), and hands over the Ready transactions
+    /// and those that can follow a woken one of their lane. A parent the node no longer holds
+    /// gets no answer, so the block carries no pool transactions, and the pool stays where it is.
     fn build(&mut self, request: BuildRequest) {
         if self.pool.head().hash != request.parent {
             let Some(parent) = self.shared.chain.block(request.parent) else {
@@ -132,11 +133,22 @@ impl Actor {
             lane: ranked.lane,
             unmet: Unmet::default(),
         }));
+        let mut successors = HashMap::default();
+        for (ranked, unmet) in self.pool.successors() {
+            let candidate = Candidate {
+                tx: Arc::clone(ranked.tx),
+                standing: ranked.standing,
+                lane: ranked.lane,
+                unmet,
+            };
+            successors.insert((ranked.lane, ranked.standing.nonce.0), candidate);
+        }
         let view = BuildView {
             parent: self.pool.head(),
             seq: self.shared.table.seq(),
             env: *self.pool.env(),
             txs,
+            successors,
         };
         let _ = request.reply.send(view);
     }
@@ -153,21 +165,18 @@ impl Actor {
         }
     }
 
-    /// Files a build's report: removes the transactions it rejected and stops waking its false
-    /// wakes, in one write to the read table. A report from a parent the pool has left is
-    /// ignored: what the build saw there says nothing of the pool's head, and a block that
-    /// consumed a rejected transaction's nonce removes it anyway.
+    /// Files a build's report: removes the transactions it rejected, in one write to the read
+    /// table. A report from a parent the pool has left is ignored: what the build saw there
+    /// says nothing of the pool's head, and a block that consumed a rejected transaction's nonce
+    /// removes it anyway.
     fn report(&mut self, report: Report) {
         let head = self.pool.head().hash;
         if report.parent != head {
             return;
         }
-        let mut fxs = Vec::with_capacity(report.rejected.len() + report.false_wakes.len());
+        let mut fxs = Vec::with_capacity(report.rejected.len());
         for tx in report.rejected {
             fxs.push(self.pool.reject(tx));
-        }
-        for tx in report.false_wakes {
-            fxs.push(self.pool.false_wake(tx));
         }
         self.shared.table.apply(head, &fxs);
         for fx in fxs {

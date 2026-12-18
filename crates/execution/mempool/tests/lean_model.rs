@@ -373,9 +373,6 @@ enum Action {
     Block(BlockSpec),
     Rewind,
     Env(EnvSpec),
-    FalseWake {
-        pick: usize,
-    },
     Again {
         pick: usize,
         stale: bool,
@@ -543,7 +540,6 @@ fn action() -> impl Strategy<Value = Action> {
         3 => block_spec().prop_map(Action::Block),
         1 => Just(Action::Rewind),
         1 => env_spec().prop_map(Action::Env),
-        1 => any::<usize>().prop_map(|pick| Action::FalseWake { pick }),
         2 => (any::<usize>(), prop::bool::weighted(0.1), prop::option::weighted(0.3, any::<usize>()))
             .prop_map(|(pick, stale, predicates_of)| Action::Again { pick, stale, predicates_of }),
         1 => any::<usize>().prop_map(|pick| Action::Reject { pick }),
@@ -1001,15 +997,6 @@ fn run(
                 };
                 let fx = pool.set_env(world.env);
                 (json!({ "op": "env", "env": env_json(&world.env) }), fx, None)
-            }
-            Action::FalseWake { pick } => {
-                if pooled.is_empty() {
-                    continue;
-                }
-                let hash = pooled[pick % pooled.len()].hash();
-                let fx = pool.false_wake(hash);
-                let input = json!({ "op": "false_wake", "hash": hash_id(hash) });
-                (input, fx, None)
             }
             Action::Bump { pick } => {
                 if pooled.is_empty() {

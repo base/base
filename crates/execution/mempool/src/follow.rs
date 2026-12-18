@@ -8,7 +8,7 @@ use alloy_primitives::{TxHash, U256, map::HashSet};
 
 use crate::{
     AccountIdx, Alert, Block, ConditionRef, Conditional, Direction, Effects, EntryId, Env, Key,
-    LaneKey, Pool, Removal, Removed, Status,
+    LaneKey, Pool, Removal, Removed,
 };
 
 impl<T: Conditional> Pool<T> {
@@ -69,24 +69,6 @@ impl<T: Conditional> Pool<T> {
             .map(|(hash, ..)| (hash, None))
             .collect();
         *self = Self::new(self.config, head, env);
-        fx
-    }
-
-    /// Records a false wake: a build on the head woke a Parked transaction and its conditions
-    /// did not hold when it came up. It is not woken again until it has been Ready
-    /// at a head, so a build evaluates a woken transaction at most once until then, however its
-    /// keys move. A report about a transaction that is not Parked is ignored.
-    pub fn false_wake(&mut self, hash: TxHash) -> Effects<T> {
-        let mut fx = Effects::default();
-        if let Some(&id) = self.by_hash.get(&hash)
-            && self.entries[id].status() == Status::Parked
-        {
-            let entry = &mut self.entries[id];
-            entry.false_wake = true;
-            let lane = entry.lane;
-            self.touch_lane(lane);
-        }
-        self.settle(&mut fx);
         fx
     }
 

@@ -26,16 +26,13 @@ pub struct BuildRequest {
 }
 
 /// What a build on `parent` says of the transactions it did not include, sent once when the
-/// build ends.
+/// build completes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Report {
     /// The parent block of the build.
     pub parent: B256,
     /// The transactions it rejected: the EVM rejected them, or no block can include them.
     pub rejected: Vec<TxHash>,
-    /// Its false wakes: the transactions its writes woke whose conditions did not hold when they
-    /// came up.
-    pub false_wakes: Vec<TxHash>,
 }
 
 /// Checked transactions to admit, at most [`crate::Mempool::ADMIT_BATCH`].

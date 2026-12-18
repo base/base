@@ -349,12 +349,12 @@ end Ctx
 theorem admit_ok {c : Config} {w : World} {p : Pool} {t : Tx} {s : Bool}
     (hnew : ∀ e ∈ p.txs, e.hash ≠ t.hash) (h : (admit c w p t s).1 = .held) :
     ∃ vs, (admitCtx c w p t).room = .ok vs ∧ (admit c w p t s).2.1.txs =
-      p.txs.filter (fun e => !(admitCtx c w p t).freed vs e.hash) ++ [⟨t, p.nextSeq, false⟩] ∧
+      p.txs.filter (fun e => !(admitCtx c w p t).freed vs e.hash) ++ [⟨t, p.nextSeq⟩] ∧
       (admit c w p t s).2.2 = vs.map (·, Removal.evicted) ++
         ((p.txs.find? (fun e => sameReplaySlot e.tx t)).map (·.hash, Removal.replaced)).toList := by
   suffices ∀ r, admit c w p t s = r → r.1 = .held → ∃ vs, (admitCtx c w p t).room = .ok vs ∧
       r.2.1.txs = p.txs.filter (fun e => !(admitCtx c w p t).freed vs e.hash) ++
-        [⟨t, p.nextSeq, false⟩] ∧
+        [⟨t, p.nextSeq⟩] ∧
       r.2.2 = vs.map (·, Removal.evicted) ++
         ((p.txs.find? (fun e => sameReplaySlot e.tx t)).map (·.hash, Removal.replaced)).toList from
     this _ rfl h
@@ -382,7 +382,7 @@ theorem admitCtx_wf {c : Config} {w : World} {p : Pool} {t : Tx}
 replaces. -/
 theorem admitCtx_sN {c : Config} {w : World} {p : Pool} {t : Tx} :
     (admitCtx c w p t).sN =
-      standing ((admitCtx c w p t).rest ++ [⟨t, p.nextSeq, false⟩]) w ⟨t, p.nextSeq, false⟩ := by
+      standing ((admitCtx c w p t).rest ++ [⟨t, p.nextSeq⟩]) w ⟨t, p.nextSeq⟩ := by
   simp only [admitCtx, newcomerStanding, Ctx.rest]
   cases p.txs.find? (fun e => sameReplaySlot e.tx t) with
   | none =>
@@ -405,12 +405,12 @@ before any eviction, and is Ready if it was promised Ready. -/
 theorem admit_promise (c : Config) (w : World) (p : Pool) (t : Tx)
     (h : TxInv c (p.txs.map Entry.tx)) (hnew : ∀ e ∈ p.txs, e.hash ≠ t.hash)
     (hheld : (admit c w p t false).1 = .held) :
-    let s := standing (admit c w p t false).2.1.txs w ⟨t, p.nextSeq, false⟩
+    let s := standing (admit c w p t false).2.1.txs w ⟨t, p.nextSeq⟩
     s = { newcomerStanding p w t with ready := s.ready } ∧
       ((newcomerStanding p w t).ready = true → s.ready = true) := by
   intro s
   let x := admitCtx c w p t
-  let n : Entry := ⟨t, p.nextSeq, false⟩
+  let n : Entry := ⟨t, p.nextSeq⟩
   have hw : x.Wf := admitCtx_wf h
   have hsN : x.sN = standing (x.rest ++ [n]) x.w n := admitCtx_sN
   obtain ⟨vs, hroom, htxs, -⟩ := admit_ok hnew hheld
@@ -492,7 +492,7 @@ theorem evict_closed (c : Config) (w : World) (p : Pool) (t : Tx)
   let x := admitCtx c w p t
   have hw : x.Wf := admitCtx_wf h
   obtain ⟨vs, hroom, htxs, hrem⟩ := admit_ok hnew hheld
-  have hvic := Ctx.Victims.room hw (n := ⟨t, p.nextSeq, false⟩) rfl admitCtx_sN hroom
+  have hvic := Ctx.Victims.room hw (n := ⟨t, p.nextSeq⟩) rfl admitCtx_sN hroom
   have hvs : v.hash ∈ vs := by
     rw [hrem] at hev
     rcases List.mem_append.mp hev with hm | hm

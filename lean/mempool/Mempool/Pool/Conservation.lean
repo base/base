@@ -14,6 +14,10 @@ import Mempool.Pool.Invariants
    and a build that writes the key to reach that state visits it. The proof holds for any unmet
    condition on a state key. That the pool picks the first one, as the Rust index does, is
    checked by the differential test, not proved here.
+4. `wakeable_eligible`: a transaction that is its lane's first Parked one, in order, behind a
+   Ready lane prefix, waiting only on conditions, each unmet one a predicate on a state key, is
+   wakeable, filed under one of its unmet predicate conditions. The hypotheses read the pool and
+   the state alone: no earlier build's report can keep such a transaction out of the index.
 -/
 
 namespace Mempool
@@ -66,9 +70,6 @@ theorem step_perm (old new : World) (ext : Bool) (inc on : List Nat) (es : List 
   exact perm_stages (perm_stages (removeWhere_perm _ _) (removeWhere_perm _ _))
     (envStage_perm _ _ _)
 
-theorem settle_hashes (s : State) : s.settle.pool.txs.map Entry.hash = s.pool.txs.map Entry.hash := by
-  have hh : Entry.hash = Tx.hash ∘ Entry.tx := rfl
-  rw [hh, ← List.map_map, ← List.map_map, settle_txs]
 
 /-! ### Admission: the victims are distinct pooled hashes -/
 
@@ -249,27 +250,15 @@ theorem apply_conservation (s : State) (i : Input) (h : Inv s) :
   cases i with
   | admit t stale =>
     simp only [State.apply]
-    rw [settle_hashes]
     exact admit_perm _ _ _ _ _ hes
   | step w ext inc on =>
     simp only [State.apply, admitted, List.append_nil]
-    rw [settle_hashes]
     exact step_perm _ _ _ _ _ _
   | env e =>
     simp only [State.apply, admitted, List.append_nil]
-    rw [settle_hashes]
     exact envStage_perm _ _ _
-  | falseWake hash =>
-    simp only [State.apply, State.withTxs, admitted, List.append_nil, List.map_nil]
-    rw [settle_hashes]
-    simp only [List.map_map, Function.comp_def]
-    refine (List.Perm.of_eq ?_)
-    apply List.map_congr_left
-    intro e _
-    split <;> rfl
   | reject hash =>
     simp only [State.apply, State.withTxs, admitted, List.append_nil]
-    rw [settle_hashes]
     exact removeWhere_perm _ _
   | resync w =>
     simp [State.apply, admitted, List.map_map, Function.comp_def]
@@ -327,5 +316,59 @@ theorem wake_complete {es : List Entry} {w w' : World} {e : Entry} {c : Conditio
     rw [heq, hw'] at hfalse
     contradiction
   · simp at h
+
+/-! ## 4. Eligibility reads the current state alone -/
+
+/-- **An otherwise eligible transaction is wakeable.** A Parked transaction in order, whose lane
+prefix before it is Ready, that waits only on conditions, each unmet one a predicate on a state
+key, is filed under one of its unmet predicate conditions. Every hypothesis is a property of the
+pool and the state now: what a build at this head or an earlier one reported about it does not
+enter. -/
+theorem wakeable_eligible {es : List Entry} {w : World} {e : Entry}
+    (hready : ready es w e = false) (hcont : contiguous es w e = true)
+    (hprefix : ∀ u ∈ laneOf es e, u.nonce < e.nonce → ready es w u = true)
+    (hwaits : waits es w e = ⟨false, false, true⟩)
+    (hunmet : ∀ x ∈ live w e, x.2.2 = false → x.2.1 = .predicate ∧ x.1.key.isState = true) :
+    ∃ c, wakeable es w e = some c ∧ (c, .predicate, false) ∈ live w e := by
+  have hall : (laneOf es e).all (fun u => !decide (u.nonce < e.nonce) || ready es w u) = true := by
+    rw [List.all_eq_true]
+    intro u hu
+    by_cases hn : u.nonce < e.nonce
+    · simp [hprefix u hu hn]
+    · simp [hn]
+  have hcond := congrArg Waits.condition hwaits
+  simp only [waits, List.any_eq_true] at hcond
+  obtain ⟨x, hx, hxu⟩ := hcond
+  have hx2 : x.2.2 = false := by simp at hxu; exact hxu.2
+  unfold wakeable
+  simp only [hready, hcont, hall, hwaits, Bool.not_true, Bool.or_false, Bool.false_eq_true,
+    ite_false, bne_self_eq_false]
+  generalize hf : (live w e).filter (fun (_, _, h) => !h) = unmet
+  have hmem : ∀ y ∈ unmet, y ∈ live w e ∧ y.2.2 = false := by
+    intro y hy
+    rw [← hf] at hy
+    simpa using List.mem_filter.mp hy
+  have hst : unmet.all (fun (p, k, _) => k == .predicate && p.key.isState) = true := by
+    rw [List.all_eq_true]
+    intro y hy
+    obtain ⟨hy, hy2⟩ := hmem y hy
+    obtain ⟨h1, h2⟩ := hunmet y hy hy2
+    simp [h1, h2]
+  simp only [hst, ite_true]
+  cases unmet with
+  | nil =>
+    have : x ∈ (live w e).filter (fun (_, _, h) => !h) := List.mem_filter.mpr ⟨hx, by simp [hx2]⟩
+    rw [hf] at this
+    simp at this
+  | cons y ys =>
+    obtain ⟨hy, hy2⟩ := hmem y (List.mem_cons_self ..)
+    obtain ⟨h1, -⟩ := hunmet y hy hy2
+    refine ⟨y.1, rfl, ?_⟩
+    have : y = (y.1, .predicate, false) := by
+      obtain ⟨a, b, c⟩ := y
+      simp only at h1 hy2
+      rw [h1, hy2]
+    rw [← this]
+    exact hy
 
 end Mempool

@@ -2,6 +2,7 @@ import Lean.Data.Json
 import Mempool.Pool
 import Mempool.Actor
 import Mempool.Selection
+import Mempool.Selection.Eligibility
 import Mempool.Ingress
 
 /-!
@@ -11,8 +12,9 @@ answer per line on stdout. The first line is `init`. See `tests/lean_model.rs` i
 `flips` answers which conditions a change of a value flips, `actor` drives the actor model
 of `Mempool/Actor.lean` (see `tests/lean_actor.rs` in `crates/execution/mempool-actor`), and
 `selection` drives the model of the builder's pick of `Mempool/Selection.lean` (see
-`tests/mempool_selection.rs` in `crates/execution/payload`), and `ingress` drives the model of
-the ingress of `Mempool/Ingress.lean` (see `tests/lean_ingress.rs` in
+`tests/mempool_selection.rs` in `crates/execution/payload`), `eligibility` drives the spec of
+`Mempool/Selection/Eligibility.lean` on the checks and writes of the same test in repark mode, and
+`ingress` drives the model of the ingress of `Mempool/Ingress.lean` (see `tests/lean_ingress.rs` in
 `crates/execution/mempool-ingress`).
 -/
 
@@ -94,7 +96,6 @@ def parseInput (j : Json) : Except String Input := do
   | "step" => pure (.step (← parseWorld (j.getObjValD "world")) (← field j "extend")
       (← field j "included" : Array Nat).toList (← field j "one_time_ids" : Array Nat).toList)
   | "env" => pure (.env (← parseEnv (j.getObjValD "env")))
-  | "false_wake" => pure (.falseWake (← field j "hash"))
   | "reject" => pure (.reject (← field j "hash"))
   | "resync" => pure (.resync (← parseWorld (j.getObjValD "world")))
   | op => throw s!"unknown op {op}"
@@ -216,8 +217,7 @@ def parseMsg (j : Json) : Except String Msg := do
   | "chain" => pure (.chain (← parseChain j))
   | "build" => pure (.build (← parseChain j) (← field j "parent") (← field j "timestamp")
       (← field j "base_fee_per_gas"))
-  | "report" => pure (.report (← field j "parent") (← field j "rejected" : Array Nat).toList
-      (← field j "false_wakes" : Array Nat).toList)
+  | "report" => pure (.report (← field j "parent") (← field j "rejected" : Array Nat).toList)
   | "submit" => pure (.submit (← (← field j "txs" : Array Json).toList.mapM parseTx))
   | "rechecked" => pure (.rechecked (← field j "head") (← field j "index")
       (← field j "order" : Array Nat).toList)
@@ -349,6 +349,53 @@ partial def selectionSession (stdin stdout : IO.FS.Stream) (s : Selection.Sel) :
     stdout.flush
     selectionSession stdin stdout s
 
+/-- The eligibility spec's state: each candidate's conditions, the values, and the watches. -/
+structure EligState where
+  conds : List (Nat × List Condition)
+  val : Selection.Eligibility.Vals
+  ws : Selection.Eligibility.Watches
+
+def EligState.cs (s : EligState) : Selection.Eligibility.Conds := fun i =>
+  ((s.conds.find? (·.1 == i)).map (·.2)).getD []
+
+/-- The answer of the spec to one line: a write, a check of a candidate, or which of the given
+candidates the oracle holds for. Skips are no-ops: lanes are out of the spec's scope. A check
+answers whether the candidate's watch was queued (else the check is stale), whether it is picked,
+and the index of the condition it is blocked on after. -/
+def eligibilityStep (s : EligState) (j : Json) : Except String (EligState × Json) := do
+  match (← field j "msg" : String) with
+  | "wake" =>
+    let k ← parseKey (← field j "key")
+    let val := Selection.Eligibility.upd s.val k (← natField j "new")
+    let ws := s.ws
+    pure ({ s with val, ws := fun i => Selection.Eligibility.wake val k (ws i) }, Json.mkObj [])
+  | "skip" => pure (s, Json.mkObj [])
+  | "select" =>
+    let i : Nat ← field j "hash"
+    let cs := s.cs i
+    let (picked, w) := Selection.Eligibility.select cs s.val (s.ws i)
+    let blocker := match w with
+      | .queued => Json.null
+      | .blocked c => toJson (cs.idxOf c)
+    pure ({ s with ws := Selection.Eligibility.setW s.ws i w },
+      Json.mkObj [("was_queued", toJson (s.ws i == .queued)), ("picked", toJson picked),
+        ("blocker", blocker)])
+  | "pending" =>
+    let hs : Array Nat ← field j "hashes"
+    pure (s, Json.mkObj [("pending",
+      toJson (hs.toList.filter fun i => Selection.Eligibility.oracle (s.cs i) s.val))])
+  | m => throw s!"unknown eligibility message {m}"
+
+partial def eligibilitySession (stdin stdout : IO.FS.Stream) (s : EligState) : IO Unit := do
+  let line ← stdin.getLine
+  if line.isEmpty then return
+  match Json.parse line >>= eligibilityStep s with
+  | .error e => throw (IO.userError s!"bad eligibility message: {e}")
+  | .ok (s, out) =>
+    stdout.putStrLn out.compress
+    stdout.flush
+    eligibilitySession stdin stdout s
+
 def parseV (j : Json) : Except String Ingress.V := do
   match (← fromJson? j : Array Json).toList with
   | [k] => if k == .str "held" then pure .held else throw "unknown verdict"
@@ -456,6 +503,22 @@ def main : IO Unit := do
         stdout.putStrLn (Json.mkObj []).compress
         stdout.flush
         return ← selectionSession stdin stdout s
+    if (j.getObjValD "op") == .str "eligibility" then
+      let start : Except String EligState := do
+        let values ← (← field j "values" : Array (List Json)).toList.mapM fun
+          | [k, v] => do pure (← parseKey (← fromJson? k), ← natOf v)
+          | _ => throw "a value is a key and a number"
+        let conds ← (← field j "conds" : Array (Nat × Array Json)).toList.mapM
+          fun (i, cs) => do pure (i, ← cs.toList.mapM parseCondition)
+        pure { conds, ws := Selection.Eligibility.fresh,
+               val := values.foldl (fun val (k, v) => Selection.Eligibility.upd val k v)
+                 (fun _ => 0) }
+      match start with
+      | .error e => throw (IO.userError s!"bad eligibility init: {e}")
+      | .ok s =>
+        stdout.putStrLn (Json.mkObj []).compress
+        stdout.flush
+        return ← eligibilitySession stdin stdout s
     if (j.getObjValD "op") == .str "ingress" then
       let start : Except String Ingress.Ing := do
         let mayLead : Array Bool ← field j "may_lead"

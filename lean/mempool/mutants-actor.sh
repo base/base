@@ -27,8 +27,13 @@ mutants=(
   "r.waitsOn.key == k && decide (r.setSeq ≤ seq) && !r.waitsOn.holds old"
   "r.waitsOn.key == k && !r.waitsOn.holds old"
   both "a report from a parent the pool left is filed"
-  "if p != A.head || (rejected.isEmpty && falseWakes.isEmpty) then (A, .none) else"
-  "if rejected.isEmpty && falseWakes.isEmpty then (A, .none) else"
+  "if p != A.head || rejected.isEmpty then (A, .none) else"
+  "if rejected.isEmpty then (A, .none) else"
+  proof "a report clears the wake index"
+  "    let (A, _, _, _) := A.absorb A.head (rejected.map .reject)
+    (A.flush, .none)"
+  "    let (A, _, _, _) := A.absorb A.head (rejected.map .reject)
+    ({ A.flush with wake := [] }, .none)"
   both "a rewind forgets what the abandoned block included"
   "({ A with rechecks := A.rechecks ++ abandoned.included }, dropped)"
   "(A, dropped)"

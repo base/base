@@ -365,8 +365,8 @@ inductive Msg where
   | chain (c : Chain)
   /-- A build on `parent` at time `timestamp` with base fee `baseFeePerGas` (`Mempool::build`). -/
   | build (c : Chain) (parent timestamp baseFeePerGas : Nat)
-  /-- What a build on `parent` rejected and woke falsely (`Mempool::report`). -/
-  | report (parent : Nat) (rejected falseWakes : List Nat)
+  /-- What a build on `parent` rejected (`Mempool::report`). -/
+  | report (parent : Nat) (rejected : List Nat)
   /-- Submitted transactions, checked at the pool's head (`Mempool::submit`). -/
   | submit (txs : List Tx)
   /-- A worker completed batch `index` at `head`. Workers can finish in any order.
@@ -420,9 +420,9 @@ def step (bs : Blocks) (A : Actor) : Msg → Actor × Answer
       let (A, _, _, _) := A0.absorb A0.head [.env env]
       let v : View := ⟨A.head, A.seq, A.s.world.env, readyList A.s⟩
       (A.flush, .view (some v))
-  | .report p rejected falseWakes =>
-    if p != A.head || (rejected.isEmpty && falseWakes.isEmpty) then (A, .none) else
-    let (A, _, _, _) := A.absorb A.head (rejected.map .reject ++ falseWakes.map .falseWake)
+  | .report p rejected =>
+    if p != A.head || rejected.isEmpty then (A, .none) else
+    let (A, _, _, _) := A.absorb A.head (rejected.map .reject)
     (A.flush, .none)
   | .submit txs =>
     let checked := txs.map A.precheck

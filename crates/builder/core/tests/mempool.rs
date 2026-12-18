@@ -8,8 +8,8 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use alloy_consensus::transaction::Recovered;
-use alloy_eips::{BlockNumHash, eip2718::Encodable2718};
+use alloy_consensus::{TxEip7702, transaction::Recovered};
+use alloy_eips::{BlockNumHash, eip2718::Encodable2718, eip7702::Authorization};
 use alloy_primitives::{Address, B256, Bytes, TxHash, TxKind, U256};
 use alloy_provider::Provider;
 use alloy_rpc_types_eth::Block;
@@ -79,8 +79,16 @@ async fn instance_with(
     node: NodeConfig<BaseChainSpec>,
     rpc: ReplicaApiExtensionConfig,
 ) -> eyre::Result<(LocalInstance, Mempool, Arc<dyn ChainSource>)> {
+    instance_from(BuilderConfig::for_tests().with_mempool_flag(flag), node, rpc).await
+}
+
+/// [`instance_with`] from the builder configuration `config`.
+async fn instance_from(
+    config: BuilderConfig,
+    node: NodeConfig<BaseChainSpec>,
+    rpc: ReplicaApiExtensionConfig,
+) -> eyre::Result<(LocalInstance, Mempool, Arc<dyn ChainSource>)> {
     let probe = ChainProbe::default();
-    let config = BuilderConfig::for_tests().with_mempool_flag(flag);
     let reads = TxPoolRpcConfig { mempool: Arc::clone(&config.mempool), ..Default::default() };
     let rpc = ReplicaApiExtensionArgs::from(rpc)
         .with_mempool(Arc::clone(&config.mempool))
@@ -680,6 +688,56 @@ async fn once_on_a_backrun_lands_right_after_the_write_it_waits_for() -> eyre::R
     Ok(())
 }
 
+/// A lane whose first transaction waits on a balance brings the transactions behind it that were
+/// Parked only because of it: once the transfer meets the condition, the lane joins the block
+/// after it in nonce order, ahead of a lower-paying transaction. Each still passes its own
+/// checks: the third, whose condition the transfer falsified, is left out, and the fourth with it.
+#[tokio::test]
+async fn once_on_a_woken_lane_brings_its_successors_in_nonce_order() -> eyre::Result<()> {
+    let (instance, mempool, _) = instance(MempoolFlag::On).await?;
+    let driver = instance.driver().await?;
+    let accounts = driver.fund_accounts(3, ONE_ETH).await?;
+    let (sender, target) = (&accounts[0], Address::random());
+    let balance = |op, value: u64| ValidityPredicate::Balance {
+        address: target,
+        op,
+        value: U256::from(value),
+    };
+    let expiry = validity_expiry(driver.provider().get_block_number().await?);
+    let nonce = driver.provider().get_transaction_count(sender.address()).await?;
+    let lane = |offset: u64, fee: u128| {
+        driver
+            .create_transaction()
+            .with_signer(sender)
+            .with_nonce(nonce + offset)
+            .with_to(Address::random())
+            .with_max_priority_fee_per_gas(fee * GWEI)
+            .build()
+    };
+    let (head, next) = (lane(0, 10).await, lane(1, 9).await);
+    let (falsified, after) = (lane(2, 8).await, lane(3, 7).await);
+    let write = transfer(&driver, &accounts[1], 5, target, 1).await;
+    let low = transfer(&driver, &accounts[2], 1, Address::random(), 1).await;
+    let hashes = submit(
+        &driver,
+        vec![
+            (&head, vec![balance(ValidityOperator::GreaterThanOrEqual, 1), expiry.clone()]),
+            (&next, Vec::new()),
+            (&falsified, vec![balance(ValidityOperator::Equal, 0), expiry]),
+            (&after, Vec::new()),
+            (&write, Vec::new()),
+            (&low, Vec::new()),
+        ],
+    )
+    .await?;
+    assert_eq!(mempool.get(&hashes[1]).expect("pooled").status, Status::Parked);
+
+    let block = driver.build_new_block().await?;
+    assert_eq!(included(&block, &hashes), [hashes[4], hashes[0], hashes[1], hashes[5]]);
+    assert!(mempool.audit().expect("the pool runs").is_ok());
+    Ok(())
+}
+
 /// Two transfers write one balance in one block: each write wakes from the value the one
 /// before it left, so the transaction waiting for both joins after the second.
 #[tokio::test]
@@ -716,7 +774,7 @@ async fn once_on_a_transaction_waiting_on_two_writes_joins_after_the_second() ->
 
 /// One transfer writes the sender's nonce and the target's balance: the transaction waiting on
 /// both, filed under the first, is woken by that transfer and lands right after it. One whose
-/// nonce condition the transfer leaves false is woken too: a false wake, skipped.
+/// nonce condition remains false wakes too, then waits on that condition.
 #[tokio::test]
 async fn once_on_a_transaction_waiting_on_two_keys_one_write_meets_joins_after_it()
 -> eyre::Result<()> {
@@ -762,44 +820,175 @@ async fn once_on_a_transaction_waiting_on_two_keys_one_write_meets_joins_after_i
     Ok(())
 }
 
-/// A false wake, a transaction a write wakes and whose conditions fail, is not woken again until it
-/// has been Ready: after the block, it is filed under no key, while a transaction that was not
-/// woken stays filed.
+/// Two transactions each wait on two balances, met by two transfers of one block. The first
+/// transfer wakes one of them, whose other condition still fails, so it is evaluated and reparked;
+/// the second brings it back and wakes the other. Each is executed once, after the second
+/// transfer, best-paying first.
 #[tokio::test]
-async fn once_on_a_false_wake_is_not_filed_again() -> eyre::Result<()> {
-    let (instance, mempool, _) = instance(MempoolFlag::On).await?;
+async fn once_on_transactions_waiting_on_two_writes_of_a_block_join_after_the_last()
+-> eyre::Result<()> {
+    let (instance, _, _) = instance(MempoolFlag::On).await?;
     let driver = instance.driver().await?;
     let accounts = driver.fund_accounts(4, ONE_ETH).await?;
-    let (target, other) = (Address::random(), Address::random());
-    let balance = |address, value: u64| ValidityPredicate::Balance {
+    let (a, b) = (Address::random(), Address::random());
+    let funded = |address| ValidityPredicate::Balance {
         address,
-        op: ValidityOperator::Equal,
-        value: U256::from(value),
+        op: ValidityOperator::GreaterThanOrEqual,
+        value: U256::from(1),
     };
     let expiry = validity_expiry(driver.provider().get_block_number().await?);
-    let false_wake = transfer(&driver, &accounts[0], 10, Address::random(), 1).await;
-    let filed = transfer(&driver, &accounts[1], 9, Address::random(), 1).await;
-    let to_other = transfer(&driver, &accounts[2], 5, other, 1).await;
-    let to_target = transfer(&driver, &accounts[3], 3, target, 1).await;
+    let a_first = transfer(&driver, &accounts[0], 10, Address::random(), 1).await;
+    let b_first = transfer(&driver, &accounts[1], 9, Address::random(), 1).await;
+    let to_a = transfer(&driver, &accounts[2], 5, a, 1).await;
+    let to_b = transfer(&driver, &accounts[3], 3, b, 1).await;
     let hashes = submit(
         &driver,
         vec![
-            (&false_wake, vec![balance(target, 1), balance(other, 0), expiry.clone()]),
-            (&filed, vec![balance(other, 5), expiry]),
-            (&to_other, Vec::new()),
-            (&to_target, Vec::new()),
+            (&a_first, vec![funded(a), funded(b), expiry.clone()]),
+            (&b_first, vec![funded(b), funded(a), expiry]),
+            (&to_a, Vec::new()),
+            (&to_b, Vec::new()),
         ],
     )
     .await?;
 
     let block = driver.build_new_block().await?;
-    assert_eq!(included(&block, &hashes), [hashes[2], hashes[3]]);
+    assert_eq!(included(&block, &hashes), [hashes[2], hashes[3], hashes[0], hashes[1]]);
+    Ok(())
+}
+
+/// One write wakes two transactions on the same balance, and the better-paying one falsifies it:
+/// the other is evaluated and reparked, not executed, in that block, and the pool keeps it Parked.
+/// A write of a later block that makes its condition true again wakes it into that block.
+#[tokio::test]
+async fn once_on_a_woken_condition_the_first_of_two_falsifies_holds_the_second_until_restored()
+-> eyre::Result<()> {
+    let (instance, mempool, _) = instance(MempoolFlag::On).await?;
+    let driver = instance.driver().await?;
+    let accounts = driver.fund_accounts(4, ONE_ETH).await?;
+    let target = &accounts[2];
+    let funds = driver.provider().get_balance(target.address()).await?;
+    let credited = ValidityPredicate::Balance {
+        address: target.address(),
+        op: ValidityOperator::GreaterThanOrEqual,
+        value: funds + U256::from(1),
+    };
+    let expiry = validity_expiry(driver.provider().get_block_number().await?);
+    // The target spends value and gas, falling back below its credited balance.
+    let first = transfer(&driver, target, 10, Address::random(), 1).await;
+    let second = transfer(&driver, &accounts[1], 9, Address::random(), 1).await;
+    let credit = transfer(&driver, &accounts[3], 5, target.address(), 1).await;
+    let hashes = submit(
+        &driver,
+        vec![
+            (&first, vec![credited.clone(), expiry.clone()]),
+            (&second, vec![credited, expiry]),
+            (&credit, Vec::new()),
+        ],
+    )
+    .await?;
+
+    let block = driver.build_new_block().await?;
+    assert_eq!(included(&block, &hashes), [hashes[2], hashes[0]]);
     let id = BlockNumHash::new(block.header.number, block.header.hash);
     assert!(reaches(&mempool, id).await);
-    let record = mempool.get(&hashes[0]).expect("the pool keeps it");
-    assert_eq!(record.status, Status::Parked);
-    let wakeables = mempool.wakeables(Key::Balance(other), id.hash, u64::MAX);
-    assert_eq!(wakeables.len(), 1, "only the transaction no write woke is filed");
+    assert_eq!(mempool.get(&hashes[1]).expect("the pool keeps it").status, Status::Parked);
+
+    let restore = transfer(&driver, &accounts[3], 5, target.address(), ONE_ETH / 10).await;
+    let restore = submit(&driver, vec![(&restore, Vec::new())]).await?;
+    let block = driver.build_new_block().await?;
+    assert_eq!(included(&block, &[restore[0], hashes[1]]), [restore[0], hashes[1]]);
+    Ok(())
+}
+
+/// A Ready transaction whose condition a better-paying write falsifies is reparked, and its
+/// sender's next nonce waits behind it. A later write of the same block restores the condition,
+/// so the lane resumes in that block right after it, in nonce order, each executed once.
+#[tokio::test]
+async fn once_on_a_lane_whose_first_condition_a_block_falsifies_then_restores_resumes_after_it()
+-> eyre::Result<()> {
+    let (instance, _, _) = instance(MempoolFlag::On).await?;
+    let driver = instance.driver().await?;
+    let accounts = driver.fund_accounts(3, ONE_ETH).await?;
+    let (sender, target) = (&accounts[1], &accounts[2]);
+    let funds = driver.provider().get_balance(target.address()).await?;
+    let at_most = ValidityPredicate::Balance {
+        address: target.address(),
+        op: ValidityOperator::LessThanOrEqual,
+        value: funds,
+    };
+    let expiry = validity_expiry(driver.provider().get_block_number().await?);
+    let nonce = driver.provider().get_transaction_count(sender.address()).await?;
+    let lane = |nonce| {
+        driver
+            .create_transaction()
+            .with_signer(sender)
+            .with_nonce(nonce)
+            .with_to(Address::random())
+            .with_max_priority_fee_per_gas(5 * GWEI)
+            .build()
+    };
+    let (head, next) = (lane(nonce).await, lane(nonce + 1).await);
+    let falsify = transfer(&driver, &accounts[0], 10, target.address(), 1).await;
+    // The target spends value and gas, falling back below what it held when the lane was sent.
+    let restore = transfer(&driver, target, 3, Address::random(), 1).await;
+    let hashes = submit(
+        &driver,
+        vec![
+            (&head, vec![at_most, expiry]),
+            (&next, Vec::new()),
+            (&falsify, Vec::new()),
+            (&restore, Vec::new()),
+        ],
+    )
+    .await?;
+
+    let block = driver.build_new_block().await?;
+    assert_eq!(included(&block, &hashes), [hashes[2], hashes[3], hashes[0], hashes[1]]);
+    Ok(())
+}
+
+/// With a zero predicate evaluation budget, the first state predicate evaluated spends it, so a
+/// later transaction with a state predicate is deferred to the next block, whose budget starts
+/// fresh. Transactions without predicates, whose writes nothing waits on, and one whose only
+/// predicate is on the block number still join the block.
+#[tokio::test]
+async fn once_on_a_spent_evaluation_budget_defers_only_state_predicates() -> eyre::Result<()> {
+    let config = BuilderConfig::for_tests()
+        .with_mempool_flag(MempoolFlag::On)
+        .with_predicate_eval_hard_cutoff_ms(0);
+    let (instance, _, _) =
+        instance_from(config, default_node_config(), ReplicaApiExtensionConfig::default()).await?;
+    let driver = instance.driver().await?;
+    let accounts = driver.fund_accounts(5, ONE_ETH).await?;
+    // Holds at every block of the test: each sender keeps most of its funds.
+    let funded = |signer: &PrivateKeySigner| ValidityPredicate::Balance {
+        address: signer.address(),
+        op: ValidityOperator::GreaterThanOrEqual,
+        value: U256::from(1),
+    };
+    let expiry = validity_expiry(driver.provider().get_block_number().await?);
+    let evaluated = transfer(&driver, &accounts[0], 10, Address::random(), 1).await;
+    let plain = transfer(&driver, &accounts[1], 9, Address::random(), 1).await;
+    let deferred = transfer(&driver, &accounts[2], 8, Address::random(), 1).await;
+    let block_number_only = transfer(&driver, &accounts[3], 7, Address::random(), 1).await;
+    let later_plain = transfer(&driver, &accounts[4], 6, Address::random(), 1).await;
+    let hashes = submit(
+        &driver,
+        vec![
+            (&evaluated, vec![funded(&accounts[0]), expiry.clone()]),
+            (&plain, Vec::new()),
+            (&deferred, vec![funded(&accounts[2]), expiry.clone()]),
+            (&block_number_only, vec![expiry]),
+            (&later_plain, Vec::new()),
+        ],
+    )
+    .await?;
+
+    let block = driver.build_new_block().await?;
+    assert_eq!(included(&block, &hashes), [hashes[0], hashes[1], hashes[3], hashes[4]]);
+    let block = driver.build_new_block().await?;
+    assert_eq!(included(&block, &hashes), [hashes[2]]);
     Ok(())
 }
 
@@ -1086,5 +1275,176 @@ async fn once_on_nonce_channels_of_one_sender_fill_blocks_independently() -> eyr
     assert_eq!(next_nonce(A).await?, U256::from(3));
     assert_eq!(next_nonce(B).await?, U256::from(2));
     assert_eq!(provider.get_transaction_count(address).latest().await?, nonce);
+    Ok(())
+}
+
+async fn delegate(
+    driver: &ChainDriver<Ipc>,
+    authority: &PrivateKeySigner,
+    sponsor: &PrivateKeySigner,
+    nonce: u64,
+    tip_gwei: u128,
+) -> eyre::Result<Recovered<BaseTxEnvelope>> {
+    let chain_id = driver.provider().get_chain_id().await?;
+    let authorization =
+        Authorization { chain_id: U256::from(chain_id), address: Address::random(), nonce };
+    let signature = authority.sign_hash_sync(&authorization.signature_hash())?;
+    let delegation = TxEip7702 {
+        chain_id,
+        nonce: driver.provider().get_transaction_count(sponsor.address()).await?,
+        gas_limit: 210_000,
+        max_fee_per_gas: 20 * GWEI,
+        max_priority_fee_per_gas: tip_gwei * GWEI,
+        to: Address::random(),
+        authorization_list: vec![authorization.into_signed(signature)],
+        ..TxEip7702::default()
+    };
+    sign_base_tx(sponsor, BaseTypedTransaction::Eip7702(delegation))
+}
+
+/// A better-paying EIP-7702 transaction whose authorization, signed by another account at that
+/// account's nonce, consumes the nonce of that account's pooled transaction: the transaction at
+/// the consumed nonce is left out, and the next one of its lane follows in the same block, as it
+/// does on the node's own pool.
+#[tokio::test]
+async fn once_on_an_authorization_taking_a_nonce_lets_its_lane_follow() -> eyre::Result<()> {
+    let (instance, _, _) = instance(MempoolFlag::On).await?;
+    let driver = instance.driver().await?;
+    let provider = driver.provider();
+    let accounts = driver.fund_accounts(2, ONE_ETH).await?;
+    let (authority, sponsor) = (&accounts[0], &accounts[1]);
+    let nonce = provider.get_transaction_count(authority.address()).await?;
+    let lane = |offset: u64| {
+        driver
+            .create_transaction()
+            .with_signer(authority)
+            .with_nonce(nonce + offset)
+            .with_to(Address::random())
+            .with_max_priority_fee_per_gas(GWEI)
+            .build()
+    };
+    let (consumed, next) = (lane(0).await, lane(1).await);
+    let delegation = delegate(&driver, authority, sponsor, nonce, 10).await?;
+    let hashes = submit(
+        &driver,
+        vec![(&delegation, Vec::new()), (&consumed, Vec::new()), (&next, Vec::new())],
+    )
+    .await?;
+
+    let block = driver.build_new_block().await?;
+    assert_eq!(included(&block, &hashes), [hashes[0], hashes[2]]);
+    assert_eq!(provider.get_transaction_count(authority.address()).await?, nonce + 2);
+    Ok(())
+}
+
+/// A credit invalidates the head. The sponsor tip places the authorization before or after
+/// the head is checked, without restoring its predicate.
+async fn consume_while_blocked(sponsor_tip_gwei: u128) -> eyre::Result<()> {
+    let (instance, _, _) = instance(MempoolFlag::On).await?;
+    let driver = instance.driver().await?;
+    let provider = driver.provider();
+    let accounts = driver.fund_accounts(3, ONE_ETH).await?;
+    let (authority, sponsor, target) = (&accounts[0], &accounts[1], Address::random());
+    let empty = ValidityPredicate::Balance {
+        address: target,
+        op: ValidityOperator::Equal,
+        value: U256::ZERO,
+    };
+    let expiry = validity_expiry(provider.get_block_number().await?);
+    let nonce = provider.get_transaction_count(authority.address()).await?;
+    let lane = |offset: u64| {
+        driver
+            .create_transaction()
+            .with_signer(authority)
+            .with_nonce(nonce + offset)
+            .with_to(Address::random())
+            .with_max_priority_fee_per_gas(5 * GWEI)
+            .build()
+    };
+    let (consumed, next) = (lane(0).await, lane(1).await);
+    let delegation = delegate(&driver, authority, sponsor, nonce, sponsor_tip_gwei).await?;
+    let credit = transfer(&driver, &accounts[2], 15, target, 1).await;
+    let hashes = submit(
+        &driver,
+        vec![
+            (&credit, Vec::new()),
+            (&delegation, Vec::new()),
+            (&consumed, vec![empty, expiry]),
+            (&next, Vec::new()),
+        ],
+    )
+    .await?;
+
+    let block = driver.build_new_block().await?;
+    assert_eq!(included(&block, &hashes), [hashes[0], hashes[1], hashes[3]]);
+    assert_eq!(provider.get_transaction_count(authority.address()).await?, nonce + 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn once_on_nonce_consumed_before_repark() -> eyre::Result<()> {
+    consume_while_blocked(10).await
+}
+
+#[tokio::test]
+async fn once_on_nonce_consumed_after_repark() -> eyre::Result<()> {
+    consume_while_blocked(2).await
+}
+
+/// On Everest, a Base transaction on nonce key zero takes the account nonce, so it shares the
+/// lane of the sender's Ethereum transactions: Parked at insert on a balance, it holds the
+/// Ethereum transaction at the next nonce, while the sender's nonce channel joins the block
+/// without it. An authorization then consumes the account nonce while the condition stays false.
+#[tokio::test]
+async fn once_on_a_base_transaction_on_key_zero_heads_the_account_lane() -> eyre::Result<()> {
+    const CHANNEL: u64 = 1;
+    let node = node_config_with_chain_spec(chain_spec_with_upgrade(BaseUpgrade::Everest));
+    let (instance, mempool, _) =
+        instance_with(MempoolFlag::On, node, ReplicaApiExtensionConfig::default()).await?;
+    let driver = instance.driver().await?;
+    let provider = driver.provider();
+    let chain_id = provider.get_chain_id().await?;
+    let accounts = driver.fund_accounts(2, ONE_ETH).await?;
+    let (signer, target) = (&accounts[0], Address::random());
+    let address = signer.address();
+    let funded = ValidityPredicate::Balance {
+        address: target,
+        op: ValidityOperator::GreaterThanOrEqual,
+        value: U256::from(1),
+    };
+    let expiry = validity_expiry(provider.get_block_number().await?);
+    let nonce = provider.get_transaction_count(address).latest().await?;
+    let channel_nonce = || async move {
+        let count: U256 = provider
+            .raw_request("eth_getTransactionCount".into(), (address, "latest", U256::from(CHANNEL)))
+            .await?;
+        eyre::Ok(count)
+    };
+    let head = base_tx(signer, chain_id, U256::ZERO, nonce, 0)?;
+    let successor =
+        driver.create_transaction().with_signer(signer).with_nonce(nonce + 1).build().await;
+    let channel = base_tx(signer, chain_id, U256::from(CHANNEL), 0, 0)?;
+    let hashes = submit(
+        &driver,
+        vec![(&head, vec![funded, expiry]), (&successor, Vec::new()), (&channel, Vec::new())],
+    )
+    .await?;
+
+    let block = driver.build_new_block().await?;
+    assert_eq!(included(&block, &hashes), [hashes[2]], "the channel joins without the lane");
+    let id = BlockNumHash::new(block.header.number, block.header.hash);
+    assert!(reaches(&mempool, id).await);
+    for hash in &hashes[..2] {
+        assert_eq!(mempool.get(hash).expect("the pool keeps it").status, Status::Parked);
+    }
+    assert_eq!(provider.get_transaction_count(address).latest().await?, nonce);
+    assert_eq!(channel_nonce().await?, U256::from(1));
+
+    let delegation = delegate(&driver, signer, &accounts[1], nonce, 10).await?;
+    let delegation = submit(&driver, vec![(&delegation, Vec::new())]).await?[0];
+    let block = driver.build_new_block().await?;
+    assert_eq!(included(&block, &[delegation, hashes[0], hashes[1]]), [delegation, hashes[1]]);
+    assert_eq!(provider.get_transaction_count(address).latest().await?, nonce + 2);
+    assert_eq!(channel_nonce().await?, U256::from(1));
     Ok(())
 }

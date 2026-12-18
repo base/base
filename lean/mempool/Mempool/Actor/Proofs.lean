@@ -34,6 +34,10 @@ import Mempool.Pool.Ready
    chain; `sync` always reaches `target.hash` (and `target` itself on a good actor), preserves the
    parent-child continuity of the ring, and updates the pool's state and read table head whenever
    moving to a new head.
+9. `wake_eligible`: in every reachable actor, a pooled transaction that is Parked, in order,
+   behind a Ready lane prefix, and waits only on unmet predicates on state keys has a wake record
+   under one of them. It reads the current pool and state alone, so no earlier build's report,
+   at this head or another, keeps it out of the index.
 -/
 
 namespace Mempool
@@ -122,7 +126,6 @@ theorem absorb_step (A : Actor) (head : Nat) (w : World) (ext : Bool) (inc on : 
     rcases List.mem_append.mp hmem with h | h
     · left
       simp only [State.apply]
-      rw [settle_hashes]
       exact h
     · right
       obtain ⟨e, he, rfl⟩ := List.mem_map.mp hx
@@ -547,6 +550,29 @@ theorem refresh_old (old : List Record) (s : State) (seq : Nat) :
   · subst hr
     exact Or.inr rfl
 
+/-- Every pooled transaction wakeable in `s` has a record of `wake` filed under its condition. -/
+def WakeComplete (s : State) (wake : List Record) : Prop :=
+  ∀ e ∈ s.pool.txs, ∀ c, wakeable s.pool.txs s.world e = some c →
+    ∃ r ∈ wake, r.hash = e.hash ∧ r.waitsOn = c
+
+theorem refresh_complete (old : List Record) (s : State) (seq : Nat) :
+    WakeComplete s (refresh old s seq) := by
+  intro e he c hc
+  have hr : ∀ r : Record, (match old.find? (fun o => o.hash == e.hash) with
+      | some o => if o.same (recordOf s e c seq) then o else recordOf s e c seq
+      | none => recordOf s e c seq) = r → r.hash = e.hash ∧ r.waitsOn = c := by
+    intro r hr
+    split at hr
+    · rename_i o ho
+      split at hr
+      · rename_i hsame
+        subst hr
+        simp only [Record.same, recordOf, Bool.and_eq_true, beq_iff_eq] at hsame
+        exact ⟨hsame.1.1.1.1.1, of_decide_eq_true hsame.1.1.2⟩
+      · subst hr; exact ⟨rfl, rfl⟩
+    · subst hr; exact ⟨rfl, rfl⟩
+  refine ⟨_, List.mem_filterMap.mpr ⟨e, he, by rw [hc]; rfl⟩, hr _ rfl⟩
+
 /-- What every reachable actor satisfies of its pool and its wake index. -/
 structure Actor.Core (A : Actor) : Prop where
   inv : Inv A.s
@@ -554,6 +580,7 @@ structure Actor.Core (A : Actor) : Prop where
   records : ∀ r ∈ A.wake, ∃ e ∈ A.s.pool.txs, Matches A.s e r
   seqs : ∀ r ∈ A.wake, r.setSeq ≤ A.seq
   unique : (A.wake.map Record.hash).Nodup
+  complete : WakeComplete A.s A.wake
 
 /-! ## Chain continuity and following -/
 
@@ -633,12 +660,7 @@ theorem Persist.trans {A B C : Actor} (h₁ : A.Persist B) (h₂ : B.Persist C) 
     h₂.2.2.trans h₁.2.2⟩
 
 theorem apply_config (s : State) (i : Input) : (s.apply i).1.config = s.config := by
-  cases i with
-  | admit t stale =>
-    simp only [State.apply]
-    rcases admit s.config s.world s.pool t stale with ⟨a, p, r⟩
-    rfl
-  | _ => simp [State.apply, State.settle, State.withTxs]
+  cases i <;> simp [State.apply, State.withTxs]
 
 /-- An input leaves the accounts and storage as they were, unless it moves to another state. -/
 def _root_.Mempool.Input.keepsState : Input → Bool
@@ -650,7 +672,7 @@ theorem apply_world (s : State) (i : Input) :
       (s.apply i).1.world.storage = s.world.storage) ∧
     (∀ w ext inc on, i = .step w ext inc on → (s.apply i).1.world = w) ∧
     (∀ w, i = .resync w → (s.apply i).1.world = w) := by
-  cases i <;> simp [Input.keepsState, State.apply, State.settle, State.withTxs] <;>
+  cases i <;> simp [Input.keepsState, State.apply, State.withTxs] <;>
     intros <;> simp_all
 
 theorem feedAll_spec (seq : Nat) : ∀ (is : List Input) (A : Actor),
@@ -662,7 +684,8 @@ theorem feedAll_spec (seq : Nat) : ∀ (is : List Input) (A : Actor),
       ∀ r ∈ A'.wake, ∃ e ∈ A'.s.pool.txs, Matches A'.s e r) ∧
     (∀ r ∈ A'.wake, r ∈ A.wake ∨ r.setSeq = seq) ∧
     ((∀ i ∈ is, i.keepsState = true) → A'.s.world.accounts = A.s.world.accounts ∧
-      A'.s.world.storage = A.s.world.storage) ∧ A'.s.config = A.s.config
+      A'.s.world.storage = A.s.world.storage) ∧ A'.s.config = A.s.config ∧
+    (WakeComplete A.s A.wake → WakeComplete A'.s A'.wake)
   | [], A => by simp [feedAll]; exact fun r hr => Or.inl hr
   | i :: is, A => by
     have ih := feedAll_spec seq is (A.feed seq i).1
@@ -670,9 +693,10 @@ theorem feedAll_spec (seq : Nat) : ∀ (is : List Input) (A : Actor),
     rcases hf : feedAll seq (A.feed seq i).1 is with ⟨A', as, gs⟩
     rw [hf] at ih
     simp only [feed_eq] at ih ⊢
-    obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11⟩ := ih
+    obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12⟩ := ih
     refine ⟨h1, h2, h3, h4, h5, fun h => h6 (apply_inv _ _ h), fun h => h7 (apply_fresh _ _ h),
-      fun _ => h8 (refresh_matches _ _ _), fun r hr => ?_, fun hk => ?_, h11.trans (apply_config _ _)⟩
+      fun _ => h8 (refresh_matches _ _ _), fun r hr => ?_, fun hk => ?_, h11.trans (apply_config _ _),
+      fun _ => h12 (refresh_complete _ _ _)⟩
     · rcases h9 r hr with h | h
       · exact refresh_old _ _ _ r h
       · exact Or.inr h
@@ -726,9 +750,9 @@ theorem applyAll_spec (A : Actor) (head : Nat) (is : List Input) (hA : A.Core) :
   simp only [applyAll]
   rcases hf : feedAll (A.seq + 1) A is with ⟨A', as, gs⟩
   rw [hf] at h hu
-  obtain ⟨h1, h2, h3, _, h5, h6, h7, h8, h9, h10, h11⟩ := h
+  obtain ⟨h1, h2, h3, _, h5, h6, h7, h8, h9, h10, h11, h12⟩ := h
   dsimp only
-  refine ⟨⟨h6 hA.inv, h7 hA.fresh, h8 hA.records, fun r hr => ?_, hu⟩,
+  refine ⟨⟨h6 hA.inv, h7 hA.fresh, h8 hA.records, fun r hr => ?_, hu, h12 hA.complete⟩,
     ⟨Nat.le_succ _, fun r hr hs => ?_, h11⟩, h1, trivial, h2, h3, h10⟩
   · rcases h9 r hr with h | h
     · exact Nat.le_trans (hA.seqs r h) (Nat.le_succ _)
@@ -749,7 +773,7 @@ theorem absorb_spec (A : Actor) (head : Nat) (is : List Input) (hA : A.Core) :
   rw [ha] at h
   dsimp only at h
   obtain ⟨h1, h2, h3, h4, _, h6, h7⟩ := h
-  exact ⟨⟨h1.inv, h1.fresh, h1.records, h1.seqs, h1.unique⟩, h2, h3, h4, h6, h7⟩
+  exact ⟨⟨h1.inv, h1.fresh, h1.records, h1.seqs, h1.unique, h1.complete⟩, h2, h3, h4, h6, h7⟩
 
 theorem absorb_world (A : Actor) (head : Nat) (i : Input) :
     (A.absorb head [i]).1.s.world = (A.s.apply i).1.world := by
@@ -766,10 +790,11 @@ namespace Actor
 
 theorem Core.of_eq {A B : Actor} (h : A.Core) (hs : B.s = A.s) (hw : B.wake = A.wake)
     (hq : B.seq = A.seq) : B.Core := by
-  obtain ⟨h1, h2, h3, h4, hu⟩ := h
-  refine ⟨hs ▸ h1, hs ▸ h2, ?_, ?_, hw ▸ hu⟩
+  obtain ⟨h1, h2, h3, h4, hu, hc⟩ := h
+  refine ⟨hs ▸ h1, hs ▸ h2, ?_, ?_, hw ▸ hu, ?_⟩
   · rw [hw, hs]; exact h3
   · rw [hw, hq]; exact h4
+  · rw [hw, hs]; exact hc
 
 theorem Persist.of_eq {A B C : Actor} (h : A.Persist B) (hw : C.wake = B.wake)
     (hq : C.seq = B.seq) (hc : C.s.config = B.s.config) : A.Persist C := by
@@ -810,7 +835,7 @@ theorem flush_good {bs : Blocks} {A : Actor} (hA : A.Good bs) : A.flush.Good bs 
   unfold flush
   split
   · exact ⟨hA, Persist.refl A⟩
-  · exact ⟨⟨⟨hA.inv, hA.fresh, hA.records, hA.seqs, hA.unique⟩, by simpa [head] using hA.table, hA.ring,
+  · exact ⟨⟨⟨hA.inv, hA.fresh, hA.records, hA.seqs, hA.unique, hA.complete⟩, by simpa [head] using hA.table, hA.ring,
       hA.ringLen, hA.linked, hA.retained, by simpa using hA.last⟩, Persist.refl A⟩
 
 theorem rewind_good {bs : Blocks} {A : Actor} (hA : A.Good bs) :
@@ -1478,7 +1503,8 @@ namespace Actor
 
 theorem good_inflight {bs : Blocks} {A : Actor} (hA : A.Good bs) (l : List (List Tx)) :
     ({ A with inflight := l } : Actor).Good bs :=
-  ⟨⟨hA.inv, hA.fresh, hA.records, hA.seqs, hA.unique⟩, hA.table, hA.ring, hA.ringLen, hA.linked, hA.retained, hA.last⟩
+  ⟨⟨hA.inv, hA.fresh, hA.records, hA.seqs, hA.unique, hA.complete⟩, hA.table, hA.ring, hA.ringLen,
+    hA.linked, hA.retained, hA.last⟩
 
 theorem block_named {bs : Blocks} (hbs : ∀ h b, bs h = some b → b.hash = h) {c : Chain}
     {h : Nat} {b : Block} (hb : c.block bs h = some b) : bs b.hash = some b := by
@@ -1526,13 +1552,12 @@ theorem step_good {bs : Blocks} (hbs : ∀ h b, bs h = some b → b.hash = h) {A
         ⟨B, as, und, dr⟩
       rw [hab] at h
       exact ⟨h.1, p0.trans h.2⟩
-  | report p rejected falseWakes =>
+  | report p rejected =>
     simp only [step]
     split
     · exact ⟨hA, Persist.refl A⟩
-    · have h := absorb_flush_good hA (rejected.map .reject ++ falseWakes.map .falseWake)
-        (by intro i hi; simp only [List.mem_append, List.mem_map] at hi
-            rcases hi with ⟨_, _, rfl⟩ | ⟨_, _, rfl⟩ <;> rfl)
+    · have h := absorb_flush_good hA (rejected.map .reject)
+        (by intro i hi; simp only [List.mem_map] at hi; obtain ⟨_, _, rfl⟩ := hi; rfl)
       simpa using h
   | submit txs =>
     simp only [step]
@@ -1573,7 +1598,8 @@ theorem run_good {bs : Blocks} (hbs : ∀ h b, bs h = some b → b.hash = h) :
 theorem init_good {bs : Blocks} (c : Config) {start : Block} (hstart : bs start.hash = some start) :
     (init c start).Good bs :=
   ⟨⟨⟨by simp [init], by simp [init], fun v => by simp [init], fun a => by simp [init]⟩, fun e he => by simp [init] at he,
-    fun r hr => by simp [init] at hr, fun r hr => by simp [init] at hr, by simp [init]⟩,
+    fun r hr => by simp [init] at hr, fun r hr => by simp [init] at hr, by simp [init],
+    fun e he => by simp [init] at he⟩,
     Or.inl rfl, fun a ha => by simp only [init, List.mem_singleton] at ha; subst ha; exact hstart,
     by simp [init, reorgDepth], trivial, by simp [init, retainedBytes, appliedBytes], ⟨start, []⟩,
     by simp [init], rfl, rfl⟩
@@ -2011,11 +2037,10 @@ theorem build_step_head {bs : Blocks} (hbs : ∀ h b, bs h = some b → b.hash =
     exact ⟨hA'head.trans hA0head, vpar.trans (hA'head.trans hA0head)⟩
 
 /-- **A stale report changes nothing.** A report from a build on a parent other than the pool's
-head leaves the actor as it was: what that build rejected or woke falsely was judged against a
-state the pool no longer holds. -/
+head leaves the actor as it was: what that build rejected was judged against a state the pool no
+longer holds. -/
 theorem report_stale_noop (bs : Blocks) (A : Actor) {p : Nat} (hp : p ≠ A.head)
-    (rejected falseWakes : List Nat) :
-    (A.step bs (.report p rejected falseWakes)).1 = A := by
+    (rejected : List Nat) : (A.step bs (.report p rejected)).1 = A := by
   simp [Actor.step, hp]
 
 /-- Splitting worker jobs neither loses nor duplicates transactions, even across job boundaries. -/
@@ -2084,6 +2109,28 @@ theorem mergeVerdicts_length (seq : Nat) (A : Actor) (txs : List Tx) (f : Tx →
         simp [hf, Actor.feedAll, Actor.feed, State.apply, ha, mergeVerdicts] <;>
         first | exact absurd ha hn
               | simpa [Actor.feed, State.apply] using ih (A.feed seq (.admit t false)).1
+
+/-- **A reachable actor files every eligible transaction, whatever was reported.** Take any actor
+reached from `init` by any messages, builds and their reports at this head or earlier ones
+included. A pooled transaction that is Parked, in order, behind a Ready lane prefix, and waits
+only on conditions, each unmet one a predicate on a state key, has a record in the wake index
+filed under one of its unmet predicate conditions. The hypotheses read the pool and the state
+now: a build that woke the transaction and found its conditions false leaves no mark that keeps
+it out. -/
+theorem wake_eligible (bs : Blocks) (hbs : ∀ h b, bs h = some b → b.hash = h) (cfg : Config)
+    {start : Block} (hstart : bs start.hash = some start) (ms : List Msg) {A : Actor}
+    (hA : A = (Actor.init cfg start).run bs ms) {e : Entry} (he : e ∈ A.s.pool.txs)
+    (hready : ready A.s.pool.txs A.s.world e = false)
+    (hcont : contiguous A.s.pool.txs A.s.world e = true)
+    (hprefix : ∀ u ∈ laneOf A.s.pool.txs e, u.nonce < e.nonce → ready A.s.pool.txs A.s.world u = true)
+    (hwaits : waits A.s.pool.txs A.s.world e = ⟨false, false, true⟩)
+    (hunmet : ∀ x ∈ live A.s.world e, x.2.2 = false → x.2.1 = .predicate ∧ x.1.key.isState = true) :
+    ∃ r ∈ A.wake, r.hash = e.hash ∧ (r.waitsOn, .predicate, false) ∈ live A.s.world e := by
+  have hcore := (Actor.run_good hbs ms (Actor.init_good cfg hstart)).1.toCore
+  rw [← hA] at hcore
+  obtain ⟨c, hc, hl⟩ := wakeable_eligible hready hcont hprefix hwaits hunmet
+  obtain ⟨r, hr, h1, h2⟩ := hcore.complete e he c hc
+  exact ⟨r, hr, h1, h2 ▸ hl⟩
 
 /-- **One verdict per submitted transaction.** In particular, there is no missing or stale
 admission in `mergeVerdicts` when the check and pool share a head. -/

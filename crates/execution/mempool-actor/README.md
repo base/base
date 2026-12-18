@@ -58,20 +58,26 @@ the change that replaced it.
   included, and the next one has them. Checking them on the actor before that build would put
   state reads on the thread every pool input waits on, for a one-block delay in a rare event.
 - **Build.** `Mempool::build(parent, attributes)` moves the pool to `parent` and returns its
-  Ready transactions, best first, each with its standing and lane. While the block executes,
-  the builder takes `Mempool::wakeables(key, parent, seq)` on its first write to `key`: the
-  lanes' first Parked transactions that a write to `key` can make Ready, each with the
+  Ready transactions, best first, each with its standing and lane, and the successors of the
+  lanes' wakeable transactions (`BuildView::successors`): each transaction that can follow one,
+  or another successor, by its lane and nonce, standing as Ready at the block's base
+  fee with its own conditions that do not hold at the pool's head. The view copies them once,
+  when the actor takes it, so admissions add nothing to a build in progress. While the block
+  executes, the builder takes `Mempool::wakeables(key, parent, seq)` on its first write to
+  `key`: the lanes' first Parked transactions that a write to `key` can make Ready, each with the
   conditions that do not hold at the pool's head (`Unmet`), served only to a build on that head
   and only if set by the time of its view. The read table bumps a sequence on each write, and
   `BuildView` carries the sequence the actor read when it took the view. A transaction
   admitted after the view may be the one ahead of a newer wake record in its lane, so that
   record waits for the next block. The builder
   derives each transaction's conditions on state from its predicates.
-  `KeyWakeables::wake` returns each at most once per build. A build ends with one
-  `Mempool::report`, filed at its parent if the pool is still there, before any build or block
-  queued when it arrives (one already in progress does not wait for it): the pool removes the
-  transactions it rejected, and stops waking its false wakes, those it woke whose conditions
-  did not hold, until they have been Ready at a head.
+  `KeyWakeables::wake` returns each at most once per build. A transaction whose conditions do
+  not hold when it comes up waits, for the rest of that build only, on its first failing
+  condition, so a later write of the same block can bring it back; the pool keeps nothing of
+  it. A build that completes sends one `Mempool::report`, filed at its parent if the pool is
+  still there, before any build or block queued when it arrives (one already in progress does
+  not wait for it): the pool removes the transactions it rejected. A cancelled build sends
+  none.
 - **Read table.** The node's synchronous reads (`Mempool::get`, `by_sender`, `len`) go to a
   table only the actor writes, from the pool's effects, before it answers an admission.
   `Mempool::page` reads it for a replica that reloads this pool: transactions by hash, until a

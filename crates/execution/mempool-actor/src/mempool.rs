@@ -254,14 +254,12 @@ impl Mempool {
         view
     }
 
-    /// Files what a build did not include, once, when it ends; an empty report sends nothing.
-    /// The pool removes the transactions it rejected: every build would try them again
-    /// otherwise, and they would hold a place among the Ready transactions a build is offered.
-    /// It does not wake its false wakes again until they have been Ready at a head, so no
-    /// build evaluates them again on writes alone. A report from a parent the pool has left is
-    /// ignored.
+    /// Files what a completed build did not include, once; an empty report sends nothing. The
+    /// pool removes the transactions it rejected: every build would try them again otherwise,
+    /// and they would hold a place among the Ready transactions a build is offered. A report
+    /// from a parent the pool has left is ignored.
     pub fn report(&self, report: Report) {
-        if !report.rejected.is_empty() || !report.false_wakes.is_empty() {
+        if !report.rejected.is_empty() {
             self.shared.mailbox.report(report);
         }
     }

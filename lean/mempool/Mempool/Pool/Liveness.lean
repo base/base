@@ -271,7 +271,7 @@ theorem admit_liveness {c : Config} {w : World} {p : Pool} {t : Tx}
   let x := admitCtx c w p t
   have hw : x.Wf := admitCtx_wf hinv
   have hvic : x.Victims vs₀ :=
-    Ctx.Victims.capEvict hw (n := ⟨t, p.nextSeq, false⟩) rfl admitCtx_sN _ _ _ ⟨by simp, by simp⟩
+    Ctx.Victims.capEvict hw (n := ⟨t, p.nextSeq⟩) rfl admitCtx_sN _ _ _ ⟨by simp, by simp⟩
       hcap
   obtain ⟨vs, hvs⟩ := Ctx.makeRoom_ok hw hv hb hl hlt hvic hfit hwork
   refine admit_of_room hp (vs := vs) ?_

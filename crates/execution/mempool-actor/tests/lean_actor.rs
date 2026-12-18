@@ -728,7 +728,6 @@ enum Step {
     Report {
         stale: bool,
         rejected: Vec<usize>,
-        false_wakes: Vec<usize>,
     },
 }
 
@@ -1144,8 +1143,8 @@ impl Run {
                 self.build(at, dt, base_fee_per_gas)?;
                 self.settle(from, false)
             }
-            Step::Report { stale, rejected, false_wakes } => {
-                if rejected.is_empty() && false_wakes.is_empty() {
+            Step::Report { stale, rejected } => {
+                if rejected.is_empty() {
                     return Ok(());
                 }
                 let head = u(&self.model["head"]);
@@ -1156,15 +1155,13 @@ impl Run {
                 let pick = |picks: &[usize]| -> Vec<usize> {
                     picks.iter().map(|pick| pick % corpus().len()).collect()
                 };
-                let (rejected, false_wakes) = (pick(&rejected), pick(&false_wakes));
+                let rejected = pick(&rejected);
                 self.send_model(json!({
                     "msg": "report", "parent": parent, "rejected": rejected,
-                    "false_wakes": false_wakes,
                 }));
                 self.mempool.report(Report {
                     parent: b256(parent),
                     rejected: rejected.iter().map(|i| corpus()[*i].hash).collect(),
-                    false_wakes: false_wakes.iter().map(|i| corpus()[*i].hash).collect(),
                 });
                 self.settle(from, false)
             }
@@ -1343,9 +1340,8 @@ fn step() -> impl Strategy<Value = Step> {
         1 => (
             any::<bool>(),
             prop::collection::vec(any::<usize>(), 0..2),
-            prop::collection::vec(any::<usize>(), 0..2),
         )
-            .prop_map(|(stale, rejected, false_wakes)| Step::Report { stale, rejected, false_wakes }),
+            .prop_map(|(stale, rejected)| Step::Report { stale, rejected }),
     ]
 }
 
