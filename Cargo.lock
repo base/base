@@ -5490,8 +5490,10 @@ name = "base-proof-tee-nitro-enclave"
 version = "0.0.0"
 dependencies = [
  "alloy-chains",
+ "alloy-consensus 2.5.0",
  "alloy-eips 2.5.0",
  "alloy-primitives",
+ "alloy-rlp",
  "alloy-signer 2.5.0",
  "alloy-signer-local 2.5.0",
  "async-trait",
@@ -5503,6 +5505,7 @@ dependencies = [
  "base-proof-client",
  "base-proof-preimage",
  "base-proof-primitives",
+ "base-protocol",
  "bincode 2.0.1",
  "eyre",
  "hex",
