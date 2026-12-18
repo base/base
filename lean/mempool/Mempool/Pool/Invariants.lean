@@ -568,6 +568,21 @@ theorem run_inv (c : Config) (w : World) (inputs : List Input) :
   | nil => exact fun _ h => h
   | cons i rest ih => exact fun s h => ih _ (apply_inv s i h)
 
+theorem eviction_suffix {es : List Entry} {w : World} {a b : Entry} {s : Eviction}
+    (ha : a ∈ es) (hl : a.lane = b.lane) (hn : a.nonce ≤ b.nonce)
+    (h : (eviction es w a).lt s) : (eviction es w b).lt s := by
+  have hi : inBlock es w b = true → inBlock es w a = true := by
+    simp only [inBlock, List.all_eq_true]
+    exact fun hb u hu => hb u (lanePrefix_sub hl hn u hu)
+  have ht : (eviction es w b).tier ≤ (eviction es w a).tier := by
+    have hr := ready_prefix (es := es) (w := w) hl hn
+    simp only [Eviction.tier, eviction, standing]
+    grind
+  obtain ⟨_, hk, harr, hno⟩ := standing_below (w := w) ha hl hn
+  unfold Eviction.lt at *
+  simp only [eviction] at h ht ⊢
+  omega
+
 /-! ## 3. Eviction takes only transactions below the newcomer -/
 
 /-- Every hash in `vs` names a pooled transaction strictly below the newcomer. -/
@@ -582,7 +597,7 @@ theorem Ctx.good_evict (x : Ctx) {v : Entry} {vs : List Nat} (hv : v ∈ x.es)
   · exact hg h hh
   · simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hcond
     exact ⟨u, hu, rfl,
-      Standing.lt_of_below_of_lt (standing_below hv hcond.1.1.symm hcond.1.2) hlt⟩
+      eviction_suffix hv hcond.1.1.symm hcond.1.2 hlt⟩
 
 theorem Ctx.capEvict_good (x : Ctx) :
     ∀ (accts : List Addr) (vs vs' : List Nat), x.Good vs → x.capEvict accts vs = .ok vs' →
@@ -601,7 +616,10 @@ theorem Ctx.capEvict_good (x : Ctx) :
     rename_i v hpick
     have hv := x.pick_mem _ hpick
     simp only [List.mem_filter, Bool.not_eq_eq_eq_not, Bool.not_true] at hv
-    have hlt : (x.st v).lt x.sN := Or.inl ⟨hv.2, by simpa using hready⟩
+    have hlt : (x.st v).lt x.sN := by
+      left
+      have hr : x.sN.ready = true := by simpa using hready
+      simp [Eviction.tier, hv.2, hr] <;> split <;> decide
     exact x.capEvict_good rest _ _ (x.good_evict hv.1.1 hlt hg) h
 
 theorem Ctx.scan_good (x : Ctx) :
@@ -668,7 +686,7 @@ account's cap or for room in a budget, lane suffixes included, stood strictly be
 before the admission. -/
 theorem admit_evicts_lower (c : Config) (w : World) (p : Pool) (t : Tx) (stale : Bool) :
     ∀ hv, (hv, Removal.evicted) ∈ (admit c w p t stale).2.2 →
-      ∃ e ∈ p.txs, e.hash = hv ∧ (standing p.txs w e).lt (newcomerStanding p w t) := by
+      ∃ e ∈ p.txs, e.hash = hv ∧ (eviction p.txs w e).lt (newcomerStanding p w t) := by
   unfold admit
   dsimp only
   repeat (first

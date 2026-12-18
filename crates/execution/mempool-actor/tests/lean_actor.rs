@@ -353,7 +353,8 @@ struct TestChain {
     gate_moved: Condvar,
     /// Reading this account panics.
     panic_account: Option<Address>,
-    unavailable_account: Option<Address>,
+    /// Reading this account fails, on every state the chain serves, until a test clears it.
+    unavailable_account: Mutex<Option<Address>>,
     /// Serving state panics.
     panic_state: AtomicBool,
     failed_opens: Mutex<usize>,
@@ -494,7 +495,7 @@ impl ChainSource for TestChain {
             unavailable_account: if self.fail_next_account.swap(false, Ordering::Relaxed) {
                 Some(address(0))
             } else {
-                self.unavailable_account
+                *self.unavailable_account.lock()
             },
         }))
     }
@@ -1550,7 +1551,7 @@ fn concurrent_jobs_preserve_submission_order() {
 fn check_failures_are_isolated_per_submission() {
     let chain = TestChain {
         panic_account: Some(address(1)),
-        unavailable_account: Some(address(2)),
+        unavailable_account: Mutex::new(Some(address(2))),
         ..TestChain::default()
     };
     let run = Run::start(chain, false);
@@ -1603,6 +1604,63 @@ fn transient_read_during_resync() {
         }
         run.stop();
     }
+}
+
+/// A recheck whose state read keeps failing for one of its transactions, on the first provider
+/// and on the fresh one, drops only that one and asks for a reload. The others come back as new
+/// arrivals in the order the worker checked them, which its reads of their tag slots log: the
+/// failing sender's account read comes before its tag, so it logs none.
+#[test]
+fn persistent_partial_read_failure_on_recheck_keeps_the_rest_in_order() {
+    let mut run = Run::start(TestChain::default(), false);
+    let indices = [0, 1, 2].map(|sender| corpus_index(sender, 0, 0));
+    let txs = indices.map(|index| submission(index, 10, &[]));
+    let verdicts = run.runtime.block_on(run.mempool.submit(txs.into()));
+    assert_eq!(verdicts, [Verdict::Held, Verdict::Held, Verdict::Held]);
+
+    // A walk the pool loses: it resyncs, rechecking all three in one batch.
+    run.fork(1, &Edits::default(), false);
+    let id = run.add_block(run.head(), &Edits::default(), true);
+    run.canonical.push(id);
+    run.set_head(id);
+    let from = run.chain.calls();
+    *run.chain.unavailable_account.lock() = Some(address(1));
+    run.chain_changed();
+    run.audit().unwrap();
+    run.quiesce().unwrap();
+
+    let calls: Vec<StateCall> =
+        run.chain.log.lock()[from..].iter().filter(|call| !call.sentinel).cloned().collect();
+    assert_eq!(calls.len(), 2, "one open for the batch, one retry for its failed read: {calls:?}");
+    assert!(calls.iter().all(|call| call.at == id));
+    let checked = calls[0].tags.clone();
+    let mut survivors = checked.clone();
+    survivors.sort_unstable();
+    assert_eq!(survivors, [indices[0], indices[2]], "the batch checked the other two");
+    assert!(calls[1].tags.is_empty(), "the retry rereads only the failing account");
+
+    let mut reload = Box::pin(run.mempool.reload_asked());
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(reload.as_mut().poll(&mut cx).is_ready(), "a failed recheck read asks for a reload");
+    drop(reload);
+    assert_eq!(run.mempool.len(), 2);
+    assert!(run.mempool.get(&corpus()[indices[1]].hash).is_none());
+    run.audit().unwrap();
+
+    let world = run.chain.world(id);
+    let attributes = BuildAttributes {
+        timestamp_ms: world.timestamp_ms + 2_000,
+        base_fee_per_gas: world.base_fee_per_gas,
+    };
+    let view = run.mempool.build(b256(id), attributes).expect("a view on the head");
+    let arrival = |index: usize| {
+        let hash = corpus()[index].hash;
+        let candidate = view.txs.iter().find(|c| c.tx.hash() == hash).expect("in the view");
+        let Reverse(arrival) = candidate.standing.arrival;
+        arrival
+    };
+    assert!(arrival(checked[0]) < arrival(checked[1]), "readmitted in checked order");
+    run.stop();
 }
 
 /// A node that panics serving state stops the mempool: the panic unwinds the worker, outside

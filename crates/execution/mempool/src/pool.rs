@@ -10,9 +10,10 @@ use alloy_primitives::{
 };
 
 use crate::{
-    AccountIdx, AccountState, Alert, Arena, Budget, ConditionIndex, ConditionRef, Conditional,
-    Config, Effects, EntryId, Env, Facts, Fees, Key, LaneIdx, LaneKey, Newcomer, Order, Place,
-    Prices, Reads, Removal, Removed, Standing, Status, Terms, Unmet, Wait, Waits, Wakeable,
+    AccountIdx, AccountState, Alert, Arena, Budget, Class, ConditionIndex, ConditionRef,
+    Conditional, Config, Effects, EntryId, Env, Facts, Fees, Key, LaneIdx, LaneKey, Newcomer,
+    Order, Place, Prices, Reads, Removal, Removed, Standing, Status, Terms, Unmet, Wait, Waits,
+    Wakeable,
 };
 
 /// One charge of a pooled transaction, with its cost at current prices.
@@ -82,7 +83,7 @@ impl<T> Entry<T> {
 
     /// Its status.
     pub const fn status(&self) -> Status {
-        self.place.status
+        self.place.class.status()
     }
 }
 
@@ -315,7 +316,7 @@ impl<T: Conditional> Pool<T> {
 
     /// Number of Ready transactions.
     pub fn ready_len(&self) -> usize {
-        self.order.count(Status::Ready)
+        self.order.count(Class::Ready)
     }
 
     /// Marks a lane for recomputation at the end of the input.
@@ -475,7 +476,7 @@ impl<T: Conditional> Pool<T> {
             contiguous: false,
             reserves: false,
             terms,
-            place: order.place(budget, Status::Parked, terms, nonce, id),
+            place: order.place(budget, Class::Blocked, terms, nonce, id),
         });
         self.order.insert(self.entries[id].place);
         for (index, (condition, value)) in newcomer.conditions.into_iter().enumerate() {

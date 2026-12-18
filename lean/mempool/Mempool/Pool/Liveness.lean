@@ -37,6 +37,17 @@ theorem Standing.not_lt_total (a b : Standing) : ¬ b.lt a ∨ ¬ a.lt b := by
   unfold Standing.lt
   cases ha : a.ready <;> cases hb : b.ready <;> simp_all <;> omega
 
+theorem Eviction.lt_irrefl (a : Eviction) : ¬ a.lt a := by unfold Eviction.lt; omega
+
+theorem Eviction.lt_of_not_lt_of_lt {a b s : Eviction} (hba : ¬ a.lt b) (h : a.lt s) : b.lt s := by
+  unfold Eviction.lt at *; omega
+
+theorem Eviction.not_lt_trans {a b c : Eviction} (hab : ¬ b.lt a) (hbc : ¬ c.lt b) : ¬ c.lt a := by
+  unfold Eviction.lt at *; omega
+
+theorem Eviction.not_lt_total (a b : Eviction) : ¬ b.lt a ∨ ¬ a.lt b := by
+  unfold Eviction.lt; omega
+
 namespace Ctx
 
 variable {x : Ctx}
@@ -158,7 +169,7 @@ theorem scan_ok (hw : x.Wf) {v : Entry} (hv : v ∈ x.es) (hl : x.eligible v = t
     have he := hpre e (by simp)
     have hrest : ∀ u ∈ pre, u ∈ x.es := fun u hu => hpre u (by simp [hu])
     have hle' : ∀ u ∈ pre, ¬ (x.st v).lt (x.st u) := fun u hu => hle u (by simp [hu])
-    have helt : (x.st e).lt x.sN := Standing.lt_of_not_lt_of_lt (hle e (by simp)) hlt
+    have helt : (x.st e).lt x.sN := Eviction.lt_of_not_lt_of_lt (hle e (by simp)) hlt
     simp only [List.cons_append, List.map_cons, List.sum_cons] at hn ⊢
     unfold Ctx.scan
     simp only [show ¬ n = 0 by omega, helt, decide_true, Bool.not_true, Bool.false_eq_true,
@@ -184,10 +195,10 @@ theorem sortLe_pairwise (l : List Entry) :
   apply List.pairwise_mergeSort
   · intro a b c hab hbc
     simp only [Ctx.sortLe, Bool.not_eq_true', decide_eq_false_iff_not] at *
-    exact Standing.not_lt_trans hab hbc
+    exact Eviction.not_lt_trans hab hbc
   · intro a b
     simp only [Ctx.sortLe, Bool.or_eq_true, Bool.not_eq_true', decide_eq_false_iff_not]
-    exact Standing.not_lt_total _ _
+    exact Eviction.not_lt_total _ _
 
 /-- Room is made when the victim is reachable within the scan limit. -/
 theorem makeRoom_ok (hw : x.Wf) {v : Entry} (hv : v ∈ x.es) (hb : v.tx.validity = x.t.validity)
@@ -218,7 +229,7 @@ theorem makeRoom_ok (hw : x.Wf) {v : Entry} (hv : v ∈ x.es) (hb : v.tx.validit
   let P : Entry → Bool := fun e => e.tx.validity == x.t.validity && !decide ((x.st v).lt (x.st e))
   have hsub : (pre ++ [v]).Sublist (cands.filter P) := by
     rw [hsplit, List.filter_append, List.filter_cons]
-    have hpv : P v = true := by simp [P, hb, Standing.lt_irrefl]
+    have hpv : P v = true := by simp [P, hb, Eviction.lt_irrefl]
     have hpre : pre.filter P = pre := List.filter_eq_self.mpr (fun e he => by
       simp [P, (hpre_mem e he).2, hpre_le e he])
     rw [hpv, hpre]
@@ -278,7 +289,7 @@ theorem admit_liveness {c : Config} {w : World} {p : Pool} {t : Tx}
     (hcap : (admitCtx c w p t).capEvict t.accounts [] = .ok vs₀) {v : Entry} (hv : v ∈ p.txs)
     (hb : v.tx.validity = t.validity)
     (hl : v.lane ≠ t.lane ∨ ((newcomerStanding p w t).ready = true ∧ t.nonce < v.nonce))
-    (hlt : (standing p.txs w v).lt (newcomerStanding p w t))
+    (hlt : (eviction p.txs w v).lt (newcomerStanding p w t))
     (hfit : (admitCtx c w p t).fits ((admitCtx c w p t).evict v vs₀) = true)
     (hwork : (admitCtx c w p t).work v ≤ c.maxScan) :
     (admit c w p t false).1 = .held := by

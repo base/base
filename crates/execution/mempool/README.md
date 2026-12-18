@@ -46,12 +46,16 @@ through `Conditional`.
 - **Account cap.** At most `max_account_txs` pooled transactions charge one account, as sender
   or payer: every admission and funding change walks all of an account's charges.
 - **Order.** Each budget has one order. The builder reads from the top. Eviction starts at
-  the bottom, with Parked transactions before Ready ones. Evicting a transaction also removes
-  all later nonces in its lane, even across budgets. A Ready newcomer can displace its own
-  successors but never its predecessors. The scan charges each entry it examines and each
-  additional successor it would remove. A suffix that exceeds the remaining scan budget is
-  passed over. If rank stops the scan, `PoolRefusal::PoolFull` can give a lower bound on the
-  coinbase payment per gas needed to make room.
+  the bottom and ranks transactions by class, then by rank: first Parked transactions the next
+  block cannot include, then Parked ones it still can because every transaction of their lane
+  up to them reserves, is funded and waits at most on state predicates, then Ready ones. A
+  newcomer evicts only transactions of a lower class, or of its own class and lower rank.
+  Evicting a transaction also removes all later nonces in its lane, even across budgets. A
+  Ready newcomer can displace its own successors but never its predecessors. The scan charges
+  each entry it examines and each additional successor it would remove. A suffix that exceeds
+  the remaining scan budget is passed over. If a transaction of the newcomer's own class stops
+  the scan, `PoolRefusal::PoolFull` can give a lower bound on the coinbase payment per gas
+  needed to make room.
 - **Conditions.** Every condition is indexed by the value it reads and the threshold where its
   truth flips, so a block visits only the conditions its changes flip. A transaction numbers its
   conditions in one fixed order (max fee, window bounds, predicate conditions), and the pool

@@ -436,6 +436,27 @@ instance (a b : Standing) : Decidable (a.lt b) := by unfold Standing.lt; infer_i
 def standing (es : List Entry) (w : World) (e : Entry) : Standing :=
   ⟨ready es w e, rank es w.env.baseFeePerGas e, arrival es e, e.nonce⟩
 
+/-- Every predecessor and the transaction itself can execute this block once state predicates wake. -/
+def inBlock (es : List Entry) (w : World) (e : Entry) : Bool :=
+  (lanePrefix es e).all (fun u => contiguous es w u && !(waits es w u).funds &&
+    (live w u).all (fun (p, k, holds) => holds || (k == .predicate && p.key.isState)))
+
+/-- Admission alone distinguishes two kinds of Parked transactions. -/
+structure Eviction extends Standing where
+  inBlock : Bool
+
+def Eviction.tier (a : Eviction) : Nat :=
+  if a.ready then 2 else if a.inBlock then 1 else 0
+
+def Eviction.lt (a b : Eviction) : Prop :=
+  a.tier < b.tier ∨ (a.tier = b.tier ∧ (a.rank < b.rank ∨ (a.rank = b.rank ∧
+    (b.arrival < a.arrival ∨ (a.arrival = b.arrival ∧ b.nonce < a.nonce)))))
+
+instance (a b : Eviction) : Decidable (a.lt b) := by unfold Eviction.lt; infer_instance
+
+def eviction (es : List Entry) (w : World) (e : Entry) : Eviction :=
+  ⟨standing es w e, inBlock es w e⟩
+
 /-- The condition `e` is filed under for waking, if it is its lane's first Parked transaction,
 in order, and waiting only on conditions of predicates on state keys. It reads the pool and the
 state alone: no earlier build's outcome. -/
@@ -499,13 +520,13 @@ structure Ctx where
   t : Tx
   replaced : Option Nat
   /-- The newcomer's standing once inserted. -/
-  sN : Standing
+  sN : Eviction
 
 namespace Ctx
 
 def freed (x : Ctx) (vs : List Nat) (h : Nat) : Bool := x.replaced == some h || vs.contains h
 
-def st (x : Ctx) (e : Entry) : Standing := standing x.es x.w e
+def st (x : Ctx) (e : Entry) : Eviction := eviction x.es x.w e
 
 /-- Adds `v` and every later member of its lane, so an eviction opens no gap. -/
 def evict (x : Ctx) (v : Entry) (vs : List Nat) : List Nat :=
@@ -545,13 +566,13 @@ def fits (x : Ctx) (vs : List Nat) : Bool :=
 
 /-- The minimum coinbase payment per gas of a refusal that stopped at `e`, which does not stand
 below the newcomer: one above `e`'s rank, if a coinbase payment per gas of the newcomer's own could
-pass `e`. None can when `e` is Ready and the newcomer Parked, when the newcomer's max fee is below
+pass `e`. None can across eviction tiers, when the newcomer's max fee is below
 the base fee (raised to it, the newcomer may be Ready whatever its priority fee), or when an earlier
 transaction of the newcomer's lane ranks below that: the newcomer ranks at most as its lane prefix. -/
 def minCoinbasePaymentPerGas (x : Ctx) (e : Entry) : Option Nat :=
   let needed := (x.st e).rank + 1
   let earlier := x.es.filter (fun u => u.lane == x.t.lane && decide (u.nonce < x.t.nonce))
-  if (x.st e).ready == x.sN.ready && decide (x.w.env.baseFeePerGas ≤ x.t.maxFeePerGas) &&
+  if (x.st e).tier == x.sN.tier && decide (x.w.env.baseFeePerGas ≤ x.t.maxFeePerGas) &&
       earlier.all (fun u => decide (needed ≤ (x.st u).rank)) then
     some needed.natAbs
   else none
@@ -601,12 +622,12 @@ def room (x : Ctx) : Except PoolRefusal (List Nat) :=
 end Ctx
 
 /-- The newcomer's standing in the pool it would join: without the transaction it replaces. -/
-def newcomerStanding (p : Pool) (w : World) (t : Tx) : Standing :=
+def newcomerStanding (p : Pool) (w : World) (t : Tx) : Eviction :=
   let n : Entry := ⟨t, p.nextSeq⟩
   let rest := match p.txs.find? (fun e => sameReplaySlot e.tx t) with
     | some r => p.txs.filter (fun e => e.hash != r.hash)
     | none => p.txs
-  standing (rest ++ [n]) w n
+  eviction (rest ++ [n]) w n
 
 /-- What admission reads once its checks pass. -/
 def admitCtx (c : Config) (w : World) (p : Pool) (t : Tx) : Ctx :=

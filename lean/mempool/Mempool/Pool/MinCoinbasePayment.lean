@@ -6,7 +6,7 @@ import Mempool.Pool.Promise
 `pool_full_minCoinbasePaymentPerGas`: when the pool refuses a newcomer because its budget is full
 and names a minimum coinbase payment per gas `m`
 (`PoolRefusal::PoolFull { min_coinbase_payment_per_gas: Some(m) }`), every transaction for the same
-replay slot, with the same accounts, budget, size and readiness, that ranks below `m` is refused
+replay slot, with the same accounts, budget, size and eviction tier, that ranks below `m` is refused
 too.
 
 The pool names no minimum coinbase payment per gas when the newcomer's max fee is below the base
@@ -33,6 +33,7 @@ structure Twin (x x' : Ctx) : Prop where
   validity : x'.t.validity = x.t.validity
   poolSize : x'.t.poolSize = x.t.poolSize
   ready : x'.sN.ready = x.sN.ready
+  tier : x'.sN.tier = x.sN.tier
 
 variable {x x' : Ctx}
 
@@ -64,7 +65,7 @@ theorem Twin.capEvict (h : x.Twin x') :
     exact h.capEvict rest _
 
 /-- A newcomer ranked below a minimum coinbase payment per gas named at a transaction of rank at
-least 0, with the readiness the bound was named for, and newer than that transaction, does not stand
+least 0, in the eviction tier the bound was named for, and newer than that transaction, does not stand
 above it. -/
 theorem Twin.minCoinbasePaymentPerGas_blocks (h : x.Twin x') {e : Entry} {m : Nat}
     (hfl : x.minCoinbasePaymentPerGas e = some m)
@@ -79,13 +80,10 @@ theorem Twin.minCoinbasePaymentPerGas_blocks (h : x.Twin x') {e : Entry} {m : Na
       rw [← hfl, Int.natAbs_of_nonneg (by omega)]
     simp only [Bool.and_eq_true, beq_iff_eq] at hc
     have hready := hc.1.1
-    rw [← h.ready] at hready
+    rw [← h.tier] at hready
     intro hlt
-    unfold Standing.lt at hlt
-    rw [hready] at hlt
-    rcases hlt with ⟨h1, h2⟩ | ⟨-, h3⟩
-    · rw [h1] at h2; contradiction
-    · omega
+    unfold Eviction.lt at hlt
+    omega
   · simp at hfl
 
 /-- A newcomer ranked below the minimum coinbase payment per gas where a scan stopped, and newer
@@ -278,7 +276,7 @@ one above that rank. The newcomer, its max fee at the base fee, ranks at least 0
 transaction of its lane ranks no higher than it, and the bound exceeds the newcomer's rank and not
 that one's. -/
 theorem Ctx.Wf.minCoinbasePaymentPerGas_nonneg {x : Ctx} (hw : x.Wf) {n : Entry} (hn : n.tx = x.t)
-    (hsN : x.sN = standing (x.rest ++ [n]) x.w n) (hbase : x.w.env.baseFeePerGas ≤ rankLimit)
+    (hsN : x.sN.toStanding = standing (x.rest ++ [n]) x.w n) (hbase : x.w.env.baseFeePerGas ≤ rankLimit)
     {m : Nat} : ∀ e ∈ x.es, ¬ (x.st e).lt x.sN → x.minCoinbasePaymentPerGas e = some m →
       0 ≤ (x.st e).rank := by
   intro e _ hnlt hfl
@@ -325,7 +323,7 @@ theorem Ctx.Wf.minCoinbasePaymentPerGas_nonneg {x : Ctx} (hw : x.Wf) {n : Entry}
       simp [hr.1, hl, hvn]
     have hle := foldl_min_le_init ownSqueezedRankOffset (ownSqueezedRankOffset v) (lanePrefix x.es v)
     have hvr : (x.st v).rank ≤ (ownSqueezedRankOffset v : Int) - x.w.env.baseFeePerGas := by
-      simp only [Ctx.st, standing, rank, squeezedRankOffset]
+      simp only [Ctx.st, eviction, standing, rank, squeezedRankOffset]
       omega
     rw [hc]
     by_cases hTC : (((lanePrefix (x.rest ++ [n]) n).foldl (fun m u => min m (ownFlatRank u))
@@ -339,7 +337,7 @@ theorem Ctx.Wf.minCoinbasePaymentPerGas_nonneg {x : Ctx} (hw : x.Wf) {n : Entry}
 
 /-- **A pool-full refusal's minimum coinbase payment per gas is a lower bound.** When a newcomer is
 refused for a full budget with a minimum coinbase payment per gas `m`, a transaction for the same
-replay slot, with the same accounts, budget, size and readiness, that ranks below `m`, is refused
+replay slot, with the same accounts, budget, size and eviction tier, that ranks below `m`, is refused
 too. The base fee is bounded as Rust's `u64` is. -/
 theorem pool_full_minCoinbasePaymentPerGas {c : Config} {w : World} {p : Pool} {t t' : Tx} {m : Nat}
     (hinv : TxInv c (p.txs.map Entry.tx)) (hseq : SeqInv p)
@@ -350,6 +348,7 @@ theorem pool_full_minCoinbasePaymentPerGas {c : Config} {w : World} {p : Pool} {
     (hpayer : t'.payer = t.payer) (hval : t'.validity = t.validity)
     (hsize : t'.poolSize = t.poolSize)
     (hready : (newcomerStanding p w t').ready = (newcomerStanding p w t).ready)
+    (htier : (newcomerStanding p w t').tier = (newcomerStanding p w t).tier)
     (hrank : (newcomerStanding p w t').rank < m) :
     (admit c w p t' false).1 ≠ .held := by
   have hlane : t'.lane = t.lane := by simp [Tx.lane, hreplaySlot, hsender]
@@ -361,7 +360,7 @@ theorem pool_full_minCoinbasePaymentPerGas {c : Config} {w : World} {p : Pool} {
       lane := hlane
       nonce := by simp [admitCtx, Tx.nonce, hreplaySlot]
       accounts := by simp [admitCtx, Tx.accounts, hsender, hpayer]
-      validity := hval, poolSize := hsize, ready := hready }
+      validity := hval, poolSize := hsize, ready := hready, tier := htier }
   obtain ⟨r, hr⟩ := htwin.room (Ctx.Wf.minCoinbasePaymentPerGas_nonneg (x := admitCtx c w p t)
     (n := ⟨t, p.nextSeq⟩) (admitCtx_wf hinv) rfl admitCtx_sN hbase)
     hrank (arrival_lt_newcomer hseq) (admit_poolFull hfull)

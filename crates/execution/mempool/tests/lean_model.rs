@@ -1216,6 +1216,49 @@ const fn admit(
     })
 }
 
+/// Both wait for the same storage write, but only the cheap transaction can run once it
+/// happens. The more expensive one also needs nonces 0..5, which a higher fee cannot fix.
+#[test]
+#[ignore = "needs the Lean model: run lean/mempool/check.sh"]
+fn eviction_preserves_in_block_opportunities() {
+    let limits = Config { validity: BudgetLimits { max_count: 1, max_bytes: 1 << 20 }, ..config() };
+    let cheap = || admit(0, 1, 100, 1, 0, 100, vec![(8, Op::Ge, 1)]);
+    let gapped = || admit(1, 6, 100, 10, 0, 100, vec![(8, Op::Ge, 1)]);
+
+    let (admissions, held) = run(limits, vec![cheap(), gapped()]).unwrap();
+    assert_eq!(
+        admissions,
+        [
+            Admission::Held,
+            Admission::Refused(PoolRefusal::PoolFull { min_coinbase_payment_per_gas: None }),
+        ]
+    );
+    assert_eq!(held, BTreeMap::from([(0, false)]));
+
+    let (admissions, held) = run(limits, vec![gapped(), cheap()]).unwrap();
+    assert_eq!(admissions, [Admission::Held; 2]);
+    assert_eq!(held, BTreeMap::from([(1, false)]));
+}
+
+/// At the payer's cap, both sponsored transactions are outside the payer's own lane.
+/// Keep the cheaper one that can still wake in this block.
+#[test]
+#[ignore = "needs the Lean model: run lean/mempool/check.sh"]
+fn payer_cap_preserves_in_block_opportunities() {
+    let limits = Config { max_account_txs: 2.try_into().unwrap(), ..config() };
+    let mut waiting = admit(0, 1, 100, 1, 0, 100, vec![(8, Op::Ge, 1)]);
+    let mut gapped = admit(1, 3, 100, 10, 0, 100, Vec::new());
+    for action in [&mut waiting, &mut gapped] {
+        if let Action::Admit(spec) = action {
+            spec.payer = Some(3);
+        }
+    }
+    let payer = admit(3, 1, 100, 1, 0, 100, Vec::new());
+    let (admissions, held) = run(limits, vec![waiting, gapped, payer]).unwrap();
+    assert_eq!(admissions, [Admission::Held; 3]);
+    assert_eq!(held, BTreeMap::from([(0, false), (2, true)]));
+}
+
 /// A Ready gap filler needs room from its own successors and a second lane. A suffix
 /// already freed by a previous pick must not consume the scan budget twice.
 #[test]

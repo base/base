@@ -6,8 +6,8 @@ import Mempool.Pool.Invariants
 Admission compares every victim with the standing the newcomer is promised before any eviction
 (`newcomerStanding`). `admit_promise`: once admitted, the newcomer has that rank, arrival and
 nonce, and is Ready if it was promised Ready. Evictions can only free funds, so a newcomer
-promised Parked may end up Ready: the promise never overstates the newcomer, which is what makes
-"evict only below the newcomer" (`admit_evicts_lower`) hold for the standing it actually gets.
+can become Ready. This statement concerns `Standing`; `admit_evicts_lower` compares eviction
+tiers before any victim is removed.
 -/
 
 namespace Mempool
@@ -244,7 +244,7 @@ theorem Wf.lanePrefix_rest (hw : x.Wf) {n : Entry} (hn : n.tx = x.t) {v : Entry}
 /-- At an account's cap, a victim is Parked and the newcomer Ready, so the victim is not in the
 newcomer's lane prefix: that prefix is Ready. -/
 theorem Wf.away_of_parked (hw : x.Wf) {n : Entry} (hn : n.tx = x.t)
-    (hsN : x.sN = standing (x.rest ++ [n]) x.w n) {vs : List Nat} {v : Entry} (hv : v ∈ x.es)
+    (hsN : x.sN.toStanding = standing (x.rest ++ [n]) x.w n) {vs : List Nat} {v : Entry} (hv : v ∈ x.es)
     (hfree : x.freed vs v.hash = false) (hparked : (x.st v).ready = false)
     (hready : x.sN.ready = true) : x.away v := by
   unfold away
@@ -278,7 +278,7 @@ theorem Wf.away_of_parked (hw : x.Wf) {n : Entry} (hn : n.tx = x.t)
           · omega
         mem := hv }
     have := agrees.ready h0
-    simp only [Ctx.st, standing] at hparked
+    simp only [Ctx.st, eviction, standing] at hparked
     rw [this] at hparked
     contradiction
   · -- The same replay slot as the newcomer: it is the replaced transaction, which is freed.
@@ -303,7 +303,7 @@ theorem Wf.away_of_parked (hw : x.Wf) {n : Entry} (hn : n.tx = x.t)
         · rw [h2] at h; contradiction
 
 theorem Victims.capEvict (hw : x.Wf) {n : Entry} (hn : n.tx = x.t)
-    (hsN : x.sN = standing (x.rest ++ [n]) x.w n) :
+    (hsN : x.sN.toStanding = standing (x.rest ++ [n]) x.w n) :
     ∀ (accts : List Addr) (vs vs' : List Nat), x.Victims vs → x.capEvict accts vs = .ok vs' →
       x.Victims vs'
   | [], vs, vs', hv, h => by simp [Ctx.capEvict] at h; subst h; exact hv
@@ -325,7 +325,7 @@ theorem Victims.capEvict (hw : x.Wf) {n : Entry} (hn : n.tx = x.t)
     exact Victims.capEvict hw hn hsN rest _ _ (hv.evict hw ha) h
 
 theorem Victims.room (hw : x.Wf) {n : Entry} (hn : n.tx = x.t)
-    (hsN : x.sN = standing (x.rest ++ [n]) x.w n) {vs : List Nat} (h : x.room = .ok vs) :
+    (hsN : x.sN.toStanding = standing (x.rest ++ [n]) x.w n) {vs : List Nat} (h : x.room = .ok vs) :
     x.Victims vs := by
   unfold Ctx.room at h
   split at h
@@ -380,9 +380,9 @@ theorem admitCtx_wf {c : Config} {w : World} {p : Pool} {t : Tx}
 /-- The newcomer's promised standing is its standing in the pool without the transaction it
 replaces. -/
 theorem admitCtx_sN {c : Config} {w : World} {p : Pool} {t : Tx} :
-    (admitCtx c w p t).sN =
+    (admitCtx c w p t).sN.toStanding =
       standing ((admitCtx c w p t).rest ++ [⟨t, p.nextSeq⟩]) w ⟨t, p.nextSeq⟩ := by
-  simp only [admitCtx, newcomerStanding, Ctx.rest]
+  simp only [admitCtx, newcomerStanding, Ctx.rest, eviction]
   cases p.txs.find? (fun e => sameReplaySlot e.tx t) with
   | none =>
     have : p.txs.filter (fun e => !((none : Option Nat) == some e.hash)) = p.txs :=
@@ -405,13 +405,13 @@ theorem admit_promise (c : Config) (w : World) (p : Pool) (t : Tx)
     (h : TxInv c (p.txs.map Entry.tx)) (hnew : ∀ e ∈ p.txs, e.hash ≠ t.hash)
     (hheld : (admit c w p t false).1 = .held) :
     let s := standing (admit c w p t false).2.1.txs w ⟨t, p.nextSeq⟩
-    s = { newcomerStanding p w t with ready := s.ready } ∧
+    s = { (newcomerStanding p w t).toStanding with ready := s.ready } ∧
       ((newcomerStanding p w t).ready = true → s.ready = true) := by
   intro s
   let x := admitCtx c w p t
   let n : Entry := ⟨t, p.nextSeq⟩
   have hw : x.Wf := admitCtx_wf h
-  have hsN : x.sN = standing (x.rest ++ [n]) x.w n := admitCtx_sN
+  have hsN : x.sN.toStanding = standing (x.rest ++ [n]) x.w n := admitCtx_sN
   obtain ⟨vs, hroom, htxs, -⟩ := admit_ok hnew hheld
   have hv := Ctx.Victims.room hw (n := n) rfl hsN hroom
   have hkept : p.txs.filter (fun e => !x.freed vs e.hash) =
@@ -472,7 +472,7 @@ theorem admit_promise (c : Config) (w : World) (p : Pool) (t : Tx)
   have hs : s = standing (x.rest.filter (fun e => !vs.contains e.hash) ++ [n]) w n := by
     simp only [s, htxs]
     exact congrArg (fun L => standing (L ++ [n]) w n) hkept
-  have hN : newcomerStanding p w t = standing (x.rest ++ [n]) w n := hsN
+  have hN : (newcomerStanding p w t).toStanding = standing (x.rest ++ [n]) w n := hsN
   have hpn := hpre n (by simp)
   refine ⟨?_, fun hr => ?_⟩
   · rw [hs, hN]
