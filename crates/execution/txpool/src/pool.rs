@@ -7422,6 +7422,12 @@ mod tests {
         let cursor = pool.validity.pool.read().lane_cursor(&lane);
         assert!(is_pending(&pool, validity1));
 
+        let mut all_events = pool.all_transactions_event_listener();
+        let mut pending_transactions = pool.pending_transactions_listener();
+        let mut new_transactions = pool.new_transactions_listener();
+        let mut validity1_events =
+            pool.transaction_event_listener(validity1).expect("validity1 is pooled");
+
         // A validity fee bump of standard nonce 0 enters the validity lane, then
         // the guard refuses it because its payer has no payment slot left.
         let bump = TxBase {
@@ -7450,6 +7456,237 @@ mod tests {
         assert_eq!(pool.validity.pool.read().lane_cursor(&lane), cursor);
         assert!(is_pending(&pool, validity1));
         assert!(best_hashes(&pool).contains(&validity1));
+
+        let event = tokio::time::timeout(Duration::from_secs(1), all_events.next())
+            .await
+            .expect("the refused newcomer must be announced as discarded")
+            .expect("the all-events listener stays open");
+        assert!(
+            matches!(event, FullTransactionEvent::Discarded(hash) if hash == bump_hash),
+            "expected only the refused newcomer's discard"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), all_events.next()).await.is_err(),
+            "the restored lane must not re-announce validity1"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), pending_transactions.recv())
+                .await
+                .is_err(),
+            "the restored lane must not publish a pending transaction"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), new_transactions.recv()).await.is_err(),
+            "the restored lane must not publish a new transaction"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), validity1_events.next()).await.is_err(),
+            "validity1 must receive no events"
+        );
+    }
+
+    #[tokio::test]
+    async fn delayed_validation_rollback_restores_reanchored_validity_lane() {
+        const CAP: u32 = 2;
+        let (pool, client) = build_integration_pool();
+        let pool =
+            pool.with_guard_limits(GuardLimits { payment_limit: CAP, ..GuardLimits::default() });
+        let payer = funded_signer(&client);
+        for key in 1..=u64::from(CAP) {
+            let account = funded_signer(&client);
+            add(&pool, sponsored_eoa_base_tx(&account, &payer, U256::from(key), 1_000)).await;
+        }
+        let signer = funded_signer(&client);
+        let lane = (signer.address(), U256::ZERO);
+        let standard0 = add(&pool, signed_1559_with_fees(&signer, 0, 1_000, 0)).await;
+        let standard1 = add(&pool, signed_1559_with_fees(&signer, 1, 1_000, 0)).await;
+        let validity2 = add(&pool, validity_1559(&signer, 2, 1_000)).await;
+        assert!(is_pending(&pool, validity2));
+
+        // The bump replacing standard nonce 1 validates while state still reports nonce 0.
+        let bump = TxBase {
+            chain_id: test_chain_id(),
+            sender: None,
+            nonce_key: U256::ZERO,
+            nonce_sequence: 1,
+            valid_after: 0,
+            valid_before: 0,
+            max_priority_fee_per_gas: 2_000,
+            max_fee_per_gas: 2_000,
+            gas_limit: 1_000_000,
+            account_changes: Vec::new(),
+            calls: Vec::new(),
+            metadata: Bytes::new(),
+            payer: Some(payer.address()),
+        };
+        let bump = sign_sponsored_base_tx(&signer, &payer, bump)
+            .with_validity_predicates(expiry_predicates());
+        let bump_hash = *bump.hash();
+        let balance_epoch = pool.validity.pool.read().balance_epoch();
+        let validated =
+            pool.validator().validate_transaction(TransactionOrigin::External, bump).await;
+        assert!(
+            matches!(&validated, TransactionValidationOutcome::Valid { state_nonce, .. } if *state_nonce == 0),
+            "the bump must validate against the pre-block nonce"
+        );
+
+        // Nonce 0 commits before admission, re-anchoring the validity lane behind standard nonce 1.
+        canonical_update(
+            &pool,
+            1,
+            vec![account_at(signer.address(), 1)],
+            vec![standard0],
+            PoolUpdateKind::Commit,
+        );
+        let pre_insert_cursor = pool.validity.pool.read().lane_cursor(&lane);
+        assert_eq!(
+            pre_insert_cursor.map(|cursor| (cursor.state_nonce, cursor.next_nonce)),
+            Some((1, 2)),
+            "the lane must follow standard nonce 1"
+        );
+        assert!(is_pending(&pool, validity2));
+        assert_store(&pool, standard1, PoolStore::Protocol);
+        assert_gone(&pool, standard0);
+
+        let mut all_events = pool.all_transactions_event_listener();
+        let mut pending_transactions = pool.pending_transactions_listener();
+        let mut new_transactions = pool.new_transactions_listener();
+        let mut validity2_events =
+            pool.transaction_event_listener(validity2).expect("validity2 is pooled");
+
+        let error = pool
+            .add_validated_lane_transaction(
+                PoolStore::Validity,
+                validated,
+                TransactionOrigin::External,
+                balance_epoch,
+            )
+            .expect_err("stale validation must be refused by the payer guard");
+        assert!(error.to_string().contains("payer Base transaction payment limit"), "{error}");
+
+        assert_gone(&pool, bump_hash);
+        assert_store(&pool, standard1, PoolStore::Protocol);
+        assert_eq!(pool.validity.pool.read().lane_cursor(&lane), pre_insert_cursor);
+        assert!(is_pending(&pool, validity2));
+        assert!(best_hashes(&pool).contains(&validity2));
+
+        let event = tokio::time::timeout(Duration::from_secs(1), all_events.next())
+            .await
+            .expect("the refused newcomer must be announced as discarded")
+            .expect("the all-events listener stays open");
+        assert!(
+            matches!(event, FullTransactionEvent::Discarded(hash) if hash == bump_hash),
+            "expected only the refused newcomer's discard"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), all_events.next()).await.is_err(),
+            "the restored lane must not re-announce validity2"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), pending_transactions.recv())
+                .await
+                .is_err(),
+            "the restored lane must not publish a pending transaction"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), new_transactions.recv()).await.is_err(),
+            "the restored lane must not publish a new transaction"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), validity2_events.next()).await.is_err(),
+            "validity2 must receive no events"
+        );
+    }
+
+    #[tokio::test]
+    async fn refused_cross_store_replacement_with_unchanged_lane_emits_only_discard() {
+        const CAP: u32 = 2;
+        let (pool, client) = build_integration_pool();
+        let pool =
+            pool.with_guard_limits(GuardLimits { payment_limit: CAP, ..GuardLimits::default() });
+        let payer = funded_signer(&client);
+        for key in 1..=u64::from(CAP) {
+            let account = funded_signer(&client);
+            add(&pool, sponsored_eoa_base_tx(&account, &payer, U256::from(key), 1_000)).await;
+        }
+        let signer = funded_signer(&client);
+        let lane = (signer.address(), U256::ZERO);
+        let standard0 = add(&pool, signed_1559_with_fees(&signer, 0, 1_000, 0)).await;
+        let validity2 = add(&pool, validity_1559(&signer, 2, 1_000)).await;
+        assert!(is_queued(&pool, validity2));
+        let cut_cursor =
+            pool.validity.pool.read().lane_cursor(&lane).expect("the validity lane exists");
+
+        // A second standard transaction extends the run past the cut cursor; reset
+        // the lane to the cursor it had when cut behind nonce 1.
+        let standard1 = add(&pool, signed_1559_with_fees(&signer, 1, 1_000, 0)).await;
+        assert!(is_pending(&pool, validity2));
+        let reset = pool.validity.pool.write().set_lane_cursor(lane, cut_cursor);
+        assert!(reset.discarded.is_empty() && reset.promoted.is_empty());
+        assert!(reset.queued.iter().any(|transaction| *transaction.hash() == validity2));
+        assert_eq!(pool.validity.pool.read().lane_cursor(&lane), Some(cut_cursor));
+        assert!(is_queued(&pool, validity2));
+
+        let mut all_events = pool.all_transactions_event_listener();
+        let mut pending_transactions = pool.pending_transactions_listener();
+        let mut new_transactions = pool.new_transactions_listener();
+        let mut validity2_events =
+            pool.transaction_event_listener(validity2).expect("validity2 is pooled");
+
+        let bump = TxBase {
+            chain_id: test_chain_id(),
+            sender: None,
+            nonce_key: U256::ZERO,
+            nonce_sequence: 1,
+            valid_after: 0,
+            valid_before: 0,
+            max_priority_fee_per_gas: 2_000,
+            max_fee_per_gas: 2_000,
+            gas_limit: 1_000_000,
+            account_changes: Vec::new(),
+            calls: Vec::new(),
+            metadata: Bytes::new(),
+            payer: Some(payer.address()),
+        };
+        let bump = sign_sponsored_base_tx(&signer, &payer, bump)
+            .with_validity_predicates(expiry_predicates());
+        let bump_hash = *bump.hash();
+        let error = pool.add_transaction(TransactionOrigin::External, bump).await.unwrap_err();
+        assert!(error.to_string().contains("payer Base transaction payment limit"), "{error}");
+
+        assert_gone(&pool, bump_hash);
+        assert_store(&pool, standard0, PoolStore::Protocol);
+        assert_store(&pool, standard1, PoolStore::Protocol);
+        assert_eq!(pool.validity.pool.read().lane_cursor(&lane), Some(cut_cursor));
+        assert!(is_queued(&pool, validity2));
+        assert!(!is_pending(&pool, validity2));
+
+        let event = tokio::time::timeout(Duration::from_secs(1), all_events.next())
+            .await
+            .expect("the refused newcomer must be announced as discarded")
+            .expect("the all-events listener stays open");
+        assert!(
+            matches!(event, FullTransactionEvent::Discarded(hash) if hash == bump_hash),
+            "expected only the refused newcomer's discard"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), all_events.next()).await.is_err(),
+            "an unchanged lane must not announce a move"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), pending_transactions.recv())
+                .await
+                .is_err(),
+            "an unchanged lane must not publish a pending transaction"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), new_transactions.recv()).await.is_err(),
+            "an unchanged lane must not publish a new transaction"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), validity2_events.next()).await.is_err(),
+            "validity2 must receive no events"
+        );
     }
 
     #[tokio::test]
