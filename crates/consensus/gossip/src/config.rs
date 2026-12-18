@@ -21,8 +21,13 @@ pub const MAX_GOSSIP_SIZE: usize = 10 * (1 << 20);
 /// Used to make sure that there is at least some data to validate the signature against.
 pub const MIN_GOSSIP_SIZE: usize = 66;
 
-/// The maximum outbound queue.
-pub const MAX_OUTBOUND_QUEUE: usize = 2560;
+/// The maximum non-priority outbound queue length per peer.
+///
+/// `libp2p-gossipsub` 0.50+ places control messages (`GRAFT`, `PRUNE`, `IDONTWANT`) in a separate
+/// bounded queue and subscriptions in an unbounded priority queue, so this cap applies only to
+/// non-priority entries (published/forwarded blocks, `IHAVE`, `IWANT`). Keeping it small bounds
+/// per-peer memory held by stalled readers while still buffering >25 seconds of 200 ms blocks.
+pub const MAX_OUTBOUND_QUEUE: usize = 128;
 
 /// The maximum validate queue.
 pub const MAX_VALIDATE_QUEUE: usize = 256;
@@ -178,7 +183,6 @@ pub fn default_config_builder() -> ConfigBuilder {
         .history_length(12)
         .history_gossip(3)
         .flood_publish(false)
-        .support_floodsub()
         .max_transmit_size(MAX_GOSSIP_SIZE)
         .duplicate_cache_time(Duration::from_secs(120))
         .connection_handler_queue_len(MAX_OUTBOUND_QUEUE)
@@ -394,5 +398,13 @@ mod tests {
     fn default_config_uses_anonymous_validation_mode() {
         let config = default_config();
         assert!(matches!(config.validation_mode(), libp2p::gossipsub::ValidationMode::Anonymous));
+    }
+
+    #[test]
+    fn default_config_disables_floodsub_and_bounds_outbound_queue() {
+        let config = default_config();
+        assert!(!config.support_floodsub());
+        assert_eq!(config.connection_handler_queue_len(), MAX_OUTBOUND_QUEUE);
+        assert_eq!(MAX_OUTBOUND_QUEUE, 128);
     }
 }

@@ -550,9 +550,17 @@ where
                 trace!(target: "gossip", peer_id = %peer_id, topic = ?topic, "Peer unsubscribed");
                 Metrics::gossip_event("unsubscribed").increment(1.0);
             }
-            libp2p::gossipsub::Event::SlowPeer { peer_id, .. } => {
-                trace!(target: "gossip", peer_id = %peer_id, "Slow peer");
+            libp2p::gossipsub::Event::SlowPeer { peer_id, failed_messages } => {
+                debug!(
+                    target: "gossip",
+                    peer_id = %peer_id,
+                    failed_messages = ?failed_messages,
+                    "Slow peer"
+                );
                 Metrics::gossip_event("slow_peer").increment(1.0);
+                if !self.connection_gate.is_protected(&peer_id) {
+                    let _ = self.swarm.disconnect_peer_id(peer_id);
+                }
             }
             libp2p::gossipsub::Event::GossipsubNotSupported { peer_id } => {
                 trace!(target: "gossip", peer_id = %peer_id, "Peer does not support gossipsub");
@@ -1409,6 +1417,54 @@ mod tests {
 
         let echo = Message { source: None, sequence_number: None, topic: v2_hash, data: encoded };
         assert!(matches!(publisher.handler.handle(echo), (MessageAcceptance::Ignore, None)));
+    }
+
+    #[tokio::test]
+    async fn slow_peer_disconnects_unprotected_peer_and_keeps_protected_peer() {
+        let mut a = test_driver();
+        let mut b = test_driver();
+        let b_id = *b.local_peer_id();
+        let mut b_addr = b.start().await.unwrap();
+        b_addr.push(libp2p::multiaddr::Protocol::P2p(b_id));
+        a.start().await.unwrap();
+        a.dial_multiaddr(b_addr);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !a.swarm.is_connected(&b_id) {
+                tokio::select! {
+                    event = a.next() => { a.handle_event(event.unwrap()); }
+                    event = b.next() => { b.handle_event(event.unwrap()); }
+                }
+            }
+        })
+        .await
+        .expect("peers should connect");
+
+        // Protected peer survives SlowPeer.
+        a.protect_peer(b_id);
+        let slow_event = || {
+            SwarmEvent::Behaviour(Event::Gossipsub(Box::new(libp2p::gossipsub::Event::SlowPeer {
+                peer_id: b_id,
+                failed_messages: libp2p::gossipsub::FailedMessages { priority: 0, non_priority: 1 },
+            })))
+        };
+        a.handle_event(slow_event());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(a.swarm.is_connected(&b_id), "protected peer must stay connected on SlowPeer");
+
+        // Unprotected peer is disconnected on SlowPeer.
+        a.unprotect_peer(b_id);
+        a.handle_event(slow_event());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while a.swarm.is_connected(&b_id) {
+                tokio::select! {
+                    event = a.next() => { a.handle_event(event.unwrap()); }
+                    event = b.next() => { b.handle_event(event.unwrap()); }
+                }
+            }
+        })
+        .await
+        .expect("unprotected slow peer must be disconnected");
     }
 
     #[test]

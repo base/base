@@ -500,7 +500,6 @@ impl P2pRpcRequest {
                     "/meshsub/1.2.0".to_string(),
                     "/ipfs/id/1.0.0".to_string(),
                     "/meshsub/1.0.0".to_string(),
-                    "/floodsub/1.0.0".to_string(),
                 ]),
                 connectedness: Connectedness::Connected,
                 direction: Direction::Inbound,
