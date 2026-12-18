@@ -1,7 +1,7 @@
 //! Validity-predicate evaluation and indexing by the state location that blocks a transaction.
 
 use core::ops::Bound::{Excluded, Included};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Duration};
 
 use alloy_primitives::{
     Address, TxHash, U256,
@@ -9,7 +9,9 @@ use alloy_primitives::{
 };
 use revm::{Database, database::TransitionState, state::EvmState};
 
-use crate::{PredicateContext, ValidityConditions, ValidityOperator, ValidityPredicate};
+use crate::{
+    PredicateContext, ValidityBudget, ValidityConditions, ValidityOperator, ValidityPredicate,
+};
 
 /// The number of parked predicates at which a flat bucket becomes ordered by default.
 ///
@@ -22,6 +24,9 @@ pub const DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD: usize = 2;
 /// any further mask share one set that every write to the bucket's location wakes, so the groups a
 /// write walks do not grow with the number of parked masks.
 pub const MAX_ORDERED_BUCKET_MASKS: usize = 16;
+
+/// Default wall-clock budget for a validity wakeup outside a build.
+const DEFAULT_WAKE_WORK_CUTOFF: Duration = Duration::from_millis(10);
 
 /// Location that currently blocks a parked validity predicate.
 ///
@@ -222,8 +227,21 @@ impl<T> ParkedPredicateIndex<T> {
 
     /// Returns parked transactions and index-bucket wakeups triggered by `state`.
     pub fn affected_by_state(&self, state: &EvmState) -> StateChangeEffects {
+        let budget = ValidityBudget::new(DEFAULT_WAKE_WORK_CUTOFF);
+        self.affected_by_state_with_budget(state, &budget)
+    }
+
+    /// Bounded variant of [`Self::affected_by_state`] that stops when `budget` is exhausted.
+    pub fn affected_by_state_with_budget(
+        &self,
+        state: &EvmState,
+        budget: &ValidityBudget,
+    ) -> StateChangeEffects {
         let mut effects = StateChangeEffects::default();
         for (address, account) in state {
+            if budget.is_exhausted() || !budget.charge_keys_and_masks(1) {
+                break;
+            }
             let destroyed = account.is_selfdestructed();
             // An account created in this transaction had no storage before it, so destroying it
             // cannot change a storage predicate. EIP-6780 only destroys such accounts.
@@ -235,7 +253,7 @@ impl<T> ParkedPredicateIndex<T> {
             } else {
                 (account.info.nonce, account.info.balance)
             };
-            self.wake_account(
+            let completed = self.wake_account(
                 &mut effects,
                 *address,
                 AccountChange {
@@ -245,12 +263,19 @@ impl<T> ParkedPredicateIndex<T> {
                     new_balance,
                     storage_destroyed,
                 },
-                account
-                    .storage
-                    .iter()
-                    .filter(|(_, value)| !destroyed && value.is_changed())
-                    .map(|(slot, value)| (*slot, value.original_value(), value.present_value())),
+                account.storage.iter().map(|(slot, value)| {
+                    (
+                        *slot,
+                        value.original_value(),
+                        value.present_value(),
+                        !destroyed && value.is_changed(),
+                    )
+                }),
+                budget,
             );
+            if !completed {
+                break;
+            }
         }
         effects
     }
@@ -261,11 +286,25 @@ impl<T> ParkedPredicateIndex<T> {
     /// Builders use it for writes made outside the selection loop, such as pre-execution system
     /// calls and deposits, which never pass through [`Self::affected_by_state`].
     pub fn affected_by_transitions(&self, transitions: &TransitionState) -> StateChangeEffects {
+        let budget = ValidityBudget::new(DEFAULT_WAKE_WORK_CUTOFF);
+        self.affected_by_transitions_with_budget(transitions, &budget)
+    }
+
+    /// Bounded variant of [`Self::affected_by_transitions`] that stops when `budget` is
+    /// exhausted.
+    pub fn affected_by_transitions_with_budget(
+        &self,
+        transitions: &TransitionState,
+        budget: &ValidityBudget,
+    ) -> StateChangeEffects {
         let mut effects = StateChangeEffects::default();
         for (address, transition) in &transitions.transitions {
+            if budget.is_exhausted() || !budget.charge_keys_and_masks(1) {
+                break;
+            }
             let old = transition.previous_info.as_ref();
             let new = transition.info.as_ref();
-            self.wake_account(
+            let completed = self.wake_account(
                 &mut effects,
                 *address,
                 AccountChange {
@@ -278,12 +317,14 @@ impl<T> ParkedPredicateIndex<T> {
                         || transition.status.was_destroyed())
                         && old.is_some_and(|info| !info.has_no_code_and_nonce()),
                 },
-                transition
-                    .storage
-                    .iter()
-                    .filter(|(_, slot)| slot.is_changed())
-                    .map(|(key, slot)| (*key, slot.previous_or_original_value, slot.present_value)),
+                transition.storage.iter().map(|(key, slot)| {
+                    (*key, slot.previous_or_original_value, slot.present_value, slot.is_changed())
+                }),
+                budget,
             );
+            if !completed {
+                break;
+            }
         }
         effects
     }
@@ -349,38 +390,63 @@ impl<T> ParkedPredicateIndex<T> {
         effects: &mut StateChangeEffects,
         address: Address,
         change: AccountChange,
-        changed_slots: impl Iterator<Item = (U256, U256, U256)>,
-    ) {
-        if change.new_nonce != change.old_nonce {
-            self.wake_bucket(
+        changed_slots: impl Iterator<Item = (U256, U256, U256, bool)>,
+        budget: &ValidityBudget,
+    ) -> bool {
+        if change.new_nonce != change.old_nonce
+            && !self.wake_bucket(
                 effects,
                 ValidityPredicateKey::Nonce(address),
                 U256::from(change.old_nonce),
                 U256::from(change.new_nonce),
-            );
+                budget,
+            )
+        {
+            return false;
         }
-        if change.new_balance != change.old_balance {
-            self.wake_bucket(
+        if change.new_balance != change.old_balance
+            && !self.wake_bucket(
                 effects,
                 ValidityPredicateKey::Balance(address),
                 change.old_balance,
                 change.new_balance,
-            );
+                budget,
+            )
+        {
+            return false;
         }
         if change.storage_destroyed {
-            for bucket in
-                self.storage_slots.get(&address).into_iter().flatten().filter_map(|slot| {
-                    self.blockers.get(&ValidityPredicateKey::Storage(address, *slot))
-                })
-            {
-                bucket.extend_all(&mut effects.affected_transactions);
+            for slot in self.storage_slots.get(&address).into_iter().flatten() {
+                if !budget.charge_keys_and_masks(1) {
+                    return false;
+                }
+                let key = ValidityPredicateKey::Storage(address, *slot);
+                let Some(bucket) = self.blockers.get(&key) else { continue };
+                if !bucket.extend_all_with_budget(&mut effects.affected_transactions, budget) {
+                    return false;
+                }
                 effects.woken_buckets += 1;
             }
         } else {
-            for (slot, old, new) in changed_slots {
-                self.wake_bucket(effects, ValidityPredicateKey::Storage(address, slot), old, new);
+            for (slot, old, new, changed) in changed_slots {
+                if !budget.charge_keys_and_masks(1) {
+                    return false;
+                }
+                if !changed {
+                    continue;
+                }
+                if !self.wake_bucket(
+                    effects,
+                    ValidityPredicateKey::Storage(address, slot),
+                    old,
+                    new,
+                    budget,
+                ) {
+                    return false;
+                }
             }
         }
+        true
     }
 
     fn wake_bucket(
@@ -389,10 +455,18 @@ impl<T> ParkedPredicateIndex<T> {
         key: ValidityPredicateKey,
         old: U256,
         new: U256,
-    ) {
-        let Some(bucket) = self.blockers.get(&key) else { return };
-        bucket.extend_affected(old, new, &mut effects.affected_transactions);
+        budget: &ValidityBudget,
+    ) -> bool {
+        if !budget.charge_keys_and_masks(1) {
+            return false;
+        }
+        let Some(bucket) = self.blockers.get(&key) else { return true };
+        if !bucket.extend_affected_with_budget(old, new, &mut effects.affected_transactions, budget)
+        {
+            return false;
+        }
         effects.woken_buckets += 1;
+        true
     }
 }
 
@@ -453,17 +527,23 @@ impl PredicateBucket {
         }
     }
 
-    fn extend_all(&self, target: &mut Vec<TxHash>) {
+    fn extend_all_with_budget(&self, target: &mut Vec<TxHash>, budget: &ValidityBudget) -> bool {
         match self {
-            Self::Flat(hashes) => target.extend(hashes.iter().copied()),
-            Self::Ordered(bucket) => bucket.extend_all(target),
+            Self::Flat(hashes) => extend_hashes_with_budget(hashes.iter(), target, budget),
+            Self::Ordered(bucket) => bucket.extend_all_with_budget(target, budget),
         }
     }
 
-    fn extend_affected(&self, old: U256, new: U256, target: &mut Vec<TxHash>) {
+    fn extend_affected_with_budget(
+        &self,
+        old: U256,
+        new: U256,
+        target: &mut Vec<TxHash>,
+        budget: &ValidityBudget,
+    ) -> bool {
         match self {
-            Self::Flat(hashes) => target.extend(hashes.iter().copied()),
-            Self::Ordered(bucket) => bucket.extend_affected(old, new, target),
+            Self::Flat(hashes) => extend_hashes_with_budget(hashes.iter(), target, budget),
+            Self::Ordered(bucket) => bucket.extend_affected_with_budget(old, new, target, budget),
         }
     }
 }
@@ -505,42 +585,59 @@ impl OrderedPredicateBucket {
         self.len -= usize::from(removed);
     }
 
-    fn extend_all(&self, target: &mut Vec<TxHash>) {
-        target.extend(
-            self.thresholds
-                .values()
-                .flat_map(BTreeMap::values)
-                .chain(self.equal.values().flat_map(U256Map::values))
-                .chain(self.not_equal.values())
-                .chain([&self.never, &self.overflow])
-                .flat_map(|hashes| hashes.iter().copied()),
-        );
+    fn extend_all_with_budget(&self, target: &mut Vec<TxHash>, budget: &ValidityBudget) -> bool {
+        let groups = self
+            .thresholds
+            .values()
+            .flat_map(BTreeMap::values)
+            .chain(self.equal.values().flat_map(U256Map::values))
+            .chain(self.not_equal.values())
+            .chain([&self.never, &self.overflow]);
+        for hashes in groups {
+            if !extend_hashes_with_budget(hashes.iter(), target, budget) {
+                return false;
+            }
+        }
+        true
     }
 
-    fn extend_affected(&self, old: U256, new: U256, target: &mut Vec<TxHash>) {
-        target.extend(self.overflow.iter().copied());
+    fn extend_affected_with_budget(
+        &self,
+        old: U256,
+        new: U256,
+        target: &mut Vec<TxHash>,
+        budget: &ValidityBudget,
+    ) -> bool {
+        if !extend_hashes_with_budget(self.overflow.iter(), target, budget) {
+            return false;
+        }
         for (mask, thresholds) in &self.thresholds {
             let old = old & *mask;
             let new = new & *mask;
             if old != new {
                 let (lower, upper) = if old < new { (old, new) } else { (new, old) };
-                for hashes in
-                    thresholds.range((Excluded(lower), Included(upper))).map(|(_, hashes)| hashes)
-                {
-                    target.extend(hashes.iter().copied());
+                for (_, hashes) in thresholds.range((Excluded(lower), Included(upper))) {
+                    if !extend_hashes_with_budget(hashes.iter(), target, budget) {
+                        return false;
+                    }
                 }
             }
         }
         for (mask, equal) in &self.equal {
-            if let Some(hashes) = equal.get(&(new & *mask)) {
-                target.extend(hashes.iter().copied());
+            if let Some(hashes) = equal.get(&(new & *mask))
+                && !extend_hashes_with_budget(hashes.iter(), target, budget)
+            {
+                return false;
             }
         }
         for (mask, hashes) in &self.not_equal {
-            if (old & *mask) != (new & *mask) {
-                target.extend(hashes.iter().copied());
+            if (old & *mask) != (new & *mask)
+                && !extend_hashes_with_budget(hashes.iter(), target, budget)
+            {
+                return false;
             }
         }
+        true
     }
 }
 
@@ -564,6 +661,22 @@ fn ordered_predicate(predicate: &ValidityPredicate) -> Option<(U256, OrderedPred
         ValidityOperator::NotEqual => OrderedPredicateKind::NotEqual,
     };
     Some((mask, kind))
+}
+
+/// Appends up to the budget's remaining root allowance from `hashes`, returning whether the
+/// whole iterator fit.
+fn extend_hashes_with_budget<'a>(
+    hashes: impl Iterator<Item = &'a TxHash>,
+    target: &mut Vec<TxHash>,
+    budget: &ValidityBudget,
+) -> bool {
+    for hash in hashes {
+        if !budget.charge_roots(1) {
+            return false;
+        }
+        target.push(*hash);
+    }
+    true
 }
 
 /// Returns the `mask` group, or `None` when it is absent and `groups` already holds
@@ -710,6 +823,8 @@ pub mod test_utils {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use alloy_primitives::{Address, B256, U256, map::B256Set};
     use revm::{
         database::{
@@ -724,7 +839,71 @@ mod tests {
         ValidityPredicateEvaluation, ValidityPredicateKey,
         test_utils::{ReadError, RecordingDatabase},
     };
-    use crate::{PredicateContext, ValidityConditions, ValidityOperator, ValidityPredicate};
+    use crate::{
+        MAX_KEYS_AND_MASKS_SCANNED, PredicateContext, ValidityBudget, ValidityConditions,
+        ValidityOperator, ValidityPredicate,
+    };
+
+    #[test]
+    fn unchanged_storage_slots_are_charged_before_filtering() {
+        let address = Address::with_last_byte(1);
+        let slot_count = MAX_KEYS_AND_MASKS_SCANNED as usize + 1;
+        let mut account = Account::default();
+        for slot in 0..slot_count {
+            account.storage.insert(
+                U256::from(slot),
+                EvmStorageSlot::new(U256::from(slot), Default::default()),
+            );
+        }
+        let state_budget = ValidityBudget::new(Duration::from_secs(60));
+        let index = ParkedPredicateIndex::<()>::new(1);
+        assert!(
+            index
+                .affected_by_state_with_budget(
+                    &EvmState::from_iter([(address, account)]),
+                    &state_budget,
+                )
+                .affected_transactions
+                .is_empty()
+        );
+        assert!(state_budget.is_exhausted(), "unchanged state slots are charged before filtering");
+
+        let mut transition =
+            TransitionAccount::<revm::database::StorageWithOriginalValues>::default();
+        for slot in 0..slot_count {
+            transition.storage.insert(U256::from(slot), StorageSlot::new(U256::from(slot)));
+        }
+        let transition_budget = ValidityBudget::new(Duration::from_secs(60));
+        assert!(
+            index
+                .affected_by_transitions_with_budget(
+                    &TransitionState::single(address, transition),
+                    &transition_budget,
+                )
+                .affected_transactions
+                .is_empty()
+        );
+        assert!(
+            transition_budget.is_exhausted(),
+            "unchanged transition slots are charged before filtering"
+        );
+    }
+
+    #[test]
+    fn exhausted_budget_scans_no_keys_or_masks() {
+        let address = Address::with_last_byte(1);
+        let hash = B256::with_last_byte(1);
+        let mut index = ParkedPredicateIndex::new(1);
+        index.park(hash, (), balance(address, ValidityOperator::Equal, 5));
+        let budget = ValidityBudget::new(Duration::from_secs(60));
+        budget.exhaust();
+        assert!(
+            index
+                .affected_by_state_with_budget(&changed_balance(address, 0, 5), &budget)
+                .affected_transactions
+                .is_empty()
+        );
+    }
 
     fn balance(address: Address, op: ValidityOperator, value: u64) -> ValidityPredicate {
         ValidityPredicate::Balance { address, op, value: U256::from(value) }

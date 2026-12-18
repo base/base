@@ -2,7 +2,13 @@
 //! snapshot of the build that owns its dormancy index, until a write or a block height can satisfy
 //! them.
 
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use alloy_eips::BlockNumHash;
 use alloy_primitives::{
@@ -11,7 +17,10 @@ use alloy_primitives::{
 };
 use revm::{database::TransitionState, state::EvmState};
 
-use crate::{ParkedPredicateIndex, ValidityOperator, ValidityPredicate, two_d_nonce_pool::LaneId};
+use crate::{
+    ParkedPredicateIndex, ValidityBudget, ValidityOperator, ValidityPredicate,
+    two_d_nonce_pool::LaneId,
+};
 
 /// The transactions a build left parked, each with the predicate it failed.
 pub type BuildParks = Vec<(TxHash, ValidityPredicate)>;
@@ -20,12 +29,17 @@ pub type BuildParks = Vec<(TxHash, ValidityPredicate)>;
 /// build ends unsealed.
 type FinishBuild = Box<dyn FnOnce(Option<(B256, BuildParks)>) + Send>;
 
+/// Set when a commit wake of one build did not run in full, so the build's dormancy index may hold
+/// transactions that build's commits satisfied.
+pub type MissedWake = Arc<AtomicBool>;
+
 /// One build's ownership of the validity pool's dormancy index, from
 /// `ParkableTransactionPool::begin_dormancy_build` until [`Self::seal`]. Dropping it unsealed, as a
 /// cancelled or failed build does, discards the index.
 pub struct DormancyBuild {
     id: u64,
     parked: BuildParks,
+    missed_wake: MissedWake,
     finish: Option<FinishBuild>,
 }
 
@@ -33,7 +47,17 @@ impl DormancyBuild {
     /// Build `id`'s ownership; `finish` receives the sealed block's hash with the build's parks, or
     /// `None` when the build is dropped unsealed.
     pub fn new(id: u64, finish: impl FnOnce(Option<(B256, BuildParks)>) + Send + 'static) -> Self {
-        Self { id, parked: Vec::new(), finish: Some(Box::new(finish)) }
+        Self {
+            id,
+            parked: Vec::new(),
+            missed_wake: MissedWake::default(),
+            finish: Some(Box::new(finish)),
+        }
+    }
+
+    /// The flag a commit wake of this build sets when it does not run in full.
+    pub fn missed_wake(&self) -> MissedWake {
+        Arc::clone(&self.missed_wake)
     }
 
     /// The build's id in the pool that started it.
@@ -47,9 +71,14 @@ impl DormancyBuild {
     }
 
     /// Records that the build sealed `block_hash`, which becomes the tip of the index, and makes
-    /// its parks dormant on top of it.
+    /// its parks dormant on top of it. If a commit wake of the build was missed, the index may
+    /// hold transactions the block satisfied, which no later write need wake, so it is discarded
+    /// instead, as for an unsealed build.
     pub fn seal(mut self, block_hash: B256) {
-        if let Some(finish) = self.finish.take() {
+        let Some(finish) = self.finish.take() else { return };
+        if self.missed_wake.load(Ordering::Relaxed) {
+            finish(None);
+        } else {
             finish(Some((block_hash, std::mem::take(&mut self.parked))));
         }
     }
@@ -68,6 +97,7 @@ impl std::fmt::Debug for DormancyBuild {
         f.debug_struct("DormancyBuild")
             .field("id", &self.id)
             .field("parked", &self.parked.len())
+            .field("missed_wake", &self.missed_wake.load(Ordering::Relaxed))
             .finish_non_exhaustive()
     }
 }
@@ -164,19 +194,35 @@ impl Dormancy {
         self.entries.drain().map(|(_, (slot, _))| slot).collect()
     }
 
-    /// The dormant transactions whose block-number blocker `block` satisfies.
-    pub(crate) fn released_by(&mut self, block: u64) -> Vec<TxHash> {
-        let pending = self.block_releases.split_off(&block.saturating_add(1));
-        std::mem::replace(&mut self.block_releases, pending).into_values().flatten().collect()
+    /// The dormant transactions whose block-number blocker `block` satisfies, as many as `budget`
+    /// allows, and whether that is all of them.
+    pub(crate) fn released_by(&self, block: u64, budget: &ValidityBudget) -> (Vec<TxHash>, bool) {
+        let mut released = Vec::new();
+        for hash in self.block_releases.range(..=block).flat_map(|(_, hashes)| hashes) {
+            if budget.is_exhausted() || !budget.charge_roots(1) {
+                return (released, false);
+            }
+            released.push(*hash);
+        }
+        (released, true)
     }
 
-    /// The dormant transactions a commit that wrote `state` may satisfy.
-    pub(crate) fn affected_by_state(&self, state: &EvmState) -> Vec<TxHash> {
-        self.index.affected_by_state(state).affected_transactions
+    /// The dormant transactions a commit that wrote `state` may satisfy, found
+    /// within `budget`.
+    pub(crate) fn affected_by_state(
+        &self,
+        state: &EvmState,
+        budget: &ValidityBudget,
+    ) -> Vec<TxHash> {
+        self.index.affected_by_state_with_budget(state, budget).affected_transactions
     }
 
-    /// The dormant transactions the writes `transitions` hold may satisfy.
-    pub(crate) fn affected_by_transitions(&self, transitions: &TransitionState) -> Vec<TxHash> {
-        self.index.affected_by_transitions(transitions).affected_transactions
+    /// The dormant transactions the writes `transitions` hold may satisfy, found within `budget`.
+    pub(crate) fn affected_by_transitions(
+        &self,
+        transitions: &TransitionState,
+        budget: &ValidityBudget,
+    ) -> Vec<TxHash> {
+        self.index.affected_by_transitions_with_budget(transitions, budget).affected_transactions
     }
 }

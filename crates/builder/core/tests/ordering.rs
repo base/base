@@ -230,13 +230,11 @@ async fn nonce_predicate_promotes_after_watched_sender_executes() -> eyre::Resul
     Ok(())
 }
 
-/// Once a payload build's validity-predicate evaluation time budget is exhausted, further
-/// validity-gated transactions are deferred without evaluation rather than checked, even when
-/// their predicate is already satisfied. An ordinary transaction is unaffected by the cutoff, so
-/// it is included in the same block while the higher-priority deferred transaction waits for the
-/// next build, whose budget starts fresh.
+/// A zero validity work budget is spent before any predicate is evaluated, so no validity-gated
+/// transaction is selected, even one whose predicate is already satisfied. Ordinary transactions
+/// are unaffected by the cutoff.
 #[tokio::test]
-async fn predicate_eval_hard_cutoff_defers_without_evaluating() -> eyre::Result<()> {
+async fn zero_predicate_eval_cutoff_selects_no_validity_transactions() -> eyre::Result<()> {
     let instance =
         LocalInstanceBuilder::new(BuilderConfig::for_tests().with_predicate_eval_hard_cutoff_ms(0))
             .install_ext::<BuilderApiExtension>(
@@ -323,15 +321,12 @@ async fn predicate_eval_hard_cutoff_defers_without_evaluating() -> eyre::Result<
             .collect::<Vec<_>>()
     };
 
-    // `first` is evaluated within budget and included immediately at its natural priority
-    // position. `deferred` has higher priority than `ordinary` but is skipped by the exhausted
-    // budget, so only `ordinary` (unaffected by the cutoff) joins it in this block.
     let block = driver.build_new_block().await?;
-    assert_eq!(included(block), [first_hash, ordinary_hash]);
+    assert_eq!(included(block), [ordinary_hash]);
 
-    // The next build starts with a fresh budget and includes the deferred transaction.
+    // Every build starts with the same zero budget, so the validity transactions stay out.
     let block = driver.build_new_block().await?;
-    assert_eq!(included(block), [deferred_hash]);
+    assert!(included(block).is_empty());
 
     Ok(())
 }

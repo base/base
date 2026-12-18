@@ -7,6 +7,7 @@
 mod pool;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use alloy_consensus::{Header, SignableTransaction, TxEip1559};
 use alloy_eips::eip2718::Encodable2718;
@@ -21,8 +22,8 @@ use base_execution_payload_builder::{
     payload::EthPayloadBuilderAttributes,
 };
 use base_execution_txpool::{
-    BasePooledTransaction, DormancyBuild, ParkableTransactionPool, ValidityOperator,
-    ValidityPredicate,
+    BasePooledTransaction, DEFAULT_VALIDITY_BUDGET_CUTOFF, DormancyBuild, ParkableTransactionPool,
+    ValidityBudget, ValidityOperator, ValidityPredicate,
 };
 use pool::BenchPool;
 use reth_basic_payload_builder::PayloadConfig;
@@ -133,13 +134,16 @@ impl Pool {
     ) -> (ParkableBestPayloadTransactions<BasePooledTransaction>, DormancyBuild) {
         // Each iteration starts at parent zero, off the previous iteration's sealed tip.
         let parent = B256::from(U256::from(block - 1));
+        let budget = ValidityBudget::shared(DEFAULT_VALIDITY_BUDGET_CUTOFF);
         let build = self
             .pool
-            .begin_dormancy_build(parent, block, Some(&TransitionState::default()))
+            .begin_dormancy_build(parent, block, Some(&TransitionState::default()), &budget)
             .expect("exclusive benchmark build");
         let best = self.pool.best_transactions_with_attributes_and_parking(
             BestTransactionsAttributes::new(0, None),
             Some(&build),
+            Duration::from_millis(2),
+            budget,
         );
         (ParkableBestPayloadTransactions::new(best), build)
     }
