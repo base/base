@@ -227,16 +227,24 @@ inclusion; dormancy only decides what the build sees.
   lane as the pool holds it then, including successors admitted or replaced after the build's
   snapshot. The writes made before selection (system calls, deposits) wake at build start.
 - **Wake by block number.** A block-number blocker wakes at the first block that satisfies it.
-- **Discard.** Every dormant transaction becomes ready again when a build starts on a parent other
-  than the tip, when the owning build ends without sealing, and on a reorg or a canonical block at
-  or past the tip's height that is not the tip. A reorg onto the tip keeps the index. A discard
-  while a build owns the index only forgets the tip: that build still wakes what it left out, and
-  its seal makes its own parks dormant, not what it carried from before the discard.
+- **Follow the canonical chain.** The canonical-state feed moves the tip along each committed
+  segment or reorg (`DormancyAdvance`), with the values every changed account and slot has on
+  the old and new tip. Each dormant transaction whose blocking predicate those values can flip
+  wakes; the rest still fail on the new tip because nothing they read changed. A reorg to a lower
+  height also wakes transactions blocked on a block number they must differ from. An advance
+  that does not start at the tip is ignored. While a build owns the index the advance still
+  applies, and that build's seal then leaves its own parks ready.
+- **Discard.** Every dormant transaction becomes ready again when a build starts on a parent
+  other than the tip. Such a build first waits up to `DORMANCY_TIP_WAIT` for the feed to move the
+  tip there, since reth sends a block's canonical state change before it starts the build on it.
+  An abandoned build and a reorg onto the tip keep the index.
 - **Removal.** Removing, replacing, evicting or mining a dormant transaction, or anything else
   that changes its lane's root, drops it from the index.
 
-`txpool.validity.dormant_transactions` gauges the index after each seal or discard, and
-`txpool.validity.dormancy_discards` counts discards of a non-empty index.
+`txpool.validity.dormant_transactions` gauges the index after each seal, advance or discard,
+`txpool.validity.dormancy_discards` counts discards of a non-empty index,
+`txpool.validity.dormancy_advances{outcome}` counts canonical moves, and
+`txpool.validity.dormancy_tip_waits{outcome}` counts builds that waited for the tip.
 
 ## Usage
 

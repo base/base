@@ -1,10 +1,14 @@
 //! Base transaction-pool wrapper that combines the reth protocol pool with a
 //! Base transaction 2D nonce sidecar and a separate validity pool.
 
-use std::{collections::HashMap, fmt, sync::Arc, time::Instant};
+use std::{
+    collections::HashMap,
+    fmt,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use alloy_eips::{
-    BlockNumHash,
     eip4844::{BlobAndProofV1, BlobAndProofV2, BlobCellsAndProofsV1},
     eip7594::{BlobCellMask, BlobTransactionSidecarVariant},
 };
@@ -15,7 +19,7 @@ use alloy_primitives::{
 use base_common_precompiles::NonceManagerStorage;
 use base_execution_base_tx::{FeeCheck, IntrinsicGas};
 use futures::StreamExt;
-use parking_lot::{Mutex, RwLock, RwLockWriteGuard};
+use parking_lot::{Condvar, Mutex, RwLock, RwLockWriteGuard};
 use reth_eth_wire_types::HandleMempoolData;
 use reth_execution_types::ChangedAccount;
 use reth_primitives_traits::Recovered;
@@ -39,11 +43,11 @@ use tokio::{
 use tracing::{debug, warn};
 
 use crate::{
-    Admission, BasePooledTx, BaseTransactionValidator, DormancyBuild, DormancyWake, FeeCaps,
-    GuardLimits, GuardMetrics, InvalidationCause, InvalidationKey, LimitRejection, MempoolGuard,
-    ParkableBestTransactions, ParkableTransactionPool, ParkedBestTransactions, PoolStore,
-    StateDiffInvalidation, UnixMillis, ValidityPoolFullReason, ValidityPoolLimits,
-    ValidityPoolMetrics, WokenLane,
+    Admission, BasePooledTx, BaseTransactionValidator, DormancyAdvance, DormancyBuild,
+    DormancyWake, FeeCaps, GuardLimits, GuardMetrics, InvalidationCause, InvalidationKey,
+    LimitRejection, MempoolGuard, ParkableBestTransactions, ParkableTransactionPool,
+    ParkedBestTransactions, PoolStore, StateDiffInvalidation, UnixMillis, ValidityPoolFullReason,
+    ValidityPoolLimits, ValidityPoolMetrics, WokenLane,
     best::{BridgedDescendants, MergeBestTransactions},
     two_d_nonce_pool::{
         Bid, InsertOutcome, LaneCursor, LaneId, LaneUpdate, SidecarLimits, TwoDNoncePool,
@@ -51,6 +55,10 @@ use crate::{
 };
 
 const SIDE_CAR_EVENT_CHANNEL_SIZE: usize = 1024;
+
+/// How long a build that starts off the dormancy tip waits for the canonical feed to move the tip
+/// to its parent before it discards the index.
+pub const DORMANCY_TIP_WAIT: Duration = Duration::from_millis(20);
 
 /// Guard records checked per canonical block by the rolling reconcile sweep, so
 /// per-block cost stays bounded however many Base transactions are resident.
@@ -191,6 +199,9 @@ pub struct BaseTransactionPool<
     /// Guard records the rolling reconcile sweep has yet to check, refilled
     /// from the guard once drained.
     reconcile_backlog: Arc<Mutex<Vec<TxHash>>>,
+    /// Counts dormancy tip moves from the canonical feed, and wakes a build waiting for the tip
+    /// to reach its parent.
+    dormancy_tip: Arc<(Mutex<u64>, Condvar)>,
 }
 
 impl<Client, S, Evm, T, O> fmt::Debug for BaseTransactionPool<Client, S, Evm, T, O>
@@ -226,6 +237,7 @@ where
             block_expiry: Arc::clone(&self.block_expiry),
             protocol_admission_lock: Arc::clone(&self.protocol_admission_lock),
             reconcile_backlog: Arc::clone(&self.reconcile_backlog),
+            dormancy_tip: Arc::clone(&self.dormancy_tip),
         }
     }
 }
@@ -274,6 +286,7 @@ where
             block_expiry: Arc::new(RwLock::new(crate::BlockExpiryIndex::new())),
             protocol_admission_lock: Arc::new(Mutex::new(B256Set::default())),
             reconcile_backlog: Arc::default(),
+            dormancy_tip: Arc::default(),
         };
         {
             let _admission_guard = pool.protocol_admission_lock.lock();
@@ -1844,6 +1857,41 @@ where
         .with_bridged_descendants(BridgedDescendants { next: bridged_next, read: Box::new(read) })
     }
 
+    /// Waits up to [`DORMANCY_TIP_WAIT`] for the canonical feed to move the dormancy tip to
+    /// `parent`. A build normally starts on the block this node just sealed, which already is
+    /// the tip; one on a block another node sealed starts as soon as that block's canonical
+    /// state change has reached the pool, which reth sends before it starts the build. Waiting
+    /// keeps the index instead of making every dormant transaction ready for that build.
+    fn await_dormancy_tip(&self, parent: B256) {
+        if self.validity.pool.read().is_dormancy_tip(parent) {
+            return;
+        }
+        let deadline = Instant::now() + DORMANCY_TIP_WAIT;
+        let (moves, moved) = &*self.dormancy_tip;
+        let mut generation = moves.lock();
+        let caught_up = loop {
+            if self.validity.pool.read().is_dormancy_tip(parent) {
+                break true;
+            }
+            if moved.wait_until(&mut generation, deadline).timed_out() {
+                break self.validity.pool.read().is_dormancy_tip(parent);
+            }
+        };
+        ValidityPoolMetrics::dormancy_tip_waits(if caught_up { "caught_up" } else { "timed_out" })
+            .increment(1);
+    }
+
+    /// Moves the validity pool's dormancy tip along the canonical chain by `advance`; see
+    /// [`DormancyAdvance`].
+    pub fn advance_validity_dormancy(&self, advance: &DormancyAdvance) {
+        let advanced = self.validity.pool.write().advance_dormancy(advance);
+        ValidityPoolMetrics::dormancy_advances(if advanced { "advanced" } else { "off_tip" })
+            .increment(1);
+        let (moves, moved) = &*self.dormancy_tip;
+        *moves.lock() += 1;
+        moved.notify_all();
+    }
+
     /// Wakes the dormant transactions a commit of build `build` that wrote
     /// `state` may satisfy, each followed by the rest of its lane's pending
     /// run and the standard transactions bridged behind it as the pool holds
@@ -1927,6 +1975,10 @@ where
 
     fn invalidate_all_tracked(&self, cause: InvalidationCause) -> usize {
         self.invalidate_all_tracked_transactions(cause).len()
+    }
+
+    fn advance_dormancy(&self, advance: &DormancyAdvance) {
+        self.advance_validity_dormancy(advance);
     }
 }
 
@@ -2669,6 +2721,9 @@ where
         block_number: u64,
         pre_selection: Option<&TransitionState>,
     ) -> Option<DormancyBuild> {
+        if pre_selection.is_some() {
+            self.await_dormancy_tip(parent);
+        }
         let build = self.validity.pool.write().begin_build(parent, block_number, pre_selection)?;
         let pool = Arc::clone(&self.validity.pool);
         Some(DormancyBuild::new(build, move |sealed| match sealed {
@@ -2813,10 +2868,6 @@ where
             self.sync_base_fee(update.pending_block_base_fee);
         }
         self.protocol_pool.on_canonical_state_change(update);
-        self.validity
-            .pool
-            .write()
-            .observe_canonical(BlockNumHash::new(block_number, block_hash), reorg);
         // `protocol_pool.on_canonical_state_change` has already advanced the
         // validator's head clock to this block.
         let now_ms = self.validator().validator().block_timestamp_ms();
@@ -9275,6 +9326,7 @@ mod tests {
     }
 
     mod dormancy {
+        use alloy_eips::BlockNumHash;
         use revm::{
             database::{AccountStatus, TransitionAccount, states::StorageSlot},
             state::{Account, AccountInfo, EvmStorageSlot},
@@ -9282,6 +9334,7 @@ mod tests {
         use rstest::rstest;
 
         use super::*;
+        use crate::AccountWrite;
 
         const CONTRACT: Address = Address::repeat_byte(0xc0);
         const SLOT: U256 = U256::from_limbs([1, 0, 0, 0]);
@@ -9317,6 +9370,31 @@ mod tests {
             let no_writes = TransitionState::default();
             pool.begin_dormancy_build(block_hash(number - 1), number, Some(&no_writes))
                 .expect("no other build owns the index")
+        }
+
+        /// Starts the owning build of block `number` on `parent`.
+        fn begin_on(pool: &IntegrationPool, parent: B256, number: u64) -> DormancyBuild {
+            let no_writes = TransitionState::default();
+            pool.begin_dormancy_build(parent, number, Some(&no_writes))
+                .expect("no other build owns the index")
+        }
+
+        /// The canonical move from `from` to `to` that changed `writes`.
+        fn advance(from: B256, to: BlockNumHash, writes: Vec<AccountWrite>) -> DormancyAdvance {
+            DormancyAdvance { from, to, writes }
+        }
+
+        /// `CONTRACT`'s `slot` moving from `old` to `new`.
+        fn slot_write(slot: U256, old: u64, new: u64) -> AccountWrite {
+            AccountWrite {
+                address: CONTRACT,
+                old_nonce: 0,
+                new_nonce: 0,
+                old_balance: U256::ZERO,
+                new_balance: U256::ZERO,
+                storage_destroyed: false,
+                slots: vec![(slot, U256::from(old), U256::from(new))],
+            }
         }
 
         /// Builds and seals block `number`, leaving `parked` parked.
@@ -9540,13 +9618,11 @@ mod tests {
             assert_eq!(commit_all(&mut best), vec![root, arrival]);
         }
 
-        /// A discard while a build owns the index leaves that build's wakes in place; its seal
-        /// makes its own parks dormant, not what it carried from before the discard.
-        #[rstest]
-        #[case::reorg(PoolUpdateKind::Reorg)]
-        #[case::canonical_block_off_the_tip(PoolUpdateKind::Commit)]
+        /// The canonical chain moving the tip while a build owns the index applies its wakes; the
+        /// build's seal then leaves its own parks ready, since they failed on a block the tip no
+        /// longer follows, and keeps what stayed dormant across the move.
         #[tokio::test]
-        async fn a_discard_mid_build_keeps_the_running_builds_wakes(#[case] kind: PoolUpdateKind) {
+        async fn an_advance_mid_build_keeps_the_index_and_drops_the_builds_parks() {
             let (pool, client) = build_integration_pool();
             let later = ValidityPredicate::BlockNumber {
                 op: ValidityOperator::GreaterThanOrEqual,
@@ -9560,15 +9636,17 @@ mod tests {
             let mut build = begin(&pool, 2);
             let mut best = snapshot(&pool, &build);
 
-            canonical_update(&pool, 1, Vec::new(), Vec::new(), kind);
+            // Another node's block 2 on the tip becomes canonical, writing nothing watched.
+            let foreign = BlockNumHash::new(2, B256::repeat_byte(0xf2));
+            pool.advance_validity_dormancy(&advance(block_hash(1), foreign, Vec::new()));
             best.wake_by_state(&slot_written(SLOT));
             assert_eq!(commit_all(&mut best), vec![woken]);
 
             build.park(woken, slot_is_one());
             build.seal(block_hash(2));
-            let next = offered(&pool, &begin(&pool, 3));
-            assert!(!next.contains(&woken), "the build's own park is dormant");
-            assert!(next.contains(&carried), "what it carried is not");
+            let next = offered(&pool, &begin_on(&pool, foreign.hash, 3));
+            assert!(next.contains(&woken), "the build's own park failed off the tip");
+            assert!(!next.contains(&carried), "what stayed dormant across the move");
         }
 
         #[tokio::test]
@@ -9587,43 +9665,118 @@ mod tests {
             assert!(!offered(&pool, &build).contains(&parked));
         }
 
+        #[tokio::test]
+        async fn a_build_on_another_parent_wakes_every_dormant_transaction() {
+            let (pool, client) = build_integration_pool();
+            let signer = funded_signer(&client);
+            let parked = add(&pool, gated(signed_1559(&signer, 0), slot_is_one())).await;
+            seal(&pool, 1, &[(parked, slot_is_one())]);
+
+            let other_parent = B256::repeat_byte(0xff);
+            let started = Instant::now();
+            let build = begin_on(&pool, other_parent, 2);
+            assert!(started.elapsed() >= DORMANCY_TIP_WAIT, "waits for the canonical feed first");
+            assert!(offered(&pool, &build).contains(&parked));
+        }
+
+        /// The index is kept when its tip stays the build parent, whatever else happens: an
+        /// abandoned build, or a canonical block or reorg the pool hears of without its diff.
         #[derive(Debug, Clone, Copy)]
-        enum Discard {
-            BuildOnAnotherParent,
+        enum Keep {
             AbandonedBuild,
             CanonicalBlockOffTheTip,
             Reorg,
         }
 
         #[rstest]
-        #[case::build_on_another_parent(Discard::BuildOnAnotherParent)]
-        #[case::abandoned_build(Discard::AbandonedBuild)]
-        #[case::canonical_block_off_the_tip(Discard::CanonicalBlockOffTheTip)]
-        #[case::reorg(Discard::Reorg)]
+        #[case::abandoned_build(Keep::AbandonedBuild)]
+        #[case::canonical_block_off_the_tip(Keep::CanonicalBlockOffTheTip)]
+        #[case::reorg(Keep::Reorg)]
         #[tokio::test]
-        async fn leaving_the_tip_wakes_every_dormant_transaction(#[case] discard: Discard) {
+        async fn a_build_on_the_tip_keeps_dormant_transactions_out(#[case] keep: Keep) {
             let (pool, client) = build_integration_pool();
             let signer = funded_signer(&client);
             let parked = add(&pool, gated(signed_1559(&signer, 0), slot_is_one())).await;
             seal(&pool, 1, &[(parked, slot_is_one())]);
 
-            match discard {
-                Discard::BuildOnAnotherParent => {
-                    let no_writes = TransitionState::default();
-                    let other_parent = B256::repeat_byte(0xff);
-                    let build = pool.begin_dormancy_build(other_parent, 2, Some(&no_writes));
-                    build.unwrap().seal(block_hash(2));
-                }
-                Discard::AbandonedBuild => drop(begin(&pool, 2)),
-                Discard::CanonicalBlockOffTheTip => commit_block(&pool, 1, Vec::new(), Vec::new()),
-                Discard::Reorg => {
+            match keep {
+                Keep::AbandonedBuild => drop(begin(&pool, 2)),
+                Keep::CanonicalBlockOffTheTip => commit_block(&pool, 1, Vec::new(), Vec::new()),
+                Keep::Reorg => {
                     canonical_update(&pool, 0, Vec::new(), Vec::new(), PoolUpdateKind::Reorg);
                 }
             }
 
-            let next = if matches!(discard, Discard::BuildOnAnotherParent) { 3 } else { 2 };
-            let build = begin(&pool, next);
-            assert!(offered(&pool, &build).contains(&parked));
+            assert!(!offered(&pool, &begin(&pool, 2)).contains(&parked));
+        }
+
+        /// A dormant transaction blocked on `SLOT` wakes when the canonical chain moves the tip
+        /// across a write to it, and stays dormant across a write elsewhere.
+        #[rstest]
+        #[case::its_slot(SLOT, true)]
+        #[case::another_slot(OTHER_SLOT, false)]
+        #[tokio::test]
+        async fn a_canonical_advance_wakes_only_what_its_writes_affect(
+            #[case] slot: U256,
+            #[case] wakes: bool,
+        ) {
+            let (pool, client) = build_integration_pool();
+            let signer = funded_signer(&client);
+            let parked = add(&pool, gated(signed_1559(&signer, 0), slot_is_one())).await;
+            seal(&pool, 1, &[(parked, slot_is_one())]);
+
+            let foreign = BlockNumHash::new(2, B256::repeat_byte(0xf2));
+            pool.advance_validity_dormancy(&advance(
+                block_hash(1),
+                foreign,
+                vec![slot_write(slot, 0, 1)],
+            ));
+
+            let build = begin_on(&pool, foreign.hash, 3);
+            assert_eq!(offered(&pool, &build).contains(&parked), wakes);
+        }
+
+        /// An advance that does not start at the tip leaves the index at its tip, so a build on
+        /// the advance's block cannot keep it.
+        #[tokio::test]
+        async fn an_advance_off_the_tip_is_ignored() {
+            let (pool, client) = build_integration_pool();
+            let signer = funded_signer(&client);
+            let parked = add(&pool, gated(signed_1559(&signer, 0), slot_is_one())).await;
+            seal(&pool, 1, &[(parked, slot_is_one())]);
+
+            let foreign = BlockNumHash::new(3, B256::repeat_byte(0xf3));
+            pool.advance_validity_dormancy(&advance(B256::repeat_byte(0xf2), foreign, Vec::new()));
+            assert!(!offered(&pool, &begin(&pool, 2)).contains(&parked), "still at the tip");
+        }
+
+        /// A reorg back to a lower height can satisfy a block number a dormant transaction must
+        /// differ from, so it wakes those even without a state write.
+        #[tokio::test]
+        async fn a_reorg_to_a_lower_height_wakes_not_equal_block_numbers() {
+            let (pool, client) = build_integration_pool();
+            let signer = funded_signer(&client);
+            let not_three = ValidityPredicate::BlockNumber {
+                op: ValidityOperator::NotEqual,
+                value: U256::from(3),
+            };
+            let at_least = ValidityPredicate::BlockNumber {
+                op: ValidityOperator::GreaterThanOrEqual,
+                value: U256::from(100),
+            };
+            let differs = add(&pool, gated(signed_1559(&signer, 0), not_three.clone())).await;
+            let later =
+                add(&pool, gated(signed_1559(&funded_signer(&client), 0), at_least.clone()));
+            let later = later.await;
+            seal(&pool, 1, &[]);
+            seal(&pool, 2, &[]);
+            seal(&pool, 3, &[(differs, not_three), (later, at_least)]);
+
+            let fork = BlockNumHash::new(1, B256::repeat_byte(0xf1));
+            pool.advance_validity_dormancy(&advance(block_hash(3), fork, Vec::new()));
+            let offered = offered(&pool, &begin_on(&pool, fork.hash, 2));
+            assert!(offered.contains(&differs));
+            assert!(!offered.contains(&later));
         }
 
         #[rstest]
