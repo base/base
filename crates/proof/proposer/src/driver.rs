@@ -35,9 +35,6 @@ pub struct DriverConfig {
     pub poll_interval: Duration,
     /// Maximum number of concurrent RPC calls during the recovery scan.
     pub recovery_scan_concurrency: NonZeroUsize,
-    /// Optional maximum duration for a single inline submit (validation + L1
-    /// transaction). `None` disables the outer pipeline timeout.
-    pub submit_timeout: Option<Duration>,
     /// Game type ID for `AggregateVerifier` dispute games.
     ///
     /// The proposal intervals are deliberately absent: they change at the Denim
@@ -62,7 +59,6 @@ impl Default for DriverConfig {
         Self {
             poll_interval: Duration::from_secs(12),
             recovery_scan_concurrency: Self::DEFAULT_RECOVERY_SCAN_CONCURRENCY,
-            submit_timeout: None,
             game_type: 0,
             proposer_address: Address::ZERO,
             anchor_state_registry_address: Address::ZERO,
@@ -240,11 +236,8 @@ mod tests {
             Arc::new(MockAggregateVerifier::default().client());
         let output_proposer: Arc<dyn crate::OutputProposer> =
             Arc::new(MockOutputProposer::default());
-        let config = DriverConfig {
-            poll_interval: Duration::from_secs(3600),
-            submit_timeout: Some(std::time::Duration::from_secs(60)),
-            ..Default::default()
-        };
+        let config =
+            DriverConfig { poll_interval: Duration::from_secs(3600), ..Default::default() };
         let intervals = test_fixed_interval_resolver(512, 512);
 
         let proof_dispatcher = ProofDispatcher::new(
@@ -279,7 +272,6 @@ mod tests {
             Arc::clone(&rollup),
             proof_submitter,
             intervals,
-            config.submit_timeout,
             config.proposer_address,
         );
         let pipeline =

@@ -33,6 +33,7 @@ use metrics_util::{
     MetricKind,
     debugging::{DebugValue, DebuggingRecorder},
 };
+use tokio::sync::Notify;
 
 use crate::{
     error::ProposerError,
@@ -526,6 +527,8 @@ impl ProofRequesterProvider for MockProofRequester {
 pub struct MockOutputProposer {
     /// Number of `propose_output()` calls.
     pub created: Mutex<u32>,
+    /// Init bond values passed to `propose_output()`.
+    pub init_bonds: Mutex<Vec<U256>>,
     /// Game addresses passed to `verify_proposal_proof()`.
     pub verified: Mutex<Vec<Address>>,
     /// Error returned by the next `propose_output` call.
@@ -548,8 +551,10 @@ impl OutputProposer for MockOutputProposer {
         _proposal: &Proposal,
         _parent_address: Address,
         _intermediate_roots: &[B256],
+        init_bond: U256,
     ) -> Result<ProposalOutcome, ProposerError> {
         *self.created.lock().unwrap() += 1;
+        self.init_bonds.lock().unwrap().push(init_bond);
         if let Some(error) = self.create_error.lock().unwrap().take() {
             return Err(error);
         }
@@ -565,6 +570,53 @@ impl OutputProposer for MockOutputProposer {
         if let Some(error) = self.verify_error.lock().unwrap().take() {
             return Err(error);
         }
+        Ok(ProposalOutcome::Submitted)
+    }
+}
+
+/// Output proposer fake that signals entry and waits on a release gate before completing.
+///
+/// Hand-rolled instead of `mockall::automock` because cancel-safety tests pause inside
+/// `propose_output` while cancelling the pipeline/collector concurrently and then release
+/// the gate to verify the in-flight send finishes cleanly without being dropped.
+#[derive(Debug, Default)]
+pub struct BlockingOutputProposer {
+    /// Notified once `propose_output()` begins executing.
+    pub entered: Notify,
+    /// Released by the test to let `propose_output()` complete.
+    pub release: Notify,
+    /// Number of `propose_output()` calls started.
+    pub started: AtomicUsize,
+    /// Number of `propose_output()` calls that ran to completion.
+    pub completed: AtomicUsize,
+    /// Optional error returned when `propose_output()` completes.
+    pub result_error: Mutex<Option<ProposerError>>,
+}
+
+#[async_trait]
+impl OutputProposer for BlockingOutputProposer {
+    async fn propose_output(
+        &self,
+        _proposal: &Proposal,
+        _parent_address: Address,
+        _intermediate_roots: &[B256],
+        _init_bond: U256,
+    ) -> Result<ProposalOutcome, ProposerError> {
+        self.started.fetch_add(1, Ordering::SeqCst);
+        self.entered.notify_waiters();
+        self.release.notified().await;
+        self.completed.fetch_add(1, Ordering::SeqCst);
+        if let Some(error) = self.result_error.lock().unwrap().take() {
+            return Err(error);
+        }
+        Ok(ProposalOutcome::Submitted)
+    }
+
+    async fn verify_proposal_proof(
+        &self,
+        _game_address: Address,
+        _proposal: &Proposal,
+    ) -> Result<ProposalOutcome, ProposerError> {
         Ok(ProposalOutcome::Submitted)
     }
 }
