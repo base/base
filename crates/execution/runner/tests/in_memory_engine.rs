@@ -235,6 +235,7 @@ async fn seal_one_block(denim: bool, no_tx_pool: bool) -> Result<()> {
     assert_eq!(typed, json);
 
     let canonical = ForkchoiceState { safe_block_hash: parent_hash, ..unknown_safe };
+    let attributes_timestamp = attributes.payload_attributes.timestamp;
     let unsupported = BasePayloadAttributes {
         payload_attributes: PayloadAttributes {
             timestamp: attributes.payload_attributes.timestamp + BLOCK_TIME_SECONDS,
@@ -249,13 +250,20 @@ async fn seal_one_block(denim: bool, no_tx_pool: bool) -> Result<()> {
 
     // Consensus resets on an `INVALID` forkchoice status, which reports an invalid head, so
     // derived transactions the fault proof rejects must never produce it. Bytes that do not
-    // decode fail the request as invalid params.
+    // decode fail the request as invalid params. After Denim, block 2 keeps block 1's second
+    // and carries its BaseTime deposit at index 1, so the tested transaction follows it.
+    let mut block_2_transactions = vec![L1_BLOCK_INFO_DEPOSIT_TX];
+    if denim {
+        block_2_transactions
+            .push(BaseTimeUpdateTx::new(400)?.into_deposit_tx(2).encoded_2718().into());
+    }
     let with_transaction = |tx: Bytes| BasePayloadAttributes {
         payload_attributes: PayloadAttributes {
+            timestamp: attributes_timestamp + if denim { 0 } else { BLOCK_TIME_SECONDS },
             target_gas_limit: None,
             ..unsupported.payload_attributes.clone()
         },
-        transactions: Some(vec![L1_BLOCK_INFO_DEPOSIT_TX, tx]),
+        transactions: Some([block_2_transactions.as_slice(), &[tx]].concat()),
         no_tx_pool: Some(true),
         ..unsupported.clone()
     };
