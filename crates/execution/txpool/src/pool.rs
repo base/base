@@ -4,7 +4,7 @@
 use std::{
     collections::HashMap,
     fmt,
-    sync::Arc,
+    sync::{Arc, atomic::AtomicU64},
     time::{Duration, Instant},
 };
 
@@ -305,6 +305,7 @@ where
             .with_limits(limits.resolve(config))
             .with_protocol_nonce_lanes()
             .with_classification()
+            .with_ready_index()
     }
 
     /// Gives the lane stores `base_fee`, which ranks their eviction candidates.
@@ -1815,6 +1816,7 @@ where
         &self,
         attributes: BestTransactionsAttributes,
         skip_dormant: bool,
+        gas_left: Option<Arc<AtomicU64>>,
     ) -> MergeBestTransactions<T, O> {
         let base_fee = attributes.basefee;
         // The lane bookkeeping the merge relies on (anchors, shared lanes) and
@@ -1830,8 +1832,8 @@ where
             let sidecar = self.sidecar.pool.read();
             let validity = self.validity.pool.read();
             (
-                sidecar.best_transactions(self.ordering.clone(), base_fee, false),
-                validity.best_transactions(self.ordering.clone(), base_fee, skip_dormant),
+                sidecar.best_transactions(self.ordering.clone(), base_fee, false, None),
+                validity.best_transactions(self.ordering.clone(), base_fee, skip_dormant, gas_left),
                 validity.lanes_ahead_of_state().clone(),
                 validity.shared_lanes_pending_end().collect(),
                 Instant::now(),
@@ -2274,14 +2276,14 @@ where
             block_info.pending_basefee,
             block_info.pending_blob_fee.map(|fee| u64::try_from(fee).unwrap_or(u64::MAX)),
         );
-        Box::new(self.merged_best_transactions(best_transactions_attributes, false))
+        Box::new(self.merged_best_transactions(best_transactions_attributes, false, None))
     }
 
     fn best_transactions_with_attributes(
         &self,
         best_transactions_attributes: BestTransactionsAttributes,
     ) -> Box<dyn BestTransactions<Item = Arc<ValidPoolTransaction<Self::Transaction>>>> {
-        Box::new(self.merged_best_transactions(best_transactions_attributes, false))
+        Box::new(self.merged_best_transactions(best_transactions_attributes, false, None))
     }
 
     fn pending_transactions(&self) -> Vec<Arc<ValidPoolTransaction<Self::Transaction>>> {
@@ -2705,7 +2707,10 @@ where
         dormancy: Option<&DormancyBuild>,
     ) -> Box<dyn ParkableBestTransactions<Self::Transaction>> {
         let base_fee = attributes.basefee;
-        let mut merged = self.merged_best_transactions(attributes, dormancy.is_some());
+        // Only the owning build walks the ready index, which skips what its block cannot fit.
+        let gas_left = dormancy.map(|_| Arc::new(AtomicU64::new(u64::MAX)));
+        let mut merged =
+            self.merged_best_transactions(attributes, dormancy.is_some(), gas_left.clone());
         // Snapshot every store, reth's included, so a transaction that arrives
         // mid-build waits for the next build instead of joining this one, unless
         // it follows a dormant transaction a commit wakes.
@@ -2716,7 +2721,8 @@ where
         });
         Box::new(
             ParkedBestTransactions::new(merged, self.ordering.clone(), base_fee)
-                .with_dormancy_wake(wake),
+                .with_dormancy_wake(wake)
+                .with_gas_left(gas_left),
         )
     }
 

@@ -56,6 +56,7 @@ hostname.workspace = true
 thiserror.workspace = true
 async-trait.workspace = true
 derive_more.workspace = true
+imbl.workspace = true
 rayon.workspace = true
 parking_lot.workspace = true
 tokio-stream.workspace = true

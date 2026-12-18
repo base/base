@@ -1276,6 +1276,8 @@ where
                 );
                 break;
             }
+            // Lets the pool leave out candidates the block can no longer fit.
+            best_txs.limit_gas(block_gas_limit.saturating_sub(info.cumulative_gas_used));
             let Some(pooled) = best_txs.next(()) else { break };
             let tx = &pooled.transaction;
             if self.cancel.is_cancelled() {

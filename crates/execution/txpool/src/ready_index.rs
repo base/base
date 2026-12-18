@@ -1,0 +1,579 @@
+//! The validity pool's ready transactions in priority order, kept across builds so a build's
+//! snapshot costs nothing per transaction.
+//!
+//! A build used to copy every ready lane into a heap, which at a million ready transactions cost
+//! more than the build itself. The index instead keeps ready lane heads in persistent ordered
+//! maps; a snapshot clones their roots, and the build walks them lazily, so it only touches the
+//! transactions it actually considers.
+//!
+//! Priorities depend on the block's base fee, which changes between builds, so the maps are keyed
+//! by base-fee-independent upper bounds of [`UnifiedTipOrdering`](crate::UnifiedTipOrdering)
+//! priorities instead:
+//!
+//! - **Uncapped**: a head whose priority fee fits under its fee cap at the pool's base fee, or a
+//!   backed coinbase tip, keyed by that bid. Its priority at any base fee is at most the bid.
+//! - **Capped**: every other head, keyed by its fee cap. Its priority at base fee `b` is at most
+//!   `max_fee - b`, so the order of fee caps is the order of the bounds at every base fee.
+//!
+//! [`ReadyIndexBest`] merges both maps by bound and takes a head only once its real priority at
+//! the build's base fee is at least every remaining bound, so it yields exactly the order a
+//! full snapshot sorted by real priority would. Keying each head by its tier at the pool's base
+//! fee keeps the bounds tight, so few heads are taken out of order.
+//!
+//! Each tier is further split by the head's gas limit into [`GAS_BUCKETS`]. A build tells the
+//! walk how much gas its block has left; a bucket whose smallest gas limit exceeds that holds
+//! only heads the block would reject, so the walk drops it whole instead of visiting each.
+
+use std::{
+    cmp::Reverse,
+    collections::BinaryHeap,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering as AtomicOrdering},
+    },
+    time::Instant,
+};
+
+use alloy_primitives::{
+    B256, TxHash, U256,
+    map::{HashMap, HashSet},
+};
+use imbl::OrdMap;
+use reth_transaction_pool::{
+    BestTransactions, Priority, TransactionOrdering, ValidPoolTransaction,
+    error::InvalidPoolTransactionError,
+};
+
+use crate::{
+    BaseOrdering, BasePooledTx, BestTransactionPriority, UnifiedTipOrdering, UnifiedTipPriority,
+    best::MergeSource, two_d_nonce_pool::LaneId,
+};
+
+/// The smallest gas limit of each gas bucket, ascending: geometric steps of a quarter from the
+/// smallest Base transaction, with one boundary at a plain transfer's 21 000.
+pub const GAS_BUCKETS: [u64; 40] = {
+    let mut bounds = [0u64; 40];
+    bounds[1] = 12_000;
+    bounds[2] = 15_000;
+    bounds[3] = 18_750;
+    bounds[4] = 21_000;
+    let mut index = 5;
+    while index < 40 {
+        bounds[index] = bounds[index - 1] + bounds[index - 1] / 4;
+        index += 1;
+    }
+    bounds
+};
+
+/// The gas bucket a head with `gas_limit` belongs to.
+pub(crate) const fn gas_bucket(gas_limit: u64) -> usize {
+    let mut bucket = GAS_BUCKETS.len() - 1;
+    while GAS_BUCKETS[bucket] > gas_limit {
+        bucket -= 1;
+    }
+    bucket
+}
+
+/// What a ready entry stands for: a lane's pending run, or one nonce-free transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ReadyId {
+    /// A lane, by `(sender, nonce key)`.
+    Lane(LaneId),
+    /// A nonce-free transaction, by replay id.
+    NonceFree(B256),
+}
+
+/// A ready lane's pending run as the pool held it: its head and the members behind it.
+#[derive(Debug)]
+pub struct ReadyRun<T: BasePooledTx> {
+    /// What the run belongs to.
+    pub id: ReadyId,
+    /// The first member, which the index orders by.
+    pub head: Arc<ValidPoolTransaction<T>>,
+    /// The members after the head, in nonce order.
+    pub tail: Vec<Arc<ValidPoolTransaction<T>>>,
+}
+
+impl<T: BasePooledTx> ReadyRun<T> {
+    /// Whether `self` holds exactly the same transactions as `other`.
+    fn same_members(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.head, &other.head)
+            && self.tail.len() == other.tail.len()
+            && self.tail.iter().zip(&other.tail).all(|(a, b)| Arc::ptr_eq(a, b))
+    }
+}
+
+/// An uncapped head's key: the bid it cannot exceed at any base fee.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct UncappedKey {
+    bid: UnifiedTipPriority,
+    timestamp: Reverse<Instant>,
+    hash: TxHash,
+}
+
+/// A capped head's key: its fee cap, which orders `max_fee - b` at every base fee `b`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CappedKey {
+    max_fee: u128,
+    predicates: Reverse<u32>,
+    timestamp: Reverse<Instant>,
+    hash: TxHash,
+}
+
+/// Where a ready entry is keyed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Placement {
+    Uncapped(UncappedKey),
+    Capped(CappedKey),
+}
+
+impl Placement {
+    /// The placement of a head at the pool's `base_fee`, mirroring
+    /// [`UnifiedTipOrdering`](crate::UnifiedTipOrdering).
+    fn of<T: BasePooledTx>(head: &ValidPoolTransaction<T>, base_fee: u64) -> Self {
+        let transaction = &head.transaction;
+        let predicates = transaction.validity_conditions().len();
+        let timestamp = Reverse(head.timestamp);
+        let hash = *head.hash();
+        if let Some(tip) = transaction.coinbase_tip().filter(|_| transaction.coinbase_tip_backed())
+        {
+            let bid = UnifiedTipPriority::new(tip, transaction.gas_limit(), predicates);
+            return Self::Uncapped(UncappedKey { bid, timestamp, hash });
+        }
+        let max_fee = transaction.max_fee_per_gas();
+        // Without a separate priority fee the whole margin above the base fee is the tip, which
+        // the base fee therefore always caps.
+        let priority_fee = transaction.max_priority_fee_per_gas().unwrap_or(u128::MAX);
+        let uncapped =
+            max_fee.checked_sub(u128::from(base_fee)).is_some_and(|margin| priority_fee <= margin);
+        if uncapped {
+            let bid = UnifiedTipPriority::new(U256::from(priority_fee), 1, predicates);
+            Self::Uncapped(UncappedKey { bid, timestamp, hash })
+        } else {
+            let predicates = Reverse(u32::try_from(predicates).unwrap_or(u32::MAX));
+            Self::Capped(CappedKey { max_fee, predicates, timestamp, hash })
+        }
+    }
+}
+
+/// One index entry: a run, its placement and its gas bucket.
+#[derive(Debug)]
+struct Indexed<T: BasePooledTx> {
+    run: Arc<ReadyRun<T>>,
+    placement: Placement,
+    bucket: usize,
+}
+
+type Uncapped<T> = OrdMap<UncappedKey, Arc<ReadyRun<T>>>;
+type Capped<T> = OrdMap<CappedKey, Arc<ReadyRun<T>>>;
+
+/// The validity pool's ready runs, ordered by priority upper bounds; see the module docs.
+#[derive(Debug)]
+pub struct ReadyIndex<T: BasePooledTx> {
+    uncapped: Vec<Uncapped<T>>,
+    capped: Vec<Capped<T>>,
+    entries: HashMap<ReadyId, Indexed<T>>,
+    base_fee: u64,
+}
+
+impl<T: BasePooledTx> Default for ReadyIndex<T> {
+    fn default() -> Self {
+        Self {
+            uncapped: vec![OrdMap::new(); GAS_BUCKETS.len()],
+            capped: vec![OrdMap::new(); GAS_BUCKETS.len()],
+            entries: HashMap::default(),
+            base_fee: 0,
+        }
+    }
+}
+
+impl<T: BasePooledTx> ReadyIndex<T> {
+    /// Whether `ordering` ranks the way the ready index's bounds assume:
+    /// [`BaseOrdering::CoinbaseTip`], whose priorities are [`UnifiedTipOrdering`]'s.
+    pub fn indexes<O: TransactionOrdering<Transaction = T>>(ordering: &O) -> bool {
+        (ordering as &dyn std::any::Any)
+            .downcast_ref::<BaseOrdering<T>>()
+            .is_some_and(|ordering| matches!(ordering, BaseOrdering::CoinbaseTip(_)))
+    }
+
+    /// The number of ready runs.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether no run is ready.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Records the pool's base fee, which places runs indexed from now on. Runs placed at an
+    /// earlier one stay where they are: their keys remain upper bounds, only looser.
+    pub const fn set_base_fee(&mut self, base_fee: u64) {
+        self.base_fee = base_fee;
+    }
+
+    /// Makes `run` the ready run of its id, replacing what the id held, unless that already is the
+    /// same run in the same place.
+    pub fn set(&mut self, run: ReadyRun<T>) {
+        let placement = Placement::of(&run.head, self.base_fee);
+        let bucket = gas_bucket(run.head.transaction.gas_limit());
+        if let Some(existing) = self.entries.get(&run.id)
+            && existing.run.same_members(&run)
+            && existing.placement == placement
+            && existing.bucket == bucket
+        {
+            return;
+        }
+        let id = run.id;
+        self.remove(&id);
+        let run = Arc::new(run);
+        match &placement {
+            Placement::Uncapped(key) => self.uncapped[bucket].insert(key.clone(), Arc::clone(&run)),
+            Placement::Capped(key) => self.capped[bucket].insert(key.clone(), Arc::clone(&run)),
+        };
+        self.entries.insert(id, Indexed { run, placement, bucket });
+    }
+
+    /// Removes the ready run of `id`, if any.
+    pub fn remove(&mut self, id: &ReadyId) {
+        let Some(indexed) = self.entries.remove(id) else { return };
+        match indexed.placement {
+            Placement::Uncapped(key) => self.uncapped[indexed.bucket].remove(&key),
+            Placement::Capped(key) => self.capped[indexed.bucket].remove(&key),
+        };
+    }
+
+    /// Whether `id` holds exactly the members of `run`.
+    pub fn holds(&self, id: &ReadyId, run: &ReadyRun<T>) -> bool {
+        self.entries.get(id).is_some_and(|indexed| indexed.run.same_members(run))
+    }
+
+    /// A snapshot iterator yielding the ready runs in priority order at `base_fee`. A build
+    /// stores its block's remaining gas in `gas_left`, if given, so the walk can drop buckets the
+    /// block can no longer fit.
+    pub fn best(&self, base_fee: u64, gas_left: Option<Arc<AtomicU64>>) -> ReadyIndexBest<T> {
+        let mut best = ReadyIndexBest {
+            uncapped: self.uncapped.clone(),
+            capped: self.capped.clone(),
+            uncapped_below: vec![None; GAS_BUCKETS.len()],
+            capped_below: vec![None; GAS_BUCKETS.len()],
+            heads: BinaryHeap::new(),
+            taken: BinaryHeap::new(),
+            runs: Vec::new(),
+            lanes: HashMap::default(),
+            held: HashSet::default(),
+            ordering: UnifiedTipOrdering::default(),
+            base_fee,
+            gas_left,
+        };
+        for bucket in 0..GAS_BUCKETS.len() {
+            best.load(Tier::Uncapped, bucket);
+            best.load(Tier::Capped, bucket);
+        }
+        best
+    }
+}
+
+/// The two maps of a gas bucket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Tier {
+    Uncapped,
+    Capped,
+}
+
+/// The next head of one map, by its upper bound at the build's base fee.
+#[derive(Debug)]
+struct MapHead<T: BasePooledTx> {
+    bound: BestTransactionPriority<UnifiedTipPriority>,
+    tier: Tier,
+    bucket: usize,
+    run: Arc<ReadyRun<T>>,
+}
+
+impl<T: BasePooledTx> PartialEq for MapHead<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+
+impl<T: BasePooledTx> Eq for MapHead<T> {}
+
+impl<T: BasePooledTx> PartialOrd for MapHead<T> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<T: BasePooledTx> Ord for MapHead<T> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (&self.bound, self.tier, self.bucket).cmp(&(&other.bound, other.tier, other.bucket))
+    }
+}
+
+/// A run being walked by [`ReadyIndexBest`].
+#[derive(Debug)]
+struct Walk<T: BasePooledTx> {
+    run: Arc<ReadyRun<T>>,
+    /// Members yielded so far: `0` means the head is next.
+    next: usize,
+    invalidated: bool,
+    held: bool,
+    /// The member waiting for the lane's release while it is held.
+    waiting: Option<BestTransactionPriority<UnifiedTipPriority>>,
+}
+
+impl<T: BasePooledTx> Walk<T> {
+    fn member(&self, index: usize) -> Option<&Arc<ValidPoolTransaction<T>>> {
+        match index {
+            0 => Some(&self.run.head),
+            n => self.run.tail.get(n - 1),
+        }
+    }
+}
+
+/// Snapshot iterator over a [`ReadyIndex`]; see the module docs. It holds the same contract as
+/// the full-snapshot iterator it replaces: each lane in nonce order, a held lane waits for its
+/// release, and an invalidated lane yields nothing more. Lanes whose head the block's remaining
+/// gas cannot fit are left out, as the block would reject them.
+#[derive(Debug)]
+pub struct ReadyIndexBest<T: BasePooledTx> {
+    uncapped: Vec<Uncapped<T>>,
+    capped: Vec<Capped<T>>,
+    /// Exclusive upper ends of the keys still to visit in each map.
+    uncapped_below: Vec<Option<UncappedKey>>,
+    capped_below: Vec<Option<CappedKey>>,
+    /// The next head of every map that has one.
+    heads: BinaryHeap<MapHead<T>>,
+    /// Members taken from the maps or released from a lane, by their real priority.
+    taken: BinaryHeap<(BestTransactionPriority<UnifiedTipPriority>, usize, usize)>,
+    runs: Vec<Walk<T>>,
+    /// Walked lanes, by id, for invalidation and holds.
+    lanes: HashMap<LaneId, usize>,
+    /// Lanes held before their run was reached.
+    held: HashSet<LaneId>,
+    ordering: UnifiedTipOrdering<T>,
+    base_fee: u64,
+    /// The block's remaining gas, as the build last reported it.
+    gas_left: Option<Arc<AtomicU64>>,
+}
+
+impl<T: BasePooledTx> ReadyIndexBest<T> {
+    fn priority(
+        &self,
+        transaction: &Arc<ValidPoolTransaction<T>>,
+    ) -> BestTransactionPriority<UnifiedTipPriority> {
+        BestTransactionPriority::new(&self.ordering, transaction, self.base_fee)
+    }
+
+    /// The upper bound of an uncapped head at the build's base fee.
+    const fn uncapped_bound(key: &UncappedKey) -> BestTransactionPriority<UnifiedTipPriority> {
+        BestTransactionPriority::from_parts(Priority::Value(key.bid), key.timestamp.0, key.hash)
+    }
+
+    /// The upper bound of a capped head at the build's base fee: its whole margin as the tip.
+    fn capped_bound(&self, key: &CappedKey) -> BestTransactionPriority<UnifiedTipPriority> {
+        let priority =
+            key.max_fee.checked_sub(u128::from(self.base_fee)).map_or(Priority::None, |margin| {
+                Priority::Value(UnifiedTipPriority::new(
+                    U256::from(margin),
+                    1,
+                    key.predicates.0 as usize,
+                ))
+            });
+        BestTransactionPriority::from_parts(priority, key.timestamp.0, key.hash)
+    }
+
+    /// Loads the next head of one map into `heads`.
+    fn load(&mut self, tier: Tier, bucket: usize) {
+        match tier {
+            Tier::Uncapped => {
+                let map = &self.uncapped[bucket];
+                let next = self.uncapped_below[bucket]
+                    .as_ref()
+                    .map_or_else(
+                        || map.iter().next_back(),
+                        |below| map.range(..below.clone()).next_back(),
+                    )
+                    .map(|(key, run)| (key.clone(), Arc::clone(run)));
+                if let Some((key, run)) = next {
+                    let bound = Self::uncapped_bound(&key);
+                    self.uncapped_below[bucket] = Some(key);
+                    self.heads.push(MapHead { bound, tier, bucket, run });
+                }
+            }
+            Tier::Capped => {
+                let map = &self.capped[bucket];
+                let next = self.capped_below[bucket]
+                    .as_ref()
+                    .map_or_else(
+                        || map.iter().next_back(),
+                        |below| map.range(..below.clone()).next_back(),
+                    )
+                    .map(|(key, run)| (key.clone(), Arc::clone(run)));
+                match next {
+                    // Below the base fee every remaining fee cap leaves no priority at all, and
+                    // those rank by arrival, not fee cap, so the rest of the map is taken in one
+                    // go and ordered by real priority. None of them can pay the base fee, so a
+                    // build that fills its block rarely gets here.
+                    Some((key, _)) if key.max_fee < u128::from(self.base_fee) => {
+                        let rest: Vec<_> = self.capped[bucket]
+                            .range(..=key)
+                            .rev()
+                            .map(|(_, run)| Arc::clone(run))
+                            .collect();
+                        for run in rest {
+                            self.take(run);
+                        }
+                    }
+                    Some((key, run)) => {
+                        let bound = self.capped_bound(&key);
+                        self.capped_below[bucket] = Some(key);
+                        self.heads.push(MapHead { bound, tier, bucket, run });
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+
+    /// The block's remaining gas, or unlimited when the build does not report it.
+    fn gas_left(&self) -> u64 {
+        self.gas_left.as_ref().map_or(u64::MAX, |gas| gas.load(AtomicOrdering::Relaxed))
+    }
+
+    /// The best map head the block can still fit, dropping the maps it cannot.
+    fn best_head(&mut self) -> Option<&MapHead<T>> {
+        let gas_left = self.gas_left();
+        while self.heads.peek().is_some_and(|head| GAS_BUCKETS[head.bucket] > gas_left) {
+            // Every head left in this map needs at least the bucket's gas: none can fit.
+            self.heads.pop();
+        }
+        self.heads.peek()
+    }
+
+    /// Starts walking `run`: its head joins the taken heap at its real priority.
+    fn take(&mut self, run: Arc<ReadyRun<T>>) {
+        let index = self.runs.len();
+        // As in the full snapshot, only a lane with members behind its head can be held.
+        let held = match run.id {
+            ReadyId::Lane(lane_id) => {
+                self.lanes.insert(lane_id, index);
+                self.held.remove(&lane_id) && !run.tail.is_empty()
+            }
+            ReadyId::NonceFree(_) => false,
+        };
+        let priority = self.priority(&run.head);
+        self.runs.push(Walk { run, next: 0, invalidated: false, held, waiting: None });
+        self.offer(index, priority);
+    }
+
+    /// Offers the walk's next member at `priority`, or keeps it waiting while the lane is held.
+    fn offer(&mut self, index: usize, priority: BestTransactionPriority<UnifiedTipPriority>) {
+        let walk = &mut self.runs[index];
+        if walk.held {
+            walk.waiting = Some(priority);
+        } else {
+            let member = walk.next;
+            self.taken.push((priority, index, member));
+        }
+    }
+
+    /// The lane `transaction` is sequenced in, as the pool keys it, or `None` for a nonce-free
+    /// transaction.
+    fn lane_of(transaction: &ValidPoolTransaction<T>) -> Option<LaneId> {
+        if transaction.transaction.is_base_tx_nonce_free() {
+            return None;
+        }
+        let nonce_key = transaction.transaction.base_tx_nonce_channel_key().unwrap_or(U256::ZERO);
+        Some((transaction.sender(), nonce_key))
+    }
+}
+
+impl<T: BasePooledTx> Iterator for ReadyIndexBest<T> {
+    type Item = Arc<ValidPoolTransaction<T>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            // A taken member is next once nothing left in the maps can outrank it.
+            let bound = self.best_head().map(|head| head.bound.clone());
+            let take_member = match (self.taken.peek(), bound) {
+                (Some((priority, _, _)), Some(bound)) => *priority >= bound,
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => return None,
+            };
+            if !take_member {
+                let head = self.heads.pop().expect("best_head found a head");
+                self.load(head.tier, head.bucket);
+                self.take(head.run);
+                continue;
+            }
+            let (priority, index, member) = self.taken.pop()?;
+            let gas_left = self.gas_left();
+            let walk = &mut self.runs[index];
+            if walk.invalidated || walk.next != member {
+                continue;
+            }
+            // Held after this member was queued: it waits for the release.
+            if walk.held {
+                walk.waiting = Some(priority);
+                continue;
+            }
+            let Some(transaction) = walk.member(member).cloned() else { continue };
+            // A head the block can no longer fit is left out with its lane, as when its map was
+            // dropped; the gas left only shrinks.
+            if member == 0
+                && GAS_BUCKETS[gas_bucket(transaction.transaction.gas_limit())] > gas_left
+            {
+                walk.invalidated = true;
+                continue;
+            }
+            walk.next += 1;
+            if let Some(next) = walk.member(walk.next).cloned() {
+                let priority = self.priority(&next);
+                self.offer(index, priority);
+            }
+            return Some(transaction);
+        }
+    }
+}
+
+impl<T: BasePooledTx> BestTransactions for ReadyIndexBest<T> {
+    /// Parks the rest of `transaction`'s lane.
+    fn mark_invalid(&mut self, transaction: &Self::Item, _kind: InvalidPoolTransactionError) {
+        if let Some(index) = Self::lane_of(transaction).and_then(|lane| self.lanes.get(&lane)) {
+            self.runs[*index].invalidated = true;
+        }
+    }
+
+    fn no_updates(&mut self) {}
+
+    fn set_skip_blobs(&mut self, _skip_blobs: bool) {}
+}
+
+impl<T: BasePooledTx> MergeSource<T> for ReadyIndexBest<T> {
+    fn hold_lane(&mut self, lane_id: &LaneId) {
+        match self.lanes.get(lane_id) {
+            Some(index) => {
+                let walk = &mut self.runs[*index];
+                walk.held = !walk.run.tail.is_empty();
+            }
+            None => {
+                self.held.insert(*lane_id);
+            }
+        }
+    }
+
+    fn release_lane(&mut self, lane_id: &LaneId) {
+        self.held.remove(lane_id);
+        let Some(index) = self.lanes.get(lane_id).copied() else { return };
+        let walk = &mut self.runs[index];
+        if !walk.held {
+            return;
+        }
+        walk.held = false;
+        if let Some(priority) = walk.waiting.take() {
+            self.offer(index, priority);
+        }
+    }
+}

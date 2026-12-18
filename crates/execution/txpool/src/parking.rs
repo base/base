@@ -2,7 +2,10 @@
 
 use std::{
     collections::{BinaryHeap, VecDeque},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering as AtomicOrdering},
+    },
 };
 
 use alloy_primitives::{
@@ -87,6 +90,9 @@ where
     fn wake_by_state(&mut self, _state: &EvmState) -> bool {
         false
     }
+    /// Records that the block has `gas` left, so candidates whose gas limit exceeds it, which the
+    /// block would reject, need not be offered. The default ignores it.
+    fn limit_gas(&mut self, _gas: u64) {}
 }
 
 /// A woken dormant transaction followed by the rest of its lane, in nonce order.
@@ -148,6 +154,8 @@ where
     ready: HashMap<TxHash, (Arc<ValidPoolTransaction<T>>, Option<BestTransactionLane>)>,
     ready_heap: BinaryHeap<(BestTransactionPriority<O::PriorityValue>, TxHash)>,
     wake: Option<DormancyWake<T>>,
+    /// The block's remaining gas, shared with the sources that skip what cannot fit.
+    gas_left: Option<Arc<AtomicU64>>,
 }
 
 impl<T, I, O> std::fmt::Debug for ParkedBestTransactions<T, I, O>
@@ -184,7 +192,15 @@ where
             ready: HashMap::default(),
             ready_heap: BinaryHeap::new(),
             wake: None,
+            gas_left: None,
         }
+    }
+
+    /// Shares the block's remaining gas, as [`ParkableBestTransactions::limit_gas`] reports it,
+    /// with the sources reading `gas_left`.
+    pub fn with_gas_left(mut self, gas_left: Option<Arc<AtomicU64>>) -> Self {
+        self.gas_left = gas_left;
+        self
     }
 
     /// Offers the dormant transactions `wake` returns for each commit.
@@ -462,6 +478,12 @@ where
     fn mark_committed(&mut self, transaction: &Arc<ValidPoolTransaction<T>>) {
         if let Some(lane) = BestTransactionLane::for_transaction(transaction) {
             self.release_lane(lane);
+        }
+    }
+
+    fn limit_gas(&mut self, gas: u64) {
+        if let Some(gas_left) = &self.gas_left {
+            gas_left.store(gas, AtomicOrdering::Relaxed);
         }
     }
 
