@@ -53,7 +53,8 @@ delegation on a non-zero `nonce_key` and a `chainId` other than the node's. Like
 inclusion, it rejects a tip above the fee cap and a fee cap below the simulated
 block's base fee, unless both caps are zero or omitted. As for a standard
 `eth_call`, an omitted `maxFeePerGas` with a tip is the simulated block's base
-fee plus the tip.
+fee plus the tip. A `gasPrice` is rejected, since a Base transaction has no
+legacy price.
 
 Both helpers are fork-agnostic: callers gate on the Everest hard fork via
 [`TxBaseEverestGate`] before invoking them.

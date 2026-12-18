@@ -614,7 +614,8 @@ async fn simulation_rejects_a_delegation_off_the_protocol_nonce() -> eyre::Resul
 }
 
 /// `eth_estimateGas` and `eth_call` reject the fee caps inclusion rejects, checked
-/// against the simulated block's base fee, and a request for another chain. A
+/// against the simulated block's base fee, a request for another chain, and a
+/// `gasPrice`, which a Base transaction does not have. A
 /// request without fee fields is still simulated, and one with only a tip is priced
 /// at the base fee plus the tip, as for a standard `eth_call`.
 #[tokio::test]
@@ -649,6 +650,7 @@ async fn simulation_rejects_invalid_fee_caps_and_another_chain_id() -> eyre::Res
         ),
         (json!({ "maxFeePerGas": base_fee - one }), "below the base fee"),
         (json!({ "chainId": chain_id + one }), "chain ID"),
+        (json!({ "gasPrice": base_fee, "maxPriorityFeePerGas": one }), "gasPrice"),
     ];
     for method in ["eth_estimateGas", "eth_call"] {
         for fields in &valid {

@@ -51,6 +51,12 @@ pub enum TxBaseSimulationRequestError {
     /// `chainId` is set and is not the node's chain ID.
     #[error("`chainId` is not the node's chain ID")]
     ChainIdMismatch,
+    /// `gasPrice` is set. A Base transaction is priced by `maxFeePerGas` and
+    /// `maxPriorityFeePerGas` only.
+    #[error(
+        "`gasPrice` is not a Base transaction field: set `maxFeePerGas` and `maxPriorityFeePerGas`"
+    )]
+    GasPrice,
     /// The transaction fails the structural rules pool admission enforces.
     #[error(transparent)]
     Structural(#[from] TxBaseStructuralError),
@@ -105,6 +111,9 @@ impl BaseTransactionRequest {
         let req = self.as_ref();
         if req.chain_id.is_some_and(|id| id != chain_id) {
             return Err(TxBaseSimulationRequestError::ChainIdMismatch);
+        }
+        if req.gas_price.is_some() {
+            return Err(TxBaseSimulationRequestError::GasPrice);
         }
 
         let account = match (aa.sender, req.from) {
@@ -371,6 +380,25 @@ mod tests {
         );
         for chain_id in [Some(CHAIN_ID), None] {
             assert_eq!(signed(&request(chain_id).unwrap()).tx().chain_id, CHAIN_ID);
+        }
+    }
+
+    /// `gasPrice` is rejected rather than dropped, alone or with the EIP-1559
+    /// fee fields, since a Base transaction has no legacy price.
+    #[test]
+    fn gas_price_is_rejected() {
+        for fees in [
+            json!({ "gasPrice": "0x1" }),
+            json!({ "gasPrice": "0x1", "maxPriorityFeePerGas": "0x1" }),
+            json!({ "gasPrice": "0x2", "maxFeePerGas": "0x2", "maxPriorityFeePerGas": "0x1" }),
+        ] {
+            let mut fields = json!({ "from": FROM, "calls": [] });
+            fields.as_object_mut().unwrap().extend(fees.as_object().unwrap().clone());
+            let request = serde_json::from_value::<BaseTransactionRequest>(fields).unwrap();
+            assert_eq!(
+                request.to_base_tx_simulation_tx(CHAIN_ID, GAS_CAP).err(),
+                Some(TxBaseSimulationRequestError::GasPrice)
+            );
         }
     }
 
