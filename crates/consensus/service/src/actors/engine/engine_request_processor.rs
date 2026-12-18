@@ -701,7 +701,10 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, time::Duration};
+    use std::{
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
 
     use alloy_consensus::transaction::Recovered;
     use alloy_eips::{BlockId, BlockNumHash, BlockNumberOrTag, eip2718::Encodable2718};
@@ -722,7 +725,8 @@ mod tests {
     use base_consensus_derive::Signal;
     use base_consensus_engine::{
         Engine, EngineClient, EngineState, EngineTaskError, EngineTaskErrorSeverity,
-        ForkchoiceCheckpointError, ForkchoiceCheckpointLabel, ForkchoiceCheckpointReader,
+        EngineTaskErrors, ForkchoiceCheckpointError, ForkchoiceCheckpointLabel,
+        ForkchoiceCheckpointReader, SealTaskError,
         test_utils::{
             TestAttributesBuilder, TestEngineStateBuilder, encoded_l1_info_deposit_tx,
             matching_rpc_block, test_block_info, test_engine_client_builder,
@@ -2235,114 +2239,156 @@ mod tests {
         assert!(matches!(result, Err(crate::EngineError::ChannelClosed)));
     }
 
-    /// Regression test: when a `Build` request fails with an `InvalidPayload` (the EL rejects
-    /// the derived attributes), the processor must dispatch exactly one
-    /// [`Signal::FlushChannel`] to the derivation actor and resume servicing requests rather
-    /// than retrying the poisoned task in place. Without the
-    /// [`EngineTaskErrorSeverity::Flush`] mapping plus the head-pop in
-    /// [`base_consensus_engine::Engine::drain`], the processor would either spin on the same
-    /// FCU forever or starve every later request behind the poisoned head.
+    /// Records every signal the engine sends to derivation.
+    fn recording_derivation_client() -> (MockEngineDerivationClient, Arc<Mutex<Vec<Signal>>>) {
+        let signals = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&signals);
+        let mut derivation = MockEngineDerivationClient::new();
+        derivation.expect_send_new_engine_safe_head().returning(|_| Ok(()));
+        derivation.expect_notify_sync_completed().returning(|_| Ok(()));
+        derivation.expect_send_signal().returning(move |signal| {
+            recorded.lock().unwrap().push(signal);
+            Ok(())
+        });
+        (derivation, signals)
+    }
+
+    /// A sequencer build whose forkchoice update returns `INVALID` rejects the forkchoice head, so
+    /// the coordinator resets the engine and never flushes derivation. A shadow sequencer then
+    /// stops with [`super::EngineError::ShadowInternalReset`], because the reset discards its
+    /// private cycle. A regular sequencer keeps serving requests; the sequencer actor stops
+    /// itself, because the build error is fatal to it.
+    #[rstest]
+    #[case::regular(false)]
+    #[case::shadow(true)]
     #[tokio::test]
-    async fn build_invalid_payload_dispatches_flush_signal_exactly_once() {
-        let parent_block = test_block_info(0);
-        let unsafe_block = test_block_info(1);
-        let attributes_timestamp = unsafe_block.block_info.timestamp;
-
-        let mut cfg = RollupConfig::default();
-        cfg.upgrades.ecotone_time = Some(attributes_timestamp);
-        let cfg = Arc::new(cfg);
-
+    async fn sequencer_build_with_invalid_forkchoice_resets_without_flushing(#[case] shadow: bool) {
+        let (genesis_block, genesis_hash) = make_genesis_block();
+        let cfg = Arc::new(RollupConfig {
+            genesis: ChainGenesis {
+                l2: BlockNumHash { number: 0, hash: genesis_hash },
+                l1: BlockNumHash { number: 0, hash: B256::ZERO },
+                system_config: Some(SystemConfig::default()),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let genesis_l2_info = L2BlockInfo::from_l2_genesis(&cfg.genesis);
         let invalid_fcu = ForkchoiceUpdated {
             payload_status: PayloadStatus {
                 status: PayloadStatusEnum::Invalid {
-                    validation_error: "malformed transaction".into(),
+                    validation_error: "links to previously rejected block".into(),
                 },
-                latest_valid_hash: Some(B256::with_last_byte(2)),
+                latest_valid_hash: None,
             },
             payload_id: None,
         };
+        // Builds before Ecotone use V2; the reset's forkchoice update without attributes uses V3.
         let client = Arc::new(
-            test_engine_client_builder().with_fork_choice_updated_v3_response(invalid_fcu).build(),
+            test_engine_client_builder()
+                .with_config(Arc::clone(&cfg))
+                .with_block_info_by_tag(BlockNumberOrTag::Latest, genesis_l2_info)
+                .with_l2_block(BlockId::Number(BlockNumberOrTag::Finalized), genesis_block.clone())
+                .with_l2_block(BlockId::Number(BlockNumberOrTag::Latest), genesis_block.clone())
+                .with_l1_block(BlockId::from(B256::ZERO), RpcBlock::default())
+                .with_fork_choice_updated_v2_response(invalid_fcu)
+                .with_fork_choice_updated_v3_response(valid_fcu())
+                .with_l1_block(BlockId::from(0u64), RpcBlock::default())
+                .with_l2_block(BlockId::from(genesis_hash), genesis_block)
+                .build(),
         );
+        let (derivation, signals) = recording_derivation_client();
 
-        let (signal_tx, mut signal_rx) = mpsc::channel(4);
-        let mut mock_derivation = MockEngineDerivationClient::new();
-        // Bootstrap and per-block plumbing calls — accept any number of calls so the
-        // test focuses on the Flush dispatch alone.
-        mock_derivation.expect_send_new_engine_safe_head().returning(|_| Ok(()));
-        mock_derivation.expect_notify_sync_completed().returning(|_| Ok(()));
-        mock_derivation
-            .expect_send_signal()
-            .withf(|s| matches!(s, Signal::FlushChannel))
-            .times(1)
-            .returning(move |signal| {
-                let signal_tx = signal_tx.clone();
-                tokio::spawn(async move {
-                    let _ = signal_tx.send(signal).await;
-                });
-                Ok(())
-            });
-
-        let initial_state = TestEngineStateBuilder::new()
-            .with_unsafe_head(unsafe_block)
-            .with_safe_head(parent_block)
-            .with_el_sync_finished(true)
-            .build();
+        let initial_state = EngineState { el_sync_finished: true, ..Default::default() };
         let (state_tx, _state_rx) = watch::channel(initial_state);
-        let (queue_tx, queue_rx) = watch::channel(0usize);
+        let (queue_tx, _) = watch::channel(0usize);
         let engine = Engine::new(initial_state, state_tx, queue_tx);
-
-        let processor =
-            EngineProcessor::new(Arc::clone(&client), Arc::clone(&cfg), mock_derivation, engine);
-
+        let (unsafe_head_tx, _) = watch::channel(L2BlockInfo::default());
+        let processor = EngineProcessor::new(Arc::clone(&client), cfg, derivation, engine);
+        let mode = if shadow {
+            NodeOperatingMode::ShadowSequencer { blocks_per_cycle: std::num::NonZeroU64::MIN }
+        } else {
+            NodeOperatingMode::Sequencer
+        };
+        let mut coordinator =
+            SequencerEngineRequestCoordinator::new(processor, mode, false, false, unsafe_head_tx);
+        if shadow {
+            *coordinator.sequencer_state_mut() = SequencerEngineState::ShadowActive(Box::new(
+                ShadowReconciliationGate::new(genesis_l2_info),
+            ));
+        }
         let (req_tx, req_rx) = mpsc::channel(8);
-        let handle = ValidatorEngineRequestHandler::new(processor).start(req_rx);
+        let handle = coordinator.start(req_rx);
+        let resets =
+            || signals.lock().unwrap().iter().filter(|s| matches!(s, Signal::Reset(_))).count();
 
-        let attributes = TestAttributesBuilder::new()
-            .with_parent(parent_block)
-            .with_timestamp(attributes_timestamp)
-            .build();
-        let (build_result_tx, mut build_result_rx) = mpsc::channel(1);
+        // Requests are handled in order, so a reply to this rejected start means startup is done.
+        let (result_tx, mut result_rx) = mpsc::channel(1);
+        req_tx
+            .send(EngineActorRequest::PrepareSequencerStart {
+                expected_hash: B256::ZERO,
+                result_tx,
+            })
+            .await
+            .expect("failed to send start request");
+        result_rx.recv().await.expect("start reply").expect_err("zero hash is never the head");
+        let startup_resets = resets();
+
+        let (result_tx, mut result_rx) = mpsc::channel(1);
         req_tx
             .send(EngineActorRequest::BuildRequest(Box::new(BuildRequest {
-                attributes,
-                result_tx: build_result_tx,
+                attributes: TestAttributesBuilder::new().with_parent(genesis_l2_info).build(),
+                result_tx,
                 otel_cx: opentelemetry::Context::new(),
             })))
             .await
             .expect("failed to send build request");
-
-        let build_result =
-            tokio::time::timeout(std::time::Duration::from_secs(5), build_result_rx.recv())
-                .await
-                .expect("timed out waiting for build result")
-                .expect("build result channel closed before response");
+        let build_result = tokio::time::timeout(Duration::from_secs(5), result_rx.recv())
+            .await
+            .expect("timed out waiting for build result")
+            .expect("build result channel closed");
         assert!(matches!(
             build_result,
-            Err(err) if err.severity() == EngineTaskErrorSeverity::Flush
+            Err(err) if err.severity() == EngineTaskErrorSeverity::Reset
         ));
 
-        let received = tokio::time::timeout(std::time::Duration::from_secs(5), signal_rx.recv())
-            .await
-            .expect("timed out waiting for FlushChannel signal")
-            .expect("signal channel closed before FlushChannel was sent");
-        assert!(matches!(received, Signal::FlushChannel));
-
-        // Queue must drain back to zero — proves the poisoned task was popped, not re-queued.
-        let mut queue_rx = queue_rx;
-        tokio::time::timeout(std::time::Duration::from_secs(5), queue_rx.wait_for(|n| *n == 0))
-            .await
-            .expect("queue length never returned to zero")
-            .expect("queue length watch closed before draining");
-
-        // Clean shutdown: dropping the request channel makes start() exit with ChannelClosed.
-        // The mockall `times(1)` expectation is verified on drop of `mock_derivation` inside
-        // the spawned task — any second call to send_signal would panic the task.
         drop(req_tx);
-        let result = handle.await.expect("processor task panicked");
-        assert!(
-            matches!(result, Err(crate::EngineError::ChannelClosed)),
-            "expected ChannelClosed on clean shutdown, got {result:?}"
+        let result = handle.await.expect("engine task panicked");
+        if shadow {
+            assert!(
+                matches!(result, Err(super::EngineError::ShadowInternalReset)),
+                "a reset during private work must stop shadow handling, got: {result:?}"
+            );
+        } else {
+            assert!(matches!(result, Err(super::EngineError::ChannelClosed)), "{result:?}");
+        }
+
+        assert_eq!(resets(), startup_resets + 1);
+        let signals = signals.lock().unwrap();
+        assert!(!signals.contains(&Signal::FlushChannel), "{signals:?}");
+    }
+
+    /// `Flush` is still reached when a derived payload fails `newPayload` after Holocene and is
+    /// replaced with a deposit-only block (`SealTaskError::HoloceneInvalidFlush`). The processor
+    /// must send derivation exactly one `FlushChannel` and must not reset.
+    #[tokio::test]
+    async fn holocene_invalid_flush_sends_one_flush_signal() {
+        let (derivation, signals) = recording_derivation_client();
+        let (state_tx, _) = watch::channel(EngineState::default());
+        let (queue_tx, _) = watch::channel(0usize);
+        let mut processor = EngineProcessor::new(
+            Arc::new(test_engine_client_builder().build()),
+            Arc::new(RollupConfig::default()),
+            derivation,
+            Engine::new(EngineState::default(), state_tx, queue_tx),
         );
+
+        let outcome = processor
+            .handle_engine_task_error(EngineTaskErrors::Seal(SealTaskError::HoloceneInvalidFlush))
+            .await
+            .expect("flush is not fatal");
+
+        assert_eq!(outcome, super::ResetOutcome::NotReset);
+        assert_eq!(*signals.lock().unwrap(), vec![Signal::FlushChannel]);
     }
 }
