@@ -49,7 +49,9 @@ There is no outer gas-limit search like reth's standard estimator. Plain
 The simulation applies the request's validity window at the simulated block's
 time (honoring a `time` block override on `eth_call`) and applies its
 delegation as inclusion would. Like pool admission and inclusion, it rejects a
-delegation on a non-zero `nonce_key`.
+delegation on a non-zero `nonce_key` and a `chainId` other than the node's. Like
+inclusion, it rejects a tip above the fee cap and a fee cap below the simulated
+block's base fee, unless both caps are zero or omitted.
 
 Both helpers are fork-agnostic: callers gate on the Everest hard fork via
 [`TxBaseEverestGate`] before invoking them.

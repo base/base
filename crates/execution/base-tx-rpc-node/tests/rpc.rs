@@ -613,6 +613,50 @@ async fn simulation_rejects_a_delegation_off_the_protocol_nonce() -> eyre::Resul
     Ok(())
 }
 
+/// `eth_estimateGas` and `eth_call` reject the fee caps inclusion rejects, checked
+/// against the simulated block's base fee, and a request for another chain. A
+/// request without fee fields is still simulated.
+#[tokio::test]
+async fn simulation_rejects_invalid_fee_caps_and_another_chain_id() -> eyre::Result<()> {
+    let (_harness, client) = setup().await?;
+    let alice: Address = Account::Alice.address();
+    let chain_id: U256 = client.request("eth_chainId", ()).await?;
+    let base_fee = U256::from(1_000_000_000u64);
+    let block_overrides = json!({ "baseFee": base_fee });
+    let one = U256::from(1u64);
+
+    let valid = [
+        json!({ "from": alice, "calls": [] }),
+        json!({ "from": alice, "calls": [], "maxFeePerGas": base_fee, "maxPriorityFeePerGas": base_fee }),
+        json!({ "from": alice, "calls": [], "chainId": chain_id }),
+    ];
+    let invalid = [
+        (
+            json!({ "from": alice, "calls": [], "maxFeePerGas": base_fee, "maxPriorityFeePerGas": base_fee + one }),
+            "exceeds max_fee_per_gas",
+        ),
+        (
+            json!({ "from": alice, "calls": [], "maxFeePerGas": base_fee - one }),
+            "below the base fee",
+        ),
+        (json!({ "from": alice, "calls": [], "chainId": chain_id + one }), "chain ID"),
+    ];
+    for method in ["eth_estimateGas", "eth_call"] {
+        for request in &valid {
+            let result: Result<serde_json::Value, _> =
+                client.request(method, (request, "latest", json!({}), &block_overrides)).await;
+            assert!(result.is_ok(), "{method} {request}: {result:?}");
+        }
+        for (request, reason) in &invalid {
+            let result: Result<serde_json::Value, _> =
+                client.request(method, (request, "latest", json!({}), &block_overrides)).await;
+            let err_str = result.expect_err("an invalid request must error").to_string();
+            assert!(err_str.contains(reason), "{method} {request}: got {err_str}");
+        }
+    }
+    Ok(())
+}
+
 /// The validity window is checked at the simulated block's time: a request not
 /// yet valid at the head is rejected, but accepted under a `time` block override
 /// that opens its window.
