@@ -15,10 +15,7 @@ use base_common_rpc_types_engine::{
 use base_execution_payload_builder::Attributes;
 use jsonrpsee_core_reth::{RpcResult, server::RpcModule};
 use jsonrpsee_reth::proc_macros::rpc;
-use jsonrpsee_types_reth::{
-    ErrorObjectOwned,
-    error::{INVALID_PARAMS_CODE, INVALID_PARAMS_MSG},
-};
+use jsonrpsee_types_reth::{ErrorObjectOwned, error::INVALID_PARAMS_CODE};
 use reth_chainspec::EthereumHardforks;
 use reth_node_api::{EngineApiValidator, EngineTypes};
 use reth_rpc_api::IntoEngineApiRpcModule;
@@ -647,8 +644,8 @@ where
             .map_err(|error| {
                 Self::transport_error(ErrorObjectOwned::owned(
                     INVALID_PARAMS_CODE,
-                    INVALID_PARAMS_MSG,
-                    Some(error.to_string()),
+                    error.to_string(),
+                    None::<()>,
                 ))
             })
     }

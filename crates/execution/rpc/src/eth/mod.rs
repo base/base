@@ -9,6 +9,7 @@ pub use base_time::BaseTimeCache;
 
 mod block;
 mod call;
+pub use call::{MaskPrecompiles, MaskedPrecompiles};
 mod pending_block;
 mod pubsub;
 
@@ -25,7 +26,7 @@ use base_execution_evm::BaseNextBlockEnvAttributes;
 use eyre::WrapErr;
 pub use receipt::{BaseReceiptBuilder, ReceiptFieldsBuilder};
 use reth_chainspec::{ChainSpecProvider, EthereumHardforks, Hardforks};
-use reth_evm::ConfigureEvm;
+use reth_evm::{ConfigureEvm, execute::BlockExecutorFactory};
 use reth_node_api::{FullNodeComponents, FullNodeTypes, NodeTypes};
 use reth_node_builder::rpc::{EthApiBuilder, EthApiCtx, RpcNodeCoreFor};
 use reth_rpc::eth::core::EthApiInner;
@@ -266,6 +267,8 @@ impl<N, Rpc> Trace for BaseEthApi<N, Rpc>
 where
     N: RpcNodeCore,
     N::Evm: ConfigureEvm<NextBlockEnvCtx = BaseNextBlockEnvAttributes>,
+    for<'a> <<N::Evm as ConfigureEvm>::BlockExecutorFactory as BlockExecutorFactory>::Evm<'a>:
+        MaskPrecompiles,
     N::Provider: ChainSpecProvider<ChainSpec = BaseChainSpec>,
     BaseEthApiError: FromEvmError<N::Evm>,
     Rpc: RpcConvert<Primitives = N::Primitives, Error = BaseEthApiError, Evm = N::Evm>,
@@ -276,6 +279,8 @@ impl<N, Rpc> GetBlockAccessList for BaseEthApi<N, Rpc>
 where
     N: RpcNodeCore,
     N::Evm: ConfigureEvm<NextBlockEnvCtx = BaseNextBlockEnvAttributes>,
+    for<'a> <<N::Evm as ConfigureEvm>::BlockExecutorFactory as BlockExecutorFactory>::Evm<'a>:
+        MaskPrecompiles,
     N::Provider: ChainSpecProvider<ChainSpec = BaseChainSpec>,
     BaseEthApiError: FromEvmError<N::Evm>,
     Rpc: RpcConvert<Primitives = N::Primitives, Error = BaseEthApiError, Evm = N::Evm>,
