@@ -633,7 +633,42 @@ struct EvictionKey {
     hash: TxHash,
 }
 
+/// Which eviction candidate a threshold belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum CandidateRef {
+    Lane(LaneId),
+    NonceFree(B256),
+}
+
 impl EvictionKey {
+    /// The base fees at which the candidate's [`EvictionGroup`] can change: past its fee cap it
+    /// becomes unexecutable, and past the largest base fee its tip fits under the fee cap's
+    /// margin it ranks by fee cap. Its group is the same at any two base fees with none of these
+    /// between them.
+    fn thresholds(&self) -> impl Iterator<Item = u64> {
+        let fee_cap = u64::try_from(self.bid.fee_cap).ok();
+        let fits = |base_fee: u64| self.bid.tip <= Bid::tip_left(self.bid.tip_fee_cap, base_fee);
+        // The tip fits at every base fee up to the largest one it fits at, since the margin only
+        // shrinks.
+        let tip = fits(0).then(|| {
+            let mut fits_at = 0u64;
+            if fits(u64::MAX) {
+                return u64::MAX;
+            }
+            let mut high = u64::MAX;
+            while high - fits_at > 1 {
+                let middle = fits_at + (high - fits_at) / 2;
+                if fits(middle) {
+                    fits_at = middle;
+                } else {
+                    high = middle;
+                }
+            }
+            fits_at
+        });
+        self.gapless.then_some(()).into_iter().flat_map(move |()| fee_cap.into_iter().chain(tip))
+    }
+
     /// Where the candidate ranks at `base_fee`; see [`EvictionOrder`].
     fn group(&self, base_fee: u64) -> EvictionGroup {
         if !self.gapless || self.bid.fee_cap < u128::from(base_fee) {
@@ -778,6 +813,21 @@ impl EvictionOrder {
     fn is_empty(&self) -> bool {
         self.unexecutable.is_empty() && self.by_tip.is_empty() && self.by_fee_cap.is_empty()
     }
+
+    #[cfg(test)]
+    fn contains(&self, key: &EvictionKey, group: EvictionGroup) -> bool {
+        match group {
+            EvictionGroup::Unexecutable => {
+                self.unexecutable.contains(&(key.local, key.bid.fee_cap, key.received, key.hash))
+            }
+            EvictionGroup::Tip => {
+                self.by_tip.contains(&(key.local, key.bid.tip, key.received, key.hash))
+            }
+            EvictionGroup::FeeCap => {
+                self.by_fee_cap.contains(&(key.local, key.bid.tip_fee_cap, key.received, key.hash))
+            }
+        }
+    }
 }
 
 /// Base transaction sidecar for finite non-zero nonce channels and nonce-free transactions.
@@ -805,6 +855,9 @@ pub(crate) struct TwoDNoncePool<T: BasePooledTx> {
     /// The key each nonce-free transaction, by replay id, currently holds in
     /// `eviction_order`.
     nonce_free_candidates: B256Map<EvictionKey>,
+    /// Every candidate by the base fees at which its group can change; see
+    /// [`EvictionKey::thresholds`].
+    candidate_thresholds: BTreeSet<(u64, CandidateRef)>,
     /// The pending block's base fee, which ranks the candidates in
     /// `eviction_order`. See [`Self::set_base_fee`].
     base_fee: u64,
@@ -911,6 +964,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             eviction_order: EvictionOrder::default(),
             lane_candidates: HashMap::default(),
             nonce_free_candidates: B256Map::default(),
+            candidate_thresholds: BTreeSet::new(),
             base_fee: 0,
             ahead_of_state: HashMap::default(),
             shared_lanes: HashSet::default(),
@@ -1502,27 +1556,54 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         }
     }
 
-    fn insert_candidate(&mut self, key: &EvictionKey) {
+    fn insert_candidate(&mut self, key: &EvictionKey, candidate: CandidateRef) {
         self.eviction_order.insert(key, key.group(self.base_fee));
+        for threshold in key.thresholds() {
+            self.candidate_thresholds.insert((threshold, candidate));
+        }
     }
 
-    fn remove_candidate(&mut self, key: &EvictionKey) {
+    fn remove_candidate(&mut self, key: &EvictionKey, candidate: CandidateRef) {
         self.eviction_order.remove(key, key.group(self.base_fee));
+        for threshold in key.thresholds() {
+            self.candidate_thresholds.remove(&(threshold, candidate));
+        }
     }
 
     /// Sets the pending block's base fee and moves the candidates whose
-    /// [`EvictionGroup`] it changes. Scans the candidates once, re-sorting none.
+    /// [`EvictionGroup`] it changes: those with a threshold between the old and the new base fee,
+    /// found from the threshold index without scanning the others.
     pub(crate) fn set_base_fee(&mut self, base_fee: u64) {
         if let Some(index) = self.ready_index.as_mut() {
             index.set_base_fee(base_fee);
         }
         let previous = std::mem::replace(&mut self.base_fee, base_fee);
-        for key in self.lane_candidates.values().chain(self.nonce_free_candidates.values()) {
+        let (low, high) = (previous.min(base_fee), previous.max(base_fee));
+        let lowest = CandidateRef::Lane((Address::ZERO, U256::ZERO));
+        let highest = CandidateRef::NonceFree(B256::repeat_byte(0xff));
+        let crossing: BTreeSet<CandidateRef> = self
+            .candidate_thresholds
+            .range((low, lowest)..=(high, highest))
+            .map(|(_, candidate)| *candidate)
+            .collect();
+        for candidate in crossing {
+            let key = match candidate {
+                CandidateRef::Lane(lane_id) => self.lane_candidates.get(&lane_id),
+                CandidateRef::NonceFree(replay_id) => self.nonce_free_candidates.get(&replay_id),
+            };
+            let Some(key) = key else { continue };
             let (from, to) = (key.group(previous), key.group(base_fee));
             if from != to {
                 self.eviction_order.remove(key, from);
                 self.eviction_order.insert(key, to);
             }
+        }
+        #[cfg(test)]
+        for key in self.lane_candidates.values().chain(self.nonce_free_candidates.values()) {
+            assert!(
+                self.eviction_order.contains(key, key.group(base_fee)),
+                "a group change between {previous} and {base_fee} was missed"
+            );
         }
     }
 
@@ -1531,7 +1612,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     fn refresh_nonce_free_candidate(&mut self, replay_id: B256) {
         self.sync_ready_nonce_free(replay_id);
         if let Some(previous) = self.nonce_free_candidates.remove(&replay_id) {
-            self.remove_candidate(&previous);
+            self.remove_candidate(&previous, CandidateRef::NonceFree(replay_id));
         }
         if let Some(transaction) = self.nonce_free.get(&replay_id) {
             let key = self.eviction_key(
@@ -1540,7 +1621,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
                 true,
                 Reverse(transaction.timestamp),
             );
-            self.insert_candidate(&key);
+            self.insert_candidate(&key, CandidateRef::NonceFree(replay_id));
             self.nonce_free_candidates.insert(replay_id, key);
         }
     }
@@ -1553,7 +1634,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     /// ready.
     fn refresh_lane_indexes(&mut self, lane_id: LaneId) {
         if let Some(previous) = self.lane_candidates.remove(&lane_id) {
-            self.remove_candidate(&previous);
+            self.remove_candidate(&previous, CandidateRef::Lane(lane_id));
         }
         let totals = self.lanes.get(&lane_id).map(LaneTotals::of).unwrap_or_default();
         let previous = if totals == LaneTotals::default() {
@@ -1605,7 +1686,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             });
             if let Some(received) = received {
                 let key = self.eviction_key(tail, bid, lane.is_fully_pending(), received);
-                self.insert_candidate(&key);
+                self.insert_candidate(&key, CandidateRef::Lane(lane_id));
                 self.lane_candidates.insert(lane_id, key);
             }
         }
@@ -2736,7 +2817,10 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
                 base_fee,
             ));
         }
+        // The index places runs at the pool's base fee; a walk at another one, as a build on a
+        // parent the pool has not seen yet, takes the full snapshot.
         if let Some(index) = &self.ready_index
+            && index.base_fee() == base_fee
             && ReadyIndex::<T>::indexes(&ordering)
         {
             return ValidityBest::Indexed(Box::new(index.best(base_fee, gas_left)));
@@ -2768,11 +2852,10 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         let on_tip = self.is_dormancy_tip(parent);
         match pre_selection.filter(|_| on_tip) {
             Some(transitions) => {
-                let mut woken = self.dormancy.released_by(block_number);
-                woken.extend(self.dormancy.affected_by_transitions(transitions));
-                for hash in woken {
-                    self.wake(hash);
-                }
+                let released = self.dormancy.released_by(block_number);
+                self.dormancy.pending.extend(released);
+                let written = self.dormancy.affected_by_transitions(transitions);
+                self.dormancy.pending.extend(written);
             }
             None => self.discard_dormancy(),
         }
@@ -2809,9 +2892,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             return false;
         }
         let woken = self.dormancy.affected_by_advance(advance);
-        for hash in woken {
-            self.wake(hash);
-        }
+        self.dormancy.pending.extend(woken);
         self.dormancy.tip = Some(advance.to);
         self.classify_tip_move(&advance.writes, tip.number + 1, advance.to.number + 1);
         ValidityPoolMetrics::dormant_transactions().set(self.dormancy.len() as f64);
@@ -2842,6 +2923,10 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             None => self.discard_dormancy(),
         }
         let old_height = self.dormancy.tip.map_or(self.dormancy.height, |tip| tip.number + 1);
+        // The build offered what its commits woke without making it ready; those its block's
+        // writes may satisfy on the new tip are woken for good.
+        let woken = self.dormancy.affected_by_writes(&writes);
+        self.dormancy.pending.extend(woken);
         self.dormancy.tip = Some(BlockNumHash::new(self.dormancy.height, block_hash));
         self.classify_tip_move(&writes, old_height, self.dormancy.height + 1);
         for (hash, predicate) in parked {
@@ -2914,17 +2999,51 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         self.dormancy.affected_by_state(state)
     }
 
-    /// Wakes `hashes`, which a commit of build `build` may satisfy, returning
-    /// those that were dormant. Wakes nothing unless `build` owns the index.
-    pub(crate) fn wake_for_commit(
-        &mut self,
+    /// The dormant transactions a commit of build `build` that wrote `state` may satisfy, which
+    /// the build offers. Nothing changes in the pool: the build's seal wakes those its block's
+    /// writes may satisfy. Empty unless `build` owns the index.
+    pub(crate) fn woken_by_commit(
+        &self,
         build: u64,
-        hashes: &[TxHash],
+        state: &EvmState,
     ) -> Vec<Arc<ValidPoolTransaction<T>>> {
         if self.dormancy.owner != Some(build) {
             return Vec::new();
         }
-        hashes.iter().filter_map(|hash| self.wake(*hash)).collect()
+        self.dormant_affected_by(state)
+            .into_iter()
+            .filter_map(|hash| self.hashes.get(&hash).cloned())
+            .collect()
+    }
+
+    /// The dormant transactions woken and waiting to be made ready, which the owning build offers.
+    pub(crate) fn pending_wakes(&self) -> Vec<Arc<ValidPoolTransaction<T>>> {
+        self.dormancy
+            .pending
+            .iter()
+            .filter(|hash| self.dormancy.contains(hash))
+            .filter_map(|hash| self.hashes.get(hash).cloned())
+            .collect()
+    }
+
+    /// Makes up to `max` pending wakes ready, oldest first, and returns how many it took. Runs off
+    /// the build path; until then, the owning build offers them as woken.
+    pub(crate) fn drain_pending_wakes(&mut self, max: usize) -> usize {
+        let count = max.min(self.dormancy.pending.len());
+        let batch: Vec<_> = self.dormancy.pending.drain(..count).collect();
+        for hash in batch {
+            self.wake(hash);
+        }
+        if count > 0 {
+            ValidityPoolMetrics::dormant_transactions().set(self.dormancy.len() as f64);
+            ValidityPoolMetrics::dormancy_pending_wakes().set(self.pending_wakes_len() as f64);
+        }
+        count
+    }
+
+    /// The number of dormant transactions waiting to be made ready, counting stale entries.
+    pub(crate) const fn pending_wakes_len(&self) -> usize {
+        self.dormancy.pending.len()
     }
 
     /// The rest of the pending run `root` heads in `lane_id`, or `None` when
@@ -5513,7 +5632,23 @@ mod tests {
                 }
             }
             with_nonce_free += usize::from(!pool.nonce_free.is_empty());
-            for build_base_fee in [0, rng.below(40), rng.below(80), 200] {
+            // Rising and falling, so runs cross tiers both ways.
+            for build_base_fee in
+                [rng.below(40), rng.below(80), 0, rng.below(60), 200, rng.below(30)]
+            {
+                pool.set_base_fee(build_base_fee);
+                assert!(
+                    matches!(
+                        pool.best_transactions(
+                            BaseOrdering::default(),
+                            build_base_fee + 1,
+                            true,
+                            None
+                        ),
+                        ValidityBest::Snapshot(_)
+                    ),
+                    "a walk at another base fee takes the full snapshot"
+                );
                 // The block's gas left, which each yielded transaction consumes as if it committed.
                 let gas_left =
                     Arc::new(AtomicU64::new([u64::MAX, 400_000, 90_000][rng.below(3) as usize]));
