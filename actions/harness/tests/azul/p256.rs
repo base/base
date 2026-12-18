@@ -1,8 +1,9 @@
 //! P256VERIFY precompile gas cost test across the Base Azul boundary.
 
 use alloy_primitives::{Bytes, TxKind, U256, hex};
+use base_action_harness::TEST_ACCOUNT_ADDRESS;
 
-use crate::env::AzulTestEnv;
+use crate::env::azul_env;
 
 /// P256VERIFY probe-contract init code (12 bytes init + 34 bytes runtime).
 ///
@@ -30,12 +31,16 @@ const P256_SENTINEL_SLOT: U256 = U256::from_limbs([2, 0, 0, 0]);
 /// P256VERIFY gas cost doubles after Base Azul (3,450 → 6,900).
 #[tokio::test]
 async fn azul_p256_verify_gas_cost_increase() {
-    let mut env = AzulTestEnv::new();
-    let contract_addr = env.first_contract_address();
+    let mut env = azul_env();
+    let contract_addr = TEST_ACCOUNT_ADDRESS.create(0);
 
     // ── Block 1 (ts=2, pre-fork): deploy P256VERIFY probe contract ───
-    let deploy_tx =
-        env.create_tx(TxKind::Create, Bytes::from_static(&P256_INIT_CODE), U256::ZERO, 100_000);
+    let deploy_tx = env.sequencer.create_tx(
+        TxKind::Create,
+        Bytes::from_static(&P256_INIT_CODE),
+        U256::ZERO,
+        100_000,
+    );
     let block1 = env.sequencer.build_next_block_with_transactions(vec![deploy_tx]).await;
 
     assert!(env.sequencer.has_code(contract_addr), "deployed contract must have non-empty code");
@@ -45,8 +50,12 @@ async fn azul_p256_verify_gas_cost_increase() {
     let p256_input = Bytes::new();
 
     // ── Block 2 (ts=4, pre-fork): call P256VERIFY ────────────────────
-    let call_pre =
-        env.create_tx(TxKind::Call(contract_addr), p256_input.clone(), U256::ZERO, 100_000);
+    let call_pre = env.sequencer.create_tx(
+        TxKind::Call(contract_addr),
+        p256_input.clone(),
+        U256::ZERO,
+        100_000,
+    );
     let block2 = env.sequencer.build_next_block_with_transactions(vec![call_pre]).await;
 
     let gas_delta_pre;
@@ -59,7 +68,8 @@ async fn azul_p256_verify_gas_cost_increase() {
     }
 
     // ── Block 3 (ts=6, post-fork): call P256VERIFY with same input ───
-    let call_post = env.create_tx(TxKind::Call(contract_addr), p256_input, U256::ZERO, 100_000);
+    let call_post =
+        env.sequencer.create_tx(TxKind::Call(contract_addr), p256_input, U256::ZERO, 100_000);
     let block3 = env.sequencer.build_next_block_with_transactions(vec![call_post]).await;
 
     let gas_delta_post;
@@ -77,5 +87,11 @@ async fn azul_p256_verify_gas_cost_increase() {
     );
 
     // ── Batch and derive ─────────────────────────────────────────────
-    env.derive_blocks([(block1, 1), (block2, 2), (block3, 3)], 3, "Base Azul").await;
+    env.verifier.initialize().await;
+    env.derive_blocks([block1, block2, block3]).await;
+    assert_eq!(
+        env.verifier.l2_safe_number(),
+        3,
+        "all 3 L2 blocks must derive through the Base Azul boundary"
+    );
 }

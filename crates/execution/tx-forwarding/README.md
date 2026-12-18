@@ -50,6 +50,29 @@ and answers with a result per transaction, so every destination builder must ser
 (base v1.5.1 or later). Batches over the method's limit, or that mix in other requests, go out as a
 JSON-RPC batch of single calls. `--tx-forwarding-batched-insert` is deprecated and ignored.
 
+## Request compression
+
+With `--tx-forwarding-zstd`, forwarders compress request bodies with zstd and send them with
+`Content-Encoding: zstd`. Base nodes from this release on decode them by default: the Base
+binaries default reth's `--http.decompression` to `zstd`. A builder on an older release, or one
+started with a `--http.decompression` list without `zstd`, rejects every compressed request, so
+turn the flag on only once every builder it forwards to is upgraded. The flag is opt-in for this
+rollout and will be removed, with compression always on, in a later release.
+
+The level (1) and context reuse come from the `zstd_latency` bench on Base mainnet transactions:
+
+- Batches shrink by about 80% and single-transaction requests by about 65%. Level 3 compresses no
+  better and costs about twice the CPU.
+- Building a zstd context costs several times more than compressing a single-transaction request,
+  so each thread keeps one context and reuses it for every request it sends.
+- With a reused context, compression and decompression add about 6 µs to a single-transaction
+  request and 0.1 to 0.2 ms to a 50 to 100 transaction batch, most of which a 5 Gbit/s link wins
+  back by sending fewer bytes.
+
+```sh
+cargo bench -p base-tx-forwarding --bench zstd_latency
+```
+
 ## Forwarding without the pool
 
 `TxForwardingService::spawn_requests` starts the same transport — batching, rate limiting, retries,
@@ -94,6 +117,7 @@ than a logged skip, so a caller never silently forwards to fewer destinations th
 | `--tx-forwarding-max-rps` | u32 | 200 | Average RPC requests per second per forwarder; bursts allow up to twice as many in one second |
 | `--tx-forwarding-fifo-percent` | u8 | 20 | Percentage of picks taken oldest-first; the rest by highest tip (100 = pure FIFO) |
 | `--tx-forwarding-queue-capacity` | usize | 2x batch size | Per-builder queue capacity |
+| `--tx-forwarding-zstd` | bool | false | Zstd-compress forwarded requests; every builder must decode zstd |
 
 ## Usage
 

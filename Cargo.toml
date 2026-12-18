@@ -3,7 +3,6 @@ version = "0.0.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
-homepage = "https://github.com/base/base"
 repository = "https://github.com/base/base"
 exclude = [".github/"]
 
@@ -165,7 +164,6 @@ base-common-rpc-types = { path = "crates/common/rpc-types" }
 base-precompile-macros = { path = "crates/common/precompile-macros" }
 base-common-evm = { path = "crates/common/evm", default-features = false }
 base-common-flz = { path = "crates/common/flz", default-features = false }
-base-common-evm2 = { path = "crates/common/evm2", default-features = false }
 base-common-blobs = { path = "crates/common/blobs", default-features = false }
 base-common-l1-fees = { path = "crates/common/l1-fees", default-features = false }
 base-common-genesis = { path = "crates/common/genesis", default-features = false }
@@ -306,7 +304,7 @@ revm-precompile = { version = "43.0.3", default-features = false }
 revm-primitives = { version = "43.0.0", default-features = false }
 
 # evm2
-evm2 = { git = "https://github.com/alloy-rs/evm2", rev = "9b037449c846515624ff6afde739f2b764851446", default-features = false }
+evm2 = { version = "1.0.0", default-features = false }
 
 # alloy
 alloy-signer = "2.5.0"

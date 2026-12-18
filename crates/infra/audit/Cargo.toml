@@ -3,7 +3,6 @@ name = "audit-archiver-lib"
 version.workspace = true
 rust-version.workspace = true
 license.workspace = true
-homepage.workspace = true
 repository.workspace = true
 edition.workspace = true
 

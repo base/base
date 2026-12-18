@@ -1,7 +1,7 @@
 //! Shared test environment for Base Beryl action tests.
 
 use alloy_consensus::TxReceipt;
-use alloy_primitives::{Address, B256, Bytes, TxKind, U256, hex, uint};
+use alloy_primitives::{Address, B256, Bytes, LogData, TxKind, U256, hex, keccak256, uint};
 use alloy_sol_types::{SolCall, SolEvent, SolValue};
 use base_action_harness::{
     ActionL2Source, ActionTestHarness, Batcher, BatcherConfig, L1MinerConfig, L2Sequencer,
@@ -18,10 +18,10 @@ use base_precompile_storage::StorageKey;
 use base_test_utils::Account;
 
 /// L2 timestamp where the Beryl fork activates in these tests.
-pub(crate) const BERYL_ACTIVATION_TIMESTAMP: u64 = 4;
+const BERYL_ACTIVATION_TIMESTAMP: u64 = 4;
 
 /// L2 timestamp where the Cobalt fork activates in tests that opt into it.
-pub(crate) const COBALT_ACTIVATION_TIMESTAMP: u64 = 8;
+const COBALT_ACTIVATION_TIMESTAMP: u64 = 8;
 
 /// B-20 token storage slot for `total_supply`.
 const B20_TOTAL_SUPPLY_SLOT: U256 =
@@ -48,23 +48,28 @@ const PROBE_RETURN_SIZE_SLOT: U256 = U256::from_limbs([2, 0, 0, 0]);
 const PROBE_RETURN_HASH_SLOT: U256 = U256::from_limbs([3, 0, 0, 0]);
 
 /// Test environment preconfigured to cross Base Beryl at L2 block 2.
+///
+/// Every block built through [`Self::build_block`] or [`Self::build_empty_block`] is recorded so
+/// [`Self::derive`] can replay the whole chain through the verifier.
 pub(crate) struct BerylTestEnv {
-    /// Sequencer used to build Beryl precompile blocks.
-    pub(crate) sequencer: L2Sequencer,
+    /// Sequencer used to build Beryl precompile blocks. Private so every block goes through
+    /// [`Self::build_block`] and is replayed by [`Self::derive`].
+    sequencer: L2Sequencer,
     harness: ActionTestHarness,
     batcher_cfg: BatcherConfig,
     node: TestRollupNode<VerifierPipeline>,
     chain: SharedL1Chain,
     chain_id: u64,
     bob_account: TestAccount,
+    blocks: Vec<BaseBlock>,
 }
 
 impl BerylTestEnv {
     /// Gas limit used for B-20 precompile transactions.
-    pub(crate) const B20_GAS_LIMIT: u64 = 10_000_000;
+    const B20_GAS_LIMIT: u64 = 10_000_000;
 
     /// Gas limit used for B-20 staticcall probe transactions.
-    pub(crate) const B20_PROBE_GAS_LIMIT: u64 = 1_000_000;
+    const B20_PROBE_GAS_LIMIT: u64 = 1_000_000;
 
     /// Fixed decimals for the default B-20 token variant.
     pub(crate) const B20_DECIMALS: u8 = 6;
@@ -111,6 +116,9 @@ impl BerylTestEnv {
     /// Amount Bob transfers from Alice to Carol using allowance.
     pub(crate) const B20_TRANSFER_FROM_CAROL: u64 = 40_000;
 
+    /// Alternate salt for a second token creation used in deactivation/re-activation tests.
+    pub(crate) const ALT_SALT: B256 = B256::repeat_byte(0x43);
+
     /// Creates an environment with all forks through Azul active at genesis
     /// and Base Beryl active at timestamp 4.
     pub(crate) fn new() -> Self {
@@ -120,6 +128,24 @@ impl BerylTestEnv {
     /// Creates an environment with Base Beryl and Cobalt scheduled.
     pub(crate) fn new_with_cobalt() -> Self {
         Self::with_cobalt_activation(Some(COBALT_ACTIVATION_TIMESTAMP))
+    }
+
+    /// Creates an environment, crosses the Beryl boundary with an empty block, and activates
+    /// every feature in `features` in the next block.
+    pub(crate) async fn with_features(features: &[B256]) -> Self {
+        let mut env = Self::new();
+        env.build_empty_block().await;
+
+        let activations =
+            features.iter().map(|feature| env.activate_feature_tx(*feature)).collect();
+        let block = env.build_block(activations).await;
+        for index in 0..features.len() {
+            assert!(
+                env.user_tx_succeeded(&block, index),
+                "feature activation {index} must succeed"
+            );
+        }
+        env
     }
 
     fn with_cobalt_activation(cobalt_activation: Option<u64>) -> Self {
@@ -150,7 +176,16 @@ impl BerylTestEnv {
 
         let bob_account = TestAccount::new(Account::Bob.signer_b256());
 
-        Self { sequencer, harness, batcher_cfg, node, chain, chain_id, bob_account }
+        Self {
+            sequencer,
+            harness,
+            batcher_cfg,
+            node,
+            chain,
+            chain_id,
+            bob_account,
+            blocks: Vec::new(),
+        }
     }
 
     /// Returns the funded test account that creates and holds the B-20 supply.
@@ -166,28 +201,6 @@ impl BerylTestEnv {
     /// Returns Carol's recipient address for B-20 transfer assertions.
     pub(crate) const fn carol() -> Address {
         Account::Charlie.address()
-    }
-
-    /// Returns the address created by the first test-account deployment.
-    pub(crate) fn first_contract_address(&self) -> Address {
-        TEST_ACCOUNT_ADDRESS.create(0)
-    }
-
-    /// Creates and signs a test-account transaction.
-    pub(crate) fn create_tx(&self, to: TxKind, input: Bytes, gas_limit: u64) -> BaseTxEnvelope {
-        let account = self.sequencer.test_account();
-        let mut account = account.lock().expect("test account lock");
-        account.create_tx(self.chain_id, to, input, U256::ZERO, gas_limit)
-    }
-
-    /// Creates and signs a transaction from Bob's account.
-    pub(crate) fn create_bob_tx(
-        &mut self,
-        to: TxKind,
-        input: Bytes,
-        gas_limit: u64,
-    ) -> BaseTxEnvelope {
-        Self::create_account_tx(self.chain_id, &mut self.bob_account, to, input, gas_limit)
     }
 
     /// Returns the L2 chain ID used by the Beryl test environment.
@@ -219,8 +232,10 @@ impl BerylTestEnv {
         (policy_type as u64) << 56 | counter
     }
 
-    /// Alternate salt for a second token creation used in deactivation/re-activation tests.
-    pub(crate) const ALT_SALT: B256 = B256::repeat_byte(0x43);
+    /// ABI-encodes `address` as a returned word.
+    pub(crate) fn address_word(address: Address) -> U256 {
+        U256::from_be_slice(address.into_word().as_slice())
+    }
 
     /// Returns the deterministic salt used to create the B-20 token.
     pub(crate) const fn b20_token_salt() -> B256 {
@@ -252,6 +267,89 @@ impl BerylTestEnv {
         B20Variant::Asset.compute_address(Self::alice(), Self::b20_security_salt()).0
     }
 
+    /// Creation parameters for the default B-20 token.
+    pub(crate) fn b20_token_params() -> IB20Factory::B20AssetCreateParams {
+        IB20Factory::B20AssetCreateParams {
+            version: B20Variant::Asset.supported_version(),
+            name: Self::B20_NAME.to_string(),
+            symbol: Self::B20_SYMBOL.to_string(),
+            initialAdmin: Self::alice(),
+            decimals: Self::B20_DECIMALS,
+        }
+    }
+
+    /// Creation parameters for the stablecoin B-20 token.
+    pub(crate) fn b20_stablecoin_params() -> IB20Factory::B20StablecoinCreateParams {
+        IB20Factory::B20StablecoinCreateParams {
+            version: B20Variant::Stablecoin.supported_version(),
+            name: Self::B20_STABLECOIN_NAME.to_string(),
+            symbol: Self::B20_STABLECOIN_SYMBOL.to_string(),
+            initialAdmin: Self::alice(),
+            currency: Self::B20_STABLECOIN_CURRENCY.to_string(),
+        }
+    }
+
+    /// Init call that mints the initial supply to Alice.
+    fn mint_initial_supply_call() -> Bytes {
+        IB20::mintCall { to: Self::alice(), amount: U256::from(Self::B20_INITIAL_SUPPLY) }
+            .abi_encode()
+            .into()
+    }
+
+    /// Builds and records the next L2 block with `transactions`.
+    pub(crate) async fn build_block(&mut self, transactions: Vec<BaseTxEnvelope>) -> BaseBlock {
+        let block = self.sequencer.build_next_block_with_transactions(transactions).await;
+        self.blocks.push(block.clone());
+        block
+    }
+
+    /// Builds and records the next L2 block without user transactions.
+    pub(crate) async fn build_empty_block(&mut self) -> BaseBlock {
+        self.build_block(Vec::new()).await
+    }
+
+    /// Returns whether `address` has deployed code at the sequencer head.
+    pub(crate) fn has_code(&self, address: Address) -> bool {
+        self.sequencer.has_code(address)
+    }
+
+    /// Creates and signs a test-account transaction.
+    fn create_tx(&self, to: TxKind, input: Bytes, gas_limit: u64) -> BaseTxEnvelope {
+        let account = self.sequencer.test_account();
+        let mut account = account.lock().expect("test account lock");
+        account.create_tx(self.chain_id, to, input, U256::ZERO, gas_limit)
+    }
+
+    /// Creates a transaction from Alice that sends `call` to `target`.
+    pub(crate) fn call_tx(&self, target: Address, call: impl SolCall) -> BaseTxEnvelope {
+        self.create_tx(TxKind::Call(target), call.abi_encode().into(), Self::B20_GAS_LIMIT)
+    }
+
+    /// Creates a transaction from Bob that sends `call` to `target`.
+    pub(crate) fn bob_call_tx(&mut self, target: Address, call: impl SolCall) -> BaseTxEnvelope {
+        self.bob_account.create_tx(
+            self.chain_id,
+            TxKind::Call(target),
+            call.abi_encode().into(),
+            U256::ZERO,
+            Self::B20_GAS_LIMIT,
+        )
+    }
+
+    /// Creates a B-20 factory `createB20` transaction.
+    pub(crate) fn create_b20_tx(
+        &self,
+        variant: IB20Factory::B20Variant,
+        salt: B256,
+        params: Bytes,
+        init_calls: Vec<Bytes>,
+    ) -> BaseTxEnvelope {
+        self.call_tx(
+            B20FactoryStorage::ADDRESS,
+            IB20Factory::createB20Call { variant, salt, params, initCalls: init_calls },
+        )
+    }
+
     /// Creates a transaction that calls the B-20 token factory with the default salt.
     pub(crate) fn create_b20_token_tx(&self) -> BaseTxEnvelope {
         self.create_b20_token_with_salt_tx(Self::b20_token_salt())
@@ -259,39 +357,72 @@ impl BerylTestEnv {
 
     /// Creates a transaction that calls the B-20 token factory with the given `salt`.
     pub(crate) fn create_b20_token_with_salt_tx(&self, salt: B256) -> BaseTxEnvelope {
-        self.create_tx(
-            TxKind::Call(B20FactoryStorage::ADDRESS),
-            Bytes::from(self.create_b20_token_call_with_salt(salt).abi_encode()),
-            Self::B20_GAS_LIMIT,
+        self.create_b20_token_with_init_calls_tx(salt, Vec::new())
+    }
+
+    /// Creates the default B-20 token at `salt`, running `init_calls` before the initial mint.
+    pub(crate) fn create_b20_token_with_init_calls_tx(
+        &self,
+        salt: B256,
+        mut init_calls: Vec<Bytes>,
+    ) -> BaseTxEnvelope {
+        init_calls.push(Self::mint_initial_supply_call());
+        self.create_b20_tx(
+            IB20Factory::B20Variant::ASSET,
+            salt,
+            Self::b20_token_params().abi_encode().into(),
+            init_calls,
         )
     }
 
     /// Creates a transaction that calls the B-20 token factory for a stablecoin.
     pub(crate) fn create_b20_stablecoin_tx(&self) -> BaseTxEnvelope {
-        self.create_b20_stablecoin_with_salt_tx(Self::b20_stablecoin_salt())
-    }
-
-    /// Creates a stablecoin factory transaction with the given `salt`.
-    pub(crate) fn create_b20_stablecoin_with_salt_tx(&self, salt: B256) -> BaseTxEnvelope {
-        self.create_tx(
-            TxKind::Call(B20FactoryStorage::ADDRESS),
-            Bytes::from(self.create_b20_stablecoin_call_with_salt(salt).abi_encode()),
-            Self::B20_GAS_LIMIT,
+        self.create_b20_tx(
+            IB20Factory::B20Variant::STABLECOIN,
+            Self::b20_stablecoin_salt(),
+            Self::b20_stablecoin_params().abi_encode().into(),
+            vec![Self::mint_initial_supply_call()],
         )
     }
 
     /// Creates a transaction that calls the B-20 token factory for a security token.
     pub(crate) fn create_b20_security_tx(&self) -> BaseTxEnvelope {
-        self.create_b20_security_with_salt_tx(Self::b20_security_salt())
+        let params = IB20Factory::B20AssetCreateParams {
+            version: B20Variant::Asset.supported_version(),
+            name: Self::B20_ASSET_NAME.to_string(),
+            symbol: Self::B20_ASSET_SYMBOL.to_string(),
+            initialAdmin: Self::alice(),
+            decimals: Self::B20_ASSET_DECIMALS,
+        };
+        self.create_b20_tx(
+            IB20Factory::B20Variant::ASSET,
+            Self::b20_security_salt(),
+            params.abi_encode().into(),
+            vec![Self::mint_initial_supply_call()],
+        )
     }
 
-    /// Creates a security-token factory transaction with the given `salt`.
-    pub(crate) fn create_b20_security_with_salt_tx(&self, salt: B256) -> BaseTxEnvelope {
-        self.create_tx(
-            TxKind::Call(B20FactoryStorage::ADDRESS),
-            Bytes::from(self.create_b20_security_call_with_salt(salt).abi_encode()),
-            Self::B20_GAS_LIMIT,
-        )
+    /// Builds a block with `create_tx` and asserts it deployed `token` with the initial supply
+    /// minted to Alice.
+    pub(crate) async fn create_token(
+        &mut self,
+        token: Address,
+        create_tx: BaseTxEnvelope,
+    ) -> BaseBlock {
+        let block = self.build_block(vec![create_tx]).await;
+        assert!(self.user_tx_succeeded(&block, 0), "B-20 creation transaction must succeed");
+        assert!(self.has_code(token), "B-20 token code must be deployed");
+        self.assert_transfer_log(
+            &block,
+            0,
+            token,
+            Address::ZERO,
+            Self::alice(),
+            Self::B20_INITIAL_SUPPLY,
+        );
+        self.assert_total_supply(token, Self::B20_INITIAL_SUPPLY);
+        self.assert_balances(token, Self::B20_INITIAL_SUPPLY, 0, 0);
+        block
     }
 
     /// Creates and signs a transaction that deploys a staticcall probe for `target`.
@@ -310,153 +441,149 @@ impl BerylTestEnv {
     }
 
     /// Creates a transaction that calls a deployed staticcall probe with arbitrary calldata.
-    pub(crate) fn call_staticcall_probe_tx(
-        &self,
-        probe: Address,
-        input: Bytes,
-        gas_limit: u64,
-    ) -> BaseTxEnvelope {
-        self.create_tx(TxKind::Call(probe), input, gas_limit)
-    }
-
-    /// Creates a transaction that transfers B-20 tokens from Alice to `to`.
-    pub(crate) fn transfer_b20_tx(
-        &self,
-        token: Address,
-        to: Address,
-        amount: U256,
-    ) -> BaseTxEnvelope {
-        self.create_tx(
-            TxKind::Call(token),
-            Bytes::from(IB20::transferCall { to, amount }.abi_encode()),
-            Self::B20_GAS_LIMIT,
-        )
-    }
-
-    /// Creates a transaction that approves `spender` to spend Alice's B-20 tokens.
-    pub(crate) fn approve_b20_tx(
-        &self,
-        token: Address,
-        spender: Address,
-        amount: U256,
-    ) -> BaseTxEnvelope {
-        self.create_tx(
-            TxKind::Call(token),
-            Bytes::from(IB20::approveCall { spender, amount }.abi_encode()),
-            Self::B20_GAS_LIMIT,
-        )
-    }
-
-    /// Creates a transaction that transfers B-20 tokens from Bob to `to`.
-    pub(crate) fn transfer_b20_from_bob_tx(
-        &mut self,
-        token: Address,
-        to: Address,
-        amount: U256,
-    ) -> BaseTxEnvelope {
-        let input = Bytes::from(IB20::transferCall { to, amount }.abi_encode());
-        Self::create_account_tx(
-            self.chain_id,
-            &mut self.bob_account,
-            TxKind::Call(token),
-            input,
-            Self::B20_GAS_LIMIT,
-        )
-    }
-
-    /// Creates a transaction that transfers B-20 tokens from Alice using Bob's allowance.
-    pub(crate) fn transfer_b20_from_alice_by_bob_tx(
-        &mut self,
-        token: Address,
-        to: Address,
-        amount: U256,
-    ) -> BaseTxEnvelope {
-        let input =
-            Bytes::from(IB20::transferFromCall { from: Self::alice(), to, amount }.abi_encode());
-        Self::create_account_tx(
-            self.chain_id,
-            &mut self.bob_account,
-            TxKind::Call(token),
-            input,
-            Self::B20_GAS_LIMIT,
-        )
+    pub(crate) fn call_staticcall_probe_tx(&self, probe: Address, input: Bytes) -> BaseTxEnvelope {
+        self.create_tx(TxKind::Call(probe), input, Self::B20_PROBE_GAS_LIMIT)
     }
 
     /// Creates an activation registry `activate(feature)` transaction signed by the admin.
     ///
     /// The test rollup config sets `TEST_ACCOUNT_ADDRESS` as the activation admin.
     pub(crate) fn activate_feature_tx(&self, feature: B256) -> BaseTxEnvelope {
-        let input = Bytes::from(IActivationRegistry::activateCall { feature }.abi_encode());
-        self.create_tx(TxKind::Call(ActivationRegistryStorage::ADDRESS), input, Self::B20_GAS_LIMIT)
+        self.call_tx(
+            ActivationRegistryStorage::ADDRESS,
+            IActivationRegistry::activateCall { feature },
+        )
     }
 
     /// Creates an activation registry `deactivate(feature)` transaction signed by the admin.
     pub(crate) fn deactivate_feature_tx(&self, feature: B256) -> BaseTxEnvelope {
-        let input = Bytes::from(IActivationRegistry::deactivateCall { feature }.abi_encode());
-        self.create_tx(TxKind::Call(ActivationRegistryStorage::ADDRESS), input, Self::B20_GAS_LIMIT)
+        self.call_tx(
+            ActivationRegistryStorage::ADDRESS,
+            IActivationRegistry::deactivateCall { feature },
+        )
     }
 
     /// Creates an activation registry `setAdmin(newAdmin)` transaction signed by the admin.
     pub(crate) fn set_activation_admin_tx(&self, new_admin: Address) -> BaseTxEnvelope {
-        let input =
-            Bytes::from(IActivationRegistry::setAdminCall { newAdmin: new_admin }.abi_encode());
-        self.create_tx(TxKind::Call(ActivationRegistryStorage::ADDRESS), input, Self::B20_GAS_LIMIT)
-    }
-
-    /// Creates a transaction that calls `totalSupply()` through `probe`.
-    pub(crate) fn probe_b20_total_supply_tx(&self, probe: Address) -> BaseTxEnvelope {
-        self.create_tx(
-            TxKind::Call(probe),
-            Bytes::from(IB20::totalSupplyCall {}.abi_encode()),
-            Self::B20_PROBE_GAS_LIMIT,
+        self.call_tx(
+            ActivationRegistryStorage::ADDRESS,
+            IActivationRegistry::setAdminCall { newAdmin: new_admin },
         )
     }
 
-    /// Creates a transaction that calls `balanceOf(account)` through `probe`.
-    pub(crate) fn probe_b20_balance_tx(&self, probe: Address, account: Address) -> BaseTxEnvelope {
-        self.create_tx(
-            TxKind::Call(probe),
-            Bytes::from(IB20::balanceOfCall { account }.abi_encode()),
-            Self::B20_PROBE_GAS_LIMIT,
-        )
-    }
+    /// Deploys one staticcall probe per case in one block, executes every case in the next block,
+    /// and asserts the full returndata payload of each.
+    pub(crate) async fn assert_staticcall_cases(
+        &mut self,
+        target: Address,
+        cases: Vec<StaticcallCase>,
+    ) {
+        let (probes, deployments): (Vec<_>, Vec<_>) =
+            cases.iter().map(|_| self.deploy_staticcall_probe_tx(target)).unzip();
 
-    /// Creates a transaction that calls `allowance(owner, spender)` through `probe`.
-    pub(crate) fn probe_b20_allowance_tx(
-        &self,
-        probe: Address,
-        owner: Address,
-        spender: Address,
-    ) -> BaseTxEnvelope {
-        self.create_tx(
-            TxKind::Call(probe),
-            Bytes::from(IB20::allowanceCall { owner, spender }.abi_encode()),
-            Self::B20_PROBE_GAS_LIMIT,
-        )
-    }
+        let deploy_block = self.build_block(deployments).await;
+        for index in 0..cases.len() {
+            assert!(
+                self.user_tx_succeeded(&deploy_block, index),
+                "staticcall probe deployment {index} must succeed"
+            );
+        }
 
-    /// Creates a transaction that calls `decimals()` through `probe`.
-    pub(crate) fn probe_b20_decimals_tx(&self, probe: Address) -> BaseTxEnvelope {
-        self.create_tx(
-            TxKind::Call(probe),
-            Bytes::from(IB20::decimalsCall {}.abi_encode()),
-            Self::B20_PROBE_GAS_LIMIT,
-        )
+        let calls = probes
+            .iter()
+            .zip(&cases)
+            .map(|(probe, case)| {
+                self.call_staticcall_probe_tx(*probe, Bytes::from(case.input.clone()))
+            })
+            .collect();
+        let call_block = self.build_block(calls).await;
+
+        for (index, (probe, case)) in probes.iter().zip(&cases).enumerate() {
+            assert!(
+                self.user_tx_succeeded(&call_block, index),
+                "{} probe transaction must succeed",
+                case.label
+            );
+            assert!(self.probe_call_succeeded(*probe), "{} staticcall must succeed", case.label);
+            assert_eq!(
+                self.probe_return_word(*probe),
+                case.expected_word,
+                "{} staticcall must return the expected first word",
+                case.label
+            );
+            assert_eq!(
+                self.probe_return_size(*probe),
+                U256::from(case.expected_returndata.len()),
+                "{} staticcall must return the expected byte length",
+                case.label
+            );
+            assert_eq!(
+                self.probe_return_hash(*probe),
+                keccak256(&case.expected_returndata),
+                "{} staticcall must return the expected ABI payload",
+                case.label
+            );
+        }
     }
 
     /// Reads the B-20 token's total supply from storage.
-    pub(crate) fn b20_total_supply(&self, token: Address) -> U256 {
+    fn b20_total_supply(&self, token: Address) -> U256 {
         self.sequencer.storage_at(token, B20_TOTAL_SUPPLY_SLOT)
     }
 
     /// Reads a B-20 account balance from storage.
-    pub(crate) fn b20_balance(&self, token: Address, account: Address) -> U256 {
-        self.sequencer.storage_at(token, Self::b20_balance_slot(account))
+    fn b20_balance(&self, token: Address, account: Address) -> U256 {
+        self.sequencer.storage_at(token, account.mapping_slot(B20_BALANCES_SLOT))
     }
 
     /// Reads a B-20 allowance from storage.
-    pub(crate) fn b20_allowance(&self, token: Address, owner: Address, spender: Address) -> U256 {
-        self.sequencer.storage_at(token, Self::b20_allowance_slot(owner, spender))
+    fn b20_allowance(&self, token: Address, owner: Address, spender: Address) -> U256 {
+        let slot = spender.mapping_slot(owner.mapping_slot(B20_ALLOWANCES_SLOT));
+        self.sequencer.storage_at(token, slot)
+    }
+
+    /// Asserts a token's total supply from storage.
+    #[track_caller]
+    pub(crate) fn assert_total_supply(&self, token: Address, expected: u64) {
+        assert_eq!(
+            self.b20_total_supply(token),
+            U256::from(expected),
+            "B-20 total supply must match expected value"
+        );
+    }
+
+    /// Asserts one account's token balance from storage.
+    #[track_caller]
+    pub(crate) fn assert_balance(&self, token: Address, account: Address, expected: u64) {
+        assert_eq!(
+            self.b20_balance(token, account),
+            U256::from(expected),
+            "B-20 balance for {account} must match expected value"
+        );
+    }
+
+    /// Asserts the Alice, Bob, and Carol token balances from storage.
+    #[track_caller]
+    pub(crate) fn assert_balances(&self, token: Address, alice: u64, bob: u64, carol: u64) {
+        self.assert_balance(token, Self::alice(), alice);
+        self.assert_balance(token, Self::bob(), bob);
+        self.assert_balance(token, Self::carol(), carol);
+    }
+
+    /// Asserts a token allowance from storage.
+    #[track_caller]
+    pub(crate) fn assert_allowance(
+        &self,
+        token: Address,
+        owner: Address,
+        spender: Address,
+        expected: u64,
+    ) {
+        assert_eq!(
+            self.b20_allowance(token, owner, spender),
+            U256::from(expected),
+            "B-20 allowance must match expected value"
+        );
     }
 
     /// Reads whether a staticcall probe's most recent call succeeded.
@@ -470,12 +597,12 @@ impl BerylTestEnv {
     }
 
     /// Reads the returned byte length from a staticcall probe's most recent call.
-    pub(crate) fn probe_return_size(&self, probe: Address) -> U256 {
+    fn probe_return_size(&self, probe: Address) -> U256 {
         self.sequencer.storage_at(probe, PROBE_RETURN_SIZE_SLOT)
     }
 
     /// Reads `keccak256(returndata)` from a staticcall probe's most recent call.
-    pub(crate) fn probe_return_hash(&self, probe: Address) -> B256 {
+    fn probe_return_hash(&self, probe: Address) -> B256 {
         B256::from(self.sequencer.storage_at(probe, PROBE_RETURN_HASH_SLOT).to_be_bytes::<32>())
     }
 
@@ -485,7 +612,7 @@ impl BerylTestEnv {
     }
 
     /// Returns the receipt for a non-deposit transaction in `block`.
-    pub(crate) fn user_tx_receipt(&self, block: &BaseBlock, user_tx_index: usize) -> BaseReceipt {
+    fn user_tx_receipt(&self, block: &BaseBlock, user_tx_index: usize) -> BaseReceipt {
         let deposit_count = block
             .body
             .transactions
@@ -502,46 +629,70 @@ impl BerylTestEnv {
             .unwrap_or_else(|| panic!("user tx receipt {user_tx_index} must exist"))
     }
 
-    /// Returns whether a user transaction emitted the expected B-20 `Transfer` event.
-    pub(crate) fn b20_transfer_log_emitted(
+    /// Returns whether a user transaction emitted `expected` from `emitter`.
+    pub(crate) fn log_emitted(
+        &self,
+        block: &BaseBlock,
+        user_tx_index: usize,
+        emitter: Address,
+        expected: &LogData,
+    ) -> bool {
+        self.user_tx_receipt(block, user_tx_index)
+            .logs()
+            .iter()
+            .any(|log| log.address == emitter && log.data == *expected)
+    }
+
+    /// Asserts that a user transaction emitted `expected` from `emitter`.
+    #[track_caller]
+    pub(crate) fn assert_log(
+        &self,
+        block: &BaseBlock,
+        user_tx_index: usize,
+        emitter: Address,
+        expected: LogData,
+    ) {
+        assert!(
+            self.log_emitted(block, user_tx_index, emitter, &expected),
+            "transaction {user_tx_index} must emit the expected event from {emitter}; \
+             expected={expected:?}, logs={:?}",
+            self.user_tx_receipt(block, user_tx_index).logs()
+        );
+    }
+
+    /// Asserts that a user transaction emitted a B-20 `Transfer` event.
+    #[track_caller]
+    pub(crate) fn assert_transfer_log(
         &self,
         block: &BaseBlock,
         user_tx_index: usize,
         token: Address,
         from: Address,
         to: Address,
-        amount: U256,
-    ) -> bool {
-        let expected = IB20::Transfer { from, to, amount }.encode_log_data();
-        self.user_tx_receipt(block, user_tx_index)
-            .logs()
-            .iter()
-            .any(|log| log.address == token && log.data == expected)
+        amount: u64,
+    ) {
+        let expected = IB20::Transfer { from, to, amount: U256::from(amount) }.encode_log_data();
+        self.assert_log(block, user_tx_index, token, expected);
     }
 
-    /// Returns whether a user transaction emitted the expected B-20 `Approval` event.
-    pub(crate) fn b20_approval_log_emitted(
+    /// Asserts that a user transaction emitted a B-20 `Approval` event.
+    #[track_caller]
+    pub(crate) fn assert_approval_log(
         &self,
         block: &BaseBlock,
         user_tx_index: usize,
         token: Address,
         owner: Address,
         spender: Address,
-        amount: U256,
-    ) -> bool {
-        let expected = IB20::Approval { owner, spender, amount }.encode_log_data();
-        self.user_tx_receipt(block, user_tx_index)
-            .logs()
-            .iter()
-            .any(|log| log.address == token && log.data == expected)
+        amount: u64,
+    ) {
+        let expected =
+            IB20::Approval { owner, spender, amount: U256::from(amount) }.encode_log_data();
+        self.assert_log(block, user_tx_index, token, expected);
     }
 
-    /// Batches the supplied L2 blocks, derives each one, and asserts the final safe head.
-    pub(crate) async fn derive_blocks(
-        &mut self,
-        blocks: impl IntoIterator<Item = (BaseBlock, u64)>,
-        expected_safe_head: u64,
-    ) {
+    /// Batches every recorded L2 block, derives each one, and asserts the final safe head.
+    pub(crate) async fn derive(mut self) {
         let batcher = Batcher::new(
             ActionL2Source::new(),
             &self.harness.rollup_config,
@@ -549,12 +700,13 @@ impl BerylTestEnv {
         );
         self.node.initialize().await;
 
-        for (block, i) in blocks {
+        let expected_safe_head = self.blocks.len() as u64;
+        for (index, block) in self.blocks.into_iter().enumerate() {
             batcher.push_block(block);
             batcher.advance(&mut self.harness.l1).await;
             self.chain.push(self.harness.l1.tip().clone());
             let derived = self.node.run_until_idle().await;
-            assert_eq!(derived, 1, "L1 block {i} should derive exactly one L2 block");
+            assert_eq!(derived, 1, "L1 block {} should derive exactly one L2 block", index + 1);
         }
 
         assert_eq!(
@@ -562,55 +714,6 @@ impl BerylTestEnv {
             expected_safe_head,
             "all {expected_safe_head} L2 blocks must derive through the Beryl boundary"
         );
-    }
-
-    fn create_b20_token_call_with_salt(&self, salt: B256) -> IB20Factory::createB20Call {
-        IB20Factory::createB20Call {
-            variant: IB20Factory::B20Variant::ASSET,
-            salt,
-            params: self.b20_token_params().abi_encode().into(),
-            initCalls: vec![
-                IB20::mintCall { to: Self::alice(), amount: U256::from(Self::B20_INITIAL_SUPPLY) }
-                    .abi_encode()
-                    .into(),
-            ],
-        }
-    }
-
-    fn create_b20_stablecoin_call_with_salt(&self, salt: B256) -> IB20Factory::createB20Call {
-        IB20Factory::createB20Call {
-            variant: IB20Factory::B20Variant::STABLECOIN,
-            salt,
-            params: self.b20_stablecoin_params().abi_encode().into(),
-            initCalls: vec![
-                IB20::mintCall { to: Self::alice(), amount: U256::from(Self::B20_INITIAL_SUPPLY) }
-                    .abi_encode()
-                    .into(),
-            ],
-        }
-    }
-
-    fn create_b20_security_call_with_salt(&self, salt: B256) -> IB20Factory::createB20Call {
-        IB20Factory::createB20Call {
-            variant: IB20Factory::B20Variant::ASSET,
-            salt,
-            params: self.b20_asset_params().abi_encode().into(),
-            initCalls: vec![
-                IB20::mintCall { to: Self::alice(), amount: U256::from(Self::B20_INITIAL_SUPPLY) }
-                    .abi_encode()
-                    .into(),
-            ],
-        }
-    }
-
-    fn create_account_tx(
-        chain_id: u64,
-        account: &mut TestAccount,
-        to: TxKind,
-        input: Bytes,
-        gas_limit: u64,
-    ) -> BaseTxEnvelope {
-        account.create_tx(chain_id, to, input, U256::ZERO, gas_limit)
     }
 
     fn staticcall_probe_init_code(target: Address) -> Bytes {
@@ -632,43 +735,42 @@ impl BerylTestEnv {
         init_code.extend_from_slice(&runtime);
         Bytes::from(init_code)
     }
+}
 
-    fn b20_token_params(&self) -> IB20Factory::B20AssetCreateParams {
-        IB20Factory::B20AssetCreateParams {
-            version: B20Variant::Asset.supported_version(),
-            name: Self::B20_NAME.to_string(),
-            symbol: Self::B20_SYMBOL.to_string(),
-            initialAdmin: Self::alice(),
-            decimals: 6,
-        }
+/// Expected output for a staticcall probe invocation.
+pub(crate) struct StaticcallCase {
+    label: &'static str,
+    input: Vec<u8>,
+    expected_word: U256,
+    expected_returndata: Vec<u8>,
+}
+
+impl StaticcallCase {
+    /// Creates a staticcall case from full expected ABI returndata.
+    pub(crate) fn returndata(
+        label: &'static str,
+        input: Vec<u8>,
+        expected_returndata: Vec<u8>,
+    ) -> Self {
+        let mut word = [0u8; 32];
+        let copied = expected_returndata.len().min(word.len());
+        word[..copied].copy_from_slice(&expected_returndata[..copied]);
+        Self { label, input, expected_word: U256::from_be_bytes(word), expected_returndata }
     }
 
-    fn b20_stablecoin_params(&self) -> IB20Factory::B20StablecoinCreateParams {
-        IB20Factory::B20StablecoinCreateParams {
-            version: B20Variant::Stablecoin.supported_version(),
-            name: Self::B20_STABLECOIN_NAME.to_string(),
-            symbol: Self::B20_STABLECOIN_SYMBOL.to_string(),
-            initialAdmin: Self::alice(),
-            currency: Self::B20_STABLECOIN_CURRENCY.to_string(),
-        }
+    /// Creates a staticcall case for a single-word ABI value.
+    pub(crate) fn word(label: &'static str, input: Vec<u8>, expected_word: U256) -> Self {
+        Self::returndata(label, input, expected_word.abi_encode())
     }
 
-    fn b20_asset_params(&self) -> IB20Factory::B20AssetCreateParams {
-        IB20Factory::B20AssetCreateParams {
-            version: B20Variant::Asset.supported_version(),
-            name: Self::B20_ASSET_NAME.to_string(),
-            symbol: Self::B20_ASSET_SYMBOL.to_string(),
-            initialAdmin: Self::alice(),
-            decimals: Self::B20_ASSET_DECIMALS,
-        }
+    /// Creates a staticcall case for a `bytes32` ABI value.
+    pub(crate) fn bytes32(label: &'static str, input: Vec<u8>, expected: B256) -> Self {
+        Self::returndata(label, input, expected.abi_encode())
     }
 
-    fn b20_balance_slot(account: Address) -> U256 {
-        account.mapping_slot(B20_BALANCES_SLOT)
-    }
-
-    fn b20_allowance_slot(owner: Address, spender: Address) -> U256 {
-        spender.mapping_slot(owner.mapping_slot(B20_ALLOWANCES_SLOT))
+    /// Creates a staticcall case for a dynamic string ABI value.
+    pub(crate) fn string(label: &'static str, input: Vec<u8>, expected: &str) -> Self {
+        Self::returndata(label, input, expected.to_string().abi_encode())
     }
 }
 

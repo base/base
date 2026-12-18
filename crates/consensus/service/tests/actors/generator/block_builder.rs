@@ -4,8 +4,9 @@ use alloy_consensus::{Block, EMPTY_OMMER_ROOT_HASH};
 use alloy_eips::Encodable2718;
 use alloy_primitives::Bytes;
 use arbitrary::{Arbitrary, Unstructured};
-use base_common_consensus::BaseTxEnvelope;
+use base_common_consensus::{BaseTxEnvelope, TxDeposit};
 use base_common_rpc_types_engine::{BaseExecutionPayload, BaseExecutionPayloadEnvelope};
+use base_protocol::L1BlockInfoBedrock;
 use libp2p::bytes::BufMut;
 
 use crate::actors::generator::seed::SeedGenerator;
@@ -53,6 +54,15 @@ impl SeedGenerator {
 
         // Generate a random instance of MyStruct
         let mut block: Block<BaseTxEnvelope> = Block::arbitrary_take_rest(u).unwrap();
+        // Gossip only accepts blocks that start with a decodable L1-info deposit.
+        block.body.transactions.insert(
+            0,
+            TxDeposit {
+                input: L1BlockInfoBedrock::default().encode_calldata(),
+                ..Default::default()
+            }
+            .into(),
+        );
 
         let transactions: Vec<Bytes> =
             block.body.transactions().map(|tx| tx.encoded_2718().into()).collect();

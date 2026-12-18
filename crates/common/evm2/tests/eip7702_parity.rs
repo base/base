@@ -86,7 +86,7 @@ fn run_evm2(upgrade: BaseUpgrade) -> Result<Outcome, HandlerError> {
     let inner =
         TxEnvelope::Eip7702(evm2::ethereum::LazyTxEip7702::from_cached_recovered_authorizations(
             tx,
-            vec![recovered_auth()],
+            vec![Some(AUTHORITY)],
         ));
     let envelope = BaseTxEnvelope::standard(inner, enveloped());
     let result = evm.transact(&Recovered::new_unchecked(envelope, SENDER))?.commit();
@@ -166,13 +166,6 @@ fn set_code_transaction_fork_gate_matches_revm() {
                 delegation_code_hash(),
                 "delegation must be applied at {upgrade:?}",
             );
-            // evm2 does not implement Everest gas-limit billing yet, under which revm bills the
-            // full gas limit, so gas used is only compared before Everest.
-            let revm = if (upgrade as u8) >= (BaseUpgrade::Everest as u8) {
-                Outcome { gas_used: evm2.gas_used, ..revm }
-            } else {
-                revm
-            };
             assert_eq!(evm2, revm, "set-code tx outcome diverged at {upgrade:?}");
         }
     }

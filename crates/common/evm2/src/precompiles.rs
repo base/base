@@ -2,6 +2,7 @@
 
 use alloy_primitives::{Address, address};
 use base_common_genesis::BaseFeature;
+use base_common_precompiles::BaseEvm2Precompiles;
 use evm2::{
     Evm, Precompiles,
     interpreter::{GasTracker, Message},
@@ -37,11 +38,11 @@ macro_rules! capped_precompile {
     ($(#[$attr:meta])* $name:ident, $max:expr, $halt:ident, $inner:path) => {
         $(#[$attr])*
         pub fn $name(
-            _evm: &mut Evm<'_, BaseEvmTypes>,
+            evm: &mut Evm<'_, BaseEvmTypes>,
             message: &Message<BaseEvmTypes>,
             gas: &mut GasTracker,
         ) -> PrecompileResult {
-            let input = message.input.as_ref();
+            let input = evm.message_input(message);
             if input.len() > $max {
                 return Err(PrecompileHalt::$halt.into());
             }
@@ -120,8 +121,7 @@ impl BaseEvmTypes {
     /// - **Isthmus** caps the BLS12-381 G1/G2 MSM and pairing (`0x0c`/`0x0e`/`0x0f`) inputs;
     ///   **Jovian** tightens those caps.
     ///
-    /// The Beryl/Cobalt dynamic precompiles (B20 factory, registries, `TxContext`, `NonceManager`)
-    /// remain follow-up work.
+    /// The Beryl/Cobalt stateful precompiles are layered on by [`Self::native_precompiles`].
     pub fn precompiles(spec: BaseSpecId) -> Precompiles<Self> {
         let mut precompiles = Precompiles::base(spec.into());
         let map = precompiles.as_map_mut();
@@ -184,6 +184,20 @@ impl BaseEvmTypes {
 
         precompiles
     }
+
+    /// Returns the full Base precompile provider for `spec`: the static set of
+    /// [`Self::precompiles`] plus the stateful native precompiles, gated exactly like the revm
+    /// `BasePrecompiles` — the B-20 factory and tokens, the policy registry, and the activation
+    /// registry from **Beryl**, and the Base transaction `TxContext` and `NonceManager` from **Cobalt**.
+    ///
+    /// `activation_admin_address` is the chain's static activation registry admin.
+    pub fn native_precompiles(
+        spec: BaseSpecId,
+        activation_admin_address: Option<Address>,
+    ) -> BaseEvm2Precompiles<Self> {
+        BaseEvm2Precompiles::new(Self::precompiles(spec), spec.upgrade())
+            .with_activation_admin_address(activation_admin_address)
+    }
 }
 
 #[cfg(test)]
@@ -196,8 +210,8 @@ mod tests {
     /// The RIP-7212 secp256r1 `P256VERIFY` precompile address.
     const P256_ADDRESS: Address = address!("0x0000000000000000000000000000000000000100");
 
-    /// Builds a minimal EVM at `upgrade` (the capped precompile fns ignore the EVM, but their
-    /// signature requires one).
+    /// Builds a minimal EVM at `upgrade`, which the capped precompile fns read their input
+    /// through.
     fn evm(upgrade: BaseUpgrade) -> Evm<'static, BaseEvmTypes> {
         let spec = BaseSpecId::new(upgrade);
         Evm::new(
@@ -235,7 +249,10 @@ mod tests {
 
     /// Builds a message carrying `input` bytes, for driving a precompile.
     fn message(input: Vec<u8>) -> Message<BaseEvmTypes> {
-        Message::<BaseEvmTypes> { input: input.into(), ..Default::default() }
+        Message::<BaseEvmTypes> {
+            input: alloy_primitives::Bytes::from(input).into(),
+            ..Default::default()
+        }
     }
 
     #[test]

@@ -1,10 +1,8 @@
 //! Action tests for shadow-sequencer canonical catch-up.
 
 use base_action_harness::{
-    ActionL2Source, ActionTestHarness, Batcher, BatcherConfig, ExecutionPayloadConverter,
-    L1MinerConfig, SharedL1Chain, TestRollupConfigBuilder,
+    BatcherConfig, DerivationEnv, ExecutionPayloadConverter, TestRollupConfigBuilder,
 };
-use base_batcher_encoder::{DaType, EncoderConfig};
 use base_common_rpc_types_engine::{BaseExecutionPayload, BaseExecutionPayloadEnvelope};
 use base_consensus_node::CanonicalUnsafeCatchup;
 
@@ -15,28 +13,16 @@ async fn late_shadow_catches_up_safe_then_unsafe() {
     const SAFE_BLOCKS: usize = 5;
     const UNSAFE_BLOCKS: usize = 3;
 
-    let batcher_config = BatcherConfig {
-        encoder: EncoderConfig { da_type: DaType::Calldata, ..EncoderConfig::default() },
-        ..BatcherConfig::default()
-    };
-    let rollup_config = TestRollupConfigBuilder::base_mainnet(&batcher_config).build();
-    let mut harness = ActionTestHarness::new(L1MinerConfig::default(), rollup_config);
-    let l1_chain = SharedL1Chain::from_blocks(harness.l1.chain().to_vec());
-    let mut sequencer = harness.create_l2_sequencer(l1_chain);
-    let blocks = sequencer
+    let batcher_cfg = BatcherConfig::calldata();
+    let rollup_cfg = TestRollupConfigBuilder::base_mainnet(&batcher_cfg).build();
+    let mut env = DerivationEnv::new(rollup_cfg, batcher_cfg);
+    let blocks = env
+        .sequencer
         .build_next_blocks_with_single_transactions((SAFE_BLOCKS + UNSAFE_BLOCKS) as u64)
         .await;
 
-    let (mut shadow, chain) = harness.create_test_rollup_node_from_sequencer(
-        &mut sequencer,
-        SharedL1Chain::from_blocks(harness.l1.chain().to_vec()),
-    );
-    let mut source = ActionL2Source::new();
-    for block in &blocks[..SAFE_BLOCKS] {
-        source.push(block.clone());
-    }
-    Batcher::new(source, &harness.rollup_config, batcher_config).advance(&mut harness.l1).await;
-    chain.push(harness.l1.tip().clone());
+    env.submit_l2_blocks(blocks[..SAFE_BLOCKS].iter().cloned()).await;
+    let shadow = &mut env.verifier;
     shadow.initialize().await;
 
     let envelope = |index: usize| {

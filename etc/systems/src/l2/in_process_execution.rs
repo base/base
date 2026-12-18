@@ -122,6 +122,8 @@ impl InProcessExecutionLaunch {
         .with_ws();
         rpc.auth_jwtsecret = Some(jwt_path);
         rpc.rpc_eth_proof_window = Self::RPC_ETH_PROOF_WINDOW;
+        // Base binaries decode zstd request bodies by default (`base_reth_cli::init_rpc!`).
+        rpc.http_decompression_algorithms = Some(vec!["zstd".to_owned()]);
         if let Some(port) = settings.http_port {
             rpc.http_port = port;
         }
