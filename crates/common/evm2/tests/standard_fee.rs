@@ -3,8 +3,9 @@
 //! Asserts evm2's fee routing directly, computing the expected fees from the engine-neutral
 //! [`L1FeeParams`] (the fee-math source of truth).
 //!
-//! Swept across Ecotone, Fjord, Isthmus, and Jovian to exercise each L1-cost branch (linear vs
-//! `FastLZ`) and the Isthmus/Jovian operator-fee formulas.
+//! Swept across Bedrock, Regolith, Canyon, Ecotone, Fjord, Isthmus, and Jovian to exercise each
+//! L1-cost branch (pre-Ecotone overhead/scalar, linear Ecotone, `FastLZ` Fjord) and the
+//! Isthmus/Jovian operator-fee formulas.
 
 use alloy_consensus::{TxEip1559, transaction::Recovered};
 use alloy_primitives::{Address, Bytes, TxKind, U256};
@@ -26,13 +27,22 @@ const MAX_FEE: u128 = 1_000;
 const PRIORITY_FEE: u128 = 100;
 const BASEFEE: u64 = 500;
 const L1_BASE_FEE: u64 = 1_000_000_000;
+const L1_FEE_OVERHEAD: u64 = 188;
 const L1_BASE_FEE_SCALAR: u64 = 1_000;
 const OPERATOR_FEE_SCALAR: u64 = 2_000;
 const OPERATOR_FEE_CONSTANT: u64 = 7;
-// Ecotone (linear L1 cost), Fjord (FastLZ-estimated L1 cost), Isthmus (operator fee), and
-// Jovian (operator fee × multiplier) — exercising each distinct fee branch.
-const FORKS: [BaseUpgrade; 4] =
-    [BaseUpgrade::Ecotone, BaseUpgrade::Fjord, BaseUpgrade::Isthmus, BaseUpgrade::Jovian];
+// Bedrock/Regolith/Canyon (pre-Ecotone overhead/scalar L1 cost), Ecotone (linear L1 cost),
+// Fjord (FastLZ-estimated L1 cost), Isthmus (operator fee), and Jovian (operator fee ×
+// multiplier) — exercising each distinct fee branch.
+const FORKS: [BaseUpgrade; 7] = [
+    BaseUpgrade::Bedrock,
+    BaseUpgrade::Regolith,
+    BaseUpgrade::Canyon,
+    BaseUpgrade::Ecotone,
+    BaseUpgrade::Fjord,
+    BaseUpgrade::Isthmus,
+    BaseUpgrade::Jovian,
+];
 
 /// Arbitrary EIP-2718-shaped bytes that drive the L1 data-fee byte count.
 fn enveloped() -> Bytes {
@@ -42,6 +52,7 @@ fn enveloped() -> Bytes {
 fn l1_fee_params() -> L1FeeParams {
     L1FeeParams {
         l1_base_fee: U256::from(L1_BASE_FEE),
+        l1_fee_overhead: Some(U256::from(L1_FEE_OVERHEAD)),
         l1_base_fee_scalar: U256::from(L1_BASE_FEE_SCALAR),
         operator_fee_scalar: Some(U256::from(OPERATOR_FEE_SCALAR)),
         operator_fee_constant: Some(U256::from(OPERATOR_FEE_CONSTANT)),
@@ -94,9 +105,8 @@ const fn operator_fee_active(upgrade: BaseUpgrade) -> bool {
     (upgrade as u8) >= (BaseUpgrade::Isthmus as u8)
 }
 
-/// Marks `block`'s L1 fee parameters as already loaded for its number, like the revm reference's
-/// preloaded `L1BlockInfo { l2_block: Some(0), .. }`, so execution prices fees from
-/// them instead of reading the (empty) `L1Block` predeploy.
+/// Marks `block`'s L1 fee parameters as already loaded for its number so execution prices fees
+/// from them instead of reading the (empty) `L1Block` predeploy.
 fn preloaded_l1_fee_params(block: &BlockEnv<BaseEvmTypes>) -> BaseEvmExt {
     BaseEvmExt { l1_fee_params: Some((block.number, block.ext)), ..Default::default() }
 }
@@ -115,6 +125,7 @@ fn fee_distribution_routes_each_fee_to_its_vault() {
         // Expected fees, computed independently from the surviving L1FeeParams. This guards evm2's
         // routing (which sink each fee lands in), not the fee math itself.
         let expected_l1 = params.calculate_tx_l1_cost(&enveloped(), upgrade);
+        assert!(expected_l1 > U256::ZERO, "L1 fee must be nonzero @ {upgrade:?}");
         let expected_base = U256::from(BASEFEE) * gas_used;
         // Effective priority = min(max_priority, max_fee - basefee) = 100 here.
         let expected_priority = U256::from(PRIORITY_FEE) * gas_used;
@@ -258,11 +269,57 @@ fn l1_fee_is_priced_from_the_l1_block_predeploy() {
     let expected = params.calculate_tx_l1_cost(&enveloped(), BaseUpgrade::Ecotone);
     assert!(expected > U256::ZERO);
     assert_eq!(balance(&mut evm, Predeploys::L1_FEE_VAULT), expected);
+
+    // Pre-Ecotone (Bedrock/Regolith/Canyon): reads overhead (slot 5) and scalar (slot 6).
+    for upgrade in [BaseUpgrade::Bedrock, BaseUpgrade::Regolith, BaseUpgrade::Canyon] {
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(
+            &SENDER,
+            evm2::AccountInfo { balance: initial, ..Default::default() },
+        );
+        db.insert_account_info(&Predeploys::L1_BLOCK_INFO, evm2::AccountInfo::default());
+        for (slot, value) in [
+            (L1Block::L1_BASE_FEE_SLOT, U256::from(L1_BASE_FEE)),
+            (L1Block::L1_OVERHEAD_SLOT, U256::from(L1_FEE_OVERHEAD)),
+            (L1Block::L1_SCALAR_SLOT, U256::from(L1_BASE_FEE_SCALAR)),
+        ] {
+            db.insert_account_storage(&Predeploys::L1_BLOCK_INFO, &slot, &value);
+        }
+        let spec = BaseSpecId::new(upgrade);
+        let block = BlockEnv::<BaseEvmTypes> {
+            beneficiary: COINBASE,
+            basefee: U256::from(BASEFEE),
+            ..Default::default()
+        };
+        let mut evm = Evm::new(
+            spec,
+            block,
+            BaseEvmTypes::tx_registry(spec),
+            db,
+            Precompiles::base(spec.into()),
+        );
+        let _ =
+            evm.transact(&Recovered::new_unchecked(eip1559_envelope(), SENDER)).unwrap().commit();
+
+        let pre_params = L1FeeParams {
+            l1_base_fee: U256::from(L1_BASE_FEE),
+            l1_fee_overhead: Some(U256::from(L1_FEE_OVERHEAD)),
+            l1_base_fee_scalar: U256::from(L1_BASE_FEE_SCALAR),
+            ..Default::default()
+        };
+        let expected_pre = pre_params.calculate_tx_l1_cost(&enveloped(), upgrade);
+        assert!(expected_pre > U256::ZERO, "pre-Ecotone L1 fee must be nonzero @ {upgrade:?}");
+        assert_eq!(
+            balance(&mut evm, Predeploys::L1_FEE_VAULT),
+            expected_pre,
+            "pre-Ecotone L1 fee vault @ {upgrade:?}",
+        );
+    }
 }
 
 #[test]
 fn balance_top_up_without_balance_check_is_fatal() {
-    // The hooks apply revm's simulation rule themselves, so a version that turns off the balance
+    // The hooks apply the simulation rule themselves, so a version that turns off the balance
     // check but leaves the top-up on would charge fees the caller never had: it fails instead,
     // whether or not fee charging is enabled.
     let balance_before = U256::from(10u128.pow(18));
