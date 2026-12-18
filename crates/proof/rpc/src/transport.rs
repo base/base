@@ -563,14 +563,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn redact_reqwest_error_strips_opaque_origin_url() {
+    async fn opaque_origin_error_strips_url() {
         let url = Url::parse("data:text/plain,secret-key?token=abc").expect("valid data url");
-        let req_err =
-            Client::new().get(url).send().await.expect_err("unsupported data scheme should fail");
-        let redacted = RedactingTransport::redact_reqwest_error(req_err);
-        assert!(redacted.url().is_none(), "opaque origin URL should be cleared");
-        assert_no_secrets("display", &redacted.to_string());
-        assert_no_secrets("debug", &format!("{redacted:?}"));
+        let client = RpcClientConfig::new(url).build_client().expect("build client");
+        let err = RootProvider::<Ethereum>::new(client)
+            .get_chain_id()
+            .await
+            .expect_err("unsupported data scheme should fail");
+        let req_err = find_reqwest_error(&err).expect("reqwest error downcast should be preserved");
+        assert!(req_err.url().is_none(), "opaque origin URL should be cleared");
+        assert_no_secrets("display", &err.to_string());
+        assert_no_secrets("debug", &format!("{err:?}"));
+        assert_no_secrets("RpcError", &RpcError::from(err).to_string());
     }
 
     #[test]
