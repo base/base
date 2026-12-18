@@ -3,19 +3,20 @@
 use std::time::Duration;
 
 use alloy_rpc_client::RpcClient;
-use alloy_transport_http::{Http, reqwest::Client};
 use base_retry::RetryConfig;
+use reqwest::Client;
 use url::Url;
 
-use crate::{RpcError, RpcResult};
+use crate::{RedactingTransport, RpcError, RpcResult};
 
 /// Default LRU cache size for RPC responses.
 pub const DEFAULT_CACHE_SIZE: usize = 1000;
 
 /// Configuration for the RPC client.
-#[derive(Debug, Clone)]
+#[derive(Clone, derive_more::Debug)]
 pub struct RpcClientConfig {
     /// RPC endpoint URL.
+    #[debug("{:?}", endpoint.origin().ascii_serialization())]
     pub endpoint: Url,
     /// Request timeout.
     pub timeout: Duration,
@@ -88,7 +89,23 @@ impl RpcClientConfig {
             .build()
             .map_err(|e| RpcError::Connection(format!("Failed to build HTTP client: {e}")))?;
 
-        let http = Http::with_client(client, self.endpoint.clone());
-        Ok(RpcClient::new(http, false))
+        let transport = RedactingTransport::new(client, self.endpoint.clone());
+        Ok(RpcClient::new(transport, false))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_redacts_endpoint_to_origin() {
+        let url = Url::parse("https://user:pass@rpc.example.com:8545/v2/secret-key?token=abc")
+            .expect("valid url");
+        let debug = format!("{:?}", RpcClientConfig::new(url));
+        assert!(debug.contains("https://rpc.example.com:8545"), "missing origin in {debug}");
+        for secret in ["user", "pass", "secret-key", "token=abc"] {
+            assert!(!debug.contains(secret), "leaked {secret} in {debug}");
+        }
     }
 }

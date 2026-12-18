@@ -79,24 +79,43 @@ impl RpcError {
 impl From<TransportError> for RpcError {
     fn from(err: TransportError) -> Self {
         match err {
-            AlloyRpcError::SerError(e) => Self::Serialization(e.to_string()),
-            AlloyRpcError::DeserError { err, .. } => Self::InvalidResponse(err.to_string()),
+            AlloyRpcError::SerError(e) => Self::Serialization(Self::truncate_msg(e.to_string())),
+            AlloyRpcError::DeserError { err, .. } => {
+                Self::InvalidResponse(Self::truncate_msg(err.to_string()))
+            }
             AlloyRpcError::NullResp => Self::InvalidResponse("null response".into()),
             AlloyRpcError::ErrorResp(payload) => {
                 Self::InvalidResponse(Self::truncate_msg(payload.to_string()))
             }
             err @ (AlloyRpcError::Transport(_)
             | AlloyRpcError::UnsupportedFeature(_)
-            | AlloyRpcError::LocalUsageError(_)) => Self::Transport(err.to_string()),
+            | AlloyRpcError::LocalUsageError(_)) => {
+                Self::Transport(Self::truncate_msg(err.to_string()))
+            }
         }
     }
 }
 
 impl From<serde_json::Error> for RpcError {
     fn from(err: serde_json::Error) -> Self {
-        Self::Serialization(err.to_string())
+        Self::Serialization(Self::truncate_msg(err.to_string()))
     }
 }
 
 /// Result type alias for RPC operations.
 pub type RpcResult<T> = Result<T, RpcError>;
+
+#[cfg(test)]
+mod tests {
+    use alloy_transport::TransportErrorKind;
+
+    use super::*;
+
+    #[test]
+    fn from_transport_error_truncates_oversized_messages() {
+        let oversized: TransportError = TransportErrorKind::custom_str(&"x".repeat(1000));
+        let display = RpcError::from(oversized).to_string();
+        assert!(display.ends_with("... (truncated)"), "expected truncation: {display}");
+        assert!(display.len() < 600, "unexpected length {}: {display}", display.len());
+    }
+}

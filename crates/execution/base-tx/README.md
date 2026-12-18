@@ -178,7 +178,7 @@ flowchart TD
   intrinsic plus call gas, applies the EIP-7623 floor, then adds payer authentication.
 - `simulate_resolve` uses the supplied sender, checks auth shape and resolves an open payer
   by recovery or the request's stand-in. It skips chain, window, nonce sequence and payer balance
-  validation but still requires the protocol nonce for a delegation. It caps the gas budget,
+  validation but still checks nonzero fee caps and requires the protocol nonce for a delegation. It caps the gas budget,
   applies the delegation and publishes `TxContext`. It advances
   a 2D nonce or asks the engine to bump the protocol nonce, but records no nonce-free replay
   hash. The engine reverts all simulation writes and settles no fees. For `eth_estimateGas`,

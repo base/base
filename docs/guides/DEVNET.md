@@ -6,8 +6,8 @@ owning doc for details. App developers can start from the
 
 | Environment | Use it for | Start | State and L1 |
 |---|---|---|---|
-| Docker devnet | Full-stack sequencing, derivation, batching, hardfork activation | `just devnet up-single` | Fresh genesis in `.devnet/`; Reth + Lighthouse L1 |
-| Docker HA devnet | Conductor leadership and failover | `just devnet up` | Same as above with three conductor-managed sequencers |
+| Docker devnet | Full-stack sequencing, derivation, batching, hardfork activation | `just devnet up` | Fresh genesis in `.devnet/`; Reth + Lighthouse L1 |
+| Docker HA devnet | Conductor leadership and failover | `just devnet up-ha` | Same as above with three conductor-managed sequencers |
 | Anvil + local Nitro proving | Proof generation and proposer integration without Nitro hardware | `just devnet build-anvil-image`, then `just anvil-nitro-local up` | Fresh `.devnet/`; Base-Anvil L1; contracts bypass attestation |
 | Snapshot devnet (`base dev`) | Real Base Mainnet or Sepolia contracts and state, impersonating any account, 200ms Denim blocks | `just devnet snapshot download --dir D`, then `just devnet snapshot run --dir D` | One disposable snapshot datadir; no L1 |
 | Snapshot benchmark harness | Builder/follow-client experiments and snapshot performance work | `cargo run -p base-system-tests --bin base-devnet -- snapshot --builder-datadir B --client-datadir C` | Two writable copies of one snapshot; no L1 |
@@ -21,16 +21,16 @@ Requires Docker with Compose v2 and Buildx, [`just`](https://github.com/casey/ju
 `jq`, and Foundry `cast`.
 
 ```sh
-just devnet up-single   # or `just devnet up` for the HA cluster
+just devnet up          # or `just devnet up-ha` for the HA cluster
 just devnet status      # block numbers and sync status
 just devnet checks      # status plus L1/L2 smoke transactions
 just devnet down
 ```
 
-`up`, `up-single`, and `down` delete everything in `.devnet/`. The sequencer RPC is
-`http://127.0.0.1:7545` and the RPC node is `http://127.0.0.1:8545`; prefunded test keys and ports are in
-`etc/docker/devnet-env`. Pass `everest` or `zenith` to `up`/`up-single` to schedule those forks. Run
-`just devnet` for every command. Topology, batchers, and images: [etc/docker/README.md](../../etc/docker/README.md).
+`up`, `up-ha`, and `down` delete everything in `.devnet/`. The sequencer RPC is
+`http://127.0.0.1:7545` and the validator RPC is `http://127.0.0.1:8545`; prefunded test keys and ports are in
+`etc/docker/devnet-env`. Pass `everest` or `zenith` to `up`/`up-ha` to schedule those forks. Run
+`just devnet` for every command. Topology, batcher, and images: [etc/docker/README.md](../../etc/docker/README.md).
 
 ## Anvil + Local Nitro Proving
 
@@ -70,7 +70,5 @@ block gas limits. Every attempt needs a fresh datadir pair. Running it:
 ## Tests
 
 - [TESTING.md](TESTING.md): system tests against the Docker devnet (`just devnet tests`).
-- [acceptance/README.md](../../acceptance/README.md): TOML scenarios that provision their own Docker
-  devnet; stop any running devnet first.
 - [STANDALONE_PROVING.md](STANDALONE_PROVING.md): the prover stack, which the Docker devnet does not
   include.

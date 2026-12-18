@@ -36,6 +36,7 @@ alloy-primitives.workspace = true
 # sections, so only the dev-only crates are listed here.
 # base-common-chains: the revm transition hooks + fork schedule, for the transition-parity harness.
 base-common-chains.workspace = true
+base-common-precompiles = { workspace = true, default-features = false, features = ["evm2", "test-metrics-counter"] }
 base-common-evm = { workspace = true, features = ["blst", "c-kzg", "optional_balance_check", "optional_fee_charge", "portable", "secp256k1", "std"] }
 
 # alloy — ForkCondition, to build the revm-side fork schedule in the transition-parity harness.
@@ -46,3 +47,6 @@ revm = { workspace = true, features = ["std"] }
 
 # k256 — signs the transactions in the Base transaction parity harness.
 k256 = { workspace = true, features = ["ecdsa"] }
+
+[features]
+metrics = [ "base-common-precompiles/metrics" ]

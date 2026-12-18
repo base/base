@@ -12,13 +12,13 @@ mod snapshot '../just/snapshot.just'
 default:
     @just --justfile {{source_file()}} --list
 
-# Stops devnet, deletes data, and starts fresh (3-node HA conductor cluster)
+# Start fresh with one sequencer, one validator and the Base batcher (deletes devnet data)
 up mode='default':
-    just --justfile {{ source_file() }} _up-devnet "ha" {{ quote(mode) }}
-
-# Stops devnet, deletes data, and starts fresh with a single sequencer (no conductor)
-up-single mode='default':
     just --justfile {{ source_file() }} _up-devnet "base" {{ quote(mode) }}
+
+# Start fresh with the three-sequencer HA conductor cluster (deletes devnet data)
+up-ha mode='default':
+    just --justfile {{ source_file() }} _up-devnet "ha" {{ quote(mode) }}
 
 # Starts the single-Anvil L1 devnet and its two-worker local Nitro proof stack
 up-anvil-nitro-local: down-anvil _build-setup-image (_build-rust-images "devnet" "dev") (_build-nitro-images "dev")
@@ -263,10 +263,6 @@ tests-ci: _install-nextest _build-contracts
 bench *args:
     cargo run --release -p base-system-tests --bin base-bench -- {{ args }}
 
-# Runs the B-20 ZK proving system benchmark
-proofs-bench:
-    cargo bench -p base-system-tests --bench b20_zk_proving
-
 [private]
 _install-nextest:
     @command -v cargo-nextest >/dev/null 2>&1 || cargo install cargo-nextest
@@ -328,11 +324,16 @@ _up-devnet compose_profile mode:
     case "$compose_profile" in
       ha)
         compose_files=({{ _ha }})
+        rpc_replicas=1
         # Any of the three conductor-managed sequencers can be the leader/builder,
         # so mempool nodes fan validity (advanced) txs out to all of them.
         export VALIDITY_BUILDER_RPC_URLS="http://base-builder:${L2_BUILDER_HTTP_PORT},http://base-sequencer-1:${L2_SEQ1_HTTP_PORT},http://base-sequencer-2:${L2_SEQ2_HTTP_PORT}"
         ;;
-      base) compose_files=({{ _base }}) ;;
+      base)
+        compose_files=({{ _base }})
+        # The validator already serves RPC. Keep the separate mempool node for HA and other stacks.
+        rpc_replicas=0
+        ;;
       *)
         echo "ERROR: compose profile must be 'ha' or 'base' (got '${compose_profile}')" >&2
         exit 1
@@ -345,7 +346,7 @@ _up-devnet compose_profile mode:
     just --justfile {{ source_file() }} down
     docker compose {{ _env }} "${compose_files[@]}" build setup-devnet
     just --justfile {{ source_file() }} _build-rust-images "devnet" "dev"
-    docker compose {{ _env }} "${compose_files[@]}" up -d --no-build --remove-orphans
+    docker compose {{ _env }} "${compose_files[@]}" up -d --no-build --remove-orphans --scale "base-rpc=$rpc_replicas"
 
 [private]
 _build-contracts:
