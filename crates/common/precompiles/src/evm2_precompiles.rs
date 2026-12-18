@@ -2,7 +2,7 @@
 
 use alloc::{borrow::Cow, vec::Vec};
 
-use alloy_primitives::Address;
+use alloy_primitives::{Address, map::AddressMap};
 use base_common_genesis::{BaseFeature, BaseUpgrade};
 use base_precompile_storage::{
     Evm2PrecompileStorageProvider, IntoEvm2PrecompileResult, StorageCtx,
@@ -90,24 +90,30 @@ impl BaseNativePrecompile {
 ///
 /// Every other address is served by the wrapped static set. Native precompiles price storage with
 /// the Osaka gas schedule, matching the revm dispatch, and reject `DELEGATECALL`/`CALLCODE`.
-/// They cannot be relocated with [`PrecompileProvider::move_precompiles`]. A static precompile
-/// moved onto a native address replaces the native one there, as in revm's `PrecompilesMap`.
+/// Static, fixed native, and dynamic B-20 precompiles can all be relocated atomically with
+/// [`PrecompileProvider::move_precompiles`]; relocations change dispatch without perturbing
+/// [`PrecompileProvider::warm_addresses`]. Moving any precompile onto an occupied address replaces
+/// the previous entry there, as in revm's `PrecompilesMap`.
 #[derive(Debug, Clone)]
 pub struct BaseEvm2Precompiles<T: EvmTypes, O = NoopPrecompileCallObserver> {
     inner: Precompiles<T>,
     upgrade: BaseUpgrade,
     activation_admin_address: Option<Address>,
     observer: O,
+    /// Relocation overlay mapping a call-target address to `None` (vacated) or `Some(orig)`
+    /// (dispatches the precompile originally installed at `orig`). Untouched addresses are absent.
+    relocated: AddressMap<Option<Address>>,
 }
 
 impl<T: EvmTypes> BaseEvm2Precompiles<T> {
     /// Serves Base native precompiles active at `upgrade` on top of the static set `inner`.
-    pub const fn new(inner: Precompiles<T>, upgrade: BaseUpgrade) -> Self {
+    pub fn new(inner: Precompiles<T>, upgrade: BaseUpgrade) -> Self {
         Self {
             inner,
             upgrade,
             activation_admin_address: None,
             observer: NoopPrecompileCallObserver,
+            relocated: AddressMap::default(),
         }
     }
 }
@@ -128,6 +134,7 @@ impl<T: EvmTypes, O> BaseEvm2Precompiles<T, O> {
             upgrade: self.upgrade,
             activation_admin_address: self.activation_admin_address,
             observer,
+            relocated: self.relocated,
         }
     }
 
@@ -141,15 +148,35 @@ impl<T: EvmTypes, O> BaseEvm2Precompiles<T, O> {
         self
     }
 
-    /// Returns the native precompile served at `address`, if any.
+    /// Resolves `address` through the relocation overlay to the precompile's original address.
+    #[inline]
+    fn original(&self, address: &Address) -> Option<Address> {
+        if self.relocated.is_empty() {
+            return Some(*address);
+        }
+        self.relocated.get(address).copied().unwrap_or(Some(*address))
+    }
+
+    /// Returns the native precompile served at `address`, if any, accounting for relocations.
     ///
-    /// The static set takes precedence, so a static precompile moved onto a native address
-    /// replaces it. The two sets are otherwise disjoint.
+    /// The static set takes precedence over native precompiles if the resolved original address
+    /// exists in both; the two sets are otherwise disjoint.
     pub fn native(&self, address: &Address) -> Option<BaseNativePrecompile> {
-        if self.inner.as_map().contains(address) {
+        let orig = self.original(address)?;
+        if self.inner.as_map().contains(&orig) {
             return None;
         }
-        self.native_outside_static(address)
+        self.native_outside_static(&orig)
+    }
+
+    /// Returns the precompile identifier served at `address`, if any.
+    fn precompile_id(&self, address: &Address) -> Option<PrecompileId> {
+        let orig = self.original(address)?;
+        if let Some(precompile) = self.inner.as_map().get(&orig) {
+            return Some(precompile.id().clone());
+        }
+        self.native_outside_static(&orig)
+            .map(|native| PrecompileId::Custom(Cow::Borrowed(native.id())))
     }
 
     /// Returns the native precompile at `address`, ignoring the static set.
@@ -165,7 +192,7 @@ impl<T: EvmTypes, O> BaseEvm2Precompiles<T, O> {
         B20Variant::from_address(*address).map(BaseNativePrecompile::B20Token)
     }
 
-    /// Fixed-address native precompiles not shadowed by a moved static precompile.
+    /// Fixed-address native precompiles not shadowed by the static set.
     fn fixed_natives(&self) -> impl Iterator<Item = (Address, BaseNativePrecompile)> + '_ {
         BaseNativePrecompile::fixed_at(self.upgrade)
             .filter(|(address, _)| !self.inner.as_map().contains(address))
@@ -176,6 +203,7 @@ impl<T: EvmTypes, O: PrecompileCallObserver> BaseEvm2Precompiles<T, O> {
     fn run_native(
         &self,
         native: BaseNativePrecompile,
+        original_address: Address,
         evm: &mut Evm<'_, T>,
         message: &Message<T>,
         gas: &mut GasTracker,
@@ -226,16 +254,10 @@ impl<T: EvmTypes, O: PrecompileCallObserver> BaseEvm2Precompiles<T, O> {
                     NonceManagerStorage::new(ctx).dispatch(ctx, calldata)
                 }
                 BaseNativePrecompile::B20Token(B20Variant::Stablecoin) => {
-                    B20StablecoinPrecompile::run(
-                        ctx,
-                        calldata,
-                        message.call_target,
-                        upgrade,
-                        observer,
-                    )
+                    B20StablecoinPrecompile::run(ctx, calldata, original_address, upgrade, observer)
                 }
                 BaseNativePrecompile::B20Token(B20Variant::Asset) => {
-                    B20AssetPrecompile::run(ctx, calldata, message.call_target, upgrade, observer)
+                    B20AssetPrecompile::run(ctx, calldata, original_address, upgrade, observer)
                 }
             },
         )
@@ -249,9 +271,13 @@ where
     O: PrecompileCallObserver,
 {
     fn addresses(&self) -> Vec<Address> {
-        let mut addresses = self.inner.addresses();
-        addresses.extend(self.fixed_natives().map(|(address, _)| address));
-        addresses
+        self.inner
+            .as_map()
+            .addresses()
+            .chain(self.fixed_natives().map(|(address, _)| address))
+            .filter(|address| !self.relocated.contains_key(address))
+            .chain(self.relocated.iter().filter_map(|(address, orig)| orig.map(|_| *address)))
+            .collect()
     }
 
     fn warm_addresses(&self, warm: &mut PrewarmSet) {
@@ -262,24 +288,47 @@ where
     }
 
     fn precompile_ids(&self) -> Vec<(Address, PrecompileId)> {
-        let mut ids = self.inner.precompile_ids();
-        ids.extend(
-            self.fixed_natives().map(|(address, native)| {
-                (address, PrecompileId::Custom(Cow::Borrowed(native.id())))
-            }),
-        );
-        ids
+        self.addresses()
+            .into_iter()
+            .filter_map(|address| Some((address, self.precompile_id(&address)?)))
+            .collect()
     }
 
     fn contains(&self, address: &Address) -> bool {
-        self.inner.as_map().contains(address) || self.native_outside_static(address).is_some()
+        let Some(orig) = self.original(address) else {
+            return false;
+        };
+        self.inner.as_map().contains(&orig) || self.native_outside_static(&orig).is_some()
     }
 
     fn move_precompiles(
         &mut self,
         moves: &[(Address, Address)],
     ) -> Result<(), MovePrecompileError> {
-        self.inner.move_precompiles(moves)
+        let mut changes = Vec::with_capacity(moves.len());
+        for &(src, dest) in moves {
+            if src == dest {
+                continue;
+            }
+            if !self.contains(&src) {
+                return Err(MovePrecompileError::NotAPrecompile(src));
+            }
+            if changes.iter().any(|&(seen, _, _)| seen == src) {
+                continue;
+            }
+            changes.push((src, dest, self.original(&src)));
+        }
+        for &(src, _, _) in &changes {
+            self.relocated.insert(src, None);
+        }
+        for (_, dest, original) in changes {
+            if original == Some(dest) {
+                self.relocated.remove(&dest);
+            } else {
+                self.relocated.insert(dest, original);
+            }
+        }
+        Ok(())
     }
 
     fn execute(
@@ -288,10 +337,16 @@ where
         message: &Message<T>,
         gas: &mut GasTracker,
     ) -> Option<Result<PrecompileOutput, PrecompileError>> {
-        match self.native(&message.call_target) {
-            Some(native) => Some(self.run_native(native, evm, message, gas)),
-            None => self.inner.execute(evm, message, gas),
+        let orig = self.original(&message.call_target)?;
+        if orig == message.call_target {
+            if let Some(result) = self.inner.execute(evm, message, gas) {
+                return Some(result);
+            }
+        } else if let Some(precompile) = self.inner.as_map().get(&orig) {
+            return Some((precompile.run())(evm, message, gas));
         }
+        let native = self.native_outside_static(&orig)?;
+        Some(self.run_native(native, orig, evm, message, gas))
     }
 }
 
@@ -305,7 +360,7 @@ mod tests {
     use alloy_evm::precompiles::Precompile as _;
     use alloy_primitives::{Bytes, U256, address};
     use alloy_sol_types::{SolCall, SolError};
-    use base_precompile_storage::DelegateCallNotAllowed;
+    use base_precompile_storage::{DelegateCallNotAllowed, Evm2JournalStorageProvider, Handler};
     use evm2::{
         BaseEvmTypes, Evm, PrecompileHalt, Precompiles, SpecId,
         bytecode::Bytecode,
@@ -319,8 +374,9 @@ mod tests {
     #[cfg(feature = "revm")]
     use crate::BasePrecompiles;
     use crate::{
-        ActivationFeature, B20Variant, IActivationRegistry, IB20, IB20Factory, INonceManager,
-        IPolicyRegistry, ITransactionContext, PrecompileCallMetric, PrecompileCallOutcome,
+        ActivationFeature, B20AssetStorage, B20StablecoinStorage, B20Variant, IActivationRegistry,
+        IB20, IB20Factory, INonceManager, IPolicyRegistry, ITransactionContext,
+        PrecompileCallMetric, PrecompileCallOutcome,
     };
 
     /// A B-20 stablecoin token address (prefix `0xb2`, discriminant at byte 10).
@@ -733,5 +789,274 @@ mod tests {
         );
         let out = res.expect("isActivated");
         assert!(IActivationRegistry::isActivatedCall::abi_decode_returns(out.bytes()).unwrap());
+    }
+
+    const IDENTITY_ADDR: Address = address!("0x0000000000000000000000000000000000000004");
+
+    fn try_call(
+        provider: &mut BaseEvm2Precompiles<BaseEvmTypes>,
+        evm: &mut Evm<'_, BaseEvmTypes>,
+        target: Address,
+        input: Vec<u8>,
+    ) -> Option<Result<PrecompileOutput, PrecompileError>> {
+        let message = Message::<BaseEvmTypes> {
+            kind: MessageKind::Call,
+            caller: Address::repeat_byte(0x11),
+            destination: target,
+            call_target: target,
+            input: Bytes::from(input).into(),
+            gas_limit: 100_000,
+            ..Default::default()
+        };
+        let mut gas = GasTracker::new(message.gas_limit);
+        provider.execute(evm, &message, &mut gas)
+    }
+
+    #[test]
+    fn move_precompiles_is_atomic_and_handles_noops_and_duplicate_sources() {
+        let mut provider = provider(BaseUpgrade::Cobalt);
+        let mut evm = evm();
+        let dest = Address::repeat_byte(0x42);
+        let dest2 = Address::repeat_byte(0x43);
+
+        // An invalid move later in the batch must leave earlier entries untouched.
+        let err = provider.move_precompiles(&[
+            (B20FactoryStorage::ADDRESS, dest),
+            (dest, B20FactoryStorage::ADDRESS),
+        ]);
+        assert_eq!(err, Err(MovePrecompileError::NotAPrecompile(dest)));
+        assert!(provider.contains(&B20FactoryStorage::ADDRESS));
+        assert_eq!(
+            provider.native(&B20FactoryStorage::ADDRESS),
+            Some(BaseNativePrecompile::B20Factory)
+        );
+        assert!(!provider.contains(&dest));
+        assert!(try_call(&mut provider, &mut evm, dest, Vec::new()).is_none());
+
+        // Self-moves are no-ops even for non-precompiles.
+        provider.move_precompiles(&[(dest, dest), (IDENTITY_ADDR, IDENTITY_ADDR)]).unwrap();
+        assert!(provider.contains(&IDENTITY_ADDR));
+        assert!(!provider.contains(&dest));
+
+        // Duplicate sources in one batch only apply the first entry (matching evm2::PrecompileMap).
+        provider.move_precompiles(&[(IDENTITY_ADDR, dest), (IDENTITY_ADDR, dest2)]).unwrap();
+        assert!(!provider.contains(&IDENTITY_ADDR));
+        assert!(provider.contains(&dest));
+        assert!(!provider.contains(&dest2));
+    }
+
+    #[test]
+    fn relocating_stock_and_fixed_native_precompiles_preserves_warm_addresses() {
+        let mut provider = provider(BaseUpgrade::Cobalt);
+        let mut evm = evm();
+        let dest_stock = Address::repeat_byte(0x51);
+        let dest_native = Address::repeat_byte(0x52);
+        let dest_native_chained = Address::repeat_byte(0x53);
+
+        provider
+            .move_precompiles(&[
+                (IDENTITY_ADDR, dest_stock),
+                (B20FactoryStorage::ADDRESS, dest_native),
+            ])
+            .unwrap();
+
+        assert!(!provider.contains(&IDENTITY_ADDR));
+        assert!(!provider.contains(&B20FactoryStorage::ADDRESS));
+        assert!(provider.contains(&dest_stock));
+        assert!(provider.contains(&dest_native));
+        assert_eq!(provider.native(&dest_stock), None);
+        assert_eq!(provider.native(&dest_native), Some(BaseNativePrecompile::B20Factory));
+
+        // `addresses` and `precompile_ids` reflect the relocated locations without duplicates.
+        let addresses = provider.addresses();
+        assert!(!addresses.contains(&IDENTITY_ADDR));
+        assert!(!addresses.contains(&B20FactoryStorage::ADDRESS));
+        assert_eq!(addresses.iter().filter(|a| **a == dest_stock).count(), 1);
+        assert_eq!(addresses.iter().filter(|a| **a == dest_native).count(), 1);
+        let ids = provider.precompile_ids();
+        assert!(ids.contains(&(dest_stock, PrecompileId::Identity)));
+        assert!(ids.contains(&(dest_native, PrecompileId::Custom(Cow::Borrowed(B20Factory::ID)))));
+
+        // Vacated sources no longer execute; destinations dispatch to the moved precompiles.
+        assert!(try_call(&mut provider, &mut evm, IDENTITY_ADDR, vec![1, 2, 3]).is_none());
+        assert!(
+            try_call(&mut provider, &mut evm, B20FactoryStorage::ADDRESS, Vec::new()).is_none()
+        );
+        let echo = try_call(&mut provider, &mut evm, dest_stock, vec![0xca, 0xfe])
+            .expect("moved IDENTITY")
+            .unwrap();
+        assert_eq!(echo.bytes(), &[0xca, 0xfe]);
+        let is_b20_call = IB20Factory::isB20Call { token: STABLECOIN_TOKEN }.abi_encode();
+        let factory_out = try_call(&mut provider, &mut evm, dest_native, is_b20_call.clone())
+            .expect("moved B20Factory")
+            .unwrap();
+        assert!(IB20Factory::isB20Call::abi_decode_returns(factory_out.bytes()).unwrap());
+
+        // Chained relocation preserves dispatch to the underlying original precompile.
+        provider.move_precompiles(&[(dest_native, dest_native_chained)]).unwrap();
+        assert!(!provider.contains(&dest_native));
+        assert!(provider.contains(&dest_native_chained));
+        let chained_out = try_call(&mut provider, &mut evm, dest_native_chained, is_b20_call)
+            .expect("chained B20Factory")
+            .unwrap();
+        assert!(IB20Factory::isB20Call::abi_decode_returns(chained_out.bytes()).unwrap());
+
+        // Fork warmth invariant: warm_addresses still warms original fork addresses only.
+        let mut warm = PrewarmSet::new();
+        provider.warm_addresses(&mut warm);
+        assert!(warm.is_warm(&IDENTITY_ADDR));
+        assert!(warm.is_warm(&B20FactoryStorage::ADDRESS));
+        assert!(!warm.is_warm(&dest_stock));
+        assert!(!warm.is_warm(&dest_native));
+        assert!(!warm.is_warm(&dest_native_chained));
+    }
+
+    #[test]
+    fn swapping_and_overriding_stock_and_native_precompiles() {
+        let mut provider = provider(BaseUpgrade::Cobalt);
+        let mut evm = evm();
+        let is_b20_call = IB20Factory::isB20Call { token: STABLECOIN_TOKEN }.abi_encode();
+
+        // Atomic swap between a stock precompile and a fixed native precompile.
+        provider
+            .move_precompiles(&[
+                (IDENTITY_ADDR, B20FactoryStorage::ADDRESS),
+                (B20FactoryStorage::ADDRESS, IDENTITY_ADDR),
+            ])
+            .unwrap();
+
+        assert_eq!(provider.native(&B20FactoryStorage::ADDRESS), None);
+        assert_eq!(provider.native(&IDENTITY_ADDR), Some(BaseNativePrecompile::B20Factory));
+
+        let ids = provider.precompile_ids();
+        assert_eq!(
+            ids.iter().filter(|(a, _)| *a == B20FactoryStorage::ADDRESS).collect::<Vec<_>>(),
+            vec![&(B20FactoryStorage::ADDRESS, PrecompileId::Identity)]
+        );
+        assert_eq!(
+            ids.iter().filter(|(a, _)| *a == IDENTITY_ADDR).collect::<Vec<_>>(),
+            vec![&(IDENTITY_ADDR, PrecompileId::Custom(Cow::Borrowed(B20Factory::ID)))]
+        );
+
+        let echo = try_call(&mut provider, &mut evm, B20FactoryStorage::ADDRESS, vec![0xaa, 0xbb])
+            .expect("swapped IDENTITY")
+            .unwrap();
+        assert_eq!(echo.bytes(), &[0xaa, 0xbb]);
+
+        let factory_out = try_call(&mut provider, &mut evm, IDENTITY_ADDR, is_b20_call.clone())
+            .expect("swapped B20Factory")
+            .unwrap();
+        assert!(IB20Factory::isB20Call::abi_decode_returns(factory_out.bytes()).unwrap());
+
+        // Moving a fixed native onto an occupied stock address replaces the stock precompile.
+        let mut override_provider = self::provider(BaseUpgrade::Cobalt);
+        override_provider.move_precompiles(&[(B20FactoryStorage::ADDRESS, IDENTITY_ADDR)]).unwrap();
+        assert!(!override_provider.contains(&B20FactoryStorage::ADDRESS));
+        assert_eq!(
+            override_provider.native(&IDENTITY_ADDR),
+            Some(BaseNativePrecompile::B20Factory)
+        );
+        assert_eq!(
+            override_provider.addresses().iter().filter(|a| **a == IDENTITY_ADDR).count(),
+            1
+        );
+        let out = try_call(&mut override_provider, &mut evm, IDENTITY_ADDR, is_b20_call)
+            .expect("native override on stock address")
+            .unwrap();
+        assert!(IB20Factory::isB20Call::abi_decode_returns(out.bytes()).unwrap());
+    }
+
+    #[test]
+    fn relocating_dynamic_b20_tokens_preserves_original_storage_and_warmth() {
+        let mut db = InMemoryDB::default();
+        let stub =
+            AccountInfo::default().with_code(Bytecode::new_legacy(Bytes::from_static(&[0xfe])));
+        db.insert_account_info(&STABLECOIN_TOKEN, stub.clone());
+        db.insert_account_info(&ASSET_TOKEN, stub);
+        let mut evm = Evm::<BaseEvmTypes>::new(
+            SpecId::OSAKA,
+            BlockEnv::<BaseEvmTypes>::default(),
+            TxRegistry::new(),
+            db,
+            Precompiles::base(SpecId::OSAKA),
+        );
+
+        // Seed distinct total supplies at the two B-20 token addresses so dispatch proves which
+        // token's storage is read.
+        let mut journal = Evm2JournalStorageProvider::new(&mut evm, Address::ZERO);
+        StorageCtx::enter(&mut journal, |ctx| {
+            let mut stablecoin = B20StablecoinStorage::from_address(STABLECOIN_TOKEN, ctx);
+            stablecoin.b20.total_supply.write(U256::from(42)).unwrap();
+            let mut asset = B20AssetStorage::from_address(ASSET_TOKEN, ctx);
+            asset.b20.total_supply.write(U256::from(99)).unwrap();
+        });
+
+        let mut provider = provider(BaseUpgrade::Cobalt);
+        let dest = Address::repeat_byte(0x77);
+        let total_supply_call = IB20::totalSupplyCall {}.abi_encode();
+
+        // Relocate a dynamic B-20 stablecoin token to an arbitrary address.
+        provider.move_precompiles(&[(STABLECOIN_TOKEN, dest)]).unwrap();
+        assert!(!provider.contains(&STABLECOIN_TOKEN));
+        assert!(provider.contains(&dest));
+        assert_eq!(provider.native(&STABLECOIN_TOKEN), None);
+        assert_eq!(
+            provider.native(&dest),
+            Some(BaseNativePrecompile::B20Token(B20Variant::Stablecoin))
+        );
+        assert!(!provider.addresses().contains(&STABLECOIN_TOKEN));
+        assert!(provider.addresses().contains(&dest));
+        assert!(
+            provider.precompile_ids().contains(&(
+                dest,
+                PrecompileId::Custom(Cow::Borrowed(B20StablecoinPrecompile::ID)),
+            ))
+        );
+
+        // Warmth invariant: neither the original dynamic token nor its destination is pre-warmed.
+        let mut warm = PrewarmSet::new();
+        provider.warm_addresses(&mut warm);
+        assert!(!warm.is_warm(&STABLECOIN_TOKEN));
+        assert!(!warm.is_warm(&dest));
+
+        // Calling the vacated source returns None; calling dest reads STABLECOIN_TOKEN's storage.
+        assert!(
+            try_call(&mut provider, &mut evm, STABLECOIN_TOKEN, total_supply_call.clone())
+                .is_none()
+        );
+        let out = try_call(&mut provider, &mut evm, dest, total_supply_call.clone())
+            .expect("relocated stablecoin")
+            .unwrap();
+        assert_eq!(IB20::totalSupplyCall::abi_decode_returns(out.bytes()).unwrap(), U256::from(42));
+
+        // Swap the relocated stablecoin (at `dest`) with `ASSET_TOKEN`.
+        provider.move_precompiles(&[(dest, ASSET_TOKEN), (ASSET_TOKEN, dest)]).unwrap();
+        let at_dest = try_call(&mut provider, &mut evm, dest, total_supply_call.clone())
+            .expect("swapped asset at dest")
+            .unwrap();
+        assert_eq!(
+            IB20::totalSupplyCall::abi_decode_returns(at_dest.bytes()).unwrap(),
+            U256::from(99)
+        );
+        let at_asset = try_call(&mut provider, &mut evm, ASSET_TOKEN, total_supply_call.clone())
+            .expect("swapped stablecoin at ASSET_TOKEN")
+            .unwrap();
+        assert_eq!(
+            IB20::totalSupplyCall::abi_decode_returns(at_asset.bytes()).unwrap(),
+            U256::from(42)
+        );
+
+        // Moving the stablecoin back to its original address restores unmoved dynamic behavior.
+        provider.move_precompiles(&[(ASSET_TOKEN, STABLECOIN_TOKEN)]).unwrap();
+        assert!(!provider.contains(&ASSET_TOKEN));
+        assert!(provider.contains(&STABLECOIN_TOKEN));
+        assert!(!provider.addresses().contains(&STABLECOIN_TOKEN));
+        let restored = try_call(&mut provider, &mut evm, STABLECOIN_TOKEN, total_supply_call)
+            .expect("restored stablecoin")
+            .unwrap();
+        assert_eq!(
+            IB20::totalSupplyCall::abi_decode_returns(restored.bytes()).unwrap(),
+            U256::from(42)
+        );
     }
 }
