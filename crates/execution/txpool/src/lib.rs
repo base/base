@@ -95,6 +95,8 @@ pub use wire::{
     ExtensionError, NoExtensions, ValidatedTransaction, ValidatedTransactionExtensions,
 };
 
+mod code_change_history;
+
 mod two_d_nonce_pool;
 pub use two_d_nonce_pool::SidecarSenderIds;
 
