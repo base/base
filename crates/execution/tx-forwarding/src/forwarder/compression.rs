@@ -30,8 +30,8 @@ thread_local! {
 
 /// Layer that zstd-compresses request bodies and marks them `Content-Encoding: zstd`.
 ///
-/// Every destination must decode zstd requests (`--http.decompression zstd`, the default for
-/// `base-builder`). A body that fails to compress is sent uncompressed.
+/// Every destination must decode zstd requests, which Base nodes do by default
+/// (`--http.decompression zstd`). A body that fails to compress is sent uncompressed.
 #[derive(Debug, Clone, Copy)]
 pub struct ZstdRequestLayer {
     enabled: bool,

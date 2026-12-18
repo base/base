@@ -415,8 +415,8 @@ pub struct RpcStandardNodeArgs {
 
     /// Zstd-compress forwarded requests (level 1, one reused context per thread).
     ///
-    /// Every builder must decode zstd requests (`--http.decompression zstd`, the default for
-    /// `base-builder` from this release on). Enable it only once all builders do.
+    /// Every builder must decode zstd requests, which Base nodes from this release on do by
+    /// default (`--http.decompression zstd`). Enable it only once all builders are upgraded.
     #[arg(long = "tx-forwarding-zstd", requires = "enable_tx_forwarding")]
     pub tx_forwarding_zstd: bool,
 

@@ -57,9 +57,8 @@ pub struct TxForwardingConfig {
     /// Zstd-compress forwarded request bodies at
     /// [`FORWARDING_ZSTD_LEVEL`](crate::FORWARDING_ZSTD_LEVEL).
     ///
-    /// Every destination must decode zstd requests: `base-builder` from this release on does by
-    /// default, and other nodes need `--http.decompression zstd`. Opt-in until every destination
-    /// does; to be removed in a later release.
+    /// Every destination must decode zstd requests, which Base nodes from this release on do by
+    /// default. Opt-in until every builder runs such a release; to be removed in a later release.
     pub zstd: bool,
 }
 

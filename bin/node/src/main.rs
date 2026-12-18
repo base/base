@@ -20,6 +20,7 @@ fn main() {
     base_reth_cli::init_reth!();
     base_reth_cli::init_snapshots!();
     base_reth_cli::init_engine!();
+    base_reth_cli::init_rpc!();
 
     let cli = base_cli_utils::parse_cli!(NodeCli);
 
