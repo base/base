@@ -3159,7 +3159,7 @@
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
-      "description": "Implementation-specific batcher status. For op-batcher, STARTING/READY reports startup completion. For base-batcher, DISABLED/MISMATCH/ALIGNED reports shadow parity validation; it does not report service readiness.",
+      "description": "Whether Prometheus can scrape the Base batcher metrics endpoint.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -3169,24 +3169,12 @@
             {
               "options": {
                 "0": {
-                  "color": "#8E8E8E",
-                  "text": "DISABLED"
+                  "color": "red",
+                  "text": "DOWN"
                 },
                 "1": {
-                  "color": "#F2495C",
-                  "text": "MISMATCH"
-                },
-                "2": {
-                  "color": "#73BF69",
-                  "text": "ALIGNED"
-                },
-                "3": {
-                  "color": "#8E8E8E",
-                  "text": "STARTING"
-                },
-                "4": {
-                  "color": "#73BF69",
-                  "text": "READY"
+                  "color": "green",
+                  "text": "UP"
                 }
               },
               "type": "value"
@@ -3196,24 +3184,12 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": "#8E8E8E",
+                "color": "red",
                 "value": null
               },
               {
-                "color": "#F2495C",
+                "color": "green",
                 "value": 1
-              },
-              {
-                "color": "#73BF69",
-                "value": 2
-              },
-              {
-                "color": "#8E8E8E",
-                "value": 3
-              },
-              {
-                "color": "#73BF69",
-                "value": 4
               }
             ]
           }
@@ -3251,13 +3227,13 @@
             "uid": "PBFA97CFB590B2093"
           },
           "editorMode": "code",
-          "expr": "(min(op_batcher_default_up{job=\"batcher\"}) + 3) or (max(batcher_l2_block_parity_enabled{job=\"batcher\"}) + max(batcher_l2_block_parity_aligned{job=\"batcher\"}))",
-          "legendFormat": "Batcher status",
+          "expr": "min(up{job=\"batcher\"})",
+          "legendFormat": "Batcher scrape",
           "range": true,
           "refId": "A"
         }
       ],
-      "title": "Batcher Status",
+      "title": "Batcher scrape",
       "type": "stat"
     },
     {

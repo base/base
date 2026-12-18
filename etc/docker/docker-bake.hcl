@@ -14,14 +14,13 @@ variable "ZK_HOST_PROFILE" {
   default = "release"
 }
 
-# The devnet always builds both batchers: the canonical Go op-batcher and the
-# Rust base batcher (part of the `base` image), which runs in shadow mode.
+# The devnet batcher runs the batcher subcommand of the base image.
 variable "DEVNET_TARGETS" {
-  default = ["base", "op-batcher"]
+  default = ["base"]
 }
 
 variable "TX_OBSERVABILITY_TARGETS" {
-  default = ["base", "audit-archiver", "op-batcher"]
+  default = ["base", "audit-archiver"]
 }
 
 group "default" {

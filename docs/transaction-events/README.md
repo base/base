@@ -113,7 +113,7 @@ and `privateKey` before ingest.
 
 ## Local Devnet Verification
 
-Core devnet (`just devnet up` / `just devnet up-single`) enables durable
+Core devnet (`just devnet up` / `just devnet up-ha`) enables durable
 transaction event journals on `base-client` and `base-builder`, writing JSONL
 under `.devnet/transaction-events/`. The tx-observability overlay adds the collection
 pipeline (Vector, Postgres, `audit-archiver`) plus the proxyd producer; it

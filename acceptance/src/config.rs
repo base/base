@@ -690,7 +690,7 @@ impl AcceptanceCheck {
             }
         };
         for endpoint in endpoints {
-            if !matches!(endpoint, "l1" | "builder" | "validator" | "rpc" | "shadow") {
+            if !matches!(endpoint, "l1" | "builder" | "validator" | "rpc") {
                 bail!("unknown endpoint {endpoint}");
             }
         }

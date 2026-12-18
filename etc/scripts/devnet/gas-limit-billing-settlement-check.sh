@@ -11,7 +11,7 @@
 # its user transactions (deposits stay metered). It also prints what the same
 # transfers would have cost at metered gas: the cost multiplier padding now carries.
 #
-# Usage (from the repository root, after `just devnet up-single everest`):
+# Usage (from the repository root, after `just devnet up everest`):
 #   ./etc/scripts/devnet/gas-limit-billing-settlement-check.sh [rpc-url]
 #
 # Environment overrides:
