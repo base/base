@@ -45,6 +45,11 @@ impl<P: Ord + Clone> BestTransactionPriority<P> {
         }
     }
 
+    /// A key from its parts: an ordering priority, the arrival time and the transaction hash.
+    pub const fn from_parts(priority: Priority<P>, timestamp: Instant, hash: TxHash) -> Self {
+        Self { priority, timestamp: Reverse(timestamp), hash }
+    }
+
     /// The hash of the transaction this key was computed for.
     pub const fn hash(&self) -> &TxHash {
         &self.hash

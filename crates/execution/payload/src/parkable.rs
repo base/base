@@ -58,6 +58,10 @@ pub trait ParkablePayloadTransactions:
     fn wake_by_state(&mut self, _state: &EvmState) -> bool {
         false
     }
+
+    /// Records that the block has `gas` left; candidates whose gas limit exceeds it need not be
+    /// offered, since the block would reject them. The default ignores it.
+    fn limit_gas(&mut self, _gas: u64) {}
 }
 
 impl<T> ParkablePayloadTransactions for NoopPayloadTransactions<Arc<ValidPoolTransaction<T>>>
@@ -174,5 +178,9 @@ where
 
     fn wake_by_state(&mut self, state: &EvmState) -> bool {
         self.inner.wake_by_state(state)
+    }
+
+    fn limit_gas(&mut self, gas: u64) {
+        self.inner.limit_gas(gas);
     }
 }
