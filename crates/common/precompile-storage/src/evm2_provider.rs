@@ -354,8 +354,6 @@ where
 #[cfg(test)]
 mod tests {
     use alloy_consensus::transaction::Recovered;
-    #[cfg(feature = "revm")]
-    use alloy_evm::{EvmInternals, eth::EthEvmContext, precompiles::PrecompileInput};
     use alloy_primitives::{Bytes, b256, keccak256};
     use evm2::{
         BaseEvmTypes, Precompiles, SpecId, Version,
@@ -365,15 +363,8 @@ mod tests {
         interpreter::MessageKind,
         registry::{TxRegistry, handler},
     };
-    #[cfg(feature = "revm")]
-    use revm::{
-        context_interface::cfg::GasParams as RevmGasParams, database::InMemoryDB as RevmDb,
-        primitives::hardfork::SpecId as RevmSpecId, state::AccountInfo as RevmAccountInfo,
-    };
 
     use super::*;
-    #[cfg(feature = "revm")]
-    use crate::EvmPrecompileStorageProvider;
     use crate::StorageCtx;
 
     /// An existing empty account (no nonce, balance or code) with one stored slot: the EIP-161
@@ -448,35 +439,10 @@ mod tests {
         executed.changes().account_changes_for(&ADDR).is_some_and(|a| a.touched)
     }
 
-    /// An sstore touches its account, so EIP-161 clears an empty one, as revm does.
+    /// An sstore touches its account, so EIP-161 clears an empty one.
     #[test]
     fn sstore_touches_the_account() {
         assert!(evm2_sstore_touched(GAS), "an sstore must touch its account");
-    }
-
-    #[cfg(feature = "revm")]
-    #[test]
-    fn sstore_touches_the_account_like_revm() {
-        let mut db = RevmDb::default();
-        db.insert_account_info(ADDR, RevmAccountInfo::default());
-        db.insert_account_storage(ADDR, SLOT, U256::from(5)).unwrap();
-        let mut ctx = EthEvmContext::new(db, RevmSpecId::OSAKA);
-        let input = PrecompileInput {
-            data: &[],
-            gas: GAS,
-            reservoir: 0,
-            caller: Address::ZERO,
-            value: U256::ZERO,
-            target_address: Address::ZERO,
-            is_static: false,
-            bytecode_address: Address::ZERO,
-            internals: EvmInternals::from_context(&mut ctx),
-        };
-        EvmPrecompileStorageProvider::new(input, RevmGasParams::new_spec(RevmSpecId::OSAKA))
-            .sstore(ADDR, SLOT, U256::ZERO)
-            .unwrap();
-        let revm = ctx.journaled_state.inner.state[&ADDR].is_touched();
-        assert_eq!(evm2_sstore_touched(GAS), revm);
     }
 
     /// An sstore that runs out of gas rolls back its write and the account and slot warming.

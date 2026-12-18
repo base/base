@@ -210,7 +210,7 @@ skip = [
     # toml/serde stack version mismatches from upstream deps
     "serde_spanned",
     "syn",
-    # revm-inspectors -> boa -> icu -> yoke-derive needs 0.14; x509-parser -> asn1-rs-derive needs 0.13
+    # icu -> yoke-derive needs 0.14; x509-parser -> asn1-rs-derive needs 0.13
     "synstructure",
     "toml",
     "toml_datetime",

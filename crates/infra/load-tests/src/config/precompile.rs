@@ -1,4 +1,4 @@
-use revm::precompile::PrecompileId;
+use evm2::precompiles::PrecompileId;
 use serde::{Deserialize, Serialize};
 
 /// Typed precompile target for load test configuration.

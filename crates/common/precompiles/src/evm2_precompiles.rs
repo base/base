@@ -357,12 +357,8 @@ where
 
 #[cfg(test)]
 mod tests {
-    #[cfg(feature = "revm")]
-    use std::collections::BTreeSet;
     use std::sync::{Arc, Mutex};
 
-    #[cfg(feature = "revm")]
-    use alloy_evm::precompiles::Precompile as _;
     use alloy_primitives::{Bytes, U256, address};
     use alloy_sol_types::{SolCall, SolError};
     use base_precompile_storage::{DelegateCallNotAllowed, Evm2JournalStorageProvider, Handler};
@@ -376,8 +372,6 @@ mod tests {
     };
 
     use super::*;
-    #[cfg(feature = "revm")]
-    use crate::BasePrecompiles;
     use crate::{
         ActivationFeature, B20AssetStorage, B20StablecoinStorage, B20Variant, IActivationRegistry,
         IB20, IB20Factory, INonceManager, IPolicyRegistry, ITransactionContext,
@@ -403,63 +397,22 @@ mod tests {
         BaseEvm2Precompiles::new(Precompiles::base(SpecId::OSAKA), upgrade)
     }
 
-    /// Addresses and ids of native precompiles, without the shared static set.
-    #[cfg(feature = "revm")]
-    type NativeIds = BTreeSet<(Address, String)>;
-
-    /// The native precompiles each engine (evm2, revm) installs at `upgrade`.
-    #[cfg(feature = "revm")]
-    fn native_ids(upgrade: BaseUpgrade) -> (NativeIds, NativeIds) {
-        let statics: BTreeSet<_> =
-            Precompiles::<BaseEvmTypes>::base(SpecId::OSAKA).addresses().into_iter().collect();
-        let evm2 = provider(upgrade)
-            .precompile_ids()
-            .into_iter()
-            .filter(|(address, _)| !statics.contains(address))
-            .map(|(address, id)| (address, id.name().to_string()))
-            .collect();
-        let revm_map = BasePrecompiles::new_with_spec(upgrade).install();
-        let revm_statics: BTreeSet<_> =
-            BasePrecompiles::new_with_spec(upgrade).precompiles().addresses().copied().collect();
-        let revm = revm_map
-            .addresses()
-            .filter(|address| !revm_statics.contains(*address))
-            .map(|address| {
-                let id = revm_map.get(address).unwrap().precompile_id().name().to_string();
-                (*address, id)
-            })
-            .collect();
-        (evm2, revm)
-    }
-
-    #[cfg(feature = "revm")]
     #[test]
-    fn native_set_matches_revm_at_every_upgrade() {
+    fn native_set_matches_upgrade_features() {
         for upgrade in BaseUpgrade::EXECUTION_VARIANTS {
-            let (evm2, revm) = native_ids(upgrade);
-            assert_eq!(evm2, revm, "native precompiles diverge at {upgrade:?}");
             let provider = provider(upgrade);
             let tokens = upgrade.is_feature_enabled(BaseFeature::TokenPrecompiles);
             assert_eq!(provider.contains(&STABLECOIN_TOKEN), tokens, "{upgrade:?}");
-            assert_eq!(
-                revm_contains(upgrade, STABLECOIN_TOKEN),
-                tokens,
-                "revm token lookup at {upgrade:?}"
-            );
             // B-20 tokens resolve on lookup but are neither listed nor pre-warmed.
             assert!(!provider.addresses().contains(&STABLECOIN_TOKEN));
             let mut warm = PrewarmSet::new();
             provider.warm_addresses(&mut warm);
             assert!(!warm.is_warm(&STABLECOIN_TOKEN));
-            for (address, _) in &evm2 {
-                assert!(warm.is_warm(address) && provider.contains(address), "{upgrade:?}");
+            for (address, native) in BaseNativePrecompile::fixed_at(upgrade) {
+                assert_eq!(provider.native(&address), Some(native), "{upgrade:?}");
+                assert!(warm.is_warm(&address) && provider.contains(&address), "{upgrade:?}");
             }
         }
-    }
-
-    #[cfg(feature = "revm")]
-    fn revm_contains(upgrade: BaseUpgrade, address: Address) -> bool {
-        BasePrecompiles::new_with_spec(upgrade).install().get(&address).is_some()
     }
 
     #[test]
