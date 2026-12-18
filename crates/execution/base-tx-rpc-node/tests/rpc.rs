@@ -615,45 +615,79 @@ async fn simulation_rejects_a_delegation_off_the_protocol_nonce() -> eyre::Resul
 
 /// `eth_estimateGas` and `eth_call` reject the fee caps inclusion rejects, checked
 /// against the simulated block's base fee, and a request for another chain. A
-/// request without fee fields is still simulated.
+/// request without fee fields is still simulated, and one with only a tip is priced
+/// at the base fee plus the tip, as for a standard `eth_call`.
 #[tokio::test]
 async fn simulation_rejects_invalid_fee_caps_and_another_chain_id() -> eyre::Result<()> {
-    let (_harness, client) = setup().await?;
     let alice: Address = Account::Alice.address();
+    // `GASPRICE PUSH1 0 MSTORE PUSH1 32 PUSH1 0 RETURN`: returns the gas price.
+    let gas_price = address!("0x00000000000000000000000000000000000000b3");
+    let genesis = genesis_with_code(gas_price, bytes!("3a60005260206000f3"));
+    // Above the genesis base fee, which the head's does not exceed, so a cap
+    // between the two is rejected only if the override is applied.
+    let base_fee = U256::from(10 * genesis.base_fee_per_gas.expect("genesis base fee"));
+    let (_harness, client) = setup_with(genesis).await?;
     let chain_id: U256 = client.request("eth_chainId", ()).await?;
-    let base_fee = U256::from(1_000_000_000u64);
     let block_overrides = json!({ "baseFee": base_fee });
     let one = U256::from(1u64);
+    let request = |fields: serde_json::Value| {
+        let mut request = json!({ "from": alice, "calls": [[{ "to": gas_price, "data": "0x" }]] });
+        request.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+        request
+    };
 
     let valid = [
-        json!({ "from": alice, "calls": [] }),
-        json!({ "from": alice, "calls": [], "maxFeePerGas": base_fee, "maxPriorityFeePerGas": base_fee }),
-        json!({ "from": alice, "calls": [], "chainId": chain_id }),
+        json!({}),
+        json!({ "maxPriorityFeePerGas": one }),
+        json!({ "maxFeePerGas": base_fee, "maxPriorityFeePerGas": base_fee }),
+        json!({ "chainId": chain_id }),
     ];
     let invalid = [
         (
-            json!({ "from": alice, "calls": [], "maxFeePerGas": base_fee, "maxPriorityFeePerGas": base_fee + one }),
+            json!({ "maxFeePerGas": base_fee, "maxPriorityFeePerGas": base_fee + one }),
             "exceeds max_fee_per_gas",
         ),
-        (
-            json!({ "from": alice, "calls": [], "maxFeePerGas": base_fee - one }),
-            "below the base fee",
-        ),
-        (json!({ "from": alice, "calls": [], "chainId": chain_id + one }), "chain ID"),
+        (json!({ "maxFeePerGas": base_fee - one }), "below the base fee"),
+        (json!({ "chainId": chain_id + one }), "chain ID"),
     ];
     for method in ["eth_estimateGas", "eth_call"] {
-        for request in &valid {
+        for fields in &valid {
+            let request = request(fields.clone());
             let result: Result<serde_json::Value, _> =
-                client.request(method, (request, "latest", json!({}), &block_overrides)).await;
+                client.request(method, (&request, "latest", json!({}), &block_overrides)).await;
             assert!(result.is_ok(), "{method} {request}: {result:?}");
         }
-        for (request, reason) in &invalid {
+        for (fields, reason) in &invalid {
+            let request = request(fields.clone());
             let result: Result<serde_json::Value, _> =
-                client.request(method, (request, "latest", json!({}), &block_overrides)).await;
+                client.request(method, (&request, "latest", json!({}), &block_overrides)).await;
             let err_str = result.expect_err("an invalid request must error").to_string();
             assert!(err_str.contains(reason), "{method} {request}: got {err_str}");
         }
+        // The same cap is valid at the head's base fee.
+        let request = request(json!({ "maxFeePerGas": base_fee - one }));
+        let result: Result<serde_json::Value, _> =
+            client.request(method, (&request, "latest")).await;
+        assert!(result.is_ok(), "{method} {request} without override: {result:?}");
     }
+
+    // A tip without a cap is priced at the overridden base fee plus the tip.
+    let tip = U256::from(7u64);
+    let output: alloy_primitives::Bytes = client
+        .request(
+            "eth_call",
+            (
+                request(json!({ "maxPriorityFeePerGas": tip })),
+                "latest",
+                json!({}),
+                &block_overrides,
+            ),
+        )
+        .await?;
+    assert_eq!(
+        output,
+        alloy_primitives::Bytes::from((base_fee + tip).to_be_bytes::<32>().to_vec())
+    );
     Ok(())
 }
 
