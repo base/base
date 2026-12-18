@@ -278,6 +278,8 @@ skip = [
     "sec1",
     "signature",
     "spki",
+    # base/reth@2b20e42 pins discv5@7663c00 while consensus pins b914476d for sigp/discv5 PR #306.
+    "discv5",
 ]
 
 [sources]

@@ -81,8 +81,8 @@ mod tests {
     use std::{net::Ipv4Addr, str::FromStr};
 
     use discv5::{
+        NodeContact,
         enr::{CombinedPublicKey, k256},
-        handler::NodeContact,
     };
     use rstest::rstest;
 

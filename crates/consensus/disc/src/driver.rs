@@ -404,9 +404,8 @@ mod tests {
 
     use base_common_chains::ChainConfig;
     use discv5::{
-        ConfigBuilder,
+        ConfigBuilder, NodeContact,
         enr::{CombinedKey, CombinedPublicKey},
-        handler::NodeContact,
     };
     use tempfile::tempdir;
     use tokio::{net::UdpSocket, sync::mpsc};
