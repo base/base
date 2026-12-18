@@ -249,20 +249,23 @@ impl<'a> BaseBlockExecutor<'a> {
             | HandlerError::Fatal(_)
             | HandlerError::WrongTransactionType { .. } => false,
             HandlerError::External(_) => {
-                if error.external_ref::<BlockGasLimitExceeded>().is_some()
+                let is_base_tx_invalid = {
+                    #[cfg(feature = "std")]
+                    {
+                        matches!(
+                            error.external_ref::<base_execution_base_tx::TxBaseError>(),
+                            Some(base_execution_base_tx::TxBaseError::Invalid(_))
+                        )
+                    }
+                    #[cfg(not(feature = "std"))]
+                    {
+                        false
+                    }
+                };
+                is_base_tx_invalid
+                    || error.external_ref::<BlockGasLimitExceeded>().is_some()
                     || error.external_ref::<DaFootprintAboveGasLimit>().is_some()
                     || error.external_ref::<NonceOverflow>().is_some()
-                {
-                    return true;
-                }
-                #[cfg(feature = "std")]
-                if matches!(
-                    error.external_ref::<base_execution_base_tx::TxBaseError>(),
-                    Some(base_execution_base_tx::TxBaseError::Invalid(_))
-                ) {
-                    return true;
-                }
-                false
             }
             _ => true,
         }
