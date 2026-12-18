@@ -1,12 +1,12 @@
 schema_version = 1
 id = "health"
-description = "Sustained health across builder, validator, and RPC nodes"
+description = "Sustained health across builder and validator nodes"
 timeout = "8m"
 
 [[checks]]
 id = "l2-node-health"
 kind = "heads_healthy"
-endpoints = ["builder", "validator", "rpc"]
+endpoints = ["builder", "validator"]
 warmup = "10s"
 duration = "60s"
 minimum_blocks = 3

@@ -45,6 +45,10 @@ services:
   l1-vc:
     profiles: ["lighthouse-l1"]
 
+  # Nitro prover workers and proposer query base-rpc.
+  base-rpc:
+    profiles: !reset []
+
   # The proof host needs historical trie data and debug_executePayload. Keep that
   # workload on the same proofs-history + follow-mode pair used in production.
   base-proofs:
