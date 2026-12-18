@@ -85,6 +85,10 @@ pub use parking::{
 };
 
 mod pool;
+#[cfg(test)]
+pub use pool::test_utils as pool_test_utils;
+#[cfg(test)]
+pub use pool::test_utils::{FeeUpdatePause, FeeUpdatePauseState};
 pub use pool::{AccountStateDiff, BaseTransactionPool};
 
 mod state_diff_maintain;

@@ -161,56 +161,67 @@ enum RemoveMode {
     Mined,
 }
 
-/// Pauses maintenance after reth's fee update for the deterministic race test.
+/// Test hooks for pausing pool maintenance at deterministic points.
 #[cfg(test)]
-#[derive(Default)]
-struct FeeUpdatePause {
-    state: std::sync::Mutex<FeeUpdatePauseState>,
-    wake: std::sync::Condvar,
-}
+pub mod test_utils {
+    use std::{
+        sync::{Condvar, Mutex},
+        time::{Duration, Instant},
+    };
 
-#[cfg(test)]
-#[derive(Default)]
-struct FeeUpdatePauseState {
-    armed: bool,
-    reached: bool,
-    release: bool,
-}
-
-#[cfg(test)]
-impl FeeUpdatePause {
-    fn arm(&self) {
-        *self.state.lock().unwrap() = FeeUpdatePauseState { armed: true, ..Default::default() };
+    /// Pauses a test-controlled pool operation until the test releases it.
+    #[derive(Debug, Default)]
+    pub struct FeeUpdatePause {
+        state: Mutex<FeeUpdatePauseState>,
+        wake: Condvar,
     }
 
-    fn wait_if_armed(&self) {
-        let mut state = self.state.lock().unwrap();
-        if !state.armed {
-            return;
-        }
-        state.reached = true;
-        self.wake.notify_all();
-        while !state.release {
-            state = self.wake.wait(state).unwrap();
-        }
-        *state = FeeUpdatePauseState::default();
+    /// Phase of a [`FeeUpdatePause`].
+    #[derive(Debug, Default)]
+    pub struct FeeUpdatePauseState {
+        armed: bool,
+        reached: bool,
+        release: bool,
     }
 
-    fn wait_until_reached(&self) {
-        let deadline = Instant::now() + std::time::Duration::from_secs(10);
-        let mut state = self.state.lock().unwrap();
-        while !state.reached {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            assert!(!remaining.is_zero(), "fee update pause was not reached");
-            let (guard, _timeout) = self.wake.wait_timeout(state, remaining).unwrap();
-            state = guard;
+    impl FeeUpdatePause {
+        /// Arms the pause for the next wait.
+        pub fn arm(&self) {
+            *self.state.lock().unwrap() = FeeUpdatePauseState { armed: true, ..Default::default() };
         }
-    }
 
-    fn release(&self) {
-        let mut state = self.state.lock().unwrap();
-        state.release = true;
-        self.wake.notify_all();
+        /// Waits when armed, signalling reach and blocking until released.
+        pub fn wait_if_armed(&self) {
+            let mut state = self.state.lock().unwrap();
+            if !state.armed {
+                return;
+            }
+            state.reached = true;
+            self.wake.notify_all();
+            while !state.release {
+                state = self.wake.wait(state).unwrap();
+            }
+            *state = FeeUpdatePauseState::default();
+        }
+
+        /// Waits until an armed wait reaches the pause point.
+        pub fn wait_until_reached(&self) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut state = self.state.lock().unwrap();
+            while !state.reached {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(!remaining.is_zero(), "fee update pause was not reached");
+                let (guard, _timeout) = self.wake.wait_timeout(state, remaining).unwrap();
+                state = guard;
+            }
+        }
+
+        /// Releases a waiting pause.
+        pub fn release(&self) {
+            let mut state = self.state.lock().unwrap();
+            state.release = true;
+            self.wake.notify_all();
+        }
     }
 }
 
@@ -268,11 +279,11 @@ pub struct BaseTransactionPool<
     /// is not ranked stale while maintenance waits for that lock.
     validity_base_fee: Arc<AtomicU64>,
     #[cfg(test)]
-    fee_update_pause: Arc<FeeUpdatePause>,
+    fee_update_pause: Arc<test_utils::FeeUpdatePause>,
     #[cfg(test)]
-    fee_sync_boundary_pause: Arc<FeeUpdatePause>,
+    fee_sync_boundary_pause: Arc<test_utils::FeeUpdatePause>,
     #[cfg(test)]
-    fee_check_pause: Arc<FeeUpdatePause>,
+    fee_check_pause: Arc<test_utils::FeeUpdatePause>,
 }
 
 impl<Client, S, Evm, T, O> fmt::Debug for BaseTransactionPool<Client, S, Evm, T, O>
@@ -405,10 +416,14 @@ where
         }
     }
 
-    /// Re-anchors the protocol-nonce validity lanes whose standard run a
-    /// pending base-fee change may have reshuffled, updates both lane stores'
+    /// Re-anchors the indexed protocol-nonce validity lanes whose standard run
+    /// a pending base-fee change may have reshuffled, updates both lane stores'
     /// eviction base fee, and records the fee it synced. Returns the pending
     /// base fee it observed.
+    ///
+    /// The work follows the lane indexes: lanes ahead of state, plus, only when
+    /// the fee falls, the validity pool's fee-drop recheck lanes. No queued
+    /// transaction is scanned.
     ///
     /// Runs under `protocol_admission_lock` with no lane-store lock held.
     /// Maintenance calls it after reth's update. Validity admission calls it
@@ -425,72 +440,27 @@ where
         if pending_base_fee == synced_base_fee {
             return pending_base_fee;
         }
-        let mut lanes: Vec<_> = {
+        let lanes = {
             let validity = self.validity.pool.read();
-            validity.lanes_ahead_of_state().keys().map(|lane_id| (*lane_id, None)).collect()
+            let mut lanes: Vec<_> = validity
+                .lanes_ahead_of_state()
+                .keys()
+                .copied()
+                .map(|lane_id| (lane_id, None))
+                .collect();
+            if pending_base_fee < synced_base_fee {
+                lanes.extend(
+                    validity.lanes_awaiting_base_fee_recheck().map(|lane_id| (lane_id, None)),
+                );
+            }
+            lanes
         };
-        if pending_base_fee < synced_base_fee {
-            lanes.extend(self.lanes_unblocked_by_base_fee(synced_base_fee));
-        }
         self.sync_base_fee(pending_base_fee);
         if !lanes.is_empty() {
             self.sync_validity_lanes(lanes, false);
         }
         self.validity_base_fee.store(pending_base_fee, Ordering::Release);
         pending_base_fee
-    }
-
-    #[cfg(test)]
-    fn pause_after_fee_update_for_test(&self) {
-        self.fee_update_pause.wait_if_armed();
-    }
-
-    #[cfg(not(test))]
-    const fn pause_after_fee_update_for_test(&self) {}
-
-    #[cfg(test)]
-    fn pause_at_fee_sync_boundary_for_test(&self) {
-        self.fee_sync_boundary_pause.wait_if_armed();
-    }
-
-    #[cfg(not(test))]
-    const fn pause_at_fee_sync_boundary_for_test(&self) {}
-
-    #[cfg(test)]
-    fn pause_after_fee_check_for_test(&self) {
-        self.fee_check_pause.wait_if_armed();
-    }
-
-    #[cfg(not(test))]
-    const fn pause_after_fee_check_for_test(&self) {}
-
-    /// The protocol-nonce validity lanes a fall in the pending base fee from
-    /// `previous_base_fee` may have unblocked: those whose cursor sits at
-    /// their state nonce with nothing pending, so a gap fronts their queued
-    /// members. Reth promotes a standard transaction parked below the base fee
-    /// without its account changing, so no other trigger re-checks the
-    /// validity lane behind it. Walks every queued validity transaction and
-    /// may name a lane once per queued member; the re-sync merges repeats.
-    pub fn lanes_unblocked_by_base_fee(
-        &self,
-        previous_base_fee: u64,
-    ) -> Vec<((Address, U256), Option<u64>)> {
-        if self.protocol_pool.block_info().pending_basefee >= previous_base_fee {
-            return Vec::new();
-        }
-        let validity = self.validity.pool.read();
-        validity
-            .queued_transactions_iter()
-            .filter_map(|transaction| Self::lane_id_of(&transaction.transaction))
-            .filter(|lane_id| {
-                lane_id.1.is_zero()
-                    && validity.lane_pending_end(lane_id).is_none()
-                    && validity
-                        .lane_cursor(lane_id)
-                        .is_some_and(|cursor| cursor.next_nonce == cursor.state_nonce)
-            })
-            .map(|lane_id| (lane_id, None))
-            .collect()
     }
 
     /// Configures Base transaction admission limits. Call before sharing the pool.
@@ -1719,7 +1689,8 @@ where
                     let generation = self.protocol_fee_update_generation.load(Ordering::Acquire);
                     let (mut cross, mut cursor, pending_base_fee) =
                         self.validity_admission_snapshot(&validated, state_nonce)?;
-                    self.pause_after_fee_check_for_test();
+                    #[cfg(test)]
+                    self.fee_check_pause.wait_if_armed();
                     let fee_guard = self.protocol_fee_update_lock.lock();
                     if generation != self.protocol_fee_update_generation.load(Ordering::Acquire)
                         || pending_base_fee != self.protocol_pool.block_info().pending_basefee
@@ -2980,11 +2951,13 @@ where
             self.sync_base_fee(info.pending_basefee);
             fee_guard
         };
-        self.pause_at_fee_sync_boundary_for_test();
+        #[cfg(test)]
+        self.fee_sync_boundary_pause.wait_if_armed();
         self.protocol_pool.set_block_info(info);
         self.protocol_fee_update_generation.fetch_add(1, Ordering::AcqRel);
         drop(fee_guard);
-        self.pause_after_fee_update_for_test();
+        #[cfg(test)]
+        self.fee_update_pause.wait_if_armed();
         let _admission_guard = self.protocol_admission_lock.lock();
         self.reanchor_validity_lanes_for_pending_base_fee();
     }
@@ -3067,11 +3040,13 @@ where
             self.sync_base_fee(update.pending_block_base_fee);
             fee_guard
         };
-        self.pause_at_fee_sync_boundary_for_test();
+        #[cfg(test)]
+        self.fee_sync_boundary_pause.wait_if_armed();
         self.protocol_pool.on_canonical_state_change(update);
         self.protocol_fee_update_generation.fetch_add(1, Ordering::AcqRel);
         drop(fee_guard);
-        self.pause_after_fee_update_for_test();
+        #[cfg(test)]
+        self.fee_update_pause.wait_if_armed();
         self.validity
             .pool
             .write()
@@ -7631,6 +7606,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn base_fee_drop_promotes_only_lanes_with_a_standard_predecessor() {
+        let (pool, client) = build_integration_pool();
+        let parked = funded_signer(&client);
+        let (standard0, promoted_validity) =
+            parked_standard_run_with_validity_successor(&pool, &parked).await;
+        let gapped = funded_signer(&client);
+        let gapped_validity = add(&pool, validity_1559(&gapped, 1, 10_000)).await;
+        assert!(is_queued(&pool, gapped_validity));
+
+        pool.set_block_info(BlockInfo { pending_basefee: 100, ..pool.block_info() });
+        assert!(is_pending(&pool, standard0));
+        assert!(is_pending(&pool, promoted_validity));
+        assert!(is_queued(&pool, gapped_validity));
+    }
+
+    #[tokio::test]
     async fn base_fee_drop_ranks_a_promoted_validity_successor_by_its_bid_for_eviction() {
         let (pool, client) = build_integration_pool();
         let pool = pool.with_validity_pool_limits(ValidityPoolLimits::inherit().with_max_txs(2));
@@ -7755,7 +7746,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn validity_admission_rechecks_fee_when_reth_updates_after_block_info_fee_check() {
+    async fn validity_admission_consistent_with_concurrent_block_info_fee_update() {
         validity_admission_during_fee_update_after_old_fee_check(|pool| {
             pool.set_block_info(BlockInfo { pending_basefee: 100, ..pool.block_info() });
         })
@@ -7763,7 +7754,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn validity_admission_rechecks_fee_when_reth_updates_after_canonical_fee_check() {
+    async fn validity_admission_consistent_with_concurrent_canonical_fee_update() {
         validity_admission_during_fee_update_after_old_fee_check(|pool| {
             canonical_update(&pool, 1, Vec::new(), Vec::new(), PoolUpdateKind::Commit);
         })

@@ -763,6 +763,12 @@ pub(crate) struct TwoDNoncePool<T: BasePooledTx> {
     /// Lanes whose executable cursor sits past their canonical anchor, with
     /// that anchor. Kept in step with `lanes` so a build never scans them.
     ahead_of_state: HashMap<LaneId, u64>,
+    /// Protocol-nonce lanes whose queued members sit behind a cursor at the
+    /// canonical anchor with no pending run. A pending-base-fee drop can
+    /// promote a parked standard predecessor at that anchor without an account
+    /// change, so only these lanes need a fee-drop recheck. Kept in step with
+    /// `lanes` so a fee change never scans queued transactions.
+    fee_drop_recheck_lanes: IndexSet<LaneId>,
     /// Lanes another store also holds transactions in, flagged by the owner
     /// when the two meet. Cleared with the lane; a flag may outlive the other
     /// store's transactions, so readers verify before relying on it.
@@ -793,6 +799,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             nonce_free_candidates: B256Map::default(),
             base_fee: 0,
             ahead_of_state: HashMap::default(),
+            fee_drop_recheck_lanes: IndexSet::default(),
             shared_lanes: HashSet::default(),
             ready_lanes: IndexSet::default(),
             ready_nonce_free: IndexSet::default(),
@@ -1416,6 +1423,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         let dormant_root = self.dormancy.lane_root(&lane_id);
         let Some(lane) = self.lanes.get(&lane_id) else {
             self.ahead_of_state.remove(&lane_id);
+            self.fee_drop_recheck_lanes.swap_remove(&lane_id);
             self.shared_lanes.remove(&lane_id);
             self.ready_lanes.swap_remove(&lane_id);
             if let Some(root) = dormant_root {
@@ -1437,6 +1445,15 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             self.ahead_of_state.insert(lane_id, lane.state_nonce);
         } else {
             self.ahead_of_state.remove(&lane_id);
+        }
+        let fee_drop_recheck = self.protocol_nonce_lanes
+            && lane_id.1.is_zero()
+            && lane.pending_len == 0
+            && lane.next_nonce == lane.state_nonce;
+        if fee_drop_recheck {
+            self.fee_drop_recheck_lanes.insert(lane_id);
+        } else {
+            self.fee_drop_recheck_lanes.swap_remove(&lane_id);
         }
         if let Some((_, tail)) = lane.transactions.last_key_value()
             && let Some(bid) = lane.bid()
@@ -2086,6 +2103,14 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     /// those relying on another store's pending run, with that anchor.
     pub(crate) const fn lanes_ahead_of_state(&self) -> &HashMap<LaneId, u64> {
         &self.ahead_of_state
+    }
+
+    /// Protocol-nonce lanes whose queued members wait behind a cursor at the
+    /// canonical anchor with no pending run. Only a pending-base-fee change can
+    /// promote a standard predecessor at that anchor without another trigger,
+    /// so a fee drop rechecks these lanes instead of scanning queued transactions.
+    pub(crate) fn lanes_awaiting_base_fee_recheck(&self) -> impl Iterator<Item = LaneId> + '_ {
+        self.fee_drop_recheck_lanes.iter().copied()
     }
 
     /// Flags `lane_id` as one another store also holds transactions in. No-op
@@ -4709,6 +4734,50 @@ mod tests {
             pool.highest_consecutive_from(&lane, 2).map(|transaction| *transaction.hash()),
             Some(head_hash)
         );
+    }
+
+    #[test]
+    fn fee_drop_recheck_index_tracks_protocol_lanes_with_queued_members() {
+        let signer = signer();
+        let protocol_lane = (signer.address(), U256::ZERO);
+        let channel_lane = (signer.address(), U256::from(1));
+        let mut pool = protocol_lane_pool();
+
+        let queued_protocol = valid_pool_transaction(signed_1559(&signer, 1, 1_000));
+        let queued_protocol_hash = *queued_protocol.hash();
+        pool.insert_validated(queued_protocol, 0).unwrap();
+        let queued_channel =
+            valid_pool_transaction(signed_channel_tx(&signer, U256::from(1), 1, 1_000));
+        pool.insert_validated(queued_channel, 0).unwrap();
+        pool.insert_validated(
+            valid_pool_transaction(signed_nonce_free_tx(&signer, 10_000, 0, 1_000)),
+            0,
+        )
+        .unwrap();
+        assert_eq!(pool.lanes_awaiting_base_fee_recheck().collect::<Vec<_>>(), vec![protocol_lane]);
+        assert!(!pool.lanes_awaiting_base_fee_recheck().any(|lane| lane == channel_lane));
+
+        // Filling the gap makes the lane pending, so it leaves the index.
+        let head = valid_pool_transaction(signed_1559(&signer, 0, 1_000));
+        let head_hash = *head.hash();
+        pool.insert_validated(head, 0).unwrap();
+        assert!(pool.queued_transactions_iter().all(|tx| *tx.hash() != queued_protocol_hash));
+        assert!(pool.lanes_awaiting_base_fee_recheck().next().is_none());
+
+        // Removing the pending head restores the queued-only lane and its entry.
+        pool.remove_transactions(&[head_hash]);
+        assert_eq!(pool.lanes_awaiting_base_fee_recheck().collect::<Vec<_>>(), vec![protocol_lane]);
+
+        // A cursor ahead of state is tracked by its own index instead.
+        let cursor = LaneCursor { state_nonce: 0, next_nonce: 1, run_bid: None };
+        pool.set_lane_cursor(protocol_lane, cursor);
+        assert!(pool.lanes_awaiting_base_fee_recheck().next().is_none());
+        assert_eq!(*pool.lanes_ahead_of_state(), HashMap::from_iter([(protocol_lane, 0)]));
+
+        // An emptied lane leaves both indexes.
+        pool.remove_transactions(&[queued_protocol_hash]);
+        assert!(pool.lanes_awaiting_base_fee_recheck().next().is_none());
+        assert!(pool.lanes_ahead_of_state().is_empty());
     }
 
     #[test]
