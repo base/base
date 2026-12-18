@@ -2,13 +2,15 @@
 use alloy_primitives::{B256, Bytes, U256, keccak256};
 use base_common_genesis::BaseUpgrade;
 use base_common_precompiles::{
-    AssetVersions, B20_MAX_SUPPLY_CAP, B20AssetInit, B20AssetStorage, B20AssetToken,
+    AssetVersions, B20_MAX_SUPPLY_CAP, B20AssetInit, B20AssetStorage, B20AssetToken, B20TokenRole,
     FakePolicyAccounting, NoopPrecompileCallObserver, PolicyVersions,
 };
-use base_precompile_storage::{BasePrecompileError, HashMapStorageProvider, StorageCtx};
+use base_precompile_storage::{
+    BasePrecompileError, HashMapStorageProvider, PrecompileResult, StorageCtx,
+};
 
 use super::token::TokenVariant;
-use crate::common::{TOKEN, storage_at};
+use crate::common::{ADMIN, CHAIN_ID, TOKEN, storage_at};
 
 const DECIMALS: u8 = 6;
 
@@ -79,5 +81,43 @@ impl TokenVariant for AssetVariant {
             privileged,
             NoopPrecompileCallObserver,
         )
+    }
+
+    fn dispatch(
+        self,
+        ctx: StorageCtx<'_>,
+        upgrade: BaseUpgrade,
+        calldata: &[u8],
+        at: BaseUpgrade,
+    ) -> PrecompileResult {
+        Self::token(ctx, upgrade, FakePolicyAccounting::new()).dispatch(ctx, calldata, at)
+    }
+
+    fn dispatch_with_observer(
+        self,
+        ctx: StorageCtx<'_>,
+        upgrade: BaseUpgrade,
+        calldata: &[u8],
+        at: BaseUpgrade,
+    ) -> PrecompileResult {
+        Self::token(ctx, upgrade, FakePolicyAccounting::new()).dispatch_with_observer(
+            ctx,
+            calldata,
+            at,
+            NoopPrecompileCallObserver,
+        )
+    }
+
+    fn domain_separator(self, ctx: StorageCtx<'_>, upgrade: BaseUpgrade) -> B256 {
+        let token = Self::token(ctx, upgrade, FakePolicyAccounting::new());
+        let version = AssetVersions::from_base_upgrade(upgrade)
+            .expect("the suite's upgrade activates a token version");
+        version.implementation().domain_separator(&token, CHAIN_ID).unwrap()
+    }
+
+    fn grant_first_admin(self, ctx: StorageCtx<'_>, upgrade: BaseUpgrade) {
+        Self::token(ctx, upgrade, FakePolicyAccounting::new())
+            .grant_role_unchecked(B20TokenRole::DefaultAdmin.id(), ADMIN, TOKEN, upgrade)
+            .unwrap();
     }
 }
