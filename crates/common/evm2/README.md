@@ -1,10 +1,7 @@
 # base-common-evm2
 
-Base's execution engine on [EVM2](https://github.com/alloy-rs/evm2), the EVM that Reth uses
-in place of revm from Reth v2.12. It is the node-side counterpart of the revm engine in
-`base-common-evm`, which the proof stack keeps using. The node still executes on revm until it
-moves to Reth v2.12. The two engines must agree byte for byte on every consensus-relevant result,
-so this crate is differentially tested against `base-common-evm`.
+Base's execution engine on [EVM2](https://github.com/alloy-rs/evm2), used across the Base node,
+builder, and proof stack.
 
 EVM2 composes an engine from one associated-type family, [`evm2::EvmTypesHost`], plus a
 transaction registry and static handler hooks. This crate defines that family for Base as
@@ -72,18 +69,15 @@ transaction registry and static handler hooks. This crate defines that family fo
 ## Pending
 
 - **Base transaction tracing**: an inspector sees each Base transaction call as its own top-level frame, and
-  estimation probes are inspected too. The revm reference wraps the calls in one synthetic root
-  frame and hides the probes.
+  estimation probes are inspected too.
 
-## Parity tests
+## Integration tests
 
-The `tests/*_parity.rs` harnesses run the same input through both engines and compare the
-results across the execution fork ladder (`BaseUpgrade::EXECUTION_VARIANTS`):
+The `tests/` harnesses exercise execution across the Base fork ladder
+(`BaseUpgrade::EXECUTION_VARIANTS`):
 
 - `deposit_parity`: deposit outcome, gas, logs, created address, and post-state, including
-  pre-Regolith system deposits, which both engines execute like any other deposit (neither
-  implements the historical Bedrock gas rules because Base launched with Regolith active).
-- `standard_fee_parity`: gas used and every fee recipient's balance for a standard transaction.
-- `block_parity`: per-transaction success and cumulative gas for a block of a deposit followed
-  by standard transactions.
-- `transition_parity`: the state each transition-block hook installs.
+  pre-Regolith system deposits.
+- `standard_fee`: gas used and every fee recipient's balance for a standard transaction.
+- `transition_hooks`: the state each transition-block hook installs and its idempotency.
+- `base_tx_parity` / `eip7702_parity`: Base transaction (type `0x79`) and EIP-7702 execution.
