@@ -6458,9 +6458,12 @@ dependencies = [
  "base-txpool-tracing",
  "eyre",
  "futures",
+ "http 1.4.2",
+ "http-body-util",
  "jsonrpsee",
  "metrics",
  "mockall",
+ "reth-rpc-layer",
  "reth-tasks",
  "reth-transaction-pool",
  "rstest",
@@ -6469,8 +6472,10 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
+ "tower 0.5.3",
  "tracing",
  "url",
+ "zstd",
 ]
 
 [[package]]

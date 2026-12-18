@@ -26,11 +26,15 @@ base-observability-events.workspace = true
 
 # misc
 url.workspace = true
+http.workspace = true
+zstd.workspace = true
+tower.workspace = true
 serde.workspace = true
 futures.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
 tokio-util.workspace = true
+http-body-util.workspace = true
 metrics = { workspace = true, optional = true }
 serde_json = { workspace = true, features = ["raw_value"] }
 tokio = { workspace = true, features = ["sync", "rt", "time"] }
@@ -46,6 +50,9 @@ alloy-provider.workspace = true
 alloy-consensus.workspace = true
 alloy-signer-local.workspace = true
 
+# reth
+reth-rpc-layer.workspace = true
+
 # workspace
 base-test-utils.workspace = true
 base-txpool-rpc.workspace = true
@@ -60,9 +67,14 @@ base-observability-events = { workspace = true, features = ["test-utils"] }
 eyre.workspace = true
 rstest.workspace = true
 mockall.workspace = true
+tower = { workspace = true, features = ["util"] }
 serde = { workspace = true, features = ["derive"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 jsonrpsee = { workspace = true, features = ["server"] }
+
+[[bench]]
+name = "zstd_latency"
+harness = false
 
 [features]
 default = [ "metrics" ]
