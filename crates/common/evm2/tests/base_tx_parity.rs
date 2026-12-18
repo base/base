@@ -371,7 +371,124 @@ fn base_tx_execution_across_modes() {
                 .unwrap_or_else(|| panic!("{} must execute on evm2 in {mode:?}", case.name));
             assert_eq!(outcome.success, *expected_success, "{} in {mode:?}", case.name);
             assert_eq!(outcome.logs.len(), *expected_logs, "{} logs in {mode:?}", case.name);
+            assert_eq!(outcome.output, Bytes::new(), "{} output in {mode:?}", case.name);
             assert!(outcome.gas_used > 0, "{} gas_used in {mode:?}", case.name);
+
+            let (_, initial_payer_balance) = funded(payer);
+            let expected_nonce = u64::from(case.tx.nonce_key.is_zero());
+
+            match mode {
+                Mode::Verified { fee_charge: true } => {
+                    // Under Everest gas-limit billing, verified fee-charged txs bill the full
+                    // reserved gas budget: `gas_limit` plus the open-EOA payer auth cost (5,100 =
+                    // K1_AUTH_COST = 3,000 ecrecover + 2,100 cold SLOAD) when sponsored.
+                    let expected_gas_used =
+                        case.tx.gas_limit + if case.sponsored { 5_100 } else { 0 };
+                    assert_eq!(outcome.gas_used, expected_gas_used, "{} billed gas", case.name);
+                    if case.name == "success" {
+                        // AA_BASE_COST (12,000) + K1_AUTH_COST (5,100) + COLD_ACCOUNT_ACCESS
+                        // (2,600) + intrinsic calldata tokens (550).
+                        assert_eq!(outcome.metered_gas_used, Some(20_250), "success metered_gas");
+                    } else if case.name == "sponsored success" {
+                        // Adds K1_AUTH_COST (5,100) + COLD_ACCOUNT_ACCESS (2,600) for the payer.
+                        assert_eq!(
+                            outcome.metered_gas_used,
+                            Some(27_950),
+                            "sponsored success metered_gas"
+                        );
+                    }
+
+                    let (signed, _, _) = case.signed();
+                    let storage: BTreeMap<U256, U256> = l1_block_storage().into_iter().collect();
+                    let params = L1Block::read_fee_params(UPGRADE, |slot| {
+                        Ok::<_, std::convert::Infallible>(
+                            storage.get(&slot).copied().unwrap_or_default(),
+                        )
+                    })
+                    .unwrap();
+                    let enveloped = encoded(&signed);
+                    let expected_l1_fee = params.calculate_tx_l1_cost(&enveloped, UPGRADE);
+                    let expected_operator_fee = params.operator_fee_charge(
+                        &enveloped,
+                        U256::from(outcome.gas_used),
+                        UPGRADE,
+                    );
+                    let expected_base_fee = U256::from(outcome.gas_used) * U256::from(BASE_FEE);
+                    let expected_coinbase =
+                        U256::from(outcome.gas_used) * U256::from(case.tx.max_priority_fee_per_gas);
+                    let expected_total_fee = expected_base_fee
+                        + expected_coinbase
+                        + expected_l1_fee
+                        + expected_operator_fee;
+
+                    assert_eq!(
+                        outcome.accounts[&COINBASE].balance, expected_coinbase,
+                        "{} coinbase balance",
+                        case.name
+                    );
+                    assert_eq!(
+                        outcome.accounts[&Predeploys::BASE_FEE_VAULT].balance,
+                        expected_base_fee,
+                        "{} base fee vault balance",
+                        case.name
+                    );
+                    assert_eq!(
+                        outcome.accounts[&Predeploys::L1_FEE_VAULT].balance,
+                        expected_l1_fee,
+                        "{} l1 fee vault balance",
+                        case.name
+                    );
+                    assert_eq!(
+                        outcome.accounts[&Predeploys::OPERATOR_FEE_VAULT].balance,
+                        expected_operator_fee,
+                        "{} operator fee vault balance",
+                        case.name
+                    );
+                    assert_eq!(
+                        outcome.accounts[&payer].balance,
+                        initial_payer_balance - expected_total_fee,
+                        "{} payer balance",
+                        case.name
+                    );
+                    if case.sponsored {
+                        assert_eq!(
+                            outcome.accounts[&sender].balance,
+                            U256::ZERO,
+                            "{} sponsored sender must not be charged",
+                            case.name
+                        );
+                    }
+                    assert_eq!(
+                        outcome.accounts[&sender].nonce, expected_nonce,
+                        "{} sender nonce",
+                        case.name
+                    );
+                }
+                Mode::Verified { fee_charge: false } => {
+                    assert_eq!(outcome.accounts[&COINBASE].balance, U256::ZERO);
+                    assert_eq!(outcome.accounts[&Predeploys::BASE_FEE_VAULT].balance, U256::ZERO);
+                    assert_eq!(outcome.accounts[&Predeploys::L1_FEE_VAULT].balance, U256::ZERO);
+                    assert_eq!(
+                        outcome.accounts[&Predeploys::OPERATOR_FEE_VAULT].balance,
+                        U256::ZERO
+                    );
+                    assert_eq!(outcome.accounts[&payer].balance, initial_payer_balance);
+                    assert_eq!(outcome.accounts[&sender].nonce, expected_nonce);
+                }
+                Mode::Call | Mode::Estimate => {
+                    assert_eq!(outcome.accounts[&COINBASE].balance, U256::ZERO);
+                    assert_eq!(outcome.accounts[&Predeploys::BASE_FEE_VAULT].balance, U256::ZERO);
+                    assert_eq!(outcome.accounts[&Predeploys::L1_FEE_VAULT].balance, U256::ZERO);
+                    assert_eq!(
+                        outcome.accounts[&Predeploys::OPERATOR_FEE_VAULT].balance,
+                        U256::ZERO
+                    );
+                    assert_eq!(outcome.accounts[&payer].balance, initial_payer_balance);
+                    // Simulation rolls back nonce bumps as well as storage writes.
+                    assert_eq!(outcome.accounts[&sender].nonce, 0);
+                }
+            }
+
             if matches!(mode, Mode::Verified { .. }) {
                 assert_eq!(
                     outcome.committed_phases,
