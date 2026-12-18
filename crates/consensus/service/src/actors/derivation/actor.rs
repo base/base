@@ -13,7 +13,6 @@ use base_consensus_derive::{
 };
 use base_consensus_safedb::SafeHeadListener;
 use base_protocol::{AttributesWithParent, BlockInfo};
-use rayon::prelude::*;
 use thiserror::Error;
 use tokio::{
     select,
@@ -486,13 +485,14 @@ where
 /// Returns the index and error of the first transaction the fault proof program cannot decode or
 /// recover a signer for.
 ///
-/// Signer recovery dominates the cost, so it runs in parallel on a blocking thread rather than
-/// on the derivation actor's task.
+/// Signer recovery dominates the cost, so it runs on a blocking thread rather than on the
+/// derivation actor's task. It stays sequential: the execution client embedded in the same
+/// process computes state roots on the global rayon pool.
 async fn first_invalid_transaction(
     transactions: Option<Vec<Bytes>>,
 ) -> Result<Option<(usize, RecoveryError)>, DerivationError> {
     Ok(tokio::task::spawn_blocking(move || {
-        transactions?.par_iter().enumerate().find_map_first(|(i, tx)| {
+        transactions?.iter().enumerate().find_map(|(i, tx)| {
             BasePayloadAttributes::recover_transaction(tx).err().map(|error| (i, error))
         })
     })
