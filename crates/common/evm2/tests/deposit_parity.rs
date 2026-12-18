@@ -15,10 +15,6 @@ use evm2::{
 const SENDER: Address = Address::repeat_byte(0x11);
 const SOURCE_HASH: B256 = B256::repeat_byte(0xab);
 
-/// Base upgrades the parity fixtures are swept across, exercising the fork schedule end to end
-/// (MERGE, CANCUN, and PRAGUE gas schedules respectively).
-const FORKS: [BaseUpgrade; 3] = [BaseUpgrade::Regolith, BaseUpgrade::Ecotone, BaseUpgrade::Isthmus];
-
 /// An account to seed into the executor before execution.
 #[derive(Clone)]
 struct Seed {
@@ -135,29 +131,43 @@ fn run_evm2_with(fixture: &Fixture, upgrade: BaseUpgrade, balance_check: bool) -
     }
 }
 
-/// Checks mint retention, nonce, transfer rollback and gas at every fork.
+/// Checks mint retention, nonce, transfer rollback and gas across every execution upgrade.
+fn assert_deposit_for(
+    fixture: &Fixture,
+    upgrade: BaseUpgrade,
+    success: bool,
+    gas_used: Option<u64>,
+) {
+    let outcome = run_evm2(fixture, upgrade);
+    assert_eq!(outcome.success, success, "{upgrade:?}");
+    if let Some(gas) = gas_used {
+        assert_eq!(outcome.gas_used, gas, "{upgrade:?}");
+    } else {
+        assert!(outcome.gas_used < fixture.gas_limit, "{upgrade:?}");
+    }
+    let sender = &outcome.accounts[&SENDER];
+    assert_eq!(sender.nonce, 1, "{upgrade:?}");
+    let transfer = if success { fixture.value } else { U256::ZERO };
+    assert_eq!(sender.balance, U256::from(fixture.mint) - transfer, "{upgrade:?}");
+    assert_eq!(
+        outcome.created,
+        (success && fixture.to.is_create()).then(|| SENDER.create(0)),
+        "{upgrade:?}"
+    );
+    for (address, state) in &outcome.accounts {
+        if *address != SENDER {
+            assert_eq!(state.balance, transfer, "{upgrade:?}");
+        }
+        for value in state.storage.values() {
+            assert_eq!(*value, U256::from(42), "{upgrade:?}");
+        }
+    }
+}
+
+/// Checks mint retention, nonce, transfer rollback and gas at every execution upgrade.
 fn assert_deposit(fixture: Fixture, success: bool, gas_used: Option<u64>) {
-    for upgrade in FORKS {
-        let outcome = run_evm2(&fixture, upgrade);
-        assert_eq!(outcome.success, success, "{upgrade:?}");
-        if let Some(gas) = gas_used {
-            assert_eq!(outcome.gas_used, gas, "{upgrade:?}");
-        } else {
-            assert!(outcome.gas_used < fixture.gas_limit);
-        }
-        let sender = &outcome.accounts[&SENDER];
-        assert_eq!(sender.nonce, 1);
-        let transfer = if success { fixture.value } else { U256::ZERO };
-        assert_eq!(sender.balance, U256::from(fixture.mint) - transfer);
-        assert_eq!(outcome.created, (success && fixture.to.is_create()).then(|| SENDER.create(0)));
-        for (address, state) in &outcome.accounts {
-            if *address != SENDER {
-                assert_eq!(state.balance, transfer);
-            }
-            for value in state.storage.values() {
-                assert_eq!(*value, U256::from(42));
-            }
-        }
+    for upgrade in BaseUpgrade::EXECUTION_VARIANTS {
+        assert_deposit_for(&fixture, upgrade, success, gas_used);
     }
 }
 
@@ -272,12 +282,22 @@ fn parity_balance_check_disabled_lifts_depositor_to_value() {
         ("halt", deposit(false, 100_000, vec![0xfe])),
     ];
     for (name, fixture) in &fixtures {
-        for upgrade in FORKS {
+        for upgrade in BaseUpgrade::EXECUTION_VARIANTS {
             let evm2 = run_evm2_with(fixture, upgrade, false);
-            let success = *name == "success";
+            // Pre-Regolith (Bedrock) executes system transactions normally; Regolith+ rejects them.
+            let success = *name == "success"
+                || (*name == "system transaction" && upgrade == BaseUpgrade::Bedrock);
             assert_eq!(evm2.success, success, "{name} at {upgrade:?}");
-            assert_eq!(evm2.accounts[&SENDER].balance, U256::from(if success { 0 } else { 100 }));
-            assert_eq!(evm2.accounts[&target].balance, U256::from(if success { 300 } else { 0 }));
+            assert_eq!(
+                evm2.accounts[&SENDER].balance,
+                U256::from(if success { 0 } else { 100 }),
+                "{name} at {upgrade:?}"
+            );
+            assert_eq!(
+                evm2.accounts[&target].balance,
+                U256::from(if success { 300 } else { 0 }),
+                "{name} at {upgrade:?}"
+            );
         }
     }
 }
@@ -341,20 +361,25 @@ fn parity_halted_deposit() {
 
 #[test]
 fn parity_system_transaction_rejected() {
-    assert_deposit(
-        Fixture {
-            seed: vec![],
-            to: TxKind::Call(Address::repeat_byte(0x22)),
-            mint: 1_000,
-            value: U256::ZERO,
-            gas_limit: 100_000,
-            input: vec![],
-            is_system: true,
-            compare: vec![(SENDER, vec![])],
-        },
-        false,
-        Some(100000),
-    );
+    let fixture = Fixture {
+        seed: vec![],
+        to: TxKind::Call(Address::repeat_byte(0x22)),
+        mint: 1_000,
+        value: U256::ZERO,
+        gas_limit: 100_000,
+        input: vec![],
+        is_system: true,
+        compare: vec![(SENDER, vec![])],
+    };
+    for upgrade in BaseUpgrade::EXECUTION_VARIANTS {
+        // Pre-Regolith (Bedrock) executes system deposits normally; Regolith+ rejects them with
+        // the full gas limit charged.
+        if upgrade == BaseUpgrade::Bedrock {
+            assert_deposit_for(&fixture, upgrade, true, Some(21_000));
+        } else {
+            assert_deposit_for(&fixture, upgrade, false, Some(100_000));
+        }
+    }
 }
 
 #[test]

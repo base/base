@@ -2,9 +2,8 @@
 //!
 //! Runs a block of a deposit followed by a standard EIP-1559 transaction through the
 //! [`BaseBlockExecutor`] and asserts the receipts (types, status, cumulative gas, deposit
-//! nonce/version) and post-block state. Per-transaction execution is separately proven equal to
-//! the revm reference by the deposit and standard-fee parity harnesses, so this test focuses on
-//! the block-executor additions: receipt building, cumulative gas, and block-state commit.
+//! nonce/version) and post-block state, covering receipt building, cumulative gas, and block-state
+//! commit.
 
 use alloy_consensus::{TxEip1559, transaction::Recovered};
 use alloy_eips::Encodable2718;

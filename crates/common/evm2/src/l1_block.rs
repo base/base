@@ -159,12 +159,18 @@ mod tests {
         assert!(!bedrock.empty_ecotone_scalars);
         assert_eq!(bedrock.da_footprint_gas_scalar, None);
 
-        // Ecotone decodes packed scalars from slot 3 and blob base fee from slot 7.
+        // Ecotone decodes packed scalars from slot 3 (base at 16..20, blob at 20..24) and blob
+        // base fee from slot 7.
         let ecotone = read(BaseUpgrade::Ecotone, &populated);
         assert_eq!(ecotone.l1_base_fee, populated(1));
+        assert_eq!(ecotone.l1_fee_overhead, None);
+        assert_eq!(ecotone.l1_base_fee_scalar, U256::from(0x7172_7374_u32));
         assert_eq!(ecotone.l1_blob_base_fee, Some(populated(7)));
+        assert_eq!(ecotone.l1_blob_base_fee_scalar, Some(U256::from(0x7576_7778_u32)));
         assert!(!ecotone.empty_ecotone_scalars);
         assert_eq!(ecotone.operator_fee_scalar, None);
+        assert_eq!(ecotone.operator_fee_constant, None);
+        assert_eq!(ecotone.da_footprint_gas_scalar, None);
 
         // Empty Ecotone scalars fall back to Bedrock overhead slot while keeping zero scalars.
         let empty_scalars = |slot: u8| match slot {
@@ -175,14 +181,18 @@ mod tests {
         assert!(fallback.empty_ecotone_scalars);
         assert_eq!(fallback.l1_fee_overhead, Some(populated(5)));
         assert_eq!(fallback.l1_base_fee_scalar, U256::ZERO);
+        assert_eq!(fallback.l1_blob_base_fee_scalar, Some(U256::ZERO));
 
-        // Isthmus adds operator fee params from slot 8; Jovian adds DA footprint scalar from slot 8.
+        // Isthmus adds operator fee params from slot 8 (scalar at 20..24, constant at 24..32);
+        // Jovian adds DA footprint scalar from slot 8 (at 18..20).
         let isthmus = read(BaseUpgrade::Isthmus, &populated);
-        assert!(isthmus.operator_fee_scalar.is_some());
-        assert!(isthmus.operator_fee_constant.is_some());
+        assert_eq!(isthmus.operator_fee_scalar, Some(U256::from(0x1516_1718_u32)));
+        assert_eq!(isthmus.operator_fee_constant, Some(U256::from(0x191a_1b1c_1d1e_1f20_u64)));
         assert_eq!(isthmus.da_footprint_gas_scalar, None);
 
         let jovian = read(BaseUpgrade::Jovian, &populated);
-        assert!(jovian.da_footprint_gas_scalar.is_some());
+        assert_eq!(jovian.operator_fee_scalar, Some(U256::from(0x1516_1718_u32)));
+        assert_eq!(jovian.operator_fee_constant, Some(U256::from(0x191a_1b1c_1d1e_1f20_u64)));
+        assert_eq!(jovian.da_footprint_gas_scalar, Some(U256::from(0x1314_u16)));
     }
 }
