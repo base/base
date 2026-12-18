@@ -286,10 +286,12 @@ async fn pending_reads_keep_a_transaction_whose_sender_got_code_until_rechecked(
     );
 }
 
-/// The same bytes are submitted again after a block included them. Today the check
-/// refuses them `NonceTooLow`, which the replica RPC sends as a final `-32000` "nonce too low",
-/// though a lost answer told the user that resubmitting the same bytes is safe. Intended: the
-/// resubmission of an included transaction answers Held (its hash), not a final refusal.
+/// The same bytes are submitted again after a block included them. The check refuses them
+/// `NonceTooLow`, as the old txpool does (`agree_duplicate_of_included_tx_is_nonce_too_low` in the
+/// txpool differential test), and that refusal is right for the check. But the mempool's verdict
+/// passes it on, so the replica RPC sends a final `-32000` "nonce too low", though a lost answer
+/// told the user that resubmitting the same bytes is safe. Intended: the mempool's verdict for an
+/// included transaction is Held (its hash), whatever the check answers.
 #[tokio::test]
 async fn resubmitting_an_included_transaction_is_not_a_final_refusal() {
     let (sender, raw) = signed_transfer(0);

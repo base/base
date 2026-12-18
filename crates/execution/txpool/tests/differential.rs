@@ -2536,6 +2536,10 @@ fn agree_gas_limit_and_intrinsic_gas_refusals() {
     assert!(differences(&harness).is_empty());
 }
 
+/// Both pools refuse an included tx's bytes `NonceTooLow` at admission. This pins the check and
+/// the core pool only: what the mempool answers the client for such a resubmission is a separate
+/// contract (`resubmitting_an_included_transaction_is_not_a_final_refusal` in the actor's failing
+/// cases).
 #[test]
 fn agree_duplicate_of_included_tx_is_nonce_too_low() {
     let mut harness = Harness::new(Limits::Default);
