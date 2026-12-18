@@ -96,10 +96,13 @@ fn set_code_transaction_fork_gate() {
                 "delegation must be applied at {upgrade:?}",
             );
             assert_eq!(evm2.sender_nonce, 1);
-            assert_eq!(
-                evm2.gas_used == GAS_LIMIT,
-                upgrade.is_feature_enabled(BaseFeature::GasLimitBilling)
-            );
+            // Intrinsic gas (21,000) + 1 authorization for an empty authority (25,000).
+            let expected_gas = if upgrade.is_feature_enabled(BaseFeature::GasLimitBilling) {
+                GAS_LIMIT
+            } else {
+                46_000
+            };
+            assert_eq!(evm2.gas_used, expected_gas, "unexpected gas_used at {upgrade:?}");
         }
     }
 }

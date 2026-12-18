@@ -3,8 +3,9 @@
 use alloy_primitives::Address;
 use base_common_genesis::BaseFeature;
 use base_common_precompiles::{
-    BaseEvm2Precompiles, PrecompileCallObserver, granite, isthmus_g1_msm, isthmus_g2_msm,
-    isthmus_pairing, jovian, jovian_g1_msm, jovian_g2_msm, jovian_pairing,
+    BaseEvm2Precompiles, PrecompileCallObserver, granite_bn254_pair, isthmus_g1_msm,
+    isthmus_g2_msm, isthmus_pairing, jovian_bn254_pair, jovian_g1_msm, jovian_g2_msm,
+    jovian_pairing,
 };
 use evm2::{Precompiles, precompiles::P256VERIFY};
 
@@ -36,9 +37,9 @@ impl BaseEvmTypes {
 
         // bn254 pairing input cap: Jovian tightens the Granite cap.
         if spec.is_feature_enabled(BaseFeature::TightBn254PairingInputLimit) {
-            map.insert(jovian());
+            map.insert(jovian_bn254_pair());
         } else if spec.is_feature_enabled(BaseFeature::Bn254PairingInputLimit) {
-            map.insert(granite());
+            map.insert(granite_bn254_pair());
         }
 
         // BLS12-381 MSM/pairing input caps: present from Isthmus (Prague BLS), tightened at Jovian.

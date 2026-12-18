@@ -13,8 +13,8 @@ This crate owns the reusable Base transaction validation pipeline:
 - 2D nonce validation (`NonceValidator`),
 - intrinsic gas accounting and fee/balance validation (`IntrinsicGas`,
   `TxBaseGasSchedule`, `FeeCheck`), and
-- the engine-neutral execution pipeline (`TxBasePipeline`, `TxBaseCalls`) invoked by execution
-  engines such as `base-common-evm`.
+- the engine-neutral execution pipeline (`TxBasePipeline`, `TxBaseCalls`) invoked by
+  `base-common-evm2`.
 
 ## Validation Layers
 
@@ -114,7 +114,7 @@ execution at `3,000`, the `ECRECOVER` precompile cost.
 
 The Base transaction gas schedule is a recommendation at the current point in time;
 chains may implement a different schedule. A drift tripwire test pins the EVM
-gas primitives to revm's canonical constants so an upstream repricing is
+gas primitives to `evm2`'s canonical constants so an upstream repricing is
 caught here rather than silently diverging.
 
 ## Fees and balance

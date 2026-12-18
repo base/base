@@ -24,7 +24,7 @@ pub use activation::{
 mod bn254_pair;
 pub use bn254_pair::{GRANITE_MAX_INPUT_SIZE, JOVIAN_MAX_INPUT_SIZE};
 #[cfg(feature = "evm2")]
-pub use bn254_pair::{granite, jovian, run_pair_granite, run_pair_jovian};
+pub use bn254_pair::{granite_bn254_pair, jovian_bn254_pair, run_pair_granite, run_pair_jovian};
 
 mod bls12_381;
 pub use bls12_381::{

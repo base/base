@@ -58,16 +58,15 @@ Execution is still metered internally; only what is settled and reported changes
 
 `BaseFeature::GasLimitBilling` is a semantic feature in the hardfork feature registry ([`feature.rs`](../../crates/common/genesis/src/feature.rs)), registered under `BaseUpgrade::Everest`. Call sites check `spec.is_feature_enabled(BaseFeature::GasLimitBilling)`. Behavior is unchanged unless the feature is active. Everest executes on [`crates/common/evm2`](../../crates/common/evm2/README.md), where the settlement and reporting hooks live.
 
-**Standard transactions** ([`handler.rs`](../../crates/common/evm2/src/handler.rs)). One hook in `BaseTxHandlerHooks::refund`, between the refund step and the result gas:
+**Standard transactions** ([`handler.rs`](../../crates/common/evm2/src/handler.rs)). One hook in `BaseTxHandlerHooks::settle_transaction`, before default gas settlement:
 
 ```rust
-if cfg.spec().is_feature_enabled(BaseFeature::GasLimitBilling)
-    && !cfg.is_fee_charge_disabled()
-    && ctx.tx().tx_type() != DEPOSIT_TRANSACTION_TYPE
-{
-    let gas = exec_result.gas_mut();
-    gas.spend_all();
-    gas.set_refund(0);
+let bill_gas_limit =
+    host.config_spec_id().upgrade().is_feature_enabled(BaseFeature::GasLimitBilling)
+        && host.feature(EvmFeatures::FEE_CHARGE);
+if bill_gas_limit {
+    gas.result.gas.spend_all();
+    gas.result.gas.set_refunded(0);
 }
 ```
 
