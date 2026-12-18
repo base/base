@@ -186,12 +186,28 @@ impl Dormancy {
         Some(slot)
     }
 
-    /// Empties the index, returning where each transaction was dormant.
-    pub(crate) fn take_slots(&mut self) -> Vec<DormantSlot> {
-        self.index = ParkedPredicateIndex::default();
-        self.block_releases.clear();
-        self.lanes.clear();
-        self.entries.drain().map(|(_, (slot, _))| slot).collect()
+    /// Empties as much of the index as `budget` allows, returning where each removed transaction
+    /// was dormant and whether the index is now empty. Remaining entries stay indexed for a later
+    /// call to drain once the budget is exhausted.
+    pub(crate) fn take_slots_with_budget(
+        &mut self,
+        budget: &ValidityBudget,
+    ) -> (Vec<DormantSlot>, bool) {
+        let mut slots = Vec::new();
+        loop {
+            let Some(hash) = self.entries.keys().next().copied() else {
+                self.index = ParkedPredicateIndex::default();
+                self.block_releases.clear();
+                self.lanes.clear();
+                return (slots, true);
+            };
+            if budget.is_exhausted() || !budget.charge_roots(1) {
+                return (slots, false);
+            }
+            if let Some(slot) = self.remove(hash) {
+                slots.push(slot);
+            }
+        }
     }
 
     /// The dormant transactions whose block-number blocker `block` satisfies, as many as `budget`

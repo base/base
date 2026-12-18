@@ -218,7 +218,7 @@ where
             B256,
             u64,
             Option<&TransitionState>,
-            &ValidityBudget,
+            &ValidityBudgetHandle,
         ) -> Option<DormancyBuild>
         + 'a,
     ) -> Result<BuildOutcome<BaseBuiltPayload<N>>, PayloadBuilderError>
@@ -408,8 +408,8 @@ pub type BestTransactionsFactory<'a, Txs> = dyn FnOnce(BestTransactionsAttribute
 /// Starts a build against the validity pool's dormancy index from the parent's hash, the number of
 /// the block being built, the writes made before selection and the build's validity budget; see
 /// [`ParkableTransactionPool::begin_dormancy_build`].
-pub type BeginDormancyFn<'a> =
-    dyn FnOnce(B256, u64, Option<&TransitionState>, &ValidityBudget) -> Option<DormancyBuild> + 'a;
+pub type BeginDormancyFn<'a> = dyn FnOnce(B256, u64, Option<&TransitionState>, &ValidityBudgetHandle) -> Option<DormancyBuild>
+    + 'a;
 
 /// The type that builds the payload.
 ///
@@ -484,7 +484,7 @@ impl<'a, Txs> Builder<'a, Txs> {
             B256,
             u64,
             Option<&TransitionState>,
-            &ValidityBudget,
+            &ValidityBudgetHandle,
         ) -> Option<DormancyBuild>
         + 'a,
     ) -> Self {

@@ -124,16 +124,17 @@ where
 
     /// Starts a build of block `block_number` on `parent` against the pool's dormancy index,
     /// after the build applied `pre_selection` writes such as system calls and deposits, and
-    /// before it takes its snapshot. Waiting for the index and the wakes the start runs count
-    /// against `budget`, the build's validity budget; wakes it cannot afford are left to the next
-    /// build, as a missed commit wake is. Returns `None` if the pool has no index or another build
-    /// owns it, or when the index is not acquired within `budget`'s lock cap.
+    /// before it takes its snapshot. Waiting for the index, deferred finishes and the wakes the
+    /// start runs count against `budget`, the build's validity budget; wakes it cannot afford are
+    /// left to the next build, as a missed commit wake is. Returns `None` if the pool has no index
+    /// or another build owns it, when the index is not acquired within `budget`'s lock cap, or
+    /// when a discard the start owes the index runs out of budget before emptying it.
     fn begin_dormancy_build(
         &self,
         _parent: B256,
         _block_number: u64,
         _pre_selection: Option<&TransitionState>,
-        _budget: &ValidityBudget,
+        _budget: &ValidityBudgetHandle,
     ) -> Option<DormancyBuild> {
         None
     }
@@ -1202,10 +1203,8 @@ mod tests {
         let standard_signer = PrivateKeySigner::random();
         let standard = transaction(&standard_signer, U256::ZERO, 0, 1);
         let budget = ValidityBudget::shared(Duration::from_millis(1));
-        let inner = StaticBestTransactions::delayed(
-            vec![Arc::clone(&standard)],
-            Duration::from_millis(5),
-        );
+        let inner =
+            StaticBestTransactions::delayed(vec![Arc::clone(&standard)], Duration::from_millis(5));
         let mut best = ParkedBestTransactions::new(inner, BaseOrdering::coinbase_tip(), 0)
             .with_validity_budget(Arc::clone(&budget));
 

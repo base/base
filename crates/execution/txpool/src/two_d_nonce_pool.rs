@@ -27,8 +27,9 @@ use reth_transaction_pool::{
 use revm::{database::TransitionState, state::EvmState};
 
 use crate::{
-    BasePooledTx, BestTransactionPriority, BuildParks, UnifiedTipPriority, ValidityBudget,
-    ValidityBudgetHandle, ValidityPoolFullReason, ValidityPoolMetrics, ValidityPredicate,
+    BasePooledTx, BestTransactionPriority, BuildParks, DEFAULT_VALIDITY_BUDGET_CUTOFF,
+    UnifiedTipPriority, ValidityBudget, ValidityBudgetHandle, ValidityPoolFullReason,
+    ValidityPoolMetrics, ValidityPredicate,
     best::MergeSource,
     dormancy::{Dormancy, DormantSlot},
     validity_budget::ValidityWorkTimer,
@@ -2389,9 +2390,10 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     /// another build owns it. The index is kept only when `parent` is the tip
     /// and `pre_selection`, the writes made before selection, is known; those
     /// writes and the block's height then wake what they may satisfy, within
-    /// the build's `budget`. Otherwise it is discarded. Also returns whether
-    /// the budget cut those wakes short, leaving dormant transactions the
-    /// build may satisfy.
+    /// the build's `budget`. Otherwise it is discarded within `budget`, and the
+    /// start returns `None` while entries remain for a later build to drain.
+    /// Also returns whether the budget cut those wakes short, leaving dormant
+    /// transactions the build may satisfy.
     pub(crate) fn begin_build(
         &mut self,
         parent: B256,
@@ -2406,7 +2408,9 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         let missed = match pre_selection.filter(|_| on_tip) {
             Some(transitions) => !self.wake_for_build_start(block_number, transitions, budget),
             None => {
-                self.discard_dormancy();
+                if !self.discard_dormancy(budget) {
+                    return None;
+                }
                 false
             }
         };
@@ -2450,13 +2454,21 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     /// canonical state, becomes dormant. What the build carried is discarded
     /// first when the index lost its tip mid-build. Ignored unless `build`
     /// owns the index.
-    pub(crate) fn seal_build(&mut self, build: u64, block_hash: B256, parked: BuildParks) {
+    pub(crate) fn seal_build(
+        &mut self,
+        build: u64,
+        block_hash: B256,
+        parked: BuildParks,
+        budget: &ValidityBudget,
+    ) {
         if self.dormancy.owner != Some(build) {
             return;
         }
         self.dormancy.owner = None;
-        if self.dormancy.tip.is_none() {
-            self.discard_dormancy();
+        if self.dormancy.tip.is_none() && !self.discard_dormancy(budget) {
+            // Leave the stale index for a later build to finish discarding; this build's parks
+            // stay ready rather than joining an index that is not anchored to its tip.
+            return;
         }
         self.dormancy.tip = Some(BlockNumHash::new(self.dormancy.height, block_hash));
         for (hash, predicate) in parked {
@@ -2489,11 +2501,12 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         (*root.hash() == hash).then_some(DormantSlot::Lane(lane_id))
     }
 
-    /// Discards the dormancy index when build `build` ends without sealing.
-    pub(crate) fn abandon_build(&mut self, build: u64) {
+    /// Discards as much of the dormancy index as `budget` allows when build
+    /// `build` ends without sealing.
+    pub(crate) fn abandon_build(&mut self, build: u64, budget: &ValidityBudget) {
         if self.dormancy.owner == Some(build) {
             self.dormancy.owner = None;
-            self.discard_dormancy();
+            let _ = self.discard_dormancy(budget);
         }
     }
 
@@ -2501,29 +2514,41 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     /// comes from a reorg or is at or past the tip's height. A reorg onto the
     /// tip keeps it: the tip's hash fixes the state its entries failed on.
     pub(crate) fn observe_canonical(&mut self, block: BlockNumHash, reorg: bool) {
-        if self
+        let stale = self
             .dormancy
             .tip
-            .is_some_and(|tip| block != tip && (reorg || block.number >= tip.number))
-        {
-            self.discard_dormancy();
+            .is_some_and(|tip| block != tip && (reorg || block.number >= tip.number));
+        let pending = self.dormancy.owner.is_none()
+            && self.dormancy.tip.is_none()
+            && !self.dormancy.is_empty();
+        if stale || pending {
+            let budget = ValidityBudget::new(DEFAULT_VALIDITY_BUDGET_CUTOFF);
+            let _ = self.discard_dormancy(&budget);
         }
     }
 
-    /// Forgets the tip and makes every dormant transaction ready. While a
-    /// build owns the index it only forgets the tip: the owner left the
-    /// dormant transactions out of its snapshot and still needs their entries
-    /// to wake them, so its seal or abandonment empties the index.
-    fn discard_dormancy(&mut self) {
+    /// Forgets the tip and makes as many dormant transactions ready as `budget`
+    /// allows, returning whether the index is now empty. While a build owns the
+    /// index it only forgets the tip: the owner left the dormant transactions
+    /// out of its snapshot and still needs their entries to wake them, so its
+    /// seal or abandonment drains within the budget and leaves any remainder for
+    /// a later build.
+    fn discard_dormancy(&mut self, budget: &ValidityBudget) -> bool {
         self.dormancy.tip = None;
         if self.dormancy.owner.is_some() || self.dormancy.is_empty() {
-            return;
+            return self.dormancy.is_empty();
         }
-        for slot in self.dormancy.take_slots() {
+        let (slots, complete) = self.dormancy.take_slots_with_budget(budget);
+        for slot in slots {
             self.make_ready(slot);
         }
-        ValidityPoolMetrics::dormancy_discards().increment(1);
-        ValidityPoolMetrics::dormant_transactions().set(0.0);
+        if complete {
+            ValidityPoolMetrics::dormancy_discards().increment(1);
+            ValidityPoolMetrics::dormant_transactions().set(0.0);
+        } else {
+            ValidityPoolMetrics::dormant_transactions().set(self.dormancy.len() as f64);
+        }
+        complete
     }
 
     /// The dormant transactions a commit that wrote `state` may satisfy, found

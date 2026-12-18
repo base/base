@@ -3,7 +3,10 @@
 
 use std::{
     collections::{BinaryHeap, VecDeque},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering as AtomicOrdering},
+    },
 };
 
 use alloy_primitives::{
@@ -17,9 +20,8 @@ use reth_transaction_pool::{
 };
 
 use crate::{
-    BasePooledTx, BestTransactionPriority, DEFAULT_VALIDITY_BUDGET_CUTOFF, PoolStore,
-    ValidityBudget, ValidityBudgetHandle, two_d_nonce_pool::LaneId,
-    validity_budget::ValidityWorkTimer,
+    BasePooledTx, BestTransactionPriority, PoolStore, ValidityBudgetHandle,
+    two_d_nonce_pool::LaneId, validity_budget::ValidityWorkTimer,
 };
 
 /// A store's best-transactions iterator as the merge drives it.
@@ -64,6 +66,7 @@ pub(crate) type LaneMember<T> = Option<Arc<ValidPoolTransaction<T>>>;
 #[derive(Debug, Clone, Default)]
 pub(crate) struct CommitGate {
     committed: Arc<Mutex<Vec<(LaneId, u64)>>>,
+    dirty: Arc<AtomicBool>,
 }
 
 impl CommitGate {
@@ -72,11 +75,18 @@ impl CommitGate {
             return;
         }
         let nonce_key = transaction.transaction.base_tx_nonce_channel_key().unwrap_or(U256::ZERO);
-        self.committed.lock().push(((transaction.sender(), nonce_key), transaction.nonce()));
+        let mut committed = self.committed.lock();
+        committed.push(((transaction.sender(), nonce_key), transaction.nonce()));
+        self.dirty.store(true, AtomicOrdering::Release);
     }
 
     fn take(&self) -> Vec<(LaneId, u64)> {
-        std::mem::take(&mut *self.committed.lock())
+        if !self.dirty.load(AtomicOrdering::Acquire) {
+            return Vec::new();
+        }
+        let mut committed = self.committed.lock();
+        self.dirty.store(false, AtomicOrdering::Relaxed);
+        std::mem::take(&mut *committed)
     }
 }
 
@@ -236,7 +246,7 @@ where
     invalid_lanes: HashSet<LaneId>,
     commit_gate: CommitGate,
     bridged_commit_gated: bool,
-    validity_budget: ValidityBudgetHandle,
+    validity_budget: Option<ValidityBudgetHandle>,
 }
 
 impl<T: BasePooledTx, O> MergeBestTransactions<T, O>
@@ -265,14 +275,14 @@ where
             invalid_lanes: HashSet::default(),
             commit_gate: CommitGate::default(),
             bridged_commit_gated: false,
-            validity_budget: ValidityBudget::shared(DEFAULT_VALIDITY_BUDGET_CUTOFF),
+            validity_budget: None,
         }
     }
 
     /// Uses `budget` for deferred-validity scans and stops offering validity candidates when it
-    /// is exhausted.
+    /// is exhausted; without one, validity iteration is unbounded as in other pool snapshots.
     pub(crate) fn with_validity_budget(mut self, budget: ValidityBudgetHandle) -> Self {
-        self.validity_budget = budget;
+        self.validity_budget = Some(budget);
         self
     }
 
@@ -357,27 +367,31 @@ where
         let validity_index = PoolStore::Validity.index();
         for index in 0..self.sources.len() {
             while self.sources[index].head.is_none() {
-                if index == validity_index && self.validity_budget.is_exhausted() {
+                let budget =
+                    (index == validity_index).then_some(self.validity_budget.as_deref()).flatten();
+                if budget.is_some_and(|budget| budget.is_exhausted()) {
                     break;
                 }
-                let mut work = (index == validity_index)
-                    .then(|| ValidityWorkTimer::new(&self.validity_budget));
+                let mut work = budget.map(ValidityWorkTimer::new);
                 let Some(transaction) = self.sources[index].best.next() else {
-                    if let Some(timer) = work.as_mut() {
-                        timer.charge(&self.validity_budget);
+                    if let (Some(budget), Some(timer)) = (budget, work.as_mut()) {
+                        timer.charge(budget);
                     }
                     break;
                 };
-                if let Some(timer) = work.as_mut() {
-                    timer.charge(&self.validity_budget);
+                if let (Some(budget), Some(timer)) = (budget, work.as_mut()) {
+                    timer.charge(budget);
                 }
-                if index == validity_index && self.validity_budget.is_exhausted() {
+                if budget.is_some_and(|budget| budget.is_exhausted()) {
                     break;
                 }
                 if let Some((lane_id, nonce)) = Self::slot(&transaction) {
                     if self.invalid_lanes.contains(&lane_id) {
-                        if index == validity_index && !self.validity_budget.charge_inner_scan() {
-                            self.validity_budget.disable();
+                        if index == validity_index
+                            && let Some(budget) = budget
+                            && !budget.charge_inner_scan()
+                        {
+                            budget.disable();
                             break;
                         }
                         let kind = Self::predecessor_invalid(nonce);
@@ -385,14 +399,16 @@ where
                         continue;
                     }
                     if index == validity_index && !self.released(lane_id, nonce) {
-                        if !self.validity_budget.charge_inner_scan() {
-                            self.validity_budget.disable();
+                        if let Some(budget) = budget
+                            && !budget.charge_inner_scan()
+                        {
+                            budget.disable();
                             break;
                         }
                         self.deferred.push(lane_id, transaction);
                         self.sources[index].best.hold_lane(&lane_id);
-                        if let Some(timer) = work.as_mut() {
-                            timer.charge(&self.validity_budget);
+                        if let (Some(budget), Some(timer)) = (budget, work.as_mut()) {
+                            timer.charge(budget);
                         }
                         continue;
                     }
@@ -408,7 +424,8 @@ where
         if self.straddles(&lane_id) {
             self.yielded.insert(lane_id, nonce);
         }
-        let budget_exhausted = self.validity_budget.is_exhausted();
+        let budget_exhausted =
+            self.validity_budget.as_deref().is_some_and(|budget| budget.is_exhausted());
         let commit_gated = self.bridged_commit_gated;
         if !commit_gated {
             self.read_bridged(lane_id, nonce);
@@ -469,14 +486,16 @@ where
         };
         let validity_index = PoolStore::Validity.index();
         for (index, source) in self.sources.iter().enumerate() {
-            if index == validity_index && self.validity_budget.is_exhausted() {
+            if index == validity_index
+                && self.validity_budget.as_deref().is_some_and(|budget| budget.is_exhausted())
+            {
                 continue;
             }
             if let Some(head) = &source.head {
                 offer(Candidate::Source(index), &head.priority);
             }
         }
-        if !self.validity_budget.is_exhausted()
+        if !self.validity_budget.as_deref().is_some_and(|budget| budget.is_exhausted())
             && let Some(priority) = self.deferred.peek_ready()
         {
             offer(Candidate::Deferred, priority);
@@ -608,11 +627,19 @@ mod tests {
     #[derive(Debug)]
     struct StaticBestTransactions<T: BasePooledTx> {
         transactions: VecDeque<Arc<ValidPoolTransaction<T>>>,
+        delay: Option<std::time::Duration>,
     }
 
     impl<T: BasePooledTx> StaticBestTransactions<T> {
         fn new(transactions: Vec<Arc<ValidPoolTransaction<T>>>) -> Self {
-            Self { transactions: transactions.into() }
+            Self { transactions: transactions.into(), delay: None }
+        }
+
+        fn delayed(
+            transactions: Vec<Arc<ValidPoolTransaction<T>>>,
+            delay: std::time::Duration,
+        ) -> Self {
+            Self { transactions: transactions.into(), delay: Some(delay) }
         }
     }
 
@@ -620,6 +647,9 @@ mod tests {
         type Item = Arc<ValidPoolTransaction<T>>;
 
         fn next(&mut self) -> Option<Self::Item> {
+            if let Some(delay) = self.delay {
+                std::thread::sleep(delay);
+            }
             self.transactions.pop_front()
         }
     }
@@ -1241,6 +1271,31 @@ mod tests {
 
         let rest: Vec<_> = merged.map(|transaction| *transaction.hash()).collect();
         assert_eq!(rest, vec![c0]);
+    }
+
+    #[test]
+    fn merged_snapshot_without_build_budget_yields_slow_validity_source() {
+        let signer = signer();
+        let validity = valid_pool_transaction(
+            signed_tx(&signer, U256::ZERO, 0, 1, 100).with_validity_predicates(expiry_predicates()),
+        );
+        let mut merged = MergeBestTransactions::new(
+            Box::new(StaticBestTransactions::new(Vec::new())),
+            Box::new(StaticBestTransactions::new(Vec::new())),
+            Box::new(StaticBestTransactions::delayed(
+                vec![Arc::clone(&validity)],
+                std::time::Duration::from_millis(20),
+            )),
+            BaseOrdering::coinbase_tip(),
+            10,
+        );
+
+        assert_eq!(
+            merged.next().map(|transaction| *transaction.hash()),
+            Some(*validity.hash()),
+            "non-build snapshots do not stop at the build validity budget"
+        );
+        assert!(merged.next().is_none());
     }
 
     #[test]
