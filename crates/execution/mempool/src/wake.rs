@@ -54,9 +54,9 @@ impl Unmet {
 
 /// A Parked transaction a block built on the head can make Ready with its own writes: the first
 /// Parked transaction of its lane, waiting only on predicate conditions on state keys. It is filed
-/// under its first unmet condition alone, so a block wakes it at most once: when a write makes
-/// that condition true. If its other conditions do not hold by the time it comes up, it waits
-/// for the next block.
+/// under its first unmet condition alone, so a block wakes it from the index at most once: when a
+/// write makes that condition true. If its other conditions do not hold by the time it comes up,
+/// the build waits on the first that fails, for the rest of that block only.
 #[derive(Debug)]
 pub struct Wakeable<T> {
     /// Its hash.

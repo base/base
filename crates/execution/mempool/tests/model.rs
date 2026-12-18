@@ -125,9 +125,6 @@ fn is_validity(tx: &TestTx) -> bool {
 struct ModelTx {
     tx: TestTx,
     seq: u64,
-    /// Whether it was a false wake since it was last Ready: a build woke it and its conditions
-    /// failed.
-    false_wake: bool,
 }
 
 impl ModelTx {
@@ -323,8 +320,7 @@ fn derive(txs: &[ModelTx], world: &World) -> Derived {
                 .collect();
             wakeable[i] = match unmet.first() {
                 Some(&first)
-                    if !txs[i].false_wake
-                        && waits[i] == Waits::from(Wait::Condition)
+                    if waits[i] == Waits::from(Wait::Condition)
                         && unmet.iter().all(Option::is_some) =>
                 {
                     first
@@ -430,7 +426,7 @@ impl Model {
             }
         }
 
-        let newcomer = ModelTx { tx: tx.clone(), seq, false_wake: false };
+        let newcomer = ModelTx { tx: tx.clone(), seq };
         let current = derive(&self.txs, world);
         let mut hypothetical: Vec<ModelTx> = self
             .txs
@@ -622,25 +618,6 @@ impl Model {
         self.env_stage(world, old, &mut removed);
         removed
     }
-
-    /// A false wake: a build on the head woke `hash` and its conditions failed. Unless it is
-    /// Ready, it is not wakeable until it has been Ready.
-    fn false_wake(&mut self, world: &World, hash: TxHash) {
-        let derived = derive(&self.txs, world);
-        if let Some(i) = self.txs.iter().position(|tx| tx.tx.hash() == hash)
-            && derived.status[i] == Status::Parked
-        {
-            self.txs[i].false_wake = true;
-        }
-    }
-
-    /// A Ready transaction is no longer a false wake.
-    fn settle(&mut self, world: &World) {
-        let derived = derive(&self.txs, world);
-        for (tx, status) in self.txs.iter_mut().zip(derived.status) {
-            tx.false_wake &= status == Status::Parked;
-        }
-    }
 }
 
 const ADDRESSES: [Address; 4] = [
@@ -721,10 +698,6 @@ enum Action {
     Block(BlockSpec),
     Rewind,
     Env(EnvSpec),
-    /// A false wake: a build woke a transaction and its conditions failed.
-    FalseWake {
-        pick: usize,
-    },
     /// A transaction ever submitted comes again, as one the pool dropped to recheck does: with its
     /// predicates in reverse order, or with those of the transaction `predicates_of` picks.
     Again {
@@ -843,7 +816,6 @@ fn action() -> impl Strategy<Value = Action> {
         3 => block_spec().prop_map(Action::Block),
         1 => Just(Action::Rewind),
         1 => env_spec().prop_map(Action::Env),
-        1 => any::<usize>().prop_map(|pick| Action::FalseWake { pick }),
         2 => (
             any::<usize>(),
             prop::bool::weighted(0.1),
@@ -1156,14 +1128,6 @@ fn run(actions: Vec<Action>) -> Result<(), TestCaseError> {
                 model.env_stage(&world, &old, &mut removed);
                 (pool.set_env(world.env), Admission::Held, removed)
             }
-            Action::FalseWake { pick } => {
-                if model.txs.is_empty() {
-                    continue;
-                }
-                let hash = model.txs[pick % model.txs.len()].tx.hash();
-                model.false_wake(&world, hash);
-                (pool.false_wake(hash), Admission::Held, Vec::new())
-            }
             Action::Again { pick, stale, predicates_of } => {
                 let Some(mut tx) =
                     (!history.is_empty()).then(|| history[pick % history.len()].clone())
@@ -1191,7 +1155,6 @@ fn run(actions: Vec<Action>) -> Result<(), TestCaseError> {
                 (pool.reject(tx.hash()), Admission::Held, removed)
             }
         };
-        model.settle(&world);
         prop_assert_eq!(removed_of(&fx), sorted(removed));
         prop_assert!(fx.alerts.is_empty(), "alerts: {:?}", fx.alerts);
         let after = statuses(&model, &world);

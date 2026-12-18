@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use alloy_eips::BlockNumHash;
+use alloy_primitives::map::HashMap;
 use base_mempool::{Env, LaneKey, Standing, Unmet};
 use base_mempool_check::PooledTx;
 
@@ -18,8 +19,9 @@ pub struct BuildAttributes {
     pub base_fee_per_gas: u64,
 }
 
-/// The Ready transactions at a parent block. The Parked transactions the block's own writes can
-/// make Ready are read from [`crate::Mempool::wakeables`] while it executes.
+/// The Ready transactions at a parent block, and the Parked ones that can follow a woken
+/// transaction of their lane. The Parked transactions the block's own writes can make Ready are
+/// read from [`crate::Mempool::wakeables`] while it executes.
 #[derive(Debug)]
 pub struct BuildView {
     /// The parent block; reports name it.
@@ -31,6 +33,10 @@ pub struct BuildView {
     pub env: Env,
     /// The Ready transactions, best first. Every lane appears in nonce order.
     pub txs: Vec<Candidate>,
+    /// The Parked transactions a block can include once their lane's next nonce reaches theirs,
+    /// by lane and nonce: see [`base_mempool::Pool::successors`]. Each stands as Ready at the
+    /// view's base fee and carries its own unmet conditions, so the build still evaluates them.
+    pub successors: HashMap<(LaneKey, u64), Candidate>,
 }
 
 /// A transaction offered to a build, with its standing in the pool's order and its conditions

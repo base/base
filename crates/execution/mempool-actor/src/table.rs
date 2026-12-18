@@ -1,6 +1,9 @@
 //! The read table: what the node's synchronous reads see of the pool.
 
-use std::sync::Arc;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use alloy_primitives::{Address, B256, TxHash, U256, map::HashMap};
 use base_mempool::{AuditError, Effects, Key, Pool, Status, Thresholds, Wakeable};
@@ -30,11 +33,19 @@ pub struct KeyWakeables {
     /// The last sequence whose records a build may wake: its view's sequence on a build's
     /// copy, `u64::MAX` in the table.
     max_seq: u64,
+    /// How long taking a build's copy took, zero in the table. Timed only for a key something
+    /// waits on, so a build reads no clock for the keys it writes that nothing waits on.
+    copy_cost: Duration,
 }
 
 impl Default for KeyWakeables {
     fn default() -> Self {
-        Self { conditions: Thresholds::default(), records: HashMap::default(), max_seq: u64::MAX }
+        Self {
+            conditions: Thresholds::default(),
+            records: HashMap::default(),
+            max_seq: u64::MAX,
+            copy_cost: Duration::ZERO,
+        }
     }
 }
 
@@ -81,6 +92,11 @@ impl KeyWakeables {
     /// Whether no transaction waits.
     pub fn is_empty(&self) -> bool {
         self.records.is_empty()
+    }
+
+    /// How long taking this copy for a build took: zero if nothing waited on the key.
+    pub const fn copy_cost(&self) -> Duration {
+        self.copy_cost
     }
 }
 
@@ -205,7 +221,11 @@ impl ReadTable {
             return KeyWakeables::default();
         }
         let Some(wakeables) = records.by_key.get(&key) else { return KeyWakeables::default() };
-        KeyWakeables { max_seq: seq, ..wakeables.clone() }
+        let start = Instant::now();
+        let mut copy = wakeables.clone();
+        copy.max_seq = seq;
+        copy.copy_cost = start.elapsed();
+        copy
     }
 
     /// The sequence of the last [`Self::apply`]. The pool actor, the only writer, reads it

@@ -1,9 +1,13 @@
 //! The pool state, its read accessors, and the primitives that add and remove a transaction.
 
+use core::cmp::Reverse;
 use std::{collections::VecDeque, sync::Arc};
 
 use alloy_eips::BlockNumHash;
-use alloy_primitives::{Address, TxHash, U256, map::HashMap};
+use alloy_primitives::{
+    Address, TxHash, U256,
+    map::{HashMap, HashSet},
+};
 
 use crate::{
     AccountIdx, AccountState, Alert, Arena, Budget, ConditionIndex, ConditionRef, Conditional,
@@ -43,10 +47,6 @@ pub struct Entry<T> {
     /// Its conditions that do not hold, the only truth kept per condition: the conditions
     /// themselves are derived from `tx` ([`Conditional`]).
     pub(crate) unmet: Unmet,
-    /// Whether it was a false wake: a build on the head woke it and its conditions failed. It is
-    /// not wakeable again until it has been Ready, so a write that toggles its key does not make
-    /// every build evaluate it.
-    pub(crate) false_wake: bool,
     pub(crate) terms: Terms,
     /// Where it is filed, which holds its status. A new entry is filed Parked until settled.
     pub(crate) place: Place,
@@ -83,10 +83,9 @@ impl<T> Entry<T> {
 
 impl<T: Conditional> Entry<T> {
     /// Its unmet conditions, if it waits on nothing but conditions a block's own writes can
-    /// meet: predicate conditions on state keys, and no false wake since it was last Ready.
-    /// It is filed for waking under the first alone.
+    /// meet: predicate conditions on state keys. It is filed for waking under the first alone.
     pub fn waits_only_on(&self) -> Option<Unmet> {
-        if self.false_wake || self.waits() != Waits::from(Wait::Condition) {
+        if self.waits() != Waits::from(Wait::Condition) {
             return None;
         }
         let mut on_state = Unmet::default();
@@ -96,6 +95,12 @@ impl<T: Conditional> Entry<T> {
             }
         }
         (on_state == self.unmet).then_some(self.unmet)
+    }
+
+    /// Whether a block that includes the transactions ahead of it in its lane can include it
+    /// too: it waits on nothing, or only on conditions a block's own writes can meet.
+    pub fn can_follow(&self) -> bool {
+        self.waits().is_empty() || self.waits_only_on().is_some()
     }
 }
 
@@ -169,8 +174,8 @@ pub struct Ranked<'a, T> {
 
 /// The pool: every transaction either Ready for the next block or Parked with its reasons.
 ///
-/// Only [`Pool::admit`], [`Pool::reject`], [`Pool::extend`], [`Pool::rewind`], [`Pool::set_env`],
-/// [`Pool::false_wake`] and [`Pool::resync`] change it. They do no I/O, read no clock and take no
+/// Only [`Pool::admit`], [`Pool::reject`], [`Pool::extend`], [`Pool::rewind`], [`Pool::set_env`]
+/// and [`Pool::resync`] change it. They do no I/O, read no clock and take no
 /// lock; the pool is a function of the inputs it applied.
 #[derive(Debug)]
 pub struct Pool<T> {
@@ -189,6 +194,9 @@ pub struct Pool<T> {
     pub(crate) next_seq: u64,
     pub(crate) dirty_lanes: Vec<LaneIdx>,
     pub(crate) dirty_accounts: Vec<AccountIdx>,
+    /// The lanes whose wakeable transaction is followed, with no nonce gap, by one that can
+    /// follow it ([`Entry::can_follow`]): the only lanes [`Pool::successors`] reads.
+    pub(crate) followed: HashSet<LaneIdx>,
 }
 
 impl<T: Conditional> Pool<T> {
@@ -210,6 +218,7 @@ impl<T: Conditional> Pool<T> {
             next_seq: 0,
             dirty_lanes: Vec::new(),
             dirty_accounts: Vec::new(),
+            followed: HashSet::default(),
         }
     }
 
@@ -266,6 +275,35 @@ impl<T: Conditional> Pool<T> {
         self.lanes.iter().filter_map(|(_, lane)| {
             let (hash, _, unmet) = lane.wakeable?;
             Some(Wakeable::new(&self.entries[self.by_hash[&hash]], lane.key, unmet))
+        })
+    }
+
+    /// The transactions a block can include once it consumes the wakeable nonce of their
+    /// lane: those behind it in nonce order with no nonce gap, as long as each can follow
+    /// ([`Entry::can_follow`]). Each comes with its standing once Ready at the next block's base
+    /// fee and its own unmet conditions, all on state keys. Reads only the lanes that have such
+    /// transactions.
+    pub fn successors(&self) -> impl Iterator<Item = (Ranked<'_, T>, Unmet)> + '_ {
+        let base_fee_per_gas = self.env.base_fee_per_gas;
+        self.followed.iter().flat_map(move |lane| {
+            let state = &self.lanes[*lane];
+            state
+                .txs
+                .iter()
+                .skip(state.ready + 1)
+                .map(move |id| &self.entries[*id])
+                .take_while(|entry| entry.contiguous && entry.can_follow())
+                .map(move |entry| {
+                    let standing = Standing {
+                        ready: true,
+                        rank: entry.terms.rank(base_fee_per_gas),
+                        arrival: Reverse(entry.terms.arrival),
+                        nonce: Reverse(entry.nonce),
+                    };
+                    let ranked =
+                        Ranked { hash: entry.hash, tx: &entry.tx, standing, lane: state.key };
+                    (ranked, entry.unmet)
+                })
         })
     }
 
@@ -412,7 +450,6 @@ impl<T: Conditional> Pool<T> {
             charges,
             unmet: newcomer.unmet,
             contiguous: false,
-            false_wake: false,
             terms,
             place: order.place(budget, Status::Parked, terms, nonce, id),
         });
@@ -462,6 +499,7 @@ impl<T: Conditional> Pool<T> {
         lane.txs.retain(|other| *other != id);
         if lane.txs.is_empty() {
             if let Some((hash, ..)) = lane.wakeable {
+                self.followed.remove(&entry.lane);
                 fx.wake.push((hash, None));
             }
             self.lane_ids.remove(&lane.key);
