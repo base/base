@@ -4,7 +4,7 @@
 
 - `bin/`: thin binary crates (node, builder, consensus, basectl, proposer, challenger, prover services, and others).
 - `crates/`: library crates grouped as `batcher`, `builder`, `common`, `consensus`, `execution`, `infra`, `proof`, `utilities`.
-- `acceptance/`, `actions/`, `etc/systems/`: real-devnet acceptance scenarios, action tests, and system tests.
+- `actions/`, `etc/systems/`: action tests and system tests.
 - `etc/`: Docker and Compose files, `just` modules, CI and local scripts, upstream pins, and tools.
 - `docs/`: cross-cutting guides and specs. Crate and binary docs are READMEs next to their source.
 - Run `just` to list recipes. [docs/guides/TESTING.md](docs/guides/TESTING.md) explains what `just ci`, `just pr`, and each check cover.

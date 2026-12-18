@@ -1,10 +1,6 @@
 //! SP1 dry-run proof requests for safe L2 block ranges.
 
-use std::{
-    num::NonZeroU64,
-    ops::RangeInclusive,
-    time::{Duration, Instant},
-};
+use std::{num::NonZeroU64, ops::RangeInclusive, time::Duration};
 
 use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::B256;
@@ -19,22 +15,6 @@ use jsonrpsee::http_client::{HttpClient, HttpClientBuilder};
 use tokio::time::{sleep, timeout};
 use url::Url;
 use uuid::Uuid;
-
-/// Receives progress while [`ZkDryRun`] waits for safe L2 and polls proof jobs.
-///
-/// Every method defaults to doing nothing; `()` ignores all progress.
-pub trait ZkDryRunProgress {
-    /// Reports the current safe L2 block while waiting for `target_block`.
-    fn safe_l2_progress(&self, _safe_block: u64, _target_block: u64) {}
-
-    /// Reports that the prover accepted a proof request.
-    fn proof_requested(&self, _session_id: &str, _start_block: u64, _blocks: u64) {}
-
-    /// Reports the proof job status after each poll.
-    fn proof_progress(&self, _status: &ProofStatus, _elapsed: Duration) {}
-}
-
-impl ZkDryRunProgress for () {}
 
 /// Timing for waiting on safe L2 blocks and dry-run proof jobs.
 #[derive(Clone, Copy, Debug)]
@@ -85,15 +65,10 @@ impl ZkDryRun {
     ///
     /// Proofs pin this L1 head rather than finalized L1, because local L1 finality lags the
     /// batches that made the block safe.
-    pub async fn wait_for_safe_l2(
-        &self,
-        block_number: u64,
-        progress: &impl ZkDryRunProgress,
-    ) -> Result<B256> {
+    pub async fn wait_for_safe_l2(&self, block_number: u64) -> Result<B256> {
         let wait = timeout(self.config.safe_l2_timeout, async {
             loop {
                 let status = self.rollup.sync_status().await?;
-                progress.safe_l2_progress(status.safe_l2.block_info.number, block_number);
                 if status.safe_l2.block_info.number >= block_number {
                     // The output's sync status is sampled after the block is safe and output-backed.
                     let output =
@@ -127,7 +102,6 @@ impl ZkDryRun {
         blocks: RangeInclusive<u64>,
         l1_head: B256,
         session_prefix: &str,
-        progress: &impl ZkDryRunProgress,
     ) -> Result<ExecutionStats> {
         let (first, last) = (*blocks.start(), *blocks.end());
         ensure!(last >= first, "invalid block range: {first}..={last}");
@@ -160,13 +134,7 @@ impl ZkDryRun {
                 retry_failed: true,
             })
             .await?;
-        progress.proof_requested(
-            &response.session_id,
-            start_block_number,
-            number_of_blocks_to_prove,
-        );
-
-        self.poll_execution_stats(&client, &response.session_id, progress).await
+        self.poll_execution_stats(&client, &response.session_id).await
     }
 
     /// Polls a dry-run proof job until it returns execution stats or times out.
@@ -174,14 +142,11 @@ impl ZkDryRun {
         &self,
         client: &ProofRequesterClient,
         session_id: &str,
-        progress: &impl ZkDryRunProgress,
     ) -> Result<ExecutionStats> {
         let request = GetProofRequest { session_id: session_id.to_owned() };
         let poll = timeout(self.config.proof_timeout, async {
-            let start = Instant::now();
             loop {
                 let response = client.get_proof(request.clone()).await?;
-                progress.proof_progress(&response.status, start.elapsed());
                 match response.status {
                     ProofStatus::Succeeded => {
                         return Self::execution_stats(session_id, response);
