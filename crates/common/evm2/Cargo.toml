@@ -30,6 +30,10 @@ alloy-eips.workspace = true
 alloy-consensus.workspace = true
 alloy-primitives.workspace = true
 
+# metrics
+metrics = { workspace = true, optional = true }
+base-metrics = { workspace = true, optional = true }
+
 [dev-dependencies]
 # base — the revm execution path, for the differential parity harnesses. The other base, evm2,
 # and alloy crates the tests use are already in [dependencies]; Cargo unifies features across both
@@ -46,3 +50,11 @@ revm = { workspace = true, features = ["std"] }
 
 # k256 — signs the transactions in the Base transaction parity harness.
 k256 = { workspace = true, features = ["ecdsa"] }
+
+[features]
+metrics = [
+	"base-common-precompiles/metrics",
+	"base-metrics/metrics",
+	"dep:base-metrics",
+	"dep:metrics",
+]

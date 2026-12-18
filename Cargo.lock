@@ -3595,9 +3595,11 @@ dependencies = [
  "base-common-l1-fees",
  "base-common-precompiles",
  "base-execution-base-tx",
+ "base-metrics",
  "base-precompile-storage",
  "evm2",
  "k256 0.13.4",
+ "metrics",
  "revm",
 ]
 
