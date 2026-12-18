@@ -15,7 +15,10 @@ use base_common_evm2::{
 use base_common_genesis::RollupConfig;
 use base_common_rpc_types_engine::BasePayloadAttributes;
 use base_proof_mpt::TrieHinter;
-use evm2::{ExecutionConfig, Version, evm::Db};
+use evm2::{
+    ExecutionConfig, Version,
+    evm::{CacheDB, Db},
+};
 
 use crate::{EvmFactory, ExecutorError, ExecutorResult, TrieDB, TrieDBError, TrieDBProvider};
 
@@ -132,7 +135,7 @@ where
             spec,
             block_env,
             BaseEvmTypes::tx_registry(spec),
-            Db::new(&mut self.trie_db),
+            CacheDB::new(Db::new(&mut self.trie_db)),
             self.factory.precompiles(spec),
         );
         let ctx = BaseBlockExecutionCtx {
