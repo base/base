@@ -549,6 +549,47 @@ async fn once_on_the_mempool_applies_the_node_txpool_policy() -> eyre::Result<()
     Ok(())
 }
 
+/// Once on, the mempool takes the node's replacement price bump: a replacement clearing the default
+/// 10 % but not the operator's 50 % is refused with the operator's floors, which then replace.
+#[tokio::test]
+async fn once_on_the_mempool_applies_the_node_replacement_price_bump() -> eyre::Result<()> {
+    let mut node = default_node_config();
+    node.txpool.price_bump = 50;
+    let rpc = ReplicaApiExtensionConfig::default();
+    let (instance, _, _) = instance_with(MempoolFlag::On, node, rpc).await?;
+    let driver = instance.driver().await?;
+    let accounts = driver.fund_accounts(1, ONE_ETH).await?;
+    let nonce = driver.provider().get_transaction_count(accounts[0].address()).await?;
+    let tx = |max_fee_per_gas: u128, max_priority_fee_per_gas: u128| {
+        driver
+            .create_transaction()
+            .with_signer(&accounts[0])
+            .with_nonce(nonce)
+            .with_max_fee_per_gas(max_fee_per_gas)
+            .with_max_priority_fee_per_gas(max_priority_fee_per_gas)
+            .build()
+    };
+    let pooled = wire(&tx(100 * GWEI, 2 * GWEI).await, Vec::new()).1;
+    assert_eq!(insert(&driver, vec![pooled]).await?, [WireVerdict::Held]);
+
+    let (min_max_fee_per_gas, min_max_priority_fee_per_gas) = (150 * GWEI, 3 * GWEI);
+    let by_default = wire(&tx(120 * GWEI, 12 * GWEI / 5).await, Vec::new()).1;
+    let verdicts = insert(&driver, vec![by_default]).await?;
+    assert_eq!(
+        refusal(&verdicts[0]).data,
+        Some(json!({
+            "reason": "replacementUnderpriced",
+            "minMaxFeePerGas": format!("{min_max_fee_per_gas:#x}"),
+            "minMaxPriorityFeePerGas": format!("{min_max_priority_fee_per_gas:#x}"),
+        })),
+        "{verdicts:?}"
+    );
+
+    let bumped = wire(&tx(min_max_fee_per_gas, min_max_priority_fee_per_gas).await, Vec::new()).1;
+    assert_eq!(insert(&driver, vec![bumped]).await?, [WireVerdict::Held]);
+    Ok(())
+}
+
 #[tokio::test]
 async fn once_on_blocks_take_the_best_paying_first() -> eyre::Result<()> {
     let (instance, _, _) = instance(MempoolFlag::On).await?;
@@ -1446,5 +1487,97 @@ async fn once_on_a_base_transaction_on_key_zero_heads_the_account_lane() -> eyre
     assert_eq!(included(&block, &[delegation, hashes[0], hashes[1]]), [delegation, hashes[1]]);
     assert_eq!(provider.get_transaction_count(address).latest().await?, nonce + 2);
     assert_eq!(channel_nonce().await?, U256::from(1));
+    Ok(())
+}
+
+/// Once on, the admin pool operations act on the mempool, the pool that builds the blocks: a
+/// dropped transaction leaves it, a sender's transactions leave with it, a cleared pool holds
+/// nothing, and no later block includes what they removed. The pending reads, the read table
+/// and the pool agree after each.
+#[tokio::test]
+async fn once_on_admin_operations_drop_from_the_mempool() -> eyre::Result<()> {
+    let (instance, mempool, _) = instance(MempoolFlag::On).await?;
+    let driver = instance.driver().await?;
+    let provider = driver.provider();
+    let accounts = driver.fund_accounts(2, ONE_ETH).await?;
+    let (a, b) = (&accounts[0], &accounts[1]);
+    let a_nonce = provider.get_transaction_count(a.address()).latest().await?;
+    let b_nonce = provider.get_transaction_count(b.address()).latest().await?;
+    let mut txs = Vec::new();
+    for (signer, nonce) in [(a, a_nonce), (a, a_nonce + 1), (b, b_nonce), (b, b_nonce + 2)] {
+        txs.push(driver.create_transaction().with_signer(signer).with_nonce(nonce).build().await);
+    }
+    let hashes = submit(&driver, txs.iter().map(|tx| (tx, Vec::new())).collect()).await?;
+    let [a0, a1, b0, b_gap] = hashes[..] else { unreachable!("four transactions") };
+    assert_eq!(mempool.len(), 4);
+
+    let dropped: bool = provider.raw_request("admin_dropTransaction".into(), (a0,)).await?;
+    assert!(dropped, "a0 was pooled");
+    assert!(mempool.get(&a0).is_none(), "the mempool dropped a0");
+    assert_eq!(mempool.get(&a1).expect("a1 stays").status, Status::Parked, "a1 lost its head");
+    let dropped: bool = provider.raw_request("admin_dropTransaction".into(), (a0,)).await?;
+    assert!(!dropped, "a0 is gone");
+    assert!(mempool.audit().expect("the pool runs").is_ok());
+
+    let dropped: Vec<TxHash> =
+        provider.raw_request("admin_dropSenderTransactions".into(), (a.address(),)).await?;
+    assert_eq!(dropped, [a1]);
+    assert!(mempool.by_sender(a.address()).is_empty());
+    assert_eq!(provider.get_transaction_count(a.address()).pending().await?, a_nonce);
+    assert!(provider.get_transaction_by_hash(a1).await?.is_none(), "a1 reads as unknown");
+    let dropped: Vec<TxHash> =
+        provider.raw_request("admin_dropSenderTransactions".into(), (a.address(),)).await?;
+    assert!(dropped.is_empty(), "nothing left of a");
+    assert!(mempool.audit().expect("the pool runs").is_ok());
+
+    let cleared: u64 = provider.raw_request("admin_clearTxpool".into(), ()).await?;
+    assert_eq!(cleared, 2);
+    assert!(mempool.is_empty(), "the cleared mempool holds nothing");
+    for hash in [b0, b_gap] {
+        let status: Value = provider.raw_request("base_transactionStatus".into(), (hash,)).await?;
+        assert_eq!(status["status"], "Unknown");
+    }
+    let cleared: u64 = provider.raw_request("admin_clearTxpool".into(), ()).await?;
+    assert_eq!(cleared, 0);
+    assert!(mempool.audit().expect("the pool runs").is_ok());
+
+    let block = driver.build_new_block().await?;
+    assert!(included(&block, &hashes).is_empty(), "no block includes what the admin removed");
+    let id = BlockNumHash::new(block.header.number, block.header.hash);
+    assert!(reaches(&mempool, id).await);
+    assert!(mempool.is_empty());
+    Ok(())
+}
+
+/// Off, the admin pool operations act on the node's own pool, as they always did.
+#[tokio::test]
+async fn off_admin_operations_drop_from_the_node_pool() -> eyre::Result<()> {
+    let config = BuilderConfig::for_tests();
+    let reads = TxPoolRpcConfig { mempool: Arc::clone(&config.mempool), ..Default::default() };
+    let instance =
+        LocalInstanceBuilder::new(config).install_ext::<TxPoolRpcExtension>(reads).build().await?;
+    assert!(matches!(instance.builder_config().mempool.get(), Some(MempoolMode::Off)));
+    let driver = instance.driver().await?;
+    let provider = driver.provider();
+    let accounts = driver.fund_accounts(2, ONE_ETH).await?;
+    let (a, b) = (&accounts[0], &accounts[1]);
+    let mut hashes = Vec::new();
+    for signer in [a, a, b] {
+        hashes.push(*driver.create_transaction().with_signer(signer).send().await?.tx_hash());
+    }
+    let [a0, a1, b0] = hashes[..] else { unreachable!("three transactions") };
+
+    let dropped: bool = provider.raw_request("admin_dropTransaction".into(), (a1,)).await?;
+    assert!(dropped);
+    assert!(provider.get_transaction_by_hash(a1).await?.is_none(), "the node pool dropped a1");
+    let dropped: Vec<TxHash> =
+        provider.raw_request("admin_dropSenderTransactions".into(), (a.address(),)).await?;
+    assert_eq!(dropped, [a0]);
+    let cleared: u64 = provider.raw_request("admin_clearTxpool".into(), ()).await?;
+    assert_eq!(cleared, 1);
+    assert!(provider.get_transaction_by_hash(b0).await?.is_none(), "the node pool is empty");
+
+    let block = driver.build_new_block().await?;
+    assert!(block.transactions.hashes().all(|hash| !hashes.contains(&hash)));
     Ok(())
 }

@@ -174,8 +174,9 @@ pub struct Ranked<'a, T> {
 
 /// The pool: every transaction either Ready for the next block or Parked with its reasons.
 ///
-/// Only [`Pool::admit`], [`Pool::reject`], [`Pool::extend`], [`Pool::rewind`], [`Pool::set_env`]
-/// and [`Pool::resync`] change it. They do no I/O, read no clock and take no
+/// Only [`Pool::admit`], [`Pool::reject`], [`Pool::discard`], [`Pool::discard_sender`],
+/// [`Pool::discard_all`], [`Pool::extend`], [`Pool::rewind`], [`Pool::set_env`] and
+/// [`Pool::resync`] change it. They do no I/O, read no clock and take no
 /// lock; the pool is a function of the inputs it applied.
 #[derive(Debug)]
 pub struct Pool<T> {

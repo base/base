@@ -33,8 +33,9 @@ impl MempoolFlag {
     /// Starts the new mempool on the node of `ctx`, with `workers` check workers, as this flag
     /// asks, and a [`MempoolReloader`] that reloads the pools of `replicas` through the replica
     /// RPC's `checks`. It applies the node's admission policy, as the node's own pool does: the
-    /// largest transaction, the most gas one transaction may reserve, and the smallest max priority fee. The
-    /// most transactions one account may have pooled is the pool's own (`max_account_txs` in
+    /// largest transaction, the most gas one transaction may reserve, the smallest max priority
+    /// fee, and the replacement price bump (`--txpool.pricebump`). The most transactions one
+    /// account may have pooled is the pool's own (`max_account_txs` in
     /// [`MempoolConfig::pool`]): the node's `--txpool.max-account-slots` does not bound the
     /// transactions sent to its RPC, which its own pool takes as local. The signature policy over
     /// validity predicates is the replica RPC's alone, so the check leaves it off. An error
@@ -67,6 +68,7 @@ impl MempoolFlag {
         config.check.max_tx_bytes = txpool.max_tx_input_bytes;
         config.check.max_tx_gas = txpool.max_tx_gas_limit;
         config.check.min_max_priority_fee_per_gas = txpool.minimum_priority_fee.unwrap_or_default();
+        config.pool.replacement_bump_percent = txpool.price_bump;
         let mempool = RethMempool::start(ctx.provider().clone(), ctx.task_executor(), config)?;
         info!(workers = %workers, "mempool started");
         let reloader = MempoolReloader {

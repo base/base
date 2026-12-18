@@ -49,7 +49,10 @@ Funding counts only the charges of transactions with no nonce gap ahead of them 
   good by a block rewound or applied, never as an inclusion), and a lost walk queues all of them
   for a recheck. A build's wakes are consistent with its view: after any messages, a transaction
   a wake of that build returns has its earlier lane members in the view, up to replacements on
-  the same replay slot, each standing above it. A view lists its Ready transactions best first,
+  the same replay slot, each standing above it. A view lists its Ready transactions best first.
+  `view_successors_iff` characterizes the view's successors after a wakeable head: no missing nonce,
+  every intervening transaction funded and waiting at most on state predicates. This covers
+  the actor's offer, not the builder's subsequent execution. In addition,
   the actor indexes a Parked lane head waiting only on state predicates (`wake_eligible`),
   the ring holds between one and 65 blocks, the included transactions it keeps hold at most
   `retainCap` bytes (`ring_retained_bounded`), a report from a build on a parent the pool left
@@ -141,7 +144,11 @@ set a retain cap of 7,400 bytes, the pool's two budgets, which random runs rarel
 reorg, so the pinned run `actor_matches_lean_model_past_the_retain_cap` includes two blocks past
 it: the ring trims one, and a lost walk reaches the trimmed block. After each step it compares
 verdicts, build views, the wakes of the last view, the read table (`get`, `by_sender`, `page`,
-`len`, `head`), and the actor's own audit. The same file pins what the model leaves out: a check
+`len`, `head`), and the actor's own audit. For the actor driver's account nonce lanes the view
+comparison includes successor keys, hashes, standings and unmet masks. A pinned run enlarges
+the pool to exercise a Ready prefix, a wakeable head and successors cut off first by a nonce
+gap, then by a funding shortfall once the gap is filled.
+The same file pins what the model leaves out: a check
 made stale by a moving head, a check panic and a failed read in a batch with a successful
 submission, and a node that panics serving state, which stops the pool. These give `Failed`,
 not `Refused`, when the actor cannot decide. Its `check_queue_fairness_and_purge` property test
@@ -173,7 +180,7 @@ cover a failed ping that carries the gap flag and a submission whose wait times 
 
 ## Mutants
 
-`mutants-pool.sh` (30 mutants of `Mempool/Pool.lean`), `mutants-actor.sh` (14 mutants of
+`mutants-pool.sh` (30 mutants of `Mempool/Pool.lean`), `mutants-actor.sh` (15 mutants of
 `Mempool/Actor.lean`), `mutants-selection.sh` (6 mutants of `Mempool/Selection.lean`) and
 `mutants-ingress.sh` (6 mutants of `Mempool/Ingress.lean`) each change one rule of a model. Every mutant must still build as a model. A
 `test` mutant must be told apart from the Rust code by the random cases of its differential test,
@@ -182,8 +189,8 @@ and of the proofs stays measured. `mutants-lib.sh` builds each Rust test binary 
 mutant its own copy of the project with the real model's build, so that only what the mutated file
 reaches is rebuilt, runs each mutant's tests side by side until the first failure, and runs
 `MUTANT_JOBS` mutants at once (3 by default, within the memory of a laptop or a CI runner). The
-tests of `mutants-actor.sh` are the random cases of `actor_matches_lean_model` and the pinned run
-of `actor_matches_lean_model_past_the_retain_cap`, and those of `mutants-ingress.sh` the random
+tests of `mutants-actor.sh` are the random cases of `actor_matches_lean_model` and the pinned runs
+for the retain cap and for successors, and those of `mutants-ingress.sh` the random
 cases of `ingress_matches_lean_model` and the pinned failed ping of
 `ingress_matches_lean_model_ping`, since their filters name both. The results print in list order,
 and the run fails if any mutant survives or cannot be measured.

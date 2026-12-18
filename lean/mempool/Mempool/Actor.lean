@@ -123,12 +123,14 @@ def refresh (old : List Record) (s : State) (seq : Nat) : List Record :=
     | none => r
 
 /-- What a build gets: the pool's head, the read table's sequence once it took the view, the
-environment, and the Ready transactions, best first, with their standings (`BuildView`). -/
+environment, the Ready transactions best first, and the successors keyed by the transaction's
+lane and nonce, with their Ready standings and own unmet conditions (`BuildView`). -/
 structure View where
   parent : Nat
   seq : Nat
   env : Env
   txs : List (Tx × Standing)
+  successors : List (Tx × Standing × List Bool)
 
 /-- The Ready transactions of `s`, best first. -/
 def readyList (s : State) : List (Tx × Standing) :=
@@ -136,6 +138,21 @@ def readyList (s : State) : List (Tx × Standing) :=
   ((es.filter (ready es s.world)).mergeSort
     (fun a b => !decide ((standing es s.world a).lt (standing es s.world b)))).map
     (fun e => (e.tx, standing es s.world e))
+
+/-- Scan the whole pool, with no lane index. The target must have no gap and follow a wakeable
+head. Check every entry between them, including the target, for funds and non-state blockers. -/
+def successor (es : List Entry) (w : World) (e : Entry) : Bool :=
+  contiguous es w e && (laneOf es e).any fun h =>
+    decide (h.nonce < e.nonce) && (wakeable es w h).isSome &&
+    (lanePrefix es e).all fun u =>
+      decide (u.nonce ≤ h.nonce) ||
+        (!(waits es w u).funds && (live w u).all fun (p, k, holds) =>
+          holds || (k == .predicate && p.key.isState))
+
+def successorList (s : State) : List (Tx × Standing × List Bool) :=
+  let es := s.pool.txs
+  (es.filter (successor es s.world)).map fun e =>
+    (e.tx, { standing es s.world e with ready := true }, (live s.world e).map (fun x => !x.2.2))
 
 /-- The check refusals a transaction in this model can receive. -/
 inductive CheckRefusal where
@@ -418,7 +435,7 @@ def step (bs : Blocks) (A : Actor) : Msg → Actor × Answer
     | some A0 =>
       let env := { A0.headWorld.env with timestamp := ts, baseFeePerGas := bf }
       let (A, _, _, _) := A0.absorb A0.head [.env env]
-      let v : View := ⟨A.head, A.seq, A.s.world.env, readyList A.s⟩
+      let v : View := ⟨A.head, A.seq, A.s.world.env, readyList A.s, successorList A.s⟩
       (A.flush, .view (some v))
   | .report p rejected =>
     if p != A.head || rejected.isEmpty then (A, .none) else

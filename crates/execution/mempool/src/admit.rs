@@ -3,7 +3,7 @@
 use core::cmp::Reverse;
 use std::sync::Arc;
 
-use alloy_primitives::{TxHash, U256, map::HashSet};
+use alloy_primitives::{Address, TxHash, U256, map::HashSet};
 
 use crate::{
     Admission, Checked, Condition, Conditional, Effects, EntryId, Facts, Key, Lane, LaneIdx, Pool,
@@ -57,9 +57,44 @@ impl<T: Conditional> Pool<T> {
     /// limits exclude it for good. Otherwise every build would try it again, and it would stay
     /// Ready, holding a place among the transactions a build is offered.
     pub fn reject(&mut self, hash: TxHash) -> Effects<T> {
+        self.remove_hash(hash, Removal::Rejected)
+    }
+
+    /// Removes a pooled transaction an operator dropped, if the pool holds it.
+    pub fn discard(&mut self, hash: TxHash) -> Effects<T> {
+        self.remove_hash(hash, Removal::Discarded)
+    }
+
+    /// Removes every pooled transaction `sender` sent, as an operator asks, in one input: a
+    /// transaction it only pays for, as another sender's payer, stays.
+    pub fn discard_sender(&mut self, sender: Address) -> Effects<T> {
+        let mut fx = Effects::default();
+        if let Some(&account) = self.account_ids.get(&sender) {
+            // The sender is each transaction's first charge.
+            let sent: Vec<EntryId> = self.accounts[account]
+                .charged
+                .iter()
+                .filter(|(_, index)| *index == 0)
+                .map(|(id, _)| *id)
+                .collect();
+            for id in sent {
+                self.remove(id, Removal::Discarded, &mut fx);
+            }
+        }
+        self.settle(&mut fx);
+        fx
+    }
+
+    /// Removes every pooled transaction, as an operator asks, and keeps the pool's head and
+    /// environment.
+    pub fn discard_all(&mut self) -> Effects<T> {
+        self.drain(Removal::Discarded, self.head, self.env)
+    }
+
+    fn remove_hash(&mut self, hash: TxHash, reason: Removal) -> Effects<T> {
         let mut fx = Effects::default();
         if let Some(&id) = self.by_hash.get(&hash) {
-            self.remove(id, Removal::Rejected, &mut fx);
+            self.remove(id, reason, &mut fx);
         }
         self.settle(&mut fx);
         fx

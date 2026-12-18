@@ -297,7 +297,7 @@ def feeLimit : Nat := 2 ^ 128 - 1
 both saturating at `feeLimit` as the pool computes them: a fee at the limit is replaced by an equal
 one. -/
 def Config.replacementFloor (c : Config) (old : Tx) : Nat × Nat :=
-  let bumped (fee : Nat) := min (fee + max (min (fee * c.bump) feeLimit / 100) 1) feeLimit
+  let bumped (fee : Nat) := min (fee + max (fee * c.bump / 100) 1) feeLimit
   (bumped old.maxFeePerGas, if old.maxPriorityFeePerGas == 0 then 0 else bumped old.maxPriorityFeePerGas)
 
 /-- The fees an account pays when it pays the fees. -/

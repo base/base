@@ -1605,10 +1605,11 @@ theorem init_good {bs : Blocks} (c : Config) {start : Block} (hstart : bs start.
     by simp [init], rfl, rfl⟩
 
 /-- What a build's view is: the pool's head, the read table's sequence, the environment and
-the Ready transactions, once the actor handled the build. -/
+the Ready transactions and successors, once the actor handled the build. -/
 theorem build_view {bs : Blocks} {A A' : Actor} {c : Chain} {p ts bf : Nat} {v : View}
     (h : A.step bs (.build c p ts bf) = (A', .view (some v))) :
-    v.parent = A'.head ∧ v.seq = A'.seq ∧ v.env = A'.s.world.env ∧ v.txs = readyList A'.s := by
+    v.parent = A'.head ∧ v.seq = A'.seq ∧ v.env = A'.s.world.env ∧ v.txs = readyList A'.s ∧
+    v.successors = successorList A'.s := by
   simp only [step] at h
   split at h
   · simp at h
@@ -1678,6 +1679,59 @@ theorem exists_at_nonce {es : List Entry} {w : World} {e : Entry} {n m : Nat}
   simp only [below] at hup htop he
   omega
 
+/-- Every reachable build returns exactly the funded, state-only continuation of a wakeable
+head, with every intervening nonce present and the candidate's own conditions. -/
+theorem view_successors_iff (bs : Blocks) (hbs : ∀ h b, bs h = some b → b.hash = h)
+    (cfg : Config) {start : Block} (hstart : bs start.hash = some start) (before : List Msg)
+    {A : Actor} {ch : Chain} {p ts bf : Nat} {v : View}
+    (hv : ((Actor.init cfg start).run bs before).step bs (.build ch p ts bf) = (A, .view (some v)))
+    (x : Tx × Standing × List Bool) :
+    let es := A.s.pool.txs
+    let w := A.s.world
+    x ∈ v.successors ↔ ∃ e ∈ es,
+      (e.tx, Standing.mk true (rank es w.env.baseFeePerGas e) (arrival es e) e.nonce,
+        (live w e).map (fun y => !y.2.2)) = x ∧
+      ∃ h ∈ es, h.lane = e.lane ∧ h.nonce < e.nonce ∧ (∃ c, wakeable es w h = some c) ∧
+      (∀ m, h.nonce < m → m < e.nonce → ∃ u ∈ es, u.lane = e.lane ∧ u.nonce = m) ∧
+      ∀ u ∈ es, u.lane = e.lane → h.nonce < u.nonce → u.nonce ≤ e.nonce →
+        contiguous es w u = true ∧
+        (∀ a ∈ u.tx.accounts, fundSum es w a u ≤ (w.account a).balance) ∧
+        ∀ y ∈ live w u, y.2.2 = true ∨ y.2.1 = .predicate ∧ y.1.key.isState = true := by
+  intro es w
+  have g := Actor.step_good hbs (Actor.run_good hbs before (Actor.init_good cfg hstart)).1 (.build ch p ts bf)
+  rw [hv] at g
+  have slots : es.Pairwise (fun a b => sameReplaySlot a.tx b.tx = false) := List.pairwise_map.mp g.1.inv.2.1
+  have fresh : ∀ u ∈ es, replaySlotConsumed w u.tx = false := fun u hu => (g.1.fresh u hu).1
+  rw [(Actor.build_view hv).2.2.2.2]
+  simp only [successorList, List.mem_map, List.mem_filter, successor, Bool.and_eq_true,
+    List.any_eq_true, laneOf, beq_iff_eq, decide_eq_true_eq, Option.isSome_iff_exists,
+    List.all_eq_true, Bool.or_eq_true, Bool.not_eq_true']
+  constructor
+  · rintro ⟨e, ⟨he, ce, h, ⟨hh, hl⟩, ⟨lt, hw⟩, hall⟩, rfl⟩
+    refine ⟨e, he, rfl, h, hh, hl, lt, hw, ?_, ?_⟩
+    · intro m hm hm'
+      cases hn : nextNonce w e with
+      | none => have := nonce_of_no_next hn; omega
+      | some n =>
+        have := le_nonce_of_fresh ((nextNonce_lane hl).trans hn) (fresh h hh)
+        exact exists_at_nonce slots fresh ce hn (by omega) hm'
+    · intro u hu ul lo hi
+      have cu := contiguous_before slots fresh hu ce ul hi
+      obtain ⟨hf, hc⟩ := (hall u (mem_lanePrefix hu ul hi)).resolve_left (by omega)
+      refine ⟨cu, ?_, hc⟩
+      change (waits es w u).funds = false at hf
+      simpa [waits, cu] using hf
+  · rintro ⟨e, he, rfl, h, hh, hl, lt, hw, -, hall⟩
+    refine ⟨e, ⟨he, (hall e he rfl lt (by omega)).1, h, ⟨hh, hl⟩, ⟨lt, hw⟩, ?_⟩, rfl⟩
+    intro u hu
+    simp only [lanePrefix, List.mem_filter, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hu
+    by_cases lo : u.nonce ≤ h.nonce
+    · exact Or.inl lo
+    obtain ⟨cu, hf, hc⟩ := hall u hu.1 hu.2.1 (by omega) hu.2.2
+    refine Or.inr ⟨?_, hc⟩
+    change (waits es w u).funds = false
+    simpa [waits, cu] using hf
+
 /-- **A build's wakes are consistent with its view.** Take any reachable actor, a build it
 answers with view `v`, and any messages after it. Every record a wake of that build returns, on
 any key and any write, names a transaction whose earlier lane members in the pool as it is then
@@ -1696,7 +1750,7 @@ theorem view_wake_consistency (bs : Blocks) (hbs : ∀ h b, bs h = some b → b.
   have g1 := Actor.step_good hbs g0 (.build ch p ts bf)
   rw [hv] at g1
   have g1 := g1.1
-  obtain ⟨vpar, vseq, venv, vtxs⟩ := Actor.build_view hv
+  obtain ⟨vpar, vseq, venv, vtxs, -⟩ := Actor.build_view hv
   obtain ⟨g2, pers⟩ := Actor.run_good hbs after g1
   generalize A.run bs after = B at g2 pers ⊢
   intro r hr u hu hl hn

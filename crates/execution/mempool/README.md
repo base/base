@@ -5,8 +5,9 @@ transaction is either Ready for the next block or Parked with its reasons.
 
 ## Overview
 
-Six methods change the pool: `admit` a checked transaction; `extend` or `rewind` across a
-block; `set_env` for the next block; `reject` a transaction the builder rejected; and `resync`
+Nine methods change the pool: `admit` a checked transaction; `extend` or `rewind` across a
+block; `set_env` for the next block; `reject` a transaction the builder rejected; `discard`,
+`discard_sender` or `discard_all` what an operator dropped; and `resync`
 at a block that does not follow the pool's blocks. Each returns exactly what it produced. None
 does I/O, reads a
 clock or takes a lock, so the pool is a deterministic function of the inputs it applied. The

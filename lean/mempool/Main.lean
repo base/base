@@ -248,7 +248,10 @@ def observeActor (A : Actor) (answer : Answer) : Json :=
     ("inflight", toJson (A.inflight.map (·.map Tx.hash))),
     ("view", match answer with
       | .view (some v) => Json.mkObj [("parent", toJson v.parent), ("seq", toJson v.seq),
-          ("txs", toJson (v.txs.map (fun (t, st) => standingJson t.hash st)))]
+          ("txs", toJson (v.txs.map (fun (t, st) => standingJson t.hash st))),
+          ("successors", toJson (v.successors.map fun (t, st, unmet) =>
+            Json.mkObj [("sender", toJson t.sender), ("nonce", toJson t.nonce),
+              ("standing", standingJson t.hash st), ("ready", toJson st.ready), ("unmet", toJson unmet)]))]
       | _ => Json.null),
     ("verdicts", match answer with
       | .verdicts vs => toJson (vs.map verdictStr)

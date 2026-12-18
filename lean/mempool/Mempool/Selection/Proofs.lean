@@ -1076,7 +1076,7 @@ theorem view_lane_order_run (bs : Blocks) (hbs : ∀ h b, bs h = some b → b.ha
   have g0 := (Actor.run_good hbs before (Actor.init_good cfg hstart)).1
   have g1 := Actor.step_good hbs g0 (.build ch p ts bf)
   rw [hv] at g1
-  obtain ⟨-, vseq, venv, vtxs⟩ := Actor.build_view hv
+  obtain ⟨-, vseq, venv, vtxs, -⟩ := Actor.build_view hv
   obtain ⟨g2, pers⟩ := Actor.run_good hbs after g1.1
   have hs : Inv (ofView (A.run bs after) v v.env.baseFeePerGas l1) := by
     unfold ofView

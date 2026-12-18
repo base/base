@@ -119,6 +119,8 @@ pub enum Removal {
     Evicted,
     /// The builder rejected it: the EVM rejected it, or no block can include it.
     Rejected,
+    /// An operator dropped it, through the admin RPC.
+    Discarded,
     /// To be rechecked at the head, where it returns as a new arrival: its sender's code or the
     /// rules changed.
     Recheck,

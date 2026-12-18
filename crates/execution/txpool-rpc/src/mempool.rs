@@ -1,4 +1,4 @@
-//! Pending reads from the mempool, on a node that runs it `on`.
+//! Pending reads and admin pool operations from the mempool, on a node that runs it `on`.
 
 use alloy_consensus::transaction::Recovered;
 use alloy_eips::BlockId;
@@ -7,11 +7,11 @@ use base_common_chains::Upgrades;
 use base_common_consensus::BasePooledTransaction;
 use base_common_rpc_types::BaseRpcTypes;
 use base_execution_base_tx_rpc::{ChannelNonceReader, TxBaseEverestGate};
-use base_mempool_actor::Mempool;
+use base_mempool_actor::{Discard, Mempool};
 use jsonrpsee::{
     core::{RpcResult, async_trait},
     proc_macros::rpc,
-    types::ErrorObjectOwned,
+    types::{ErrorCode, ErrorObjectOwned},
 };
 use reth_chainspec::ChainSpecProvider;
 use reth_rpc_eth_api::{
@@ -20,8 +20,9 @@ use reth_rpc_eth_api::{
 };
 use reth_rpc_eth_types::TransactionSource;
 use reth_storage_api::{BlockReaderIdExt, ProviderTx};
+use tracing::info;
 
-use crate::{Status, TransactionStatusApiServer, TransactionStatusResponse};
+use crate::{AdminTxPoolApiServer, Status, TransactionStatusApiServer, TransactionStatusResponse};
 
 /// The `eth` reads that need the pool. A node running the mempool `on` closes its own pool, so
 /// these replace reth's methods there, and answer from the mempool.
@@ -49,6 +50,61 @@ pub trait MempoolEthApi {
         &self,
         hash: B256,
     ) -> RpcResult<Option<RpcTransaction<BaseRpcTypes>>>;
+}
+
+/// `admin_clearTxpool`, which reth serves from the node's own pool. A node running the mempool
+/// `on` serves it from the mempool instead, on the transports that serve the admin module.
+#[rpc(server, namespace = "admin")]
+pub trait MempoolClearTxpoolApi {
+    /// Drops every pooled transaction and returns how many it dropped.
+    #[method(name = "clearTxpool")]
+    async fn clear_txpool(&self) -> RpcResult<u64>;
+}
+
+/// The admin pool operations of a node running the mempool `on`, on the mempool:
+/// [`AdminTxPoolApiServer`] and [`MempoolClearTxpoolApiServer`].
+#[derive(Debug, Clone)]
+pub struct MempoolAdmin {
+    mempool: Mempool,
+}
+
+impl MempoolAdmin {
+    /// Drops from `mempool`.
+    pub const fn new(mempool: Mempool) -> Self {
+        Self { mempool }
+    }
+
+    /// Drops `target` and returns the hashes the mempool removed, or an internal error once it
+    /// stopped.
+    async fn discard(&self, target: Discard) -> RpcResult<Vec<TxHash>> {
+        self.mempool.discard(target).await.ok_or_else(|| {
+            ErrorObjectOwned::owned(ErrorCode::InternalError.code(), "mempool stopped", None::<()>)
+        })
+    }
+}
+
+#[async_trait]
+impl AdminTxPoolApiServer for MempoolAdmin {
+    async fn drop_sender_transactions(&self, sender: Address) -> RpcResult<Vec<TxHash>> {
+        let hashes = self.discard(Discard::Sender(sender)).await?;
+        info!(sender = %sender, count = hashes.len(), "dropped transactions by sender");
+        Ok(hashes)
+    }
+
+    async fn drop_transaction(&self, tx_hash: TxHash) -> RpcResult<bool> {
+        let removed = !self.discard(Discard::Tx(tx_hash)).await?.is_empty();
+        info!(tx_hash = %tx_hash, removed = removed, "dropped transaction");
+        Ok(removed)
+    }
+}
+
+#[async_trait]
+impl MempoolClearTxpoolApiServer for MempoolAdmin {
+    async fn clear_txpool(&self) -> RpcResult<u64> {
+        let count = self.discard(Discard::All).await?.len() as u64;
+        info!(count = count, "cleared transaction pool");
+        Ok(count)
+    }
 }
 
 /// The pool reads of a node running the mempool `on`: [`MempoolEthApiServer`] and

@@ -236,6 +236,7 @@ const fn removal_str(removal: Removal) -> &'static str {
         Removal::Replaced => "replaced",
         Removal::Evicted => "evicted",
         Removal::Rejected => "rejected",
+        Removal::Discarded => "discarded",
         Removal::Recheck => "recheck",
         Removal::Resync => "resync",
     }
@@ -1346,6 +1347,30 @@ fn replacement_bump_saturates_at_the_fee_limit() {
         base_fee_per_gas: 5,
         one_time_ids: Vec::new(),
     });
+    // At half the limit a 10% raise still fits, although ten times the fee does not.
+    let fee = u128::MAX / 2;
+    let floor = fee + fee / 10;
+    let (admissions, _) = run(
+        config(),
+        vec![
+            whale.clone(),
+            admit(1, 1, fee, 10, 0, 50, Vec::new()),
+            admit(1, 1, floor - 1, 11, 0, 50, Vec::new()),
+            admit(1, 1, floor, 11, 0, 50, Vec::new()),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        admissions,
+        [
+            Admission::Held,
+            Admission::Refused(PoolRefusal::ReplacementUnderpriced {
+                min_max_fee_per_gas: floor,
+                min_max_priority_fee_per_gas: 11,
+            }),
+            Admission::Held,
+        ]
+    );
     let (admissions, _) = run(
         config(),
         vec![whale, admit(1, 1, u128::MAX, u128::MAX, 0, 50, Vec::new()), Action::Bump { pick: 0 }],

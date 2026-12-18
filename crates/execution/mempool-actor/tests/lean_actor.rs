@@ -7,9 +7,9 @@
 //! (signed transactions and their validity predicates), resubmissions that take the read
 //! table's fast path, new blocks, reorgs, walks the pool loses, builds on any block, and
 //! reports, fresh and stale. After each step it compares every verdict, every build view (its
-//! parent, its sequence and its transactions in order, with their standings), the wakes of
-//! the last view on every state key, and the read table (`get`, `by_sender`, `page`, `len`,
-//! `head`), and the actor audits its pool and its read table.
+//! parent, sequence, ordered Ready transactions and keyed successors with standings and
+//! unmet conditions), the wakes of the last view on every state key, and the read table
+//! (`get`, `by_sender`, `page`, `len`, `head`), and the actor audits its pool and read table.
 //!
 //! The actor answers fire-and-forget messages and runs rechecks on its worker without telling
 //! anyone, so each step ends on a barrier: sentinel submissions, each followed by an audit, the
@@ -46,8 +46,8 @@ use alloy_signer_local::PrivateKeySigner;
 use base_common_genesis::BaseUpgrade;
 use base_common_l1_fees::L1FeeParams;
 use base_mempool::{
-    AccountState, Block, BudgetLimits, Change, Changes, ConditionSource, Config, Env, Key, Op,
-    PoolRefusal, Status, StorageSlot,
+    AccountState, Block, BudgetLimits, Change, Changes, ConditionSource, Config, Env, Key, LaneKey,
+    Op, PoolRefusal, Status, StorageSlot, Unmet,
 };
 use base_mempool_actor::{
     BuildAttributes, ChainBlock, ChainSource, CheckJob, CheckQueue, Failure, Mempool,
@@ -356,6 +356,8 @@ struct TestChain {
     unavailable_account: Option<Address>,
     /// Serving state panics.
     panic_state: AtomicBool,
+    failed_opens: Mutex<usize>,
+    fail_next_account: AtomicBool,
 }
 
 impl TestChain {
@@ -477,13 +479,23 @@ impl ChainSource for TestChain {
             self.gate_moved.notify_all();
         }
         drop(gate);
+        let mut remaining = self.failed_opens.lock();
+        if *remaining != 0 {
+            *remaining -= 1;
+            return Err(StateError("test fault: provider unavailable".into()));
+        }
+        drop(remaining);
         let world = self.world(id);
         Ok(Box::new(TestState {
             world,
             call,
             log: Arc::clone(&self.log),
             panic_account: self.panic_account,
-            unavailable_account: self.unavailable_account,
+            unavailable_account: if self.fail_next_account.swap(false, Ordering::Relaxed) {
+                Some(address(0))
+            } else {
+                self.unavailable_account
+            },
         }))
     }
 }
@@ -755,10 +767,10 @@ impl Run {
 
     /// Starts the mempool on `chain`, and the model with it if `with_model`.
     fn start(chain: TestChain, with_model: bool) -> Self {
-        Self::with_workers(chain, with_model, NonZeroUsize::MIN)
+        Self::configured(chain, with_model, NonZeroUsize::MIN, pool_config())
     }
 
-    fn with_workers(chain: TestChain, with_model: bool, workers: NonZeroUsize) -> Self {
+    fn configured(chain: TestChain, with_model: bool, workers: NonZeroUsize, pool: Config) -> Self {
         let start = World {
             balances: [U256::from(START_BALANCE); SENDERS],
             nonces: [0; SENDERS],
@@ -788,12 +800,10 @@ impl Run {
             node.head = 1;
         }
         let chain = Arc::new(chain);
-        let config =
-            MempoolConfig { pool: pool_config(), check: CheckConfig::new(CHAIN_ID), workers };
+        let config = MempoolConfig { pool, check: CheckConfig::new(CHAIN_ID), workers };
         let (mempool, threads) = Mempool::start(config, Arc::clone(&chain) as _).unwrap();
         let mut lean = with_model.then(Lean::spawn);
-        let init =
-            json!({ "op": "actor", "config": config_json(&pool_config()), "start": start_json });
+        let init = json!({ "op": "actor", "config": config_json(&pool), "start": start_json });
         let model = lean.as_mut().map_or(Value::Null, |lean| lean.send(&init));
         let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
         Self {
@@ -1249,6 +1259,30 @@ impl Run {
                     })
                     .collect();
                 prop_assert_eq!(got, want, "view transactions");
+                let mut successors = view.successors;
+                for entry in expected["successors"].as_array().unwrap() {
+                    let lane = LaneKey::Nonce(address(u(&entry["sender"]) as usize));
+                    let key = (lane, u(&entry["nonce"]));
+                    let Some(candidate) = successors.remove(&key) else {
+                        return Err(TestCaseError::fail(format!("missing successor {key:?}")));
+                    };
+                    let st = &entry["standing"];
+                    prop_assert_eq!(candidate.lane, lane);
+                    prop_assert_eq!(id_of(candidate.tx.hash()), u(&st[0]));
+                    prop_assert_eq!(candidate.standing.ready, entry["ready"].as_bool().unwrap());
+                    let rank = st[1].as_str().unwrap().parse::<i128>().unwrap();
+                    prop_assert_eq!(candidate.standing.rank, rank);
+                    prop_assert_eq!(candidate.standing.arrival, Reverse(u(&st[2])));
+                    prop_assert_eq!(candidate.standing.nonce, Reverse(u(&st[3])));
+                    let mut unmet = Unmet::default();
+                    for (i, bit) in entry["unmet"].as_array().unwrap().iter().enumerate() {
+                        if bit.as_bool().unwrap() {
+                            unmet.insert(i);
+                        }
+                    }
+                    prop_assert_eq!(candidate.unmet, unmet);
+                }
+                prop_assert!(successors.is_empty(), "extra successors: {:?}", successors.keys());
                 self.view = Some((block_id(view.parent.hash), view.seq));
             }
         }
@@ -1368,6 +1402,46 @@ proptest! {
     }
 }
 
+/// Nonce 0 is Ready, 1 waits for storage, 2 has its own unmet predicate and 3 has none.
+/// Nonces 4 and 5 are first behind a gap, then unfunded: the balance covers four at 630,000 each.
+#[test]
+#[ignore = "needs the Lean model: run lean/mempool/check.sh"]
+fn actor_matches_lean_model_successors() {
+    let pool = Config {
+        validity: BudgetLimits { max_count: 6, max_bytes: 6 * 2_100 },
+        max_account_txs: 6.try_into().unwrap(),
+        ..pool_config()
+    };
+    let mut run = Run::configured(TestChain::default(), true, NonZeroUsize::MIN, pool);
+    let pick = |nonce| {
+        let specs = match nonce {
+            1 => vec![(0, Op::Ge, 1)],
+            2 => vec![(1, Op::Ge, 2)],
+            _ => Vec::new(),
+        };
+        (corpus_index(0, nonce, 1), 30, specs)
+    };
+    let build = || Step::Build { at: BuildAt::Head, dt: 2_000, base_fee_per_gas: None };
+    run.step(Step::Submit([0, 1, 2, 4, 5].into_iter().map(pick).collect())).unwrap();
+    run.step(build()).unwrap();
+    assert_eq!(run.pooled().len(), 5);
+    let successors = run.model["view"]["successors"].as_array().unwrap();
+    assert_eq!(successors.len(), 1);
+    assert_eq!(u(&successors[0]["nonce"]), 2);
+
+    run.step(Step::Submit(vec![pick(3)])).unwrap();
+    run.step(build()).unwrap();
+    assert_eq!(run.pooled().len(), 6);
+    let view = &run.model["view"];
+    assert_eq!(view["txs"].as_array().unwrap().len(), 1);
+    assert_eq!(u(&view["txs"][0][3]), 0);
+    let mut nonces: Vec<_> =
+        view["successors"].as_array().unwrap().iter().map(|entry| u(&entry["nonce"])).collect();
+    nonces.sort_unstable();
+    assert_eq!(nonces, [2, 3]);
+    run.stop();
+}
+
 /// Blocks that include more than the ring's retain cap trim it: two blocks of three
 /// transactions of four predicates each, about 6,100 bytes a block against a cap of 7,400, trim
 /// the first one, so a lost walk through both rechecks the second one's alone. The random runs
@@ -1424,7 +1498,8 @@ fn stale_check_retries_are_bounded() {
 /// unknowns must not shift the answers returned by either worker.
 #[test]
 fn concurrent_jobs_preserve_submission_order() {
-    let mut run = Run::with_workers(TestChain::default(), false, NonZeroUsize::new(2).unwrap());
+    let mut run =
+        Run::configured(TestChain::default(), false, NonZeroUsize::new(2).unwrap(), pool_config());
     let tx = |sender| submission(corpus_index(sender, 0, 0), 10, &[]);
     assert_eq!(run.runtime.block_on(run.mempool.submit(vec![tx(2)])), [Verdict::Held]);
     let mut batch = vec![tx(0)];
@@ -1495,6 +1570,39 @@ fn check_failures_are_isolated_per_submission() {
     assert_eq!(run.mempool.len(), 1);
     assert_eq!(run.mempool.audit().map(|audit| audit.is_ok()), Some(true));
     run.stop();
+}
+
+/// Losing the path to the next head forces a full recheck. Neither a failed provider open
+/// nor one failed account read is a reason to lose a previously held transaction.
+#[test]
+fn transient_read_during_resync() {
+    for (failed_opens, account_fault) in [(1, false), (0, true), (2, false)] {
+        let mut run = Run::start(TestChain::default(), false);
+        let txs = [0, 1].map(|sender| submission(corpus_index(sender, 0, 0), 10, &[]));
+        let hashes = txs.each_ref().map(|tx| alloy_primitives::keccak256(&tx.raw));
+        let verdicts = run.runtime.block_on(run.mempool.submit(txs.into()));
+        assert_eq!(verdicts, [Verdict::Held, Verdict::Held]);
+        run.fork(1, &Edits::default(), false);
+        let id = run.add_block(run.head(), &Edits::default(), true);
+        run.canonical.push(id);
+        run.set_head(id);
+        *run.chain.failed_opens.lock() = failed_opens;
+        run.chain.fail_next_account.store(account_fault, Ordering::Relaxed);
+        run.chain_changed();
+        run.audit().unwrap();
+        run.quiesce().unwrap();
+        assert_eq!(*run.chain.failed_opens.lock(), 0);
+        assert!(!run.chain.fail_next_account.load(Ordering::Relaxed));
+        assert_eq!(run.mempool.head().id().hash, b256(id));
+        let mut reload = Box::pin(run.mempool.reload_asked());
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert_eq!(reload.as_mut().poll(&mut cx).is_ready(), failed_opens == 2);
+        drop(reload);
+        for hash in hashes {
+            assert_eq!(run.mempool.get(&hash).is_some(), failed_opens < 2);
+        }
+        run.stop();
+    }
 }
 
 /// A node that panics serving state stops the mempool: the panic unwinds the worker, outside

@@ -34,6 +34,7 @@ import Mempool
 #print axioms Mempool.build_step_head
 #print axioms Mempool.sync_conservation
 #print axioms Mempool.view_wake_consistency
+#print axioms Mempool.view_successors_iff
 #print axioms Mempool.readyList_sorted
 #print axioms Mempool.ring_bounded
 #print axioms Mempool.ring_retained_bounded

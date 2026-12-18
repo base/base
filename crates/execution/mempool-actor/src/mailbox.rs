@@ -7,10 +7,11 @@ use std::{
 };
 
 use alloy_eips::BlockNumHash;
-use alloy_primitives::{B256, TxHash};
+use alloy_primitives::{Address, B256, TxHash};
 use base_mempool::{Admission, AuditError, Checked};
 use base_mempool_check::{PooledTx, StateError};
 use parking_lot::{Condvar, Mutex};
+use tokio::sync::oneshot;
 
 use crate::{BuildAttributes, BuildView, Unchecked};
 
@@ -46,6 +47,26 @@ pub struct AdmitRequest {
     pub reply: mpsc::SyncSender<Vec<Admission>>,
 }
 
+/// What an operator drops from the pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Discard {
+    /// The transaction with this hash.
+    Tx(TxHash),
+    /// Every transaction of this sender.
+    Sender(Address),
+    /// Every transaction.
+    All,
+}
+
+/// A request to drop transactions from the pool.
+#[derive(Debug)]
+pub struct DiscardRequest {
+    /// What to drop.
+    pub target: Discard,
+    /// Where the hashes of the transactions dropped go.
+    pub reply: oneshot::Sender<Vec<TxHash>>,
+}
+
 /// Pooled transactions rechecked at one head, with the checks' results.
 #[derive(Debug)]
 pub struct Rechecked {
@@ -68,6 +89,8 @@ pub enum Message {
     Chain,
     /// What a build did not include.
     Report(Report),
+    /// Drop transactions, as an operator asks.
+    Discard(DiscardRequest),
     /// Pooled transactions rechecked.
     Rechecked(Rechecked),
     /// Admit a batch.
@@ -84,6 +107,7 @@ pub struct Queues {
     builds: VecDeque<BuildRequest>,
     chain: bool,
     reports: VecDeque<Report>,
+    discards: VecDeque<DiscardRequest>,
     rechecked: VecDeque<Rechecked>,
     admits: VecDeque<AdmitRequest>,
     audits: VecDeque<mpsc::SyncSender<Result<(), AuditError>>>,
@@ -91,7 +115,8 @@ pub struct Queues {
 }
 
 impl Queues {
-    /// The highest-priority message: Stop, Report, Build, Chain, Rechecked, Admit, then Audit.
+    /// The highest-priority message: Stop, Report, Build, Chain, Discard, Rechecked, Admit, then
+    /// Audit.
     ///
     /// A build sends its report before it ends, so the pool files it at the build's parent,
     /// before the block built lands or the next build is answered.
@@ -111,6 +136,9 @@ impl Queues {
         }
         if core::mem::take(&mut self.chain) {
             return Some(Message::Chain);
+        }
+        if let Some(discard) = self.discards.pop_front() {
+            return Some(Message::Discard(discard));
         }
         if let Some(rechecked) = self.rechecked.pop_front() {
             return Some(Message::Rechecked(rechecked));
@@ -152,6 +180,14 @@ impl Mailbox {
     /// Files what a build did not include.
     pub fn report(&self, report: Report) {
         self.post(|queues| queues.reports.push_back(report));
+    }
+
+    /// Asks to drop `target`, without waiting: the answer comes on the receiver, which errs if
+    /// the actor stopped.
+    pub fn discard(&self, target: Discard) -> oneshot::Receiver<Vec<TxHash>> {
+        let (reply, answer) = oneshot::channel();
+        self.post(|queues| queues.discards.push_back(DiscardRequest { target, reply }));
+        answer
     }
 
     /// Hands over the results of rechecks read at `at` and waits until the actor filed them, or

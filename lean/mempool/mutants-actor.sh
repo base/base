@@ -11,6 +11,9 @@ cd "$(dirname "$0")"
 # Each mutant: its kind (test, proof or both), a name, then a text of Mempool/Actor.lean that must
 # occur exactly once, and its replacement.
 mutants=(
+  both "a build omits every eligible successor"
+  "(es.filter (successor es s.world)).map"
+  "(es.filter (fun _ => false)).map"
   proof "a fork applies the newest block first"
   "extendAll blocks.reverse A"
   "extendAll blocks A"
@@ -44,8 +47,8 @@ mutants=(
   "    let (A, _, _, _) := A.absorb target.hash [.resync target.world]
     ({ A with ring := A.ring ++ [⟨target, []⟩] }, {})"
   test "the view's sequence is read before the build's environment is recorded"
-  "let v : View := ⟨A.head, A.seq, A.s.world.env, readyList A.s⟩"
-  "let v : View := ⟨A.head, A0.seq, A.s.world.env, readyList A.s⟩"
+  "let v : View := ⟨A.head, A.seq, A.s.world.env, readyList A.s, successorList A.s⟩"
+  "let v : View := ⟨A.head, A0.seq, A.s.world.env, readyList A.s, successorList A.s⟩"
   both "a batch checked at a head the pool left is dropped"
   "({ A with inflight := rest ++ [batch] }, .passed [])"
   "({ A with inflight := rest }, .passed [])"
