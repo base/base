@@ -32,7 +32,7 @@ use base_node_runner::{
 use base_protocol::BaseTimeUpdateTx;
 use base_test_utils::build_test_genesis;
 use eyre::{Result, WrapErr, eyre};
-use jsonrpsee::types::error::INVALID_PARAMS_CODE;
+use jsonrpsee_reth::types::error::INVALID_PARAMS_CODE;
 use reth_db::{ClientVersion, init_db, mdbx::DatabaseArguments, test_utils::tempdir_path};
 use reth_node_builder::{NodeBuilder, NodeConfig};
 use reth_node_core::{

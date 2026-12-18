@@ -6,14 +6,13 @@ use alloy_eips::eip1898::BlockNumberOrTag;
 use alloy_network::Ethereum;
 use alloy_primitives::{Address, B256, keccak256};
 use alloy_provider::{Provider, RootProvider};
+use alloy_rpc_client::ClientBuilder;
 use alloy_rpc_types_engine::{
     ExecutionPayloadEnvelopeV5, ForkchoiceState, ForkchoiceUpdated, JwtSecret, PayloadAttributes,
     PayloadStatus, PayloadStatusEnum,
 };
 use eyre::{OptionExt, Result, WrapErr, ensure};
-use jsonrpsee::{core::client::ClientT, http_client::HttpClientBuilder, rpc_params};
 use reth_rpc_layer::AuthClientLayer;
-use tower::ServiceBuilder;
 use url::Url;
 
 /// Description of a replacement branch installed through the Engine API.
@@ -88,13 +87,9 @@ impl L1ReorgDriver {
             "cannot replace an L1 branch below the finalized block"
         );
 
-        let auth_layer = AuthClientLayer::new(self.jwt_secret);
-        let middleware = ServiceBuilder::new().layer(auth_layer);
-        let client = HttpClientBuilder::default()
-            .request_timeout(Duration::from_secs(15))
-            .set_http_middleware(middleware)
-            .build(self.engine_url.as_str())
-            .wrap_err("Failed to build authenticated L1 Engine API client")?;
+        let client = ClientBuilder::default()
+            .layer(AuthClientLayer::new(self.jwt_secret))
+            .http(self.engine_url.clone());
 
         let common_ancestor = ancestor.header.hash;
         let mut forkchoice = ForkchoiceState {
@@ -126,45 +121,57 @@ impl L1ReorgDriver {
                 parent_beacon_block_root: Some(parent_beacon_block_root),
                 ..Default::default()
             };
-            let started: ForkchoiceUpdated = client
-                .request("engine_forkchoiceUpdatedV3", rpc_params![forkchoice, attributes])
-                .await
-                .wrap_err_with(|| format!("Failed to start replacement L1 block {number}"))?;
+            let started: ForkchoiceUpdated = tokio::time::timeout(
+                Duration::from_secs(15),
+                client.request("engine_forkchoiceUpdatedV3", (forkchoice, Some(attributes))),
+            )
+            .await
+            .wrap_err_with(|| format!("Timed out starting replacement L1 block {number}"))?
+            .wrap_err_with(|| format!("Failed to start replacement L1 block {number}"))?;
             Self::ensure_payload_valid(&started.payload_status, number, "start build")?;
             let payload_id = started.payload_id.ok_or_eyre("Engine did not return a payload ID")?;
 
             tokio::time::sleep(Duration::from_millis(250)).await;
-            let envelope: ExecutionPayloadEnvelopeV5 = client
-                .request("engine_getPayloadV5", rpc_params![payload_id])
-                .await
-                .wrap_err_with(|| format!("Failed to retrieve replacement L1 block {number}"))?;
+            let envelope: ExecutionPayloadEnvelopeV5 = tokio::time::timeout(
+                Duration::from_secs(15),
+                client.request("engine_getPayloadV5", (payload_id,)),
+            )
+            .await
+            .wrap_err_with(|| format!("Timed out retrieving replacement L1 block {number}"))?
+            .wrap_err_with(|| format!("Failed to retrieve replacement L1 block {number}"))?;
             let payload = envelope.execution_payload;
             let block_hash = payload.payload_inner.payload_inner.block_hash;
             let payload_number = payload.payload_inner.payload_inner.block_number;
             ensure!(payload_number == number, "Engine built unexpected L1 block {payload_number}");
 
-            let status: PayloadStatus = client
-                .request(
+            let status: PayloadStatus = tokio::time::timeout(
+                Duration::from_secs(15),
+                client.request(
                     "engine_newPayloadV4",
-                    rpc_params![
+                    (
                         payload,
                         Vec::<B256>::new(),
                         parent_beacon_block_root,
-                        envelope.execution_requests
-                    ],
-                )
-                .await
-                .wrap_err_with(|| format!("Failed to submit replacement L1 block {number}"))?;
+                        envelope.execution_requests,
+                    ),
+                ),
+            )
+            .await
+            .wrap_err_with(|| format!("Timed out submitting replacement L1 block {number}"))?
+            .wrap_err_with(|| format!("Failed to submit replacement L1 block {number}"))?;
             Self::ensure_payload_valid(&status, number, "submit payload")?;
 
             forkchoice.head_block_hash = block_hash;
-            let selected: ForkchoiceUpdated = client
-                .request(
+            let selected: ForkchoiceUpdated = tokio::time::timeout(
+                Duration::from_secs(15),
+                client.request(
                     "engine_forkchoiceUpdatedV3",
-                    rpc_params![forkchoice, Option::<PayloadAttributes>::None],
-                )
-                .await
-                .wrap_err_with(|| format!("Failed to select replacement L1 block {number}"))?;
+                    (forkchoice, Option::<PayloadAttributes>::None),
+                ),
+            )
+            .await
+            .wrap_err_with(|| format!("Timed out selecting replacement L1 block {number}"))?
+            .wrap_err_with(|| format!("Failed to select replacement L1 block {number}"))?;
             Self::ensure_payload_valid(&selected.payload_status, number, "select forkchoice")?;
 
             replacement_hashes.push(block_hash);

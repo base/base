@@ -7,8 +7,8 @@ use alloy_rpc_types_debug::ExecutionWitness;
 use base_common_chains::Upgrades;
 use base_execution_payload_builder::{Attributes, BasePayloadBuilder, PayloadPrimitives};
 use base_execution_txpool::BasePooledTx;
-use jsonrpsee::proc_macros::rpc;
-use jsonrpsee_core::{RpcResult, async_trait};
+use jsonrpsee_core_reth::RpcResult;
+use jsonrpsee_reth::proc_macros::rpc;
 use reth_chainspec::ChainSpecProvider;
 use reth_evm::ConfigureEvm;
 use reth_node_api::{BuildNextEnv, NodePrimitives};
@@ -22,8 +22,7 @@ use reth_tasks::{CancelOnDrop, Runtime};
 use reth_transaction_pool::TransactionPool;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 
-#[cfg_attr(not(test), rpc(server, namespace = "debug"))]
-#[cfg_attr(test, rpc(server, client, namespace = "debug"))]
+#[rpc(server, namespace = "debug", server_bounds(Attributes: jsonrpsee_reth::core::DeserializeOwned + Send + Sync + 'static))]
 /// RPC trait for the `debug_executePayload` endpoint.
 pub trait DebugExecutionWitnessApi<Attributes> {
     /// Executes a payload and returns the execution witness.
@@ -121,7 +120,6 @@ where
     }
 }
 
-#[async_trait]
 impl<Pool, Provider, EvmConfig, Attrs> DebugExecutionWitnessApiServer<Attrs::RpcPayloadAttributes>
     for BaseDebugWitnessApi<Pool, Provider, EvmConfig, Attrs>
 where

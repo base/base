@@ -74,6 +74,7 @@ tower-http.workspace = true
 derive_more = { workspace = true, features = ["debug", "eq"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
 jsonrpsee = { workspace = true, features = ["server", "http-client"] }
+jsonrpsee-reth = { workspace = true, features = ["server"] }
 
 # Binary conductor commit endpoint
 ethereum_ssz.workspace = true

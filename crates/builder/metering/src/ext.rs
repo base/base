@@ -3,15 +3,11 @@
 use alloy_primitives::TxHash;
 use base_builder_core::SharedMeteringProvider;
 use base_bundles::MeterBundleResponse;
-use jsonrpsee::{
-    core::{RpcResult, async_trait},
-    proc_macros::rpc,
-};
+use jsonrpsee_reth::{core::RpcResult, proc_macros::rpc};
 use tracing::info;
 
 /// RPC trait for metering-related operations.
-#[cfg_attr(not(test), rpc(server, namespace = "base"))]
-#[cfg_attr(test, rpc(server, client, namespace = "base"))]
+#[rpc(server, namespace = "base")]
 pub trait BaseApiExt {
     /// Sets metering information for a transaction.
     #[method(name = "setMeteringInformation")]
@@ -50,7 +46,6 @@ impl MeteringStoreExt {
     }
 }
 
-#[async_trait]
 impl BaseApiExtServer for MeteringStoreExt {
     async fn set_metering_information(
         &self,

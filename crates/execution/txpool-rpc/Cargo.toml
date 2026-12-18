@@ -33,7 +33,7 @@ alloy-rpc-types-eth.workspace = true
 alloy-primitives = { workspace = true, features = ["serde"] }
 
 # rpc
-jsonrpsee.workspace = true
+jsonrpsee-reth = { workspace = true, features = ["macros", "server"] }
 
 # misc
 serde.workspace = true

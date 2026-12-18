@@ -194,7 +194,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use alloy_eips::{BlockHashOrNumber, NumHash};
+    use alloy_eips::NumHash;
     use alloy_primitives::{B256, BlockNumber, keccak256};
     use mockall::mock;
     use reth_storage_errors::provider::ProviderResult;
@@ -207,11 +207,6 @@ mod tests {
 
         impl BlockHashReader for BlockHashReader {
             fn block_hash(&self, number: BlockNumber) -> ProviderResult<Option<B256>>;
-
-            fn convert_block_hash(
-                &self,
-                _hash_or_number: BlockHashOrNumber,
-            ) -> ProviderResult<Option<B256>>;
 
             fn canonical_hashes_range(
                 &self,

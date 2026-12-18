@@ -4,7 +4,7 @@ use alloy_consensus::BlockHeader;
 use alloy_eips::{BlockId, BlockNumberOrTag};
 use base_common_chains::{BaseFeature, Upgrades};
 use base_common_rpc_types::{BASE_TX_PRE_EVEREST_RPC_ERROR, BaseRpcTypes};
-use jsonrpsee_types::{
+use jsonrpsee_types_reth::{
     ErrorObjectOwned,
     error::{INTERNAL_ERROR_CODE, INVALID_PARAMS_CODE},
 };

@@ -13,7 +13,7 @@ use alloy_primitives::{Address, B256, Bytes, TxKind, U256, keccak256};
 use base_common_chains::BaseUpgradeExt;
 use base_common_consensus::TxDeposit;
 use base_common_genesis::BaseUpgrade;
-use jsonrpsee::{
+use jsonrpsee_reth::{
     RpcModule,
     types::{
         ErrorObjectOwned,
@@ -162,7 +162,7 @@ impl StandaloneImpersonationQueue {
     pub fn into_rpc(self) -> RpcModule<Self> {
         let mut module = RpcModule::new(self);
         module
-            .register_method(Self::METHOD, |params, queue, _| {
+            .register_method(Self::METHOD, |params, queue| {
                 queue.submit(params.one()?).map_err(|error| {
                     let code = match error {
                         ImpersonationError::NotReady | ImpersonationError::QueueFull => {
