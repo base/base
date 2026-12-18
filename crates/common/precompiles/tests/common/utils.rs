@@ -209,42 +209,6 @@ macro_rules! token_golden_harness {
     };
 }
 
-/// Generates `gas_unprivileged_revert`, the unprivileged reject-path footprint helper, for suites
-/// that already expand [`token_golden_harness`] (it relies on that macro's `fresh`, `seed` and
-/// `op`).
-#[macro_export]
-macro_rules! unprivileged_revert_gas_harness {
-    ($storage:ident) => {
-        /// Unprivileged reject-path footprint: `(sload, sstore, keccak256)` after `calldata`
-        /// reverts.
-        ///
-        /// Locks that a zero-address `transfer` rejects before the transfer-policy-id SLOAD
-        /// (Cantina #13 / BOP-600). Privileged success-path `gas()` cannot catch that.
-        fn gas_unprivileged_revert(
-            setup: impl FnOnce(&mut $storage<'_>),
-            caller: ::alloy_primitives::Address,
-            policy: ::base_common_precompiles::FakePolicyAccounting,
-            calldata: Vec<u8>,
-        ) -> (u64, u64, u64) {
-            let mut s = fresh();
-            seed(&mut s, setup);
-            s.set_timestamp(::alloy_primitives::U256::ZERO);
-            s.reset_counters();
-            let err = op(&mut s, caller, policy, calldata)
-                .expect_err("reject-path gas golden must revert");
-            assert_eq!(
-                err,
-                ::base_precompile_storage::BasePrecompileError::revert(
-                    ::base_common_precompiles::IB20::InvalidReceiver {
-                        receiver: ::alloy_primitives::Address::ZERO
-                    }
-                )
-            );
-            (s.counter_sload(), s.counter_sstore(), s.counter_keccak256())
-        }
-    };
-}
-
 // --- permit signing ---------------------------------------------------------
 
 /// Recovers the anvil account-0 address from [`PRIVATE_KEY`].
