@@ -665,6 +665,7 @@ dependencies = [
  "alloy-eips",
  "alloy-primitives",
  "base-common-base-tx",
+ "base-common-chains",
  "base-common-consensus",
  "base-common-flz",
  "base-common-genesis",
