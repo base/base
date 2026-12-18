@@ -65,8 +65,8 @@ impl BaseNativePrecompile {
         })
     }
 
-    /// Returns the precompile identifier, which matches the revm id: the precompile name for a
-    /// fixed-address native precompile, and the variant name for a B-20 token.
+    /// Returns the precompile identifier: the canonical id for a fixed-address native precompile,
+    /// and the unqualified variant name for a B-20 token.
     pub const fn id(self) -> &'static str {
         match self {
             Self::B20Factory => B20Factory::ID,
@@ -82,21 +82,20 @@ impl BaseNativePrecompile {
 
 /// evm2 [`PrecompileProvider`] serving Base native precompiles on top of a static precompile set.
 ///
-/// Installs the same precompiles at the same addresses as the revm
-/// `BasePrecompiles::install_with_observer`:
+/// Installs the upgrade-gated native precompiles at their canonical addresses:
 ///
 /// - From **Beryl**: `B20Factory`, `PolicyRegistry`, the activation registry, and every B-20 token
-///   address (resolved on lookup, like the revm dynamic lookup, so token addresses are neither
-///   listed nor pre-warmed).
+///   address (resolved dynamically on lookup, so token addresses are neither listed nor
+///   pre-warmed).
 /// - From **Cobalt**: `TxContext` and `NonceManager`; the activation registry consults its admin
 ///   storage slot.
 ///
 /// Every other address is served by the wrapped static set. Native precompiles price storage with
-/// the Osaka gas schedule, matching the revm dispatch, and reject `DELEGATECALL`/`CALLCODE`.
+/// the Osaka gas schedule and reject `DELEGATECALL`/`CALLCODE`.
 /// Static, fixed native, and dynamic B-20 precompiles can all be relocated atomically with
 /// [`PrecompileProvider::move_precompiles`]; relocations change dispatch without perturbing
 /// [`PrecompileProvider::warm_addresses`]. Moving any precompile onto an occupied address replaces
-/// the previous entry there, as in revm's `PrecompilesMap`.
+/// the previous entry there.
 #[derive(Debug, Clone)]
 pub struct BaseEvm2Precompiles<T: EvmTypes, O = NoopPrecompileCallObserver> {
     inner: Precompiles<T>,
@@ -123,8 +122,6 @@ impl<T: EvmTypes> BaseEvm2Precompiles<T> {
 
 impl<T: EvmTypes, O> BaseEvm2Precompiles<T, O> {
     /// The gas schedule native precompiles price storage with, independent of the active spec.
-    ///
-    /// The revm dispatch prices with revm's default `GasParams`, which is the Osaka schedule.
     pub const NATIVE_GAS_SPEC: SpecId = SpecId::OSAKA;
 
     /// Replaces the observer notified of native precompile calls.
@@ -414,18 +411,43 @@ mod tests {
 
     #[test]
     fn native_set_matches_upgrade_features() {
+        let beryl_fixed = [
+            (B20FactoryStorage::ADDRESS, BaseNativePrecompile::B20Factory),
+            (PolicyRegistryStorage::ADDRESS, BaseNativePrecompile::PolicyRegistry),
+            (ActivationRegistryStorage::ADDRESS, BaseNativePrecompile::ActivationRegistry),
+        ];
+        let cobalt_fixed = [
+            (TxContextStorage::ADDRESS, BaseNativePrecompile::TxContext),
+            (NonceManagerStorage::ADDRESS, BaseNativePrecompile::NonceManager),
+        ];
+
         for upgrade in BaseUpgrade::EXECUTION_VARIANTS {
             let provider = provider(upgrade);
-            let tokens = upgrade.is_feature_enabled(BaseFeature::TokenPrecompiles);
-            assert_eq!(provider.contains(&STABLECOIN_TOKEN), tokens, "{upgrade:?}");
+            let at_least_beryl = upgrade >= BaseUpgrade::Beryl;
+            let at_least_cobalt = upgrade >= BaseUpgrade::Cobalt;
+
+            assert_eq!(provider.contains(&STABLECOIN_TOKEN), at_least_beryl, "{upgrade:?}");
             // B-20 tokens resolve on lookup but are neither listed nor pre-warmed.
             assert!(!provider.addresses().contains(&STABLECOIN_TOKEN));
             let mut warm = PrewarmSet::new();
             provider.warm_addresses(&mut warm);
             assert!(!warm.is_warm(&STABLECOIN_TOKEN));
-            for (address, native) in BaseNativePrecompile::fixed_at(upgrade) {
-                assert_eq!(provider.native(&address), Some(native), "{upgrade:?}");
-                assert!(warm.is_warm(&address) && provider.contains(&address), "{upgrade:?}");
+
+            for (address, native) in beryl_fixed {
+                let expected = at_least_beryl.then_some(native);
+                assert_eq!(provider.native(&address), expected, "{upgrade:?} at {address}");
+                assert_eq!(provider.contains(&address), at_least_beryl, "{upgrade:?} at {address}");
+                assert_eq!(warm.is_warm(&address), at_least_beryl, "{upgrade:?} at {address}");
+            }
+            for (address, native) in cobalt_fixed {
+                let expected = at_least_cobalt.then_some(native);
+                assert_eq!(provider.native(&address), expected, "{upgrade:?} at {address}");
+                assert_eq!(
+                    provider.contains(&address),
+                    at_least_cobalt,
+                    "{upgrade:?} at {address}"
+                );
+                assert_eq!(warm.is_warm(&address), at_least_cobalt, "{upgrade:?} at {address}");
             }
         }
     }

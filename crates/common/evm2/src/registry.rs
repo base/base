@@ -32,7 +32,7 @@ impl BaseEvmTypes {
     /// non-deposit transactions run the L1 fee settlement path, and — when the
     /// `std` feature is enabled — the enshrined Base transaction handler (type
     /// `0x79`, `TxBaseHandler`). In `no_std` builds type `0x79` is omitted
-    /// (matching `base-common-evm`, since `base-execution-base-tx` is `std`-only)
+    /// (since `base-execution-base-tx` is `std`-only)
     /// and rejected with [`HandlerError::UnsupportedTransactionType`], like any
     /// other unregistered type.
     pub fn tx_registry(spec: BaseSpecId) -> TxRegistry<Self, TxResult<Self>> {
@@ -88,13 +88,12 @@ impl BaseEvmTypes {
         registry
     }
 
-    /// Executes a deposit transaction, mirroring the OP-stack deposit rules of the revm
-    /// execution path (`base-common-evm`).
+    /// Executes a deposit transaction following the OP-stack deposit rules.
     ///
     /// The minted value is credited to the sender before execution and kept regardless of the
     /// outcome. From Regolith, system-transaction deposits are rejected and settled as failed
-    /// deposits; before Regolith they execute like any other deposit, as in the reference, which
-    /// dropped the historical pre-Regolith gas rules because Base launched with Regolith active.
+    /// deposits; before Regolith they execute like any other deposit (the historical pre-Regolith
+    /// gas rules are not implemented because Base launched with Regolith active).
     /// Deposits are exempt from the L1 data fee, the operator fee, and the beneficiary reward,
     /// so gas is finalized without charging any fee. A halted deposit is charged the full gas
     /// limit — there is no L2 fee payer to refund — while a reverted deposit reports its actual
