@@ -32,6 +32,10 @@ revm = { workspace = true, optional = true }
 # evm2
 evm2 = { workspace = true, optional = true }
 
+# metrics
+metrics = { workspace = true, optional = true }
+base-metrics = { workspace = true, optional = true }
+
 [dev-dependencies]
 rstest.workspace = true
 criterion.workspace = true
@@ -92,6 +96,7 @@ std = [
 	"base-common-base-tx/std",
 	"base-common-chains?/std",
 	"base-common-genesis/std",
+	"base-metrics?/std",
 	"base-precompile-abi/std",
 	"base-precompile-storage/std",
 	"evm2?/std",
@@ -122,5 +127,10 @@ test-utils = [
 	"base-precompile-storage/test-utils",
 	"std",
 ]
-# Node-only wall-clock call timing. Leave off in zkVM guests.
-metrics = [ "std" ]
+# Node-only wall-clock call timing and Prometheus metrics. Leave off in zkVM guests.
+metrics = [
+	"base-metrics/metrics",
+	"dep:base-metrics",
+	"dep:metrics",
+	"std",
+]

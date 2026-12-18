@@ -22,8 +22,7 @@ pub use handler::BaseTxHandlerHooks;
 
 mod precompiles;
 
-mod beryl_metrics;
-pub use beryl_metrics::BerylPrecompileMetricsObserver;
+pub use base_common_precompiles::BerylPrecompileMetricsObserver;
 
 mod l1_block;
 pub use l1_block::L1Block;
