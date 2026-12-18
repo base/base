@@ -946,14 +946,15 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
                 return ValidityPoolFullReason::NonceGap { expected_nonce, tx_nonce };
             }
         }
-        if !discarded.transaction.coinbase_tip_payable() {
-            return ValidityPoolFullReason::CoinbaseTipUnpayable;
-        }
-
         let initial_predecessor_bid =
             lane_id.and_then(|id| self.lanes.get(&id).and_then(NonceLane::bid).or(cursor.run_bid));
         if initial_predecessor_bid.is_some_and(|pred| !pred.tip_payable) {
             return ValidityPoolFullReason::AncestorCoinbaseTipUnpayable;
+        }
+        // A lane member's tip is payable only if the balance covers the tips in front of it
+        // too, so an unpayable ancestor is the cause to report: lowering this tip cannot help.
+        if !discarded.transaction.coinbase_tip_payable() {
+            return ValidityPoolFullReason::CoinbaseTipUnpayable;
         }
         if let Some(pred) = initial_predecessor_bid
             && pred.fee_cap < u128::from(self.base_fee)
