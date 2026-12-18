@@ -1,10 +1,7 @@
-//! Standalone standard-transaction fee tests for `base-common-evm2`.
+//! Standard-transaction fee tests for `base-common-evm2`.
 //!
-//! Unlike [`standard_fee_parity`](standard_fee_parity.rs), these tests do not compare against the
-//! revm-based `base-common-evm` reference: they assert evm2's fee *routing* directly, computing the
-//! expected fees from the engine-neutral [`L1FeeParams`] (the fee-math source of truth, which has
-//! its own unit tests and survives the eventual removal of `base-common-evm`). They therefore keep
-//! standard-transaction fee coverage once the differential harness is deleted.
+//! Asserts evm2's fee routing directly, computing the expected fees from the engine-neutral
+//! [`L1FeeParams`] (the fee-math source of truth).
 //!
 //! Swept across Ecotone, Fjord, Isthmus, and Jovian to exercise each L1-cost branch (linear vs
 //! `FastLZ`) and the Isthmus/Jovian operator-fee formulas.
