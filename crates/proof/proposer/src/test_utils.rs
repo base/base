@@ -577,20 +577,34 @@ impl OutputProposer for MockOutputProposer {
 /// Output proposer fake that signals entry and waits on a release gate before completing.
 ///
 /// Hand-rolled instead of `mockall::automock` because cancel-safety tests pause inside
-/// `propose_output` while cancelling the pipeline/collector concurrently and then release
-/// the gate to verify the in-flight send finishes cleanly without being dropped.
+/// `propose_output` or `verify_proposal_proof` while cancelling the pipeline/collector
+/// concurrently and then release the gate to verify the in-flight send finishes cleanly
+/// without being dropped.
 #[derive(Debug, Default)]
 pub struct BlockingOutputProposer {
-    /// Notified once `propose_output()` begins executing.
+    /// Notified once `propose_output()` or `verify_proposal_proof()` begins executing.
     pub entered: Notify,
-    /// Released by the test to let `propose_output()` complete.
+    /// Released by the test to let the in-flight submission complete.
     pub release: Notify,
-    /// Number of `propose_output()` calls started.
+    /// Number of submission calls started.
     pub started: AtomicUsize,
-    /// Number of `propose_output()` calls that ran to completion.
+    /// Number of submission calls that ran to completion.
     pub completed: AtomicUsize,
-    /// Optional error returned when `propose_output()` completes.
+    /// Optional error returned when the in-flight submission completes.
     pub result_error: Mutex<Option<ProposerError>>,
+}
+
+impl BlockingOutputProposer {
+    async fn wait_gate(&self) -> Result<ProposalOutcome, ProposerError> {
+        self.started.fetch_add(1, Ordering::SeqCst);
+        self.entered.notify_waiters();
+        self.release.notified().await;
+        self.completed.fetch_add(1, Ordering::SeqCst);
+        if let Some(error) = self.result_error.lock().unwrap().take() {
+            return Err(error);
+        }
+        Ok(ProposalOutcome::Submitted)
+    }
 }
 
 #[async_trait]
@@ -602,14 +616,7 @@ impl OutputProposer for BlockingOutputProposer {
         _intermediate_roots: &[B256],
         _init_bond: U256,
     ) -> Result<ProposalOutcome, ProposerError> {
-        self.started.fetch_add(1, Ordering::SeqCst);
-        self.entered.notify_waiters();
-        self.release.notified().await;
-        self.completed.fetch_add(1, Ordering::SeqCst);
-        if let Some(error) = self.result_error.lock().unwrap().take() {
-            return Err(error);
-        }
-        Ok(ProposalOutcome::Submitted)
+        self.wait_gate().await
     }
 
     async fn verify_proposal_proof(
@@ -617,7 +624,7 @@ impl OutputProposer for BlockingOutputProposer {
         _game_address: Address,
         _proposal: &Proposal,
     ) -> Result<ProposalOutcome, ProposerError> {
-        Ok(ProposalOutcome::Submitted)
+        self.wait_gate().await
     }
 }
 

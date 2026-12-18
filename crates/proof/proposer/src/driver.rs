@@ -179,7 +179,7 @@ where
 
     async fn stop_proposer(&self) -> Result<(), String> {
         let mut session = self.session.lock().await;
-        let Some((cancel, task)) = session.take() else {
+        let Some((cancel, task)) = session.as_mut() else {
             return Err("proposer is not running".into());
         };
 
@@ -187,6 +187,7 @@ where
         if let Err(e) = task.await {
             error!(error = %e, "proving pipeline task panicked");
         }
+        *session = None;
 
         self.running.store(false, Ordering::Release);
         info!("proving pipeline stopped");
@@ -209,9 +210,10 @@ mod tests {
     use crate::{
         ProofCollector, ProofDispatcher, ProofRecovery, ProofRecoveryConfig, ProofSubmitter,
         test_utils::{
-            MockAggregateVerifier, MockAnchorStateRegistry, MockDisputeGameFactory, MockL1, MockL2,
-            MockOutputProposer, MockProofRequester, MockRollupClient, test_anchor_root,
-            test_fixed_interval_resolver, test_sync_status,
+            BlockingOutputProposer, MockAggregateVerifier, MockAnchorStateRegistry,
+            MockDisputeGameFactory, MockL1, MockL2, MockOutputProposer, MockProofRequester,
+            MockRollupClient, test_anchor_root, test_fixed_interval_resolver, test_proof_request,
+            test_sync_status,
         },
     };
 
@@ -340,5 +342,114 @@ mod tests {
 
         handle.stop_proposer().await.expect("stop should join the run that exited on its own");
         assert!(handle.stop_proposer().await.unwrap_err().contains("not running"));
+    }
+
+    #[tokio::test]
+    async fn test_pipeline_handle_stop_proposer_is_cancel_safe() {
+        let target_block = 100;
+        let claimed_root = B256::repeat_byte(target_block as u8);
+        let l1 = Arc::new(MockL1::new(1000));
+        let l2 = Arc::new(MockL2);
+        let rollup = Arc::new(MockRollupClient {
+            sync_status: test_sync_status(200, B256::ZERO),
+            output_roots: HashMap::new(),
+            max_safe_block: None,
+        });
+        let anchor_registry: Arc<dyn base_proof_contracts::AnchorStateRegistryClient> =
+            Arc::new(MockAnchorStateRegistry {
+                anchor_root: test_anchor_root(0),
+                anchor_game: Address::ZERO,
+            });
+        let factory: Arc<dyn base_proof_contracts::DisputeGameFactoryClient> =
+            Arc::new(MockDisputeGameFactory::default());
+        let proof_requester = Arc::new(MockProofRequester::default());
+        let proof_request = base_proof_primitives::ProofRequest {
+            claimed_l2_output_root: claimed_root,
+            claimed_l2_block_number: target_block,
+            l1_head_number: 1000,
+            ..test_proof_request()
+        };
+        base_prover_service_client::ProofRequesterProvider::prove_block_range(
+            proof_requester.as_ref(),
+            crate::ProposerProofAdapter::tee_prove_block_range_request(proof_request),
+        )
+        .await
+        .expect("test setup should dispatch root session");
+        let proof_requester: Arc<dyn base_prover_service_client::ProofRequesterProvider> =
+            proof_requester;
+        let verifier: Arc<dyn base_proof_contracts::AggregateVerifierClient> =
+            Arc::new(MockAggregateVerifier::default().client());
+        let proposer = Arc::new(BlockingOutputProposer::default());
+        let config =
+            DriverConfig { poll_interval: Duration::from_millis(20), ..Default::default() };
+        let intervals = test_fixed_interval_resolver(100, 100);
+
+        let proof_dispatcher = ProofDispatcher::new(
+            Arc::clone(&proof_requester),
+            Arc::<MockL1>::clone(&l1),
+            l2,
+            Arc::<MockRollupClient>::clone(&rollup),
+            Arc::clone(&intervals),
+            config.proposer_address,
+        );
+        let proof_submitter = ProofSubmitter::new(
+            Arc::clone(&proposer) as Arc<dyn crate::OutputProposer>,
+            Arc::<MockRollupClient>::clone(&rollup),
+            Arc::clone(&factory),
+            verifier,
+            Arc::clone(&intervals),
+            &config,
+        );
+        let proof_recovery = Arc::new(ProofRecovery::new(
+            ProofRecoveryConfig {
+                game_type: config.game_type,
+                anchor_state_registry_address: config.anchor_state_registry_address,
+                scan_concurrency: config.recovery_scan_concurrency,
+            },
+            Arc::<MockRollupClient>::clone(&rollup),
+            anchor_registry,
+            factory,
+            Arc::clone(&intervals),
+        ));
+        let proof_collector = ProofCollector::new(
+            Arc::clone(&proof_requester),
+            Arc::clone(&rollup),
+            proof_submitter,
+            intervals,
+            config.proposer_address,
+        );
+        let pipeline =
+            ProvingPipeline::new(config, proof_dispatcher, proof_recovery, proof_collector);
+        let handle = Arc::new(PipelineHandle::new(pipeline, CancellationToken::new()));
+
+        let entered = proposer.entered.notified();
+        handle.start_proposer().await.unwrap();
+        entered.await;
+
+        // Dropping the first stop_proposer call (e.g. HTTP client timeout) must keep the
+        // session handle intact so a subsequent stop_proposer still joins the task.
+        let timed_out =
+            tokio::time::timeout(Duration::from_millis(30), handle.stop_proposer()).await;
+        assert!(timed_out.is_err(), "stop_proposer must wait for in-flight tx");
+        assert!(handle.is_running());
+        assert_eq!(proposer.completed.load(Ordering::SeqCst), 0);
+
+        let retry_stop = tokio::spawn({
+            let handle = Arc::clone(&handle);
+            async move { handle.stop_proposer().await }
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!retry_stop.is_finished(), "retried stop_proposer must still wait for the task");
+
+        proposer.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), retry_stop)
+            .await
+            .expect("retried stop_proposer should finish once tx settles")
+            .expect("stop task should not panic")
+            .expect("retried stop_proposer should succeed");
+
+        assert!(!handle.is_running());
+        assert_eq!(proposer.started.load(Ordering::SeqCst), 1);
+        assert_eq!(proposer.completed.load(Ordering::SeqCst), 1);
     }
 }

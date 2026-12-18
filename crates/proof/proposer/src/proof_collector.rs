@@ -15,7 +15,7 @@ use tracing::{debug, info, warn};
 
 use crate::{
     IntervalResolver, Metrics, ProofSubmitter, ProposalOutcome, ProposerError,
-    ProposerProofAdapter, RecoveredState, SubmitAction, TeeSessionKey,
+    ProposerProofAdapter, RecoveredState, SubmitAction, SubmitSuccess, TeeSessionKey,
 };
 
 /// Outcome of a single proof submission attempt inside [`ProofCollector`].
@@ -386,16 +386,22 @@ where
         }
 
         match result {
-            Ok((next, ProposalOutcome::DryRun)) => {
+            Ok(SubmitSuccess::Advanced(next, ProposalOutcome::DryRun)) => {
                 submit_timer.disarm();
                 info!(target_block, "Dry-run proof validated; skipping submission");
                 SubmitOutcome::Advanced(next, ProposalOutcome::DryRun)
             }
-            Ok((next, ProposalOutcome::Submitted)) => {
+            Ok(SubmitSuccess::Advanced(next, ProposalOutcome::Submitted)) => {
                 drop(submit_timer);
                 info!(target_block, "Submission successful");
                 Metrics::last_proposed_block().set(target_block as f64);
                 SubmitOutcome::Advanced(next, ProposalOutcome::Submitted)
+            }
+            Ok(SubmitSuccess::Submitted) => {
+                drop(submit_timer);
+                info!(target_block, "Submission successful");
+                Metrics::last_proposed_block().set(target_block as f64);
+                SubmitOutcome::Idle
             }
             Err(SubmitAction::RootMismatch) => {
                 Metrics::root_mismatch_total().increment(1);
@@ -1145,5 +1151,68 @@ mod tests {
         assert_eq!(proposer.started.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(proposer.completed.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(tick.outcome, CollectorOutcome::Idle);
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn tick_records_metrics_when_in_flight_create_lands_after_cancel() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let target_block = 200;
+
+        ::metrics::with_local_recorder(&recorder, || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async {
+                let requester = Arc::new(MockProofRequester::default());
+                let claimed_root = B256::repeat_byte(target_block as u8);
+                let proof_request = ProofRequest {
+                    claimed_l2_output_root: claimed_root,
+                    claimed_l2_block_number: target_block,
+                    l1_head_number: 1000,
+                    ..test_proof_request()
+                };
+                requester
+                    .prove_block_range(ProposerProofAdapter::tee_prove_block_range_request(
+                        proof_request,
+                    ))
+                    .await
+                    .expect("test setup should dispatch root session");
+
+                let proposer = Arc::new(BlockingOutputProposer::default());
+                let collector = make_collector(
+                    Arc::clone(&requester) as Arc<dyn ProofRequesterProvider>,
+                    rollup_client(target_block, Some(claimed_root)),
+                    Arc::clone(&proposer) as Arc<dyn OutputProposer>,
+                );
+                let cancel = CancellationToken::new();
+                let entered = proposer.entered.notified();
+                let mut current = recovered(100);
+
+                let tick_task = tokio::spawn({
+                    let cancel = cancel.clone();
+                    async move {
+                        collector.tick(&mut current, target_block, target_block, &cancel).await
+                    }
+                });
+
+                entered.await;
+                cancel.cancel();
+                proposer.release.notify_one();
+                let tick = tick_task.await.expect("collector task should not panic");
+                assert_eq!(tick.outcome, CollectorOutcome::Idle);
+            });
+        });
+
+        let snapshot = snapshotter.snapshot().into_vec();
+        assert!(snapshot.iter().any(|(ck, _, _, value)| {
+            ck.kind() == MetricKind::Gauge
+                && ck.key().name() == "base_proposer.last_proposed_block"
+                && matches!(value, DebugValue::Gauge(v) if (v.into_inner() - target_block as f64).abs() < f64::EPSILON)
+        }));
+        assert!(snapshot.iter().any(|(ck, _, _, value)| {
+            ck.kind() == MetricKind::Histogram
+                && ck.key().name() == "base_proposer.proposal_total_duration_seconds"
+                && matches!(value, DebugValue::Histogram(samples) if samples.len() == 1)
+        }));
     }
 }

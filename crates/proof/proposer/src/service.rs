@@ -139,21 +139,25 @@ impl ProposerService {
             return Err(eyre::eyre!("failed to start proposer: {e}"));
         }
 
-        let balance_monitor_handle = balance_monitor.map(|(sender_addr, provider)| {
-            let (layer, mut rx) = BalanceMonitorLayer::new(
-                sender_addr,
-                cancel.clone(),
-                BalanceMonitorLayer::DEFAULT_POLL_INTERVAL,
-            );
-            // `layer()` spawns the polling task and returns the provider unchanged.
-            let _ = layer.layer(provider);
-            info!(addr = %sender_addr, "Balance monitor started");
-            tokio::spawn(async move {
-                while rx.changed().await.is_ok() {
-                    Metrics::account_balance_wei().set(f64::from(*rx.borrow_and_update()));
-                }
+        let balance_monitor_handle = if cancel.is_cancelled() {
+            None
+        } else {
+            balance_monitor.map(|(sender_addr, provider)| {
+                let (layer, mut rx) = BalanceMonitorLayer::new(
+                    sender_addr,
+                    cancel.clone(),
+                    BalanceMonitorLayer::DEFAULT_POLL_INTERVAL,
+                );
+                // `layer()` spawns the polling task and returns the provider unchanged.
+                let _ = layer.layer(provider);
+                info!(addr = %sender_addr, "Balance monitor started");
+                tokio::spawn(async move {
+                    while rx.changed().await.is_ok() {
+                        Metrics::account_balance_wei().set(f64::from(*rx.borrow_and_update()));
+                    }
+                })
             })
-        });
+        };
 
         if !cancel.is_cancelled() {
             ready.store(true, Ordering::SeqCst);

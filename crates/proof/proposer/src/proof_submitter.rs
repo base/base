@@ -48,6 +48,16 @@ pub enum SubmitAction {
     Cancelled,
 }
 
+/// Successful outcome of a [`ProofSubmitter::submit`] call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubmitSuccess {
+    /// Proof was submitted (or validated in dry-run) and the next cursor state is known.
+    Advanced(RecoveredState, ProposalOutcome),
+    /// Dispute game was created and confirmed on L1, but cancellation skipped the
+    /// post-send game address lookup needed to chain into the next block.
+    Submitted,
+}
+
 /// Validates a TEE proof against the canonical chain and submits it to L1.
 #[derive(Clone)]
 pub struct ProofSubmitter {
@@ -92,11 +102,13 @@ impl ProofSubmitter {
 
     /// Validates the completed proof and submits it to L1 as a dispute game.
     ///
-    /// Returns the next recovered state and [`ProposalOutcome`] when the proof
-    /// was submitted, attached, or validated in dry-run mode. Any other outcome —
-    /// including RPC failures, root mismatches, invalid signers, or contract-level
-    /// rejections — is mapped to a [`SubmitAction`] variant that tells the
-    /// pipeline how to react.
+    /// Returns [`SubmitSuccess::Advanced`] when the proof was submitted, attached,
+    /// or validated in dry-run mode and the next cursor state is known, or
+    /// [`SubmitSuccess::Submitted`] when a newly created game confirmed on L1 while
+    /// cancellation skipped the post-send game lookup. Any other outcome — including
+    /// RPC failures, root mismatches, invalid signers, cancellation before sending,
+    /// or contract-level rejections — is mapped to a [`SubmitAction`] variant that
+    /// tells the pipeline how to react.
     pub async fn submit(
         &self,
         aggregate_proposal: &Proposal,
@@ -105,7 +117,7 @@ impl ProofSubmitter {
         target_block: u64,
         parent_address: Address,
         cancel: &CancellationToken,
-    ) -> Result<(RecoveredState, ProposalOutcome), SubmitAction> {
+    ) -> Result<SubmitSuccess, SubmitAction> {
         if cancel.is_cancelled() {
             return Err(SubmitAction::Cancelled);
         }
@@ -256,11 +268,18 @@ impl ProofSubmitter {
                 drop(propose_timer);
                 info!(target_block, "Dispute game created successfully");
                 Metrics::l2_output_proposals_total().increment(1);
-                Metrics::last_proposed_block().set(target_block as f64);
-                let game_address = self
+                if cancel.is_cancelled() {
+                    return Ok(SubmitSuccess::Submitted);
+                }
+                let game_address = match self
                     .lookup_recent_game(key.root_claim, &key.extra_data, key.target_block, cancel)
-                    .await?;
-                Ok((
+                    .await
+                {
+                    Ok(address) => address,
+                    Err(SubmitAction::Cancelled) => return Ok(SubmitSuccess::Submitted),
+                    Err(action) => return Err(action),
+                };
+                Ok(SubmitSuccess::Advanced(
                     RecoveredState {
                         parent_address: game_address,
                         output_root: aggregate_proposal.output_root,
@@ -271,7 +290,7 @@ impl ProofSubmitter {
             }
             Ok(ProposalOutcome::DryRun) => {
                 propose_timer.disarm();
-                Ok((
+                Ok(SubmitSuccess::Advanced(
                     RecoveredState {
                         parent_address,
                         output_root: aggregate_proposal.output_root,
@@ -382,7 +401,7 @@ impl ProofSubmitter {
         aggregate_proposal: &Proposal,
         target_block: u64,
         cancel: &CancellationToken,
-    ) -> Result<(RecoveredState, ProposalOutcome), SubmitAction> {
+    ) -> Result<SubmitSuccess, SubmitAction> {
         let game_l1_head = cancel
             .run_until_cancelled(self.verifier_client.l1_head(game_address))
             .await
@@ -444,7 +463,7 @@ impl ProofSubmitter {
             }
         };
 
-        Ok((
+        Ok(SubmitSuccess::Advanced(
             RecoveredState {
                 parent_address: game_address,
                 output_root: aggregate_proposal.output_root,
@@ -711,7 +730,9 @@ mod tests {
             )
             .await;
 
-        let (recovered, outcome) = result.unwrap();
+        let SubmitSuccess::Advanced(recovered, outcome) = result.unwrap() else {
+            panic!("expected Advanced outcome");
+        };
         assert_eq!(outcome, ProposalOutcome::Submitted);
         assert_eq!(recovered.parent_address, game_address);
         assert_eq!(recovered.l2_block_number, TEST_BLOCK_INTERVAL);
@@ -966,7 +987,7 @@ mod tests {
         );
 
         let (aggregate_proposal, intermediate_roots) = proof_result(TEST_BLOCK_INTERVAL);
-        let (recovered, outcome) = submitter
+        let SubmitSuccess::Advanced(recovered, outcome) = submitter
             .submit(
                 &aggregate_proposal,
                 &intermediate_roots,
@@ -976,7 +997,10 @@ mod tests {
                 &CancellationToken::new(),
             )
             .await
-            .expect("dry-run submit should advance cursor cleanly");
+            .expect("dry-run submit should advance cursor cleanly")
+        else {
+            panic!("expected Advanced outcome");
+        };
 
         assert_eq!(outcome, ProposalOutcome::DryRun);
         assert_eq!(recovered.parent_address, parent_address);
@@ -1003,7 +1027,7 @@ mod tests {
         );
 
         let (aggregate_proposal, intermediate_roots) = proof_result(TEST_BLOCK_INTERVAL);
-        let (recovered, outcome) = submitter
+        let SubmitSuccess::Advanced(recovered, outcome) = submitter
             .submit(
                 &aggregate_proposal,
                 &intermediate_roots,
@@ -1013,7 +1037,10 @@ mod tests {
                 &CancellationToken::new(),
             )
             .await
-            .expect("dry-run attach should advance cursor cleanly");
+            .expect("dry-run attach should advance cursor cleanly")
+        else {
+            panic!("expected Advanced outcome");
+        };
 
         assert_eq!(outcome, ProposalOutcome::DryRun);
         assert_eq!(recovered.parent_address, game_address);
@@ -1194,6 +1221,7 @@ mod tests {
     #[tokio::test]
     async fn submit_lets_in_flight_propose_output_complete_when_cancelled() {
         let output = Arc::new(BlockingOutputProposer::default());
+        let factory = Arc::new(MockDisputeGameFactory::default());
         let submitter = ProofSubmitter::new(
             Arc::clone(&output) as Arc<dyn OutputProposer>,
             Arc::new(MockRollupClient {
@@ -1201,7 +1229,7 @@ mod tests {
                 output_roots: Default::default(),
                 max_safe_block: None,
             }),
-            Arc::new(MockDisputeGameFactory::default()),
+            Arc::clone(&factory) as Arc<dyn DisputeGameFactoryClient>,
             Arc::new(MockAggregateVerifier::default().client()),
             test_fixed_interval_resolver(TEST_BLOCK_INTERVAL, TEST_BLOCK_INTERVAL),
             &DriverConfig { game_type: TEST_GAME_TYPE, ..Default::default() },
@@ -1233,9 +1261,101 @@ mod tests {
 
         output.release.notify_one();
         let result = submit_task.await.expect("submit task should not panic");
-        assert!(matches!(result, Err(SubmitAction::Cancelled)));
+        assert_eq!(result.expect("landed game creation should succeed"), SubmitSuccess::Submitted);
         assert_eq!(output.started.load(Ordering::SeqCst), 1);
         assert_eq!(output.completed.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            factory.games_calls.load(Ordering::SeqCst),
+            1,
+            "post-send lookup_recent_game should be skipped once cancelled",
+        );
+    }
+
+    #[tokio::test]
+    async fn submit_lets_in_flight_verify_proposal_proof_complete_when_cancelled() {
+        let game_address = Address::repeat_byte(0xAA);
+        let output = Arc::new(BlockingOutputProposer::default());
+        let submitter = ProofSubmitter::new(
+            Arc::clone(&output) as Arc<dyn OutputProposer>,
+            Arc::new(MockRollupClient {
+                sync_status: test_sync_status(TEST_BLOCK_INTERVAL, B256::ZERO),
+                output_roots: Default::default(),
+                max_safe_block: None,
+            }),
+            Arc::new(MockDisputeGameFactory::with_uuid_game_responses([game_address])),
+            Arc::new(MockAggregateVerifier::default().client()),
+            test_fixed_interval_resolver(TEST_BLOCK_INTERVAL, TEST_BLOCK_INTERVAL),
+            &DriverConfig { game_type: TEST_GAME_TYPE, ..Default::default() },
+        );
+        let cancel = CancellationToken::new();
+        let entered = output.entered.notified();
+        let (aggregate_proposal, intermediate_roots) = proof_result(TEST_BLOCK_INTERVAL);
+        let expected_root = aggregate_proposal.output_root;
+
+        let submit_task = tokio::spawn({
+            let cancel = cancel.clone();
+            async move {
+                submitter
+                    .submit(
+                        &aggregate_proposal,
+                        &intermediate_roots,
+                        0,
+                        TEST_BLOCK_INTERVAL,
+                        Address::ZERO,
+                        &cancel,
+                    )
+                    .await
+            }
+        });
+
+        entered.await;
+        cancel.cancel();
+        tokio::task::yield_now().await;
+        assert!(!submit_task.is_finished(), "in-flight verify_proposal_proof must not be dropped");
+
+        output.release.notify_one();
+        let result = submit_task.await.expect("submit task should not panic");
+        assert_eq!(
+            result.expect("landed proof attachment should succeed"),
+            SubmitSuccess::Advanced(
+                RecoveredState {
+                    parent_address: game_address,
+                    output_root: expected_root,
+                    l2_block_number: TEST_BLOCK_INTERVAL,
+                },
+                ProposalOutcome::Submitted,
+            ),
+        );
+        assert_eq!(output.started.load(Ordering::SeqCst), 1);
+        assert_eq!(output.completed.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn submit_maps_channel_closed_without_cancel_to_failed() {
+        let output = Arc::new(MockOutputProposer::with_create_error(ProposerError::Submission(
+            ProofSubmissionError::TxManager(TxManagerError::ChannelClosed),
+        )));
+        let submitter =
+            submitter(output, MockDisputeGameFactory::default(), MockAggregateVerifier::default());
+
+        let (aggregate_proposal, intermediate_roots) = proof_result(TEST_BLOCK_INTERVAL);
+        let result = submitter
+            .submit(
+                &aggregate_proposal,
+                &intermediate_roots,
+                0,
+                TEST_BLOCK_INTERVAL,
+                Address::ZERO,
+                &CancellationToken::new(),
+            )
+            .await;
+
+        assert!(matches!(
+            result,
+            Err(SubmitAction::Failed(ProposerError::Submission(ProofSubmissionError::TxManager(
+                TxManagerError::ChannelClosed
+            ))))
+        ));
     }
 
     #[tokio::test]
