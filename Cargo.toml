@@ -179,6 +179,7 @@ base-observability-events = { path = "crates/common/observability-events", defau
 # Builder
 base-builder-cli = { path = "crates/builder/cli" }
 base-builder-core = { path = "crates/builder/core" }
+base-validity-bench = { path = "crates/builder/validity-bench" }
 base-builder-metering = { path = "crates/builder/metering" }
 
 # Consensus

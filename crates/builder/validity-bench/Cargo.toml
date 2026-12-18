@@ -1,0 +1,71 @@
+[package]
+name = "base-validity-bench"
+description = "End-to-end payload build latency benchmark for the Base validity transaction pool"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# workspace
+base-node-core.workspace = true
+base-test-utils.workspace = true
+base-txpool-rpc.workspace = true
+base-node-runner.workspace = true
+base-builder-cli.workspace = true
+base-builder-core.workspace = true
+base-execution-txpool.workspace = true
+base-execution-chainspec.workspace = true
+base-common-rpc-types-engine.workspace = true
+base-common-consensus = { workspace = true, features = ["reth"] }
+
+# reth
+reth-db.workspace = true
+reth-tasks.workspace = true
+reth-node-core.workspace = true
+reth-node-metrics.workspace = true
+reth-node-builder.workspace = true
+reth-transaction-pool.workspace = true
+
+# alloy
+alloy-signer.workspace = true
+alloy-rpc-client.workspace = true
+alloy-signer-local.workspace = true
+alloy-eips = { workspace = true, features = ["std"] }
+alloy-genesis = { workspace = true, features = ["std"] }
+alloy-consensus = { workspace = true, features = ["std"] }
+alloy-primitives = { workspace = true, features = ["std"] }
+alloy-rpc-types-engine = { workspace = true, features = ["std"] }
+
+# async
+futures.workspace = true
+tokio-util.workspace = true
+tokio = { workspace = true, features = ["full"] }
+
+# metrics
+metrics-exporter-prometheus.workspace = true
+
+# misc
+libc.workspace = true
+eyre.workspace = true
+rayon.workspace = true
+tempfile.workspace = true
+humantime.workspace = true
+parking_lot.workspace = true
+clap = { workspace = true, features = ["derive"] }
+tracing = { workspace = true, features = ["std"] }
+serde_json = { workspace = true, features = ["std"] }
+serde = { workspace = true, features = ["derive", "std"] }
+tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
+
+[features]
+asm-keccak = [ "base-node-core/asm-keccak", "reth-node-core/asm-keccak" ]
+keccak-cache-global = [
+	"base-node-core/keccak-cache-global",
+	"reth-node-core/keccak-cache-global",
+]
+jemalloc = [ "base-builder-core/jemalloc", "reth-node-core/jemalloc" ]
