@@ -1,0 +1,293 @@
+//! Per-build budget for validity-pool work that is not charged to block space.
+//!
+//! A build shares one [`ValidityBudget`] between its selection loop and the
+//! merged best-transaction iterator it drives, so nested validity work stops at
+//! a step or wall-clock bound instead of blocking standard transactions behind
+//! it. All numeric caps are unbenchmarked engineering defaults.
+
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+/// Unbenchmarked cap on candidate pops inside one build's validity iterator.
+pub const MAX_CANDIDATE_POPS: u32 = 65_536;
+
+/// Unbenchmarked cap on invalid-lane skips and deferred validity heads scanned
+/// inside one build's merged iterator.
+pub const MAX_INNER_VALIDITY_SCANS: u32 = 65_536;
+
+/// Unbenchmarked cap on account/slot/mask buckets inspected by one build's
+/// validity wakeups.
+pub const MAX_KEYS_AND_MASKS_SCANNED: u32 = 65_536;
+
+/// Unbenchmarked cap on validity roots woken inside one build.
+pub const MAX_ROOTS_WOKEN: u32 = 4_096;
+
+/// Unbenchmarked cap on validity transactions parked into a build's predicate
+/// index (and therefore rescanned after commits).
+pub const MAX_NEW_PARKS_PER_BUILD: u32 = 2_048;
+
+/// Default wall-clock ceiling for a build that did not configure one, or for a
+/// validity iterator created outside a build.
+pub const DEFAULT_VALIDITY_BUDGET_CUTOFF: Duration = Duration::from_millis(10);
+
+/// Longest a validity-pool lock wait may take, also capped at a fifth of the
+/// build's validity cutoff.
+pub const LOCK_ACQUIRE_CAP: Duration = Duration::from_millis(2);
+
+/// Shared handle to a build's [`ValidityBudget`].
+pub type ValidityBudgetHandle = Arc<ValidityBudget>;
+
+/// Tracks validity-owned work across one payload build.
+///
+/// The build thread is the only writer. Atomics keep the type `Send + Sync` so
+/// the boxed iterator can carry a clone of the handle without adding a lock to
+/// the hot path.
+#[derive(Debug)]
+pub struct ValidityBudget {
+    cutoff: Duration,
+    work_nanos: AtomicU64,
+    candidate_pops: AtomicU32,
+    inner_scans: AtomicU32,
+    keys_and_masks: AtomicU32,
+    roots_woken: AtomicU32,
+    new_parks: AtomicU32,
+    exhausted: AtomicBool,
+    disabled: AtomicBool,
+}
+
+impl ValidityBudget {
+    /// Creates a budget that exhausts after `cutoff` of accumulated validity
+    /// work or any per-unit cap. A zero cutoff starts exhausted, so no validity
+    /// work runs in the build.
+    pub const fn new(cutoff: Duration) -> Self {
+        Self {
+            cutoff,
+            work_nanos: AtomicU64::new(0),
+            candidate_pops: AtomicU32::new(0),
+            inner_scans: AtomicU32::new(0),
+            keys_and_masks: AtomicU32::new(0),
+            roots_woken: AtomicU32::new(0),
+            new_parks: AtomicU32::new(0),
+            exhausted: AtomicBool::new(cutoff.is_zero()),
+            disabled: AtomicBool::new(false),
+        }
+    }
+
+    /// Creates a shared handle with the same cutoff.
+    pub fn shared(cutoff: Duration) -> ValidityBudgetHandle {
+        Arc::new(Self::new(cutoff))
+    }
+
+    /// Returns the configured wall-clock cutoff for accumulated validity work.
+    pub const fn cutoff(&self) -> Duration {
+        self.cutoff
+    }
+
+    /// Longest a validity-pool lock acquisition may wait.
+    pub fn lock_acquire_cap(&self) -> Duration {
+        self.cutoff.div_f32(5.0).min(LOCK_ACQUIRE_CAP)
+    }
+
+    /// Returns the validity work accumulated so far.
+    pub fn spent(&self) -> Duration {
+        Duration::from_nanos(self.work_nanos.load(Ordering::Relaxed))
+    }
+
+    /// Whether validity work may no longer run in this build.
+    pub fn is_exhausted(&self) -> bool {
+        self.exhausted.load(Ordering::Relaxed) || self.disabled.load(Ordering::Relaxed)
+    }
+
+    /// Whether the validity source was disabled for this build.
+    pub fn is_disabled(&self) -> bool {
+        self.disabled.load(Ordering::Relaxed)
+    }
+
+    /// Marks the budget exhausted.
+    pub fn exhaust(&self) {
+        self.exhausted.store(true, Ordering::Relaxed);
+    }
+
+    /// Disables validity work for the rest of this build.
+    pub fn disable(&self) {
+        self.disabled.store(true, Ordering::Relaxed);
+        self.exhausted.store(true, Ordering::Relaxed);
+    }
+
+    /// Charges accumulated validity work and exhausts the budget once the
+    /// cutoff is reached.
+    pub fn charge_work(&self, duration: Duration) {
+        let nanos = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
+        let previous = self.work_nanos.fetch_add(nanos, Ordering::Relaxed);
+        if previous.saturating_add(nanos)
+            >= u64::try_from(self.cutoff.as_nanos()).unwrap_or(u64::MAX)
+        {
+            self.exhaust();
+        }
+    }
+
+    /// Charges one candidate pop before the iterator inspects the popped entry.
+    pub fn charge_candidate_pop(&self) -> bool {
+        charge(&self.candidate_pops, MAX_CANDIDATE_POPS, self)
+    }
+
+    /// Charges one inner validity scan (invalid skip or deferred head).
+    pub fn charge_inner_scan(&self) -> bool {
+        charge(&self.inner_scans, MAX_INNER_VALIDITY_SCANS, self)
+    }
+
+    /// Charges `count` account/slot/mask buckets inspected by a wakeup.
+    pub fn charge_keys_and_masks(&self, count: u32) -> bool {
+        charge_by(&self.keys_and_masks, count, MAX_KEYS_AND_MASKS_SCANNED, self)
+    }
+
+    /// Charges `count` woken validity roots.
+    pub fn charge_roots(&self, count: u32) -> bool {
+        charge_by(&self.roots_woken, count, MAX_ROOTS_WOKEN, self)
+    }
+
+    /// Charges one validity transaction parked into this build's predicate index.
+    ///
+    /// Time exhaustion does not block this charge: a transaction whose predicate was
+    /// evaluated before the cutoff still needs an index entry so its deferred count stays
+    /// observable. Only the per-build park cap stops it.
+    pub fn charge_new_park(&self) -> bool {
+        if self.disabled.load(Ordering::Relaxed) {
+            return false;
+        }
+        let previous = self.new_parks.fetch_add(1, Ordering::Relaxed);
+        if previous >= MAX_NEW_PARKS_PER_BUILD {
+            self.exhaust();
+            return false;
+        }
+        true
+    }
+}
+
+fn charge(counter: &AtomicU32, cap: u32, budget: &ValidityBudget) -> bool {
+    charge_by(counter, 1, cap, budget)
+}
+
+fn charge_by(counter: &AtomicU32, count: u32, cap: u32, budget: &ValidityBudget) -> bool {
+    if budget.is_exhausted() {
+        return false;
+    }
+    let previous = counter.fetch_add(count, Ordering::Relaxed);
+    if previous.saturating_add(count) > cap {
+        budget.exhaust();
+        return false;
+    }
+    true
+}
+
+/// Number of iterator steps between wall-clock checks of cumulative work.
+pub(crate) const ITERATOR_WORK_CHECK_INTERVAL: u32 = 64;
+
+/// Measures elapsed iterator work in bounded chunks for one iterator call.
+#[derive(Debug)]
+pub(crate) struct ValidityWorkTimer {
+    last_check: Instant,
+    last_spent: Duration,
+    steps: u32,
+}
+
+impl ValidityWorkTimer {
+    pub(crate) fn new(budget: &ValidityBudget) -> Self {
+        Self { last_check: Instant::now(), last_spent: budget.spent(), steps: 0 }
+    }
+
+    /// Charges elapsed work every [`ITERATOR_WORK_CHECK_INTERVAL`] steps and reports
+    /// whether the budget is still available.
+    pub(crate) fn step(&mut self, budget: &ValidityBudget) -> bool {
+        self.steps = self.steps.wrapping_add(1);
+        if self.steps.is_multiple_of(ITERATOR_WORK_CHECK_INTERVAL) {
+            self.charge(budget);
+        }
+        !budget.is_exhausted()
+    }
+
+    /// Charges the work elapsed since the previous charge, excluding work another
+    /// active timer already charged.
+    pub(crate) fn charge(&mut self, budget: &ValidityBudget) {
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(self.last_check);
+        let spent_now = budget.spent();
+        let charged_elsewhere = spent_now.saturating_sub(self.last_spent);
+        budget.charge_work(elapsed.saturating_sub(charged_elsewhere));
+        self.last_check = now;
+        self.last_spent = budget.spent();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nested_timers_do_not_double_charge_elapsed_work() {
+        let budget = ValidityBudget::new(Duration::from_millis(100));
+        let start = std::time::Instant::now();
+        let mut outer = ValidityWorkTimer::new(&budget);
+        let mut inner = ValidityWorkTimer::new(&budget);
+        std::thread::sleep(Duration::from_millis(20));
+        inner.charge(&budget);
+        outer.charge(&budget);
+        let spent = budget.spent();
+        let elapsed = start.elapsed();
+        assert!(spent > Duration::ZERO);
+        assert!(spent <= elapsed, "nested timers charged {spent:?} for an interval of {elapsed:?}");
+    }
+
+    #[test]
+    fn work_accumulates_to_the_cutoff_and_exhausts() {
+        let budget = ValidityBudget::new(Duration::from_millis(10));
+        budget.charge_work(Duration::from_millis(4));
+        assert!(!budget.is_exhausted());
+        budget.charge_work(Duration::from_millis(6));
+        assert!(budget.is_exhausted());
+        assert_eq!(budget.spent(), Duration::from_millis(10));
+    }
+
+    #[test]
+    fn zero_cutoff_starts_exhausted() {
+        let budget = ValidityBudget::new(Duration::ZERO);
+        assert!(budget.is_exhausted());
+        assert!(!budget.charge_candidate_pop());
+    }
+
+    #[test]
+    fn unit_caps_exhaust_before_unbounded_work() {
+        let budget = ValidityBudget::new(Duration::from_secs(60));
+        for _ in 0..MAX_CANDIDATE_POPS {
+            assert!(budget.charge_candidate_pop());
+        }
+        assert!(!budget.charge_candidate_pop());
+        assert!(budget.is_exhausted());
+    }
+
+    #[test]
+    fn lock_cap_is_a_fifth_of_the_cutoff_or_two_millis() {
+        assert_eq!(
+            ValidityBudget::new(Duration::from_millis(10)).lock_acquire_cap(),
+            Duration::from_millis(2)
+        );
+        assert_eq!(
+            ValidityBudget::new(Duration::from_millis(5)).lock_acquire_cap(),
+            Duration::from_millis(1)
+        );
+    }
+
+    #[test]
+    fn disabled_budget_stops_all_charges() {
+        let budget = ValidityBudget::new(Duration::from_secs(60));
+        budget.disable();
+        assert!(budget.is_disabled());
+        assert!(budget.is_exhausted());
+        assert!(!budget.charge_new_park());
+    }
+}

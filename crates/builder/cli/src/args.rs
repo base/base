@@ -186,6 +186,7 @@ pub struct Args {
     /// Hard cutoff, in milliseconds, on cumulative validity-predicate work per payload build:
     /// evaluating predicates and waking validity transactions after each commit. Once exceeded,
     /// further validity-gated transactions are deferred to a later build rather than evaluated.
+    /// Zero selects no validity-gated transactions.
     #[arg(long = "builder.predicate-eval-hard-cutoff-ms", default_value = "10")]
     pub predicate_eval_hard_cutoff_ms: u64,
 

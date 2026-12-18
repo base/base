@@ -27,10 +27,12 @@ use reth_transaction_pool::{
 use revm::{database::TransitionState, state::EvmState};
 
 use crate::{
-    BasePooledTx, BestTransactionPriority, BuildParks, UnifiedTipPriority, ValidityPoolFullReason,
+    BasePooledTx, BestTransactionPriority, BuildParks, DEFAULT_VALIDITY_BUDGET_CUTOFF,
+    UnifiedTipPriority, ValidityBudget, ValidityBudgetHandle, ValidityPoolFullReason,
     ValidityPoolMetrics, ValidityPredicate,
     best::MergeSource,
     dormancy::{Dormancy, DormantSlot},
+    validity_budget::ValidityWorkTimer,
 };
 
 /// A finite channel: `(sender, nonce_key)`.
@@ -2154,9 +2156,18 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     }
 
     /// The shared lanes that currently have a pending run, with the nonce
-    /// right after that run.
-    pub(crate) fn shared_lanes_pending_end(&self) -> impl Iterator<Item = (LaneId, u64)> + '_ {
-        self.shared_lanes.iter().filter_map(|lane_id| {
+    /// right after that run. With `skip_dormant`, lanes whose root is dormant
+    /// are left out: a commit that wakes such a root offers the standard
+    /// transactions bridged behind it with the root's run, so a snapshot that
+    /// also held them would offer them twice.
+    pub(crate) fn shared_lanes_pending_end(
+        &self,
+        skip_dormant: bool,
+    ) -> impl Iterator<Item = (LaneId, u64)> + '_ {
+        self.shared_lanes.iter().filter_map(move |lane_id| {
+            if skip_dormant && self.dormancy.lane_root(lane_id).is_some() {
+                return None;
+            }
             self.lanes.get(lane_id).and_then(NonceLane::pending_end).map(|end| (*lane_id, end))
         })
     }
@@ -2378,32 +2389,63 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     /// owns the dormancy index until it seals or is abandoned. `None` while
     /// another build owns it. The index is kept only when `parent` is the tip
     /// and `pre_selection`, the writes made before selection, is known; those
-    /// writes and the block's height then wake what they may satisfy.
-    /// Otherwise it is discarded.
+    /// writes and the block's height then wake what they may satisfy, within
+    /// the build's `budget`. Otherwise it is discarded within `budget`, and the
+    /// start returns `None` while entries remain for a later build to drain.
+    /// Also returns whether the budget cut those wakes short, leaving dormant
+    /// transactions the build may satisfy.
     pub(crate) fn begin_build(
         &mut self,
         parent: B256,
         block_number: u64,
         pre_selection: Option<&TransitionState>,
-    ) -> Option<u64> {
+        budget: &ValidityBudget,
+    ) -> Option<(u64, bool)> {
         if self.dormancy.owner.is_some() {
             return None;
         }
         let on_tip = self.dormancy.tip.is_some_and(|tip| tip.hash == parent);
-        match pre_selection.filter(|_| on_tip) {
-            Some(transitions) => {
-                let mut woken = self.dormancy.released_by(block_number);
-                woken.extend(self.dormancy.affected_by_transitions(transitions));
-                for hash in woken {
-                    self.wake(hash);
+        let missed = match pre_selection.filter(|_| on_tip) {
+            Some(transitions) => !self.wake_for_build_start(block_number, transitions, budget),
+            None => {
+                if !self.discard_dormancy(budget) {
+                    return None;
                 }
+                false
             }
-            None => self.discard_dormancy(),
-        }
+        };
         self.dormancy.builds += 1;
         self.dormancy.owner = Some(self.dormancy.builds);
         self.dormancy.height = block_number;
-        self.dormancy.owner
+        Some((self.dormancy.builds, missed))
+    }
+
+    /// Wakes the dormant transactions block `block_number` releases and the
+    /// writes `transitions` may satisfy, within `budget`. Returns whether it
+    /// woke all of them; with `budget` spent it wakes none.
+    fn wake_for_build_start(
+        &mut self,
+        block_number: u64,
+        transitions: &TransitionState,
+        budget: &ValidityBudget,
+    ) -> bool {
+        if self.dormancy.is_empty() {
+            return true;
+        }
+        if budget.is_exhausted() {
+            return false;
+        }
+        let (released, complete) = self.dormancy.released_by(block_number, budget);
+        for hash in released {
+            self.wake(hash);
+        }
+        if !complete {
+            return false;
+        }
+        for hash in self.dormancy.affected_by_transitions(transitions, budget) {
+            self.wake(hash);
+        }
+        !budget.is_exhausted()
     }
 
     /// Ends build `build`, which sealed `block_hash`: the block becomes the
@@ -2412,13 +2454,21 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     /// canonical state, becomes dormant. What the build carried is discarded
     /// first when the index lost its tip mid-build. Ignored unless `build`
     /// owns the index.
-    pub(crate) fn seal_build(&mut self, build: u64, block_hash: B256, parked: BuildParks) {
+    pub(crate) fn seal_build(
+        &mut self,
+        build: u64,
+        block_hash: B256,
+        parked: BuildParks,
+        budget: &ValidityBudget,
+    ) {
         if self.dormancy.owner != Some(build) {
             return;
         }
         self.dormancy.owner = None;
-        if self.dormancy.tip.is_none() {
-            self.discard_dormancy();
+        if self.dormancy.tip.is_none() && !self.discard_dormancy(budget) {
+            // Leave the stale index for a later build to finish discarding; this build's parks
+            // stay ready rather than joining an index that is not anchored to its tip.
+            return;
         }
         self.dormancy.tip = Some(BlockNumHash::new(self.dormancy.height, block_hash));
         for (hash, predicate) in parked {
@@ -2451,11 +2501,12 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         (*root.hash() == hash).then_some(DormantSlot::Lane(lane_id))
     }
 
-    /// Discards the dormancy index when build `build` ends without sealing.
-    pub(crate) fn abandon_build(&mut self, build: u64) {
+    /// Discards as much of the dormancy index as `budget` allows when build
+    /// `build` ends without sealing.
+    pub(crate) fn abandon_build(&mut self, build: u64, budget: &ValidityBudget) {
         if self.dormancy.owner == Some(build) {
             self.dormancy.owner = None;
-            self.discard_dormancy();
+            let _ = self.discard_dormancy(budget);
         }
     }
 
@@ -2463,37 +2514,54 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     /// comes from a reorg or is at or past the tip's height. A reorg onto the
     /// tip keeps it: the tip's hash fixes the state its entries failed on.
     pub(crate) fn observe_canonical(&mut self, block: BlockNumHash, reorg: bool) {
-        if self
+        let stale = self
             .dormancy
             .tip
-            .is_some_and(|tip| block != tip && (reorg || block.number >= tip.number))
-        {
-            self.discard_dormancy();
+            .is_some_and(|tip| block != tip && (reorg || block.number >= tip.number));
+        let pending = self.dormancy.owner.is_none()
+            && self.dormancy.tip.is_none()
+            && !self.dormancy.is_empty();
+        if stale || pending {
+            let budget = ValidityBudget::new(DEFAULT_VALIDITY_BUDGET_CUTOFF);
+            let _ = self.discard_dormancy(&budget);
         }
     }
 
-    /// Forgets the tip and makes every dormant transaction ready. While a
-    /// build owns the index it only forgets the tip: the owner left the
-    /// dormant transactions out of its snapshot and still needs their entries
-    /// to wake them, so its seal or abandonment empties the index.
-    fn discard_dormancy(&mut self) {
+    /// Forgets the tip and makes as many dormant transactions ready as `budget`
+    /// allows, returning whether the index is now empty. While a build owns the
+    /// index it only forgets the tip: the owner left the dormant transactions
+    /// out of its snapshot and still needs their entries to wake them, so its
+    /// seal or abandonment drains within the budget and leaves any remainder for
+    /// a later build.
+    fn discard_dormancy(&mut self, budget: &ValidityBudget) -> bool {
         self.dormancy.tip = None;
         if self.dormancy.owner.is_some() || self.dormancy.is_empty() {
-            return;
+            return self.dormancy.is_empty();
         }
-        for slot in self.dormancy.take_slots() {
+        let (slots, complete) = self.dormancy.take_slots_with_budget(budget);
+        for slot in slots {
             self.make_ready(slot);
         }
-        ValidityPoolMetrics::dormancy_discards().increment(1);
-        ValidityPoolMetrics::dormant_transactions().set(0.0);
+        if complete {
+            ValidityPoolMetrics::dormancy_discards().increment(1);
+            ValidityPoolMetrics::dormant_transactions().set(0.0);
+        } else {
+            ValidityPoolMetrics::dormant_transactions().set(self.dormancy.len() as f64);
+        }
+        complete
     }
 
-    /// The dormant transactions a commit that wrote `state` may satisfy.
-    pub(crate) fn dormant_affected_by(&self, state: &EvmState) -> Vec<TxHash> {
+    /// The dormant transactions a commit that wrote `state` may satisfy, found
+    /// within `budget`.
+    pub(crate) fn dormant_affected_by(
+        &self,
+        state: &EvmState,
+        budget: &ValidityBudget,
+    ) -> Vec<TxHash> {
         if self.dormancy.is_empty() {
             return Vec::new();
         }
-        self.dormancy.affected_by_state(state)
+        self.dormancy.affected_by_state(state, budget)
     }
 
     /// Wakes `hashes`, which a commit of build `build` may satisfy, returning
@@ -2625,6 +2693,7 @@ where
     protocol_nonce_lanes: bool,
     ordering: O,
     base_fee: u64,
+    validity_budget: Option<ValidityBudgetHandle>,
 }
 
 /// One lane's pending run as the snapshot walks it.
@@ -2702,7 +2771,21 @@ where
                 })
                 .collect::<Vec<_>>(),
         );
-        Self { lanes: snapshot, candidates, lane_indexes, protocol_nonce_lanes, ordering, base_fee }
+        Self {
+            lanes: snapshot,
+            candidates,
+            lane_indexes,
+            protocol_nonce_lanes,
+            ordering,
+            base_fee,
+            validity_budget: None,
+        }
+    }
+
+    /// Charges candidate pops to `budget` and stops offering candidates once it is exhausted.
+    pub(crate) fn with_validity_budget(mut self, budget: ValidityBudgetHandle) -> Self {
+        self.validity_budget = Some(budget);
+        self
     }
 
     fn push_lane_head(&mut self, index: usize) {
@@ -2724,8 +2807,32 @@ where
     type Item = Arc<ValidPoolTransaction<T>>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        let mut work = self.validity_budget.as_deref().map(ValidityWorkTimer::new);
         loop {
-            let (priority, best_index) = self.candidates.pop()?;
+            if let Some(budget) = &self.validity_budget {
+                if budget.is_exhausted() {
+                    return None;
+                }
+                if !budget.charge_candidate_pop() {
+                    budget.disable();
+                    return None;
+                }
+                if let Some(timer) = work.as_mut()
+                    && !timer.step(budget)
+                {
+                    budget.disable();
+                    return None;
+                }
+            }
+            let Some((priority, best_index)) = self.candidates.pop() else {
+                if let (Some(budget), Some(timer)) = (&self.validity_budget, work.as_mut()) {
+                    timer.charge(budget);
+                    if budget.is_exhausted() {
+                        budget.disable();
+                    }
+                }
+                return None;
+            };
             let lane = &mut self.lanes[best_index];
             let Some(current) = lane.current() else { continue };
             if lane.invalidated || lane.held || current.hash() != priority.hash() {
@@ -2734,6 +2841,13 @@ where
             let transaction = Arc::clone(current);
             lane.index += 1;
             self.push_lane_head(best_index);
+            if let (Some(budget), Some(timer)) = (&self.validity_budget, work.as_mut()) {
+                timer.charge(budget);
+                if budget.is_exhausted() {
+                    budget.disable();
+                    return None;
+                }
+            }
             return Some(transaction);
         }
     }
@@ -3020,6 +3134,74 @@ mod tests {
 
         assert_eq!(small_evaluations, SMALL_LANE_COUNT);
         assert_eq!(large_evaluations, LARGE_LANE_COUNT);
+    }
+
+    #[derive(Clone, Debug)]
+    struct SlowOrdering {
+        free_calls: usize,
+        calls: Arc<AtomicUsize>,
+        delay: Duration,
+    }
+
+    impl TransactionOrdering for SlowOrdering {
+        type PriorityValue = u128;
+        type Transaction = BasePooledTransaction;
+
+        fn priority(
+            &self,
+            transaction: &Self::Transaction,
+            base_fee: u64,
+        ) -> Priority<Self::PriorityValue> {
+            let call = self.calls.fetch_add(1, Ordering::Relaxed);
+            if call >= self.free_calls {
+                std::thread::sleep(self.delay);
+            }
+            transaction.effective_tip_per_gas(base_fee).into()
+        }
+    }
+
+    #[test]
+    fn slow_ordering_charges_elapsed_work_to_budget() {
+        const LANE_COUNT: usize = 8;
+        let signer = signer();
+        let lanes =
+            (1..=LANE_COUNT)
+                .map(|nonce_key| {
+                    let transactions =
+                        (0..2)
+                            .map(|nonce| {
+                                let transaction = Arc::new(valid_pool_transaction(
+                                    signed_channel_tx(&signer, U256::from(nonce_key), nonce, 1_000),
+                                ));
+                                (nonce, transaction)
+                            })
+                            .collect::<BTreeMap<_, _>>();
+                    (
+                        (signer.address(), U256::from(nonce_key)),
+                        NonceLane::new(LaneCursor::at(0), transactions),
+                    )
+                })
+                .collect::<HashMap<_, _>>();
+        let ordering = SlowOrdering {
+            free_calls: LANE_COUNT,
+            calls: Arc::new(AtomicUsize::new(0)),
+            delay: Duration::from_millis(2),
+        };
+        let budget = ValidityBudget::shared(Duration::from_millis(1));
+        let mut best = BestTwoDTransactions::new(
+            lanes.iter().map(|(id, lane)| (*id, lane)),
+            std::iter::empty(),
+            false,
+            ordering,
+            0,
+        )
+        .with_validity_budget(Arc::clone(&budget));
+
+        assert!(
+            best.next().is_none(),
+            "validity source stops once iterator work exhausts the budget"
+        );
+        assert!(budget.is_exhausted(), "slow ordering charges the budget");
     }
 
     #[test]
