@@ -113,16 +113,15 @@ PROVER_SERVICE_RPC_PORT=19000
 PROPOSER_HEALTH_PORT=18080
 
 # Batcher Ports
-# The canonical Go op-batcher uses BATCHER_METRICS_PORT; the shadow Rust
-# base-batcher uses SHADOW_BATCHER_METRICS_PORT. Both run by default.
+# base-batcher and base-shadow-batcher run by default.
 BATCHER_METRICS_PORT=6060
 SHADOW_BATCHER_METRICS_PORT=6061
 
 # Shadow batcher / validator configuration.
-# The Rust base-batcher runs alongside the canonical op-batcher in shadow mode,
+# base-shadow-batcher runs alongside the canonical base-batcher,
 # posting to SHADOW_BATCH_INBOX_ADDRESS from a distinct L1 sender
 # (SHADOW_BATCHER_ADDR, an otherwise-unused funded dev account) so it never
-# collides with the op-batcher's L1 nonces. base-shadow-validator derives L2 from
+# collides with the canonical batcher's L1 nonces. base-shadow-validator derives L2 from
 # this shadow DA via the matching inbox/sender overrides.
 SHADOW_BATCH_INBOX_ADDRESS=0x0000000000000000000000000000000000ba7c4e
 SHADOW_BATCHER_ADDR=0xa0Ee7A142d267C1f36714E4a8F75612F20a79720

@@ -7,7 +7,6 @@ profile=${2:-dev}
 case "$target" in
   devnet|tx-observability)
     bash "$0" base "$profile"
-    bash "$0" op-batcher "$profile"
     if [[ $target == tx-observability ]]; then bash "$0" audit-archiver "$profile"; fi
     exit 0 ;;
   setup-devnet)

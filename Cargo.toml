@@ -295,6 +295,7 @@ base-runtime = { path = "crates/utilities/runtime", default-features = false }
 base-upgrade-signal-types = { path = "crates/utilities/upgrade-signal-types" }
 
 # evm2
+lean_sphincs = { git = "https://github.com/leanEthereum/leanVM", rev = "c61a17c4349fc810cb3715cf6d7ae71a871da365" }
 evm2 = { git = "https://github.com/Rimeeeeee/evm2", rev = "e313d0eefcc07b549210da10b568200a1b325946", default-features = false }
 evm2-inspectors = { git = "https://github.com/Rimeeeeee/evm2", rev = "e313d0eefcc07b549210da10b568200a1b325946", default-features = false }
 

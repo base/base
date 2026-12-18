@@ -21,12 +21,8 @@ RC and final releases apply the same version tag to every image. Published image
 
 `Dockerfile.devnet` builds a utility image containing genesis generation tools (`eth-genesis-state-generator`, `eth2-val-tools`, `op-deployer`) and setup scripts. This image bootstraps L1 and L2 chain configurations for local development.
 
-`Dockerfile.op-batcher` builds Go `op-batcher/v1.16.5` at commit
-[`abe047af`](https://github.com/ethereum-optimism/optimism/commit/abe047afc995e0e22abf5ea9b157e267e907d494),
-matching the Base mainnet infrastructure source pin. The `devnet` and `tx-observability`
-Bake groups build it as `op-batcher:local`; it runs as the canonical batcher.
-The Rust `base batcher` (the `base batcher` subcommand of `base:local`) runs
-alongside it in shadow mode; no separate Rust batcher image is needed.
+Both batchers use the `base batcher` subcommand of `base:local`. The standalone
+`op-batcher` image target is not part of the devnet build.
 
 The setup image uses the interface-versioned tag `devnet-setup:local-v2`. System
 tests automatically build it when absent, so a cached legacy `devnet-setup:local`
@@ -69,29 +65,23 @@ The `docker-compose.yml` orchestrates a complete local devnet environment with b
 
 - An L1 execution client (Reth) and consensus client (Lighthouse) with a validator
 - Unified Base sequencer and validator/RPC nodes on L2
-- The canonical Go `op-batcher` (`op-batcher` service) submitting L2 data to L1
-- The Rust `base batcher` (`base-batcher` service) running in **shadow mode**
+- The canonical Rust `base-batcher` submitting L2 data to L1
+- The Rust `base batcher` (`base-shadow-batcher` service) running in **shadow mode**
 - A shadow validator (`base-shadow-validator` service) deriving its chain from the shadow DA
 
 All services read configuration from `devnet-env` in this directory. The devnet stores chain data in `.devnet/` which is created on first run.
 
 ### Batcher topology (canonical + shadow)
 
-The devnet runs two batchers at once by default, mirroring our internal zeronet
-infrastructure:
+Both Rust batchers use SingleBatch, blob DA and Brotli compression. They read
+blocks from the builder's consensus RPC or discover the leader through the three
+conductors in HA mode.
 
-- **Canonical DA — `op-batcher`.** The Go op-batcher posts to the chain's real
-  batch inbox from `BATCHER_ADDR`. `base-client` and `base-rpc` derive from it,
-  so this is the chain of record. Single-sequencer and HA devnets explicitly use
-  SingularBatch (`--batch-type=0`, Base's SingleBatch format), blob DA, and
-  Brotli compression, retaining local low-latency submission settings rather than
-  mainnet's runtime config. `--txmgr.cell-proof-time=0` enables Fusaka cell
-  proofs from genesis for the local L1 (chain ID 1337), which this version does
-  not auto-detect.
-- **Shadow DA — `base-batcher`.** The Rust `base batcher` runs in shadow mode
-  (`--shadow.enabled`), posting to `SHADOW_BATCH_INBOX_ADDRESS` from
-  `SHADOW_BATCHER_ADDR` — a distinct, funded dev account, so its L1 nonces never
-  collide with the op-batcher's. It reads the blocks to submit through
+- **Canonical DA — `base-batcher`.** Posts to the configured rollup inbox from
+  `BATCHER_ADDR`. `base-client` and `base-rpc` derive from this inbox.
+- **Shadow DA — `base-shadow-batcher`.** Runs with `--shadow.enabled`, posting to
+  `SHADOW_BATCH_INBOX_ADDRESS` from `SHADOW_BATCHER_ADDR`, a separate funded
+  account with independent L1 nonces. Like the canonical batcher, it uses
   `--sequencer-urls`: the consensus RPC of `base-builder`, which forwards the
   block reads to its execution client, or the three conductors in the HA
   devnet, among which it finds the leader. It follows the shadow validator's
@@ -109,7 +99,7 @@ infrastructure:
 Compare the two derived chains for batcher parity with
 `etc/scripts/devnet/compare-heads.sh` (point its `CLIENT` endpoint at the shadow
 validator's HTTP RPC, `L2_SHADOW_HTTP_PORT`). Prometheus scrapes both batchers
-under the `batcher` job (`op-batcher:6060`, `base-batcher:6061`) and the shadow
+under the `batcher` job (`base-batcher:6060`, `base-shadow-batcher:6061`) and the shadow
 validator under `l2_shadow_validator`. The Anvil variant inherits all three
 services.
 
@@ -122,7 +112,7 @@ see the `just prover` recipes and
 
 ## Usage
 
-`just devnet up` builds the setup, Base and op-batcher images with `podman build`, then starts them with `docker compose up --no-build`. Point the Docker CLI at the same Podman socket so Compose can see the locally built images.
+`just devnet up` builds the setup and Base images with `podman build`, then starts them with `docker compose up --no-build`. Point the Docker CLI at the same Podman socket so Compose can see the locally built images.
 
 ```bash
 just devnet up-single # Start a fresh single-sequencer devnet (stops existing, clears data, rebuilds)

@@ -30,6 +30,8 @@ clap = { workspace = true, features = ["derive"], optional = true }
 
 [dev-dependencies]
 rstest.workspace = true
+serde_json.workspace = true
+base-common-rpc-types.workspace = true
 futures = { workspace = true, features = ["executor"] }
 alloy-consensus = { workspace = true, features = ["std"] }
 base-consensus-derive = { workspace = true, features = ["test-utils"] }

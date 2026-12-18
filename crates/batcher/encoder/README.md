@@ -5,6 +5,12 @@ Synchronous encoder: L2 blocks → L1 submissions. No async, no I/O.
 Produces Single batches. Span decoding stays in protocol/consensus for
 historical derivation.
 
+EIP-8141 frame transactions use the same path as other user transactions.
+The batcher includes the full signed EIP-2718 envelope, including proof frames
+and witnesses, in both blobs and calldata. Derivation checks Zenith activation
+when validating the batch. The transaction's internal frames are distinct from
+the channel frames used to split compressed data across L1 submissions.
+
 The writable channel is the FIFO tail. Each accepted batch is compressed once;
 hard limits are checked before the stream is mutated. `compressed_size_target`
 tracks stable output emitted by the compression stream, which a channel with a

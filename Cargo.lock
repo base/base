@@ -3036,6 +3036,7 @@ dependencies = [
  "base-common-consensus",
  "base-common-flz",
  "base-common-genesis",
+ "base-common-rpc-types",
  "base-comp",
  "base-consensus-derive",
  "base-metrics",
@@ -3046,6 +3047,7 @@ dependencies = [
  "metrics",
  "rand 0.9.5",
  "rstest",
+ "serde_json",
  "thiserror 2.0.21",
  "tracing",
 ]
@@ -3492,6 +3494,7 @@ dependencies = [
  "base-common-precompiles",
  "base-metrics",
  "evm2",
+ "lean_sphincs",
  "metrics",
  "reth-evm",
  "serde",

@@ -35,6 +35,42 @@ checks sender, payer, type and all statuses, then checks the hash at the
 reported block index. This verifies inclusion, not finality. After a timeout
 look up the printed hash before resubmitting.
 
+## Check canonical batcher delivery
+
+After Zenith activates on `just devnet up zenith`, run the following against
+`base-builder` (7545) and the canonical `base-client` validator (8545):
+
+```sh
+python3 -B etc/scripts/devnet/frames/frames.py --send --safe-port 8545
+```
+
+`--safe-port` waits up to six minutes per accepted transaction for the validator's
+safe head to reach its block, then compares the block hash and transaction at the
+reported index. This checks L1-backed derivation, not L1 finality. Omit the flag
+on L1-free snapshots. The same option works with `sphincs.py` below.
+
+## leanSPHINCS account authentication
+
+On a disposable local Zenith builder (chain 84538453), run from the repository root:
+
+```sh
+cargo build --locked -p base-common-evm2 --example lean_sphincs_frame
+python3 -B etc/scripts/devnet/frames/sphincs.py --port 7545
+```
+
+The public Anvil account 5 deploys the test account with 1 test ETH. All keys
+are public fixtures; never fund them on a public network. Pass `--account 0x...`
+to reuse a deployment on the same chain. The script checks its runtime bytecode.
+
+The type `0x06` transaction uses a PROOF frame targeting `0x81a3`, with a
+36-byte public key and a 5,646-byte leanSPHINCS signature over the signing hash
+padded with four zero bytes. The account's VERIFY frame requires `HASCLAIM`
+for this verifier, the pinned public key hash and `TXPARAM(8)` before approving
+execution and payment. The SEND frame makes a zero-value call to account 6.
+The script checks rejection of a corrupted signature and a different signing
+key, then checks the valid receipt, sender, payer and block inclusion. This
+uses the native signature verifier, not an aggregate proof or DA compression.
+
 ## Ethereum acceptance fixtures
 
 Run all 79 EIP-8141 `transaction_tests` from the public [Hegotá devnet v0.1.0 release](https://github.com/ethereum/execution-specs/releases/tag/tests-hegota-devnet%40v0.1.0):

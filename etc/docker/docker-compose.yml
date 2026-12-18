@@ -350,37 +350,29 @@ services:
         ipv4_address: ${L2_BUILDER_ADVERTISE_IP}
     restart: unless-stopped
 
-  # Canonical DA: the Go op-batcher posts to the canonical batch inbox from
-  # BATCHER_ADDR. base-client / base-rpc derive from this.
-  op-batcher:
-    image: op-batcher:local
+  # Canonical DA for base-client and base-rpc. The sequencer supplies the rollup config.
+  base-batcher:
+    image: base:local
     build:
-      context: ../..
-      dockerfile: etc/docker/Dockerfile.op-batcher
-    container_name: op-batcher
+      <<: *rust-service-build
+      target: base
+    container_name: base-batcher
+    entrypoint: /app/base
     # Skip the L1 receipt drain when stopping the disposable devnet batcher.
     stop_signal: SIGKILL
     depends_on:
       base-builder:
         condition: service_healthy
     environment:
-      - OP_BATCHER_ROLLUP_RPC=http://base-builder:${L2_BUILDER_CL_RPC_PORT}
+      - BASE_BATCHER_SEQUENCER_URLS=http://base-builder:${L2_BUILDER_CL_RPC_PORT}
     command:
-      - --l1-eth-rpc=http://l1-el:${L1_HTTP_PORT}
-      - --l2-eth-rpc=http://base-builder:${L2_BUILDER_HTTP_PORT}
+      - batcher
+      - --l1-rpc-url=http://l1-el:${L1_HTTP_PORT}
       - --private-key=${BATCHER_KEY}
-      - --batch-type=0
-      - --data-availability-type=blobs
-      - --compression-algo=brotli
-      - --compressor=shadow
       - --max-channel-duration=2
-      - --poll-interval=1s
+      - --poll-interval=1
       - --sub-safety-margin=0
       - --num-confirmations=1
-      - --max-pending-tx=1
-      - --target-num-frames=1
-      # Devnet L1 has Fusaka active at genesis; chain 1337 is not auto-detected.
-      - --txmgr.cell-proof-time=0
       - --metrics.enabled
       - --metrics.addr=0.0.0.0
       - --metrics.port=${BATCHER_METRICS_PORT}
@@ -388,19 +380,13 @@ services:
       - "${BATCHER_METRICS_PORT}:${BATCHER_METRICS_PORT}"   # Metrics
     restart: unless-stopped
 
-  # Shadow DA: the Rust base batcher runs in shadow mode alongside the
-  # op-batcher, posting to SHADOW_BATCH_INBOX_ADDRESS from SHADOW_BATCHER_ADDR
-  # (a distinct L1 sender, so its nonces never collide with the op-batcher's).
-  # It reads the blocks to submit from the consensus RPC of base-builder, which forwards
-  # the block reads to its execution client. It follows the derivation of
-  # base-shadow-validator, whose rollup node derives its chain from the shadow inbox,
-  # and compares the validator's blocks with the builder's.
-  base-batcher:
+  # Independent sender and inbox for the shadow validator's derivation and parity checks.
+  base-shadow-batcher:
     image: base:local
     build:
       <<: *rust-service-build
       target: base
-    container_name: base-batcher
+    container_name: base-shadow-batcher
     entrypoint: /app/base
     # Skip the L1 receipt drain when stopping the disposable devnet batcher.
     stop_signal: SIGKILL

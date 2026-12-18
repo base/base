@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 
 CHAIN = 84538453
+RPC_PORT = 7545
 SENDER = '0x9965507d1a55bcc2695c58ba16fb37d819b0a4dc'
 RECIPIENT = '0x976ea74026e726554db657fa54763abd0c3a0aa9'
 ANVIL = ['--mnemonic', 'test ' * 11 + 'junk', '--mnemonic-index', '5']
@@ -106,9 +107,9 @@ def signed(nonce, payloads, case):
     return tx
 
 
-def rpc(method, *params, reject=False):
+def rpc(method, *params, reject=False, port=None):
     body = json.dumps(dict(jsonrpc='2.0', id=1, method=method, params=params))
-    conn = http.client.HTTPConnection('127.0.0.1', 7545, timeout=5)
+    conn = http.client.HTTPConnection('127.0.0.1', RPC_PORT if port is None else port, timeout=5)
     try:
         conn.request('POST', '/', body, {'Content-Type': 'application/json'})
         response = conn.getresponse()
@@ -126,7 +127,7 @@ def rpc(method, *params, reject=False):
     return reply['result']
 
 
-def submit(raw, expected, nonce):
+def submit(raw, expected, nonce, sender=SENDER):
     # A head change between simulation and reservation requires fresh validation.
     # Never retry an ambiguous transport failure or a different pool rejection.
     for attempt in range(3):
@@ -140,11 +141,11 @@ def submit(raw, expected, nonce):
                 raise
             time.sleep(0.05)
             require(rpc('eth_getTransactionByHash', expected) is None, expected)
-            require(int(rpc('eth_getTransactionCount', SENDER, 'pending'), 16) == nonce, nonce)
+            require(int(rpc('eth_getTransactionCount', sender, 'pending'), 16) == nonce, nonce)
             print('retry stale head', expected, flush=True)
 
 
-def inclusion(tx_hash, count):
+def inclusion(tx_hash, count, sender=SENDER, safe_port=None):
     deadline = time.monotonic() + 60
     while time.monotonic() < deadline:
         receipt = rpc('eth_getTransactionReceipt', tx_hash)
@@ -154,7 +155,7 @@ def inclusion(tx_hash, count):
     else:
         raise TimeoutError(tx_hash)
     require(receipt['transactionHash'] == tx_hash and receipt['type'] == '0x6', receipt)
-    require(receipt['from'].lower() == SENDER and receipt['payer'].lower() == SENDER, receipt)
+    require(receipt['from'].lower() == sender and receipt['payer'].lower() == sender, receipt)
     statuses = [f['status'] for f in receipt['frameReceipts']]
     require(statuses == ['0x1'] * count and receipt['status'] == '0x1', receipt)
     number = receipt['blockNumber']
@@ -162,20 +163,38 @@ def inclusion(tx_hash, count):
     require(block['hash'] == receipt['blockHash'] and block['number'] == number, receipt)
     require(block['transactions'][int(receipt['transactionIndex'], 16)] == tx_hash, receipt)
     tx = rpc('eth_getTransactionByHash', tx_hash)
-    require(tx['type'] == '0x6' and tx['from'].lower() == SENDER, tx)
+    require(tx['type'] == '0x6' and tx['from'].lower() == sender, tx)
     require(tx['hash'] == tx_hash and tx['blockHash'] == block['hash'], tx)
     require(len(tx['frames']) == count and tx['transactionIndex'] == receipt['transactionIndex'], tx)
     print('included', tx_hash, number, block['hash'], statuses, flush=True)
+
+    if safe_port is not None:
+        require(safe_port != RPC_PORT, 'expected a separate validator RPC')
+        require(rpc('eth_chainId', port=safe_port) == hex(CHAIN), 'wrong validator chain')
+        # The HA validator waits 15 L1 slots (180s) in addition to batch publication.
+        deadline = time.monotonic() + 360
+        while True:
+            safe = rpc('eth_getBlockByNumber', 'safe', False, port=safe_port)
+            if safe and int(safe['number'], 16) >= int(number, 16):
+                break
+            require(time.monotonic() < deadline, ('safe head timeout', number, safe and safe['number']))
+            time.sleep(1)
+        derived = rpc('eth_getBlockByNumber', number, False, port=safe_port)
+        require(derived['hash'] == block['hash'], (derived['hash'], block['hash']))
+        require(derived['transactions'][int(receipt['transactionIndex'], 16)] == tx_hash, tx_hash)
+        print('validator safe', safe['number'], 'includes', tx_hash, 'at', number, flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--send', action='store_true', help='submit to 127.0.0.1:7545')
+    parser.add_argument('--safe-port', type=int, help='wait for inclusion on this validator RPC')
     parser.add_argument('--fuzz', type=int, default=0, help='extra atomic batches')
     parser.add_argument('--seed', type=int, default=8141)
     parser.add_argument('--activation-block', type=int, help='also check rejection before this Zenith block')
     args = parser.parse_args()
     require(args.fuzz >= 0, 'negative fuzz count')
+    require(args.safe_port is None or args.send, '--safe-port requires --send')
     check_vectors()
     require(cast('wallet', 'address', *ANVIL).lower() == SENDER, 'unexpected Anvil address')
     nonce = 0
@@ -218,7 +237,7 @@ def main():
             else:
                 actual = submit(raw, expected, nonce)
                 require(actual == expected, (actual, expected))
-                inclusion(actual, len(tx[4]))
+                inclusion(actual, len(tx[4]), safe_port=args.safe_port)
         nonce += 1
 
 
