@@ -493,7 +493,11 @@ where
         // Keep classification-generation changes atomic with protocol admission.
         let _admission_guard = self.protocol_admission_lock.lock();
         self.validator().validator().clear_limit_classes();
-        // The skipped updates may have changed balances.
+        // The skipped updates may have changed balances. On a reorg,
+        // `on_canonical_state_change` re-reads the accounts of both chains, but
+        // the state-diff listener runs on its own subscription: it may apply a
+        // diff from before the reorg after that re-read, and it never applies
+        // the new chain's diffs, so recorded balances may be stale there too.
         for store in self.lane_stores() {
             store.pool.write().forget_balances();
         }
