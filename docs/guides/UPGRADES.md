@@ -299,18 +299,9 @@ Beryl,
 
 ### 10. Route precompiles
 
-**File:** [`crates/common/precompiles/src/provider.rs`](../../crates/common/precompiles/src/provider.rs)
+**File:** [`crates/common/evm2/src/precompiles.rs`](../../crates/common/evm2/src/precompiles.rs)
 
-If the upgrade introduces new precompiles, add a new method on `BasePrecompiles`. If it reuses the
-previous set, extend the existing arm in `new_with_spec`:
-
-```rust
-// Reuse previous precompile set
-BaseUpgrade::Azul | BaseUpgrade::Beryl => Self::azul(),
-
-// Or add a new set
-BaseUpgrade::Beryl => Self::beryl(),
-```
+If the upgrade introduces new precompiles, gate them on a `BaseFeature` in `BaseEvmTypes::precompiles` (for static precompiles) or `BaseNativePrecompile::FIXED` in [`crates/common/precompiles/src/evm2_precompiles.rs`](../../crates/common/precompiles/src/evm2_precompiles.rs) (for stateful native precompiles).
 
 ---
 
