@@ -62,6 +62,9 @@ pub struct Replica {
     pub reads: HttpClient,
     outbox: mpsc::UnboundedSender<Item>,
     bytes: Arc<Semaphore>,
+    /// Whether the replica may have missed transactions since its last delivered batch. Set at
+    /// start, so the first call of a restarted ingress carries it: the stopped one may have lost a
+    /// batch, a gap it had not delivered yet, or the outbox it could not drain.
     gap: AtomicBool,
 }
 
@@ -90,7 +93,7 @@ impl Replica {
                 .build(url)?,
             outbox,
             bytes: Arc::new(Semaphore::new(limits.outbox_bytes)),
-            gap: AtomicBool::new(false),
+            gap: AtomicBool::new(true),
         };
         Ok((Arc::new(replica), rx))
     }

@@ -28,6 +28,7 @@ structure Twin (x x' : Ctx) : Prop where
   w : x'.w = x.w
   replaced : x'.replaced = x.replaced
   lane : x'.t.lane = x.t.lane
+  nonce : x'.t.nonce = x.t.nonce
   accounts : x'.t.accounts = x.t.accounts
   validity : x'.t.validity = x.t.validity
   poolSize : x'.t.poolSize = x.t.poolSize
@@ -101,7 +102,9 @@ theorem Twin.scan (h : x.Twin x') {m : Nat}
     have hrest : ∀ u ∈ rest, u ∈ x.es := fun u hu => hl u (List.mem_cons_of_mem _ hu)
     have he := hl e (by simp)
     unfold Ctx.scan at hs ⊢
-    rw [h.st, h.freed, h.lane, h.es, h.evict, h.fits]
+    have helig : x'.eligible e = x.eligible e := by simp only [eligible, h.lane, h.nonce, h.ready]
+    have hrem : x'.remaining e vs = x.remaining e vs := by simp only [remaining, h.es, h.freed]
+    rw [h.st, h.freed, helig, hrem, h.evict, h.fits]
     by_cases hb : b = 0
     · exact ⟨none, by simp [hb]⟩
     simp only [hb, ↓reduceIte] at hs ⊢
@@ -356,6 +359,7 @@ theorem pool_full_minCoinbasePaymentPerGas {c : Config} {w : World} {p : Pool} {
     { c := rfl, es := rfl, w := rfl
       replaced := by simp [admitCtx, hsame]
       lane := hlane
+      nonce := by simp [admitCtx, Tx.nonce, hreplaySlot]
       accounts := by simp [admitCtx, Tx.accounts, hsender, hpayer]
       validity := hval, poolSize := hsize, ready := hready }
   obtain ⟨r, hr⟩ := htwin.room (Ctx.Wf.minCoinbasePaymentPerGas_nonneg (x := admitCtx c w p t)

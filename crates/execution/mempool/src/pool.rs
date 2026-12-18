@@ -24,7 +24,9 @@ pub struct LiveCharge {
     pub value: U256,
     /// Cost at the current prices.
     pub cost: U256,
-    /// Whether the account's balance does not cover this charge and those before it.
+    /// Whether the account's balance does not cover this charge on top of the reservations
+    /// before it in funding order: the charges of transactions that can run in the next block
+    /// once their lane is. A charge behind a nonce gap is never short.
     pub short: bool,
 }
 
@@ -42,8 +44,11 @@ pub struct Entry<T> {
     pub(crate) seq: u64,
     pub(crate) charges: Vec<LiveCharge>,
     /// Whether no nonce gap is ahead of it in its lane, so it can execute once those ahead of it
-    /// do. Only such transactions count toward the funding of the accounts they charge.
+    /// do. Only such transactions can wait for funds.
     pub(crate) contiguous: bool,
+    /// The lane prefix through this transaction has no gap, meets the block's fixed
+    /// conditions and can pay each charge in isolation. State predicates may still wake.
+    pub(crate) reserves: bool,
     /// Its conditions that do not hold, the only truth kept per condition: the conditions
     /// themselves are derived from `tx` ([`Conditional`]).
     pub(crate) unmet: Unmet,
@@ -82,25 +87,25 @@ impl<T> Entry<T> {
 }
 
 impl<T: Conditional> Entry<T> {
-    /// Its unmet conditions, if it waits on nothing but conditions a block's own writes can
-    /// meet: predicate conditions on state keys. It is filed for waking under the first alone.
-    pub fn waits_only_on(&self) -> Option<Unmet> {
-        if self.waits() != Waits::from(Wait::Condition) {
-            return None;
-        }
-        let mut on_state = Unmet::default();
-        for (index, condition) in self.tx.predicate_conditions() {
-            if condition.key.is_state() && self.unmet.contains(index) {
-                on_state.insert(index);
-            }
-        }
-        (on_state == self.unmet).then_some(self.unmet)
+    /// Whether every condition that cannot change during block execution already holds.
+    pub fn meets_block_conditions(&self) -> bool {
+        self.unmet.is_empty()
+            || (!self.unmet.below_base_fee()
+                && self
+                    .tx
+                    .conditions(self.fees.max_fee_per_gas)
+                    .enumerate()
+                    .all(|(i, c)| !self.unmet.contains(i) || c.key.is_state()))
     }
 
-    /// Whether a block that includes the transactions ahead of it in its lane can include it
-    /// too: it waits on nothing, or only on conditions a block's own writes can meet.
+    /// The first Parked transaction can wake only if it is funded and waiting on state.
+    pub fn waits_only_on(&self) -> Option<Unmet> {
+        (self.can_follow() && !self.unmet.is_empty()).then_some(self.unmet)
+    }
+
+    /// After its predecessors execute, only state predicates can still hold it back.
     pub fn can_follow(&self) -> bool {
-        self.waits().is_empty() || self.waits_only_on().is_some()
+        self.reserves && !self.charges.iter().any(|charge| charge.short)
     }
 }
 
@@ -293,7 +298,7 @@ impl<T: Conditional> Pool<T> {
                 .iter()
                 .skip(state.ready + 1)
                 .map(move |id| &self.entries[*id])
-                .take_while(|entry| entry.contiguous && entry.can_follow())
+                .take_while(|entry| entry.can_follow())
                 .map(move |entry| {
                     let standing = Standing {
                         ready: true,
@@ -330,6 +335,23 @@ impl<T: Conditional> Pool<T> {
         {
             state.dirty = true;
             self.dirty_accounts.push(account);
+        }
+    }
+
+    /// Marks for recomputation the lanes of the charges on `account` that its balance, moved from
+    /// `old_balance`, now covers alone where it did not, or no longer covers: their reservations
+    /// change (`Entry::reserves`).
+    pub(crate) fn touch_affordability(&mut self, account: AccountIdx, old_balance: U256) {
+        let Some(state) = self.accounts.get(account) else { return };
+        let balance = state.state.balance;
+        for position in 0..state.charged.len() {
+            let (id, index) = self.accounts[account].charged[position];
+            let entry = &self.entries[id];
+            let cost = entry.charges[index as usize].cost;
+            if (cost <= old_balance) != (cost <= balance) {
+                let lane = entry.lane;
+                self.touch_lane(lane);
+            }
         }
     }
 
@@ -451,6 +473,7 @@ impl<T: Conditional> Pool<T> {
             charges,
             unmet: newcomer.unmet,
             contiguous: false,
+            reserves: false,
             terms,
             place: order.place(budget, Status::Parked, terms, nonce, id),
         });

@@ -257,14 +257,14 @@ async fn the_leaders_verdict_answers_and_both_copies_hold_what_it_holds() -> eyr
     assert_eq!(count("pending").await?, U256::from(2));
     assert_eq!(count("latest").await?, U256::ZERO);
 
-    // A predicate the chain does not meet yet parks on both replicas.
+    // A flag high in the storage word is unset. Both replicas must keep the transaction.
     let bob = builder_signer();
     let unmet = ValidityPredicate::Storage {
         address: Address::repeat_byte(0xc0),
         slot: U256::ZERO,
-        mask: U256::MAX,
+        mask: U256::from(1) << 255,
         op: ValidityOperator::Equal,
-        value: U256::from(1),
+        value: U256::from(1) << 255,
     };
     let expiry = validity_expiry(a.driver.provider().get_block_number().await?);
     let parked = transfer(&a.driver, &bob, 0).await;
@@ -383,5 +383,41 @@ async fn a_cut_replica_reloads_what_it_missed() -> eyre::Result<()> {
     })
     .await;
     ingress.stop().await;
+    Ok(())
+}
+
+/// An ingress restarted after it lost transactions for a cut replica tells it of a gap in its first
+/// call, as it cannot know what the stopped ingress lost. The replica then reloads what it missed
+/// from its replica.
+#[tokio::test]
+async fn a_restarted_ingress_tells_each_replica_of_a_gap() -> eyre::Result<()> {
+    let a = Node::start(Vec::new(), true).await?;
+    let b = Node::start(vec![a.url()], false).await?;
+    let relay = Relay::start(b.port).await?;
+    let alice = funded_signer();
+    let mut txs = Vec::new();
+    for nonce in 0..4 {
+        txs.push(transfer(&a.driver, &alice, nonce).await);
+    }
+    let sequencers = vec![a.url(), relay.url.clone()];
+
+    relay.cut.send_replace(true);
+    let (stopped, client) =
+        ingress(&a.driver, sequencers.clone(), Limits::DEFAULT.outbox_bytes).await?;
+    for raw in &txs {
+        assert_eq!(send(&client, raw).await?, hash(raw), "A answers");
+    }
+    assert!(txs.iter().all(|raw| a.status(&hash(raw)) == Some(Status::Ready)));
+    // Every call to B fails while it is cut off, and the gap they leave stops with the ingress.
+    stopped.stop().await;
+    assert!(txs.iter().all(|raw| b.status(&hash(raw)).is_none()), "B is cut off");
+
+    let (restarted, _client) = ingress(&a.driver, sequencers, Limits::DEFAULT.outbox_bytes).await?;
+    relay.cut.send_replace(false);
+    eventually("B holds what the stopped ingress lost", || {
+        txs.iter().all(|raw| b.status(&hash(raw)) == Some(Status::Ready))
+    })
+    .await;
+    restarted.stop().await;
     Ok(())
 }

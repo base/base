@@ -14,40 +14,31 @@ pub struct StorageSlot {
     pub slot: U256,
 }
 
-/// A contiguous run of whole bytes inside a 256-bit word, read as an unsigned number.
-///
-/// Storage predicates compare one field of a storage slot. Masks are limited to one run of bits so
-/// that a field reads as one unsigned number, which ordered tests compare. The run starts and ends
-/// on a byte boundary because Solidity and Vyper lay storage out in whole bytes, so no compiled
-/// field needs less. This bounds a storage slot to 32 * 33 / 2 = 528 distinct fields, and a write
-/// to an indexed storage slot visits each of its fields: 528 visits cost about 31 µs where
-/// unaligned runs allowed 32,896 and 3.5 ms (measured, release build, `Thresholds::flips`).
+/// A flag bit or a contiguous run of whole bytes in a storage word.
+/// A write visits at most 256 flags and 32 * 33 / 2 byte ranges per slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Field {
-    /// First byte, counted from the least significant.
-    offset: u8,
-    /// Number of bytes, 1 to 32.
-    width: u8,
+    /// Inclusive bit positions, counted from the least significant bit.
+    first: u8,
+    last: u8,
 }
 
 impl Field {
     /// The whole word.
-    pub const FULL: Self = Self { offset: 0, width: 32 };
+    pub const FULL: Self = Self { first: 0, last: 255 };
 
-    /// The `width` bits starting at bit `offset`, or `None` if they do not fit in a word or do
-    /// not start and end on a byte boundary.
+    /// The flag or byte range starting at bit `offset` and spanning `width` bits.
     pub const fn new(offset: u8, width: u16) -> Option<Self> {
-        if width == 0
-            || !offset.is_multiple_of(8)
-            || !width.is_multiple_of(8)
-            || offset as u16 + width > 256
-        {
+        if width == 0 || width > 256 - offset as u16 {
             return None;
         }
-        Some(Self { offset: offset / 8, width: (width / 8) as u8 })
+        if width != 1 && !(offset.is_multiple_of(8) && width.is_multiple_of(8)) {
+            return None;
+        }
+        Some(Self { first: offset, last: (offset as u16 + width - 1) as u8 })
     }
 
-    /// The field selected by `mask`, or `None` if its set bits are not one run of whole bytes.
+    /// The field selected by `mask`, if it selects a flag or a run of whole bytes.
     pub fn from_mask(mask: U256) -> Option<Self> {
         if mask.is_zero() {
             return None;
@@ -58,35 +49,24 @@ impl Field {
         (field.mask() == mask).then_some(field)
     }
 
-    /// The first bit.
-    const fn offset_bits(self) -> usize {
-        self.offset as usize * 8
-    }
-
     /// The mask selecting this field in place.
     pub fn mask(self) -> U256 {
-        let ones = if self.width == 32 {
-            U256::MAX
-        } else {
-            (U256::from(1) << (self.width as usize * 8)) - U256::from(1)
-        };
-        ones << self.offset_bits()
+        self.place(self.max())
     }
 
     /// The largest value the field holds.
     pub fn max(self) -> U256 {
-        self.mask() >> self.offset_bits()
+        U256::MAX >> (255 - (self.last - self.first))
     }
 
     /// This field of `word`, shifted down to bit zero.
     pub fn read(self, word: U256) -> U256 {
-        if self.width == 32 { word } else { (word & self.mask()) >> self.offset_bits() }
+        if self == Self::FULL { word } else { (word >> self.first) & self.max() }
     }
 
-    /// `value` shifted up into this field: the inverse of [`Self::read`] for a value the field
-    /// holds.
+    /// Places an in-range value back in the word.
     pub fn place(self, value: U256) -> U256 {
-        value << self.offset_bits()
+        value << self.first
     }
 }
 

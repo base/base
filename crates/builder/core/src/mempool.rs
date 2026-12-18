@@ -4,7 +4,7 @@ use core::{num::NonZeroUsize, time::Duration};
 use std::{collections::BTreeMap, time::Instant};
 
 use alloy_rpc_client::RpcClient;
-use base_mempool_actor::{Mempool, MempoolConfig, MempoolMode};
+use base_mempool_actor::{Failure, Mempool, MempoolConfig, MempoolMode, Verdict};
 use base_mempool_reth::{RethMempool, RethProvider};
 use base_mempool_rpc::{MempoolPage, REQUEST_TIMEOUT, ReplicaTx};
 use futures::FutureExt;
@@ -101,9 +101,10 @@ impl MempoolFlag {
 /// lacks. After each reload it rests for its cooldown; asks meanwhile make one more reload after
 /// it. The replicas that did not serve a reload are reloaded after the cooldown, asked or not,
 /// until they serve: they may hold what the pool lacks. An ask meanwhile reloads every replica
-/// instead. A reload fails, and its replica is retried, when a request fails. A transaction on which
-/// the pool took no decision during a reload, because its head moved or its state read failed, is
-/// not asked for again.
+/// instead. A reload fails, and its replica is retried, when a request fails, or when the pool took
+/// no decision on a transaction of it because its head moved or its state read failed: a retry
+/// checks again, at a later head, what that replica still holds then. A refusal is final, and a
+/// check that panicked or a stopping pool is not retried.
 #[derive(Debug)]
 pub struct MempoolReloader {
     /// The node's pool.
@@ -170,11 +171,16 @@ impl MempoolReloader {
         for replica in replicas {
             let start = Instant::now();
             match self.reload_from(replica).await {
-                Ok(verdicts) => {
+                Ok((verdicts, undecided, retry)) => {
                     let seconds = start.elapsed().as_secs_f64();
                     let held = verdicts.get("held").copied().unwrap_or_default();
-                    let refused = verdicts.values().sum::<usize>() - held;
-                    info!(replica = %replica, held, refused, ?verdicts, seconds, "mempool reloaded a replica's pool");
+                    // A transaction the pool took no decision on is not refused.
+                    let refused = verdicts.values().sum::<usize>() - held - undecided;
+                    info!(replica = %replica, held, refused, undecided, ?verdicts, seconds, "mempool reloaded a replica's pool");
+                    if retry > 0 {
+                        warn!(replica = %replica, txs = retry, "mempool took no decision on reloaded transactions: reloading after the cooldown");
+                        failed.push(replica.clone());
+                    }
                 }
                 Err(error) => {
                     warn!(replica = %replica, error = %error, "mempool replica did not serve: reloading after the cooldown");
@@ -186,11 +192,16 @@ impl MempoolReloader {
     }
 
     /// Admits the pool of `replica`. Returns how many transactions got each kind of verdict
-    /// ([`Verdict::label`](base_mempool_actor::Verdict::label)), `rpc_checks` for those the replica
-    /// RPC's checks refuse.
-    async fn reload_from(&self, replica: &Url) -> eyre::Result<BTreeMap<&'static str, usize>> {
+    /// ([`Verdict::label`]), `rpc_checks` for those the replica RPC's checks refuse, how many the
+    /// pool took no decision on, and how many of those because its head moved or its state read
+    /// failed, which a later reload may decide.
+    async fn reload_from(
+        &self,
+        replica: &Url,
+    ) -> eyre::Result<(BTreeMap<&'static str, usize>, usize, usize)> {
         let client = RpcClient::builder().http(replica.clone());
         let (mut after, mut verdicts) = (None, BTreeMap::new());
+        let (mut undecided, mut retry) = (0, 0);
         loop {
             let request = client.request::<_, MempoolPage>("base_mempoolPage", (after,));
             let page = tokio::time::timeout(REQUEST_TIMEOUT, request).await??;
@@ -218,10 +229,16 @@ impl MempoolReloader {
             for chunk in admissible.chunks(Self::RELOAD_CHUNK) {
                 let txs = chunk.iter().copied().map(ReplicaTx::submission).collect();
                 for verdict in self.mempool.submit(txs).await {
+                    if let Verdict::Failed(failure) = verdict {
+                        undecided += 1;
+                        if matches!(failure, Failure::StateUnavailable | Failure::HeadMoving) {
+                            retry += 1;
+                        }
+                    }
                     *verdicts.entry(verdict.label()).or_default() += 1;
                 }
             }
-            let Some(next) = page.next else { return Ok(verdicts) };
+            let Some(next) = page.next else { return Ok((verdicts, undecided, retry)) };
             eyre::ensure!(
                 after < Some(next),
                 "the replica's next page does not start past this one"

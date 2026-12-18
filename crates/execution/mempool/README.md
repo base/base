@@ -36,26 +36,22 @@ through `Conditional`.
   changes like an account nonce. A one-time id is a lane of its own. Ready is a prefix of a
   lane. One account's lanes share its balance and its cap. A transaction behind a nonce gap
   takes a place under the cap but none of the balance until the gap is filled.
-- **Funding.** A transaction an account it charges cannot pay for alone is refused
-  (`PoolRefusal::InsufficientFunds`, with the account, its balance and the cost), as execution
-  would refuse it at the head, gap or not. Past
-  that, for each account, the charges of every pooled transaction with no nonce gap ahead of it
-  in its lane (Ready or Parked, in any role) are summed in arrival order, nonce order within a
-  lane; those the balance does not cover wait. A transaction behind a gap cannot execute, so it
-  does not count: one signed gapped transaction cannot hold a payer's balance ahead of
-  transactions that can run.
+- **Funding.** Each account must cover its own charge at admission. The pool reserves funds
+  in arrival order, respecting nonce order within a lane. A transaction reserves only if its
+  lane through that nonce has no gap, meets the base fee, time and block number conditions,
+  and each charge fits its account's balance on its own. A state predicate can become true
+  during execution, so it does not release a reservation. A transaction without a gap waits
+  for funds when its own charge plus prior reservations exceeds the balance. Whether it
+  reserves is independent of that sum, so accounts can be updated in any order.
 - **Account cap.** At most `max_account_txs` pooled transactions charge one account, as sender
   or payer: every admission and funding change walks all of an account's charges.
-- **Order.** One fee order per budget, read from the top by the builder and from the bottom by
-  eviction, Parked first. Evicting a transaction takes the rest of its lane, in any budget and
-  at an account cap too, so eviction never opens a nonce gap. Every entry an eviction looks at,
-  lane suffixes included, counts toward its scan limit, and a victim whose suffix does not fit
-  what is left is passed over. A refusal for a full budget (`PoolRefusal::PoolFull`) carries one
-  above the rank that stopped the scan, when a higher payment can help: the minimum coinbase
-  payment per gas, a lower bound below which no payment makes room, not a quote, since room can
-  take more than one eviction. At the account cap, the victim is a Parked transaction charging the
-  account, outside the newcomer's lane when possible. A base-fee move re-files only the
-  transactions whose rank formula changes.
+- **Order.** Each budget has one order. The builder reads from the top. Eviction starts at
+  the bottom, with Parked transactions before Ready ones. Evicting a transaction also removes
+  all later nonces in its lane, even across budgets. A Ready newcomer can displace its own
+  successors but never its predecessors. The scan charges each entry it examines and each
+  additional successor it would remove. A suffix that exceeds the remaining scan budget is
+  passed over. If rank stops the scan, `PoolRefusal::PoolFull` can give a lower bound on the
+  coinbase payment per gas needed to make room.
 - **Conditions.** Every condition is indexed by the value it reads and the threshold where its
   truth flips, so a block visits only the conditions its changes flip. A transaction numbers its
   conditions in one fixed order (max fee, window bounds, predicate conditions), and the pool

@@ -10,8 +10,10 @@ that are account nonce sequences, nonce channels (whose next nonce is a storage 
 ids. A transaction holds its encoding and 480 bytes per predicate condition, at least one per
 predicate, as in `Facts::new`.
 
-Funding counts only the charges of transactions with no nonce gap ahead of them in their lane
-(`contiguous`), as the pool does. `AxiomCheck.lean` checks the main theorems below.
+A transaction reserves funds only when its lane through that nonce has no gap, all fixed
+block conditions hold, and each charge fits its account on its own. State predicates can still
+become true during execution. A transaction without a gap must cover its own cost on top of
+prior reservations. `AxiomCheck.lean` checks the main theorems below.
 
 - `Mempool/Pool/Invariants.lean`: lane order, one transaction per replay slot, budgets within
   limits, no account charged by more transactions than its cap, eviction of strictly lower
@@ -22,7 +24,9 @@ Funding counts only the charges of transactions with no nonce gap ahead of them 
   an eviction takes the rest of the victim's lane with it.
 - `Mempool/Pool/MinCoinbasePayment.lean`: a pool-full refusal's minimum coinbase payment per gas is a lower bound on what admits.
 - `Mempool/Pool/Liveness.lean`: a newcomer that passes the checks is held when a victim below it,
-  outside its lane, frees enough room and is within reach of the scan.
+  outside its lane or later in it for a Ready newcomer, frees enough room and is within reach
+  of the scan. `EvictionCases` checks that a freed suffix costs no further steps and that a
+  gap filler pays for each still-held successor even across budgets.
 - The admission theorems of `Promise.lean`, `MinCoinbasePayment.lean` and `Liveness.lean` (`admit_promise`,
   `evict_closed`, `pool_full_minCoinbasePaymentPerGas` and `admit_liveness`) take a newcomer checked at the pool's
   head (`stale := false`). An admission checked at a head the pool left is covered by the

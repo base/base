@@ -11,6 +11,10 @@ import Mempool
 #print axioms Mempool.run_seq
 #print axioms Mempool.admit_promise
 #print axioms Mempool.admit_liveness
+#print axioms Mempool.Ctx.Victims.suffix_cut
+#print axioms Mempool.EvictionCases.freed_suffix
+#print axioms Mempool.EvictionCases.fill_gap
+#print axioms Mempool.EvictionCases.mixed_gap
 #print axioms Mempool.conditions_iff_eval
 #print axioms Mempool.expired_final
 #print axioms Mempool.no_equal_on_monotone

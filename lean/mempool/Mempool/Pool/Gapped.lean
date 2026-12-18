@@ -216,18 +216,15 @@ theorem GapHeld.contiguous_without (h : GapHeld es w g) (u : Entry) :
         · exact Or.inr hl
       simp only [contiguous, hnext, this]
 
-/-- Dropping `g` leaves the arrival of a transaction with no gap ahead unchanged. -/
-theorem GapHeld.arrival_without (h : GapHeld es w g) {u : Entry}
-    (hu : contiguous es w u = true) : arrival (without es g) u = arrival es u := by
-  have : lanePrefix (without es g) u = lanePrefix es u := by
-    unfold lanePrefix
-    apply h.filter_without
-    simp only [Bool.and_eq_false_iff, beq_eq_false_iff_ne, decide_eq_false_iff_not]
-    by_cases hl : g.lane = u.lane
-    · exact Or.inr (fun hn => h.not_before hu ⟨hl, hn⟩)
-    · exact Or.inl hl
-  unfold arrival
-  rw [this]
+/-- Dropping `g` leaves the lane prefix of a transaction with no gap ahead unchanged. -/
+theorem GapHeld.prefix_without (h : GapHeld es w g) {u : Entry}
+    (hu : contiguous es w u = true) : lanePrefix (without es g) u = lanePrefix es u := by
+  unfold lanePrefix
+  apply h.filter_without
+  simp only [Bool.and_eq_false_iff, beq_eq_false_iff_ne, decide_eq_false_iff_not]
+  by_cases hl : g.lane = u.lane
+  · exact Or.inr (fun hn => h.not_before hu ⟨hl, hn⟩)
+  · exact Or.inl hl
 
 /-- Dropping `g` leaves what an account must cover for a transaction with no gap ahead
 unchanged. -/
@@ -238,13 +235,16 @@ theorem GapHeld.fundSum_without (h : GapHeld es w g) (a : Addr) {e : Entry}
   rw [without, List.filter_filter, ← without]
   apply List.filter_congr
   intro u hu
+  unfold countsFor
   by_cases hh : u.hash = g.hash
   · rw [h.eq_g hu hh, h.gapped]
     simp
   · simp only [h.contiguous_without]
     cases hc : contiguous es w u
     · simp
-    · simp [fundsFirst, h.arrival_without hc, h.arrival_without he, hh]
+    · simp only [fundsFirst, arrival, h.prefix_without hc, h.prefix_without he,
+        bne_iff_ne.mpr hh, Bool.and_true]
+      rfl
 
 /-- **Held, a gapped transaction changes no one's funding.** It never waits for funds itself, and
 every other transaction waits for funds exactly as it would without it. -/

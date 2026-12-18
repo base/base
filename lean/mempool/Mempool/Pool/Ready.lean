@@ -57,6 +57,28 @@ theorem filter_sublist_of_imp {α : Type} {P Q : α → Bool} :
       · exact ih.cons a
       · exact ih
 
+/-- A contiguous transaction waiting on nothing can pay every charge in isolation. -/
+theorem independentlyPayable_of_nowait {es : List Entry} {w : World} {u : Entry}
+    (hu : u ∈ es) (hc : contiguous es w u = true) (hw : (waits es w u).none = true) :
+    independentlyPayable w u = true := by
+  simp only [Waits.none, waits, hc, Bool.true_and, Bool.and_eq_true,
+    Bool.not_eq_true', List.any_eq_false, decide_eq_true_eq, Nat.not_lt] at hw
+  have fee := hw.1.1
+  simp only [belowBaseFee, List.any_eq_false] at fee
+  have fixed : (live w u).all (fun (c, _, holds) => holds || c.key.isState) = true := by
+    apply List.all_eq_true.mpr
+    rintro ⟨c, k, b⟩ h
+    have h₁ := fee _ h
+    have h₂ := hw.2 _ h
+    cases k <;> cases b <;> simp_all
+  simp only [independentlyPayable, fixed, Bool.true_and, Option.isNone_iff_eq_none,
+    shortfall, List.find?_eq_none, decide_eq_true_eq, Nat.not_lt]
+  intro a ha
+  have sub : [u].Sublist (es.filter (countsFor es w a u)) := by
+    simp [List.singleton_sublist, hu, countsFor, ha, hc, fundsFirst]
+  have le := sum_le_of_sublist (sub.map (fun v => cost v.tx w.env a))
+  exact Nat.le_trans (by simpa [fundSum] using le : cost u.tx w.env a ≤ fundSum es w a u) (hw.1.2 a ha)
+
 /-- **Ready transactions are funded together.** For every account, the charges of all the Ready
 transactions it pays for or sends add up to at most its balance. -/
 theorem ready_jointly_funded (es : List Entry) (w : World) (a : Addr) :
@@ -84,9 +106,15 @@ theorem ready_jointly_funded (es : List Entry) (w : World) (a : Addr) :
   refine Nat.le_trans (sum_le_of_sublist (List.Sublist.map _ ?_)) hfund
   apply filter_sublist_of_imp
   intro u hu hp
-  simp only [Bool.and_eq_true] at hp ⊢
-  exact ⟨⟨by simpa using hp.2, hcont u hu hp.1⟩,
-    hmax u (List.mem_filter.mpr ⟨hu, by simp only [hp.1, hp.2, Bool.and_self]⟩)⟩
+  simp only [Bool.and_eq_true] at hp
+  simp only [countsFor, Bool.and_eq_true, Bool.or_eq_true]
+  refine ⟨⟨⟨by simpa using hp.2, hcont u hu hp.1⟩,
+    hmax u (List.mem_filter.mpr ⟨hu, by simp only [hp.1, hp.2, Bool.and_self]⟩)⟩, Or.inr ?_⟩
+  apply List.all_eq_true.mpr
+  intro v hv
+  have now := List.all_eq_true.mp hp.1 v hv
+  simp only [Bool.and_eq_true] at now
+  exact independentlyPayable_of_nowait (List.mem_filter.mp hv).1 now.2 now.1
 
 /-! ## 2. No gap in a lane's Ready transactions -/
 

@@ -1,7 +1,7 @@
 //! The condition index: every condition of every pooled transaction, by the value it reads and
 //! the threshold where its truth changes.
 //!
-//! A change of one value visits each field of the value (at most 528 per storage slot, see
+//! A change of one value visits each field of the value (at most 784 per storage slot, see
 //! [`Field`]) and, in each field it changes, a range of ordered thresholds and two equality
 //! buckets. The cost of applying a block follows what the block changed, not how many
 //! transactions wait.

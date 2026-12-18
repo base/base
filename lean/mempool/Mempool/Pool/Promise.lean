@@ -49,9 +49,8 @@ theorem Agrees.fundSum_le (h : Agrees L1 L0 z) (w : World) (a : Addr) {u : Entry
     fundSum L1 w a u ≤ fundSum L0 w a u := by
   have hlu : later z u = false := by simp [later]; omega
   have harr : arrival L1 u = arrival L0 u := by unfold arrival; rw [h.prefixes u hu1 hlu]
-  have drop : ∀ L : List Entry, u ∈ L → L.filter (fun v => v.tx.accounts.contains a &&
-      contiguous L w v && fundsFirst L v u) = (L.filter (fun v => !later z v)).filter
-        (fun v => v.tx.accounts.contains a && contiguous L w v && fundsFirst L v u) := by
+  have drop : ∀ L : List Entry, u ∈ L → L.filter (countsFor L w a u) =
+      (L.filter (fun v => !later z v)).filter (countsFor L w a u) := by
     intro L huL
     rw [List.filter_filter]
     apply List.filter_congr
@@ -59,18 +58,17 @@ theorem Agrees.fundSum_le (h : Agrees L1 L0 z) (w : World) (a : Addr) {u : Entry
     cases hv : later z v
     · simp
     · simp only [later, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hv
-      simp [fundsFirst_later huL (hl.trans hv.1.symm) (by omega)]
+      simp [countsFor, fundsFirst_later huL (hl.trans hv.1.symm) (by omega)]
   unfold fundSum
   rw [drop L1 hu1, drop L0 hu0]
-  have hcongr : (L1.filter (fun v => !later z v)).filter
-      (fun v => v.tx.accounts.contains a && contiguous L1 w v && fundsFirst L1 v u) =
-      (L1.filter (fun v => !later z v)).filter
-      (fun v => v.tx.accounts.contains a && contiguous L0 w v && fundsFirst L0 v u) := by
+  have hcongr : (L1.filter (fun v => !later z v)).filter (countsFor L1 w a u) =
+      (L1.filter (fun v => !later z v)).filter (countsFor L0 w a u) := by
     apply List.filter_congr
     intro v hv
     simp only [List.mem_filter, Bool.not_eq_eq_eq_not, Bool.not_true] at hv
     have hav : arrival L1 v = arrival L0 v := by unfold arrival; rw [h.prefixes v hv.1 hv.2]
-    simp only [fundsFirst, hav, harr, contiguous_of_prefix (w := w) (h.prefixes v hv.1 hv.2)]
+    simp only [countsFor, h.prefixes v hv.1 hv.2, fundsFirst, hav, harr,
+      contiguous_of_prefix (w := w) (h.prefixes v hv.1 hv.2)]
   rw [hcongr]
   exact sum_le_of_sublist ((h.sub.filter _).map _)
 
@@ -197,7 +195,11 @@ theorem Victims.evict (hw : x.Wf) {vs : List Nat} (h : x.Victims vs) {v : Entry}
         exact Or.inr (Or.inr ⟨u, hu, ⟨hl.trans hl', by omega⟩, hu', rfl⟩)
       · exact hfreed _ hu'
 
-/-- The scan only takes transactions outside the newcomer's lane. -/
+theorem eligible_away {e : Entry} (h : x.eligible e = true) : x.away e := by
+  simp [eligible] at h
+  exact h.imp_right And.right
+
+/-- The scan only takes transactions outside the newcomer's lane prefix. -/
 theorem Victims.scan (hw : x.Wf) :
     ∀ (l : List Entry) (b : Nat) (vs vs' : List Nat), (∀ e ∈ l, e ∈ x.es) → x.Victims vs →
       x.scan l b vs = .ok vs' → x.Victims vs'
@@ -212,10 +214,7 @@ theorem Victims.scan (hw : x.Wf) :
     split at h
     · exact Victims.scan hw rest _ _ _ hrest hv h
     rename_i hskip
-    have ha : x.away e := by
-      left
-      simp only [Bool.or_eq_true, beq_iff_eq, not_or] at hskip
-      exact hskip.2
+    have ha : x.away e := eligible_away (by simp at hskip; exact hskip.2)
     dsimp only at h
     split at h
     · exact Victims.scan hw rest _ _ _ hrest hv h

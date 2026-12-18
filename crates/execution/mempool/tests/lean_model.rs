@@ -9,7 +9,7 @@
 //! build it with `lake build` and set `MEMPOOL_LEAN_MODEL` to `.lake/build/bin/mempool-model`.
 //!
 //! The inputs cover the model's scope: predicates on balances, nonces, storage slots (whole
-//! words and byte fields) and block number, predicates that always hold, nonce channels whose
+//! words, flag bits and byte fields) and block number, predicates that always hold, nonce channels whose
 //! words stay below `2^64`, and pool resyncs. After each input the pool also audits its own indexes.
 //! Some transactions reach the edges of the values the model covers ([`Boundary`]): fees around
 //! the rank clamp, funded by a balance far above them, a gas limit of one and a nonce one below
@@ -1064,11 +1064,11 @@ proptest! {
     }
 }
 
-/// A field at the edges of the word: the whole word, its lowest or highest byte, or any run of
-/// whole bytes.
+/// A flag or byte range, including both edges of the word.
 fn field() -> impl Strategy<Value = Field> {
     prop_oneof![
         Just(Field::FULL),
+        any::<u8>().prop_map(|bit| Field::new(bit, 1).unwrap()),
         Just(Field::new(0, 8).unwrap()),
         Just(Field::new(248, 8).unwrap()),
         (0..32u8, 1..=32u16).prop_filter_map("a run of bytes in the word", |(offset, width)| {
@@ -1216,15 +1216,12 @@ const fn admit(
     })
 }
 
-/// A lane suffix counts toward the eviction scan. The newcomer, Ready on sender 3's empty nonce,
-/// needs pool room in a full regular budget. Sender 2's Parked nonce 1 is evicted with its
-/// validity successor, which is not enough, and the next candidate, sender 2's Ready nonce 0,
-/// would bring a suffix of three, more than the scan of six has left: it is passed over. Only the
-/// crowded random cases reach this, and this one keeps it pinned.
+/// A Ready gap filler needs room from its own successors and a second lane. A suffix
+/// already freed by a previous pick must not consume the scan budget twice.
 #[test]
 #[ignore = "needs the Lean model: run lean/mempool/check.sh"]
 fn eviction_scan_counts_lane_suffixes() {
-    run(
+    let (admissions, _) = run(
         config(),
         vec![
             admit(3, 2, 1, 0, 21_000, 50, Vec::new()),
@@ -1234,10 +1231,11 @@ fn eviction_scan_counts_lane_suffixes() {
             admit(2, 3, 1, 0, 0, 50, vec![(0, Op::Lt, 1)]),
             admit(1, 0, 11, 1, 0, 213, Vec::new()),
             admit(3, 3, 1, 0, 21_000, 273, Vec::new()),
-            admit(3, 0, 10, 0, 21_000, 196, Vec::new()),
+            admit(3, 0, 10, 0, 21_000, 600, Vec::new()),
         ],
     )
     .unwrap();
+    assert_eq!(admissions.last(), Some(&Admission::Held));
 }
 
 /// A long lane suffix does not shield the cheaper victims behind it. With a scan of three and an
@@ -1289,31 +1287,32 @@ fn always_true_predicate_is_charged() {
     assert_eq!(admissions[1], Admission::Held);
 }
 
+const fn sponsored(sender: usize, nonce: u64, max_fee_per_gas: u128, value: u64) -> Action {
+    Action::Admit(AdmitSpec {
+        sender,
+        payer: Some(3),
+        nonce,
+        channel: None,
+        one_time_id: None,
+        window: None,
+        max_fee_per_gas,
+        max_priority_fee_per_gas: 1,
+        gas: 10_000,
+        value,
+        coinbase_tip: 0,
+        size: 100,
+        l1: 0,
+        predicates: Vec::new(),
+        stale: false,
+        boundary: None,
+    })
+}
+
 /// Sender 3 pays for both transactions. The first could spend the entire balance but has a
 /// nonce gap. Its charge must not keep the second transaction from becoming Ready.
 #[test]
 #[ignore = "needs the Lean model: run lean/mempool/check.sh"]
 fn gapped_sponsored_tx_does_not_freeze_payer() {
-    let sponsored = |sender: usize, nonce: u64, max_fee_per_gas: u128| {
-        Action::Admit(AdmitSpec {
-            sender,
-            payer: Some(3),
-            nonce,
-            channel: None,
-            one_time_id: None,
-            window: None,
-            max_fee_per_gas,
-            max_priority_fee_per_gas: 1,
-            gas: 10_000,
-            value: 0,
-            coinbase_tip: 0,
-            size: 100,
-            l1: 0,
-            predicates: Vec::new(),
-            stale: false,
-            boundary: None,
-        })
-    };
     let fund_payer = Action::Block(BlockSpec {
         balances: vec![(3, 1)],
         bumps: Vec::new(),
@@ -1325,9 +1324,43 @@ fn gapped_sponsored_tx_does_not_freeze_payer() {
         one_time_ids: Vec::new(),
     });
     let (admissions, ready) =
-        run(config(), vec![fund_payer, sponsored(1, 2, 100), sponsored(2, 1, 50)]).unwrap();
+        run(config(), vec![fund_payer, sponsored(1, 2, 100, 0), sponsored(2, 1, 50, 0)]).unwrap();
     assert_eq!(admissions, [Admission::Held; 2]);
     assert_eq!(ready, BTreeMap::from([(0, false), (1, true)]));
+}
+
+/// A sender shortfall, a base fee increase or a future window blocks sender 1's head. Its
+/// payable successor must also release payer 3's balance for sender 2.
+#[test]
+#[ignore = "needs the Lean model: run lean/mempool/check.sh"]
+fn blocked_prefix_releases_sponsor() {
+    for (balance, base_fee_per_gas, future) in [(0, 10, false), (3, 30, false), (3, 10, true)] {
+        let mut head = sponsored(1, 1, 20, 1);
+        if future && let Action::Admit(spec) = &mut head {
+            spec.window = Some((3, None));
+        }
+        let (admissions, ready) = run(
+            config(),
+            vec![
+                head,
+                sponsored(1, 2, 80, 0),
+                sponsored(2, 1, 100, 0),
+                Action::Block(BlockSpec {
+                    balances: vec![(1, balance), (3, 1)],
+                    bumps: Vec::new(),
+                    include: false,
+                    storage: Vec::new(),
+                    channels: Vec::new(),
+                    code: None,
+                    base_fee_per_gas,
+                    one_time_ids: Vec::new(),
+                }),
+            ],
+        )
+        .unwrap();
+        assert_eq!(admissions, [Admission::Held; 3]);
+        assert_eq!(ready, BTreeMap::from([(0, false), (1, false), (2, true)]));
+    }
 }
 
 /// A max fee at the `u128` limit is replaced by an equal one: the bump a replacement needs

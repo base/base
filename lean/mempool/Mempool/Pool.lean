@@ -60,7 +60,7 @@ def Key.isState : Key → Bool
   | _ => false
 
 /-- What a condition reads of its key's value: `width` bits from bit `offset`, as an unsigned
-number. A storage predicate can read one run of whole bytes of its word. Every other key is read
+number. A storage predicate can read one bit or a run of whole bytes of its word. Every other key is read
 whole. -/
 structure Field where
   offset : Nat
@@ -370,16 +370,32 @@ def contiguous (es : List Entry) (w : World) (e : Entry) : Bool :=
 def fundsFirst (es : List Entry) (u e : Entry) : Bool :=
   decide (arrival es u < arrival es e) || (arrival es u == arrival es e && decide (u.nonce ≤ e.nonce))
 
-/-- What `a` must cover for `e`: every pooled charge on `a` up to `e` in funding order, of the
-transactions with no nonce gap ahead. One behind a gap cannot execute, so it holds none of `a`'s
-balance. -/
-def fundSum (es : List Entry) (w : World) (a : Addr) (e : Entry) : Nat :=
-  ((es.filter (fun u => u.tx.accounts.contains a && contiguous es w u && fundsFirst es u e)).map
-    (fun u => cost u.tx w.env a)).sum
 
 /-- Each condition with whether it holds now. -/
 def live (w : World) (e : Entry) : List (Condition × ConditionKind × Bool) :=
   e.tx.conditions.map (fun (p, k) => (p, k, p.holds (w.value p.key)))
+
+def belowBaseFee (w : World) (e : Entry) : Bool :=
+  (live w e).any (fun (_, k, h) => k == .maxFee && !h)
+
+/-- The first account that cannot pay for the transaction alone. -/
+def shortfall (w : World) (t : Tx) : Option Addr :=
+  t.accounts.find? (fun a => decide ((w.account a).balance < cost t w.env a))
+
+/-- Check each transaction alone, without deducting earlier reservations. State predicates
+can wake during a build, so they do not release the balance. -/
+def independentlyPayable (w : World) (u : Entry) : Bool :=
+  (live w u).all (fun (c, _, holds) => holds || c.key.isState) && (shortfall w u.tx).isNone
+
+/-- A contiguous transaction always counts its own charge. It reserves ahead of others only
+when its lane prefix meets all block conditions and can pay each charge in isolation. -/
+def countsFor (es : List Entry) (w : World) (a : Addr) (e u : Entry) : Bool :=
+  u.tx.accounts.contains a && contiguous es w u && fundsFirst es u e &&
+    (u.hash == e.hash || (lanePrefix es u).all (independentlyPayable w))
+
+/-- What `a` must cover for `e`: prior reservations plus `e`'s own charge. -/
+def fundSum (es : List Entry) (w : World) (a : Addr) (e : Entry) : Nat :=
+  ((es.filter (countsFor es w a e)).map (fun u => cost u.tx w.env a)).sum
 
 structure Waits where
   belowBaseFee : Bool
@@ -388,7 +404,7 @@ structure Waits where
   deriving DecidableEq, Repr
 
 def waits (es : List Entry) (w : World) (e : Entry) : Waits where
-  belowBaseFee := (live w e).any (fun (_, k, h) => k == .maxFee && !h)
+  belowBaseFee := belowBaseFee w e
   -- A transaction behind a nonce gap never waits for funds.
   funds := contiguous es w e &&
     e.tx.accounts.any (fun a => decide ((w.account a).balance < fundSum es w a e))
@@ -540,6 +556,16 @@ def minCoinbasePaymentPerGas (x : Ctx) (e : Entry) : Option Nat :=
     some needed.natAbs
   else none
 
+/-- Only a Ready newcomer can displace its own successors. Never remove its prefix. -/
+def eligible (x : Ctx) (e : Entry) : Bool :=
+  e.lane != x.t.lane || (x.sN.ready && decide (x.t.nonce < e.nonce))
+
+/-- Count only additional removals, across both budgets. Victims are suffix-closed, and a
+replacement cannot follow an eligible victim, so this stops charging at the first freed entry. -/
+def remaining (x : Ctx) (e : Entry) (vs : List Nat) : Nat :=
+  ((x.es.filter (fun u => u.lane == e.lane && decide (e.nonce < u.nonce))).filter
+    (fun u => !x.freed vs u.hash)).length
+
 /-- Eviction from the bottom of the newcomer's budget, each victim strictly below the newcomer,
 every entry looked at counting toward the scan. A victim whose lane suffix does not fit the scan
 left is passed over. A refusal carries its minimum coinbase payment per gas. -/
@@ -548,9 +574,9 @@ def scan (x : Ctx) : List Entry → Nat → List Nat → Except (Option Nat) (Li
   | e :: rest, budget, vs =>
     if budget = 0 then .error none
     else if !decide ((x.st e).lt x.sN) then .error (x.minCoinbasePaymentPerGas e)
-    else if x.freed vs e.hash || e.lane == x.t.lane then x.scan rest (budget - 1) vs
+    else if x.freed vs e.hash || !x.eligible e then x.scan rest (budget - 1) vs
     else
-      let more := (x.es.filter (fun u => u.lane == e.lane && decide (e.nonce < u.nonce))).length
+      let more := x.remaining e vs
       if budget - 1 < more then x.scan rest (budget - 1) vs
       else
         let vs' := x.evict e vs
@@ -603,9 +629,6 @@ def expirySource (w : World) (t : Tx) : ExpirySource :=
   else .predicate (t.predicates.findIdx fun p =>
     (p.conditions.getD []).any (fun q => q.expired (w.value q.key)))
 
-/-- The first account that cannot pay for the transaction alone. -/
-def shortfall (w : World) (t : Tx) : Option Addr :=
-  t.accounts.find? (fun a => decide ((w.account a).balance < cost t w.env a))
 
 /-- Both minimum fees when the newcomer would replace a pooled transaction for too little. -/
 def underpriced (c : Config) (p : Pool) (t : Tx) : Option (Nat × Nat) := do

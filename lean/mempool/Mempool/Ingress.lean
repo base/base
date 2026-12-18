@@ -150,9 +150,10 @@ structure Ing where
   verdict : Nat → Option Res
   holders : Nat → Nat → Bool
 
-/-- The ingress before any submission: replica `j` may lead when `mayLead j`. -/
+/-- A new ingress cannot know which deliveries its predecessor missed. Its first call to
+each replica must carry a gap, even if the call is a ping. -/
 def init (n cap : Nat) (mayLead : Nat → Bool) : Ing :=
-  { n, cap, rep := fun j => { mayLead := mayLead j }, leader := none, subs := [],
+  { n, cap, rep := fun j => { mayLead := mayLead j, gap := true, owedNext := true }, leader := none, subs := [],
     verdict := fun _ => none, holders := fun _ _ => false }
 
 /-- `Replica::send`: the item fits in the outbox, or the replica misses it. -/

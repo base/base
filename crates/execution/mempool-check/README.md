@@ -67,7 +67,7 @@ compressed size. It holds its predicates once: the pool derives its conditions f
 
 The check converts each `SubmittedPredicate` to the pool's `Predicate` after validating its
 storage mask and value, if present. The pool derives conditions from these predicates. A
-storage mask must be one run of whole bytes, as compilers lay out storage. Predicates must expire (`Validity::check_expiry`): one
+storage mask must select a single bit or a run of whole bytes. Predicates must expire (`Validity::check_expiry`): one
 bounds the block number from above, and the tightest bound is neither before the next block
 nor more than `Validity::MAX_EXPIRY_SECS` (60 s) of blocks after it. Each refusal of a
 predicate (`ValidityError`) names its position and, for an expiry, the last block it can hold at.

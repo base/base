@@ -63,7 +63,7 @@ impl KeyWakeables {
 
     /// Removes and returns the transactions whose condition a write from `old` to `new` makes
     /// true and that were set by `max_seq`. It visits each field filed under the key (at most
-    /// 528, see [`base_mempool::Field`]) and the conditions the write flips.
+    /// 784, see [`base_mempool::Field`]) and the conditions the write flips.
     ///
     /// A flipped record set after `max_seq` is removed without being returned: the build never
     /// wakes it, so later writes need not visit it again.
