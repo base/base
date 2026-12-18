@@ -7,7 +7,7 @@
 use alloc::string::String;
 
 use base_common_consensus::EIP1559ParamError;
-use base_common_evm2::{BlockGasLimitExceeded, DaFootprintAboveGasLimit};
+use base_common_evm2::BaseBlockExecutor;
 use base_proof_mpt::TrieNodeError;
 use evm2::registry::HandlerError;
 use thiserror::Error;
@@ -177,15 +177,10 @@ impl ExecutorError {
     /// propagate as a hard halt instead.
     pub fn is_deposit_only_retryable(&self) -> bool {
         match self {
-            Self::ExecutionError(HandlerError::Database(_) | HandlerError::Fatal(_)) => false,
-            Self::ExecutionError(error @ HandlerError::External(_)) => {
-                error.external_ref::<BlockGasLimitExceeded>().is_some()
-                    || error.external_ref::<DaFootprintAboveGasLimit>().is_some()
-            }
+            Self::ExecutionError(error) => BaseBlockExecutor::is_tx_validation_error(error),
             Self::BlockGasLimitExceeded
             | Self::UnsupportedTransactionType(_)
-            | Self::Recovery(_)
-            | Self::ExecutionError(_) => true,
+            | Self::Recovery(_) => true,
             _ => false,
         }
     }
@@ -238,6 +233,11 @@ impl From<EIP1559ParamError> for ExecutorError {
 
 #[cfg(test)]
 mod tests {
+    use base_common_evm2::{
+        BaseTimeTransitionError, BaseTxSimulationInBlock, BlockGasLimitExceeded,
+        CumulativeGasOverflow, DaFootprintAboveGasLimit, NonceOverflow, PreExecutionError,
+    };
+
     use super::*;
 
     #[test]
@@ -254,6 +254,7 @@ mod tests {
                 transaction_da_footprint: 100,
                 available_block_da_footprint: 50,
             })),
+            ExecutorError::ExecutionError(HandlerError::external(NonceOverflow)),
             ExecutorError::Recovery(Default::default()),
         ];
 
@@ -272,6 +273,15 @@ mod tests {
             // Witness-level / prover-influenced — must not trigger silent recovery.
             ExecutorError::TrieDBError(TrieDBError::Provider("missing preimage".to_string())),
             ExecutorError::ExecutionError(HandlerError::external(TrieDBError::MissingAccountInfo)),
+            // Block-level and internal executor errors — not per-tx validity issues.
+            ExecutorError::ExecutionError(HandlerError::external(
+                PreExecutionError::MissingParentBeaconBlockRoot,
+            )),
+            ExecutorError::ExecutionError(HandlerError::external(CumulativeGasOverflow)),
+            ExecutorError::ExecutionError(HandlerError::external(BaseTxSimulationInBlock)),
+            ExecutorError::ExecutionError(HandlerError::external(
+                BaseTimeTransitionError::MissingProxy,
+            )),
             // Executor lifecycle issues are not per-tx-validity issues.
             ExecutorError::MissingExecutor,
         ];
