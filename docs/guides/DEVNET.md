@@ -70,7 +70,5 @@ block gas limits. Every attempt needs a fresh datadir pair. Running it:
 ## Tests
 
 - [TESTING.md](TESTING.md): system tests against the Docker devnet (`just devnet tests`).
-- [acceptance/README.md](../../acceptance/README.md): TOML scenarios that provision their own Docker
-  devnet; stop any running devnet first.
 - [STANDALONE_PROVING.md](STANDALONE_PROVING.md): the prover stack, which the Docker devnet does not
   include.
