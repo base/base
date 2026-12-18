@@ -10,7 +10,6 @@ exclude = [".github/"]
 resolver = "2"
 exclude = ["actions/fixtures", "crates/proof/zk/programs"]
 members = [
-  "acceptance",
   "actions/*",
   "bin/[a-o]*",
   "bin/[q-z]*",
@@ -223,7 +222,6 @@ base-execution-base-tx-rpc-node = { path = "crates/execution/base-tx-rpc-node" }
 base-execution-base-tx = { path = "crates/execution/base-tx", default-features = false }
 
 # Infra
-base-acceptance = { path = "acceptance" }
 basectl-cli = { path = "crates/infra/basectl" }
 base-fee-jobs = { path = "crates/infra/fee-jobs" }
 base-sidecrush = { path = "crates/infra/sidecrush" }
