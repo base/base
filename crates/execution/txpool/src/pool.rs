@@ -275,7 +275,11 @@ where
             protocol_admission_lock: Arc::new(Mutex::new(B256Set::default())),
             reconcile_backlog: Arc::default(),
         };
-        pool.sync_base_fee();
+        {
+            let _admission_guard = pool.protocol_admission_lock.lock();
+            let base_fee = pool.protocol_pool.block_info().pending_basefee;
+            pool.sync_base_fee(base_fee);
+        }
         pool
     }
 
@@ -285,10 +289,16 @@ where
             .with_protocol_nonce_lanes()
     }
 
-    /// Gives the lane stores the protocol pool's pending base fee, which ranks
-    /// their eviction candidates.
-    fn sync_base_fee(&self) {
-        let base_fee = self.protocol_pool.block_info().pending_basefee;
+    /// Gives the lane stores `base_fee`, which ranks their eviction candidates.
+    ///
+    /// Runs under `protocol_admission_lock` before the protocol pool adopts the
+    /// fee, so an admission never evicts against fee groups the pending block
+    /// has replaced.
+    fn sync_base_fee(&self, base_fee: u64) {
+        debug_assert!(
+            self.protocol_admission_lock.is_locked(),
+            "base fee sync runs under the admission lock"
+        );
         for store in self.lane_stores() {
             store.pool.write().set_base_fee(base_fee);
         }
@@ -305,7 +315,11 @@ where
     #[must_use]
     pub fn with_validity_pool_limits(self, limits: ValidityPoolLimits) -> Self {
         *self.validity.pool.write() = Self::validity_pool(self.protocol_pool.config(), limits);
-        self.sync_base_fee();
+        {
+            let _admission_guard = self.protocol_admission_lock.lock();
+            let base_fee = self.protocol_pool.block_info().pending_basefee;
+            self.sync_base_fee(base_fee);
+        }
         self
     }
 
@@ -2716,8 +2730,11 @@ where
     type Block = <TransactionValidationTaskExecutor<BaseTransactionValidator<Client, T, Evm>> as TransactionValidator>::Block;
 
     fn set_block_info(&self, info: BlockInfo) {
+        {
+            let _admission_guard = self.protocol_admission_lock.lock();
+            self.sync_base_fee(info.pending_basefee);
+        }
         self.protocol_pool.set_block_info(info);
-        self.sync_base_fee();
     }
 
     fn on_canonical_state_change(
@@ -2793,9 +2810,9 @@ where
             for hash in &mined_transactions {
                 block_expiry.remove(hash);
             }
+            self.sync_base_fee(update.pending_block_base_fee);
         }
         self.protocol_pool.on_canonical_state_change(update);
-        self.sync_base_fee();
         self.validity
             .pool
             .write()
@@ -10791,6 +10808,188 @@ mod tests {
             ValidityPoolFullReason::PriorityFeeTooLow { min_priority_fee_per_gas: 10_001 }
         );
         assert_store(&pool, incumbent, PoolStore::Validity);
+    }
+
+    const FEE_SYNC_OLD_BASE_FEE: u64 = 3_000;
+    const FEE_SYNC_NEW_BASE_FEE: u64 = 1_000;
+
+    /// Builds a two-slot validity pool holding a gapless fee-capped victim and a
+    /// nonce-gapped higher-fee entry, both queued at the old pending base fee.
+    async fn validity_pool_with_fee_capped_victim_and_gapped_entry()
+    -> (IntegrationPool, MockEthProvider<BasePrimitives, Arc<BaseChainSpec>>, TxHash, TxHash) {
+        let (pool, client) = build_integration_pool();
+        let pool = pool.with_validity_pool_limits(ValidityPoolLimits::inherit().with_max_txs(2));
+        let victim_signer = funded_signer(&client);
+        let gapped_signer = funded_signer(&client);
+        let victim = add(&pool, validity_1559(&victim_signer, 0, 2_000)).await;
+        let gapped = add(&pool, validity_1559(&gapped_signer, 1, 9_000)).await;
+        pool.set_block_info(BlockInfo {
+            pending_basefee: FEE_SYNC_OLD_BASE_FEE,
+            ..pool.block_info()
+        });
+        assert_store(&pool, victim, PoolStore::Validity);
+        assert_store(&pool, gapped, PoolStore::Validity);
+        (pool, client, victim, gapped)
+    }
+
+    /// Admits a pre-validated `newcomer` while a fee update is stalled on
+    /// `sidecar`. The caller holds the sidecar lock and `maintenance` is waiting
+    /// on it, so the admission runs in the fee-update window.
+    fn admit_validity_newcomer_while_fee_sync_stalled(
+        pool: &IntegrationPool,
+        sidecar: parking_lot::RwLockWriteGuard<'_, TwoDNoncePool<BasePooledTransaction>>,
+        validated: TransactionValidationOutcome<BasePooledTransaction>,
+        balance_epoch: u64,
+        maintenance: std::thread::JoinHandle<()>,
+    ) {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let admission = {
+            let pool = pool.clone();
+            std::thread::spawn(move || {
+                started_tx.send(()).unwrap();
+                let result = pool.add_validated_lane_transaction(
+                    PoolStore::Validity,
+                    validated,
+                    TransactionOrigin::External,
+                    balance_epoch,
+                );
+                done_tx.send(result).unwrap();
+            })
+        };
+        started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut result = None;
+        loop {
+            if let Ok(finished) = done_rx.try_recv() {
+                result = Some(finished);
+                break;
+            }
+            if pool.protocol_admission_lock.is_locked() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the admission never reached the admission lock");
+            std::thread::yield_now();
+        }
+        // Let the stalled fee update finish now that the admission has either
+        // entered its critical section or is waiting on the admission lock.
+        drop(sidecar);
+        let result =
+            result.unwrap_or_else(|| done_rx.recv_timeout(Duration::from_secs(10)).unwrap());
+        admission.join().unwrap();
+        maintenance.join().unwrap();
+        result.expect("the newcomer must be admitted");
+    }
+
+    /// Regression test for the fee-sync race: previously a canonical update
+    /// published a lower pending base fee before reranking the lane stores, so
+    /// a validity admission interleaving in that window could evict with stale
+    /// fee groups.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn canonical_base_fee_sync_serializes_validity_admission() {
+        let (pool, client, victim, gapped) =
+            validity_pool_with_fee_capped_victim_and_gapped_entry().await;
+        let mined_signer = funded_signer(&client);
+        let mined =
+            add(&pool, self_paid_eoa_base_tx(&mined_signer, U256::from(1), 0, 0, 10_000)).await;
+        assert!(in_sidecar_pool(&pool, mined));
+        let newcomer = validity_1559(&funded_signer(&client), 0, 10_000);
+        let newcomer_hash = *newcomer.hash();
+        let balance_epoch = pool.validity.pool.read().balance_epoch();
+        let validated =
+            pool.validator().validate_transaction(TransactionOrigin::External, newcomer).await;
+        assert!(validated.is_valid(), "the newcomer must validate before the race");
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let reth_pool = pool.protocol_pool.inner().get_pool_data();
+        let block = SealedBlock::seal_slow(BaseBlock {
+            header: alloy_consensus::Header {
+                number: 1,
+                gas_limit: pool.block_info().block_gas_limit,
+                timestamp: INTEGRATION_POOL_NOW_SECS + 2,
+                ..Default::default()
+            },
+            body: Default::default(),
+        });
+        let maintenance = {
+            let pool = pool.clone();
+            std::thread::spawn(move || {
+                pool.on_canonical_state_change(CanonicalStateUpdate {
+                    new_tip: &block,
+                    pending_block_base_fee: FEE_SYNC_NEW_BASE_FEE,
+                    pending_block_blob_fee: None,
+                    changed_accounts: Vec::new(),
+                    mined_transactions: vec![mined],
+                    update_kind: PoolUpdateKind::Commit,
+                });
+            })
+        };
+        while in_sidecar_pool(&pool, mined) || in_validity_pool(&pool, mined) {
+            assert!(Instant::now() < deadline, "the mined transaction was not pruned");
+            std::thread::yield_now();
+        }
+        // Wait for the canonical update's early lock-holding section to finish;
+        // reth's read guard then keeps maintenance stalled before the fee is
+        // published, so the sidecar lock below stalls it right after publication.
+        while pool.protocol_admission_lock.is_locked() {
+            assert!(Instant::now() < deadline, "the early canonical section did not finish");
+            std::thread::yield_now();
+        }
+        let sidecar = pool.sidecar.pool.write();
+        drop(reth_pool);
+        while pool.protocol_pool.block_info().pending_basefee != FEE_SYNC_NEW_BASE_FEE {
+            assert!(Instant::now() < deadline, "the new pending base fee was not published");
+            std::thread::yield_now();
+        }
+
+        admit_validity_newcomer_while_fee_sync_stalled(
+            &pool,
+            sidecar,
+            validated,
+            balance_epoch,
+            maintenance,
+        );
+        assert_store(&pool, victim, PoolStore::Validity);
+        assert_gone(&pool, gapped);
+        assert_store(&pool, newcomer_hash, PoolStore::Validity);
+    }
+
+    /// Regression test for the same prior fee-sync window in `set_block_info`;
+    /// it must also serialize validity admission with the lane-store fee update.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn block_info_base_fee_sync_serializes_validity_admission() {
+        let (pool, client, victim, gapped) =
+            validity_pool_with_fee_capped_victim_and_gapped_entry().await;
+        let newcomer = validity_1559(&funded_signer(&client), 0, 10_000);
+        let newcomer_hash = *newcomer.hash();
+        let balance_epoch = pool.validity.pool.read().balance_epoch();
+        let validated =
+            pool.validator().validate_transaction(TransactionOrigin::External, newcomer).await;
+        assert!(validated.is_valid(), "the newcomer must validate before the race");
+        let info = BlockInfo { pending_basefee: FEE_SYNC_NEW_BASE_FEE, ..pool.block_info() };
+        let sidecar = pool.sidecar.pool.write();
+        let maintenance = {
+            let pool = pool.clone();
+            std::thread::spawn(move || pool.set_block_info(info))
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while pool.protocol_pool.block_info().pending_basefee != FEE_SYNC_NEW_BASE_FEE
+            && !pool.protocol_admission_lock.is_locked()
+        {
+            assert!(Instant::now() < deadline, "the fee update did not reach its publication");
+            std::thread::yield_now();
+        }
+
+        admit_validity_newcomer_while_fee_sync_stalled(
+            &pool,
+            sidecar,
+            validated,
+            balance_epoch,
+            maintenance,
+        );
+        assert_store(&pool, victim, PoolStore::Validity);
+        assert_gone(&pool, gapped);
+        assert_store(&pool, newcomer_hash, PoolStore::Validity);
     }
 
     /// Commits block 1 mining `mined` while canonical maintenance is stalled inside reth's own
