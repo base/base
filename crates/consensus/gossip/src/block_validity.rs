@@ -9,7 +9,7 @@ use base_common_genesis::{BaseFeature, RollupConfig};
 use base_common_rpc_types_engine::{
     BaseExecutionPayload, BaseExecutionPayloadV4, BasePayloadError, NetworkPayloadEnvelope,
 };
-use base_protocol::{BaseTimeScheduleError, BaseTimeUpdateTx};
+use base_protocol::{BaseTimeScheduleError, BaseTimeUpdateTx, FromBlockError, L2BlockInfo};
 use libp2p::gossipsub::MessageAcceptance;
 
 use super::BlockHandler;
@@ -54,6 +54,9 @@ pub enum BlockInvalidError {
     /// The block timestamp does not match the absolute Denim schedule.
     #[error(transparent)]
     InvalidBaseTimeSchedule(#[from] BaseTimeScheduleError),
+    /// The block's L1 origin and sequence number cannot be read from its L1-info deposit.
+    #[error(transparent)]
+    InvalidL2BlockInfo(#[from] FromBlockError),
     /// The block has an invalid parent beacon block root.
     #[error("Payload is on v3+ topic, but has empty parent beacon root")]
     ParentBeaconRoot,
@@ -152,6 +155,7 @@ impl BlockHandler {
                     BlockInvalidError::InvalidBlock(_)
                     | BlockInvalidError::BaseFeePerGasOverflow(_) => "invalid_block",
                     BlockInvalidError::InvalidBaseTimeSchedule(_) => "invalid_base_time_schedule",
+                    BlockInvalidError::InvalidL2BlockInfo(_) => "invalid_l2_block_info",
                     BlockInvalidError::ParentBeaconRoot => "parent_beacon_root",
                     BlockInvalidError::BlobGasUsed => "blob_gas_used",
                     BlockInvalidError::ExcessBlobGas => "excess_blob_gas",
@@ -219,7 +223,10 @@ impl BlockHandler {
         // CHECK: The payload is valid for the specific version of this block.
         self.validate_version_specific_payload(envelope)?;
 
-        // Reject invalid schedules before gossip acceptance, forwarding, or recording as seen.
+        // Before gossip acceptance, forwarding, or recording as seen, reject blocks the engine
+        // refuses to import: the first transaction must be a decodable L1-info deposit, and the
+        // timestamp must follow the Denim schedule.
+        L2BlockInfo::from_block_and_genesis(&block, &self.rollup_config.genesis)?;
         BaseTimeUpdateTx::validate_block_timestamp(
             &self.rollup_config,
             &block.body.transactions,
@@ -332,18 +339,25 @@ impl BlockHandler {
 pub(crate) mod tests {
 
     use alloy_chains::Chain;
-    use alloy_consensus::{Block, EMPTY_OMMER_ROOT_HASH};
+    use alloy_consensus::{Block, EMPTY_OMMER_ROOT_HASH, Signed, TxEip1559};
     use alloy_eips::{eip2718::Encodable2718, eip4895::Withdrawal};
     use alloy_primitives::{Address, B256, Bytes, Signature};
     use alloy_rlp::BufMut;
     use alloy_rpc_types_engine::{ExecutionPayloadV1, ExecutionPayloadV2, ExecutionPayloadV3};
     use arbitrary::{Arbitrary, Unstructured};
-    use base_common_consensus::BaseTxEnvelope;
+    use base_common_consensus::{BaseTxEnvelope, TxDeposit};
     use base_common_genesis::RollupConfig;
     use base_common_rpc_types_engine::{BaseExecutionPayload, BaseExecutionPayloadV4, PayloadHash};
+    use base_protocol::L1BlockInfoBedrock;
     use rstest::{fixture, rstest};
 
     use super::*;
+
+    /// A decodable L1-info deposit, as every non-genesis L2 block starts with.
+    pub fn l1_info_deposit() -> BaseTxEnvelope {
+        TxDeposit { input: L1BlockInfoBedrock::default().encode_calldata(), ..Default::default() }
+            .into()
+    }
 
     fn valid_block() -> Block<BaseTxEnvelope> {
         // Simulate some random data
@@ -356,6 +370,7 @@ pub(crate) mod tests {
 
         // Generate a random instance of MyStruct
         let mut block: Block<BaseTxEnvelope> = Block::arbitrary_take_rest(u).unwrap();
+        block.body.transactions.insert(0, l1_info_deposit());
 
         let transactions: Vec<Bytes> =
             block.body.transactions().map(|tx| tx.encoded_2718().into()).collect();
@@ -525,6 +540,61 @@ pub(crate) mod tests {
         prepare(&mut envelope, &mut handler);
         let result = handler.block_valid(&envelope);
         assert!(expected(&result), "unexpected validation result: {result:?}");
+    }
+
+    /// A signed, correctly hashed block the engine cannot import must not be accepted.
+    #[rstest]
+    #[case::l1_info_deposit(vec![l1_info_deposit()], |result: &Result<(), BlockInvalidError>| result.is_ok())]
+    #[case::undecodable_l1_info_calldata(
+        vec![TxDeposit {
+            input: L1BlockInfoBedrock::default().encode_calldata().slice(..36),
+            ..Default::default()
+        }
+        .into()],
+        |result: &Result<(), BlockInvalidError>| matches!(
+            result,
+            Err(BlockInvalidError::InvalidL2BlockInfo(FromBlockError::BlockInfoDecodeError(_)))
+        )
+    )]
+    #[case::first_transaction_not_a_deposit(
+        vec![Signed::new_unhashed(TxEip1559::default(), Signature::test_signature()).into()],
+        |result: &Result<(), BlockInvalidError>| matches!(
+            result,
+            Err(BlockInvalidError::InvalidL2BlockInfo(FromBlockError::FirstTxNonDeposit(2)))
+        )
+    )]
+    #[case::no_transactions(
+        vec![],
+        |result: &Result<(), BlockInvalidError>| matches!(
+            result,
+            Err(BlockInvalidError::InvalidL2BlockInfo(FromBlockError::MissingL1InfoDeposit(_)))
+        )
+    )]
+    fn test_first_transaction_must_be_l1_info_deposit(
+        #[from(block_handler)] mut handler: BlockHandler,
+        #[case] transactions: Vec<BaseTxEnvelope>,
+        #[case] expected: fn(&Result<(), BlockInvalidError>) -> bool,
+    ) {
+        let mut block = v4_valid_block();
+        block.body.transactions = transactions;
+        block.header.transactions_root =
+            alloy_consensus::proofs::calculate_transaction_root(&block.body.transactions);
+        let envelope = NetworkPayloadEnvelope {
+            payload: BaseExecutionPayload::V4(
+                BaseExecutionPayloadV4::from_v3_with_withdrawals_root(
+                    ExecutionPayloadV3::from_block_slow(&block),
+                    block.header.withdrawals_root.unwrap(),
+                ),
+            ),
+            signature: Signature::test_signature(),
+            payload_hash: PayloadHash(B256::ZERO),
+            parent_beacon_block_root: block.header.parent_beacon_block_root,
+        };
+
+        let result = handler.block_valid(&envelope);
+        assert!(expected(&result), "unexpected validation result: {result:?}");
+        // Rejected blocks are not recorded as seen, so they cannot suppress a valid one.
+        assert_eq!(handler.seen_hashes.is_empty(), result.is_err());
     }
 
     #[test]

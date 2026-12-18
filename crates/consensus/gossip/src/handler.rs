@@ -224,7 +224,6 @@ mod tests {
     use alloy_eips::eip7685::EMPTY_REQUESTS_HASH;
     use alloy_primitives::{B256, Signature};
     use alloy_rpc_types_engine::{ExecutionPayloadV2, ExecutionPayloadV3};
-    use base_common_consensus::{BaseTxEnvelope, TxDeposit};
     use base_common_genesis::{BaseUpgradeConfig, ChainGenesis, UpgradeConfig};
     use base_common_rpc_types_engine::{BaseExecutionPayload, BaseExecutionPayloadV4, PayloadHash};
     use base_protocol::BaseTimeUpdateTx;
@@ -233,7 +232,7 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::{block_handler, envelope, v2_valid_block, v4_valid_block};
+    use crate::{block_handler, envelope, l1_info_deposit, v2_valid_block, v4_valid_block};
 
     #[test]
     fn topics_retire_after_each_forks_gossip_age_window() {
@@ -378,7 +377,7 @@ mod tests {
         let config = RollupConfig {
             l2_chain_id: Chain::base_mainnet(),
             block_time: 2,
-            genesis: ChainGenesis { l2_time: activation - 2, ..Default::default() },
+            genesis: ChainGenesis { l2_time: activation - 4, ..Default::default() },
             upgrades: UpgradeConfig {
                 isthmus_time: Some(0),
                 base: BaseUpgradeConfig { denim: Some(activation), ..Default::default() },
@@ -388,24 +387,24 @@ mod tests {
         };
 
         for (number, timestamp, millis, valid) in [
-            (0, activation - 2, None, true),
-            (1, activation, Some(0), true),
-            (2, activation, Some(200), true),
-            (3, activation, Some(400), true),
-            (4, activation, Some(600), true),
-            (5, activation, Some(800), true),
-            (6, activation + 1, Some(0), true),
-            (2, activation + 1, Some(200), false),
-            (2, activation - 1, Some(200), false),
-            (2, activation, Some(400), false),
-            (1, activation, None, false),
+            (1, activation - 2, None, true),
+            (2, activation, Some(0), true),
+            (3, activation, Some(200), true),
+            (4, activation, Some(400), true),
+            (5, activation, Some(600), true),
+            (6, activation, Some(800), true),
+            (7, activation + 1, Some(0), true),
+            (3, activation + 1, Some(200), false),
+            (3, activation - 1, Some(200), false),
+            (3, activation, Some(400), false),
             (2, activation, None, false),
+            (3, activation, None, false),
         ] {
             let mut block = template.clone();
             block.header.number = number;
             block.header.timestamp = timestamp;
             block.header.requests_hash = Some(EMPTY_REQUESTS_HASH);
-            block.body.transactions = vec![BaseTxEnvelope::from(TxDeposit::default())];
+            block.body.transactions = vec![l1_info_deposit()];
             if let Some(millis) = millis {
                 block
                     .body
