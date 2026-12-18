@@ -412,7 +412,9 @@ included in the envelope. If they don't match, someone tampered with the payload
 Third, version-specific payload constraints are validated. For example, V3 (Ecotone) and later
 payloads must have a non-empty parent beacon block root and zero blob gas usage. V4 (Isthmus)
 payloads must include a withdrawals root. This step catches blocks that are structurally invalid for
-their protocol version.
+their protocol version. The block's first transaction must also be the L1-info deposit, decodable
+into the block's L1 origin and sequence number, because the engine needs both before it can import
+the block.
 
 Fourth, the handler checks its seen hashes tracking. It maintains a `BTreeMap` keyed by block
 height, with a cache size of 1,000 entries. If more than 5 different blocks have already been stored

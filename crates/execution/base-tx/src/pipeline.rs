@@ -422,8 +422,9 @@ impl TxBasePipeline {
     /// it against the gas limit, then installs the delegation without authenticating the
     /// sender and advances the 2D nonce without validating it, so calls that
     /// read the Nonce Manager see the sequence they would on inclusion. The payer
-    /// balance is not checked. Storage writes land on `sctx`; the caller reverts
-    /// them. Simulation skips chain and time checks and only recovers an open payer.
+    /// balance is not checked, but nonzero fee caps are checked against `base_fee`.
+    /// Storage writes land on `sctx`; the caller reverts them. Simulation skips
+    /// chain and time checks and only recovers an open payer.
     /// A delegation still requires the protocol nonce. As in [`Self::authorize_and_apply`],
     /// gas-free account and persistent slot accesses must warm the EIP-2929 access set
     /// inherited by the calls and each estimation probe.
@@ -459,6 +460,13 @@ impl TxBasePipeline {
             })?,
         };
         TransactionAuthorizer::check(signed).map_err(TxBaseError::invalid)?;
+        // Execution checks the fee caps even without fee charging. Zero caps are
+        // what a request without fee fields simulates at, so, as for a standard
+        // `eth_call`, they are not checked against the base fee.
+        if max_fee != 0 || max_priority != 0 {
+            FeeCheck::validate_fees(max_fee, max_priority, base_fee)
+                .map_err(TxBaseError::invalid)?;
+        }
 
         // 1. Intrinsic gas. It is a pure function of the signed transaction and its
         //    sender, so it equals what execution charges. Estimation does not
@@ -665,6 +673,38 @@ mod tests {
             } else {
                 assert!(matches!(result, Err(TxBaseError::Invalid(_))));
                 assert_eq!(delegate, None);
+            }
+        }
+    }
+
+    /// Simulation rejects the fee caps execution rejects, so `eth_call` and
+    /// `eth_estimateGas` never succeed for a transaction that cannot be included.
+    /// Zero caps, the simulation of a request without fee fields, are not checked.
+    #[test]
+    fn simulation_checks_nonzero_fee_caps_against_the_base_fee() {
+        const BASE_FEE: u128 = 100;
+        let sender = Address::repeat_byte(1);
+        for (max_fee, max_priority, valid) in [
+            (BASE_FEE, 0, true),
+            (BASE_FEE, BASE_FEE, true),
+            (0, 0, true),
+            (BASE_FEE, BASE_FEE + 1, false),
+            (BASE_FEE - 1, 0, false),
+            (0, 1, false),
+        ] {
+            let tx = TxBase {
+                max_fee_per_gas: max_fee,
+                max_priority_fee_per_gas: max_priority,
+                ..tx_with(None, None, vec![])
+            };
+            let signed = TxBaseSigned::new(tx, Bytes::new(), Bytes::new());
+            let mut storage = HashMapStorageProvider::new(LOCAL);
+            let result = StorageCtx::enter(&mut storage, |ctx| {
+                TxBasePipeline::simulate_resolve(ctx, &signed, sender, BASE_FEE, 250_000, None)
+            });
+            assert_eq!(result.is_ok(), valid, "{max_fee}/{max_priority}: {result:?}");
+            if !valid {
+                assert!(matches!(result, Err(TxBaseError::Invalid(_))));
             }
         }
     }

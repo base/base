@@ -164,7 +164,7 @@ impl TxBaseGasEstimator {
     /// client disconnects.
     async fn simulate<Eth>(
         eth_api: &Eth,
-        request: BaseTransactionRequest,
+        mut request: BaseTransactionRequest,
         block_id: BlockId,
         mut overrides: EvmOverrides,
         mode: TxBaseExecutionMode,
@@ -195,6 +195,23 @@ impl TxBaseGasEstimator {
         let rpc_gas_cap = eth_api.call_gas_limit();
         if rpc_gas_cap != 0 {
             gas_cap = gas_cap.min(rpc_gas_cap);
+        }
+
+        // Price an omitted `maxFeePerGas` as standard `eth_call` does (alloy-evm's
+        // `CallFees::ensure_fees`): with a tip, the cap is the simulated block's base
+        // fee plus the tip, so the tip is not checked against a zero cap. A `baseFee`
+        // block override is only applied to the env inside the state closure below,
+        // so it must be honored here explicitly.
+        let fees = request.as_mut();
+        if fees.max_fee_per_gas.is_none()
+            && let Some(tip) = fees.max_priority_fee_per_gas
+        {
+            let base_fee = overrides
+                .block
+                .as_ref()
+                .and_then(|block| block.base_fee)
+                .map_or(evm_env.block_env.basefee, |base_fee| base_fee.saturating_to());
+            fees.max_fee_per_gas = Some(u128::from(base_fee).saturating_add(tip));
         }
 
         let mut sim_tx =

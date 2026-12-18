@@ -331,12 +331,23 @@ fn build_evm2(payer: Address, mode: Mode) -> Evm<'static, BaseEvmTypes> {
 
 /// Like [`build_evm2`], with each of `funded` holding its balance.
 fn build_evm2_funded(funded: &[(Address, U256)], mode: Mode) -> Evm<'static, BaseEvmTypes> {
+    let accounts: Vec<_> = funded
+        .iter()
+        .map(|(address, balance)| {
+            (*address, evm2::AccountInfo { balance: *balance, ..Default::default() })
+        })
+        .collect();
+    build_evm2_with_accounts(&accounts, mode)
+}
+
+/// Like [`build_evm2_funded`], seeding arbitrary account metadata for each entry in `accounts`.
+fn build_evm2_with_accounts(
+    accounts: &[(Address, evm2::AccountInfo)],
+    mode: Mode,
+) -> Evm<'static, BaseEvmTypes> {
     let mut db = InMemoryDB::default();
-    for (address, balance) in funded {
-        db.insert_account_info(
-            address,
-            evm2::AccountInfo { balance: *balance, ..Default::default() },
-        );
+    for (address, info) in accounts {
+        db.insert_account_info(address, info.clone());
     }
     for (address, code) in contracts() {
         let code = Some(Evm2Bytecode::new_legacy(code));
@@ -555,4 +566,48 @@ fn rejected_tx_discards_pre_call_writes() {
     assert!(result.status);
     assert!(result.logs.is_empty(), "the sender has no delegated code");
     assert_eq!(info(&mut evm, sender).nonce, 1);
+}
+
+/// Sponsored Base transactions on 2D and nonce-free channels neither bump the sender's protocol
+/// nonce nor debit the sender for fees. `consume_sender_nonce` must still touch the sender so
+/// empty senders are pruned under EIP-161 at commit, matching REVM.
+#[test]
+fn sponsored_tx_touches_sender_on_all_nonce_channels() {
+    let sender = eoa_address(&Case::sender_key());
+    let payer = eoa_address(&Case::payer_key());
+    let balance = U256::from(10u128.pow(18));
+
+    let mode = Mode::Verified { fee_charge: true };
+    let payer_info = evm2::AccountInfo { balance, ..Default::default() };
+    for nonce_key in [U256::ZERO, U256::from(1u64), TxBaseConstants::NONCE_KEY_MAX] {
+        // Empty sender account is pruned under EIP-161 on 2D and nonce-free channels (on the
+        // protocol channel its nonce bumps to 1 so it is non-empty).
+        let mut empty_case = Case::new("empty sender", vec![vec![call(STOP)]]).sponsored();
+        empty_case.tx.nonce_key = nonce_key;
+        if nonce_key == TxBaseConstants::NONCE_KEY_MAX {
+            empty_case.tx.valid_before = NOW + 10;
+        }
+        let (signed, ..) = empty_case.signed();
+        let mut evm = build_evm2_with_accounts(
+            &[(payer, payer_info.clone()), (sender, evm2::AccountInfo::default())],
+            mode,
+        );
+        let result = evm
+            .transact(&Recovered::new_unchecked(
+                BaseTxEnvelope::base_tx(signed.clone(), encoded(&signed)),
+                sender,
+            ))
+            .expect("empty sender tx executes")
+            .commit();
+        assert!(result.status, "nonce_key {nonce_key}");
+        let sender_after = evm.state_mut().account_info_untracked(&sender).unwrap();
+        if nonce_key.is_zero() {
+            assert_eq!(sender_after.unwrap().nonce, 1);
+        } else {
+            assert!(
+                sender_after.is_none(),
+                "nonce_key {nonce_key}: empty sender must be touched and pruned under EIP-161"
+            );
+        }
+    }
 }
