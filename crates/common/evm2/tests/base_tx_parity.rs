@@ -30,8 +30,8 @@ use base_common_evm2::{
 };
 use base_common_genesis::BaseUpgrade;
 use evm2::{
-    AccountInfo as Evm2AccountInfo, Evm, EvmFeatures, ExecutionConfig, Version,
-    bytecode::Bytecode as Evm2Bytecode, env::BlockEnv, evm::InMemoryDB, registry::HandlerError,
+    Evm, EvmFeatures, ExecutionConfig, Version, bytecode::Bytecode as Evm2Bytecode, env::BlockEnv,
+    evm::InMemoryDB, registry::HandlerError,
 };
 use k256::ecdsa::SigningKey;
 use revm::{
@@ -331,12 +331,23 @@ fn build_evm2(payer: Address, mode: Mode) -> Evm<'static, BaseEvmTypes> {
 
 /// Like [`build_evm2`], with each of `funded` holding its balance.
 fn build_evm2_funded(funded: &[(Address, U256)], mode: Mode) -> Evm<'static, BaseEvmTypes> {
+    let accounts: Vec<_> = funded
+        .iter()
+        .map(|(address, balance)| {
+            (*address, evm2::AccountInfo { balance: *balance, ..Default::default() })
+        })
+        .collect();
+    build_evm2_with_accounts(&accounts, mode)
+}
+
+/// Like [`build_evm2_funded`], seeding arbitrary account metadata for each entry in `accounts`.
+fn build_evm2_with_accounts(
+    accounts: &[(Address, evm2::AccountInfo)],
+    mode: Mode,
+) -> Evm<'static, BaseEvmTypes> {
     let mut db = InMemoryDB::default();
-    for (address, balance) in funded {
-        db.insert_account_info(
-            address,
-            evm2::AccountInfo { balance: *balance, ..Default::default() },
-        );
+    for (address, info) in accounts {
+        db.insert_account_info(address, info.clone());
     }
     for (address, code) in contracts() {
         let code = Some(Evm2Bytecode::new_legacy(code));
@@ -557,42 +568,6 @@ fn rejected_tx_discards_pre_call_writes() {
     assert_eq!(info(&mut evm, sender).nonce, 1);
 }
 
-fn build_evm2_with_accounts(
-    accounts: &[(Address, Evm2AccountInfo)],
-    mode: Mode,
-) -> Evm<'static, BaseEvmTypes> {
-    let mut db = InMemoryDB::default();
-    for (address, info) in accounts {
-        db.insert_account_info(address, info.clone());
-    }
-    for (address, code) in contracts() {
-        let code = Some(Evm2Bytecode::new_legacy(code));
-        db.insert_account_info(&address, Evm2AccountInfo { code, ..Default::default() });
-    }
-    for (slot, value) in l1_block_storage() {
-        db.insert_account_storage(&Predeploys::L1_BLOCK_INFO, &slot, &value);
-    }
-    let spec = BaseSpecId::new(UPGRADE);
-    let mut version = Version::new(spec.into());
-    version.chain_id = CHAIN_ID;
-    version.features.set(EvmFeatures::FEE_CHARGE, mode.fee_charge());
-    let block = BlockEnv::<BaseEvmTypes> {
-        number: U256::from(1),
-        timestamp: U256::from(NOW),
-        basefee: U256::from(BASE_FEE),
-        beneficiary: COINBASE,
-        ..Default::default()
-    };
-    Evm::new_with_execution_config(
-        ExecutionConfig::for_spec_and_version(spec, version),
-        spec,
-        block,
-        BaseEvmTypes::tx_registry(spec),
-        db,
-        BaseEvmTypes::native_precompiles(spec, None),
-    )
-}
-
 /// Sponsored Base transactions on 2D and nonce-free channels neither bump the sender's protocol
 /// nonce nor debit the sender for fees. `consume_sender_nonce` must still touch the sender so
 /// EIP-161 empty-account pruning and delegated `SELFDESTRUCT` debits commit on every nonce channel.
@@ -610,7 +585,7 @@ fn sponsored_tx_touches_sender_on_all_nonce_channels() {
     destruct_code.push(0xff);
 
     let mode = Mode::Verified { fee_charge: true };
-    let payer_info = Evm2AccountInfo { balance, ..Default::default() };
+    let payer_info = evm2::AccountInfo { balance, ..Default::default() };
     for nonce_key in [U256::ZERO, U256::from(1u64), TxBaseConstants::NONCE_KEY_MAX] {
         // 1. Empty sender account is pruned under EIP-161 on 2D and nonce-free channels (on the
         //    protocol channel its nonce bumps to 1 so it is non-empty).
@@ -621,7 +596,7 @@ fn sponsored_tx_touches_sender_on_all_nonce_channels() {
         }
         let (signed, ..) = empty_case.signed();
         let mut evm = build_evm2_with_accounts(
-            &[(payer, payer_info.clone()), (sender, Evm2AccountInfo::default())],
+            &[(payer, payer_info.clone()), (sender, evm2::AccountInfo::default())],
             mode,
         );
         let result = evm
@@ -654,10 +629,10 @@ fn sponsored_tx_touches_sender_on_all_nonce_channels() {
         let mut evm = build_evm2_with_accounts(
             &[
                 (payer, payer_info.clone()),
-                (destructor, Evm2AccountInfo::new(U256::ZERO, 0, code.hash_slow(), Some(code))),
+                (destructor, evm2::AccountInfo::new(U256::ZERO, 0, code.hash_slow(), Some(code))),
                 (
                     sender,
-                    Evm2AccountInfo::new(balance, 0, delegation.hash_slow(), Some(delegation)),
+                    evm2::AccountInfo::new(balance, 0, delegation.hash_slow(), Some(delegation)),
                 ),
             ],
             mode,
