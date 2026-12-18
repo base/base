@@ -411,20 +411,10 @@ impl<T: BasePooledTx> ReadyIndexBest<T> {
                     )
                     .map(|(key, run)| (key.clone(), Arc::clone(run)));
                 match next {
-                    // Below the base fee every remaining fee cap leaves no priority at all, and
-                    // those rank by arrival, not fee cap, so the rest of the map is taken in one
-                    // go and ordered by real priority. None of them can pay the base fee, so a
-                    // build that fills its block rarely gets here.
-                    Some((key, _)) if key.max_fee < u128::from(self.base_fee) => {
-                        let rest: Vec<_> = self.capped[bucket]
-                            .range(..=key)
-                            .rev()
-                            .map(|(_, run)| Arc::clone(run))
-                            .collect();
-                        for run in rest {
-                            self.take(run);
-                        }
-                    }
+                    // A fee cap below the base fee cannot pay it, and every key left in the map
+                    // is lower, so the rest of the map is underpriced: the merge rejects those
+                    // and a build never includes them.
+                    Some((key, _)) if key.max_fee < u128::from(self.base_fee) => {}
                     Some((key, run)) => {
                         let bound = self.capped_bound(&key);
                         self.capped_below[bucket] = Some(key);

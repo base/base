@@ -5533,7 +5533,22 @@ mod tests {
                 let mut held = Vec::new();
                 let mut step = 0u64;
                 loop {
-                    let left = indexed.next();
+                    // The merge both feed drops underpriced transactions with their lanes, so
+                    // both sides are compared after that filter.
+                    let left = loop {
+                        let next = indexed.next();
+                        match &next {
+                            Some(transaction)
+                                if transaction.effective_tip_per_gas(build_base_fee).is_none() =>
+                            {
+                                indexed.mark_invalid(
+                                    transaction,
+                                    InvalidPoolTransactionError::Underpriced,
+                                );
+                            }
+                            _ => break next,
+                        }
+                    };
                     // The index leaves out a lane whose head's gas bucket the block cannot fit;
                     // the full snapshot yields it, and the block would reject it.
                     let right = loop {
@@ -5545,6 +5560,14 @@ mod tests {
                             transaction.transaction.base_tx_replay_id(),
                         );
                         let gas = gas_left.load(std::sync::atomic::Ordering::Relaxed);
+                        if transaction.effective_tip_per_gas(build_base_fee).is_none() {
+                            started.insert(lane);
+                            snapshot.mark_invalid(
+                                transaction,
+                                InvalidPoolTransactionError::Underpriced,
+                            );
+                            continue;
+                        }
                         if started.insert(lane)
                             && GAS_BUCKETS[crate::ready_index::gas_bucket(
                                 transaction.transaction.gas_limit(),
