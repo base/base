@@ -81,6 +81,7 @@ import Mempool
 #print axioms Mempool.Selection.Lane.rejected_inert
 #print axioms Mempool.Selection.Lane.held_then_follows
 #print axioms Mempool.Selection.Lane.external_jump
+#print axioms Mempool.Selection.Lane.self_authorized_skip
 #print axioms Mempool.Ingress.verdict_once
 #print axioms Mempool.Ingress.verdict_source
 #print axioms Mempool.Ingress.shadow_inert

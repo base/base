@@ -4,9 +4,11 @@ import Mempool.Selection.Eligibility
 # Lane order on top of the eligibility spec
 
 An independent spec for one account (address 0), with candidates at nonces below `L`. `head`
-is its next nonce. A kept attempt commits the routine increment, even on a kept revert.
-An external commit can instead consume any number of nonces without offering a candidate.
-Both commit the final nonce and the rest of the batch together, before the next check.
+is its next nonce. A kept attempt reports its final committed nonce, at least the routine increment
+even on a kept revert, and more when the included head itself consumes further nonces in the same
+commit (EIP-7702 self-authorization). An external commit can instead consume any number of nonces
+without offering a candidate. Both commit the final nonce and the rest of the batch together, before
+the next check. Successors made stale by a jump are rejected as non-head attempts.
 
 `stepS` checks only the head through its `Eligibility` watch. `stepO` scans all its conditions.
 From sound watches the decisions, values and head agree for every history (`lane_eq_oracle`).
@@ -27,10 +29,11 @@ inductive Verdict where
   | kept | rejected
   deriving DecidableEq
 
-/-- `external n xs` reports the new account nonce (unchanged for unrelated writes). -/
+/-- `external n xs` reports the new account nonce (unchanged for unrelated writes). `attempt j v n xs`
+reports the final nonce `n` if included; anything below `j + 1` means the routine increment. -/
 inductive Step where
   | external (n : Nat) (xs : Writes)
-  | attempt (j : Nat) (verdict : Verdict) (xs : Writes)
+  | attempt (j : Nat) (verdict : Verdict) (n : Nat) (xs : Writes)
 
 /-- The final account nonce is authoritative over any intermediate writes. -/
 def effects (n : Nat) (xs : Writes) := writes (xs ++ [(.nonce 0, n)])
@@ -54,22 +57,23 @@ def stepS (L : Nat) (cs : Conds) (s : St) : Step → Option (Nat × Verdict) × 
     let head := max s.head n
     let r := reach cs s.val s.ws (effects head xs)
     (none, ⟨r.1, r.2, head⟩)
-  | .attempt j verdict xs =>
+  | .attempt j verdict n xs =>
     if j = s.head ∧ s.head < L then
       let check := select (cs j) s.val (s.ws j)
       let ws := setW s.ws j check.2
       if check.1 = true ∧ verdict = .kept then
-        let r := reach cs s.val ws (effects (s.head + 1) xs)
-        (some (j, .kept), ⟨r.1, r.2, s.head + 1⟩)
+        let head := max (s.head + 1) n
+        let r := reach cs s.val ws (effects head xs)
+        (some (j, .kept), ⟨r.1, r.2, head⟩)
       else (some (j, .rejected), ⟨s.val, ws, s.head⟩)
     else (some (j, .rejected), s)
 
 /-- The oracle checks all conditions on a head attempt, never on external commits. -/
 def stepO (L : Nat) (cs : Conds) (o : OSt) : Step → Option (Nat × Verdict) × OSt
   | .external n xs => (none, ⟨vals o.val (effects (max o.head n) xs), max o.head n⟩)
-  | .attempt j verdict xs =>
+  | .attempt j verdict n xs =>
     if j = o.head ∧ o.head < L ∧ oracle (cs j) o.val = true ∧ verdict = .kept then
-      (some (j, .kept), ⟨vals o.val (effects (o.head + 1) xs), o.head + 1⟩)
+      (some (j, .kept), ⟨vals o.val (effects (max (o.head + 1) n) xs), max (o.head + 1) n⟩)
     else (some (j, .rejected), o)
 
 /-- The decisions of a history and the state after it. -/
@@ -103,7 +107,7 @@ theorem stepS_sim (L : Nat) (cs : Conds) (s : St) (h : AllSound cs s.val s.ws) (
   | external n xs =>
     exact ⟨rfl, congrArg (fun v => OSt.mk v (max s.head n)) (reach_fst cs _ _ _),
       reach_sound cs _ h⟩
-  | attempt j verdict xs =>
+  | attempt j verdict n xs =>
     by_cases hj : j = s.head ∧ s.head < L
     · obtain ⟨rfl, hlt⟩ := hj
       have hsel : (select (cs s.head) s.val (s.ws s.head)).1 = oracle (cs s.head) s.val :=
@@ -113,7 +117,8 @@ theorem stepS_sim (L : Nat) (cs : Conds) (s : St) (h : AllSound cs s.val s.ws) (
         first
         | exact setW_sound h s.head
         | exact reach_sound cs _ (setW_sound h s.head)
-        | (have := reach_sound cs (effects (s.head + 1) xs) (setW_sound h s.head); rwa [reach_fst] at this)
+        | (have := reach_sound cs (effects (max (s.head + 1) n) xs) (setW_sound h s.head)
+           rwa [reach_fst] at this)
     · have : ¬ (j = s.head ∧ s.head < L ∧ oracle (cs j) s.val = true ∧ verdict = .kept) :=
         fun h' => hj ⟨h'.1, h'.2.1⟩
       simpa [stepS, stepO, St.proj, hj, this] using h
@@ -144,12 +149,13 @@ theorem oracle_order (L : Nat) (cs : Conds) : ∀ (es : List Step) (o : OSt),
   | .external n xs :: es, o => by
     obtain ⟨p, q⟩ := oracle_order L cs es ⟨vals o.val (effects (max o.head n) xs), max o.head n⟩
     exact ⟨p, fun j hj => ⟨Nat.le_trans (Nat.le_max_left _ _) (q j hj).1, (q j hj).2⟩⟩
-  | .attempt j v xs :: es, o => by
+  | .attempt j v m xs :: es, o => by
     simp only [trace, stepO]
     split
     · rename_i hc
       obtain ⟨rfl, hl, _⟩ := hc
-      obtain ⟨p, q⟩ := oracle_order L cs es ⟨vals o.val (effects (o.head + 1) xs), o.head + 1⟩
+      obtain ⟨p, q⟩ := oracle_order L cs es
+        ⟨vals o.val (effects (max (o.head + 1) m) xs), max (o.head + 1) m⟩
       simp [included] at p q ⊢
       grind
     · simpa [included] using oracle_order L cs es o
@@ -162,8 +168,8 @@ theorem lane_order (L : Nat) (cs : Conds) (s : St) (h : AllSound cs s.val s.ws) 
 
 /-- Only a kept, eligible head can be included. -/
 theorem inclusion_iff (L : Nat) (cs : Conds) (s : St) (h : AllSound cs s.val s.ws)
-    (j : Nat) (v : Verdict) (xs : Writes) :
-    (stepS L cs s (.attempt j v xs)).1 = some (j, .kept) ↔
+    (j : Nat) (v : Verdict) (n : Nat) (xs : Writes) :
+    (stepS L cs s (.attempt j v n xs)).1 = some (j, .kept) ↔
       j = s.head ∧ s.head < L ∧ oracle (cs j) s.val = true ∧ v = .kept := by
   rw [(stepS_sim L cs s h _).1]
   cases v <;> simp [stepO, St.proj] <;> split <;> rename_i hc <;> simp [hc]
@@ -177,10 +183,10 @@ theorem external_effect (L : Nat) (cs : Conds) (s : St) (n : Nat) (xs : Writes) 
 
 /-- While the head's conditions fail, no attempt includes anything and the head stays. -/
 theorem waiting_holds (L : Nat) (cs : Conds) (s : St) (h : AllSound cs s.val s.ws)
-    (hw : oracle (cs s.head) s.val = false) (j : Nat) (v : Verdict) (xs : Writes) :
-    (stepS L cs s (.attempt j v xs)).1 = some (j, .rejected) ∧
-      (stepS L cs s (.attempt j v xs)).2.head = s.head := by
-  obtain ⟨e1, e2, -⟩ := stepS_sim L cs s h (.attempt j v xs)
+    (hw : oracle (cs s.head) s.val = false) (j : Nat) (v : Verdict) (n : Nat) (xs : Writes) :
+    (stepS L cs s (.attempt j v n xs)).1 = some (j, .rejected) ∧
+      (stepS L cs s (.attempt j v n xs)).2.head = s.head := by
+  obtain ⟨e1, e2, -⟩ := stepS_sim L cs s h (.attempt j v n xs)
   have hh := congrArg OSt.head e2
   have hc : ¬ (j = s.head ∧ s.head < L ∧ oracle (cs j) s.val = true ∧ v = .kept) := by
     rintro ⟨rfl, -, ho, -⟩
@@ -189,19 +195,19 @@ theorem waiting_holds (L : Nat) (cs : Conds) (s : St) (h : AllSound cs s.val s.w
   exact ⟨e1, hh⟩
 
 /-- Once the head's conditions hold, an accepted attempt of it includes it and the head moves to
-the next nonce. -/
+its final committed nonce, at least the next one. -/
 theorem head_available (L : Nat) (cs : Conds) (s : St) (h : AllSound cs s.val s.ws)
-    (hL : s.head < L) (ho : oracle (cs s.head) s.val = true) (xs : Writes) :
-    (stepS L cs s (.attempt s.head .kept xs)).1 = some (s.head, .kept) ∧
-      (stepS L cs s (.attempt s.head .kept xs)).2.head = s.head + 1 := by
-  obtain ⟨e1, e2, -⟩ := stepS_sim L cs s h (.attempt s.head .kept xs)
+    (hL : s.head < L) (ho : oracle (cs s.head) s.val = true) (n : Nat) (xs : Writes) :
+    (stepS L cs s (.attempt s.head .kept n xs)).1 = some (s.head, .kept) ∧
+      (stepS L cs s (.attempt s.head .kept n xs)).2.head = max (s.head + 1) n := by
+  obtain ⟨e1, e2, -⟩ := stepS_sim L cs s h (.attempt s.head .kept n xs)
   have hh := congrArg OSt.head e2
   simp [St.proj, stepO, hL, ho] at e1 hh
   exact ⟨e1, hh⟩
 
 theorem next_available (L : Nat) (cs : Conds) (s : St) (h : AllSound cs s.val s.ws)
-    (n : Nat) (hn : s.head ≤ n) (xs ys : Writes) :
-    (stepS L cs (stepS L cs s (.external n xs)).2 (.attempt n .kept ys)).1 = some (n, .kept) ↔
+    (n : Nat) (hn : s.head ≤ n) (xs : Writes) (m : Nat) (ys : Writes) :
+    (stepS L cs (stepS L cs s (.external n xs)).2 (.attempt n .kept m ys)).1 = some (n, .kept) ↔
       n < L ∧ oracle (cs n) (vals s.val (effects n xs)) = true := by
   rw [inclusion_iff L cs _ (stepS_sim L cs s h _).2.2]
   simp [stepS, reach_fst, Nat.max_eq_right hn]
@@ -214,19 +220,19 @@ theorem stepO_reject {L : Nat} {cs : Conds} {o : OSt} {e : Step} {j : Nat}
 /-- A rejected attempt, held, refused by its conditions or by the executor, can be erased: every
 other decision, the final values and the final head stay the same. Watches may differ. -/
 theorem rejected_inert (L : Nat) (cs : Conds) (s : St) (h : AllSound cs s.val s.ws)
-    (pre post : List Step) (j : Nat) (v : Verdict) (xs : Writes)
-    (hrej : (stepS L cs (trace (stepS L cs) s pre).2 (.attempt j v xs)).1 = some (j, .rejected)) :
-    (trace (stepS L cs) s (pre ++ .attempt j v xs :: post)).1.eraseIdx
+    (pre post : List Step) (j : Nat) (v : Verdict) (n : Nat) (xs : Writes)
+    (hrej : (stepS L cs (trace (stepS L cs) s pre).2 (.attempt j v n xs)).1 = some (j, .rejected)) :
+    (trace (stepS L cs) s (pre ++ .attempt j v n xs :: post)).1.eraseIdx
         (trace (stepS L cs) s pre).1.length = (trace (stepS L cs) s (pre ++ post)).1 ∧
-      (trace (stepS L cs) s (pre ++ .attempt j v xs :: post)).2.proj =
+      (trace (stepS L cs) s (pre ++ .attempt j v n xs :: post)).2.proj =
         (trace (stepS L cs) s (pre ++ post)).2.proj := by
   obtain ⟨q1, q2, q3⟩ := trace_sim L cs pre s h
-  have hr := (stepS_sim L cs _ q3 (.attempt j v xs)).1
+  have hr := (stepS_sim L cs _ q3 (.attempt j v n xs)).1
   rw [hrej, q2] at hr
   have hst := stepO_reject hr.symm
-  rw [(lane_eq_oracle L cs s h (pre ++ .attempt j v xs :: post)).1,
+  rw [(lane_eq_oracle L cs s h (pre ++ .attempt j v n xs :: post)).1,
     (lane_eq_oracle L cs s h (pre ++ post)).1,
-    (lane_eq_oracle L cs s h (pre ++ .attempt j v xs :: post)).2,
+    (lane_eq_oracle L cs s h (pre ++ .attempt j v n xs :: post)).2,
     (lane_eq_oracle L cs s h (pre ++ post)).2, q1, trace_append, trace_append]
   simp only [trace, ← hr, Option.toList_some, List.singleton_append, hst]
   rw [List.eraseIdx_append_of_length_le (Nat.le_refl _), Nat.sub_self, List.eraseIdx_cons_zero]
@@ -240,9 +246,10 @@ executor, then included, and candidate 1 follows. -/
 theorem held_then_follows :
     included (trace (stepS 2 (fun j => if j = 0 then [setTo1 1] else [setTo1 2]))
         ⟨zero, fresh, 0⟩
-        [.external 0 [(.storage 2, 1)], .attempt 1 .kept [], .attempt 0 .kept [],
+        [.external 0 [(.storage 2, 1)], .attempt 1 .kept 2 [], .attempt 0 .kept 1 [],
          .external 0 [(.storage 1, 1)],
-         .attempt 0 .rejected [], .attempt 1 .kept [], .attempt 0 .kept [], .attempt 1 .kept []]).1 =
+         .attempt 0 .rejected 1 [], .attempt 1 .kept 2 [], .attempt 0 .kept 1 [],
+         .attempt 1 .kept 2 []]).1 =
       [0, 1] := by
   decide +kernel
 
@@ -251,8 +258,18 @@ theorem held_then_follows :
 theorem external_jump :
     included (trace (stepS 3 (fun j => if j = 0 then [setTo1 1] else [setTo1 2]))
         ⟨zero, fresh, 0⟩
-        [.external 2 [(.storage 2, 1)], .attempt 1 .kept [(.storage 2, 0)],
-         .attempt 2 .kept []]).1 = [2] := by
+        [.external 2 [(.storage 2, 1)], .attempt 1 .kept 2 [(.storage 2, 0)],
+         .attempt 2 .kept 3 []]).1 = [2] := by
+  decide +kernel
+
+/-- Both conditions hold. Head 0 is included and self-authorizes, so its commit's final nonce is 2.
+The stale successor 1 is rejected without effect, and 2 is included next. -/
+theorem self_authorized_skip :
+    let r := trace (stepS 3 (fun j => if j = 0 then [setTo1 1] else [setTo1 2]))
+        ⟨zero, fresh, 0⟩
+        [.external 0 [(.storage 1, 1), (.storage 2, 1)], .attempt 0 .kept 2 [],
+         .attempt 1 .kept 2 [(.storage 2, 0)], .attempt 2 .kept 3 []]
+    r.1 = [(0, .kept), (1, .rejected), (2, .kept)] ∧ included r.1 = [0, 2] ∧ r.2.head = 3 := by
   decide +kernel
 
 end Mempool.Selection.Lane

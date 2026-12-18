@@ -105,7 +105,8 @@ blocked (`available`). A new build starting with any sound index answers as a fr
 
 `Mempool/Selection/Lane.lean` independently models one account lane. Inclusions are strictly
 ordered but can have gaps (`lane_order`). Only an eligible head with a kept verdict is included
-(`inclusion_iff`); its commit increments the nonce even on a kept revert. Another transaction
+(`inclusion_iff`); its commit advances the nonce even on a kept revert. A self-authorization can
+consume additional nonces in that same commit (`self_authorized_skip`). Another transaction
 can raise the nonce by one or more, e.g. via EIP-7702 authorizations, even if the head is never
 offered and its conditions stay false. Only that external batch takes effect, without including
 any superseded candidate (`external_effect`). The new head is checked against the resulting
