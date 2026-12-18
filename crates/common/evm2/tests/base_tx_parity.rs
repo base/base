@@ -30,8 +30,8 @@ use base_common_evm2::{
 };
 use base_common_genesis::BaseUpgrade;
 use evm2::{
-    Evm, EvmFeatures, ExecutionConfig, Version, bytecode::Bytecode as Evm2Bytecode, env::BlockEnv,
-    evm::InMemoryDB, registry::HandlerError,
+    AccountInfo as Evm2AccountInfo, Evm, EvmFeatures, ExecutionConfig, Version,
+    bytecode::Bytecode as Evm2Bytecode, env::BlockEnv, evm::InMemoryDB, registry::HandlerError,
 };
 use k256::ecdsa::SigningKey;
 use revm::{
@@ -555,4 +555,134 @@ fn rejected_tx_discards_pre_call_writes() {
     assert!(result.status);
     assert!(result.logs.is_empty(), "the sender has no delegated code");
     assert_eq!(info(&mut evm, sender).nonce, 1);
+}
+
+fn build_evm2_with_accounts(
+    accounts: &[(Address, Evm2AccountInfo)],
+    mode: Mode,
+) -> Evm<'static, BaseEvmTypes> {
+    let mut db = InMemoryDB::default();
+    for (address, info) in accounts {
+        db.insert_account_info(address, info.clone());
+    }
+    for (address, code) in contracts() {
+        let code = Some(Evm2Bytecode::new_legacy(code));
+        db.insert_account_info(&address, Evm2AccountInfo { code, ..Default::default() });
+    }
+    for (slot, value) in l1_block_storage() {
+        db.insert_account_storage(&Predeploys::L1_BLOCK_INFO, &slot, &value);
+    }
+    let spec = BaseSpecId::new(UPGRADE);
+    let mut version = Version::new(spec.into());
+    version.chain_id = CHAIN_ID;
+    version.features.set(EvmFeatures::FEE_CHARGE, mode.fee_charge());
+    let block = BlockEnv::<BaseEvmTypes> {
+        number: U256::from(1),
+        timestamp: U256::from(NOW),
+        basefee: U256::from(BASE_FEE),
+        beneficiary: COINBASE,
+        ..Default::default()
+    };
+    Evm::new_with_execution_config(
+        ExecutionConfig::for_spec_and_version(spec, version),
+        spec,
+        block,
+        BaseEvmTypes::tx_registry(spec),
+        db,
+        BaseEvmTypes::native_precompiles(spec, None),
+    )
+}
+
+/// Sponsored Base transactions on 2D and nonce-free channels neither bump the sender's protocol
+/// nonce nor debit the sender for fees. `consume_sender_nonce` must still touch the sender so
+/// EIP-161 empty-account pruning and delegated `SELFDESTRUCT` debits commit on every nonce channel.
+#[test]
+fn sponsored_tx_touches_sender_on_all_nonce_channels() {
+    let sender = eoa_address(&Case::sender_key());
+    let payer = eoa_address(&Case::payer_key());
+    let destructor = address!("0x00000000000000000000000000000000000000f3");
+    let beneficiary = address!("0x00000000000000000000000000000000000000f4");
+    let balance = U256::from(10u128.pow(18));
+
+    // `PUSH20 beneficiary; SELFDESTRUCT`
+    let mut destruct_code = vec![0x73];
+    destruct_code.extend_from_slice(beneficiary.as_slice());
+    destruct_code.push(0xff);
+
+    let mode = Mode::Verified { fee_charge: true };
+    let payer_info = Evm2AccountInfo { balance, ..Default::default() };
+    for nonce_key in [U256::ZERO, U256::from(1u64), TxBaseConstants::NONCE_KEY_MAX] {
+        // 1. Empty sender account is pruned under EIP-161 on 2D and nonce-free channels (on the
+        //    protocol channel its nonce bumps to 1 so it is non-empty).
+        let mut empty_case = Case::new("empty sender", vec![vec![call(STOP)]]).sponsored();
+        empty_case.tx.nonce_key = nonce_key;
+        if nonce_key == TxBaseConstants::NONCE_KEY_MAX {
+            empty_case.tx.valid_before = NOW + 10;
+        }
+        let (signed, ..) = empty_case.signed();
+        let mut evm = build_evm2_with_accounts(
+            &[(payer, payer_info.clone()), (sender, Evm2AccountInfo::default())],
+            mode,
+        );
+        let result = evm
+            .transact(&Recovered::new_unchecked(
+                BaseTxEnvelope::base_tx(signed.clone(), encoded(&signed)),
+                sender,
+            ))
+            .expect("empty sender tx executes")
+            .commit();
+        assert!(result.status, "nonce_key {nonce_key}");
+        let sender_after = evm.state_mut().account_info_untracked(&sender).unwrap();
+        if nonce_key.is_zero() {
+            assert_eq!(sender_after.unwrap().nonce, 1);
+        } else {
+            assert!(
+                sender_after.is_none(),
+                "nonce_key {nonce_key}: empty sender must be touched and pruned under EIP-161"
+            );
+        }
+
+        // 2. Delegated sender `SELFDESTRUCT` commits both the sender debit and beneficiary credit.
+        let mut sd_case = Case::new("sender selfdestruct", vec![vec![call(sender)]]).sponsored();
+        sd_case.tx.nonce_key = nonce_key;
+        if nonce_key == TxBaseConstants::NONCE_KEY_MAX {
+            sd_case.tx.valid_before = NOW + 10;
+        }
+        let (signed, ..) = sd_case.signed();
+        let code = Evm2Bytecode::new_legacy(Bytes::from(destruct_code.clone()));
+        let delegation = Evm2Bytecode::new_eip7702(destructor);
+        let mut evm = build_evm2_with_accounts(
+            &[
+                (payer, payer_info.clone()),
+                (destructor, Evm2AccountInfo::new(U256::ZERO, 0, code.hash_slow(), Some(code))),
+                (
+                    sender,
+                    Evm2AccountInfo::new(balance, 0, delegation.hash_slow(), Some(delegation)),
+                ),
+            ],
+            mode,
+        );
+        let result = evm
+            .transact(&Recovered::new_unchecked(
+                BaseTxEnvelope::base_tx(signed.clone(), encoded(&signed)),
+                sender,
+            ))
+            .expect("selfdestruct tx executes")
+            .commit();
+        assert!(result.status, "nonce_key {nonce_key}");
+        assert_eq!(
+            evm.state_mut().account_info_untracked(&sender).unwrap().unwrap_or_default().balance,
+            U256::ZERO,
+            "nonce_key {nonce_key}: sender debit must commit"
+        );
+        assert_eq!(
+            evm.state_mut()
+                .account_info_untracked(&beneficiary)
+                .unwrap()
+                .unwrap_or_default()
+                .balance,
+            balance,
+            "nonce_key {nonce_key}: beneficiary credit must commit"
+        );
+    }
 }
