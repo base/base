@@ -68,8 +68,9 @@ signing, observe signed/unsigned admission counters, then switch the fleet to `r
 At raw ingress, `required` rejects any non-empty predicate batch without valid sender
 authorization. Builder insertion checks signature presence only and trusts the forwarder
 to have verified it. It also revalidates forwarded block-number validity bounds
-against the builder's own next block target using the default 60-second expiry
-window, rejecting already-built or over-window bounds before pool admission.
+against the builder's own next block target, rejecting already-expired bounds
+before pool admission. The default 60-second upper window is enforced at raw
+ingress when a canonical header exists; a builder applies no upper window.
 Plain transactions need no extra signature.
 Query nodes proxy sidecars unchanged and leave policy to the upstream sequencer.
 

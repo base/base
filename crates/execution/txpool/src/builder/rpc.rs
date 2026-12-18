@@ -7,8 +7,6 @@ use std::{
 use alloy_consensus::{BlockHeader, Transaction as _};
 use alloy_primitives::{Address, TxHash};
 use base_bundles::MeterBundleResponse;
-use base_common_chains::{BaseFeature, Upgrades};
-use base_common_genesis::RollupConfig;
 use base_observability_events::{
     TransactionEventProducer, TransactionEventType, transaction_event,
 };
@@ -18,7 +16,6 @@ use jsonrpsee::{
     types::{ErrorCode, ErrorObjectOwned},
 };
 use moka::sync::Cache;
-use reth_chainspec::ChainSpecProvider;
 use reth_storage_api::BlockReaderIdExt;
 use reth_transaction_pool::{
     AddedTransactionOutcome, PoolResult, PoolTransaction, PriceBumpConfig, TransactionOrigin,
@@ -30,9 +27,9 @@ use tracing::debug;
 
 use super::metrics::Metrics as BuilderApiMetrics;
 use crate::{
-    BasePooledTransaction, BasePooledTx, DEFAULT_MAX_VALIDITY_EXPIRY_SECS, NoExtensions,
-    PoolRejectionLabel, ValidatedTransaction, ValidatedTransactionExtensions, ValidityPredicate,
-    ValiditySignatureMetrics, ValiditySignatureMode,
+    BasePooledTransaction, BasePooledTx, NoExtensions, PoolRejectionLabel, ValidatedTransaction,
+    ValidatedTransactionExtensions, ValidityPredicate, ValiditySignatureMetrics,
+    ValiditySignatureMode,
 };
 
 /// Host name of this builder, part of the validated-insert event ID.
@@ -43,9 +40,6 @@ use crate::{
 static BUILDER_HOST: LazyLock<String> = LazyLock::new(|| {
     hostname::get().ok().and_then(|name| name.into_string().ok()).unwrap_or_default()
 });
-
-/// Legacy full-block cadence used before Denim activates.
-const LEGACY_BLOCK_INTERVAL_MILLIS: u64 = 2_000;
 
 /// Most transactions one `base_insertValidatedTransactions` call may carry.
 ///
@@ -70,40 +64,40 @@ pub trait InsertMetering: core::fmt::Debug + Send + Sync + 'static {
     fn insert_metering(&self, tx_hash: TxHash, metering: MeterBundleResponse);
 }
 
-/// Builder-local build target and block cadence used to revalidate validity block bounds.
+/// Builder-local build target used to revalidate validity block bounds.
+///
+/// Forwarded validity transactions are revalidated against the builder's own
+/// head, not the forwarder's, so the builder does not trust a stale or
+/// unreachable view of the chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BuilderBuildTarget {
     /// Block number the builder's next block would carry.
     pub block_number: u64,
-    /// Active full-block interval, in milliseconds.
-    pub block_interval_millis: u64,
 }
 
 impl BuilderBuildTarget {
-    /// Creates a build target for the next block at `block_interval_millis`.
-    pub const fn new(block_number: u64, block_interval_millis: u64) -> Self {
-        Self { block_number, block_interval_millis }
+    /// Creates a build target for the next block at `block_number`.
+    pub const fn new(block_number: u64) -> Self {
+        Self { block_number }
     }
 }
 
 /// Error returned when the builder head cannot be resolved.
 #[derive(Debug, thiserror::Error)]
-#[error("failed to resolve builder head: {0}")]
-pub struct BuilderHeadError(String);
-
-impl BuilderHeadError {
-    /// Creates a builder head resolution error from `message`.
-    pub fn new(message: impl Into<String>) -> Self {
-        Self(message.into())
-    }
+pub enum BuilderHeadError {
+    /// Reading the builder's canonical header failed.
+    #[error("failed to resolve builder head: {0}")]
+    Provider(#[from] reth_errors::ProviderError),
+    /// The builder has no canonical header yet.
+    #[error("canonical head is unavailable")]
+    Unavailable,
 }
 
 /// Source of the builder's own canonical head for validity block-bound checks.
+#[cfg_attr(test, mockall::automock)]
 pub trait BuilderHead: core::fmt::Debug + Send + Sync + 'static {
-    /// Returns the builder's next block target, or `None` when it cannot be resolved yet.
-    ///
-    /// Callers must fail closed on `None` for validity-bearing inserts.
-    fn build_target(&self) -> Result<Option<BuilderBuildTarget>, BuilderHeadError>;
+    /// Returns the builder's next block target.
+    fn build_target(&self) -> Result<BuilderBuildTarget, BuilderHeadError>;
 }
 
 /// [`BuilderHead`] backed by the node's canonical header provider.
@@ -121,28 +115,11 @@ impl<P> CanonicalBuilderHead<P> {
 
 impl<P> BuilderHead for CanonicalBuilderHead<P>
 where
-    P: BlockReaderIdExt + ChainSpecProvider<ChainSpec: Upgrades> + Send + Sync + 'static,
+    P: BlockReaderIdExt + core::fmt::Debug + Send + Sync + 'static,
 {
-    fn build_target(&self) -> Result<Option<BuilderBuildTarget>, BuilderHeadError> {
-        let header = self
-            .provider
-            .latest_header()
-            .map_err(|error| BuilderHeadError::new(error.to_string()))?
-            .ok_or_else(|| BuilderHeadError::new("canonical head is unavailable"))?;
-        let latest_timestamp = header.timestamp();
-        let next_legacy_timestamp =
-            latest_timestamp.saturating_add(LEGACY_BLOCK_INTERVAL_MILLIS / 1_000);
-        let chain_spec = self.provider.chain_spec();
-        let block_interval_millis = if chain_spec
-            .is_feature_active_at_timestamp(BaseFeature::SubsecondBlocks, latest_timestamp)
-            || chain_spec
-                .is_feature_active_at_timestamp(BaseFeature::SubsecondBlocks, next_legacy_timestamp)
-        {
-            RollupConfig::NATIVE_SUBSECOND_BLOCK_INTERVAL_MILLIS
-        } else {
-            LEGACY_BLOCK_INTERVAL_MILLIS
-        };
-        Ok(Some(BuilderBuildTarget::new(header.number().saturating_add(1), block_interval_millis)))
+    fn build_target(&self) -> Result<BuilderBuildTarget, BuilderHeadError> {
+        let header = self.provider.latest_header()?.ok_or(BuilderHeadError::Unavailable)?;
+        Ok(BuilderBuildTarget::new(header.number().saturating_add(1)))
     }
 }
 
@@ -429,9 +406,8 @@ where
 
     /// Revalidates a forwarded transaction's validity block bounds against the builder's own
     /// next block target before pool admission. Pool admission also rechecks the bound against
-    /// the live canonical head and the latest drained canonical block under the admission lock,
-    /// so a transaction expired by either is rejected before it can enter the pool or evict a
-    /// pooled transaction.
+    /// the live canonical head under the admission lock, so a transaction expired by head is
+    /// rejected before it can enter the pool or evict a pooled transaction.
     fn validate_validity_block_expiry(&self, pool_tx: &BasePooledTransaction) -> RpcResult<()> {
         if pool_tx.validity_conditions().is_empty() {
             return Ok(());
@@ -449,28 +425,19 @@ where
                 None::<()>,
             ));
         };
-        let target = head.build_target().map_err(|error| {
+        head.build_target().map_err(|error| {
             ErrorObjectOwned::owned(ErrorCode::InternalError.code(), error.to_string(), None::<()>)
-        })?;
-        target.ok_or_else(|| {
-            ErrorObjectOwned::owned(
-                ErrorCode::InternalError.code(),
-                "builder head is unavailable to validate validity block expiry",
-                None::<()>,
-            )
         })
     }
 
-    /// Checks a validity-bearing transaction's block bounds against `target`.
+    /// Checks that a validity-bearing transaction's block bound has not expired at `target`.
     fn validate_block_expiry(
         pool_tx: &BasePooledTransaction,
         target: BuilderBuildTarget,
     ) -> RpcResult<()> {
-        ValidityPredicate::validate_block_expiry_bounds(
+        ValidityPredicate::validate_block_expiry_floor(
             pool_tx.validity_predicates(),
             target.block_number,
-            DEFAULT_MAX_VALIDITY_EXPIRY_SECS,
-            target.block_interval_millis,
         )
         .map_err(|error| {
             debug!(error = ?error, "rejected validity transaction block expiry at builder insert");
@@ -713,7 +680,9 @@ mod tests {
     use alloy_signer::SignerSync;
     use alloy_signer_local::PrivateKeySigner;
     use base_bundles::MeterBundleResponse;
-    use base_common_consensus::{BaseTransactionSigned, BaseTypedTransaction, TxDeposit};
+    use base_common_consensus::{
+        BasePrimitives, BaseTransactionSigned, BaseTypedTransaction, TxDeposit,
+    };
     use reth_transaction_pool::{
         error::{Eip7702PoolTransactionError, InvalidPoolTransactionError},
         noop::NoopTransactionPool,
@@ -726,17 +695,10 @@ mod tests {
         ValidityPredicate,
     };
 
-    #[derive(Debug)]
-    struct FixedBuilderHead(Option<BuilderBuildTarget>);
-
-    impl BuilderHead for FixedBuilderHead {
-        fn build_target(&self) -> Result<Option<BuilderBuildTarget>, BuilderHeadError> {
-            Ok(self.0)
-        }
-    }
-
     fn fixed_head(block_number: u64) -> Arc<dyn BuilderHead> {
-        Arc::new(FixedBuilderHead(Some(BuilderBuildTarget::new(block_number, 2_000))))
+        let mut head = MockBuilderHead::new();
+        head.expect_build_target().returning(move || Ok(BuilderBuildTarget::new(block_number)));
+        Arc::new(head)
     }
 
     fn signed_validity_transaction() -> ValidatedTransaction<TransactionValidity> {
@@ -799,6 +761,26 @@ mod tests {
         let error = results[0].as_ref().expect("validity entry must fail closed");
         assert_eq!(error.code(), ErrorCode::InternalError.code());
         assert!(error.message().contains("builder head is unavailable"));
+    }
+
+    #[test]
+    fn canonical_builder_head_returns_next_block_number_and_preserves_provider_errors() {
+        let provider = reth_provider::test_utils::MockEthProvider::<BasePrimitives>::new();
+        let head = CanonicalBuilderHead::new(provider);
+        let error = head.build_target().expect_err("an empty provider has no canonical head");
+        assert!(
+            matches!(
+                &error,
+                BuilderHeadError::Provider(reth_errors::ProviderError::BestBlockNotFound)
+            ),
+            "unexpected error: {error:?}"
+        );
+        assert!(std::error::Error::source(&error).is_some());
+
+        let provider = reth_provider::test_utils::MockEthProvider::<BasePrimitives>::new()
+            .with_genesis_block();
+        let head = CanonicalBuilderHead::new(provider);
+        assert_eq!(head.build_target().unwrap(), BuilderBuildTarget::new(1));
     }
 
     #[tokio::test]

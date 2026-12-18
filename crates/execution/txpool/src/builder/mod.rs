@@ -1,6 +1,8 @@
 //! Builder RPC API server and associated metrics.
 
 mod rpc;
+#[cfg(test)]
+pub use rpc::MockBuilderHead;
 pub use rpc::{
     BuilderApiImpl, BuilderApiServer, BuilderBuildTarget, BuilderHead, BuilderHeadError,
     CanonicalBuilderHead, InsertMetering, MAX_VALIDATED_INSERT_BATCH, REJECTED_INSERT_CAPACITY,

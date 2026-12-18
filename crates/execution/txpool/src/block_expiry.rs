@@ -12,8 +12,6 @@ pub struct BlockExpiryIndex {
     by_block: BTreeMap<u64, HashSet<TxHash>>,
     /// Reverse map for replacement, inclusion and explicit removal.
     by_hash: HashMap<TxHash, u64>,
-    /// Highest block whose deadlines have been drained.
-    expired_through: Option<u64>,
 }
 
 impl BlockExpiryIndex {
@@ -43,8 +41,6 @@ impl BlockExpiryIndex {
 
     /// Removes deadlines at or before `committed_block`, since they cannot hold in the next block.
     pub fn drain_expired(&mut self, committed_block: u64) -> Vec<TxHash> {
-        self.expired_through =
-            Some(self.expired_through.map_or(committed_block, |prior| prior.max(committed_block)));
         let Some(next_block) = committed_block.checked_add(1) else {
             self.by_block.clear();
             return std::mem::take(&mut self.by_hash).into_keys().collect();
@@ -61,17 +57,10 @@ impl BlockExpiryIndex {
         expired
     }
 
-    /// Returns whether `last_valid_block` has been reached by canonical progress.
-    ///
-    /// Progress is the greater of the drained watermark and `canonical_head`, so an
-    /// expired deadline is rejected even before maintenance drains it.
+    /// Returns whether `last_valid_block` has been reached by `canonical_head`.
     #[must_use]
     pub const fn is_expired(&self, last_valid_block: u64, canonical_head: u64) -> bool {
-        let progress = match self.expired_through {
-            Some(drained) if drained > canonical_head => drained,
-            _ => canonical_head,
-        };
-        last_valid_block <= progress
+        last_valid_block <= canonical_head
     }
 
     /// Returns the number of tracked transactions.
@@ -161,5 +150,17 @@ mod tests {
         assert!(index.drain_expired(u64::MAX - 1).is_empty());
         assert_eq!(index.drain_expired(u64::MAX), vec![hash(1)]);
         assert!(index.is_empty());
+    }
+
+    #[test]
+    fn drain_does_not_mark_bounds_above_a_lower_tip_expired() {
+        let mut index = BlockExpiryIndex::new();
+        index.insert(hash(1), 10);
+        assert_eq!(index.drain_expired(10), vec![hash(1)]);
+
+        // After a reorg lowers the canonical tip below the drained block, a bound above the
+        // new tip can still be included in a future block.
+        assert!(!index.is_expired(8, 5));
+        assert!(index.is_expired(5, 5));
     }
 }

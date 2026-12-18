@@ -3247,8 +3247,8 @@ mod tests {
     use crate::{
         BaseL1BlockInfo, BaseOrdering, BasePooledTransaction, BuilderApiImpl, BuilderApiServer,
         BuilderBuildTarget, BuilderHead, BuilderHeadError, DEFAULT_MAX_VALIDITY_PREDICATES,
-        LimitClass, NoExtensions, TransactionValidity, ValidatedTransaction, ValidityOperator,
-        ValidityPredicate, WatchSet, is_already_imported_rejection,
+        LimitClass, MockBuilderHead, NoExtensions, TransactionValidity, ValidatedTransaction,
+        ValidityOperator, ValidityPredicate, WatchSet, is_already_imported_rejection,
         two_d_nonce_pool::RECENT_BALANCE_BATCHES,
     };
 
@@ -4019,30 +4019,24 @@ mod tests {
         }
     }
 
-    #[derive(Debug)]
-    struct FixedBuilderHead(Option<BuilderBuildTarget>);
-
-    impl BuilderHead for FixedBuilderHead {
-        fn build_target(&self) -> Result<Option<BuilderBuildTarget>, BuilderHeadError> {
-            Ok(self.0)
-        }
-    }
-
     fn fixed_head(block_number: u64) -> Arc<dyn BuilderHead> {
-        Arc::new(FixedBuilderHead(Some(BuilderBuildTarget::new(block_number, 2_000))))
-    }
-
-    #[derive(Debug)]
-    struct FailingBuilderHead;
-
-    impl BuilderHead for FailingBuilderHead {
-        fn build_target(&self) -> Result<Option<BuilderBuildTarget>, BuilderHeadError> {
-            Err(BuilderHeadError::new("canonical head unavailable"))
-        }
+        let mut head = MockBuilderHead::new();
+        head.expect_build_target().returning(move || Ok(BuilderBuildTarget::new(block_number)));
+        Arc::new(head)
     }
 
     fn failing_head() -> Arc<dyn BuilderHead> {
-        Arc::new(FailingBuilderHead)
+        let mut head = MockBuilderHead::new();
+        head.expect_build_target().returning(|| {
+            Err(BuilderHeadError::Provider(reth_errors::ProviderError::BestBlockNotFound))
+        });
+        Arc::new(head)
+    }
+
+    fn unavailable_head() -> Arc<dyn BuilderHead> {
+        let mut head = MockBuilderHead::new();
+        head.expect_build_target().returning(|| Err(BuilderHeadError::Unavailable));
+        Arc::new(head)
     }
 
     fn validity_handler(
@@ -4126,36 +4120,56 @@ mod tests {
         assert_eq!(pool.validity_pool_occupancy().0, 1);
     }
 
-    /// A configured head source that reports no canonical head must fail closed on single insert.
+    /// A validity bound within the forwarder's configured window must not be rejected by a
+    /// builder whose own head lags behind.
     #[tokio::test]
-    async fn rpc_insert_rejects_validity_transaction_when_configured_head_is_none() {
+    async fn rpc_insert_accepts_validity_bound_past_a_lagging_builders_legacy_window() {
         let (pool, client) = build_integration_pool();
         let signer = funded_signer(&client);
         let tx = signed_1559_with_fees(&signer, 0, 1_000, 0);
         let hash = *tx.hash();
-        let handler = validity_handler(&pool).with_builder_head(Arc::new(FixedBuilderHead(None)));
+        // The forwarder's 60-second window at a 2-second cadence accepts bound 130 from head
+        // 100; a lagging builder at head 90 must not reject it with its own cadence window.
+        let handler = validity_handler_at_head(&pool, 90);
+
+        handler
+            .insert_validated_transaction(forwarded(&tx, vec![validity_bound(130)]))
+            .await
+            .expect("a future bound beyond a lagging builder's legacy window must be accepted");
+
+        assert!(in_validity_pool(&pool, hash));
+    }
+
+    /// A configured head source reporting no canonical head must fail closed on single insert.
+    #[tokio::test]
+    async fn rpc_insert_rejects_validity_transaction_when_configured_head_is_unavailable() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let tx = signed_1559_with_fees(&signer, 0, 1_000, 0);
+        let hash = *tx.hash();
+        let handler = validity_handler(&pool).with_builder_head(unavailable_head());
 
         let error = handler
             .insert_validated_transaction(forwarded(&tx, expiry_predicates()))
             .await
-            .expect_err("configured head returning None must fail closed");
+            .expect_err("configured head reporting no canonical head must fail closed");
 
         assert_eq!(error.code(), jsonrpsee::types::ErrorCode::InternalError.code());
         assert!(
-            error.message().contains("builder head is unavailable"),
+            error.message().contains("canonical head is unavailable"),
             "unexpected error: {error}"
         );
         assert!(!in_validity_pool(&pool, hash));
     }
 
-    /// A configured head source that reports no canonical head must fail closed per batch entry.
+    /// A configured head source reporting no canonical head must fail closed per batch entry.
     #[tokio::test]
-    async fn rpc_batch_insert_rejects_validity_transaction_when_configured_head_is_none() {
+    async fn rpc_batch_insert_rejects_validity_transaction_when_configured_head_is_unavailable() {
         let (pool, client) = build_integration_pool();
         let signer = funded_signer(&client);
         let tx = signed_1559_with_fees(&signer, 0, 1_000, 0);
         let hash = *tx.hash();
-        let handler = validity_handler(&pool).with_builder_head(Arc::new(FixedBuilderHead(None)));
+        let handler = validity_handler(&pool).with_builder_head(unavailable_head());
 
         let results = handler
             .insert_validated_transactions(vec![forwarded(&tx, expiry_predicates())])
@@ -4163,10 +4177,12 @@ mod tests {
             .unwrap();
 
         assert_eq!(results.len(), 1);
-        let error = results[0].as_ref().expect("configured head returning None must fail closed");
+        let error = results[0]
+            .as_ref()
+            .expect("configured head reporting no canonical head must fail closed");
         assert_eq!(error.code(), jsonrpsee::types::ErrorCode::InternalError.code());
         assert!(
-            error.message().contains("builder head is unavailable"),
+            error.message().contains("canonical head is unavailable"),
             "unexpected error: {error}"
         );
         assert!(!in_validity_pool(&pool, hash));
@@ -4195,10 +4211,7 @@ mod tests {
         assert_eq!(results.len(), 2);
         let error = results[0].as_ref().expect("validity entry must carry the head error");
         assert_eq!(error.code(), jsonrpsee::types::ErrorCode::InternalError.code());
-        assert!(
-            error.message().contains("canonical head unavailable"),
-            "unexpected error: {error}"
-        );
+        assert!(error.message().contains("best block does not exist"), "unexpected error: {error}");
         assert!(results[1].is_none(), "ordinary entry must succeed");
         assert!(!in_validity_pool(&pool, validity_hash));
         assert!(pool.get(&ordinary_hash).is_some(), "ordinary transaction must be pooled");
@@ -4224,6 +4237,16 @@ mod tests {
 
         // Canonical maintenance drains deadlines through block 10 before admission runs.
         pool.expire_by_block(10);
+        // The canonical head has also advanced through block 10.
+        client.add_header(
+            B256::repeat_byte(0xA),
+            alloy_consensus::Header {
+                number: 10,
+                timestamp: INTEGRATION_POOL_NOW_SECS,
+                ..Default::default()
+            },
+        );
+        assert_eq!(client.best_block_number().unwrap(), 10);
         let error = pool
             .add_validated_lane_transaction(
                 PoolStore::Validity,
@@ -4281,6 +4304,44 @@ mod tests {
         assert!(in_validity_pool(&pool, victim_hash), "live victim must stay pooled");
         assert!(!in_validity_pool(&pool, attacker_hash), "expired attacker must not enter");
         assert_eq!(pool.validity_pool_occupancy().0, 1);
+    }
+
+    /// A reorg that leaves the canonical head below a previously drained deadline must not
+    /// reject an admission whose bound is still ahead of the live head.
+    #[tokio::test]
+    async fn delayed_validity_admission_accepts_bound_above_lowered_canonical_head() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let candidate = signed_1559_with_fees(&signer, 0, 2_000, 2_000)
+            .with_validity_predicates(vec![validity_bound(10)]);
+        let candidate_hash = *candidate.hash();
+        let balance_epoch = pool.validity.pool.read().balance_epoch();
+        let validated =
+            pool.validator().validate_transaction(TransactionOrigin::External, candidate).await;
+        assert!(validated.is_valid());
+
+        // Maintenance drained deadlines through block 10 before a reorg lowered the canonical
+        // head to block 8. The candidate's deadline is 10, so it can still be included by 10.
+        pool.expire_by_block(10);
+        client.add_header(
+            B256::repeat_byte(0x8),
+            alloy_consensus::Header {
+                number: 8,
+                timestamp: INTEGRATION_POOL_NOW_SECS,
+                ..Default::default()
+            },
+        );
+        assert_eq!(client.best_block_number().unwrap(), 8);
+
+        pool.add_validated_lane_transaction(
+            PoolStore::Validity,
+            validated,
+            TransactionOrigin::External,
+            balance_epoch,
+        )
+        .expect("a bound above the lowered canonical head must still admit");
+
+        assert!(in_validity_pool(&pool, candidate_hash));
     }
 
     /// A remembered rejection expires a fixed time after the pool gave it, however often a resend
