@@ -8,12 +8,19 @@
 //! the admission verdict, each transaction's status, the order of the next block's best
 //! transactions, each sender's pending nonce, and what each removed.
 //!
-//! Every difference is reduced to a signature. The deterministic tests below pin the classified
-//! ones: those the redesign documents assert the new behavior and pass, those nothing documents
-//! assert the old behavior on the new pool and fail until the new pool changes. The random test
-//! drives both pools through generated sequences and fails only on a signature outside the
-//! classified ones. `differential_explore` (ignored) runs many seeds and prints every signature
-//! with an example; set `DIFF_SEEDS` (count, default 200) and `DIFF_SMALL=1` for small limits.
+//! Every difference is reduced to a signature, and `CLASSIFIED` lists the known signatures with
+//! a class and an in-repo source: `Expected` (a README section, a doc comment, or the PR #6763
+//! description documents the new behavior), `Known` (a known finding, tracked by a failing test
+//! in `base-mempool` `tests/failing_cases.rs` or a known difference from reth set by the cited
+//! code), or `Consequence` (follows from another difference).
+//!
+//! The deterministic tests pin behavior on both pools: `agree_*` pin what both pools do alike,
+//! `expected_*` assert the documented new behavior where it differs from the old pool, and
+//! `known_*` pin today's difference for a known finding, so they change when that finding is
+//! fixed. `differential_random` drives both pools through generated sequences and allows only
+//! classified signatures, so it fails only on a new, unclassified difference.
+//! `differential_explore` (ignored) runs many seeds and prints every signature with an example;
+//! set `DIFF_SEEDS` (count, default 200) and `DIFF_SMALL=1` for small limits.
 
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
@@ -1196,8 +1203,13 @@ impl Harness {
         let (new, removed) = self.new.submit(&self.world, tx);
         self.trace.push(format!("{step} {:?} -> old {old}, new {new}", tx.spec));
         if old != new {
+            let room = match new {
+                Verdict::PoolFull if self.room_below(&tx.spec, &before) => ",room_below",
+                Verdict::PoolFull => ",no_room_below",
+                _ => "",
+            };
             self.record(
-                format!("{step}|old={old}|new={new}|{context}"),
+                format!("{step}|old={old}|new={new}|{context}{room}"),
                 format!("{:?} at base fee {}", tx.spec, self.world.base_fee),
             );
         }
@@ -1248,8 +1260,9 @@ impl Harness {
     }
 
     /// Which replacement rule separates the pools for `replacement` of `old` (the old pool's
-    /// copy) and `new` (the new pool's): reth's rule (`PriceBumpConfig::is_replacement_underpriced`)
-    /// against the new pool's (`Config::replacement_floor`).
+    /// copy) and `new` (the new pool's): reth's rule
+    /// (`PriceBumpConfig::is_replacement_underpriced`) against the new pool's
+    /// (`Config::replacement_floor`).
     fn replacement_cause(old: &TxSpec, new: &TxSpec, replacement: &TxSpec) -> &'static str {
         let reth_tip = |spec: &TxSpec| match spec.kind {
             Kind::Legacy | Kind::Eip2930 => 0,
@@ -1430,6 +1443,69 @@ impl Harness {
                     && snapshot.new.contains_key(&other.hash)
             })
         })
+    }
+
+    /// Whether the new pool's budget for `spec` held, before it arrived, a transaction outside
+    /// its lane ranked below it, which admission may evict (`Pool::make_room` picks victims
+    /// "strictly below the newcomer", and `base_mempool::Standing` puts Ready above Parked): any
+    /// Parked one when the newcomer would be Ready, else one of the same status with a lower
+    /// rank. The newcomer arrives last, so it is funded only if its payer's balance covers every
+    /// pooled charge with no gap ahead of it plus its own (`base-mempool` README, Funding).
+    fn room_below(&self, spec: &TxSpec, before: &Snapshot) -> bool {
+        let world = &self.world;
+        let payer = spec.fee_payer();
+        let charged: U256 = self
+            .known
+            .values()
+            .filter(|tx| {
+                tx.spec.fee_payer() == payer
+                    && before.new.contains_key(&tx.hash)
+                    && !self.gapped(&tx.spec, before)
+            })
+            .map(|tx| tx.spec.max_cost())
+            .fold(spec.max_cost(), |sum, cost| sum + cost);
+        let ready = !self.gapped(spec, before)
+            && charged <= world.account(Self::address(payer)).balance
+            && spec.max_fee_per_gas >= u128::from(world.base_fee)
+            && spec.predicates.iter().all(|pred| pred.holds(world, world.number + 1))
+            && self.known.values().all(|tx| {
+                tx.spec.lane() != spec.lane()
+                    || tx.spec.nonce >= spec.nonce
+                    || before.new.get(&tx.hash).is_none_or(|(status, _)| *status == St::Ready)
+            });
+        let rank = self.new_rank(spec, before);
+        self.known
+            .values()
+            .filter(|tx| {
+                tx.spec.lane() != spec.lane()
+                    && tx.spec.predicates.is_empty() == spec.predicates.is_empty()
+            })
+            .filter_map(|tx| before.new.get(&tx.hash).map(|(status, _)| (tx, *status)))
+            .any(|(tx, status)| match (ready, status == St::Ready) {
+                (true, false) => true,
+                (false, true) => false,
+                _ => self.new_rank(&tx.spec, before) < rank,
+            })
+    }
+
+    /// The new pool's rank of `spec` at the current base fee: the least payment per gas over
+    /// its lane prefix in the new pool (`base_mempool` order module).
+    fn new_rank(&self, spec: &TxSpec, before: &Snapshot) -> i128 {
+        let base_fee = i128::from(self.world.base_fee);
+        let own = |spec: &TxSpec| {
+            let fee_cap = i128::try_from(spec.max_fee_per_gas).unwrap_or(i128::MAX);
+            let tip_cap = i128::try_from(spec.tip_cap()).unwrap_or(i128::MAX);
+            tip_cap.min(fee_cap - base_fee)
+        };
+        self.known
+            .values()
+            .filter(|tx| {
+                tx.spec.lane() == spec.lane()
+                    && tx.spec.nonce < spec.nonce
+                    && before.new.contains_key(&tx.hash)
+            })
+            .map(|tx| own(&tx.spec))
+            .fold(own(spec), i128::min)
     }
 
     /// Whether the two pools hold different transactions of `sender`.
@@ -2132,9 +2208,11 @@ fn differential_replay() {
 /// How a difference is classified.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Class {
-    /// The redesign documents the new behavior.
+    /// An in-repo source documents the new behavior: a README section, a doc comment in
+    /// `base-mempool` or `base-mempool-check`, or the PR #6763 description.
     Expected,
-    /// A finding already reported, with a failing test elsewhere.
+    /// A known finding: tracked by a failing test in `base-mempool` `tests/failing_cases.rs`, or a
+    /// known difference from reth set by the cited code.
     Known,
     /// Follows from an earlier classified difference: the pools already hold different
     /// transactions of that sender.
@@ -2147,172 +2225,172 @@ const CLASSIFIED: &[(&str, Class, &str)] = &[
     (
         "*|old=FeeCapBelowMinimum|*",
         Class::Known,
-        "round 1 #13: no minimum fee cap; reth refuses a fee cap below the minimum protocol base fee (7 wei)",
+        "known difference from reth: `base_mempool_check::CheckConfig` has no minimum max fee (only `min_max_priority_fee_per_gas`, default 0); reth refuses a fee cap below its minimum protocol base fee (7 wei)",
     ),
     (
         "*|old=Eip7702Policy|*",
         Class::Known,
-        "round 1 #13: no EIP-7702 in-flight limit (reth pool/txpool.rs check_delegation_limit)",
+        "known difference from reth: no EIP-7702 in-flight or authority limit; the `base-mempool-check` README (Overview) says an EIP-7702 authority \"is not named\"; reth refuses in `check_delegation_limit`",
     ),
     (
         "*|replace,reth_rounds_up*",
         Class::Known,
-        "round 1 #13: price bump rounding; reth rounds the bumped fee up, the pool down plus 1 wei",
+        "known difference from reth: `base_mempool::Config::replacement_floor` rounds the bump down with at least 1 wei; reth rounds it up",
     ),
     (
         "removed|*|new=Evicted|victim_Parked,newcomer_Parked_gapped,*",
         Class::Known,
-        "gapped Parked spam evicting executable Parked",
+        "tracked by `base-mempool` tests/failing_cases.rs `gapped_newcomer_does_not_evict_executable_parked`",
     ),
     (
         "*|old=AccountFull|new=*|replace,*",
         Class::Expected,
-        "brief §4: one transaction per replay slot, so a replacement adds no charge; reth checks its account cap before replacement",
+        "`base_mempool::Pool::admit` decides the replacement before the account limit, so a replacement leaves the count unchanged; reth checks its account cap before replacement",
     ),
     (
         "*|old=AlreadyKnown|new=Accepted|*pooled*",
         Class::Expected,
-        "brief §3: a same-hash submission with equivalent conditions is Held",
+        "`base-mempool` README, Answers: `Held` includes \"the same bytes with matching predicate conditions\"",
     ),
     (
         "*|old=Accepted|new=ReplacementUnderpriced|replace,zero_tip*",
         Class::Expected,
-        "brief §4: a replacement must bump a nonzero old priority-fee cap; reth exempts a zero new tip",
+        "`base_mempool::Config::replacement_floor` raises a nonzero old max priority fee; reth exempts a zero new tip",
     ),
     (
         "*|old=Accepted|new=ReplacementUnderpriced|replace,gas_price_as_tip*",
         Class::Expected,
-        "brief §4: legacy and EIP-2930 gas price supplies both caps",
+        "the gas price is the max priority fee of legacy and EIP-2930 transactions (`base-mempool-check` `Check::check_gas`), which `base_mempool::Config::replacement_floor` raises",
     ),
     (
         "order|after_fee_drop,*",
         Class::Expected,
-        "brief §4 payment per gas at the current base fee; reth keeps stale priorities when the base fee falls",
+        "`base-mempool` order module (src/order.rs): rank is the payment at the current base fee; reth keeps stale priorities when the base fee falls",
     ),
     (
         "status|*|old=Ready|new=Parked:behind_*|*nonce_lowered_by_reorg*",
         Class::Expected,
-        "brief §4: Ready is a lane prefix; reth keeps a successor pending when a reorg lowers the nonce",
+        "`base-mempool` README, Lanes (\"Ready is a prefix of a lane\") and Chain (a rewind restores before); reth keeps a successor pending when a reorg lowers the nonce",
     ),
     (
-        "removed|*|new=Evicted|*",
+        "removed|*|new=Evicted|victim_Parked*",
         Class::Expected,
-        "brief §4 capacity: one budget, lowest rank evicted, Parked first; reth has three subpool limits",
+        "`base-mempool` README, Order: one fee order per budget, read \"from the bottom by eviction, Parked first\", taking the victim's lane suffix; reth has three subpool limits",
     ),
     (
-        "*|old=Accepted|new=PoolFull|*",
+        "removed|*|new=Evicted|victim_Ready*,newcomer_Ready*",
         Class::Expected,
-        "brief §4 capacity: a Parked arrival cannot evict a Ready transaction; reth queues it in its own subpool",
+        "`base-mempool` README, Order, and src/admit.rs `Pool::make_room` (\"Parked first, then Ready, each strictly below the newcomer\"): a Ready newcomer may evict a lower-ranked Ready transaction",
+    ),
+    (
+        "*|old=Accepted|new=PoolFull|*,no_room_below",
+        Class::Expected,
+        "src/admit.rs `Pool::make_room` evicts only \"strictly below the newcomer\" and `base_mempool::Standing` ranks Ready above Parked: no pooled transaction ranked below it; reth files it in another subpool",
     ),
     (
         "removed|admit|old=removed|new=kept_*",
         Class::Expected,
-        "brief §4 capacity: reth truncates a full subpool the new pool does not have",
+        "`base_mempool::Pool::admit` removes only a replaced transaction or eviction victims (`base-mempool` README, Order); reth truncates a full subpool",
     ),
     (
         "*|old=AccountFull|new=Accepted|*",
         Class::Known,
-        "round 1 #4: 1,024 per-account cap (brief §4, sender and payer) vs reth's 16 slots and the guard's 16 payments per payer",
+        "known difference from reth: `base_mempool::Config` default `max_account_txs` is 1,024, counting sender and payer; reth allows 16 slots and the old guard 16 payments per payer (`DEFAULT_PAYMENT_LIMIT`)",
     ),
     (
         "order|*new_prefix_min",
         Class::Expected,
-        "brief §4: a lane ranks by the minimum payment of its prefix (10, 2, 100 ranks 10, 2, 2)",
+        "`base-mempool` order module (src/order.rs): \"a transaction ranks at the minimum over its lane prefix\"",
     ),
     (
         "order|*tie_fewer_predicates_first",
         Class::Expected,
-        "brief §4: ties use funding order; reth's `UnifiedTipPriority` puts fewer predicates first",
+        "`base_mempool::Standing` orders equal ranks \"older first\"; reth's `UnifiedTipPriority` puts fewer predicates first",
     ),
     (
         "status|*|old=Ready|new=Parked:Condition|*predicates*",
         Class::Expected,
-        "brief §4: Ready needs the predicates to hold; the old validity store leaves them to the build",
+        "`base_mempool::Wait::Condition` (\"A condition does not hold\"), conditions derived from predicates (`base-mempool` README); the old validity store leaves them to the build",
     ),
     (
         "*|old=Accepted|new=ReplacementUnderpriced|replace,validity_fee_cap_only*",
         Class::Expected,
-        "brief §4: every replay slot needs the configured bump; the old validity store takes any higher fee cap",
+        "`base_mempool::Config::replacement_floor` applies to every replay slot; the old validity store takes any higher fee cap",
     ),
     (
         "status|*|old=Parked|new=Ready:*cross_store*",
         Class::Expected,
-        "brief §1: one store per replica; the old protocol pool cannot see a predecessor in the validity store",
+        "`base-mempool` README, Lanes: an account's nonce sequence is one lane whatever the type (PR #6763 description, Why: \"a sender's lane can span three stores\")",
     ),
     (
         "status|*|old=Ready|new=Parked:Funds|*shared_payer*",
         Class::Expected,
-        "brief §4: funding is per charged account across the transactions it sponsors",
-    ),
-    (
-        "removed|block|old=removed|new=kept_Parked|*shared_payer*",
-        Class::Expected,
-        "base-mempool README Funding: charges the balance does not cover wait; the old guard evicts them",
+        "`base-mempool` README, Funding: per account, the charges of every pooled transaction \"in any role\" are summed",
     ),
     (
         "status|*|old=Ready|new=Parked:*|*store_sidecar*",
         Class::Expected,
-        "brief §4 Ready (fee cap, funds); the old sidecar files a lane prefix pending and leaves base fee and funding to the build (pool.rs sync_base_fee: base fee only ranks eviction)",
+        "`base_mempool::Wait` (BelowBaseFee, Funds) parks it; the old sidecar files a lane prefix pending and leaves base fee and funding to the build (pool.rs `sync_base_fee`: base fee only ranks eviction)",
     ),
     (
         "status|*|old=Ready|new=Parked:*|*store_validity*",
         Class::Expected,
-        "brief §4 Ready (fee cap, predicates, funds); the old validity store files a lane prefix pending and leaves the rest to the build",
+        "`base_mempool::Wait` (BelowBaseFee, Funds, Condition) parks it; the old validity store files a lane prefix pending and leaves the rest to the build",
     ),
     (
         "status|*|old=Ready|new=Parked:*Funds*|*multi_store_charges*",
         Class::Expected,
-        "brief §1/§4: spending against one balance crossed stores; funding is per charged account across lanes",
+        "`base-mempool` README, Lanes: \"One account's lanes share its balance\" (PR #6763 description, Why: \"each store prices a transaction alone\")",
     ),
     (
         "removed|reorg|old=removed|new=kept_*",
         Class::Expected,
-        "base-mempool README Chain: a rewind restores before; the old state-diff listener flushes every guarded Base and validity transaction on a reorg",
+        "`base-mempool` README, Chain: rewinding restores `before`; the old state-diff listener flushes every guarded Base and validity transaction on a reorg",
     ),
     (
         "removed|block|old=removed|new=kept_Parked:*Funds*",
         Class::Expected,
-        "base-mempool README Funding: charges the balance does not cover wait; the old guard evicts them on a balance diff",
+        "`base-mempool` README, Funding: \"those the balance does not cover wait\"; the old guard evicts them on a balance diff",
     ),
     (
         "removed|block|old=removed|new=kept_Parked:*|payer_short,*",
         Class::Expected,
-        "base-mempool README Funding and Lanes: charges the balance does not cover wait, and a gapped one takes none of it; the old guard drops a transaction whose own cost exceeds the new balance (guard.rs on_balance_changed)",
+        "`base-mempool` README, Funding (\"those the balance does not cover wait\") and Lanes (a gapped one takes \"none of the balance\"); the old guard drops a transaction whose own cost exceeds the new balance (guard.rs `on_balance_changed`)",
     ),
     (
         "order|old_yields_twice",
         Class::Expected,
-        "brief §1/§4: one store, Ready is a lane prefix; after a reorg lowers a nonce reth keeps a protocol successor pending, and the old merge yields it both from the protocol pool and as a bridged descendant of the validity run (best.rs `BridgedDescendants`)",
+        "`base-mempool` order module (src/order.rs): reading from the top \"yields every lane in nonce order\"; after a reorg lowers a nonce the old merge yields a protocol successor both from reth's pool and as a bridged descendant of the validity run (best.rs `BridgedDescendants`)",
     ),
     (
         "order|same_lane_cross_store",
         Class::Expected,
-        "brief §1/§4: one store, Ready is a lane prefix; the old merge yields a protocol successor before its validity-store predecessor (reth keeps it pending after a reorg lowers the nonce)",
+        "`base-mempool` order module (src/order.rs): reading from the top \"yields every lane in nonce order\"; the old merge yields a protocol successor before its validity-store predecessor after a reorg lowers the nonce",
     ),
     (
         "order|*tie_funding_order",
         Class::Expected,
-        "brief §4: ties use funding order, the latest arrival among a transaction and its lane predecessors; reth uses the transaction's own submission id",
+        "`base_mempool::Terms::arrival`: the newest arrival over the lane prefix \"orders transactions of equal rank\"; reth uses the transaction's own submission id",
     ),
     (
         "admit|old=Accepted|new=AccountFull|*",
         Class::Expected,
-        "brief §4: the account cap counts each transaction against the sender and any distinct payer",
+        "`base-mempool` README, Account cap: counts transactions charging an account \"as sender or payer\"",
     ),
     (
         "*|old=AlreadyKnown|new=Other(OtherPredicates)|*",
         Class::Expected,
-        "brief §3: a different condition set cannot overwrite the held copy",
+        "`base_mempool::PoolRefusal::OtherPredicates`: \"The pooled copy keeps its own\"",
     ),
     (
         "*|old=Expired|new=InsufficientFunds|*",
         Class::Expected,
-        "mempool-check README: the check refuses an account that cannot pay before the pool sees the window",
+        "`base-mempool-check` README, Overview: an account that cannot pay is refused before the pool, which decides the window's expiry on its own values",
     ),
     (
-        "removed|admit|*|same_slot,*",
+        "removed|*|same_slot,*",
         Class::Consequence,
-        "the replaced transaction of a submission the pools answered differently",
+        "the replaced transaction of a submission (admit, resend or reorg re-add) the pools answered differently",
     ),
     (
         "removed|reorg_readd|old=removed|new=kept_*",
@@ -2403,6 +2481,19 @@ fn classification_patterns_match() {
         "removed|admit|old=kept_Parked|new=Evicted|victim_Parked_gapped,newcomer_Parked_gapped,-"
     ));
     assert_eq!(classify("pending_nonce|same"), None);
+    // Evicting a Ready transaction for a Parked newcomer, or refusing a full budget that held a
+    // transaction ranked below the newcomer, is undocumented and stays unclassified.
+    assert_eq!(
+        classify("removed|admit|old=kept_Ready|new=Evicted|victim_Ready,newcomer_Parked,-"),
+        None
+    );
+    assert_eq!(classify("admit|old=Accepted|new=PoolFull|-,room_below"), None);
+    assert!(classify("admit|old=Accepted|new=PoolFull|gap,no_room_below").is_some());
+    // A resend can replace a pooled transaction too.
+    assert!(
+        classify("removed|resend|old=removed|new=kept_Ready:|same_slot,predicates,store_validity")
+            .is_some()
+    );
 }
 
 impl Harness {
@@ -2574,9 +2665,9 @@ fn agree_exact_ten_percent_bump_and_just_under() {
 }
 
 /// Scenario: the same signed bytes are submitted twice while pooled.
-/// Old: reth refuses the second copy as already imported. New: `Held`, as documented in brief §3
-/// ("A same-hash submission with equivalent normalized conditions is `Held`") and the
-/// `base-mempool` README (Answers).
+/// Old: reth refuses the second copy as already imported. New: `Held`, as the `base-mempool`
+/// README (Answers) documents ("`Held` (in the pool, including the same bytes with matching
+/// predicate conditions)").
 #[test]
 fn expected_duplicate_of_pooled_tx_is_held() {
     let mut harness = Harness::new(Limits::Default);
@@ -2587,8 +2678,9 @@ fn expected_duplicate_of_pooled_tx_is_held() {
 
 /// Scenario: an EIP-1559 transaction tipping 100 is replaced by one with twice the fee cap and a
 /// zero tip. Old: reth skips the tip bump when the new tip is zero
-/// (`PriceBumpConfig::is_replacement_underpriced`) and replaces. New: refused, as brief §4
-/// requires "the configured bump on the fee cap and on a nonzero old priority-fee cap".
+/// (`PriceBumpConfig::is_replacement_underpriced`) and replaces. New: refused, as
+/// `base_mempool::Config::replacement_floor` raises both the max fee and a nonzero max priority
+/// fee.
 #[test]
 fn expected_zero_tip_replacement_needs_tip_bump() {
     let mut harness = Harness::new(Limits::Default);
@@ -2599,8 +2691,9 @@ fn expected_zero_tip_replacement_needs_tip_bump() {
 }
 
 /// Scenario: a legacy transaction priced 1,000 is replaced by an EIP-1559 one with fee cap 1,100
-/// and tip 10. Old: reth reads no tip on the legacy transaction and replaces. New: refused, as
-/// brief §4 has the legacy and EIP-2930 gas price supply both caps.
+/// and tip 10. Old: reth reads no tip on the legacy transaction and replaces. New: refused: the
+/// gas price is the max priority fee of a legacy or EIP-2930 transaction (`base-mempool-check`
+/// `Check::check_gas`), and `base_mempool::Config::replacement_floor` raises it.
 #[test]
 fn expected_legacy_gas_price_counts_as_tip_for_replacement() {
     let mut harness = Harness::new(Limits::Default);
@@ -2616,8 +2709,8 @@ fn expected_legacy_gas_price_counts_as_tip_for_replacement() {
 /// Scenario: A (legacy, 300) outranks B (fee cap 1,000, tip 150) at base fee 100; the base fee
 /// rises to 300 (A tips 0) and falls back to 100. Old: reth keeps the priority it gave A at 300,
 /// since `TxPool::update_basefee` re-prioritizes only when the base fee rises, so B stays first.
-/// New: A first again, as brief §4 ranks by `min(priority_fee_cap, fee_cap - base_fee)` at the
-/// current base fee.
+/// New: A first again, as the `base-mempool` order module (`src/order.rs`) ranks by
+/// `min(max_priority_fee_per_gas, max_fee_per_gas - base_fee_per_gas)` at the current base fee.
 #[test]
 fn expected_best_order_follows_base_fee_after_it_falls() {
     let mut harness = Harness::new(Limits::Default);
@@ -2636,8 +2729,8 @@ fn expected_best_order_follows_base_fee_after_it_falls() {
 
 /// Scenario: a block consumes sender 2's nonce 0 with a transaction neither pool held, making
 /// its pooled nonce 1 Ready; a one-block reorg undoes that block. Old: reth keeps nonce 1 pending
-/// behind the reopened gap. New: Parked, as brief §4 makes Ready a prefix of each lane
-/// ("its predecessors must be present and Ready").
+/// behind the reopened gap. New: Parked, as the `base-mempool` README (Lanes) makes "Ready a
+/// prefix of a lane", and a rewind restores the block's before values (Chain).
 #[test]
 fn expected_reorg_lowering_a_nonce_parks_its_successors() {
     let mut harness = Harness::new(Limits::Default);
@@ -2651,8 +2744,9 @@ fn expected_reorg_lowering_a_nonce_parks_its_successors() {
 
 /// Scenario: with small limits (6 transactions in a budget), six Ready transactions fill the
 /// pool and a transaction behind a nonce gap arrives. Old: reth files it in its own queued
-/// subpool, which has room. New: refused, as brief §4 has one budget for Ready and Parked and "A
-/// Parked arrival cannot evict a Ready transaction".
+/// subpool, which has room. New: refused, as the `base-mempool` README (Order) has one fee order
+/// per budget for Ready and Parked, `base_mempool::Standing` ranks "Ready above Parked", and
+/// admission evicts only below the newcomer (`Pool::make_room` in `src/admit.rs`).
 #[test]
 fn expected_parked_arrival_cannot_evict_ready_in_a_full_budget() {
     let mut harness = Harness::new(Limits::Small);
@@ -2665,10 +2759,41 @@ fn expected_parked_arrival_cannot_evict_ready_in_a_full_budget() {
     assert_eq!(gapped, (Verdict::Accepted, Verdict::PoolFull));
 }
 
+/// Scenario: with small limits, sender 1 (two transfers' worth) spends its whole balance on its
+/// nonce 0, so its Base nonce 1 waits on funds; four zero-tip transactions of other senders fill
+/// the rest of the budget, and sender 1 sends a zero-tip Base transaction on a nonce channel.
+/// Old: the sidecar, a separate store, has room and takes it. New: refused. The newcomer arrives
+/// last, so its account's balance does not cover it (`base-mempool` README, Funding) and it
+/// would be Parked, and the only Parked transaction ranks equal to it, not "strictly below the
+/// newcomer" (`Pool::make_room` in `src/admit.rs`). The random test's estimate of room must
+/// count funding.
+#[test]
+fn expected_unfunded_arrival_cannot_evict_an_equal_parked_tx() {
+    let mut harness = Harness::new(Limits::Small);
+    let zero_tip = |spec: TxSpec, fee| spec.fees(fee, 0);
+    harness.send(zero_tip(TxSpec::new(3, 0), 100));
+    harness.send(zero_tip(TxSpec::new(0, 1), 100));
+    harness.send(zero_tip(TxSpec::new(2, 0), 100));
+    harness.send(zero_tip(TxSpec::new(1, 0), 2_000));
+    let parked = zero_tip(TxSpec::base(1, BaseKey::Account, 1).gas(60_000), 100);
+    harness.send(parked.clone());
+    harness.send(zero_tip(TxSpec::new(0, 0), 100));
+    assert_eq!(harness.statuses(Harness::hash(&parked)).1, Some(St::Parked));
+    let channel = zero_tip(TxSpec::base(1, BaseKey::Channel(1), 0).gas(60_000), 100);
+    assert_eq!(harness.send(channel), (Verdict::Accepted, Verdict::PoolFull));
+    let unclassified: Vec<&str> = harness
+        .diffs
+        .iter()
+        .map(|diff| diff.signature.as_str())
+        .filter(|signature| classify(signature).is_none())
+        .collect();
+    assert!(unclassified.is_empty(), "{unclassified:?}");
+}
+
 /// Scenario: with small limits, five Ready transactions and one behind a gap fill the budget and
 /// a Ready transaction arrives. Old: reth's pending subpool has room and keeps all seven. New:
-/// the Parked transaction is evicted for the Ready one, as brief §4 searches lower-ranked
-/// entries and Ready always outranks Parked.
+/// the Parked transaction is evicted for the Ready one, as eviction reads the budget's order
+/// "from the bottom ..., Parked first" (`base-mempool` README, Order).
 #[test]
 fn expected_ready_arrival_evicts_parked_in_a_full_budget() {
     let mut harness = Harness::new(Limits::Small);
@@ -2684,8 +2809,9 @@ fn expected_ready_arrival_evicts_parked_in_a_full_budget() {
 
 /// Scenario: with small limits (4 per account), a sender pools nonces 1 to 4 behind a gap, then
 /// sends nonce 0. Old: reth always admits the on-chain nonce past the account cap and keeps all
-/// five. New: nonce 0 evicts the highest Parked nonce of its own lane, as brief §4 allows ("a
-/// same-lane victim can make room for a missing nonce").
+/// five. New: nonce 0 evicts the highest Parked nonce of its own lane, as the `base-mempool`
+/// README (Order) allows: "At the account cap, the victim is a Parked transaction charging the
+/// account, outside the newcomer's lane when possible".
 #[test]
 fn expected_gap_filler_at_account_cap_evicts_own_highest_parked() {
     let mut harness = Harness::new(Limits::Small);
@@ -2699,8 +2825,9 @@ fn expected_gap_filler_at_account_cap_evicts_own_highest_parked() {
 }
 
 /// Scenario: with default limits, one sender pools 17 consecutive nonces. Old: reth refuses the
-/// 17th (`max_account_slots`, 16). New: holds it (`max_account_txs`, 1,024). Config difference,
-/// KNOWN (round 1 #4).
+/// 17th (`max_account_slots`, 16). New: holds it (`base_mempool::Config` default
+/// `max_account_txs`, 1,024). A known difference from reth; the intended cap is undecided, so
+/// this pins today's value and changes when the cap does.
 #[test]
 fn known_default_account_cap_is_1024_not_16() {
     let mut harness = Harness::new(Limits::Default);
@@ -2712,8 +2839,8 @@ fn known_default_account_cap_is_1024_not_16() {
 
 /// Scenario: with default limits, a sender pools 16 nonces (reth's slot limit) and replaces
 /// nonce 5 with a 10% bump. Old: reth checks its account cap before replacement and refuses
-/// ("txpool is full"). New: replaces, as brief §4 holds one transaction per replay slot, so a
-/// replacement adds no charge to the account.
+/// ("txpool is full"). New: replaces, as `base_mempool::Pool::admit` decides the replacement
+/// before the account limit, and a replacement leaves the account's count unchanged.
 #[test]
 fn expected_replacement_at_account_cap_is_accepted() {
     let mut harness = Harness::new(Limits::Default);
@@ -2727,7 +2854,8 @@ fn expected_replacement_at_account_cap_is_accepted() {
 /// Scenario: sender 0 pools nonce 0 tipping 0, sender 2 nonce 0 tipping 0, then sender 0 nonce 1
 /// tipping 20. Old: reth yields sender 0's nonce 1 on its own tip once nonce 0 is out, ahead of
 /// sender 2. New: nonce 1 ranks at its lane's prefix minimum (0) and the tie goes to the earlier
-/// arrival, as brief §4 states ("A lane offering 10, 2, 100 gwei per gas ranks 10, 2, 2").
+/// arrival, as the `base-mempool` order module (`src/order.rs`) states ("a transaction ranks at
+/// the minimum over its lane prefix").
 #[test]
 fn expected_lane_ranks_by_its_prefix_minimum() {
     let mut harness = Harness::new(Limits::Default);
@@ -2803,7 +2931,8 @@ fn agree_validity_expiry_and_cross_store_replacement() {
 
 /// Scenario: a validity transaction whose balance predicate does not hold at the head. Old: the
 /// validity store files it pending and leaves its predicates to the build. New: Parked on the
-/// condition, as brief §4 makes Ready require that "its predicates must hold".
+/// condition (`base_mempool::Wait::Condition`, "A condition does not hold"); the `base-mempool`
+/// README derives conditions from the predicates.
 #[test]
 fn expected_unmet_predicate_parks_validity_tx() {
     let mut harness = Harness::new(Limits::Default);
@@ -2817,8 +2946,8 @@ fn expected_unmet_predicate_parks_validity_tx() {
 
 /// Scenario: a validity transaction is replaced by the same with predicates and a fee cap 1 wei
 /// higher. Old: `BasePooledTransaction::is_replacement_underpriced` takes any higher fee cap when
-/// both carry predicates. New: refused, as brief §4 requires the configured bump to replace any
-/// replay slot.
+/// both carry predicates. New: refused, as `base_mempool::Config::replacement_floor` applies to
+/// every replay slot (`PoolRefusal::ReplacementUnderpriced`).
 #[test]
 fn expected_validity_replacement_needs_the_bump() {
     let mut harness = Harness::new(Limits::Default);
@@ -2829,8 +2958,9 @@ fn expected_validity_replacement_needs_the_bump() {
 }
 
 /// Scenario: nonce 0 carries predicates, nonce 1 does not. Old: nonce 0 lives in the validity
-/// store and nonce 1 in reth's pool, which sees a gap and queues it. New: both Ready, as brief §1
-/// puts every transaction type in one store so consecutive nonces do not cross stores.
+/// store and nonce 1 in reth's pool, which sees a gap and queues it. New: both Ready, as the
+/// `base-mempool` README (Lanes) makes an account's nonce sequence one lane whatever the type
+/// (PR #6763 description, Why: "a sender's lane can span three stores").
 #[test]
 fn expected_successor_of_a_validity_tx_is_ready() {
     let mut harness = Harness::new(Limits::Default);
@@ -2842,7 +2972,7 @@ fn expected_successor_of_a_validity_tx_is_ready() {
 
 /// Scenario: a regular transaction and an older validity transaction tie on tip. Old: reth's
 /// `UnifiedTipPriority` breaks the tie by fewer predicates, so the regular one goes first. New:
-/// the earlier arrival goes first, as brief §4 breaks ties by funding order.
+/// the earlier arrival goes first: `base_mempool::Standing` orders equal ranks "older first".
 #[test]
 fn expected_tie_goes_to_earlier_arrival_not_fewer_predicates() {
     let mut harness = Harness::new(Limits::Default);
@@ -2857,8 +2987,8 @@ fn expected_tie_goes_to_earlier_arrival_not_fewer_predicates() {
 
 /// Scenario: payer 1 (two transfers' worth) sponsors three Base transactions it can fund one at a
 /// time but not together. Old: all three pending. New: only what the payer covers is Ready, the
-/// rest Parked on funds, as brief §4 funds per charged account "across the account's own lanes
-/// and transactions it sponsors".
+/// rest Parked on funds, as the `base-mempool` README (Funding) sums, for each account, "the
+/// charges of every pooled transaction ... (Ready or Parked, in any role)".
 #[test]
 fn expected_payer_funds_its_sponsored_txs_together() {
     let mut harness = Harness::new(Limits::Default);
@@ -2895,8 +3025,10 @@ fn expected_sponsored_txs_wait_when_the_payer_balance_drops() {
 }
 
 /// Scenario: one payer sponsors 17 Base transactions. Old: the guard refuses the 17th
-/// (`DEFAULT_PAYMENT_LIMIT`, 16). New: holds it, as brief §4 caps an account at 1,024
-/// transactions counting those it pays for. Config difference, KNOWN with round 1 #4.
+/// (`DEFAULT_PAYMENT_LIMIT`, 16). New: holds it, as `base_mempool::Config` default
+/// `max_account_txs` (1,024) counts transactions charging an account "as sender or payer". A
+/// known difference from the old guard; the intended cap is undecided, so this pins today's
+/// value and changes when the cap does.
 #[test]
 fn known_payer_cap_is_1024_not_16() {
     let mut harness = Harness::new(Limits::Default);
@@ -2909,8 +3041,8 @@ fn known_payer_cap_is_1024_not_16() {
 
 /// Scenario: a nonce-channel Base transaction whose fee cap the base fee passes. Old: the sidecar
 /// keeps it pending, since its base fee only ranks eviction candidates (`sync_base_fee`) and the
-/// build checks the fee cap. New: Parked below the base fee, as brief §4 makes Ready require that
-/// "its fee cap ... must allow the target block".
+/// build checks the fee cap. New: Parked below the base fee (`base_mempool::Wait::BelowBaseFee`,
+/// "Its max fee is below the base fee").
 #[test]
 fn expected_sidecar_tx_below_base_fee_is_parked() {
     let mut harness = Harness::new(Limits::Default);
@@ -2938,8 +3070,8 @@ fn expected_reorg_keeps_base_transactions() {
 /// Scenario: sender 3 (one transfer's worth at fee cap 1,000) pools a nonceless Base transaction
 /// in the sidecar, then a Base transaction on its account nonce in reth's pool; together they
 /// exceed its balance. Old: each store funds its own, both pending. New: the second waits for
-/// funds, as brief §4 funds an account across all its lanes (brief §1: spending against one
-/// balance crossed stores).
+/// funds, as the `base-mempool` README (Lanes) has "One account's lanes share its balance" (PR
+/// #6763 description, Why: "each store prices a transaction alone").
 #[test]
 fn expected_funding_spans_old_stores() {
     let mut harness = Harness::new(Limits::Default);
@@ -2952,8 +3084,8 @@ fn expected_funding_spans_old_stores() {
 }
 
 /// Scenario: the same signed bytes are submitted again with other predicates. Old: refused as
-/// already imported (by hash). New: refused because the pooled copy keeps its own predicates, as
-/// brief §3 states ("A different condition set cannot overwrite the held copy").
+/// already imported (by hash). New: refused because the pooled copy keeps its own predicates
+/// (`base_mempool::PoolRefusal::OtherPredicates`, "The pooled copy keeps its own").
 #[test]
 fn expected_same_bytes_with_other_predicates_keep_the_pooled_copy() {
     let mut harness = Harness::new(Limits::Default);
@@ -2968,8 +3100,10 @@ fn expected_same_bytes_with_other_predicates_keep_the_pooled_copy() {
 /// same tip, then sender 1's nonce 0 with a higher tip. Old: the validity store breaks the tie
 /// between sender 1's nonce 1 and sender 2's nonce 0 by each one's own submission, so sender 1's
 /// nonce 1 goes first. New: the tie goes by funding order, the latest arrival among a transaction
-/// and its lane predecessors (brief §4), so sender 2's nonce 0 goes first. (Reth's protocol pool
-/// agrees with the new pool here: it numbers a transaction again when it is promoted.)
+/// and its lane predecessors (`base_mempool::Terms::arrival`, "Newest arrival over the lane
+/// prefix. Orders transactions of equal rank"), so sender 2's nonce 0 goes first. (Reth's
+/// protocol pool agrees with the new pool here: it numbers a transaction again when it is
+/// promoted.)
 #[test]
 fn expected_tie_follows_the_latest_arrival_in_the_lane() {
     let mut harness = Harness::new(Limits::Default);
