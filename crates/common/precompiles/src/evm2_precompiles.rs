@@ -2,7 +2,10 @@
 
 use alloc::{borrow::Cow, vec::Vec};
 
-use alloy_primitives::{Address, map::AddressMap};
+use alloy_primitives::{
+    Address,
+    map::{AddressMap, AddressSet},
+};
 use base_common_genesis::{BaseFeature, BaseUpgrade};
 use base_precompile_storage::{
     Evm2PrecompileStorageProvider, IntoEvm2PrecompileResult, StorageCtx,
@@ -305,6 +308,7 @@ where
         &mut self,
         moves: &[(Address, Address)],
     ) -> Result<(), MovePrecompileError> {
+        let mut seen = AddressSet::with_capacity_and_hasher(moves.len(), Default::default());
         let mut changes = Vec::with_capacity(moves.len());
         for &(src, dest) in moves {
             if src == dest {
@@ -313,7 +317,7 @@ where
             if !self.contains(&src) {
                 return Err(MovePrecompileError::NotAPrecompile(src));
             }
-            if changes.iter().any(|&(seen, _, _)| seen == src) {
+            if !seen.insert(src) {
                 continue;
             }
             changes.push((src, dest, self.original(&src)));
