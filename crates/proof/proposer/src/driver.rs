@@ -111,6 +111,7 @@ where
     session: TokioMutex<Option<(CancellationToken, JoinHandle<()>)>>,
     global_cancel: CancellationToken,
     running: Arc<AtomicBool>,
+    panicked: Arc<AtomicBool>,
 }
 
 impl<R> std::fmt::Debug for PipelineHandle<R>
@@ -120,6 +121,7 @@ where
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PipelineHandle")
             .field("running", &self.running.load(Ordering::Relaxed))
+            .field("panicked", &self.panicked.load(Ordering::Relaxed))
             .finish_non_exhaustive()
     }
 }
@@ -135,7 +137,13 @@ where
             session: TokioMutex::new(None),
             global_cancel,
             running: Arc::new(AtomicBool::new(false)),
+            panicked: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Returns a shared flag set to `true` if a pipeline task panics.
+    pub fn panic_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.panicked)
     }
 }
 
@@ -147,6 +155,10 @@ where
     async fn start_proposer(&self) -> Result<(), String> {
         let mut session = self.session.lock().await;
 
+        if self.panicked.load(Ordering::Acquire) {
+            return Err("proving pipeline task panicked; service is shutting down".into());
+        }
+
         if self.running.load(Ordering::Acquire) {
             return Err("proposer is already running".into());
         }
@@ -156,7 +168,9 @@ where
         if let Some((_, task)) = session.take()
             && let Err(e) = task.await
         {
+            self.panicked.store(true, Ordering::Release);
             error!(error = %e, "previous pipeline run panicked");
+            return Err(format!("proving pipeline task panicked: {e}"));
         }
 
         self.running.store(true, Ordering::Release);
@@ -165,9 +179,14 @@ where
         let pipeline = Arc::clone(&self.pipeline);
 
         let running = Arc::clone(&self.running);
+        let global_cancel = self.global_cancel.clone();
         let run_cancel = cancel.clone();
         let handle = tokio::spawn(async move {
+            // If `pipeline.run` unwinds, dropping `panic_guard` cancels the service-wide
+            // token immediately so `ProposerService` drains and exits with an error.
+            let panic_guard = global_cancel.drop_guard();
             pipeline.run(run_cancel).await;
+            panic_guard.disarm();
             running.store(false, Ordering::Release);
         });
 
@@ -180,15 +199,21 @@ where
     async fn stop_proposer(&self) -> Result<(), String> {
         let mut session = self.session.lock().await;
         let Some((cancel, task)) = session.take() else {
+            if self.panicked.load(Ordering::Acquire) {
+                return Err("proving pipeline task panicked".into());
+            }
             return Err("proposer is not running".into());
         };
 
         cancel.cancel();
-        if let Err(e) = task.await {
+        let result = task.await;
+        self.running.store(false, Ordering::Release);
+        if let Err(e) = result {
+            self.panicked.store(true, Ordering::Release);
             error!(error = %e, "proving pipeline task panicked");
+            return Err(format!("proving pipeline task panicked: {e}"));
         }
 
-        self.running.store(false, Ordering::Release);
         info!("proving pipeline stopped");
         Ok(())
     }
@@ -340,5 +365,105 @@ mod tests {
 
         handle.stop_proposer().await.expect("stop should join the run that exited on its own");
         assert!(handle.stop_proposer().await.unwrap_err().contains("not running"));
+    }
+
+    #[tokio::test]
+    async fn test_pipeline_handle_panic_cancels_global_token_and_blocks_restart() {
+        #[derive(Debug)]
+        struct PanickingRollup;
+
+        #[async_trait]
+        impl RollupProvider for PanickingRollup {
+            async fn sync_status(
+                &self,
+            ) -> base_proof_rpc::RpcResult<base_optimism_rpc::SyncStatus> {
+                panic!("simulated rollup panic");
+            }
+            async fn output_at_block(
+                &self,
+                _: u64,
+            ) -> base_proof_rpc::RpcResult<base_optimism_rpc::OutputAtBlock> {
+                unimplemented!()
+            }
+            async fn fresh_output_at_block(
+                &self,
+                _: u64,
+            ) -> base_proof_rpc::RpcResult<base_optimism_rpc::OutputAtBlock> {
+                unimplemented!()
+            }
+        }
+
+        let cancel = CancellationToken::new();
+        let l1 = Arc::new(MockL1::new(1000));
+        let l2 = Arc::new(MockL2);
+        let rollup = Arc::new(PanickingRollup);
+        let anchor_registry: Arc<dyn base_proof_contracts::AnchorStateRegistryClient> =
+            Arc::new(MockAnchorStateRegistry {
+                anchor_root: test_anchor_root(0),
+                anchor_game: Address::ZERO,
+            });
+        let factory: Arc<dyn base_proof_contracts::DisputeGameFactoryClient> =
+            Arc::new(MockDisputeGameFactory::default());
+        let proof_requester: Arc<dyn base_prover_service_client::ProofRequesterProvider> =
+            Arc::new(MockProofRequester::default());
+        let verifier: Arc<dyn base_proof_contracts::AggregateVerifierClient> =
+            Arc::new(MockAggregateVerifier::default().client());
+        let output_proposer: Arc<dyn crate::OutputProposer> =
+            Arc::new(MockOutputProposer::default());
+        let config = DriverConfig { poll_interval: Duration::from_secs(60), ..Default::default() };
+        let intervals = test_fixed_interval_resolver(512, 512);
+
+        let pipeline = ProvingPipeline::new(
+            config.clone(),
+            ProofDispatcher::new(
+                Arc::clone(&proof_requester),
+                Arc::<MockL1>::clone(&l1),
+                l2,
+                Arc::<PanickingRollup>::clone(&rollup),
+                Arc::clone(&intervals),
+                config.proposer_address,
+            ),
+            Arc::new(ProofRecovery::new(
+                ProofRecoveryConfig {
+                    game_type: config.game_type,
+                    anchor_state_registry_address: config.anchor_state_registry_address,
+                    scan_concurrency: config.recovery_scan_concurrency,
+                },
+                Arc::<PanickingRollup>::clone(&rollup),
+                anchor_registry,
+                Arc::clone(&factory),
+                Arc::clone(&intervals),
+            )),
+            ProofCollector::new(
+                proof_requester,
+                Arc::clone(&rollup),
+                ProofSubmitter::new(
+                    output_proposer,
+                    rollup,
+                    factory,
+                    verifier,
+                    Arc::clone(&intervals),
+                    &config,
+                ),
+                intervals,
+                config.proposer_address,
+            ),
+        );
+        let handle = PipelineHandle::new(pipeline, cancel.clone());
+        let panic_flag = handle.panic_flag();
+
+        handle.start_proposer().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), cancel.cancelled())
+            .await
+            .expect("pipeline panic must cancel global shutdown token");
+
+        let stop_err = handle.stop_proposer().await.expect_err("stop must surface panic error");
+        assert!(stop_err.contains("panicked"), "unexpected error: {stop_err}");
+        assert!(panic_flag.load(Ordering::Acquire));
+        assert!(!handle.is_running());
+
+        let restart_err =
+            handle.start_proposer().await.expect_err("cannot restart after pipeline panic");
+        assert!(restart_err.contains("panicked"), "unexpected error: {restart_err}");
     }
 }

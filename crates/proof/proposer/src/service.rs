@@ -23,10 +23,9 @@ use base_prover_service_client::{
 };
 use base_tx_manager::{BaseTxMetrics, SimpleTxManager};
 use eyre::{Result, WrapErr};
-use jsonrpsee::server::ServerHandle;
 use tokio::task::{JoinError, JoinHandle};
 use tokio_util::sync::CancellationToken;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::{
     Metrics,
@@ -89,7 +88,7 @@ impl ProposerService {
         let health_server = HealthServer::bind(config.health_addr).await?;
         let health_handle = tokio::spawn(health_server.serve(Arc::clone(&ready), cancel.clone()));
 
-        let (driver_handle, tx_manager, balance_monitor) =
+        let (driver_handle, pipeline_panicked, tx_manager, balance_monitor) =
             match cancel.run_until_cancelled(Self::init_components(config, cancel)).await {
                 Some(Ok(initialized)) => initialized,
                 None => {
@@ -165,20 +164,27 @@ impl ProposerService {
             );
         }
 
-        Self::run_until_shutdown(
+        let result = Self::run_until_shutdown(
             cancel,
             &ready,
             driver_handle.as_ref(),
+            &pipeline_panicked,
             move || {
                 if let Some(tx_manager) = tx_manager {
                     tx_manager.close();
                 }
             },
-            admin_server,
             health_handle,
             balance_monitor_handle,
         )
-        .await
+        .await;
+
+        if let Some(admin_server) = admin_server {
+            let _ = admin_server.stop();
+            admin_server.stopped().await;
+        }
+
+        result
     }
 
     async fn init_components(
@@ -186,6 +192,7 @@ impl ProposerService {
         cancel: &CancellationToken,
     ) -> Result<(
         Arc<dyn ProposerDriverControl>,
+        Arc<AtomicBool>,
         Option<SimpleTxManager<HttpProvider>>,
         Option<(Address, HttpProvider)>,
     )> {
@@ -363,10 +370,11 @@ impl ProposerService {
         let pipeline =
             ProvingPipeline::new(driver_config, proof_dispatcher, proof_recovery, proof_collector);
         info!("Proving pipeline initialized");
-        let driver_handle: Arc<dyn ProposerDriverControl> =
-            Arc::new(PipelineHandle::new(pipeline, cancel.clone()));
+        let pipeline_handle = Arc::new(PipelineHandle::new(pipeline, cancel.clone()));
+        let pipeline_panicked = pipeline_handle.panic_flag();
+        let driver_handle: Arc<dyn ProposerDriverControl> = pipeline_handle;
 
-        Ok((driver_handle, tx_manager, balance_monitor))
+        Ok((driver_handle, pipeline_panicked, tx_manager, balance_monitor))
     }
 
     fn log_health_shutdown_result(result: std::result::Result<Result<()>, JoinError>) {
@@ -381,8 +389,8 @@ impl ProposerService {
         cancel: &CancellationToken,
         ready: &AtomicBool,
         driver_handle: &dyn ProposerDriverControl,
+        pipeline_panicked: &AtomicBool,
         close_tx_manager: C,
-        admin_server: Option<ServerHandle>,
         health_handle: F,
         balance_monitor_handle: Option<JoinHandle<()>>,
     ) -> Result<()>
@@ -422,12 +430,11 @@ impl ProposerService {
 
         // Unconditional: a run that exited on the shutdown signal still needs joining.
         if let Err(e) = driver_handle.stop_proposer().await {
-            info!(reason = %e, "Proposer driver was already stopped");
-        }
-
-        if let Some(admin_server) = admin_server {
-            let _ = admin_server.stop();
-            admin_server.stopped().await;
+            if pipeline_panicked.load(Ordering::Acquire) {
+                error!(error = %e, "Proposer driver exited with panic");
+            } else {
+                info!(reason = %e, "Proposer driver was already stopped");
+            }
         }
 
         if !health_exited {
@@ -444,6 +451,9 @@ impl ProposerService {
         info!("Service stopped");
         if let Some(err) = health_exit {
             return Err(err);
+        }
+        if pipeline_panicked.load(Ordering::Acquire) {
+            return Err(eyre::eyre!("proving pipeline task panicked"));
         }
         Ok(())
     }
@@ -507,8 +517,8 @@ mod tests {
             &cancel,
             &ready,
             &driver,
+            &AtomicBool::new(false),
             || {},
-            None,
             health_handle,
             Some(balance_monitor_handle),
         )
@@ -532,8 +542,8 @@ mod tests {
             &cancel,
             &ready,
             &driver,
+            &AtomicBool::new(false),
             || {},
-            None,
             health_handle,
             None,
         )
@@ -565,8 +575,8 @@ mod tests {
             &cancel,
             &ready,
             &driver,
+            &AtomicBool::new(false),
             || {},
-            None,
             health_future,
             None,
         )
@@ -597,8 +607,8 @@ mod tests {
             &cancel,
             &ready,
             &driver,
+            &AtomicBool::new(false),
             || {},
-            None,
             health_handle,
             Some(balance_monitor_handle),
         )
@@ -622,8 +632,8 @@ mod tests {
             &cancel,
             &ready,
             &driver,
+            &AtomicBool::new(false),
             || {},
-            None,
             health_handle,
             None,
         )
@@ -641,8 +651,8 @@ mod tests {
             &cancel,
             &ready,
             &driver,
+            &AtomicBool::new(false),
             || {},
-            None,
             health_handle,
             None,
         )
@@ -741,8 +751,8 @@ mod tests {
             &cancel,
             &ready,
             &driver,
+            &AtomicBool::new(false),
             move || closed_for_cb.store(true, Ordering::SeqCst),
-            None,
             health_handle,
             None,
         )
@@ -773,8 +783,8 @@ mod tests {
                     &cancel,
                     &ready,
                     &driver,
+                    &AtomicBool::new(false),
                     || {},
-                    None,
                     health_handle,
                     None,
                 )
@@ -792,5 +802,36 @@ mod tests {
                 .flatten()
         });
         assert_eq!(up_value, Some(0.0));
+    }
+
+    #[tokio::test]
+    async fn run_until_shutdown_returns_error_when_pipeline_panicked() {
+        let cancel = CancellationToken::new();
+        let ready = AtomicBool::new(true);
+        let pipeline_panicked = Arc::new(AtomicBool::new(false));
+        let panicked_for_driver = Arc::clone(&pipeline_panicked);
+        let mut driver = MockProposerDriverControl::new();
+        driver.expect_stop_proposer().times(1).returning(move || {
+            panicked_for_driver.store(true, Ordering::Release);
+            Err("proving pipeline task panicked: boom".into())
+        });
+
+        let health_handle = tokio::spawn(async { Ok(()) });
+        cancel.cancel();
+
+        let err = ProposerService::run_until_shutdown(
+            &cancel,
+            &ready,
+            &driver,
+            &pipeline_panicked,
+            || {},
+            health_handle,
+            None,
+        )
+        .await
+        .expect_err("pipeline panic must fail the service");
+
+        assert!(err.to_string().contains("proving pipeline task panicked"), "got: {err}");
+        assert!(!ready.load(Ordering::SeqCst));
     }
 }
