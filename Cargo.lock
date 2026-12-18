@@ -3509,13 +3509,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "base-common-evm"
-version = "0.0.0"
-dependencies = [
- "base-common-evm2",
-]
-
-[[package]]
 name = "base-common-evm2"
 version = "0.0.0"
 dependencies = [

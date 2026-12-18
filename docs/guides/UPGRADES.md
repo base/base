@@ -12,7 +12,7 @@ Upgrade activation flows through three layers:
 
 1. **Config layer** — `UpgradeConfig` stores an optional activation timestamp per upgrade. `RollupConfig` embeds it and exposes `is_X_active(timestamp)` helpers.
 2. **Trait layer** — `BaseUpgrade` (enum) and `BaseUpgrades` (trait) provide typed, generic activation checks used by both the consensus and execution layers.
-3. **Execution layer** — `BaseSpecId` maps the active upgrade to an EVM spec. `spec_by_timestamp_after_bedrock` and `RollupConfig::spec_id` resolve which spec to use. `BasePrecompiles` routes to the correct precompile set.
+3. **Execution layer** — `BaseSpecId` maps the active upgrade to an EVM spec. `spec_by_timestamp_after_bedrock` and `RollupConfig::spec_id` resolve which spec to use. `BaseEvmTypes::precompiles` and `BaseEvm2Precompiles` route to the correct precompile set.
 
 ---
 
@@ -267,7 +267,7 @@ Skip this section if the upgrade only affects protocol-level behavior (batch dec
 
 ### 9. Add the `BaseSpecId` variant
 
-**File:** [`crates/common/evm/src/spec.rs`](https://github.com/base/base/blob/main/crates/common/evm/src/spec.rs)
+**File:** [`crates/common/evm2/src/spec.rs`](../../crates/common/evm2/src/spec.rs)
 
 ```rust
 pub enum BaseSpecId {

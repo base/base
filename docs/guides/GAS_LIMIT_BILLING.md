@@ -56,7 +56,7 @@ Execution is still metered internally; only what is settled and reported changes
 
 ## Implementation
 
-`BaseFeature::GasLimitBilling` is a semantic feature in the hardfork feature registry ([`feature.rs`](../../crates/common/genesis/src/feature.rs)), registered under `BaseUpgrade::Everest`. Call sites check `spec.is_feature_enabled(BaseFeature::GasLimitBilling)`. Behavior is unchanged unless the feature is active. Everest executes on the revm-based [`crates/common/evm`](../../crates/common/evm/README.md), where the hook lives. The EVM2 port ([`crates/common/evm2`](../../crates/common/evm2/README.md)) lands after Everest and must reproduce the same settlement and reporting semantics when it becomes the executor.
+`BaseFeature::GasLimitBilling` is a semantic feature in the hardfork feature registry ([`feature.rs`](../../crates/common/genesis/src/feature.rs)), registered under `BaseUpgrade::Everest`. Call sites check `spec.is_feature_enabled(BaseFeature::GasLimitBilling)`. Behavior is unchanged unless the feature is active. Everest executes on [`crates/common/evm2`](../../crates/common/evm2/README.md), where the settlement and reporting hooks live.
 
 **Standard transactions** ([`handler.rs`](../../crates/common/evm2/src/handler.rs)). One hook in `BaseTxHandlerHooks::refund`, between the refund step and the result gas:
 
@@ -135,4 +135,4 @@ The local devnet reproduces the before/after comparison: `just load-test gas-lim
 
 Amsterdam's separate gas pricing is outside the scope of Everest activation: Base will adopt Amsterdam after Everest, so compatibility with those gas dimensions can be addressed separately.
 
-References: [EIP-1559](https://eips.ethereum.org/EIPS/eip-1559), [EIP-3529](https://eips.ethereum.org/EIPS/eip-3529), [EIP-7623](https://eips.ethereum.org/EIPS/eip-7623), [EIP-7825](https://eips.ethereum.org/EIPS/eip-7825); [`crates/common/evm/README.md`](../../crates/common/evm/README.md).
+References: [EIP-1559](https://eips.ethereum.org/EIPS/eip-1559), [EIP-3529](https://eips.ethereum.org/EIPS/eip-3529), [EIP-7623](https://eips.ethereum.org/EIPS/eip-7623), [EIP-7825](https://eips.ethereum.org/EIPS/eip-7825); [`crates/common/evm2/README.md`](../../crates/common/evm2/README.md).
