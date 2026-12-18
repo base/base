@@ -7,7 +7,8 @@ set -euo pipefail
 # one it falls back to a slower pure-Rust implementation. Each binary enables its own:
 #
 # - The Nitro host re-executes blocks to collect the witness and is not trusted, so it must
-#   resolve every backend the node resolves.
+#   resolve every native backend in NATIVE_BACKENDS (`base-reth-node` now executes on `evm2`
+#   and no longer links `revm-precompile`).
 # - The enclave holds the signing key and keeps the pure-Rust fallbacks, so it may resolve
 #   only the features in ENCLAVE_ALLOWED_FEATURES. Enabling anything else there is a
 #   deliberate change to the enclave's trusted code: set it in
@@ -21,14 +22,11 @@ set -euo pipefail
 # `cargo tree` instead of relying on workspace feature unification. It only reads the
 # dependency graph: it does not compile the enclave for its musl target.
 
-NODE_PACKAGE=base-reth-node
-NODE_TARGET=x86_64-unknown-linux-gnu
 HOST_PACKAGE=base-prover-nitro-host
 HOST_TARGET=x86_64-unknown-linux-gnu
 ENCLAVE_PACKAGE=base-prover-nitro-enclave
 ENCLAVE_TARGET=x86_64-unknown-linux-musl
-# The native backends the node is expected to resolve. Guards against an empty or
-# truncated feature list making the host comparison pass without checking anything.
+# The native backends the Nitro host is expected to resolve on `revm-precompile`.
 NATIVE_BACKENDS=(blst c-kzg secp256k1)
 # The only `revm-precompile` features the enclave may resolve. An allowlist, so a backend
 # this check has never heard of fails it too.
@@ -61,21 +59,19 @@ on_one_line() {
   printf '%s\n' "$1" | tr '\n' ' ' | sed 's/ $//'
 }
 
-node_features=$(resolved_features "$NODE_PACKAGE" "$NODE_TARGET" revm-precompile)
 host_features=$(resolved_features "$HOST_PACKAGE" "$HOST_TARGET" revm-precompile)
 enclave_features=$(resolved_features "$ENCLAVE_PACKAGE" "$ENCLAVE_TARGET" revm-precompile)
 host_blst_features=$(resolved_features "$HOST_PACKAGE" "$HOST_TARGET" blst)
 enclave_blst_features=$(resolved_features "$ENCLAVE_PACKAGE" "$ENCLAVE_TARGET" blst)
 
-echo "$NODE_PACKAGE revm-precompile features: $(on_one_line "$node_features")"
 echo "$HOST_PACKAGE revm-precompile features: $(on_one_line "$host_features")"
 echo "$ENCLAVE_PACKAGE revm-precompile features: $(on_one_line "$enclave_features")"
 echo "$HOST_PACKAGE blst features: $(on_one_line "$host_blst_features")"
 echo "$ENCLAVE_PACKAGE blst features: $(on_one_line "$enclave_blst_features")"
 
 for backend in "${NATIVE_BACKENDS[@]}"; do
-  if ! has_feature "$node_features" "$backend"; then
-    failures+=("$NODE_PACKAGE no longer resolves revm-precompile '$backend'; update NATIVE_BACKENDS in this check.")
+  if ! has_feature "$host_features" "$backend"; then
+    failures+=("$HOST_PACKAGE is missing revm-precompile '$backend'; enable it on base-common-evm in bin/prover/nitro-host/Cargo.toml.")
   fi
 done
 
@@ -85,12 +81,6 @@ while IFS= read -r feature; do
     failures+=("$ENCLAVE_PACKAGE resolves revm-precompile '$feature', which is not in ENCLAVE_ALLOWED_FEATURES; the enclave must keep the pure-Rust precompiles unless this check is changed on purpose.")
   fi
 done <<< "$enclave_features"
-
-while IFS= read -r feature; do
-  if [ -n "$feature" ] && ! has_feature "$host_features" "$feature"; then
-    failures+=("$HOST_PACKAGE is missing revm-precompile '$feature', which $NODE_PACKAGE resolves; enable it on base-common-evm in bin/prover/nitro-host/Cargo.toml.")
-  fi
-done <<< "$node_features"
 
 if ! has_feature "$host_blst_features" portable; then
   failures+=("$HOST_PACKAGE builds blst without 'portable'; enable it on base-common-evm in bin/prover/nitro-host/Cargo.toml.")
@@ -107,4 +97,4 @@ if [ "${#failures[@]}" -ne 0 ]; then
   exit 1
 fi
 
-echo "The Nitro host resolves the node's precompile backends; the enclave resolves only its allowed features; both build blst portable."
+echo "The Nitro host resolves all expected native precompile backends; the enclave resolves only its allowed features; both build blst portable."

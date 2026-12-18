@@ -322,12 +322,17 @@ async fn simulation_reports_post_isthmus_withdrawals_root() -> eyre::Result<()> 
         )
         .await?;
         assert_eq!(roots, vec![written_root.clone(), written_root.clone(), genesis_root.clone()]);
-        // Clearing code, nonce and balance makes the override a new account, so the EVM no longer
-        // reads genesis slot 1 and the root covers only the override's zero slot: the empty root.
-        let fresh =
-            json!({ (passer.to_string()): { "code": "0x", "stateDiff": slots(&[(2, 0)]) } });
-        let roots = simulate(mode, json!("latest"), json!([{ "stateOverrides": fresh }])).await?;
+        // Clearing code, nonce, and balance removes the account under EIP-161 and wipes its
+        // storage, producing the empty root. Adding a `stateDiff` keeps the account and its
+        // untouched genesis slot 1 while zeroing slot 2.
+        let cleared = json!({ (passer.to_string()): { "code": "0x" } });
+        let roots = simulate(mode, json!("latest"), json!([{ "stateOverrides": cleared }])).await?;
         assert_eq!(roots, vec![json!(keccak256([0x80]))]);
+        let diff_empty =
+            json!({ (passer.to_string()): { "code": "0x", "stateDiff": slots(&[(2, 0)]) } });
+        let roots =
+            simulate(mode, json!("latest"), json!([{ "stateOverrides": diff_empty }])).await?;
+        assert_eq!(roots, vec![genesis_root.clone()]);
     }
 
     // Each block after a passer override counts its slots against a 1,000,000-slot budget:
