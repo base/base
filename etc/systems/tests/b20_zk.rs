@@ -43,19 +43,13 @@ async fn b20_block_dry_run_proves() -> Result<()> {
 
     let zk =
         ZkDryRun::new(&system.l2_stack().builder_consensus_rpc_url(), ZkDryRunConfig::default())?;
-    let l1_head = zk.wait_for_safe_l2(block_number, &()).await?;
+    let l1_head = zk.wait_for_safe_l2(block_number).await?;
 
     let service = InProcessProverService::start().await?;
     let _host = InProcessZkHost::start(&system, service.url()).await?;
 
     let stats = zk
-        .prove_block_range(
-            service.url(),
-            block_number..=block_number,
-            l1_head,
-            "b20-zk-dry-run",
-            &(),
-        )
+        .prove_block_range(service.url(), block_number..=block_number, l1_head, "b20-zk-dry-run")
         .await?;
     ensure!(
         stats.total_instruction_cycles > 0,

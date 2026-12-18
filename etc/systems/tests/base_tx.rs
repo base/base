@@ -67,7 +67,7 @@ async fn base_tx_block_dry_run_proves() -> Result<()> {
 
     let zk =
         ZkDryRun::new(&system.l2_stack().builder_consensus_rpc_url(), ZkDryRunConfig::default())?;
-    let l1_head = zk.wait_for_safe_l2(block_number, &()).await?;
+    let l1_head = zk.wait_for_safe_l2(block_number).await?;
 
     let service = InProcessProverService::start().await?;
     let _host = InProcessZkHost::start(&system, service.url()).await?;
@@ -78,7 +78,6 @@ async fn base_tx_block_dry_run_proves() -> Result<()> {
             block_number..=block_number,
             l1_head,
             "base-tx-zk-dry-run",
-            &(),
         )
         .await?;
     ensure!(

@@ -263,10 +263,6 @@ tests-ci: _install-nextest _build-contracts
 bench *args:
     cargo run --release -p base-system-tests --bin base-bench -- {{ args }}
 
-# Runs the B-20 ZK proving system benchmark
-proofs-bench:
-    cargo bench -p base-system-tests --bench b20_zk_proving
-
 [private]
 _install-nextest:
     @command -v cargo-nextest >/dev/null 2>&1 || cargo install cargo-nextest
