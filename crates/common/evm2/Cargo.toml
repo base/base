@@ -15,6 +15,7 @@ workspace = true
 [dependencies]
 # base
 base-common-flz.workspace = true
+base-common-chains.workspace = true
 base-common-genesis.workspace = true
 base-common-base-tx.workspace = true
 base-common-l1-fees.workspace = true
@@ -53,6 +54,7 @@ std = [
 	"alloy-eips/std",
 	"alloy-primitives/std",
 	"base-common-base-tx/std",
+	"base-common-chains/std",
 	"base-common-consensus/std",
 	"base-common-flz/std",
 	"base-common-genesis/std",

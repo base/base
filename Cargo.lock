@@ -3513,6 +3513,7 @@ dependencies = [
  "alloy-eips 2.8.0",
  "alloy-primitives",
  "base-common-base-tx",
+ "base-common-chains",
  "base-common-consensus",
  "base-common-flz",
  "base-common-genesis",
