@@ -6,13 +6,18 @@
 //! fake world (accounts, base fee, timestamp, block number) feeds both with the same signed
 //! bytes and the same blocks, and after every step the harness compares what each answered:
 //! the admission verdict, each transaction's status, the order of the next block's best
-//! transactions, each sender's pending nonce, and what each removed.
+//! transactions, each sender's pending nonce, and what each removed. The pending nonce is
+//! reth's highest consecutive pooled nonce on the old side and, on the new side, the txpool
+//! RPC's mempool rule mirrored over the core pool's held transactions (the RPC itself reads the
+//! actor's read table, which this harness does not run).
 //!
-//! Every difference is reduced to a signature, and `CLASSIFIED` lists the known signatures with
-//! a class and an in-repo source: `Expected` (a README section, a doc comment, or the PR #6763
-//! description documents the new behavior), `Known` (a known finding, tracked by a failing test
-//! in `base-mempool` `tests/failing_cases.rs` or a known difference from reth set by the cited
-//! code), or `Consequence` (follows from another difference).
+//! Every difference is reduced to a signature that starts with the limits it ran under
+//! (`default` or `small`). `CLASSIFIED` lists the known signatures with a class and an in-repo
+//! source: `Expected` (a README section, a doc comment, or the PR #6763 description documents
+//! the new behavior), `Known` (a known finding, tracked by a failing test in `base-mempool`
+//! `tests/failing_cases.rs` or a known difference from reth set by the cited code), or
+//! `Consequence` (follows from another difference). An entry justified only by default limits
+//! starts with `default`.
 //!
 //! The deterministic tests pin behavior on both pools: `agree_*` pin what both pools do alike,
 //! `expected_*` assert the documented new behavior where it differs from the old pool, and
@@ -741,6 +746,14 @@ enum Limits {
 }
 
 impl Limits {
+    /// The tag that starts every signature recorded under these limits.
+    const fn tag(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Small => "small",
+        }
+    }
+
     fn old_config(self) -> PoolConfig {
         match self {
             Self::Default => PoolConfig::default(),
@@ -856,6 +869,8 @@ impl OldSide {
         self.pool.best_transactions().map(|tx| *tx.hash()).collect()
     }
 
+    /// The old pool's pending nonce: the mined nonce, or one past reth's highest pooled nonce
+    /// consecutive from it.
     fn pending_nonce(&self, world: &World, sender: Address) -> u64 {
         let mined = world.account(sender).nonce;
         self.pool
@@ -995,8 +1010,12 @@ impl NewSide {
         self.pool.ready().map(|ranked| ranked.hash).collect()
     }
 
-    /// The pending nonce of the txpool RPC on the new mempool: the mined nonce, then every
-    /// pooled account nonce that follows it without a gap.
+    /// Mirrors the pending-nonce rule of the txpool RPC on a mempool node
+    /// (`crates/execution/txpool-rpc/src/mempool.rs`) over the core pool: the mined nonce, then
+    /// every account nonce the pool holds (Ready or Parked) that follows it without a gap. The
+    /// RPC reads the actor's read table, which this harness does not run, so the comparison
+    /// catches status and membership differences that would change the pending nonce, not bugs
+    /// in the RPC's own code.
     fn pending_nonce(&self, world: &World, known: &BTreeMap<TxHash, Signed>, sender: usize) -> u64 {
         let pooled: BTreeSet<u64> = known
             .values()
@@ -1106,6 +1125,8 @@ struct Snapshot {
 
 /// Both pools, the world feeding them, and every difference seen.
 struct Harness {
+    /// The limits both pools run with, the first field of every signature.
+    limits: Limits,
     world: World,
     old: OldSide,
     new: NewSide,
@@ -1136,6 +1157,7 @@ impl Harness {
         let old = OldSide::new(&world, limits.old_config());
         let new = NewSide::new(&world, limits.new_config());
         Self {
+            limits,
             world,
             old,
             new,
@@ -1174,7 +1196,9 @@ impl Harness {
         }
     }
 
+    /// Records a difference; its signature starts with the limits tag (`default` or `small`).
     fn record(&mut self, signature: String, detail: String) {
+        let signature = format!("{}|{signature}", self.limits.tag());
         self.diffs.push(Diff { signature, detail: format!("step {}: {detail}", self.steps) });
     }
 
@@ -1203,9 +1227,11 @@ impl Harness {
         let (new, removed) = self.new.submit(&self.world, tx);
         self.trace.push(format!("{step} {:?} -> old {old}, new {new}", tx.spec));
         if old != new {
+            let evicted = removed.iter().any(|(_, reason)| *reason == Removal::Evicted);
             let room = match new {
                 Verdict::PoolFull if self.room_below(&tx.spec, &before) => ",room_below",
                 Verdict::PoolFull => ",no_room_below",
+                Verdict::Accepted if old == Verdict::PoolFull && evicted => ",new_evicted",
                 _ => "",
             };
             self.record(
@@ -2238,7 +2264,7 @@ const CLASSIFIED: &[(&str, Class, &str)] = &[
         "known difference from reth: `base_mempool::Config::replacement_floor` rounds the bump down with at least 1 wei; reth rounds it up",
     ),
     (
-        "removed|*|new=Evicted|victim_Parked,newcomer_Parked_gapped,*",
+        "*|removed|*|new=Evicted|victim_Parked,newcomer_Parked_gapped,*",
         Class::Known,
         "tracked by `base-mempool` tests/failing_cases.rs `gapped_newcomer_does_not_evict_executable_parked`",
     ),
@@ -2263,22 +2289,22 @@ const CLASSIFIED: &[(&str, Class, &str)] = &[
         "the gas price is the max priority fee of legacy and EIP-2930 transactions (`base-mempool-check` `Check::check_gas`), which `base_mempool::Config::replacement_floor` raises",
     ),
     (
-        "order|after_fee_drop,*",
+        "*|order|after_fee_drop,*",
         Class::Expected,
         "`base-mempool` order module (src/order.rs): rank is the payment at the current base fee; reth keeps stale priorities when the base fee falls",
     ),
     (
-        "status|*|old=Ready|new=Parked:behind_*|*nonce_lowered_by_reorg*",
+        "*|status|*|old=Ready|new=Parked:behind_*|*nonce_lowered_by_reorg*",
         Class::Expected,
         "`base-mempool` README, Lanes (\"Ready is a prefix of a lane\") and Chain (a rewind restores before); reth keeps a successor pending when a reorg lowers the nonce",
     ),
     (
-        "removed|*|new=Evicted|victim_Parked*",
+        "*|removed|*|new=Evicted|victim_Parked*",
         Class::Expected,
         "`base-mempool` README, Order: one fee order per budget, read \"from the bottom by eviction, Parked first\", taking the victim's lane suffix; reth has three subpool limits",
     ),
     (
-        "removed|*|new=Evicted|victim_Ready*,newcomer_Ready*",
+        "*|removed|*|new=Evicted|victim_Ready*,newcomer_Ready*",
         Class::Expected,
         "`base-mempool` README, Order, and src/admit.rs `Pool::make_room` (\"Parked first, then Ready, each strictly below the newcomer\"): a Ready newcomer may evict a lower-ranked Ready transaction",
     ),
@@ -2288,27 +2314,32 @@ const CLASSIFIED: &[(&str, Class, &str)] = &[
         "src/admit.rs `Pool::make_room` evicts only \"strictly below the newcomer\" and `base_mempool::Standing` ranks Ready above Parked: no pooled transaction ranked below it; reth files it in another subpool",
     ),
     (
-        "removed|admit|old=removed|new=kept_*",
+        "*|admit|old=PoolFull|new=Accepted|*,new_evicted",
+        Class::Expected,
+        "`base-mempool` README, Order (one fee order per budget, evicted \"from the bottom ..., Parked first\") and the order module (src/order.rs) rank by payment at the base fee; the old sidecar evicts unexecutable candidates by lowest fee cap first, so it discarded the newcomer (two_d_nonce_pool.rs `EvictionKey`)",
+    ),
+    (
+        "*|removed|admit|old=removed|new=kept_*",
         Class::Expected,
         "`base_mempool::Pool::admit` removes only a replaced transaction or eviction victims (`base-mempool` README, Order); reth truncates a full subpool",
     ),
     (
-        "*|old=AccountFull|new=Accepted|*",
+        "default|*|old=AccountFull|new=Accepted|*",
         Class::Known,
         "known difference from reth: `base_mempool::Config` default `max_account_txs` is 1,024, counting sender and payer; reth allows 16 slots and the old guard 16 payments per payer (`DEFAULT_PAYMENT_LIMIT`)",
     ),
     (
-        "order|*new_prefix_min",
+        "*|order|*new_prefix_min",
         Class::Expected,
         "`base-mempool` order module (src/order.rs): \"a transaction ranks at the minimum over its lane prefix\"",
     ),
     (
-        "order|*tie_fewer_predicates_first",
+        "*|order|*tie_fewer_predicates_first",
         Class::Expected,
         "`base_mempool::Standing` orders equal ranks \"older first\"; reth's `UnifiedTipPriority` puts fewer predicates first",
     ),
     (
-        "status|*|old=Ready|new=Parked:Condition|*predicates*",
+        "*|status|*|old=Ready|new=Parked:Condition|*predicates*",
         Class::Expected,
         "`base_mempool::Wait::Condition` (\"A condition does not hold\"), conditions derived from predicates (`base-mempool` README); the old validity store leaves them to the build",
     ),
@@ -2318,64 +2349,64 @@ const CLASSIFIED: &[(&str, Class, &str)] = &[
         "`base_mempool::Config::replacement_floor` applies to every replay slot; the old validity store takes any higher fee cap",
     ),
     (
-        "status|*|old=Parked|new=Ready:*cross_store*",
+        "*|status|*|old=Parked|new=Ready:*cross_store*",
         Class::Expected,
         "`base-mempool` README, Lanes: an account's nonce sequence is one lane whatever the type (PR #6763 description, Why: \"a sender's lane can span three stores\")",
     ),
     (
-        "status|*|old=Ready|new=Parked:Funds|*shared_payer*",
+        "*|status|*|old=Ready|new=Parked:Funds|*shared_payer*",
         Class::Expected,
         "`base-mempool` README, Funding: per account, the charges of every pooled transaction \"in any role\" are summed",
     ),
     (
-        "status|*|old=Ready|new=Parked:*|*store_sidecar*",
+        "*|status|*|old=Ready|new=Parked:*|*store_sidecar*",
         Class::Expected,
         "`base_mempool::Wait` (BelowBaseFee, Funds) parks it; the old sidecar files a lane prefix pending and leaves base fee and funding to the build (pool.rs `sync_base_fee`: base fee only ranks eviction)",
     ),
     (
-        "status|*|old=Ready|new=Parked:*|*store_validity*",
+        "*|status|*|old=Ready|new=Parked:*|*store_validity*",
         Class::Expected,
         "`base_mempool::Wait` (BelowBaseFee, Funds, Condition) parks it; the old validity store files a lane prefix pending and leaves the rest to the build",
     ),
     (
-        "status|*|old=Ready|new=Parked:*Funds*|*multi_store_charges*",
+        "*|status|*|old=Ready|new=Parked:*Funds*|*multi_store_charges*",
         Class::Expected,
         "`base-mempool` README, Lanes: \"One account's lanes share its balance\" (PR #6763 description, Why: \"each store prices a transaction alone\")",
     ),
     (
-        "removed|reorg|old=removed|new=kept_*",
+        "*|removed|reorg|old=removed|new=kept_*",
         Class::Expected,
         "`base-mempool` README, Chain: rewinding restores `before`; the old state-diff listener flushes every guarded Base and validity transaction on a reorg",
     ),
     (
-        "removed|block|old=removed|new=kept_Parked:*Funds*",
+        "*|removed|block|old=removed|new=kept_Parked:*Funds*",
         Class::Expected,
         "`base-mempool` README, Funding: \"those the balance does not cover wait\"; the old guard evicts them on a balance diff",
     ),
     (
-        "removed|block|old=removed|new=kept_Parked:*|payer_short,*",
+        "*|removed|block|old=removed|new=kept_Parked:*|payer_short,*",
         Class::Expected,
         "`base-mempool` README, Funding (\"those the balance does not cover wait\") and Lanes (a gapped one takes \"none of the balance\"); the old guard drops a transaction whose own cost exceeds the new balance (guard.rs `on_balance_changed`)",
     ),
     (
-        "order|old_yields_twice",
+        "*|order|old_yields_twice",
         Class::Expected,
         "`base-mempool` order module (src/order.rs): reading from the top \"yields every lane in nonce order\"; after a reorg lowers a nonce the old merge yields a protocol successor both from reth's pool and as a bridged descendant of the validity run (best.rs `BridgedDescendants`)",
     ),
     (
-        "order|same_lane_cross_store",
+        "*|order|same_lane_cross_store",
         Class::Expected,
         "`base-mempool` order module (src/order.rs): reading from the top \"yields every lane in nonce order\"; the old merge yields a protocol successor before its validity-store predecessor after a reorg lowers the nonce",
     ),
     (
-        "order|*tie_funding_order",
+        "*|order|*tie_funding_order",
         Class::Expected,
         "`base_mempool::Terms::arrival`: the newest arrival over the lane prefix \"orders transactions of equal rank\"; reth uses the transaction's own submission id",
     ),
     (
-        "admit|old=Accepted|new=AccountFull|*",
+        "*|old=Accepted|new=AccountFull|*",
         Class::Expected,
-        "`base-mempool` README, Account cap: counts transactions charging an account \"as sender or payer\"",
+        "`base-mempool` README, Lanes (\"One account's lanes share its balance and its cap\") and Account cap (counts transactions charging an account \"as sender or payer\"); reth's `max_account_slots` counts only the sender's transactions in its own pool, not the sidecar's or the validity store's",
     ),
     (
         "*|old=AlreadyKnown|new=Other(OtherPredicates)|*",
@@ -2388,12 +2419,12 @@ const CLASSIFIED: &[(&str, Class, &str)] = &[
         "`base-mempool-check` README, Overview: an account that cannot pay is refused before the pool, which decides the window's expiry on its own values",
     ),
     (
-        "removed|*|same_slot,*",
+        "*|removed|*|same_slot,*",
         Class::Consequence,
         "the replaced transaction of a submission (admit, resend or reorg re-add) the pools answered differently",
     ),
     (
-        "removed|reorg_readd|old=removed|new=kept_*",
+        "*|removed|reorg_readd|old=removed|new=kept_*",
         Class::Consequence,
         "the old reorg flush emptied the guarded stores, so a re-added transaction competes for room the new pool's rewind kept occupied",
     ),
@@ -2469,31 +2500,48 @@ proptest! {
 
 #[test]
 fn classification_patterns_match() {
-    assert!(matches("*|old=Eip7702Policy|*", "admit|old=Eip7702Policy|new=Accepted|gap"));
-    assert!(matches("order|after_fee_drop,*", "order|after_fee_drop,tie"));
-    assert!(!matches("removed|*|new=Evicted|*", "removed|block|old=removed|new=kept_Ready|-"));
+    assert!(matches("*|old=Eip7702Policy|*", "default|admit|old=Eip7702Policy|new=Accepted|gap"));
+    assert!(matches("*|order|after_fee_drop,*", "small|order|after_fee_drop,tie"));
+    assert!(!matches(
+        "*|removed|*|new=Evicted|*",
+        "default|removed|block|old=removed|new=kept_Ready|-"
+    ));
     assert!(matches(
-        "removed|*|new=Evicted|victim_Parked,newcomer_Parked_gapped,*",
-        "removed|admit|old=kept_Parked|new=Evicted|victim_Parked,newcomer_Parked_gapped,-"
+        "*|removed|*|new=Evicted|victim_Parked,newcomer_Parked_gapped,*",
+        "small|removed|admit|old=kept_Parked|new=Evicted|victim_Parked,newcomer_Parked_gapped,-"
     ));
     assert!(!matches(
-        "removed|*|new=Evicted|victim_Parked,newcomer_Parked_gapped,*",
-        "removed|admit|old=kept_Parked|new=Evicted|victim_Parked_gapped,newcomer_Parked_gapped,-"
+        "*|removed|*|new=Evicted|victim_Parked,newcomer_Parked_gapped,*",
+        "small|removed|admit|old=kept_Parked|new=Evicted|victim_Parked_gapped,newcomer_Parked_gapped,-"
     ));
-    assert_eq!(classify("pending_nonce|same"), None);
+    assert_eq!(classify("default|pending_nonce|same"), None);
     // Evicting a Ready transaction for a Parked newcomer, or refusing a full budget that held a
     // transaction ranked below the newcomer, is undocumented and stays unclassified.
     assert_eq!(
-        classify("removed|admit|old=kept_Ready|new=Evicted|victim_Ready,newcomer_Parked,-"),
+        classify("small|removed|admit|old=kept_Ready|new=Evicted|victim_Ready,newcomer_Parked,-"),
         None
     );
-    assert_eq!(classify("admit|old=Accepted|new=PoolFull|-,room_below"), None);
-    assert!(classify("admit|old=Accepted|new=PoolFull|gap,no_room_below").is_some());
+    assert_eq!(classify("small|admit|old=Accepted|new=PoolFull|-,room_below"), None);
+    assert!(classify("small|admit|old=Accepted|new=PoolFull|gap,no_room_below").is_some());
     // A resend can replace a pooled transaction too.
     assert!(
-        classify("removed|resend|old=removed|new=kept_Ready:|same_slot,predicates,store_validity")
-            .is_some()
+        classify(
+            "default|removed|resend|old=removed|new=kept_Ready:|same_slot,predicates,store_validity"
+        )
+        .is_some()
     );
+    // The new pool holding what the old one refused at its account cap is a known difference only
+    // under default limits (1,024 against 16); with small limits both caps are 4 and the new pool
+    // also counts payer roles, so holding more would bypass its cap.
+    assert!(classify("default|admit|old=AccountFull|new=Accepted|-").is_some());
+    assert_eq!(classify("small|admit|old=AccountFull|new=Accepted|-"), None);
+    assert_eq!(classify("small|admit|old=AccountFull|new=Accepted|gap"), None);
+    // The old pool refusing a full store while the new one takes the newcomer without evicting
+    // anything stays unclassified.
+    assert_eq!(classify("small|admit|old=PoolFull|new=Accepted|gap"), None);
+    assert!(classify("small|admit|old=PoolFull|new=Accepted|gap,new_evicted").is_some());
+    // The new pool's cap spans lanes and stores, so it can refuse a re-added transaction too.
+    assert!(classify("small|reorg_readd|old=Accepted|new=AccountFull|-").is_some());
 }
 
 impl Harness {
