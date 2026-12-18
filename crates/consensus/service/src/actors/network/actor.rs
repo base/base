@@ -334,8 +334,8 @@ mod tests {
 
         let task = tokio::spawn(actor.start(()));
         let result = time::timeout(Duration::from_secs(2), async {
-            let Some(HandlerRequest::PeerCount(reply)) = discovery_rx.recv().await else {
-                panic!("expected a discovery peer count request");
+            let Some(HandlerRequest::TableSize(reply)) = discovery_rx.recv().await else {
+                panic!("expected a discovery table size request");
             };
             reply.send(0).unwrap();
             assert_eq!(stats.await.unwrap().connected, 0);

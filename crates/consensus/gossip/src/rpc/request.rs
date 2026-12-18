@@ -522,7 +522,7 @@ impl P2pRpcRequest {
     ) {
         let peers_known = gossip.peerstore.len();
         let gossip_network_info = gossip.swarm.network_info();
-        let table_info = disc.map(Discv5Handler::peer_count);
+        let table_info = disc.map(Discv5Handler::table_size);
 
         let banned_peers = gossip.connection_gate.list_blocked_peers().len();
         let max_peer_count = gossip.connection_limits_config.max_established;
@@ -666,10 +666,75 @@ impl P2pRpcRequest {
 
 #[cfg(test)]
 mod tests {
-    use discv5::Enr;
-    use libp2p::identity::Keypair;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    use alloy_primitives::Address;
+    use base_common_genesis::RollupConfig;
+    use base_consensus_disc::{Discv5Driver, LocalNode};
+    use base_consensus_peers::{BootNode, BootNodes};
+    use discv5::{ConfigBuilder, Enr, enr::CombinedKey};
+    use libp2p::{Multiaddr, identity::Keypair};
+    use tokio::sync::oneshot;
 
     use super::*;
+
+    fn offline_bootnode(chain_id: u64, port: u16) -> BootNode {
+        let CombinedKey::Secp256k1(secret_key) = CombinedKey::generate_secp256k1() else {
+            unreachable!()
+        };
+        let enr = LocalNode::new(secret_key, IpAddr::V4(Ipv4Addr::LOCALHOST), port, port)
+            .build_enr(chain_id)
+            .expect("valid offline ENR");
+        BootNode::Enr(enr)
+    }
+
+    #[tokio::test]
+    async fn peer_stats_table_matches_discovery_table_size_with_offline_entries() {
+        let chain_id = 999_999;
+        let CombinedKey::Secp256k1(secret_key) = CombinedKey::generate_secp256k1() else {
+            unreachable!()
+        };
+        let listen = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let disc = Discv5Driver::builder(
+            LocalNode::new(secret_key, IpAddr::V4(Ipv4Addr::LOCALHOST), 0, 0),
+            chain_id,
+            ConfigBuilder::new(listen.into()).build(),
+        )
+        .with_bootnodes(BootNodes(vec![
+            offline_bootnode(chain_id, 19_001),
+            offline_bootnode(chain_id, 19_002),
+        ]))
+        .with_bootstore_file(None)
+        .build()
+        .expect("discovery driver should build");
+        let (disc_handler, _enr_rx) = disc.start();
+
+        let rollup_config = RollupConfig { l2_chain_id: chain_id.into(), ..Default::default() };
+        let listen_addr: Multiaddr = "/ip4/127.0.0.1/tcp/0".parse().expect("valid multiaddr");
+        let (mut gossip, _event_tx) = crate::GossipDriverBuilder::new(
+            rollup_config,
+            Address::ZERO,
+            listen_addr,
+            Keypair::generate_secp256k1(),
+        )
+        .build()
+        .expect("gossip driver should build");
+
+        let (table_tx, table_rx) = oneshot::channel();
+        P2pRpcRequest::DiscoveryTable(table_tx).handle(&mut gossip, Some(&disc_handler));
+        let discovery_table = table_rx.await.expect("discovery table response");
+        assert_eq!(discovery_table.len(), 2);
+
+        let (stats_tx, stats_rx) = oneshot::channel();
+        P2pRpcRequest::PeerStats(stats_tx).handle(&mut gossip, Some(&disc_handler));
+        let peer_stats = stats_rx.await.expect("peer stats response");
+        assert_eq!(peer_stats.table as usize, discovery_table.len());
+
+        let (count_tx, count_rx) = oneshot::channel();
+        P2pRpcRequest::PeerCount(count_tx).handle(&mut gossip, Some(&disc_handler));
+        let (connected_discovery, _connected_gossip) = count_rx.await.expect("peer count response");
+        assert_eq!(connected_discovery, Some(0));
+    }
 
     #[test]
     fn test_peer_id_to_node_id_matches_enr_node_id() {

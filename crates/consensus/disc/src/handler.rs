@@ -19,6 +19,12 @@ pub enum HandlerRequest {
     /// which indicates the health and connectivity of the discovery service.
     PeerCount(tokio::sync::oneshot::Sender<usize>),
 
+    /// Get the total number of entries currently stored in the discovery routing table.
+    ///
+    /// Includes all routing-table entries regardless of whether they currently have an active
+    /// discv5 session, matching [`Self::TableEnrs`].
+    TableSize(tokio::sync::oneshot::Sender<usize>),
+
     /// Get the local node's ENR.
     ///
     /// Returns the ENR that represents this node in the discovery network,
@@ -118,6 +124,20 @@ impl Discv5Handler {
         tokio::spawn(async move {
             if let Err(e) = sender.send(HandlerRequest::PeerCount(tx)).await {
                 warn!(target: "discovery", err = ?e, "Failed to send peer count request");
+            }
+        });
+        rx
+    }
+
+    /// Blocking request for the total number of entries in the discovery routing table.
+    ///
+    /// The returned receiver yields `Err` if the request could not be sent or received.
+    pub fn table_size(&self) -> tokio::sync::oneshot::Receiver<usize> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let sender = self.sender.clone();
+        tokio::spawn(async move {
+            if let Err(e) = sender.send(HandlerRequest::TableSize(tx)).await {
+                warn!(target: "discovery", err = ?e, "Failed to send table size request");
             }
         });
         rx

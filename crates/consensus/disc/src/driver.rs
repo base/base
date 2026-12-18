@@ -329,6 +329,12 @@ impl Discv5Driver {
                                         warn!(target: "discovery", error = ?e, "Failed to send peer count");
                                     }
                                 }
+                                HandlerRequest::TableSize(tx) => {
+                                    let size = self.disc.table_entries_id().len();
+                                    if let Err(e) = tx.send(size) {
+                                        warn!(target: "discovery", error = ?e, "Failed to send table size");
+                                    }
+                                }
                                 HandlerRequest::LocalEnr(tx) => {
                                     let enr = self.disc.local_enr().clone();
                                     if let Err(e) = tx.send(enr.clone()) {
