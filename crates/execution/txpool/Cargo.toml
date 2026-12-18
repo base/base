@@ -67,12 +67,15 @@ jsonrpsee = { workspace = true, features = ["http-client", "server", "macros"] }
 
 [dev-dependencies]
 rstest.workspace = true
+proptest.workspace = true
 criterion.workspace = true
 iai-callgrind.workspace = true
 alloy-signer.workspace = true
 alloy-signer-local.workspace = true
 reth-tasks.workspace = true
+base-mempool.workspace = true
 base-test-utils.workspace = true
+base-common-l1-fees.workspace = true
 base-execution-chainspec.workspace = true
 metrics-util = { workspace = true, features = ["debugging"] }
 reth-provider = { workspace = true, features = ["test-utils"] }
