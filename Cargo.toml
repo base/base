@@ -161,7 +161,6 @@ base-common-chains = { path = "crates/common/chains" }
 base-common-network = { path = "crates/common/network" }
 base-common-rpc-types = { path = "crates/common/rpc-types" }
 base-precompile-macros = { path = "crates/common/precompile-macros" }
-base-common-evm = { path = "crates/common/evm", default-features = false }
 base-common-evm2 = { path = "crates/common/evm2", default-features = false }
 base-common-flz = { path = "crates/common/flz", default-features = false }
 base-common-blobs = { path = "crates/common/blobs", default-features = false }
@@ -296,10 +295,6 @@ base-metrics = { path = "crates/utilities/metrics", default-features = false }
 base-runtime = { path = "crates/utilities/runtime", default-features = false }
 base-upgrade-signal-types = { path = "crates/utilities/upgrade-signal-types" }
 
-# revm
-revm = { version = "43.0.3", default-features = false }
-revm-primitives = { version = "43.0.0", default-features = false }
-
 # evm2
 evm2 = { version = "1.0.0", default-features = false }
 evm2-inspectors = { version = "1.0.0", default-features = false }
@@ -324,7 +319,6 @@ alloy-rlp = { version = "0.3.16", default-features = false }
 alloy-trie = { version = "0.9.9", default-features = false }
 alloy-eips = { version = "2.7.0", default-features = false }
 alloy-eip7928 = { version = "0.4.10", default-features = false }
-alloy-evm = { version = "0.39.0", default-features = false }
 alloy-serde = { version = "2.7.0", default-features = false }
 alloy-chains = { version = "0.2.33", default-features = false }
 alloy-genesis = { version = "2.7.0", default-features = false }

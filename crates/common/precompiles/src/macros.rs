@@ -1,59 +1,35 @@
-//! Runtime helpers for wrapping native precompile dispatch.
+//! Runtime helpers for precompile dispatch.
 
-/// Wraps a stateful native precompile body as a revm [`DynPrecompile`].
-///
-/// `storage_features:` is required — every caller must state the fork feature set
-/// the wrapper runs under, so a future feature-sensitive field cannot silently
-/// inherit `StorageFeatures::Legacy`. See [`crate::UpgradeGatedStorageFeatures::from_upgrade`].
-///
-/// Native precompiles price storage with revm's default (Osaka) gas schedule, whatever the
-/// active spec.
-///
-/// This macro is the only constructor of `PrecompileId::Custom` ids in the revm precompile map.
-/// Consumers rely on that: `eth_simulateV1` treats a `Custom` id as a Base native precompile bound
-/// to its canonical address and rejects moving it. Build every Base native precompile through
-/// this macro, and do not use `Custom` for a precompile that can be relocated.
-///
-/// [`DynPrecompile`]: alloy_evm::precompiles::DynPrecompile
-#[cfg(feature = "revm")]
-macro_rules! base_precompile {
-    ($id:expr, storage_features: $storage_features:expr, |$ctx:ident, $calldata:ident| $impl:expr $(,)?) => {
-        $crate::macros::base_precompile!(
-            $id,
-            storage_features: $storage_features,
-            min_gas: 0,
-            |$ctx, $calldata| $impl
-        )
+/// Define a size-limited variant of an Ethereum cryptographic precompile.
+#[cfg(feature = "evm2")]
+macro_rules! capped {
+    ($name:ident, $run:ident, $address:literal, $id:ident, $max:ident, $error:ident, $inner:path) => {
+        /// Builds the fork-specific precompile descriptor.
+        #[cfg(feature = "evm2")]
+        pub fn $name<T: evm2::EvmTypes>() -> evm2::precompiles::Precompile<T> {
+            evm2::precompiles::Precompile::new(
+                alloy_primitives::Address::with_last_byte($address),
+                evm2::precompiles::PrecompileId::$id,
+                |evm, message, gas| $run(evm.message_input(message), gas),
+            )
+        }
+
+        /// Runs the Ethereum precompile after enforcing the Base calldata limit.
+        #[cfg(feature = "evm2")]
+        pub fn $run(
+            input: &[u8],
+            gas: &mut evm2::interpreter::GasTracker,
+        ) -> evm2::precompiles::PrecompileResult {
+            if input.len() > $max {
+                return Err(evm2::PrecompileHalt::$error.into());
+            }
+            $inner(input, gas)
+        }
     };
-    // `min_gas:` is the base cost every call pays, including a rejected DELEGATECALL or CALLCODE.
-    // A call carrying less halts out of gas before any storage-provider setup, so a call that
-    // cannot pay costs the node only the lookup. See `StorageCtx::enter_direct_call`.
-    ($id:expr, storage_features: $storage_features:expr, min_gas: $min_gas:expr, |$ctx:ident, $calldata:ident| $impl:expr $(,)?) => {{
-        ::alloy_evm::precompiles::DynPrecompile::new_stateful(
-            ::revm::precompile::PrecompileId::Custom($id.into()),
-            move |input| {
-                let $calldata: &[u8] = input.data;
-
-                ::base_precompile_storage::IntoRevmPrecompileResult::into_revm(
-                    ::base_precompile_storage::StorageCtx::enter_direct_call(
-                        input.is_direct_call(),
-                        input.gas,
-                        $min_gas,
-                        || ::base_precompile_storage::EvmPrecompileStorageProvider::new_with_storage_features(
-                            input,
-                            ::revm::context_interface::cfg::GasParams::default(),
-                            $storage_features,
-                        ),
-                        |$ctx| $impl,
-                    ),
-                )
-            },
-        )
-    }};
 }
 
-#[cfg(feature = "revm")]
-pub(crate) use base_precompile;
+#[cfg(feature = "evm2")]
+pub(crate) use capped;
 
 /// Decodes calldata into the requested ABI interface. When a context is supplied,
 /// skip formatting the decoder message on forks that return only the selector.

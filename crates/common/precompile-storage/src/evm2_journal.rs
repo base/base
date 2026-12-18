@@ -283,8 +283,6 @@ mod tests {
     use core::fmt;
 
     use alloy_consensus::transaction::Recovered;
-    #[cfg(feature = "revm")]
-    use alloy_evm::{EvmInternals, eth::EthEvmContext};
     use alloy_primitives::{Bytes, b256};
     use evm2::{
         AccountInfo as Evm2AccountInfo, BaseEvmTypes, Precompiles, SpecId,
@@ -294,15 +292,8 @@ mod tests {
         evm::{Database, Db, InMemoryDB},
         registry::{TxRegistry, handler},
     };
-    #[cfg(feature = "revm")]
-    use revm::{
-        database::InMemoryDB as RevmDb, primitives::hardfork::SpecId as RevmSpecId,
-        state::AccountInfo as RevmAccountInfo,
-    };
 
     use super::*;
-    #[cfg(feature = "revm")]
-    use crate::JournalStorageProvider;
 
     /// An existing empty account (no nonce, balance or code) with one stored slot: the EIP-161
     /// case where whether a write touches the account decides if it is cleared.
@@ -338,18 +329,7 @@ mod tests {
         executed.changes().account_changes_for(&ADDR).is_some_and(|account| account.touched)
     }
 
-    /// Runs `body` against the revm journal holding `ADDR` and reports whether it touched `ADDR`.
-    #[cfg(feature = "revm")]
-    fn revm_touched(body: fn(EvmInternals<'_>)) -> bool {
-        let mut db = RevmDb::default();
-        db.insert_account_info(ADDR, RevmAccountInfo::default());
-        db.insert_account_storage(ADDR, SLOT, U256::from(5)).unwrap();
-        let mut ctx = EthEvmContext::new(db, RevmSpecId::OSAKA);
-        body(EvmInternals::from_context(&mut ctx));
-        ctx.journaled_state.inner.state.get(&ADDR).is_some_and(|account| account.is_touched())
-    }
-
-    /// An sstore touches its account, so EIP-161 clears an empty one, as revm does.
+    /// An sstore touches its account, so EIP-161 clears an empty one.
     #[test]
     fn sstore_touches_the_account() {
         let evm2 = evm2_touched(|evm| {
@@ -358,15 +338,6 @@ mod tests {
                 .unwrap();
         });
         assert!(evm2, "an sstore must touch its account");
-        #[cfg(feature = "revm")]
-        assert_eq!(
-            revm_touched(|internals| {
-                JournalStorageProvider::new(internals, Address::ZERO)
-                    .sstore(ADDR, SLOT, U256::ZERO)
-                    .unwrap();
-            }),
-            evm2,
-        );
     }
 
     #[test]

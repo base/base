@@ -404,8 +404,6 @@ mod tests {
     };
 
     use alloy_consensus::transaction::Recovered;
-    #[cfg(feature = "revm")]
-    use alloy_evm::{EvmInternals, eth::EthEvmContext, precompiles::PrecompileInput};
     use alloy_primitives::{Bytes, b256, keccak256};
     use evm2::{
         BaseEvmTypes, Precompiles, SpecId, Version,
@@ -416,20 +414,8 @@ mod tests {
         interpreter::MessageKind,
         registry::{TxRegistry, handler},
     };
-    #[cfg(feature = "revm")]
-    use revm::{
-        Database as RevmDatabase,
-        context::JournalTr,
-        context_interface::cfg::GasParams as RevmGasParams,
-        database::InMemoryDB as RevmDb,
-        database_interface::ErasedError,
-        primitives::hardfork::SpecId as RevmSpecId,
-        state::{AccountInfo as RevmAccountInfo, Bytecode as RevmBytecode},
-    };
 
     use super::*;
-    #[cfg(feature = "revm")]
-    use crate::EvmPrecompileStorageProvider;
     use crate::StorageCtx;
 
     /// An existing empty account (no nonce, balance or code) with one stored slot: the EIP-161
@@ -504,35 +490,10 @@ mod tests {
         executed.changes().account_changes_for(&ADDR).is_some_and(|a| a.touched)
     }
 
-    /// An sstore touches its account, so EIP-161 clears an empty one, as revm does.
+    /// An sstore touches its account, so EIP-161 clears an empty one.
     #[test]
     fn sstore_touches_the_account() {
         assert!(evm2_sstore_touched(GAS), "an sstore must touch its account");
-    }
-
-    #[cfg(feature = "revm")]
-    #[test]
-    fn sstore_touches_the_account_like_revm() {
-        let mut db = RevmDb::default();
-        db.insert_account_info(ADDR, RevmAccountInfo::default());
-        db.insert_account_storage(ADDR, SLOT, U256::from(5)).unwrap();
-        let mut ctx = EthEvmContext::new(db, RevmSpecId::OSAKA);
-        let input = PrecompileInput {
-            data: &[],
-            gas: GAS,
-            reservoir: 0,
-            caller: Address::ZERO,
-            value: U256::ZERO,
-            target_address: Address::ZERO,
-            is_static: false,
-            bytecode_address: Address::ZERO,
-            internals: EvmInternals::from_context(&mut ctx),
-        };
-        EvmPrecompileStorageProvider::new(input, RevmGasParams::new_spec(RevmSpecId::OSAKA))
-            .sstore(ADDR, SLOT, U256::ZERO)
-            .unwrap();
-        let revm = ctx.journaled_state.inner.state[&ADDR].is_touched();
-        assert_eq!(evm2_sstore_touched(GAS), revm);
     }
 
     /// An sstore that runs out of gas rolls back its write and the account and slot warming.
@@ -954,41 +915,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "revm")]
-    impl RevmDatabase for CountingDb {
-        type Error = ErasedError;
-
-        fn basic(
-            &mut self,
-            _: Address,
-        ) -> core::result::Result<Option<RevmAccountInfo>, Self::Error> {
-            self.reads.metadata.fetch_add(1, Ordering::Relaxed);
-            self.check(Read::Info).map_err(ErasedError::new)?;
-            Ok(Some(RevmAccountInfo {
-                code: None,
-                code_hash: self.code_hash,
-                nonce: self.nonce,
-                ..Default::default()
-            }))
-        }
-
-        fn storage(&mut self, _: Address, _: U256) -> core::result::Result<U256, Self::Error> {
-            self.reads.storage.fetch_add(1, Ordering::Relaxed);
-            self.check(Read::Slot).map_err(ErasedError::new)?;
-            Ok(U256::from(17))
-        }
-
-        fn code_by_hash(&mut self, _: B256) -> core::result::Result<RevmBytecode, Self::Error> {
-            self.reads.code.fetch_add(1, Ordering::Relaxed);
-            self.check(Read::Code).map_err(ErasedError::new)?;
-            Ok(RevmBytecode::new_raw(self.code.clone()))
-        }
-
-        fn block_hash(&mut self, _: u64) -> core::result::Result<B256, Self::Error> {
-            unreachable!("state reads don't access block headers")
-        }
-    }
-
     fn evm2_with_db<D: Evm2Database + 'static>(db: D) -> Evm<'static, BaseEvmTypes> {
         Evm::new(
             SpecId::OSAKA,
@@ -1184,87 +1110,6 @@ mod tests {
                 .unwrap();
             assert!(empty);
             assert_eq!(reads.snapshot(), Reads { metadata: 1, storage: 0, code: 0 });
-        }
-    }
-
-    #[cfg(feature = "revm")]
-    #[test]
-    fn everest_read_admission_matches_revm() {
-        #[derive(Debug, PartialEq, Eq)]
-        enum Outcome {
-            Ok(u64),
-            OutOfGas,
-            Fatal,
-        }
-
-        fn classify(res: core::result::Result<(), BasePrecompileError>, gas_used: u64) -> Outcome {
-            match res {
-                Ok(()) => Outcome::Ok(gas_used),
-                Err(BasePrecompileError::OutOfGas) => Outcome::OutOfGas,
-                Err(BasePrecompileError::Fatal(_)) => Outcome::Fatal,
-                Err(other) => panic!("unexpected error: {other:?}"),
-            }
-        }
-
-        let params = &Version::base(SpecId::OSAKA).gas_params;
-        let warm = params.get(GasId::WarmStorageReadCost);
-
-        for read in Read::ALL {
-            let cold = read.cold_cost(params);
-            for access_listed in [false, true] {
-                for fail in [None, Some(read)] {
-                    for gas in [warm - 1, warm, cold - 1, cold] {
-                        let evm2_db = CountingDb { fail, ..Default::default() };
-                        let evm2_reads = Arc::clone(&evm2_db.reads);
-                        let mut evm = evm2_with_db(evm2_db);
-                        if access_listed {
-                            evm.state_mut().prewarm_storage(&Read::ADDRESS, [Read::KEY]);
-                        }
-                        let mut evm2_p = everest_provider(&mut evm, gas);
-                        let evm2_res = read.run(&mut evm2_p);
-                        let evm2_outcome = classify(evm2_res, evm2_p.gas_used());
-
-                        let revm_db = CountingDb { fail, ..Default::default() };
-                        let revm_reads = Arc::clone(&revm_db.reads);
-                        let mut ctx = EthEvmContext::new(revm_db, RevmSpecId::OSAKA);
-                        if access_listed {
-                            ctx.journaled_state.warm_access_list(
-                                [(Read::ADDRESS, [Read::KEY].into_iter().collect())]
-                                    .into_iter()
-                                    .collect(),
-                            );
-                        }
-                        let input = PrecompileInput {
-                            data: &[],
-                            gas,
-                            reservoir: 0,
-                            caller: Address::ZERO,
-                            value: U256::ZERO,
-                            target_address: Address::ZERO,
-                            is_static: false,
-                            bytecode_address: Address::ZERO,
-                            internals: EvmInternals::from_context(&mut ctx),
-                        };
-                        let mut revm_p = EvmPrecompileStorageProvider::new_with_storage_features(
-                            input,
-                            RevmGasParams::new_spec(RevmSpecId::OSAKA),
-                            StorageFeatures::Everest,
-                        );
-                        let revm_res = read.run(&mut revm_p);
-                        let revm_outcome = classify(revm_res, revm_p.gas_used());
-
-                        assert_eq!(
-                            evm2_outcome, revm_outcome,
-                            "outcome mismatch for {read:?} access_listed={access_listed} fail={fail:?} gas={gas}"
-                        );
-                        assert_eq!(
-                            evm2_reads.snapshot(),
-                            revm_reads.snapshot(),
-                            "DB read mismatch for {read:?} access_listed={access_listed} fail={fail:?} gas={gas}"
-                        );
-                    }
-                }
-            }
         }
     }
 }

@@ -137,52 +137,52 @@ impl L1Block {
 mod tests {
     use core::convert::Infallible;
 
-    use base_common_evm::{BaseSpecId, L1BlockInfo};
-    use revm::database::InMemoryDB;
-
     use super::*;
 
-    /// Decoding must match the revm reference's `L1BlockInfo::try_fetch` at every fork, both with
-    /// populated slots and with the empty Ecotone scalars that fall back to the Bedrock formula.
     #[test]
-    fn read_fee_params_matches_revm() {
-        // A distinct byte at every position of every slot, so a field read from the wrong slot or
-        // byte offset shows up.
+    fn read_fee_params_decodes_slots_per_upgrade() {
         let populated = |slot: u8| {
             U256::from_be_bytes::<32>(core::array::from_fn(|i| {
                 slot.wrapping_mul(32).wrapping_add(i as u8 + 1)
             }))
         };
+        let read = |upgrade: BaseUpgrade, slots: &dyn Fn(u8) -> U256| {
+            L1Block::read_fee_params(upgrade, |slot| Ok::<_, Infallible>(slots(slot.to::<u8>())))
+                .unwrap()
+        };
+
+        // Bedrock reads base fee, overhead, and scalar directly from slots 1, 5, 6.
+        let bedrock = read(BaseUpgrade::Bedrock, &populated);
+        assert_eq!(bedrock.l1_base_fee, populated(1));
+        assert_eq!(bedrock.l1_fee_overhead, Some(populated(5)));
+        assert_eq!(bedrock.l1_base_fee_scalar, populated(6));
+        assert!(!bedrock.empty_ecotone_scalars);
+        assert_eq!(bedrock.da_footprint_gas_scalar, None);
+
+        // Ecotone decodes packed scalars from slot 3 and blob base fee from slot 7.
+        let ecotone = read(BaseUpgrade::Ecotone, &populated);
+        assert_eq!(ecotone.l1_base_fee, populated(1));
+        assert_eq!(ecotone.l1_blob_base_fee, Some(populated(7)));
+        assert!(!ecotone.empty_ecotone_scalars);
+        assert_eq!(ecotone.operator_fee_scalar, None);
+
+        // Empty Ecotone scalars fall back to Bedrock overhead slot while keeping zero scalars.
         let empty_scalars = |slot: u8| match slot {
             3 | 7 => U256::ZERO,
             _ => populated(slot),
         };
-        for slots in [&populated as &dyn Fn(u8) -> U256, &empty_scalars] {
-            let mut db = InMemoryDB::default();
-            for slot in 0..=8 {
-                db.insert_account_storage(Predeploys::L1_BLOCK_INFO, U256::from(slot), slots(slot))
-                    .unwrap();
-            }
-            for upgrade in BaseUpgrade::EXECUTION_VARIANTS {
-                let evm2 = L1Block::read_fee_params(upgrade, |slot| {
-                    Ok::<_, Infallible>(slots(slot.to::<u8>()))
-                })
-                .unwrap();
-                let revm =
-                    L1BlockInfo::try_fetch(&mut db, U256::ZERO, BaseSpecId::new(upgrade)).unwrap();
-                let revm = L1FeeParams {
-                    l1_base_fee: revm.l1_base_fee,
-                    l1_fee_overhead: revm.l1_fee_overhead,
-                    l1_base_fee_scalar: revm.l1_base_fee_scalar,
-                    l1_blob_base_fee: revm.l1_blob_base_fee,
-                    l1_blob_base_fee_scalar: revm.l1_blob_base_fee_scalar,
-                    operator_fee_scalar: revm.operator_fee_scalar,
-                    operator_fee_constant: revm.operator_fee_constant,
-                    empty_ecotone_scalars: revm.empty_ecotone_scalars,
-                    da_footprint_gas_scalar: revm.da_footprint_gas_scalar.map(U256::from),
-                };
-                assert_eq!(evm2, revm, "fee params diverged at {upgrade:?}");
-            }
-        }
+        let fallback = read(BaseUpgrade::Ecotone, &empty_scalars);
+        assert!(fallback.empty_ecotone_scalars);
+        assert_eq!(fallback.l1_fee_overhead, Some(populated(5)));
+        assert_eq!(fallback.l1_base_fee_scalar, U256::ZERO);
+
+        // Isthmus adds operator fee params from slot 8; Jovian adds DA footprint scalar from slot 8.
+        let isthmus = read(BaseUpgrade::Isthmus, &populated);
+        assert!(isthmus.operator_fee_scalar.is_some());
+        assert!(isthmus.operator_fee_constant.is_some());
+        assert_eq!(isthmus.da_footprint_gas_scalar, None);
+
+        let jovian = read(BaseUpgrade::Jovian, &populated);
+        assert!(jovian.da_footprint_gas_scalar.is_some());
     }
 }

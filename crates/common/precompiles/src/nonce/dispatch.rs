@@ -68,13 +68,13 @@ mod tests {
             .expect("dispatch should not fail fatally")
     }
 
-    /// Drift tripwire: `CALLDATA_WORD_GAS` is `G_SHA3WORD`. If revm reprices
+    /// Drift tripwire: `CALLDATA_WORD_GAS` is `G_SHA3WORD`. If `evm2` reprices
     /// `gas::KECCAK256WORD`, this fails so the input-word charge is re-decided
     /// deliberately rather than tracked silently.
-    #[cfg(feature = "revm")]
+    #[cfg(feature = "evm2")]
     #[test]
     fn gas_matches_evm_reference() {
-        assert_eq!(super::CALLDATA_WORD_GAS, revm::interpreter::gas::KECCAK256WORD);
+        assert_eq!(super::CALLDATA_WORD_GAS, u64::from(evm2::interpreter::gas::KECCAK256WORD));
     }
 
     #[test]
@@ -144,7 +144,7 @@ mod tests {
 
             assert!(output.is_revert());
             assert_eq!(output.bytes.as_ref(), expected, "{features:?}");
-            assert_eq!(storage.gas_deducted(), revm::interpreter::gas::KECCAK256WORD);
+            assert_eq!(storage.gas_deducted(), base_precompile_storage::KECCAK256_WORD_GAS);
         }
     }
 }
