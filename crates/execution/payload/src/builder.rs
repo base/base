@@ -1426,8 +1426,8 @@ where
                 continue;
             }
 
-            // Checked before any state read or clone of the candidate: in a full block most
-            // candidates stop here.
+            // Checked before the account reads below (manifest, tip and solvency checks) and
+            // before any clone of the candidate: in a full block most candidates stop here.
             if info.is_tx_over_limits(
                 tx_da_size,
                 block_gas_limit,
