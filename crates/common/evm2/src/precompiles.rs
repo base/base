@@ -94,8 +94,10 @@ mod tests {
     use alloy_primitives::address;
     use base_common_genesis::BaseUpgrade;
     use base_common_precompiles::{
-        ActivationRegistryStorage, GRANITE_MAX_INPUT_SIZE, ISTHMUS_PAIRING_MAX_INPUT_SIZE,
-        JOVIAN_MAX_INPUT_SIZE,
+        ActivationRegistryStorage, GRANITE_MAX_INPUT_SIZE, ISTHMUS_G1_MSM_MAX_INPUT_SIZE,
+        ISTHMUS_G2_MSM_MAX_INPUT_SIZE, ISTHMUS_PAIRING_MAX_INPUT_SIZE,
+        JOVIAN_G1_MSM_MAX_INPUT_SIZE, JOVIAN_G2_MSM_MAX_INPUT_SIZE, JOVIAN_MAX_INPUT_SIZE,
+        JOVIAN_PAIRING_MAX_INPUT_SIZE,
     };
     use evm2::{
         Evm,
@@ -181,13 +183,53 @@ mod tests {
     }
 
     #[test]
-    fn bls_pairing_isthmus_cap_halts_oversized_input() {
-        let mut gas = GasTracker::new(u64::MAX);
-        let mut evm = evm(BaseUpgrade::Isthmus);
-        let mut precompiles = BaseEvmTypes::precompiles(BaseSpecId::new(BaseUpgrade::Isthmus));
-        let over = message(BLS12_PAIRING_ADDRESS, vec![0u8; ISTHMUS_PAIRING_MAX_INPUT_SIZE + 1]);
-        let err = precompiles.execute(&mut evm, &over, &mut gas).unwrap().unwrap_err();
-        assert_eq!(err.as_halt(), Some(&PrecompileHalt::Bls12381PairingInputLength));
+    fn bls_caps_halt_oversized_input_at_isthmus_and_jovian() {
+        let cases = [
+            (
+                BaseUpgrade::Isthmus,
+                BLS12_G1_MSM_ADDRESS,
+                ISTHMUS_G1_MSM_MAX_INPUT_SIZE,
+                PrecompileHalt::Bls12381G1MsmInputLength,
+            ),
+            (
+                BaseUpgrade::Isthmus,
+                BLS12_G2_MSM_ADDRESS,
+                ISTHMUS_G2_MSM_MAX_INPUT_SIZE,
+                PrecompileHalt::Bls12381G2MsmInputLength,
+            ),
+            (
+                BaseUpgrade::Isthmus,
+                BLS12_PAIRING_ADDRESS,
+                ISTHMUS_PAIRING_MAX_INPUT_SIZE,
+                PrecompileHalt::Bls12381PairingInputLength,
+            ),
+            (
+                BaseUpgrade::Jovian,
+                BLS12_G1_MSM_ADDRESS,
+                JOVIAN_G1_MSM_MAX_INPUT_SIZE,
+                PrecompileHalt::Bls12381G1MsmInputLength,
+            ),
+            (
+                BaseUpgrade::Jovian,
+                BLS12_G2_MSM_ADDRESS,
+                JOVIAN_G2_MSM_MAX_INPUT_SIZE,
+                PrecompileHalt::Bls12381G2MsmInputLength,
+            ),
+            (
+                BaseUpgrade::Jovian,
+                BLS12_PAIRING_ADDRESS,
+                JOVIAN_PAIRING_MAX_INPUT_SIZE,
+                PrecompileHalt::Bls12381PairingInputLength,
+            ),
+        ];
+        for (upgrade, address, max_len, expected_halt) in cases {
+            let mut gas = GasTracker::new(u64::MAX);
+            let mut evm = evm(upgrade);
+            let mut precompiles = BaseEvmTypes::precompiles(BaseSpecId::new(upgrade));
+            let over = message(address, vec![0u8; max_len + 1]);
+            let err = precompiles.execute(&mut evm, &over, &mut gas).unwrap().unwrap_err();
+            assert_eq!(err.as_halt(), Some(&expected_halt), "{upgrade:?} at {address}");
+        }
     }
 
     #[test]

@@ -22,12 +22,13 @@ pub use activation::{
 };
 
 mod bn254_pair;
-pub use bn254_pair::{GRANITE_MAX_INPUT_SIZE, JOVIAN_MAX_INPUT_SIZE};
+pub use bn254_pair::{BN254_PAIR_ADDRESS, GRANITE_MAX_INPUT_SIZE, JOVIAN_MAX_INPUT_SIZE};
 #[cfg(feature = "evm2")]
 pub use bn254_pair::{granite_bn254_pair, jovian_bn254_pair, run_pair_granite, run_pair_jovian};
 
 mod bls12_381;
 pub use bls12_381::{
+    BLS12_G1_MSM_ADDRESS, BLS12_G2_MSM_ADDRESS, BLS12_PAIRING_ADDRESS,
     ISTHMUS_G1_MSM_MAX_INPUT_SIZE, ISTHMUS_G2_MSM_MAX_INPUT_SIZE, ISTHMUS_PAIRING_MAX_INPUT_SIZE,
     JOVIAN_G1_MSM_MAX_INPUT_SIZE, JOVIAN_G2_MSM_MAX_INPUT_SIZE, JOVIAN_PAIRING_MAX_INPUT_SIZE,
 };
