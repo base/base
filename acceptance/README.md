@@ -7,9 +7,9 @@ each run produces a portable JSON result and an offline visual report.
 The checked-in scenarios are:
 
 - `smoke`: chain identity, block production, and validator convergence.
-- `health`: sustained sampled health across all four L2 node roles.
+- `health`: sustained sampled health across all three L2 node roles.
 - `derivation`: unsafe production, safe-head derivation, and head freshness.
-- `denim-transition`: progress and convergence around Denim, including the shadow validator's
+- `denim-transition`: progress and convergence around Denim, including the validator's
   safe chain derived from the base batcher's batches.
 
 ## Requirements
@@ -91,7 +91,7 @@ start = { after_fork = "denim", chain = "l2" }
 Unknown fields are rejected. Defaults are the single-sequencer topology, chain
 IDs shown above, a 12-second L1 slot, 15 confirmations, and L2 forks Azul/Beryl/
 Cobalt/Denim at blocks 20/21/22/25 with Zenith disabled. Supported endpoint roles
-are `l1`, `builder`, `validator`, `rpc`, and `shadow`. Supported check kinds are:
+are `l1`, `builder`, `validator`, and `rpc`. Supported check kinds are:
 
 - `chain_id`: `endpoint`, `expected`, and `timeout`.
 - `head_progress` and `safe_head_progress`: `endpoint`, `minimum_blocks`, and `timeout`.

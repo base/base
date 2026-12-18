@@ -14,7 +14,7 @@ variable "ZK_HOST_PROFILE" {
   default = "release"
 }
 
-# Both devnet batchers run the batcher subcommand of the base image.
+# The devnet batcher runs the batcher subcommand of the base image.
 variable "DEVNET_TARGETS" {
   default = ["base"]
 }
