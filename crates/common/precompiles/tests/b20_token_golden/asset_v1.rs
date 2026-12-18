@@ -15,8 +15,8 @@ use crate::{
     asset::{AssetVariant, operator_role},
     common::{
         ADMIN, ALICE, BOB, CAROL, CHAIN_ID, MEMO, POLICY_ID, TOKEN, allow0, anvil_owner,
-        assert_token_root as assert_root, bless_or_assert_gas, fund, give_role, last_topic0,
-        ok_true, signed_permit, storage_at, u,
+        assert_token_root as assert_root, bless_or_assert_gas, fund, give_role, ok_true,
+        signed_permit, storage_at, u,
     },
     token::{Roots, Suite},
 };
@@ -37,6 +37,7 @@ const ROOTS: Roots = Roots {
     mint_unpriv: b256!("3374c9af2e12ba5ec092f1c4f1f52142110af23ac420f0eb5153bc18b2788666"),
     mint_with_memo: b256!("7d1fce256019cc70fd7f68fb4f6070aca3fb313f4a31ed99aa42acacc65affe8"),
     pause: b256!("1c2af409faaa966d7e866226209ad6e34784c8f6b34771a5857f3592cdd269fa"),
+    permit: b256!("073a87de0e60125aeb9df668b6d9462d33559bd8696360dc0fc87ad062545803"),
     renounce_last_admin: b256!("4e3aaeac81242cb1de6434972071d768a40283dc2b428b915125db89b5a35d5d"),
     renounce_role: b256!("d51de5372be373c54b010cf92edd87a100b94142641b251e1cc0d3a38d35a50a"),
     revoke_role: b256!("bae23d9d6012567505cb15687219c903a7f6264221ae1ce651b157f796116791"),
@@ -250,6 +251,11 @@ fn golden_update_policy() {
 #[test]
 fn golden_update_policy_reverts_missing_policy() {
     SUITE.golden_update_policy_reverts_missing_policy();
+}
+
+#[test]
+fn golden_permit_sets_allowance_and_increments_nonce() {
+    SUITE.golden_permit_sets_allowance_and_increments_nonce();
 }
 
 #[test]
@@ -470,7 +476,6 @@ const ROOT_MINT_WITH_MEMO: B256 =
     b256!("7d1fce256019cc70fd7f68fb4f6070aca3fb313f4a31ed99aa42acacc65affe8");
 const ROOT_BURN_WITH_MEMO: B256 =
     b256!("f2dc0e262f62cde4e299e8d2bba339f9cd2d28cc25607a327553d324db6e7596");
-const ROOT_PERMIT: B256 = b256!("073a87de0e60125aeb9df668b6d9462d33559bd8696360dc0fc87ad062545803");
 const ROOT_GRANT_UNCHECKED: B256 =
     b256!("3a3145f737b772e3f4cee5cf2c36531117a1e7b9891775d09371c777ed3922a9");
 
@@ -663,28 +668,6 @@ fn golden_burn_with_memo_emits_transfer_then_memo() {
         run_burn_memo,
         Bytes::new(),
     );
-}
-
-// ============================================================================
-// permit
-// ============================================================================
-
-#[test]
-fn golden_permit_sets_allowance_and_increments_nonce() {
-    let mut s = fresh();
-    let owner = anvil_owner();
-    let domain = domain_separator(&mut s);
-    let call = signed_permit(domain, U256::ZERO, owner, BOB, u(500), U256::MAX);
-    s.set_timestamp(U256::ZERO);
-    let out = op(&mut s, owner, FakePolicyAccounting::new(), call.abi_encode()).unwrap();
-
-    assert!(out.is_empty());
-    read(&mut s, |t| {
-        assert_eq!(t.allowance(owner, BOB).unwrap(), u(500));
-        assert_eq!(t.nonce(owner).unwrap(), U256::ONE);
-    });
-    assert_eq!(last_topic0(&s), IB20::Approval::SIGNATURE_HASH);
-    assert_root("permit", s, ROOT_PERMIT);
 }
 
 // ============================================================================
