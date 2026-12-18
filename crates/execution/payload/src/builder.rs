@@ -19,7 +19,7 @@ use base_common_consensus::{DEPOSIT_TX_TYPE_ID, DepositReceiptExt, Predeploys};
 use base_common_evm::{BaseSpecId, BaseTime, L1BlockInfo, MeteredGas};
 use base_common_flz::tx_estimated_size_fjord_bytes;
 use base_common_rpc_types_engine::PayloadReady;
-use base_execution_base_tx::IntrinsicGas;
+use base_execution_base_tx::{IntrinsicGas, TxBaseGasSchedule};
 use base_execution_txpool::{
     BasePooledTx, DormancyBuild, GuardMetrics, ParkableTransactionPool, PoolStore,
     PredicateContext, UnixMillis, estimated_da_size::DataAvailabilitySized,
@@ -1246,7 +1246,26 @@ where
         // Set when the job is cancelled mid-scan. The loop breaks instead of returning so the
         // per-build validity metrics below are still recorded for scans cut short.
         let mut cancelled = false;
-        while let Some(pooled) = best_txs.next(()) {
+        // No admitted transaction reserves less gas than its intrinsic gas, and that is at least
+        // the base stipend of a standard transaction or a Base transaction's base cost. Below it,
+        // `is_tx_over_limits` rejects every remaining candidate, so selection stops instead of
+        // walking a large pool only to skip it.
+        let min_tx_gas = builder
+            .evm()
+            .cfg_env()
+            .gas_params
+            .tx_base_stipend()
+            .min(TxBaseGasSchedule::AA_BASE_COST);
+        loop {
+            if block_gas_limit.saturating_sub(info.cumulative_gas_used) < min_tx_gas {
+                trace!(
+                    target: "payload_builder",
+                    gas_used = info.cumulative_gas_used,
+                    "block cannot fit another transaction, stopping selection"
+                );
+                break;
+            }
+            let Some(pooled) = best_txs.next(()) else { break };
             let tx = &pooled.transaction;
             if self.cancel.is_cancelled() {
                 cancelled = true;
@@ -2325,11 +2344,20 @@ mod tests {
     }
 
     fn pool_transaction_to(nonce: u64, to: Address, value: U256) -> BasePooledTransaction {
+        transfer_with_gas_limit(nonce, to, value, 100_000)
+    }
+
+    fn transfer_with_gas_limit(
+        nonce: u64,
+        to: Address,
+        value: U256,
+        gas_limit: u64,
+    ) -> BasePooledTransaction {
         let envelope = BaseTxEnvelope::Eip1559(
             TxEip1559 {
                 chain_id: 8_453,
                 nonce,
-                gas_limit: 100_000,
+                gas_limit,
                 max_fee_per_gas: 2_000_000_000,
                 max_priority_fee_per_gas: 1,
                 to: TxKind::Call(to),
@@ -3568,6 +3596,58 @@ mod tests {
             }
             other => panic!("expected a built payload, got {other:?}"),
         }
+    }
+
+    /// Once the block's remaining gas is below any transaction's intrinsic gas, selection stops
+    /// instead of pulling candidates only to reject them as over the limit. With the remaining
+    /// gas above that floor, the next candidates are still pulled and rejected.
+    #[rstest::rstest]
+    #[case::below_every_intrinsic_gas(11_000, 0)]
+    #[case::above_a_base_transactions_floor(20_000, 3)]
+    fn native_builder_stops_selecting_once_no_transaction_can_fit(
+        #[case] spare_gas: u64,
+        #[case] rejected: usize,
+    ) {
+        // Each transfer reserves exactly the gas it uses, so after two the block holds only
+        // `spare_gas`.
+        let gas_used =
+            |outcome: BuildOutcomeKind<crate::BaseBuiltPayload<BasePrimitives>>| match outcome {
+                BuildOutcomeKind::Better { payload } | BuildOutcomeKind::Freeze(payload) => {
+                    payload.block().header().gas_used
+                }
+                other => panic!("expected a built payload, got {other:?}"),
+            };
+        let probe = pool_transaction(0);
+        let transfer_gas = gas_used(build_pool_payload(
+            pool_payload_context(DENIM_TIMESTAMP),
+            TestParkableTransactions::new(vec![probe]),
+        ));
+        // The funded sender, as `build_pool_payload` funds it.
+        let sender = pool_transaction(0).sender();
+        let transactions: Vec<_> = (0..5)
+            .map(|nonce| {
+                let transaction = transfer_with_gas_limit(
+                    nonce,
+                    Address::repeat_byte(0x11),
+                    U256::ZERO,
+                    transfer_gas,
+                );
+                let encoded_len = transaction.encoded_length();
+                BasePooledTransaction::new(
+                    Recovered::new_unchecked(transaction.into_consensus().into_inner(), sender),
+                    encoded_len,
+                )
+            })
+            .collect();
+        let ctx = pool_payload_context(DENIM_TIMESTAMP);
+        ctx.builder_config.gas_limit_config.set_gas_limit(2 * transfer_gas + spare_gas);
+        let invalid = Arc::default();
+        let outcome = build_pool_payload(
+            ctx,
+            TestParkableTransactions::recording(transactions, Arc::clone(&invalid)),
+        );
+        assert_eq!(included_tx_count(outcome), 2);
+        assert_eq!(invalid.lock().unwrap().len(), rejected);
     }
 
     #[test]
