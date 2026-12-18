@@ -13,7 +13,7 @@ Use only the public test accounts in `etc/docker/devnet-env` against the local d
 From the repository root:
 
 ```bash
-just devnet up-single
+just devnet up
 source etc/docker/devnet-env
 cast send "$ANVIL_ACCOUNT_2_ADDR" --value 0.001ether \
   --private-key "$ANVIL_ACCOUNT_1_KEY" \

@@ -53,15 +53,7 @@ services:
       - NODE_HEALTHCHECK_CL_RPC_PORT=${L2_BUILDER_CL_RPC_PORT}
       - OTEL_SERVICE_NAME=base-builder
 
-  # The op-batcher reads its rollup node through the proxy of op-conductor-0. The base batcher
-  # takes the three conductors and reads the blocks from the leader among them.
-  op-batcher:
-    depends_on:
-      setup-conductor:
-        condition: service_completed_successfully
-    environment:
-      - OP_BATCHER_ROLLUP_RPC=http://op-conductor-0:${CONDUCTOR0_RPC_PORT}
-
+  # The batcher discovers the leader through the three conductors.
   base-batcher:
     depends_on:
       setup-conductor:
