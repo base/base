@@ -108,6 +108,9 @@ pub enum NitroError {
     /// A preimage's content does not match its hash-based key.
     #[error("preimage hash mismatch for key {0}")]
     InvalidPreimage(PreimageKey),
+    /// The proof program read a non-local preimage the witness does not contain.
+    #[error("witness is missing preimage for key {0}")]
+    MissingPreimage(PreimageKey),
 }
 
 /// A specialized Result type for nitro enclave operations.

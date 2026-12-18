@@ -8,7 +8,7 @@ use base_batcher_core::{
     AdminHandle, BatchDriver, BatchDriverConfig, BatchDriverError, BatchDriverInputs, DaThrottle,
     DerivationStatus, ThrottleController,
 };
-use base_batcher_encoder::{BatchEncoder, EncoderConfig};
+use base_batcher_encoder::{BatchEncoder, DaType, EncoderConfig};
 use base_common_consensus::BaseBlock;
 use base_common_genesis::RollupConfig;
 use base_protocol::BlockInfo;
@@ -61,6 +61,14 @@ impl BatcherConfig {
     /// Return the deterministic default L1 signer used by action tests.
     pub fn default_l1_signer() -> PrivateKeySigner {
         PrivateKeySigner::from_bytes(&B256::repeat_byte(0xBA)).expect("valid default L1 signer")
+    }
+
+    /// Return the default config with calldata data availability instead of blobs.
+    pub fn calldata() -> Self {
+        Self {
+            encoder: EncoderConfig { da_type: DaType::Calldata, ..EncoderConfig::default() },
+            ..Self::default()
+        }
     }
 
     /// Sign the batcher's submissions with `signer`, and make its address the batcher address.

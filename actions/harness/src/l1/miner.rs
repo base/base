@@ -11,8 +11,6 @@ use base_common_genesis::SystemConfigUpdate;
 use base_protocol::{BlockInfo, Deposits};
 use tracing::info;
 
-use crate::Action;
-
 const EVENT_TX_CHAIN_ID: u64 = 0;
 
 /// Convert an [`L1Block`] reference to a [`BlockInfo`].
@@ -175,8 +173,8 @@ impl L1Block {
 ///
 /// `L1Miner` maintains an in-memory chain of [`L1Block`]s, starting from a
 /// genesis block at number 0, timestamp 0. Each call to [`mine_block`]
-/// (or [`Action::act`]) advances the chain by one block, draining any
-/// pending signed transactions into the new block's body.
+/// advances the chain by one block, draining any pending signed
+/// transactions into the new block's body.
 ///
 /// The miner tracks safe and finalized head pointers via explicit movable
 /// numbers. Tests advance them with [`act_l1_safe_next`],
@@ -803,16 +801,6 @@ impl L1Miner {
 impl Default for L1Miner {
     fn default() -> Self {
         Self::new(L1MinerConfig::default())
-    }
-}
-
-impl Action for L1Miner {
-    /// The block number of the newly mined block.
-    type Output = u64;
-    type Error = core::convert::Infallible;
-
-    fn act(&mut self) -> Result<u64, core::convert::Infallible> {
-        Ok(self.mine_block().number())
     }
 }
 

@@ -18,6 +18,9 @@ use crate::{UpgradeGatedStorageFeatures, macros::base_precompile};
 pub struct B20StablecoinPrecompile;
 
 impl B20StablecoinPrecompile {
+    /// Precompile identifier prefix reported to the execution engine.
+    pub const ID: &'static str = "B20StablecoinToken";
+
     /// Observes and dispatches one call to the [`B20StablecoinToken`] at `token_address`, gated
     /// to the version active at `upgrade`.
     pub fn run<O>(
@@ -54,7 +57,7 @@ impl B20StablecoinPrecompile {
     {
         let storage_features = UpgradeGatedStorageFeatures::from_upgrade(upgrade);
         base_precompile!(
-            alloc::format!("B20StablecoinToken@{token_address}"),
+            alloc::format!("{}@{token_address}", Self::ID),
             storage_features: storage_features,
             |ctx, calldata| Self::run(ctx, calldata, token_address, upgrade, observer.clone())
         )

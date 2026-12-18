@@ -1,8 +1,11 @@
 //! Precompile entry point for the Base transaction 2D nonce manager.
 
+#[cfg(feature = "revm")]
 use alloy_evm::precompiles::PrecompilesMap;
+#[cfg(feature = "revm")]
 use base_common_genesis::BaseUpgrade;
 
+#[cfg(feature = "revm")]
 use crate::{NonceManagerStorage, UpgradeGatedStorageFeatures, macros::base_precompile};
 
 /// Entry point for the Base transaction 2D nonce manager precompile.
@@ -18,7 +21,10 @@ pub struct NonceManager;
 impl NonceManager {
     /// Precompile identifier reported to the execution engine.
     pub const ID: &'static str = "NonceManager";
+}
 
+#[cfg(feature = "revm")]
+impl NonceManager {
     /// Installs the `NonceManager` precompile, gated to the storage features
     /// active at `upgrade`.
     pub fn install(precompiles: &mut PrecompilesMap, upgrade: BaseUpgrade) {
@@ -33,7 +39,7 @@ impl NonceManager {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "revm"))]
 mod tests {
     use alloy_evm::precompiles::PrecompilesMap;
     use base_common_genesis::BaseUpgrade;

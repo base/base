@@ -6,11 +6,10 @@ use base_common_genesis::BaseFeature;
 use evm2::{
     AccountInfo, Evm,
     bytecode::Bytecode,
-    evm::BlockStateAccumulator,
     registry::{HandlerError, HandlerResult},
 };
 
-use crate::{BaseEvmTypes, BaseForkActivations, IrregularStateChange};
+use crate::{BaseBlockState, BaseEvmTypes, BaseForkActivations, IrregularStateChange};
 
 /// Errors produced while applying the `BaseTime` predeploy transition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,6 +55,23 @@ impl BaseTime {
     /// The expected hash of the canonical `BaseTime` runtime bytecode.
     pub const IMPLEMENTATION_CODE_HASH: B256 = BaseTimePredeploy::IMPLEMENTATION_CODE_HASH;
 
+    /// The expected hash of the canonical predeploy proxy runtime bytecode.
+    pub const PROXY_CODE_HASH: B256 = BaseTimePredeploy::PROXY_CODE_HASH;
+
+    /// The selector of `setTimestampMillisPart(uint16)`.
+    pub const SET_TIMESTAMP_MILLIS_PART_SELECTOR: [u8; 4] =
+        BaseTimePredeploy::SET_TIMESTAMP_MILLIS_PART_SELECTOR;
+
+    /// The selector of `timestampMillisPart()`.
+    pub const TIMESTAMP_MILLIS_PART_SELECTOR: [u8; 4] =
+        BaseTimePredeploy::TIMESTAMP_MILLIS_PART_SELECTOR;
+
+    /// The selector of `timestampMs()`.
+    pub const TIMESTAMP_MS_SELECTOR: [u8; 4] = BaseTimePredeploy::TIMESTAMP_MS_SELECTOR;
+
+    /// The slot that stores the `timestamp_millis_part` value in its low `uint16`.
+    pub const TIMESTAMP_MILLIS_PART_SLOT: U256 = BaseTimePredeploy::TIMESTAMP_MILLIS_PART_SLOT;
+
     /// The EIP-1967 proxy implementation slot.
     pub const IMPLEMENTATION_SLOT: U256 = BaseTimePredeploy::IMPLEMENTATION_SLOT;
 
@@ -65,6 +81,30 @@ impl BaseTime {
     /// Returns the canonical `BaseTime` runtime bytecode from `base/contracts` commit `4848ec70`.
     pub fn implementation_bytecode() -> Bytes {
         BaseTimePredeploy::implementation_bytecode()
+    }
+
+    /// Returns the canonical predeploy proxy runtime from `base/contracts` commit `4848ec70`.
+    pub fn proxy_bytecode() -> Bytes {
+        BaseTimePredeploy::proxy_bytecode()
+    }
+
+    /// Returns the block's Unix-millisecond timestamp: `seconds * 1000` plus the millisecond part
+    /// the predeploy stores in the low `uint16` of
+    /// [`TIMESTAMP_MILLIS_PART_SLOT`](Self::TIMESTAMP_MILLIS_PART_SLOT), wrapping like the
+    /// predeploy's Solidity `uint64` arithmetic. The slot is read untracked so the transaction
+    /// does not warm it.
+    pub fn timestamp_ms(evm: &mut Evm<'_, BaseEvmTypes>, seconds: u64) -> HandlerResult<u64> {
+        let slot = evm
+            .state_mut()
+            .storage_slot_untracked(&Predeploys::BASE_TIME, &Self::TIMESTAMP_MILLIS_PART_SLOT)?;
+        let millis_part = u64::from(Self::decode_timestamp_millis_part(slot));
+        Ok(seconds.wrapping_mul(1_000).wrapping_add(millis_part))
+    }
+
+    /// Decodes the millisecond part from the low `uint16` of a
+    /// [`TIMESTAMP_MILLIS_PART_SLOT`](Self::TIMESTAMP_MILLIS_PART_SLOT) value.
+    pub const fn decode_timestamp_millis_part(slot: U256) -> u16 {
+        BaseTimePredeploy::decode_timestamp_millis_part(slot)
     }
 
     /// Installs the `BaseTime` implementation and links its existing proxy before transactions.
@@ -80,7 +120,7 @@ impl BaseTime {
         chain_spec: &impl BaseForkActivations,
         timestamp: u64,
         evm: &mut Evm<'_, BaseEvmTypes>,
-        block_state: &mut BlockStateAccumulator,
+        block_state: &mut impl BaseBlockState,
     ) -> HandlerResult<()> {
         if !chain_spec.is_feature_active_at_timestamp(BaseFeature::SubsecondBlocks, timestamp) {
             return Ok(());
@@ -135,5 +175,33 @@ impl BaseTime {
         .apply(evm, block_state);
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_primitives::keccak256;
+
+    use super::*;
+
+    #[test]
+    fn artifacts_match_canonical_contracts() {
+        assert_eq!(
+            keccak256(BaseTime::implementation_bytecode()),
+            BaseTime::IMPLEMENTATION_CODE_HASH
+        );
+        assert_eq!(keccak256(BaseTime::proxy_bytecode()), BaseTime::PROXY_CODE_HASH);
+    }
+
+    #[test]
+    fn selectors_match_solidity_signatures() {
+        let selector =
+            |signature: &str| -> [u8; 4] { keccak256(signature)[..4].try_into().unwrap() };
+        assert_eq!(
+            BaseTime::SET_TIMESTAMP_MILLIS_PART_SELECTOR,
+            selector("setTimestampMillisPart(uint16)")
+        );
+        assert_eq!(BaseTime::TIMESTAMP_MILLIS_PART_SELECTOR, selector("timestampMillisPart()"));
+        assert_eq!(BaseTime::TIMESTAMP_MS_SELECTOR, selector("timestampMs()"));
     }
 }

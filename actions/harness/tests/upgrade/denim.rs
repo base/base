@@ -1,10 +1,6 @@
 //! Action tests for derivation across the Denim block cadence.
 
-use base_action_harness::{
-    ActionL2Source, ActionTestHarness, Batcher, BatcherConfig, L1MinerConfig, SharedL1Chain,
-    TestRollupConfigBuilder,
-};
-use base_batcher_encoder::{DaType, EncoderConfig};
+use base_action_harness::{BatcherConfig, DerivationEnv, TestRollupConfigBuilder};
 use base_common_genesis::{BaseUpgradeConfig, UpgradeConfig};
 
 /// A historical Span fixture may derive its pre-Denim prefix, but the cached
@@ -13,10 +9,7 @@ use base_common_genesis::{BaseUpgradeConfig, UpgradeConfig};
 /// block cadence.
 #[tokio::test]
 async fn span_batch_stops_at_denim_and_recovers_with_single_batches() {
-    let batcher_cfg = BatcherConfig {
-        encoder: EncoderConfig { da_type: DaType::Calldata, ..EncoderConfig::default() },
-        ..BatcherConfig::default()
-    };
+    let batcher_cfg = BatcherConfig::calldata();
     let upgrades = UpgradeConfig {
         regolith_time: Some(0),
         canyon_time: Some(0),
@@ -42,37 +35,27 @@ async fn span_batch_stops_at_denim_and_recovers_with_single_batches() {
         (3..=8).map(|number| rollup_cfg.l2_block_timestamp_parts(number)).collect::<Vec<_>>(),
         vec![(6, 0), (6, 200), (6, 400), (6, 600), (6, 800), (7, 0)]
     );
-    let mut h = ActionTestHarness::new(L1MinerConfig::default(), rollup_cfg);
+    let mut env = DerivationEnv::new(rollup_cfg, batcher_cfg);
 
-    let l1_chain = SharedL1Chain::from_blocks(h.l1.chain().to_vec());
-    let mut builder = h.create_l2_sequencer(l1_chain);
-    let mut blocks = Vec::new();
-    for _ in 0..8 {
-        blocks.push(builder.build_next_block_with_single_transaction().await);
-    }
+    let blocks = env.sequencer.build_next_blocks_with_single_transactions(8).await;
 
-    let (mut node, chain) = h.create_test_rollup_node_from_sequencer(
-        &mut builder,
-        SharedL1Chain::from_blocks(h.l1.chain().to_vec()),
-    );
-
-    h.submit_span_batch_brotli_calldata(&batcher_cfg, &blocks, 100)
+    env.harness
+        .submit_span_batch_brotli_calldata(&env.batcher_cfg, &blocks, 100)
         .expect("span fixture submission");
-    chain.push(h.l1.tip().clone());
+    env.chain.push(env.harness.l1.tip().clone());
 
-    node.initialize().await;
-    node.run_until_idle().await;
+    env.verifier.initialize().await;
+    env.verifier.run_until_idle().await;
     assert_eq!(
-        node.l2_safe_number(),
+        env.verifier.l2_safe_number(),
         2,
         "only blocks before Denim activation at block 3 may derive from the span"
     );
 
-    let source = ActionL2Source::from_blocks(blocks.into_iter().skip(2));
-    Batcher::new(source, &h.rollup_config, batcher_cfg).advance(&mut h.l1).await;
-    chain.push(h.l1.tip().clone());
+    let tail = blocks.into_iter().skip(2);
+    env.submit_l2_blocks(tail).await;
 
-    let recovered = node.run_until_idle().await;
+    let recovered = env.verifier.run_until_idle().await;
     assert_eq!(recovered, 6, "the SingleBatch path must recover all post-Denim blocks");
-    assert_eq!(node.l2_safe_number(), 8, "safe head must advance across Denim");
+    assert_eq!(env.verifier.l2_safe_number(), 8, "safe head must advance across Denim");
 }
