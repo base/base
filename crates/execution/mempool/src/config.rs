@@ -2,6 +2,8 @@
 
 use core::num::NonZeroUsize;
 
+use alloy_primitives::U256;
+
 use crate::{Budget, Fees};
 
 /// Limits of one budget.
@@ -28,7 +30,8 @@ pub struct Config {
     /// making `fund` slow.
     pub max_account_txs: NonZeroUsize,
     /// Percentage by which a replacement must raise both the max fee and the max priority fee.
-    pub replacement_bump_percent: u32,
+    /// As wide as the node's `--txpool.pricebump`, so the operator's value is taken whole.
+    pub replacement_bump_percent: u128,
     /// Most entries an eviction looks at before refusing the newcomer.
     pub max_eviction_scan: usize,
 }
@@ -60,7 +63,10 @@ impl Config {
     /// priority fee has nothing to raise.
     pub fn replacement_floor(&self, old: &Fees) -> (u128, u128) {
         let bumped = |fee: u128| {
-            let raise = fee.saturating_mul(u128::from(self.replacement_bump_percent)) / 100;
+            // Two u128 values fit in a U256 product. Saturating before division underprices
+            // replacements whose floor fits even though the product does not.
+            let product = U256::from(fee) * U256::from(self.replacement_bump_percent);
+            let raise = (product / U256::from(100)).saturating_to::<u128>();
             fee.saturating_add(raise.max(1))
         };
         let max_priority_fee_per_gas = old.max_priority_fee_per_gas;

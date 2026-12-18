@@ -9,9 +9,9 @@ use base_node_runner::{BaseNodeExtension, BaseRpcContext, FromExtensionConfig, N
 use reth_rpc_server_types::RethRpcModule;
 
 use crate::{
-    AdminTxPoolApiImpl, AdminTxPoolApiServer, MempoolEthApiServer, MempoolReads,
-    SendRawTransactionValidityApiImpl, SendRawTransactionValidityApiServer,
-    TransactionStatusApiImpl, TransactionStatusApiServer,
+    AdminTxPoolApiImpl, AdminTxPoolApiServer, MempoolAdmin, MempoolClearTxpoolApiServer,
+    MempoolEthApiServer, MempoolReads, SendRawTransactionValidityApiImpl,
+    SendRawTransactionValidityApiServer, TransactionStatusApiImpl, TransactionStatusApiServer,
 };
 
 /// Configuration for the `TxPool` RPC extension.
@@ -23,12 +23,14 @@ pub struct TxPoolRpcConfig {
     pub sequencer_rpc: Option<String>,
     /// The node's mempool. When it runs `on`, the node's own pool is closed, so the pending
     /// reads (`eth_getTransactionCount` at `pending`, `eth_getTransactionByHash` and
-    /// `base_transactionStatus`) come from it instead.
+    /// `base_transactionStatus`) come from it instead, and the admin pool operations
+    /// (`admin_dropTransaction`, `admin_dropSenderTransactions` and `admin_clearTxpool`) act on
+    /// it, on the transports that serve the admin module.
     pub mempool: SharedMempool,
 }
 
 /// Extension that registers the `TxPool` RPC modules (`AdminTxPoolApi` and `TransactionStatusApi`),
-/// and the mempool's pending reads when it runs `on`.
+/// and the mempool's pending reads and admin pool operations when it runs `on`.
 #[derive(Debug)]
 pub struct TxPoolRpcExtension {
     config: TxPoolRpcConfig,
@@ -46,17 +48,28 @@ impl BaseNodeExtension for TxPoolRpcExtension {
                     .merge_configured(TransactionStatusApiServer::into_rpc(reads.clone()))?;
                 // Overrides reth's methods on every transport.
                 ctx.modules.replace_configured(MempoolEthApiServer::into_rpc(reads))?;
+                let admin = MempoolAdmin::new(mempool.clone());
+                ctx.modules.merge_if_module_configured(
+                    RethRpcModule::Admin,
+                    AdminTxPoolApiServer::into_rpc(admin.clone()),
+                )?;
+                // Overrides reth's, which clears the node's closed pool, only where the admin
+                // module is served.
+                ctx.modules.add_or_replace_if_module_configured(
+                    RethRpcModule::Admin,
+                    MempoolClearTxpoolApiServer::into_rpc(admin),
+                )?;
             } else {
                 let status_api =
                     TransactionStatusApiImpl::new(config.sequencer_rpc, ctx.pool().clone())
                         .expect("Failed to create transaction status API");
                 ctx.modules.merge_configured(TransactionStatusApiServer::into_rpc(status_api))?;
+                let admin_txpool_api = AdminTxPoolApiImpl::new(ctx.pool().clone());
+                ctx.modules.merge_if_module_configured(
+                    RethRpcModule::Admin,
+                    admin_txpool_api.into_rpc(),
+                )?;
             }
-
-            // Register AdminTxPoolApi
-            let admin_txpool_api = AdminTxPoolApiImpl::new(ctx.pool().clone());
-            ctx.modules
-                .merge_if_module_configured(RethRpcModule::Admin, admin_txpool_api.into_rpc())?;
 
             Ok(())
         })

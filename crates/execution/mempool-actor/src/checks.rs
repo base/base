@@ -154,9 +154,31 @@ impl Worker {
     /// waits until it filed them: a worker holds one rechecked batch at most.
     pub fn recheck(&self, txs: Vec<Arc<PooledTx>>) {
         let head = *self.shared.head.lock();
-        let results = self.shared.chain.state(head.id().hash).map(|state| {
-            txs.iter().map(|tx| self.check_one(&head, &*state, tx.resubmission())).collect()
-        });
+        let check =
+            |state: &dyn State, tx: &PooledTx| self.check_one(&head, state, tx.resubmission());
+        let open = || self.shared.chain.state(head.id().hash);
+        // A fresh provider can recover a transient read failure. Open at most twice per batch,
+        // keeping completed verdicts and their order. The actor still checks the head on return.
+        let results = open().map_or_else(
+            |_| open().map(|state| txs.iter().map(|tx| check(&*state, tx)).collect()),
+            |state| {
+                let mut results: Vec<_> = txs.iter().map(|tx| check(&*state, tx)).collect();
+                drop(state);
+                let mut failed = results
+                    .iter_mut()
+                    .zip(&txs)
+                    .filter(|(r, _)| matches!(r, Err(Unchecked::State(_))))
+                    .peekable();
+                if failed.peek().is_some()
+                    && let Ok(state) = open()
+                {
+                    for (result, tx) in failed {
+                        *result = check(&*state, tx);
+                    }
+                }
+                Ok(results)
+            },
+        );
         self.shared.mailbox.rechecked(head.id(), txs, results);
     }
 

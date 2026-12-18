@@ -51,6 +51,12 @@ impl<T: Conditional> Pool<T> {
     /// the pool lost track of the chain: the values it tracks may be from another chain. The
     /// caller rechecks each dropped transaction at `head`, and each returns as a new arrival.
     pub fn resync(&mut self, head: BlockNumHash, env: Env) -> Effects<T> {
+        self.drain(Removal::Resync, head, env)
+    }
+
+    /// Drops every transaction for `reason` and starts again, empty, at `head` for a next block
+    /// with environment `env`.
+    pub(crate) fn drain(&mut self, reason: Removal, head: BlockNumHash, env: Env) -> Effects<T> {
         let mut fx = Effects::default();
         fx.removed = self
             .entries
@@ -59,7 +65,7 @@ impl<T: Conditional> Pool<T> {
                 hash: entry.hash,
                 tx: Arc::clone(&entry.tx),
                 size: entry.size,
-                reason: Removal::Resync,
+                reason,
             })
             .collect();
         fx.wake = self

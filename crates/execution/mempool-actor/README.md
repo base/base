@@ -13,14 +13,16 @@ its own. It starts an empty pool at the canonical head, one actor thread and the
 workers.
 
 If a worker cannot read chain state, the submission fails with `Failed(StateUnavailable)`.
-A failed recheck does not put the transaction back in the pool. A build on a parent the node no
+On a recheck, a worker can open state a second time at the same head to retry failed reads.
+If state remains unavailable, the actor drops the affected transactions and requests a replica
+reload. Recovery then depends on another replica retaining a copy. A build on a parent the node no
 longer holds in memory (reth starts one on any canonical ancestor a forkchoice update names)
 gets no pool transactions, and the pool stays where it is. A canonical head a reorg replaced before the pool read it is skipped: the pool follows
 the change that replaced it.
 
 - **Actor.** The only writer of pool state. Its mailbox has one queue per message and it takes
-  one message at a time, by priority: Stop, Report, Build, Chain, Rechecked, Admit, Audit. A
-  build's report comes before the next build or block queued with it. A build waits behind
+  one message at a time, by priority: Stop, Report, Build, Chain, Discard, Rechecked, Admit,
+  Audit. A build's report comes before the next build or block queued with it. A build waits behind
   the message in progress: one batch of admissions or rechecks (at most 100 transactions), or
   the blocks to apply. It never waits on I/O: blocks come from the node's
   memory, state is read by the workers.
@@ -54,9 +56,7 @@ the change that replaced it.
   at a head the pool has left is rechecked at once, whatever its results: a refusal counts only
   at the pool's head. Unlike a submission, it is rechecked as often as it takes: nobody waits
   on it, and the pool bounds the work. Builds meanwhile read the pool as it is, at
-  their parent, so the first block after a reorg lacks the transactions the abandoned blocks
-  included, and the next one has them. Checking them on the actor before that build would put
-  state reads on the thread every pool input waits on, for a one-block delay in a rare event.
+  their parent, so transactions from abandoned blocks can return only after a successful recheck.
 - **Build.** `Mempool::build(parent, attributes)` moves the pool to `parent` and returns its
   Ready transactions, best first, each with its standing and lane, and the successors of the
   lanes' wakeable transactions (`BuildView::successors`): each transaction that can follow one,
@@ -78,6 +78,11 @@ the change that replaced it.
   still there, before any build or block queued when it arrives (one already in progress does
   not wait for it): the pool removes the transactions it rejected. A cancelled build sends
   none.
+- **Discard.** `Mempool::discard` drops, as an operator asks through the admin RPC, one
+  transaction, a sender's, or all of them, in one message, and answers the hashes it removed.
+  It drops only what the pool holds: a transaction in its check, or out of the pool for a
+  recheck, is not dropped and may come back. A discard is local to this replica. A reload
+  can bring a transaction back from a peer that still holds it.
 - **Read table.** The node's synchronous reads (`Mempool::get`, `by_sender`, `len`) go to a
   table only the actor writes, from the pool's effects, before it answers an admission.
   `Mempool::page` reads it for a replica that reloads this pool: transactions by hash, until a

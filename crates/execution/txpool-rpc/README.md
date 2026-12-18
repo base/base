@@ -38,7 +38,12 @@ nonce key takes no account nonce and does not count. With a nonzero third argume
 it is the nonce of that Base transaction nonce channel in the state at the requested block, as
 on an RPC node, with no pooled transaction counted. `eth_getTransactionByHash` reads a mined transaction from its
 block, and otherwise a pooled one, pending. `base_transactionStatus` is `Known` while the
-mempool holds the transaction. Other block tags are answered as reth does.
+mempool holds the transaction. Other block tags are answered as reth does. `MempoolAdmin` serves
+the admin pool operations from the mempool, on the transports that serve the admin module only:
+`admin_dropTransaction`, `admin_dropSenderTransactions` and `admin_clearTxpool`, which replaces
+reth's. They drop what the mempool holds; a transaction still in its check, or out of the pool
+for a recheck, is not dropped. Removal is local. A peer that still holds a copy can return it
+on reload. With the mempool off these operations act on the node's own pool.
 
 ### Pool-full rejections
 

@@ -10,8 +10,8 @@ use base_mempool_check::{CheckRefusal, PooledTx, ValidityError};
 use tracing::{error, info, warn};
 
 use crate::{
-    AdmitRequest, BuildRequest, BuildView, Candidate, ChainBlock, Mempool, MempoolMetrics, Message,
-    PoolJournal, Rechecked, Report, Shared, Unchecked,
+    AdmitRequest, BuildRequest, BuildView, Candidate, ChainBlock, Discard, DiscardRequest, Mempool,
+    MempoolMetrics, Message, PoolJournal, Rechecked, Report, Shared, Unchecked,
 };
 
 /// A block the pool applied, with the pooled transactions it included, which a reorg that
@@ -92,6 +92,7 @@ impl Actor {
                 Message::Build(request) => self.build(request),
                 Message::Chain => self.follow(),
                 Message::Report(report) => self.report(report),
+                Message::Discard(request) => self.discard(request),
                 Message::Rechecked(batch) => self.rechecked(batch),
                 Message::Admit(request) => self.admit(request),
                 Message::Audit(reply) => {
@@ -185,6 +186,24 @@ impl Actor {
         }
     }
 
+    /// Drops what an operator asked for, in one pool input, and answers the hashes of the
+    /// transactions it removed once the read table has the change.
+    fn discard(&mut self, request: DiscardRequest) {
+        let fx = match request.target {
+            Discard::Tx(hash) => self.pool.discard(hash),
+            Discard::Sender(sender) => self.pool.discard_sender(sender),
+            Discard::All => self.pool.discard_all(),
+        };
+        let discarded = fx
+            .removed
+            .iter()
+            .filter(|removed| removed.reason == Removal::Discarded)
+            .map(|removed| removed.hash)
+            .collect();
+        self.absorb(fx);
+        let _ = request.reply.send(discarded);
+    }
+
     /// Admits a batch of checked transactions, recording them in the read table, under one
     /// write lock, before answering.
     fn admit(&mut self, request: AdmitRequest) {
@@ -217,8 +236,8 @@ impl Actor {
     /// back as a new arrival unless its check refuses it. A batch checked at a head the pool has
     /// left is rechecked whatever its results, since they say nothing of the pool's head, as
     /// often as it takes: nobody waits on it, unlike a submission, and the pool bounds the work.
-    /// A failed state read loses the transactions it concerns, journaled as such: the node serves
-    /// state at its head, so the failure is a node fault. A transaction whose replay slot the
+    /// If state is still unavailable, the actor records the affected transactions as dropped
+    /// and asks for a replica reload. A transaction whose replay slot the
     /// chain consumed is not journaled: the chain most likely included it. Neither is an expired
     /// one: the block that expired it journaled it dropped. A check that panicked loses its
     /// transaction too, journaled as `check_panicked`, which is no refusal. Each batch logs its
@@ -284,7 +303,8 @@ impl Actor {
             }
         }
         if let Some(error) = read_error {
-            warn!(error = %error, txs = failed_reads, "state read failed at the pool's head: transactions rechecked are lost");
+            self.shared.ask_reload();
+            warn!(error = %error, txs = failed_reads, "state unavailable on recheck, requested replica reload");
         }
         if refused > 0 {
             info!(txs = refused, "transactions refused when rechecked");
@@ -429,7 +449,8 @@ impl Actor {
                 | Removal::Expired
                 | Removal::Replaced
                 | Removal::Evicted
-                | Removal::Rejected => {}
+                | Removal::Rejected
+                | Removal::Discarded => {}
             }
         }
         (undone, bytes)

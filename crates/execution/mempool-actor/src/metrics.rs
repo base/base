@@ -19,7 +19,7 @@ base_metrics::define_metrics! {
     txs: gauge,
     #[describe("1 once the pool reloaded a replica's pool at start, or found none to reload from; 0 before")]
     reloaded: gauge,
-    #[describe("Reloads of the other replicas' pools this pool asked for, after the sending node reported a gap. Asks during a reload or its cooldown make one more reload")]
+    #[describe("Replica reload requests after a delivery gap or a failed state read on recheck")]
     reload_requests: counter,
     #[describe("Seconds the pool takes to offer a transaction to builds: from its submission to its admission as Ready. Parked transactions are left out: they wait on the chain")]
     ready_latency: histogram,

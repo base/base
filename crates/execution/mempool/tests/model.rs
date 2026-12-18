@@ -343,7 +343,7 @@ fn derive(txs: &[ModelTx], world: &World) -> Derived {
 /// The least max fee and max priority fee that replace `old`: a raise of the percent, and of at
 /// least 1 wei; a zero max priority fee may stay zero.
 fn replacement_floor(config: &Config, old: &TestTx) -> (u128, u128) {
-    let bump = |fee: u128| fee + (fee * u128::from(config.replacement_bump_percent) / 100).max(1);
+    let bump = |fee: u128| fee + (fee * config.replacement_bump_percent / 100).max(1);
     (
         bump(old.max_fee_per_gas),
         if old.max_priority_fee_per_gas == 0 { 0 } else { bump(old.max_priority_fee_per_gas) },

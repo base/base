@@ -16,7 +16,7 @@ pub use rpc::{
 };
 
 mod mempool;
-pub use mempool::{MempoolEthApiServer, MempoolReads};
+pub use mempool::{MempoolAdmin, MempoolClearTxpoolApiServer, MempoolEthApiServer, MempoolReads};
 
 mod extension;
 pub use extension::{

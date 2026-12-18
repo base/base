@@ -17,8 +17,8 @@ use parking_lot::Mutex;
 use tokio::sync::{Notify, oneshot};
 
 use crate::{
-    Actor, BuildAttributes, BuildView, ChainSource, CheckQueue, Failure, KeyWakeables, Mailbox,
-    MempoolMetrics, ReadTable, Report, TxRecord, Verdict, Worker,
+    Actor, BuildAttributes, BuildView, ChainSource, CheckQueue, Discard, Failure, KeyWakeables,
+    Mailbox, MempoolMetrics, ReadTable, Report, TxRecord, Verdict, Worker,
 };
 
 /// Configuration of the mempool.
@@ -85,6 +85,12 @@ impl fmt::Debug for Shared {
 }
 
 impl Shared {
+    /// Coalesces missing transactions into a single request to the replica reloader.
+    pub fn ask_reload(&self) {
+        MempoolMetrics::reload_requests().increment(1);
+        self.reload.notify_one();
+    }
+
     /// Stops the actor and the workers.
     pub(crate) fn stop(&self) {
         self.mailbox.stop();
@@ -270,6 +276,14 @@ impl Mempool {
         self.shared.mailbox.chain();
     }
 
+    /// Drops `target` locally. A reload can restore a copy held by a peer. Returns the hashes of the
+    /// transactions it removed, or `None` once the mempool stopped. A transaction out of the pool
+    /// for a recheck, or still in its check, is not pooled, so it is not dropped. Does not block:
+    /// the actor answers it between two messages, after any build in progress.
+    pub async fn discard(&self, target: Discard) -> Option<Vec<TxHash>> {
+        self.shared.mailbox.discard(target).await.ok()
+    }
+
     /// The pooled transaction with hash `hash`.
     pub fn get(&self, hash: &TxHash) -> Option<TxRecord> {
         self.shared.table.get(hash)
@@ -305,12 +319,10 @@ impl Mempool {
         MempoolMetrics::reloaded().set(1.0);
     }
 
-    /// Asks the node to reload the other replicas' pools, because the node sending transactions
-    /// lost some for this pool since its last delivered batch. Asks nobody waits for yet are kept
+    /// Asks the node to reload the other replicas' pools after a delivery gap. Asks nobody waits for yet are kept
     /// as one, so a flood of them is one reload: see [`Self::reload_asked`].
     pub fn ask_reload(&self) {
-        MempoolMetrics::reload_requests().increment(1);
-        self.shared.reload.notify_one();
+        self.shared.ask_reload();
     }
 
     /// Waits until a reload is asked for, or returns at once if one was asked for since the

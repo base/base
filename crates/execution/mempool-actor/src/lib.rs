@@ -13,7 +13,10 @@ mod table;
 pub use table::{KeyWakeables, ReadTable, Records, TxRecord};
 
 mod mailbox;
-pub use mailbox::{AdmitRequest, BuildRequest, Mailbox, Message, Queues, Rechecked, Report};
+pub use mailbox::{
+    AdmitRequest, BuildRequest, Discard, DiscardRequest, Mailbox, Message, Queues, Rechecked,
+    Report,
+};
 
 mod checks;
 pub use checks::{CheckJob, CheckQueue, Jobs, Worker};

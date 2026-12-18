@@ -60,6 +60,7 @@ impl PoolJournal {
                 Removal::Expired => "expired",
                 Removal::Evicted => "evicted",
                 Removal::Rejected => "refused",
+                Removal::Discarded => "discarded",
             };
             Self::emit(writer, removed.hash, TransactionEventType::Dropped, Some(reason));
         }
