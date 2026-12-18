@@ -38,6 +38,8 @@ where
     receipts_fetcher: L1P,
     /// Locally known system config for an exact L2 parent.
     parent_system_config: Option<(L2BlockInfo, SystemConfig)>,
+    /// System config computed for the last derived child `(parent_hash, number, l1_origin, seq_num)`.
+    derived_child_system_config: Option<(B256, u64, BlockNumHash, u64, SystemConfig)>,
 }
 
 impl<L1P, L2P> StatefulAttributesBuilder<L1P, L2P>
@@ -58,6 +60,7 @@ where
             config_fetcher: sys_cfg_fetcher,
             receipts_fetcher: receipts,
             parent_system_config: None,
+            derived_child_system_config: None,
         }
     }
 }
@@ -101,11 +104,25 @@ where
             Some((parent, config)) if parent == l2_parent && !requires_system_config_refresh => {
                 config
             }
-            _ => self
-                .config_fetcher
-                .system_config_by_l2_hash(l2_parent.block_info.hash, Arc::clone(&self.rollup_cfg))
-                .await
-                .map_err(Into::into)?,
+            _ => match self.derived_child_system_config {
+                Some((parent_hash, number, l1_origin, seq_num, config))
+                    if !requires_system_config_refresh
+                        && l2_parent.block_info.parent_hash == parent_hash
+                        && l2_parent.block_info.number == number
+                        && l2_parent.l1_origin == l1_origin
+                        && l2_parent.seq_num == seq_num =>
+                {
+                    config
+                }
+                _ => self
+                    .config_fetcher
+                    .system_config_by_l2_hash(
+                        l2_parent.block_info.hash,
+                        Arc::clone(&self.rollup_cfg),
+                    )
+                    .await
+                    .map_err(Into::into)?,
+            },
         };
 
         // If the L1 origin changed in this block, then we are in the first block of the epoch.
@@ -265,6 +282,9 @@ where
             // if the parent beacon root is not available, default to zero hash
             parent_beacon_root = Some(l1_header.parent_beacon_block_root.unwrap_or_default());
         }
+
+        self.derived_child_system_config =
+            Some((l2_parent.block_info.hash, target_l2_number, epoch, sequence_number, sys_config));
 
         Ok(BasePayloadAttributes {
             payload_attributes: PayloadAttributes {
@@ -1045,5 +1065,55 @@ mod tests {
 
         // Should succeed despite the malformed system config receipt.
         assert!(builder.prepare_payload_attributes(l2_parent, epoch).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_prepare_payload_reuses_derived_child_system_config_across_blocks() {
+        let mut fetcher = TestL2ChainProvider::default();
+        let parent_hash = B256::left_padding_from(&[1]);
+        fetcher
+            .system_configs
+            .insert(parent_hash, SystemConfig { gas_limit: 777, ..Default::default() });
+        let (mut builder, parent, epoch) = system_config_test_builder(fetcher);
+
+        // First block fetches parent's system config from the L2 provider.
+        let first = builder.prepare_payload_attributes(parent, epoch).await.unwrap();
+        assert_eq!(first.gas_limit, Some(777));
+
+        // A fork with a mismatched parent_hash must not reuse the cached child config.
+        let child = L2BlockInfo {
+            block_info: BlockInfo {
+                hash: B256::left_padding_from(&[2]),
+                number: parent.block_info.number + 1,
+                parent_hash: parent.block_info.hash,
+                timestamp: first.payload_attributes.timestamp,
+            },
+            l1_origin: epoch,
+            seq_num: parent.seq_num + 1,
+        };
+        let mut forked_child = child;
+        forked_child.block_info.parent_hash = B256::left_padding_from(&[9]);
+        assert!(builder.prepare_payload_attributes(forked_child, epoch).await.is_err());
+
+        // Consecutive child block has no entry in `fetcher.system_configs`; succeeding proves it
+        // reused the derived child system config without an L2 RPC lookup.
+        let second = builder.prepare_payload_attributes(child, epoch).await.unwrap();
+        assert_eq!(second.gas_limit, Some(777));
+
+        // At an upgrade activation boundary, the newly cached grandchild config must be bypassed
+        // in favor of a fresh L2 lookup.
+        let grandchild = L2BlockInfo {
+            block_info: BlockInfo {
+                hash: B256::left_padding_from(&[3]),
+                number: child.block_info.number + 1,
+                parent_hash: child.block_info.hash,
+                timestamp: second.payload_attributes.timestamp,
+            },
+            l1_origin: epoch,
+            seq_num: child.seq_num + 1,
+        };
+        let activation = builder.rollup_cfg.l2_block_timestamp(grandchild.block_info.number + 1);
+        Arc::make_mut(&mut builder.rollup_cfg).upgrades.fjord_time = Some(activation);
+        assert!(builder.prepare_payload_attributes(grandchild, epoch).await.is_err());
     }
 }
