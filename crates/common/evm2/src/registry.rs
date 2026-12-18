@@ -1,7 +1,9 @@
 //! Base transaction registry.
 
 use alloy_primitives::U256;
-use base_common_consensus::{BASE_TX_TYPE_ID, DEPOSIT_TX_TYPE_ID, TxDeposit};
+#[cfg(feature = "std")]
+use base_common_consensus::BASE_TX_TYPE_ID;
+use base_common_consensus::{DEPOSIT_TX_TYPE_ID, TxDeposit};
 use base_common_genesis::BaseFeature;
 use evm2::{
     Evm, EvmFeatures, SpecId, TxResult,
@@ -16,7 +18,9 @@ use evm2::{
     registry::{HandlerError, HandlerResult, TxRegistry, TxRequest, handler},
 };
 
-use crate::{BaseEvmTypes, BaseSpecId, BaseTxEnvelope, BaseTxHandlerHooks, TxBaseHandler};
+#[cfg(feature = "std")]
+use crate::TxBaseHandler;
+use crate::{BaseEvmTypes, BaseSpecId, BaseTxEnvelope, BaseTxHandlerHooks};
 
 impl BaseEvmTypes {
     /// Builds the Base transaction registry for `spec`.
@@ -25,9 +29,12 @@ impl BaseEvmTypes {
     /// transaction handlers (legacy/2930/1559, plus 7702 once `spec` enables
     /// Prague; EIP-4844 blob transactions are unsupported on Base and
     /// intentionally omitted), the latter wired with [`BaseTxHandlerHooks`] so
-    /// non-deposit transactions run the L1 fee settlement path, and the
-    /// enshrined Base transaction handler (type `0x79`, [`TxBaseHandler`]). Unregistered
-    /// types are rejected with [`HandlerError::UnsupportedTransactionType`].
+    /// non-deposit transactions run the L1 fee settlement path, and — when the
+    /// `std` feature is enabled — the enshrined Base transaction handler (type
+    /// `0x79`, `TxBaseHandler`). In `no_std` builds type `0x79` is omitted
+    /// (matching `base-common-evm`, since `base-execution-base-tx` is `std`-only)
+    /// and rejected with [`HandlerError::UnsupportedTransactionType`], like any
+    /// other unregistered type.
     pub fn tx_registry(spec: BaseSpecId) -> TxRegistry<Self, TxResult<Self>> {
         let mut registry = TxRegistry::new().with_handler(
             DEPOSIT_TX_TYPE_ID,
@@ -72,6 +79,7 @@ impl BaseEvmTypes {
                 ),
             );
         }
+        #[cfg(feature = "std")]
         registry.register(
             BASE_TX_TYPE_ID,
             BaseTxEnvelope::as_base_tx,
@@ -228,8 +236,11 @@ impl BaseEvmTypes {
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec;
+
     use alloy_consensus::transaction::Recovered;
     use alloy_primitives::{Address, Bytes, TxKind, U256};
+    use base_common_consensus::BASE_TX_TYPE_ID;
     use base_common_genesis::BaseUpgrade;
     use evm2::{Evm, Precompiles, env::BlockEnv, evm::InMemoryDB};
 
@@ -300,9 +311,10 @@ mod tests {
             // Type 3 (EIP-4844 blob transactions) is intentionally unregistered — Base rejects
             // them.
             assert!(!registry.contains(3), "EIP-4844 blob handler must not be registered");
-            assert!(
+            assert_eq!(
                 registry.contains(BASE_TX_TYPE_ID),
-                "Base transaction handler must be registered"
+                cfg!(feature = "std"),
+                "Base transaction handler must be registered iff `std` is enabled"
             );
             assert_eq!(
                 registry.contains(4),
