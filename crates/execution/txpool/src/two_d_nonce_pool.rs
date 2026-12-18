@@ -527,6 +527,10 @@ pub(crate) struct Bid {
     tip: UnifiedTipPriority,
     /// The lowest fee cap that caps a tip at what it leaves over the base fee.
     tip_fee_cap: u128,
+    /// Whether every bidder's sender can pay its coinbase tip. When one cannot,
+    /// the other terms are zero, so ranking needs no check of its own, but
+    /// [`TwoDNoncePool::diagnose_discard`] reports it rather than a zero fee.
+    tip_payable: bool,
 }
 
 impl Bid {
@@ -542,15 +546,26 @@ impl Bid {
                     fee_cap,
                     tip: UnifiedTipPriority::new(tip, transaction.gas_limit(), 0),
                     tip_fee_cap: u128::MAX,
+                    tip_payable: true,
                 };
             }
             if !transaction.coinbase_tip_payable() {
-                return Self { fee_cap: 0, tip: UnifiedTipPriority::default(), tip_fee_cap: 0 };
+                return Self {
+                    fee_cap: 0,
+                    tip: UnifiedTipPriority::default(),
+                    tip_fee_cap: 0,
+                    tip_payable: false,
+                };
             }
         }
         // A legacy gas price has no priority fee: all it leaves over the base fee tips.
         let tip = transaction.max_priority_fee_per_gas().map_or(U256::MAX, U256::from);
-        Self { fee_cap, tip: UnifiedTipPriority::new(tip, 1, 0), tip_fee_cap: fee_cap }
+        Self {
+            fee_cap,
+            tip: UnifiedTipPriority::new(tip, 1, 0),
+            tip_fee_cap: fee_cap,
+            tip_payable: true,
+        }
     }
 
     /// The bid of the last of a run of transactions, each included only after
@@ -567,6 +582,7 @@ impl Bid {
             fee_cap: self.fee_cap.min(other.fee_cap),
             tip: self.tip.min(other.tip),
             tip_fee_cap: self.tip_fee_cap.min(other.tip_fee_cap),
+            tip_payable: self.tip_payable && other.tip_payable,
         }
     }
 
@@ -933,6 +949,9 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
 
         let initial_predecessor_bid =
             lane_id.and_then(|id| self.lanes.get(&id).and_then(NonceLane::bid).or(cursor.run_bid));
+        if initial_predecessor_bid.is_some_and(|pred| !pred.tip_payable) {
+            return ValidityPoolFullReason::AncestorCoinbaseTipUnpayable;
+        }
         if let Some(pred) = initial_predecessor_bid
             && pred.fee_cap < u128::from(self.base_fee)
         {

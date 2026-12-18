@@ -63,6 +63,7 @@ quantity. Fees are in wei.
 | `coinbaseTipTooLow` | `minCoinbaseTip`, `gasLimit`, `minMaxFeePerGas`, `requiredPriorityFeePerGas` | A Base transaction's coinbase payment is too small for its gas limit. Raise it to `minCoinbaseTip` with a `maxFeePerGas` of at least `minMaxFeePerGas`. |
 | `ancestorUnderpriced` | `ancestorPriorityFeePerGas`, `requiredPriorityFeePerGas` | An earlier pooled transaction from the same sender holds the whole lane below the floor. Replace that one. |
 | `ancestorFeeCapBelowBaseFee` | `ancestorMaxFeePerGas`, `baseFeePerGas` | An earlier pooled transaction from the same sender cannot pay the pending base fee. Replace that one. |
+| `ancestorCoinbaseTipUnpayable` | none | An earlier pooled transaction from the same sender declares a coinbase tip the sender's balance cannot pay. Fund the sender or replace that one. |
 | `nonceGap` | `expectedNonce`, `txNonce` | The transaction sits behind a missing nonce. Submit `expectedNonce` first. |
 | `senderSlotLimitReached` | `maxAccountSlots` | The sender already holds its per-account maximum in the validity pool. |
 | `insufficientCapacity` | none | The transaction cannot fit even after every lower-ranked transaction is evicted. |

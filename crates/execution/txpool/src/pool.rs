@@ -10095,6 +10095,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn validity_admission_diagnoses_an_unpayable_sidecar_tip_in_front() {
+        let (pool, client) = build_integration_pool();
+        let pool = pool.with_validity_pool_limits(ValidityPoolLimits::inherit().with_max_txs(1));
+        let rival = funded_signer(&client);
+        add(&pool, validity_1559(&rival, 0, 5_000)).await;
+        let signer = funded_signer(&client);
+        add(&pool, tipping_channel_base_tx(&signer, None, 0, U256::MAX)).await;
+
+        // Whatever the base fee, no fee admits a transaction behind that tip.
+        for base_fee in [0, 500] {
+            let block = SealedBlock::seal_slow(BaseBlock {
+                header: alloy_consensus::Header {
+                    number: 1,
+                    gas_limit: pool.block_info().block_gas_limit,
+                    timestamp: INTEGRATION_POOL_NOW_SECS + 2,
+                    ..Default::default()
+                },
+                body: Default::default(),
+            });
+            pool.on_canonical_state_change(CanonicalStateUpdate {
+                new_tip: &block,
+                pending_block_base_fee: base_fee,
+                pending_block_blob_fee: None,
+                changed_accounts: Vec::new(),
+                mined_transactions: Vec::new(),
+                update_kind: PoolUpdateKind::Commit,
+            });
+            let err = pool
+                .add_transaction(
+                    TransactionOrigin::Private,
+                    validity_base_tx(&signer, TIPPING_NONCE_KEY, 1, TIPPING_MAX_FEE_PER_GAS)
+                        .with_pool_full_diagnosis(),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(
+                pool_full_reason(&err),
+                ValidityPoolFullReason::AncestorCoinbaseTipUnpayable,
+                "at base fee {base_fee}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn validity_admission_fractional_coinbase_tip_resident_rounds_to_exact_wei() {
         let (pool, client) = build_integration_pool();
         let pool = pool.with_validity_pool_limits(ValidityPoolLimits::inherit().with_max_txs(1));
@@ -11105,6 +11149,7 @@ mod tests {
                 ValidityPoolFullReason::NonceGap { .. }
                 | ValidityPoolFullReason::AncestorUnderpriced { .. }
                 | ValidityPoolFullReason::AncestorFeeCapBelowBaseFee { .. }
+                | ValidityPoolFullReason::AncestorCoinbaseTipUnpayable
                 | ValidityPoolFullReason::SenderSlotLimitReached { .. }
                 | ValidityPoolFullReason::InsufficientCapacity => {
                     let outbidding =

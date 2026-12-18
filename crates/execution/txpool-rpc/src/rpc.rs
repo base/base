@@ -192,6 +192,9 @@ pub enum ValidityPoolFullData {
         /// Pending block base fee per gas, in wei.
         base_fee_per_gas: U64,
     },
+    /// An earlier transaction in the sender's lane declares a coinbase tip its sender's balance
+    /// cannot pay.
+    AncestorCoinbaseTipUnpayable,
     /// An earlier transaction in the sender's lane caps the lane's effective priority fee below
     /// the pool's admission floor.
     AncestorUnderpriced {
@@ -247,6 +250,9 @@ impl From<ValidityPoolFullReason> for ValidityPoolFullData {
                 ancestor_max_fee_per_gas: U128::from(ancestor_max_fee_per_gas),
                 base_fee_per_gas: U64::from(base_fee_per_gas),
             },
+            ValidityPoolFullReason::AncestorCoinbaseTipUnpayable => {
+                Self::AncestorCoinbaseTipUnpayable
+            }
             ValidityPoolFullReason::AncestorUnderpriced {
                 ancestor_priority_fee_per_gas,
                 required_priority_fee_per_gas,
@@ -2069,6 +2075,13 @@ mod tests {
             "reason": "ancestorFeeCapBelowBaseFee",
             "ancestorMaxFeePerGas": "0x384",
             "baseFeePerGas": "0x3e8",
+        }),
+    )]
+    #[case::ancestor_coinbase_tip_unpayable(
+        ValidityPoolFullReason::AncestorCoinbaseTipUnpayable,
+        "txpool is full: earlier transaction in sender lane declares a coinbase tip its sender's balance cannot pay",
+        json!({
+            "reason": "ancestorCoinbaseTipUnpayable",
         }),
     )]
     #[case::ancestor_underpriced(

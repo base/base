@@ -78,6 +78,13 @@ pub enum ValidityPoolFullReason {
         /// Pending block base fee per gas, in wei.
         base_fee_per_gas: u64,
     },
+    /// An earlier transaction in the sender's lane declares a coinbase tip its sender's balance
+    /// cannot pay, so the lane cannot execute until that transaction is replaced or the balance
+    /// covers the tip; no fee on this transaction admits it.
+    #[error(
+        "txpool is full: earlier transaction in sender lane declares a coinbase tip its sender's balance cannot pay"
+    )]
+    AncestorCoinbaseTipUnpayable,
     /// An earlier transaction in the sender's lane caps the lane's effective priority fee below
     /// the pool's admission floor.
     #[error(
