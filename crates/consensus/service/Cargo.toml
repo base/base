@@ -58,6 +58,7 @@ redb.workspace = true
 serde.workspace = true
 tower = { workspace = true, features = ["limit", "load-shed"] }
 bytes.workspace = true
+rayon.workspace = true
 discv5.workspace = true
 backon.workspace = true
 libp2p.workspace = true

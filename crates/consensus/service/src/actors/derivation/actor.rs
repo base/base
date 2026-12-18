@@ -2,15 +2,18 @@
 
 use std::sync::Arc;
 
-use alloy_primitives::B256;
+use alloy_consensus::crypto::RecoveryError;
+use alloy_primitives::{B256, Bytes};
 use async_trait::async_trait;
 use base_common_genesis::BaseFeature;
+use base_common_rpc_types_engine::BasePayloadAttributes;
 use base_consensus_derive::{
     ActivationSignal, Pipeline, PipelineError, PipelineErrorKind, ResetError, ResetSignal, Signal,
     SignalReceiver, StepResult,
 };
 use base_consensus_safedb::SafeHeadListener;
 use base_protocol::{AttributesWithParent, BlockInfo};
+use rayon::prelude::*;
 use thiserror::Error;
 use tokio::{
     select,
@@ -377,11 +380,8 @@ where
             // recover a signer for. Run the same check here and take the same fork-gated
             // recovery, so the safe chain matches the proof instead of the engine retrying
             // attributes the execution layer will never accept.
-            let Some((tx_index, error)) = attributes
-                .attributes()
-                .recovered_transactions()
-                .enumerate()
-                .find_map(|(i, tx)| tx.err().map(|e| (i, e)))
+            let Some((tx_index, error)) =
+                first_invalid_transaction(attributes.attributes().transactions.clone()).await?
             else {
                 break attributes;
             };
@@ -483,6 +483,22 @@ where
     }
 }
 
+/// Returns the index and error of the first transaction the fault proof program cannot decode or
+/// recover a signer for.
+///
+/// Signer recovery dominates the cost, so it runs in parallel on a blocking thread rather than
+/// on the derivation actor's task.
+async fn first_invalid_transaction(
+    transactions: Option<Vec<Bytes>>,
+) -> Result<Option<(usize, RecoveryError)>, DerivationError> {
+    Ok(tokio::task::spawn_blocking(move || {
+        transactions?.par_iter().enumerate().find_map_first(|(i, tx)| {
+            BasePayloadAttributes::recover_transaction(tx).err().map(|error| (i, error))
+        })
+    })
+    .await?)
+}
+
 /// An error from the [`DerivationActor`].
 #[derive(Error, Debug)]
 pub enum DerivationError {
@@ -501,6 +517,9 @@ pub enum DerivationError {
     /// An invalid state transition occurred.
     #[error(transparent)]
     StateTransitionError(#[from] DerivationStateTransitionError),
+    /// The derived transaction recovery task failed.
+    #[error("Derived transaction recovery task failed: {0}")]
+    RecoveryTask(#[from] tokio::task::JoinError),
 }
 
 #[cfg(test)]

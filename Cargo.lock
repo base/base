@@ -4027,6 +4027,7 @@ dependencies = [
  "mockall",
  "opentelemetry 0.32.0",
  "rand 0.9.5",
+ "rayon",
  "redb",
  "reqwest 0.13.4",
  "revm",
