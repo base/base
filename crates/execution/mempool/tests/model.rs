@@ -200,6 +200,9 @@ struct Derived {
     status: Vec<Status>,
     waits: Vec<Waits>,
     standing: Vec<(bool, i128, Reverse<u64>, Reverse<u64>)>,
+    /// What eviction spares it for: 2 when Ready, 1 when Parked but every member of its lane
+    /// through it reserves and is funded, 0 otherwise.
+    class: Vec<u8>,
     /// The state key it is filed under, when it is its lane's first Parked transaction, in
     /// order, and fails only predicate conditions on state keys: the key of the first one.
     wakeable: Vec<Option<Key>>,
@@ -312,6 +315,7 @@ fn derive(txs: &[ModelTx], world: &World) -> Derived {
 
     let mut status = vec![Status::Parked; n];
     let mut wakeable = vec![None; n];
+    let mut class = vec![0; n];
     for (lane, members) in &lanes {
         let next_nonce = next_nonce(lane);
         let in_order = |position: usize, i: usize| {
@@ -322,8 +326,16 @@ fn derive(txs: &[ModelTx], world: &World) -> Derived {
             .enumerate()
             .take_while(|(position, i)| in_order(*position, **i) && waits[**i].is_empty())
             .count();
+        let follows = members
+            .iter()
+            .take_while(|i| reserves[**i] && !waits[**i].contains(Wait::Funds))
+            .count();
+        for &i in &members[..follows] {
+            class[i] = 1;
+        }
         for &i in &members[..ready] {
             status[i] = Status::Ready;
+            class[i] = 2;
         }
         if let Some(&i) = members.get(ready).filter(|i| in_order(ready, **i)) {
             let checks = txs[i].checks();
@@ -356,7 +368,7 @@ fn derive(txs: &[ModelTx], world: &World) -> Derived {
             (status[i] == Status::Ready, rank, Reverse(terms[i].2), Reverse(txs[i].nonce()))
         })
         .collect();
-    Derived { status, waits, standing, wakeable }
+    Derived { status, waits, standing, class, wakeable }
 }
 
 /// The least max fee and max priority fee that replace `old`: a raise of the percent, and of at
@@ -455,7 +467,8 @@ impl Model {
             .map(|(_, tx)| tx.clone())
             .collect();
         hypothetical.push(newcomer.clone());
-        let standing = *derive(&hypothetical, world).standing.last().unwrap();
+        let derived = derive(&hypothetical, world);
+        let (class, standing) = (*derived.class.last().unwrap(), *derived.standing.last().unwrap());
 
         let mut victims: Vec<usize> = Vec::new();
         let frees = |victims: &[usize], i: usize| Some(i) == replaced || victims.contains(&i);
@@ -476,7 +489,13 @@ impl Model {
             let victim = named
                 .into_iter()
                 .filter(|i| current.status[*i] == Status::Parked)
-                .min_by_key(|i| (self.txs[*i].lane() == newcomer.lane(), current.standing[*i]));
+                .min_by_key(|i| {
+                    (
+                        self.txs[*i].lane() == newcomer.lane(),
+                        current.class[*i],
+                        current.standing[*i],
+                    )
+                });
             match victim {
                 Some(victim) => self.evict(victim, &mut victims),
                 None => return refuse(full),
@@ -495,7 +514,8 @@ impl Model {
         if !fits(&victims) {
             let mut candidates: Vec<usize> =
                 (0..self.txs.len()).filter(|i| in_budget(*i)).collect();
-            candidates.sort_by_key(|i| current.standing[*i]);
+            let key = |i: usize| (current.class[i], current.standing[i]);
+            candidates.sort_by_key(|i| key(*i));
             // Every entry looked at counts toward the scan: each candidate, and every later
             // member of a victim's lane not freed already. A victim whose suffix does not fit
             // the scan left is passed over. A Ready newcomer may take its own lane's later
@@ -503,14 +523,14 @@ impl Model {
             let mut scan = self.config.max_eviction_scan;
             let mut made_room = false;
             // Stopped by an entry that does not rank below the newcomer, the refusal names the
-            // rank one above it, of the same readiness, capped by the newcomer's lane.
+            // rank one above it, of the same class, capped by the newcomer's lane.
             let mut needed = None;
             for i in candidates {
                 let Some(left) = scan.checked_sub(1) else { break };
                 scan = left;
-                if current.standing[i] >= standing {
+                if key(i) >= (class, standing) {
                     // Below the base fee, its max fee keeps it out, not its coinbase payment.
-                    if current.standing[i].0 == standing.0
+                    if current.class[i] == class
                         && tx.max_fee_per_gas >= u128::from(world.env.base_fee_per_gas)
                     {
                         needed = Some(current.standing[i].1 + 1);

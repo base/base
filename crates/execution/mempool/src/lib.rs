@@ -33,7 +33,9 @@ mod config;
 pub use config::{BudgetLimits, Config};
 
 mod order;
-pub use order::{Band, Order, OrderKey, Place, Standing, Stream, Terms, Walk, WalkDirection};
+pub use order::{
+    Band, Class, Order, OrderKey, Place, Standing, Stream, Terms, Walk, WalkDirection,
+};
 
 mod condition_index;
 pub use condition_index::{ConditionIndex, ConditionRef, Group, KeyConditions, Refs, Thresholds};

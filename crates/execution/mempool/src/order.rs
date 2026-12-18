@@ -1,5 +1,5 @@
 //! The fee order: one ranking of every transaction, read from the top by the builder and from
-//! the bottom by eviction.
+//! the bottom by eviction, which also ranks Parked transactions by [`Class`].
 //!
 //! A transaction's coinbase payment per gas is its priority fee,
 //! `min(max_priority_fee_per_gas, max_fee_per_gas - base_fee_per_gas)`, plus its coinbase tip
@@ -83,6 +83,29 @@ pub struct Standing {
     pub nonce: Reverse<u64>,
 }
 
+/// What eviction spares a transaction for, lowest first. A `Follows` transaction is Parked, but
+/// every member of its lane through it can follow ([`crate::Entry::can_follow`]): the block can
+/// still include them all if its own writes satisfy their state predicates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Class {
+    /// Parked, and its lane cannot run through it in the next block.
+    Blocked,
+    /// Parked, and its lane through it waits only on state predicates.
+    Follows,
+    /// Ready.
+    Ready,
+}
+
+impl Class {
+    /// The status of a transaction in this class.
+    pub const fn status(self) -> Status {
+        match self {
+            Self::Ready => Status::Ready,
+            Self::Blocked | Self::Follows => Status::Parked,
+        }
+    }
+}
+
 /// The band a transaction is filed in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Band {
@@ -110,8 +133,8 @@ pub struct OrderKey {
 pub struct Place {
     /// Its budget.
     pub budget: Budget,
-    /// Its status.
-    pub status: Status,
+    /// Its class, which holds its status.
+    pub class: Class,
     /// Its band.
     pub band: Band,
     /// Its key in the band.
@@ -120,10 +143,10 @@ pub struct Place {
     pub threshold: u128,
 }
 
-/// Every pooled transaction, by budget, status and band.
+/// Every pooled transaction, by budget, class and band.
 #[derive(Debug, Default)]
 pub struct Order {
-    sets: [BTreeSet<OrderKey>; 8],
+    sets: [BTreeSet<OrderKey>; 12],
     thresholds: BTreeSet<(u128, EntryId)>,
     base_fee_per_gas: u64,
 }
@@ -138,7 +161,7 @@ impl Order {
     pub fn place(
         &self,
         budget: Budget,
-        status: Status,
+        class: Class,
         terms: Terms,
         nonce: u64,
         id: EntryId,
@@ -150,13 +173,13 @@ impl Order {
             (Band::Squeezed, terms.squeezed_rank_offset)
         };
         let key = OrderKey { term, arrival: Reverse(terms.arrival), nonce: Reverse(nonce), id };
-        Place { budget, status, band, key, threshold }
+        Place { budget, class, band, key, threshold }
     }
 
     /// Files a transaction.
     pub fn insert(&mut self, place: Place) {
         let inserted =
-            self.sets[Self::set(place.budget, place.status, place.band)].insert(place.key);
+            self.sets[Self::set(place.budget, place.class, place.band)].insert(place.key);
         debug_assert!(inserted, "transaction filed twice");
         self.thresholds.insert((place.threshold, place.key.id));
     }
@@ -164,7 +187,7 @@ impl Order {
     /// Unfiles a transaction.
     pub fn remove(&mut self, place: Place) {
         let removed =
-            self.sets[Self::set(place.budget, place.status, place.band)].remove(&place.key);
+            self.sets[Self::set(place.budget, place.class, place.band)].remove(&place.key);
         debug_assert!(removed, "transaction not filed");
         self.thresholds.remove(&(place.threshold, place.key.id));
     }
@@ -186,15 +209,15 @@ impl Order {
 
     /// The standing of a filed transaction.
     pub fn standing(&self, place: &Place) -> Standing {
-        self.standing_of(place.status, place.band, &place.key)
+        self.standing_of(place.class, place.band, &place.key)
     }
 
-    fn standing_of(&self, status: Status, band: Band, key: &OrderKey) -> Standing {
+    fn standing_of(&self, class: Class, band: Band, key: &OrderKey) -> Standing {
         let rank = match band {
             Band::Flat => key.term as i128,
             Band::Squeezed => key.term as i128 - i128::from(self.base_fee_per_gas),
         };
-        Standing { ready: status == Status::Ready, rank, arrival: key.arrival, nonce: key.nonce }
+        Standing { ready: class == Class::Ready, rank, arrival: key.arrival, nonce: key.nonce }
     }
 
     /// Ready transactions of both budgets, best first.
@@ -205,31 +228,27 @@ impl Order {
             (Budget::Validity, Band::Flat),
             (Budget::Validity, Band::Squeezed),
         ]
-        .map(|(budget, band)| self.stream(budget, Status::Ready, band));
+        .map(|(budget, band)| self.stream(budget, Class::Ready, band));
         Walk::new(self, streams, WalkDirection::BestFirst)
     }
 
-    /// Transactions of one budget and status, worst first.
-    pub fn worst(&self, budget: Budget, status: Status) -> Walk<'_, 2> {
-        let streams = [Band::Flat, Band::Squeezed].map(|band| self.stream(budget, status, band));
+    /// Transactions of one budget and class, worst first.
+    pub fn worst(&self, budget: Budget, class: Class) -> Walk<'_, 2> {
+        let streams = [Band::Flat, Band::Squeezed].map(|band| self.stream(budget, class, band));
         Walk::new(self, streams, WalkDirection::WorstFirst)
     }
 
-    /// The index in `sets` of the transactions with `budget`, `status` and `band`.
-    const fn set(budget: Budget, status: Status, band: Band) -> usize {
-        let status = match status {
-            Status::Ready => 0,
-            Status::Parked => 1,
-        };
+    /// The index in `sets` of the transactions with `budget`, `class` and `band`.
+    const fn set(budget: Budget, class: Class, band: Band) -> usize {
         let band = match band {
             Band::Flat => 0,
             Band::Squeezed => 1,
         };
-        budget.index() * 4 + status * 2 + band
+        budget.index() * 6 + class as usize * 2 + band
     }
 
-    fn stream(&self, budget: Budget, status: Status, band: Band) -> Stream<'_> {
-        Stream { status, band, iter: self.sets[Self::set(budget, status, band)].iter(), head: None }
+    fn stream(&self, budget: Budget, class: Class, band: Band) -> Stream<'_> {
+        Stream { class, band, iter: self.sets[Self::set(budget, class, band)].iter(), head: None }
     }
 
     /// Number of filed transactions.
@@ -237,12 +256,12 @@ impl Order {
         self.sets.iter().map(BTreeSet::len).sum()
     }
 
-    /// Number of filed transactions with `status`.
-    pub fn count(&self, status: Status) -> usize {
+    /// Number of filed transactions with `class`.
+    pub fn count(&self, class: Class) -> usize {
         [Budget::Regular, Budget::Validity]
             .into_iter()
             .flat_map(|budget| [Band::Flat, Band::Squeezed].map(|band| (budget, band)))
-            .map(|(budget, band)| self.sets[Self::set(budget, status, band)].len())
+            .map(|(budget, band)| self.sets[Self::set(budget, class, band)].len())
             .sum()
     }
 
@@ -269,7 +288,7 @@ pub enum WalkDirection {
 /// One band of one set, read in a direction.
 #[derive(Debug)]
 pub struct Stream<'a> {
-    status: Status,
+    class: Class,
     band: Band,
     iter: btree_set::Iter<'a, OrderKey>,
     head: Option<&'a OrderKey>,
@@ -302,7 +321,7 @@ impl<const N: usize> Iterator for Walk<'_, N> {
         let mut pick: Option<(usize, Standing)> = None;
         for (index, stream) in self.streams.iter().enumerate() {
             let Some(key) = stream.head else { continue };
-            let standing = self.order.standing_of(stream.status, stream.band, key);
+            let standing = self.order.standing_of(stream.class, stream.band, key);
             let better = match pick {
                 None => true,
                 Some((_, current)) => match self.direction {

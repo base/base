@@ -269,7 +269,7 @@ impl<T: Conditional> Pool<T> {
                 let old_place = entry.place;
                 let place = self.order.place(
                     old_place.budget,
-                    old_place.status,
+                    old_place.class,
                     entry.terms,
                     entry.nonce,
                     id,

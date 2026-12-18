@@ -6,7 +6,7 @@ use std::sync::Arc;
 use alloy_primitives::U256;
 
 use crate::{
-    AccountIdx, Conditional, Effects, EntryId, Lane, LaneIdx, Pool, Status, Terms, Wakeable,
+    AccountIdx, Class, Conditional, Effects, EntryId, Lane, LaneIdx, Pool, Terms, Wakeable,
 };
 
 impl<T: Conditional> Pool<T> {
@@ -102,7 +102,7 @@ impl<T: Conditional> Pool<T> {
     }
 
     /// The Ready prefix of a lane, its wakeable transaction, whether a transaction can follow
-    /// that one ([`Pool::successors`]), and every member's status and place in the order. The
+    /// that one ([`Pool::successors`]), and every member's class and place in the order. The
     /// wake record changes only when the wakeable transaction, its
     /// terms or its unmet conditions do, so a flip that leaves them as they were costs the index
     /// nothing.
@@ -122,18 +122,14 @@ impl<T: Conditional> Pool<T> {
             })
             .count();
         state.ready = ready;
-        let wakeable = state
-            .txs
-            .get(ready)
-            .map(|id| &self.entries[*id])
-            .filter(|entry| Lane::in_order(next_nonce, ready, entry.nonce))
-            .and_then(|entry| Some((entry, entry.waits_only_on()?)));
-        let followed = wakeable.is_some()
-            && state.txs.get(ready + 1).is_some_and(|id| {
-                let entry = &self.entries[*id];
-                entry.can_follow()
-            });
-        if followed {
+        // Every Ready entry can already execute. Only inspect the remaining prefix.
+        let follows = ready
+            + state.txs.iter().skip(ready).take_while(|id| self.entries[**id].can_follow()).count();
+        let wakeable = (follows > ready).then(|| {
+            let entry = &self.entries[state.txs[ready]];
+            (entry, entry.unmet)
+        });
+        if follows > ready + 1 {
             self.followed.insert(lane);
         } else if state.wakeable.is_some() {
             self.followed.remove(&lane);
@@ -152,14 +148,20 @@ impl<T: Conditional> Pool<T> {
             state.wakeable = record;
         }
         for (index, id) in state.txs.iter().enumerate() {
-            let status = if index < ready { Status::Ready } else { Status::Parked };
+            let class = if index < ready {
+                Class::Ready
+            } else if index < follows {
+                Class::Follows
+            } else {
+                Class::Blocked
+            };
             let entry = &mut self.entries[*id];
-            let place = self.order.place(entry.budget, status, entry.terms, entry.nonce, *id);
+            let place = self.order.place(entry.budget, class, entry.terms, entry.nonce, *id);
             if entry.place != place {
                 self.order.remove(entry.place);
                 self.order.insert(place);
-                if entry.place.status != status {
-                    fx.moved.push((entry.hash, status));
+                if entry.place.class.status() != class.status() {
+                    fx.moved.push((entry.hash, class.status()));
                 }
                 entry.place = place;
             }

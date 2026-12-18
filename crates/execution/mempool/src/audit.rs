@@ -3,9 +3,7 @@
 
 use alloy_primitives::U256;
 
-use crate::{
-    ConditionRef, Conditional, Env, Key, Lane, LaneKey, Pool, Status, Terms, Unmet, Usage,
-};
+use crate::{Class, ConditionRef, Conditional, Env, Key, Lane, LaneKey, Pool, Terms, Unmet, Usage};
 
 /// A derived value the pool maintains differs from its recomputation.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -135,6 +133,7 @@ impl<T: Conditional> Pool<T> {
             let mut ready = 0;
             let mut blocked = false;
             let mut runnable = true;
+            let mut follows = true;
             for (position, id) in lane.txs.iter().enumerate() {
                 let entry = &self.entries[*id];
                 ensure!(entry.lane == index, "lane back-reference of {id:?}");
@@ -158,9 +157,14 @@ impl<T: Conditional> Pool<T> {
                 prefix = Some(terms);
                 blocked |=
                     !Lane::in_order(next_nonce, position, entry.nonce) || !entry.waits().is_empty();
-                let status = if blocked { Status::Parked } else { Status::Ready };
+                follows &= entry.can_follow();
+                let class = match (blocked, follows) {
+                    (false, _) => Class::Ready,
+                    (true, true) => Class::Follows,
+                    (true, false) => Class::Blocked,
+                };
                 ready += usize::from(!blocked);
-                let place = self.order.place(entry.budget, status, terms, entry.nonce, *id);
+                let place = self.order.place(entry.budget, class, terms, entry.nonce, *id);
                 ensure!(entry.place == place, "place of {id:?}");
             }
             ensure!(lane.ready == ready, "ready prefix");

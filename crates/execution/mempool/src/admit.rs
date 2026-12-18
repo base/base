@@ -6,8 +6,8 @@ use std::sync::Arc;
 use alloy_primitives::{Address, TxHash, U256, map::HashSet};
 
 use crate::{
-    Admission, Checked, Condition, Conditional, Effects, EntryId, Facts, Key, Lane, LaneIdx, Pool,
-    PoolRefusal, Removal, Standing, Status, Terms, Unmet, Usage,
+    Admission, Checked, Class, Condition, Conditional, Effects, EntryId, Facts, Key, Lane, LaneIdx,
+    Pool, PoolRefusal, Removal, Standing, Status, Terms, Unmet, Usage,
 };
 
 /// A newcomer's conditions as admission evaluated them, kept so that inserting it evaluates
@@ -181,7 +181,7 @@ impl<T: Conditional> Pool<T> {
             }
         }
 
-        let standing = self.newcomer_standing(&facts, lane, next_nonce, &room, &newcomer);
+        let (class, standing) = self.newcomer_standing(&facts, lane, next_nonce, &room, &newcomer);
 
         // At the cap of an account, a Ready newcomer evicts the lowest Parked transaction
         // charging the account, as sender or payer, with its whole lane suffix in any budget.
@@ -207,17 +207,17 @@ impl<T: Conditional> Pool<T> {
                 .filter_map(|id| {
                     let entry = &self.entries[id];
                     let own = Some(entry.lane) == lane;
-                    (entry.place.status == Status::Parked)
-                        .then(|| (own, self.order.standing(&entry.place), id))
+                    (entry.status() == Status::Parked)
+                        .then(|| (own, entry.place.class, self.order.standing(&entry.place), id))
                 })
                 .min();
             match victim {
-                Some((_, _, id)) => self.evict(id, &mut room),
+                Some((_, _, _, id)) => self.evict(id, &mut room),
                 None => return Admission::Refused(full),
             }
         }
 
-        if let Err(why) = self.make_room(&facts, lane, standing, &mut room) {
+        if let Err(why) = self.make_room(&facts, lane, class, standing, &mut room) {
             return Admission::Refused(why);
         }
 
@@ -232,9 +232,9 @@ impl<T: Conditional> Pool<T> {
         Admission::Held
     }
 
-    /// Where the newcomer would stand once inserted, before any eviction, with `next_nonce` its
-    /// lane's next nonce in state. Evictions can only lower the sums its funding is checked
-    /// against, so this never overstates it.
+    /// Where the newcomer would stand once inserted, with its class, before any eviction, with
+    /// `next_nonce` its lane's next nonce in state. Evictions can only lower the sums its funding
+    /// is checked against, so this never overstates it.
     fn newcomer_standing(
         &self,
         facts: &Facts,
@@ -242,20 +242,28 @@ impl<T: Conditional> Pool<T> {
         next_nonce: Option<u64>,
         room: &PoolRoom,
         newcomer: &Newcomer,
-    ) -> Standing {
+    ) -> (Class, Standing) {
         let nonce = facts.replay_slot().nonce();
         let seq = self.next_seq;
         let mut terms = Terms::own(facts.fees(), seq);
-        let in_order = lane.map_or_else(
-            || Lane::in_order(next_nonce, 0, nonce),
+        // Whether it follows its lane's Ready prefix, and its lane's prefix that can follow, with
+        // no gap.
+        let (after_ready, after_follows) = lane.map_or_else(
+            || {
+                let in_order = Lane::in_order(next_nonce, 0, nonce);
+                (in_order, in_order)
+            },
             |lane| {
                 let lane = &self.lanes[lane];
-                let before =
-                    lane.txs.iter().take_while(|id| self.entries[**id].nonce < nonce).count();
-                if let Some(previous) = before.checked_sub(1).map(|index| lane.txs[index]) {
-                    terms = self.entries[previous].terms.then(terms);
+                let before = lane.txs.partition_point(|id| self.entries[*id].nonce < nonce);
+                let previous = before.checked_sub(1).map(|i| &self.entries[lane.txs[i]]);
+                if let Some(entry) = previous {
+                    terms = entry.terms.then(terms);
                 }
-                before <= lane.ready && Lane::in_order(next_nonce, before, nonce)
+                let in_order = Lane::in_order(next_nonce, before, nonce);
+                // The previous entry's class already accounts for its entire prefix.
+                let follows = previous.is_none_or(|entry| entry.place.class != Class::Blocked);
+                (in_order && before <= lane.ready, in_order && follows)
             },
         );
 
@@ -279,16 +287,36 @@ impl<T: Conditional> Pool<T> {
             before.saturating_add(cost) <= account.state.balance
         });
 
-        Standing {
-            ready: in_order && funded && newcomer.unmet.is_empty(),
+        let unmet = newcomer.unmet;
+        let ready = after_ready && funded && unmet.is_empty();
+        // Each charge fits its account alone, or admission would have refused it.
+        let follows =
+            !ready
+                && after_follows
+                && funded
+                && !unmet.below_base_fee()
+                && newcomer.conditions.iter().enumerate().all(|(index, (condition, _))| {
+                    !unmet.contains(index) || condition.key.is_state()
+                });
+        let class = if ready {
+            Class::Ready
+        } else if follows {
+            Class::Follows
+        } else {
+            Class::Blocked
+        };
+        let standing = Standing {
+            ready,
             rank: terms.rank(self.env.base_fee_per_gas),
             arrival: Reverse(seq),
             nonce: Reverse(nonce),
-        }
+        };
+        (class, standing)
     }
 
-    /// Picks lower-ranked transactions in the same budget, worst first. A Ready newcomer can
-    /// displace its successors, never a predecessor. Each pick also removes the rest of its lane
+    /// Picks transactions of a lower [`Class`], or of the newcomer's class and lower rank, in the
+    /// same budget, worst first. A Ready newcomer can displace its successors, never a
+    /// predecessor. Each pick also removes the rest of its lane
     /// across both budgets. Charge each candidate examined and each additional suffix member
     /// against `max_eviction_scan`. Skip a suffix that does not fit the remaining scan.
     /// If rank stops the scan, the next rank is a lower bound, not a guarantee of admission.
@@ -296,6 +324,7 @@ impl<T: Conditional> Pool<T> {
         &self,
         facts: &Facts,
         lane: Option<LaneIdx>,
+        class: Class,
         standing: Standing,
         room: &mut PoolRoom,
     ) -> Result<(), PoolRefusal> {
@@ -322,24 +351,25 @@ impl<T: Conditional> Pool<T> {
         };
         let nonce = facts.replay_slot().nonce();
         let mut scan = self.config.max_eviction_scan;
-        let candidates =
-            self.order.worst(budget, Status::Parked).chain(self.order.worst(budget, Status::Ready));
+        let candidates = [Class::Blocked, Class::Follows, Class::Ready]
+            .into_iter()
+            .flat_map(|class| self.order.worst(budget, class));
         for id in candidates {
             let Some(left) = scan.checked_sub(1) else { return full(None) };
             scan = left;
             let entry = &self.entries[id];
-            let other = self.order.standing(&entry.place);
-            if other >= standing {
-                // No rank lifts a Parked newcomer above a Ready transaction, nor above the
-                // rank of its lane's earlier transactions. A max fee below the base fee is what
-                // keeps a newcomer out, not its coinbase payment: raised to the base fee, it may be
-                // Ready and pass every Parked transaction whatever its payment.
-                if other.ready != standing.ready
+            let other = (entry.place.class, self.order.standing(&entry.place));
+            if other >= (class, standing) {
+                // No rank lifts a newcomer above a better class, nor above the rank of its
+                // lane's earlier transactions. A max fee below the base fee is what keeps a
+                // newcomer out, not its coinbase payment: raised to the base fee, it may be in a
+                // better class and pass every transaction of its own whatever its payment.
+                if other.0 != class
                     || facts.fees().max_fee_per_gas < u128::from(self.env.base_fee_per_gas)
                 {
                     return full(None);
                 }
-                let needed = other.rank + 1;
+                let needed = other.1.rank + 1;
                 let ceiling = lane.and_then(|lane| {
                     let txs = &self.lanes[lane].txs;
                     let before = txs.partition_point(|other| self.entries[*other].nonce < nonce);
