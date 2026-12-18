@@ -764,6 +764,8 @@ pub(crate) struct TwoDNoncePool<T: BasePooledTx> {
     /// The pending block's base fee, which ranks the candidates in
     /// `eviction_order`. See [`Self::set_base_fee`].
     base_fee: u64,
+    #[cfg(test)]
+    base_fee_candidate_visits: Arc<std::sync::atomic::AtomicUsize>,
     /// Lanes whose executable cursor sits past their canonical anchor, with
     /// that anchor. Kept in step with `lanes` so a build never scans them.
     ahead_of_state: HashMap<LaneId, u64>,
@@ -805,6 +807,8 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             lane_candidates: HashMap::default(),
             nonce_free_candidates: B256Map::default(),
             base_fee: 0,
+            #[cfg(test)]
+            base_fee_candidate_visits: Arc::default(),
             ahead_of_state: HashMap::default(),
             protocol_ahead_of_state: IndexSet::default(),
             fee_drop_recheck_lanes: IndexSet::default(),
@@ -1388,16 +1392,32 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     }
 
     /// Sets the pending block's base fee and moves the candidates whose
-    /// [`EvictionGroup`] it changes. Scans the candidates once, re-sorting none.
+    /// [`EvictionGroup`] it changes. Scans the candidates once, re-sorting none,
+    /// and returns without scanning when the fee is unchanged.
     pub(crate) fn set_base_fee(&mut self, base_fee: u64) {
+        if self.base_fee == base_fee {
+            return;
+        }
         let previous = std::mem::replace(&mut self.base_fee, base_fee);
         for key in self.lane_candidates.values().chain(self.nonce_free_candidates.values()) {
+            #[cfg(test)]
+            self.base_fee_candidate_visits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let (from, to) = (key.group(previous), key.group(base_fee));
             if from != to {
                 self.eviction_order.remove(key, from);
                 self.eviction_order.insert(key, to);
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn base_fee_candidate_visits(&self) -> usize {
+        self.base_fee_candidate_visits.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_base_fee_candidate_visits(&self) {
+        self.base_fee_candidate_visits.store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Re-ranks the nonce-free transaction stored under `replay_id` after it

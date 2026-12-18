@@ -2176,6 +2176,19 @@ where
         self.fee_update_lanes_visited.load(Ordering::Relaxed)
     }
 
+    #[cfg(test)]
+    fn reset_base_fee_candidate_visits(&self) {
+        self.sidecar.pool.read().reset_base_fee_candidate_visits();
+        self.validity.pool.read().reset_base_fee_candidate_visits();
+    }
+
+    #[cfg(test)]
+    fn base_fee_candidate_visits(&self) -> usize {
+        let sidecar = self.sidecar.pool.read().base_fee_candidate_visits();
+        let validity = self.validity.pool.read().base_fee_candidate_visits();
+        sidecar + validity
+    }
+
     /// Whether the standard store owning `lane_id` holds any transaction in it.
     fn standard_store_holds_lane(&self, lane_id: LaneId) -> bool {
         let (sender, nonce_key) = lane_id;
@@ -7717,6 +7730,19 @@ mod tests {
             assert!(is_pending(&pool, *hash));
         }
         assert_eq!(pool.fee_update_lanes_visited(), 1);
+    }
+
+    #[tokio::test]
+    async fn base_fee_change_syncs_lane_evictions_once() {
+        let (pool, client) = build_integration_pool();
+        let sidecar_signer = funded_signer(&client);
+        add(&pool, self_paid_eoa_base_tx(&sidecar_signer, U256::from(3), 0, 0, 10_000)).await;
+        let validity_signer = funded_signer(&client);
+        add(&pool, validity_1559(&validity_signer, 0, 10_000)).await;
+
+        pool.reset_base_fee_candidate_visits();
+        pool.set_block_info(BlockInfo { pending_basefee: 2_000, ..pool.block_info() });
+        assert_eq!(pool.base_fee_candidate_visits(), 2);
     }
 
     #[tokio::test]
