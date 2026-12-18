@@ -427,9 +427,10 @@ where
     /// eviction base fee, and records the fee it synced. Returns the pending
     /// base fee it observed.
     ///
-    /// The work follows the lane indexes: lanes ahead of state, plus, only when
-    /// the fee falls, validity lanes whose owner flagged a fee-blocked standard
-    /// transaction at their anchor. No queued transaction is scanned.
+    /// The work follows the fee-sensitive protocol-nonce indexes: lanes ahead
+    /// of state, plus, only when the fee falls, lanes whose owner flagged a
+    /// fee-blocked standard transaction at their anchor. Channel lanes and
+    /// queued transactions are not scanned.
     ///
     /// Runs under `protocol_admission_lock` with no lane-store lock held.
     /// Maintenance calls it after reth's update. Validity admission calls it
@@ -448,12 +449,8 @@ where
         }
         let lanes = {
             let validity = self.validity.pool.read();
-            let mut lanes: Vec<_> = validity
-                .lanes_ahead_of_state()
-                .keys()
-                .copied()
-                .map(|lane_id| (lane_id, None))
-                .collect();
+            let mut lanes: Vec<_> =
+                validity.protocol_lanes_ahead_of_state().map(|lane_id| (lane_id, None)).collect();
             if pending_base_fee < synced_base_fee {
                 lanes.extend(
                     validity.lanes_awaiting_base_fee_recheck().map(|lane_id| (lane_id, None)),
@@ -2129,8 +2126,8 @@ where
 
     /// Recomputes whether `lane_id` belongs in the fee-drop recheck index:
     /// its validity lane is queued-only at `cursor.state_nonce`, and the
-    /// standard store holds a consecutive transaction there whose fee cap is
-    /// below the current pending base fee. Runs under `protocol_admission_lock`.
+    /// standard store holds a consecutive run from there whose lowest fee cap
+    /// is below the current pending base fee. Runs under `protocol_admission_lock`.
     fn refresh_fee_drop_recheck_lane(&self, lane_id: LaneId) {
         if !lane_id.1.is_zero() {
             return;
@@ -2141,14 +2138,32 @@ where
         let sender = lane_id.0;
         let pending_base_fee = self.protocol_pool.block_info().pending_basefee;
         let eligible = self
-            .protocol_pool
-            .get_transaction_by_sender_and_nonce(sender, cursor.state_nonce)
-            .is_some()
-            && self
-                .protocol_pool
-                .get_highest_consecutive_transaction_by_sender(sender, cursor.state_nonce)
-                .is_some_and(|head| head.max_fee_per_gas() < u128::from(pending_base_fee));
+            .standard_lane_min_fee_cap(sender, cursor.state_nonce)
+            .is_some_and(|min_fee_cap| min_fee_cap < u128::from(pending_base_fee));
         self.validity.pool.write().set_fee_drop_recheck_eligible(&lane_id, eligible);
+    }
+
+    /// The lowest fee cap among the standard store's consecutive transactions
+    /// starting at `from`, or `None` when it holds no transaction at `from`.
+    fn standard_lane_min_fee_cap(&self, sender: Address, from: u64) -> Option<u128> {
+        let mut expected = from;
+        let mut min_fee_cap = u128::MAX;
+        let mut found = false;
+        for transaction in self.protocol_pool.get_transactions_by_sender(sender) {
+            if transaction.nonce() < expected {
+                continue;
+            }
+            if transaction.nonce() != expected {
+                break;
+            }
+            min_fee_cap = min_fee_cap.min(transaction.max_fee_per_gas());
+            found = true;
+            let Some(next) = expected.checked_add(1) else {
+                break;
+            };
+            expected = next;
+        }
+        found.then_some(min_fee_cap)
     }
 
     #[cfg(test)]
@@ -7680,6 +7695,16 @@ mod tests {
         for hash in &gapped {
             assert!(is_queued(&pool, *hash));
         }
+        let mut channels = Vec::new();
+        for i in 0..8 {
+            let signer = funded_signer(&client);
+            let channel = U256::from(i + 1);
+            add(&pool, self_paid_eoa_base_tx(&signer, channel, 0, 0, 10_000)).await;
+            channels.push(add(&pool, validity_base_tx(&signer, channel, 1, 10_000)).await);
+        }
+        for hash in &channels {
+            assert!(is_pending(&pool, *hash));
+        }
 
         pool.reset_fee_update_lanes_visited();
         pool.set_block_info(BlockInfo { pending_basefee: 100, ..pool.block_info() });
@@ -7688,7 +7713,44 @@ mod tests {
         for hash in &gapped {
             assert!(is_queued(&pool, *hash));
         }
+        for hash in &channels {
+            assert!(is_pending(&pool, *hash));
+        }
         assert_eq!(pool.fee_update_lanes_visited(), 1);
+    }
+
+    #[tokio::test]
+    async fn base_fee_update_keeps_validity_lane_consistent_with_multi_transaction_standard_run() {
+        let (pool, client) = build_integration_pool();
+        pool.set_block_info(BlockInfo { pending_basefee: 3_000, ..pool.block_info() });
+        let signer = funded_signer(&client);
+        let standard0 = add(&pool, signed_1559_with_fees(&signer, 0, 2_000, 2_000)).await;
+        let standard1 = add(&pool, signed_1559_with_fees(&signer, 1, 10_000, 10_000)).await;
+        let validity2 = add(&pool, validity_1559(&signer, 2, 10_000)).await;
+        assert!(is_queued(&pool, standard0));
+        assert!(is_queued(&pool, standard1));
+        assert!(is_queued(&pool, validity2));
+
+        let block = SealedBlock::seal_slow(BaseBlock {
+            header: alloy_consensus::Header {
+                number: 1,
+                gas_limit: pool.block_info().block_gas_limit,
+                timestamp: INTEGRATION_POOL_NOW_SECS + 2,
+                ..Default::default()
+            },
+            body: Default::default(),
+        });
+        pool.on_canonical_state_change(CanonicalStateUpdate {
+            new_tip: &block,
+            pending_block_base_fee: 100,
+            pending_block_blob_fee: None,
+            changed_accounts: Vec::new(),
+            mined_transactions: Vec::new(),
+            update_kind: PoolUpdateKind::Commit,
+        });
+        assert!(is_pending(&pool, standard0));
+        assert!(is_pending(&pool, standard1));
+        assert!(is_pending(&pool, validity2));
     }
 
     #[tokio::test]

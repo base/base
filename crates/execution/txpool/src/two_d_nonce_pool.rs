@@ -767,6 +767,10 @@ pub(crate) struct TwoDNoncePool<T: BasePooledTx> {
     /// Lanes whose executable cursor sits past their canonical anchor, with
     /// that anchor. Kept in step with `lanes` so a build never scans them.
     ahead_of_state: HashMap<LaneId, u64>,
+    /// Protocol-nonce lanes ahead of state. Only these ahead lanes depend on
+    /// the protocol pending base fee, so a fee update iterates this index
+    /// instead of every ahead lane.
+    protocol_ahead_of_state: IndexSet<LaneId>,
     /// Protocol-nonce lanes whose queued members sit behind a cursor at the
     /// canonical anchor with no pending run and whose owner flagged a
     /// fee-blocked standard transaction at that anchor. Kept in step with
@@ -802,6 +806,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             nonce_free_candidates: B256Map::default(),
             base_fee: 0,
             ahead_of_state: HashMap::default(),
+            protocol_ahead_of_state: IndexSet::default(),
             fee_drop_recheck_lanes: IndexSet::default(),
             shared_lanes: HashSet::default(),
             ready_lanes: IndexSet::default(),
@@ -1426,6 +1431,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         let dormant_root = self.dormancy.lane_root(&lane_id);
         let Some(lane) = self.lanes.get(&lane_id) else {
             self.ahead_of_state.remove(&lane_id);
+            self.protocol_ahead_of_state.swap_remove(&lane_id);
             self.fee_drop_recheck_lanes.swap_remove(&lane_id);
             self.shared_lanes.remove(&lane_id);
             self.ready_lanes.swap_remove(&lane_id);
@@ -1446,8 +1452,14 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         }
         if lane.next_nonce > lane.state_nonce {
             self.ahead_of_state.insert(lane_id, lane.state_nonce);
+            if self.protocol_nonce_lanes && lane_id.1.is_zero() {
+                self.protocol_ahead_of_state.insert(lane_id);
+            } else {
+                self.protocol_ahead_of_state.swap_remove(&lane_id);
+            }
         } else {
             self.ahead_of_state.remove(&lane_id);
+            self.protocol_ahead_of_state.swap_remove(&lane_id);
         }
         let fee_drop_recheck = self.protocol_nonce_lanes
             && lane_id.1.is_zero()
@@ -2107,6 +2119,12 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     /// those relying on another store's pending run, with that anchor.
     pub(crate) const fn lanes_ahead_of_state(&self) -> &HashMap<LaneId, u64> {
         &self.ahead_of_state
+    }
+
+    /// Protocol-nonce lanes ahead of state. Their cursor follows the protocol
+    /// store's pending run, which a pending base-fee change can move.
+    pub(crate) fn protocol_lanes_ahead_of_state(&self) -> impl Iterator<Item = LaneId> + '_ {
+        self.protocol_ahead_of_state.iter().copied()
     }
 
     /// Protocol-nonce lanes whose queued members wait behind a cursor at the
