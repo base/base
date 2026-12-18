@@ -46,6 +46,11 @@ pub enum ValidityPoolFullReason {
         /// Equivalent priority fee per gas, in wei, if submitted without a coinbase payment.
         required_priority_fee_per_gas: u128,
     },
+    /// The transaction declares a coinbase tip its sender's balance cannot pay once the earlier
+    /// transactions in its lane pay theirs, so no fee admits it until the tip is lowered or the
+    /// balance covers it.
+    #[error("txpool is full: coinbase tip exceeds what the sender's balance can pay")]
+    CoinbaseTipUnpayable,
     /// The sender already occupies `max_account_slots` slots in the validity pool.
     #[error(
         "txpool is full: sender {sender} reached the per-account slot limit of {max_account_slots}"

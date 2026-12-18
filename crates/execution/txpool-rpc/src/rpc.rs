@@ -171,6 +171,9 @@ pub enum ValidityPoolFullData {
         /// Equivalent priority fee per gas, in wei, if submitted without a coinbase payment.
         required_priority_fee_per_gas: U128,
     },
+    /// The transaction declares a coinbase tip its sender's balance cannot pay once the earlier
+    /// transactions in its lane pay theirs.
+    CoinbaseTipUnpayable,
     /// The sender already occupies `max_account_slots` slots in the validity pool.
     SenderSlotLimitReached {
         /// Configured per-sender transaction slot cap.
@@ -236,6 +239,7 @@ impl From<ValidityPoolFullReason> for ValidityPoolFullData {
                 min_max_fee_per_gas: U128::from(min_max_fee_per_gas),
                 required_priority_fee_per_gas: U128::from(required_priority_fee_per_gas),
             },
+            ValidityPoolFullReason::CoinbaseTipUnpayable => Self::CoinbaseTipUnpayable,
             ValidityPoolFullReason::SenderSlotLimitReached { max_account_slots, .. } => {
                 Self::SenderSlotLimitReached { max_account_slots: U64::from(max_account_slots) }
             }
@@ -2043,6 +2047,13 @@ mod tests {
             "minMaxFeePerGas": "0x5dc",
             "gasLimit": "0xc350",
             "requiredPriorityFeePerGas": "0x65",
+        }),
+    )]
+    #[case::coinbase_tip_unpayable(
+        ValidityPoolFullReason::CoinbaseTipUnpayable,
+        "txpool is full: coinbase tip exceeds what the sender's balance can pay",
+        json!({
+            "reason": "coinbaseTipUnpayable",
         }),
     )]
     #[case::sender_slot_limit_reached(

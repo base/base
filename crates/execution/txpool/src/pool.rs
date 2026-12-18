@@ -10139,6 +10139,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn validity_admission_diagnoses_its_own_unpayable_coinbase_tip() {
+        let (pool, client) = build_integration_pool();
+        let pool = pool.with_validity_pool_limits(ValidityPoolLimits::inherit().with_max_txs(1));
+        add(&pool, validity_1559(&funded_signer(&client), 0, 5_000)).await;
+
+        // The transaction already outbids the resident on its priority fee, but
+        // no fee admits a coinbase tip its sender's balance cannot pay.
+        let err = pool
+            .add_transaction(
+                TransactionOrigin::Private,
+                tipping_base_tx_with_fees(
+                    &funded_signer(&client),
+                    None,
+                    U256::ZERO,
+                    0,
+                    0,
+                    U256::MAX,
+                    (9_000, 10_000),
+                )
+                .with_validity_predicates(expiry_predicates())
+                .with_pool_full_diagnosis(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(pool_full_reason(&err), ValidityPoolFullReason::CoinbaseTipUnpayable);
+    }
+
+    #[tokio::test]
     async fn validity_admission_fractional_coinbase_tip_resident_rounds_to_exact_wei() {
         let (pool, client) = build_integration_pool();
         let pool = pool.with_validity_pool_limits(ValidityPoolLimits::inherit().with_max_txs(1));
@@ -11150,6 +11178,7 @@ mod tests {
                 | ValidityPoolFullReason::AncestorUnderpriced { .. }
                 | ValidityPoolFullReason::AncestorFeeCapBelowBaseFee { .. }
                 | ValidityPoolFullReason::AncestorCoinbaseTipUnpayable
+                | ValidityPoolFullReason::CoinbaseTipUnpayable
                 | ValidityPoolFullReason::SenderSlotLimitReached { .. }
                 | ValidityPoolFullReason::InsufficientCapacity => {
                     let outbidding =

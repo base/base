@@ -946,6 +946,9 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
                 return ValidityPoolFullReason::NonceGap { expected_nonce, tx_nonce };
             }
         }
+        if !discarded.transaction.coinbase_tip_payable() {
+            return ValidityPoolFullReason::CoinbaseTipUnpayable;
+        }
 
         let initial_predecessor_bid =
             lane_id.and_then(|id| self.lanes.get(&id).and_then(NonceLane::bid).or(cursor.run_bid));
