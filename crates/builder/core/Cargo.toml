@@ -55,7 +55,7 @@ reth-node-core = { workspace = true, features = ["otlp"] }
 base-execution-rpc.workspace = true
 
 # evm2
-evm2 = { workspace = true, features = ["std"] }
+evm2 = { workspace = true, features = ["std", "blst", "c-kzg", "secp256k1", "p256-aws-lc-rs"] }
 
 # alloy
 alloy-signer.workspace = true

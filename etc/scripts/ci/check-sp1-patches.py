@@ -17,6 +17,13 @@ import tomllib
 from pathlib import Path
 
 SP1_PATCHES_SOURCE = "git+https://github.com/sp1-patches/"
+# `evm2 1.0.0` depends on `k256 0.14.0` and `p256 0.14.0`, which have no
+# `sp1-patches` tags yet. The SP1 guest overrides `ecrecover` and `p256verify`
+# in `BaseZkvmPrecompiles` using the SP1-patched `k256 0.13.4` and `p256 0.13.2`.
+UNPATCHED_EVM2_EXEMPTIONS: set[tuple[str, str]] = {
+    ("k256", "0.14.0"),
+    ("p256", "0.14.0"),
+}
 REQUIRED_GUEST_FEATURES: dict[str, dict[str, set[str]]] = {
     "range": {
         "alloy-primitives": {"map-foldhash", "tiny-keccak"},
@@ -116,6 +123,7 @@ def main() -> int:
         f"{package['name']} {package['version']} resolves to {package.get('source', 'a path')}"
         for package in lock["package"]
         if package["name"] in git_patched
+        and (package["name"], package["version"]) not in UNPATCHED_EVM2_EXEMPTIONS
         and not package.get("source", "").startswith(SP1_PATCHES_SOURCE)
     ]
     errors += [
