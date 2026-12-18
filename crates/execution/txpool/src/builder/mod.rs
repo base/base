@@ -2,8 +2,9 @@
 
 mod rpc;
 pub use rpc::{
-    BuilderApiImpl, BuilderApiServer, InsertMetering, MAX_VALIDATED_INSERT_BATCH,
-    REJECTED_INSERT_CAPACITY, REJECTED_INSERT_TTL, is_already_imported_rejection,
+    BuilderApiImpl, BuilderApiServer, InsertMetering, InsertRejectionClass,
+    MAX_VALIDATED_INSERT_BATCH, REJECTED_INSERT_CAPACITY, REJECTED_INSERT_TTL,
+    is_already_imported_rejection,
 };
 
 mod metrics;

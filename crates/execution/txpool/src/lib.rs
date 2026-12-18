@@ -97,7 +97,7 @@ pub use pool_error_label::PoolRejectionLabel;
 
 mod builder;
 pub use builder::{
-    BuilderApiImpl, BuilderApiMetrics, BuilderApiServer, InsertMetering,
+    BuilderApiImpl, BuilderApiMetrics, BuilderApiServer, InsertMetering, InsertRejectionClass,
     MAX_VALIDATED_INSERT_BATCH, REJECTED_INSERT_CAPACITY, REJECTED_INSERT_TTL,
     is_already_imported_rejection,
 };
