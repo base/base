@@ -26,7 +26,10 @@ pub mod witness;
 pub use config::{BaseEthConfigApiServer, BaseEthConfigHandler};
 pub use engine::{BaseEngineApi, BaseEngineApiServer, ENGINE_CAPABILITIES};
 pub use error::{BaseEthApiError, BaseInvalidTransactionError, SequencerClientError};
-pub use eth::{BaseEthApi, BaseEthApiBuilder, BaseReceiptBuilder, BaseTimeCache, RethFeeHistory};
+pub use eth::{
+    BaseEthApi, BaseEthApiBuilder, BaseReceiptBuilder, BaseTimeCache, MaskPrecompiles,
+    MaskedPrecompiles, RethFeeHistory,
+};
 pub use metrics::{DebugApiExtMetrics, DebugApis, EthApiExtMetrics, SequencerMetrics};
 pub use miner::MinerApiExtServer;
 pub use sequencer::{SequencerClient, SequencerClientInner};

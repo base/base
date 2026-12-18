@@ -290,7 +290,7 @@ async fn skipped_cold() -> Result<()> {
     // Enough for dispatch and a warm SLOAD, but less than the cold surcharge.
     let limit = |entries: u64| {
         let (intrinsic, floor) = evm2::ethereum::intrinsic_and_floor_gas(
-            &version,
+            version,
             ALICE,
             TxKind::Call(REGISTRY),
             &input,
@@ -449,7 +449,7 @@ async fn replay_validation_error() -> Result<()> {
     let metered = simulate(&client, &request, &overrides, "0x1").await?;
     let version = Version::base(SpecId::from(BaseSpecId::new(BaseUpgrade::Cobalt)));
     let (intrinsic, floor) = evm2::ethereum::intrinsic_and_floor_gas(
-        &version,
+        version,
         ALICE,
         TxKind::Call(BOB),
         &Bytes::new(),

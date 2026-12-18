@@ -257,6 +257,16 @@ fn pre_execution_error(error: HandlerError) -> BlockExecutionError {
 
 /// Maps a transaction's execution error onto Reth's block-execution errors, keeping invalid
 /// transactions classifiable through [`reth_evm::InvalidTxError`].
+///
+/// Pool transactions that fail with [`BlockValidationError::InvalidTx`] are skipped by the payload
+/// builder rather than aborting block construction:
+/// - `HandlerError::Database` is classified by `DatabaseError::is_fatal()`: provider/state-read
+///   failures set `fatal == true` and stay [`InternalBlockExecutionError::EVM`]; non-fatal database
+///   errors are reserved by EVM2 for invalid block inputs such as BAL mismatches
+///   ([`BlockValidationError::EVM`]).
+/// - `HandlerError::Fatal` (e.g., host storage faults, `TxBaseError::FatalStorage`, or fatal
+///   precompile faults) and `HandlerError::WrongTransactionType` are never caused by valid pool
+///   input and remain [`InternalBlockExecutionError::EVM`].
 fn transaction_error(error: HandlerError, hash: B256) -> BlockExecutionError {
     if let Some(&BlockGasLimitExceeded { transaction_gas_limit, block_available_gas }) =
         error.external_ref()
@@ -312,4 +322,123 @@ fn simulation_encoded_2718(tx: &BaseTxEnvelope) -> Vec<u8> {
         BaseTxEnvelope::Base(_) | BaseTxEnvelope::Deposit(_) => return tx.encoded_2718(),
     };
     priced.encoded_2718()
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_primitives::U256;
+    use base_common_evm2::DaFootprintAboveGasLimit;
+    use evm2::DatabaseError;
+
+    use super::*;
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("test db error")]
+    struct TestDbError;
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("bad payer signature")]
+    struct TestBaseTxRejection;
+
+    #[test]
+    fn transaction_error_maps_pool_invalid_txs_to_invalid_tx() {
+        let hash = B256::repeat_byte(0x11);
+        let cases = [
+            HandlerError::InsufficientFunds { balance: U256::ZERO, fee: U256::from(100) },
+            HandlerError::external(DaFootprintAboveGasLimit {
+                transaction_da_footprint: 50_000,
+                available_block_da_footprint: 21_000,
+            }),
+            HandlerError::IntrinsicGasTooLow { required: 21_000, got: 10_000 },
+            HandlerError::TxGasLimitGreaterThanCap { gas_limit: 30_000_000, cap: 16_777_216 },
+            HandlerError::UnsupportedTransactionType(99),
+            HandlerError::external(TestBaseTxRejection),
+            HandlerError::InvalidNonce { expected: 5, got: 4 },
+        ];
+
+        for err in cases {
+            let mapped = transaction_error(err, hash);
+            assert!(
+                matches!(mapped, BlockExecutionError::Validation(BlockValidationError::InvalidTx { hash: h, .. }) if h == hash),
+                "expected InvalidTx, got {mapped:?}"
+            );
+        }
+
+        // Verify InvalidTxError classification helpers used by the payload builder.
+        let BlockExecutionError::Validation(BlockValidationError::InvalidTx { error, .. }) =
+            transaction_error(HandlerError::InvalidNonce { expected: 5, got: 4 }, hash)
+        else {
+            panic!("expected InvalidTx");
+        };
+        assert!(error.is_nonce_too_low());
+
+        let BlockExecutionError::Validation(BlockValidationError::InvalidTx { error, .. }) =
+            transaction_error(
+                HandlerError::TxGasLimitGreaterThanCap { gas_limit: 30_000_000, cap: 16_777_216 },
+                hash,
+            )
+        else {
+            panic!("expected InvalidTx");
+        };
+        assert!(error.is_gas_limit_too_high());
+
+        let BlockExecutionError::Validation(BlockValidationError::InvalidTx { error, .. }) =
+            transaction_error(
+                HandlerError::IntrinsicGasTooLow { required: 21_000, got: 10_000 },
+                hash,
+            )
+        else {
+            panic!("expected InvalidTx");
+        };
+        assert!(error.is_gas_limit_too_low());
+    }
+
+    #[test]
+    fn transaction_error_classifies_block_gas_database_and_fatal_errors() {
+        let hash = B256::repeat_byte(0x22);
+
+        let block_gas = transaction_error(
+            HandlerError::external(BlockGasLimitExceeded {
+                transaction_gas_limit: 100,
+                block_available_gas: 50,
+            }),
+            hash,
+        );
+        assert!(matches!(
+            block_gas,
+            BlockExecutionError::Validation(
+                BlockValidationError::TransactionGasLimitMoreThanAvailableBlockGas {
+                    transaction_gas_limit: 100,
+                    block_available_gas: 50,
+                }
+            )
+        ));
+
+        let fatal_db =
+            transaction_error(HandlerError::Database(DatabaseError::new(TestDbError, true)), hash);
+        assert!(matches!(
+            fatal_db,
+            BlockExecutionError::Internal(InternalBlockExecutionError::EVM { hash: h, .. }) if h == hash
+        ));
+
+        let non_fatal_db =
+            transaction_error(HandlerError::Database(DatabaseError::new(TestDbError, false)), hash);
+        assert!(matches!(
+            non_fatal_db,
+            BlockExecutionError::Validation(BlockValidationError::EVM { hash: h, .. }) if h == hash
+        ));
+
+        let fatal = transaction_error(HandlerError::Fatal(AnyError::new(TestDbError)), hash);
+        assert!(matches!(
+            fatal,
+            BlockExecutionError::Internal(InternalBlockExecutionError::EVM { hash: h, .. }) if h == hash
+        ));
+
+        let wrong_type =
+            transaction_error(HandlerError::WrongTransactionType { expected: 0x7b }, hash);
+        assert!(matches!(
+            wrong_type,
+            BlockExecutionError::Internal(InternalBlockExecutionError::EVM { hash: h, .. }) if h == hash
+        ));
+    }
 }
