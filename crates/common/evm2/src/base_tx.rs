@@ -210,16 +210,22 @@ impl TxBaseHandler {
         outcome.map_err(Self::reject)
     }
 
-    /// Publishes the resolved sender as `tx.origin` and bumps its protocol nonce (for
+    /// Touches the sender, publishes it as `tx.origin`, and bumps its protocol nonce (for
     /// `nonce_key == 0`). Runs for every executed transaction, whether or not fees are charged,
     /// and for simulations, so their `calls` observe the nonce bump and the real origin.
+    ///
+    /// Other transaction types always touch their sender by bumping its nonce and charging it the
+    /// fee, but a sponsored Base transaction on a 2D or nonce-free channel does neither. Touching
+    /// the sender here matches REVM and clears it at commit if it is empty (EIP-161).
     fn consume_sender_nonce(
         host: &mut Evm<'_, BaseEvmTypes>,
         outcome: &TxBaseOutcome,
     ) -> HandlerResult<()> {
         host.tx_env_mut().origin = outcome.sender;
+        let mut sender = host.state_mut().account(&outcome.sender)?;
+        sender.touch();
         if outcome.bump_protocol_nonce {
-            host.state_mut().account(&outcome.sender)?.bump_nonce();
+            sender.bump_nonce();
         }
         Ok(())
     }
