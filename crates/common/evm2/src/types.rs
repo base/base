@@ -2,9 +2,32 @@
 
 use alloy_primitives::U256;
 use base_common_l1_fees::L1FeeParams;
-use evm2::{BaseEvmConfigSelector, Evm, EvmTypesHost};
+use evm2::{BaseEvmConfigSelector, Evm, EvmTypes, EvmTypesHost};
 
 use crate::{BaseSpecId, BaseTxEnvelope};
+
+/// Transaction-result extension that reports metered gas for builder telemetry.
+pub trait MeteredGasReport {
+    /// Returns `(metered_gas_used, payer_auth_gas_reserved)` when execution recorded metered gas.
+    fn metered_gas(&self) -> Option<(u64, Option<u64>)>;
+}
+
+impl MeteredGasReport for BaseTxResultExt {
+    fn metered_gas(&self) -> Option<(u64, Option<u64>)> {
+        self.metered_gas_used.map(|gas_used| (gas_used, self.payer_auth_gas_reserved))
+    }
+}
+
+impl MeteredGasReport for () {
+    fn metered_gas(&self) -> Option<(u64, Option<u64>)> {
+        None
+    }
+}
+
+/// [`EvmTypes`] family whose transaction-result extension implements [`MeteredGasReport`].
+pub trait MeteredGasEvmTypes: EvmTypes<TxResultExt: MeteredGasReport> {}
+
+impl<T: EvmTypes<TxResultExt: MeteredGasReport>> MeteredGasEvmTypes for T {}
 
 /// Base's EVM2 execution type family.
 ///

@@ -6,7 +6,7 @@ use alloy_rpc_types::state::StateOverride;
 use base_common_consensus::TxBaseConstants;
 use base_common_precompiles::NonceManagerStorage;
 use base_common_rpc_types::{BaseRpcTypes, TxBaseNonce};
-use jsonrpsee_types::{ErrorObjectOwned, error::INVALID_PARAMS_CODE};
+use jsonrpsee_types_reth::{ErrorObjectOwned, error::INVALID_PARAMS_CODE};
 use reth_provider::StateProvider;
 use reth_rpc_eth_api::helpers::{EthState, FullEthApi};
 use reth_rpc_eth_types::EthApiError;

@@ -56,6 +56,9 @@ tokio-util.workspace = true
 serde = { workspace = true, features = ["derive"] }
 figment = { workspace = true, features = ["env", "toml"] }
 
+[build-dependencies]
+reth-node-version-build.workspace = true
+
 [dev-dependencies]
 url.workspace = true
 rstest.workspace = true

@@ -6,7 +6,7 @@ use alloy_eips::eip4788::{BEACON_ROOTS_ADDRESS, BEACON_ROOTS_CODE};
 use alloy_genesis::GenesisAccount;
 use alloy_primitives::{B256, Bytes, U256, bytes, keccak256};
 use base_common_consensus::Predeploys;
-use base_common_evm::L1BlockInfo;
+use base_common_evm2::L1Block;
 use base_common_rpc_types::BaseTransactionRequest;
 use base_execution_chainspec::BaseChainSpec;
 use base_node_runner::test_utils::TestHarness;
@@ -143,7 +143,7 @@ async fn simulation_da_footprint_scales_with_calldata() -> eyre::Result<()> {
         .await?;
     let client = harness.rpc_client()?;
     let mut scalars = [0u8; 32];
-    scalars[L1BlockInfo::DA_FOOTPRINT_GAS_SCALAR_OFFSET..][..2]
+    scalars[L1Block::DA_FOOTPRINT_GAS_SCALAR_OFFSET..][..2]
         .copy_from_slice(&DA_FOOTPRINT_GAS_SCALAR.to_be_bytes());
     let large_input: Bytes = (0..64u8).flat_map(|i| keccak256([i]).0).collect();
     let call = |input: Bytes| {
@@ -161,7 +161,7 @@ async fn simulation_da_footprint_scales_with_calldata() -> eyre::Result<()> {
         "blockStateCalls": [
             {
                 "stateOverrides": { (Predeploys::L1_BLOCK_INFO.to_string()): { "stateDiff": {
-                    (B256::from(L1BlockInfo::DA_FOOTPRINT_GAS_SCALAR_SLOT).to_string()): B256::from(scalars)
+                    (B256::from(L1Block::OPERATOR_FEE_SCALARS_SLOT).to_string()): B256::from(scalars)
                 } } },
                 "calls": [call(Bytes::new())]
             },

@@ -2,19 +2,18 @@
 
 use core::convert::Infallible;
 
-use alloy_consensus::{SignableTransaction, error::ValueError};
-use alloy_evm::{
-    EvmEnv,
-    env::BlockEnvironment,
-    rpc::{EthTxEnvError, TryIntoTxEnv},
-};
+use alloy_consensus::{SignableTransaction, error::ValueError, transaction::Recovered};
 use alloy_network::TxSigner;
 use alloy_primitives::{Address, Bytes};
 use alloy_signer::Signature;
 use base_common_consensus::{BaseTransactionInfo, BaseTxEnvelope};
-use base_common_evm::BaseTransaction as BaseRevm;
-use reth_rpc_convert::{FromConsensusTx, SignTxRequestError, SignableTxRequest, TryIntoSimTx};
-use revm::context::TxEnv;
+use base_common_evm2::BaseTxEnvelope as BaseTxEnv;
+use evm2::ethereum::TxEnvelope as Evm2TxEnvelope;
+use reth_evm::EvmEnv;
+use reth_rpc_convert::{
+    EthTxEnvError, FromConsensusTx, SignTxRequestError, SignableTxRequest, TryIntoSimTx,
+    TryIntoTxEnv,
+};
 
 use crate::{
     BaseHeaderResponse, BaseLogResponse, BaseTransactionReceipt, BaseTransactionRequest,
@@ -62,34 +61,43 @@ pub enum BaseTxEnvError {
     TxBaseUnsupported,
 }
 
-impl<Spec, Block: BlockEnvironment> TryIntoTxEnv<BaseRevm<TxEnv>, Spec, Block>
-    for BaseTransactionRequest
-{
+/// Requests on the standard call paths carry no signed EIP-2718 encoding, so the
+/// transaction environment holds empty enveloped bytes: the L1 data and operator
+/// fees price as zero, as they do for `eth_call` on every OP-stack client.
+impl<Env: EvmEnv> TryIntoTxEnv<Recovered<BaseTxEnv>, Env> for BaseTransactionRequest {
     type Err = BaseTxEnvError;
 
-    fn try_into_tx_env(self, evm_env: &EvmEnv<Spec, Block>) -> Result<BaseRevm<TxEnv>, Self::Err> {
+    fn try_into_tx_env(self, evm_env: &Env) -> Result<Recovered<BaseTxEnv>, Self::Err> {
         if self.as_base_tx().is_some() {
             return Err(BaseTxEnvError::TxBaseUnsupported);
         }
         let max_fee_per_gas = self.as_ref().max_fee_per_gas;
-        let mut base: TxEnv = self.as_ref().clone().try_into_tx_env(evm_env)?;
+        let max_priority_fee_per_gas = self.as_ref().max_priority_fee_per_gas;
+        let (mut tx, caller) = self.as_ref().clone().try_into_tx_env(evm_env)?.into_parts();
         // The standard conversion prices an EIP-1559 request at its effective gas price.
         // Keep the fee cap as the price instead, as a signed transaction carries it, so the
         // gas the sender can afford is bounded by `gas * maxFeePerGas + value`, the same
         // balance the transaction pool requires. The EVM still charges
-        // `min(maxFeePerGas, baseFee + maxPriorityFeePerGas)`; a missing tip is zero, since
-        // revm would otherwise charge the full cap.
-        if let Some(max_fee_per_gas) = max_fee_per_gas {
-            base.gas_price = max_fee_per_gas;
-            base.gas_priority_fee.get_or_insert(0);
+        // `min(maxFeePerGas, baseFee + maxPriorityFeePerGas)`; a missing tip is zero.
+        if let Some(fee_cap) = max_fee_per_gas {
+            let tip = max_priority_fee_per_gas.unwrap_or(0);
+            match &mut tx {
+                Evm2TxEnvelope::Eip1559(inner) => {
+                    inner.max_fee_per_gas = fee_cap;
+                    inner.max_priority_fee_per_gas = tip;
+                }
+                Evm2TxEnvelope::Eip4844(inner) => {
+                    inner.as_mut().max_fee_per_gas = fee_cap;
+                    inner.as_mut().max_priority_fee_per_gas = tip;
+                }
+                Evm2TxEnvelope::Eip7702(inner) => {
+                    inner.max_fee_per_gas = fee_cap;
+                    inner.max_priority_fee_per_gas = tip;
+                }
+                Evm2TxEnvelope::Legacy(_) | Evm2TxEnvelope::Eip2930(_) => {}
+            }
         }
-        Ok(BaseRevm {
-            base,
-            enveloped_tx: Some(Bytes::new()),
-            enveloped_tx_fastlz_size: None,
-            deposit: Default::default(),
-            base_tx: None,
-        })
+        Ok(Recovered::new_unchecked(BaseTxEnv::Standard { tx, enveloped: Bytes::new() }, caller))
     }
 }
 
@@ -133,9 +141,11 @@ impl SignableTxRequest<BaseTxEnvelope> for BaseTransactionRequest {
 
 #[cfg(test)]
 mod tests {
+    use alloy_consensus::Transaction as _;
     use alloy_primitives::address;
     use base_common_consensus::{TxBaseConstants, TxBaseSigned, TxBaseStructuralError};
-    use revm::context_interface::Transaction as RevmTransaction;
+    use base_common_evm2::TxBaseSimulationMode;
+    use reth_evm_ethereum::EthEvmEnv;
     use serde_json::json;
 
     use super::*;
@@ -149,13 +159,14 @@ mod tests {
     const SENDER: Address = address!("0x00000000000000000000000000000000000000a1");
     const FROM: Address = address!("0x00000000000000000000000000000000000000c3");
 
-    fn sim_tx(request: serde_json::Value) -> BaseRevm<TxEnv> {
+    fn sim_tx(request: serde_json::Value) -> Recovered<BaseTxEnv> {
         let req: BaseTransactionRequest = serde_json::from_value(request).expect("valid request");
-        req.to_base_tx_simulation_tx(CHAIN_ID, GAS_CAP).expect("simulation tx")
+        req.to_base_tx_simulation_tx(CHAIN_ID, GAS_CAP, TxBaseSimulationMode::Estimate)
+            .expect("simulation tx")
     }
 
-    fn signed(tx: &BaseRevm<TxEnv>) -> &TxBaseSigned {
-        &tx.base_tx.as_ref().expect("base_tx parts").signed
+    fn signed(tx: &Recovered<BaseTxEnv>) -> &TxBaseSigned {
+        &tx.inner().as_base_tx().expect("base_tx parts").signed
     }
 
     /// Builds a hex (`0x`-prefixed) authentication blob: an optional 20-byte
@@ -169,48 +180,57 @@ mod tests {
         alloy_primitives::hex::encode_prefixed(v)
     }
 
+    fn standard_tx_env(request: serde_json::Value) -> Result<Recovered<BaseTxEnv>, BaseTxEnvError> {
+        let request: BaseTransactionRequest = serde_json::from_value(request).unwrap();
+        request.try_into_tx_env(&EthEvmEnv::<base_common_evm2::BaseEvmTypes>::default())
+    }
+
     /// The standard call paths cannot represent Base transaction fields, so they reject
     /// the request instead of silently dropping them.
     #[test]
     fn standard_tx_env_rejects_base_tx_request() {
-        let env = EvmEnv::<revm::primitives::hardfork::SpecId>::default();
-        let request: BaseTransactionRequest =
-            serde_json::from_value(json!({ "sender": SENDER, "calls": [] })).unwrap();
         assert!(matches!(
-            TryIntoTxEnv::<BaseRevm<TxEnv>, _, _>::try_into_tx_env(request, &env),
+            standard_tx_env(json!({ "sender": SENDER, "calls": [] })),
             Err(BaseTxEnvError::TxBaseUnsupported)
         ));
-        let plain: BaseTransactionRequest =
-            serde_json::from_value(json!({ "from": FROM, "to": SENDER })).unwrap();
-        let tx = TryIntoTxEnv::<BaseRevm<TxEnv>, _, _>::try_into_tx_env(plain, &env).unwrap();
-        assert!(tx.base_tx.is_none());
+    }
+
+    /// A plain request becomes a standard transaction from the requested caller,
+    /// with empty enveloped bytes so it is exempt from the L1 data fee.
+    #[test]
+    fn standard_tx_env_is_an_l1_fee_exempt_standard_tx() {
+        let tx = standard_tx_env(json!({ "from": FROM, "to": SENDER })).unwrap();
+        assert_eq!(tx.signer(), FROM);
+        assert!(tx.inner().as_standard().is_some());
+        assert_eq!(tx.inner().to(), Some(SENDER));
+        assert_eq!(tx.inner().enveloped(), Some(&Bytes::new()));
     }
 
     /// An EIP-1559 request keeps its fee cap as the price, which bounds the gas the sender
     /// can afford, while the EVM charges base fee + tip, or the base fee when no tip is given.
     #[test]
     fn standard_tx_env_keeps_the_fee_cap_as_price() {
-        let mut env = EvmEnv::<revm::primitives::hardfork::SpecId>::default();
-        env.block_env.basefee = 7;
+        let mut env = EthEvmEnv::<base_common_evm2::BaseEvmTypes>::default();
+        env.block_env_mut().basefee = alloy_primitives::U256::from(7);
         let convert = |request: serde_json::Value| {
             let request: BaseTransactionRequest = serde_json::from_value(request).unwrap();
-            TryIntoTxEnv::<BaseRevm<TxEnv>, _, _>::try_into_tx_env(request, &env).unwrap()
+            request.try_into_tx_env(&env).unwrap()
         };
 
         let tx = convert(
             json!({ "to": SENDER, "maxFeePerGas": "0x100", "maxPriorityFeePerGas": "0x2" }),
         );
-        assert_eq!(tx.base.gas_price, 0x100);
-        assert_eq!(RevmTransaction::effective_gas_price(&tx, 7), 9);
+        assert_eq!(tx.inner().max_fee_per_gas(), 0x100);
+        assert_eq!(tx.inner().effective_gas_price(Some(7)), 9);
 
         let tx = convert(json!({ "to": SENDER, "maxFeePerGas": "0x100" }));
-        assert_eq!(tx.base.gas_price, 0x100);
-        assert_eq!(RevmTransaction::effective_gas_price(&tx, 7), 7);
+        assert_eq!(tx.inner().max_fee_per_gas(), 0x100);
+        assert_eq!(tx.inner().effective_gas_price(Some(7)), 7);
 
         // A legacy gas price is unchanged.
         let tx = convert(json!({ "to": SENDER, "gasPrice": "0x10" }));
-        assert_eq!(tx.base.gas_price, 0x10);
-        assert_eq!(RevmTransaction::effective_gas_price(&tx, 7), 0x10);
+        assert_eq!(tx.inner().max_fee_per_gas(), 0x10);
+        assert_eq!(tx.inner().effective_gas_price(Some(7)), 0x10);
     }
 
     #[test]
@@ -304,7 +324,7 @@ mod tests {
         }))
         .expect("valid request");
         assert_eq!(
-            req.to_base_tx_simulation_tx(CHAIN_ID, GAS_CAP).err(),
+            req.to_base_tx_simulation_tx(CHAIN_ID, GAS_CAP, TxBaseSimulationMode::Estimate).err(),
             Some(TxBaseSimulationRequestError::Structural(
                 TxBaseStructuralError::MalformedSenderAuth
             )),
@@ -320,7 +340,7 @@ mod tests {
         }))
         .expect("valid request");
         assert_eq!(
-            req.to_base_tx_simulation_tx(CHAIN_ID, GAS_CAP).err(),
+            req.to_base_tx_simulation_tx(CHAIN_ID, GAS_CAP, TxBaseSimulationMode::Estimate).err(),
             Some(TxBaseSimulationRequestError::SenderFromMismatch),
             "a `from`/`sender` mismatch is rejected rather than guessing the account",
         );
@@ -347,7 +367,7 @@ mod tests {
         let req: BaseTransactionRequest =
             serde_json::from_value(json!({ "calls": [] })).expect("valid request");
         assert_eq!(
-            req.to_base_tx_simulation_tx(CHAIN_ID, GAS_CAP).err(),
+            req.to_base_tx_simulation_tx(CHAIN_ID, GAS_CAP, TxBaseSimulationMode::Estimate).err(),
             Some(TxBaseSimulationRequestError::MissingSender),
             "a Base transaction request with no account is rejected",
         );
@@ -366,7 +386,8 @@ mod tests {
             }))
             .expect("valid request");
             assert_eq!(
-                req.to_base_tx_simulation_tx(CHAIN_ID, GAS_CAP).err(),
+                req.to_base_tx_simulation_tx(CHAIN_ID, GAS_CAP, TxBaseSimulationMode::Estimate)
+                    .err(),
                 Some(TxBaseSimulationRequestError::Structural(
                     TxBaseStructuralError::MalformedSenderAuth
                 )),
@@ -384,7 +405,7 @@ mod tests {
         }))
         .expect("valid request");
         assert_eq!(
-            req.to_base_tx_simulation_tx(CHAIN_ID, GAS_CAP).err(),
+            req.to_base_tx_simulation_tx(CHAIN_ID, GAS_CAP, TxBaseSimulationMode::Estimate).err(),
             Some(TxBaseSimulationRequestError::Structural(
                 TxBaseStructuralError::MalformedSenderAuth
             )),
@@ -403,7 +424,7 @@ mod tests {
         }))
         .expect("valid request");
         assert_eq!(
-            req.to_base_tx_simulation_tx(CHAIN_ID, GAS_CAP).err(),
+            req.to_base_tx_simulation_tx(CHAIN_ID, GAS_CAP, TxBaseSimulationMode::Estimate).err(),
             Some(TxBaseSimulationRequestError::Structural(
                 TxBaseStructuralError::MalformedPayerAuth
             )),
@@ -425,7 +446,8 @@ mod tests {
             }))
             .expect("valid request");
             assert_eq!(
-                req.to_base_tx_simulation_tx(CHAIN_ID, GAS_CAP).err(),
+                req.to_base_tx_simulation_tx(CHAIN_ID, GAS_CAP, TxBaseSimulationMode::Estimate)
+                    .err(),
                 Some(TxBaseSimulationRequestError::Structural(
                     TxBaseStructuralError::MalformedPayerAuth
                 )),
@@ -491,7 +513,7 @@ mod tests {
         }))
         .expect("valid request");
         assert_eq!(
-            req.to_base_tx_simulation_tx(CHAIN_ID, GAS_CAP).err(),
+            req.to_base_tx_simulation_tx(CHAIN_ID, GAS_CAP, TxBaseSimulationMode::Estimate).err(),
             Some(TxBaseSimulationRequestError::Structural(
                 TxBaseStructuralError::MalformedSenderAuth
             )),
@@ -505,7 +527,7 @@ mod tests {
         }))
         .expect("valid request");
         assert_eq!(
-            req.to_base_tx_simulation_tx(CHAIN_ID, GAS_CAP).err(),
+            req.to_base_tx_simulation_tx(CHAIN_ID, GAS_CAP, TxBaseSimulationMode::Estimate).err(),
             Some(TxBaseSimulationRequestError::UnrecognizedPayerAuthenticator),
         );
     }
@@ -525,7 +547,7 @@ mod tests {
         }))
         .expect("valid request");
         assert_eq!(
-            req.to_base_tx_simulation_tx(CHAIN_ID, GAS_CAP).err(),
+            req.to_base_tx_simulation_tx(CHAIN_ID, GAS_CAP, TxBaseSimulationMode::Estimate).err(),
             Some(TxBaseSimulationRequestError::UnrecognizedPayerAuthenticator),
             "an unrecognized payer authenticator selector is rejected rather than priced",
         );

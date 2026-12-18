@@ -13,9 +13,9 @@ use base_common_rpc_types_engine::{
     BaseExecutionPayloadV4, BasePayloadAttributes, ExecutionData,
 };
 use base_execution_payload_builder::Attributes;
-use jsonrpsee::proc_macros::rpc;
-use jsonrpsee_core::{RpcResult, server::RpcModule};
-use jsonrpsee_types::{
+use jsonrpsee_core_reth::{RpcResult, server::RpcModule};
+use jsonrpsee_reth::proc_macros::rpc;
+use jsonrpsee_types_reth::{
     ErrorObjectOwned,
     error::{INVALID_PARAMS_CODE, INVALID_PARAMS_MSG},
 };
@@ -53,8 +53,7 @@ pub const ENGINE_CAPABILITIES: &[&str] = &[
 ///
 /// This follows the Base specs that can be found at:
 /// <https://specs.base.org/protocol/execution#engine-api>
-#[cfg_attr(not(feature = "client"), rpc(server, namespace = "engine"), server_bounds(Engine::PayloadAttributes: jsonrpsee::core::DeserializeOwned))]
-#[cfg_attr(feature = "client", rpc(server, client, namespace = "engine", client_bounds(Engine::PayloadAttributes: jsonrpsee::core::Serialize + Clone), server_bounds(Engine::PayloadAttributes: jsonrpsee::core::DeserializeOwned)))]
+#[rpc(server, namespace = "engine", server_bounds(Engine::PayloadAttributes: jsonrpsee_reth::core::DeserializeOwned))]
 pub trait BaseEngineApi<Engine: EngineTypes> {
     /// Sends the given payload to the execution layer client, as specified for the Shanghai fork.
     ///
@@ -278,7 +277,6 @@ where
     }
 }
 
-#[async_trait::async_trait]
 impl<Provider, EngineT, Pool, Validator, ChainSpec> BaseEngineApiServer<EngineT>
     for BaseEngineApi<Provider, EngineT, Pool, Validator, ChainSpec>
 where
@@ -303,7 +301,7 @@ where
         trace!(target: "rpc::engine", "Serving engine_newPayloadV3");
         let payload = ExecutionData::v3(payload, versioned_hashes, parent_beacon_block_root);
 
-        Ok(self.inner.new_payload_v3_metered(payload).await?)
+        self.inner.new_payload_v3_metered(payload).await
     }
 
     async fn new_payload_v4(
@@ -321,7 +319,7 @@ where
             execution_requests,
         );
 
-        Ok(self.inner.new_payload_v4_metered(payload).await?)
+        self.inner.new_payload_v4_metered(payload).await
     }
 
     #[instrument(
