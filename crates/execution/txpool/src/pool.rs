@@ -163,7 +163,7 @@ enum RemoveMode {
 
 /// Test hooks for pausing pool maintenance at deterministic points.
 #[cfg(test)]
-pub mod test_utils {
+pub(crate) mod test_utils {
     use std::{
         sync::{Condvar, Mutex},
         time::{Duration, Instant},
@@ -279,6 +279,8 @@ pub struct BaseTransactionPool<
     /// is not ranked stale while maintenance waits for that lock.
     validity_base_fee: Arc<AtomicU64>,
     #[cfg(test)]
+    fee_update_lanes_visited: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
     fee_update_pause: Arc<test_utils::FeeUpdatePause>,
     #[cfg(test)]
     fee_sync_boundary_pause: Arc<test_utils::FeeUpdatePause>,
@@ -322,6 +324,8 @@ where
             protocol_fee_update_generation: Arc::clone(&self.protocol_fee_update_generation),
             reconcile_backlog: Arc::clone(&self.reconcile_backlog),
             validity_base_fee: Arc::clone(&self.validity_base_fee),
+            #[cfg(test)]
+            fee_update_lanes_visited: Arc::clone(&self.fee_update_lanes_visited),
             #[cfg(test)]
             fee_update_pause: Arc::clone(&self.fee_update_pause),
             #[cfg(test)]
@@ -381,6 +385,8 @@ where
             reconcile_backlog: Arc::default(),
             validity_base_fee: Arc::new(AtomicU64::new(initial_base_fee)),
             #[cfg(test)]
+            fee_update_lanes_visited: Arc::default(),
+            #[cfg(test)]
             fee_update_pause: Arc::default(),
             #[cfg(test)]
             fee_sync_boundary_pause: Arc::default(),
@@ -422,8 +428,8 @@ where
     /// base fee it observed.
     ///
     /// The work follows the lane indexes: lanes ahead of state, plus, only when
-    /// the fee falls, the validity pool's fee-drop recheck lanes. No queued
-    /// transaction is scanned.
+    /// the fee falls, validity lanes whose owner flagged a fee-blocked standard
+    /// transaction at their anchor. No queued transaction is scanned.
     ///
     /// Runs under `protocol_admission_lock` with no lane-store lock held.
     /// Maintenance calls it after reth's update. Validity admission calls it
@@ -794,6 +800,8 @@ where
             let entry = targets.entry(lane_id).or_default();
             *entry = (*entry).max(nonce);
         }
+        #[cfg(test)]
+        self.fee_update_lanes_visited.fetch_add(targets.len(), Ordering::Relaxed);
         let mut discarded = Vec::new();
         for (lane_id, nonce) in targets {
             let (cursor, shared) = {
@@ -818,6 +826,7 @@ where
                 self.standard_pending_end(lane_id, state_nonce),
             );
             if target == cursor {
+                self.refresh_fee_drop_recheck_lane(lane_id);
                 continue;
             }
             let mut validity = self.validity.pool.write();
@@ -825,6 +834,7 @@ where
             self.publish_lane_update(&self.validity, &update);
             drop(validity);
             discarded.extend(update.discarded);
+            self.refresh_fee_drop_recheck_lane(lane_id);
         }
         discarded
     }
@@ -1928,10 +1938,11 @@ where
                         }
                     }
                     PoolStore::Validity => {
-                        if let Some(lane_id) =
-                            lane_id.filter(|lane_id| self.standard_store_holds_lane(*lane_id))
-                        {
-                            self.validity.pool.write().mark_shared_lane(lane_id);
+                        if let Some(lane_id) = lane_id {
+                            if self.standard_store_holds_lane(lane_id) {
+                                self.validity.pool.write().mark_shared_lane(lane_id);
+                            }
+                            self.refresh_fee_drop_recheck_lane(lane_id);
                         }
                     }
                     PoolStore::Protocol => {}
@@ -2114,6 +2125,40 @@ where
             return;
         }
         self.validity.pool.write().mark_shared_lane(lane_id);
+    }
+
+    /// Recomputes whether `lane_id` belongs in the fee-drop recheck index:
+    /// its validity lane is queued-only at `cursor.state_nonce`, and the
+    /// standard store holds a consecutive transaction there whose fee cap is
+    /// below the current pending base fee. Runs under `protocol_admission_lock`.
+    fn refresh_fee_drop_recheck_lane(&self, lane_id: LaneId) {
+        if !lane_id.1.is_zero() {
+            return;
+        }
+        let Some(cursor) = self.validity.pool.read().lane_cursor(&lane_id) else {
+            return;
+        };
+        let sender = lane_id.0;
+        let pending_base_fee = self.protocol_pool.block_info().pending_basefee;
+        let eligible = self
+            .protocol_pool
+            .get_transaction_by_sender_and_nonce(sender, cursor.state_nonce)
+            .is_some()
+            && self
+                .protocol_pool
+                .get_highest_consecutive_transaction_by_sender(sender, cursor.state_nonce)
+                .is_some_and(|head| head.max_fee_per_gas() < u128::from(pending_base_fee));
+        self.validity.pool.write().set_fee_drop_recheck_eligible(&lane_id, eligible);
+    }
+
+    #[cfg(test)]
+    fn reset_fee_update_lanes_visited(&self) {
+        self.fee_update_lanes_visited.store(0, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    fn fee_update_lanes_visited(&self) -> usize {
+        self.fee_update_lanes_visited.load(Ordering::Relaxed)
     }
 
     /// Whether the standard store owning `lane_id` holds any transaction in it.
@@ -7606,7 +7651,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn base_fee_drop_promotes_only_lanes_with_a_standard_predecessor() {
+    async fn base_fee_drop_keeps_unaffected_validity_lanes_unchanged() {
         let (pool, client) = build_integration_pool();
         let parked = funded_signer(&client);
         let (standard0, promoted_validity) =
@@ -7619,6 +7664,31 @@ mod tests {
         assert!(is_pending(&pool, standard0));
         assert!(is_pending(&pool, promoted_validity));
         assert!(is_queued(&pool, gapped_validity));
+    }
+
+    #[tokio::test]
+    async fn base_fee_update_rechecks_only_affected_lanes() {
+        let (pool, client) = build_integration_pool();
+        let parked = funded_signer(&client);
+        let (standard0, promoted_validity) =
+            parked_standard_run_with_validity_successor(&pool, &parked).await;
+        let mut gapped = Vec::new();
+        for _ in 0..8 {
+            let signer = funded_signer(&client);
+            gapped.push(add(&pool, validity_1559(&signer, 1, 10_000)).await);
+        }
+        for hash in &gapped {
+            assert!(is_queued(&pool, *hash));
+        }
+
+        pool.reset_fee_update_lanes_visited();
+        pool.set_block_info(BlockInfo { pending_basefee: 100, ..pool.block_info() });
+        assert!(is_pending(&pool, standard0));
+        assert!(is_pending(&pool, promoted_validity));
+        for hash in &gapped {
+            assert!(is_queued(&pool, *hash));
+        }
+        assert_eq!(pool.fee_update_lanes_visited(), 1);
     }
 
     #[tokio::test]

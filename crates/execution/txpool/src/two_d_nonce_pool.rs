@@ -73,6 +73,9 @@ struct NonceLane<T: BasePooledTx> {
     /// Length of the consecutive pending run from `next_nonce`. Kept in step
     /// by every mutation, so pending and queued splits never walk the lane.
     pending_len: u64,
+    /// Whether the owner found a fee-blocked standard transaction at this
+    /// lane's anchor that a pending-base-fee drop can move.
+    fee_drop_recheck_eligible: bool,
     transactions: BTreeMap<u64, Arc<ValidPoolTransaction<T>>>,
 }
 
@@ -91,6 +94,7 @@ impl<T: BasePooledTx> NonceLane<T> {
             next_nonce: cursor.next_nonce,
             run_bid: cursor.run_bid,
             pending_len: 0,
+            fee_drop_recheck_eligible: false,
             transactions,
         };
         lane.extend_pending_run();
@@ -764,9 +768,8 @@ pub(crate) struct TwoDNoncePool<T: BasePooledTx> {
     /// that anchor. Kept in step with `lanes` so a build never scans them.
     ahead_of_state: HashMap<LaneId, u64>,
     /// Protocol-nonce lanes whose queued members sit behind a cursor at the
-    /// canonical anchor with no pending run. A pending-base-fee drop can
-    /// promote a parked standard predecessor at that anchor without an account
-    /// change, so only these lanes need a fee-drop recheck. Kept in step with
+    /// canonical anchor with no pending run and whose owner flagged a
+    /// fee-blocked standard transaction at that anchor. Kept in step with
     /// `lanes` so a fee change never scans queued transactions.
     fee_drop_recheck_lanes: IndexSet<LaneId>,
     /// Lanes another store also holds transactions in, flagged by the owner
@@ -1448,6 +1451,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         }
         let fee_drop_recheck = self.protocol_nonce_lanes
             && lane_id.1.is_zero()
+            && lane.fee_drop_recheck_eligible
             && lane.pending_len == 0
             && lane.next_nonce == lane.state_nonce;
         if fee_drop_recheck {
@@ -2106,11 +2110,33 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     }
 
     /// Protocol-nonce lanes whose queued members wait behind a cursor at the
-    /// canonical anchor with no pending run. Only a pending-base-fee change can
-    /// promote a standard predecessor at that anchor without another trigger,
-    /// so a fee drop rechecks these lanes instead of scanning queued transactions.
+    /// canonical anchor with no pending run and whose owner flagged a
+    /// fee-blocked standard transaction at that anchor. A fee drop rechecks
+    /// these lanes instead of scanning queued transactions.
     pub(crate) fn lanes_awaiting_base_fee_recheck(&self) -> impl Iterator<Item = LaneId> + '_ {
         self.fee_drop_recheck_lanes.iter().copied()
+    }
+
+    /// Flags whether a fee-blocked standard transaction sits at `lane_id`'s
+    /// anchor. Only a lane that is also queued-only enters the fee-drop index.
+    pub(crate) fn set_fee_drop_recheck_eligible(&mut self, lane_id: &LaneId, eligible: bool) {
+        let recheck = {
+            let Some(lane) = self.lanes.get_mut(lane_id) else { return };
+            if lane.fee_drop_recheck_eligible == eligible {
+                return;
+            }
+            lane.fee_drop_recheck_eligible = eligible;
+            self.protocol_nonce_lanes
+                && lane_id.1.is_zero()
+                && eligible
+                && lane.pending_len == 0
+                && lane.next_nonce == lane.state_nonce
+        };
+        if recheck {
+            self.fee_drop_recheck_lanes.insert(*lane_id);
+        } else {
+            self.fee_drop_recheck_lanes.swap_remove(lane_id);
+        }
     }
 
     /// Flags `lane_id` as one another store also holds transactions in. No-op
@@ -4737,7 +4763,7 @@ mod tests {
     }
 
     #[test]
-    fn fee_drop_recheck_index_tracks_protocol_lanes_with_queued_members() {
+    fn fee_drop_recheck_index_tracks_eligible_protocol_lanes() {
         let signer = signer();
         let protocol_lane = (signer.address(), U256::ZERO);
         let channel_lane = (signer.address(), U256::from(1));
@@ -4754,8 +4780,16 @@ mod tests {
             0,
         )
         .unwrap();
+        assert!(
+            pool.lanes_awaiting_base_fee_recheck().next().is_none(),
+            "a queued-only lane without a flagged standard predecessor is not indexed"
+        );
+        pool.set_fee_drop_recheck_eligible(&protocol_lane, true);
         assert_eq!(pool.lanes_awaiting_base_fee_recheck().collect::<Vec<_>>(), vec![protocol_lane]);
         assert!(!pool.lanes_awaiting_base_fee_recheck().any(|lane| lane == channel_lane));
+        pool.set_fee_drop_recheck_eligible(&protocol_lane, false);
+        assert!(pool.lanes_awaiting_base_fee_recheck().next().is_none());
+        pool.set_fee_drop_recheck_eligible(&protocol_lane, true);
 
         // Filling the gap makes the lane pending, so it leaves the index.
         let head = valid_pool_transaction(signed_1559(&signer, 0, 1_000));
