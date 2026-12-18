@@ -694,13 +694,20 @@ fn check_no_stranding(h: &Harness) -> Result<(), TestCaseError> {
         if statically_blocked(tx) {
             continue;
         }
+        // Excused only when the account cannot cover it on top of its Ready charges and the charges
+        // of transactions that cannot run, which funding wrongly counts.
         let excused = charged(tx).into_iter().any(|account| {
-            ready_cost(account) + cost(tx, account, &env.prices) > world.account(account).balance
-                || parked.iter().any(|other| {
+            let held: U256 = parked
+                .iter()
+                .filter(|other| {
                     other.id != tx.id
                         && blocked.contains(&other.id)
                         && charged(other).contains(&account)
                 })
+                .map(|other| cost(other, account, &env.prices))
+                .sum();
+            ready_cost(account) + held + cost(tx, account, &env.prices)
+                > world.account(account).balance
         });
         if excused {
             continue;
