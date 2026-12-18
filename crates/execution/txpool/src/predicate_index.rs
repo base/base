@@ -228,8 +228,13 @@ impl<T> ParkedPredicateIndex<T> {
             // An account created in this transaction had no storage before it, so destroying it
             // cannot change a storage predicate. EIP-6780 only destroys such accounts.
             let storage_destroyed = destroyed && !account.is_created();
-            // Deleted accounts read as nonce zero, regardless of the retained account info.
-            let new_nonce = if destroyed { 0 } else { account.info.nonce };
+            // Deleted accounts read as nonce and balance zero, regardless of the retained account
+            // info. An account the EVM keeps with a balance is no longer marked as destroyed.
+            let (new_nonce, new_balance) = if destroyed {
+                (0, U256::ZERO)
+            } else {
+                (account.info.nonce, account.info.balance)
+            };
             self.wake_account(
                 &mut effects,
                 *address,
@@ -237,7 +242,7 @@ impl<T> ParkedPredicateIndex<T> {
                     old_nonce: account.original_info().nonce,
                     new_nonce,
                     old_balance: account.original_info().balance,
-                    new_balance: account.info.balance,
+                    new_balance,
                     storage_destroyed,
                 },
                 account
@@ -1118,6 +1123,42 @@ mod tests {
         assert_eq!(
             index.affected_by_state(&changed_storage(address, 2, 3)).affected_transactions.len(),
             usize::from(members)
+        );
+    }
+
+    #[rstest]
+    fn wakes_follow_committed_account_state(#[values(1, 32)] threshold: usize) {
+        let address = Address::with_last_byte(1);
+        let hash = B256::with_last_byte(1);
+        let mut index = ParkedPredicateIndex::new(threshold);
+        index.park(hash, (), balance(address, ValidityOperator::Equal, 0));
+        let mut account = Account::default();
+        account.original_info_mut().balance = U256::ONE;
+        account.info.balance = U256::ONE;
+        account.mark_selfdestruct();
+        assert_eq!(
+            index
+                .affected_by_state(&EvmState::from_iter([(address, account)]))
+                .affected_transactions,
+            vec![hash],
+        );
+    }
+
+    #[rstest]
+    fn wakes_skip_unchanged_committed_account_state(#[values(1, 32)] threshold: usize) {
+        let address = Address::with_last_byte(1);
+        let mut index = ParkedPredicateIndex::new(threshold);
+        index.park(
+            B256::with_last_byte(1),
+            (),
+            balance(address, ValidityOperator::GreaterThanOrEqual, 1),
+        );
+        let mut account = Account::default();
+        account.info.balance = U256::from(5);
+        account.mark_selfdestruct();
+        assert_eq!(
+            index.affected_by_state(&EvmState::from_iter([(address, account)])),
+            StateChangeEffects::default(),
         );
     }
 
