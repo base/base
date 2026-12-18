@@ -63,6 +63,9 @@ pub use predicate_index::{
 mod dormancy;
 pub use dormancy::{BuildParks, DormancyBuild};
 
+mod dormancy_advance;
+pub use dormancy_advance::{AccountWrite, DormancyAdvance};
+
 mod block_expiry;
 pub use block_expiry::BlockExpiryIndex;
 
@@ -85,7 +88,7 @@ pub use parking::{
 };
 
 mod pool;
-pub use pool::{AccountStateDiff, BaseTransactionPool};
+pub use pool::{AccountStateDiff, BaseTransactionPool, DORMANCY_TIP_WAIT};
 
 mod state_diff_maintain;
 pub use state_diff_maintain::{

@@ -4,7 +4,8 @@
 //! drops committed storage diffs. This task feeds complete canonical account
 //! deltas into the Base transaction invalidation index.
 
-use alloy_consensus::constants::KECCAK_EMPTY;
+use alloy_consensus::{BlockHeader, constants::KECCAK_EMPTY};
+use alloy_eips::BlockNumHash;
 use alloy_primitives::{B256, U256};
 use futures::StreamExt;
 use reth_provider::CanonStateNotification;
@@ -12,7 +13,7 @@ use revm::database::BundleState;
 use tokio_stream::wrappers::{BroadcastStream, errors::BroadcastStreamRecvError};
 use tracing::{debug, warn};
 
-use crate::AccountStateDiff;
+use crate::{AccountStateDiff, DormancyAdvance};
 
 /// Why every guarded transaction was flushed in one shot. Both paths are
 /// fail-safe (the guard cannot prove any admission current), but they differ
@@ -49,6 +50,9 @@ pub trait StateDiffInvalidation: Clone + Send + Sync + 'static {
 
     /// Invalidates every guarded transaction, attributing the flush to `cause`.
     fn invalidate_all_tracked(&self, cause: InvalidationCause) -> usize;
+
+    /// Moves the validity pool's dormancy index along the canonical chain.
+    fn advance_dormancy(&self, advance: &DormancyAdvance);
 }
 
 /// Feeds each canonical block's account and storage diff into the pool.
@@ -74,6 +78,8 @@ pub async fn maintain_state_diff_invalidation<P, N>(
             None => break,
         };
 
+        pool.advance_dormancy(&dormancy_advance(&notification));
+
         if matches!(&notification, CanonStateNotification::Reorg { .. }) {
             // The committed segment omits state changes caused solely by rolling
             // back the reverted segment. Correct targeted handling would need
@@ -98,6 +104,36 @@ pub async fn maintain_state_diff_invalidation<P, N>(
                 accounts = diffs.len(),
                 "invalidated Base transactions from canonical state diff"
             );
+        }
+    }
+}
+
+/// The dormancy tip move `notification` makes: along a committed segment, or from a reverted
+/// segment's tip to the new canonical tip.
+fn dormancy_advance<N: reth_node_api::NodePrimitives>(
+    notification: &CanonStateNotification<N>,
+) -> DormancyAdvance {
+    match notification {
+        CanonStateNotification::Commit { new } => DormancyAdvance::committed(
+            new.first().parent_hash(),
+            new.tip().num_hash(),
+            &new.execution_outcome().bundle,
+        ),
+        CanonStateNotification::Reorg { old, new } => {
+            let to = if new.is_empty() {
+                let fork = old.fork_block();
+                BlockNumHash::new(fork.number, fork.hash)
+            } else {
+                new.tip().num_hash()
+            };
+            let empty = BundleState::default();
+            let new_bundle = if new.is_empty() { &empty } else { &new.execution_outcome().bundle };
+            DormancyAdvance::reorged(
+                old.tip().hash(),
+                to,
+                &old.execution_outcome().bundle,
+                new_bundle,
+            )
         }
     }
 }

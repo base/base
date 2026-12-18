@@ -27,8 +27,8 @@ use reth_transaction_pool::{
 use revm::{database::TransitionState, state::EvmState};
 
 use crate::{
-    BasePooledTx, BestTransactionPriority, BuildParks, UnifiedTipPriority, ValidityPoolFullReason,
-    ValidityPoolMetrics, ValidityPredicate,
+    BasePooledTx, BestTransactionPriority, BuildParks, DormancyAdvance, UnifiedTipPriority,
+    ValidityPoolFullReason, ValidityPoolMetrics, ValidityPredicate,
     best::MergeSource,
     dormancy::{Dormancy, DormantSlot},
 };
@@ -2389,7 +2389,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         if self.dormancy.owner.is_some() {
             return None;
         }
-        let on_tip = self.dormancy.tip.is_some_and(|tip| tip.hash == parent);
+        let on_tip = self.is_dormancy_tip(parent);
         match pre_selection.filter(|_| on_tip) {
             Some(transitions) => {
                 let mut woken = self.dormancy.released_by(block_number);
@@ -2403,7 +2403,41 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         self.dormancy.builds += 1;
         self.dormancy.owner = Some(self.dormancy.builds);
         self.dormancy.height = block_number;
+        self.dormancy.build_parent = Some(parent);
         self.dormancy.owner
+    }
+
+    /// Whether a build on `parent` can keep the dormancy index: `parent` is its tip, or there is no
+    /// tip and nothing is dormant.
+    pub(crate) fn is_dormancy_tip(&self, parent: B256) -> bool {
+        self.dormancy.tip.map_or(self.dormancy.is_empty(), |tip| tip.hash == parent)
+    }
+
+    /// Moves the dormancy tip along the canonical chain by `advance`, waking every dormant
+    /// transaction whose blocking predicate its writes can flip. Every other dormant transaction
+    /// still fails on the new tip, so the index stays valid there.
+    ///
+    /// Returns whether the tip now is `advance.to`. An advance that does not start at the tip is
+    /// ignored: the index then stays at its tip, and a build on another parent discards it.
+    /// While a build owns the index the advance still applies; that build's own parks are then
+    /// dropped at its seal, since they failed on a block the tip no longer follows.
+    pub(crate) fn advance_dormancy(&mut self, advance: &DormancyAdvance) -> bool {
+        let Some(tip) = self.dormancy.tip else {
+            return false;
+        };
+        if tip.hash == advance.to.hash {
+            return true;
+        }
+        if tip.hash != advance.from {
+            return false;
+        }
+        let woken = self.dormancy.affected_by_advance(advance);
+        for hash in woken {
+            self.wake(hash);
+        }
+        self.dormancy.tip = Some(advance.to);
+        ValidityPoolMetrics::dormant_transactions().set(self.dormancy.len() as f64);
+        true
     }
 
     /// Ends build `build`, which sealed `block_hash`: the block becomes the
@@ -2417,8 +2451,16 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             return;
         }
         self.dormancy.owner = None;
-        if self.dormancy.tip.is_none() {
-            self.discard_dormancy();
+        let parent = self.dormancy.build_parent.take();
+        match self.dormancy.tip {
+            // The tip followed the canonical chain away from this build's parent: its parks
+            // failed on a block that is not the tip, so they stay ready.
+            Some(tip) if Some(tip.hash) != parent => {
+                ValidityPoolMetrics::dormant_transactions().set(self.dormancy.len() as f64);
+                return;
+            }
+            Some(_) => {}
+            None => self.discard_dormancy(),
         }
         self.dormancy.tip = Some(BlockNumHash::new(self.dormancy.height, block_hash));
         for (hash, predicate) in parked {
@@ -2451,24 +2493,12 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         (*root.hash() == hash).then_some(DormantSlot::Lane(lane_id))
     }
 
-    /// Discards the dormancy index when build `build` ends without sealing.
+    /// Releases the index when build `build` ends without sealing. The index stays at its tip:
+    /// what the build woke is ready, and its parks are dropped.
     pub(crate) fn abandon_build(&mut self, build: u64) {
         if self.dormancy.owner == Some(build) {
             self.dormancy.owner = None;
-            self.discard_dormancy();
-        }
-    }
-
-    /// Discards the dormancy index when canonical `block` is not the tip and
-    /// comes from a reorg or is at or past the tip's height. A reorg onto the
-    /// tip keeps it: the tip's hash fixes the state its entries failed on.
-    pub(crate) fn observe_canonical(&mut self, block: BlockNumHash, reorg: bool) {
-        if self
-            .dormancy
-            .tip
-            .is_some_and(|tip| block != tip && (reorg || block.number >= tip.number))
-        {
-            self.discard_dormancy();
+            self.dormancy.build_parent = None;
         }
     }
 

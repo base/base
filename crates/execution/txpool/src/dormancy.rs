@@ -11,7 +11,10 @@ use alloy_primitives::{
 };
 use revm::{database::TransitionState, state::EvmState};
 
-use crate::{ParkedPredicateIndex, ValidityOperator, ValidityPredicate, two_d_nonce_pool::LaneId};
+use crate::{
+    DormancyAdvance, ParkedPredicateIndex, ValidityOperator, ValidityPredicate,
+    two_d_nonce_pool::LaneId,
+};
 
 /// The transactions a build left parked, each with the predicate it failed.
 pub type BuildParks = Vec<(TxHash, ValidityPredicate)>;
@@ -92,6 +95,12 @@ pub(crate) struct Dormancy {
     /// Dormant transactions blocked on a block number, by the first block that satisfies it.
     block_releases: BTreeMap<u64, B256Set>,
     lanes: HashMap<LaneId, TxHash>,
+    /// Dormant transactions blocked on a block number they must differ from. Unlike the other
+    /// block-number blockers, a lower height can satisfy one, so a reorg that lowers the height
+    /// wakes them.
+    not_equal_heights: B256Set,
+    /// The parent of the block the owning build builds.
+    pub build_parent: Option<B256>,
     /// The last block this node sealed; `None` before a seal and after a discard.
     pub tip: Option<BlockNumHash>,
     /// The build that owns the index.
@@ -131,6 +140,12 @@ impl Dormancy {
         if let Some(block) = release {
             self.block_releases.entry(block).or_default().insert(hash);
         }
+        if matches!(
+            predicate,
+            ValidityPredicate::BlockNumber { op: ValidityOperator::NotEqual, .. }
+        ) {
+            self.not_equal_heights.insert(hash);
+        }
         if let DormantSlot::Lane(lane_id) = slot {
             self.lanes.insert(lane_id, hash);
         }
@@ -141,6 +156,7 @@ impl Dormancy {
     /// Forgets `hash`, returning where it was dormant, or `None` when it was not.
     pub(crate) fn remove(&mut self, hash: TxHash) -> Option<DormantSlot> {
         let (slot, release) = self.entries.remove(&hash)?;
+        self.not_equal_heights.remove(&hash);
         if let DormantSlot::Lane(lane_id) = slot {
             self.lanes.remove(&lane_id);
         }
@@ -160,6 +176,7 @@ impl Dormancy {
     pub(crate) fn take_slots(&mut self) -> Vec<DormantSlot> {
         self.index = ParkedPredicateIndex::default();
         self.block_releases.clear();
+        self.not_equal_heights.clear();
         self.lanes.clear();
         self.entries.drain().map(|(_, (slot, _))| slot).collect()
     }
@@ -173,6 +190,16 @@ impl Dormancy {
     /// The dormant transactions a commit that wrote `state` may satisfy.
     pub(crate) fn affected_by_state(&self, state: &EvmState) -> Vec<TxHash> {
         self.index.affected_by_state(state).affected_transactions
+    }
+
+    /// The dormant transactions moving the tip by `advance` may satisfy: those whose blocking
+    /// state it changes, and, when the height drops, those that must differ from a block number.
+    pub(crate) fn affected_by_advance(&self, advance: &DormancyAdvance) -> Vec<TxHash> {
+        let mut affected = self.index.affected_by_writes(&advance.writes).affected_transactions;
+        if self.tip.is_some_and(|tip| advance.to.number < tip.number) {
+            affected.extend(self.not_equal_heights.iter().copied());
+        }
+        affected
     }
 
     /// The dormant transactions the writes `transitions` hold may satisfy.
