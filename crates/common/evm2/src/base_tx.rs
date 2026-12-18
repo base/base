@@ -216,8 +216,7 @@ impl TxBaseHandler {
     ///
     /// Other transaction types always touch their sender by bumping its nonce and charging it the
     /// fee, but a sponsored Base transaction on a 2D or nonce-free channel does neither. Touching
-    /// the sender here commits every change to it (such as a delegated `SELFDESTRUCT` balance
-    /// debit) and, as for any touched account, clears it at commit if it is empty (EIP-161).
+    /// the sender here matches REVM and clears it at commit if it is empty (EIP-161).
     fn consume_sender_nonce(
         host: &mut Evm<'_, BaseEvmTypes>,
         outcome: &TxBaseOutcome,

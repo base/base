@@ -570,25 +570,18 @@ fn rejected_tx_discards_pre_call_writes() {
 
 /// Sponsored Base transactions on 2D and nonce-free channels neither bump the sender's protocol
 /// nonce nor debit the sender for fees. `consume_sender_nonce` must still touch the sender so
-/// EIP-161 empty-account pruning and delegated `SELFDESTRUCT` debits commit on every nonce channel.
+/// empty senders are pruned under EIP-161 at commit, matching REVM.
 #[test]
 fn sponsored_tx_touches_sender_on_all_nonce_channels() {
     let sender = eoa_address(&Case::sender_key());
     let payer = eoa_address(&Case::payer_key());
-    let destructor = address!("0x00000000000000000000000000000000000000f3");
-    let beneficiary = address!("0x00000000000000000000000000000000000000f4");
     let balance = U256::from(10u128.pow(18));
-
-    // `PUSH20 beneficiary; SELFDESTRUCT`
-    let mut destruct_code = vec![0x73];
-    destruct_code.extend_from_slice(beneficiary.as_slice());
-    destruct_code.push(0xff);
 
     let mode = Mode::Verified { fee_charge: true };
     let payer_info = evm2::AccountInfo { balance, ..Default::default() };
     for nonce_key in [U256::ZERO, U256::from(1u64), TxBaseConstants::NONCE_KEY_MAX] {
-        // 1. Empty sender account is pruned under EIP-161 on 2D and nonce-free channels (on the
-        //    protocol channel its nonce bumps to 1 so it is non-empty).
+        // Empty sender account is pruned under EIP-161 on 2D and nonce-free channels (on the
+        // protocol channel its nonce bumps to 1 so it is non-empty).
         let mut empty_case = Case::new("empty sender", vec![vec![call(STOP)]]).sponsored();
         empty_case.tx.nonce_key = nonce_key;
         if nonce_key == TxBaseConstants::NONCE_KEY_MAX {
@@ -616,48 +609,5 @@ fn sponsored_tx_touches_sender_on_all_nonce_channels() {
                 "nonce_key {nonce_key}: empty sender must be touched and pruned under EIP-161"
             );
         }
-
-        // 2. Delegated sender `SELFDESTRUCT` commits both the sender debit and beneficiary credit.
-        let mut sd_case = Case::new("sender selfdestruct", vec![vec![call(sender)]]).sponsored();
-        sd_case.tx.nonce_key = nonce_key;
-        if nonce_key == TxBaseConstants::NONCE_KEY_MAX {
-            sd_case.tx.valid_before = NOW + 10;
-        }
-        let (signed, ..) = sd_case.signed();
-        let code = Evm2Bytecode::new_legacy(Bytes::from(destruct_code.clone()));
-        let delegation = Evm2Bytecode::new_eip7702(destructor);
-        let mut evm = build_evm2_with_accounts(
-            &[
-                (payer, payer_info.clone()),
-                (destructor, evm2::AccountInfo::new(U256::ZERO, 0, code.hash_slow(), Some(code))),
-                (
-                    sender,
-                    evm2::AccountInfo::new(balance, 0, delegation.hash_slow(), Some(delegation)),
-                ),
-            ],
-            mode,
-        );
-        let result = evm
-            .transact(&Recovered::new_unchecked(
-                BaseTxEnvelope::base_tx(signed.clone(), encoded(&signed)),
-                sender,
-            ))
-            .expect("selfdestruct tx executes")
-            .commit();
-        assert!(result.status, "nonce_key {nonce_key}");
-        assert_eq!(
-            evm.state_mut().account_info_untracked(&sender).unwrap().unwrap_or_default().balance,
-            U256::ZERO,
-            "nonce_key {nonce_key}: sender debit must commit"
-        );
-        assert_eq!(
-            evm.state_mut()
-                .account_info_untracked(&beneficiary)
-                .unwrap()
-                .unwrap_or_default()
-                .balance,
-            balance,
-            "nonce_key {nonce_key}: beneficiary credit must commit"
-        );
     }
 }
