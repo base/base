@@ -1,6 +1,6 @@
 //! Metrics observer for Beryl-native precompile calls.
 
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(any(test, feature = "test-metrics-counter"))]
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 #[cfg(feature = "metrics")]
@@ -51,7 +51,7 @@ base_metrics::define_metrics! {
     internal_call_bytes: histogram,
 }
 
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(any(test, feature = "test-metrics-counter"))]
 static RECORDED_CALLS: AtomicUsize = AtomicUsize::new(0);
 
 /// Concrete observer that emits Beryl precompile metrics through the node metrics recorder.
@@ -60,13 +60,13 @@ pub struct BerylPrecompileMetricsObserver;
 
 impl BerylPrecompileMetricsObserver {
     /// Resets the test-only call counter.
-    #[cfg(any(test, feature = "test-utils"))]
+    #[cfg(any(test, feature = "test-metrics-counter"))]
     pub fn reset_recorded_calls_for_test() {
         RECORDED_CALLS.store(0, Ordering::SeqCst);
     }
 
     /// Returns the test-only call counter.
-    #[cfg(any(test, feature = "test-utils"))]
+    #[cfg(any(test, feature = "test-metrics-counter"))]
     pub fn recorded_calls_for_test() -> usize {
         RECORDED_CALLS.load(Ordering::SeqCst)
     }
@@ -74,7 +74,7 @@ impl BerylPrecompileMetricsObserver {
 
 impl PrecompileCallObserver for BerylPrecompileMetricsObserver {
     fn record_call(&self, call: &PrecompileCallMetric, outcome: &PrecompileCallOutcome) {
-        #[cfg(any(test, feature = "test-utils"))]
+        #[cfg(any(test, feature = "test-metrics-counter"))]
         RECORDED_CALLS.fetch_add(1, Ordering::SeqCst);
 
         #[cfg(feature = "metrics")]
