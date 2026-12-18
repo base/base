@@ -181,7 +181,9 @@ fn parked_sponsee_does_not_freeze_payer_funds() {
 
 /// Alice has two pending transfers; a block changes her code (an EIP-7702 delegation) without
 /// including either. Today the block removes both with `Removal::Recheck`, so until the caller
-/// readmits them they are invisible and later lose their arrival order. They should stay pooled.
+/// readmits them they are invisible and later lose their arrival order. They should stay pooled,
+/// but out of `ready()` until rechecked: the check reads the sender's code, so a build must not
+/// get them on the old verdict.
 #[test]
 fn code_change_keeps_sender_txs_pooled() {
     let mut world = World::new();
@@ -200,10 +202,16 @@ fn code_change_keeps_sender_txs_pooled() {
         txs.iter().all(|tx| pool.get(&tx.hash()).is_some()),
         "a code change must not remove the sender's pending txs ({rechecked} removed for recheck)"
     );
+    assert!(
+        pool.ready().all(|ranked| ranked.tx.sender != ALICE),
+        "a tx whose sender's code changed must not be Ready before it is rechecked"
+    );
 }
 
 /// The next block runs under new rules (a network upgrade). Today `set_env` removes every pooled
-/// transaction for a recheck, emptying the pool at every upgrade. Transactions should stay pooled.
+/// transaction for a recheck, emptying the pool at every upgrade. Transactions should stay pooled,
+/// but out of `ready()` until rechecked under the new rules, so a build never gets a transaction
+/// on a verdict the new rules may reverse.
 #[test]
 fn rules_change_keeps_pool() {
     let mut world = World::new();
@@ -220,6 +228,11 @@ fn rules_change_keeps_pool() {
         2,
         "a rules change must not empty the pool ({} removed)",
         fx.removed.len()
+    );
+    assert_eq!(
+        pool.ready().count(),
+        0,
+        "a tx checked under the old rules must not be Ready before it is rechecked"
     );
 }
 
