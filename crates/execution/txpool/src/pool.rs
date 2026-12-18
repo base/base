@@ -1417,28 +1417,69 @@ where
     /// transaction it replaced within the same store takes its slot back, and
     /// listeners see the newcomer discarded and the lane re-announced. A
     /// replacement across stores cut the lane short at the incumbent, which
-    /// stays pooled in its own store, so `uncut` moves the lane back behind it.
+    /// stays pooled in its own store, so the lane is restored to the cursor it
+    /// had before the insertion and listeners see only the net lane change.
     fn roll_back_lane_insert(
         pool: &mut TwoDNoncePool<T>,
         listeners: &mut SidecarListeners<T>,
         guard: &mut MempoolGuard,
         outcome: &InsertOutcome<T>,
         cursor: LaneCursor,
-        uncut: Option<(LaneId, LaneCursor)>,
+        pre_insert_lane: Option<(LaneId, LaneCursor)>,
     ) {
         let removed = pool.roll_back_insert(outcome, cursor);
-        listeners.on_discarded(removed.as_slice());
-        listeners.on_lane_moved(&outcome.anchor);
         if outcome.replaced.is_none()
-            && let Some((lane_id, uncut)) = uncut
+            && let Some((lane_id, pre_insert)) = pre_insert_lane
         {
-            let update = pool.set_lane_cursor(lane_id, uncut);
-            for transaction in &update.discarded {
+            // Restore the cursor the lane actually had before the insert, then
+            // publish only the net pre-insert to final transition. A move the
+            // anchor made and the restore reversed cancels out.
+            let restore = pool.set_lane_cursor(lane_id, pre_insert);
+            for transaction in &restore.discarded {
                 guard.release(transaction.hash());
             }
-            listeners.on_discarded(&update.discarded);
-            listeners.on_lane_moved(&update);
+            listeners.on_discarded(removed.as_slice());
+            listeners.on_discarded(&restore.discarded);
+            listeners.on_lane_moved(&Self::net_lane_update(&outcome.anchor, &restore));
+            return;
         }
+        listeners.on_discarded(removed.as_slice());
+        listeners.on_lane_moved(&outcome.anchor);
+    }
+
+    /// Composes the lane moves from the insertion anchor and the cursor
+    /// restore into the net change listeners should see. Opposite moves of the
+    /// same transaction cancel; discarded transactions are published separately
+    /// and never appear as moves.
+    fn net_lane_update(anchor: &LaneUpdate<T>, restore: &LaneUpdate<T>) -> LaneUpdate<T> {
+        let discarded: B256Set = restore.discarded.iter().map(|tx| *tx.hash()).collect();
+        let anchor_queued: B256Set = anchor.queued.iter().map(|tx| *tx.hash()).collect();
+        let anchor_promoted: B256Set = anchor.promoted.iter().map(|tx| *tx.hash()).collect();
+        let restore_queued: B256Set = restore.queued.iter().map(|tx| *tx.hash()).collect();
+        let restore_promoted: B256Set = restore.promoted.iter().map(|tx| *tx.hash()).collect();
+        let mut net = LaneUpdate::default();
+        let mut seen = B256Set::default();
+        for transaction in anchor.queued.iter().chain(restore.queued.iter()) {
+            let hash = *transaction.hash();
+            if !anchor_promoted.contains(&hash)
+                && !restore_promoted.contains(&hash)
+                && !discarded.contains(&hash)
+                && seen.insert(hash)
+            {
+                net.queued.push(Arc::clone(transaction));
+            }
+        }
+        for transaction in anchor.promoted.iter().chain(restore.promoted.iter()) {
+            let hash = *transaction.hash();
+            if !anchor_queued.contains(&hash)
+                && !restore_queued.contains(&hash)
+                && !discarded.contains(&hash)
+                && seen.insert(hash)
+            {
+                net.promoted.push(Arc::clone(transaction));
+            }
+        }
+        net
     }
 
     /// Inserts a validated transaction into the lane store `store`.
@@ -1507,11 +1548,6 @@ where
                     self.release_payer_orphans(admission);
                 }
                 let lane_id = Self::lane_id_of(&validated.transaction);
-                // Where the lane goes back to if this cross-store replacement is
-                // refused after it cut the lane.
-                let uncut = cross.as_ref().and(lane_id).map(|lane_id| {
-                    (lane_id, self.insert_cursor(store, &validated.transaction, state_nonce, None))
-                });
                 let validity_predicates = validated.transaction.validity_conditions().len();
                 let sender = validated.sender();
                 // A balance update during validation is invisible to the state-diff
@@ -1524,6 +1560,13 @@ where
                     .then(|| *validated.transaction.cost());
                 // Keep the lock order consistent everywhere: pool before listeners.
                 let mut pool = lane_store.pool.write();
+                // The lane's actual cursor before this insert, so a refused
+                // cross-store replacement restores it instead of a cursor
+                // recomputed from the validation snapshot.
+                let pre_insert_lane = cross
+                    .as_ref()
+                    .and(lane_id)
+                    .and_then(|lane_id| pool.lane_cursor(&lane_id).map(|cursor| (lane_id, cursor)));
                 // Stamp under the store lock, as reth does: a build reads bridged
                 // descendants by `timestamp <= snapshot_at`, and that cutoff only
                 // excludes later insertions if stamping and insertion are atomic.
@@ -1598,7 +1641,7 @@ where
                         &mut guard,
                         &outcome,
                         cursor,
-                        uncut,
+                        pre_insert_lane,
                     );
                     return Err(error);
                 }
@@ -1632,7 +1675,7 @@ where
                                 &mut guard,
                                 &outcome,
                                 cursor,
-                                uncut,
+                                pre_insert_lane,
                             );
                             return Err(Self::limit_rejection_error(hash, rejection));
                         }
@@ -7686,6 +7729,43 @@ mod tests {
         assert!(
             tokio::time::timeout(Duration::from_millis(50), validity2_events.next()).await.is_err(),
             "validity2 must receive no events"
+        );
+    }
+
+    #[test]
+    fn net_lane_update_cancels_only_round_trips() {
+        let signer = signer();
+        let channel = U256::from(1);
+        let transaction = |sequence| {
+            Arc::new(valid_pool_transaction(signed_channel_tx(&signer, channel, sequence, 1_000)))
+        };
+        let round_trip_queued = transaction(1);
+        let round_trip_promoted = transaction(2);
+        let remaining_queued = transaction(3);
+        let discarded = transaction(4);
+        let anchor = LaneUpdate {
+            discarded: Vec::new(),
+            promoted: vec![Arc::clone(&round_trip_promoted)],
+            queued: vec![
+                Arc::clone(&round_trip_queued),
+                Arc::clone(&remaining_queued),
+                Arc::clone(&discarded),
+            ],
+        };
+        let restore = LaneUpdate {
+            discarded: vec![Arc::clone(&discarded)],
+            promoted: vec![Arc::clone(&round_trip_queued)],
+            queued: vec![Arc::clone(&round_trip_promoted)],
+        };
+
+        let net = IntegrationPool::net_lane_update(&anchor, &restore);
+
+        assert!(net.discarded.is_empty());
+        assert!(net.promoted.is_empty(), "opposite moves must cancel");
+        assert_eq!(
+            net.queued.iter().map(|tx| *tx.hash()).collect::<Vec<_>>(),
+            vec![*remaining_queued.hash()],
+            "only the uncancelled queued move survives"
         );
     }
 
